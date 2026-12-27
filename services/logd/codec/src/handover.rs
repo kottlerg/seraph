@@ -662,6 +662,7 @@ impl<const N: usize> Default for NameResend<N>
 mod tests
 {
     use ipc::log_labels::authority_badge;
+    use ipc::reply::Fault;
 
     /// `msg` as received with `badge`.
     fn badged(mut msg: ipc::IpcMessage, badge: u64) -> ipc::IpcMessage
@@ -706,6 +707,7 @@ mod tests
             QUERY_NOT_ADMITTED, QUERY_STALE, Subscribed, reply_status, slots_request,
             subscribe_request,
         };
+        use ipc::reply::Fault;
 
         for badge in [
             authority_badge(LOG_FOLLOW_AUTHORITY),
@@ -713,7 +715,7 @@ mod tests
         ]
         {
             let reply = answer(false, &badged(subscribe_request(5), badge));
-            assert_eq!(Subscribed::decode(&reply).err(), Some(QUERY_STALE));
+            assert_eq!(Subscribed::take(&reply), Err(Fault::Refused(QUERY_STALE)));
             let reply = answer(false, &badged(slots_request(None), badge));
             assert_eq!(reply_status(reply.label), QUERY_STALE);
             let history = ipc::IpcMessage::builder(QUERY_HISTORY)
@@ -726,7 +728,10 @@ mod tests
             false,
             &badged(subscribe_request(5), ipc::log_badges::LOG_BADGE_FIRST_CHILD),
         );
-        assert_eq!(Subscribed::decode(&reply).err(), Some(QUERY_NOT_ADMITTED));
+        assert_eq!(
+            Subscribed::take(&reply),
+            Err(Fault::Refused(QUERY_NOT_ADMITTED))
+        );
     }
 
     /// Defect caught: a request logd's gate refuses, answered before the
@@ -803,7 +808,7 @@ mod tests
                 &badged(request(None, kind), authority_badge(LOG_FLUSH_AUTHORITY)),
             );
             assert_eq!(
-                FlushAnswer::decode(&reply),
+                FlushAnswer::take(&reply),
                 Ok(FlushAnswer::Flushed { token: 0 })
             );
             let reply = answer(
@@ -811,7 +816,7 @@ mod tests
                 &badged(request(Some(7), kind), authority_badge(LOG_FLUSH_AUTHORITY)),
             );
             assert_eq!(
-                FlushAnswer::decode(&reply),
+                FlushAnswer::take(&reply),
                 Ok(FlushAnswer::Flushed { token: 7 })
             );
         }
@@ -822,7 +827,10 @@ mod tests
                 authority_badge(LOG_QUERY_AUTHORITY),
             ),
         );
-        assert_eq!(FlushAnswer::decode(&reply), Err(REQUEST_REFUSED));
+        assert_eq!(
+            FlushAnswer::take(&reply),
+            Err(Fault::Refused(REQUEST_REFUSED))
+        );
         let unknown = ipc::IpcMessage::builder(LOG_FLUSH)
             .word(0, 8)
             .word(1, 0)
@@ -831,7 +839,10 @@ mod tests
             false,
             &badged(unknown, authority_badge(LOG_FLUSH_AUTHORITY)),
         );
-        assert_eq!(FlushAnswer::decode(&reply), Err(FLUSH_INVALID));
+        assert_eq!(
+            FlushAnswer::take(&reply),
+            Err(Fault::Refused(FLUSH_INVALID))
+        );
     }
 
     /// Defect caught: an orderly end or a resume init-logd answered `FLUSHED`
@@ -854,7 +865,7 @@ mod tests
                     &badged(request(token, kind), authority_badge(LOG_FLUSH_AUTHORITY)),
                 );
                 assert_eq!(
-                    FlushAnswer::decode(&reply),
+                    FlushAnswer::take(&reply),
                     Ok(FlushAnswer::Pending {
                         token: 0,
                         retry_ms: super::DRAINING_FLUSH_RETRY_MS
@@ -887,7 +898,10 @@ mod tests
                 authority_badge(LOG_QUERY_AUTHORITY),
             ),
         );
-        assert_eq!(FlushAnswer::decode(&reply), Err(REQUEST_REFUSED));
+        assert_eq!(
+            FlushAnswer::take(&reply),
+            Err(Fault::Refused(REQUEST_REFUSED))
+        );
     }
 
     /// Defect caught: a session minter's `RESET_SESSIONS` and `OPEN_SESSION`

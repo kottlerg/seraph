@@ -52,6 +52,15 @@
 //!   these labels masks them all and no stream label reaches the gate's
 //!   [`crate::gate::SHARED_LABELS`].
 
+// Under `rustc-dep-of-std` the crate root is `no_core`, and a submodule needs
+// its own prelude import (see `recv_guard.rs`).
+#[cfg(feature = "rustc-dep-of-std")]
+use core::prelude::rust_2024::*;
+
+use crate::IpcMessage;
+use crate::gate::{REQUEST_REFUSED, Refusal};
+use crate::reply::{self, Fault};
+
 /// Base label ID for stream-bytes messages (bits 0-15).
 pub const STREAM_BYTES: u64 = 10;
 /// Shift of the length field in a [`STREAM_BYTES`], [`STREAM_RECORD`] or
@@ -321,6 +330,76 @@ pub const RECORD_ACCEPTED: u64 = 0;
 /// `log_record::Record::decode` refuses it).
 pub const RECORD_REJECTED: u64 = 1;
 
+/// The receiver's answer to a stream message, a [`STREAM_BYTES`], a
+/// [`STREAM_RECORD`] or a [`STREAM_REGISTER_NAME`], as its sender reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamAnswer
+{
+    /// The receiver took the message (label 0, [`RECORD_ACCEPTED`]).
+    Taken,
+    /// The payload is not a record ([`RECORD_REJECTED`]).
+    Rejected,
+    /// The receiver holds no name for the sender ([`NAME_UNKNOWN`]).
+    NameUnknown,
+    /// The slot keeps the name it had ([`NAME_REFUSED`]).
+    NameRefused,
+    /// The sender's window is full ([`WINDOW_FULL`]).
+    WindowFull
+    {
+        /// The retry hint in milliseconds, at least 1, so a sender that
+        /// sleeps it does not spin whatever the receiver sent.
+        retry_ms: u32,
+    },
+    /// The crash report's process or session has ended
+    /// ([`CRASH_REPORT_ENDED`]).
+    CrashReportEnded,
+    /// The receiver's request gate refused the message
+    /// ([`REQUEST_REFUSED`]), consuming nothing: it would refuse it again.
+    Refused,
+}
+
+impl StreamAnswer
+{
+    /// Read the reply to the stream message sent with the label `sent`.
+    ///
+    /// # Errors
+    ///
+    /// [`Fault::Malformed`] for a reply that is no answer to that message: a
+    /// label none of its answers has, one of another message's ([`NAME_UNKNOWN`]
+    /// for a message without [`SENDER_NAMED`] among them), a count of data
+    /// words its label does not carry, or a capability, which no answer
+    /// carries. Every capability it delivered is deleted first.
+    pub fn take(sent: u64, reply: &IpcMessage) -> Result<Self, Fault>
+    {
+        Self::take_with(sent, reply, reply::delete)
+    }
+
+    /// [`StreamAnswer::take`], deleting each capability with `delete`.
+    pub(crate) fn take_with(
+        sent: u64,
+        reply: &IpcMessage,
+        delete: impl FnMut(u64),
+    ) -> Result<Self, Fault>
+    {
+        let reply = reply::capless_with(reply, delete)?;
+        let id = sent & 0xFFFF;
+        let line = id == STREAM_BYTES || id == STREAM_RECORD;
+        match (reply.label, reply.words())
+        {
+            (RECORD_ACCEPTED, []) => Ok(Self::Taken),
+            (RECORD_REJECTED, []) if id == STREAM_RECORD => Ok(Self::Rejected),
+            (NAME_UNKNOWN, []) if line && sender_named(sent) => Ok(Self::NameUnknown),
+            (NAME_REFUSED, []) if id == STREAM_REGISTER_NAME => Ok(Self::NameRefused),
+            (WINDOW_FULL, &[hint]) if line => Ok(Self::WindowFull {
+                retry_ms: u32::try_from(hint).unwrap_or(u32::MAX).max(1),
+            }),
+            (CRASH_REPORT_ENDED, []) if line => Ok(Self::CrashReportEnded),
+            (REQUEST_REFUSED, &[code]) if Refusal::from_code(code).is_some() => Ok(Self::Refused),
+            _ => Err(Fault::Malformed),
+        }
+    }
+}
+
 #[cfg(kani)]
 mod proofs
 {
@@ -335,12 +414,98 @@ mod proofs
     {
         property::log::stream_label_holds(kani::any());
     }
+
+    /// Every reply of up to 2 data words to a message of any label is read as
+    /// its label, its words and the label sent say, and its capabilities are
+    /// deleted. The longest loop walks the 4 capabilities, so an unwind bound
+    /// of 5 covers it.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_stream_answer_is_read_exactly()
+    {
+        property::log::stream_answer_holds(kani::any(), &property::any_message::<2>());
+    }
 }
 
 #[cfg(test)]
 mod tests
 {
-    use crate::stream_labels;
+    extern crate std;
+
+    use crate::IpcMessage;
+    use crate::gate::REQUEST_REFUSED;
+    use crate::reply::Fault;
+    use crate::stream_labels::{self, StreamAnswer};
+
+    // Defect caught: a capability on a log reply left in the sender's CSpace,
+    // or its message then taken as answered.
+    #[test]
+    fn a_stream_answer_with_a_capability_is_malformed_and_the_capability_deleted()
+    {
+        for label in [0, stream_labels::NAME_UNKNOWN, 77]
+        {
+            let reply = IpcMessage::builder(label).cap(9).cap(10).build();
+            let mut deleted = std::vec::Vec::new();
+            let read = StreamAnswer::take_with(stream_labels::STREAM_BYTES, &reply, |cap| {
+                deleted.push(cap);
+            });
+            assert_eq!(read, Err(Fault::Malformed));
+            assert_eq!(deleted, [9, 10]);
+        }
+    }
+
+    // Defect caught: an answer to another message taken as this one's, so a
+    // receiver that answers NAME_UNKNOWN to a message without a name has it
+    // sent again for ever; a label no answer has read as the message taken; or
+    // a hint of 0 that has the sender spin.
+    #[test]
+    fn an_answer_is_read_against_the_message_it_answers()
+    {
+        use stream_labels::{
+            CRASH_REPORT_ENDED, NAME_REFUSED, NAME_UNKNOWN, RECORD_REJECTED, SENDER_NAMED,
+            STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME, WINDOW_FULL,
+        };
+        let read = |sent: u64, label: u64, words: &[u64]| {
+            let reply = IpcMessage::builder(label).words(0, words).build();
+            StreamAnswer::take_with(sent, &reply, |_| {}).ok()
+        };
+        let full = |retry_ms| Some(StreamAnswer::WindowFull { retry_ms });
+        for sent in [STREAM_BYTES, STREAM_RECORD]
+        {
+            assert_eq!(read(sent, 0, &[]), Some(StreamAnswer::Taken));
+            assert_eq!(read(sent, 0, &[1]), None);
+            assert_eq!(
+                read(sent | SENDER_NAMED, NAME_UNKNOWN, &[]),
+                Some(StreamAnswer::NameUnknown)
+            );
+            assert_eq!(read(sent, NAME_UNKNOWN, &[]), None);
+            assert_eq!(read(sent, NAME_REFUSED, &[]), None);
+            assert_eq!(
+                read(sent, CRASH_REPORT_ENDED, &[]),
+                Some(StreamAnswer::CrashReportEnded)
+            );
+            assert_eq!(read(sent, WINDOW_FULL, &[40]), full(40));
+            assert_eq!(read(sent, WINDOW_FULL, &[0]), full(1));
+            assert_eq!(read(sent, WINDOW_FULL, &[u64::MAX]), full(u32::MAX));
+            assert_eq!(read(sent, WINDOW_FULL, &[]), None);
+            assert_eq!(
+                read(sent, REQUEST_REFUSED, &[1]),
+                Some(StreamAnswer::Refused)
+            );
+            assert_eq!(read(sent, REQUEST_REFUSED, &[99]), None);
+            assert_eq!(read(sent, 77, &[]), None);
+        }
+        assert_eq!(
+            read(STREAM_RECORD, RECORD_REJECTED, &[]),
+            Some(StreamAnswer::Rejected)
+        );
+        assert_eq!(read(STREAM_BYTES, RECORD_REJECTED, &[]), None);
+        assert_eq!(
+            read(STREAM_REGISTER_NAME, NAME_REFUSED, &[]),
+            Some(StreamAnswer::NameRefused)
+        );
+        assert_eq!(read(STREAM_REGISTER_NAME, WINDOW_FULL, &[1]), None);
+    }
 
     /// The eight levels, most severe first.
     const LEVELS: [u64; 8] = [

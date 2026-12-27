@@ -19,9 +19,9 @@
 //! `FS_MOUNT` (request layout in `services/fs/docs/fs-driver-protocol.md`
 //! § Label 10: `FS_MOUNT`) to the new driver as a BPB-validation probe.
 //!
-//! The `partition_ep` passed in is a derivation of a badged SEND cap on
-//! virtio-blk's service endpoint, already registered with virtio-blk against
-//! a specific LBA range; vfsd keeps the registered cap in the mount record.
+//! The `partition_ep` passed in is the partition cap of a grant virtio-blk
+//! made of a specific LBA range; vfsd keeps the grant cap, which ends it, in
+//! the mount record.
 //! fatfs is never handed the whole-disk cap and cannot escape the partition
 //! regardless of what sector number it computes.
 //!

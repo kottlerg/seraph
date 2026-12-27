@@ -13,7 +13,9 @@
 //! passes each reply to [`take`]. What a word may hold is the caller's to
 //! check. A reply that carries a count and that many items of a fixed size
 //! goes to [`take_items`]; a reply of any other varying length has a decoder
-//! of its own in its protocol's module.
+//! of its own in its protocol's module. A decoder of a reply that never
+//! carries a capability reads what [`capless`] passes it, so that the
+//! capabilities a server sends all the same are deleted here too.
 
 // Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
 // defines functions, imports the prelude the crate root imports.
@@ -51,6 +53,41 @@ impl core::fmt::Display for Fault
     }
 }
 
+/// Delete `cap`, a capability a reply delivered that its client did not ask
+/// for. A delete that fails leaves nothing the client can act on: the slot is
+/// already empty or the `CSpace` gone.
+pub(crate) fn delete(cap: u64)
+{
+    let _ = syscall::cap_delete(cap);
+}
+
+/// `reply`, to a request none of whose replies carries a capability, for the
+/// decoder of its protocol to read.
+///
+/// # Errors
+///
+/// [`Fault::Malformed`] for a reply that carries a capability; every
+/// capability it delivered is deleted first.
+pub fn capless(reply: &IpcMessage) -> Result<&IpcMessage, Fault>
+{
+    capless_with(reply, delete)
+}
+
+/// [`capless`], deleting each capability with `delete`: for the host tests
+/// of a client, which have no `CSpace`.
+///
+/// # Errors
+///
+/// As [`capless`].
+pub fn capless_with(reply: &IpcMessage, delete: impl FnMut(u64)) -> Result<&IpcMessage, Fault>
+{
+    if reply.caps().is_empty()
+    {
+        return Ok(reply);
+    }
+    Err(refuse(reply, &[], delete))
+}
+
 /// The `WORDS` data words and `CAPS` capabilities of the success reply
 /// `reply`, which the caller then owns.
 ///
@@ -64,11 +101,7 @@ pub fn take<const WORDS: usize, const CAPS: usize>(
     refusals: &[u64],
 ) -> Result<([u64; WORDS], [u64; CAPS]), Fault>
 {
-    take_with(reply, refusals, |cap| {
-        // A delete that fails leaves nothing the client can act on: the slot
-        // is already empty or the CSpace gone.
-        let _ = syscall::cap_delete(cap);
-    })
+    take_with(reply, refusals, delete)
 }
 
 /// [`take`], deleting each capability of a reply that carries no result with
@@ -99,10 +132,7 @@ pub fn take_items<'r, const ITEM: usize>(
     refusals: &[u64],
 ) -> Result<&'r [[u64; ITEM]], Fault>
 {
-    take_items_with(reply, refusals, |cap| {
-        // As in [`take`].
-        let _ = syscall::cap_delete(cap);
-    })
+    take_items_with(reply, refusals, delete)
 }
 
 /// [`take_items`], deleting each capability of a reply that carries no
@@ -194,6 +224,17 @@ mod proofs
         taken_whole::<3, 1>();
     }
 
+    /// Any reply of up to 3 data words is passed to its decoder as delivered
+    /// when it carries no capability, and is otherwise malformed with each of
+    /// its capabilities deleted (`property::capless_reply_holds`). Unwind
+    /// bound as for the shapes above.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_reply_with_an_unasked_capability_is_malformed()
+    {
+        property::capless_reply_holds(&property::any_message::<3>());
+    }
+
     /// Every reply of up to 5 data words, read as a count and items of two
     /// words, the shape of a take of the IOMMU's faults, is taken with
     /// exactly its items, refused with its code, or malformed, by its label
@@ -256,6 +297,30 @@ mod tests
             assert_eq!(taken, expected, "label {}", reply.label);
             let left: &[u64] = if expected.is_ok() { &[] } else { reply.caps() };
             assert_eq!(deleted, left, "label {}", reply.label);
+        }
+    }
+
+    // Defect caught: a capability on a reply whose protocol carries none left
+    // in the client's CSpace, or the rest of such a reply read as an answer.
+    #[test]
+    fn a_capability_no_reply_carries_makes_it_malformed_and_is_deleted()
+    {
+        let bare = IpcMessage::builder(7).word(0, 1).build();
+        let read = capless_with(&bare, |_| panic!("deleted"));
+        assert_eq!(
+            read.map(|read| (read.label, read.word(0))).ok(),
+            Some((7, 1))
+        );
+        for caps in [&[9][..], &[9, 10, 11, 12]]
+        {
+            let reply = caps
+                .iter()
+                .fold(IpcMessage::builder(SUCCESS), |b, &cap| b.cap(cap))
+                .build();
+            let mut deleted = std::vec::Vec::new();
+            let read = capless_with(&reply, |cap| deleted.push(cap));
+            assert_eq!(read.err(), Some(Fault::Malformed));
+            assert_eq!(deleted, caps);
         }
     }
 

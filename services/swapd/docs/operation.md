@@ -1,8 +1,8 @@
 # swapd Operation
 
 How swapd starts, the work of each of its threads, what it does when the disk fails, how svcmgr
-supervises it, and its bounds. The swap labels are specified in
-[memmgr IPC Interface](../../memmgr/docs/ipc-interface.md) § Labels 22 to 26, the disk tier in
+supervises it, and its bounds. The swap labels are specified in [memmgr IPC
+Interface](../../memmgr/docs/ipc-interface.md) § Labels 22 to 26 and § Label 42, the disk tier in
 [memmgr Memory Pool](../../memmgr/docs/memory-pool.md#disk-tier) § Disk tier.
 
 ---
@@ -25,7 +25,7 @@ supervises it, and its bounds. The swap labels are specified in
    with memmgr; any other refusal ends it with a fault.
 5. It registers with memmgr (`SWAP_REGISTER`): the slot count, a SEND on its endpoint badged with
    the redirect badge (`swapd_labels::REDIRECT_BADGE`, of a kind of its own), and a Notify
-   derivation of its Notification. A registration ends the writes in flight of an earlier instance
+   derivation of its Notification. A registration ends the write in flight of an earlier instance
    and keeps every chunk on disk, which this instance restores. It logs
    `swap partition: <n> slots of 64 KiB, memmgr uses <m>`, `m` the slot count memmgr replies,
    clamped to its slot map's window.
@@ -44,11 +44,14 @@ other message and answers it `REQUEST_REFUSED`, or `FAULT_REPLY_KILL` when it is
 published SEND on the endpoint carries the client kind, which no row names, so its holder reaches
 nothing. For a fault, swapd reads the bytes the word names (`BLK_READ_REGION` into its restore
 buffer, the slot's byte count in whole blocks) and hands them to memmgr with the word
-(`SWAP_RESTORE`). It resumes the fault (`FAULT_REPLY_RESUME`) on `SUCCESS` or `RESTORE_STALE`, and
-forwards it (`FAULT_REPLY_FORWARD`) with memmgr's decline word on `RESTORE_DECLINED`. A read the
-device fails is made again, three reads in all (`READ_TRIES`); a slot swapd cannot read, a word that
-names no slot of the partition, and swapd's own malformed request (`INVALID_ARGUMENT`) forward the
-fault with code 12 and detail 2, the slot unreadable, the chunk staying on disk.
+(`SWAP_RESTORE`), saying that a held fault waits on them. It resumes the fault
+(`FAULT_REPLY_RESUME`) on `SUCCESS` or `RESTORE_STALE`, which is memmgr's answer too when the
+restore found no memory and crashd holds such faults ([memmgr IPC
+Interface](../../memmgr/docs/ipc-interface.md) § Label 41), and forwards it (`FAULT_REPLY_FORWARD`)
+with memmgr's decline word on `RESTORE_DECLINED`. A read the device fails is made again, three reads
+in all (`READ_TRIES`); a slot swapd cannot read, a word that names no slot of the partition, and
+swapd's own malformed request (`INVALID_ARGUMENT`) forward the fault with code 12 and detail 2, the
+slot unreadable, the chunk staying on disk.
 
 ## Want
 
@@ -56,8 +59,9 @@ A debugger's or crashd's `MAKE_RESIDENT`, or procmgr's `CAPTURE_CHUNKS` for a `S
 chunk on disk has memmgr post the chunk's slot word and send on swapd's Notification ([memmgr IPC
 Interface](../../memmgr/docs/ipc-interface.md) § Label 21, § Label 31). The want thread wakes,
 takes the words posted (`SWAP_WANTED`, at most eight), and restores each as the main thread
-restores a fault's, ahead of any fault; the reader asks again and finds the chunk resident. A word
-whose chunk a fault restored meanwhile is `RESTORE_STALE` and changes nothing.
+restores a fault's, but saying that no fault waits on it, so memmgr leaves the decline of one it has
+no memory for to no later fault; the reader asks again and finds the chunk resident. A word whose
+chunk a fault restored meanwhile is `RESTORE_STALE` and changes nothing.
 
 ## Write-out
 
@@ -90,15 +94,19 @@ block driver serves one request at a time, so a restore can wait behind one writ
 ## Disk Failure
 
 The block driver fails every request once a device lost one (`DEVICE_FAULT`). swapd then marks the
-partition lost and logs it once: every fault on a chunk on disk is forwarded with code 12 and detail
-2, killing its process, and nothing more is written. It does not exit: a new instance would hold the
-same failed driver.
+partition lost, logs it once, and tells memmgr (`SWAP_LOST`), at once after its registration when it
+registered with the partition lost already: every fault on a chunk on disk is forwarded with code 12
+and detail 2, killing its process, nothing more is written, and memmgr counts no slot free, so it
+promises no page against the partition ([memmgr Memory
+Pool](../../memmgr/docs/memory-pool.md#commit) § Commit, Overcommit). What memmgr promised against
+the free slots before the loss stays promised: a commitment made then can find no page later and end
+as a commit overrun does. swapd does not exit: a new instance would hold the same failed driver.
 
 When a transfer's call fails, swapd asks the kernel about the buffer's region cap and the partition
-cap (`SYS_CAP_INFO`). If either is revoked (devmgr revoked the dead driver's endpoint, and with it
-the partition cap vfsd keeps and derives each hand-out from, so no instance can take the partition
-again), swapd marks the partition lost, as for `DEVICE_FAULT`. An interrupted call (a stop of the
-calling thread) is made again. Any other error is logged and fails that transfer only.
+cap (`SYS_CAP_INFO`). If either is revoked (devmgr revoked the dead driver's endpoint and every
+cap beneath it, so no instance can take the partition again; or vfsd retired the grant), swapd marks
+the partition lost, as for `DEVICE_FAULT`. An interrupted call (a stop of the calling thread) is
+made again. Any other error is logged and fails that transfer only.
 
 ---
 

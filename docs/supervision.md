@@ -257,8 +257,9 @@ instance cannot rebuild, and authority from init that svcmgr cannot mint (§ Res
   them, and a frame whose hold ended with devmgr could return to the pool while a device can still
   write it.
 - vfsd holds every mount: the root mount, which is not remounted in a running system, and each fs
-  driver's service endpoint original, the partition capability it registered for the mount and the
-  mount's restart budget; it mints the mount's capabilities its clients hold from that original.
+  driver's service endpoint original, the grant capability of the partition it registered for the
+  mount, and the mount's restart budget; it mints the mount's capabilities its clients hold from
+  that original.
 
 The system's availability rests on what reaches a fatal service, not on a restart: an input that
 panics, hangs or exhausts a fatal service is a denial of service of the whole system. The inputs of
@@ -426,9 +427,9 @@ devmgr holds the per-device capabilities it delegates to each driver and the rel
 driver's DMA hold, the IOMMU driver's included
 ([Device Management § DMA-Safe Teardown](device-management.md#dma-safe-teardown)).
 vfsd keeps each fs driver's service endpoint original, from which it mints the mount's caps, the
-partition cap it registered for the mount, from which it derives each instance's, and the mount's
-restart budget; it starts each restarted driver from its installed path on the root filesystem,
-through vfsd's own system-root cap (vfsd
+grant cap of the partition it registered for the instance, which cuts the instance off, and the
+mount's restart budget; it starts each restarted driver from its installed path on the root
+filesystem, through vfsd's own system-root cap (vfsd
 [namespace composition § Driver restart](../services/vfsd/docs/namespace-composition.md#driver-restart)).
 
 ---

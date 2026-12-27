@@ -419,7 +419,6 @@ refuses a whole binary of a release the image does not serve before it runs.
 | A spawn-time endowment | Not applicable to its capabilities, as above; `PROCESS_ABI_VERSION` for the `ProcessInfo` page | `ProcessInfo` is a handover structure with one writer and one reader, checked at the child's startup; a breaking change to it raises `MIN_SERVED_RELEASE` from v1.0.0, so the check at create refuses a binary that reads another layout before it runs |
 | A kernel-originated fault message | Fault kinds keep their meaning; the handler's release is checked at create | The kernel is part of the image; a fault kind is added only with an outcome that is safe for a handler that does not know it, a kill |
 | A bootstrap round | Round kinds keep their meaning; both binaries' releases are checked at create | The creator and the child may be binaries of different releases: the creator sends only round kinds every served release knows, and the child refuses a kind it does not know |
-| std's release endpoint | Released labels keep their meaning; the sender sends only labels every served release knows | The endpoint is served by std in the app, and the fs driver, a binary of the image, calls it, so the served releases bind the sender |
 
 A sender toward a binary it did not build sends only labels and round kinds that every release from
 `MIN_SERVED_RELEASE` to the image's serves. A retired label surfaces at use for a binary inside the

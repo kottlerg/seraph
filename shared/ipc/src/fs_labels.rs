@@ -12,7 +12,10 @@
 //! [`FS_ADD_SESSION_ENDPOINT`] and [`FS_END_SESSION_ENDPOINT`], are read by
 //! [`decode_endpoint`] here, beside the encoder and the reply
 //! ([`endpoint_message`], [`endpoint_reply`]) that vfsd uses
-//! (`services/fs/docs/fs-driver-protocol.md` § Per-session endpoints).
+//! (`services/fs/docs/fs-driver-protocol.md` § Per-session endpoints). A client
+//! reads the replies of varying shape, those of the two reads, with
+//! [`read_reply`] and [`read_memory_reply`], and every other with
+//! [`crate::reply::take`].
 
 // Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
 // defines functions, imports the prelude the crate root imports.
@@ -32,15 +35,14 @@ pub const FS_ANSWER_TIMEOUT_MS: u32 = 10_000;
 /// `data[0]` = bytes read, payload follows starting at word 1. Drivers
 /// cap per-call payload at the IPC inline ceiling; callers iterate.
 pub const FS_READ: u64 = 2;
-/// Close an open cap ([`FS_OPEN`]): the driver revokes that open's
-/// outstanding [`FS_READ_MEMORY`] pages, deletes its recorded release
-/// SEND, frees its record in its session's pages, and retires the open,
-/// so the open cap answers `fs_errors::INVALID_BADGE` from then on.
-/// Other opens of the file are untouched. A close that leaves its session
-/// with no open, the session's liveness cap held nowhere outside the
-/// driver, ends the session before the reply, its pages given back. Sent on
-/// an open cap alone. The caller still cap-deletes the open cap
-/// to drop the kernel-side reference. Specified in `services/fs/docs/fs-driver-protocol.md`
+/// Close an open cap ([`FS_OPEN`]): the driver revokes that open's outstanding
+/// [`FS_READ_MEMORY`] pages, frees its record in its session's pages, and
+/// retires the open, so the open cap answers `fs_errors::INVALID_BADGE` from
+/// then on. Other opens of the file are untouched. A close that leaves its
+/// session with no open, the session's liveness cap held nowhere outside the
+/// driver, ends the session before the reply, its pages given back. Sent on an
+/// open cap alone. The caller still cap-deletes the open cap to drop the
+/// kernel-side reference. Specified in `services/fs/docs/fs-driver-protocol.md`
 /// § Label 3: `FS_CLOSE`.
 pub const FS_CLOSE: u64 = 3;
 /// Inline write to a file node cap.
@@ -54,10 +56,17 @@ pub const FS_CLOSE: u64 = 3;
 /// a larger write is split over more calls.
 ///
 /// Reply (success label `fs_errors::SUCCESS`): `data[0]` =
-/// `bytes_written` (may be short on `NO_SPACE` or on
-/// partial-cluster failure; callers iterate). Error labels per
-/// [`fs_errors`].
+/// `bytes_written` (may be short on `NO_SPACE` or on partial-cluster failure;
+/// callers iterate). Error labels per [`fs_errors`]. With [`WRITE_APPEND`] the
+/// bytes go to the end of the file.
 pub const FS_WRITE: u64 = 4;
+/// [`FS_WRITE`] and [`FS_WRITE_MEMORY`] flag (label bit 32): write at the end
+/// of the file, which the driver reads and writes at within the one request, so
+/// no other writer's bytes are overwritten and no gap is left. `data[0]` names
+/// no offset and is 0. A success reply carries `data[1]` = the file's end after
+/// the write, past `data[0]` as without the flag. Specified in
+/// `services/fs/docs/fs-driver-protocol.md` § Label 4: `FS_WRITE`.
+pub const WRITE_APPEND: u64 = 1 << 32;
 /// End-of-directory marker in `NS_READDIR` replies.
 pub const END_OF_DIR: u64 = 6;
 /// Read file content into a cached Memory cap returned in the reply.
@@ -81,30 +90,17 @@ pub const END_OF_DIR: u64 = 6;
 /// (`PAGE_SIZE - memory_data_offset`); callers iterate forward from
 /// `offset + bytes_valid` to read past those boundaries.
 pub const FS_READ_MEMORY: u64 = 7;
-/// Release of a previously-returned page, in either direction.
+/// Give back a page [`FS_READ_MEMORY`] lent, once the client has read it.
 ///
-/// Driver-to-client (cooperative release; no driver sends one): sent on the release endpoint
-/// SEND that the [`FS_OPEN`] of the open that read the page carried;
-/// `data[0]` = the release cookie naming
-/// the Memory cap to unmap. The client unmaps it and replies
-/// [`FS_RELEASE_ACK`], first letting a local copy from the page finish
-/// within the release window; any other reply label is no ack (the std
-/// client sends `fs_errors::IO_ERROR`). After the reply, or the window
-/// with none, the driver revokes the page's parent Memory cap.
-///
-/// Client-to-driver (synchronous release after a read): sent on the
-/// open cap the page was read through; `data[0]` = the release cookie
-/// from the [`FS_READ_MEMORY`] reply. The driver revokes the page's
-/// derived caps and takes the page back. Reply: empty body on success
-/// (a cookie matching no page of that open is a no-op success);
+/// Sent on the open cap the page was read through; `data[0]` = the release
+/// cookie from the [`FS_READ_MEMORY`] reply. The driver revokes the page's
+/// derived caps and takes the page back. Reply: empty body on success (a cookie
+/// matching no page of that open is a no-op success);
 /// `fs_errors::INVALID_BADGE` on a closed open.
 ///
 /// See `services/fs/docs/fs-driver-protocol.md` "Label 8:
 /// `FS_RELEASE_MEMORY`" for the authoritative contract.
 pub const FS_RELEASE_MEMORY: u64 = 8;
-/// Client acknowledgement of [`FS_RELEASE_MEMORY`]: synchronous reply,
-/// empty body.
-pub const FS_RELEASE_ACK: u64 = 9;
 /// Mount-time probe from vfsd. Specified in
 /// `services/fs/docs/fs-driver-protocol.md` § Label 10: `FS_MOUNT`.
 pub const FS_MOUNT: u64 = 10;
@@ -122,9 +118,9 @@ pub const FS_MOUNT: u64 = 10;
 /// `WRITE` namespace right.
 ///
 /// Reply (label `fs_errors::SUCCESS`): `data[0]` = `bytes_written`
-/// (short on `NO_SPACE` or cluster-boundary truncation; callers
-/// iterate). `caps[0]` = the source Memory cap moved back to the
-/// caller. Errors per [`fs_errors`].
+/// (short on `NO_SPACE` or cluster-boundary truncation; callers iterate).
+/// `caps[0]` = the source Memory cap moved back to the caller. Errors per
+/// [`fs_errors`]. With [`WRITE_APPEND`] the bytes go to the end of the file.
 pub const FS_WRITE_MEMORY: u64 = 12;
 /// Create a new file in a directory.
 ///
@@ -141,14 +137,13 @@ pub const FS_WRITE_MEMORY: u64 = 12;
 /// them.
 pub const FS_CREATE: u64 = 13;
 /// [`FS_CREATE`] flag (label bit 32): create the file and open it in one
-/// request. `caps[0]` = a copy of the session cap ([`FS_SESSION`]) and
-/// `caps[1]` = an optional release SEND, as [`FS_OPEN`] takes them. The
-/// driver records the open in the session before it writes the directory
-/// entry, so an open the session refuses (`LIMIT`, `OUT_OF_MEMORY`) leaves
-/// no entry. Reply (label `fs_errors::SUCCESS`): `data[0]` = entry kind
-/// (File), `data[1]` = the file's size, `caps[0]` = the open cap, and no
-/// node cap. Specified in `services/fs/docs/fs-driver-protocol.md`
-/// § Label 13: `FS_CREATE`.
+/// request. `caps[0]` = a copy of the session cap ([`FS_SESSION`]), as
+/// [`FS_OPEN`] takes it. The driver records the open in the session before it
+/// writes the directory entry, so an open the session refuses (`LIMIT`,
+/// `OUT_OF_MEMORY`) leaves no entry. Reply (label `fs_errors::SUCCESS`):
+/// `data[0]` = entry kind (File), `data[1]` = the file's size, `caps[0]` = the
+/// open cap, and no node cap. Specified in
+/// `services/fs/docs/fs-driver-protocol.md` § Label 13: `FS_CREATE`.
 pub const CREATE_OPEN: u64 = 1 << 32;
 /// [`FS_CREATE`] flag (label bit 33), valid only with [`CREATE_OPEN`]:
 /// when the directory already holds a file of that name, open that file
@@ -205,26 +200,24 @@ pub const FS_TRUNCATE: u64 = 17;
 /// Open a file: mint a per-open cap on the driver's endpoint.
 ///
 /// Request: badge = file-node cap (any non-empty rights), empty body,
-/// `caps[0]` = a copy of the session cap ([`FS_SESSION`]), which the
-/// driver reads and deletes: every open is made in a session. `caps[1]` =
-/// optional release-endpoint SEND for the open's cooperative
-/// [`FS_RELEASE_MEMORY`] (omitted to opt out). The open's records live in
-/// the session's pages, charged to the session's node. Reply (label
+/// `caps[0]` = a copy of the session cap ([`FS_SESSION`]), which the driver
+/// reads and deletes: every open is made in a session. The open's records live
+/// in the session's pages, charged to the session's node. Reply (label
 /// `fs_errors::SUCCESS`): `caps[0]` = the open cap, carrying the node cap's
-/// rights; its badge names the open (`namespace_protocol::OPEN_INSTANCE`).
-/// The open lives until its [`FS_CLOSE`], its node's removal, or its
-/// session's end. [`FS_READ_MEMORY`], [`FS_RELEASE_MEMORY`], and
-/// [`FS_CLOSE`] go to the open cap; the stateless file labels accept either
-/// cap. Errors: `INVALID_ARGUMENT` (no `caps[0]`, or one on another
-/// endpoint, or memmgr refuses the session's handle), `INVALID_BADGE` (no such node, a directory, or a `caps[0]` on
-/// the driver's endpoint that names no live session), `LIMIT` (the session needs a page its node's max refuses),
-/// `OUT_OF_MEMORY` (the session needs a page memmgr refuses for want of
-/// memory, or the driver's own memory for the open is refused),
-/// `TOO_MANY_OPEN` (the driver's open ids are spent, its window for session
-/// pages is full, or its `CSpace` takes no more capabilities), `IO_ERROR`
-/// (the driver could not mint the open cap, memmgr's call fails or its reply
-/// carries no usable page, or the kernel refuses the page's map otherwise).
-/// Every refusal deletes the carried caps. Specified in
+/// rights; its badge names the open (`namespace_protocol::OPEN_INSTANCE`). The
+/// open lives until its [`FS_CLOSE`], its node's removal, or its session's end.
+/// [`FS_READ_MEMORY`], [`FS_RELEASE_MEMORY`], and [`FS_CLOSE`] go to the open
+/// cap; the stateless file labels accept either cap. Errors: `INVALID_ARGUMENT`
+/// (no `caps[0]`, or one on another endpoint, or memmgr refuses the session's
+/// handle), `INVALID_BADGE` (no such node, a directory, or a `caps[0]` on the
+/// driver's endpoint that names no live session), `LIMIT` (the session needs a
+/// page its node's max refuses), `OUT_OF_MEMORY` (the session needs a page
+/// memmgr refuses for want of memory, or the driver's own memory for the open
+/// is refused), `TOO_MANY_OPEN` (the driver's open ids are spent, its window
+/// for session pages is full, or its `CSpace` takes no more capabilities),
+/// `IO_ERROR` (the driver could not mint the open cap, memmgr's call fails or
+/// its reply carries no usable page, or the kernel refuses the page's map
+/// otherwise). Every refusal deletes the carried cap. Specified in
 /// `services/fs/docs/fs-driver-protocol.md` § Label 18: `FS_OPEN`.
 pub const FS_OPEN: u64 = 18;
 /// Start a filesystem session: the records of the opens made in it live in
@@ -525,11 +518,83 @@ pub fn unmount_reply(reply: &IpcMessage) -> Option<UnmountReply>
     }
 }
 
+/// Read a driver's reply to an [`FS_READ`] that asked for `asked` bytes: the
+/// bytes of the file it carries, none at or past its end. `None` for a reply
+/// that is no `SUCCESS`, carries a cap, counts more bytes than were asked for,
+/// or carries other words than the count and those the bytes fill. The caller
+/// deletes any cap of a reply not taken, and reads a refusal by its label.
+#[must_use]
+pub fn read_reply(reply: &IpcMessage, asked: usize) -> Option<&[u8]>
+{
+    let count = usize::try_from(*reply.words().first()?).ok()?;
+    if reply.label != crate::fs_errors::SUCCESS
+        || !reply.caps().is_empty()
+        || count > asked
+        || reply.word_count() != count.div_ceil(8).checked_add(1)?
+    {
+        return None;
+    }
+    reply.data_bytes().get(8..)?.get(..count)
+}
+
+/// What a driver's success reply to an [`FS_READ_MEMORY`] hands over, as
+/// [`read_memory_reply`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryRead
+{
+    /// No byte of the file lies at or past the offset: no page is lent.
+    End,
+    /// A lent page.
+    Page
+    {
+        /// The client's cap on the page.
+        cap: u64,
+        /// The offset in the page of the byte the read asked for.
+        at: usize,
+        /// The bytes of the file from there, at least one, all in the page.
+        len: usize,
+    },
+}
+
+/// Read a driver's reply to an [`FS_READ_MEMORY`] sent under `cookie`. `None`
+/// for a reply that is no `SUCCESS`, echoes another cookie, or has neither
+/// shape of `services/fs/docs/fs-driver-protocol.md` § Label 7: the count 0 and
+/// the cookie with no cap, or a count, the cookie and an offset that name a run
+/// of one page, with one cap. The caller deletes every cap of a reply not
+/// taken, and reads a refusal by its label.
+#[must_use]
+pub fn read_memory_reply(reply: &IpcMessage, cookie: u64) -> Option<MemoryRead>
+{
+    if reply.label != crate::fs_errors::SUCCESS
+    {
+        return None;
+    }
+    match (reply.words(), reply.caps())
+    {
+        (&[0, echoed], []) if echoed == cookie => Some(MemoryRead::End),
+        (&[len, echoed, at], &[cap])
+            if echoed == cookie
+                && len != 0
+                && at
+                    .checked_add(len)
+                    .is_some_and(|end| end <= syscall_abi::PAGE_SIZE) =>
+        {
+            Some(MemoryRead::Page {
+                cap,
+                at: usize::try_from(at).ok()?,
+                len: usize::try_from(len).ok()?,
+            })
+        }
+        _ => None,
+    }
+}
+
 #[cfg(kani)]
 mod proofs
 {
-    //! The contract of a per-session endpoint's requests and replies and of
-    //! the reply to an unmount (`crate::property`).
+    //! The contract of a per-session endpoint's requests and replies, of the
+    //! reply to an unmount, and of the replies to the two reads
+    //! (`crate::property`).
 
     use crate::property;
 
@@ -568,6 +633,32 @@ mod proofs
     fn every_unmount_reply_reads_what_it_carries()
     {
         property::fs::fs_unmount_reply_reads_what_it_carries(&property::any_message::<2>());
+    }
+
+    /// Every message of up to 3 data words read as a driver's reply to an
+    /// `FS_READ` gives the bytes it counts or nothing, by its label, counts and
+    /// caps alone (`property::fs::fs_read_reply_reads_what_it_carries`). 3
+    /// words hold every count of up to two words of bytes. The longest loop
+    /// compares the 16 bytes, so an unwind bound of 18 covers it.
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn every_read_reply_reads_what_it_carries()
+    {
+        let msg = property::any_message::<3>();
+        property::fs::fs_read_reply_reads_what_it_carries(&msg, kani::any());
+    }
+
+    /// Every message of up to 4 data words read as a driver's reply to an
+    /// `FS_READ_MEMORY` is an end, a page or nothing, by its label, words and
+    /// caps alone (`property::fs::fs_read_memory_reply_reads_what_it_carries`).
+    /// 4 words hold every reply and one word past it. The longest loop is the
+    /// walk of the 4 capabilities, so an unwind bound of 8 covers it.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn every_read_memory_reply_reads_what_it_carries()
+    {
+        let msg = property::any_message::<4>();
+        property::fs::fs_read_memory_reply_reads_what_it_carries(&msg, kani::any());
     }
 }
 
@@ -644,5 +735,79 @@ mod tests
         assert_eq!(endpoint_reply(&worded), None);
         let capped = IpcMessage::builder(fs_errors::SUCCESS).cap(0x31).build();
         assert_eq!(endpoint_reply(&capped), None);
+    }
+
+    // Defect caught: a driver's count taken past the bytes asked for or the
+    // ones the reply carries, or a reply with a cap or a spare word taken, its
+    // cap then left in the client's CSpace.
+    #[test]
+    fn a_read_reply_gives_exactly_the_bytes_it_counts()
+    {
+        let reply = |count: u64, bytes: &[u8]| {
+            IpcMessage::builder(fs_errors::SUCCESS)
+                .word(0, count)
+                .bytes(1, bytes)
+        };
+        let nine = *b"ninebytes";
+        assert_eq!(read_reply(&reply(9, &nine).build(), 504), Some(&nine[..]));
+        assert_eq!(read_reply(&reply(9, &nine).build(), 9), Some(&nine[..]));
+        assert_eq!(read_reply(&reply(0, &[]).build(), 504), Some(&[][..]));
+        for refused in [
+            reply(9, &nine).build(),
+            reply(17, &nine).build(),
+            reply(u64::MAX, &nine).build(),
+        ]
+        {
+            assert_eq!(read_reply(&refused, 8), None);
+        }
+        assert_eq!(read_reply(&reply(8, &nine).build(), 504), None);
+        assert_eq!(read_reply(&reply(9, &nine).cap(0x31).build(), 504), None);
+        assert_eq!(read_reply(&IpcMessage::new(fs_errors::SUCCESS), 504), None);
+        let refusal = IpcMessage::builder(fs_errors::IO_ERROR).word(0, 0).build();
+        assert_eq!(read_reply(&refusal, 504), None);
+    }
+
+    // Defect caught: bytes read past the one page the client maps, or a cap
+    // past the one the client owns taken with the reply and never deleted.
+    #[test]
+    fn a_memory_read_reply_is_an_end_or_one_page()
+    {
+        let page = syscall_abi::PAGE_SIZE;
+        let reply = |words: &[u64], caps: &[u64]| {
+            caps.iter()
+                .fold(
+                    IpcMessage::builder(fs_errors::SUCCESS).words(0, words),
+                    |msg, &cap| msg.cap(cap),
+                )
+                .build()
+        };
+        let read = |words: &[u64], caps: &[u64]| read_memory_reply(&reply(words, caps), 7);
+        assert_eq!(read(&[0, 7], &[]), Some(MemoryRead::End));
+        assert_eq!(
+            read(&[page - 512, 7, 512], &[0x31]),
+            Some(MemoryRead::Page {
+                cap: 0x31,
+                at: 512,
+                len: (page - 512) as usize
+            })
+        );
+        for (words, caps) in [
+            (&[0, 7][..], &[0x31][..]),
+            (&[0, 7, 0], &[0x31]),
+            (&[0, 8], &[]),
+            (&[100, 7, 0], &[]),
+            (&[100, 7, 0], &[0x31, 0x32]),
+            (&[100, 7], &[0x31]),
+            (&[100, 8, 0], &[0x31]),
+            (&[page, 7, 1], &[0x31]),
+            (&[1, 7, u64::MAX], &[0x31]),
+        ]
+        {
+            assert_eq!(read(words, caps), None, "{words:?} {caps:?}");
+        }
+        assert_eq!(
+            read_memory_reply(&IpcMessage::new(fs_errors::LIMIT), 7),
+            None
+        );
     }
 }

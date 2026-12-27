@@ -303,7 +303,9 @@ pub trait NamespaceBackend
     ///
     /// # Errors
     ///
-    /// Returns [`NsError`] variants for backend-defined failures.
+    /// Returns [`NsError`] variants for backend-defined failures. A client
+    /// reads [`NsError::InvalidOffset`]'s code as `END_OF_DIR`, so `NS_READDIR`
+    /// answers `IoError` in its place.
     fn readdir_entry(&mut self, dir: NodeId, idx: u32) -> Result<Option<EntryName>, NsError>;
 
     /// Whether any entry of `dir` may carry a non-empty
@@ -352,9 +354,8 @@ pub trait NamespaceBackend
         dst: &mut [u8],
     ) -> Result<usize, NsError>;
 
-    /// Memory-cap read: return a Memory cap covering a page that holds
-    /// `file`'s bytes at `offset`, with `cookie` recorded for cooperative
-    /// release.
+    /// Memory-cap read: return a Memory cap covering a page that holds `file`'s
+    /// bytes at `offset`, with `cookie` recorded for its release.
     ///
     /// # Errors
     ///
@@ -368,9 +369,8 @@ pub trait NamespaceBackend
     ) -> Result<MemoryReply, NsError>;
 
     /// Best-effort release of a previously-issued page for `file`
-    /// keyed by `cookie`. A cookie not currently outstanding is
-    /// silently ignored. Drives the cooperative-release side of the
-    /// eviction protocol.
+    /// keyed by `cookie`. A cookie not currently outstanding is silently
+    /// ignored.
     fn release_memory(&mut self, file: NodeId, cookie: u64);
 
     /// Best-effort cleanup hint when a holder is closing its cap on
@@ -416,11 +416,11 @@ impl<'m> NodeRequest<'m>
     /// The request `admitted` as the namespace operation `op`, the one its
     /// row names.
     ///
-    /// A badge with a kind flag (`README.md` § Badge shape), which no row of
-    /// [`driver::TABLE`] admits for an `NS_*` label but a table of another
-    /// badge layout does not tell from a node's, names no node: its low bits
-    /// are an open or session id. It is read as holding no right, so the
-    /// request is refused whatever it asks.
+    /// A badge with a kind flag (`README.md` § Badge shape) names no node: its
+    /// low bits are an open or session id. It is read as holding no right, so
+    /// the request is refused whatever it asks. An open's `NS_STAT`, the one
+    /// `NS_*` request [`driver::TABLE`] admits on such a badge, goes through
+    /// [`Self::resolved`].
     #[must_use]
     pub fn new<Op: Copy>(op: NodeOp, admitted: &ipc::gate::Admitted<'m, Op>) -> Self
     {
@@ -443,6 +443,30 @@ impl<'m> NodeRequest<'m>
         }
     }
 
+    /// The request `admitted` as the namespace operation `op` on `node`, the
+    /// node its cap leads to, with the rights its badge holds: for a server
+    /// that keeps opens. The server resolves the node ([`driver::holder`]), a
+    /// node cap's from the badge and an open cap's from the open, which it
+    /// alone knows; a request on an open that is not live is answered
+    /// [`driver::dead_open`].
+    #[must_use]
+    pub fn resolved<Op: Copy>(
+        op: NodeOp,
+        node: NodeId,
+        admitted: &ipc::gate::Admitted<'m, Op>,
+    ) -> Self
+    {
+        let (_, rights) = badge::unpack(admitted.badge());
+        Self {
+            op,
+            node,
+            rights,
+            label: admitted.label(),
+            words: admitted.words(),
+            data: admitted.data_bytes(),
+        }
+    }
+
     /// The operation the request's row names.
     #[must_use]
     pub const fn op(&self) -> NodeOp
@@ -455,6 +479,13 @@ impl<'m> NodeRequest<'m>
     pub const fn node(&self) -> NodeId
     {
         self.node
+    }
+
+    /// The rights the request acts with.
+    #[must_use]
+    pub const fn rights(&self) -> NamespaceRights
+    {
+        self.rights
     }
 
     /// The first data word: zero when the request carries none.
@@ -526,10 +557,9 @@ impl<'m> NodeRequest<'m>
 /// receive their service-level and file-IO opcodes alongside `NS_*`;
 /// composers like vfsd interpose synthetic-tree fast-paths before
 /// dispatch). A server gates each message on its table, passes an admitted
-/// `NS_*` request here ([`NodeRequest::new`]) and handles every other
-/// operation itself. Backends do not see the wire
-/// layer — they only see decoded `NodeId` / `&[u8]` / `u64`
-/// arguments.
+/// `NS_*` request here ([`NodeRequest::new`], [`NodeRequest::resolved`]) and
+/// handles every other operation itself. Backends do not see the wire layer —
+/// they only see decoded `NodeId` / `&[u8]` / `u64` arguments.
 ///
 /// The rights each operation asks are checked here as well as by a table
 /// that asks them of the badge ([`driver::TABLE`]), since a server whose own
@@ -1016,12 +1046,11 @@ fn walk_path<B: NamespaceBackend>(
 /// [`NsError::OutOfResources`] when `cap_derive_badge` fails.
 fn mint_node_cap(endpoint: u64, node: NodeId, rights: NamespaceRights) -> Result<u64, NsError>
 {
-    // SEND_GRANT lets the holder attach caps to IPC requests through the
-    // node cap (e.g. the session cap and the release-endpoint SEND that travel
-    // in `caps[0]` and `caps[1]` of `FS_OPEN`, or `FS_WRITE_MEMORY`'s source
-    // page), across a mount as on this server. It does not widen authority:
-    // the recipient still validates every received cap. SEND-only would force
-    // the kernel to reject any cap-bearing IPC.
+    // SEND_GRANT lets the holder attach caps to IPC requests through the node
+    // cap (e.g. the session cap that travels in `caps[0]` of `FS_OPEN`, or
+    // `FS_WRITE_MEMORY`'s source page), across a mount as on this server. It
+    // does not widen authority: the recipient still validates every received
+    // cap. SEND-only would force the kernel to reject any cap-bearing IPC.
     syscall::cap_derive_badge(
         endpoint,
         syscall_abi::RIGHTS_EP_SEND_GRANT,
@@ -1105,6 +1134,9 @@ fn handle_readdir<B: NamespaceBackend>(
                 .build()
         }
         Ok(None) => ipc::IpcMessage::new(ipc::fs_labels::END_OF_DIR),
+        // `InvalidOffset` has the code of `END_OF_DIR`, which would end the
+        // client's listing as if it were whole.
+        Err(NsError::InvalidOffset) => ipc::IpcMessage::new(NsError::IoError.as_label()),
         Err(err) => ipc::IpcMessage::new(err.as_label()),
     }
 }
@@ -1298,8 +1330,8 @@ mod tests
     struct ListDir
     {
         entries: &'static [(&'static [u8], u32)],
-        /// Backend index at which `readdir_entry` fails with `IoError`.
-        fail_at: Option<u32>,
+        /// Backend index at which `readdir_entry` fails, and its error.
+        fail_at: Option<(u32, NsError)>,
         /// Value `may_hide_entries` reports.
         hides: bool,
     }
@@ -1313,9 +1345,10 @@ mod tests
 
         fn readdir_entry(&mut self, _dir: NodeId, idx: u32) -> Result<Option<EntryName>, NsError>
         {
-            if self.fail_at == Some(idx)
+            if let Some((at, error)) = self.fail_at
+                && at == idx
             {
-                return Err(NsError::IoError);
+                return Err(error);
             }
             Ok(self.entries.get(idx as usize).map(|&(name, vis)| {
                 EntryName::new(name, NodeKind::File, NamespaceRights::from_raw(vis)).unwrap()
@@ -1441,7 +1474,7 @@ mod tests
         // caller without ADMIN asking for visible index 1 scans through it.
         let mut dir = ListDir {
             entries: MIXED_DIR,
-            fail_at: Some(1),
+            fail_at: Some((1, NsError::IoError)),
             hides: true,
         };
         let r = NamespaceRights::from_raw(rights::READDIR);
@@ -1475,7 +1508,7 @@ mod tests
         // index: index 2 is backend entry 2 with no scan from 0.
         let mut dir = ListDir {
             entries: MIXED_DIR,
-            fail_at: Some(0),
+            fail_at: Some((0, NsError::IoError)),
             hides: false,
         };
         let r = NamespaceRights::from_raw(rights::READDIR);
@@ -1513,13 +1546,46 @@ mod tests
         assert_eq!(handle_readdir(&mut dir, &admitted(&first)).label, 0);
     }
 
+    // Defect caught: a backend's failure answered with the label a client reads
+    // as the end of the directory, so the listing is cut short and no error
+    // shows.
+    #[test]
+    fn readdir_never_answers_a_failure_as_the_end_of_the_directory()
+    {
+        assert_eq!(
+            NsError::InvalidOffset.as_label(),
+            ipc::fs_labels::END_OF_DIR
+        );
+        for (error, label) in [
+            (NsError::InvalidOffset, NsError::IoError.as_label()),
+            (NsError::IoError, NsError::IoError.as_label()),
+            (NsError::Busy, NsError::Busy.as_label()),
+        ]
+        {
+            let mut dir = ListDir {
+                entries: MIXED_DIR,
+                fail_at: Some((0, error)),
+                hides: false,
+            };
+            let mut msg = ipc::IpcMessage::builder(ipc::ns_labels::NS_READDIR)
+                .word(0, 0)
+                .build();
+            msg.badge = pack(NodeId::ROOT, NamespaceRights::from_raw(rights::READDIR));
+            assert_eq!(
+                handle_readdir(&mut dir, &admitted(&msg)).label,
+                label,
+                "{error:?}"
+            );
+        }
+    }
+
     #[test]
     fn readdir_direct_path_reports_end_of_directory_without_scanning()
     {
-        // `fail_at: Some(0)` proves no scan from index 0 happens.
+        // The failure at index 0 proves no scan from it happens.
         let mut dir = ListDir {
             entries: MIXED_DIR,
-            fail_at: Some(0),
+            fail_at: Some((0, NsError::IoError)),
             hides: false,
         };
         let r = NamespaceRights::from_raw(rights::READDIR);
@@ -1531,7 +1597,7 @@ mod tests
     {
         let mut dir = ListDir {
             entries: MIXED_DIR,
-            fail_at: Some(2),
+            fail_at: Some((2, NsError::IoError)),
             hides: false,
         };
         let r = NamespaceRights::from_raw(rights::READDIR);

@@ -78,12 +78,9 @@ fn lookup_request(name: &[u8]) -> IpcMessage
         .build()
 }
 
-/// The labels of the driver protocol that take caps with no data word, and the
-/// most each takes: vfsd serves none on its own nodes.
-const UNSERVED: [(u64, usize); 2] = [
-    (ipc::fs_labels::FS_SESSION, 1),
-    (ipc::fs_labels::FS_OPEN, 2),
-];
+/// The labels of the driver protocol that take one cap and no data word: vfsd
+/// serves neither on its own nodes.
+const UNSERVED: [u64; 2] = [ipc::fs_labels::FS_SESSION, ipc::fs_labels::FS_OPEN];
 
 /// A new endpoint, whose cap holds its only Receive right.
 fn new_endpoint() -> u64
@@ -91,51 +88,40 @@ fn new_endpoint() -> u64
     std::os::seraph::create_endpoint().expect("vfsd_namespace_stray_caps: endpoint creation failed")
 }
 
-/// Send `label` on `dir` carrying the Receive rights of `caps` fresh
-/// endpoints, check that it is answered `fs_errors::UNKNOWN_OPCODE`, and check
-/// that none of the endpoints has a Receive right left once it is.
-fn send_unserved(dir: u64, label: u64, caps: usize, ipc_buf: *mut u64)
+/// Send `label` on `dir` carrying the Receive right of a fresh endpoint, check
+/// that it is answered `fs_errors::UNKNOWN_OPCODE`, and check that the endpoint
+/// has no Receive right left once it is.
+fn send_unserved(dir: u64, label: u64, ipc_buf: *mut u64)
 {
-    let mut probes = Vec::with_capacity(caps);
-    let mut builder = IpcMessage::builder(label);
-    for _ in 0..caps
-    {
-        let ep = new_endpoint();
-        probes.push(
-            syscall::cap_derive(ep, syscall::RIGHTS_EP_SEND)
-                .expect("vfsd_namespace_stray_caps: deriving the probe Send cap failed"),
-        );
-        builder = builder.cap(ep);
-    }
+    let ep = new_endpoint();
+    let probe = syscall::cap_derive(ep, syscall::RIGHTS_EP_SEND)
+        .expect("vfsd_namespace_stray_caps: deriving the probe Send cap failed");
+    let msg = IpcMessage::builder(label).cap(ep).build();
     // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
-    let reply = unsafe { ipc::ipc_call(dir, &builder.build(), ipc_buf) }
+    let reply = unsafe { ipc::ipc_call(dir, &msg, ipc_buf) }
         .unwrap_or_else(|e| panic!("vfsd_namespace_stray_caps: call of {label:#x} failed: {e}"));
     assert_eq!(
         (reply.label, reply.caps().len()),
         (ipc::fs_errors::UNKNOWN_OPCODE, 0),
         "vfsd_namespace_stray_caps: (label, caps) of the reply to {label:#x}"
     );
-    for (slot, probe) in probes.into_iter().enumerate()
-    {
-        // SAFETY: as above.
-        let answer =
-            unsafe { ipc::ipc_call_timeout(probe, &IpcMessage::new(0), ipc_buf, PROBE_BOUND_MS) };
-        assert_eq!(
-            answer.err(),
-            Some(syscall_abi::SyscallError::NoReceiver as i64),
-            "vfsd_namespace_stray_caps: vfsd kept caps[{slot}] of {label:#x}, an endpoint's \
-             Receive right"
-        );
-        let _ = syscall::cap_delete(probe);
-    }
+    // SAFETY: as above.
+    let answer =
+        unsafe { ipc::ipc_call_timeout(probe, &IpcMessage::new(0), ipc_buf, PROBE_BOUND_MS) };
+    assert_eq!(
+        answer.err(),
+        Some(syscall_abi::SyscallError::NoReceiver as i64),
+        "vfsd_namespace_stray_caps: vfsd kept the cap of {label:#x}, an endpoint's Receive right"
+    );
+    let _ = syscall::cap_delete(probe);
 }
 
 /// Mount the data partition over [`SHADOWED_DIR`]; on the synthetic
-/// `/system/config`, send each `NS_*` label and `FS_SESSION` with a cap more than
-/// it takes, and each of [`UNSERVED`] with the caps it takes; then mount the partition at
-/// `/data/owners` again and set the cwd to it. With the data partition named for
-/// `/data/owners` alone ([`data_named_for_data_path`]) nothing can make `/system/config`
-/// synthetic, and the phase is skipped.
+/// `/system/config`, send each `NS_*` label and each of [`UNSERVED`] with a cap
+/// more than it takes, and each of [`UNSERVED`] with the one it takes; then
+/// mount the partition at `/data/owners` again and set the cwd to it. With the
+/// data partition named for `/data/owners` alone ([`data_named_for_data_path`])
+/// nothing can make `/system/config` synthetic, and the phase is skipped.
 fn stray_caps_phase(caps: &Caps)
 {
     assert_ne!(
@@ -177,13 +163,14 @@ fn stray_caps_phase(caps: &Caps)
         ns_labels::NS_STAT,
         ns_labels::NS_READDIR,
         ipc::fs_labels::FS_SESSION,
+        ipc::fs_labels::FS_OPEN,
     ]
     {
         gate.refuses_extra_caps(label);
     }
-    for (label, caps) in UNSERVED
+    for label in UNSERVED
     {
-        send_unserved(config, label, caps, ipc_buf);
+        send_unserved(config, label, ipc_buf);
     }
     let _ = syscall::cap_delete(config);
 

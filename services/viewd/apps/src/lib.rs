@@ -18,6 +18,8 @@
 //!   file beside the file and checks before it keeps them ([`NodeCache`]);
 //!   the only way to the [`Checked`] form a block of such a file is handed
 //!   over in. A file of the seal itself is checked whole ([`SealFile::check`]).
+//! - [`FileCache`]: the store's files the reads go through, held open
+//!   between requests, the last [`FILES_HELD`] used by any client.
 //! - [`action`]: what the app-tree endpoint does with each request the
 //!   fs-driver request gate admits: every operation that would change a tree
 //!   is refused.
@@ -31,6 +33,7 @@
 extern crate alloc;
 
 mod admit;
+mod cache;
 mod check;
 mod index;
 mod node;
@@ -38,7 +41,10 @@ mod node;
 pub mod property;
 mod serve;
 
-pub use admit::{First, PROCMGR_BUSY_WAIT_MS, Precedence, Unadmitted, wait_admitted};
+pub use admit::{
+    First, PROCMGR_BUSY_WAIT_MS, Precedence, REQUEST_DEADLINE_MS, Unadmitted, wait_admitted,
+};
+pub use cache::{FILES_HELD, Failed, FileCache};
 pub use check::{
     Checked, Fault, FileCheck, HeapCache, NodeCache, Sha512Tree, TreeHash, Walk, hash_at,
 };

@@ -15,7 +15,7 @@ virtio/input/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    ├── lib.rs                 # Eventq completion length check (host-tested)
+    ├── lib.rs                 # Eventq completion length, undelivered batches (host-tested)
     ├── main.rs                # Driver entry, PCI bring-up, IPC service loop
     ├── input.rs              # Event virtqueue receive-buffer ring + event struct
     └── decode.rs             # Keycode → keysym tables + modifier-state FSM
@@ -70,6 +70,10 @@ terminal's keyboard loop keeps one pending).
 |---|---|
 | word[0] | event count `n` (`1..=INPUT_MAX_EVENTS_PER_READ`) |
 | word[1 + i] | event `i`, packed by `keysym::pack_event` |
+
+A read's events leave the device's ring for good, so the driver keeps the batch until its reply is
+known to have been delivered. A batch whose reader was gone by then answers the next admitted read,
+ahead of any newer event.
 
 Each packed event carries `keysym` (bits 0-31), the `modifiers` mask (bits
 32-62), and `pressed` (bit 63). Consumers decode with `keysym::unpack_event`.

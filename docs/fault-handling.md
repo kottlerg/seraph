@@ -890,12 +890,14 @@ and `integration::thread_memory` drives the memory calls' copies, text writes, a
 ## Crash Reports
 
 The crash service is a userspace handler of the exception class that reports a process dying on a
-fault to the system log, then ends the faulting thread as the kernel would have, except a page
-fault the pager declined for want of memory, which it may hold until memory is freed or a bounded
-time passes, then resume or decline. It ends the thread by declining the fault
-(`FAULT_REPLY_KILL`), so the thread dies with the same exit reason and the same death flow
-([Process Lifecycle § Process Death](process-lifecycle.md#process-death)). It holds such a fault
-only when its recipe sets a stall, which the shipped recipe does (10 000 ms); a held fault waits
+fault to the system log, then ends the faulting thread as the kernel would have, except that a page
+fault the pager would decline for want of memory may be held first, until memory is freed or a
+bounded time passes, then resumed or forwarded as the pager would have. It ends the thread by
+declining the fault (`FAULT_REPLY_KILL`), so the thread dies with the same exit reason and the same
+death flow ([Process Lifecycle § Process Death](process-lifecycle.md#process-death)). It holds such
+a fault only when its recipe sets a stall, which the shipped recipe does (10 000 ms): the pager then
+redirects the fault to an endpoint the service registered, in place of the forward, so a debugged
+process's and a kernel copy's are held too. A held fault waits
 queued on one of a fixed number of the service's endpoints
 ([`FAULT_REPLY_REDIRECT`](#reply)), so no thread of the service blocks on it and the service goes
 on reporting other faults
@@ -909,7 +911,7 @@ format, the contract the host-side symbolizer reads, in
   creation, badged with the process's badge; every thread the runtime spawns starts with it
   ([Inheritance at thread creation](#inheritance-at-thread-creation)). The virtual-memory class
   stays memmgr's, and memmgr forwards each fault it cannot back ([`FAULT_REPLY_FORWARD`](#reply)),
-  so a page fault reaches the crash service too.
+  or the crash service's hold does, so a page fault reaches the crash service too.
 - **Threads.** Each thread the runtime spawns registers itself with procmgr before it runs its code,
   handing procmgr a cap of itself, and procmgr binds its exception class again under a crash badge
   of the thread's own. The badge of a fault message therefore names the faulting thread, and

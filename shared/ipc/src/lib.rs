@@ -174,8 +174,6 @@ pub mod ns_labels;
 
 pub mod fs_labels;
 
-pub mod fs_release;
-
 pub mod devmgr_labels;
 
 pub mod test_fault_labels;

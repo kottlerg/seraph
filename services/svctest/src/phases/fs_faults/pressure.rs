@@ -103,7 +103,7 @@ pub fn fs_pressure_release_phase(_: &Caps)
     );
     let handle = charge_handle(node, "fs_pressure: charge handle");
     let (session, liveness) = fs_session(file, handle, ipc_buf).expect("fs_pressure: FS_SESSION");
-    let open = fs_open_in(file, session, 0, ipc_buf).expect("fs_pressure: FS_OPEN");
+    let open = fs_open_in(file, session, ipc_buf).expect("fs_pressure: FS_OPEN");
     let mapped = lend_pages(open);
     let filled = cache_fills(&lock(&disk).take_reads());
     recheck_deferred();

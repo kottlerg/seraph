@@ -7,8 +7,8 @@
 //! [`RecvParkSlot`] claim word: a receiver's lock-free park into its CPU's
 //! slot, with its eviction of another endpoint's receiver; a call's local
 //! claim; a call's locked slow path, with its scan of the slots and its
-//! queue as a sender; a remover's claim; an endpoint's drain and dealloc; and
-//! the drain that ends the receives when a Receive capability is freed, with
+//! queue as a sender; a remover's claim; the free of an endpoint's last Receive
+//! capability, its drain and dealloc; and the drain that ends the receives when a Receive capability is freed, with
 //! the free before it and a window between its holds
 //! (core/kernel/docs/ipc-internals.md § Wait Queues).
 //!
@@ -18,11 +18,12 @@
 //! reaches memory at once; any other store waits in the buffer, which
 //! drains in order at steps of its own. The rendezvous's accesses are
 //! `SeqCst` in the kernel, so the model checks the algorithm under them, and
-//! each variant that weakens one loses a wake. Two orderings that TSO gives
+//! each variant that weakens one loses a wake. Three orderings that TSO gives
 //! for nothing, and riscv64 does not, are modelled by their effect: the free's
 //! change of the slot's header, no `SeqCst` access in the kernel, waits in the
-//! buffer until the fence after it, and a header load that is not `SeqCst`
-//! runs before the publish it follows.
+//! buffer until the fence after it; a header load that is not `SeqCst` runs
+//! before the publish it follows; and a close of the header that is not a
+//! Release is seen before the count's decrement that it follows.
 //!
 //! The checked properties: each park episode is claimed at most once, and
 //! only by a claimant of the endpoint it parks on; no final state leaves an
@@ -31,15 +32,16 @@
 //! that loses a receiver to a lock-free claim returns only once the claimant
 //! has pinned it; once a free of a Receive capability and its drain are over,
 //! no call has a receive made through that capability, none waits, and no
-//! receive that waited before the free still does; no step touches a freed
-//! endpoint; no agent waits on a slot
+//! receive that waited before the free still does; no receive whose capability
+//! was the endpoint's last is refused as if another were left; no step touches
+//! a freed endpoint; no agent waits on a slot
 //! in transit while it holds an endpoint lock; and no state but a final one
 //! has no step.
 
 use core::sync::atomic::Ordering::Relaxed;
 use std::collections::HashMap;
 
-use super::{ParkRecord, RecvParkSlot, RecvQueue, Settle};
+use super::{ParkRecord, RecvParkSlot, RecvQueue, Refusal, Settle};
 use crate::sched::thread::ThreadControlBlock;
 
 /// CPUs, slots per CPU, endpoints, and Receive capabilities of the modelled
@@ -103,6 +105,12 @@ struct Protocol
     /// The free's drain raises the endpoint's round once it has visited every
     /// CPU's slot; when false, before it visits the first.
     raise_after_slots: bool,
+    /// A receive on the locked path reads its own capability's header before
+    /// the receivers count; when false, after it.
+    cap_before_count: bool,
+    /// The free's close of the slot's header is a Release, so whoever reads it
+    /// reads the count's decrement; when false it is seen before the decrement.
+    release_close: bool,
 }
 
 impl Protocol
@@ -125,6 +133,8 @@ impl Protocol
         tentative: true,
         recheck_cap_locked: true,
         raise_after_slots: true,
+        cap_before_count: true,
+        release_close: true,
     };
 }
 
@@ -267,6 +277,8 @@ struct Thread
     /// Whether that claimant has delivered: it reached its end, after its
     /// deposit and its wake.
     delivered: bool,
+    /// What its current receive was refused with under the lock.
+    refused: Option<Refusal>,
 }
 
 /// What an agent does.
@@ -293,10 +305,13 @@ enum Role
     {
         t: usize
     },
-    /// The drain of `ep`, and its dealloc after when `dealloc`.
+    /// The free of `cap`, the last Receive capability on `ep`, the drain of
+    /// `ep`, and its dealloc after when `dealloc`.
     Drain
     {
-        ep: usize, dealloc: Free
+        ep: usize,
+        cap: usize,
+        dealloc: Free,
     },
     /// The free of the Receive capability `cap` on `ep`, which has another,
     /// and the drain that ends the endpoint's receives, one a hold.
@@ -411,7 +426,13 @@ enum Pc
         idx: usize,
     },
     PSlowLock,
-    PSlow,
+    /// Under the lock, reading whether the receive may go on: what it has read
+    /// of its capability's header and of the receivers count.
+    PSlow
+    {
+        held: Option<bool>,
+        left: Option<bool>,
+    },
     /// A refused commit's withdrawal of the record.
     PRefused
     {
@@ -472,7 +493,10 @@ enum Pc
         idx: usize,
         stamp: u64,
     },
-    // The drain.
+    // The last capability's free and the drain.
+    /// The free's second write: the header's close, or the count's decrement
+    /// in the variant whose close is seen first.
+    DFreed,
     DLock,
     DPop,
     DHint
@@ -564,7 +588,8 @@ struct State
     cpu_owner: [Option<usize>; CPUS],
     /// Whether each capability is still in its slot, as memory holds it.
     held: [bool; CAPS],
-    /// Whether the free of each capability is over, its drain included.
+    /// Whether the free of each capability that left another on its endpoint
+    /// is over, its drain included.
     ended: [bool; CAPS],
     /// The first property broken.
     bad: Option<&'static str>,
@@ -597,6 +622,7 @@ impl State
                     upcall: false,
                     claimer: None,
                     delivered: false,
+                    refused: None,
                 })
                 .collect(),
             agents: agents
@@ -902,6 +928,10 @@ const NOT_ENDED: &str = "a receive that waited before the free outlasted its dra
 /// was left waiting.
 const STALE_WAITS: &str = "a receive left waiting whose capability has gone";
 
+/// The property that a receive was refused with `Interrupted`, which says that
+/// another Receive capability is left, when its own was the last.
+const LAST_INTERRUPTED: &str = "a receive refused as interrupted whose capability was the last";
+
 /// Who claims a slot's record.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Claim
@@ -980,6 +1010,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             ns.threads[t].pinned = false;
             ns.threads[t].claimer = None;
             ns.threads[t].delivered = false;
+            ns.threads[t].refused = None;
             ns.threads[t].owed = 0;
             if ns.load_receivers(a, ep) == 0 || !ns.load_held(a, ns.threads[t].cap)
             {
@@ -1247,14 +1278,43 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             {
                 return None;
             }
-            Pc::PSlow
+            Pc::PSlow {
+                held: (!p.recheck_cap_locked).then_some(true),
+                left: None,
+            }
         }
-        (Role::Park { t, ep }, Pc::PSlow) =>
+        (Role::Park { t, ep }, Pc::PSlow { held: None, left })
+            if p.cap_before_count || left.is_some() =>
+        {
+            Pc::PSlow {
+                held: Some(ns.load_held(a, ns.threads[t].cap)),
+                left,
+            }
+        }
+        (Role::Park { ep, .. }, Pc::PSlow { held, left: None }) => Pc::PSlow {
+            held,
+            left: Some(ns.load_receivers(a, ep) != 0),
+        },
+        (
+            Role::Park { t, ep },
+            Pc::PSlow {
+                held: Some(held),
+                left: Some(left),
+            },
+        ) =>
         {
             let cap = ns.threads[t].cap;
-            if ns.load_receivers(a, ep) == 0 || (p.recheck_cap_locked && !ns.load_held(a, cap))
+            if let Some(refusal) = Refusal::of(|| held, || left)
             {
-                // NoReceiver or Interrupted: the receive returns.
+                let last = ns
+                    .agents
+                    .iter()
+                    .any(|ag| matches!(ag.role, Role::Drain { cap: c, .. } if c == cap));
+                if last && refusal == Refusal::Interrupted
+                {
+                    ns.fail(LAST_INTERRUPTED);
+                }
+                ns.threads[t].refused = Some(refusal);
             }
             else if ns.eps[ep].senders.is_empty()
             {
@@ -1471,7 +1531,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             | Pc::PSettle { .. }
             | Pc::PReclaim { .. }
             | Pc::PSlowLock
-            | Pc::PSlow
+            | Pc::PSlow { .. }
             | Pc::PRefused { .. }
             | Pc::PBlocked
             | Pc::PResume
@@ -1482,6 +1542,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             | Pc::VLock
             | Pc::VCheck
             | Pc::VClaim { .. }
+            | Pc::DFreed
             | Pc::DLock
             | Pc::DPop
             | Pc::DHint { .. }
@@ -1574,16 +1635,32 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             }
         }
 
-        // The drain of ep: the receivers count goes to zero, then every
-        // waiter is claimed under the lock: the senders, the receivers in the
-        // CPUs' tables, then the queued receivers.
-        (Role::Drain { ep, .. }, Pc::Init) =>
+        // The free of ep's last capability and its drain: the receivers count
+        // goes to zero, the slot's header closes, then every waiter is claimed
+        // under the lock: the senders, the receivers in the CPUs' tables, then
+        // the queued receivers.
+        (Role::Drain { ep, cap, .. }, pc @ (Pc::Init | Pc::DFreed)) =>
         {
             ns.touch(ep);
-            // A read-modify-write in the kernel (the count's decrement), so it
-            // reaches memory at once.
-            ns.store(a, Store::Receivers { ep, count: 0 }, Order::SeqCst);
-            Pc::DLock
+            // The first write is the count's when the close is a Release.
+            if (pc == Pc::Init) == p.release_close
+            {
+                // A read-modify-write in the kernel, so it reaches memory at
+                // once.
+                ns.store(a, Store::Receivers { ep, count: 0 }, Order::SeqCst);
+            }
+            else
+            {
+                ns.store(a, Store::Freed { cap }, Order::Buffered);
+            }
+            if pc == Pc::Init
+            {
+                Pc::DFreed
+            }
+            else
+            {
+                Pc::DLock
+            }
         }
         (Role::Drain { ep, .. }, Pc::DLock) =>
         {
@@ -1700,7 +1777,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
                 None | Some(_) => Pc::DWHint { k: k + 1 },
             }
         }
-        (Role::Drain { ep, dealloc }, Pc::DFree) =>
+        (Role::Drain { ep, dealloc, .. }, Pc::DFree) =>
         {
             if dealloc == Free::Dealloc
             {
@@ -2157,11 +2234,56 @@ fn drain_against_publish() -> State
             (
                 Role::Drain {
                     ep: E0,
+                    cap: 0,
                     dealloc: Free::Keep,
                 },
                 C1,
                 Start::Now,
             ),
+        ],
+    )
+}
+
+/// 6a: 6 with the park's CPU holding a receiver of E0 in its slot, thread 1
+/// through the same capability, so the park takes the locked path.
+fn drain_against_queued_park() -> State
+{
+    State::new(
+        &[(0, E0), (1, E0)],
+        &[
+            (Role::Park { t: 0, ep: E0 }, C0, Start::Now),
+            (
+                Role::Drain {
+                    ep: E0,
+                    cap: 0,
+                    dealloc: Free::Keep,
+                },
+                C1,
+                Start::Now,
+            ),
+        ],
+    )
+    .parked(1, 0, 0)
+}
+
+/// 6a, by a call: 6 with a call on E0 from CPU 2, whose queued caller sends
+/// the park to the locked path.
+fn drain_against_called_park() -> State
+{
+    State::new(
+        &[(0, E0)],
+        &[
+            (Role::Park { t: 0, ep: E0 }, C0, Start::Now),
+            (
+                Role::Drain {
+                    ep: E0,
+                    cap: 0,
+                    dealloc: Free::Keep,
+                },
+                C1,
+                Start::Now,
+            ),
+            (Role::Slow { ep: E0 }, C2, Start::Now),
         ],
     )
 }
@@ -2223,7 +2345,8 @@ fn free_against_eviction(frees: usize) -> State
 
 /// 7 to 9: CPU 0's table is full, X (thread 0, E1) its oldest record and
 /// Y (thread 1, E2) the other; thread 2's park on E0 evicts X, against
-/// `other` on E1 from CPU 1.
+/// `other` on E1 from CPU 1. X receives through capability 1, the others
+/// through 0.
 fn eviction_against(other: Role) -> State
 {
     State::new(
@@ -2233,6 +2356,7 @@ fn eviction_against(other: Role) -> State
             (other, C1, Start::Now),
         ],
     )
+    .through(0, 1)
     .parked(0, 0, 0)
     .parked(1, 0, 1)
 }
@@ -2407,6 +2531,40 @@ fn a_park_without_its_recheck_stays_parked_past_the_drain()
 }
 
 #[test]
+fn a_receive_through_the_last_capability_is_refused_as_with_no_receiver_left()
+{
+    for start in [drain_against_queued_park, drain_against_called_park]
+    {
+        holds(Protocol::KERNEL, start());
+        assert!(reaches(Protocol::KERNEL, start(), |s| {
+            s.threads[0].refused == Some(Refusal::NoReceiver)
+        }));
+        for p in [
+            Protocol {
+                cap_before_count: false,
+                ..Protocol::KERNEL
+            },
+            Protocol {
+                release_close: false,
+                ..Protocol::KERNEL
+            },
+        ]
+        {
+            breaks(p, start(), LAST_INTERRUPTED);
+        }
+    }
+}
+
+#[test]
+fn a_receive_whose_capability_went_with_another_left_is_refused_as_interrupted()
+{
+    assert!(reaches(Protocol::KERNEL, free_against_queued_park(), |s| s
+        .threads[0]
+        .refused
+        == Some(Refusal::Interrupted)));
+}
+
+#[test]
 fn a_freed_capability_leaves_no_receive_made_through_it()
 {
     holds(Protocol::KERNEL, free_against_park());
@@ -2552,6 +2710,7 @@ fn an_eviction_against_the_drain_leaves_no_receiver()
         Protocol::KERNEL,
         eviction_against(Role::Drain {
             ep: E1,
+            cap: 1,
             dealloc: Free::Keep,
         }),
     );
@@ -2563,6 +2722,7 @@ fn an_eviction_against_the_drain_leaves_no_receiver()
         p,
         eviction_against(Role::Drain {
             ep: E1,
+            cap: 1,
             dealloc: Free::Keep,
         }),
         "a waiter left on a drained endpoint",
@@ -2576,6 +2736,7 @@ fn an_eviction_against_the_dealloc_touches_no_freed_endpoint()
         Protocol::KERNEL,
         eviction_against(Role::Drain {
             ep: E1,
+            cap: 1,
             dealloc: Free::Dealloc,
         }),
     );
@@ -2587,6 +2748,7 @@ fn an_eviction_against_the_dealloc_touches_no_freed_endpoint()
         p,
         eviction_against(Role::Drain {
             ep: E1,
+            cap: 1,
             dealloc: Free::Dealloc,
         }),
         "an access to a freed endpoint",
@@ -2670,6 +2832,7 @@ fn a_refused_park_whose_withdrawal_loses_waits_for_the_delivery()
         Protocol::KERNEL,
         refused_park_against(Role::Drain {
             ep: E0,
+            cap: 0,
             dealloc: Free::Keep,
         }),
     );

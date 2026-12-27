@@ -16,8 +16,9 @@
 //! [`OBJECT_RELEASE`] on an object handle ([`OBJECT_HANDLE`]), and every other
 //! label, and the kernel's fault message, on a client badge (kind 0): the
 //! process-management labels on one carrying [`PROCESS_AUTHORITY`], the swap
-//! labels on one carrying [`SWAP_AUTHORITY`], [`QUERY_POOL_STATUS`] on one
-//! carrying [`POOL_STATUS`], and the rest on any. The gate refuses every other
+//! labels on one carrying [`SWAP_AUTHORITY`], [`HOLD_REGISTER`] on one
+//! carrying [`HOLD_AUTHORITY`], [`QUERY_POOL_STATUS`] on one carrying
+//! [`POOL_STATUS`], and the rest on any. The gate refuses every other
 //! request, one of the wrong word or capability count among them, with
 //! [`crate::gate::REQUEST_REFUSED`] and deletes its capabilities; the error
 //! codes below answer the refusals the handlers make on a request's content.
@@ -109,7 +110,7 @@ pub const REGISTER_FLAGS: u64 = REGISTER_PHYS_CLASS
 /// [`REGISTER_PHYS_CLASS`] and [`POOL_STATUS`] with
 /// [`REGISTER_POOL_STATUS`], and no other; `None` when `flags` sets a bit
 /// outside [`REGISTER_FLAGS`]. No process badge it gives rights for carries
-/// [`SWAP_AUTHORITY`] or [`PROCESS_AUTHORITY`].
+/// [`SWAP_AUTHORITY`], [`PROCESS_AUTHORITY`] or [`HOLD_AUTHORITY`].
 #[must_use]
 pub const fn register_rights(flags: u64) -> Option<Rights>
 {
@@ -145,7 +146,7 @@ pub const fn register_rights(flags: u64) -> Option<Rights>
 pub const PHYS_CLASS: Rights = Rights::bit::<0>();
 /// Right of a client badge on memmgr's endpoint, right 1 of kind 0: the
 /// authority to serve the swap labels ([`SWAP_REGISTER`] to
-/// [`SWAP_WANTED`]), the swap service's interface to memmgr's disk tier.
+/// [`SWAP_WANTED`], and [`SWAP_LOST`]), the swap service's interface to memmgr's disk tier.
 /// init mints it over identity 0, and no process badge carries it. Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Badge Discipline.
 pub const SWAP_AUTHORITY: Rights = Rights::bit::<1>();
@@ -167,13 +168,20 @@ pub const POOL_STATUS: Rights = Rights::bit::<2>();
 /// no badge that carries it ([`register_rights`]). Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Badge Discipline.
 pub const PROCESS_AUTHORITY: Rights = Rights::bit::<3>();
+/// Right of a client badge on memmgr's endpoint, right 4 of kind 0: the
+/// authority to receive the faults memmgr declines for want of memory
+/// ([`HOLD_REGISTER`]), so to keep any process's faulting thread waiting, or
+/// resume it. init mints it over identity 0, and no process badge carries it.
+/// Specified in `services/memmgr/docs/ipc-interface.md` § Badge Discipline.
+pub const HOLD_AUTHORITY: Rights = Rights::bit::<4>();
 /// Every right a client badge on memmgr's endpoint may carry: [`PHYS_CLASS`],
-/// [`SWAP_AUTHORITY`], [`POOL_STATUS`] and [`PROCESS_AUTHORITY`]
-/// (docs/capability-model.md § Kind and rights pattern).
+/// [`SWAP_AUTHORITY`], [`POOL_STATUS`], [`PROCESS_AUTHORITY`] and
+/// [`HOLD_AUTHORITY`] (docs/capability-model.md § Kind and rights pattern).
 pub const CLIENT_RIGHTS: Rights = PHYS_CLASS
     .union(SWAP_AUTHORITY)
     .union(POOL_STATUS)
-    .union(PROCESS_AUTHORITY);
+    .union(PROCESS_AUTHORITY)
+    .union(HOLD_AUTHORITY);
 
 /// Kind of a node handle on memmgr's endpoint, kind 1: a SEND whose
 /// identity is a random key naming one budget node, and whose rights are
@@ -317,7 +325,8 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 /// * `data[12]` — `disk_bytes`: the pages of every chunk on disk, the
 ///   subset of `data[10]` the swap service's slots alone hold.
 /// * `data[13]` — `swap_slots_free`: the swap slots registered and not
-///   taken, `0` while no swap service is registered.
+///   taken, `0` while no swap service is registered, and from a
+///   [`SWAP_LOST`] to the next registration.
 /// * `data[14]` — `evictions`: the evictions memmgr has begun, a count, not
 ///   bytes, that only moves up, wrapping. An eviction is the one way a chunk
 ///   leaves the resident state, so a reader that finds the same count
@@ -733,7 +742,7 @@ pub const RESIDENT_PENDING: u64 = 1;
 /// Notify right memmgr sends `data[1]` on when [`MAKE_RESIDENT`] posts a slot
 /// word for the swap service to take with [`SWAP_WANTED`]; `data[1]` is always
 /// sent, nonzero with `caps[1]` and ignored without it. A registration
-/// replaces the one before it and ends every write in flight, each writing
+/// replaces the one before it and ends the write in flight, its
 /// chunk staying in memmgr, compressed on its store runs or raw on its runs.
 /// Reply: `SUCCESS` with `data[0]` the slots memmgr uses; `INVALID_ARGUMENT`
 /// when `caps[0]` is no endpoint cap, the count is 0 or below a slot ever
@@ -750,8 +759,9 @@ pub const SWAP_REGISTER: u64 = 22;
 /// tag). Reply: `SUCCESS` with `data[0]` the
 /// slot, `data[1]` its byte count and `data[2]` its slot word, the word a
 /// fault on the chunk is redirected with, or an error code; `caps[0]` moved
-/// back on every reply. Specified in `services/memmgr/docs/ipc-interface.md`
-/// § Label 23: `SWAP_TAKE`.
+/// back on every reply. One write is in flight at most: a take before the
+/// [`SWAP_DONE`] of the last is `INVALID_ARGUMENT`. Specified in
+/// `services/memmgr/docs/ipc-interface.md` § Label 23: `SWAP_TAKE`.
 pub const SWAP_TAKE: u64 = 23;
 /// Swap authority only: end the write of a slot [`SWAP_TAKE`] named.
 /// `data[0]` the slot, `data[1]` 0 when the slot is written, else nonzero.
@@ -760,11 +770,14 @@ pub const SWAP_TAKE: u64 = 23;
 pub const SWAP_DONE: u64 = 24;
 /// Swap authority only: hand memmgr a slot's bytes, read back for a fault
 /// redirected to the swap service or ahead of one. `data[0]` the slot word
-/// of the redirect or of [`SWAP_TAKE`]'s reply, `caps[0]` a Memory cap
-/// holding the slot's bytes from offset 0. memmgr checks the tag, decrypts,
-/// and makes the chunk resident. Reply: `SUCCESS`; `RESTORE_DECLINED` with
-/// `data[0]` the decline word the swap service forwards the held fault
-/// with; or `RESTORE_STALE` for a word that names no chunk on disk, after
+/// of the redirect or of [`SWAP_TAKE`]'s reply, `data[1]` nonzero when a
+/// fault the swap service holds waits on the restore and 0 for one made ahead
+/// of a fault, `caps[0]` a Memory cap holding the slot's bytes from offset 0.
+/// memmgr checks the tag, decrypts, and makes the chunk resident. Reply:
+/// `SUCCESS`; `RESTORE_DECLINED` with `data[0]` the decline word the swap
+/// service forwards the held fault with; or `RESTORE_STALE` for a word that
+/// names no chunk on disk, and for a restore a held fault waits on that memmgr
+/// has no memory for while a hold is registered ([`HOLD_REGISTER`]), after
 /// which the swap service resumes the held fault; `caps[0]` moved back on
 /// every reply.
 /// Specified in `services/memmgr/docs/ipc-interface.md` § Label 25:
@@ -1222,6 +1235,81 @@ pub const PRESSURE_DRAW_SHORT: usize = 2;
 /// Words of a [`QUERY_PRESSURE`] reply.
 pub const PRESSURE_WORDS: usize = 3;
 
+/// Hold authority only ([`HOLD_AUTHORITY`]): register the endpoint memmgr
+/// redirects each fault to that it declines for want of memory (decline codes
+/// 6, 7, 8 and 11). `caps[0]` a SEND on that endpoint; `caps[1]` a SEND on
+/// memmgr's endpoint of the registering process's own, whose badge names the
+/// process: memmgr redirects none of its faults, and drops the registration
+/// when it dies. No words. A registration replaces the one before it. Reply:
+/// `SUCCESS`, or `INVALID_ARGUMENT`, both capabilities deleted. Each redirect's
+/// data word 0 is a [`HoldFault`]. Specified in
+/// `services/memmgr/docs/ipc-interface.md` § Label 41: `HOLD_REGISTER`.
+pub const HOLD_REGISTER: u64 = 41;
+
+/// Swap authority only: the swap service's partition is lost, so nothing can
+/// be written to a slot any more. No words. No slot is free from then until
+/// the next [`SWAP_REGISTER`]: [`SWAP_TAKE`] replies `SWAP_FULL`, and
+/// memmgr admits no commitment against the slots. The chunks on disk and the
+/// write in flight stay, the write ended with [`SWAP_DONE`] as any other.
+/// Reply: `SUCCESS`. Specified in `services/memmgr/docs/ipc-interface.md`
+/// § Label 42: `SWAP_LOST`.
+pub const SWAP_LOST: u64 = 42;
+
+/// Bits of a hold word the decline code takes, below the process's identity.
+const HOLD_CODE_BITS: u32 = 16;
+const _: () = core::assert!(HOLD_CODE_BITS + crate::badge::IDENTITY_BITS == u64::BITS);
+
+/// What data word 4 of a fault delivered on a [`HOLD_REGISTER`] endpoint says,
+/// the word 0 of memmgr's redirect: the decline code in bits 0 to 15 and
+/// memmgr's identity of the faulting process in bits 16 to 63. Both are
+/// memmgr's: the identity is that of the process badge memmgr minted
+/// ([`REGISTER_PROCESS`]), which tells one process from another and names it to
+/// nothing but memmgr, and the process chooses neither. The word is memmgr's
+/// as far as no one but memmgr can send on the endpoint, which its receiver
+/// sees to by giving a SEND on it to memmgr alone (docs/fault-handling.md
+/// § Fault Message).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HoldFault
+{
+    /// memmgr's identity of the faulting process.
+    pub process: u64,
+    /// The code memmgr would have declined the fault with.
+    pub code: u16,
+}
+
+impl HoldFault
+{
+    /// The fault of the process whose memmgr badge is `badge`, declined with
+    /// `code`.
+    #[must_use]
+    pub const fn of(badge: crate::badge::Badge, code: u16) -> Self
+    {
+        Self {
+            process: badge.identity(),
+            code,
+        }
+    }
+
+    /// The redirect's data word. The identity's bits past the 48 a badge holds
+    /// are dropped.
+    #[must_use]
+    pub const fn word(self) -> u64
+    {
+        (self.process << HOLD_CODE_BITS) | self.code as u64
+    }
+
+    /// The fault `word` says.
+    #[must_use]
+    pub const fn from_word(word: u64) -> Self
+    {
+        let [low, high, ..] = word.to_le_bytes();
+        Self {
+            process: word >> HOLD_CODE_BITS,
+            code: u16::from_le_bytes([low, high]),
+        }
+    }
+}
+
 /// The coarse pool status a [`QUERY_PRESSURE`] reply carries, which
 /// [`pressure_reply`] writes and [`decode_pressure`] reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1350,6 +1438,10 @@ pub enum MemmgrOp
     SwapRestore,
     /// [`SWAP_WANTED`].
     SwapWanted,
+    /// [`SWAP_LOST`].
+    SwapLost,
+    /// [`HOLD_REGISTER`].
+    HoldRegister,
     /// [`NODE_SET_MAX`].
     NodeSetMax,
     /// [`NODE_CREATE`].
@@ -1421,7 +1513,7 @@ const fn row(
 /// each destination cap, and [`FILL_REGION`] two words for each chunk. A
 /// phys-class caller of [`SEAL_OBJECT`] is refused by the handler, since no
 /// row requires a right to be absent.
-const ROWS: [Row<MemmgrOp>; 41] = [
+const ROWS: [Row<MemmgrOp>; 43] = [
     fault_row(MemmgrOp::Fault, Kind::CLIENT, Need::Nothing),
     row(
         MemmgrOp::Request,
@@ -1668,7 +1760,7 @@ const ROWS: [Row<MemmgrOp>; 41] = [
         SWAP_RESTORE,
         Kind::CLIENT,
         Need::Every(SWAP_AUTHORITY),
-        Count::exactly(1),
+        Count::exactly(2),
         Count::exactly(1),
     ),
     row(
@@ -1678,6 +1770,22 @@ const ROWS: [Row<MemmgrOp>; 41] = [
         Need::Every(SWAP_AUTHORITY),
         Count::exactly(0),
         Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::SwapLost,
+        SWAP_LOST,
+        Kind::CLIENT,
+        Need::Every(SWAP_AUTHORITY),
+        Count::exactly(0),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::HoldRegister,
+        HOLD_REGISTER,
+        Kind::CLIENT,
+        Need::Every(HOLD_AUTHORITY),
+        Count::exactly(0),
+        Count::exactly(2),
     ),
     row(
         MemmgrOp::NodeSetMax,
@@ -1749,7 +1857,7 @@ const ROWS: [Row<MemmgrOp>; 41] = [
 pub const TABLE: Table<MemmgrOp, BadgeLayout> = Table::new(&ROWS);
 
 /// Every label memmgr serves.
-pub const LABELS: [u64; 40] = [
+pub const LABELS: [u64; 42] = [
     REQUEST_MEMORY_CAPS,
     RELEASE_MEMORY_CAPS,
     REGISTER_PROCESS,
@@ -1790,6 +1898,8 @@ pub const LABELS: [u64; 40] = [
     MARK_NO_LEND,
     QUERY_RESIDENCY,
     QUERY_PRESSURE,
+    HOLD_REGISTER,
+    SWAP_LOST,
 ];
 
 const _: () = core::assert!(
@@ -1818,7 +1928,7 @@ mod proofs
     /// decided by the first check of memmgr's table that fails
     /// (`property::request_gate_holds`). The longest loop is the byte compare
     /// of the admitted request's 6 data words with the message's, 48 bytes, so
-    /// an unwind bound of 50 covers it, the search of the table's 41 rows and
+    /// an unwind bound of 50 covers it, the search of the table's 43 rows and
     /// the walks of the 4 capabilities.
     #[kani::proof]
     #[kani::unwind(50)]
@@ -1847,6 +1957,14 @@ mod proofs
     {
         let words: [u64; 4] = kani::any();
         property::memmgr::memmgr_pressure_holds(&words);
+    }
+
+    /// A hold word carries the badge's identity and the code, and nothing else
+    /// of the badge. No loop.
+    #[kani::proof]
+    fn a_hold_word_carries_the_identity_and_the_code()
+    {
+        property::memmgr::hold_word_holds(kani::any(), kani::any());
     }
 }
 
@@ -1891,8 +2009,9 @@ mod tests
     }
 
     // Defect caught: a label served to a process without the authority it
-    // needs: a process-management label to any client, the swap labels to a
-    // process, the machine's memory shape to a session's process.
+    // needs: a process-management label to any client, the swap labels or the
+    // hold's registration to a process, the machine's memory shape to a
+    // session's process.
     #[test]
     fn each_client_right_admits_its_own_labels_and_no_right_the_rest()
     {
@@ -1908,17 +2027,19 @@ mod tests
             MARK_NO_LEND,
             QUERY_RESIDENCY,
         ];
-        const SWAP: [u64; 5] = [
+        const SWAP: [u64; 6] = [
             SWAP_REGISTER,
             SWAP_TAKE,
             SWAP_DONE,
             SWAP_RESTORE,
             SWAP_WANTED,
+            SWAP_LOST,
         ];
         for (right, labels) in [
             (PROCESS_AUTHORITY, &PROCESS[..]),
             (SWAP_AUTHORITY, &SWAP[..]),
             (POOL_STATUS, &[QUERY_POOL_STATUS][..]),
+            (HOLD_AUTHORITY, &[HOLD_REGISTER][..]),
         ]
         {
             let others = Rights::from_raw(CLIENT_RIGHTS.raw() & !right.raw()).unwrap();
@@ -2037,7 +2158,7 @@ mod tests
 
     // Defect caught: a register flag minting a right it does not name, an
     // unknown flag registered rather than refused, or a process badge minted
-    // with the swap or the process authority.
+    // with the swap, the process or the hold authority.
     #[test]
     fn register_flags_mint_their_rights_alone()
     {
@@ -2063,7 +2184,29 @@ mod tests
             let rights = register_rights(flag);
             assert_eq!(rights.is_some(), REGISTER_FLAGS & flag != 0, "bit {bit}");
             let rights = rights.unwrap_or(Rights::NONE);
-            assert!(!rights.intersects(SWAP_AUTHORITY.union(PROCESS_AUTHORITY)));
+            let authorities = SWAP_AUTHORITY
+                .union(PROCESS_AUTHORITY)
+                .union(HOLD_AUTHORITY);
+            assert!(!rights.intersects(authorities));
+        }
+    }
+
+    // Defect caught: the code's bits running into the identity's, so one
+    // process's faults count as another's, or a right or the kind of the badge
+    // carried into the word.
+    #[test]
+    fn a_hold_word_keeps_the_identity_and_the_code_apart()
+    {
+        for identity in [0, 1, 0xffff, 0x8000_0000_0001, crate::badge::IDENTITY_MASK]
+        {
+            let badge = Badge::new(Kind::CLIENT, PHYS_CLASS, identity).unwrap();
+            for code in [0, 6, 11, u16::MAX]
+            {
+                let fault = HoldFault::of(badge, code);
+                assert_eq!((fault.process, fault.code), (identity, code));
+                assert_eq!(fault.word(), identity * 0x1_0000 + u64::from(code));
+                assert_eq!(HoldFault::from_word(fault.word()), fault);
+            }
         }
     }
 

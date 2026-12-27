@@ -14,7 +14,7 @@ use ipc::IpcMessage;
 use ipc::gate::Admitted;
 use ipc::serve::Reply;
 use namespace_protocol::OpenRef;
-use namespace_protocol::driver::{self, DriverOp};
+use namespace_protocol::driver::{self, DriverOp, WriteAt};
 use syscall_abi::{PAGE_SIZE, RIGHTS_MEM_MAP};
 use viewd_tmpfs::NodeRef;
 
@@ -78,10 +78,12 @@ impl Tmpfs
         }
     }
 
-    /// `FS_WRITE`: the payload at the offset; the bytes written in word 0.
+    /// `FS_WRITE`: the payload at the offset, or at the file's end for an
+    /// append; the bytes written in word 0, and for an append the new end in
+    /// word 1.
     pub(super) fn write(&self, request: &Request<'_, '_>, reply: &mut Reply)
     {
-        let (offset, bytes) = match driver::decode_write(request.admitted)
+        let (at, bytes) = match driver::decode_write(request.admitted)
         {
             Ok(write) => write,
             Err(code) =>
@@ -90,30 +92,33 @@ impl Tmpfs
                 return;
             }
         };
-        match self.write_bytes(request, offset, bytes)
+        match self.write_bytes(request, at, bytes)
         {
-            Ok(()) => reply.set(
-                IpcMessage::builder(ipc::fs_errors::SUCCESS)
-                    .word(0, bytes.len() as u64)
-                    .build(),
-            ),
+            Ok(end) => reply.set(driver::written_reply(at, bytes.len(), end).build()),
             Err(code) => reply.set_status(code),
         }
     }
 
-    /// Write `bytes` at `offset` into the file `request` names: the
-    /// `fs_errors` code of a refusal.
-    fn write_bytes(&self, request: &Request<'_, '_>, offset: u64, bytes: &[u8]) -> Result<(), u64>
+    /// Write `bytes` at `at` into the file `request` names: where they end, or
+    /// the `fs_errors` code of a refusal. The trees' lock is held from the read
+    /// of the file's size to the write, so an append leaves no gap and
+    /// overwrites nothing.
+    fn write_bytes(&self, request: &Request<'_, '_>, at: WriteAt, bytes: &[u8])
+    -> Result<u64, u64>
     {
         let file = node_ref(request.node).ok_or(ipc::fs_errors::INVALID_BADGE)?;
-        self.trees()
-            .apply(file.tree, |tree, src| tree.write(src, file, offset, bytes))
+        self.trees().apply(file.tree, |tree, src| {
+            let offset = at.offset(tree.stat(src, file)?.size);
+            tree.write(src, file, offset, bytes)?;
+            Ok(offset.saturating_add(bytes.len() as u64))
+        })
     }
 
-    /// `FS_WRITE_MEMORY`: the run of the source page the request's cap names
-    /// at the offset, read once into viewd's heap before any of it is written
-    /// (docs/coding-standards.md § Peer-Writable Memory); the bytes
-    /// written in word 0. The source page goes back in every reply.
+    /// `FS_WRITE_MEMORY`: the run of the source page the request's cap names at
+    /// the offset, or at the file's end for an append, read once into viewd's
+    /// heap before any of it is written (docs/coding-standards.md §
+    /// Peer-Writable Memory); answered as `FS_WRITE` is. The source page goes
+    /// back in every reply.
     pub(super) fn write_memory(&self, request: &Request<'_, '_>, reply: &mut Reply)
     {
         let caps = request.admitted.caps();
@@ -128,12 +133,12 @@ impl Tmpfs
                 return Err(ipc::fs_errors::IO_ERROR);
             }
             let bytes = self.copy_in(source, run.page_offset, run.count)?;
-            self.write_bytes(request, run.offset, &bytes)?;
-            Ok(run.count)
+            let end = self.write_bytes(request, run.at, &bytes)?;
+            Ok(driver::written_reply(run.at, run.count, end))
         });
         let mut builder = match written
         {
-            Ok(count) => IpcMessage::builder(ipc::fs_errors::SUCCESS).word(0, count as u64),
+            Ok(answer) => answer,
             Err(code) => IpcMessage::builder(code),
         };
         if source != 0

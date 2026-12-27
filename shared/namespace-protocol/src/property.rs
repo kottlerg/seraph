@@ -176,28 +176,41 @@ fn driver_holds(label: u64, badge: u64, data: &[u64])
         DriverOp::ReadMemory =>
         {
             assert_eq!(opcode, fs::FS_READ_MEMORY);
-            assert_eq!(decode_read_memory(&admitted).is_ok(), word(1) != 0);
+            let expected = match word(1)
+            {
+                0 => Err(ipc::fs_errors::BAD_MEMORY_OFFSET),
+                cookie => Ok((word(0), cookie)),
+            };
+            assert_eq!(decode_read_memory(&admitted), expected);
         }
         DriverOp::Write =>
         {
             assert_eq!(opcode, fs::FS_WRITE);
             let held = (1..=504).contains(&length) && 8 + length <= bytes.len();
-            match decode_write(&admitted)
-            {
-                Ok((offset, payload)) =>
-                {
-                    assert!(held && offset == word(0));
-                    assert_eq!(Some(payload), bytes.get(8..8 + length));
-                }
-                Err(_) => assert!(!held),
-            }
+            let expected = write_place(label, word(0))
+                .filter(|_| held)
+                .and_then(|at| Some((at, bytes.get(8..8 + length)?)))
+                .ok_or(ipc::fs_errors::INVALID_ARGUMENT);
+            assert_eq!(decode_write(&admitted), expected);
         }
         DriverOp::WriteMemory =>
         {
             assert_eq!(opcode, fs::FS_WRITE_MEMORY);
             let fits =
                 word(1) >= 1 && word(2) <= 4096 && Some(word(1)) <= 4096u64.checked_sub(word(2));
-            assert_eq!(decode_write_memory(&admitted).is_ok(), fits);
+            let read = decode_write_memory(&admitted)
+                .map(|run| (run.at, run.count as u64, run.page_offset as u64));
+            let expected = if fits
+            {
+                write_place(label, word(0))
+                    .map(|at| (at, word(1), word(2)))
+                    .ok_or(ipc::fs_errors::INVALID_ARGUMENT)
+            }
+            else
+            {
+                Err(ipc::fs_errors::BAD_MEMORY_OFFSET)
+            };
+            assert_eq!(read, expected);
         }
         op @ (DriverOp::Create
         | DriverOp::Remove
@@ -208,7 +221,11 @@ fn driver_holds(label: u64, badge: u64, data: &[u64])
             named_holds(op, label, length, bytes, &admitted);
         }
         DriverOp::Rename => rename_holds(opcode, data, bytes, &admitted),
-        DriverOp::Node(op) => assert_eq!(opcode, node_label(op)),
+        DriverOp::Node(op) =>
+        {
+            assert_eq!(opcode, node_label(op));
+            node_request_holds(op, badge, &admitted);
+        }
         DriverOp::Endpoint(EndpointOp::Add) => assert_eq!(opcode, fs::FS_ADD_SESSION_ENDPOINT),
         DriverOp::Endpoint(EndpointOp::End) => assert_eq!(opcode, fs::FS_END_SESSION_ENDPOINT),
         DriverOp::Mount
@@ -225,6 +242,52 @@ fn driver_holds(label: u64, badge: u64, data: &[u64])
     }
 }
 
+/// Where a write of `label` whose first word is `word` goes (fs-driver protocol
+/// § Label 4): that offset, or with bit 32 the file's end, the word then 0;
+/// `None` for an append that names an offset.
+const fn write_place(label: u64, word: u64) -> Option<driver::WriteAt>
+{
+    match ((label >> 32) & 1, word)
+    {
+        (0, offset) => Some(driver::WriteAt::Offset(offset)),
+        (_, 0) => Some(driver::WriteAt::End),
+        _ => None,
+    }
+}
+
+/// The dispatcher's reading of an admitted `NS_*` request of `op` on a cap of
+/// `badge` (README § Badge shape, § `NS_STAT`): a node cap's node and rights;
+/// an open cap's, which only `NS_STAT` comes on, no right as a node's, so its
+/// open's id is acted on as no node, and the open's rights on the node the
+/// server resolved.
+fn node_request_holds(
+    op: crate::NodeOp,
+    badge: u64,
+    admitted: &ipc::gate::Admitted<'_, driver::DriverOp>,
+)
+{
+    use crate::NodeRequest;
+
+    let fields = BadgeFields::of(badge);
+    let rights = NamespaceRights::from_raw(fields.rights);
+    let as_node = NodeRequest::new(op, admitted);
+    if !fields.open
+    {
+        assert_eq!(as_node.node().raw(), fields.node);
+        assert_eq!(as_node.rights(), rights);
+        return;
+    }
+    assert_eq!(
+        op,
+        crate::NodeOp::Stat,
+        "an open cap carried another request"
+    );
+    assert_eq!(as_node.rights(), NamespaceRights::NONE);
+    let node = NodeId::from_raw_truncated(!fields.node);
+    let as_open = NodeRequest::resolved(op, node, admitted);
+    assert_eq!((as_open.node(), as_open.rights()), (node, rights));
+}
+
 /// The label of the namespace operation `op`.
 const fn node_label(op: crate::NodeOp) -> u64
 {
@@ -239,10 +302,11 @@ const fn node_label(op: crate::NodeOp) -> u64
     }
 }
 
-/// The two names `driver::decode_rename` reads of an admitted `FS_RENAME`
-/// of label opcode `opcode`, data words `data` and data bytes `bytes`: as
-/// long as the first two words say, within the bound, the bytes after those
-/// words, and each a name the protocol admits.
+/// The two names `driver::decode_rename` reads of an admitted `FS_RENAME` of
+/// label opcode `opcode`, data words `data` and data bytes `bytes`: the bytes
+/// after the first two words, each as long as its word says, exactly when the
+/// two are within the bound and the bytes and each is a name the protocol
+/// admits, and refused `INVALID_ARGUMENT` otherwise.
 fn rename_holds(
     opcode: u64,
     data: &[u64],
@@ -252,13 +316,17 @@ fn rename_holds(
 {
     assert_eq!(opcode, ipc::fs_labels::FS_RENAME);
     let word = |at: usize| data.get(at).copied().unwrap_or(0);
-    if let Ok((from, to)) = driver::decode_rename(admitted)
-    {
-        assert!(from.len() as u64 == word(0) && to.len() as u64 == word(1));
-        assert!(from.len().saturating_add(to.len()) <= 496);
-        assert_eq!(Some(from), bytes.get(16..from.len().saturating_add(16)));
-        assert!(validate_name(from).is_ok() && validate_name(to).is_ok());
-    }
+    let expected = word(0)
+        .checked_add(word(1))
+        .filter(|&total| total <= 496)
+        .and_then(|_| {
+            let from_end = usize::try_from(word(0)).ok()?.checked_add(16)?;
+            let to_end = usize::try_from(word(1)).ok()?.checked_add(from_end)?;
+            Some((bytes.get(16..from_end)?, bytes.get(from_end..to_end)?))
+        })
+        .filter(|(from, to)| validate_name(from).is_ok() && validate_name(to).is_ok())
+        .ok_or(ipc::fs_errors::INVALID_ARGUMENT);
+    assert_eq!(driver::decode_rename(admitted), expected);
 }
 
 /// What an admitted request's badge names (README § Badge shape): the
@@ -508,6 +576,8 @@ fn served(opcode: u64) -> Option<Served>
     const LENGTH: u64 = 0xFFFF_0000;
     /// `FS_CREATE`'s two flags, which `FS_MKDIR`'s decoder refuses.
     const FLAGS: u64 = 0b11 << 32;
+    /// A write's append flag.
+    const APPEND: u64 = 1 << 32;
     /// `FS_UNMOUNT`'s force flag.
     const FORCE: u64 = 1 << 16;
 
@@ -535,22 +605,21 @@ fn served(opcode: u64) -> Option<Served>
     {
         ns::NS_LOOKUP => fields(LENGTH, words(1, 64, node(rights::LOOKUP))),
         ns::NS_FORWARD => fields(LENGTH, words(1, 64, node(0))),
-        ns::NS_STAT => node(rights::STAT),
+        ns::NS_STAT => either(rights::STAT),
         ns::NS_READDIR => words(1, 1, node(rights::READDIR)),
         fs::FS_MOUNT => service,
         fs::FS_UNMOUNT => fields(FORCE, service),
         fs::FS_ADD_SESSION_ENDPOINT => caps(2, words(1, 1, service)),
         fs::FS_END_SESSION_ENDPOINT => words(1, 1, service),
-        fs::FS_SESSION => caps(1, node(0)),
-        fs::FS_OPEN => caps(2, node(0)),
+        fs::FS_SESSION | fs::FS_OPEN => caps(1, node(0)),
         fs::FS_CLOSE => opened(0),
         fs::FS_READ => words(2, 2, either(rights::READ)),
         fs::FS_READ_MEMORY => words(2, 2, opened(rights::READ)),
         fs::FS_RELEASE_MEMORY => words(1, 1, opened(0)),
-        fs::FS_WRITE => fields(LENGTH, words(1, 64, either(rights::WRITE))),
-        fs::FS_WRITE_MEMORY => caps(1, words(3, 3, either(rights::WRITE))),
+        fs::FS_WRITE => fields(LENGTH | APPEND, words(1, 64, either(rights::WRITE))),
+        fs::FS_WRITE_MEMORY => fields(APPEND, caps(1, words(3, 3, either(rights::WRITE)))),
         fs::FS_TRUNCATE => words(1, 1, either(rights::WRITE)),
-        fs::FS_CREATE => caps(2, named(LENGTH | FLAGS, node(rights::MUTATE_DIR))),
+        fs::FS_CREATE => caps(1, named(LENGTH | FLAGS, node(rights::MUTATE_DIR))),
         fs::FS_MKDIR => named(LENGTH | FLAGS, node(rights::MUTATE_DIR)),
         fs::FS_REMOVE | fs::FS_BIND | fs::FS_MKFIFO => named(LENGTH, node(rights::MUTATE_DIR)),
         fs::FS_RENAME => words(2, 64, node(rights::MUTATE_DIR)),

@@ -395,8 +395,8 @@ therefore keeps its name and states that it has one, and logd asks for it again:
 - **Recovery.** On `NAME_UNKNOWN` the sender sends `STREAM_REGISTER_NAME` with its
   kept name, then the refused message once more with the bit clear, which logd
   accepts whatever its table holds. The message is refused at most once, so it costs
-  at most three calls, the two after the first only when logd answered, each under
-  the sender's log-call bound ([shared/log](../../../shared/log/README.md)), and it
+  at most three calls, the two after the first only when logd answered, all within
+  the sender's one bound on a message ([shared/log](../../../shared/log/README.md) § Bounds), and it
   is rendered under the name the registration restored. A registration that fails
   leaves that one message rendered as `[?]`; the sender's next message is refused
   and tries again.
@@ -1207,7 +1207,7 @@ window times the slowest holding writer's last time per entry, clamped to 1 ms a
 Nothing of a refused message is consumed. A sender whose window is empty is never refused, and
 neither are the kernel's records nor logd's own lines. The refusal allocates nothing, logs nothing
 and calls nothing, so a sender that resends at once costs logd a receive and a reply. The log
-library sleeps the hint and sends the message again while its call bound has room, and
+library sleeps the hint and sends the message again while its bound on the message has room, and
 drops it, counted, past that; a process that has set `set_no_wait` (procmgr) drops it at once
 ([shared/log/README.md](../../../shared/log/README.md)). A line sent through
 `std::os::seraph::log::emit_line` is handed back to its sender instead, uncounted, for the sender to

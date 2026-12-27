@@ -11,10 +11,12 @@
 //! path as the sibling input driver. Drives
 //! the device's port 0 through its receive queue (virtqueue 0) and transmit
 //! queue (virtqueue 1), without `VIRTIO_CONSOLE_F_MULTIPORT`, and serves the
-//! serial protocol ([`serial_labels`]) on its service endpoint: a write
-//! sends the bytes through the transmit queue, a read drains what the
-//! receive queue holds, and an RX-notify registration has the
-//! interrupt-service thread signal the client's notification.
+//! serial protocol ([`serial_labels`]) on two endpoints, each with a thread
+//! and a queue of its own. The main thread serves the service endpoint: a
+//! write sends the bytes through the transmit queue. The receive thread serves
+//! the receive side ([`receive_side`]): a read drains what the receive queue
+//! holds, and an RX-notify registration has the interrupt-service thread
+//! signal the client's notification. A read never waits behind a write.
 //!
 //! devmgr hands the endpoint only to a holder of the `debug-port` class SEND
 //! (`devmgr_labels::QUERY_DEVICE`): this is the debug port, not a
@@ -23,13 +25,14 @@
 //! transport.
 
 use ipc::gate::gate;
+use ipc::serial_labels::{MESSAGE_BYTES, TX_STALL_MS};
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, devmgr_labels, memmgr_errors, memmgr_labels, serial_errors, serial_labels};
 use std::os::seraph::{StartupInfo, reserve_pages, startup_info};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use syscall_abi::PAGE_SIZE;
-use virtio_console::RxQueue;
+use virtio_console::{RxQueue, Transmit};
 use virtio_core::bootstrap::{DeliveredDevice, DeviceInterrupt};
 use virtio_core::pci::PciTransport;
 use virtio_core::virtqueue::{self, SplitVirtqueue};
@@ -94,10 +97,7 @@ const RX_BUFFER_LEN: u32 = 512;
 const RX_BUFFER_BYTES: usize = RX_BUFFER_LEN as usize;
 const _: () = assert!(RX_BUFFERS as u64 * RX_BUFFER_LEN as u64 <= PAGE_SIZE);
 
-/// The most bytes one serial-protocol message carries in either direction:
-/// `MSG_DATA_WORDS_MAX` words of 8 bytes.
-const MAX_MESSAGE_BYTES: usize = syscall_abi::MSG_DATA_WORDS_MAX * 8;
-const _: () = assert!(RX_BUFFER_BYTES == MAX_MESSAGE_BYTES);
+const _: () = assert!(RX_BUFFER_BYTES == MESSAGE_BYTES);
 
 /// The transmit queue's size: one write is in flight at a time.
 const TX_QUEUE_SIZE: u16 = 1;
@@ -371,6 +371,18 @@ struct Queue
     notify_off: u16,
 }
 
+#[expect(
+    clippy::non_send_fields_in_send_ty,
+    reason = "`SplitVirtqueue` does not say that its rings are its own; this queue's are, as \
+              the comment below says"
+)]
+// SAFETY: `vq`'s raw pointers, all that keeps a `Queue` from being `Send`,
+// reach its ring memory alone, whose mapping belongs to the process and lasts
+// as long, and which `setup_queue` allocates for this queue and hands to
+// nothing else but the device. So a move of the queue to another thread moves
+// the driver's only access to it.
+unsafe impl Send for Queue {}
+
 /// Set up virtqueue `index` at no more than `wanted` entries: size it against
 /// the device's maximum, allocate and map its rings, program them, route the
 /// queue to the driver's `interrupt` ([`PciTransport::route_queue`]), and
@@ -437,26 +449,40 @@ fn setup_queue(
 
 // ── Runtime ─────────────────────────────────────────────────────────────────
 
-/// The driver's device state, owned by the service loop.
-struct Console
+/// The receive side: the receive queue and the bytes it delivered, owned by
+/// the receive thread.
+struct Receiver
 {
+    /// The receive thread's own transport over the register window; it rings
+    /// the receive queue's doorbell alone.
     transport: PciTransport,
     rx: Queue,
-    tx: Queue,
     /// The receive buffers' page; buffer `i` is at `i * RX_BUFFER_BYTES`.
     rx_buffers: DmaPages,
     /// Descriptor head to receive-buffer index, for the buffers posted.
     rx_slot_for_head: [u16; RX_BUFFERS as usize],
-    /// The transmit buffer's page.
-    tx_buffer: DmaPages,
     received: Received,
+    /// The client's RX notification, 0 until one is registered, shared with the
+    /// interrupt-service thread; `None` when no interrupt is bound, and so
+    /// nothing would signal it.
+    rx_notify: Option<Arc<Mutex<u64>>>,
+}
+
+/// The transmit side: the transmit queue and its one buffer, owned by the main
+/// thread.
+struct Transmitter
+{
+    transport: PciTransport,
+    tx: Queue,
+    /// The transmit buffer's page. The device reads it from [`Self::send`]
+    /// until it completes the transmission, so it is written only while none is
+    /// in flight.
+    tx_buffer: DmaPages,
+    /// The head of the transmission in flight.
+    in_flight: Option<u16>,
     /// Signalled by the interrupt-service thread on each interrupt of the
     /// device; a write waits on it for its completion.
     wake: u64,
-    /// Whether an interrupt is bound and the interrupt-service thread runs.
-    interrupts: bool,
-    /// The client's RX notification, shared with the interrupt-service thread.
-    rx_notify: Arc<Mutex<u64>>,
 }
 
 /// Receive buffer `slot`'s offset in the receive page.
@@ -467,8 +493,46 @@ fn rx_buffer_offset(slot: u16) -> u64
     u64::from(slot).saturating_mul(u64::from(RX_BUFFER_LEN))
 }
 
-impl Console
+impl Receiver
 {
+    /// The receive side over the queue `rx`, with every buffer of
+    /// `rx_buffers` the queue takes posted; the device is not yet notified.
+    fn new(
+        transport: PciTransport,
+        rx: Queue,
+        rx_buffers: DmaPages,
+        rx_notify: Option<Arc<Mutex<u64>>>,
+    ) -> Box<Self>
+    {
+        let mut receiver = Box::new(Self {
+            transport,
+            rx,
+            rx_buffers,
+            rx_slot_for_head: [0; RX_BUFFERS as usize],
+            received: Received::new(),
+            rx_notify,
+        });
+        for slot in 0..receiver.rx.vq.queue_size()
+        {
+            receiver.post_rx(slot);
+        }
+        receiver
+    }
+
+    /// Notify the device of the posted buffers and start the receive thread,
+    /// which serves `receive`. Ends the process when it cannot be started.
+    fn start(self: Box<Self>, receive: u64)
+    {
+        self.transport.notify(self.rx.index, self.rx.notify_off);
+        if std::thread::Builder::new()
+            .spawn(move || self.run(receive))
+            .is_err()
+        {
+            std::os::seraph::log!(error: "receive thread not started");
+            ipc::setup_failure::exit();
+        }
+    }
+
     /// Post receive buffer `slot` to the receive queue.
     fn post_rx(&mut self, slot: u16)
     {
@@ -532,38 +596,96 @@ impl Console
         }
     }
 
-    /// Send `bytes` (at most [`MAX_MESSAGE_BYTES`]) through the transmit
-    /// queue and wait until the device has taken them. The wait has no
-    /// bound: like a UART's transmit register, the port takes bytes as fast
-    /// as its far end does.
-    fn write(&mut self, bytes: &[u8])
+    /// Take the received bytes, up to one reply.
+    fn read(&mut self) -> IpcMessage
     {
-        if bytes.is_empty()
-        {
-            return;
-        }
-        let n = bytes.len().min(MAX_MESSAGE_BYTES);
-        // At most MAX_MESSAGE_BYTES, so the conversion cannot fail.
-        let len = u32::try_from(n).unwrap_or(0);
-        // SAFETY: the transmit page is mapped writable for the driver's life
-        // and holds MAX_MESSAGE_BYTES; no transmission is in flight, since
-        // the previous write waited for its completion, so the device is not
-        // reading it.
-        unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.tx_buffer.va as *mut u8, n);
-        }
-        let Some(head) = self.tx.vq.add_chain(&[(self.tx_buffer.addr, len, false)])
+        self.drain_rx();
+        let mut buf = [0u8; MESSAGE_BYTES];
+        let n = self.received.pop(&mut buf);
+        // A read may have left buffers the queue had no room for; take them
+        // now that it has.
+        self.drain_rx();
+        serial_labels::received(buf.get(..n).unwrap_or(&buf))
+    }
+
+    /// Have the interrupt-service thread signal `notification` on each
+    /// interrupt from now on, replacing (and deleting) an earlier one. Refused
+    /// when no interrupt is bound, since nothing would signal it, or when the
+    /// registration carried no notification the driver may signal; the earlier
+    /// one stays.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the `rx_notify` guard is held over the delete of the replaced cap, so the \
+                  interrupt-service thread never signals a slot that is deleted or reused"
+    )]
+    fn register_rx_notify(&self, notification: Option<u64>) -> IpcMessage
+    {
+        let Some(notification) = notification
         else
         {
-            return;
+            return IpcMessage::new(serial_errors::REGISTER_FAILED);
         };
-        self.transport.notify(self.tx.index, self.tx.notify_off);
+        let Some(client) = &self.rx_notify
+        else
+        {
+            let _ = syscall::cap_delete(notification);
+            return IpcMessage::new(serial_errors::REGISTER_FAILED);
+        };
+        // The lock is held across the delete, so the interrupt-service thread
+        // never sends on the old cap's slot once it is deleted or reused.
+        let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
+        let old = core::mem::replace(&mut *client, notification);
+        if old != 0
+        {
+            let _ = syscall::cap_delete(old);
+        }
+        IpcMessage::new(serial_errors::SUCCESS)
+    }
+
+    /// Serve the receive side for the driver's life.
+    fn run(mut self: Box<Self>, receive: u64) -> !
+    {
+        serve_endpoint(receive, |msg, reply| {
+            reply.set(match gate(&serial_labels::RECEIVE_TABLE, msg)
+            {
+                Ok(admitted) => match admitted.op()
+                {
+                    serial_labels::ReceiveOp::Read => self.read(),
+                    serial_labels::ReceiveOp::RegisterRxNotify =>
+                    {
+                        self.register_rx_notify(serial_labels::rx_notification(&admitted))
+                    }
+                },
+                Err(refused) => refused.reply(),
+            });
+        })
+    }
+}
+
+impl Transmit for Transmitter
+{
+    /// Wait on the used ring for the transmission in flight, for
+    /// [`TX_STALL_MS`]. The device is looked at once more after the bound.
+    fn settle(&mut self) -> bool
+    {
+        let Some(head) = self.in_flight
+        else
+        {
+            return true;
+        };
+        let start = Instant::now();
         loop
         {
+            let over = start.elapsed() >= Duration::from_millis(TX_STALL_MS);
             match self.tx.vq.poll_used()
             {
-                Ok(Some((done, _))) if done == head => return,
-                // Another element (none is outstanding but this write's) or
+                Ok(Some((done, _))) if done == head =>
+                {
+                    self.in_flight = None;
+                    return true;
+                }
+                _ if over => return false,
+                // Another element (none is outstanding but this one's) or
                 // one naming no posted chain: consumed; look again.
                 Ok(Some(_)) | Err(_) =>
                 {}
@@ -575,85 +697,30 @@ impl Console
         }
     }
 
-    /// Serve the request `msg` the gate admits, or refuse it, and leave the
-    /// reply in `out`.
-    fn handle(&mut self, msg: &IpcMessage, out: &mut Reply)
+    /// Copy `bytes` (at most [`MESSAGE_BYTES`]) to the transmit buffer and
+    /// post it.
+    fn send(&mut self, bytes: &[u8]) -> bool
     {
-        let admitted = match gate(&serial_labels::TABLE, msg)
+        let n = bytes.len().min(MESSAGE_BYTES);
+        // At most MESSAGE_BYTES, so the conversion cannot fail.
+        let len = u32::try_from(n).unwrap_or(0);
+        if self.in_flight.is_some()
         {
-            Ok(admitted) => admitted,
-            Err(refused) =>
-            {
-                out.set(refused.reply());
-                return;
-            }
-        };
-        out.set(match admitted.op()
-        {
-            serial_labels::Op::Write => match serial_labels::decode_write(&admitted)
-            {
-                // The write waits until the device has taken the bytes, so
-                // it answers a request that asks for that
-                // (`SERIAL_WRITE_SENT`) as any other.
-                Ok(request) =>
-                {
-                    self.write(request.bytes);
-                    IpcMessage::new(serial_errors::SUCCESS)
-                }
-                Err(code) => IpcMessage::new(code),
-            },
-            serial_labels::Op::Read =>
-            {
-                self.drain_rx();
-                let mut buf = [0u8; MAX_MESSAGE_BYTES];
-                let n = self.received.pop(&mut buf);
-                // A read may have left buffers the queue had no room for; take
-                // them now that it has.
-                self.drain_rx();
-                // `n` is at most MAX_MESSAGE_BYTES, so the length fits its 16 bits.
-                IpcMessage::builder(serial_errors::SUCCESS | ((n as u64) << 16))
-                    .bytes(0, buf.get(..n).unwrap_or(&buf))
-                    .build()
-            }
-            // 0 when the request's transfer delivered no notification.
-            serial_labels::Op::RegisterRxNotify =>
-            {
-                self.register_rx_notify(admitted.caps().first().copied().unwrap_or(0))
-            }
-        });
-    }
-
-    /// Have the interrupt-service thread signal `notification` on each
-    /// interrupt from now on, replacing (and deleting) an earlier one.
-    /// Refused when no interrupt is bound, since nothing would signal it,
-    /// or when no notification came.
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the `rx_notify` guard is held over the delete of the replaced cap, so the \
-                  interrupt-service thread never signals a slot that is deleted or reused"
-    )]
-    fn register_rx_notify(&mut self, notification: u64) -> IpcMessage
-    {
-        if !self.interrupts || notification == 0
-        {
-            if notification != 0
-            {
-                let _ = syscall::cap_delete(notification);
-            }
-            return IpcMessage::new(serial_errors::REGISTER_FAILED);
+            return false;
         }
-        // The lock is held across the delete, so the interrupt-service thread
-        // never sends on the old cap's slot once it is deleted or reused.
-        let mut client = self
-            .rx_notify
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let old = core::mem::replace(&mut *client, notification);
-        if old != 0
-        {
-            let _ = syscall::cap_delete(old);
+        // SAFETY: the transmit page is mapped writable for the driver's life
+        // and holds MESSAGE_BYTES; no transmission is in flight, so the
+        // device is not reading it.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.tx_buffer.va as *mut u8, n);
         }
-        IpcMessage::new(serial_errors::SUCCESS)
+        self.in_flight = self.tx.vq.add_chain(&[(self.tx_buffer.addr, len, false)]);
+        if self.in_flight.is_none()
+        {
+            return false;
+        }
+        self.transport.notify(self.tx.index, self.tx.notify_off);
+        true
     }
 }
 
@@ -775,15 +842,30 @@ fn start_interrupts(
     }
 }
 
-fn service_loop(service_ep: u64, ipc_buf: *mut u64, console: &mut Console) -> !
+// ── Endpoints ───────────────────────────────────────────────────────────────
+
+/// Make the receive side, the endpoint the read operations are served on,
+/// beneath the driver's service endpoint in the derivation tree
+/// (`SYS_CAP_CREATE`'s anchor), so devmgr's revoke of the service endpoint at
+/// the driver's withdrawal takes it and every client's SEND on it.
+fn receive_side(service_ep: u64) -> Option<u64>
 {
-    std::os::seraph::log!("ready");
+    std::os::seraph::object_slab_retype(std::os::seraph::endpoint_retype_bytes()?, |slab| {
+        syscall::cap_create_endpoint_anchored(slab, service_ep).ok()
+    })
+}
+
+/// Serve `endpoint`, whose one receiver the calling thread is, for the
+/// driver's life: `handle` leaves each request's answer in the reply.
+fn serve_endpoint(endpoint: u64, mut handle: impl FnMut(&IpcMessage, &mut Reply)) -> !
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut reply = Reply::new();
     loop
     {
-        // SAFETY: ipc_buf is the registered IPC buffer page.
-        let msg = match unsafe { next_request(service_ep, &mut reply, ipc_buf) }
+        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+        let msg = match unsafe { next_request(endpoint, &mut reply, ipc_buf) }
         {
             Ok(msg) => msg,
             Err(e) =>
@@ -793,11 +875,23 @@ fn service_loop(service_ep: u64, ipc_buf: *mut u64, console: &mut Console) -> !
             }
         };
         guard.on_success();
-        console.handle(&msg, &mut reply);
+        handle(&msg, &mut reply);
     }
 }
 
 // ── Entry point ─────────────────────────────────────────────────────────────
+
+/// Declare this process undebuggable to procmgr
+/// (`procmgr_labels::DECLARE_NO_DEBUG`), before it spawns a thread: the GDB
+/// stub talks to its host through this driver, so a stub attached to it would
+/// stop the threads it then waits on for every packet. A refusal leaves it
+/// debuggable.
+fn declare_no_debug(procmgr: u64, ipc_buf: *mut u64)
+{
+    let request = IpcMessage::new(ipc::procmgr_labels::DECLARE_NO_DEBUG);
+    // SAFETY: ipc_buf is the registered IPC buffer page.
+    let _ = unsafe { ipc::ipc_call(procmgr, &request, ipc_buf) };
+}
 
 fn main() -> !
 {
@@ -810,18 +904,7 @@ fn main() -> !
     )]
     let ipc_buf = info.ipc_buffer.cast::<u64>();
 
-    // The GDB stub talks to its host through this driver, so a stub attached
-    // to it would stop the thread it then waits on for every packet: declare
-    // this process undebuggable before it spawns a thread
-    // (`procmgr_labels::DECLARE_NO_DEBUG`). A refusal leaves it debuggable.
-    // SAFETY: ipc_buf is the registered IPC buffer page.
-    let _ = unsafe {
-        ipc::ipc_call(
-            info.procmgr_endpoint,
-            &ipc::IpcMessage::new(ipc::procmgr_labels::DECLARE_NO_DEBUG),
-            ipc_buf,
-        )
-    };
+    declare_no_debug(info.procmgr_endpoint, ipc_buf);
 
     let Some(caps) = bootstrap_caps(info, ipc_buf)
     else
@@ -870,49 +953,58 @@ fn main() -> !
         std::os::seraph::log!(error: "wake notification not created");
         syscall::thread_exit();
     };
-    let rx_notify = Arc::new(Mutex::new(0));
-
-    let mut console = Console {
-        transport,
-        rx,
-        tx,
-        rx_buffers,
-        rx_slot_for_head: [0; RX_BUFFERS as usize],
-        tx_buffer,
-        received: Received::new(),
-        wake,
-        interrupts: interrupt.is_some(),
-        rx_notify,
-    };
-    for slot in 0..console.rx.vq.queue_size()
+    let Some(receive) = receive_side(caps.service_ep)
+    else
     {
-        console.post_rx(slot);
-    }
-    console
-        .transport
+        std::os::seraph::log!(error: "receive endpoint not created");
+        syscall::thread_exit();
+    };
+    let rx_notify = interrupt.map(|_| Arc::new(Mutex::new(0)));
+
+    let receiver = Receiver::new(
+        PciTransport::new(window_va, &layout),
+        rx,
+        rx_buffers,
+        rx_notify.clone(),
+    );
+    transport
         .set_status(STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK);
 
     // The interrupt is optional: with none (devmgr delivered none, or the
     // device refused a queue's MSI-X vector), a write's wait is a timed poll
     // and a client's RX wait relies on its own bounded timeout.
-    if let Some(interrupt) = interrupt
+    if let Some((interrupt, rx_notify)) = interrupt.zip(rx_notify.as_ref())
     {
         std::os::seraph::log!(debug: "interrupt: {}", interrupt.describe());
-        start_interrupts(interrupt, window_va, &layout, wake, &console.rx_notify);
+        start_interrupts(interrupt, window_va, &layout, wake, rx_notify);
     }
     else
     {
         std::os::seraph::log!(warn: "no interrupt delivered, polling the queues");
     }
-    console
-        .transport
-        .notify(console.rx.index, console.rx.notify_off);
+    receiver.start(receive);
 
     // SAFETY: ipc_buf is the registered IPC buffer.
     if let Err(e) = unsafe { ipc::report_driver_ready(caps.devmgr_ep, ipc_buf) }
     {
         std::os::seraph::log!(error: "DRIVER_READY failed, {e}");
-        syscall::thread_exit();
+        // The receive thread runs: end the process, so it goes with it and
+        // devmgr sees the driver die.
+        ipc::setup_failure::exit();
     }
-    service_loop(caps.service_ep, ipc_buf, &mut console);
+    std::os::seraph::log!("ready");
+    let mut transmitter = Transmitter {
+        transport,
+        tx,
+        tx_buffer,
+        in_flight: None,
+        wake,
+    };
+    serve_endpoint(caps.service_ep, |msg, reply| {
+        // The write waits until the device has taken the bytes, so it answers a
+        // request that asks for that (`SERIAL_WRITE_SENT`) as any other.
+        serial_labels::serve(msg, receive, reply, |write| {
+            virtio_console::write(&mut transmitter, write.bytes)
+        });
+    })
 }

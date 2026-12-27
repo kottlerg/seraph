@@ -18,7 +18,15 @@
 
 use std::time::Instant;
 
+use svctest_fixtures::apps::{LEADER_APP, LEADER_ENTRY};
+
+use super::fs_lent_pages::{IMAGE_BYTES, image_read_fits_its_max};
 use super::sessiond::{POLL, ROOT_DEATH_WAIT, Session, answers, hold_roots, serves_a_directory};
+use crate::ipc_util::fs::{
+    dead_open_refuses_stat, fs_close, fs_create, fs_open, fs_remove, fs_write_inline,
+    opens_append_and_stat, second_open_cap_refused,
+};
+use crate::ipc_util::ns::{ns_lookup, ns_readdir, ns_stat};
 
 /// The services layer's profile whose sessions keep their owner's storage in
 /// memory (`rootfs/system/config/sessiond/tests/scratch.profile`).
@@ -43,12 +51,107 @@ fn run(session: &mut Session, line: &str, printed: &str, phase: &str)
     session.expect(printed, phase);
 }
 
+/// Check that the server of the view's writable trees, of whose roots `tree` is
+/// one, and the server of its app trees each refuse an `FS_OPEN` that carries a
+/// second capability, and what each answers to an open's `NS_STAT` and to an
+/// image's read.
+fn servers_answer_opens(view: u64, tree: u64, phase: &str)
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let rights = u64::from(namespace_protocol::NamespaceRights::ALL.raw());
+    let (apps, _, _) = crate::ipc_util::ns::ns_lookup(view, b"apps", rights, ipc_buf)
+        .unwrap_or_else(|e| panic!("{phase}: NS_LOOKUP of apps on the view replied {e:#x}"));
+    // `/apps` is the view's own directory; each app's tree under it is the app
+    // server's.
+    let (app, _, _) = crate::ipc_util::ns::ns_lookup(apps, LEADER_APP.as_bytes(), rights, ipc_buf)
+        .unwrap_or_else(|e| panic!("{phase}: NS_LOOKUP of apps/{LEADER_APP} replied {e:#x}"));
+    second_open_cap_refused(tree, "the view's tree server", phase, ipc_buf);
+    second_open_cap_refused(app, "the view's app server", phase, ipc_buf);
+    app_open_stats(app, phase, ipc_buf);
+    image_reads_fit_their_max(tree, app, phase, ipc_buf);
+    for cap in [apps, app]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+}
+
+/// Check `NS_STAT` on an open of the first file the app tree `app` lists: what
+/// it answers on the file's node, and `NotFound` once the open is closed.
+fn app_open_stats(app: u64, phase: &str, ipc_buf: *mut u64)
+{
+    let file = namespace_protocol::NodeKind::File as u64;
+    let name = (0..)
+        .map_while(|at| ns_readdir(app, at, ipc_buf).expect("NS_READDIR on an app tree"))
+        .find_map(|(kind, name)| (kind == file).then_some(name))
+        .unwrap_or_else(|| panic!("{phase}: the app tree lists no file"));
+    let rights = u64::from(namespace_protocol::NamespaceRights::ALL.raw());
+    let (node, _, size) = ns_lookup(app, &name, rights, ipc_buf)
+        .unwrap_or_else(|e| panic!("{phase}: NS_LOOKUP of an app's file replied {e:#x}"));
+    let open = fs_open(node, ipc_buf)
+        .unwrap_or_else(|e| panic!("{phase}: FS_OPEN of an app's file replied {e:#x}"));
+    let stat = ns_stat(open, ipc_buf);
+    assert_eq!(
+        stat,
+        ns_stat(node, ipc_buf),
+        "{phase}: an app file's NS_STAT"
+    );
+    assert!(
+        stat.is_ok_and(|(len, _, kind)| len == size && kind == file),
+        "{phase}: NS_STAT on an open of an app's file of {size} bytes replied {stat:?}"
+    );
+    assert_eq!(fs_close(open, ipc_buf), ipc::fs_errors::SUCCESS);
+    dead_open_refuses_stat(open, "the view's app server", phase, ipc_buf);
+    for cap in [open, node]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+}
+
+/// A read of an image at the max procmgr sets for it
+/// ([`image_read_fits_its_max`]), of a file written in the tmpfs tree `tree`
+/// and of the executable of the app whose tree `app` is.
+fn image_reads_fit_their_max(tree: u64, app: u64, phase: &str, ipc_buf: *mut u64)
+{
+    let name = b"image.bin";
+    let chunk = [0x5Au8; 256];
+    let (file, _) = fs_create(tree, name, ipc_buf)
+        .unwrap_or_else(|e| panic!("{phase}: FS_CREATE in a tmpfs tree replied {e:#x}"));
+    for at in (0..IMAGE_BYTES).step_by(chunk.len())
+    {
+        assert_eq!(
+            fs_write_inline(file, at as u64, &chunk, ipc_buf),
+            Ok(chunk.len() as u64),
+            "{phase}: a write of a tmpfs file at {at}"
+        );
+    }
+    image_read_fits_its_max(file, "a tmpfs tree", ipc_buf);
+    fs_remove(tree, name, ipc_buf)
+        .unwrap_or_else(|e| panic!("{phase}: FS_REMOVE in a tmpfs tree replied {e:#x}"));
+
+    let rights = u64::from(namespace_protocol::NamespaceRights::ALL.raw());
+    let (bin, _, _) = ns_lookup(app, b"bin", rights, ipc_buf)
+        .unwrap_or_else(|e| panic!("{phase}: NS_LOOKUP of an app's bin replied {e:#x}"));
+    let (program, _, _) = ns_lookup(bin, LEADER_ENTRY.as_bytes(), rights, ipc_buf)
+        .unwrap_or_else(|e| panic!("{phase}: NS_LOOKUP of an app's program replied {e:#x}"));
+    image_read_fits_its_max(program, "an app tree", ipc_buf);
+    for cap in [file, bin, program]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+}
+
 /// A session of the operator profile, whose owner storage is on disk:
 ///
 /// - its leader writes a file in `/temp` and reads it back, writes one in
 ///   `/scratch` and one in `/runtime`, and each tree lists its own file
 ///   alone, so no tree is another's directory; the `/temp` file removed
 ///   reads as missing;
+/// - the server of these trees, and the one of the view's app trees, each
+///   refuse an `FS_OPEN` that carries a second capability, and each answers
+///   `NS_STAT` on an open and serves a file of several pages at the max
+///   procmgr sets for the read of an image;
+/// - two opens and two `File`s of one file in `/temp` append in turn and see
+///   each other's changes, as on fatfs;
 /// - the root of each tree, walked to from the view's root, serves a
 ///   directory while the session runs, and none answers once the session
 ///   has ended: sessiond revoked the original of the view service's tmpfs
@@ -79,6 +182,9 @@ fn trees_apart(operator: u64, phase: &str)
         );
         cap
     });
+    servers_answer_opens(view, roots[0], phase);
+    opens_append_and_stat(roots[0], "the view's tree server", phase, ipc_buf);
+    super::fs_std::files_of_one_file_in(roots[0], phase);
     let _ = syscall::cap_delete(view);
     run(
         &mut session,

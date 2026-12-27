@@ -18,7 +18,8 @@
 //! `UNMAP`, the domain's `BLOCK`, or at once when it refuses the request. A
 //! firmware-reserved range `MAP_RESERVED` installs at its own address, and an
 //! interrupt file's page `MAP_MSI` installs at its own, carry no cap and stand
-//! until the domain's `BLOCK`. A unit whose backend reports
+//! until the domain's `BLOCK`. A range devmgr's replay installs by its physical
+//! address (`MAP_HELD`) carries none either, and `UNMAP` withdraws it. A unit whose backend reports
 //! a timeout is treated as failed: every later request on it is refused with
 //! `HARDWARE_TIMEOUT`. Interrupt remapping (`REMAP_SETUP`, `REMAP_SET`,
 //! `REMAP_CLEAR`) spans every unit: the service checks each entry's handle,
@@ -28,7 +29,8 @@
 //! A driver devmgr restarts adopts its units ([`Units::adopting`]): devmgr
 //! replays every domain it holds, naming in each `ATTACH` the handle and
 //! domain ID the function held before ([`Service::handle`] takes exactly
-//! those), and then sends `COMMIT` once, which the backend carries out
+//! those) and in each `MAP_HELD` a range it reached, taken only until the
+//! commit, and then sends `COMMIT` once, which the backend carries out
 //! ([`Backend::commit`]).
 //!
 //! [`serve`] receives on the service endpoint for the rest of the driver's
@@ -207,6 +209,9 @@ enum Kind
     /// A `MAP` range, and the cap over its frames the driver keeps while it
     /// stands.
     Mapped(u64),
+    /// A `MAP_HELD` range, whose frames devmgr holds and no cap of the
+    /// driver's covers.
+    Held,
     /// A firmware-reserved range (`MAP_RESERVED`), which no cap covers and
     /// no `UNMAP` withdraws.
     Reserved,
@@ -238,7 +243,17 @@ impl Range
         match self.kind
         {
             Kind::Mapped(cap) => Some(cap),
-            Kind::Reserved | Kind::MsiFile => None,
+            Kind::Held | Kind::Reserved | Kind::MsiFile => None,
+        }
+    }
+
+    /// Whether `UNMAP` withdraws the range.
+    fn unmaps(&self) -> bool
+    {
+        match self.kind
+        {
+            Kind::Mapped(_) | Kind::Held => true,
+            Kind::Reserved | Kind::MsiFile => false,
         }
     }
 }
@@ -283,6 +298,24 @@ pub struct Service<B: Backend, C: CapOps>
     /// The driver adopts its units and has not yet committed its tables
     /// (`COMMIT`).
     uncommitted: bool,
+}
+
+/// The access a request's access word names; `INVALID_REQUEST` for a word that
+/// is zero or sets a bit other than the two access bits.
+fn access_of(word: u64) -> Result<Access, u64>
+{
+    if word == 0 || word & !ACCESS_MASK != 0
+    {
+        return Err(iommu_errors::INVALID_REQUEST);
+    }
+    if word & ACCESS_DEVICE_WRITE != 0
+    {
+        Ok(Access::ReadWrite)
+    }
+    else
+    {
+        Ok(Access::Read)
+    }
 }
 
 /// An `iommu_errors` code for a backend failure.
@@ -430,6 +463,7 @@ impl<B: Backend, C: CapOps> Service<B, C>
             Op::RemapSet => self.remap_set(w(0), [w(1), w(2), w(3), w(4)]),
             Op::RemapClear => self.remap_clear(w(0)),
             Op::Commit => self.commit(),
+            Op::MapHeld => self.map_held([w(0), w(1), w(2), w(3), w(4)]),
         };
         IpcMessage::new(done.err().unwrap_or(iommu_errors::SUCCESS))
     }
@@ -567,18 +601,7 @@ impl<B: Backend, C: CapOps> Service<B, C>
     {
         let invalid = iommu_errors::INVALID_REQUEST;
         let index = self.domain_index(handle)?;
-        if access == 0 || access & !ACCESS_MASK != 0
-        {
-            return Err(invalid);
-        }
-        let access = if access & ACCESS_DEVICE_WRITE != 0
-        {
-            Access::ReadWrite
-        }
-        else
-        {
-            Access::Read
-        };
+        let access = access_of(access)?;
         let mem = self.caps.memory(cap).ok_or(invalid)?;
         let needed = match access
         {
@@ -596,6 +619,26 @@ impl<B: Backend, C: CapOps> Service<B, C>
             return Err(iommu_errors::OUT_OF_RESOURCES);
         }
         self.install(index, iova, mem.len, Kind::Mapped(cap), (mem.phys, access))
+    }
+
+    /// Install again a range devmgr holds (`MAP_HELD`), `[domain, IOVA,
+    /// access, physical address, length]`, with no cap: only while the driver
+    /// adopts its units and has not committed.
+    fn map_held(&mut self, words: [u64; 5]) -> Result<(), u64>
+    {
+        let invalid = iommu_errors::INVALID_REQUEST;
+        let [handle, iova, access, phys, len] = words;
+        if !self.uncommitted
+        {
+            return Err(invalid);
+        }
+        let index = self.domain_index(handle)?;
+        let access = access_of(access)?;
+        if phys & (PAGE_SIZE - 1) != 0 || phys.checked_add(len).is_none()
+        {
+            return Err(invalid);
+        }
+        self.install(index, iova, len, Kind::Held, (phys, access))
     }
 
     /// Install the firmware-reserved range of `len` bytes at `base` in the
@@ -705,7 +748,11 @@ impl<B: Backend, C: CapOps> Service<B, C>
             .find(|(_, r)| r.iova == iova)
             .ok_or(iommu_errors::NO_MAPPING)?;
         let len = range.len;
-        let cap = range.cap().ok_or(invalid)?;
+        if !range.unmaps()
+        {
+            return Err(invalid);
+        }
+        let cap = range.cap();
         self.unit_ok(unit)?;
         let record = self.domains.get_mut(index).ok_or(invalid)?;
         if let Err(e) = self.backend.unmap(&mut record.domain, iova, len)
@@ -713,7 +760,10 @@ impl<B: Backend, C: CapOps> Service<B, C>
             return Err(self.backend_failure(unit, e));
         }
         record.ranges.swap_remove(at);
-        self.caps.delete(cap);
+        if let Some(cap) = cap
+        {
+            self.caps.delete(cap);
+        }
         Ok(())
     }
 
@@ -1495,6 +1545,90 @@ mod tests
         );
         assert_eq!(deleted(&s), [3]);
         assert_eq!(ask(&mut s, &unmap).label, iommu_errors::NO_MAPPING);
+    }
+
+    fn map_held(s: &mut Service<Fake, FakeCaps>, words: [u64; 5]) -> u64
+    {
+        ask(s, &req(iommu_labels::MAP_HELD, &words, &[])).label
+    }
+
+    const PHYS: u64 = 0x8000_0000;
+
+    // Defect caught: a range with no cap taken outside a restart's replay,
+    // where nothing but devmgr's word names its frames.
+    #[test]
+    fn a_held_range_is_taken_only_while_the_driver_adopts()
+    {
+        let commit = req(iommu_labels::COMMIT, &[], &[]);
+        let mut s = service();
+        let d = domain(&mut s);
+        let held = [d, 0x10_0000, ACCESS_DEVICE_READ, PHYS, 2 * PAGE_SIZE];
+        assert_eq!(map_held(&mut s, held), iommu_errors::INVALID_REQUEST);
+
+        let mut s = service_starting(Start::Adopt);
+        assert_eq!(domain(&mut s), d);
+        assert_eq!(map_held(&mut s, held), iommu_errors::SUCCESS);
+        assert_eq!(
+            s.domains[0].domain.ranges,
+            [(0x10_0000, PHYS, 2 * PAGE_SIZE, Access::Read)]
+        );
+        assert_eq!(ask(&mut s, &commit).label, iommu_errors::SUCCESS);
+        let next = [d, 0x20_0000, RW, PHYS, PAGE_SIZE];
+        assert_eq!(map_held(&mut s, next), iommu_errors::INVALID_REQUEST);
+        assert_eq!(s.domains[0].ranges.len(), 1);
+    }
+
+    #[test]
+    fn a_held_range_goes_at_its_unmap_or_its_domains_block_and_deletes_no_cap()
+    {
+        let mut s = service_starting(Start::Adopt);
+        let d = domain(&mut s);
+        for iova in [0x10_0000, 0x20_0000]
+        {
+            assert_eq!(map_held(&mut s, [d, iova, RW, PHYS, PAGE_SIZE]), 0);
+        }
+        assert_eq!(ask(&mut s, &req(iommu_labels::COMMIT, &[], &[])).label, 0);
+        let unmap = req(iommu_labels::UNMAP, &[d, 0x10_0000], &[]);
+        assert_eq!(ask(&mut s, &unmap).label, iommu_errors::SUCCESS);
+        assert_eq!(
+            s.domains[0].domain.ranges,
+            [(0x20_0000, PHYS, PAGE_SIZE, Access::ReadWrite)]
+        );
+        assert_eq!(ask(&mut s, &unmap).label, iommu_errors::NO_MAPPING);
+        let block = req(iommu_labels::BLOCK, &[d], &[]);
+        assert_eq!(ask(&mut s, &block).label, iommu_errors::SUCCESS);
+        assert_eq!(deleted(&s), [] as [u64; 0]);
+    }
+
+    #[test]
+    fn a_misused_held_range_is_refused_before_the_backend()
+    {
+        let mut s = service_starting(Start::Adopt);
+        let d = domain(&mut s);
+        let good = [d, 0x10_0000, RW, PHYS, PAGE_SIZE];
+        for (word, value) in [
+            (0, d + 1),            // no such domain
+            (1, 0x10_0800),        // unaligned IOVA
+            (1, 1 << 39),          // past the unit's width
+            (2, 0),                // no access
+            (2, 1 << 2),           // unknown access bit
+            (3, PHYS + 0x800),     // unaligned frames
+            (3, !(PAGE_SIZE - 1)), // frames past the address space
+            (4, 0),                // empty
+            (4, PAGE_SIZE + 1),    // part of a page
+        ]
+        {
+            let mut words = good;
+            words[word] = value;
+            assert_eq!(
+                map_held(&mut s, words),
+                iommu_errors::INVALID_REQUEST,
+                "word {word} = {value:#x}"
+            );
+        }
+        assert_eq!(map_held(&mut s, good), iommu_errors::SUCCESS);
+        assert_eq!(map_held(&mut s, good), iommu_errors::ADDRESS_IN_USE);
+        assert_eq!(s.domains[0].domain.ranges.len(), 1);
     }
 
     #[test]

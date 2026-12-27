@@ -353,6 +353,7 @@ fn ns_gate_phase(_: &Caps)
         ns_labels::NS_READDIR,
         fs_labels::FS_READ,
         fs_labels::FS_SESSION,
+        fs_labels::FS_OPEN,
         fs_labels::FS_CREATE,
     ]
     {

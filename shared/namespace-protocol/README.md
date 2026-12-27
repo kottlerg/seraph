@@ -94,14 +94,14 @@ multiple servers; the protocol does not provide badge expansion.
 one) is `OPEN_INSTANCE`, a badge-kind flag and not a right. A badge carrying
 it is an open cap a filesystem driver minted at `FS_OPEN`
 ([services/fs/docs/fs-driver-protocol.md](../../services/fs/docs/fs-driver-protocol.md)
-§ Label 18): it holds a 54-bit server-private open id instead of a `NodeId`
-(Session caps, below, gives the id's bits), and bits 40..48 the rights as
-above. `pack_open` is its encoder and `driver::holder` its decoder. No row of
-`driver::TABLE` admits an `NS_*` label on such a badge, and a `NodeRequest`
-made from one a table of another layout admits holds no right, so no backend
-can read an open id as a node. Open ids are kept out of the `NodeId` space so
-that opens do not share the node bound, and so that a backend unaware of opens
-never acts on whichever node shares an open's number.
+§ Label 18): it holds a 54-bit server-private open id instead of a `NodeId` (Session caps, below,
+gives the id's bits), and bits 40..48 the rights as above. `pack_open` is its encoder and
+`driver::holder` its decoder. The one `NS_*` label `driver::TABLE` admits on such a badge is
+`NS_STAT`. The open id is never read as a node's: the server finds the open and makes the request of
+its node with `NodeRequest::resolved`, while one `NodeRequest::new` makes of an open's badge holds
+no right, so `dispatch_request` refuses it. Open ids are kept out of the `NodeId` space so that
+opens do not share the node bound, and so that a backend unaware of opens never acts on whichever
+node shares an open's number.
 
 **Session caps.** Bit 49 (bit 9 of the rights field) is `SESSION`, a second
 badge-kind flag. It marks a session cap a filesystem driver minted at
@@ -268,7 +268,11 @@ result is refused, never minted.
 
 ## NS_STAT
 
-Attribute snapshot for the node addressed by the caller's badge.
+Attribute snapshot for the node addressed by the caller's badge, or for the node of the open an open
+cap names (§ Badge shape): the one `NS_*` request an open cap takes. A client that keeps no node cap
+of a file it opened learns the file's length and kind so. A server answers it with the node's
+attributes as they are at the request, so a client that needs the length asks each time and keeps
+none as the file's.
 
 **Request**
 
@@ -288,10 +292,10 @@ Attribute snapshot for the node addressed by the caller's badge.
 
 **Reply (error)** — label is the matching `NsError` code.
 
-The server MUST refuse the request if the caller's badge lacks the `STAT`
-rights bit: the request gate does, with its own refusal;
-`dispatch_request` rejects with `PermissionDenied` a request a table
-admitted without that check.
+The server MUST refuse the request if the caller's badge lacks the `STAT` rights bit, a node cap's
+or an open cap's alike: the request gate does, with its own refusal; `dispatch_request` rejects with
+`PermissionDenied` a request a table admitted without that check. An open cap whose open is gone is
+answered `NotFound` (`driver::dead_open`), as every open cap is by a server that keeps no opens.
 
 ---
 
@@ -324,7 +328,8 @@ the index.
 fs-driver surface to keep one end-of-iteration sentinel across the
 two protocols.
 
-**Reply (error)** — label is the matching `NsError` code.
+**Reply (error)** — label is the matching `NsError` code, never `InvalidOffset`, whose code is
+`END_OF_DIR`'s: `dispatch_request` answers `IoError` for a backend that returns it.
 
 The server MUST refuse the request if the caller's badge lacks the `READDIR`
 rights bit: the request gate does, with its own refusal;
@@ -409,14 +414,14 @@ carrying `FS_MOUNT`, `FS_UNMOUNT`, `FS_ADD_SESSION_ENDPOINT` and
 `FS_END_SESSION_ENDPOINT`) and `NAMELESS` (both flags, admitted nowhere). A
 row names the label, the kind it is sent on, the rights the badge must hold
 (the requirement in the table above; `NS_FORWARD`, `FS_RELEASE_MEMORY`,
-`FS_CLOSE`, `FS_OPEN` and `FS_SESSION` ask only some right), and the data
-words and caps the request carries; a label sent on two kinds (`FS_READ`,
-`FS_WRITE`, `FS_WRITE_MEMORY`, `FS_TRUNCATE` on a node cap and on an open cap)
-has a row for each. The typed decoders (`decode_read`, `decode_read_memory`,
-`decode_write`, `decode_write_memory`, `decode_named`, `decode_rename`, and
-`ipc::fs_labels::decode_endpoint` for the two session endpoint labels) read
-the fields inside the words, and `driver::holder` the node or open the badge
-names.
+`FS_CLOSE`, `FS_OPEN` and `FS_SESSION` ask only some right), and the data words and caps the request
+carries; a label sent on two kinds (`FS_READ`, `FS_WRITE`, `FS_WRITE_MEMORY`, `FS_TRUNCATE` and
+`NS_STAT` on a node cap and on an open cap) has a row for each. The label mask of the two writes
+admits `WRITE_APPEND`, the flag of an append, which names no offset: their decoders give the place
+as a `driver::WriteAt`, an offset or the file's end. The typed decoders (`decode_read`,
+`decode_read_memory`, `decode_write`, `decode_write_memory`, `decode_named`, `decode_rename`, and
+`ipc::fs_labels::decode_endpoint` for the two session endpoint labels) read the fields inside the
+words, and `driver::holder` the node or open the badge names.
 
 A server answers a request the gate refuses with the gate's refusal
 (`REQUEST_REFUSED`, the code in `data[0]`) and deletes the caps it carried.
@@ -438,10 +443,10 @@ takes. A new label takes a row for each kind of cap it is sent on.
 | 3 | `NotADirectory` | Operation requires a directory; node is a file |
 | 4 | `IsADirectory` | Operation requires a file; node is a directory |
 | 5 | `InvalidName` | Name failed `validate_name` |
-| 6 | `InvalidOffset` | Read past EOF |
-| 7 | `InvalidMemoryCap` | `FS_READ_MEMORY` reply target Memory-cap shape wrong |
-| 8 | `InvalidCookie` | Memory-cap cookie zero or duplicate |
-| 9 | `Evicted` | Page referenced by a held cookie has been evicted |
+| 6 | `InvalidOffset` | Reserved for `NS_READ` and `NS_READ_MEMORY`: read past EOF |
+| 7 | `InvalidMemoryCap` | Reserved for `NS_READ_MEMORY`: Memory cap without the rights or the shape required |
+| 8 | `InvalidCookie` | Reserved for `NS_READ_MEMORY`: cookie zero or duplicate |
+| 9 | `Evicted` | Reserved for `NS_READ_MEMORY`: the page a held cookie names has been evicted |
 | 10 | `IoError` | Backend storage failed |
 | 11 | `NotSupported` | Operation not implemented on this server, an `NS_FORWARD` rights word with a reserved bit set, or a walk that reaches a forwarded entry on a server that does not forward |
 | 12 | `OutOfResources` | Server resource exhaustion |
@@ -452,6 +457,11 @@ anything, and `OutOfResources` otherwise. The view service answers it for a laun
 forward it does not admit ([view.md](../../services/viewd/docs/view.md) § Threads). std sends such a
 walk again within a bound ([runtime/ruststd/README.md](../../runtime/ruststd/README.md)
 § Namespace capabilities).
+
+No server sends codes 6 to 9: `NS_READ` and `NS_READ_MEMORY` are not implemented (§ Backend trait).
+The `FS_*` labels, `FS_READ_MEMORY` among them, answer with `ipc::fs_errors` codes, where the same
+numbers mean other things ([fs-driver-protocol.md](../../services/fs/docs/fs-driver-protocol.md) §
+Label 7).
 
 Reordering or renumbering breaks the wire contract. The crate's
 `tests::error_codes_match_protocol_specification` test guards against

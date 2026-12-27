@@ -60,8 +60,9 @@ specified in [`namespace-model.md`](namespace-model.md).
 
 Storage authority flows from the kernel's initial cap mint outward in
 one direction. Each arrow is one capability transfer or request;
-revoking a block-layer cap cuts off the partition caps derived
-beneath it.
+revoking a block driver's service endpoint cuts off every partition
+cap beneath it, and one partition's holder is cut off by retiring its
+grant.
 
 ```
 kernel (phase 7) mints Mmio caps from BootInfo.mmio_apertures and the root IRQ range cap
@@ -70,8 +71,9 @@ kernel (phase 7) mints Mmio caps from BootInfo.mmio_apertures and the root IRQ r
       → devmgr creates the block service endpoint and hands it to virtio-blk at spawn
         → vfsd queries devmgr's registry → each disk's blk_labels::MOUNT_AUTHORITY-badged SEND_GRANT
           → vfsd issues REGISTER_PARTITION (whole-disk endpoint of the partition's disk only)
-            → virtio-blk mints a partition-badged SEND_GRANT and returns it in the reply
-              → vfsd keeps it; spawns fs driver; injects a derivation of it
+            → virtio-blk makes the partition an endpoint and returns a partition-badged SEND_GRANT
+              on it, and the grant cap that retires it, in the reply
+              → vfsd keeps the grant cap; spawns fs driver; injects the partition cap
                 → vfsd sends FS_MOUNT; fs driver reads BPB, replies OK
                   → vfsd captures fs driver's root namespace cap
                     → init pulls system root via GET_SYSTEM_ROOT_CAP
@@ -80,9 +82,8 @@ kernel (phase 7) mints Mmio caps from BootInfo.mmio_apertures and the root IRQ r
 
 The swap partition takes a shorter branch from the `REGISTER_PARTITION` step: on each
 `GET_SWAP_PARTITION` from the holder of the `vfsd.swap` SEND, vfsd cuts off the grant it made
-before (revoke its derivations, retire its badge, delete the kept cap), registers the partition
-again as a new grant, runs no fs driver on it, and hands the caller a derivation of the new
-partition cap
+before (retire it, delete its grant cap), registers the partition again as a new grant, runs no fs
+driver on it, and hands the caller the new partition cap
 ([`services/vfsd/docs/vfs-ipc-interface.md`](../services/vfsd/docs/vfs-ipc-interface.md)
 § Label 14).
 
@@ -324,11 +325,13 @@ by structure. See
 The contract between fs drivers and the block driver has three
 elements:
 
-- **Two-tier endpoint.** Whole-disk `blk_labels::MOUNT_AUTHORITY`-badged (vfsd;
-  § Invariants) versus
-  per-partition badged (fs drivers); unbadged callers
-  are rejected. The block driver distinguishes by the
-  kernel-supplied caller badge.
+- **Two tiers of cap.** Whole-disk `blk_labels::MOUNT_AUTHORITY`-badged on the
+  driver's service endpoint (vfsd; § Invariants) versus
+  per-partition badged, each partition grant on an endpoint of its own (fs
+  drivers); unbadged callers are rejected. The block driver distinguishes by the
+  kernel-supplied caller badge, serves its service endpoint first, and gives
+  each partition's holder one request in turn, so no holder's backlog delays
+  vfsd or another holder.
 - **Partition-scoped LBA.** Reads and writes carry an LBA relative
   to the caller badge's partition base. The block driver enforces
   the bound on every request.
@@ -341,8 +344,8 @@ elements:
   transfers through the region cap it gets back (`BLK_READ_REGION`,
   `BLK_WRITE_REGION`) with no cap on each request, until the region is
   unregistered (`BLK_UNREGISTER_REGION`, the end of
-  the holder's lease, or `BLK_RETIRE_PARTITION`, which whoever revokes a
-  partition cap sends on the cap it kept, ending that grant of the
+  the holder's lease, or `BLK_RETIRE_PARTITION`, which whoever registered
+  the partition sends on the grant cap it kept, ending that grant of the
   partition for good). After a request the device loses, the driver
   resets the device before it replies and then fails every later
   transfer with `DeviceFault`; if the device does not acknowledge the
@@ -351,9 +354,10 @@ elements:
 Authoritative wire shapes for `REGISTER_PARTITION`, `BLK_GET_GEOMETRY`,
 and the region labels 6 to 10 live in
 [`services/drivers/virtio/blk/README.md`](../services/drivers/virtio/blk/README.md).
-The fs-driver side — `FS_MOUNT`, `FS_UNMOUNT`, `FS_SESSION`, `FS_OPEN`, `FS_READ`, `FS_READ_MEMORY`,
-`FS_RELEASE_MEMORY`, `FS_RELEASE_ACK`, `FS_WRITE`, `FS_WRITE_MEMORY`,
-`FS_TRUNCATE`, `FS_CLOSE`, and the directory-mutation labels — is owned by
+The fs-driver side — `FS_MOUNT`, `FS_UNMOUNT`, `FS_SESSION`, `FS_OPEN`,
+`FS_READ`, `FS_READ_MEMORY`, `FS_RELEASE_MEMORY`, `FS_WRITE`,
+`FS_WRITE_MEMORY`, `FS_TRUNCATE`, `FS_CLOSE`, and the directory-mutation
+labels — is owned by
 [`services/fs/docs/fs-driver-protocol.md`](../services/fs/docs/fs-driver-protocol.md).
 
 DMA safety (IOMMU vs. no-IOMMU policy) is a devmgr concern, not a
@@ -378,7 +382,7 @@ The supported failure-handling primitives are:
   (`RESTART_BURST`, 3, per `RESTART_WINDOW_NS`, 60 s;
   [shared/restart-budget](../shared/restart-budget/README.md)); a death
   that finds it spent, or a restart that cannot start the driver, tears
-  the mount down: vfsd revokes the partition cap and the driver's
+  the mount down: vfsd retires the partition grant, revokes the driver's
   endpoint, removes the mount, and the path falls through to the root
   filesystem, as after an unmount. The sequence is owned by
   [`services/vfsd/docs/namespace-composition.md`](../services/vfsd/docs/namespace-composition.md#driver-restart)
@@ -407,7 +411,7 @@ The supported failure-handling primitives are:
   § Driver death and device loss.
 - **Block device revocation.** An fs driver learns that its block
   device was taken from it (vfsd retired the partition, which revokes
-  the driver's region caps, beside revoking its block device capability;
+  the driver's block device capability and its region caps;
   or the block driver died) at its first block request afterwards:
   it answers that request as for any failed block access (`IO_ERROR`,
   or what the label's section names) and exits. Until a request
@@ -418,18 +422,18 @@ The supported failure-handling primitives are:
   § Loss of the block device). The driver's exit is then an fs-driver
   crash, as above, unless the request was an `FS_UNMOUNT`, which
   replies success and ends as an unmount (§ Driver exit there).
-- **Unmount.** `UNMOUNT`, on a badge carrying `MOUNT_AUTHORITY`, removes a
-  mount below `/`. vfsd stops resolving lookups across it and sends the
-  driver `FS_UNMOUNT`; the driver refuses an unforced unmount `BUSY`
+- **Unmount.** `UNMOUNT`, on a badge carrying `MOUNT_AUTHORITY`, removes
+  a mount below `/`. vfsd stops resolving lookups across it and sends
+  the driver `FS_UNMOUNT`; the driver refuses an unforced unmount `BUSY`
   while a file is open, and the mount is kept. Otherwise vfsd tears the
-  driver down without relying on its answer: it revokes the partition
-  cap, revokes the driver's namespace endpoint, waits a bounded time for
-  the driver's death and destroys its process. The endpoint's revocation
-  cascades through the kernel derivation graph and invalidates every cap
-  derived from it: vfsd's caps for the mount, the `MOUNT` caller's copy,
-  and every node cap, open file and working directory a client holds
-  through the mount. This is the supported primitive for "tear down a
-  mount"; the sequence is owned by
+  driver down without relying on its answer: it retires the partition
+  grant, revokes the driver's namespace endpoint, waits a bounded time
+  for the driver's death and destroys its process. The endpoint's
+  revocation cascades through the kernel derivation graph and
+  invalidates every cap derived from it: vfsd's caps for the mount, the
+  `MOUNT` caller's copy, and every node cap, open file and working
+  directory a client holds through the mount. This is the supported
+  primitive for "tear down a mount"; the sequence is owned by
   [`services/vfsd/docs/namespace-composition.md`](../services/vfsd/docs/namespace-composition.md)
   § Unmount.
 - **Fall-through after an unmount.** The unmounted path resolves
@@ -458,6 +462,18 @@ The supported failure-handling primitives are:
   mapping of it remains
   ([`services/memmgr/README.md`](../services/memmgr/README.md)
   § Responsibilities).
+- **Lent pages and revocation.** A revoke removes authority, never a
+  mapping ([capability-model.md](capability-model.md) § Revocation), so
+  no fs driver can take back a page a client maps, and none gives such a
+  page to another use. This binds every fs driver, however large its
+  cache. A driver therefore lends a read's bytes as a copy, in a page
+  charged to the node of the client's session, never in a page of its
+  cache. A page a client keeps, by a capability or a mapping, costs that
+  client's node alone, whose max bounds how many it keeps: it takes
+  nothing from the driver and nothing from another client's reads, so no
+  driver asks a client to give one back
+  ([`services/fs/docs/fs-driver-protocol.md`](../services/fs/docs/fs-driver-protocol.md)
+  § Label 7, § Label 8).
 - **Per-cap revocation is not supported.** A terminal mount retains
   the driver's unbadged namespace endpoint and mints a fresh
   attenuated cap per lookup; there is no scheme to invalidate one

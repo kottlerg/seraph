@@ -21,7 +21,7 @@
 //! (`aml`, `platform`, `records`).
 
 use firmware::aml::{self, CrsResource};
-use firmware::platform::{PlatformResource, PlatformTable};
+use firmware::platform::{PlatformResource, PlatformTable, table_name};
 use firmware::records::{Added, DeviceInfo, Identity, PlatformKey, PlatformRecords};
 use firmware_tables::spcr::{SpcrBase, spcr};
 use ipc::devmgr_labels::PLATFORM_TABLES_PATH;
@@ -317,15 +317,15 @@ fn read_table(
     ipc_buf: *mut u64,
 ) -> Result<Option<PlatformTable>, IndexUnread>
 {
-    if entry == b"." || entry == b".."
+    let entry = match table_name(entry)
     {
-        return Ok(None);
-    }
-    let Ok(entry) = core::str::from_utf8(entry)
-    else
-    {
-        std::os::seraph::log!(warn: "platform table: entry name not UTF-8");
-        return Err(IndexUnread::Final);
+        Ok(Some(name)) => name,
+        Ok(None) => return Ok(None),
+        Err(e) =>
+        {
+            std::os::seraph::log!(warn: "platform table: entry name refused, err={e:?}");
+            return Err(IndexUnread::Final);
+        }
     };
     let path = format!("{PLATFORM_TABLES_PATH}/{entry}");
     let requested_rights = u64::from(namespace_protocol::rights::READ);

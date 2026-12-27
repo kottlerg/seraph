@@ -65,6 +65,7 @@ use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors};
 use syscall_abi::{MAP_READ, MAP_WRITABLE, PAGE_SIZE};
 
 use super::memmgr::refuses_by_table;
+use super::session_servers::ServersUp;
 use super::swap::{
     CHUNK_LEN, CHUNK_PAGES, Fill, HOG_TICK, Hog, Ready, attach, await_swapped, detach,
     listed_badges, main_pages, make_resident, page_present, phase_baseline, pool, settle_resident,
@@ -261,6 +262,13 @@ pub(super) fn stored(slots: &Slots, slot: u32) -> Vec<u8>
     slots.get(&slot).cloned().unwrap_or_default()
 }
 
+/// `SWAP_LOST`: memmgr's reply label. Only the next `SWAP_REGISTER`, swapd's
+/// at its start, makes the slots free again.
+pub(super) fn lost(swap: u64, what: &str) -> u64
+{
+    swap_call(swap, &IpcMessage::new(memmgr_labels::SWAP_LOST), what).label
+}
+
 /// `SWAP_DONE` of `slot` with status `status`: memmgr's reply label.
 pub(super) fn done(swap: u64, slot: u32, status: u64, what: &str) -> u64
 {
@@ -271,8 +279,8 @@ pub(super) fn done(swap: u64, slot: u32, status: u64, what: &str) -> u64
     swap_call(swap, &msg, what).label
 }
 
-/// `SWAP_RESTORE` of the slot word `word` with `bytes`, written into `buf`:
-/// memmgr's reply label and word 0.
+/// `SWAP_RESTORE` of the slot word `word` with `bytes`, written into `buf`,
+/// ahead of any fault: memmgr's reply label and word 0.
 pub(super) fn restore(
     swap: u64,
     word: u64,
@@ -284,6 +292,7 @@ pub(super) fn restore(
     buf.write(bytes);
     let msg = IpcMessage::builder(memmgr_labels::SWAP_RESTORE)
         .word(0, word)
+        .word(1, 0)
         .cap(buf.cap)
         .build();
     let reply = swap_call(swap, &msg, what);
@@ -467,7 +476,7 @@ fn swap_client_phase(caps: &Caps)
     assert_ne!(swap, 0, "{PHASE}: no memmgr.swap seed");
     require_refusals(swap);
 
-    let mut hog = Hog::new();
+    let mut hog = Hog::new(ServersUp::await_all(caps, PHASE));
     let _ = settle_resident(authority, PHASE, None);
     let baseline = phase_baseline(PHASE);
     let reserve = pool().reserve_pages();
@@ -571,6 +580,20 @@ fn swap_client_phase(caps: &Caps)
         disk_and_free(),
         (2 * CHUNK_PAGES, free0.saturating_sub(3)),
         "{PHASE}: two chunks on disk and one in flight"
+    );
+    // One write is in flight at most: the next take waits for x's end.
+    let second = IpcMessage::builder(memmgr_labels::SWAP_TAKE)
+        .cap(buf.cap)
+        .build();
+    let reply = swap_call(swap, &second, "take beside x");
+    buf.cap = *reply
+        .caps()
+        .first()
+        .unwrap_or_else(|| panic!("{PHASE}: take beside x: SWAP_TAKE moved no buffer back"));
+    assert_eq!(
+        reply.label,
+        memmgr_errors::INVALID_ARGUMENT,
+        "{PHASE}: SWAP_TAKE beside a write in flight"
     );
     let sealed: Vec<u8> = slots
         .values()

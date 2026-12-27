@@ -1532,12 +1532,14 @@ event sent in that span can count a charge that the undo then takes back, at wor
 than the ledger then shows. The pressure step, whose pass reaches every registrant, reads the
 level and the draw room again after a send it made, so it signals the ledger past the undo.
 
-**A reply that names a kept cap.** A fault redirect to the swap service (§ Disk tier) names the
-swap service's endpoint, which the kernel resolves without moving it. Another thread's
-`SWAP_REGISTER` can replace the registered endpoint and delete its slot while G is released for the
+**A reply that names a kept cap.** A fault redirect to the swap service (§ Disk tier), or to the
+hold ([ipc-interface.md](ipc-interface.md) § Label 41), names the registered endpoint, which the
+kernel resolves without moving it. Another thread's `SWAP_REGISTER`, `HOLD_REGISTER` or
+`PROCESS_DIED` can replace or drop that endpoint and delete its slot while G is released for the
 send, so the redirect names a copy memmgr derives for that reply alone, and the reply, sent alone,
-deletes the copy once it is settled. A redirect for which memmgr's `CSpace` has no slot is declined
-with code 12, detail 3 ([ipc-interface.md](ipc-interface.md#kernel-origin-fault-message-fault_label)
+deletes the copy once it is settled. A redirect to the swap service for which memmgr's `CSpace` has
+no slot is declined with code 12, detail 3, and one to the hold is forwarded
+([ipc-interface.md](ipc-interface.md#kernel-origin-fault-message-fault_label)
 § Kernel-origin fault message).
 
 ---
@@ -1912,7 +1914,7 @@ bounds what the sub-node's subtree can take of the reserve, and `NODE_SET_MAX` m
 never raise it, so what one sub-node's subtree can take of the reserve is at most the max its
 creator stated. A reserve sub-node may make reserve sub-nodes of its own on the same terms, each
 inside its max. The flag is a decision of the creator of each sub-node: procmgr sets it for the
-node of a read session charged to a reserve account, whose max is `READ_SESSION_MAX_PAGES` (11
+node of a read session charged to a reserve account, whose max is `READ_SESSION_MAX_PAGES` (2
 pages) (the create of a reserve service, or a
 `READ_VERIFIED` of a reserve sender), so a reserve service's restart is backed from the reserve as
 its own pages are ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) §
@@ -1983,28 +1985,27 @@ and each later one given back when its last record goes, and a session or an ope
 refuses fails with fatfs's `LIMIT` while other clients' requests go on. What fatfs keeps for its
 clients is, for each session, about 0.35 KiB (three 72-byte capability slots and a 128-byte
 Notification) against the 4 KiB first page the client pays; a 72-byte capability slot for each
-further page; for each open in a session the 72-byte slot of its release SEND, and for each page it
-holds the slot of the page's capability, each matched by the 72-byte slot the client's own `CSpace`
-gives the capability it receives; and the index from ids to records, at most 8 bytes per live
-session or open, which halves as they go. The page tables that map session pages into fatfs stay at
-the most pages mapped at once, at most 8 bytes per page. fatfs refuses an open made without a
-session, so a client can make fatfs spend only these slots and index entries, each beside a record
-the client's node pays for. The stores of fatfs that grow with what its clients do, that index, its
-node table (48 bytes for each distinct entry walked, kept until the entry is removed or renamed) and
-its cache's pages, lie in one-page grants charged to a sub-node of fatfs's own node made without
-`SUB_NODE_RESERVE`, none on its heap, and the pages that grow its `CSpace` for the slots above past
-what it funds at start are charged there too, so the root mount's driver, a reserve node (System
-reserve, above), draws none of them from the reserve. At `CRITICAL` it serves a request while the
-slots one request takes are free, and refuses it `TOO_MANY_OPEN` once they are not. std makes one
-session for each filesystem driver a process opens files on, charged to a sub-node of the process's
-own node with no max of its own, a design decision: the process's node bounds what its sessions
-charge, and a fixed max would cap the files the process can hold open whatever memory its creator
-granted it ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Filesystem sessions).
-procmgr makes one session for each image or `READ_VERIFIED` read, charged to a sub-node of the
-account the read's buffer is granted on with a max of 11 pages, a design decision too: that node is
-not procmgr's own but the creator's, charged once per read, and the pages are the session's record,
-one for each level of the file's hash tree in which the view service keeps an open's checked nodes
-(at most 9), and the one page procmgr holds at a time
+further page; for each page an open in a session holds the 72-byte slot of the page's capability,
+matched by the 72-byte slot the client's own `CSpace` gives the capability it receives; and the
+index from ids to records, at most 8 bytes per live session or open, which halves as they go. The
+page tables that map session pages into fatfs stay at the most pages mapped at once, at most 8 bytes
+per page. fatfs refuses an open made without a session, so a client can make fatfs spend only these
+slots and index entries, each beside a record the client's node pays for. The stores of fatfs that
+grow with what its clients do, that index, its node table (48 bytes for each distinct entry walked,
+kept until the entry is removed or renamed) and its cache's pages, lie in one-page grants charged to
+a sub-node of fatfs's own node made without `SUB_NODE_RESERVE`, none on its heap, and the pages that
+grow its `CSpace` for the slots above past what it funds at start are charged there too, so the root
+mount's driver, a reserve node (System reserve, above), draws none of them from the reserve. At
+`CRITICAL` it serves a request while the slots one request takes are free, and refuses it
+`TOO_MANY_OPEN` once they are not. std makes one session for each filesystem driver a process opens
+files on, charged to a sub-node of the process's own node with no max of its own, a design decision:
+the process's node bounds what its sessions charge, and a fixed max would cap the files the process
+can hold open whatever memory its creator granted it
+([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Filesystem sessions). procmgr
+makes one session for each image or `READ_VERIFIED` read, charged to a sub-node of the account the
+read's buffer is granted on with a max of 2 pages, a design decision too: that node is not procmgr's
+own but the creator's, charged once per read, and the pages are the session's record and the one
+lent page procmgr holds at a time
 ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 13, **Read
 session**).
 
@@ -2189,7 +2190,8 @@ A is 0, and every committed page has a free page held for it, short only of what
 metadata, which takes free pages without admission, took. While a swap service has registered swap
 slots (`Ledger::overcommits`; a registration is never withdrawn) a committed region's chunks, other
 than an attachment's ([Memory objects](#memory-objects)), are evictable, and A can be spent to 0
-(every slot taken, writes of partly backed chunks) with the pool still short of `promised`
+(every slot taken, writes of partly backed chunks, the swap partition lost) with the pool still
+short of `promised`
 ([Eviction](#eviction), Committed pages): evicting one returns its runs to the pool and adds its
 pages to `promised` again, since its restore draws from `promised` as its first touch did. A
 committed draw, a fault in a committed region or a restore of a committed chunk, takes any free
@@ -2866,8 +2868,10 @@ address space ([docs/limits.md](../../../docs/limits.md) § memmgr), maps each t
 chunk's disk node and threads the free slots on a list, so a slot is taken and freed in constant
 time and the swap service keeps no table. The map's pages leave the pool for good and stay in its
 total as memmgr's metadata, as the process index's pages do. A registration replaces
-the one before it and ends every write in flight, since a new swap service knows nothing of its
+the one before it and ends the write in flight, since a new swap service knows nothing of its
 predecessor's; the chunks on disk stay, so a restarted swap service restores every one of them.
+`SWAP_LOST` says that the partition is lost: no slot is free until the next registration, so A falls
+by their pages and nothing is written, while the registered count and the taken slots stay.
 
 **Write-out.** `SWAP_TAKE` takes the next compressed or raw chunk: a hand over every process's
 regions, walking only the chunks that have an entry, a bounded number of steps a request. memmgr
@@ -2886,6 +2890,9 @@ on disk and those runs return to the free pool, a raw chunk's pages then countin
 unwritten one is compressed, or raw, again on them. A fault on a writing chunk restores it from its
 store runs, or maps a raw chunk's runs back, and cancels the write; its slot is freed only at
 `SWAP_DONE`, so a late write never lands on a slot taken since.
+One write is in flight at most, and a `SWAP_TAKE` beside it is refused, so a registration ends it in
+one step, whatever the slot map holds; the swap service writes one slot at a time as its block
+driver serves it.
 
 **Encryption.** A slot holds the chunk's stream encrypted and authenticated with ChaCha20-Poly1305
 (`shared/crypto`) under a 256-bit key memmgr draws from `SYS_GETRANDOM` at start, followed by the
@@ -2918,16 +2925,21 @@ A good slot is restored as a compressed chunk is ([Eviction](#eviction), States)
 page at a time into the buffer's last page, which no stream reaches, and a raw chunk's opened pages
 copied whole into the new runs: admitted, with direct reclaim, its pages written whole into new runs
 and mapped with G released, its slot and disk node freed. A restore memmgr cannot make is declined
-with that restore's code, and the chunk stays on disk. A tag failure makes the chunk
-lost, its slot freed: the reply carries the decline word of code 12 with detail 1, which the swap
-service forwards the held fault with, so the faulting thread is killed, as every later fault on the
-chunk is. A fault on a chunk on disk with no swap service registered is declined with code 12 and
-detail 0. Detail 2 is the swap service's own: it could not read the chunk's slot, and it forwards
-the held fault with it; the chunk stays on disk. A redirect for which memmgr's `CSpace` has no slot
-for the copy of the swap service's endpoint it names (§ Receive loop) is declined with code 12 and
-detail 3, and the chunk stays on disk. memmgr produces details 0, 1 and 3.
-`SWAP_RESTORE` names a slot word, which `SWAP_TAKE`'s reply also carries, not a fault, so the swap
-service may also restore ahead of one, as it does for a debugger's `MAKE_RESIDENT` or procmgr's
+with that restore's code, and the chunk stays on disk. One a held fault waits on that it cannot make
+for want of memory, with a hold registered ([ipc-interface.md](ipc-interface.md) § Label 41), is
+`RESTORE_STALE` instead, the code left on the chunk's disk node: the swap service resumes the
+thread, whose next fault memmgr redirects to the hold with the code, once, so the fault after a
+resume from the hold goes to the swap service again. The request says whether a fault waits on it,
+and one made ahead of any leaves no code, which would answer a fault that comes at any later time. A
+tag failure makes the chunk lost, its slot freed: the reply carries the decline word of code 12 with
+detail 1, which the swap service forwards the held fault with, so the faulting thread is killed, as
+every later fault on the chunk is. A fault on a chunk on disk with no swap service registered is
+declined with code 12 and detail 0. Detail 2 is the swap service's own: it could not read the
+chunk's slot, and it forwards the held fault with it; the chunk stays on disk. A redirect for which
+memmgr's `CSpace` has no slot for the copy of the swap service's endpoint it names (§ Receive loop)
+is declined with code 12 and detail 3, and the chunk stays on disk. memmgr produces details 0, 1 and
+3. `SWAP_RESTORE` names a slot word, which `SWAP_TAKE`'s reply also carries, not a fault, so the
+swap service may also restore ahead of one, as it does for a debugger's `MAKE_RESIDENT` or procmgr's
 `CAPTURE_CHUNKS` of a chunk on disk: memmgr posts the chunk's slot word to a list of at most
 `SWAP_WANTED_WORDS` words, sends on the Notification the swap service registered for it, and the
 swap service takes the words with `SWAP_WANTED` ([Eviction](#eviction), Debugger reads).

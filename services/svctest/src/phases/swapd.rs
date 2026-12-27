@@ -49,8 +49,11 @@
 //! * the want path: a `MAKE_RESIDENT` of the fixture's main region replying
 //!   pending at a chunk on disk, which swapd then restores, the chunk reading
 //!   its pattern and one chunk fewer on disk;
+//! * `SWAP_LOST` sent as swapd sends it once its partition is lost: no slot
+//!   free, the chunks on disk unchanged;
 //! * swapd killed through the debug authority and restarted by svcmgr, the
-//!   chunks on disk unchanged across its death;
+//!   chunks on disk unchanged across its death, and slots free again once the
+//!   next instance registers;
 //! * the fault path through the next instance: the fixture reading every page
 //!   of its main region, each chunk on disk faulted, redirected to swapd, and
 //!   restored, and none left on disk.
@@ -75,6 +78,7 @@ use ipc::{memmgr_errors, procmgr_errors};
 use syscall_abi::PAGE_SIZE;
 
 use super::process_kill::{IOMMU_NAME, kill};
+use super::session_servers::ServersUp;
 use super::swap::{
     CHUNK_LEN, CHUNK_PAGES, Fill, HOG_TICK, Hog, Ready, StackPages, attach, await_swapped,
     chunk_reads_pattern, detach, main_pages, main_to_disk, make_resident, page_present,
@@ -82,7 +86,7 @@ use super::swap::{
     start_fixture,
 };
 use super::swap_client::{
-    Buffer, Slots, await_normal, disk_and_free, done, isolate, restore, stored, take,
+    Buffer, Slots, await_normal, disk_and_free, done, isolate, lost, restore, stored, take,
 };
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
@@ -226,17 +230,17 @@ fn part_a(
         "{PHASE}: {disk0} pages on disk before any take: swapd wrote at NORMAL or LOW"
     );
 
-    // x's write in flight. It is taken first: the walk below that finds y's
-    // chunk restores every chunk before it, x's among them when it lies
-    // there, which cancels the write but leaves its `SWAP_DONE` owed.
+    // y on disk, its slot holding no seal of y's.
     let mut slots = Slots::new();
     let mut buf = Buffer::new();
-    let (slot_x, _) = take(swap, &mut buf, &mut slots, "take x");
-
-    // y on disk, its slot holding no seal of y's.
     let (slot_y, word_y) = take(swap, &mut buf, &mut slots, "take y");
     assert_eq!(done(swap, slot_y, 0, "done y"), memmgr_errors::SUCCESS);
     let bytes_y = stored(&slots, slot_y);
+
+    // x's write in flight, the one memmgr admits at a time. The walk below
+    // that finds y's chunk restores every chunk before it, x's among them when
+    // it lies there, which cancels the write but leaves its `SWAP_DONE` owed.
+    let (slot_x, _) = take(swap, &mut buf, &mut slots, "take x");
 
     // y's chunk: the first MAKE_RESIDENT replying pending. swapd's want thread
     // is stopped, so the word it posted is not served.
@@ -310,8 +314,11 @@ fn part_a(
 /// fixture's main region to disk, then restore every other chunk on disk,
 /// requiring each of `stacks` to read while the level is at `CRITICAL`.
 /// Returns the bytes on disk. The wait counts only the bytes on disk that
-/// must be the main region's ([`main_to_disk`]).
+/// must be the main region's ([`main_to_disk`]). Each call takes its own wait
+/// for the boot servers, since oomd may stop them while an earlier one holds
+/// the level at `CRITICAL`.
 fn to_disk(
+    up: ServersUp,
     authority: u64,
     hog: &mut Hog,
     fixture: &mut super::swap::Fixture,
@@ -320,6 +327,7 @@ fn to_disk(
     stacks: &[(String, StackPages)],
 ) -> u64
 {
+    up.spend();
     hog.fill_to_low();
     await_swapped(hog, fixture, 4 * CHUNK_PAGES);
     let _ = hog.fill_to_floor();
@@ -357,7 +365,8 @@ fn part_b(
 ) -> u64
 {
     let authority = caps.debug_authority;
-    let disk1 = to_disk(authority, hog, fixture, ready, process, stacks);
+    let up = ServersUp::await_all(caps, PHASE);
+    let disk1 = to_disk(up, authority, hog, fixture, ready, process, stacks);
 
     // The want path.
     let threads = attach(authority, process, "the fixture");
@@ -380,8 +389,19 @@ fn part_b(
     );
     detach(authority, process, &threads, "the fixture");
 
-    // A restart.
+    // The partition lost, then a restart.
     let on_disk = pool().on_disk;
+    assert_eq!(
+        lost(caps.memmgr_swap, "the partition lost"),
+        memmgr_errors::SUCCESS,
+        "{PHASE}: SWAP_LOST's reply"
+    );
+    let status = pool();
+    assert_eq!(
+        (status.free_slots, status.on_disk),
+        (0, on_disk),
+        "{PHASE}: free slots and bytes on disk once the partition is lost"
+    );
     let killed = super::crash::badge_named(authority, SWAPD_NAME)
         .unwrap_or_else(|| panic!("{PHASE}: LIST_PROCESSES lists no swapd"));
     kill(authority, killed, "swapd", PHASE);
@@ -391,6 +411,14 @@ fn part_b(
         assert!(
             start.elapsed() < RESTART_BOUND,
             "{PHASE}: no next swapd instance in {RESTART_BOUND:?}"
+        );
+        std::thread::sleep(HOG_TICK);
+    }
+    while pool().free_slots == 0
+    {
+        assert!(
+            start.elapsed() < RESTART_BOUND,
+            "{PHASE}: no slot free after swapd's restart in {RESTART_BOUND:?}"
         );
         std::thread::sleep(HOG_TICK);
     }
@@ -428,7 +456,8 @@ fn part_c(
 )
 {
     let authority = caps.debug_authority;
-    let on_disk = to_disk(authority, hog, fixture, ready, process, &[]);
+    let up = ServersUp::await_all(caps, PHASE);
+    let on_disk = to_disk(up, authority, hog, fixture, ready, process, &[]);
     std::os::seraph::log!(
         "{PHASE}: part C: {} of the main region on disk",
         byte_size::ByteSize(on_disk)
@@ -467,7 +496,7 @@ fn swapd_phase(caps: &Caps)
     assert_ne!(caps.memmgr_swap, 0, "{PHASE}: no memmgr.swap seed");
     refusals(caps.swapd_restore);
 
-    let mut hog = Hog::new();
+    let mut hog = Hog::new(ServersUp::await_all(caps, PHASE));
     let _ = settle_resident(authority, PHASE, None);
     let baseline = phase_baseline(PHASE);
     let reserve = pool().reserve_pages();

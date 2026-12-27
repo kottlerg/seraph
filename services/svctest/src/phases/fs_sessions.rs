@@ -268,18 +268,18 @@ fn one_session_per_driver(node: u64, ipc_buf: *mut u64)
         (esp_node, esp_session, "/esp"),
     ]
     {
-        let open = fs_open_in(target, session, 0, ipc_buf)
+        let open = fs_open_in(target, session, ipc_buf)
             .unwrap_or_else(|e| panic!("FS_OPEN of a {what} node in std's session: {e:#x}"));
         assert_eq!(fs_close(open, ipc_buf), fs_errors::SUCCESS);
         let _ = syscall::cap_delete(open);
     }
     assert_eq!(
-        fs_open_in(node, esp_session, 0, ipc_buf).err(),
+        fs_open_in(node, esp_session, ipc_buf).err(),
         Some(fs_errors::INVALID_ARGUMENT),
         "the /data/owners driver took a session of the /esp driver"
     );
     assert_eq!(
-        fs_open_in(esp_node, data_session, 0, ipc_buf).err(),
+        fs_open_in(esp_node, data_session, ipc_buf).err(),
         Some(fs_errors::INVALID_ARGUMENT),
         "the /esp driver took a session of the /data/owners driver"
     );
@@ -373,9 +373,9 @@ fn refusals(top: u64, node: u64, ipc_buf: *mut u64)
         fs_errors::INVALID_BADGE,
         "FS_OPEN carrying a node cap as its session"
     );
-    let open = fs_open_in(node, session, 0, ipc_buf).expect("FS_OPEN in the one-page session");
+    let open = fs_open_in(node, session, ipc_buf).expect("FS_OPEN in the one-page session");
     assert_eq!(
-        fs_open_in(node, open, 0, ipc_buf).err(),
+        fs_open_in(node, open, ipc_buf).err(),
         Some(fs_errors::INVALID_BADGE),
         "FS_OPEN carrying an open cap as its session"
     );
@@ -391,7 +391,7 @@ fn refusals(top: u64, node: u64, ipc_buf: *mut u64)
         "the one-page node's session ended but its page is still charged"
     );
     assert_eq!(
-        fs_open_in(node, session, 0, ipc_buf).err(),
+        fs_open_in(node, session, ipc_buf).err(),
         Some(fs_errors::INVALID_BADGE),
         "FS_OPEN in an ended session"
     );
@@ -530,7 +530,7 @@ fn charged_to_the_client(top: u64, node: u64, ipc_buf: *mut u64)
             opens.len() < OPEN_BOUND,
             "{OPEN_BOUND} opens in a two-page session"
         );
-        match fs_open_in(node, session_a, 0, ipc_buf)
+        match fs_open_in(node, session_a, ipc_buf)
         {
             Ok(open) => opens.push(open),
             Err(e) => break e,
@@ -551,9 +551,9 @@ fn charged_to_the_client(top: u64, node: u64, ipc_buf: *mut u64)
     // Another client's session, and svctest's own, are not held to node A.
     let (session_b, live_b) = fs_session(node, charge_handle(b, "NODE_CHARGE_HANDLE"), ipc_buf)
         .expect("FS_SESSION on node B while node A is at its max");
-    let open_b = fs_open_in(node, session_b, 0, ipc_buf).expect("FS_OPEN in node B's session");
+    let open_b = fs_open_in(node, session_b, ipc_buf).expect("FS_OPEN in node B's session");
     assert_eq!(node_usage(b, "NODE_QUERY_USAGE of node B").0, 1);
-    let own_open = fs_open(node, 0, ipc_buf).expect("an open in svctest's session at A's max");
+    let own_open = fs_open(node, ipc_buf).expect("an open in svctest's session at A's max");
     assert_eq!(fs_close(own_open, ipc_buf), fs_errors::SUCCESS);
     let _ = syscall::cap_delete(own_open);
 
@@ -699,7 +699,7 @@ fn session_client_main() -> !
     let mut first = 0;
     for _ in 0..CLIENT_OPENS
     {
-        match fs_open_in(node, session, 0, ipc_buf)
+        match fs_open_in(node, session, ipc_buf)
         {
             Ok(open) if first == 0 => first = open,
             Ok(_) =>

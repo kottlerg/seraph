@@ -152,18 +152,17 @@ pub fn sweep_sessions<I: PageSource>(sessions: &Mutex<Sessions<I>>, sweeps: &mut
     sweeps.swept(left);
 }
 
-/// The session the first of a request's `caps` names, and the release SEND
-/// the second is (0 for none): the caps of `FS_OPEN` and of `FS_CREATE` with
-/// `CREATE_OPEN`, of which the request gate admits two at most. Every open is
-/// made in a session. On success the session cap is deleted, and the SEND is
-/// the caller's. On a refusal every cap is left for the caller to delete with
-/// its reply, and the error is the `fs_errors` code: `INVALID_ARGUMENT` for
-/// no `caps[0]` or one on another endpoint than `service`, `INVALID_BADGE`
-/// for one on `service` that is no session cap.
+/// The session `caps[0]` of a request names: the one capability of `FS_OPEN`
+/// and of `FS_CREATE` with `CREATE_OPEN`, the most the request gate admits.
+/// Every open is made in a session. On success the session cap is deleted. On a
+/// refusal it is left for the caller to delete with its reply, and the error is
+/// the `fs_errors` code: `INVALID_ARGUMENT` for no `caps[0]` or one on another
+/// endpoint than `service`, `INVALID_BADGE` for one on `service` that is no
+/// session cap.
 ///
 /// # Errors
 /// As above.
-pub fn request_session(caps: &[u64], service: u64) -> Result<(u64, u64), u64>
+pub fn request_session(caps: &[u64], service: u64) -> Result<u64, u64>
 {
     // A cap on another endpoint (or none) leaves the badge read refused.
     let &session_cap = caps.first().ok_or(ipc::fs_errors::INVALID_ARGUMENT)?;
@@ -174,14 +173,13 @@ pub fn request_session(caps: &[u64], service: u64) -> Result<(u64, u64), u64>
         Err(_) => return Err(ipc::fs_errors::INVALID_ARGUMENT),
     };
     let _ = syscall::cap_delete(session_cap);
-    Ok((id, caps.get(1).copied().unwrap_or(0)))
+    Ok(id)
 }
 
-/// What an `FS_OPEN` asks for: the node, the rights the open cap carries,
-/// the release SEND the open keeps (0 for none), and the service endpoint the
-/// open cap is minted on. The open cap carries the node cap's rights and
-/// `SEND_GRANT`, as a node cap does, so `FS_WRITE_MEMORY` can carry its
-/// source page on it.
+/// What an `FS_OPEN` asks for: the node, the rights the open cap carries, and
+/// the service endpoint the open cap is minted on. The open cap carries the
+/// node cap's rights and `SEND_GRANT`, as a node cap does, so `FS_WRITE_MEMORY`
+/// can carry its source page on it.
 #[derive(Clone, Copy)]
 pub struct OpenRequest
 {
@@ -191,27 +189,13 @@ pub struct OpenRequest
     pub rights: NamespaceRights,
     /// The endpoint the open cap is minted on.
     pub service: u64,
-    /// The release SEND the open keeps; 0 for none.
-    pub release_send: u64,
 }
 
 impl OpenRequest
 {
-    /// Delete the release SEND, for a refusal before the open keeps it, and
-    /// return `code` to answer.
-    #[must_use]
-    pub fn refuse(self, code: u64) -> u64
-    {
-        if self.release_send != 0
-        {
-            let _ = syscall::cap_delete(self.release_send);
-        }
-        code
-    }
-
     /// Mint the open cap of the open `id`: a badged `SEND_GRANT` whose badge
-    /// names the open and carries the request's rights. `None` when the
-    /// driver cannot derive it.
+    /// names the open and carries the request's rights. `None` when the driver
+    /// cannot derive it.
     #[must_use]
     pub fn mint(self, id: u64) -> Option<u64>
     {
@@ -221,18 +205,17 @@ impl OpenRequest
     }
 }
 
-/// Record an open of `open.node_id` in the session `session` names, with
-/// its release SEND, taking the session another page when its pages are
-/// full, with the sessions unlocked, since the request calls memmgr. The
-/// open's state lives in pages its client pays for; what stays on the driver
-/// is the release SEND's slot and the open cap's. Returns the open's id.
+/// Record an open of `open.node_id` in the session `session` names, taking the
+/// session another page when its pages are full, with the sessions unlocked,
+/// since the request calls memmgr. The open's state lives in pages its client
+/// pays for; what stays on the driver is the open cap's slot until the reply
+/// moves the cap. Returns the open's id.
 ///
 /// # Errors
-/// The `fs_errors` code to answer, the SEND deleted: `TOO_MANY_OPEN` when
-/// the `CSpace` cannot be topped up or the driver is spent, `LIMIT` when the
-/// page would exceed the max of the session's node or an ancestor's,
-/// `INVALID_BADGE` when the session has ended, and memmgr's other refusals
-/// as [`charged::request_page`] maps them.
+/// The `fs_errors` code to answer: `TOO_MANY_OPEN` when the `CSpace` cannot be
+/// topped up or the driver is spent, `LIMIT` when the page would exceed the max
+/// of the session's node or an ancestor's, `INVALID_BADGE` when the session has
+/// ended, and memmgr's other refusals as [`charged::request_page`] maps them.
 pub fn record_open<I: PageSource>(
     session: u64,
     open: OpenRequest,
@@ -242,21 +225,20 @@ pub fn record_open<I: PageSource>(
 {
     if !driver.fund_headroom()
     {
-        return Err(open.refuse(ipc::fs_errors::TOO_MANY_OPEN));
+        return Err(ipc::fs_errors::TOO_MANY_OPEN);
     }
     loop
     {
         let recorded = sessions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .open_in_session(session, open.node_id, open.release_send);
+            .open_in_session(session, open.node_id);
         // Asked again after a page is added: only this thread records an
         // open, so the second try finds the added page's room.
         match recorded
         {
             Ok(id) => return Ok(id),
-            Err(refusal) => take_page(session, refusal, sessions)
-                .map_err(|refusal| open.refuse(refusal_code(refusal)))?,
+            Err(refusal) => take_page(session, refusal, sessions).map_err(refusal_code)?,
         }
     }
 }

@@ -49,6 +49,9 @@
 //!   made for it from the node's make to its remove, which gives the object
 //!   back; a renew swaps it for a new one. Its stat reads size 0.
 //!
+//! Beside the trees, [`session_pages`] and [`index_pages`] size the windows
+//! the endpoints' sessions are mapped in.
+//!
 //! Nothing here makes a syscall: the source maps and gives back the pages,
 //! and makes and destroys the objects.
 
@@ -62,10 +65,12 @@ mod node;
 #[cfg(test)]
 mod test_source;
 mod tree;
+mod window;
 
 pub use data::{FILE_PAGES_MAX, PAGE_BYTES};
 pub use generations::Generations;
 pub use tree::Tree;
+pub use window::{SESSION_WINDOW_PAGES_MAX, index_pages, session_pages};
 
 use fs_session::paged::PageSource;
 

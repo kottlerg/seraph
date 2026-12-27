@@ -36,13 +36,13 @@
 //! server that never answers its release ([`check_live_unanswered`]), and checks that the crash
 //! service answers.
 //!
-//! The hold phase (`crashd_oom_hold`) runs `oom-touch` beside `oom-fill`, which checks the
-//! crash service's hold of a fault memmgr declined for want of memory ([`check_oom_hold`]).
+//! The hold of a fault memmgr declined for want of memory has its phases in
+//! [`super::crashd_hold`].
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::seraph::thread::BuilderExt;
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -76,16 +76,6 @@ pub fn faults_and_cores() -> &'static [Phase]
             run: crashd_live_core_phase,
         },
     ]
-}
-
-/// The hold phase, which the phase order places after the swap phases
-/// (`super::all`).
-pub fn oom_hold() -> &'static [Phase]
-{
-    &[Phase {
-        name: "crashd_oom_hold",
-        run: crashd_oom_hold_phase,
-    }]
 }
 
 /// Base exit reason for a fault-induced death (`abi/syscall`
@@ -137,11 +127,6 @@ mod machine
 
 /// Run `/system/tests/fixtures/programs/crashme <mode>` and check it reached its fault and died of
 /// it.
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "ExitStatus::code() is i32, but exit reasons are non-negative (fault 0x1000+vector); \
-              the u64 cast preserves the value"
-)]
 fn check(mode: &str)
 {
     let before = cores();
@@ -169,10 +154,9 @@ fn check(mode: &str)
         !status.success(),
         "crashd_faults: {mode}: the fixture exited cleanly"
     );
-    let reason = status.code().expect("a fault death carries a reason") as u64;
     assert!(
-        (EXIT_FAULT_BASE..EXIT_KILLED).contains(&reason),
-        "crashd_faults: {mode}: exit reason {reason:#x} is not a fault class"
+        is_fault_exit(status),
+        "crashd_faults: {mode}: {status}: not a fault class"
     );
     let new: Vec<String> = cores().difference(&before).cloned().collect();
     let [name] = new.as_slice()
@@ -265,13 +249,21 @@ fn crashd_live_core_phase(caps: &Caps)
     check_live_declared(caps.crashd_core);
 }
 
-fn crashd_oom_hold_phase(_: &Caps)
+/// Whether `status` is that of a process a fault ended.
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "ExitStatus::code() is i32, but exit reasons are non-negative (fault 0x1000+vector); \
+              the u64 cast preserves the value"
+)]
+pub(super) fn is_fault_exit(status: ExitStatus) -> bool
 {
-    check_oom_hold();
+    status
+        .code()
+        .is_some_and(|code| (EXIT_FAULT_BASE..EXIT_KILLED).contains(&(code as u64)))
 }
 
 /// The names of crashme's complete cores in [`CORE_DIR`].
-fn cores() -> BTreeSet<String>
+pub(super) fn cores() -> BTreeSet<String>
 {
     std::fs::read_dir(CORE_DIR)
         .expect("read the core directory")
@@ -472,229 +464,9 @@ fn check_declare()
     );
 }
 
-/// How long the filler keeps the pool full after `full` for the fault that
-/// resumes: well inside the stall `crashd_stall` names.
-const RESUME_FILL_MS: u64 = 1000;
-/// How long a fault that resumes was held at least: half of
-/// [`RESUME_FILL_MS`], the rest being the filler's tick and the phase's
-/// write after `full`.
-const RESUME_HELD_MIN_MS: u128 = 500;
-/// How long the phase waits for either fixture to exit, past the stall for
-/// the fixture whose hold times out.
-const OOM_WAIT: Duration = Duration::from_secs(30);
-/// Bytes of stack the phase touches before a window, below its frame.
+/// Bytes of stack the live-core phase touches before a reading of the charge,
+/// below its frame.
 const STACK_TOUCH_BYTES: usize = 16 * 1024;
-/// The pages `oom-touch` writes: 4096, 256 chunks. No process the phase ends
-/// frees memory between the filler's `full` and the writes, but memmgr goes on
-/// evicting at `CRITICAL`, and once the restore headroom has reached the
-/// reserve each eviction it completes frees pages above the growth floor until
-/// the filler's next top-up takes them back (services/memmgr/docs/memory-pool.md
-/// § Eviction). A stop oomd makes during the writes opens more: the stopped
-/// process's frames, and, while the restore headroom is short of the reserve,
-/// a fall of the growth floor by its swapped pages, so up to its whole
-/// footprint, memhog's being its fill's 2 MiB ballast, which an eviction for a
-/// short committed draw can have left swapped, and its runtime's pages. Each
-/// write's fault backs a chunk, so the writes spend those pages faster than
-/// the filler's tick takes them back, and outnumber them several times over,
-/// so memmgr declines a write past them after the last stop too.
-const TOUCH_PAGES: &str = "4096";
-
-/// One `oom-touch` fixture, between its `ready` and its write.
-struct Toucher
-{
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    line: String,
-}
-
-/// Start `/system/tests/fixtures/programs/crashme oom-touch` [`TOUCH_PAGES`] and wait for its
-/// `ready`.
-fn start_toucher() -> Toucher
-{
-    let mut child = Command::new("/system/tests/fixtures/programs/crashme")
-        .arg("oom-touch")
-        .arg(TOUCH_PAGES)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn /system/tests/fixtures/programs/crashme oom-touch");
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-    let mut line = String::with_capacity(256);
-    stdin.write_all(b"start\n").expect("write to oom-touch");
-    stdout.read_line(&mut line).expect("read oom-touch stdout");
-    assert!(
-        line.trim() == "ready",
-        "crashd_oom_hold: oom-touch: expected ready, read {line:?}"
-    );
-    line.clear();
-    Toucher {
-        child,
-        stdin,
-        stdout,
-        line,
-    }
-}
-
-/// Start `/system/tests/fixtures/programs/crashme oom-fill <hold_ms>` and wait for its `full`: the
-/// pool is then full down to the growth floor, and memmgr declines a demand
-/// fault of any process outside it.
-#[expect(
-    clippy::zombie_processes,
-    reason = "the child is returned at `full`, and the caller waits on it (`wait_bounded`)"
-)]
-fn start_filler(hold_ms: u64) -> Child
-{
-    let mut child = Command::new("/system/tests/fixtures/programs/crashme")
-        .arg("oom-fill")
-        .arg(hold_ms.to_string())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn /system/tests/fixtures/programs/crashme oom-fill");
-    let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-    let mut line = String::new();
-    loop
-    {
-        line.clear();
-        if stdout.read_line(&mut line).expect("read oom-fill stdout") == 0
-        {
-            let status = wait_bounded(&mut child, "oom-fill");
-            panic!("crashd_oom_hold: oom-fill: exited before full: {status}");
-        }
-        if line.trim() == "full"
-        {
-            return child;
-        }
-    }
-}
-
-/// Wait for `child` up to [`OOM_WAIT`], killing it and failing past that.
-fn wait_bounded(child: &mut Child, what: &str) -> ExitStatus
-{
-    wait_within(child, what, OOM_WAIT)
-}
-
-/// Wait for `child` up to `bound`, killing it and failing past that.
-fn wait_within(child: &mut Child, what: &str, bound: Duration) -> ExitStatus
-{
-    let start = Instant::now();
-    loop
-    {
-        if let Some(status) = child.try_wait().expect("try_wait")
-        {
-            return status;
-        }
-        if start.elapsed() > bound
-        {
-            let _ = child.kill();
-            panic!("crashd_oom_hold: {what}: still running after {bound:?}");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// The crash service's hold of a fault memmgr declined for want of memory
-/// (services/crashd/docs/operation.md § Hold). A fixture writes the pages of a
-/// demand region while a filler keeps the pool full down to the growth floor:
-/// when the filler gives it back within the stall, the writes complete and the
-/// fixture prints how long the held one took; when it holds the pool until the
-/// fixture has died, the hold times out and the fixture dies of the fault, at
-/// least the stall after its write, with no core written, since memory was
-/// still critical.
-///
-/// oomd stops its candidates while the level reads `CRITICAL`, a grace and
-/// then a cooldown apart, and a stop that frees memory ends the hold it finds;
-/// the fixture's next write is then held anew. The timeout case's filler
-/// therefore keeps the pool full until the fixture has died, and the phase
-/// then kills it: only the last hold has to outlast the stall.
-///
-/// Between the filler's `full` and its exit the phase allocates nothing and
-/// touches no new stack page, since a fault of its own would be held too.
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "ExitStatus::code() is i32, but exit reasons are non-negative (fault 0x1000+vector); \
-              the u64 cast preserves the value"
-)]
-fn check_oom_hold()
-{
-    let stall_ms = super::oom::crashd_stall("crashd_oom_hold")
-        .expect("crashd_oom_hold: crashd's recipe is not staged or holds no fault");
-    let stall = Duration::from_millis(stall_ms);
-    let toucher_bound = OOM_WAIT.saturating_add(stall);
-    // Longer than the phase waits for the fixture, so only the phase's kill
-    // ends it.
-    let timeout_fill_ms =
-        u64::try_from(toucher_bound.saturating_add(OOM_WAIT).as_millis()).unwrap_or(u64::MAX);
-    // A fault the hold resumes.
-    let mut toucher = start_toucher();
-    std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
-    let mut filler = start_filler(RESUME_FILL_MS);
-    toucher
-        .stdin
-        .write_all(b"go\n")
-        .expect("write to oom-touch");
-    // The fixture prints its line when the write completes, or dies of the
-    // fault and closes its stdout when the hold times out.
-    toucher
-        .stdout
-        .read_line(&mut toucher.line)
-        .expect("read oom-touch stdout");
-    let status = wait_bounded(&mut toucher.child, "oom-touch (resume)");
-    let fill = wait_bounded(&mut filler, "oom-fill (resume)");
-    assert!(fill.success(), "crashd_oom_hold: oom-fill (resume): {fill}");
-    let held = toucher
-        .line
-        .trim()
-        .strip_prefix("touched held_ms=")
-        .and_then(|ms| ms.parse::<u128>().ok());
-    match held
-    {
-        Some(ms) if status.success() && ms >= RESUME_HELD_MIN_MS =>
-        {}
-        _ => panic!(
-            "crashd_oom_hold: oom-touch (resume): {status}, {:?}: the write was not held and \
-             resumed",
-            toucher.line
-        ),
-    }
-
-    // A fault the hold times out on.
-    let before = cores();
-    let mut toucher = start_toucher();
-    std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
-    let mut filler = start_filler(timeout_fill_ms);
-    toucher
-        .stdin
-        .write_all(b"go\n")
-        .expect("write to oom-touch");
-    let start = Instant::now();
-    let status = wait_within(&mut toucher.child, "oom-touch (timeout)", toucher_bound);
-    let died_after = start.elapsed().as_millis();
-    let filling = filler.try_wait().expect("try_wait").is_none();
-    let _ = filler.kill();
-    let _ = wait_bounded(&mut filler, "oom-fill (timeout)");
-    assert!(
-        filling,
-        "crashd_oom_hold: oom-fill (timeout): exited before oom-touch died"
-    );
-    let reason = status.code().map(|code| code as u64);
-    if status.success()
-        || !reason.is_some_and(|r| (EXIT_FAULT_BASE..EXIT_KILLED).contains(&r))
-        || died_after < stall.as_millis()
-    {
-        panic!(
-            "crashd_oom_hold: oom-touch (timeout): {status} after {died_after} ms: the fault was \
-             not held and declined"
-        );
-    }
-    let new: Vec<String> = cores().difference(&before).cloned().collect();
-    assert!(
-        new.is_empty(),
-        "crashd_oom_hold: oom-touch (timeout): a core was written while memory was critical: \
-             {new:?}"
-    );
-}
 
 /// Threads `crashme live` runs: its main thread and the two it parks.
 const LIVE_THREADS: usize = 3;

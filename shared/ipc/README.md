@@ -13,17 +13,17 @@ error-code modules, the shared policy tables (`sched_policy`, `published_names`,
 `keysym` codes and event packing, the `memmgr_bootstrap`, `device_info_kind`, and
 `procmgr_process_state` constants, the `vfsd_bootstrap` layout of init's round 1 to vfsd, the create
 requests' argv/env header codec (`procmgr_labels::ArgvEnvHeader`), the crate-level limits and masks
-(`MAX_PATH_LEN`), the svcmgr name limit and codec (`svcmgr_labels::NAME_MAX`,
-`pack_name`, `unpack_name`), reply-shape decoders (today `memmgr_grant_layout`), the driver-side
-`DMA_MAP` and `DMA_UNMAP` calls (`dma_map`, `dma_unmap`), the retry of a request procmgr or
-sessiond refuses `BUSY` (`procmgr_busy::call`; [procmgr IPC
-interface](../../services/procmgr/docs/ipc-interface.md) § Requests that wait on a sender's server,
-[sessiond IPC interface](../../services/sessiond/docs/ipc-interface.md) § Requests in flight) and of
-one devmgr refuses so (`devmgr_busy`; [devmgr
-responsibilities](../../services/devmgr/docs/responsibilities.md) § Registry Workers), and the log
-record codec (`log_record`: the `STREAM_RECORD` payload's encoder `RecordWriter`, decoder `Record`,
-limits, and key alphabet; [logd IPC interface](../../services/logd/docs/ipc-interface.md) §
-`stream_labels::STREAM_RECORD`).
+(`MAX_PATH_LEN`), the svcmgr name limit and codec (`svcmgr_labels::NAME_MAX`, `pack_name`,
+`unpack_name`), reply-shape decoders (`memmgr_grant_layout`, and the filesystem drivers' two read
+replies, `fs_labels::read_reply` and `fs_labels::read_memory_reply`), the driver-side `DMA_MAP` and
+`DMA_UNMAP` calls (`dma_map`, `dma_unmap`), the retry of a request procmgr or sessiond refuses
+`BUSY` (`procmgr_busy::call`; [procmgr IPC interface](../../services/procmgr/docs/ipc-interface.md)
+§ Requests that wait on a sender's server, [sessiond IPC
+interface](../../services/sessiond/docs/ipc-interface.md) § Requests in flight) and of one devmgr
+refuses so (`devmgr_busy`; [devmgr responsibilities](../../services/devmgr/docs/responsibilities.md)
+§ Registry Workers), and the log record codec (`log_record`: the `STREAM_RECORD` payload's encoder
+`RecordWriter`, decoder `Record`, limits, and key alphabet; [logd IPC
+interface](../../services/logd/docs/ipc-interface.md) § `stream_labels::STREAM_RECORD`).
 
 `no_std`; builds inside std's dependency graph through the `rustc-dep-of-std` feature.
 
@@ -180,28 +180,27 @@ from `stop_labels::rows`. The requests served this way are:
   sessions' endpoints (`namespace_protocol::driver::TABLE`);
 - a filesystem driver's on its service endpoint and its per-session endpoints
   (`namespace_protocol::driver::TABLE`);
-- a filesystem driver's on a process's release endpoint, which std's release handler serves
-  (`fs_release::TABLE`);
 - the faults memmgr redirects to swapd (`swapd_labels::TABLE`);
 - devmgr's on its registry, its drivers' query endpoints and its DMA endpoint
   (`devmgr_labels::REGISTRY_TABLE`, `DRIVER_TABLE`, `devmgr_dma_labels::TABLE`);
 - acpid's on its service endpoint (`acpid_labels::TABLE`);
 - an IOMMU driver's on its service endpoint (`iommu_labels::TABLE`);
 - the other device drivers', each on its service endpoint: the serial and virtio-console drivers'
-  (`serial_labels::TABLE`), the framebuffer driver's (`fb_labels::TABLE`), the virtio-input driver's
-  (`input_labels::TABLE`), the RTC drivers' (`rtc_labels::TABLE`), the virtio-rng and TPM drivers'
-  (`hwrng_protocol::TABLE`), virtio-blk's (`blk_labels::TABLE`, and `virtio_blk::SWEEP_TABLE` for
-  the call its own sweep thread makes), and the `test-fault` and `test-dma` fixtures'
+  (`serial_labels::TABLE`, and `RECEIVE_TABLE` on the receive side each makes), the framebuffer
+  driver's (`fb_labels::TABLE`), the virtio-input driver's (`input_labels::TABLE`), the RTC drivers'
+  (`rtc_labels::TABLE`), the virtio-rng and TPM drivers' (`hwrng_protocol::TABLE`), virtio-blk's
+  (`blk_labels::TABLE`, on its grant endpoints too, and `virtio_blk::SWEEP_TABLE` for the call its
+  own sweep thread makes), and the `test-fault` and `test-dma` fixtures'
   (`test_fault_labels::TABLE`, `test_dma_labels::TABLE`).
 
 A receive that serves no protocol has no table. devmgr answers every call queued on a dead IOMMU
 driver's endpoint with one status, and reads none of them (`drain` in
 `services/devmgr/src/iommu.rs`). The other receives with no table are in test programs and in
 `ubench`, whose server answers a benchmark's calls. Most take a fault message or a label the test
-defines. Some stand in for a file server, a release endpoint or a memory account, and answer labels
-of those protocols: the component under test is their only caller, the badges are the test's own,
-and the test checks or withholds each answer itself. svctest's ramdisk stands in for a whole block
-driver and serves by `blk_labels::TABLE`.
+defines. Some stand in for a file server or a memory account, and answer labels of those protocols:
+the component under test is their only caller, the badges are the test's own, and the test checks or
+withholds each answer itself. svctest's ramdisk stands in for a whole block driver and serves by
+`blk_labels::TABLE`.
 
 ---
 

@@ -3,7 +3,8 @@
 
 // shared/ipc/src/serial_errors.rs
 
-//! Error replies from the serial device driver.
+//! Error replies of the serial protocol (`serial_labels`), from either driver
+//! that serves it.
 
 /// Request handled.
 pub const SUCCESS: u64 = 0;
@@ -16,8 +17,11 @@ pub const BAD_LENGTH: u64 = 2;
 /// driver may signal.
 pub const REGISTER_FAILED: u64 = 4;
 /// `SERIAL_WRITE_BYTES` waited on a transmitter that made no progress for
-/// the serial driver's stall bound (`TX_STALL_MS`, `docs/limits.md`): the
-/// UART took no byte, or did not empty. The write's bytes were not queued
-/// when the transmit ring stayed full; with `SERIAL_WRITE_SENT` they may be
-/// queued and are not yet known to have left the UART.
+/// the stall bound (`serial_labels::TX_STALL_MS`): the UART took no byte or
+/// did not empty, or the console device did not complete a transmission.
+/// `data[0]` counts the write's bytes the driver took and will still write,
+/// which the client does not send again.
 pub const STALLED: u64 = 6;
+/// `SERIAL_OPEN_RECEIVE` gave no capability: the driver could not derive one.
+/// The client may ask again.
+pub const OPEN_FAILED: u64 = 7;

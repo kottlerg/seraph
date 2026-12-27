@@ -75,7 +75,7 @@
 
 use std::os::seraph::thread::BuilderExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use boot_policy::DmaConfinement;
@@ -85,12 +85,13 @@ use driver_binding::resources::{
 };
 use firmware::binding::{Choice, MatchTable, RecordKeys, Source};
 use firmware::dma::{
-    Confinement, DeviceReplay, ReservedError, ReservedRange, has_iova_space, iova_limit,
+    Confinement, DeviceReplay, HeldRange, ReservedError, ReservedRange, has_iova_space, iova_limit,
     reserved_ranges,
 };
 use firmware::dmar::{self, Bdf, Resolved};
+use firmware::iommu_link::{Called, Link, Step, Stopped};
 use firmware::iommu_restart::{
-    self, Domain, Domains, Holds, Outcome, Refusal, RemapEntry, RemapTable, Remaps, Replay,
+    self, Domain, Domains, Holds, Outcome, Refusal, RemapEntry, RemapTable, Remaps, Replay, Widths,
 };
 use firmware::rimt;
 use firmware_tables::dmar::drhd_units;
@@ -204,45 +205,13 @@ const FAULT_TAKES: usize =
 /// death ([`IommuClient::await_death_report`]). The call fails when the
 /// instance's thread is torn down, which can come before the watch thread
 /// receives the death post; the report itself takes a scheduling turn.
-const DEATH_REPORT_WAIT: Duration = Duration::from_secs(1);
+pub const DEATH_REPORT_WAIT: Duration = Duration::from_secs(1);
 
 /// The calls a DMA-thread request makes at most ([`crate::dma`]): each
 /// repeat follows the death of the instance the previous one reached, and
 /// devmgr restarts the driver at most [`restart_budget::RESTART_BURST`]
 /// times in a window.
 pub const CALL_ATTEMPTS: u32 = restart_budget::RESTART_BURST + 1;
-
-/// Where the IOMMU driver devmgr calls stands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase
-{
-    /// Spawned at boot, not yet reported ready.
-    Starting,
-    /// Serving: devmgr calls it.
-    Ready,
-    /// The serving instance died and devmgr is restarting the driver: the
-    /// units go on translating through the dead instance's tables.
-    Restarting,
-    /// Not served: every call is refused from now on.
-    Failed,
-}
-
-/// An instance of the driver as devmgr calls it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Called
-{
-    /// The instance's service endpoint, which devmgr created; the driver
-    /// receives on a copy. A dead instance's is deleted once a later one
-    /// has committed ([`Instance::release`]).
-    ep: u64,
-    /// Its process handle, on which an instance that does not answer is
-    /// destroyed ([`IommuClient::stop`]); 0 until the boot instance reports
-    /// ready, before which it is not called.
-    process: u64,
-    /// The event queue of its death watch ([`watch_instance`]); 0 as
-    /// `process` is.
-    watch: u64,
-}
 
 /// When devmgr stops waiting for the driver: [`ANSWER_TIMEOUT`] from the start
 /// of one request, or of several that share the wait, so a driver that
@@ -267,20 +236,6 @@ impl Until
     }
 }
 
-/// The instance devmgr calls, its device badge, and where it stands.
-struct Link
-{
-    to: Called,
-    /// The instance's device badge, which its death posts carry; 0 until the
-    /// boot instance reports ready.
-    badge: u64,
-    phase: Phase,
-    /// The device badge of an instance devmgr destroyed itself
-    /// ([`IommuClient::stop`]), until the control thread takes its end
-    /// ([`IommuClient::take_stopped`]).
-    stopped: Option<u64>,
-}
-
 /// The IOMMU driver as devmgr calls it: the instance it calls, the units'
 /// translation widths, and the records a restart rebuilds the driver's state
 /// from (`docs/device-management.md` § IOMMU Driver Restart).
@@ -291,16 +246,15 @@ struct Link
 pub struct IommuClient
 {
     link: Mutex<Link>,
-    /// Signalled whenever the link's phase leaves [`Phase::Restarting`], and
-    /// when a death or a stop moves it from [`Phase::Ready`] or
-    /// [`Phase::Starting`].
-    phase_changed: Condvar,
+    /// Signalled after every transition that moved the link
+    /// ([`Self::step`]).
+    link_moved: Condvar,
     /// The control thread's job notification
     /// (`settle::DriverWatch::job_note`), which a stop signals.
     job_note: u64,
-    /// Each unit's IOVA width (`QUERY_UNIT`), by unit index; set once the
-    /// boot instance is ready. A restarted instance must report the same.
-    widths: OnceLock<Vec<u8>>,
+    /// Each unit's IOVA width: what the boot instance reported, and for a unit
+    /// it did not, what the first instance that served again did.
+    widths: Mutex<Widths>,
     /// Every domain the driver holds, by handle.
     domains: Mutex<Domains>,
     /// The interrupt remapping table and the entries written to it.
@@ -315,24 +269,15 @@ pub struct IommuClient
 
 impl IommuClient
 {
-    /// A client of the boot instance, whose endpoint is `ep`, starting;
-    /// `job_note` wakes the control thread.
-    fn new(ep: u64, job_note: u64) -> Self
+    /// A client whose boot instance is starting; `job_note` wakes the control
+    /// thread.
+    fn new(job_note: u64) -> Self
     {
         Self {
-            link: Mutex::new(Link {
-                to: Called {
-                    ep,
-                    process: 0,
-                    watch: 0,
-                },
-                badge: 0,
-                phase: Phase::Starting,
-                stopped: None,
-            }),
-            phase_changed: Condvar::new(),
+            link: Mutex::new(Link::new()),
+            link_moved: Condvar::new(),
             job_note,
-            widths: OnceLock::new(),
+            widths: Mutex::new(Widths::default()),
             domains: Mutex::new(Domains::new()),
             remaps: Mutex::new(Remaps::new()),
             next_handle: AtomicU64::new(1),
@@ -342,6 +287,25 @@ impl IommuClient
     fn link(&self) -> MutexGuard<'_, Link>
     {
         self.link.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Run the transition `act` on the link and wake every waiting thread when
+    /// it moved: the only way a transition is run.
+    fn step<T>(&self, act: impl FnOnce(&mut Link) -> Step<T>) -> T
+    {
+        let mut link = self.link();
+        let Step { outcome, moved } = act(&mut link);
+        drop(link);
+        if moved
+        {
+            self.link_moved.notify_all();
+        }
+        outcome
+    }
+
+    fn widths(&self) -> MutexGuard<'_, Widths>
+    {
+        self.widths.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn domains(&self) -> MutexGuard<'_, Domains>
@@ -357,29 +321,13 @@ impl IommuClient
     /// Whether the driver has failed: every call is refused from then on.
     pub fn failed(&self) -> bool
     {
-        self.link().phase == Phase::Failed
-    }
-
-    /// Record that the boot instance `to`, of device badge `badge`, reported
-    /// ready; `false` when it has died meanwhile, the driver then failed.
-    fn mark_ready(&self, to: Called, badge: u64) -> bool
-    {
-        let mut link = self.link();
-        if link.phase != Phase::Starting
-        {
-            return false;
-        }
-        link.phase = Phase::Ready;
-        link.badge = badge;
-        link.to = to;
-        true
+        self.link().failed()
     }
 
     /// The instance serving now; `None` while none is.
     fn serving(&self) -> Option<Called>
     {
-        let link = self.link();
-        (link.phase == Phase::Ready).then_some(link.to)
+        self.link().serving()
     }
 
     /// The instance serving, waiting up to [`RESTART_WAIT`]
@@ -388,7 +336,7 @@ impl IommuClient
     {
         let deadline = std::time::Instant::now().checked_add(RESTART_WAIT);
         let mut link = self.link();
-        while link.phase == Phase::Restarting
+        while link.restarting()
         {
             let left = deadline?.saturating_duration_since(std::time::Instant::now());
             if left.is_zero()
@@ -396,12 +344,18 @@ impl IommuClient
                 return None;
             }
             link = self
-                .phase_changed
+                .link_moved
                 .wait_timeout(link, left)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-        (link.phase == Phase::Ready).then_some(link.to)
+        link.serving()
+    }
+
+    /// Whether a restart of the driver is due or runs.
+    pub fn restarting(&self) -> bool
+    {
+        self.link().restarting()
     }
 
     /// Whether the instance `to` serves now. A DMA-thread
@@ -412,8 +366,7 @@ impl IommuClient
     /// again on it ([`crate::dma`]).
     pub fn serves(&self, to: Called) -> bool
     {
-        let link = self.link();
-        link.to == to && link.phase == Phase::Ready
+        self.link().serves(to)
     }
 
     /// After a DMA-thread call on `to` failed with `HARDWARE_TIMEOUT`, wait
@@ -427,7 +380,7 @@ impl IommuClient
     {
         let deadline = std::time::Instant::now().checked_add(DEATH_REPORT_WAIT);
         let mut link = self.link();
-        while link.to == to && link.phase == Phase::Ready
+        while link.serves(to)
         {
             let Some(left) = deadline
                 .map(|d| d.saturating_duration_since(std::time::Instant::now()))
@@ -437,7 +390,7 @@ impl IommuClient
                 return;
             };
             link = self
-                .phase_changed
+                .link_moved
                 .wait_timeout(link, left)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
@@ -536,26 +489,13 @@ impl IommuClient
     /// One another call stopped, or a restart replaced, is left alone.
     fn stop(&self, to: Called, why: &str)
     {
-        let served = {
-            let mut link = self.link();
-            let current = link.to == to;
-            match link.phase
-            {
-                Phase::Ready if current =>
-                {
-                    link.phase = Phase::Restarting;
-                    Some(link.badge)
-                }
-                Phase::Ready => return,
-                Phase::Restarting if current => return,
-                Phase::Starting | Phase::Restarting | Phase::Failed => None,
-            }
+        let served = match self.step(|link| link.stop(to))
+        {
+            Stopped::Serving(badge) => Some(badge),
+            Stopped::Candidate => None,
+            Stopped::Gone => return,
         };
         std::os::seraph::log!(error: "IOMMU driver {}, destroying it", why);
-        if served.is_some()
-        {
-            self.phase_changed.notify_all();
-        }
         spawn::send_destroy(to.process, std::os::seraph::current_ipc_buf());
         if let Some(badge) = served
         {
@@ -566,7 +506,7 @@ impl IommuClient
                     payload: syscall_abi::EXIT_KILLED,
                 },
             );
-            self.link().stopped = Some(badge);
+            self.link().record_stopped(badge);
             let _ = syscall::notification_send(self.job_note, 1);
         }
     }
@@ -576,7 +516,7 @@ impl IommuClient
     /// control thread to handle as a death's.
     pub fn take_stopped(&self) -> Option<u64>
     {
-        self.link().stopped.take()
+        self.link().take_stopped()
     }
 
     /// Attach the function `rid` (`iommu_labels::requester_id`) of unit
@@ -585,22 +525,22 @@ impl IommuClient
     /// domain ID for a restart.
     ///
     /// # Errors
-    /// The driver's error label, or `OUT_OF_RESOURCES` when the record
-    /// cannot grow, the function then blocked again, or every handle is
-    /// spent.
+    /// The driver's error label; `OUT_OF_RESOURCES` when the record cannot
+    /// grow, the function then blocked again, or every handle is spent;
+    /// `HARDWARE_TIMEOUT` when none serves, the call fails, or the reply gives
+    /// another handle than the one named or a domain ID the unit's other
+    /// domains leave no room for ([`Domains::attached`]), whose sender is
+    /// destroyed and nothing recorded.
     pub fn attach(&self, unit: usize, rid: u64) -> Result<u64, u64>
     {
         let handle = self
             .next_handle
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |h| h.checked_add(1))
             .map_err(|_| iommu_errors::OUT_OF_RESOURCES)?;
-        let [handle, did] = self.call(&attach_msg(unit, rid, handle, 0))?;
-        let domain = Domain {
-            handle,
-            unit,
-            rid,
-            did,
-        };
+        let to = self.serving().ok_or(iommu_errors::HARDWARE_TIMEOUT)?;
+        let reply = self.call_on(to, &attach_msg(unit, rid, handle, 0), Until::answer())?;
+        let attached = self.domains().attached(unit, rid, handle, reply);
+        let domain = self.judged(to, attached)?;
         if self.domains().record(domain).is_err()
         {
             self.block(domain.handle);
@@ -814,11 +754,7 @@ impl IommuClient
     /// The IOVA width of unit `unit`; 0 when unknown.
     fn width(&self, unit: usize) -> u8
     {
-        self.widths
-            .get()
-            .and_then(|w| w.get(unit))
-            .copied()
-            .unwrap_or(0)
+        self.widths().get(unit).unwrap_or(0)
     }
 
     /// Take the faults the driver recorded since the last take, passing each
@@ -863,58 +799,29 @@ impl IommuClient
     }
 
     /// The instance whose endpoint is `ep` has died, as its death watch saw
-    /// ([`watch_instance`]): when it was serving, a restart is due
-    /// ([`Phase::Restarting`]), and when it was the boot instance not yet
-    /// ready, the driver fails. A restart candidate's death changes nothing
-    /// here: the restart that spawned it sees its calls fail.
+    /// ([`watch_instance`], [`Link::died`]). A DMA-thread call whose failure
+    /// waits for this report ([`Self::await_death_report`]) decides then.
     fn died(&self, ep: u64)
     {
-        let mut link = self.link();
-        if link.to.ep != ep
-        {
-            return;
-        }
-        match link.phase
-        {
-            Phase::Starting => link.phase = Phase::Failed,
-            Phase::Ready => link.phase = Phase::Restarting,
-            Phase::Restarting | Phase::Failed => return,
-        }
-        drop(link);
-        // A DMA-thread call whose failure waits for this report
-        // (`Self::await_death_report`) decides now.
-        self.phase_changed.notify_all();
+        self.step(|link| link.died(ep));
     }
 
     /// The instance of device badge `badge` has died, as devmgr's death watch
     /// saw: whether it is the instance devmgr serves, a restart then being
-    /// due ([`Phase::Restarting`], set here when its own death watch has not
-    /// yet). `false` for a restart candidate's death, which the restart that
-    /// spawned it handles, and once the driver has failed.
+    /// due, set here when its own death watch has not yet
+    /// ([`Link::begin_restart`]). `false` for a restart candidate's death,
+    /// which the restart that spawned it handles, and once the driver has
+    /// failed.
     pub fn begin_restart(&self, badge: u64) -> bool
     {
-        let mut link = self.link();
-        if link.badge != badge
-        {
-            return false;
-        }
-        match link.phase
-        {
-            Phase::Ready =>
-            {
-                link.phase = Phase::Restarting;
-                true
-            }
-            Phase::Restarting => true,
-            Phase::Starting | Phase::Failed => false,
-        }
+        self.step(|link| link.begin_restart(badge))
     }
 
     /// Whether `badge` is the device badge of the instance devmgr serves or
     /// last served.
     pub fn is_instance(&self, badge: u64) -> bool
     {
-        self.link().badge == badge
+        self.link().is_instance(badge)
     }
 
     /// The driver is not served any more: refuse every later call, wake every
@@ -922,40 +829,25 @@ impl IommuClient
     /// Returns whether this call was the first.
     pub fn fail(&self) -> bool
     {
-        let mut link = self.link();
-        let before = link.phase;
-        link.phase = Phase::Failed;
-        drop(link);
-        self.phase_changed.notify_all();
-        if before != Phase::Failed
+        let first = self.step(Link::fail);
+        if first
         {
             std::os::seraph::log!(critical: "IOMMU driver failed: confined devices withdrawn");
         }
-        before != Phase::Failed
+        first
     }
 
-    /// The restarted instance `to`, of device badge `badge`, has committed its tables: it serves from now on, and every
-    /// call waiting for the restart is made on it. When its death watch has
-    /// already seen it die (`dead`), after its commit but before this, when
-    /// [`Self::died`] found another endpoint serving, a restart is due
-    /// instead ([`Phase::Restarting`]), which devmgr's death post for
-    /// `badge` then runs. A death watch that sees it die later finds it
-    /// serving.
-    fn serve_restarted(&self, to: Called, badge: u64, dead: &AtomicBool)
+    /// The instance `to`, of device badge `badge`, serves from now on: the boot
+    /// instance once it reported ready, a restarted one once it has committed
+    /// its tables, every call waiting for the restart then being made on it.
+    /// `dead` is its death watch's flag ([`watch_instance`]), read with the
+    /// link locked: a watch that saw it die before this set the flag first,
+    /// and a restart is due instead, which devmgr's death post for `badge`
+    /// then runs; one that sees it die later finds it serving
+    /// ([`Self::died`]).
+    fn serve(&self, to: Called, badge: u64, dead: &AtomicBool)
     {
-        let mut link = self.link();
-        link.to = to;
-        link.badge = badge;
-        link.phase = if dead.load(Ordering::SeqCst)
-        {
-            Phase::Restarting
-        }
-        else
-        {
-            Phase::Ready
-        };
-        drop(link);
-        self.phase_changed.notify_all();
+        self.step(|link| link.serve(to, badge, dead.load(Ordering::SeqCst)));
     }
 }
 
@@ -984,6 +876,18 @@ fn map_msg(handle: u64, iova: u64, access: u64, source: u64) -> Option<IpcMessag
             .cap(copy)
             .build(),
     )
+}
+
+/// `MAP_HELD` of `range` in the domain `handle`.
+fn map_held_msg(handle: u64, range: &HeldRange) -> IpcMessage
+{
+    IpcMessage::builder(iommu_labels::MAP_HELD)
+        .word(0, handle)
+        .word(1, range.device_addr)
+        .word(2, range.access)
+        .word(3, range.base.get())
+        .word(4, range.len)
+        .build()
 }
 
 /// `MAP_RESERVED` of `len` bytes at `base` in the domain `handle`.
@@ -1276,10 +1180,10 @@ pub struct Replayed
     pub domains: usize,
     /// The mappings installed again.
     pub mappings: usize,
-    /// The device badges of the confined devices whose replay failed: their
-    /// domains are absent from the restarted instance's tables, so the units
-    /// block them, and the caller withdraws their drivers.
-    pub failed: Vec<u64>,
+    /// The device badge and domain handle of each confined device whose
+    /// replay failed: its domain is absent from the restarted instance's
+    /// tables, so the units block it, and the caller withdraws its driver.
+    pub failed: Vec<(u64, u64)>,
 }
 
 /// Why a device is not given DMA.
@@ -2207,7 +2111,7 @@ struct Launch
               spawn and settle, and each outcome's release of what devmgr allocated for it"
 )]
 fn launch(
-    found: Launch,
+    mut found: Launch,
     caps: &mut caps::DevmgrCaps,
     watch: &mut settle::DriverWatch,
     catalog: &mut DeviceCatalog,
@@ -2217,63 +2121,52 @@ fn launch(
 {
     let requirement = caps.dma_confinement;
     let unconfined = |why: &str| no_confinement(requirement, why);
-    let Launch {
-        decl,
-        grants,
-        module,
-        module_guard,
-        mut handed,
-        topology,
-        pooled,
-    } = found;
     let started = crate::create_service_endpoint().and_then(|ep| {
-        let client = Arc::new(IommuClient::new(ep, watch.job_note()));
-        // The boot instance's death before it is ready fails the driver
-        // (`IommuClient::died`), so its watch's flag is not read.
-        let eq = watch_instance(&client, ep).map(|(eq, _)| eq);
-        if eq.is_none()
+        let client = Arc::new(IommuClient::new(watch.job_note()));
+        let watched = watch_instance(&client, ep);
+        if watched.is_none()
         {
             let _ = syscall::cap_delete(ep);
         }
-        eq.map(|eq| (client, ep, eq))
+        watched.map(|(eq, dead)| (client, ep, eq, dead))
     });
-    let Some((client, ep, death_eq)) = started
+    let Some((client, ep, death_eq, dead)) = started
     else
     {
-        handed.release();
+        found.handed.release();
         unconfined("no IOMMU driver endpoint or death watch");
         return None;
     };
-    let Some(source) = module.source_copy()
+    let Some(source) = found.module.source_copy()
     else
     {
         // Wake the death watch, whose observer was never bound, so it exits.
         let _ = syscall::event_post(death_eq, 0);
-        handed.release();
+        found.handed.release();
         unconfined("IOMMU driver module cap not derived");
         return None;
     };
-    let image = copy_image(caps, &module);
-    drop(module_guard);
+    let image = copy_image(caps, &found.module);
+    drop(found.module_guard);
     let settled = spawn_and_settle(
         caps,
-        &decl,
-        &grants,
+        &found.decl,
+        &found.grants,
         source,
-        &handed,
+        &found.handed,
         (ep, death_eq),
         watch,
         catalog,
         registry,
         ipc_buf,
     );
-    let (serving, badge) = match settled
+    let (serving, badge, died) = match settled
     {
-        Settled::Ready { held, badge } => (held, badge),
+        Settled::Ready { held, badge, died } => (held, badge, died),
         Settled::NotStarted =>
         {
             let _ = syscall::event_post(death_eq, 0);
-            handed.release();
+            found.handed.release();
             if let Some(image) = image
             {
                 image.release();
@@ -2291,7 +2184,7 @@ fn launch(
             {
                 spawn::destroy_held(held, ipc_buf);
             }
-            handed.release_registers();
+            found.handed.release_registers();
             if let Some(image) = image
             {
                 image.release();
@@ -2300,14 +2193,20 @@ fn launch(
             return None;
         }
     };
-    let units = handed.units.len();
+    let units = found.handed.units.len();
     let to = Called {
         ep,
         process: serving.process_handle,
         watch: death_eq,
     };
-    take_ready(&client, to, badge, units);
+    take_ready(&client, to, badge, &dead, units);
     registry.set_iommu(Arc::clone(&client));
+    if let Some(post) = died
+    {
+        // Its units translate, so its death is the serving instance's: a
+        // restart is posted, or, for an exit of its own, the client failed.
+        registry.withdraw_dead(post, &mut caps.slot_bars, ipc_buf);
+    }
     let faults = Arc::new(Mutex::new(firmware::dma::FaultCounts::new()));
     start_fault_log(&client, &faults);
     std::os::seraph::log!(
@@ -2315,17 +2214,17 @@ fn launch(
         units as u64,
         arch::current::IOMMU_FAMILY.units()
     );
-    handed.adopt();
+    found.handed.adopt();
     Some(Iommu {
         client,
-        topology,
+        topology: found.topology,
         faults,
-        pooled,
+        pooled: found.pooled,
         kit: Mutex::new(Kit {
-            decl,
-            grants,
+            decl: found.decl,
+            grants: found.grants,
             image,
-            handed,
+            handed: found.handed,
             budget: RestartBudget::new(),
             serving: Some(Instance {
                 hold: Some(serving),
@@ -2337,18 +2236,14 @@ fn launch(
     })
 }
 
-/// Take the ready report of the boot instance `to`, which reported under
-/// `badge`, into `client`, with the widths of its `units` units.
-fn take_ready(client: &IommuClient, to: Called, badge: u64, units: usize)
+/// Serve the boot instance `to`, which reported ready under `badge` and whose
+/// death watch's flag is `dead` ([`IommuClient::serve`]), and record the
+/// widths of its `units` units.
+fn take_ready(client: &IommuClient, to: Called, badge: u64, dead: &AtomicBool, units: usize)
 {
-    if !client.mark_ready(to, badge)
-    {
-        std::os::seraph::log!(
-            critical: "IOMMU driver died before its ready report was taken, not restarted"
-        );
-    }
-    let widths = query_widths(client, to, units, Until::answer());
-    let _ = client.widths.set(widths);
+    client.serve(to, badge, dead);
+    let reported = query_widths(client, to, units, Until::answer());
+    client.widths().learn(&reported);
 }
 
 /// Copy the IOMMU driver's boot module `module` into pages devmgr allocates
@@ -2516,24 +2411,24 @@ fn bridges(devices: &[pci::PciDevice]) -> Vec<(u16, Bdf, (u8, u8))>
 }
 
 /// The IOVA width of each of the `units` units of the instance `to`
-/// (`QUERY_UNIT`), all asked by `until`; 0 for one it does not report, which
-/// then takes no mapping.
-fn query_widths(client: &IommuClient, to: Called, units: usize, until: Until) -> Vec<u8>
+/// (`QUERY_UNIT`), all asked by `until`; none for one it does not report. An
+/// instance that reports a width no unit has is destroyed
+/// ([`IommuClient::judged`]).
+fn query_widths(client: &IommuClient, to: Called, units: usize, until: Until) -> Widths
 {
-    let mut widths = Vec::new();
-    if widths.try_reserve(units).is_err()
-    {
-        return widths;
-    }
+    let mut widths = Widths::default();
     for unit in 0..units
     {
         let msg = IpcMessage::builder(iommu_labels::QUERY_UNIT)
             .word(0, unit as u64)
             .build();
-        let width = client
-            .call_on(to, &msg, until)
-            .map_or(0, |[width]| u8::try_from(width).unwrap_or(0));
-        widths.push(width);
+        let Ok([bits]) = client.call_on(to, &msg, until)
+        else
+        {
+            continue;
+        };
+        // A refusal is logged by the destroy it causes.
+        let _ = client.judged(to, widths.report(unit, bits));
     }
     widths
 }
@@ -2548,8 +2443,8 @@ fn query_widths(client: &IommuClient, to: Called, units: usize, until: Until) ->
 /// (directly, or through a read whose buffer the DMA thread is mapping), and
 /// then answers every call queued on `ep` with an error until devmgr
 /// deletes it ([`drain`]). Before it tells `client` it sets the flag it
-/// returns, which [`IommuClient::serve_restarted`] reads for a death that
-/// came before the instance served. A post with tag 0, which no death post
+/// returns, which [`IommuClient::serve`] reads for a death that came before
+/// the instance served. A post with tag 0, which no death post
 /// carries (the correlator is a nonzero device badge), or the deletion of
 /// the queue, only ends the thread. An interrupted wait is waited again; any
 /// other failure of the wait, which a queue devmgr created and holds whole
@@ -2613,10 +2508,14 @@ fn watch_instance(client: &Arc<IommuClient>, ep: u64) -> Option<(u64, Arc<Atomic
 enum Settled
 {
     /// It reported ready: its process handle and release token, and its
-    /// device badge.
+    /// device badge. When it died after the report and before the settle
+    /// ended, `died` is that death's post, which the settle took and no
+    /// queue holds any more.
     Ready
     {
-        held: HeldChild, badge: u64
+        held: HeldChild,
+        badge: u64,
+        died: Option<firmware::roster::DeathPost>,
     },
     /// It was never started, so it turned no translation on and touched no
     /// unit.
@@ -2738,9 +2637,9 @@ fn spawn_and_settle(
         },
     };
     crate::record_spawned(&mut roster, spawned, &mut caps.slot_bars, ipc_buf);
-    crate::settle_batch(
+    crate::settle_roster(
         batch,
-        roster,
+        &mut roster,
         watch,
         catalog,
         registry,
@@ -2748,17 +2647,33 @@ fn spawn_and_settle(
         settle::SETTLE_TIMEOUT,
         ipc_buf,
     );
+    let died = roster.take_early_death(device_badge);
+    registry.serve(roster, &mut caps.slot_bars, ipc_buf);
     if registry.iommu_serves(device_badge)
     {
         Settled::Ready {
             held: kept,
             badge: device_badge,
+            died,
         }
     }
     else
     {
         Settled::NotReady(Some(kept))
     }
+}
+
+/// An instance a restart attempt started, which reported ready and is not
+/// served yet ([`Iommu::start_candidate`]).
+struct Candidate
+{
+    held: HeldChild,
+    badge: u64,
+    ep: u64,
+    /// The event queue of its death watch and that watch's flag
+    /// ([`watch_instance`]).
+    eq: u64,
+    dead: Arc<AtomicBool>,
 }
 
 impl Iommu
@@ -2768,7 +2683,7 @@ impl Iommu
     /// Restart). The dead instance's hold is kept until a commit. Each
     /// attempt ([`iommu_restart::attempt`]) is charged to the driver's
     /// budget and starts an instance from devmgr's image copy over the same
-    /// units, each to be adopted; once it reports ready with the same unit
+    /// units, each to be adopted; once it reports ready with the known unit
     /// widths, devmgr replays its records into it ([`Self::replay`]) and has
     /// it commit its tables into the anchors (`COMMIT`). The instance then
     /// serves, every call waiting for it is made on it, and every dead hold
@@ -2809,9 +2724,10 @@ impl Iommu
         }
     }
 
-    /// One restart attempt ([`Self::restart`]): what the replay rebuilt, or
-    /// `None`, logged, when the attempt failed.
-    fn attempt(
+    /// Start a restart attempt's instance ([`Self::attempt`]) from devmgr's
+    /// image copy over the kit's units; `None`, logged, the instance retired,
+    /// when it does not report ready or dies before its settle ends.
+    fn start_candidate(
         &self,
         kit: &mut Kit,
         caps: &mut caps::DevmgrCaps,
@@ -2819,7 +2735,7 @@ impl Iommu
         catalog: &mut DeviceCatalog,
         registry: &Registry,
         ipc_buf: *mut u64,
-    ) -> Option<Replayed>
+    ) -> Option<Candidate>
     {
         let started = crate::create_service_endpoint().and_then(|ep| {
             let watch = watch_instance(&self.client, ep);
@@ -2855,24 +2771,61 @@ impl Iommu
             registry,
             ipc_buf,
         );
-        let (held, badge) = match settled
+        let (hold, why) = match settled
         {
-            Settled::Ready { held, badge } => (held, badge),
-            Settled::NotStarted =>
+            Settled::Ready {
+                held,
+                badge,
+                died: None,
+            } =>
             {
-                let _ = syscall::event_post(eq, 0);
-                kit.retire(Instance { hold: None, ep, eq }, ipc_buf);
-                std::os::seraph::log!(warn: "IOMMU restart: instance not started");
-                return None;
+                return Some(Candidate {
+                    held,
+                    badge,
+                    ep,
+                    eq,
+                    dead,
+                });
             }
-            Settled::NotReady(hold) =>
+            Settled::Ready {
+                held,
+                badge,
+                died: Some(_),
+            } =>
             {
-                let _ = syscall::event_post(eq, 0);
-                kit.retire(Instance { hold, ep, eq }, ipc_buf);
-                std::os::seraph::log!(warn: "IOMMU restart: instance not ready");
-                return None;
+                registry.forget_iommu_instance(badge);
+                (Some(held), "died once ready")
             }
+            Settled::NotStarted => (None, "not started"),
+            Settled::NotReady(hold) => (hold, "not ready"),
         };
+        // Wake the death watch, whose observer may never have been bound, so
+        // it exits.
+        let _ = syscall::event_post(eq, 0);
+        kit.retire(Instance { hold, ep, eq }, ipc_buf);
+        std::os::seraph::log!(warn: "IOMMU restart: instance {}", why);
+        None
+    }
+
+    /// One restart attempt ([`Self::restart`]): what the replay rebuilt, or
+    /// `None`, logged, when the attempt failed.
+    fn attempt(
+        &self,
+        kit: &mut Kit,
+        caps: &mut caps::DevmgrCaps,
+        watch: &mut settle::DriverWatch,
+        catalog: &mut DeviceCatalog,
+        registry: &Registry,
+        ipc_buf: *mut u64,
+    ) -> Option<Replayed>
+    {
+        let Candidate {
+            held,
+            badge,
+            ep,
+            eq,
+            dead,
+        } = self.start_candidate(kit, caps, watch, catalog, registry, ipc_buf)?;
         let to = Called {
             ep,
             process: held.process_handle,
@@ -2904,7 +2857,7 @@ impl Iommu
             mappings: outcome.mappings,
             failed: outcome.committed(&mut self.client.domains()),
         };
-        self.client.serve_restarted(to, badge, &dead);
+        self.client.serve(to, badge, &dead);
         let mut released = 0usize;
         for retired in kit.retired.committed()
         {
@@ -2927,12 +2880,15 @@ impl Iommu
         Some(replayed)
     }
 
-    /// Replay devmgr's records into the restarted instance `to`
+    /// Check that the restarted instance `to`, which drives `units` units,
+    /// reports every unit width known, replay devmgr's records into it
     /// ([`Self::replay`]), then have it commit its tables (`COMMIT`), within
-    /// one [`Until`].
+    /// one [`Until`]. The width of a unit no instance had reported is taken
+    /// from it once it committed ([`Widths::learn`]).
     ///
     /// # Errors
-    /// The replay failed, or the instance refused the commit; logged.
+    /// The widths differ, the replay failed, or the instance refused the
+    /// commit; logged.
     fn replay_and_commit(
         &self,
         to: Called,
@@ -2941,43 +2897,43 @@ impl Iommu
     ) -> Result<Outcome, ()>
     {
         let until = Until::answer();
-        let outcome = self.replay(to, until, units, dma)?;
+        let reported = query_widths(&self.client, to, units, until);
+        if !self.client.widths().agrees_with(&reported)
+        {
+            std::os::seraph::log!(warn: "IOMMU restart: the instance reports other unit widths");
+            return Err(());
+        }
+        let outcome = self.replay(to, until, dma)?;
         self.client
             .send(to, &IpcMessage::new(iommu_labels::COMMIT), until)
             .map_err(|code| {
                 std::os::seraph::log!(warn: "IOMMU restart: COMMIT failed, err={}", code);
             })?;
+        self.client.widths().learn(&reported);
         Ok(outcome)
     }
 
-    /// Replay devmgr's records into the restarted instance `to`, which drives
-    /// `units` units and answers by `until`: check that it reports the widths
-    /// the boot instance did, then for each confined device of the DMA table
+    /// Replay devmgr's records into the restarted instance `to`, which answers
+    /// by `until`: for each confined device of the DMA table
     /// (`firmware::dma::DmaTable::replay`) `ATTACH` its function with its
     /// recorded handle and domain ID, `MAP_RESERVED` each firmware-reserved
-    /// range, `MAP_MSI` each held interrupt file and `MAP` each mapping it
-    /// may reach; and on VT-d set the interrupt remapping table up again on
+    /// range, `MAP_MSI` each held interrupt file and `MAP_HELD` each mapping
+    /// it may reach; and on VT-d set the interrupt remapping table up again on
     /// devmgr's cap and write each entry recorded. A device whose replay
     /// fails is blocked in the instance and counted in the [`Outcome`], which
     /// forgets its domain once the attempt commits.
     ///
     /// # Errors
-    /// The widths differ, the table cannot be read, a device's domain is
-    /// neither rebuilt nor blocked, or the remapping table or an entry is
-    /// refused; logged.
+    /// The table cannot be read, a device's domain is neither rebuilt nor
+    /// blocked or is answered under another name, or the remapping table or
+    /// an entry is refused; logged.
     fn replay(
         &self,
         to: Called,
         until: Until,
-        units: usize,
         dma: Option<&crate::dma::DmaService>,
     ) -> Result<Outcome, ()>
     {
-        if Some(&query_widths(&self.client, to, units, until)) != self.client.widths.get()
-        {
-            std::os::seraph::log!(warn: "IOMMU restart: the instance reports other unit widths");
-            return Err(());
-        }
         let Some(Ok(plan)) = dma.map(crate::dma::DmaService::replay)
         else
         {
@@ -3008,18 +2964,14 @@ impl Iommu
             if outcome.add(device.badge, device.handle, replay).is_err()
             {
                 std::os::seraph::log!(
-                    warn: "IOMMU restart: domain of device {} neither rebuilt nor blocked, or not \
-                           recorded",
+                    warn: "IOMMU restart: domain of device {} neither rebuilt nor blocked, not \
+                           the one named, or not recorded",
                     device.badge
                 );
                 return Err(());
             }
         }
-        let (table, entries) = {
-            let remaps = self.client.remaps();
-            let entries: Vec<RemapEntry> = remaps.entries().to_vec();
-            (remaps.table(), entries)
-        };
+        let table = self.client.remaps().table();
         if let Some(table) = table
         {
             let msg = remap_setup_msg(table.entries, table.extended, table.cap);
@@ -3032,9 +2984,16 @@ impl Iommu
                 std::os::seraph::log!(warn: "IOMMU restart: interrupt remapping table not taken");
                 return Err(());
             }
-            for entry in &entries
+            // Read one at a time, so the replay copies no record; this
+            // control thread is the one that writes them.
+            for index in 0usize..
             {
-                if let Err(code) = self.client.send(to, &remap_set_msg(entry), until)
+                let Some(entry) = self.client.remaps().entry(index)
+                else
+                {
+                    break;
+                };
+                if let Err(code) = self.client.send(to, &remap_set_msg(&entry), until)
                 {
                     std::os::seraph::log!(
                         warn: "IOMMU restart: remapping entry {} not written, err={}",
@@ -3083,8 +3042,7 @@ impl iommu_restart::ReplayCalls for ReplayOn<'_>
         }
         for m in &self.device.mappings
         {
-            let msg = map_msg(domain.handle, m.device_addr, m.access, m.cap)
-                .ok_or(iommu_errors::OUT_OF_RESOURCES)?;
+            let msg = map_held_msg(domain.handle, m);
             self.client.send(self.to, &msg, self.until)?;
         }
         Ok(self.device.mappings.len())

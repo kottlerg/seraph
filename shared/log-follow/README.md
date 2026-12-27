@@ -14,7 +14,9 @@ through the query interface
 ([services/logd/docs/ipc-interface.md](../../services/logd/docs/ipc-interface.md) § Queries and
 § Subscriptions). Every exchange with logd goes through a `Call`, the IPC call on
 the authority the program holds, so the crate's logic runs on the host against replies a test
-builds.
+builds. A reply is judged before it is read: a page or a sink's entry carries no capability, and a
+subscription's reply exactly its token and its words (`ipc::log_query::Subscribed::take`). Any other
+is `Error::Malformed`, and each capability it delivered is deleted.
 
 - `Slots` holds the slots `QUERY_SLOTS` reported, by slot serial, which a history entry names its
   sender by. `resolve` reads the whole table again when it lacks an entry's serial or holds the

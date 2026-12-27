@@ -112,11 +112,11 @@ keeps its count, and every later quiesce of the process is refused; that is acce
 of the capability it holds is.
 
 The runtime's own threads are at their wait at the point, hold no lock of the runtime's, and are
-discarded by the restore. The fs release handler and a child's death bridge are idle there whenever
-the conditions above hold. A process's log sender
-([runtime/ruststd/README.md](../runtime/ruststd/README.md) § Log sender) is there once it has sent
-every line it holds: the runtime waits for that before it sends `QUIESCE`, for a log call's bound at
-most, and the call is refused when a line is left, as when the log receiver does not answer.
+discarded by the restore. A child's death bridge is idle there whenever the conditions above hold. A
+process's log sender ([runtime/ruststd/README.md](../runtime/ruststd/README.md) § Log sender) is
+there once it has sent every line it holds: the runtime waits for that before it sends `QUIESCE`,
+for a log call's bound at most, and the call is refused when a line is left, as when the log
+receiver does not answer.
 
 At the call the runtime saves the caller's callee-saved registers, its stack pointer and its return
 address in a resume record in its own memory, creates a Notification for this call, and sends
@@ -290,11 +290,10 @@ the restore stack pointer, on the restored stack, and rebinds before it resumes:
 - it drops every runtime state that names a capability of the captured process without using the
   capability: the thread's own cap, the root and current-directory caps and the current-directory
   path, the allocator's memmgr endpoint, address space, object slabs and `CSpace` slot reserve,
-  the memory-pressure registration, the stdio rings and their page reservations, the thread
-  registry and the reaper's death queues, the fs release handler, the time service's cap, the log
-  cap, the service-registry cap, and the main thread's `Parker` Notification; it releases the
-  regions it holds for the threads it discards; then it takes each anew from the new process's
-  caps, as a fresh `_start` does;
+  the memory-pressure registration, the stdio rings and their page reservations, the thread registry
+  and the reaper's death queues, the time service's cap, the log cap, the service-registry cap, and
+  the main thread's `Parker` Notification; it releases the regions it holds for the threads it
+  discards; then it takes each anew from the new process's caps, as a fresh `_start` does;
 - it keeps the heap's bytes, the page-reservation arena and every memmgr region, which the
   restore holds as captured;
 - it draws the process's `HashMap` key seed again, so maps the clones of one snapshot create

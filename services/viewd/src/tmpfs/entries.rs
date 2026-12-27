@@ -127,7 +127,6 @@ impl Tmpfs
         let Some(cap) = open.mint(id)
         else
         {
-            // Closing the open deletes its release SEND.
             self.sessions().close(OpenRef(id));
             return Err(ipc::fs_errors::IO_ERROR);
         };
@@ -135,8 +134,7 @@ impl Tmpfs
     }
 
     /// `FS_OPEN` on a file's node cap: an open in the session the request's
-    /// session cap names, with the release SEND it carries, and its open cap
-    /// in the reply.
+    /// session cap names, and its open cap in the reply.
     pub(super) fn open(&self, request: &Request<'_, '_>, reply: &mut Reply) -> Option<Undo>
     {
         if !self.is_live(request.node, Some(Kind::File))
@@ -144,7 +142,7 @@ impl Tmpfs
             reply_keeping_none(request.admitted, ipc::fs_errors::INVALID_BADGE, reply);
             return None;
         }
-        let (session, release_send) = match request_session(request.admitted.caps(), self.endpoint)
+        let session = match request_session(request.admitted.caps(), self.endpoint)
         {
             Ok(session) => session,
             Err(code) =>
@@ -157,7 +155,6 @@ impl Tmpfs
             node_id: request.node,
             rights: request.rights,
             service: self.endpoint,
-            release_send,
         };
         match self.record(session, open)
         {
@@ -232,7 +229,7 @@ impl Tmpfs
         {
             return self.create_open(request, name, how, reply);
         }
-        // A plain create takes no cap, and the gate admits the ones a
+        // A plain create takes no cap, and the gate admits the one a
         // create-open carries.
         for &cap in request.admitted.caps()
         {
@@ -264,7 +261,7 @@ impl Tmpfs
                 return None;
             }
         };
-        let (session, release_send) = match request_session(request.admitted.caps(), self.endpoint)
+        let session = match request_session(request.admitted.caps(), self.endpoint)
         {
             Ok(session) => session,
             Err(code) =>
@@ -279,7 +276,6 @@ impl Tmpfs
             node_id: NodeId::ROOT,
             rights,
             service: self.endpoint,
-            release_send,
         };
         let (id, open_cap) = match self.record(session, open)
         {

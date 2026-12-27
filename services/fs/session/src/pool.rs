@@ -21,12 +21,12 @@
 //!
 //! **Records.** A session record (one slot) holds the session's id, its two
 //! capabilities, its counts, and its place in the list of sessions. An open
-//! record (two slots, at an even slot) holds the open's id, its node, its
-//! release SEND, [`OPEN_STATE_WORDS`] words that are the driver's own (where
-//! its reads stand, in whatever form the driver keeps it; zero at a new
-//! open), and the chain of its held pages. A held-page record (one slot)
-//! holds one page the open's client was lent by `FS_READ_MEMORY`
-//! ([`crate::lent`]): its cookie, its page number and its frame's words.
+//! record (two slots, at an even slot) holds the open's id, its node,
+//! [`OPEN_STATE_WORDS`] words that are the driver's own (where its reads stand,
+//! in whatever form the driver keeps it; zero at a new open), and the chain of
+//! its held pages. A held-page record (one slot) holds one page the open's
+//! client was lent by `FS_READ_MEMORY` ([`crate::lent`]): its cookie, its page
+//! number and its frame's words.
 //!
 //! **Kept page.** A session can keep one page that holds no record and that
 //! nobody maps but the driver ([`SessionPool::keep`]), so that its next read
@@ -166,8 +166,7 @@ pub const OPEN_STATE_WORDS: usize = 9;
 const O_ID: usize = 0;
 const O_CHAIN: usize = 1;
 const O_NODE: usize = 2;
-const O_RELEASE: usize = 3;
-const O_STATE: usize = 4;
+const O_STATE: usize = 3;
 const O_HELD: usize = O_STATE + OPEN_STATE_WORDS;
 const O_HELD_COUNT: usize = O_HELD + 1;
 const O_SESSION: usize = O_HELD_COUNT + 1;
@@ -194,10 +193,8 @@ pub struct OpenFields
 {
     /// The node the open was minted on.
     pub node: u64,
-    /// The client's release SEND, 0 when the open carried none.
-    pub release_cap: u64,
-    /// The driver's own words: zero at a new open, then what the driver
-    /// writes ([`SessionPool::write_open`]).
+    /// The driver's own words: zero at a new open, then what the driver writes
+    /// ([`SessionPool::write_open`]).
     pub state: [u64; OPEN_STATE_WORDS],
 }
 
@@ -890,13 +887,11 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
     {
         let mut fields = OpenFields {
             node: 0,
-            release_cap: 0,
             state: [0; OPEN_STATE_WORDS],
         };
         if let Some(words) = self.record(open)
         {
             fields.node = words.get(O_NODE).copied().unwrap_or(0);
-            fields.release_cap = words.get(O_RELEASE).copied().unwrap_or(0);
             for (w, &from) in fields.state.iter_mut().zip(words.iter().skip(O_STATE))
             {
                 *w = from;
@@ -917,10 +912,6 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
         if let Some(w) = words.get_mut(O_NODE)
         {
             *w = fields.node;
-        }
-        if let Some(w) = words.get_mut(O_RELEASE)
-        {
-            *w = fields.release_cap;
         }
         for (w, &from) in words.iter_mut().skip(O_STATE).zip(fields.state.iter())
         {
@@ -959,21 +950,19 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
     /// held goes to `held`, with the store that holds it, as its record goes,
     /// and each session page the removal empties joins the freed pages
     /// ([`Self::take_freed`]), so a removal takes no memory and gives back
-    /// everything the open had. Returns the open's fields, whose release SEND
-    /// the caller deletes; `None` when it is not a live open.
-    pub fn remove_open(
-        &mut self,
-        open: Link,
-        mut held: impl FnMut(&mut S, HeldPage),
-    ) -> Option<OpenFields>
+    /// everything the open had. `false` when it is not a live open.
+    pub fn remove_open(&mut self, open: Link, mut held: impl FnMut(&mut S, HeldPage)) -> bool
     {
         let id = self.word(open, O_ID);
         if self.open(id) != Some(open)
         {
-            return None;
+            return false;
         }
-        let session = self.session_of(open)?;
-        let fields = self.open_fields(open);
+        let Some(session) = self.session_of(open)
+        else
+        {
+            return false;
+        };
         while let Some(l) = Link::from_word(self.word(open, O_HELD))
         {
             self.set_word(open, O_HELD, self.word(l, P_NEXT));
@@ -989,17 +978,16 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
         let opens = self.word(session, S_OPENS).saturating_sub(1);
         self.set_word(session, S_OPENS, opens);
         self.give_back(session, open, 2);
-        Some(fields)
+        true
     }
 
-    /// Remove every open, of every session, whose fields `matches` accepts,
-    /// as [`Self::remove_open`] does: each page one held goes to `held`, and
-    /// each one's fields to `removed`. Takes no memory.
+    /// Remove every open, of every session, whose fields `matches` accepts, as
+    /// [`Self::remove_open`] does: each page one held goes to `held`. Takes no
+    /// memory.
     pub fn remove_opens_where(
         &mut self,
         matches: impl Fn(&OpenFields) -> bool,
         mut held: impl FnMut(&mut S, HeldPage),
-        mut removed: impl FnMut(OpenFields),
     )
     {
         let mut at = self.sessions;
@@ -1007,12 +995,10 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
         {
             while let Some(open) = self.first_open_where(session, &matches)
             {
-                let Some(fields) = self.remove_open(open, &mut held)
-                else
+                if !self.remove_open(open, &mut held)
                 {
                     break;
-                };
-                removed(fields);
+                }
             }
             at = Link::from_word(self.word(session, S_NEXT));
         }
@@ -1192,17 +1178,15 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
     // ── session end ──────────────────────────────────────────────────────
 
     /// End the session `session` names: remove every open of it, as
-    /// [`Self::remove_open`] does, each page an open held going to `held`
-    /// and each open's fields to `removed`, then the session itself, every
-    /// page of it, the first and the one it keeps included, joining the freed
-    /// pages ([`Self::take_freed`]). Takes no memory. Returns the session's fields
-    /// as they stood before, whose caps the caller releases; `None` when it
-    /// is not a live session.
+    /// [`Self::remove_open`] does, each page an open held going to `held`, then
+    /// the session itself, every page of it, the first and the one it keeps
+    /// included, joining the freed pages ([`Self::take_freed`]). Takes no
+    /// memory. Returns the session's fields as they stood before, whose caps
+    /// the caller releases; `None` when it is not a live session.
     pub fn end_session(
         &mut self,
         session: Link,
         mut held: impl FnMut(&mut S, HeldPage),
-        mut removed: impl FnMut(OpenFields),
     ) -> Option<SessionFields>
     {
         let fields = self.session_fields(session);
@@ -1212,12 +1196,10 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
         }
         while let Some(open) = self.first_open_where(session, |_| true)
         {
-            let Some(open_fields) = self.remove_open(open, &mut held)
-            else
+            if !self.remove_open(open, &mut held)
             {
                 break;
-            };
-            removed(open_fields);
+            }
         }
         self.index_remove(fields.id, session);
         let prev = Link::from_word(self.word(session, S_PREV));
@@ -1253,7 +1235,6 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
         &mut self,
         matches: impl Fn(u64, &SessionFields) -> bool,
         mut held: impl FnMut(&mut S, HeldPage),
-        mut removed: impl FnMut(OpenFields),
         mut ended: impl FnMut(SessionFields),
     ) -> usize
     {
@@ -1264,7 +1245,7 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
             // Read before the session ends, which frees its record.
             at = Link::from_word(self.word(session, S_NEXT));
             if matches(self.endpoint_of(session), &self.session_fields(session))
-                && let Some(fields) = self.end_session(session, &mut held, &mut removed)
+                && let Some(fields) = self.end_session(session, &mut held)
             {
                 ended(fields);
                 count = count.saturating_add(1);
@@ -1342,7 +1323,6 @@ mod tests
     {
         OpenFields {
             node,
-            release_cap: node + 1,
             state: [0; OPEN_STATE_WORDS],
         }
     }
@@ -1390,7 +1370,7 @@ mod tests
         assert_eq!((p.endpoint_of(a), p.endpoint_of(b)), (5, 0));
         let fields = p.session_fields(a);
         assert_eq!((fields.charge_cap, fields.liveness_cap), (1, 2));
-        let _ = p.end_session(a, |_, _| {}, |_| {});
+        let _ = p.end_session(a, |_, _| {});
         let again = p.new_session(0, frame(0), 1, 2).unwrap();
         assert_eq!(p.endpoint_of(again), 0, "a page's earlier tag carried over");
     }
@@ -1439,7 +1419,7 @@ mod tests
         );
         p.hold(o, held(1), 4).unwrap();
         let mut given = Vec::new();
-        p.remove_open(o, |_, h| given.push(h)).unwrap();
+        assert!(p.remove_open(o, |_, h| given.push(h)));
         assert_eq!(given, vec![held(1)]);
         let reused = p.new_open(s, fields(2)).unwrap();
         assert_eq!(reused, o);
@@ -1498,8 +1478,8 @@ mod tests
                     {
                         let (open, node, cookies) = live.remove(pick % live.len());
                         let mut given: Vec<u64> = Vec::new();
-                        let removed = pool.remove_open(open, |_, h| given.push(h.cookie)).unwrap();
-                        assert_eq!(removed.node, node);
+                        assert_eq!(pool.open_fields(open).node, node);
+                        assert!(pool.remove_open(open, |_, h| given.push(h.cookie)));
                         given.sort_unstable();
                         assert_eq!(given, cookies);
                         while let Some(freed) = pool.take_freed()
@@ -1541,11 +1521,13 @@ mod tests
         let later = p.new_open(s, fields(99)).unwrap();
         assert_eq!(later.page(), 1);
         // A record freed in the first page is taken before the later page's.
-        assert_eq!(p.remove_open(first[3], |_, _| ()), Some(fields(3)));
+        assert_eq!(p.open_fields(first[3]), fields(3));
+        assert!(p.remove_open(first[3], |_, _| ()));
         assert_eq!(p.take_freed(), None);
         let again = p.new_open(s, fields(98)).unwrap();
         assert_eq!(again.page(), 0);
-        assert_eq!(p.remove_open(later, |_, _| ()), Some(fields(99)));
+        assert_eq!(p.open_fields(later), fields(99));
+        assert!(p.remove_open(later, |_, _| ()));
         assert_eq!(p.take_freed(), Some(freed(1)));
         assert_eq!(p.take_freed(), None);
         assert_eq!(p.session_fields(s).pages, 1);
@@ -1557,7 +1539,7 @@ mod tests
         let mut p = pool(1);
         let s = p.new_session(0, frame(0), 1, 2).unwrap();
         let o = p.new_open(s, fields(1)).unwrap();
-        assert!(p.remove_open(o, |_, _| ()).is_some());
+        assert!(p.remove_open(o, |_, _| ()));
         assert_eq!(p.take_freed(), None);
         assert_eq!(p.session(p.id_of(s)), Some(s));
     }
@@ -1569,9 +1551,9 @@ mod tests
         let s = p.new_session(0, frame(0), 1, 2).unwrap();
         let o = p.new_open(s, fields(1)).unwrap();
         let id = p.id_of(o);
-        p.remove_open(o, |_, _| ()).unwrap();
+        assert!(p.remove_open(o, |_, _| ()));
         assert_eq!(p.open(id), None);
-        assert!(p.remove_open(o, |_, _| ()).is_none());
+        assert!(!p.remove_open(o, |_, _| ()));
         let reused = p.new_open(s, fields(2)).unwrap();
         assert_eq!(reused, o);
         assert_ne!(p.id_of(reused), id);
@@ -1594,7 +1576,7 @@ mod tests
         assert_eq!(p.held(o), vec![held(1)]);
         p.hold(o, held(3), 2).unwrap();
         let mut given = Vec::new();
-        p.remove_open(o, |_, h| given.push(h)).unwrap();
+        assert!(p.remove_open(o, |_, h| given.push(h)));
         given.sort_unstable_by_key(|h| h.cookie);
         assert_eq!(
             given.iter().map(|h| h.cookie).collect::<Vec<_>>(),
@@ -1638,19 +1620,16 @@ mod tests
         let ids: Vec<u64> = opens.iter().map(|&o| p.id_of(o)).collect();
         let sid = p.id_of(s);
         let mut given = Vec::new();
-        let mut gone = Vec::new();
-        let ended = p
-            .end_session(s, |_, h| given.push(h), |f| gone.push(f))
-            .unwrap();
+        let ended = p.end_session(s, |_, h| given.push(h)).unwrap();
         assert_eq!(ended.id, sid);
-        assert_eq!(gone.len(), opens.len());
+        assert_eq!(ended.opens, u64::try_from(opens.len()).unwrap());
         assert_eq!(given, vec![held(7)]);
         let mut frames: Vec<Frame> = core::iter::from_fn(|| p.take_freed()).collect();
         frames.sort_unstable();
         assert_eq!(frames, vec![freed(0), freed(1)]);
         assert_eq!(p.session(sid), None);
         assert!(ids.iter().all(|&id| p.open(id).is_none()));
-        assert!(p.end_session(s, |_, _| (), |_| ()).is_none());
+        assert!(p.end_session(s, |_, _| ()).is_none());
         assert_eq!(p.sessions(), vec![other]);
         assert_eq!(p.open(p.id_of(kept)), Some(kept));
         assert_eq!(p.live(), 2);
@@ -1674,15 +1653,9 @@ mod tests
         p.hold(in_a, held(2), 4).unwrap();
         let (ia, ib) = (p.id_of(in_a), p.id_of(in_b));
         let mut given = Vec::new();
-        let mut gone = Vec::new();
-        p.remove_opens_where(
-            |f| f.node == 9,
-            |_, h| given.push(h.cookie),
-            |f| gone.push(f.node),
-        );
+        p.remove_opens_where(|f| f.node == 9, |_, h| given.push(h.cookie));
         given.sort_unstable();
         assert_eq!(given, vec![1, 2]);
-        assert_eq!(gone, vec![9, 9]);
         assert_eq!((p.open(ia), p.open(ib)), (None, None));
         // The held page's record was alone in session b's later page.
         assert_eq!(p.take_freed(), Some(freed(2)));
@@ -1698,9 +1671,9 @@ mod tests
         let a = p.new_session(0, frame(0), 1, 2).unwrap();
         let b = p.new_session(1, frame(1), 1, 2).unwrap();
         let c = p.new_session(2, frame(2), 1, 2).unwrap();
-        p.end_session(b, |_, _| (), |_| ()).unwrap();
+        p.end_session(b, |_, _| ()).unwrap();
         assert_eq!(p.sessions(), vec![c, a]);
-        p.end_session(c, |_, _| (), |_| ()).unwrap();
+        p.end_session(c, |_, _| ()).unwrap();
         assert_eq!(p.sessions(), vec![a]);
     }
 
@@ -1722,15 +1695,13 @@ mod tests
         }
         assert_eq!(p.session_count(), 12);
         let mut ended = Vec::new();
-        let mut opens = 0;
         let count = p.end_sessions_where(
             |tag, _| tag == 7,
             |_, _| {},
-            |_| opens += 1,
-            |fields| ended.push(fields.charge_cap),
+            |fields| ended.push((fields.charge_cap, fields.opens)),
         );
-        assert_eq!((count, opens), (4, 4));
-        assert_eq!(ended, vec![11, 6, 5, 0]);
+        assert_eq!(count, 4);
+        assert_eq!(ended, vec![(11, 1), (6, 1), (5, 1), (0, 1)]);
         assert_eq!(p.session_count(), 8);
         assert!(p.sessions().iter().all(|&s| p.endpoint_of(s) == 3));
         let mut pages: Vec<u32> = core::iter::from_fn(|| p.take_freed())
@@ -1739,7 +1710,7 @@ mod tests
         pages.sort_unstable();
         assert_eq!(pages, vec![0, 5, 6, 11]);
         // Every session, by its fields.
-        let rest = p.end_sessions_where(|_, f| f.opens == 1, |_, _| {}, |_| {}, |_| {});
+        let rest = p.end_sessions_where(|_, f| f.opens == 1, |_, _| {}, |_| {});
         assert_eq!((rest, p.session_count(), p.live()), (8, 0, 0));
     }
 
@@ -1767,7 +1738,7 @@ mod tests
         assert_eq!((p.take_kept(s), p.session_count()), (None, 2));
         // The end of a session gives its page back, and no other's.
         assert!(p.keep(s, freed(2)) && p.keep(other, freed(3)));
-        p.end_session(s, |_, _| (), |_| ()).unwrap();
+        p.end_session(s, |_, _| ()).unwrap();
         let mut frames: Vec<Frame> = core::iter::from_fn(|| p.take_freed()).collect();
         frames.sort_unstable();
         assert_eq!(frames, vec![freed(0), freed(2)]);
@@ -1824,7 +1795,7 @@ mod tests
         }
         for &s in all.iter().skip(1)
         {
-            p.end_session(s, |_, _| (), |_| ()).unwrap();
+            p.end_session(s, |_, _| ()).unwrap();
             assert!(p.index_heads() <= (2 * p.live()).max(MIN_HEADS));
         }
         assert_eq!(p.index_heads(), MIN_HEADS);
@@ -1870,7 +1841,7 @@ mod tests
         // With pages again the next insert doubles, and the old table's page
         // goes back.
         p.index_source_mut().limit = usize::MAX;
-        p.end_session(all[1], |_, _| (), |_| ()).unwrap();
+        p.end_session(all[1], |_, _| ()).unwrap();
         let s = p.new_session(1, frame(1), 1, 2).unwrap();
         assert!(p.index_heads() > MIN_HEADS);
         assert_eq!(p.index_pages(), p.index_source().held());
@@ -1902,7 +1873,7 @@ mod tests
         assert_eq!(p.live(), 7);
         // Closing frees a record but no id.
         let first = p.open(2).unwrap();
-        p.remove_open(first, |_, _| ()).unwrap();
+        assert!(p.remove_open(first, |_, _| ()));
         assert_eq!(p.new_open(s, fields(9)), Err(PoolError::Exhausted));
     }
 

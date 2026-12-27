@@ -93,9 +93,9 @@ services/svctest/
         │                      #   `run --whole-lines` checks the log
         ├── serial_transmit.rs # With the serial driver's transmitter stopped: numbered lines
         │                      #   written between `serial-burst begin` and `end` answered from
-        │                      #   its ring, a read answered beside a SERIAL_WRITE_SENT write that
-        │                      #   waits until the transmitter is started; `run --whole-lines`
-        │                      #   checks the log
+        │                      #   its ring, a read answered beside more SERIAL_WRITE_SENT writes
+        │                      #   than the driver has service threads, which wait until the
+        │                      #   transmitter is started; `run --whole-lines` checks the log
         ├── thread_exits.rs    # Another process ended through an attach from a worker thread,
         │                      #   then its main thread, each by an exit syscall it is pointed at
         ├── threading.rs       # Threads, per-thread stdio/alloc, TLS, identity, sync primitives;
@@ -113,7 +113,10 @@ services/svctest/
         │                      #   destroy, end post, end queue
         ├── crash.rs           # procmgr's crash endpoint: registration, handover, take-back
         ├── crashd.rs          # crashd over `crashme`: fault deaths with a fault-class exit, the
-        │                      #   core each leaves, a live core and its refusal, a held fault
+        │                      #   core each leaves, a live core and its refusal
+        ├── crashd_hold.rs     # crashd's hold: a fault resumed, timed out in three ways, held
+        │                      #   beside a process that fills the slots, and not begun by a
+        │                      #   forged reason
         ├── deadline.rs        # The `deadline` fixture: worker cancelled, call deadlines
         ├── debugger.rs        # The `debugger` fixture: breakpoints, memory, single-step, upcall
         ├── threadchurn.rs     # The `threadchurn` fixture: bounded CSpace-slot growth
@@ -242,8 +245,9 @@ services/svctest/
         ├── swapd.rs           # swapd's disk tier end to end: memmgr serving with a write and a
         │                      #   restore in flight and swapd's threads stopped, write-out at
         │                      #   `CRITICAL`, the storage path's stacks never evicted, the want
-        │                      #   path, its request gate, swapd killed and restarted, the fault
-        │                      #   path through the next instance; all-RAM-accounted identity
+        │                      #   path, its request gate, no slot free after `SWAP_LOST` until
+        │                      #   swapd, killed and restarted, registers again, the fault path
+        │                      #   through the next instance; all-RAM-accounted identity
         ├── swap_commit.rs     # Commitment backed by swap slots: admitted past the free pages by
         │                      #   the overcommit allowance and refused past it; with crashd's
         │                      #   hold, a child writes a commitment past the draw room and reads
@@ -262,7 +266,7 @@ services/svctest/
         ├── fs_ipc.rs          # Raw `FS_*` IPC against vfsd and fatfs
         ├── fs_opens.rs        # Per-open fatfs state: dead-open reclaim, close
         ├── fs_lent_pages.rs   # The pages FS_READ_MEMORY lends: what they show, their bounds, no
-        │                      #   cache slot held
+        │                      #   cache slot held, an image's read at procmgr's max
         ├── fs_sessions.rs     # fatfs sessions: charge on the client's node, LIMIT, return
         ├── fs_create_open.rs  # A create that opens its file in one request: no entry left at
         │                      #   the node's max; a create through a grant-less root refused
@@ -278,7 +282,8 @@ services/svctest/
         ├── blk_regions.rs     # virtio-blk's registered DMA regions on a scratch partition:
         │                      #   a round trip, the refusals, one region per cap, the bound,
         │                      #   many grants' regions, unregistration, a killed child's
-        │                      #   registration ended
+        │                      #   registration ended, one grant's backlog delaying no other,
+        │                      #   a retire ending its holder's caps
         ├── app_read.rs        # procmgr's read of an app's file by its seal: a program file
         │                      #   returned as stored, an unlisted name refused, each refusal
         │                      #   fixture refused as its defect says, and more seals than
@@ -315,7 +320,8 @@ services/svctest/
         ├── session_crash.rs   # The crash-read capability: an administrator session's job
         │                      #   reads a core, one without the grant or the key holds none
         ├── session_servers.rs # An app-led server's endpoint kept over its restart: a client's
-        │                      #   identity, the owner-storage server's held restart
+        │                      #   identity, the owner-storage server's held restart; the wait for
+        │                      #   the boot servers before a phase fills memmgr's pool
         ├── session_share.rs   # What one operator badge can take of sessiond: end queues revoked,
         │                      #   the quota of interfaces, a flood of opens beside other requests
         ├── session_restart.rs # sessiond killed through an attach and restarted: the boot
@@ -480,7 +486,8 @@ the svcmgr second-seed-round phase (`caps[4]` and `caps[5]`), the svcmgr stray-c
 (`caps[6]`, `caps[15]`, `caps[27]` and `caps[33]`), the `crash_origin` phase (`caps[6]` and
 `caps[15]`), the `logd_restart` phase's session (`caps[15]`), the `sessiond_restart` phase
 (`caps[15]`, `caps[33]` and `caps[34]`), the `vfsd_unmount_remount` phase's `owner-server` case
-(`caps[34]`), the `crash_endpoint`, `logd_reserve`, `logd_restart`, `logd_sinks`, `logd_flush`,
+(`caps[34]`), the wait for the boot servers of each phase that fills memmgr's pool (`caps[33]`
+and `caps[34]`), the `crash_endpoint`, `logd_reserve`, `logd_restart`, `logd_sinks`, `logd_flush`,
 `memmgr_swap`, `memmgr_node_reclaim`, `memmgr_swap_client`, `memmgr_swap_raw`, `memmgr_superpage`,
 `swapd`, `vfsd_driver_death`, `vfsd_session_driver_restart`, `vfsd_session_receive_revoked`,
 `vfsd_session_silent_driver`, `devmgr_iommu_no_answer`, `rtc_create_retry`, `procmgr_snapshot`,
@@ -546,8 +553,8 @@ zero.
 | `caps[30]` | `pwrmgr.shutdown.test` (`SEND\|GRANT`) | `pwrmgr_gate` phase: pwrmgr's gate refuses requests of a wrong shape through it, caps deleted; svcmgr seed-only check |
 | `caps[31]` | `timed.test` (`SEND\|GRANT`) | `timed_gate` phase: timed's gate refuses requests of a wrong shape through it, caps deleted; svcmgr seed-only check |
 | `caps[32]` | `stopsrc.ctl.test` (`SEND\|GRANT`) | `stopsrc_gate` phase: the fixture's gate refuses requests of a wrong shape and the stop labels through it, caps deleted; zero in a boot that does not stage `stopsrc` |
-| `caps[33]` | (`debug_authority`) | `crash_endpoint` phase; `logd_reserve` and `logd_restart` phases: find and attach to logd, and the `logd_reserve` phase to the `fatfs:/` and `fatfs:/data/owners` drivers; `logd_flush` phase: finds, attaches to, stops, and starts the serial driver; `logd_sinks` phase: finds, attaches to, stops, and kills the sink drivers, and finds, attaches to, and stops the restarted framebuffer driver; `serial_transmit` phase: finds and attaches to the serial driver, and stops and starts its transmitter thread; drivers hwrng restart phase: kills the virtio-rng driver; `rtc_create_retry` phase: finds devmgr and the RTC driver, attaches to devmgr, stops and starts its main thread, and kills the RTC driver; `timed_rtc_restart` phase: finds and kills the RTC driver and timed; `logdisk` phase: finds and kills logdisk; `vfsd_driver_death` phase: finds and kills the `/data/owners` fatfs driver, `RESTART_BURST` plus one times, the first time by pointing two of its threads at exit syscalls; `vfsd_session_driver_restart` phase: finds and kills that driver, and finds vfsd, attaches to it, and stops and starts its two threads that create a filesystem driver; `vfsd_session_receive_revoked` phase: finds vfsd, attaches to it, and reads what each of its threads waits in; `vfsd_session_silent_driver` phase: finds the `fatfs:/esp` driver, attaches to it, and suspends its threads; `memmgr_swap` phase: finds the fixture child and attaches to it and to logd, reads their memory, and sends `MAKE_RESIDENT` for every process; `memmgr_node_reclaim` phase: sends `MAKE_RESIDENT` for every process; `memmgr_swap_client` phase: the same for its fixture child, and every other process's ranges; `memmgr_swap_raw` phase: the same, and `MAKE_RESIDENT` of one chunk of its fixture child, and `QUERY_RESIDENCY` of its main region, and for its badge once it has exited; `memmgr_superpage` phase: finds its fixture child, attaches to it and reads its memory, and sends `MAKE_RESIDENT` for every process; `swapd` phase: the same, and attaches to, stops, and reads the stacks of swapd, devmgr, virtio-blk, and the IOMMU driver, and kills swapd; `devmgr_iommu_restart` phase: finds and kills the IOMMU driver; `devmgr_iommu_no_answer` phase: finds and attaches to it, and suspends its threads; `svcmgr_stop_service` phase: `LIST_PROCESSES` for `stopsrc`'s job; `memmgr_memory_object_text` phase: finds its child and svctest itself, and sends `MAKE_PRIVATE` for each; `procmgr_image_sharing` phase: finds its children, and sends `MAKE_RESIDENT` and `MAKE_PRIVATE` for them; `procmgr_snapshot` phase: finds its children and sends `SNAPSHOT` for them, and for the first one's badge once it has exited; `memmgr_swap` and `swapd` phases: send `SNAPSHOT` for the fixture child; `procmgr_capture_bound` phase: finds its child and sends `SNAPSHOT` for it; `memmgr_numa_refill` phase: finds its fixture child and sends `QUERY_RESIDENCY` of its regions by node; `sessiond_operator` phase: finds the leaders of a private and an operator session and their jobs, attaches to each and writes a page of its text; `crash_report_badges` phase: finds svctest itself and an operator session's leader, and sends `CRASH_REPORTER` for each and for a badge no process carries; svctest declares itself undebuggable at startup |
-| `caps[34]` | (`stop_authority`) | `svcmgr_gate` phase: svcmgr's gate refuses the client labels on the stop badge and the stop labels of a wrong shape; `svcmgr_stop_service` phase: svcmgr's `STOP_CANDIDATE`, `LIST_CANDIDATES` and `LIST_STOP_SOURCES`; `sessiond_operator` and `oom_policy` phases: `LIST_STOP_SOURCES` for sessiond's stop SEND; `oom_policy`, `logd_reserve` and `rtc_create_retry` phases, no-stop case: `LIST_CANDIDATES` and `STOP_CANDIDATE` of memhog |
+| `caps[33]` | (`debug_authority`) | `crash_endpoint` phase; each phase that fills the pool: finds the processes without a name, the boot servers' leaders among them, and attaches to each; `logd_reserve` and `logd_restart` phases: find and attach to logd, and the `logd_reserve` phase to the `fatfs:/` and `fatfs:/data/owners` drivers; `logd_flush` phase: finds, attaches to, stops, and starts the serial driver; `logd_sinks` phase: finds, attaches to, stops, and kills the sink drivers, and finds, attaches to, and stops the restarted framebuffer driver; `serial_transmit` phase: finds and attaches to the serial driver, and stops and starts its transmitter thread; drivers hwrng restart phase: kills the virtio-rng driver; `rtc_create_retry` phase: finds devmgr and the RTC driver, attaches to devmgr, stops and starts its main thread, and kills the RTC driver; `timed_rtc_restart` phase: finds and kills the RTC driver and timed; `logdisk` phase: finds and kills logdisk; `vfsd_driver_death` phase: finds and kills the `/data/owners` fatfs driver, `RESTART_BURST` plus one times, the first time by pointing two of its threads at exit syscalls; `vfsd_session_driver_restart` phase: finds and kills that driver, and finds vfsd, attaches to it, and stops and starts its two threads that create a filesystem driver; `vfsd_session_receive_revoked` phase: finds vfsd, attaches to it, and reads what each of its threads waits in; `vfsd_session_silent_driver` phase: finds the `fatfs:/esp` driver, attaches to it, and suspends its threads; `memmgr_swap` phase: finds the fixture child and attaches to it and to logd, reads their memory, and sends `MAKE_RESIDENT` for every process; `memmgr_node_reclaim` phase: sends `MAKE_RESIDENT` for every process; `memmgr_swap_client` phase: the same for its fixture child, and every other process's ranges; `memmgr_swap_raw` phase: the same, and `MAKE_RESIDENT` of one chunk of its fixture child, and `QUERY_RESIDENCY` of its main region, and for its badge once it has exited; `memmgr_superpage` phase: finds its fixture child, attaches to it and reads its memory, and sends `MAKE_RESIDENT` for every process; `swapd` phase: the same, and attaches to, stops, and reads the stacks of swapd, devmgr, virtio-blk, and the IOMMU driver, and kills swapd; `devmgr_iommu_restart` phase: finds and kills the IOMMU driver; `devmgr_iommu_no_answer` phase: finds and attaches to it, and suspends its threads; `svcmgr_stop_service` phase: `LIST_PROCESSES` for `stopsrc`'s job; `memmgr_memory_object_text` phase: finds its child and svctest itself, and sends `MAKE_PRIVATE` for each; `procmgr_image_sharing` phase: finds its children, and sends `MAKE_RESIDENT` and `MAKE_PRIVATE` for them; `procmgr_snapshot` phase: finds its children and sends `SNAPSHOT` for them, and for the first one's badge once it has exited; `memmgr_swap` and `swapd` phases: send `SNAPSHOT` for the fixture child; `procmgr_capture_bound` phase: finds its child and sends `SNAPSHOT` for it; `memmgr_numa_refill` phase: finds its fixture child and sends `QUERY_RESIDENCY` of its regions by node; `sessiond_operator` phase: finds the leaders of a private and an operator session and their jobs, attaches to each and writes a page of its text; `crash_report_badges` phase: finds svctest itself and an operator session's leader, and sends `CRASH_REPORTER` for each and for a badge no process carries; svctest declares itself undebuggable at startup |
+| `caps[34]` | (`stop_authority`) | `svcmgr_gate` phase: svcmgr's gate refuses the client labels on the stop badge and the stop labels of a wrong shape; `svcmgr_stop_service` phase: svcmgr's `STOP_CANDIDATE`, `LIST_CANDIDATES` and `LIST_STOP_SOURCES`; `sessiond_operator` phase and each phase that fills the pool: `LIST_STOP_SOURCES` for sessiond's stop SEND; `oom_policy`, `logd_reserve` and `rtc_create_retry` phases, no-stop case: `LIST_CANDIDATES` and `STOP_CANDIDATE` of memhog |
 | `caps[35]` | (`pmu_authority`) | `pmu_authority` phase: checks the copy carries `Configure` alone, refuses an event set a reading cannot hold, and, pinned, counts a loop's instructions and core cycles through `bench::EventCounters` where the CPU has counters (riscv64 under QEMU), or requires the open refused `NotSupported` where it has none (x86-64 under QEMU) |
 
 No shipped service definition seeds `devmgr.class.block`, which hands its holder every block
@@ -572,12 +579,15 @@ The drivers request-gate phase takes granted SENDs on the serial, input, virtio-
 endpoints through `caps[7]`, `caps[8]`, `caps[16]` and `caps[19]` (`QUERY_DEVICE`), and requires
 each driver's gate to refuse, as `GateCheck` (`ipc_util/gate.rs`) checks it, a label the driver does
 not serve, a real fault message, and a word or a cap more or fewer than each of its labels admits,
-the caps deleted. A `SERIAL_WRITE_BYTES` admits every word a message carries, so for it the phase
+the caps deleted. It checks the serial driver's receive side the same way, through a SEND
+`SERIAL_OPEN_RECEIVE` gives it, and that each of the driver's two endpoints refuses the other's
+labels. A `SERIAL_WRITE_BYTES` admits every word a message carries, so for it the phase
 checks that the driver answers `BAD_LENGTH` to one whose words do not carry its length. The
 framebuffer driver is reached through a SEND from `caps[13]`, which has no right, so its gate shows
 the phase its unknown-label and fault refusals alone; on a headless boot, with no framebuffer
-driver, that case logs `framebuffer case skipped`. The drivers rx-notify flood phase sends the
-serial driver 512 `SERIAL_REGISTER_RX_NOTIFY` calls in each of two cases: a stray SEND, which the
+driver, that case logs `framebuffer case skipped`. The drivers rx-notify flood phase opens the
+serial driver's receive side 512 times, giving each SEND back, and sends 512
+`SERIAL_REGISTER_RX_NOTIFY` calls there in each of two cases: a stray SEND, which the
 driver refuses as not a notification it may signal, deleting it and keeping the one registered
 before, and a fresh notification, which each call stores in place of the one kept before, which it
 deletes; the UART line stays bound to the driver's transmitter. It requires each call's reply and
@@ -940,14 +950,11 @@ too many or with a cap; and through each, an unknown label. The `svcmgr_publishe
 requires the published `svcmgr` SEND to be badged and the gate to refuse the publish and the
 handover through it for their missing right.
 
-Two phases, and `bootstrap_gate` below, check the gate of an endpoint svctest or its child serves
-with the shared code a service serves its own with. `recv_pool` requires a `RecvPool` to refuse an
+The `recv_pool` phase, and `bootstrap_gate` below, check the gate of an endpoint svctest serves with
+the shared code a service serves its own with. `recv_pool` requires a `RecvPool` to refuse an
 unknown label, a request with a word too few, one with a cap, one for a missing right and one for
-the badge's kind. `std_release_matched_by_open` has its fake file server send a `File`'s release
-SEND an unknown label, another label of the driver's and a release without its cookie or with a word
-too many, all that the SEND, which carries no `GRANT` and one badge, lets a driver send that std's
-release handler must refuse. init-logd has exited before svctest starts, so host tests check its
-table (`shared/ipc/src/init_log.rs`).
+the badge's kind. init-logd has exited before svctest starts, so host tests check its table
+(`shared/ipc/src/init_log.rs`).
 
 The `stopsrc_gate` phase skips when the staged fixture set does not declare `stopsrc`; declared, it
 requires the fixture's request gate to refuse, through `caps[32]`, an unknown label, each of the
@@ -1037,24 +1044,43 @@ every job and session and before every service and fails to stop while it is set
 nothing past it and logs a failed stop of `stopsrc-gate` at each act. Once sessiond lists no
 candidate and memmgr can promise a process outside the reserve nothing more, with the level
 `CRITICAL` (`mem_fill::available`), the phase sends the child its `go`, then waits, allocating
-nothing, for crashd's `held` line for the child's badge, failing at once if the child exits first,
-and withdraws the gate: oomd's next act stops memhog, and crashd resumes the write. The pages a stop
-frees lie above the reserve until memhog's next top-up takes them back, and a session's stop frees
-more than the child writes, so the `go` waits for that top-up; the child's writes then spend only
-what another process frees before the next one, and one write is always declined. The phase first
-checks that crashd's stall outlasts what oomd takes from the gate's withdrawal to memhog's stop: the
-longer of its grace and its cooldown, the grace when the level fell below `CRITICAL` after the last
-stop. With crashd staged but `stopsrc` not, the phase skips the held write and logs
-`phase=oom_policy skipped: <stopsrc's recipe> not staged`. With `OOMD_STOP=no`, it checks that
-memhog stays running and the level stays `CRITICAL` past the grace, the cooldown and 2000 ms, that
-oomd logged at least one `would stop ` line, which names the operator session while one is open, and
-no stop, and then stops memhog itself through `caps[34]`, by the key svcmgr listed it under before
-the fill. In every case memhog's next instance answers `PROBE` with a new nonce and 0 pages
-([oomd](../oomd/README.md)). The phase also shows procmgr's release of the app bodies it retains:
-before the fill it has procmgr retain the identity app's body, so a create of
+nothing, for crashd's `held` line for an address of the child's region, failing at once if the child
+exits first, and withdraws the gate: oomd's next act stops memhog, and crashd resumes the write. The
+pages a stop frees lie above the reserve until memhog's next top-up takes them back, and a session's
+stop frees more than the child writes, so the `go` waits for that top-up; the child's writes then
+spend only what another process frees before the next one, and one write is always declined. The
+phase first checks that crashd's stall outlasts what oomd takes from the gate's withdrawal to
+memhog's stop: the longer of its grace and its cooldown, the grace when the level fell below
+`CRITICAL` after the last stop. With crashd staged but `stopsrc` not, the phase skips the held write
+and logs `phase=oom_policy skipped: <stopsrc's recipe> not staged`. With `OOMD_STOP=no`, it checks
+that memhog stays running and the level stays `CRITICAL` past the grace, the cooldown and 2000 ms,
+that oomd logged at least one `would stop ` line, which names the operator session while one is
+open, and no stop, and then stops memhog itself through `caps[34]`, by the key svcmgr listed it
+under before the fill. In every case memhog's next instance answers `PROBE` with a new nonce and 0
+pages ([oomd](../oomd/README.md)). The phase also shows procmgr's release of the app bodies it
+retains: before the fill it has procmgr retain the identity app's body, so a create of
 `test.seraph.refuse.changed-shared` succeeds; after the level has fallen that create is refused
 `FILE_MISMATCH`, since it reads the file, until a create of the identity app has the body retained
 again.
+
+Each phase that fills memmgr's pool first waits for the boot servers `revoke-server` and
+`owner-server`: `oom_policy`, `rtc_create_retry`, `logd_reserve`, `memmgr_swap`,
+`memmgr_node_reclaim`, `memmgr_swap_client`, `memmgr_swap_raw`, `memmgr_superpage`, `swapd`,
+`memmgr_swap_commit` and `memmgr_commit_lend` when crashd holds faults, `crashd_oom_hold`
+and `crashd_hold_share`. `swapd` waits again before each of its two write-outs, `crashd_oom_hold`
+before its second and third fills, and `crashd_hold_share` before each attempt.
+oomd stops both in a phase that holds memory critical for its grace, and sessiond starts each again
+10 s later once the level is below critical; a leader whose start met the next fill would find no
+page for its heap and log a `FATAL:` line, which fails the boot. The wait lasts, for at most 60 s,
+until sessiond lists a session of each through its stop SEND (`caps[34]`) and no leader is still
+making its heap: each process listed without a name, as the leaders and a few services are, refuses
+the attach through `caps[33]`, or has its main thread in a wait other than an IPC call. It logs
+`<phase>: boot servers up again after <n> ms` when it had to wait. The other boot profiles have no
+restart, or one, which `sessiond_operator` spends. What fills the pool takes the wait's result
+(`session_servers::ServersUp`) and spends it: the `memhog` fixture's fill and crashd's filler at
+each fill, the hog (`swap::Hog`) once, when it is made. So a new phase cannot leave the first wait
+out, but no type checks a hog's later fills: a phase that fills to the floor again after it held
+memory critical must wait again first, as `swapd` does.
 
 The `sessiond_profiles` phase (`phases/sessiond.rs`, the first after the startup and fixture-check
 phases) reads sessiond's log through `caps[6]` twice. It reads sessiond's start as soon as sessiond
@@ -1153,10 +1179,15 @@ other client's SEND is gone, a client opened before and started after holds no S
 opened after holds none ([sessiond](../sessiond/README.md) § Server endpoints;
 `src/phases/session_endpoints.rs`). An operator session's leader writes a file in `/temp`, in
 `/scratch` and in `/runtime` through its `write`, reads each back, and each tree lists its own file
-alone; the `/temp` file removed reads as missing. The roots of the three trees, walked to from the
-view's root, serve a directory while the session runs and none answers `NS_STAT` within 5 s of its
-end. A session of the `scratch` profile, `persist = none`, writes and reads back `/files/kept`, and
-a second session of it reads it as missing: its owner storage is its view's, in memory
+alone; the `/temp` file removed reads as missing. On `/temp`, two opens and two `std::fs::File`s of
+one file append in turn with no byte lost, and each sees the length the other's writes made; an open
+of an app's file answers `NS_STAT` as the file does. A file in `/temp` and an app's executable are
+each read page after page in a session on a node of procmgr's `READ_SESSION_MAX_PAGES`, as procmgr
+reads an image, with no read refused, and a second page held at once is refused `LIMIT`. The roots
+of the three trees, walked to from the view's root, serve a directory while the session runs and
+none answers `NS_STAT` within 5 s of its end. A session of the `scratch` profile, `persist = none`,
+writes and reads back `/files/kept`, and a second session of it reads it as missing: its owner
+storage is its view's, in memory
 ([viewd](../viewd/docs/tmpfs.md); `src/phases/session_scratch.rs`). A session of `keep-client`,
 whose profile uses the endpoint `echo` of `app-server` (an app-led server,
 `leader = app test.seraph.server server`, which admits it by its own `clients`, restarted once, its
@@ -1285,7 +1316,10 @@ unmatched token falls through to the normal run.
 | `end-queue-child`           | `process_tree` | `process_tree_end_queue` (end queue)       |
 | `exit-fault-child`          | `process_tree` | `process_tree_end_posted_once` (one post)  |
 | `logd-name-probe-child`     | `logd_restart` | `logd_restart` (named-sender refusals)      |
-| `release-child`             | `fs_std`       | `std_release_matched_by_open` (fake fs)     |
+| `session-files-child`       | `fs_std`       | `std_files_in_one_session` (fake fs)        |
+| `silent-close-child`        | `fs_std`       | `std_exit_past_silent_driver` (fake fs)     |
+| `one-file-child`            | `fs_std`       | `sessiond_operator` (`/temp` of a session)  |
+| `write-child`               | `fs_std`       | `std_frame_write_interrupted` (fake fs)     |
 | `open-reclaim-child`        | `fs_opens`     | `fs_reclaims_dead_opens` (killed client)    |
 | `session-undeliverable-child` | `fs_opens` | `fs_reclaims_dead_opens` (failed session reply) |
 | `read-undeliverable-child` | `fs_opens` | `fs_reclaims_dead_opens` (failed memory-cap read replies) |
@@ -1443,7 +1477,10 @@ raised. The IOMMU driver restart phase (`devmgr_iommu_restart`) has the fixture 
 copies through it in a loop. Where an IOMMU confines the device, the phase waits for at least eight
 rounds, kills the IOMMU driver through the debug authority, and waits for a new instance of it and
 for the line devmgr logs when it restarted the driver, read from logd's history, which must report
-at least one mapping installed again and one hold released. The stream must then make further rounds
+at least two mappings installed again and one hold released. Before the kill svctest maps a page of
+its own for the same device through a copy of the fixture's DMA endpoint (`DMA_SEND_COPY`) and
+revokes the page's cap; the page must refuse to back a kernel object until its `DMA_UNMAP` on the
+new instance, since devmgr holds it, and back one after. The stream must then make further rounds
 with none failed, at the same device address, and with the device's fault count unchanged; the
 fixture's DMA probe and interrupt probe must pass as in the phases above, and a read of the
 bootstrap bundle's header from the root filesystem must succeed. Without an IOMMU confining the

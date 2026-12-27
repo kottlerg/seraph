@@ -8,13 +8,15 @@
 //! the reply names and zero elsewhere, never what a freed file left in the
 //! cluster, never what a later owner of the cluster writes, and never what the
 //! driver lends next. And what such pages cost: the client's own node, never a
-//! slot of the driver's cache, and at most
-//! `fs_session::lent::PAGES_PER_OPEN` held at once by one open.
+//! slot of the driver's cache, at most
+//! `fs_session::lent::PAGES_PER_OPEN` held at once by one open, and no more
+//! than procmgr allows the read of an image.
 
 use std::os::seraph::{ReservedRange, current_ipc_buf, startup_info};
 
 use crate::bootstrap::Caps;
 use fs_session::lent::PAGES_PER_OPEN;
+use process_table::fs_reads::READ_SESSION_MAX_PAGES;
 
 use crate::ipc_util::fs::{
     fs_close, fs_create, fs_open, fs_open_in, fs_read_memory, fs_release_memory, fs_remove,
@@ -46,8 +48,16 @@ pub fn phases() -> &'static [Phase]
             run: fs_lent_pages_hold_no_slot_phase,
         },
         Phase {
+            name: "fs_kept_mappings_cost_their_session",
+            run: fs_kept_mappings_cost_their_session_phase,
+        },
+        Phase {
             name: "fs_lent_pages_per_open",
             run: fs_lent_pages_per_open_phase,
+        },
+        Phase {
+            name: "fs_image_read_fits_its_max",
+            run: fs_image_read_fits_its_max_phase,
         },
     ]
 }
@@ -84,6 +94,12 @@ impl Mapped
     fn page_at(open: u64, offset: u64, cookie: u64, ipc_buf: *mut u64) -> (Self, u64)
     {
         let (cap, valid) = fs_read_memory(open, offset, cookie, ipc_buf).expect("lent page: read");
+        (Self::map(cap), valid)
+    }
+
+    /// The page `cap` names, mapped.
+    fn map(cap: u64) -> Self
+    {
         assert_ne!(cap, 0, "lent page: the read lent no page");
         let range = std::os::seraph::reserve_pages(1).expect("lent page: reserve_pages");
         // SAFETY: `range` is a fresh page reservation from the per-process
@@ -99,7 +115,7 @@ impl Mapped
             )
         }
         .expect("lent page: mem_map");
-        (Self { cap, range }, valid)
+        Self { cap, range }
     }
 
     /// The page's bytes now.
@@ -153,7 +169,7 @@ fn fs_lent_page_hides_freed_bytes_phase(_: &Caps)
 
     let (node, _) = fs_create(svctest, b"lentone.bin", ipc_buf).expect("lent page: create");
     fs_write_inline(node, 0, &[1], ipc_buf).expect("lent page: write one byte");
-    let open = fs_open(node, 0, ipc_buf).expect("lent page: FS_OPEN");
+    let open = fs_open(node, ipc_buf).expect("lent page: FS_OPEN");
     let (page, valid) = Mapped::first_page(open, 1, ipc_buf);
     let bytes = page.bytes();
     let owned = count(&bytes, 1);
@@ -189,7 +205,7 @@ fn fs_lent_page_outlives_its_cluster_phase(_: &Caps)
     write_filled("lentkept.bin", FREED);
     let (node, _, _) =
         ns_lookup(svctest, b"lentkept.bin", 0xFFFF, ipc_buf).expect("lent page: lookup");
-    let open = fs_open(node, 0, ipc_buf).expect("lent page: FS_OPEN");
+    let open = fs_open(node, ipc_buf).expect("lent page: FS_OPEN");
     let (page, valid) = Mapped::first_page(open, 1, ipc_buf);
     fs_remove(svctest, b"lentkept.bin", ipc_buf).expect("lent page: remove the lent file");
     write_filled("lentnext.bin", NEXT_OWNER);
@@ -236,8 +252,8 @@ fn fs_kept_page_holds_no_earlier_byte_phase(_: &Caps)
     );
     let handle = charge_handle(node, "lent page: charge handle");
     let (session, liveness) = fs_session(full, handle, ipc_buf).expect("lent page: FS_SESSION");
-    let first = fs_open_in(full, session, 0, ipc_buf).expect("lent page: FS_OPEN");
-    let second = fs_open_in(one, session, 0, ipc_buf).expect("lent page: FS_OPEN");
+    let first = fs_open_in(full, session, ipc_buf).expect("lent page: FS_OPEN");
+    let second = fs_open_in(one, session, ipc_buf).expect("lent page: FS_OPEN");
 
     let (page, _) = Mapped::first_page(first, 1, ipc_buf);
     assert_eq!(count(&page.bytes(), FREED), PAGE, "lent page: first read");
@@ -350,7 +366,7 @@ fn fs_lent_pages_hold_no_slot_phase(_: &Caps)
     write_tagged(pages);
     let svctest = svctest_dir_cap(ipc_buf);
     let (node, _, _) = ns_lookup(svctest, TAGGED, 0xFFFF, ipc_buf).expect("lent pages: lookup");
-    let open = fs_open(node, 0, ipc_buf).expect("lent pages: FS_OPEN");
+    let open = fs_open(node, ipc_buf).expect("lent pages: FS_OPEN");
 
     let held: Vec<Mapped> = (0..pages)
         .map(|i| {
@@ -366,7 +382,7 @@ fn fs_lent_pages_hold_no_slot_phase(_: &Caps)
         })
         .collect();
 
-    let other = fs_open(node, 0, ipc_buf).expect("lent pages: another FS_OPEN");
+    let other = fs_open(node, ipc_buf).expect("lent pages: another FS_OPEN");
     for i in 0..pages
     {
         let (page, _) = Mapped::page_at(other, page_offset(i), 1, ipc_buf);
@@ -392,6 +408,104 @@ fn fs_lent_pages_hold_no_slot_phase(_: &Caps)
     fs_remove(svctest, TAGGED, ipc_buf).expect("lent pages: remove");
     let _ = syscall::cap_delete(svctest);
     std::os::seraph::log!("fs_lent_pages_hold_no_slot: {pages} mappings held, {slots} slots");
+}
+
+/// The max of the node of the session that keeps its mappings, in pages.
+const KEEPER_MAX: u64 = 48;
+
+/// The fewest pages that session must hold mapped when its node refuses one
+/// more: all of the node but room for the session's own page and one for the
+/// records of its open and of a page lent.
+const KEPT_LEAST: usize = 46;
+
+/// Pages of the tagged file the two sessions read: more than the keeper's node
+/// holds.
+const KEEPER_PAGES: usize = 64;
+
+/// A session on a node of its own maps each page it is lent and gives it back
+/// with `FS_RELEASE_MEMORY` while it stays mapped, until its node's max refuses
+/// the next (`LIMIT`): each mapping it keeps costs its node a page, whatever it
+/// gave back. A second session, svctest's own, then reads the whole file on the
+/// same mount while every one is still mapped, and each mapping still shows its
+/// own page (docs/storage.md § Failure and Revocation Invariants, lent pages
+/// and revocation).
+fn fs_kept_mappings_cost_their_session_phase(_: &Caps)
+{
+    let ipc_buf = current_ipc_buf();
+    write_tagged(KEEPER_PAGES);
+    let svctest = svctest_dir_cap(ipc_buf);
+    let (file, _, _) = ns_lookup(svctest, TAGGED, 0xFFFF, ipc_buf).expect("kept pages: lookup");
+    let node = sub_node(
+        startup_info().memmgr_endpoint,
+        KEEPER_MAX,
+        "kept pages: sub-node",
+    );
+    let handle = charge_handle(node, "kept pages: charge handle");
+    let (session, liveness) = fs_session(file, handle, ipc_buf).expect("kept pages: FS_SESSION");
+    let keeper = fs_open_in(file, session, ipc_buf).expect("kept pages: FS_OPEN");
+
+    let mut kept: Vec<Mapped> = Vec::new();
+    let refused = (0..KEEPER_PAGES).find_map(|i| {
+        let cookie = (i as u64).checked_add(1).expect("kept pages: cookie");
+        match fs_read_memory(keeper, page_offset(i), cookie, ipc_buf)
+        {
+            Ok((cap, _)) =>
+            {
+                kept.push(Mapped::map(cap));
+                assert_eq!(
+                    fs_release_memory(keeper, cookie, ipc_buf),
+                    ipc::fs_errors::SUCCESS,
+                    "kept pages: FS_RELEASE_MEMORY of page {i}"
+                );
+                None
+            }
+            Err(e) => Some(e),
+        }
+    });
+    let charged = node_usage(node, "kept pages: usage at the max").2;
+
+    let other = fs_open(file, ipc_buf).expect("kept pages: FS_OPEN in svctest's session");
+    for i in 0..KEEPER_PAGES
+    {
+        let (page, _) = Mapped::page_at(other, page_offset(i), 1, ipc_buf);
+        expect_page(&page.bytes(), i, "through a second session");
+        page.unmap();
+        assert_eq!(
+            fs_release_memory(other, 1, ipc_buf),
+            ipc::fs_errors::SUCCESS,
+            "kept pages: FS_RELEASE_MEMORY through a second session"
+        );
+    }
+    let held = kept.len();
+    for (i, page) in kept.into_iter().enumerate()
+    {
+        expect_page(&page.bytes(), i, "kept mapped");
+        page.unmap();
+    }
+    for open in [keeper, other]
+    {
+        let _ = fs_close(open, ipc_buf);
+        let _ = syscall::cap_delete(open);
+    }
+    for cap in [session, liveness, file]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    release_refused(node, "kept pages: the sub-node's release");
+    fs_remove(svctest, TAGGED, ipc_buf).expect("kept pages: remove");
+    let _ = syscall::cap_delete(svctest);
+    std::os::seraph::log!(
+        "fs_kept_mappings_cost_their_session: held={held} charged={charged} max={KEEPER_MAX}"
+    );
+    assert_eq!(
+        refused,
+        Some(ipc::fs_errors::LIMIT),
+        "kept pages: a read past the keeper's node's max, {held} pages kept"
+    );
+    assert!(
+        held >= KEPT_LEAST && charged >= held as u64 && charged <= KEEPER_MAX,
+        "kept pages: {held} pages kept mapped cost their session's node {charged} of {KEEPER_MAX}"
+    );
 }
 
 /// Opens [`fs_lent_pages_per_open_phase`] holds full: together they hold more
@@ -423,7 +537,7 @@ fn fs_lent_pages_per_open_phase(_: &Caps)
         "lent pages: funding svctest's CSpace for {caps} caps"
     );
     let opens: Vec<u64> = (0..FULL_OPENS)
-        .map(|_| fs_open(node, 0, ipc_buf).expect("lent pages: FS_OPEN"))
+        .map(|_| fs_open(node, ipc_buf).expect("lent pages: FS_OPEN"))
         .collect();
     let mut pages = Vec::new();
     for (which, &open) in opens.iter().enumerate()
@@ -464,5 +578,81 @@ fn fs_lent_pages_per_open_phase(_: &Caps)
     }
     let _ = syscall::cap_delete(node);
     fs_remove(svctest, b"lentmany.bin", ipc_buf).expect("lent pages: remove");
+    let _ = syscall::cap_delete(svctest);
+}
+
+/// Whole pages [`image_read_fits_its_max`] reads of its file, one after
+/// another.
+const IMAGE_PAGES: usize = 4;
+
+/// The length of those pages in bytes.
+pub(super) const IMAGE_BYTES: usize = IMAGE_PAGES * PAGE;
+
+/// Read `file`, a node cap of `server` on a file of at least
+/// [`IMAGE_PAGES`] pages, as procmgr reads an image
+/// (services/procmgr/docs/ipc-interface.md § Label 13, **Read session**): in a
+/// session charged to a node of the max procmgr sets, one page after another,
+/// each unmapped and given back before the next is asked for. Every read is
+/// served, so no page is still charged when the next one is; and one page
+/// held leaves the node at its max, where another read is refused `LIMIT`, so
+/// the max holds nothing a read does not use.
+pub(super) fn image_read_fits_its_max(file: u64, server: &str, ipc_buf: *mut u64)
+{
+    let what = format!("image read of {server}");
+    let node = sub_node(
+        startup_info().memmgr_endpoint,
+        READ_SESSION_MAX_PAGES,
+        &what,
+    );
+    let handle = charge_handle(node, &what);
+    let (session, liveness) = fs_session(file, handle, ipc_buf)
+        .unwrap_or_else(|e| panic!("{what}: FS_SESSION replied {e:#x}"));
+    let open = fs_open_in(file, session, ipc_buf)
+        .unwrap_or_else(|e| panic!("{what}: FS_OPEN replied {e:#x}"));
+    for index in 0..IMAGE_PAGES
+    {
+        let (cap, valid) = fs_read_memory(open, page_offset(index), 1, ipc_buf)
+            .unwrap_or_else(|e| panic!("{what}: the read of page {index} replied {e:#x}"));
+        let page = Mapped::map(cap);
+        assert_eq!(valid, PAGE as u64, "{what}: page {index}'s length");
+        page.unmap();
+        assert_eq!(
+            fs_release_memory(open, 1, ipc_buf),
+            ipc::fs_errors::SUCCESS,
+            "{what}: FS_RELEASE_MEMORY of page {index}"
+        );
+    }
+    let (held, _) = fs_read_memory(open, 0, 1, ipc_buf)
+        .unwrap_or_else(|e| panic!("{what}: the read of the page held replied {e:#x}"));
+    let charged = node_usage(node, &what).2;
+    let past = fs_read_memory(open, page_offset(1), 2, ipc_buf);
+    let _ = fs_close(open, ipc_buf);
+    for cap in [held, open, session, liveness]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    release_refused(node, &what);
+    std::os::seraph::log!("{what}: charged={charged} max={READ_SESSION_MAX_PAGES}");
+    assert_eq!(
+        charged, READ_SESSION_MAX_PAGES,
+        "{what}: the pages charged with one page held"
+    );
+    assert_eq!(
+        past,
+        Err(ipc::fs_errors::LIMIT),
+        "{what}: a second page held at once"
+    );
+}
+
+/// [`image_read_fits_its_max`] on a file of fatfs.
+fn fs_image_read_fits_its_max_phase(_: &Caps)
+{
+    let ipc_buf = current_ipc_buf();
+    write_tagged(IMAGE_PAGES);
+    let svctest = svctest_dir_cap(ipc_buf);
+    let (file, _, _) = ns_lookup(svctest, TAGGED, 0xFFFF, ipc_buf).expect("image read: lookup");
+    image_read_fits_its_max(file, "fatfs", ipc_buf);
+    let _ = syscall::cap_delete(file);
+    fs_remove(svctest, TAGGED, ipc_buf).expect("image read: remove");
     let _ = syscall::cap_delete(svctest);
 }

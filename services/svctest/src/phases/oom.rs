@@ -14,8 +14,6 @@
 //! (docs/session-supervision.md). oomd and sessiond are of the default service
 //! set, which svctest requires staged ([`super::fixtures`]).
 
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use ipc::memhog_labels as hog;
@@ -23,7 +21,9 @@ use ipc::stopsrc_labels as src;
 use std::os::seraph::MemoryPressure;
 use svctest_fixtures::Fixture;
 
+use super::crashd_hold::Faulter;
 use super::fixtures;
+use super::session_servers::ServersUp;
 use super::sessiond::crashme_path;
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
@@ -69,9 +69,6 @@ const JOB_STOP_LINE: &[u8] = b"stopped stopsrc-job: ";
 /// The pages of the job the stop case has `stopsrc` start: few, so its stop
 /// leaves the level `CRITICAL` while memhog tops its fill up.
 const JOB_PAGES: u64 = 64;
-
-/// The installed program the touch step creates outside a session.
-const CRASHME_PROGRAM: &str = "/system/tests/fixtures/programs/crashme";
 
 /// The prefix of oomd's line for a stop of the session's job.
 const HOLD_STOP_LINE: &[u8] = b"stopped /apps/test.seraph.crashme/bin/crashme: ";
@@ -231,6 +228,7 @@ fn oom_policy_phase(caps: &Caps)
         return;
     }
     let config = oomd_config(phase);
+    let up = ServersUp::await_all(caps, phase);
     await_level(MemoryPressure::Normal, phase, "before the fill");
     let fixture = super::svcmgr::provided_endpoint(hog::NAME, phase);
     let (first, idle) = probe(fixture, phase, "PROBE before the fill");
@@ -254,11 +252,11 @@ fn oom_policy_phase(caps: &Caps)
 
     if config.mode == oomd_policy::Mode::Stop
     {
-        stop_case(caps, fixture, config, before, phase);
+        stop_case(caps, up, fixture, config, before, phase);
     }
     else
     {
-        no_stop_case(caps, fixture, config, first, before, phase);
+        no_stop_case(caps, up, fixture, config, first, before, phase);
     }
 
     let (next, pages) = probe(fixture, phase, "PROBE after the stop");
@@ -276,7 +274,14 @@ fn oom_policy_phase(caps: &Caps)
 }
 
 /// The stop case of [`oom_policy_phase`].
-fn stop_case(caps: &Caps, fixture: u64, config: oomd_policy::Config, before: Lines, phase: &str)
+fn stop_case(
+    caps: &Caps,
+    up: ServersUp,
+    fixture: u64,
+    config: oomd_policy::Config,
+    before: Lines,
+    phase: &str,
+)
 {
     let job = fixtures::staged(Fixture::Stopsrc).then(|| Job::start(phase));
     let session = Held::start(caps, phase);
@@ -302,7 +307,7 @@ fn stop_case(caps: &Caps, fixture: u64, config: oomd_policy::Config, before: Lin
         Toucher::start(caps, phase)
     });
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
-    let pages = hog_call(fixture, phase);
+    let pages = hog_call(up, fixture, phase);
     // The write waits for oomd to have stopped every program, so that a stop
     // of one frees no memory while it is held. With the gate set, oomd's acts
     // after that stop nothing; once memhog's top-up has taken back the last
@@ -312,11 +317,8 @@ fn stop_case(caps: &Caps, fixture: u64, config: oomd_policy::Config, before: Lin
     if let Some((toucher, job)) = toucher.as_mut().zip(job.as_ref())
     {
         await_full(phase);
-        toucher
-            .stdin
-            .write_all(b"go\n")
-            .unwrap_or_else(|e| panic!("{phase}: write to oom-touch: {e:?}"));
-        toucher.await_held(caps.logd_query, phase);
+        toucher.0.go();
+        toucher.await_held(phase);
         let _ = src_call(
             job.fixture,
             src::GATE,
@@ -385,6 +387,7 @@ fn stop_case(caps: &Caps, fixture: u64, config: oomd_policy::Config, before: Lin
 /// `OOMD_STOP=no`).
 fn no_stop_case(
     caps: &Caps,
+    up: ServersUp,
     fixture: u64,
     config: oomd_policy::Config,
     first: u64,
@@ -406,7 +409,7 @@ fn no_stop_case(
         .find(|c| c.name == "memhog")
         .map_or(0, |c| c.key);
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
-    let pages = hog_call(fixture, phase);
+    let pages = hog_call(up, fixture, phase);
     let _ = syscall::thread_sleep(watch_ms);
     let level = std::os::seraph::memory_pressure();
     let (same, held) = probe(fixture, phase, "PROBE past the grace");
@@ -475,8 +478,9 @@ pub(super) fn gate_staged(phase: &str) -> bool
     staged
 }
 
-/// Hold the level at `CRITICAL` for `phase`, through the `memhog` fixture,
-/// which the staged set must declare ([`super::fixtures`]): wait for
+/// Hold the level at `CRITICAL` for `phase`, which has awaited the boot
+/// servers ([`ServersUp`]), through the `memhog` fixture, which the staged set
+/// must declare ([`super::fixtures`]): wait for
 /// `NORMAL`, have the fixture fill the pool down to the growth floor, run
 /// `during` once the level reads `CRITICAL`, have the fixture stopped once
 /// `during` has returned, and wait for the level to fall back to `NORMAL`.
@@ -496,7 +500,7 @@ pub(super) fn gate_staged(phase: &str) -> bool
 /// within [`NORMAL_WAIT`]. `during`, the reads of the level and the stop must
 /// allocate nothing and write no log line; the stack they use is touched before
 /// the fill.
-pub(super) fn critical_window(caps: &Caps, phase: &str, during: impl FnOnce())
+pub(super) fn critical_window(caps: &Caps, up: ServersUp, phase: &str, during: impl FnOnce())
 {
     let stops = oomd_config(phase).mode == oomd_policy::Mode::Stop;
     await_level(MemoryPressure::Normal, phase, "before the fill");
@@ -531,7 +535,7 @@ pub(super) fn critical_window(caps: &Caps, phase: &str, during: impl FnOnce())
         source
     });
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
-    let _ = hog_call(fixture, phase);
+    let _ = hog_call(up, fixture, phase);
     await_level(MemoryPressure::Critical, phase, "after the fill");
     during();
     if let Some(source) = gate
@@ -566,10 +570,12 @@ pub(super) fn elapsed_us() -> u64
         .unwrap_or_else(|e| panic!("system_info(ElapsedUs) failed ({e})"))
 }
 
-/// Have the fixture fill the pool down to the growth floor: the pages it holds
-/// once the level has settled at `CRITICAL`. Allocates nothing.
-fn hog_call(fixture: u64, phase: &str) -> u64
+/// Have the fixture fill the pool down to the growth floor, with the boot
+/// servers up: the pages it holds once the level has settled at `CRITICAL`.
+/// Allocates nothing.
+fn hog_call(up: ServersUp, fixture: u64, phase: &str) -> u64
 {
+    up.spend();
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: ipc_buf is the registered IPC buffer.
     let reply = unsafe { ipc::ipc_call(fixture, &ipc::IpcMessage::new(hog::HOG), ipc_buf) }
@@ -924,18 +930,9 @@ impl Held
     }
 }
 
-/// A `/system/tests/fixtures/programs/crashme oom-touch` [`TOUCH_PAGES`] child, between its
-/// `ready` and its writes.
-struct Toucher
-{
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    line: String,
-    /// The start of crashd's line for a fault of the child's main thread,
-    /// which writes, made before the fill: `badge=<badge> addr=`.
-    fault: Vec<u8>,
-}
+/// A `crashme oom-touch` [`TOUCH_PAGES`] child, between its `ready` and its
+/// exit.
+struct Toucher(Faulter);
 
 impl Toucher
 {
@@ -943,63 +940,28 @@ impl Toucher
     /// demand region registered and its buffers made.
     fn start(caps: &Caps, phase: &str) -> Self
     {
-        let before = super::crash::badges_named(caps.debug_authority, CRASHME_PROGRAM.as_bytes());
-        let mut child = Command::new(CRASHME_PROGRAM)
-            .arg("oom-touch")
-            .arg(TOUCH_PAGES.to_string())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap_or_else(|e| {
-                panic!("{phase}: spawn /system/tests/fixtures/programs/crashme oom-touch: {e:?}")
-            });
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-        let mut line = String::with_capacity(256);
-        stdin
-            .write_all(b"start\n")
-            .unwrap_or_else(|e| panic!("{phase}: write to oom-touch: {e:?}"));
-        stdout
-            .read_line(&mut line)
-            .unwrap_or_else(|e| panic!("{phase}: read oom-touch: {e:?}"));
-        assert_eq!(line.trim(), "ready", "{phase}: oom-touch printed {line:?}");
-        line.clear();
-        let new: Vec<u64> =
-            super::crash::badges_named(caps.debug_authority, CRASHME_PROGRAM.as_bytes())
-                .into_iter()
-                .filter(|badge| !before.contains(badge))
-                .collect();
-        let [badge] = new[..]
-        else
-        {
-            panic!(
-                "{phase}: LIST_PROCESSES lists {new:#x?} as crashme processes new since \
-                 oom-touch's spawn"
-            );
-        };
-        Self {
-            child,
-            stdin,
-            stdout,
-            line,
-            fault: format!("badge={badge} addr=").into_bytes(),
-        }
+        Self(Faulter::start(
+            phase,
+            caps.logd_query,
+            &["oom-touch", &TOUCH_PAGES.to_string()],
+            TOUCH_PAGES,
+        ))
     }
 
     /// Wait, up to [`NORMAL_WAIT`], for crashd's line that it holds a write
-    /// of the child's, read from logd's history through `query`; fail at
-    /// once when the child exits with no such line, its writes all served.
-    /// Allocates nothing until it fails.
-    fn await_held(&mut self, query: u64, phase: &str)
+    /// of the child's, read from logd's history; fail at once when the child
+    /// exits with no such line, its writes all served. Allocates nothing until
+    /// it fails.
+    fn await_held(&mut self, phase: &str)
     {
         let start = Instant::now();
-        while !self.held(query)
+        while self.0.logged(HELD_LINE) == 0
         {
-            if let Ok(Some(status)) = self.child.try_wait()
+            if let Some(status) = self.0.exited()
             {
                 // crashd's line can reach the history after a death it caused.
                 assert!(
-                    self.held(query),
+                    self.0.logged(HELD_LINE) > 0,
                     "{phase}: oom-touch {status} before crashd held any of its {TOUCH_PAGES} \
                      writes: each found a free page"
                 );
@@ -1014,50 +976,19 @@ impl Toucher
         }
     }
 
-    /// Whether logd's history, read through `query`, holds crashd's line that
-    /// it holds a write of the child's. Allocates nothing.
-    fn held(&self, query: u64) -> bool
-    {
-        let mut held = false;
-        super::procmgr::logd_history_each(query, None, |entry| {
-            held = contains(entry.bytes, &self.fault) && contains(entry.bytes, HELD_LINE);
-            !held
-        });
-        held
-    }
-
-    /// Read the child's line and wait for its exit, once the level has
-    /// fallen: how long its longest write took, the one crashd held. The
-    /// child prints the line when its writes complete, and dies of the fault,
-    /// printing none, when the hold times out.
+    /// Wait for the child's exit, once the level has fallen: how long its
+    /// longest write took, the one crashd held. The child prints the line when
+    /// its writes complete, and dies of the fault, printing none, when the hold
+    /// times out.
     fn finish(mut self, phase: &str) -> u64
     {
-        let _ = self.stdout.read_line(&mut self.line);
-        let start = Instant::now();
-        let status = loop
-        {
-            if let Some(status) = self.child.try_wait().expect("try_wait")
-            {
-                break status;
-            }
-            if start.elapsed() > CHILD_WAIT
-            {
-                let _ = self.child.kill();
-                panic!("{phase}: oom-touch still running {CHILD_WAIT:?} after the level fell");
-            }
-            std::thread::sleep(LEVEL_POLL);
-        };
-        let held = self
-            .line
-            .trim()
-            .strip_prefix("touched held_ms=")
-            .and_then(|ms| ms.parse::<u64>().ok());
-        match held
+        let status = self.0.finish(CHILD_WAIT);
+        match self.0.held_ms("touched ")
         {
             Some(ms) if status.success() => ms,
             _ => panic!(
                 "{phase}: oom-touch {status}, {:?}: its write was not held and resumed",
-                self.line
+                self.0.line()
             ),
         }
     }

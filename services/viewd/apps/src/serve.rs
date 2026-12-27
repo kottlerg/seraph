@@ -27,7 +27,7 @@ pub enum Held
     Node,
     /// An open cap.
     Open,
-    /// The un-badged SEND, which no copy of the endpoint carries.
+    /// The un-badged SEND, which no client holds.
     Service,
 }
 

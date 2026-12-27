@@ -86,21 +86,21 @@ each mutation in [crash-safety.md](crash-safety.md).
   `CSpace` with general headroom for every slot page, the two device buffers' caps
   (`DEVICE_BUFFER_CAPS`, 6: each buffer's Memory cap, region cap and liveness cap), and 64 more
   (`std::os::seraph::fund_cspace_slot_budget`), so growing the cache never meets an exhausted
-  `CSpace`; a failed funding fails cache init. Before it records an open's release SEND or a
-  session's caps, each `FS_OPEN` and each `FS_SESSION` tops the `CSpace` up so the same funding
-  stays free, less the slot pages and the device buffers' caps the cache already holds, so the
-  opens' caps grow it rather than starve reads, and each `FS_READ_MEMORY` does before it takes the
-  page it lends. The init funding is charged to the driver's own node and every top-up to its store
-  node (below); a request whose top-up memmgr refuses is served while the slots one request takes
-  are free, and refused `TOO_MANY_OPEN` once they are not. Write-through: a write puts its bytes in
-  the cached page before the on-disk write, and every sector of the run is put back when the write
-  fails. `reload_sector` reads one sector from the device past the cache and refreshes the cached
-  copy; a failed `FS_REMOVE` or `FS_RENAME` whose 8.3 slot write failed uses it to learn whether
-  that slot was deleted. No capability to a cache page leaves the driver, since a page holds sectors
-  as the disk lays them out: another file's, a directory's, or what a freed file left. A read copies
-  the file's bytes out, into its reply or into the page it lends ([fs-driver-protocol.md § Label
-  7](../../docs/fs-driver-protocol.md#label-7-fs_read_memory)), so no client holds a slot, and a
-  miss may refill any slot no request is inside.
+  `CSpace`; a failed funding fails cache init. Before it takes a page for an open's record or
+  records a session's caps, each `FS_OPEN` and each `FS_SESSION` tops the `CSpace` up so the same
+  funding stays free, less the slot pages and the device buffers' caps the cache already holds, so
+  the sessions' caps grow it rather than starve reads, and each `FS_READ_MEMORY` does before it
+  takes the page it lends. The init funding is charged to the driver's own node and every top-up to
+  its store node (below); a request whose top-up memmgr refuses is served while the slots one
+  request takes are free, and refused `TOO_MANY_OPEN` once they are not. Write-through: a write puts
+  its bytes in the cached page before the on-disk write, and every sector of the run is put back
+  when the write fails. `reload_sector` reads one sector from the device past the cache and
+  refreshes the cached copy; a failed `FS_REMOVE` or `FS_RENAME` whose 8.3 slot write failed uses it
+  to learn whether that slot was deleted. No capability to a cache page leaves the driver, since a
+  page holds sectors as the disk lays them out: another file's, a directory's, or what a freed file
+  left. A read copies the file's bytes out, into its reply or into the page it lends
+  ([fs-driver-protocol.md § Label 7](../../docs/fs-driver-protocol.md#label-7-fs_read_memory)), so
+  no client holds a slot, and a miss may refill any slot no request is inside.
 * **Store node** (`src/charge.rs`): at start the driver makes a sub-node of its own node, with no
   max and without `SUB_NODE_RESERVE` (`CREATE_SUB_NODE`), and takes every page of the stores that
   grow with what clients do as a one-page grant charged to it (`REQUEST_CHARGE_NODE`): the cache's
@@ -148,17 +148,17 @@ each mutation in [crash-safety.md](crash-safety.md).
   (`REQUEST_CHARGE_NODE`), mapped writable into a window of the driver's address space reserved at
   start for as many pages as the machine has RAM; a session takes its first page at `FS_SESSION` and
   holds it for its life, and further ones as its opens and their lent pages need them, each given
-  back with `RELEASE_MEMORY_CAPS` when its last record goes. An open holds its release SEND and the
-  records of its lent pages, at most `PAGES_PER_OPEN` (16), in the session's pages, and no liveness
-  cap of its own: the session's liveness cap keeps all its opens. A session keeps one page a read
-  gave back for its next read (`Sessions::keeping`), so a client that reads a page at a time makes
-  the driver call memmgr once, not once a read. An open also keeps the offset its next sequential
-  `FS_READ_MEMORY` takes (the page cache's run fills key on it) and a cursor into the file's cluster
-  chain, `fat_parse::ChainCursor`: the cluster index and cluster its last `FS_READ_MEMORY` reached,
-  so the next one walks on from there instead of from the chain's head (`fat_parse::walk_start`). A
-  cursor serves only a read at or past it on the same first cluster and in the same chain epoch, a
-  counter (`FatState::chain_epoch`) that every FAT entry write moves, so no cursor outlives a change
-  to a link it passed. Session and open ids come from one 54-bit counter that never repeats, indexed
+  back with `RELEASE_MEMORY_CAPS` when its last record goes. An open holds the records of its lent
+  pages, at most `PAGES_PER_OPEN` (16), in the session's pages, and no liveness cap of its own: the
+  session's liveness cap keeps all its opens. A session keeps one page a read gave back for its next
+  read (`Sessions::keeping`), so a client that reads a page at a time makes the driver call memmgr
+  once, not once a read. An open also keeps the offset its next sequential `FS_READ_MEMORY` takes
+  (the page cache's run fills key on it) and a cursor into the file's cluster chain,
+  `fat_parse::ChainCursor`: the cluster index and cluster its last `FS_READ_MEMORY` reached, so the
+  next one walks on from there instead of from the chain's head (`fat_parse::walk_start`). A cursor
+  serves only a read at or past it on the same first cluster and in the same chain epoch, a counter
+  (`FatState::chain_epoch`) that every FAT entry write moves, so no cursor outlives a change to a
+  link it passed. Session and open ids come from one 54-bit counter that never repeats, indexed
   through a table of chain heads in pages of the store node that doubles and halves with the live
   records. A donation-end thread waits on the Notification registered with memmgr
   (`REGISTER_DONATION_END`) and wakes the service loop, after which the next dispatching thread

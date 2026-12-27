@@ -571,6 +571,17 @@ pub(crate) fn logd_history_with<T>(
     history
 }
 
+/// The newest sequence number logd's history holds; 0 when it holds none.
+pub(crate) fn logd_newest_seq(query: u64) -> u64
+{
+    let mut newest = 0;
+    logd_history_each(query, None, |entry| {
+        newest = entry.seq;
+        false
+    });
+    newest
+}
+
 /// Give each entry of the history of `badge`, or of every badge for `None`,
 /// newest first, to `each`, across the `QUERY_HISTORY` pages, until `each`
 /// returns `false` or the history ends. It allocates nothing, so a phase may

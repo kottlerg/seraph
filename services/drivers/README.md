@@ -111,7 +111,7 @@ services/drivers/
 │   │   ├── Cargo.toml
 │   │   ├── README.md               # Input-driver IPC interface (INPUT_READ_EVENTS)
 │   │   └── src/
-│   │       ├── lib.rs              # READ_AUTHORITY right gate (host-tested)
+│   │       ├── lib.rs              # Event length, undelivered batches (host-tested)
 │   │       ├── main.rs
 │   │       ├── input.rs            # Event virtqueue receive-buffer ring
 │   │       └── decode.rs           # Keycode → keysym tables + modifier state
@@ -125,7 +125,7 @@ services/drivers/
 │       ├── Cargo.toml
 │       ├── README.md               # hwrng binding, READ, requestq and DMA discipline
 │       └── src/
-│           ├── lib.rs              # READ right gate, read length arithmetic (host-tested)
+│           ├── lib.rs              # Read length arithmetic, a read's turns (host-tested)
 │           └── main.rs
 └── docs/
     ├── driver-model.md             # Driver lifecycle and capability delegation

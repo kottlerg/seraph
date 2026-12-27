@@ -834,9 +834,6 @@ service executes as built, since procmgr verified it.
   scope's rolling Issue, titled `<scope>: defects found by review`, until it is fixed, and a
   mitigation above holds only as far as those items leave it. The gaps below name those that leave
   this attacker the most.
-- Some requests hold a service's threads or fill its records past any bound, in the fatal services
-  against rule (3): requests of procmgr
-  ([#2648](https://github.com/kottlerg/seraph/issues/2648)).
 - A session's compromised view service chooses which verified seal of the profile's leader runs.
   sessiond checks that its answer names the app and the entry asked for, and procmgr that the seal
   states that identifier and entry; the app's directory, the root pin and the seal hash are the view

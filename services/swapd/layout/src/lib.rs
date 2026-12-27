@@ -269,6 +269,18 @@ mod tests
 
     use super::*;
 
+    // Defect caught: swapd's word for a held fault read by memmgr as none, so
+    // the fault is killed where the hold would have kept it, or the reverse.
+    #[test]
+    fn memmgr_reads_what_a_restore_is_asked_for()
+    {
+        for (asked, held) in [(RestoreFor::HeldFault, true), (RestoreFor::Ahead, false)]
+        {
+            let read = ipc::memmgr_requests::decode_swap_restore(&[9, asked.word()]);
+            assert_eq!(read.map(|r| (r.slot_word, r.held_fault)), Some((9, held)));
+        }
+    }
+
     #[test]
     fn a_geometry_takes_a_power_of_two_block_that_divides_a_slot()
     {

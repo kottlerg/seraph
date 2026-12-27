@@ -34,7 +34,7 @@ use free_pool::disk::{self, KEY_BYTES, Registered, RestoreFor, SLOT_WORDS_PER_PA
 use free_pool::lock::{Claim, Claimed};
 use free_pool::{CHUNK_BYTES, ClockHand, FaultPath, Fit, NodeIdx, SwapError};
 use free_pool::{WANT_WORDS, WantList};
-use ipc::memmgr_requests::{decode_swap_done, decode_swap_register};
+use ipc::memmgr_requests::{decode_swap_done, decode_swap_register, decode_swap_restore};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 use shmem::PeerMemory;
 use syscall_abi::PAGE_SIZE;
@@ -648,15 +648,29 @@ pub(crate) fn handle_wanted(answer: &mut Answer)
 pub(crate) fn handle_restore(held: &mut Held, req: &Request<'_>, answer: &mut Answer)
 {
     let cap = cap_of(req, 0);
+    let Some(asked) = decode_swap_restore(req.words())
+    else
+    {
+        reply_with_cap(answer, memmgr_errors::INVALID_ARGUMENT, &[0], cap);
+        return;
+    };
+    let restore_for = if asked.held_fault
+    {
+        RestoreFor::HeldFault
+    }
+    else
+    {
+        RestoreFor::Ahead
+    };
     let mut clock = RestoreClock::start();
-    let (mut label, mut word) = restore(held, req.word(0), cap, answer, &mut clock);
+    let (mut label, mut word) = restore(held, asked.slot_word, cap, answer, &mut clock);
     // A restore that reached the chunk is counted (`crate::RESTORES`).
     if label == memmgr_errors::SUCCESS || label == memmgr_errors::RESTORE_DECLINED
     {
         clock.count();
     }
     if label == memmgr_errors::RESTORE_DECLINED
-        && hold::leave(held, req.word(0), RestoreFor::from_word(req.word(1)), word)
+        && hold::leave(held, asked.slot_word, restore_for, word)
     {
         (label, word) = (memmgr_errors::RESTORE_STALE, 0);
     }

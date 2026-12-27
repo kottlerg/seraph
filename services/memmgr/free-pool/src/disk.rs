@@ -469,7 +469,8 @@ pub enum RestoreFor
 
 impl RestoreFor
 {
-    /// The request's word: 1 for a held fault, 0 for none.
+    /// The request's word: 1 for a held fault, 0 for none
+    /// (`ipc::memmgr_requests::decode_swap_restore` reads it).
     #[must_use]
     pub const fn word(self) -> u64
     {
@@ -477,21 +478,6 @@ impl RestoreFor
         {
             Self::HeldFault => 1,
             Self::Ahead => 0,
-        }
-    }
-
-    /// What the request's word `word` asks for: any word but 0 names a held
-    /// fault.
-    #[must_use]
-    pub const fn from_word(word: u64) -> Self
-    {
-        if word == 0
-        {
-            Self::Ahead
-        }
-        else
-        {
-            Self::HeldFault
         }
     }
 }
@@ -880,17 +866,6 @@ mod tests
         assert_eq!(s.free(), 0);
         assert!(s.set_total(3));
         assert_eq!((s.free(), s.take(12), s.node(1)), (2, Some(0), Some(11)));
-    }
-
-    #[test]
-    fn a_restore_asked_with_no_word_set_waits_for_no_fault()
-    {
-        for asked in [RestoreFor::HeldFault, RestoreFor::Ahead]
-        {
-            assert_eq!(RestoreFor::from_word(asked.word()), asked);
-        }
-        assert_eq!(RestoreFor::Ahead.word(), 0);
-        assert_eq!(RestoreFor::from_word(u64::MAX), RestoreFor::HeldFault);
     }
 
     #[test]

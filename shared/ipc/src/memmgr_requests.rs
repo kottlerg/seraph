@@ -676,6 +676,32 @@ pub fn decode_swap_done(words: &[u64]) -> Option<SwapDoneRequest>
     })
 }
 
+/// A `SWAP_RESTORE` request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwapRestoreRequest
+{
+    /// The slot word, whose slot and generation memmgr checks.
+    pub slot_word: u64,
+    /// Whether a fault the swap service holds waits on the restore.
+    pub held_fault: bool,
+}
+
+/// Read a `SWAP_RESTORE` request: the slot word, and a word that is 0 for a
+/// restore made ahead of any fault.
+#[must_use]
+pub fn decode_swap_restore(words: &[u64]) -> Option<SwapRestoreRequest>
+{
+    let &[slot_word, held] = words
+    else
+    {
+        return None;
+    };
+    Some(SwapRestoreRequest {
+        slot_word,
+        held_fault: held != 0,
+    })
+}
+
 /// A fault message of the kind `FAULT_KIND_VM`: the kernel's, for an access of
 /// a process memmgr serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -938,6 +964,19 @@ mod tests
         assert_eq!(done(3, 0), Some((3, true)));
         assert_eq!(done(3, 7), Some((3, false)));
         assert_eq!(done((1 << 32) | 3, 0), None);
+    }
+
+    // Defect caught: a restore a held fault waits on read as one made ahead,
+    // or a request without its second word taken as either.
+    #[test]
+    fn a_restore_request_says_whether_a_held_fault_waits()
+    {
+        let read = |words: &[u64]| decode_swap_restore(words).map(|r| (r.slot_word, r.held_fault));
+        assert_eq!(read(&[u64::MAX, 0]), Some((u64::MAX, false)));
+        assert_eq!(read(&[7, 1]), Some((7, true)));
+        assert_eq!(read(&[7, 1 << 63]), Some((7, true)));
+        assert_eq!(read(&[7]), None);
+        assert_eq!(read(&[7, 1, 0]), None);
     }
 
     #[test]

@@ -26,7 +26,7 @@ use crate::memmgr_requests::{
     decode_event_bits, decode_fill, decode_grant, decode_no_lend, decode_object_read,
     decode_page_fault, decode_process_range, decode_range, decode_reclaim, decode_region,
     decode_register_pressure, decode_register_process, decode_residency, decode_shrink,
-    decode_sub_node, decode_swap_done, decode_swap_register, region_ids,
+    decode_sub_node, decode_swap_done, decode_swap_register, decode_swap_restore, region_ids,
 };
 use crate::{IpcMessage, memmgr_errors, memmgr_grant_layout, memmgr_labels};
 
@@ -705,7 +705,8 @@ fn node_requests_hold(words: &[u64])
 
 /// [`decode_swap_register`] takes a slot count that is not 0 and, with a
 /// second capability, bits that are not 0, which it reads only then;
-/// [`decode_swap_done`] a slot of 32 bits and a status, 0 for written.
+/// [`decode_swap_done`] a slot of 32 bits and a status, 0 for written;
+/// [`decode_swap_restore`] any slot word and a word, 0 for no held fault.
 fn swap_requests_hold(words: &[u64], caps: usize)
 {
     let expected = match *words
@@ -725,6 +726,14 @@ fn swap_requests_hold(words: &[u64], caps: usize)
     };
     let got = decode_swap_done(words).map(|r| (u64::from(r.slot), r.written));
     assert_eq!(got, expected, "a swap completion was misread");
+
+    let expected = match *words
+    {
+        [slot_word, held] => Some((slot_word, held != 0)),
+        _ => None,
+    };
+    let got = decode_swap_restore(words).map(|r| (r.slot_word, r.held_fault));
+    assert_eq!(got, expected, "a swap restore was misread");
 }
 
 /// [`decode_page_fault`] takes three words or more, the first the kind of a
@@ -861,7 +870,7 @@ mod tests
             decode_attach, decode_event_bits, decode_grant, decode_no_lend, decode_page_fault,
             decode_process_range, decode_range, decode_reclaim, decode_region,
             decode_register_pressure, decode_register_process, decode_residency, decode_shrink,
-            decode_sub_node, decode_swap_done, decode_swap_register,
+            decode_sub_node, decode_swap_done, decode_swap_register, decode_swap_restore,
         };
         let messages = seed_messages();
         let reaches =
@@ -891,6 +900,9 @@ mod tests
             &|d, caps| decode_swap_register(d, caps).is_some_and(|r| r.want_bits.is_some())
         ));
         assert!(reaches(&|d, _| decode_swap_done(d).is_some()));
+        assert!(reaches(
+            &|d, _| decode_swap_restore(d).is_some_and(|r| r.held_fault)
+        ));
         assert!(reaches(&|d, _| decode_page_fault(d).is_some()));
     }
 }

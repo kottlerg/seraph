@@ -1055,17 +1055,21 @@ impl VfsdRootBackend
     /// mount, and `OutOfResources` when the path cannot be allocated.
     pub fn falls_through(&self, node: NodeId) -> Result<Option<Fallthrough>, NsError>
     {
-        let sealed = self
-            .index_of(node)
-            .and_then(|idx| self.node(idx))
-            .ok_or(NsError::IoError)?
-            .sealed;
-        if sealed
+        let idx = self.index_of(node).ok_or(NsError::IoError)?;
+        if self.node(idx).ok_or(NsError::IoError)?.sealed
         {
             return Ok(None);
         }
         let root = self.root.mounted().ok_or(NsError::IoError)?.cap;
-        let path = self.path_of(node).ok_or(NsError::OutOfResources)?;
+        // Most walks start at `/`, whose empty path allocates nothing.
+        let path = if idx == 0
+        {
+            Vec::new()
+        }
+        else
+        {
+            self.path_of(node).ok_or(NsError::OutOfResources)?
+        };
         Ok(Some(Fallthrough { root, path }))
     }
 
@@ -1647,8 +1651,8 @@ mod tests
     }
 
     /// `name` falls through from `node`: to the root filesystem's directory at
-    /// `path`, on the root mount's cap, and the tree does not say that it is
-    /// not there.
+    /// `path` (empty for `/`), on the root mount's cap, and the tree does not
+    /// say that it is not there.
     fn assert_falls_through(b: &mut VfsdRootBackend, node: NodeId, name: &[u8], path: &[u8])
     {
         assert!(!b.shadows(node, name), "{name:?} is shadowed");
@@ -1780,7 +1784,7 @@ mod tests
         let mut b = VfsdRootBackend::new();
         assert!(b.install(b"/", mount(CAP + 1)));
         let _ = unmounting(&mut b, b"/esp", CAP);
-        assert_falls_through(&mut b, NodeId::ROOT, b"esp", b"/");
+        assert_falls_through(&mut b, NodeId::ROOT, b"esp", b"");
         assert_eq!(b.local_child_count(NodeId::ROOT), Some(0));
     }
 
@@ -1907,7 +1911,7 @@ mod tests
         assert!(b.install(b"/", mount(CAP + 1)));
         let idx = unmounting(&mut b, b"/a/b", CAP);
         assert!(b.remove_mount(idx).is_some());
-        assert_falls_through(&mut b, NodeId::ROOT, b"a", b"/");
+        assert_falls_through(&mut b, NodeId::ROOT, b"a", b"");
         assert_eq!(b.local_child_count(NodeId::ROOT), Some(0));
     }
 
@@ -2242,7 +2246,7 @@ mod tests
         assert!(b.install(b"/", mount(CAP + 1)));
         let idx = restarting(&mut b, b"/data", CAP);
         assert_eq!(b.abandon_restart(idx), Some(mount(CAP)));
-        assert_falls_through(&mut b, NodeId::ROOT, b"data", b"/");
+        assert_falls_through(&mut b, NodeId::ROOT, b"data", b"");
         assert_eq!(b.local_child_count(NodeId::ROOT), Some(0));
         // A removal under way: only remove_mount ends it.
         assert_eq!(b.abandon_restart(idx), None);
@@ -2634,7 +2638,7 @@ mod tests
             assert_eq!(b.readdir_entry(node, 1), Err(NsError::IoError));
         }
         assert!(b.install(b"/", mount(CAP)));
-        assert_falls_through(&mut b, NodeId::ROOT, b"x", b"/");
+        assert_falls_through(&mut b, NodeId::ROOT, b"x", b"");
         assert_falls_through(&mut b, a, b"x", b"/a");
         assert_eq!(b.readdir_entry(a, 1), Err(NsError::IoError));
     }
@@ -2660,7 +2664,7 @@ mod tests
             assert!(b.remove_mount(node).is_some());
         }
         assert_falls_through(&mut b, deep, b"c", b"/a/b");
-        assert_falls_through(&mut b, NodeId::ROOT, b"a", b"/");
+        assert_falls_through(&mut b, NodeId::ROOT, b"a", b"");
     }
 
     // Defect caught: a second node for one directory of the root filesystem,
@@ -2736,11 +2740,11 @@ mod tests
         }
         for other in [&b"system"[..], b"dat", b"datum", b"~1", b"x~a"]
         {
-            assert_falls_through(&mut b, NodeId::ROOT, other, b"/");
+            assert_falls_through(&mut b, NodeId::ROOT, other, b"");
         }
         let esp = b.find(b"/esp").expect("mounted");
         b.begin_unmount(esp).unwrap();
-        assert_falls_through(&mut b, NodeId::ROOT, b"ESP", b"/");
+        assert_falls_through(&mut b, NodeId::ROOT, b"ESP", b"");
     }
 
     /// Mount and unmount at `path`, leaving its last node vacant.

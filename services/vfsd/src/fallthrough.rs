@@ -69,25 +69,15 @@ pub(crate) fn serve(
         deadline,
         ipc_buf,
     };
-    let answer = match request.op()
+    match request.op()
     {
-        NodeOp::Lookup | NodeOp::Forward => walk(rt, request, |root| reach(session, root)),
-        NodeOp::Readdir => listing(rt, request, |root| reach(None, root)),
-        NodeOp::Stat => None,
-    };
-    let Some(answer) = answer
-    else
-    {
-        return false;
-    };
-    // A cap the answer carries, which the root filesystem minted for the
-    // caller, leaves with the reply; a reply the caller cannot take deletes it.
-    reply.set_or_delete_caps(answer);
-    true
+        NodeOp::Lookup | NodeOp::Forward => walk(rt, request, |root| reach(session, root), reply),
+        NodeOp::Readdir => listing(rt, request, |root| reach(None, root), reply),
+        NodeOp::Stat => false,
+    }
 }
 
-/// The answer to the walk `request` asks for, when its first name falls
-/// through.
+/// [`serve`] the walk `request` asks for, when its first name falls through.
 ///
 /// It is relayed as an `NS_FORWARD` bounded by the caller's rights
 /// ([`NodeRequest::relay`]), so the root filesystem walks as the caller's own
@@ -98,71 +88,93 @@ fn walk(
     rt: &VfsdRuntime,
     request: &NodeRequest<'_>,
     reach: impl FnOnce(u64) -> Reach,
-) -> Option<IpcMessage>
+    reply: &mut Reply,
+) -> bool
 {
     // What the dispatcher refuses, it refuses itself: a request that walks no
     // path, a first name the protocol does not allow, and a rights word with a
     // reserved bit.
-    let path = request.walk()?;
+    let Some(path) = request.walk()
+    else
+    {
+        return false;
+    };
     let first = path.split(|&b| b == b'/').next().unwrap_or(path);
-    validate_name(first).ok()?;
-    let relay = request.relay()?;
+    let relay = request.relay();
+    let (Ok(()), Some(relay)) = (validate_name(first), &relay)
+    else
+    {
+        return false;
+    };
 
     let through = {
         let backend = rt.root_backend.lock();
         if backend.shadows(request.node(), first)
         {
-            return None;
+            return false;
         }
         backend.falls_through(request.node())
     };
-    match through
+    let answer = match &through
     {
-        Ok(Some(through)) =>
-        {
-            let mut reach = reach(through.root);
-            Some(fallthrough::lookup(&mut reach, &through, &relay))
-        }
-        Ok(None) => None,
-        Err(e) => Some(IpcMessage::builder(e.as_label()).word(0, 0).build()),
+        Ok(Some(through)) => fallthrough::lookup(&mut reach(through.root), through, relay),
+        Ok(None) => return false,
+        Err(e) => Err(*e),
+    };
+    match answer
+    {
+        // The cap it carries, which the root filesystem minted for the caller,
+        // leaves with the reply; a reply the caller cannot take deletes it.
+        Ok(answer) => reply.set_or_delete_caps(answer),
+        Err(e) => reply.set(fallthrough::failed_walk(e)),
     }
+    true
 }
 
-/// The answer to an `NS_READDIR` past the visible children of its node, when
-/// the node's names fall through. The children take the first indices, which
-/// the tree answers.
+/// [`serve`] an `NS_READDIR` past the visible children of its node, when the
+/// node's names fall through. The children take the first indices, which the
+/// tree answers.
 fn listing(
     rt: &VfsdRuntime,
     request: &NodeRequest<'_>,
     reach: impl FnOnce(u64) -> Reach,
-) -> Option<IpcMessage>
+    reply: &mut Reply,
+) -> bool
 {
     let (past, through) = {
         let backend = rt.root_backend.lock();
         let Some(children) = backend.local_child_count(request.node())
         else
         {
-            return Some(IpcMessage::new(NsError::IoError.as_label()));
+            reply.set_status(NsError::IoError.as_label());
+            return true;
         };
         // No directory has an entry past `u32`, as the dispatcher answers it.
         let Ok(index) = u32::try_from(request.first_word())
         else
         {
-            return Some(IpcMessage::new(END_OF_DIR));
+            reply.set_status(END_OF_DIR);
+            return true;
         };
-        let past = index.checked_sub(children)?;
+        let Some(past) = index.checked_sub(children)
+        else
+        {
+            return false;
+        };
         (past, backend.falls_through(request.node()))
     };
-    match through
+    let answer = match &through
     {
-        Ok(Some(through)) =>
-        {
-            let mut reach = reach(through.root);
-            Some(fallthrough::readdir(&mut reach, &through, past))
-        }
-        Ok(None) => None,
-        Err(e) => Some(IpcMessage::new(e.as_label())),
+        Ok(Some(through)) => fallthrough::readdir(&mut reach(through.root), through, past),
+        Ok(None) => return false,
+        Err(e) => Err(*e),
+    };
+    match answer
+    {
+        Ok(answer) => reply.set(answer),
+        Err(e) => reply.set_status(e.as_label()),
     }
+    true
 }
 
 /// The calls of one request to the root filesystem, for a session's walk on
@@ -188,7 +200,7 @@ impl RootFs for Reach
             None => through.root,
             Some(id) => crate::sessions::root_cap(self.rt, id, self.deadline, self.ipc_buf)?,
         };
-        if crate::mount_path_is_root(&through.path)
+        if through.path.is_empty()
         {
             return Ok(start);
         }
@@ -197,16 +209,14 @@ impl RootFs for Reach
         dir
     }
 
-    fn call(&mut self, dir: u64, msg: &IpcMessage) -> Option<IpcMessage>
+    fn call(&mut self, dir: u64, msg: &IpcMessage) -> Result<IpcMessage, NsError>
     {
-        self.deadline
-            .call(dir, msg, self.ipc_buf)
-            .inspect_err(|code| {
-                std::os::seraph::log!(
-                    warn: "root fs did not answer a request that falls through, err={code}"
-                );
-            })
-            .ok()
+        self.deadline.call(dir, msg, self.ipc_buf).map_err(|code| {
+            std::os::seraph::log!(
+                warn: "root fs did not answer a request that falls through, err={code}"
+            );
+            NsError::IoError
+        })
     }
 
     fn leave(&mut self, dir: u64)

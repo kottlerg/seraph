@@ -27,7 +27,8 @@ pub struct Fallthrough
     /// The root mount's cap ([`crate::Mount::cap`]), held for the life of the
     /// process: the root mount is never removed.
     pub root: u64,
-    /// The path of the directory in the root filesystem, `/` for its root.
+    /// The path of the directory in the root filesystem, empty for its root,
+    /// which needs no walk.
     pub path: Vec<u8>,
 }
 
@@ -46,9 +47,12 @@ pub trait RootFs
     /// kept it from being asked otherwise.
     fn enter(&mut self, through: &Fallthrough) -> Result<u64, NsError>;
 
-    /// The driver's reply to `msg` on `dir`, or `None` when the call failed or
-    /// was not answered in time.
-    fn call(&mut self, dir: u64, msg: &IpcMessage) -> Option<IpcMessage>;
+    /// The driver's reply to `msg` on `dir`.
+    ///
+    /// # Errors
+    ///
+    /// `IoError` when the call failed or was not answered in time.
+    fn call(&mut self, dir: u64, msg: &IpcMessage) -> Result<IpcMessage, NsError>;
 
     /// End the use of `dir`, which [`Self::enter`] returned.
     fn leave(&mut self, dir: u64);
@@ -65,20 +69,32 @@ pub trait RootFs
 /// request as an `NS_FORWARD` bounded by the caller's rights
 /// (`NodeRequest::relay`), is sent to the directory, and its answer is the
 /// request's.
-pub fn lookup(fs: &mut impl RootFs, through: &Fallthrough, relay: &IpcMessage) -> IpcMessage
+///
+/// # Errors
+///
+/// What [`failed_walk`] answers the request with: `NotFound` when there is no
+/// such directory, else what kept the directory from being reached or asked.
+pub fn lookup(
+    fs: &mut impl RootFs,
+    through: &Fallthrough,
+    relay: &IpcMessage,
+) -> Result<IpcMessage, NsError>
 {
-    // The directory is one the walk goes through, so its absence is that of the
-    // path's first component, as is every failure to reach it.
-    let failed = |error: NsError| IpcMessage::builder(error.as_label()).word(0, 0).build();
-    let dir = match fs.enter(through)
-    {
-        Ok(dir) => dir,
-        Err(e) if is_absent(e) => return failed(NsError::NotFound),
-        Err(e) => return failed(e),
-    };
+    let dir = fs
+        .enter(through)
+        .map_err(|e| if is_absent(e) { NsError::NotFound } else { e })?;
     let answer = fs.call(dir, relay);
     fs.leave(dir);
-    answer.unwrap_or_else(|| failed(NsError::IoError))
+    answer
+}
+
+/// The reply to a walk that falls through and that `error` ended before the
+/// root filesystem answered it. The directory is one the walk goes through, so
+/// the component that failed is the path's first.
+#[must_use]
+pub fn failed_walk(error: NsError) -> IpcMessage
+{
+    IpcMessage::builder(error.as_label()).word(0, 0).build()
 }
 
 /// Answer an `NS_READDIR` that falls through as `through`: the entry at
@@ -87,13 +103,21 @@ pub fn lookup(fs: &mut impl RootFs, through: &Fallthrough, relay: &IpcMessage) -
 ///
 /// The directory is listed from its first entry for each request, so a whole
 /// listing is quadratic in its entries.
-pub fn readdir(fs: &mut impl RootFs, through: &Fallthrough, skip: u32) -> IpcMessage
+///
+/// # Errors
+///
+/// What kept the directory from being reached or an entry from being read.
+pub fn readdir(
+    fs: &mut impl RootFs,
+    through: &Fallthrough,
+    skip: u32,
+) -> Result<IpcMessage, NsError>
 {
     let dir = match fs.enter(through)
     {
         Ok(dir) => dir,
-        Err(e) if is_absent(e) => return IpcMessage::new(fs_labels::END_OF_DIR),
-        Err(e) => return IpcMessage::new(e.as_label()),
+        Err(e) if is_absent(e) => return Ok(IpcMessage::new(fs_labels::END_OF_DIR)),
+        Err(e) => return Err(e),
     };
     let answer = nth_entry(fs, dir, skip);
     fs.leave(dir);
@@ -101,7 +125,7 @@ pub fn readdir(fs: &mut impl RootFs, through: &Fallthrough, skip: u32) -> IpcMes
 }
 
 /// The answer of [`readdir`] on the entered directory `dir`.
-fn nth_entry(fs: &mut impl RootFs, dir: u64, skip: u32) -> IpcMessage
+fn nth_entry(fs: &mut impl RootFs, dir: u64, skip: u32) -> Result<IpcMessage, NsError>
 {
     let mut left = skip;
     for index in 0u64..
@@ -109,11 +133,7 @@ fn nth_entry(fs: &mut impl RootFs, dir: u64, skip: u32) -> IpcMessage
         let request = IpcMessage::builder(ns_labels::NS_READDIR)
             .word(0, index)
             .build();
-        let Some(answer) = fs.call(dir, &request)
-        else
-        {
-            return IpcMessage::new(NsError::IoError.as_label());
-        };
+        let answer = fs.call(dir, &request)?;
         let shadowed = match readdir_reply(answer.label, answer.data_bytes(), answer.caps())
         {
             Ok(Some(entry)) => fs.shadows(entry.name),
@@ -121,7 +141,7 @@ fn nth_entry(fs: &mut impl RootFs, dir: u64, skip: u32) -> IpcMessage
             Err(e) =>
             {
                 fs.discard(&answer);
-                return IpcMessage::new(e.as_label());
+                return Err(e);
             }
         };
         if shadowed
@@ -130,11 +150,11 @@ fn nth_entry(fs: &mut impl RootFs, dir: u64, skip: u32) -> IpcMessage
         }
         if left == 0
         {
-            return answer;
+            return Ok(answer);
         }
         left = left.saturating_sub(1);
     }
-    IpcMessage::new(fs_labels::END_OF_DIR)
+    Ok(IpcMessage::new(fs_labels::END_OF_DIR))
 }
 
 /// Whether `error`, of the walk to a directory, says that the root filesystem
@@ -176,11 +196,15 @@ mod tests
             Ok(9)
         }
 
-        fn call(&mut self, dir: u64, _msg: &IpcMessage) -> Option<IpcMessage>
+        fn call(&mut self, dir: u64, _msg: &IpcMessage) -> Result<IpcMessage, NsError>
         {
             assert_eq!((dir, self.open), (9, 1), "a call without its directory");
             self.calls += 1;
-            (!self.replies.is_empty()).then(|| self.replies.remove(0))
+            if self.replies.is_empty()
+            {
+                return Err(NsError::IoError);
+            }
+            Ok(self.replies.remove(0))
         }
 
         fn leave(&mut self, dir: u64)
@@ -243,8 +267,8 @@ mod tests
                 ..Fake::default()
             };
             let answer = lookup(&mut fs, &at_a(), &relay);
-            assert_eq!(answer.label, NsError::NotFound.as_label());
-            assert_eq!((answer.words(), fs.calls), (&[0u64][..], 0));
+            assert_eq!(answer.err(), Some(NsError::NotFound));
+            assert_eq!(fs.calls, 0);
         }
         for error in FAILURES
         {
@@ -252,12 +276,17 @@ mod tests
                 enter: Some(error),
                 ..Fake::default()
             };
-            assert_eq!(lookup(&mut fs, &at_a(), &relay).label, error.as_label());
+            assert_eq!(lookup(&mut fs, &at_a(), &relay).err(), Some(error));
+            let answer = failed_walk(error);
+            assert_eq!(
+                (answer.label, answer.words()),
+                (error.as_label(), &[0u64][..])
+            );
         }
         // The relay was not answered.
         let mut fs = Fake::default();
         let answer = lookup(&mut fs, &at_a(), &relay);
-        assert_eq!(answer.label, NsError::IoError.as_label());
+        assert_eq!(answer.err(), Some(NsError::IoError));
         assert_eq!((fs.calls, fs.open), (1, 0));
         // It was: the answer is the driver's, a refusal's component with it.
         for label in [0, NsError::NotFound.as_label(), NsError::Busy.as_label()]
@@ -266,7 +295,7 @@ mod tests
                 replies: vec![IpcMessage::builder(label).word(0, 3).build()],
                 ..Fake::default()
             };
-            let answer = lookup(&mut fs, &at_a(), &relay);
+            let answer = lookup(&mut fs, &at_a(), &relay).unwrap();
             assert_eq!((answer.label, answer.words()), (label, &[3u64][..]));
             assert_eq!(fs.open, 0);
         }
@@ -283,7 +312,8 @@ mod tests
                 enter: Some(absent),
                 ..Fake::default()
             };
-            assert_eq!(readdir(&mut fs, &at_a(), 0).label, fs_labels::END_OF_DIR);
+            let answer = readdir(&mut fs, &at_a(), 0).unwrap();
+            assert_eq!(answer.label, fs_labels::END_OF_DIR);
         }
         for error in FAILURES
         {
@@ -291,22 +321,19 @@ mod tests
                 enter: Some(error),
                 ..Fake::default()
             };
-            assert_eq!(readdir(&mut fs, &at_a(), 0).label, error.as_label());
+            assert_eq!(readdir(&mut fs, &at_a(), 0).err(), Some(error));
             let mut fs = Fake {
                 replies: vec![entry(b"x"), refusal(error)],
                 ..Fake::default()
             };
-            assert_eq!(readdir(&mut fs, &at_a(), 1).label, error.as_label());
+            assert_eq!(readdir(&mut fs, &at_a(), 1).err(), Some(error));
             assert_eq!((fs.open, fs.discarded), (0, 1));
         }
         let mut fs = Fake {
             replies: vec![entry(b"x")],
             ..Fake::default()
         };
-        assert_eq!(
-            readdir(&mut fs, &at_a(), 1).label,
-            NsError::IoError.as_label()
-        );
+        assert_eq!(readdir(&mut fs, &at_a(), 1).err(), Some(NsError::IoError));
         assert_eq!(fs.open, 0);
     }
 
@@ -328,7 +355,7 @@ mod tests
                 shadowed: &[b"ESP", b"DATA"],
                 ..Fake::default()
             };
-            let answer = readdir(&mut fs, &at_a(), skip);
+            let answer = readdir(&mut fs, &at_a(), skip).unwrap();
             let named = readdir_reply(answer.label, answer.data_bytes(), answer.caps());
             assert_eq!(named.map(|e| e.map(|e| e.name)), Ok(expected));
             assert_eq!(fs.open, 0);

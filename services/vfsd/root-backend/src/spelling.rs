@@ -26,8 +26,19 @@
 pub fn may_name_same(a: &[u8], b: &[u8]) -> bool
 {
     let (a, b) = (trimmed(a), trimmed(b));
-    a.eq_ignore_ascii_case(b)
-        || short_form(a).is_some_and(|short| short_form(b) == Some(short))
+    if a.eq_ignore_ascii_case(b)
+    {
+        return true;
+    }
+    // Names that differ past their case spell one short name only through a
+    // space, a base's padding, and an alias has a `~`. Every lookup compares
+    // its name with each visible child, so the pair with neither, the usual
+    // one, is told apart before a short form is built.
+    if !a.iter().chain(b).any(|b| matches!(b, b' ' | b'~'))
+    {
+        return false;
+    }
+    short_form(a).is_some_and(|short| short_form(b) == Some(short))
         || is_alias(a, b)
         || is_alias(b, a)
 }

@@ -284,11 +284,6 @@ fn without_receive(ctx: &TestContext) -> TestResult
 
 /// A call that carries the capability a receive is parked through, refused
 /// because the endpoint it calls has no receiver left.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "the call and reply `IpcMessage`s (568 B each), the builder's copies and the `Result` \
-              temporaries of its `ipc_call(..)`; on init's 16 KiB stack"
-)]
 fn refused_call(ctx: &TestContext) -> TestResult
 {
     let (ep, done) = objects(ctx)?;

@@ -121,14 +121,14 @@ fn rounds(ctx: &TestContext) -> TestResult
     BAD.reset();
     let cs = cap_create_cspace(ctx.memory_base, CSPACE_PAGES)
         .map_err(|_| "stress::failed_create_kill: cap_create_cspace failed")?;
-    let mut inside_aspace = 0u32;
-    let mut inside_cspace = 0u32;
+    let mut aspace_kills = 0u32;
+    let mut cspace_kills = 0u32;
     let ran = fill(ctx, cs).and_then(|memory| {
         (0..ROUNDS).try_for_each(|n| {
             match round(ctx, cs, memory, n)?
             {
-                ASPACE => inside_aspace = inside_aspace.saturating_add(1),
-                CSPACE => inside_cspace = inside_cspace.saturating_add(1),
+                ASPACE => aspace_kills = aspace_kills.saturating_add(1),
+                CSPACE => cspace_kills = cspace_kills.saturating_add(1),
                 _ => (),
             }
             Ok(())
@@ -138,12 +138,12 @@ fn rounds(ctx: &TestContext) -> TestResult
     log_cell_u64(
         CELL,
         " kills inside an aspace create=",
-        u64::from(inside_aspace),
+        u64::from(aspace_kills),
     );
     log_cell_u64(
         CELL,
         " kills inside a cspace create=",
-        u64::from(inside_cspace),
+        u64::from(cspace_kills),
     );
     ran?;
     deleted.map_err(|_| "stress::failed_create_kill: cap_delete cspace failed")?;
@@ -151,7 +151,7 @@ fn rounds(ctx: &TestContext) -> TestResult
         CELL,
         "stress::failed_create_kill: a create into a full CSpace did not return OutOfMemory",
     )?;
-    if inside_aspace == 0 || inside_cspace == 0
+    if aspace_kills == 0 || cspace_kills == 0
     {
         return Err("stress::failed_create_kill: no kill landed inside a create (never armed)");
     }

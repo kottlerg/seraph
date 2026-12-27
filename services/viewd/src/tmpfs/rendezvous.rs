@@ -12,10 +12,11 @@
 //! A socket is an endpoint viewd retypes from a page charged to the tree's
 //! node: its binder holds the only receive cap, so its callers get
 //! `NoReceiver` once the binder is gone, and each connect hands out a send
-//! cap badged with a connection number the socket never repeats. A FIFO is one pipe, shmem's SPSC ring on a page charged to the tree's node
-//! and two notifications, data and space, retyped from a second page: each
-//! open hands out the ring page and the notification its end waits on and
-//! the one it rings. A pipe an end has closed is spent, and the next open
+//! cap badged with a connection number the socket never repeats. A FIFO is
+//! one pipe, shmem's SPSC ring on a page charged to the tree's node and two
+//! notifications, data and space, retyped from a second page: each open hands
+//! out the ring page and the notification its end waits on and the one it
+//! rings. A pipe an end has closed is spent, and the next open
 //! makes the FIFO a new pipe first. Removing either node revokes every cap
 //! handed out on its objects, so a removed name reaches nobody. The objects
 //! are created beneath viewd's copy of the tmpfs endpoint

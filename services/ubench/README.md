@@ -32,8 +32,9 @@ cargo xtask run --arch x86_64 --icount --cpus 1 --display framebuffer --runs 1 -
 the release profile ([docs/testing.md § Benchmarks](../../docs/testing.md#benchmarks-bench-cell));
 without `--icount` the counts are time on the host. A boot without `--display framebuffer` has no
 framebuffer, and `console_write` logs a SKIP line. The recipe seeds `devmgr.class.framebuffer`, the
-class `console_write` writes through, and `pwrmgr.shutdown`, through which ubench powers the system
-off once it logged its pass marker.
+class `console_write` writes through, `pwrmgr.shutdown`, through which ubench powers the system
+off once it logged its pass marker, and `sessiond.deny`, on which it waits for sessiond's start
+(§ Settled CPU).
 
 ---
 
@@ -45,9 +46,9 @@ services/ubench/
 ├── README.md
 └── src/
     ├── main.rs            # Seeds, the pin, the benchmark sequence, the marker, power-off
-    ├── harness.rs         # The pin, the settle, the CPU count, the counter calibration, the
-    │                      #   result and SKIP lines, the start of a thread count's workers,
-    │                      #   the process's memory charge
+    ├── harness.rs         # The pin, the waits for the boot's start-up work, the settle, the CPU
+    │                      #   count, the counter calibration, the result and SKIP lines, the start
+    │                      #   of a thread count's workers, the process's memory charge
     ├── ipc_rt.rs          # ipc_rt: call and reply with a server thread on the same CPU
     ├── fault.rs           # fault_fill and fault_scaling: demand faults and grants
     ├── cow_fault.rs       # cow_fault: copy-on-write breaks of a memory object's pages
@@ -260,14 +261,36 @@ line's `idle_halts=` counts none of them. fsbench, which the `fsbench` benchmark
 CPU 0 the same way before each of its timed loops
 ([fsbench § Method](../fixtures/fsbench/README.md#method)).
 
-Every row is therefore measured with no other thread waiting on the measuring CPU as its loop opens.
-Without the settle, a thread an earlier step woke can still wait there: after a result line, logd's
-sink writer, which writes the line after the log call has returned ([logd](../logd/README.md)
-§ Role). While it waits, each direct switch of an IPC call or reply, which tests the run queue
-before it passes the CPU to the woken thread ([core/kernel/docs/scheduling-internals.md § Wake
-Protocol Invariants](../../core/kernel/docs/scheduling-internals.md#wake-protocol-invariants)),
-costs more, about 37 instructions per `ipc_rt` round trip on x86_64 under icount, until a timer
-tick lets the waiting thread run, at a point that follows the tick's phase, which is at host time
+A settle does not see a thread woken by the tick that ends its own sleep ([shared/bench §
+Settling](../../shared/bench/README.md#settling)), nor one a device wakes later, in the loop. So
+start-up work of the ubench image that goes on after ubench starts must end before the first row,
+and whoever adds a service to that image checks that its start does. Two pieces of it do go on, and
+ubench waits for the end of each before its first benchmark:
+
+- init's reap: procmgr polls the kernel's teardown of init's objects with 1 ms sleeps, which end at
+  the ticks that end the settle's. ubench asks procmgr whether init is reaped (`QUERY_INIT_REAP`,
+  [procmgr IPC Interface](../procmgr/docs/ipc-interface.md)), every 1 ms for at least 30 s;
+- sessiond's start, which reads its configuration from the disk and waits for logd's handover.
+  ubench calls sessiond through its `sessiond.deny` seed, a `SEND` without a right that sessiond's
+  test recipe provides: the call waits, for at most 30 s, until a service thread receives it, and is
+  then refused. What sessiond's start still does after that needs only the CPU, so the next settle
+  sees its end: it starts no session, since the ubench staging removes each profile that starts one
+  at boot, and reads no provisioning statement, since its test recipe runs it with `hold`.
+
+A loop that opened while either ran could open with a thread waiting that the reap or sessiond woke,
+the kernel's reaper or logd among them, or have one arrive as it ran, and that thread would wait
+through the rest of `ipc_rt`'s loop, which is shorter than one turn at ubench's level. ubench fails
+its set-up when a wait's time runs out, a call fails, or procmgr or sessiond answers anything else.
+
+Every row is therefore measured with no thread of an earlier step, or of the boot's start-up,
+waiting on the measuring CPU as its loop opens. Without the settle, a thread an earlier step woke
+can still wait there: after a result line, logd's sink writer, which writes the line after the log
+call has returned ([logd](../logd/README.md) § Role). While it waits, each direct switch of an IPC
+call or reply, which tests the run queue before it passes the CPU to the woken thread
+([core/kernel/docs/scheduling-internals.md § Wake Protocol
+Invariants](../../core/kernel/docs/scheduling-internals.md#wake-protocol-invariants)), costs more,
+about 37 instructions per `ipc_rt` round trip on x86_64 under icount, until a timer tick lets the
+waiting thread run, at a point that follows the tick's phase, which is at host time
 ([docs/testing.md § Benchmarks](../../docs/testing.md#benchmarks-bench-cell)). A one-CPU `ipc_rt`
 line then took one of two values from boot to boot, whichever held for most of its loop.
 
@@ -314,6 +337,9 @@ logs one of:
   `refill` hold in `fault_rate`'s windows at one CPU, or a result line longer than `LOG_LINE_BYTES`
   (256), the longest line logd carries whole (`LINE_BUF_SIZE`, [logd IPC
   Interface](../logd/docs/ipc-interface.md)), which the log would split.
+
+A failed set-up (the pin, the waits for init's reap and sessiond's start, the CPU count) logs
+`set-up failed: <why>` in place of the benchmarks' lines and counts as one failure.
 
 The run ends with `ALL TESTS PASSED` when no benchmark failed and `SOME TESTS FAILED` after a
 `failed=<n>` line otherwise

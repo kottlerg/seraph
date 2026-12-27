@@ -9,6 +9,9 @@
 # boot with no framebuffer (headless) leaves it serving no driver, and the
 # benchmark logs a SKIP line. pwrmgr.shutdown is the SHUTDOWN_AUTHORITY SEND
 # ubench powers the system off through once it logged its pass marker.
+# sessiond.deny, a SEND without a right that only sessiond's test recipe
+# provides (`cargo xtask mkdisk --ubench` stages it), is what ubench waits for
+# sessiond's start on: sessiond refuses the call once it serves.
 # fsbench, which ubench spawns, reads /system/tests/data/bench.bin and writes
 # a scratch file under /data/owners/svctest, so the namespace is universal.
 binary    = /system/tests/ubench
@@ -19,4 +22,4 @@ restart   = never
 critical  = no
 namespace = universal
 cwd       = /data/owners
-seed      = devmgr.class.framebuffer pwrmgr.shutdown
+seed      = devmgr.class.framebuffer pwrmgr.shutdown sessiond.deny

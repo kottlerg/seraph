@@ -82,8 +82,11 @@ that reads fewer bytes than the size panics.
 
 Before each timed loop, after its warm-up, and before the first window of each window row, `fsbench`
 settles CPU 0 ([shared/bench § Settling](../../../shared/bench/README.md#settling)): it sleeps until
-a sleep in which the CPU halted, so no thread an earlier step woke, such as logd's sink writer
-after the previous result line, still waits there as the loop opens. A settle that fails panics.
+a sleep in which the CPU halted, so no thread an earlier step woke, such as logd's sink writer after
+the previous result line, still waits there as the loop opens. It does not see a sleeper that wakes
+with it, nor the boot's start-up work; ubench, which spawns fsbench in the `bench` cell, first waits
+for the end of that work ([ubench § Settled CPU](../../ubench/README.md#settled-cpu)). A settle that
+fails panics.
 
 The writes take the memory-cap path: the std client sends a `write` of more than 504 bytes as
 `FS_WRITE_MEMORY`, per

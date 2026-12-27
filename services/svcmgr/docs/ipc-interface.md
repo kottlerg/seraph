@@ -509,12 +509,14 @@ svcmgr's stop thread answers a holder from a board (`svcmgr_defs::stop_board`) w
 needs of each supervised service: its name, whether the rule allows a stop, its class as a stop
 source, and the capabilities of its running instance. The main thread keeps the board: an instance
 enters it once `START_PROCESS` has succeeded, and leaves it before svcmgr deletes any capability of
-it. The stop thread holds the board's lock across at most one call, to procmgr or memmgr, and the
-main thread across none, so a stop waits for no restart, and the main thread for one such call at
-most. A stop therefore waits only for procmgr and memmgr to answer. Its path takes no memory:
-replies are built on the thread's own touched stack, its lines go to svcmgr's log sender, and the
-`CSpace` slots of one [`LIST_STOP_SOURCES`](#label-7-list_stop_sources) page are kept free for it
-([README § CSpace headroom](../README.md#cspace-headroom)).
+it. The log sink's instance never enters it: the rule refuses its stop whether it runs or not, and
+the kill of a hung one ([Restart protocol](restart-protocol.md#hung-log-sink) § Hung log sink) must
+not wait for the board. The stop thread holds the board's lock across at most one call, to procmgr
+or memmgr, and the main thread across none, so a stop waits for no restart, and the main thread for
+one such call at most. A stop therefore waits only for procmgr and memmgr to answer. Its path takes
+no memory: replies are built on the thread's own touched stack, its lines go to svcmgr's log sender,
+and the `CSpace` slots of one [`LIST_STOP_SOURCES`](#label-7-list_stop_sources) page are kept free
+for it ([README § CSpace headroom](../README.md#cspace-headroom)).
 
 The stop kind has the same code on a SEND to a stop source's endpoint, where it authorises that
 source's stop labels; a source's gate table holds a row of that kind for each

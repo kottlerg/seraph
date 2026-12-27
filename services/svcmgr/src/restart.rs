@@ -41,8 +41,8 @@ use svcmgr_defs::memory_wait::{
     WalkError,
 };
 use svcmgr_defs::sink_watch::{
-    Destroy, GATE_LINES_MAX, Hang, HungLine, InitLogd, KillLines, Killed, Kind,
-    SINK_DESTROY_BOUND_MS, SinkStart, kill_lines, not_destroyed_lines,
+    Destroy, Hang, HungLine, InitLogd, KillLines, Killed, Kind, SINK_DESTROY_BOUND_MS, SinkStart,
+    kill_lines, not_destroyed_lines,
 };
 use syscall_abi::SyscallError;
 
@@ -1293,7 +1293,7 @@ enum DeathLines
 /// ([`DeathLines::Held`]) until a receiver takes them ([`SinkHeld`]): log them
 /// now when init-logd is certain to receive on the log endpoint while the
 /// instance starts (`SinkStart::receives_before_gate`), after it has made room
-/// for them in the log sender's queue ([`make_room`]), and otherwise keep them owed
+/// for them in the log sender's queue ([`log_with_room`]), and otherwise keep them owed
 /// ([`RestartCtx::sink_held`]) for svcmgr to log at the instance's gate
 /// (`crate::log_gate_lines`) or print first. Either way, tell the log client
 /// now that the receiver restarted: a call the dead instance left unanswered
@@ -1311,27 +1311,30 @@ fn write_held_lines(svc: &ServiceEntry, ctx: &RestartCtx, held: HeldLines)
         .get()
         .is_none_or(|start| start.receives_before_gate())
     {
-        make_room();
-        log_held(svc.name_str(), &mut owed);
+        log_with_room(|| log_held(svc.name_str(), &mut owed));
     }
     ctx.sink_held.set(Some(owed));
 }
 
-/// Have the log sender send what it holds to init-logd when its queue has no
-/// room for the lines about the log sink's death or hang (`GATE_LINES_MAX`)
-/// that the caller logs next, since the queue drops the newest line when it is
-/// full. For the lines logged while init-logd serves the log endpoint: no
+/// Log the lines about the log sink's death or hang with `lines`, at most
+/// `GATE_LINES_MAX` of them, holding the turn at logging
+/// (`crate::log_turn`), once the log sender's queue has room for them, since the
+/// queue drops the newest line when it is full: with none, the sender first
+/// sends what it holds to init-logd. For the lines logged while init-logd serves the log endpoint: no
 /// instance's gate follows at which svcmgr could log them later, and a print
 /// would land beside init-logd's lines. It waits on init-logd, not on logd, and
 /// for `PRINT_BOUND_MS` at most, as a print of the lines would take; what
-/// init-logd has not taken by then is dropped and counted, so the caller's
-/// lines fit.
-pub(crate) fn make_room()
+/// init-logd has not taken by then is dropped and counted, so the lines fit: the
+/// turn is not held over that wait, which would have a stop wait with it, and
+/// the stop thread's one line a request cannot fill the queue between the two.
+pub(crate) fn log_with_room(lines: impl FnOnce())
 {
-    if !std::os::seraph::log::queue_takes(GATE_LINES_MAX)
-    {
+    let turn = crate::log_turn::with_room().unwrap_or_else(|| {
         send_queued();
-    }
+        crate::log_turn::take()
+    });
+    lines();
+    drop(turn);
 }
 
 /// Give the log sender up to `PRINT_BOUND_MS` to send what it holds
@@ -1462,11 +1465,12 @@ fn permanent_death_outcome(
         (DeathLines::Held, Down::Policy | Down::NoPath | Down::BudgetSpent | Down::GivenUp)
             if ctx.init_logd_now() == InitLogd::Serves =>
         {
-            make_room();
-            for line in held_lines()
-            {
-                log_line(&line);
-            }
+            log_with_room(|| {
+                for line in held_lines()
+                {
+                    log_line(&line);
+                }
+            });
         }
         (DeathLines::Held, Down::Policy | Down::NoPath | Down::BudgetSpent | Down::GivenUp) =>
         {
@@ -1690,7 +1694,9 @@ pub(crate) fn kill_hung_round(
 /// release destroys the instance again, and `hang`, with the destroy's time
 /// when procmgr answered, is kept for the held lines as a kill of its kind
 /// (`Hangs::record`, [`RestartCtx::sink_hang`]), with `lines`, how the caller wrote the
-/// hang ([`RestartCtx::sink_kill_lines`]). Returns what follows (`Destroy::killed`):
+/// hang ([`RestartCtx::sink_kill_lines`]). No call here waits on procmgr past
+/// that bound: the instance is not on the stop thread's board
+/// (`crate::stop::publish`), so its lock is not taken. Returns what follows (`Destroy::killed`):
 /// the death to route, or the log sink down. The caller has printed the hang
 /// first, since the destroy takes the instance's retained lines with it.
 pub(crate) fn kill_hung_sink(
@@ -1717,7 +1723,9 @@ pub(crate) fn kill_hung_sink(
     });
     if *process_handle != 0
     {
-        crate::stop::withdraw(*process_handle);
+        // No log-sink instance is on the stop thread's board
+        // (`crate::stop::publish`), whose lock that thread can hold across a call
+        // to a procmgr that does not answer.
         let _ = syscall::cap_delete(*process_handle);
         *process_handle = 0;
     }
@@ -1781,8 +1789,8 @@ fn end_down(
 /// ([`await_release`]; past the bound no create is made, a
 /// `CreateStep::Release` failure), create a new process via procmgr, bind its
 /// death observers (its main thread's, and its address space's through procmgr)
-/// under the slot's next instance and its end queue, start it, put it on the
-/// stop thread's board (`crate::stop::publish`), and serve its bootstrap
+/// under the slot's next instance and its end queue, start it, put it, unless it
+/// is the log sink's, on the stop thread's board (`crate::stop::publish`), and serve its bootstrap
 /// rounds, in which a stop is a death as any other. The observers are bound
 /// before `START_PROCESS`, so no death of the new instance precedes them.
 /// Returns [`Respawn::Started`] on success, and
@@ -1863,7 +1871,10 @@ fn restart_process(
         delete_caps(&[session_creator]);
         return fail(svc);
     }
-    crate::stop::publish(tag, svc);
+    if !log_sink
+    {
+        crate::stop::publish(tag, svc);
+    }
 
     let Some((boot_caps, sink_kind)) =
         restart_boot_caps(svc, ctx, (recipe, session_creator), registry)

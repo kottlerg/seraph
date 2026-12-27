@@ -3042,8 +3042,9 @@ pub mod log {
     /// each a line of at most `log::CHUNK_SIZE` bytes, so logging them now
     /// drops none of them (`::log::queue_takes`); `true` without a log sender.
     /// The answer holds until another thread of the process logs, so it serves
-    /// a process that logs on one thread. svcmgr asks before it logs the lines it
-    /// held for logd's death (runtime/ruststd/README.md § Log sender).
+    /// a process that logs on one thread, or whose threads log in turns. svcmgr
+    /// asks before it logs the lines it held for logd's death
+    /// (runtime/ruststd/README.md § Log sender).
     #[stable(feature = "seraph_ext", since = "1.0.0")]
     #[must_use]
     pub fn queue_takes(messages: usize) -> bool {

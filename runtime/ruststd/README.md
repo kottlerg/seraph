@@ -1421,9 +1421,9 @@ process waits on the log receiver. It is called once, at the start; there is no 
   line twice. A process killed without its exit or a panic, while logd is not receiving, loses
   what the queue holds, at most `log::SENDER_BYTES`.
 - **Room.** `std::os::seraph::log::queue_takes(n)` says whether the queue has room now for `n` more
-  messages of the largest size, so a process that logs on one thread can keep lines of its own until
-  none of them would be dropped. svcmgr asks before it logs its lines about logd's death ([svcmgr
-  restart
+  messages of the largest size, so a process that logs on one thread, or whose threads log in turns,
+  can keep lines of its own until none of them would be dropped. svcmgr asks, in its main thread's
+  turn, before it logs its lines about logd's death ([svcmgr restart
   protocol](../../services/svcmgr/docs/restart-protocol.md#log-sink-start-and-emergency-print) § Log
   sink start and emergency print). It is `true` without a sender.
 - **Flush.** `std::os::seraph::log::flush()` moves the calling thread's held lines to the queue and

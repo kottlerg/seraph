@@ -41,6 +41,7 @@ mod definitions;
 mod emergency;
 mod endowed_servers;
 mod headroom;
+mod log_turn;
 mod restart;
 mod service;
 mod stop;
@@ -60,8 +61,8 @@ use svcmgr_defs::launch_retry;
 use svcmgr_defs::memory_wait::{MemoryWaits, Timer, Waiters, Wake};
 use svcmgr_defs::serial_clients::{Release, SINK_OPEN_BOUND_MS, Step, shorter_timeout};
 use svcmgr_defs::sink_watch::{
-    Due, GATE_LINES_MAX, GATE_LINES_RETRY_MS, HungLine, Kill, KillLines, Killed, NotOpenLine,
-    OpenLine, SinkStart, Watch, kill_lines,
+    Due, GATE_LINES_RETRY_MS, HungLine, Kill, KillLines, Killed, NotOpenLine, OpenLine, SinkStart,
+    Watch, kill_lines,
 };
 use syscall_abi::SyscallError;
 
@@ -982,9 +983,9 @@ fn sink_steps(state: &SvcmgrState, ctx: &restart::RestartCtx, bits: u64)
 /// the log sender's queue has room for all of them (`GATE_LINES_MAX`): the
 /// queue drops the newest line when it is full, and the lines svcmgr logged
 /// while no log sink received can have filled it, so without the check the
-/// lines about the log sink's own death would be the ones lost. Only this thread
-/// logs in svcmgr, and the sender only takes messages off the queue, so the
-/// room it saw is still there when it logs. Until then the held lines stay
+/// lines about the log sink's own death would be the ones lost. It holds the
+/// turn at logging ([`log_turn`]) from its look at the room to its last line, so
+/// the room it saw is still there when it logs. Until then the held lines stay
 /// owed, and an instance that dies meanwhile has them printed
 /// (`restart::print_owed_lines`). Returns how long the main loop waits, in
 /// milliseconds, before it tries again; 0 when nothing is owed, which arms no
@@ -1001,10 +1002,11 @@ fn log_gate_lines(state: &SvcmgrState, ctx: &restart::RestartCtx) -> u64
     {
         return 0;
     };
-    if !std::os::seraph::log::queue_takes(GATE_LINES_MAX)
+    let Some(turn) = log_turn::with_room()
+    else
     {
         return GATE_LINES_RETRY_MS;
-    }
+    };
     if let Some(mut held) = ctx.sink_held.get()
     {
         restart::log_held(service, &mut held);
@@ -1016,6 +1018,7 @@ fn log_gate_lines(state: &SvcmgrState, ctx: &restart::RestartCtx) -> u64
         times: start.times(),
     };
     std::os::seraph::log!("{line}");
+    drop(turn);
     start.gate_lines_logged();
     ctx.sink_start.set(Some(start));
     0

@@ -865,15 +865,17 @@ queues while no log sink receives, and the queue (`log::SENDER_BYTES`, 16 KiB) d
 when it is full, so without a check the lines about the log sink's own death would be the ones lost.
 svcmgr therefore logs them only when the queue has room for all of them, `GATE_LINES_MAX` lines of
 the largest size (`std::os::seraph::log::queue_takes`, `log_gate_lines` in `main.rs`), so either all
-of them are queued or none is. Only svcmgr's main thread adds lines to its queue, and the sender
-only takes them off, so the room it saw is still there when it logs. With no room they stay owed,
-and svcmgr asks again every `GATE_LINES_RETRY_MS` (100 ms) while the gate is open and lines are
-owed; an instance that dies meanwhile has them printed, as one that dies before its gate does.
+of them are queued or none is. The sender only takes lines off the queue, and svcmgr's stop thread,
+the other thread that logs, logs each line in a turn the main thread holds from its look at the room
+to its last line (`log_turn.rs`), so the room it saw is still there when it logs. With no room they
+stay owed, and svcmgr asks again every `GATE_LINES_RETRY_MS` (100 ms) while the gate is open and
+lines are owed; an instance that dies meanwhile has them printed, as one that dies before its gate
+does.
 
 **The lines init-logd takes.** The lines svcmgr logs while init-logd serves (the held lines of an
 instance `SinkStart::receives_before_gate` names, a hang's and the down lines) wait for no gate, so
 when the queue has no room for `GATE_LINES_MAX` lines, svcmgr first has its log sender send what it
-holds (`make_room` in `restart.rs`), for `PRINT_BOUND_MS` at most, the time a print of the lines
+holds (`log_with_room` in `restart.rs`), for `PRINT_BOUND_MS` at most, the time a print of the lines
 takes at most. What init-logd has not taken by then is dropped and counted, so the lines about the
 log sink's death fit. That wait is on init-logd, never on logd, and only at a full queue.
 

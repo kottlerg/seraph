@@ -784,9 +784,9 @@ fn launch_created(
 }
 
 /// The steps of [`launch_created`] once the observers are bound, from the
-/// bootstrap caps on. The started child is on the stop thread's board
-/// (`crate::stop::publish`) through its rounds, a stop of it a death during
-/// them. `None` when a step fails, the child destroyed and
+/// bootstrap caps on. The started child, unless it is the log sink, is on the
+/// stop thread's board (`crate::stop::publish`) through its rounds, a stop of it
+/// a death during them. `None` when a step fails, the child destroyed and
 /// `end_queue` left to the caller.
 fn start_created(
     def: &Definition,
@@ -825,17 +825,20 @@ fn start_created(
         destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
         return None;
     }
-    crate::stop::publish_instance(
-        bind_target,
-        Instance {
-            number: bind_target.instance,
-            process: created.process_handle,
-            thread: created.thread_cap,
-            aspace: 0,
-            node: created.node_handle,
-            endpoint: crate::stop::source_endpoint(provided_endpoint, stop_endpoint),
-        },
-    );
+    if !def.log_sink
+    {
+        crate::stop::publish_instance(
+            bind_target,
+            Instance {
+                number: bind_target.instance,
+                process: created.process_handle,
+                thread: created.thread_cap,
+                aspace: 0,
+                node: created.node_handle,
+                endpoint: crate::stop::source_endpoint(provided_endpoint, stop_endpoint),
+            },
+        );
+    }
 
     // The rounds end at their deadline: the log sink's kill deadline
     // (`SinkStart::kill_deadline_ns`), every other service's bound.

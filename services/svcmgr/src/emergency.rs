@@ -66,14 +66,15 @@ pub(crate) fn write<'a>(
 }
 
 /// Log `lines`, for init-logd to write, once the log sender's queue has room
-/// for them (`crate::restart::make_room`).
+/// for them (`crate::restart::log_with_room`).
 fn log<'a>(lines: impl IntoIterator<Item = Line<'a>>)
 {
-    crate::restart::make_room();
-    for line in lines
-    {
-        crate::restart::log_line(&line);
-    }
+    crate::restart::log_with_room(|| {
+        for line in lines
+        {
+            crate::restart::log_line(&line);
+        }
+    });
 }
 
 /// Print `lines`, each above debug, on the serial driver, stamped with the

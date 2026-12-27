@@ -71,6 +71,9 @@ svcmgr/
 │   │                              # reconciliation records them
 │   ├── headroom.rs                # svcmgr's own CSpace held above its
 │   │                              # low-water mark
+│   ├── log_turn.rs                # The two threads' turn at logging, which
+│   │                              # keeps the log sender's queue room for the
+│   │                              # lines about the log sink's death
 │   ├── service.rs                 # ServiceEntry, RestartRecipe, SvcmgrCaps,
 │   │                              # restart-policy constants
 │   ├── restart.rs                 # Shared spawn primitives
@@ -286,8 +289,9 @@ queued line ([docs/supervision.md](../../docs/supervision.md#setup-failure) § S
   every call just inside its bound, up to 5 s a line, by which each event svcmgr serves meanwhile is
   delayed, the watch of a log sink's start included.
 
-svctest's `svcmgr_log_sink_stopped` phase stops logd and requires svcmgr to go on answering
-([services/svctest/README.md](../svctest/README.md)).
+svctest stops logd and requires svcmgr to go on: its stop thread to answer stops (the
+`svcmgr_log_sink_stopped` phase), and its main thread to restart a service that died and answer a
+client (`svcmgr_log_sink_stopped_death`) ([services/svctest/README.md](../svctest/README.md)).
 
 ---
 

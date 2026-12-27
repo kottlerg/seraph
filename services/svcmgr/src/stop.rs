@@ -31,6 +31,12 @@
 //!   it held. The stop thread holds it across at most one call to procmgr or
 //!   memmgr, so a capability the call names is not deleted under it, and never
 //!   across a page of them. So the main thread waits for one such call at most.
+//! - The log sink's instance is never on the board ([`publish`]), so the main
+//!   thread ends a hung one without that wait, which a procmgr that does not
+//!   answer would make without end.
+//! - The stop thread logs each line in its turn (`crate::log_turn`), with the
+//!   board's lock not held, so it takes none of the room in the log sender's
+//!   queue that the main thread holds for the lines about the log sink's death.
 //! - No call of the stop thread waits for svcmgr: neither procmgr nor memmgr
 //!   calls it.
 //! - The stop thread takes no memory while it serves: its replies are built in
@@ -53,7 +59,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use ipc::gate::gate;
-use ipc::recv_guard::RecvGuard;
+use ipc::recv_guard::{RecvFailureStage, RecvGuard};
 use ipc::serve::{Reply, next_request};
 use ipc::svcmgr_labels::StopOp;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
@@ -198,6 +204,12 @@ pub(crate) fn describe(idx: usize, svc: &ServiceEntry, recipe: &RestartRecipe)
 /// Put the running instance `tag` names, the one `svc` holds, on the board:
 /// from here it is listed and can be stopped, in its bootstrap round too, which
 /// then ends as one whose child died.
+///
+/// The caller leaves out the log sink's instance, whose kill must not wait for
+/// the lock (`crate::restart::kill_hung_sink`). The stop thread needs no
+/// instance of it: the rule refuses its stop whether it runs or not, since the
+/// log sink is of the core set, and it is no stop source, having no endpoint
+/// svcmgr made.
 pub(crate) fn publish(tag: DeathTag, svc: &ServiceEntry)
 {
     publish_instance(
@@ -253,7 +265,7 @@ fn serve(endpoint: u64, deaths: u64) -> !
     std::thread::park_timeout(Duration::from_millis(1));
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let mut reply = Reply::new();
-    let mut receives = RecvGuard::new(recv_pool::log_recv_failure);
+    let mut receives = RecvGuard::new(log_recv_failure);
     loop
     {
         // SAFETY: ipc_buf is this thread's registered IPC buffer page.
@@ -290,6 +302,22 @@ fn dispatch(msg: &IpcMessage, deaths: u64, ipc_buf: *mut u64, reply: &mut Reply)
         StopOp::List => list_candidates(ListCursor::new(word), ipc_buf, reply),
         StopOp::ListSources => list_sources(ListCursor::new(word), reply),
     }
+}
+
+/// Log a line of the stop thread, in its turn (`crate::log_turn`).
+macro_rules! log_in_turn {
+    ($($line:tt)*) => {{
+        let turn = crate::log_turn::take();
+        std::os::seraph::log!($($line)*);
+        drop(turn);
+    }};
+}
+
+/// `recv_pool::log_recv_failure`, in the stop thread's turn at logging.
+fn log_recv_failure(stage: RecvFailureStage, err: i64)
+{
+    let _turn = crate::log_turn::take();
+    recv_pool::log_recv_failure(stage, err);
 }
 
 /// Handle `stop_labels::STOP_CANDIDATE`: stop the service whose table slot and
@@ -334,7 +362,7 @@ fn stop(tag: DeathTag, deaths: u64, ipc_buf: *mut u64) -> u64
             // A full queue drops the post, and the drain that empties it finds
             // the death by its resync.
             let _ = syscall::event_post_entry(deaths, death.into_entry());
-            std::os::seraph::log!(
+            log_in_turn!(
                 notice: "stop {}: stopped for a stop-authority holder",
                 name.as_str()
             );
@@ -342,7 +370,7 @@ fn stop(tag: DeathTag, deaths: u64, ipc_buf: *mut u64) -> u64
         }
         Ok((name, false)) =>
         {
-            std::os::seraph::log!(
+            log_in_turn!(
                 warn: "stop {} refused: procmgr did not destroy the process",
                 name.as_str()
             );
@@ -369,7 +397,7 @@ fn refuse(tag: DeathTag, refused: &Refused) -> u64
     {
         Refused::NoService =>
         {
-            std::os::seraph::log!(
+            log_in_turn!(
                 warn: "stop of key {:#x} refused: no service in slot {}",
                 tag.correlator(),
                 tag.slot
@@ -377,7 +405,7 @@ fn refuse(tag: DeathTag, refused: &Refused) -> u64
         }
         Refused::Rule(name, refusal) =>
         {
-            std::os::seraph::log!(
+            log_in_turn!(
                 warn: "stop {} refused: {}",
                 name.as_str(),
                 refusal.reason()
@@ -385,11 +413,11 @@ fn refuse(tag: DeathTag, refused: &Refused) -> u64
         }
         Refused::NotRunning(name) =>
         {
-            std::os::seraph::log!(warn: "stop {} refused: not running", name.as_str());
+            log_in_turn!(warn: "stop {} refused: not running", name.as_str());
         }
         Refused::InstanceGone(name, running) =>
         {
-            std::os::seraph::log!(
+            log_in_turn!(
                 warn: "stop {} refused: instance gone, asked={} running={running}",
                 name.as_str(),
                 tag.instance
@@ -397,7 +425,7 @@ fn refuse(tag: DeathTag, refused: &Refused) -> u64
         }
         Refused::NotCallable(name) =>
         {
-            std::os::seraph::log!(
+            log_in_turn!(
                 warn: "stop {} refused: procmgr cannot be called",
                 name.as_str()
             );
@@ -493,7 +521,7 @@ fn list_candidates(cursor: ListCursor, ipc_buf: *mut u64, reply: &mut Reply)
         let Some(pages) = pages
         else
         {
-            std::os::seraph::log!(
+            log_in_turn!(
                 warn: "list candidates: no usage for {}",
                 candidate.name.as_str()
             );
@@ -571,7 +599,7 @@ fn list_sources(cursor: ListCursor, reply: &mut Reply)
         let Some(send) = send
         else
         {
-            std::os::seraph::log!(
+            log_in_turn!(
                 warn: "list stop sources: no SEND for {}",
                 source.name.as_str()
             );

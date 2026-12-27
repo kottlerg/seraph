@@ -342,6 +342,9 @@ pub struct SvcmgrCaps
     /// `SWAP_AUTHORITY`-badged `SEND|GRANT` on memmgr's endpoint, published
     /// seed-only, with `GRANT`, as `memmgr.swap`. Zero if absent.
     pub memmgr_swap: u64,
+    /// `HOLD_AUTHORITY`-badged `SEND|GRANT` on memmgr's endpoint, published
+    /// seed-only, with `GRANT`, as `memmgr.hold`. Zero if absent.
+    pub memmgr_hold: u64,
     /// Reserved master-log endpoint source (`RIGHTS_ALL`). svcmgr mints
     /// real-logd's master-log RECV from it on every (re)launch, and the
     /// one-shot `HANDOVER_PULL` SEND on the first launch and on a restart
@@ -419,6 +422,7 @@ pub fn bootstrap_caps(
                             entropy_source: c.entropy_source,
                             pmu_source: c.pmu_source,
                             memmgr_swap: c.memmgr_swap,
+                            memmgr_hold: c.memmgr_hold,
                             master_log_source: 0,
                             procmgr_death_auth_source: 0,
                             kernel_log_source: 0,

@@ -233,12 +233,12 @@ svcmgr-launched services.
 
 Space-separated discovery-registry names. svcmgr resolves each name to a freshly-derived
 `RIGHTS_EP_SEND` cap on the published endpoint (`RIGHTS_EP_SEND_GRANT` for `devmgr.bind`, whose
-`BIND_DRIVERS` moves a directory cap and so needs `GRANT`, for `memmgr.swap`, whose swap labels move
-caps to memmgr, for `logd.query` and `logd.follow`, whose `LOG_SUBSCRIBE` moves a signal to logd,
-for `svcmgr.grant`, whose requests carry caps, for the session-minter names `vfsd.sessions`,
-`logd.sessions` and their `.test` twins, whose `OPEN_SESSION` moves a session's caps to vfsd or
-logd, and for each [`:grant`](#provides) name) and injects them positionally into the child's
-bootstrap rounds:
+`BIND_DRIVERS` moves a directory cap and so needs `GRANT`, for `memmgr.swap` and `memmgr.hold`,
+whose labels move caps to memmgr, for `logd.query` and `logd.follow`, whose `LOG_SUBSCRIBE` moves a
+signal to logd, for `svcmgr.grant`, whose requests carry caps, for the session-minter names
+`vfsd.sessions`, `logd.sessions` and their `.test` twins, whose `OPEN_SESSION` moves a session's
+caps to vfsd or logd, and for each [`:grant`](#provides) name) and injects them positionally into
+the child's bootstrap rounds:
 
 ```
 seed = rootfs.root pwrmgr.shutdown pwrmgr.deny
@@ -295,6 +295,7 @@ through `QUERY_ENDPOINT`, which refuses a seed-only name and never yields `GRANT
 | `vfsd.deny` | svcmgr (endowed `DENY_BADGE` SEND) | no-rights (`DENY_BADGE`: client kind, identity 1) SEND on vfsd's service endpoint, the negative-test twin (seeded by svctest only) | no |
 | `vfsd.swap` | svcmgr (endowed `SWAP_AUTHORITY` SEND) | client-kind SEND on vfsd's service endpoint carrying the swap right over identity 0, the `GET_SWAP_PARTITION` surface (seeded by swapd's recipe; by svctest's too, to drive only the request gate's refusal of `GET_SWAP_PARTITION`) | no |
 | `memmgr.swap` | svcmgr (endowed `SWAP_AUTHORITY` `SEND\|GRANT`) | `SWAP_AUTHORITY`-badged `SEND\|GRANT` on memmgr's endpoint, the swap labels of memmgr's disk tier; its seeds keep `GRANT` (seeded by swapd's recipe; by svctest's too, as a second swap client that registers nothing) | no |
+| `memmgr.hold` | svcmgr (endowed `HOLD_AUTHORITY` `SEND\|GRANT`) | `HOLD_AUTHORITY`-badged `SEND\|GRANT` on memmgr's endpoint, the registration of the endpoint memmgr redirects the faults it has no memory for to (`HOLD_REGISTER`); its seeds keep `GRANT` (seeded by crashd's recipe only) | no |
 | `sessiond.operator` | svcmgr (`sessiond.svc` provider) | client-kind `SEND\|GRANT` on sessiond's service endpoint carrying `OPERATOR_AUTHORITY`, the operator authority, which is not of the stop kind, and `REMOTE_AUTHORITY`, under which image policy knows its interface as `remote` (seeded by svctest) | no |
 | `sessiond.console` | svcmgr (`sessiond.svc` provider) | client-kind `SEND\|GRANT` on sessiond's service endpoint carrying `OPERATOR_AUTHORITY` and `CONSOLE_AUTHORITY`, the local console's operator authority, whose opens may take the slots sessiond reserves for local-console logins (seeded by terminal) | no |
 | `sessiond.shutdown` | svcmgr (`sessiond.svc` provider) | client-kind SEND on sessiond's service endpoint carrying `SHUTDOWN_AUTHORITY`, gating `END_SESSIONS`, which ends every session before a power-off or reset, and `RESUME_SESSIONS`, which admits opens again when the act did not take effect (seeded by pwrmgr only) | no |

@@ -3,72 +3,64 @@
 
 // services/crashd/oom-hold/src/lib.rs
 
-//! What crashd decides about a fault memmgr declined for want of memory:
-//! whether it holds it, until when, and which held fault ends how.
+//! What crashd decides about a fault memmgr redirected to it for want of
+//! memory: whether it holds it, until when, and which held fault ends how.
 //!
-//! crashd holds such a fault (memmgr's decline codes 6, 7, 8 and 11,
-//! [`holdable`]) in one of [`SLOTS`] slots for at most its stall
-//! (`CRASHD_OOM_STALL_MS`, [`parse_stall`]), resumes it when the memory it
-//! waits for is there ([`Waits`]: for a commit overrun, code 11, memmgr's draw
-//! room opening; for code 7, the level falling below `CRITICAL` or the draw
-//! room opening; for the others, memmgr's pressure level falling below
-//! `CRITICAL`), and reports and declines it when the stall passes first. A
-//! fault it resumed that faults again at the same page is a repeat: held again
-//! only until its first hold's deadline while its memory is short. With its
-//! memory there, a repeat of a fault that waits on the level is declined at
-//! once, so no fault loops on memory that came back and memmgr still cannot
-//! give it; one of a commit overrun is resumed again, remembered until that
-//! deadline, since one opening of the draw room backs one committed draw and
-//! another draw may have taken it first. The holds of one fault total at most
-//! the stall (`services/crashd/docs/operation.md` § Hold).
+//! crashd holds such a fault (memmgr's decline codes 6, 7, 8 and 11) for at
+//! most its stall (`CRASHD_OOM_STALL_MS`, [`parse_stall`]), resumes it when the
+//! memory it waits for is there ([`Waits`]: for a commit overrun, code 11,
+//! memmgr's draw room opening; for code 7, the level falling below `CRITICAL`
+//! or the draw room opening; for the others, the level falling below
+//! `CRITICAL`), and forwards it to its thread's exception handler when the
+//! stall passes first (`services/crashd/docs/operation.md` § Hold).
+//!
+//! A fault is known by its process and page ([`Key`]), the names memmgr and
+//! the kernel give it; nothing here is a value the process chose. A fault of a
+//! page crashd resumed is a repeat until the deadline of the hold that ended:
+//! it is held to that deadline at most, and resumed no sooner than
+//! [`RETRY_MS`] after it arrived, so a fault memmgr goes on declining while its
+//! memory reads as there costs crashd a bounded rate of resumes, and the holds
+//! of one page total at most the stall.
+//!
+//! crashd holds [`SLOTS`] faults. A process has no slot of another's: a fault
+//! that takes the one slot past them ends the newest hold of the process that
+//! holds the most ([`Holds::crowded`]). Only while each slot holds a fault of
+//! a different process is a new one turned away ([`Admit::Full`]).
 //!
 //! memmgr evicts for a commit overrun from its decline until the draw room
 //! next opens, and signals only the opening, which another draw can close
 //! again before crashd reads it. A held commit overrun whose room reads short
 //! while memmgr reads as not evicting for it ([`Rooms::evicting`]) is
 //! therefore re-asked ([`Holds::reasks`]): resumed, so its thread faults into
-//! memmgr again, which backs it or declines it again and evicts. Its repeat
-//! is held to its first hold's deadline, quietly, so a re-ask does not
-//! lengthen its stall. Its slot is kept for the repeat only while another is
-//! free, and not once its thread faults at another page, since crashd cannot
-//! tell a re-asked fault memmgr backed, whose repeat never comes, from one on
-//! its way: no fault is turned away while a slot stands idle.
+//! memmgr again, which backs it or declines it again and evicts.
 //!
 //! A redirected fault reaches its slot's endpoint only when its thread next
 //! runs, so a hold ends when its memory is there only once its fault has
-//! arrived ([`Holds::arrived`]). A
-//! held fault the kernel withdraws from its slot after it arrived (a
-//! destroy, a rebind) ends with nothing to answer and is not remembered; one
-//! that has not arrived when its stall passes is undelivered, and its slot's
-//! endpoint is replaced before the slot is used again. The state takes the time as an argument
-//! and holds no capability, so it is host-tested; crashd keeps each held
-//! fault's message and endpoint beside its slot.
+//! arrived ([`Holds::arrived`]). A held fault the kernel withdraws from its
+//! slot after it arrived (a destroy, a rebind) ends with nothing to answer;
+//! one that has not arrived when its stall passes is undelivered, and its
+//! slot's endpoint is replaced before the slot is used again. The state takes
+//! the time as an argument and holds no capability, so it is host-tested;
+//! crashd keeps each slot's endpoint beside it.
 
 #![cfg_attr(not(test), no_std)]
 
-/// Faults crashd holds at once, and resumed faults it remembers for the
-/// repeat rule. Each slot costs crashd one endpoint, made at start.
+/// Faults crashd holds at once, and pages it remembers a resume of.
 pub const SLOTS: usize = 16;
+
+/// The slots crashd makes, one endpoint each at start: [`SLOTS`], and the one
+/// a fault past them takes while the hold that makes room for it is ended
+/// ([`Holds::crowded`]).
+pub const SLOTS_MADE: usize = SLOTS + 1;
 
 /// The longest stall crashd takes, in milliseconds: ten minutes. A longer
 /// `CRASHD_OOM_STALL_MS` is clamped to it.
 pub const STALL_MAX_MS: u64 = 600_000;
 
-/// memmgr's decline codes for a fault it could not back for want of memory:
-/// 6, the metadata arena cannot grow for the run's slots; 7, no free page can
-/// back the faulting page; 8, the run cannot be recorded in the region's chunk
-/// table; 11, a commit overrun, a committed page with no free frame for it
-/// (`services/memmgr/docs/ipc-interface.md`, the fault arm's table). Code 10,
-/// a budget node's max, is the process's own limit and is never held.
-const HOLDABLE_CODES: [u64; 4] = [6, 7, 8, 11];
-
-/// Whether a pager's decline reason word names a decline for want of memory
-/// ([`HOLDABLE_CODES`]): the code is its low 32 bits.
-#[must_use]
-pub fn holdable(reason: u64) -> bool
-{
-    HOLDABLE_CODES.contains(&(reason & 0xffff_ffff))
-}
+/// How long a repeat waits, in milliseconds, before crashd resumes or re-asks
+/// it: 50 resumes a second at most for each held fault that goes on being
+/// declined.
+pub const RETRY_MS: u64 = 20;
 
 /// The stall `CRASHD_OOM_STALL_MS` sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,8 +111,7 @@ pub fn parse_stall(value: Option<&str>) -> Result<Stall, NotMilliseconds>
 pub enum Waits
 {
     /// memmgr's pressure level below `CRITICAL`: a fault memmgr declined
-    /// with code 6 or 8, which a page outside the system reserve backs, and
-    /// the repeat of a code-7 fault ([`Waits::LevelOrDrawRoom`]).
+    /// with code 6 or 8, which a page outside the system reserve backs.
     Level,
     /// Either of the level below `CRITICAL` and the draw room open: a fault
     /// memmgr declined with code 7. That code is a demand page no free page
@@ -130,10 +121,7 @@ pub enum Waits
     /// free frames admit while the level, read from the uncommitted free
     /// pages, stays `CRITICAL` (`services/memmgr/docs/memory-pool.md`
     /// § Eviction, Restore headroom); an open draw room has room for a
-    /// chunk's restore. The decline word does not tell the two apart, so a
-    /// fault resumed on one of them that repeats waits on the level alone
-    /// ([`Holds::admit`]): a demand page resumed on the draw room is declined
-    /// again at most once per hold.
+    /// chunk's restore. The code does not tell the two apart.
     LevelOrDrawRoom,
     /// memmgr's draw room open, at a demand chunk's bytes or more
     /// (`QUERY_POOL_STATUS` `data[16]`, room for any one committed draw): a commit
@@ -144,12 +132,11 @@ pub enum Waits
     DrawRoom,
 }
 
-/// What the fault of decline reason word `reason` waits for: its code is the
-/// word's low 32 bits.
+/// What a fault memmgr declined with `code` waits for.
 #[must_use]
-pub const fn waits_on(reason: u64) -> Waits
+pub const fn waits_on(code: u64) -> Waits
 {
-    match reason & 0xffff_ffff
+    match code
     {
         11 => Waits::DrawRoom,
         7 => Waits::LevelOrDrawRoom,
@@ -200,18 +187,39 @@ impl Rooms
             (Waits::LevelOrDrawRoom, Room::Short, Room::Short) => Room::Short,
         }
     }
+
+    /// Whether a commit overrun is re-asked: the draw room short, and memmgr
+    /// not evicting for a short draw.
+    const fn idle(self) -> bool
+    {
+        matches!(self.draw, Room::Short) && !self.evicting
+    }
 }
 
-/// The faulting thread and page a fault names: the fault message's badge,
-/// which names the thread, and the faulting address's page.
+/// The page a fault is of: the process, as memmgr's redirect names it, and the
+/// page of the faulting address, as the kernel does. Threads of one process
+/// that fault at one page share it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Key
 {
-    pub badge: u64,
+    /// memmgr's identity of the process, by which the slots are shared.
+    pub process: u64,
+    /// The faulting address's page.
     pub page: u64,
 }
 
-/// What crashd does with a holdable fault ([`Holds::admit`]).
+/// A fault memmgr declined for want of memory and redirected to crashd.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fault
+{
+    pub key: Key,
+    /// The faulting address.
+    pub addr: u64,
+    /// memmgr's decline code.
+    pub code: u64,
+}
+
+/// What crashd does with a fault memmgr redirected to it ([`Holds::admit`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Admit
 {
@@ -222,40 +230,87 @@ pub enum Admit
     },
     /// Resume it at once: its memory came back after memmgr declined it.
     Resume,
-    /// Report and decline it now.
-    Decline(Refusal),
+    /// Forward it now: every slot holds a fault, each of another process.
+    Full,
 }
 
-/// Why a holdable fault is declined at once.
+/// Which fault of its page a held one is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refusal
+pub enum Turn
 {
-    /// Every slot holds a fault.
-    SlotsFull,
-    /// It repeats a fault crashd resumed that waits on the level, and the
-    /// level is not `CRITICAL`.
+    /// The first, held for a whole stall.
+    First,
+    /// A repeat of one crashd resumed, its memory short when it arrived.
     Repeat,
-    /// The stall is 0: no fault is held.
-    NoStall,
+    /// A repeat whose memory was there when it arrived, held for
+    /// [`RETRY_MS`] and resumed again.
+    Retry,
+}
+
+/// The slots an answer of [`Holds`] names, in order, taken at once, so crashd
+/// ends their holds as it walks them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Slots
+{
+    named: [bool; SLOTS_MADE],
+    next: usize,
+}
+
+impl Iterator for Slots
+{
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize>
+    {
+        while let Some(&named) = self.named.get(self.next)
+        {
+            let slot = self.next;
+            self.next = slot.saturating_add(1);
+            if named
+            {
+                return Some(slot);
+            }
+        }
+        None
+    }
 }
 
 /// A fault held in a slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Held
 {
-    pub key: Key,
-    /// What it waits for.
+    pub fault: Fault,
+    pub turn: Turn,
+    /// What it waits for: as its code says ([`waits_on`]), but a repeat of a
+    /// code-7 fault waits on the level alone.
     pub waits: Waits,
+    /// Whether it is the first of its page held for want of memory, not only
+    /// for [`RETRY_MS`], so the one crashd logs as held.
+    pub logged: bool,
     /// When the hold began.
     pub since: u64,
+    /// The earliest crashd resumes or re-asks it.
+    pub resume_at: u64,
     /// When the stall passes: the hold's own, or for a repeat its first
     /// hold's.
     pub deadline: u64,
     /// Whether the fault has been seen queued on the slot's endpoint.
     pub arrived: bool,
-    /// Whether it is the repeat of a re-asked fault ([`Holds::reasks`]), held
-    /// again quietly.
-    pub reasked: bool,
+}
+
+impl Held
+{
+    /// Whether its memory is there at `rooms`.
+    fn is_open(&self, rooms: Rooms) -> bool
+    {
+        rooms.of(self.waits) == Room::Open
+    }
+
+    /// Whether it is a commit overrun to re-ask at `rooms`.
+    fn is_reask(&self, rooms: Rooms) -> bool
+    {
+        self.arrived && self.waits == Waits::DrawRoom && rooms.idle()
+    }
 }
 
 /// Why crashd ends a hold ([`Holds::end`]).
@@ -269,9 +324,12 @@ pub enum Why
     /// Its room reads short and memmgr not evicting for it
     /// ([`Holds::reasks`]).
     Reask,
+    /// Its slot is needed for a fault past the last one ([`Holds::crowded`],
+    /// [`Holds::nearly_full`]).
+    Crowded,
 }
 
-/// What crashd's receive on a held fault's slot endpoint found.
+/// What crashd found on a held fault's slot endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Found
 {
@@ -286,193 +344,180 @@ pub enum Found
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ended
 {
-    /// Resume the fault, which crashd remembers for the repeat rule.
+    /// Resume the fault, whose page crashd remembers for its repeat.
     Resume(Held),
-    /// Resume the fault as a re-ask, which crashd remembers for the repeat
-    /// rule and keeps its slot for, as [`Holds::admit`] lends it.
-    Reasked(Held),
-    /// Report and decline the fault: its stall passed.
-    Decline(Held),
+    /// Forward the fault: its stall passed, or its slot was needed.
+    Forward(Held),
     /// The fault arrived and was no longer queued on the slot's endpoint;
     /// nothing to answer.
     Withdrawn(Held),
-    /// The stall passed before the fault arrived: it may still reach the
-    /// slot's endpoint, which crashd replaces before the slot holds another
-    /// fault.
+    /// The hold ended before the fault arrived: it may still reach the slot's
+    /// endpoint, which crashd replaces before the slot holds another fault.
     Undelivered(Held),
 }
 
-/// A fault crashd resumed, remembered until its hold's deadline.
+/// A page crashd resumed a fault of, remembered until its hold's deadline.
 #[derive(Clone, Copy, Debug)]
 struct Resumed
 {
     key: Key,
     deadline: u64,
-    /// Whether it was resumed as a re-ask, so its repeat is held quietly.
-    reasked: bool,
+    /// Whether a fault of the page was held for want of memory since.
+    held: bool,
 }
 
-/// The held faults and the resumed ones the repeat rule reads. Times are in
-/// the caller's milliseconds.
+/// The held faults and the pages of the resumed ones. Times are in the
+/// caller's milliseconds.
 #[derive(Debug)]
 pub struct Holds
 {
     stall_ms: u64,
-    held: [Option<Held>; SLOTS],
+    held: [Option<Held>; SLOTS_MADE],
     /// Slots crashd took out of use, their endpoints gone ([`Holds::retire`]).
-    retired: [bool; SLOTS],
+    retired: [bool; SLOTS_MADE],
     resumed: [Option<Resumed>; SLOTS],
-    /// The slots kept for the repeat of a re-asked fault, each until its
-    /// first hold's deadline, its thread's fault at another page, or a new
-    /// fault that finds no other slot free.
-    kept: [Option<Resumed>; SLOTS],
 }
 
 impl Holds
 {
-    /// No fault held; each holdable fault is held for at most `stall_ms`.
+    /// No fault held; each fault is held for at most `stall_ms`.
     #[must_use]
     pub const fn new(stall_ms: u64) -> Self
     {
         Self {
             stall_ms,
-            held: [None; SLOTS],
-            retired: [false; SLOTS],
+            held: [None; SLOTS_MADE],
+            retired: [false; SLOTS_MADE],
             resumed: [None; SLOTS],
-            kept: [None; SLOTS],
         }
     }
 
-    /// Decide a holdable fault of `key`, which waits for `waits`, that arrives
-    /// at `now` with memmgr's memory at `rooms`. A first fault is held until
-    /// the stall passes while its memory is short and resumed at once when it
-    /// is there; a repeat of a resumed one is held until its first hold's
-    /// deadline while its memory is short, and, when it is there, declined
-    /// for a fault that waits on the level and resumed again, remembered until
-    /// that deadline, for a commit overrun, which another draw may have
-    /// beaten to the draw room. A repeat of a fault that waits on
-    /// [`Waits::LevelOrDrawRoom`] waits on the level alone, so a demand page
-    /// the draw room does not back is resumed into memmgr's decline at most
-    /// once. A
-    /// hold takes the slot [`Admit::Hold`] names, which [`Self::end`] frees;
-    /// an [`Admit::Resume`] is remembered for the repeat rule.
-    pub fn admit(&mut self, now: u64, key: Key, waits: Waits, rooms: Rooms) -> Admit
+    /// Decide `fault`, which arrives at `now` with memmgr's memory at
+    /// `rooms`. A first fault of its page is held until the stall passes while
+    /// its memory is short, and resumed at once when it is there. A repeat of
+    /// a resumed one is held either way, to its first hold's deadline, and
+    /// resumed no sooner than [`RETRY_MS`] from now. A repeat of a code-7
+    /// fault waits on the level alone: the draw room that was open when crashd
+    /// resumed it did not back it, so it is a demand page the level governs. A
+    /// hold takes the slot [`Admit::Hold`] names, which [`Self::end`] frees; an
+    /// [`Admit::Resume`] is remembered as the end of a hold is.
+    pub fn admit(&mut self, now: u64, fault: Fault, rooms: Rooms) -> Admit
     {
-        if self.stall_ms == 0
-        {
-            return Admit::Decline(Refusal::NoStall);
-        }
         self.forget_expired(now);
-        self.forget_moved_on(key);
-        let repeat = self.take_resumed(key);
-        let reasked = repeat.is_some_and(|r| r.reasked);
-        let repeat = repeat.map(|r| r.deadline);
-        let waits = match (repeat, waits)
+        let before = self.resumed_of(fault.key);
+        let waits = match (before, waits_on(fault.code))
         {
             (Some(_), Waits::LevelOrDrawRoom) => Waits::Level,
-            _ => waits,
+            (_, waits) => waits,
         };
-        match (repeat, rooms.of(waits))
+        let (turn, deadline, logged) = match (before, rooms.of(waits))
         {
-            (Some(deadline), Room::Open) if waits == Waits::DrawRoom =>
-            {
-                self.remember(Resumed {
-                    key,
-                    deadline,
-                    reasked: false,
-                });
-                Admit::Resume
-            }
-            (Some(_), Room::Open) => Admit::Decline(Refusal::Repeat),
-            (Some(deadline), Room::Short) => self.hold(
-                waits,
-                now,
-                Resumed {
-                    key,
-                    deadline,
-                    reasked,
-                },
-            ),
+            (Some(first), Room::Short) => (Turn::Repeat, first.deadline, !first.held),
+            (Some(first), Room::Open) => (Turn::Retry, first.deadline, false),
+            (None, Room::Short) => (Turn::First, now.saturating_add(self.stall_ms), true),
             (None, Room::Open) =>
             {
                 self.remember(Resumed {
-                    key,
+                    key: fault.key,
                     deadline: now.saturating_add(self.stall_ms),
-                    reasked: false,
+                    held: false,
                 });
-                Admit::Resume
+                return Admit::Resume;
             }
-            (None, Room::Short) => self.hold(
-                waits,
-                now,
-                Resumed {
-                    key,
-                    deadline: now.saturating_add(self.stall_ms),
-                    reasked: false,
-                },
-            ),
+        };
+        let resume_at = match turn
+        {
+            Turn::First => now,
+            Turn::Repeat | Turn::Retry => now.saturating_add(RETRY_MS),
+        };
+        self.hold(Held {
+            fault,
+            turn,
+            waits,
+            logged,
+            since: now,
+            resume_at,
+            deadline,
+            arrived: false,
+        })
+    }
+
+    /// Hold `held` in a free slot. The last free one is taken only where
+    /// [`Self::crowded`] then has a hold to end, so the next fault finds one.
+    fn hold(&mut self, held: Held) -> Admit
+    {
+        let shares = self.holds_of(held.fault.key.process) > 0
+            || self
+                .held
+                .iter()
+                .flatten()
+                .any(|h| self.holds_of(h.fault.key.process) > 1);
+        let slot = (0..SLOTS_MADE).find(|&slot| self.is_free(slot));
+        let cell = slot
+            .filter(|_| !self.nearly_full() || shares)
+            .and_then(|slot| self.held.get_mut(slot).map(|cell| (slot, cell)));
+        let Some((slot, cell)) = cell
+        else
+        {
+            return Admit::Full;
+        };
+        *cell = Some(held);
+        Admit::Hold {
+            slot,
+            deadline: held.deadline,
         }
     }
 
-    /// Hold the fault `of` names, which waits for `waits`, until its deadline,
-    /// as the repeat of a re-asked fault when it says so: in the slot kept for
-    /// it at `now`, when it repeats a re-asked fault, else in a
-    /// free slot kept for no other fault's repeat, else in the free kept slot
-    /// whose keeping ends first. crashd cannot tell a re-asked fault memmgr
-    /// backed, whose repeat never comes, from one still on its way, so a kept
-    /// slot is only preferred: a fault is never turned away while a slot is
-    /// free.
-    fn hold(&mut self, waits: Waits, now: u64, of: Resumed) -> Admit
+    /// Whether `slot` holds no fault and is in use.
+    fn is_free(&self, slot: usize) -> bool
     {
-        let Resumed {
-            key,
-            deadline,
-            reasked,
-        } = of;
-        let kept_for = |slot: usize| {
-            self.kept
-                .get(slot)
-                .copied()
-                .flatten()
-                .filter(|k| k.deadline > now)
-                .map(|k| k.key)
-        };
-        let free = |slot: usize| {
-            self.held.get(slot).is_some_and(Option::is_none)
-                && !self.retired.get(slot).copied().unwrap_or(true)
-        };
-        let own = (0..SLOTS).find(|&slot| free(slot) && kept_for(slot) == Some(key));
-        let unkept = || (0..SLOTS).find(|&slot| free(slot) && kept_for(slot).is_none());
-        let lent = || {
-            (0..SLOTS).filter(|&slot| free(slot)).min_by_key(|&slot| {
-                self.kept
-                    .get(slot)
-                    .copied()
-                    .flatten()
-                    .map_or(0, |k| k.deadline)
-            })
-        };
-        let Some(slot) = own.or_else(unkept).or_else(lent)
-        else
+        self.held.get(slot).is_some_and(Option::is_none)
+            && !self.retired.get(slot).copied().unwrap_or(true)
+    }
+
+    /// The slots free for a fault.
+    fn free_slots(&self) -> usize
+    {
+        (0..SLOTS_MADE).filter(|&slot| self.is_free(slot)).count()
+    }
+
+    /// The slots `process` holds.
+    fn holds_of(&self, process: u64) -> usize
+    {
+        self.held
+            .iter()
+            .flatten()
+            .filter(|h| h.fault.key.process == process)
+            .count()
+    }
+
+    /// Whether the next fault takes the last free slot or finds none, so that
+    /// crashd first frees each slot whose fault was withdrawn.
+    #[must_use]
+    pub fn nearly_full(&self) -> bool
+    {
+        self.free_slots() < 2
+    }
+
+    /// The hold to end ([`Why::Crowded`]) once a fault took the last free
+    /// slot, so the next finds one: the newest of the process that holds the
+    /// most, two or more, one that has arrived before one that has not, since
+    /// only an arrived fault can be forwarded. `None` while a slot is free or
+    /// no process holds two. So no process keeps a slot from another by
+    /// holding several.
+    #[must_use]
+    pub fn crowded(&self) -> Option<usize>
+    {
+        if self.free_slots() > 0
         {
-            return Admit::Decline(Refusal::SlotsFull);
-        };
-        if let Some(kept) = self.kept.get_mut(slot)
-        {
-            *kept = None;
+            return None;
         }
-        if let Some(cell) = self.held.get_mut(slot)
-        {
-            *cell = Some(Held {
-                key,
-                waits,
-                since: now,
-                deadline,
-                arrived: false,
-                reasked,
-            });
-        }
-        Admit::Hold { slot, deadline }
+        self.slots_where(|_| true)
+            .filter_map(|slot| self.held(slot).map(|h| (slot, h)))
+            .map(|(slot, h)| (slot, h, self.holds_of(h.fault.key.process)))
+            .filter(|&(_, _, holds)| holds > 1)
+            .max_by_key(|&(_, h, holds)| (holds, h.arrived, h.since))
+            .map(|(slot, ..)| slot)
     }
 
     /// Record that the fault held in `slot` was seen queued on the slot's
@@ -502,20 +547,18 @@ impl Holds
         }
     }
 
-    /// End the hold in `slot` because `why`, with what crashd's receive
-    /// `found` on the slot's endpoint, and free the slot; `None` when it held
-    /// no fault, or when its memory came back before the fault arrived, which
-    /// keeps the hold until the fault arrives or its deadline passes.
+    /// End the hold in `slot` because `why`, with what crashd `found` on the
+    /// slot's endpoint, and free the slot; `None` when it held no fault, or
+    /// when it was to be resumed before its fault arrived, which keeps the hold
+    /// until the fault arrives or its deadline passes.
     ///
-    /// A fault found is resumed when its memory came back, and remembered for
-    /// the repeat rule until its deadline, or declined when its deadline
-    /// passed. One re-asked is resumed and remembered as well, and its slot
-    /// kept for its repeat as [`Holds::admit`] says. Nothing found after the
-    /// fault arrived means it was withdrawn: its thread was destroyed with its
-    /// process, or its exception class rebound (a debugger's attach), and the
-    /// kernel ended or redelivered it, so crashd neither replies to it nor
-    /// remembers it. Nothing found at the deadline before the fault arrived
-    /// leaves it undelivered.
+    /// A fault found is resumed when its memory came back or it is re-asked,
+    /// its page remembered until its deadline, or forwarded when its deadline
+    /// passed or its slot was needed. Nothing found after the fault arrived
+    /// means it was withdrawn: its thread was destroyed with its process, or
+    /// its page-fault class rebound, and the kernel ended or redelivered it, so
+    /// crashd neither replies to it nor remembers it. Nothing found before it
+    /// arrived leaves it undelivered.
     pub fn end(&mut self, slot: usize, why: Why, found: Found) -> Option<Ended>
     {
         let cell = self.held.get_mut(slot)?;
@@ -529,30 +572,16 @@ impl Holds
         {
             (Found::Nothing, _) if held.arrived => Ended::Withdrawn(held),
             (Found::Nothing, _) => Ended::Undelivered(held),
-            (Found::Fault, Why::RoomOpened) =>
+            (Found::Fault, Why::RoomOpened | Why::Reask) =>
             {
                 self.remember(Resumed {
-                    key: held.key,
+                    key: held.fault.key,
                     deadline: held.deadline,
-                    reasked: false,
+                    held: held.turn != Turn::Retry,
                 });
                 Ended::Resume(held)
             }
-            (Found::Fault, Why::Reask) =>
-            {
-                let resumed = Resumed {
-                    key: held.key,
-                    deadline: held.deadline,
-                    reasked: true,
-                };
-                self.remember(resumed);
-                if let Some(kept) = self.kept.get_mut(slot)
-                {
-                    *kept = Some(resumed);
-                }
-                Ended::Reasked(held)
-            }
-            (Found::Fault, Why::Due) => Ended::Decline(held),
+            (Found::Fault, Why::Due | Why::Crowded) => Ended::Forward(held),
         })
     }
 
@@ -563,121 +592,128 @@ impl Holds
         self.held.get(slot).copied().flatten()
     }
 
+    /// Whether any fault is held.
+    #[must_use]
+    pub fn any(&self) -> bool
+    {
+        self.held.iter().any(Option::is_some)
+    }
+
+    /// The slots that hold a fault `wanted` accepts.
+    fn slots_where(&self, wanted: impl Fn(&Held) -> bool) -> Slots
+    {
+        Slots {
+            named: core::array::from_fn(|slot| self.held(slot).is_some_and(|h| wanted(&h))),
+            next: 0,
+        }
+    }
+
+    /// The slots whose fault has arrived.
+    #[must_use]
+    pub fn arrived_slots(&self) -> Slots
+    {
+        self.slots_where(|h| h.arrived)
+    }
+
+    /// The slots that hold a fault to resume at `now`, its memory there at
+    /// `rooms`.
+    #[must_use]
+    pub fn opened(&self, now: u64, rooms: Rooms) -> Slots
+    {
+        self.slots_where(|h| h.resume_at <= now && h.is_open(rooms))
+    }
+
     /// The slots that hold a commit overrun that has arrived, to re-ask at
-    /// `rooms`: each, when the draw room reads short and memmgr not evicting
-    /// for a short draw. memmgr's latch clears only on a turn that ends with
-    /// the draw room open, so a draw that closes the room after that leaves
-    /// memmgr evicting for nothing while these wait for the room; each
+    /// `now`: each, when `rooms` gives the draw room short and memmgr not
+    /// evicting for a short draw. memmgr's latch clears only on a turn that
+    /// ends with the draw room open, so a draw that closes the room after that
+    /// leaves memmgr evicting for nothing while these wait for the room; each
     /// re-ask is backed, or declined again, which sets the latch and comes
     /// back to crashd as a repeat. Every such fault is re-asked at once: one
     /// that memmgr backs sets nothing, so a fault left held would wait with
     /// nothing to read the room again for it. A fault of code 7 is not
     /// re-asked: its decline does not set the latch.
-    pub fn reasks(&self, rooms: Rooms) -> impl Iterator<Item = usize> + '_
-    {
-        let ask = rooms.draw == Room::Short && !rooms.evicting;
-        self.held
-            .iter()
-            .enumerate()
-            .filter_map(move |(slot, held)| {
-                held.filter(|h| ask && h.arrived && h.waits == Waits::DrawRoom)
-                    .map(|_| slot)
-            })
-    }
-
-    /// The slots that hold a fault.
-    pub fn held_slots(&self) -> impl Iterator<Item = usize> + '_
-    {
-        self.held
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, held)| held.map(|_| slot))
-    }
-
-    /// The slots that hold a fault whose memory is there at `rooms`.
-    pub fn opened(&self, rooms: Rooms) -> impl Iterator<Item = usize> + '_
-    {
-        self.held
-            .iter()
-            .enumerate()
-            .filter_map(move |(slot, held)| {
-                held.filter(|h| rooms.of(h.waits) == Room::Open)
-                    .map(|_| slot)
-            })
-    }
-
-    /// A slot whose hold's deadline has passed at `now`, the earliest first;
-    /// `None` when no hold is due.
     #[must_use]
-    pub fn due(&self, now: u64) -> Option<usize>
+    pub fn reasks(&self, now: u64, rooms: Rooms) -> Slots
+    {
+        self.slots_where(|h| h.resume_at <= now && h.is_reask(rooms))
+    }
+
+    /// The slots whose hold's deadline has passed at `now`.
+    #[must_use]
+    pub fn due(&self, now: u64) -> Slots
+    {
+        self.slots_where(|h| h.deadline <= now)
+    }
+
+    /// When a hold next ends with no signal from memmgr at `rooms`: the
+    /// earliest deadline, or the earliest a repeat that arrived and only waits
+    /// out [`RETRY_MS`] is resumed. `None` while no fault is held.
+    #[must_use]
+    pub fn next_end(&self, rooms: Rooms) -> Option<u64>
     {
         self.held
             .iter()
-            .enumerate()
-            .filter_map(|(slot, held)| held.map(|h| (slot, h.deadline)))
-            .filter(|&(_, deadline)| deadline <= now)
-            .min_by_key(|&(_, deadline)| deadline)
-            .map(|(slot, _)| slot)
+            .flatten()
+            .map(|h| {
+                if h.arrived && (h.is_open(rooms) || h.is_reask(rooms))
+                {
+                    h.resume_at.min(h.deadline)
+                }
+                else
+                {
+                    h.deadline
+                }
+            })
+            .min()
     }
 
-    /// The earliest deadline of a held fault; `None` while none is held.
-    #[must_use]
-    pub fn next_deadline(&self) -> Option<u64>
-    {
-        self.held.iter().flatten().map(|h| h.deadline).min()
-    }
-
-    /// Remember `resumed`, a resumed fault, until its deadline, in place of an
-    /// earlier entry of the same key, else in a free entry, else in place of
-    /// the entry that expires first.
-    fn remember(&mut self, resumed: Resumed)
-    {
-        let key = resumed.key;
-        let same = self
-            .resumed
-            .iter()
-            .position(|r| r.is_some_and(|r| r.key == key));
-        let free = self.resumed.iter().position(Option::is_none);
-        let soonest = self
-            .resumed
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, r)| r.map_or(0, |r| r.deadline))
-            .map(|(at, _)| at);
-        if let Some(cell) = same
-            .or(free)
-            .or(soonest)
-            .and_then(|at| self.resumed.get_mut(at))
-        {
-            *cell = Some(resumed);
-        }
-    }
-
-    /// The remembered resume of `key`, which this forgets.
-    fn take_resumed(&mut self, key: Key) -> Option<Resumed>
+    /// What is remembered of `key`'s page, when crashd resumed a fault of it.
+    fn resumed_of(&self, key: Key) -> Option<Resumed>
     {
         self.resumed
-            .iter_mut()
-            .find(|r| r.is_some_and(|r| r.key == key))?
-            .take()
+            .iter()
+            .flatten()
+            .find(|r| r.key == key)
+            .copied()
     }
 
-    /// Stop keeping a slot for a re-asked fault of `key`'s thread at another
-    /// page: the thread faulted on past it, so memmgr backed it, and its
-    /// repeat never comes.
-    fn forget_moved_on(&mut self, key: Key)
+    /// Remember the resume `new` until its deadline. A page
+    /// already remembered keeps the earlier deadline, so two threads that
+    /// fault at one page do not lengthen each other's holds. With no entry
+    /// free, the process that has the most loses the one that expires first,
+    /// so no process forgets another's.
+    fn remember(&mut self, new: Resumed)
     {
-        for cell in &mut self.kept
+        if let Some(same) = self.resumed.iter_mut().flatten().find(|r| r.key == new.key)
         {
-            if cell.is_some_and(|k| k.key.badge == key.badge && k.key.page != key.page)
-            {
-                *cell = None;
-            }
+            same.deadline = same.deadline.min(new.deadline);
+            same.held |= new.held;
+            return;
+        }
+        let entries_of = |process: u64| {
+            self.resumed
+                .iter()
+                .flatten()
+                .filter(|r| r.key.process == process)
+                .count()
+        };
+        let at = self.resumed.iter().position(Option::is_none).or_else(|| {
+            self.resumed
+                .iter()
+                .enumerate()
+                .filter_map(|(at, r)| r.map(|r| (at, r)))
+                .max_by_key(|(_, r)| (entries_of(r.key.process), core::cmp::Reverse(r.deadline)))
+                .map(|(at, _)| at)
+        });
+        if let Some(cell) = at.and_then(|at| self.resumed.get_mut(at))
+        {
+            *cell = Some(new);
         }
     }
 
-    /// Forget each remembered resume whose deadline has passed at `now`: a
-    /// fault after it is a new one.
+    /// Forget each page whose deadline has passed at `now`: a fault of it
+    /// after that is a first one.
     fn forget_expired(&mut self, now: u64)
     {
         for cell in &mut self.resumed
@@ -697,6 +733,8 @@ mod tests
 
     const STALL: u64 = 5000;
 
+    const PAGE: u64 = 0x4000_0000;
+
     /// Memory short for every fault.
     const SHORT: Rooms = Rooms {
         level: Room::Short,
@@ -711,32 +749,59 @@ mod tests
         evicting: true,
     };
 
-    fn key(badge: u64) -> Key
+    /// The level alone below `CRITICAL`.
+    const LEVEL_ONLY: Rooms = Rooms {
+        draw: Room::Short,
+        ..OPEN
+    };
+
+    /// The draw room alone open.
+    const DRAW_ONLY: Rooms = Rooms {
+        level: Room::Short,
+        ..OPEN
+    };
+
+    /// A commit overrun's room short, memmgr evicting for nothing.
+    const IDLE: Rooms = Rooms {
+        evicting: false,
+        ..SHORT
+    };
+
+    /// A fault of `process` at `page` declined with `code`.
+    fn fault(process: u64, page: u64, code: u64) -> Fault
     {
-        Key {
-            badge,
-            page: 0x4000_0000,
+        Fault {
+            key: Key { process, page },
+            addr: page + 8,
+            code,
         }
     }
 
-    #[test]
-    fn only_declines_for_want_of_memory_are_holdable()
+    /// A fault of `process` at [`PAGE`] that waits on the level.
+    fn level(process: u64) -> Fault
     {
-        // A commit overrun (11) is held as a page with no frame (7) is.
-        for code in [6, 7, 8, 11]
+        fault(process, PAGE, 8)
+    }
+
+    /// The slot `admit` holds its fault in.
+    fn slot_of(admit: Admit) -> usize
+    {
+        match admit
         {
-            assert!(holdable(code));
+            Admit::Hold { slot, .. } => slot,
+            other @ (Admit::Resume | Admit::Full) => panic!("not held: {other:?}"),
         }
-        assert!(holdable((1 << 32) + 11));
-        // A budget max (10), a refused access (4), no region (3), a failed
-        // map (9) with its error magnitude in the high half, a chunk on disk
-        // (12).
-        for reason in [10, 4, 3, 9 | (5 << 32), 12, 0]
+    }
+
+    /// End the arrived hold in `slot` as crashd's loop does when its memory
+    /// is there, and assert that its fault is resumed.
+    fn resume(holds: &mut Holds, slot: usize) -> Held
+    {
+        match holds.end(slot, Why::RoomOpened, Found::Fault)
         {
-            assert!(!holdable(reason));
+            Some(Ended::Resume(held)) => held,
+            other => panic!("not resumed: {other:?}"),
         }
-        // The code is the low half alone.
-        assert!(holdable(7 | (1 << 32)));
     }
 
     #[test]
@@ -773,268 +838,379 @@ mod tests
     }
 
     #[test]
-    fn a_zero_stall_holds_nothing()
+    fn each_code_waits_on_its_own_memory()
     {
-        let mut holds = Holds::new(0);
+        assert_eq!(waits_on(11), Waits::DrawRoom);
+        assert_eq!(waits_on(7), Waits::LevelOrDrawRoom);
+        assert_eq!(waits_on(6), Waits::Level);
+        assert_eq!(waits_on(8), Waits::Level);
+        let mut holds = Holds::new(STALL);
+        let commit = slot_of(holds.admit(0, fault(1, PAGE, 11), SHORT));
+        let demand = slot_of(holds.admit(0, fault(2, PAGE, 7), SHORT));
+        let record = slot_of(holds.admit(0, fault(3, PAGE, 8), SHORT));
+        for slot in [commit, demand, record]
+        {
+            holds.arrived(slot);
+        }
+        // The draw room opening while the level stays CRITICAL backs the
+        // commit overrun and the evicted chunk's restore a code-7 fault may
+        // be; the level falling with the draw room closed backs the others.
         assert_eq!(
-            holds.admit(0, key(1), Waits::Level, SHORT),
-            Admit::Decline(Refusal::NoStall)
+            holds.opened(0, DRAW_ONLY).collect::<Vec<_>>(),
+            [commit, demand]
         );
-        assert_eq!(holds.next_deadline(), None);
+        assert_eq!(
+            holds.opened(0, LEVEL_ONLY).collect::<Vec<_>>(),
+            [demand, record]
+        );
+        assert_eq!(holds.opened(0, SHORT).count(), 0);
     }
 
     #[test]
-    fn a_fault_at_critical_is_held_until_the_stall_passes()
+    fn a_fault_with_its_memory_short_is_held_until_the_stall_passes()
     {
         let mut holds = Holds::new(STALL);
+        assert!(!holds.any());
         assert_eq!(
-            holds.admit(100, key(1), Waits::Level, SHORT),
+            holds.admit(100, level(1), SHORT),
             Admit::Hold {
                 slot: 0,
                 deadline: 100 + STALL
             }
         );
-        assert_eq!(holds.next_deadline(), Some(100 + STALL));
-        assert_eq!(holds.due(100 + STALL - 1), None);
-        assert_eq!(holds.due(100 + STALL), Some(0));
-        let Some(Ended::Decline(held)) = holds.end(0, Why::Due, Found::Fault)
+        assert!(holds.any());
+        assert_eq!(holds.next_end(SHORT), Some(100 + STALL));
+        assert_eq!(holds.due(100 + STALL - 1).count(), 0);
+        assert_eq!(holds.due(100 + STALL).collect::<Vec<_>>(), [0]);
+        let Some(Ended::Forward(held)) = holds.end(0, Why::Due, Found::Fault)
         else
         {
-            panic!("not declined");
+            panic!("not forwarded");
         };
-        assert_eq!((held.key, held.since), (key(1), 100));
+        assert_eq!((held.fault, held.since), (level(1), 100));
+        assert_eq!(held.turn, Turn::First);
         assert_eq!(holds.end(0, Why::Due, Found::Fault), None);
-        assert_eq!(holds.next_deadline(), None);
-        // A fault declined at its deadline is not remembered: its thread died.
-        assert_eq!(
-            holds.admit(200 + STALL, key(1), Waits::Level, OPEN),
-            Admit::Resume
-        );
+        assert_eq!(holds.next_end(SHORT), None);
+        // A fault forwarded at its deadline is not remembered.
+        assert_eq!(holds.admit(200 + STALL, level(1), OPEN), Admit::Resume);
     }
 
     #[test]
-    fn the_earliest_deadline_is_due_first()
+    fn each_hold_is_due_at_its_own_deadline_and_the_earliest_is_waited_for()
     {
         let mut holds = Holds::new(STALL);
-        let _ = holds.admit(10, key(1), Waits::Level, SHORT);
-        let _ = holds.admit(5, key(2), Waits::Level, SHORT);
-        let _ = holds.admit(20, key(3), Waits::Level, SHORT);
-        assert_eq!(holds.next_deadline(), Some(5 + STALL));
-        assert_eq!(holds.due(30 + STALL), Some(1));
-        let _ = holds.end(1, Why::Due, Found::Fault);
-        assert_eq!(holds.due(30 + STALL), Some(0));
-        assert_eq!(holds.held_slots().collect::<Vec<_>>(), [0, 2]);
-    }
-
-    #[test]
-    fn a_fault_past_the_last_slot_is_declined_and_a_freed_slot_is_reused()
-    {
-        let mut holds = Holds::new(STALL);
-        for badge in 0..SLOTS as u64
+        for (now, process) in [(10, 1), (5, 2), (20, 3)]
+        {
+            slot_of(holds.admit(now, level(process), SHORT));
+        }
+        assert_eq!(holds.next_end(SHORT), Some(5 + STALL));
+        assert_eq!(holds.due(5 + STALL).collect::<Vec<_>>(), [1]);
+        for slot in holds.due(10 + STALL)
         {
             assert!(matches!(
-                holds.admit(0, key(badge), Waits::Level, SHORT),
-                Admit::Hold { .. }
+                holds.end(slot, Why::Due, Found::Fault),
+                Some(Ended::Forward(_))
             ));
         }
+        assert_eq!(holds.next_end(SHORT), Some(20 + STALL));
+        assert_eq!(holds.due(20 + STALL).collect::<Vec<_>>(), [2]);
+    }
+
+    // The defect caught: a repeat with its memory there was killed at once, so
+    // a second thread's first fault at a page crashd had resumed died; and one
+    // of a commit overrun was resumed again at once, with nothing to bound the
+    // rate of a loop memmgr goes on declining.
+    #[test]
+    fn a_repeat_waits_out_the_retry_pause_and_never_outlasts_its_first_deadline()
+    {
+        for code in [6, 7, 8, 11]
+        {
+            let mut holds = Holds::new(STALL);
+            let fault = fault(1, PAGE, code);
+            assert_eq!(holds.admit(0, fault, OPEN), Admit::Resume);
+            let mut now = 1;
+            let mut resumes = 0;
+            while now < STALL
+            {
+                let Admit::Hold { slot, deadline } = holds.admit(now, fault, OPEN)
+                else
+                {
+                    panic!("a repeat was not held");
+                };
+                assert_eq!(deadline, STALL);
+                assert_eq!(holds.held(slot).map(|h| h.turn), Some(Turn::Retry));
+                // Not arrived, only its deadline ends it.
+                assert_eq!(holds.next_end(OPEN), Some(STALL));
+                holds.arrived(slot);
+                let next = holds.next_end(OPEN).unwrap_or(u64::MAX);
+                assert_eq!(next, (now + RETRY_MS).min(STALL));
+                assert_eq!(holds.opened(next - 1, OPEN).count(), 0);
+                now = next;
+                if holds.due(now).any(|due| due == slot)
+                {
+                    assert!(matches!(
+                        holds.end(slot, Why::Due, Found::Fault),
+                        Some(Ended::Forward(_))
+                    ));
+                    break;
+                }
+                assert_eq!(holds.opened(now, OPEN).collect::<Vec<_>>(), [slot]);
+                resume(&mut holds, slot);
+                resumes += 1;
+            }
+            assert!(resumes <= STALL / RETRY_MS, "code {code}: {resumes}");
+            assert!(!holds.any());
+        }
+    }
+
+    #[test]
+    fn a_repeat_with_its_memory_short_is_held_to_its_first_deadline()
+    {
+        let mut holds = Holds::new(STALL);
+        let slot = slot_of(holds.admit(0, level(1), SHORT));
+        resume(&mut holds, slot);
         assert_eq!(
-            holds.admit(0, key(99), Waits::Level, SHORT),
-            Admit::Decline(Refusal::SlotsFull)
-        );
-        let _ = holds.end(3, Why::Due, Found::Fault);
-        assert_eq!(
-            holds.admit(1, key(99), Waits::Level, SHORT),
+            holds.admit(1000, level(1), SHORT),
             Admit::Hold {
-                slot: 3,
-                deadline: 1 + STALL
+                slot,
+                deadline: STALL
             }
         );
-    }
-
-    #[test]
-    fn a_first_fault_below_critical_is_resumed_and_its_repeat_declined()
-    {
-        // The level fell between memmgr's decline and crashd's receive.
-        let mut holds = Holds::new(STALL);
-        assert_eq!(holds.admit(0, key(1), Waits::Level, OPEN), Admit::Resume);
+        assert_eq!(holds.held(slot).map(|h| h.turn), Some(Turn::Repeat));
+        // Its memory comes back within the pause: resumed after it.
+        holds.arrived(slot);
+        assert_eq!(holds.opened(1010, OPEN).count(), 0);
+        assert_eq!(holds.next_end(OPEN), Some(1000 + RETRY_MS));
+        assert_eq!(holds.opened(1000 + RETRY_MS, OPEN).count(), 1);
+        resume(&mut holds, slot);
+        // A fault after the first hold's deadline is a new one.
         assert_eq!(
-            holds.admit(1, key(1), Waits::Level, OPEN),
-            Admit::Decline(Refusal::Repeat)
-        );
-        // Another thread, or another page of the same one, is a first fault.
-        assert_eq!(holds.admit(2, key(2), Waits::Level, OPEN), Admit::Resume);
-        let other_page = Key {
-            badge: 1,
-            page: 0x5000_0000,
-        };
-        assert_eq!(
-            holds.admit(2, other_page, Waits::Level, OPEN),
-            Admit::Resume
-        );
-    }
-
-    #[test]
-    fn a_repeat_at_critical_is_held_only_until_its_first_deadline()
-    {
-        let mut holds = Holds::new(STALL);
-        let Admit::Hold { slot, deadline } = holds.admit(0, key(1), Waits::Level, SHORT)
-        else
-        {
-            panic!("not held");
-        };
-        // The level fell: crashd resumes it, and memmgr declines it again.
-        assert!(matches!(
-            holds.end(slot, Why::RoomOpened, Found::Fault),
-            Some(Ended::Resume(_))
-        ));
-        assert_eq!(
-            holds.admit(1000, key(1), Waits::Level, SHORT),
-            Admit::Hold { slot, deadline }
-        );
-        // Resumed again, its next repeat below CRITICAL is declined.
-        assert!(matches!(
-            holds.end(slot, Why::RoomOpened, Found::Fault),
-            Some(Ended::Resume(_))
-        ));
-        assert_eq!(
-            holds.admit(2000, key(1), Waits::Level, OPEN),
-            Admit::Decline(Refusal::Repeat)
-        );
-    }
-
-    #[test]
-    fn a_fault_after_its_first_holds_deadline_is_a_new_one()
-    {
-        let mut holds = Holds::new(STALL);
-        let _ = holds.admit(0, key(1), Waits::Level, SHORT);
-        assert!(matches!(
-            holds.end(0, Why::RoomOpened, Found::Fault),
-            Some(Ended::Resume(_))
-        ));
-        assert_eq!(
-            holds.admit(STALL, key(1), Waits::Level, SHORT),
+            holds.admit(STALL, level(1), SHORT),
             Admit::Hold {
-                slot: 0,
+                slot,
                 deadline: 2 * STALL
             }
         );
+        assert_eq!(holds.held(slot).map(|h| h.turn), Some(Turn::First));
+    }
+
+    // The defect caught: with the draw room open and the level CRITICAL, a
+    // demand page that memmgr went on declining was resumed every pause until
+    // its deadline, and crashd logged no hold of it, though the level that
+    // would back it had not moved.
+    #[test]
+    fn a_repeated_demand_page_waits_on_the_level_and_is_logged_once()
+    {
+        let mut holds = Holds::new(STALL);
+        let demand = fault(1, PAGE, 7);
+        assert_eq!(holds.admit(0, demand, DRAW_ONLY), Admit::Resume);
+        let slot = slot_of(holds.admit(1, demand, DRAW_ONLY));
+        holds.arrived(slot);
+        let held = holds.held(slot).expect("no hold");
+        assert_eq!((held.turn, held.waits), (Turn::Repeat, Waits::Level));
+        assert!(held.logged);
+        assert_eq!(holds.opened(1 + RETRY_MS, DRAW_ONLY).count(), 0);
+        assert_eq!(holds.next_end(DRAW_ONLY), Some(STALL));
+        assert_eq!(holds.opened(1 + RETRY_MS, LEVEL_ONLY).count(), 1);
+        resume(&mut holds, slot);
+        // The level there: a pause and no line. Short again: held, its line
+        // logged already.
+        for rooms in [LEVEL_ONLY, DRAW_ONLY]
+        {
+            let slot = slot_of(holds.admit(100, demand, rooms));
+            assert_eq!(holds.held(slot).map(|h| h.logged), Some(false));
+            resume(&mut holds, slot);
+        }
     }
 
     #[test]
-    fn a_full_memory_of_resumes_forgets_the_one_that_expires_first()
+    fn two_threads_at_one_page_share_the_earlier_deadline()
     {
         let mut holds = Holds::new(STALL);
-        for badge in 0..SLOTS as u64
+        let a = slot_of(holds.admit(0, level(1), SHORT));
+        let b = slot_of(holds.admit(100, level(1), SHORT));
+        assert_ne!(a, b);
+        // Ended in either order, the page is remembered to the first's.
+        resume(&mut holds, b);
+        resume(&mut holds, a);
+        for now in [200, 201]
         {
-            assert_eq!(
-                holds.admit(badge, key(badge), Waits::Level, OPEN),
-                Admit::Resume
-            );
+            assert!(matches!(
+                holds.admit(now, level(1), SHORT),
+                Admit::Hold {
+                    deadline: STALL,
+                    ..
+                }
+            ));
         }
-        // Badge 0's entry expires first and gives way to badge 99's.
-        assert_eq!(holds.admit(100, key(99), Waits::Level, OPEN), Admit::Resume);
-        assert_eq!(holds.admit(101, key(0), Waits::Level, OPEN), Admit::Resume);
+        // Another page, or another process at the same address, is not it.
         assert_eq!(
-            holds.admit(102, key(99), Waits::Level, OPEN),
-            Admit::Decline(Refusal::Repeat)
+            holds.admit(202, fault(1, PAGE + 0x1000, 8), OPEN),
+            Admit::Resume
         );
-        assert_eq!(
-            holds.admit(103, key(5), Waits::Level, OPEN),
-            Admit::Decline(Refusal::Repeat)
-        );
+        assert_eq!(holds.admit(202, level(2), OPEN), Admit::Resume);
     }
+
+    // The defect caught: any free slot went to any fault, so the 16 threads of
+    // one process held every slot and the fault of every other process was
+    // killed at once.
+    #[test]
+    fn a_process_that_fills_the_slots_loses_its_newest_hold_to_another()
+    {
+        let mut holds = Holds::new(STALL);
+        let pages = |at: u64| PAGE + at * 0x1000;
+        for at in 0..SLOTS as u64
+        {
+            let slot = slot_of(holds.admit(at, fault(1, pages(at), 7), SHORT));
+            holds.arrived(slot);
+            assert_eq!(holds.crowded(), None);
+        }
+        // Each other process's fault is held, and each costs process 1 its
+        // newest hold.
+        for other in 0..SLOTS as u64 - 1
+        {
+            assert!(holds.nearly_full());
+            let slot = slot_of(holds.admit(100, level(10 + other), SHORT));
+            holds.arrived(slot);
+            let victim = holds.crowded().expect("no hold to end");
+            let Some(Ended::Forward(held)) = holds.end(victim, Why::Crowded, Found::Fault)
+            else
+            {
+                panic!("not forwarded");
+            };
+            assert_eq!(held.fault, fault(1, pages(SLOTS as u64 - 1 - other), 7));
+            assert_eq!(holds.crowded(), None);
+        }
+        // Sixteen processes with one hold each: none takes another's.
+        assert_eq!(holds.admit(200, level(99), SHORT), Admit::Full);
+        // One of them that faults again takes the last slot and loses its own
+        // other hold for it, the one that has arrived.
+        let again = slot_of(holds.admit(201, fault(10, pages(1), 7), SHORT));
+        let victim = holds.crowded().expect("no hold to end");
+        assert_ne!(victim, again);
+        assert_eq!(holds.held(victim).map(|h| h.fault), Some(level(10)));
+    }
+
+    #[test]
+    fn the_most_holds_are_ended_first_and_an_arrived_one_before_one_that_has_not()
+    {
+        let mut holds = Holds::new(STALL);
+        // Process 1 holds three, process 2 two, eleven others one each.
+        let ones: Vec<usize> = (0..3)
+            .map(|at| slot_of(holds.admit(at, fault(1, PAGE + at * 0x1000, 7), SHORT)))
+            .collect();
+        for at in 0..2
+        {
+            let slot = slot_of(holds.admit(50, fault(2, PAGE + at * 0x1000, 7), SHORT));
+            holds.arrived(slot);
+        }
+        for process in 10..21
+        {
+            slot_of(holds.admit(60, level(process), SHORT));
+        }
+        slot_of(holds.admit(70, level(30), SHORT));
+        // None of process 1's has arrived: its newest. With the first arrived,
+        // that one.
+        assert_eq!(holds.crowded(), ones.last().copied());
+        holds.arrived(ones[0]);
+        assert_eq!(holds.crowded(), Some(ones[0]));
+        // One not arrived ends undelivered.
+        assert!(matches!(
+            holds.end(ones[2], Why::Crowded, Found::Nothing),
+            Some(Ended::Undelivered(_))
+        ));
+    }
+
+    #[test]
+    fn a_full_memory_of_resumes_forgets_the_largest_shares_soonest()
+    {
+        let mut holds = Holds::new(STALL);
+        assert_eq!(holds.admit(0, level(2), OPEN), Admit::Resume);
+        for at in 1..SLOTS as u64
+        {
+            let one = fault(1, PAGE + at * 0x1000, 8);
+            assert_eq!(holds.admit(at, one, OPEN), Admit::Resume);
+        }
+        // Process 2's entry expires first, and process 1's soonest goes.
+        assert_eq!(holds.admit(100, level(3), OPEN), Admit::Resume);
+        let is_repeat = |holds: &mut Holds, fault: Fault| {
+            let slot = slot_of(holds.admit(101, fault, SHORT));
+            let turn = holds.held(slot).map(|h| h.turn);
+            let _ = holds.cancel(slot);
+            turn == Some(Turn::Repeat)
+        };
+        assert!(is_repeat(&mut holds, level(2)));
+        assert!(is_repeat(&mut holds, level(3)));
+        assert!(is_repeat(&mut holds, fault(1, PAGE + 0x2000, 8)));
+        assert!(!is_repeat(&mut holds, fault(1, PAGE + 0x1000, 8)));
+    }
+
     #[test]
     fn a_withdrawn_fault_frees_its_slot_and_is_not_remembered()
     {
-        // A debugger's attach rebinds the held thread, or its process is
-        // destroyed: the slot's endpoint holds nothing when crashd ends the
+        // The held thread's process is destroyed, or its page-fault class
+        // rebound: the slot's endpoint holds nothing when crashd ends the
         // hold, whichever way it ends.
         let mut holds = Holds::new(STALL);
-        for why in [Why::RoomOpened, Why::Due]
+        for why in [Why::RoomOpened, Why::Due, Why::Reask, Why::Crowded]
         {
-            let Admit::Hold { slot, .. } = holds.admit(0, key(1), Waits::Level, SHORT)
-            else
-            {
-                panic!("not held");
-            };
+            let slot = slot_of(holds.admit(0, level(1), SHORT));
             holds.arrived(slot);
+            assert_eq!(holds.arrived_slots().collect::<Vec<_>>(), [slot]);
             let Some(Ended::Withdrawn(held)) = holds.end(slot, why, Found::Nothing)
             else
             {
                 panic!("not withdrawn");
             };
-            assert_eq!(held.key, key(1));
-            assert_eq!(holds.next_deadline(), None);
-            assert_eq!(holds.held_slots().count(), 0);
+            assert_eq!(held.fault, level(1));
+            assert!(!holds.any());
         }
-        // The thread, started again, faults afresh: a first fault, held for
-        // a full stall at CRITICAL and resumed at once below it.
+        // The page faulting afresh is a first fault, held for a whole stall.
         assert_eq!(
-            holds.admit(100, key(1), Waits::Level, SHORT),
+            holds.admit(100, level(1), SHORT),
             Admit::Hold {
                 slot: 0,
                 deadline: 100 + STALL
             }
         );
-        holds.arrived(0);
-        let _ = holds.end(0, Why::Due, Found::Nothing);
-        assert_eq!(holds.admit(200, key(1), Waits::Level, OPEN), Admit::Resume);
     }
 
     #[test]
-    fn a_fall_of_the_level_before_the_fault_arrives_keeps_the_hold()
+    fn memory_back_before_the_fault_arrives_keeps_the_hold()
     {
         // crashd's redirect reply returned, but the faulting thread has not
         // run since: its fault is not queued on the slot's endpoint yet.
         let mut holds = Holds::new(STALL);
-        let Admit::Hold { slot, deadline } = holds.admit(0, key(1), Waits::Level, SHORT)
-        else
-        {
-            panic!("not held");
-        };
+        let slot = slot_of(holds.admit(0, level(1), SHORT));
         assert_eq!(holds.end(slot, Why::RoomOpened, Found::Nothing), None);
-        assert_eq!(holds.held_slots().collect::<Vec<_>>(), [slot]);
-        assert_eq!(holds.next_deadline(), Some(deadline));
-        // The fault arrives and is resumed.
+        assert!(holds.any());
+        // Nothing to wake for but its deadline and its arrival.
+        assert_eq!(holds.next_end(OPEN), Some(STALL));
         holds.arrived(slot);
-        assert!(matches!(
-            holds.end(slot, Why::RoomOpened, Found::Fault),
-            Some(Ended::Resume(_))
-        ));
+        assert_eq!(holds.next_end(OPEN), Some(0));
+        resume(&mut holds, slot);
         // A receive that finds the fault before its arrival was seen resumes
         // it too.
-        let Admit::Hold { slot, .. } = holds.admit(10, key(2), Waits::Level, SHORT)
-        else
-        {
-            panic!("not held");
-        };
-        assert!(matches!(
-            holds.end(slot, Why::RoomOpened, Found::Fault),
-            Some(Ended::Resume(_))
-        ));
+        let slot = slot_of(holds.admit(10, level(2), SHORT));
+        resume(&mut holds, slot);
     }
 
     #[test]
     fn a_fault_not_arrived_at_its_deadline_is_undelivered_and_not_remembered()
     {
         let mut holds = Holds::new(STALL);
-        let Admit::Hold { slot, .. } = holds.admit(0, key(1), Waits::Level, SHORT)
-        else
-        {
-            panic!("not held");
-        };
-        assert_eq!(holds.due(STALL), Some(slot));
+        let slot = slot_of(holds.admit(0, level(1), SHORT));
+        assert_eq!(holds.due(STALL).collect::<Vec<_>>(), [slot]);
         let Some(Ended::Undelivered(held)) = holds.end(slot, Why::Due, Found::Nothing)
         else
         {
             panic!("not undelivered");
         };
-        assert_eq!(held.key, key(1));
-        assert_eq!(holds.next_deadline(), None);
+        assert_eq!(held.fault, level(1));
         // The slot is free again, its endpoint replaced by crashd; the same
-        // thread faulting afresh is a first fault.
+        // page faulting afresh is a first fault.
         assert_eq!(
-            holds.admit(STALL + 1, key(1), Waits::Level, SHORT),
+            holds.admit(STALL + 1, level(1), SHORT),
             Admit::Hold {
                 slot,
                 deadline: 2 * STALL + 1
@@ -1047,197 +1223,16 @@ mod tests
     {
         let mut holds = Holds::new(STALL);
         holds.retire(0);
-        let Admit::Hold { slot, .. } = holds.admit(0, key(1), Waits::Level, SHORT)
-        else
-        {
-            panic!("not held");
-        };
+        let slot = slot_of(holds.admit(0, level(1), SHORT));
         assert_eq!(slot, 1);
-        assert_eq!(holds.cancel(slot).map(|h| h.key), Some(key(1)));
-        assert_eq!(holds.held_slots().count(), 0);
-        assert_eq!(
-            holds.admit(1, key(2), Waits::Level, SHORT),
-            Admit::Hold {
-                slot: 1,
-                deadline: 1 + STALL
-            }
-        );
-        for badge in 3..=(SLOTS as u64)
+        assert_eq!(holds.cancel(slot).map(|h| h.fault), Some(level(1)));
+        assert!(!holds.any());
+        for process in 0..SLOTS as u64 - 1
         {
-            assert!(matches!(
-                holds.admit(2, key(badge), Waits::Level, SHORT),
-                Admit::Hold { .. }
-            ));
+            slot_of(holds.admit(2, level(process), SHORT));
         }
-        assert_eq!(
-            holds.admit(3, key(99), Waits::Level, SHORT),
-            Admit::Decline(Refusal::SlotsFull)
-        );
+        assert_eq!(holds.admit(3, level(99), SHORT), Admit::Full);
     }
-
-    #[test]
-    fn a_commit_overrun_waits_on_the_draw_room_and_the_others_on_the_level()
-    {
-        assert_eq!(waits_on(11), Waits::DrawRoom);
-        assert_eq!(waits_on((1 << 32) + 11), Waits::DrawRoom);
-        assert_eq!(waits_on(7), Waits::LevelOrDrawRoom);
-        for code in [6, 8]
-        {
-            assert_eq!(waits_on(code), Waits::Level);
-        }
-        // The level below CRITICAL, the draw room 0: a commit overrun is held,
-        // a fault of code 7 resumed at once.
-        let level_only = Rooms {
-            level: Room::Open,
-            draw: Room::Short,
-            evicting: true,
-        };
-        let mut holds = Holds::new(STALL);
-        let Admit::Hold { slot: commit, .. } = holds.admit(0, key(1), waits_on(11), level_only)
-        else
-        {
-            panic!("a commit overrun with no draw room was not held");
-        };
-        assert_eq!(
-            holds.admit(0, key(2), waits_on(7), level_only),
-            Admit::Resume
-        );
-        // Held at CRITICAL, a fault of code 8 waits on the level alone.
-        let Admit::Hold { slot: level, .. } = holds.admit(1, key(3), waits_on(8), SHORT)
-        else
-        {
-            panic!("a fault of code 8 at CRITICAL was not held");
-        };
-        holds.arrived(commit);
-        holds.arrived(level);
-        // The draw room rising while the level stays CRITICAL opens the
-        // commit overrun's hold only.
-        let draw_only = Rooms {
-            level: Room::Short,
-            draw: Room::Open,
-            evicting: true,
-        };
-        assert_eq!(holds.opened(draw_only).collect::<Vec<_>>(), [commit]);
-        assert_eq!(holds.opened(level_only).collect::<Vec<_>>(), [level]);
-        assert_eq!(holds.opened(SHORT).count(), 0);
-        assert!(matches!(
-            holds.end(commit, Why::RoomOpened, Found::Fault),
-            Some(Ended::Resume(Held {
-                waits: Waits::DrawRoom,
-                ..
-            }))
-        ));
-        // Its repeat with the draw room open is resumed again, since another
-        // draw may have taken the room it was resumed on, and is remembered
-        // until the first hold's deadline: a repeat then with the room short
-        // is held only until that deadline, and one after it is a new fault.
-        assert_eq!(
-            holds.admit(2, key(1), waits_on(11), draw_only),
-            Admit::Resume
-        );
-        let Admit::Hold {
-            slot: again,
-            deadline,
-        } = holds.admit(3, key(1), waits_on(11), SHORT)
-        else
-        {
-            panic!("a commit overrun's repeat with no draw room was not held");
-        };
-        assert_eq!(deadline, STALL);
-        holds.arrived(again);
-        assert_eq!(holds.opened(OPEN).collect::<Vec<_>>(), [again, level]);
-        assert!(matches!(
-            holds.end(again, Why::RoomOpened, Found::Fault),
-            Some(Ended::Resume(_))
-        ));
-        assert_eq!(
-            holds.admit(STALL + 1, key(1), waits_on(11), draw_only),
-            Admit::Resume
-        );
-        assert_eq!(
-            holds.admit(STALL + 2, key(1), waits_on(11), SHORT),
-            Admit::Hold {
-                slot: again,
-                deadline: STALL + 1 + STALL
-            }
-        );
-    }
-    // The defect caught: a fault of code 7 whose chunk's restore memmgr
-    // declined for want of free frames, held on the level alone, which the
-    // evictions that free those frames leave at CRITICAL, so it runs to its
-    // stall and is killed after its frames came back. It waits on either
-    // room; a repeat of one resumed waits on the level alone, so a demand
-    // page the draw room does not back is resumed into memmgr's decline at
-    // most once per hold.
-    #[test]
-    fn a_fault_of_code_7_waits_on_the_level_or_the_draw_room()
-    {
-        let draw_only = Rooms {
-            level: Room::Short,
-            draw: Room::Open,
-            evicting: true,
-        };
-        let level_only = Rooms {
-            level: Room::Open,
-            draw: Room::Short,
-            evicting: true,
-        };
-        assert_eq!(draw_only.of(Waits::LevelOrDrawRoom), Room::Open);
-        assert_eq!(level_only.of(Waits::LevelOrDrawRoom), Room::Open);
-        assert_eq!(SHORT.of(Waits::LevelOrDrawRoom), Room::Short);
-        let mut holds = Holds::new(STALL);
-        let Admit::Hold { slot, deadline } = holds.admit(0, key(1), waits_on(7), SHORT)
-        else
-        {
-            panic!("a fault of code 7 with both rooms short was not held");
-        };
-        holds.arrived(slot);
-        // The draw room opening while the level stays CRITICAL resumes it.
-        assert_eq!(holds.opened(draw_only).collect::<Vec<_>>(), [slot]);
-        assert!(matches!(
-            holds.end(slot, Why::RoomOpened, Found::Fault),
-            Some(Ended::Resume(Held {
-                waits: Waits::LevelOrDrawRoom,
-                ..
-            }))
-        ));
-        // Its repeat, the draw room still open and the level CRITICAL, is a
-        // demand page the draw room does not back: held on the level alone,
-        // until the first hold's deadline.
-        let Admit::Hold {
-            slot: again,
-            deadline: kept,
-        } = holds.admit(10, key(1), waits_on(7), draw_only)
-        else
-        {
-            panic!("a repeat of code 7 at CRITICAL was not held");
-        };
-        assert_eq!(kept, deadline);
-        holds.arrived(again);
-        assert_eq!(holds.opened(draw_only).count(), 0);
-        assert_eq!(holds.opened(level_only).collect::<Vec<_>>(), [again]);
-        // A first fault of code 7 with the draw room open is resumed at once.
-        assert_eq!(
-            holds.admit(20, key(2), waits_on(7), draw_only),
-            Admit::Resume
-        );
-    }
-    /// The slot `admit` holds its fault in.
-    fn slot_of(admit: Admit) -> usize
-    {
-        match admit
-        {
-            Admit::Hold { slot, .. } => slot,
-            other @ (Admit::Resume | Admit::Decline(_)) => panic!("not held: {other:?}"),
-        }
-    }
-
-    /// A commit overrun's room short, memmgr evicting for nothing.
-    const IDLE: Rooms = Rooms {
-        level: Room::Short,
-        draw: Room::Short,
-        evicting: false,
-    };
 
     // The defect caught: memmgr's latch, which keeps it evicting for a commit
     // overrun, clears when the draw room opens; a draw that closes the room
@@ -1248,142 +1243,47 @@ mod tests
     fn a_short_room_memmgr_does_not_evict_for_reasks_each_arrived_commit_overrun()
     {
         let mut holds = Holds::new(STALL);
-        let a = slot_of(holds.admit(0, key(1), waits_on(11), SHORT));
-        let b = slot_of(holds.admit(0, key(2), waits_on(11), SHORT));
-        let level = slot_of(holds.admit(0, key(3), waits_on(8), SHORT));
-        let either = slot_of(holds.admit(0, key(4), waits_on(7), SHORT));
-        let late = slot_of(holds.admit(0, key(5), waits_on(11), SHORT));
-        for slot in [a, b, level, either]
+        let a = slot_of(holds.admit(0, fault(1, PAGE, 11), SHORT));
+        let b = slot_of(holds.admit(0, fault(2, PAGE, 11), SHORT));
+        let record = slot_of(holds.admit(0, fault(3, PAGE, 8), SHORT));
+        let demand = slot_of(holds.admit(0, fault(4, PAGE, 7), SHORT));
+        let late = slot_of(holds.admit(0, fault(5, PAGE, 11), SHORT));
+        for slot in [a, b, record, demand]
         {
             holds.arrived(slot);
         }
         // memmgr evicting, or the room open: nothing to re-ask.
-        assert_eq!(holds.reasks(SHORT).count(), 0);
+        assert_eq!(holds.reasks(0, SHORT).count(), 0);
         let open_idle = Rooms {
             draw: Room::Open,
             ..IDLE
         };
-        assert_eq!(holds.reasks(open_idle).count(), 0);
+        assert_eq!(holds.reasks(0, open_idle).count(), 0);
         // Short and idle: both arrived commit overruns, not the fault still on
         // its way, nor those of codes 8 and 7.
-        assert_eq!(holds.reasks(IDLE).collect::<Vec<_>>(), [a, b]);
-        assert!(matches!(
-            holds.end(a, Why::Reask, Found::Fault),
-            Some(Ended::Reasked(Held { reasked: false, .. }))
-        ));
-        assert!(matches!(
-            holds.end(b, Why::Reask, Found::Fault),
-            Some(Ended::Reasked(_))
-        ));
-        assert_eq!(holds.end(late, Why::Reask, Found::Nothing), None);
-        // memmgr backs A's retry: nothing comes back for it. It declines B's,
-        // which comes back as a repeat with memmgr evicting: held again in
-        // its own slot, to its first hold's deadline.
-        assert_eq!(
-            holds.admit(10, key(2), waits_on(11), SHORT),
-            Admit::Hold {
-                slot: b,
-                deadline: STALL
-            }
-        );
-        assert!(holds.held(b).is_some_and(|h| h.reasked));
-        holds.arrived(b);
-        assert_eq!(holds.reasks(SHORT).count(), 0);
-    }
-
-    // The defect caught: a re-asked fault memmgr backs never comes back, so a
-    // slot kept for its repeat turned away new faults until its deadline,
-    // and the backed thread's next commit overrun was declined while the
-    // slot stood idle. A fault of that thread at another page ends the
-    // keeping, and a kept slot is lent to a new fault when no other is free.
-    #[test]
-    fn a_reasked_faults_slot_is_kept_only_while_another_is_free()
-    {
-        let mut holds = Holds::new(STALL);
-        // Thread 2's slot is kept to an earlier deadline than thread 1's, so a
-        // slot lent would be thread 2's.
-        let b = slot_of(holds.admit(0, key(2), waits_on(11), SHORT));
-        let a = slot_of(holds.admit(1, key(1), waits_on(11), SHORT));
-        for badge in 3..=u64::try_from(SLOTS).unwrap_or(0)
-        {
-            slot_of(holds.admit(0, key(badge), waits_on(8), SHORT));
-        }
-        holds.arrived(a);
-        holds.arrived(b);
-        assert_eq!(holds.reasks(IDLE).collect::<Vec<_>>(), [b, a]);
+        assert_eq!(holds.reasks(0, IDLE).collect::<Vec<_>>(), [a, b]);
         for slot in [a, b]
         {
             assert!(matches!(
                 holds.end(slot, Why::Reask, Found::Fault),
-                Some(Ended::Reasked(_))
+                Some(Ended::Resume(_))
             ));
         }
-        // memmgr backs thread 1's retry, and it faults on at another page with
-        // every other slot taken: held, in the slot kept for its backed fault.
-        let moved_on = Key {
-            badge: 1,
-            page: 0x4000_1000,
-        };
-        assert_eq!(
-            holds.admit(2, moved_on, waits_on(11), SHORT),
-            Admit::Hold {
-                slot: a,
-                deadline: 2 + STALL
-            }
-        );
-        assert!(holds.held(a).is_some_and(|h| !h.reasked));
-        // Thread 2's repeat takes the slot kept for it, to its first deadline.
-        assert_eq!(
-            holds.admit(3, key(2), waits_on(11), SHORT),
-            Admit::Hold {
-                slot: b,
-                deadline: STALL
-            }
-        );
-        assert!(holds.held(b).is_some_and(|h| h.reasked));
-    }
-
-    // A kept slot is passed over while another is free, and lent to a new
-    // fault, rather than that fault declined, once none is; the repeat is
-    // held where it finds a slot, as the repeat of a re-ask.
-    #[test]
-    fn a_kept_slot_is_lent_to_a_new_fault_only_when_no_other_is_free()
-    {
-        let mut holds = Holds::new(STALL);
-        let first = slot_of(holds.admit(0, key(1), waits_on(11), SHORT));
-        holds.arrived(first);
+        assert_eq!(holds.end(late, Why::Reask, Found::Nothing), None);
+        // memmgr backs A's retry: nothing comes back for it. It declines B's,
+        // which comes back as a repeat: held to its first hold's deadline, and
+        // re-asked again only after the pause.
         assert!(matches!(
-            holds.end(first, Why::Reask, Found::Fault),
-            Some(Ended::Reasked(_))
-        ));
-        let mut last = first;
-        for badge in 2..=u64::try_from(SLOTS).unwrap_or(0)
-        {
-            last = slot_of(holds.admit(1, key(badge), waits_on(8), SHORT));
-            assert_ne!(last, first);
-        }
-        assert_eq!(
-            holds.admit(2, key(100), waits_on(8), SHORT),
+            holds.admit(10, fault(2, PAGE, 11), SHORT),
             Admit::Hold {
-                slot: first,
-                deadline: 2 + STALL
+                deadline: STALL,
+                ..
             }
-        );
-        assert!(holds.held(first).is_some_and(|h| !h.reasked));
-        // The repeat is held in a slot another fault freed, quietly and to its
-        // first hold's deadline.
-        holds.arrived(last);
-        assert!(matches!(
-            holds.end(last, Why::Due, Found::Fault),
-            Some(Ended::Decline(_))
         ));
-        assert_eq!(
-            holds.admit(4, key(1), waits_on(11), SHORT),
-            Admit::Hold {
-                slot: last,
-                deadline: STALL
-            }
-        );
-        assert!(holds.held(last).is_some_and(|h| h.reasked));
+        holds.arrived(a);
+        assert_eq!(holds.held(a).map(|h| h.turn), Some(Turn::Repeat));
+        assert_eq!(holds.reasks(10, IDLE).count(), 0);
+        assert_eq!(holds.next_end(IDLE), Some(10 + RETRY_MS));
+        assert_eq!(holds.reasks(10 + RETRY_MS, IDLE).count(), 1);
     }
 }

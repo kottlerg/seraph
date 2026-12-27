@@ -215,7 +215,7 @@ const SERVERS_WAIT: Duration = Duration::from_secs(60);
 
 /// Shows that every server of [`RESTARTING`] ran when it was made. What fills
 /// memmgr's pool takes one (`super::swap::Hog`, `super::oom`'s fill through
-/// memhog, `super::crashd`'s filler, `super::swapd`'s write-out), and spends it. A
+/// memhog, `super::crashd_hold`'s filler, `super::swapd`'s write-out), and spends it. A
 /// hog spends it when it is made, so nothing checks the hog's later fills: a
 /// phase that fills to the floor again after it held memory critical, where
 /// oomd may have stopped the servers, must wait again first.

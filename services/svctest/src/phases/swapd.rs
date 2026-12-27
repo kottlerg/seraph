@@ -49,8 +49,11 @@
 //! * the want path: a `MAKE_RESIDENT` of the fixture's main region replying
 //!   pending at a chunk on disk, which swapd then restores, the chunk reading
 //!   its pattern and one chunk fewer on disk;
+//! * `SWAP_LOST` sent as swapd sends it once its partition is lost: no slot
+//!   free, the chunks on disk unchanged;
 //! * swapd killed through the debug authority and restarted by svcmgr, the
-//!   chunks on disk unchanged across its death;
+//!   chunks on disk unchanged across its death, and slots free again once the
+//!   next instance registers;
 //! * the fault path through the next instance: the fixture reading every page
 //!   of its main region, each chunk on disk faulted, redirected to swapd, and
 //!   restored, and none left on disk.
@@ -83,7 +86,7 @@ use super::swap::{
     start_fixture,
 };
 use super::swap_client::{
-    Buffer, Slots, await_normal, disk_and_free, done, isolate, restore, stored, take,
+    Buffer, Slots, await_normal, disk_and_free, done, isolate, lost, restore, stored, take,
 };
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
@@ -227,17 +230,17 @@ fn part_a(
         "{PHASE}: {disk0} pages on disk before any take: swapd wrote at NORMAL or LOW"
     );
 
-    // x's write in flight. It is taken first: the walk below that finds y's
-    // chunk restores every chunk before it, x's among them when it lies
-    // there, which cancels the write but leaves its `SWAP_DONE` owed.
+    // y on disk, its slot holding no seal of y's.
     let mut slots = Slots::new();
     let mut buf = Buffer::new();
-    let (slot_x, _) = take(swap, &mut buf, &mut slots, "take x");
-
-    // y on disk, its slot holding no seal of y's.
     let (slot_y, word_y) = take(swap, &mut buf, &mut slots, "take y");
     assert_eq!(done(swap, slot_y, 0, "done y"), memmgr_errors::SUCCESS);
     let bytes_y = stored(&slots, slot_y);
+
+    // x's write in flight, the one memmgr admits at a time. The walk below
+    // that finds y's chunk restores every chunk before it, x's among them when
+    // it lies there, which cancels the write but leaves its `SWAP_DONE` owed.
+    let (slot_x, _) = take(swap, &mut buf, &mut slots, "take x");
 
     // y's chunk: the first MAKE_RESIDENT replying pending. swapd's want thread
     // is stopped, so the word it posted is not served.
@@ -386,8 +389,19 @@ fn part_b(
     );
     detach(authority, process, &threads, "the fixture");
 
-    // A restart.
+    // The partition lost, then a restart.
     let on_disk = pool().on_disk;
+    assert_eq!(
+        lost(caps.memmgr_swap, "the partition lost"),
+        memmgr_errors::SUCCESS,
+        "{PHASE}: SWAP_LOST's reply"
+    );
+    let status = pool();
+    assert_eq!(
+        (status.free_slots, status.on_disk),
+        (0, on_disk),
+        "{PHASE}: free slots and bytes on disk once the partition is lost"
+    );
     let killed = super::crash::badge_named(authority, SWAPD_NAME)
         .unwrap_or_else(|| panic!("{PHASE}: LIST_PROCESSES lists no swapd"));
     kill(authority, killed, "swapd", PHASE);
@@ -397,6 +411,14 @@ fn part_b(
         assert!(
             start.elapsed() < RESTART_BOUND,
             "{PHASE}: no next swapd instance in {RESTART_BOUND:?}"
+        );
+        std::thread::sleep(HOG_TICK);
+    }
+    while pool().free_slots == 0
+    {
+        assert!(
+            start.elapsed() < RESTART_BOUND,
+            "{PHASE}: no slot free after swapd's restart in {RESTART_BOUND:?}"
         );
         std::thread::sleep(HOG_TICK);
     }

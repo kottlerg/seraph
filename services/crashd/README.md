@@ -20,14 +20,17 @@ the exit reason and the death flow it would have had with no handler
 procmgr has torn the process down, so after a fault of logd's own its next lines wait for logd's
 next instance rather than reach the dying one.
 
-A page fault memmgr declined for want of memory crashd may hold instead, when its recipe sets a
-stall (`CRASHD_OOM_STALL_MS`; the shipped recipe sets 10 000 ms): the fault waits queued on one
-of 16 endpoints crashd made at start, no thread of crashd waiting on it, until the memory it waits
-for is there, memmgr's pressure level below `CRITICAL` or, for a commit overrun, memmgr's draw room
-open, or for a fault no free page could back either of them, when crashd resumes it, or the stall
-passes, when crashd reports and declines it. A held commit overrun whose draw room reads short while
-memmgr is not evicting for it is re-asked: resumed into memmgr again, which backs it or declines it
-again and evicts, and its repeat is held again to the same deadline.
+A page fault memmgr would decline for want of memory crashd may hold first, when its recipe sets a
+stall (`CRASHD_OOM_STALL_MS`; the shipped recipe sets 10 000 ms): crashd registers an endpoint with
+memmgr, which redirects each such fault to it. The fault waits queued on one of the endpoints crashd
+made at start, no thread of crashd waiting on it, until the memory it waits for is there, memmgr's
+pressure level below `CRITICAL` or, for a commit overrun, memmgr's draw room open, or for a fault no
+free page could back either of them, when crashd resumes it, or the stall passes, when crashd
+forwards it to the thread's exception handler as memmgr would have: to crashd itself, which reports
+and declines it, unless a debugger or the process bound another. crashd holds 16 faults at once, and
+one process does not take the slots another needs. A held commit overrun whose draw room reads short
+while memmgr is not evicting for it is re-asked: resumed into memmgr again, which backs it or
+declines it again and evicts, and its repeat is held again to the same deadline.
 
 Before the decline, when the `CORE_DUMP` entry of its recipe's environment names the process,
 crashd writes an ELF core of it to `/data/machine/crash` on the root filesystem, which host `gdb`
@@ -50,10 +53,10 @@ declared itself on the core path gets none.
 svcmgr starts crashd from `rootfs/system/config/svcmgr/services/crashd.svc`, which sets
 `debug_authority = yes`, `provides = crashd.core:client+live-core:grant`, which no shipped
 recipe seeds (svctest's crashd recipe adds the no-right twin `crashd.deny:client`), `seed =
-logd.flush`, and `reserve = yes`, which creates it inside memmgr's system reserve ([`.svc` Service
-Definitions](../svcmgr/docs/service-definitions.md)). Whether a system reports crashes is a staging
-decision: an image without the recipe has no crash service, and a faulting process dies as it does
-with no handler bound.
+logd.flush memmgr.hold`, and `reserve = yes`, which creates it inside memmgr's system reserve
+([`.svc` Service Definitions](../svcmgr/docs/service-definitions.md)). Whether a system reports
+crashes is a staging decision: an image without the recipe has no crash service, and a faulting
+process dies as it does with no handler bound.
 
 How crashd registers with procmgr, reports each fault under a 2 s bound and declines it, holds a
 fault declined for want of memory, writes a core under a 60 s bound of its own, writes a live core
@@ -77,7 +80,7 @@ crashd/
 │       ├── policy.rs      # CORE_DUMP parsing and name matching
 │       ├── snapshot.rs    # A procmgr snapshot's runs and thread records, decoded
 │       └── store.rs       # Core names, sequence numbers, eviction
-├── oom-hold/              # The hold's decisions: slots, deadlines, repeats (host-tested)
+├── oom-hold/              # The hold's decisions: slots, share, deadlines, repeats (host-tested)
 │   ├── Cargo.toml
 │   └── src/lib.rs
 ├── docs/
@@ -87,7 +90,7 @@ crashd/
 └── src/
     ├── main.rs            # Registration, the fault and live-core loop, the reading, the bound
     ├── dump.rs            # The core dump: hold, read, lay out, store
-    ├── hold.rs            # The hold's loop: wait set, redirects, resumes, timeouts
+    ├── hold.rs            # The hold's loop: registration, wait set, redirects, how each hold ends
     ├── live.rs            # The live core: snapshot, check, lay out, store
     └── arch/
         ├── mod.rs         # Architecture-dispatch surface
@@ -104,9 +107,9 @@ fault's handling and a dump each run under a call deadline of the runtime's
 what crashd read, its notes, its layout within the budget, the policy, the directory's names and
 eviction, and the decoding of a snapshot, is `core-file/`, host-tested there; `src/dump.rs` and
 `src/live.rs` do the reading and writing.
-Which fault the hold takes, its slot and deadline, and how each hold ends, the repeat rule
-included, is `oom-hold/`, host-tested there; `src/hold.rs` makes the endpoints, waits and
-replies ([docs/operation.md](docs/operation.md) § Hold).
+Which slot a held fault takes, the share of the slots, its deadline, and how each hold ends, the
+repeat rule included, is `oom-hold/`, host-tested there; `src/hold.rs` registers with memmgr, makes
+the endpoints, waits and replies ([docs/operation.md](docs/operation.md) § Hold).
 
 ---
 
@@ -117,9 +120,12 @@ The `crashme` fixture faults on purpose in both kinds, on its main thread and on
 phases run it, and `cargo xtask run --crash-reports` checks the blocks in that boot's log
 ([docs/testing.md](../../docs/testing.md) § Crash reports). That boot stages a crashd recipe whose
 `CORE_DUMP` names crashme, and the `crashd_cores` phase checks the core each faulting mode leaves in
-`/data/machine/crash`. The recipe sets a stall of 5000 ms, and the `crashd_oom_hold` phase has the
-fixture write a page while memory is critical, once resumed after the hold and once declined when
-the stall passes. svctest's recipe seeds `crashd.core`, and the `crashd_live_core` phase asks for a
+`/data/machine/crash`. The recipe sets a stall of 5000 ms. The `crashd_oom_hold` phase has the
+fixture reach a page while memory is critical, resumed after the hold, and when the stall passes
+reported, taken by the process's own handler, or refused to a syscall; the `crashd_hold_share` phase
+has one process fill the slots and another's fault held all the same; and the `crashd_hold_forged`
+phase has a process forward a fault of its own with memmgr's code, which is reported and not held.
+svctest's recipe seeds `crashd.core`, and the `crashd_live_core` phase asks for a
 live core of the fixture running and checks the fixture ran on unchanged and the core holds its
 threads and a page it marked, then asks for one of a fixture that declared itself on the core path,
 on an account that cannot fund a snapshot, and checks the refusal asked for none, and for ones
@@ -144,6 +150,7 @@ session's owner, a forged block in no flagged slot, eviction by owner under the 
 | [docs/process-lifecycle.md](../../docs/process-lifecycle.md) | § Process Death |
 | [services/procmgr/docs/ipc-interface.md](../procmgr/docs/ipc-interface.md) | `REGISTER_CRASH_SERVICE`, `ATTACH_PROCESS`, `LIST_PROCESSES`, `DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`, `REGISTER_THREAD`, `HOLD_FAULTED`, `SNAPSHOT` and § Snapshot object layout |
 | [core/kernel/docs/syscalls.md](../../core/kernel/docs/syscalls.md) | `SYS_THREAD_READ_REGS`, `SYS_THREAD_LIST_PAGES`, `SYS_THREAD_READ_MEM` |
+| [services/memmgr/docs/ipc-interface.md](../memmgr/docs/ipc-interface.md) | `HOLD_REGISTER`, the fault decline codes |
 | [services/svcmgr/docs/service-definitions.md](../svcmgr/docs/service-definitions.md) | `debug_authority`, `provides`, `env`, `namespace` |
 | [docs/testing.md](../../docs/testing.md) | § Crash reports |
 

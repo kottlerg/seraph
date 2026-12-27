@@ -31,12 +31,13 @@ const NS_LOOKUP: u64 = 20;
 const NS_KIND_DIR: u64 = 1;
 
 /// The checks, each with the name its verdict is reported under.
-pub(crate) fn checks() -> [(&'static str, Result<(), String>); 8]
+pub(crate) fn checks() -> [(&'static str, Result<(), String>); 9]
 {
     [
         ("tmpfs /temp and /scratch", apart()),
         ("tmpfs /runtime", runtime_apart()),
         ("tmpfs socket", socket()),
+        ("tmpfs socket without its binder", binderless_socket()),
         ("tmpfs fifo", fifo()),
         ("tmpfs bind without a right to carry", rightless_bind()),
         ("tmpfs create with a stray cap", stray_cap()),
@@ -426,6 +427,65 @@ fn socket() -> Result<(), String>
         }
     }
     Ok(())
+}
+
+/// Bind a socket in `/runtime`, connect to it, and delete the binder's receive
+/// cap: a call that waits on the connection, a later one, and one on a
+/// connection made since each return `NoReceiver`, though the name stands.
+fn binderless_socket() -> Result<(), String>
+{
+    const NAME: &str = "usertest.left";
+    /// Far above the time a call without a receiver takes to fail.
+    const BOUND_MS: u32 = 5000;
+    /// The error a call on `send` returns.
+    fn unanswered(send: u64, whose: &str) -> Result<(), String>
+    {
+        // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
+        let called = unsafe {
+            ipc::ipc_call_timeout(send, &IpcMessage::new(0), current_ipc_buf(), BOUND_MS)
+        };
+        match called
+        {
+            Err(e) if e == syscall_abi::SyscallError::NoReceiver as i64 => Ok(()),
+            Err(e) => Err(format!("{whose} failed with {e}, not NoReceiver")),
+            Ok(reply) => Err(format!("{whose} was answered {:#x}", reply.label)),
+        }
+    }
+    let path = format!("/runtime/{NAME}");
+    let mut caps = Caps(Vec::new());
+    let dir = runtime_dir(&mut caps)?;
+    let bound = call(
+        dir,
+        fs_labels::FS_BIND,
+        (NAME.as_bytes(), &[]),
+        "FS_BIND",
+        &mut caps,
+    )?;
+    let (node, receive) = (bound.cap(0, "FS_BIND")?, bound.cap(1, "FS_BIND")?);
+    let mut connect = || {
+        call(
+            node,
+            fs_labels::FS_CONNECT,
+            (b"", &[]),
+            "FS_CONNECT",
+            &mut caps,
+        )?
+        .cap(0, "FS_CONNECT")
+    };
+    let send = connect()?;
+    // Whether the call waits already as the cap goes, or comes after, it
+    // returns the same.
+    let waiting = std::thread::spawn(move || unanswered(send, "a call that waited"));
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    syscall::cap_delete(receive).map_err(|e| format!("the receive cap was not deleted: {e}"))?;
+    let waited = waiting
+        .join()
+        .map_err(|_| String::from("the calling thread panicked"))?;
+    let later = unanswered(send, "a later call");
+    let since = connect().and_then(|send| unanswered(send, "a call on a later connection"));
+    std::fs::remove_file(&path).map_err(|e| format!("remove {path}: {e}"))?;
+    absent(&path, "the remove")?;
+    waited.and(later).and(since)
 }
 
 /// One end of a FIFO, opened and its ring page mapped.

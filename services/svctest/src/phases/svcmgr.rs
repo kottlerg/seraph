@@ -1250,6 +1250,7 @@ const SEED_ONLY_NAMES: &[&[u8]] = &[
     ipc::published_names::SVCMGR_GRANT,
     ipc::published_names::VFSD_SWAP,
     ipc::published_names::MEMMGR_SWAP,
+    ipc::published_names::MEMMGR_HOLD,
     ipc::published_names::LOGD_QUERY,
     ipc::published_names::LOGD_FOLLOW,
     ipc::published_names::LOGD_CONTROL,
@@ -1293,7 +1294,8 @@ const PUBLIC_NAMES: &[&[u8]] = &[
 /// cap. svctest's own non-zero seeds show twenty-nine of the refused names
 /// are published; `devmgr.shutdown`, which only pwrmgr seeds, and `devmgr.acpi`,
 /// which only acpid seeds, are published by the same loop as
-/// `devmgr.registry` and `devmgr.bind`, `acpid.power`,
+/// `devmgr.registry` and `devmgr.bind`, `memmgr.hold`, which only crashd
+/// seeds, by the loop that publishes `memmgr.swap`, `acpid.power`,
 /// which only pwrmgr seeds, by the same `provides` loop as `acpid.deny`,
 /// which resolves, and the other
 /// `devmgr.class.*` names by the same class loop as `devmgr.class.serial` and

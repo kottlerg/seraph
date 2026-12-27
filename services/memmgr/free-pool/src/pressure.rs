@@ -115,17 +115,6 @@ impl PressureState
 
 impl PressureBits
 {
-    /// The registration `REGISTER_PRESSURE`'s `data[0]` and `data[1]` ask
-    /// for, the level bits and the draw-room bits; `None`, refused, when the
-    /// level bits are `0` or either mask has a bit above the low 32.
-    #[must_use]
-    pub fn from_words(level: u64, draw_room: u64) -> Option<Self>
-    {
-        let level = u32::try_from(level).ok().filter(|&bits| bits != 0)?;
-        let draw_room = u32::try_from(draw_room).ok()?;
-        Some(Self { level, draw_room })
-    }
-
     /// The bits to send for `signal`: the level bits on a change of level and
     /// the draw-room bits on an opening of the draw room, so a registrant
     /// whose two masks differ tells from a wake which happened; `0` sends
@@ -460,29 +449,6 @@ mod tests
         assert_eq!(pressure_level(Normal, 2 * RESERVE, TOTAL, TOTAL), Critical);
         assert_eq!(pressure_level(Normal, 2 * RESERVE + 1, TOTAL, TOTAL), Low);
         assert_eq!(pressure_level(Normal, LOW, TOTAL, TOTAL), Normal);
-    }
-
-    #[test]
-    fn a_registration_takes_nonzero_level_bits_and_two_32_bit_masks()
-    {
-        assert_eq!(
-            PressureBits::from_words(1, 2),
-            Some(PressureBits {
-                level: 1,
-                draw_room: 2
-            })
-        );
-        // No draw-room bits: openings are not signalled.
-        assert_eq!(
-            PressureBits::from_words(1 << 31, 0),
-            Some(PressureBits {
-                level: 1 << 31,
-                draw_room: 0
-            })
-        );
-        assert_eq!(PressureBits::from_words(0, 2), None);
-        assert_eq!(PressureBits::from_words(1 << 32, 0), None);
-        assert_eq!(PressureBits::from_words(1, 1 << 32), None);
     }
 
     #[test]

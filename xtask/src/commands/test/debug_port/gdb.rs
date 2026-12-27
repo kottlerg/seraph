@@ -81,7 +81,7 @@ const FOLLOWED_MARKER: &str = "[gdbstub] debug port driver at ordinal 1";
 /// `services/drivers/virtio/console/src/main.rs`.
 const PORT_DRIVER_NAME: &str = "/system/services/drivers/virtio-console";
 const PORT_DRIVER_BINARY: &str = "system/services/drivers/virtio-console";
-const PORT_DRIVER_FUNCTION: &str = "<virtio_console::Console>::drain_rx";
+const PORT_DRIVER_FUNCTION: &str = "<virtio_console::Receiver>::drain_rx";
 
 /// Budget for each of the stub's answers in the reconnect and restart rounds.
 const RESTART_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);

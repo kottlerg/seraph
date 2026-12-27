@@ -887,7 +887,7 @@ number of rights it defines:
 | virtio-blk's service and grant endpoints, and svctest's ramdisk | client, a partition or the whole disk (1: mount); region (0); the driver's own threads (0); grant (0) | 4 | 1 |
 | swapd | client (0); redirect (0) | 2 | 0 |
 | pwrmgr, acpid, crashd, framebuffer, input, rtc, hwrng | client (1) | 1 | 1 |
-| serial | client (2: write, read) | 1 | 2 |
+| serial's service endpoint, and its receive side (read alone) | client (2: write, read) | 1 | 2 |
 | timed | client (0) | 1 | 0 |
 
 The widths hold the largest of each with room: 10 kinds of 16, and 11 rights of 12 on an endpoint

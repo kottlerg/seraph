@@ -628,21 +628,17 @@ responsibilities are:
   each class configured with no served driver and each served class no class
   file configured.
 
-  The `block` class's reply is the whole-disk cap carrying `MOUNT_AUTHORITY`,
-  and it reaches only vfsd, through the
-  class SEND init requests for it, and a service whose definition seeds
-  `devmgr.class.block`, which no shipped definition does. The `debug-port`
-  class answers with the debug port: the driver served under that class,
-  which virtio-console declares with an
-  instance limit of 1, so it is bound to the first virtio-console device in
-  PCI order. It serves the serial protocol
-  ([services/drivers/virtio/console/README.md](../../drivers/virtio/console/README.md)),
-  a byte transport apart from the console's UART that a debugger stub owns. Its
-  reply reads and writes the port, so only a service whose definition seeds
-  `devmgr.class.debug-port` reaches it; a further console device is left
-  unbound, and a boot with none has no debug port. Each query looks its class
-  up by slot in the class table devmgr interns the class names into
-  (`devmgr_firmware::classes::Classes`).
+  The `block` class's reply is the whole-disk cap carrying `MOUNT_AUTHORITY`, and it reaches only
+  vfsd, through the class SEND init requests for it, and a service whose definition seeds
+  `devmgr.class.block`, which no shipped definition does. The `debug-port` class answers with the
+  debug port: the driver served under that class, which virtio-console declares with an instance
+  limit of 1, so it is bound to the first virtio-console device in PCI order. It serves the serial
+  protocol ([services/drivers/virtio/console/README.md](../../drivers/virtio/console/README.md)), a
+  byte transport apart from the console's UART that a debugger stub owns. Its reply writes the port
+  and opens its receive side, which reads it, so only a service whose definition seeds
+  `devmgr.class.debug-port` reaches it; a further console device is left unbound, and a boot with
+  none has no debug port. Each query looks its class up by slot in the class table devmgr interns
+  the class names into (`devmgr_firmware::classes::Classes`).
 - **Broker ACPI tables to acpid and the shutdown cap to pwrmgr** — devmgr is the
   sole owner of the ACPI Memory caps and the only service that walks the ACPI
   table tree (RSDP → XSDT). `QUERY_ACPI_TABLE` locates a table by
@@ -892,19 +888,20 @@ is `bind::restart` (`services/devmgr/src/bind.rs`), run by the control thread.
 Every driver bound to a device record serves on an endpoint devmgr creates at the bind; the driver
 is delivered its receive copy, and a client holds a SEND devmgr derives from it at
 `QUERY_DEVICE`, badged with the rights the client may use
-([`devmgr_labels`](../../../shared/ipc/src/devmgr_labels.rs)). No driver but
-`virtio-blk` creates an endpoint of its own; it makes one for each partition grant, a derivation
-child of its service endpoint, so a revoke of the service endpoint takes them too. What a badge
+([`devmgr_labels`](../../../shared/ipc/src/devmgr_labels.rs)). Three drivers create
+endpoints of their own, each a derivation child of the service endpoint, so a revoke of the service
+endpoint takes them too: `virtio-blk` one for each partition grant, and `serial` and
+`virtio-console` one each, the receive side, whose SEND a client asks the driver for. What a badge
 names differs:
 
 | Driver | A client's badge names | A client registers |
 |---|---|---|
 | `virtio-blk` | its rights (`MOUNT_AUTHORITY`); on a partition's SEND, the partition | a partition range, whose badged SEND and grant cap the driver derives (vfsd) |
 | `virtio-input` | its rights (`READ_AUTHORITY`) | nothing |
-| `virtio-console` | its rights | the receive notification (`SERIAL_REGISTER_RX_NOTIFY`) |
+| `virtio-console` | its rights; on the receive side, `READ_AUTHORITY` | the receive notification (`SERIAL_REGISTER_RX_NOTIFY`), on the receive side |
 | `virtio-rng` | its rights (`READ_AUTHORITY`) | nothing |
 | `tpm` | its rights (`READ_AUTHORITY`) | nothing |
-| `serial` | its rights | the receive notification (`SERIAL_REGISTER_RX_NOTIFY`) |
+| `serial` | its rights; on the receive side, `READ_AUTHORITY` | the receive notification (`SERIAL_REGISTER_RX_NOTIFY`), on the receive side |
 | `framebuffer` | its rights (`WRITE_AUTHORITY`) | nothing |
 | `cmos`, `goldfish-rtc` | its rights (`READ_AUTHORITY`) | nothing |
 | `test-dma`, `test-fault` | nothing | nothing |

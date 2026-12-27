@@ -6,10 +6,58 @@
 //! Host-testable logic of the `VirtIO` console driver.
 //!
 //! The driver binary (`main.rs`) owns the device, its two virtqueues, and the
-//! IPC loop. This library holds the byte queue received bytes wait in between
-//! the device's receive buffers and a client's read ([`RxQueue`]).
+//! IPC loops. This library holds the byte queue received bytes wait in between
+//! the device's receive buffers and a client's read ([`RxQueue`]), and the
+//! answer to a write over a transmit queue of one entry ([`write`]).
 
 #![no_std]
+
+/// The device's transmit side, one transmission in flight at a time.
+pub trait Transmit
+{
+    /// Wait until the device has completed the transmission in flight, for a
+    /// bounded time: whether none is in flight now.
+    fn settle(&mut self) -> bool;
+
+    /// Hand `bytes`, not empty, to the device: whether it has them. Called
+    /// only with no transmission in flight.
+    fn send(&mut self, bytes: &[u8]) -> bool;
+}
+
+/// Write `bytes` through `port` and wait until the device has taken them.
+/// Each of the two waits, for an earlier transmission and for this one, has
+/// [`Transmit::settle`]'s bound. An empty write only waits for the one in
+/// flight.
+///
+/// # Errors
+///
+/// The bytes taken, when the device did not complete a transmission in time:
+/// none when it was an earlier one, whose buffer the device still reads, or
+/// all of them when it was this one, which the device still holds and sends
+/// when it goes on.
+pub fn write(port: &mut impl Transmit, bytes: &[u8]) -> Result<(), usize>
+{
+    if !port.settle()
+    {
+        return Err(0);
+    }
+    if bytes.is_empty()
+    {
+        return Ok(());
+    }
+    if !port.send(bytes)
+    {
+        return Err(0);
+    }
+    if port.settle()
+    {
+        Ok(())
+    }
+    else
+    {
+        Err(bytes.len())
+    }
+}
 
 /// A first-in, first-out queue of `N` received bytes.
 ///
@@ -127,7 +175,57 @@ impl<const N: usize> RxQueue<N>
 #[cfg(test)]
 mod tests
 {
+    extern crate std;
+
+    use std::vec::Vec;
+
     use super::*;
+
+    /// A device that completes a transmission only while it is `running`.
+    struct Port
+    {
+        running: bool,
+        in_flight: bool,
+        sent: Vec<Vec<u8>>,
+    }
+
+    impl Transmit for Port
+    {
+        fn settle(&mut self) -> bool
+        {
+            self.in_flight &= !self.running;
+            !self.in_flight
+        }
+
+        fn send(&mut self, bytes: &[u8]) -> bool
+        {
+            assert!(!self.in_flight, "the buffer the device reads was written");
+            self.in_flight = true;
+            self.sent.push(bytes.to_vec());
+            true
+        }
+    }
+
+    // Defect caught: a write that waits for good on a device that completes
+    // none; bytes the device holds reported as not taken, so the client sends
+    // them twice; or a write that overwrites the buffer of one still in flight.
+    #[test]
+    fn a_write_the_device_does_not_complete_is_answered_with_the_bytes_it_took()
+    {
+        let mut port = Port {
+            running: false,
+            in_flight: false,
+            sent: Vec::new(),
+        };
+        assert_eq!(write(&mut port, b""), Ok(()));
+        assert_eq!(write(&mut port, b"abc"), Err(3));
+        assert_eq!(write(&mut port, b"de"), Err(0));
+        assert_eq!(write(&mut port, b""), Err(0));
+        port.running = true;
+        assert_eq!(write(&mut port, b"de"), Ok(()));
+        assert_eq!(write(&mut port, b""), Ok(()));
+        assert_eq!(port.sent, [b"abc".to_vec(), b"de".to_vec()]);
+    }
 
     #[test]
     fn bytes_leave_in_the_order_they_arrived_across_the_wrap()

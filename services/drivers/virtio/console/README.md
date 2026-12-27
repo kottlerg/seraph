@@ -14,8 +14,9 @@ virtio/console/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    ├── lib.rs                 # Received-byte queue (host-tested)
-    └── main.rs                # Driver entry, PCI bring-up, queues, interrupt service, IPC loop
+    ├── lib.rs                 # Received-byte queue and a write's waits and answer (host-tested)
+    └── main.rs                # Driver entry, PCI bring-up, queues, interrupt service, and the
+                               # threads that serve the two endpoints
 ```
 
 ---
@@ -32,7 +33,8 @@ driver from the rootfs (`/system/services/drivers/virtio-console`) through its `
 subtree cap, in the same drivers-directory pass as the virtio-input drivers (see
 [docs/device-management.md](../../../../docs/device-management.md)). A further console device
 is left unbound. The driver reports `DRIVER_READY` on its devmgr query endpoint once its device
-is set up, immediately before its service loop, and devmgr serves its endpoint only after that
+is set up and its receive side is served, immediately before it serves the service endpoint, and
+devmgr serves its endpoint only after that
 report. Devmgr owns the service endpoint and mints a `WRITE_AUTHORITY | READ_AUTHORITY`-badged
 SEND cap on it only through `devmgr_labels::QUERY_DEVICE` on the `debug-port` class SEND, which
 only a service whose definition seeds the seed-only `devmgr.class.debug-port` name holds (see
@@ -40,9 +42,14 @@ only a service whose definition seeds the seed-only `devmgr.class.debug-port` na
 whose machine presents no console device, every boot that does not ask for the debug port, has
 no debug port.
 
+The driver serves two endpoints, as the serial driver does
+([services/drivers/serial/README.md](../../serial/README.md) § Endpoint): the service endpoint, on
+the main thread, and a receive side it makes beneath the service endpoint in the derivation tree, on
+a thread of its own, so a read is answered while a write waits for the device.
+
 The driver declares itself undebuggable to procmgr (`procmgr_labels::DECLARE_NO_DEBUG`) first
 thing, before its bootstrap and before it spawns a thread: the GDB stub reaches its host through
-this driver for every packet, so a stub attached to it would stop the thread it then waits on.
+this driver for every packet, so a stub attached to it would stop the threads it then waits on.
 procmgr then refuses an attach to it, and its faults go unreported
 ([procmgr IPC Interface](../../../procmgr/docs/ipc-interface.md) § Label 21: `DECLARE_NO_DEBUG`).
 
@@ -59,24 +66,29 @@ intent; not yet implemented.
 
 ## Messages
 
-The three operations of the serial protocol, with the labels, wire shapes, and request gate
-(`serial_labels::TABLE`) [services/drivers/serial/README.md](../../serial/README.md) § Messages
-specifies:
+The operations of the serial protocol, with the labels, wire shapes, endpoints, and request gate
+(`serial_labels::TABLE` on the service endpoint, `RECEIVE_TABLE` on the receive side)
+[services/drivers/serial/README.md](../../serial/README.md) § Messages specifies:
 
 - `SERIAL_WRITE_BYTES` sends the bytes through the transmit queue and replies once the device
   has taken them, with `SERIAL_WRITE_SENT` or without: the driver ignores the flag, since its
-  reply already waits for the device. The wait has no bound of its
-  own, so it never replies `STALLED`, as a UART's wait for its transmit register
-  has none. QEMU's `virtconsole` port completes each transmission at once and drops the bytes
+  reply already waits for the device. The device has `serial_labels::TX_STALL_MS` (1000 ms) to
+  return the buffer; past it the write is answered `STALLED` with the count of its bytes the driver
+  took, all of them: they are in the buffer, which stays lent to the device and untouched until the
+  device returns it. The next write waits for that first, for the same bound, and is answered
+  `STALLED` with a count of 0 when the device still holds it. A write of no bytes only waits for the
+  write before it. QEMU's `virtconsole` port completes each transmission at once and drops the bytes
   its host end cannot take then (no client connected, or the client's socket buffer full),
   since QEMU holds bytes back only for a port other than port 0, which needs
   `VIRTIO_CONSOLE_F_MULTIPORT`; a host client that reads as the bytes arrive loses none.
+- `SERIAL_OPEN_RECEIVE` replies with a capability on the receive side.
 - `SERIAL_READ_BYTES` replies at once with the bytes received and not yet read, up to 512,
   possibly none.
 - `SERIAL_REGISTER_RX_NOTIFY` has the interrupt-service thread signal the client's notification
   on each interrupt of the device from then on, replacing an earlier registration. It replies
-  `REGISTER_FAILED` when the driver has no interrupt or no notification came; the client's
-  bounded wait then polls.
+  `REGISTER_FAILED`, and keeps the earlier registration, when the driver has no interrupt, no cap
+  came, or the cap is not a notification with the `NOTIFY` right; the client's bounded wait then
+  polls.
 
 ---
 
@@ -91,13 +103,17 @@ devmgr returns, never with a physical address
 ([docs/device-management.md](../../../../docs/device-management.md#dma-authorisation)
 § DMA Authorisation).
 
+The receive thread alone owns the receive queue and its buffers, and the main thread the transmit
+queue and its buffer.
+
 - **Receive.** Eight 512-byte buffers (fewer when the device's queue is smaller) are posted
   device-writable. A read moves each filled buffer's bytes, its device-written length clamped
   to the buffer, into a 1024-byte queue and re-posts the buffer, then replies from the queue. A
   filled buffer is taken only while the queue has room for all of it, so no received byte is
   dropped: while no client reads, the buffers stay with the device and it stops taking input.
 - **Transmit.** One write is in flight at a time, through a one-entry transmit queue; a write
-  waits for its completion before it replies.
+  waits up to `TX_STALL_MS` for its completion before it replies, and a buffer the device has not
+  returned is written again only once it has (§ Messages).
 
 With an interrupt, an interrupt-service thread is the only waiter on the notification bound to
 it. It runs virtio-core's `isr::serve_interrupts`: on the wired line it reads the ISR and

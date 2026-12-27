@@ -18,7 +18,7 @@
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-use ipc::{IpcMessage, input_errors, input_labels, keysym, serial_errors, serial_labels};
+use ipc::{IpcMessage, input_labels, keysym, serial_labels};
 
 use crate::Msg;
 use device_tracker::{Device, Driver};
@@ -69,25 +69,20 @@ pub fn keyboard_loop(device: &Device, first: Driver, tx: &Sender<Msg>)
     {
         let req = IpcMessage::new(input_labels::INPUT_READ_EVENTS);
         // SAFETY: ipc_buf is this thread's kernel-registered IPC buffer.
-        let reply = match unsafe { ipc::ipc_call(driver.cap, &req, ipc_buf) }
+        let reply = unsafe { ipc::ipc_call(driver.cap, &req, ipc_buf) };
+        let Some(events) = reply
+            .as_ref()
+            .ok()
+            .and_then(|reply| input_labels::read_reply(reply).ok())
+        else
         {
-            Ok(reply) if reply.label == input_errors::SUCCESS => reply,
-            _ =>
-            {
-                driver = after_failure(device, driver, "INPUT_READ_EVENTS", &mut logged);
-                continue;
-            }
+            driver = after_failure(device, driver, "INPUT_READ_EVENTS", &mut logged);
+            continue;
         };
-        // The count is an external (wire) value; clamp it to the ABI maximum so
-        // a misbehaving driver cannot drive an out-of-bounds word index.
-        let count = usize::try_from(reply.word(0))
-            .unwrap_or(0)
-            .min(keysym::INPUT_MAX_EVENTS_PER_READ);
         let mut bytes = Vec::new();
-        // The events ride words 1..=count, after the count in word 0.
-        for word in 1..=count
+        for &[event] in events
         {
-            let (ks, _mods, pressed) = keysym::unpack_event(reply.word(word));
+            let (ks, _mods, pressed) = keysym::unpack_event(event);
             // Act on key-down only; the matching release would double every key.
             if !pressed || is_modifier(ks)
             {
@@ -103,10 +98,12 @@ pub fn keyboard_loop(device: &Device, first: Driver, tx: &Sender<Msg>)
 }
 
 /// Wake on serial receive interrupts and forward incoming UART bytes as
-/// [`Msg::Input`]. Registers a notification with the current serial driver,
-/// `first` at the start, and again with each driver that replaces it, then
-/// loops: drain everything available via `SERIAL_READ_BYTES`, then wait on
-/// the notification with a bounded timeout (see [`SERIAL_RX_POLL_MS`]).
+/// [`Msg::Input`]. Opens the receive side of the current serial driver,
+/// `first` at the start, and of each driver that replaces it, registers a
+/// notification there ([`serial_labels::ReceiveSide`]), then loops: drain
+/// everything available, then wait on the notification with a bounded
+/// timeout (see [`SERIAL_RX_POLL_MS`]). A refused registration is not fatal:
+/// the bounded wait then degrades to timed polling.
 /// Received bytes are raw — the consumer's line discipline already handles CR,
 /// DEL/BS, and printables, so no decoding is needed here. Returns (ending the
 /// thread) only on a failure to create the notification or a closed channel.
@@ -119,8 +116,7 @@ pub fn serial_loop(device: &Device, first: Driver, tx: &Sender<Msg>)
         return;
     }
 
-    // Notification the driver kicks on receive-data-ready; each driver is sent
-    // a copy (`register_rx_notify`).
+    // Notification the driver kicks on receive-data-ready.
     let Some(notif) =
         std::os::seraph::object_slab_retype(std::os::seraph::NOTIFICATION_RETYPE_BYTES, |slab| {
             syscall::cap_create_notification(slab).ok()
@@ -131,36 +127,23 @@ pub fn serial_loop(device: &Device, first: Driver, tx: &Sender<Msg>)
         return;
     };
     let mut driver = first;
-    register_rx_notify(driver.cap, notif, ipc_buf);
+    let mut receive_side = serial_labels::ReceiveSide::new(notif);
+    let mut buf = [0u8; serial_labels::MESSAGE_BYTES];
     let mut logged = None;
     loop
     {
         // Drain everything currently buffered before sleeping.
         loop
         {
-            let req = IpcMessage::new(serial_labels::SERIAL_READ_BYTES);
             // SAFETY: ipc_buf is this thread's kernel-registered IPC buffer.
-            let reply = match unsafe { ipc::ipc_call(driver.cap, &req, ipc_buf) }
+            let read =
+                unsafe { receive_side.read((driver.cap, driver.generation), &mut buf, ipc_buf) };
+            let Some(run) = read.and_then(|count| buf.get(..count))
+            else
             {
-                Ok(reply) if reply.label & 0xFFFF == serial_errors::SUCCESS => reply,
-                _ =>
-                {
-                    let next = after_failure(device, driver, "SERIAL_READ_BYTES", &mut logged);
-                    if next.generation != driver.generation
-                    {
-                        // The new instance holds no registration of the dead one's.
-                        register_rx_notify(next.cap, notif, ipc_buf);
-                    }
-                    driver = next;
-                    continue;
-                }
+                driver = after_failure(device, driver, "SERIAL_READ_BYTES", &mut logged);
+                continue;
             };
-            // Count rides bits 16-31 of the reply label; bytes are packed in the
-            // data words. Clamp to the byte view so a misbehaving driver cannot
-            // over-read.
-            let count = ((reply.label >> 16) & 0xFFFF) as usize;
-            let bytes = reply.data_bytes();
-            let run = bytes.get(..count).unwrap_or(bytes);
             if run.is_empty()
             {
                 break;
@@ -173,28 +156,6 @@ pub fn serial_loop(device: &Device, first: Driver, tx: &Sender<Msg>)
         // Block until the next RX interrupt, bounded so an edge-triggered miss
         // (or a missing IRQ) is recovered by the next drain.
         let _ = syscall::notification_wait_timeout(notif, SERIAL_RX_POLL_MS);
-    }
-}
-
-/// Register a copy of `notif` with the serial driver `cap` as its receive
-/// notification. A refusal (`REGISTER_FAILED`: the driver holds no IRQ) or a
-/// failed call is not fatal: the bounded wait of [`serial_loop`] then
-/// degrades to timed polling.
-fn register_rx_notify(cap: u64, notif: u64, ipc_buf: *mut u64)
-{
-    // IPC moves caps, so a derived copy is sent and `notif` kept to wait on.
-    if let Ok(notif_send) = syscall::cap_derive(notif, syscall::RIGHTS_ALL)
-    {
-        let req = IpcMessage::builder(serial_labels::SERIAL_REGISTER_RX_NOTIFY)
-            .cap(notif_send)
-            .build();
-        // SAFETY: ipc_buf is this thread's kernel-registered IPC buffer.
-        let _ = unsafe { ipc::ipc_call(cap, &req, ipc_buf) };
-        // The copy is gone whatever the outcome: one the call moved has a
-        // stale handle, whose delete fails, and one a failed call or a
-        // refused transfer left here is freed (docs/ipc-design.md § Message
-        // Format).
-        let _ = syscall::cap_delete(notif_send);
     }
 }
 

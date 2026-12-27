@@ -1562,8 +1562,8 @@ value_enum! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum TestCase
     {
-        /// Keyboard and serial input through the terminal, and keyboard input
-        /// again after a restart of the input driver.
+        /// Keyboard and serial input through the terminal, and each again
+        /// after a restart of its driver.
         Terminal,
         /// The kernel's randomized layout differs between boots, and the
         /// `nokaslr` knob gives the deterministic one.

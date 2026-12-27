@@ -7,17 +7,12 @@
 //!
 //! A write waits on the transmitter twice: for room in the transmit ring,
 //! and, when the write asks for it, for its bytes to leave the UART. Either
-//! wait ends once the transmitter has made no progress for [`TX_STALL_MS`]:
+//! wait ends once the transmitter has made no progress for a bound
+//! (`ipc::serial_labels::TX_STALL_MS`):
 //! a UART that takes no byte (a wedged device, or a transmitter thread a
 //! debugger stopped) holds a writer for that long at most, and a transmitter
 //! that is merely slow (a long queue at a low baud) holds it as long as it
 //! keeps taking bytes.
-
-/// Milliseconds a write waits on a transmitter that makes no progress
-/// before it is refused (`serial_errors::STALLED`): logd's sink stall bound
-/// (`SINK_STALL_MS`), so a stalled UART is reported by the driver no later
-/// than logd would give up on it (`docs/limits.md`).
-pub const TX_STALL_MS: u64 = 1000;
 
 /// A wait that ends once the progress count it watches has not moved for its
 /// bound. Times are milliseconds on any monotonic clock.

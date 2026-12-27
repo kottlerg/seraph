@@ -485,14 +485,13 @@ impl RngRuntime
         true
     }
 
-    /// Wait up to [`READ_WAIT`] for the posted buffer to complete. Returns the
-    /// device's written length and the posted length, or `None` at the bound,
-    /// with the buffer still posted. A used element or index `poll_used`
+    /// Wait until [`READ_WAIT`] past `start` for the posted buffer to complete.
+    /// Returns the device's written length and the posted length, or `None` at
+    /// the bound, with the buffer still posted. A used element or index `poll_used`
     /// refuses (an id heading no outstanding chain, or an index past the
     /// outstanding chains) frees nothing and is passed over.
-    fn wait_completion(&mut self) -> Option<(u32, u32)>
+    fn wait_completion(&mut self, start: Instant) -> Option<(u32, u32)>
     {
-        let start = Instant::now();
         loop
         {
             if let Ok(Some((_head, written))) = self.vq.poll_used()
@@ -529,6 +528,32 @@ impl RngRuntime
     }
 }
 
+/// One read's turns on the request buffer ([`virtio_rng::fill`]), all within
+/// [`READ_WAIT`] of its start.
+struct ReadTurns<'a>
+{
+    rt: &'a mut RngRuntime,
+    start: Instant,
+}
+
+impl virtio_rng::RequestBuffer for ReadTurns<'_>
+{
+    fn post(&mut self, asked: usize) -> bool
+    {
+        self.rt.post(asked)
+    }
+
+    fn wait(&mut self) -> Option<(u32, u32)>
+    {
+        self.rt.wait_completion(self.start)
+    }
+
+    fn pause(&mut self)
+    {
+        std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
+    }
+}
+
 /// Reply `label` with no data.
 fn reply_status(label: u64, reply: &mut Reply)
 {
@@ -538,7 +563,7 @@ fn reply_status(label: u64, reply: &mut Reply)
 /// Handle `READ`: post the request buffer (or keep the one an earlier read
 /// left posted), wait for the device to fill it, and reply with at most
 /// `asked` of its bytes, or `NOT_READY` when the device fills nothing in
-/// time.
+/// time ([`virtio_rng::fill`]).
 fn handle_read(rt: &mut RngRuntime, asked: usize, reply: &mut Reply)
 {
     if asked == 0
@@ -546,18 +571,16 @@ fn handle_read(rt: &mut RngRuntime, asked: usize, reply: &mut Reply)
         reply_bytes(&[], reply);
         return;
     }
-    if !rt.post(asked)
-    {
-        reply_status(hwrng_errors::NOT_READY, reply);
-        return;
-    }
-    let Some((written, posted)) = rt.wait_completion()
+    let mut turns = ReadTurns {
+        rt,
+        start: Instant::now(),
+    };
+    let Some(len) = virtio_rng::fill(&mut turns, asked)
     else
     {
         reply_status(hwrng_errors::NOT_READY, reply);
         return;
     };
-    let len = virtio_rng::delivered_len(written, posted, asked);
     let mut bytes = [0u8; MAX_READ_BYTES];
     rt.take_bytes(&mut bytes, len);
     reply_bytes(bytes.get(..len).unwrap_or_default(), reply);

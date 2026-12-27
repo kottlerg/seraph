@@ -24,8 +24,11 @@
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
+use crate::IpcMessage;
 use crate::badge::{Kind, Rights};
-use crate::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
+use crate::gate::{BadgeLayout, Count, Need, REQUEST_REFUSED, Row, Table, WHOLE_LABEL};
+use crate::keysym::INPUT_MAX_EVENTS_PER_READ;
+use crate::reply::{self, Fault};
 
 /// Read a batch of pending keyboard events (blocking).
 ///
@@ -40,7 +43,7 @@ use crate::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
 /// (`1..=INPUT_MAX_EVENTS_PER_READ`); `word[1 + i]` = event `i` packed via
 /// [`super::keysym::pack_event`] (keysym in bits 0-31, modifier mask in
 /// bits 32-62, press/release in bit 63). Consumers decode with
-/// [`super::keysym::unpack_event`].
+/// [`super::keysym::unpack_event`], after [`read_reply`] has judged the reply.
 pub const INPUT_READ_EVENTS: u64 = 1;
 
 /// Right of a client badge on an input driver's service endpoint, right 0 of
@@ -84,10 +87,47 @@ const _: () = core::assert!(
     "an input label has no row, or a row no label"
 );
 
+/// The packed events of `reply`, an input driver's answer to an
+/// [`INPUT_READ_EVENTS`]: 1 to [`INPUT_MAX_EVENTS_PER_READ`] items of one word.
+///
+/// # Errors
+///
+/// [`Fault::Refused`] for a bare [`REQUEST_REFUSED`], [`Fault::Malformed`] for
+/// any other reply that is not such a batch; every capability the reply
+/// delivered is deleted first.
+pub fn read_reply(reply: &IpcMessage) -> Result<&[[u64; 1]], Fault>
+{
+    read_reply_with(reply, |cap| {
+        // A delete that fails leaves nothing the client can act on: the slot
+        // is already empty or the CSpace gone.
+        let _ = syscall::cap_delete(cap);
+    })
+}
+
+/// [`read_reply`], deleting each capability of a reply it does not take with
+/// `delete`.
+pub(crate) fn read_reply_with(
+    reply: &IpcMessage,
+    delete: impl FnMut(u64),
+) -> Result<&[[u64; 1]], Fault>
+{
+    let events = reply::take_items_with::<1>(reply, &[REQUEST_REFUSED], delete)?;
+    // A batch the gate took carried no capability.
+    if (1..=INPUT_MAX_EVENTS_PER_READ).contains(&events.len())
+    {
+        Ok(events)
+    }
+    else
+    {
+        Err(Fault::Malformed)
+    }
+}
+
 #[cfg(kani)]
 mod proofs
 {
-    //! The endpoint's gate table, through `property::request_gate_holds`.
+    //! The endpoint's gate table, through `property::request_gate_holds`, and
+    //! the read of a batch of events.
 
     use crate::property;
 
@@ -108,6 +148,17 @@ mod proofs
             kani::any(),
             kani::any(),
         );
+    }
+
+    /// A read's reply of any label, capability set and up to 6 data words is
+    /// taken as the batch its count and words are, or not at all, its
+    /// capabilities deleted. The longest loop is the walk of the 6 data words,
+    /// so an unwind bound of 10 covers it.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_read_reply_is_taken_as_its_events_or_not_at_all()
+    {
+        property::drivers::input_reply_holds(&property::any_message::<6>());
     }
 }
 
@@ -147,5 +198,42 @@ mod tests
             TABLE.admit(INPUT_READ_EVENTS + 1, holder, 0, 0),
             Err(Refusal::UnknownLabel)
         );
+    }
+
+    // Defect caught: the capabilities of a driver's reply left in the client's
+    // CSpace, or an empty batch, or one past the most a read answers, taken.
+    #[test]
+    fn a_batch_is_one_to_the_most_events_and_no_capability()
+    {
+        extern crate std;
+
+        let batch = |events: usize, caps: &[u64]| {
+            let words = [events as u64; INPUT_MAX_EVENTS_PER_READ + 2];
+            caps.iter()
+                .fold(
+                    IpcMessage::builder(0).words(0, &words[..=events]),
+                    |b, &c| b.cap(c),
+                )
+                .build()
+        };
+        let most = INPUT_MAX_EVENTS_PER_READ;
+        let cases = [
+            (batch(1, &[]), Ok(1)),
+            (batch(most, &[]), Ok(most)),
+            (batch(0, &[]), Err(Fault::Malformed)),
+            (batch(most + 1, &[]), Err(Fault::Malformed)),
+            (batch(1, &[7, 8]), Err(Fault::Malformed)),
+            (
+                IpcMessage::new(REQUEST_REFUSED),
+                Err(Fault::Refused(REQUEST_REFUSED)),
+            ),
+        ];
+        for (msg, expected) in cases
+        {
+            let mut deleted = std::vec::Vec::new();
+            let got = read_reply_with(&msg, |cap| deleted.push(cap)).map(<[[u64; 1]]>::len);
+            assert_eq!(got, expected, "{:?}", msg.words());
+            assert_eq!(deleted, msg.caps(), "{:?}", msg.words());
+        }
     }
 }

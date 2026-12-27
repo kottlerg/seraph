@@ -253,7 +253,8 @@ service executes as built, since procmgr verified it.
   (`services/sessiond/src/logd.rs`;
   [services/logd/docs/ipc-interface.md](../services/logd/docs/ipc-interface.md) § Endpoint).
 - A device driver checks every request on its service endpoint against its class's constant table,
-  through the same gate before any handler runs: a serial driver `serial_labels::TABLE`
+  through the same gate before any handler runs: a serial driver `serial_labels::TABLE`, and
+  `RECEIVE_TABLE` on the receive side it makes beneath that endpoint
   (`services/drivers/serial/src/main.rs`, `services/drivers/virtio/console/src/main.rs`), the
   framebuffer driver `fb_labels::TABLE` (`services/drivers/framebuffer/src/main.rs`), an RTC driver
   `rtc_labels::TABLE` (`services/drivers/cmos/src/main.rs`,
@@ -261,13 +262,17 @@ service executes as built, since procmgr verified it.
   (`services/drivers/virtio/input/src/main.rs`), an entropy driver `hwrng_protocol::TABLE`
   (`services/drivers/tpm/src/main.rs`, `services/drivers/virtio/rng/src/main.rs`) and the block
   driver `blk_labels::TABLE` (`services/drivers/virtio/blk/src/main.rs`). A write to a serial port
-  or the framebuffer needs the class's write right, and a read of a device its read right. The block
-  driver checks the requests on each partition grant's endpoint against the same table, moves data
-  only on the badge of a region it registered, registers a partition only for a badge that carries
-  `blk_labels::MOUNT_AUTHORITY`, and ends a partition grant only on the grant cap that registration
-  returned, which the partition's holder never has. The requests of its own sweeper thread come on
-  a badge of a kind no client's capability carries, against `SWEEP_TABLE`
-  (`services/drivers/virtio/blk/src/lib.rs`).
+  or the framebuffer needs the class's write right, and a read of a device its read right. No write
+  delays a read on the receive side, except on a serial driver without its interrupt line, by one
+  write at most. The service endpoint is one queue, though, so a holder of the serial write right
+  (logd, the terminal and svcmgr in a default image) that keeps writes waiting delays logd's lines
+  and the opening of a receive side by the time those writes take, each ended after
+  `serial_labels::TX_STALL_MS` without progress. The block driver checks the requests on each
+  partition grant's endpoint against the same table, moves data only on the badge of a region it
+  registered, registers a partition only for a badge that carries `blk_labels::MOUNT_AUTHORITY`, and
+  ends a partition grant only on the grant cap that registration returned, which the partition's
+  holder never has. The requests of its own sweeper thread come on a badge of a kind no client's
+  capability carries, against `SWEEP_TABLE` (`services/drivers/virtio/blk/src/lib.rs`).
 - The test fixtures that serve an endpoint, which no default image holds, check their requests the
   same way: `stopsrc`, `memhog` and `crasher` against `stopsrc_labels::TABLE`,
   `memhog_labels::TABLE` and `restart_probe_labels::TABLE` (`services/fixtures/service-modes/src`),
@@ -748,6 +753,9 @@ service executes as built, since procmgr verified it.
   `MAKE_RESIDENT` and `MAKE_PRIVATE` replies (`shared/ipc/src/procmgr_debug_client.rs`); a pull
   request whose change can affect it runs it locally (`cargo xtask fuzz ipc`), as it runs
   `hwrng-protocol`, and `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`.
+  The same target reads the table of a serial driver's receive side
+  (`serial_labels::RECEIVE_TABLE`), a serial client's read of a write's reply
+  (`serial_labels::write_reply`) and an input client's of its events (`input_labels::read_reply`).
 - The `proofs` modules of `shared/ipc/src` prove the same decoders, but for those the gaps below
   name: a record and a history reply by their steps (each field at any offset of a payload past its
   longest key, and its length prefixes and each entry at any offset of any payload or reply) and

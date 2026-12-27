@@ -17,18 +17,24 @@
 //! real-logd and every other writer reach it via
 //! [`serial_labels::SERIAL_WRITE_BYTES`]; the terminal reads input via
 //! [`serial_labels::SERIAL_READ_BYTES`], waking on the notification it
-//! registers through [`serial_labels::SERIAL_REGISTER_RX_NOTIFY`].
+//! registers through [`serial_labels::SERIAL_REGISTER_RX_NOTIFY`]. Those two
+//! are served on the receive side, an endpoint of the driver's own
+//! ([`receive_side`]) that a client asks for on the service endpoint
+//! ([`serial_labels::SERIAL_OPEN_RECEIVE`]).
 //!
 //! With the UART's line, the driver is interrupt-driven: the main thread is
-//! the transmitter, the only thread that touches the UART, and
-//! [`SERVICE_THREADS`] service threads serve the endpoint. A write is
+//! the transmitter, the only thread that touches the UART,
+//! [`SERVICE_THREADS`] service threads serve the service endpoint, and one
+//! more thread, which never waits on the transmitter, the receive side. A
+//! write is
 //! copied into the transmit ring and answered; the transmit interrupt drains
 //! the ring into the UART's FIFO. Received bytes are moved into the receive
 //! ring on the receive interrupt, and a read takes them from there. So no
 //! request waits on the UART except a write that asks to
 //! ([`serial_labels::SERIAL_WRITE_SENT`]) or that finds the ring full, and
-//! a read never waits behind a write. Without the line the driver is polled:
-//! one thread serves the endpoint and writes and reads the UART itself
+//! a read never waits behind a write, however many wait. Without the line the
+//! driver is polled: one thread serves both endpoints in turn, and writes and
+//! reads the UART itself, so a read waits for one write at most
 //! (`services/drivers/serial/README.md` § Transmit and receive).
 //!
 //! Unlike the sibling RTC drivers, this driver MUST NOT call
@@ -50,11 +56,12 @@ use std::time::{Duration, Instant};
 use arch::current::{Uart, serial_init};
 use driver_binding::resources::{self, PlatformDelivery};
 use ipc::gate::{Admitted, gate};
-use ipc::serve::{Reply, next_request};
+use ipc::serial_labels::{MESSAGE_BYTES, TX_STALL_MS};
+use ipc::serve::{Reply, next_request, next_request_timeout};
 use ipc::{IpcMessage, serial_errors, serial_labels};
 use serial::ring::{self, Consumer, Producer, RX_RING_BYTES, Ring, TX_RING_BYTES};
 use serial::uart::{self, Cause};
-use serial::wait::{StallWatch, TX_STALL_MS};
+use serial::wait::StallWatch;
 use std::os::seraph::startup_info;
 
 // ── Declaration ────────────────────────────────────────────────────────────
@@ -81,17 +88,13 @@ driver_binding::driver_declaration!(driver_binding::decl::Declaration {
 
 // ── Constants ──────────────────────────────────────────────────────────────
 
-/// The most bytes one serial-protocol message carries either way:
-/// `MSG_DATA_WORDS_MAX` words of 8 bytes. A read drains at most this many;
-/// a caller drains more with further reads.
-const MAX_MESSAGE_BYTES: usize = syscall_abi::MSG_DATA_WORDS_MAX * 8;
-
 /// Service threads of the interrupt-driven driver. A write can wait on the
 /// transmitter (a `SERIAL_WRITE_SENT` write, or one that finds the ring
 /// full), so a thread is kept for each writer that does so in a running
-/// system, logd's serial writer and the terminal's output, and one more, so
-/// a read finds a thread free while both wait.
-const SERVICE_THREADS: usize = 3;
+/// system, logd's serial writer and the terminal's output. Further writes
+/// wait in the service endpoint's queue; the receive side has a thread of its
+/// own.
+const SERVICE_THREADS: usize = 2;
 
 /// The bit the kernel sets on the transmitter's notification when the UART's
 /// line fires (`SYS_IRQ_REGISTER`).
@@ -122,7 +125,8 @@ const IIR_READS: usize = 32;
 /// transmitter.
 static TX_RING: Ring<TX_RING_BYTES> = Ring::new();
 
-/// The receive ring: filled by the transmitter, read by the service threads.
+/// The receive ring: filled by the transmitter, read by the receive side's
+/// thread.
 static RX_RING: Ring<RX_RING_BYTES> = Ring::new();
 
 // ── Bootstrap ──────────────────────────────────────────────────────────────
@@ -157,48 +161,28 @@ fn create_notification() -> Option<u64>
     })
 }
 
-// ── Requests ───────────────────────────────────────────────────────────────
-
-/// The status and the bytes taken of the write `admitted` asks for, made by
-/// `write`, which takes the bytes and whether to wait until they have left the
-/// UART (`SERIAL_WRITE_SENT`); a refusal to read the request takes none.
-fn serve_write(
-    admitted: &Admitted<'_, serial_labels::Op>,
-    write: impl FnOnce(&[u8], bool) -> (u64, usize),
-) -> IpcMessage
+/// Make the receive side, the endpoint the read operations are served on,
+/// beneath the driver's service endpoint in the derivation tree
+/// (`SYS_CAP_CREATE`'s anchor), so devmgr's revoke of the service endpoint at
+/// the driver's withdrawal takes it and every client's SEND on it.
+fn receive_side(service_ep: u64) -> Option<u64>
 {
-    write_reply(match serial_labels::decode_write(admitted)
-    {
-        Ok(request) => write(request.bytes, request.sent),
-        Err(code) => (code, 0),
+    std::os::seraph::object_slab_retype(std::os::seraph::endpoint_retype_bytes()?, |slab| {
+        syscall::cap_create_endpoint_anchored(slab, service_ep).ok()
     })
 }
 
-/// The notification an RX-notify registration `admitted` carries, 0 when its
-/// transfer delivered none.
-fn rx_notification(admitted: &Admitted<'_, serial_labels::Op>) -> u64
+/// The driver's two endpoints.
+#[derive(Clone, Copy)]
+struct Endpoints
 {
-    admitted.caps().first().copied().unwrap_or(0)
+    /// The service endpoint: writes, and requests for the receive side.
+    service: u64,
+    /// The receive side: reads and RX-notify registrations.
+    receive: u64,
 }
 
-/// The reply to a read that took `bytes`.
-fn read_reply(bytes: &[u8]) -> IpcMessage
-{
-    // At most MAX_MESSAGE_BYTES, so the count fits the label's 16 bits.
-    IpcMessage::builder(serial_errors::SUCCESS | ((bytes.len() as u64) << 16))
-        .bytes(0, bytes)
-        .build()
-}
-
-/// Whether `cap` is a notification the driver may signal: the check that
-/// keeps a stray cap from standing as a client's RX notification.
-fn signalable_notification(cap: u64) -> bool
-{
-    syscall::cap_info(cap, syscall_abi::CAP_INFO_TAG_RIGHTS).is_ok_and(|word| {
-        (word >> 32) & 0xFF == u64::from(syscall_abi::CAP_TAG_NOTIFICATION)
-            && word & syscall_abi::RIGHTS_NTF_NOTIFY != 0
-    })
-}
+// ── Progress ───────────────────────────────────────────────────────────────
 
 /// The transmit ring's progress count: the bytes it has handed to the UART
 /// plus those known to have left it. A wait on the transmitter is bounded by
@@ -216,18 +200,16 @@ fn elapsed_ms(start: Instant) -> u64
 
 // ── Interrupt-driven: shared state ─────────────────────────────────────────
 
-/// What the transmitter and the service threads share, for the driver's
-/// life.
+/// What the transmitter, the service threads and the receive side's thread
+/// share, for the driver's life.
 struct Shared
 {
     /// The transmit ring's producer. A write holds it while it appends, and
     /// while it waits for room, so writes enter the ring whole and in the
     /// order they took it.
     tx: Mutex<Producer<'static, TX_RING_BYTES>>,
-    /// The receive ring's consumer. A read holds it while it takes.
-    rx: Mutex<Consumer<'static, RX_RING_BYTES>>,
     /// The transmitter's notification: the UART's line sets [`IRQ_BIT`], a
-    /// service thread [`KICK_BIT`].
+    /// thread that serves a request [`KICK_BIT`].
     transmitter: u64,
     /// Each service thread's notification while it waits on the
     /// transmitter, else 0; the transmitter signals each one set when it
@@ -479,7 +461,16 @@ impl Transmitter
     }
 }
 
-// ── Interrupt-driven: the service threads ──────────────────────────────────
+// ── Interrupt-driven: the threads that serve requests ──────────────────────
+
+impl Shared
+{
+    /// Have the transmitter look at the rings.
+    fn kick(&self)
+    {
+        let _ = syscall::notification_send(self.transmitter, KICK_BIT);
+    }
+}
 
 /// One service thread of the interrupt-driven driver.
 struct Server
@@ -496,8 +487,8 @@ struct Server
 
 impl Server
 {
-    /// Serve the endpoint for the driver's life.
-    fn run(&self, service_ep: u64) -> !
+    /// Serve the service endpoint for the driver's life.
+    fn run(&self, endpoints: Endpoints) -> !
     {
         let ipc_buf = std::os::seraph::current_ipc_buf();
         // No diagnostic hook: a line logged here would be written back
@@ -509,7 +500,7 @@ impl Server
         loop
         {
             // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-            let msg = match unsafe { next_request(service_ep, &mut reply, ipc_buf) }
+            let msg = match unsafe { next_request(endpoints.service, &mut reply, ipc_buf) }
             {
                 Ok(msg) => msg,
                 Err(e) =>
@@ -519,47 +510,26 @@ impl Server
                 }
             };
             guard.on_success();
-            reply.set(match gate(&serial_labels::TABLE, &msg)
-            {
-                Ok(admitted) => self.serve(&admitted),
-                Err(refused) => refused.reply(),
+            serial_labels::serve(&msg, endpoints.receive, &mut reply, |write| {
+                self.write(write)
             });
-        }
-    }
-
-    /// Serve the request `admitted`, and return its reply.
-    fn serve(&self, admitted: &Admitted<'_, serial_labels::Op>) -> IpcMessage
-    {
-        match admitted.op()
-        {
-            serial_labels::Op::Write =>
-            {
-                serve_write(admitted, |bytes, sent| self.write(bytes, sent))
-            }
-            serial_labels::Op::Read => self.read(),
-            serial_labels::Op::RegisterRxNotify =>
-            {
-                self.register_rx_notify(rx_notification(admitted))
-            }
         }
     }
 
     /// Append `bytes` to the transmit ring, waiting for room, and kick the
     /// transmitter. With `sent`, wait further until the bytes have left
-    /// the UART. `STALLED` when a wait sees the transmitter make no progress
-    /// for [`TX_STALL_MS`]: the bytes were not appended (the ring stayed
-    /// full), or, with `sent`, they are queued and not yet seen to leave.
-    /// Returns the status and the bytes taken: none or all of them.
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "`sent` is the request's SERIAL_WRITE_SENT bit, data the caller sent"
-    )]
+    /// the UART. `Err` with the bytes taken when a wait sees the transmitter
+    /// make no progress for [`TX_STALL_MS`]: none, since the ring stayed full,
+    /// or, with `sent`, all of them, queued and not yet seen to leave.
     #[expect(
         clippy::significant_drop_tightening,
         reason = "the producer guard is held over the wait for room, so writes enter the ring \
                   in the order they took it"
     )]
-    fn write(&self, bytes: &[u8], sent: bool) -> (u64, usize)
+    fn write(
+        &self,
+        serial_labels::Write { bytes, sent }: serial_labels::Write<'_>,
+    ) -> Result<(), usize>
     {
         let mark = {
             let mut tx = self
@@ -580,94 +550,25 @@ impl Server
                     }
                     break mark;
                 }
-                self.kick();
+                self.shared.kick();
                 if !self.wait_for(|| tx.room() >= bytes.len())
                 {
-                    return (serial_errors::STALLED, 0);
+                    return Err(0);
                 }
             }
         };
         if !bytes.is_empty()
         {
-            self.kick();
+            self.shared.kick();
         }
         if !sent
         {
-            return (serial_errors::SUCCESS, bytes.len());
+            return Ok(());
         }
-        self.kick();
+        self.shared.kick();
         let drained = self.wait_for(|| TX_RING.drained() >= mark);
         self.drain_mark.store(0, Ordering::Release);
-        if drained
-        {
-            (serial_errors::SUCCESS, bytes.len())
-        }
-        else
-        {
-            (serial_errors::STALLED, bytes.len())
-        }
-    }
-
-    /// Take what the receive ring holds, up to one reply, and kick the
-    /// transmitter: a receive paused on a full ring resumes, and the
-    /// transmitter reads the UART, so a receive interrupt the line lost is
-    /// recovered by the client's next read.
-    fn read(&self) -> IpcMessage
-    {
-        let mut buf = [0u8; MAX_MESSAGE_BYTES];
-        let n = {
-            let mut slots = buf.iter_mut();
-            self.shared
-                .rx
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take(MAX_MESSAGE_BYTES, |byte| {
-                    if let Some(slot) = slots.next()
-                    {
-                        *slot = byte;
-                    }
-                })
-        };
-        self.kick();
-        read_reply(buf.get(..n).unwrap_or_default())
-    }
-
-    /// Keep `notification` as the client's RX notification, which the
-    /// transmitter signals when bytes arrive, replacing (and deleting) the
-    /// one kept before. Refused, and `notification` deleted, when it is not
-    /// a notification the driver may signal; the one kept before stays.
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the `rx_notify` guard is held over the delete of the replaced cap, so the \
-                  transmitter never signals a slot that is deleted or reused"
-    )]
-    fn register_rx_notify(&self, notification: u64) -> IpcMessage
-    {
-        if notification == 0 || !signalable_notification(notification)
-        {
-            if notification != 0
-            {
-                let _ = syscall::cap_delete(notification);
-            }
-            return IpcMessage::new(serial_errors::REGISTER_FAILED);
-        }
-        let mut client = self
-            .shared
-            .rx_notify
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let old = core::mem::replace(&mut *client, notification);
-        if old != 0
-        {
-            let _ = syscall::cap_delete(old);
-        }
-        IpcMessage::new(serial_errors::SUCCESS)
-    }
-
-    /// Have the transmitter look at the rings.
-    fn kick(&self)
-    {
-        let _ = syscall::notification_send(self.shared.transmitter, KICK_BIT);
+        if drained { Ok(()) } else { Err(bytes.len()) }
     }
 
     /// Wait until `done` holds: `true` then, `false` once the transmitter
@@ -710,12 +611,107 @@ impl Server
     }
 }
 
+/// The receive side's one thread of the interrupt-driven driver: reads and
+/// registrations. It waits on nothing but its endpoint.
+struct ReceiveServer
+{
+    shared: &'static Shared,
+    /// The receive ring's consumer.
+    rx: Consumer<'static, RX_RING_BYTES>,
+}
+
+impl ReceiveServer
+{
+    /// Serve the receive side for the driver's life.
+    fn run(mut self, receive: u64) -> !
+    {
+        let ipc_buf = std::os::seraph::current_ipc_buf();
+        // No diagnostic hook, as in [`Server::run`].
+        let mut guard = ipc::recv_guard::RecvGuard::new(|_, _| {});
+        let mut reply = Reply::new();
+        loop
+        {
+            // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+            let msg = match unsafe { next_request(receive, &mut reply, ipc_buf) }
+            {
+                Ok(msg) => msg,
+                Err(e) =>
+                {
+                    guard.on_failure(e);
+                    continue;
+                }
+            };
+            guard.on_success();
+            reply.set(match gate(&serial_labels::RECEIVE_TABLE, &msg)
+            {
+                Ok(admitted) => match admitted.op()
+                {
+                    serial_labels::ReceiveOp::Read => self.read(),
+                    serial_labels::ReceiveOp::RegisterRxNotify =>
+                    {
+                        self.register_rx_notify(serial_labels::rx_notification(&admitted))
+                    }
+                },
+                Err(refused) => refused.reply(),
+            });
+        }
+    }
+
+    /// Take what the receive ring holds, up to one reply, and kick the
+    /// transmitter: a receive paused on a full ring resumes, and the
+    /// transmitter reads the UART, so a receive interrupt the line lost is
+    /// recovered by the client's next read.
+    fn read(&mut self) -> IpcMessage
+    {
+        let mut buf = [0u8; MESSAGE_BYTES];
+        let mut slots = buf.iter_mut();
+        let n = self.rx.take(MESSAGE_BYTES, |byte| {
+            if let Some(slot) = slots.next()
+            {
+                *slot = byte;
+            }
+        });
+        self.shared.kick();
+        serial_labels::received(buf.get(..n).unwrap_or_default())
+    }
+
+    /// Keep `notification` as the client's RX notification, which the
+    /// transmitter signals when bytes arrive, replacing (and deleting) the
+    /// one kept before. Refused when the registration carried none the driver
+    /// may signal; the one kept before stays.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the `rx_notify` guard is held over the delete of the replaced cap, so the \
+                  transmitter never signals a slot that is deleted or reused"
+    )]
+    fn register_rx_notify(&self, notification: Option<u64>) -> IpcMessage
+    {
+        let Some(notification) = notification
+        else
+        {
+            return IpcMessage::new(serial_errors::REGISTER_FAILED);
+        };
+        let mut client = self
+            .shared
+            .rx_notify
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let old = core::mem::replace(&mut *client, notification);
+        if old != 0
+        {
+            let _ = syscall::cap_delete(old);
+        }
+        IpcMessage::new(serial_errors::SUCCESS)
+    }
+}
+
 /// Set up the interrupt-driven driver: split the rings, bind the UART's line
-/// to the transmitter's notification, and start the service threads on
-/// `service_ep`. `None` when any of it fails before a service thread
-/// runs; the driver is then polled, and the line, bound but never
-/// acknowledged, stays masked.
-fn start_interrupt_driven(uart: Uart, irq: Irq, service_ep: u64) -> Option<Transmitter>
+/// to the transmitter's notification, and start the threads that serve
+/// `endpoints`: the receive side's, held until a service thread runs, and the
+/// service threads. `None` when any of it fails before a service thread
+/// runs; the driver is then polled, the receive side's thread has ended
+/// without a receive, and the line, bound but never acknowledged, stays masked.
+fn start_interrupt_driven(uart: Uart, irq: Irq, endpoints: Endpoints) -> Option<Transmitter>
 {
     let (tx_producer, tx_consumer) = TX_RING.split()?;
     let (rx_producer, rx_consumer) = RX_RING.split()?;
@@ -727,12 +723,24 @@ fn start_interrupt_driven(uart: Uart, irq: Irq, service_ep: u64) -> Option<Trans
     }
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         tx: Mutex::new(tx_producer),
-        rx: Mutex::new(rx_consumer),
         transmitter,
         waiting: [const { AtomicU64::new(0) }; SERVICE_THREADS],
         drain_marks: [const { AtomicU64::new(0) }; SERVICE_THREADS],
         rx_notify: Mutex::new(0),
     }));
+    let (serve, held) = std::sync::mpsc::channel::<()>();
+    let receive_server = ReceiveServer {
+        shared,
+        rx: rx_consumer,
+    };
+    std::thread::Builder::new()
+        .spawn(move || {
+            if held.recv().is_ok()
+            {
+                receive_server.run(endpoints.receive);
+            }
+        })
+        .ok()?;
     let mut started = 0usize;
     for (slot, drain_mark) in shared.waiting.iter().zip(&shared.drain_marks)
     {
@@ -749,7 +757,7 @@ fn start_interrupt_driven(uart: Uart, irq: Irq, service_ep: u64) -> Option<Trans
         };
         if std::thread::Builder::new()
             .spawn(move || {
-                server.run(service_ep);
+                server.run(endpoints);
             })
             .is_err()
         {
@@ -758,7 +766,13 @@ fn start_interrupt_driven(uart: Uart, irq: Irq, service_ep: u64) -> Option<Trans
         }
         started = started.saturating_add(1);
     }
-    (started > 0).then_some(Transmitter {
+    if started == 0
+    {
+        return None;
+    }
+    // The receive side's thread holds the other end until this arrives.
+    let _ = serve.send(());
+    Some(Transmitter {
         uart,
         shared,
         tx: tx_consumer,
@@ -788,62 +802,82 @@ fn poll_lsr(uart: Uart, bit: u8) -> bool
 }
 
 /// Write `bytes` to the UART one at a time, each once THR is empty; with
-/// `sent`, then wait for the transmitter to empty. `STALLED` when the UART
-/// takes no byte, or does not empty, for [`TX_STALL_MS`]; the bytes after
-/// the stall are not written. Returns the status and the bytes written.
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "`sent` is the request's SERIAL_WRITE_SENT bit, data the caller sent"
-)]
-fn poll_write(uart: Uart, bytes: &[u8], sent: bool) -> (u64, usize)
+/// `sent`, then wait for the transmitter to empty. `Err` with the bytes
+/// written when the UART takes no byte, or does not empty, for
+/// [`TX_STALL_MS`]; the bytes after the stall are not written.
+fn poll_write(
+    uart: Uart,
+    serial_labels::Write { bytes, sent }: serial_labels::Write<'_>,
+) -> Result<(), usize>
 {
     for (written, &byte) in bytes.iter().enumerate()
     {
         if !poll_lsr(uart, uart::LSR_THR_EMPTY)
         {
-            return (serial_errors::STALLED, written);
+            return Err(written);
         }
         uart.write(uart::DATA, byte);
     }
     if sent && !poll_lsr(uart, uart::LSR_TX_EMPTY)
     {
-        return (serial_errors::STALLED, bytes.len());
+        return Err(bytes.len());
     }
-    (serial_errors::SUCCESS, bytes.len())
+    Ok(())
 }
 
-/// The reply to a write that ended in `status` having taken `taken` bytes:
-/// `STALLED` carries the count in `data[0]`, bytes the driver wrote or will
-/// write, which the client does not send again (`SERIAL_WRITE_BYTES`).
-fn write_reply((status, taken): (u64, usize)) -> IpcMessage
+/// The polled driver's wait set over its two endpoints, each badged with its
+/// own handle.
+fn polled_wait_set(endpoints: Endpoints) -> Option<u64>
 {
-    if status == serial_errors::STALLED
+    const MEMBERS: u32 = 2;
+    let set = std::os::seraph::object_slab_retype(
+        std::os::seraph::wait_set_retype_bytes(u64::from(MEMBERS)),
+        |slab| syscall::wait_set_create(slab, MEMBERS).ok(),
+    )?;
+    for endpoint in [endpoints.service, endpoints.receive]
     {
-        IpcMessage::builder(status).word(0, taken as u64).build()
+        syscall::wait_set_add(set, endpoint, endpoint).ok()?;
     }
-    else
-    {
-        IpcMessage::new(status)
-    }
+    Some(set)
 }
 
-/// The polled driver's one thread: serve the endpoint, writing and reading
-/// the UART itself. A read drains what the UART's receive FIFO holds; with no
-/// interrupt to signal a client, an RX-notify registration is refused, and a
-/// client polls on a timeout.
-fn polled_loop(uart: Uart, service_ep: u64, ipc_buf: *mut u64) -> !
+/// The polled driver's one thread: serve both endpoints, writing and reading
+/// the UART itself. The wait set `set` returns the endpoints that hold a
+/// request in turn, one request each time, so a read waits for one write at
+/// most. A read drains what the UART's receive FIFO holds; with no interrupt
+/// to signal a client, an RX-notify registration is refused, and a client
+/// polls on a timeout.
+fn polled_loop(uart: Uart, endpoints: Endpoints, set: u64, ipc_buf: *mut u64) -> !
 {
     // No diagnostic hook: a line logged here would be written back through
     // this loop (see the module doc). The kernel's rate-limited recv-failure
     // line and the guard's exit remain the signal.
     let mut guard = ipc::recv_guard::RecvGuard::new(|_, _| {});
-    let mut reply = Reply::new();
+    let mut reply = Reply::in_wait_set();
+    let mut msg = IpcMessage::new(0);
     loop
     {
+        // No reply rides the set's wait.
         // SAFETY: ipc_buf is the registered IPC buffer page.
-        let msg = match unsafe { next_request(service_ep, &mut reply, ipc_buf) }
+        unsafe { reply.flush(endpoints.service, ipc_buf) };
+        let received = syscall::wait_set_wait(set).and_then(|endpoint| {
+            // SAFETY: as above.
+            unsafe {
+                next_request_timeout(
+                    endpoint,
+                    &mut reply,
+                    ipc_buf,
+                    syscall::WAIT_TRY_ONCE,
+                    &mut msg,
+                )
+            }
+            .map(|()| endpoint)
+        });
+        let endpoint = match received
         {
-            Ok(msg) => msg,
+            Ok(endpoint) => endpoint,
+            // The caller gave up between the set's wake and the receive.
+            Err(e) if e == syscall_abi::SyscallError::WouldBlock as i64 => continue,
             Err(e) =>
             {
                 guard.on_failure(e);
@@ -851,26 +885,33 @@ fn polled_loop(uart: Uart, service_ep: u64, ipc_buf: *mut u64) -> !
             }
         };
         guard.on_success();
-        reply.set(match gate(&serial_labels::TABLE, &msg)
+        if endpoint == endpoints.receive
         {
-            Ok(admitted) => serve_polled(uart, &admitted),
-            Err(refused) => refused.reply(),
-        });
+            reply.set(match gate(&serial_labels::RECEIVE_TABLE, &msg)
+            {
+                Ok(admitted) => serve_polled_receive(uart, &admitted),
+                Err(refused) => refused.reply(),
+            });
+        }
+        else
+        {
+            serial_labels::serve(&msg, endpoints.receive, &mut reply, |write| {
+                poll_write(uart, write)
+            });
+        }
     }
 }
 
-/// Serve the request `admitted` on the polled `uart`, and return its reply.
-fn serve_polled(uart: Uart, admitted: &Admitted<'_, serial_labels::Op>) -> IpcMessage
+/// Serve the receive side's request `admitted` on the polled `uart`, and
+/// return its reply.
+fn serve_polled_receive(uart: Uart, admitted: &Admitted<'_, serial_labels::ReceiveOp>)
+-> IpcMessage
 {
     match admitted.op()
     {
-        serial_labels::Op::Write =>
+        serial_labels::ReceiveOp::Read =>
         {
-            serve_write(admitted, |bytes, sent| poll_write(uart, bytes, sent))
-        }
-        serial_labels::Op::Read =>
-        {
-            let mut buf = [0u8; MAX_MESSAGE_BYTES];
+            let mut buf = [0u8; MESSAGE_BYTES];
             // Fill `buf` from the front until the UART holds no byte or
             // `buf` is full.
             let n = buf
@@ -881,12 +922,11 @@ fn serve_polled(uart: Uart, admitted: &Admitted<'_, serial_labels::Op>) -> IpcMe
                     })
                 })
                 .count();
-            read_reply(buf.get(..n).unwrap_or_default())
+            serial_labels::received(buf.get(..n).unwrap_or_default())
         }
-        serial_labels::Op::RegisterRxNotify =>
+        serial_labels::ReceiveOp::RegisterRxNotify =>
         {
-            let notification = rx_notification(admitted);
-            if notification != 0
+            if let Some(notification) = serial_labels::rx_notification(admitted)
             {
                 let _ = syscall::cap_delete(notification);
             }
@@ -912,7 +952,7 @@ fn main() -> !
     {
         syscall::thread_exit();
     };
-    let service_ep = device.endpoints.service;
+    let service = device.endpoints.service;
 
     // SAFETY: `info.self_aspace` is this process's address space, and
     // `device.registers` is the register window devmgr delivered, whose cap
@@ -924,11 +964,29 @@ fn main() -> !
     {
         syscall::thread_exit();
     };
+    let Some(receive) = receive_side(service)
+    else
+    {
+        syscall::thread_exit();
+    };
+    let endpoints = Endpoints { service, receive };
     // The interrupt is optional at bind: without the line, or when the
     // interrupt-driven set-up fails, the driver is polled.
     let transmitter = device
         .wired
-        .and_then(|(cap, mode)| start_interrupt_driven(uart, Irq { cap, mode }, service_ep));
+        .and_then(|(cap, mode)| start_interrupt_driven(uart, Irq { cap, mode }, endpoints));
+    let polled_set = if transmitter.is_some()
+    {
+        0
+    }
+    else if let Some(set) = polled_wait_set(endpoints)
+    {
+        set
+    }
+    else
+    {
+        ipc::setup_failure::exit();
+    };
 
     // SAFETY: ipc_buf is the registered IPC buffer page.
     if unsafe { ipc::report_driver_ready(device.endpoints.devmgr_query, ipc_buf) }.is_err()
@@ -940,6 +998,6 @@ fn main() -> !
     match transmitter
     {
         Some(transmitter) => transmitter.run(),
-        None => polled_loop(uart, service_ep, ipc_buf),
+        None => polled_loop(uart, endpoints, polled_set, ipc_buf),
     }
 }

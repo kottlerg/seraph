@@ -20,7 +20,7 @@ use crate::BoundedStr;
 /// back, nor a flush, nor the kernel log reader's acknowledgement. Also the
 /// bound on each call of logd's panic sink. Long enough that a
 /// driver merely slowed by load completes an entry within it; equal to the
-/// serial driver's `TX_STALL_MS`, after which it answers a write on a
+/// serial protocol's `TX_STALL_MS`, after which it answers a write on a
 /// transmitter that makes no progress `STALLED`.
 pub const SINK_STALL_MS: u32 = 1000;
 

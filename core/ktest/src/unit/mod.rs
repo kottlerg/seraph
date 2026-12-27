@@ -35,8 +35,10 @@ pub mod memory_zero;
 pub mod mm;
 pub mod notification;
 pub mod pstore;
+pub mod reaper;
 pub mod retype;
 pub mod sent_children;
+pub mod sent_payer;
 pub mod sole_reference;
 pub mod sysinfo;
 pub mod teardown_windows;
@@ -326,6 +328,18 @@ pub fn run_all(ctx: &TestContext)
     run_test!(
         "sent_children::cost_their_receiver_nothing",
         sent_children::cost_their_receiver_nothing(ctx)
+    );
+    run_test!(
+        "sent_payer::pays_a_bounded_cost",
+        sent_payer::pays_a_bounded_cost(ctx)
+    );
+    run_test!(
+        "reaper::finishes_beside_rt_hogs",
+        reaper::finishes_beside_rt_hogs(ctx)
+    );
+    run_test!(
+        "reaper::a_flood_spends_only_its_own_memory",
+        reaper::a_flood_spends_only_its_own_memory(ctx)
     );
     run_test!(
         "latency::judgement_separates_masking_from_a_held_probe",
@@ -813,6 +827,10 @@ pub fn run_all(ctx: &TestContext)
     run_test!(
         "wait_set::stale_endpoint_entry_skipped",
         wait_set::stale_endpoint_entry_skipped(ctx)
+    );
+    run_test!(
+        "wait_set::member_outlives_its_sent_capability",
+        wait_set::member_outlives_its_sent_capability(ctx)
     );
     run_test!(
         "wait_set::try_wait_empty_would_block",

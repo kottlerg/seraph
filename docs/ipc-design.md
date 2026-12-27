@@ -38,8 +38,8 @@ supervisor that holds the source of a persistent endpoint keeps its callers wait
 of the server, while an endpoint whose only Receive-right capabilities die with the server fails its
 callers when they do.
 
-A receive ends with the capability it was made through. When a capability that carries the Receive
-right leaves its slot (it is deleted, revoked, or moved, by `SYS_CAP_MOVE` or in a message) and
+A receive ends with the capability it was made through. When a capability that a receive was made
+through leaves its slot (it is deleted, revoked, or moved, by `SYS_CAP_MOVE` or in a message) and
 others are left, every receive waiting on the endpoint returns `Interrupted`, whichever capability
 it was made through: a receiver whose own capability went is refused when it receives again, and one
 that still holds the right receives again and waits as before. Queued callers stay queued. A receive
@@ -47,7 +47,21 @@ that has read its capability and does not wait yet ends the same way, so once th
 move has returned, no receive made through that capability takes a call. A holder of the Receive
 right can so make the endpoint's other receivers receive again, which adds nothing to its authority:
 it could take their calls. The teardown of a CSpace interrupts no receive, since every thread bound
-to that CSpace is stopped first: none is left that receives through its capabilities.
+to that CSpace is stopped first: none is left that receives through its capabilities. Nor does a
+capability that no receive was made through since it was made or last sent: a server that is sent
+one passes it on or deletes it at the same cost whether one thread waits on the endpoint or a
+thousand.
+
+A call that carries a capability a receive was made through ends the receives before it sends, in
+the caller's thread, so the server that takes the message ends none. A receive made through the
+capability after that, by another thread of the caller, and before the server takes the message
+keeps the message's capabilities with the caller: the message arrives without them. When the last
+capability with the Receive right is one that came in a message, its delete returns before the
+endpoint's queued callers have their `NoReceiver`: the kernel's reaper wakes them
+([capability-model.md](capability-model.md) § Auto-reclaim). A server that receives through a
+capability a client sent it does pay for the end of the endpoint's receives when it deletes the
+capability, the client's among them, so a server receives only on endpoints whose receivers it
+trusts.
 
 ### The Call/Reply Model
 
@@ -254,17 +268,19 @@ cause correctness problems.
 
 A **wait set** aggregates any combination of endpoints, notifications, and event queues, up to the
 member capacity its creator chose and paid for. A thread waits on the set and is woken when any
-member becomes ready; the result identifies a source that was ready when the wait returned, or
-when its readiness woke the waiter. That readiness can lapse before the thread's receive on the
-source (a queued sender's call timed out, say), so the receive can find nothing. Several threads may
-wait on one set, as a pool of workers sharing its sources: they queue in arrival order, and each
-arrival of work on a member (a queued call, a posted entry, a send) wakes the one that has waited
-longest, so a burst of arrivals wakes as many waiters. Ready sources are returned in turn, so one
-that keeps receiving work does not hold back another. A returned source reserves nothing for the
-thread it was returned to, so another thread of the pool can take what made it ready, and that
-thread's receive finds nothing. A wake hands one arrival to one thread: if that thread does not take
-the work, it stays ready on the set for the next wait, and no parked thread is woken for it.
-Destroying the set wakes every waiter with `Interrupted`. See [syscalls.md §
+member becomes ready; the result identifies a source that was ready when the wait returned, or when
+its readiness woke the waiter. That readiness can lapse before the thread's receive on the source (a
+queued sender's call timed out, say), so the receive can find nothing. Several threads may wait on
+one set, as a pool of workers sharing its sources: they queue in arrival order, and each arrival of
+work on a member (a queued call, a posted entry, a send) wakes the one that has waited longest, so a
+burst of arrivals wakes as many waiters. Ready sources are returned in turn, so one that keeps
+receiving work does not hold back another. A returned source reserves nothing for the thread it was
+returned to, so another thread of the pool can take what made it ready, and that thread's receive
+finds nothing. A wake hands one arrival to one thread: if that thread does not take the work, it
+stays ready on the set for the next wait, and no parked thread is woken for it. Destroying the set
+wakes every waiter with `Interrupted`. Membership is the source's, not that of the capability it was
+added through: a source stays a member when that capability is deleted or sent away, until it is
+removed or freed. See [syscalls.md §
 `SYS_WAIT_SET_WAIT`](../core/kernel/docs/syscalls.md#sys_wait_set_wait-28).
 
 ---

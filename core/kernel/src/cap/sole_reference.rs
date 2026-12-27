@@ -422,10 +422,11 @@ fn claim_bucket(chains: &mut Chains, bucket: usize)
 /// has fired: each node back to its pool, then `(0, correlator)` to its
 /// queue, then the queue's reference the binding held released.
 ///
-/// Called by `drain_deferred_reclaim` after its reclaim, on a syscall's
-/// return work and in the idle loop; by the idle loop again while
-/// [`work_pending`] holds and its run queues are empty; and by the return
-/// work of an interrupt taken from user mode (`sched::interrupt_return_work`);
+/// Called by a syscall's return work, by the idle loop on each pass and again
+/// while [`work_pending`] holds and its run queues are empty, by the return
+/// work of an interrupt taken from user mode (`sched::interrupt_return_work`),
+/// and by the reaper after each object it tears down (`cap::reaper`), whose
+/// releases can mark the table on a CPU that returns to no user mode for long;
 /// with no lock held. A return reaches it when its CPU's
 /// `percpu::return_work::SOLE_REF` bit is set: a decrement on that CPU marked
 /// the table (`KernelObjectHeader::dec_ref`), a pass on it left fired nodes
@@ -441,8 +442,8 @@ fn claim_bucket(chains: &mut Chains, bucket: usize)
 /// # Safety
 /// No lock is held, and the context is one [`release_ref`] allows: syscall
 /// context with interrupts disabled, the end of an interrupt taken from user
-/// mode on the interrupted thread's kernel stack with interrupts disabled, or
-/// the idle thread.
+/// mode on the interrupted thread's kernel stack with interrupts disabled, the
+/// reaper, or the idle thread.
 ///
 /// [`release_ref`]: crate::cap::object::release_ref
 #[cfg(not(test))]

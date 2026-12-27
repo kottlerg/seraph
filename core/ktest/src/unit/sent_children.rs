@@ -310,7 +310,7 @@ fn carrying(cap: u64) -> IpcMessage
 }
 
 /// The cycle counter of the CPU the case's thread is pinned to.
-fn cycles() -> u64
+pub(super) fn cycles() -> u64
 {
     ::bench::Counters::open().read().cycles
 }

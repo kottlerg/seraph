@@ -173,6 +173,14 @@ service executes as built, since procmgr verified it.
   receiver's: a received message does not change under the server ([ipc-design.md](ipc-design.md)
   § Message Format; `read_data_words`, `deliver_data_words` and `transfer_caps` in
   `core/kernel/src/syscall/ipc.rs`).
+- A capability a client sends does not let it choose how long a server's thread works in the kernel,
+  the two costs the gaps below name apart. What was derived from the capability moves with it at no
+  cost; the receives made through a sent Receive capability end in the sender's thread before it
+  sends; and an object whose last capability had been sent is torn down by the kernel's reaper when
+  its maker sized it, not by the thread that deletes the capability
+  ([capability-model.md](capability-model.md) § Auto-reclaim; [ipc-design.md](ipc-design.md) §
+  Endpoints; `core/kernel/src/cap/reaper.rs`). ktest's `unit/sent_children.rs`, `unit/sent_payer.rs`
+  and `unit/reaper.rs` measure it.
 - A server identifies a client by the kernel-delivered badge, which only the server and its trusted
   minters choose, and gates its privileged labels on that badge's kind and rights; an un-badged
   source stays with the server and its trusted minters ([capability-model.md](capability-model.md) §
@@ -852,9 +860,28 @@ service executes as built, since procmgr verified it.
   ([#2648](https://github.com/kottlerg/seraph/issues/2648)). This is an example: no list of the
   fatal services' decoders shows that no other is without one.
 - A holder of the Receive right on an endpoint can end the waiting receives of its other receivers
-  at will, by deriving receive capabilities and deleting them ([IPC Design §
+  at will, by deriving receive capabilities, receiving through them and deleting them ([IPC Design §
   Endpoints](ipc-design.md#endpoints)). Each receives again, so the cost is their CPU time; the
   holder gains no right, since it could take their calls instead.
+- The reaper is one fair thread for the whole kernel, and takes objects in the order they were left
+  to it. A client that keeps leaving large objects can take that thread's share of a contended CPU,
+  and delays the reclaim of what other processes left behind its own: their memory, and the
+  `NoReceiver` of callers on an endpoint. Its backlog is bounded by the memory it paid for, which
+  stays debited until the reaper has freed it, so it runs out of its own memory and takes none of
+  another's. A holder of real-time priority on every CPU, which no client has by default, can hold
+  the reaper back for as long as it runs
+  ([scheduling-internals.md](../core/kernel/docs/scheduling-internals.md) § Reaper Thread).
+- A server that deletes the last capability to an `Mmio` or `IoPort` object a client sent it
+  withdraws the mappings and bindings the client made through it, in its own thread, because the
+  delete and the revoke of such a capability promise that they are gone. It costs the server time in
+  proportion to the mappings. Only a holder of device authority has such a capability to send, a
+  driver or a service that starts one, so no ordinary client can. Freeing a mapping's record when it
+  is unmapped, so that an object needs a fixed number of them, would bound it
+  ([#2612](https://github.com/kottlerg/seraph/issues/2612)).
+- A server that receives through a Receive capability a client sent it pays, when it deletes the
+  capability, for the end of every receive waiting on that endpoint, the client's included ([IPC
+  Design § Endpoints](ipc-design.md#endpoints)). A server that receives on an endpoint it was sent,
+  as logd does on a session's, trusts whoever its table lets send one.
 
 ---
 

@@ -1727,7 +1727,7 @@ pub fn endpoint_retype_bytes() -> Option<u64> {
 /// Create one `Endpoint` out of the runtime's object-slab machinery:
 /// `cap_create_endpoint` against a slab pool of the size class
 /// [`endpoint_retype_bytes`] takes, at every class the boot's CPU count gives
-/// it (a page above 1760 CPUs included), so an endpoint deleted mid-life
+/// it (a page above 1728 CPUs included), so an endpoint deleted mid-life
 /// returns its bytes to the pool. Returns the new endpoint's cap slot, which
 /// holds every endpoint right.
 ///

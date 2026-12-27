@@ -24,7 +24,7 @@
 
 use syscall::{
     RIGHTS_ALL, cap_copy, cap_create_cspace, cap_create_endpoint, cap_create_notification,
-    cap_delete, cap_info, cap_revoke, event_post, event_queue_create, event_recv,
+    cap_delete, cap_derive, cap_info, cap_revoke, event_post, event_queue_create, event_recv,
     notification_send, notification_wait, notification_wait_timeout, thread_exit, thread_sleep,
     wait_set_add, wait_set_create, wait_set_remove, wait_set_try_wait, wait_set_wait,
     wait_set_wait_timeout,
@@ -33,6 +33,7 @@ use syscall_abi::{
     CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_SOLE_REFERENCE, RIGHTS_EP_SEND_GRANT, SyscallError,
 };
 
+use super::teardown_windows::Owned;
 use crate::{ChildStack, TestContext, TestResult};
 
 // Notification right only (no WAIT). Children only send on notifications.
@@ -532,6 +533,45 @@ pub fn try_wait_returns_ready_badge(ctx: &TestContext) -> TestResult
         return Err("wait_set_try_wait did not return the ready member's badge (expected 77)");
     }
     Ok(())
+}
+
+/// A member endpoint stays in its set when the capability it was added through
+/// is sent away, and takes no call by it: the set reports a caller queued
+/// since, and a receive through the capability that arrived takes it. Fails if
+/// the send detaches the member, or if the report or the set's wait consumed
+/// the call (docs/ipc-design.md § Waiting on Multiple Sources).
+pub fn member_outlives_its_sent_capability(ctx: &TestContext) -> TestResult
+{
+    const BADGE: u64 = 78;
+    let set = Owned(
+        wait_set_create(ctx.memory_base, crate::WS_CAPACITY)
+            .map_err(|_| "wait_set::member_outlives_its_sent_capability: create the set failed")?,
+    );
+    let ep = Owned(cap_create_endpoint(ctx.memory_base).map_err(
+        |_| "wait_set::member_outlives_its_sent_capability: create the endpoint failed",
+    )?);
+    wait_set_add(set.0, ep.0, BADGE)
+        .map_err(|_| "wait_set::member_outlives_its_sent_capability: add failed")?;
+    let send_only = Owned(cap_derive(ep.0, RIGHTS_EP_SEND_GRANT).map_err(
+        |_| "wait_set::member_outlives_its_sent_capability: derive the send capability failed",
+    )?);
+    let (_, received) = super::sent_payer::deliver(ctx, ep)?;
+    if wait_set_try_wait(set.0) != Err(SyscallError::WouldBlock as i64)
+    {
+        return Err("wait_set::member_outlives_its_sent_capability: the send made it ready");
+    }
+    // The caller sends a capability of its own, which the receive below takes.
+    let mut result = Ok(());
+    let own = Owned(cap_create_notification(ctx.memory_base).map_err(
+        |_| "wait_set::member_outlives_its_sent_capability: create a notification failed",
+    )?);
+    super::sent_payer::deliver_through(ctx, own, received.0, send_only.0, || {
+        if wait_set_try_wait(set.0) != Ok(BADGE)
+        {
+            result = Err("wait_set::member_outlives_its_sent_capability: the caller not reported");
+        }
+    })?;
+    result
 }
 
 /// `wait_set_wait_timeout` with nothing ready returns `WouldBlock` once the

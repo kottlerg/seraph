@@ -28,8 +28,8 @@
 //!      other copy a child on CPU B deletes arrives although CPU B never
 //!      idles.
 //!   8. **`reclaim_busy_cpu`.** The `CSpace` objects that threads tearing
-//!      themselves down queue on a CPU that never idles are reclaimed by that
-//!      CPU's busy thread's next return.
+//!      themselves down give to the reaper on a CPU that never idles are
+//!      reclaimed while it stays busy.
 //!
 //!   9. **`exit_local_self_teardown`.** A child on CPU B that deletes the last
 //!      capability to its own `CSpace` is torn down by that syscall and never
@@ -810,14 +810,13 @@ fn poll_post(eq: u64) -> Result<syscall::EventEntry, &'static str>
     }
 }
 
-/// Case 8: the `CSpace` objects that threads tearing themselves down queue on a
+/// Case 8: the `CSpace` objects that threads tearing themselves down leave on a
 /// CPU that never idles are reclaimed, and memory returns to the baseline.
 ///
 /// Each churn thread deletes the last capability to its own `CSpace` on CPU
-/// B, which queues the `CSpace` on CPU B's deferred-reclaim stack; the
-/// thread's own return schedules it away without draining, so the reclaim
-/// falls to the next return of CPU B's busy thread, which loops on a syscall
-/// and never lets CPU B idle.
+/// B, which gives the `CSpace` to the kernel's reaper thread and wakes it. CPU
+/// B's busy thread loops on a syscall and never lets CPU B idle, so the reaper
+/// shares CPU B with it or runs elsewhere.
 fn reclaim_busy_cpu(ctx: &TestContext) -> TestResult
 {
     let setup = "integration::return_work: reclaim_busy_cpu: setup failed";

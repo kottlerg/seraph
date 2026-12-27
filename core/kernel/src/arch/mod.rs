@@ -26,8 +26,8 @@ pub mod nospec;
 #[path = "riscv64/encoding.rs"]
 mod riscv64_encoding;
 
-/// Which privilege level a new thread runs at, selecting its first-dispatch
-/// interrupt state in `context::new_state` (the first-dispatch trampoline rule of
+/// What a new thread first runs, selecting its first-dispatch interrupt state in
+/// `context::new_state` (the first-dispatch trampoline rule of
 /// core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadKind
@@ -35,7 +35,10 @@ pub enum ThreadKind
     /// A user thread: its first dispatch runs the kernel-side trampoline to
     /// `return_to_user` with interrupts masked.
     User,
-    /// A kernel thread (idle): its first dispatch runs kernel code that may
-    /// wait for interrupts.
+    /// An idle thread: its first dispatch runs kernel code that may wait for
+    /// interrupts.
+    Idle,
+    /// The reaper: its first dispatch runs kernel code with interrupts masked,
+    /// as a syscall runs.
     Kernel,
 }

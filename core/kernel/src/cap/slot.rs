@@ -30,7 +30,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use super::object::KernelObjectHeader;
-use super::slot_header::{HeaderWord, SlotHeader};
+use super::slot_header::{HeaderWord, Origin, SlotHeader};
 use crate::arch::nospec;
 
 // ── Identifiers ───────────────────────────────────────────────────────────────
@@ -806,10 +806,10 @@ impl CapabilitySlot
         self.tag() == CapTag::Null
     }
 
-    /// Fill this Null slot with a capability, unlinked, and return the slot's
-    /// generation: the badge and the object first, then the header word,
-    /// published with Release so that a lookup's Acquire entry on it reads
-    /// them. Keeps the generation the last free left.
+    /// Fill this Null slot with a capability from `origin`, unlinked, and
+    /// return the slot's generation: the badge and the object first, then the
+    /// header word, published with Release so that a lookup's Acquire entry on
+    /// it reads them. Keeps the generation the last free left.
     ///
     /// The caller owns the slot: it took it from the `CSpace`'s free slots, so
     /// no other CPU fills or frees it before the publication. After it a
@@ -821,6 +821,7 @@ impl CapabilitySlot
         rights: Rights,
         badge: u64,
         object: NonNull<KernelObjectHeader>,
+        origin: Origin,
     ) -> u32
     {
         debug_assert!(self.is_null(), "fill of an occupied slot");
@@ -830,7 +831,7 @@ impl CapabilitySlot
         self.object.store(object.as_ptr(), Ordering::Relaxed);
         self.clear_links();
         self.header
-            .publish(HeaderWord::occupied(tag, rights, generation));
+            .publish(HeaderWord::occupied(tag, rights, generation).with_origin(origin));
         generation
     }
 
@@ -928,17 +929,21 @@ impl CapabilitySlot
     /// `1 << syscall::CAP_GEN_BITS` (2^31), so it always fits the handle's
     /// field. A handle aliases a later occupant only when it is held across
     /// exactly a multiple of 2^31 recycles of its index (§ Per-Slot
-    /// Generation). Clears the pin: a slot freed while pinned must not carry
-    /// the pin into its next occupant.
-    pub fn free(&self)
+    /// Generation). Clears the pin, and a Receive capability's use and bar: a
+    /// slot freed while pinned must not carry the pin into its next occupant.
+    ///
+    /// Returns the word the close found, which says whether the free owes the
+    /// endpoint the end of its receives ([`HeaderWord::owes_end`]).
+    pub fn free(&self) -> HeaderWord
     {
-        self.header.close();
+        let closed = self.header.close();
         let drained = self.header.wait_drained();
         self.badge.store(0, Ordering::Relaxed);
         self.object.store(core::ptr::null_mut(), Ordering::Relaxed);
         self.clear_links();
         self.header
             .publish(HeaderWord::null(drained.generation().wrapping_add(1)));
+        closed
     }
 
     /// Write the recycled stack's link in this Null slot, which the caller
@@ -1095,7 +1100,10 @@ mod tests
         s.set_next_free(NonZeroU32::new(9));
         let mut object = KernelObjectHeader::new(super::super::object::ObjectType::Notification);
         let ptr = NonNull::from(&mut object);
-        assert_eq!(s.fill(CapTag::Endpoint, Rights(0x5), 0xBADE, ptr), 1);
+        assert_eq!(
+            s.fill(CapTag::Endpoint, Rights(0x5), 0xBADE, ptr, Origin::Own),
+            1
+        );
         let word = s.word();
         assert_eq!(
             (word.tag(), word.rights(), word.generation()),
@@ -1137,7 +1145,10 @@ mod tests
         let s = CapabilitySlot::null();
         for generation in 0..3
         {
-            assert_eq!(s.fill(CapTag::Endpoint, Rights(1), 0, ptr), generation);
+            assert_eq!(
+                s.fill(CapTag::Endpoint, Rights(1), 0, ptr, Origin::Sent),
+                generation
+            );
             assert_eq!(s.generation(), generation);
             s.free();
             s.set_next_free(NonZeroU32::new(7));

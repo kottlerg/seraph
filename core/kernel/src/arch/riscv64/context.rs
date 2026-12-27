@@ -149,7 +149,7 @@ pub fn shadow_stack_token(saved: &SavedState) -> u64
 /// `stack_top` — top of the thread's kernel stack (sp starts here).
 /// `arg`       — first argument delivered in `a0` on first entry.
 /// `_kind`     — unused; user-mode entry uses `return_to_user`, and the first
-///               switch leaves `sstatus.SIE` masked for either kind (below).
+///               switch leaves `sstatus.SIE` masked for every kind (below).
 pub fn new_state(entry: u64, stack_top: u64, arg: u64, _kind: ThreadKind) -> SavedState
 {
     // switch() does not save or restore sstatus, so SIE stays masked across the

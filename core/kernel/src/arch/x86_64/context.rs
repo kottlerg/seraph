@@ -163,13 +163,14 @@ pub fn shadow_stack_token(saved: &SavedState) -> u64
 pub fn new_state(entry: u64, stack_top: u64, arg: u64, kind: ThreadKind) -> SavedState
 {
     // User threads start with IF=0 (0x002) so the first-dispatch trampoline runs
-    // interrupts-masked; kernel threads (idle) start with IF=1 (0x200) to wake from
-    // `hlt`. See core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership
+    // interrupts-masked, and the reaper so that its first teardown does; idle
+    // threads start with IF=1 (0x200) to wake from `hlt`. See
+    // core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership
     // (first-dispatch trampoline, #160).
     let rflags = match kind
     {
-        ThreadKind::User => 0x002,
-        ThreadKind::Kernel => 0x200,
+        ThreadKind::User | ThreadKind::Kernel => 0x002,
+        ThreadKind::Idle => 0x200,
     };
     SavedState {
         rip: entry,
@@ -599,14 +600,16 @@ mod tests
 
     // Defect caught: a user thread whose first dispatch runs the kernel-side
     // trampoline with IF set (a timer preempting it mid-trampoline corrupts the
-    // resume, #160), or an idle thread that starts with IF clear and never wakes
-    // from `hlt`.
+    // resume, #160), a reaper whose first stretch an interrupt can switch out
+    // of, or an idle thread that starts with IF clear and never wakes from `hlt`.
     #[test]
-    fn new_state_masks_interrupts_only_for_user_threads()
+    fn new_state_masks_interrupts_for_all_but_idle_threads()
     {
         let user = new_state(0x1000, 0x2000, 0, ThreadKind::User);
-        let kernel = new_state(0x1000, 0x2000, 0, ThreadKind::Kernel);
+        let reaper = new_state(0x1000, 0x2000, 0, ThreadKind::Kernel);
+        let idle = new_state(0x1000, 0x2000, 0, ThreadKind::Idle);
         assert_eq!(user.rflags & RFLAGS_IF, 0);
-        assert_ne!(kernel.rflags & RFLAGS_IF, 0);
+        assert_eq!(reaper.rflags & RFLAGS_IF, 0);
+        assert_ne!(idle.rflags & RFLAGS_IF, 0);
     }
 }

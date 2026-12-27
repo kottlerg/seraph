@@ -34,8 +34,8 @@
 //!   reading whether the receive may wait (§ Ordering). It takes no lock and
 //!   settles the record a few loads later: to `stamp`, live, or to zero. No
 //!   claim takes the record meanwhile, and a holder of the endpoint's lock
-//!   that meets it waits for the outcome, so no call takes a receive whose
-//!   capability had gone before the call.
+//!   that meets it waits for the outcome, so no call takes a receive that its
+//!   capability had ceased to cover before the call.
 //! - `stamp | PARK_PINNING`: a call on the owning CPU won the record without
 //!   the endpoint's lock and is setting the receiver's `wake_in_flight` pin;
 //!   it stores zero next. A removal under the lock waits for it, so a dying
@@ -57,21 +57,24 @@
 //! The receiver's publish and the call's scan of the slots meet in a
 //! store-buffer pattern: a receiver publishes, then reads whether a caller is
 //! queued (`EndpointState::send_nonempty`), whether the endpoint can still be
-//! received on (`EndpointState::receivers`), and whether its own capability is
-//! still in its slot (`cap::cspace::NamedCap::held`); a caller queues itself
-//! and stores `send_nonempty`, a release of the last Receive right decrements
-//! `receivers`, and the free of any Receive capability closes its slot's
-//! header, then each loads the endpoint's slot hints and the slots they name.
-//! Every one of these accesses, the hint byte's write included, is `SeqCst`,
-//! but for the header's close, which a `SeqCst` fence follows
-//! (`endpoint::end_receives`): so the single total order of `SeqCst`
-//! operations puts one side's write before the other side's read. A receiver
-//! that misses the caller, or the free, is found by the other side's scan, and
-//! one that the scan misses reads the caller, or the free, and withdraws its
-//! record to take the locked path. A slot claim is an
-//! `AcqRel` compare-and-swap: the winner sees the words, and the owner's next
-//! publish into the emptied slot, made after its Acquire read of the empty
-//! stamp, follows every read the winner made.
+//! received on (`EndpointState::receivers`), and whether its own capability
+//! still covers it (`cap::cspace::NamedCap::receivable`); a caller queues
+//! itself and stores `send_nonempty`, a release of the last Receive right
+//! decrements `receivers`, the free of a Receive capability closes its slot's
+//! header, and a call that carries one bars it, then each loads the endpoint's
+//! slot hints and the slots they name, the free and the bar only when a receive
+//! came through the capability (`cap::slot_header` § Which receives a Receive
+//! capability owes an end). Every one of these accesses, the hint byte's write
+//! included, is `SeqCst`, but for the header's close and bar, which a `SeqCst`
+//! fence follows (`endpoint::interrupt_receives`): so the single total order of
+//! `SeqCst` operations puts one side's write before the other side's read. A
+//! receiver that misses the caller, the free or the bar is found by the other
+//! side's scan, and one that the scan misses reads the caller, the free or the
+//! bar (or the word the end of the bar left, unused) and withdraws its record
+//! to take the locked path. A slot claim is an `AcqRel` compare-and-swap: the
+//! winner sees the words, and the owner's next publish into the emptied slot,
+//! made after its Acquire read of the empty stamp, follows every read the
+//! winner made.
 //!
 //! A free of a Receive capability takes no endpoint lock, so a receive that
 //! holds the lock can meet it half done. The free lowers `receivers`, then
@@ -168,15 +171,16 @@ pub enum Refusal
 {
     /// No capability with the Receive right on the endpoint is left.
     NoReceiver,
-    /// The receive's own capability has left its slot, and another is left.
+    /// The receive's own capability has left its slot, or its receives were
+    /// ended by a call that carries it, and one with the Receive right is left.
     Interrupted,
 }
 
 impl Refusal
 {
-    /// The refusal of a receive whose own capability is `held` or not, on an
-    /// endpoint with a Receive capability `left` or not; `None` when it may
-    /// go on.
+    /// The refusal of a receive that its own capability covers (`held`) or not,
+    /// on an endpoint with a Receive capability `left` or not; `None` when it
+    /// may go on.
     ///
     /// Reads `held` first and `left` after it (the module's § Ordering), so
     /// the free of the last capability, which runs beside this, is answered as

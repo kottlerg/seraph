@@ -33,8 +33,8 @@
 /// displacement request names it, or the caller owes the CPU for an expired
 /// slice ([`end_after_batch`]): on riscv64 every TLB shootdown IPI posts it
 /// too, and a set bit with none of these would end the call for a return that
-/// switches nothing. `RECLAIM` and `SOLE_REF` are housekeeping that the
-/// return makes whenever the call ends, and do not stop it; nor does
+/// switches nothing. `SOLE_REF` is housekeeping that the return makes
+/// whenever the call ends, and does not stop it; nor does
 /// `PMU_GRANT`, since the caller reads no counter while in the kernel and
 /// the return applies its grant before it runs in user mode again. An
 /// address-space hold and a hard-affinity move post no bit, so
@@ -210,28 +210,23 @@ mod tests
         {
             assert!(ends(bit, not_consulted), "bit {bit:#x}");
             assert!(
-                ends(bit | return_work::RECLAIM, not_consulted),
+                ends(bit | return_work::SOLE_REF, not_consulted),
                 "bit {bit:#x}"
             );
             assert!(ends(bit | return_work::PREEMPT, || false), "bit {bit:#x}");
         }
         assert!(!ends(0, not_consulted));
-        assert!(!ends(return_work::RECLAIM, not_consulted));
         assert!(!ends(return_work::SOLE_REF, not_consulted));
         assert!(!ends(return_work::PMU_GRANT, not_consulted));
         assert!(!ends(
-            return_work::RECLAIM | return_work::SOLE_REF | return_work::PMU_GRANT,
+            return_work::SOLE_REF | return_work::PMU_GRANT,
             not_consulted
         ));
         // Every kind a syscall's return handles is a stop, the preemption
         // the scheduler's test decides, or one of the kinds the return makes
         // whenever the call ends.
         assert_eq!(
-            STOP_WORK
-                | return_work::PREEMPT
-                | return_work::RECLAIM
-                | return_work::SOLE_REF
-                | return_work::PMU_GRANT,
+            STOP_WORK | return_work::PREEMPT | return_work::SOLE_REF | return_work::PMU_GRANT,
             return_work::AT_SYSCALL
         );
     }
@@ -245,7 +240,7 @@ mod tests
     {
         assert!(ends(return_work::PREEMPT, || true));
         assert!(!ends(return_work::PREEMPT, || false));
-        assert!(ends(return_work::PREEMPT | return_work::RECLAIM, || true));
+        assert!(ends(return_work::PREEMPT | return_work::SOLE_REF, || true));
         assert!(!ends(return_work::PREEMPT | return_work::SOLE_REF, || {
             false
         }));
@@ -264,11 +259,11 @@ mod tests
             End::Leave
         );
         assert_eq!(
-            end_after_batch(return_work::RECLAIM, not_consulted, || true),
+            end_after_batch(return_work::SOLE_REF, not_consulted, || true),
             End::Leave
         );
         assert_eq!(
-            end_after_batch(return_work::RECLAIM, not_consulted, || false),
+            end_after_batch(return_work::SOLE_REF, not_consulted, || false),
             End::Continue
         );
         // Posted work that ends the call by itself ends it as a leave when

@@ -1402,13 +1402,12 @@ pub struct DispatchEntry
 /// `EventQueueObject` wrapper bytes, used by the `EventQueue` layout helpers.
 const EVENT_QUEUE_WRAPPER_BYTES: u64 = 24;
 
-// The sub-page wrappers are header (16) + one pointer, and `dispatch_for`
-// budgets them as the literal 24 (this constant, the Notification and WaitSet
-// entries, and `ipc::endpoint`'s debit, which asserts it). Their construction sites write the state
+// The sub-page wrappers but the endpoint's, whose debit `ipc::endpoint` computes
+// from its size, are header (16) + one pointer, and `dispatch_for` budgets them
+// as the literal 24 (this constant, the Notification and WaitSet entries). Their construction sites write the state
 // at `size_of::<Wrapper>()`, so a field added to a wrapper would silently
 // drift the budget away from the layout; pin both sides here.
 const _: () = assert!(core::mem::size_of::<KernelObjectHeader>() == 16);
-const _: () = assert!(core::mem::size_of::<crate::cap::object::EndpointObject>() == 24);
 const _: () = assert!(core::mem::size_of::<crate::cap::object::NotificationObject>() == 24);
 const _: () = assert!(core::mem::size_of::<crate::cap::object::WaitSetObject>() == 24);
 const _: () = assert!(
@@ -1536,7 +1535,7 @@ pub fn dispatch_for(object_type: ObjectType, size_arg: u64) -> Option<DispatchEn
 {
     match object_type
     {
-        // Endpoint: 24 wrapper + EndpointState + the slot hints, two bits per
+        // Endpoint: 32 wrapper + EndpointState + the slot hints, two bits per
         // CPU of the boot (`ipc::endpoint::retype_bytes`, which userspace
         // reads through `SystemInfoType::EndpointRetypeBytes`): sub-page in
         // place while it fits the 512 B bin, page-aligned split beyond.
@@ -1804,20 +1803,20 @@ mod tests
     #[test]
     fn an_endpoint_debit_takes_the_class_its_boots_cpu_count_sets()
     {
-        // 72 bytes of wrapper and state, then a hint byte per four CPUs: the
-        // 128-byte bin up to 224 CPUs, the 512-byte bin up to 1760, and whole
+        // 80 bytes of wrapper and state, then a hint byte per four CPUs: the
+        // 128-byte bin up to 192 CPUs, the 512-byte bin up to 1728, and whole
         // pages, split, above.
         use crate::ipc::endpoint::retype_bytes_for;
         use crate::sched::MAX_CPUS;
-        assert_eq!(retype_bytes_for(1), 73);
-        assert_eq!(retype_bytes_for(4), 73);
-        assert_eq!(retype_bytes_for(5), 74);
+        assert_eq!(retype_bytes_for(1), 81);
+        assert_eq!(retype_bytes_for(4), 81);
+        assert_eq!(retype_bytes_for(5), 82);
         for (cpu_count, class) in [
             (1, BIN_128),
-            (224, BIN_128),
-            (225, BIN_512),
-            (1760, BIN_512),
-            (1761, PAGE_SIZE as u64),
+            (192, BIN_128),
+            (193, BIN_512),
+            (1728, BIN_512),
+            (1729, PAGE_SIZE as u64),
         ]
         {
             assert_eq!(
@@ -1827,7 +1826,7 @@ mod tests
             );
         }
         let widest = retype_bytes_for(MAX_CPUS);
-        assert_eq!(widest, 72 + (MAX_CPUS / 4) as u64);
+        assert_eq!(widest, 80 + (MAX_CPUS / 4) as u64);
         assert_eq!(
             subpage_bin_for(round_to_class(widest)).is_some(),
             widest <= BIN_512

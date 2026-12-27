@@ -15,12 +15,18 @@
 //! invalidates every CPU's TSS bitmap before the revoke returns
 //! ([docs/capability-model.md § `IoPort`](../../../../../docs/capability-model.md#ioport-x86-64-only)):
 //! the child's next read raises `#GP` and kills it.
+//!
+//! The same holds when the grantee has already let go of `granted`, sent to it,
+//! while the kernel's reaper has other work: it deleted the capability, or the
+//! `CSpace` that holds it is dead ([`LetGo`]).
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use syscall::{cap_delete, cap_derive, cap_revoke, ioport_bind, system_info};
+use syscall::{cap_derive, cap_revoke, ioport_bind, system_info};
 use syscall_abi::{EXIT_FAULT_BASE, SystemInfoType};
 
+use crate::unit::reaper::LetGo;
+use crate::unit::teardown_windows::Owned;
 use crate::{ChildStack, TestContext, TestResult};
 
 /// The port the child reads: the 8259 ELCR for IRQs 0-7.
@@ -45,29 +51,44 @@ pub fn run(ctx: &TestContext) -> TestResult
         crate::log("integration::ioport_revoke SKIP (cannot derive port 0x4D0)");
         return Ok(());
     };
-    let result = check(ctx, held);
-    cap_delete(held).ok();
-    result
+    let held = Owned(held);
+    for (let_go, name) in LetGo::ALL
+    {
+        let before = available(ctx)?;
+        check(ctx, held.0, let_go, before).inspect_err(|_| {
+            crate::log("integration::ioport_revoke failing way:");
+            crate::log(name);
+        })?;
+        // The next way, and the next test, start with the reaper at rest.
+        crate::spawn::wait_memory_baseline(
+            ctx.memory_base,
+            before,
+            crate::scaled_polls(MAX_POLLS),
+        )?;
+    }
+    Ok(())
 }
 
-fn check(ctx: &TestContext, held: u64) -> TestResult
+/// Available bytes of `memory_base`.
+fn available(ctx: &TestContext) -> Result<u64, &'static str>
 {
-    let granted = cap_derive(held, syscall::RIGHTS_ALL)
-        .map_err(|_| "integration::ioport_revoke: cap_derive(granted) failed")?;
-    let Ok(mut child) = crate::spawn::new_child(ctx)
-    else
-    {
-        cap_delete(granted).ok();
-        return Err("integration::ioport_revoke: spawn::new_child failed");
-    };
-    let abandon = |why: &'static str| -> TestResult {
-        cap_delete(granted).ok();
-        Err(why)
-    };
-    if ioport_bind(child.th, granted).is_err()
-    {
-        return abandon("integration::ioport_revoke: ioport_bind failed");
-    }
+    syscall::cap_info(ctx.memory_base, syscall_abi::CAP_INFO_MEMORY_AVAILABLE)
+        .map_err(|_| "integration::ioport_revoke: cap_info(MEMORY_AVAILABLE) failed")
+}
+
+/// One round: the grantee lets go of its capability by `let_go`, then `held` is
+/// revoked. `before` is `memory_base`'s free space with the reaper at rest; the
+/// round logs whether the reaper was still at work once the revoke returned.
+fn check(ctx: &TestContext, held: u64, let_go: LetGo, before: u64) -> TestResult
+{
+    let granted = Owned(
+        cap_derive(held, syscall::RIGHTS_ALL)
+            .map_err(|_| "integration::ioport_revoke: cap_derive(granted) failed")?,
+    );
+    let mut child = crate::spawn::new_child(ctx)
+        .map_err(|_| "integration::ioport_revoke: spawn::new_child failed")?;
+    ioport_bind(child.th, granted.0)
+        .map_err(|_| "integration::ioport_revoke: ioport_bind failed")?;
 
     // SAFETY: `CHILD_STACK` is a static stack, reached only through `addr_of!`.
     let stack_top = unsafe { ChildStack::top(core::ptr::addr_of!(CHILD_STACK)) };
@@ -85,10 +106,7 @@ fn check(ctx: &TestContext, held: u64) -> TestResult
         // which no other live thread runs (`ChildStack`'s rule).
         unsafe { crate::spawn::configure_and_start(&child, reader, stack_top, 0) }
     };
-    if started.is_err()
-    {
-        return abandon("integration::ioport_revoke: starting the reader failed");
-    }
+    started.map_err(|_| "integration::ioport_revoke: starting the reader failed")?;
 
     let polls = crate::scaled_polls(MAX_POLLS);
     let mut waited = 0u32;
@@ -97,15 +115,19 @@ fn check(ctx: &TestContext, held: u64) -> TestResult
         waited = waited.saturating_add(1);
         if waited >= polls
         {
-            return abandon("integration::ioport_revoke: the reader never read the port");
+            return Err("integration::ioport_revoke: the reader never read the port");
         }
         syscall::thread_sleep(1).ok();
     }
 
-    if cap_revoke(held).is_err()
-    {
-        return abandon("integration::ioport_revoke: cap_revoke failed");
-    }
+    let mut left = let_go.of(ctx, granted)?;
+    cap_revoke(held).map_err(|_| "integration::ioport_revoke: cap_revoke failed")?;
+    // The revoke freed it.
+    left.take();
+    crate::log_args(format_args!(
+        "integration::ioport_revoke {let_go:?} reaper_at_work={}",
+        let_go != LetGo::Kept && available(ctx)? < before
+    ));
     let reason = crate::spawn::wait_until_exited(child.th, polls)?;
     child.delete_thread().ok();
     child.delete_cspace().ok();

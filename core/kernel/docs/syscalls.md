@@ -447,6 +447,14 @@ the result block in the receiver's IPC buffer page, at the same word offsets (se
 block only when it delivers a capability; with none delivered, the block's count word is
 unspecified, and the returned count register's cap count is the authority.
 
+**Receive capabilities:** A message that carries a capability with the Receive right on an endpoint
+that a receive was made through ends the receives waiting on that endpoint, with `Interrupted`,
+before the call sends, in the caller's thread, so the server that takes the message ends none. Every
+other check of the call comes first. A receive made through the capability after that, by another
+thread of the caller and before the server takes the message, leaves the message's capabilities with
+the caller: the message is delivered with none ([ipc-design.md](../../../docs/ipc-design.md) §
+Endpoints).
+
 **Data words:** A message of at most `MSG_REGS_DATA_MAX` (6) data words travels in the
 message registers (§ Calling Convention): the kernel reads the caller's words from MR0 onward and
 needs no IPC buffer page for them. A message of more words is read from the caller's registered
@@ -473,15 +481,16 @@ when the message carries capabilities.
 message; or `data_count` above `MSG_REGS_DATA_MAX` or `cap_count` > 0 from a thread with no IPC
 buffer page; a `data_count` or `cap_count` above its maximum is clamped, not refused),
 `InvalidAddress` (registered IPC buffer page unmapped), `InvalidState` (a cap slot is pinned by an
-in-flight `SYS_CAP_REVOKE`), `QuotaExceeded` (a cap's object has its reference count at its 2^30
-ceiling), `NoReceiver` (no capability with the Receive right on the endpoint exists when the call
-begins, or the last one goes while the call is queued and not yet received), `Interrupted` (the call
-was cancelled while blocked, including by the receiving thread receiving again before it replied;
-see `SYS_IPC_RECV`), `WouldBlock` (the timeout elapsed before the reply). Cap-slot problems are
-rejected before the caller blocks; a refusal that arises only afterwards degrades to delivery with
-zero caps (the caller keeps its capabilities; see [ipc-design.md](../../../docs/ipc-design.md) §
-Message Format). What was derived from a capability moves with it, at no cost that grows with the
-number of derivations (see [capability-internals.md](capability-internals.md) § Move).
+in-flight `SYS_CAP_REVOKE`, or another thread's call that carries the same Receive capability is
+ending its receives), `QuotaExceeded` (a cap's object has its reference count at its 2^30 ceiling),
+`NoReceiver` (no capability with the Receive right on the endpoint exists when the call begins, or
+the last one goes while the call is queued and not yet received), `Interrupted` (the call was
+cancelled while blocked, including by the receiving thread receiving again before it replied; see
+`SYS_IPC_RECV`), `WouldBlock` (the timeout elapsed before the reply). Cap-slot problems are rejected
+before the caller blocks; a refusal that arises only afterwards degrades to delivery with zero caps
+(the caller keeps its capabilities; see [ipc-design.md](../../../docs/ipc-design.md) § Message
+Format). What was derived from a capability moves with it, at no cost that grows with the number of
+derivations (see [capability-internals.md](capability-internals.md) § Move).
 
 ---
 
@@ -600,7 +609,8 @@ The binding is therefore never overwritten ([ipc-design.md](../../../docs/ipc-de
 Call/Reply Model).
 
 When the message was queued, the receive moves the capabilities it carries. Each costs the receiving
-thread the same whatever its sender derived from it, as § `SYS_CAP_MOVE` says.
+thread the same whatever its sender derived from it, as § `SYS_CAP_MOVE` says, and however many
+threads wait on an endpoint it names (§ `SYS_IPC_CALL`).
 
 For a call, the badge is the value attached to the sender's endpoint capability via
 `SYS_CAP_DERIVE`; it identifies the caller without a forgeable PID. For a
@@ -620,14 +630,14 @@ so only received caps that have spent the reserve fail a receive (see
 [ipc-design.md](../../../docs/ipc-design.md) § Receive-Failure Policy), `NoReceiver` (the last
 capability with the Receive right on the endpoint went during the receive, in any timeout mode),
 `Interrupted` (an upcall ended the receive's park, or a capability with the Receive right on the
-endpoint, `endpoint_cap` or another, was deleted, revoked or moved during the receive and others are
-left: [ipc-design.md](../../../docs/ipc-design.md) § Endpoints), `WouldBlock` (a try-once found no
-caller, or a bounded wait elapsed). If an already-queued sender's cap transfer is refused (a source
-slot went stale or is pinned by an in-flight `SYS_CAP_REVOKE`, a cap's object has its reference
-count at its 2^30 ceiling, or the server's CSpace cannot supply the destination slots, which the
-pre-park grow makes unlikely but does not reserve), the message is still delivered — with zero caps;
-the sender keeps its capabilities (see [ipc-design.md](../../../docs/ipc-design.md) § Message Format
-and § Receive-Failure Policy).
+endpoint that a receive was made through, `endpoint_cap` or another, was deleted, revoked, moved or
+sent during the receive and others are left: [ipc-design.md](../../../docs/ipc-design.md) §
+Endpoints), `WouldBlock` (a try-once found no caller, or a bounded wait elapsed). If an
+already-queued sender's cap transfer is refused (a source slot went stale or is pinned by an
+in-flight `SYS_CAP_REVOKE`, a cap's object has its reference count at its 2^30 ceiling, or the
+server's CSpace cannot supply the destination slots, which the pre-park grow makes unlikely but does
+not reserve), the message is still delivered — with zero caps; the sender keeps its capabilities
+(see [ipc-design.md](../../../docs/ipc-design.md) § Message Format and § Receive-Failure Policy).
 
 ---
 
@@ -902,10 +912,10 @@ is created by `SYS_CAP_CREATE_THREAD` (10), which takes capabilities to what the
 **What each type is carved as:**
 
 - **Endpoint.** The retype debit is `SYS_SYSTEM_INFO(EndpointRetypeBytes)`, fixed for a boot: the
-  24-byte object wrapper, the 48-byte endpoint state, and the slot hints of the CPUs'
+  32-byte object wrapper, the 48-byte endpoint state, and the slot hints of the CPUs'
   parked-receiver tables, two bits for each CPU of the boot, zeroed at creation
   ([ipc-internals.md](ipc-internals.md) § Object Structure). The kernel rounds it up to its size
-  class: the 128-byte bin up to 224 CPUs, the 512-byte bin up to 1760, and whole pages above.
+  class: the 128-byte bin up to 192 CPUs, the 512-byte bin up to 1728, and whole pages above.
 - **Event queue.** The retype debit is `event_queue_retype_bytes(size, observers)`: the ring, and
   one node per observer, live inline in the queue's retype slot. Each `SYS_CAP_BIND_DEATH` or
   `SYS_CAP_BIND_SOLE_REFERENCE` onto the queue holds one node while its binding lives; a queue that
@@ -1137,10 +1147,10 @@ The move is one step under the derivation lock, whatever was derived from the ca
 call sees it half done, and it leaves a concurrent `SYS_CAP_REVOKE` on an ancestor its whole reach
 (see [capability-internals.md](capability-internals.md) § Move).
 
-Moving a capability with the Receive right on an endpoint ends the receives waiting on that
-endpoint, as `SYS_CAP_DELETE` describes, before the call returns; so does its transfer in a message,
-before the syscall that made the transfer returns. The right is not lost, so they return
-`Interrupted`.
+Moving a capability with the Receive right on an endpoint that a receive was made through ends the
+receives waiting on that endpoint, as `SYS_CAP_DELETE` describes, before the call returns. The right
+is not lost, so they return `Interrupted`. Its transfer in a message ends them too: a `SYS_IPC_CALL`
+in the caller's thread, before it sends, and a `SYS_IPC_REPLY` before it returns.
 
 **Arguments:**
 
@@ -1250,21 +1260,20 @@ object counts until it returns: when the slot `cap` names is the only other refe
 release is the fall to one, and a drain posts it as for any other release.
 
 **When it posts:** a release that leaves one reference marks the object for the kernel's drain,
-which runs at the next return to user mode of the CPU that made the release, or of any CPU after
-its next timer tick, each when its `SOLE_REF` return-work bit is set, and in the idle loop, after
-the deferred reclaim; the post is made when a
-drain finds the object still at one reference. That drain may run on another CPU, so the post can
-reach the queue just after the call that made the release returns: a binder waits for it on the
-queue (`SYS_EVENT_RECV` with a timeout or none), and does not poll once. A drain posts at most
-`POST_BUDGET` (64) bindings; the rest wait for the next drain: the next return to user mode of
-the CPU that left them, or of any CPU after its next timer tick, or an idle CPU before it halts.
-The next pass comes within a timer tick while any CPU runs user code or idles, and at the first
-such return or idle pass when every CPU is in the kernel across a tick; each posts at most
-`POST_BUDGET` more. A count that falls to one and
-rises again before the drain looks is found at its next fall to one or at the object's death, which
-posts every binding the object still has. The binding posts once and then ends. No post is made
-while a copy of the capability is in an IPC transfer: a queued message holds a slot handle, not a
-reference, and the move at rendezvous takes the destination's reference before it frees the source
+which runs at the next return to user mode of the CPU that made the release, or of any CPU after its
+next timer tick, each when its `SOLE_REF` return-work bit is set, in the idle loop, and in the
+reaper after each object it tears down; the post is made when a drain finds the object still at one
+reference. That drain may run on another CPU, so the post can reach the queue just after the call
+that made the release returns: a binder waits for it on the queue (`SYS_EVENT_RECV` with a timeout
+or none), and does not poll once. A drain posts at most `POST_BUDGET` (64) bindings; the rest wait
+for the next drain: the next return to user mode of the CPU that left them, or of any CPU after its
+next timer tick, or an idle CPU before it halts. The next pass comes within a timer tick while any
+CPU runs user code or idles, and at the first such return or idle pass when every CPU is in the
+kernel across a tick; each posts at most `POST_BUDGET` more. A count that falls to one and rises
+again before the drain looks is found at its next fall to one or at the object's death, which posts
+every binding the object still has. The binding posts once and then ends. No post is made while a
+copy of the capability is in an IPC transfer: a queued message holds a slot handle, not a reference,
+and the move at rendezvous takes the destination's reference before it frees the source
 ([capability-internals.md](capability-internals.md#sole-reference-observers) § Sole-Reference
 Observers). A post says the object held one reference at some instant; the remaining reference may
 be the binder's slot or any other holder's, so a binder makes `correlator` name its slot and a
@@ -1368,8 +1377,8 @@ authority, and a further `SYS_CAP_REVOKE` on the target slot (and IPC transfer o
 with `InvalidState` (see
 [capability-internals.md](capability-internals.md) § Revocation Algorithm).
 
-Revoking a capability with the Receive right on an endpoint ends the receives waiting on that
-endpoint, as `SYS_CAP_DELETE` describes, before the call returns.
+Revoking a capability with the Receive right on an endpoint that a receive was made through ends the
+receives waiting on that endpoint, as `SYS_CAP_DELETE` describes, before the call returns.
 
 **Errors:** `InvalidCapability`; `InvalidState` (another revoke is already in flight on this slot,
 or a corrupted derivation link was found — the revoke is incomplete and the dangling chain was cut);
@@ -1391,31 +1400,38 @@ Delete a single capability from the caller's CSpace. Does not affect derived cap
 
 **Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
 
-If this is the last reference to the underlying object, the object is freed. Every `Mmio` and
-`IoPort` capability references an object of its own, so deleting one frees it, which unmaps the
-mappings and withdraws the port bindings made through it (see § `SYS_MMIO_MAP` and §
-`SYS_IOPORT_BIND`). Freeing a `CSpace` or an `AddressSpace` first stops every thread bound to it
-(each becomes `Exited` with retained exit reason `EXIT_KILLED`; its Thread object is freed when its
-own last capability goes), so a process's threads never outlive either object (see
+If this is the last reference to the underlying object, the object is freed: before the call returns
+when the capability was the `CSpace`'s own, and, for an object whose size its maker chose (a
+`Thread`, `CSpace`, `AddressSpace`, event queue or wait set, or a notification with waiters) whose
+capability came in a message, by the kernel's reaper, soon after. No handle names the object once
+the call has returned. Its memory comes back, its waiters are released and the threads bound to it
+are stopped when the reaper has done it, so such a thread can run until then
+([capability-internals.md](capability-internals.md#reaper) § Reaper;
+[capability-model.md](../../../docs/capability-model.md) § Auto-reclaim). Every `Mmio` and `IoPort`
+capability references an object of its own, so deleting one frees it, which unmaps the mappings and
+withdraws the port bindings made through it (see § `SYS_MMIO_MAP` and § `SYS_IOPORT_BIND`). Freeing
+a `CSpace` or an `AddressSpace` first stops every thread bound to it (each becomes `Exited` with
+retained exit reason `EXIT_KILLED`; its Thread object is freed when its own last capability goes),
+so a process's threads never outlive either object (see
 [scheduling-internals.md](scheduling-internals.md) § Thread Registry). **The stop includes the
 caller**: a thread deleting the last capability to its own `CSpace` or `AddressSpace` — directly, or
 because the deleted object's teardown cascades into it — is stopped by that delete and the call does
-not return; the object is reclaimed once the thread is off its CPU. When another thread's syscall
-holds a pin on the object at the delete (see below), the delete is not the last release: it returns
-0, and the stop and the free happen when that syscall drops its pin, through the deferred reclaim of
-the dropping thread's CPU. An `AddressSpace` an Mmio capability's object has recorded a mapping into
-(§ `SYS_MMIO_MAP`) is likewise not released by the delete of its last capability: the delete returns
-0, and the stop and the free happen when that Mmio object is freed and its record releases the
-space. A teardown of a Thread left `current` on a CPU that `fatal` halted never completes (see
+not return; the object is reclaimed once the thread is off its CPU. A delete that leaves the object
+to the reaper returns, and the reaper stops the caller at a later point. When another thread's
+syscall holds a pin on the object at the delete (see below), the delete is not the last release: it
+returns 0, and the reaper stops the threads and frees the object once that syscall has dropped its
+pin. An `AddressSpace` an Mmio capability's object has recorded a mapping into (§ `SYS_MMIO_MAP`) is
+likewise not released by the delete of its last capability: the delete returns 0, and the reaper
+makes the stop and the free once that Mmio object is freed and its record has released the space. A
+teardown of a Thread left `current` on a CPU that `fatal` halted never completes (see
 [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol) §
 `dealloc_object(Thread)` Drain Protocol, invariant 3), nor does one of a `CSpace` or `AddressSpace`
 with such a thread bound (see [scheduling-internals.md](scheduling-internals.md) § Thread Registry):
-the call does not return, or, when the deleter is itself killed and the teardown is deferred, the
-deferred drain on its CPU never completes. An object another thread's syscall is still using is not
-freed under it: the syscall holds a pin on it until it drops it (see
-[capability-internals.md](capability-internals.md#storage-hybrid-radix-directory) § Storage: Hybrid
-Radix Directory), and a thread's teardown reaches the IPC source it was parked on only
-through a binding that proves the source live (see
+the call does not return, or, when the reaper has the object, the reaper does not go on. An object
+another thread's syscall is still using is not freed under it: the syscall holds a pin on it until
+it drops it (see [capability-internals.md](capability-internals.md#storage-hybrid-radix-directory) §
+Storage: Hybrid Radix Directory), and a thread's teardown reaches the IPC source it was parked on
+only through a binding that proves the source live (see
 [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol) §
 `dealloc_object(Thread)` Drain Protocol, step 11); a waker that claimed the thread holds the source
 live until its wake completes (device IRQ delivery through the reference its binding holds on the
@@ -1424,10 +1440,11 @@ binding's reference; see
 [capability-internals.md](capability-internals.md#kernel-object-reference-counting) § Kernel Object
 Reference Counting). The caller's own `Thread` object is treated differently, as below.
 
-Deleting a capability with the Receive right on an endpoint ends every receive waiting on that
-endpoint, whichever capability it was made through, before the call returns: with `Interrupted`, or,
-when the capability was the last such one, with `NoReceiver`, as every queued call ends then
-([ipc-design.md](../../../docs/ipc-design.md) § Endpoints).
+Deleting a capability with the Receive right on an endpoint that a receive was made through ends
+every receive waiting on that endpoint, whichever capability it was made through, before the call
+returns: with `Interrupted`, or, when the capability was the last such one, with `NoReceiver`, as
+every queued call ends then. When the last one had come in a message, the reaper ends the queued
+calls, soon after the call returns ([ipc-design.md](../../../docs/ipc-design.md) § Endpoints).
 
 Refused for two cases, both returning `InvalidState` with the capability left in
 place: a thread may not delete any capability to its **own running**
@@ -4082,13 +4099,14 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
   [ipc-design.md](../../../docs/ipc-design.md) § Message Format).
 
 - **Capability operations complete before a successful return.** Derivation, deletion, and
-  revocation each complete fully before the syscall returns success. A refused derivation, move or
-  deletion changes nothing; the `Interrupted` return of `SYS_CAP_REVOKE`, and its `InvalidState`
-  return for a corrupted derivation link, leave the work partially done (see § `SYS_CAP_REVOKE`). A
-  revocation that affects capabilities in other processes completes before `SYS_CAP_REVOKE` returns
-  success; a large revocation proceeds in bounded batches, so other CPUs can observe not-yet-revoked
-  descendants (still usable) mid-syscall — the fully revoked state is guaranteed only at a
-  successful return (see [capability-internals.md](capability-internals.md) § Revocation Algorithm).
+  revocation each complete fully before the syscall returns success, the teardown of an object left
+  to the reaper apart (§ `SYS_CAP_DELETE`). A refused derivation, move or deletion changes nothing;
+  the `Interrupted` return of `SYS_CAP_REVOKE`, and its `InvalidState` return for a corrupted
+  derivation link, leave the work partially done (see § `SYS_CAP_REVOKE`). A revocation that affects
+  capabilities in other processes completes before `SYS_CAP_REVOKE` returns success; a large
+  revocation proceeds in bounded batches, so other CPUs can observe not-yet-revoked descendants
+  (still usable) mid-syscall — the fully revoked state is guaranteed only at a successful return
+  (see [capability-internals.md](capability-internals.md) § Revocation Algorithm).
 
 - **Memory mapping operations are atomic with respect to the address space.** After
   `SYS_MEM_MAP`, `SYS_MEM_UNMAP`, or `SYS_MEM_PROTECT` returns, every CPU observes the
@@ -4131,12 +4149,12 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
   returns it when the receiving thread receives again before replying or is destroyed before
   replying. `SYS_IPC_CALL`, `SYS_IPC_RECV` and `SYS_IPC_REPLY_RECV` queued on an endpoint return
   `NoReceiver`, not `Interrupted`, when the last capability with the Receive right goes or the
-  endpoint is destroyed under them; while others are left, a capability with the right that leaves
-  its slot ends both receives with `Interrupted`, and a receiver that still holds the right receives
-  again ([ipc-design.md](../../../docs/ipc-design.md) § Endpoints). `SYS_IPC_REPLY_RECV` returns
-  these errors, and `WouldBlock`, from its receive, after its reply was delivered and its caller
-  woken: a retry receives with `SYS_IPC_RECV` and does not reply again. A hold of the thread's
-  address space interrupts none of them (§ `SYS_ASPACE_HOLD`).
+  endpoint is destroyed under them; while others are left, a capability with the right that a
+  receive was made through and that leaves its slot ends both receives with `Interrupted`, and a
+  receiver that still holds the right receives again ([ipc-design.md](../../../docs/ipc-design.md) §
+  Endpoints). `SYS_IPC_REPLY_RECV` returns these errors, and `WouldBlock`, from its receive, after
+  its reply was delivered and its caller woken: a retry receives with `SYS_IPC_RECV` and does not
+  reply again. A hold of the thread's address space interrupts none of them (§ `SYS_ASPACE_HOLD`).
 
 - **Blocking syscalls and `SYS_THREAD_YIELD` reset the run-limit count.** Entry to each syscall
   the bullet above names as one that can block, whether or not it then blocks, and to

@@ -55,15 +55,15 @@ pub struct EndpointState
 }
 ```
 
-The endpoint's retype slot holds the 24-byte `EndpointObject` wrapper, the 48-byte state, and then
+The endpoint's retype slot holds the 32-byte `EndpointObject` wrapper, the 48-byte state, and then
 the endpoint's slot hints, two bits for each CPU of the boot (§ Wait Queues), so its retype debit is
-72 bytes and a byte for every four CPUs (`ipc::endpoint::retype_bytes`), fixed for a boot and
-reported by `SYS_SYSTEM_INFO` as `EndpointRetypeBytes`: the 128-byte bin up to 224 CPUs, the
-512-byte bin up to 1760, and whole pages above. `repr(C)` fixes the state's order, which
+80 bytes and a byte for every four CPUs (`ipc::endpoint::retype_bytes`), fixed for a boot and
+reported by `SYS_SYSTEM_INFO` as `EndpointRetypeBytes`: the 128-byte bin up to 192 CPUs, the
+512-byte bin up to 1728, and whole pages above. `repr(C)` fixes the state's order, which
 `ipc/endpoint.rs` asserts: the fields a call or a receive touches (`lock`, `send`, `send_nonempty`,
-`receivers`, and the receive queue) take bytes 24 to 55 of the slot's first 64-byte cache line, and
+`receivers`, and the receive queue) take bytes 32 to 63 of the slot's first 64-byte cache line, and
 the wait-set pair, which a call reads only when it queues, and `recv_round`, which a receive reads
-only when it queues, end the state at byte 71. Every CPU's hint is at byte 72 or later, outside that
+only when it queues, end the state at byte 79. Every CPU's hint is at byte 80 or later, outside that
 line. `SYS_CAP_CREATE` zeroes the hints.
 
 `receivers` is raised when a slot with the Receive right on the endpoint is filled and lowered when
@@ -179,19 +179,21 @@ transit.
 
 **Ordering.** A receiver's lock-free park and a call that finds no receiver meet as two stores and
 two loads: the receiver publishes its stamp, then loads `send_nonempty`, the endpoint's `receivers`
-and its own capability's slot header (`NamedCap::held`), and settles the stamp; the caller links
-itself on the send queue, stores `send_nonempty`, then scans the tables again. These accesses, the
-stores of the slot hints and the drain's decrement of `receivers` are `SeqCst`, so the single total
-order of `SeqCst` operations puts one side's load after the other side's store: the receiver sees
-the queued caller and retracts its record to take the locked path, or the caller's scan meets the
-record, waits while it is tentative, and claims the receiver and unlinks itself. No claim takes a
-tentative record, so a retraction cannot lose, and no call takes a receiver that is about to
-retract. The release drain meets a late publish the same way: it decrements `receivers` before it
-scans, and the receiver loads the count after its publish and retracts. The free of any capability
-with the Receive right meets it the same way: it closes the slot's header by a read-modify-write,
-the interrupt drain that follows it issues a `SeqCst` fence before it reads the hints and the slots,
-and the receiver's load of the header is `SeqCst`. A receiver the drain's scan misses therefore
-reads its capability as gone, or holds another. A receive that takes the endpoint's lock reads its
+and its own capability's slot header (`NamedCap::held`: in its slot, used and not barred,
+[capability-internals.md](capability-internals.md) § Receives Through a Capability), and settles the
+stamp; the caller links itself on the send queue, stores `send_nonempty`, then scans the tables
+again. These accesses, the stores of the slot hints and the drain's decrement of `receivers` are
+`SeqCst`, so the single total order of `SeqCst` operations puts one side's load after the other
+side's store: the receiver sees the queued caller and retracts its record to take the locked path,
+or the caller's scan meets the record, waits while it is tentative, and claims the receiver and
+unlinks itself. No claim takes a tentative record, so a retraction cannot lose, and no call takes a
+receiver that is about to retract. The release drain meets a late publish the same way: it
+decrements `receivers` before it scans, and the receiver loads the count after its publish and
+retracts. The free of any capability that a receive came through, and the bar a call sets on one it
+carries, meet it the same way: each changes the slot's header by a read-modify-write, the interrupt
+drain that follows it issues a `SeqCst` fence before it reads the hints and the slots, and the
+receiver's load of the header is `SeqCst`. A receiver the drain's scan misses therefore reads its
+capability as gone, or holds another. A receive that takes the endpoint's lock reads its
 capability's header again under it (`receive_refused`) before it binds a caller or joins the queue:
 a hold that comes before the drain's first leaves the receiver where the drain finds it, and a later
 one reads the free. The free takes no endpoint lock, so such a hold can also meet it half done. The
@@ -243,52 +245,62 @@ loads one hint and one slot per CPU of the boot, and runs only when no receiver 
 with no record for the endpoint leaves the call to the queue and the other CPUs' tables: no call is
 refused for want of a slot.
 
-**Release when no receiver is left.** Every release of a freed slot's reference, after the slot was
-uncounted, tests the endpoint's `receivers`: `end_receives`, for a capability with the Receive
-right, in `sys_cap_delete`, a revoke's `dealloc_revoked` (`syscall/cap.rs`) and
-`release_moved_object` (`cap/transfer.rs`), and `release_if_unreceivable` in a dying CSpace's
-teardown (`cap/object.rs`). At zero it runs `release_waiters`, which releases the waiters of both
-queues, `DRAIN_BATCH_WAITERS` (16) per hold of `ep.lock` (`ipc::drain_in_batches`), with an
-interrupt window between batches; a waiter not yet released stays queued and unclaimed across the
-gap. For each it dequeues a queued caller, or claims a parked receiver (one published in a CPU's
-table, live or in an untaken transit, until a scan of the tables finds none, then a queued one, so
-that while a CPU's first receiver stays in its slot the receivers that queued behind it from that
-CPU follow it), stamps it `PARK_DISPOSITION_NO_RECEIVER` (a queued fault delivery
-`FAULT_OUTCOME_NO_RECEIVER`), removes a timed park's sleep-list entry, sets `wake_in_flight`, wakes
-it with `enqueue_and_wake`, and republishes `send_nonempty`. The Endpoint's dealloc runs the same
-drain. A call or receive that reads zero under `ep.lock` queues nothing, so the release whose
-decrement made the count zero finds every earlier waiter. A later release, or the dealloc, finds the
-waiters not yet released, if any, and drains them alongside it: no waiter joins once the count is
-zero (a receiver that publishes after the drain's scan loads the count after its publish and
-retracts), so every release returns with both queues and the tables empty of the endpoint's
-receivers. Once it holds no lock, the drain waits out every transit in the slots the endpoint's
-hints name (above), so the endpoint's dealloc frees nothing an evicting CPU still reaches.
+**What the free of a Receive capability owes.** The free of a slot returns its object's reference as
+a `FreedRef` (`cap/freed_ref.rs`), whose pointer's low bits say whether a receive may wait that came
+through the capability, whether the slot was the endpoint's last with the Receive right, and whether
+the capability had been sent, so a freed capability that owes nothing costs one test of the bits,
+and the endpoint is not read. When it owes something, `release_freed` runs `end_receives` once
+`DERIVATION_LOCK` is dropped and before the reference is released, which keeps the endpoint to the
+drain's end; a dying CSpace's release of its slots calls it for the last capability alone. An
+interrupt window precedes each drain, so a syscall that runs many masks interrupts for one batch of
+one drain at a time. One free takes the count to zero, and it is the one that releases every waiter:
 
-**Interrupt drain when others are left.** A capability with the Receive right that leaves its slot
-by a delete, a revoke or a move (`SYS_CAP_MOVE` or an IPC transfer) ends every receive that waited
-on the endpoint ([docs/ipc-design.md](../../../docs/ipc-design.md) § Endpoints). The free of a slot
-returns its object's reference as a `FreedRef` (`cap/freed_ref.rs`), which carries in the pointer's
-low bit whether the slot held that right, so a freed capability that did not costs one test of the
-bit, and the endpoint is not read. When it did and `receivers` is not zero, `end_receives` runs
-`interrupt_receives`, after `DERIVATION_LOCK` is dropped and before the freed slot's reference is
-released, which keeps the endpoint to the drain's end: once for a run of Receive capabilities on one
-endpoint that one batch of a revoke freed, whatever other capabilities lie between them
-(`DrainRun`). Each drain is preceded by an interrupt window, so a syscall that runs many masks
-interrupts for one batch of one drain at a time. A dying CSpace runs none: every thread bound to it
-is stopped before its slots are released, so no receive through one of its capabilities is left.
+- when the capability was the `CSpace`'s own, in place (below);
+- when it had been sent, by the reaper: the free ends the receives that came through it, if any, and
+  gives an endpoint that still has a waiter to the reaper with the slot's reference
+  ([capability-internals.md](capability-internals.md) § Reaper). Those waiters are its sender's to
+  choose, and none of them can be served meanwhile, since no receiver is left.
+
+**Release when no receiver is left.** `release_waiters` releases the waiters of both queues,
+`DRAIN_BATCH_WAITERS` (16) per hold of `ep.lock` (`ipc::drain_in_batches`), with an interrupt window
+between batches; a waiter not yet released stays queued and unclaimed across the gap. For each it
+dequeues a queued caller, or claims a parked receiver (one published in a CPU's table, live or in an
+untaken transit, until a scan of the tables finds none, then a queued one, so that while a CPU's
+first receiver stays in its slot the receivers that queued behind it from that CPU follow it),
+stamps it `PARK_DISPOSITION_NO_RECEIVER` (a queued fault delivery `FAULT_OUTCOME_NO_RECEIVER`),
+removes a timed park's sleep-list entry, sets `wake_in_flight`, wakes it with `enqueue_and_wake`,
+and republishes `send_nonempty`. The Endpoint's dealloc runs the same drain. A call or receive that
+reads zero under `ep.lock` queues nothing, so the drain that follows the decrement to zero finds
+every earlier waiter: no waiter joins once the count is zero (a receiver that publishes after the
+drain's scan loads the count after its publish and retracts), so it returns with both queues and the
+tables empty of the endpoint's receivers. Once it holds no lock, the drain waits out every transit
+in the slots the endpoint's hints name (above), so the endpoint's dealloc frees nothing an evicting
+CPU still reaches.
+
+**Interrupt drain.** A capability that a receive came through and that leaves its slot by a delete,
+a revoke or a move ends every receive that waits on the endpoint
+([docs/ipc-design.md](../../../docs/ipc-design.md) § Endpoints), by `interrupt_receives`: once for a
+run of such capabilities on one endpoint that one batch of a revoke freed, whatever other
+capabilities lie between them (`DrainRun`). An IPC call that carries such a capability runs the
+drain in its caller's thread before it sends, while the capability is barred and still in its slot
+(`end_carried_receives`), so the transfer of its message frees one that owes none. A dying CSpace
+runs none: every thread bound to it is stopped before its slots are released, so no receive through
+one of its capabilities is left.
 
 The drain (`RecvQueue::next_interrupted`) runs in batches as `release_waiters` does, and stamps each
-receiver `PARK_DISPOSITION_INTERRUPTED`. It visits each CPU's slot once, claiming a live record or
-one in an untaken transit, then raises the endpoint's `recv_round`, then takes the receivers at the
-queue's head whose recorded round (`recv_round` in the TCB, written by each push onto the queue) is
-older than the round it raised. That order is what makes it complete: an eviction moves a receiver
-from a slot to the queue's tail with the round it finds, and one that did so before the drain
-visited its slot has an older round, since the round rises only after the last visit. Rounds never
-fall along the queue, so the first receiver of the drain's own round or a later one ends the drain:
-a receiver that receives again meanwhile joins behind it and is not ended twice, and receivers that
-keep joining do not prolong the drain. Two drains of one endpoint interleave freely, each stopping
-at its own round; what one takes the other need not. The drain leaves the send queue alone and waits
-for no transit, since nothing is freed after it: the endpoint's dealloc waits for them.
+receiver `PARK_DISPOSITION_INTERRUPTED`, or `PARK_DISPOSITION_NO_RECEIVER` when no Receive
+capability on the endpoint is left, as a receive that begins then fails. It visits each CPU's slot
+once, claiming a live record or one in an untaken transit, then raises the endpoint's `recv_round`,
+then takes the receivers at the queue's head whose recorded round (`recv_round` in the TCB, written
+by each push onto the queue) is older than the round it raised. That order is what makes it
+complete: an eviction moves a receiver from a slot to the queue's tail with the round it finds, and
+one that did so before the drain visited its slot has an older round, since the round rises only
+after the last visit. Rounds never fall along the queue, so the first receiver of the drain's own
+round or a later one ends the drain: a receiver that receives again meanwhile joins behind it and is
+not ended twice, and receivers that keep joining do not prolong the drain. Two drains of one
+endpoint interleave freely, each stopping at its own round; what one takes the other need not. The
+drain leaves the send queue alone and waits for no transit, since nothing is freed after it: the
+endpoint's dealloc waits for them.
 
 ### Call Path (Sender)
 
@@ -299,7 +311,9 @@ for no transit, since nothing is freed after it: the endpoint's dealloc waits fo
 2. Stage the message in current_tcb.ipc_msg, in place: the label and the
    badge, the data words, read from the sender's message registers in its
    saved frame (data_count <= MSG_REGS_DATA_MAX) or its IPC buffer page
-   (above), and the cap handles; pre-validate the cap slots, open the park
+   (above), and the cap handles; pre-validate the cap slots, end the
+   receives made through the Receive capabilities among them
+   (end_carried_receives; § Wait Queues, Interrupt drain), open the park
    episode (open_call_episode);
    a non-zero timeout_ms (arg 2's high half) gives the call's deadline
 3. With interrupts masked and no lock held, when receivers != 0 and this CPU
@@ -409,9 +423,11 @@ no syscall on either side. Nothing is allocated on the path.
 `SYS_IPC_RECV` execution on the server's thread:
 
 ```
-1. Resolve endpoint_cap → verify Receive rights, and pre-allocate the
-   worst-case cap-slot headroom in the server's CSpace (a failure returns
-   here and leaves any earlier binding in place); open the park episode
+1. Resolve endpoint_cap → verify Receive rights and mark the slot used, in
+   its read section (capability-internals.md § Receives Through a
+   Capability), and pre-allocate the worst-case cap-slot headroom in the
+   server's CSpace (a failure returns here and leaves any earlier binding in
+   place); open the park episode
 2. Release an unreplied caller (release_unreplied_caller, no lock held):
    swap current_tcb.reply_tcb to null; if it held a caller bound by an
    earlier receive the server never replied to, stamp that caller's call
@@ -425,7 +441,8 @@ no syscall on either side. Nothing is allocated on the path.
    timed receive's sleep_deadline, publish the record as tentative, then load
    send_nonempty, receivers and the header of endpoint_cap's slot (SeqCst);
    if a caller is queued, no receiver is left, or the slot no longer holds
-   the capability, retract the record and continue below. Otherwise settle
+   the capability, used and not barred, retract the record and continue
+   below. Otherwise settle
    it live and commit_blocked_under_local_lock(current_tcb, BlockedOnRecv,
    ep): on a commit, a bounded receive's sleep_list_add, and
    RecvMiss::NoSender; on a refusal, the withdrawal (a won one stamps
@@ -434,8 +451,8 @@ no syscall on either side. Nothing is allocated on the path.
    Otherwise acquire endpoint lock and read the header of endpoint_cap's
    slot, then receivers, in that order (§ Wait Queues, Ordering); if
    receivers == 0, release the lock and return NoReceiver
-   (RecvMiss::NoReceiver); if the slot no longer holds the capability,
-   release it and return Interrupted (RecvMiss::Interrupted)
+   (RecvMiss::NoReceiver); if the slot no longer holds the capability, used
+   and not barred, release it and return Interrupted (RecvMiss::Interrupted)
 4. if the send queue is non-empty (bind_next_sender):
    // Fast path: a sender is waiting
    a. sender_tcb = head of the send queue (dequeued); copy its staged
@@ -666,9 +683,9 @@ same `(*tcb).sched_lock`, which carries it to the refusing parker (see
 | `dealloc_object(Notification)` wake of every waiter (`interrupt_all_waiters`) | removal from the waiter queue under `sig.lock` | INTERRUPTED |
 | `event_queue_drop` (`dealloc_object(EventQueue)`) wake of every waiter | removal from the waiter queue under `eq.lock` | INTERRUPTED |
 | `wait_set_drop` (`dealloc_object(WaitSet)`) wake of every waiter | removal from the waiter queue under `ws.lock` | INTERRUPTED |
-| the endpoint's send-queue drain (`release_waiters`, run by `end_receives` when the last capability with the Receive right left its slot, by `release_if_unreceivable` when a dying CSpace held it, and by `dealloc_object(Endpoint)`) | dequeue under `ep.lock`, one batch per hold | episode + NO_RECEIVER (faulter: episode, `fault_outcome` = `FAULT_OUTCOME_NO_RECEIVER` (8)) |
+| the endpoint's send-queue drain (`release_waiters`, run by `end_receives` when the last capability with the Receive right left its slot, by the reaper when that capability had been sent, and by `dealloc_object(Endpoint)`) | dequeue under `ep.lock`, one batch per hold | episode + NO_RECEIVER (faulter: episode, `fault_outcome` = `FAULT_OUTCOME_NO_RECEIVER` (8)) |
 | the endpoint's recv-queue drain (`release_waiters`) | dequeue under `ep.lock`, one batch per hold | NO_RECEIVER |
-| the endpoint's interrupt drain (`interrupt_receives`, run by `end_receives` when a capability with the Receive right left its slot and others are left) | the slot record's claim, or the dequeue, under `ep.lock`, one batch per hold | INTERRUPTED |
+| the endpoint's interrupt drain (`interrupt_receives`, run by `end_receives` when a capability that a receive came through left its slot, and by `end_carried_receives` before a call sends one) | the slot record's claim, or the dequeue, under `ep.lock`, one batch per hold | INTERRUPTED |
 | park-helper refused-commit rollbacks (`notification_wait`, `event_queue_recv`, `waitset_wait`, `endpoint_recv`'s recv-queue park) | source lock held continuously from publish to rollback — no waker ever saw the queued entry | INTERRUPTED on `ParkCommit::RefusedCancel` only; a `RefusedWake` rollback must leave the coalesced deposit deliverable |
 | `endpoint_recv`'s slot-park refused-commit rollback (`park_in_slot`, whose record is published without a lock) | the won withdrawal of its slot record; a lost withdrawal leaves the episode with the claimant: after a `RefusedCancel` the server commits again through `commit_blocked_claimed` for the claimant's wake, and after a `RefusedWake` the claimant's wake has already coalesced and the resume reads its deposit | INTERRUPTED on `ParkCommit::RefusedCancel` only, and only after a won withdrawal; a `RefusedWake` rollback must leave the coalesced deposit deliverable |
 
@@ -1319,6 +1336,10 @@ back-pointer, read under the source's lock, names a set not yet freed**: the set
 under that lock before the set's free, and a source's detach that read it holds its turn on the
 set's lock before the walk passes its member, so the set's free, which waits out the tickets on
 its own lock, waits for it. A member and its back-pointer change together, under both locks.
+
+A member is the endpoint's, not the capability's it was added through: sending, moving or deleting
+that capability leaves the member in place. The set then reports a caller queued since, and a waiter
+takes no call by it, since it receives through a capability of its own.
 
 A waiter needs no readiness for a freed source: a member no capability reaches could never be
 consumed, since a waiter receives from the source through its own capability, which the source's

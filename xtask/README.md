@@ -2953,6 +2953,13 @@ accounts the record offline:
    extra `threshold=` is the value its kept windows exceed. Such a line takes a run of one site
    alone. Its samples are the last `n` windows of the run whose sample exceeds the threshold,
    and the run's other windows are untimed. Any other rule of keeping windows divides no way.
+   A row whose windows are checked against the elapsed clock
+   ([shared/bench/README.md § Window rate check](../shared/bench/README.md#window-rate-check)),
+   which its line's extra `clock_stopped=` names, reads the counter four times per window, a
+   read on either side of each clock read, so its windows are a chain of rounds of two. Its
+   sample is the span between the inner two reads, and those spans are divided among the
+   chain's lines as a loop's windows are. Every round must be the same four addresses: such a
+   line takes no windows of another form, and no other line takes its.
 3. **Checks.** Each window of a gated line (`bench-check`'s gating rows of the icount mode)
    must retire exactly its sample: its instructions, less the attempts the counter did not
    count. Its value, its p50 or an amortized row's mean as `bench-check` compares it, must lie

@@ -25,14 +25,14 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::Scope;
 
-use bench::{Counters, Value, WINDOW_OPS_KEY};
+use bench::{CLOCK_STOPPED_KEY, ClockedSpan, Counters, Value, WINDOW_OPS_KEY};
 use shmem::{SpscHeader, SpscReader, SpscWriter};
 use syscall_abi::{
     SyscallError, THREAD_PLACEMENT_CPU, THREAD_PLACEMENT_IDLE_WAKES, THREAD_PLACEMENT_PULLS,
     THREAD_PLACEMENT_REMOTE_WAKES, THREAD_PLACEMENT_WAKE_MOVES,
 };
 
-use crate::harness::{IdleSpan, Outcome, calibrate, elapsed_us, report, settle};
+use crate::harness::{IdleSpan, Outcome, calibrate, clocked, report, settle};
 
 /// The work values measured: iterations of [`spin`] on each side per item,
 /// from none, where a sample is the handoff alone, to work that dwarfs a
@@ -91,18 +91,14 @@ pub fn run(counters: &Counters, cpus: u32) -> Outcome
     Ok(())
 }
 
-/// The cycles `region` took, between two counter reads. Every window of the
-/// benchmark, the calibration's included, is read here, so that all of them
-/// read the counter at the same two addresses: `cargo xtask path-account`
-/// divides a program's windows among its result lines by those addresses
+/// `region` in one [`clocked`] span. Every window of the benchmark, the
+/// calibration's included, is read here, so that all of them read the counter
+/// at the same four addresses: `cargo xtask path-account` divides a program's windows among its result lines by those addresses
 /// (xtask/README.md § `cargo xtask path-account`).
 #[inline(never)]
-fn timed(counters: &Counters, region: &mut dyn FnMut() -> Outcome) -> Result<u64, String>
+fn timed(counters: &Counters, region: &mut dyn FnMut() -> Outcome) -> Result<ClockedSpan, String>
 {
-    let start = counters.read();
-    let ran = region();
-    let cycles = counters.read().since(&start).cycles;
-    ran.map(|()| cycles)
+    clocked(counters, region)
 }
 
 /// Measure one work value with a pair of its own, on a ring and notifications
@@ -156,7 +152,7 @@ fn line(counters: &Counters, cpus: u32, work: u64) -> Outcome
     let extras = [
         (WINDOW_OPS_KEY, WINDOW_ITEMS),
         ("apart", measured.apart),
-        ("clock_stopped", measured.clock_stopped),
+        (CLOCK_STOPPED_KEY, measured.clock_stopped),
         ("window_us", measured.window_us),
     ];
     report(
@@ -539,16 +535,16 @@ fn observe(counters: &Counters, chan: &Channel) -> Result<Measured, String>
         // The halts of BENCH_CPU in the window alone: the mark before it ends
         // the span's part since the last window.
         let _ = idle.mark();
-        let (cycles, micros) = window(counters, chan)?;
+        let span = window(counters, chan)?;
         let halts = idle.mark();
         if i < WARMUP_WINDOWS
         {
             continue;
         }
-        elapsed = elapsed.saturating_add(micros);
-        if rate.window_counted(cycles, micros, halts)
+        elapsed = elapsed.saturating_add(span.micros);
+        if rate.window_counted(&span, halts)
         {
-            samples.push(cycles);
+            samples.push(span.cycles);
         }
         else
         {
@@ -571,24 +567,21 @@ fn observe(counters: &Counters, chan: &Channel) -> Result<Measured, String>
     })
 }
 
-/// One window: the counter read, the producer started, the consumer's word
-/// that the window's items passed awaited, the counter read again, between
-/// two reads of the elapsed clock; its cycles and its elapsed microseconds.
-fn window(counters: &Counters, chan: &Channel) -> Result<(u64, u64), String>
+/// One window's span: the producer started, then the consumer's word that the
+/// window's items passed awaited.
+fn window(counters: &Counters, chan: &Channel) -> Result<ClockedSpan, String>
 {
-    let first = elapsed_us()?;
     let mut bits = 0;
-    let cycles = timed(counters, &mut || {
+    let span = timed(counters, &mut || {
         chan.signal(chan.go, GO);
         bits = chan.wait(chan.done)?;
         Ok(())
     })?;
-    let last = elapsed_us()?;
     if bits & DONE == 0
     {
         return Err(format!("the window ended on bits {bits:#x}"));
     }
-    Ok((cycles, last.saturating_sub(first)))
+    Ok(span)
 }
 
 /// One placement view of a thread.

@@ -248,6 +248,10 @@ pub struct Line
     /// The line's threshold (`bench::THRESHOLD_KEY`), when it keeps only the
     /// windows of its loop whose sample exceeds it.
     pub threshold: Option<u64>,
+    /// Whether the line's windows are checked against the elapsed clock (it
+    /// carries `bench::CLOCK_STOPPED_KEY`): each is four counter reads, and
+    /// its sample lies between the inner two.
+    pub clocked: bool,
 }
 
 /// One result line of a program and the windows that made it.
@@ -331,6 +335,13 @@ struct Miss
 /// the last `n` windows of the run whose sample exceeds the threshold, the
 /// run's other windows untimed.
 ///
+/// A line whose windows are checked against the elapsed clock
+/// ([`Line::clocked`]) reads the counter four times per window, at the same
+/// four addresses in every one: its windows are a chain of rounds of two, of
+/// which the line reports the span between the inner two reads alone
+/// ([`clocked_windows`]). Those spans are divided among consecutive such lines
+/// as a loop's windows are; such a line takes windows of no other form.
+///
 /// # Errors
 /// No division of the windows into the lines' samples summarizes to every
 /// line: the pairing of the reads is not the program's, or a benchmark does
@@ -395,8 +406,34 @@ fn divide(
         miss.note(first, || "no windows are left for it".to_owned());
         return Ok(false);
     };
+    let clocked = lines.first().is_some_and(|line| line.clocked);
     let run = match group
     {
+        &Group::Chain(chain) if clocked =>
+        {
+            let Some(inner) = clocked_windows(windows, chain)?
+            else
+            {
+                miss.note(first, || {
+                    format!(
+                        "the chain of windows from {} is not of rounds of the same four reads",
+                        chain.start
+                    )
+                });
+                return Ok(false);
+            };
+            return divide_loop(lines, first, windows, &inner, rest, out, miss);
+        }
+        Group::Loop(run) if clocked =>
+        {
+            miss.note(first, || {
+                format!(
+                    "the run of windows {}..{} reads the counter twice per window, not four times",
+                    run.start, run.end
+                )
+            });
+            return Ok(false);
+        }
         Group::Loop(run) => run,
         &Group::Chain(chain) => return divide_chain(lines, first, windows, chain, rest, out, miss),
     };
@@ -404,11 +441,34 @@ fn divide(
     {
         return divide_threshold(lines, first, windows, (run, threshold), rest, out, miss);
     }
+    let run = windows.get(run.clone()).context("a run past the windows")?;
+    divide_loop(lines, first, windows, run, rest, out, miss)
+}
+
+/// Give `run`, the windows of one loop, to the most of `lines` whose samples
+/// it holds with an equal warm-up each, then `rest`, groups of `windows`, to
+/// the lines after them.
+fn divide_loop(
+    lines: &[Line],
+    first: usize,
+    windows: &[Window],
+    run: &[Window],
+    rest: &[Group],
+    out: &mut Vec<Row>,
+    miss: &mut Miss,
+) -> Result<bool>
+{
+    let from = run.first().map_or(0, |w| w.open);
+    let clocked = lines.first().is_some_and(|line| line.clocked);
     // The line counts whose samples fit the run with an equal warm-up each,
     // and that warm-up.
     let mut fits = Vec::new();
     let mut need = 0usize;
-    for (taken, line) in (1usize..).zip(lines.iter().take_while(|l| l.threshold.is_none()))
+    for (taken, line) in (1usize..).zip(
+        lines
+            .iter()
+            .take_while(|l| l.threshold.is_none() && l.clocked == clocked),
+    )
     {
         need = need
             .checked_add(usize::try_from(line.summary.n)?)
@@ -427,15 +487,15 @@ fn divide(
     {
         miss.note(first, || {
             format!(
-                "the run of windows {}..{} holds too few for its samples",
-                run.start, run.end
+                "the run of {} windows from read {from} holds too few for its samples",
+                run.len()
             )
         });
     }
     for &(taken, warm_up) in fits.iter().rev()
     {
         let mark = out.len();
-        let mut next = run.start;
+        let mut next = 0usize;
         let mut kept = true;
         for (line, Line { key, summary, .. }) in (first..).zip(lines.iter().take(taken))
         {
@@ -445,15 +505,15 @@ fn divide(
             let end = start
                 .checked_add(usize::try_from(summary.n)?)
                 .context("a window index out of range")?;
-            let taken = windows.get(start..end).context("a run past the windows")?;
+            let taken = run.get(start..end).context("a run past its windows")?;
             let mut samples: Vec<u64> = taken.iter().map(|w| w.sample).collect();
             let got = bench::summarize(&mut samples);
             if got.as_ref() != Some(summary)
             {
                 miss.note(line, || {
                     format!(
-                        "after {warm_up} warm-up windows, windows {start}..{end} summarize to \
-                         {got:?}, not to the line's {summary:?}"
+                        "after {warm_up} warm-up windows, windows {start}..{end} of the run from \
+                         read {from} summarize to {got:?}, not to the line's {summary:?}"
                     )
                 });
                 kept = false;
@@ -675,6 +735,35 @@ fn chain_legs(windows: &[Window], chain: Chain) -> Result<Option<Vec<Vec<Window>
         }
     }
     Ok(Some(legs))
+}
+
+/// The windows between the inner two reads of each round of `chain`, when
+/// every round is the same four reads: a counter read on either side of each
+/// clock read around the measured region (`bench::ClockedSpan`). `None` when a
+/// round reads the counter more often or at another address, or the counter
+/// ran backwards within one.
+///
+/// # Errors
+/// The chain runs past the windows.
+fn clocked_windows(windows: &[Window], chain: Chain) -> Result<Option<Vec<Window>>>
+{
+    let round = chain
+        .start
+        .checked_add(chain.period)
+        .and_then(|end| windows.get(chain.start..end))
+        .context("a chain past the windows")?;
+    let sites = round.iter().map(|w| w.site).collect::<Vec<_>>();
+    let same = windows
+        .get(chain.start..)
+        .unwrap_or_default()
+        .chunks_exact(chain.period.max(1))
+        .take(chain.rounds)
+        .all(|round| round.iter().map(|w| w.site).eq(sites.iter().copied()));
+    if chain.period != 2 || !same
+    {
+        return Ok(None);
+    }
+    Ok(chain_legs(windows, chain)?.and_then(|legs| legs.into_iter().nth(1)))
 }
 
 /// Give a chain ([`Group::Chain`]) to the next `2 * period` of `lines`, one
@@ -949,7 +1038,38 @@ R 6000 1 45
             key: key(name),
             summary: summary(samples),
             threshold: None,
+            clocked: false,
         }
+    }
+
+    fn clocked_line(name: &str, samples: &[u64]) -> Line
+    {
+        Line {
+            clocked: true,
+            ..line(name, samples)
+        }
+    }
+
+    /// The windows of a loop that reads the counter at sites `site` to
+    /// `site + 3`, outer, inner, inner, outer, in each of its windows, whose
+    /// inner spans are `samples` and whose clock reads take 7 cycles each.
+    fn clocked_at(site: u64, samples: &[u64]) -> Vec<Window>
+    {
+        let mut at = 0;
+        let mut reads = Vec::new();
+        for sample in samples
+        {
+            for (offset, span) in [0, 7, *sample, 7].into_iter().enumerate()
+            {
+                at += span;
+                reads.push((reads.len(), site + offset as u64, at));
+            }
+        }
+        let (pairs, _) = reads.as_chunks::<2>();
+        pairs
+            .iter()
+            .map(|&[open, close]| Window::between(open, close).unwrap())
+            .collect()
     }
 
     fn threshold_line(name: &str, samples: &[u64], threshold: u64) -> Line
@@ -1110,6 +1230,76 @@ R 6000 1 45
             .map(|r| (r.warm_up, r.windows.iter().map(|w| w.sample).collect()))
             .collect();
         assert_eq!(spans, [(1, vec![80, 70, 75]), (0, vec![9, 9])]);
+    }
+
+    // Defect guarded: a row whose windows are checked against the clock, which
+    // reads the counter on both sides of each clock read, divided by the pairs
+    // of its reads, so that no division held and no row of ubench was accounted.
+    #[test]
+    fn clocked_lines_take_the_inner_span_of_each_of_their_windows()
+    {
+        // A plain loop, two clocked lines of one loop with two warm-up windows
+        // each, a clocked line of its own, then a plain loop again.
+        let ws = [
+            at(20, &[3, 4]),
+            clocked_at(1, &[90, 80, 5, 6, 5, 70, 60, 8, 7, 8]),
+            clocked_at(30, &[40, 11, 12]),
+            at(40, &[9, 9]),
+        ]
+        .concat();
+        let lines = [
+            line("a", &[3, 4]),
+            clocked_line("b", &[5, 6, 5]),
+            clocked_line("c", &[8, 7, 8]),
+            clocked_line("d", &[11, 12]),
+            line("e", &[9, 9]),
+        ];
+        let got = rows(&lines, &ws).unwrap();
+        let spans: Vec<(usize, Vec<u64>)> = got
+            .iter()
+            .map(|r| (r.warm_up, r.windows.iter().map(|w| w.sample).collect()))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                (0, vec![3, 4]),
+                (2, vec![5, 6, 5]),
+                (2, vec![8, 7, 8]),
+                (1, vec![11, 12]),
+                (0, vec![9, 9]),
+            ]
+        );
+        // The window opens at the round's second read and closes at its third:
+        // the third round's reads are 8 to 11.
+        let sample = &got[1].windows[0];
+        assert_eq!((sample.open, sample.close), (9, 10));
+        assert_eq!(sample.site, (2, 3));
+    }
+
+    #[test]
+    fn a_clocked_line_takes_no_other_form_and_no_other_line_takes_it()
+    {
+        // A clocked line over plain windows, and a plain line over clocked ones.
+        rows(&[clocked_line("a", &[5, 6])], &at(1, &[5, 6])).unwrap_err();
+        rows(&[line("a", &[5, 6])], &clocked_at(1, &[5, 6])).unwrap_err();
+        // A round whose inner reads are at other addresses.
+        let mut ws = clocked_at(1, &[5, 6, 5]);
+        ws[2].site.1 = 50;
+        rows(&[clocked_line("a", &[5, 6, 5])], &ws).unwrap_err();
+        // A sample the line does not report.
+        rows(&[clocked_line("a", &[5, 7])], &clocked_at(1, &[5, 6])).unwrap_err();
+    }
+
+    #[test]
+    fn clocked_windows_cut_short_are_refused()
+    {
+        let lines = [clocked_line("a", &[5, 6, 5]), line("b", &[9, 9])];
+        let whole = clocked_at(1, &[5, 6, 5]);
+        rows(&lines, &[whole.clone(), at(20, &[9, 9])].concat()).unwrap();
+        // The last round without its closing two reads.
+        rows(&lines, &[&whole[..5], &at(20, &[9, 9])].concat()).unwrap_err();
+        // The first round without its opening two.
+        rows(&lines, &[&whole[1..], &at(20, &[9, 9])].concat()).unwrap_err();
     }
 
     #[test]

@@ -41,10 +41,13 @@ use std::io::{Read, Write};
 use std::os::seraph::startup_info;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use bench::{Counters, CycleRate, Span, SpanTally, Value, WINDOW_OPS_KEY, summarize};
+use bench::{
+    CLOCK_STOPPED_KEY, ClockedSpan, Counters, CycleRate, Span, SpanTally, Value, WINDOW_OPS_KEY,
+    summarize,
+};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 
-use crate::harness::{IdleSpan, Outcome, calibrate, elapsed_us, report, settle, skip};
+use crate::harness::{IdleSpan, Outcome, calibrate, clocked, report, settle, skip};
 
 /// Where the build installs the fixture whose `faultstorm` mode faults.
 const PROGRAM_MODES: &str = "/system/tests/fixtures/programs/program-modes";
@@ -150,16 +153,13 @@ pub fn run(counters: &Counters, cpus: u32) -> Outcome
     Ok(())
 }
 
-/// The cycles `region` took, between two counter reads. Every window of the
-/// benchmark, the calibration's included, is read here, so that all of them
-/// read the counter at the same two addresses (`harness::Timed`).
+/// `region` in one [`clocked`] span. Every window of the benchmark, the
+/// calibration's included, is read here, so that all of them read the counter
+/// at the same four addresses (`harness::Timed`).
 #[inline(never)]
-fn timed(counters: &Counters, region: &mut dyn FnMut() -> Outcome) -> Result<u64, String>
+fn timed(counters: &Counters, region: &mut dyn FnMut() -> Outcome) -> Result<ClockedSpan, String>
 {
-    let start = counters.read();
-    let ran = region();
-    let cycles = counters.read().since(&start).cycles;
-    ran.map(|()| cycles)
+    clocked(counters, region)
 }
 
 /// What the observer measured of one process count.
@@ -225,7 +225,7 @@ fn line(counters: &Counters, cpus: u32, procs: u32) -> Outcome
         &mut samples,
         &[
             (WINDOW_OPS_KEY, window_ops),
-            ("clock_stopped", measured.clock_stopped),
+            (CLOCK_STOPPED_KEY, measured.clock_stopped),
             ("window_us", measured.window_us),
             ("faults_per_s", faults_per_s),
         ],
@@ -315,7 +315,7 @@ fn observe(counters: &Counters, storm: &mut Storm) -> Result<Measured, String>
         // The halts of BENCH_CPU in the window alone: the mark before it ends
         // the span's part since the last window.
         let _ = idle.mark();
-        let (cycles, micros) = window(counters, storm)?;
+        let span = window(counters, storm)?;
         let halts = idle.mark();
         let Some(before) = counts_before
         else
@@ -342,10 +342,10 @@ fn observe(counters: &Counters, storm: &mut Storm) -> Result<Measured, String>
         spans
             .record(storm.spans())
             .map_err(|e| format!("the processes' spans: {e:?}"))?;
-        elapsed = elapsed.saturating_add(micros);
-        if rate.window_counted(cycles, micros, halts)
+        elapsed = elapsed.saturating_add(span.micros);
+        if rate.window_counted(&span, halts)
         {
-            samples.push(cycles);
+            samples.push(span.cycles);
         }
         else
         {
@@ -407,19 +407,15 @@ fn log_spans(spans: &Spans, cpus: u32, procs: u32)
     );
 }
 
-/// One window: the counter read, every process started on a timed round,
-/// each one's answer that its chunks are backed awaited with its span
-/// ([`Storm::spans`]), the counter read again, between two reads of the
-/// elapsed clock; its cycles and its elapsed microseconds.
-fn window(counters: &Counters, storm: &mut Storm) -> Result<(u64, u64), String>
+/// One window's span: every process started on a timed round, then each one's
+/// answer that its chunks are backed awaited with its own span
+/// ([`Storm::spans`]).
+fn window(counters: &Counters, storm: &mut Storm) -> Result<ClockedSpan, String>
 {
-    let first = elapsed_us()?;
-    let cycles = timed(counters, &mut || {
+    timed(counters, &mut || {
         storm.send_all(b't')?;
         storm.expect_spans()
-    })?;
-    let last = elapsed_us()?;
-    Ok((cycles, last.saturating_sub(first)))
+    })
 }
 
 /// One `faultstorm` process and the ends of its stdin and stdout.

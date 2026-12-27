@@ -49,8 +49,8 @@ pub use line::{
     Unit, Value, parse_line,
 };
 pub use rate::{
-    CALIBRATION_SPANS, CycleRate, RATE_SLACK_MICROS, RATE_TOLERANCE_PERCENT, Uncalibrated,
-    calibrate,
+    CALIBRATION_SPANS, CLOCK_STOPPED_KEY, ClockedSpan, CycleRate, RATE_SLACK_MICROS,
+    RATE_TOLERANCE_PERCENT, Uncalibrated, calibrate,
 };
 pub use settle::{SETTLE_SLEEP_MS, SETTLE_SLEEPS, Unsettled, settle};
 pub use spans::{Span, SpanError, SpanTally};

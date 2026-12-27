@@ -12,26 +12,34 @@
 //! § Window rate check). The reader therefore also reads a clock that runs
 //! through halts, the kernel's elapsed microseconds, around each window, and
 //! measures the counter's rate against that clock over spans in which the
-//! CPU did not halt ([`calibrate`]). A window whose cycles fall short of its
-//! elapsed time at that rate, by more than the check's tolerance, did not
-//! count all of it, unless its CPU did not halt in it, when its counter ran
-//! throughout.
+//! CPU did not halt ([`calibrate`]). It reads the counter once more on the
+//! outer side of each clock read ([`ClockedSpan`]), so that the cycles it
+//! judges a window by cover the clock's reads, whatever those take. A window
+//! whose covering cycles fall short of its elapsed time at that rate, by more
+//! than the check's tolerance, did not count all of it, unless its CPU did not
+//! halt in it, when its counter ran throughout.
 
 use core::cmp::Ordering;
 use core::fmt;
 
-/// The percentage by which a window's cycles may fall short of its elapsed
-/// time at the measured rate: the rate's own error and the elapsed clock's
-/// truncation over a long window.
+/// The percentage by which a window's covering cycles may fall short of its
+/// elapsed time at the measured rate: the rate's own error, and a virtual CPU
+/// moved in the window between CPUs whose counters differ.
 pub const RATE_TOLERANCE_PERCENT: u64 = 5;
 
 /// The percentage of the elapsed time at the rate a window's cycles must reach.
 const FLOOR_PERCENT: u64 = 100 - RATE_TOLERANCE_PERCENT;
 
 /// The microseconds of a window's elapsed time the check does not require the
-/// cycles to cover: the truncation of each of the two elapsed reads to a whole
-/// microsecond, and the reads themselves, which lie outside the cycle reads.
-pub const RATE_SLACK_MICROS: u64 = 3;
+/// covering cycles to cover: two elapsed reads, each truncated to a whole
+/// microsecond, differ by at most one more than the time between them.
+pub const RATE_SLACK_MICROS: u64 = 1;
+
+/// The result line's extra that counts the windows left out because their
+/// counter did not count their elapsed time. A row that carries it reads each
+/// of its windows as a [`ClockedSpan`], four counter reads, and reports the
+/// cycles between the inner two.
+pub const CLOCK_STOPPED_KEY: &str = "clock_stopped";
 
 /// The spans [`calibrate`] measures: an odd number, so that one is the middle
 /// one, and a fixed one, whatever the spans measure, so that every row reads
@@ -39,6 +47,26 @@ pub const RATE_SLACK_MICROS: u64 = 3;
 /// `cargo xtask path-account` needs to divide a program's windows among its
 /// rows (`xtask/README.md` § `cargo xtask path-account`).
 pub const CALIBRATION_SPANS: usize = 5;
+
+/// One span of a reader that checks its counter against the elapsed clock,
+/// from six reads in this order: the counter, the clock, the counter, then
+/// after the measured region the counter, the clock, the counter.
+///
+/// The clock's reads take time, and a host can stall a virtual CPU between any
+/// two reads. That time can lie in `micros` and not in `cycles`, but `covering`
+/// holds all of `micros`: a counter that ran throughout leaves `covering` never
+/// short of it, and `cycles` never past it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockedSpan
+{
+    /// The cycles between the inner two counter reads, around the region
+    /// alone: the sample.
+    pub cycles: u64,
+    /// The cycles between the outer two counter reads, around both clock reads.
+    pub covering: u64,
+    /// The microseconds between the two clock reads.
+    pub micros: u64,
+}
 
 /// Why [`calibrate`] measured no rate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,20 +103,19 @@ impl<E: fmt::Display> fmt::Display for Uncalibrated<E>
 /// The counter's rate against the elapsed-time clock: the middle one of the
 /// rates of [`CALIBRATION_SPANS`] spans.
 ///
-/// `span` keeps the calling CPU busy over one span and returns the cycles the
-/// counter advanced in it and the microseconds between a read of the clock
-/// before the counter's first read and one after its last. One rate judges
-/// every window of a row, so a rate too high leaves out all of them. A host
-/// that stalls the CPU between a clock read and the counter read beside it
-/// makes that span's rate low, and one that moves a virtual CPU between CPUs
-/// whose counters differ makes a span's rate high or low; the middle rate is
-/// right as long as fewer than half the spans are disturbed.
+/// `span` keeps the calling CPU busy over one span and returns it. One rate
+/// judges every window of a row, so a rate too high leaves out all of them:
+/// each span's rate is its inner cycles over its microseconds, which the
+/// clock's reads, or a stall of the CPU beside one, make low and never high. A
+/// host that moves a virtual CPU between CPUs whose counters differ makes a
+/// span's rate high or low; the middle rate is right as long as fewer than
+/// half the spans are disturbed.
 ///
 /// # Errors
 /// [`Uncalibrated::Read`] when `span` fails, and [`Uncalibrated::NoRate`] when
 /// a span measures no rate.
 pub fn calibrate<E>(
-    mut span: impl FnMut() -> Result<(u64, u64), E>,
+    mut span: impl FnMut() -> Result<ClockedSpan, E>,
 ) -> Result<CycleRate, Uncalibrated<E>>
 {
     let mut rates = [CycleRate {
@@ -97,7 +124,7 @@ pub fn calibrate<E>(
     }; CALIBRATION_SPANS];
     for rate in &mut rates
     {
-        let (cycles, micros) = span().map_err(Uncalibrated::Read)?;
+        let ClockedSpan { cycles, micros, .. } = span().map_err(Uncalibrated::Read)?;
         *rate = CycleRate::new(cycles, micros).ok_or(Uncalibrated::NoRate { cycles, micros })?;
     }
     rates.sort_unstable_by(CycleRate::cmp_speed);
@@ -137,11 +164,11 @@ impl CycleRate
         ours.cmp(&u128::from(other.cycles).saturating_mul(u128::from(self.micros)))
     }
 
-    /// Whether a window of `cycles`, read between two reads of the elapsed
-    /// clock `micros` apart, counted its elapsed time: `false` when the cycles
-    /// fall short of `micros`, less [`RATE_SLACK_MICROS`], at this rate by
-    /// more than [`RATE_TOLERANCE_PERCENT`], as a counter that stopped while
-    /// its CPU halted leaves them.
+    /// Whether `cycles`, read around two reads of the elapsed clock `micros`
+    /// apart, counted that time: `false` when they fall short of `micros`, less
+    /// [`RATE_SLACK_MICROS`], at this rate by more than
+    /// [`RATE_TOLERANCE_PERCENT`], as a counter that stopped while its CPU
+    /// halted leaves them.
     #[must_use]
     pub fn counted(&self, cycles: u64, micros: u64) -> bool
     {
@@ -171,29 +198,40 @@ impl CycleRate
         u64::try_from(nanos).unwrap_or(u64::MAX)
     }
 
-    /// Whether a window of `cycles`, read between two reads of the elapsed
-    /// clock `micros` apart, over which its CPU halted `halts` times, counted
-    /// its elapsed time. A counter stops only while its CPU halts, so a window
+    /// Whether `window`, over which its CPU halted `halts` times, counted its
+    /// elapsed time. A counter stops only while its CPU halts, so a window
     /// whose CPU did not halt (`Some(0)`) counted it whatever its rate; one
     /// whose CPU halted, or whose halts were not read (`None`), is judged by
-    /// [`CycleRate::counted`].
+    /// its covering cycles ([`CycleRate::counted`]).
     #[must_use]
-    pub fn window_counted(&self, cycles: u64, micros: u64, halts: Option<u64>) -> bool
+    pub fn window_counted(&self, window: &ClockedSpan, halts: Option<u64>) -> bool
     {
-        halts == Some(0) || self.counted(cycles, micros)
+        halts == Some(0) || self.counted(window.covering, window.micros)
     }
 }
 
 #[cfg(test)]
 mod tests
 {
-    use super::{CALIBRATION_SPANS, CycleRate, RATE_SLACK_MICROS, Uncalibrated, calibrate};
+    use super::{
+        CALIBRATION_SPANS, ClockedSpan, CycleRate, RATE_SLACK_MICROS, Uncalibrated, calibrate,
+    };
+
+    /// A span whose clock reads took no time.
+    fn clocked((cycles, micros): (u64, u64)) -> ClockedSpan
+    {
+        ClockedSpan {
+            cycles,
+            covering: cycles,
+            micros,
+        }
+    }
 
     /// The outcome of a calibration whose spans measure `spans` in turn.
     fn calibrated(spans: &[(u64, u64)]) -> Result<CycleRate, Uncalibrated<i64>>
     {
         let mut next = spans.iter().copied();
-        let rate = calibrate(|| next.next().ok_or(-1));
+        let rate = calibrate(|| next.next().map(clocked).ok_or(-1));
         assert!(rate.is_err() || next.next().is_none(), "spans left over");
         rate
     }
@@ -213,7 +251,7 @@ mod tests
             (6_001_000, 2_000),
             steady,
         ];
-        let window = |rate: CycleRate| rate.window_counted(289 * 3_000, 289, Some(1));
+        let window = |rate: CycleRate| rate.window_counted(&clocked((289 * 3_000, 289)), Some(1));
         for _ in 0..spans.len()
         {
             spans.rotate_left(1);
@@ -223,6 +261,40 @@ mod tests
         }
         // The rate of the fast span alone leaves the window out.
         assert!(!window(CycleRate::new(6_480_000, 2_000).unwrap()));
+    }
+
+    // Defect guarded: a window judged by the cycles between its clock reads,
+    // so that the time those reads took, or a stall beside one, left out a
+    // window whose counter ran throughout.
+    #[test]
+    fn the_time_of_the_clock_reads_does_not_leave_a_window_out()
+    {
+        // 3000 cycles per microsecond, clock reads that take 20 us each, and
+        // calibration spans that lose the same time.
+        let read = 20;
+        let rate = calibrate(|| {
+            Ok::<_, i64>(ClockedSpan {
+                cycles: 2_000 * 3_000,
+                covering: (2_000 + 2 * read) * 3_000,
+                micros: 2_000 + read,
+            })
+        })
+        .unwrap();
+        let ran = ClockedSpan {
+            cycles: 280 * 3_000,
+            covering: (280 + 2 * read) * 3_000,
+            micros: 280 + read,
+        };
+        assert!(rate.window_counted(&ran, Some(1)));
+        // The inner cycles alone fall short of the clock.
+        assert!(!rate.counted(ran.cycles, ran.micros));
+        // A counter that stopped for 100 us of the window is still caught.
+        let stopped = ClockedSpan {
+            cycles: ran.cycles - 100 * 3_000,
+            covering: ran.covering - 100 * 3_000,
+            ..ran
+        };
+        assert!(!rate.window_counted(&stopped, Some(1)));
     }
 
     #[test]
@@ -278,12 +350,12 @@ mod tests
         let rate = CycleRate::new(2_000_000, 2_000).unwrap();
         assert!(rate.counted(100_000, 100));
         // Short by the tolerance and the slack: still counted.
-        assert!(rate.counted(92_200, 100));
+        assert!(rate.counted(94_100, 100));
         // The counter stopped for half the window.
         assert!(!rate.counted(50_000, 100));
-        // Just under the floor: (100 - 3) * 1000 * 95 / 100 = 92_150.
-        assert!(!rate.counted(92_149, 100));
-        assert!(rate.counted(92_150, 100));
+        // Just under the floor: (100 - 1) * 1000 * 95 / 100 = 94_050.
+        assert!(!rate.counted(94_049, 100));
+        assert!(rate.counted(94_050, 100));
     }
 
     #[test]
@@ -298,14 +370,15 @@ mod tests
     fn a_window_whose_cpu_did_not_halt_counts_whatever_its_rate()
     {
         // 1000 cycles per microsecond; 90_000 cycles in 100 us is below the
-        // floor (92_150), as the clock's reads around a window that other
-        // vCPUs' instructions lengthen under icount leave it.
+        // floor (94_050).
         let rate = CycleRate::new(2_000_000, 2_000).unwrap();
-        assert!(rate.window_counted(90_000, 100, Some(0)));
-        assert!(!rate.window_counted(90_000, 100, Some(1)));
-        assert!(!rate.window_counted(90_000, 100, None));
-        assert!(rate.window_counted(100_000, 100, Some(3)));
-        assert!(rate.window_counted(100_000, 100, None));
+        let short = clocked((90_000, 100));
+        let whole = clocked((100_000, 100));
+        assert!(rate.window_counted(&short, Some(0)));
+        assert!(!rate.window_counted(&short, Some(1)));
+        assert!(!rate.window_counted(&short, None));
+        assert!(rate.window_counted(&whole, Some(3)));
+        assert!(rate.window_counted(&whole, None));
     }
 
     #[test]

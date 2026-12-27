@@ -20,7 +20,8 @@ use syscall::SyscallError;
 use super::cspace::{CSpace, SlotPermit};
 use super::derivation::replace;
 use super::freed_ref::FreedRef;
-use super::slot::SlotId;
+use super::slot::{CapTag, EpRights, SlotId};
+use super::slot_header::Origin;
 
 /// A completed move.
 #[derive(Debug)]
@@ -28,31 +29,95 @@ pub struct Moved
 {
     /// The destination handle (generation + index), minted at insert.
     pub handle: u64,
-    /// The object reference the freed source slot held, which the caller drops
-    /// with [`release_moved_object`] after releasing every lock.
+    /// The object reference the freed source slot held, which the caller
+    /// releases with `cap::object::release_freed` after releasing every lock.
     pub release: Option<FreedRef>,
 }
 
-/// How a move's destination takes its object reference.
-#[derive(Clone, Copy)]
-pub enum DestRef
+/// The operation a move belongs to: how its destination takes the object
+/// reference, where its capability comes from, and who ends the receives made
+/// through a Receive capability at the source.
+///
+/// An IPC transfer takes its references unchecked: the caller checked the
+/// ceiling for every cap of the message under the same lock hold, before its
+/// first move ([`check_transfer_ref_limits`]), since a message must not refuse
+/// one cap after another has moved. Its destinations hold sent capabilities
+/// ([`Origin::Sent`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MoveKind
 {
-    /// Checked against `REF_COUNT_LIMIT` here; the move refuses
-    /// `QuotaExceeded` at the ceiling (`SYS_CAP_MOVE`).
-    Checked,
-    /// Taken unchecked: the caller checked the ceiling for every cap of the
-    /// operation under the same lock hold, before its first move
-    /// ([`check_transfer_ref_limits`]; an IPC transfer, which must not refuse
-    /// one cap after another has moved).
-    Prechecked,
+    /// `SYS_CAP_MOVE`. The reference is checked against `REF_COUNT_LIMIT` here,
+    /// and the move refuses `QuotaExceeded` at the ceiling. The destination
+    /// keeps the source's origin. The mover ends the receives.
+    Holder,
+    /// The message of a reply. The replier, whose thread runs the move, ends
+    /// the receives made through its own capability.
+    Reply,
+    /// The message of a call, whose receiver may run the move. The caller ended
+    /// the receives before it sent, and [`bar_receives`] barred the source's
+    /// Receive capabilities under this lock hold, so the move owes no end.
+    Call,
+}
+
+/// Bar every Receive capability among a call's transfer handles to receives
+/// ([`SlotHeader::bar`](super::slot_header::SlotHeader::bar)), so that their
+/// moves owe no end of receives ([`MoveKind::Call`]); or bar none and refuse
+/// the message, when a receive came through one of them since its caller ended
+/// its receives, or another call is ending them. Costs one step a handle
+/// whatever waits on the endpoints.
+///
+/// The bar goes with the slot when the move frees it. A handle that names no
+/// capability is left to the slot validation that accompanies this.
+///
+/// # Errors
+///
+/// `InvalidState` when a receive may wait that came through one of the
+/// capabilities.
+///
+/// # Safety
+///
+/// The caller holds `DERIVATION_LOCK` for writing, under which no slot is
+/// freed, and moves every handle, or none and drops the hold's result, before
+/// it releases the lock.
+pub unsafe fn bar_receives(cs: &CSpace, handles: &[u64]) -> Result<(), SyscallError>
+{
+    let receiver = |handle: u64| {
+        cs.live_slot(handle).map(|(_, slot)| slot).filter(|slot| {
+            let word = slot.word();
+            word.tag() == CapTag::Endpoint && word.rights().contains(EpRights::RECEIVE.erase())
+        })
+    };
+    for (i, &handle) in handles.iter().enumerate()
+    {
+        let Some(slot) = receiver(handle)
+        else
+        {
+            continue;
+        };
+        let before = slot.header().bar();
+        if !before.owes_end()
+        {
+            continue;
+        }
+        // A bar that was there is another call's; one set here goes again.
+        if !before.barred()
+        {
+            slot.header().unbar();
+        }
+        for slot in handles.iter().take(i).filter_map(|&h| receiver(h))
+        {
+            slot.header().unbar();
+        }
+        return Err(SyscallError::InvalidState);
+    }
+    Ok(())
 }
 
 /// Refuse a set of transfer handles one of which names an object at
 /// [`REF_COUNT_LIMIT`](super::object::REF_COUNT_LIMIT), so a message's moves
-/// can take their destinations' references unchecked
-/// ([`DestRef::Prechecked`]) and none refuses one cap after earlier ones
-/// moved. A handle that names no capability passes: the slot validation that
-/// accompanies this check refuses it.
+/// can take their destinations' references unchecked ([`MoveKind`]) and none
+/// refuses one cap after earlier ones moved. A handle that names no capability
+/// passes: the slot validation that accompanies this check refuses it.
 ///
 /// # Errors
 ///
@@ -80,7 +145,7 @@ pub unsafe fn check_transfer_ref_limits(cs: &CSpace, handles: &[u64]) -> Result<
     Ok(())
 }
 
-/// Move a capability: take the destination's object reference (as `dst_ref`
+/// Move a capability: take the destination's object reference (as `kind`
 /// says), insert the destination, give it the source's place in the
 /// derivation tree, and free the source.
 ///
@@ -95,19 +160,20 @@ pub unsafe fn check_transfer_ref_limits(cs: &CSpace, handles: &[u64]) -> Result<
 ///
 /// `InvalidCapability` when the handle names no live capability,
 /// `InvalidState` while a revoke rooted at the source is in flight, and
-/// `QuotaExceeded` at the reference ceiling with [`DestRef::Checked`]. Both
+/// `QuotaExceeded` at the reference ceiling with [`MoveKind::Holder`]. Both
 /// slots and the object's reference count are then as they were, and the
 /// permit is given back.
 ///
 /// # Safety
 ///
 /// The caller holds `DERIVATION_LOCK` for writing. `src_cspace` is a valid,
-/// live `CSpace` pointer, and it and the permit's `CSpace` are registered.
+/// live `CSpace` pointer, and it and the permit's `CSpace` are registered. With
+/// [`MoveKind::Call`], [`bar_receives`] passed for the handle under this hold.
 pub unsafe fn move_cap(
     src_cspace: *mut CSpace,
     src_handle: u64,
     permit: SlotPermit<'_>,
-    dst_ref: DestRef,
+    kind: MoveKind,
 ) -> Result<Moved, SyscallError>
 {
     // SAFETY: caller contract.
@@ -130,14 +196,14 @@ pub unsafe fn move_cap(
     // slot's (`REF_COUNT_LIMIT`). An IPC transfer checked every cap of
     // its message before its first move, so its moves cannot refuse one cap
     // after another has moved.
-    match dst_ref
+    match kind
     {
-        DestRef::Checked =>
+        MoveKind::Holder =>
         {
             // SAFETY: object is the live header the source slot holds.
             unsafe { object.as_ref().try_inc_ref() }?;
         }
-        DestRef::Prechecked =>
+        MoveKind::Reply | MoveKind::Call =>
         {
             // SAFETY: object is the live header the source slot holds.
             unsafe { object.as_ref().inc_ref() };
@@ -145,7 +211,12 @@ pub unsafe fn move_cap(
     }
 
     let dst_cs = permit.cspace();
-    let dst = permit.fill(word.tag(), word.rights(), src.badge(), object);
+    let origin = match kind
+    {
+        MoveKind::Holder => word.origin(),
+        MoveKind::Reply | MoveKind::Call => Origin::Sent,
+    };
+    let dst = permit.fill(word.tag(), word.rights(), src.badge(), object, origin);
     // SAFETY: DERIVATION_LOCK is held (caller contract).
     unsafe {
         replace(
@@ -155,7 +226,11 @@ pub unsafe fn move_cap(
     }
     Ok(Moved {
         handle: dst.handle(),
-        release: src_cs.free_found(src_idx, src),
+        release: match kind
+        {
+            MoveKind::Holder | MoveKind::Reply => src_cs.free_found(src_idx, src),
+            MoveKind::Call => src_cs.free_barred(src_idx, src),
+        },
     })
 }
 
@@ -181,9 +256,12 @@ pub unsafe fn release_moved_object(freed: FreedRef)
     // The reference held until the release below is the freed slot's own, not
     // the destination's, so the endpoint outlives the drain whatever another
     // CPU does with the moved capability.
-    // SAFETY: the freed source slot's reference is still held; the lock
-    // preconditions are the caller's.
-    unsafe { crate::ipc::endpoint::end_receives(freed) };
+    if freed.ends_receives()
+    {
+        // SAFETY: the freed source slot's reference is still held; the lock
+        // preconditions are the caller's.
+        unsafe { crate::ipc::endpoint::end_receives(freed) };
+    }
     // SAFETY: forwarded caller contract; the freed source slot's reference
     // is the one released.
     unsafe { super::object::release_ref(freed.object()) };
@@ -215,6 +293,7 @@ mod tests
     use crate::cap::derivation::{DERIVATION_LOCK, link_child, resolve_slot};
     use crate::cap::object::{KernelObjectHeader, ObjectType};
     use crate::cap::slot::CSpaceId;
+    use crate::cap::slot_header::SlotHeader;
     use core::sync::atomic::Ordering;
 
     /// A real header for the moved capability: the move takes and releases
@@ -329,7 +408,7 @@ mod tests
     {
         // SAFETY: test CSpaces are live and unshared.
         let permit = unsafe { (*dst_cs).general_permit() }?;
-        move_with(src_cs, src_handle, permit, DestRef::Checked)
+        move_with(src_cs, src_handle, permit, MoveKind::Holder)
     }
 
     /// As [`move_general`], with a permit an IPC transfer takes.
@@ -341,7 +420,7 @@ mod tests
     {
         // SAFETY: test CSpaces are live and unshared.
         let permit = unsafe { (*dst_cs).transfer_permits(1) }?.next().unwrap();
-        move_with(src_cs, src_handle, permit, DestRef::Checked)
+        move_with(src_cs, src_handle, permit, MoveKind::Reply)
     }
 
     /// Run `move_cap` under the lock.
@@ -349,12 +428,12 @@ mod tests
         src_cs: *mut CSpace,
         src_handle: u64,
         permit: SlotPermit<'_>,
-        dst_ref: DestRef,
+        kind: MoveKind,
     ) -> Result<Moved, SyscallError>
     {
         DERIVATION_LOCK.write_lock();
         // SAFETY: DERIVATION_LOCK held; test CSpaces are live and unshared.
-        let r = unsafe { move_cap(src_cs, src_handle, permit, dst_ref) };
+        let r = unsafe { move_cap(src_cs, src_handle, permit, kind) };
         DERIVATION_LOCK.write_unlock();
         r
     }
@@ -590,7 +669,7 @@ mod tests
         // SAFETY: single-threaded test CSpace.
         let permit = unsafe { (*b).transfer_permits(1) }.unwrap().next().unwrap();
         let Moved { release, .. } =
-            move_with(a, full_handle, permit, DestRef::Prechecked).expect("move");
+            move_with(a, full_handle, permit, MoveKind::Reply).expect("move");
         assert_eq!(release.map(FreedRef::object), Some(full_obj));
         assert_eq!(refcount(full_obj), REF_COUNT_LIMIT + 1);
         // SAFETY: the reference handed back above.
@@ -644,13 +723,114 @@ mod tests
         let saved_a = unsafe { cs_a.lock.lock_raw() };
         // SAFETY: as above.
         let saved_b = unsafe { cs_b.lock.lock_raw() };
-        let moved = move_with(a, handle, permit, DestRef::Checked);
+        let moved = move_with(a, handle, permit, MoveKind::Holder);
         // SAFETY: paired with the lock_raw above.
         unsafe { cs_b.lock.unlock_raw(saved_b) };
         // SAFETY: paired with the lock_raw above.
         unsafe { cs_a.lock.unlock_raw(saved_a) };
         assert!(moved.is_ok(), "{moved:?}");
         assert!(snap(src).is_none(), "source slot freed");
+        crate::cap::unregister_cspace(ID_A);
+        crate::cap::unregister_cspace(ID_B);
+    }
+
+    /// An endpoint no thread waits on, and a Receive capability on it in `cs`.
+    fn receiver_in(cs: *mut CSpace) -> (NonNull<KernelObjectHeader>, u64)
+    {
+        let state = Box::into_raw(Box::new(crate::ipc::endpoint::EndpointState::new()));
+        let obj = Box::leak(Box::new(crate::cap::object::EndpointObject {
+            header: KernelObjectHeader::new(ObjectType::Endpoint),
+            state,
+        }));
+        let obj = NonNull::from(obj).cast();
+        // SAFETY: single-threaded test ownership of the leaked CSpace.
+        let cs = unsafe { &*cs };
+        let index = cs
+            .insert_cap(CapTag::Endpoint, EpRights::RECEIVE.erase(), 0, obj)
+            .unwrap();
+        (obj, cs.cap_handle(index))
+    }
+
+    // Defects guarded: a call's transfer that moves a capability a receive came
+    // through, whose end the receiving server would then owe; a refusal that
+    // leaves a bar behind, so no receive through the capability waits again; and
+    // a bar another call holds lifted by this one.
+    #[test]
+    fn a_call_moves_only_receive_capabilities_that_owe_no_end()
+    {
+        const ID_A: CSpaceId = 3232;
+        const ID_B: CSpaceId = 3233;
+        let a = mk_registered_cspace(ID_A);
+        let b = mk_registered_cspace(ID_B);
+        let (_first, first) = receiver_in(a);
+        let (second_obj, second) = receiver_in(a);
+        let (_root, _src, _sib, _kids, other) = mk_tree(a, ID_A, 0, mk_object());
+        // SAFETY: single-threaded test ownership of the leaked CSpace.
+        let cs = unsafe { &*a };
+        let word = |handle| cs.live_slot(handle).unwrap().1.word();
+        let bar = |handles: &[u64]| {
+            DERIVATION_LOCK.write_lock();
+            // SAFETY: DERIVATION_LOCK is held; nothing else uses the CSpace.
+            let barred = unsafe { bar_receives(cs, handles) };
+            DERIVATION_LOCK.write_unlock();
+            barred
+        };
+
+        cs.with_header(second, SlotHeader::mark_used);
+        assert_eq!(
+            bar(&[first, other, second]),
+            Err(SyscallError::InvalidState)
+        );
+        assert!(!word(first).barred() && !word(second).barred());
+        assert!(word(second).used(), "a refusal ends nothing");
+
+        cs.with_header(second, |header| {
+            header.bar();
+        });
+        assert_eq!(bar(&[first, second]), Err(SyscallError::InvalidState));
+        assert!(!word(first).barred() && word(second).barred());
+
+        cs.with_header(second, SlotHeader::end_use);
+        assert_eq!(bar(&[first, other, second]), Ok(()));
+        assert!(word(first).barred() && !word(other).barred());
+        // A receive's mark after the bar: it reads the bar and does not wait.
+        cs.with_header(second, SlotHeader::mark_used);
+        // SAFETY: test CSpaces are live and unshared.
+        let permit = unsafe { (*b).transfer_permits(1) }.unwrap().next().unwrap();
+        let moved = move_with(a, second, permit, MoveKind::Call).expect("move");
+        let freed = moved.release.expect("source reference");
+        assert_eq!(freed.object(), second_obj);
+        assert!(!freed.ends_receives());
+        // SAFETY: the test's own CSpace, live and unshared.
+        let sent = unsafe { &*b }.live_slot(moved.handle).unwrap().1.word();
+        assert!(!sent.owes_end(), "the destination starts unused");
+        crate::cap::unregister_cspace(ID_A);
+        crate::cap::unregister_cspace(ID_B);
+    }
+
+    // Defect guarded: a capability that loses the mark of having been sent, so
+    // a server that moves it on tears down what its client sized; or an own one
+    // that gains it.
+    #[test]
+    fn a_message_marks_its_capabilities_sent_and_a_move_keeps_the_origin()
+    {
+        const ID_A: CSpaceId = 3234;
+        const ID_B: CSpaceId = 3235;
+        let a = mk_registered_cspace(ID_A);
+        let b = mk_registered_cspace(ID_B);
+        let (_root, _src, _sib, _kids, handle) = mk_tree(a, ID_A, 0, mk_object());
+        let origin = |cs: *mut CSpace, handle| {
+            // SAFETY: test CSpaces are live and unshared.
+            unsafe { &*cs }.live_slot(handle).unwrap().1.word().origin()
+        };
+        let own = move_general(a, handle, b).expect("move").handle;
+        assert_eq!(origin(b, own), Origin::Own);
+        let moved = move_ipc(b, own, a).expect("transfer");
+        assert_eq!(moved.release.map(FreedRef::origin), Some(Origin::Own));
+        assert_eq!(origin(a, moved.handle), Origin::Sent);
+        let moved = move_general(a, moved.handle, b).expect("move");
+        assert_eq!(moved.release.map(FreedRef::origin), Some(Origin::Sent));
+        assert_eq!(origin(b, moved.handle), Origin::Sent);
         crate::cap::unregister_cspace(ID_A);
         crate::cap::unregister_cspace(ID_B);
     }

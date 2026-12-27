@@ -1577,6 +1577,7 @@ pub(crate) unsafe fn pin_slot(
             handle,
             None,
             crate::cap::slot::Rights::NONE,
+            mark_none,
             pin_alone,
         )
     }
@@ -1625,15 +1626,21 @@ pub(crate) unsafe fn lookup_cap<K: crate::cap::slot::CapKind>(
             handle,
             Some(K::TAG),
             required_rights.erase(),
+            mark_none,
             pin_alone,
         )
     }
 }
 
 /// Resolve `handle` to an endpoint capability with the Receive right, as
-/// [`lookup_cap`] does, and return with the pin the capability itself, for the
-/// receive to ask later whether it is still in its slot. The pin does not keep
-/// it there.
+/// [`lookup_cap`] does, mark it as received through
+/// ([`SlotHeader::mark_used`](crate::cap::slot_header::SlotHeader::mark_used)),
+/// and return with the pin the capability itself, for the receive to ask later
+/// whether it still covers the receive. The pin does not keep it in its slot.
+///
+/// The mark costs a receive one test of the word it entered on, and one atomic
+/// the first time a receive comes through the capability. A capability that a
+/// call has barred is not marked: the receive ends `Interrupted`.
 ///
 /// # Errors
 /// As for [`lookup_cap`].
@@ -1654,8 +1661,61 @@ pub(crate) unsafe fn lookup_receiver<'a>(
             handle,
             Some(crate::cap::slot::CapTag::Endpoint),
             crate::cap::slot::EpRights::RECEIVE.erase(),
+            |header, word| {
+                if !word.owes_end()
+                {
+                    header.mark_used();
+                }
+            },
             |pinned, named| (pinned, named),
         )
+    }
+}
+
+/// Bar the endpoint capability with the Receive right that `handle` names,
+/// which the running thread is about to send in a call, when a receive came
+/// through it ([`SlotHeader::bar`](crate::cap::slot_header::SlotHeader::bar)),
+/// and pin its endpoint for the drain that ends those receives. `None`, with
+/// nothing barred, when none did, or when the handle names no such capability,
+/// which the transfer decides on.
+///
+/// The caller lifts the bar of each pin returned, with
+/// [`CSpace::with_header`](crate::cap::cspace::CSpace::with_header).
+///
+/// # Errors
+/// [`SyscallError::InvalidState`] when another call has barred it.
+///
+/// # Safety
+/// As for [`lookup_cap`].
+#[cfg(not(test))]
+pub(crate) unsafe fn bar_used_receiver(
+    cspace: *mut crate::cap::cspace::CSpace,
+    handle: u64,
+) -> Result<Option<PinnedCap>, SyscallError>
+{
+    let mut before = None;
+    // SAFETY: forwarded caller contract.
+    let pinned = unsafe {
+        pin_checked(
+            cspace,
+            handle,
+            Some(crate::cap::slot::CapTag::Endpoint),
+            crate::cap::slot::EpRights::RECEIVE.erase(),
+            |header, word| {
+                if word.owes_end()
+                {
+                    before = Some(header.bar());
+                }
+            },
+            pin_alone,
+        )
+    };
+    match before
+    {
+        None => Ok(None),
+        Some(word) if word.barred() => Err(SyscallError::InvalidState),
+        // The mark ran, so the lookup's checks passed.
+        Some(_) => pinned.map(Some),
     }
 }
 
@@ -1667,12 +1727,23 @@ fn pin_alone(pinned: PinnedCap, _named: crate::cap::cspace::NamedCap<'_>) -> Pin
     pinned
 }
 
+/// What [`pin_checked`] marks in the slot for a lookup that marks nothing; one
+/// function for the reason [`pin_alone`] is one.
+#[cfg(not(test))]
+fn mark_none(
+    _header: &crate::cap::slot_header::SlotHeader,
+    _word: crate::cap::slot_header::HeaderWord,
+)
+{
+}
+
 /// The resolution [`pin_slot`], [`lookup_cap`] and [`lookup_receiver`] share:
 /// read the slot of `handle`, check that it is occupied, of the handle's
 /// generation, of tag `tag` when one is given, and holding `required`, and pin
-/// its object when every check passes. `keep` makes the answer of the pin and
-/// of the capability by its slot, so a lookup that needs the pin alone carries
-/// nothing of the slot.
+/// its object when every check passes. `mark` runs then, inside the slot's read
+/// section, on the slot's header and the word the lookup entered on. `keep`
+/// makes the answer of the pin and of the capability by its slot, so a lookup
+/// that needs the pin alone carries nothing of the slot.
 ///
 /// The read is lockless: the lookup enters the slot's read section on its
 /// header word, reads the badge and the object, pins the object and leaves
@@ -1705,6 +1776,7 @@ unsafe fn pin_checked<'a, T>(
     handle: u64,
     tag: Option<crate::cap::slot::CapTag>,
     required: crate::cap::slot::Rights,
+    mark: impl FnOnce(&crate::cap::slot_header::SlotHeader, crate::cap::slot_header::HeaderWord),
     keep: impl FnOnce(PinnedCap, crate::cap::cspace::NamedCap<'a>) -> T,
 ) -> Result<T, SyscallError>
 {
@@ -1744,6 +1816,10 @@ unsafe fn pin_checked<'a, T>(
         .ok_or(SyscallError::InvalidCapability)?;
     let found = Snapshot::read(slot, word, generation, tag, required);
     found.pin();
+    if found.object.is_some()
+    {
+        mark(slot.header(), word);
+    }
     slot.header().exit();
     let pinned = found.into_pinned()?;
     let named = crate::cap::cspace::NamedCap::new(slot.header(), handle);

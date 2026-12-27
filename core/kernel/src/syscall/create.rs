@@ -521,7 +521,13 @@ unsafe fn insert_root(
     // the call.
     let permit = unsafe { &*cspace }.general_permit()?;
     Ok(permit
-        .fill(new.tag, new.rights, new.badge, new.object)
+        .fill(
+            new.tag,
+            new.rights,
+            new.badge,
+            new.object,
+            crate::cap::slot_header::Origin::Own,
+        )
         .handle())
 }
 

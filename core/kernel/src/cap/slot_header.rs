@@ -5,13 +5,19 @@
 
 //! The header word of a capability slot: its tag, in-flight pin, rights and
 //! generation in one atomic word, with the slot's read section (the count of
-//! lookups inside the slot and the bit that closes it to new ones).
+//! lookups inside the slot and the bit that closes it to new ones) and what
+//! the slot's capability was used for (`HeaderWord::used`) and came from
+//! (`Origin`).
 //!
 //! ## Layout
 //!
 //! ```text
 //!  bits   field
-//!   0-7   tag (`CapTag` discriminant)
+//!   0-4   tag (`CapTag` discriminant)
+//!     5   used: a receive came through this Receive capability
+//!     6   barred: no receive through it waits, while a call that carries it
+//!         ends its receives or its transfer decides
+//!     7   sent: the capability came in a message (`Origin::Sent`)
 //!     8   in-flight pin (see `CapabilitySlot::pinned`)
 //!     9   CLOSING: a free has begun; no lookup enters
 //! 10-15   readers: lookups inside the read section, 0 to READERS_MAX
@@ -22,8 +28,36 @@
 //!
 //! The byte offsets of the tag, the rights and the generation are those of the
 //! slot's first word (core/kernel/docs/capability-internals.md
-//! § Representation); the state byte holds the pin, which used one bit of its
-//! byte, and the read section.
+//! § Representation).
+//!
+//! ## Which receives a Receive capability owes an end
+//!
+//! The bits `used` and `barred` say whether a receive made through the
+//! capability can still wait on its endpoint, so that only a capability that
+//! was received through costs its holder a drain when it goes, and none that a
+//! message carries costs its receiver one:
+//!
+//! - A receive sets `used` in its lookup's read section ([`SlotHeader::mark_used`])
+//!   and waits only if its rendezvous read, after it published its park, finds
+//!   the capability in place, used and not barred ([`HeaderWord::receivable`]).
+//! - A call that carries the capability bars it when it was used, ends the
+//!   receives in the caller's thread, then clears both bits in one step
+//!   ([`SlotHeader::end_use`]). A receive that published before the drain is
+//!   claimed by it, and one that reads after the bar, or after the clear,
+//!   does not wait.
+//! - The transfer of a call's message bars each Receive capability first. One
+//!   that was used since the call, or that another call has barred, refuses the
+//!   message to its caller; one that was not is moved, and a receive that
+//!   marks it from then on reads the bar, or the free that follows.
+//! - A free ends the receives if the word it closed was used or barred
+//!   ([`HeaderWord::owes_end`]): a receive that marks the slot after the close
+//!   reads the close.
+//!
+//! So at every instant a receive that waits and that no drain has yet to reach
+//! came through a capability whose word is used. Every step is a
+//! read-modify-write of this one word, whose modification order decides each
+//! race; the order against the endpoint's slots is
+//! `core/kernel/src/ipc/recv_park/mod.rs` § Ordering.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -31,7 +65,22 @@ use super::slot::{CapTag, Rights};
 use crate::arch::nospec;
 
 /// Bits of the tag.
-const TAG_MASK: u64 = 0xFF;
+const TAG_MASK: u64 = 0x1F;
+
+/// A receive came through the capability since its receives were last ended.
+const USED: u64 = 1 << 5;
+
+/// No receive through the capability waits: a call that carries it is ending
+/// its receives, or its transfer is deciding.
+const BARRED: u64 = 1 << 6;
+
+/// The capability came in a message ([`Origin::Sent`]).
+const SENT: u64 = 1 << 7;
+
+const _: () = assert!(
+    CapTag::PmuControl as u64 <= TAG_MASK,
+    "a tag spills into the bits above it"
+);
 
 /// The in-flight pin.
 const PIN: u64 = 1 << 8;
@@ -61,9 +110,24 @@ const GEN_SHIFT: u32 = 32;
 /// other lookup enters the slot.
 const HELD: u64 = 1 << 63;
 
+/// Where a slot's capability came from, which decides who tears down an object
+/// whose last reference it was (docs/capability-model.md § Auto-reclaim).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Origin
+{
+    /// Made by a syscall of the `CSpace`'s own threads, or by the kernel: the
+    /// thread that drops the last reference tears the object down.
+    Own,
+    /// It came in a message, or was moved or derived from one that did, and
+    /// names the same object: its sender sized the object, so the kernel's
+    /// reaper tears it down.
+    Sent,
+}
+
 /// The entries a lookup tries before it takes the `CSpace` lock instead
 /// ([`SlotHeader::enter`]). Each failed entry lost its compare to a change of
-/// the word: another lookup's entry or exit, the in-flight pin, or a close.
+/// the word: another lookup's entry or exit, the in-flight pin, a receive's
+/// mark or a call's bar, or a close.
 pub const ENTER_TRIES: u8 = 4;
 
 /// What [`SlotHeader::enter`] found.
@@ -98,7 +162,8 @@ impl HeaderWord
     }
 
     /// The word of a slot holding a `tag` capability with `rights`, of
-    /// `generation` (reduced to the handle's field), unpinned, with no reader.
+    /// `generation` (reduced to the handle's field) and [`Origin::Own`],
+    /// unpinned, with no reader and no receive through it.
     pub const fn occupied(tag: CapTag, rights: Rights, generation: u32) -> Self
     {
         Self(
@@ -108,10 +173,63 @@ impl HeaderWord
         )
     }
 
+    /// The word with `origin`.
+    pub const fn with_origin(self, origin: Origin) -> Self
+    {
+        match origin
+        {
+            Origin::Own => Self(self.0 & !SENT),
+            Origin::Sent => Self(self.0 | SENT),
+        }
+    }
+
+    /// Where the capability came from.
+    pub const fn origin(self) -> Origin
+    {
+        if self.0 & SENT == 0
+        {
+            Origin::Own
+        }
+        else
+        {
+            Origin::Sent
+        }
+    }
+
+    /// Whether a receive came through the capability since its receives were
+    /// last ended.
+    pub const fn used(self) -> bool
+    {
+        self.0 & USED != 0
+    }
+
+    /// Whether a call that carries the capability, or its transfer, keeps
+    /// receives through it from waiting.
+    pub const fn barred(self) -> bool
+    {
+        self.0 & BARRED != 0
+    }
+
+    /// Whether a free that closed this word ends the endpoint's receives: one
+    /// that came through the capability may wait. A barred word's receives may
+    /// be some that the call which barred it has yet to end.
+    pub const fn owes_end(self) -> bool
+    {
+        self.0 & (USED | BARRED) != 0
+    }
+
+    /// Whether a receive through a `generation` handle, which marked the slot,
+    /// may wait on this word: the capability is in place, and its receives were
+    /// not ended since the mark, nor are they being ended.
+    pub const fn receivable(self, generation: u32) -> bool
+    {
+        self.resolves(generation) && (self.0 & (USED | BARRED) == USED)
+    }
+
     /// The tag's discriminant.
     pub const fn tag_byte(self) -> u8
     {
-        // Masked to eight bits.
+        // Masked to five bits.
         (self.0 & TAG_MASK) as u8
     }
 
@@ -240,11 +358,12 @@ impl HeaderWord
         Self(nospec::hide(self.0 as usize) as u64)
     }
 
-    /// The word with the read section's state and the pin cleared: the
-    /// capability's identity, as two snapshots of one capability compare.
+    /// The word with the read section's state, the pin, the use and the bar
+    /// cleared: the capability's identity, as two snapshots of one capability
+    /// compare.
     pub const fn identity(self) -> Self
     {
-        Self(self.0 & !(PIN | CLOSING | READERS_MASK | HELD))
+        Self(self.0 & !(PIN | CLOSING | READERS_MASK | HELD | USED | BARRED))
     }
 }
 
@@ -268,7 +387,8 @@ impl SlotHeader
 
     /// [`Self::load`], `SeqCst`: a receive's read of its own capability after
     /// it published its receiver, one side of the rendezvous with the free of
-    /// that capability (`core/kernel/src/ipc/recv_park/mod.rs` § Ordering).
+    /// that capability and with the end of its receives by a call that carries
+    /// it (`core/kernel/src/ipc/recv_park/mod.rs` § Ordering).
     pub fn load_rendezvous(&self) -> HeaderWord
     {
         HeaderWord(self.0.load(Ordering::SeqCst))
@@ -357,10 +477,11 @@ impl SlotHeader
     ///
     /// The lock admits one lookup of the fallback at a time, in the order they
     /// asked. The held bit it sets bars every other entry, so from then on the
-    /// word changes only when a lookup inside leaves, the in-flight pin
-    /// changes, or a free closes the slot. The wait is therefore at most one
-    /// read section of each lookup inside, and the compares lost are at most
-    /// one for each of them and for each change of the pin, whatever the rate
+    /// word changes only when a lookup inside leaves, or marks or unmarks the
+    /// capability's use, the in-flight pin or a transfer's bar changes, or a
+    /// free closes the slot. The wait is therefore at most one read section of
+    /// each lookup inside, and the compares lost are at most two for each of
+    /// them and one for each change of the pin and the bar, whatever the rate
     /// of new lookups. No free takes the lock, so one may run beside this; its
     /// close, or its published word, ends the entry.
     pub fn enter_held(&self, generation: u32) -> Option<HeaderWord>
@@ -443,10 +564,51 @@ impl SlotHeader
     /// Release: a receive that reads its capability's word closing, or a later
     /// one, then reads the endpoint's count of Receive capabilities as this
     /// free lowered it, before the close (`core/kernel/src/ipc/recv_park/mod.rs`
-    /// § Ordering).
+    /// § Ordering). Acquire: a free that finds the use cleared comes after the
+    /// drain that let [`Self::end_use`] clear it.
     pub fn close(&self) -> HeaderWord
     {
-        HeaderWord(self.0.fetch_or(CLOSING, Ordering::Release))
+        HeaderWord(self.0.fetch_or(CLOSING, Ordering::AcqRel))
+    }
+
+    /// Mark a receive through the capability, before the receive waits. Called
+    /// inside the slot's read section, for a word that is neither used nor
+    /// barred. Relaxed: the word's own order is all that a bar, a close and the
+    /// receive's rendezvous read decide on.
+    pub fn mark_used(&self)
+    {
+        self.0.fetch_or(USED, Ordering::Relaxed);
+    }
+
+    /// Bar the capability to receives; returns the word before, on which the
+    /// caller decides. A word already barred is another's: the caller leaves
+    /// it as it is. Otherwise the bar is the caller's, to lift with
+    /// [`Self::unbar`] or [`Self::end_use`], or to leave to its free of the
+    /// slot. The caller keeps the capability in the slot meanwhile: it is
+    /// inside the read section, or holds `DERIVATION_LOCK`.
+    ///
+    /// Acquire: a word that reads unused comes after the drain that ended its
+    /// receives. Release: a receive that reads the bar follows it.
+    pub fn bar(&self) -> HeaderWord
+    {
+        HeaderWord(self.0.fetch_or(BARRED, Ordering::AcqRel))
+    }
+
+    /// Lift the caller's bar and leave the use as it is: nothing was ended. The
+    /// caller keeps the capability in the slot, as for [`Self::bar`].
+    pub fn unbar(&self)
+    {
+        self.0.fetch_and(!BARRED, Ordering::Release);
+    }
+
+    /// Lift the caller's bar and clear the use, once every receive that waited
+    /// at the bar has been ended. The caller keeps the capability in the slot,
+    /// as for [`Self::bar`].
+    ///
+    /// Release: whoever reads the word unused comes after that drain.
+    pub fn end_use(&self)
+    {
+        self.0.fetch_and(!(USED | BARRED), Ordering::Release);
     }
 
     /// Wait until no lookup is inside the closed slot; returns the word that
@@ -606,6 +768,38 @@ mod tests
         assert_eq!(h.wait_drained().readers(), 0);
     }
 
+    // Defects guarded: a receive that waits after its capability's receives were
+    // ended, or while a call that carries the capability ends them; a free that
+    // skips the end it owes; and an origin or a tag that a mark changes.
+    #[test]
+    fn a_receive_waits_only_on_a_used_unbarred_capability_in_place()
+    {
+        let w = HeaderWord::occupied(CapTag::Endpoint, ALL_RIGHTS, 6).with_origin(Origin::Sent);
+        assert_eq!((w.origin(), w.tag()), (Origin::Sent, CapTag::Endpoint));
+        assert_eq!(w.with_origin(Origin::Own).origin(), Origin::Own);
+        let h = SlotHeader::new(w);
+        assert!(!h.load().receivable(6) && !h.load().owes_end());
+
+        h.mark_used();
+        assert!(h.load().receivable(6) && !h.load().receivable(5));
+        assert!(h.load().owes_end());
+        let before = h.bar();
+        assert!(before.used() && !before.barred());
+        assert!(!h.load().receivable(6) && h.load().owes_end());
+        assert!(h.bar().barred(), "a second bar finds the first");
+
+        h.unbar();
+        assert!(h.load().receivable(6), "a lifted bar ends nothing");
+        h.bar();
+        h.end_use();
+        assert!(!h.load().receivable(6) && !h.load().owes_end());
+
+        h.mark_used();
+        assert_eq!(h.load().identity(), w);
+        assert!(h.close().owes_end());
+        assert!(!h.load().receivable(6), "a closing slot ends the receive");
+    }
+
     // Defect guarded: a free that clears a slot while a lookup on another CPU
     // is still inside its read section.
     #[test]
@@ -763,7 +957,7 @@ mod proofs
         kani::assume(generation <= syscall::CAP_GEN_MASK);
         let rights: u16 = kani::any();
         let state: u64 = kani::any();
-        kani::assume(state & !(PIN | CLOSING | READERS_MASK | HELD) == 0);
+        kani::assume(state & !(PIN | CLOSING | READERS_MASK | HELD | USED | BARRED | SENT) == 0);
         HeaderWord(
             u64::from(tag)
                 | (u64::from(rights) << RIGHTS_SHIFT)
@@ -844,6 +1038,35 @@ mod proofs
         assert_eq!(
             (closed.identity(), closed.readers()),
             (w.identity(), w.readers())
+        );
+    }
+
+    #[kani::proof]
+    fn a_mark_and_a_bar_change_only_their_bits()
+    {
+        let w = any_word();
+        let h = SlotHeader::new(w);
+        assert_eq!(h.bar(), w);
+        let barred = h.load();
+        assert!(barred.barred() && barred.owes_end());
+        assert_eq!(
+            (barred.identity(), barred.readers(), barred.used()),
+            (w.identity(), w.readers(), w.used())
+        );
+        h.unbar();
+        h.mark_used();
+        let marked = h.load();
+        assert!(marked.used() && !marked.barred());
+        assert_eq!(
+            (marked.identity(), marked.readers(), marked.closing()),
+            (w.identity(), w.readers(), w.closing())
+        );
+        h.end_use();
+        let ended = h.load();
+        assert!(!ended.owes_end());
+        assert_eq!(
+            (ended.identity(), ended.readers(), ended.pinned()),
+            (w.identity(), w.readers(), w.pinned())
         );
     }
 

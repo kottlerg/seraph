@@ -555,8 +555,9 @@ pub unsafe fn note_slot_filled(
 /// Uncount a capability slot that names `object` under `tag` and `rights`
 /// and is being freed (`CSpace::free_slot`) or released by its dying
 /// `CSpace` (`dealloc_object(CSpaceObj)`), on the counts
-/// [`note_slot_filled`] raised. Returns the reference the slot held, which
-/// stays the caller's to release.
+/// [`note_slot_filled`] raised. Returns whether it was the last slot with the
+/// Receive right on an endpoint, whose waiters no thread can serve from now on.
+/// The reference the slot held stays the caller's to release.
 ///
 /// # Safety
 /// `object` must be the header of the live object of the type `tag` names,
@@ -566,24 +567,17 @@ pub unsafe fn note_slot_released(
     tag: crate::cap::slot::CapTag,
     rights: crate::cap::slot::Rights,
     object: NonNull<KernelObjectHeader>,
-) -> crate::cap::freed_ref::FreedRef
+) -> bool
 {
-    use crate::cap::freed_ref::FreedRef;
-
     if tag == crate::cap::slot::CapTag::Memory
     {
         // SAFETY: caller contract; a Memory tag names a MemoryObject.
         unsafe { MemoryObject::note_slot_released(object) };
-        return FreedRef::new(object);
+        return false;
     }
     // SAFETY: caller contract.
-    let Some(state) = (unsafe { receiving_endpoint(tag, rights, object) })
-    else
-    {
-        return FreedRef::new(object);
-    };
-    state.note_receiver_released();
-    FreedRef::of_receiver(object)
+    unsafe { receiving_endpoint(tag, rights, object) }
+        .is_some_and(crate::ipc::endpoint::EndpointState::note_receiver_released)
 }
 
 /// The state of the endpoint `object` when a slot of `tag` and `rights` on
@@ -5079,13 +5073,19 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                     // its reference is released below, with the tag and rights of the
                     // slot that names it; it is uncounted while live and once, as its
                     // fill counted it.
-                    unsafe { note_slot_released(tag, rights, obj_ptr) };
+                    let last_receiver = unsafe { note_slot_released(tag, rights, obj_ptr) };
                     // An endpoint this slot's release leaves with no receiver
-                    // has its waiters released before the reference goes.
-                    // SAFETY: the slot's reference is still held; DERIVATION_LOCK
-                    // was released above, and no IPC, scheduler, or sleep-list
-                    // lock is held (dealloc_object's preconditions).
-                    unsafe { crate::ipc::endpoint::release_if_unreceivable(obj_ptr) };
+                    // has its waiters released before the reference goes. No
+                    // other receive waits that came through this CSpace: its
+                    // bound threads are stopped.
+                    if last_receiver
+                    {
+                        // SAFETY: the slot's reference is still held;
+                        // DERIVATION_LOCK was released above, and no IPC,
+                        // scheduler, or sleep-list lock is held
+                        // (dealloc_object's preconditions).
+                        unsafe { crate::ipc::endpoint::release_if_unreceivable(obj_ptr) };
+                    }
                     // SAFETY: the object is live until this reference is released.
                     if unsafe { obj_ptr.as_ref() }.dec_ref() == 0
                     {

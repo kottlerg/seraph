@@ -103,6 +103,28 @@ pub(super) struct DerivationParent
     pub object: core::ptr::NonNull<crate::cap::object::KernelObjectHeader>,
 }
 
+/// Where a capability `new` derived beneath `parent` comes from: where the
+/// parent's did when both name one object, which the parent's sender sized, and
+/// from the caller's own work when the derive made its object.
+///
+/// # Safety
+/// `parent.cspace` is live, and `DERIVATION_LOCK` has been held since the
+/// parent's slot was revalidated.
+#[cfg(not(test))]
+unsafe fn derived_origin(parent: &DerivationParent, new: &NewCap)
+-> crate::cap::slot_header::Origin
+{
+    use crate::cap::slot_header::Origin;
+
+    if new.object != parent.object
+    {
+        return Origin::Own;
+    }
+    // SAFETY: live (contract); an occupied slot stays occupied under the lock.
+    unsafe { (*parent.cspace).slot(syscall::cap_handle_index(parent.handle)) }
+        .map_or(Origin::Own, |slot| slot.word().origin())
+}
+
 /// What a new capability slot holds.
 #[cfg(not(test))]
 pub(super) struct NewCap
@@ -160,7 +182,11 @@ pub(super) unsafe fn insert_beneath(
     // SAFETY: parent.cspace is live (contract); DERIVATION_LOCK is held.
     let parent_holds =
         unsafe { revalidate_src_under_lock(parent.cspace, parent.handle, parent.object) };
-    let inserted = parent_holds.map(|()| permit.fill(new.tag, new.rights, new.badge, new.object));
+    let inserted = parent_holds.map(|()| {
+        // SAFETY: as above; the parent's slot stays occupied under the lock.
+        let origin = unsafe { derived_origin(parent, new) };
+        permit.fill(new.tag, new.rights, new.badge, new.object, origin)
+    });
     if let Ok(filled) = inserted
     {
         let above = SlotId::current(parent_cspace_id, parent_index);
@@ -1007,10 +1033,11 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<u64, SyscallError>
         return Ok(0);
     };
 
-    // The receives on an endpoint whose Receive capability this was end before
-    // the slot's reference goes.
-    // SAFETY: the freed slot's reference is still held; no lock is held.
-    unsafe { crate::ipc::endpoint::end_receives(freed) };
+    if freed.ends_receives()
+    {
+        // SAFETY: the freed slot's reference is still held; no lock is held.
+        unsafe { crate::ipc::endpoint::end_receives(freed) };
+    }
 
     let obj_ptr = freed.object();
     // Dec-ref outside the lock — dealloc_object may take other locks.
@@ -1250,7 +1277,7 @@ fn dealloc_revoked(snapshot: &[Option<crate::cap::freed_ref::FreedRef>])
 #[cfg(not(test))]
 pub fn sys_cap_move(tf: UserFrame) -> Result<u64, SyscallError>
 {
-    use crate::cap::transfer::{DestRef, move_cap, release_moved_object};
+    use crate::cap::transfer::{MoveKind, move_cap, release_moved_object};
 
     let src_handle = tf.arg(0);
     let src_idx = syscall::cap_handle_index(src_handle);
@@ -1283,7 +1310,7 @@ pub fn sys_cap_move(tf: UserFrame) -> Result<u64, SyscallError>
     // SAFETY: caller_cspace is live (as above); DERIVATION_LOCK is held. Both
     // CSpaces are registered: a thread is bound to one, and `receiver` pins the
     // other.
-    let moved = unsafe { move_cap(caller_cspace, src_handle, permit, DestRef::Checked) };
+    let moved = unsafe { move_cap(caller_cspace, src_handle, permit, MoveKind::Holder) };
     crate::cap::DERIVATION_LOCK.write_unlock();
 
     let moved = moved?;

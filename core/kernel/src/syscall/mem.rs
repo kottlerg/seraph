@@ -1584,7 +1584,13 @@ pub fn sys_memory_split(tf: UserFrame) -> Result<u64, SyscallError>
         core::sync::atomic::Ordering::Release,
     );
 
-    let tail = permit.fill(CapTag::Memory, parent_rights, 0, tail_ptr);
+    let tail = permit.fill(
+        CapTag::Memory,
+        parent_rights,
+        0,
+        tail_ptr,
+        crate::cap::slot_header::Origin::Own,
+    );
     // The tail is a derivation root, as the parent is: every child of a Memory
     // capability names its parent's object, and one slot names the parent's
     // (checked above; core/kernel/docs/capability-internals.md § Derivation

@@ -25,6 +25,7 @@
 
 mod deadline;
 mod driver;
+mod fallthrough;
 mod grants;
 mod headroom;
 mod lock;
@@ -44,12 +45,11 @@ use ipc::fs_labels::UnmountReply;
 use ipc::gate::{Admitted, gate};
 use ipc::reply::Fault;
 use ipc::serve::{Reply, next_request};
-use ipc::vfsd_labels::{MAX_MOUNT_PATH, MountRole, SessionId, VfsdOp};
-use ipc::{IpcMessage, blk_labels, ns_labels};
+use ipc::vfsd_labels::{MAX_MOUNT_PATH, MountRole, VfsdOp};
+use ipc::{IpcMessage, blk_labels};
 use lock::Locked;
-use namespace_protocol::client::readdir_reply;
 use namespace_protocol::driver::{self as fs_driver, DriverOp, Holder};
-use namespace_protocol::{NodeOp, NodeRequest, NsError};
+use namespace_protocol::{NodeId, NodeRequest, NsError};
 use root_backend::{Mount, VfsdRootBackend};
 use worker_pool::WorkerPool;
 
@@ -66,8 +66,8 @@ use crate::partition::{BlockCalls, BlockFault};
 /// the namespace thread serves, the driver's bootstrap round, within
 /// `ipc::bootstrap::ROUNDS_BOUND_MS`, and its `FS_MOUNT` probe, within
 /// `driver::PROBE_TIMEOUT_MS`) and what an `UNMOUNT` handler blocks on (the
-/// driver's `FS_UNMOUNT` and its death, each within a bound, procmgr's
-/// `DESTROY_PROCESS`, and the `NS_LOOKUP` walk for a fall-through cap), nor
+/// driver's `FS_UNMOUNT` and its death, each within a bound, and procmgr's
+/// `DESTROY_PROCESS`), nor
 /// the read of the storage statement after a runtime root `MOUNT` (the
 /// `NS_LOOKUP` walk to it and procmgr's `READ_VERIFIED`, whose read goes to
 /// the root fs driver) nor the discovery of new disks a `MOUNT` and each
@@ -713,16 +713,16 @@ fn dispatch_service_request(
 ///
 /// One thread is sufficient: every backend operation is an in-memory walk
 /// of one node's children, or of one node's ancestors; the only blocking
-/// call is the fall-through to a root-fs cap, all of whose calls for one
+/// calls are those of a request that falls through, which for one
 /// request end by one [`Deadline`], so a root fs driver that stops
 /// answering delays a walk queued behind fall-throughs by up to
 /// [`FALLTHROUGH_TIMEOUT_MS`] for each of them. A
 /// multi-threaded recv on `namespace_ep` would only buy concurrency
 /// between independent `NS_*` requests and is not load-bearing today.
 ///
-/// [`try_forward_lookup_fallthrough`] makes its fall-through call on this
+/// [`fallthrough::serve`] makes its calls on this
 /// thread's own `ipc_buf` page, after the request was copied out of it, and
-/// reads only the copied request and the copied reply. Further dispatcher
+/// reads only the copied request and the copied replies. Further dispatcher
 /// threads on `namespace_ep`, each on its own page, would need no change to
 /// it (`docs/ipc-design.md` § Multi-threaded servers).
 fn namespace_loop(rt: &'static VfsdRuntime) -> !
@@ -766,24 +766,10 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
             continue;
         };
 
-        // Fall-through delegation: an `NS_LOOKUP` or `NS_FORWARD` on any
-        // synthetic tree node (the synthetic root or a multi-component
-        // intermediate) for a path whose first component does not match
-        // any local child is relayed to that node's `fallthrough_cap`.
-        // The cap addresses the corresponding directory in the root
-        // filesystem, captured at install time. This preserves the
-        // namespace-model invariant that root-fs entries remain
-        // reachable unless explicitly shadowed by a registered mount.
-        if try_forward_lookup_fallthrough(rt, None, &request, deadline, ipc_buf, &mut reply)
-        {
-            continue;
-        }
-
-        // Fall-through enumeration: an `NS_READDIR` on a synthetic node
-        // with a `fallthrough_cap` lists its local children first, then
-        // the underlying root-fs directory's entries, so a listing shows
-        // both mounts and root-fs contents (mirroring lookup fall-through).
-        if try_forward_readdir_fallthrough(rt, &request, deadline, ipc_buf, &mut reply)
+        // Root-fs entries remain reachable unless a registered mount shadows
+        // them (docs/namespace-model.md): what no child of the node covers is
+        // the root filesystem's to answer.
+        if fallthrough::serve(rt, None, &request, deadline, ipc_buf, &mut reply)
         {
             continue;
         }
@@ -830,272 +816,6 @@ pub(crate) fn delete_caps(caps: &[u64])
         {
             let _ = syscall::cap_delete(cap);
         }
-    }
-}
-
-/// If `request` is an `NS_LOOKUP`, or an `NS_FORWARD` with a path, whose
-/// parent `NodeId` resolves to a synthetic tree node that has no local
-/// child matching the first component of the requested path, relay the
-/// request to that node's `fallthrough_cap` and reply with the upstream
-/// response. Returns `true`
-/// when the request was handled (caller skips normal dispatch).
-///
-/// The whole path is forwarded: every component of it lies under the
-/// first, in the root filesystem, which walks as many of them as it owns
-/// in the one call (`shared/namespace-protocol/README.md` § `NS_LOOKUP`).
-/// The reply's consumed count and failing-component index count the
-/// components of that same path, so they reach the caller unchanged. The
-/// local dispatch does not walk past a synthetic node with a
-/// fall-through (`VfsdRootBackend::continues_walk`), so a path whose
-/// later component falls through reaches this function in a request of
-/// its own.
-///
-/// The request is relayed as an `NS_FORWARD` carrying the same path, whose
-/// rights word ([`NodeRequest::relay`]) bounds the walk by the caller's
-/// rights (the badge's, within the request's own bound for an
-/// `NS_FORWARD`) and asks for the caller's requested rights. The root fs
-/// then walks as the caller's own cap would: a relayed `NS_LOOKUP` would be
-/// walked with the fall-through cap's full rights instead, which would widen
-/// the rights it mints and reveal the entries the caller's rights hide
-/// (`shared/namespace-protocol/README.md` § `NS_FORWARD`). The reply
-/// travels back unchanged: the node cap it carries, which the root
-/// fs minted for the caller, arrives in vfsd's `CSpace` and leaves with
-/// the reply ([`Reply::set_or_delete_caps`]), so a reply the caller cannot
-/// take (its `CSpace` full, or the caller gone, as when its own call timed
-/// out during the fall-through call) deletes the cap rather than leaving a
-/// slot of vfsd's `CSpace` taken per lookup. A call that has not returned
-/// by the request's `deadline` is answered `NsError::IoError`; any other
-/// failed call goes to normal dispatch, which answers `NotFound`.
-///
-/// A request on a session's endpoint (`session`) is relayed on the session's
-/// own endpoint to the root driver, through a cap carrying the fall-through
-/// cap's badge (`sessions::fallthrough_cap`), so the cap the driver answers
-/// with dies at the session's end; when that endpoint is not there, the
-/// request is answered `NsError::OutOfResources` at a bound and
-/// `NsError::IoError` otherwise.
-fn try_forward_lookup_fallthrough(
-    rt: &'static VfsdRuntime,
-    session: Option<SessionId>,
-    request: &NodeRequest<'_>,
-    deadline: Deadline,
-    ipc_buf: *mut u64,
-    reply: &mut Reply,
-) -> bool
-{
-    // The table admitted the request with the right its label asks, so a
-    // relay launders no authority across the mount. A request that is no
-    // walk, and a path of a length the dispatcher refuses, go to normal
-    // dispatch.
-    let Some(path) = request.walk()
-    else
-    {
-        return false;
-    };
-    // `split` yields at least one item. A name `validate_name` refuses
-    // matches no local child, and the driver answers the relayed walk
-    // `InvalidName` as normal dispatch would.
-    let first = path.split(|&b| b == b'/').next().unwrap_or(path);
-
-    let backend = rt.root_backend.lock();
-    let Some(parent_idx) = backend.resolve(request.node())
-    else
-    {
-        return false;
-    };
-    // A name the tree refuses to relay (one a FAT driver could resolve to a
-    // sealed node or a node above one) goes to normal dispatch, which
-    // answers it from the synthetic tree alone.
-    if backend.has_local_child(parent_idx, first) || backend.relay_refused(parent_idx, first)
-    {
-        return false;
-    }
-    let fallthrough = backend.fallthrough_of(parent_idx);
-    drop(backend);
-    if fallthrough == 0
-    {
-        return false;
-    }
-
-    // Relay as an `NS_FORWARD` bounded by the caller's rights, so the root
-    // fs walks as the caller's cap would and not as the fall-through cap's
-    // full-rights badge would. A word with a reserved bit set goes to normal
-    // dispatch, which refuses it.
-    let Some(forward) = request.relay()
-    else
-    {
-        return false;
-    };
-
-    // A session's lookup goes on its own endpoint to the root driver, so the
-    // cap the driver answers with is the session's.
-    let target = match session
-    {
-        None => fallthrough,
-        Some(id) => match sessions::fallthrough_cap(rt, id, fallthrough, deadline, ipc_buf)
-        {
-            Ok(cap) => cap,
-            Err(error) =>
-            {
-                reply.set(IpcMessage::new(error.as_label()));
-                return true;
-            }
-        },
-    };
-    let answer = fallthrough_call(target, &forward, deadline, ipc_buf);
-    if target != fallthrough
-    {
-        let _ = syscall::cap_delete(target);
-    }
-    let Some(answer) = answer
-    else
-    {
-        return false;
-    };
-    reply.set_or_delete_caps(answer);
-    true
-}
-
-/// Call the root filesystem through the fall-through cap `fallthrough`,
-/// by its request's `deadline`. Returns the driver's reply, or an
-/// `NsError::IoError` reply, logged, when the deadline passed first; `None`
-/// when the call failed otherwise.
-fn fallthrough_call(
-    fallthrough: u64,
-    msg: &IpcMessage,
-    deadline: Deadline,
-    ipc_buf: *mut u64,
-) -> Option<IpcMessage>
-{
-    match deadline.call(fallthrough, msg, ipc_buf)
-    {
-        Ok(reply) => Some(reply),
-        Err(code) if code == syscall_abi::SyscallError::WouldBlock as i64 =>
-        {
-            std::os::seraph::log!(
-                warn: "root fs did not answer a fall-through call within \
-                 {FALLTHROUGH_TIMEOUT_MS} ms"
-            );
-            Some(IpcMessage::new(NsError::IoError.as_label()))
-        }
-        Err(_) => None,
-    }
-}
-
-/// If `request` is an `NS_READDIR` on a synthetic tree node that carries a
-/// `fallthrough_cap`, serve the merged enumeration and return `true`
-/// (caller skips normal dispatch). The node's local children occupy
-/// indices `0..local_count` and are served by normal dispatch; this
-/// handler serves higher indices from the fall-through directory,
-/// skipping any name shadowed by a local child. Without it, listing a
-/// synthetic node would show only its in-tree mounts and hide root-fs
-/// entries reachable by name (e.g. `/programs` under the synthetic root,
-/// `machine` under `/data`), making enumeration inconsistent with lookup. An
-/// index beyond `u32` is answered `END_OF_DIR` here, on any node the
-/// caller may read, as the protocol crate answers it.
-///
-/// `NS_READDIR` surfaces names only — no caps — so, unlike lookup
-/// fall-through, there is no authority to launder: the caller's
-/// `READDIR` right was checked by the request gate, and the fall-through probe
-/// rides vfsd's own full-rights root cap.
-///
-/// Assumption: the probe applies no per-entry visibility filter (the
-/// backend's `visible_requires` per `docs/namespace-model.md`). That is
-/// sound only because no current fs backend hides entries by rights; a
-/// backend that did would need the probe to compose the caller's rights
-/// (as the lookup path does) before enumerating. Per client `NS_READDIR`
-/// this re-probes the fall-through dir from index 0, so a full listing is
-/// O(n²); acceptable for the small synthetic nodes (root, `/esp`). The probes
-/// of one request end by its `deadline`, however
-/// many entries the driver names; past it, and at an answer the protocol does
-/// not allow, the enumeration ends with `NsError::IoError`.
-fn try_forward_readdir_fallthrough(
-    rt: &'static VfsdRuntime,
-    request: &NodeRequest<'_>,
-    deadline: Deadline,
-    ipc_buf: *mut u64,
-    reply: &mut Reply,
-) -> bool
-{
-    if request.op() != NodeOp::Readdir
-    {
-        return false;
-    }
-    // An index beyond u32 cannot name an entry; answer `END_OF_DIR` as
-    // namespace-protocol's `handle_readdir` does for the local children,
-    // so both readdir paths agree.
-    let Ok(idx) = u32::try_from(request.first_word())
-    else
-    {
-        let end = IpcMessage::new(ipc::fs_labels::END_OF_DIR);
-        reply.set(end);
-        return true;
-    };
-
-    let backend = rt.root_backend.lock();
-    let Some(parent_idx) = backend.resolve(request.node())
-    else
-    {
-        return false;
-    };
-    let fallthrough = backend.fallthrough_of(parent_idx);
-    let local_count = backend.local_child_count(parent_idx);
-    drop(backend);
-
-    // No fall-through, or still within the local children: normal dispatch
-    // serves it (a local child, then `END_OF_DIR` past the last one).
-    if fallthrough == 0 || idx < local_count
-    {
-        return false;
-    }
-
-    // Enumerate the fall-through directory, skipping names shadowed by a
-    // local child, until the `(idx - local_count)`-th survivor.
-    // `idx < local_count` returned above, so the difference does not saturate.
-    let target = idx.saturating_sub(local_count);
-    let mut matched = 0u32;
-    let mut probe = 0u32;
-    loop
-    {
-        let req = IpcMessage::builder(ns_labels::NS_READDIR)
-            .word(0, u64::from(probe))
-            .build();
-        let Some(answer) = fallthrough_call(fallthrough, &req, deadline, ipc_buf)
-        else
-        {
-            return false;
-        };
-        // The end of the directory or an error ends the merged enumeration:
-        // it is the client's answer too.
-        let entry = match readdir_reply(answer.label, answer.data_bytes(), answer.caps())
-        {
-            Ok(Some(entry)) => entry,
-            Ok(None) =>
-            {
-                reply.set(IpcMessage::new(ipc::fs_labels::END_OF_DIR));
-                return true;
-            }
-            Err(e) =>
-            {
-                delete_caps(answer.caps());
-                reply.set(IpcMessage::new(e.as_label()));
-                return true;
-            }
-        };
-        let name = entry.name;
-        let shadowed = {
-            let backend = rt.root_backend.lock();
-            backend.has_local_child(parent_idx, name) || backend.relay_refused(parent_idx, name)
-        };
-        if !shadowed
-        {
-            if matched == target
-            {
-                reply.set(answer);
-                return true;
-            }
-            matched = matched.saturating_add(1);
-        }
-        probe = probe.saturating_add(1);
     }
 }
 
@@ -1646,11 +1366,7 @@ fn read_statement(root_cap: u64, ipc_buf: *mut u64) -> storage_statement::Statem
 /// same.
 fn decline_root_disk_restart(rt: &VfsdRuntime, ipc_buf: *mut u64)
 {
-    let disk = rt
-        .root_backend
-        .lock()
-        .mounted(watch::ROOT_NODE)
-        .map(|m| m.disk);
+    let disk = rt.root_backend.lock().mounted(NodeId::ROOT).map(|m| m.disk);
     let ordinal = disk.and_then(|disk| rt.disks.lock().get(disk).map(|d| d.ordinal));
     let Some(ordinal) = ordinal
     else
@@ -1780,8 +1496,7 @@ enum Force
 /// lookups crossing the mount; ask the driver to unmount (`FS_UNMOUNT`,
 /// forced on [`Force::Yes`]), keeping the mount when it answers `BUSY`
 /// to an unforced request; otherwise tear the driver down
-/// ([`teardown_mount`]), whether it answered or not; remove the record,
-/// and give a node that stays an intermediate its fall-through cap
+/// ([`teardown_mount`]), whether it answered or not; remove the record
 /// ([`finish_unmount`]). The mount's death queue leaves the watch set in
 /// the hold that begins the removal, and returns to it in the hold that
 /// restores a refused one (the claim rule of `watch`).
@@ -1792,9 +1507,9 @@ fn do_unmount(rt: &VfsdRuntime, ipc_buf: *mut u64, path: &[u8], force: Force) ->
         backend
             .find(path)
             .ok_or(root_backend::UnmountError::NotMounted)
-            .and_then(|idx| watch::begin_claim(rt, &mut backend, idx).map(|mount| (idx, mount)))
+            .and_then(|node| watch::begin_claim(rt, &mut backend, node).map(|mount| (node, mount)))
     };
-    let (idx, mount) = match begun
+    let (node, mount) = match begun
     {
         Ok(begun) => begun,
         Err(root_backend::UnmountError::Root) =>
@@ -1818,7 +1533,7 @@ fn do_unmount(rt: &VfsdRuntime, ipc_buf: *mut u64, path: &[u8], force: Force) ->
             // Only this request began the node's unmount, and only it ends
             // the unmount, so the restore finds it under way.
             let restored =
-                watch::restore_claim(rt, &mut rt.root_backend.lock(), idx, mount.death_queue);
+                watch::restore_claim(rt, &mut rt.root_backend.lock(), node, mount.death_queue);
             if !restored
             {
                 std::os::seraph::log!(error: "unmount: the refused unmount was not under way");
@@ -1847,17 +1562,17 @@ fn do_unmount(rt: &VfsdRuntime, ipc_buf: *mut u64, path: &[u8], force: Force) ->
     }
 
     teardown_mount(rt, &mount, ipc_buf);
-    finish_unmount(rt, idx, ipc_buf);
+    finish_unmount(rt, node);
     std::os::seraph::log!("UNMOUNT: done");
     IpcMessage::new(ipc::vfsd_errors::SUCCESS)
 }
 
-/// Unmount, with its files open or not, the mount at node `idx` whose
+/// Unmount, with its files open or not, the mount at `node` whose
 /// removal the watch thread or a `MOUNT` began after its disk was lost
 /// (`watch::claim`): `FS_UNMOUNT` with `fs_labels::UNMOUNT_FORCE`, then the
 /// teardown and the record's removal, as [`do_unmount`] does with
 /// [`Force::Yes`].
-fn force_unmount(rt: &VfsdRuntime, idx: u32, mount: &Mount, ipc_buf: *mut u64)
+fn force_unmount(rt: &VfsdRuntime, node: NodeId, mount: &Mount, ipc_buf: *mut u64)
 {
     if !matches!(
         driver_unmount(mount.endpoint, Force::Yes, ipc_buf),
@@ -1867,30 +1582,21 @@ fn force_unmount(rt: &VfsdRuntime, idx: u32, mount: &Mount, ipc_buf: *mut u64)
         std::os::seraph::log!(warn: "forced unmount: the driver did not unmount");
     }
     teardown_mount(rt, mount, ipc_buf);
-    finish_unmount(rt, idx, ipc_buf);
+    finish_unmount(rt, node);
     std::os::seraph::log!("forced unmount: done");
 }
 
-/// End the removal begun on node `idx` once its driver is torn down: clear
-/// the record, and give a node that stays an intermediate its fall-through
-/// cap.
-fn finish_unmount(rt: &VfsdRuntime, idx: u32, ipc_buf: *mut u64)
+/// End the removal begun on `node` once its driver is torn down: clear the
+/// record. What the mount covered falls through from then on.
+fn finish_unmount(rt: &VfsdRuntime, node: NodeId)
 {
-    let needs_fallthrough = {
-        let mut backend = rt.root_backend.lock();
-        if backend.remove_mount(idx).is_none()
-        {
-            std::os::seraph::log!(error: "unmount: the finished removal was not under way");
-        }
-        sessions::owners_follow(rt, &backend);
-        backend.needs_fallthrough(idx)
-    };
-    // A node with a mount below it stays visible as an intermediate; the
-    // unmount walks for its fall-through cap, as an install walks for the
-    // intermediates it makes visible.
-    if needs_fallthrough
+    let mut backend = rt.root_backend.lock();
+    let removed = backend.remove_mount(node);
+    sessions::owners_follow(rt, &backend);
+    drop(backend);
+    if removed.is_none()
     {
-        populate_fallthrough_caps(rt, ipc_buf, &[idx]);
+        std::os::seraph::log!(error: "unmount: the finished removal was not under way");
     }
 }
 
@@ -2209,8 +1915,9 @@ fn do_mount_internal(
     );
 
     // Reject a mount the synthetic root would refuse (root already mounted,
-    // `path` already a mount point, or a component the namespace protocol
-    // cannot name), and a second mount of a partition a mount holds, before
+    // `path` already a mount point, a component the namespace protocol
+    // cannot name or that may name the same root-fs entry as a node beside it,
+    // or no room for the path's nodes), and a second mount of a partition a mount holds, before
     // registering a partition or spawning a driver for it.
     let (installable, held) = {
         let backend = rt.root_backend.lock();
@@ -2296,8 +2003,8 @@ fn do_mount_internal(
 
     // What the backend retains for this mount depends on its role:
     //   - Root mount (`/`): a *badged* full-rights SEND on the root fs,
-    //     kept as the synthetic root's `fallthrough_cap`. The
-    //     fall-through relays each request as an `NS_FORWARD` bounded by
+    //     on which every name that falls through is reached. Each walk is
+    //     relayed as an `NS_FORWARD` bounded by
     //     the caller's own rights (`NodeRequest::relay`), so a full-rights
     //     badge here cannot over-grant; `driver_ep` is
     //     not retained, and is deleted once the badged caps exist (they
@@ -2329,11 +2036,8 @@ fn do_mount_internal(
 
     // Install the mount, its death queue joining the watch set in the same
     // hold (the claim rule of `watch`), so the watch thread sees the driver's
-    // death only once the mount is in the tree; capture the synthetic
-    // intermediates the install made visible so we can populate their
-    // fall-through caps after releasing the lock (the walk needs IPC and we
-    // must not block other namespace traffic on it).
-    let install_result = {
+    // death only once the mount is in the tree.
+    let installed = {
         let mut backend = rt.root_backend.lock();
         let mount = Mount {
             cap: install_cap,
@@ -2357,33 +2061,27 @@ fn do_mount_internal(
         {
             rt.watch.add(&backend, fatfs.death_queue)
         };
-        let installed = if observed
-        {
-            backend.install(path, mount)
-        }
-        else
-        {
-            None
-        };
-        if observed && installed.is_none()
+        let installed = observed && backend.install(path, mount);
+        if observed && !installed
         {
             rt.watch.remove(&backend, fatfs.death_queue);
         }
         sessions::owners_follow(rt, &backend);
+        drop(backend);
         installed
     };
-    let Some(install_result) = install_result
-    else
+    if !installed
     {
-        // A concurrent MOUNT took the mount point or the partition since the
-        // checks before the spawn, the tree holds its most mounts, or it could
-        // not grow, or the watch set refused the death queue. Revoking the
-        // endpoint invalidates `install_cap` and `caller_root_cap` (both
-        // derive from it).
+        // A concurrent MOUNT took the mount point, the partition, or the last
+        // room for a mount or for this path's nodes since the checks before the
+        // spawn, or the tree could not grow, or the watch set refused the death
+        // queue. The tree is as it was, and the driver goes with its grant.
+        // Revoking the endpoint invalidates `install_cap` and
+        // `caller_root_cap` (both derive from it).
         std::os::seraph::log!(warn: "mount: synthetic-root install failed");
         discard_driver(rt, &fatfs, place, granted.grant, ipc_buf);
         return Err(ipc::vfsd_errors::TABLE_FULL);
-    };
+    }
 
     if install_cap != driver_ep
     {
@@ -2393,8 +2091,6 @@ fn do_mount_internal(
     }
     // The mount record now holds `fatfs.endpoint`, the process handle, the
     // death queue and the grant cap for the life of the mount.
-
-    populate_fallthrough_caps(rt, ipc_buf, install_result.as_slice());
 
     // The claims of a disk found removed may have passed this mount before
     // its install.
@@ -2472,61 +2168,6 @@ impl grant::GrantOps for PartitionIo
     }
 }
 
-/// For each synthetic intermediate the install made visible, walk the
-/// root mount to the corresponding directory and record the resulting
-/// cap as that intermediate's `fallthrough_cap`.
-///
-/// A walk that fails (root mount not yet installed, or the path does
-/// not exist in the root filesystem) leaves `fallthrough_cap = 0`;
-/// subsequent unmatched lookups against that intermediate then reply
-/// `NotFound` instead of forwarding. A walked cap the tree refuses,
-/// because the node no longer needs one by the time the walk ends, is
-/// deleted. Every skip is logged. Each walk has a [`Deadline`] of its own.
-fn populate_fallthrough_caps(rt: &VfsdRuntime, ipc_buf: *mut u64, intermediates: &[u32])
-{
-    for &node_idx in intermediates
-    {
-        let (path, root_mount_cap) = {
-            let backend = rt.root_backend.lock();
-            (backend.path_of(node_idx), backend.root_mount_cap())
-        };
-        let Some(path) = path
-        else
-        {
-            std::os::seraph::log!(
-                warn: "node {node_idx}: no fall-through cap: no memory for its path"
-            );
-            continue;
-        };
-        if root_mount_cap == 0
-        {
-            std::os::seraph::log!(
-                warn: "node {node_idx}: no fall-through cap: no root mount installed"
-            );
-            continue;
-        }
-        if let Ok(cap) = walk_root_mount_path(root_mount_cap, &path, Deadline::start(), ipc_buf)
-        {
-            let stored = rt.root_backend.lock().set_fallthrough_cap(node_idx, cap);
-            if !stored
-            {
-                std::os::seraph::log!(
-                    debug: "node {node_idx}: no fall-through cap: the node no longer needs one"
-                );
-                log_cap_delete("unneeded fallthrough cap", cap);
-            }
-        }
-        else
-        {
-            // Install validated every component as UTF-8 (`validate_name`).
-            let shown = core::str::from_utf8(&path).unwrap_or("<non-UTF-8>");
-            std::os::seraph::log!(
-                warn: "node {node_idx}: no fall-through cap: no directory {shown} in the root fs"
-            );
-        }
-    }
-}
-
 /// The instance number of the next driver vfsd starts
 /// ([`Mount::instance`]): never zero, never reused.
 pub(crate) fn next_instance() -> u64
@@ -2538,9 +2179,9 @@ pub(crate) fn next_instance() -> u64
 /// Walk `root_mount_cap` to the directory at `path` (a `/`-prefixed
 /// slash-separated component list) and return its cap, which the caller owns
 /// ([`ns_client::walk_to_dir_within`]). The walk ends by `deadline`, however
-/// many requests it takes: it runs for a session's request, and on the watch
-/// thread (`finish_unmount` of a driver's teardown), which a driver that
-/// answers late, or not at all, must not hold.
+/// many requests it takes: it runs for a request on the namespace thread or a
+/// session wait set's, which a driver that answers late, or not at all, must
+/// not hold.
 ///
 /// # Errors
 ///

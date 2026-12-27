@@ -24,7 +24,9 @@ vfsd/
 │                            # § Fuzzing)
 ├── grant/                   # `vfsd-grant` crate: pure host-tested cut-off of a partition grant
 │                            # and ledger of the grants of mounts
-├── root-backend/            # `vfsd-root-backend` crate: VfsdRootBackend (NamespaceBackend impl)
+├── root-backend/            # `vfsd-root-backend` crate: pure host-tested VfsdRootBackend
+│                            # (NamespaceBackend impl), what a request that falls through is
+│                            # answered with, and which names may spell one FAT entry
 ├── session/                 # `vfsd-session` crate: pure host-tested records of the session
 │                            # minters' sessions: the session table, anchors, owners watches,
 │                            # each session's endpoints to the fs drivers it reaches, the wait
@@ -36,6 +38,7 @@ vfsd/
 │   │                        # UNMOUNT and GET_SWAP_PARTITION handlers
 │   ├── deadline.rs          # The bound on what one request waits for fs drivers
 │   ├── driver.rs            # Spawning and tearing down fatfs driver instances
+│   ├── fallthrough.rs       # Requests on the synthetic tree the root filesystem answers
 │   ├── grants.rs            # Granting a partition to a mount and cutting a grant off
 │   ├── headroom.rs          # vfsd's own `CSpace` held above a low-water mark of slots
 │   ├── lock.rs              # vfsd's state locks, each taken with a hold of the log lines
@@ -58,8 +61,10 @@ vfsd/
 
 - **Namespace composition** — owns `VfsdRootBackend`, the in-process
   `NamespaceBackend` that surfaces installed mounts as cross-server
-  entries on the synthetic system root, and forwards unmatched
-  lookups to the root mount via transparent delegation. See
+  entries on the synthetic system root, and forwards a lookup or a
+  listing of a name no mount shadows, in any FAT spelling, to the root
+  filesystem's directory at the same path, walked to for each request.
+  See
   [`docs/namespace-composition.md`](docs/namespace-composition.md).
 - **Root self-mount** — at startup, after parsing every disk's GPT,
   vfsd mounts the Seraph root partition at `/`, the ESP at `/esp`, and
@@ -190,8 +195,9 @@ vfsd/
   most `gpt::MAX_PARTITIONS` (256), from the primary GPT or, when the primary fails its CRC32 or
   `MyLBA` checks or holds more used entries than that,
   the backup at the disk's last LBA (a disk neither of whose GPT copies can be read and
-  validated contributes none). It then identifies the boot disk
-  (`gpt::find_boot_disk`: the held disk at the PCI location the bootloader
+  validated contributes none). The list's room is reserved before the disk is read; without the
+  memory for it, discovery ends there and the next one reads the disk. It then identifies the boot
+  disk (`gpt::find_boot_disk`: the held disk at the PCI location the bootloader
   reported that carries the boot ESP) and resolves the arch-conditional
   root GUID in `src/role_guids.rs` on it via `gpt::lookup_on_disk` for
   the self-mount; the DPS priority tie-break runs on the boot disk alone,

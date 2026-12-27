@@ -573,8 +573,7 @@ unsafe fn leave_syscall()
 /// (`sched::run_return_work`).
 ///
 /// The checks, in order: the self-teardown epilogue, where a live thread
-/// drains this CPU's deferred-reclaim stack and the sole-reference posts, and
-/// a thread found `Exited` (before or after the drain) reschedules away and
+/// drains the sole-reference posts, and a thread found `Exited` (before or after the drain) reschedules away and
 /// never returns to userspace (core/kernel/docs/thread-lifecycle-and-sleep.md
 /// § Self-teardown); the caller's changed counter-read grant and priority
 /// (`perfmon::sync_grant`, `sched::apply_changed_level`); the syscall delivery
@@ -600,8 +599,7 @@ unsafe fn leave_syscall()
 unsafe fn finish_syscall_work(exit: SyscallExit)
 {
     use crate::percpu::return_work::{
-        AT_SYSCALL, LEVEL, PMU_GRANT, RECLAIM, RUN_LIMIT, SOLE_REF, STOPPED, UPCALL_ANY,
-        UPCALL_SYSCALL,
+        AT_SYSCALL, LEVEL, PMU_GRANT, RUN_LIMIT, SOLE_REF, STOPPED, UPCALL_ANY, UPCALL_SYSCALL,
     };
     let mut deliveries_taken = 0;
     crate::sched::run_return_work(
@@ -610,27 +608,26 @@ unsafe fn finish_syscall_work(exit: SyscallExit)
         || unsafe { crate::percpu::take_return_work(AT_SYSCALL) },
         |work| {
             deliveries_taken |= work & (RUN_LIMIT | UPCALL_SYSCALL | UPCALL_ANY);
-            // Interrupts are disabled (the drain re-enables them only with
-            // preemption disabled), so this CPU and its `current` are stable
-            // across both checks.
+            // Interrupts are disabled (a teardown in the drain re-enables them
+            // only with preemption disabled), so this CPU and its `current` are
+            // stable across both checks.
             // SAFETY: the caller is the thread running on this CPU, which it
             // cannot leave with interrupts disabled, and holds no scheduler
             // lock.
             if !unsafe { crate::sched::running_thread_stopped() }
             {
                 // SAFETY: the running thread is alive (not stopped, checked
-                // above) and on its own kernel stack.
-                unsafe { crate::cap::object::drain_deferred_reclaim() };
+                // above) and on its own kernel stack, with no lock held.
+                unsafe { crate::cap::sole_reference::drain() };
             }
             // SAFETY: as for the check above; the drain returns with this CPU
             // and its `current` unchanged.
             if unsafe { crate::sched::running_thread_stopped() }
             {
-                // The drain did not run for a stopped thread, or re-queued the
-                // thread's own object: the take cleared the bits that owe it,
-                // so post them again for this CPU's next return, which a
-                // self-teardown's queued object waits on while the CPU is busy.
-                let owed = work & (RECLAIM | SOLE_REF);
+                // The drain did not run for a stopped thread, and the take
+                // cleared the bit that owes it, so post it again for this CPU's
+                // next return.
+                let owed = work & SOLE_REF;
                 if owed != 0
                 {
                     // SAFETY: syscall context with interrupts disabled.

@@ -89,7 +89,7 @@ const _: () = {
 impl NotificationState
 {
     /// Create a new, empty notification with no pending bits and no waiter.
-    pub fn new() -> Self
+    pub const fn new() -> Self
     {
         Self {
             bits: AtomicU64::new(0),
@@ -214,6 +214,26 @@ pub unsafe fn notification_send(
     // SAFETY: paired with lock_raw above.
     unsafe { sig.lock.unlock_raw(saved) };
     result
+}
+
+/// Whether a thread waits on `sig`. Exact when nobody can start a wait or send
+/// meanwhile, as for a notification at refcount 0, which no slot, pin or wait
+/// names; otherwise true at some moment of the call.
+///
+/// # Safety
+/// `sig` must be a valid pointer to a live `NotificationState`, whose lock is
+/// not held.
+#[cfg(not(test))]
+pub unsafe fn notification_has_waiter(sig: *mut NotificationState) -> bool
+{
+    // SAFETY: caller guarantees sig is valid.
+    let sig = unsafe { &*sig };
+    // SAFETY: paired with unlock_raw below.
+    let saved = unsafe { sig.lock.lock_raw() };
+    let waits = !sig.waiters.is_empty();
+    // SAFETY: paired with lock_raw above.
+    unsafe { sig.lock.unlock_raw(saved) };
+    waits
 }
 
 /// Wait for at least one bit in `sig` to be set.

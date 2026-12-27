@@ -224,60 +224,18 @@ pub unsafe fn move_cap(
             SlotId::current(dst_cs.id(), dst.index),
         );
     }
+    // The source slot's object may be bound to the running thread, and an IPC
+    // transfer can run in the receiver's: neither tears it down
+    // (capability-internals.md § Move).
+    let release = match kind
+    {
+        MoveKind::Holder | MoveKind::Reply => src_cs.free_found(src_idx, src),
+        MoveKind::Call => src_cs.free_barred(src_idx, src),
+    };
     Ok(Moved {
         handle: dst.handle(),
-        release: match kind
-        {
-            MoveKind::Holder | MoveKind::Reply => src_cs.free_found(src_idx, src),
-            MoveKind::Call => src_cs.free_barred(src_idx, src),
-        },
+        release: release.map(FreedRef::as_sent),
     })
-}
-
-/// End the receives of an endpoint whose Receive capability the move took out
-/// of its source slot ([`end_receives`](crate::ipc::endpoint::end_receives)),
-/// then drop the object reference the slot held; frees the object if that was
-/// the last reference, through
-/// [`release_ref`](super::object::release_ref), which states where each type
-/// is freed. The source slot's object may be bound to the running thread
-/// (see core/kernel/docs/capability-internals.md § Move), which is why the
-/// `Thread`, `CSpace`, and `AddressSpace` frees are deferred there.
-///
-/// # Safety
-///
-/// - `freed` must carry an outstanding reference the caller owns — the one the
-///   freed source slot held, as reported by [`Moved::release`].
-/// - The remaining preconditions are `release_ref`'s: syscall context with
-///   interrupts disabled, and no `DERIVATION_LOCK`, IPC source, per-TCB
-///   `sched_lock`, per-CPU scheduler, or sleep-list lock held.
-#[cfg(not(test))]
-pub unsafe fn release_moved_object(freed: FreedRef)
-{
-    // The reference held until the release below is the freed slot's own, not
-    // the destination's, so the endpoint outlives the drain whatever another
-    // CPU does with the moved capability.
-    if freed.ends_receives()
-    {
-        // SAFETY: the freed source slot's reference is still held; the lock
-        // preconditions are the caller's.
-        unsafe { crate::ipc::endpoint::end_receives(freed) };
-    }
-    // SAFETY: forwarded caller contract; the freed source slot's reference
-    // is the one released.
-    unsafe { super::object::release_ref(freed.object()) };
-}
-
-/// Host-test variant: the harness leaks its objects, so only the count is
-/// kept.
-///
-/// # Safety
-///
-/// As for the kernel variant.
-#[cfg(test)]
-pub unsafe fn release_moved_object(freed: FreedRef)
-{
-    // SAFETY: a leaked test header.
-    unsafe { freed.object().as_ref().dec_ref() };
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -291,7 +249,7 @@ mod tests
     use super::*;
     use crate::cap::derivation::harness::*;
     use crate::cap::derivation::{DERIVATION_LOCK, link_child, resolve_slot};
-    use crate::cap::object::{KernelObjectHeader, ObjectType};
+    use crate::cap::object::{KernelObjectHeader, ObjectType, release_freed};
     use crate::cap::slot::CSpaceId;
     use crate::cap::slot_header::SlotHeader;
     use core::sync::atomic::Ordering;
@@ -496,7 +454,7 @@ mod tests
                 "destination reference taken, source's outstanding"
             );
             // SAFETY: the reference handed back above.
-            unsafe { release_moved_object(release.expect("source reference")) };
+            unsafe { release_freed(release.expect("source reference")) };
             assert_eq!(refcount(obj), 1);
 
             assert_moved(root, src, sib, &kids, dst_of(id_b, handle), obj);
@@ -593,7 +551,7 @@ mod tests
         );
         let Moved { handle, release } = move_ipc(a, handle, b).expect("transfer");
         // SAFETY: the reference handed back by the completed move.
-        unsafe { release_moved_object(release.expect("source reference")) };
+        unsafe { release_freed(release.expect("source reference")) };
         let dst = dst_of(ID_B, handle);
         // SAFETY: single-threaded test ownership of the leaked CSpace.
         let held = unsafe {
@@ -673,7 +631,7 @@ mod tests
         assert_eq!(release.map(FreedRef::object), Some(full_obj));
         assert_eq!(refcount(full_obj), REF_COUNT_LIMIT + 1);
         // SAFETY: the reference handed back above.
-        unsafe { release_moved_object(release.expect("source reference")) };
+        unsafe { release_freed(release.expect("source reference")) };
         assert_eq!(refcount(full_obj), REF_COUNT_LIMIT);
         crate::cap::unregister_cspace(ID_A);
         crate::cap::unregister_cspace(ID_B);
@@ -741,6 +699,7 @@ mod tests
         let obj = Box::leak(Box::new(crate::cap::object::EndpointObject {
             header: KernelObjectHeader::new(ObjectType::Endpoint),
             state,
+            deferred_next: core::ptr::null_mut(),
         }));
         let obj = NonNull::from(obj).cast();
         // SAFETY: single-threaded test ownership of the leaked CSpace.
@@ -810,7 +769,8 @@ mod tests
 
     // Defect guarded: a capability that loses the mark of having been sent, so
     // a server that moves it on tears down what its client sized; or an own one
-    // that gains it.
+    // that gains it. And a source reference released as an own one, whose
+    // object's teardown then runs in a receiver or under a thread bound to it.
     #[test]
     fn a_message_marks_its_capabilities_sent_and_a_move_keeps_the_origin()
     {
@@ -826,7 +786,7 @@ mod tests
         let own = move_general(a, handle, b).expect("move").handle;
         assert_eq!(origin(b, own), Origin::Own);
         let moved = move_ipc(b, own, a).expect("transfer");
-        assert_eq!(moved.release.map(FreedRef::origin), Some(Origin::Own));
+        assert_eq!(moved.release.map(FreedRef::origin), Some(Origin::Sent));
         assert_eq!(origin(a, moved.handle), Origin::Sent);
         let moved = move_general(a, moved.handle, b).expect("move");
         assert_eq!(moved.release.map(FreedRef::origin), Some(Origin::Sent));

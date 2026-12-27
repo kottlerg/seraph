@@ -565,7 +565,7 @@ unsafe fn transfer_in_one_hold(
 /// # Safety
 /// Syscall context with interrupts disabled and no lock held: the lock is
 /// taken here, and each freed source slot's reference is dropped
-/// through `release_moved_object`, whose contract excludes every lock it
+/// through `cap::object::release_freed`, whose contract excludes every lock it
 /// names.
 #[cfg(not(test))]
 unsafe fn transfer_caps(
@@ -576,8 +576,6 @@ unsafe fn transfer_caps(
     dst_handles_out: &mut [u64; MSG_CAP_SLOTS_MAX],
 ) -> Result<usize, SyscallError>
 {
-    use crate::cap::transfer::release_moved_object;
-
     let src_handles = leading(src_handles, MSG_CAP_SLOTS_MAX);
     let cap_count = src_handles.len();
     if cap_count == 0
@@ -625,7 +623,7 @@ unsafe fn transfer_caps(
         // SAFETY: each is a freed source slot's reference; syscall context
         // with no lock held (`DERIVATION_LOCK` was released above; the caller
         // holds none, per this function's contract).
-        unsafe { release_moved_object(*freed) };
+        unsafe { crate::cap::object::release_freed(*freed) };
     }
 
     Ok(cap_count)

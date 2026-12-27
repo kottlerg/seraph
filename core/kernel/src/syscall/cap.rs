@@ -1033,27 +1033,10 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<u64, SyscallError>
         return Ok(0);
     };
 
-    if freed.ends_receives()
-    {
-        // SAFETY: the freed slot's reference is still held; no lock is held.
-        unsafe { crate::ipc::endpoint::end_receives(freed) };
-    }
-
-    let obj_ptr = freed.object();
-    // Dec-ref outside the lock — dealloc_object may take other locks.
-    // SAFETY: obj_ptr captured under DERIVATION_LOCK while the slot was live;
-    // splice_out + free_found above ensure no other CSpace path can re-dec_ref
-    // this slot's object.
-    let remaining = unsafe { (*obj_ptr.as_ptr()).dec_ref() };
-    if remaining == 0
-    {
-        // SAFETY: refcount reached 0, so no capability slot or pin references
-        // the object (a `CSpace` wrapper's arena pages' `owner` aside, which
-        // `dealloc_object` allows).
-        unsafe {
-            crate::cap::object::dealloc_object(obj_ptr);
-        }
-    }
+    // Outside the lock: the release may take others.
+    // SAFETY: the freed slot's reference, which nothing else can release;
+    // syscall context with no lock held.
+    unsafe { crate::cap::object::release_freed(freed) };
 
     Ok(0)
 }
@@ -1229,12 +1212,12 @@ pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
 #[cfg(not(test))]
 const MAX_REVOKE_BATCHES: u32 = 1 << 12;
 
-/// Release each reference a revoke's batch collected, and deallocate the
-/// objects whose last it was, first ending the receives on an endpoint a
-/// Receive capability of which was revoked: once for a run of such
-/// capabilities on one endpoint, whatever other capabilities lie between them
+/// Release each reference a revoke's batch collected, as a delete does
+/// (`cap::object::release_freed`), ending the receives on an endpoint a used
+/// Receive capability of which was revoked once for a run of such capabilities
+/// on one endpoint, whatever other capabilities lie between them
 /// ([`DrainRun`](crate::cap::freed_ref::DrainRun)). Must run outside
-/// `DERIVATION_LOCK` — `dealloc_object` may acquire the frame allocator and
+/// `DERIVATION_LOCK`: the release may take the frame allocator's lock and
 /// other inner locks, and the endpoint drain takes `ep.lock`.
 #[cfg(not(test))]
 fn dealloc_revoked(snapshot: &[Option<crate::cap::freed_ref::FreedRef>])
@@ -1242,24 +1225,9 @@ fn dealloc_revoked(snapshot: &[Option<crate::cap::freed_ref::FreedRef>])
     let mut drains = crate::cap::freed_ref::DrainRun::default();
     for freed in snapshot.iter().flatten()
     {
-        if drains.owes(*freed)
-        {
-            // SAFETY: the freed slot's reference, collected by
-            // revoke_subtree_batch, is still held; no lock is held.
-            unsafe { crate::ipc::endpoint::end_receives(*freed) };
-        }
-        let obj_ptr = freed.object();
-        // SAFETY: obj_ptr from revoke_subtree_batch; was a live capability object.
-        let remaining = unsafe { (*obj_ptr.as_ptr()).dec_ref() };
-        if remaining == 0
-        {
-            // SAFETY: refcount reached 0, so no capability slot or pin
-            // references the object (a `CSpace` wrapper's arena pages'
-            // `owner` aside, which `dealloc_object` allows).
-            unsafe {
-                crate::cap::object::dealloc_object(obj_ptr);
-            }
-        }
+        // SAFETY: the freed slot's reference, collected by
+        // revoke_subtree_batch; syscall context with no lock held.
+        unsafe { crate::cap::object::release_freed(drains.owed(*freed)) };
     }
 }
 
@@ -1277,7 +1245,7 @@ fn dealloc_revoked(snapshot: &[Option<crate::cap::freed_ref::FreedRef>])
 #[cfg(not(test))]
 pub fn sys_cap_move(tf: UserFrame) -> Result<u64, SyscallError>
 {
-    use crate::cap::transfer::{MoveKind, move_cap, release_moved_object};
+    use crate::cap::transfer::{MoveKind, move_cap};
 
     let src_handle = tf.arg(0);
     let src_idx = syscall::cap_handle_index(src_handle);
@@ -1318,7 +1286,7 @@ pub fn sys_cap_move(tf: UserFrame) -> Result<u64, SyscallError>
     {
         // SAFETY: the freed source slot's reference; syscall context
         // with no lock held (`DERIVATION_LOCK` was released above).
-        unsafe { release_moved_object(freed) };
+        unsafe { crate::cap::object::release_freed(freed) };
     }
     Ok(moved.handle)
 }

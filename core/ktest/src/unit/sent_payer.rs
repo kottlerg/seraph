@@ -9,8 +9,8 @@
 //! A client chooses how many threads wait on an endpoint it sends, and how much
 //! an object it sends holds. The receive that takes the capability and the
 //! delete that drops the object's last reference each cost the server the same
-//! whatever the client chose (core/kernel/docs/capability-internals.md
-//! § Teardown). The case is the server: every capability reaches it in a queued
+//! whatever the client chose, but for the delete that ends an `Mmio` object's
+//! mappings (core/kernel/docs/capability-internals.md § Reaper). The case is the server: every capability reaches it in a queued
 //! call, and it times that receive and its delete with one and with many
 //! waiters, capabilities, observers and mappings.
 
@@ -63,22 +63,24 @@ struct Costs
 
 impl Costs
 {
-    /// Whether either step cost more than [`MAX_RATIO`] times what it cost in
-    /// `one`.
-    fn outgrow(self, one: Self) -> bool
+    /// Whether the receive, or the delete when `path` bounds it, cost more than
+    /// [`MAX_RATIO`] times what it cost in `one`.
+    fn outgrow(self, one: Self, path: &Path) -> bool
     {
         self.receive > one.receive.saturating_mul(MAX_RATIO)
-            || self.delete > one.delete.saturating_mul(MAX_RATIO)
+            || (path.bounds_delete && self.delete > one.delete.saturating_mul(MAX_RATIO))
     }
 }
 
 /// One thing a client can size: the round that sends it at a size, the size
-/// that is many, and the failure when the server pays for that.
+/// that is many, whether the delete is held to the bound as the receive is, and
+/// the failure when the server pays for that.
 struct Path
 {
     name: &'static str,
     round: fn(&TestContext, u32) -> Result<Costs, &'static str>,
     many: u32,
+    bounds_delete: bool,
     paid: &'static str,
 }
 
@@ -87,49 +89,59 @@ const PATHS: [Path; 8] = [
         name: "receivers",
         round: receivers_of_the_sent,
         many: WAITERS_MANY,
+        bounds_delete: true,
         paid: "sent_payer: the server paid for the receivers parked through the capability",
     },
     Path {
         name: "receivers_of_another",
         round: receivers_of_another,
         many: WAITERS_MANY,
+        bounds_delete: true,
         paid: "sent_payer: the server paid for the receivers parked through another capability",
     },
     Path {
         name: "callers",
         round: callers,
         many: WAITERS_MANY,
+        bounds_delete: true,
         paid: "sent_payer: the server paid for the endpoint's queued callers",
     },
     Path {
         name: "cspace_of_copies",
         round: cspace_of_copies,
         many: HELD_MANY,
+        bounds_delete: true,
         paid: "sent_payer: the server paid for the copies a CSpace held",
     },
     Path {
         name: "cspace_of_objects",
         round: cspace_of_objects,
         many: HELD_MANY,
+        bounds_delete: true,
         paid: "sent_payer: the server paid for the objects a CSpace held",
     },
     Path {
         name: "thread_observers",
         round: observed_thread,
         many: HELD_MANY,
+        bounds_delete: true,
         paid: "sent_payer: the server paid for a thread's death observers",
     },
     Path {
         name: "queue_nodes",
         round: queue_of_nodes,
         many: HELD_MANY,
+        bounds_delete: true,
         paid: "sent_payer: the server paid for an event queue's observer nodes",
     },
     Path {
         name: "mmio_mappings",
         round: mapped_mmio,
         many: MAPPINGS_MANY,
-        paid: "sent_payer: the server paid for an Mmio object's mappings",
+        // The delete ends the mappings itself, so that none outlives a revoke
+        // that follows it (docs/capability-model.md § Mmio); it is only logged.
+        bounds_delete: false,
+        paid: "sent_payer: the receive paid for an Mmio object's mappings",
     },
 ];
 
@@ -147,9 +159,10 @@ static mut SENDER_STACK: ChildStack = ChildStack::ZERO;
 static mut SENDER_PAGE: crate::IpcPage = crate::IpcPage::ZERO;
 
 /// The receive and the delete of a sent capability cost the server the same
-/// whatever its client sized. Fails if either costs more than [`MAX_RATIO`]
-/// times as much with many waiters, capabilities, observers or mappings as with
-/// one, or if what the client sent is not reclaimed after the delete.
+/// whatever its client sized, but for the delete of an `Mmio` capability, which
+/// ends the mappings made through it. Fails if either costs more than
+/// [`MAX_RATIO`] times as much with many waiters, capabilities or observers as
+/// with one, or the receive with many mappings, or if what the client sent is not reclaimed after the delete.
 pub fn pays_a_bounded_cost(ctx: &TestContext) -> TestResult
 {
     thread_set_affinity(ctx.thread_cap, CASE_CPU).map_err(|_| "sent_payer: pin failed")?;
@@ -173,7 +186,7 @@ fn compare(ctx: &TestContext) -> TestResult
     for path in &PATHS
     {
         let one = least_costs(ctx, path, 1)?;
-        if least_costs(ctx, path, path.many)?.outgrow(one)
+        if least_costs(ctx, path, path.many)?.outgrow(one, path)
         {
             result = result.and(Err(path.paid));
         }

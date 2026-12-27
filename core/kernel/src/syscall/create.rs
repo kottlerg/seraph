@@ -562,6 +562,7 @@ unsafe fn build_endpoint(carve: &Carve) -> NonNull<KernelObjectHeader>
             EndpointObject {
                 header: KernelObjectHeader::with_ancestor(ObjectType::Endpoint, carve.source),
                 state,
+                deferred_next: core::ptr::null_mut(),
             },
         )
     }

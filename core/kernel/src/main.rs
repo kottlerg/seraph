@@ -1967,13 +1967,19 @@ unsafe fn kernel_entry_post_rebase(
         // this call, and init is not yet enqueued.
         unsafe { cap::scrub_reclaim_ranges(boot_info_phys) };
 
+        // Start the reaper, which takes what threads hand it from init's first
+        // syscall on. Init outranks it, so `sched::enter` dispatches init.
+        // SAFETY: Phase 9 on the single boot thread, once; the scheduler is up
+        // and the reaper's stack was allocated in Phase 4.
+        unsafe { sched::reaper_thread::start() };
+
         // Enqueue init on the BSP scheduler at INIT_PRIORITY.
         {
             // SAFETY: CPU 0 is below CPU_COUNT, and its scheduler was
             // initialized in Phase 8.
             let sched = unsafe { sched::scheduler_for(0) };
-            // SAFETY: init_tcb is the valid TCB built above. No other thread
-            // exists yet, and the idle APs reach CPU 0's queue only through the
+            // SAFETY: init_tcb is the valid TCB built above. Beside it only
+            // the reaper is queued, and the idle APs reach CPU 0's queue only through the
             // load balancer, which runs from `timer_tick` and so not before
             // `sched::enter` ends the boot transient (`BOOT_TRANSIENT_ACTIVE`),
             // after its dequeue of init: this is the single-threaded boot path.
@@ -1990,8 +1996,8 @@ unsafe fn kernel_entry_post_rebase(
         // ── Boot-handover ledger ────────────────────────────────────────────
         // Report MemoryObject.available_bytes summed across every Memory cap in
         // init's CSpace, SEED's residual reserve (the unused part of the boot
-        // footprint; nothing draws on it after boot), and the per-CPU kernel
-        // stacks. The RAM accounting identity is defined in
+        // footprint; nothing draws on it after boot), and the idle threads' and
+        // the reaper's kernel stacks. The RAM accounting identity is defined in
         // docs/userspace-memory-model.md § Ownership Boundaries.
         // SAFETY: init_cspace_ptr is init's CSpace, held by init's self-cap
         // inside it. Init, though enqueued, cannot run before `sched::enter`
@@ -2003,7 +2009,9 @@ unsafe fn kernel_entry_post_rebase(
         let seed_available_bytes = cap::seed_memory_ref()
             .available_bytes
             .load(core::sync::atomic::Ordering::Acquire);
-        let kstack_bytes = u64::from(boot_cpu_count).saturating_mul(KERNEL_STACK_BYTES);
+        let kstack_bytes = u64::from(boot_cpu_count)
+            .saturating_add(1)
+            .saturating_mul(KERNEL_STACK_BYTES);
         kprintln!(
             "ledger: at handoff, caps_available={} seed_available={} kstack_total={} cpus={} \
              kstack={}",

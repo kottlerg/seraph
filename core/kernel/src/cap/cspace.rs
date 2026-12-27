@@ -1191,10 +1191,11 @@ impl CSpace
     /// § Lockless Lookup).
     ///
     /// Returns the reference the slot held on its object, which the caller now
-    /// owns ([`FreedRef`]). It ends the endpoint's receives when a receive may
-    /// wait that came through the capability
+    /// owns ([`FreedRef`]). It says whether a receive may wait that came
+    /// through the capability
     /// ([`HeaderWord::owes_end`](super::slot_header::HeaderWord::owes_end)),
-    /// or when the slot was the last with the Receive right on it.
+    /// and whether the slot was the last with the Receive right on its endpoint
+    /// ([`Receives`]).
     ///
     /// Silently ignores an out-of-range, unmapped, or zero index. A Null slot
     /// is on the recycled stack, never used, or a sibling's about to be
@@ -1258,13 +1259,9 @@ impl CSpace
         let closed = slot.free();
         self.free.push(index, |next| slot.set_next_free(next));
         released.map(|(object, last)| {
-            let receives = if last || owes(closed)
-            {
-                Receives::End
-            }
-            else
-            {
-                Receives::Stay
+            let receives = Receives {
+                used: owes(closed),
+                last,
             };
             FreedRef::new(object, receives, closed.origin())
         })
@@ -1404,11 +1401,11 @@ impl CSpace
         self.next_leaf().saturating_mul(L2_SIZE).saturating_sub(1)
     }
 
-    /// Call `f` with each non-null slot's tag, rights, and kernel object
+    /// Call `f` with each non-null slot's header word and kernel object
     /// pointer. Skips slot 0 (permanently null) and unallocated pages.
     pub fn for_each_object<F>(&self, f: F)
     where
-        F: FnMut(CapTag, Rights, NonNull<KernelObjectHeader>),
+        F: FnMut(HeaderWord, NonNull<KernelObjectHeader>),
     {
         self.for_each_object_by_leaf(|| {}, f);
     }
@@ -1422,7 +1419,7 @@ impl CSpace
     pub fn for_each_object_by_leaf<L, F>(&self, mut leaf: L, mut f: F)
     where
         L: FnMut(),
-        F: FnMut(CapTag, Rights, NonNull<KernelObjectHeader>),
+        F: FnMut(HeaderWord, NonNull<KernelObjectHeader>),
     {
         for leaf_idx in 0..self.next_leaf()
         {
@@ -1441,7 +1438,7 @@ impl CSpace
                     if word.tag() != CapTag::Null
                         && let Some(obj) = slot.object()
                     {
-                        f(word.tag(), word.rights(), obj);
+                        f(word, obj);
                     }
                 }
             }
@@ -2020,6 +2017,7 @@ pub(super) mod tests
         let obj = Box::into_raw(Box::new(EndpointObject {
             header: KernelObjectHeader::new(ObjectType::Endpoint),
             state,
+            deferred_next: core::ptr::null_mut(),
         }));
         // SAFETY: Box::into_raw never returns null.
         let obj = unsafe { NonNull::new_unchecked(obj.cast::<KernelObjectHeader>()) };
@@ -2042,14 +2040,14 @@ pub(super) mod tests
         assert!(unsafe { (*state).has_receiver() });
         assert_eq!(
             cs.free_slot(s.get()),
-            Some(FreedRef::new(obj, Receives::Stay, Origin::Own))
+            Some(FreedRef::new(obj, Receives::default(), Origin::Own))
         );
         assert_eq!(count(), 3, "freeing the Send-only slot uncounts nothing");
         for slot in [a, b]
         {
             assert_eq!(
                 cs.free_slot(slot.get()),
-                Some(FreedRef::new(obj, Receives::Stay, Origin::Own))
+                Some(FreedRef::new(obj, Receives::default(), Origin::Own))
             );
         }
         assert_eq!(count(), 1);
@@ -2057,7 +2055,14 @@ pub(super) mod tests
         assert_eq!(count(), 1, "a double free must not uncount");
         assert_eq!(
             cs.free_slot(c.get()),
-            Some(FreedRef::new(obj, Receives::End, Origin::Own))
+            Some(FreedRef::new(
+                obj,
+                Receives {
+                    used: false,
+                    last: true
+                },
+                Origin::Own
+            ))
         );
         assert_eq!(count(), 0);
         // The Receive bit's value is another right on another type.
@@ -2068,7 +2073,7 @@ pub(super) mod tests
             cs.free_slot(other.get()),
             Some(FreedRef::new(
                 NonNull::dangling(),
-                Receives::Stay,
+                Receives::default(),
                 Origin::Own
             ))
         );
@@ -2088,6 +2093,7 @@ pub(super) mod tests
         let obj = NonNull::from(Box::leak(Box::new(EndpointObject {
             header: KernelObjectHeader::new(ObjectType::Endpoint),
             state: Box::into_raw(Box::new(crate::ipc::endpoint::EndpointState::new())),
+            deferred_next: core::ptr::null_mut(),
         })))
         .cast();
         let cs = CSpace::new(0);
@@ -2143,9 +2149,9 @@ pub(super) mod tests
         cs.insert_cap(CapTag::Endpoint, EpRights::SEND.erase(), 0, obj)
             .unwrap();
         let mut seen = Vec::new();
-        cs.for_each_object(|tag, rights, o| {
+        cs.for_each_object(|word, o| {
             assert_eq!(o, obj);
-            seen.push((tag, rights));
+            seen.push((word.tag(), word.rights()));
         });
         assert_eq!(
             seen,
@@ -2180,7 +2186,7 @@ pub(super) mod tests
         let mut seen_in_leaf = Vec::new();
         cs.for_each_object_by_leaf(
             || leaves.set(leaves.get() + 1),
-            |_, _, _| seen_in_leaf.push(leaves.get()),
+            |_, _| seen_in_leaf.push(leaves.get()),
         );
         assert_eq!(leaves.get(), cs.next_leaf());
         // Each cap is passed after its own leaf's hook and before the next's.

@@ -39,6 +39,12 @@
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
+use super::freed_ref::FreedRef;
+#[cfg(not(test))]
+use super::freed_ref::Receives;
+#[cfg(not(test))]
+use super::slot_header::{HeaderWord, Origin};
+
 // ── ObjectType ────────────────────────────────────────────────────────────────
 
 /// Discriminant for the concrete type behind a `*mut KernelObjectHeader`.
@@ -100,16 +106,16 @@ pub struct KernelObjectHeader
     /// bounded by [`REF_COUNT_LIMIT`] for the references userspace can
     /// multiply; bit 31 is [`REF_OBSERVED`], set while a sole-reference
     /// observer is bound. While the object waits on a dealloc cascade
-    /// ([`CascadeStack`]) its count is 0, the flag clear, and this field holds
-    /// the low 32 bits of the stack link instead, but for an `AddressSpace`,
-    /// which keeps its link in [`AddressSpaceObject::deferred_next`] and reads
-    /// 0 here until it is freed.
+    /// ([`CascadeStack`]) or in the reaper's queue ([`crate::cap::reaper`]) its
+    /// count is 0, the flag clear, and this field holds the low 32 bits of the
+    /// link instead, but for the types that keep their link in their wrapper
+    /// ([`CascadeStack`]), whose count reads as it is.
     pub ref_count: AtomicU32,
     /// Concrete type, for use during deallocation.
     pub obj_type: ObjectType,
-    /// The high 24 bits of the dealloc-cascade link ([`CascadeStack`]) while
-    /// the object is queued on one, and zero at every other time; always zero
-    /// for an `AddressSpace`, whose link is in its wrapper. The bytes
+    /// The high 24 bits of the link ([`CascadeStack`]) while the object is
+    /// queued for its teardown, and zero at every other time; always zero for
+    /// the types whose link is in their wrapper. The bytes
     /// also pad the header to 8-byte alignment for `ancestor`. Public because
     /// mint sites outside this module build the header by struct literal.
     pub cascade_link_hi: [u8; 3],
@@ -1163,10 +1169,8 @@ impl MmioObject
 
     /// Unmap every recorded mapping, with TLB shootdown, and release each
     /// record's address-space reference through [`release_ref`], which hands
-    /// an address space whose last reference that was to this CPU's deferred
-    /// reclaim rather than tearing it down here: an `Mmio` object can be freed
-    /// in place inside IPC delivery (a moved capability's release), where an
-    /// address-space teardown's bound-thread stop must not run. A page the user
+    /// an address space whose last reference that was to the reaper rather than
+    /// tearing it down here: the freeing thread did not size it. A page the user
     /// has since remapped to other memory is left in place
     /// (`AddressSpace::unmap_region_if_phys`).
     ///
@@ -1468,13 +1472,8 @@ pub struct ThreadObject
     /// Pointer to the TCB, inside the same retype slot that holds the kstack
     /// and this wrapper.
     pub tcb: *mut crate::sched::thread::ThreadControlBlock,
-    /// Intrusive link for the per-CPU deferred self-teardown reclaim stack
-    /// ([`drain_deferred_reclaim`]). Non-null only while this object sits on
-    /// that stack — between the push (a self-teardown of the running thread's
-    /// own `Thread` object, or `release_ref` dropping its last reference: a
-    /// syscall pin, or a moved capability's freed source) and the off-CPU
-    /// completion of that free. Null otherwise.
-    /// Written only by the owning CPU.
+    /// The object after or below this one while the reaper's queue or a
+    /// [`CascadeStack`] holds it, and null otherwise.
     pub deferred_next: *mut KernelObjectHeader,
 }
 
@@ -1718,6 +1717,11 @@ impl BatchWindows
 /// initialised, which enables interrupts with the trap vector in place, so
 /// every caller runs where interrupts may be taken; the idle drain, which
 /// runs with them enabled, keeps them enabled.
+///
+/// The running thread stays on its CPU across the window, but for the reaper,
+/// which gives the CPU up here to a thread that outranks it and may resume on
+/// another ([`crate::sched::reaper_thread::yield_if_outranked`]). A caller that
+/// must keep its CPU disables preemption around the window.
 #[cfg(not(test))]
 pub(crate) fn interrupt_window()
 {
@@ -1734,6 +1738,7 @@ pub(crate) fn interrupt_window()
     // SAFETY: `saved` came from save_and_disable_interrupts above.
     unsafe { crate::arch::current::cpu::restore_interrupts(saved) };
     crate::percpu::preempt_enable();
+    crate::sched::reaper_thread::yield_if_outranked();
 }
 
 /// Physical address, or region offset, of page `i` of the block at `base`.
@@ -2225,18 +2230,9 @@ pub struct AddressSpaceObject
     /// wholesale. Read and written only under the address space's `pt_lock`
     /// (core/kernel/docs/memory-internals.md § Large Leaves).
     pub demote_head_phys: AtomicU64,
-    /// Intrusive link for the stack that holds this object once its last
-    /// reference is gone: a dealloc cascade's ([`CascadeStack`], which keeps an
-    /// address space's link here rather than in its count, so that the count
-    /// reads 0 to [`KernelObjectHeader::inc_ref_if_live`] while it is queued),
-    /// or the per-CPU deferred reclaim stack ([`drain_deferred_reclaim`]),
-    /// never both at once. It goes on the deferred stack when the thread that
-    /// dropped its last capability was itself bound to it (or was stopped by a
-    /// concurrent teardown while freeing it), or when `release_ref` dropped
-    /// its last reference (a syscall pin, a capability move's freed
-    /// source, or an Mmio object's mapping record), so the free completes
-    /// off-CPU. Null while on neither stack; written only by the CPU whose stack
-    /// holds the object.
+    /// As [`ThreadObject::deferred_next`]. The link is here and not in the
+    /// count, so that the count reads 0 to
+    /// [`KernelObjectHeader::inc_ref_if_live`] while the space is queued.
     pub deferred_next: *mut KernelObjectHeader,
 }
 
@@ -2301,8 +2297,7 @@ pub struct CSpaceKernelObject
     /// [`port_table_returned`](Self::port_table_returned)), and read by the
     /// teardown ([`holds_port_tables`](Self::holds_port_tables)).
     port_tables: AtomicU32,
-    /// Intrusive link for the per-CPU deferred reclaim stack
-    /// ([`drain_deferred_reclaim`]); see `AddressSpaceObject::deferred_next`.
+    /// As [`AddressSpaceObject::deferred_next`].
     pub deferred_next: *mut KernelObjectHeader,
 }
 
@@ -3139,9 +3134,13 @@ pub struct EndpointObject
 {
     pub header: KernelObjectHeader,
     /// Pointer to the endpoint's mutable state, inline at
-    /// `wrapper + size_of::<EndpointObject>()` (24) in
+    /// `wrapper + size_of::<EndpointObject>()` (32) in
     /// the same retype slot.
     pub state: *mut crate::ipc::endpoint::EndpointState,
+    /// The object below or behind this one while a [`CascadeStack`] or the
+    /// reaper's queue holds it. The queue can hold an endpoint that still has
+    /// references, whose count the header's link would overwrite.
+    pub deferred_next: *mut KernelObjectHeader,
 }
 
 // SAFETY: EndpointObject is accessed only under the scheduler lock.
@@ -3233,7 +3232,7 @@ fn log_self_teardown(tcb: *mut crate::sched::thread::ThreadControlBlock, what: &
     if tf.is_null()
     {
         crate::kprintln!(
-            warn: "sched: self-teardown deferred reclaim, object={what} tid={tid} trap_frame=none"
+            warn: "sched: self-teardown left to the reaper, object={what} tid={tid} trap_frame=none"
         );
         return;
     }
@@ -3242,106 +3241,104 @@ fn log_self_teardown(tcb: *mut crate::sched::thread::ThreadControlBlock, what: &
     // SAFETY: tf non-null; it is the caller's saved userspace frame.
     let nr = unsafe { (*tf).syscall_nr() };
     crate::kprintln!(
-        warn: "sched: self-teardown deferred reclaim, object={what} tid={tid} user_rip={rip:#x} \
+        warn: "sched: self-teardown left to the reaper, object={what} tid={tid} user_rip={rip:#x} \
                syscall_nr={nr}"
     );
 }
 
-/// The intrusive deferred-reclaim link of an object that may be queued on
-/// the per-CPU deferred-reclaim stack.
+/// Release the reference a freed capability slot held on its object, after
+/// what the slot's endpoint is owed ([`FreedRef::receives`]), and tear the
+/// object down if that was its last reference: here, when the capability was
+/// the freeing side's own, and as [`LastRef::teardown`] does, whose work a
+/// client cannot size, when it had been sent ([`Origin::Sent`]).
+///
+/// The one release of every free of a slot by a syscall: a delete, each slot
+/// of a revoke, and the source slot of a move, whose reference is a sent one's
+/// ([`FreedRef::as_sent`]). What a thread made itself it tears down itself;
+/// what it was sent, the reaper does ([`crate::cap::reaper`]). A dying
+/// `CSpace`'s slots follow the same rule in its own arm.
 ///
 /// # Safety
-/// `ptr` must be a valid `Thread`, `CSpaceObj`, or `AddressSpace` object.
+///
+/// - `freed` carries an outstanding reference the caller owns, which this call
+///   consumes.
+/// - The remaining preconditions are [`release_ref`]'s, no `DERIVATION_LOCK`,
+///   IPC source, per-TCB `sched_lock`, per-CPU scheduler, or sleep-list lock
+///   held among them.
 #[cfg(not(test))]
-unsafe fn deferred_link(ptr: NonNull<KernelObjectHeader>) -> *mut *mut KernelObjectHeader
+pub unsafe fn release_freed(freed: FreedRef)
 {
-    // SAFETY: header at offset 0 of every concrete object; caller contract.
-    let obj_type = unsafe { (*ptr.as_ptr()).obj_type };
-    match obj_type
+    // The reference held until the release below is the freed slot's own, so
+    // the endpoint outlives the drain whatever another CPU does with a moved
+    // capability.
+    // SAFETY: the slot's reference is still held, and no lock is (contract).
+    if freed.ends_receives() && unsafe { crate::ipc::endpoint::end_receives(freed) }
     {
-        ObjectType::Thread =>
-        {
-            // SAFETY: a valid Thread object (contract); the field address is taken
-            // without creating a reference.
-            unsafe { core::ptr::addr_of_mut!((*ptr.as_ptr().cast::<ThreadObject>()).deferred_next) }
-        }
-        ObjectType::CSpaceObj =>
-        {
-            // SAFETY: a valid CSpaceObj object (contract); the field address is taken
-            // without creating a reference.
-            unsafe {
-                core::ptr::addr_of_mut!((*ptr.as_ptr().cast::<CSpaceKernelObject>()).deferred_next)
-            }
-        }
-        ObjectType::AddressSpace =>
-        {
-            // SAFETY: a valid AddressSpace object (contract); the field address is
-            // taken without creating a reference.
-            unsafe {
-                core::ptr::addr_of_mut!((*ptr.as_ptr().cast::<AddressSpaceObject>()).deferred_next)
-            }
-        }
-        ObjectType::Memory
-        | ObjectType::Mmio
-        | ObjectType::Interrupt
-        | ObjectType::IoPort
-        | ObjectType::SchedControl
-        | ObjectType::Endpoint
-        | ObjectType::Notification
-        | ObjectType::EventQueue
-        | ObjectType::WaitSet
-        | ObjectType::SbiControl
-        | ObjectType::EntropyControl
-        | ObjectType::KernelLog
-        | ObjectType::PmuControl
-        | ObjectType::ArenaPage => crate::fatal("deferred reclaim: object type carries no link"),
+        // The reaper has the reference.
+        return;
+    }
+    // SAFETY: the caller owns the reference (contract).
+    let Some(last) = (unsafe { LastRef::release(freed.object()) })
+    else
+    {
+        return;
+    };
+    if freed.origin() == Origin::Own
+    {
+        // SAFETY: refcount 0, so no capability slot or pin references the
+        // object (a `CSpace` wrapper's arena pages' `owner` aside, which
+        // `dealloc_object` allows); no lock is held (contract).
+        unsafe { dealloc_object(last.obj) };
+    }
+    else
+    {
+        // SAFETY: the preconditions are this function's.
+        unsafe { last.teardown() };
     }
 }
 
+/// Host-test variant: the harness leaks its objects, so only the count is
+/// kept.
+///
+/// # Safety
+///
+/// As for the kernel variant.
+#[cfg(test)]
+pub unsafe fn release_freed(freed: FreedRef)
+{
+    // SAFETY: a leaked test header.
+    unsafe { freed.object().as_ref().dec_ref() };
+}
+
 /// Release one reference on `obj` that the caller owns, and free the object
-/// if it was the last.
+/// if it was the last ([`LastRef::teardown`]).
 ///
 /// The release half of a syscall's pin ([`crate::syscall::PinnedCap`]), of the
-/// reference a moved capability's freed source slot held
-/// (`cap::transfer::release_moved_object`), of the slot reference a memory
-/// merge's consumed tail held, of a derive's unpublished new-slot reference, of
-/// the address-space reference an Mmio mapping record held
-/// (`MmioObject::withdraw_mappings`), of the fault-handler binding a rebind or
-/// unbind replaces (`sys_thread_set_fault_handler`, through
+/// slot reference a memory merge's consumed tail held, of a derive's
+/// unpublished new-slot reference, of the address-space reference an Mmio
+/// mapping record held (`MmioObject::withdraw_mappings`), of the fault-handler
+/// binding a rebind or unbind replaces (`sys_thread_set_fault_handler`, through
 /// `ipc::fault::release_endpoints`), of the Notification reference an interrupt
 /// binding a rebind replaces (`sys_irq_register`), of the endpoint pin a fault
-/// delivery holds until before its park (`ipc::fault::fault_dispatch`), and of the address-space pin a
-/// thread-memory syscall takes on the space a thread executes in
-/// (`sched::pin_thread_aspace`, released when the syscall's `AspacePin`
-/// drops), and of the pin an IPC transfer takes on the `CSpace` it grows. Pins, moves, and mapping records may name an object bound to the
-/// running thread, so a `Thread`, `CSpace`, or `AddressSpace` whose last
-/// reference goes here is queued for this CPU's deferred reclaim (drained at
-/// the next syscall epilogue or idle loop) rather than torn down in place.
-/// Every other type frees in place through [`dealloc_object`], which may take
-/// `DERIVATION_LOCK` and the frame allocator and, for a Notification, an
-/// `EventQueue`, or an Endpoint, wakes the waiters it drains (the running
-/// thread among them, when it is parked on the object it released), for a
-/// Thread waits for the timer's expiries that pin it
-/// (`sched::expiry_pins_wait`), and for an Mmio or `IoPort` object waits
-/// for the TLB shootdown or takes the thread registry lock its withdrawal needs
-/// — bounded waits that complete only when no IPC, scheduler, or sleep-list
-/// lock is held; hence the lock preconditions below.
+/// delivery holds until before its park (`ipc::fault::fault_dispatch`), of the
+/// address-space pin a thread-memory syscall takes on the space a thread
+/// executes in (`sched::pin_thread_aspace`, released when the syscall's
+/// `AspacePin` drops), and of the pin an IPC transfer takes on the `CSpace` it
+/// grows. The release is the last reference only when another thread dropped
+/// the object's capabilities meanwhile, so its teardown is work the caller did
+/// not ask for.
 ///
 /// # Safety
 ///
 /// - `obj` must carry an outstanding reference the caller owns, which this
 ///   call consumes.
-/// - A stable CPU index, which the deferred-reclaim push needs: syscall
-///   context with interrupts disabled; fault delivery on the faulting thread
-///   with interrupts disabled, before its park (`ipc::fault::fault_dispatch`,
-///   releasing an Endpoint, which frees in place and never reaches the push);
-///   the end of an interrupt taken from user mode, on the interrupted thread's
-///   kernel stack with interrupts disabled
-///   (the sole-reference pass of `sched::interrupt_return_work`, releasing an
-///   `EventQueue`, which frees in place and never reaches the push);
-///   or the idle thread (pinned to its CPU) draining the deferred-reclaim
-///   stack, which reaches here through an Mmio object's teardown
-///   (`MmioObject::withdraw_mappings`).
+/// - The caller is in one of these contexts: syscall context with interrupts
+///   disabled; fault delivery on the faulting thread with interrupts disabled,
+///   before its park (`ipc::fault::fault_dispatch`, releasing an Endpoint); the
+///   end of an interrupt taken from user mode, on the interrupted thread's
+///   kernel stack with interrupts disabled (the sole-reference pass of
+///   `sched::interrupt_return_work`, releasing an `EventQueue`); the idle
+///   thread's sole-reference pass; or the reaper.
 /// - No lock may be held, `DERIVATION_LOCK`, an IPC source, a per-TCB
 ///   `sched_lock`, a per-CPU scheduler and a sleep-list lock among them, and
 ///   the caller runs where an [`interrupt_window`] may open (the
@@ -3406,29 +3403,76 @@ impl LastRef
         })
     }
 
-    /// Free the object: queue a `Thread`, `CSpace` or `AddressSpace` for
-    /// this CPU's deferred reclaim, and free every other type in place
-    /// ([`dealloc_object`]), which may open interrupt windows.
+    /// Free the object for a caller that did not size it: an object whose
+    /// teardown is as long as its owner made it ([`Self::is_owner_sized`]) goes
+    /// to the reaper whole, and any other is torn down here
+    /// ([`dealloc_object_one`]), with every object that leaves unreferenced
+    /// going to the reaper, so a chain of them costs the caller its first link.
+    /// It may open interrupt windows.
+    ///
+    /// An `Mmio`, `IoPort` or `Interrupt` object is always torn down here: a
+    /// delete promises that the mappings and bindings made through the
+    /// capability are gone when it returns, and once the slot is freed no
+    /// revoke reaches them (docs/capability-model.md § Mmio, § `IoPort`).
     ///
     /// # Safety
     /// The context and lock preconditions of [`release_ref`].
     #[cfg(not(test))]
     pub unsafe fn teardown(self)
     {
-        let obj = self.obj;
-        // SAFETY: refcount reached 0; nothing else references the object, apart
-        // from a `CSpace` wrapper's arena pages' `owner` back-pointer, used only
-        // for `cs_pool.lock` and `arena_free` (`free_arena_chunk`).
-        match unsafe { obj.as_ref().obj_type }
+        // SAFETY: refcount 0 (this type's meaning), no lock held (contract).
+        if unsafe { self.is_owner_sized() }
         {
-            ObjectType::Thread | ObjectType::CSpaceObj | ObjectType::AddressSpace =>
+            // SAFETY: refcount 0, exclusively owned (but for a `CSpace`
+            // wrapper's arena-page `owner` back-pointer and an
+            // `AddressSpace`'s bound threads, which the reaper allows); no lock
+            // is held.
+            unsafe { crate::cap::reaper::hand_over(self.obj) };
+            return;
+        }
+        let mut orphans = CascadeStack::new();
+        // SAFETY: refcount 0; nothing references the object; no lock held
+        // (contract).
+        unsafe { dealloc_object_one(self.obj, &mut orphans) };
+        while let Some(orphan) = orphans.pop()
+        {
+            // SAFETY: popped, so on no stack; an arm pushed it unreferenced
+            // (`CascadeStack::push`'s contract); no lock is held.
+            unsafe { crate::cap::reaper::hand_over(orphan) };
+        }
+    }
+
+    /// Whether the object's teardown is as long as whoever filled it made it:
+    /// a thread's (its observers), a `CSpace`'s, an address space's, an event
+    /// queue's and a wait set's (their waiters, storage and members), and a
+    /// notification's while it has waiters. An endpoint at refcount 0 has none:
+    /// its last Receive capability's free released them or gave them to the
+    /// reaper ([`end_receives`](crate::ipc::endpoint::end_receives)). An `Mmio`
+    /// object's mappings are as many as their makers made too, and are still
+    /// withdrawn by the freeing thread ([`Self::teardown`]).
+    ///
+    /// # Safety
+    /// As for [`Self::teardown`].
+    #[cfg(not(test))]
+    unsafe fn is_owner_sized(&self) -> bool
+    {
+        // SAFETY: refcount reached 0 and the object is not yet freed; its type
+        // is never written.
+        match unsafe { self.obj.as_ref().obj_type }
+        {
+            ObjectType::Thread
+            | ObjectType::CSpaceObj
+            | ObjectType::AddressSpace
+            | ObjectType::EventQueue
+            | ObjectType::WaitSet => true,
+            ObjectType::Notification =>
             {
-                // SAFETY: refcount 0, exclusively owned (but for a `CSpace`
-                // wrapper's arena-page `owner` back-pointer, which
-                // `push_deferred_reclaim` allows), a linkable type; the CPU is
-                // stable (syscall context with interrupts disabled, or the
-                // pinned idle thread's drain, per the contract).
-                unsafe { push_deferred_reclaim(obj) };
+                // SAFETY: a Notification header starts a NotificationObject.
+                let state = unsafe { (*self.obj.as_ptr().cast::<NotificationObject>()).state };
+                // SAFETY: a non-null state is live until the object's free; no
+                // lock is held (contract).
+                !state.is_null()
+                    && unsafe { crate::ipc::notification::notification_has_waiter(state) }
             }
             ObjectType::Memory
             | ObjectType::Mmio
@@ -3436,194 +3480,59 @@ impl LastRef
             | ObjectType::IoPort
             | ObjectType::SchedControl
             | ObjectType::Endpoint
-            | ObjectType::Notification
-            | ObjectType::EventQueue
-            | ObjectType::WaitSet
             | ObjectType::SbiControl
             | ObjectType::EntropyControl
             | ObjectType::KernelLog
             | ObjectType::PmuControl
-            | ObjectType::ArenaPage =>
-            {
-                // SAFETY: refcount 0; no other references exist; no lock held
-                // (contract).
-                unsafe { dealloc_object(obj) };
-            }
+            | ObjectType::ArenaPage => false,
         }
     }
 }
 
-/// Push an object whose free must not complete here onto this CPU's
-/// deferred-reclaim stack.
-///
-/// Two producers. A thread deleting the last capability to its own `Thread`
-/// object cannot run `dealloc_object`'s drain gate, which spins until the
-/// target TCB is no longer `current` on any CPU (#341); a thread deleting
-/// the last capability to its own `CSpace` or `AddressSpace` — directly, or
-/// through the cascade of another object's teardown — cannot free storage
-/// it is executing on (its slot pages, its root page table). In each case
-/// the arm marks the thread `Exited`, pushes the object here, and returns;
-/// the syscall epilogue then `schedule()`s away and
-/// [`drain_deferred_reclaim`] completes the free from a context that is
-/// provably not a bound thread. Second, [`release_ref`] pushes a `Thread`,
-/// `CSpace`, or `AddressSpace` whose last reference it drops — a
-/// capability move's freed source slot (`cap::transfer::release_moved_object`)
-/// or a syscall's pin — from a live thread: possibly one bound to it, and
-/// possibly from inside IPC delivery, where a teardown's bound-thread stop and
-/// cross-CPU waits must not run; and the `AddressSpace` an Mmio object's
-/// mapping record held, released by that object's teardown
-/// (`MmioObject::withdraw_mappings`) from a syscall or from the idle thread's
-/// own drain.
+/// Finish the teardown of an object the reaper took from its queue: an
+/// endpoint handed over with a live reference has its waiters released and the
+/// reference dropped, and it and every other object is freed once no reference
+/// is left.
 ///
 /// # Safety
-/// `ptr` is an exclusively-owned `Thread`, `CSpaceObj`, or `AddressSpace`
-/// object (refcount 0), apart from a `CSpace` wrapper's arena pages' `owner`
-/// back-pointer, used only for the wrapper's `cs_pool.lock` and `arena_free`
-/// (`free_arena_chunk`), never its `deferred_next`. A `Thread` pushed by a
-/// self-teardown is already `Exited` and unlinked from every run queue; one
-/// pushed by `release_ref` may be in any state, and the drain's Thread arm
-/// then runs `dealloc_object`'s ordinary stop-and-drain — or its self net
-/// when the draining thread is that thread. The caller cannot migrate
-/// (interrupts disabled, or the idle thread), and the object is queued on
-/// the stack of the CPU it runs on, reached through `PerCpuData::scheduler`.
-#[expect(
-    clippy::cast_ptr_alignment,
-    reason = "the `*mut u8` head only ever holds an object pointer stored by this function (header \
-              at offset 0, 8-byte aligned)"
-)]
+/// The reaper's own thread, with no lock held; `obj` came from
+/// [`crate::cap::reaper::hand_over`] and is on no queue.
 #[cfg(not(test))]
-pub(crate) unsafe fn push_deferred_reclaim(ptr: NonNull<KernelObjectHeader>)
+pub(super) unsafe fn reap(obj: NonNull<KernelObjectHeader>)
 {
-    let node = ptr.as_ptr();
-    // SAFETY: kernel context on a CPU whose per-CPU pointer is installed and
-    // which the caller cannot leave (contract); its scheduler is initialised
-    // by sched::init.
-    let sched = unsafe { crate::percpu::current_scheduler() };
-    let slot = &sched.deferred_reclaim_head;
-    // SAFETY: ptr is a valid object of a linkable type per contract.
-    let link = unsafe { deferred_link(ptr) };
-    loop
+    // SAFETY: the queue's object is live: unreferenced and not freed, or held by
+    // the reference that came with it.
+    let refs = references_in(unsafe { obj.as_ref() }.ref_count.load(Ordering::Relaxed));
+    if refs == 0
     {
-        let head = slot.load(Ordering::Acquire);
-        // SAFETY: node is exclusively owned (refcount 0) but for the `owner`
-        // back-pointer the contract allows, which never reaches the link
-        // field; the link field is ours.
-        unsafe { *link = head.cast::<KernelObjectHeader>() };
-        if slot
-            .compare_exchange(head, node.cast::<u8>(), Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            break;
-        }
-    }
-    // This CPU's next syscall return drains the stack
-    // (core/kernel/docs/scheduling-internals.md § Return Work); the idle loop
-    // drains it on every pass.
-    // SAFETY: as for the scheduler read above.
-    unsafe { crate::percpu::post_return_work(crate::percpu::return_work::RECLAIM) };
-}
-
-/// Drain this CPU's deferred reclaim stack ([`reclaim_deferred_stack`]), then
-/// post the sole-reference observers the table has fired, at most
-/// [`crate::cap::sole_reference::POST_BUDGET`] of them
-/// ([`crate::cap::sole_reference::drain`]), so that a release the reclaim
-/// makes posts in the same pass.
-///
-/// Called from the syscall epilogue (when the returning thread is alive) and
-/// the idle loop, with no lock held. Inline, so that the epilogue pays only the
-/// two empty checks, the stack's and the table's, on a syscall that has
-/// neither to do.
-///
-/// # Safety
-/// The contract of [`reclaim_deferred_stack`].
-#[cfg(not(test))]
-#[inline]
-pub unsafe fn drain_deferred_reclaim()
-{
-    // SAFETY: forwarded caller contract.
-    unsafe { reclaim_deferred_stack() };
-    // SAFETY: syscall-epilogue context with interrupts disabled, or the idle
-    // thread, holding no lock: the context release_ref allows.
-    unsafe { crate::cap::sole_reference::drain() };
-}
-
-/// Drain this CPU's deferred reclaim stack, completing the free of each
-/// queued object (a `Thread`'s TCB, kstack, retype slot, and ancestor
-/// cascade; a `CSpace`'s or `AddressSpace`'s bound-thread stop, drain, and
-/// storage).
-///
-/// Called through [`drain_deferred_reclaim`] from the syscall epilogue (when
-/// the returning thread is alive) and the idle loop — neither is one of the queued dead threads, so re-entering
-/// `dealloc_object` runs the normal arm: the Thread arm's `current`-anywhere
-/// scan and `context_saved` gate pass on the first iteration, and the
-/// `CSpace`/`AddressSpace` arms stop whatever threads are still bound (a
-/// self-teardown producer left them `Exited` and off-CPU already; a move
-/// producer may have left them live). If the draining thread is itself
-/// bound to a queued object, that arm stops it, re-queues the object
-/// through `defer_self_teardown`, and returns; the epilogue's post-drain
-/// `Exited` check then schedules the thread away and the next drain on this
-/// CPU completes the free.
-///
-/// # Safety
-/// The running thread must be alive and on its own kernel stack. A thread
-/// whose own `Thread` object was queued by a self-teardown is `Exited`,
-/// reaches the Exited arm of the syscall epilogue, and `schedule()`s away,
-/// never the drain arm; one whose own object reached the stack through
-/// `release_ref` is caught by the Thread arm's self net, which
-/// marks it `Exited`, re-queues the object, and returns, so the epilogue's
-/// post-drain `Exited` check schedules it away.
-#[expect(
-    clippy::cast_ptr_alignment,
-    reason = "the `*mut u8` head only ever holds an object pointer stored by push_deferred_reclaim \
-              (header at offset 0, 8-byte aligned)"
-)]
-#[cfg(not(test))]
-unsafe fn reclaim_deferred_stack()
-{
-    // SAFETY: the running thread on a CPU whose per-CPU pointer is installed
-    // (contract); its scheduler is initialised by sched::init.
-    let sched = unsafe { crate::percpu::current_scheduler() };
-    // Fast path: the stack is empty on virtually every call (self-teardown is
-    // rare), so avoid the swap's RMW. Acquire pairs with the push's release CAS.
-    if sched
-        .deferred_reclaim_head
-        .load(Ordering::Acquire)
-        .is_null()
-    {
+        // SAFETY: refcount 0 and handed over by its one owner; no lock is held.
+        unsafe { dealloc_object(obj) };
         return;
     }
-    let mut node = sched
-        .deferred_reclaim_head
-        .swap(core::ptr::null_mut(), Ordering::AcqRel)
-        .cast::<KernelObjectHeader>();
-    while !node.is_null()
+    // Only `end_receives` hands over an object that has references.
+    // SAFETY: an Endpoint header starts an EndpointObject, held as above.
+    let state = unsafe { (*obj.as_ptr().cast::<EndpointObject>()).state };
+    // SAFETY: the endpoint has no receiver left and its state is live by the
+    // reference; no lock is held.
+    unsafe { crate::ipc::endpoint::release_waiters(state) };
+    // SAFETY: the reference that came with the endpoint is the reaper's.
+    if let Some(last) = unsafe { LastRef::release(obj) }
     {
-        // SAFETY: node was pushed by push_deferred_reclaim (refcount 0;
-        // exclusively owned but for the `owner` back-pointer its contract
-        // allows, which never reaches the link field); the link field is
-        // stable until freed.
-        let nn = unsafe { NonNull::new_unchecked(node) };
-        // SAFETY: nn is a linkable object pushed by push_deferred_reclaim.
-        let link = unsafe { deferred_link(nn) };
-        // SAFETY: `link` points at nn's link field, valid and aligned, stable until freed.
-        let next = unsafe { *link };
-        // SAFETY: refcount 0 and no slot references it (dealloc_object's
-        // contract); re-enters the object's arm from a context bound to
-        // nothing queued here, running the full free.
-        unsafe { dealloc_object(nn) };
-        node = next;
+        // SAFETY: refcount 0; no lock is held.
+        unsafe { dealloc_object(last.obj) };
     }
 }
 
-/// Queue `ptr` for off-CPU reclaim because the running thread has been
-/// stopped (it is bound to the object, or a concurrent teardown stopped it
-/// while this free waited); log the first occurrence.
+/// Give `ptr` to the reaper because the running thread has been stopped (it is
+/// bound to the object, or a concurrent teardown stopped it while this free
+/// waited), and so cannot free it; log the first occurrence. The syscall
+/// epilogue then schedules the thread away, and the reaper's own wait for the
+/// bound threads to leave their CPUs passes once it has.
 ///
-/// Reached only when the running thread is `Exited`, which the idle-loop
-/// drain can never be: an idle TCB is unregistered, binds no `CSpace` or
-/// address space, and is named by no capability, so no teardown
-/// can mark it. Every caller is therefore on the syscall path (a handler,
-/// or the epilogue drain), where interrupts are disabled.
+/// Reached only when the running thread is `Exited`, which neither the idle
+/// thread nor the reaper can ever be: each binds no `CSpace` or address space
+/// and is named by no capability, so no teardown can mark it. Every caller is
+/// therefore in a syscall handler, where interrupts are disabled.
 ///
 /// # Safety
 /// `ptr` must be a refcount-0 `Thread`, `CSpace`, or `AddressSpace` object
@@ -3650,9 +3559,9 @@ unsafe fn defer_self_teardown(ptr: NonNull<KernelObjectHeader>, what: &str)
         log_self_teardown(cur, what);
     }
     // SAFETY: refcount 0, exclusively owned but for a `CSpace` wrapper's
-    // arena-page `owner` back-pointer, which `push_deferred_reclaim` allows,
-    // and of a linkable type; queued for off-CPU reclaim on this CPU.
-    unsafe { push_deferred_reclaim(ptr) };
+    // arena-page `owner` back-pointer and an `AddressSpace`'s bound threads,
+    // which the reaper allows; no lock is held.
+    unsafe { crate::cap::reaper::hand_over(ptr) };
 }
 
 /// Unlink a dying thread from the source queue its park binding names, under
@@ -3770,14 +3679,19 @@ const CASCADE_LINK_BITS: u32 = 56;
 /// [`Self::pop`] zeroes both link fields again, so the object it returns
 /// reads `ref_count == 0`, as when it was pushed.
 ///
-/// An `AddressSpace` keeps its link in [`AddressSpaceObject::deferred_next`]
-/// instead, and its `ref_count` reads 0 for as long as it is queued: a thread
-/// still bound to it names it with no reference, and
-/// [`crate::sched::pin_thread_aspace`] pins it through
-/// [`KernelObjectHeader::inc_ref_if_live`], which refuses only a count of 0.
-/// A link in the count would read as a live count there, and the pin would
-/// both corrupt the link and revive a space whose teardown is under way.
-struct CascadeStack
+/// An `AddressSpace` and a `CSpace` keep their link in their wrapper instead
+/// ([`AddressSpaceObject::deferred_next`],
+/// [`CSpaceKernelObject::deferred_next`]), and their `ref_count` reads 0 for as
+/// long as they are queued: a thread still bound to one, or a message's
+/// receiver, names it with no reference, and
+/// [`crate::sched::pin_thread_aspace`] and `syscall::ipc::ReceiverPin` pin it
+/// through [`KernelObjectHeader::inc_ref_if_live`], which refuses only a count
+/// of 0. A link in the count would read as a live count there, and the pin
+/// would both corrupt the link and revive an object whose teardown is under
+/// way. A `Thread` and an `Endpoint` have one too: the reaper's queue, which is
+/// linked through the same words ([`crate::cap::reaper`]), can hold an endpoint
+/// that still has references.
+pub(super) struct CascadeStack
 {
     top: Option<NonNull<KernelObjectHeader>>,
 }
@@ -3826,34 +3740,62 @@ impl CascadeStack
         NonNull::new(va as *mut KernelObjectHeader)
     }
 
-    /// Where `obj` keeps its link outside its header: an `AddressSpace`'s
-    /// [`AddressSpaceObject::deferred_next`], which no other stack uses while
-    /// this one holds the object (the deferred-reclaim stack hands its objects
-    /// to [`dealloc_object`] only after popping them). `None` for every other
-    /// type, whose link is in its header.
+    /// Where `obj` keeps its link outside its header: the `deferred_next` of an
+    /// `AddressSpace`, a `CSpace`, a `Thread` and an `Endpoint`, which one stack
+    /// or queue uses at a time (the reaper's queue hands its objects to
+    /// [`dealloc_object`] only after taking them). `None` for every other type,
+    /// whose link is in its header.
     ///
     /// # Safety
     /// `obj` is the header of a live object of the type its `obj_type` names.
     unsafe fn outside_link(obj: NonNull<KernelObjectHeader>)
     -> Option<*mut *mut KernelObjectHeader>
     {
+        let raw = obj.as_ptr();
         // SAFETY: caller contract; `obj_type` is never written while queued.
-        if unsafe { (*obj.as_ptr()).obj_type } != ObjectType::AddressSpace
+        // In each arm the header starts the wrapper of its type (caller
+        // contract); the field address is taken without a reference.
+        match unsafe { (*raw).obj_type }
         {
-            return None;
+            // SAFETY: as above.
+            ObjectType::AddressSpace => Some(unsafe {
+                core::ptr::addr_of_mut!((*raw.cast::<AddressSpaceObject>()).deferred_next)
+            }),
+            // SAFETY: as above.
+            ObjectType::CSpaceObj => Some(unsafe {
+                core::ptr::addr_of_mut!((*raw.cast::<CSpaceKernelObject>()).deferred_next)
+            }),
+            // SAFETY: as above.
+            ObjectType::Thread => Some(unsafe {
+                core::ptr::addr_of_mut!((*raw.cast::<ThreadObject>()).deferred_next)
+            }),
+            // SAFETY: as above.
+            ObjectType::Endpoint => Some(unsafe {
+                core::ptr::addr_of_mut!((*raw.cast::<EndpointObject>()).deferred_next)
+            }),
+            ObjectType::Memory
+            | ObjectType::Mmio
+            | ObjectType::Interrupt
+            | ObjectType::IoPort
+            | ObjectType::SchedControl
+            | ObjectType::Notification
+            | ObjectType::EventQueue
+            | ObjectType::WaitSet
+            | ObjectType::SbiControl
+            | ObjectType::ArenaPage
+            | ObjectType::EntropyControl
+            | ObjectType::KernelLog
+            | ObjectType::PmuControl => None,
         }
-        // SAFETY: an AddressSpace header starts an `AddressSpaceObject`
-        // (caller contract); the field address is taken without a reference.
-        Some(unsafe {
-            core::ptr::addr_of_mut!((*obj.as_ptr().cast::<AddressSpaceObject>()).deferred_next)
-        })
     }
 
     /// The object below `obj` on this stack.
     ///
     /// # Safety
     /// `obj` is a header on this stack.
-    unsafe fn read_next(obj: NonNull<KernelObjectHeader>) -> Option<NonNull<KernelObjectHeader>>
+    pub(super) unsafe fn read_next(
+        obj: NonNull<KernelObjectHeader>,
+    ) -> Option<NonNull<KernelObjectHeader>>
     {
         // SAFETY: caller contract (a live, queued object).
         match unsafe { Self::outside_link(obj) }
@@ -3869,7 +3811,7 @@ impl CascadeStack
     ///
     /// # Safety
     /// As [`Self::write_link`]'s.
-    unsafe fn write_next(
+    pub(super) unsafe fn write_next(
         obj: NonNull<KernelObjectHeader>,
         next: Option<NonNull<KernelObjectHeader>>,
     )
@@ -3936,9 +3878,10 @@ impl CascadeStack
     /// its header is used after this call. The one exception to "no other
     /// owner" is a `CSpace` wrapper's arena pages' `owner` back-pointer, used
     /// only for the wrapper's `cs_pool.lock` and `arena_free`
-    /// (`free_arena_chunk`), never its header; and an `AddressSpace`'s bound
-    /// threads, whose pointer reaches only its count, through
-    /// [`KernelObjectHeader::inc_ref_if_live`], which the stack leaves at 0.
+    /// (`free_arena_chunk`), never its header; and the bound
+    /// threads of an `AddressSpace` or a `CSpace`, whose pointer reaches only
+    /// its count, through [`KernelObjectHeader::inc_ref_if_live`], which the
+    /// stack leaves at 0.
     unsafe fn push(&mut self, obj: NonNull<KernelObjectHeader>)
     {
         // SAFETY: caller contract (a live header).
@@ -3946,8 +3889,9 @@ impl CascadeStack
         debug_assert_eq!(refs, 0, "cascade: pushed object is still referenced");
         // SAFETY: caller contract: the link fields are ours alone; the other
         // references it allows, a `CSpace` wrapper's arena-page `owner`
-        // back-pointer and an `AddressSpace`'s bound threads, never write them,
-        // and an `AddressSpace`'s link is not in its count.
+        // back-pointer and the bound threads of an `AddressSpace` or a
+        // `CSpace`, never write them, and those two keep their link out of
+        // their count.
         unsafe { Self::write_next(obj, self.top) };
         self.top = Some(obj);
     }
@@ -4327,11 +4271,7 @@ unsafe fn lineage_copy<T>(
 /// - No capability slot may reference the object: its reference count is 0,
 ///   or it is a fresh body that was never published (a create whose insert
 ///   fails frees such a body at its initial count of 1).
-/// - The CPU index must be stable — syscall context with interrupts disabled,
-///   fault delivery with interrupts disabled before its park, the end of an
-///   interrupt taken from user mode with interrupts disabled, or the idle
-///   thread's deferred-reclaim drain — because the Mmio arm releases
-///   address-space references through [`release_ref`].
+/// - The caller is in one of the contexts [`release_ref`] lists.
 /// - The call may open an [`interrupt_window`]: between every two
 ///   teardowns of its cascade, and between the batches of the walks an arm
 ///   makes (a dying `CSpace`'s release pass and donation return, a
@@ -4824,8 +4764,8 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                 // before its root page table is freed, so no CPU can run in
                 // it afterwards. Objects of the stopped threads are freed
                 // when their own last caps go. If the running thread is
-                // itself stopped — bound here, or by a concurrent teardown
-                // — the free is deferred off-CPU (see push_deferred_reclaim).
+                // itself stopped, bound here or by a concurrent teardown, the
+                // reaper frees the space (see defer_self_teardown).
                 let bound_here = |tcb: *mut crate::sched::thread::ThreadControlBlock| {
                     // SAFETY: stop_threads_bound_to hands `bound` only valid TCB pointers, and
                     // this only reads `address_space` through it.
@@ -4842,8 +4782,8 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                 {
                     // SAFETY: refcount 0, no slot references the object; the
                     // running thread is `Exited`, which rules out the idle
-                    // drain (see defer_self_teardown), so this is the syscall
-                    // path with interrupts disabled.
+                    // thread and the reaper (see defer_self_teardown), so this
+                    // is the syscall path with interrupts disabled.
                     unsafe { defer_self_teardown(ptr, "AddressSpace") };
                     return;
                 }
@@ -4965,8 +4905,8 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                 // the dec_ref cascade below if those caps live here. If the
                 // running thread is itself stopped — it is destroying its
                 // own CSpace, or a concurrent teardown stopped it — nothing
-                // is freed now: the object is queued for off-CPU reclaim
-                // and the syscall epilogue schedules the thread away.
+                // is freed now: the object goes to the reaper and the syscall
+                // epilogue schedules the thread away.
                 let bound_here = |tcb: *mut crate::sched::thread::ThreadControlBlock| {
                     // SAFETY: stop_threads_bound_to hands `bound` only valid TCB pointers, and
                     // this only reads `cspace` through it.
@@ -4981,8 +4921,8 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                 {
                     // SAFETY: refcount 0, no slot references the object; the
                     // running thread is `Exited`, which rules out the idle
-                    // drain (see defer_self_teardown), so this is the syscall
-                    // path with interrupts disabled.
+                    // thread and the reaper (see defer_self_teardown), so this
+                    // is the syscall path with interrupts disabled.
                     unsafe { defer_self_teardown(ptr, "CSpace") };
                     return;
                 }
@@ -4996,6 +4936,52 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                 // SAFETY: cs_ptr non-null; allocated at creation.
                 let id = unsafe { (*cs_ptr).id() };
                 let dying_epoch = crate::cap::registry_epoch(id);
+
+                // ── Device capabilities first ──
+                // The mappings and bindings made through an Mmio, IoPort or
+                // Interrupt capability end before the capability leaves the
+                // reach of a revoke for good, as a delete ends them: each such
+                // slot is freed by itself, as a delete frees one, and its
+                // object torn down at once with preemption off, so the
+                // teardown is over within what a revoke beside a delete can
+                // see. Until its turn it stays in the forest, so a revoke of an
+                // ancestor reaches it however long this CSpace waited in the
+                // reaper's queue.
+                // The scan takes this CPU's pending interrupts, and lets a
+                // thread that outranks the reaper run, between batches of
+                // RELEASE_BATCH_LEAVES leaves and after each object.
+                // SAFETY: cs_ptr uniquely owned at refcount 0, its bound
+                // threads stopped above; no lock is held.
+                unsafe { crate::cap::drain::close_dying_cspace(cs_ptr) };
+                // SAFETY: cs_ptr non-null and live until its drop below.
+                let cs = unsafe { &*cs_ptr };
+                let mut windows = BatchWindows::new(RELEASE_BATCH_LEAVES);
+                let mut between_leaves = || {
+                    if windows.step()
+                    {
+                        interrupt_window();
+                    }
+                };
+                let mut cursor = 0;
+                while let Some(index) =
+                    crate::cap::drain::next_device_slot(cs, &mut cursor, &mut between_leaves)
+                {
+                    crate::percpu::preempt_disable();
+                    // SAFETY: closed above and still registered; `index` is the
+                    // scan's; no lock is held.
+                    let freed = unsafe {
+                        crate::cap::drain::free_device_slot(cs_ptr, id, dying_epoch, index)
+                    };
+                    if let Some(freed) = freed
+                    {
+                        // As a sent one's: what the object's own teardown
+                        // leaves unreferenced is not torn down in this stretch.
+                        // SAFETY: the freed slot's reference; no lock is held.
+                        unsafe { release_freed(freed.as_sent()) };
+                    }
+                    crate::percpu::preempt_enable();
+                    interrupt_window();
+                }
 
                 // ── Batched pre-unregister derivation drain ──
                 // DERIVATION_LOCK is held per batch (bounded by
@@ -5066,28 +5052,45 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                 // included, on the cascade stack: a chain of CSpaces each
                 // holding the last reference to the next is torn down
                 // iteratively, not one recursion per level.
-                let release = |tag, rights, obj_ptr: NonNull<KernelObjectHeader>| {
+                // One whose teardown its owner sized goes to the reaper instead
+                // when its capability had been sent to this CSpace.
+                let release = |word: HeaderWord, obj_ptr: NonNull<KernelObjectHeader>| {
                     // The slot stops naming its object here, as a freed
                     // slot does in `CSpace::free_slot`.
                     // SAFETY: for_each_object yields only live objects, each live until
                     // its reference is released below, with the tag and rights of the
                     // slot that names it; it is uncounted while live and once, as its
                     // fill counted it.
-                    let last_receiver = unsafe { note_slot_released(tag, rights, obj_ptr) };
+                    let last = unsafe { note_slot_released(word.tag(), word.rights(), obj_ptr) };
                     // An endpoint this slot's release leaves with no receiver
-                    // has its waiters released before the reference goes. No
-                    // other receive waits that came through this CSpace: its
-                    // bound threads are stopped.
-                    if last_receiver
+                    // has its waiters released, here or by the reaper, before
+                    // the reference goes. No other receive waits that came
+                    // through this CSpace: its bound threads are stopped.
+                    let receives = Receives { used: false, last };
+                    let freed = FreedRef::new(obj_ptr, receives, word.origin());
+                    // SAFETY: the slot's reference is still held;
+                    // DERIVATION_LOCK was released above, and no IPC,
+                    // scheduler, or sleep-list lock is held
+                    // (dealloc_object's preconditions).
+                    if last && unsafe { crate::ipc::endpoint::end_receives(freed) }
                     {
-                        // SAFETY: the slot's reference is still held;
-                        // DERIVATION_LOCK was released above, and no IPC,
-                        // scheduler, or sleep-list lock is held
-                        // (dealloc_object's preconditions).
-                        unsafe { crate::ipc::endpoint::release_if_unreceivable(obj_ptr) };
+                        // The reaper has the reference.
+                        return;
                     }
                     // SAFETY: the object is live until this reference is released.
-                    if unsafe { obj_ptr.as_ref() }.dec_ref() == 0
+                    let Some(orphan) = (unsafe { LastRef::release(obj_ptr) })
+                    else
+                    {
+                        return;
+                    };
+                    // SAFETY: the object's last reference is gone; no lock is
+                    // held.
+                    if word.origin() == Origin::Sent && unsafe { orphan.is_owner_sized() }
+                    {
+                        // SAFETY: as for the push below, which it replaces.
+                        unsafe { crate::cap::reaper::hand_over(obj_ptr) };
+                    }
+                    else
                     {
                         // SAFETY: the slot's reference is released once, and this one was
                         // its object's last, leaving the object referenced by no slot, pin,
@@ -5097,8 +5100,6 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                         unsafe { stack.push(obj_ptr) };
                     }
                 };
-                // SAFETY: cs_ptr non-null and live; for_each_object handles iteration.
-                let cs = unsafe { &*cs_ptr };
                 // The pass visits every slot below the grow cursor, as many as
                 // the owner paid for, so it takes this CPU's pending interrupts
                 // between batches of RELEASE_BATCH_LEAVES leaves. No lock is
@@ -5170,7 +5171,7 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                 // parked receive fails with NoReceiver (a queued fault
                 // delivery is unhandled), as when the last such slot went
                 // while the endpoint stayed referenced
-                // (`ipc::endpoint::release_if_unreceivable`). This also covers
+                // (`ipc::endpoint::end_receives`). This also covers
                 // the unbind that drops the last reference
                 // (fault-handling.md § Liveness rule 3).
                 // SAFETY: state validated non-null; EndpointState live, its last
@@ -5609,19 +5610,19 @@ unsafe fn dealloc_thread(
     let tcb = obj.tcb;
 
     // Self-teardown guard (#341): a dealloc of the running thread's own
-    // Thread object (a self-targeting SYS_CAP_REVOKE, a teardown cascade, or
-    // the deferred reclaim of an object a capability move dropped; SYS_CAP_DELETE
-    // refuses a direct self thread-cap delete) cannot pass the drain gate
+    // Thread object (a self-targeting SYS_CAP_REVOKE, or a teardown cascade;
+    // SYS_CAP_DELETE refuses a direct self thread-cap delete) cannot pass the
+    // drain gate
     // below; see core/kernel/docs/thread-lifecycle-and-sleep.md
     // § Self-teardown (the caller is the freed thread).
     // The drain gate below spins until `tcb` is no
     // longer `current` on any CPU — impossible for the running thread on
     // its own CPU (the spin runs with preemption disabled, so it never
     // reschedules), which wedges the CPU. Instead mark `Exited` + drain
-    // the run queues (no free), queue the object for off-CPU reclaim,
-    // and return: the syscall epilogue observes the `Exited` state and
-    // `schedule()`s away, and `drain_deferred_reclaim` re-enters this arm
-    // with the thread off-CPU, where the gate passes immediately.
+    // the run queues (no free), give the object to the reaper, and return:
+    // the syscall epilogue observes the `Exited` state and `schedule()`s
+    // away, and the reaper re-enters this arm, where the gate passes once
+    // the thread is off its CPU.
     if !tcb.is_null()
     {
         // SAFETY: reading our own CPU's `current` needs no lock — only this
@@ -5630,18 +5631,11 @@ unsafe fn dealloc_thread(
         let is_self = core::ptr::eq(tcb, unsafe { crate::percpu::current_thread() });
         if is_self
         {
-            log_self_teardown(tcb, "Thread");
-            // Self net. For SYS_CAP_DELETE this is unreachable —
+            // Self net. For SYS_CAP_DELETE this is unreachable:
             // sys_cap_delete refuses a self thread-cap delete before the
-            // dec-ref. It guards every OTHER dealloc of the running
-            // thread: a self-targeting cap_revoke, and the deferred
-            // reclaim of a Thread object whose last reference a pin or
-            // a capability move dropped (`release_ref`) when the
-            // draining thread is that thread. Mark Exited + unlink from its
-            // run queue (no free), queue the object for off-CPU reclaim,
-            // and return. The syscall epilogue observes Exited and
-            // schedule()s away; drain_deferred_reclaim completes the
-            // free off-CPU, where the existing gate passes immediately.
+            // dec-ref. It guards every OTHER dealloc of the running thread, a
+            // self-targeting cap_revoke first: mark Exited + unlink from its
+            // run queue (no free), and leave the free to the reaper.
             // SAFETY: tcb valid; marks Exited + removes its run-queue link
             // under its sched_lock and its resident CPU's lock.
             unsafe {
@@ -5649,9 +5643,9 @@ unsafe fn dealloc_thread(
                 // already did.
                 let _ = crate::sched::commit_exited(tcb);
             }
-            // SAFETY: object exclusively owned (refcount 0), now Exited
-            // and drained; queue it for off-CPU reclaim on this CPU.
-            unsafe { push_deferred_reclaim(ptr) };
+            // SAFETY: refcount 0, no slot references the object, and the
+            // running thread is Exited (above), in syscall context.
+            unsafe { defer_self_teardown(ptr, "Thread") };
             return;
         }
     }
@@ -6278,7 +6272,7 @@ unsafe fn dealloc_thread(
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests
+pub(super) mod tests
 {
     // A dying CSpace frees its threads' port-binding tables by a walk of every
     // live thread, and makes that walk only while it counts a table out of its
@@ -6720,12 +6714,36 @@ mod tests
         }
     }
 
-    /// A model kernel object for the cascade tests: a real header followed by
-    /// the model's index for the object.
+    /// The bytes a model object needs from its start for the link of any type:
+    /// the types that keep it outside their header keep it at its wrapper's
+    /// offset (`CascadeStack::outside_link`).
+    const MODEL_LINK_END: usize = {
+        let offsets = [
+            core::mem::offset_of!(AddressSpaceObject, deferred_next),
+            core::mem::offset_of!(CSpaceKernelObject, deferred_next),
+            core::mem::offset_of!(ThreadObject, deferred_next),
+            core::mem::offset_of!(EndpointObject, deferred_next),
+        ];
+        let mut end = 0;
+        let mut i = 0;
+        while i < offsets.len()
+        {
+            if offsets[i] + 8 > end
+            {
+                end = offsets[i] + 8;
+            }
+            i += 1;
+        }
+        end
+    };
+
+    /// A model kernel object for the cascade and queue tests: a real header,
+    /// room for a wrapper's link, and the model's index for the object.
     #[repr(C)]
-    struct ModelObject
+    pub(crate) struct ModelObject
     {
         header: KernelObjectHeader,
+        links: [u64; (MODEL_LINK_END - core::mem::size_of::<KernelObjectHeader>()) / 8],
         index: usize,
     }
 
@@ -6740,7 +6758,7 @@ mod tests
     /// as raw pointers: the cascade writes their headers, so every pointer it
     /// is handed must come from a raw (not a shared-reference) source, as the
     /// kernel's do. [`free_models`] reclaims them.
-    fn alloc_models(types: &[ObjectType], refs: &[u32]) -> Vec<*mut ModelObject>
+    pub(crate) fn alloc_models(types: &[ObjectType], refs: &[u32]) -> Vec<*mut ModelObject>
     {
         types
             .iter()
@@ -6751,13 +6769,18 @@ mod tests
                 header
                     .ancestor
                     .store(model_ancestor(index), Ordering::Relaxed);
-                Box::into_raw(Box::new(ModelObject { header, index }))
+                let links = [0; _];
+                Box::into_raw(Box::new(ModelObject {
+                    header,
+                    links,
+                    index,
+                }))
             })
             .collect()
     }
 
     /// The header of model object `raw`, as the cascade's pointer to it.
-    fn model_header(raw: *mut ModelObject) -> NonNull<KernelObjectHeader>
+    pub(crate) fn model_header(raw: *mut ModelObject) -> NonNull<KernelObjectHeader>
     {
         // SAFETY: `raw` is a live `alloc_models` object; the header is
         // addressed without creating a reference.
@@ -6767,7 +6790,7 @@ mod tests
     }
 
     /// Reclaim the objects [`alloc_models`] returned.
-    fn free_models(objects: Vec<*mut ModelObject>)
+    pub(crate) fn free_models(objects: Vec<*mut ModelObject>)
     {
         for raw in objects
         {
@@ -7020,12 +7043,24 @@ mod tests
     }
 
     // Defect guarded: a link encoding that loses address bits (a header that
-    // pops back as another), or a pop that leaves link bits in the reference
-    // count or the type and ancestor fields disturbed.
+    // pops back as another), a link written outside its type's word, or a pop
+    // that leaves link bits in the reference count or the type and ancestor
+    // fields disturbed.
     #[test]
     fn a_cascade_stack_pops_lifo_and_restores_each_header()
     {
-        let types = [ObjectType::Endpoint; 100];
+        let types: [ObjectType; 100] = core::array::from_fn(|i| {
+            [
+                ObjectType::Notification,
+                ObjectType::Endpoint,
+                ObjectType::EventQueue,
+                ObjectType::Thread,
+                ObjectType::WaitSet,
+                ObjectType::CSpaceObj,
+                ObjectType::Memory,
+                ObjectType::AddressSpace,
+            ][i % 8]
+        });
         let objects = alloc_models(&types, &[0; 100]);
         let mut stack = CascadeStack::new();
         for &raw in &objects
@@ -7041,7 +7076,8 @@ mod tests
             let o = unsafe { &*raw };
             assert_eq!(o.header.ref_count.load(Ordering::Relaxed), 0);
             assert_eq!(o.header.cascade_link_hi, [0; 3]);
-            assert_eq!(o.header.obj_type, ObjectType::Endpoint);
+            assert_eq!(o.header.obj_type, types[o.index]);
+            assert_eq!(o.links, [0; _]);
             assert_eq!(
                 o.header.ancestor.load(Ordering::Relaxed),
                 model_ancestor(o.index)
@@ -7071,58 +7107,36 @@ mod tests
         assert_eq!(CascadeStack::decode(0), None);
     }
 
-    // Defect guarded: a queued address space whose count word holds its
-    // cascade link, so a bound thread's `SYS_THREAD_READ_MEM` pin
-    // (`sched::pin_thread_aspace`) reads the link as a live count, takes a
-    // reference on a space whose teardown is under way, and corrupts the link.
+    // Defect guarded: a queued address space or CSpace whose count word holds
+    // its cascade link, so a pin that reaches it through a pointer that holds no
+    // reference (a bound thread's space, `sched::pin_thread_aspace`; a message's
+    // receiver, `syscall::ipc::ReceiverPin`) reads the link as a live count,
+    // takes a reference on an object whose teardown is under way, and corrupts
+    // the link.
     #[test]
-    fn a_queued_address_space_refuses_a_live_pin()
+    fn a_queued_address_space_and_cspace_refuse_a_live_pin()
     {
-        let below = alloc_models(&[ObjectType::Endpoint, ObjectType::Endpoint], &[0, 0]);
-        let mut space: core::mem::MaybeUninit<AddressSpaceObject> =
-            core::mem::MaybeUninit::uninit();
-        let aso = space.as_mut_ptr();
-        // SAFETY: `aso` points to storage of an `AddressSpaceObject` live for
-        // this function; the field addresses are taken without a reference,
-        // and only the header and `deferred_next` are ever touched.
-        // SAFETY: `aso` points to storage of an `AddressSpaceObject` live for
-        // this function; the field address is taken without a reference, and
-        // only the header and `deferred_next` are ever touched.
-        let header = unsafe { core::ptr::addr_of_mut!((*aso).header) };
-        // SAFETY: as above.
-        let next = unsafe { core::ptr::addr_of_mut!((*aso).deferred_next) };
-        // SAFETY: `header` is valid and aligned for the write, and nothing else
-        // accesses it.
-        unsafe { header.write(KernelObjectHeader::new(ObjectType::AddressSpace)) };
-        // SAFETY: `next` is valid and aligned for the write, and nothing else
-        // accesses it.
-        unsafe { next.write(core::ptr::null_mut()) };
-        // SAFETY: the header was initialised above.
-        let fresh = unsafe { &*header };
-        fresh.ref_count.store(0, Ordering::Relaxed);
-        // SAFETY: `header` is the address of a field of live storage.
-        let space_header = unsafe { NonNull::new_unchecked(header) };
-        let mut stack = CascadeStack::new();
-        // SAFETY: each object is live, unreferenced, on no stack, and ours.
-        unsafe { stack.push(model_header(below[0])) };
-        // SAFETY: as above.
-        unsafe { stack.push(space_header) };
-        // SAFETY: as above.
-        unsafe { stack.push(model_header(below[1])) };
-        // SAFETY: the header is live; the stack writes only `deferred_next`.
-        let queued = unsafe { &*header };
-        assert_eq!(queued.ref_count.load(Ordering::Relaxed), 0);
-        assert_eq!(queued.cascade_link_hi, [0; 3]);
-        assert!(!queued.inc_ref_if_live(), "a pin revived a queued space");
-        // SAFETY: as above.
-        assert_eq!(unsafe { next.read() }, model_header(below[0]).as_ptr());
-        assert_eq!(stack.pop(), Some(model_header(below[1])));
-        assert_eq!(stack.pop(), Some(space_header));
-        // SAFETY: popped, so the stack no longer writes it.
-        assert!(unsafe { next.read() }.is_null());
-        assert_eq!(queued.ref_count.load(Ordering::Relaxed), 0);
-        assert_eq!(stack.pop(), Some(model_header(below[0])));
-        assert_eq!(stack.pop(), None);
-        free_models(below);
+        for ty in [ObjectType::AddressSpace, ObjectType::CSpaceObj]
+        {
+            let objects = alloc_models(&[ObjectType::WaitSet, ty, ObjectType::WaitSet], &[0; 3]);
+            let mut stack = CascadeStack::new();
+            for &raw in &objects
+            {
+                // SAFETY: an unreferenced model header with a raw source, queued
+                // once.
+                unsafe { stack.push(model_header(raw)) };
+            }
+            // SAFETY: live; the stack writes only the link outside the header.
+            let queued = unsafe { model_header(objects[1]).as_ref() };
+            assert_eq!(queued.ref_count.load(Ordering::Relaxed), 0);
+            assert_eq!(queued.cascade_link_hi, [0; 3]);
+            assert!(!queued.inc_ref_if_live(), "a pin revived a queued {ty:?}");
+            for &raw in objects.iter().rev()
+            {
+                assert_eq!(stack.pop(), Some(model_header(raw)));
+            }
+            assert_eq!(stack.pop(), None);
+            free_models(objects);
+        }
     }
 }

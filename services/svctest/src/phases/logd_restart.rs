@@ -105,8 +105,7 @@
 //! The phase checks that order inside the window: as soon as procmgr lists the
 //! next instance ([`created_within`]), the instance of the fixture that filled
 //! memory must still answer that it holds its pages (`super::oom::Hog::holds`).
-//! svcmgr stops the fixture by procmgr's destroy of it, which ends it and frees
-//! the memory, so an answer after the create shows the restart made before the
+//! svcmgr stops the fixture by procmgr's destroy of it, which ends it, so an answer after the create shows the restart made before the
 //! destroy, whoever asks for the stop. No line of svcmgr's shows it: its log
 //! sender keeps a line it logged while no logd received and sends it to the new
 //! instance (`services/svcmgr/README.md` § Log sender), and a queued line's
@@ -187,8 +186,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const SVCMGR_LINES: [&[u8]; 2] = [b"service died: logd", b"service restarted: logd"];
 
 /// svcmgr's line for its stop of the `memhog` fixture, which it writes once
-/// procmgr has destroyed the fixture's process, and with it freed the memory
-/// the fixture held (`services/svcmgr/src/stop.rs` `handle_stop_candidate`).
+/// procmgr has stopped the fixture's process (`services/svcmgr/src/stop.rs` `handle_stop_candidate`).
 const MEMHOG_STOP_LINE: &[u8] = b"stop memhog: stopped for a stop-authority holder";
 
 /// The timed retries of the log sink's memory wait
@@ -364,6 +362,7 @@ fn reject_waited_restart(query: u64, killed_us: u64, phase: &str)
         {
             CreateFailure::OutOfMemory => "procmgr refused it for want of memory",
             CreateFailure::NotRead => "logd's binary was not read",
+            CreateFailure::NotReleased => "the last logd was not torn down",
             CreateFailure::Other => "it failed other than for want of memory",
         };
         panic!(

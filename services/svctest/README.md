@@ -113,6 +113,9 @@ services/svctest/
         ├── process_tree.rs    # procmgr's process tree: subtree destroy, re-parenting,
         │                      #   destroy after an end, containment, child list and
         │                      #   destroy, end post, end queue
+        ├── destroy_share.rs   # Three children that hold many capabilities destroyed at once: no
+        │                      #   destroy's reply and no stop of another tree's job waits for a
+        │                      #   teardown
         ├── crash.rs           # procmgr's crash endpoint: registration, handover, take-back
         ├── crashd.rs          # crashd over `crashme`: fault deaths with a fault-class exit, the
         │                      #   core each leaves, a live core and its refusal
@@ -882,7 +885,7 @@ and oomd passes over stopsrc and stops memhog itself, once svcmgr, the restart m
 A wait that ends without the instance serving ends the window too, and the phase fails once the
 level has fallen. The phase checks the order inside the window: as soon as `LIST_PROCESSES` names
 the next instance, the memhog instance that filled the pool must still answer `PROBE` that it holds
-pages. svcmgr stops memhog by procmgr's destroy of it, which frees the memory, so the answer shows
+pages. svcmgr stops memhog by procmgr's destroy of it, which ends it, so the answer shows
 that the restart came before the destroy, whoever asked for the stop. It then requires, through
 `caps[6]`, svcmgr's `stop memhog` line in the new instance's history stamped after the kill, and
 memhog's next instance to answer `PROBE` with a new nonce and no pages. The line shows no order:
@@ -1345,6 +1348,7 @@ unmatched token falls through to the normal run.
 | `logd-reclaim-child`        | `procmgr`      | `logd_death_forward` (named logd slot)      |
 | `end-queue-child`           | `process_tree` | `process_tree_end_queue` (end queue)       |
 | `exit-fault-child`          | `process_tree` | `process_tree_end_posted_once` (one post)  |
+| `cap-hoard`                 | `destroy_share` | `procmgr_destroy_share` (long teardown)    |
 | `logd-name-probe-child`     | `logd_restart` | `logd_restart` (named-sender refusals)      |
 | `session-files-child`       | `fs_std`       | `std_files_in_one_session` (fake fs)        |
 | `silent-close-child`        | `fs_std`       | `std_exit_past_silent_driver` (fake fs)     |
@@ -1702,23 +1706,28 @@ has exited, that `STOP_CANDIDATE` ends a job, its observer posted the job's end,
 bound without `OBSERVE_TRANSITIONS` on a queue of one entry posted that end alone past the verbs
 before it, and answers the ended job's key and a key of an earlier listing `NO_CANDIDATE`, that
 `DESTROY_PROCESS` on a handle naming the other job ends it, and that the request gate refuses
-`LIST_JOBS` on the launcher of each job's first process. `procmgr_trust` (`OPEN_INDEX`,
-`READ_MEMBER` and `CLOSE_INDEX`; § Label 54 to § Label 56 of procmgr's IPC interface) opens the test
-statement under `/data/machine/config/` (`svctest_fixtures::statements`;
-[xtask/README.md](../../xtask/README.md) § Apps and sets) under the build root's pin among another,
-checks the `sequence` and the pin the reply carries, reads the machine set back through the handle,
-and checks the refusals of a name the index does not hold (`NOT_IN_INDEX`), of a name that is not a
-relative path (`INVALID_ARGUMENT`), of the statement under another pin alone (`NOT_ADMITTED`), of
-the unsigned statement under `/system/tests/statements/` (`SIGNATURE_REFUSED`), and of a third
-handle (`LIMIT`). Under `local` (`INDEX_ADMIT_LOCAL`) with no pin it opens the statement the machine
-local test root signs, which the image's trust request enrols marked `MACHINE_LOCAL`, and checks
-that the verifier procmgr names is the pin its one file states, not the build root's, and that the
-file reads back under it; the same statement signed by the build's key is refused under `local`
-alone (`NOT_ADMITTED`) and opens under `local` and the build root's pin. The statement's machine
-app, sealed by the machine root alone, is refused `SIGNATURE_REFUSED` on svctest's own procmgr cap.
-A closed handle is refused `INVALID_BADGE`. An image without the test statement, whose identity
-holds no machine test root, skips the phase. The sysroot placement of all of these is listed in
-[docs/testing.md § Sysroot layout](../../docs/testing.md#sysroot-layout).
+`LIST_JOBS` on the launcher of each job's first process. `procmgr_destroy_share` starts three
+children of svctest that each hold 800,000 capabilities and, in a job of a `job-leader` session, 16
+processes that compute without a syscall, destroys the children one after another and then the job,
+and checks that every destroy was answered before the first child's end was posted, and that every
+process of the job was stopped before the last child's end was; it logs when each came.
+`procmgr_trust` (`OPEN_INDEX`, `READ_MEMBER` and `CLOSE_INDEX`; § Label 54 to § Label 56 of
+procmgr's IPC interface) opens the test statement under `/data/machine/config/`
+(`svctest_fixtures::statements`; [xtask/README.md](../../xtask/README.md) § Apps and sets) under the
+build root's pin among another, checks the `sequence` and the pin the reply carries, reads the
+machine set back through the handle, and checks the refusals of a name the index does not hold
+(`NOT_IN_INDEX`), of a name that is not a relative path (`INVALID_ARGUMENT`), of the statement under
+another pin alone (`NOT_ADMITTED`), of the unsigned statement under `/system/tests/statements/`
+(`SIGNATURE_REFUSED`), and of a third handle (`LIMIT`). Under `local` (`INDEX_ADMIT_LOCAL`) with no
+pin it opens the statement the machine local test root signs, which the image's trust request enrols
+marked `MACHINE_LOCAL`, and checks that the verifier procmgr names is the pin its one file states,
+not the build root's, and that the file reads back under it; the same statement signed by the
+build's key is refused under `local` alone (`NOT_ADMITTED`) and opens under `local` and the build
+root's pin. The statement's machine app, sealed by the machine root alone, is refused
+`SIGNATURE_REFUSED` on svctest's own procmgr cap. A closed handle is refused `INVALID_BADGE`. An
+image without the test statement, whose identity holds no machine test root, skips the phase. The
+sysroot placement of all of these is listed in [docs/testing.md § Sysroot
+layout](../../docs/testing.md#sysroot-layout).
 
 ---
 

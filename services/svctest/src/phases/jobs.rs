@@ -167,6 +167,26 @@ fn procmgr_jobs_phase(caps: &Caps)
     leader.close(PHASE);
 }
 
+/// Which of the jobs `a` and `b` procmgr posts the end of, then the other:
+/// the post follows the teardown of the job's members, which goes on after
+/// the stop's reply.
+fn first_ended<'a>(a: &'a Job, b: &'a Job) -> (&'a Job, &'a Job)
+{
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(WAIT_MS)
+    {
+        for (ended, live) in [(a, b), (b, a)]
+        {
+            if ended.observer.next() == Some(job_end())
+            {
+                return (ended, live);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("{PHASE}: STOP_CANDIDATE of a job: no job's end posted in {WAIT_MS} ms")
+}
+
 /// Step 2: sessiond's `STOP_CANDIDATE` of a job's key in a second listing
 /// through its stop SEND `stop` ends the job it names, `a` or `b`, and
 /// nothing of the other, which is returned; the key, and a key of the first
@@ -181,16 +201,7 @@ fn stop_one<'a>(stop: u64, leader: &JobLeader, a: &'a Job, b: &'a Job, first: [u
         panic!("{PHASE}: the second listing holds {second_listing:?}, not two jobs");
     };
     expect_stop(stop, key, stop_labels::SUCCESS, "STOP_CANDIDATE of a job");
-    let (ended, live) = if a.observer.next() == Some(job_end())
-    {
-        (a, b)
-    }
-    else
-    {
-        b.observer
-            .expect_event(job_end(), "the end of the job STOP_CANDIDATE named");
-        (b, a)
-    };
+    let (ended, live) = first_ended(a, b);
     expect_job_end_alone(ended, "the end of the job STOP_CANDIDATE named");
     for member in &ended.members
     {

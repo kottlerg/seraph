@@ -25,12 +25,12 @@
 use std::os::seraph::{register_demand_paged, startup_info};
 use std::time::{Duration, Instant};
 
-use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
+use ipc::{memmgr_errors, memmgr_labels};
 use syscall_abi::PAGE_SIZE;
 
 use crate::bootstrap::Caps;
 use crate::phases::budget;
-use crate::phases::node_handle::{call, expect, handle_copy, handle_of, release_refused};
+use crate::phases::node_handle::{expect, handle_copy, handle_of, release_refused};
 use crate::phases::session_servers::ServersUp;
 use crate::phases::swap::{CHUNK_PAGES, HOG_TICK, Hog, phase_baseline, settle_resident};
 use crate::runner::Phase;
@@ -302,21 +302,11 @@ fn reclaimed(hog: &mut Hog, light: u64, heavy: u64, light_start: u64) -> (u64, u
     }
 }
 
-/// Destroy the parked child `(process, thread)` (`what`, for the messages)
-/// and delete its caps.
+/// Destroy the parked child `(process, thread)` (`what`, for the messages),
+/// wait for its end, and delete its caps.
 fn destroy((process, thread): (u64, u64), what: &str)
 {
-    let reply = call(
-        process,
-        &IpcMessage::new(procmgr_labels::DESTROY_PROCESS),
-        &format!("DESTROY_PROCESS of {what}"),
-    );
-    assert_eq!(
-        reply.label,
-        procmgr_errors::SUCCESS,
-        "{PHASE}: DESTROY_PROCESS of {what} replied {:#x}",
-        reply.label
-    );
+    budget::destroy_reclaimed(process, what);
     let _ = syscall::cap_delete(thread);
     let _ = syscall::cap_delete(process);
 }

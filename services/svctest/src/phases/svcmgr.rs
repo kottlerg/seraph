@@ -82,7 +82,7 @@ const FIXTURE_PUBLISH_WAIT_MS: u64 = 10_000;
 /// role (`rootfs/system/config/svcmgr/tests/crasher-worker.svc`) serves
 /// `ipc::restart_probe_labels` on the name it provides: the phase reads the
 /// instance's nonce, has a worker thread fault, and reads the nonce again
-/// through the same SEND. procmgr's teardown stops the old instance's main
+/// through the same SEND. procmgr's stop of the old instance ends its main
 /// thread with no death post, so only svcmgr's address-space observer sees the
 /// death; the second read is queued on the provided endpoint until the
 /// restarted instance answers it with a new nonce, within

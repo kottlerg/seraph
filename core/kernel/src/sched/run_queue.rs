@@ -2715,6 +2715,17 @@ impl PerCpuScheduler
             .store(core::ptr::null_mut(), Ordering::Relaxed);
     }
 
+    /// Post `percpu::return_work::PREEMPT` again when a displacement request or
+    /// an owed slice stands, for a selection that leaves the thread it names
+    /// running (`fair::settle_reselected`). Called by this CPU under `lock`.
+    pub fn repost_debts(&self)
+    {
+        if self.displacement_requested() || self.slice_owed()
+        {
+            self.post_preempt();
+        }
+    }
+
     /// Whether the recorded level of the thread this CPU runs is fair. Exact on
     /// this CPU, the only writer of the level, with interrupts masked.
     fn runs_fair(&self) -> bool

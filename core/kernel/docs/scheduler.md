@@ -1803,8 +1803,9 @@ so a request names the running thread or none. A selection of the same thread
 the threads it owed the CPU to (a requeue at the tail or a displacement, or the tail link of a wake
 inside its block window), which pays the request, and keeps it for the next return to user mode when
 the thread was linked at the head (a preemption's requeue, or a home pass inside the block window),
-which pays nothing. The debt of an expired slice is cleared or kept with it. A thread that
-`schedule()` made current and hands back before it runs (a deferred dispatch, whose registers
+which pays nothing. The debt of an expired slice is cleared or kept with it, and what is kept posts
+`PREEMPT` again, since the return whose work made the selection may have taken the bit. A thread
+that `schedule()` made current and hands back before it runs (a deferred dispatch, whose registers
 another CPU has not yet saved) returns to where it stood, keeping its turn: to the head, or, taken
 from the tail of the fair queue, to the first place there with its due point, unless its level
 changed since the claim (§ Run Queue Structure). The claim is undone, and a request made since that

@@ -950,18 +950,18 @@ switch they cause, can differ from run to run. A thread an earlier step woke tha
 CPU's run queue as a window opens is one such switch: until a tick lets it run, each direct switch
 of an IPC call or reply tests the queue at a cost of its own, so ubench and fsbench open each
 measured loop on a settled CPU. The settle does not see a thread woken by the tick that ends its own
-sleep, nor one a device wakes later, so a row is stable only when no periodic sleeper and no start-up
-work of the boot runs beside it, and ubench waits before its first for the end of the start-up work
-that goes on after it starts, init's reap and sessiond's start ([services/ubench/README.md § Settled
-CPU](../services/ubench/README.md#settled-cpu)). At more than one CPU the vCPUs share the clock, so
-a window also counts the other vCPUs' instructions. While every vCPU idles, the guest's clock
-follows the host's time up to its next timer deadline (QEMU's `sleep=on`), so a device completion
-ends the idle as it would on hardware, and a window that idles counts host time. It boots each three
-times at one CPU and once at four, the ubench boots with a framebuffer (`--display framebuffer`) and
-their logs saved in `ubench/` beside the ktest boots', and one `cargo xtask bench-check --mode
-icount` over both sets compares each measurement's lowest value over the runs that reported its
-suite, its p50 or an amortized row's mean (below), with its baseline under
-`xtask/baselines/bench/icount/` ([xtask/README.md § `cargo xtask
+sleep, nor one a device wakes later, so a row is stable only when no periodic sleeper and no
+start-up work of the boot runs beside it, and ubench waits before its first for the end of the
+start-up work that goes on after it starts, init's reap and sessiond's start
+([services/ubench/README.md § Settled CPU](../services/ubench/README.md#settled-cpu)). At more than
+one CPU the vCPUs share the clock, so a window also counts the other vCPUs' instructions. While
+every vCPU idles, the guest's clock follows the host's time up to its next timer deadline (QEMU's
+`sleep=on`), so a device completion ends the idle as it would on hardware, and a window that idles
+counts host time. It boots each three times at one CPU and once at four, the ubench boots with a
+framebuffer (`--display framebuffer`) and their logs saved in `ubench/` beside the ktest boots', and
+one `cargo xtask bench-check --mode icount` over both sets compares each measurement's lowest value
+over the runs that reported its suite, its p50 or an amortized row's mean (below), with its baseline
+under `xtask/baselines/bench/icount/` ([xtask/README.md § `cargo xtask
 bench-check`](../xtask/README.md#cargo-xtask-bench-check)).
 
 The one-CPU counts gate: a count further from its baseline than the larger of 1% of it and 8

@@ -1327,6 +1327,7 @@ production value is raised.
 | `JOB_READY_MS`, `JOB_POLL_MS`, `STACK_TOUCH_BYTES` | `services/fixtures/service-modes/src/stopsrc.rs` | 10 s for a job to hold its pages, read every 20 ms; 16 KiB of stack touched at start (`touch_stack`) | test fixture | 16 KiB of stack | correct as is | None |
 | svctest poll counts | `services/svctest/src/phases/*.rs` | 256 to 5000 | test fixture | none | correct as is | None |
 | debug-echo `RX_WAIT_MS` | `services/fixtures/debug-echo/src/main.rs` | 20 ms | test fixture | none | correct as is | None |
+| leader `KEPT_MAX`, `LEAK_ROUNDS`, `WEDGE_WAIT` | `services/fixtures/leader/src/endpoint.rs` | 16 capabilities the fixture's endpoint keeps for its clients, one more refused; 4 of each call whose slots `leaks` counts; 15 s for a wedged receive to end the process | test fixture (what one client gives a server cannot fill its `CSpace`) | none | correct as is | None |
 | ramdisk `MAX_SECTORS_PER_REQUEST`, `CLUSTERS` | `services/svctest/src/phases/fs_faults/ramdisk.rs` | 128 (`fat_parse::RUN_PAGES` pages of 512-byte sectors, a run fill) / 4096 | test fixture | none | correct as is | None |
 
 ---

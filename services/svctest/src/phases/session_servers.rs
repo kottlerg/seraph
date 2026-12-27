@@ -11,7 +11,9 @@
 //! (`test.seraph.server`) and which admits `keep-client` to its endpoint
 //! `echo` by its own `clients`; `keep-client` uses it with right 0
 //! (`rootfs/system/config/sessiond/tests/`). Its endpoint originals are kept
-//! over a restart, so a client's SEND reaches the next session.
+//! over a restart, so a client's SEND reaches the next session. What one
+//! client asks of the leader takes neither its job places nor its `CSpace`,
+//! and a leader whose receive keeps failing ends.
 //!
 //! The `revoke-server` profile renews its endpoint originals at each restart
 //! (`endpoint_restart = revoke`), so `revoke-client`'s leader holds a
@@ -72,6 +74,23 @@ const SERVER_VIEW: &str = "view listed=0 files=not-found temp=found";
 /// (services/fixtures/leader/README.md § Behaviour).
 const SERVER_REFUSALS: &str = "refused unserved=UnknownLabel no-word=WordCount \
                                extra-word=WordCount no-cap=CapCount extra-cap=CapCount deleted=1";
+
+/// The `job` commands one client makes: one over the jobs a view service holds
+/// at once (`JOBS_MAX` of `services/viewd/compose/src/jobs/mod.rs`, 16), so a
+/// leader that took a job place for each would refuse the last.
+const JOB_CALLS: u32 = 17;
+
+/// What `app-server`'s leader answers each of [`JOB_CALLS`].
+const JOB_RESOLVED: &str = "job resolve=0x0";
+
+/// The capabilities the server fixture keeps for its clients
+/// (services/fixtures/leader/README.md § Behaviour); one more is refused.
+const KEPT_MAX: u32 = 16;
+
+/// The slots `keep-client`'s leader is left with by calls whose replies carry
+/// a capability it did not ask for, and by calls that fail with one of its own
+/// in the message: none.
+const NO_LEAKS: &str = "leaks gift=0 give=0 extra-cap=0";
 
 /// The identity `keep-client`'s call of `app-server:echo` was answered with,
 /// which the `sessiond_restart` phase compares a later instance's with.
@@ -136,9 +155,11 @@ pub(super) fn keep_across_restart(operator: u64, send: u64, phase: &str)
 /// A client of `app-server` asks the server's leader what its view holds:
 /// only what the profile's asks and the image grants allow
 /// ([`SERVER_VIEW`]); and to resolve its own app on a job badge it mints,
-/// which its view service answers from the server session's view. It then
-/// sends the leader each request its gate refuses on a client's badge
-/// ([`SERVER_REFUSALS`]).
+/// which its view service answers from the server session's view, as often as
+/// the client asks ([`JOB_CALLS`]). It then sends the leader each request its
+/// gate refuses on a client's badge ([`SERVER_REFUSALS`]), gives it more
+/// capabilities than it keeps ([`KEPT_MAX`]), and is left with no capability
+/// by a reply that carries one or by a call that fails ([`NO_LEAKS`]).
 pub(super) fn server_view(operator: u64, phase: &str)
 {
     let mut client = Session::open_profile(operator, CLIENT_PROFILE, phase);
@@ -146,19 +167,59 @@ pub(super) fn server_view(operator: u64, phase: &str)
     client.expect(&format!("{USED} {SERVER_VIEW}"), phase);
     // Defect caught: a view service that takes its launches' state again to
     // read a server session's holdings, and so never answers.
-    client.send(&format!("job {USED}"), phase);
-    let resolved = client.line_after(&format!("{USED} "), phase);
-    assert_eq!(
-        resolved, "job resolve=0x0",
-        "{phase}: app-server's leader resolved its own app on a job badge otherwise"
-    );
+    // And a leader that takes a job place for each request.
+    for call in 1..=JOB_CALLS
+    {
+        client.send(&format!("job {USED}"), phase);
+        let resolved = client.line_after(&format!("{USED} "), phase);
+        assert_eq!(
+            resolved, JOB_RESOLVED,
+            "{phase}: app-server's leader resolved its own app on a job badge otherwise at \
+             request {call}"
+        );
+    }
     client.send(&format!("refused {USED}"), phase);
     let refused = client.line_after(&format!("{USED} "), phase);
     assert_eq!(
         refused, SERVER_REFUSALS,
         "{phase}: app-server's gate answered a request it refuses otherwise"
     );
+    for index in 0..KEPT_MAX
+    {
+        client.send(&format!("give {USED}"), phase);
+        client.expect(&format!("{USED} kept={index}\n"), phase);
+    }
+    // Defect caught: a server whose CSpace a client fills.
+    client.send(&format!("give {USED}"), phase);
+    let past = client.line_after(&format!("{USED} "), phase);
+    assert_eq!(
+        past, "refused 0x1",
+        "{phase}: app-server's leader answered a capability past the {KEPT_MAX} it keeps otherwise"
+    );
+    client.send(&format!("leaks {USED}"), phase);
+    let left = client.line_after(&format!("{USED} "), phase);
+    assert_eq!(
+        left, NO_LEAKS,
+        "{phase}: calls of keep-client's leader left it capabilities"
+    );
     client.close(phase);
+}
+
+/// A leader whose endpoint loop cannot receive (its `wedge` command, which
+/// runs the loop the servers run) ends with `EXIT_RECV_WEDGE`, and its session
+/// with it, so a server's restart follows and its callers get `NoReceiver`.
+pub(super) fn wedged_server_ends(operator: u64, phase: &str)
+{
+    let mut session = Session::open(operator, phase);
+    session.send("wedge", phase);
+    // Defect caught: a loop that parks its thread on a failed receive, which
+    // leaves the process alive and holding the endpoint.
+    let status = session.wait(phase);
+    assert_eq!(
+        status.code(),
+        Some(ipc::recv_guard::EXIT_RECV_WEDGE.cast_signed()),
+        "{phase}: a leader that cannot receive ended with {status}"
+    );
 }
 
 /// A client of `revoke-server` resolves a SEND on `echo` and calls it; a

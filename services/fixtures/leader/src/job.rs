@@ -52,11 +52,12 @@ impl Jobs
             .ok_or_else(|| io::Error::other("no viewd.resolver"))?;
         let paths = Paths::new(&[ceiling]).ok_or_else(|| io::Error::other("the job's ceiling"))?;
         let charge = self.charge()?;
-        let reply = call(
+        let reply = call_giving(
             resolver,
             &viewd_labels::job_badge_message(&paths, charge),
-            "JOB_BADGE",
-        )?;
+            charge,
+        )
+        .map_err(|e| io::Error::other(format!("JOB_BADGE failed ({e})")))?;
         match (reply.label, reply.caps())
         {
             (viewd_errors::SUCCESS, &[badge]) => Ok(badge),
@@ -119,6 +120,23 @@ fn call(cap: u64, msg: &IpcMessage, what: &str) -> io::Result<IpcMessage>
     // nothing else on the thread uses during the call.
     unsafe { ipc::ipc_call(cap, msg, ipc_buf) }
         .map_err(|e| io::Error::other(format!("{what} failed ({e})")))
+}
+
+/// The IPC call of `msg`, which carries `given`, on `cap`. A call that fails
+/// may leave `given` with its sender (docs/ipc-design.md § Message Format), so
+/// it is deleted here; the stale handle of one that moved names nothing, and
+/// its delete is refused.
+pub fn call_giving(cap: u64, msg: &IpcMessage, given: u64) -> Result<IpcMessage, i64>
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page, which
+    // nothing else on the thread uses during the call.
+    let answer = unsafe { ipc::ipc_call(cap, msg, ipc_buf) };
+    if answer.is_err()
+    {
+        let _ = syscall::cap_delete(given);
+    }
+    answer
 }
 
 /// Delete every cap `reply` carries.

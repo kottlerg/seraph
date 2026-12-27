@@ -6,9 +6,9 @@
 //! The leader's side of a server-session endpoint
 //! (services/sessiond/README.md § Server endpoints): it serves
 //! [`SERVED`] when its granted table holds one, and its `call`, `give`,
-//! `probe`, `view`, `job` and `refused` commands call an endpoint the table
-//! holds a SEND on, or the SEND its `resolve` command last resolved under the
-//! name.
+//! `probe`, `view`, `job`, `refused` and `leaks` commands call an endpoint the
+//! table holds a SEND on, or the SEND its `resolve` command last resolved
+//! under the name. Its `wedge` command serves an endpoint it cannot receive on.
 //!
 //! The endpoint's protocol, which only this fixture speaks, each request on a
 //! client's badge, any rights, and through the request gate ([`TABLE`]), which
@@ -16,7 +16,8 @@
 //!
 //! - [`ECHO`]: the reply's word 0 is the caller's badge.
 //! - [`KEEP`]: the message carries one capability, which the server keeps;
-//!   the reply's word 0 is its index among those kept.
+//!   the reply's word 0 is its index among those kept. One past [`KEPT_MAX`]
+//!   is refused and deleted.
 //! - [`PROBE`]: word 0 is an index among those kept; the reply's word 0 is
 //!   1 while the capability kept there names an object, 0 once it is gone.
 //! - [`VIEW`]: the reply's word 0 is 1 when the server's view lists
@@ -24,7 +25,9 @@
 //!   word 2 how a lookup of `/temp` answers ([`looked`]).
 //! - [`JOB`]: the reply's word 0 is the code the server's view service
 //!   answers a `RESOLVE_APP` of the server's own app with, on a job badge the
-//!   server mints for it ([`own_app_on_a_job`]).
+//!   server minted for it ([`own_app_on_a_job`]).
+//! - [`GIFT`]: the reply carries a capability, which no reply of the protocol
+//!   may: what a server that means its client harm would send.
 //!
 //! A name whose server's profile renews its endpoints
 //! (`endpoint_restart = revoke`) is granted as a resolver, on which
@@ -34,10 +37,14 @@
 use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::thread;
+use std::time::Duration;
 
 use ipc::badge::{Badge, Kind};
 use ipc::gate::{Admitted, BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL, gate, refusal_of};
-use ipc::{IpcMessage, viewd_labels};
+use ipc::recv_guard::RecvGuard;
+use ipc::reply::{self, Fault};
+use ipc::serve::{Reply, next_request};
+use ipc::{IpcMessage, sessiond_labels, viewd_errors, viewd_labels};
 use std::os::seraph::current_ipc_buf;
 
 use crate::granted;
@@ -58,8 +65,10 @@ const VIEW: u64 = 4;
 /// How the server's view service resolves the server's own app on a job
 /// badge.
 const JOB: u64 = 5;
+/// Reply with a capability the caller did not ask for.
+const GIFT: u64 = 6;
 /// A label the endpoint does not serve.
-const UNSERVED: u64 = 6;
+const UNSERVED: u64 = 7;
 
 /// The operations of the endpoint, one for each label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +84,8 @@ enum Op
     View,
     /// [`JOB`].
     Job,
+    /// [`GIFT`].
+    Gift,
 }
 
 /// The row of one label: any client badge, `words` data words and `caps`
@@ -99,10 +110,11 @@ const TABLE: Table<Op, BadgeLayout> = Table::new(&[
     row(Op::Probe, PROBE, 1, 0),
     row(Op::View, VIEW, 0, 0),
     row(Op::Job, JOB, 0, 0),
+    row(Op::Gift, GIFT, 0, 0),
 ]);
 
 const _: () = assert!(
-    TABLE.serves_labels(&[ECHO, KEEP, PROBE, VIEW, JOB]),
+    TABLE.serves_labels(&[ECHO, KEEP, PROBE, VIEW, JOB, GIFT]),
     "a label has no row, or a row no label"
 );
 
@@ -124,11 +136,22 @@ const OK: u64 = 0;
 /// The reply label of a request refused.
 const REFUSED: u64 = 1;
 
-/// The capabilities callers gave with [`KEEP`], in order.
+/// Most capabilities the server keeps for [`KEEP`], few enough that no client
+/// fills its `CSpace`. svctest gives one instance one more and sees it refused.
+const KEPT_MAX: usize = 16;
+
+/// The capabilities callers gave with [`KEEP`], in order, at most
+/// [`KEPT_MAX`].
 static KEPT: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
-/// The jobs [`JOB`] mints its badges for.
+/// The jobs [`JOB`] mints its badge for.
 static JOBS: Mutex<Jobs> = Mutex::new(Jobs::new());
+
+/// The job badge every [`JOB`] resolves on, minted by the first. No launch
+/// spends it, and its job holds one of the view service's job places until the
+/// session ends (services/viewd/docs/launch.md § Bounds), so one badge for each
+/// request would leave no place after `JOBS_MAX` of them.
+static JOB_BADGE: Mutex<Option<u64>> = Mutex::new(None);
 
 /// The SEND each `resolve` last resolved, by the name it resolved.
 static RESOLVED: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
@@ -149,38 +172,56 @@ pub fn serve_if_given()
     }
 }
 
-/// Receive each request on `endpoint` and answer it, one the gate refuses
-/// with its refusal, until a receive fails. A receive that ended with
-/// `Interrupted` is made again: the endpoint outlives the session whose leader
-/// serves it, so another session's end can take its capability to the endpoint
-/// while this one waits (docs/ipc-design.md § Receive-Failure Policy).
+/// Receive each request on `endpoint`, whose one receiver this thread is, and
+/// answer it, one the gate refuses with its refusal. A receive that keeps
+/// failing ends the process with `EXIT_RECV_WEDGE`, so that a caller gets
+/// `NoReceiver` and does not wait for good; one that ended with `Interrupted`
+/// is made again: the endpoint outlives the session whose leader serves it, so
+/// another session's end can take its capability to the endpoint while this one
+/// waits (docs/ipc-design.md § Receive-Failure Policy).
 fn serve(endpoint: u64) -> !
 {
     let buf = current_ipc_buf();
+    let mut reply = Reply::new();
+    let mut receives = RecvGuard::new(recv_pool::log_recv_failure);
     loop
     {
         // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
-        let request = match unsafe { ipc::ipc_recv(endpoint, buf) }
-        {
-            Ok(request) => request,
-            Err(e) if e == syscall_abi::SyscallError::Interrupted as i64 => continue,
-            Err(_) => loop
-            {
-                thread::park();
-            },
-        };
-        let reply = match gate(&TABLE, &request)
+        match unsafe { next_request(endpoint, &mut reply, buf) }
         {
             Ok(request) =>
             {
-                let (label, words) = answer(&request);
-                IpcMessage::builder(label).words(0, &words).build()
+                receives.on_success();
+                reply.set_or_delete_caps(respond(&request));
             }
-            Err(refused) => refused.reply(),
-        };
-        // SAFETY: as above.
-        let _ = unsafe { ipc::ipc_reply(&reply, buf) };
+            Err(e) => receives.on_failure(e),
+        }
     }
+}
+
+/// The reply to `request`.
+fn respond(request: &IpcMessage) -> IpcMessage
+{
+    match gate(&TABLE, request)
+    {
+        Ok(request) if request.op() == Op::Gift => gift(),
+        Ok(request) =>
+        {
+            let (label, words) = answer(&request);
+            IpcMessage::builder(label).words(0, &words).build()
+        }
+        Err(refused) => refused.reply(),
+    }
+}
+
+/// The reply to a [`GIFT`]: success, with a fresh endpoint nobody asked for;
+/// refused when none can be made.
+fn gift() -> IpcMessage
+{
+    std::os::seraph::create_endpoint().map_or_else(
+        || IpcMessage::new(REFUSED),
+        |cap| IpcMessage::builder(OK).cap(cap).build(),
+    )
 }
 
 /// The reply label and words 0 to 2 for the admitted `request`.
@@ -201,11 +242,16 @@ fn answer(request: &Admitted<'_, Op>) -> (u64, [u64; 3])
             {
                 return (REFUSED, [0; 3]);
             };
-            let index = {
-                let mut kept = kept();
-                kept.push(cap);
-                kept.len().saturating_sub(1)
-            };
+            let mut kept = kept();
+            let index = kept.len();
+            if index >= KEPT_MAX
+            {
+                drop(kept);
+                let _ = syscall::cap_delete(cap);
+                return (REFUSED, [0; 3]);
+            }
+            kept.push(cap);
+            drop(kept);
             (OK, [u64::try_from(index).unwrap_or(u64::MAX), 0, 0])
         }
         Op::Probe =>
@@ -228,6 +274,8 @@ fn answer(request: &Admitted<'_, Op>) -> (u64, [u64; 3])
             (OK, [u64::from(listed), looked("/files"), looked("/temp")])
         }
         Op::Job => own_app_on_a_job().map_or((REFUSED, [0; 3]), |code| (OK, [code, 0, 0])),
+        // [`respond`] answers it, with the capability this answer has none of.
+        Op::Gift => (REFUSED, [0; 3]),
     }
 }
 
@@ -244,22 +292,46 @@ fn looked(path: &str) -> u64
 }
 
 /// The code the server's view service answers a `RESOLVE_APP` of the
-/// server's own app with, on a job badge minted for it, whose view is the
-/// server session's; `None` when no badge is minted, or no answer comes
-/// within [`JOB_RESOLVE_MS`].
+/// server's own app with, on the job badge minted for it ([`JOB_BADGE`]),
+/// whose view is the server session's; `None` when no badge is minted, or no
+/// answer comes within [`JOB_RESOLVE_MS`]. A badge whose job has ended, which
+/// holds no job place, is replaced once.
 fn own_app_on_a_job() -> Option<u64>
 {
+    let held = || {
+        JOB_BADGE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let badge = held().take();
+    if let Some(badge) = badge
+    {
+        let code = resolve_own_app(badge);
+        if code != Some(viewd_errors::STALE_JOB)
+        {
+            *held() = Some(badge);
+            return code;
+        }
+        let _ = syscall::cap_delete(badge);
+    }
     let badge = JOBS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .mint(JOB_CEILING)
         .ok()?;
-    let reply = viewd_labels::resolve_app_message(SERVER_APP, SERVER_ENTRY).and_then(|msg| {
-        // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
-        unsafe { ipc::ipc_call_timeout(badge, &msg, current_ipc_buf(), JOB_RESOLVE_MS) }.ok()
-    });
-    let _ = syscall::cap_delete(badge);
-    let reply = reply?;
+    *held() = Some(badge);
+    resolve_own_app(badge)
+}
+
+/// The view service's code for a `RESOLVE_APP` of the server's own app on
+/// `badge`, what its reply delivers deleted; `None` when no answer comes
+/// within [`JOB_RESOLVE_MS`].
+fn resolve_own_app(badge: u64) -> Option<u64>
+{
+    let msg = viewd_labels::resolve_app_message(SERVER_APP, SERVER_ENTRY)?;
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
+    let reply =
+        unsafe { ipc::ipc_call_timeout(badge, &msg, current_ipc_buf(), JOB_RESOLVE_MS) }.ok()?;
     job::delete_caps(&reply);
     Some(reply.label)
 }
@@ -278,8 +350,8 @@ fn endpoint_of(name: &str) -> Option<u64>
 }
 
 /// Call the endpoint `name` names ([`endpoint_of`]) with `msg`: its
-/// reply, or the line saying why there is none.
-fn call_reply(name: &str, msg: &IpcMessage) -> Result<IpcMessage, String>
+/// reply's words 0 to 2, or the line saying why there is none.
+fn call_words(name: &str, msg: &IpcMessage) -> Result<[u64; 3], String>
 {
     let Some(endpoint) = endpoint_of(name)
     else
@@ -287,11 +359,22 @@ fn call_reply(name: &str, msg: &IpcMessage) -> Result<IpcMessage, String>
         return Err(format!("{name} missing"));
     };
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
-    match unsafe { ipc::ipc_call(endpoint, msg, current_ipc_buf()) }
+    let answer = unsafe { ipc::ipc_call(endpoint, msg, current_ipc_buf()) };
+    served(name, &answer)
+}
+
+/// Words 0 to 2 of the success reply `answer` gives of the endpoint `name`
+/// names, or the line saying why there is none. No reply of the protocol
+/// carries a capability: one that does is malformed, and what it delivered is
+/// deleted.
+fn served(name: &str, answer: &Result<IpcMessage, i64>) -> Result<[u64; 3], String>
+{
+    let answer = answer.as_ref().map_err(|e| format!("{name} failed {e}"))?;
+    match reply::capless(answer)
     {
-        Ok(reply) if reply.label == OK => Ok(reply),
-        Ok(reply) => Err(format!("{name} refused {:#x}", reply.label)),
-        Err(e) => Err(format!("{name} failed {e}")),
+        Ok(_) if answer.label == OK => Ok([0, 1, 2].map(|index| answer.word(index))),
+        Ok(_) => Err(format!("{name} refused {:#x}", answer.label)),
+        Err(fault) => Err(format!("{name} {fault}")),
     }
 }
 
@@ -299,7 +382,7 @@ fn call_reply(name: &str, msg: &IpcMessage) -> Result<IpcMessage, String>
 /// reply's word 0, or the line saying why there is none.
 fn call(name: &str, msg: &IpcMessage) -> Result<u64, String>
 {
-    call_reply(name, msg).map(|reply| reply.word(0))
+    call_words(name, msg).map(|[word, ..]| word)
 }
 
 /// `call <name>`: `<name> identity=<hex> rights=<hex> kind=<n>`, the badge
@@ -329,29 +412,42 @@ pub fn call_line(name: &str) -> String
 /// `name`; `<name> kept=<index>`.
 pub fn give_line(name: &str) -> String
 {
-    let Some(endpoint) = endpoint_of(name)
-    else
-    {
-        return format!("{name} missing");
-    };
+    endpoint_of(name).map_or_else(
+        || format!("{name} missing"),
+        |endpoint| give(name, endpoint),
+    )
+}
+
+/// The line of a `give` to `endpoint`, which it calls `name`.
+fn give(name: &str, endpoint: u64) -> String
+{
     let Ok(copy) = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND)
     else
     {
         return format!("{name} not copied");
     };
     let msg = IpcMessage::builder(KEEP).cap(copy).build();
-    match call(name, &msg)
+    match served(name, &job::call_giving(endpoint, &msg, copy))
     {
-        Ok(index) => format!("{name} kept={index}"),
+        Ok([index, ..]) => format!("{name} kept={index}"),
         Err(line) => line,
     }
 }
 
+/// The codes sessiond refuses a `RESOLVE_ENDPOINT` with
+/// (services/sessiond/docs/ipc-interface.md § Label 13).
+const RESOLVE_REFUSALS: [u64; 4] = [
+    sessiond_labels::INVALID_ARGUMENT,
+    sessiond_labels::CREATE_FAILED,
+    sessiond_labels::NO_SESSION,
+    sessiond_labels::ENDPOINT_CLOSED,
+];
+
 /// `resolve <name>`: ask sessiond, on the resolver the granted table holds
 /// under `name`, for a SEND on the endpoint's current original, which the
 /// endpoint commands then call under `name` in place of the one the last
-/// `resolve` gave; `<name> resolved`, `<name> resolve refused <code>` or
-/// `<name> resolve failed <error>`.
+/// `resolve` gave; `<name> resolved`, `<name> resolve refused, code=<code>`,
+/// `<name> resolve malformed reply` or `<name> resolve failed <error>`.
 pub fn resolve_line(name: &str) -> String
 {
     let Some(resolver) = granted(name)
@@ -359,18 +455,17 @@ pub fn resolve_line(name: &str) -> String
     {
         return format!("{name} missing");
     };
-    let msg = IpcMessage::new(ipc::sessiond_labels::RESOLVE_ENDPOINT);
+    let msg = IpcMessage::new(sessiond_labels::RESOLVE_ENDPOINT);
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
     let reply = match unsafe { ipc::ipc_call(resolver, &msg, current_ipc_buf()) }
     {
         Ok(reply) => reply,
         Err(e) => return format!("{name} resolve failed {e}"),
     };
-    let cap = match (reply.label, reply.caps())
+    let cap = match reply::take::<0, 1>(&reply, &RESOLVE_REFUSALS)
     {
-        (ipc::sessiond_labels::SUCCESS, &[cap]) => cap,
-        (ipc::sessiond_labels::SUCCESS, _) => return format!("{name} resolve malformed"),
-        (code, _) => return format!("{name} resolve refused {code}"),
+        Ok(([], [cap])) => cap,
+        Err(fault) => return format!("{name} resolve {fault}"),
     };
     let old = {
         let mut table = RESOLVED
@@ -404,13 +499,12 @@ pub fn view_line(name: &str) -> String
         NOT_FOUND => "not-found",
         _ => "other",
     };
-    match call_reply(name, &IpcMessage::new(VIEW))
+    match call_words(name, &IpcMessage::new(VIEW))
     {
-        Ok(reply) => format!(
-            "{name} view listed={} files={} temp={}",
-            reply.word(0),
-            how(reply.word(1)),
-            how(reply.word(2))
+        Ok([listed, files, temp]) => format!(
+            "{name} view listed={listed} files={} temp={}",
+            how(files),
+            how(temp)
         ),
         Err(line) => line,
     }
@@ -433,24 +527,28 @@ pub fn job_line(name: &str) -> String
 /// when the server kept the Receive right.
 const DELETED_CHECK_MS: u32 = 30_000;
 
-/// How `endpoint` answers `label` with `words` zero words and `cap`: the name
-/// of the gate's refusal, the label of any other reply, or the call's error.
-/// Its own frame holds the message.
+/// How `endpoint` answers `label` with `words` zero words and no capability
+/// ([`refusal_named`]). Its own frame holds the message.
 #[inline(never)]
-fn refusal(endpoint: u64, label: u64, words: &[u64], cap: Option<u64>) -> String
+fn refusal(endpoint: u64, label: u64, words: &[u64]) -> String
 {
-    let mut builder = IpcMessage::builder(label).words(0, words);
-    if let Some(cap) = cap
-    {
-        builder = builder.cap(cap);
-    }
+    let msg = IpcMessage::builder(label).words(0, words).build();
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
-    match unsafe { ipc::ipc_call(endpoint, &builder.build(), current_ipc_buf()) }
+    let answer = unsafe { ipc::ipc_call(endpoint, &msg, current_ipc_buf()) };
+    refusal_named(&answer)
+}
+
+/// What `answer` says of a request the gate refuses, what it delivered
+/// deleted: the name of the gate's refusal, the label of any other reply, or
+/// the call's error.
+fn refusal_named(answer: &Result<IpcMessage, i64>) -> String
+{
+    match answer
     {
         Ok(reply) =>
         {
-            job::delete_caps(&reply);
-            refusal_of(&reply).map_or_else(
+            job::delete_caps(reply);
+            refusal_of(reply).map_or_else(
                 || format!("{:#x}", reply.label),
                 |refusal| format!("{refusal:?}"),
             )
@@ -460,8 +558,10 @@ fn refusal(endpoint: u64, label: u64, words: &[u64], cap: Option<u64>) -> String
 }
 
 /// How `endpoint` answers an [`ECHO`] that carries the Receive right of a
-/// fresh endpoint ([`refusal`]), and whether that right is gone once it has;
-/// `None` when the fresh endpoint cannot be made.
+/// fresh endpoint ([`refusal_named`]), and whether that right is gone once it
+/// has, `false` for a call that failed; `None` when the fresh endpoint cannot
+/// be made.
+#[inline(never)]
 fn refusal_of_extra_cap(endpoint: u64) -> Option<(String, bool)>
 {
     let carried = std::os::seraph::create_endpoint()?;
@@ -471,9 +571,17 @@ fn refusal_of_extra_cap(endpoint: u64) -> Option<(String, bool)>
         let _ = syscall::cap_delete(carried);
         return None;
     };
-    let refused = refusal(endpoint, ECHO, &[], Some(carried));
+    let msg = IpcMessage::builder(ECHO).cap(carried).build();
+    let answer = job::call_giving(endpoint, &msg, carried);
+    if answer.is_err()
+    {
+        // The request reached no server, so there is no delete of its to check.
+        let _ = syscall::cap_delete(send);
+        return Some((refusal_named(&answer), false));
+    }
+    let refused = refusal_named(&answer);
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
-    let answer = unsafe {
+    let check = unsafe {
         ipc::ipc_call_timeout(
             send,
             &IpcMessage::new(0),
@@ -482,7 +590,7 @@ fn refusal_of_extra_cap(endpoint: u64) -> Option<(String, bool)>
         )
     };
     let _ = syscall::cap_delete(send);
-    let deleted = answer.is_err_and(|e| e == syscall_abi::SyscallError::NoReceiver as i64);
+    let deleted = check.is_err_and(|e| e == syscall_abi::SyscallError::NoReceiver as i64);
     Some((refused, deleted))
 }
 
@@ -508,10 +616,10 @@ pub fn refused_line(name: &str) -> String
     format!(
         "{name} refused unserved={} no-word={} extra-word={} no-cap={} extra-cap={extra_cap} \
          deleted={}",
-        refusal(endpoint, UNSERVED, &[], None),
-        refusal(endpoint, PROBE, &[], None),
-        refusal(endpoint, ECHO, &[0], None),
-        refusal(endpoint, KEEP, &[], None),
+        refusal(endpoint, UNSERVED, &[]),
+        refusal(endpoint, PROBE, &[]),
+        refusal(endpoint, ECHO, &[0]),
+        refusal(endpoint, KEEP, &[]),
         u8::from(deleted)
     )
 }
@@ -531,4 +639,112 @@ pub fn probe_line(name: &str, index: &str) -> String
         Ok(_) => format!("{name} kept {index} dead"),
         Err(line) => line,
     }
+}
+
+/// How often [`leaks_line`] makes each call it counts the slots of.
+const LEAK_ROUNDS: usize = 4;
+
+/// `leaks <name>`: make each call that could leave a capability in the
+/// leader's `CSpace` [`LEAK_ROUNDS`] times and count the slots it leaves:
+/// a [`GIFT`] of that endpoint's server, and a `give` to and an [`ECHO`]
+/// with a capability of an endpoint no one receives on, whose call fails;
+/// `<name> leaks gift=<n> give=<n> extra-cap=<n>`, or the line of a call that
+/// did not answer as it must.
+pub fn leaks_line(name: &str) -> String
+{
+    let Some(unserved) = unserved_endpoint()
+    else
+    {
+        return format!("{name} leaks no endpoint to call");
+    };
+    let counted = count_leaks(name, unserved);
+    let _ = syscall::cap_delete(unserved);
+    counted.unwrap_or_else(|line| line)
+}
+
+/// The line of [`leaks_line`] for the endpoint `name` names and the SEND
+/// `unserved`.
+fn count_leaks(name: &str, unserved: u64) -> Result<String, String>
+{
+    let malformed = format!("{name} {}", Fault::Malformed);
+    let no_receiver = syscall_abi::SyscallError::NoReceiver as i64;
+    let gift = slots_left(&malformed, || {
+        call(name, &IpcMessage::new(GIFT))
+            .map_or_else(|line| line, |word| format!("{name} gift taken {word:#x}"))
+    })?;
+    let give = slots_left(&format!("{name} failed {no_receiver}"), || {
+        give(name, unserved)
+    })?;
+    let extra = slots_left(&format!("failed({no_receiver}) deleted=false"), || {
+        refusal_of_extra_cap(unserved).map_or_else(
+            || format!("{name} no endpoint to carry"),
+            |(refused, deleted)| format!("{refused} deleted={deleted}"),
+        )
+    })?;
+    Ok(format!(
+        "{name} leaks gift={gift} give={give} extra-cap={extra}"
+    ))
+}
+
+/// The slots of this process's `CSpace` that [`LEAK_ROUNDS`] of `call` leave
+/// populated. One call before them has the runtime take the memory it keeps
+/// for the objects made.
+///
+/// # Errors
+///
+/// The line `call` gives when it is not `expected`, or a count the kernel
+/// refuses.
+fn slots_left(expected: &str, mut call: impl FnMut() -> String) -> Result<u64, String>
+{
+    let mut round = || {
+        let line = call();
+        if line == expected { Ok(()) } else { Err(line) }
+    };
+    round()?;
+    let before = slots_used()?;
+    for _ in 0..LEAK_ROUNDS
+    {
+        round()?;
+    }
+    Ok(slots_used()?.saturating_sub(before))
+}
+
+/// The populated slots of this process's `CSpace`.
+fn slots_used() -> Result<u64, String>
+{
+    syscall::cap_info(
+        std::os::seraph::startup_info().self_cspace,
+        syscall_abi::CAP_INFO_CSPACE_USED,
+    )
+    .map_err(|e| format!("leader: CSpace not counted: {e}"))
+}
+
+/// A SEND on a fresh endpoint whose Receive right is gone, so that every call
+/// on it fails with `NoReceiver`.
+fn unserved_endpoint() -> Option<u64>
+{
+    let endpoint = std::os::seraph::create_endpoint()?;
+    let send = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND_GRANT).ok();
+    let _ = syscall::cap_delete(endpoint);
+    send
+}
+
+/// How long [`wedge`] waits for the serving thread to end the process: far
+/// over the guard's streak, about 3 s.
+const WEDGE_WAIT: Duration = Duration::from_secs(15);
+
+/// `wedge`: serve an endpoint this process holds no Receive right on, as
+/// [`serve_if_given`] serves [`SERVED`], so that every receive fails. The
+/// serving thread ends the process with `EXIT_RECV_WEDGE`; the line of a
+/// thread that has not by [`WEDGE_WAIT`].
+pub fn wedge_line() -> String
+{
+    let Some(endpoint) = unserved_endpoint()
+    else
+    {
+        return String::from("wedge no endpoint to serve");
+    };
+    thread::spawn(move || serve(endpoint));
+    thread::sleep(WEDGE_WAIT);
+    String::from("wedge still served")
 }

@@ -677,6 +677,7 @@ version = "0.1.7"
 dependencies = [
  "ipc",
  "process-abi",
+ "recv-pool",
  "syscall",
  "syscall-abi",
 ]

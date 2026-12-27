@@ -9,7 +9,7 @@
 //! file protocol (`FS_OPEN`, `FS_READ`), as svctest's sessiond phase
 //! drives it for an app leader whose app's store changes a block.
 
-use ipc::{IpcMessage, fs_errors, fs_labels};
+use ipc::{IpcMessage, fs_errors, fs_labels, reply};
 
 /// The length of a block of an app's file (`objsig::app::tree::BLOCK_LEN`).
 const BLOCK_LEN: u64 = 4096;
@@ -102,7 +102,8 @@ pub(crate) fn open(node: u64) -> Result<u64, u64>
 }
 
 /// `FS_READ` of [`READ_LEN`] bytes at `offset` on the open `open`:
-/// `read`, or `refused <code>` (`u64::MAX` when the call fails).
+/// `read`, or `refused <code>` (`u64::MAX` when the call fails or the reply
+/// carries a capability).
 fn read(open: u64, offset: u64) -> String
 {
     let msg = IpcMessage::builder(fs_labels::FS_READ)
@@ -111,10 +112,12 @@ fn read(open: u64, offset: u64) -> String
         .build();
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: ipc_buf is the calling thread's registered IPC buffer page.
-    match unsafe { ipc::ipc_call(open, &msg, ipc_buf) }
+    let reply = unsafe { ipc::ipc_call(open, &msg, ipc_buf) };
+    // No reply to it carries a capability; what one delivers is deleted.
+    match reply.as_ref().map(reply::capless)
     {
-        Ok(reply) if reply.label == fs_errors::SUCCESS => "read".to_owned(),
-        Ok(reply) => format!("refused {:#x}", reply.label),
-        Err(_) => format!("refused {:#x}", u64::MAX),
+        Ok(Ok(reply)) if reply.label == fs_errors::SUCCESS => "read".to_owned(),
+        Ok(Ok(reply)) => format!("refused {:#x}", reply.label),
+        Ok(Err(_)) | Err(_) => format!("refused {:#x}", u64::MAX),
     }
 }

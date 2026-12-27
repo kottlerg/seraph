@@ -191,7 +191,8 @@ pub unsafe fn cut_to_level(tcb: *mut ThreadControlBlock, level: u8)
     // SAFETY: tcb valid (contract); lent_turn is atomic. A claimant may move
     // the turn meanwhile, so the cut is a compare-and-swap.
     let word = unsafe { &(*tcb).lent_turn };
-    let _ = word.try_update(Ordering::Relaxed, Ordering::Relaxed, |w| {
+    // SeqCst, after the SeqCst store of the level: see `give_ticks`.
+    let _ = word.try_update(Ordering::SeqCst, Ordering::SeqCst, |w| {
         let cut = cut_word(w, level);
         (cut != w).then_some(cut)
     });
@@ -266,8 +267,15 @@ const fn is_spent(word: u64) -> bool
     word & SPENT != 0
 }
 
-/// Add `more` ticks to `tcb`'s word, keeping its tag; a [spent](SPENT)
-/// word drops them and stays spent.
+/// Add `more` ticks to `tcb`'s word, keeping its tag, and cut the sum to the
+/// level `tcb` has now ([`cut_word`]); a [spent](SPENT) word drops the ticks and
+/// stays spent. A turn lent before a change of its owner's level was out of
+/// reach of the change's own cut, so it is cut here, as it comes back.
+///
+/// The change writes the level and then reads the word
+/// (`fair::change_level`, [`cut_to_level`]); this writes the word and then reads
+/// the level. All four accesses are `SeqCst`, so at least one side sees the
+/// other's write, and a change made meanwhile leaves no turn uncut.
 ///
 /// # Safety
 /// `tcb` is a valid TCB.
@@ -280,8 +288,18 @@ unsafe fn give_ticks(tcb: *mut ThreadControlBlock, more: u64)
     // SAFETY: tcb is valid (contract); lent_turn is atomic.
     let word = unsafe { &(*tcb).lent_turn };
     // A refusal leaves a spent word as it is, dropping the ticks.
-    let _ = word.try_update(Ordering::Relaxed, Ordering::Relaxed, |w| {
+    let given = word.try_update(Ordering::SeqCst, Ordering::SeqCst, |w| {
         (!is_spent(w)).then(|| with_more_ticks(w, more))
+    });
+    if given.is_err()
+    {
+        return;
+    }
+    // SAFETY: tcb is valid (contract); priority is atomic.
+    let level = unsafe { (*tcb).priority.load(Ordering::SeqCst) };
+    let _ = word.try_update(Ordering::Relaxed, Ordering::Relaxed, |w| {
+        let cut = cut_word(w, level);
+        (cut != w).then_some(cut)
     });
 }
 
@@ -1134,6 +1152,58 @@ mod tests
         cut(server, rt);
         assert_eq!(word(server), lender_tag(CALLER + 1));
         assert_eq!(back(server, caller), Returned::RanOut);
+    }
+
+    // Defect caught: a turn lent before a change of its owner's level given back
+    // uncut, so a caller lowered while it waits runs on for the quantum of its
+    // old level, one raised into the RT class runs a fair turn before its slice,
+    // and so does a server raised there while its caller's turn is lent on.
+    #[test]
+    fn a_turn_that_comes_back_is_cut_to_the_level_its_owner_has_now()
+    {
+        let rt = super::super::RT_PRIORITY_MIN;
+        let set = |t: *mut ThreadControlBlock, level: u8| {
+            // SAFETY: a live TCB of this single-threaded test.
+            unsafe { (*t).priority.store(level, Ordering::Relaxed) };
+            // SAFETY: as above.
+            unsafe { cut_to_level(t, level) };
+        };
+        for (level, left) in [(2, 2), (LEVEL, 6), (LEVEL + 5, 6), (rt, 0)]
+        {
+            for claimant in [false, true]
+            {
+                let caller = tcb(CALLER, LEVEL, 6);
+                let server = tcb(SERVER, LEVEL, 4);
+                lend(caller);
+                assert_eq!(take(server, caller), Some(0));
+                set(caller, level);
+                if claimant
+                {
+                    reclaim(server, caller);
+                }
+                else
+                {
+                    assert_eq!(back(server, caller), Returned::InTime);
+                }
+                assert_eq!((word(caller), word(server)), (left, 0), "level {level}");
+            }
+        }
+
+        // A caller's turn comes back whole to a server at a fair level, and
+        // spent to one raised out of the class.
+        for (level, left) in [(2, 6), (rt, 0)]
+        {
+            let caller = tcb(CALLER, LEVEL, 6);
+            let first = tcb(SERVER, LEVEL, 4);
+            let second = tcb(SERVER + 1, LEVEL, 4);
+            lend(caller);
+            assert_eq!(take(first, caller), Some(0));
+            lend(first);
+            assert_eq!(take(second, first), Some(0));
+            set(first, level);
+            assert_eq!(back(second, first), Returned::InTime);
+            assert_eq!(word(first), lender_tag(CALLER) | left, "level {level}");
+        }
     }
 
     // Defect caught (#1732): a claimant that ends a call while its server has

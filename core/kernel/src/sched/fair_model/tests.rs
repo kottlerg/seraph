@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 
 use super::twin::{Kernel, State};
-use super::{Amid, Event, Model, PRESENT, Place, Rule};
+use super::{Amid, Event, Meanwhile, Model, PRESENT, Place, Rule};
 use crate::sched::RT_PRIORITY_MIN;
 
 /// The threads of a machine: each one's level and pin.
@@ -93,7 +93,7 @@ fn events(m: &Model, levels: &[u8]) -> Vec<Event>
             Event::KernelTick(cpu),
             Event::Return(cpu),
             Event::Dispatch(cpu),
-            Event::Deferred(cpu, None),
+            Event::Deferred(cpu, Meanwhile::Nothing),
             Event::Block(cpu),
             Event::Yield(cpu),
             Event::Receive(cpu),
@@ -103,7 +103,12 @@ fn events(m: &Model, levels: &[u8]) -> Vec<Event>
         ]);
         all.extend((0..threads).flat_map(|t| [Event::Call(cpu, t), Event::CallUnsaved(cpu, t)]));
         all.extend((0..cpus).map(|to| Event::Pull(cpu, to)));
-        all.extend((0..cpus).map(|amid| Event::Deferred(cpu, Some(amid))));
+        all.extend((0..cpus).map(|on| Event::Deferred(cpu, Meanwhile::Reply(on))));
+        all.extend(
+            levels
+                .iter()
+                .map(|&l| Event::Deferred(cpu, Meanwhile::Level(l))),
+        );
     }
     for t in 0..threads
     {
@@ -377,8 +382,80 @@ fn a_thread_handed_back_to_the_tail_is_due_with_the_thread_behind_it()
     // One thread waits, given the quantum of another that then exits.
     run.apply_all(&[Event::Wake(3, 1), Event::Wake(2, 1), Event::Exit(3)]);
     assert_eq!(run.model.cpus[1].tail, [(2, 10)]);
-    run.apply(Event::Deferred(1, Some(0)));
+    run.apply(Event::Deferred(1, Meanwhile::Reply(0)));
     assert_eq!(run.model.cpus[1].tail, [(2, 2), (1, 2)]);
+}
+
+// Defect caught: a thread whose level changes between its claim and its
+// hand-back, which returned as a pass when raised, or first at the tail with a
+// due point its new quantum does not count.
+#[test]
+fn a_thread_handed_back_at_another_level_goes_to_the_tail()
+{
+    let threads = &[(4, None), (2, None)];
+    for (to, rt) in [(9, false), (1, false), (RT, true)]
+    {
+        let mut run = Pair::new(1, threads);
+        run.apply_all(&[Event::Wake(0, 0), Event::Wake(1, 0)]);
+        run.apply(Event::Deferred(0, Meanwhile::Level(to)));
+        run.apply(Event::Dispatch(0));
+        assert_eq!(run.model.cpus[0].runs, Some(usize::from(!rt)), "level {to}");
+    }
+}
+
+// Defect caught: a selection of the thread that already runs that keeps its owed
+// slice and its displacement request, which its next return to user mode pays
+// again, at the tail behind threads linked since.
+#[test]
+fn a_thread_selected_again_owes_nothing_for_what_its_requeue_paid()
+{
+    let mut run = Pair::new(1, &[(2, None), (2, None), (2, None)]);
+    run.apply_all(&[Event::Wake(0, 0), Event::Dispatch(0), Event::Wake(1, 0)]);
+    run.apply_all(&[Event::KernelTick(0), Event::KernelTick(0)]);
+    assert!(run.model.cpus[0].owes);
+    run.apply_all(&[Event::Exit(1), Event::Yield(0)]);
+    assert_eq!(run.model.cpus[0].runs, Some(0));
+    run.apply_all(&[Event::Wake(2, 0), Event::Return(0)]);
+    assert_eq!(run.model.cpus[0].runs, Some(0), "it runs its new slice");
+}
+
+// Defect caught: a pull to a CPU that runs nothing but has threads queued taken
+// for one to a CPU with no work, which reads the passes the kernel leaves there.
+#[test]
+fn a_cpu_with_a_thread_queued_pulls_no_pass()
+{
+    let threads = &[(2, None), (2, None), (2, None), (2, Some(1))];
+    let mut run = Pair::new(2, threads);
+    run.apply_all(&[Event::Wake(0, 0), Event::Dispatch(0), Event::Receive(0)]);
+    // A caller waits for the server, which replies and runs on: the caller is
+    // the one unpinned thread of the first CPU, in its segment.
+    run.apply_all(&[Event::Wake(1, 0), Event::Dispatch(0), Event::Call(0, 0)]);
+    run.apply(Event::Reply(0));
+    assert_eq!(run.model.cpus[0].passes, [1]);
+    assert!(run.model.enabled(Event::Pull(0, 1)));
+    run.apply(Event::Wake(3, 1));
+    assert!(!run.model.enabled(Event::Pull(0, 1)));
+}
+
+/// A server and a caller on a long slice, on one CPU.
+const LENT: Threads = &[(2, Some(0)), (20, Some(0))];
+
+// Defect caught: a caller lowered, or raised into the RT class, while its turn
+// is lent, which runs that turn on past its new level's quantum.
+#[test]
+fn a_caller_whose_level_changes_as_it_waits_gets_its_turn_back_cut()
+{
+    for (to, left) in [(3, 3), (RT, 0)]
+    {
+        let mut run = Pair::new(1, LENT);
+        run.apply_all(&[Event::Wake(0, 0), Event::Dispatch(0), Event::Receive(0)]);
+        run.apply_all(&[Event::Wake(1, 0), Event::Dispatch(0), Event::Call(0, 0)]);
+        run.apply_all(&[Event::Tick(0), Event::Level(1, to)]);
+        assert_eq!(run.model.threads[0].turn.ticks, 19);
+        run.apply(Event::ReplyReceive(0));
+        assert_eq!(run.model.cpus[0].runs, Some(1));
+        assert_eq!(run.model.threads[1].turn.ticks, left, "level {to}");
+    }
 }
 
 /// Reach every state that the events of a machine lead to within `depth` of

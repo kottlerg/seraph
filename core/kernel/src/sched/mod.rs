@@ -11066,6 +11066,9 @@ unsafe fn schedule_dispatch<const PASS: bool>(
             // whose sched_lock this CPU holds; `sched` is this CPU's scheduler,
             // its per-CPU pointer is installed, and interrupts are disabled.
             let (cleared_live_wake, tid) = unsafe { mark_dispatched(sched, current, cpu) };
+            // This selection ends what the requeue before it paid, as one of
+            // another thread does.
+            fair::settle_requests(sched);
             if cleared_live_wake
                 && !WAKE_PENDING_CLEAR_TRIPPED.swap(true, core::sync::atomic::Ordering::Relaxed)
             {

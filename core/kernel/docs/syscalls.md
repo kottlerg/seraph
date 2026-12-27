@@ -2332,7 +2332,8 @@ The call succeeds whatever the thread's state, and does not report how the chang
 - A thread that blocks, or otherwise leaves its CPU, before that return keeps what is left of its
   time slice, one quantum of its old level at most, which is never more than 20 timer ticks; so does
   a server it lends that time to by a call. Every later slice is the new level's.
-- A blocked, stopped or not yet started thread takes the level when it next becomes ready.
+- A blocked, stopped or not yet started thread takes the level when it next becomes ready. Time a
+  blocked thread has lent to a server by a call comes back to it as at most the new level's quantum.
 - An exited thread is left as it is.
 
 [scheduler.md § Changing a Thread's Priority](scheduler.md#changing-a-threads-priority) states the

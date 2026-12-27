@@ -1581,16 +1581,16 @@ paths, the link with `schedule()` and the direct switch, run the CPU's threads i
   gives the same order, the head link of a deferred dispatch included (host-tested).
 - **The flip.** The dispatch flip of a reserved thread takes its `sched_lock` and dispatches it when
   it is still `Ready` and `links_front_here` still holds; one whose registers a non-idle outgoing
-  thread may not wait for is handed back to the head of k's fair queue
-  (`PerCpuScheduler::enqueue_handed_back`), as the deferred dispatch hands back a dequeued thread. A
-  thread that a priority or affinity write, a hold or an exit has reached since the reservation is
-  linked as a wake made then links it (`link_passed_held`: the front segment on k, the tail of its
-  level's queue on the CPU its affinity names, or nowhere for a `Stopped` or `Exited` thread), and
-  k then claims its idle thread before that `sched_lock` is released, as the flip claims it for a
-  dequeued thread it refuses. The thread is never `Ready` on no queue once its `sched_lock` is
-  released, and idle's own `schedule()` finds what is queued at once. A re-selection is not made in
-  idle's place: it could select the outgoing thread, whose `next == current` path this
-  `schedule()` has left.
+  thread may not wait for is handed back to the head of k's fair queue, or, its level changed since
+  the reservation, to the tail of its new level's (`PerCpuScheduler::enqueue_handed_back`), as the
+  deferred dispatch hands back a dequeued thread. A thread that a priority or affinity write, a hold
+  or an exit has reached since the reservation is linked as a wake made then links it
+  (`link_passed_held`: the front segment on k, the tail of its level's queue on the CPU its affinity
+  names, or nowhere for a `Stopped` or `Exited` thread), and k then claims its idle thread before
+  that `sched_lock` is released, as the flip claims it for a dequeued thread it refuses. The thread
+  is never `Ready` on no queue once its `sched_lock` is released, and idle's own `schedule()` finds
+  what is queued at once. A re-selection is not made in idle's place: it could select the outgoing
+  thread, whose `next == current` path this `schedule()` has left.
 - **The window.** Between the reservation and the flip the thread is `Ready` and on no queue.
   `sys_thread_set_priority` and `sys_thread_set_affinity` write their fields under its `sched_lock`,
   find it on no queue (`change_level`, `migrate_ready_thread`), and leave it to the reader under

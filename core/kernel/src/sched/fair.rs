@@ -281,7 +281,9 @@ pub enum LevelChange
 /// link or the dispatch flip that follows, which reads it under the
 /// `sched_lock`: a blocked or stopped one, and a `Ready` one a dispatch
 /// has dequeued or a wake is about to link. A raised thread this CPU took from
-/// the tail is no longer one its queue counted at its quantum.
+/// the tail is no longer one its queue counted at its quantum. A turn the thread
+/// has lent is out of reach here, and is cut as it comes back
+/// (`turn::return_turn`, `turn::reclaim_turn`).
 ///
 /// The slice and the turn are cut here only when the thread is `current` on
 /// no CPU (`sched::residence`, R3), since the tick writes a slice under its
@@ -318,9 +320,11 @@ pub unsafe fn change_level(
     if level > old
     {
         // SAFETY: sched's lock is held (contract).
-        unsafe { sched.end_tail_pick(tcb) };
+        unsafe { sched.end_tail_exemption(tcb) };
     }
-    priority.store(level, Ordering::Relaxed);
+    // SeqCst, before the cut's read of the turn: a turn given back meanwhile is
+    // cut here or by its giver (`turn::give_ticks`).
+    priority.store(level, Ordering::SeqCst);
     // SAFETY: tcb valid; the save flag is atomic, and Acquire pairs with the
     // switch that published it.
     let saved = unsafe { (*tcb).context_saved.load(Ordering::Acquire) } != 0;
@@ -482,9 +486,24 @@ pub fn reply_hint(returned: Returned, parked: impl FnOnce() -> bool) -> WakeHint
 #[inline]
 pub fn name_running(sched: &PerCpuScheduler, tcb: *mut ThreadControlBlock)
 {
+    settle_requests(sched);
+    sched.set_current(tcb);
+}
+
+/// Drop the displacement request and the owed slice of `sched`'s CPU, both of
+/// which name the thread it runs, at a selection of `schedule()`: the requeue
+/// before it paid them, or that thread left the CPU by a block or an exit. A
+/// selection of another thread does it through [`name_running`]. One of the same
+/// thread, requeued there or woken inside its block window, names nothing anew
+/// and calls this alone, so that its next return to user mode does not requeue it
+/// for a debt it has paid.
+///
+/// The caller holds `sched`'s lock, on its CPU.
+#[inline]
+pub fn settle_requests(sched: &PerCpuScheduler)
+{
     sched.clear_displacement();
     sched.clear_owed_slice();
-    sched.set_current(tcb);
 }
 
 #[cfg(test)]

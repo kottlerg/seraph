@@ -1419,8 +1419,9 @@ pub struct PerCpuScheduler
     /// (`sched::WakeLink::Home`), or a tick found that thread to leave
     /// ([`fair_tick`](Self::fair_tick)). Written under `lock` by that link, on any
     /// CPU, and by the tick ([`request_displacement`](Self::request_displacement)),
-    /// and cleared under `lock` by this CPU's `schedule()` where it selects another
-    /// thread, or the idle thread for one it hands back undispatched
+    /// and cleared under `lock` by this CPU's `schedule()` at every selection, of
+    /// the same thread too, and where it claims the idle thread for one it hands
+    /// back undispatched
     /// ([`clear_displacement`](Self::clear_displacement)), so a request names the
     /// running thread or none; taken by this CPU, without `lock`, at a return to
     /// user mode
@@ -1436,8 +1437,8 @@ pub struct PerCpuScheduler
     /// the tick could not switch it out, so it owes the CPU to the queued
     /// threads, which a long syscall's test between two batches and the next
     /// return to user mode read ([`owe_expired_slice`](Self::owe_expired_slice)).
-    /// Written by this CPU's tick, cleared where `schedule()` selects another
-    /// thread ([`clear_owed_slice`](Self::clear_owed_slice)), so it names the
+    /// Written by this CPU's tick, cleared where `schedule()` selects a thread,
+    /// the same one too ([`clear_owed_slice`](Self::clear_owed_slice)), so it names the
     /// running thread or none, and taken at a return to user mode
     /// ([`takes_owed_slice`](Self::takes_owed_slice)); every access is this
     /// CPU's with interrupts masked. Never dereferenced: it is compared with
@@ -1457,14 +1458,23 @@ pub struct PerCpuScheduler
     /// [`dequeue_highest`](Self::dequeue_highest), null when it took no thread
     /// from there, and cleared
     /// ([`record_direct_pass`](Self::record_direct_pass)) where `schedule()`
-    /// switches to a passed thread without a dequeue, and by a raise of the
-    /// thread it names, on any CPU ([`end_tail_pick`](Self::end_tail_pick)), so
-    /// it names `current` exactly when the dispatch that made `current` took it
-    /// from the tail and no raise since has lengthened its turn: it
-    /// then runs a turn of its own that its slice bounds at the quantum the
-    /// threads behind it counted. Read under `lock` by the tick and a
-    /// hand-back. Never dereferenced: it is compared with a thread.
+    /// switches to a passed thread without a dequeue, so it names `current`
+    /// exactly when the dispatch that made `current` took it from the tail,
+    /// whatever its level since. Read under `lock` by a hand-back, which returns
+    /// the thread there ([`enqueue_handed_back`](Self::enqueue_handed_back)),
+    /// and, with `pick_raised`, by the tick. Never dereferenced: it is compared
+    /// with a thread.
     tail_pick: AtomicPtr<ThreadControlBlock>,
+
+    /// Whether the thread `tail_pick` names was raised since the dispatch that
+    /// took it: set under `lock` by the raise, on any CPU
+    /// ([`end_tail_exemption`](Self::end_tail_exemption)), and cleared where a
+    /// dispatch names a thread in `tail_pick`, so it means nothing while that is
+    /// null. A thread taken from the tail and not raised runs a turn of its own
+    /// that its slice bounds at the quantum the threads behind it counted, so the
+    /// tick exempts it from a due tail thread
+    /// ([`fair_tick`](Self::fair_tick)).
+    pick_raised: AtomicBool,
 }
 
 #[expect(
@@ -1515,6 +1525,7 @@ impl PerCpuScheduler
             slice_owed: AtomicPtr::new(core::ptr::null_mut()),
             fair_clock: AtomicU64::new(0),
             tail_pick: AtomicPtr::new(core::ptr::null_mut()),
+            pick_raised: AtomicBool::new(false),
         }
     }
 
@@ -1719,9 +1730,9 @@ impl PerCpuScheduler
     /// (core/kernel/docs/scheduler.md § Timer-Driven Preemption):
     ///
     /// - for a due tail thread, unless `current` was taken from the tail
-    ///   (`tail_pick`) and ran the tick on a turn or slice of its own, which its
-    ///   slice bounds at the quantum it was counted at. `charge` says whose turn
-    ///   the tick was charged to;
+    ///   (`tail_pick`), was not raised since (`pick_raised`) and ran the tick on
+    ///   a turn or slice of its own, which its slice bounds at the quantum it was
+    ///   counted at. `charge` says whose turn the tick was charged to;
     /// - for a passed thread, or one a pass counts as passed, once `current` has
     ///   run its quantum, whoever's turns it ran on: a thread that serves its
     ///   callers on their turns charges its slice nothing.
@@ -1764,9 +1775,19 @@ impl PerCpuScheduler
         {
             return true;
         }
-        let counted = charge != TickCharge::Callers
-            && core::ptr::eq(self.tail_pick.load(Ordering::Relaxed), current);
+        let counted = charge != TickCharge::Callers && core::ptr::eq(self.exempt_pick(), current);
         !counted && queue.at_tail.due(clock)
+    }
+
+    /// The thread `tail_pick` names while the tick exempts it from a due tail
+    /// thread, null once it was raised (`pick_raised`). The caller holds `lock`.
+    fn exempt_pick(&self) -> *mut ThreadControlBlock
+    {
+        if self.pick_raised.load(Ordering::Relaxed)
+        {
+            return core::ptr::null_mut();
+        }
+        self.tail_pick.load(Ordering::Relaxed)
     }
 
     /// Name `word` as this CPU's `PerCpuData::return_work`. Called once per
@@ -1923,9 +1944,13 @@ impl PerCpuScheduler
     /// links first there with the due point it had, behind the passes made since
     /// the claim and ahead of a tail thread linked later and due earlier. Any
     /// other links at the head of the level's run queue, first of the passes in
-    /// the fair queue, ahead of a pass made since. A thread that gave way is never
-    /// handed back: this CPU linked it as its outgoing thread, whose registers the
-    /// switch saves before the next dispatch. A displacement request that named
+    /// the fair queue, ahead of a pass made since. One whose level changed since
+    /// the claim, `priority` being no longer the level the dispatch recorded for
+    /// it (`current_level`), links at the tail of its new level's queue, as the
+    /// change would have moved it had it been queued ([`relink`](Self::relink)):
+    /// neither its place nor its due point is its new level's. A thread that gave
+    /// way is never handed back: this CPU linked it as its outgoing thread, whose
+    /// registers the switch saves before the next dispatch. A displacement request that named
     /// `tcb` meanwhile dies with the claim: the caller names the idle thread under
     /// the same hold (`sched::set_running`).
     ///
@@ -1935,10 +1960,16 @@ impl PerCpuScheduler
     #[track_caller]
     pub unsafe fn enqueue_handed_back(&self, tcb: *mut ThreadControlBlock, priority: u8) -> bool
     {
-        let from_tail = super::is_fair_level(priority)
+        // Only this CPU records its running level, at the dispatch and at a
+        // return to user mode, so in the claim it is the claimed thread's as the
+        // dispatch found it.
+        let end = if priority != self.current_level()
+        {
+            QueueEnd::Tail
+        }
+        else if super::is_fair_level(priority)
             && core::ptr::eq(self.current(), tcb)
-            && core::ptr::eq(self.tail_pick.load(Ordering::Relaxed), tcb);
-        let end = if from_tail
+            && core::ptr::eq(self.tail_pick.load(Ordering::Relaxed), tcb)
         {
             QueueEnd::TailHead
         }
@@ -2458,6 +2489,7 @@ impl PerCpuScheduler
             Part::Tail =>
             {
                 queue.at_tail.leave_first(tcb);
+                self.pick_raised.store(false, Ordering::Relaxed);
                 tcb
             }
             Part::GaveWay =>
@@ -2570,8 +2602,9 @@ impl PerCpuScheduler
         self.post_preempt();
     }
 
-    /// Clear the displacement request: `current` changes, under `lock`, and a
-    /// request named the thread it held (`sched::set_running`).
+    /// Clear the displacement request: `schedule()` selects a thread, under
+    /// `lock`, and a request named the thread `current` held before
+    /// (`fair::settle_requests`).
     #[inline]
     pub fn clear_displacement(&self)
     {
@@ -2662,8 +2695,8 @@ impl PerCpuScheduler
         !named.is_null() && core::ptr::eq(named, current)
     }
 
-    /// Clear the owed slice: `current` changes, under `lock`, and the debt
-    /// named the thread it held (`sched::set_running`).
+    /// Clear the owed slice: `schedule()` selects a thread, under `lock`, and the
+    /// debt named the thread `current` held before (`fair::settle_requests`).
     #[inline]
     pub fn clear_owed_slice(&self)
     {
@@ -3025,21 +3058,22 @@ impl PerCpuScheduler
         true
     }
 
-    /// Forget that this CPU took `tcb` from the fair queue's tail (`tail_pick`),
-    /// for a thread whose level is raised while it runs here, or between the
-    /// dequeue that took it and its dispatch flip: the threads behind it counted
-    /// a turn at the lower level, so a due one displaces it at a tick, as it
-    /// does a passed thread (core/kernel/docs/scheduler.md § Run Queue
-    /// Structure, "The due point"). No-op when the pick names another thread.
+    /// End the exemption of `tcb`, taken from the fair queue's tail
+    /// (`tail_pick`), from a due tail thread, for a thread whose level is raised
+    /// while it runs here, or between the dequeue that took it and its dispatch
+    /// flip: the threads behind it counted a turn at the lower level, so a due
+    /// one displaces it at a tick, as it does a passed thread
+    /// (core/kernel/docs/scheduler.md § Run Queue Structure, "The due point").
+    /// The pick still names it, for a hand-back. No-op when the pick names
+    /// another thread.
     ///
     /// # Safety
     /// The caller holds `self.lock`.
-    pub unsafe fn end_tail_pick(&self, tcb: *mut ThreadControlBlock)
+    pub unsafe fn end_tail_exemption(&self, tcb: *mut ThreadControlBlock)
     {
         if core::ptr::eq(self.tail_pick.load(Ordering::Relaxed), tcb)
         {
-            self.tail_pick
-                .store(core::ptr::null_mut(), Ordering::Relaxed);
+            self.pick_raised.store(true, Ordering::Relaxed);
         }
     }
 
@@ -3418,7 +3452,7 @@ impl PerCpuScheduler
                 .flat_map(|q| threads(&queues[q]))
                 .collect(),
             ran: self.current_ran.load(Ordering::Relaxed),
-            from_tail: self.tail_pick.load(Ordering::Relaxed),
+            from_tail: self.exempt_pick(),
             displaces: self.displace.load(Ordering::Relaxed),
             owes: self.slice_owed.load(Ordering::Relaxed),
         }
@@ -4824,6 +4858,74 @@ mod tests
         }
     }
 
+    // Defect caught: a thread claimed from the tail and handed back undispatched
+    // whose level changed in between returned as a pass (a raise cleared the
+    // record that it came from the tail), ahead of a caller passed meanwhile, or
+    // first at the tail with a due point its new quantum does not count.
+    #[test]
+    fn a_thread_whose_level_changed_in_its_claim_is_handed_back_to_the_tail()
+    {
+        for to in [15, 5, RT_PRIORITY_MIN]
+        {
+            let sched = PerCpuScheduler::new();
+            let (x, y, pass) = (fair_tcb(10), fair_tcb(10), fair_tcb(10));
+            assert!(tail(&sched, x));
+            assert!(tail(&sched, y));
+            assert_eq!(deq(&sched), x);
+            sched.set_current(x);
+            assert!(front(&sched, pass));
+            if to > 10
+            {
+                // SAFETY: single-threaded test, which owns `sched`.
+                unsafe { sched.end_tail_exemption(x) };
+            }
+            // SAFETY: single-threaded test; x is a live TCB.
+            unsafe { (*x).priority.store(to, Ordering::Relaxed) };
+            // SAFETY: as above; x is the current thread, unlinked.
+            assert!(unsafe { sched.enqueue_handed_back(x, to) });
+            sched.set_current(core::ptr::null_mut());
+            let order = if to == RT_PRIORITY_MIN
+            {
+                [x, pass, y]
+            }
+            else
+            {
+                [pass, y, x]
+            };
+            for next in order
+            {
+                assert_eq!(deq(&sched), next, "level {to}");
+            }
+        }
+    }
+
+    // Defect caught: a thread claimed from the tail, raised and lowered back
+    // before its hand-back, returned as a pass.
+    #[test]
+    fn a_thread_raised_and_lowered_back_in_its_claim_returns_first_at_the_tail()
+    {
+        let sched = PerCpuScheduler::new();
+        let (x, y, pass) = (fair_tcb(10), fair_tcb(10), fair_tcb(10));
+        assert!(tail(&sched, x));
+        assert!(tail(&sched, y));
+        assert_eq!(deq(&sched), x);
+        sched.set_current(x);
+        // SAFETY: single-threaded test, which owns `sched`.
+        unsafe { sched.end_tail_exemption(x) };
+        assert!(front(&sched, pass));
+        // SAFETY: as above; x is the current thread, unlinked.
+        assert!(unsafe { sched.enqueue_handed_back(x, level(x)) });
+        sched.set_current(core::ptr::null_mut());
+        for next in [pass, x, y]
+        {
+            assert_eq!(deq(&sched), next);
+        }
+        // The next dispatch from the tail exempts the thread it takes again.
+        assert!(tail(&sched, x));
+        assert_eq!(deq(&sched), x);
+        assert!(core::ptr::eq(sched.exempt_pick(), x));
+    }
+
     // Defects caught (PR #2044's review at 77b46d07c): a dispatch from an RT
     // queue left the tail pick of an earlier dispatch, and a tail link while
     // the idle thread is current, before `schedule()` records its level,
@@ -5116,7 +5218,7 @@ mod tests
         // Raised to 20 since the dequeue; picked carries a slice of 20 from a
         // turn at 20 before it was lowered.
         // SAFETY: single-threaded test, which owns `sched`.
-        unsafe { sched.end_tail_pick(picked) };
+        unsafe { sched.end_tail_exemption(picked) };
         sched.set_current_level(20);
         let ran = ticks_until_it_leaves(&sched, picked, 20);
         // It leaves at the tick past behind's due point: one turn and a tick.
@@ -5139,11 +5241,8 @@ mod tests
         assert_eq!(ticks_until_it_leaves(&sched, picked, 2), 2);
         // A raise of a thread it did not take leaves the pick.
         // SAFETY: as above.
-        unsafe { sched.end_tail_pick(behind) };
-        assert!(core::ptr::eq(
-            sched.tail_pick.load(Ordering::Relaxed),
-            picked
-        ));
+        unsafe { sched.end_tail_exemption(behind) };
+        assert!(core::ptr::eq(sched.exempt_pick(), picked));
     }
 
     // Defect caught (#1609, the x86_64 ktest boot of PR #2044 at 902789828,

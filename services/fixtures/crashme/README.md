@@ -157,15 +157,16 @@ stall more in the second case, is killed and the phase panics.
 - Resume: the filler keeps memory critical for 1000 ms after `full`. It asserts that the filler
   exits with a success, that `oom-touch` exits with a success, and that its line is `touched
   held_ms=<ms>` with at least 500 ms.
-- Timeout: the filler keeps memory critical until `oom-touch`, `oom-handle` and `oom-copy` have
-  ended, and the phase then kills it, since an oomd stop that frees memory ends the hold it finds
-  and the fixture's next access is held anew. It asserts that the filler was still running then;
-  that `oom-touch` died of a fault, its exit reason in the fault range, at least the stall after it
-  was told to write, and that a crash report names an address of its region; that `oom-handle` exits
-  with a success, having received the fault at least the stall after its write with one of memmgr's
-  codes for want of memory; that `oom-copy` exits with a success, its call having failed with
-  `InvalidAddress` no sooner; and that no core is new in `/data/machine/crash`, since memory was
-  still critical.
+- Timeout: the filler keeps memory critical until `oom-touch`, and after it `oom-handle` and
+  `oom-copy`, have ended, and the phase then kills it, since an oomd stop that frees memory ends the
+  hold it finds and the fixture's next access is held anew. The other two are told to write once
+  `oom-touch` has died, since an exit of theirs frees memory, and a core is then allowed. It asserts
+  that the filler was still running then; that `oom-touch` died of a fault, its exit reason in the
+  fault range, at least the stall after it was told to write, and that a crash report names an
+  address of its region; that `oom-handle` exits with a success, having received the fault at least
+  the stall after its write with one of memmgr's codes for want of memory; that `oom-copy` exits
+  with a success, its call having failed with `InvalidAddress` no sooner; and that no core is new in
+  `/data/machine/crash`, since memory was still critical.
 
 ### `crashd_hold_share`
 

@@ -423,6 +423,10 @@ fn start_toucher(phase: &str, query: u64, mode: &str) -> Faulter
 /// - `oom-copy`, whose fault is a kernel copy's, has its syscall fail with
 ///   `InvalidAddress` no sooner, and its thread lives.
 ///
+/// `oom-touch` goes first, and the other two once it has died: a fixture's exit
+/// frees its pages, and one between the end of `oom-touch`'s hold and its
+/// report would lift the level, so the crash service would write the core.
+///
 /// oomd stops its candidates while the level reads `CRITICAL`, a grace and
 /// then a cooldown apart, and a stop that frees memory ends the hold it finds;
 /// the fixture's next access is then held anew. The filler therefore keeps the
@@ -447,10 +451,10 @@ fn check_endings(caps: &Caps, phase: &str, stall: Duration)
     let mut filler = start_filler(up, phase, u64::try_from(fill_ms).unwrap_or(u64::MAX));
     let start = Instant::now();
     toucher.go();
-    handler.go();
-    copier.go();
     let died = toucher.finish(bound);
     let died_after = start.elapsed();
+    handler.go();
+    copier.go();
     let own_exit = handler.finish(bound);
     let copy_exit = copier.finish(bound);
     let filling = filler.try_wait().expect("try_wait").is_none();

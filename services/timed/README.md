@@ -78,8 +78,10 @@ bound (§ Startup Sequence), timed logs it, enters a degraded state and replies
    spawner's bootstrap round.
 2. `devmgr.QUERY_DEVICE` from ordinal 0, past each `WITHDRAWN` ordinal
    (`ipc::first_device_from_within`) → `READ_AUTHORITY`-badged SEND on the per-board RTC
-   driver bound by devmgr. A query that finds no driver waits for devmgr's drivers-directory pass
-   and its settle, so the whole walk is given `RTC_RESOLVE_BOUND` (60 s).
+   driver bound by devmgr. A query that finds no driver waits for devmgr's drivers-directory job:
+   up to three readings of the platform description tables, one of which can be what describes the
+   RTC, the drivers-directory pass, and its settle. So the whole walk is given `RTC_RESOLVE_BOUND`
+   (266 s), the sum of those steps' own bounds with room for 8 drivers slow to take their resources.
 3. `rtc_driver.RTC_GET_EPOCH_TIME` → `rtc_us` (Unix-epoch us), within `RTC_READ_TIMEOUT_MS` (5 s).
    A reply that is not one time and nothing else is a failed read, its capabilities deleted
    (`ipc::reply::take`).

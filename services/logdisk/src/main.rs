@@ -37,6 +37,14 @@ const FAILED: u8 = 1;
 /// of milliseconds, which the sink then follows from the oldest entry.
 const RESUBSCRIBE_PAUSE: Duration = Duration::from_millis(10);
 
+/// How long logdisk waits for timed's answer to its one read of the wall
+/// clock, in milliseconds. timed answers nothing before devmgr has served the
+/// RTC's driver or timed's own bound on that has passed, which can be minutes
+/// when devmgr hangs, and no line reaches the disk meanwhile. A healthy boot
+/// under full emulation has the answer within about 11 s of its start, a third
+/// of the bound.
+const WALL_CLOCK_TIMEOUT_MS: u32 = 30_000;
+
 fn main() -> ExitCode
 {
     let [follow, timed] = bootstrap();
@@ -116,14 +124,18 @@ fn uptime_us() -> u64
 /// The boot wall offset, the wall time less the uptime of the same instant,
 /// from one `GET_WALL_TIME` on `timed` (`0`: absent), as logd reads it
 /// (services/logd/docs/sinks.md § Wall time); `None` while timed knows no
-/// wall time or the call fails. The SEND is deleted after the call.
+/// wall time, or when the call fails or is not answered within
+/// [`WALL_CLOCK_TIMEOUT_MS`]. The SEND is deleted after the call.
 fn wall_offset(timed: u64) -> Option<u64>
 {
     if timed == 0
     {
         return None;
     }
-    let reply = call_on(timed, &IpcMessage::new(ipc::timed_labels::GET_WALL_TIME));
+    let request = IpcMessage::new(ipc::timed_labels::GET_WALL_TIME);
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+    let reply = unsafe { ipc::ipc_call_timeout(timed, &request, ipc_buf, WALL_CLOCK_TIMEOUT_MS) };
     let uptime = uptime_us();
     let _ = syscall::cap_delete(timed);
     match reply

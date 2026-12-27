@@ -679,7 +679,9 @@ format with that field ([logdisk](../../logdisk/README.md) § Configuration).
   `log_sink`).
 - A helper thread of logd calls `timed_labels::GET_WALL_TIME` once, with no bound, and stores the
   boot wall offset, the wall time less the uptime of the same instant (`read_wall_clock`), then
-  deletes the SEND. timed answers from memory; its own log calls are served by logd's owner
+  deletes the SEND. timed answers from memory once it has read the RTC or given up on it, which
+  can take minutes while devmgr serves no RTC driver
+  ([services/timed/README.md](../../timed/README.md)); its own log calls are served by logd's owner
   thread, which waits on no call of logd's, so the call cannot deadlock. Neither the owner thread
   nor the main thread calls timed.
 - On the answer, logd logs one notice line giving the wall time and the uptime it corresponds to,
@@ -690,7 +692,8 @@ format with that field ([logdisk](../../logdisk/README.md) § Configuration).
   the offset stays unknown and nothing is logged.
 - Until the offset is known, a sink that shows wall time shows uptime (console) or `-` (rfc5424).
   A restarted logd reads the offset again.
-- An external sink reads the offset from timed itself, through a `timed` seed of its own recipe.
+- An external sink reads the offset from timed itself, through a `timed` seed of its own recipe,
+  and bounds the call when it writes nothing before the answer, as logdisk does (30 s).
 
 ---
 

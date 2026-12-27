@@ -11,6 +11,9 @@
 //! clock, and serves [`timed_labels::GET_WALL_TIME`] from `offset +
 //! system_info(ElapsedUs)` thereafter.
 
+use ipc::bootstrap::ROUNDS_BOUND_MS;
+use ipc::devmgr_labels::SETTLE_TIMEOUT_MS;
+use ipc::fs_labels::FS_ANSWER_TIMEOUT_MS;
 use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
 use ipc::timed_labels::Op;
@@ -19,12 +22,34 @@ use std::os::seraph::startup_info;
 use std::time::{Duration, Instant};
 use syscall_abi::SystemInfoType;
 
-/// The bound on devmgr's answers to the whole walk of the `rtc` class. An
-/// honest answer can be slow: a query that finds no driver waits for devmgr's
-/// drivers-directory pass and its settle. The bound is above a listing of the
-/// directory and a settle that both run to their own bounds (devmgr's
-/// `LIST_TIMEOUT`, 30 s, and `SETTLE_TIMEOUT`, 10 s).
-const RTC_RESOLVE_BOUND: Duration = Duration::from_secs(60);
+/// The longest devmgr's listing of one directory lasts (its `LIST_TIMEOUT`).
+const DIR_LISTING_MS: u64 = 3 * FS_ANSWER_TIMEOUT_MS as u64;
+
+/// The listings of devmgr's drivers-directory job: at most 3 of the platform
+/// description tables' directory (its `TABLE_READINGS`), one of which can be
+/// what tells it of the RTC, and one of the drivers directory.
+const DIR_LISTINGS: u64 = 4;
+
+/// The file server's answers the job waits for beside the listings: the walk
+/// to and the read of a table, and of the drivers directory's index.
+const FILE_ANSWERS: u64 = 4;
+
+/// The drivers whose bootstrap rounds the bound leaves time for, each to the
+/// rounds' own bound. No constant bounds how many the job starts; a driver
+/// that lives asks for its rounds in milliseconds.
+const SLOW_DRIVERS: u64 = 8;
+
+/// The bound on devmgr's answers to the whole walk of the `rtc` class: 266 s.
+/// An honest answer can be slow, since a query that finds no driver waits for
+/// devmgr's whole drivers-directory job. The bound is the sum of what that
+/// job's steps may take, so timed gives up on a devmgr that has failed and not
+/// on one whose disk is slow.
+const RTC_RESOLVE_BOUND: Duration = Duration::from_millis(
+    DIR_LISTINGS * DIR_LISTING_MS
+        + FILE_ANSWERS * FS_ANSWER_TIMEOUT_MS as u64
+        + SLOW_DRIVERS * ROUNDS_BOUND_MS
+        + SETTLE_TIMEOUT_MS,
+);
 
 /// The bound on the RTC driver's answer to the one read of its clock. A
 /// driver answers in milliseconds, and one whose clock is stuck answers

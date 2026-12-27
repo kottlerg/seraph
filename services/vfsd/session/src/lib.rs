@@ -70,8 +70,8 @@ const _: () = assert!(
 );
 
 /// The node id of a session's anchor 0 on the session endpoint; anchor `i`
-/// is `ANCHOR_BASE + i`. It lies above every index vfsd's synthetic tree
-/// reaches, which grows by one node per installed path component.
+/// is `ANCHOR_BASE + i`. It lies above every node id of vfsd's synthetic tree,
+/// which vfsd asserts.
 pub const ANCHOR_BASE: u64 = 1 << 39;
 
 /// The bytes of one anchor's record: the held cap, the rights, the path's

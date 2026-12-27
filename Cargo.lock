@@ -1552,6 +1552,8 @@ dependencies = [
 name = "vfsd-root-backend"
 version = "0.1.7"
 dependencies = [
+ "fatfs-parse",
+ "ipc",
  "namespace-protocol",
  "restart-budget",
 ]

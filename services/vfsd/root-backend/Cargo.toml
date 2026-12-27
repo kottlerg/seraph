@@ -8,10 +8,16 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The messages of a request relayed to the root filesystem.
+ipc = { path = "../../../shared/ipc" }
 namespace-protocol = { path = "../../../shared/namespace-protocol" }
 # The windowed restart budget the tree keeps for each mount whose driver vfsd
 # restarts.
 restart-budget = { path = "../../../shared/restart-budget" }
+
+[dev-dependencies]
+# fatfs's own name matching, against which the spelling rule is tested.
+fatfs-parse = { path = "../../fs/fat/fat-parse" }
 
 [lints]
 workspace = true

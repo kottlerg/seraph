@@ -30,6 +30,7 @@
 //! the path falls through to the root filesystem as after an unmount. The root
 //! mount is never restarted: its loss ends vfsd (`watch::root_lost`).
 
+use namespace_protocol::NodeId;
 use root_backend::Mount;
 
 use crate::{VfsdRuntime, driver, grants};
@@ -43,7 +44,7 @@ pub fn now_ns() -> u64
     u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Restart the driver of the mount at node `idx`, whose restart the watch
+/// Restart the driver of the mount at `node`, whose restart the watch
 /// thread began, `dead` being the dead driver's record.
 ///
 /// On the watch thread: cut off the dead driver's partition grant
@@ -58,7 +59,7 @@ pub fn now_ns() -> u64
 /// grant (`grants::make`), and the restart abandoned when it fails again, so
 /// no new driver takes the partition while an earlier holder's region may be
 /// live. A thread that cannot be started abandons the restart here.
-pub fn restart_mount(rt: &'static VfsdRuntime, idx: u32, dead: &Mount, ipc_buf: *mut u64)
+pub fn restart_mount(rt: &'static VfsdRuntime, node: NodeId, dead: &Mount, ipc_buf: *mut u64)
 {
     grants::end(rt, crate::place_of(dead), dead.grant, ipc_buf);
     driver::teardown_driver(dead.endpoint);
@@ -68,35 +69,35 @@ pub fn restart_mount(rt: &'static VfsdRuntime, idx: u32, dead: &Mount, ipc_buf: 
     let kept = *dead;
     let spawned = std::thread::Builder::new()
         .name("vfsd-restart".into())
-        .spawn(move || respawn(rt, idx, &kept));
+        .spawn(move || respawn(rt, node, &kept));
     if spawned.is_err()
     {
         std::os::seraph::log!(critical: "restart: thread not started");
-        abandon(rt, idx, ipc_buf);
+        abandon(rt, node);
     }
 }
 
-/// Start a new driver for the mount at node `idx` and end its restart; on
+/// Start a new driver for the mount at `node` and end its restart; on
 /// the restart's own thread. `dead` is the dead driver's record, whose disk
 /// and partition the new driver takes over through a new grant. A driver
 /// that does not start ([`start_driver`]) abandons the restart.
-fn respawn(rt: &'static VfsdRuntime, idx: u32, dead: &Mount)
+fn respawn(rt: &'static VfsdRuntime, node: NodeId, dead: &Mount)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     if ipc_buf.is_null()
     {
         std::os::seraph::log!(error: "restart thread has no registered IPC buffer");
-        abandon_without_walk(rt, idx);
+        abandon(rt, node);
         return;
     }
-    match start_driver(rt, idx, dead, ipc_buf)
+    match start_driver(rt, node, dead, ipc_buf)
     {
-        Some((path, fatfs, grant)) => land(rt, idx, &path, &fatfs, grant, dead, ipc_buf),
-        None => abandon(rt, idx, ipc_buf),
+        Some((path, fatfs, grant)) => land(rt, node, &path, &fatfs, grant, dead, ipc_buf),
+        None => abandon(rt, node),
     }
 }
 
-/// Start the new driver of the mount at node `idx`, at its path, which the
+/// Start the new driver of the mount at `node`, at its path, which the
 /// driver's `argv` names as a mount's does, from the installed
 /// `/system/services/fs/fatfs` (`driver::spawn_fatfs_driver` with no boot-module
 /// cap), on the partition cap of a new grant of `dead`'s partition, registered
@@ -107,7 +108,7 @@ fn respawn(rt: &'static VfsdRuntime, idx: u32, dead: &Mount)
 /// made for it released and the new grant cut off.
 fn start_driver(
     rt: &VfsdRuntime,
-    idx: u32,
+    node: NodeId,
     dead: &Mount,
     ipc_buf: *mut u64,
 ) -> Option<(Vec<u8>, driver::FatfsDriver, u64)>
@@ -117,7 +118,7 @@ fn start_driver(
         std::os::seraph::log!(warn: "restart: the disk was removed");
         return None;
     }
-    let path = rt.root_backend.lock().path_of(idx);
+    let path = rt.root_backend.lock().path_of(node);
     let Some(path) = path
     else
     {
@@ -158,7 +159,7 @@ fn start_driver(
     Some((path, fatfs, granted.grant))
 }
 
-/// End the restart of the mount at node `idx`, at `path`, with the started
+/// End the restart of the mount at `node`, at `path`, with the started
 /// driver `fatfs` on the new grant `grant`: its record, which keeps `grant`,
 /// replaces `dead`'s in the hold that adds its
 /// death queue to the watch set (the claim rule of `watch`), so lookups
@@ -168,7 +169,7 @@ fn start_driver(
 /// restart, the new driver torn down and the new grant cut off.
 fn land(
     rt: &VfsdRuntime,
-    idx: u32,
+    node: NodeId,
     path: &[u8],
     fatfs: &driver::FatfsDriver,
     grant: u64,
@@ -191,7 +192,7 @@ fn land(
     let landed = {
         let mut backend = rt.root_backend.lock();
         let observed = rt.watch.add(&backend, mount.death_queue);
-        let finished = observed && backend.finish_restart(idx, mount);
+        let finished = observed && backend.finish_restart(node, mount);
         if observed && !finished
         {
             rt.watch.remove(&backend, mount.death_queue);
@@ -206,7 +207,7 @@ fn land(
             critical: "restart of {shown}: the new driver is not observed"
         );
         crate::discard_driver(rt, fatfs, crate::place_of(dead), grant, ipc_buf);
-        abandon(rt, idx, ipc_buf);
+        abandon(rt, node);
         return;
     }
     if crate::watch::unmount_if_removed(rt, mount.disk, mount.death_queue, ipc_buf)
@@ -217,51 +218,19 @@ fn land(
     std::os::seraph::log!(notice: "{shown}: fs driver restarted");
 }
 
-/// Turn the restart of the mount at node `idx` into its removal: the tree
+/// Turn the restart of the mount at `node` into its removal: the tree
 /// takes it as a mount whose removal has begun
 /// (`VfsdRootBackend::abandon_restart`), and the removal ends as an
 /// unmount's does (`crate::finish_unmount`), so its path falls through to
 /// the root filesystem. The dead driver was torn down, and its partition
 /// grant cut off, when the restart began; a new grant is cut off by the step
 /// that made it.
-fn abandon(rt: &VfsdRuntime, idx: u32, ipc_buf: *mut u64)
+fn abandon(rt: &VfsdRuntime, node: NodeId)
 {
-    if take_abandoned(rt, idx)
-    {
-        crate::finish_unmount(rt, idx, ipc_buf);
-    }
-}
-
-/// [`abandon`] on a thread with no IPC buffer: the removal ends without
-/// the walk for a fall-through cap that `crate::finish_unmount` makes for a
-/// node a mount below keeps visible, which then answers its unmatched
-/// lookups `NotFound`.
-fn abandon_without_walk(rt: &VfsdRuntime, idx: u32)
-{
-    if !take_abandoned(rt, idx)
-    {
-        return;
-    }
-    let mut backend = rt.root_backend.lock();
-    let removed = backend.remove_mount(idx);
-    crate::sessions::owners_follow(rt, &backend);
-    drop(backend);
-    if removed.is_none()
-    {
-        std::os::seraph::log!(error: "restart: the abandoned removal was not under way");
-    }
-}
-
-/// Move the restart of the mount at node `idx` to a removal. `false`,
-/// logged, when no restart was under way, which only the restart's own
-/// thread ends.
-fn take_abandoned(rt: &VfsdRuntime, idx: u32) -> bool
-{
-    let abandoned = rt.root_backend.lock().abandon_restart(idx);
-    if abandoned.is_none()
+    if rt.root_backend.lock().abandon_restart(node).is_none()
     {
         std::os::seraph::log!(error: "restart: the abandoned restart was not under way");
-        return false;
+        return;
     }
-    true
+    crate::finish_unmount(rt, node);
 }

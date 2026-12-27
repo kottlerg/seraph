@@ -643,9 +643,9 @@ service executes as built, since procmgr verified it.
   (`services/devmgr/firmware/src/pci_records.rs`), the drivers a session reaches on endpoints of its
   own in vfsd (`MAX_SESSION_DRIVERS` in `services/vfsd/session/src/drivers.rs`), vfsd's sessions,
   the anchors of each and the watches of its owners directory (`MAX_SESSIONS`, `MAX_ANCHORS` and
-  `MAX_OWNER_WATCHES` in `shared/ipc/src/vfsd_labels.rs`) and its mounts (`MAX_MOUNTS` in
-  `services/vfsd/root-backend/src/lib.rs`), the watchers of a device class in devmgr
-  (`MAX_CLASS_WATCHERS`, and `MAX_HOLDER_WATCHES` of one holder,
+  `MAX_OWNER_WATCHES` in `shared/ipc/src/vfsd_labels.rs`), its mounts and the nodes of its synthetic
+  tree (`MAX_MOUNTS` and `MAX_NODES` in `services/vfsd/root-backend/src/lib.rs`), the watchers of a
+  device class in devmgr (`MAX_CLASS_WATCHERS`, and `MAX_HOLDER_WATCHES` of one holder,
   `services/devmgr/firmware/src/watchers.rs`), what memmgr keeps for a process, its regions,
   sub-nodes and memory objects, charged to the process's budget node
   (`services/memmgr/free-pool/src/budget.rs`), the crash dump procmgr holds a process for, one at a
@@ -812,9 +812,8 @@ service executes as built, since procmgr verified it.
   this attacker the most.
 - Some requests hold a service's threads or fill its records past any bound, in the fatal services
   against rule (3): hold requests in crashd
-  ([#2651](https://github.com/kottlerg/seraph/issues/2651)), and requests of procmgr
-  ([#2648](https://github.com/kottlerg/seraph/issues/2648)) and vfsd
-  ([#2671](https://github.com/kottlerg/seraph/issues/2671)).
+  ([#2651](https://github.com/kottlerg/seraph/issues/2651)) and requests of procmgr
+  ([#2648](https://github.com/kottlerg/seraph/issues/2648)).
 - A session's compromised view service chooses which verified seal of the profile's leader runs.
   sessiond checks that its answer names the app and the entry asked for, and procmgr that the seal
   states that identifier and entry; the app's directory, the root pin and the seal hash are the view

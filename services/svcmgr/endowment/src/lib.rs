@@ -83,11 +83,14 @@ pub mod caps_slot
     /// `vfsd_labels::SESSION_MINTER_TEST_BADGE`, of vfsd's session-minter kind
     /// over identity 1 (`vfsd.sessions.test`).
     pub const VFSD_SESSIONS_TEST: usize = 11;
+    /// The `SEND|GRANT` on memmgr's endpoint badged as a client badge carrying
+    /// `memmgr_labels::HOLD_AUTHORITY` (`memmgr.hold`).
+    pub const MEMMGR_HOLD: usize = 12;
 }
 
 /// Number of slots in the `CAPS` slot list: one per role in [`caps_slot`],
 /// whose roles are fixed, so the list cannot overflow.
-pub const CAPS_SLOTS: usize = 12;
+pub const CAPS_SLOTS: usize = 13;
 
 /// Number of `CAPS` rounds the slot list takes.
 pub const CAPS_ROUNDS: usize = slot_round_count(CAPS_SLOTS);
@@ -159,6 +162,8 @@ pub struct CapsRound
     pub entropy_source: u64,
     /// `SWAP_AUTHORITY`-badged `SEND|GRANT` on memmgr's endpoint, or `0`.
     pub memmgr_swap: u64,
+    /// `HOLD_AUTHORITY`-badged `SEND|GRANT` on memmgr's endpoint, or `0`.
+    pub memmgr_hold: u64,
     /// `PmuControl` source carrying `Configure`, or `0`.
     pub pmu_source: u64,
 }
@@ -181,6 +186,7 @@ impl CapsRound
         slots[caps_slot::PMU_SOURCE] = self.pmu_source;
         slots[caps_slot::VFSD_SESSIONS] = self.vfsd_sessions;
         slots[caps_slot::VFSD_SESSIONS_TEST] = self.vfsd_sessions_test;
+        slots[caps_slot::MEMMGR_HOLD] = self.memmgr_hold;
         slots
     }
 
@@ -199,6 +205,7 @@ impl CapsRound
             pmu_source: slots[caps_slot::PMU_SOURCE],
             vfsd_sessions: slots[caps_slot::VFSD_SESSIONS],
             vfsd_sessions_test: slots[caps_slot::VFSD_SESSIONS_TEST],
+            memmgr_hold: slots[caps_slot::MEMMGR_HOLD],
         }
     }
 }
@@ -661,6 +668,7 @@ mod tests
             pmu_source: 0,
             vfsd_sessions: 0,
             vfsd_sessions_test: 0,
+            memmgr_hold: 0,
         }
     }
 
@@ -680,13 +688,13 @@ mod tests
         last
     }
 
-    // The twelve slots take three rounds; each optional source, in any
+    // The thirteen slots take four rounds; each optional source, in any
     // window, round-trips present or absent.
     #[test]
     fn caps_round_trips_with_every_source_present_or_absent()
     {
-        assert_eq!(CAPS_ROUNDS, 3);
-        for mask in 0u32..1024
+        assert_eq!(CAPS_ROUNDS, 4);
+        for mask in 0u32..2048
         {
             let pick = |bit: u32, cap: u64| if mask & bit != 0 { cap } else { 0 };
             let sent = CapsRound {
@@ -698,6 +706,7 @@ mod tests
                 pmu_source: pick(128, 0x28),
                 vfsd_sessions: pick(256, 0x29),
                 vfsd_sessions_test: pick(512, 0x2a),
+                memmgr_hold: pick(1024, 0x2b),
                 ..caps_round(pick(1, 0x21), pick(2, 0x22))
             };
             assert_eq!(decode_all(&encode_caps(&sent)), Ok(Some(sent)));

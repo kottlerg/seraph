@@ -39,7 +39,11 @@ use free_pool::window::{WINDOW_CHUNKS, WindowRuns};
 use ipc::badge::{Badge, Kind, Rights};
 use ipc::gate::{Admitted, gate};
 use ipc::memmgr_labels::MemmgrOp;
-use ipc::memmgr_requests::region_ids;
+use ipc::memmgr_requests::{
+    PageFault, decode_attach, decode_event_bits, decode_grant, decode_no_lend, decode_page_fault,
+    decode_process_range, decode_range, decode_reclaim, decode_region, decode_register_pressure,
+    decode_register_process, decode_residency, decode_shrink, decode_sub_node, region_ids,
+};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 use process_abi::{PROCESS_ABI_VERSION, ProcessInfo, StartupInfo, process_info_ref};
 use syscall_abi::{
@@ -52,6 +56,7 @@ mod capture;
 mod chunk_space;
 mod disk;
 mod evict;
+mod hold;
 mod object;
 
 // memmgr's handlers grow the arena and fund its page tables from inside a
@@ -2299,12 +2304,6 @@ fn handle_request_memory_caps(
     service_ep: u64,
 )
 {
-    let arg = req.word(0);
-    // `data[0]` packs `want_pages` in its low half and the flags in its high
-    // half, so one request asks for at most `u32::MAX` pages; a larger need
-    // takes more requests.
-    let want_pages = (arg & 0xFFFF_FFFF) as u32;
-    let flags = (arg >> 32) as u32;
     let l: &mut MemLedger = held;
     // The charge node's handle is read and deleted first, so no path keeps it.
     let charge_badge = req
@@ -2312,12 +2311,13 @@ fn handle_request_memory_caps(
         .first()
         .and_then(|&cap| cap_badge(service_ep, cap));
 
-    let known = memmgr_labels::REQUIRE_CONTIGUOUS | memmgr_labels::REQUEST_CHARGE_NODE;
-    if want_pages == 0 || flags & !known != 0
+    let Some(grant) = decode_grant(req.words())
+    else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
-    }
+    };
+    let (want_pages, flags) = (grant.pages, grant.flags);
     // One reply grants at most [`GRANT_REPLY_PAGES`]: a best-effort request
     // over it gets a partial grant, which the caller completes; a contiguous
     // one cannot be split, and fails.
@@ -2581,15 +2581,13 @@ fn handle_register_process(
         .caps()
         .first()
         .and_then(|&cap| cap_badge(service_ep, cap));
-    let flags = req.word(0);
-    // The badge's rights, PHYS_CLASS and POOL_STATUS by their flags; a flag
-    // memmgr does not know is refused.
-    let Some(rights) = memmgr_labels::register_rights(flags)
+    let Some(asked) = decode_register_process(req.words())
     else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
+    let flags = asked.flags;
 
     // The new process's budget node: under the node of the process whose
     // memmgr badge `data[1]` names, or top-level for 0, or with
@@ -2599,7 +2597,7 @@ fn handle_register_process(
     // records are no parent.
     let parent = if flags & memmgr_labels::REGISTER_CHARGE_NODE == 0
     {
-        budget_parent(l, req.word(1))
+        budget_parent(l, asked.parent)
     }
     else
     {
@@ -2618,17 +2616,10 @@ fn handle_register_process(
     };
     let spec = NodeSpec {
         parent,
-        max: if flags & memmgr_labels::REGISTER_MAX == 0
-        {
-            NO_MAX
-        }
-        else
-        {
-            req.word(2)
-        },
+        max: asked.max.unwrap_or(NO_MAX),
         reserve: flags & memmgr_labels::REGISTER_RESERVE != 0,
     };
-    let Some(new_badge) = mint_process_badge(l, rights)
+    let Some(new_badge) = mint_process_badge(l, asked.rights)
     else
     {
         // Unreachable: the entropy pool is seeded before any userspace runs.
@@ -2827,9 +2818,14 @@ fn handle_process_died(held: &mut Held, req: &Request<'_>, answer: &mut Answer)
     // step that frees the state's holder links ([`retire_step`]): their
     // charge stays on the nodes until each holder releases its grants.
     //
+    // The registration of the hold's endpoint, when the process made it, goes
+    // first: its cap keeps the endpoint alive, and with it the frame the
+    // endpoint was retyped from, and no thread receives on it any more.
+    //
     // A grant the process took through a charge-only node handle, on the
     // node owner's behalf, has the derivations of its cap revoked before the
     // batch takes it back ([`revoke_owed`]), with no lock held.
+    hold::drop_of(dead_badge);
     let l: &mut MemLedger = held;
     if let Some(rec) = l.find(dead_badge)
     {
@@ -3187,31 +3183,20 @@ fn handle_query_memory_usage(l: &mut MemLedger, req: &Request<'_>, answer: &mut 
 /// rolled back, so a caller whose call was interrupted repeats it.
 fn handle_register_region(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
-    let va_base = req.word(0);
-    let len = req.word(1);
-    let prot = req.word(2);
-    let flags = req.word(3);
-
-    let known_prot = MAP_READ | MAP_WRITABLE | MAP_EXECUTABLE;
-    let wx = MAP_WRITABLE | MAP_EXECUTABLE;
-    if len == 0
-        || !va_base.is_multiple_of(PAGE_SIZE)
-        || !len.is_multiple_of(PAGE_SIZE)
-        || va_base.checked_add(len).is_none()
-        || prot & !known_prot != 0
-        || prot & wx == wx
-        || flags & !(memmgr_labels::REGION_COMMIT | memmgr_labels::REGION_NO_EVICT) != 0
+    let Some(asked) = decode_region(req.words())
+    else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
-    }
-    let commit = if flags & memmgr_labels::REGION_COMMIT == 0
+    };
+    let len = asked.range.len;
+    let commit = if asked.commit
     {
-        Commit::Uncommitted
+        Commit::Committed
     }
     else
     {
-        Commit::Committed
+        Commit::Uncommitted
     };
 
     let Some(rec) = l.find(badge_of(req))
@@ -3226,16 +3211,16 @@ fn handle_register_region(l: &mut MemLedger, req: &Request<'_>, answer: &mut Ans
         return;
     }
     let region = DemandRegion {
-        va_base,
+        va_base: asked.range.base,
         len,
-        prot,
-        evict: if flags & memmgr_labels::REGION_NO_EVICT == 0
+        prot: asked.prot,
+        evict: if asked.no_evict
         {
-            Evict::Allowed
+            Evict::Never
         }
         else
         {
-            Evict::Never
+            Evict::Allowed
         },
     };
     let mut result = l.add_region(rec, region, commit);
@@ -3331,8 +3316,13 @@ fn committed_region(l: &MemLedger, rec: NodeIdx, va_base: u64) -> Option<(NodeId
 /// caller whose call was interrupted repeats it.
 fn handle_extend_region(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
-    let va_base = req.word(0);
-    let new_len = req.word(1);
+    let Some(asked) = decode_range(req.words())
+    else
+    {
+        answer.set_status(memmgr_errors::INVALID_ARGUMENT);
+        return;
+    };
+    let (va_base, new_len) = (asked.base, asked.len);
     let Some((rec, (reg, len, high))) = l
         .find(badge_of(req))
         .and_then(|rec| committed_region(l, rec, va_base).map(|r| (rec, r)))
@@ -3346,7 +3336,7 @@ fn handle_extend_region(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answe
         answer.set_status(memmgr_errors::SUCCESS);
         return;
     }
-    if new_len < len || !new_len.is_multiple_of(PAGE_SIZE) || va_base.checked_add(new_len).is_none()
+    if new_len < len
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
@@ -3417,8 +3407,13 @@ fn handle_extend_region(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answe
 /// to repeat.
 fn handle_shrink_region(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
-    let va_base = req.word(0);
-    let new_len = req.word(1);
+    let Some(asked) = decode_shrink(req.words())
+    else
+    {
+        answer.set_status(memmgr_errors::INVALID_ARGUMENT);
+        return;
+    };
+    let (va_base, new_len) = (asked.base, asked.len);
     let Some((rec, (reg, len, _))) = l
         .find(badge_of(req))
         .and_then(|rec| committed_region(l, rec, va_base).map(|r| (rec, r)))
@@ -3427,7 +3422,7 @@ fn handle_shrink_region(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answe
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    if new_len == 0 || !new_len.is_multiple_of(CHUNK_BYTES) || new_len > len
+    if new_len > len
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
@@ -3476,8 +3471,13 @@ fn handle_shrink_region(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answe
 /// interrupted call is safe to repeat.
 fn handle_discard_range(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
-    let va = req.word(0);
-    let len = req.word(1);
+    let Some(asked) = decode_range(req.words())
+    else
+    {
+        answer.set_status(memmgr_errors::INVALID_ARGUMENT);
+        return;
+    };
+    let (va, len) = (asked.base, asked.len);
     // Check the range before the unmap, so a refused call unmaps nothing.
     let Some(rec) = l
         .find(badge_of(req))
@@ -3572,18 +3572,14 @@ fn make_resident_for_read(
 /// asks again, leaving the posted chunks not present.
 fn handle_make_resident(held: &mut Held, req: &Request<'_>, answer: &mut Answer)
 {
-    let (va, len) = (req.word(1), req.word(2));
-    let (Some(rec), Some(end)) = (held.find(req.word(0)), va.checked_add(len))
+    let asked = decode_process_range(req.words());
+    let Some((rec, asked)) = asked.and_then(|asked| Some((held.find(asked.process)?, asked)))
     else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    if len == 0
-    {
-        answer.set_status(memmgr_errors::INVALID_ARGUMENT);
-        return;
-    }
+    let (va, end) = (asked.va, asked.end);
     let aspace = held.aspace_cap(rec);
     let wants = disk::wants_registered();
     let mut at = va & !(PAGE_SIZE - 1);
@@ -3715,9 +3711,9 @@ const MAKE_PRIVATE_VISITS: u32 = 1024;
 /// (`services/memmgr/docs/ipc-interface.md` § Label 38: `MARK_NO_LEND`).
 fn handle_mark_no_lend(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
-    let step = l
-        .find(req.word(0))
-        .and_then(|rec| l.mark_no_lend(rec, req.word(1)));
+    let step = decode_no_lend(req.words())
+        .and_then(|asked| Some((l.find(asked.process)?, asked.from)))
+        .and_then(|(rec, from)| l.mark_no_lend(rec, from));
     let (done, from) = match step
     {
         Some(free_pool::NoLendStep::Done) => (1, 0),
@@ -3753,20 +3749,18 @@ fn handle_mark_no_lend(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer
 /// 39: `QUERY_RESIDENCY`).
 fn handle_query_residency(l: &MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
-    let (va, len, node) = (req.word(1), req.word(2), req.word(3));
     let nodes = NODES.load(Ordering::Relaxed);
-    let aligned = va.is_multiple_of(PAGE_SIZE) && len.is_multiple_of(PAGE_SIZE) && len != 0;
-    let (Some(rec), Some(end), true) = (
-        l.find(req.word(0)),
-        va.checked_add(len),
-        aligned && node <= nodes,
-    )
+    let asked =
+        decode_residency(req.words()).filter(|asked| asked.node.is_none_or(|node| node < nodes));
+    let Some((rec, asked)) = asked.and_then(|asked| Some((l.find(asked.process)?, asked)))
     else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    let (count, stop) = match node.checked_sub(1)
+    let va = asked.range.base;
+    let end = va.saturating_add(asked.range.len);
+    let (count, stop) = match asked.node
     {
         None => l.residency(rec, va, end, None),
         Some(node) =>
@@ -3809,18 +3803,14 @@ fn handle_query_residency(l: &MemLedger, req: &Request<'_>, answer: &mut Answer)
 /// range's end when it is all done, and the sender asks again from there.
 fn handle_make_private(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
-    let (va, len) = (req.word(1), req.word(2));
-    let (Some(rec), Some(end)) = (l.find(req.word(0)), va.checked_add(len))
+    let asked = decode_process_range(req.words());
+    let Some((rec, asked)) = asked.and_then(|asked| Some((l.find(asked.process)?, asked)))
     else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    if len == 0
-    {
-        answer.set_status(memmgr_errors::INVALID_ARGUMENT);
-        return;
-    }
+    let (va, end) = (asked.va, asked.end);
     // With no delegated address space no fault mapped anything to copy.
     let aspace = l.aspace_cap(rec);
     let mut at = va & !(PAGE_SIZE - 1);
@@ -3966,12 +3956,17 @@ fn make_page_private(
 /// region the range names).
 fn handle_unregister_region(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
-    let va_base = req.word(0);
-    let len = req.word(1);
-
-    let Some((rec, (reg, have))) = l
-        .find(badge_of(req))
-        .and_then(|rec| l.region_to_unregister(rec, va_base, len).map(|r| (rec, r)))
+    let Some(asked) = decode_range(req.words())
+    else
+    {
+        answer.set_status(memmgr_errors::INVALID_ARGUMENT);
+        return;
+    };
+    let va_base = asked.base;
+    let Some((rec, (reg, have))) = l.find(badge_of(req)).and_then(|rec| {
+        l.region_to_unregister(rec, va_base, asked.len)
+            .map(|r| (rec, r))
+    })
     else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
@@ -4116,9 +4111,12 @@ enum FaultDecline
 /// handler already received if one is bound, is declined with
 /// `FAULT_REPLY_KILL`. memmgr depends on no handler it forwards to: the
 /// reply never blocks.
+///
+/// A decline of a fault in a region of a tracked process that can be for want
+/// of memory goes through [`hold::decline`] instead, which redirects it to the
+/// hold crashd registered, if any.
 pub(crate) fn decline_fault(answer: &mut Answer, reason: FaultDecline, detail: u64)
 {
-    let word = (detail << 32) | u64::from(reason as u32);
     let label = if matches!(reason, FaultDecline::NotVm)
     {
         syscall_abi::FAULT_REPLY_KILL
@@ -4127,8 +4125,16 @@ pub(crate) fn decline_fault(answer: &mut Answer, reason: FaultDecline, detail: u
     {
         syscall_abi::FAULT_REPLY_FORWARD
     };
-    let reply = IpcMessage::builder(label).word(0, word).build();
+    let reply = IpcMessage::builder(label)
+        .word(0, decline_word(reason, detail))
+        .build();
     answer.set(reply);
+}
+
+/// The reason word of a decline for `reason` with `detail`.
+pub(crate) const fn decline_word(reason: FaultDecline, detail: u64) -> u64
+{
+    (detail << 32) | reason as u64
 }
 
 /// Admit as much of a demand fault's span of `span_pages` as the budget node of
@@ -4416,7 +4422,8 @@ fn window_class(l: &MemLedger, home: Option<u16>) -> u8
 /// preserving default segfault semantics once the exception handler, if
 /// any, has seen the fault, and a non-VM fault replies
 /// [`syscall_abi::FAULT_REPLY_KILL`]; each with the [`FaultDecline`] that
-/// refused it in data word 0 ([`decline_fault`]).
+/// refused it in data word 0 ([`decline_fault`]); one refused for want of
+/// memory goes to the registered hold instead ([`hold::decline`]).
 ///
 /// The run is recorded on its chunk's entry in the region's chunk table
 /// ([`free_pool::Ledger::back_chunk`]; reclaimed on `PROCESS_DIED` /
@@ -4436,22 +4443,23 @@ fn handle_fault(held: &mut Held, req: &Request<'_>, answer: &mut Answer)
 {
     held.set_kind(HoldKind::FaultTake);
     let l: &mut MemLedger = held;
-    if req.word(0) != syscall_abi::FAULT_KIND_VM
+    let Some(PageFault { va, access }) = decode_page_fault(req.words())
+    else
     {
         decline_fault(answer, FaultDecline::NotVm, 0);
         return;
-    }
-    let va = req.word(1);
+    };
     let page_base = va & !(PAGE_SIZE - 1);
 
-    let Some((rec, reg, region)) = fault_region(l, badge_of(req), va, answer)
+    let badge = badge_of(req);
+    let Some((rec, reg, region)) = fault_region(l, badge, va, answer)
     else
     {
         return;
     };
     // A write or fetch the region's protection refuses faults again on every
     // resume, backed or not: decline it.
-    if !region_grants(&region, req.word(2))
+    if !region_grants(&region, access)
     {
         decline_fault(answer, FaultDecline::AccessRefused, 0);
         return;
@@ -4472,7 +4480,7 @@ fn handle_fault(held: &mut Held, req: &Request<'_>, answer: &mut Answer)
     // lost chunk (§ Disk tier): memmgr reads no slot itself.
     let current = l.chunk_at(reg, page_base);
     let path = free_pool::fault_path(&current, disk::registered());
-    if disk::reply_fault(l, path, current.disk(), answer)
+    if disk::reply_fault(l, badge, path, current.disk(), answer)
     {
         return;
     }
@@ -4496,7 +4504,7 @@ fn handle_fault(held: &mut Held, req: &Request<'_>, answer: &mut Answer)
         clock.count();
         if let Err((reason, detail)) = made
         {
-            decline_fault(answer, reason, detail);
+            hold::decline(answer, badge, reason, detail);
             return;
         }
     }
@@ -4519,7 +4527,7 @@ fn handle_fault(held: &mut Held, req: &Request<'_>, answer: &mut Answer)
         }
         Err((reason, detail)) =>
         {
-            decline_fault(answer, reason, detail);
+            hold::decline(answer, badge, reason, detail);
             return;
         }
     };
@@ -4532,7 +4540,7 @@ fn handle_fault(held: &mut Held, req: &Request<'_>, answer: &mut Answer)
         span_pages = pages;
     }
     let slots = &mut answer.slots;
-    match serve_span(held, &target, &region, reg, req.word(2), span_pages, slots)
+    match serve_span(held, &target, &region, reg, access, span_pages, slots)
     {
         Ok(()) =>
         {
@@ -4541,7 +4549,7 @@ fn handle_fault(held: &mut Held, req: &Request<'_>, answer: &mut Answer)
             held.set_kind(HoldKind::FaultEnd);
             answer.set_status(syscall_abi::FAULT_REPLY_RESUME);
         }
-        Err((reason, detail)) => decline_fault(answer, reason, detail),
+        Err((reason, detail)) => hold::decline(answer, badge, reason, detail),
     }
 }
 
@@ -4625,6 +4633,8 @@ struct SharedRun
     aspace_cap: u64,
     /// The region's protection.
     prot: u64,
+    /// The base of the page accessed.
+    page_base: u64,
 }
 
 /// Serve the demand fault `req` with G held shared, marking reader slot
@@ -4646,14 +4656,18 @@ struct SharedRun
 fn shared_fault(req: &Request<'_>, answer: &mut Answer, slot: usize) -> SharedFault
 {
     if req.op() != MemmgrOp::Fault
-        || req.word(0) != syscall_abi::FAULT_KIND_VM
         || answer.cache == NODE_NULL
         || current_pressure() != PressureLevel::Normal
     {
         return SharedFault::Escalate;
     }
+    let Some(fault) = decode_page_fault(req.words())
+    else
+    {
+        return SharedFault::Escalate;
+    };
     let held = read_ledger(slot, HoldKind::FaultTake);
-    let Some(run) = record_shared(&held, req, answer)
+    let Some(run) = record_shared(&held, badge_of(req), fault, answer)
     else
     {
         return SharedFault::Escalate;
@@ -4699,11 +4713,16 @@ fn shared_fault(req: &Request<'_>, answer: &mut Answer, slot: usize) -> SharedFa
 /// of each node of the process's chain at its max, as a section's end does
 /// ([`signal_limits`]). `None` when the fault is not one a shared hold
 /// serves, or the admission refused it; nothing changed then.
-fn record_shared(l: &MemLedger, req: &Request<'_>, answer: &mut Answer) -> Option<SharedRun>
+fn record_shared(
+    l: &MemLedger,
+    badge: u64,
+    fault: PageFault,
+    answer: &mut Answer,
+) -> Option<SharedRun>
 {
-    let va = req.word(1);
-    let rec = l.find(badge_of(req))?;
-    let (reg, region) = l.region_for(rec, va)?;
+    let rec = l.find(badge)?;
+    let (reg, region) = l.region_for(rec, fault.va)?;
+    let page_base = fault.va & !(PAGE_SIZE - 1);
     // From here every decline sends the fault to an exclusive hold, which
     // takes the record and region found here ([`fault_region`]).
     answer.found = Some((rec, reg));
@@ -4714,7 +4733,7 @@ fn record_shared(l: &MemLedger, req: &Request<'_>, answer: &mut Answer) -> Optio
         return None;
     }
     let aspace_cap = l.aspace_cap(rec);
-    if !region_grants(&region, req.word(2)) || aspace_cap == 0
+    if !region_grants(&region, fault.access) || aspace_cap == 0
     {
         return None;
     }
@@ -4731,7 +4750,7 @@ fn record_shared(l: &MemLedger, req: &Request<'_>, answer: &mut Answer) -> Optio
         l.fault_shared_window(
             rec,
             reg,
-            va & !(PAGE_SIZE - 1),
+            page_base,
             answer.cache,
             &mut answer.slots,
             reserve,
@@ -4753,6 +4772,7 @@ fn record_shared(l: &MemLedger, req: &Request<'_>, answer: &mut Answer) -> Optio
         reg,
         aspace_cap,
         prot: region.prot,
+        page_base,
     })
 }
 
@@ -4817,7 +4837,7 @@ fn place_unplaced(
         aspace_cap: run.aspace_cap,
         prot: run.prot,
         span: (frame.va, end),
-        page_base: req.word(1) & !(PAGE_SIZE - 1),
+        page_base: run.page_base,
         held: 0,
         committed: None,
         charged: true,
@@ -6592,7 +6612,7 @@ fn signal_pressure(held: &mut Held, answer: &mut Answer)
 /// Register the caller's pressure Notification: `data[0]` the nonzero bits
 /// to send on a change of level, `data[1]` those to send on an opening of the
 /// draw room, `0` for none, each within the low 32 bits
-/// ([`PressureBits::from_words`]), `caps[0]` a Notification cap with Notify,
+/// ([`decode_register_pressure`]), `caps[0]` a Notification cap with Notify,
 /// (services/memmgr/docs/ipc-interface.md § Label 11). A
 /// registration replaces the caller's earlier one, whose cap is deleted, so
 /// a client holds one slot of memmgr's `CSpace` however often it registers.
@@ -6600,7 +6620,10 @@ fn signal_pressure(held: &mut Held, answer: &mut Answer)
 fn handle_register_pressure(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
     let cap = cap_of(req, 0);
-    let bits = PressureBits::from_words(req.word(0), req.word(1));
+    let bits = decode_register_pressure(req.words()).map(|asked| PressureBits {
+        level: asked.level,
+        draw_room: asked.draw_room,
+    });
     let rec = l.find(badge_of(req));
     let Some(prior) = rec
         .zip(bits)
@@ -6688,20 +6711,20 @@ const _: () = assert!(
 /// unchanged.
 fn handle_node_set_reclaim(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
-    let weight = u32::try_from(req.word(1))
-        .ok()
-        .filter(|w| (memmgr_labels::NODE_WEIGHT_MIN..=memmgr_labels::NODE_WEIGHT_MAX).contains(w));
-    let set = weight
+    let set = decode_reclaim(req.words())
         .zip(handle_of(l, badge_of(req)))
-        .and_then(|(weight, (_, s))| l.set_node_reclaim(s.node, req.word(0), weight));
-    let Some(weight) = set
+        .and_then(|(asked, (_, s))| {
+            let weight = l.set_node_reclaim(s.node, asked.floor, asked.weight)?;
+            Some((asked.floor, weight))
+        });
+    let Some((floor, weight)) = set
     else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
     let reply = IpcMessage::builder(memmgr_errors::SUCCESS)
-        .word(0, req.word(0))
+        .word(0, floor)
         .word(1, u64::from(weight))
         .build();
     answer.set(reply);
@@ -6741,8 +6764,7 @@ fn handle_create_sub_node(
                 .map_or(NODE_NULL, |r| r.budget),
         )
     };
-    let flags = req.word(1);
-    let Some(owner) = owner.filter(|_| flags & !memmgr_labels::SUB_NODE_RESERVE == 0)
+    let Some((owner, asked)) = owner.zip(decode_sub_node(req.words()))
     else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
@@ -6774,15 +6796,15 @@ fn handle_create_sub_node(
         answer.set_status(memmgr_errors::QUOTA);
         return;
     }
-    let membership = if flags & memmgr_labels::SUB_NODE_RESERVE == 0
+    let membership = if asked.reserve
     {
-        free_pool::Membership::Outside
+        free_pool::Membership::Reserve
     }
     else
     {
-        free_pool::Membership::Reserve
+        free_pool::Membership::Outside
     };
-    let h = match l.create_sub_node(owner, parent, req.word(0), key, membership)
+    let h = match l.create_sub_node(owner, parent, asked.max, key, membership)
     {
         Ok(h) => h,
         Err(NodeError::Parent) =>
@@ -6874,7 +6896,6 @@ fn handle_node_register_limit(
     let (cap, by_cap) = (cap_of(req, 0), cap_of(req, 1));
     let by_badge =
         cap_badge(service_ep, by_cap).filter(|&b| Badge::from_raw(b).kind() == Kind::CLIENT);
-    let bits = req.word(0);
     let by = by_badge.and_then(|b| l.find(b));
     let target = handle_of(l, badge_of(req)).map(|(h, _)| h);
     let (Some(h), Some(by)) = (target, by)
@@ -6884,19 +6905,20 @@ fn handle_node_register_limit(
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    if bits == 0 || !is_notify_cap(cap)
+    let Some(bits) = decode_event_bits(req.words()).filter(|_| is_notify_cap(cap))
+    else
     {
         let _ = syscall::cap_delete(cap);
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
-    }
+    };
     if !ensure_slots(l, 1)
     {
         let _ = syscall::cap_delete(cap);
         answer.set_status(memmgr_errors::TOO_MANY_PROCESSES);
         return;
     }
-    match l.set_limit(h, by, cap, bits)
+    match l.set_limit(h, by, cap, bits.get())
     {
         Ok(prior) =>
         {
@@ -7003,9 +7025,10 @@ fn handle_node_charge_handle(
 fn handle_register_donation_end(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
     let cap = cap_of(req, 0);
-    let bits = req.word(0);
     let rec = l.find(badge_of(req));
-    let Some(rec) = rec.filter(|_| bits != 0 && is_notify_cap(cap))
+    let Some((rec, bits)) = rec
+        .zip(decode_event_bits(req.words()))
+        .filter(|_| is_notify_cap(cap))
     else
     {
         let _ = syscall::cap_delete(cap);
@@ -7018,7 +7041,7 @@ fn handle_register_donation_end(l: &mut MemLedger, req: &Request<'_>, answer: &m
         answer.set_status(memmgr_errors::QUOTA);
         return;
     }
-    match l.set_donation_end(rec, cap, bits)
+    match l.set_donation_end(rec, cap, bits.get())
     {
         Ok(prior) =>
         {
@@ -7228,32 +7251,21 @@ fn handle_attach_object(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answe
 {
     // The handle's badge, read first, which deletes the cap.
     let handle = req.caps().first().map(|&cap| cap_badge(service_ep, cap));
-    let va_base = req.word(0);
-    let len = req.word(1);
-    let prot = req.word(2);
-    let first_page = req.word(3);
-    let flags = req.word(4);
-    let share = if flags & memmgr_labels::ATTACH_PRIVATE == 0
-    {
-        Share::Shared
-    }
+    let Some(asked) = decode_attach(req.words(), req.caps().len())
     else
-    {
-        Share::Private
-    };
-    if len == 0
-        || !va_base.is_multiple_of(PAGE_SIZE)
-        || !len.is_multiple_of(PAGE_SIZE)
-        || va_base.checked_add(len).is_none()
-        || prot & !(MAP_READ | MAP_WRITABLE | MAP_EXECUTABLE) != 0
-        || prot & (MAP_WRITABLE | MAP_EXECUTABLE) == MAP_WRITABLE | MAP_EXECUTABLE
-        || (handle.is_none() && prot & MAP_EXECUTABLE != 0)
-        || flags & !memmgr_labels::ATTACH_PRIVATE != 0
-        || (share == Share::Shared && prot & MAP_WRITABLE != 0)
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
+    };
+    let len = asked.range.len;
+    let share = if asked.private
+    {
+        Share::Private
     }
+    else
+    {
+        Share::Shared
+    };
     let Some(rec) = l.find(badge_of(req))
     else
     {
@@ -7294,14 +7306,14 @@ fn handle_attach_object(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answe
         return;
     }
     let region = DemandRegion {
-        va_base,
+        va_base: asked.range.base,
         len,
-        prot,
+        prot: asked.prot,
         evict: Evict::Never,
     };
     let source = Attachment {
         object,
-        first_page,
+        first_page: asked.first_page,
         share,
     };
     let reg = match attach_region(l, rec, region, source)
@@ -8107,6 +8119,8 @@ fn dispatch(held: &mut Held, req: &Request<'_>, answer: &mut Answer, boot: &Init
         MemmgrOp::SwapDone => disk::handle_done(held, req, answer),
         MemmgrOp::SwapRestore => disk::handle_restore(held, req, answer),
         MemmgrOp::SwapWanted => disk::handle_wanted(answer),
+        MemmgrOp::SwapLost => disk::handle_lost(held, answer),
+        MemmgrOp::HoldRegister => hold::handle_register(held, req, answer, ep),
         MemmgrOp::NodeSetMax => handle_node_set_max(held, req, answer),
         MemmgrOp::NodeQueryUsage => handle_node_query_usage(held, req, answer),
         MemmgrOp::NodeRegisterLimit => handle_node_register_limit(held, req, answer, ep),

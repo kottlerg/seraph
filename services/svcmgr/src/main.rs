@@ -335,6 +335,15 @@ fn publish_well_known(registry: &mut registry::Registry, caps: &service::SvcmgrC
         ipc::published_names::MEMMGR_SWAP,
         Visibility::SeedOnlyGrant,
     );
+    // memmgr.hold — memmgr's hold authority, endowed pre-badged by init
+    // (`HOLD_AUTHORITY`) with `GRANT`, which its seed keeps: the registration
+    // moves two caps to memmgr. Seed-only: crashd's recipe alone seeds it.
+    publish_endowed(
+        registry,
+        caps.memmgr_hold,
+        ipc::published_names::MEMMGR_HOLD,
+        Visibility::SeedOnlyGrant,
+    );
 
     // svcmgr — SEND on svcmgr's own service endpoint (crasher seeds it),
     // badged so no consumer holds an unbadged source it could re-badge with

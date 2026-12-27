@@ -15,6 +15,7 @@
 //! [`Arena::add_page`]. See `services/memmgr/docs/memory-pool.md`
 //! § Metadata Arena.
 
+use core::num::NonZeroU16;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use syscall_abi::{MAP_EXECUTABLE, MAP_READ, MAP_WRITABLE, PAGE_SIZE};
@@ -1193,6 +1194,10 @@ pub struct DiskNode
     /// and its tag, or a raw chunk's sealed pages.
     pub len: u32,
     pub state: DiskState,
+    /// The code a restore of the chunk on disk was declined with for want of
+    /// memory, left for the chunk's next fault
+    /// ([`crate::Ledger::take_decline`]); `None` with none left.
+    pub declined: Option<NonZeroU16>,
 }
 
 /// The payload of one arena slot.

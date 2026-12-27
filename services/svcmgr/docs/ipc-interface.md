@@ -316,21 +316,23 @@ pwrmgr's and acpid's test recipes (an svctest image or a test image), `pwrmgr.de
 ### Label 5: `STOP_CANDIDATE`
 
 Stop a supervised service for a [stop-authority](#stop-authority) holder: the shared stop label
-`stop_labels::STOP_CANDIDATE`, which svcmgr serves as the service class's stop source
-([Session Supervision § Stop Sources](../../../docs/session-supervision.md#stop-sources)). The
-service is named by the key [`LIST_CANDIDATES`](#label-6-list_candidates) lists it under: the
-`DeathTag` correlator `(instance << 32) | slot` of its table slot and the instance that runs
-([Death notification](#death-notification)), so a key names one instance and no other. svcmgr
-stops the service only when the eligibility rule allows it
-([service-definitions.md § `oom_stop`](service-definitions.md#oom_stop)) and the instance the key
-names runs. It destroys the process through the procmgr process handle it holds as the service's
-creator (`procmgr_labels::DESTROY_PROCESS`), so the authority to kill a process never leaves
-svcmgr, replies `SUCCESS`, and then routes the death as `EXIT_KILLED` (`0x2000`) through the
-service's restart policy and budget ([Restart policy](#restart-policy)), as it routes a death the
-kernel posts: an `on_failure` or `always` service restarts while its budget lasts, and a death
-past it leaves the service permanently down. The reply precedes the restart, so the holder does
-not wait on it. A death post of the destroyed instance that arrives later names the old instance
-and is dropped, and the restarted instance has a new key.
+`stop_labels::STOP_CANDIDATE`, which svcmgr serves as the service class's stop source ([Session
+Supervision § Stop Sources](../../../docs/session-supervision.md#stop-sources)). The service is
+named by the key [`LIST_CANDIDATES`](#label-6-list_candidates) lists it under: the `DeathTag`
+correlator `(instance << 32) | slot` of its table slot and the instance that runs ([Death
+notification](#death-notification)), so a key names one instance and no other. svcmgr stops the
+service only when the eligibility rule allows it ([service-definitions.md §
+`oom_stop`](service-definitions.md#oom_stop)) and the instance the key names runs. It destroys the
+process through the procmgr process handle it holds as the service's creator
+(`procmgr_labels::DESTROY_PROCESS`), so the authority to kill a process never leaves svcmgr, replies
+`SUCCESS`, and then routes the death as `EXIT_KILLED` (`0x2000`) through the service's restart
+policy and budget ([Restart policy](#restart-policy)), as it routes a death the kernel posts: an
+`on_failure` or `always` service restarts while its budget lasts, and a death past it leaves the
+service permanently down. The reply precedes the restart, so the holder does not wait on it. It
+precedes procmgr's teardown of the stopped process too: until that has run, a call on the endpoint
+the service provides can be taken by a receive the process was parked in, and fails with
+`Interrupted` when the teardown ends it. A death post of the destroyed instance that arrives later
+names the old instance and is dropped, and the restarted instance has a new key.
 
 Each refusal is logged with its reason and changes nothing. The reply labels are the stop labels'
 codes, not `svcmgr_errors`.

@@ -522,6 +522,45 @@ pub(super) fn probe_nonce(fixture: u64, phase: &str, what: &str) -> u64
     reply.word(0)
 }
 
+/// [`probe_nonce`], for the instance that follows a stopped one, within
+/// [`RESTART_WAIT_MS`]. A stop is answered before procmgr tears the process
+/// down, and until then a call can be taken by a receive the stopped instance
+/// was parked in; the teardown ends such a call with `Interrupted`, and it is
+/// made again.
+fn probe_restarted(fixture: u64, phase: &str, what: &str) -> u64
+{
+    use ipc::restart_probe_labels as probe;
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let msg = ipc::IpcMessage::new(probe::PROBE_INSTANCE);
+    let begun = std::time::Instant::now();
+    loop
+    {
+        let spent = u32::try_from(begun.elapsed().as_millis()).unwrap_or(u32::MAX);
+        let left = RESTART_WAIT_MS.saturating_sub(spent);
+        assert!(
+            left > 0,
+            "{phase}: {what}: no instance answered within {RESTART_WAIT_MS} ms"
+        );
+        // SAFETY: ipc_buf is the registered IPC buffer.
+        match unsafe { ipc::ipc_call_timeout(fixture, &msg, ipc_buf, left) }
+        {
+            Ok(reply) =>
+            {
+                assert_eq!(
+                    reply.label,
+                    probe::SUCCESS,
+                    "{phase}: {what} reply {:#x}",
+                    reply.label
+                );
+                return reply.word(0);
+            }
+            Err(e) if e == syscall_abi::SyscallError::Interrupted as i64 =>
+            {}
+            Err(e) => panic!("{phase}: {what} call failed: {e}"),
+        }
+    }
+}
+
 /// One entry of a `LIST_CANDIDATES` walk: the candidate's name, its key,
 /// its rank and the pages its subtree holds.
 #[derive(Debug)]
@@ -893,7 +932,7 @@ fn svcmgr_stop_service_phase(caps: &Caps)
         label, SUCCESS,
         "{phase}: STOP_CANDIDATE(crasher-worker) replied {label:#x}"
     );
-    let after = probe_nonce(fixture, phase, "PROBE_INSTANCE after the stop");
+    let after = probe_restarted(fixture, phase, "PROBE_INSTANCE after the stop");
     assert_ne!(
         before, after,
         "{phase}: the stopped instance still answered"

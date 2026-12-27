@@ -21,14 +21,18 @@
 //! keys, 2 for tens of thousands, and at most [`MAX_HEIGHT`]. Whoever chooses
 //! the keys therefore cannot make a lookup dear, and the index needs no secret
 //! to prevent it, so a lookup costs the same in every boot. An insert or a
-//! removal moves the entries above its place in one node, and splits or merges
-//! at most one node a level: no operation touches the whole index.
+//! removal moves the entries above its place in one node, and splits, merges or
+//! evens out at most one node a level: no operation touches the whole index.
 //!
-//! **Pages.** A node split takes a page, so [`KeyIndex::reserve`] takes ahead
-//! what the next insert can need. A removal merges a node with a neighbour
-//! under the same parent when one page holds both, so keys chosen to leave few
-//! in each node do not keep pages in use; a node given up is reused by a later
-//! split, and no page goes back to the source.
+//! **Pages.** Every node but the root holds at least [`MIN_USED`] entries,
+//! whatever keys were inserted and removed: a split leaves that many in both
+//! halves, and a removal that leaves fewer merges the node with a neighbour
+//! under the same parent, or, when one page does not hold both, moves entries
+//! over from it. So the height follows from the entries alone
+//! ([`MAX_HEIGHT`]), and an entry takes at most about 16 bytes of the nodes in
+//! use. A node split takes a page, so [`KeyIndex::reserve`] takes ahead what
+//! the next insert can need; a node given up is reused by a later split, and no
+//! page goes back to the source.
 
 use fs_session::paged::{PageSource, PagedWords, USE_WORDS};
 
@@ -58,11 +62,22 @@ pub const FANOUT: usize = USE_WORDS;
 /// Entries a full node keeps when it splits; the new node takes the rest.
 const SPLIT_AT: usize = FANOUT / 2;
 
-/// Most levels of the tree. A level is added when a root of [`FANOUT`] children
-/// splits, and removals merge thin nodes, which keeps a third of a node's words
-/// in use on average, so a fifth level needs far more entries than there are
-/// values.
-pub const MAX_HEIGHT: usize = 4;
+/// Fewest entries of a node other than the root.
+const MIN_USED: usize = FANOUT / 2;
+
+/// Both halves of a split hold the minimum, and so do two nodes evened out,
+/// which together hold more than one node does.
+const _: () = assert!(SPLIT_AT >= MIN_USED && FANOUT - SPLIT_AT >= MIN_USED);
+
+/// Most entries an index holds: one for each value.
+pub const MAX_LEN: usize = MAX_VALUE as usize + 1;
+
+/// Most levels of the tree. A root above the leaves has two children at least,
+/// and every node below it [`MIN_USED`] entries, so a level more would hold
+/// more than [`MAX_LEN`] entries.
+pub const MAX_HEIGHT: usize = 3;
+
+const _: () = assert!(MAX_HEIGHT == 3 && 2 * MIN_USED * MIN_USED * MIN_USED > MAX_LEN);
 
 /// Words moved between two nodes at a time, through a buffer on the stack.
 const MOVE_WORDS: usize = 32;
@@ -210,9 +225,14 @@ impl KeyIndex
 
     /// Take the pages the next insert can need, whatever its key: that
     /// [`Self::insert`] then takes none and does not fail for one. `false`, with
-    /// no entry changed, when the source refuses a page.
+    /// no entry changed, when the index holds [`MAX_LEN`] entries or the source
+    /// refuses a page.
     pub fn reserve<S: PageSource>(&mut self, source: &mut S) -> bool
     {
+        if self.len >= MAX_LEN
+        {
+            return false;
+        }
         // The first insert makes the root. Later, a node is full only when the
         // index holds that many entries, and a split of every level makes one
         // node each and a new root.
@@ -234,7 +254,7 @@ impl KeyIndex
 
     /// Add an entry for `key`, which has none, of `value`. `false`, with no
     /// entry changed, when the key or the value is too large, `key` has an
-    /// entry, or the source refuses a page.
+    /// entry, the index holds [`MAX_LEN`] entries, or the source refuses a page.
     pub fn insert<S: PageSource>(&mut self, source: &mut S, key: u64, value: u32) -> bool
     {
         if key >> KEY_BITS != 0
@@ -300,15 +320,11 @@ impl KeyIndex
         let (leaf, after) = *path.first()?;
         self.remove_word(source, leaf, after.checked_sub(1)?);
         self.len = self.len.saturating_sub(1);
-        // Merge up the path, while a merge takes an entry from the parent.
+        // Refill up the path, while a merge takes an entry from the parent.
         for level in 1..self.height
         {
             let (parent, after) = *path.get(level)?;
-            let at = after.saturating_sub(1);
-            if !self.merge(source, parent, at)
-                && !at
-                    .checked_sub(1)
-                    .is_some_and(|before| self.merge(source, parent, before))
+            if !self.refill(source, parent, after.saturating_sub(1))
             {
                 break;
             }
@@ -454,31 +470,79 @@ impl KeyIndex
         }
     }
 
-    /// Merge the child at position `at` of node `parent` and the next one into
-    /// the first of them, when there is a next one and one node holds both.
-    /// Whether it did, taking the next one's entry out of `parent`.
-    fn merge<S: PageSource>(&mut self, source: &mut S, parent: u32, at: usize) -> bool
+    /// Bring the child at position `at` of node `parent` back to [`MIN_USED`]
+    /// entries when it holds fewer, with the next child, or the one before it
+    /// when it is the last: merge the two into the first of them when one node
+    /// holds both, else divide their entries evenly. Whether it merged them,
+    /// taking the second's entry out of `parent`.
+    fn refill<S: PageSource>(&mut self, source: &mut S, parent: u32, at: usize) -> bool
     {
-        let after = at.saturating_add(1);
         let child = |source: &S, i: usize| {
             let word = *self.words(source, parent)?.get(i)?;
             (word != EMPTY).then(|| value_of(word))
         };
-        let (Some(left), Some(right)) = (child(source, at), child(source, after))
+        let count = |source: &S, node: u32| self.words(source, node).map_or(FANOUT, used);
+        if child(source, at).is_none_or(|node| count(source, node) >= MIN_USED)
+        {
+            return false;
+        }
+        // A node above the leaves has two children at least, so one is beside.
+        let second = if child(source, at.saturating_add(1)).is_some()
+        {
+            at.saturating_add(1)
+        }
+        else
+        {
+            at
+        };
+        let (Some(left), Some(right)) = (
+            second.checked_sub(1).and_then(|first| child(source, first)),
+            child(source, second),
+        )
         else
         {
             return false;
         };
-        let count = |source: &S, node: u32| self.words(source, node).map_or(FANOUT, used);
         let (held, more) = (count(source, left), count(source, right));
-        if held.saturating_add(more) > FANOUT
+        let both = held.saturating_add(more);
+        if both <= FANOUT
         {
-            return false;
+            self.move_words(source, (right, 0), (left, held), more);
+            self.remove_word(source, parent, second);
+            self.give_up(source, right);
+            return true;
         }
-        self.move_words(source, (right, 0), (left, held), more);
-        self.remove_word(source, parent, after);
-        self.give_up(source, right);
-        true
+        let keep = both / 2;
+        if let Some(over) = held.checked_sub(keep)
+        {
+            // The right one's unused words, more than `over`, come to its front.
+            if let Some(words) = self.words_mut(source, right)
+            {
+                words.rotate_right(over);
+            }
+            self.move_words(source, (left, keep), (right, 0), over);
+        }
+        else
+        {
+            let over = keep.saturating_sub(held);
+            self.move_words(source, (right, 0), (left, held), over);
+            if let Some(words) = self.words_mut(source, right)
+            {
+                words.rotate_left(over);
+            }
+        }
+        // The right one starts at another key now, which its parent's entry has.
+        let first = self
+            .words(source, right)
+            .and_then(|words| words.first().copied());
+        if let Some(first) = first
+            && let Some(word) = self
+                .words_mut(source, parent)
+                .and_then(|words| words.get_mut(second))
+        {
+            *word = entry(first >> VALUE_BITS, right);
+        }
+        false
     }
 
     /// Move `count` words from a node and position to another node's position,
@@ -563,7 +627,8 @@ mod tests
 
     /// Check the shape of the subtree at `node`, `level` levels above the
     /// leaves, whose keys lie in `low..high`: entries sorted and in range,
-    /// unused words at the end. Adds its entries to `out` and counts its nodes.
+    /// unused words at the end, and enough entries in every node but the root.
+    /// Adds its entries to `out` and counts its nodes.
     fn walk(
         index: &KeyIndex,
         source: &BoxSource,
@@ -576,6 +641,13 @@ mod tests
         let count = used(words);
         assert!(words[count..].iter().all(|&w| w == EMPTY));
         assert!(words[..count].is_sorted());
+        let least = match (node == index.root, level)
+        {
+            (true, 0) => 0,
+            (true, _) => 2,
+            (false, _) => MIN_USED,
+        };
+        assert!(count >= least, "node {node} holds {count}");
         let keys: Vec<u64> = words[..count].iter().map(|w| w >> VALUE_BITS).collect();
         if level == 0
         {
@@ -583,10 +655,7 @@ mod tests
             out.extend(keys.iter().copied().zip(words.iter().map(|&w| value_of(w))));
             return 1;
         }
-        assert!(
-            count > 0 && keys[0] <= low,
-            "the first child starts at {low}"
-        );
+        assert_eq!(keys[0], low, "the first child starts there");
         let mut nodes = 1;
         for (i, &word) in words[..count].iter().enumerate()
         {
@@ -818,6 +887,91 @@ mod tests
     }
 
     #[test]
+    fn a_node_thinned_between_full_ones_is_filled_from_them()
+    {
+        // Four leaves, the first and the third full and so too large to merge
+        // with: the second one emptied, from either end, then the last, which
+        // has a neighbour before it alone.
+        for from_the_end in [false, true]
+        {
+            let (mut index, mut source) = (KeyIndex::new(), BoxSource::new());
+            let mut model = BTreeMap::new();
+            let add =
+                |index: &mut KeyIndex, source: &mut BoxSource, model: &mut BTreeMap<_, _>, key| {
+                    assert!(index.insert(source, key, 1));
+                    model.insert(key, 1);
+                };
+            // Every tenth key, in order, leaves the first two half full and the
+            // last full; the keys between then fill the first, and split the
+            // last into a full third and a half full fourth.
+            let half = MIN_USED as u64;
+            for i in 0..4 * half
+            {
+                add(&mut index, &mut source, &mut model, i * 10);
+            }
+            for i in (0..half).chain(2 * half..3 * half)
+            {
+                add(&mut index, &mut source, &mut model, i * 10 + 5);
+            }
+            check(&index, &source, &model);
+            for thinned in [half..2 * half, 3 * half..4 * half]
+            {
+                let mut keys: Vec<u64> = thinned.map(|i| i * 10).collect();
+                if from_the_end
+                {
+                    keys.reverse();
+                }
+                for key in keys
+                {
+                    assert_eq!(index.remove(&mut source, key), model.remove(&key));
+                    check(&index, &source, &model);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nodes_brought_together_by_a_merge_above_them_are_not_thin()
+    {
+        // At three levels, cut the leaves of one node above them down to a key
+        // each, then those of the next, round after round: with no minimum, the
+        // merge of two such nodes would leave their thin leaves side by side.
+        let (mut index, mut source) = (KeyIndex::new(), BoxSource::new());
+        let mut model = BTreeMap::new();
+        let count = (3 * SPLIT_AT * SPLIT_AT + FANOUT) as u64;
+        for key in 0..count
+        {
+            assert!(index.insert(&mut source, key, 1));
+            model.insert(key, 1);
+        }
+        assert_eq!(index.height, 3);
+        let span = (SPLIT_AT * SPLIT_AT) as u64;
+        for part in [1, 2, 0]
+        {
+            for key in (part * span..(part + 1) * span).filter(|k| k % 200 != 0)
+            {
+                assert_eq!(index.remove(&mut source, key), model.remove(&key));
+                if key % 1_999 == 0
+                {
+                    check(&index, &source, &model);
+                }
+            }
+            check(&index, &source, &model);
+        }
+    }
+
+    #[test]
+    fn a_full_index_refuses_an_entry()
+    {
+        let (mut index, mut source) = (KeyIndex::new(), BoxSource::new());
+        assert!(index.insert(&mut source, 1, 1));
+        index.len = MAX_LEN;
+        assert!(!index.reserve(&mut source));
+        assert!(!index.insert(&mut source, 2, 1));
+        assert_eq!(index.get(&source, 2), None);
+    }
+
+    #[test]
     fn an_insert_after_a_reserve_takes_no_page()
     {
         for descending in [false, true]
@@ -859,7 +1013,7 @@ mod tests
     fn keys_chosen_to_leave_thin_nodes_do_not_keep_pages()
     {
         // Ascending runs, each cut down to its first key before the next: with
-        // no merge, every run would leave a node of its own for one key.
+        // no minimum, every run would leave a node of its own for one key.
         let (mut index, mut source) = (KeyIndex::new(), BoxSource::new());
         let mut model = BTreeMap::new();
         for run in 0..200u64

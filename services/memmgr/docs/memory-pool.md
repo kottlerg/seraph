@@ -1992,7 +1992,7 @@ page tables that map session pages into fatfs stay at the most pages mapped at o
 per page. fatfs refuses an open made without a session, so a client can make fatfs spend only these
 slots and index entries, each beside a record the client's node pays for. The stores of fatfs that
 grow with what its clients do, that index, its node table (36 bytes for each distinct entry walked
-and at most about 24 of key index, kept until the entry is removed or renamed) and its cache's
+and at most about 16 of key index, kept until the entry is removed or renamed) and its cache's
 pages, lie in one-page grants charged to a sub-node of fatfs's own node made without
 `SUB_NODE_RESERVE`, none on its heap, and the pages that grow its `CSpace` for the slots above past
 what it funds at start are charged there too, so the root mount's driver, a reserve node (System

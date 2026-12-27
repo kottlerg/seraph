@@ -127,8 +127,8 @@ each mutation in [crash-safety.md](crash-safety.md).
   at cluster 0. The table is a `fat_parse::node_slab::NodeSlab` in pages of the store node.
   It finds a slot's node through an ordered index of one page a node
   (`fat_parse::key_index::KeyIndex`): whoever wrote the disk chooses every slot, and a lookup
-  costs the same whichever slots the table holds, up to 510 nodes one page searched, and a few
-  pages for millions. Nothing in it is random, so a walk costs the same in every boot.
+  costs the same whichever slots the table holds: one page searched up to 510 nodes, and at most
+  three however many there are. Nothing in it is random, so a walk costs the same in every boot.
   A `NodeId` packs a 24-bit index and a 16-bit generation, and every holder
   of an entry shares its one node. `FS_CLOSE` frees an open, never a
   node; `FS_REMOVE` and `FS_RENAME` free the unlinked slot's node, and

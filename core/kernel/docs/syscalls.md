@@ -1402,10 +1402,11 @@ Delete a single capability from the caller's CSpace. Does not affect derived cap
 
 If this is the last reference to the underlying object, the object is freed: before the call returns
 when the capability was the `CSpace`'s own, and, for an object whose size its maker chose (a
-`Thread`, `CSpace`, `AddressSpace`, event queue or wait set, or a notification with waiters) whose
-capability came in a message, by the kernel's reaper, soon after. No handle names the object once
-the call has returned. Its memory comes back, its waiters are released and the threads bound to it
-are stopped when the reaper has done it, so such a thread can run until then
+`Thread`, `CSpace`, `AddressSpace`, event queue or wait set, or a notification or endpoint with
+waiters) whose capability came in a message, or was derived from one that did and names the same
+object, by the kernel's reaper, soon after. No handle names the object once the call has returned.
+Its memory comes back, its waiters are released and the threads bound to it are stopped when the
+reaper has done it, so such a thread can run until then
 ([capability-internals.md](capability-internals.md#reaper) § Reaper;
 [capability-model.md](../../../docs/capability-model.md) § Auto-reclaim). Every `Mmio` and `IoPort`
 capability references an object of its own, so deleting one frees it, which unmaps the mappings and

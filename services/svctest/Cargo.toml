@@ -95,7 +95,8 @@ recv-pool = { path = "../../shared/recv-pool" }
 sessiond-owners = { path = "../sessiond/owners" }
 # `RESTART_BURST` and `RESTART_WINDOW_NS`: the vfsd_driver_death phase kills
 # the /data fs driver once per restart vfsd's budget for the mount allows, and
-# once more.
+# once more; the phases that end with memhog's stop wait for room in svcmgr's
+# budget for it.
 restart-budget = { path = "../../shared/restart-budget" }
 # `PATH`: the vfsd phases that mount the data partition away from /data run
 # only when no storage statement names it for /data.

@@ -21,7 +21,8 @@
 //! Each call to a source is bounded by [`CALL_TIMEOUT_MS`], and a source that
 //! does not answer, or answers out of protocol, is logged and passed over, and
 //! the walk of one source's list ends after [`LIST_WALK_MS`], so a wedged
-//! source does not stall the ladder.
+//! source does not stall the ladder. svcmgr itself is not passed over while
+//! it does not answer for the list of sources ([`Walk::Unanswered`]).
 
 use core::fmt;
 use std::time::{Duration, Instant};
@@ -29,7 +30,8 @@ use std::time::{Duration, Instant};
 use ipc::stop_labels::{LIST_CANDIDATES, LIST_CANDIDATES_PAGE, STOP_CANDIDATE, unpack_candidate};
 use ipc::svcmgr_labels::{LIST_STOP_SOURCES, LIST_STOP_SOURCES_PAGE, NAME_MAX, unpack_stop_source};
 use ipc::{IpcMessage, stop_labels};
-use policy::{Best, Class, Order};
+use policy::{AfterSources, Best, Class, Order, SourcesRead};
+use syscall_abi::SyscallError;
 
 /// How long one call to a source may take, in milliseconds: the wait for the
 /// source to receive it and for its reply.
@@ -119,6 +121,16 @@ pub enum Failure
     Slow,
 }
 
+impl Failure
+{
+    /// Whether the call failed at once rather than at its timeout, so a call
+    /// made again right after it would fail at once too.
+    pub const fn at_once(&self) -> bool
+    {
+        !matches!(self, Self::NoAnswer(e) if *e == SyscallError::WouldBlock as i64)
+    }
+}
+
 impl fmt::Display for Failure
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
@@ -142,16 +154,53 @@ fn delete(cap: u64)
     }
 }
 
+/// What a walk of the stop sources found.
+pub enum Walk
+{
+    /// The candidate stopped first, with its place in the order.
+    Pick(Order, Candidate),
+    /// No source listed a candidate.
+    Nothing,
+    /// svcmgr did not answer for the list of sources, and no source it had
+    /// listed before offered a candidate.
+    Unanswered(Failure),
+}
+
+impl Walk
+{
+    fn of(best: Best<Candidate>) -> Self
+    {
+        best.take().map_or(Self::Nothing, |(order, candidate)| {
+            Self::Pick(order, candidate)
+        })
+    }
+}
+
 /// Walk the sources svcmgr lists on the stop authority `stop`, then svcmgr
-/// itself, and return the candidate stopped first, with its place in the
-/// order; `None` when no source listed one. A source that fails is logged,
-/// and what it listed before it failed is kept.
-pub fn walk(stop: u64, ipc_buf: *mut u64) -> Option<(Order, Candidate)>
+/// itself, and find the candidate stopped first. A source that fails is
+/// logged, and what it listed before it failed is kept. When svcmgr does not
+/// answer for its list, its own candidates are not read
+/// ([`Best::after_sources`]); the caller logs that.
+pub fn walk(stop: u64, ipc_buf: *mut u64) -> Walk
 {
     let mut best = Best::default();
     if let Err(why) = walk_sources(stop, &mut best, ipc_buf)
     {
+        let read = match why
+        {
+            Failure::NoAnswer(_) => SourcesRead::Unanswered,
+            Failure::Refused(_) | Failure::Malformed | Failure::Slow => SourcesRead::Answered,
+        };
+        let next = best.after_sources(read);
+        if next == AfterSources::AskAgain
+        {
+            return Walk::Unanswered(why);
+        }
         std::os::seraph::log!(warn: "svcmgr: stop sources not read: {why}");
+        if next == AfterSources::Take
+        {
+            return Walk::of(best);
+        }
     }
     let mut name = [0u8; NAME_MAX];
     let svcmgr = b"svcmgr";
@@ -167,7 +216,7 @@ pub fn walk(stop: u64, ipc_buf: *mut u64) -> Option<(Order, Candidate)>
         len: svcmgr.len(),
     };
     walk_one(&svcmgr, &mut best, ipc_buf);
-    best.take()
+    Walk::of(best)
 }
 
 /// The time left of a list walk that began at `start`, as a call's timeout

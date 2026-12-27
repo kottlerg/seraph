@@ -2175,24 +2175,25 @@ stop authority), as is its boot-fault role (`crasher-boot.svc`, `restart = on_fa
 instance that finds the token `/data/machine/state/crasher-boot/die-early`, which the root partition
 ships, removes it and dies before its bootstrap request (svctest's `svcmgr_boot_death` phase), and
 its one-shot role (`crasher-once.svc`, `restart = never`), whose death svcmgr logs and does not
-restart (svctest's `svcmgr_one_shot_death` phase); its bounded faults complete long before
-`svctest`'s terminal marker, so the kernel fault dump never clobbers it. The `initflood` fixture
-(`initflood.svc`, `restart = never`) is in the `ci` set alone: svcmgr launches it before logd, and
-it floods init-logd until logd has taken the log service over, which svctest's `logd_handover` phase
-checks; the handover comes once a boot, so a second set would add no check. The `memhog` fixture
-(`memhog.svc`, `restart = on_failure`, `oom_stop = yes`) is in the `ci` and `burn-in` sets:
-svctest's `oom_policy` phase has it fill memory until oomd stops it, and its `logd_reserve` phase
-has it fill memory while logd is killed and restarted. The `ci`, `burn-in` and `none` sets stage
-crashd, so the held-write path of that phase (a child's page fault crashd holds until oomd's stop
-frees memory), and the write part of the `memmgr_swap_commit` phase (a child's commitment past the
-draw room, served by memmgr's direct reclaim or held by crashd until write-out to swap opens
-memmgr's draw room, neither required), and the `memmgr_commit_lend` phase (the same commitment
-written with none of it resident at the floor, served by uncommitted chunks lent to the committed
-draws), run in each of them. The `stopsrc` fixture (`stopsrc.svc`, `restart = always`,
-`stop_source = program`) is in both sets: svctest's `svcmgr_stop_service` phase reads that svcmgr
-lists it, beside sessiond, as a stop source of the program class and that a job it started ends with
-it, and its `oom_policy` phase has it start a job that oomd stops before memhog. The `oom_policy`
-phase also opens an operator session whose leader, the `leader` fixture, runs
+restart (svctest's `svcmgr_one_shot_death` phase); svctest's `oomd_stop_in_restart` phase also has
+the boot-fault role hold svcmgr's main thread in a bootstrap round while memory is critical. The
+fixture's bounded faults complete long before `svctest`'s terminal marker, so the kernel fault dump
+never clobbers it. The `initflood` fixture (`initflood.svc`, `restart = never`) is in the `ci` set
+alone: svcmgr launches it before logd, and it floods init-logd until logd has taken the log service
+over, which svctest's `logd_handover` phase checks; the handover comes once a boot, so a second set
+would add no check. The `memhog` fixture (`memhog.svc`, `restart = on_failure`, `oom_stop = yes`) is
+in the `ci` and `burn-in` sets: svctest's `oom_policy` phase has it fill memory until oomd stops it,
+and its `logd_reserve` phase has it fill memory while logd is killed and restarted. The `ci`,
+`burn-in` and `none` sets stage crashd, so the held-write path of that phase (a child's page fault
+crashd holds until oomd's stop frees memory), and the write part of the `memmgr_swap_commit` phase
+(a child's commitment past the draw room, served by memmgr's direct reclaim or held by crashd until
+write-out to swap opens memmgr's draw room, neither required), and the `memmgr_commit_lend` phase
+(the same commitment written with none of it resident at the floor, served by uncommitted chunks
+lent to the committed draws), run in each of them. The `stopsrc` fixture (`stopsrc.svc`, `restart =
+always`, `stop_source = program`) is in both sets: svctest's `svcmgr_stop_service` phase reads that
+svcmgr lists it, beside sessiond, as a stop source of the program class and that a job it started
+ends with it, and its `oom_policy` phase has it start a job that oomd stops before memhog. The
+`oom_policy` phase also opens an operator session whose leader, the `leader` fixture, runs
 `/apps/test.seraph.crashme/bin/crashme oom-hold 512`, the `crashme` entry of the fixtures set's app
 `test.seraph.crashme`, a job oomd stops before `stopsrc`'s, and svctest's `sessiond_operator` phase
 checks sessiond's operator interface, its gates' refusals of a label its endpoint does not serve and
@@ -2202,8 +2203,8 @@ default service, which every svctest boot stages, and every svctest boot stages 
 recipe in place of its default one, and the services layer's profiles and image policy over the
 image's, whose profiles name the `leader` fixture, the entry `leader` of `test.seraph.leader`, as
 the session leader, but for those [services/sessiond/README.md](../services/sessiond/README.md) §
-Role lists. The `reserve-creator` fixture (`reserve-creator.svc`, `reserve = yes`) is in both
-sets: svctest's `logd_reserve` phase has it make a `CREATE_FROM_FILE | CREATE_RESERVE` of
+Role lists. The `reserve-creator` fixture (`reserve-creator.svc`, `reserve = yes`) is in both sets:
+svctest's `logd_reserve` phase has it make a `CREATE_FROM_FILE | CREATE_RESERVE` of
 `/system/tests/fixtures/programs/spawn-target` while memhog holds memory critical, which must
 succeed, and of a copy of it renamed into place on `/data/owners`. The build installs 128 empty
 files under `/system/tests/fixtures/cold-names/` on the root volume of every image that holds the

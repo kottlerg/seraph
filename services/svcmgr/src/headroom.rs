@@ -39,11 +39,23 @@ const ROUND_SLOTS: u64 = 9;
 /// two messages' worth.
 const RUNTIME_SLOTS: u64 = 2 * syscall_abi::MSG_CAP_SLOTS_MAX as u64;
 
+/// Slots the stop thread takes at once: the SENDs of one `LIST_STOP_SOURCES`
+/// reply (`crate::stop`). A launch the main thread makes meanwhile takes at
+/// most the rest of the mark, so it leaves the stop thread these whatever
+/// memory is left.
+const STOP_SLOTS: u64 = ipc::svcmgr_labels::LIST_STOP_SOURCES_PAGE as u64;
+
 /// General-allocation headroom of svcmgr's `CSpace` below which it tops the
 /// pool up: the slots one launch takes, apart from the recipe's names, which
-/// [`hold_for`] adds. A request takes fewer. 45 slots.
-const CSPACE_LOW_WATER: u64 =
-    CREATE_SLOTS + NAMESPACE_SLOTS + OBSERVER_SLOTS + ENDPOINT_SLOTS + ROUND_SLOTS + RUNTIME_SLOTS;
+/// [`hold_for`] adds, and the stop thread's. A request takes fewer than a
+/// launch. 49 slots.
+const CSPACE_LOW_WATER: u64 = CREATE_SLOTS
+    + NAMESPACE_SLOTS
+    + OBSERVER_SLOTS
+    + ENDPOINT_SLOTS
+    + ROUND_SLOTS
+    + RUNTIME_SLOTS
+    + STOP_SLOTS;
 
 /// Headroom a top-up funds: four times the mark, three or four slot pages, so
 /// the launches of a boot, which keep a few caps each, seldom need two.

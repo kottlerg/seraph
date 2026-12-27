@@ -10,36 +10,33 @@ against the substrate registrations init delivers in the handover
 endowment to either supervise the running instance or launch a fresh
 one ([docs/service-definitions.md](docs/service-definitions.md) § Reconciliation).
 
-svcmgr also owns the system-wide discovery registry: it publishes the well-known names it owns
-(`rootfs.root`, `svcmgr`, `svcmgr.grant`, `devmgr.registry`, `devmgr.shutdown`, `devmgr.bind`,
-`devmgr.acpi`, `vfsd.mount`, `vfsd.deny`, `vfsd.swap`, `vfsd.sessions`, `vfsd.sessions.test`,
-`memmgr.swap`, `memmgr.hold`, `logd.query`, `logd.follow`, `logd.control`, `logd.flush`,
-`logd.sessions`, `logd.sessions.test`, a `devmgr.class.<stem>` per device class file (`<stem>` is
-the file's name without `.class`), and each provider's `provides` names like `pwrmgr.shutdown` /
-`acpid.power` / `timed`) into the registry itself — from the source caps init endows it with at
-handover, and from each provider's launch, or for a provider a seed cycle seeds ahead of its launch,
-from the endpoint svcmgr creates for it first, its names reserved for seeds until it launches
+svcmgr also owns the system-wide discovery registry: it publishes the well-known names into the
+registry itself, its own names from the source caps init endows it with at handover, a
+`devmgr.class.<stem>` per device class file (`<stem>` is the file's name without `.class`), and each
+provider's `provides` names, like `pwrmgr.shutdown`, `acpid.power` and `timed`, from the provider's
+launch, or for a provider a seed cycle seeds ahead of its launch, from the endpoint svcmgr creates
+for it first, its names reserved for seeds until it launches
 ([docs/service-definitions.md](docs/service-definitions.md) § Reconciliation). Consumers resolve any
-name through their `.svc` `seed = ...` line at launch time, and the public names (`svcmgr`, `timed`,
-in an svctest image or a test image `pwrmgr.deny` and `acpid.deny`, and in an svctest image
-`crashd.deny` too) also via `QUERY_ENDPOINT`; a name whose cap carries authority is seed-only, so
-`QUERY_ENDPOINT` answers it `UNKNOWN_NAME`. `QUERY_ENDPOINT` never yields `GRANT`; a seed is `SEND`
-except `devmgr.bind`, `memmgr.swap`, `memmgr.hold`, `logd.query`, `logd.follow`, `svcmgr.grant`, the
-session-minter names (`vfsd.sessions`, `logd.sessions` and their `.test` twins) and each `:grant`
-name (`sessiond.operator`, `sessiond.console`, `crashd.core`, and the test twins `acpid.power.test`,
-`pwrmgr.shutdown.test`, `timed.test` and `stopsrc.ctl.test`), which are `SEND|GRANT`. The endowment
-and registry wire format are in [docs/ipc-interface.md](docs/ipc-interface.md).
+name through their `.svc` `seed = ...` line at launch time, and a public name also via
+`QUERY_ENDPOINT`, which answers `UNKNOWN_NAME` for a seed-only one, as every name whose cap carries
+authority is. `QUERY_ENDPOINT` never yields `GRANT`; a seed is `SEND`, and `SEND|GRANT` for the
+names whose requests move caps. The table of
+[docs/service-definitions.md](docs/service-definitions.md) § `seed` gives every name with its cap
+and whether it is public. The endowment and registry wire format are in
+[docs/ipc-interface.md](docs/ipc-interface.md).
 
 svcmgr is also the stop authority: a service whose recipe sets `stop_authority = yes` receives a
-SEND on svcmgr's endpoint badged `STOP_BADGE`, of the stop kind, through which it lists the services
-svcmgr would stop, with each one's memory usage, and has svcmgr stop one, through the shared stop
-labels (`LIST_CANDIDATES`, `STOP_CANDIDATE`), and through which it learns the other stop sources,
-the services whose recipes set `stop_source`, each with a stop-badged SEND on its service endpoint,
-or on its stop endpoint when its recipe sets `stop_endpoint = yes` (`LIST_STOP_SOURCES`). svcmgr
-stops only a service it launched whose recipe opts in with `oom_stop = yes` and that is neither
-`critical`, nor `restart = never`, nor in a core role, and routes the stop through the service's
-restart policy ([docs/ipc-interface.md](docs/ipc-interface.md) § Stop authority;
-[docs/service-definitions.md](docs/service-definitions.md) § `oom_stop`).
+SEND on svcmgr's stop endpoint badged `STOP_BADGE`, of the stop kind, through which it lists the
+services svcmgr would stop, with each one's memory usage, and has svcmgr stop one, through the
+shared stop labels (`LIST_CANDIDATES`, `STOP_CANDIDATE`), and through which it learns the other stop
+sources, the services whose recipes set `stop_source`, each with a stop-badged SEND on its service
+endpoint, or on its stop endpoint when its recipe sets `stop_endpoint = yes` (`LIST_STOP_SOURCES`).
+svcmgr stops only a service it launched whose recipe opts in with `oom_stop = yes` and that is
+neither `critical`, nor `restart = never`, nor in a core role, and routes the stop through the
+service's restart policy ([docs/ipc-interface.md](docs/ipc-interface.md) § Stop authority;
+[docs/service-definitions.md](docs/service-definitions.md) § `oom_stop`). The stop endpoint has a
+thread of its own, so a stop never waits for a restart, which can wait for the memory the stop would
+free.
 
 svcmgr supervises the top-level services and is itself in the core set with
 memmgr and procmgr: none of the three restarts, and the death of memmgr or
@@ -69,6 +66,9 @@ svcmgr/
 │   │                              # reconciliation records them
 │   ├── headroom.rs                # svcmgr's own CSpace held above its
 │   │                              # low-water mark
+│   ├── log_turn.rs                # The two threads' turn at logging, which
+│   │                              # keeps the log sender's queue room for the
+│   │                              # lines about the log sink's death
 │   ├── service.rs                 # ServiceEntry, RestartRecipe, SvcmgrCaps,
 │   │                              # restart-policy constants
 │   ├── restart.rs                 # Shared spawn primitives
@@ -76,9 +76,10 @@ svcmgr/
 │   │                              # configure_namespace_caps, start_process),
 │   │                              # restart's apply_namespace_policy,
 │   │                              # death handling, DeathOutcome
-│   ├── stop.rs                    # STOP_CANDIDATE / LIST_CANDIDATES /
-│   │                              # LIST_STOP_SOURCES, the stop authority's
-│   │                              # handlers
+│   ├── stop.rs                    # The stop thread: STOP_CANDIDATE /
+│   │                              # LIST_CANDIDATES / LIST_STOP_SOURCES on
+│   │                              # the stop endpoint, and the board of
+│   │                              # services the main thread keeps for it
 │   ├── definitions/
 │   │   ├── mod.rs                 # On-disk definitions; re-exports svc-defs
 │   │   ├── launch.rs              # First-launch path
@@ -93,7 +94,8 @@ svcmgr/
 │                                  # parser, the death correlator and
 │                                  # cap decoding (`death_tag`, `death_caps`),
 │                                  # the stop eligibility rule and the lists'
-│                                  # cursor (`stop`), the
+│                                  # cursor (`stop`), the stop thread's board
+│                                  # (`stop_board`), the
 │                                  # resolution of a published name
 │                                  # (`resolve`), the order
 │                                  # of the SET_DRIVERS_DIR step and its
@@ -231,7 +233,8 @@ mark through `std::os::seraph::CSpaceHeadroom`, whose rule
 [runtime/ruststd/README.md](../../runtime/ruststd/README.md) § CSpace slot headroom states: below
 `CSPACE_LOW_WATER` plus a page's slots, or a growth budget below a page, it funds the slot-page pool
 from memmgr for `CSPACE_TOPUP_SLOTS` ([`headroom.rs`](src/headroom.rs)). The mark is the slots one
-launch takes apart from its recipe's names, 45.
+launch takes apart from its recipe's names, and the four the stop thread takes for one
+`LIST_STOP_SOURCES` reply, which a launch then leaves free: 49.
 
 svcmgr holds it before each turn of its main loop and before it stores a `PUBLISH_ENDPOINT`'s
 capability, and, with a slot more for each name the recipe seeds or provides, before each launch,
@@ -248,11 +251,11 @@ capability. A name's derive that fails for want of a slot all the same leaves th
 
 ## Log sender
 
-svcmgr serves every death, request and timer on its main thread, the one its own code runs on, and
-it is the process that restarts logd. It therefore starts its log sender
+svcmgr serves every death, client request and timer on its main thread, and every stop on its stop
+thread, and it is the process that restarts logd. It therefore starts its log sender
 (`std::os::seraph::log::send_from_thread`,
 [runtime/ruststd/README.md](../../runtime/ruststd/README.md#log-sender) § Log sender) once its setup
-has succeeded, so no log call of that thread waits on the log sink: a line is queued, and the
+has succeeded, so no log call of either thread waits on the log sink: a line is queued, and the
 sender, a runtime thread, sends it. The lines before that, a setup failure's among them, are sent as
 they are logged, to init-logd, since a setup failure ends svcmgr by a fault, which would lose a
 queued line ([docs/supervision.md](../../docs/supervision.md#setup-failure) § Setup Failure).
@@ -275,14 +278,15 @@ queued line ([docs/supervision.md](../../docs/supervision.md#setup-failure) § S
 - **Before a graceful shutdown** svcmgr gives the sender up to `PRINT_BOUND_MS` (2 s) to send what
   it holds, since the machine goes down without svcmgr's exit.
 - **No sender.** A sender that cannot be started leaves svcmgr sending its lines as it logs them,
-  warned once. Its main thread then waits on the log sink in each log call, bounded only by the log
-  library ([shared/log/README.md](../../shared/log/README.md) § Bounds): 5 s in all, and then 10 ms
-  a line, on a log sink that stops answering, and in the worst case, a log sink that answers every
-  call just inside its bound, up to 5 s a line, by which each event svcmgr serves meanwhile is
+  warned once. Each of its threads then waits on the log sink in each log call, bounded only by the
+  log library ([shared/log/README.md](../../shared/log/README.md) § Bounds): 5 s in all, and then 10
+  ms a line, on a log sink that stops answering, and in the worst case, a log sink that answers
+  every call just inside its bound, up to 5 s a line, by which each event svcmgr serves meanwhile is
   delayed, the watch of a log sink's start included.
 
-svctest's `svcmgr_log_sink_stopped` phase stops logd and requires svcmgr to go on answering
-([services/svctest/README.md](../svctest/README.md)).
+svctest stops logd and requires svcmgr to go on: its stop thread to answer stops (the
+`svcmgr_log_sink_stopped` phase), and its main thread to restart a service that died and answer a
+client (`svcmgr_log_sink_stopped_death`) ([services/svctest/README.md](../svctest/README.md)).
 
 ---
 
@@ -316,53 +320,18 @@ against svcmgr's own band); the parser and types live in the host-tested `svc-de
 
 ## Cap publication
 
-svcmgr publishes every well-known name into its own registry — there is
-no init-side `PUBLISH_ENDPOINT` traffic. Every name of the table above
-`pwrmgr.shutdown` is published in `main()` right after the endowment is
-drained, from the source caps init
-endows svcmgr with at handover; the provider names are published on each
-provider's launch path from its `provides` line
+svcmgr publishes every well-known name into its own registry — there is no init-side
+`PUBLISH_ENDPOINT` traffic. The names svcmgr owns are published in `main()` right after the
+endowment is drained, from the source caps init endows svcmgr with at handover; the provider names
+are published on each provider's launch path from its `provides` line
 ([docs/service-definitions.md](docs/service-definitions.md) § `provides`), and reserved for seeds
 before it for a provider a seed cycle seeds ahead of its launch (§ Reconciliation there). Names are
-FS-driver- and platform-agnostic by
-design; consumers resolve them through their `.svc` `seed = ...` lines,
-and the public ones also via direct `QUERY_ENDPOINT` calls (the Query
-column). The handover endowment and
+FS-driver- and platform-agnostic by design; consumers resolve them through their `.svc` `seed = ...`
+lines, and the public ones also via direct `QUERY_ENDPOINT` calls. The names, with the cap and the
+publisher of each and whether it is public, are in the table of
+[docs/service-definitions.md](docs/service-definitions.md) § `seed`. The handover endowment and
 `PUBLISH_ENDPOINT` / `QUERY_ENDPOINT` wire format are specified in
 [docs/ipc-interface.md](docs/ipc-interface.md).
-
-| Name | Source | Cap shape | Query |
-|---|---|---|---|
-| `rootfs.root` | svcmgr (endowed `rootfs.root` SEND) | badged SEND on vfsd's namespace endpoint at its synthetic root: the namespace root, which crosses mounts | no |
-| `svcmgr` | svcmgr (its own service ep) | `PUBLISHED_SEND_BADGE`-badged SEND on svcmgr's own service endpoint (a client badge with no rights) | yes |
-| `svcmgr.grant` | svcmgr (its own service ep) | `PUBLISHED_SEND_BADGE`-badged `SEND\|GRANT` on svcmgr's own service endpoint (a client badge with no rights), svctest's test twin for requests that carry caps, which svcmgr deletes; its seeds keep `GRANT` (seeded by svctest only) | no |
-| `devmgr.registry` | svcmgr (minted from the endowed devmgr-registry source) | `REGISTRY_QUERY_AUTHORITY`-badged SEND on devmgr's registry endpoint | no |
-| `devmgr.shutdown` | svcmgr (minted from the endowed devmgr-registry source) | `REGISTRY_QUERY_AUTHORITY \| SHUTDOWN_DEVICE_AUTHORITY`-badged SEND on devmgr's registry endpoint (seeded by pwrmgr only) | no |
-| `devmgr.bind` | svcmgr (minted from the endowed devmgr-registry source) | `REGISTRY_QUERY_AUTHORITY \| BIND_AUTHORITY`-badged `SEND\|GRANT` on devmgr's registry endpoint, gating `BIND_DRIVERS`, which moves a directory cap (seeded by svctest only) | no |
-| `devmgr.acpi` | svcmgr (minted from the endowed devmgr-registry source) | `REGISTRY_QUERY_AUTHORITY \| ACPI_AUTHORITY`-badged SEND on devmgr's registry endpoint, gating the labels acpid calls (seeded by acpid only) | no |
-| `devmgr.class.<stem>` | svcmgr (from the endowed devmgr-registry source, with the badge of a `MINT_CLASS_SEND` reply, one per class file) | class SEND on devmgr's registry endpoint: the badge names the class's slot, the class file's rights and a holder number of the seed's own ([Device class files](docs/service-definitions.md#device-class-files)) | no |
-| `vfsd.mount` | svcmgr (endowed `MOUNT_AUTHORITY` SEND) | `MOUNT_AUTHORITY`-badged SEND on vfsd's service endpoint (seeded by svctest and the hotplug-check disk mode) | no |
-| `vfsd.deny` | svcmgr (endowed `DENY_BADGE` SEND) | no-authority (`DENY_BADGE`) SEND on vfsd's service endpoint, the negative-test twin (seeded by svctest only) | no |
-| `vfsd.swap` | svcmgr (endowed `SWAP_AUTHORITY` SEND) | `SWAP_AUTHORITY`-badged SEND on vfsd's service endpoint, the `GET_SWAP_PARTITION` surface (seeded by swapd's recipe; by svctest's too, to drive only the request gate's refusal of `GET_SWAP_PARTITION`) | no |
-| `memmgr.swap` | svcmgr (endowed `SWAP_AUTHORITY` `SEND\|GRANT`) | `SWAP_AUTHORITY`-badged `SEND\|GRANT` on memmgr's endpoint, the swap labels of memmgr's disk tier; its seeds keep `GRANT` (seeded by swapd's recipe; by svctest's too, as a second swap client that registers nothing) | no |
-| `memmgr.hold` | svcmgr (endowed `HOLD_AUTHORITY` `SEND\|GRANT`) | `HOLD_AUTHORITY`-badged `SEND\|GRANT` on memmgr's endpoint, the registration of the endpoint memmgr redirects the faults it has no memory for to (`HOLD_REGISTER`); its seeds keep `GRANT` (seeded by crashd's recipe only) | no |
-| `logd.query` | svcmgr (minted from the reserved master-log source) | `LOG_QUERY_AUTHORITY`-badged `SEND\|GRANT` on the master log endpoint: logd's `QUERY_SLOTS`, `QUERY_HISTORY` and `LOG_SUBSCRIBE` from the `SUBSCRIBERS_MAX` pool ([logd IPC interface](../logd/docs/ipc-interface.md) § Queries, § Subscriptions); its seeds keep `GRANT`, since `LOG_SUBSCRIBE` moves a signal to logd (seeded by svctest, and by sessiond's usertest-image recipe, though no profile takes it, so no session holds it) | no |
-| `logd.follow` | svcmgr (minted from the reserved master-log source) | `LOG_FOLLOW_AUTHORITY`-badged `SEND\|GRANT` on the master log endpoint, for external sinks: the same reads and `LOG_SUBSCRIBE` from the `SINK_SUBSCRIBERS_MAX` pool ([logd IPC interface](../logd/docs/ipc-interface.md) § Queries, § Subscriptions); its seeds keep `GRANT` (seeded by logdisk's recipe and svctest's) | no |
-| `logd.control` | svcmgr (minted from the reserved master-log source) | `LOG_CONTROL_AUTHORITY`-badged SEND on the master log endpoint: logd's `SINK_LIST` and `SINK_SET` ([logd IPC interface](../logd/docs/ipc-interface.md) § Sink control; seeded by svctest, and by sessiond's usertest-image recipe for the test profile's view service, which grants it to the log tester's launch and to `log`'s in its job) | no |
-| `logd.flush` | svcmgr (minted from the reserved master-log source) | `LOG_FLUSH_AUTHORITY`-badged SEND on the master log endpoint: logd's `LOG_FLUSH` barrier ([logd IPC interface](../logd/docs/ipc-interface.md) § Flush barrier; seeded by pwrmgr, which waits on it before a power-off or reset, acpid, which waits on it before the register write of one, crashd, which waits on it before it declines a fault, and svctest) | no |
-| `vfsd.sessions` | svcmgr (endowed `SESSION_MINTER_BADGE` `SEND\|GRANT`) | `SEND\|GRANT` on vfsd's service endpoint of vfsd's session-minter kind, on which vfsd serves the session-minter labels (seeded by sessiond's recipes, which open every session's vfsd endpoint on it) | no |
-| `vfsd.sessions.test` | svcmgr (endowed `SESSION_MINTER_TEST_BADGE` `SEND\|GRANT`) | `SEND\|GRANT` on vfsd's service endpoint of vfsd's session-minter kind over identity 1, whose sessions vfsd keeps apart from sessiond's (seeded by svctest's recipe) | no |
-| `logd.sessions` | svcmgr (minted from the reserved master-log source) | `SEND\|GRANT` on the master log endpoint of logd's session-minter kind, on which logd serves the session-minter labels (seeded by sessiond's recipes, which open every session's log endpoint on it) | no |
-| `logd.sessions.test` | svcmgr (minted from the reserved master-log source) | `SEND\|GRANT` on the master log endpoint of logd's session-minter kind over identity 1, whose sessions logd keeps apart from sessiond's (seeded by svctest's recipe) | no |
-| `pwrmgr.shutdown` | svcmgr (`pwrmgr.svc` [provider](docs/service-definitions.md)) | `SHUTDOWN_AUTHORITY`-badged SEND on pwrmgr's service endpoint | no |
-| `pwrmgr.deny` | svcmgr (the test `pwrmgr.svc` [provider](docs/service-definitions.md), svctest images and test images only) | no-authority SEND on pwrmgr's service endpoint (negative-test twin) | yes |
-| `pwrmgr.shutdown.test` | svcmgr (the test `pwrmgr.svc` [provider](docs/service-definitions.md), svctest images and test images only) | `SHUTDOWN_AUTHORITY`-badged `SEND\|GRANT` on pwrmgr's service endpoint (seeded by svctest only) | no |
-| `acpid.power` | svcmgr (`acpid.svc` [provider](docs/service-definitions.md)) | `POWER_AUTHORITY`-badged SEND on acpid's service endpoint, gating `SLEEP`, `RESET` and `WAIT_EVENT` (seeded by pwrmgr only) | no |
-| `acpid.power.test` | svcmgr (the test `acpid.svc` [provider](docs/service-definitions.md), svctest images and test images only) | `POWER_AUTHORITY`-badged `SEND\|GRANT` on acpid's service endpoint (seeded by svctest only) | no |
-| `acpid.deny` | svcmgr (the test `acpid.svc` [provider](docs/service-definitions.md), svctest images and test images only) | no-authority SEND on acpid's service endpoint (negative-test twin) | yes |
-| `swapd.restore` | svcmgr (`swapd.svc` [provider](docs/service-definitions.md)) | no-authority `SEND\|GRANT` on swapd's endpoint, whose request gate admits nothing on it (seeded by svctest only) | no |
-| `timed` | svcmgr (`timed.svc` [provider](docs/service-definitions.md)) | SEND on timed's service endpoint | yes |
-| `timed.test` | svcmgr (the test `timed.svc` [provider](docs/service-definitions.md), svctest images only) | `SEND\|GRANT` carrying no right on timed's service endpoint (seeded by svctest only) | no |
 
 Centralised name constants live in `ipc::published_names`.
 

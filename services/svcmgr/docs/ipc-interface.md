@@ -6,14 +6,22 @@ query surface, and the stop authority's stop and list.
 
 ---
 
-## Endpoint
+## Endpoints
 
-svcmgr listens on a single IPC endpoint (the svcmgr service endpoint).
-svcmgr holds the Receive-side capability (delivered in the handover
-endowment) and multiplexes it with the death-notification EventQueues
-via a WaitSet.
+svcmgr serves two IPC endpoints, each with one receiver and one gate table:
 
-A SEND on the same endpoint whose badge is a client badge with no rights over a process identity
+- the **service endpoint**, whose Receive-side capability the handover endowment delivers. svcmgr's
+  main thread multiplexes it with the death-notification EventQueues via a WaitSet, and serves the
+  handover, the publishes and the queries on it.
+- the **stop endpoint**, which svcmgr creates at its start, before it launches a holder of the
+  [stop authority](#stop-authority). svcmgr's stop thread alone receives on it, and serves the stop
+  labels and `LIST_STOP_SOURCES`, so no request, death or restart the main thread is occupied with
+  delays a stop. No name is published on it.
+
+svcmgr's start fails when it can create neither the stop endpoint nor its thread
+([Supervision § Setup Failure](../../../docs/supervision.md#setup-failure)).
+
+A SEND on the service endpoint whose badge is a client badge with no rights over a process identity
 ([Badge discipline](#badge-discipline)) is delivered to every process outside a session's tree via
 [`ProcessInfo.service_registry_cap`](../../../abi/process-abi/README.md#processinfo) so userspace
 consumers can `QUERY_ENDPOINT` for the public published names. Besides devmgr's `PUBLISH_BADGE`
@@ -23,27 +31,28 @@ SEND, only the seeds of `svcmgr.grant` hold a `SEND|GRANT` on the endpoint.
 
 ## Badge discipline
 
-svcmgr's service endpoint reads a badge as the kind and rights pattern defines it: identity in bits
+svcmgr reads a badge on either endpoint as the kind and rights pattern defines it: identity in bits
 0..=47, rights in bits 48..=59, kind in bits 60..=63 ([Capability Model § Kind and rights
 pattern](../../../docs/capability-model.md#kind-and-rights-pattern)). svcmgr takes every request
 through the request gate ([IPC Design § Request
-Contract](../../../docs/ipc-design.md#request-contract)) against one constant table,
-`svcmgr_labels::TABLE`, which states the badge kind, the right, the word count and the capability
-count of each label.
+Contract](../../../docs/ipc-design.md#request-contract)) against the constant table of the endpoint
+it came on, `svcmgr_labels::TABLE` for the service endpoint and `svcmgr_labels::STOP_TABLE` for the
+stop endpoint, which states the badge kind, the right, the word count and the capability count of
+each label the endpoint serves.
 
 | Kind | Code | Rights | Identity |
 |---|---|---|---|
 | client | 0 | publish (right 0, `PUBLISH_AUTHORITY`), handover (right 1, `HANDOVER_AUTHORITY`) | the process a per-process badge names; 0 for a badge that names nothing |
 | stop | 1 (`stop_labels::STOP_AUTHORITY`) | none | 0 |
 
-The stop kind has the same code on svcmgr's endpoint and on every stop source's endpoint.
+The stop kind has the same code on svcmgr's stop endpoint and on every stop source's endpoint.
 
-| Label | Served on | Data words | Caps |
-|---|---|---|---|
-| `HANDOVER_COMPLETE` (2) | a client badge carrying handover | 0 | 0 |
-| `PUBLISH_ENDPOINT` (3) | a client badge carrying publish | 1 to 8 | 1 |
-| `QUERY_ENDPOINT` (4) | any client badge, whatever its rights | 1 to 8 | 0 |
-| `STOP_CANDIDATE` (5), `LIST_CANDIDATES` (6), `LIST_STOP_SOURCES` (7) | a stop-kind badge only | 1 | 0 |
+| Label | Endpoint | Badge | Data words | Caps |
+|---|---|---|---|---|
+| `HANDOVER_COMPLETE` (2) | service | a client badge carrying handover | 0 | 0 |
+| `PUBLISH_ENDPOINT` (3) | service | a client badge carrying publish | 1 to 8 | 1 |
+| `QUERY_ENDPOINT` (4) | service | any client badge, whatever its rights | 1 to 8 | 0 |
+| `STOP_CANDIDATE` (5), `LIST_CANDIDATES` (6), `LIST_STOP_SOURCES` (7) | stop | a stop-kind badge only | 1 | 0 |
 
 Every badge is minted by the server or one of its trusted minters, never by a holder:
 
@@ -55,9 +64,9 @@ Every badge is minted by the server or one of its trusted minters, never by a ho
 | a process badge (client, no rights, a process identity) | procmgr | each process's `service_registry_cap` |
 | `stop_labels::STOP_BADGE` (stop, no rights, identity 0) | svcmgr | a `stop_authority = yes` service's SEND, and each [`LIST_STOP_SOURCES`](#label-7-list_stop_sources) entry's SEND |
 
-Any other request, a label the table does not hold included, replies `REQUEST_REFUSED` with the
-reason in `data[0]`, and changes nothing. A stop-kind SEND therefore serves neither
-`QUERY_ENDPOINT` nor `PUBLISH_ENDPOINT`.
+Any other request, the other endpoint's labels included, replies `REQUEST_REFUSED` with the
+reason in `data[0]`, and changes nothing. The stop authority therefore serves neither
+`QUERY_ENDPOINT` nor `PUBLISH_ENDPOINT`, and no SEND on the service endpoint stops a service.
 
 ---
 
@@ -286,16 +295,18 @@ which svcmgr resolves itself, so its authority stays with the recipes that seed 
 ([service-definitions.md § `seed`](service-definitions.md#seed)). A seed is `SEND` except
 `devmgr.bind`, `memmgr.swap`, `memmgr.hold`, `logd.query`, `logd.follow`, `svcmgr.grant`, the four
 session-minter names (`vfsd.sessions`, `logd.sessions` and their `.test` twins) and each `:grant`
-entry (`sessiond.operator`, `sessiond.console`, `crashd.core`, and the test twins
+entry (`sessiond.operator`, `sessiond.console`, `crashd.core`, `swapd.restore`, and the test twins
 `acpid.power.test`, `pwrmgr.shutdown.test`, `timed.test` and `stopsrc.ctl.test`), which are
 `SEND|GRANT`: `BIND_DRIVERS` moves a directory cap and the kernel requires `GRANT` for that, the
 swap labels and `HOLD_REGISTER` move caps to memmgr, `LOG_SUBSCRIBE` moves a signal to logd,
 `OPEN_SESSION` moves a session's caps to vfsd or logd, and a `:grant` name's seeds move caps to its
 provider. The public names are `svcmgr`, `timed`, any name published through
-[`PUBLISH_ENDPOINT`](#label-3-publish_endpoint), and, only in an image that stages
-pwrmgr's and acpid's test recipes (an svctest image or a test image), `pwrmgr.deny` and
-`acpid.deny`, only in an image that stages sessiond's test recipe (an svctest or ubench image),
-`sessiond.deny`, and only in an svctest image, which stages crashd's test recipe, `crashd.deny`.
+[`PUBLISH_ENDPOINT`](#label-3-publish_endpoint), and, only in an image that stages pwrmgr's and
+acpid's test recipes (an svctest image or a test image), `pwrmgr.deny` and `acpid.deny`, only in an
+image that stages sessiond's test recipe (an svctest or ubench image), `sessiond.deny`, only in an
+svctest image, which stages crashd's test recipe, `crashd.deny`, and, in an image that stages
+svctest's fixtures, the names their recipes publish with neither a right nor `GRANT`, `stopsrc.ctl`
+among them.
 
 **Request:**
 
@@ -322,17 +333,23 @@ named by the key [`LIST_CANDIDATES`](#label-6-list_candidates) lists it under: t
 correlator `(instance << 32) | slot` of its table slot and the instance that runs ([Death
 notification](#death-notification)), so a key names one instance and no other. svcmgr stops the
 service only when the eligibility rule allows it ([service-definitions.md §
-`oom_stop`](service-definitions.md#oom_stop)) and the instance the key names runs. It destroys the
-process through the procmgr process handle it holds as the service's creator
-(`procmgr_labels::DESTROY_PROCESS`), so the authority to kill a process never leaves svcmgr, replies
-`SUCCESS`, and then routes the death as `EXIT_KILLED` (`0x2000`) through the service's restart
-policy and budget ([Restart policy](#restart-policy)), as it routes a death the kernel posts: an
-`on_failure` or `always` service restarts while its budget lasts, and a death past it leaves the
-service permanently down. The reply precedes the restart, so the holder does not wait on it. It
-precedes procmgr's teardown of the stopped process too: until that has run, a call on the endpoint
-the service provides can be taken by a receive the process was parked in, and fails with
-`Interrupted` when the teardown ends it. A death post of the destroyed instance that arrives later
-names the old instance and is dropped, and the restarted instance has a new key.
+`oom_stop`](service-definitions.md#oom_stop)) and the instance the key names runs. The stop thread
+destroys the process through the procmgr process handle svcmgr holds as the service's creator
+(`procmgr_labels::DESTROY_PROCESS`), so the authority to kill a process never leaves svcmgr, takes
+the instance off its list, posts the death to svcmgr's first death queue as `EXIT_KILLED`
+(`0x2000`), and replies `SUCCESS`. The main thread routes that death through the service's restart
+policy and budget ([Restart policy](#restart-policy)), as it routes a death the kernel posts
+([Restart Protocol § Death detection](restart-protocol.md#death-detection)): an `on_failure` or
+`always` service restarts while its budget lasts, and a death past it leaves the service permanently
+down. The reply does not wait for the restart. Nor does it wait for procmgr's teardown of the
+stopped process: until that has run, a call on the endpoint the service provides can be taken by a
+receive the process was parked in, and fails with `Interrupted` when the teardown ends it. From the
+reply on, no list names the instance and a second stop of its key is refused; the restarted instance
+has a new key.
+
+An instance can be stopped from its start on, its bootstrap rounds included, so a service that hangs
+in them at critical memory can be stopped: svcmgr's main thread, which serves the rounds, finds the
+child dead within `WATCH_POLL_MS` and routes its death as one during the bootstrap.
 
 Each refusal is logged with its reason and changes nothing. The reply labels are the stop labels'
 codes, not `svcmgr_errors`.
@@ -349,9 +366,9 @@ codes, not `svcmgr_errors`.
 
 | label value | Meaning |
 |---|---|
-| `NO_CANDIDATE` (2) | The slot holds no service, the eligibility rule refuses the service (a `restart = never` service among them, which svcmgr never restarts), no instance runs (it is restarting, waits for memory, or is permanently down; a death the kernel shows that svcmgr has not yet routed is routed after the reply), or the key's instance is not the one that runs |
+| `NO_CANDIDATE` (2) | The slot holds no service, the eligibility rule refuses the service (a `restart = never` service among them, which svcmgr never restarts), no instance runs (it is restarting, waits for memory, is permanently down, or the kernel shows it dead, a death the main thread routes from its own post), or the key's instance is not the one that runs |
 | `UNAVAILABLE` (3) | memmgr or procmgr is dead, so a destroy would not be answered, or procmgr did not destroy the process |
-| `0` (`SUCCESS`) | The instance is destroyed; its death is routed after the reply |
+| `0` (`SUCCESS`) | The instance is destroyed; the main thread routes its death, without the reply waiting for it |
 
 ### Label 6: `LIST_CANDIDATES`
 
@@ -479,7 +496,7 @@ pattern](../../../docs/capability-model.md#kind-and-rights-pattern) for the rati
 
 `stop_labels::STOP_AUTHORITY` is the stop kind (kind 1, no rights) that gates the stop labels,
 [`STOP_CANDIDATE`](#label-5-stop_candidate) and [`LIST_CANDIDATES`](#label-6-list_candidates),
-and [`LIST_STOP_SOURCES`](#label-7-list_stop_sources). svcmgr mints a SEND on its own service
+and [`LIST_STOP_SOURCES`](#label-7-list_stop_sources). svcmgr mints a SEND on its own stop
 endpoint badged `stop_labels::STOP_BADGE` (the stop kind over identity 0) for a service whose recipe
 sets [`stop_authority = yes`](service-definitions.md#stop_authority), at each launch and restart,
 and delivers it in the service's bootstrap rounds, in the slot after the seeds and the
@@ -489,6 +506,19 @@ process badge procmgr mints is a client badge with no rights
 ([Capability Model](../../../docs/capability-model.md#kind-and-rights-pattern)). A holder learns
 which services it may stop and stops one; it never holds a process handle or any other kill
 authority, and a service the eligibility rule refuses stays out of its reach.
+
+svcmgr's stop thread answers a holder from a board (`svcmgr_defs::stop_board`) with what a stop
+needs of each supervised service: its name, whether the rule allows a stop, its class as a stop
+source, and the capabilities of its running instance. The main thread keeps the board: an instance
+enters it once `START_PROCESS` has succeeded, and leaves it before svcmgr deletes any capability of
+it. The log sink's instance never enters it: the rule refuses its stop whether it runs or not, and
+the kill of a hung one ([Restart protocol](restart-protocol.md#hung-log-sink) § Hung log sink) must
+not wait for the board. The stop thread holds the board's lock across at most one call, to procmgr
+or memmgr, and the main thread across none, so a stop waits for no restart, and the main thread for
+one such call at most. A stop therefore waits only for procmgr and memmgr to answer. Its path takes
+no memory: replies are built on the thread's own touched stack, its lines go to svcmgr's log sender,
+and the `CSpace` slots of one [`LIST_STOP_SOURCES`](#label-7-list_stop_sources) page are kept free
+for it ([README § CSpace headroom](../README.md#cspace-headroom)).
 
 The stop kind has the same code on a SEND to a stop source's endpoint, where it authorises that
 source's stop labels; a source's gate table holds a row of that kind for each

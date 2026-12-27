@@ -423,11 +423,17 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
             rights: Rights::NONE,
         },
     ],
-    // svcmgr's service endpoint: the client and the stop kind.
+    // svcmgr's service endpoint: the client, with its publish and handover
+    // rights.
+    &[KindRights {
+        kind: Kind::CLIENT,
+        rights: svcmgr_labels::CLIENT_RIGHTS,
+    }],
+    // svcmgr's stop endpoint: the client and the stop kind.
     &[
         KindRights {
             kind: Kind::CLIENT,
-            rights: svcmgr_labels::CLIENT_RIGHTS,
+            rights: Rights::NONE,
         },
         KindRights {
             kind: stop_labels::STOP_AUTHORITY,

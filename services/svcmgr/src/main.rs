@@ -25,7 +25,9 @@
 //! 0), every death queue (badge 1) and the memory-pressure Notification
 //! (badge 2), which wakes a restart that waits for memory. On death wakeup
 //! svcmgr drains the queues and routes each payload to its `ServiceEntry` via
-//! the tag, dropping a post of an instance already routed.
+//! the tag, dropping a post of an instance already routed. A stop is served by a
+//! thread of its own, on an endpoint of its own (`stop.rs`), which posts the
+//! death of the service it stopped to the first death queue.
 //! Multiplexing avoids consuming a wait-set slot per supervised process.
 //!
 //! See `svcmgr/docs/ipc-interface.md` and `svcmgr/docs/restart-protocol.md`.
@@ -39,6 +41,7 @@ mod definitions;
 mod emergency;
 mod endowed_servers;
 mod headroom;
+mod log_turn;
 mod restart;
 mod service;
 mod stop;
@@ -58,10 +61,9 @@ use svcmgr_defs::launch_retry;
 use svcmgr_defs::memory_wait::{MemoryWaits, Timer, Waiters, Wake};
 use svcmgr_defs::serial_clients::{Release, SINK_OPEN_BOUND_MS, Step, shorter_timeout};
 use svcmgr_defs::sink_watch::{
-    Due, GATE_LINES_MAX, GATE_LINES_RETRY_MS, HungLine, Kill, KillLines, Killed, NotOpenLine,
-    OpenLine, SinkStart, Watch, kill_lines,
+    Due, GATE_LINES_RETRY_MS, HungLine, Kill, KillLines, Killed, NotOpenLine, OpenLine, SinkStart,
+    Watch, kill_lines,
 };
-use svcmgr_defs::stop::ListCursor;
 use syscall_abi::SyscallError;
 
 /// Monotonic time since the first call, in nanoseconds, for the windowed
@@ -149,9 +151,17 @@ fn main() -> !
         halt_loop();
     };
 
+    // Before any service that takes the stop authority is launched.
+    let Some(stop_ep) = stop::start(&deaths)
+    else
+    {
+        halt_loop();
+    };
+
     // From here on svcmgr's lines go through its log sender, so nothing the log
     // sink does or fails to do holds this thread, the only one that serves a
-    // death, a request or a timer. Not earlier: each failure above ends svcmgr
+    // death, a client's request or a timer, nor the stop thread, which has no
+    // request before a launch. Not earlier: each failure above ends svcmgr
     // with its line the last thing it does, which a queue would lose, and
     // init-logd receives until reconciliation launches the log sink. A sender
     // that does not start is not fatal: std says so once, and each line is
@@ -176,7 +186,14 @@ fn main() -> !
 
     std::os::seraph::log!(debug: "waiting for handover");
 
-    event_loop(info, &caps, deaths, core_death_queue, ipc_buf, &mut state);
+    event_loop(
+        info,
+        &caps,
+        deaths,
+        (core_death_queue, stop_ep),
+        ipc_buf,
+        &mut state,
+    );
 }
 
 /// Entries and observers of the core-death queue: one main-thread and one
@@ -813,7 +830,7 @@ fn event_loop(
     info: &StartupInfo,
     caps: &service::SvcmgrCaps,
     deaths: death_set::DeathSet,
-    core_death_queue: u64,
+    (core_death_queue, stop_ep): (u64, u64),
     ipc_buf: *mut u64,
     state: &mut SvcmgrState,
 ) -> !
@@ -822,7 +839,7 @@ fn event_loop(
     let sink_open_notification = sink_open_member(&deaths);
     let restart_ctx = restart::RestartCtx {
         procmgr_ep: info.procmgr_endpoint,
-        service_ep: caps.service_ep,
+        stop_ep,
         bootstrap_ep: caps.bootstrap_ep,
         ipc_buf,
         deaths,
@@ -966,9 +983,9 @@ fn sink_steps(state: &SvcmgrState, ctx: &restart::RestartCtx, bits: u64)
 /// the log sender's queue has room for all of them (`GATE_LINES_MAX`): the
 /// queue drops the newest line when it is full, and the lines svcmgr logged
 /// while no log sink received can have filled it, so without the check the
-/// lines about the log sink's own death would be the ones lost. Only this thread
-/// logs in svcmgr, and the sender only takes messages off the queue, so the
-/// room it saw is still there when it logs. Until then the held lines stay
+/// lines about the log sink's own death would be the ones lost. It holds the
+/// turn at logging ([`log_turn`]) from its look at the room to its last line, so
+/// the room it saw is still there when it logs. Until then the held lines stay
 /// owed, and an instance that dies meanwhile has them printed
 /// (`restart::print_owed_lines`). Returns how long the main loop waits, in
 /// milliseconds, before it tries again; 0 when nothing is owed, which arms no
@@ -985,10 +1002,11 @@ fn log_gate_lines(state: &SvcmgrState, ctx: &restart::RestartCtx) -> u64
     {
         return 0;
     };
-    if !std::os::seraph::log::queue_takes(GATE_LINES_MAX)
+    let Some(turn) = log_turn::with_room()
+    else
     {
         return GATE_LINES_RETRY_MS;
-    }
+    };
     if let Some(mut held) = ctx.sink_held.get()
     {
         restart::log_held(service, &mut held);
@@ -1000,6 +1018,7 @@ fn log_gate_lines(state: &SvcmgrState, ctx: &restart::RestartCtx) -> u64
         times: start.times(),
     };
     std::os::seraph::log!("{line}");
+    drop(turn);
     start.gate_lines_logged();
     ctx.sink_start.set(Some(start));
     0
@@ -1532,8 +1551,8 @@ fn retry_memory_waits(state: &mut SvcmgrState, ctx: &restart::RestartCtx, wake: 
 
 /// Receive a request on the service endpoint, check it at the request gate
 /// (`svcmgr_labels::TABLE`), which answers a refused one and deletes its
-/// capabilities, and serve an admitted one: the handover, a discovery-registry
-/// publish or query, or a stop-authority holder's stop or list. `ctx`
+/// capabilities, and serve an admitted one: the handover, or a
+/// discovery-registry publish or query. `ctx`
 /// carries the procmgr / bootstrap / death-queue state the
 /// `HANDOVER_COMPLETE` → `reconcile_and_launch` path needs to spawn
 /// `.svc`-defined services. The reply is left in `reply`, empty here, for the loop to send, and
@@ -1637,20 +1656,6 @@ fn dispatch_ipc(
             reply.set_status(handle_publish_endpoint(&request, &mut state.registry));
         }
         Op::QueryEndpoint => handle_query_endpoint(&request, &mut state.registry, reply),
-        Op::StopCandidate =>
-        {
-            let tag = DeathTag::from_correlator(request.word(0));
-            stop::handle_stop_candidate(tag, state, ctx, reply);
-        }
-        Op::ListCandidates =>
-        {
-            let cursor = ListCursor::new(request.word(0));
-            stop::handle_list_candidates(cursor, state, ctx, reply);
-        }
-        Op::ListStopSources =>
-        {
-            stop::handle_list_stop_sources(ListCursor::new(request.word(0)), state, reply);
-        }
     }
 }
 
@@ -1805,7 +1810,7 @@ fn dispatch_deaths(state: &mut SvcmgrState, ctx: &restart::RestartCtx)
 /// down ([`substrate_alive`]), since the call blocks until procmgr answers.
 /// Every caller of [`route_death`] but the resync, which chooses the same way
 /// (`svcmgr_defs::death_caps::resync`), routes the reason this gives.
-pub(crate) fn process_death_reason(
+fn process_death_reason(
     state: &SvcmgrState,
     ctx: &restart::RestartCtx,
     tag: DeathTag,
@@ -1840,12 +1845,7 @@ pub(crate) fn process_death_reason(
 /// inactive, so svcmgr calls the dead member no more, and nothing else runs:
 /// no line, no restart decision, and no graceful shutdown, each of which
 /// could wait on the dead member.
-pub(crate) fn route_death(
-    tag: DeathTag,
-    exit_reason: u64,
-    state: &mut SvcmgrState,
-    ctx: &restart::RestartCtx,
-)
+fn route_death(tag: DeathTag, exit_reason: u64, state: &mut SvcmgrState, ctx: &restart::RestartCtx)
 {
     let idx = tag.index();
     let Some(svc) = state.table.services.get(idx)
@@ -1925,7 +1925,7 @@ fn route_namespace_server_death(
 /// end when one of its threads has ended it. A fault or exit of a
 /// worker thread of a procmgr-created service shows here only once procmgr
 /// has torn the service down.
-pub(crate) fn observed_death(entry: &service::ServiceEntry) -> Option<u64>
+fn observed_death(entry: &service::ServiceEntry) -> Option<u64>
 {
     restart::caps_death(entry.thread_cap, entry.aspace_cap)
 }
@@ -2004,7 +2004,7 @@ impl svcmgr_defs::death_caps::ResyncTable for ResyncCtx<'_>
 /// Whether every service whose address space svcmgr holds (memmgr and
 /// procmgr, which init created by raw syscalls) is active and shown alive by
 /// the kernel, so a call into procmgr is answered.
-pub(crate) fn substrate_alive(state: &SvcmgrState) -> bool
+fn substrate_alive(state: &SvcmgrState) -> bool
 {
     state
         .table
@@ -2149,7 +2149,7 @@ fn initiate_graceful_shutdown(state: &mut SvcmgrState, ctx: &restart::RestartCtx
 /// Whether `entry`'s service is running: the entry is active, holds an
 /// instance, and the kernel does not show that instance dead
 /// ([`observed_death`]).
-pub(crate) fn service_running(entry: &service::ServiceEntry) -> bool
+fn service_running(entry: &service::ServiceEntry) -> bool
 {
     entry.active && entry.thread_cap != 0 && observed_death(entry).is_none()
 }

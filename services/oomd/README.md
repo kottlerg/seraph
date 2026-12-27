@@ -29,11 +29,11 @@ sessiond lists none. With `OOMD_STOP=no` it names the service it would stop and 
 none.
 
 oomd acts only through the capabilities its recipe endows: the stop authority svcmgr mints for
-`stop_authority = yes`, a SEND on svcmgr's endpoint that serves the stop labels (`LIST_CANDIDATES`,
-`STOP_CANDIDATE`) and the list of stop sources (`LIST_STOP_SOURCES`) and nothing else, the
-stop-badged SENDs that list hands it for one act, and its own memmgr endpoint, on which, after its
-start, it makes only the `QUERY_POOL_STATUS` query. It holds no process handle and no debug
-authority, and holds no fault. Its recipe also sets `reserve = yes`, so it runs while the pool
+`stop_authority = yes`, a SEND on svcmgr's stop endpoint, which serves the stop labels
+(`LIST_CANDIDATES`, `STOP_CANDIDATE`) and the list of stop sources (`LIST_STOP_SOURCES`) and nothing
+else, the stop-badged SENDs that list hands it for one act, and its own memmgr endpoint, on which,
+after its start, it makes only the `QUERY_POOL_STATUS` query. It holds no process handle and no
+debug authority, and holds no fault. Its recipe also sets `reserve = yes`, so it runs while the pool
 outside the reserve is spent; it touches its stack and heap and funds its CSpace headroom at start,
 and allocates nothing after.
 
@@ -85,10 +85,11 @@ leader's end. The level falls to `NORMAL`, memhog's next instance is idle, and o
 stop of each. In a boot that stages crashd with a stall, a child of svctest writes the pages of a
 demand region while the pool is full. svctest sets stopsrc's gate, which oomd stops after every job
 and session and fails to stop while it is set, so oomd stops nothing past it; svctest starts the
-write once sessiond lists no candidate and memhog has taken back what the stops freed, and
-withdraws the gate once crashd holds the write, so the
-hold covers only memhog's stop, and crashd resumes the write once the stop frees memory. With
-`OOMD_STOP=no`, the phase checks that nothing stops memhog
+write once sessiond lists no candidate and memhog has taken back what the stops freed, and withdraws
+the gate once crashd holds the write, so the hold covers only memhog's stop, and crashd resumes the
+write once the stop frees memory. With `OOMD_STOP=no`, the phase checks that nothing stops memhog.
+The `oomd_stop_in_restart` phase holds svcmgr's main thread in a bootstrap round while memory is
+critical, and checks that oomd reads svcmgr's sources and that svcmgr stops memhog meanwhile
 ([services/svctest/README.md](../svctest/README.md)).
 
 ---

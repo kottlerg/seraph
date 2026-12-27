@@ -241,7 +241,7 @@ pub struct RestartRecipe
     /// stop it (`svcmgr_defs::stop`).
     pub oom_stop: bool,
     /// The `stop_authority = yes` service: a freshly minted SEND of the stop
-    /// kind (`STOP_AUTHORITY`) on svcmgr's service endpoint rides the slot after
+    /// kind (`STOP_AUTHORITY`) on svcmgr's stop endpoint rides the slot after
     /// its seeds and debug-authority cap on every launch. See
     /// `restart::mint_stop_authority`.
     pub stop_authority: bool,

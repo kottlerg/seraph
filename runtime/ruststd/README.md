@@ -1208,12 +1208,13 @@ own, and neither spawn can deadlock with such a request:
   restored, and a refused `CSpace` top-up, once per streak of refusals;
   [services/procmgr/README.md](../../services/procmgr/README.md) § Concurrency and § CSpace
   headroom), and the line of a refused registration whose debugger binding it cannot bind back to
-  the crash endpoint. A worker can also wait on the table lock while another writes a line under
-  it, on a path no request takes every time. While no logd receives (on a restart; on the first
-  launch init-logd still serves the endpoint), each such line, and each line another of its
-  workers writes meanwhile, waits out its bound (`LOG_CALL_TIMEOUT_MS`, or
-  `LOG_CALL_UNANSWERED_TIMEOUT_MS` once procmgr's calls have waited that long unanswered); a
-  registration served with none of them waits on no logd.
+  the crash endpoint. procmgr's log sender sends them: a worker queues its line and calls nothing
+  ([services/procmgr/README.md](../../services/procmgr/README.md) § Log sender), so a registration
+  waits on no logd, whichever worker writes a line meanwhile and whether or not it holds the table
+  lock. Only when procmgr could not start that sender does each worker send its own lines. While no
+  logd receives (on a restart; on the first launch init-logd still serves the endpoint), each such
+  line then waits out its bound (`LOG_CALL_TIMEOUT_MS`, or `LOG_CALL_UNANSWERED_TIMEOUT_MS` once
+  procmgr's calls have waited that long unanswered).
 
 Two patterns would deadlock once they hold every one of procmgr's request workers, and no in-tree
 process follows either: a spawner that waits on its new thread without bound while procmgr waits on
@@ -1343,16 +1344,17 @@ virtio-blk while logd is down failed so. A hold keeps a lock's holders off the l
 - **A server that logs under a lock its request path needs** takes a hold with the lock: fatfs's
   driver lock and vfsd's `Locked`.
 - **A server with a thread that must answer whatever logd does** opts in to the log sender at its
-  start: sessiond, whose stop thread answers oomd.
+  start: sessiond, whose stop thread answers oomd, and oomd, which acts while memory is critical and
+  logd may be down.
 - **A server that a restart of logd waits on through a bounded call, and that logs before a
   reply,** opts in to the log sender at its start: virtio-blk, fatfs and vfsd, whose callers on
   the path bound their calls (procmgr's file reads, svcmgr's walk), and procmgr, whose stop,
   teardown and create the restart is made of
   ([procmgr § Log sender](../../services/procmgr/README.md#log-sender)); memmgr logs nothing
   ([svcmgr restart protocol](../../services/svcmgr/docs/restart-protocol.md)).
-- **The server that restarts logd** opts in too: svcmgr, whose one thread for deaths, requests and
-  timers would otherwise wait on the logd it is about to restart. It starts its sender once its
-  setup has succeeded ([svcmgr § Log sender](../../services/svcmgr/README.md#log-sender)).
+- **The server that restarts logd** opts in too: svcmgr, whose one thread for deaths, client
+  requests and timers would otherwise wait on the logd it is about to restart. It starts its sender
+  once its setup has succeeded ([svcmgr § Log sender](../../services/svcmgr/README.md#log-sender)).
 - **A server that logs on a thread other processes' requests wait on, as many lines as one of its
   clients causes,** opts in too: devmgr, whose one DMA thread logs the IOMMU faults a driver's
   device raises ([devmgr § Log Sender](../../services/devmgr/docs/responsibilities.md#log-sender)).
@@ -1419,9 +1421,9 @@ process waits on the log receiver. It is called once, at the start; there is no 
   line twice. A process killed without its exit or a panic, while logd is not receiving, loses
   what the queue holds, at most `log::SENDER_BYTES`.
 - **Room.** `std::os::seraph::log::queue_takes(n)` says whether the queue has room now for `n` more
-  messages of the largest size, so a process that logs on one thread can keep lines of its own until
-  none of them would be dropped. svcmgr asks before it logs its lines about logd's death ([svcmgr
-  restart
+  messages of the largest size, so a process that logs on one thread, or whose threads log in turns,
+  can keep lines of its own until none of them would be dropped. svcmgr asks, in its main thread's
+  turn, before it logs its lines about logd's death ([svcmgr restart
   protocol](../../services/svcmgr/docs/restart-protocol.md#log-sink-start-and-emergency-print) § Log
   sink start and emergency print). It is `true` without a sender.
 - **Flush.** `std::os::seraph::log::flush()` moves the calling thread's held lines to the queue and

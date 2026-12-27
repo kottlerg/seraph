@@ -41,8 +41,8 @@ use svcmgr_defs::memory_wait::{
     WalkError,
 };
 use svcmgr_defs::sink_watch::{
-    Destroy, GATE_LINES_MAX, Hang, HungLine, InitLogd, KillLines, Killed, Kind,
-    SINK_DESTROY_BOUND_MS, SinkStart, kill_lines, not_destroyed_lines,
+    Destroy, Hang, HungLine, InitLogd, KillLines, Killed, Kind, SINK_DESTROY_BOUND_MS, SinkStart,
+    kill_lines, not_destroyed_lines,
 };
 use syscall_abi::SyscallError;
 
@@ -146,13 +146,13 @@ pub(crate) fn mint_debug_authority(ctx: &RestartCtx) -> u64
 }
 
 /// Mint a SEND of the stop kind (`STOP_AUTHORITY`, badged `STOP_BADGE`) on
-/// svcmgr's own service endpoint for a
+/// svcmgr's own stop endpoint for a
 /// `stop_authority` service's bootstrap round. `0` when the derive fails,
 /// and the slot is then absent.
 pub(crate) fn mint_stop_authority(ctx: &RestartCtx) -> u64
 {
     syscall::cap_derive_badge(
-        ctx.service_ep,
+        ctx.stop_ep,
         syscall::RIGHTS_EP_SEND,
         ipc::stop_labels::STOP_BADGE,
     )
@@ -572,9 +572,9 @@ pub(crate) fn start_process(process_handle: u64, ipc_buf: *mut u64, lines: Failu
 pub struct RestartCtx
 {
     pub procmgr_ep: u64,
-    /// svcmgr's own service endpoint, from which it mints a
+    /// svcmgr's own stop endpoint (`crate::stop`), from which it mints a
     /// `stop_authority = yes` service's SEND of the stop kind (`STOP_AUTHORITY`).
-    pub service_ep: u64,
+    pub stop_ep: u64,
     pub bootstrap_ep: u64,
     pub ipc_buf: *mut u64,
     /// The death-notification queues. A restarted service's observers are
@@ -1293,7 +1293,7 @@ enum DeathLines
 /// ([`DeathLines::Held`]) until a receiver takes them ([`SinkHeld`]): log them
 /// now when init-logd is certain to receive on the log endpoint while the
 /// instance starts (`SinkStart::receives_before_gate`), after it has made room
-/// for them in the log sender's queue ([`make_room`]), and otherwise keep them owed
+/// for them in the log sender's queue ([`log_with_room`]), and otherwise keep them owed
 /// ([`RestartCtx::sink_held`]) for svcmgr to log at the instance's gate
 /// (`crate::log_gate_lines`) or print first. Either way, tell the log client
 /// now that the receiver restarted: a call the dead instance left unanswered
@@ -1311,27 +1311,30 @@ fn write_held_lines(svc: &ServiceEntry, ctx: &RestartCtx, held: HeldLines)
         .get()
         .is_none_or(|start| start.receives_before_gate())
     {
-        make_room();
-        log_held(svc.name_str(), &mut owed);
+        log_with_room(|| log_held(svc.name_str(), &mut owed));
     }
     ctx.sink_held.set(Some(owed));
 }
 
-/// Have the log sender send what it holds to init-logd when its queue has no
-/// room for the lines about the log sink's death or hang (`GATE_LINES_MAX`)
-/// that the caller logs next, since the queue drops the newest line when it is
-/// full. For the lines logged while init-logd serves the log endpoint: no
+/// Log the lines about the log sink's death or hang with `lines`, at most
+/// `GATE_LINES_MAX` of them, holding the turn at logging
+/// (`crate::log_turn`), once the log sender's queue has room for them, since the
+/// queue drops the newest line when it is full: with none, the sender first
+/// sends what it holds to init-logd. For the lines logged while init-logd serves the log endpoint: no
 /// instance's gate follows at which svcmgr could log them later, and a print
 /// would land beside init-logd's lines. It waits on init-logd, not on logd, and
 /// for `PRINT_BOUND_MS` at most, as a print of the lines would take; what
-/// init-logd has not taken by then is dropped and counted, so the caller's
-/// lines fit.
-pub(crate) fn make_room()
+/// init-logd has not taken by then is dropped and counted, so the lines fit: the
+/// turn is not held over that wait, which would have a stop wait with it, and
+/// the stop thread's one line a request cannot fill the queue between the two.
+pub(crate) fn log_with_room(lines: impl FnOnce())
 {
-    if !std::os::seraph::log::queue_takes(GATE_LINES_MAX)
-    {
+    let turn = crate::log_turn::with_room().unwrap_or_else(|| {
         send_queued();
-    }
+        crate::log_turn::take()
+    });
+    lines();
+    drop(turn);
 }
 
 /// Give the log sender up to `PRINT_BOUND_MS` to send what it holds
@@ -1462,11 +1465,12 @@ fn permanent_death_outcome(
         (DeathLines::Held, Down::Policy | Down::NoPath | Down::BudgetSpent | Down::GivenUp)
             if ctx.init_logd_now() == InitLogd::Serves =>
         {
-            make_room();
-            for line in held_lines()
-            {
-                log_line(&line);
-            }
+            log_with_room(|| {
+                for line in held_lines()
+                {
+                    log_line(&line);
+                }
+            });
         }
         (DeathLines::Held, Down::Policy | Down::NoPath | Down::BudgetSpent | Down::GivenUp) =>
         {
@@ -1554,7 +1558,8 @@ enum Respawn
     NotDestroyed(Down),
 }
 
-/// Release svcmgr's hold on the dead instance of `svc`: `DESTROY_PROCESS`,
+/// Release svcmgr's hold on the dead instance of `svc`: the instance taken off
+/// the stop thread's board (`crate::stop::withdraw`), then `DESTROY_PROCESS`,
 /// at whose reply no thread of it runs and after which procmgr reclaims its
 /// kernel objects (thread, address space, `CSpace`, `ProcessInfo` memory cap),
 /// whose `CSpace` teardown cascades the memory caps handed to the dead process
@@ -1573,6 +1578,7 @@ fn release_instance(svc: &mut ServiceEntry, ctx: &RestartCtx)
 {
     if svc.process_handle != 0
     {
+        crate::stop::withdraw(svc.process_handle);
         let destroy_msg = IpcMessage::new(procmgr_labels::DESTROY_PROCESS);
         // SAFETY: ctx.ipc_buf is the registered IPC buffer.
         let _ = unsafe { ipc::ipc_call(svc.process_handle, &destroy_msg, ctx.ipc_buf) };
@@ -1688,7 +1694,9 @@ pub(crate) fn kill_hung_round(
 /// release destroys the instance again, and `hang`, with the destroy's time
 /// when procmgr answered, is kept for the held lines as a kill of its kind
 /// (`Hangs::record`, [`RestartCtx::sink_hang`]), with `lines`, how the caller wrote the
-/// hang ([`RestartCtx::sink_kill_lines`]). Returns what follows (`Destroy::killed`):
+/// hang ([`RestartCtx::sink_kill_lines`]). No call here waits on procmgr past
+/// that bound: the instance is not on the stop thread's board
+/// (`crate::stop::publish`), so its lock is not taken. Returns what follows (`Destroy::killed`):
 /// the death to route, or the log sink down. The caller has printed the hang
 /// first, since the destroy takes the instance's retained lines with it.
 pub(crate) fn kill_hung_sink(
@@ -1715,6 +1723,9 @@ pub(crate) fn kill_hung_sink(
     });
     if *process_handle != 0
     {
+        // No log-sink instance is on the stop thread's board
+        // (`crate::stop::publish`), whose lock that thread can hold across a call
+        // to a procmgr that does not answer.
         let _ = syscall::cap_delete(*process_handle);
         *process_handle = 0;
     }
@@ -1778,9 +1789,11 @@ fn end_down(
 /// ([`await_release`]; past the bound no create is made, a
 /// `CreateStep::Release` failure), create a new process via procmgr, bind its
 /// death observers (its main thread's, and its address space's through procmgr)
-/// under the slot's next instance and its end queue, start it, and serve its
-/// bootstrap rounds. The observers are bound before `START_PROCESS`, so no death of the
-/// new instance precedes them. Returns [`Respawn::Started`] on success, and
+/// under the slot's next instance and its end queue, start it, put it, unless it
+/// is the log sink's, on the stop thread's board (`crate::stop::publish`), and serve its bootstrap
+/// rounds, in which a stop is a death as any other. The observers are bound
+/// before `START_PROCESS`, so no death of the new instance precedes them.
+/// Returns [`Respawn::Started`] on success, and
 /// [`Respawn::DiedInBootstrap`] when the instance dies before its rounds
 /// reach it ([`serve_boot_slots`]); on a failure after the create the new
 /// child is destroyed and the entry holds no instance (`process_handle`,
@@ -1857,6 +1870,10 @@ fn restart_process(
     {
         delete_caps(&[session_creator]);
         return fail(svc);
+    }
+    if !log_sink
+    {
+        crate::stop::publish(tag, svc);
     }
 
     let Some((boot_caps, sink_kind)) =
@@ -2450,12 +2467,14 @@ pub(crate) fn configure_namespace_caps(
     }
 }
 
-/// Tear down a partially-created child: send `DESTROY_PROCESS` over its
+/// Tear down a partially-created child: take it off the stop thread's board,
+/// where a started one is, send `DESTROY_PROCESS` over its
 /// badged handle and release procmgr-side cap slots. Called when a step
 /// between procmgr's CREATE and START fails and the partial child must
 /// be reaped before the supervision loop retries.
 pub(crate) fn destroy_partial_child(process_handle: u64, thread_cap: u64, ipc_buf: *mut u64)
 {
+    crate::stop::withdraw(process_handle);
     let destroy_msg = IpcMessage::new(procmgr_labels::DESTROY_PROCESS);
     // SAFETY: ipc_buf is the registered IPC buffer.
     let _ = unsafe { ipc::ipc_call(process_handle, &destroy_msg, ipc_buf) };

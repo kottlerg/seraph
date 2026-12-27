@@ -25,12 +25,20 @@ use ipc::IpcMessage;
 use ipc::gate::gate;
 use ipc::restart_probe_labels::{self, Op};
 
+/// The name of the fixture's log stream.
+const LOG_NAME: &[u8] = b"crasher";
+
 pub fn main()
 {
-    std::os::seraph::log::register_name(b"crasher");
     let info = startup_info();
 
     let role = std::env::args().nth(2);
+    // A `worker-fault` instance makes no log call before its bootstrap round,
+    // which svcmgr's main thread serves, so a silent logd delays no restart of it.
+    if role.as_deref() != Some("worker-fault")
+    {
+        std::os::seraph::log::register_name(LOG_NAME);
+    }
     if matches!(role.as_deref(), Some("worker-fault" | "boot-fault"))
     {
         #[expect(
@@ -41,6 +49,7 @@ pub fn main()
         if role.as_deref() == Some("boot-fault")
         {
             take_boot_fault_token();
+            wait_out_boot_hold();
         }
         let record = if std::env::args().nth(3).as_deref() == Some("state")
         {
@@ -122,6 +131,42 @@ fn take_boot_fault_token()
             std::os::seraph::log!("FATAL: boot-fault: token not removed: {e}");
             syscall::thread_exit();
         }
+    }
+}
+
+/// The `boot-fault` role's hold, in its namespace: while the file is there, an
+/// instance does not ask for its bootstrap round. svctest's
+/// `oomd_stop_in_restart` phase writes it and removes it.
+const BOOT_FAULT_HOLD: &str = "/hold";
+
+/// What an instance writes once it waits on [`BOOT_FAULT_HOLD`].
+const BOOT_FAULT_HELD: &str = "/held";
+
+/// How often a held instance looks whether [`BOOT_FAULT_HOLD`] is still there.
+const BOOT_HOLD_POLL: Duration = Duration::from_millis(20);
+
+/// The `boot-fault` role's second step: while [`BOOT_FAULT_HOLD`] is there,
+/// write [`BOOT_FAULT_HELD`] and wait for the removal of the first, so svcmgr's
+/// main thread, which serves the round, answers no request and starts no
+/// restart meanwhile. svcmgr ends an instance that waits past its bound on the
+/// round (`BOOTSTRAP_ROUND_BOUND_MS`). It allocates nothing while it waits: the
+/// phase fills the pool meanwhile. A file that cannot be written logs
+/// `FATAL:`.
+fn wait_out_boot_hold()
+{
+    let held = || std::fs::metadata(BOOT_FAULT_HOLD).is_ok();
+    if !held()
+    {
+        return;
+    }
+    if let Err(e) = std::fs::write(BOOT_FAULT_HELD, b"")
+    {
+        std::os::seraph::log!("FATAL: boot-fault: hold not reported: {e}");
+        syscall::thread_exit();
+    }
+    while held()
+    {
+        thread::sleep(BOOT_HOLD_POLL);
     }
 }
 
@@ -275,6 +320,7 @@ fn worker_fault_role(creator_ep: u64, ipc_buf: *mut u64, record: NonceRecord) ->
         // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
         unsafe { ipc::bootstrap::request_slots::<1>(creator_ep, ipc_buf) }.map_or(0, |[cap]| cap)
     };
+    std::os::seraph::log::register_name(LOG_NAME);
     let nonce = syscall::random_u64().unwrap_or(0);
     if service_ep == 0 || nonce == 0
     {

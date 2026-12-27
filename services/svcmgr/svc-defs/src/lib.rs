@@ -17,7 +17,8 @@
 //! correlator and the rule that routes a death post by it ([`death_tag`]), the
 //! reading of a service's death from the caps svcmgr holds on it
 //! ([`death_caps`]), the eligibility rule of a stop and the cursor of the lists
-//! of its candidates ([`stop`]), the order of the `SET_DRIVERS_DIR` step and
+//! of its candidates ([`stop`]), the board the stop thread serves them from
+//! ([`stop_board`]), the order of the `SET_DRIVERS_DIR` step and
 //! its liveness reads ([`drivers_dir`]), what follows a restart whose create
 //! failed and when one that waits for memory is retried ([`memory_wait`]), the
 //! create flags a recipe asks procmgr for ([`create_flags`]), the correlator of
@@ -50,6 +51,7 @@ pub mod seed_cycle;
 pub mod serial_clients;
 pub mod sink_watch;
 pub mod stop;
+pub mod stop_board;
 
 pub use death_tag::DeathTag;
 
@@ -486,7 +488,7 @@ pub struct Definition
     /// a scan.
     pub shutdown_actuator: Option<ProvidedName>,
     /// `oom_stop = yes` lets svcmgr stop the service when a stop-authority
-    /// holder asks (`stop_labels::STOP_CANDIDATE` on svcmgr's endpoint),
+    /// holder asks (`stop_labels::STOP_CANDIDATE` on svcmgr's stop endpoint),
     /// routing the death through [`Definition::restart`]; svcmgr asks procmgr
     /// for a handle to its budget node, through which it reads the usage
     /// `stop_labels::LIST_CANDIDATES` reports. The parser rejects it on a

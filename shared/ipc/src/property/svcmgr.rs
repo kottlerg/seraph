@@ -4,7 +4,8 @@
 // shared/ipc/src/property/svcmgr.rs
 
 //! svcmgr's protocol, and the stop protocol its sources serve: svcmgr gates a
-//! request by its table ([`svcmgr_labels::TABLE`]) and reads a client's name
+//! request by the table of the endpoint it came on ([`svcmgr_labels::TABLE`],
+//! [`svcmgr_labels::STOP_TABLE`]) and reads a client's name
 //! ([`unpack_named_request`]), and a stop holder reads svcmgr's stop-source
 //! list ([`unpack_stop_source`]) and a stop source's candidates
 //! ([`unpack_candidate`]).
@@ -27,6 +28,7 @@ pub(super) fn holds(input: &Input<'_>)
 {
     let data = input.data();
     input.gate_holds(&svcmgr_labels::TABLE);
+    input.gate_holds(&svcmgr_labels::STOP_TABLE);
     input.gate_holds(&stopsrc_labels::TABLE);
     input.gate_holds(&memhog_labels::TABLE);
     input.gate_holds(&restart_probe_labels::TABLE);
@@ -376,6 +378,7 @@ mod tests
                 svcmgr_labels::unpack_named_request(request.label(), request.words()).is_some()
             })
         }));
+        assert!(reach(&svcmgr_labels::STOP_TABLE));
         assert!(reach(&stopsrc_labels::TABLE));
         assert!(reach(&memhog_labels::TABLE));
         assert!(reach(&restart_probe_labels::TABLE));

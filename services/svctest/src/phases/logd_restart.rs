@@ -186,7 +186,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const SVCMGR_LINES: [&[u8]; 2] = [b"service died: logd", b"service restarted: logd"];
 
 /// svcmgr's line for its stop of the `memhog` fixture, which it writes once
-/// procmgr has stopped the fixture's process (`services/svcmgr/src/stop.rs` `handle_stop_candidate`).
+/// procmgr has stopped the fixture's process (`services/svcmgr/src/stop.rs` `stop`).
 const MEMHOG_STOP_LINE: &[u8] = b"stop memhog: stopped for a stop-authority holder";
 
 /// The timed retries of the log sink's memory wait

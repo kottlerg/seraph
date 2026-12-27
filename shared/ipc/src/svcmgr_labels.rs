@@ -5,11 +5,15 @@
 
 //! IPC labels for the service manager (`svcmgr`).
 //!
-//! svcmgr's request gate admits a request by [`TABLE`], which holds each
-//! label's badge kind, right, data words and capabilities, and refuses any
-//! other with [`crate::gate::REQUEST_REFUSED`], deleting its capabilities. The
-//! refusals a label's own documentation names are svcmgr's, of a request the
-//! gate admitted.
+//! svcmgr serves two endpoints, each through the request gate
+//! ([`crate::gate`]) and a table of its own: its service endpoint by
+//! [`TABLE`], and its stop endpoint, on which it is the service class's stop
+//! source and lists the other sources, by [`STOP_TABLE`]. A table holds each
+//! label's badge kind, right, data words and capabilities, and the gate refuses
+//! any other request, the other endpoint's labels among them, with
+//! [`crate::gate::REQUEST_REFUSED`], deleting its capabilities. The refusals a
+//! label's own documentation names are svcmgr's, of a request the gate
+//! admitted.
 
 // Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
 // defines functions, imports the prelude the crate root imports.
@@ -183,8 +187,7 @@ pub const HANDOVER_COMPLETE: u64 = 2;
 /// on svcmgr's endpoint (init, and procmgr's per-child source), which is what
 /// keeps the right theirs: every other SEND on the endpoint is already badged
 /// (a badge is set once) without it — devmgr's with [`PUBLISH_AUTHORITY`],
-/// each stop-authority holder's of the stop kind
-/// ([`crate::stop_labels::STOP_AUTHORITY`]), the published `svcmgr` name's
+/// the published `svcmgr` name's
 /// with [`PUBLISHED_SEND_BADGE`], and each per-process
 /// `service_registry_cap` with a process badge, a client badge with no rights
 /// over 48 bits of identity.
@@ -196,8 +199,7 @@ pub const HANDOVER_BADGE: u64 =
 /// Badge on the SEND svcmgr publishes on its own endpoint under the
 /// `svcmgr` name: a client badge with no rights over the reserved identity
 /// 1, so a consumer can `QUERY_ENDPOINT` through it but cannot re-badge it
-/// to mint [`HANDOVER_AUTHORITY`], [`PUBLISH_AUTHORITY`] or the stop kind
-/// ([`crate::stop_labels::STOP_AUTHORITY`]).
+/// to mint [`HANDOVER_AUTHORITY`] or [`PUBLISH_AUTHORITY`].
 pub const PUBLISHED_SEND_BADGE: u64 = 1;
 const _: () = core::assert!(
     PUBLISHED_SEND_BADGE == Badge::with_identity_bits(Kind::CLIENT, Rights::NONE, 1).raw()
@@ -276,12 +278,18 @@ pub enum Op
     PublishEndpoint,
     /// [`QUERY_ENDPOINT`].
     QueryEndpoint,
+}
+
+/// The operations of svcmgr's stop endpoint, one for each label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopOp
+{
     /// [`LIST_STOP_SOURCES`].
-    ListStopSources,
+    ListSources,
     /// [`stop_labels::STOP_CANDIDATE`].
-    StopCandidate,
+    Stop,
     /// [`stop_labels::LIST_CANDIDATES`].
-    ListCandidates,
+    List,
 }
 
 const _: () = core::assert!(
@@ -305,30 +313,33 @@ const fn named(op: Op, opcode: u64, rights: Need, caps: u8) -> Row<Op>
     }
 }
 
-/// The service endpoint's gate rows: the client labels, the list of stop
-/// sources on the stop kind, and the stop protocol's as every stop source
-/// serves them.
-const ROWS: [Row<Op>; 6] = {
-    let [stop, list] = stop_labels::rows(Op::StopCandidate, Op::ListCandidates);
+/// The service endpoint's gate rows: the client labels.
+const ROWS: [Row<Op>; 3] = [
+    Row {
+        op: Op::HandoverComplete,
+        opcode: HANDOVER_COMPLETE,
+        mask: WHOLE_LABEL,
+        kind: Kind::CLIENT,
+        rights: Need::Every(HANDOVER_AUTHORITY),
+        words: Count::exactly(0),
+        caps: Count::exactly(0),
+    },
+    named(
+        Op::PublishEndpoint,
+        PUBLISH_ENDPOINT,
+        Need::Every(PUBLISH_AUTHORITY),
+        1,
+    ),
+    named(Op::QueryEndpoint, QUERY_ENDPOINT, Need::Nothing, 0),
+];
+
+/// The stop endpoint's gate rows: the list of stop sources, and the stop
+/// protocol's as every stop source serves them.
+const STOP_ROWS: [Row<StopOp>; 3] = {
+    let [stop, list] = stop_labels::rows(StopOp::Stop, StopOp::List);
     [
         Row {
-            op: Op::HandoverComplete,
-            opcode: HANDOVER_COMPLETE,
-            mask: WHOLE_LABEL,
-            kind: Kind::CLIENT,
-            rights: Need::Every(HANDOVER_AUTHORITY),
-            words: Count::exactly(0),
-            caps: Count::exactly(0),
-        },
-        named(
-            Op::PublishEndpoint,
-            PUBLISH_ENDPOINT,
-            Need::Every(PUBLISH_AUTHORITY),
-            1,
-        ),
-        named(Op::QueryEndpoint, QUERY_ENDPOINT, Need::Nothing, 0),
-        Row {
-            op: Op::ListStopSources,
+            op: StopOp::ListSources,
             opcode: LIST_STOP_SOURCES,
             mask: WHOLE_LABEL,
             kind: stop_labels::STOP_AUTHORITY,
@@ -346,26 +357,35 @@ const ROWS: [Row<Op>; 6] = {
 pub const TABLE: Table<Op, BadgeLayout> = Table::new(&ROWS);
 
 /// Every label svcmgr's service endpoint serves.
-pub const LABELS: [u64; 6] = [
-    HANDOVER_COMPLETE,
-    PUBLISH_ENDPOINT,
-    QUERY_ENDPOINT,
-    LIST_STOP_SOURCES,
-    stop_labels::STOP_CANDIDATE,
-    stop_labels::LIST_CANDIDATES,
-];
+pub const LABELS: [u64; 3] = [HANDOVER_COMPLETE, PUBLISH_ENDPOINT, QUERY_ENDPOINT];
 
 const _: () = core::assert!(
     TABLE.serves_labels(&LABELS),
     "a svcmgr label has no row, or a row no label"
 );
 
+/// The table svcmgr's stop endpoint checks every request against
+/// (`services/svcmgr/docs/ipc-interface.md` § Stop authority).
+pub const STOP_TABLE: Table<StopOp, BadgeLayout> = Table::new(&STOP_ROWS);
+
+/// Every label svcmgr's stop endpoint serves.
+pub const STOP_LABELS: [u64; 3] = [
+    LIST_STOP_SOURCES,
+    stop_labels::STOP_CANDIDATE,
+    stop_labels::LIST_CANDIDATES,
+];
+
+const _: () = core::assert!(
+    STOP_TABLE.serves_labels(&STOP_LABELS),
+    "a label of svcmgr's stop endpoint has no row, or a row no label"
+);
+
 /// List the stop sources: the running services whose recipes set
 /// `stop_source`, each with its class and a SEND, on its stop endpoint when its
 /// recipe sets `stop_endpoint` and on its service endpoint otherwise,
 /// badged [`crate::stop_labels::STOP_BADGE`], of the stop kind, through which
-/// the holder lists and stops that source's candidates. Served only on a badge
-/// of the stop kind.
+/// the holder lists and stops that source's candidates. Served on svcmgr's stop
+/// endpoint alone, only on a badge of the stop kind.
 ///
 /// `data[0]` is the cursor: 0 starts the walk, and each reply's `data[1]`
 /// is the cursor that resumes it, greater than the one asked, as
@@ -458,7 +478,7 @@ fn stop_source_base(index: usize) -> Option<usize>
 mod tests
 {
     use crate::badge::{Badge, Kind, Rights};
-    use crate::gate::Refusal;
+    use crate::gate::{BadgeLayout, Refusal, Table};
     use crate::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, stop_labels, svcmgr_labels};
 
     /// The badge of kind `kind` carrying `rights`.
@@ -475,8 +495,8 @@ mod tests
     {
         use svcmgr_labels::{
             CLIENT_RIGHTS, HANDOVER_AUTHORITY, HANDOVER_BADGE, HANDOVER_COMPLETE,
-            LIST_STOP_SOURCES, PUBLISH_AUTHORITY, PUBLISH_BADGE, PUBLISH_ENDPOINT,
-            PUBLISHED_SEND_BADGE, QUERY_ENDPOINT, TABLE,
+            PUBLISH_AUTHORITY, PUBLISH_BADGE, PUBLISH_ENDPOINT, PUBLISHED_SEND_BADGE,
+            QUERY_ENDPOINT, STOP_LABELS, STOP_TABLE, TABLE,
         };
         let process = badge(Kind::CLIENT, Rights::NONE);
         let both = badge(Kind::CLIENT, PUBLISH_AUTHORITY.union(HANDOVER_AUTHORITY));
@@ -521,17 +541,37 @@ mod tests
                 assert_eq!(decide(badge), kind, "label {label:#x} on {badge:#x}");
             }
         }
-        for label in [
-            LIST_STOP_SOURCES,
-            stop_labels::STOP_CANDIDATE,
-            stop_labels::LIST_CANDIDATES,
-        ]
+        for label in STOP_LABELS
         {
-            let decide = |badge| TABLE.admit(label, badge, 1, 0).map(|_| ());
+            let decide = |badge| STOP_TABLE.admit(label, badge, 1, 0).map(|_| ());
             assert_eq!(decide(stop_labels::STOP_BADGE), Ok(()), "label {label}");
             for badge in [process, PUBLISH_BADGE, HANDOVER_BADGE, both, other]
             {
                 assert_eq!(decide(badge), kind, "label {label} on {badge:#x}");
+            }
+        }
+    }
+
+    // Defect caught: a stop label the service endpoint still serves, whose
+    // requests then wait for a restart on the main thread, or a client label on
+    // the stop endpoint, which the stop thread cannot serve.
+    #[test]
+    fn each_endpoint_refuses_the_others_labels()
+    {
+        use svcmgr_labels::{LABELS, STOP_LABELS, STOP_TABLE, TABLE};
+        let unknown = Err(Refusal::UnknownLabel);
+        for badge in [
+            stop_labels::STOP_BADGE,
+            badge(Kind::CLIENT, svcmgr_labels::CLIENT_RIGHTS),
+        ]
+        {
+            for label in STOP_LABELS
+            {
+                assert_eq!(TABLE.admit(label, badge, 1, 0).map(|_| ()), unknown);
+            }
+            for label in LABELS
+            {
+                assert_eq!(STOP_TABLE.admit(label, badge, 1, 0).map(|_| ()), unknown);
             }
         }
     }
@@ -544,20 +584,40 @@ mod tests
     fn each_label_is_admitted_with_its_words_and_caps_alone()
     {
         use svcmgr_labels::{
-            HANDOVER_BADGE, HANDOVER_COMPLETE, LIST_STOP_SOURCES, NAME_WORDS, PUBLISH_BADGE,
-            PUBLISH_ENDPOINT, QUERY_ENDPOINT, TABLE,
+            HANDOVER_BADGE, HANDOVER_COMPLETE, NAME_WORDS, PUBLISH_BADGE, PUBLISH_ENDPOINT,
+            QUERY_ENDPOINT, STOP_LABELS, STOP_TABLE, TABLE,
         };
-        let stop = stop_labels::STOP_BADGE;
-        let shapes = [
-            (HANDOVER_COMPLETE, HANDOVER_BADGE, 0..=0, 0),
-            (PUBLISH_ENDPOINT, PUBLISH_BADGE, 1..=NAME_WORDS, 1),
-            (QUERY_ENDPOINT, 1, 1..=NAME_WORDS, 0),
-            (LIST_STOP_SOURCES, stop, 1..=1, 0),
-            (stop_labels::STOP_CANDIDATE, stop, 1..=1, 0),
-            (stop_labels::LIST_CANDIDATES, stop, 1..=1, 0),
-        ];
+        assert_shapes(
+            &TABLE,
+            &[
+                (HANDOVER_COMPLETE, HANDOVER_BADGE, 0..=0, 0),
+                (PUBLISH_ENDPOINT, PUBLISH_BADGE, 1..=NAME_WORDS, 1),
+                (QUERY_ENDPOINT, 1, 1..=NAME_WORDS, 0),
+            ],
+        );
+        assert_shapes(
+            &STOP_TABLE,
+            &STOP_LABELS.map(|label| (label, stop_labels::STOP_BADGE, 1..=1, 0)),
+        );
+        // Only a name request's label carries a length.
+        assert_eq!(
+            TABLE.admit(HANDOVER_COMPLETE | (1 << 16), HANDOVER_BADGE, 0, 0),
+            Err(Refusal::UnknownLabel)
+        );
+    }
+
+    /// Check that `table` admits each of `shapes`, a label and its badge, with
+    /// the words and the caps the shape names alone, and not the label with a
+    /// stray high bit.
+    fn assert_shapes<Op: Copy + PartialEq + core::fmt::Debug>(
+        table: &Table<Op, BadgeLayout>,
+        shapes: &[(u64, u64, core::ops::RangeInclusive<usize>, usize)],
+    )
+    {
+        use svcmgr_labels::NAME_WORDS;
         for (label, badge, words, caps) in shapes
         {
+            let (label, badge, caps) = (*label, *badge, *caps);
             for sent_words in 0..=NAME_WORDS + 1
             {
                 for sent_caps in 0..=2
@@ -575,22 +635,17 @@ mod tests
                         Ok(())
                     };
                     assert_eq!(
-                        TABLE.admit(label, badge, sent_words, sent_caps).map(|_| ()),
+                        table.admit(label, badge, sent_words, sent_caps).map(|_| ()),
                         decision,
                         "label {label}, {sent_words} words, {sent_caps} caps"
                     );
                 }
             }
             assert_eq!(
-                TABLE.admit(label | (1 << 32), badge, *words.start(), caps),
+                table.admit(label | (1 << 32), badge, *words.start(), caps),
                 Err(Refusal::UnknownLabel)
             );
         }
-        // Only a name request's label carries a length.
-        assert_eq!(
-            TABLE.admit(HANDOVER_COMPLETE | (1 << 16), HANDOVER_BADGE, 0, 0),
-            Err(Refusal::UnknownLabel)
-        );
     }
 
     // Defect caught: a name read past its words, at another length, or with
@@ -737,6 +792,20 @@ mod proofs
     {
         property::request_gate_holds(
             &super::TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+
+    /// As [`every_request_is_decided_by_the_first_failing_check`], over the
+    /// stop endpoint's table.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_stop_request_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &super::STOP_TABLE,
             &property::any_message::<6>(),
             kani::any(),
             kani::any(),

@@ -127,7 +127,7 @@ pub struct Caps
     /// `DEBUG_AUTHORITY`-badged `SEND|GRANT` on procmgr, which the recipe's
     /// `debug_authority = yes` delivers in slot 33, after the seeds.
     pub debug_authority: u64,
-    /// SEND of the stop kind on svcmgr's service endpoint (`STOP_BADGE`),
+    /// SEND of the stop kind on svcmgr's stop endpoint (`STOP_BADGE`),
     /// which the recipe's `stop_authority = yes` delivers in slot 34, after
     /// the debug-authority slot.
     pub stop_authority: u64,

@@ -51,17 +51,18 @@ routes the fault of a thread other than the main thread. Its recipe,
 state`, `restart = on_failure`, `critical = no`, `namespace =
 subtree:/data/machine/state/crasher-worker:LOOKUP+STAT+READ+WRITE+MUTATE_DIR`, `state = yes`,
 `provides = crasher.worker`, `oom_stop = yes`), is co-staged with `svctest` wherever `crasher.svc`
-is. The role takes the provided name's service endpoint from bootstrap slot 0, logs `worker-fault:
-serving`, and serves `ipc::restart_probe_labels`: `PROBE_INSTANCE` replies a per-instance random
-nonce in word 0, and `PROBE_FAULT_WORKER` replies, then receives nothing more while a worker thread
-takes a terminal fault after `FAULT_DELAY_MS` (200 ms), logging `worker-fault: worker thread
-faulting`. Its request gate (`ipc::restart_probe_labels::TABLE`) admits each on a client badge, with
-no data word and no capability, and refuses any other request `REQUEST_REFUSED`. The role starts
-that thread before it serves and lets it go on the request, so the fault takes no memory when it is
-asked for, and one asked for while memory is critical still happens. An instance that cannot start
-the thread (memmgr refuses its IPC buffer's grant while memory is critical) logs `worker-fault:
-worker thread not started` at warn level and tries again every 50 ms, serving once it runs. procmgr
-tears the process down, and svcmgr restarts it through its address-space observer; svctest's
+is. The role takes the provided name's service endpoint from bootstrap slot 0 before its first log
+call, so its restart does not wait on logd, logs `worker-fault: serving`, and serves
+`ipc::restart_probe_labels`: `PROBE_INSTANCE` replies a per-instance random nonce in word 0, and
+`PROBE_FAULT_WORKER` replies, then receives nothing more while a worker thread takes a terminal
+fault after `FAULT_DELAY_MS` (200 ms), logging `worker-fault: worker thread faulting`. Its request
+gate (`ipc::restart_probe_labels::TABLE`) admits each on a client badge, with no data word and no
+capability, and refuses any other request `REQUEST_REFUSED`. The role starts that thread before it
+serves and lets it go on the request, so the fault takes no memory when it is asked for, and one
+asked for while memory is critical still happens. An instance that cannot start the thread (memmgr
+refuses its IPC buffer's grant while memory is critical) logs `worker-fault: worker thread not
+started` at warn level and tries again every 50 ms, serving once it runs. procmgr tears the process
+down, and svcmgr restarts it through its address-space observer; svctest's
 `svcmgr_worker_fault_restart` phase, which skips when the staged fixture set does not declare
 `crasher-worker`, reads a new nonce from the restarted instance. `oom_stop = yes` makes it a service
 of that boot a stop-authority holder may stop, as the `memhog` fixture does ([memhog](#memhog)):
@@ -93,6 +94,11 @@ does, on `crasher.boot`. Any other failure of the removal logs `FATAL: boot-faul
 partition ships the token (`rootfs/data/machine/state/crasher-boot/die-early`), so the first launch
 dies so, and svctest's `svcmgr_boot_death` phase writes it again before it faults a serving
 instance's worker, so a restart dies so too.
+
+While its namespace holds the file `/hold` (`/data/machine/state/crasher-boot/hold`), an instance
+that did not die so writes `/held` and asks for its bootstrap round only once `/hold` is gone.
+svcmgr waits for that request on its main thread, so svctest's `oomd_stop_in_restart` phase, which
+writes and removes the file, has that thread serve nothing else for that time.
 
 The `worker-fault` role also runs under a second recipe,
 `rootfs/system/config/svcmgr/tests/crasher-once.svc` (run without `state`, `restart = never`,
@@ -273,19 +279,21 @@ it. The job is the fixture's own binary run as
 procmgr lists it under `/system/tests/fixtures/service-modes`: it touches that many pages
 of heap and sleeps until it is destroyed.
 
-svctest's `svcmgr_stop_service` phase reads that svcmgr lists the fixture as a source of the
-program class, that the stop labels answer on the SEND svcmgr hands out and the fixture's own labels
-are refused there, and that a job the fixture started is gone once the fixture has exited. Its
+svctest's `svcmgr_stop_service` phase reads that svcmgr lists the fixture as a source of the program
+class, that the stop labels answer on the SEND svcmgr hands out and the fixture's own labels are
+refused there, and that a job the fixture started is gone once the fixture has exited. Its
 `stopsrc_gate` phase checks the gate's refusals through `stopsrc.ctl.test`, the client badge with
-`GRANT`. Its `oom_policy` phase has the fixture exit, so the instance svcmgr restarts starts
-after oomd, start a job before memhog fills memory, and, while crashd holds a write, set the gate
-and withdraw it to decide when oomd moves on to memhog: oomd stops the job before memhog, and the
+`GRANT`. Its `oom_policy` phase has the fixture exit, so the instance svcmgr restarts starts after
+oomd, start a job before memhog fills memory, and, while crashd holds a write, set the gate and
+withdraw it to decide when oomd moves on to memhog: oomd stops the job before memhog, and the
 fixture reports it stopped ([services/svctest/README.md](../../svctest/README.md)). Its
 `rtc_create_retry` phase sets the gate before memhog fills memory and withdraws it once devmgr's
 restart of the RTC driver has settled, so oomd stops memhog only after devmgr's create was made
 while memory was critical, and its `logd_reserve` phase sets it the same way and withdraws it once
-svcmgr's restart of logd serves, so oomd stops memhog only after that restart. A fixture that
-lacks its endpoint or nonce logs an error and exits.
+svcmgr's restart of logd serves, so oomd stops memhog only after that restart. Its
+`oomd_stop_in_restart` phase has it set while svcmgr's main thread is held in a restart, and finds
+in oomd's line for it that oomd read the sources. A fixture that lacks its endpoint or nonce logs an
+error and exits.
 
 Source: `src/stopsrc.rs`.
 

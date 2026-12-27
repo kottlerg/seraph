@@ -78,7 +78,10 @@ logd creates its death-notification `EventQueue` and registers it with procmgr
 init-logd exiting, which lets procmgr reap init; that reap logs, and until logd's owner thread
 starts receiving the master log endpoint has no reader. Registering first, while init-logd still
 serves the endpoint and procmgr is not yet reaping init, keeps logd from blocking on procmgr in
-that window, which would deadlock against procmgr blocking on the unread log endpoint. For the same
+that window. procmgr's log sender makes its log calls, so its threads answer whether or not the log
+endpoint is read; but a procmgr that could not start one
+([services/procmgr/README.md](../../procmgr/README.md) § Log sender) makes them on the threads that
+serve requests, and each would wait on the unread endpoint until the call's bound. For the same
 reason logd spawns its owner thread before the pull, behind a gate: the thread's start waits on
 procmgr's thread registration, and the spawn returns once it has started
 ([`ipc-interface.md`](ipc-interface.md) § Owner thread). After the release, logd has

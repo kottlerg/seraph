@@ -300,8 +300,9 @@ fn main() -> !
     // thread receives there is no other reader on the log endpoint.
     // Registering here — while init's main has already exited but init-logd
     // is still serving, so procmgr is not yet reaping init — keeps logd from
-    // blocking on procmgr in that window, which would deadlock against
-    // procmgr blocking on the unmanned log endpoint. After the pull, logd
+    // blocking on procmgr in that window: a procmgr that could not start its
+    // log sender makes its log calls on the threads that serve requests, and
+    // each would wait on the unmanned log endpoint. After the pull, logd
     // opens the owner thread's gate with no further procmgr dependency, so the
     // owner drains the reap's log line.
     let Some(death_eq) = create_death_eq()

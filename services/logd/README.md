@@ -199,8 +199,8 @@ under its sender's name, the first after the restart included
   live badges (`QUERY_LIVE_PROCESSES`) and logd evicts the slots it snapshotted
   before the walk that the walk did not list. The walk runs on its own thread:
   neither the owner thread nor the main thread calls procmgr after startup, since
-  procmgr's own synchronous log calls would deadlock against it (see
-  [`docs/ipc-interface.md`](docs/ipc-interface.md) § Death-queue resync).
+  a procmgr without a log sender makes its log calls on the threads that would
+  answer (see [`docs/ipc-interface.md`](docs/ipc-interface.md) § Death-queue resync).
 
 * **Debuggable.** The maintainer decided that logd does not declare itself
   undebuggable to procmgr (`procmgr_labels::DECLARE_NO_DEBUG`): every

@@ -529,7 +529,7 @@ The owner thread answers a query, a subscription (§ Subscriptions) and a sink
 control request (§ Sink control) from the table, the history and the sinks' state
 it owns, as it serves the stream labels (§ Owner thread), and calls no other
 service to answer it, so none of them waits on another service (§ Death-queue
-resync gives the deadlock a call to procmgr would risk). The wire format is
+resync gives the wait a call to procmgr would risk). The wire format is
 defined in `ipc::log_query` and `ipc::log_control`.
 The reply's label carries the status in bits 0-15, the reply's entry count in
 bits 16-31, and in bit 32 whether more entries follow this page, but on a request the gate refuses
@@ -1455,10 +1455,13 @@ One walk runs at a time. A request for a resync while one is in flight marks
 another due, and it starts as soon as the current walk ends, so the deaths
 dropped during a walk are covered by the next one.
 
-Neither the owner nor the main thread calls procmgr after startup.
-`seraph::log!` is a synchronous `ipc_call` on the master log endpoint, so while
-procmgr logs it is blocked until the owner receives; an owner's call to procmgr
-at the same moment would leave each blocked on the other. The main thread, which
+Neither the owner nor the main thread calls procmgr after startup. procmgr's log
+sender makes its log calls, so its other threads wait on no logd; but a procmgr
+that could not start one
+([services/procmgr/README.md](../../procmgr/README.md) § Log sender) makes each
+call on the thread that logs, which waits, up to the call's bound, until the
+owner receives. An owner's call to procmgr at the same moment would leave each
+blocked on the other. The main thread, which
 runs the resync, calls only the owner and devmgr, whose log calls the owner
 serves meanwhile. The owner calls no thread of logd's and no service but memmgr,
 and waits on another thread of logd's only for the runtime heap's lock, whose

@@ -3,11 +3,11 @@
 
 // services/svctest/src/phases/svcmgr.rs
 
-//! svcmgr service surface: the request gate of its service endpoint, as
-//! reached through svctest's per-process `service_registry_cap`, the SEND
-//! svcmgr publishes under `svcmgr`, its stop-authority SEND and the
-//! `svcmgr.grant` seed; and the gate of the `stopsrc` fixture, a stop source
-//! svcmgr lists.
+//! svcmgr service surface: the request gate of its service endpoint, as reached
+//! through svctest's per-process `service_registry_cap`, the SEND svcmgr
+//! publishes under `svcmgr` and the `svcmgr.grant` seed; the request gate of
+//! its stop endpoint, as reached through the stop-authority SEND; and the gate
+//! of the `stopsrc` fixture, a stop source svcmgr lists.
 
 use std::os::seraph::startup_info;
 use std::os::seraph::thread::BuilderExt;
@@ -312,16 +312,23 @@ pub(super) const BOOT_FAULT_NAME: &[u8] = b"crasher.boot";
 /// the token gone. It then writes the token, has a worker thread of the
 /// answering instance fault, and reads the nonce again: the restart svcmgr
 /// makes takes the token and dies before its request, and only the restart
-/// after that one answers, with a new nonce. Were either death left unrouted,
-/// svcmgr would wait for the request for good: the fixture is launched before
-/// svctest, which would then never run, and the second read would block until
-/// the run's timeout. The deaths take three restarts, inside svcmgr's restart
-/// budget. The phase writes the token again at its end, so a later boot of the
-/// same image takes the first-launch case again.
+/// after that one answers, with a new nonce. The deaths take three restarts,
+/// inside svcmgr's restart budget. The phase writes the token again at its
+/// end, so a later boot of the same image takes the first-launch case again.
+///
+/// A death svcmgr did not see would not show in the nonces: the round it left
+/// open ends at its bound (`ipc::bootstrap::ROUNDS_BOUND_MS`), and svcmgr
+/// destroys and restarts the instance as one that hung. So once svcmgr has
+/// logged the restart, logd's history must hold its line for the death in
+/// bootstrap, stamped after the fault, and no line of this boot for an instance
+/// of the fixture that hung in bootstrap. That line of the first launch may
+/// have left the history by then, but both launches watch the child through
+/// one function (`services/svcmgr/src/definitions/launch.rs`
+/// `serve_boot_slots`).
 ///
 /// The phase runs when the staged fixture set declares the fixture
 /// ([`super::fixtures`]) and is skipped otherwise.
-fn svcmgr_boot_death_phase(_caps: &Caps)
+fn svcmgr_boot_death_phase(caps: &Caps)
 {
     let phase = "svcmgr_boot_death";
     if !fixtures::staged(Fixture::CrasherBoot)
@@ -329,6 +336,7 @@ fn svcmgr_boot_death_phase(_caps: &Caps)
         fixtures::skip(phase, Fixture::CrasherBoot);
         return;
     }
+    assert_ne!(caps.logd_query, 0, "{phase}: no logd.query seed");
     let fixture = provided_endpoint(BOOT_FAULT_NAME, phase);
     let nonce = |what: &str| probe_nonce(fixture, phase, what);
     let write_token = || {
@@ -344,6 +352,7 @@ fn svcmgr_boot_death_phase(_caps: &Caps)
     );
 
     write_token();
+    let faulted_us = super::oom::elapsed_us();
     fault_worker(fixture, phase);
     let after = nonce("PROBE_INSTANCE after the restart that died before its request");
     assert_ne!(
@@ -355,9 +364,47 @@ fn svcmgr_boot_death_phase(_caps: &Caps)
         !recipe_staged(BOOT_FAULT_TOKEN, phase),
         "{phase}: the token is still there: the restart did not die before its request"
     );
+    assert_boot_death_seen(caps.logd_query, faulted_us, phase);
 
     write_token();
     let _ = syscall::cap_delete(fixture);
+}
+
+/// svcmgr's line once a restart of the boot-fault fixture serves
+/// (`services/svcmgr/src/restart.rs`), after the lines of the deaths before it.
+const BOOT_FAULT_RESTARTED: &[u8] = b"service restarted: crasher-boot";
+/// The start of svcmgr's line for an instance of it that died before its
+/// bootstrap request.
+const BOOT_FAULT_DIED: &[u8] = b"crasher-boot died in bootstrap";
+/// The start of svcmgr's line for one whose bootstrap round reached its bound
+/// (`svcmgr_defs::boot_round::HungInBootstrap`).
+const BOOT_FAULT_HUNG: &[u8] = b"crasher-boot hung in bootstrap";
+
+/// Require logd's history, read through `query`, to show that svcmgr saw the
+/// death in bootstrap that followed the fault at `faulted_us` after boot, and
+/// that no instance of the fixture was taken for hung in this boot.
+fn assert_boot_death_seen(query: u64, faulted_us: u64, phase: &str)
+{
+    let _ = super::logd_restart::await_line_after(query, BOOT_FAULT_RESTARTED, faulted_us, phase);
+    let (mut died, mut hung) = (false, false);
+    let holds = |bytes: &[u8], line: &[u8]| super::logd_restart::contains(bytes, line);
+    super::procmgr::logd_history_each(query, None, |entry| {
+        if entry.origin != ipc::log_query::ORIGIN_PREVIOUS
+        {
+            died |= entry.us >= faulted_us && holds(entry.bytes, BOOT_FAULT_DIED);
+            hung |= holds(entry.bytes, BOOT_FAULT_HUNG);
+        }
+        true
+    });
+    assert!(
+        !hung,
+        "{phase}: svcmgr took an instance that died before its request for one that hung: it \
+         missed the death and waited for the round's bound"
+    );
+    assert!(
+        died,
+        "{phase}: svcmgr logged no death in bootstrap after the worker's fault"
+    );
 }
 
 /// The name the one-shot fixture provides.
@@ -375,14 +422,15 @@ const ONE_SHOT_LINES: [&[u8]; 2] = [
 /// under `restart = never`, and does not restart it
 /// (`services/svcmgr/docs/restart-protocol.md` § Supervision hierarchy). The
 /// `crasher` fixture's `worker-fault` role
-/// (`rootfs/system/config/svcmgr/tests/crasher-once.svc`, `restart = never`) serves
-/// `ipc::restart_probe_labels` on the name it provides: the phase reads the
-/// instance's nonce, checks that the fixture's gate refuses a label it does
-/// not serve and a word too many, has a worker thread fault, and requires, in logd's
-/// history and stamped after the fault, svcmgr's `service died:` line for the
-/// fixture and, stamped no earlier, its no-restart line. Were the death not
-/// observed, neither line would be written and the phase would fail at its
-/// wait bound.
+/// (`rootfs/system/config/svcmgr/tests/crasher-once.svc`, `restart = never`)
+/// serves `ipc::restart_probe_labels` on the name it provides: the phase reads
+/// the instance's nonce, checks that the fixture's gate refuses a label it does
+/// not serve and a word too many, has a worker thread fault, and requires, in
+/// logd's history, svcmgr's `service died:` line for the fixture and its
+/// no-restart line, each stamped after the fault. svcmgr's log sender sends
+/// both, and a queued line's stamp can be a little late, so the phase requires
+/// no order between the two. Were the death not observed, neither line would be
+/// written and the phase would fail at its wait bound.
 ///
 /// The phase runs when the staged fixture set declares the fixture
 /// ([`super::fixtures`]) and is skipped otherwise.
@@ -413,8 +461,6 @@ fn svcmgr_one_shot_death_phase(caps: &Caps)
     let faulted_us = super::oom::elapsed_us();
     fault_worker(fixture, phase);
     let _ = syscall::cap_delete(fixture);
-    // Each line after the fault, not after the other: svcmgr's log sender sends
-    // them, and a queued line's stamp can be a little late.
     for line in ONE_SHOT_LINES
     {
         let _ = super::logd_restart::await_line_after(caps.logd_query, line, faulted_us, phase);
@@ -852,8 +898,8 @@ fn check_source_contained(authority: u64, phase: &str)
     let _ = syscall::cap_delete(fixture);
 }
 
-/// End to end: the stop authority (services/svcmgr/docs/ipc-interface.md
-/// § Stop authority). The kinds svcmgr's gate keeps apart are
+/// End to end: the stop authority (services/svcmgr/docs/ipc-interface.md § Stop
+/// authority). The labels the gate of each of svcmgr's endpoints refuses are
 /// [`svcmgr_gate_phase`]'s.
 ///
 /// Through the SEND of the stop kind svctest's recipe (`stop_authority =

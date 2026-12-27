@@ -18,6 +18,7 @@
 
 use std::time::Duration;
 
+use ipc::reply::Fault;
 use ipc::{ClassCallError, IpcMessage, devmgr_errors};
 use std::os::seraph::startup_info;
 
@@ -92,10 +93,8 @@ enum Failure
     Query(ClassCallError),
     /// The `READ` call failed or timed out, with this syscall error.
     Call(i64),
-    /// The driver replied this label other than `SUCCESS`.
-    Refused(u64),
-    /// The `SUCCESS` reply's words do not decode.
-    Malformed,
+    /// The driver's reply carries no bytes, for this reason.
+    Reply(Fault),
     /// `SYS_ENTROPY_CONTRIBUTE` failed with this error.
     Contribute(i64),
 }
@@ -145,13 +144,9 @@ impl Log
             {
                 std::os::seraph::log!(warn: "hwrng ordinal {ordinal}: READ failed, err={e}");
             }
-            Failure::Refused(label) =>
+            Failure::Reply(fault) =>
             {
-                std::os::seraph::log!(warn: "hwrng ordinal {ordinal}: READ refused, label={label:#x}");
-            }
-            Failure::Malformed =>
-            {
-                std::os::seraph::log!(warn: "hwrng ordinal {ordinal}: READ reply malformed");
+                std::os::seraph::log!(warn: "hwrng ordinal {ordinal}: READ yielded nothing: {fault}");
             }
             Failure::Contribute(e) =>
             {
@@ -163,7 +158,9 @@ impl Log
 
 /// Read [`READ_BYTES`] from the driver `driver` and contribute them through
 /// `entropy`. Returns the bytes contributed, which may be fewer than asked
-/// when the device produced fewer.
+/// when the device produced fewer. The driver is a process entropyd does not
+/// trust: its reply is read whole or not at all, and a capability it sends is
+/// deleted ([`hwrng_protocol::read_reply`]).
 fn feed(driver: u64, entropy: u64, ipc_buf: *mut u64) -> Result<usize, Failure>
 {
     let request = IpcMessage::builder(hwrng_protocol::READ)
@@ -172,20 +169,15 @@ fn feed(driver: u64, entropy: u64, ipc_buf: *mut u64) -> Result<usize, Failure>
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let reply = unsafe { ipc::ipc_call_timeout(driver, &request, ipc_buf, READ_TIMEOUT_MS) }
         .map_err(Failure::Call)?;
-    if reply.label != hwrng_protocol::errors::SUCCESS
-    {
-        return Err(Failure::Refused(reply.label));
-    }
     let mut bytes = [0u8; READ_BYTES];
-    let result = match hwrng_protocol::decode_reply(reply.words(), &mut bytes)
-    {
-        Some(count) => bytes.get(..count).map_or(Err(Failure::Malformed), |taken| {
+    let result = hwrng_protocol::read_reply(&reply, &mut bytes)
+        .and_then(|count| bytes.get(..count).ok_or(Fault::Malformed))
+        .map_err(Failure::Reply)
+        .and_then(|taken| {
             syscall::entropy_contribute(entropy, taken)
-                .map(|()| count)
+                .map(|()| taken.len())
                 .map_err(Failure::Contribute)
-        }),
-        None => Err(Failure::Malformed),
-    };
+        });
     // Best effort: the bytes are the pool's now, so entropyd keeps no copy it
     // can help. The reply's own copy is overwritten by the next call.
     bytes.fill(0);

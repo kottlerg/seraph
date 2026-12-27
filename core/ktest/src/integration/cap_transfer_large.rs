@@ -3,23 +3,19 @@
 
 // core/ktest/src/integration/cap_transfer_large.rs
 
-//! Integration: IPC transfer of a capability whose child list exceeds one
-//! reparent batch (`MAX_REPARENT_EDITS` in the kernel's capability-internals
-//! design doc), so the kernel finishes the move in further batches after the
-//! message has committed, and the moved cap keeps its derivation position
-//! across the `CSpace` boundary.
+//! Integration: IPC transfer of a capability with a long child list, which
+//! follows the moved cap: it keeps its derivation position across the `CSpace`
+//! boundary (core/kernel/docs/capability-internals.md § Move).
 //!
 //! Two rounds, one child thread each in its own `CSpace`. In the first the
 //! server is already blocked in recv when the child calls (the call-direction
 //! transfer); in the second the child calls first and the server receives a
-//! queued sender (the receive-direction transfer, whose sender stays parked
-//! `BlockedOnReply` across the batches; its `CSpace` is not held but
-//! re-resolved through the registry before each batch, per
-//! `core/kernel/docs/capability-internals.md` § Move). The child:
+//! queued sender (the receive-direction transfer). The child:
 //!   1. Derives `CHILDREN` caps from its notification cap, one of them with
 //!      a grandchild, then calls the endpoint passing the parent cap.
 //!   2. After the reply, deletes the child that has the grandchild: the
-//!      grandchild must re-link under the moved cap in the server's `CSpace`.
+//!      grandchild must take its place under the moved cap in the server's
+//!      `CSpace`.
 //!   3. Signals the server, waits for the server's revoke, then reports
 //!      whether every probe and the grandchild became unusable.
 //!
@@ -37,7 +33,7 @@ use syscall_abi::{RIGHTS_EP_SEND_GRANT, RIGHTS_NTF_NOTIFY, RIGHTS_NTF_WAIT};
 use crate::spawn::{ArgBlock, child_args};
 use crate::{ChildStack, TestContext, TestResult};
 
-/// More children than one reparent batch.
+/// Children of the capability sent.
 const CHILDREN: usize = 300;
 /// Slot pages for the child's `CSpace`: its four caps, the children, and
 /// the grandchild.
@@ -167,7 +163,7 @@ fn run_round(ctx: &TestContext, round: usize, order: Order) -> TestResult
     {
         return Err("integration::cap_transfer_large: child failed before the revoke");
     }
-    // Clears the child's remaining children and the re-linked grandchild
+    // Clears the child's remaining children and the grandchild
     // across the CSpace boundary.
     cap_revoke(recv_sig).map_err(|_| "integration::cap_transfer_large: cap_revoke failed")?;
     notification_send(go_sig, 0x1)
@@ -250,7 +246,7 @@ extern "C" fn child_entry(arg: u64) -> !
     }
 
     // The source slot is null after the transfer; the grandchild's parent
-    // is deleted so it re-links under the moved cap in the server's CSpace.
+    // is deleted, which leaves it under the moved cap in the server's CSpace.
     if notification_send(test_sig, 0x1).is_ok()
         || cap_delete(mid).is_err()
         || notification_send(grandchild, 0x1).is_err()

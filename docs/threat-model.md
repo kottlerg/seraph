@@ -611,7 +611,7 @@ service executes as built, since procmgr verified it.
   IOMMU driver (`IOMMU_ANSWER_TIMEOUT_MS` in `shared/ipc/src/iommu_labels.rs`), a child's bootstrap
   rounds (`ROUNDS_BOUND_MS` in `shared/ipc/src/bootstrap.rs`), svcmgr's file operations
   (`FILE_OP_BOUND_MS` in `services/svcmgr/svc-defs/src/file_ops.rs`; a listing also ends at
-  `MAX_DIR_ENTRIES` entries, `services/svcmgr/svc-defs/src/unnamed.rs`), its `SHUTDOWN`
+  `MAX_DIR_ENTRIES` entries, `shared/unnamed-files/src/lib.rs`), its `SHUTDOWN`
   (`SHUTDOWN_ANSWER_TIMEOUT_MS` in `shared/ipc/src/pwrmgr_labels.rs`) and its emergency writes to
   the serial driver (`services/svcmgr/src/emergency.rs`), and every log message
   (`LOG_CALL_TIMEOUT_MS` in `shared/log/src/lib.rs`). procmgr also gives each request that waits on
@@ -662,9 +662,9 @@ service executes as built, since procmgr verified it.
   (`services/devmgr/firmware/src/pci_records.rs`), the drivers a session reaches on endpoints of its
   own in vfsd (`MAX_SESSION_DRIVERS` in `services/vfsd/session/src/drivers.rs`), vfsd's sessions,
   the anchors of each and the watches of its owners directory (`MAX_SESSIONS`, `MAX_ANCHORS` and
-  `MAX_OWNER_WATCHES` in `shared/ipc/src/vfsd_labels.rs`) and its mounts (`MAX_MOUNTS` in
-  `services/vfsd/root-backend/src/lib.rs`), the watchers of a device class in devmgr
-  (`MAX_CLASS_WATCHERS`, and `MAX_HOLDER_WATCHES` of one holder,
+  `MAX_OWNER_WATCHES` in `shared/ipc/src/vfsd_labels.rs`), its mounts and the nodes of its synthetic
+  tree (`MAX_MOUNTS` and `MAX_NODES` in `services/vfsd/root-backend/src/lib.rs`), the watchers of a
+  device class in devmgr (`MAX_CLASS_WATCHERS`, and `MAX_HOLDER_WATCHES` of one holder,
   `services/devmgr/firmware/src/watchers.rs`), what memmgr keeps for a process, its regions,
   sub-nodes and memory objects, charged to the process's budget node
   (`services/memmgr/free-pool/src/budget.rs`), the crash dump procmgr holds a process for, one at a
@@ -834,10 +834,11 @@ service executes as built, since procmgr verified it.
   scope's rolling Issue, titled `<scope>: defects found by review`, until it is fixed, and a
   mitigation above holds only as far as those items leave it. The gaps below name those that leave
   this attacker the most.
-- Some requests hold a service's threads or fill its records past any bound, in the fatal services
-  against rule (3): requests of procmgr
-  ([#2648](https://github.com/kottlerg/seraph/issues/2648)) and vfsd
-  ([#2671](https://github.com/kottlerg/seraph/issues/2671)).
+- procmgr does not count destroys in flight against the client that asks for them, as rule (3)
+  wants. The request worker that serves a `DESTROY_PROCESS`, `DESTROY_CHILD` or `DESTROY_JOB` runs
+  the teardowns itself, for a time that grows with the capabilities the processes held, and waits
+  for the teardowns already begun. So the destroys of one client can hold every request worker until
+  those teardowns end ([#2648](https://github.com/kottlerg/seraph/issues/2648)).
 - A session's compromised view service chooses which verified seal of the profile's leader runs.
   sessiond checks that its answer names the app and the entry asked for, and procmgr that the seal
   states that identifier and entry; the app's directory, the root pin and the seal hash are the view
@@ -845,9 +846,7 @@ service executes as built, since procmgr verified it.
   older one included, can run as the leader, wherever its bytes come from.
 - A client of a server it does not trust does not everywhere delete the capabilities of a reply it
   does not take, so such a server can fill the client's `CSpace`
-  ([#2657](https://github.com/kottlerg/seraph/issues/2657),
-  [#2666](https://github.com/kottlerg/seraph/issues/2666),
-  [#2658](https://github.com/kottlerg/seraph/issues/2658)).
+  ([#2657](https://github.com/kottlerg/seraph/issues/2657)).
 - procmgr reads the first thread an `ATTACH_PROCESS` asks for in its handler, outside the decoders
   rule (1) names, with no property, fuzz target or proof
   ([#2648](https://github.com/kottlerg/seraph/issues/2648)). This is an example: no list of the
@@ -882,7 +881,8 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   `last_usable_lba` and ends by the header's own LBA, for either copy; `parse_entry` refuses an
   inverted or overflowing range; `collect_partitions` checks exactly the header's entry count and
   the array's CRC32, stops at a failed read, and refuses an array of more used entries than
-  `MAX_PARTITIONS` (256), so a disk's partition list on vfsd's heap stays within 16 KiB;
+  `MAX_PARTITIONS` (256), so a disk's partition list on vfsd's heap stays within 16 KiB, reserved
+  before the disk is read, so no role is resolved over a list cut short by a failed allocation;
   `read_gpt` reads the backup GPT at the disk's last LBA only when the primary fails. A CRC32
   detects a corrupt table, not this attacker, who recomputes it.
 - A filesystem driver reaches its disk through a block-device capability badged for its partition:

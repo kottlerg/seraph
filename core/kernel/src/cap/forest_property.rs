@@ -4,39 +4,51 @@
 // core/kernel/src/cap/forest_property.rs
 
 //! Seeded property test of the derivation forest under every edit that changes
-//! it: derive and copy, anchored creation, delete, revoke batches, and the
-//! teardown drain of a dying `CSpace`, interleaved in a random order that each
-//! seed fixes.
+//! it: derive and copy, anchored creation, a Memory split, move, delete, revoke
+//! batches, and the teardown drain of a dying `CSpace`, interleaved in a random
+//! order that each seed fixes.
 //!
 //! The forest has no model or bounded proof; this test is its check. Beside the
 //! real forest (the slots' derivation links, edited by the production
 //! functions of `derivation` and `drain`) it keeps a reference model: for each
 //! live capability, the set of live capabilities above it. A derive, a copy and
 //! an anchored create put the new capability under its source or anchor; a
-//! delete takes the deleted capability out of every set; a revoke frees exactly
-//! the capabilities that have its root in their set; a drain takes the dying
-//! `CSpace`'s capabilities out of every set, since it re-links what hung under
-//! them under the nearest ancestor outside (core/kernel/docs/capability-internals.md
-//! § Derivation Tree, § Teardown Drain).
+//! split's tail is a root; a move gives the destination the source's set and
+//! its place in every other; a delete takes the deleted capability out of every
+//! set; a revoke frees exactly the capabilities that have its root in their
+//! set; a drain takes the dying `CSpace`'s capabilities out of every set
+//! (core/kernel/docs/capability-internals.md § Derivation Tree, § Teardown
+//! Drain).
 //!
 //! After every batch and at intervals between edits the test checks:
 //!
-//! - every link of every live capability resolves, and the parent, child and
-//!   sibling links agree with one another;
-//! - no chain of parent links closes a cycle;
+//! - every link of every live capability leads to a live capability, and each
+//!   child list is sound: every member names its neighbours back, and only the
+//!   two ends name the parent, which names them;
+//! - a capability on no child list is a root: its previous and next links, if
+//!   it has any, lead to other roots that name it back, along a list with two
+//!   ends;
+//! - no chain of parents closes a cycle;
 //! - each capability outside a dying `CSpace` has as real ancestors, the
-//!   dying `CSpace`'s left out, its model ancestors: an ancestor that stays
-//!   live keeps every descendant until it, or an ancestor of it, revokes.
-//!   Between two batches of a revoke, which hoists a descendant of its root
-//!   past the ancestors it has inside the subtree, a capability of the
-//!   subtree keeps the root and every ancestor of the root, and gains no
-//!   ancestor the model does not give it;
+//!   dying `CSpace`'s left out, exactly its model ancestors, between two
+//!   batches of a revoke too: an ancestor that stays live keeps every
+//!   descendant until it, or an ancestor of it, revokes;
+//! - a child of a Memory capability is a Memory capability on the same object,
+//!   and a Memory capability alone on its object has no link, which is what a
+//!   split and a merge rely on;
 //! - a revoke batch frees only descendants of its root and returns exactly the
 //!   object of each capability it freed, an anchored capability's distinct
 //!   object among them, and a revoke that reports its subtree cleared leaves no
 //!   descendant.
 //!
-//! Slot objects are distinct addresses the tree code never dereferences: it
+//! A second run also corrupts the forest: it frees a slot without taking it
+//! out, so that its neighbours keep dead links, and later capabilities take its
+//! index. The tree it was in is then tainted: edits go on in it, and what they
+//! owe is containment. Every edit and every walk ends, a tainted revoke frees
+//! only tainted capabilities, and every other tree keeps all of the above.
+//!
+//! A Memory capability names a real `MemoryObject`, which counts its slots. The
+//! other objects are distinct addresses the tree code never dereferences: it
 //! only collects them.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,16 +56,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use core::ptr::NonNull;
 
 use crate::cap::cspace::CSpace;
-use crate::cap::derivation::harness::mk_registered_cspace;
+use crate::cap::cspace::tests::dummy_object;
+use crate::cap::derivation::harness::{mk_registered_cspace, parent_of, splice};
 use crate::cap::derivation::{
-    BatchStatus, DERIVATION_LOCK, MAX_REPARENT_EDITS, MAX_REVOKE_EDITS, link_child,
-    reparent_children, resolve_slot, revoke_subtree_batch, revoke_subtree_batch_with_budget,
-    unlink_node,
+    BatchStatus, DERIVATION_LOCK, MAX_REVOKE_EDITS, link_child, replace, resolve_slot,
+    revoke_subtree_batch, revoke_subtree_batch_with_budget,
 };
-use crate::cap::drain::{DrainState, drain_batch_with_budget};
-use crate::cap::object::KernelObjectHeader;
+use crate::cap::drain::drain_batch;
+use crate::cap::object::{KernelObjectHeader, MemoryObject};
 use crate::cap::registry_epoch;
-use crate::cap::slot::{CSpaceId, CapTag, Rights, SlotId};
+use crate::cap::slot::{CSpaceId, CapTag, CapabilitySlot, Rights, SlotId};
 
 /// A slot's identity as a map key: `(cspace_id, epoch, index)`.
 type Key = (CSpaceId, u32, u32);
@@ -88,11 +100,13 @@ const SPACES: usize = 4;
 /// Steps between full checks of the forest.
 const CHECK_EVERY: usize = 16;
 
-/// The first `CSpace` id of each seed's range; one seed registers at most
-/// `ID_STRIDE` of them, so the test takes 3501 to 3692, above the ids the other
+/// The first `CSpace` id of each seed's range, in the run without corruption
+/// and in the one with it; one seed registers at most `ID_STRIDE` of them, so
+/// the runs take 3501 to 3692 and 3701 to 3892, above the ids the other
 /// derivation-tree tests take (`derivation::harness`); the scripted test below
 /// takes 3693 to 3695.
 const ID_BASE: CSpaceId = 3501;
+const ID_BASE_CORRUPT: CSpaceId = 3701;
 const ID_STRIDE: CSpaceId = 16;
 
 /// xorshift64*: a fixed sequence per seed.
@@ -138,35 +152,55 @@ struct World
     /// Each live capability's model ancestors.
     above: BTreeMap<Key, BTreeSet<Key>>,
     /// Each live capability's object.
-    object: BTreeMap<Key, usize>,
+    object: BTreeMap<Key, Object>,
     next_object: usize,
     /// The root of the revoke in flight, pinned against its own delete, as the
     /// syscall pins it.
     revoking: Option<SlotId>,
-    /// The `CSpace` being drained, and the drain's position.
-    draining: Option<(CSpaceId, DrainState)>,
-    /// Anchored capabilities created, revoke batches run, drains finished,
-    /// capabilities a revoke freed with an object other than its root's, and
-    /// checks made between two batches of one revoke, and capabilities such a
-    /// check found hoisted past a model ancestor.
-    anchored: usize,
-    revoke_batches: usize,
-    drains: usize,
-    distinct_freed: usize,
-    mid_revoke_checks: usize,
-    hoisted: usize,
+    /// The `CSpace` being drained, and the drain's cursor.
+    draining: Option<(CSpaceId, u32)>,
+    /// Live capabilities of the trees a corruption reached, no longer in the
+    /// model.
+    tainted: Vec<SlotId>,
+    seen: Seen,
 }
 
-fn object_ptr(object: usize) -> NonNull<KernelObjectHeader>
+/// What a run exercised.
+#[derive(Default)]
+struct Seen
 {
-    NonNull::new(((object + 1) * 64) as *mut KernelObjectHeader).expect("non-zero address")
+    anchored: usize,
+    moves: usize,
+    splits: usize,
+    /// Splits refused because another capability shares the object.
+    shared_splits: usize,
+    revoke_batches: usize,
+    drains: usize,
+    /// Capabilities a revoke freed with an object other than its root's.
+    distinct_freed: usize,
+    /// Checks made between two batches of one revoke.
+    mid_revoke_checks: usize,
+    /// Members of a list with no parent, between its ends, that a check met.
+    inner_roots: usize,
+    corruptions: usize,
+    /// Edits in a tainted tree, and revoke batches in one that met a dead link.
+    tainted_edits: usize,
+    dead_links: usize,
+}
+
+/// A slot's object.
+type Object = NonNull<KernelObjectHeader>;
+
+/// The `n`th object that is only an address.
+fn object_ptr(n: usize) -> Object
+{
+    NonNull::new(((n + 1) * 64) as *mut KernelObjectHeader).expect("non-zero address")
 }
 
 impl World
 {
-    fn new(seed_index: usize) -> Self
+    fn new(base: CSpaceId) -> Self
     {
-        let base = ID_BASE + seed_index as CSpaceId * ID_STRIDE;
         let mut w = Self {
             spaces: Vec::new(),
             next_id: base,
@@ -177,12 +211,8 @@ impl World
             next_object: 0,
             revoking: None,
             draining: None,
-            anchored: 0,
-            revoke_batches: 0,
-            drains: 0,
-            distinct_freed: 0,
-            mid_revoke_checks: 0,
-            hoisted: 0,
+            tainted: Vec::new(),
+            seen: Seen::default(),
         };
         for _ in 0..SPACES
         {
@@ -244,34 +274,151 @@ impl World
         Some(candidates[rng.below(candidates.len())])
     }
 
-    /// Occupy a slot of `space` holding `object`; the model's sets are the
-    /// caller's.
-    fn occupy(&mut self, space: usize, tag: CapTag, object: usize) -> SlotId
+    /// Occupy a slot of `space` holding `object`.
+    fn insert(&mut self, space: usize, tag: CapTag, object: Object) -> SlotId
     {
         let Space { id, cs } = self.spaces[space];
-        // SAFETY: single-threaded test ownership of the leaked CSpace.
-        let idx = unsafe { &*cs }
-            .insert_cap(tag, Rights::NONE, 0, object_ptr(object))
-            .expect("insert");
-        let s = SlotId::current(id, idx);
+        occupy_with(cs, id, tag, object)
+    }
+
+    /// [`insert`](Self::insert) a live capability; the model's sets are the
+    /// caller's.
+    fn occupy(&mut self, space: usize, tag: CapTag, object: Object) -> SlotId
+    {
+        let s = self.insert(space, tag, object);
         self.live.push(s);
         self.object.insert(key(s), object);
         s
     }
 
-    fn fresh_object(&mut self) -> usize
+    fn cs_of(&self, id: SlotId) -> *mut CSpace
     {
-        self.next_object += 1;
-        self.next_object
+        let space = self.spaces.iter().find(|sp| sp.id == id.cspace_id);
+        space.expect("a live CSpace").cs
     }
 
-    /// A create with no anchor: a root on a fresh object.
+    fn tag_of(&self, id: SlotId) -> CapTag
+    {
+        // SAFETY: single-threaded test ownership of the leaked CSpace.
+        let slot = unsafe { (*self.cs_of(id)).slot(id.index.get()) };
+        slot.expect("a live slot").tag()
+    }
+
+    fn fresh_object(&mut self, tag: CapTag) -> Object
+    {
+        if tag == CapTag::Memory
+        {
+            return dummy_object();
+        }
+        self.next_object += 1;
+        object_ptr(self.next_object)
+    }
+
+    /// A create with no anchor: a root on a fresh object, one in three a
+    /// Memory capability.
     fn create_root(&mut self, rng: &mut Rng)
     {
         let space = self.pick_space(rng);
-        let object = self.fresh_object();
-        let s = self.occupy(space, CapTag::Endpoint, object);
+        let tag = if rng.below(3) == 0
+        {
+            CapTag::Memory
+        }
+        else
+        {
+            CapTag::Endpoint
+        };
+        let object = self.fresh_object(tag);
+        let s = self.occupy(space, tag, object);
         self.above.insert(key(s), BTreeSet::new());
+    }
+
+    /// Split a Memory capability: refused, as the syscall refuses it, when
+    /// another capability names its object, and otherwise the tail is a root
+    /// on a fresh object. The source then has no link, which
+    /// [`check`](Self::check) asserts of every such capability.
+    fn split(&mut self, rng: &mut Rng)
+    {
+        let Some(src) = self.pick_live(rng)
+        else
+        {
+            return;
+        };
+        if self.tag_of(src) != CapTag::Memory
+        {
+            return;
+        }
+        let object = self.object[&key(src)];
+        let named = self.object.values().filter(|&&o| o == object).count();
+        // SAFETY: a Memory capability's object is a live, leaked MemoryObject.
+        let alone = unsafe { object.cast::<MemoryObject>().as_ref() }.named_by_one_slot();
+        assert_eq!(alone, named == 1, "the slots that name a Memory object");
+        if !alone
+        {
+            self.seen.shared_splits += 1;
+            return;
+        }
+        let space = self.spaces.iter().position(|sp| sp.id == src.cspace_id);
+        let object = self.fresh_object(CapTag::Memory);
+        let tail = self.occupy(space.expect("live"), CapTag::Memory, object);
+        self.above.insert(key(tail), BTreeSet::new());
+        self.seen.splits += 1;
+    }
+
+    /// Move a capability as `move_cap` does: fill the destination, give it the
+    /// source's place, free the source.
+    fn move_one(&mut self, rng: &mut Rng)
+    {
+        let Some(src) = self.pick_live(rng)
+        else
+        {
+            return;
+        };
+        if Some(src) == self.revoking
+        {
+            return;
+        }
+        let space = self.pick_space(rng);
+        let object = self.object[&key(src)];
+        let dst = self.occupy(space, self.tag_of(src), object);
+        self.replace_and_free(src, dst);
+        self.live.retain(|&s| s != src);
+        self.object.remove(&key(src));
+        let set = self.above.remove(&key(src)).expect("a live capability");
+        self.above.insert(key(dst), set);
+        for set in self.above.values_mut()
+        {
+            if set.remove(&key(src))
+            {
+                set.insert(key(dst));
+            }
+        }
+        self.seen.moves += 1;
+    }
+
+    fn replace_and_free(&self, src: SlotId, dst: SlotId)
+    {
+        let cs = self.cs_of(src);
+        DERIVATION_LOCK.write_lock();
+        // SAFETY: DERIVATION_LOCK held; both slots are live.
+        unsafe { replace(src, dst) };
+        // SAFETY: single-threaded test ownership; DERIVATION_LOCK held for the
+        // occupied-to-free transition.
+        unsafe { (*cs).free_slot(src.index.get()) };
+        DERIVATION_LOCK.write_unlock();
+    }
+
+    /// Splice `x` out and free it; whether every link of it was live.
+    fn splice_and_free(&self, x: SlotId) -> bool
+    {
+        let cs = self.cs_of(x);
+        DERIVATION_LOCK.write_lock();
+        // SAFETY: DERIVATION_LOCK held; x is live.
+        let sound = unsafe { splice(x) };
+        // SAFETY: single-threaded test ownership; DERIVATION_LOCK held for the
+        // occupied-to-free transition.
+        unsafe { (*cs).free_slot(x.index.get()) };
+        DERIVATION_LOCK.write_unlock();
+        sound
     }
 
     /// Link `child` under `parent` as derive, copy and the anchored create do:
@@ -303,7 +450,7 @@ impl World
         }
         let space = self.pick_space(rng);
         let object = self.object[&key(src)];
-        let s = self.occupy(space, CapTag::Endpoint, object);
+        let s = self.occupy(space, self.tag_of(src), object);
         self.link_under(src, s);
     }
 
@@ -320,12 +467,16 @@ impl World
             // A pinned anchor: refused with InvalidState before any link.
             return;
         }
+        if self.tag_of(anchor) != CapTag::Endpoint
+        {
+            // Only an Endpoint is an anchor.
+            return;
+        }
         let space = self
             .spaces
             .iter()
             .position(|sp| sp.id == anchor.cspace_id)
             .expect("the anchor's CSpace is live");
-        let object = self.fresh_object();
         let tag = if rng.below(2) == 0
         {
             CapTag::Endpoint
@@ -334,12 +485,13 @@ impl World
         {
             CapTag::Notification
         };
+        let object = self.fresh_object(tag);
         let s = self.occupy(space, tag, object);
         self.link_under(anchor, s);
-        self.anchored += 1;
+        self.seen.anchored += 1;
     }
 
-    /// Delete: the children move under the parent, then the slot is freed.
+    /// Delete: the children take the slot's place, and it is freed.
     fn delete(&mut self, rng: &mut Rng)
     {
         let Some(x) = self.pick_live(rng)
@@ -351,24 +503,7 @@ impl World
         {
             return;
         }
-        DERIVATION_LOCK.write_lock();
-        // SAFETY: DERIVATION_LOCK held; x is live.
-        let parent = unsafe { resolve_slot(x) }.and_then(|s| s.deriv_parent.get());
-        // SAFETY: DERIVATION_LOCK held.
-        while !unsafe { reparent_children(x, parent, MAX_REPARENT_EDITS) }
-        {}
-        // SAFETY: DERIVATION_LOCK held; x is childless now.
-        unsafe { unlink_node(x) };
-        let cs = self
-            .spaces
-            .iter()
-            .find(|sp| sp.id == x.cspace_id)
-            .expect("live")
-            .cs;
-        // SAFETY: single-threaded test ownership; DERIVATION_LOCK held for the
-        // occupied-to-free transition.
-        unsafe { (*cs).free_slot(x.index.get()) };
-        DERIVATION_LOCK.write_unlock();
+        assert!(self.splice_and_free(x), "the forest has no dead link");
         self.forget(&[key(x)].into_iter().collect());
     }
 
@@ -397,8 +532,8 @@ impl World
     }
 
     /// One revoke batch, starting a revoke when none is in flight: half of
-    /// them the syscall's full batch, half a budget of 1 to 24 edits, so a
-    /// revoke's batches end between any two of its edits.
+    /// them the syscall's full batch, half a budget of 1 to 24, so a
+    /// revoke's batches end between any two of its frees.
     fn revoke_step(&mut self, rng: &mut Rng)
     {
         if self.revoking.is_none()
@@ -421,12 +556,12 @@ impl World
         DERIVATION_LOCK.write_lock();
         // SAFETY: DERIVATION_LOCK held; root is live.
         let (objects, status) = unsafe { revoke_subtree_batch_with_budget(root, budget) };
-        let mut collected: Vec<usize> = objects
+        let mut collected: Vec<Object> = objects
             .iter()
-            .map(|o| o.expect("a freed slot's object").object().as_ptr() as usize / 64 - 1)
+            .map(|o| o.expect("a freed slot's object").object())
             .collect();
         DERIVATION_LOCK.write_unlock();
-        self.revoke_batches += 1;
+        self.seen.revoke_batches += 1;
         assert_ne!(status, BatchStatus::DeadLink, "the forest has no dead link");
 
         let freed: Vec<SlotId> = self
@@ -436,7 +571,7 @@ impl World
             .filter(|&s| !Self::resolves(s))
             .collect();
         let root_object = self.object[&key(root)];
-        let mut expected: Vec<usize> = Vec::new();
+        let mut expected: Vec<Object> = Vec::new();
         for &s in &freed
         {
             assert!(
@@ -446,7 +581,7 @@ impl World
             let o = self.object[&key(s)];
             if o != root_object
             {
-                self.distinct_freed += 1;
+                self.seen.distinct_freed += 1;
             }
             expected.push(o);
         }
@@ -476,7 +611,7 @@ impl World
         }
     }
 
-    /// One drain batch of at most `budget` steps, starting a drain of a
+    /// One drain batch of at most 24 slots, starting a drain of a
     /// `CSpace` when none is in flight; a finished drain unregisters it and a
     /// fresh `CSpace` takes its place.
     fn drain_step(&mut self, rng: &mut Rng)
@@ -494,17 +629,17 @@ impl World
                 // The revoking thread's CSpace is not torn down under it.
                 return;
             }
-            self.draining = Some((id, DrainState::new()));
+            self.draining = Some((id, 0));
         }
-        let (id, mut st) = self.draining.take().expect("set above");
+        let (id, mut cursor) = self.draining.expect("set above");
         let cs = self.spaces.iter().find(|sp| sp.id == id).expect("live").cs;
-        let budget = 1 + rng.below(24);
+        let budget = 1 + rng.below(24) as u32;
         DERIVATION_LOCK.write_lock();
         // SAFETY: DERIVATION_LOCK held; the dying CSpace is registered, and no
         // edit of this test creates in it or takes a capability out of it.
-        let done = unsafe { drain_batch_with_budget(cs, id, registry_epoch(id), &mut st, budget) };
+        let done = unsafe { drain_batch(cs, id, registry_epoch(id), &mut cursor, budget) };
         DERIVATION_LOCK.write_unlock();
-        self.draining = Some((id, st));
+        self.draining = Some((id, cursor));
         if !done
         {
             return;
@@ -515,131 +650,213 @@ impl World
             .copied()
             .filter(|s| s.cspace_id == id)
             .collect();
-        for &s in &dying
+        let tainted = self.tainted.iter().filter(|s| s.cspace_id == id);
+        for &s in dying.iter().chain(tainted)
         {
             assert!(isolated(s), "a drained slot is out of the forest");
+            // The teardown then clears every slot.
+            // SAFETY: single-threaded test ownership of the leaked CSpace.
+            unsafe { (*cs).free_slot(s.index.get()) };
         }
         self.draining = None;
         crate::cap::unregister_cspace(id);
         self.spaces.retain(|sp| sp.id != id);
         self.forget(&dying.iter().map(|&s| key(s)).collect());
-        self.drains += 1;
+        self.tainted.retain(|s| s.cspace_id != id);
+        self.seen.drains += 1;
         self.add_space();
     }
 
-    /// While a revoke is in flight, its root and the root's model ancestors
-    /// outside the dying `CSpace` `dying_id`: what every capability of its
-    /// subtree keeps through a hoist.
-    fn revoke_kept(&self, dying_id: Option<CSpaceId>) -> Option<(Key, BTreeSet<Key>)>
+    /// Free a capability without taking it out of the forest, which no
+    /// production path does. The whole tree it was in, or the list of roots
+    /// with every tree below them, is tainted.
+    fn corrupt(&mut self, rng: &mut Rng)
     {
-        self.revoking.map(|r| {
-            let mut set = self.above[&key(r)].clone();
-            set.insert(key(r));
-            set.retain(|k| Some(k.0) != dying_id);
-            (key(r), set)
-        })
-    }
-
-    /// Every invariant the module rustdoc lists, over every live capability.
-    fn check(&mut self)
-    {
-        let dying_id = self.draining.as_ref().map(|(d, _)| *d);
-        let kept = self.revoke_kept(dying_id);
-        if kept.is_some()
+        let Some(x) = self.pick_live(rng)
+        else
         {
-            self.mid_revoke_checks += 1;
-        }
-        let mut hoists_seen = 0;
-        let bound = self.live.len() + 1;
+            return;
+        };
         DERIVATION_LOCK.write_lock();
-        let mut failures: Vec<String> = Vec::new();
-        for &s in &self.live
+        let mut tree: BTreeSet<Key> = BTreeSet::new();
+        let mut queue = vec![x];
+        while let Some(s) = queue.pop()
         {
-            // SAFETY: DERIVATION_LOCK held.
-            let Some(slot) = (unsafe { resolve_slot(s) })
-            else
-            {
-                failures.push(format!("{s:?}: a live capability does not resolve"));
-                continue;
-            };
-            let parent = slot.deriv_parent.get();
-            let first = slot.deriv_first_child.get();
-            let prev = slot.deriv_prev_sibling.get();
-            let next = slot.deriv_next_sibling.get();
-            for l in [parent, first, prev, next].into_iter().flatten()
+            if tree.insert(key(s))
             {
                 // SAFETY: DERIVATION_LOCK held.
-                if unsafe { resolve_slot(l) }.is_none()
-                {
-                    failures.push(format!("{s:?}: link {l:?} does not resolve"));
-                }
+                queue.extend(unsafe { resolve_slot(s) }.into_iter().flat_map(links));
             }
-            // SAFETY: DERIVATION_LOCK held.
-            let back = |l: Option<SlotId>| l.and_then(|l| unsafe { resolve_slot(l) });
-            if let Some(f) = back(first)
-                && f.deriv_parent.get() != Some(s)
+        }
+        // SAFETY: single-threaded test ownership; DERIVATION_LOCK held.
+        unsafe { (*self.cs_of(x)).free_slot(x.index.get()) };
+        DERIVATION_LOCK.write_unlock();
+        let reached = self
+            .live
+            .iter()
+            .copied()
+            .filter(|&s| tree.contains(&key(s)) && s != x);
+        self.tainted.extend(reached);
+        self.forget(&tree);
+        if self.revoking.is_some_and(|r| tree.contains(&key(r)))
+        {
+            self.revoking = None;
+        }
+        self.seen.corruptions += 1;
+    }
+
+    /// One edit in a tainted tree: a derive, a move, a delete, or a whole
+    /// revoke. The model does not follow it.
+    fn tainted_edit(&mut self, rng: &mut Rng)
+    {
+        let candidates: Vec<SlotId> = self
+            .tainted
+            .iter()
+            .copied()
+            .filter(|&s| !self.dying(s))
+            .collect();
+        if candidates.is_empty()
+        {
+            return;
+        }
+        let x = candidates[rng.below(candidates.len())];
+        let space = self.pick_space(rng);
+        self.seen.tainted_edits += 1;
+        match rng.below(5)
+        {
+            0 | 1 =>
             {
-                failures.push(format!("{s:?}: first child names another parent"));
+                let object = self.fresh_object(self.tag_of(x));
+                let child = self.insert(space, self.tag_of(x), object);
+                DERIVATION_LOCK.write_lock();
+                // SAFETY: DERIVATION_LOCK held; both slots are live.
+                let linked = unsafe { link_child(x, child) };
+                DERIVATION_LOCK.write_unlock();
+                assert!(linked, "a link under a live parent lands");
+                self.tainted.push(child);
             }
-            if let Some(n) = back(next)
-                && (n.deriv_prev_sibling.get() != Some(s) || n.deriv_parent.get() != parent)
+            2 =>
             {
-                failures.push(format!("{s:?}: next sibling does not point back"));
+                let object = self.fresh_object(self.tag_of(x));
+                let dst = self.insert(space, self.tag_of(x), object);
+                self.replace_and_free(x, dst);
+                self.tainted.retain(|&s| s != x);
+                self.tainted.push(dst);
             }
-            match back(prev)
+            3 =>
             {
-                Some(p) if p.deriv_next_sibling.get() != Some(s) =>
-                {
-                    failures.push(format!("{s:?}: prev sibling does not point back"));
-                }
-                None if parent.is_some()
-                    && back(parent).and_then(|p| p.deriv_first_child.get()) != Some(s) =>
-                {
-                    failures.push(format!("{s:?}: a first sibling its parent does not head"));
-                }
-                _ =>
+                self.splice_and_free(x);
+                self.tainted.retain(|&s| s != x);
+            }
+            _ => self.tainted_revoke(x),
+        }
+    }
+
+    /// Revoke `root` to the end, a retry after each dead link.
+    fn tainted_revoke(&mut self, root: SlotId)
+    {
+        // A batch that does not clear frees a slot or empties the root's list.
+        for _ in 0..=2 * self.tainted.len() + 2
+        {
+            DERIVATION_LOCK.write_lock();
+            // SAFETY: DERIVATION_LOCK held; root is live.
+            let (objects, status) = unsafe { revoke_subtree_batch(root) };
+            let collected = objects.len();
+            DERIVATION_LOCK.write_unlock();
+            assert!(Self::resolves(root), "a revoke keeps its root");
+            assert!(
+                self.live.iter().all(|&s| Self::resolves(s)),
+                "a revoke in a tainted tree frees nothing outside it"
+            );
+            let before = self.tainted.len();
+            self.tainted.retain(|&s| Self::resolves(s));
+            assert_eq!(before - self.tainted.len(), collected);
+            match status
+            {
+                BatchStatus::Cleared => return,
+                BatchStatus::DeadLink => self.seen.dead_links += 1,
+                BatchStatus::MoreWork =>
                 {}
             }
-            // Real ancestors, acyclic within the live count.
-            let mut real: BTreeSet<Key> = BTreeSet::new();
-            let mut cur = parent;
-            let mut steps = 0;
-            while let Some(p) = cur
+        }
+        panic!("a revoke in a tainted tree does not end");
+    }
+
+    /// Every invariant the module rustdoc lists, over every live capability
+    /// outside the tainted trees.
+    fn check(&mut self)
+    {
+        let dying_id = self.draining.map(|(d, _)| d);
+        if self.revoking.is_some()
+        {
+            self.seen.mid_revoke_checks += 1;
+        }
+        let mut failures: Vec<String> = Vec::new();
+        DERIVATION_LOCK.write_lock();
+        // Each live capability's slot; a link that leads to none of them is
+        // dead or leads into a tainted tree.
+        let slots: BTreeMap<Key, (SlotId, &CapabilitySlot)> = self
+            .live
+            .iter()
+            // SAFETY: DERIVATION_LOCK held.
+            .filter_map(|&s| unsafe { resolve_slot(s) }.map(|slot| (key(s), (s, slot))))
+            .collect();
+        if slots.len() != self.live.len()
+        {
+            failures.push("a live capability does not resolve".into());
+        }
+        let parents = parents(&slots, &mut failures);
+        self.seen.inner_roots += check_roots(&slots, &parents, &mut failures);
+        let mut named: BTreeMap<Object, usize> = BTreeMap::new();
+        for object in self.object.values()
+        {
+            *named.entry(*object).or_default() += 1;
+        }
+        for (&k, &(s, slot)) in &slots
+        {
+            if slot.tag() == CapTag::Memory
             {
-                steps += 1;
-                if steps > bound
+                let object = self.object[&k];
+                if named[&object] == 1 && !slot.unlinked()
                 {
-                    failures.push(format!("{s:?}: a cycle of parent links"));
-                    break;
+                    failures.push(format!("{s:?}: linked, and alone on its Memory object"));
                 }
-                if Some(p.cspace_id) != dying_id
+                if let Some(p) = parents.get(&k)
+                    && (slots[p].1.tag() != CapTag::Memory || self.object[p] != object)
                 {
-                    real.insert(key(p));
+                    failures.push(format!("{s:?}: its parent names another object"));
                 }
-                cur = back(Some(p)).and_then(|ps| ps.deriv_parent.get());
             }
-            let model: BTreeSet<Key> = self.above[&key(s)]
-                .iter()
-                .copied()
-                .filter(|k| Some(k.0) != dying_id)
-                .collect();
+            else if parents
+                .get(&k)
+                .is_some_and(|p| slots[p].1.tag() == CapTag::Memory)
+            {
+                failures.push(format!("{s:?}: a child of a Memory capability"));
+            }
             // A dying capability leaves the forest as the drain reaches it;
             // what the drain keeps is the reach over the capabilities outside.
             if Some(s.cspace_id) == dying_id
             {
                 continue;
             }
-            if real != model
+            // Both sides without the dying `CSpace`'s. A walk longer than the
+            // forest closes a cycle.
+            let outside = |p: &&Key| Some(p.0) != dying_id;
+            let model = &self.above[&k];
+            let ancestors = || std::iter::successors(parents.get(&k), |p| parents.get(*p));
+            let real = ancestors().take(slots.len() + 1).filter(outside).count();
+            let agree = real == model.iter().filter(outside).count()
+                && ancestors()
+                    .take(slots.len() + 1)
+                    .filter(outside)
+                    .all(|p| model.contains(p));
+            if !agree
             {
-                hoists_seen += 1;
-            }
-            if !reach_holds(&self.above[&key(s)], &real, &model, kept.as_ref())
-            {
+                let real: Vec<&Key> = ancestors().take(slots.len() + 1).collect();
                 failures.push(format!("{s:?}: ancestors {real:?}, model {model:?}"));
             }
         }
         DERIVATION_LOCK.write_unlock();
-        self.hoisted += hoists_seen;
         assert!(
             failures.is_empty(),
             "{} violations, first: {}",
@@ -648,33 +865,132 @@ impl World
         );
     }
 
-    fn finish(self)
+    fn finish(self) -> Seen
     {
         for sp in &self.spaces
         {
             crate::cap::unregister_cspace(sp.id);
         }
+        self.seen
     }
 }
 
-/// Whether a capability's real ancestors `real` agree with its model
-/// ancestors `model` (both without the dying `CSpace`'s), `above` being its
-/// whole model set and `kept` the root of a revoke in flight with the set the
-/// root's subtree keeps. Outside such a subtree they are equal. Inside it a
-/// hoist moves the capability up to the root: it may lose ancestors inside the
-/// subtree, never the root or one above it, and gains none.
-fn reach_holds(
-    above: &BTreeSet<Key>,
-    real: &BTreeSet<Key>,
-    model: &BTreeSet<Key>,
-    kept: Option<&(Key, BTreeSet<Key>)>,
-) -> bool
+/// Every link `slot` has.
+fn links(slot: &CapabilitySlot) -> impl Iterator<Item = SlotId>
 {
-    match kept
+    [
+        slot.deriv_first_child.get(),
+        slot.deriv_last_child.get(),
+        slot.deriv_prev.get(),
+        slot.deriv_next.get(),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// The parent of each capability on a child list, read by walking every list
+/// from its parent; what is wrong with a list goes to `failures`.
+fn parents(
+    slots: &BTreeMap<Key, (SlotId, &CapabilitySlot)>,
+    failures: &mut Vec<String>,
+) -> BTreeMap<Key, Key>
+{
+    let mut parents = BTreeMap::new();
+    for (&k, &(s, slot)) in slots
     {
-        Some((root, set)) if above.contains(root) => real.is_subset(model) && set.is_subset(real),
-        _ => real == model,
+        let last = slot.deriv_last_child.get();
+        let mut before = s;
+        let mut cur = slot.deriv_first_child.get();
+        if cur.is_some() != last.is_some()
+        {
+            failures.push(format!("{s:?}: a child list with one end"));
+        }
+        while let Some(c) = cur
+        {
+            let Some((_, child)) = slots.get(&key(c))
+            else
+            {
+                failures.push(format!("{s:?}: child {c:?} is no live capability"));
+                break;
+            };
+            if child.deriv_prev.get() != Some(before)
+            {
+                failures.push(format!("{c:?}: does not name back what precedes it"));
+            }
+            // A list that closes on itself meets a member twice.
+            if parents.insert(key(c), k).is_some()
+            {
+                failures.push(format!("{c:?}: on a child list twice"));
+                break;
+            }
+            let next = child.deriv_next.get();
+            if Some(c) == last
+            {
+                if next != Some(s)
+                {
+                    failures.push(format!("{c:?}: a last child that does not name its parent"));
+                }
+                break;
+            }
+            if next.is_none()
+            {
+                failures.push(format!("{s:?}: a child list that ends early"));
+            }
+            before = c;
+            cur = next;
+        }
     }
+    parents
+}
+
+/// Check every capability on no child list: its neighbours are roots that name
+/// it back, on a list with two ends. Returns how many are between two others.
+fn check_roots(
+    slots: &BTreeMap<Key, (SlotId, &CapabilitySlot)>,
+    parents: &BTreeMap<Key, Key>,
+    failures: &mut Vec<String>,
+) -> usize
+{
+    let root = |at: Option<SlotId>| {
+        let k = key(at?);
+        slots.get(&k).filter(|_| !parents.contains_key(&k))
+    };
+    let mut inner = 0;
+    let mut roots = 0;
+    let mut on_lists = 0;
+    for &(s, slot) in slots
+        .values()
+        .filter(|(s, _)| !parents.contains_key(&key(*s)))
+    {
+        roots += 1;
+        let (prev, next) = (slot.deriv_prev.get(), slot.deriv_next.get());
+        inner += usize::from(prev.is_some() && next.is_some());
+        if prev.is_some() && root(prev).is_none_or(|(_, p)| p.deriv_next.get() != Some(s))
+        {
+            failures.push(format!("{s:?}: a root's previous link {prev:?}"));
+        }
+        if next.is_some() && root(next).is_none_or(|(_, n)| n.deriv_prev.get() != Some(s))
+        {
+            failures.push(format!("{s:?}: a root's next link {next:?}"));
+        }
+        // Walk each list from its front; a closed list has none, so its
+        // members are never counted.
+        if prev.is_none()
+        {
+            let mut cur = Some(s);
+            while let Some((_, at)) = root(cur)
+                && on_lists < slots.len()
+            {
+                on_lists += 1;
+                cur = at.deriv_next.get();
+            }
+        }
+    }
+    if on_lists != roots
+    {
+        failures.push(format!("{roots} roots, {on_lists} on lists with a front"));
+    }
+    inner
 }
 
 /// Occupied and out of the forest.
@@ -682,33 +998,49 @@ fn isolated(id: SlotId) -> bool
 {
     DERIVATION_LOCK.write_lock();
     // SAFETY: DERIVATION_LOCK held.
-    let r = unsafe { resolve_slot(id) }.is_some_and(|s| {
-        s.deriv_parent.get().is_none()
-            && s.deriv_first_child.get().is_none()
-            && s.deriv_prev_sibling.get().is_none()
-            && s.deriv_next_sibling.get().is_none()
-    });
+    let r = unsafe { resolve_slot(id) }.is_some_and(CapabilitySlot::unlinked);
     DERIVATION_LOCK.write_unlock();
     r
 }
 
+/// Whether a run frees slots without taking them out of the forest.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode
+{
+    Sound,
+    Corrupt,
+}
+
 /// Run one seed: `STEPS` edits, the mix leaning to creation while the forest
-/// is small and to removal while it is large.
-fn run(seed_index: usize, seed: u64) -> World
+/// is small and to removal while it is large. With [`Mode::Corrupt`], some
+/// edits corrupt a tree and some go on in the corrupted ones.
+fn run(base: CSpaceId, seed: u64, mode: Mode) -> Seen
 {
     let mut rng = Rng::new(seed);
-    let mut w = World::new(seed_index);
+    let mut w = World::new(base);
     for step in 0..STEPS
     {
-        // Past 400 capabilities a roll for a derive or an anchored create
+        if mode == Mode::Corrupt
+        {
+            match rng.below(60)
+            {
+                0 => w.corrupt(&mut rng),
+                1..=20 => w.tainted_edit(&mut rng),
+                _ =>
+                {}
+            }
+        }
+        // Past 200 capabilities a roll for a derive or an anchored create
         // deletes instead.
-        let large = w.live.len() > 400;
+        let large = w.live.len() + w.tainted.len() > 200;
         let roll = rng.below(100);
         match roll
         {
             0..=9 => w.create_root(&mut rng),
-            10..=39 if !large => w.derive(&mut rng),
-            40..=59 if !large => w.create_anchored(&mut rng),
+            10..=34 if !large => w.derive(&mut rng),
+            35..=54 if !large => w.create_anchored(&mut rng),
+            55..=57 => w.split(&mut rng),
+            58..=65 => w.move_one(&mut rng),
             75..=86 => w.revoke_step(&mut rng),
             87..=99 => w.drain_step(&mut rng),
             _ => w.delete(&mut rng),
@@ -728,69 +1060,98 @@ fn run(seed_index: usize, seed: u64) -> World
         w.drain_step(&mut rng);
     }
     w.check();
-    w
+    w.finish()
+}
+
+/// Run every seed from `first_id` on and add up what the runs exercised.
+fn run_all(first_id: CSpaceId, mode: Mode) -> Seen
+{
+    let mut all = Seen::default();
+    for (i, &seed) in SEEDS.iter().enumerate()
+    {
+        let seen = run(first_id + i as CSpaceId * ID_STRIDE, seed, mode);
+        all.anchored += seen.anchored;
+        all.moves += seen.moves;
+        all.splits += seen.splits;
+        all.shared_splits += seen.shared_splits;
+        all.revoke_batches += seen.revoke_batches;
+        all.drains += seen.drains;
+        all.distinct_freed += seen.distinct_freed;
+        all.mid_revoke_checks += seen.mid_revoke_checks;
+        all.inner_roots += seen.inner_roots;
+        all.corruptions += seen.corruptions;
+        all.tainted_edits += seen.tainted_edits;
+        all.dead_links += seen.dead_links;
+    }
+    all
+}
+
+/// Assert that a run met each named case more than the stated number of times.
+fn exercised(cases: &[(&str, usize, usize)])
+{
+    for (what, seen, floor) in cases
+    {
+        assert!(seen > floor, "{what}: {seen}, expected more than {floor}");
+    }
 }
 
 // Defect guarded: an edit of the derivation forest (derive, copy, anchored
-// create, delete, a revoke batch, a drain batch), or an interleaving of them,
-// that leaves a link dangling or inconsistent, closes a cycle, takes a
-// capability out of the reach of a live ancestor, frees a capability outside
-// a revoke's subtree, or loses the object of a capability a revoke freed.
+// create, split, move, delete, a revoke batch, a drain batch), or an
+// interleaving of them, that leaves a link dangling or inconsistent, closes a
+// cycle, takes a capability out of the reach of a live ancestor, frees a
+// capability outside a revoke's subtree, or loses the object of a capability a
+// revoke freed.
 #[test]
 fn every_seeded_interleaving_of_forest_edits_keeps_the_forest_and_its_reach()
 {
-    let mut anchored = 0;
-    let mut batches = 0;
-    let mut drains = 0;
-    let mut distinct = 0;
-    let mut mid_revoke = 0;
-    let mut hoisted = 0;
-    for (i, &seed) in SEEDS.iter().enumerate()
-    {
-        let w = run(i, seed);
-        anchored += w.anchored;
-        batches += w.revoke_batches;
-        drains += w.drains;
-        distinct += w.distinct_freed;
-        mid_revoke += w.mid_revoke_checks;
-        hoisted += w.hoisted;
-        w.finish();
-    }
-    // The run must have exercised what it claims to check.
-    assert!(anchored > 1000, "anchored creates: {anchored}");
-    assert!(batches > 500, "revoke batches: {batches}");
-    assert!(drains > SEEDS.len(), "drains: {drains}");
-    assert!(
-        distinct > 100,
-        "anchored objects freed by a revoke: {distinct}"
-    );
-    assert!(
-        mid_revoke > 200,
-        "checks between two batches of one revoke: {mid_revoke}"
-    );
-    assert!(
-        hoisted > 100,
-        "capabilities checked while hoisted past a model ancestor: {hoisted}"
-    );
+    let seen = run_all(ID_BASE, Mode::Sound);
+    exercised(&[
+        ("anchored creates", seen.anchored, 1000),
+        ("moves", seen.moves, 1000),
+        ("splits", seen.splits, 100),
+        ("splits of a shared object", seen.shared_splits, 100),
+        ("revoke batches", seen.revoke_batches, 500),
+        ("drains", seen.drains, SEEDS.len()),
+        (
+            "anchored objects freed by a revoke",
+            seen.distinct_freed,
+            100,
+        ),
+        ("checks inside a revoke", seen.mid_revoke_checks, 200),
+        ("roots between two others", seen.inner_roots, 100),
+    ]);
 }
 
-/// Occupy a slot of `cs` holding `object` (an address the tree code never
-/// dereferences) and return its stamped `SlotId`.
-fn occupy_with(cs: *mut CSpace, id: CSpaceId, object: usize) -> SlotId
+// Defect guarded: a dead link through which an edit in the tree it is in
+// reaches a capability outside it, once that has taken the dead slot's index,
+// or on which a walk does not end.
+#[test]
+fn a_dead_link_never_reaches_past_the_tree_it_is_in()
+{
+    let seen = run_all(ID_BASE_CORRUPT, Mode::Corrupt);
+    exercised(&[
+        ("corruptions", seen.corruptions, 200),
+        ("edits in a corrupted tree", seen.tainted_edits, 5000),
+        ("dead links a revoke met", seen.dead_links, 100),
+    ]);
+}
+
+/// Occupy a slot of `cs` holding `object` and return its stamped `SlotId`.
+fn occupy_with(cs: *mut CSpace, id: CSpaceId, tag: CapTag, object: Object) -> SlotId
 {
     // SAFETY: single-threaded test ownership of the leaked CSpace.
     let idx = unsafe { &*cs }
-        .insert_cap(CapTag::Endpoint, Rights::NONE, 0, object_ptr(object))
+        .insert_cap(tag, Rights::NONE, 0, object)
         .expect("insert");
     SlotId::current(id, idx)
 }
 
-/// `id`'s parent, `None` for a root or a slot that does not resolve.
-fn parent_of(id: SlotId) -> Option<SlotId>
+/// `id`'s parent, read under the lock.
+fn parent(id: SlotId) -> Option<SlotId>
 {
     DERIVATION_LOCK.write_lock();
     // SAFETY: DERIVATION_LOCK held.
-    let p = unsafe { resolve_slot(id) }.and_then(|s| s.deriv_parent.get());
+    let p = unsafe { parent_of(id) };
     DERIVATION_LOCK.write_unlock();
     p
 }
@@ -811,14 +1172,14 @@ fn a_creators_teardown_leaves_its_anchored_objects_copies_in_the_ancestors_revok
     // The session's original R (object 1); the view service's anchor A, a
     // copy of R; two objects it created anchored under A (objects 2 and 3);
     // the client's copies of them, and a derivation of one.
-    let r = occupy_with(s_cs, ID_S, 1);
-    let a = occupy_with(v_cs, ID_V, 1);
-    let o1 = occupy_with(v_cs, ID_V, 2);
-    let o2 = occupy_with(v_cs, ID_V, 3);
-    let c1 = occupy_with(c_cs, ID_C, 2);
-    let c2 = occupy_with(c_cs, ID_C, 3);
-    let c1d = occupy_with(c_cs, ID_C, 2);
-    let late = occupy_with(c_cs, ID_C, 3);
+    let r = occupy_with(s_cs, ID_S, CapTag::Endpoint, object_ptr(1));
+    let a = occupy_with(v_cs, ID_V, CapTag::Endpoint, object_ptr(1));
+    let o1 = occupy_with(v_cs, ID_V, CapTag::Endpoint, object_ptr(2));
+    let o2 = occupy_with(v_cs, ID_V, CapTag::Endpoint, object_ptr(3));
+    let c1 = occupy_with(c_cs, ID_C, CapTag::Endpoint, object_ptr(2));
+    let c2 = occupy_with(c_cs, ID_C, CapTag::Endpoint, object_ptr(3));
+    let c1d = occupy_with(c_cs, ID_C, CapTag::Endpoint, object_ptr(2));
+    let late = occupy_with(c_cs, ID_C, CapTag::Endpoint, object_ptr(3));
     DERIVATION_LOCK.write_lock();
     let mut linked = true;
     for (p, c) in [(r, a), (a, o1), (a, o2), (o1, c1), (o2, c2), (c1, c1d)]
@@ -832,13 +1193,13 @@ fn a_creators_teardown_leaves_its_anchored_objects_copies_in_the_ancestors_revok
     // The view service's CSpace drains in small batches; between two of them
     // the client derives again from its copy of the second object.
     let epoch = registry_epoch(ID_V);
-    let mut st = DrainState::new();
+    let mut cursor = 0;
     let mut batches = 0;
     loop
     {
         DERIVATION_LOCK.write_lock();
         // SAFETY: DERIVATION_LOCK held; the dying CSpace is registered.
-        let done = unsafe { drain_batch_with_budget(v_cs, ID_V, epoch, &mut st, 2) };
+        let done = unsafe { drain_batch(v_cs, ID_V, epoch, &mut cursor, 2) };
         if batches == 1
         {
             // SAFETY: DERIVATION_LOCK held; both slots live.
@@ -855,26 +1216,10 @@ fn a_creators_teardown_leaves_its_anchored_objects_copies_in_the_ancestors_revok
         linked && batches > 2,
         "the drain spans holds around the derive"
     );
-    assert_eq!(
-        parent_of(c1),
-        Some(r),
-        "the copy of the first object under R"
-    );
-    assert_eq!(
-        parent_of(c2),
-        Some(r),
-        "the copy of the second object under R"
-    );
-    assert_eq!(
-        parent_of(c1d),
-        Some(c1),
-        "the client's own derivation stays"
-    );
-    assert_eq!(
-        parent_of(late),
-        Some(c2),
-        "a derivation made mid-drain stays"
-    );
+    assert_eq!(parent(c1), Some(r), "the copy of the first object under R");
+    assert_eq!(parent(c2), Some(r), "the copy of the second object under R");
+    assert_eq!(parent(c1d), Some(c1), "the client's own derivation stays");
+    assert_eq!(parent(late), Some(c2), "a derivation made mid-drain stays");
     assert!(
         [a, o1, o2].iter().all(|&s| isolated(s)),
         "the dying slots are out of the forest"
@@ -889,11 +1234,7 @@ fn a_creators_teardown_leaves_its_anchored_objects_copies_in_the_ancestors_revok
         DERIVATION_LOCK.write_lock();
         // SAFETY: DERIVATION_LOCK held; r is live.
         let (batch, status) = unsafe { revoke_subtree_batch(r) };
-        objects.extend(
-            batch
-                .iter()
-                .map(|o| o.expect("an object").object().as_ptr() as usize / 64 - 1),
-        );
+        objects.extend(batch.iter().map(|o| o.expect("an object").object()));
         DERIVATION_LOCK.write_unlock();
         assert_ne!(status, BatchStatus::DeadLink);
         if status == BatchStatus::Cleared
@@ -904,7 +1245,7 @@ fn a_creators_teardown_leaves_its_anchored_objects_copies_in_the_ancestors_revok
     objects.sort_unstable();
     assert_eq!(
         objects,
-        [2, 2, 3, 3],
+        [2, 2, 3, 3].map(object_ptr),
         "the revoke returns each anchored object"
     );
     // SAFETY: single-threaded test ownership of the leaked CSpace.

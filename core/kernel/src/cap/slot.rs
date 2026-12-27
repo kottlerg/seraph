@@ -11,7 +11,8 @@
 //! ## The recycled stack's link
 //!
 //! A slot given back is linked into its `CSpace`'s stack of recycled slots
-//! (`tag == Null`) through the index word of its `deriv_parent`:
+//! (`tag == Null`) through the index word of its
+//! `deriv_last_child`:
 //! [`CapabilitySlot::set_next_free`] and [`CapabilitySlot::next_free`] write
 //! and read it; do not read the field directly on a free slot (see
 //! core/kernel/docs/capability-internals.md § Free Slot Tracking).
@@ -670,11 +671,11 @@ impl SlotLink
 ///                rights, generation (see cap/slot_header.rs)
 ///       8     8  badge  (caller-identifying label; 0 = unbadged)
 ///      16     8  object (null when tag == Null)
-///      24    12  deriv_parent   (its index word links the recycled
-///                               stack when tag == Null)
+///      24    12  deriv_last_child   (its index word links the recycled
+///                                   stack when tag == Null)
 ///      36    12  deriv_first_child
-///      48    12  deriv_next_sibling
-///      60    12  deriv_prev_sibling
+///      48    12  deriv_next
+///      60    12  deriv_prev
 /// total: 72 bytes
 /// ```
 ///
@@ -700,15 +701,19 @@ pub struct CapabilitySlot
     badge: AtomicU64,
     /// The kernel object; null when the slot is Null.
     object: AtomicPtr<KernelObjectHeader>,
-    /// Derivation parent; on a Null slot, the recycled stack's link
-    /// ([`next_free`](CapabilitySlot::next_free)).
-    pub deriv_parent: SlotLink,
+    /// Last child in the derivation tree; None for a leaf. On a Null slot, the
+    /// recycled stack's link ([`next_free`](CapabilitySlot::next_free)).
+    pub deriv_last_child: SlotLink,
     /// First child in the derivation tree; None for a leaf and a Null slot.
     pub deriv_first_child: SlotLink,
-    /// Next sibling in the derivation tree.
-    pub deriv_next_sibling: SlotLink,
-    /// Previous sibling in the derivation tree.
-    pub deriv_prev_sibling: SlotLink,
+    /// The sibling after this slot; for a last child, the parent. None for a
+    /// root, unless it is on a list a deleted root left. A slot between two
+    /// siblings cannot tell from its links whether it has a parent
+    /// (`cap::derivation` § Tree structure), so no code asks it.
+    pub deriv_next: SlotLink,
+    /// The sibling before this slot; for a first child, the parent. None as
+    /// for [`deriv_next`](Self::deriv_next).
+    pub deriv_prev: SlotLink,
 }
 
 // The 72-byte size is what lets `L2_SIZE` (56) slots fit a 4 KiB `CSpacePage`
@@ -718,7 +723,7 @@ pub struct CapabilitySlot
 const _: () = assert!(core::mem::size_of::<CapabilitySlot>() == 72);
 const _: () = assert!(core::mem::offset_of!(CapabilitySlot, badge) == 8);
 const _: () = assert!(core::mem::offset_of!(CapabilitySlot, object) == 16);
-const _: () = assert!(core::mem::offset_of!(CapabilitySlot, deriv_parent) == 24);
+const _: () = assert!(core::mem::offset_of!(CapabilitySlot, deriv_last_child) == 24);
 
 impl CapabilitySlot
 {
@@ -729,10 +734,10 @@ impl CapabilitySlot
             header: SlotHeader::new(HeaderWord::null(0)),
             badge: AtomicU64::new(0),
             object: AtomicPtr::new(core::ptr::null_mut()),
-            deriv_parent: SlotLink::none(),
+            deriv_last_child: SlotLink::none(),
             deriv_first_child: SlotLink::none(),
-            deriv_next_sibling: SlotLink::none(),
-            deriv_prev_sibling: SlotLink::none(),
+            deriv_next: SlotLink::none(),
+            deriv_prev: SlotLink::none(),
         }
     }
 
@@ -823,10 +828,7 @@ impl CapabilitySlot
         let generation = self.generation();
         self.badge.store(badge, Ordering::Relaxed);
         self.object.store(object.as_ptr(), Ordering::Relaxed);
-        for link in self.links()
-        {
-            link.set(None);
-        }
+        self.clear_links();
         self.header
             .publish(HeaderWord::occupied(tag, rights, generation));
         generation
@@ -846,11 +848,27 @@ impl CapabilitySlot
     fn links(&self) -> [&SlotLink; 4]
     {
         [
-            &self.deriv_parent,
+            &self.deriv_last_child,
             &self.deriv_first_child,
-            &self.deriv_next_sibling,
-            &self.deriv_prev_sibling,
+            &self.deriv_next,
+            &self.deriv_prev,
         ]
+    }
+
+    /// Whether this occupied slot is out of the derivation tree: a root with
+    /// no children and on no list. Read under `DERIVATION_LOCK`.
+    pub fn unlinked(&self) -> bool
+    {
+        self.links().iter().all(|link| link.get().is_none())
+    }
+
+    /// Clear the four derivation links.
+    pub(super) fn clear_links(&self)
+    {
+        for link in self.links()
+        {
+            link.set(None);
+        }
     }
 
     /// Read this slot's per-slot generation counter.
@@ -867,14 +885,12 @@ impl CapabilitySlot
 
     // ── In-flight pin ─────────────────────────────────────────────────────────
 
-    /// Return `true` if a multi-batch operation is in flight on this slot
-    /// (the pin bit of the header): a `SYS_CAP_REVOKE` on its root, or a
-    /// `SYS_CAP_MOVE` / IPC capability transfer on its source and
-    /// destination.
+    /// Return `true` if a `SYS_CAP_REVOKE` rooted at this slot is in flight
+    /// (the pin bit of the header), which can span several lock holds.
     ///
     /// The operations that refuse a pinned slot, and why, are defined in
-    /// core/kernel/docs/capability-internals.md § Revocation Algorithm and
-    /// § Move. Written only under `DERIVATION_LOCK` and read under it by every
+    /// core/kernel/docs/capability-internals.md § Revocation Algorithm.
+    /// Written only under `DERIVATION_LOCK` and read under it by every
     /// path that acts on it; the advisory IPC and capability-tree pre-checks
     /// read it without that lock, and their locked path re-decides. A lookup
     /// reads no pin. [`free`](Self::free) clears the pin, so a slot freed
@@ -920,10 +936,7 @@ impl CapabilitySlot
         let drained = self.header.wait_drained();
         self.badge.store(0, Ordering::Relaxed);
         self.object.store(core::ptr::null_mut(), Ordering::Relaxed);
-        for link in self.links()
-        {
-            link.set(None);
-        }
+        self.clear_links();
         self.header
             .publish(HeaderWord::null(drained.generation().wrapping_add(1)));
     }
@@ -933,7 +946,7 @@ impl CapabilitySlot
     pub fn set_next_free(&self, next: Option<NonZeroU32>)
     {
         debug_assert!(self.is_null(), "set_next_free on an occupied slot");
-        self.deriv_parent
+        self.deriv_last_child
             .index
             .store(next.map_or(0, NonZeroU32::get), Ordering::Relaxed);
     }
@@ -944,7 +957,7 @@ impl CapabilitySlot
     /// (`cap::free_slots`).
     pub fn next_free(&self) -> Option<NonZeroU32>
     {
-        NonZeroU32::new(self.deriv_parent.index.load(Ordering::Relaxed))
+        NonZeroU32::new(self.deriv_last_child.index.load(Ordering::Relaxed))
     }
 }
 
@@ -1057,7 +1070,7 @@ mod tests
         assert_eq!(s.tag(), CapTag::Null);
         assert_eq!(s.rights(), Rights::NONE);
         assert!(s.object().is_none());
-        assert!(s.deriv_parent.get().is_none());
+        assert!(s.unlinked());
     }
 
     #[test]

@@ -93,8 +93,7 @@ svcmgr/
 │                                  # parser, the death correlator and
 │                                  # cap decoding (`death_tag`, `death_caps`),
 │                                  # the stop eligibility rule and the lists'
-│                                  # cursor (`stop`), the report of files an
-│                                  # index does not name (`unnamed`), the
+│                                  # cursor (`stop`), the
 │                                  # resolution of a published name
 │                                  # (`resolve`), the order
 │                                  # of the SET_DRIVERS_DIR step and its

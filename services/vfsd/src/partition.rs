@@ -36,7 +36,7 @@
 use std::os::seraph::{ReservedRange, reserve_pages, unreserve_pages};
 use std::time::{Duration, Instant};
 
-use gpt::{DiskGpt, GptCopy, GptEntry, GptFault, ScanStop, read_gpt};
+use gpt::{DiskGpt, GptCopy, GptEntry, GptFault, PartitionList, read_gpt};
 use ipc::devmgr_labels::PciLocation;
 use ipc::{
     ClassCallError, IpcMessage, blk_labels, devmgr_errors, memmgr_errors, memmgr_labels, reply,
@@ -358,22 +358,31 @@ impl Discovery
                 }
                 BlockDeviceReply::Disk(blk_ep) =>
                 {
-                    let scratch = if disks.try_reserve(1).is_ok()
+                    // All the memory the disk takes, before it is read: a
+                    // disk is held with its whole partition list or read
+                    // again by the next run, never held with part of it.
+                    let list = if disks.try_reserve(1).is_ok()
                     {
-                        Scratch::take(self.memmgr_ep, self.self_aspace, ipc_buf)
+                        PartitionList::reserve()
                     }
                     else
                     {
                         None
                     };
-                    let Some(scratch) = scratch
+                    let taken = list.and_then(|list| {
+                        Some((
+                            list,
+                            Scratch::take(self.memmgr_ep, self.self_aspace, ipc_buf)?,
+                        ))
+                    });
+                    let Some((list, scratch)) = taken
                     else
                     {
                         std::os::seraph::log!(warn: "disk {ordinal}: no memory to hold it");
                         let _ = syscall::cap_delete(blk_ep);
                         break;
                     };
-                    disks.push(self.read_disk(ordinal, blk_ep, scratch, ipc_buf));
+                    disks.push(self.read_disk(ordinal, blk_ep, list, scratch, ipc_buf));
                 }
             }
             let Some(next) = ordinal.checked_add(1)
@@ -405,12 +414,20 @@ impl Discovery
     }
 
     /// The disk devmgr serves at `ordinal` through `blk_ep`, with where its
-    /// device sits and its GPT parsed through `scratch`, which is given back.
-    fn read_disk(&self, ordinal: u64, blk_ep: u64, scratch: Scratch, ipc_buf: *mut u64) -> Disk
+    /// device sits and its GPT parsed into `list` through `scratch`, which is
+    /// given back.
+    fn read_disk(
+        &self,
+        ordinal: u64,
+        blk_ep: u64,
+        list: PartitionList,
+        scratch: Scratch,
+        ipc_buf: *mut u64,
+    ) -> Disk
     {
         std::os::seraph::log!(debug: "disk {ordinal}: block device endpoint acquired");
         let location = locate_disk(self.block_class, ordinal, ipc_buf);
-        let partitions = parse_gpt(ordinal, blk_ep, &scratch, ipc_buf);
+        let partitions = parse_gpt(ordinal, blk_ep, list, &scratch, ipc_buf);
         scratch.give_back(ipc_buf);
         let disk = Disk {
             blk_ep,
@@ -628,8 +645,8 @@ fn read_block_sector(
 /// GPT's, or the backup's when the primary fails its checks
 /// ([`gpt::read_gpt`], UEFI 2.10 § 5.3.2). The list holds every used entry of
 /// the header's `num_parts` array, at most [`gpt::MAX_PARTITIONS`]: a copy
-/// whose array holds more is refused as a corrupt one is. A list that runs out
-/// of memory is logged and returns the partitions before it. A disk whose
+/// whose array holds more is refused as a corrupt one is. `list` has room for
+/// them all, so the read runs out of no memory. A disk whose
 /// geometry cannot be read, or neither of whose GPT copies verifies, is
 /// logged and has no partitions, as is one whose driver did not answer in
 /// time: the whole read is one [`BlockCalls`] wait.
@@ -637,7 +654,13 @@ fn read_block_sector(
 /// `scratch` is registered as a region on `blk_ep` for the GPT reads alone and
 /// unregistered after them; a disk whose driver refuses the registration is
 /// logged and has no partitions.
-fn parse_gpt(ordinal: u64, blk_ep: u64, scratch: &Scratch, ipc_buf: *mut u64) -> Vec<GptEntry>
+fn parse_gpt(
+    ordinal: u64,
+    blk_ep: u64,
+    list: PartitionList,
+    scratch: &Scratch,
+    ipc_buf: *mut u64,
+) -> Vec<GptEntry>
 {
     let calls = BlockCalls::new(ipc_buf);
     let Some((block_size, blocks)) = query_geometry(ordinal, &calls, blk_ep)
@@ -654,7 +677,7 @@ fn parse_gpt(ordinal: u64, blk_ep: u64, scratch: &Scratch, ipc_buf: *mut u64) ->
         std::os::seraph::log!(warn: "disk {ordinal}: GPT parse failed: no scratch region");
         return Vec::new();
     };
-    let read = read_gpt(block_size, blocks, |lba, block| {
+    let read = read_gpt(block_size, blocks, list, |lba, block| {
         read_block_sector(&calls, region, lba, block, scratch.range.va_start())
     });
     unregister_scratch(ordinal, &calls, region, liveness);
@@ -682,7 +705,7 @@ fn used_entries(ordinal: u64, read: Result<DiskGpt, [GptFault; 2]>) -> Vec<GptEn
             warn: "disk {ordinal}: GPT: primary invalid, {fault}"
         );
     }
-    for entry in &gpt.scan.entries
+    for entry in &gpt.entries
     {
         std::os::seraph::log!(
             debug: "disk {ordinal}: GPT: partition first_block={} blocks={}",
@@ -690,14 +713,10 @@ fn used_entries(ordinal: u64, read: Result<DiskGpt, [GptFault; 2]>) -> Vec<GptEn
             entry.length_lba
         );
     }
-    if gpt.scan.stop == Some(ScanStop::OutOfMemory)
-    {
-        std::os::seraph::log!(warn: "disk {ordinal}: GPT: no memory for the partition list");
-    }
     std::os::seraph::log!(
         "disk {ordinal}: GPT read, partitions={} entries={}",
-        gpt.scan.entries.len(),
+        gpt.entries.len(),
         gpt.header.num_parts
     );
-    gpt.scan.entries
+    gpt.entries
 }

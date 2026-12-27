@@ -10,7 +10,7 @@
 //! refuses a body whose SHA-512 is not the one its index line holds, parses
 //! only the bodies it accepts, and reports, without reading them, the files of
 //! the directory the index does not name, within the bounds of
-//! `svcmgr_defs::unnamed`. A file the index names but the directory lacks,
+//! `unnamed_files`. A file the index names but the directory lacks,
 //! that procmgr refuses, or whose body does not match its line, is reported by
 //! the caller, which passes it over.
 //!
@@ -31,7 +31,7 @@ use std::os::seraph::{VerifiedData, VerifiedRole, namespace_lookup_file, read_ve
 
 use objsig::{INDEX_NAME, Index};
 use svcmgr_defs::file_ops::retried;
-use svcmgr_defs::unnamed::{MAX_DIR_ENTRIES, scan};
+use unnamed_files::{MAX_DIR_ENTRIES, scan};
 
 use crate::bounded_file;
 
@@ -110,7 +110,7 @@ impl IndexedDir
 
     /// Log the files of the directory that are neither the index nor named by
     /// it, which are not read: a line for each of the first
-    /// `svcmgr_defs::unnamed::UNNAMED_KEPT`, and one with the count of the
+    /// `unnamed_files::UNNAMED_KEPT`, and one with the count of the
     /// others. A listing cut at [`MAX_DIR_ENTRIES`], and a directory that
     /// cannot be listed, are logged once.
     pub fn report_unnamed(&self)

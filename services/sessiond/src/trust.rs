@@ -61,9 +61,10 @@ use crate::calls;
 /// (docs/filesystem-layout.md).
 pub const STATEMENT_DIR: &str = "/data/machine/config";
 
-/// How long the walk to [`STATEMENT_DIR`], and a read or a write of the
-/// sequence record or the owner registry, wait for the filesystem's answers,
-/// in milliseconds (docs/limits.md).
+/// How long the walk to [`STATEMENT_DIR`] or to a file of the image's
+/// configuration, the listing of one of its directories, and a read or a write
+/// of the sequence record or the owner registry, wait for the filesystem's
+/// answers, in milliseconds (docs/limits.md).
 const STATE_TIMEOUT_MS: u64 = 10_000;
 
 /// The rights the statement's directory is looked up with: procmgr looks its

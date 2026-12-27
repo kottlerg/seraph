@@ -118,11 +118,18 @@ process 5 s, however its messages and its threads split them, and then 10 ms a l
 restores the patience, however late it came, so a receiver slowed by load loses no line; so does
 `receiver_restarted`. A call that began before a restore takes nothing off what it restored.
 
+A call whose thread's call deadline was to end no later than the patience and the message's span
+takes nothing off either: the deadline is the caller's own limit, so its end says nothing of the
+receiver. A step under a short deadline therefore leaves the next step the time its own deadline
+gives it, and a silent receiver costs a process, beside the 5 s, what its callers' deadlines allow:
+a caller whose deadlines never exceed the patience waits each of them out.
+
 A process whose progress goes before its log lines calls `set_no_wait` (procmgr does). It never
-sleeps on the window, and every call takes its wait off the patience, answered or not. An answer
-within `LOG_CALL_PROMPT_MS` (1 s) gives that second back; a later one gives nothing back. So
-whatever the receiver answers, and to whichever thread, the process's calls, one after another, wait
-5 s in all, a second more for each prompt answer, and 10 ms a call.
+sleeps on the window, and every call takes its wait off the patience, answered or not, and one its
+thread's call deadline cut too. An answer within `LOG_CALL_PROMPT_MS` (1 s) gives that second back;
+a later one gives nothing back. So whatever the receiver answers, and to whichever thread, the
+process's calls, one after another, wait 5 s in all, a second more for each prompt answer, and 10 ms
+a call.
 
 **What a receiver can still cost.** A receiver that answers every call just inside the bound, or
 refuses every message `WINDOW_FULL` for ever, cannot be told from an honest one under load. It costs

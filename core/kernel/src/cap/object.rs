@@ -137,10 +137,10 @@ pub struct KernelObjectHeader
 /// which no workload does, and reaching the ceiling refuses the request with
 /// `QuotaExceeded` instead of carrying the count into [`REF_OBSERVED`].
 ///
-/// A move's destination slot takes its reference through the same check (a
-/// move its liveness backstop abandons leaves that slot live beside the
-/// source); an IPC transfer checks every cap of its message before its first
-/// move and then takes the destinations' references unchecked.
+/// A move's destination slot takes its reference through the same check (it
+/// takes it before the source's is released, so the two count together); an
+/// IPC transfer checks every cap of its message before its first move and then
+/// takes the destinations' references unchecked.
 ///
 /// The ceiling leaves 2^30 of headroom below [`REF_OBSERVED`] for every other
 /// reference, which the kernel takes unchecked. Each of those is bounded by an
@@ -151,14 +151,11 @@ pub struct KernelObjectHeader
 /// passed the message check (at most `MSG_CAP_SLOTS_MAX`, four); fewer than 16
 /// in all. Per other object: SEED leases
 /// (the boot mints, bounded by the SEED reserve), an arena page's chunk
-/// references (at most 31, its chunks), the leases of the arena pages a dead
-/// `CSpace` keeps (at most one per page of the donation each lies in), and the
-/// destinations IPC transfers' abandoned moves leave live: a message check
-/// refuses once the count is at the ceiling, and transfers run one at a time
-/// under `DERIVATION_LOCK`, so these keep an object's slot references within
-/// `MSG_CAP_SLOTS_MAX - 1` of the ceiling. Exhausting the headroom would take
-/// some 2^26 threads, each with its own kernel stack and TCB (at least 1 TiB of
-/// kernel stacks), so the count cannot reach [`REF_OBSERVED`]
+/// references (at most 31, its chunks), and the leases of the arena pages a
+/// dead `CSpace` keeps (at most one per page of the donation each lies in).
+/// Exhausting the headroom would take some 2^26 threads, each with its own
+/// kernel stack and TCB (at least 1 TiB of kernel stacks), so the count cannot
+/// reach [`REF_OBSERVED`]
 /// (core/kernel/docs/capability-internals.md § Kernel Object Reference
 /// Counting).
 pub const REF_COUNT_LIMIT: u32 = 1 << 30;
@@ -2242,7 +2239,7 @@ pub struct AddressSpaceObject
     /// never both at once. It goes on the deferred stack when the thread that
     /// dropped its last capability was itself bound to it (or was stopped by a
     /// concurrent teardown while freeing it), or when `release_ref` dropped
-    /// its last reference (a syscall pin, a batched capability move's freed
+    /// its last reference (a syscall pin, a capability move's freed
     /// source, or an Mmio object's mapping record), so the free completes
     /// off-CPU. Null while on neither stack; written only by the CPU whose stack
     /// holds the object.
@@ -3475,7 +3472,7 @@ impl LastRef
 /// the syscall epilogue then `schedule()`s away and
 /// [`drain_deferred_reclaim`] completes the free from a context that is
 /// provably not a bound thread. Second, [`release_ref`] pushes a `Thread`,
-/// `CSpace`, or `AddressSpace` whose last reference it drops — a batched
+/// `CSpace`, or `AddressSpace` whose last reference it drops — a
 /// capability move's freed source slot (`cap::transfer::release_moved_object`)
 /// or a syscall's pin — from a live thread: possibly one bound to it, and
 /// possibly from inside IPC delivery, where a teardown's bound-thread stop and
@@ -4945,7 +4942,7 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
         //
         // Before `unregister_cspace` and the dec_ref cascade run, the
         // derivation drain (`drain::drain_dying_cspace_batch`) takes every
-        // slot of this dying `CSpace` out of the forest, re-linking the
+        // slot of this dying `CSpace` out of the forest, which leaves the
         // capabilities derived through them under their nearest ancestor
         // outside it. Combined with the [`SlotId`] epoch check in
         // `lookup_cspace`, this is the defense-in-depth that lets
@@ -5008,14 +5005,14 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
 
                 // ── Batched pre-unregister derivation drain ──
                 // DERIVATION_LOCK is held per batch (bounded by
-                // MAX_DRAIN_EDITS steps), released between batches so an
+                // MAX_DRAIN_EDITS slots), released between batches so an
                 // arbitrarily large donor-funded CSpace never stalls
                 // concurrent derivation traffic behind its teardown, and this
                 // CPU takes its pending interrupts there, so the drain masks
                 // them for one batch at a time (this arm runs only where a
                 // window may open: its second run opens them too). The
                 // first batch marks the CSpace draining, which closes it to
-                // IPC capability transfer and in-flight moves.
+                // IPC capability transfer.
                 // `unregister_cspace` runs inside the FINAL batch's
                 // critical section so any concurrent foreign reader sees a
                 // consistent "drained, then absent" transition.
@@ -5027,7 +5024,7 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                 // drain already took every slot out of the forest before this
                 // point, so the dec_ref pass has no derivation-tree work to
                 // do — releasing is safe.
-                let mut drain = crate::cap::drain::DrainState::new();
+                let mut drained: u32 = 0;
                 loop
                 {
                     crate::cap::derivation::DERIVATION_LOCK.write_lock();
@@ -5040,7 +5037,7 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                             cs_ptr,
                             id,
                             dying_epoch,
-                            &mut drain,
+                            &mut drained,
                         )
                     };
                     if done
@@ -5613,7 +5610,7 @@ unsafe fn dealloc_thread(
 
     // Self-teardown guard (#341): a dealloc of the running thread's own
     // Thread object (a self-targeting SYS_CAP_REVOKE, a teardown cascade, or
-    // the deferred reclaim of an object a batched move dropped; SYS_CAP_DELETE
+    // the deferred reclaim of an object a capability move dropped; SYS_CAP_DELETE
     // refuses a direct self thread-cap delete) cannot pass the drain gate
     // below; see core/kernel/docs/thread-lifecycle-and-sleep.md
     // § Self-teardown (the caller is the freed thread).
@@ -5639,7 +5636,7 @@ unsafe fn dealloc_thread(
             // dec-ref. It guards every OTHER dealloc of the running
             // thread: a self-targeting cap_revoke, and the deferred
             // reclaim of a Thread object whose last reference a pin or
-            // a batched move dropped (`release_ref`) when the
+            // a capability move dropped (`release_ref`) when the
             // draining thread is that thread. Mark Exited + unlink from its
             // run queue (no free), queue the object for off-CPU reclaim,
             // and return. The syscall epilogue observes Exited and

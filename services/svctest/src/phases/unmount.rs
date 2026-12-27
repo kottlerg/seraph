@@ -136,6 +136,19 @@ pub(super) fn data_named_for_data_path() -> bool
 /// A file of [`SHADOWED_DIR`] on the root filesystem.
 const SHADOWED_FILE: &str = "/system/config/svcmgr/tests/svctest.svc";
 
+/// Other spellings of [`SHADOWED_FILE`]'s directory, each of which the root
+/// filesystem's FAT driver would resolve to the directory under a mount there.
+const SHADOWED_SPELLINGS: [&str; 2] = [
+    "/system/config/svcmgr/TESTS/svctest.svc",
+    "/system/config/svcmgr/tests./svctest.svc",
+];
+
+/// A mount path below directories the root filesystem lacks.
+const UNBACKED_MOUNT: &str = "/svctest-unbacked/dir/data";
+
+/// The directory above [`UNBACKED_MOUNT`]'s last component.
+const UNBACKED_PARENT: &str = "/svctest-unbacked/dir";
+
 /// Child role of [`unmount_stale_mapping_phase`].
 const STALE_MAP_CHILD_ROLE: &str = "stale-map-child";
 
@@ -440,31 +453,54 @@ fn unmount_busy_then_forced_phase(caps: &Caps)
     );
 }
 
+/// The names `dir` lists.
+fn names(dir: &str) -> Vec<String>
+{
+    std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("read_dir {dir}: {e:?}"))
+        .map(|e| {
+            e.unwrap_or_else(|e| panic!("an entry of {dir}: {e:?}"))
+                .file_name()
+                .into_string()
+                .expect("UTF-8 name")
+        })
+        .collect()
+}
+
+/// Assert `path` is not found; `why` says why it must not resolve.
+fn assert_not_found(path: &str, why: &str)
+{
+    assert_eq!(
+        std::fs::metadata(path).map_err(|e| e.kind()).err(),
+        Some(std::io::ErrorKind::NotFound),
+        "{path} must be not found: {why}"
+    );
+}
+
+/// Unmount the data partition from `path`, with nothing open on it.
+fn unmount_data(caps: &Caps, path: &str)
+{
+    let reply = unmount(caps.vfsd_mount, path, UNFORCED);
+    assert_eq!(
+        reply.label,
+        ipc::vfsd_errors::SUCCESS,
+        "UNMOUNT of {path} with nothing open must succeed (got {:#x})",
+        reply.label
+    );
+}
+
 /// With [`OWNERS`] unmounted it is vfsd's empty synthetic directory: it
 /// resolves as a directory that lists nothing, [`DATA_DIR`] below it is not
 /// found, though the root filesystem carries a decoy copy of it, and none of
 /// [`DECOY_SPELLINGS`] resolves either, while `/data` still lists `machine`
 /// from the root filesystem beside `owners`. A mount of the data partition,
-/// though it is free, is refused at `/data` and at and below [`MACHINE_DIR`]
-/// (`TABLE_FULL`), and [`MACHINE_DIR`] still resolves. Mounted over
-/// [`SHADOWED_DIR`], a directory the root filesystem has, the data partition
-/// shadows that directory while mounted, the tree around it still resolving,
-/// and the directory's own entries come back through the fall-through once it
-/// is unmounted. With the data partition named for [`OWNERS`] alone
+/// though it is free, is refused where no mount may be
+/// ([`assert_mounts_refused`]), and it shadows a directory the root filesystem
+/// has ([`shadowing_mount`]) and mounts below directories it lacks
+/// ([`unbacked_mount`]). With the data partition named for [`OWNERS`] alone
 /// ([`data_named_for_data_path`]) the phase ends before those mounts.
 fn unmount_falls_through_phase(caps: &Caps)
 {
-    let names = |dir: &str| -> Vec<String> {
-        std::fs::read_dir(dir)
-            .unwrap_or_else(|e| panic!("read_dir {dir}: {e:?}"))
-            .map(|e| {
-                e.unwrap_or_else(|e| panic!("an entry of {dir}: {e:?}"))
-                    .file_name()
-                    .into_string()
-                    .expect("UTF-8 name")
-            })
-            .collect()
-    };
     assert!(
         std::fs::metadata(OWNERS).is_ok_and(|m| m.is_dir()),
         "unmounted {OWNERS} must stay a directory"
@@ -474,11 +510,7 @@ fn unmount_falls_through_phase(caps: &Caps)
         Vec::<String>::new(),
         "unmounted {OWNERS} must list nothing"
     );
-    assert_eq!(
-        std::fs::metadata(DATA_DIR).map_err(|e| e.kind()).err(),
-        Some(std::io::ErrorKind::NotFound),
-        "{DATA_DIR} must not resolve with the data partition unmounted"
-    );
+    assert_not_found(DATA_DIR, "the data partition is unmounted");
     assert_decoy_unreachable("with the data partition unmounted");
     let data = names("/data");
     assert!(
@@ -494,7 +526,29 @@ fn unmount_falls_through_phase(caps: &Caps)
         );
         return;
     }
-    for path in ["/data", MACHINE_DIR, "/data/machine/log"]
+    assert_mounts_refused(caps);
+    let data_text = shadowing_mount(caps);
+    unbacked_mount(caps, &data_text);
+    std::os::seraph::log!(
+        "vfsd_unmount_falls_through: {SHADOWED_DIR} visible again with {OWNERS} unmounted"
+    );
+}
+
+/// A mount of the free data partition is refused (`TABLE_FULL`) at `/data`, at
+/// and below [`MACHINE_DIR`], and at a path that spells `data`, `owners` or
+/// `machine` another way, which the root filesystem's FAT driver would resolve
+/// to the same directory; [`MACHINE_DIR`] still resolves.
+fn assert_mounts_refused(caps: &Caps)
+{
+    for path in [
+        "/data",
+        MACHINE_DIR,
+        "/data/machine/log",
+        "/data/OWNERS",
+        "/data/owners.",
+        "/DATA/svctest",
+        "/data/Machine",
+    ]
     {
         let label = mount_data_label(caps, path);
         assert_eq!(
@@ -507,6 +561,16 @@ fn unmount_falls_through_phase(caps: &Caps)
         std::fs::metadata(MACHINE_DIR).is_ok_and(|m| m.is_dir()),
         "{MACHINE_DIR} must resolve after the refused mounts"
     );
+}
+
+/// Mounted over [`SHADOWED_DIR`], a directory the root filesystem has, the data
+/// partition shadows that directory, in every spelling ([`SHADOWED_SPELLINGS`])
+/// and in the listing of the directory above it. The tree around it still
+/// resolves, and a name absent there is still not found. The directory's own
+/// entries come back through the fall-through once it is unmounted. Returns
+/// the text of the data partition's [`DATA_FILE_RELATIVE`].
+fn shadowing_mount(caps: &Caps) -> Vec<u8>
+{
     let svc = std::fs::read(SHADOWED_FILE).expect("read the shadowed file before the mount");
     mount_data(caps, SHADOWED_DIR);
     let shadowed_test = format!("{SHADOWED_DIR}/{DATA_FILE_RELATIVE}");
@@ -516,10 +580,25 @@ fn unmount_falls_through_phase(caps: &Caps)
         !data_text.is_empty(),
         "the data partition's {DATA_FILE_RELATIVE} is empty"
     );
+    assert_not_found(SHADOWED_FILE, "a mount is over its directory");
+    for path in SHADOWED_SPELLINGS
+    {
+        assert_not_found(
+            path,
+            "it names the root filesystem's directory under the mount",
+        );
+    }
+    let mut beside = names("/system/config/svcmgr");
+    beside.retain(|n| n.eq_ignore_ascii_case("tests") || n == "services");
+    beside.sort();
     assert_eq!(
-        std::fs::metadata(SHADOWED_FILE).map_err(|e| e.kind()).err(),
-        Some(std::io::ErrorKind::NotFound),
-        "{SHADOWED_FILE} still resolves with a mount over its directory"
+        beside,
+        ["services", "tests"],
+        "/system/config/svcmgr must list the mount once, beside services"
+    );
+    assert_not_found(
+        "/system/config/svcmgr/svctest-absent",
+        "the root filesystem has no such name beside the mount",
     );
     assert!(
         std::fs::metadata("/system/config/svcmgr/services").is_ok_and(|m| m.is_dir()),
@@ -530,28 +609,39 @@ fn unmount_falls_through_phase(caps: &Caps)
         "/ does not list system with a mount below it"
     );
 
-    let reply = unmount(caps.vfsd_mount, SHADOWED_DIR, UNFORCED);
-    assert_eq!(
-        reply.label,
-        ipc::vfsd_errors::SUCCESS,
-        "UNMOUNT of {SHADOWED_DIR} with nothing open must succeed (got {:#x})",
-        reply.label
-    );
+    unmount_data(caps, SHADOWED_DIR);
     assert_eq!(
         std::fs::read(SHADOWED_FILE).expect("read the shadowed file after the unmount"),
         svc,
         "{SHADOWED_FILE} differs after the unmount"
     );
+    assert_not_found(&shadowed_test, "the data partition is unmounted again");
+    data_text
+}
+
+/// Mounted at [`UNBACKED_MOUNT`], below directories the root filesystem lacks,
+/// the data partition's file reads as `data_text`, those directories hold the
+/// mount and nothing else, and they are gone once it is unmounted.
+fn unbacked_mount(caps: &Caps, data_text: &[u8])
+{
+    mount_data(caps, UNBACKED_MOUNT);
+    let unbacked_test = format!("{UNBACKED_MOUNT}/{DATA_FILE_RELATIVE}");
+    assert!(
+        std::fs::read(&unbacked_test).expect("read the data file through the unbacked mount")
+            == data_text,
+        "{unbacked_test} differs from the file read through {SHADOWED_DIR}"
+    );
     assert_eq!(
-        std::fs::metadata(&shadowed_test)
-            .map_err(|e| e.kind())
-            .err(),
-        Some(std::io::ErrorKind::NotFound),
-        "{shadowed_test} still resolves after the unmount"
+        names(UNBACKED_PARENT),
+        ["data"],
+        "{UNBACKED_PARENT}, which the root filesystem lacks, must list the mount alone"
     );
-    std::os::seraph::log!(
-        "vfsd_unmount_falls_through: {SHADOWED_DIR} visible again with {OWNERS} unmounted"
+    assert_not_found(
+        &format!("{UNBACKED_PARENT}/svctest-absent"),
+        "the root filesystem lacks its directory",
     );
+    unmount_data(caps, UNBACKED_MOUNT);
+    assert_not_found(UNBACKED_PARENT, "nothing is mounted below it");
 }
 
 /// The data partition mounts at [`OWNERS`] again: sessiond opens sessions

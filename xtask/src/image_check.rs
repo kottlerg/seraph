@@ -57,7 +57,7 @@ use std::path::Path;
 use std::process::Command;
 
 use boot_protocol::role_guids;
-use vfsd_gpt::GptEntry;
+use vfsd_gpt::{GptEntry, PartitionList};
 
 use crate::arch::Arch;
 use crate::argparse::ValueEnum as _;
@@ -562,7 +562,8 @@ fn partitions(file: &mut File, image: &Path, block: u64) -> Result<Vec<GptEntry>
     {
         bail!("{} has a GPT header vfsd's parser refuses", image.display());
     };
-    let scan = vfsd_gpt::collect_partitions(&header, |lba, buf| {
+    let mut list = PartitionList::reserve().context("no memory for the partition list")?;
+    let read = vfsd_gpt::collect_partitions(&header, &mut list, |lba, buf| {
         lba.checked_mul(block)
             .and_then(|at| read_at(file, at, block).ok())
             .filter(|bytes| bytes.len() == buf.len())
@@ -570,11 +571,11 @@ fn partitions(file: &mut File, image: &Path, block: u64) -> Result<Vec<GptEntry>
             .is_some()
     });
     ensure!(
-        scan.stop.is_none(),
+        read.is_ok(),
         "the GPT walk of {} stopped early",
         image.display()
     );
-    Ok(scan.entries)
+    Ok(list.into_entries())
 }
 
 /// Check each FAT volume of the GPT image at `image` with `fsck`, copying it to `work` first;

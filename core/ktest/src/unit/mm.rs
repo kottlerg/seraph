@@ -283,8 +283,8 @@ pub fn memory_split_after_cspace_teardown(ctx: &TestContext) -> TestResult
 /// § `SYS_MEMORY_MERGE`).
 ///
 /// The other slot is an unlinked root: each case derives two caps from one
-/// half and deletes that half, so the derivations are roots, siblings of the
-/// other half, that share one object. A merge through either half fails until
+/// half and deletes that half, so the derivations are roots that share one
+/// object. A merge through either half fails until
 /// the extra root is deleted; the halves then merge and return to
 /// `memory_base`.
 pub fn memory_merge_shared_object_refused(ctx: &TestContext) -> TestResult

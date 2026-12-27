@@ -1158,6 +1158,7 @@ dependencies = [
  "shmem",
  "syscall",
  "syscall-abi",
+ "unnamed-files",
 ]
 
 [[package]]
@@ -1277,6 +1278,7 @@ dependencies = [
  "svcmgr-endowment",
  "syscall",
  "syscall-abi",
+ "unnamed-files",
 ]
 
 [[package]]
@@ -1491,6 +1493,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "unnamed-files"
+version = "0.1.7"
+
+[[package]]
 name = "uptime"
 version = "0.1.7"
 dependencies = [
@@ -1553,6 +1559,8 @@ dependencies = [
 name = "vfsd-root-backend"
 version = "0.1.7"
 dependencies = [
+ "fatfs-parse",
+ "ipc",
  "namespace-protocol",
  "restart-budget",
 ]

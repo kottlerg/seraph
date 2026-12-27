@@ -55,8 +55,10 @@ impl core::fmt::Display for Fault
 
 /// Delete `cap`, a capability a reply delivered that its client did not ask
 /// for. A delete that fails leaves nothing the client can act on: the slot is
-/// already empty or the `CSpace` gone.
-pub(crate) fn delete(cap: u64)
+/// already empty or the `CSpace` gone. A client whose decoder takes its
+/// `delete` as an argument, so that a host test can count the deletions,
+/// passes this one.
+pub fn delete(cap: u64)
 {
     let _ = syscall::cap_delete(cap);
 }
@@ -105,8 +107,13 @@ pub fn take<const WORDS: usize, const CAPS: usize>(
 }
 
 /// [`take`], deleting each capability of a reply that carries no result with
-/// `delete`.
-pub(crate) fn take_with<const WORDS: usize, const CAPS: usize>(
+/// `delete`: for a client's decoder that host tests run, which have no
+/// `CSpace`.
+///
+/// # Errors
+///
+/// As [`take`].
+pub fn take_with<const WORDS: usize, const CAPS: usize>(
     reply: &IpcMessage,
     refusals: &[u64],
     delete: impl FnMut(u64),

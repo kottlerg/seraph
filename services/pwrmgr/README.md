@@ -16,6 +16,7 @@ pwrmgr/
     ├── guard.rs      # The allocation guard the core-death power-off runs under
     ├── core_death.rs # The core-death queue's entries: the member and the exit reason
     ├── power_off.rs  # The register the x86-64 core-death power-off writes, from QUERY_SLEEP
+    ├── events.rs     # The x86-64 power-button thread's watch: each WAIT_EVENT answer, the pause
     ├── caps.rs       # svcmgr bootstrap: the service endpoint, four seeds, the core-death queue
     └── arch/
         ├── mod.rs         # Arch dispatch: `arch::current` (Actuator, resolve,
@@ -46,7 +47,12 @@ its two seeds and deletes the other at startup:
 - **RISC-V** — `devmgr_labels::QUERY_SHUTDOWN_DEVICE` on the `devmgr.shutdown` seed serves a
   Reset-only derivation of devmgr's `SbiControl` cap
   ([devmgr](../devmgr/docs/responsibilities.md#responsibilities)), which authorises forwarding
-  `system_reset` through the kernel to M-mode firmware.
+  `system_reset` through the kernel to M-mode firmware. A devmgr that does not answer within 30 s
+  (`DEVMGR_CALL_TIMEOUT_MS`) leaves pwrmgr serving degraded.
+
+pwrmgr takes each reply of acpid, devmgr and sessiond through the reply gate (`ipc::reply`): a reply
+its protocol does not allow is malformed, and every capability it delivered is deleted, so none of
+them fills pwrmgr's `CSpace`.
 
 It exposes a small IPC surface (`shared/ipc/src/pwrmgr_labels.rs`):
 
@@ -60,15 +66,17 @@ It exposes a small IPC surface (`shared/ipc/src/pwrmgr_labels.rs`):
   type 1 on RISC-V). `cargo xtask test shutdown --cause reboot` checks it on both
   ([docs/testing.md](../../docs/testing.md#reboot-shutdown-case) § Reboot).
 
-On x86-64 pwrmgr also acts on the power button. A thread of its own calls acpid's
-`WAIT_EVENT` through `acpid.power` with no bound
-([acpid § Events](../acpid/README.md#events)); on a press it logs
-`power button: shutting down` and powers off as `SHUTDOWN` does. A call that fails in transit
-(acpid died while holding it) is made again after one second, and a superseded one at once; a
-`NO_DEVICE` reply (no SCI or no fixed power button) or any other refusal ends the thread, logged,
-and pwrmgr goes on serving its labels. `cargo xtask test shutdown --cause power-button` checks the
-press ([docs/testing.md](../../docs/testing.md#power-button-shutdown-case) § Power button). RISC-V
-has no ACPI power button, and no such thread runs.
+On x86-64 pwrmgr also acts on the power button. A thread of its own calls acpid's `WAIT_EVENT`
+through `acpid.power` with no bound ([acpid § Events](../acpid/README.md#events)); on a press it
+logs `power button: shutting down` and powers off as `SHUTDOWN` does. A `NO_DEVICE` reply (no SCI or
+no fixed power button) ends the thread, logged, and pwrmgr goes on serving its labels. Whatever else
+ends a call (a press whose power-off did not take effect, acpid dying while holding it, a later
+`WAIT_EVENT` taking its place, or a reply that is malformed or names no event), the next one is made
+one second later (`WAIT_EVENT_RETRY`), so no answer of acpid's makes the thread spin; acpid keeps an
+event that comes in between, and a run of failed calls is logged once.
+`cargo xtask test shutdown --cause power-button` checks the press
+([docs/testing.md](../../docs/testing.md#power-button-shutdown-case) § Power button). RISC-V has no
+ACPI power button, and no such thread runs.
 
 For both labels, on the success path the platform powers off or resets and
 no reply is delivered. A reply only arrives when the request is rejected (see

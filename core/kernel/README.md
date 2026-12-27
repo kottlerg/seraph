@@ -109,14 +109,14 @@ core/kernel/
 │   │   ├── free_slots.rs       # A CSpace's free slots and the permits to fill them
 │   │   ├── freed_ref.rs        # The reference a freed slot held, marked when it carried Receive
 │   │   ├── derivation.rs       # Derivation tree, revocation algorithm
-│   │   ├── drain.rs            # CSpace teardown drain: re-links derivations out of dying slots
+│   │   ├── drain.rs            # CSpace teardown drain: splices dying slots out of the tree
 │   │   ├── ioport_bindings.rs  # Per-thread I/O-port binding table and its withdrawal
 │   │   ├── object.rs           # Kernel object headers and wrappers, page pools, teardown
 │   │   ├── registry.rs         # RAM-sized CSpaceId registry arena (id → CSpace, epoch, free list)
 │   │   ├── retype.rs           # Memory-cap retype allocator (object carving)
 │   │   ├── sole_reference.rs   # Sole-reference observers: the flagged count's table and drain
 │   │   ├── sub_range.rs        # The part of a range capability a derive gives the child
-│   │   └── transfer.rs         # Batched capability move (SYS_CAP_MOVE, IPC transfer)
+│   │   └── transfer.rs         # Capability move in one hold (SYS_CAP_MOVE, IPC transfer)
 │   ├── entropy/                # Entropy subsystem and per-CPU CSPRNG
 │   │   ├── mod.rs              # Storage alloc, seeding, draw API (fill_bytes)
 │   │   ├── sponge.rs           # Forward-secure duplex PRNG
@@ -221,25 +221,23 @@ visible to instruction fetch on every CPU before it can run. See
 
 ### `cap/`
 
-The capability subsystem. `cspace.rs` implements per-process capability spaces.
-`slot.rs` defines the in-memory representation of a capability slot and its rights
-bitmask. `derivation.rs` maintains the global derivation tree used for revocation.
-`drain.rs` is the teardown drain that takes a dying `CSpace`'s slots out of the derivation tree
-(see [`docs/capability-internals.md`](docs/capability-internals.md) § Teardown Drain).
+The capability subsystem. `cspace.rs` implements per-process capability spaces. `slot.rs` defines
+the in-memory representation of a capability slot and its rights bitmask. `derivation.rs` maintains
+the global derivation tree used for revocation. `drain.rs` is the teardown drain that takes a dying
+`CSpace`'s slots out of the derivation tree (see
+[`docs/capability-internals.md`](docs/capability-internals.md) § Teardown Drain).
 `sole_reference.rs` finds the observers bound to an object whose count falls to one reference and
-posts them (§ Sole-Reference Observers of the same document).
-`object.rs` defines the kernel object headers and wrappers, the page pools that back
-address-space page tables and CSpace slot pages, the CSpace body arena that funds the objects a
-memory split or a range derive creates (its pure logic in `arena.rs`), and their allocation and
-teardown, including the
-withdrawal of the MMIO mappings an Mmio object records; `ioport_bindings.rs` records each
-thread's I/O-port bindings and withdraws those made through a freed IoPort object;
-`registry.rs` is the RAM-sized arena that maps each `CSpaceId` to its live CSpace and epoch;
-`retype.rs` is the allocator that carves kernel objects out of Memory-cap
-backing; `sub_range.rs` is the part of a range capability `SYS_CAP_DERIVE` gives the child;
-`transfer.rs` moves a capability, with its derived children, to another slot in
-batches — the mechanism behind `SYS_CAP_MOVE` and IPC capability transfer.
-See [`docs/capability-internals.md`](docs/capability-internals.md).
+posts them (§ Sole-Reference Observers of the same document). `object.rs` defines the kernel object
+headers and wrappers, the page pools that back address-space page tables and CSpace slot pages, the
+CSpace body arena that funds the objects a memory split or a range derive creates (its pure logic in
+`arena.rs`), and their allocation and teardown, including the withdrawal of the MMIO mappings an
+Mmio object records; `ioport_bindings.rs` records each thread's I/O-port bindings and withdraws
+those made through a freed IoPort object; `registry.rs` is the RAM-sized arena that maps each
+`CSpaceId` to its live CSpace and epoch; `retype.rs` is the allocator that carves kernel objects out
+of Memory-cap backing; `sub_range.rs` is the part of a range capability `SYS_CAP_DERIVE` gives the
+child; `transfer.rs` moves a capability, with its derived children, to another slot — the mechanism
+behind `SYS_CAP_MOVE` and IPC capability transfer. See
+[`docs/capability-internals.md`](docs/capability-internals.md).
 
 ### `entropy/`
 

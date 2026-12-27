@@ -19,7 +19,8 @@
 //! attributes, so the parser starts again with it.
 
 use ansi::{AnsiParser, Event};
-use ipc::{IpcMessage, fb_errors, fb_labels, serial_errors, serial_labels};
+use ipc::reply::{self, Fault};
+use ipc::{IpcMessage, fb_errors, fb_labels, serial_labels};
 
 use device_tracker::Device;
 
@@ -89,7 +90,7 @@ impl Sink
                     reached |= write_chunked(
                         fb.cap,
                         fb_labels::FB_WRITE_BYTES,
-                        fb_errors::SUCCESS,
+                        fb_write_reply,
                         text,
                         ipc_buf,
                         "framebuffer",
@@ -110,7 +111,7 @@ impl Sink
             write_chunked(
                 serial.cap,
                 serial_labels::SERIAL_WRITE_BYTES,
-                serial_errors::SUCCESS,
+                serial_labels::write_reply,
                 bytes,
                 ipc_buf,
                 "serial",
@@ -120,9 +121,10 @@ impl Sink
 }
 
 /// Send an `FB_SET_ATTRS` colour change (six-byte RGB payload) to the
-/// framebuffer driver. Returns whether the driver acknowledged with `SUCCESS`;
-/// the parser advances its dedup only on success, so a failed set is retried on
-/// the next change rather than masked.
+/// framebuffer driver. Returns whether the driver acknowledged with a bare
+/// `SUCCESS`, the capabilities of any other reply deleted; the parser advances
+/// its dedup only on success, so a failed set is retried on the next change
+/// rather than masked.
 fn fb_set_attrs(cap: u64, fg: [u8; 3], bg: [u8; 3], ipc_buf: *mut u64) -> bool
 {
     let payload = [fg[0], fg[1], fg[2], bg[0], bg[1], bg[2]];
@@ -130,33 +132,46 @@ fn fb_set_attrs(cap: u64, fg: [u8; 3], bg: [u8; 3], ipc_buf: *mut u64) -> bool
         .bytes(0, &payload)
         .build();
     // SAFETY: ipc_buf is this thread's kernel-registered IPC buffer.
-    match unsafe { ipc::ipc_call(cap, &msg, ipc_buf) }
+    let Ok(answer) = (unsafe { ipc::ipc_call(cap, &msg, ipc_buf) })
+    else
     {
-        Ok(reply) if reply.label == fb_errors::SUCCESS => true,
-        Ok(reply) =>
+        std::os::seraph::log!(warn: "FB_SET_ATTRS call failed");
+        return false;
+    };
+    match reply::take(&answer, &[])
+    {
+        Ok(([], [])) => true,
+        Err(fault) =>
         {
-            std::os::seraph::log!(
-                warn: "FB_SET_ATTRS refused, label={:#x}",
-                reply.label
-            );
-            false
-        }
-        Err(_) =>
-        {
-            std::os::seraph::log!(warn: "FB_SET_ATTRS call failed");
+            std::os::seraph::log!(warn: "FB_SET_ATTRS: {fault}");
             false
         }
     }
 }
 
+/// How many of a write's `len` bytes the framebuffer driver took, by
+/// `answer`, its reply to the `FB_WRITE_BYTES`: all of them.
+///
+/// # Errors
+///
+/// As `reply::take`, a `BAD_LENGTH` being the driver's refusal; every
+/// capability the reply delivered is deleted first.
+fn fb_write_reply(answer: &IpcMessage, len: usize) -> Result<usize, Fault>
+{
+    reply::take(answer, &[fb_errors::BAD_LENGTH]).map(|([], [])| len)
+}
+
 /// Submit `bytes` as `*_WRITE_BYTES` calls, chunking to [`PAYLOAD_MAX`]. The
 /// framebuffer and serial drivers share this wire format (`label = opcode |
-/// (len << 16)`, payload via `.bytes(0, …)`); only the opcode/success code and
-/// the cap differ. Returns whether the driver answered every call `success`.
+/// (len << 16)`, payload via `.bytes(0, …)`); only the opcode, the cap and the
+/// reply differ. `taken` judges each reply whole: how many of the call's bytes
+/// the driver took, or why the reply is no answer, its capabilities then
+/// deleted. Returns whether the driver took every byte; the run ends at the
+/// first call whose bytes it did not take whole.
 fn write_chunked(
     cap: u64,
     opcode: u64,
-    success: u64,
+    taken: impl Fn(&IpcMessage, usize) -> Result<usize, Fault>,
     bytes: &[u8],
     ipc_buf: *mut u64,
     label: &str,
@@ -168,21 +183,27 @@ fn write_chunked(
             .bytes(0, chunk)
             .build();
         // SAFETY: ipc_buf is this thread's kernel-registered IPC buffer.
-        match unsafe { ipc::ipc_call(cap, &msg, ipc_buf) }
+        let Ok(answer) = (unsafe { ipc::ipc_call(cap, &msg, ipc_buf) })
+        else
         {
-            Ok(reply) if reply.label == success =>
+            std::os::seraph::log!(warn: "{label} write call failed");
+            return false;
+        };
+        match taken(&answer, chunk.len())
+        {
+            Ok(count) if count == chunk.len() =>
             {}
-            Ok(reply) =>
+            Ok(count) =>
             {
                 std::os::seraph::log!(
-                    warn: "{label} write refused, label={:#x}",
-                    reply.label
+                    warn: "{label} write stalled, {count} of {} bytes taken",
+                    chunk.len()
                 );
                 return false;
             }
-            Err(_) =>
+            Err(fault) =>
             {
-                std::os::seraph::log!(warn: "{label} write call failed");
+                std::os::seraph::log!(warn: "{label} write: {fault}");
                 return false;
             }
         }

@@ -153,16 +153,21 @@ pub const BLK_READ_REGION: u64 = 7;
 /// § Label 8: `BLK_WRITE_REGION`.
 pub const BLK_WRITE_REGION: u64 = 8;
 /// Unregister the region the region cap names, sent on it with no data word and
-/// no capability. Once the reply arrives the device reaches no frame of the
-/// region and no request on a copy of its region cap is served; the driver
-/// revokes the copies of the region and liveness caps soon after. Specified in
+/// no capability. Once the reply arrives, `SUCCESS` or `DEVICE_FAULT`, the
+/// registration has ended: no request on a copy of its region cap is served, and
+/// the driver revokes the copies of the region and liveness caps soon after.
+/// After `SUCCESS` the device reaches no frame of the region; `DEVICE_FAULT`
+/// says that devmgr did not withdraw the mapping, so the device may still reach
+/// the frames, and the client puts no other data in them. Specified in
 /// `services/drivers/virtio/blk/README.md` § Label 9:
 /// `BLK_UNREGISTER_REGION`.
 pub const BLK_UNREGISTER_REGION: u64 = 9;
 /// Retire the partition grant whose grant cap it is sent on, with no data word
 /// and no capability. The driver serves no request of the partition's holder
 /// after it, whenever it was sent, and unregisters every region registered
-/// through the grant as [`BLK_UNREGISTER_REGION`] would, before the reply; it
+/// through the grant as [`BLK_UNREGISTER_REGION`] would, before the reply. The
+/// reply is `SUCCESS` also when devmgr did not withdraw one of their mappings,
+/// so it does not say that the device reaches none of their frames. The driver
 /// deletes the grant's endpoint, and with it every copy of the partition cap
 /// and of its region caps, soon after. To grant the range again its registrant
 /// registers it again. Specified
@@ -187,9 +192,18 @@ pub const REGION_DEVICE_READS_WRITES: u64 = 3;
 /// transfer up 50 s after it queued it with the device, resets the device
 /// within 5 s, and answers `DEVICE_FAULT`, and it asserts that the two together
 /// are below this bound (`services/drivers/virtio/blk/src/io.rs`,
-/// `REQUEST_TIMEOUT`), so a driver that has not answered by then has failed,
-/// not its device. A reply past it fails at the driver, which takes back the
-/// grant or region it carried.
+/// `REQUEST_TIMEOUT`), so a device that stalls a transfer does not make its
+/// driver miss the bound.
+///
+/// It does not cover a wait for devmgr. A region's registration, the end of
+/// one (an unregistration, a retirement, a sweep of a client that is gone, a
+/// transfer on a region whose Memory cap was revoked) makes a `DMA_MAP` or
+/// `DMA_UNMAP` call, which waits while an IOMMU driver hangs or restarts and
+/// can last longer than this, and every request behind it waits as long. So a
+/// driver silent past the bound may be healthy: a client may give up its
+/// request, or the driver, but has no proof that the driver failed. A reply
+/// past the bound fails at the driver, which takes back the grant or region it
+/// carried.
 ///
 /// The bound says nothing of a request on a partition cap or on a region cap
 /// registered on one. Such a request waits, besides, for one request of every

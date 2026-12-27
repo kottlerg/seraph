@@ -102,9 +102,16 @@ ready behind the others
   has one waiting, and for those ahead of it on its own endpoint. A holder that keeps many
   requests queued delays itself.
 
-The two waits give `blk_labels::BLK_ANSWER_TIMEOUT_MS` (60 s) its meaning. It bounds the first,
-since a transfer ends within 50 s and a reset within 5 s: no answer on the service endpoint by
-then means that the driver has failed. It does not bound the second, so silence on a partition or
+The two waits give `blk_labels::BLK_ANSWER_TIMEOUT_MS` (60 s) its meaning. It is past the first
+when the request in service is a transfer, which ends within 50 s, with a reset within 5 s after a
+lost one. It does not cover a request that calls devmgr: a region's registration (`DMA_MAP`), and
+the end of one by an unregistration, a retire, a `SWEEP` or a transfer that finds the Memory cap
+revoked (`DMA_UNMAP`), wait for devmgr in the service loop. Such a call waits while an IOMMU driver
+hangs or restarts, which can take longer than 60 s
+([docs/device-management.md](../../../../docs/device-management.md#iommu-driver-restart) § IOMMU
+Driver Restart), and every request behind it waits as long. No answer on the service endpoint by
+the bound is therefore no proof that the driver has failed, although vfsd gives the request up
+then. The bound does not cover the second wait either, so silence on a partition or
 region cap says nothing of the driver, and the filesystem drivers and swapd wait for its answer
 without a bound.
 
@@ -299,9 +306,11 @@ frames) and takes the region from its table, so a later request on a copy of
 its region cap is answered `OUT_OF_BOUNDS`. After the reply its reaper
 thread deletes the Memory cap it kept and revokes every copy of the region
 cap and of the liveness cap (§ DMA Discipline), and a call on such a copy
-then fails. Served after the driver has failed stop too. Reply: label 0 (success), or
-`OUT_OF_BOUNDS` (3) for a cap naming no
-live region (a second unregistration included).
+then fails. Served after the driver has failed stop too. Reply: label 0 (success);
+`DEVICE_FAULT` (7) when devmgr did not withdraw the mapping: the region has ended all the same, but
+the device may still reach its frames, so the client puts no other data in them, while devmgr holds
+them out of memmgr's pool; or `OUT_OF_BOUNDS` (3) for a cap naming no live region (a second
+unregistration included).
 
 ### Label 10: `BLK_RETIRE_PARTITION`
 
@@ -310,11 +319,12 @@ regions). The driver takes the grant from its table and its endpoint from the wa
 serves no request on the partition cap, on a region cap of the grant or on a copy of either, those
 already queued included, and unregisters every region registered through the grant as
 `BLK_UNREGISTER_REGION` does, all before the reply: once the reply arrives the device reaches no
-frame of them. After the reply its reaper thread deletes the grant's endpoint with every cap minted
-from it, and the caps of its regions (§ DMA Discipline): a call queued on the endpoint then fails
-with `NoReceiver`, and a later one with `InvalidCapability`. Served after the driver has failed
-stop too. Reply: label 0 (success), whether or not the grant held a region; or `OUT_OF_BOUNDS` (3)
-for a retired grant's cap (a second retire included).
+frame of them, but those of a region whose mapping devmgr did not withdraw, which the driver logs
+and the reply does not tell. After the reply its reaper thread deletes the grant's endpoint with
+every cap minted from it, and the caps of its regions (§ DMA Discipline): a call queued on the
+endpoint then fails with `NoReceiver`, and a later one with `InvalidCapability`. Served after the
+driver has failed stop too. Reply: label 0 (success), whether or not the grant held a region; or
+`OUT_OF_BOUNDS` (3) for a retired grant's cap (a second retire included).
 
 A driver that died before the retire took its grants and regions with it: devmgr withdraws a
 dead driver and revokes its service endpoint, from which every grant endpoint and every cap of a
@@ -373,8 +383,8 @@ disk's regions are bounded by the live grants on it and by devmgr's
 even on a grant below its own 4; vfsd, the mount authority, keeps one live
 grant per partition, within that bound ([docs/limits.md](../../../../docs/limits.md)).
 Unmapping is synchronous:
-`BLK_UNREGISTER_REGION` replies only after `DMA_UNMAP` has, so no
-deferred-unmap window exists.
+`BLK_UNREGISTER_REGION` replies only after `DMA_UNMAP` has, and success only
+when it withdrew the mapping, so no deferred-unmap window exists.
 
 A client whose process ends without unregistering its regions loses its
 lease through the liveness cap. The driver binds each region's liveness

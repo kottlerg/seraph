@@ -213,8 +213,9 @@ pub(super) fn wedged_server_ends(operator: u64, phase: &str)
     let mut session = Session::open(operator, phase);
     session.send("wedge", phase);
     // Defect caught: a loop that parks its thread on a failed receive, which
-    // leaves the process alive and holding the endpoint.
-    let status = session.wait(phase);
+    // leaves the process alive and holding the endpoint. That leader reads
+    // the `exit` once `wedge` gives up, and ends with status 0.
+    let status = session.end(phase);
     assert_eq!(
         status.code(),
         Some(ipc::recv_guard::EXIT_RECV_WEDGE.cast_signed()),

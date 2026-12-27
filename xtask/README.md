@@ -2931,7 +2931,11 @@ accounts the record offline:
    one image; process ASLR overlaps two of them in fewer than one boot in 400, and `trace` refuses
    such a boot, to be booted again.
 2. **Windows.** A program's reads are those in its image's text, and pair in turn into windows,
-   an opening read and a closing one, whose values' difference is the window's sample. A
+   an opening read and a closing one, whose values' difference is the window's sample. ktest's reads
+   end where its Tier I begins, whose cases read the counter for verdicts of their own after the
+   last result line ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--srcicountrs)):
+   the first read after the entry of `ktest::icount::run_all` ran, as the record's histograms show,
+   and every later one make no window, and a trace that does not show that entry fails. A
    benchmark loop reads the counter at the same two addresses on every iteration, its warm-up
    iterations included, which it does not keep: the windows of one loop are divided among its
    result lines in order, each line taking an equal warm-up and then its `n` samples, and the

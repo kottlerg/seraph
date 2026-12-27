@@ -38,6 +38,11 @@ const MAX_RATIO: u64 = 2;
 type Rounds = fn(&TestContext, u32) -> Result<TestResult, &'static str>;
 
 /// Run every Tier I case, then the architecture's own.
+///
+/// Out of line: `cargo xtask path-account trace` finds this function by its
+/// symbol and takes no counter read made after its entry for a benchmark's
+/// (xtask/README.md § `cargo xtask path-account`).
+#[inline(never)]
 pub fn run_all(ctx: &TestContext)
 {
     run_test!("icount::sent_children", judge(ctx, sent_children::rounds));

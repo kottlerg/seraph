@@ -67,6 +67,11 @@ struct Account
     init: &'static str,
     display: QemuDisplay,
     ends: [&'static str; 2],
+    /// The function of the init image whose first run ends the benchmarks,
+    /// when the image reads the counter after its last result line: a read
+    /// made after it belongs to no line. It stays out of line, so that it has
+    /// one entry address.
+    after: Option<&'static str>,
 }
 
 const ACCOUNTS: [Account; 2] = [
@@ -77,6 +82,7 @@ const ACCOUNTS: [Account; 2] = [
         init: "ktest",
         display: QemuDisplay::Headless,
         ends: ["[ktest] ALL TESTS PASSED", "[ktest] SOME TESTS FAILED"],
+        after: Some(KTEST_TIER_I),
     },
     Account {
         harness: Harness::Init,
@@ -85,8 +91,14 @@ const ACCOUNTS: [Account; 2] = [
         init: "init",
         display: QemuDisplay::Framebuffer,
         ends: ["[ubench] ALL TESTS PASSED", "[ubench] SOME TESTS FAILED"],
+        after: None,
     },
 ];
+
+/// ktest's Tier I, which the benchmark image runs after its last result line
+/// and whose cases read the counter for verdicts of their own
+/// (core/ktest/src/icount.rs).
+const KTEST_TIER_I: &str = "ktest::icount::run_all";
 
 /// The svcmgr recipe that runs ubench, which the userspace account's image
 /// boots staged among the services (services/ubench/README.md).
@@ -260,6 +272,28 @@ impl<'a> Resolver<'a>
         Ok(one.text.clone())
     }
 
+    /// The runtime address of the entry of `function`, a path, in the placed
+    /// image `name`.
+    ///
+    /// # Errors
+    /// The boot placed no such image, or its symbols name no such function or
+    /// several.
+    fn entry_of(&self, name: &str, function: &str) -> Result<u64>
+    {
+        let mapped = self
+            .mapped
+            .iter()
+            .find(|m| m.name == name)
+            .with_context(|| format!("the boot placed no image named {name}"))?;
+        let elf = self
+            .elves
+            .get(mapped.elf)
+            .context("an image's ELF is missing")?;
+        let entry = sole_symbol(&elf.symbols, function)
+            .with_context(|| format!("{}", elf.path.display()))?;
+        Ok(entry.wrapping_add(mapped.bias))
+    }
+
     /// The place of the instruction at runtime address `pc`, and its frames
     /// from the innermost out.
     fn resolve(&mut self, pc: u64) -> Result<(Place, Vec<String>)>
@@ -343,6 +377,21 @@ fn text_symbols(data: &[u8]) -> Result<Vec<(u64, String)>>
         .collect();
     symbols.sort_unstable();
     Ok(symbols)
+}
+
+/// The address of the one text symbol named `function`.
+///
+/// # Errors
+/// No symbol has the name, or several addresses do.
+fn sole_symbol(symbols: &[(u64, String)], function: &str) -> Result<u64>
+{
+    let mut found = symbols.iter().filter(|(_, name)| name == function);
+    let (Some(&(address, _)), None) = (found.next(), found.next())
+    else
+    {
+        bail!("no text symbol, or several, named {function}");
+    };
+    Ok(address)
 }
 
 /// The name of the text symbol at or before `vaddr`, or `<unresolved>` when
@@ -558,7 +607,8 @@ fn trace(ctx: &Context, args: &PathAccountTraceArgs) -> Result<()>
     let images = Images::read(ctx, &placements(&lines, account.init))?;
     let provenance = provenance(&provenance_path, taken, images.build_ids())?;
     let mut resolver = Resolver::new(&images.files, &images.placed)?;
-    let paths = account_boot(&record, &lines, &references.0, &mut resolver, &out_dir)?;
+    let end = benchmarks_end(&record, account, &resolver)?;
+    let paths = account_boot(&record, end, &lines, &references.0, &mut resolver, &out_dir)?;
     let config = Configuration {
         arch: arch.to_string(),
         profile: profile.to_owned(),
@@ -621,14 +671,44 @@ fn provenance(
     Ok(provenance)
 }
 
-/// Account a traced boot: each program's windows divided among its result
-/// lines, and each gated line's path, checked against the counts.
+/// The first read of the record that belongs to no benchmark
+/// (`Account::after`), as an index; `None` for a harness whose programs read
+/// the counter for their result lines alone.
+///
+/// # Errors
+/// The image has no such function, or the boot did not run it before a read.
+fn benchmarks_end(
+    record: &Record,
+    account: &Account,
+    resolver: &Resolver<'_>,
+) -> Result<Option<usize>>
+{
+    let Some(after) = account.after
+    else
+    {
+        return Ok(None);
+    };
+    let what = || {
+        format!(
+            "{after} ends the benchmarks of {}'s benchmark image, and the traced boot does not \
+             show where it began: a counter read after it would be taken for a benchmark's",
+            account.init
+        )
+    };
+    let entry = resolver.entry_of(account.init, after).with_context(what)?;
+    record.first_read_after(entry).map(Some).with_context(what)
+}
+
+/// Account a traced boot: each program's windows before the read `end`
+/// divided among its result lines, and each gated line's path, checked against
+/// the counts.
 ///
 /// # Errors
 /// A program's reads that do not pair into its result lines' samples, or a
 /// check of a gated line that failed (every failure is listed).
 fn account_boot(
     record: &Record,
+    end: Option<usize>,
     lines: &[String],
     references: &References,
     resolver: &mut Resolver<'_>,
@@ -650,7 +730,7 @@ fn account_boot(
     for program in programs
     {
         let text = resolver.text_of(program)?;
-        let ws = windows(record, |pc| text.contains(&pc))?;
+        let ws = windows(record, end, |pc| text.contains(&pc))?;
         let lines_of: Vec<Line> = results
             .iter()
             .filter(|line| suite_of(&line.key) == program)
@@ -1139,6 +1219,32 @@ mod tests
         assert_eq!(nearest_symbol(&symbols, 0x1ff), "a");
         assert_eq!(nearest_symbol(&symbols, 0x250), "b");
         assert_eq!(nearest_symbol(&symbols, 0x50), "<unresolved>");
+    }
+
+    #[test]
+    fn a_function_has_one_entry_or_is_refused()
+    {
+        let symbols = vec![
+            (0x100, "a".to_owned()),
+            (0x200, "b".to_owned()),
+            (0x300, "b".to_owned()),
+        ];
+        assert_eq!(sole_symbol(&symbols, "a").unwrap(), 0x100);
+        sole_symbol(&symbols, "b").unwrap_err();
+        sole_symbol(&symbols, "c").unwrap_err();
+    }
+
+    // Defect caught: Tier I's entry renamed, or left for the compiler to
+    // inline. No CI cell traces, so the next trace would be the first to fail.
+    #[test]
+    fn ktest_keeps_the_function_that_ends_its_benchmarks_out_of_line()
+    {
+        let source = std::fs::read_to_string(
+            FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../core/ktest/src/icount.rs"),
+        )
+        .unwrap();
+        let name = KTEST_TIER_I.strip_prefix("ktest::icount::").unwrap();
+        assert!(source.contains(&format!("#[inline(never)]\npub fn {name}(")));
     }
 
     /// A service placed by its bare name is found among the services, whatever

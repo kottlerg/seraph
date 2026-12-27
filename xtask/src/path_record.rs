@@ -141,6 +141,18 @@ impl Record
         by_pc.retain(|_, n| *n > 0);
         Ok(by_pc)
     }
+
+    /// The first read made after the instruction at `pc` first ran, as an
+    /// index: the read that ended the segment it first ran in. `None` when no
+    /// segment ran it.
+    pub fn first_read_after(&self, pc: u64) -> Option<usize>
+    {
+        self.reads.iter().position(|read| {
+            self.hists
+                .get(&read.hist)
+                .is_some_and(|entries| entries.iter().any(|&(at, count)| at == pc && count > 0))
+        })
+    }
 }
 
 /// One measured window: an opening and a closing read of a program, as
@@ -183,22 +195,35 @@ impl Window
 }
 
 /// The windows of a program: its reads (those `in_program` takes) in order,
-/// paired as the benchmarks read them, an opening read then a closing one. A
-/// last read without its pair (the boot ended inside a window) is left out.
+/// paired as the benchmarks read them, an opening read then a closing one.
+/// With `end`, the reads from that index on are no benchmark's and make no
+/// window; without it, a last read without its pair (the boot ended inside a
+/// window) is left out.
 ///
 /// # Errors
-/// A pair whose closing value is below its opening one.
-pub fn windows(record: &Record, in_program: impl Fn(u64) -> bool) -> Result<Vec<Window>>
+/// A pair whose closing value is below its opening one, or, with `end`, a
+/// last read before it without its pair.
+pub fn windows(
+    record: &Record,
+    end: Option<usize>,
+    in_program: impl Fn(u64) -> bool,
+) -> Result<Vec<Window>>
 {
     let ours: Vec<usize> = record
         .reads
         .iter()
+        .take(end.unwrap_or(usize::MAX))
         .enumerate()
         .filter(|(_, r)| in_program(r.pc))
         .map(|(i, _)| i)
         .collect();
-    let mut out = Vec::with_capacity(ours.len() / 2);
-    for &[open, close] in ours.as_chunks::<2>().0
+    let (pairs, unpaired) = ours.as_chunks::<2>();
+    if let (Some(end), Some(last)) = (end, unpaired.first())
+    {
+        bail!("read {last}, the program's last before read {end}, opens a window none closes");
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for &[open, close] in pairs
     {
         let (Some(a), Some(b)) = (record.reads.get(open), record.reads.get(close))
         else
@@ -780,7 +805,7 @@ R 1000 2 23
         assert_eq!(record.arch, GuestArch::X86_64);
         assert_eq!(record.reads.len(), 5);
         assert_eq!(record.reads[1].unretired, [0x1002]);
-        let w = windows(&record, |pc| pc == 0x1000).unwrap();
+        let w = windows(&record, None, |pc| pc == 0x1000).unwrap();
         assert_eq!(
             w,
             [
@@ -861,7 +886,45 @@ R 1000 1 14
     {
         let record =
             Record::parse("seraph-path-account 1 x86_64\nH 0\nR 1 0 9\nR 1 0 3\n").unwrap();
-        windows(&record, |_| true).unwrap_err();
+        windows(&record, None, |_| true).unwrap_err();
+    }
+
+    // Defect caught: a program that reads the counter after its last result
+    // line (ktest's Tier I), whose windows no line takes, so no division held
+    // and no row of ktest was accounted.
+    #[test]
+    fn the_reads_after_the_benchmarks_end_make_no_window()
+    {
+        // Two windows of a benchmark, then the function at 5000 runs and two
+        // windows more, read at another site.
+        let record = Record::parse(
+            "seraph-path-account 1 x86_64
+H 0 100:5
+R 1000 0 10
+H 1 1000:1 1002:4
+R 1008 1 15
+R 1000 0 20
+R 1008 1 25
+H 2 1008:1 5000:1 5004:7
+R 6000 2 34
+R 6000 1 39
+H 3 5000:1
+R 6000 3 40
+R 6000 1 45
+",
+        )
+        .unwrap();
+        let end = record.first_read_after(0x5000);
+        assert_eq!(end, Some(4));
+        let lines = [line("a", &[5, 5])];
+        rows(&lines, &windows(&record, None, |_| true).unwrap()).unwrap_err();
+        let ws = windows(&record, end, |_| true).unwrap();
+        assert_eq!(rows(&lines, &ws).unwrap()[0].windows, ws);
+        // Windows before the end that no line takes are still refused.
+        rows(&[], &ws).unwrap_err();
+        // So is a read before it that opens a window none closes.
+        windows(&record, Some(3), |_| true).unwrap_err();
+        assert_eq!(record.first_read_after(0x7000), None);
     }
 
     fn window(site: u64, sample: u64) -> Window

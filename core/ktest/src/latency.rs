@@ -631,14 +631,15 @@ impl Measured
     }
 
     /// The measure of a call whose kernel opens an interrupt window near
-    /// its end whatever the windows under test do (a `CSpace` teardown
-    /// returns its pool after the drain): the first probe counts as
-    /// acknowledged inside only when it was acknowledged in the first half
-    /// of the call, and a call without such a probe is inconclusive. A kernel
-    /// that masks interrupts until that late window holds every probe past
-    /// the half, so it never passes: its calls are all inconclusive, and the
-    /// case fails once [`ATTEMPT_BUDGET_US`] has passed, by the message of a
-    /// measure with no conclusive call.
+    /// its end whatever the windows under test do, and whose stretch changes
+    /// no state a [`Bracket`] could read (the registry walk of a
+    /// `SYS_ASPACE_HOLD` or of an `IoPort` withdrawal): the first probe
+    /// counts as acknowledged inside only when it was acknowledged in the
+    /// first half of the call, and a call without such a probe is
+    /// inconclusive. A kernel that masks interrupts until that late window
+    /// holds every probe past the half, so it never passes: its calls are all
+    /// inconclusive, and the case fails once [`ATTEMPT_BUDGET_US`] has passed,
+    /// by the message of a measure with no conclusive call.
     ///
     /// No unacknowledged call is conclusive here, unlike a whole call
     /// ([`ATTEMPTS`]). A probe's return bounds its acknowledgement from above

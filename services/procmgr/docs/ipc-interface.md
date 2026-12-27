@@ -1067,7 +1067,7 @@ cap standing in for cap[0].
 charged to the opener's client ([fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md) § Label
 23), and procmgr starts one on the file cap for each read and ends it after the read. It makes a
 sub-node of the account the copy is granted on (`CREATE_SUB_NODE` on that account's memmgr SEND: the
-child's for a create), with a max of `READ_SESSION_MAX_PAGES` (11 pages,
+child's for a create), with a max of `READ_SESSION_MAX_PAGES` (2 pages,
 `process-table/src/fs_reads.rs`), in the system reserve (`SUB_NODE_RESERVE`) when the account's node
 is a reserve node, a child created with `CREATE_RESERVE` or a reserve sender of `READ_VERIFIED`, so
 the create of a reserve service is backed from the reserve while memory is critical, as its own
@@ -1080,26 +1080,25 @@ session cap. Once the copy is done it deletes the session's liveness cap and the
 open, the session's last, so the server ends the session before it replies (fs-driver-protocol.md §
 Label 3) and the charge is back on the account before procmgr answers the request; it then releases
 the sub-node (`NODE_RELEASE`) and deletes its handle, which ends the session at the server's next
-sweep when the close did not reach it. The max is what one read costs on a file server that checks
-what it serves: on every file server, one page records the session, its one open and the lent page
-procmgr holds, and the lent page itself is a second, of which procmgr holds one at a time; the view
-service, which checks each block of an app's file against its seal before it hands it over, also
-charges the open a page for each level of the file's hash tree (at most
-`objsig::app::tree::MAX_NODE_LEVELS`, 9)
-([services/viewd/docs/apps.md](../../viewd/docs/apps.md) § Charging). procmgr sets the max because
-the node is not its own but the creator's, charged per read; it bounds what a server procmgr does
-not trust can charge the account for a read, and so what one read can take of the reserve, at most
-16 pages (a build-time assertion). A max refusal of the session, the open or a read
-(`fs_errors::LIMIT`) fails the create with `LIMIT`; a want of memory (`fs_errors::OUT_OF_MEMORY`:
-the session's page refused outside the reserve while memory is critical, or the server's own memory
-refused) fails it with `OUT_OF_MEMORY`, as a refusal of the copy's own pages would, so svcmgr's
-memory wait holds a restart it refuses outside the reserve
+sweep when the close did not reach it. The max is what one read costs on every file server: one page
+records the session, its one open and the lent page procmgr holds, and the lent page itself is the
+second. procmgr holds one lent page at a time: it unmaps the page, deletes its cap and has the reply
+of `FS_RELEASE_MEMORY` before it asks for the next, and by that reply the server has given the page
+back or keeps it as the one the session's next read lends. A page a release did not give back stays
+charged, and the next read is refused at the max. procmgr sets the max because the node is not its
+own but the creator's, charged per read; it bounds what a server procmgr does not trust can charge
+the account for a read, and so what one read can take of the reserve, at most 16 pages (a build-time
+assertion). A max refusal of the session, the open or a read (`fs_errors::LIMIT`) fails the create
+with `LIMIT`; a want of memory (`fs_errors::OUT_OF_MEMORY`: the session's page refused outside the
+reserve while memory is critical, or the server's own memory refused) fails it with `OUT_OF_MEMORY`,
+as a refusal of the copy's own pages would, so svcmgr's memory wait holds a restart it refuses
+outside the reserve
 ([services/svcmgr/docs/restart-protocol.md](../../svcmgr/docs/restart-protocol.md) § Decision tree,
 **The memory wait**). The fat driver answers a reserve account's read `OUT_OF_MEMORY` only for
 memory of the reserve ([storage-layout.md](../../fs/fat/docs/storage-layout.md) § Components). A
-refusal of the sub-node or its handle fails the create as a refusal of the copy does.
-The file cap's server is the caller's to choose, so procmgr bounds each call it makes on the file
-cap and on its open (`FS_SESSION`, `FS_OPEN`, `FS_READ_MEMORY`, `FS_RELEASE_MEMORY`, `FS_CLOSE`) at
+refusal of the sub-node or its handle fails the create as a refusal of the copy does. The file cap's
+server is the caller's to choose, so procmgr bounds each call it makes on the file cap and on its
+open (`FS_SESSION`, `FS_OPEN`, `FS_READ_MEMORY`, `FS_RELEASE_MEMORY`, `FS_CLOSE`) at
 `FILE_CAP_CALL_TIMEOUT_MS` (10 s): an `FS_SESSION`, an `FS_OPEN` or a read the server has not
 answered by then fails the create with `IO_ERROR`, as a refused one does (so does a read that passes
 its deadline, § Requests that wait on a sender's server), and an unanswered release or close is

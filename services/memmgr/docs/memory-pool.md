@@ -1915,7 +1915,7 @@ bounds what the sub-node's subtree can take of the reserve, and `NODE_SET_MAX` m
 never raise it, so what one sub-node's subtree can take of the reserve is at most the max its
 creator stated. A reserve sub-node may make reserve sub-nodes of its own on the same terms, each
 inside its max. The flag is a decision of the creator of each sub-node: procmgr sets it for the
-node of a read session charged to a reserve account, whose max is `READ_SESSION_MAX_PAGES` (11
+node of a read session charged to a reserve account, whose max is `READ_SESSION_MAX_PAGES` (2
 pages) (the create of a reserve service, or a
 `READ_VERIFIED` of a reserve sender), so a reserve service's restart is backed from the reserve as
 its own pages are ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) §
@@ -2004,10 +2004,9 @@ the process's node bounds what its sessions charge, and a fixed max would cap th
 can hold open whatever memory its creator granted it
 ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Filesystem sessions). procmgr
 makes one session for each image or `READ_VERIFIED` read, charged to a sub-node of the account the
-read's buffer is granted on with a max of 11 pages, a design decision too: that node is not
-procmgr's own but the creator's, charged once per read, and the pages are the session's record, one
-for each level of the file's hash tree in which the view service keeps an open's checked nodes (at
-most 9), and the one page procmgr holds at a time
+read's buffer is granted on with a max of 2 pages, a design decision too: that node is not procmgr's
+own but the creator's, charged once per read, and the pages are the session's record and the one
+lent page procmgr holds at a time
 ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 13, **Read
 session**).
 

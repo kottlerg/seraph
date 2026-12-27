@@ -22,20 +22,19 @@ use core::ops::Range;
 use ipc::reply::Fault;
 
 /// The max of the sub-node a file read's session is charged to, in pages:
-/// 11, what one read costs on a file server that checks what it serves. Every
-/// file server records the session, the read's one open and the lent page
-/// procmgr holds in the session's first page
-/// (services/fs/docs/fs-driver-protocol.md § Label 23), and charges the page
-/// each `FS_READ_MEMORY` lends, of which procmgr holds one at a time (§ Label
-/// 7). The view service, which checks each block of an app's file against its
-/// seal before it hands it over, also charges the open a page for each level
-/// of the file's hash tree, at most `objsig::app::tree::MAX_NODE_LEVELS`
-/// (services/viewd/docs/apps.md § Charging). The max also bounds
+/// what one read costs on every file server. One page records the session,
+/// the read's one open and the lent page procmgr holds
+/// (services/fs/docs/fs-driver-protocol.md § Label 23), and the page an
+/// `FS_READ_MEMORY` lends is the second (§ Label 7). procmgr holds one lent
+/// page at a time: it unmaps the page, deletes its cap and has
+/// `FS_RELEASE_MEMORY`'s reply before it asks for the next, and by that reply
+/// the server has given the page back or keeps it as the one its next read
+/// lends, so no two are charged at once. The max also bounds
 /// what a file server, which procmgr does not trust, can charge the account
 /// per read, until the read's session ends. The node is not procmgr's own but
 /// the creator's or the sender's, so procmgr sets the bound rather than
 /// leaving it to that node.
-pub const READ_SESSION_MAX_PAGES: u64 = 2 + objsig::app::tree::MAX_NODE_LEVELS as u64;
+pub const READ_SESSION_MAX_PAGES: u64 = 2;
 
 // Budget: what one read of a reserve account can take of the system reserve
 // (services/memmgr/docs/memory-pool.md § Distribution policy) stays within

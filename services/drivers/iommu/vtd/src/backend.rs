@@ -905,8 +905,8 @@ impl Backend for Vtd
                     let off = u.cap.fault_record(register);
                     // An offset past the register set is refused by
                     // `checked`, saturated or not.
-                    let high = off.saturating_add(8);
-                    let Some(f) = regs::decode_fault(u.read64(off), u.read64(high))
+                    let high = off.saturating_add(regs::FAULT_HIGH);
+                    let Some(f) = regs::read_fault(off, |at| u.read64(at))
                     else
                     {
                         continue;

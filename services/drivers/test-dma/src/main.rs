@@ -351,10 +351,14 @@ impl Driver
                 // driver's life, and both registers are 32-bit aligned in it.
                 unsafe {
                     core::ptr::write_volatile(register(regs, IRQ_RAISE) as *mut u32, PROBE_STATUS);
+                    // Each raise reaches the device before its acknowledge,
+                    // and that before the next raise.
+                    mmio::mmio_to_mmio_barrier();
                     core::ptr::write_volatile(
                         register(regs, IRQ_ACKNOWLEDGE) as *mut u32,
                         PROBE_STATUS,
                     );
+                    mmio::mmio_to_mmio_barrier();
                 }
                 loop_raises.fetch_add(1, Ordering::Relaxed);
             }
@@ -500,7 +504,9 @@ struct Probe
 /// BAR page mapped at `regs`, from the device's buffer to memory when
 /// `to_memory`, and wait for the device to complete it, reading the command
 /// register every [`TRANSFER_POLL`]; `false` when it does not within
-/// [`TRANSFER_TIMEOUT`].
+/// [`TRANSFER_TIMEOUT`]. What the caller wrote to memory before the call is
+/// what the device copies, and what it reads after one that completed is what
+/// the device wrote: the barriers order both with the register accesses.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "`to_memory` is the direction bit of the edu DMA command register"
@@ -517,11 +523,17 @@ fn dma_transfer(regs: u64, src: u64, dst: u64, len: u64, to_memory: bool) -> boo
         // SAFETY: as in `write`.
         unsafe { core::ptr::read_volatile(register(regs, off) as *const u64) }
     };
-    write(DMA_SRC, src);
-    write(DMA_DST, dst);
-    write(DMA_CNT, len);
+    // The caller's writes to the page reach memory before the device starts.
+    mmio::dma_to_mmio_barrier();
+    for (off, value) in [(DMA_SRC, src), (DMA_DST, dst), (DMA_CNT, len)]
+    {
+        write(off, value);
+        mmio::mmio_to_mmio_barrier();
+    }
     let dir = if to_memory { CMD_TO_MEMORY } else { 0 };
     write(DMA_CMD, CMD_RUN | dir);
+    // The command is written before it is polled.
+    mmio::mmio_to_mmio_barrier();
     let start = Instant::now();
     while read(DMA_CMD) & CMD_RUN != 0
     {
@@ -531,6 +543,8 @@ fn dma_transfer(regs: u64, src: u64, dst: u64, len: u64, to_memory: bool) -> boo
         }
         std::thread::sleep(TRANSFER_POLL);
     }
+    // The caller reads the page only after the read that found it complete.
+    mmio::mmio_to_dma_barrier();
     true
 }
 

@@ -99,7 +99,7 @@ const SHARDS: &[(&str, usize)] = &[
     ("devmgr-firmware", 5),
     ("elf", 3),
     ("fatfs-parse", 3),
-    ("ipc", 25),
+    ("ipc", 26),
     ("objsig", 6),
     ("sessiond-config", 12),
 ];
@@ -373,7 +373,7 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "ipc",
         "procmgr_labels::proofs::every_app_entry_is_read_back_as_it_was_built",
-        66,
+        73,
     ),
     (
         "ipc",
@@ -493,7 +493,7 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "ipc",
         "svcmgr_labels::proofs::every_name_block_is_read_at_its_length",
-        99,
+        112,
     ),
     ("ipc", "svcmgr_labels::proofs::every_name_round_trips", 150),
     (
@@ -504,7 +504,7 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "ipc",
         "svcmgr_labels::proofs::every_stop_source_is_read_exactly",
-        165,
+        173,
     ),
     (
         "ipc",
@@ -554,7 +554,7 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "ipc",
         "viewd_labels::proofs::every_resolve_answer_is_read_in_place",
-        60,
+        68,
     ),
     (
         "ipc",

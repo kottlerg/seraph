@@ -52,10 +52,12 @@ pub const MANIFEST_REFUSED: u64 = 14;
 /// A request on a job badge whose job or launch view has ended.
 pub const STALE_JOB: u64 = 15;
 /// A request past a bound of the view service's (`docs/limits.md`): the named
-/// capabilities or spaces of `INIT`'s rounds, the jobs or job trees of
-/// `JOB_BADGE`, the launch views, observed processes, observers or groups of
-/// `LAUNCH_VIEW`, the groups of `ADOPT_LEADER`, the volumes of `ADD_VOLUME`,
-/// and the observed processes or observers of `INHERIT_VIEW`.
+/// capabilities or spaces of `INIT`'s rounds; the jobs, job trees or job
+/// serials of `JOB_BADGE`, or its whole share of places, which ended jobs can
+/// leave taken; the job's own places (`PROCESSES_PER_JOB`) or view serials, or
+/// the session's groups, of `LAUNCH_VIEW`; the job's own places of
+/// `INHERIT_VIEW`; the groups of `ADOPT_LEADER`; and the volumes of
+/// `ADD_VOLUME`.
 pub const LIMIT: u64 = 16;
 /// A `LAUNCH_VIEW` before `ADOPT_LEADER`: the view service holds no
 /// installer.

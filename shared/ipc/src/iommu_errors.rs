@@ -22,8 +22,10 @@ pub const ADDRESS_IN_USE: u64 = 3;
 pub const NO_MAPPING: u64 = 4;
 /// The driver could not take the memory or domain the request needs.
 pub const OUT_OF_RESOURCES: u64 = 5;
-/// The unit did not complete an invalidation within the driver's bound;
-/// the unit is treated as failed and the request is refused.
+/// The unit did not complete an invalidation or another command within the
+/// driver's bound. What the request changed may stand: a `MAP` or
+/// `MAP_RESERVED` so answered may have left its range reachable, and an `UNMAP`
+/// or `BLOCK` may not have withdrawn its own.
 pub const HARDWARE_TIMEOUT: u64 = 6;
 
 /// Every code a driver refuses a request of its endpoint with, which its

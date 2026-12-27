@@ -387,6 +387,8 @@ pub fn process_name(badge: u64, authority: u64, ipc_buf: *mut u64) -> Result<Vec
 fn hold_process(fault_badge: u64, authority: u64, ipc_buf: *mut u64) -> Result<(), Outcome>
 {
     const NOT_HELD: Outcome = Outcome::Failed("the process was not held");
+    const NOT_AT_FAULT: Outcome =
+        Outcome::Failed("the named thread is at no fault or a debugger is attached");
     let mut resent = false;
     loop
     {
@@ -410,8 +412,9 @@ fn hold_process(fault_badge: u64, authority: u64, ipc_buf: *mut u64) -> Result<(
             // crashd dumps one process at a time and is the one dumper, so
             // the hold that stands is the one its interrupted call made.
             Ok(procmgr_errors::SPACE_HELD) if resent => return Ok(()),
-            // The badge is the spawner's of a thread that never registered.
-            Ok(procmgr_errors::INVALID_ARGUMENT) => return Err(NOT_LISTED),
+            // The badge is the spawner's of a thread that never registered, or
+            // a debugger is attached; the watch is a Thread cap.
+            Ok(procmgr_errors::INVALID_ARGUMENT) => return Err(NOT_AT_FAULT),
             Err(e) if e == SyscallError::Interrupted as i64 => resent = true,
             Err(e) if e == SyscallError::WouldBlock as i64 => return Err(Outcome::Cancelled),
             _ => return Err(NOT_HELD),

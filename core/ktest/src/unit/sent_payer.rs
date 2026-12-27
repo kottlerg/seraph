@@ -26,7 +26,7 @@ use syscall_abi::{
     RIGHTS_EP_SEND_GRANT, SYS_IPC_CALL, SYS_IPC_RECV, ipc_call_count_arg,
 };
 
-use super::locked_windows::{CALL_LABEL, Waiters};
+use super::locked_windows::{BOUND, CALL_LABEL, Waiters};
 use super::sent_children::cycles;
 use super::teardown_windows::{Owned, mmio_arena_pages, probe_page_cap};
 use crate::spawn::{
@@ -34,20 +34,25 @@ use crate::spawn::{
 };
 use crate::{ChildStack, TestContext, TestResult};
 
-/// Threads parked on the endpoint in the round that has many.
-const WAITERS_MANY: u32 = 512;
-/// Capabilities, observers or observer nodes of the object in the round that
-/// has many.
+/// Threads parked on the endpoint in the round that has many: as many as one
+/// [`Waiters`] holds.
+const WAITERS_MANY: u32 = 1024;
+const _: () = assert!(WAITERS_MANY as usize == BOUND);
+/// Capabilities or observers of the object in the round that has many.
 const HELD_MANY: u32 = 16_384;
+/// Observer nodes of the event queue in the round that has many: more than
+/// [`HELD_MANY`], since a node costs its teardown the least.
+const NODES_MANY: u32 = 65_536;
 /// Mappings of the `Mmio` object in the round that has many.
 const MAPPINGS_MANY: u32 = 1024;
 /// Rounds of each size; the least cost of each step counts, so a round the
 /// host interrupted does not.
 const ROUNDS: u32 = 4;
-/// How many times a step may cost with many what it costs with one. A step
-/// that pays for what the client sized costs at least ten times as much, and
-/// one that does not at most twice.
-const MAX_RATIO: u64 = 4;
+/// How many times a step may cost with many what it costs with one. Measured
+/// on four CPUs, a step that does not pay for what the client sized costs at
+/// most 1.8 times as much, and one that pays at least 55 times, so the bound is
+/// three times clear of either.
+const MAX_RATIO: u64 = 16;
 /// The CPU the case's thread is pinned to, whose cycle counter it reads.
 const CASE_CPU: u32 = 0;
 /// Base of the mappings in the fresh address space of the `Mmio` path, inside
@@ -133,7 +138,7 @@ const PATHS: [Path; 8] = [
     Path {
         name: "queue_nodes",
         round: queue_of_nodes,
-        many: HELD_MANY,
+        many: NODES_MANY,
         bounds_delete: true,
         paid: "sent_payer: the server paid for an event queue's observer nodes",
     },
@@ -155,11 +160,20 @@ struct SenderArgs
     call: u64,
     /// The capability the sender sends.
     sent: u64,
+    /// The sender's IPC buffer.
+    page: u64,
 }
 
-static SENDER_ARGS: ArgBlock<SenderArgs, 1> = ArgBlock::new(SenderArgs { call: 0, sent: 0 });
-static mut SENDER_STACK: ChildStack = ChildStack::ZERO;
-static mut SENDER_PAGE: crate::IpcPage = crate::IpcPage::ZERO;
+/// Senders with a call queued at once.
+const SENDERS: usize = 2;
+
+static SENDER_ARGS: ArgBlock<SenderArgs, SENDERS> = ArgBlock::new(SenderArgs {
+    call: 0,
+    sent: 0,
+    page: 0,
+});
+static mut SENDER_STACKS: [ChildStack; SENDERS] = [const { ChildStack::ZERO }; SENDERS];
+static mut SENDER_PAGES: [crate::IpcPage; SENDERS] = [const { crate::IpcPage::ZERO }; SENDERS];
 
 /// The receive and the delete of a sent capability cost the server the same
 /// whatever its client sized, but for the delete of an `Mmio` capability, which
@@ -245,19 +259,7 @@ pub(super) fn deliver_through(
     queued: impl FnOnce(),
 ) -> Result<(u64, Owned), &'static str>
 {
-    let page = crate::IpcPage::addr(core::ptr::addr_of_mut!(SENDER_PAGE));
-    let sender = Owned(
-        cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, page)
-            .map_err(|_| "sent_payer: create the sender failed")?,
-    );
-    // SAFETY: this delivery's sender has not been started, and the last one's
-    // has exited.
-    let arg = unsafe { SENDER_ARGS.publish(0, SenderArgs { call, sent: sent.0 }) };
-    // SAFETY: `SENDER_STACK` is a static stack, reached only through `addr_of!`.
-    let stack_top = unsafe { ChildStack::top(core::ptr::addr_of!(SENDER_STACK)) };
-    // SAFETY: the stack is this case's own, on which no other live thread runs.
-    unsafe { configure_and_start_thread(sender.0, sender_entry, stack_top, arg) }?;
-    wait_until_in_syscall(sender.0, SYS_IPC_CALL, crate::scaled_polls(2000))?;
+    let sender = queue_call(ctx, 0, call, sent.0)?;
     queued();
     let (took, received) = receive_queued(ctx, carrier)?;
     let received = Owned(received);
@@ -266,10 +268,60 @@ pub(super) fn deliver_through(
     Ok((took, received))
 }
 
+/// [`deliver`], with the receive timed right after the receive and the delete
+/// of another capability, sent by a call queued ahead: the timed receive then
+/// finds the kernel's code and data in the caches, whatever the setup of a
+/// size left there.
+fn deliver_warm(ctx: &TestContext, mut sent: Owned) -> Result<(u64, Owned), &'static str>
+{
+    let carrier = endpoint(ctx)?;
+    let call = Owned(
+        cap_derive(carrier.0, RIGHTS_EP_SEND_GRANT)
+            .map_err(|_| "sent_payer: derive the send capability failed")?,
+    );
+    let mut ahead = Owned(
+        cap_create_notification(ctx.memory_base)
+            .map_err(|_| "sent_payer: create a notification failed")?,
+    );
+    let first = queue_call(ctx, 0, call.0, ahead.0)?;
+    let second = queue_call(ctx, 1, call.0, sent.0)?;
+    let (_, warm) = receive_queued(ctx, carrier.0)?;
+    ahead.take();
+    drop(Owned(warm));
+    let (took, received) =
+        take_call(ctx, carrier.0)?.ok_or("sent_payer: the second call was not queued")?;
+    let received = Owned(received);
+    sent.take();
+    wait_until_exited(first.0, crate::scaled_polls(2000))?;
+    wait_until_exited(second.0, crate::scaled_polls(2000))?;
+    Ok((took, received))
+}
+
+/// Start sender `index`, below [`SENDERS`], whose last thread has exited, and
+/// wait until its call through `call` with `sent` is queued.
+fn queue_call(ctx: &TestContext, index: usize, call: u64, sent: u64)
+-> Result<Owned, &'static str>
+{
+    let page = crate::IpcPage::addr_at(core::ptr::addr_of_mut!(SENDER_PAGES), index)?;
+    // SAFETY: `SENDER_STACKS` are static stacks, reached only through `addr_of!`.
+    let stack_top = unsafe { ChildStack::top_at(core::ptr::addr_of!(SENDER_STACKS), index) }?;
+    let sender = Owned(
+        cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, page)
+            .map_err(|_| "sent_payer: create a sender failed")?,
+    );
+    // SAFETY: the index is in range, since the stack lookup passed; this
+    // sender has not been started, and the entry's last one has exited.
+    let arg = unsafe { SENDER_ARGS.publish(index, SenderArgs { call, sent, page }) };
+    // SAFETY: the stack is this case's own, on which no other live thread runs.
+    unsafe { configure_and_start_thread(sender.0, sender_entry, stack_top, arg) }?;
+    wait_until_in_syscall(sender.0, SYS_IPC_CALL, crate::scaled_polls(2000))?;
+    Ok(sender)
+}
+
 /// Receive `sent` and delete it at once.
 fn deliver_and_delete(ctx: &TestContext, sent: Owned) -> Result<Costs, &'static str>
 {
-    let (receive, received) = deliver(ctx, sent)?;
+    let (receive, received) = deliver_warm(ctx, sent)?;
     let delete = timed_delete(received)?;
     Ok(Costs { receive, delete })
 }
@@ -292,30 +344,37 @@ fn receive_queued(ctx: &TestContext, ep: u64) -> Result<(u64, u64), &'static str
     for _ in 0..crate::scaled_bound(1000)
     {
         thread_sleep(2).map_err(|_| "sent_payer: thread_sleep failed")?;
-        let before = cycles();
-        // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
-        let got = unsafe { ipc::ipc_try_recv(ep, ctx.ipc_buf) };
-        let took = cycles().wrapping_sub(before);
-        match got
+        if let Some(taken) = take_call(ctx, ep)?
         {
-            Ok(msg) =>
-            {
-                let &[cap] = msg.caps()
-                else
-                {
-                    return Err("sent_payer: the queued call brought no capability");
-                };
-                // SAFETY: as above.
-                unsafe { ipc::ipc_reply(&ipc::IpcMessage::new(0), ctx.ipc_buf) }
-                    .map_err(|_| "sent_payer: the reply failed")?;
-                return Ok((took, cap));
-            }
-            Err(e) if e == syscall_abi::SyscallError::WouldBlock as i64 =>
-            {}
-            Err(_) => return Err("sent_payer: the receive failed"),
+            return Ok(taken);
         }
     }
     Err("sent_payer: the sender's call never queued")
+}
+
+/// Take one queued call and reply to it: the cycles of the receive, and the
+/// capability it carried; `None` when no call is queued.
+fn take_call(ctx: &TestContext, ep: u64) -> Result<Option<(u64, u64)>, &'static str>
+{
+    let before = cycles();
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
+    let got = unsafe { ipc::ipc_try_recv(ep, ctx.ipc_buf) };
+    let took = cycles().wrapping_sub(before);
+    let msg = match got
+    {
+        Ok(msg) => msg,
+        Err(e) if e == syscall_abi::SyscallError::WouldBlock as i64 => return Ok(None),
+        Err(_) => return Err("sent_payer: the receive failed"),
+    };
+    let &[cap] = msg.caps()
+    else
+    {
+        return Err("sent_payer: the queued call brought no capability");
+    };
+    // SAFETY: as above.
+    unsafe { ipc::ipc_reply(&ipc::IpcMessage::new(0), ctx.ipc_buf) }
+        .map_err(|_| "sent_payer: the reply failed")?;
+    Ok(Some((took, cap)))
 }
 
 /// The sender: sends its capability in one call.
@@ -331,7 +390,7 @@ extern "C" fn sender_entry(arg: u64) -> !
 #[inline(never)]
 fn send(args: SenderArgs)
 {
-    let buf = crate::IpcPage::addr(core::ptr::addr_of_mut!(SENDER_PAGE)) as *mut u64;
+    let buf = args.page as *mut u64;
     let msg = ipc::IpcMessage::builder(0).cap(args.sent).build();
     // SAFETY: buf is the IPC buffer this thread was created with.
     let _ = unsafe { ipc::ipc_call(args.call, &msg, buf) };
@@ -370,7 +429,7 @@ fn receivers_of_another(ctx: &TestContext, count: u32) -> Result<Costs, &'static
         cap_derive(kept.0, RIGHTS_ALL)
             .map_err(|_| "sent_payer: derive the sent capability failed")?,
     );
-    let (receive, received) = deliver(ctx, sent)?;
+    let (receive, received) = deliver_warm(ctx, sent)?;
     let waiters = receivers(ctx, kept.0, count)?;
     let delete = timed_delete(received)?;
     drop(kept);

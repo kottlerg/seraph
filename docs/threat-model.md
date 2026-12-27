@@ -647,9 +647,14 @@ service executes as built, since procmgr verified it.
   session's leader or a process a fatal service created with all it creates, or a session's view
   service, one, so a session can hold two, a freed place going to the trees refused one oldest
   first, so no tree holds another's request off past one request of each tree queued before it
-  (`ClientWaits` in the same file), what the holder of a partition has of the block driver, its
-  regions with the ended ones whose clean-up is not done (`MAX_REGIONS_PER_PARTITION` and
-  `MAX_UNSETTLED_REGIONS` in `services/drivers/virtio/blk/src/lib.rs`), one request served in turn
+  (`ClientWaits` in the same file), the ends of the processes a client destroys or lets exit, whose
+  teardowns no request worker runs, whose stops wait for none of them, and which the trees take in
+  turn, one of a tree at a time and two of sessions' (`TEARDOWN_THREADS` and `SESSION_PLACES` in
+  `services/procmgr/process-table/src/teardowns.rs`;
+  [services/procmgr/README.md](../services/procmgr/README.md) § Process Ends), what the holder of a
+  partition has of the block driver, its regions with the ended ones whose clean-up is not done
+  (`MAX_REGIONS_PER_PARTITION` and `MAX_UNSETTLED_REGIONS` in
+  `services/drivers/virtio/blk/src/lib.rs`), one request served in turn
   with every other holder's and after vfsd's (`next_turn` in
   `services/drivers/virtio/blk/src/main.rs`), and one step of the clean-up of each region or
   grant it ended in turn with every other's (`ReapQueue` in
@@ -739,9 +744,9 @@ service executes as built, since procmgr verified it.
   and `LIST_JOBS` request (`list_jobs_after`), the cursor of its `LIST_PROCESSES`, `LIST_CHILDREN`
   and `QUERY_LIVE_PROCESSES` requests (`list_after`), a `CONFIGURE_PIPE` request's direction
   (`pipe_direction`), its `ATTACH_PROCESS` request (`AttachRequest::decode`), its `QUIESCE` request
-  (`QuiesceRequest::decode`), a job root holder's decode
-  of a `LIST_JOBS` reply (`unpack_job_entry`), a process's decode of its `TAKE_EVENTS` reply
-  (`TakenEvents::decode`), an observer's decode of its events (`ObserverEvent::decode`), logd's sink
+  (`QuiesceRequest::decode`), a job root holder's decode of a `LIST_JOBS` reply
+  (`unpack_job_entry`), a process's decode of its `TAKE_EVENTS` reply (`TakenEvents::decode`), an
+  observer's decode of its events (`ObserverEvent::decode`), logd's sink
   control and flush requests and a client's decode of their replies, memmgr's grant reply, a stream
   label, vfsd's boot device record, a stop source's candidates, procmgr's process and child list
   entries, a PCI function word, a `MINT_CLASS_SEND`, `SET_DRIVERS_DIR` or `BIND_DRIVERS` request's
@@ -838,11 +843,16 @@ service executes as built, since procmgr verified it.
   scope's rolling Issue, titled `<scope>: defects found by review`, until it is fixed, and a
   mitigation above holds only as far as those items leave it. The gaps below name those that leave
   this attacker the most.
-- procmgr does not count destroys in flight against the client that asks for them, as rule (3)
-  wants. The request worker that serves a `DESTROY_PROCESS`, `DESTROY_CHILD` or `DESTROY_JOB` runs
-  the teardowns itself, for a time that grows with the capabilities the processes held, and waits
-  for the teardowns already begun. So the destroys of one client can hold every request worker until
-  those teardowns end ([#2648](https://github.com/kottlerg/seraph/issues/2648)).
+- The teardown of a process takes a time its process chose, which grows with the capabilities it
+  held: about a tenth of a second for a million on x86_64. It stops nothing and no request waits for
+  it, but it delays the end posts, and the return of the memory, of the processes torn down after
+  it: those of its own tree, all of them in turn, and one of each other tree of its class for each
+  teardown it makes. So two sessions that end such processes can keep a third session's processes
+  waiting for their teardown, one teardown of each session between two of its own, and a service
+  that ends them can do so to another service, whose restart then waits, by svcmgr's retries, for
+  the memory of its last instance
+  ([services/svcmgr/docs/restart-protocol.md](../services/svcmgr/docs/restart-protocol.md)). A
+  client's memory stays charged to it until the teardown, so the delay gives it none.
 - A session's compromised view service chooses which verified seal of the profile's leader runs.
   sessiond checks that its answer names the app and the entry asked for, and procmgr that the seal
   states that identifier and entry; the app's directory, the root pin and the seal hash are the view

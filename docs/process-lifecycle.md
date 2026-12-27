@@ -852,7 +852,8 @@ The death-notification flow:
    or an explicit `DESTROY_PROCESS` or `DESTROY_CHILD` teardown, which
    takes every process below the destroyed one too, see
    [`procmgr/docs/ipc-interface.md`](../services/procmgr/docs/ipc-interface.md#process-tree)
-   § Process Tree). When one of its death
+   § Process Tree). It marks the process at once and tears it down on a thread of its own, after
+   every process below it, so a destroy's reply comes before the steps below. When one of its death
    queues was full and a post was dropped, procmgr recovers the
    main-thread deaths from the kernel's thread states, and the
    address-space terminal ends from each address space's retained

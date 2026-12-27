@@ -651,7 +651,7 @@ thread's exception handler
 message).
 
 procmgr's own state for a child is charged to procmgr's node, not to the child's: its process-table
-entry (824 bytes), 6 to 14 capability slots in procmgr's `CSpace` (72 bytes each), two observer
+entry (848 bytes), 6 to 14 capability slots in procmgr's `CSpace` (72 bytes each), two observer
 nodes (40 bytes each), up to `OBSERVERS_MAX` (8) observers bound by `OBSERVE` (a capability slot and
 24 bytes each), for a child created from an app, its identity record (at most 894 bytes) and, for
 the first process of a job, the job's record (144 bytes) and up to 8 observers of the job (§ Jobs),
@@ -847,10 +847,10 @@ which changes nothing.
 
 Release the held memory reclaim of a torn-down child created with
 `CREATE_DMA_HOLD` (§ Label 1, **DMA hold flag**). Sent on the child's release
-token, the create reply's cap[2], with no data words or caps. procmgr sends
-memmgr `PROCESS_DIED` for the child's memmgr badge, deletes its copy of the
-child's badged memmgr SEND, and drops the held record, so memmgr returns the
-child's frames to its free pool.
+token, the create reply's cap[2], with no data words or caps. procmgr marks the held record
+released; a teardown thread then sends memmgr `PROCESS_DIED` for the child's memmgr badge, deletes
+procmgr's copy of the child's badged memmgr SEND, and drops the record, so memmgr returns the
+child's frames to its free pool. The reply does not wait for that.
 
 The request gate serves the label on a badge of kind `procmgr_labels::RELEASE_TOKEN` alone, and
 procmgr looks the child up by its identity. It refuses any other sender carrying the child's badge,
@@ -859,27 +859,25 @@ before it died, and the hold stays. Like every badge-gated label, the token can 
 holder of an un-badged SEND on procmgr's endpoint, which only init and svcmgr hold (§
 `REGISTER_INIT_TEARDOWN`).
 
-procmgr replies to a `DESTROY_PROCESS` only once the child is torn down and its record parked, by
-whichever of its threads tore the child down, since a teardown takes the child's entry and parks its
-record in one hold of the table lock ([README.md](../README.md) § Concurrency). So a release the
-creator sends after the destroy's reply finds the record parked, whether or not procmgr had reaped
-the child already. A release sent while the teardown still releases the child's kernel objects waits
-for its end before procmgr tells memmgr, so memmgr takes no frame back that the child's page tables
-still name. A release that finds no held record changes nothing: the child is live, was never
-started or never held, or was released already. procmgr never hands a held record's badge to a new
-child.
+procmgr takes the release once the child is stopped for good, which the reply to a `DESTROY_PROCESS`
+of it follows (§ Label 8), so a creator that destroys the child and then releases its hold is never
+refused, whether or not procmgr had reaped the child already. The child's kernel objects may not be
+released by then: procmgr sends the `PROCESS_DIED` after them ([README.md](../README.md) § Process
+Ends), so memmgr takes no frame back that the child's page tables still name. A release of a child
+that still runs, that was never started or never held, or whose hold was released already changes
+nothing. procmgr never hands a held record's badge to a new child.
 
 **Reply:**
 
 | Field | Value |
 |---|---|
-| label | 0 (success): the held reclaim was sent; or a nonzero error code |
+| label | 0 (success): the held reclaim is released; or a nonzero error code |
 
 **Error codes:**
 
 | Code | Name | Meaning |
 |---|---|---|
-| 4 | `INVALID_BADGE` | procmgr holds no reclaim for the token's child |
+| 4 | `INVALID_BADGE` | procmgr holds no reclaim for the token's child, or the child is not stopped |
 
 
 ### Label 8: `DESTROY_PROCESS`
@@ -887,28 +885,40 @@ child.
 Destroy a process together with every process below it (§ Process Tree). Sent on the process handle
 with no data words or caps. On a handle that names a job, every process of the job is destroyed
 instead, as `DESTROY_JOB` destroys it (§ Jobs, § Label 53). procmgr marks the subtree first, in
-one hold of its table lock, and from then on refuses a create from any process of it. For each
-process of the subtree it then removes the process entry, revokes and deletes the process's
-`Thread`, `CSpace`, `AddressSpace`, `ProcessInfo` Memory cap, and TLS Memory cap, deletes any
-namespace caps never consumed by
-`START_PROCESS`, sends memmgr `PROCESS_DIED` for its memmgr badge, unless it was created with
-`CREATE_DMA_HOLD` and started, whose reclaim waits for `RELEASE_HOLD` (§ Label 3), and posts its
-end to its death relay (§ Label 1, **Death relay**) and its end queue (§ Label 29). A process
-that has already ended, by an exit of its main thread, or by a terminal fault or a
-`sys_aspace_exit` of any of its threads, and that procmgr has not reaped yet, is reaped instead,
-in the same hold of the table lock, with
-the reason it ended with: its children are re-parented, or destroyed when it was created contained,
-as at its reap (§ Process Tree), so whether the destroy or the reaper comes first changes nothing.
+one hold of its table lock, and from then on refuses a create from any process of it, then stops the
+process the handle names, and replies. The rest follows the reply, on threads of its own
+([README.md](../README.md) § Process Ends): procmgr stops every process below it, and tears each
+process of the subtree down after those below it. A teardown removes the process entry, revokes and
+deletes the process's `Thread`, `CSpace`, `AddressSpace`, `ProcessInfo` Memory cap, and TLS Memory
+cap, deletes any namespace caps never consumed by `START_PROCESS`, sends memmgr `PROCESS_DIED` for
+its memmgr badge, unless it was created with `CREATE_DMA_HOLD` and started, whose reclaim waits for
+`RELEASE_HOLD` (§ Label 3), and posts its end to its death relay (§ Label 1, **Death relay**), its
+end queue (§ Label 29) and its observers (§ Label 44). A process that has already ended, by an exit
+of its main thread, or by a terminal fault or a `sys_aspace_exit` of any of its threads, and that
+procmgr has not reaped yet, is marked as its reap marks it instead, in the same hold of the table
+lock, with the reason it ended with: its children are re-parented, or destroyed when it was created
+contained, as at its reap (§ Process Tree), so whether the destroy or the reaper comes first changes
+nothing.
 
-**Reply:** label 0 (success), always, once the subtree is torn down, apart from a child whose create
-procmgr has not answered yet, which that create tears down when procmgr refuses it (§ Process Tree).
-A teardown ends with the steps procmgr takes after its table lock, the release of the process's
-kernel objects, `PROCESS_DIED` to memmgr and the end posts among them, and procmgr replies only once
-every teardown begun before it starts waiting has ended, whichever of this destroy, another destroy
-and the reaper took the entry; before it waits, it tears down the subtree's marked processes that
-are left, also when the reaper took the process itself. So at the reply memmgr holds no record of a
-process of the subtree, apart from a reclaim held for `RELEASE_HOLD` (§ Label 3) and a child whose
-create is unanswered. An unknown or already-destroyed badge is a no-op, answered the same way.
+**Reply:** label 0 (success), always. An unknown or already-destroyed badge is a no-op, answered the
+same way. At the reply, on a handle that names one process:
+
+- No thread of the named process runs, and none runs again, also when another destroy, its exit or
+  the reaper ended it first.
+- Every process below it is marked, and none of them starts or creates another. They are stopped
+  soon after the reply. A process waits for the stops of its own tree marked before it, and for one
+  stop of each other tree that has any, each at most one hold of a process and the end of one change
+  of its holds in flight; no teardown, and nothing the process holds, lengthens that.
+  `QUERY_PROCESS` can answer `ALIVE` for one meanwhile.
+- What the subtree held may not be back: its memory, its capabilities, and a receive one of its
+  threads was parked in, which stays on its endpoint and can take a message that no one then
+  answers, until the process's teardown. The named process's end is posted once memmgr has reclaimed
+  the whole subtree, apart from a reclaim held for `RELEASE_HOLD` and a child whose create is
+  unanswered (§ Process Tree). A caller that needs those back binds an observer (§ Label 44) before
+  the destroy and waits for its post. A teardown takes as long as what the process held makes it,
+  and waits for at most one teardown of each other tree of its kind (a session's, or one outside
+  every session) and for those of its own tree marked before it, so the wait has no bound procmgr
+  can state.
 
 ### Label 9: `QUERY_PROCESS`
 
@@ -1201,18 +1211,17 @@ parent link is the session model's process tree
   moves a process out of the subtree of a live contained ancestor.
 - **Subtree destroy.** `DESTROY_PROCESS` (§ Label 8) and `DESTROY_CHILD` (§ Label 28) mark the
   process and every process below it, and every create one of them has in progress, in one hold of
-  procmgr's table lock, then tear each marked process down, one per hold. From the mark on, procmgr
-  refuses a create from a marked process with `INVALID_ARGUMENT`, as from a badge that names no live
-  process, and a marked create's child is destroyed when it is built, its create refused the same
-  way, so no process escapes the destroy by creating a child during it. A child built but whose
-  create procmgr has not answered yet is its create's until the reply delivers its handle: procmgr
-  makes that reply under its table lock, so a destroy marks the child either before it, when the
-  create is refused the same way and the child destroyed without posting to the creator's relay, or
-  after it, when the destroy tears the child down as any other. The destroy's reply can thus precede
-  the teardown of a child no one had yet received, which never ran. `LIST_CHILDREN` lists no marked
-  process, and `START_PROCESS` refuses one with `INVALID_BADGE`. Each destroyed process posts its
-  end to its relay and end queue. A destroy of a process that has already ended, before procmgr
-  reaped it, is that end's reap (§ Label 8).
+  procmgr's table lock; each marked process is then stopped, and torn down after those below it (§
+  Label 8). From the mark on, procmgr refuses a create from a marked process with
+  `INVALID_ARGUMENT`, as from a badge that names no live process, and a marked create's child is
+  destroyed when it is built, its create refused the same way, so no process escapes the destroy by
+  creating a child during it. A child built but whose create procmgr has not answered yet is its
+  create's until the reply delivers its handle: procmgr makes that reply under its table lock, so a
+  destroy marks the child either before it, when the create is refused the same way and the child
+  destroyed without posting to the creator's relay, or after it, when the child is torn down as any
+  other. `LIST_CHILDREN` lists no marked process, and `START_PROCESS` refuses one with
+  `INVALID_BADGE`. Each destroyed process posts its end to its relay and end queue. A destroy of a
+  process that has already ended, before procmgr reaped it, marks it as that end's reap (§ Label 8).
 
 ### Label 27: `LIST_CHILDREN`
 
@@ -1250,9 +1259,11 @@ Destroy the named child together with every process below it, as `DESTROY_PROCES
 process (§ Label 8), a child that has already ended included. The check that the badge names a child
 and the mark of its subtree are one hold of the table lock, so a re-parenting cannot move the child
 out from under the check. The handle is the authority: its holder may already destroy the parent
-with every process below it, and the badge only names one of its children. Replies `SUCCESS` once
-the subtree is torn down, as `DESTROY_PROCESS` does; `INVALID_BADGE` when `data[0]` names no live
-child of the process, a grandchild or a child a destroy has marked among them.
+with every process below it, and the badge only names one of its children. Replies `SUCCESS` as
+`DESTROY_PROCESS` does, with the child stopped and the rest of its subtree marked; `INVALID_BADGE`
+when `data[0]` names no live child of the process, a grandchild or a child that has a mark already
+among them. A child already marked is stopped before that reply too, so a caller refused because its
+child had ended knows that no thread of it runs.
 
 ### Label 29: `REGISTER_END_QUEUE`
 
@@ -1326,13 +1337,11 @@ Wire format:
 Procmgr stores the cap in
 [`process::LOGD_DEATH_EQ`](../src/process.rs), in place of the cap an earlier registration
 stored, which it deletes. From that moment onward,
-every teardown procmgr runs (`teardown_entry`: the reap of a death event, the
-death resync, and `DESTROY_PROCESS`) posts the two-word death entry
-`(exit_reason, process badge)` to it with `SYS_EVENT_POST`, the full `u64`
-badge in the correlator word (`syscall::DeathEvent`), after the process's
-objects are torn down. procmgr, not the kernel, is the source of logd's death
-events: a worker thread's terminal fault or `sys_aspace_exit` that tears down
-its process reaches logd too, and `DESTROY_PROCESS` posts the reason the
+every teardown of a process procmgr runs (`teardown_entry`), whatever ended it, posts the two-word
+death entry `(exit_reason, process badge)` to it with `SYS_EVENT_POST`, the full `u64` badge in the
+correlator word (`syscall::DeathEvent`), after the process's objects are torn down. procmgr, not the
+kernel, is the source of logd's death events: a worker thread's terminal fault or `sys_aspace_exit`
+that tears down its process reaches logd too, and `DESTROY_PROCESS` posts the reason the
 process ended with when it ended before the destroy (§ Label 9), else
 `EXIT_KILLED`. A process torn down
 before the registration posts nothing. A post the full queue refuses
@@ -1611,7 +1620,7 @@ dies as soon as it has its reply is found gone by the next check below. An attac
 deliver its caps (the caller's `CSpace` cannot take them, or the caller is gone) has not succeeded:
 procmgr deletes the caps derived for it and the watch, and keeps the earlier one. procmgr reads the
 watched thread's state on every pass of its reaper, which a process's death wakes, before it serves
-any request, and after every `DESTROY_PROCESS`: once the thread has exited, or its cap went with its
+any request, and after every teardown: once the thread has exited, or its cap went with its
 process's teardown, procmgr logs `debugger gone; crash bindings restored` and restores the target's
 crash bindings as `DETACH_PROCESS` does (Label 24). So a debugger that dies attached leaves no
 thread of its target bound to an endpoint no one receives on: a fault the target takes meanwhile
@@ -2519,8 +2528,9 @@ one was pending, or `INTERRUPT_DEFAULT_APPLIED` (1) when the default was applied
 default made is posted to the process's observers that asked for stops and continues (§ Label 44)
 as a stop with `OBSERVE_CAUSE_INTERRUPTED` and the code, before the reply; a stop default of a
 stopped process leaves it as it is and posts nothing. The end the destroy default made is posted as
-an end with `OBSERVE_CAUSE_INTERRUPTED` and the code, its exit reason `EXIT_KILLED`, and the reply
-follows the teardowns it waited for, as a `DESTROY_PROCESS` reply does.
+an end with `OBSERVE_CAUSE_INTERRUPTED` and the code, its exit reason `EXIT_KILLED`. The reply says
+of the process what a `DESTROY_PROCESS` reply says (§ Label 8), its teardown to follow; on a handle
+that names a job it says what a `DESTROY_JOB` reply says (§ Label 53).
 
 **Error codes:**
 
@@ -2964,9 +2974,12 @@ procmgr destroys every process of the job the key names, each with every process
 `DESTROY_PROCESS` destroys it (§ Process Tree, **Subtree destroy**). It marks them all, and every
 create of the job in progress, whatever its creator, in one hold of its table lock, so no member
 adds another during the destroy, and a create whose creator exited while it was in flight does not
-outlive it. A member that had already ended is reaped instead, as its end would be (§ Label 8). The
-reply follows every teardown the destroy began, and the job's observers are posted its end after its
-last process's.
+outlive it. A member that had already ended is marked as its reap marks it instead (§ Label 8).
+
+The reply follows the marks alone: a job has as many members as its processes made, so procmgr stops
+them and tears them down after the reply, as it does the processes below a destroyed one, in the
+bound § Label 8 states. From the reply on no member starts or creates a process, and each runs until
+its stop. The job's observers are posted its end after its last process's.
 
 **Reply (success):** `SUCCESS`.
 
@@ -3300,7 +3313,7 @@ by it. It looks first at the live process of the badge, then at the identities o
 ring for this label (`process_table::EndedIdentities`), the oldest giving way to the next end. A
 process badge is drawn at random and may be drawn again once its process has ended, so the window,
 not the badge alone, names the process. procmgr stamps each process's creation when it inserts its
-entry and its end once its teardown has stopped the process's threads, after which no call of the
+entry and its end once it has stopped the process's threads, after which no call of the
 process's is sent, each in microseconds since boot. It answers under one hold of the table lock,
 reads no anchor set and allocates nothing.
 
@@ -3863,9 +3876,9 @@ one does not hold.
 No request ends the dump. The dumper holds the fault, and declining it ends the process, whose
 faulting thread leaves the hold for its end; the teardown then takes the dump. procmgr checks the
 watch as it checks a debugger's (Label 20, on every pass of its reaper, before it serves any
-request, and after every `DESTROY_PROCESS`): once the watched thread is destroyed while the named
-thread's fault still stands, another handler holds the fault, and procmgr ends the dump, so the
-process runs again by that handler's answer (`job_control::check_dumps`). While the dump stands an
+request, and after every teardown): once the watched thread is destroyed while the named thread's
+fault still stands, another handler holds the fault, and procmgr ends the dump, so the process runs
+again by that handler's answer (`job_control::check_dumps`). While the dump stands an
 `ATTACH_PROCESS` that carries a debugger's watch is refused (Label 20). procmgr only reads the
 watched thread's state, which takes no right.
 

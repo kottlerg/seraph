@@ -81,6 +81,10 @@ pub enum HoldEvent
     Stop(StopCause),
     /// A `CONTINUE`.
     Continue,
+    /// The process ends: a destroy marked it, or it exited, faulted or asked
+    /// for its end. The hold it takes, or takes over from the others, is never
+    /// released, so no thread of the process runs again.
+    Ends,
 }
 
 /// The kernel call a planned event makes on the process's space.
@@ -169,8 +173,12 @@ pub enum Plan
 /// The holds of one process's space (docs/process-lifecycle.md § Stop, Capture
 /// and Dump Holds): the stop that stands, whether a capture stands, the dump
 /// that stands, whether procmgr's kernel hold stands, and whether an event is
-/// in flight. While none is in flight, `held` is true exactly when a stop, a
-/// capture or a dump stands.
+/// in flight. While none is in flight and the process has not ended, `held` is
+/// true exactly when a stop, a capture or a dump stands.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is one independent fact of the hold, and every pair of them is reachable"
+)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpaceHolds
 {
@@ -179,6 +187,8 @@ pub struct SpaceHolds
     dump: Option<Dump>,
     held: bool,
     in_flight: bool,
+    /// Set by [`HoldEvent::Ends`], for good.
+    over: bool,
 }
 
 impl SpaceHolds
@@ -221,18 +231,46 @@ impl SpaceHolds
         self.in_flight
     }
 
+    /// Whether the process is stopped for good ([`HoldEvent::Ends`]): no
+    /// thread of it runs, and none will.
+    #[must_use]
+    pub const fn over(&self) -> bool
+    {
+        self.over
+    }
+
     /// Plan `event`: [`Plan::Wait`] while another is in flight; else commit
     /// an event that needs no kernel call and return its outcome, or mark the
     /// event in flight and return the kernel call it needs, whose answer
-    /// [`SpaceHolds::commit`] takes.
+    /// [`SpaceHolds::commit`] takes. Once the process is stopped for good,
+    /// every other event finds it ended and makes no call, so none releases
+    /// its hold.
     pub fn plan(&mut self, event: HoldEvent) -> Plan
     {
         if self.in_flight
         {
             return Plan::Wait;
         }
+        if self.over
+        {
+            return Plan::Done(match event
+            {
+                HoldEvent::Ends => Outcome::Made(None),
+                HoldEvent::CaptureBegins
+                | HoldEvent::CaptureEnds
+                | HoldEvent::DumpBegins(_)
+                | HoldEvent::DumpEnds(_)
+                | HoldEvent::Stop(_)
+                | HoldEvent::Continue => Outcome::Ended,
+            });
+        }
         let call = match event
         {
+            HoldEvent::Ends if self.held =>
+            {
+                self.over = true;
+                return Plan::Done(Outcome::Made(None));
+            }
             HoldEvent::CaptureBegins if self.capture => return Plan::Done(Outcome::SpaceHeld),
             HoldEvent::CaptureBegins if self.held =>
             {
@@ -275,10 +313,10 @@ impl SpaceHolds
                 self.stop = None;
                 return Plan::Done(Outcome::Made(Some(Posted::Continued)));
             }
-            HoldEvent::CaptureBegins | HoldEvent::DumpBegins(_) | HoldEvent::Stop(_) =>
-            {
-                KernelCall::Hold
-            }
+            HoldEvent::CaptureBegins
+            | HoldEvent::DumpBegins(_)
+            | HoldEvent::Stop(_)
+            | HoldEvent::Ends => KernelCall::Hold,
             HoldEvent::CaptureEnds | HoldEvent::DumpEnds(_) | HoldEvent::Continue =>
             {
                 KernelCall::Release
@@ -296,10 +334,18 @@ impl SpaceHolds
     /// `answer`, and end its flight. A hold that was made takes effect; one
     /// refused, or that met an ended space, changes nothing. A release that
     /// was made, was refused (no hold holds the space) or met an ended space
-    /// takes effect. A call procmgr could not make changes nothing.
+    /// takes effect. A call procmgr could not make changes nothing. The end of
+    /// the process takes effect on every answer: a refused hold met a hold
+    /// that stands, and a space whose cap is gone runs no thread.
     pub fn commit(&mut self, event: HoldEvent, call: KernelCall, answer: KernelAnswer) -> Outcome
     {
         self.in_flight = false;
+        if event == HoldEvent::Ends
+        {
+            self.over = true;
+            self.held = answer == KernelAnswer::Made;
+            return Outcome::Made(None);
+        }
         if let HoldEvent::DumpBegins(_) = event
         {
             // Planned ahead of the call; a call that made no hold makes none.
@@ -345,6 +391,8 @@ impl SpaceHolds
                 self.stop = None;
                 Outcome::Made(Some(Posted::Continued))
             }
+            // Committed above.
+            HoldEvent::Ends => Outcome::Made(None),
         }
     }
 }
@@ -426,7 +474,7 @@ mod tests
         },
     ];
 
-    const EVENTS: [HoldEvent; 10] = [
+    const EVENTS: [HoldEvent; 11] = [
         HoldEvent::CaptureBegins,
         HoldEvent::CaptureEnds,
         HoldEvent::DumpBegins(DUMPS[0]),
@@ -437,6 +485,7 @@ mod tests
         HoldEvent::Stop(StopCause::OwnRequest),
         HoldEvent::Stop(StopCause::Interrupted(7)),
         HoldEvent::Continue,
+        HoldEvent::Ends,
     ];
 
     /// The model's state: procmgr's, the kernel's, whether a capture began
@@ -452,12 +501,12 @@ mod tests
     }
 
     /// procmgr's state with no event in flight: the stop, the capture, the
-    /// dump, and the kernel's hold.
-    type Key = (Option<StopCause>, bool, Option<Dump>, bool);
+    /// dump, the kernel's hold, and whether it is stopped for good.
+    type Key = (Option<StopCause>, bool, Option<Dump>, bool, bool);
 
     fn key(h: SpaceHolds) -> Key
     {
-        (h.stopped(), h.capturing(), h.dump(), h.held())
+        (h.stopped(), h.capturing(), h.dump(), h.held(), h.over())
     }
 
     fn holds_of(key: Key) -> SpaceHolds
@@ -468,6 +517,7 @@ mod tests
             dump: key.2,
             held: key.3,
             in_flight: false,
+            over: key.4,
         }
     }
 
@@ -523,12 +573,47 @@ mod tests
         assert_eq!(s.holds.held(), others);
     }
 
+    /// Check a served event that ends the process, or that comes after: a
+    /// process stopped for good stays so. Every other event finds it ended,
+    /// changes nothing and makes no kernel call, a release among them, and its
+    /// space is held unless a foreign holder or its end refused procmgr's hold.
+    fn check_over(s: &Served, event: HoldEvent)
+    {
+        let (before, step, was, holds) = (s.before, s.step, s.was, s.holds);
+        assert!(holds.over());
+        if was.over()
+        {
+            assert_eq!((s.call, holds), (None, was), "{before:?} {step:?}");
+        }
+        else
+        {
+            assert!(
+                holds.held() || before.foreign || before.kernel.ended,
+                "{before:?} {step:?}"
+            );
+        }
+        let outcome = if event == HoldEvent::Ends
+        {
+            Outcome::Made(None)
+        }
+        else
+        {
+            Outcome::Ended
+        };
+        assert_eq!(s.outcome, outcome, "{before:?} {step:?}");
+    }
+
     /// Check the invariants of docs/process-lifecycle.md § Stop, Capture and
     /// Dump Holds on one served event.
     fn check(s: &Served, event: HoldEvent)
     {
         let (before, step, was, holds) = (s.before, s.step, s.was, s.holds);
         assert!(!holds.in_flight());
+        if was.over() || event == HoldEvent::Ends
+        {
+            check_over(s, event);
+            return;
+        }
         // I1: `held` is true exactly when a stop, a capture or a dump stands.
         assert_eq!(
             holds.held(),
@@ -627,6 +712,9 @@ mod tests
                     assert_eq!(s.outcome, Outcome::Made(Some(Posted::Stopped(cause))));
                 }
             }
+            // Checked above.
+            HoldEvent::Ends =>
+            {}
         }
     }
 
@@ -691,7 +779,8 @@ mod tests
             HoldEvent::DumpBegins(_)
             | HoldEvent::DumpEnds(_)
             | HoldEvent::Stop(_)
-            | HoldEvent::Continue => before.capturing,
+            | HoldEvent::Continue
+            | HoldEvent::Ends => before.capturing,
         };
         Some(State {
             holds: key(holds),
@@ -706,8 +795,9 @@ mod tests
     // end releases a stop's or a dump's, the end of a dead dumper's hold
     // releases the next one's, procmgr asks the kernel for a hold it holds or a
     // release of none, a capture of a stopped process is refused, a stop is
-    // posted twice or a continue of a running process posted, or a refused
-    // event changes the state. Every state the model reaches, from every
+    // posted twice or a continue of a running process posted, a refused
+    // event changes the state, or the end of a capture, a dump or a stop lets a
+    // process run again that a destroy or its own end stopped for good. Every state the model reaches, from every
     // step, is checked, so every sequence of any length is.
     #[test]
     fn every_reachable_state_keeps_the_invariants_on_every_step()
@@ -754,6 +844,7 @@ mod tests
             }));
         }
         assert!(seen.iter().any(|s| s.kernel.ended));
+        assert!(seen.iter().any(|s| s.holds.4 && s.holds.1));
     }
 
     // Defect caught: a second event planned while one is in flight, so two

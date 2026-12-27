@@ -16,11 +16,8 @@ use death_set::DeathSet;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors};
 use process_abi::{PROCESS_ABI_VERSION, PROCESS_MAIN_TLS_MAX_PAGES, resolve_stack_pages};
 use process_layout::{ProcessLayout, choose_process_layout};
-use process_table::ends::End;
 pub use process_table::image_share::Sharing;
 use process_table::image_share::{self, ImageKey, SegmentSpan, ShareLayout};
-use process_table::observers::Observer;
-use process_table::teardowns::{Teardowns, Ticket};
 use std::os::seraph::{ReservedRange, reserve_pages, unreserve_pages};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use syscall_abi::{
@@ -138,16 +135,16 @@ impl Drop for BadgeReservation<'_>
 /// so neither call waits on the lock; the checks every worker makes before
 /// each request log after the release.
 ///
-/// A destroy waits on `ended`, with the lock released, for the teardown
-/// tails begun before it to end ([`Tables::await_teardowns`]); each tail
-/// signals it at its end ([`Tables::end_teardown`]). An event of a
-/// process's holds waits on `holds`, with the lock released, for the commit
-/// of the one in flight before it, at most one kernel hold or release
-/// (`job_control::transition`).
+/// The stop thread waits on `stops`, with the lock released, for a marked
+/// process to stop, and the teardown threads on `teardowns` for a teardown
+/// that may begin (`crate::endings`). An event of a process's holds waits on
+/// `holds`, with the lock released, for the commit of the one in flight
+/// before it, at most one kernel hold or release (`job_control::transition`).
 pub struct Tables
 {
     state: Mutex<TableState>,
-    ended: Condvar,
+    stops: Condvar,
+    teardowns: Condvar,
     holds: Condvar,
 }
 
@@ -158,11 +155,9 @@ pub struct TableState
     pub recent: RecentExits,
     /// The identities of the last ended processes created from an app, which
     /// `QUERY_SENDER_IDENTITY` answers from once a sender has ended; each is
-    /// recorded as its entry is taken ([`teardown_entry`]), its end once the
-    /// teardown has stopped it ([`TeardownTail::finish`]).
+    /// recorded as its process's end is settled, and its own end as the
+    /// process is stopped (`crate::endings`).
     pub ended_identities: process_table::app_create::EndedIdentities,
-    /// The teardown tails still running ([`TeardownTail`]).
-    pub teardowns: Teardowns,
 }
 
 impl Tables
@@ -176,9 +171,9 @@ impl Tables
                 table: ProcessTable::new(),
                 recent: RecentExits::new(),
                 ended_identities: process_table::app_create::EndedIdentities::new(),
-                teardowns: Teardowns::new(),
             }),
-            ended: Condvar::new(),
+            stops: Condvar::new(),
+            teardowns: Condvar::new(),
             holds: Condvar::new(),
         }
     }
@@ -210,35 +205,42 @@ impl Tables
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Count the tail of `ticket` as ended and wake every destroy waiting on
-    /// the tails ([`Tables::await_teardowns`]). Called with no lock held.
-    fn end_teardown(&self, ticket: Ticket)
+    /// Wait, with the lock `state` holds released, until a hold marks a
+    /// process ([`Tables::wake_stops`]), and return the lock taken again. The
+    /// stop thread's alone.
+    pub fn wait_stops<'a>(&self, state: MutexGuard<'a, TableState>) -> MutexGuard<'a, TableState>
     {
-        self.lock().teardowns.end(ticket);
-        self.ended.notify_all();
+        self.stops
+            .wait(state)
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Wait until every teardown tail begun before this call has ended
-    /// ([`Teardowns::ended_before`]), with the table lock released while it
-    /// waits. A tail begun during the wait is waited for only when it began
-    /// before the wait's first advance of the epoch. Each such tail is the
-    /// revokes of one child's kernel objects, one `PROCESS_DIED` call to
-    /// memmgr, which calls no procmgr label, and other syscalls, none of which
-    /// waits on a process, and a tail begun after the wait's first advance of
-    /// the epoch does not prolong it, so the wait ends. Called with no lock
-    /// held, by a thread that runs no tail of its own meanwhile.
-    fn await_teardowns(&self)
+    /// Wake the stop thread. Called with no lock held, after a hold that may
+    /// have marked a process.
+    pub fn wake_stops(&self)
     {
-        let mut state = self.lock();
-        let mark = state.teardowns.mark();
-        while !state.teardowns.ended_before(mark)
-        {
-            state = self
-                .ended
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-        drop(state);
+        self.stops.notify_one();
+    }
+
+    /// Wait, with the lock `state` holds released, until a teardown may begin
+    /// ([`Tables::wake_teardowns`]), and return the lock taken again. The
+    /// teardown threads' alone.
+    pub fn wait_teardowns<'a>(
+        &self,
+        state: MutexGuard<'a, TableState>,
+    ) -> MutexGuard<'a, TableState>
+    {
+        self.teardowns
+            .wait(state)
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wake the teardown threads. Called with no lock held, after a hold that
+    /// stopped a process, ended a teardown, which its parent's and its tree's
+    /// next one wait for, or released a reclaim.
+    pub fn wake_teardowns(&self)
+    {
+        self.teardowns.notify_all();
     }
 }
 
@@ -330,7 +332,7 @@ const QUEUE_FULL: i64 = SyscallError::QueueFull as i64;
 /// dropped, as the kernel drops a post to a full observer queue: logd's drain
 /// of the full queue starts its resync, which evicts the slot. The post is
 /// made under [`LOGD_DEATH_EQ`]'s lock, and a failure's log line after it.
-fn forward_death_to_logd(badge: u64, exit_reason: u64)
+pub(crate) fn forward_death_to_logd(badge: u64, exit_reason: u64)
 {
     let entry = syscall::EventEntry {
         payload: exit_reason,
@@ -363,8 +365,7 @@ fn forward_death_to_logd(badge: u64, exit_reason: u64)
 // handlers, resolve through this module.
 pub use process_table::{
     ArgvEnvRefusal, CreateTailCaps, ImageSpan, ProcessEntry, ProcessTable, QueryState, RecentExits,
-    draw_process_badge, release_token_badge, resolve_spawn_sched, resync_exit_reason,
-    split_create_caps,
+    draw_process_badge, release_token_badge, resolve_spawn_sched, split_create_caps,
 };
 
 // ── Process table (impure operations) ─────────────────────────────────────────
@@ -2438,7 +2439,7 @@ fn segment_prot(seg: &elf::LoadSegment) -> u64
 /// record the process in the table, with the death relay
 /// (`parent_relay_cap`, `0` for none), which its entry then owns. procmgr
 /// posts the child's end to the relay itself at its reap or destroy
-/// ([`TeardownTail::finish`]) rather than binding it to the child's address
+/// (`endings::TeardownTail::finish`) rather than binding it to the child's address
 /// space, so the relay receives one post whoever ends the child, and a
 /// re-parent takes it away.
 ///
@@ -2498,12 +2499,7 @@ fn finalize_creation(
     let pi_memory_cap = info_caps.pi_memory.cap();
     // The node handle stays with the caller's `MemmgrSendGuard`, which hands
     // it to the result once the creation is complete.
-    let MemmgrRegistration {
-        cap: memmgr_send_cap,
-        badge: memmgr_badge,
-        max: memory_max,
-        ..
-    } = memmgr;
+    let (memmgr_send_cap, memmgr_badge) = (memmgr.cap, memmgr.badge);
 
     bind_death_observers(deaths, child_thread, child_aspace, badge)?;
 
@@ -2584,6 +2580,8 @@ fn finalize_creation(
         parent: sched.creator,
         contained: sched.contained,
         doomed: false,
+        turn: 0,
+        end: None,
         relay: parent_relay_cap,
         // The create owns the entry until its reply delivers the handle.
         unanswered: true,
@@ -2618,7 +2616,7 @@ fn finalize_creation(
         process_handle,
         thread_for_caller,
         badge,
-        memory_max,
+        memory_max: memmgr.max,
         node_handle: 0,
         image_bias: image.load_bias,
         name: info_caps.name,
@@ -2924,7 +2922,7 @@ pub fn thread_is_listed(cap: u64) -> bool
 /// Release what a process's registry holds, at its teardown: every thread
 /// ([`release_registered_thread`]), and the caps of the pages the process paid
 /// for, which memmgr frees with the rest of its record.
-fn release_registry(mut registry: process_table::ThreadRegistry)
+pub(crate) fn release_registry(mut registry: process_table::ThreadRegistry)
 {
     registry
         .take_all()
@@ -3046,8 +3044,8 @@ pub fn restore_crash_bindings(table: &mut ProcessTable, badge: u64)
 /// with its process's teardown. procmgr's reaper calls it on every pass,
 /// which a process's death, the debugger's among them, wakes; a request
 /// worker calls it before it serves each request, since a watch thread other
-/// than its process's main thread posts no death when it exits; and the
-/// worker that serves a `DESTROY_PROCESS` calls it after the teardown. Each
+/// than its process's main thread posts no death when it exits; and a
+/// teardown thread calls it after each teardown. Each
 /// caller holds the table lock, and logs a line for each process restored,
 /// whose count this returns, once it releases the lock.
 #[must_use]
@@ -4152,7 +4150,8 @@ impl ChildKernelObjects
 
 impl Drop for ChildKernelObjects
 {
-    /// Release the three objects as `teardown_entry` does: revoke each before
+    /// Release the three objects as a teardown does
+    /// (`endings::Objects::release`): revoke each before
     /// deleting it. Once `populate_child_info` has run, the child's `CSpace`
     /// holds copies of all three (its own `CSpace` among them), and those
     /// descendants would keep every object alive after a bare `cap_delete`.
@@ -4282,439 +4281,7 @@ impl Drop for CapGuard
     }
 }
 
-// ── Process destruction ─────────────────────────────────────────────────────
-
-/// Destroy the process `badge` names together with every process below it
-/// (`DESTROY_PROCESS`, `DESTROY_CHILD`). Returns `false` when no live
-/// process holds `badge` (already destroyed or reaped).
-///
-/// The destroy marks the subtree doomed first, in one hold of the table lock
-/// (`ProcessTable::doom_subtree`): from then on procmgr refuses a create
-/// from any of its processes, and the insert of a child one of them was
-/// creating, so none escapes the destroy by starting a child during the
-/// teardown. Then it tears the doomed entries down one by one
-/// ([`drain_doomed`]), each in its own hold, and returns once none is left
-/// but the children whose create procmgr has not answered yet
-/// (`ProcessEntry::unanswered`): each stays for its create, which is refused
-/// and takes it, so the destroy can return before that child is torn down.
-/// A doomed process that dies meanwhile is reaped as any other
-/// ([`reap_dead`]), and a destroy on another worker may take some of the
-/// doomed entries; each entry is torn down once, by whichever takes it.
-/// Before it returns, whatever it found, the destroy drains the doomed
-/// entries and then waits for every teardown tail begun before its wait to
-/// end ([`Tables::await_teardowns`]): a tail run
-/// by the reaper or by another destroy for an entry of the subtree, or for
-/// the process itself when the reaper took it first, sends its
-/// `PROCESS_DIED` before the destroy returns, so memmgr holds none of the
-/// subtree's records at the reply.
-///
-/// For each kernel object procmgr held on behalf of a child
-/// (`thread`, `aspace`, `cspace`, `ProcessInfo` memory cap) the teardown
-/// first `cap_revoke`s to kill every descendant cap anywhere in the system —
-/// crucially, the self-ref copies procmgr installed inside the child's
-/// `CSpace` during `populate_child_info`. Without the revoke, those
-/// descendants keep the object alive: e.g. the child's own `cspace_cap` slot
-/// inside its `CSpace` holds a reference to the `CSpace` itself, so
-/// `cap_delete` on procmgr's copy alone would leave refcount at 1 and leak
-/// the whole aspace + everything the `CSpace` references.
-///
-/// Once revoked, `cap_delete` on procmgr's remaining root cap drops the
-/// final reference. The kernel's `dealloc_object` path then tears down the
-/// `CSpace` (dec-refing every slot it contains) and the `AddressSpace`'s
-/// page tables. The child's heap / stack / IPC / `ProcessInfo` pages are
-/// `owns_memory = false` derivations of memmgr's pool, so dropping them
-/// frees nothing to the sealed buddy; memmgr reclaims those pages into its
-/// pool via the process-death notification, which a started
-/// `CREATE_DMA_HOLD` child's teardown holds back ([`teardown_entry`]).
-pub fn destroy_process(badge: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &Tables) -> bool
-{
-    let found = destroy_subtree(memmgr_ep, ipc_buf, tables, |state| {
-        match take_if_ended(state, badge)
-        {
-            Some(tail) => Target::Ended(tail),
-            None if state.table.doom_subtree(badge) => Target::Marked,
-            None => Target::Absent,
-        }
-    });
-    tables.await_teardowns();
-    found
-}
-
-/// Destroy every process of the job `id` (`DESTROY_JOB`, or `DESTROY_PROCESS`
-/// on a handle naming the job). One hold of the table lock marks every
-/// member, with every process below it, and every create of the job in
-/// progress, whatever its creator (`process_table::ProcessTable::doom_job`),
-/// so nothing joins the job after it but a child of a create an ended member
-/// had already asked for, which the next hold marks. The marked processes are
-/// torn down as [`destroy_process`] tears one down, and a member that had
-/// ended is reaped instead, one per hold, as [`take_if_ended`] reaps it. A
-/// round without one is the last, so the rounds are bounded by the members
-/// that had ended and the requests they had sent. Then it waits for every
-/// teardown tail begun before the wait. Returns whether a member or a create
-/// of the job was found.
-#[inline(never)]
-pub fn destroy_job(id: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &Tables) -> bool
-{
-    let mut found = false;
-    loop
-    {
-        let mut reaps = false;
-        found |= destroy_subtree(memmgr_ep, ipc_buf, tables, |state| {
-            let doom = state
-                .table
-                .doom_job(id, |entry| ended_exit_reason(entry).is_some());
-            let Some(member) = doom.ended
-            else
-            {
-                return if doom.found
-                {
-                    Target::Marked
-                }
-                else
-                {
-                    Target::Absent
-                };
-            };
-            reaps = true;
-            if let Some(tail) = take_if_ended(state, member)
-            {
-                return Target::Ended(tail);
-            }
-            // A second reading of its end failed: it is marked, so each round
-            // takes one member at least out of the next.
-            let _ = state.table.doom_subtree(member);
-            Target::Marked
-        });
-        if !reaps
-        {
-            break;
-        }
-    }
-    tables.await_teardowns();
-    found
-}
-
-/// What a destroy's hold of the table lock found of the process it names
-/// ([`destroy_subtree`]).
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one value lives on the stack of one destroy; a boxed tail would allocate on the \
-              teardown path, which must free memory when none is left"
-)]
-enum Target
-{
-    /// It had ended and is reaped; its tail runs after the hold.
-    Ended(TeardownTail),
-    /// It runs, and its subtree is marked.
-    Marked,
-    /// No live process it may destroy holds the badge.
-    Absent,
-}
-
-/// The steps of a destroy before its wait ([`destroy_process`],
-/// [`destroy_child`]): `take`, in one hold of the table lock, reaps or
-/// marks the named process ([`Target`]); after the hold a reap's tail runs
-/// and the doomed entries are torn down ([`drain_doomed`]), whatever `take`
-/// found. Returns whether `take` found the process.
-fn destroy_subtree(
-    memmgr_ep: u64,
-    ipc_buf: *mut u64,
-    tables: &Tables,
-    take: impl FnOnce(&mut TableState) -> Target,
-) -> bool
-{
-    let target = {
-        let mut state = tables.lock();
-        take(&mut state)
-    };
-    let found = match target
-    {
-        Target::Ended(tail) =>
-        {
-            tail.finish(memmgr_ep, ipc_buf, tables);
-            true
-        }
-        Target::Marked => true,
-        Target::Absent => false,
-    };
-    // Also when the process is gone: the reaper may have taken it, and when
-    // it was created contained, the children its reap marked wait for a
-    // drain. Taking them here, or finding them taken, puts each of their
-    // tails before the wait's mark.
-    drain_doomed(memmgr_ep, ipc_buf, tables);
-    found
-}
-
-/// Under the table lock, reap the process `badge` names as its death would
-/// ([`reap_dead`]) when it has already ended, by an exit of its main thread
-/// or the end of its address space (a terminal fault or process exit of any
-/// of its threads), and no destroy has marked it:
-/// a destroy that reaches procmgr before the reaper does takes the end as
-/// the reaper would, so the process's children are re-parented (or, for a
-/// contained process, marked) whichever comes first. `None`, with nothing
-/// done, when no live entry holds `badge`, when a destroy has marked it, or
-/// when it is still running.
-fn take_if_ended(state: &mut TableState, badge: u64) -> Option<TeardownTail>
-{
-    let exit_reason = state
-        .table
-        .find_by_badge(badge)
-        .filter(|entry| !entry.doomed)
-        .and_then(ended_exit_reason)?;
-    let entry = state.table.take_ended(badge, delete_relay)?;
-    state.recent.record(badge, exit_reason, crate::now_ns());
-    Some(teardown_entry(entry, End::exited(exit_reason), state))
-}
-
-/// Destroy the process `badge` names, as [`destroy_process`] does, for an
-/// `INTERRUPT` whose default is a destroy: in the hold that marks its
-/// subtree, its end is noted as the interrupt's ([`End::interrupted`]), so
-/// its observers are told `OBSERVE_CAUSE_INTERRUPTED` with `code`, unless it
-/// ended first, whose end stands ([`End::of`]). A process another destroy
-/// marked keeps that destroy's end. Returns `false` when no live process
-/// holds `badge`.
-pub fn destroy_interrupted(
-    badge: u64,
-    code: u32,
-    memmgr_ep: u64,
-    ipc_buf: *mut u64,
-    tables: &Tables,
-) -> bool
-{
-    let found = destroy_subtree(memmgr_ep, ipc_buf, tables, |state| {
-        if let Some(tail) = take_if_ended(state, badge)
-        {
-            return Target::Ended(tail);
-        }
-        if let Some(entry) = state.table.find_mut_by_badge(badge).filter(|e| !e.doomed)
-        {
-            entry.end_note = Some(End::interrupted(code));
-        }
-        if state.table.doom_subtree(badge)
-        {
-            Target::Marked
-        }
-        else
-        {
-            Target::Absent
-        }
-    });
-    tables.await_teardowns();
-    found
-}
-
-/// End the process `badge` names as it states (`EXIT_AS`): `end`, the
-/// [`End`] its teardown gives it, unless it ended first, whose end stands
-/// ([`End::of`]). It is taken as its exit takes it
-/// (`ProcessTable::take_ended`): its children take its parent as theirs, or
-/// are doomed when it was created contained, and those are then torn down
-/// ([`drain_doomed`]); its exit is recorded in the recent-exits ring in the
-/// same hold. Returns `false` when no live process holds `badge`, or a
-/// destroy has marked it, whose teardown then ends it.
-pub fn exit_as(badge: u64, end: End, memmgr_ep: u64, ipc_buf: *mut u64, tables: &Tables) -> bool
-{
-    let tail = take_as(&mut tables.lock(), badge, end);
-    let Some(tail) = tail
-    else
-    {
-        return false;
-    };
-    tail.finish(memmgr_ep, ipc_buf, tables);
-    drain_doomed(memmgr_ep, ipc_buf, tables);
-    true
-}
-
-/// The hold of the table lock [`exit_as`] takes: take the live process
-/// `badge` names with the end `end`, or its own when it ended first, and
-/// record it. `None`, with nothing done, when no live process holds `badge`
-/// or a destroy has marked it.
-fn take_as(state: &mut TableState, badge: u64, end: End) -> Option<TeardownTail>
-{
-    let entry = state.table.find_by_badge(badge).filter(|e| !e.doomed)?;
-    let end = End::of(ended_exit_reason(entry), Some(end));
-    let entry = state.table.take_ended(badge, delete_relay)?;
-    state.recent.record(badge, end.reason, crate::now_ns());
-    Some(teardown_entry(entry, end, state))
-}
-
-/// Destroy the child `child` of the process `parent` together with every
-/// process below it, as [`destroy_process`] does (`DESTROY_CHILD`). The
-/// check that `child` is a child of `parent` and the marking of its subtree
-/// are one hold of the table lock, so a re-parenting cannot move the child
-/// out from under the check. Returns `false` when `child` names no live
-/// child of `parent`. It drains and waits for the teardown tails begun
-/// before its wait as [`destroy_process`] does, on that path too: a child the
-/// reaper took is no longer a child of `parent`.
-pub fn destroy_child(
-    parent: u64,
-    child: u64,
-    memmgr_ep: u64,
-    ipc_buf: *mut u64,
-    tables: &Tables,
-) -> bool
-{
-    let found = destroy_subtree(memmgr_ep, ipc_buf, tables, |state| {
-        if !state.table.is_child(parent, child)
-        {
-            return Target::Absent;
-        }
-        match take_if_ended(state, child)
-        {
-            Some(tail) => Target::Ended(tail),
-            None if state.table.doom_subtree(child) => Target::Marked,
-            None => Target::Absent,
-        }
-    });
-    tables.await_teardowns();
-    found
-}
-
-/// Tear down every doomed entry (`ProcessTable::take_doomed`) but those whose
-/// create is unanswered, which their create's refusal takes, one per hold
-/// of the table lock, each with the reason [`destroyed_end`] gives,
-/// recorded in the recent-exits ring under the same hold, so a
-/// `QUERY_PROCESS` served on another worker finds the process either live
-/// or exited, never unknown; each teardown's tail runs after its hold.
-fn drain_doomed(memmgr_ep: u64, ipc_buf: *mut u64, tables: &Tables)
-{
-    loop
-    {
-        let tail = {
-            let mut state = tables.lock();
-            let Some(entry) = state.table.take_doomed(delete_relay)
-            else
-            {
-                return;
-            };
-            let end = destroyed_end(&entry);
-            state
-                .recent
-                .record(entry.badge, end.reason, crate::now_ns());
-            let tail = teardown_entry(entry, end, &mut state);
-            drop(state);
-            tail
-        };
-        tail.finish(memmgr_ep, ipc_buf, tables);
-    }
-}
-
-/// Destroy the child `badge` names whose create procmgr refuses after its
-/// entry was inserted (a reply it cannot deliver, a hold it cannot arm). The
-/// child never ran, so it started no process; its exit is not recorded,
-/// since no handle to it survives. Its death relay is deleted unposted, as
-/// for a create refused before its entry was inserted (`CREATE_DEATH_RELAY`):
-/// the creator was told the create failed, and holds no child to end.
-/// Nothing when the badge is unknown.
-pub fn destroy_created(badge: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &Tables)
-{
-    let tail = {
-        let mut state = tables.lock();
-        let Some(entry) = state.table.take_refused(badge, delete_relay)
-        else
-        {
-            return;
-        };
-        let end = destroyed_end(&entry);
-        let tail = teardown_entry(entry, end, &mut state);
-        drop(state);
-        tail
-    };
-    tail.finish(memmgr_ep, ipc_buf, tables);
-}
-
-/// The end a destroy tears `entry` down with, whose reason the death relay,
-/// the end queue, logd and `QUERY_PROCESS` then read, and whose event its
-/// observers are posted ([`End::of`]): the reason it ended with when it
-/// ended before the destroy ([`ended_exit_reason`], a death procmgr's drain
-/// had not reaped yet), as a reaped end; else the end an `INTERRUPT`'s
-/// destroy noted on the entry ([`ProcessEntry::end_note`]); else
-/// `EXIT_KILLED`, the reason the kernel records for a thread its teardown
-/// stops, with `OBSERVE_CAUSE_DESTROYED`. Reads the entry and kernel state
-/// only, under the table lock.
-fn destroyed_end(entry: &ProcessEntry) -> End
-{
-    End::of(ended_exit_reason(entry), entry.end_note)
-}
-
-/// The reason `entry`'s process ended with when it has ended before procmgr
-/// reaped it: the reason an earlier `QUERY_PROCESS` answer fixed
-/// ([`ProcessEntry::ended_with`]), or else its address space's terminal end,
-/// the first terminal fault or process exit of any of its threads, or else,
-/// when the space has not ended, the reason the kernel retained for its
-/// exited main thread ([`resync_exit_reason`]); `None` while it runs.
-/// Reads the entry and kernel state only.
-fn ended_exit_reason(entry: &ProcessEntry) -> Option<u64>
-{
-    if entry.ended_with.is_some()
-    {
-        return entry.ended_with;
-    }
-    let main_thread = syscall::cap_info(entry.thread_cap, syscall_abi::CAP_INFO_THREAD_STATE).ok();
-    let aspace_end = syscall::cap_info(entry.aspace_cap, syscall_abi::CAP_INFO_ASPACE_END).ok();
-    resync_exit_reason(main_thread, syscall_abi::THREAD_STATE_EXITED, aspace_end)
-}
-
-/// Delete the death relay of a re-parented child
-/// (`ProcessTable::take_ended`): its creator has ended, and no end of the
-/// child is posted to it.
-fn delete_relay(relay: u64)
-{
-    let _ = syscall::cap_delete(relay);
-}
-
-/// Reap the process `badge` names after its death, as [`destroy_process`]
-/// tears down a destroyed one, with the reason the kernel recorded for its
-/// end ([`ended_exit_reason`]), so the relay, the end queue, logd and the
-/// recent-exits ring read what `QUERY_PROCESS` answered before the reap,
-/// whichever of its death posts arrived first; `exit_reason`, the post's,
-/// only when neither reading shows an end (a read that failed). Take its entry
-/// (`ProcessTable::take_ended`, which re-parents its children, or dooms
-/// them when it was created contained), record the exit in the recent-exits
-/// ring, and begin its teardown, under one hold of the table lock, then stop
-/// it, release its kernel objects and tell memmgr after it; then tear down
-/// what its containment doomed ([`drain_doomed`]). Nothing when the badge is unknown (a destroy or an
-/// earlier event already reaped it).
-pub fn reap_dead(badge: u64, exit_reason: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &Tables)
-{
-    let tail = {
-        let mut state = tables.lock();
-        let Some(entry) = state.table.take_ended(badge, delete_relay)
-        else
-        {
-            return;
-        };
-        let exit_reason = ended_exit_reason(&entry).unwrap_or(exit_reason);
-        state.recent.record(badge, exit_reason, crate::now_ns());
-        let tail = teardown_entry(entry, End::exited(exit_reason), &mut state);
-        drop(state);
-        tail
-    };
-    tail.finish(memmgr_ep, ipc_buf, tables);
-    drain_doomed(memmgr_ep, ipc_buf, tables);
-}
-
-/// Send memmgr the held-back `PROCESS_DIED` of the torn-down
-/// `CREATE_DMA_HOLD` child `badge` (`RELEASE_HOLD`), then drop procmgr's
-/// badged memmgr SEND for it. Returns whether the table kept a reclaim for it.
-pub fn release_hold(badge: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &Tables) -> bool
-{
-    // The hold is taken under the table lock; memmgr is told after it.
-    let held = tables.lock().table.holds_mut().release(badge);
-    let Some(held) = held
-    else
-    {
-        return false;
-    };
-    // The child's teardown may still be stopping it and releasing its page
-    // tables, whose frames the reclaim returns to memmgr's pool.
-    tables.await_teardowns();
-    notify_memmgr_died(memmgr_ep, held.memmgr_badge, ipc_buf);
-    if held.memmgr_send_cap != 0
-    {
-        let _ = syscall::cap_delete(held.memmgr_send_cap);
-    }
-    true
-}
+// ── Calls on memmgr for a process ───────────────────────────────────────────
 
 /// Have memmgr make the range `[va, va + len)` of the process its badge
 /// `memmgr_badge` names resident (`memmgr_labels::MAKE_RESIDENT`), and
@@ -4875,7 +4442,7 @@ const TEARDOWN_WAIT_PAUSE_MS: u64 = 1;
 /// pause of `TEARDOWN_WAIT_PAUSE_MS` while it replies `TEARDOWN_WAIT`; once it
 /// replies the end, the memory is back (services/memmgr/docs/ipc-interface.md
 /// § Label 4). An interrupted call is made again. Idempotent on memmgr's side.
-fn notify_memmgr_died(memmgr_ep: u64, memmgr_badge: u64, ipc_buf: *mut u64)
+pub(crate) fn notify_memmgr_died(memmgr_ep: u64, memmgr_badge: u64, ipc_buf: *mut u64)
 {
     if memmgr_ep == 0 || memmgr_badge == 0
     {
@@ -4904,271 +4471,6 @@ fn notify_memmgr_died(memmgr_ep: u64, memmgr_badge: u64, ipc_buf: *mut u64)
             {}
             Ok(_) | Err(_) => return,
         }
-    }
-}
-
-/// The step of a teardown under the table lock, for the explicit-IPC reap path
-/// ([`destroy_process`]) and the auto-reap path ([`reap_dead`], from
-/// `dispatch_death` and `resync_deaths` in `main.rs`) alike: settle what the
-/// table holds of the child, and return the rest, which runs after the lock
-/// ([`TeardownTail::finish`]).
-///
-/// The caller holds the table lock from the entry's take to the return, and
-/// the work here does not grow with what the child holds: a client chooses
-/// how many capabilities and threads its process has, and every request that
-/// reads the table, and the reaper, wait on this lock. So the child's kernel
-/// objects are released by the tail, and until they are, the table lists the
-/// child as one being torn down (`ProcessTable::list_ending`): a holder of
-/// `LIST_PROCESSES` that no longer finds a process knows that no thread of it
-/// runs. The tail is counted as running (`TableState::teardowns`) from this
-/// hold until its [`TeardownTail::finish`] ends, and a `DESTROY_PROCESS` and a
-/// `RELEASE_HOLD` wait for it ([`destroy_process`], [`release_hold`]).
-///
-/// The memmgr reclaim of a started child created with `CREATE_DMA_HOLD` is
-/// parked in the table's held reclaims instead of sent: a device the child
-/// drove may still be writing its frames, so they return to memmgr only on the creator's
-/// `RELEASE_HOLD` on the child's release token ([`release_hold`];
-/// docs/process-lifecycle.md § Process Death). Its `CSpace` goes as any
-/// child's: a frame a client lent the child for its device stays out of
-/// memmgr's pool through devmgr's DMA-mapping capability instead
-/// (docs/device-management.md § DMA-Safe Teardown).
-///
-/// The end is the exit reason and the event its observers are posted
-/// ([`End`]: `OBSERVE_CAUSE_EXITED` for an end procmgr reaps,
-/// `OBSERVE_CAUSE_DESTROYED` for a destroy that ended a running process, or
-/// the end an `INTERRUPT`'s destroy noted or an `EXIT_AS` stated); the tail
-/// posts it.
-pub fn teardown_entry(mut entry: ProcessEntry, end: End, state: &mut TableState) -> TeardownTail
-{
-    // QUERY_SENDER_IDENTITY answers for the child from here on: its life ends
-    // when the tail has stopped it.
-    if let Some(identity) = entry.app.take()
-    {
-        state
-            .ended_identities
-            .record(entry.badge, entry.created_us, identity);
-    }
-    // memmgr reclaims every memory cap attributed to this child's memmgr
-    // badge after the lock, unless the reclaim is held for the creator's
-    // `RELEASE_HOLD`.
-    let parked = state.table.holds_mut().park(&entry);
-    let job_observers = state.table.settle_jobs(&entry);
-    // The child's handles close, the tree creators minted for it end, and
-    // its hold of its set drops; what they held is returned after the lock.
-    let indexes = state.table.settle_trust(&entry);
-    let freed_sets = state.table.trust_mut().take_freed();
-    state.table.list_ending(&entry);
-    TeardownTail {
-        ticket: state.teardowns.begin(),
-        badge: entry.badge,
-        objects: Objects {
-            aspace: entry.aspace_cap,
-            thread: entry.thread_cap,
-            threads: core::mem::take(&mut entry.threads),
-            revoked: [
-                entry.cspace_cap,
-                entry.aspace_cap,
-                entry.pi_memory_cap,
-                entry.argv_env_memory_cap,
-                entry.tls_memory_cap,
-            ],
-            deleted: [
-                entry.debugger,
-                entry.holds.dump().map_or(0, |dump| dump.watch),
-                entry.end_quiesce(),
-                entry.namespace_override,
-                entry.cwd_override,
-                entry.log_source,
-            ],
-            view: state.table.take_view(entry.badge),
-        },
-        end,
-        reclaim: (!parked).then_some((entry.memmgr_badge, entry.memmgr_send_cap)),
-        relay: entry.relay,
-        end_queue: entry.end_queue,
-        end_correlator: entry.end_correlator,
-        image_ref: entry.image_ref,
-        observers: entry.observers.take(),
-        job_observers,
-        indexes,
-        freed_sets,
-    }
-}
-
-/// What a torn-down child's entry named of its kernel objects and of the
-/// capabilities procmgr held on its behalf, `0` for none
-/// ([`Objects::release`]).
-struct Objects
-{
-    /// The child's address space, held before anything of it is released.
-    aspace: u64,
-    /// The child's main thread.
-    thread: u64,
-    /// The threads it registered, with the pages it paid for them.
-    threads: process_table::ThreadRegistry,
-    /// The other caps whose every copy goes with procmgr's, in the order they
-    /// are released: the `CSpace`, which owns every cap the child held, the
-    /// runtime's own thread caps among them, before the address space, whose
-    /// release walks the page tables; then the `ProcessInfo` page, the argv
-    /// and env region and the TLS block, which no other object references.
-    revoked: [u64; 5],
-    /// The caps procmgr alone holds: the debugger's and the dumper's watch,
-    /// the quiesce notification, the root and cwd caps `CONFIGURE_NAMESPACE`
-    /// installed, left only when the child was destroyed before its start,
-    /// which consumes them, and the log source, whose handle is stale when a
-    /// session's end revoked it.
-    deleted: [u64; 6],
-    /// The view staged for the child and never delivered.
-    view: Option<process_table::view::StagedView>,
-}
-
-impl Objects
-{
-    /// Stop the child's threads, then revoke and delete every object and
-    /// capability. It takes as long as the capabilities the child held make
-    /// it, so it runs with no lock held.
-    ///
-    /// The bound death-notification observers in the child thread's TCB and
-    /// address space are released automatically when the objects are torn
-    /// down by the cap-revokes: no explicit unbind syscall is required.
-    fn release(self)
-    {
-        // The hold stops every thread of the child, those no registration
-        // names among them, so none adds a capability to what the revokes
-        // walk, or sends a request, meanwhile. A space already held, or one
-        // whose end began, refuses it, and the revokes stop its threads in
-        // any case.
-        let _ = syscall::aspace_hold(self.aspace);
-        // Threads first, so the scheduler drops any residual reference to the
-        // aspace before its page tables go: the main thread, then the
-        // registered ones, whose caps, and every copy `ATTACH_PROCESS` handed
-        // out, go with procmgr's.
-        let _ = syscall::cap_revoke_all(self.thread);
-        let _ = syscall::cap_delete(self.thread);
-        release_registry(self.threads);
-        for cap in self.revoked.into_iter().filter(|cap| *cap != 0)
-        {
-            let _ = syscall::cap_revoke_all(cap);
-            let _ = syscall::cap_delete(cap);
-        }
-        for cap in self.deleted.into_iter().filter(|cap| *cap != 0).chain(
-            self.view
-                .iter()
-                .flat_map(process_table::view::StagedView::caps),
-        )
-        {
-            let _ = syscall::cap_delete(cap);
-        }
-    }
-}
-
-/// What a teardown ([`teardown_entry`]) leaves for after the table lock.
-#[must_use]
-pub struct TeardownTail
-{
-    /// The tail's count among the running ones, which its finish ends.
-    ticket: Ticket,
-    badge: u64,
-    objects: Objects,
-    /// The child's end: the exit reason the relay, the end queue and logd
-    /// are posted, and the event its observers are.
-    end: End,
-    /// The child's memmgr badge and procmgr's badged memmgr SEND for it,
-    /// unless its reclaim was parked.
-    reclaim: Option<(u64, u64)>,
-    /// The child's death relay, `0` for none.
-    relay: u64,
-    /// The child's end queue, `0` for none, and the correlator posted to it.
-    end_queue: u64,
-    end_correlator: u64,
-    /// The child's reference to its image object, `0` for none.
-    image_ref: u64,
-    /// The child's observers (`OBSERVE`), taken out of the entry with it, so
-    /// no stop or continue is posted to them after the end.
-    observers: Vec<Observer>,
-    /// The observers of the child's job when the child was its last member
-    /// (`process_table::ProcessTable::settle_jobs`), taken out with the job's
-    /// record, posted the job's end after the child's.
-    job_observers: Vec<Observer>,
-    /// The child's verified-index handles, closed at its end, whose runs lie
-    /// on its account (`process_table::ProcessTable::settle_trust`).
-    indexes: process_table::trust_sets::IndexHolds,
-    /// The runs of the sets whose last holder the end was.
-    freed_sets: Vec<process_table::trust_sets::HeldRun>,
-}
-
-impl TeardownTail
-{
-    /// Stop the child and release its kernel objects ([`Objects::release`]),
-    /// after which the table lists it no longer and its life has ended for
-    /// `QUERY_SENDER_IDENTITY`; notify memmgr to reclaim the child's memory,
-    /// then drop procmgr's badged SEND copy, unless the reclaim was parked;
-    /// then release the child's reference to its image object, the last one releasing the
-    /// object ([`image_cache::release`]), which memmgr frees once no region
-    /// attaches it, a parked reclaim's included; then post the child's end;
-    /// then forward the death to logd. Called with no lock held.
-    ///
-    /// The end goes to the death relay as the entry `(exit_reason, 0)` and to
-    /// the end queue as `(exit_reason, end_correlator)`, the entries a death
-    /// observer bound with those correlators receives, and to each observer
-    /// (`OBSERVE`) as the end's `ObserverEvent` ([`End::observed`]), tagged
-    /// with the observer's correlator, then, when the child was its job's last
-    /// member, to the job's observers as the job's end; each cap is deleted
-    /// after its post. Each is posted here alone, and the teardown
-    /// that leads here takes the entry once, so each receives one post in the
-    /// child's life. They follow the reclaim, so a holder that learns of the
-    /// end finds the child's pages back in memmgr's pool, unless held. A post
-    /// to a full queue is dropped, as the kernel drops a death post.
-    ///
-    /// Last, the tail ends its count in `tables` and wakes the destroys
-    /// waiting on it ([`Tables::end_teardown`]).
-    pub fn finish(self, memmgr_ep: u64, ipc_buf: *mut u64, tables: &Tables)
-    {
-        self.objects.release();
-        // No call of the child's reaches logd after this moment. A failed
-        // read records an end at 0, a span that names no moment.
-        let ended_us = crate::uptime_us().unwrap_or(0);
-        {
-            let mut state = tables.lock();
-            state.table.unlist_ended(self.badge);
-            state.ended_identities.end(self.badge, ended_us);
-        }
-        // The child's index runs come down from procmgr before memmgr
-        // reclaims its account, and the sets it held last go back.
-        for held in self.indexes.iter().flatten()
-        {
-            crate::trust::release_index(held, ipc_buf);
-        }
-        crate::trust::release_sets(&self.freed_sets, memmgr_ep, ipc_buf);
-        if let Some((memmgr_badge, memmgr_send_cap)) = self.reclaim
-        {
-            notify_memmgr_died(memmgr_ep, memmgr_badge, ipc_buf);
-            if memmgr_send_cap != 0
-            {
-                let _ = syscall::cap_delete(memmgr_send_cap);
-            }
-        }
-        image_cache::release(self.image_ref, ipc_buf);
-        for (queue, tag) in [(self.relay, 0), (self.end_queue, self.end_correlator)]
-        {
-            if queue != 0
-            {
-                let entry = syscall::EventEntry {
-                    payload: self.end.reason,
-                    tag,
-                };
-                let _ = syscall::event_post_entry(queue, entry);
-                let _ = syscall::cap_delete(queue);
-            }
-        }
-        for observer in &self.observers
-        {
-            crate::job_control::post(observer, self.end.observed);
-            let _ = syscall::cap_delete(observer.queue);
-        }
-        crate::job_control::post_job_end(&self.job_observers);
-        forward_death_to_logd(self.badge, self.end.reason);
-        tables.end_teardown(self.ticket);
     }
 }
 

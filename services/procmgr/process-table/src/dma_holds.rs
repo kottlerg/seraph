@@ -11,6 +11,11 @@
 //! `procmgr_labels::RELEASE_HOLD` on the child's release token: a device the
 //! child drove may still be writing the child's frames until the creator has
 //! confirmed its DMA stopped (`docs/process-lifecycle.md` § Process Death).
+//! A `RELEASE_HOLD` only marks: before the teardown has taken the child it
+//! disarms the child, whose teardown then reclaims it as any other
+//! ([`crate::ProcessTable::release_hold`]), and after it, it marks the record,
+//! which a teardown thread takes once the child's kernel objects are released
+//! (`crate::teardowns`).
 //! [`DmaHolds`] keeps the held records and reserves the room for each when
 //! its child is armed, so the teardown that parks a record never allocates.
 //! The request gate serves `RELEASE_HOLD` on a release token alone
@@ -26,6 +31,7 @@ use ipc::badge::{Badge, Rights};
 use ipc::procmgr_labels::RELEASE_TOKEN;
 
 use crate::ProcessEntry;
+use crate::jobs::TreeAttrs;
 
 /// The badge of the release token procmgr derives for the held child
 /// `badge`: kind `procmgr_labels::RELEASE_TOKEN` with no rights over the
@@ -56,6 +62,26 @@ pub struct HeldReclaim
     /// procmgr's slot of the child's badged memmgr SEND, deleted after the
     /// `PROCESS_DIED` round trip; zero when there is none.
     pub memmgr_send_cap: u64,
+    /// The child's tree, whose turn the reclaim takes (`crate::teardowns`).
+    pub tree: u64,
+    /// The attributes of the child's tree.
+    pub attrs: TreeAttrs,
+    /// The creator's `RELEASE_HOLD` came.
+    released: bool,
+    /// The child's teardown has ended, so its page tables no longer map the
+    /// frames the reclaim returns.
+    settled: bool,
+}
+
+impl HeldReclaim
+{
+    /// Whether a teardown thread may take the record: it was released, and
+    /// the child's teardown has ended.
+    #[must_use]
+    pub const fn ready(&self) -> bool
+    {
+        self.released && self.settled
+    }
 }
 
 /// The held reclaims, with room reserved for every armed child's.
@@ -97,6 +123,13 @@ impl DmaHolds
         Ok(())
     }
 
+    /// Give back the room [`Self::arm`] reserved for one child, which is no
+    /// longer armed.
+    pub(crate) fn disarm(&mut self)
+    {
+        self.armed = self.armed.saturating_sub(1);
+    }
+
     /// Settle the reclaim of `entry`, a child just taken out of the table
     /// for its teardown. Returns `true` when the reclaim is held: the entry
     /// was armed and its child started, so a device it drove may still reach
@@ -109,7 +142,7 @@ impl DmaHolds
         {
             return false;
         }
-        self.armed = self.armed.saturating_sub(1);
+        self.disarm();
         if !entry.started
         {
             return false;
@@ -119,15 +152,45 @@ impl DmaHolds
             badge: entry.badge,
             memmgr_badge: entry.memmgr_badge,
             memmgr_send_cap: entry.memmgr_send_cap,
+            tree: entry.tree.id,
+            attrs: entry.tree.attrs,
+            released: false,
+            settled: false,
         });
         true
     }
 
-    /// Take the held record of the child `badge`, which a `RELEASE_HOLD`
-    /// names, for its `PROCESS_DIED`: `None` when no record is held for it,
-    /// since it is live, was never armed, was released already, or never
-    /// existed.
-    pub fn release(&mut self, badge: u64) -> Option<HeldReclaim>
+    /// Mark the held record of the child `badge`, which a `RELEASE_HOLD`
+    /// names, released. Returns `false` when no record is held for it, since
+    /// it is live, was never armed or never existed, or when it was released
+    /// already.
+    pub fn release(&mut self, badge: u64) -> bool
+    {
+        self.held
+            .iter_mut()
+            .find(|r| r.badge == badge && !r.released)
+            .map(|r| r.released = true)
+            .is_some()
+    }
+
+    /// Mark the held record of the child `badge`, if one is held, settled:
+    /// its teardown has ended.
+    pub(crate) fn settle(&mut self, badge: u64)
+    {
+        if let Some(r) = self.held.iter_mut().find(|r| r.badge == badge)
+        {
+            r.settled = true;
+        }
+    }
+
+    /// The records a teardown thread may take ([`HeldReclaim::ready`]).
+    pub(crate) fn ready(&self) -> impl Iterator<Item = &HeldReclaim>
+    {
+        self.held.iter().filter(|r| r.ready())
+    }
+
+    /// Take the held record of the child `badge` for its `PROCESS_DIED`.
+    pub(crate) fn take(&mut self, badge: u64) -> Option<HeldReclaim>
     {
         let at = self.held.iter().position(|r| r.badge == badge)?;
         Some(self.held.swap_remove(at))
@@ -206,6 +269,8 @@ mod tests
             parent: 0,
             contained: false,
             doomed: false,
+            turn: 0,
+            end: None,
             relay: 0,
             unanswered: false,
             end_queue: 0,
@@ -233,26 +298,47 @@ mod tests
         let mut holds = DmaHolds::new();
         assert!(!holds.park(&entry(7, false, true)));
         assert!(holds.is_empty());
-        assert_eq!(holds.release(7), None);
+        assert!(!holds.release(7));
     }
 
+    // Defect caught: a record a teardown thread takes before its creator's
+    // release, so a device still writes frames memmgr gave to another; or
+    // before the child's teardown ended, so its page tables still map them; or
+    // a second release accepted.
     #[test]
-    fn an_armed_started_child_is_held_until_released_once()
+    fn an_armed_started_child_is_held_until_released_once_and_torn_down()
     {
-        let mut holds = DmaHolds::new();
-        holds.arm().unwrap();
-        assert!(holds.park(&entry(7, true, true)));
-        assert!(holds.holds(7));
-        assert_eq!(
-            holds.release(7),
-            Some(HeldReclaim {
-                badge: 7,
-                memmgr_badge: 7 ^ 0xFF,
-                memmgr_send_cap: 41,
-            })
-        );
-        assert!(!holds.holds(7));
-        assert_eq!(holds.release(7), None);
+        let ready = |holds: &DmaHolds| holds.ready().map(|r| r.badge).collect::<Vec<_>>();
+        for release_first in [true, false]
+        {
+            let mut holds = DmaHolds::new();
+            holds.arm().unwrap();
+            assert!(holds.park(&entry(7, true, true)));
+            assert!(holds.holds(7));
+            if release_first
+            {
+                assert!(holds.release(7));
+            }
+            else
+            {
+                holds.settle(7);
+            }
+            assert_eq!(ready(&holds), []);
+            if release_first
+            {
+                holds.settle(7);
+            }
+            else
+            {
+                assert!(holds.release(7));
+            }
+            assert!(!holds.release(7));
+            assert_eq!(ready(&holds), [7]);
+            let taken = holds.take(7).unwrap();
+            assert_eq!((taken.memmgr_badge, taken.memmgr_send_cap), (7 ^ 0xFF, 41));
+            assert!(!holds.holds(7));
+            assert!(!holds.release(7));
+        }
     }
 
     #[test]
@@ -287,9 +373,11 @@ mod tests
         // must not let the reap free the frames.
         let mut holds = DmaHolds::new();
         holds.arm().unwrap();
-        assert_eq!(holds.release(7), None);
+        assert!(!holds.release(7));
         assert!(holds.park(&entry(7, true, true)));
-        holds.release(7).unwrap();
+        holds.settle(7);
+        assert_eq!(holds.ready().count(), 0);
+        assert!(holds.release(7));
     }
 
     #[test]
@@ -319,7 +407,13 @@ mod tests
             holds.arm().unwrap();
             assert!(holds.park(&entry(badge, true, true)));
         }
-        assert_eq!(holds.release(2).map(|r| r.badge), Some(2));
+        assert!(holds.release(2));
+        for badge in 1..=5
+        {
+            holds.settle(badge);
+        }
+        assert_eq!(holds.ready().map(|r| r.badge).collect::<Vec<_>>(), [2]);
+        assert_eq!(holds.take(2).map(|r| r.badge), Some(2));
         for badge in [1, 3, 4, 5]
         {
             assert!(holds.holds(badge));

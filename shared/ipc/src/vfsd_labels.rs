@@ -42,7 +42,8 @@ pub use crate::session_minter::{Minter, OwnerId, SessionId};
 pub const MOUNT: u64 = 10;
 /// Unmount the filesystem mounted at a path, which then falls through
 /// to the root filesystem's directory of the same name
-/// (`services/vfsd/docs/vfs-ipc-interface.md` § Label 11).
+/// (`services/vfsd/docs/vfs-ipc-interface.md` § Label 11). `/data/owners`
+/// alone does not: it is sealed, and stays an empty directory.
 ///
 /// Request, on a badge carrying [`MOUNT_AUTHORITY`]: `data[0]` = path
 /// length, `data[1..]` = path bytes ([`decode_unmount`]);

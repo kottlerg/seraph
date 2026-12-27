@@ -418,7 +418,7 @@ fn push_windows(ev: &mut Evaluator<'_>, devmgr: &Devmgr, b: Bridge)
 /// Evaluate the `_PRT` of `node`, a host bridge or a PCI-to-PCI bridge, in
 /// the model selected now and push it as `mode`, under `(segment, bus,
 /// bridge)`: the host bridge's segment and bus and `PRT_TABLE`'s
-/// `data[4]`, `PRT_ROOT_BUS` or the PCI-to-PCI bridge's address.
+/// `data[3]`, `PRT_ROOT_BUS` or the PCI-to-PCI bridge's address.
 fn push_routes(
     ev: &mut Evaluator<'_>,
     devmgr: &Devmgr,

@@ -16,9 +16,11 @@
 # `restart = on_failure`: svcmgr re-creates timed from `/system/services/timed`
 # and re-serves a fresh RECV on the persistent endpoint, so a client cap
 # cached against the published `timed` name survives a crash-restart.
-# `critical = no`: a dead timed leaves `SystemTime::now()` returning
-# UNIX_EPOCH but does not break the system; logged and left inactive once
-# the restart budget is spent.
+# `critical = no`: a dead timed does not break the system; it is logged and
+# left inactive once the restart budget is spent. Its endpoint outlives it, so
+# from then on a `SystemTime::now()` that calls it waits for good, or until its
+# thread's call deadline, as a call on any service that is down does
+# (services/svcmgr/docs/restart-protocol.md).
 # `argv = timed` names the process for procmgr's LIST_PROCESSES, through
 # which svctest's timed_rtc_restart phase finds and kills it; timed reads
 # no argument.

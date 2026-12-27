@@ -16,7 +16,20 @@ use ipc::serve::{Reply, next_request};
 use ipc::timed_labels::Op;
 use ipc::{IpcMessage, rtc_errors, rtc_labels, timed_errors, timed_labels};
 use std::os::seraph::startup_info;
+use std::time::{Duration, Instant};
 use syscall_abi::SystemInfoType;
+
+/// The bound on devmgr's answers to the whole walk of the `rtc` class. An
+/// honest answer can be slow: a query that finds no driver waits for devmgr's
+/// drivers-directory pass and its settle. The bound is above a listing of the
+/// directory and a settle that both run to their own bounds (devmgr's
+/// `LIST_TIMEOUT`, 30 s, and `SETTLE_TIMEOUT`, 10 s).
+const RTC_RESOLVE_BOUND: Duration = Duration::from_secs(60);
+
+/// The bound on the RTC driver's answer to the one read of its clock. A
+/// driver answers in milliseconds, and one whose clock is stuck answers
+/// `READ_FAILED` once its bounded attempts are spent.
+const RTC_READ_TIMEOUT_MS: u32 = 5_000;
 
 // ── Bootstrap ──────────────────────────────────────────────────────────────
 
@@ -49,16 +62,33 @@ fn bootstrap_caps(creator_endpoint: u64, ipc_buf: *mut u64) -> Option<BootCaps>
 
 // ── RTC query ──────────────────────────────────────────────────────────────
 
+/// Read the clock of the RTC driver behind `rtc_cap`: microseconds since the
+/// Unix epoch. `None`, logged, when the driver gives no time: it refused, its
+/// reply is none the protocol allows, or it did not answer within
+/// [`RTC_READ_TIMEOUT_MS`].
 fn query_rtc(rtc_cap: u64, ipc_buf: *mut u64) -> Option<u64>
 {
     let request = IpcMessage::new(rtc_labels::RTC_GET_EPOCH_TIME);
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    let reply = unsafe { ipc::ipc_call(rtc_cap, &request, ipc_buf) }.ok()?;
-    if reply.label != rtc_errors::SUCCESS
+    let reply =
+        match unsafe { ipc::ipc_call_timeout(rtc_cap, &request, ipc_buf, RTC_READ_TIMEOUT_MS) }
+        {
+            Ok(reply) => reply,
+            Err(e) =>
+            {
+                std::os::seraph::log!(warn: "RTC read failed, err={e}");
+                return None;
+            }
+        };
+    match ipc::reply::take::<1, 0>(&reply, &[rtc_errors::READ_FAILED])
     {
-        return None;
+        Ok(([rtc_us], [])) => Some(rtc_us),
+        Err(fault) =>
+        {
+            std::os::seraph::log!(warn: "RTC read failed, {fault}");
+            None
+        }
     }
-    Some(reply.word(0))
 }
 
 // ── Service loop ───────────────────────────────────────────────────────────
@@ -131,24 +161,35 @@ fn service_loop(service_ep: u64, ipc_buf: *mut u64, offset: Option<u64>) -> !
 // ── Entry ──────────────────────────────────────────────────────────────────
 
 /// Resolve the RTC driver's SEND through `rtc_class`, the `rtc` class SEND:
-/// the class's first live driver (`ipc::first_device`), which passes an
-/// ordinal devmgr answers `WITHDRAWN`. devmgr serves a restarted driver at
-/// the class's next ordinal, so a timed started after an RTC driver restart
-/// finds the new instance there. Returns `0` when devmgr replies anything
-/// other than success (no RTC driver served, a refused request).
-fn resolve_rtc_cap(rtc_class: u64, ipc_buf: *mut u64) -> u64
+/// the class's first live driver (`ipc::first_device_from_within`), which
+/// passes an ordinal devmgr answers `WITHDRAWN`. devmgr serves a restarted
+/// driver at the class's next ordinal, so a timed started after an RTC driver
+/// restart finds the new instance there. `None`, logged, when devmgr serves
+/// no RTC driver, refuses, or does not give one within [`RTC_RESOLVE_BOUND`].
+fn resolve_rtc_cap(rtc_class: u64, ipc_buf: *mut u64) -> Option<u64>
 {
-    if rtc_class == 0
-    {
-        return 0;
-    }
+    let start = Instant::now();
+    let left = || {
+        let left = RTC_RESOLVE_BOUND.saturating_sub(start.elapsed());
+        u32::try_from(left.as_millis()).ok()
+    };
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    unsafe { ipc::first_device(rtc_class, ipc_buf) }.unwrap_or(0)
+    match unsafe { ipc::first_device_from_within(rtc_class, 0, ipc_buf, left) }
+    {
+        Ok((_, cap)) => Some(cap),
+        Err(e) =>
+        {
+            std::os::seraph::log!(warn: "no RTC driver, {e}");
+            None
+        }
+    }
 }
 
 /// Resolve the RTC via devmgr and compute the wall-clock offset.
 /// Returns `None` if any step fails (devmgr unreachable, no RTC, RTC
-/// read error); the service then runs in `WALL_CLOCK_UNAVAILABLE` mode.
+/// read error, an answer that does not come within its bound); the service
+/// then runs in `WALL_CLOCK_UNAVAILABLE` mode. No server it asks here can
+/// keep it from its service loop.
 ///
 /// Brackets the RTC IPC with two `ElapsedUs` reads so the kernel-side
 /// moment of the RTC sample is approximated as the midpoint of the
@@ -156,11 +197,7 @@ fn resolve_rtc_cap(rtc_class: u64, ipc_buf: *mut u64) -> u64
 /// most of the IPC-roundtrip bias from the resulting offset.
 fn compute_offset(rtc_class: u64, ipc_buf: *mut u64) -> Option<u64>
 {
-    let rtc_cap = resolve_rtc_cap(rtc_class, ipc_buf);
-    if rtc_cap == 0
-    {
-        return None;
-    }
+    let rtc_cap = resolve_rtc_cap(rtc_class, ipc_buf)?;
     let kernel_pre = kernel_elapsed_us();
     let rtc_us = query_rtc(rtc_cap, ipc_buf);
     let kernel_post = kernel_elapsed_us();

@@ -343,7 +343,8 @@ services/svctest/
         │                      #   the floor, a second read applying nothing
         ├── oom.rs             # Out-of-memory policy: memhog filled until oomd stops it, a
         │                      #   stop source's job stopped first, a held write resumed
-        ├── timed.rs           # `SystemTime::now()` through svcmgr and timed; a timed started
+        ├── timed.rs           # `SystemTime::now()` through svcmgr and timed; a timed whose RTC
+        │                      #   driver never answers it serves, no wall clock; a timed started
         │                      #   after the RTC driver's restart serves the wall clock; the
         │                      #   RTC driver's create refused under memory pressure, retried
         ├── fair_load.rs       # timed and logd calls with no load, then under seven CPU-bound
@@ -639,7 +640,14 @@ the kill; once the window has ended, devmgr serving the retried driver at the `r
 ordinal on `caps[19]` within 90 s, before the next phase kills it, since devmgr restarts no driver
 that dies before its batch settles and serves it, and that driver a new process; and devmgr's line
 for a retry of its create ([devmgr
-responsibilities](../devmgr/docs/responsibilities.md#create-retry)). The `timed_rtc_restart` phase
+responsibilities](../devmgr/docs/responsibilities.md#create-retry)). The `timed_rtc_answer` phase
+uses no seed: it starts three instances of timed's binary of its own, one after another, serves each
+its bootstrap round, a service endpoint and an `rtc` class SEND of the phase's, and answers its
+`QUERY_DEVICE` with a SEND on an endpoint the phase serves as the RTC driver. The first driver never
+receives timed's `RTC_GET_EPOCH_TIME`: timed must then answer `GET_WALL_TIME`
+`WALL_CLOCK_UNAVAILABLE`, once its bound on the driver's answer has passed. The second answers with
+a capability beside the time, which timed must take as no answer, and the third with the time alone,
+which timed must serve. The `timed_rtc_restart` phase
 kills the RTC driver (`cmos-rtc` on x86-64, `goldfish-rtc` on riscv64) through `caps[33]` and waits
 for devmgr's restart of it, then kills timed (its recipe's `argv = timed` names it), and requires
 `SystemTime::now()` to give a time between 2024 and 2100 again within 30 s: the restarted timed

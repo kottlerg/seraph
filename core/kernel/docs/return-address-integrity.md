@@ -152,8 +152,11 @@ Features (FWFT) extension, as § Verification Record cites them.
   emits `sspush ra` in the prologue of each function that saves `ra`, and `sspopchk ra` after it
   reloads it. A function that never writes `ra` to memory gets neither, since its return address
   never leaves the register. The target features make Zimop and Zcmop required on riscv64: a hart
-  without them takes an illegal-instruction exception at the first such encoding. RVA23 mandates
-  both, so the requirement excludes no hardware inside the floor. The kernel's own assembly writes
+  without them takes an illegal-instruction exception at the first such encoding, so the bootloader
+  refuses the boot unless the firmware names both for every hart
+  ([docs/platform-requirements.md](../../../docs/platform-requirements.md#boot-time-feature-gate)
+  § Boot-Time Feature Gate). RVA23 mandates both, so the requirement excludes no hardware inside the
+  floor. The kernel's own assembly writes
   the instructions as their encodings.
 - **Image check.** `cargo xtask build` decodes each function of the linked kernel and follows every
   path through it (`xtask/src/shadow_stack_check.rs`). It fails the build unless each path that

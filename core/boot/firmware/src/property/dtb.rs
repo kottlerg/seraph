@@ -380,7 +380,7 @@ pub(crate) fn compatible_step_holds<'a, const D: usize>(
     step
 }
 
-/// The `HART_CAP_*` bits of the extensions the CPU node `cpu`'s
+/// The [`HART_CAP_NAMES`] bits of the extensions the CPU node `cpu`'s
 /// `riscv,isa-extensions` list or `riscv,isa` string names.
 fn cpu_caps(cpu: &Cpu<'_>) -> u64
 {

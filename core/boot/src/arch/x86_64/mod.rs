@@ -228,19 +228,30 @@ pub unsafe fn negotiate_paging(
 /// on this architecture. Fields left zero cause the kernel to fall back
 /// to its compiled-in defaults.
 ///
+/// # Errors
+/// None: riscv64's refuses a hart whose firmware does not report an extension
+/// the kernel image needs, and the x86-64 kernel checks its own CPU
+/// (docs/platform-requirements.md § Boot-Time Feature Gate).
+///
 /// # Safety
 /// As [`TableMap::view`] for the tables `tables` bounds.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Result signature is the cross-arch contract with the riscv64 hook, which refuses a \
+              hart whose firmware does not report an extension the image needs"
+)]
 pub unsafe fn populate_kernel_mmio(
     firmware: &FirmwareInfo,
     tables: TableMap<'_>,
     km: &mut KernelMmio,
-)
+) -> Result<(), BootError>
 {
     // SAFETY: caller contract.
     if let Some(acpi) = unsafe { Acpi::new(tables, firmware.acpi_rsdp) }
     {
         acpi_kernel_mmio::parse_kernel_mmio(&acpi, km);
     }
+    Ok(())
 }
 
 /// Returns 0: x86-64 has no UART MMIO region to identity-map.

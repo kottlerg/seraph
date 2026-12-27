@@ -372,8 +372,9 @@ firmware memory map that violates the UEFI contract (`InvalidMemoryMap`), a memo
 its entry array on every run of steps 6 and 7 (`MemoryMapKeptGrowing`,
 [memory-map.md](memory-map.md) § Sizing the Entry Array), in step 6 a range to map that runs past
 the end of the address space (`MapAddressRange`), and, in step 9, a `reclaim_ranges` overflow
-(`ReclaimRangesOverflow`, unreachable while the compile-time entry count holds); the source is the
-authority on the variant list and payloads.
+(`ReclaimRangesOverflow`, unreachable while the compile-time entry count holds) and, on RISC-V, an
+extension the kernel image needs that the firmware does not report for every hart
+(`ExtensionNotReported`, naming it); the source is the authority on the variant list and payloads.
 
 The top-level `efi_main` propagates every `BootError` to a single fatal handler
 (`error::fatal_error`) that reports the error and halts; it needs no boot service, so

@@ -8,10 +8,10 @@
 //! Writes the first `ns16550a` node's window into [`KernelMmio::uart_base`]
 //! / `uart_size`, the supervisor-level AIA controllers into
 //! [`KernelMmio::aplics`] and [`KernelMmio::imsic`], and the non-MMIO hart
-//! facts [`KernelMmio::timebase_freq`] and [`KernelMmio::hart_caps`] from
-//! the `/cpus` nodes. Runs only for fields the caller left zero
-//! (`hart_caps` bits are only ever set), so an earlier ACPI pass's values
-//! take precedence.
+//! fact [`KernelMmio::timebase_freq`] from the `/cpus` nodes, which also give
+//! the extension bits the caller makes [`KernelMmio::hart_caps`] of. Fills
+//! only fields the caller left zero, so an earlier ACPI pass's values take
+//! precedence.
 //!
 //! The tree reaches it as a [`Tree`] over the blob
 //! [`crate::tables::device_tree`] views through the memory map;
@@ -28,13 +28,13 @@ use crate::bprintln;
 /// - The supervisor-level `riscv,aplic` and `riscv,imsics` nodes
 ///   ([`Tree::aia`]) → `aplics` (every domain, numbered as
 ///   `abi/boot-protocol/README.md` § riscv64 Interrupt Ids says), `imsic`.
-/// - `/cpus` nodes ([`Tree::hart_caps`]) → `timebase_freq` and the
-///   `HART_CAP_*` bits every enabled hart advertises (Sstc, Svpbmt, Svinval,
-///   Svnapot, Ssaia, Zawrs, Zicfiss).
+/// - `/cpus` nodes ([`Tree::hart_caps`]) → `timebase_freq`, and the bits
+///   returned: those of the `boot_firmware::isa::HART_CAP_NAMES` extensions
+///   every enabled hart advertises.
 ///
 /// A field already populated by a prior pass is left untouched; the caller
 /// runs higher-authority sources (ACPI) first when both are available.
-pub fn parse_kernel_mmio(tree: &Tree<'_>, km: &mut KernelMmio)
+pub fn parse_kernel_mmio(tree: &Tree<'_>, km: &mut KernelMmio) -> u64
 {
     if km.uart_base == 0
         && let Some((base, size)) = tree.uart()
@@ -65,5 +65,5 @@ pub fn parse_kernel_mmio(tree: &Tree<'_>, km: &mut KernelMmio)
     {
         km.timebase_freq = timebase_freq;
     }
-    km.hart_caps |= caps;
+    caps
 }

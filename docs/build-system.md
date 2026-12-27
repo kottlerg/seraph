@@ -832,12 +832,13 @@ extension outside the floor fails in it. QEMU's generic `rv64` model leaves out 
 extensions (Zicond, Zimop, Zcmop, Zfhmin, Zvbb and Supm among them) and adds others (Zbc, Svvptc,
 Svadu). The kernel requires part of the set and refuses to boot without it: the supervisor paging
 extensions (Svpbmt, Svinval, Svnapot), Sstc, and Ssstateen, whose `sstateen0` it writes on every
-hart. The model implements Ssstateen with Smstateen, so the hart has the M-mode state-enable CSRs
-too, and the bundled OpenSBI grants S-mode `sstateen0` and `senvcfg` (`mstateen0.SE0` and
-`mstateen0.ENVCFG`) on a hart that has them, and the AIA CSRs (`mstateen0.CSRIND` and
-`mstateen0.IMSIC`) on a hart with Smaia. AIA is outside the profile: `ssaia=on`, with the machine's
-APLIC and IMSIC, is what the kernel's interrupt initialisation requires, and `smaia=on` what the
-firmware's machine-level IMSIC use needs.
+hart; the bootloader refuses a hart whose firmware tables do not name Zimop and Zcmop. The model
+implements Ssstateen with Smstateen, so the hart has the M-mode state-enable CSRs too, and the
+bundled OpenSBI grants S-mode `sstateen0` and `senvcfg` (`mstateen0.SE0` and `mstateen0.ENVCFG`) on
+a hart that has them, and the AIA CSRs (`mstateen0.CSRIND` and `mstateen0.IMSIC`) on a hart with
+Smaia. AIA is outside the profile: `ssaia=on`, with the machine's APLIC and IMSIC, is what the
+kernel's interrupt initialisation requires, and `smaia=on` what the firmware's machine-level IMSIC
+use needs.
 `aclint=on` gives the machine the ACLINT in place of the SiFive CLINT, and under AIA QEMU builds
 only the ACLINT's MTIMER, so the machine has no MSWI and the IMSIC is the bundled OpenSBI's only
 IPI device, as on an AIA platform. With both an MSWI and an IMSIC, OpenSBI (from its commit

@@ -8,11 +8,10 @@
 //! Reads the MADT's APLIC, IMSIC and RINTC structures (types 0x1A, 0x19,
 //! 0x18) into [`KernelMmio::aplics`] and [`KernelMmio::imsic`], the SPCR's
 //! UART into [`KernelMmio::uart_base`] and `uart_size`, and the RHCT into
-//! the non-MMIO hart facts [`KernelMmio::timebase_freq`] and
-//! [`KernelMmio::hart_caps`]. Fields already non-zero are left untouched so
-//! a caller that has run an earlier pass (currently: none; reserved for future
-//! higher-authority sources) wins; `hart_caps` bits are only ever set, never
-//! cleared.
+//! the non-MMIO hart fact [`KernelMmio::timebase_freq`] and the extension
+//! bits the caller makes [`KernelMmio::hart_caps`] of. Fields already non-zero
+//! are left untouched so a caller that has run an earlier pass (currently:
+//! none; reserved for future higher-authority sources) wins.
 //!
 //! The tables reach it as slices [`crate::tables::Acpi`] views through the
 //! memory map; `boot_firmware::acpi` decodes them. Only the RISC-V-specific
@@ -44,13 +43,13 @@ pub fn spcr_uart_base(acpi: &Acpi<'_, '_>) -> Option<u64>
 /// - The SPCR ([`spcr_uart_base`]) → `km.uart_base`; `km.uart_size` is the
 ///   ns16550a conventional [`NS16550A_MMIO_SIZE`] (0x100), since SPCR
 ///   carries no size.
-/// - The RHCT ([`rhct_hart_caps`]) → `km.timebase_freq` and the
-///   `HART_CAP_*` bits every hart's ISA string names (Sstc, Svpbmt, Svinval,
-///   Svnapot, Ssaia, Zawrs, Zicfiss).
+/// - The RHCT ([`rhct_hart_caps`]) → `km.timebase_freq`, and the bits
+///   returned: those of the `boot_firmware::isa::HART_CAP_NAMES` extensions
+///   every hart's ISA string names, zero without an RHCT.
 ///
 /// Fields the caller left non-zero are preserved; fields left zero are
 /// populated when the corresponding table is present.
-pub fn parse_kernel_mmio(acpi: &Acpi<'_, '_>, km: &mut KernelMmio)
+pub fn parse_kernel_mmio(acpi: &Acpi<'_, '_>, km: &mut KernelMmio) -> u64
 {
     if let Some(madt) = acpi.table(*b"APIC")
     {
@@ -69,7 +68,7 @@ pub fn parse_kernel_mmio(acpi: &Acpi<'_, '_>, km: &mut KernelMmio)
     {
         km.timebase_freq = timebase_freq;
     }
-    km.hart_caps |= caps;
+    caps
 }
 
 /// Write the MADT's supervisor-level APLIC domains and IMSIC layout

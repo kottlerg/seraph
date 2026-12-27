@@ -33,7 +33,8 @@ It provides:
   ACPI tables' seeds (`acpi_table_seeds`).
 - **The CPU placement** (`cpus`): the boot protocol's `cpu_ids` array, BSP first
   (`place_cpu_ids`, `record_cpu_id`, `cpu_id_capacity`).
-- **The ISA string** (`isa`): the RISC-V extensions a hart's ISA string names.
+- **The ISA string** (`isa`): the RISC-V extensions a hart's ISA string names, and which of those
+  every kernel image needs a firmware does not report (`unreported_image_ext`).
 - **The NUMA topology** (`numa`): the SRAT's CPU and memory affinities (`srat_affinities`,
   `srat_cpu_domains`, `srat_ranges`), the SLIT's distances (`slit_distance`), and the build of
   the boot protocol's NUMA arrays from either source, a device tree's or the SRAT's (`build`):

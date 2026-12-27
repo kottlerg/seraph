@@ -823,10 +823,10 @@ service executes as built, since procmgr verified it.
   service's word, so any release of the app that verifies under a root the process tree trusts, an
   older one included, can run as the leader, wherever its bytes come from.
 - A client of a server it does not trust does not everywhere delete the capabilities of a reply it
-  does not take, so such a server can fill the client's `CSpace` (recorded in
-  [#2657](https://github.com/kottlerg/seraph/issues/2657),
-  [#2658](https://github.com/kottlerg/seraph/issues/2658) and
-  [#2666](https://github.com/kottlerg/seraph/issues/2666)).
+  does not take, so such a server can fill the client's `CSpace`
+  ([#2657](https://github.com/kottlerg/seraph/issues/2657),
+  [#2666](https://github.com/kottlerg/seraph/issues/2666),
+  [#2658](https://github.com/kottlerg/seraph/issues/2658)).
 - Some decoders of a fatal service's input carry no property, fuzz target or proof, against rule
   (1). Many handlers of memmgr read words of their requests themselves, outside the decoders rule
   (1) names: `REGISTER_REGION`'s range, protection and flags and, through

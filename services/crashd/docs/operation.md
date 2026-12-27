@@ -450,7 +450,7 @@ deadline of the same 2 s, so a write that waits on a stuck driver does not stop 
 faults and ending holds.
 
 The lines that follow the decline have one call deadline for all of them, 5 s (`OWED_BOUND`), as
-long as the log library waits for one call to be answered (`LOG_CALL_TIMEOUT_MS`,
+long as the log library waits for one message to be taken (`LOG_CALL_TIMEOUT_MS`,
 [shared/log](../../../shared/log/README.md)). A line logd refuses there past crashd's window is sent
 again after the retry hint, which logd clamps to `SINK_STALL_MS`, 1 s, while the deadline has room,
 and a line whose call failed is sent again every 20 ms (`OWED_POLL`), each until the deadline. A

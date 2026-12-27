@@ -599,10 +599,10 @@ service executes as built, since procmgr verified it.
   (`FILE_OP_BOUND_MS` in `services/svcmgr/svc-defs/src/file_ops.rs`; a listing also ends at
   `MAX_DIR_ENTRIES` entries, `services/svcmgr/svc-defs/src/unnamed.rs`), its `SHUTDOWN`
   (`SHUTDOWN_ANSWER_TIMEOUT_MS` in `shared/ipc/src/pwrmgr_labels.rs`) and its emergency writes to
-  the serial driver (`services/svcmgr/src/emergency.rs`), and every log call (`LOG_CALL_TIMEOUT_MS`
-  in `shared/log/src/lib.rs`). procmgr also gives each request that waits on a server its sender
-  chose one deadline in all: a file create or a verified read (`file_deadline` in
-  `services/procmgr/process-table/src/client_waits.rs`), an app's or a signed statement's request
+  the serial driver (`services/svcmgr/src/emergency.rs`), and every log message
+  (`LOG_CALL_TIMEOUT_MS` in `shared/log/src/lib.rs`). procmgr also gives each request that waits on
+  a server its sender chose one deadline in all: a file create or a verified read (`file_deadline`
+  in `services/procmgr/process-table/src/client_waits.rs`), an app's or a signed statement's request
   (`APP_REQUEST_DEADLINE_MS` in `services/procmgr/process-table/src/app_read.rs`), and a capture's
   calls on its account (`ACCOUNT_WAIT_MS` in `services/procmgr/src/snapshot.rs`), and it waits on
   the swap service, before it holds the target and under the hold, for a time of its own
@@ -667,8 +667,10 @@ service executes as built, since procmgr verified it.
   lookup, listing, `NS_STAT` and re-mint replies by the decoders of
   `shared/namespace-protocol/src/client.rs`, which the runtime's walks and listings also run, its
   unmount and session endpoint replies by `unmount_reply` and `endpoint_reply` in
-  `shared/ipc/src/fs_labels.rs`, a memory grant's by `memmgr_grant_layout`, and every other by the
-  reply gate, `take` and `take_items` in `shared/ipc/src/reply.rs`.
+  `shared/ipc/src/fs_labels.rs`, a memory grant's by `memmgr_grant_layout`, logd's answer to a log
+  message by `StreamAnswer::take` in `shared/ipc/src/stream_labels.rs` and to a flush by
+  `FlushAnswer::take` in `shared/ipc/src/log_flush.rs`, and every other by the reply gate, `take`,
+  `take_items` and, for a reply that carries no capability, `capless` in `shared/ipc/src/reply.rs`.
 
 **Fuzz targets and proof harnesses.**
 
@@ -830,7 +832,8 @@ service executes as built, since procmgr verified it.
   older one included, can run as the leader, wherever its bytes come from.
 - A client of a server it does not trust does not everywhere delete the capabilities of a reply it
   does not take, so such a server can fill the client's `CSpace`
-  ([#2646](https://github.com/kottlerg/seraph/issues/2646),
+  ([#2657](https://github.com/kottlerg/seraph/issues/2657),
+  [#2666](https://github.com/kottlerg/seraph/issues/2666),
   [#2658](https://github.com/kottlerg/seraph/issues/2658)).
 - Some decoders of a fatal service's input carry no property, fuzz target or proof, against rule
   (1). Many handlers of memmgr read words of their requests themselves, outside the decoders rule

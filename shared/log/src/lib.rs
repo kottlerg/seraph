@@ -73,13 +73,12 @@ use ipc::{
     log_query::SLOT_NAME_MAX,
     log_record::RecordWriter,
     stream_labels::{
-        CRASH_REPORT_ENDED, LEVEL_ALERT, LEVEL_CRITICAL, LEVEL_DEBUG, LEVEL_EMERGENCY, LEVEL_ERROR,
-        LEVEL_INFO, LEVEL_NOTICE, LEVEL_WARN, NAME_REFUSED, NAME_UNKNOWN, SENDER_NAMED,
-        STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME, WINDOW_FULL, length_bits, length_of,
-        level_bits, level_or_info, with_age, with_length,
+        LEVEL_ALERT, LEVEL_CRITICAL, LEVEL_DEBUG, LEVEL_EMERGENCY, LEVEL_ERROR, LEVEL_INFO,
+        LEVEL_NOTICE, LEVEL_WARN, SENDER_NAMED, STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME,
+        StreamAnswer, length_bits, length_of, level_bits, level_or_info, with_age, with_length,
     },
 };
-use syscall_abi::{MSG_DATA_WORDS_MAX, SyscallError};
+use syscall_abi::MSG_DATA_WORDS_MAX;
 
 /// Maximum bytes per `STREAM_BYTES` chunk. Lines longer than this are
 /// chunked across multiple `ipc_call`s; the receiver concatenates the bytes
@@ -91,36 +90,128 @@ pub const CHUNK_SIZE: usize = MSG_DATA_WORDS_MAX * 8;
 /// buffer fills, so the size bounds the stack cost, not the message.
 const STACK_BUF_LEN: usize = CHUNK_SIZE;
 
-/// The bound, in milliseconds, on a log call (`ipc::ipc_call_timeout`) while
-/// the log receiver answers: a call it does not answer in time fails with
+/// The bound, in milliseconds, on what one log message waits for the log
+/// receiver, from the call that logs it to its last answer: every call made
+/// for it, the drop notice, the line end and the registration sent before it
+/// among them, and every sleep before it is sent again share this one span
+/// ([`Span`]). A call left unanswered when the span ends fails with
 /// `WouldBlock`. Its line is dropped, unless the receiver had already
 /// received it, in which case the receiver still serves it whole, before
 /// the thread's next line (`services/logd/docs/ipc-interface.md` § Owner
-/// thread). A receiver
+/// thread). It is also the bound on the messages one thread's held queue
+/// sends when its hold ends, together, and what the process waits in all for
+/// a receiver that answers nothing before it drops to
+/// [`LOG_CALL_UNANSWERED_TIMEOUT_MS`] a call ([`Patience`]). A receiver
 /// that is wedged, or stopped while holding the endpoint, thus stalls a
-/// sender for this long once rather than for good (docs/limits.md § Shared
+/// process for this long once rather than for good (docs/limits.md § Shared
 /// IPC and protocol crates).
 /// Long enough that a receiver merely slowed by load still takes every line.
 pub const LOG_CALL_TIMEOUT_MS: u32 = 5000;
 
-/// The bound, in milliseconds, on each later log call of the process once
-/// one has timed out, until a call is answered again or the process is told
-/// that a new receiver has started ([`RECEIVER_UNANSWERED`]): what a sender
-/// pays per line while the log receiver stays wedged.
+/// The bound, in milliseconds, on each log call of the process once calls
+/// without a valid answer have used up its [`Patience`], until a call is
+/// answered again or the process is told that a new receiver has started
+/// ([`receiver_restarted`]): what a sender pays per call while the log
+/// receiver stays wedged. Also the least time a message sent again is left
+/// for its call ([`may_wait`]).
 pub const LOG_CALL_UNANSWERED_TIMEOUT_MS: u32 = 10;
 
-/// Whether the log receiver has left a log call of this process unanswered:
-/// set when a call times out (`WouldBlock`) at its own bound, not at its
-/// thread's call deadline ([`install_time_left`]), cleared when a call is answered
-/// or when the process is told that a new receiver has started
-/// ([`receiver_restarted`]), and left as it is by any other failure, which
-/// says nothing of the receiver ([`unanswered_after`]). While set, log calls
-/// are bounded by [`LOG_CALL_UNANSWERED_TIMEOUT_MS`] instead of
-/// [`LOG_CALL_TIMEOUT_MS`] ([`call_bound`]). Process-wide because every thread of a process logs on
-/// the same badged endpoint, so one thread's timeout says the receiver is
-/// answering none of them.
+/// The latest answer, in milliseconds after its call, that a process whose
+/// progress goes before its log lines ([`set_no_wait`]) takes as prompt, and
+/// what a prompt answer gives its [`Patience`] back. Every call takes the
+/// time it waited off that patience, so a later answer costs what no answer
+/// does.
+pub const LOG_CALL_PROMPT_MS: u32 = 1000;
+
+/// How long the process still waits for a log receiver that does not answer:
+/// [`LOG_CALL_TIMEOUT_MS`] at first, less the time each call without a valid
+/// answer waited, whatever ended it, but at least
+/// [`LOG_CALL_UNANSWERED_TIMEOUT_MS`]. No call waits longer. A valid answer
+/// restores it whole, however late it came, and so does the start of a new
+/// receiver ([`receiver_restarted`]).
+///
+/// So a receiver that answers nothing costs a process
+/// [`LOG_CALL_TIMEOUT_MS`] in all, however its waits are split among calls
+/// and threads, and then the short bound a call; one that answers late loses
+/// no line.
+///
+/// In a process that does not wait on the log ([`set_no_wait`]) an answer
+/// restores nothing whole: every call takes its wait off, and a prompt answer
+/// gives [`LOG_CALL_PROMPT_MS`] back. Calls made one after another then wait
+/// [`LOG_CALL_TIMEOUT_MS`] in all, [`LOG_CALL_PROMPT_MS`] more for each
+/// prompt answer, and the short bound a call, in whatever order and to
+/// whichever thread the receiver answers.
+///
+/// Process-wide because every thread of a process logs on the same
+/// badged endpoint, so a receiver silent to one thread is answering none.
+///
+/// One word, so each change is one atomic step: the milliseconds left in bits
+/// 0 to 31, and in bits 32 to 63 the count of restores, by which a call that
+/// began before one is known to say nothing of the receiver since.
+struct Patience(AtomicU64);
+
+/// The milliseconds of a [`Patience`]'s word.
+const PATIENCE_MS: u64 = 0xFFFF_FFFF;
+
+/// One restore in a [`Patience`]'s word.
+const PATIENCE_RESTORE: u64 = 1 << 32;
+
+impl Patience
+{
+    const fn new() -> Self
+    {
+        Self(AtomicU64::new(LOG_CALL_TIMEOUT_MS as u64))
+    }
+
+    /// The word a call begins with, which [`Patience::settle`] takes back.
+    fn begin(&self) -> u64
+    {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// The milliseconds a call that began with `word` may wait.
+    fn left_ms(word: u64) -> u32
+    {
+        u32::try_from(word & PATIENCE_MS).unwrap_or(LOG_CALL_TIMEOUT_MS)
+    }
+
+    /// The whole patience again, for the calls that begin from now on.
+    fn restore(&self)
+    {
+        let _ = self
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
+                Some(
+                    (word & !PATIENCE_MS).wrapping_add(PATIENCE_RESTORE)
+                        | u64::from(LOG_CALL_TIMEOUT_MS),
+                )
+            });
+    }
+
+    /// Take the `waited_ms` of a call that began with the word `began` off
+    /// what is left and give `back_ms` back, unless the patience was restored
+    /// since the call began.
+    fn settle(&self, began: u64, waited_ms: u64, back_ms: u32)
+    {
+        let _ = self
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
+                let left = (word & PATIENCE_MS)
+                    .saturating_sub(waited_ms)
+                    .saturating_add(u64::from(back_ms))
+                    .clamp(
+                        u64::from(LOG_CALL_UNANSWERED_TIMEOUT_MS),
+                        u64::from(LOG_CALL_TIMEOUT_MS),
+                    );
+                (word & !PATIENCE_MS == began & !PATIENCE_MS)
+                    .then_some((word & !PATIENCE_MS) | left)
+            });
+    }
+}
+
+/// The process's patience with its log receiver.
 // restore: rebound
-static RECEIVER_UNANSWERED: AtomicBool = AtomicBool::new(false);
+static PATIENCE: Patience = Patience::new();
 
 /// Whether a drain of the log sender has waited its whole bound in vain
 /// ([`drain_within`]): the sender still held a message the receiver had not
@@ -132,6 +223,45 @@ static RECEIVER_UNANSWERED: AtomicBool = AtomicBool::new(false);
 /// messages with a drain before each, waits out a silent receiver once.
 // restore: rebound
 static DRAIN_RAN_OUT: AtomicBool = AtomicBool::new(false);
+
+/// The one span of [`LOG_CALL_TIMEOUT_MS`] that every call and sleep of a log
+/// message shares, or of a queue sent at once ([`send_held`]), by the time it
+/// began, in microseconds since boot.
+#[derive(Clone, Copy, Debug)]
+struct Span
+{
+    begun_us: u64,
+}
+
+impl Span
+{
+    /// A span that begins now.
+    fn begin() -> Self
+    {
+        Self { begun_us: now_us() }
+    }
+
+    /// The whole milliseconds left of the span at `now_us`.
+    fn left_ms(self, now_us: u64) -> u32
+    {
+        let spent = now_us.saturating_sub(self.begun_us).div_ceil(1000);
+        u32::try_from(spent).map_or(0, |spent| LOG_CALL_TIMEOUT_MS.saturating_sub(spent))
+    }
+
+    /// The milliseconds left at `now_us` of the span, or of the calling
+    /// thread's call deadline, of which `left` is to run (`None` for none),
+    /// when that ends first; 0 once either has passed.
+    fn rest_ms(self, now_us: u64, left: Option<Duration>) -> u32
+    {
+        let span = self.left_ms(now_us);
+        match ipc::call_timeout(left)
+        {
+            CallTimeout::Expired => 0,
+            CallTimeout::Ms(ms) => ms.min(span),
+            CallTimeout::Unbounded => span,
+        }
+    }
+}
 
 /// The source of the time left of the calling thread's call deadline, as
 /// std's `_start` installs it ([`install_time_left`]): null until then, else
@@ -167,83 +297,9 @@ fn time_left() -> Option<Duration>
     source()
 }
 
-/// The bound a log call is made with, in milliseconds, and whose it is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Bound
-{
-    /// The call's own bound, as [`RECEIVER_UNANSWERED`] selects it: a
-    /// timeout says the receiver did not answer.
-    Receiver(u32),
-    /// The time left of the calling thread's call deadline, shorter than the
-    /// call's own bound: a timeout says nothing of the receiver.
-    Deadline(u32),
-}
-
-impl Bound
-{
-    /// The bound in milliseconds.
-    const fn ms(self) -> u32
-    {
-        match self
-        {
-            Self::Receiver(ms) | Self::Deadline(ms) => ms,
-        }
-    }
-}
-
-/// The bound on a log call while [`RECEIVER_UNANSWERED`] reads `unanswered`,
-/// or on a drain while [`DRAIN_RAN_OUT`] does, with `left` of the calling
-/// thread's call deadline to run (`None` for none): the earlier of the two,
-/// or `None`, no call, once the deadline has passed.
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "`unanswered` is the value of `RECEIVER_UNANSWERED` or `DRAIN_RAN_OUT`, which the \
-              function maps to a bound"
-)]
-fn call_bound(unanswered: bool, left: Option<Duration>) -> Option<Bound>
-{
-    let own = if unanswered
-    {
-        LOG_CALL_UNANSWERED_TIMEOUT_MS
-    }
-    else
-    {
-        LOG_CALL_TIMEOUT_MS
-    };
-    match ipc::call_timeout(left)
-    {
-        CallTimeout::Expired => None,
-        CallTimeout::Ms(ms) if ms < own => Some(Bound::Deadline(ms)),
-        CallTimeout::Unbounded | CallTimeout::Ms(_) => Some(Bound::Receiver(own)),
-    }
-}
-
-/// [`RECEIVER_UNANSWERED`] after a log call made with `bound` with
-/// `outcome`, from `unanswered` before it: cleared by an answer, set by a
-/// timeout at the call's own bound, kept by a timeout at the thread's
-/// deadline and by any other error.
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "`unanswered` is the value of `RECEIVER_UNANSWERED`, which the function maps to its \
-              next value"
-)]
-fn unanswered_after<T>(unanswered: bool, bound: Bound, outcome: &Result<T, i64>) -> bool
-{
-    match outcome
-    {
-        Ok(_) => false,
-        Err(code)
-            if *code == SyscallError::WouldBlock as i64 && matches!(bound, Bound::Receiver(_)) =>
-        {
-            true
-        }
-        Err(_) => unanswered,
-    }
-}
-
-/// Forget that the log receiver left a log call of this process unanswered
-/// ([`RECEIVER_UNANSWERED`]), so the process's next log call is bounded by
-/// [`LOG_CALL_TIMEOUT_MS`] again. For a process that knows a new receiver
+/// Forget what the process learned of a log receiver that did not answer
+/// ([`Patience`]), so its next log call may wait [`LOG_CALL_TIMEOUT_MS`]
+/// again. For a process that knows a new receiver
 /// has started on the log endpoint in place of one that stopped receiving
 /// (svcmgr, once it has restarted logd): a timeout the old receiver caused
 /// says nothing of the new one, whose start takes longer than
@@ -251,48 +307,94 @@ fn unanswered_after<T>(unanswered: bool, bound: Bound, outcome: &Result<T, i64>)
 /// would otherwise be dropped.
 pub fn receiver_restarted()
 {
-    RECEIVER_UNANSWERED.store(false, Ordering::Relaxed);
+    PATIENCE.restore();
     DRAIN_RAN_OUT.store(false, Ordering::Relaxed);
 }
 
-/// One call made by `call` with the bound [`call_bound`] selects from
-/// [`RECEIVER_UNANSWERED`] and `left` of the calling thread's call deadline,
-/// then [`RECEIVER_UNANSWERED`] updated from the outcome, and
-/// [`DRAIN_RAN_OUT`] cleared by an answer. The reply when the call was
-/// answered; `None`, with no call made, once the deadline has passed.
-fn bounded<T>(left: Option<Duration>, call: impl FnOnce(u32) -> Result<T, i64>) -> Option<T>
+/// What bounds one log call.
+struct Limits<'a>
 {
-    let unanswered = RECEIVER_UNANSWERED.load(Ordering::Relaxed);
-    let bound = call_bound(unanswered, left)?;
-    let outcome = call(bound.ms());
-    RECEIVER_UNANSWERED.store(
-        unanswered_after(unanswered, bound, &outcome),
-        Ordering::Relaxed,
-    );
-    if outcome.is_ok()
+    /// The process's patience, which the call's outcome changes.
+    patience: &'a Patience,
+    /// Whether the process does not wait on the log ([`set_no_wait`]), so an
+    /// answer does not restore its patience whole.
+    no_wait: bool,
+    /// The span of the message the call is made for.
+    span: Span,
+    /// The time left of the calling thread's call deadline, `None` for none.
+    left: Option<Duration>,
+}
+
+/// One call made by `call`, given its bound in milliseconds: the least of the
+/// patience, the rest of the message's span and the thread's call deadline.
+/// `None`, with no call made, once the span or the deadline has passed. The
+/// valid answer `call` returns clears [`DRAIN_RAN_OUT`] and restores the
+/// patience; a call without one, and every call of a process that does not
+/// wait on the log, takes the time it waited off the patience, to which a
+/// prompt answer there gives [`LOG_CALL_PROMPT_MS`] back. `now_us` is the
+/// clock.
+fn bounded<T>(
+    limits: &Limits<'_>,
+    now_us: impl Fn() -> u64,
+    call: impl FnOnce(u32) -> Option<T>,
+) -> Option<T>
+{
+    let began = limits.patience.begin();
+    let begun_us = now_us();
+    let bound = Patience::left_ms(began).min(limits.span.rest_ms(begun_us, limits.left));
+    if bound == 0
+    {
+        return None;
+    }
+    let answer = call(bound);
+    let waited_ms = now_us().saturating_sub(begun_us) / 1000;
+    if answer.is_some()
     {
         DRAIN_RAN_OUT.store(false, Ordering::Relaxed);
     }
-    outcome.ok()
+    if answer.is_some() && !limits.no_wait
+    {
+        limits.patience.restore();
+    }
+    else
+    {
+        let prompt = answer.is_some() && waited_ms <= u64::from(LOG_CALL_PROMPT_MS);
+        let back_ms = if prompt { LOG_CALL_PROMPT_MS } else { 0 };
+        limits.patience.settle(began, waited_ms, back_ms);
+    }
+    answer
 }
 
-/// One call of `msg` on `cap`, bounded as [`RECEIVER_UNANSWERED`] and the
-/// calling thread's call deadline select ([`bounded`]). The reply's label
-/// and its first data word when the call was answered.
+/// One call of the stream message `msg` on `cap`, bounded as `span`, the
+/// process's patience and the calling thread's call deadline allow
+/// ([`bounded`]). The receiver's answer; `None` when the call failed, was not
+/// made, or was answered by a reply `msg` cannot have, whose capabilities are
+/// deleted ([`StreamAnswer::take`]).
 ///
 /// # Safety
 /// `ipc_buf` must be this thread's registered IPC buffer page (the contract
 /// of `ipc::ipc_call`).
-unsafe fn bounded_call(cap: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Option<(u64, u64)>
+unsafe fn bounded_call(
+    cap: u64,
+    msg: &IpcMessage,
+    ipc_buf: *mut u64,
+    span: Span,
+) -> Option<StreamAnswer>
 {
-    // SAFETY: the caller's contract covers `ipc_buf`.
-    bounded(time_left(), |bound| unsafe {
-        ipc::ipc_call_timeout(cap, msg, ipc_buf, bound)
+    let limits = Limits {
+        patience: &PATIENCE,
+        no_wait: NO_WAIT.load(Ordering::Relaxed),
+        span,
+        left: time_left(),
+    };
+    bounded(&limits, now_us, |bound| {
+        // SAFETY: the caller's contract covers `ipc_buf`.
+        let reply = unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, bound) }.ok()?;
+        StreamAnswer::take(msg.label, &reply).ok()
     })
-    .map(|reply| (reply.label, reply.word(0)))
 }
 
-/// Whether a message logd refused [`WINDOW_FULL`] is sent again
+/// Whether a message logd refused `WINDOW_FULL` is sent again
 /// (`services/logd/docs/ipc-interface.md` § Hold window).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pace
@@ -307,7 +409,7 @@ enum Pace
     Once,
 }
 
-/// Who answers for a message logd refused [`WINDOW_FULL`] and that was not
+/// Who answers for a message logd refused `WINDOW_FULL` and that was not
 /// sent again ([`Outcome::Dropped`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Owner
@@ -327,56 +429,68 @@ enum Outcome
 {
     /// The receiver answered its last call.
     Answered,
-    /// A call failed: the receiver may or may not have received it
-    /// ([`LOG_CALL_TIMEOUT_MS`]).
+    /// A call failed, or was answered by a reply it cannot have: the receiver
+    /// may or may not have received it ([`LOG_CALL_TIMEOUT_MS`]). Or nothing
+    /// was left of its span or the thread's call deadline to make one.
     Failed,
-    /// The receiver refused it, [`WINDOW_FULL`] and it was not sent again, or
-    /// [`CRASH_REPORT_ENDED`]: dropped, and counted ([`DROPPED`]).
+    /// The receiver refused it, `WINDOW_FULL` and it was not sent again,
+    /// `CRASH_REPORT_ENDED`, or its request gate's refusal, which a resend
+    /// would meet again: dropped, and counted ([`DROPPED`]).
     Dropped,
 }
 
 /// Whether a refused message is sent again after a retry hint of `hint_ms`,
-/// `spent_ms` after its first call, with `left` of the calling thread's
-/// call deadline to run (`None` for none): when the sleep ends within
-/// [`LOG_CALL_TIMEOUT_MS`] of the first call and before the deadline, so a
-/// log call waits on the receiver for no longer than its own bound.
-fn may_wait(spent_ms: u64, hint_ms: u32, left: Option<Duration>) -> bool
+/// with `rest_ms` left of its span and the thread's call deadline
+/// ([`Span::rest_ms`]): when the sleep leaves its call at least
+/// [`LOG_CALL_UNANSWERED_TIMEOUT_MS`].
+const fn may_wait(hint_ms: u32, rest_ms: u32) -> bool
 {
-    let ends = spent_ms.saturating_add(u64::from(hint_ms));
-    ends <= u64::from(LOG_CALL_TIMEOUT_MS)
-        && left.is_none_or(|left| Duration::from_millis(u64::from(hint_ms)) < left)
+    hint_ms.saturating_add(LOG_CALL_UNANSWERED_TIMEOUT_MS) <= rest_ms
 }
 
-/// Milliseconds since boot, the clock of a message's bound.
-fn now_ms() -> u64
+/// How one log message is sent ([`send_message`]).
+#[derive(Clone, Copy)]
+struct Sending
 {
-    now_us() / 1000
+    /// Whether it is sent again after `WINDOW_FULL`.
+    pace: Pace,
+    /// Who answers for it when it is dropped.
+    owner: Owner,
+    /// When it was emitted, for a queued message.
+    emitted_us: Option<u64>,
+    /// The span its calls and sleeps share.
+    span: Span,
 }
 
-/// Microseconds since boot, the clock of a queued message's emit time and its
-/// age ([`MessageQueue`]).
+/// Microseconds since boot, the clock of a message's span ([`Span`]), of a
+/// queued message's emit time and of its age ([`MessageQueue`]).
 fn now_us() -> u64
 {
     syscall::system_info(syscall_abi::SystemInfoType::ElapsedUs as u64).unwrap_or(0)
 }
 
-/// Whether the process drops a message logd refuses [`WINDOW_FULL`] rather
+/// Whether the process drops a message logd refuses `WINDOW_FULL` rather
 /// than wait to send it again ([`set_no_wait`]).
 // restore: none
 static NO_WAIT: AtomicBool = AtomicBool::new(false);
 
 /// Make every log call of the process send its message once: a message logd
-/// refuses [`WINDOW_FULL`] is dropped and counted, never waited on. For a
-/// service logd's own progress waits on (memmgr, which backs logd's pages,
-/// and procmgr, which logd calls), so its log calls never wait on logd in
-/// turn. Called once at start; there is no way back.
+/// refuses `WINDOW_FULL` is dropped and counted, never waited on, and every
+/// call costs the process's patience the time it waited, of which an answer
+/// within [`LOG_CALL_PROMPT_MS`] gives that much back ([`Patience`]). So
+/// whatever logd answers, the process's calls, one after another, wait
+/// [`LOG_CALL_TIMEOUT_MS`] in all, [`LOG_CALL_PROMPT_MS`] more for each
+/// prompt answer, and [`LOG_CALL_UNANSWERED_TIMEOUT_MS`] a call. For a
+/// service logd's own progress waits on (procmgr, which logd calls), whose
+/// progress goes before its log lines.
+/// Called once at start; there is no way back.
 pub fn set_no_wait()
 {
     NO_WAIT.store(true, Ordering::Relaxed);
 }
 
 /// Lines the process dropped on its installed log cap because logd refused
-/// them [`WINDOW_FULL`], not yet reported. The next log call on that cap sends
+/// them `WINDOW_FULL`, not yet reported. The next log call on that cap sends
 /// the count first, as a notice of the process's ([`drop_notice`]).
 // restore: none
 static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -472,8 +586,14 @@ unsafe fn log_call(
             }
         }
     }
+    let sending = Sending {
+        pace,
+        owner,
+        emitted_us: None,
+        span: Span::begin(),
+    };
     // SAFETY: the caller's contract covers `ipc_buf`.
-    unsafe { send_message(cap, msg, ipc_buf, pace, owner, None) }
+    unsafe { send_message(cap, msg, ipc_buf, sending, &mut 0) }
 }
 
 /// Whether a message sent at `pace` for `owner` may be queued, on the calling
@@ -487,16 +607,18 @@ fn queues(pace: Pace, owner: Owner) -> bool
     pace == Pace::Resend && owner == Owner::Library
 }
 
-/// One log message, `msg`, delivered on `cap` ([`deliver`]) at `pace`, past the
-/// thread's held queue:
-/// each call bounded ([`bounded_call`]), the process's registered name
+/// One log message, `msg`, delivered on `cap` ([`deliver`]) as `sending` says,
+/// past the thread's held queue:
+/// each call bounded, within the one span of the message ([`bounded_call`]), the process's registered name
 /// ([`REGISTERED_NAME`]) sent again when the receiver answers that it has
-/// lost it, and a message refused [`WINDOW_FULL`] sent again after the
+/// lost it, and a message refused `WINDOW_FULL` sent again after the
 /// receiver's hint, or dropped. On the process's installed log cap it goes
 /// in the process's own stream ([`send_in_stream`]); on any other cap, another
-/// sender's, it goes alone, a drop of it counted nowhere. A queued message,
-/// emitted at `emitted_us`, carries its age, set again at each of its calls
-/// ([`log_call_once`]). Returns what became of the message.
+/// sender's, it goes alone, a drop of it counted nowhere. A queued message
+/// carries its age, set again at each of its calls
+/// ([`log_call_once`]). `own_cut` is 0 for a message sent for the first time,
+/// and what the last call left there for one sent again
+/// ([`TextLine::deliver`]). Returns what became of the message.
 ///
 /// # Safety
 /// `ipc_buf` must be this thread's registered IPC buffer page (the contract
@@ -505,46 +627,45 @@ unsafe fn send_message(
     cap: u64,
     msg: &IpcMessage,
     ipc_buf: *mut u64,
-    pace: Pace,
-    owner: Owner,
-    emitted_us: Option<u64>,
+    sending: Sending,
+    own_cut: &mut u64,
 ) -> Outcome
 {
-    let pace = if NO_WAIT.load(Ordering::Relaxed)
-    {
-        Pace::Once
-    }
-    else
-    {
-        pace
-    };
     let stream = (cap == BADGEED_CAP.load(Ordering::Acquire)).then_some((&DROPPED, &TEXT_LINE));
-    // SAFETY: the caller's contract covers `ipc_buf`.
-    send_in_stream(stream, msg, owner, emitted_us, |m, emitted| unsafe {
-        log_call_once(cap, m, ipc_buf, pace, emitted)
+    send_in_stream(stream, msg, sending, own_cut, |m, emitted_us| {
+        let sending = Sending {
+            emitted_us,
+            ..sending
+        };
+        // SAFETY: the caller's contract covers `ipc_buf`.
+        unsafe { log_call_once(cap, m, ipc_buf, sending) }
     })
 }
 
-/// Send `msg`, emitted at `emitted_us` when it was queued, through `call`,
-/// which delivers one message given its emit time.
+/// Send `msg` through `call`, which delivers one message given its emit
+/// time.
 ///
 /// `stream` is the state of the process's own stream, the count of its drops
 /// ([`DROPPED`]) and its open line ([`TEXT_LINE`]), for a message on the
 /// installed log cap. The count of earlier drops then goes first
 /// ([`drop_notice`]), and back to the count when it is not answered; a text
-/// message goes after the end of the line a dropped one cut, or not at all
-/// ([`TextLine::deliver`]); and a dropped message is left to `owner`
+/// message goes after the end of the line a lost one cut, or not at all
+/// ([`TextLine::deliver`], which `own_cut` is for); and a dropped message is
+/// left to its owner
 /// ([`settle`]). `None` is a message on another sender's cap, which the
 /// receiver keeps apart from the process's: it is sent alone, since a notice
 /// or a line's end sent there would go into that sender's stream.
 fn send_in_stream(
     stream: Option<(&AtomicU64, &TextLine)>,
     msg: &IpcMessage,
-    owner: Owner,
-    emitted_us: Option<u64>,
+    sending: Sending,
+    own_cut: &mut u64,
     mut call: impl FnMut(&IpcMessage, Option<u64>) -> Outcome,
 ) -> Outcome
 {
+    let Sending {
+        owner, emitted_us, ..
+    } = sending;
     let Some((count, line)) = stream
     else
     {
@@ -561,7 +682,7 @@ fn send_in_stream(
     }
     let outcome = if msg.label & 0xFFFF == STREAM_BYTES
     {
-        line.deliver(msg, |m| call(m, emitted_us))
+        line.deliver(msg, own_cut, |m| call(m, emitted_us))
     }
     else
     {
@@ -578,15 +699,19 @@ fn send_in_stream(
 static TEXT_LINE: TextLine = TextLine::new();
 
 /// Whether the receiver holds a text line of the process not yet ended, and
-/// whether a dropped message cut it.
+/// whether a lost message cut it.
 struct TextLine
 {
     /// The last text message the receiver took did not end with a newline.
     open: AtomicBool,
-    /// A text message was dropped while the line was open, so the line holds
-    /// part of a message whose rest was not taken: it is ended before any
-    /// more text is sent, or text of another message would join it.
-    cut: AtomicBool,
+    /// The ticket of the text message that cut the line, 0 for none: one that
+    /// was dropped, or whose call failed, while the line was open, so the line
+    /// holds part of a message whose rest was not taken; or one without its
+    /// newline whose call failed, which the receiver may hold. The line is
+    /// ended before any other message's text is sent, or that would join it.
+    cut: AtomicU64,
+    /// The tickets given out ([`TextLine::cut_by`]).
+    tickets: AtomicU64,
 }
 
 impl TextLine
@@ -595,44 +720,103 @@ impl TextLine
     {
         Self {
             open: AtomicBool::new(false),
-            cut: AtomicBool::new(false),
+            cut: AtomicU64::new(0),
+            tickets: AtomicU64::new(0),
         }
     }
 
-    /// Deliver the text message `msg` through `call`. A cut line is first
+    /// Deliver the text message `msg` through `call`. A line another message
+    /// cut is first
     /// ended through `call` too, with a lone newline ([`line_end`]); when
     /// that is not answered, the message is not sent, since it would join the
     /// cut line, and the result is the newline's: [`Outcome::Dropped`] for a window still full,
-    /// [`Outcome::Failed`] for a failed call. A message dropped while the line
-    /// is open cuts it. Each thread of a process sends into the one line, so
+    /// [`Outcome::Failed`] for a failed call. A message lost while the line
+    /// is open, or one without its newline whose call failed, cuts it.
+    ///
+    /// `own_cut` is 0 for a message's first delivery; a delivery that cuts the
+    /// line leaves its ticket there, and given back when the same message is
+    /// sent again (the log sender's, [`send_until_taken`]), the message
+    /// continues the line it cut itself rather than end it, so a line of
+    /// several messages comes through a receiver's restart whole.
+    ///
+    /// Each thread of a process sends into the one line, so
     /// the state is the process's; two threads that race leave at worst an
     /// empty line or a line not ended, as their text interleaved in it does.
-    fn deliver(&self, msg: &IpcMessage, mut call: impl FnMut(&IpcMessage) -> Outcome) -> Outcome
+    fn deliver(
+        &self,
+        msg: &IpcMessage,
+        own_cut: &mut u64,
+        mut call: impl FnMut(&IpcMessage) -> Outcome,
+    ) -> Outcome
     {
-        if self.cut.load(Ordering::Relaxed)
+        let cut = self.cut.load(Ordering::Relaxed);
+        if cut != 0 && cut != *own_cut
         {
             match call(&line_end(msg))
             {
                 Outcome::Answered =>
                 {
-                    self.cut.store(false, Ordering::Relaxed);
                     self.open.store(false, Ordering::Relaxed);
+                    self.mend(cut);
                 }
                 refused @ (Outcome::Dropped | Outcome::Failed) => return refused,
             }
         }
         let outcome = call(msg);
+        let open = self.open.load(Ordering::Relaxed);
         match outcome
         {
-            Outcome::Answered => self.open.store(!ends_line(msg), Ordering::Relaxed),
-            Outcome::Dropped if self.open.load(Ordering::Relaxed) =>
+            Outcome::Answered =>
             {
-                self.cut.store(true, Ordering::Relaxed);
+                self.open.store(!ends_line(msg), Ordering::Relaxed);
+                if *own_cut != 0
+                {
+                    self.mend(*own_cut);
+                }
             }
+            Outcome::Dropped if open => self.cut_by(own_cut),
+            Outcome::Failed if open || !ends_line(msg) => self.cut_by(own_cut),
             Outcome::Dropped | Outcome::Failed =>
             {}
         }
         outcome
+    }
+
+    /// Mark the line cut by a new ticket, left in `own_cut`, unless it is cut
+    /// already.
+    fn cut_by(&self, own_cut: &mut u64)
+    {
+        let ticket = self
+            .tickets
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+            .max(1);
+        if self
+            .cut
+            .compare_exchange(0, ticket, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            *own_cut = ticket;
+        }
+    }
+
+    /// Clear the cut `ticket` marked; one another message has marked since
+    /// stands.
+    fn mend(&self, ticket: u64)
+    {
+        let _ = self
+            .cut
+            .compare_exchange(ticket, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    /// Cut the line when it is open: the messages that would have ended it
+    /// are dropped unsent ([`send_held`]).
+    fn abandon(&self)
+    {
+        if self.open.load(Ordering::Relaxed)
+        {
+            self.cut_by(&mut 0);
+        }
     }
 }
 
@@ -682,40 +866,45 @@ fn settle(outcome: Outcome, owner: Owner, msg: &IpcMessage, dropped: &AtomicU64)
     }
 }
 
-/// [`deliver`] of `msg` on `cap` at `pace`, on this thread's page
-/// `ipc_buf`, with the clock and the sleep of a running process. A message
-/// emitted at `emitted_us` is given its age at each call ([`attempt`]), so a
-/// drop notice, a registration, or a sleep after [`WINDOW_FULL`] before it
+/// [`deliver`] of `msg` on `cap` as `sending` says, on this thread's page
+/// `ipc_buf`, with the clock and the sleep of a running process; in a process
+/// that does not wait on the log ([`set_no_wait`]) it is sent once. A queued
+/// message is given its age at each call ([`attempt`]), so a
+/// drop notice, a registration, or a sleep after `WINDOW_FULL` before it
 /// adds nothing to the time its line is stamped with.
 ///
 /// # Safety
 /// `ipc_buf` must be this thread's registered IPC buffer page (the contract
 /// of `ipc::ipc_call`).
-unsafe fn log_call_once(
-    cap: u64,
-    msg: &IpcMessage,
-    ipc_buf: *mut u64,
-    pace: Pace,
-    emitted_us: Option<u64>,
-) -> Outcome
+unsafe fn log_call_once(cap: u64, msg: &IpcMessage, ipc_buf: *mut u64, sending: Sending)
+-> Outcome
 {
+    let Sending {
+        pace,
+        emitted_us,
+        span,
+        ..
+    } = sending;
     let registration = || {
         let mut name = [0u8; NAME_KEPT_MAX];
         let len = REGISTERED_NAME.load(&mut name)?;
         Some(name_message(name.get(..len)?))
     };
-    let start = now_ms();
     let wait = |hint: u32| {
         pace == Pace::Resend
-            && may_wait(now_ms().saturating_sub(start), hint, time_left())
+            && !NO_WAIT.load(Ordering::Relaxed)
+            && may_wait(hint, span.rest_ms(now_us(), time_left()))
             && syscall::thread_sleep(u64::from(hint)).is_ok()
     };
     let kind = msg.label & 0xFFFF;
-    // SAFETY: the caller's contract covers `ipc_buf`.
     deliver(
         msg,
         registration,
-        |m| unsafe { bounded_call(cap, &attempt(m, kind, emitted_us, now_us()), ipc_buf) },
+        |m| {
+            let m = attempt(m, kind, emitted_us, now_us());
+            // SAFETY: the caller's contract covers `ipc_buf`.
+            unsafe { bounded_call(cap, &m, ipc_buf, span) }
+        },
         wait,
         || {
             // An empty name is none: the cell's length is 0.
@@ -740,27 +929,28 @@ fn attempt(m: &IpcMessage, kind: u64, emitted_us: Option<u64>, now_us: u64) -> I
 }
 
 /// Deliver the log message `msg` through `call`, which makes one call and
-/// returns its reply's label and first data word, `None` when the call
-/// failed.
+/// returns the receiver's answer, `None` when the call has none.
 ///
-/// A message that carries [`SENDER_NAMED`] and is answered [`NAME_UNKNOWN`]
+/// A message that carries [`SENDER_NAMED`] and is answered `NAME_UNKNOWN`
 /// was not consumed: the receiver holds no name for the sender (a restarted
 /// logd's fresh table), so the name `registration` builds, when the process
 /// keeps one, is sent, and the message is sent once more without the bit,
 /// which no receiver refuses for it. A registration the receiver answers
-/// [`NAME_REFUSED`] calls `refused`, so the process keeps the name no longer.
+/// `NAME_REFUSED` calls `refused`, so the process keeps the name no longer.
 ///
-/// A message answered [`WINDOW_FULL`] was not consumed either: logd's
+/// A message answered `WINDOW_FULL` was not consumed either: logd's
 /// `hold` sink has not written enough of the sender's lines. `wait` is
 /// given the retry hint the reply carries; when it has slept it, the same
 /// message is sent again, and when it declines, the message is dropped.
 ///
-/// A message answered [`CRASH_REPORT_ENDED`], on a crash report's `SEND`
-/// alone, was not consumed, and no later one is: it is dropped at once.
+/// A message answered `CRASH_REPORT_ENDED`, on a crash report's `SEND`
+/// alone, was not consumed, and no later one is; one the receiver's request
+/// gate refuses is refused again however often it is sent. Each is dropped at
+/// once.
 fn deliver(
     msg: &IpcMessage,
     registration: impl FnOnce() -> Option<IpcMessage>,
-    mut call: impl FnMut(&IpcMessage) -> Option<(u64, u64)>,
+    mut call: impl FnMut(&IpcMessage) -> Option<StreamAnswer>,
     mut wait: impl FnMut(u32) -> bool,
     refused: impl FnOnce(),
 ) -> Outcome
@@ -770,40 +960,48 @@ fn deliver(
     let mut refused = Some(refused);
     loop
     {
-        let Some((reply, word)) = call(&msg)
-        else
+        match call(&msg)
         {
-            return Outcome::Failed;
-        };
-        if reply == WINDOW_FULL
-        {
-            if wait(u32::try_from(word).unwrap_or(u32::MAX))
+            None => return Outcome::Failed,
+            Some(StreamAnswer::WindowFull { retry_ms }) =>
             {
-                continue;
+                if !wait(retry_ms)
+                {
+                    return Outcome::Dropped;
+                }
             }
-            return Outcome::Dropped;
-        }
-        if reply == CRASH_REPORT_ENDED
-        {
-            return Outcome::Dropped;
-        }
-        if msg.label & SENDER_NAMED == 0 || reply != NAME_UNKNOWN
-        {
-            return Outcome::Answered;
-        }
-        if let Some(name) = registration.take().and_then(|build| build())
-            && !keeps_name(call(&name))
-        {
-            // The receiver refuses the name (`NAME_REFUSED`): the process
-            // keeps none, so its later messages go without the bit. A
-            // registration that fails leaves the resend below to render as
-            // unnamed; the next refused message tries again.
-            if let Some(forget) = refused.take()
+            Some(StreamAnswer::CrashReportEnded | StreamAnswer::Refused) =>
             {
-                forget();
+                return Outcome::Dropped;
+            }
+            Some(StreamAnswer::NameUnknown) =>
+            {
+                // No receiver's answer to a message without the bit
+                // ([`StreamAnswer::take`]), so the name is sent once.
+                if msg.label & SENDER_NAMED == 0
+                {
+                    return Outcome::Failed;
+                }
+                if let Some(name) = registration.take().and_then(|build| build())
+                    && !keeps_name(call(&name))
+                {
+                    // The receiver refuses the name (`NAME_REFUSED`): the
+                    // process keeps none, so its later messages go without
+                    // the bit. A registration that fails leaves the resend
+                    // below to render as unnamed; the next refused message
+                    // tries again.
+                    if let Some(forget) = refused.take()
+                    {
+                        forget();
+                    }
+                }
+                msg.label &= !SENDER_NAMED;
+            }
+            Some(StreamAnswer::Taken | StreamAnswer::Rejected | StreamAnswer::NameRefused) =>
+            {
+                return Outcome::Answered;
             }
         }
-        msg.label &= !SENDER_NAMED;
     }
 }
 
@@ -1322,12 +1520,21 @@ fn drain_sender()
 /// receiver and leaves it as it was.
 fn drain_within(ran_out: &AtomicBool, left: Option<Duration>, drain: impl FnOnce(u32) -> bool)
 {
-    let Some(bound) = call_bound(ran_out.load(Ordering::Relaxed), left)
+    let own = if ran_out.load(Ordering::Relaxed)
+    {
+        LOG_CALL_UNANSWERED_TIMEOUT_MS
+    }
     else
     {
-        return;
+        LOG_CALL_TIMEOUT_MS
     };
-    if drain(bound.ms()) && matches!(bound, Bound::Receiver(_))
+    let bound = match ipc::call_timeout(left)
+    {
+        CallTimeout::Expired => return,
+        CallTimeout::Ms(ms) => ms.min(own),
+        CallTimeout::Unbounded => own,
+    };
+    if drain(bound) && bound == own
     {
         ran_out.store(true, Ordering::Relaxed);
     }
@@ -1338,7 +1545,8 @@ fn drain_within(ran_out: &AtomicBool, left: Option<Duration>, drain: impl FnOnce
 /// about to end inside one ([`HoldState`]). In a process whose log sender
 /// sends its lines ([`install_sender`]) they are moved to the sender's queue,
 /// each with its emit time, and no call is made; else they are sent on the
-/// process's installed log cap, at the pace of any log call. A queue that
+/// process's installed log cap, at the pace of any log call, all within one
+/// [`LOG_CALL_TIMEOUT_MS`] ([`send_held`]). A queue that
 /// cannot be sent (no cap installed, a null `ipc_buf`) is emptied, its lines
 /// counted as dropped.
 ///
@@ -1353,13 +1561,14 @@ pub unsafe fn release_held(queue: &mut HeldQueue, ipc_buf: *mut u64)
         return;
     }
     // SAFETY: the caller's contract covers `ipc_buf`.
-    unsafe { send_held(queue, ipc_buf, Pace::Resend) };
+    unsafe { send_held(queue, ipc_buf, Pace::Resend, Span::begin()) };
 }
 
 /// Send the messages `queue` holds, in order, each with its age, on the
 /// process's installed log cap at `pace`, then a line end when a dropped
-/// message cut the queued line, and empty the queue; on a zero cap or a null
-/// `ipc_buf` count their lines as dropped instead.
+/// message cut the queued line, and empty the queue. Every call and sleep
+/// shares `span`; the messages left when it ends, and all of them on a zero
+/// cap or a null `ipc_buf`, are dropped and their lines counted.
 ///
 /// # Safety
 /// As for [`release_held`].
@@ -1367,6 +1576,7 @@ unsafe fn send_held<const BYTES: usize>(
     queue: &mut MessageQueue<BYTES>,
     ipc_buf: *mut u64,
     pace: Pace,
+    span: Span,
 )
 {
     let cap = BADGEED_CAP.load(Ordering::Acquire);
@@ -1376,11 +1586,46 @@ unsafe fn send_held<const BYTES: usize>(
         queue.clear();
         return;
     }
-    while let Some((msg, emitted_us)) = queue.pop()
-    {
+    let left = || span.left_ms(now_us());
+    send_within(queue, left, &DROPPED, &TEXT_LINE, |msg, emitted_us| {
+        let sending = Sending {
+            pace,
+            owner: Owner::Library,
+            emitted_us: Some(emitted_us),
+            span,
+        };
         // SAFETY: ipc_buf is non-null (checked above), so the caller's
         // contract makes it this thread's registered IPC buffer page.
-        let _ = unsafe { send_message(cap, &msg, ipc_buf, pace, Owner::Library, Some(emitted_us)) };
+        let _ = unsafe { send_message(cap, msg, ipc_buf, sending, &mut 0) };
+    });
+}
+
+/// Send each message of `queue` through `send`, given its emit time, while
+/// `left_ms` gives any time, and empty the queue: the lines of the messages
+/// left are counted in `count`, and a line of `line` they would have ended is
+/// cut.
+fn send_within<const BYTES: usize>(
+    queue: &mut MessageQueue<BYTES>,
+    left_ms: impl Fn() -> u32,
+    count: &AtomicU64,
+    line: &TextLine,
+    mut send: impl FnMut(&IpcMessage, u64),
+)
+{
+    while !queue.is_empty()
+    {
+        if left_ms() == 0
+        {
+            count.fetch_add(queue.queued_lines(), Ordering::Relaxed);
+            line.abandon();
+            break;
+        }
+        let Some((msg, emitted_us)) = queue.pop()
+        else
+        {
+            break;
+        };
+        send(&msg, emitted_us);
     }
     queue.clear();
 }
@@ -1418,18 +1663,18 @@ pub unsafe fn send_next(ipc_buf: *mut u64) -> bool
         DROPPED.fetch_add(lines_of(&msg), Ordering::Relaxed);
         return true;
     }
+    let mut own_cut = 0;
     let _ = send_until_taken(
-        // SAFETY: ipc_buf is non-null (checked above), so the caller's
-        // contract makes it this thread's registered IPC buffer page.
-        || unsafe {
-            send_message(
-                cap,
-                &msg,
-                ipc_buf,
-                Pace::Resend,
-                Owner::Library,
-                Some(emitted_us),
-            )
+        || {
+            let sending = Sending {
+                pace: Pace::Resend,
+                owner: Owner::Library,
+                emitted_us: Some(emitted_us),
+                span: Span::begin(),
+            };
+            // SAFETY: ipc_buf is non-null (checked above), so the caller's
+            // contract makes it this thread's registered IPC buffer page.
+            unsafe { send_message(cap, &msg, ipc_buf, sending, &mut own_cut) }
         },
         || {
             let _ = syscall::thread_sleep(SENDER_RETRY_MS);
@@ -1466,7 +1711,8 @@ fn send_until_taken(mut send: impl FnMut() -> Outcome, mut pause: impl FnMut()) 
 /// sender, the held lines join its queue, the sender is given
 /// [`LOG_CALL_TIMEOUT_MS`] to send the queue, less when an earlier drain has
 /// waited that long in vain ([`drain_within`]), and what it has not sent by then
-/// is sent from the calling thread, under the queue's lock, so no later line of
+/// is sent from the calling thread, within one more [`LOG_CALL_TIMEOUT_MS`]
+/// for all of it ([`send_held`]), under the queue's lock, so no later line of
 /// any thread goes before it; only the message the sender is sending when the
 /// bound ends, one the receiver has left unanswered that long, can arrive
 /// after them.
@@ -1475,19 +1721,21 @@ fn send_until_taken(mut send: impl FnMut() -> Outcome, mut pause: impl FnMut()) 
 /// As for [`release_held`].
 unsafe fn flush_queues(ipc_buf: *mut u64, pace: Pace)
 {
+    let mut span = Span::begin();
     if sender_installed()
     {
         let _ = with_held(&mut |queue| {
             let _ = with_sender(&mut |sender| queue.move_into(sender));
         });
         drain_sender();
+        span = Span::begin();
         // SAFETY: the caller's contract covers `ipc_buf`.
-        let _ = with_sender(&mut |sender| unsafe { send_held(sender, ipc_buf, pace) });
+        let _ = with_sender(&mut |sender| unsafe { send_held(sender, ipc_buf, pace, span) });
     }
     // What the thread still holds: all of it without a log sender, and with
     // one whose queue this thread cannot take (a panic while it held it).
     // SAFETY: the caller's contract covers `ipc_buf`.
-    let _ = with_held(&mut |queue| unsafe { send_held(queue, ipc_buf, pace) });
+    let _ = with_held(&mut |queue| unsafe { send_held(queue, ipc_buf, pace, span) });
 }
 
 /// Send what the process's log sender has not sent, after the calling
@@ -1629,7 +1877,7 @@ impl NameCell
 /// ([`install_badged_cap`]) with [`register_name`]. While one is kept, the
 /// process's stream messages on that cap carry [`SENDER_NAMED`], and
 /// [`log_call`] sends the name again to a receiver that answers
-/// [`NAME_UNKNOWN`].
+/// `NAME_UNKNOWN`.
 // restore: none
 static REGISTERED_NAME: NameCell = NameCell::new();
 
@@ -1679,7 +1927,7 @@ pub fn install_badged_cap(cap: u64)
 /// (docs/checkpoint-restore.md § Restore entry and handle rebinding): install
 /// `cap`, the new process's badged SEND, and forget what was learned of the
 /// captured process's receiver. The registered name is kept: the new
-/// receiver answers [`NAME_UNKNOWN`] and [`log_call`] sends it again. The
+/// receiver answers `NAME_UNKNOWN` and [`log_call`] sends it again. The
 /// captured process's log sender is not in the new one, so the sender is
 /// uninstalled and the process sends its lines as it logs them until it starts
 /// another ([`install_sender`]); what the captured sender had not sent is
@@ -1688,7 +1936,7 @@ pub fn install_badged_cap(cap: u64)
 pub fn rebind_log(cap: u64)
 {
     BADGEED_CAP.store(cap, Ordering::Release);
-    RECEIVER_UNANSWERED.store(false, Ordering::Relaxed);
+    PATIENCE.restore();
     DRAIN_RAN_OUT.store(false, Ordering::Relaxed);
     SENDER_SOURCE.store(core::ptr::null_mut(), Ordering::Release);
     SENDER_DRAIN.store(core::ptr::null_mut(), Ordering::Release);
@@ -1888,7 +2136,7 @@ fn send_chunks(bytes: &[u8], mut call: impl FnMut(&[u8]) -> Outcome) -> bool
 }
 
 /// [`write_bytes`] for the panic path (std's panic output): each chunk is
-/// sent once, and one logd refuses [`WINDOW_FULL`] is dropped and counted
+/// sent once, and one logd refuses `WINDOW_FULL` is dropped and counted
 /// rather than waited on, so a panicking thread, which may hold locks other
 /// threads wait for, never sleeps on the log.
 ///
@@ -1972,21 +2220,21 @@ pub unsafe fn register_name(cap: u64, ipc_buf: *mut u64, name: &[u8])
     }
     // SAFETY: ipc_buf is non-null (checked above), so the caller's contract
     // makes it this thread's registered IPC buffer page.
-    let reply = unsafe { bounded_call(cap, &name_message(name), ipc_buf) };
+    let reply = unsafe { bounded_call(cap, &name_message(name), ipc_buf, Span::begin()) };
     if cap == BADGEED_CAP.load(Ordering::Acquire) && keeps_name(reply)
     {
         let _ = REGISTERED_NAME.store(name);
     }
 }
 
-/// Whether a registration answered `reply` (`None` for a failed call) is
+/// Whether a registration answered `answer` (`None` for a failed call) is
 /// kept to be sent again: every answer but
 /// `ipc::stream_labels::NAME_REFUSED`, after which the receiver holds the
 /// name the sender had, so the name kept before stands. A failed call's name
 /// is kept, for the receiver that answers a later line `NAME_UNKNOWN`.
-fn keeps_name(reply: Option<(u64, u64)>) -> bool
+fn keeps_name(answer: Option<StreamAnswer>) -> bool
 {
-    !matches!(reply, Some((NAME_REFUSED, _)))
+    answer != Some(StreamAnswer::NameRefused)
 }
 
 /// Format `args` followed by a newline and emit it at `level` through
@@ -2142,9 +2390,9 @@ pub unsafe fn emit_line(ipc_buf: *mut u64, level: u64, line: &str) -> bool
 /// Returns `false` when the line's call failed, a call unanswered within its
 /// bound or the thread's call deadline among them, after which the receiver
 /// may still hold the line ([`LOG_CALL_TIMEOUT_MS`]); when logd refused it
-/// [`WINDOW_FULL`] and the wait for room would pass the call's bound or the
+/// `WINDOW_FULL` and the wait for room would pass the call's bound or the
 /// thread's call deadline; when `cap` is a crash report's and its process or
-/// session has ended ([`CRASH_REPORT_ENDED`]), after which logd takes no line
+/// session has ended (`CRASH_REPORT_ENDED`), after which logd takes no line
 /// on it; and on a null `ipc_buf`. A line refused is
 /// handed back, not counted as dropped ([`DROPPED`]): the caller sends it
 /// again, and no notice reports a line that still arrives. Returns `true`
@@ -2211,7 +2459,9 @@ mod tests
 {
     use super::*;
 
-    use ipc::stream_labels::RECORD_REJECTED;
+    use ipc::stream_labels::{
+        CRASH_REPORT_ENDED, NAME_REFUSED, NAME_UNKNOWN, RECORD_REJECTED, WINDOW_FULL,
+    };
 
     // Defect caught: a chunk dropped at logd's window ending the message, so
     // the lines of the chunks after it were neither sent nor counted.
@@ -2279,49 +2529,137 @@ mod tests
         let made = || calls.borrow().clone();
         // A chunk that leaves the line open, then the last one, dropped.
         assert_eq!(
-            line.deliver(&open, with(&[Outcome::Answered])),
+            line.deliver(&open, &mut 0, with(&[Outcome::Answered])),
             Outcome::Answered
         );
         assert_eq!(made(), [2]);
         assert_eq!(
-            line.deliver(&whole, with(&[Outcome::Dropped])),
+            line.deliver(&whole, &mut 0, with(&[Outcome::Dropped])),
             Outcome::Dropped
         );
         assert_eq!(made(), [3]);
         // The window is still full: the newline is refused, and the next
         // text is not sent, so it joins nothing.
         assert_eq!(
-            line.deliver(&whole, with(&[Outcome::Dropped])),
+            line.deliver(&whole, &mut 0, with(&[Outcome::Dropped])),
             Outcome::Dropped
         );
         assert_eq!(made(), [1]);
         assert_eq!(
-            line.deliver(&whole, with(&[Outcome::Failed])),
+            line.deliver(&whole, &mut 0, with(&[Outcome::Failed])),
             Outcome::Failed
         );
         assert_eq!(made(), [1]);
         // The newline is taken, then the text goes, and the line is ended
         // once.
         assert_eq!(
-            line.deliver(&whole, with(&[Outcome::Answered, Outcome::Answered])),
+            line.deliver(
+                &whole,
+                &mut 0,
+                with(&[Outcome::Answered, Outcome::Answered])
+            ),
             Outcome::Answered
         );
         assert_eq!(made(), [1, 3]);
         assert_eq!(
-            line.deliver(&whole, with(&[Outcome::Answered])),
+            line.deliver(&whole, &mut 0, with(&[Outcome::Answered])),
             Outcome::Answered
         );
         assert_eq!(made(), [3]);
         // A message dropped while no line is open cuts nothing.
         assert_eq!(
-            line.deliver(&whole, with(&[Outcome::Dropped])),
+            line.deliver(&whole, &mut 0, with(&[Outcome::Dropped])),
             Outcome::Dropped
         );
         assert_eq!(
-            line.deliver(&whole, with(&[Outcome::Answered])),
+            line.deliver(&whole, &mut 0, with(&[Outcome::Answered])),
             Outcome::Answered
         );
         assert_eq!(made(), [3]);
+    }
+
+    // Defect caught: a message whose call failed, by a timeout or a reply no
+    // receiver sends, leaving a line that its earlier messages began, or that
+    // it may have begun itself, open, so the next text of the process joined
+    // it.
+    #[test]
+    fn a_line_a_failed_call_cut_is_ended_before_more_text()
+    {
+        let (part, end, whole) = (text(b"ab"), text(b"cd\n"), text(b"next\n"));
+        // The messages lost, after `before` was taken, and whether the next
+        // text is preceded by a line end.
+        for (before, lost, cuts) in [
+            (Some(&part), &end, true),
+            (Some(&part), &part, true),
+            (None, &part, true),
+            (None, &end, false),
+            (Some(&end), &end, false),
+        ]
+        {
+            let line = TextLine::new();
+            if let Some(before) = before
+            {
+                line.deliver(before, &mut 0, |_| Outcome::Answered);
+            }
+            assert_eq!(
+                line.deliver(lost, &mut 0, |_| Outcome::Failed),
+                Outcome::Failed
+            );
+            let mut sent = Vec::new();
+            for _ in 0..2
+            {
+                line.deliver(&whole, &mut 0, |m| {
+                    sent.push(length_of(m.label));
+                    Outcome::Answered
+                });
+            }
+            let expected: &[usize] = if cuts { &[1, 5, 5] } else { &[5, 5] };
+            assert_eq!(sent, expected);
+        }
+    }
+
+    // Defect caught: the log sender's resend of a message whose call failed
+    // ending the line that message continues, so each line of several
+    // messages is split where logd restarted; or, once that message is given
+    // up or another ended the line, the line left open.
+    #[test]
+    fn a_message_sent_again_continues_the_line_its_own_failure_cut()
+    {
+        let (part, end) = (text(b"ab"), text(b"cd\n"));
+        let line = TextLine::new();
+        // The length each call of a delivery carries, 1 for a line's end, with
+        // `outcomes` those of its calls.
+        let calls = |msg: &IpcMessage, own: &mut u64, outcomes: &[Outcome]| {
+            let mut outcomes = outcomes.iter();
+            let mut lengths = Vec::new();
+            line.deliver(msg, own, |m| {
+                lengths.push(length_of(m.label));
+                *outcomes.next().unwrap()
+            });
+            lengths
+        };
+        let (taken, failed) = (Outcome::Answered, Outcome::Failed);
+        assert_eq!(calls(&part, &mut 0, &[taken]), [2]);
+        let mut own = 0;
+        for outcome in [failed, failed, taken]
+        {
+            assert_eq!(calls(&end, &mut own, &[outcome]), [3]);
+        }
+        assert_eq!(calls(&end, &mut 0, &[taken]), [3]);
+
+        // Given up at the window, the line it cut is ended.
+        assert_eq!(calls(&part, &mut 0, &[taken]), [2]);
+        let mut own = 0;
+        assert_eq!(calls(&end, &mut own, &[failed]), [3]);
+        assert_eq!(calls(&end, &mut own, &[Outcome::Dropped]), [3]);
+        assert_eq!(calls(&end, &mut 0, &[taken, taken]), [1, 3]);
+
+        // Another thread's message ends the line and is cut in turn: the
+        // message sent again ends that line first.
+        let mut own = 0;
+        assert_eq!(calls(&part, &mut own, &[failed]), [2]);
+        assert_eq!(calls(&part, &mut 0, &[taken, failed]), [1, 2]);
+        assert_eq!(calls(&part, &mut own, &[taken, taken]), [1, 2]);
     }
 
     // Defect caught: a line on another sender's cap (crashd's crash report
@@ -2334,12 +2672,18 @@ mod tests
     {
         let (count, line) = (AtomicU64::new(2), TextLine::new());
         line.open.store(true, Ordering::Relaxed);
-        line.cut.store(true, Ordering::Relaxed);
+        line.cut_by(&mut 0);
         let msg = line_message("x", LEVEL_NOTICE, 0);
+        let sending = Sending {
+            pace: Pace::Resend,
+            owner: Owner::Library,
+            emitted_us: None,
+            span: Span { begun_us: 0 },
+        };
         let mut sent = Vec::new();
         for outcome in [Outcome::Answered, Outcome::Dropped]
         {
-            let result = send_in_stream(None, &msg, Owner::Library, None, |m, _| {
+            let result = send_in_stream(None, &msg, sending, &mut 0, |m, _| {
                 sent.push(m.label);
                 outcome
             });
@@ -2349,14 +2693,14 @@ mod tests
 
         // The process's own next message carries both, then goes itself.
         sent.clear();
-        send_in_stream(Some((&count, &line)), &msg, Owner::Library, None, |m, _| {
+        send_in_stream(Some((&count, &line)), &msg, sending, &mut 0, |m, _| {
             sent.push(m.label);
             Outcome::Answered
         });
         let notice = drop_notice(2, 0).label;
         assert_eq!(sent, [notice, line_end_label(msg.label), msg.label]);
         assert_eq!(count.load(Ordering::Relaxed), 0);
-        assert!(!line.cut.load(Ordering::Relaxed));
+        assert_eq!(line.cut.load(Ordering::Relaxed), 0);
     }
 
     // Defect caught: a panic whose message is several log messages waiting the
@@ -2423,65 +2767,354 @@ mod tests
         assert_eq!(fields, [(&b"code"[..], &b"23"[..]), (b"name", b"a b=c")]);
     }
 
-    #[test]
-    fn a_timeout_shortens_later_log_calls_until_one_is_answered()
+    /// A receiver on a clock of its own, and what each call made of it waited.
+    struct Receiver
     {
-        let timeout: Result<(), i64> = Err(SyscallError::WouldBlock as i64);
-        let other: Result<(), i64> = Err(SyscallError::InvalidCapability as i64);
-        let answered: Result<(), i64> = Ok(());
-        let own = Bound::Receiver(LOG_CALL_TIMEOUT_MS);
-
-        assert_eq!(call_bound(false, None), Some(own));
-        assert_eq!(
-            call_bound(true, None),
-            Some(Bound::Receiver(LOG_CALL_UNANSWERED_TIMEOUT_MS))
-        );
-
-        // A timeout sets the flag, from either state.
-        assert!(unanswered_after(false, own, &timeout));
-        assert!(unanswered_after(true, own, &timeout));
-        // An answer clears it, from either state.
-        assert!(!unanswered_after(true, own, &answered));
-        assert!(!unanswered_after(false, own, &answered));
-        // Any other failure leaves it as it was.
-        assert!(unanswered_after(true, own, &other));
-        assert!(!unanswered_after(false, own, &other));
+        /// The time, in microseconds since boot.
+        now_us: core::cell::Cell<u64>,
+        /// Whether the process is one that does not wait on the log.
+        no_wait: bool,
+        /// The bound each call was given, in milliseconds.
+        bounds: core::cell::RefCell<Vec<u32>>,
     }
 
-    // The defect caught: a log call made inside a call deadline that outlives
-    // it, or that is made once it has passed; and a timeout at the caller's
-    // deadline read as the receiver's silence, which would cut every later
-    // log call of the process to the short bound.
-    #[test]
-    fn a_call_deadline_bounds_a_log_call_and_its_timeout_blames_no_receiver()
+    impl Receiver
     {
-        let timeout: Result<(), i64> = Err(SyscallError::WouldBlock as i64);
+        fn new() -> Self
+        {
+            Self {
+                now_us: core::cell::Cell::new(1_000_000),
+                no_wait: false,
+                bounds: core::cell::RefCell::new(Vec::new()),
+            }
+        }
+
+        fn sleep(&self, ms: u32)
+        {
+            self.now_us.set(self.now_us.get() + u64::from(ms) * 1000);
+        }
+
+        fn span(&self) -> Span
+        {
+            Span {
+                begun_us: self.now_us.get(),
+            }
+        }
+
+        /// One call of a message sent within `limits`, which the receiver
+        /// answers with `answer` after `after_ms`; whether it had a valid
+        /// answer.
+        fn call(&self, limits: &Limits<'_>, after_ms: u32, answer: Option<()>) -> bool
+        {
+            bounded(
+                limits,
+                || self.now_us.get(),
+                |bound| {
+                    self.bounds.borrow_mut().push(bound);
+                    self.sleep(after_ms.min(bound));
+                    answer.filter(|()| after_ms <= bound)
+                },
+            )
+            .is_some()
+        }
+
+        /// One call of a message of its own, by a thread without a call
+        /// deadline.
+        fn message(&self, patience: &Patience, after_ms: u32, answer: Option<()>) -> bool
+        {
+            let limits = Limits {
+                patience,
+                no_wait: self.no_wait,
+                span: self.span(),
+                left: None,
+            };
+            self.call(&limits, after_ms, answer)
+        }
+
+        /// The bounds since the last look.
+        fn bounds(&self) -> Vec<u32>
+        {
+            self.bounds.take()
+        }
+    }
+
+    // Defect caught: a receiver that answers nothing, or by a reply no
+    // receiver sends, costing each message the full bound; or its waits,
+    // split among calls that shorter bounds cut, adding up past it; or an
+    // answer that does not give a slowed receiver its full bound back.
+    #[test]
+    fn calls_without_an_answer_cost_one_bound_in_all_until_one_is_answered()
+    {
+        const NEVER: u32 = u32::MAX;
+        let (receiver, patience) = (Receiver::new(), Patience::new());
+        // No answer, then a malformed one after 2 s, then at once: each takes
+        // the time it waited.
+        let limits = Limits {
+            patience: &patience,
+            no_wait: false,
+            span: receiver.span(),
+            left: Some(Duration::from_secs(1)),
+        };
+        assert!(!receiver.call(&limits, NEVER, Some(())));
+        assert!(!receiver.message(&patience, 2000, None));
+        assert!(!receiver.message(&patience, 0, None));
+        assert!(!receiver.message(&patience, NEVER, Some(())));
+        assert!(!receiver.message(&patience, NEVER, Some(())));
+        assert_eq!(receiver.bounds(), [1000, 4000, 2000, 2000, 10]);
+        // An answer within the short bound gives the full one back.
+        assert!(receiver.message(&patience, 10, Some(())));
+        assert!(receiver.message(&patience, 0, Some(())));
+        assert_eq!(receiver.bounds(), [10, LOG_CALL_TIMEOUT_MS]);
+    }
+
+    // Defect caught: a receiver slowed by load, which answers every call
+    // within the bound but late, costing an ordinary process its lines after
+    // the first few.
+    #[test]
+    fn a_receiver_that_always_answers_late_loses_no_line_of_an_ordinary_process()
+    {
+        let (receiver, patience) = (Receiver::new(), Patience::new());
+        for _ in 0..100
+        {
+            assert!(receiver.message(&patience, 1500, Some(())));
+        }
+        assert_eq!(receiver.bounds(), [LOG_CALL_TIMEOUT_MS; 100]);
+    }
+
+    // Defect caught: a logd that answers every call just late costing a
+    // process that does not wait on the log (procmgr) its wait on every line,
+    // for as long as logd likes.
+    #[test]
+    fn a_receiver_that_always_answers_late_costs_a_no_wait_process_one_bound()
+    {
+        let receiver = Receiver {
+            no_wait: true,
+            ..Receiver::new()
+        };
+        let patience = Patience::new();
+        let begun_us = receiver.now_us.get();
+        for _ in 0..4
+        {
+            receiver.message(&patience, 1500, Some(()));
+        }
+        assert_eq!(receiver.bounds(), [5000, 3500, 2000, 500]);
+        assert_eq!(
+            receiver.now_us.get() - begun_us,
+            u64::from(LOG_CALL_TIMEOUT_MS) * 1000
+        );
+        for _ in 0..3
+        {
+            receiver.message(&patience, 1500, Some(()));
+        }
+        assert_eq!(receiver.bounds(), [LOG_CALL_UNANSWERED_TIMEOUT_MS; 3]);
+        // A prompt answer gives a second back, and an idle logd's answers the
+        // whole patience.
+        for _ in 0..7
+        {
+            assert!(receiver.message(&patience, 0, Some(())));
+        }
+        assert_eq!(receiver.bounds(), [10, 1010, 2010, 3010, 4010, 5000, 5000]);
+        // One at the end of its second gives back what it took.
+        assert!(receiver.message(&patience, LOG_CALL_PROMPT_MS, Some(())));
+        assert!(receiver.message(&patience, 0, Some(())));
+        assert_eq!(receiver.bounds(), [5000, 5000]);
+    }
+
+    // Defect caught: a logd that answers a no-wait process at once now and
+    // then getting its whole bound back each time, and so 5 s of it again and
+    // again.
+    #[test]
+    fn prompt_answers_between_late_ones_cost_a_no_wait_process_a_second_each()
+    {
+        const NEVER: u32 = u32::MAX;
+        for prompt in 1..=8u32
+        {
+            for late_ms in [LOG_CALL_PROMPT_MS + 1, 4990, NEVER]
+            {
+                let receiver = Receiver {
+                    no_wait: true,
+                    ..Receiver::new()
+                };
+                let patience = Patience::new();
+                let begun_us = receiver.now_us.get();
+                let (mut calls, mut answered) = (0u64, 0u64);
+                for _ in 0..20
+                {
+                    receiver.message(&patience, late_ms, Some(()));
+                    for _ in 0..prompt
+                    {
+                        answered += u64::from(receiver.message(&patience, 0, Some(())));
+                    }
+                    calls += 1 + u64::from(prompt);
+                }
+                let waited_ms = (receiver.now_us.get() - begun_us) / 1000;
+                let most_ms = u64::from(LOG_CALL_TIMEOUT_MS)
+                    + answered * u64::from(LOG_CALL_PROMPT_MS)
+                    + calls * u64::from(LOG_CALL_UNANSWERED_TIMEOUT_MS);
+                assert!(
+                    waited_ms <= most_ms,
+                    "{prompt} prompt answers after each of {late_ms} ms cost {waited_ms} ms"
+                );
+            }
+        }
+    }
+
+    // Defect caught: a logd that keeps one thread of a no-wait process waiting
+    // while it answers another at once, the answer cancelling what the wait
+    // cost.
+    #[test]
+    fn an_answer_to_one_thread_does_not_pay_for_another_s_wait()
+    {
+        let receiver = Receiver {
+            no_wait: true,
+            ..Receiver::new()
+        };
+        let patience = Patience::new();
+        let waiting = patience.begin();
+        assert!(receiver.message(&patience, 0, Some(())));
+        patience.settle(waiting, u64::from(LOG_CALL_TIMEOUT_MS), 0);
+        assert_eq!(
+            Patience::left_ms(patience.begin()),
+            LOG_CALL_UNANSWERED_TIMEOUT_MS
+        );
+    }
+
+    // Defect caught: a call that timed out on a receiver since replaced, or
+    // that has answered another thread since, taking its wait off the
+    // patience with the new one, so the lines written while that starts are
+    // dropped; or two threads' waits at once charged as one.
+    #[test]
+    fn a_wait_begun_before_a_restore_is_not_charged_after_it()
+    {
+        let patience = Patience::new();
+        let (first, second) = (patience.begin(), patience.begin());
+        patience.settle(first, 1200, 0);
+        patience.settle(second, 1300, 0);
+        assert_eq!(Patience::left_ms(patience.begin()), 2500);
+        let old = patience.begin();
+        patience.restore();
+        patience.settle(old, 5000, 0);
+        assert_eq!(Patience::left_ms(patience.begin()), LOG_CALL_TIMEOUT_MS);
+        let new = patience.begin();
+        patience.settle(new, u64::MAX, 0);
+        assert_eq!(
+            Patience::left_ms(patience.begin()),
+            LOG_CALL_UNANSWERED_TIMEOUT_MS
+        );
+    }
+
+    // Defect caught: a log call that outlives its thread's call deadline or
+    // the span of its message, or that is made once either has passed.
+    #[test]
+    fn a_log_call_ends_with_its_message_s_span_and_its_thread_s_deadline()
+    {
         let ms = Duration::from_millis;
+        let span = Span { begun_us: 7 };
+        let full = u64::from(LOG_CALL_TIMEOUT_MS) * 1000;
+        assert_eq!(span.rest_ms(7, None), LOG_CALL_TIMEOUT_MS);
+        // A part of a millisecond spent is one less left.
+        assert_eq!(span.rest_ms(8, None), LOG_CALL_TIMEOUT_MS - 1);
+        assert_eq!(span.rest_ms(7 + full - 3000, None), 3);
+        assert_eq!(span.rest_ms(7 + full, None), 0);
+        assert_eq!(span.rest_ms(u64::MAX, None), 0);
+        assert_eq!(span.rest_ms(7, Some(ms(30))), 30);
+        assert_eq!(span.rest_ms(7, Some(ms(60_000))), LOG_CALL_TIMEOUT_MS);
+        assert_eq!(span.rest_ms(7, Some(Duration::ZERO)), 0);
 
-        // A deadline nearer than the call's own bound bounds the call.
-        assert_eq!(call_bound(false, Some(ms(30))), Some(Bound::Deadline(30)));
-        assert_eq!(call_bound(true, Some(ms(3))), Some(Bound::Deadline(3)));
-        // A farther one leaves the call's own bound.
-        assert_eq!(
-            call_bound(false, Some(ms(60_000))),
-            Some(Bound::Receiver(LOG_CALL_TIMEOUT_MS))
-        );
-        assert_eq!(
-            call_bound(true, Some(ms(30))),
-            Some(Bound::Receiver(LOG_CALL_UNANSWERED_TIMEOUT_MS))
-        );
-        // A passed deadline makes no call.
-        assert_eq!(call_bound(false, Some(Duration::ZERO)), None);
+        let (receiver, patience) = (Receiver::new(), Patience::new());
+        for (begun_ms, left) in [(LOG_CALL_TIMEOUT_MS, None), (0, Some(Duration::ZERO))]
+        {
+            let limits = Limits {
+                patience: &patience,
+                no_wait: false,
+                span: receiver.span(),
+                left,
+            };
+            receiver.sleep(begun_ms);
+            assert!(!receiver.call(&limits, 0, Some(())));
+        }
+        assert_eq!(receiver.bounds(), []);
+    }
 
-        // A timeout at the deadline leaves the flag as it was.
-        assert!(!unanswered_after(false, Bound::Deadline(30), &timeout));
-        assert!(unanswered_after(true, Bound::Deadline(3), &timeout));
-        // An answer within it still clears the flag.
-        assert!(!unanswered_after(
-            true,
-            Bound::Deadline(3),
-            &Ok::<(), i64>(())
-        ));
+    // Defect caught: a message a full bound for each of its calls and one more
+    // for its sleeps: its name asked for, its window full again and again, and
+    // the receiver answering each call just inside the bound.
+    #[test]
+    fn a_message_waits_one_bound_whatever_the_receiver_answers()
+    {
+        let named = stream_label(5, LEVEL_INFO) | SENDER_NAMED;
+        let msg = IpcMessage::builder(named).bytes(0, b"line\n").build();
+        // Each call's wait, and the hint of every answer but the first two.
+        for (after_ms, retry_ms) in [(10, 1), (900, 400), (4990, 1), (1, 4000), (0, u32::MAX)]
+        {
+            let (receiver, patience) = (Receiver::new(), Patience::new());
+            let limits = Limits {
+                patience: &patience,
+                no_wait: false,
+                span: receiver.span(),
+                left: None,
+            };
+            let begun_us = receiver.now_us.get();
+            let mut answers = [StreamAnswer::NameUnknown, StreamAnswer::Taken].into_iter();
+            let outcome = deliver(
+                &msg,
+                || Some(name_message(b"vfsd")),
+                |_| {
+                    let answer = answers
+                        .next()
+                        .unwrap_or(StreamAnswer::WindowFull { retry_ms });
+                    receiver.call(&limits, after_ms, Some(())).then_some(answer)
+                },
+                |hint| {
+                    let rest = limits.span.rest_ms(receiver.now_us.get(), None);
+                    let waits = may_wait(hint, rest);
+                    if waits
+                    {
+                        receiver.sleep(hint);
+                    }
+                    waits
+                },
+                || (),
+            );
+            assert_ne!(outcome, Outcome::Answered);
+            let waited_ms = (receiver.now_us.get() - begun_us) / 1000;
+            assert!(
+                waited_ms <= u64::from(LOG_CALL_TIMEOUT_MS),
+                "{after_ms} ms a call and {retry_ms} ms a hint cost {waited_ms} ms"
+            );
+        }
+    }
+
+    // Defect caught: a held queue, or what an exit sends itself, a full bound
+    // for each of its messages; its messages left at the end lost uncounted;
+    // or a line their loss leaves open joined by the next text.
+    #[test]
+    fn a_queue_sent_at_once_ends_with_its_span()
+    {
+        let mut queue = empty();
+        for line in [&b"one\n"[..], b"two", b" more\n", b"three\nfour\n"]
+        {
+            assert!(queue.push(&text(line), 1));
+        }
+        let (count, line) = (AtomicU64::new(0), TextLine::new());
+        let receiver = Receiver::new();
+        let span = receiver.span();
+        let mut sent = 0;
+        send_within(
+            &mut queue,
+            || span.left_ms(receiver.now_us.get()),
+            &count,
+            &line,
+            |msg, _| {
+                sent += 1;
+                receiver.sleep(2500);
+                line.deliver(msg, &mut 0, |_| Outcome::Answered);
+            },
+        );
+        assert_eq!(sent, 2);
+        assert!(queue.is_empty());
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        assert_ne!(line.cut.load(Ordering::Relaxed), 0);
     }
 
     // Defect caught: the lines svcmgr holds for the death of a log sink that
@@ -2492,31 +3125,24 @@ mod tests
     #[test]
     fn a_restarted_receiver_gets_the_full_bound_after_a_dead_one_timed_out()
     {
-        let timeout = || Err::<(), i64>(SyscallError::WouldBlock as i64);
-        // A receiver that starts receiving `start_ms` after a call is made:
-        // it answers a call whose bound outlasts its start.
-        let starting = |start_ms: u32| {
-            move |bound: u32| {
-                if bound > start_ms { Ok(()) } else { timeout() }
-            }
-        };
+        let receiver = Receiver::new();
         // The restarted logd of the failed boot started receiving about 50 ms
         // after svcmgr wrote its first held line.
         let start_ms = 50;
         assert!(LOG_CALL_UNANSWERED_TIMEOUT_MS < start_ms && start_ms < LOG_CALL_TIMEOUT_MS);
 
         // A line written while no receiver receives times out.
-        assert_eq!(bounded(None, |_| timeout()), None);
+        assert!(!receiver.message(&PATIENCE, u32::MAX, Some(())));
         // Its timeout shortens the next call below the restarted receiver's
         // start: the line is dropped.
-        assert_eq!(bounded(None, starting(start_ms)), None);
+        assert!(!receiver.message(&PATIENCE, start_ms, Some(())));
         // Told of the restart, the process waits the full bound for the next
         // line, which the restarted receiver answers, and later lines keep the
         // full bound.
         receiver_restarted();
-        assert_eq!(bounded(None, starting(start_ms)), Some(()));
-        assert_eq!(bounded(None, starting(start_ms)), Some(()));
-        assert!(!RECEIVER_UNANSWERED.load(Ordering::Relaxed));
+        assert!(receiver.message(&PATIENCE, start_ms, Some(())));
+        assert!(receiver.message(&PATIENCE, start_ms, Some(())));
+        assert_eq!(receiver.bounds(), [5000, 10, 5000, 5000]);
     }
 
     #[test]
@@ -2681,10 +3307,28 @@ mod tests
         set_max_level(LEVEL_INFO);
     }
 
+    /// The answer to a message labelled `sent` of a reply labelled `label`,
+    /// with `word` when the label is one that carries a word.
+    fn answer(sent: u64, label: u64, word: u64) -> Option<StreamAnswer>
+    {
+        let reply = IpcMessage::builder(label);
+        let reply = if label == WINDOW_FULL || label == ipc::gate::REQUEST_REFUSED
+        {
+            reply.word(0, word)
+        }
+        else
+        {
+            reply
+        };
+        StreamAnswer::take(sent, &reply.build()).ok()
+    }
+
     /// A [`deliver`] of a message labelled `label`, with `name` the
     /// process's kept name and `replies` the outcome of each call in turn
     /// (`None`: the call failed): the label of each call made, and the
     /// delivery's result.
+    ///
+    /// Each reply is judged as a call's is ([`StreamAnswer::take`]).
     fn delivery(label: u64, name: Option<&[u8]>, replies: &[Option<u64>]) -> (Vec<u64>, bool)
     {
         let msg = IpcMessage::builder(label).bytes(0, b"line\n").build();
@@ -2698,7 +3342,7 @@ mod tests
                 replies
                     .next()
                     .expect("a call past the replies the test gives")
-                    .map(|label| (label, 0))
+                    .and_then(|label| answer(m.label, label, 0))
             },
             |_| panic!("no reply here is WINDOW_FULL"),
             || (),
@@ -2724,7 +3368,8 @@ mod tests
             || None,
             |m| {
                 labels.push(m.label);
-                replies.next()
+                let (label, word) = replies.next()?;
+                answer(m.label, label, word)
             },
             |hint| {
                 hints.push(hint);
@@ -2775,19 +3420,46 @@ mod tests
         assert_eq!(outcome, Outcome::Dropped);
     }
 
-    // Defect caught: a resend that outlasts the call's own bound or the
-    // thread's call deadline, so a refused sender waits on logd longer than a
-    // wedged logd would hold it.
+    // Defect caught: a line the receiver's request gate refused taken as
+    // delivered, so its loss goes uncounted; or sent again, for ever by the
+    // log sender, though the gate refuses it each time.
+    #[test]
+    fn a_line_the_request_gate_refuses_is_dropped_at_once()
+    {
+        let (labels, _, outcome) = paced(&[(ipc::gate::REQUEST_REFUSED, 4)], &[]);
+        assert_eq!(labels.len(), 1);
+        assert_eq!(outcome, Outcome::Dropped);
+    }
+
+    // Defect caught: a reply no receiver sends taken as an answer, so the line
+    // is lost as delivered.
+    #[test]
+    fn a_reply_the_message_cannot_have_is_a_failed_call()
+    {
+        for reply in [
+            (6, 0),
+            (NAME_REFUSED, 0),
+            (RECORD_REJECTED, 0),
+            (1 << 32, 0),
+        ]
+        {
+            assert_eq!(paced(&[reply], &[]).2, Outcome::Failed, "{reply:?}");
+        }
+    }
+
+    // Defect caught: a resend that outlasts what is left of its message's span
+    // or its thread's call deadline, so a refused sender waits on logd longer
+    // than a wedged logd would hold it; or one left too little time to be
+    // answered, so a line known refused is lost as one the receiver may hold.
     #[test]
     fn a_resend_waits_only_within_the_bound_and_the_deadline()
     {
-        let ms = Duration::from_millis;
-        assert!(may_wait(0, 10, None));
-        assert!(may_wait(u64::from(LOG_CALL_TIMEOUT_MS) - 10, 10, None));
-        assert!(!may_wait(u64::from(LOG_CALL_TIMEOUT_MS) - 9, 10, None));
-        assert!(may_wait(0, 10, Some(ms(11))));
-        assert!(!may_wait(0, 10, Some(ms(10))));
-        assert!(!may_wait(u64::MAX, u32::MAX, None));
+        let full = LOG_CALL_TIMEOUT_MS;
+        assert!(may_wait(10, full));
+        assert!(may_wait(full - LOG_CALL_UNANSWERED_TIMEOUT_MS, full));
+        assert!(!may_wait(full - LOG_CALL_UNANSWERED_TIMEOUT_MS + 1, full));
+        assert!(!may_wait(1, 0));
+        assert!(!may_wait(u32::MAX, u32::MAX - 1));
     }
 
     // Defect caught: a dropped chunk counted as no line, or a chunk of three
@@ -2828,8 +3500,8 @@ mod tests
         let outcome = deliver(
             &msg,
             || None,
-            |_| Some((WINDOW_FULL, 20)),
-            |hint| may_wait(0, hint, left),
+            |_| Some(StreamAnswer::WindowFull { retry_ms: 20 }),
+            |hint| may_wait(hint, Span { begun_us: 0 }.rest_ms(0, left)),
             || (),
         );
         assert_eq!(outcome, Outcome::Dropped);
@@ -2908,27 +3580,37 @@ mod tests
     {
         let named = stream_label(5, LEVEL_INFO) | SENDER_NAMED;
         let msg = IpcMessage::builder(named).bytes(0, b"line\n").build();
-        let mut replies = [NAME_UNKNOWN, NAME_REFUSED, 0].into_iter();
+        let mut replies = [
+            StreamAnswer::NameUnknown,
+            StreamAnswer::NameRefused,
+            StreamAnswer::Taken,
+        ]
+        .into_iter();
         let mut forgotten = false;
         let outcome = deliver(
             &msg,
             || Some(name_message(b"vfsd")),
-            |_| replies.next().map(|label| (label, 0)),
+            |_| replies.next(),
             |_| panic!("no reply here is WINDOW_FULL"),
             || forgotten = true,
         );
         assert_eq!(outcome, Outcome::Answered);
         assert!(forgotten);
         // A registration answered, or a failed call, keeps the name.
-        assert!(keeps_name(Some((0, 0))));
+        assert!(keeps_name(Some(StreamAnswer::Taken)));
         assert!(keeps_name(None));
-        assert!(!keeps_name(Some((NAME_REFUSED, 0))));
+        assert!(!keeps_name(Some(StreamAnswer::NameRefused)));
         let mut forgotten = false;
-        let mut replies = [NAME_UNKNOWN, 0, 0].into_iter();
+        let mut replies = [
+            StreamAnswer::NameUnknown,
+            StreamAnswer::Taken,
+            StreamAnswer::Taken,
+        ]
+        .into_iter();
         let _ = deliver(
             &msg,
             || Some(name_message(b"vfsd")),
-            |_| replies.next().map(|label| (label, 0)),
+            |_| replies.next(),
             |_| panic!("no reply here is WINDOW_FULL"),
             || forgotten = true,
         );
@@ -2976,7 +3658,7 @@ mod tests
         );
         assert_eq!(
             delivery(unnamed, Some(b"x"), &[Some(NAME_UNKNOWN)]),
-            (vec![unnamed], true)
+            (vec![unnamed], false)
         );
         assert_eq!(delivery(named, Some(b"x"), &[None]), (vec![named], false));
     }
@@ -3266,8 +3948,16 @@ mod tests
             |m| {
                 clock += 2_048;
                 ages.push(age_of(attempt(m, kind, Some(1_000), clock).label));
-                let reply = if ages.len() == 1 { WINDOW_FULL } else { 0 };
-                Some((reply, 1))
+                Some(
+                    if ages.len() == 1
+                    {
+                        StreamAnswer::WindowFull { retry_ms: 1 }
+                    }
+                    else
+                    {
+                        StreamAnswer::Taken
+                    },
+                )
             },
             |_| true,
             || (),

@@ -52,6 +52,7 @@ use ipc::log_query::{
     QUERY_STALE, SLOT_PREVIOUS, Subscribed, Walk, reply_more, reply_status, slot_entry,
     slots_request, subscribe_request,
 };
+use ipc::reply::Fault;
 use ipc::stream_labels::LEVEL_WARN;
 
 use super::procmgr::logd_query_call;
@@ -129,7 +130,11 @@ impl Subscriber
     fn subscribe_with(&mut self, cap: u64, signal_rights: u64) -> Result<Subscribed, u64>
     {
         let request = subscribe_request(self.signal_copy(signal_rights));
-        let sub = Subscribed::decode(&logd_query_call(cap, &request))?;
+        let sub = Subscribed::take(&logd_query_call(cap, &request)).map_err(|fault| match fault
+        {
+            Fault::Refused(status) => status,
+            Fault::Malformed => panic!("logd_follow: malformed subscription reply"),
+        })?;
         assert!(
             sub.token != 0 && self.token == 0,
             "logd_follow: subscription reply {sub:?} for a subscriber with token {}",

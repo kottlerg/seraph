@@ -31,8 +31,10 @@
 //! its table as the rows say ([`gate::gate`], [`request_gate_holds`]), its
 //! any-of rights through [`Rights::intersects`] ([`rights_intersect_holds`]);
 //! the reply gate, which takes a reply of a stated shape whole or not at all
-//! ([`reply::take`], [`reply_is_taken_whole`]), and one of counted items the
-//! same ([`reply::take_items`], [`items_are_taken_whole`]); and the name block of a request
+//! ([`reply::take`], [`reply_is_taken_whole`]), one of counted items the
+//! same ([`reply::take_items`], [`items_are_taken_whole`]), and passes one to
+//! a decoder of its own only without a capability ([`reply::capless`],
+//! [`capless_reply_holds`]); and the name block of a request
 //! ([`name_block`], [`name_block_holds`]).
 
 use syscall_abi::{FAULT_LABEL, FAULT_REPLY_KILL, MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX};
@@ -252,8 +254,8 @@ pub fn ipc_holds(input: &[u8])
 /// layout on each data word, its top byte, next two bytes and whole value as a
 /// kind code, a rights value and an identity to encode as a badge, and, cut to
 /// the kind and rights fields, as the badge over the word's identity bits, two
-/// rights sets of the shape's bytes 2 to 5, and the reply gate on each shape a
-/// block driver's replies have.
+/// rights sets of the shape's bytes 2 to 5, and the reply gate on a reply that
+/// carries no capability and on each shape a block driver's replies have.
 fn shared_holds(input: &Input<'_>)
 {
     name_block_holds(
@@ -277,6 +279,7 @@ fn shared_holds(input: &Input<'_>)
     }
     rights_intersect_holds(input.shape_pair(2), input.shape_pair(4));
     let (msg, refusals) = (input.message(), &iommu_errors::REFUSALS);
+    capless_reply_holds(msg);
     reply_is_taken_whole::<1, 0>(msg, refusals);
     items_are_taken_whole::<2>(msg, refusals);
     let refusals = &blk_labels::REFUSALS;
@@ -675,6 +678,29 @@ pub(crate) fn items_are_taken_whole<const ITEM: usize>(msg: &IpcMessage, refusal
     }
 }
 
+/// [`reply::capless`] passes `msg` as delivered exactly when it carries no
+/// capability; any other is malformed, each of its capabilities deleted
+/// ([`carries_no_result`]).
+pub(crate) fn capless_reply_holds(msg: &IpcMessage)
+{
+    let mut deleted = Deleted::default();
+    match reply::capless_with(msg, |cap| deleted.note(cap))
+    {
+        Ok(read) => assert!(
+            core::ptr::eq(read, msg) && msg.caps().is_empty() && deleted.count == 0,
+            "a reply that carries a capability was read as one that carries none"
+        ),
+        Err(fault) =>
+        {
+            assert!(
+                !msg.caps().is_empty(),
+                "a reply that carries no capability was refused for one"
+            );
+            carries_no_result(msg, &[], fault, &deleted);
+        }
+    }
+}
+
 /// The capabilities a decoder deleted, in order: the first
 /// [`MSG_CAP_SLOTS_MAX`], and how many.
 #[derive(Default)]
@@ -694,6 +720,14 @@ impl Deleted
             *slot = cap;
         }
         self.count = self.count.saturating_add(1);
+    }
+
+    /// Whether exactly `caps` were deleted, once each, in order.
+    fn are(&self, caps: &[u64]) -> bool
+    {
+        self.caps
+            .get(..self.count)
+            .is_some_and(|deleted| same_words(deleted, caps))
     }
 }
 
@@ -716,10 +750,7 @@ fn carries_no_result(msg: &IpcMessage, refusals: &[u64], fault: Fault, deleted: 
         "a reply was refused for another reason than its own"
     );
     assert!(
-        deleted
-            .caps
-            .get(..deleted.count)
-            .is_some_and(|caps| same_words(caps, msg.caps())),
+        deleted.are(msg.caps()),
         "a reply that carries no result kept a capability"
     );
 }

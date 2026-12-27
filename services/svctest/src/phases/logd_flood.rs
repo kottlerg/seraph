@@ -278,11 +278,11 @@ impl Window
         let reply =
             unsafe { ipc::ipc_call_timeout(self.flush, &msg, ipc_buf, log::LOG_CALL_TIMEOUT_MS) }
                 .map_err(|e| format!("logd_flood: LOG_FLUSH not answered ({e})"))?;
-        match FlushAnswer::decode(&reply)
+        match FlushAnswer::take(&reply)
         {
             Ok(FlushAnswer::Flushed { token }) => Ok((token, None)),
             Ok(FlushAnswer::Pending { token, retry_ms }) => Ok((token, Some(retry_ms))),
-            Err(status) => Err(format!("logd_flood: LOG_FLUSH refused ({status:#x})")),
+            Err(fault) => Err(format!("logd_flood: LOG_FLUSH: {fault}")),
         }
     }
 

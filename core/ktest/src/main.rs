@@ -1129,8 +1129,7 @@ fn wait_us(target_us: u64)
 /// cap (docs/fault-handling.md § Security), so this binds a cap derived from
 /// `endpoint` with `badge` attached, then deletes that cap: the binding holds
 /// its own reference on the endpoint object and the badge it was bound with.
-/// The derived cap carries no Receive right, since the delete of one that does
-/// ends every receive on the endpoint (docs/ipc-design.md § Endpoints).
+/// The derived cap carries the Send right alone: a binding needs no Receive one.
 ///
 /// # Errors
 /// The failing syscall's error code.

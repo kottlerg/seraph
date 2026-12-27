@@ -68,12 +68,13 @@ fn cap_live(cap: u64) -> bool
     syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS).is_ok()
 }
 
-/// Two opens of one file each hold a page; one closes. Its page cap is
-/// revoked and the other's is not, and the other can still release its own
-/// page. The closed open's cap then names no open, even once a new open
-/// reuses its table index. A node cap refuses the labels of an open, and an
-/// open cap refuses `FS_OPEN` and every `NS_*` label but `NS_STAT`. Appends and
-/// `NS_STAT` on two opens ([`opens_append_and_stat`]) come last.
+/// Two opens of one file each hold a page; one closes. Its page cap is revoked
+/// and the other's is not, and the other can still release its own page. The
+/// closed open's cap then names no open, even once a new open takes its place
+/// in the table: the driver gives no two opens one id. A node cap refuses the
+/// labels of an open, and an open cap refuses `FS_OPEN` and every `NS_*` label
+/// but `NS_STAT`. Appends and `NS_STAT` on two opens
+/// ([`opens_append_and_stat`]) come last.
 pub fn fs_close_isolates_opens_phase(_: &Caps)
 {
     const COOKIE_A: u64 = 0xA1;
@@ -100,8 +101,8 @@ pub fn fs_close_isolates_opens_phase(_: &Caps)
     );
     assert!(!cap_live(page_b), "b's release left its page cap live");
 
-    // a's cap is stale: its open is gone, and the next open takes its index
-    // under a new generation.
+    // a's cap is stale: its open is gone, and the next open has an id of its
+    // own.
     assert_eq!(
         fs_read_memory(a, 0, 2, ipc_buf).err(),
         Some(ipc::fs_errors::INVALID_BADGE),
@@ -111,7 +112,7 @@ pub fn fs_close_isolates_opens_phase(_: &Caps)
     assert_eq!(
         fs_close(a, ipc_buf),
         ipc::fs_errors::INVALID_BADGE,
-        "FS_CLOSE on a closed open whose index a new open reuses"
+        "FS_CLOSE on a closed open, once a new open was made"
     );
     let (page_c, _) = fs_read_memory(c, 0, 3, ipc_buf).expect("FS_READ_MEMORY on c");
     assert!(cap_live(page_c), "a's stale close reached c");

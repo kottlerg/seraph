@@ -1093,9 +1093,8 @@ impl NamedWindow
 /// the delivered caps is not `0`, the round carries other than
 /// `1 + ceil(total / 8)` data words, a name's byte is not visible ASCII, or
 /// a padding byte is not `0`. The round's caps stay the caller's. A
-/// delivered cap of `0`, the handle the kernel delivers for a cap a revoke
-/// freed in transfer, is read and named like any other, though no pack
-/// makes it.
+/// round's cap of `0`, which names no capability, is read and named like any
+/// other, though no pack makes it and the kernel delivers none.
 pub fn unpack_named(round: &BootstrapRound) -> Result<NamedWindow, u64>
 {
     let invalid = bootstrap_errors::INVALID;

@@ -383,20 +383,19 @@ forwards it, and deletes a cap it does not keep. The parser refuses a `:grant` e
 receive-side owner of the master log endpoint. Exactly one recipe carries
 `log_sink = yes`.
 
-A log-sink service's bootstrap round is **not** assembled from `seed` or
-`provides`. svcmgr mints it from the reserved log-sink sources init endows
-at handover (the master-log endpoint source, the procmgr `SEND|GRANT`
-death-auth source, the `KernelLog` source and the persistent-store `Memory` source — see
-[`process-lifecycle.md`](../../../docs/process-lifecycle.md)) and from
-its `devmgr.class.serial`, `devmgr.class.framebuffer` and `timed` publications, and from the
-Notification it waits on for the [serial clients](#serial-clients). The round has
-nine positional slots, carried with a presence word as
-[`seed`](#seed) describes, so an absent slot rides as no cap:
+A log-sink service's bootstrap round is **not** assembled from `seed` or `provides`. svcmgr mints it
+from the reserved log-sink sources init endows at handover (the master-log endpoint source, the SEND
+on init-logd's handover endpoint, the procmgr `SEND|GRANT` death-auth source, the `KernelLog` source
+and the persistent-store `Memory` source — see
+[`process-lifecycle.md`](../../../docs/process-lifecycle.md)) and from its `devmgr.class.serial`,
+`devmgr.class.framebuffer` and `timed` publications, and from the Notification it waits on for the
+[serial clients](#serial-clients). The round has nine positional slots, carried with a presence word
+as [`seed`](#seed) describes, so an absent slot rides as no cap:
 
 | Index | Cap |
 |---|---|
 | 0 | `RECV` on the master log endpoint |
-| 1 | `SEND` on the master log endpoint (single-use; the `HANDOVER_PULL` drain then the terminal `HANDOVER_RELEASE`, then deleted; see the [logd handover protocol](../../logd/docs/handover-protocol.md#call-shape)). Absent on a restart once procmgr reports init reaped — no init-logd remains to pull from; present on a restart before that ([Restart Protocol § Death detection](restart-protocol.md#death-detection)) |
+| 1 | `SEND` on init-logd's handover endpoint (single-use; the `HANDOVER_PULL` drain then the terminal `HANDOVER_RELEASE`, then deleted; see the [logd handover protocol](../../logd/docs/handover-protocol.md#call-shape)). Absent on a restart once init-logd has exited, which revokes svcmgr's source, or procmgr reports init reaped — no init-logd remains to pull from; present on a restart before that ([Restart Protocol § Death detection](restart-protocol.md#death-detection)) |
 | 2 | badged `SEND\|GRANT` on procmgr carrying `DEATH_EQ_AUTHORITY` (logd registers per-sender death-notifications for slot reclaim; see [logd README](../../logd/README.md#bootstrap-caps)) |
 | 3 | the `serial` class SEND, derived from the `devmgr.class.serial` publication (logd resolves the serial driver via `QUERY_DEVICE`; see [logd README](../../logd/README.md#bootstrap-caps)) |
 | 4 | the `framebuffer` class SEND, derived from the `devmgr.class.framebuffer` publication (logd resolves the framebuffer driver via `QUERY_DEVICE`) |
@@ -417,7 +416,7 @@ requires only `cap[0]`.
 svcmgr holds the master-log source, the `KernelLog` source and the persistent-store source for
 the system's life, so the round
 also drives every restart (`cap[1]` absent and the history pull skipped once
-procmgr reports init reaped; present, with the pull, on a
+init-logd has exited; present, with the pull, on a
 restart before that), each relaunched logd
 re-attaching a fresh RECV to the same endpoint object every sender already
 targets, with `restart` and `critical` behaving as for any other service. On a

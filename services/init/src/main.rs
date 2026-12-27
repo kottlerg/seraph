@@ -777,8 +777,9 @@ fn run(info_ptr: u64) -> !
 
     // ── Create endpoints ─────────────────────────────────────────────────────
     //
-    // The five endpoints below are retyped before the log thread's, and init's
-    // arena reserve counts them (`bootstrap::INIT_ENDPOINTS_BEFORE_LOG_THREAD`).
+    // The four endpoints below and the log thread's two and wait set are
+    // retyped before that thread, and init's arena reserve counts them
+    // (`bootstrap::INIT_ENDPOINTS_BEFORE_LOG_THREAD`).
 
     let Ok(init_bootstrap_ep) = syscall::cap_create_endpoint(endpoint_slab())
     else
@@ -839,12 +840,9 @@ fn run(info_ptr: u64) -> !
     // `services/logd/docs/handover-protocol.md`. The same kernel endpoint
     // object is reused, so every existing badged SEND cap survives the
     // handover unchanged.
-    let Ok(log_ep) = syscall::cap_create_endpoint(endpoint_slab())
-    else
-    {
-        logging::log(LEVEL_EMERGENCY, "FATAL: cannot create log endpoint");
-        syscall::thread_exit();
-    };
+    // The exchange has an endpoint of its own, created here too.
+    let log_endpoints = logging::create_endpoints();
+    let log_ep = log_endpoints.log;
 
     // Log thread cap retained so init's reap-handoff
     // (`procmgr.REGISTER_INIT_TEARDOWN`) can include it: procmgr binds a
@@ -855,7 +853,13 @@ fn run(info_ptr: u64) -> !
     // SAFETY: `run` executes once, on init's main thread, and this is its only
     // `spawn_log_thread` call.
     let init_logd_thread_cap = unsafe {
-        logging::spawn_log_thread(info, &mut init_arena, log_ep, ioport_cap, kernel_log_cap)
+        logging::spawn_log_thread(
+            info,
+            &mut init_arena,
+            &log_endpoints,
+            ioport_cap,
+            kernel_log_cap,
+        )
     };
 
     // Badged SEND on the log endpoint for init's own `log()` lines so
@@ -874,7 +878,6 @@ fn run(info_ptr: u64) -> !
     // INIT_IPC_BUFFER_VA is this thread's IPC buffer, placed above, page-aligned.
     let ipc_buf = INIT_IPC_BUFFER_VA as *mut u64;
     logging::set_ipc_logging(init_log_send, ipc_buf);
-    logging::register_name(logging::INIT_NAME);
 
     // Derive from init's full-range root SchedControl the baseline band the
     // spawn chain distributes ([PRIORITY_MIN, sched_policy::BASELINE_PRIORITY_MAX]).
@@ -1291,7 +1294,7 @@ fn run(info_ptr: u64) -> !
         vfsd_service_ep,
         memmgr_service_ep,
         system_root_cap,
-        log_ep,
+        (log_ep, log_endpoints.handover),
         thread_caps,
         ipc_buf,
         init_logd_thread_cap,

@@ -71,8 +71,9 @@ pub const RECORD_BYTES_WORD: usize = 4;
 const _: () = assert!(RECORD_MAX_BYTES <= (MSG_DATA_WORDS_MAX - RECORD_BYTES_WORD) * 8);
 
 /// The retry hint init-logd gives a flush once real-logd's drain has begun
-/// ([`unserved_reply`]): real-logd's owner thread takes the endpoint's calls
-/// within the handover, milliseconds away.
+/// ([`unserved_reply`]), which it takes only between two drains or after one
+/// that stopped: real-logd's owner thread takes the endpoint's calls within
+/// the handover, milliseconds away.
 pub const DRAINING_FLUSH_RETRY_MS: u32 = 10;
 
 /// init-logd's answer to a request on the master log endpoint that its gate
@@ -395,15 +396,14 @@ pub fn encode_done() -> IpcMessage
 
 /// Bound, in milliseconds, on each of real-logd's handover calls
 /// (`HANDOVER_PULL` and `HANDOVER_RELEASE`), the wait for a receiver and for
-/// its reply together. A restarted logd is minted the handover SEND until
-/// procmgr reports init reaped, which follows init-logd's exit by the reap's
-/// own steps; a logd started in between calls an endpoint no thread receives
-/// on (its own owner thread waits behind its gate), and the bound ends
-/// that call. A tuning bound: it bounds no capacity. It is long enough that
-/// init-logd, which answers each call after the lines queued ahead of it,
-/// answers within it on a loaded system; a call that runs out ends the drain
-/// as a failed call does ([handover-protocol.md](../../docs/handover-protocol.md)
-/// § Failure modes).
+/// its reply together. An init-logd that has stopped answering without exiting
+/// would hold real-logd's start for ever without it; one that has exited has
+/// revoked every SEND on the handover endpoint, so a call to it fails at once.
+/// A tuning bound: it bounds no capacity. It is long enough that init-logd,
+/// which answers each call after the one message and the one read of the kernel
+/// log it may have in hand, answers within it on a loaded system; a call that
+/// runs out ends the drain as a failed call does
+/// ([handover-protocol.md](../../docs/handover-protocol.md) § Failure modes).
 pub const HANDOVER_CALL_TIMEOUT_MS: u32 = 1_000;
 
 /// Wall-clock budget, in microseconds, real-logd spends retrying a
@@ -671,8 +671,8 @@ mod tests
         msg
     }
 
-    /// init-logd's answer to `msg`, a request that is neither a stream label
-    /// nor real-logd's handover: its gate's refusal, or [`unserved_reply`].
+    /// init-logd's answer to `msg`, a request on the master log endpoint that
+    /// is no stream label: its gate's refusal, or [`unserved_reply`].
     #[expect(
         clippy::fn_params_excessive_bools,
         reason = "`drain_begun` is [`unserved_reply`]'s own parameter"
@@ -681,14 +681,7 @@ mod tests
     {
         match ipc::init_log::TABLE.admit(msg.label, msg.badge, msg.word_count(), msg.caps().len())
         {
-            Ok(admission) => match admission.op
-            {
-                InitLogOp::Log(op) => unserved_reply(drain_begun, op, msg),
-                op @ (InitLogOp::HandoverPull | InitLogOp::HandoverRelease) =>
-                {
-                    panic!("{op:?} is served")
-                }
-            },
+            Ok(admission) => unserved_reply(drain_begun, admission.op, msg),
             Err(refusal) => IpcMessage::builder(REQUEST_REFUSED)
                 .word(0, refusal.code())
                 .build(),
@@ -985,8 +978,8 @@ mod tests
         use ipc::log_labels::{GET_LOG_CAP, HANDOVER_PULL, HANDOVER_RELEASE};
 
         for (label, refusal) in [
-            (HANDOVER_PULL, Refusal::WrongKind),
-            (HANDOVER_RELEASE, Refusal::WrongKind),
+            (HANDOVER_PULL, Refusal::UnknownLabel),
+            (HANDOVER_RELEASE, Refusal::UnknownLabel),
             (GET_LOG_CAP, Refusal::UnknownLabel),
         ]
         {
@@ -1006,7 +999,6 @@ mod tests
 
     use super::*;
     use ipc::gate::REQUEST_REFUSED;
-    use ipc::init_log::InitLogOp;
     use ipc::stream_labels::{LEVEL_INFO, LEVEL_WARN};
 
     /// A `SLOT` chunk whose declared length the test chooses freely, unlike

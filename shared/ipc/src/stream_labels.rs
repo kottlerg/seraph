@@ -277,8 +277,9 @@ pub const NAME_UNKNOWN: u64 = 2;
 /// the sender's window, so logd consumed nothing of it. `data[0]` is the
 /// retry hint in milliseconds, 1 to logd's stall bound: the sender sleeps
 /// it and sends the same message again
-/// (`services/logd/docs/ipc-interface.md` § Hold window). init-logd never
-/// answers it.
+/// (`services/logd/docs/ipc-interface.md` § Hold window). init-logd answers it
+/// to a sender past its console budget
+/// (`services/logd/docs/handover-protocol.md` § Console budget).
 pub const WINDOW_FULL: u64 = 3;
 /// [`STREAM_BYTES`] and [`STREAM_RECORD`] reply label, on a crash report's
 /// badge alone (`log_labels::crash_report_badge`): the report's process, or
@@ -301,14 +302,15 @@ pub const CRASH_REPORT_ENDED: u64 = 5;
 /// later one, and store a `#` in a registered name as `_`
 /// (`services/logd/docs/sinks.md` § Display names;
 /// `services/logd/docs/ipc-interface.md`
-/// § `stream_labels::STREAM_REGISTER_NAME`). logd replies 0, or
+/// § `stream_labels::STREAM_REGISTER_NAME`). Both reply 0, or
 /// [`NAME_REFUSED`].
 pub const STREAM_REGISTER_NAME: u64 = 11;
 /// [`STREAM_REGISTER_NAME`] reply label: the sender is of a session's origin
 /// and the name is one a sender of the system's origin registered in this
 /// logd instance, or the sender's badge is a crash report's
 /// (`log_labels::CRASH_REPORT`), whose slot logd names itself, on any endpoint
-/// and for any name; the slot keeps the name it had
+/// and for any name; the slot keeps the name it had. init-logd, which serves
+/// no session, answers it to a crash report's badge alone
 /// (`services/logd/docs/sinks.md` § Display names;
 /// `services/logd/docs/ipc-interface.md` § Crash reports).
 pub const NAME_REFUSED: u64 = 4;

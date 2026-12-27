@@ -18,6 +18,7 @@ first argument.
 | [`crasher`](#crasher) | `crasher-worker.svc` | `service-modes crasher worker-fault state` |
 | [`crasher`](#crasher) | `crasher-once.svc` | `service-modes crasher worker-fault` |
 | [`fault`](#fault) | a service-role recipe whose process must die before it serves | `service-modes fault` |
+| [`initflood`](#initflood) | `initflood.svc` | `service-modes initflood` |
 | [`memhog`](#memhog) | `memhog.svc` | `service-modes memhog` |
 | [`stopsrc`](#stopsrc) | `stopsrc.svc` | `service-modes stopsrc`; its job `/system/tests/fixtures/service-modes stopsrc job <pages>` |
 
@@ -133,6 +134,32 @@ Test-tier fixture for a service that faults at once: it registers the log name `
 `faulting`, and writes to the null pointer, so the kernel ends its process with a fault before it
 asks for a bootstrap round or serves anything. It stands in for sessiond's configuration reader in
 svctest's `READ_FAULT` read. It takes no further argument. Source: `src/fault.rs`.
+
+---
+
+## initflood
+
+A log sender that floods init-logd while logd takes the log service over ([logd handover
+protocol](../../logd/docs/handover-protocol.md)), for svctest's `logd_handover` phase. init-logd has
+exited before svctest starts, so the flood is a service svcmgr launches before logd: the recipe
+provides a name, `initflood.unserved`, which nobody serves, and svcmgr launches the providers first
+([svcmgr service definitions](../../svcmgr/docs/service-definitions.md#reconciliation)). It takes
+its bootstrap round and drops the endpoint. Source: `src/initflood.rs`.
+
+Twelve threads (`BLANK_THREADS`) send `STREAM_BYTES` messages of 512 bytes, all but the first a
+newline, and four (`ESCAPE_THREADS`) messages of one line of 511 control characters, which the
+console shows as four bytes each. Each thread sends its next message as soon as the last is
+answered, a refusal included. The fixture registers no display name and says in each message that it
+did (`ipc::stream_labels::SENDER_NAMED`): init-logd takes such a message, and logd answers it
+`NAME_UNKNOWN`, on which the thread stops. Once every thread has stopped so, the fixture registers
+the name `initflood`, logs `flooded init-logd until the handover: taken=<n> refused=<n>`, the
+messages init-logd took and those it refused `WINDOW_FULL`, and exits. When no handover has come
+after 60 s (`FLOOD_MS`), or a call failed, it logs `no handover within 60000 ms` with the same
+counts at error.
+
+The recipe sets `binary = /system/tests/fixtures/service-modes`, `argv = service-modes initflood`,
+`restart = never`, `critical = no` and `namespace = none`, and is in svctest's `ci` set alone. The
+`burn-in` set repeats the services' surfaces over a long run, and the handover comes once a boot.
 
 ---
 

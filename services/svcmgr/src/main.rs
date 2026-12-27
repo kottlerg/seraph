@@ -827,6 +827,7 @@ fn event_loop(
         ipc_buf,
         deaths,
         master_log_source: caps.master_log_source,
+        log_handover_source: core::cell::Cell::new(caps.log_handover_source),
         procmgr_death_auth_source: caps.procmgr_death_auth_source,
         kernel_log_source: caps.kernel_log_source,
         pstore_memory_source: caps.pstore_memory_source,
@@ -1656,9 +1657,10 @@ fn dispatch_ipc(
 /// Handle `PUBLISH_ENDPOINT`: add a `name → cap` mapping to the discovery
 /// registry. The name is the request's
 /// (`svcmgr_labels::unpack_named_request`) and the cap the one it carries,
-/// 0 when a revoke freed it in transfer. Every reject path deletes the cap,
-/// that of a svcmgr whose `CSpace` headroom could not be held among them,
-/// since a stored cap keeps its slot.
+/// which the gate requires. A cap of 0, which names no capability and which
+/// the kernel never delivers, is refused `INSUFFICIENT_CAPS`. Every reject
+/// path deletes the cap, that of a svcmgr whose `CSpace` headroom could not
+/// be held among them, since a stored cap keeps its slot.
 fn handle_publish_endpoint(request: &Admitted<'_, Op>, registry: &mut registry::Registry) -> u64
 {
     let delivered_cap = request.caps().first().copied().unwrap_or(0);

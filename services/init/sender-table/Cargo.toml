@@ -10,8 +10,10 @@ publish.workspace = true
 [dependencies]
 # `LINE_BUF_SIZE` and `MAX_NAME_LEN`, shared with real-logd.
 logd-codec = { path = "../../logd/codec" }
-# `stream_labels::LEVEL_*`: the level a line carries.
+# `stream_labels::LEVEL_*`, the level a line carries, and the crash reports' badge.
 ipc = { path = "../../../shared/ipc" }
+# `MSG_DATA_WORDS_MAX`: the bytes one message carries, which bound its console lines.
+syscall-abi = { path = "../../../abi/syscall" }
 
 [lints]
 workspace = true

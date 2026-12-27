@@ -104,12 +104,12 @@ direct console paths remain as fallbacks for the life of the system.
    sink).
 
    init-logd is also the kernel log's first reader. It binds a notification the kernel signals
-   when it appends a line, waits on it and the master log endpoint together, writes each record
+   when it appends a line, waits on it and its two endpoints together, writes each record
    to the UART as a `[<t>] LEVEL  [kernel] <text>` line between the senders' lines, stamped with the
    record's own time, and keeps it in its history under the kernel's slot (`LOG_BADGE_KERNEL`).
-   It stops reading at real-logd's first `HANDOVER_PULL`, once it has written and acknowledged
-   what the kernel holds, so the history that pull drains holds every kernel line it wrote; the
-   kernel's later lines wait as records for real-logd (item 4). Before init-logd is spawned no
+   It stops reading at real-logd's first `HANDOVER_PULL`, once it has acknowledged what it has
+   written, so the history that pull drains holds every kernel line it wrote; the
+   kernel's other lines wait as records for real-logd (item 4). Before init-logd is spawned no
    reader is attached, and the kernel writes its lines directly beside init's main thread's.
 
    The handover is unconditional: while devmgr serves no serial driver

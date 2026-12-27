@@ -2027,9 +2027,9 @@ crash binding ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md) § L
 process's entry is inserted ([docs/checkpoint-restore.md](../../../docs/checkpoint-restore.md)
 § Restore creation). From then on no eviction lends a chunk of the process to a short committed
 draw, and each chunk of it lent already is lent no more, its pages leaving the lent count
-(`QUERY_POOL_STATUS` `data[30]`), so the restore of any of its chunks draws on the restore
-headroom and is never a lent chunk's restore, which memmgr declines with code 11 while the draw room
-is short, a decline that would end the crash service, or hold a process it waits on
+(`QUERY_POOL_STATUS` `data[30]`), so the restore of any of its uncommitted chunks draws on the
+restore headroom and is never a lent chunk's restore, which memmgr declines with code 11 while the
+draw room is short, a decline that would end the crash service, or hold a process it waits on
 ([`memory-pool.md`](memory-pool.md#eviction) § Eviction, Lent chunks). The mark stays with the
 record for its life.
 

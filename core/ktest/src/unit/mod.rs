@@ -37,6 +37,7 @@ pub mod notification;
 pub mod pstore;
 pub mod retype;
 pub mod sent_children;
+pub mod sent_payer;
 pub mod sole_reference;
 pub mod sysinfo;
 pub mod teardown_windows;
@@ -326,6 +327,10 @@ pub fn run_all(ctx: &TestContext)
     run_test!(
         "sent_children::cost_their_receiver_nothing",
         sent_children::cost_their_receiver_nothing(ctx)
+    );
+    run_test!(
+        "sent_payer::pays_a_bounded_cost",
+        sent_payer::pays_a_bounded_cost(ctx)
     );
     run_test!(
         "latency::judgement_separates_masking_from_a_held_probe",

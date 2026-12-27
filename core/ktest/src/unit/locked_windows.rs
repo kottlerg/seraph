@@ -97,7 +97,7 @@ const RECORD_WORDS: u64 = 8;
 /// [`crate::scaled_polls`].
 const MAX_POLLS: u32 = 2000;
 /// Label of the callers' messages.
-const CALL_LABEL: u64 = 0x4C57;
+pub(super) const CALL_LABEL: u64 = 0x4C57;
 
 /// The capabilities of the one live [`ThreadSet`], in static storage: the sets are
 /// too large for init's stack, and a case holds at most one at a time.
@@ -223,9 +223,9 @@ struct Source
 }
 
 /// The parked waiters: one fresh address space with the syscall program in it
-/// and a record page, and [`WAITERS`] threads of it. Everything is released on
+/// and a record page, and up to [`WAITERS`] threads of it. Everything is released on
 /// drop, on every path.
-struct Waiters
+pub(super) struct Waiters
 {
     /// ktest's own space, whose scratch mapping of the record page drop removes.
     host_aspace: u64,
@@ -239,9 +239,10 @@ struct Waiters
 impl Waiters
 {
     /// Build the space and its records (record 0 the blocking `call`, record 1
-    /// `SYS_THREAD_EXIT`, record 2 the terminator) and park the threads on it in
-    /// start order.
-    fn new(ctx: &TestContext, call: [u64; 7]) -> Result<Self, &'static str>
+    /// `SYS_THREAD_EXIT`, record 2 the terminator) and park `count` threads on it
+    /// in start order.
+    pub(super) fn new(ctx: &TestContext, call: [u64; 7], count: usize)
+    -> Result<Self, &'static str>
     {
         let mut waiters = Self {
             host_aspace: ctx.aspace_cap,
@@ -258,7 +259,7 @@ impl Waiters
         }
         write_word(RECORD_WORDS, SYS_THREAD_EXIT);
         write_word(RECORD_WORDS.saturating_mul(2), u64::MAX);
-        waiters.park(ctx)?;
+        waiters.park(ctx, count)?;
         Ok(waiters)
     }
 
@@ -287,12 +288,12 @@ impl Waiters
             .map_err(|_| "locked_windows: map the record page in the space failed")
     }
 
-    /// Start [`WAITERS`] threads one by one, each pinned to `latency::waiter_cpu()`
+    /// Start `count` threads one by one, each pinned to `latency::waiter_cpu()`
     /// and given a yield to park, then wait until they have parked
     /// ([`Waiters::await_parked`]).
-    fn park(&mut self, ctx: &TestContext) -> TestResult
+    fn park(&mut self, ctx: &TestContext, count: usize) -> TestResult
     {
-        for _ in 0..WAITERS
+        for _ in 0..count
         {
             let thread = cap_create_thread(ctx.memory_base, self.space, ctx.cspace_cap, 0, 0, 0)
                 .map_err(|_| "locked_windows: create a waiter failed")?;
@@ -333,6 +334,17 @@ impl Waiters
         thread_start(sentinel.0).map_err(|_| "locked_windows: start the sentinel failed")?;
         crate::spawn::wait_until_exited(sentinel.0, crate::scaled_polls(MAX_POLLS))
             .map_err(|_| "locked_windows: the sentinel did not exit")?;
+        Ok(())
+    }
+
+    /// Wait until every waiter has exited.
+    pub(super) fn await_exits(&self) -> TestResult
+    {
+        for thread in self.threads.iter()
+        {
+            crate::spawn::wait_until_exited(thread, crate::scaled_polls(MAX_POLLS))
+                .map_err(|_| "locked_windows: a waiter did not exit")?;
+        }
         Ok(())
     }
 
@@ -454,7 +466,7 @@ fn drain_once(
 ) -> Result<Measured, &'static str>
 {
     let mut source = make(ctx)?;
-    let waiters = Waiters::new(ctx, source.call)?;
+    let waiters = Waiters::new(ctx, source.call, WAITERS)?;
     waiters.snapshot()?;
     let (first, last) = waiters.threads.ends()?;
     let (first_before, last_before) = (

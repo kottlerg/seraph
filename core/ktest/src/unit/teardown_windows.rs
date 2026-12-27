@@ -524,17 +524,7 @@ pub fn mmio_withdrawal_takes_interrupts(ctx: &TestContext) -> TestResult
     {
         return Ok(());
     }
-    // SAFETY: the kernel maps the read-only InitInfo page at init_info_va for
-    // ktest's lifetime.
-    let info = unsafe { &*(ctx.init_info_va as *const InitInfo) };
-    let Some(boot_cap) = crate::init_info::descriptors(info)
-        .iter()
-        .find(|d| d.cap_type == CapType::Mmio && d.aux0 == crate::arch::MMIO_PROBE_PHYS)
-        .map(|d| d.slot)
-    else
-    {
-        return Err("teardown_windows::mmio_withdrawal: no Mmio cap covers MMIO_PROBE_PHYS");
-    };
+    let boot_cap = probe_page_cap(ctx)?;
     // Arena pages donated to ktest's own `CSpace` so far: the spill chunks come
     // from its arena, and a grown attempt donates the pages it needs beyond them.
     let mut funded = 0u64;
@@ -604,9 +594,23 @@ pub fn mmio_withdrawal_takes_interrupts(ctx: &TestContext) -> TestResult
     latency::check_measured("teardown_windows call=mmio_withdrawal", &m)
 }
 
+/// The boot capability to the side-effect-free register page
+/// (`crate::arch::MMIO_PROBE_PHYS`).
+pub(super) fn probe_page_cap(ctx: &TestContext) -> Result<u64, &'static str>
+{
+    // SAFETY: the kernel maps the read-only InitInfo page at init_info_va for
+    // ktest's lifetime.
+    let info = unsafe { &*(ctx.init_info_va as *const InitInfo) };
+    crate::init_info::descriptors(info)
+        .iter()
+        .find(|d| d.cap_type == CapType::Mmio && d.aux0 == crate::arch::MMIO_PROBE_PHYS)
+        .map(|d| d.slot)
+        .ok_or("teardown_windows: no Mmio cap covers MMIO_PROBE_PHYS")
+}
+
 /// Pages donated to ktest's `CSpace` for `bulk_mappings` mappings' spill
 /// chunks: seven records a chunk, 31 chunks an arena page, and a spare.
-fn mmio_arena_pages(bulk_mappings: u64) -> u64
+pub(super) fn mmio_arena_pages(bulk_mappings: u64) -> u64
 {
     (bulk_mappings / 7 / 31).saturating_add(2)
 }

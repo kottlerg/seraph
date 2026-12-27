@@ -219,7 +219,9 @@ pub struct RestartRecipe
     /// The log-sink service: its restart bootstrap round is minted from the
     /// reserved log-sink sources, not from `seed`/provider caps, and carries
     /// the `HANDOVER_PULL` SEND while `svcmgr_defs::log_sink_handover_owed`
-    /// holds (until procmgr reports init reaped) and none after. See `definitions::launch::mint_logd_boot_caps`.
+    /// holds (until procmgr reports init reaped), unless init-logd has exited
+    /// and so revoked its source, and none after. See
+    /// `definitions::launch::mint_logd_boot_caps`.
     pub log_sink: bool,
     /// The `debug_authority = yes` service: a freshly minted
     /// `DEBUG_AUTHORITY` cap rides the slot after its seeds on every launch.

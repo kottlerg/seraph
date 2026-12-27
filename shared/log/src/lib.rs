@@ -482,8 +482,10 @@ static NO_WAIT: AtomicBool = AtomicBool::new(false);
 /// [`LOG_CALL_TIMEOUT_MS`] in all, [`LOG_CALL_PROMPT_MS`] more for each
 /// prompt answer, and [`LOG_CALL_UNANSWERED_TIMEOUT_MS`] a call. For a
 /// service logd's own progress waits on (procmgr, which logd calls), whose
-/// progress goes before its log lines.
-/// Called once at start; there is no way back.
+/// progress goes before its log lines, and for init, whose main thread must
+/// exit for procmgr to reap it.
+/// Called once, by procmgr at its start and by init just before it has svcmgr
+/// start logd; there is no way back.
 pub fn set_no_wait()
 {
     NO_WAIT.store(true, Ordering::Relaxed);
@@ -1917,7 +1919,8 @@ static BADGEED_CAP: AtomicU64 = AtomicU64::new(0);
 
 /// Pre-install a badged SEND cap on the log endpoint. Called by
 /// std's `_start` with the cap procmgr seeded in
-/// `ProcessInfo.log_send_cap`. Idempotent — last writer wins.
+/// `ProcessInfo.log_send_cap`, and by init's main thread with one init
+/// derived for itself. Idempotent — last writer wins.
 pub fn install_badged_cap(cap: u64)
 {
     BADGEED_CAP.store(cap, Ordering::Release);

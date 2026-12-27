@@ -14,10 +14,13 @@ the receiver refuses (`NAME_REFUSED`)
 process's log sender, both below; and the
 process-global level filter (`set_max_level`, `max_level`, `enabled`, `parse_level`,
 `LEVEL_ENV_KEY`), with `level_entry`, which writes the `SERAPH_LOG` entry `parse_level` reads back
-(`LEVEL_ENTRY_MAX` bytes at most). The only installer of either is std's `_start`, which installs
-the cap procmgr seeds in `ProcessInfo.log_send_cap` and the level the process's `SERAPH_LOG`
-environment entry names. init logs through its own path in `services/init/src/logging.rs` and uses
-this crate only for `level_entry`, writing the entries of the services it spawns
+(`LEVEL_ENTRY_MAX` bytes at most). In a std process the installer of both is std's `_start`, which
+installs the cap procmgr seeds in `ProcessInfo.log_send_cap` and the level the process's
+`SERAPH_LOG` environment entry names. init, which is `no_std`, installs its main thread's cap itself
+(`services/init/src/logging.rs`, `set_ipc_logging`) and sends each line through `write_bytes`, with
+no filter level, call deadline, hold source or log sender installed; it calls `set_no_wait` just
+before `HANDOVER_COMPLETE`, from which on it waits for no log receiver. init also writes the
+`SERAPH_LOG` entries of the services it spawns with `level_entry`
 ([init bootstrap](../../services/init/docs/bootstrap.md) § Log levels); std's
 `std::os::seraph::log::inherited_level_entry` writes a process's own with it. `emit` is
 the entry point the std overlay's `seraph::log!` macro reaches through
@@ -93,8 +96,8 @@ stopped receiving: svcmgr calls it once it has restarted logd, before it writes 
 for logd's death, whose start outlasts the short bound
 ([Restart Protocol](../../services/svcmgr/docs/restart-protocol.md) § Supervision hierarchy). The
 crate's consumers are std; svctest, whose `log_client` phase drives the wire helpers against an
-endpoint of its own that never answers; init, for `level_entry`; and the host-tested
-`init-log-levels` crate, for `parse_level`.
+endpoint of its own that never answers; init, for its main thread's lines and `level_entry`; and the
+host-tested `init-log-levels` crate, for `parse_level`.
 
 `no_std`; builds inside std's dependency graph through the `rustc-dep-of-std` feature.
 

@@ -77,12 +77,13 @@ const SINK_START_CAP_NS: u64 = SINK_START_CAP_MS * NS_PER_MS;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind
 {
-    /// The first launch, from the reconciliation; its round carries a
-    /// handover source.
+    /// The first launch, from the reconciliation, before which no instance can
+    /// have released init-logd; its round carries a handover source.
     Launch,
-    /// A restart whose round carries a handover source: procmgr had not yet
-    /// reported init reaped, so init-logd may still serve the log endpoint
-    /// ([`InitLogd`] says whether it is certain to).
+    /// A restart before procmgr has reported init reaped: init-logd may still
+    /// serve the log endpoint ([`InitLogd`] says whether it is certain to), so
+    /// the round carries a handover source, unless init-logd has already
+    /// exited and so revoked the one svcmgr mints it from.
     HandoverRestart,
     /// A restart whose round carries no handover source: nobody receives on
     /// the log endpoint until the instance's gate opens. The only kind whose
@@ -107,9 +108,11 @@ impl Kind
         }
     }
 
-    /// Whether an instance of this kind is given a handover source: every
-    /// kind but [`Kind::Restart`], whose instance is the log endpoint's only
-    /// possible receiver and takes nothing before its gate opens.
+    /// Whether an instance of this kind is given a handover source when
+    /// init-logd still serves: every kind but [`Kind::Restart`], whose instance
+    /// is the log endpoint's only possible receiver and takes nothing before
+    /// its gate opens. A [`Kind::HandoverRestart`] after init-logd's exit has
+    /// none, so true alone does not say that a handover follows.
     #[must_use]
     pub const fn has_handover_source(self) -> bool
     {

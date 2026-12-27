@@ -391,11 +391,12 @@ fn main() -> !
     }
     else
     {
-        // A restart after procmgr reported init reaped: init-logd has exited,
-        // so there is no handover source (svcmgr serves `cap[1]` to every
-        // restart before that). Serve a fresh table; in-flight history from
-        // the prior instance is not recoverable. No init-logd writes the UART,
-        // so the sinks write at once.
+        // A restart after init-logd exited: procmgr had reported init reaped,
+        // or init-logd had revoked svcmgr's source of `cap[1]` as it exited, so
+        // there is no handover source (svcmgr serves `cap[1]` to every restart
+        // before that). Serve a fresh table; in-flight history from the prior
+        // instance is not recoverable. No init-logd writes the UART, so the
+        // sinks write at once.
         open_sinks(caps.pstore, 0, caps.sink_open);
         self_log("started (restart); no handover source, serving fresh");
     }

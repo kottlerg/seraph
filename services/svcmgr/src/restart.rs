@@ -1856,12 +1856,13 @@ fn hung_in_bootstrap(
 /// ([`init_reaped`]), init-logd may still serve the log endpoint: the last
 /// instance can have died anywhere before its `HANDOVER_RELEASE` reached
 /// init-logd, even before its bootstrap request. The round is then the first
-/// launch's, with the `HANDOVER_PULL` SEND, and the restarted logd takes the
+/// launch's, and with its `HANDOVER_PULL` SEND the restarted logd takes the
 /// handover and releases init-logd, which would otherwise write the UART
-/// beside it. Once init is reaped the round carries no SEND, and the
-/// restarted logd takes over the log endpoint directly. Senders are
-/// unaffected: their SENDs target the endpoint object, and svcmgr's reserved
-/// source kept it alive across the crash.
+/// beside it; an init-logd that has exited has revoked svcmgr's source of the
+/// SEND, so the round then carries none. Once init is reaped the round
+/// carries no SEND either, and the restarted logd takes over the log endpoint
+/// directly. Senders are unaffected: their SENDs target the endpoint object,
+/// and svcmgr's reserved source kept it alive across the crash.
 ///
 /// Otherwise the recipe's `seed = ...` names are re-resolved from the
 /// registry, in declaration order — byte-for-byte the positional set first

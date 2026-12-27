@@ -771,12 +771,13 @@ the log endpoint ([logd handover protocol](../../logd/docs/handover-protocol.md#
 Startup ordering). svcmgr reads them in its main loop (badge 3) and keeps one record of the running
 instance's start (`svcmgr_defs::sink_watch::SinkStart`): its kind, the time of its `START_PROCESS`,
 of its served bootstrap round, and of each bit's first read. The kind is `launch` for the first
-launch, `handover-restart` for a restart minted the first launch's round (init-logd may still serve
-the endpoint, § Supervision hierarchy), and `restart` for one with no handover source. Before each
-start svcmgr clears the Notification, so a bit the last instance sent is not read as the next one's;
-a console writers' bit cleared so still releases the serial clients ([service-definitions.md §
-Serial clients](service-definitions.md#serial-clients)). The record is dropped when the instance's
-death is routed or it is killed (§ Hung log sink).
+launch, `handover-restart` for a restart before procmgr has reported init reaped (init-logd may
+still serve the endpoint, and the round is the first launch's, § Supervision hierarchy), and
+`restart` for one after it, which has no handover source. Before each start svcmgr clears the
+Notification, so a bit the last instance sent is not read as the next one's; a console writers' bit
+cleared so still releases the serial clients ([service-definitions.md § Serial
+clients](service-definitions.md#serial-clients)). The record is dropped when the instance's death is
+routed or it is killed (§ Hung log sink).
 
 **What svcmgr knows of init-logd** (`svcmgr_defs::sink_watch::InitLogd`). init-logd serves the log
 endpoint until an acknowledged `HANDOVER_RELEASE`, on which it exits, and procmgr reports init

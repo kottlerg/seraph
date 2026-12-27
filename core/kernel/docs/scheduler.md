@@ -199,8 +199,8 @@ pub struct PerCpuScheduler
     /// The thread a home pass, a pull that keeps a pass, or a tick that finds a tail
     /// thread due, or a passed one waiting past the running thread's quantum, asks
     /// this CPU to displace, or null: `current` as the link or the tick found it
-    /// under `lock`, cleared under `lock` when `schedule()` selects a thread, the same
-    /// one too (§ Wake Preemption).
+    /// under `lock`, cleared under `lock` when `schedule()` selects another thread,
+    /// or the same one from a link that paid the request (§ Wake Preemption).
     displace: AtomicPtr<ThreadControlBlock>,
 
     /// The fair clock: the ticks that found a fair thread running on this CPU, by
@@ -1797,22 +1797,26 @@ does not wait behind it once the RT work is done. In both branches a slice the r
 comes first: the decision takes the debt with the request and calls `schedule(Requeue::Always)`,
 which links the thread at its queue's tail, as the expiry the tick deferred would have (§
 Kernel-Mode Preemption Points). The request is never applied to an RT thread or to a thread other
-than the one it names: `schedule()` clears it under the same lock at every selection
-(`sched::fair::settle_requests`), so a request names the running thread or none, and one that the
-requeue before a selection of the same thread has paid does not requeue it again. The debt of an
-expired slice is cleared with it. A thread that `schedule()` made current and hands back before it
-runs (a deferred dispatch, whose registers another CPU has not yet saved) returns to where it stood,
-keeping its turn: to the head, or, taken from the tail of the fair queue, to the first place there
-with its due point, unless its level changed since the claim (§ Run Queue Structure). The claim is
-undone, and a request made since that names the thread is dropped with it: the thread has run
-nothing, so a caller passed home meanwhile waits behind it when it was itself passed or is due, and
-goes ahead of it otherwise, as if no claim had been made. A home pass that finds the caller still
-the thread its CPU runs, the reply having come inside the caller's block window, links it at the
-head and makes no request: the CPU's `schedule()` re-selects it, as it would have run on had it not
-blocked, and the thread a displacement would name is the caller itself. A decision that the boot
-transient or a preemption-disabled window declines keeps the request and posts `PREEMPT` again. A
-caller-sized syscall ends its call between batches for a request as it does for an outranking thread
-(`syscall::long_call::stops_after_batch`).
+than the one it names: `schedule()` clears it under the same lock where it selects another thread,
+so a request names the running thread or none. A selection of the same thread
+(`sched::fair::settle_reselected`) clears it when the link the thread was taken from put it behind
+the threads it owed the CPU to (a requeue at the tail or a displacement, or the tail link of a wake
+inside its block window), which pays the request, and keeps it for the next return to user mode when
+the thread was linked at the head (a preemption's requeue, or a home pass inside the block window),
+which pays nothing. The debt of an expired slice is cleared or kept with it. A thread that
+`schedule()` made current and hands back before it runs (a deferred dispatch, whose registers
+another CPU has not yet saved) returns to where it stood, keeping its turn: to the head, or, taken
+from the tail of the fair queue, to the first place there with its due point, unless its level
+changed since the claim (§ Run Queue Structure). The claim is undone, and a request made since that
+names the thread is dropped with it: the thread has run nothing, so a caller passed home meanwhile
+waits behind it when it was itself passed or is due, and goes ahead of it otherwise, as if no claim
+had been made. A home pass that finds the caller still the thread its CPU runs, the reply having
+come inside the caller's block window, links it at the head and makes no request: the CPU's
+`schedule()` re-selects it, as it would have run on had it not blocked, a request made before it
+still standing, and the thread a displacement would name is the caller itself. A decision that the
+boot transient or a preemption-disabled window declines keeps the request and posts `PREEMPT` again.
+A caller-sized syscall ends its call between batches for a request as it does for an outranking
+thread (`syscall::long_call::stops_after_batch`).
 
 **Latency bound.** A cross-CPU wake of an RT thread onto a CPU whose running thread it outranks runs
 within the waker's release of the thread's `sched_lock` and of the target's run-queue lock, the wake
@@ -1966,15 +1970,15 @@ reads the debt at its next test between two batches and ends its entry there as 
 pieces; the thread makes the rest of the call when it runs again ([syscalls.md](syscalls.md) §
 Continued Syscalls). A thread of the running thread's queue queued at the expiry therefore runs when
 the running thread next returns to user mode, inside a caller-sized syscall at most one batch after
-the expiry; one linked just after an expiry waits for the next expiry. Every selection of
-`schedule()` clears the debt, one of the same thread included, and taking it clears it too, so it
-names the running thread or none. A queued thread that outranks the running one is decided at its
-next return to user mode (§ Wake Preemption), and only there. A tick that finds the thread marked to
-leave likewise deschedules nothing there, and deschedules it at the first later tick with preemption
-enabled, or at the return of a caller-sized syscall that reads the mark between two batches.
-Kernel-mode preemption therefore happens only at a slice-expiry or marked-thread tick with
-preemption enabled, and in the reaper, a kernel thread that has no return to user mode and makes
-that return's decision at each interrupt window of a teardown
+the expiry; one linked just after an expiry waits for the next expiry. A selection of another thread
+clears the debt, as one of the same thread does from a link that paid it (§ Wake Preemption), and
+taking it clears it too, so it names the running thread or none. A queued thread that outranks the
+running one is decided at its next return to user mode (§ Wake Preemption), and only there. A tick
+that finds the thread marked to leave likewise deschedules nothing there, and deschedules it at the
+first later tick with preemption enabled, or at the return of a caller-sized syscall that reads the
+mark between two batches. Kernel-mode preemption therefore happens only at a slice-expiry or
+marked-thread tick with preemption enabled, and in the reaper, a kernel thread that has no return to
+user mode and makes that return's decision at each interrupt window of a teardown
 ([scheduling-internals.md](scheduling-internals.md) § Reaper Thread). The model, the spinlock
 hold-time bound, and lock ordering are specified in [scheduling-internals.md § Lock
 Hierarchy](scheduling-internals.md#lock-hierarchy) (its numbered ordering rules and the "Lock

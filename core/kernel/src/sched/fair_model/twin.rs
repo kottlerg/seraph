@@ -411,8 +411,10 @@ impl Kernel
             linked,
             dispatched_on: cpu,
         };
+        let mut requeued = None;
         if outgoing.requeue(requeue, cpu)
         {
+            requeued = Some(requeue);
             // SAFETY: as above.
             unsafe { (*current).state = ThreadState::Ready };
             // SAFETY: current is a live, unlinked test TCB.
@@ -432,7 +434,7 @@ impl Kernel
             // SAFETY: the test's queues link live TCBs.
             unsafe { fair::select_next::<false>(sched, core::ptr::null_mut(), IDLE_PRIORITY) }
         };
-        self.dispatch(cpu, next);
+        self.dispatch(cpu, next, requeued);
         if let Some(t) = passed
             && !core::ptr::eq(next, self.tcbs[t])
         {
@@ -440,15 +442,12 @@ impl Kernel
         }
     }
 
-    /// The dispatch flip of `next`.
-    fn dispatch(&mut self, cpu: usize, next: Tcb)
+    /// The dispatch flip of `next`, the outgoing thread requeued as `requeued`.
+    fn dispatch(&mut self, cpu: usize, next: Tcb, requeued: Option<Requeue>)
     {
         let sched = &self.scheds[cpu];
-        if core::ptr::eq(next, sched.current())
-        {
-            fair::settle_requests(sched);
-        }
-        else
+        let again = core::ptr::eq(next, sched.current());
+        if !again
         {
             fair::name_running(sched, next);
         }
@@ -462,6 +461,10 @@ impl Kernel
         }
         // SAFETY: as above.
         sched.set_current_level(unsafe { (*next).priority.load(Ordering::Relaxed) });
+        if again
+        {
+            fair::settle_reselected(sched, requeued);
+        }
     }
 
     /// `link_passed_held`: the reserved thread the CPU did not switch to.

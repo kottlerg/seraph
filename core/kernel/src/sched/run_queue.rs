@@ -683,7 +683,8 @@ impl DueChain
 /// head ([`enqueue_head`](Self::enqueue_head)), keeping its turn, and one
 /// dequeued and handed back undispatched to where it stood: the head, or, for a
 /// fair TCB taken from the tail, the first place there with the due point it
-/// kept (`QueueEnd::TailHead`).
+/// kept (`QueueEnd::TailHead`); one whose level changed meanwhile goes to its
+/// new level's tail.
 ///
 /// The fair queue has three parts, each a FIFO: the passes, the TCBs that gave
 /// way on their own turn, and the tail. The first two are the front segment. A
@@ -1419,9 +1420,10 @@ pub struct PerCpuScheduler
     /// (`sched::WakeLink::Home`), or a tick found that thread to leave
     /// ([`fair_tick`](Self::fair_tick)). Written under `lock` by that link, on any
     /// CPU, and by the tick ([`request_displacement`](Self::request_displacement)),
-    /// and cleared under `lock` by this CPU's `schedule()` at every selection, of
-    /// the same thread too, and where it claims the idle thread for one it hands
-    /// back undispatched
+    /// and cleared under `lock` by this CPU's `schedule()` where it selects
+    /// another thread, or the same one from a link that paid the request
+    /// (`fair::settle_reselected`), and where it claims the idle thread for one it
+    /// hands back undispatched
     /// ([`clear_displacement`](Self::clear_displacement)), so a request names the
     /// running thread or none; taken by this CPU, without `lock`, at a return to
     /// user mode
@@ -1437,9 +1439,10 @@ pub struct PerCpuScheduler
     /// the tick could not switch it out, so it owes the CPU to the queued
     /// threads, which a long syscall's test between two batches and the next
     /// return to user mode read ([`owe_expired_slice`](Self::owe_expired_slice)).
-    /// Written by this CPU's tick, cleared where `schedule()` selects a thread,
-    /// the same one too ([`clear_owed_slice`](Self::clear_owed_slice)), so it names the
-    /// running thread or none, and taken at a return to user mode
+    /// Written by this CPU's tick, cleared where `schedule()` selects another
+    /// thread, or the same one from a link that paid the debt
+    /// ([`clear_owed_slice`](Self::clear_owed_slice)), so it names the running
+    /// thread or none, and taken at a return to user mode
     /// ([`takes_owed_slice`](Self::takes_owed_slice)); every access is this
     /// CPU's with interrupts masked. Never dereferenced: it is compared with
     /// `current`.
@@ -1777,6 +1780,13 @@ impl PerCpuScheduler
         }
         let counted = charge != TickCharge::Callers && core::ptr::eq(self.exempt_pick(), current);
         !counted && queue.at_tail.due(clock)
+    }
+
+    /// Whether the last dequeue here took its thread from the fair queue's tail
+    /// (`tail_pick`). The caller holds `lock`.
+    pub fn picked_from_tail(&self) -> bool
+    {
+        !self.tail_pick.load(Ordering::Relaxed).is_null()
     }
 
     /// The thread `tail_pick` names while the tick exempts it from a due tail
@@ -2602,9 +2612,9 @@ impl PerCpuScheduler
         self.post_preempt();
     }
 
-    /// Clear the displacement request: `schedule()` selects a thread, under
-    /// `lock`, and a request named the thread `current` held before
-    /// (`fair::settle_requests`).
+    /// Clear the displacement request, under `lock`: `schedule()` selects
+    /// another thread than the one it names, or that one from a link that paid
+    /// it (`fair::settle_reselected`).
     #[inline]
     pub fn clear_displacement(&self)
     {
@@ -2695,8 +2705,9 @@ impl PerCpuScheduler
         !named.is_null() && core::ptr::eq(named, current)
     }
 
-    /// Clear the owed slice: `schedule()` selects a thread, under `lock`, and the
-    /// debt named the thread `current` held before (`fair::settle_requests`).
+    /// Clear the owed slice, under `lock`: `schedule()` selects another thread
+    /// than the one it names, or that one from a link that paid it
+    /// (`fair::settle_reselected`).
     #[inline]
     pub fn clear_owed_slice(&self)
     {

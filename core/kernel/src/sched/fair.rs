@@ -490,17 +490,42 @@ pub fn name_running(sched: &PerCpuScheduler, tcb: *mut ThreadControlBlock)
     sched.set_current(tcb);
 }
 
+/// Settle, at a selection of `schedule()` that took the thread `sched`'s CPU runs
+/// again, the displacement request and the owed slice that name it. The link it
+/// was selected from decides: `requeued` is how this `schedule()` requeued it,
+/// `None` when a wake had linked it inside its block window.
+///
+/// A link behind the threads the thread owed the CPU to pays both, so its next
+/// return to user mode does not requeue it once more for them: a requeue at the
+/// tail or a displacement, and a wake at the tail. A link at the head pays
+/// neither, and both stand for that return: a preemption's requeue, and a home
+/// pass of a fair caller, which runs on as if it had not blocked, ahead of the
+/// thread whose pass made the request.
+///
+/// The caller holds `sched`'s lock, on its CPU, and has recorded the selected
+/// thread's level there.
+pub fn settle_reselected(sched: &PerCpuScheduler, requeued: Option<Requeue>)
+{
+    let behind = match requeued
+    {
+        Some(Requeue::Preempted) => false,
+        Some(Requeue::Always | Requeue::Displaced | Requeue::IfRunnable) => true,
+        // A wake links a thread its CPU runs at the head of the fair queue or
+        // at a tail (`PerCpuScheduler::enqueue_woken`).
+        None => !is_fair_level(sched.current_level()) || sched.picked_from_tail(),
+    };
+    if behind
+    {
+        settle_requests(sched);
+    }
+}
+
 /// Drop the displacement request and the owed slice of `sched`'s CPU, both of
-/// which name the thread it runs, at a selection of `schedule()`: the requeue
-/// before it paid them, or that thread left the CPU by a block or an exit. A
-/// selection of another thread does it through [`name_running`]. One of the same
-/// thread, requeued there or woken inside its block window, names nothing anew
-/// and calls this alone, so that its next return to user mode does not requeue it
-/// for a debt it has paid.
+/// which name the thread it ran until now, or one whose requeue has paid them.
 ///
 /// The caller holds `sched`'s lock, on its CPU.
 #[inline]
-pub fn settle_requests(sched: &PerCpuScheduler)
+fn settle_requests(sched: &PerCpuScheduler)
 {
     sched.clear_displacement();
     sched.clear_owed_slice();
@@ -569,6 +594,83 @@ mod tests
         s.set_current(t);
         s.set_current_level(level);
         s
+    }
+
+    // Defect caught: a thread that its CPU selects again after a link at the head
+    // keeping the CPU from the caller whose pass asked for it, or from the
+    // threads its expired slice owes it to, since the selection dropped what no
+    // link had paid; or one requeued behind them requeued once more.
+    #[test]
+    fn a_reselection_settles_only_what_its_link_paid()
+    {
+        let link = |s: &PerCpuScheduler, t, level, link, asks| {
+            // SAFETY: single-threaded test; t is a live, unlinked TCB, and the
+            // link is none at the fair queue's tail.
+            assert!(unsafe { link_wake(s, t, level, link, asks) });
+        };
+        let reselect = |s: &PerCpuScheduler, t, requeued| {
+            // SAFETY: single-threaded test; the queues link live TCBs.
+            let next = unsafe { select_next::<false>(s, core::ptr::null_mut(), 0) };
+            assert_eq!(next, t);
+            settle_reselected(s, requeued);
+        };
+
+        // Woken at the head, inside its block window, by a home pass: the pass
+        // made before it still displaces it, and an expiry still sends it to
+        // the tail.
+        for expired in [false, true]
+        {
+            let (t, passed) = (thread(4, 4), thread(4, 4));
+            let s = runs(t);
+            link(&s, passed, 4, WakeLink::Home, true);
+            if expired
+            {
+                assert!(s.owe_expired_slice());
+            }
+            link(&s, t, 4, WakeLink::Home, true);
+            reselect(&s, t, None);
+            let owes = if expired
+            {
+                Requeue::Always
+            }
+            else
+            {
+                Requeue::Displaced
+            };
+            assert_eq!(return_requeue(&s, t), Some(owes));
+        }
+
+        // Preempted by a thread that left before the selection.
+        let (t, passed) = (thread(4, 4), thread(4, 4));
+        let s = runs(t);
+        link(&s, passed, 4, WakeLink::Home, true);
+        // SAFETY: single-threaded test; t is a live, unlinked TCB.
+        assert!(unsafe { super::super::requeue_local(&s, t, 4, Requeue::Preempted) });
+        reselect(&s, t, Some(Requeue::Preempted));
+        assert_eq!(return_requeue(&s, t), Some(Requeue::Displaced));
+
+        // Linked at the tail, by a requeue or a wake, the threads it owed the
+        // CPU to gone.
+        for (level, requeued) in [
+            (4, Some(Requeue::Always)),
+            (4, Some(Requeue::IfRunnable)),
+            (4, None),
+            (RT_PRIORITY_MIN, Some(Requeue::Always)),
+            (RT_PRIORITY_MIN, None),
+        ]
+        {
+            let (t, other) = (thread(level, 4), thread(level, 4));
+            let s = runs(t);
+            tail(&s, other, level);
+            assert!(s.owe_expired_slice());
+            // SAFETY: single-threaded test; the CPU runs t.
+            unsafe { s.request_displacement() };
+            // SAFETY: as above; the queue links live TCBs.
+            assert_eq!(unsafe { s.dequeue_highest() }, other);
+            tail(&s, t, level);
+            reselect(&s, t, requeued);
+            assert_eq!(return_requeue(&s, t), None, "level {level} {requeued:?}");
+        }
     }
 
     // Defect caught: a change of the running thread's level that writes the

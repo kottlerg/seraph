@@ -111,12 +111,8 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::failed_create_kill: restore controller affinity failed");
     result?;
     restore?;
-    spawn::wait_memory_baseline(
-        ctx.memory_base,
-        before,
-        crate::scaled_polls(MEMORY_POLLS),
-    )
-    .map_err(|_| "stress::failed_create_kill: memory_base did not get every byte back")
+    spawn::wait_memory_baseline(ctx.memory_base, before, crate::scaled_polls(MEMORY_POLLS))
+        .map_err(|_| "stress::failed_create_kill: memory_base did not get every byte back")
 }
 
 /// Fill the children's `CSpace`, run the rounds, and check their tallies.

@@ -18,9 +18,10 @@
 //! reading of a service's death from the caps svcmgr holds on it
 //! ([`death_caps`]), the eligibility rule of a stop and the cursor of the lists
 //! of its candidates ([`stop`]), the board the stop thread serves them from
-//! ([`stop_board`]), the order of the `SET_DRIVERS_DIR` step and
-//! its liveness reads ([`drivers_dir`]), what follows a restart whose create
+//! ([`stop_board`]) and its lock ([`board_lock`]), the order of the
+//! `SET_DRIVERS_DIR` step and its liveness reads ([`drivers_dir`]), what follows a restart whose create
 //! failed and when one that waits for memory is retried ([`memory_wait`]), the
+//! time the log sink's restart budget runs on ([`budget_clock`]), the
 //! create flags a recipe asks procmgr for ([`create_flags`]), the correlator of
 //! a core member's death observers ([`core_death_correlator`]), what a derive
 //! that fails does to a published name ([`resolve`]), and the providers a seed cycle seeds before they launch, with
@@ -32,7 +33,9 @@
 //! The impure launch/restart machinery that consumes a parsed [`Definition`]
 //! stays in `svcmgr` (`definitions::launch` / `definitions::reconcile`).
 
+pub mod board_lock;
 pub mod boot_round;
+pub mod budget_clock;
 pub mod class;
 pub mod death_caps;
 pub mod death_tag;

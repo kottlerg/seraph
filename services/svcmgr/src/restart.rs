@@ -1523,7 +1523,9 @@ fn should_restart(svc: &mut ServiceEntry, exit_reason: u64, lines: DeathLines) -
     {
         Down::NoPath
     }
-    else if !svc.restart_budget.try_charge(crate::now_ns())
+    else if !svc
+        .restart_budget
+        .try_charge(svc.budget_clock.at(crate::now_ns()))
     {
         Down::BudgetSpent
     }
@@ -1796,8 +1798,14 @@ fn end_down(
 /// Returns [`Respawn::Started`] on success, and
 /// [`Respawn::DiedInBootstrap`] when the instance dies before its rounds
 /// reach it ([`serve_boot_slots`]); on a failure after the create the new
-/// child is destroyed and the entry holds no instance (`process_handle`,
-/// `thread_cap` and `end_queue` zero), [`Respawn::Failed`].
+/// child is destroyed and the entry holds no instance (`process_handle` and
+/// `thread_cap` zero), [`Respawn::Failed`]. Once the observers are bound the
+/// entry then keeps the failed child's `end_queue`, so a further attempt waits
+/// for its teardown too; [`permanent_death_outcome`] releases it when none
+/// follows.
+///
+/// The log sink's budget clock ([`ServiceEntry::budget_clock`]) stands still
+/// from the first attempt that failed until the one that starts an instance.
 fn restart_process(
     svc: &mut ServiceEntry,
     ctx: &RestartCtx,
@@ -1806,15 +1814,53 @@ fn restart_process(
     registry: &mut registry::Registry,
 ) -> Respawn
 {
+    let began_ns = crate::now_ns();
+    let respawn = attempt_restart(svc, ctx, slot, recipe, registry);
+    if matches!(recipe, Some(r) if r.log_sink)
+    {
+        match respawn
+        {
+            Respawn::Started | Respawn::DiedInBootstrap(_) =>
+            {
+                svc.budget_clock.attempt_started(began_ns);
+            }
+            Respawn::Failed(_) => svc.budget_clock.attempt_failed(began_ns),
+            Respawn::NotDestroyed(_) =>
+            {}
+        }
+    }
+    respawn
+}
+
+/// Release the dead instance of `svc` and wait for its teardown; the cause of
+/// the failure when it outlasts the bound.
+fn release_previous(svc: &mut ServiceEntry, ctx: &RestartCtx) -> Result<(), CreateCause>
+{
     release_instance(svc, ctx);
     let started_ns = crate::now_ns();
-    if !await_release(svc)
+    if await_release(svc)
     {
-        return Respawn::Failed(CreateCause::since(
-            CreateStep::Release,
-            started_ns,
-            crate::now_ns(),
-        ));
+        return Ok(());
+    }
+    Err(CreateCause::since(
+        CreateStep::Release,
+        started_ns,
+        crate::now_ns(),
+    ))
+}
+
+/// The steps of [`restart_process`].
+fn attempt_restart(
+    svc: &mut ServiceEntry,
+    ctx: &RestartCtx,
+    slot: u32,
+    recipe: Option<&RestartRecipe>,
+    registry: &mut registry::Registry,
+) -> Respawn
+{
+    if let Err(cause) = release_previous(svc, ctx)
+    {
+        return Respawn::Failed(cause);
     }
 
     let started_ns = crate::now_ns();
@@ -1853,7 +1899,6 @@ fn restart_process(
     let fail = |svc: &mut ServiceEntry| {
         destroy_partial_child(process_handle, new_thread_cap, ctx.ipc_buf);
         delete_caps(&[node_handle]);
-        release_end_queue(svc);
         svc.process_handle = 0;
         svc.thread_cap = 0;
         svc.node_handle = 0;
@@ -1887,7 +1932,15 @@ fn restart_process(
     // (`SinkStart::kill_deadline_ns`), every other service's bound.
     let sink = sink_kind.map(|kind| SinkStart::new(kind, ctx.init_logd.get(), created_ns));
     let deadline_ns = round_deadline_ns(created_ns, sink.as_ref());
-    match serve_boot_slots(ctx, child_badge, new_thread_cap, &boot_caps, deadline_ns)
+    let stoppable = (!log_sink).then_some(tag);
+    match serve_boot_slots(
+        ctx,
+        child_badge,
+        new_thread_cap,
+        &boot_caps,
+        deadline_ns,
+        stoppable,
+    )
     {
         Ok(()) =>
         {}
@@ -2525,11 +2578,9 @@ pub(crate) fn observe_end(process_handle: u64, ipc_buf: *mut u64) -> Option<u64>
             .build();
         // SAFETY: `ipc_buf` is svcmgr's registered IPC buffer.
         let reply = unsafe { ipc::ipc_call(process_handle, &msg, ipc_buf) };
-        if reply.is_err()
-        {
-            // The call did not transfer the copy.
-            let _ = syscall::cap_delete(post);
-        }
+        // The copy is gone whatever the outcome, as in [`bind_fault_observer`]:
+        // a refused transfer leaves it here though the call is answered.
+        let _ = syscall::cap_delete(post);
         reply.is_ok_and(|reply| reply.label == procmgr_errors::SUCCESS)
     });
     if !observed

@@ -111,9 +111,12 @@ a receive bounded at `ipc::bootstrap::WATCH_POLL_MS` (50 ms), and after each one
 takes the request of another child, whose SEND on the endpoint outlives its rounds and which is
 answered `NO_CHILD`, svcmgr reads the child's main thread through its own thread cap, as a resync
 does (the kernel's reason for an exited thread, `EXIT_KILLED` for a revoked cap); a round that fails
-is read the same way. A dead child ends the serve: svcmgr releases the caps of the rounds it did not
-serve and routes the death at once through `restart::handle_death`, under the instance's tag, as any
-other death:
+is read the same way. The child of a stop
+([IPC interface](ipc-interface.md#stop-authority) § Stop authority) reads as alive there until
+procmgr has torn it down, so svcmgr also asks the stop thread's board whether it stopped the child,
+and takes a stop as a death with `EXIT_KILLED`. A dead child ends the serve: svcmgr releases the
+caps of the rounds it did not serve and routes the death at once through `restart::handle_death`,
+under the instance's tag, as any other death:
 
 - On the first launch the service is recorded as launched, and its provided names published, as
   for a child that took its rounds, since the endpoint outlives the instance; its death is routed
@@ -211,6 +214,8 @@ System Death](../../../docs/supervision.md#core-set-and-system-death)).
      service and at warn otherwise, and returns false
      (`permanent_death_outcome` then logs the outcome); a service that
      crashes less often than the budget allows restarts every time.
+     The log sink's budget is charged at `svcmgr_defs::budget_clock`'s time, which
+     leaves out the time its restarts waited (§ Hung log sink, Counting).
 2. **Restart not permitted** → mark service inactive; route to
    `permanent_death_outcome`:
    * `system_critical` (`critical = yes`, per
@@ -252,7 +257,9 @@ System Death](../../../docs/supervision.md#core-set-and-system-death)).
      releases as above.
    * On failure: any failure after `CREATE_FROM_FILE` destroys the new
      child via `DESTROY_PROCESS`, as first launch does; then route
-     through `permanent_death_outcome`. A create procmgr refuses with
+     through `permanent_death_outcome`. The entry keeps the failed child's
+     `end_queue`, so an attempt that follows waits for its teardown as for
+     any instance's. A create procmgr refuses with
      `OUT_OF_MEMORY` is decided first, as below (the memory wait), and one whose binary was not
      read, or whose last instance is not released, waits to be made again (§ Launch retry). A create
      whose reply caps never reach svcmgr needs no destroy: when the reply's cap transfer into
@@ -574,7 +581,8 @@ identical across both code paths:
   (`release_instance`) destroys it, and its restart is charged to the budget as any death's. A
   service that keeps hanging so holds svcmgr's main thread for one bound per round until its
   budget ends it down, at most `2 x RESTART_BURST - 1` (5) rounds by the arithmetic of § Hung log
-  sink, Counting, and `RESTART_BURST` (3) when its first restart opens the window.
+  sink, Counting, and `RESTART_BURST` (3) when its first restart opens the window, while none of
+  its restarts waits to be made again: such a wait runs on its window.
 
 The launch path is documented in [service-definitions.md](service-definitions.md#reconciliation).
 The `.svc` recipe is the single source of truth for both paths: the fixed fields are recorded on
@@ -1006,7 +1014,11 @@ s and the counts below hold while no other service hangs before its bootstrap re
 does delays the log sink's kills by at most its own rounds before its budget ends it down, `2 x
 RESTART_BURST - 1` (5) rounds by the same arithmetic, 60 s and their creates, and only while it
 hangs. A file operation of svcmgr's that a filesystem driver does not answer delays them too, by up
-to 60 s each (§ Launch retry); the counts hold while every driver answers. `RESTART_BURST` (3) such
+to 60 s each (§ Launch retry); the counts hold while every driver answers. A restart whose
+attempt fails, its teardown outlasting `RELEASE_BOUND_MS` among the causes, waits in the memory wait
+and adds nothing to the window: the log sink's budget is charged at a clock that stands still from
+the first failed attempt until the one that starts an instance (`svcmgr_defs::budget_clock`), since
+an instance that does not run shows nothing of whether the next one hangs. `RESTART_BURST` (3) such
 kills fit in one `RESTART_WINDOW` (60 s), which a host test asserts
 (`sink_watch::restart_burst_kills_fit_in_one_restart_window`), so a window a kill opens is spent at
 the fourth death. The window opens at the first restart after the last one passed, so a window the
@@ -1014,7 +1026,7 @@ restarts before the hang opened can take one kill and pass before the next: a ha
 ends the log sink down within `2 x RESTART_BURST - 1` (5) kills, 97.5 s from the first hung
 instance's `START_PROCESS`, whatever the budget held when it began, as a host test asserts
 (`sink_watch::a_hang_that_persists_ends_down_within_twice_the_burst_less_one_kills`), plus at most
-`LOG_SINK_RETRY_LIMIT` timed retries for each restart that waits for memory.
+`LOG_SINK_RETRY_LIMIT` timed retries, and their attempts, for each restart that waits.
 
 **Not covered.** An owner that wedges after its gate opened sends svcmgr no signal; its senders
 fall to their `LOG_CALL_UNANSWERED_TIMEOUT_MS` bound (docs/limits.md), svcmgr's log sender among

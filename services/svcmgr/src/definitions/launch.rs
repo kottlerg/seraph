@@ -144,7 +144,11 @@ pub(crate) fn assemble_boot_caps(provided_recv: u64, seeds: Vec<u64>) -> Vec<u64
 /// request ends the serve
 /// instead of holding svcmgr's main thread, and with it every death svcmgr
 /// routes, for good. The read is svcmgr's own `cap_info`, which no other
-/// service answers. Then `deadline_ns`, svcmgr's monotonic time, is read: a
+/// service answers. A child the stop thread stopped reads as alive there until
+/// procmgr tears it down, so for `stoppable`, the tag of a child on the stop
+/// thread's board, the board is asked too (`crate::stop::is_stopped`), and a
+/// stop is a death with `EXIT_KILLED`; `None` for the log sink, which is never
+/// on it. Then `deadline_ns`, svcmgr's monotonic time, is read: a
 /// live child from which no request was received by then ends the serve
 /// ([`RoundEnd::Stopped`]). The deadline covers every round, counted from
 /// the child's `START_PROCESS`: the log sink's kill deadline
@@ -161,8 +165,16 @@ pub(crate) fn serve_boot_slots(
     thread_cap: u64,
     slots: &[u64],
     deadline_ns: u64,
+    stoppable: Option<DeathTag>,
 ) -> Result<(), RoundEnd<()>>
 {
+    let death = || {
+        caps_death(thread_cap, 0).or_else(|| {
+            stoppable
+                .is_some_and(crate::stop::is_stopped)
+                .then_some(syscall_abi::EXIT_KILLED)
+        })
+    };
     let rounds = ipc::bootstrap::slot_round_count(slots.len());
     for (k, packed) in ipc::bootstrap::slot_rounds(slots).enumerate()
     {
@@ -176,7 +188,7 @@ pub(crate) fn serve_boot_slots(
                 packed.caps(),
                 &[packed.presence()],
                 ipc::bootstrap::WATCH_POLL_MS,
-                || caps_death(thread_cap, 0),
+                death,
                 || (crate::now_ns() >= deadline_ns).then_some(()),
             )
         }?;
@@ -854,6 +866,7 @@ fn start_created(
         created.thread_cap,
         &boot_caps,
         deadline_ns,
+        (!def.log_sink).then_some(bind_target),
     )
     {
         Ok(()) => None,

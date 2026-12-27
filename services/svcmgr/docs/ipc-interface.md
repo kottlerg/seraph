@@ -204,9 +204,9 @@ only from a caller whose badge is a client badge carrying `svcmgr_labels::HANDOV
 1; [Badge discipline](#badge-discipline)): init derives a SEND badged `HANDOVER_BADGE` for the call
 and deletes it after. Only svcmgr and its trusted minters hold an unbadged SEND on the endpoint
 (init, and procmgr's per-child source), and every other SEND is already badged without the right:
-devmgr's with `PUBLISH_BADGE`, each stop-authority holder's with `stop_labels::STOP_BADGE`, the
-published `svcmgr` name's with `svcmgr_labels::PUBLISHED_SEND_BADGE`, and each per-process
-`service_registry_cap` with a client badge procmgr mints with no rights (see [Capability
+devmgr's with `PUBLISH_BADGE`, the published `svcmgr` name's with
+`svcmgr_labels::PUBLISHED_SEND_BADGE`, and each per-process `service_registry_cap` with a client
+badge procmgr mints with no rights (see [Capability
 Model](../../../docs/capability-model.md#kind-and-rights-pattern)). The gate refuses any other
 caller, and a repeat gets `UNAUTHORIZED`; neither triggers anything.
 On the honoured call svcmgr replies `SUCCESS` immediately (so init can proceed to teardown), then
@@ -322,7 +322,7 @@ among them.
 | `0` (`SUCCESS`) | `[derived_send]` | Name resolved; cap transferred |
 | `UNKNOWN_NAME` | — | No mapping for `name`, or `name` is seed-only |
 | `INSUFFICIENT_CAPS` | — | Stored cap could not be derived. When it is gone (the publisher's endpoint was revoked), the entry is removed and a later query answers `UNKNOWN_NAME`; on any other failure (svcmgr's `CSpace` short of a slot) the entry stays and a later query may succeed |
-| `INVALID_NAME` | — | `name_len` is 0 or exceeds `svcmgr_labels::NAME_MAX` (64), or the message carries fewer name words than `name_len` needs |
+| `INVALID_NAME` | — | `name_len` is 0 or exceeds `svcmgr_labels::NAME_MAX` (64), the message carries more or fewer words than `name_len` needs, or a byte past the name is not zero |
 
 ### Label 5: `STOP_CANDIDATE`
 
@@ -349,7 +349,8 @@ has a new key.
 
 An instance can be stopped from its start on, its bootstrap rounds included, so a service that hangs
 in them at critical memory can be stopped: svcmgr's main thread, which serves the rounds, finds the
-child dead within `WATCH_POLL_MS` and routes its death as one during the bootstrap.
+stop on the stop thread's board within `WATCH_POLL_MS`, whether or not procmgr has torn the process
+down, and routes it as a death during the bootstrap.
 
 Each refusal is logged with its reason and changes nothing. The reply labels are the stop labels'
 codes, not `svcmgr_errors`.
@@ -514,8 +515,9 @@ enters it once `START_PROCESS` has succeeded, and leaves it before svcmgr delete
 it. The log sink's instance never enters it: the rule refuses its stop whether it runs or not, and
 the kill of a hung one ([Restart protocol](restart-protocol.md#hung-log-sink) § Hung log sink) must
 not wait for the board. The stop thread holds the board's lock across at most one call, to procmgr
-or memmgr, and the main thread across none, so a stop waits for no restart, and the main thread for
-one such call at most. A stop therefore waits only for procmgr and memmgr to answer. Its path takes
+or memmgr, and gives way to a main thread that waits for the lock before it takes it again; the main
+thread holds it across none. So a stop waits for no restart, and the main thread for one such call
+at most. A stop therefore waits only for procmgr and memmgr to answer. Its path takes
 no memory: replies are built on the thread's own touched stack, its lines go to svcmgr's log sender,
 and the `CSpace` slots of one [`LIST_STOP_SOURCES`](#label-7-list_stop_sources) page are kept free
 for it ([README § CSpace headroom](../README.md#cspace-headroom)).

@@ -1218,6 +1218,8 @@ impl CSpace
             crate::kprintln!(warn: "cspace: slot freed twice, index={}", index);
             return None;
         }
+        // Uncounted before the slot closes: a receive reads the two in the
+        // other order (core/kernel/src/ipc/recv_park/mod.rs § Ordering).
         let freed = slot.object().map(|object| {
             // SAFETY: an occupied slot holds a reference on its object, so the
             // object it names is live, of the type its tag names, and its fill

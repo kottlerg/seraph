@@ -73,6 +73,14 @@
 //! publish into the emptied slot, made after its Acquire read of the empty
 //! stamp, follows every read the winner made.
 //!
+//! A free of a Receive capability takes no endpoint lock, so a receive that
+//! holds the lock can meet it half done. The free lowers `receivers`, then
+//! closes the slot's header with Release (`cap::slot_header::SlotHeader::close`);
+//! the receive loads the header, then the count ([`Refusal::of`]). A load that
+//! reads the header closed, or any later word of it, is an acquire of that
+//! close, so the load of the count reads the decrement: a receive whose
+//! capability was the last answers `NoReceiver`, never `Interrupted`.
+//!
 //! Only the owning CPU writes a slot's queue and receiver words and a record's
 //! stamp, with interrupts off, so none of its own accesses interleave. Any CPU
 //! claims a live record; the owner alone puts one in transit, and only holders
@@ -150,6 +158,45 @@ impl Settle
     pub fn of(waits: impl FnOnce() -> bool) -> Self
     {
         if waits() { Self::Live } else { Self::Retracted }
+    }
+}
+
+/// Why a receive that holds its endpoint's lock may neither take a caller nor
+/// wait.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Refusal
+{
+    /// No capability with the Receive right on the endpoint is left.
+    NoReceiver,
+    /// The receive's own capability has left its slot, and another is left.
+    Interrupted,
+}
+
+impl Refusal
+{
+    /// The refusal of a receive whose own capability is `held` or not, on an
+    /// endpoint with a Receive capability `left` or not; `None` when it may
+    /// go on.
+    ///
+    /// Reads `held` first and `left` after it (the module's § Ordering), so
+    /// the free of the last capability, which runs beside this, is answered as
+    /// the last one's: a receive that finds its capability gone reads the
+    /// count that free lowered.
+    pub fn of(held: impl FnOnce() -> bool, left: impl FnOnce() -> bool) -> Option<Self>
+    {
+        let held = held();
+        if !left()
+        {
+            Some(Self::NoReceiver)
+        }
+        else if held
+        {
+            None
+        }
+        else
+        {
+            Some(Self::Interrupted)
+        }
     }
 }
 
@@ -1250,7 +1297,7 @@ mod tests
     use core::sync::atomic::AtomicU8;
 
     use super::{
-        InterruptDrain, ParkChoice, RecvParkTable, RecvQueue, Settle, WaitQueue,
+        InterruptDrain, ParkChoice, RecvParkTable, RecvQueue, Refusal, Settle, WaitQueue,
         recv_park_hint_bytes,
     };
     use crate::sched::MAX_CPUS;
@@ -1956,6 +2003,26 @@ mod tests
                 assert_eq!(f.local(0, cpu), Some(cpu), "base {base}");
             }
         }
+    }
+
+    // Defect guarded: a refusal that reads the count before the slot answers
+    // Interrupted when the last capability's free comes between the reads.
+    #[test]
+    fn a_free_of_the_last_capability_between_the_reads_answers_no_receiver()
+    {
+        let freed = core::cell::Cell::new(false);
+        // Each read finds the capability as it is, and the free follows it.
+        let read = || !freed.replace(true);
+        assert_eq!(Refusal::of(read, read), Some(Refusal::NoReceiver));
+        assert_eq!(Refusal::of(read, read), Some(Refusal::NoReceiver));
+    }
+
+    #[test]
+    fn a_receive_is_refused_by_what_is_left()
+    {
+        assert_eq!(Refusal::of(|| true, || true), None);
+        assert_eq!(Refusal::of(|| false, || true), Some(Refusal::Interrupted));
+        assert_eq!(Refusal::of(|| true, || false), Some(Refusal::NoReceiver));
     }
 
     #[test]

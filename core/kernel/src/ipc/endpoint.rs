@@ -47,7 +47,7 @@
 
 use super::WaitQueue;
 #[cfg(not(test))]
-use super::recv_park::InterruptDrain;
+use super::recv_park::{InterruptDrain, Refusal};
 use super::recv_park::{ParkChoice, RecvQueue, Settle, recv_park_hint_bytes};
 #[cfg(not(test))]
 use crate::cap::cspace::NamedCap;
@@ -222,7 +222,8 @@ impl EndpointState
     pub fn note_receiver_released(&self)
     {
         // SeqCst: the decrement is a rendezvous access, ordered against a
-        // receiver's lock-free publish (recv_park § Ordering).
+        // receiver's lock-free publish (recv_park § Ordering). The close of
+        // the freed slot's header follows it, and releases it.
         let before = self
             .receivers
             .fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
@@ -231,7 +232,8 @@ impl EndpointState
 
     /// Whether a capability slot with the Receive right on this endpoint is
     /// left ([`EndpointState::receivers`]). Read under `lock` by a call or a
-    /// receive, which then fails at zero.
+    /// receive, which then fails at zero; a receive reads its own capability's
+    /// slot before it ([`receive_refused`]).
     pub fn has_receiver(&self) -> bool
     {
         self.receivers.load(core::sync::atomic::Ordering::Acquire) != 0
@@ -1526,22 +1528,17 @@ unsafe fn claim_slot_receiver_near(
 }
 
 /// Why a receive through `cap` may neither bind a sender of `ep` nor wait on
-/// it, or `None` when it may. Read under `ep.lock`.
+/// it, or `None` when it may. Read under `ep.lock`, which a free of a
+/// capability does not hold: `cap`'s slot is read first and the count after
+/// it, against the order the free writes them in (recv_park § Ordering).
 #[cfg(not(test))]
 fn receive_refused(ep: &EndpointState, cap: NamedCap<'_>) -> Option<RecvMiss>
 {
-    if !ep.has_receiver()
+    Refusal::of(|| cap.held(), || ep.has_receiver()).map(|refusal| match refusal
     {
-        Some(RecvMiss::NoReceiver)
-    }
-    else if cap.held()
-    {
-        None
-    }
-    else
-    {
-        Some(RecvMiss::Interrupted)
-    }
+        Refusal::NoReceiver => RecvMiss::NoReceiver,
+        Refusal::Interrupted => RecvMiss::Interrupted,
+    })
 }
 
 /// Receive on `ep` as `server` without parking (`SYS_IPC_RECV` try-once).

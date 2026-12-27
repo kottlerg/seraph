@@ -223,6 +223,7 @@ pub mod startup;
 pub mod std_runtime;
 pub mod superpage;
 pub mod svcmgr;
+pub mod svcmgr_log;
 pub mod swap;
 pub mod swap_client;
 pub mod swap_commit;
@@ -405,6 +406,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(fs_ipc::relative_only());
     out.extend_from_slice(pwrmgr::gate_only());
     out.extend_from_slice(svcmgr::phases());
+    out.extend_from_slice(svcmgr_log::phases());
     sessiond_phases(&mut out);
     out.extend_from_slice(crash_origin::phases());
     out.extend_from_slice(session_trust::phases());

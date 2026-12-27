@@ -318,7 +318,8 @@ Levels](../services/logd/docs/ipc-interface.md#levels) gives a fatal line, since
 log. A process that ends is one its supervisor can act on, and its end releases its endpoints' last
 Receive right, so a call to it fails `NoReceiver` instead of waiting unreceived (§ Core Set and
 System Death). init's own setup failures end in its logged halt, and svcmgr's by a fault (a
-privileged halt instruction from user mode, `halt_loop` in `services/svcmgr/src/main.rs`).
+privileged halt instruction from user mode, `halt_loop` in `services/svcmgr/src/main.rs`), which
+comes before it starts its log sender, so the line is sent first.
 
 The code is voluntary, so a supervisor restarts the process for it only where its policy restarts
 a clean exit: devmgr restarts no driver that exited ([devmgr § Driver

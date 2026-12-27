@@ -517,11 +517,13 @@ pub const fn create_sched_bits(priority: u8, band_max: u8) -> u64
 /// Release the held memory reclaim of a child created with
 /// [`CREATE_DMA_HOLD`], sent on the child's release token (the create
 /// reply's third cap, a badge of kind [`RELEASE_TOKEN`]) once the
-/// child is torn down: procmgr sends memmgr `PROCESS_DIED` for it.
+/// child is stopped for good, which the reply to its destroy says. procmgr
+/// sends memmgr `PROCESS_DIED` for it once the child is torn down, which the
+/// reply does not wait for.
 /// Served on no badge of another kind (the process handle, or the child's own
 /// procmgr cap). Replies `SUCCESS`, or `INVALID_BADGE` when procmgr holds no
-/// reclaim for the token (the child is live, was never held, or was released
-/// already). Specified in `services/procmgr/docs/ipc-interface.md` § Label 3:
+/// reclaim for the token (the child is not stopped, was never held, or was
+/// released already). Specified in `services/procmgr/docs/ipc-interface.md` § Label 3:
 /// `RELEASE_HOLD`.
 pub const RELEASE_HOLD: u64 = 3;
 
@@ -535,15 +537,19 @@ pub const RELEASE_TOKEN: Kind = Kind::new::<2>();
 
 /// Destroy a process together with every process below it, sent on its
 /// badged `process_handle`: once the destroy begins, procmgr refuses a
-/// create from any process of that subtree, then deletes each one's
-/// kernel objects, sends memmgr `PROCESS_DIED` for it unless
-/// [`CREATE_DMA_HOLD`] holds the reclaim back, and posts its end to its
-/// death relay and end queue. A process that has already ended and that
-/// procmgr has not reaped yet is reaped instead, its children re-parented
-/// as at its reap. Replies `SUCCESS` once the subtree is torn down, also
-/// when the process was gone already; a child whose create procmgr has
-/// not answered yet is left to that create, which is refused and tears
-/// the child down.
+/// create from any process of that subtree. Replies `SUCCESS` once no thread
+/// of the named process runs, also when the process was gone already. The
+/// processes below it are marked by then and stopped soon after. procmgr
+/// tears each process of the subtree down later, after those below it: it
+/// deletes the process's kernel objects, sends memmgr `PROCESS_DIED` for it
+/// unless [`CREATE_DMA_HOLD`] holds the reclaim back, and posts its end to
+/// its death relay, its end queue and its observers. A caller that needs the
+/// subtree's memory or capabilities back binds an observer ([`OBSERVE`])
+/// before the destroy and waits for its post. A process that has already
+/// ended and that procmgr has not reaped yet is marked as its reap marks it
+/// instead, its children re-parented as at its reap. A child whose create
+/// procmgr has not answered yet is left to that create, which is refused and
+/// tears the child down.
 /// On a handle that names a job (its identity the badge of a live job's first
 /// process), it destroys every process of the job, as [`DESTROY_JOB`] does.
 /// Specified in `services/procmgr/docs/ipc-interface.md` § Label 8:
@@ -598,9 +604,10 @@ pub const LIST_CHILDREN_PAGE: usize =
 /// a process; sent on the parent's badged `process_handle`, or on its
 /// launcher handle carrying [`LAUNCHER_RIGHT_DESTROY_CHILD`]. The handle is
 /// the authority: its holder may destroy the parent with everything below it,
-/// and the badge only names one of its children. Replies `SUCCESS` once the
-/// subtree is torn down, as [`DESTROY_PROCESS`] does; `INVALID_BADGE` when
-/// `data[0]` names no live child of the process, or one a destroy has marked.
+/// and the badge only names one of its children. Replies `SUCCESS` once no
+/// thread of the child runs, as [`DESTROY_PROCESS`] does; `INVALID_BADGE` when
+/// `data[0]` names no live child of the process, or one a destroy has marked,
+/// which is stopped too by then.
 /// Specified in `services/procmgr/docs/ipc-interface.md` § Label 28:
 /// `DESTROY_CHILD`.
 pub const DESTROY_CHILD: u64 = 28;
@@ -3544,11 +3551,13 @@ pub const LIST_JOBS: u64 = 52;
 
 /// Destroy a job of a job root: sent on a job root ([`JOB_ROOT`]) carrying
 /// [`JOB_ROOT_RIGHT_DESTROY`], `data[0]` a key the root's latest
-/// [`LIST_JOBS`] listing gave. Every process of the job is destroyed, as
-/// `DESTROY_PROCESS` destroys one. `INVALID_ARGUMENT` for a key that
-/// names no live job of the root, a key of an earlier listing or of an ended
-/// job among them, with nothing changed; `INVALID_BADGE` when the root no
-/// longer lives. Specified in `services/procmgr/docs/ipc-interface.md`
+/// [`LIST_JOBS`] listing gave. Every process of the job is destroyed, with
+/// every process below it. Replies `SUCCESS` once each is marked, none
+/// starting or creating another from then on; procmgr stops them after the
+/// reply, and tears them down as [`DESTROY_PROCESS`] does. `INVALID_ARGUMENT`
+/// for a key that names no live job of the root, a key of an earlier listing
+/// or of an ended job among them, with nothing changed; `INVALID_BADGE` when
+/// the root no longer lives. Specified in `services/procmgr/docs/ipc-interface.md`
 /// § Label 53: `DESTROY_JOB`.
 pub const DESTROY_JOB: u64 = 53;
 

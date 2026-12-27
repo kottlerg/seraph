@@ -2631,9 +2631,9 @@ fn bind_death_observers(
 ) -> Result<(), u64>
 {
     // Bind a death observer from procmgr's death queues on the child's main
-    // thread. Correlator = the table badge; on death, the reaper takes the
-    // entry it names with `take_ended`. A pool that runs out is followed by a
-    // further queue, so a failure here is procmgr's memory running out.
+    // thread. Correlator = the table badge; on death, the reaper marks the
+    // entry it names (`endings::reap_dead`). A pool that runs out is followed
+    // by a further queue, so a failure here is procmgr's memory running out.
     let bound = crate::lock(deaths).bind_thread(child_thread, badge);
     if let Err(e) = bound
     {
@@ -2644,13 +2644,13 @@ fn bind_death_observers(
     // Also bind an address-space observer with the SAME correlator, so a
     // terminal fault or a process exit (`SYS_ASPACE_EXIT`) in a *spawned*
     // (non-main) thread — which the main-thread binding above does not cover —
-    // still reaches the reaper, which takes the entry with `take_ended` and
-    // tears it down. When the main thread's fault or exit is its address
+    // still reaches the reaper, whose mark has the stop and teardown threads
+    // end the process. When the main thread's fault or exit is its address
     // space's first end, both observers fire with the same correlator and the
-    // entry is reaped exactly once (the second event names no entry). Without
-    // it a worker thread's fault or exit would never reap the process, so its
-    // failure refuses the spawn; the caller's guards destroy the child, which
-    // returns the main-thread observer's node.
+    // process is reaped exactly once: the second event finds its entry marked,
+    // or gone. Without it a worker thread's fault or exit would never reap the
+    // process, so its failure refuses the spawn; the caller's guards destroy
+    // the child, which returns the main-thread observer's node.
     let bound = crate::lock(deaths).bind_aspace(child_aspace, badge);
     if let Err(e) = bound
     {

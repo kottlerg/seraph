@@ -198,16 +198,31 @@ const FALLTHROUGH_NAME: &[u8] = b"system";
 
 /// Fall-through lookups the child makes with no slot free for the reply's
 /// node cap. Each such reply, left with the cap in vfsd's `CSpace`, would
-/// keep a slot there, so the count is above the slots vfsd can have free here:
-/// at most the headroom one top-up leaves, below three times
-/// `CSPACE_LOW_WATER` (`services/vfsd/src/headroom.rs`; about 680 slots, so
-/// about 2040), and the slots ended sessions gave back, ten or fewer for each
-/// of the 65 sessions `vfsd_session_driver_sets` holds at once. vfsd tops its
-/// `CSpace` up at a session's operations and at a thread's spawn, and a lookup
-/// makes neither, so nothing refills it while the child runs. Kept caps would
-/// spend the free slots, then the IPC receive reserve, after which vfsd's
-/// receive fails and vfsd, a critical service, exits.
-const UNDELIVERED_LOOKUPS: u32 = 4096;
+/// keep a slot there, so the count is above the slots vfsd can have free here.
+/// A `CSpace` keeps the slots it grew by, so these are at most the ones the
+/// sessions held at once gave back at their end, a full session table in
+/// `vfsd_session_bounds`, and the headroom a top-up leaves beside them.
+/// vfsd tops its `CSpace` up at a session's operations and at a thread's
+/// spawn, and a lookup makes neither, so nothing refills it while the child
+/// runs. Kept caps would spend the free slots, then the IPC receive reserve,
+/// after which vfsd's receive fails and vfsd, a critical service, exits.
+const UNDELIVERED_LOOKUPS: usize =
+    ipc::vfsd_labels::MAX_SESSIONS * SESSION_SLOTS + TOPUP_SLOTS + SPARE_SLOTS;
+
+/// Slots of vfsd's `CSpace` an open session holds (`Open` in
+/// `services/vfsd/src/sessions/mod.rs`): its endpoint's two caps, its node's
+/// charge handle and its record page's cap.
+const SESSION_SLOTS: usize = 4;
+
+/// The headroom a top-up of vfsd's leaves at most: three times
+/// `CSPACE_LOW_WATER` (`services/vfsd/src/headroom.rs`), about 680 slots,
+/// rounded up.
+const TOPUP_SLOTS: usize = 3 * 700;
+
+/// Slots past those: a top-up's last slot page, and the endpoints to drivers
+/// and the anchors of the few sessions of the full table that have them, ten
+/// or fewer and `ipc::vfsd_labels::MAX_ANCHORS` for each.
+const SPARE_SLOTS: usize = 1024;
 
 /// The child's `NS_LOOKUP` of [`FALLTHROUGH_NAME`] on `root`, bounded by
 /// [`PROBE_BOUND_MS`]: the reply's label, its cap count and its first cap (0

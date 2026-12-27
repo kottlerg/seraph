@@ -642,8 +642,10 @@ helper, but the owner thread that answers a log call calls no thread of logd's a
 memmgr ([services/logd/docs/ipc-interface.md](../logd/docs/ipc-interface.md) § Owner thread), and
 procmgr's log lines never wait on logd's hold window (`set_no_wait`), so neither call can wait on a
 lock procmgr holds. A logd that answers nothing, or every call late, can still stall the holders of
-a lock, and every worker that waits on it, for 5 s in all. Each line it answers within
-`LOG_CALL_PROMPT_MS` (1 s) lets it stall them a second more, saved up to 5 s for one line. So the
+a lock, and every worker that waits on it, for 5 s in all. Each call it answers within
+`LOG_CALL_PROMPT_MS` (1 s) lets it stall them a second more, and one message can take several calls
+(a notice of dropped lines before it, its sender's name again, the message again), so a logd that
+answers each just inside that second stalls them for up to 5 s a message, for every message. So the
 log lines of the checks every worker makes before each request (a crash service gone, a debugger
 gone) are written after their locks are released, and the locks are held across a log line only on
 paths that are not taken on every request.

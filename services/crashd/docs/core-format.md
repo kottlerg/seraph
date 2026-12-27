@@ -40,7 +40,7 @@ Two byte budgets bound what the directory holds:
 
 | Budget | Value | When it is reached |
 |---|---|---|
-| Per core (`CORE_BYTES_MAX`) | 2 MiB, the head included | Page runs that do not fit are left out ([Page runs](#page-runs)) |
+| Per core (`CORE_BYTES_MAX`) | 2 MiB, the head included | Page runs that do not fit are left out, and of more runs than it holds headers of some are not recorded ([Page runs](#page-runs)) |
 | Directory (`CORE_DIR_BYTES_MAX`) | 64 MiB of complete cores, or less when crashd's `CORE_DIR_BYTES` setting gives less | Cores are deleted by owner until the new one fits ([Eviction](#eviction)) |
 
 Both are constants of `services/crashd/src/dump.rs`; [operation.md](operation.md) § Bounds says
@@ -92,8 +92,8 @@ has touched them, and in those ranges, where `MAKE_RESIDENT` maps them; elsewher
 present and so not listed, and a debugger reads them from the binary, whose bytes they are.
 crashd reads the image's ELF header, for the auxiliary vector, through procmgr in the same way
 (`ipc::read_mem_resident_bounded`). Adjacent
-pages of one protection joined into one run, in address order, at most 65 533 (`e_phnum` is 16
-bits and the `PN_XNUM` extension is not written). Each `PT_LOAD` carries:
+pages of one protection are joined into one run, and the runs are recorded in address order, each as
+one `PT_LOAD`:
 
 | Field | Value |
 |---|---|
@@ -102,6 +102,13 @@ bits and the `PN_XNUM` extension is not written). Each `PT_LOAD` carries:
 | `p_filesz` | `p_memsz` when the run is kept, `0` when it is left out |
 | `p_flags` | `PF_R`, `PF_W`, `PF_X` as the run's protection grants |
 | `p_align` | 4096 |
+
+A process can have more runs than the per-core budget holds headers of, 37 447 at 56 bytes each with
+no notes and fewer by what the notes take, or than a core can number: 65 533, since `e_phnum` is 16
+bits and the `PN_XNUM` extension is not written, and crashd lists no more than about that many. The
+core then records some of its runs: the ones the budget keeps first (below), whose bytes are set
+aside where they fit, and the others in address order as far as the rest of the budget holds their
+headers. A run past those has no `PT_LOAD`, and a debugger reports its pages unreadable.
 
 A run left out keeps its `PT_LOAD`, so the core still shows the mapping. A run is left out when
 the kernel reports it cannot be copied (`PAGE_RUN_NO_COPY`: device memory and the like), or when
@@ -156,14 +163,15 @@ from a procmgr snapshot of the process
 ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md) § Snapshot object layout) rather
 than from the process itself:
 
-- Its page runs are the snapshot's runs, in address order. A run whose bytes the snapshot holds is
-  kept as the budget allows, and a run of zero pages or of device memory keeps its `PT_LOAD` with
-  `p_filesz` 0, read as zeros. A run of the image's shared pages, or an absent one, has no
-  `PT_LOAD`: a debugger reads the image's pages from the binary, and reports an absent page
-  unreadable. A `PT_LOAD` with no bytes would read as zeros, and `gdb`, finding zeros at the
-  auxiliary vector's `AT_PHDR` rather than the binary's program headers, would not relocate the
-  executable. The budget keeps first the run holding the main thread's instruction pointer, then
-  those holding each recorded thread's stack pointer, in thread order.
+- Its page runs are the snapshot's runs, in address order; a snapshot of more than 37 447 is
+  refused, and of fewer that the notes leave no room for, some are recorded as in a crash core. A
+  run whose bytes the snapshot holds is kept as the budget allows, and a run of zero pages or of
+  device memory keeps its `PT_LOAD` with `p_filesz` 0, read as zeros. A run of the image's shared
+  pages, or an absent one, has no `PT_LOAD`: a debugger reads the image's pages from the binary, and
+  reports an absent page unreadable. A `PT_LOAD` with no bytes would read as zeros, and `gdb`,
+  finding zeros at the auxiliary vector's `AT_PHDR` rather than the binary's program headers, would
+  not relocate the executable. The budget keeps first the run holding the main thread's instruction
+  pointer, then those holding each recorded thread's stack pointer, in thread order.
 - Its threads are the snapshot's thread records, the main thread first, at most 256: each
   `NT_PRSTATUS` carries signal 0, and its thread id is the thread's index in procmgr's attach list
   plus 1, the main thread's 1. The registers are those the capture's hold left.

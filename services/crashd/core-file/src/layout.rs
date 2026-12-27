@@ -10,7 +10,8 @@
 //! page, then the bytes of each kept run in program-header order. A run left
 //! out, by the budget or because the kernel refuses to copy its pages
 //! (`PAGE_RUN_NO_COPY`), keeps its `PT_LOAD` with no file bytes, so the core
-//! still shows the mapping.
+//! still shows the mapping. Of a process with more runs than the budget has
+//! room for program headers, the core records only some ([`plan`]).
 
 use alloc::vec::Vec;
 
@@ -61,6 +62,12 @@ impl Run
         self.pages.saturating_mul(PAGE_SIZE)
     }
 
+    /// Whether the run's bytes can be copied and `left` holds them.
+    fn fits(&self, left: u64) -> bool
+    {
+        self.prot & PAGE_RUN_NO_COPY == 0 && self.bytes() <= left
+    }
+
     /// Whether `addr` lies in the run.
     fn holds(&self, addr: u64) -> bool
     {
@@ -75,6 +82,8 @@ pub struct Load
 {
     /// The run.
     pub run: Run,
+    /// Which of the runs the core was laid out from it is.
+    pub index: usize,
     /// Where its bytes start in the file.
     pub offset: u64,
     /// Bytes of it the file holds: the run's, or 0 when it is left out.
@@ -88,7 +97,8 @@ pub struct Core
     /// The file's first bytes: the ELF header, the program headers, the
     /// notes, padded to a page.
     pub head: Vec<u8>,
-    /// The `PT_LOAD`s, in the runs' order.
+    /// The `PT_LOAD`s, in the runs' order: one for each run, or for each the
+    /// budget holds a header of ([`plan`]).
     pub loads: Vec<Load>,
     /// The file's size.
     pub size: u64,
@@ -98,33 +108,48 @@ pub struct Core
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayoutError
 {
-    /// The header, program headers and notes alone exceed the budget.
+    /// The header and the notes, with their program header, alone exceed the
+    /// budget.
     HeadOverBudget,
     /// The heap refused the layout's memory.
     Memory,
 }
 
 /// Most `PT_LOAD` headers a core of `budget` bytes can hold beside its ELF
-/// header and its `PT_NOTE`'s: [`plan`] refuses more runs than this as
-/// [`LayoutError::HeadOverBudget`], up to the [`MAX_LOADS`] it records.
+/// header and its `PT_NOTE`'s, with no notes: [`plan`] records no more runs
+/// than this, and fewer by what its notes take.
 #[must_use]
 pub fn loads_within(budget: u64) -> usize
 {
-    let headers = budget.saturating_sub(EHDR_BYTES) / PHDR_BYTES;
-    usize::try_from(headers.saturating_sub(1)).map_or(MAX_LOADS, |n| n.min(MAX_LOADS))
+    loads_beside(budget, 0).unwrap_or(0)
+}
+
+/// Most `PT_LOAD` headers a head within `budget` bytes holds beside `notes`
+/// bytes of notes ([`head_size`]), up to [`MAX_LOADS`]; `None` when the head
+/// exceeds the budget with none.
+fn loads_beside(budget: u64, notes: usize) -> Option<usize>
+{
+    let whole = budget.checked_div(PAGE_SIZE)?.saturating_mul(PAGE_SIZE);
+    let fixed = EHDR_BYTES
+        .saturating_add(PHDR_BYTES)
+        .saturating_add(u64::try_from(notes).unwrap_or(u64::MAX));
+    let headers = whole.checked_sub(fixed)? / PHDR_BYTES;
+    Some(usize::try_from(headers).map_or(MAX_LOADS, |n| n.min(MAX_LOADS)))
 }
 
 /// Lay out the core of `runs` (in address order) with `notes` on `machine`,
 /// within `budget` bytes. The runs holding an address of `first` (the fault's
 /// instruction pointer, each thread's stack pointer) are kept first, in that
 /// order, then the others in address order; each run is kept whole when it
-/// fits what the budget leaves, and left out otherwise.
+/// fits what the budget leaves, and left out otherwise, its header recorded all
+/// the same. Of more runs than the budget holds headers of beside the notes,
+/// or than [`MAX_LOADS`], only some are recorded ([`recorded`]).
 ///
 /// # Errors
 ///
-/// [`LayoutError::HeadOverBudget`] when no page bytes would fit at all
-/// because the head alone exceeds `budget`; [`LayoutError::Memory`] when the
-/// heap refuses the layout's own memory, which is asked for once the head is
+/// [`LayoutError::HeadOverBudget`] when the notes alone exceed `budget` with
+/// the headers no core goes without; [`LayoutError::Memory`] when the heap
+/// refuses the layout's own memory, which is asked for once the notes are
 /// known to fit.
 pub fn plan(
     machine: Machine,
@@ -134,46 +159,36 @@ pub fn plan(
     budget: u64,
 ) -> Result<Core, LayoutError>
 {
-    let runs = runs.get(..MAX_LOADS).unwrap_or(runs);
-    let head_bytes = head_size(notes, runs.len());
-    let Some(mut left) = budget.checked_sub(head_bytes)
-    else
-    {
-        return Err(LayoutError::HeadOverBudget);
-    };
-    let mut kept = Vec::new();
-    kept.try_reserve_exact(runs.len())
+    let most = loads_beside(budget, notes.len()).ok_or(LayoutError::HeadOverBudget)?;
+    let mut anchors = Vec::new();
+    anchors
+        .try_reserve_exact(first.len())
         .map_err(|_| LayoutError::Memory)?;
-    kept.resize(runs.len(), false);
-    let order = first
-        .iter()
-        .filter_map(|&addr| runs.iter().position(|run| run.holds(addr)))
-        .chain(0..runs.len());
-    for index in order
+    for &addr in first
     {
-        let (Some(run), Some(keep)) = (runs.get(index), kept.get_mut(index))
-        else
+        if let Some(index) = runs.iter().position(|run| run.holds(addr))
+            && !anchors.contains(&index)
         {
-            continue;
-        };
-        if *keep || run.prot & PAGE_RUN_NO_COPY != 0 || run.bytes() > left
-        {
-            continue;
+            anchors.push(index);
         }
-        *keep = true;
-        left = left.saturating_sub(run.bytes());
     }
+    let marks = recorded(notes, runs, &anchors, budget, most)?;
+    let count = marks.iter().filter(|m| **m != Mark::Unrecorded).count();
+    let head_bytes = head_size(notes, count);
+    let marks = keep(marks, runs, &anchors, budget.saturating_sub(head_bytes));
 
     let mut loads = Vec::new();
     loads
-        .try_reserve_exact(runs.len())
+        .try_reserve_exact(count)
         .map_err(|_| LayoutError::Memory)?;
     let mut offset = head_bytes;
-    for (run, keep) in runs.iter().zip(kept)
+    let marked = runs.iter().zip(marks).enumerate();
+    for (index, (run, mark)) in marked.filter(|(_, (_, m))| *m != Mark::Unrecorded)
     {
-        let file_bytes = if keep { run.bytes() } else { 0 };
+        let file_bytes = if mark == Mark::Kept { run.bytes() } else { 0 };
         loads.push(Load {
             run: *run,
+            index,
             offset,
             file_bytes,
         });
@@ -188,6 +203,91 @@ pub fn plan(
         loads,
         size: offset,
     })
+}
+
+/// What a core holds of one run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mark
+{
+    /// Nothing: the budget has no room for its header.
+    Unrecorded,
+    /// Its header alone.
+    Header,
+    /// Its header and its bytes.
+    Kept,
+}
+
+/// Which of `runs` a core within `budget` bytes records, each marked
+/// [`Mark::Header`]: every one when they number at most `most`, the headers
+/// the budget holds beside `notes`. Of more, the headers would take the whole
+/// budget and leave no byte of any page, so the core records the `anchors`
+/// (indices into `runs`, each once), sets aside the bytes of each of them
+/// that fits, in their order, and records the others in address order as far
+/// as the rest of the budget holds their headers.
+///
+/// # Errors
+/// [`LayoutError::Memory`] when the heap refuses the marks.
+fn recorded(
+    notes: &[u8],
+    runs: &[Run],
+    anchors: &[usize],
+    budget: u64,
+    most: usize,
+) -> Result<Vec<Mark>, LayoutError>
+{
+    let all = runs.len() <= most;
+    let mut marks = Vec::new();
+    marks
+        .try_reserve_exact(runs.len())
+        .map_err(|_| LayoutError::Memory)?;
+    marks.resize(
+        runs.len(),
+        if all { Mark::Header } else { Mark::Unrecorded },
+    );
+    if all
+    {
+        return Ok(marks);
+    }
+    let anchors = anchors.get(..most).unwrap_or(anchors);
+    let mut left = budget.saturating_sub(head_size(notes, anchors.len()));
+    let mut aside = 0u64;
+    for &index in anchors
+    {
+        if let (Some(run), Some(mark)) = (runs.get(index), marks.get_mut(index))
+        {
+            *mark = Mark::Header;
+            if run.fits(left)
+            {
+                left = left.saturating_sub(run.bytes());
+                aside = aside.saturating_add(run.bytes());
+            }
+        }
+    }
+    let count = loads_beside(budget.saturating_sub(aside), notes.len()).unwrap_or(0);
+    for mark in marks
+        .iter_mut()
+        .filter(|m| **m == Mark::Unrecorded)
+        .take(count.saturating_sub(anchors.len()))
+    {
+        *mark = Mark::Header;
+    }
+    Ok(marks)
+}
+
+/// `marks` with each recorded run whose bytes `left` holds kept, the
+/// `anchors` first, in their order, then the others in address order.
+fn keep(mut marks: Vec<Mark>, runs: &[Run], anchors: &[usize], mut left: u64) -> Vec<Mark>
+{
+    for index in anchors.iter().copied().chain(0..runs.len())
+    {
+        if let (Some(run), Some(mark @ Mark::Header)) = (runs.get(index), marks.get_mut(index))
+            && run.fits(left)
+        {
+            *mark = Mark::Kept;
+            left = left.saturating_sub(run.bytes());
+        }
+    }
+    marks
 }
 
 /// Bytes of the head for `runs` loads and `notes`: the headers and the notes,
@@ -403,6 +503,12 @@ mod tests
             plan(Machine::X86_64, &[0; 64], &runs, &[], PAGE - 1),
             Err(LayoutError::HeadOverBudget)
         );
+        // The notes leave no room for the ELF header and their own.
+        let runs = [run(0x1000, 1, RW); 3];
+        assert_eq!(
+            plan(Machine::X86_64, &[0; 4096 - 119], &runs, &[], PAGE),
+            Err(LayoutError::HeadOverBudget)
+        );
         // Exactly the head: every run recorded, none with bytes.
         let core = plan(Machine::X86_64, &[0; 64], &runs, &[], PAGE).unwrap();
         assert_eq!(core.loads[0].file_bytes, 0);
@@ -417,6 +523,11 @@ mod tests
         let core = plan(Machine::X86_64, &[], &runs, &[], u64::MAX).unwrap();
         assert_eq!(core.loads.len(), MAX_LOADS);
         assert_eq!(u16_at(&core.head, 56), 0xfffe);
+        // The run of the fault takes a place whatever its address.
+        let last = runs.len() - 1;
+        let core = plan(Machine::X86_64, &[], &runs, &[runs[last].va], u64::MAX).unwrap();
+        assert_eq!(core.loads.len(), MAX_LOADS);
+        assert_eq!(core.loads.last().unwrap().index, last);
     }
 
     #[test]
@@ -429,11 +540,54 @@ mod tests
             .collect();
         let core = plan(Machine::X86_64, &[], &runs[..most], &[], budget).unwrap();
         assert_eq!(core.loads.len(), most);
-        assert_eq!(
-            plan(Machine::X86_64, &[], &runs, &[], budget),
-            Err(LayoutError::HeadOverBudget)
-        );
+        let core = plan(Machine::X86_64, &[], &runs, &[], budget).unwrap();
+        assert_eq!(core.loads.len(), most);
+        assert_eq!(core.size, budget);
+        // The notes take the room of headers, and no run is refused for it.
+        let core = plan(Machine::X86_64, &[0; 57], &runs, &[], budget).unwrap();
+        assert_eq!(core.loads.len(), most - 1);
         assert_eq!(loads_within(0), 0);
+        assert_eq!(loads_within(PAGE - 1), 0);
         assert_eq!(loads_within(u64::MAX), MAX_LOADS);
+    }
+
+    // Defect caught: a process with more runs than the budget holds headers of
+    // got no core, its refusal naming the notes; or one whose every page byte
+    // the headers took, the fault's own stack among them.
+    #[test]
+    fn more_runs_than_the_budget_holds_headers_of_keep_the_faults_runs()
+    {
+        let budget = 4 * PAGE;
+        let runs: Vec<Run> = (0..1000)
+            .map(|i| run(i * 4 * PAGE, if i == 700 { 3 } else { 1 }, RW))
+            .collect();
+        // The stack, a run too large beside it, the instruction pointer, and
+        // the stack again.
+        let first = [runs[999].va + 8, runs[700].va, runs[500].va, runs[999].va];
+        let core = plan(Machine::X86_64, &[0; 64], &runs, &first, budget).unwrap();
+        assert!(core.size <= budget, "{}", core.size);
+        let kept: Vec<usize> = core
+            .loads
+            .iter()
+            .filter(|l| l.file_bytes > 0)
+            .map(|l| l.index)
+            .collect();
+        assert_eq!(kept, [500, 999]);
+        // Two pages of bytes, so two of headers: 143 beside the notes.
+        assert_eq!(core.loads.len(), (2 * 4096 - 64 - 56 - 64) / 56);
+        assert!(core.loads.iter().any(|l| l.index == 700));
+        assert!(core.loads.iter().all(|l| l.run == runs[l.index]));
+        assert!(core.loads.is_sorted_by_key(|l| l.run.va));
+        assert_eq!(core.loads[139].index, 139, "the others in address order");
+        assert_eq!(core.loads[140].index, 500);
+        // The bytes follow the head in program-header order.
+        assert_eq!(core.head.len() as u64, 2 * PAGE);
+        let at: Vec<u64> = core
+            .loads
+            .iter()
+            .filter(|l| l.file_bytes > 0)
+            .map(|l| l.offset / PAGE)
+            .collect();
+        assert_eq!(at, [2, 3]);
     }
 }

@@ -32,14 +32,16 @@
 //! `File` dropped when its thread cannot send the close (its call deadline
 //! has passed, or it has no IPC buffer) leaves the open cap here
 //! ([`keep_unclosed`]), and the next `File::open` or the exit hook sends the
-//! close ([`close_unclosed`]), so a process that goes on opening files does
-//! not accumulate opens it no longer reaches.
+//! close ([`close_unclosed`]), so a process that goes on opening files does not
+//! accumulate opens it no longer reaches. The open caps of the `File`s not yet
+//! dropped are noted here too ([`note_open`]), for the exit hook to close.
 
-use ipc::{IpcMessage, fs_errors, fs_labels, memmgr_errors, memmgr_labels};
+use ipc::{IpcMessage, fs_labels, memmgr_errors, memmgr_labels};
 use syscall_abi::SyscallError;
 use fs_sessions::{Found, lookup};
 
 use crate::cell::Cell;
+use crate::collections::BTreeSet;
 use crate::io;
 use crate::os::seraph::checkpoint::{FILE, Held};
 use crate::os::seraph::{call_time_left, deadline_call, memmgr_call, memmgr_call_until_answered};
@@ -84,10 +86,33 @@ fn unclosed() -> MutexGuard<'static, Vec<(u64, Held<FILE>)>>
     UNCLOSED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Keep `open_cap`, an open cap whose `FS_CLOSE` the dropping thread could
-/// not send, for [`close_unclosed`] to close. When the list cannot grow, the
-/// cap is deleted and the open left to its session, which ends with the
-/// process.
+/// The open caps of the `File`s not yet dropped, which the exit hook closes
+/// (`close_open_files`). They are slots of this process's `CSpace`, so a
+/// restore forgets them ([`rebind_fs_sessions`]).
+// restore: rebound
+static OPENS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+fn opens() -> MutexGuard<'static, BTreeSet<u64>>
+{
+    OPENS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Note `open_cap`, the open cap of a new `File`, for the exit hook.
+pub(crate) fn note_open(open_cap: u64)
+{
+    opens().insert(open_cap);
+}
+
+/// Forget `open_cap`, whose `File` is dropping. Called before the cap is
+/// deleted, since its slot can then hold another `File`'s open.
+pub(crate) fn forget_open(open_cap: u64)
+{
+    opens().remove(&open_cap);
+}
+
+/// Keep `open_cap`, an open cap whose `FS_CLOSE` the dropping thread could not
+/// send, for [`close_unclosed`] to close. When the list cannot grow, the cap is
+/// deleted and the open left to its session, which ends with the process.
 pub(crate) fn keep_unclosed(open_cap: u64)
 {
     let mut kept = unclosed();
@@ -100,13 +125,55 @@ pub(crate) fn keep_unclosed(open_cap: u64)
     let _ = syscall::cap_delete(open_cap);
 }
 
-/// The time one drain of the kept closes ([`close_unclosed`]) may take. A
-/// close is kept because its driver did not answer within a thread's call
-/// deadline, so a drain is bounded of its own, whatever the draining thread's
-/// deadline: a thread with none, opening a file on another driver or exiting,
-/// does not wait without limit on a driver that may never answer. A tuning
-/// value, far above a driver's time to answer an `FS_CLOSE`.
+/// The time one drain may take: of the kept closes ([`close_unclosed`]), and of
+/// the opens an exiting process leaves ([`close_noted`]). A close is kept
+/// because its driver did not answer within a thread's call deadline, and an
+/// exiting process's drivers may be as silent, so a drain is bounded of its
+/// own, whatever the draining thread's deadline: a thread with none, opening a
+/// file on another driver or exiting, does not wait without limit on a driver
+/// that may never answer. A tuning value, far above a driver's time to answer
+/// an `FS_CLOSE`.
 const KEPT_CLOSE_DRAIN: Duration = Duration::from_millis(50);
+
+/// Send `FS_CLOSE` on `cap` as part of the drain that began at `started`,
+/// within what is left of [`KEPT_CLOSE_DRAIN`] and of the calling thread's call
+/// deadline, and delete every cap its reply carries: whether the call ended
+/// otherwise than at that bound. `ipc_buf` is the registered IPC buffer page.
+fn close_within(cap: u64, started: Instant, ipc_buf: *mut u64) -> bool
+{
+    let drain_left = KEPT_CLOSE_DRAIN.saturating_sub(started.elapsed());
+    let left = call_time_left().map_or(drain_left, |left| left.min(drain_left));
+    let close = IpcMessage::new(fs_labels::FS_CLOSE);
+    // SAFETY: the caller passes the registered IPC buffer page.
+    match unsafe { ipc::ipc_call_within(cap, &close, ipc_buf, Some(left)) }
+    {
+        Ok(reply) =>
+        {
+            // A close is answered by its label alone.
+            super::delete_reply_caps(&reply);
+            true
+        }
+        Err(code) => code != SyscallError::WouldBlock as i64,
+    }
+}
+
+/// Send `FS_CLOSE` on each open cap noted and not forgotten, for the exit hook,
+/// within [`KEPT_CLOSE_DRAIN`] for all of them. The caps are copied out first,
+/// so the calls run with the lock free. One the bound stopped is left to the
+/// driver, which releases the open with its session once this process is gone.
+pub(crate) fn close_noted(ipc_buf: *mut u64)
+{
+    if ipc_buf.is_null()
+    {
+        return;
+    }
+    let noted: Vec<u64> = opens().iter().copied().collect();
+    let started = Instant::now();
+    for cap in noted
+    {
+        let _ = close_within(cap, started, ipc_buf);
+    }
+}
 
 /// Send `FS_CLOSE` on each open cap [`keep_unclosed`] kept, within
 /// [`KEPT_CLOSE_DRAIN`] for the whole drain and the calling thread's call
@@ -127,14 +194,9 @@ pub(crate) fn close_unclosed(ipc_buf: *mut u64)
     {
         return;
     }
-    let close = IpcMessage::new(fs_labels::FS_CLOSE);
     let started = Instant::now();
     pending.retain(|&(cap, _)| {
-        let drain_left = KEPT_CLOSE_DRAIN.saturating_sub(started.elapsed());
-        let left = call_time_left().map_or(drain_left, |left| left.min(drain_left));
-        // SAFETY: the caller passes the registered IPC buffer page.
-        let sent = unsafe { ipc::ipc_call_within(cap, &close, ipc_buf, Some(left)) };
-        if sent.err() == Some(SyscallError::WouldBlock as i64)
+        if !close_within(cap, started, ipc_buf)
         {
             return true;
         }
@@ -168,12 +230,14 @@ pub(crate) fn close_unclosed(ipc_buf: *mut u64)
 /// (docs/checkpoint-restore.md § Restore entry and handle rebinding): their
 /// caps name slots of the captured process, and their nodes' handle states
 /// went with it. Nothing is deleted or released; the next open starts a new
-/// session. The kept unclosed opens ([`UNCLOSED`]) are forgotten with them,
-/// though a quiesce point leaves none, since each refuses it.
+/// session. The opens noted ([`OPENS`]) and the unclosed ones kept
+/// ([`UNCLOSED`]) are forgotten with them, though a quiesce point leaves none,
+/// since each refuses it.
 // restore: reset
 pub(crate) fn rebind_fs_sessions()
 {
     SESSIONS.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    OPENS.lock().unwrap_or_else(PoisonError::into_inner).clear();
     UNCLOSED.lock().unwrap_or_else(PoisonError::into_inner).clear();
 }
 
@@ -365,32 +429,18 @@ fn start(node_cap: u64, ipc_buf: *mut u64) -> io::Result<Entry>
             return Err(super::call_error(node_cap, code, "seraph fs: FS_SESSION ipc_call failed"));
         }
     };
-    match (reply.label, reply.caps())
+    match super::take_reply(&reply, "seraph fs: malformed FS_SESSION reply")
     {
-        (fs_errors::SUCCESS, &[session, liveness]) => Ok(Entry {
+        Ok(([], [session, liveness])) => Ok(Entry {
             session,
             liveness,
             node,
             dead: Cell::new(false),
         }),
-        (label, caps) =>
+        Err(refused) =>
         {
-            for &cap in caps
-            {
-                let _ = syscall::cap_delete(cap);
-            }
             release(0);
-            Err(if label == fs_errors::SUCCESS
-            {
-                io::const_error!(
-                    io::ErrorKind::Other,
-                    "seraph fs: FS_SESSION reply carries no session cap and liveness cap"
-                )
-            }
-            else
-            {
-                super::map_fs_error(&reply)
-            })
+            Err(refused)
         }
     }
 }

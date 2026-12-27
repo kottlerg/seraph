@@ -427,7 +427,8 @@ impl Tmpfs
                 let Some(node) = self.sessions().node(open)
                 else
                 {
-                    files::reply_keeping_none(&admitted, ipc::fs_errors::INVALID_BADGE, reply);
+                    let code = driver::dead_open(admitted.label());
+                    files::reply_keeping_none(&admitted, code, reply);
                     return None;
                 };
                 (node, rights, Some(open))
@@ -483,7 +484,7 @@ impl Tmpfs
                     &mut backend::Backend {
                         trees: &mut self.trees(),
                     },
-                    &NodeRequest::new(op, admitted),
+                    &NodeRequest::resolved(op, request.node, admitted),
                     self.endpoint,
                     reply,
                 );

@@ -354,9 +354,10 @@ elements:
 Authoritative wire shapes for `REGISTER_PARTITION`, `BLK_GET_GEOMETRY`,
 and the region labels 6 to 10 live in
 [`services/drivers/virtio/blk/README.md`](../services/drivers/virtio/blk/README.md).
-The fs-driver side — `FS_MOUNT`, `FS_UNMOUNT`, `FS_SESSION`, `FS_OPEN`, `FS_READ`, `FS_READ_MEMORY`,
-`FS_RELEASE_MEMORY`, `FS_RELEASE_ACK`, `FS_WRITE`, `FS_WRITE_MEMORY`,
-`FS_TRUNCATE`, `FS_CLOSE`, and the directory-mutation labels — is owned by
+The fs-driver side — `FS_MOUNT`, `FS_UNMOUNT`, `FS_SESSION`, `FS_OPEN`,
+`FS_READ`, `FS_READ_MEMORY`, `FS_RELEASE_MEMORY`, `FS_WRITE`,
+`FS_WRITE_MEMORY`, `FS_TRUNCATE`, `FS_CLOSE`, and the directory-mutation
+labels — is owned by
 [`services/fs/docs/fs-driver-protocol.md`](../services/fs/docs/fs-driver-protocol.md).
 
 DMA safety (IOMMU vs. no-IOMMU policy) is a devmgr concern, not a
@@ -461,6 +462,18 @@ The supported failure-handling primitives are:
   mapping of it remains
   ([`services/memmgr/README.md`](../services/memmgr/README.md)
   § Responsibilities).
+- **Lent pages and revocation.** A revoke removes authority, never a
+  mapping ([capability-model.md](capability-model.md) § Revocation), so
+  no fs driver can take back a page a client maps, and none gives such a
+  page to another use. This binds every fs driver, however large its
+  cache. A driver therefore lends a read's bytes as a copy, in a page
+  charged to the node of the client's session, never in a page of its
+  cache. A page a client keeps, by a capability or a mapping, costs that
+  client's node alone, whose max bounds how many it keeps: it takes
+  nothing from the driver and nothing from another client's reads, so no
+  driver asks a client to give one back
+  ([`services/fs/docs/fs-driver-protocol.md`](../services/fs/docs/fs-driver-protocol.md)
+  § Label 7, § Label 8).
 - **Per-cap revocation is not supported.** A terminal mount retains
   the driver's unbadged namespace endpoint and mints a fresh
   attenuated cap per lookup; there is no scheme to invalidate one

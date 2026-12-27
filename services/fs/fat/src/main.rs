@@ -33,12 +33,12 @@
 //! `file::Opens`). Per-open badges are minted by `FS_OPEN`, which a session
 //! cap must accompany (badge = `(open id, NamespaceRights)` with
 //! `namespace_protocol::OPEN_INSTANCE` set): each names one open made in that
-//! session, which holds the pages that open was lent and its release SEND, and
-//! resolves to its node for the stateless file ops. A session keeps one
-//! liveness Notification for all its opens, and ends, with them, once its
-//! client holds no copy of it (`fs_session::sessions::Sessions::sweep_sessions`), at the latest
-//! when memmgr signals the end of a donation (module docs, Session end), or
-//! when vfsd ends the per-session endpoint it was started on
+//! session, which holds the pages that open was lent, and resolves to its node
+//! for the stateless file ops. A session keeps one liveness Notification for
+//! all its opens, and ends, with them, once its client holds no copy of it
+//! (`fs_session::sessions::Sessions::sweep_sessions`), at the latest when
+//! memmgr signals the end of a donation (module docs, Session end), or when
+//! vfsd ends the per-session endpoint it was started on
 //! (`FS_END_SESSION_ENDPOINT`). Write-side metadata patching uses the node's
 //! cached `DirEntryLocation`.
 //!
@@ -152,7 +152,7 @@ use ipc::fs_labels::{EndpointOp, EndpointRequest};
 use ipc::gate::Admitted;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, fs_labels};
-use namespace_protocol::driver::{self, CreateOpen, DriverOp, Holder, WriteMemory};
+use namespace_protocol::driver::{self, CreateOpen, DriverOp, Holder, WriteAt, WriteMemory};
 use namespace_protocol::{
     NamespaceRights, NodeId, NodeKind, NodeRequest, OpenRef, pack as pack_badge,
 };
@@ -816,8 +816,8 @@ fn set_loop(sh: &'static Shared, set: u64) -> !
 ///   `FS_TRUNCATE`), and directory mutation (`FS_CREATE`, `FS_REMOVE`,
 ///   `FS_MKDIR`, `FS_RENAME`).
 /// - An open, resolved through [`Opens`]: the open's own `FS_READ_MEMORY`,
-///   `FS_RELEASE_MEMORY`, and `FS_CLOSE`, and the stateless file ops on the
-///   open's node.
+///   `FS_RELEASE_MEMORY`, and `FS_CLOSE`, and the stateless file ops and
+///   `NS_STAT` on the open's node.
 ///
 /// A session cap carries no request of its own: no row of the table admits
 /// it, and `FS_OPEN` reads it from the cap it carries. The table's other
@@ -899,7 +899,7 @@ fn serve(
             let Some(node) = node
             else
             {
-                reply_dropping_caps(admitted, ipc::fs_errors::INVALID_BADGE, reply);
+                reply_dropping_caps(admitted, driver::dead_open(admitted.label()), reply);
                 return;
             };
             (node, rights, Some(open))
@@ -919,7 +919,7 @@ fn serve(
             let mut backend = FatfsBackend::new(state, cache, ipc_buf, nodes);
             namespace_protocol::dispatch_request(
                 &mut backend,
-                &NodeRequest::new(op, admitted),
+                &NodeRequest::resolved(op, node_id, admitted),
                 ep.mint,
                 reply,
             );
@@ -1571,10 +1571,9 @@ fn handle_session_node_cap(
 }
 
 /// `FS_OPEN` against a file node cap (services/fs/docs/fs-driver-protocol.md
-/// § Label 18). The open is made in the session the request's session cap
-/// names ([`request_session`], [`open_in_session`]), with the release SEND
-/// `caps[1]` carries. Returns what the loop undoes when the reply is not
-/// delivered.
+/// § Label 18). The open is made in the session the request's session cap names
+/// ([`request_session`], [`open_in_session`]). Returns what the loop undoes
+/// when the reply is not delivered.
 #[expect(
     clippy::too_many_arguments,
     reason = "the request, its node and rights, and the driver state an open touches (node table, \
@@ -1596,7 +1595,7 @@ fn handle_open_node_cap(
         reply_dropping_caps(admitted, ipc::fs_errors::INVALID_BADGE, reply);
         return None;
     }
-    let (id, release_send) = match request_session(admitted.caps(), ep.receive)
+    let id = match request_session(admitted.caps(), ep.receive)
     {
         Ok(session) => session,
         Err(code) =>
@@ -1611,7 +1610,6 @@ fn handle_open_node_cap(
             node_id,
             rights,
             service: ep.mint,
-            release_send,
         },
         opens,
         cache,
@@ -1644,7 +1642,6 @@ fn open_in_session(
     let Some(open_cap) = open.mint(id)
     else
     {
-        // Closing the open deletes its release SEND.
         opens
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1763,9 +1760,8 @@ fn handle_read_memory_open_cap(
 /// Reply `code` to a request the gate admitted, holding none of the caps it
 /// carried: an `FS_WRITE_MEMORY` source page goes back in the reply, as
 /// § Label 12 promises of every request the gate admits, and any other cap (an
-/// `FS_OPEN` session cap or release SEND, an `FS_SESSION` handle) is
-/// deleted. Used for requests refused before any cap they carry is recorded
-/// or consumed.
+/// `FS_OPEN` session cap, an `FS_SESSION` handle) is deleted. Used for requests
+/// refused before any cap they carry is recorded or consumed.
 fn reply_dropping_caps(admitted: &Admitted<'_, DriverOp>, code: u64, reply: &mut Reply)
 {
     let mut builder = IpcMessage::builder(code);
@@ -1809,10 +1805,10 @@ fn handle_release_memory_open_cap(
 }
 
 /// `FS_CLOSE` against an open cap: remove the open, which retires its
-/// identifier, and take back its pages and its release SEND. Other opens of the
-/// node are untouched, and the node lives until its entry is removed
-/// ([`NodeTable`]); a session lives on with its other opens. The kernel-side
-/// cap reference is dropped by the caller's paired `cap_delete`.
+/// identifier, and take back its pages. Other opens of the node are untouched,
+/// and the node lives until its entry is removed ([`NodeTable`]); a session
+/// lives on with its other opens. The kernel-side cap reference is dropped by
+/// the caller's paired `cap_delete`.
 fn handle_close_open_cap(open: OpenRef, opens: &Mutex<Opens>, reply: &mut Reply)
 {
     let closed = opens
@@ -2201,9 +2197,10 @@ impl file_write::SectorIo for CacheIo<'_>
 }
 
 /// `FS_WRITE` inline write. Badge = file node cap or open cap (must carry
-/// `WRITE`), `node_id` the node either names.
-/// `label[16..32]` = byte length (≤504), `data[0]` = offset, payload
-/// bytes packed from word 1 onward.
+/// `WRITE`), `node_id` the node either names. `label[16..32]` = byte length
+/// (≤504), `data[0]` = offset, payload bytes packed from word 1 onward. An
+/// append (`WRITE_APPEND`) goes to the node's size, which no other request
+/// changes before the write: the turn holds the driver's lock.
 fn handle_write(
     node_id: NodeId,
     admitted: &Admitted<'_, DriverOp>,
@@ -2225,7 +2222,7 @@ fn handle_write(
         reply_err(ipc::fs_errors::IS_A_DIRECTORY, reply);
         return;
     }
-    let (offset, payload) = match driver::decode_write(admitted)
+    let (at, payload) = match driver::decode_write(admitted)
     {
         Ok(write) => write,
         Err(code) =>
@@ -2235,22 +2232,30 @@ fn handle_write(
         }
     };
 
+    let offset = at.offset(u64::from(node.size));
     match write_file(
         node_id, &node, offset, payload, state, nodes, cache, ipc_buf,
     )
     {
-        Ok(outcome) => reply.set(write_answer(&outcome, payload.len()).build()),
+        Ok(outcome) => reply.set(write_answer(&outcome, at, offset, payload.len()).build()),
         Err(code) => reply_err(code, reply),
     }
 }
 
-/// The reply to a write of `len` bytes that left `outcome`: `SUCCESS` with
-/// the bytes written, or `EXTENDED` with the file's new size.
-fn write_answer(outcome: &WriteOutcome, len: usize) -> ipc::IpcMessageBuilder
+/// The reply to a write of `len` bytes asked for at `at`, which was `offset`,
+/// that left `outcome`: `SUCCESS` as [`driver::written_reply`] words it, or
+/// `EXTENDED` with the file's new size.
+fn write_answer(
+    outcome: &WriteOutcome,
+    at: WriteAt,
+    offset: u64,
+    len: usize,
+) -> ipc::IpcMessageBuilder
 {
     match *outcome
     {
-        WriteOutcome::Whole => IpcMessage::builder(ipc::fs_errors::SUCCESS).word(0, len as u64),
+        // The write ends within `u32::MAX`, as `write_file_bytes` checked.
+        WriteOutcome::Whole => driver::written_reply(at, len, offset.saturating_add(len as u64)),
         WriteOutcome::Extended(size) =>
         {
             IpcMessage::builder(ipc::fs_errors::EXTENDED).word(0, u64::from(size))
@@ -2311,7 +2316,7 @@ fn handle_write_memory(
     }
 
     let WriteMemory {
-        offset,
+        at,
         count: byte_count,
         page_offset: memory_data_offset,
     } = match driver::decode_write_memory(admitted)
@@ -2429,11 +2434,13 @@ fn handle_write_memory(
         return;
     }
 
+    let offset = at.offset(u64::from(node.size));
     match write_file(node_id, &node, offset, &buf, state, nodes, cache, ipc_buf)
     {
         Ok(outcome) =>
         {
-            reply.set_or_delete_caps(write_answer(&outcome, byte_count).cap(src_cap).build());
+            let answer = write_answer(&outcome, at, offset, byte_count);
+            reply.set_or_delete_caps(answer.cap(src_cap).build());
         }
         Err(code) => reply_with(code, reply),
     }
@@ -2807,7 +2814,6 @@ fn create_and_open(
         ep,
         reply,
     )?;
-    // Closing the open deletes its release SEND.
     let mut refuse = |code: u64| {
         let _ = syscall::cap_delete(prepared.open_cap);
         opens
@@ -2897,7 +2903,7 @@ fn prepare_create_open(
         reply_dropping_caps(admitted, ipc::fs_errors::PERMISSION_DENIED, reply);
         return None;
     }
-    let (session, release_send) = match request_session(admitted.caps(), ep.receive)
+    let session = match request_session(admitted.caps(), ep.receive)
     {
         Ok(session) => session,
         Err(code) =>
@@ -2912,14 +2918,13 @@ fn prepare_create_open(
         node_id: NodeId::ROOT,
         rights,
         service: ep.mint,
-        release_send,
     };
     let parent_cluster = match resolve_dir_cluster(node_id, state, nodes)
     {
         Ok(cluster) => cluster,
         Err(code) =>
         {
-            reply_err(open.refuse(code), reply);
+            reply_err(code, reply);
             return None;
         }
     };
@@ -2946,7 +2951,6 @@ fn prepare_create_open(
         }),
         Err(code) =>
         {
-            // Closing the open deletes its release SEND.
             opens
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)

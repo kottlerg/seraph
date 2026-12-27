@@ -438,7 +438,7 @@ fn raw_creates_at_max(svctest: u64, session: u64, ipc_buf: *mut u64) -> (u64, Ve
             opens.len() < OPEN_BOUND,
             "{OPEN_BOUND} opens in a two-page session"
         );
-        match fs_open_in(file, session, 0, ipc_buf)
+        match fs_open_in(file, session, ipc_buf)
         {
             Ok(open) => opens.push(open),
             Err(e) => break e,

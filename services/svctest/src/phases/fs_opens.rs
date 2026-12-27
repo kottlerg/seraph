@@ -17,7 +17,7 @@ use ipc::{fs_labels, ns_labels};
 use crate::bootstrap::Caps;
 use crate::ipc_util::fs::{
     fs_close, fs_open, fs_open_in, fs_read_bytes, fs_read_memory, fs_release_memory, fs_remove,
-    fs_session, svctest_dir_cap,
+    fs_session, opens_append_and_stat, second_open_cap_refused, svctest_dir_cap,
 };
 use crate::ipc_util::gate::driver_gate;
 use crate::ipc_util::ns::{ns_lookup, ns_stat};
@@ -72,7 +72,8 @@ fn cap_live(cap: u64) -> bool
 /// revoked and the other's is not, and the other can still release its own
 /// page. The closed open's cap then names no open, even once a new open
 /// reuses its table index. A node cap refuses the labels of an open, and an
-/// open cap refuses `NS_*` and `FS_OPEN`.
+/// open cap refuses `FS_OPEN` and every `NS_*` label but `NS_STAT`. Appends and
+/// `NS_STAT` on two opens ([`opens_append_and_stat`]) come last.
 pub fn fs_close_isolates_opens_phase(_: &Caps)
 {
     const COOKIE_A: u64 = 0xA1;
@@ -82,8 +83,8 @@ pub fn fs_close_isolates_opens_phase(_: &Caps)
     let name = "opens.bin";
     let (svctest, node) = scratch_file(name, 2, ipc_buf);
 
-    let a = fs_open(node, 0, ipc_buf).expect("fs_close_isolates_opens: FS_OPEN a");
-    let b = fs_open(node, 0, ipc_buf).expect("fs_close_isolates_opens: FS_OPEN b");
+    let a = fs_open(node, ipc_buf).expect("fs_close_isolates_opens: FS_OPEN a");
+    let b = fs_open(node, ipc_buf).expect("fs_close_isolates_opens: FS_OPEN b");
     let (page_a, _) = fs_read_memory(a, 0, COOKIE_A, ipc_buf).expect("FS_READ_MEMORY on a");
     let (page_b, _) =
         fs_read_memory(b, PAGE as u64, COOKIE_B, ipc_buf).expect("FS_READ_MEMORY on b");
@@ -106,7 +107,7 @@ pub fn fs_close_isolates_opens_phase(_: &Caps)
         Some(ipc::fs_errors::INVALID_BADGE),
         "FS_READ_MEMORY on a closed open"
     );
-    let c = fs_open(node, 0, ipc_buf).expect("fs_close_isolates_opens: FS_OPEN c");
+    let c = fs_open(node, ipc_buf).expect("fs_close_isolates_opens: FS_OPEN c");
     assert_eq!(
         fs_close(a, ipc_buf),
         ipc::fs_errors::INVALID_BADGE,
@@ -121,11 +122,15 @@ pub fn fs_close_isolates_opens_phase(_: &Caps)
     let on_node = driver_gate(node, "fatfs", phase);
     on_node.refuses_wrong_kind(fs_labels::FS_READ_MEMORY);
     on_node.refuses_wrong_kind(fs_labels::FS_CLOSE);
+    second_open_cap_refused(node, "fatfs", phase, ipc_buf);
     let on_open = driver_gate(b, "fatfs", phase);
     on_open.refuses_wrong_kind(fs_labels::FS_OPEN);
-    on_open.refuses_wrong_kind(ns_labels::NS_STAT);
+    on_open.refuses_wrong_kind(ns_labels::NS_LOOKUP);
+    on_open.refuses_wrong_kind(ns_labels::NS_READDIR);
     // An open cap never carries MUTATE_DIR; the kind is checked first.
     on_open.refuses_wrong_kind(fs_labels::FS_CREATE);
+
+    opens_append_and_stat(svctest, "fatfs", phase, ipc_buf);
 
     for cap in [page_a, page_b, page_c]
     {
@@ -195,25 +200,24 @@ pub fn reentry_main(role: &str)
     }
 }
 
-/// An `open-reclaim-child`: fetch a file node cap, a release SEND, and a
-/// hand-off SEND from the spawner (whose endpoint arrives as this process's
-/// namespace cap), open the file in this process's session carrying the
-/// release SEND, read a page, hand the spawner a copy of the open cap, and
-/// park until killed. Exit codes: 2 = the fetch failed, 3 = `FS_OPEN`
-/// failed, 4 = `FS_READ_MEMORY` failed, 5 = the open cap's copy failed, 6 =
-/// the hand-off call failed.
+/// An `open-reclaim-child`: fetch a file node cap and a hand-off SEND from the
+/// spawner (whose endpoint arrives as this process's namespace cap), open the
+/// file in this process's session, read a page, hand the spawner a copy of the
+/// open cap, and park until killed. Exit codes: 2 = the fetch failed, 3 =
+/// `FS_OPEN` failed, 4 = `FS_READ_MEMORY` failed, 5 = the open cap's copy
+/// failed, 6 = the hand-off call failed.
 fn open_reclaim_child_main() -> !
 {
     let ipc_buf = current_ipc_buf();
     let fetch = ipc::IpcMessage::new(RECLAIM_FETCH_LABEL);
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
     let fetched = unsafe { ipc::ipc_call(std::os::seraph::root_dir_cap(), &fetch, ipc_buf) };
-    let Some(&[node, release, hand]) = fetched.as_ref().ok().map(ipc::IpcMessage::caps)
+    let Some(&[node, hand]) = fetched.as_ref().ok().map(ipc::IpcMessage::caps)
     else
     {
         std::process::exit(2)
     };
-    let Ok(open) = fs_open(node, release, ipc_buf)
+    let Ok(open) = fs_open(node, ipc_buf)
     else
     {
         std::process::exit(3)
@@ -241,14 +245,14 @@ fn open_reclaim_child_main() -> !
     }
 }
 
-/// Serve `ep` for an `open-reclaim-child`: answer its fetch with `node`,
-/// `release`, and a hand-off SEND badged [`RECLAIM_HAND_BADGE`], and return
-/// the open cap copy its hand-off carries, or `None` once the stop badge
-/// arrives. Any other call is refused and its caps deleted.
-fn serve_reclaim_child(ep: u64, node: u64, release: u64) -> Option<u64>
+/// Serve `ep` for an `open-reclaim-child`: answer its fetch with `node` and a
+/// hand-off SEND badged [`RECLAIM_HAND_BADGE`], and return the open cap copy
+/// its hand-off carries, or `None` once the stop badge arrives. Any other call
+/// is refused and its caps deleted.
+fn serve_reclaim_child(ep: u64, node: u64) -> Option<u64>
 {
     let ipc_buf = current_ipc_buf();
-    let mut grant = Some((node, release));
+    let mut grant = Some(node);
     loop
     {
         // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
@@ -263,7 +267,7 @@ fn serve_reclaim_child(ep: u64, node: u64, release: u64) -> Option<u64>
         let done = msg.badge == RECLAIM_STOP_BADGE || handed.is_some();
         let reply = match grant
         {
-            Some((node, release)) if !done && msg.label == RECLAIM_FETCH_LABEL =>
+            Some(node) if !done && msg.label == RECLAIM_FETCH_LABEL =>
             {
                 grant = None;
                 let hand = syscall::cap_derive_badge(
@@ -272,11 +276,7 @@ fn serve_reclaim_child(ep: u64, node: u64, release: u64) -> Option<u64>
                     RECLAIM_HAND_BADGE,
                 )
                 .expect("fs_reclaim server: hand-off SEND derive");
-                ipc::IpcMessage::builder(0)
-                    .cap(node)
-                    .cap(release)
-                    .cap(hand)
-                    .build()
+                ipc::IpcMessage::builder(0).cap(node).cap(hand).build()
             }
             _ if done => ipc::IpcMessage::new(0),
             _ => ipc::IpcMessage::new(u64::MAX),
@@ -290,9 +290,9 @@ fn serve_reclaim_child(ep: u64, node: u64, release: u64) -> Option<u64>
     }
 }
 
-/// Spawn an `open-reclaim-child` on `node`, its release SEND on `release`,
-/// and return it with the copy of its open cap it hands back.
-fn spawn_reclaim_child(node: u64, release: u64) -> (std::process::Child, u64)
+/// Spawn an `open-reclaim-child` on `node` and return it with the copy of its
+/// open cap it hands back.
+fn spawn_reclaim_child(node: u64) -> (std::process::Child, u64)
 {
     use std::os::seraph::process::CommandExt;
 
@@ -303,7 +303,7 @@ fn spawn_reclaim_child(node: u64, release: u64) -> (std::process::Child, u64)
         .expect("fs_reclaim: stop SEND");
     let server = std::thread::Builder::new()
         .name("fs_reclaim_server".into())
-        .spawn(move || serve_reclaim_child(ep, node, release))
+        .spawn(move || serve_reclaim_child(ep, node))
         .expect("fs_reclaim: server thread spawn failed");
     let mut child = std::process::Command::new("/system/tests/svctest")
         .arg(OPEN_RECLAIM_CHILD_ROLE)
@@ -346,41 +346,29 @@ fn open_live(open: u64, ipc_buf: *mut u64) -> bool
     }
 }
 
-/// Whether `cap` is the only reference to its object
-/// (`CAP_INFO_SOLE_REFERENCE`).
-fn sole(cap: u64) -> bool
-{
-    syscall::cap_info(cap, syscall::CAP_INFO_SOLE_REFERENCE)
-        .expect("fs_reclaim: CAP_INFO_SOLE_REFERENCE failed")
-        == 1
-}
-
-/// fatfs ends a session, with every open made in it, once its client holds
-/// no copy of the session's liveness cap (services/fs/docs/fs-driver-protocol.md
-/// § Label 23), and keeps every session whose liveness cap someone holds. An
-/// `open-reclaim-child` opens a file in its own session carrying a release
-/// SEND on a svctest endpoint, reads a page, hands svctest a copy of its open
-/// cap, and is killed, sending no `FS_CLOSE`: its death releases its node,
-/// which signals fatfs. The child's open must then be gone (its cap copy
-/// answers `INVALID_BADGE`), and so must its release SEND (svctest's endpoint
-/// cap is the endpoint's only reference). A session whose liveness cap svctest
-/// deleted, its node kept, must end at a scheduled sweep, which svctest brings
-/// on by starting sessions, while an open in svctest's own session still
+/// fatfs ends a session, with every open made in it, once its client holds no
+/// copy of the session's liveness cap (services/fs/docs/fs-driver-protocol.md §
+/// Label 23), and keeps every session whose liveness cap someone holds. An
+/// `open-reclaim-child` opens a file in its own session, reads a page, hands
+/// svctest a copy of its open cap, and is killed, sending no `FS_CLOSE`: its
+/// death releases its node, which signals fatfs. The child's open must then be
+/// gone (its cap copy answers `INVALID_BADGE`). A session whose liveness cap
+/// svctest deleted, its node kept, must end at a scheduled sweep, which svctest
+/// brings on by starting sessions, while an open in svctest's own session still
 /// reads. A `session-undeliverable-child`, whose `CSpace` cannot take the
 /// `FS_SESSION` reply, sees fatfs end the session it started before it serves
 /// the child's next request, its page leaving the child's node. A
 /// `read-undeliverable-child`, whose `CSpace` cannot take an `FS_READ_MEMORY`
 /// reply's page, sees fatfs give each such page back, so more reads than an
 /// open may hold pages all fail their transfer and none is refused. fatfs once
-/// kept a dead client's open, and its release SEND, until the open's node was
-/// removed.
+/// kept a dead client's open until the open's node was removed.
 pub fn fs_reclaims_dead_opens_phase(_: &Caps)
 {
     let ipc_buf = current_ipc_buf();
     let (svctest, node) = scratch_file(RECLAIM_NAME, 1, ipc_buf);
 
-    let kept = fs_open(node, 0, ipc_buf).expect("fs_reclaim: FS_OPEN kept");
-    let (orphan, release_ep) = killed_childs_open(node, ipc_buf);
+    let kept = fs_open(node, ipc_buf).expect("fs_reclaim: FS_OPEN kept");
+    let orphan = killed_childs_open(node, ipc_buf);
     let start = Instant::now();
     while open_live(orphan, ipc_buf)
     {
@@ -390,10 +378,6 @@ pub fn fs_reclaims_dead_opens_phase(_: &Caps)
         );
         std::thread::yield_now();
     }
-    assert!(
-        sole(release_ep),
-        "fs_reclaim: fatfs ended the dead child's open but kept its release SEND"
-    );
 
     let sessions = dropped_session_swept(node, ipc_buf);
     assert!(
@@ -423,7 +407,7 @@ pub fn fs_reclaims_dead_opens_phase(_: &Caps)
     );
 
     assert_eq!(fs_close(kept, ipc_buf), ipc::fs_errors::SUCCESS);
-    for cap in [kept, orphan, release_ep, node]
+    for cap in [kept, orphan, node]
     {
         let _ = syscall::cap_delete(cap);
     }
@@ -432,32 +416,22 @@ pub fn fs_reclaims_dead_opens_phase(_: &Caps)
     std::os::seraph::log!("fs_reclaims_dead_opens: dead opens swept within {sessions} sessions");
 }
 
-/// Spawn an `open-reclaim-child` on `node` with a release SEND on a new
-/// svctest endpoint, check that its open reads and that fatfs holds its
-/// release SEND, and kill it. Returns the copy of the child's open cap and
-/// the release endpoint.
-fn killed_childs_open(node: u64, ipc_buf: *mut u64) -> (u64, u64)
+/// Spawn an `open-reclaim-child` on `node`, check that its open reads, and kill
+/// it. Returns the copy of the child's open cap.
+fn killed_childs_open(node: u64, ipc_buf: *mut u64) -> u64
 {
-    let release_ep =
-        std::os::seraph::create_endpoint().expect("fs_reclaim: release endpoint creation failed");
-    let release = syscall::cap_derive(release_ep, syscall::RIGHTS_EP_SEND)
-        .expect("fs_reclaim: release SEND derive");
     let child_node = syscall::cap_derive(node, syscall::RIGHTS_EP_SEND_GRANT)
         .expect("fs_reclaim: node cap copy");
-    let (mut child, orphan) = spawn_reclaim_child(child_node, release);
+    let (mut child, orphan) = spawn_reclaim_child(child_node);
     assert!(
         open_live(orphan, ipc_buf),
         "fs_reclaim: the live child's open does not read"
-    );
-    assert!(
-        !sole(release_ep),
-        "fs_reclaim: fatfs holds no release SEND for the live child's open"
     );
     child
         .kill()
         .expect("fs_reclaim: killing open-reclaim-child failed");
     let _ = child.wait();
-    (orphan, release_ep)
+    orphan
 }
 
 /// Open `node` in a session on a sub-node of svctest's, delete the session's
@@ -487,7 +461,7 @@ fn dropped_session_swept(node: u64, ipc_buf: *mut u64) -> usize
         session
     };
     let session = dropped_session("fs_reclaim: the dropped session's node");
-    let dropped = fs_open_in(node, session, 0, ipc_buf).expect("fs_reclaim: FS_OPEN dropped");
+    let dropped = fs_open_in(node, session, ipc_buf).expect("fs_reclaim: FS_OPEN dropped");
     let sessions = (1..=SWEEP_BOUND).find(|_| {
         let other = dropped_session("fs_reclaim: a sweep-bringing session's node");
         let _ = syscall::cap_delete(other);
@@ -623,7 +597,7 @@ fn read_undeliverable_child_main() -> !
     {
         std::process::exit(2)
     };
-    let Ok(open) = fs_open(node, 0, ipc_buf)
+    let Ok(open) = fs_open(node, ipc_buf)
     else
     {
         std::process::exit(3)

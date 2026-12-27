@@ -12,14 +12,13 @@
 //! (`namespace_protocol::OpenRef`), and its held pages are records in those
 //! pages too.
 //!
-//! Two opens of one file are two opens, so each keeps its own held pages and
-//! release SEND, and one open's `FS_CLOSE` touches no other. A held page is
-//! one lent via `FS_READ_MEMORY` ([`crate::lent`], [`HeldPage`]): the cookie
-//! the client uses to reference it, and the page, granted for the read alone
-//! and mapped in the window of the session pages, whose grant's revoke takes
-//! the client's cap on it back. An open also keeps [`OPEN_STATE_WORDS`] words
-//! that are the driver's own: where its memory-cap reads stand, in the
-//! driver's form.
+//! Two opens of one file are two opens, so each keeps its own held pages, and
+//! one open's `FS_CLOSE` touches no other. A held page is one lent via
+//! `FS_READ_MEMORY` ([`crate::lent`], [`HeldPage`]): the cookie the client uses
+//! to reference it, and the page, granted for the read alone and mapped in the
+//! window of the session pages, whose grant's revoke takes the client's cap on
+//! it back. An open also keeps [`OPEN_STATE_WORDS`] words that are the driver's
+//! own: where its memory-cap reads stand, in the driver's form.
 
 use namespace_protocol::{NodeId, OpenRef};
 
@@ -62,15 +61,6 @@ fn release_frame(window: &mut PageWindow, frame: Frame)
     else
     {
         std::os::seraph::log!(warn: "session: a page would not unmap");
-    }
-}
-
-/// Delete the release SEND of an open the pool took out.
-fn release_open_fields(fields: OpenFields)
-{
-    if fields.release_cap != 0
-    {
-        let _ = syscall::cap_delete(fields.release_cap);
     }
 }
 
@@ -250,12 +240,11 @@ impl<I: PageSource> Sessions<I>
         self.release_freed();
     }
 
-    /// Close the open: release its pages and its release SEND. When it was
-    /// the last open of a session whose client holds no copy of its liveness
-    /// cap any more, end that session too, as a sweep would, so its pages
-    /// are given back before the close is answered: one
-    /// `CAP_INFO_SOLE_REFERENCE` inquiry per close that empties a session.
-    /// `false` when the open is not live.
+    /// Close the open: release its pages. When it was the last open of a
+    /// session whose client holds no copy of its liveness cap any more, end
+    /// that session too, as a sweep would, so its pages are given back before
+    /// the close is answered: one `CAP_INFO_SOLE_REFERENCE` inquiry per close
+    /// that empties a session. `false` when the open is not live.
     pub fn close(&mut self, open: OpenRef) -> bool
     {
         let Some(l) = self.sessions.open(open.0)
@@ -264,10 +253,7 @@ impl<I: PageSource> Sessions<I>
             return false;
         };
         let session = self.sessions.session_of(l);
-        if let Some(fields) = self.sessions.remove_open(l, take_back)
-        {
-            release_open_fields(fields);
-        }
+        self.sessions.remove_open(l, take_back);
         self.release_freed();
         if let Some(session) = session
         {
@@ -284,11 +270,8 @@ impl<I: PageSource> Sessions<I>
     /// none is missed.
     pub fn close_node(&mut self, node: NodeId)
     {
-        self.sessions.remove_opens_where(
-            |fields| fields.node == node.raw(),
-            take_back,
-            release_open_fields,
-        );
+        self.sessions
+            .remove_opens_where(|fields| fields.node == node.raw(), take_back);
         self.release_freed();
     }
 
@@ -301,7 +284,6 @@ impl<I: PageSource> Sessions<I>
         self.sessions.remove_opens_where(
             |fields| ended(NodeId::from_raw_truncated(fields.node)),
             take_back,
-            release_open_fields,
         );
         self.release_freed();
     }
@@ -448,24 +430,18 @@ impl<I: PageSource> Sessions<I>
             .is_some_and(|frame| self.sessions.add_page(l, frame.page, frame.words).is_ok())
     }
 
-    /// Record an open of `node` in the session `id` names, with its release
-    /// SEND (0 for none). Returns the open's id.
+    /// Record an open of `node` in the session `id` names. Returns the open's
+    /// id.
     ///
     /// # Errors
     ///
     /// `Gone` when the session is not live, `NeedPage` when its pages are
     /// full, `Spent` when the ids or the index are.
-    pub fn open_in_session(
-        &mut self,
-        id: u64,
-        node: NodeId,
-        release_cap: u64,
-    ) -> Result<u64, SessionRefusal>
+    pub fn open_in_session(&mut self, id: u64, node: NodeId) -> Result<u64, SessionRefusal>
     {
         let l = self.session(id)?;
         let fields = OpenFields {
             node: node.raw(),
-            release_cap,
             state: [0; OPEN_STATE_WORDS],
         };
         match self.sessions.new_open(l, fields)
@@ -519,12 +495,9 @@ impl<I: PageSource> Sessions<I>
     /// [`Self::end_session`] does each. Returns how many ended.
     fn end_sessions_where(&mut self, matches: impl Fn(u64, &SessionFields) -> bool) -> usize
     {
-        let ended = self.sessions.end_sessions_where(
-            matches,
-            take_back,
-            release_open_fields,
-            release_session_fields,
-        );
+        let ended = self
+            .sessions
+            .end_sessions_where(matches, take_back, release_session_fields);
         self.release_freed();
         ended
     }
@@ -534,10 +507,7 @@ impl<I: PageSource> Sessions<I>
     /// every page.
     fn end_session(&mut self, session: Link)
     {
-        let ended = self
-            .sessions
-            .end_session(session, take_back, release_open_fields);
-        if let Some(fields) = ended
+        if let Some(fields) = self.sessions.end_session(session, take_back)
         {
             release_session_fields(fields);
         }

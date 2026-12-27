@@ -1539,10 +1539,9 @@ fn apply_pipe_overlay(rust_src: &Path, overlay_root: &Path) -> Result<()>
     )
 }
 
-/// Route `std::sys::fs` through a seraph module that implements
-/// `std::fs::File` against vfsd / fs-driver IPC. Three source files: the
-/// public `seraph.rs` and the inner `release_handler.rs` and `session.rs`
-/// (declared from `seraph.rs` as `mod release_handler;` and `mod session;`). See
+/// Route `std::sys::fs` through a seraph module that implements `std::fs::File`
+/// against vfsd / fs-driver IPC. Two source files: the public `seraph.rs` and
+/// the inner `session.rs` (declared from `seraph.rs` as `mod session;`). See
 /// `runtime/ruststd/src/sys/fs/seraph.rs`.
 fn apply_fs_overlay(rust_src: &Path, overlay_root: &Path) -> Result<()>
 {
@@ -1550,17 +1549,10 @@ fn apply_fs_overlay(rust_src: &Path, overlay_root: &Path) -> Result<()>
     let mod_rs = fs_dir.join("mod.rs");
     let seraph_rs_dst = fs_dir.join("seraph.rs");
     let seraph_rs_src = overlay_root.join("sys/fs/seraph.rs");
-    let release_handler_rs_dst = fs_dir.join("release_handler.rs");
-    let release_handler_rs_src = overlay_root.join("sys/fs/release_handler.rs");
     let session_rs_dst = fs_dir.join("session.rs");
     let session_rs_src = overlay_root.join("sys/fs/session.rs");
 
     write_if_changed(&seraph_rs_src, &seraph_rs_dst, "sys/fs/seraph.rs")?;
-    write_if_changed(
-        &release_handler_rs_src,
-        &release_handler_rs_dst,
-        "sys/fs/release_handler.rs",
-    )?;
     write_if_changed(&session_rs_src, &session_rs_dst, "sys/fs/session.rs")?;
 
     patch_file(
@@ -1571,7 +1563,7 @@ fn apply_fs_overlay(rust_src: &Path, overlay_root: &Path) -> Result<()>
          // seraph-overlay: std::fs::File via vfsd OPEN + fs-driver FS_READ/FS_READ_FRAME\n    \
          target_os = \"seraph\" => {\n        mod seraph;\n        \
          use seraph as imp;\n        \
-         pub(crate) use seraph::{close_open_files, rebind_fs_sessions, rebind_release_handler, session_copy, walk_path_to_file, write_frame_memmgr_calls, ns_lookup_calls, walk_path_to_dir, walk_path_to_dir_with_rights, WalkedFile, WalkedDir};\n    }\n",
+         pub(crate) use seraph::{close_open_files, rebind_fs_sessions, session_copy, walk_path_to_file, write_frame_memmgr_calls, ns_lookup_calls, walk_path_to_dir, walk_path_to_dir_with_rights, WalkedFile, WalkedDir};\n    }\n",
     )
 }
 

@@ -6,7 +6,6 @@
 //! `std::fs` surface (PAL layer over the FS-IPC contract).
 
 use crate::bootstrap::Caps;
-use crate::ipc_util::gate::GateCheck;
 use crate::runner::Phase;
 
 const STD_BULK_LEN: usize = 16 * 1024;
@@ -29,6 +28,10 @@ pub fn phases() -> &'static [Phase]
         Phase {
             name: "std_append",
             run: std_append_phase,
+        },
+        Phase {
+            name: "std_files_of_one_file",
+            run: std_files_of_one_file_phase,
         },
         Phase {
             name: "std_write_past_end",
@@ -79,14 +82,25 @@ pub fn phases() -> &'static [Phase]
             run: std_open_options_invalid_phase,
         },
         Phase {
-            name: "std_release_matched_by_open",
-            run: std_release_matched_by_open_phase,
+            name: "std_files_in_one_session",
+            run: std_files_in_one_session_phase,
+        },
+        Phase {
+            name: "std_exit_past_silent_driver",
+            run: std_exit_past_silent_driver_phase,
         },
     ]
 }
 
-/// Role token for [`release_child_main`].
-const RELEASE_CHILD_ROLE: &str = "release-child";
+/// Role token for [`session_files_child_main`].
+const SESSION_FILES_CHILD_ROLE: &str = "session-files-child";
+
+/// Role token for [`silent_close_child_main`].
+const SILENT_CLOSE_CHILD_ROLE: &str = "silent-close-child";
+
+/// Role token of the child [`files_of_one_file_in`] spawns, which runs
+/// [`files_of_one_file`] on its namespace root.
+const ONE_FILE_CHILD_ROLE: &str = "one-file-child";
 
 /// Role token for [`write_child_main`].
 const WRITE_CHILD_ROLE: &str = "write-child";
@@ -96,13 +110,22 @@ const WRITE_CHILD_ROLE: &str = "write-child";
 /// caller.
 pub fn reentry_main(role: &str)
 {
-    if role == RELEASE_CHILD_ROLE
+    if role == SESSION_FILES_CHILD_ROLE
     {
-        release_child_main();
+        session_files_child_main();
     }
     if role == WRITE_CHILD_ROLE
     {
         write_child_main();
+    }
+    if role == SILENT_CLOSE_CHILD_ROLE
+    {
+        silent_close_child_main();
+    }
+    if role == ONE_FILE_CHILD_ROLE
+    {
+        files_of_one_file("");
+        std::process::exit(0);
     }
 }
 
@@ -166,6 +189,175 @@ pub fn std_append_phase(_: &Caps)
     }
     let got = std::fs::read(path).expect("readback");
     assert_eq!(&got[..], b"head tail");
+    std::fs::remove_file(path).expect("cleanup");
+}
+
+/// [`files_of_one_file`] on fatfs. The `sessiond_operator` phase runs it on a
+/// session's in-memory tree ([`files_of_one_file_in`]).
+pub fn std_files_of_one_file_phase(_: &Caps)
+{
+    files_of_one_file("/data/owners/svctest");
+}
+
+/// Run [`files_of_one_file`] in a child whose namespace root is a copy of
+/// `tree`, the root of a writable tree.
+pub(super) fn files_of_one_file_in(tree: u64, phase: &str)
+{
+    use std::os::seraph::process::CommandExt;
+
+    let root = syscall::cap_copy(
+        tree,
+        std::os::seraph::startup_info().self_cspace,
+        syscall::RIGHTS_EP_SEND_GRANT,
+    )
+    .unwrap_or_else(|e| panic!("{phase}: copying the tree's root failed: {e}"));
+    let status = std::process::Command::new("/system/tests/svctest")
+        .arg(ONE_FILE_CHILD_ROLE)
+        .namespace_cap(root)
+        .status()
+        .unwrap_or_else(|e| panic!("{phase}: spawning one-file-child failed: {e}"));
+    assert!(
+        status.success(),
+        "{phase}: one-file-child on the tree exited {status}; its panic is logged above"
+    );
+}
+
+/// Two `File`s of one file in the directory `dir`, each of which changes it
+/// under the other (runtime/ruststd/README.md § Files).
+fn files_of_one_file(dir: &str)
+{
+    appends_in_turn(&format!("{dir}/std_two.bin"));
+    length_is_the_drivers(&format!("{dir}/std_len.bin"));
+}
+
+/// Two `File`s that append to one file in turn, inline and by lent pages, leave
+/// every byte in the order it was written and stand after their own; an append
+/// goes to the end wherever its `File` stood.
+fn appends_in_turn(path: &str)
+{
+    use std::io::{Seek, SeekFrom, Write};
+
+    let _ = std::fs::remove_file(path);
+    std::fs::write(path, b"head").expect("seed the file appended to");
+    let mut want = b"head".to_vec();
+    let open = || {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("open for appending")
+    };
+    let mut files = [(open(), b'a'), (open(), b'b')];
+    for len in [5, 3000, 1, 9000, 40]
+    {
+        for (file, fill) in &mut files
+        {
+            let bytes = vec![*fill; len];
+            file.write_all(&bytes).expect("append");
+            want.extend_from_slice(&bytes);
+            assert_eq!(
+                file.stream_position()
+                    .expect("the position after an append"),
+                want.len() as u64,
+                "a File stands at the end of the {len} bytes it appended"
+            );
+        }
+    }
+    for ((file, _), from) in files.iter_mut().zip([0, 1 << 20])
+    {
+        file.seek(SeekFrom::Start(from)).expect("seek an appender");
+        file.write_all(b"at the end").expect("append after a seek");
+        want.extend_from_slice(b"at the end");
+    }
+    let got = std::fs::read(path).expect("read the appended file");
+    assert_eq!(got.len(), want.len(), "the length after the appends");
+    assert_eq!(
+        got.iter().zip(&want).position(|(g, w)| g != w),
+        None,
+        "the first byte an append lost or moved"
+    );
+    std::fs::remove_file(path).expect("cleanup");
+}
+
+/// A `File`'s length is the driver's: what another `File` appended is in its
+/// metadata, before its `SeekFrom::End` and read past the length it opened at.
+/// `set_len(0)` leaves the position, and a seek before byte 0 fails and leaves
+/// it too.
+fn length_is_the_drivers(path: &str)
+{
+    use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+
+    let _ = std::fs::remove_file(path);
+    std::fs::write(path, b"1234").expect("seed the file two Files share");
+    let mut reader = std::fs::File::open(path).expect("open the reader");
+    let mut writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open the writer");
+    let len = |file: &std::fs::File| file.metadata().expect("a File's metadata").len();
+    assert_eq!(len(&reader), 4, "the length at the open");
+
+    writer.seek(SeekFrom::End(0)).expect("seek to the end");
+    writer.write_all(b"56789").expect("extend the file");
+    assert_eq!(len(&reader), 9, "the length after another File's write");
+    assert_eq!(
+        reader.seek(SeekFrom::End(-2)).expect("seek from the end"),
+        7,
+        "the end another File's write moved"
+    );
+    let mut got = Vec::new();
+    reader
+        .seek(SeekFrom::Start(4))
+        .expect("seek to the old end");
+    reader
+        .read_to_end(&mut got)
+        .expect("read past the length at the open");
+    assert_eq!(got, b"56789", "the bytes past the length at the open");
+
+    let more = vec![0x5Au8; 9000];
+    writer.write_all(&more).expect("extend the file again");
+    got.clear();
+    reader
+        .read_to_end(&mut got)
+        .expect("read on from the old end");
+    assert!(
+        got == more,
+        "the bytes written after the reader met the end"
+    );
+
+    writer.set_len(0).expect("set_len(0)");
+    assert_eq!(
+        writer.stream_position().expect("the writer's position"),
+        9009,
+        "set_len(0) moved the position"
+    );
+    assert_eq!(
+        len(&reader),
+        0,
+        "the length after another File's set_len(0)"
+    );
+    reader.rewind().expect("rewind the reader");
+    assert_eq!(
+        reader.read(&mut [0u8; 4096]).expect("read the empty file"),
+        0,
+        "a read of a file another File emptied"
+    );
+
+    writer.seek(SeekFrom::Start(3)).expect("seek past the end");
+    writer.write_all(b"x").expect("write past the end");
+    for before in [SeekFrom::Current(-5), SeekFrom::End(-5)]
+    {
+        assert_eq!(
+            writer.seek(before).map_err(|e| e.kind()),
+            Err(ErrorKind::InvalidInput),
+            "{before:?} from byte 4 of 4"
+        );
+        assert_eq!(
+            writer.stream_position().expect("the writer's position"),
+            4,
+            "the refused {before:?} moved the position"
+        );
+    }
+    assert_eq!(std::fs::read(path).expect("readback"), b"\0\0\0x");
     std::fs::remove_file(path).expect("cleanup");
 }
 
@@ -718,28 +910,26 @@ fn fake_fs_byte(at: u64) -> u8
 /// read at offset 0 takes the frame path.
 const FAKE_FS_FILE_SIZE: u64 = 8192;
 
-/// The std release handler's longest wait for a read of a released page:
-/// the driver's cooperative-release window (fs-driver-protocol.md § Label 8).
-const RELEASE_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
-
-/// A driver release's reply label and round-trip time.
-type ReleaseReply = (u64, std::time::Duration);
-
 /// Badge offset of the fake fs's open caps: node `n`'s open is badged
 /// `FAKE_FS_OPEN_BASE + n`.
 const FAKE_FS_OPEN_BASE: u64 = 0x100;
 
-/// Badge of the session cap the fake fs mints for the `release-child`'s
+/// Badge of the session cap the fake fs mints for the `session-files-child`'s
 /// `FS_SESSION`.
 const FAKE_FS_SESSION_BADGE: u64 = 0x200;
 
-/// What the fake fs saw of the `release-child`'s requests, and the replies
-/// to the releases it sent while `/b`'s read was unanswered.
+/// Badge of the node cap the fake fs mints for `/bad`, whose `FS_SESSION` it
+/// answers with a data word more than the label's reply carries.
+const FAKE_FS_BAD_NODE: u64 = 3;
+
+/// What the fake fs saw of the `session-files-child`'s requests.
 #[derive(Default)]
 struct FakeFsReport
 {
-    /// `FS_SESSION`s the fake fs answered.
+    /// `FS_SESSION`s on `/a` and `/b` the fake fs answered.
     sessions: usize,
+    /// `FS_SESSION`s on `/bad` the fake fs answered.
+    bad_sessions: usize,
     /// Caps each node's `FS_OPEN` carried, by node (1 = `/a`, 2 = `/b`).
     open_caps: [Option<usize>; 2],
     /// Whether each node's `FS_OPEN` carried in `caps[0]` a copy of the
@@ -752,70 +942,70 @@ struct FakeFsReport
     refused: usize,
     /// The offset and length of each `FS_READ` on `/a`.
     inline_reads: Vec<(u64, u64)>,
-    /// A release of `/b`'s mid-read cookie on `/a`'s release SEND.
-    cross: Option<ReleaseReply>,
-    /// Two releases of it on `/b`'s own release SEND.
-    own: Option<(ReleaseReply, ReleaseReply)>,
+    /// The cookie of `/b`'s `FS_READ_MEMORY`.
+    lent: Option<u64>,
+    /// The cookie of each `FS_RELEASE_MEMORY` on `/b`'s open.
+    given_back: Vec<u64>,
     /// `FS_CLOSE`s each open received, by node: the child's exit hook sends
     /// one for each `File` it never drops.
     closes: [usize; 2],
+    /// Whether the child was gone when the first `FS_CLOSE`, held unanswered,
+    /// was let go; `None` when none was held.
+    exited_unanswered: Option<bool>,
 }
 
-/// The std client starts one session with a driver and opens each `File`
-/// in it, handing a `SEND`-only copy of the session cap and the `File`'s
-/// release SEND to the driver on its `FS_OPEN` and none on
-/// `FS_READ_MEMORY`, and its release handler matches a
-/// driver `FS_RELEASE_MEMORY` against the pages of the `File` whose SEND it
-/// arrived on: it waits out a read of the cookie's page for at most the
-/// driver's release window, waits once per cookie, and discards a read whose
-/// copy that wait outlasted. The phase serves a fake fs root to a
-/// `release-child`, which opens `/a` and `/b` and reads a page of `/b`.
-/// The child first reads `/a`, each of whose `FS_READ_MEMORY`s the fake
-/// refuses, for want of memory or at a bound; std then reads the bytes with
-/// `FS_READ`.
-/// While that `FS_READ_MEMORY` is still unanswered, so its cookie is
-/// mid-read, the fake sends a release of the cookie on `/a`'s SEND, which
-/// names a `File` that holds no such page and is acked at once, and then
-/// two on `/b`'s. Between the two files' releases it sends `/a`'s SEND what the
-/// release endpoint's gate refuses ([`release_gate_refuses`]).
-/// The child exits through `std::process::exit` holding both
-/// `File`s, so its exit hook must send one `FS_CLOSE` on each open.
-pub fn std_release_matched_by_open_phase(_: &Caps)
+/// The std client starts one session with a driver and opens each `File` in it,
+/// handing the driver a `SEND`-only copy of the session cap on its `FS_OPEN`,
+/// that cap alone, and none on `FS_READ_MEMORY`. The phase serves a fake fs
+/// root to a `session-files-child`, whose open of `/bad` fails `InvalidData`,
+/// since the fake's `FS_SESSION` reply carries a data word too many, and which
+/// then opens `/a` and `/b` in a new session and reads both.
+/// The fake refuses each `FS_READ_MEMORY` of `/a`, for want of memory or at a
+/// bound; std then reads the bytes with `FS_READ`. It lends the page `/b`'s
+/// asks for, which std gives back once, by its cookie. The child exits through
+/// `std::process::exit` holding both `File`s, so its exit hook must send one
+/// `FS_CLOSE` on each open.
+pub fn std_files_in_one_session_phase(_: &Caps)
 {
     use std::os::seraph::process::CommandExt;
 
     let ep = std::os::seraph::create_endpoint()
-        .expect("std_release_matched_by_open: endpoint creation failed");
+        .expect("std_files_in_one_session: endpoint creation failed");
     let root = syscall::cap_derive(ep, syscall::RIGHTS_EP_SEND)
-        .expect("std_release_matched_by_open: root SEND derive failed");
+        .expect("std_files_in_one_session: root SEND derive failed");
     let stop = syscall::cap_derive_badge(ep, syscall::RIGHTS_EP_SEND, FAKE_FS_STOP_BADGE)
-        .expect("std_release_matched_by_open: stop SEND derive failed");
+        .expect("std_files_in_one_session: stop SEND derive failed");
 
     let server = std::thread::Builder::new()
         .name("fake_fs".into())
-        .spawn(move || fake_fs_serve(ep))
-        .expect("std_release_matched_by_open: fake fs thread spawn failed");
+        .spawn(move || fake_fs_serve(ep, None))
+        .expect("std_files_in_one_session: fake fs thread spawn failed");
     let status = std::process::Command::new("/system/tests/svctest")
-        .arg(RELEASE_CHILD_ROLE)
+        .arg(SESSION_FILES_CHILD_ROLE)
         .namespace_cap(root)
         .status()
-        .expect("std_release_matched_by_open: spawning release-child failed");
+        .expect("std_files_in_one_session: spawning session-files-child failed");
 
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
     unsafe { ipc::ipc_call(stop, &ipc::IpcMessage::new(0), ipc_buf) }
-        .expect("std_release_matched_by_open: stopping the fake fs failed");
+        .expect("std_files_in_one_session: stopping the fake fs failed");
     let report = server
         .join()
-        .expect("std_release_matched_by_open: fake fs thread panicked");
+        .expect("std_files_in_one_session: fake fs thread panicked");
     let _ = syscall::cap_delete(stop);
     let _ = syscall::cap_delete(ep);
 
     assert!(
         status.success(),
-        "std_release_matched_by_open: release-child exited {status}; 2 = an open failed, \
-         3 = /b's stalled read did not return Interrupted, 4 = /b's position moved, \
-         5 = a read of /a the fake lent no page for did not return its bytes"
+        "std_files_in_one_session: session-files-child exited {status}; 2 = an open failed, \
+         3 = /b's read did not return the lent page's bytes, \
+         5 = a read of /a the fake lent no page for did not return its bytes, \
+         6 = the open of /bad did not fail InvalidData"
+    );
+    assert_eq!(
+        report.bad_sessions, 1,
+        "the open of /bad must start one session, which its malformed reply refuses"
     );
     assert_eq!(
         report.refused,
@@ -833,8 +1023,8 @@ pub fn std_release_matched_by_open_phase(_: &Caps)
     );
     assert_eq!(
         report.open_caps,
-        [Some(2), Some(2)],
-        "each File's FS_OPEN must carry its session cap and its release SEND, and only them"
+        [Some(1), Some(1)],
+        "each File's FS_OPEN must carry its session cap alone"
     );
     assert_eq!(
         report.open_sessions,
@@ -846,63 +1036,99 @@ pub fn std_release_matched_by_open_phase(_: &Caps)
         Some(0),
         "FS_READ_MEMORY must carry no cap (None: the fake saw no read of /b)"
     );
-    let (cross, cross_rtt) = report
-        .cross
-        .expect("std_release_matched_by_open: the fake fs saw no read of /b");
     assert_eq!(
-        cross,
-        ipc::fs_labels::FS_RELEASE_ACK,
-        "a release on /a's SEND names a File that holds no such page and must be acked"
-    );
-    assert!(
-        cross_rtt < RELEASE_WINDOW,
-        "a release on another File's SEND waited ({cross_rtt:?}) for /b's read"
+        report.given_back,
+        report.lent.into_iter().collect::<Vec<u64>>(),
+        "std must give /b's page back once, by the cookie it asked for it with"
     );
     assert_eq!(
         report.closes,
         [1, 1],
         "the exit hook must send one FS_CLOSE on each open File (counts for /a, /b)"
     );
-    let ((first, first_rtt), (repeat, repeat_rtt)) = report
-        .own
-        .expect("std_release_matched_by_open: the fake fs sent no release on /b's SEND");
-    assert_eq!(
-        first,
-        ipc::fs_errors::IO_ERROR,
-        "a release of /b's mid-read cookie on /b's SEND must wait out the read and be \
-         refused, not acked"
-    );
+}
+
+/// How long the fake fs of [`std_exit_past_silent_driver_phase`] leaves the
+/// child's first `FS_CLOSE` unanswered when the child does not exit: far above
+/// what std gives its exit's closes.
+const SILENT_CLOSE_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A process exits past a driver that does not answer its closes: the exit hook
+/// gives the opens it closes a time of their own, whatever their number. A
+/// `silent-close-child` opens `/a` and `/b` of a fake fs and exits; the fake
+/// takes its first `FS_CLOSE` and neither answers it nor receives again until
+/// the child is gone.
+pub fn std_exit_past_silent_driver_phase(_: &Caps)
+{
+    use std::os::seraph::process::CommandExt;
+
+    let ep = std::os::seraph::create_endpoint()
+        .expect("std_exit_past_silent_driver: endpoint creation failed");
+    let root = syscall::cap_derive(ep, syscall::RIGHTS_EP_SEND)
+        .expect("std_exit_past_silent_driver: root SEND derive failed");
+    let stop = syscall::cap_derive_badge(ep, syscall::RIGHTS_EP_SEND, FAKE_FS_STOP_BADGE)
+        .expect("std_exit_past_silent_driver: stop SEND derive failed");
+    let (gone, hold) = std::sync::mpsc::channel();
+
+    let server = std::thread::Builder::new()
+        .name("silent_fs".into())
+        .spawn(move || fake_fs_serve(ep, Some(hold)))
+        .expect("std_exit_past_silent_driver: fake fs thread spawn failed");
+    let status = std::process::Command::new("/system/tests/svctest")
+        .arg(SILENT_CLOSE_CHILD_ROLE)
+        .namespace_cap(root)
+        .status()
+        .expect("std_exit_past_silent_driver: spawning silent-close-child failed");
+    let _ = gone.send(());
+
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+    unsafe { ipc::ipc_call(stop, &ipc::IpcMessage::new(0), ipc_buf) }
+        .expect("std_exit_past_silent_driver: stopping the fake fs failed");
+    let report = server
+        .join()
+        .expect("std_exit_past_silent_driver: fake fs thread panicked");
+    let _ = syscall::cap_delete(stop);
+    let _ = syscall::cap_delete(ep);
+
     assert!(
-        first_rtt >= RELEASE_WINDOW,
-        "the release of a mid-read cookie returned after {first_rtt:?}, before the release \
-         window"
+        status.success(),
+        "std_exit_past_silent_driver: silent-close-child exited {status}; 2 = an open failed"
     );
     assert_eq!(
-        repeat,
-        ipc::fs_errors::IO_ERROR,
-        "a repeated release of a stalled cookie must be refused"
-    );
-    assert!(
-        repeat_rtt < RELEASE_WINDOW,
-        "a repeated release of a stalled cookie waited again ({repeat_rtt:?} after \
-         {first_rtt:?})"
+        report.exited_unanswered,
+        Some(true),
+        "the child must exit while its first FS_CLOSE stands unanswered (None: it sent none)"
     );
 }
 
-/// `release-child`: open `/a` and `/b` from the fake fs root its spawner
-/// delivered, then read a page of `/b`. The fake answers the read with a
-/// frame only after a release of its cookie on `/b`'s SEND has waited out the
-/// window, so the copy is stalled and must be discarded: the read returns
-/// `Interrupted` and the position stays at 0. Exits through
-/// `std::process::exit` before the `File`s drop, so the exit hook closes them.
-/// Exit codes: 0 as expected, 2 an open failed, 3 `/b`'s read did not return
-/// `Interrupted`, 4 `/b`'s position moved, 5 a read of `/a`, which the fake
-/// lends no page for, did not return its bytes.
-fn release_child_main() -> !
+/// `silent-close-child`: open `/a` and `/b` from the fake fs root its spawner
+/// delivered and exit through `std::process::exit` before they drop. Exit
+/// codes: 0 as expected, 2 an open failed.
+fn silent_close_child_main() -> !
 {
-    use std::io::{ErrorKind, Read, Seek};
+    let open = |path| std::fs::File::open(path).unwrap_or_else(|_| std::process::exit(2));
+    let _files = [open("/a"), open("/b")];
+    std::process::exit(0);
+}
+
+/// `session-files-child`: open `/bad`, whose session's reply is malformed, then
+/// `/a` and `/b` from the fake fs root its spawner delivered, read `/a` in
+/// pieces the fake lends no page for, and read the page of `/b` it lends. Exits
+/// through `std::process::exit` before the `File`s drop, so the exit hook closes
+/// them. Exit codes: 0 as expected, 2 an open failed, 3 `/b`'s read did not
+/// return the lent page's bytes, 5 a read of `/a` did not return its bytes, 6
+/// the open of `/bad` did not fail `InvalidData`.
+fn session_files_child_main() -> !
+{
+    use std::io::Read;
 
     let open = |path| std::fs::File::open(path).unwrap_or_else(|_| std::process::exit(2));
+    if std::fs::File::open("/bad").map_err(|e| e.kind()).err()
+        != Some(std::io::ErrorKind::InvalidData)
+    {
+        std::process::exit(6);
+    }
     let mut a = open("/a");
     let mut b = open("/b");
     let mut buf = vec![0u8; 4096];
@@ -915,24 +1141,32 @@ fn release_child_main() -> !
             std::process::exit(5);
         }
     }
-    if !matches!(b.read(&mut buf), Err(e) if e.kind() == ErrorKind::Interrupted)
+    // The lent page is a new one from memmgr, which reads as zeros.
+    buf.fill(0xFF);
+    let n = b.read(&mut buf).unwrap_or(0);
+    if n as u64 != FAKE_FS_FRAME_BYTES || !buf.iter().take(n).all(|&byte| byte == 0)
     {
         std::process::exit(3);
-    }
-    if !matches!(b.stream_position(), Ok(0))
-    {
-        std::process::exit(4);
     }
     std::process::exit(0);
 }
 
 /// The fake fs's `FS_SESSION` on a node: count it, delete the carried
 /// handle, and reply with a session cap badged [`FAKE_FS_SESSION_BADGE`]
-/// with `IDENTIFY` and a zero-rights liveness cap.
+/// with `IDENTIFY` and a zero-rights liveness cap, and on `/bad` with a data
+/// word besides.
 fn fake_fs_session(ep: u64, msg: &ipc::IpcMessage, report: &mut FakeFsReport) -> ipc::IpcMessage
 {
-    report.sessions = report
-        .sessions
+    let bad = msg.badge == FAKE_FS_BAD_NODE;
+    let count = if bad
+    {
+        &mut report.bad_sessions
+    }
+    else
+    {
+        &mut report.sessions
+    };
+    *count = count
         .checked_add(1)
         .expect("fake fs: session counter overflow");
     for &cap in msg.caps()
@@ -946,9 +1180,46 @@ fn fake_fs_session(ep: u64, msg: &ipc::IpcMessage, report: &mut FakeFsReport) ->
     )
     .expect("fake fs: session cap derive failed");
     let liveness = syscall::cap_derive(ep, 0).expect("fake fs: liveness cap derive failed");
-    ipc::IpcMessage::builder(ipc::fs_errors::SUCCESS)
+    let reply = ipc::IpcMessage::builder(ipc::fs_errors::SUCCESS)
         .cap(session)
-        .cap(liveness)
+        .cap(liveness);
+    if bad
+    {
+        reply.word(0, 0).build()
+    }
+    else
+    {
+        reply.build()
+    }
+}
+
+/// The fake fs's `NS_LOOKUP`: a file node badged [`FAKE_FS_BAD_NODE`] for
+/// `/bad`, and for any other path `next_badge`, which goes up by one.
+fn fake_fs_lookup(ep: u64, msg: &ipc::IpcMessage, next_badge: &mut u64) -> ipc::IpcMessage
+{
+    // The path's bytes follow the rights word, their count in the label's
+    // bits 16..32.
+    let len = ((msg.label >> 16) & 0xFFFF) as usize;
+    let badge = if msg.data_bytes().get(8..).and_then(|bytes| bytes.get(..len)) == Some(b"bad")
+    {
+        FAKE_FS_BAD_NODE
+    }
+    else
+    {
+        let badge = *next_badge;
+        *next_badge = badge.checked_add(1).expect("fake fs: node badge");
+        badge
+    };
+    // GRANT: the client's FS_SESSION on a node carries its charge handle, and
+    // its FS_OPEN its session cap.
+    let node = syscall::cap_derive_badge(ep, syscall::RIGHTS_EP_SEND_GRANT, badge)
+        .expect("fake fs: node SEND derive failed");
+    ipc::IpcMessage::builder(0)
+        .word(0, namespace_protocol::NodeKind::File as u64)
+        .word(1, FAKE_FS_FILE_SIZE)
+        // Every path opened here (`/a`, `/b`, `/bad`) has one component.
+        .word(2, 1)
+        .cap(node)
         .build()
 }
 
@@ -967,15 +1238,9 @@ fn fake_fs_inline_read(msg: &ipc::IpcMessage, report: &mut FakeFsReport) -> ipc:
         .build()
 }
 
-/// The fake fs's `FS_OPEN` on node 1 or 2 (the badge): record what it
-/// carried, keep its release SEND (`caps[1]`) in `releases`, delete the
-/// rest, and reply with the node's open cap.
-fn fake_fs_open(
-    ep: u64,
-    msg: &ipc::IpcMessage,
-    report: &mut FakeFsReport,
-    releases: &mut [u64; 2],
-) -> ipc::IpcMessage
+/// The fake fs's `FS_OPEN` on node 1 or 2 (the badge): record what it carried,
+/// delete it, and reply with the node's open cap.
+fn fake_fs_open(ep: u64, msg: &ipc::IpcMessage, report: &mut FakeFsReport) -> ipc::IpcMessage
 {
     // The badge is 1 or 2, so the node's index is 0 or 1.
     let idx = usize::from(msg.badge == 2);
@@ -990,16 +1255,9 @@ fn fake_fs_open(
         .open_sessions
         .get_mut(idx)
         .expect("fake fs: node index") = Some(in_session);
-    for (i, &cap) in carried.iter().enumerate()
+    for &cap in carried
     {
-        if i == 1
-        {
-            *releases.get_mut(idx).expect("fake fs: node index") = cap;
-        }
-        else
-        {
-            let _ = syscall::cap_delete(cap);
-        }
+        let _ = syscall::cap_delete(cap);
     }
     // The badge (1 or 2) lies below the base's bit, so the OR adds it.
     let open_badge = FAKE_FS_OPEN_BASE | msg.badge;
@@ -1013,26 +1271,21 @@ fn fake_fs_open(
 }
 
 /// Serve the fake fs on `ep` until the spawner's stop message: each
-/// `NS_LOOKUP` gets a file node SEND badged 1, 2, ... in order, each node's
+/// `NS_LOOKUP` gets a file node SEND badged 1, 2, ... in order, or
+/// [`FAKE_FS_BAD_NODE`] for `/bad`, each node's
 /// `FS_SESSION` a session cap badged [`FAKE_FS_SESSION_BADGE`] with
 /// `IDENTIFY` and a liveness cap (a zero-rights copy of the endpoint, which
 /// nothing sweeps), and each node's `FS_OPEN` an open `SEND_GRANT` badged
-/// [`FAKE_FS_OPEN_BASE`] plus the node, keeping the release SEND it carries
-/// in `caps[1]`. `/b`'s `FS_READ_MEMORY` is answered,
-/// after one release of its cookie on `/a`'s release SEND and two on
-/// `/b`'s, with a one-page frame (a read-only derivation of a page from
-/// memmgr). Each open's `FS_CLOSE` is counted and answered. Anything else is
+/// [`FAKE_FS_OPEN_BASE`] plus the node. `/b`'s `FS_READ_MEMORY` is answered
+/// with a one-page frame (a read-only derivation of a page from memmgr), and
+/// each `FS_RELEASE_MEMORY` on its open is recorded and answered. Each open's
+/// `FS_CLOSE` is counted and answered; with `hold`, the first is first held
+/// until `hold` is sent to, or for [`SILENT_CLOSE_HOLD`]. Anything else is
 /// refused.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "the `reply` and the builder temporaries of its nine reply arms (`IpcMessage`s, 568 B \
-              each); on the stack of the `fake_fs` thread, 64 KiB at the least"
-)]
-fn fake_fs_serve(ep: u64) -> FakeFsReport
+fn fake_fs_serve(ep: u64, mut hold: Option<std::sync::mpsc::Receiver<()>>) -> FakeFsReport
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    let mut next_badge = 1;
-    let mut releases = [0u64; 2];
+    let mut next_badge: u64 = 1;
     let mut frame_page = 0;
     let mut report = FakeFsReport::default();
     loop
@@ -1046,26 +1299,16 @@ fn fake_fs_serve(ep: u64) -> FakeFsReport
         }
         else if opcode == ipc::ns_labels::NS_LOOKUP
         {
-            // GRANT: the client's FS_SESSION on a node carries its charge
-            // handle, and its FS_OPEN its session cap and release SEND.
-            let node = syscall::cap_derive_badge(ep, syscall::RIGHTS_EP_SEND_GRANT, next_badge)
-                .expect("fake fs: node SEND derive failed");
-            next_badge = next_badge.checked_add(1).expect("fake fs: node badge");
-            ipc::IpcMessage::builder(0)
-                .word(0, namespace_protocol::NodeKind::File as u64)
-                .word(1, FAKE_FS_FILE_SIZE)
-                // Every path opened here (`/a`, `/b`) has one component.
-                .word(2, 1)
-                .cap(node)
-                .build()
+            fake_fs_lookup(ep, &msg, &mut next_badge)
         }
-        else if opcode == ipc::fs_labels::FS_SESSION && matches!(msg.badge, 1 | 2)
+        else if opcode == ipc::fs_labels::FS_SESSION
+            && matches!(msg.badge, 1 | 2 | FAKE_FS_BAD_NODE)
         {
             fake_fs_session(ep, &msg, &mut report)
         }
         else if opcode == ipc::fs_labels::FS_OPEN && matches!(msg.badge, 1 | 2)
         {
-            fake_fs_open(ep, &msg, &mut report, &mut releases)
+            fake_fs_open(ep, &msg, &mut report)
         }
         else if opcode == ipc::fs_labels::FS_CLOSE
             && (msg.badge == FAKE_FS_OPEN_BASE + 1 || msg.badge == FAKE_FS_OPEN_BASE + 2)
@@ -1076,6 +1319,10 @@ fn fake_fs_serve(ep: u64) -> FakeFsReport
             *closes = closes
                 .checked_add(1)
                 .expect("fake fs: close counter overflow");
+            if let Some(hold) = hold.take()
+            {
+                report.exited_unanswered = Some(hold.recv_timeout(SILENT_CLOSE_HOLD).is_ok());
+            }
             ipc::IpcMessage::new(ipc::fs_errors::SUCCESS)
         }
         else if opcode == ipc::fs_labels::FS_READ_MEMORY && msg.badge == FAKE_FS_OPEN_BASE + 1
@@ -1096,12 +1343,7 @@ fn fake_fs_serve(ep: u64) -> FakeFsReport
                 let _ = syscall::cap_delete(cap);
             }
             let cookie = msg.word(1);
-            report.cross = Some(release_once(releases[0], cookie));
-            release_gate_refuses(releases[0]);
-            report.own = Some((
-                release_once(releases[1], cookie),
-                release_once(releases[1], cookie),
-            ));
+            report.lent = Some(cookie);
             frame_page = fake_fs_page();
             let frame = syscall::cap_derive(frame_page, syscall::RIGHTS_MEM_MAP)
                 .expect("fake fs: frame derive failed");
@@ -1111,6 +1353,11 @@ fn fake_fs_serve(ep: u64) -> FakeFsReport
                 .word(2, 0)
                 .cap(frame)
                 .build()
+        }
+        else if opcode == ipc::fs_labels::FS_RELEASE_MEMORY && msg.badge == FAKE_FS_OPEN_BASE + 2
+        {
+            report.given_back.push(msg.word(0));
+            ipc::IpcMessage::new(ipc::fs_errors::SUCCESS)
         }
         else
         {
@@ -1124,10 +1371,6 @@ fn fake_fs_serve(ep: u64) -> FakeFsReport
         let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
         if msg.badge == FAKE_FS_STOP_BADGE
         {
-            for cap in releases
-            {
-                let _ = syscall::cap_delete(cap);
-            }
             let _ = syscall::cap_delete(frame_page);
             return report;
         }
@@ -1159,66 +1402,28 @@ fn fake_fs_page() -> u64
         .expect("fake fs: REQUEST_MEMORY_CAPS returned no cap")
 }
 
-/// Send `FS_RELEASE_MEMORY` for `cookie` on `release` once, from a helper
-/// thread so the caller's unanswered `FS_READ_MEMORY` stays pending, and
-/// return the reply's label (`u64::MAX` when the call fails) and round-trip
-/// time.
-fn release_once(release: u64, cookie: u64) -> ReleaseReply
-{
-    std::thread::spawn(move || {
-        let ipc_buf = std::os::seraph::current_ipc_buf();
-        let msg = ipc::IpcMessage::builder(ipc::fs_labels::FS_RELEASE_MEMORY)
-            .word(0, cookie)
-            .build();
-        let start = std::time::Instant::now();
-        // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
-        let label = unsafe { ipc::ipc_call(release, &msg, ipc_buf) }.map_or(u64::MAX, |r| r.label);
-        (label, start.elapsed())
-    })
-    .join()
-    .expect("fake fs: release thread panicked")
-}
-
-/// The release handler of the `File` whose release SEND is `release` refuses,
-/// by its request gate (`ipc::fs_release::TABLE`), a label it does not serve,
-/// the driver's own labels among them, and a release with no cookie or a word
-/// past it. The SEND a driver holds carries no `GRANT` and one badge of the
-/// kind the table admits, whose rows ask no right, so no driver can send the
-/// gate's other refusals. From a helper thread, as [`release_once`].
-fn release_gate_refuses(release: u64)
-{
-    use ipc::fs_labels::{FS_READ_MEMORY, FS_RELEASE_MEMORY};
-
-    std::thread::spawn(move || {
-        let check = GateCheck {
-            table: &ipc::fs_release::TABLE,
-            send: release,
-            server: "std's release handler",
-            phase: "std_release_matched_by_open",
-        };
-        check.refuses_unknown_label();
-        check.refuses_other_label(FS_READ_MEMORY);
-        check.refuses_too_few_words(FS_RELEASE_MEMORY);
-        check.refuses_extra_words(FS_RELEASE_MEMORY);
-    })
-    .join()
-    .expect("fake fs: release gate thread panicked");
-}
-
 /// The index, from 0, of the `write-child`'s `FS_WRITE_MEMORY` the fake fs
 /// leaves unanswered.
 const STALLED_WRITE: usize = 2;
 
-/// Offset of the `write-child`'s inline write, past every length the fake fs
+/// The index of the one it answers `SUCCESS` without the page, which no reply
+/// of § Label 12 may do.
+const PAGELESS_WRITE: usize = 4;
+
+/// Offset of the `write-child`'s inline writes, past every length the fake fs
 /// answers it.
 const FAR_WRITE_AT: u64 = 1 << 20;
 
-/// Its payload, below the frame path's threshold.
+/// Their payload, below the frame path's threshold.
 const FAR_WRITE: &[u8] = b"far away";
 
-/// The `FS_WRITE`s of that write the fake fs answers `EXTENDED` before it
-/// takes the payload.
+/// The `FS_WRITE`s of the first of them the fake fs answers `EXTENDED` before
+/// it takes the payload.
 const EXTENDED_REPLIES: usize = 3;
+
+/// The inline writes after it, each of which the fake answers once, with a
+/// capability no `FS_WRITE` reply may carry.
+const CAPPED_WRITES: usize = 2;
 
 /// What the fake fs of [`std_frame_write_interrupted_phase`] saw of the
 /// `write-child`'s writes.
@@ -1237,6 +1442,10 @@ struct FakeWriteReport
     contents: Vec<bool>,
     /// The offset and payload length of each `FS_WRITE`.
     inline_writes: Vec<(u64, u64)>,
+    /// `NS_LOOKUP`s answered.
+    walks: usize,
+    /// `FS_TRUNCATE`s the opens received.
+    truncates: usize,
 }
 
 /// The byte the `write-child`'s `index`-th write (from 0) fills its chunk
@@ -1293,11 +1502,18 @@ fn lent_page_holds(cap: u64, fill: u8) -> bool
 /// `release_unreplied_caller`), after the driver received it; the
 /// child checks its write-frame memmgr calls after each step
 /// ([`write_child_main`]). The fake also maps each write's page and checks
-/// that it holds that write's bytes, the reused frame's and the fresh one's.
-/// The child then makes one inline write, which the fake answers `EXTENDED`
-/// [`EXTENDED_REPLIES`] times and then takes, each reply with a capability no
-/// `FS_WRITE` reply may carry (services/fs/docs/fs-driver-protocol.md § Label
-/// 4): std sends the same request each time and keeps none of them.
+/// that it holds that write's bytes, the reused frame's and the fresh one's. A
+/// fifth the fake answers `SUCCESS` without the page std lent, which std does
+/// not take (services/fs/docs/fs-driver-protocol.md § Label 12). The child then
+/// makes three inline writes. The fake answers the first `EXTENDED`
+/// [`EXTENDED_REPLIES`] times and then takes it: std sends the same request
+/// each time. It answers the second `SUCCESS` and the third `EXTENDED`, each
+/// with a capability no `FS_WRITE` reply may carry (§ Label 4): std takes
+/// neither and deletes both capabilities. Last, the child opens `/e` twice to
+/// truncate it: std sends `FS_TRUNCATE` although the walk read a size of 0,
+/// since the file can have grown after it, and takes no `FS_TRUNCATE` reply
+/// that carries a capability, which it deletes, as it does the one of each
+/// `FS_CLOSE` reply.
 pub fn std_frame_write_interrupted_phase(_: &Caps)
 {
     use std::os::seraph::process::CommandExt;
@@ -1334,12 +1550,14 @@ pub fn std_frame_write_interrupted_phase(_: &Caps)
         "std_frame_write_interrupted: write-child exited {status}; 2 = the open failed, \
          3/5/9 = a write the fake answered failed, 7 = the unanswered write succeeded, \
          4/6/8/10/11 = its write-frame memmgr calls after the 1st, 2nd, 3rd and 4th write and \
-         the drop were not 1, 1, 1, 2, 3, 12 = the inline write failed, 13 = it left the child \
-         more capabilities"
+         the drop were not 1, 1, 1, 2, 3, 12 = the inline write failed, 13 = the inline writes \
+         left the child more capabilities, 14 = the truncating open failed, 15 = a malformed \
+         FS_TRUNCATE reply was taken or its capability kept, 16 = a reply without the lent page \
+         was taken, 17 = an FS_WRITE reply with a capability was taken"
     );
     assert_eq!(
         report.write_caps,
-        [1, 1, 1, 1],
+        [1, 1, 1, 1, 1],
         "each FS_WRITE_MEMORY must carry one derivation of the frame"
     );
     assert_eq!(
@@ -1349,15 +1567,20 @@ pub fn std_frame_write_interrupted_phase(_: &Caps)
     );
     assert_eq!(
         report.contents,
-        [true, true, true, true],
+        [true, true, true, true, true],
         "each FS_WRITE_MEMORY's page must hold that write's bytes and zeros after them"
     );
     assert_eq!(
         report.inline_writes,
-        [(FAR_WRITE_AT, FAR_WRITE.len() as u64); EXTENDED_REPLIES + 1],
-        "each EXTENDED answer to FS_WRITE must be met with the same request"
+        [(FAR_WRITE_AT, FAR_WRITE.len() as u64); EXTENDED_REPLIES + 1 + CAPPED_WRITES],
+        "each EXTENDED answer to FS_WRITE must be met with the same request, and one with a \
+         capability with none"
     );
-    assert_eq!(report.closes, 1, "the File's drop must send one FS_CLOSE");
+    assert_eq!(
+        report.truncates, 2,
+        "each truncating open must send FS_TRUNCATE, whatever size its walk read"
+    );
+    assert_eq!(report.closes, 3, "each open must be closed by one FS_CLOSE");
 }
 
 /// `write-child`: open `/a` for writing from the fake fs root its spawner
@@ -1365,13 +1588,19 @@ pub fn std_frame_write_interrupted_phase(_: &Caps)
 /// memmgr calls (`std::os::seraph::fs::write_frame_memmgr_calls`) after each:
 /// the first takes a frame (1), the second reuses it (1), the third, which the
 /// fake leaves unanswered, fails and abandons it (1), the fourth takes a fresh
-/// one (2), and the drop returns only that one (3). Before the drop it writes
-/// [`FAR_WRITE`] inline at [`FAR_WRITE_AT`] and counts its capabilities around
-/// it. Exit codes: 0 as expected, 2 the open failed, 3, 5 and 9 an answered
-/// write failed, 7 the unanswered write succeeded, 4, 6, 8, 10 and 11 a count
-/// after the 1st, 2nd, 3rd and 4th write and the drop was wrong, 12 the inline
-/// write failed, 13 it left more capabilities than before it, or their count
-/// could not be read.
+/// one (2), and the drop returns only that one (3). Before the drop it makes a
+/// fifth, whose answer lacks the page, and writes [`FAR_WRITE`] inline at
+/// [`FAR_WRITE_AT`] three times, the last two answered with a capability, and
+/// counts its capabilities around those three. After the drop it opens `/e`
+/// twice to truncate it. Exit codes: 0 as expected, 2 the open failed, 3, 5 and
+/// 9 an answered write failed, 7 the unanswered write succeeded, 4, 6, 8, 10
+/// and 11 a count after the 1st, 2nd, 3rd and 4th write and the drop was wrong,
+/// 12 the first inline write failed, 13 the three left more capabilities than
+/// before them, or their count could not be read, 14 the first truncating open
+/// of `/e` failed, 15 the second, whose truncation the fake answers with a
+/// capability, did not fail with `InvalidData` or left the child more
+/// capabilities, 16 the fifth write did not fail with `InvalidData`, 17 the
+/// second or third inline write did not.
 fn write_child_main() -> !
 {
     use std::io::{Seek, SeekFrom, Write};
@@ -1407,6 +1636,11 @@ fn write_child_main() -> !
             std::process::exit(count_code);
         }
     }
+    let pageless = f.write(&vec![write_fill(PAGELESS_WRITE); FRAME_CHUNK_LEN]);
+    if !matches!(pageless, Err(e) if e.kind() == std::io::ErrorKind::InvalidData)
+    {
+        std::process::exit(16);
+    }
     let slots = || {
         let cspace = std::os::seraph::startup_info().self_cspace;
         syscall::cap_info(cspace, syscall_abi::CAP_INFO_CSPACE_USED)
@@ -1418,6 +1652,16 @@ fn write_child_main() -> !
     {
         std::process::exit(12);
     }
+    for _ in 0..CAPPED_WRITES
+    {
+        let capped = f
+            .seek(SeekFrom::Start(FAR_WRITE_AT))
+            .and_then(|_| f.write(FAR_WRITE));
+        if !matches!(capped, Err(e) if e.kind() == std::io::ErrorKind::InvalidData)
+        {
+            std::process::exit(17);
+        }
+    }
     if slots() > held
     {
         std::process::exit(13);
@@ -1427,14 +1671,34 @@ fn write_child_main() -> !
     {
         std::process::exit(11);
     }
+    let truncated = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open("/e")
+            .map(drop)
+            .map_err(|e| e.kind())
+    };
+    if truncated().is_err()
+    {
+        std::process::exit(14);
+    }
+    let held = slots();
+    if truncated() != Err(std::io::ErrorKind::InvalidData) || slots() > held
+    {
+        std::process::exit(15);
+    }
     std::process::exit(0);
 }
 
 /// The fake fs's `FS_WRITE_MEMORY` on `/a`'s open, the `index`-th from 0:
-/// record the caps it carried, keep the first write's derivation in `kept`
-/// and, at the second, record whether it is gone. Returns the reply, or
-/// `None` for the write at [`STALLED_WRITE`], which is left unanswered.
+/// record the caps it carried, keep the first write's derivation in `kept` and,
+/// at the second, record whether it is gone. Returns the reply, whose one cap
+/// is a zero-rights copy of `ep` in the place of the page, or none for the
+/// write at [`PAGELESS_WRITE`]; `None` for the write at [`STALLED_WRITE`],
+/// which is left unanswered.
 fn fake_write_memory(
+    ep: u64,
     msg: &ipc::IpcMessage,
     report: &mut FakeWriteReport,
     kept: &mut u64,
@@ -1466,16 +1730,23 @@ fn fake_write_memory(
         *kept = 0;
     }
     (index != STALLED_WRITE).then(|| {
-        ipc::IpcMessage::builder(ipc::fs_errors::SUCCESS)
-            .word(0, msg.word(1))
-            .build()
+        let taken = ipc::IpcMessage::builder(ipc::fs_errors::SUCCESS).word(0, msg.word(1));
+        if index == PAGELESS_WRITE
+        {
+            taken.build()
+        }
+        else
+        {
+            let back = syscall::cap_derive(ep, 0).expect("fake fs: reply cap derive failed");
+            taken.cap(back).build()
+        }
     })
 }
 
 /// The fake fs's `FS_WRITE` on `/a`'s open: record it and answer the first
-/// [`EXTENDED_REPLIES`] `EXTENDED`, each with a longer length, and a later one
-/// as taken whole. Every reply carries a capability, a zero-rights copy of
-/// `ep`, that the protocol does not allow.
+/// [`EXTENDED_REPLIES`] `EXTENDED`, each with a longer length, the next as
+/// taken whole, one more so and the last `EXTENDED`, these two with a
+/// capability, a zero-rights copy of `ep`, that the protocol does not allow.
 fn fake_inline_write(
     ep: u64,
     msg: &ipc::IpcMessage,
@@ -1485,6 +1756,7 @@ fn fake_inline_write(
     let earlier = report.inline_writes.len();
     let len = msg.label >> 16;
     report.inline_writes.push((msg.word(0), len));
+    let capped = earlier.checked_sub(EXTENDED_REPLIES + 1);
     let (label, word) = if earlier < EXTENDED_REPLIES
     {
         // Fewer than three earlier ones, so the OR adds 512 bytes for each.
@@ -1493,13 +1765,32 @@ fn fake_inline_write(
             FAKE_FS_FILE_SIZE | ((earlier as u64) << 9),
         )
     }
+    else if capped == Some(1)
+    {
+        (ipc::fs_errors::EXTENDED, FAKE_FS_FILE_SIZE)
+    }
     else
     {
         (ipc::fs_errors::SUCCESS, len)
     };
+    let reply = ipc::IpcMessage::builder(label).word(0, word);
+    if capped.is_some()
+    {
+        let extra = syscall::cap_derive(ep, 0).expect("fake fs: extra cap derive failed");
+        reply.cap(extra).build()
+    }
+    else
+    {
+        reply.build()
+    }
+}
+
+/// A `SUCCESS` reply that carries a zero-rights copy of `ep`, for a request
+/// whose success carries no capability.
+fn success_with_a_cap(ep: u64) -> ipc::IpcMessage
+{
     let extra = syscall::cap_derive(ep, 0).expect("fake fs: extra cap derive failed");
-    ipc::IpcMessage::builder(label)
-        .word(0, word)
+    ipc::IpcMessage::builder(ipc::fs_errors::SUCCESS)
         .cap(extra)
         .build()
 }
@@ -1508,12 +1799,13 @@ fn fake_inline_write(
 /// the spawner's stop message: `/a`'s lookup, session and open as
 /// [`fake_fs_serve`] answers them, each `FS_WRITE_MEMORY` on its open as
 /// [`fake_write_memory`] says, each `FS_WRITE` as [`fake_inline_write`] says,
-/// and its `FS_CLOSE`, counted. An unanswered write's caller is released by
-/// the next receive. Anything else is refused.
+/// its first `FS_TRUNCATE` by its label alone, and a later one and its
+/// `FS_CLOSE` with a capability neither may carry, both counted. `/e` is served
+/// as `/a` is, but its walk gives it no bytes. An unanswered write's caller is
+/// released by the next receive. Anything else is refused.
 fn fake_write_fs_serve(ep: u64) -> FakeWriteReport
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    let mut releases = [0u64; 2];
     let mut opens = FakeFsReport::default();
     let mut kept = 0;
     let mut report = FakeWriteReport::default();
@@ -1530,10 +1822,21 @@ fn fake_write_fs_serve(ep: u64) -> FakeWriteReport
         {
             let node = syscall::cap_derive_badge(ep, syscall::RIGHTS_EP_SEND_GRANT, 1)
                 .expect("fake fs: node SEND derive failed");
+            // The first walk is `/a`'s, the later ones `/e`'s, whose size a
+            // walk reads as 0.
+            let size = if report.walks == 0
+            {
+                FAKE_FS_FILE_SIZE
+            }
+            else
+            {
+                0
+            };
+            report.walks = report.walks.checked_add(1).expect("fake fs: walks");
             ipc::IpcMessage::builder(0)
                 .word(0, namespace_protocol::NodeKind::File as u64)
-                .word(1, FAKE_FS_FILE_SIZE)
-                // The one path opened here, `/a`, has one component.
+                .word(1, size)
+                // Both paths opened here, `/a` and `/e`, have one component.
                 .word(2, 1)
                 .cap(node)
                 .build()
@@ -1544,7 +1847,7 @@ fn fake_write_fs_serve(ep: u64) -> FakeWriteReport
         }
         else if opcode == ipc::fs_labels::FS_OPEN && msg.badge == 1
         {
-            fake_fs_open(ep, &msg, &mut opens, &mut releases)
+            fake_fs_open(ep, &msg, &mut opens)
         }
         else if opcode == ipc::fs_labels::FS_CLOSE && msg.badge == FAKE_FS_OPEN_BASE + 1
         {
@@ -1552,11 +1855,26 @@ fn fake_write_fs_serve(ep: u64) -> FakeWriteReport
                 .closes
                 .checked_add(1)
                 .expect("fake fs: close counter overflow");
-            ipc::IpcMessage::new(ipc::fs_errors::SUCCESS)
+            success_with_a_cap(ep)
+        }
+        else if opcode == ipc::fs_labels::FS_TRUNCATE && msg.badge == FAKE_FS_OPEN_BASE + 1
+        {
+            report.truncates = report
+                .truncates
+                .checked_add(1)
+                .expect("fake fs: truncate counter overflow");
+            if report.truncates == 1
+            {
+                ipc::IpcMessage::new(ipc::fs_errors::SUCCESS)
+            }
+            else
+            {
+                success_with_a_cap(ep)
+            }
         }
         else if opcode == ipc::fs_labels::FS_WRITE_MEMORY && msg.badge == FAKE_FS_OPEN_BASE + 1
         {
-            match fake_write_memory(&msg, &mut report, &mut kept)
+            match fake_write_memory(ep, &msg, &mut report, &mut kept)
             {
                 Some(reply) => reply,
                 None => continue,
@@ -1578,10 +1896,6 @@ fn fake_write_fs_serve(ep: u64) -> FakeWriteReport
         let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
         if msg.badge == FAKE_FS_STOP_BADGE
         {
-            for cap in releases
-            {
-                let _ = syscall::cap_delete(cap);
-            }
             let _ = syscall::cap_delete(kept);
             return report;
         }

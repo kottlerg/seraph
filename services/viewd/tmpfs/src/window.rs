@@ -57,7 +57,6 @@ mod tests
     /// An open's record, whose fields the index does not read.
     const OPEN: OpenFields = OpenFields {
         node: 1,
-        release_cap: 0,
         state: [0; OPEN_STATE_WORDS],
     };
 

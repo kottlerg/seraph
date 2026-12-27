@@ -834,6 +834,11 @@ service executes as built, since procmgr verified it.
   scope's rolling Issue, titled `<scope>: defects found by review`, until it is fixed, and a
   mitigation above holds only as far as those items leave it. The gaps below name those that leave
   this attacker the most.
+- procmgr does not count destroys in flight against the client that asks for them, as rule (3)
+  wants. The request worker that serves a `DESTROY_PROCESS`, `DESTROY_CHILD` or `DESTROY_JOB` runs
+  the teardowns itself, for a time that grows with the capabilities the processes held, and waits
+  for the teardowns already begun. So the destroys of one client can hold every request worker until
+  those teardowns end ([#2648](https://github.com/kottlerg/seraph/issues/2648)).
 - A session's compromised view service chooses which verified seal of the profile's leader runs.
   sessiond checks that its answer names the app and the entry asked for, and procmgr that the seal
   states that identifier and entry; the app's directory, the root pin and the seal hash are the view

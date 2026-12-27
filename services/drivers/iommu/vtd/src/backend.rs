@@ -28,13 +28,17 @@
 //! for a root change under translation, and every remapping entry not set
 //! since the adoption is made not present, or interrupt remapping turned off
 //! when devmgr set no table up again.
+//!
+//! A context or remapping entry is made not present by its low word alone,
+//! its high word left as it was: a unit may have read the low word present
+//! and the high word not yet, until the invalidation that follows completes.
 
 use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
 
 use driver_binding::resources::MAX_IOMMU_UNITS;
 use iommu_core::anchor::{self, Step};
-use iommu_core::table::TABLE_WORDS;
+use iommu_core::table::{self, TABLE_WORDS};
 use iommu_core::{Access, Backend, BackendError, Fault, RemapEntry, Start, UnitInfo};
 use iommu_vtd::queue::{self, Descriptor, QUEUE_ENTRIES};
 use iommu_vtd::regs::{self, Capability};
@@ -433,27 +437,13 @@ impl Vtd
         Err(BackendError::Timeout)
     }
 
-    /// Clear a two-word entry of the table page `table` at word `index`, the
-    /// low word (which holds the present bit) first, and flush it. The
-    /// stores are volatile, so they reach memory in that order.
-    /// [`BackendError::Invalid`], and nothing written, for an entry that does
-    /// not lie in the page.
+    /// Make the two-word entry of the table page `table` at word `index` not
+    /// present, by its low word alone, and flush it ([`table::clear_entry`]);
+    /// the caller invalidates it. [`BackendError::Invalid`], and nothing
+    /// written, for an entry that does not lie in the page.
     fn clear_entry(&mut self, table: u64, index: usize) -> Result<(), BackendError>
     {
-        let entry = entry_words(self.store.table(table), index).ok_or(BackendError::Invalid)?;
-        #[expect(
-            clippy::multiple_unsafe_ops_per_block,
-            reason = "every write is to one of the two words of `entry`, which lie in the table \
-                      page `entry` borrows exclusively"
-        )]
-        // SAFETY: both words lie in the table page `entry` borrows
-        // exclusively.
-        unsafe {
-            core::ptr::write_volatile(&raw mut entry[0], 0);
-            core::ptr::write_volatile(&raw mut entry[1], 0);
-        }
-        self.store.flush(table, word_offset(index), 16);
-        Ok(())
+        table::clear_entry(&mut self.store, table, index).ok_or(BackendError::Invalid)
     }
 
     /// Invalidate every unit's cached copy of remapping entry `handle`.
@@ -654,16 +644,7 @@ impl Vtd
     /// later store, flushed.
     fn store_word(&mut self, table: u64, word: usize, value: u64) -> Result<(), BackendError>
     {
-        let slot = self
-            .store
-            .table(table)
-            .get_mut(word)
-            .ok_or(BackendError::Invalid)?;
-        // SAFETY: `slot` is a word of a table page the store maps for the
-        // driver's life, borrowed exclusively.
-        unsafe { core::ptr::write_volatile(slot, value) };
-        self.store.written(table, word);
-        Ok(())
+        table::store_word(&mut self.store, table, word, value).ok_or(BackendError::Invalid)
     }
 
     /// Copy unit `unit`'s staged root table into its anchor by the
@@ -989,6 +970,13 @@ impl Backend for Vtd
                 .try_reserve_exact(words)
                 .map_err(|_| BackendError::OutOfMemory)?;
             touched.resize(words, 0);
+            // The dead instance may have made an entry not present and died
+            // before its invalidation completed, and an entry not present is
+            // written with no invalidation before it ([`Self::remap_set`]).
+            for unit in 0..self.units.len()
+            {
+                self.submit(unit, &[queue::iec_global()])?;
+            }
             self.touched = touched;
         }
         else
@@ -1021,7 +1009,11 @@ impl Backend for Vtd
     /// set opens no gap in a source's delivery. A present entry holding
     /// anything else is made not present, and every unit's cached copy
     /// invalidated, before its new contents are written, so no unit reads
-    /// an entry whose two words disagree ([`remap::update`]).
+    /// an entry whose two words disagree ([`remap::update`]). An entry not
+    /// present needs none: whatever made it so completed one, a dead
+    /// instance's clear by [`Self::remap_enable`]'s adoption of the table,
+    /// and one that timed out fails the remapping
+    /// ([`Service`](iommu_core::Service)).
     fn remap_set(&mut self, handle: u16, entry: RemapEntry) -> Result<(), BackendError>
     {
         let table = self.remap.ok_or(BackendError::Invalid)?;

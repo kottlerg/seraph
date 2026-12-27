@@ -24,11 +24,13 @@
 //! | 23 | vfsd, fs drivers (fatfs) |
 //! | 21 | svcmgr |
 //! | 20 | memmgr's compression worker |
-//! | ≤21 | svcmgr-launched services, per `.svc` recipe (crashd 20, logd 18, timed/pwrmgr 16, terminal/svctest/usertest 10, crasher 5), and what they spawn (the shell, at 5 from terminal) |
+//! | ≤21 | svcmgr-launched services, per `.svc` recipe (crashd 20, logd 18, timed/pwrmgr 16, sessiond/terminal/svctest 10, crasher 5) |
+//! | 5 | every session leader (the shell and usertest among them), which sessiond creates with a band ceiling of 5 |
 //!
 //! Levels for svcmgr-launched services live in their `.svc` recipes
-//! (`priority = ...` / `sched_max = ...`), not here — this module carries
-//! only the levels assigned by init, procmgr, devmgr, and vfsd directly.
+//! (`priority = ...` / `sched_max = ...`), and the session leaders' in
+//! sessiond (`LEADER_PRIORITY`), not here — this module carries only the
+//! levels assigned by init, procmgr, devmgr, and vfsd directly.
 
 /// Upper bound of the baseline `SchedControl` band init delegates to
 /// the spawn chain: init derives it, `[1, 28]`, from its root `[1, 30]` cap,

@@ -39,8 +39,8 @@ const RESUBSCRIBE_PAUSE: Duration = Duration::from_millis(10);
 
 /// How long logdisk waits for timed's answer to its one read of the wall
 /// clock, in milliseconds. timed answers nothing before devmgr has served the
-/// RTC's driver or timed's own bound on that has passed, which can be minutes
-/// when devmgr hangs, and no line reaches the disk meanwhile. A healthy boot
+/// RTC's driver or timed's own wait for that, a minute from each start of
+/// timed's, has passed, and no line reaches the disk meanwhile. A healthy boot
 /// under full emulation has the answer within about 11 s of its start, a third
 /// of the bound.
 const WALL_CLOCK_TIMEOUT_MS: u32 = 30_000;

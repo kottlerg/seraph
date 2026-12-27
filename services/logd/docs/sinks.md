@@ -677,19 +677,20 @@ format with that field ([logdisk](../../logdisk/README.md) § Configuration).
 - svcmgr's `log_sink` round carries in slot 6 the SEND of the `timed` publication, absent when no
   recipe provides `timed` ([service-definitions.md](../../svcmgr/docs/service-definitions.md) §
   `log_sink`).
-- A helper thread of logd calls `timed_labels::GET_WALL_TIME` once, with no bound, and stores the
-  boot wall offset, the wall time less the uptime of the same instant (`read_wall_clock`), then
-  deletes the SEND. timed answers from memory once it has read the RTC or given up on it, which
-  can take minutes while devmgr serves no RTC driver
-  ([services/timed/README.md](../../timed/README.md)); its own log calls are served by logd's owner
-  thread, which waits on no call of logd's, so the call cannot deadlock. Neither the owner thread
-  nor the main thread calls timed.
+- A helper thread of logd calls `timed_labels::GET_WALL_TIME`, with no bound, and stores the boot
+  wall offset, the wall time less the uptime of the same instant (`read_wall_clock`), then deletes
+  the SEND. timed answers from memory once it serves, which it does within about a minute of its
+  start, and answers `WALL_CLOCK_UNAVAILABLE` while devmgr has not served the RTC's driver
+  ([services/timed/README.md](../../timed/README.md)). So logd asks again after that answer, a
+  minute later and at most 10 times (`WALL_CLOCK_RETRIES`). timed's own log calls are served by
+  logd's owner thread, which waits on no call of logd's, so the call cannot deadlock. Neither the
+  owner thread nor the main thread calls timed.
 - On the answer, logd logs one notice line giving the wall time and the uptime it corresponds to,
   so every uptime in a capture converts:
   `[    3.201440] NOTICE [logd] wall clock 2026-11-25T09:01:11Z at uptime 3.201440`.
-  `WALL_CLOCK_UNAVAILABLE` leaves the offset unknown and logs that at notice
-  (`wall clock unavailable`); a failed call leaves it unknown and logs at warning. With no slot 6,
-  the offset stays unknown and nothing is logged.
+  The first `WALL_CLOCK_UNAVAILABLE` is logged at notice (`wall clock unavailable`), and the
+  offset stays unknown until a later ask has the time; a failed call leaves it unknown and logs at
+  warning. With no slot 6, the offset stays unknown and nothing is logged.
 - Until the offset is known, a sink that shows wall time shows uptime (console) or `-` (rfc5424).
   A restarted logd reads the offset again.
 - An external sink reads the offset from timed itself, through a `timed` seed of its own recipe,

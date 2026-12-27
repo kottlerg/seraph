@@ -1346,9 +1346,9 @@ virtio-blk while logd is down failed so. A hold keeps a lock's holders off the l
   start: sessiond, whose stop thread answers oomd.
 - **A server that a restart of logd waits on through a bounded call, and that logs before a
   reply,** opts in to the log sender at its start: virtio-blk, fatfs and vfsd, whose callers on
-  the path bound their calls (procmgr's file reads, svcmgr's walk). procmgr logs before a reply on
-  that path too, but svcmgr's create call to it has no bound, so its wait delays the restart and
-  cannot fail it; memmgr logs nothing
+  the path bound their calls (procmgr's file reads, svcmgr's walk), and procmgr, whose stop,
+  teardown and create the restart is made of
+  ([procmgr § Log sender](../../services/procmgr/README.md#log-sender)); memmgr logs nothing
   ([svcmgr restart protocol](../../services/svcmgr/docs/restart-protocol.md)).
 - **The server that restarts logd** opts in too: svcmgr, whose one thread for deaths, requests and
   timers would otherwise wait on the logd it is about to restart. It starts its sender once its

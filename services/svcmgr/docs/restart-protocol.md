@@ -774,9 +774,10 @@ twice. The one line
 written before the respawn is a first launch's death before its bootstrap
 request (§ Death detection), which init-logd, still serving the endpoint,
 receives. A line about another service that svcmgr logs while no logd receives waits in the queue
-and reaches the next instance under the time it was logged. procmgr writes a
-create's success lines after its reply, so the create of the new instance
-waits on none of them. svctest's
+and reaches the next instance under the time it was logged. procmgr's lines wait in its log sender's
+queue alike ([procmgr § Log sender](../../procmgr/README.md#log-sender)), so
+the stop and the teardown of the old instance and the create of the new one
+wait on none of them. svctest's
 `logd_restart` phase kills logd and checks both
 ([services/svctest/README.md](../../svctest/README.md)).
 

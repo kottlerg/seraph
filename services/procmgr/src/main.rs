@@ -128,9 +128,10 @@ fn bootstrap_from_init(creator_ep: u64, ipc_buf: *mut u64) -> Option<InitBootstr
 
 fn main() -> !
 {
-    // logd calls procmgr, so procmgr never waits on logd's window: a line
-    // logd refuses is dropped and counted (`services/logd/docs/ipc-interface.md`
-    // § Hold window).
+    // logd calls procmgr, so no thread of procmgr's waits on logd's window: a
+    // line logd refuses is dropped and counted
+    // (`services/logd/docs/ipc-interface.md` § Hold window), also when the log
+    // sender started below could not be.
     std::os::seraph::log::set_no_wait();
     std::os::seraph::log::register_name(b"procmgr");
     let startup = startup_info();
@@ -220,6 +221,12 @@ fn main() -> !
         std::os::seraph::log!(error: "reaper thread not started");
         syscall::thread_exit();
     }
+
+    // From here on procmgr's lines go through its log sender, so no request,
+    // stop or teardown waits on logd, whose restart is made of all three. Not
+    // earlier: each failure above ends procmgr with its line the last thing it
+    // does, which a queue would lose (README.md § Log sender).
+    std::os::seraph::log::send_from_thread();
 
     let pool = recv_pool::RecvPool::new(
         boot.service_ep,
@@ -3993,10 +4000,9 @@ fn discard_created(created: &process::CreateResult, ctx: &ProcmgrCtx, ipc_buf: *
 }
 
 /// Log a created child's image bias and its scheduling placement, after the
-/// create's reply: the creator then goes on while a line waits on logd, which
-/// matters when the child is logd's next instance, created while no logd
-/// receives, whose creator, svcmgr, would otherwise wait out the line's bound
-/// (`LOG_CALL_TIMEOUT_MS`) before it can start it. The bias line is the one a
+/// create's reply, so the creator waits on neither line, also when procmgr has
+/// no log sender and sends its lines as it logs them
+/// (`services/procmgr/README.md` § Log sender). The bias line is the one a
 /// debugger reads the image's placement from
 /// (`docs/userspace-memory-model.md` § Image Placement), and names the child,
 /// since concurrent creates interleave their lines; no `ProcessInfo`

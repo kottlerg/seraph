@@ -125,15 +125,9 @@ impl Drop for BadgeReservation<'_>
 /// request workers and its reaper share (`services/procmgr/README.md`
 /// § Concurrency). Every holder of the lock makes only syscalls that do not
 /// block on another process, and an IPC call is made after the lock is
-/// released, with two departures: a growth of procmgr's heap calls memmgr,
-/// and a log line calls logd, bounded at `LOG_CALL_TIMEOUT_MS`. memmgr does
-/// not call procmgr. logd does, from its main thread and its resync helper,
-/// but the owner thread that answers a log call calls no thread of logd's
-/// and no service but memmgr (`services/logd/docs/ipc-interface.md`
-/// § Owner thread), and procmgr's
-/// log lines never wait on logd's hold window (`set_no_wait` in `main`),
-/// so neither call waits on the lock; the checks every worker makes before
-/// each request log after the release.
+/// released, with one departure: a growth of procmgr's heap calls memmgr,
+/// which does not call procmgr. A log line calls nothing: procmgr's log
+/// sender sends it (`services/procmgr/README.md` § Log sender).
 ///
 /// The stop thread waits on `stops`, with the lock released, for a marked
 /// process to stop, and the teardown threads on `teardowns` for a teardown

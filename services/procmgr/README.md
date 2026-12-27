@@ -699,23 +699,10 @@ The shared state is behind these locks:
   other lock, and makes no IPC call, so a registration that replaces the queue never deletes a cap
   a forward is posting to. A forward's failure line is written after it is released.
 
-Under any of these locks, two IPC calls can still happen, each a departure from holding no lock
-across a call ([docs/ipc-design.md](../../docs/ipc-design.md) § Multi-threaded servers), stated
-where each lock is defined. A growth of procmgr's heap calls memmgr. A log line calls logd, bounded
-at `LOG_CALL_TIMEOUT_MS` (5 s), and at `LOG_CALL_UNANSWERED_TIMEOUT_MS` (10 ms) a call once
-procmgr's log calls have used up their patience with logd ([shared/log](../../shared/log/README.md)
-§ Bounds). memmgr calls no procmgr label. logd calls procmgr from its main thread and its resync
-helper, but the owner thread that answers a log call calls no thread of logd's and no service but
-memmgr ([services/logd/docs/ipc-interface.md](../logd/docs/ipc-interface.md) § Owner thread), and
-procmgr's log lines never wait on logd's hold window (`set_no_wait`), so neither call can wait on a
-lock procmgr holds. A logd that answers nothing, or every call late, can still stall the holders of
-a lock, and every worker that waits on it, for 5 s in all. Each call it answers within
-`LOG_CALL_PROMPT_MS` (1 s) lets it stall them a second more, and one message can take several calls
-(a notice of dropped lines before it, its sender's name again, the message again), so a logd that
-answers each just inside that second stalls them for up to 5 s a message, for every message. So the
-log lines of the checks every worker makes before each request (a crash service gone, a debugger
-gone) are written after their locks are released, and the locks are held across a log line only on
-paths that are not taken on every request.
+Under any of these locks, one IPC call can still happen, a departure from holding no lock across a
+call ([docs/ipc-design.md](../../docs/ipc-design.md) § Multi-threaded servers), stated where each
+lock is defined: a growth of procmgr's heap calls memmgr, which calls no procmgr label. A log line
+calls nothing: it is queued for the log sender (§ Log sender).
 
 The init-reap lock, then the death-set lock, is the only order in which two of them are held. The
 table lock is never held with the death-set lock: the reaper copies each pass's death events out
@@ -748,6 +735,26 @@ watch of a debugger or a dumper that is a thread other than its process's main t
 when it exits, and a crash service's death may not have reached the reaper yet. procmgr's stop of
 a process posts no death either ([docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Exit
 reason), so each teardown thread makes them after its teardown.
+
+---
+
+## Log sender
+
+A restart of logd is made of procmgr's work: svcmgr has it stop the dead instance, waits for the end
+of its teardown, and has it create the next one, all while no logd receives. procmgr therefore
+starts its log sender (`std::os::seraph::log::send_from_thread`,
+[runtime/ruststd/README.md](../../runtime/ruststd/README.md#log-sender) § Log sender) at its start,
+so no request, stop or teardown waits on logd, and no lock is held across a call to it: a line is
+queued, and the sender, a runtime thread, sends it, to the next instance when none receives. The
+lines before that are sent as they are logged, to init-logd: procmgr starts its sender once every
+step whose failure ends it has succeeded, since a queued line would be lost with it.
+
+A sender that cannot be started is not fatal: std says so once, and procmgr sends each line as it
+logs it. Its lines never wait on logd's hold window (`set_no_wait`), so a line then waits only for
+logd to answer, up to `LOG_CALL_TIMEOUT_MS` (5 s), whichever lock its thread holds; logd's owner
+thread, which answers, calls no thread of logd's and no service but memmgr
+([services/logd/docs/ipc-interface.md](../logd/docs/ipc-interface.md) § Owner thread), so the wait
+ends. svctest's `procmgr_log_sink_stopped` phase checks that procmgr answers while logd is stopped.
 
 ---
 

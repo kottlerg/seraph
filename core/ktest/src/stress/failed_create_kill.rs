@@ -22,11 +22,17 @@
 //!
 //! One `CSpace` with a single slot page is filled with copies of a Memory
 //! capability. Each of [`ROUNDS`] rounds starts a child bound to it on CPU 1,
-//! which loops an address-space create and a `CSpace` create that both fail
-//! with `OutOfMemory`, and flags the call it is inside. The controller, on CPU
-//! 0, waits until the child has been refused once, spins a varying few hundred
-//! iterations, and deletes the child's only Thread capability. A child that is
-//! gone with its flag set died inside, or just around, that call.
+//! which loops one create that fails with `OutOfMemory`, and flags when it is
+//! inside the call: the create of an address space in even rounds, that of a
+//! `CSpace` in odd ones. The controller, on CPU 0, waits until the child has
+//! been refused once, spins 0 to 255 iterations, and deletes the child's only
+//! Thread capability. A child that is gone with its flag set died inside, or
+//! just around, the call.
+//!
+//! A child makes one kind of create only, so which of the two a kill meets
+//! follows from the round and not from how fast the CPUs run: a child that
+//! alternated them would be inside the same one at every kill on a machine
+//! where the kill always comes sooner than the call returns.
 //!
 //! Required: no create returned anything but `OutOfMemory`; the kill landed
 //! inside each of the two calls in some round (the race armed); and once the
@@ -151,9 +157,13 @@ fn rounds(ctx: &TestContext) -> TestResult
         CELL,
         "stress::failed_create_kill: a create into a full CSpace did not return OutOfMemory",
     )?;
-    if aspace_kills == 0 || cspace_kills == 0
+    if aspace_kills == 0
     {
-        return Err("stress::failed_create_kill: no kill landed inside a create (never armed)");
+        return Err("stress::failed_create_kill: no kill landed inside an aspace create");
+    }
+    if cspace_kills == 0
+    {
+        return Err("stress::failed_create_kill: no kill landed inside a cspace create");
     }
     Ok(())
 }
@@ -176,10 +186,19 @@ fn fill(ctx: &TestContext, cs: u64) -> Result<u64, &'static str>
     Err("stress::failed_create_kill: the CSpace never filled")
 }
 
-/// One round: start a child in `cs`, wait for its first refusal, and delete
-/// it. Returns the call the child was flagged inside when it died.
+/// One round: start a child in `cs` that loops the create of round `n`, wait
+/// for its first refusal, and delete it. Returns the call the child was flagged
+/// inside when it died.
 fn round(ctx: &TestContext, cs: u64, memory: u64, n: u32) -> Result<u32, &'static str>
 {
+    let entry = if n.is_multiple_of(2)
+    {
+        aspace_child
+    }
+    else
+    {
+        cspace_child
+    };
     IN_CALL.store(NONE, Ordering::Release);
     REFUSED.store(0, Ordering::Release);
     let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs, 0, 0, 0)
@@ -192,7 +211,7 @@ fn round(ctx: &TestContext, cs: u64, memory: u64, n: u32) -> Result<u32, &'stati
     // SAFETY: the stack is this test's own `ChildStack`, on which no other
     // live thread runs (`ChildStack`'s rule): stress tests run one at a time,
     // and the round before deleted its child.
-    unsafe { spawn::configure_and_start_pinned(&child, child_entry, stack, memory, CHILD_CPU) }
+    unsafe { spawn::configure_and_start_pinned(&child, entry, stack, memory, CHILD_CPU) }
         .map_err(|_| "stress::failed_create_kill: start child failed")?;
     super::require_within(
         crate::scaled_bound(START_WAIT_US),
@@ -200,7 +219,7 @@ fn round(ctx: &TestContext, cs: u64, memory: u64, n: u32) -> Result<u32, &'stati
         || REFUSED.load(Ordering::Acquire) != 0,
     )?;
     // 0 to 255 spins (a multiplicative hash of the round), so the kill lands
-    // at varying points of the child's two calls.
+    // at varying points of the child's call.
     for _ in 0..(n.wrapping_mul(2_654_435_761) >> 24)
     {
         core::hint::spin_loop();
@@ -213,13 +232,22 @@ fn round(ctx: &TestContext, cs: u64, memory: u64, n: u32) -> Result<u32, &'stati
     Ok(IN_CALL.load(Ordering::Acquire))
 }
 
-/// Child: create an address space and a `CSpace` out of the Memory capability
+/// Child of an even round: create an address space out of the Memory capability
 /// `memory`, over and over, until killed.
-extern "C" fn child_entry(memory: u64) -> !
+extern "C" fn aspace_child(memory: u64) -> !
 {
     loop
     {
         refused(ASPACE, || cap_create_aspace(memory, NEW_ASPACE_PAGES));
+    }
+}
+
+/// Child of an odd round: create a `CSpace` out of the Memory capability
+/// `memory`, over and over, until killed.
+extern "C" fn cspace_child(memory: u64) -> !
+{
+    loop
+    {
         refused(CSPACE, || cap_create_cspace(memory, NEW_CSPACE_PAGES));
     }
 }

@@ -17,7 +17,7 @@
 //! **Cost.** A lookup searches one node a level in a fixed number of steps,
 //! each choosing its half by arithmetic rather than a branch, so its
 //! instructions depend on the tree's height alone: not on the key, on where the
-//! key lies, or on what else the index holds. The height is 1 up to [`FANOUT`]
+//! key lies, or on what else the index holds. The height is 1 below [`FANOUT`]
 //! keys, 2 for tens of thousands, and at most [`MAX_HEIGHT`]. Whoever chooses
 //! the keys therefore cannot make a lookup dear, and the index needs no secret
 //! to prevent it, so a lookup costs the same in every boot. An insert or a

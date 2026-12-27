@@ -4,7 +4,7 @@
 // services/svcmgr/svc-defs/src/stop.rs
 
 //! The eligibility rule of svcmgr's stop of a service
-//! (`stop_labels::STOP_CANDIDATE` on svcmgr's endpoint): which supervised
+//! (`stop_labels::STOP_CANDIDATE` on svcmgr's stop endpoint): which supervised
 //! services svcmgr stops for a stop-authority holder; the classes a
 //! `stop_source` recipe names; and the cursor of the lists svcmgr serves such
 //! a holder ([`ListCursor`]).
@@ -151,9 +151,9 @@ impl StopClass
 }
 
 /// The cursor of a `stop_labels::LIST_CANDIDATES` or a
-/// `svcmgr_labels::LIST_STOP_SOURCES` on svcmgr's endpoint: the table slot its
-/// page starts at. Its caller, a stop-authority holder svcmgr trusts less,
-/// chooses the word, so any value is a cursor.
+/// `svcmgr_labels::LIST_STOP_SOURCES` on svcmgr's stop endpoint: the table
+/// slot its page starts at. Its caller, a stop-authority holder svcmgr trusts
+/// less, chooses the word, so any value is a cursor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ListCursor(u64);
 

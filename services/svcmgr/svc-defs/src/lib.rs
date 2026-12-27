@@ -488,7 +488,7 @@ pub struct Definition
     /// a scan.
     pub shutdown_actuator: Option<ProvidedName>,
     /// `oom_stop = yes` lets svcmgr stop the service when a stop-authority
-    /// holder asks (`stop_labels::STOP_CANDIDATE` on svcmgr's endpoint),
+    /// holder asks (`stop_labels::STOP_CANDIDATE` on svcmgr's stop endpoint),
     /// routing the death through [`Definition::restart`]; svcmgr asks procmgr
     /// for a handle to its budget node, through which it reads the usage
     /// `stop_labels::LIST_CANDIDATES` reports. The parser rejects it on a

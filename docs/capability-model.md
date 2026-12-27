@@ -1349,10 +1349,11 @@ including the deleting thread itself, when it holds that last capability to its 
 `AddressSpace` (the delete then never returns to it, unless another thread's syscall still pins the
 object, in which case the stop follows when that syscall releases it, or an Mmio capability's object
 records a mapping into that `AddressSpace`, in which case the stop follows when that Mmio object is
-freed, see [Mmio](#mmio), or the capability came in a message, in which case the kernel's reaper
-stops the thread after the delete has returned, see [Auto-reclaim](#auto-reclaim)). The process's
-resources are reclaimed as their capability reference counts reach zero; an object another thread's
-syscall is still using is freed only once that syscall is done with it (see
+freed, see [Mmio](#mmio), or the capability came in a message or was derived from one that did, in
+which case the kernel's reaper stops the thread after the delete has returned, see
+[Auto-reclaim](#auto-reclaim)). The process's resources are reclaimed as their capability reference
+counts reach zero; an object another thread's syscall is still using is freed only once that syscall
+is done with it (see
 [capability-internals.md](../core/kernel/docs/capability-internals.md#storage-hybrid-radix-directory)
 § Storage: Hybrid Radix Directory and
 [thread-lifecycle-and-sleep.md](../core/kernel/docs/thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol)

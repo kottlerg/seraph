@@ -1358,9 +1358,10 @@ hardware-reduced ACPI with no fixed power button) checks it host-side:
    waiting in acpid's `WAIT_EVENT`, logs `power button: shutting down`, ends every session through
    sessiond's `END_SESSIONS` (sessiond logs `every session ended for shutdown`, pwrmgr `sessions
    ended: `) and powers off through acpid's `SLEEP(5)` (acpid logs `sleep: entering S5, PM1a_CNT=`).
-3. The test passes on those lines, awaited in order (acpid's press line and pwrmgr's `power button:
-   shutting down`, then sessiond's line, then pwrmgr's `sessions ended: `, then acpid's sleep
-   line), a QMP `SHUTDOWN` event whose reason is `guest-shutdown`, and QEMU's own exit.
+3. The test passes on those lines, a QMP `SHUTDOWN` event whose reason is `guest-shutdown`, and
+   QEMU's own exit. pwrmgr's `power button: shutting down`, sessiond's line, pwrmgr's `sessions
+   ended: ` and acpid's sleep line must come in that order; acpid's press line may come anywhere
+   before its sleep line, since acpid logs it while pwrmgr already runs the shutdown.
 
 See [xtask/README.md § The `shutdown` case](../xtask/README.md#the-shutdown-case) for the
 command and [services/acpid/README.md](../services/acpid/README.md) § Events for the event path.

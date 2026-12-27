@@ -1590,11 +1590,11 @@ path is. The QMP socket is `reboot.qmp` in the case's socket directory ([§ Case
 **Power button** (x86_64 only: QEMU's riscv64 `virt` machine has no fixed power button). Boots the
 current sysroot, and waits up to five minutes for acpid's `events armed` line and the terminal's
 READY line. It then presses the ACPI power button with QMP `system_powerdown` and waits on the same
-connection for QMP's `SHUTDOWN` event. It passes when acpid's `power button pressed` line and
-pwrmgr's `power button: shutting down` line, then sessiond's `every session ended for shutdown`
-line, then pwrmgr's `sessions ended: ` line, then acpid's `sleep: entering S5, PM1a_CNT=` line
-appear, in that order, within a minute of the press, the `SHUTDOWN` event's reason is
-`guest-shutdown`, and QEMU exits on its own within 30 seconds;
+connection for QMP's `SHUTDOWN` event. It passes when pwrmgr's `power button: shutting down` line,
+then sessiond's `every session ended for shutdown` line, then pwrmgr's `sessions ended: ` line,
+then acpid's `sleep: entering S5, PM1a_CNT=` line appear, in that order, within a minute of the
+press, with acpid's `power button pressed` line anywhere before the last, the `SHUTDOWN` event's
+reason is `guest-shutdown`, and QEMU exits on its own within 30 seconds;
 [docs/testing.md](../docs/testing.md#power-button-shutdown-case) § Power button says what the
 press runs through. The QMP socket is `power-button.qmp` in the case's socket directory
 ([§ Cases](#cases)).

@@ -121,7 +121,7 @@ impl IndexedDir
             return;
         };
         // The scan runs under the listing's bound, so a driver that names
-        // entries slowly holds svcmgr no longer than that.
+        // entries slowly holds svcmgr's main thread no longer than that.
         let scanned = bounded_file::persisted(|| {
             scan(fs::read_dir(self.dir)?, |entry| {
                 let name = entry.file_name_ref().as_encoded_bytes();

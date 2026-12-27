@@ -373,16 +373,21 @@ pub enum SyscallError
     QueueFull = -13,
     // -14 retired (`DmaUnsafe`, removed with `SYS_DMA_GRANT`); never reuse.
     /// The target object is not in the required state for this operation
-    /// (e.g. a running thread for `read_regs`/`write_regs`), or the
-    /// calling thread has no `IdleHalts` or `FairTicks` mark, or no
-    /// `LateTicks` cursor, on its CPU, the one the call queries, or no current
-    /// `LateTicks` record for `LATE_TICKS_SPAN`.
+    /// (e.g. a running thread for `read_regs`/`write_regs`), or the calling
+    /// thread has no `SystemInfoType::IdleHalts` or `SystemInfoType::FairTicks`
+    /// mark, or no `SystemInfoType::LateTicks` cursor, on its CPU, the one the
+    /// call queries, or no current `LateTicks` record for
+    /// `LATE_TICKS_SPAN`.
     InvalidState = -15,
     /// A blocking operation was cancelled: the thread was interrupted by an
     /// upcall, the notification, event queue, or wait set it was blocked on
     /// was destroyed, or, for a call, the server received again, or was
-    /// destroyed, before replying. The thread sees this as the return value of
-    /// its blocked syscall. `SYS_ASPACE_HOLD` also returns it when a hold of
+    /// destroyed, before replying. A receive returns it too when a capability
+    /// with the Receive right on its endpoint that a receive was made through
+    /// leaves its slot or is sent in a call, and others are left
+    /// (`docs/ipc-design.md` § Endpoints); a receiver that still holds the
+    /// right receives again. The thread sees this as the return value of its
+    /// blocked syscall. `SYS_ASPACE_HOLD` also returns it when a hold of
     /// its caller's own space reaches the caller while it waits (the hold it
     /// asked for is undone).
     /// `SYS_CAP_REVOKE` also returns it at its liveness backstop, and its entry
@@ -3700,7 +3705,7 @@ pub enum SystemInfoType
     /// the CPU idle (shared/bench/README.md § Idle halts).
     IdleHalts           = 15,
 
-    /// Raw retype debit of one Endpoint, in bytes: the 24-byte object
+    /// Raw retype debit of one Endpoint, in bytes: the 32-byte object
     /// wrapper, the 48-byte endpoint state, and the slot hints of the CPUs'
     /// parked-receiver tables, two bits for each CPU of the boot. Fixed for a
     /// boot, not across machines; the kernel rounds it up to its size class.

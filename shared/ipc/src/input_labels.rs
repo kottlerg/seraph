@@ -92,9 +92,9 @@ const _: () = core::assert!(
 ///
 /// # Errors
 ///
-/// [`Fault::Refused`] for a bare [`REQUEST_REFUSED`], [`Fault::Malformed`] for
-/// any other reply that is not such a batch; every capability the reply
-/// delivered is deleted first.
+/// [`Fault::Refused`] for the request gate's refusal ([`REQUEST_REFUSED`] with
+/// its reason), [`Fault::Malformed`] for any other reply that is not such a
+/// batch; every capability the reply delivered is deleted first.
 pub fn read_reply(reply: &IpcMessage) -> Result<&[[u64; 1]], Fault>
 {
     read_reply_with(reply, |cap| {
@@ -224,9 +224,12 @@ mod tests
             (batch(most + 1, &[]), Err(Fault::Malformed)),
             (batch(1, &[7, 8]), Err(Fault::Malformed)),
             (
-                IpcMessage::new(REQUEST_REFUSED),
+                IpcMessage::builder(REQUEST_REFUSED)
+                    .word(0, Refusal::WordCount.code())
+                    .build(),
                 Err(Fault::Refused(REQUEST_REFUSED)),
             ),
+            (IpcMessage::new(REQUEST_REFUSED), Err(Fault::Malformed)),
         ];
         for (msg, expected) in cases
         {

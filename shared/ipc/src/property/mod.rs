@@ -732,19 +732,29 @@ impl Deleted
 }
 
 /// The reply gate read `msg`, which it took no result from, as refused
-/// exactly when it is bare and its label a nonzero one of `refusals`, and
-/// deleted each capability it delivered once, in order.
+/// exactly when it carries no capability, its label is a nonzero one of
+/// `refusals`, and it carries no data word, or, for the request gate's
+/// refusal, one that is a reason from 1 to 5; and deleted each capability it
+/// delivered once, in order.
 fn carries_no_result(msg: &IpcMessage, refusals: &[u64], fault: Fault, deleted: &Deleted)
 {
-    let bare = msg.word_count() == 0 && msg.caps().is_empty();
-    let expected = if bare && msg.label != 0 && refusals.contains(&msg.label)
+    let shaped = if msg.label == REQUEST_REFUSED
     {
-        Fault::Refused(msg.label)
+        msg.word_count() == 1 && (1..=5).contains(&word_of(msg, 0))
     }
     else
     {
-        Fault::Malformed
+        msg.word_count() == 0
     };
+    let expected =
+        if shaped && msg.caps().is_empty() && msg.label != 0 && refusals.contains(&msg.label)
+        {
+            Fault::Refused(msg.label)
+        }
+        else
+        {
+            Fault::Malformed
+        };
     assert!(
         fault == expected,
         "a reply was refused for another reason than its own"

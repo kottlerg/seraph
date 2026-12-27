@@ -3622,10 +3622,10 @@ give, a `prove` job holds at most 449 s of harnesses by the times the weights we
 (`kani-fuzz.yml` run 50935159438 for app-manifest, devmgr-firmware and fatfs-parse, runs
 52101495159, 52127907292 and 52134516095 for ipc, and run 52123681298 for sessiond-config;
 `build-test` run 49823436782 for boot-firmware, elf and objsig, but run 50425469333 for objsig's two
-layout proofs of version 1): app-manifest's 1371 s in four shards of 314 to 389 s, boot-firmware's
-1380 s in four of 311 to 365 s, devmgr-firmware's 1685 s in five of 297 to 363 s, elf's 911 s in
+layout proofs of version 1): app-manifest's 1371 s in four shards of 333 to 369 s, boot-firmware's
+1380 s in four of 311 to 370 s, devmgr-firmware's 1685 s in five of 318 to 371 s, elf's 911 s in
 three of 281 to 325 s, fatfs-parse's 1261 s in three of 411 to 436 s, ipc's 9861 s in twenty-five of
-332 to 449 s, objsig's 2279 s in six of 361 to 409 s, and sessiond-config's 4580 s in twelve of 342
+332 to 449 s, objsig's 2279 s in six of 355 to 409 s, and sessiond-config's 4580 s in twelve of 342
 to 448 s. Each job adds about 1.5 minutes of setup and build. The whole set is 81 jobs, at most four
 side by side (`max-parallel` in `kani.yml`), an estimated 2 hours 20 minutes at the 6.9 minutes a
 job took in run 50601983086. Before the bound, the 19 jobs of `build-test` run 45811677579 took 22.5

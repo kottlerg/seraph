@@ -162,11 +162,13 @@ const _: () =
 /// capability minted on the endpoint (docs/capability-model.md § Per-session
 /// endpoint pattern). Replies `SUCCESS` with `data[0]` the session's id
 /// ([`SessionId`]); `INVALID_ARGUMENT` when the request carries fewer than
-/// three caps, a `caps[0]` that is no `RECEIVE` on an endpoint, or a `caps[1]`
-/// that is no `SEND|GRANT` on one; `TABLE_FULL` when vfsd holds its most
-/// sessions; `OUT_OF_MEMORY` when the session's record page cannot be charged
-/// to the node or mapped, its wait set or receive thread cannot be made, or
-/// vfsd's `CSpace` cannot be topped up; `IO_ERROR` when the receive side does
+/// three caps, a `caps[0]` that is no `RECEIVE` on an endpoint, a `caps[1]`
+/// that is no `SEND|GRANT` on one, or a `caps[2]` that is no handle to a live
+/// node; `TABLE_FULL` when vfsd holds its most sessions; `OUT_OF_MEMORY` when
+/// memmgr refuses the session's record page for memory or a limit of the node,
+/// the page cannot be mapped, the session's wait set or receive thread cannot be
+/// made, or vfsd's `CSpace` cannot be topped up; `IO_ERROR` when the call to
+/// memmgr fails or its reply carries no usable page, or the receive side does
 /// not join a wait set. A refused request's caps are deleted.
 pub const OPEN_SESSION: u64 = 20;
 
@@ -186,11 +188,13 @@ pub const END_SESSION: u64 = 21;
 /// [`MAX_ROOT_PATH`] or than the data words, or a path that is not absolute
 /// or holds an invalid component; `UNAUTHORIZED` for a path at or below
 /// `/data/owners`, which only [`OWNER_ROOT`] reaches; `NOT_FOUND` when no
-/// directory is at the path, the walk or the narrowing to the rights fails,
-/// or the session's endpoint to its driver cannot be made; `TABLE_FULL` when
-/// the session holds [`MAX_ANCHORS`] anchors, reaches the most drivers a
-/// session may and the path needs another, the driver serves its most
-/// per-session endpoints, or vfsd's `CSpace` cannot be topped up for the
+/// directory is at the path, the walk or the narrowing to the rights goes
+/// unanswered within vfsd's bound or fails otherwise than for want of
+/// resources, or the session's endpoint to its driver cannot be made;
+/// `TABLE_FULL` when the session holds [`MAX_ANCHORS`] anchors, reaches the
+/// most drivers a session may and the path needs another, the driver serves its
+/// most per-session endpoints or answers the walk or the narrowing
+/// `OutOfResources`, or vfsd's `CSpace` cannot be topped up for the
 /// anchor; `IO_ERROR` when the mint fails.
 pub const PATH_ROOT: u64 = 22;
 
@@ -928,12 +932,12 @@ mod proofs
     }
 
     /// Every session-minter request of up to 4 data words, on any badge, that
-    /// the table admits is read by `vfsd_labels::decode_minter` as
-    /// its badge's minter, or refused with one of the decoder's codes
-    /// (`property::vfsd::minter_request_decodes`). 4 words hold every request but
-    /// a `PATH_ROOT` path past its first word, whose longer paths, and the
-    /// read-back of each request as it was built, the fuzz target and the
-    /// host tests reach. The longest loop is the byte compare of the 4 data
+    /// the table admits is read by `vfsd_labels::decode_minter` as its badge's
+    /// minter and the fields it carries, or refused with its first fault's code
+    /// (`property::vfsd::minter_request_decodes`). 4 words hold every request
+    /// but a `PATH_ROOT` path past its first word, whose longer paths, and the
+    /// read-back of each request as it was built, the fuzz target and the host
+    /// tests reach. The longest loop is the byte compare of the 4 data
     /// words, 32 bytes, so an unwind bound of 40 covers it and the search of
     /// the 12 rows.
     #[kani::proof]

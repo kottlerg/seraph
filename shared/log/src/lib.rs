@@ -1603,7 +1603,8 @@ pub unsafe fn release_held(queue: &mut HeldQueue, ipc_buf: *mut u64)
 /// process's installed log cap at `pace`, then a line end when a dropped
 /// message cut the queued line, and empty the queue. Every call and sleep
 /// shares `span`; the messages left when it ends, and all of them on a zero
-/// cap or a null `ipc_buf`, are dropped and their lines counted.
+/// cap or a null `ipc_buf`, are dropped and their lines counted; so are those
+/// left when the calling thread's call deadline ends first.
 ///
 /// # Safety
 /// As for [`release_held`].
@@ -1621,8 +1622,7 @@ unsafe fn send_held<const BYTES: usize>(
         queue.clear();
         return;
     }
-    let left = || span.left_ms(now_us());
-    send_within(queue, left, &DROPPED, &TEXT_LINE, |msg, emitted_us| {
+    let send = |msg: &IpcMessage, emitted_us| {
         let sending = Sending {
             pace,
             owner: Owner::Library,
@@ -1632,16 +1632,21 @@ unsafe fn send_held<const BYTES: usize>(
         // SAFETY: ipc_buf is non-null (checked above), so the caller's
         // contract makes it this thread's registered IPC buffer page.
         let _ = unsafe { send_message(cap, msg, ipc_buf, sending, &mut 0) };
-    });
+    };
+    let clock = (now_us, time_left);
+    send_within(queue, span, clock, &DROPPED, &TEXT_LINE, send);
 }
 
 /// Send each message of `queue` through `send`, given its emit time, while
-/// `left_ms` gives any time, and empty the queue: the lines of the messages
-/// left are counted in `count`, and a line of `line` they would have ended is
-/// cut.
+/// `span` and the calling thread's call deadline leave any time
+/// ([`Span::rest_ms`], by `clock`: the time in microseconds since boot, and
+/// the time left of the deadline), and empty the queue: the lines of the
+/// messages left are counted in `count`, and a line of `line` they would have
+/// ended is cut.
 fn send_within<const BYTES: usize>(
     queue: &mut MessageQueue<BYTES>,
-    left_ms: impl Fn() -> u32,
+    span: Span,
+    (now_us, time_left): (impl Fn() -> u64, impl Fn() -> Option<Duration>),
     count: &AtomicU64,
     line: &TextLine,
     mut send: impl FnMut(&IpcMessage, u64),
@@ -1649,7 +1654,7 @@ fn send_within<const BYTES: usize>(
 {
     while !queue.is_empty()
     {
-        if left_ms() == 0
+        if span.rest_ms(now_us(), time_left()) == 0
         {
             count.fetch_add(queue.queued_lines(), Ordering::Relaxed);
             line.abandon();
@@ -3137,12 +3142,55 @@ mod tests
         let mut sent = 0;
         send_within(
             &mut queue,
-            || span.left_ms(receiver.now_us.get()),
+            span,
+            (|| receiver.now_us.get(), || None),
             &count,
             &line,
             |msg, _| {
                 sent += 1;
                 receiver.sleep(2500);
+                line.deliver(msg, &mut 0, |_| Outcome::Answered);
+            },
+        );
+        assert_eq!(sent, 2);
+        assert!(queue.is_empty());
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        assert_ne!(line.cut.load(Ordering::Relaxed), 0);
+    }
+
+    // Defect caught: the messages left when the thread's call deadline ends
+    // before the span each given to a call that is not made, and lost
+    // uncounted (svcmgr's flush of its queue within a bound of its own).
+    #[test]
+    fn a_queue_sent_at_once_ends_with_the_threads_call_deadline()
+    {
+        let mut queue = empty();
+        for line in [&b"one\n"[..], b"two", b" more\n", b"three\nfour\n"]
+        {
+            assert!(queue.push(&text(line), 1));
+        }
+        let (count, line) = (AtomicU64::new(0), TextLine::new());
+        let receiver = Receiver::new();
+        let span = receiver.span();
+        let deadline_us = receiver.now_us.get() + 2_000_000;
+        const { assert!(LOG_CALL_TIMEOUT_MS > 2000) };
+        let mut sent = 0;
+        send_within(
+            &mut queue,
+            span,
+            (
+                || receiver.now_us.get(),
+                || {
+                    Some(Duration::from_micros(
+                        deadline_us.saturating_sub(receiver.now_us.get()),
+                    ))
+                },
+            ),
+            &count,
+            &line,
+            |msg, _| {
+                sent += 1;
+                receiver.sleep(1000);
                 line.deliver(msg, &mut 0, |_| Outcome::Answered);
             },
         );

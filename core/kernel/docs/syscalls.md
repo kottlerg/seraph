@@ -3705,7 +3705,7 @@ pub enum SystemInfoType
     /// the CPU idle (shared/bench/README.md § Idle halts).
     IdleHalts           = 15,
 
-    /// Raw retype debit of one Endpoint, in bytes: the 24-byte object
+    /// Raw retype debit of one Endpoint, in bytes: the 32-byte object
     /// wrapper, the 48-byte endpoint state, and the slot hints of the CPUs'
     /// parked-receiver tables, two bits for each CPU of the boot. Fixed for a
     /// boot, not across machines; the kernel rounds it up to its size class.

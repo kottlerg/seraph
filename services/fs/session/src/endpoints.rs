@@ -224,31 +224,6 @@ impl<T> Endpoints<T>
         }
     }
 
-    /// Free every open slot, as the driver's unmount does: each slot and
-    /// value.
-    pub fn end_all(&mut self) -> Vec<(u16, T)>
-    {
-        let mut out = Vec::new();
-        for (index, held) in self.slots.iter_mut().enumerate()
-        {
-            if !matches!(held, Held::Open(..))
-            {
-                continue;
-            }
-            let (Ok(slot), Held::Open(_, value)) =
-                (u16::try_from(index), core::mem::replace(held, Held::Free))
-            else
-            {
-                continue;
-            };
-            if out.try_reserve(1).is_ok()
-            {
-                out.push((slot, value));
-            }
-        }
-        out
-    }
-
     /// How many slots are joining or open.
     #[must_use]
     pub fn count(&self) -> usize
@@ -326,22 +301,6 @@ mod tests
         assert_eq!(set_of(slot), usize::from(slot) / ENDPOINTS_PER_SET);
         let last = u16::try_from(MAX_SESSION_ENDPOINTS - 1).unwrap();
         assert!(set_of(last) < MAX_ENDPOINT_SETS);
-    }
-
-    // Defect caught: an unmount that leaves an open endpoint, or ends a
-    // joining one whose adder still holds it.
-    #[test]
-    fn end_all_frees_every_open_slot_alone()
-    {
-        let mut t = table();
-        let a = t.add(1, 10).unwrap();
-        let a = t.join(a);
-        let joining = t.add(2, 20).unwrap();
-        let ended = t.end_all();
-        assert_eq!(ended, vec![(a, 10)]);
-        assert_eq!(t.get(a), None);
-        assert_eq!(t.abandon(joining), Some(20));
-        assert_eq!(t.count(), 0);
     }
 
     // Defect caught: a tag that collides with the service endpoint's zero.

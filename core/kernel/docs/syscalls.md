@@ -902,10 +902,10 @@ is created by `SYS_CAP_CREATE_THREAD` (10), which takes capabilities to what the
 **What each type is carved as:**
 
 - **Endpoint.** The retype debit is `SYS_SYSTEM_INFO(EndpointRetypeBytes)`, fixed for a boot: the
-  24-byte object wrapper, the 48-byte endpoint state, and the slot hints of the CPUs'
+  32-byte object wrapper, the 48-byte endpoint state, and the slot hints of the CPUs'
   parked-receiver tables, two bits for each CPU of the boot, zeroed at creation
   ([ipc-internals.md](ipc-internals.md) § Object Structure). The kernel rounds it up to its size
-  class: the 128-byte bin up to 224 CPUs, the 512-byte bin up to 1760, and whole pages above.
+  class: the 128-byte bin up to 192 CPUs, the 512-byte bin up to 1728, and whole pages above.
 - **Event queue.** The retype debit is `event_queue_retype_bytes(size, observers)`: the ring, and
   one node per observer, live inline in the queue's retype slot. Each `SYS_CAP_BIND_DEATH` or
   `SYS_CAP_BIND_SOLE_REFERENCE` onto the queue holds one node while its binding lives; a queue that

@@ -1631,6 +1631,15 @@ const KEPT_SORT_BATCH_STEPS: u64 = 256;
 /// many nodes.
 pub(crate) const OBSERVER_BATCH_NODES: u64 = 64;
 
+/// Objects of one cascade a thread that did not size it tears down itself
+/// ([`LastRef::teardown`]), each in a time no client chooses. It covers the
+/// chains that one object leaves as a rule (a Memory object, the arena page
+/// that held its body, the Memory object that page was carved from), so what a
+/// delete or a merge gives back is back when the call returns, and it bounds
+/// the chains a client builds.
+#[cfg(not(test))]
+const IN_PLACE_OBJECTS: u32 = 8;
+
 /// The steps of a walk whose length a caller sizes, counted to say when the
 /// walk opens an [`interrupt_window`]: before each step that follows a full
 /// batch of `size` steps, so that the walk masks interrupts for at most
@@ -3405,10 +3414,11 @@ impl LastRef
 
     /// Free the object for a caller that did not size it: an object whose
     /// teardown is as long as its owner made it ([`Self::is_owner_sized`]) goes
-    /// to the reaper whole, and any other is torn down here
-    /// ([`dealloc_object_one`]), with every object that leaves unreferenced
-    /// going to the reaper, so a chain of them costs the caller its first link.
-    /// It may open interrupt windows.
+    /// to the reaper whole, and any other is torn down here, with what that
+    /// leaves unreferenced, by the same rule for each. A chain of such objects
+    /// is as long as its maker made it, so the first [`IN_PLACE_OBJECTS`] of
+    /// the cascade are torn down here and the rest go to the reaper. It opens
+    /// an interrupt window between two of them.
     ///
     /// An `Mmio`, `IoPort` or `Interrupt` object is always torn down here: a
     /// delete promises that the mappings and bindings made through the
@@ -3420,26 +3430,30 @@ impl LastRef
     #[cfg(not(test))]
     pub unsafe fn teardown(self)
     {
-        // SAFETY: refcount 0 (this type's meaning), no lock held (contract).
-        if unsafe { self.is_owner_sized() }
-        {
-            // SAFETY: refcount 0, exclusively owned (but for a `CSpace`
-            // wrapper's arena-page `owner` back-pointer and an
-            // `AddressSpace`'s bound threads, which the reaper allows); no lock
-            // is held.
-            unsafe { crate::cap::reaper::hand_over(self.obj) };
-            return;
-        }
-        let mut orphans = CascadeStack::new();
-        // SAFETY: refcount 0; nothing references the object; no lock held
-        // (contract).
-        unsafe { dealloc_object_one(self.obj, &mut orphans) };
-        while let Some(orphan) = orphans.pop()
-        {
-            // SAFETY: popped, so on no stack; an arm pushed it unreferenced
-            // (`CascadeStack::push`'s contract); no lock is held.
-            unsafe { crate::cap::reaper::hand_over(orphan) };
-        }
+        let mut in_place = 0u32;
+        let teardown = |obj, stack: &mut CascadeStack| {
+            let last = Self { obj };
+            // SAFETY: refcount 0: this object, or one an arm pushed
+            // unreferenced (`CascadeStack::push`'s contract). No lock is held
+            // (contract).
+            if in_place == IN_PLACE_OBJECTS || unsafe { last.is_owner_sized() }
+            {
+                // SAFETY: refcount 0, on no stack, and exclusively owned (but
+                // for a `CSpace` wrapper's arena-page `owner` back-pointer and
+                // an `AddressSpace`'s bound threads, which the reaper allows);
+                // no lock is held.
+                unsafe { crate::cap::reaper::hand_over(obj) };
+                return;
+            }
+            in_place = in_place.saturating_add(1);
+            // SAFETY: refcount 0; nothing references the object; no lock held
+            // (contract).
+            unsafe { dealloc_object_one(obj, stack) };
+        };
+        // No lock is held between two objects, and the caller runs where a
+        // window may open (contract); the queued ones are as across
+        // `dealloc_object`'s windows.
+        run_cascade(self.obj, teardown, interrupt_window);
     }
 
     /// Whether the object's teardown is as long as whoever filled it made it:

@@ -17,17 +17,24 @@
 //! both on CPU 0, whose second park on the endpoint takes its receive queue,
 //! where the first's holds the CPU's slot for the endpoint.
 //!
+//! A call that carries the capability ends its receives before the message is
+//! queued or handed over, and a receive made through it after that keeps the
+//! capability with its caller (core/kernel/docs/syscalls.md § `SYS_IPC_CALL`),
+//! so in that way the first receives again only once the call has returned.
+//!
 //! In a last case the controller deletes a capability to the endpoint without
 //! the Receive right: the receive stays parked, and takes the next call.
 //!
 //! The race of a receive that has not parked yet is
 //! `stress::receive_cap_race`. Runs on a single CPU.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use ipc::IpcMessage;
 use syscall::{
     MsgRegs, cap_create_endpoint, cap_create_notification, cap_create_thread, cap_delete,
     cap_derive, cap_move, cap_revoke, notification_send, notification_wait_timeout,
-    raw_ipc_call_timeout, raw_ipc_recv, raw_ipc_reply, thread_exit,
+    raw_ipc_call_timeout, raw_ipc_recv, raw_ipc_reply, thread_exit, thread_yield,
 };
 use syscall_abi::{RIGHTS_EP_RECEIVE, RIGHTS_EP_SEND, SYS_IPC_RECV, SyscallError};
 
@@ -92,6 +99,9 @@ const MAX_POLLS: u32 = 2000;
 const LABEL: u64 = 0x7186;
 
 static mut CHILD_STACKS: [ChildStack; CHILDREN] = [ChildStack::ZERO; CHILDREN];
+
+/// Set while a receiver whose receive ended may receive again.
+static AGAIN: AtomicBool = AtomicBool::new(true);
 
 /// The server's IPC buffer: its messages carry a capability.
 static mut SERVER_PAGE: IpcPage = IpcPage::ZERO;
@@ -195,7 +205,13 @@ fn take_out(ctx: &TestContext, way: Way, parent: u64, gone: u64) -> TestResult
         Way::Move => cap_move(gone, ctx.cspace_cap)
             .map(drop)
             .map_err(|_| "integration::receive_cap_gone: cap_move failed"),
-        Way::Call => carry(ctx, gone, 0),
+        Way::Call =>
+        {
+            AGAIN.store(false, Ordering::Release);
+            let carried = carry(ctx, gone, 0);
+            AGAIN.store(true, Ordering::Release);
+            carried
+        }
         Way::Reply => carry(ctx, 0, gone),
     }
 }
@@ -416,6 +432,10 @@ extern "C" fn receiver_entry(arg: u64) -> !
         if bit & (BIT_REFUSED | BIT_BAD) != 0
         {
             thread_exit()
+        }
+        while !AGAIN.load(Ordering::Acquire)
+        {
+            thread_yield().ok();
         }
     }
 }

@@ -381,7 +381,7 @@ pub fn thread_retype_bytes_funds_one_thread(ctx: &TestContext) -> TestResult
 }
 
 /// `system_info(EndpointRetypeBytes)` is what one endpoint creation consumes:
-/// the 72 bytes of the object wrapper and the endpoint's state, and a hint
+/// the 80 bytes of the object wrapper and the endpoint's state, and a hint
 /// byte for every four CPUs of the boot. A Memory cap of whole pages funds as
 /// many endpoints as the debit's size class fits in it, is left with nothing,
 /// and refuses one more.
@@ -396,9 +396,9 @@ pub fn endpoint_retype_bytes_funds_one_endpoint(ctx: &TestContext) -> TestResult
         .map_err(|_| "system_info(EndpointRetypeBytes) failed")?;
     let cpus = system_info(SystemInfoType::CpuCount as u64)
         .map_err(|_| "sysinfo::endpoint_retype_bytes: system_info(CpuCount) failed")?;
-    if Some(bytes) != cpus.div_ceil(4).checked_add(72)
+    if Some(bytes) != cpus.div_ceil(4).checked_add(80)
     {
-        return Err("system_info(EndpointRetypeBytes) is not 72 bytes and two bits per CPU");
+        return Err("system_info(EndpointRetypeBytes) is not 80 bytes and two bits per CPU");
     }
     crate::log_u64("EndpointRetypeBytes=", bytes);
     // The kernel's size classes: the 128- and 512-byte bins, whole pages

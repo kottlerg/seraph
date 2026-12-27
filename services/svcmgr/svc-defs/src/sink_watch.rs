@@ -54,7 +54,8 @@ pub const SINK_STEP_BOUND_MS: u64 = 12_000;
 /// gate before svcmgr kills it as hung, however its start advances. Set by
 /// the restart budget: `RESTART_BURST` kills, each this cap, one whole
 /// write of the kill's lines (`crate::emergency::PRINT_BOUND_MS`),
-/// [`SINK_DESTROY_BOUND_MS`] and the worst create, fit in one
+/// [`SINK_DESTROY_BOUND_MS`], the wait for the killed instance's teardown
+/// (`crate::launch_retry::RELEASE_BOUND_MS`) and the worst create, fit in one
 /// `RESTART_WINDOW_NS`, so a hang that persists ends the log sink down
 /// within `2 x RESTART_BURST - 1` kills (docs/limits.md).
 pub const SINK_START_CAP_MS: u64 = 13_000;
@@ -1747,12 +1748,13 @@ mod tests
     /// The longest, in milliseconds, from one hung instance's creation to
     /// the next's: the cap, one whole print (the report's, which can run past
     /// the cap, or the kill's, made only when the report was not), the
-    /// destroy's bound and the worst create.
+    /// destroy's bound, the wait for its teardown and the worst create.
     fn kill_ms() -> u64
     {
         SINK_START_CAP_MS
             + u64::from(crate::emergency::PRINT_BOUND_MS)
             + u64::from(SINK_DESTROY_BOUND_MS)
+            + crate::launch_retry::RELEASE_BOUND_MS
             + WORST_CREATE_MS
     }
 
@@ -1785,7 +1787,7 @@ mod tests
         use restart_budget::{RESTART_BURST, RESTART_WINDOW_NS};
 
         let kill_ms = kill_ms();
-        assert_eq!(kill_ms, 19_000);
+        assert_eq!(kill_ms, 19_500);
         assert!(
             u64::from(RESTART_BURST) * kill_ms < RESTART_WINDOW_NS / NS_PER_MS,
             "{RESTART_BURST} x {kill_ms} ms"

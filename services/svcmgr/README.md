@@ -231,7 +231,7 @@ mark through `std::os::seraph::CSpaceHeadroom`, whose rule
 [runtime/ruststd/README.md](../../runtime/ruststd/README.md) § CSpace slot headroom states: below
 `CSPACE_LOW_WATER` plus a page's slots, or a growth budget below a page, it funds the slot-page pool
 from memmgr for `CSPACE_TOPUP_SLOTS` ([`headroom.rs`](src/headroom.rs)). The mark is the slots one
-launch takes apart from its recipe's names, 42.
+launch takes apart from its recipe's names, 45.
 
 svcmgr holds it before each turn of its main loop and before it stores a `PUBLISH_ENDPOINT`'s
 capability, and, with a slot more for each name the recipe seeds or provides, before each launch,

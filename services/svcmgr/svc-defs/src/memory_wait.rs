@@ -214,6 +214,9 @@ pub enum CreateFailure
     /// answers too, or was not answered in time, or procmgr replied
     /// `IO_ERROR` (`crate::launch_retry`).
     NotRead,
+    /// procmgr had not torn the last instance down within
+    /// [`crate::launch_retry::RELEASE_BOUND_MS`] ([`CreateStep::Release`]).
+    NotReleased,
     /// Any other failure: a walk, a badge mint, a transport error, another
     /// procmgr refusal, a short reply, a step after the create.
     Other,
@@ -229,6 +232,7 @@ impl CreateFailure
         {
             Self::OutOfMemory => "out-of-memory",
             Self::NotRead => "not-read",
+            Self::NotReleased => "not-released",
             Self::Other => "other",
         }
     }
@@ -238,12 +242,26 @@ impl CreateFailure
     /// the word.
     fn read(text: &[u8]) -> Option<(Self, &[u8])>
     {
-        [Self::OutOfMemory, Self::NotRead, Self::Other]
-            .into_iter()
-            .find_map(|failure| {
-                let rest = text.strip_prefix(failure.word().as_bytes())?;
-                word_ends(rest).then_some((failure, rest))
-            })
+        [
+            Self::OutOfMemory,
+            Self::NotRead,
+            Self::NotReleased,
+            Self::Other,
+        ]
+        .into_iter()
+        .find_map(|failure| {
+            let rest = text.strip_prefix(failure.word().as_bytes())?;
+            word_ends(rest).then_some((failure, rest))
+        })
+    }
+
+    /// Whether svcmgr makes the create again after a delay
+    /// (`crate::launch_retry`): the file server or procmgr was slow, which
+    /// a later create can outlive.
+    #[must_use]
+    pub const fn retried_later(self) -> bool
+    {
+        matches!(self, Self::NotRead | Self::NotReleased)
     }
 }
 
@@ -268,6 +286,10 @@ pub struct CreateCause
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CreateStep
 {
+    /// procmgr had not posted the last instance's end within
+    /// [`crate::launch_retry::RELEASE_BOUND_MS`], so what that instance held
+    /// is not known to be back and none of the create's steps was made.
+    Release,
     /// svcmgr's `CSpace` had no headroom for the create and memmgr refused
     /// the memory to grow it, so none of its steps was made.
     Headroom,
@@ -377,6 +399,8 @@ const WALK_ERROR: &str = "walk error=";
 const CALL_ERROR: &str = "call error=";
 /// The text before procmgr's error label.
 const REFUSED_LABEL: &str = "create label=0x";
+/// The teardown of the last instance.
+const RELEASE: &str = "release";
 /// The hold of svcmgr's `CSpace` headroom.
 const HEADROOM: &str = "headroom";
 /// The step before the walk.
@@ -405,7 +429,8 @@ impl CreateCause
     /// walk refused for want of memory and svcmgr's own headroom refused;
     /// [`CreateFailure::NotRead`] for a walk that answered an I/O error or
     /// was not answered in time, and for procmgr's `IO_ERROR`, its failed
-    /// read of the file; [`CreateFailure::Other`] for every other.
+    /// read of the file; [`CreateFailure::NotReleased`] for a last instance
+    /// not torn down; [`CreateFailure::Other`] for every other.
     #[must_use]
     pub const fn failure(self) -> CreateFailure
     {
@@ -416,6 +441,7 @@ impl CreateCause
             | CreateStep::Headroom => CreateFailure::OutOfMemory,
             CreateStep::Walk(error) if error.unread() => CreateFailure::NotRead,
             CreateStep::Refused(ipc::procmgr_errors::IO_ERROR) => CreateFailure::NotRead,
+            CreateStep::Release => CreateFailure::NotReleased,
             CreateStep::Prepare
             | CreateStep::Walk(_)
             | CreateStep::Call(_)
@@ -477,6 +503,10 @@ impl CreateCause
             })?;
             (CreateStep::Refused(label), rest)
         }
+        else if let Some(rest) = text.strip_prefix(RELEASE.as_bytes())
+        {
+            (CreateStep::Release, rest)
+        }
         else if let Some(rest) = text.strip_prefix(HEADROOM.as_bytes())
         {
             (CreateStep::Headroom, rest)
@@ -499,12 +529,14 @@ impl core::fmt::Display for CreateCause
 {
     /// `step=<step> elapsed_ms=<ms>`, `<step>` one of `walk error=<error>`
     /// (`timed-out`, `io`, `out-of-memory` or `failed`), `call error=<code>`,
-    /// `create label=0x<label>`, `headroom`, `prepare` and `start`.
+    /// `create label=0x<label>`, `release`, `headroom`, `prepare` and
+    /// `start`.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
     {
         f.write_str(STEP)?;
         match self.step
         {
+            CreateStep::Release => f.write_str(RELEASE)?,
             CreateStep::Headroom => f.write_str(HEADROOM)?,
             CreateStep::Prepare => f.write_str(PREPARE)?,
             CreateStep::Walk(error) => write!(f, "{WALK_ERROR}{}", error.word())?,
@@ -1551,9 +1583,13 @@ mod tests
     // Each step a create can fail at, with its text on the waited line: the
     // line names the failure's class first, which the restart path decided
     // on, then the step, how it failed, and when.
-    fn causes() -> [(CreateCause, &'static str); 13]
+    fn causes() -> [(CreateCause, &'static str); 14]
     {
         [
+            (
+                cause(CreateStep::Release, 500),
+                "not-released step=release elapsed_ms=500",
+            ),
             (
                 WALK_OUT_OF_MEMORY,
                 "out-of-memory step=walk error=out-of-memory elapsed_ms=2",
@@ -1635,6 +1671,17 @@ mod tests
         }
     }
 
+    // The binary not read and the last instance not torn down are what a later
+    // create can outlive; memory has a wait of its own, and nothing else ends.
+    #[test]
+    fn a_slow_file_server_or_teardown_is_retried_later()
+    {
+        assert!(CreateFailure::NotRead.retried_later());
+        assert!(CreateFailure::NotReleased.retried_later());
+        assert!(!CreateFailure::OutOfMemory.retried_later());
+        assert!(!CreateFailure::Other.retried_later());
+    }
+
     // A walk that answered an I/O error or was not answered in time, and
     // procmgr's IO_ERROR, are the binary not read; procmgr's OUT_OF_MEMORY and
     // svcmgr's own headroom refused are the want of memory; every other step and error is another failure.
@@ -1645,6 +1692,7 @@ mod tests
             (OUT_OF_MEMORY, CreateFailure::OutOfMemory),
             (WALK_OUT_OF_MEMORY, CreateFailure::OutOfMemory),
             (cause(CreateStep::Headroom, 0), CreateFailure::OutOfMemory),
+            (cause(CreateStep::Release, 0), CreateFailure::NotReleased),
             (OTHER, CreateFailure::Other),
             (
                 cause(CreateStep::Walk(WalkError::Io), 0),

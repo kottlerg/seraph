@@ -1038,7 +1038,8 @@ pub(crate) fn slot_identity_reply_holds(msg: &IpcMessage)
 /// with `IDENTITY_RECORDED` among flags inside `IDENTITY_FLAGS`, a record,
 /// exactly when a root scope reads at words 1 to 5
 /// ([`procmgr::root_scope_read`]), the identifier's name block at word 6 and
-/// the entry's at the word after it ([`block_at`]). It refuses every other
+/// the entry's at the word after it ([`block_at`]). The reply ends with the
+/// entry's block, or in the other states with word 0. It refuses every other
 /// reply. Returns what was read, for the round trip.
 pub(crate) fn slot_identity_decoded(reply: &IpcMessage) -> Option<SlotIdentity<'_>>
 {
@@ -1046,14 +1047,18 @@ pub(crate) fn slot_identity_decoded(reply: &IpcMessage) -> Option<SlotIdentity<'
     let flags = u64::from(byte(head, 1));
     let names = block_at(reply, 6, CREATE_APP_IDENTIFIER_MAX).and_then(|identifier| {
         let at = identifier.len().div_ceil(WORD).saturating_add(7);
-        Some((identifier, block_at(reply, at, CREATE_APP_ENTRY_MAX)?))
+        let entry = block_at(reply, at, CREATE_APP_ENTRY_MAX)?;
+        let end = at
+            .saturating_add(1)
+            .saturating_add(entry.len().div_ceil(WORD));
+        (reply.words().len() == end).then_some((identifier, entry))
     });
     let state = Some(byte(head, 0)).filter(|&state| {
         one_entry(reply.label)
             && head >> 16 == 0
             && match state
             {
-                0..=2 => flags == 0,
+                0..=2 => flags == 0 && reply.words().len() == 1,
                 3 =>
                 {
                     flags & IDENTITY_RECORDED != 0

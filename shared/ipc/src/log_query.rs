@@ -960,12 +960,12 @@ impl<'a> SlotIdentity<'a>
     }
 
     /// The identity a [`QUERY_SLOT_IDENTITY`] reply carries. `None` for a
-    /// refusal, a reply of another count, an unknown state, a state word with
-    /// bits set past the flags or flags on a state other than recorded, flags
-    /// that lack `IDENTITY_RECORDED` or hold a bit outside
-    /// `IDENTITY_FLAGS`, a root scope that does not decode
-    /// ([`RootScope::decode`]), or name blocks that do not
-    /// (`crate::name_block`).
+    /// refusal, a reply of another count or of other words than its state
+    /// carries, an unknown state, a state word with bits set past the flags
+    /// or flags on a state other than recorded, flags that lack
+    /// `IDENTITY_RECORDED` or hold a bit outside `IDENTITY_FLAGS`, a root
+    /// scope that does not decode ([`RootScope::decode`]), or name blocks
+    /// that do not (`crate::name_block`).
     #[must_use]
     pub fn decode(reply: &'a IpcMessage) -> Option<Self>
     {
@@ -973,17 +973,18 @@ impl<'a> SlotIdentity<'a>
         {
             return None;
         }
-        let head = reply.word(0);
+        let (&head, rest) = reply.words().split_first()?;
         if head >> 16 != 0
         {
             return None;
         }
         let flags = head >> 8;
+        let bare = flags == 0 && rest.is_empty();
         match head & 0xFF
         {
-            SLOT_IDENTITY_PENDING if flags == 0 => Some(Self::Pending),
-            SLOT_IDENTITY_UNKNOWN if flags == 0 => Some(Self::Unknown),
-            SLOT_IDENTITY_NONE if flags == 0 => Some(Self::NoApp),
+            SLOT_IDENTITY_PENDING if bare => Some(Self::Pending),
+            SLOT_IDENTITY_UNKNOWN if bare => Some(Self::Unknown),
+            SLOT_IDENTITY_NONE if bare => Some(Self::NoApp),
             SLOT_IDENTITY_RECORDED
                 if flags & IDENTITY_RECORDED != 0 && flags & !IDENTITY_FLAGS == 0 =>
             {
@@ -993,7 +994,10 @@ impl<'a> SlotIdentity<'a>
                 let entry_at =
                     (SLOT_IDENTITY_NAMES_WORD + 1).saturating_add(identifier.len().div_ceil(8));
                 let entry = crate::name_block(reply, entry_at, CREATE_APP_ENTRY_MAX)?;
-                Some(Self::Recorded {
+                let end = entry_at
+                    .saturating_add(1)
+                    .saturating_add(entry.len().div_ceil(8));
+                (reply.word_count() == end).then_some(Self::Recorded {
                     flags,
                     root,
                     identifier,
@@ -1580,7 +1584,8 @@ mod tests
 
     // Defect caught: a slot identity whose state, flags, root or names are
     // read back otherwise than written, a recorded state read without its
-    // record flag, or flags read on a state that carries none.
+    // record flag, flags read on a state that carries none, or a reply without
+    // its state word read as pending, or taken with a word its state lacks.
     #[test]
     fn a_slot_identity_round_trips_in_each_state()
     {
@@ -1611,6 +1616,12 @@ mod tests
         {
             let reply = identity.reply().unwrap();
             assert_eq!(SlotIdentity::decode(&reply), Some(identity));
+            let more = [reply.words(), &[0]].concat();
+            for words in [&[][..], &more[..more.len() - 2], &more]
+            {
+                let bad = IpcMessage::builder(reply.label).words(0, words).build();
+                assert_eq!(SlotIdentity::decode(&bad), None, "{} words", words.len());
+            }
         }
         let unflagged = SlotIdentity::Recorded {
             flags: IDENTITY_INTERPRETED,

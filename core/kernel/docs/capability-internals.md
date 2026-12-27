@@ -990,9 +990,9 @@ When a slot is cleared (for example by deletion, revocation, or the teardown of 
 it) or a kernel-internal owner releases its reference, the reference count is decremented. When it
 reaches zero, the object's bytes are returned to the Memory object it was retyped from
 (`retype_free`). Apart from a never-published body that a failed memory split or a failed
-`SYS_CAP_CREATE` or `SYS_CAP_CREATE_THREAD` insert rolls back at its initial count, this is the only
-mechanism by
-which kernel objects are freed — there is no explicit "destroy" syscall (see
+`SYS_CAP_CREATE_THREAD` insert rolls back at its initial count, this is the only mechanism by which
+kernel objects are freed: a failed `SYS_CAP_CREATE` insert drops the creator's reference and then
+frees the object like any other — there is no explicit "destroy" syscall (see
 [docs/capability-model.md](../../../docs/capability-model.md) § Auto-reclaim). A holder reads
 whether the count holds anything beyond its own slot with `SYS_CAP_INFO`'s `CAP_INFO_SOLE_REFERENCE`
 ([syscalls.md](syscalls.md#sys_cap_info-36) § `SYS_CAP_INFO`).

@@ -41,22 +41,19 @@ use syscall_abi::SyscallError;
 /// committed and the waiters woken. A stop or a continue that took effect is
 /// posted to the process's observers that asked for them at its commit,
 /// under the lock, so each receives them in the order of the transitions,
-/// and none after the end, which takes the observers out with the entry.
+/// and none after the process's last stop (`crate::endings`).
 ///
-/// A process a destroy has marked is refused every event but a capture's
-/// end, which commits to it, so the capture's hold is released. An event in
-/// flight across the process's end finds no entry in flight at its commit:
-/// it releases a hold its call made, and answers [`Outcome::Ended`].
+/// A process a destroy has marked, or one that ended, is refused every event
+/// ([`Outcome::Ended`]): its last stop takes over the hold that stands, so
+/// the end of the capture or the dump it stands for releases nothing. An event
+/// in flight across the mark commits, and that stop waits for its commit; no
+/// teardown takes the entry before.
 pub fn transition(tables: &Tables, badge: u64, event: HoldEvent, aspace: Option<u64>) -> Outcome
 {
-    let ends_capture = event == HoldEvent::CaptureEnds;
     let mut state = tables.lock();
     loop
     {
-        let Some(entry) = state
-            .table
-            .find_mut_by_badge(badge)
-            .filter(|e| ends_capture || !e.doomed)
+        let Some(entry) = state.table.find_mut_by_badge(badge).filter(|e| !e.doomed)
         else
         {
             return Outcome::Ended;
@@ -92,23 +89,14 @@ pub fn transition(tables: &Tables, badge: u64, event: HoldEvent, aspace: Option<
         let cap = aspace.unwrap_or_else(|| copy.cap());
         let answer = kernel_call(call, cap);
         let mut state = tables.lock();
-        let outcome = if let Some(entry) = state
+        let outcome = state
             .table
-            .find_mut_by_badge(badge)
-            .filter(|e| e.holds.in_flight())
-        {
-            let outcome = entry.holds.commit(event, call, answer);
-            post_transition(entry, outcome);
-            outcome
-        }
-        else
-        {
-            if (call, answer) == (KernelCall::Hold, KernelAnswer::Made)
-            {
-                let _ = syscall::aspace_release(cap);
-            }
-            Outcome::Ended
-        };
+            .entry_mut(badge)
+            .map_or(Outcome::Ended, |entry| {
+                let outcome = entry.holds.commit(event, call, answer);
+                post_transition(entry, outcome);
+                outcome
+            });
         drop(state);
         tables.notify_holds();
         return outcome;
@@ -453,33 +441,11 @@ pub fn handle_stop_or_continue(tables: &Tables, badge: u64, event: HoldEvent) ->
     transition(tables, badge, event, None).code()
 }
 
-/// How an `INTERRUPT` was served ([`handle_interrupt`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Interrupted
-{
-    /// The outcome word of a `SUCCESS`, `INTERRUPT_POSTED` or
-    /// `INTERRUPT_DEFAULT_APPLIED`; or the code of a refusal.
-    pub answer: Result<u64, u64>,
-    /// Whether its default destroyed a process, of a job a refusal answers
-    /// too.
-    pub destroyed: bool,
-}
-
-impl Interrupted
-{
-    /// Refused with `code`, no process destroyed.
-    const fn refused(code: u64) -> Self
-    {
-        Self {
-            answer: Err(code),
-            destroyed: false,
-        }
-    }
-}
-
 /// Handle `INTERRUPT` on the process the handle names
 /// (`services/procmgr/docs/ipc-interface.md` § Label 43: `INTERRUPT`); the
 /// request gate admitted it with two words and no cap.
+///
+/// Returns the outcome word, `INTERRUPT_POSTED` or `INTERRUPT_DEFAULT_APPLIED`.
 ///
 /// Under the table lock the code is queued on the process's event queue
 /// (`process_table::events`) and posted to its main thread as an
@@ -491,9 +457,9 @@ impl Interrupted
 /// thread not running) or otherwise applies the request's default, after the
 /// lock: the stop as `STOP` makes it, its cause the interrupt
 /// ([`StopCause::Interrupted`]), or the destroy as `DESTROY_PROCESS` makes
-/// it, its end the interrupt's (`process::destroy_interrupted`). An upcall
-/// already pending (`QueueFull`) leaves the code queued for the process's
-/// handler to take.
+/// it, its end the interrupt's (`endings::destroy_interrupted`), the process
+/// stopped by the return. An upcall already pending (`QueueFull`) leaves the
+/// code queued for the process's handler to take.
 ///
 /// On a handle naming a job (`job`, its id), the interrupt is made on each
 /// member no destroy has marked, as on one process, and the reply's outcome
@@ -501,66 +467,55 @@ impl Interrupted
 /// `INTERRUPT_POSTED`. A member that ended meanwhile is passed over, and one
 /// whose default failed leaves the rest to be interrupted; its code, the first
 /// one, is then the answer, and `INVALID_BADGE` when no member was left to
-/// interrupt ([`MemberAnswers::interrupt`]).
-pub fn handle_interrupt(
-    req: &Request<'_>,
-    job: Option<u64>,
-    tables: &Tables,
-    memmgr_ep: u64,
-    ipc_buf: *mut u64,
-) -> Interrupted
+/// interrupt ([`MemberAnswers::interrupt`]). A member the default destroys is
+/// stopped by the stop thread, as `DESTROY_JOB`'s are, so a job's members
+/// occupy the worker for no kernel hold each.
+///
+/// # Errors
+/// The code of the refusal.
+pub fn handle_interrupt(req: &Request<'_>, job: Option<u64>, tables: &Tables) -> Result<u64, u64>
 {
-    let Some(request) = InterruptRequest::decode(req.message())
-    else
-    {
-        return Interrupted::refused(procmgr_errors::INVALID_ARGUMENT);
-    };
+    let request =
+        InterruptRequest::decode(req.message()).ok_or(procmgr_errors::INVALID_ARGUMENT)?;
     let Some(job) = job
     else
     {
-        return interrupt_one(req.badge(), request, tables, memmgr_ep, ipc_buf);
+        let answer = interrupt_one(req.badge(), request, tables);
+        if request.default == InterruptDefault::Destroy
+        {
+            // Nothing unless the default marked it.
+            crate::endings::stop_process(tables, req.badge());
+        }
+        return answer;
     };
-    let members = tables.lock().table.job_members(job);
-    let members = match members
-    {
-        Ok(members) => members,
-        Err(code) => return Interrupted::refused(code),
-    };
+    let members = tables.lock().table.job_members(job)?;
     let mut outcome = INTERRUPT_POSTED;
-    let mut destroyed = false;
     let mut answers = MemberAnswers::default();
     for member in members
     {
-        let one = interrupt_one(member, request, tables, memmgr_ep, ipc_buf);
-        if one.answer == Ok(INTERRUPT_DEFAULT_APPLIED)
+        let answer = interrupt_one(member, request, tables);
+        if answer == Ok(INTERRUPT_DEFAULT_APPLIED)
         {
             outcome = INTERRUPT_DEFAULT_APPLIED;
         }
-        destroyed |= one.destroyed;
-        answers.add(one.answer.err().unwrap_or(procmgr_errors::SUCCESS));
+        answers.add(answer.err().unwrap_or(procmgr_errors::SUCCESS));
     }
-    Interrupted {
-        answer: answers.interrupt().map(|()| outcome),
-        destroyed,
-    }
+    answers.interrupt().map(|()| outcome)
 }
 
 /// Make the `INTERRUPT` `request` on the one process `badge` names, as
 /// [`handle_interrupt`] describes.
-fn interrupt_one(
-    badge: u64,
-    request: InterruptRequest,
-    tables: &Tables,
-    memmgr_ep: u64,
-    ipc_buf: *mut u64,
-) -> Interrupted
+///
+/// # Errors
+/// The code of the refusal.
+fn interrupt_one(badge: u64, request: InterruptRequest, tables: &Tables) -> Result<u64, u64>
 {
     let posted = {
         let mut state = tables.lock();
         let Some(entry) = state.table.find_mut_by_badge(badge).filter(|e| !e.doomed)
         else
         {
-            return Interrupted::refused(procmgr_errors::INVALID_BADGE);
+            return Err(procmgr_errors::INVALID_BADGE);
         };
         entry.events.push(request.code);
         let posted = syscall::thread_post_upcall(
@@ -577,52 +532,41 @@ fn interrupt_one(
         {}
         Err(e) if e == SyscallError::QueueFull as i64 =>
         {}
-        Err(_) => return apply_default(badge, request, tables, memmgr_ep, ipc_buf),
+        Err(_) => return apply_default(badge, request, tables),
     }
-    Interrupted {
-        answer: Ok(INTERRUPT_POSTED),
-        destroyed: false,
-    }
+    Ok(INTERRUPT_POSTED)
 }
 
 /// Apply the default of the `INTERRUPT` `request` to the process `badge`
 /// names, whose main thread could not take its upcall.
-fn apply_default(
-    badge: u64,
-    request: InterruptRequest,
-    tables: &Tables,
-    memmgr_ep: u64,
-    ipc_buf: *mut u64,
-) -> Interrupted
+///
+/// # Errors
+/// The code of the refusal.
+fn apply_default(badge: u64, request: InterruptRequest, tables: &Tables) -> Result<u64, u64>
 {
-    let applied = Interrupted {
-        answer: Ok(INTERRUPT_DEFAULT_APPLIED),
-        destroyed: request.default == InterruptDefault::Destroy,
-    };
     match request.default
     {
-        InterruptDefault::None => applied,
+        InterruptDefault::None =>
+        {}
         InterruptDefault::Stop =>
         {
             let event = HoldEvent::Stop(StopCause::Interrupted(request.code));
             match transition(tables, badge, event, None).code()
             {
-                procmgr_errors::SUCCESS => applied,
-                code => Interrupted::refused(code),
+                procmgr_errors::SUCCESS =>
+                {}
+                code => return Err(code),
             }
         }
         InterruptDefault::Destroy =>
         {
-            if crate::process::destroy_interrupted(badge, request.code, memmgr_ep, ipc_buf, tables)
+            if !crate::endings::destroy_interrupted(badge, request.code, tables)
             {
-                applied
-            }
-            else
-            {
-                Interrupted::refused(procmgr_errors::INVALID_BADGE)
+                return Err(procmgr_errors::INVALID_BADGE);
             }
         }
     }
+    Ok(INTERRUPT_DEFAULT_APPLIED)
 }
 
 /// Handle `TAKE_EVENTS` on the sender's own cap: take its event queue's codes
@@ -641,11 +585,10 @@ pub fn handle_take_events(badge: u64, tables: &Tables) -> Result<TakenEvents, u6
 }
 
 /// Handle `EXIT_AS` on the sender's own cap: end the sender with the cause
-/// and code it states (`process::exit_as`;
+/// and code it states (`endings::exit_as`;
 /// `services/procmgr/docs/ipc-interface.md` § Label 48: `EXIT_AS`). Returns
 /// the reply code, which reaches no caller once the sender ended.
-pub fn handle_exit_as(req: &Request<'_>, tables: &Tables, memmgr_ep: u64, ipc_buf: *mut u64)
--> u64
+pub fn handle_exit_as(req: &Request<'_>, tables: &Tables) -> u64
 {
     let Some(request) = ExitAsRequest::decode(req.message())
     else
@@ -656,7 +599,7 @@ pub fn handle_exit_as(req: &Request<'_>, tables: &Tables, memmgr_ep: u64, ipc_bu
         reason: request.exit_reason(),
         observed: request.observed(),
     };
-    if crate::process::exit_as(req.badge(), end, memmgr_ep, ipc_buf, tables)
+    if crate::endings::exit_as(req.badge(), end, tables)
     {
         procmgr_errors::SUCCESS
     }

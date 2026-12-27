@@ -269,8 +269,8 @@ impl ViewRounds
 /// End what sessiond holds of a session's view service, `view`: destroy
 /// it, delete the leader's root and the resolver, revoke and delete its
 /// four endpoints' originals, so every capability made from them dies,
-/// wherever it went, and release the session-scratch node, whose charges the
-/// view service's end gave back.
+/// wherever it went, and release the session-scratch node, whose charges go
+/// back with the view service's teardown, which can follow the release.
 pub fn end(view: &ViewCaps)
 {
     if view.handle != 0

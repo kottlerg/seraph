@@ -835,7 +835,7 @@ mod tests
             table.install_round(ROOT, CHILD, &open(41, 0, 0)).err(),
             Some(UNAUTHORIZED)
         );
-        let _ = table.take_ended(MID, |_| {}).unwrap();
+        let _ = crate::tests::end_and_take(&mut table, MID);
         assert_eq!(table.find_by_badge(CHILD).unwrap().parent, ROOT);
         assert_eq!(
             table.install_round(ROOT, CHILD, &Round::Commit).err(),

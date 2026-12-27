@@ -43,13 +43,14 @@ use super::parse::parse;
 use super::{Definition, NamespaceShape, RestartPolicy, SERVICES_DIR, launch, shutdown_actuator};
 use svcmgr_defs::DeathTag;
 use svcmgr_defs::launch_retry::{LAUNCH_RETRY_LIMIT, LaunchRetry, first_released, held_by};
-use svcmgr_defs::memory_wait::CreateFailure;
 use svcmgr_defs::serial_clients::SinkOpenWait;
 use svcmgr_endowment::SubstrateObserver;
 
 use crate::config::IndexedDir;
 use crate::endowed_servers;
-use crate::restart::{DeathOutcome, RestartCtx, bind_fault_observer, handle_death, not_read_retry};
+use crate::restart::{
+    DeathOutcome, RestartCtx, bind_fault_observer, handle_death, later_retry, observe_end,
+};
 use crate::service::{
     POLICY_ALWAYS, POLICY_NEVER, POLICY_ON_FAILURE, RestartRecipe, ServiceEntry, try_string,
 };
@@ -932,8 +933,8 @@ fn attempt_launch(
         Ok(launched) => launched,
         Err(failure) =>
         {
-            if failure == CreateFailure::NotRead
-                && let Some(retry) = not_read_retry(&def.name, made)
+            if failure.retried_later()
+                && let Some(retry) = later_retry(&def.name, made, failure)
             {
                 return Some(PendingLaunch {
                     def,
@@ -952,6 +953,7 @@ fn attempt_launch(
 
     entry.thread_cap = launched.thread_cap;
     entry.process_handle = launched.process_handle;
+    entry.end_queue = launched.end_queue;
     entry.provided_endpoint = launched.provided_endpoint;
     entry.stop_endpoint = launched.stop_endpoint;
     entry.node_handle = launched.node_handle;
@@ -1095,6 +1097,11 @@ fn bind_only(
         SubstrateObserver::ProcessHandle(handle) =>
         {
             entry.process_handle = handle;
+            entry.end_queue = observe_end(handle, ctx.ipc_buf).unwrap_or(0);
+            if entry.end_queue == 0
+            {
+                std::os::seraph::log!(warn: "no end queue for {}", def.name);
+            }
             bind_fault_observer(&ctx.deaths, handle, tag.correlator(), ctx.ipc_buf)
         }
         SubstrateObserver::None => false,

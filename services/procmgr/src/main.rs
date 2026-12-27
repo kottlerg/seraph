@@ -28,6 +28,7 @@ mod arch;
 mod client_wait;
 mod crash;
 mod death_queues;
+mod endings;
 mod image;
 mod image_cache;
 mod init_reap;
@@ -127,9 +128,10 @@ fn bootstrap_from_init(creator_ep: u64, ipc_buf: *mut u64) -> Option<InitBootstr
 
 fn main() -> !
 {
-    // logd calls procmgr, so procmgr never waits on logd's window: a line
-    // logd refuses is dropped and counted (`services/logd/docs/ipc-interface.md`
-    // § Hold window).
+    // logd calls procmgr, so no thread of procmgr's waits on logd's window: a
+    // line logd refuses is dropped and counted
+    // (`services/logd/docs/ipc-interface.md` § Hold window), also when the log
+    // sender started below could not be.
     std::os::seraph::log::set_no_wait();
     std::os::seraph::log::register_name(b"procmgr");
     let startup = startup_info();
@@ -206,6 +208,11 @@ fn main() -> !
     // procmgr's ProcessInfo names no procmgr endpoint, so its own spawned
     // threads send no `REGISTER_THREAD` and start without waiting on it
     // (runtime/ruststd/README.md § Thread registration).
+    if !start_ending_threads(ctx)
+    {
+        std::os::seraph::log!(error: "no stop or teardown thread started");
+        syscall::thread_exit();
+    }
     if std::thread::Builder::new()
         .name("procmgr-reaper".into())
         .spawn(move || reap_loop(ctx))
@@ -214,6 +221,12 @@ fn main() -> !
         std::os::seraph::log!(error: "reaper thread not started");
         syscall::thread_exit();
     }
+
+    // From here on procmgr's lines go through its log sender, so no request,
+    // stop or teardown waits on logd, whose restart is made of all three. Not
+    // earlier: each failure above ends procmgr with its line the last thing it
+    // does, which a queue would lose (README.md § Log sender).
+    std::os::seraph::log::send_from_thread();
 
     let pool = recv_pool::RecvPool::new(
         boot.service_ep,
@@ -237,6 +250,43 @@ fn main() -> !
     pool.serve_on_current()
 }
 
+/// Start the thread that stops the marked processes and the threads that tear
+/// them down (`endings`). Returns `false` when the first or every one of the
+/// second could not start: no process would then end. Fewer teardown threads
+/// than `TEARDOWN_THREADS` tear processes down later, which a warning says.
+fn start_ending_threads(ctx: &'static ProcmgrCtx) -> bool
+{
+    if std::thread::Builder::new()
+        .name("procmgr-stop".into())
+        .spawn(move || endings::stop_loop(&ctx.tables))
+        .is_err()
+    {
+        return false;
+    }
+    let wanted = process_table::teardowns::TEARDOWN_THREADS;
+    let started = (0..wanted)
+        .take_while(|_| {
+            std::thread::Builder::new()
+                .name("procmgr-teardown".into())
+                .spawn(move || {
+                    let ipc_buf = std::os::seraph::current_ipc_buf();
+                    if ipc_buf.is_null()
+                    {
+                        std::os::seraph::log!(error: "teardown thread has no IPC buffer");
+                        syscall::thread_exit();
+                    }
+                    endings::teardown_loop(ctx, ipc_buf)
+                })
+                .is_ok()
+        })
+        .count();
+    if started < wanted
+    {
+        std::os::seraph::log!(warn: "{started} of {wanted} teardown threads started");
+    }
+    started > 0
+}
+
 /// Threads receiving on procmgr's service endpoint, the main thread among
 /// them: a concurrency setting that bounds no capacity, since callers past it
 /// queue on the endpoint. A create that waits on a slow file server, on
@@ -248,8 +298,8 @@ const RECV_WORKERS: usize = 4;
 const _: () = assert!(process_table::client_waits::WAITS_MAX == RECV_WORKERS - 1);
 
 /// The reaper: wait on the death queues, and on every wake drain them, reap
-/// each dead process, and make the checks a death calls for
-/// ([`reap_checks`]). The only thread that waits on the death-only wait set.
+/// each dead process, which marks it for the threads of `endings`, and make
+/// the checks a death calls for ([`reap_checks`]). The only thread that waits on the death-only wait set.
 fn reap_loop(ctx: &ProcmgrCtx) -> !
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -281,9 +331,9 @@ fn reap_loop(ctx: &ProcmgrCtx) -> !
 }
 
 /// The checks a death calls for, which the reaper makes on every pass, a
-/// worker before it serves each request, and a worker again after a
-/// teardown it ran itself, since a teardown's stop of a process posts no
-/// death to wake the reaper (docs/process-lifecycle.md, `EXIT_KILLED`):
+/// worker before it serves each request, and a teardown thread after each
+/// teardown, since a stop of a process posts no death to wake the reaper
+/// (docs/process-lifecycle.md, `EXIT_KILLED`):
 /// take the crash endpoint's receive side back from a crash
 /// service that is gone, restore the crash bindings of every process
 /// whose debugger is gone, and end the dump of every process whose dumper is
@@ -776,40 +826,27 @@ fn dispatch_ipc(
         ProcmgrOp::DestroyProcess =>
         {
             // The badge identifies which process to destroy, with
-            // every process below it. Each exit is recorded like a reaped
-            // death's, so a `QUERY_PROCESS` racing a death drain the destroy
-            // overtook still answers `EXITED`. The destroy returns once
-            // every teardown tail begun before its wait has ended, the
-            // reaper's of this process and of its subtree among them, so the
-            // reply follows memmgr's reclaim whatever the destroy found.
-            // On a handle naming a job, every process of the job is
-            // destroyed so (`process::destroy_job`).
-            destroy_named(req, ipc_buf, ctx);
-            reply_status_now(reply, procmgr_errors::SUCCESS, ctx.self_endpoint, ipc_buf);
-            // A destroyed process may have been the crash service or an
-            // attached debugger.
-            reap_checks(ctx);
+            // every process below it. The reply says that it is stopped;
+            // the teardown may still run. On a handle naming a job, every
+            // process of the job is destroyed (`endings::destroy_job`).
+            destroy_named(req, ctx);
+            reply.set_status(procmgr_errors::SUCCESS);
         }
 
         ProcmgrOp::DestroyChild =>
         {
             // The badge names the parent, `data[0]` the child.
-            let code = if process::destroy_child(
-                req.badge(),
-                req.word(0),
-                ctx.memmgr_ep,
-                ipc_buf,
-                &ctx.tables,
-            )
-            {
-                procmgr_errors::SUCCESS
-            }
-            else
-            {
-                procmgr_errors::INVALID_BADGE
-            };
-            reply_status_now(reply, code, ctx.self_endpoint, ipc_buf);
-            reap_checks(ctx);
+            let destroyed = endings::destroy_child(req.badge(), req.word(0), &ctx.tables);
+            reply.set_status(
+                if destroyed
+                {
+                    procmgr_errors::SUCCESS
+                }
+                else
+                {
+                    procmgr_errors::INVALID_BADGE
+                },
+            );
         }
 
         ProcmgrOp::Narrow => handle_narrow(req, ctx, reply),
@@ -839,9 +876,13 @@ fn dispatch_ipc(
             let job = named_job(req, ctx);
             reply.set_status(job_control::handle_observe(req, job, &ctx.tables));
         }
-        ProcmgrOp::Interrupt => serve_interrupt(req, ipc_buf, ctx, reply),
+        ProcmgrOp::Interrupt => serve_interrupt(req, ctx, reply),
         ProcmgrOp::TakeEvents => serve_take_events(req, ctx, reply),
-        ProcmgrOp::ExitAs => serve_exit_as(req, ipc_buf, ctx, reply),
+        // The sender is stopped by the reply, which then reaches no caller.
+        ProcmgrOp::ExitAs =>
+        {
+            reply.set_status(job_control::handle_exit_as(req, &ctx.tables));
+        }
         ProcmgrOp::ListChildren => handle_list_children(req, ipc_buf, ctx, reply),
 
         // A registration makes no syscall; it runs under the table lock.
@@ -852,9 +893,9 @@ fn dispatch_ipc(
 
         ProcmgrOp::ReleaseHold =>
         {
-            // The badge is the torn-down child's, which the release token it
+            // The badge is the ended child's, which the release token it
             // came on names.
-            let released = process::release_hold(req.badge(), ctx.memmgr_ep, ipc_buf, &ctx.tables);
+            let released = endings::release_hold(req.badge(), &ctx.tables);
             reply.set_status(
                 if released
                 {
@@ -905,7 +946,7 @@ fn dispatch_ipc(
 
         ProcmgrOp::ConfigureTree => job_tree::handle_configure_tree(req, ctx, reply),
         ProcmgrOp::ListJobs => job_tree::handle_list_jobs(req, ipc_buf, ctx, reply),
-        ProcmgrOp::DestroyJob => job_tree::handle_destroy_job(req, ipc_buf, ctx, reply),
+        ProcmgrOp::DestroyJob => job_tree::handle_destroy_job(req, ctx, reply),
 
         ProcmgrOp::QueryIdentity => app_create::handle_query_identity(req, ipc_buf, ctx, reply),
         ProcmgrOp::QueryRoot => app_create::handle_query_root(req, ipc_buf, ctx, reply),
@@ -1245,7 +1286,8 @@ fn handle_attach_process(
 )
 {
     let watch = req.cap(0);
-    let (entry, named) = match process_table::attach_target(table, req.word(0))
+    let asked = procmgr_labels::AttachRequest::decode(req.message());
+    let (entry, named) = match process_table::attach_target(table, asked.target)
     {
         Ok(found) => found,
         Err(refusal) =>
@@ -1261,7 +1303,6 @@ fn handle_attach_process(
         reply.set_status(procmgr_errors::SPACE_HELD);
         return;
     }
-    let first = usize::try_from(req.word(1)).unwrap_or(usize::MAX);
     let mut page = Err(PageFailed::Gone);
     for _ in 0..ATTACH_PAGE_TRIES
     {
@@ -1269,7 +1310,7 @@ fn handle_attach_process(
             |t| process::thread_is_listed(t.cap),
             process::release_registered_thread,
         );
-        page = derive_attach_page(entry, first);
+        page = derive_attach_page(entry, asked.first);
         if !matches!(page, Err(PageFailed::Gone))
         {
             break;
@@ -1714,28 +1755,18 @@ fn handle_bind_death_observer(req: &Request<'_>, table: &process::ProcessTable, 
 
 /// Serve `INTERRUPT`, admitted by `procmgr_labels::TABLE` with two
 /// words and no cap on a handle carrying the right of the label's name, or a
-/// process handle. A default that destroyed a process is answered as a
-/// `DESTROY_PROCESS` is, after the teardowns it waited for, whatever the
-/// answer.
-fn serve_interrupt(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+/// process handle.
+fn serve_interrupt(req: &Request<'_>, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let job = named_job(req, ctx);
-    let served = job_control::handle_interrupt(req, job, &ctx.tables, ctx.memmgr_ep, ipc_buf);
-    let msg = match served.answer
+    match job_control::handle_interrupt(req, job, &ctx.tables)
     {
-        Ok(outcome) => IpcMessage::builder(procmgr_errors::SUCCESS)
-            .word(0, outcome)
-            .build(),
-        Err(code) => IpcMessage::builder(code).build(),
-    };
-    if served.destroyed
-    {
-        let _ = reply_now(reply, &msg, ctx.self_endpoint, ipc_buf);
-        reap_checks(ctx);
-    }
-    else
-    {
-        reply.set(msg);
+        Ok(outcome) => reply.set(
+            IpcMessage::builder(procmgr_errors::SUCCESS)
+                .word(0, outcome)
+                .build(),
+        ),
+        Err(code) => reply.set_status(code),
     }
 }
 
@@ -1756,17 +1787,6 @@ fn serve_take_events(req: &Request<'_>, ctx: &ProcmgrCtx, reply: &mut Reply)
         }
         Err(code) => reply.set_status(code),
     }
-}
-
-/// Serve `EXIT_AS`, admitted by `procmgr_labels::TABLE` with two
-/// words and no cap on the sender's own cap. The sender has ended by the
-/// reply, which then reaches no caller; it may have been the crash service or
-/// an attached debugger.
-fn serve_exit_as(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
-{
-    let code = job_control::handle_exit_as(req, &ctx.tables, ctx.memmgr_ep, ipc_buf);
-    let _ = reply_status_now(reply, code, ctx.self_endpoint, ipc_buf);
-    reap_checks(ctx);
 }
 
 /// The id of the job `req` names: `Some` when the handle it came on is of a
@@ -1802,21 +1822,15 @@ fn stop_or_continue(req: &Request<'_>, event: HoldEvent, verb: JobVerbKind, ctx:
 }
 
 /// Destroy what the handle `req`, a `DESTROY_PROCESS`, came on names: every
-/// process of the job a handle naming a job names (`process::destroy_job`),
-/// else the process it names with every process below it (`process::destroy_process`).
+/// process of the job a handle naming a job names (`endings::destroy_job`),
+/// else the process it names with every process below it (`endings::destroy_process`).
 #[inline(never)]
-fn destroy_named(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx)
+fn destroy_named(req: &Request<'_>, ctx: &ProcmgrCtx)
 {
     match named_job(req, ctx)
     {
-        Some(job) =>
-        {
-            let _ = process::destroy_job(job, ctx.memmgr_ep, ipc_buf, &ctx.tables);
-        }
-        None =>
-        {
-            let _ = process::destroy_process(req.badge(), ctx.memmgr_ep, ipc_buf, &ctx.tables);
-        }
+        Some(job) => endings::destroy_job(job, &ctx.tables),
+        None => endings::destroy_process(req.badge(), &ctx.tables),
     }
 }
 
@@ -2032,12 +2046,12 @@ fn resolve_query_state(badge: u64, state: &mut process::TableState) -> (u64, u64
 }
 
 /// Death-queue dispatch, on the reaper. Drains all pending death events on
-/// every death queue, reaps each by correlator (the process badge), and
-/// records the exit reason in the recent-exits ring for `QUERY_PROCESS`.
+/// every death queue and reaps each by correlator (the process badge,
+/// `endings::reap_dead`).
 ///
 /// The drain moves the events into `batch` under the death-set lock, and
-/// they are handled after it is released: a reap makes IPC calls to memmgr,
-/// and the init reap takes the init-reap lock, which `REGISTER_INIT_TEARDOWN`
+/// they are handled after it is released: the init reap makes IPC calls to
+/// memmgr and takes the init-reap lock, which `REGISTER_INIT_TEARDOWN`
 /// holds while it binds on the death set, so no handling runs under the
 /// death-set lock. `batch` keeps its room from pass to pass. An event the
 /// heap has no room for is dropped as a full queue drops a post, and the
@@ -2077,18 +2091,12 @@ fn dispatch_death(ctx: &ProcmgrCtx, ipc_buf: *mut u64, batch: &mut Vec<syscall::
             init_reap::run_reap(memmgr_ep, ipc_buf);
             continue;
         }
-        process::reap_dead(
-            death.correlator,
-            death.exit_reason,
-            memmgr_ep,
-            ipc_buf,
-            &ctx.tables,
-        );
+        endings::reap_dead(death.correlator, death.exit_reason, &ctx.tables);
     }
     if full || dropped
     {
         std::os::seraph::log!(warn: "a death queue drained full");
-        resync_deaths(memmgr_ep, ipc_buf, &ctx.tables);
+        resync_deaths(&ctx.tables);
     }
 }
 
@@ -2105,7 +2113,7 @@ fn dispatch_death(ctx: &ProcmgrCtx, ipc_buf: *mut u64, batch: &mut Vec<syscall::
 /// An init death the full queue dropped is not recovered here; init's reap
 /// then waits, the benign hold of a handover that never completes
 /// (`services/procmgr/README.md` § Init reap).
-fn resync_deaths(memmgr_ep: u64, ipc_buf: *mut u64, tables: &process::Tables)
+fn resync_deaths(tables: &process::Tables)
 {
     let mut dead: Vec<(u64, u64)> = Vec::new();
     // The scan reads kernel state only, under the table lock
@@ -2126,7 +2134,7 @@ fn resync_deaths(memmgr_ep: u64, ipc_buf: *mut u64, tables: &process::Tables)
     }
     for (badge, exit_reason) in dead
     {
-        process::reap_dead(badge, exit_reason, memmgr_ep, ipc_buf, tables);
+        endings::reap_dead(badge, exit_reason, tables);
     }
 }
 
@@ -2563,7 +2571,7 @@ fn refuse_created(
     {
         let _ = syscall::cap_delete(result.node_handle);
     }
-    process::destroy_created(result.badge, ctx.memmgr_ep, ipc_buf, &ctx.tables);
+    endings::destroy_created(result.badge, ctx.memmgr_ep, ipc_buf, &ctx.tables);
     reply_status_now(
         reply,
         procmgr_errors::OUT_OF_MEMORY,
@@ -2705,7 +2713,7 @@ fn reply_create_result(
             let _ = syscall::cap_delete(*cap);
         }
         // No handle to this child survives, so nothing can query its exit.
-        process::destroy_created(result.badge, ctx.memmgr_ep, ipc_buf, &ctx.tables);
+        endings::destroy_created(result.badge, ctx.memmgr_ep, ipc_buf, &ctx.tables);
         if answer == process_table::CreateAnswer::Refused
         {
             reply_status_now(
@@ -3988,14 +3996,13 @@ fn discard_created(created: &process::CreateResult, ctx: &ProcmgrCtx, ipc_buf: *
         created.process_handle,
         created.node_handle,
     ]);
-    process::destroy_created(created.badge, ctx.memmgr_ep, ipc_buf, &ctx.tables);
+    endings::destroy_created(created.badge, ctx.memmgr_ep, ipc_buf, &ctx.tables);
 }
 
 /// Log a created child's image bias and its scheduling placement, after the
-/// create's reply: the creator then goes on while a line waits on logd, which
-/// matters when the child is logd's next instance, created while no logd
-/// receives, whose creator, svcmgr, would otherwise wait out the line's bound
-/// (`LOG_CALL_TIMEOUT_MS`) before it can start it. The bias line is the one a
+/// create's reply, so the creator waits on neither line, also when procmgr has
+/// no log sender and sends its lines as it logs them
+/// (`services/procmgr/README.md` § Log sender). The bias line is the one a
 /// debugger reads the image's placement from
 /// (`docs/userspace-memory-model.md` § Image Placement), and names the child,
 /// since concurrent creates interleave their lines; no `ProcessInfo`

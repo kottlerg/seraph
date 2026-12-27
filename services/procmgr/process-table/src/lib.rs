@@ -33,9 +33,8 @@
 //! procmgr retains between creates ([`retained`]), and the process tree: each entry's parent, the
 //! marking of a subtree a destroy has begun on, and the re-parenting or
 //! containment at a process's end ([`ProcessTable::doom_subtree`],
-//! [`ProcessTable::take_ended`]), and the count of the teardowns whose steps
-//! after the table lock still run, which a destroy waits on before it replies
-//! ([`teardowns`]), and the steps of a no-lend mark, which succeeds only on
+//! [`ProcessTable::end_process`]), and the turns in which the marked
+//! processes are stopped and torn down ([`teardowns`]), and the steps of a no-lend mark, which succeeds only on
 //! memmgr's reply that its walk is done ([`no_lend`]), and the views view installers stage for the
 //! processes an app's entry made, with the checks of each install round
 //! ([`view`]). None of these
@@ -265,20 +264,30 @@ pub struct ProcessEntry
     /// The badge of the child's parent: the process whose create request
     /// made it (the badge the request came on, [`ProcessTable::creator_of`]),
     /// or that process's nearest live ancestor once it has ended
-    /// ([`ProcessTable::take_ended`]); `0` for none, a child of the
+    /// ([`ProcessTable::end_process`]); `0` for none, a child of the
     /// un-badged creator or of a line none of whose processes lives. A nonzero
-    /// parent names a live entry. [`ProcessTable::insert`] sets it from the
-    /// create's reservation.
+    /// parent names an entry, a live one unless the child is marked itself.
+    /// [`ProcessTable::insert`] sets it from the create's reservation.
     pub parent: u64,
     /// Set by `CREATE_CONTAIN`: the child's end destroys what is left of its
     /// subtree instead of re-parenting its children
-    /// ([`ProcessTable::take_ended`]).
+    /// ([`ProcessTable::end_process`]).
     pub contained: bool,
     /// Set once a destroy of a subtree that holds the child has begun
     /// ([`ProcessTable::doom_subtree`]): the entry waits for its teardown,
     /// procmgr refuses a create from it ([`ProcessTable::creator_of`]) and
     /// a start of it, and the child list omits it.
     pub doomed: bool,
+    /// The number of the hold of the table lock that marked the process, by a
+    /// destroy or by its end: its tree's processes are stopped and torn down
+    /// in this order ([`teardowns`]). `0` before.
+    pub turn: u64,
+    /// The process's end, once it is settled: by its exit, its fault or its
+    /// `EXIT_AS` ([`ProcessTable::end_process`]), or by the stop a destroy
+    /// made ([`ProcessTable::settle_stop`]). From then on the entry is live
+    /// for no request, and waits for its teardown
+    /// ([`ProcessTable::next_teardown`]).
+    pub end: Option<ends::End>,
     /// Slot in procmgr's `CSpace` of the death relay the create request
     /// carried (`CREATE_DEATH_RELAY`), to which procmgr posts the child's
     /// end once; `0` with none, and once the child is re-parented.
@@ -286,8 +295,8 @@ pub struct ProcessEntry
     /// Set from the insert until procmgr's reply to the create that made the
     /// entry has delivered the child's handle ([`ProcessTable::answer_create`]).
     /// Until then the create owns the entry's teardown, and the death relay
-    /// with it: a destroy that marks the entry does not take it
-    /// ([`ProcessTable::take_doomed`]), and the create refuses itself instead
+    /// with it: a destroy that marks the entry neither stops it nor tears it
+    /// down ([`teardowns`]), and the create refuses itself instead
     /// and deletes the relay unposted ([`ProcessTable::take_refused`]), so a
     /// failed creation never posts to its relay.
     pub unanswered: bool,
@@ -338,9 +347,9 @@ pub struct ProcessEntry
     /// The child's event queue: the codes of the `INTERRUPT`s sent to it
     /// that it has not taken (`TAKE_EVENTS`).
     pub events: events::Events,
-    /// The end an `INTERRUPT`'s destroy default recorded when it began the
-    /// child's teardown; `None` otherwise. The teardown gives the child this end unless it ended
-    /// first ([`ends::End::of`]).
+    /// The end an `INTERRUPT`'s destroy default noted when it marked the
+    /// child; `None` otherwise. The child's stop gives it this end unless it
+    /// ended first ([`ProcessTable::settle_stop`]).
     pub end_note: Option<ends::End>,
     /// The child's job, whether it roots a session tree or is a job root,
     /// and its staged tree configuration ([`jobs`]).
@@ -384,6 +393,25 @@ impl ImageSpan
 
 impl ProcessEntry
 {
+    /// Mark the process doomed in the turn `turn`; one marked before keeps its
+    /// turn.
+    fn doom(&mut self, turn: u64)
+    {
+        if !self.is_marked()
+        {
+            self.turn = turn;
+        }
+        self.doomed = true;
+    }
+
+    /// Whether the process is to be stopped and torn down: a destroy marked it
+    /// ([`Self::doomed`]) or its end is settled ([`Self::end`]).
+    #[must_use]
+    pub const fn is_marked(&self) -> bool
+    {
+        self.doomed || self.end.is_some()
+    }
+
     /// The child's process badge, the `badge` field.
     #[must_use]
     pub fn badge(&self) -> u64
@@ -694,7 +722,7 @@ struct Pending
     badge: u64,
     /// The badge of the process the child takes as its parent: its creator,
     /// moved to the creator's nearest live ancestor as an entry's parent is
-    /// ([`ProcessTable::take_ended`]); `0` for none.
+    /// ([`ProcessTable::end_process`]); `0` for none.
     creator: u64,
     /// Set once a destroy of a subtree that held the creator has begun: the
     /// insert is refused, so the child does not escape it.
@@ -725,17 +753,14 @@ pub enum ArmError
     OutOfMemory,
 }
 
-/// A process a teardown is stopping, as the listings name it
-/// ([`ProcessTable::list_ending`]).
-struct Ending
-{
-    badge: u64,
-    name: names::ProcessName,
-}
-
-/// procmgr's live processes, kept on the heap and sorted by badge, and the
-/// memory reclaims held back for the torn-down children created with
-/// `CREATE_DMA_HOLD`.
+/// procmgr's processes, the live ones and those that wait for their teardown,
+/// kept on the heap and sorted by badge, and the memory reclaims held back for
+/// the torn-down children created with `CREATE_DMA_HOLD`.
+///
+/// An entry is live until its end is settled ([`ProcessEntry::end`]). The
+/// lookups and walks find live entries alone, but the listings
+/// ([`Self::listed_after`]), [`Self::entry`] and [`teardowns`], which find
+/// an entry until its teardown takes it.
 ///
 /// The table grows with the number of live processes and holds no fixed
 /// ceiling of its own; a spawn fails when the heap cannot grow it. Lookups by
@@ -746,15 +771,13 @@ pub struct ProcessTable
 {
     /// Entries sorted by badge, no two sharing a badge.
     entries: Vec<ProcessEntry>,
-    /// The marks of one walk of [`Self::doom_descendants`], one per entry
-    /// in the order of `entries`; meaningless between walks. An insert
-    /// reserves its room, so the walk allocates nothing.
+    /// The marks of one walk of [`Self::doom_descendants`] or of
+    /// [`Self::next_teardown`], one per entry in the order of `entries`;
+    /// meaningless between walks. An insert reserves its room, so a walk
+    /// allocates nothing.
     walked: Vec<bool>,
-    /// The processes whose entry a teardown has taken and whose threads it
-    /// has not stopped yet, sorted by badge ([`Self::list_ending`]). An
-    /// insert reserves the room of each entry's, so a teardown allocates
-    /// nothing.
-    ending: Vec<Ending>,
+    /// The teardowns that run, and the turns of the next ones.
+    endings: teardowns::Endings,
     holds: DmaHolds,
     crash_badges: CrashBadges,
     /// The creates in progress ([`Self::reserve_badge`]): few, one per
@@ -791,7 +814,7 @@ impl ProcessTable
         Self {
             entries: Vec::new(),
             walked: Vec::new(),
-            ending: Vec::new(),
+            endings: teardowns::Endings::new(),
             holds: DmaHolds::new(),
             crash_badges: CrashBadges::new(),
             pending: Vec::new(),
@@ -855,9 +878,9 @@ impl ProcessTable
         {
             return None;
         }
-        self.entries
-            .iter()
-            .position(|e| e.threads.position_of_crash_badge(crash_badge).is_some())
+        self.entries.iter().position(|e| {
+            e.end.is_none() && e.threads.position_of_crash_badge(crash_badge).is_some()
+        })
     }
 
     /// Whose thread a `REGISTER_THREAD` from the process `sender` takes,
@@ -970,38 +993,56 @@ impl ProcessTable
     /// Index of the live entry whose badge is `badge`.
     fn index_of_badge(&self, badge: u64) -> Option<usize>
     {
-        self.search(badge).ok()
+        let idx = self.search(badge).ok()?;
+        self.entries
+            .get(idx)
+            .is_some_and(|e| e.end.is_none())
+            .then_some(idx)
     }
 
-    /// Number of live entries.
+    /// The entry of the process `badge`, live or waiting for its teardown.
+    #[must_use]
+    pub fn entry(&self, badge: u64) -> Option<&ProcessEntry>
+    {
+        self.entries.get(self.search(badge).ok()?)
+    }
+
+    /// The entry of the process `badge`, live or waiting for its teardown, for
+    /// in-place mutation.
+    #[must_use]
+    pub fn entry_mut(&mut self, badge: u64) -> Option<&mut ProcessEntry>
+    {
+        let idx = self.search(badge).ok()?;
+        self.entries.get_mut(idx)
+    }
+
+    /// Number of entries, live or waiting for their teardown.
     #[must_use]
     pub fn len(&self) -> usize
     {
         self.entries.len()
     }
 
-    /// Whether the table holds no live entry.
+    /// Whether the table holds no entry.
     #[must_use]
     pub fn is_empty(&self) -> bool
     {
         self.entries.is_empty()
     }
 
-    /// Whether a live entry, a process being torn down
-    /// ([`Self::list_ending`]), a held reclaim, a create in progress
-    /// ([`Self::reserve_badge`]), or a live job as its first process's badge
-    /// ([`jobs`]) holds `badge`. Badge minting redraws such a candidate, so
+    /// Whether an entry, a process being torn down ([`teardowns`]), a held
+    /// reclaim, a create in progress ([`Self::reserve_badge`]), or a job as
+    /// its first process's badge ([`jobs`]) holds `badge`. Badge minting redraws such a candidate, so
     /// [`Self::insert`] does not refuse it later, no two concurrent creates
     /// mint one badge, no new child's process handle can release another's
     /// held reclaim, and no new child's handle names a job.
     #[must_use]
     pub fn badge_in_use(&self, badge: u64) -> bool
     {
-        self.index_of_badge(badge).is_some()
-            || self.ending.iter().any(|e| e.badge == badge)
-            || self.holds.holds(badge)
+        self.search(badge).is_ok()
+            || self.torn_down(badge)
             || self.pending.iter().any(|p| p.badge == badge)
-            || self.job_named(badge).is_some()
+            || self.is_job_first(badge)
     }
 
     /// Whether `badge` may create: the un-badged creator (`0`), or a live
@@ -1017,7 +1058,7 @@ impl ProcessTable
     /// ([`Self::insert`] ends the reservation), or ends the reservation on
     /// failure ([`Self::release_badge`]). The reservation keeps the child's
     /// parent current until the insert, as an entry's is
-    /// ([`Self::take_ended`]), and a destroy of a subtree that holds it
+    /// ([`Self::end_process`]), and a destroy of a subtree that holds it
     /// dooms the create ([`Self::doom_subtree`]). It records the job the
     /// child joins ([`Self::join_job`]), whether the create came on a
     /// session creator (`on`), and the child's tree: a fresh one for a create
@@ -1169,7 +1210,7 @@ impl ProcessTable
     }
 
     /// The held reclaims, for the teardown that parks an entry's
-    /// ([`DmaHolds::park`]) and the `RELEASE_HOLD` that takes it.
+    /// ([`DmaHolds::park`]).
     pub fn holds_mut(&mut self) -> &mut DmaHolds
     {
         &mut self.holds
@@ -1183,7 +1224,7 @@ impl ProcessTable
     /// what it carries. A job's first process gives the job its name.
     ///
     /// # Errors
-    /// [`InsertError::BadgeInUse`] when a live entry already holds the badge;
+    /// [`InsertError::BadgeInUse`] when an entry already holds the badge;
     /// [`InsertError::CreatorEnded`] when a destroy doomed the reservation, or
     /// the parent names no live entry or one a destroy has begun on;
     /// [`InsertError::OutOfMemory`] when the heap cannot grow the table.
@@ -1224,9 +1265,6 @@ impl ProcessTable
         let grown = self.entries.len().saturating_add(1);
         self.walked
             .try_reserve(grown.saturating_sub(self.walked.len()))
-            .map_err(|_| InsertError::OutOfMemory)?;
-        self.ending
-            .try_reserve(grown)
             .map_err(|_| InsertError::OutOfMemory)?;
         let _ = self.end_reservation(entry.badge);
         if let Some(job) = self.jobs.iter_mut().find(|j| j.first == entry.badge)
@@ -1367,8 +1405,7 @@ impl ProcessTable
     /// entry holds it. It keeps no part of the process tree: the entry's
     /// children and creates keep a parent that names no entry, and a
     /// contained subtree is not doomed. A test's direct removal; procmgr takes
-    /// an ended entry with [`Self::take_ended`] and a destroyed one with
-    /// [`Self::take_doomed`].
+    /// an entry with [`Self::next_teardown`].
     #[cfg(test)]
     #[must_use]
     pub fn take_by_badge(&mut self, badge: u64) -> Option<ProcessEntry>
@@ -1383,24 +1420,25 @@ impl ProcessTable
     /// and an insert of such a create's child, so no process escapes the
     /// destroy by starting a child during the teardown. Returns `false` when
     /// no live entry holds `badge`. The entries stay in the table until
-    /// their teardown takes each ([`Self::take_doomed`]), or, for an entry
+    /// their teardown takes each ([`Self::next_teardown`]), or, for an entry
     /// whose create is unanswered, until that create's refusal takes it
     /// ([`Self::answer_create`], [`Self::take_refused`]).
     pub fn doom_subtree(&mut self, badge: u64) -> bool
     {
+        let turn = self.begin_marks();
         let Some(root) = self.find_mut_by_badge(badge)
         else
         {
             return false;
         };
-        root.doomed = true;
-        let _ = self.doom_descendants();
+        root.doom(turn);
+        let _ = self.doom_descendants(turn);
         true
     }
 
-    /// Mark doomed every entry below a doomed one, and every create in
-    /// progress from a doomed one, and return the entries read, which the
-    /// callers have no use for and a test bounds.
+    /// Mark doomed, in the turn `turn`, every entry below a doomed one, and
+    /// every create in progress from a doomed one, and return the entries
+    /// read, which the callers have no use for and a test bounds.
     ///
     /// One hold of the table lock marks the whole subtree, and a client
     /// chooses its shape, so the walk's cost is bounded by the number of
@@ -1410,7 +1448,7 @@ impl ProcessTable
     /// Every entry it passed is below where it ended, so when that is a
     /// doomed entry, a second climb dooms them; else none of them is below a
     /// doomed one. The two climbs read each entry a fixed number of times.
-    fn doom_descendants(&mut self) -> usize
+    fn doom_descendants(&mut self, turn: u64) -> usize
     {
         let mut read = 0usize;
         self.walked.clear();
@@ -1437,7 +1475,7 @@ impl ProcessTable
                 {
                     break;
                 }
-                at = self.index_of_badge(entry.parent);
+                at = self.search(entry.parent).ok();
             }
             at = below_doomed.then_some(start);
             while let Some(idx) = at
@@ -1448,9 +1486,9 @@ impl ProcessTable
                 {
                     break;
                 };
-                entry.doomed = true;
+                entry.doom(turn);
                 let parent = entry.parent;
-                at = self.index_of_badge(parent);
+                at = self.search(parent).ok();
             }
         }
         for idx in 0..self.pending.len()
@@ -1460,7 +1498,7 @@ impl ProcessTable
             {
                 break;
             };
-            let creator_doomed = self.find_by_badge(creator).is_some_and(|e| e.doomed);
+            let creator_doomed = self.entry(creator).is_some_and(|e| e.doomed);
             if let Some(pending) = self.pending.get_mut(idx)
             {
                 pending.doomed |= creator_doomed;
@@ -1469,32 +1507,44 @@ impl ProcessTable
         read
     }
 
-    /// Take the entry `badge` out of the table at its end (an exit, a fault,
-    /// or its turn in a destroy), and settle the processes it started: its
-    /// children, and the creates it has in progress, take its parent as
-    /// theirs, the nearest live ancestor, since a nonzero parent names a live
-    /// entry. When the entry was created with `CREATE_CONTAIN`, everything
-    /// below it is doomed instead ([`Self::doom_subtree`]), so the caller's
-    /// teardowns then take it ([`Self::take_doomed`]). A child that is not
-    /// doomed is re-parented: `delete_relay` is called with its death relay's
-    /// slot, which no end of the child is then posted to. Returns `None` when
-    /// no live entry holds `badge`.
-    pub fn take_ended(
+    /// Settle the end `end` of the live process `badge` (an exit, a fault, or
+    /// an `EXIT_AS`), and settle the processes it started: its children, and
+    /// the creates it has in progress, take its parent as theirs, the nearest
+    /// live ancestor. When the entry was created with `CREATE_CONTAIN`,
+    /// everything below it is doomed instead, as by [`Self::doom_subtree`],
+    /// and stays below it. A child that is neither doomed nor ended is
+    /// re-parented: `delete_relay` is called with its death relay's slot,
+    /// which no end of the child is then posted to. The entry stays in the
+    /// table, live for no request, until its teardown takes it
+    /// ([`Self::next_teardown`]). Returns `false`, with nothing done, when no
+    /// live entry holds `badge`, or a destroy has marked it: its stop then
+    /// settles its end, the one it reached first ([`Self::settle_stop`]).
+    pub fn end_process(
         &mut self,
         badge: u64,
+        end: ends::End,
         mut delete_relay: impl FnMut(u64),
-    ) -> Option<ProcessEntry>
+    ) -> bool
     {
-        let idx = self.index_of_badge(badge)?;
-        let entry = self.entries.remove(idx);
+        let turn = self.begin_marks();
+        let Some(entry) = self.find_mut_by_badge(badge).filter(|e| !e.doomed)
+        else
+        {
+            return false;
+        };
+        entry.end = Some(end);
+        entry.turn = turn;
+        if entry.contained
+        {
+            entry.doomed = true;
+            let _ = self.doom_descendants(turn);
+            return true;
+        }
         let heir = entry.parent;
-        let doom =
-            entry.contained || entry.doomed || self.find_by_badge(heir).is_some_and(|e| e.doomed);
         for child in self.entries.iter_mut().filter(|e| e.parent == badge)
         {
             child.parent = heir;
-            child.doomed |= doom;
-            if !child.doomed && child.relay != 0
+            if !child.is_marked() && child.relay != 0
             {
                 delete_relay(core::mem::take(&mut child.relay));
             }
@@ -1502,13 +1552,9 @@ impl ProcessTable
         for pending in self.pending.iter_mut().filter(|p| p.creator == badge)
         {
             pending.creator = heir;
-            pending.doomed |= doom;
         }
-        if doom
-        {
-            let _ = self.doom_descendants();
-        }
-        Some(entry)
+        self.re_parent_running(badge, heir);
+        true
     }
 
     /// Answer the create that made the entry `badge`: unless a destroy has
@@ -1534,42 +1580,6 @@ impl ProcessTable
         CreateAnswer::Answered
     }
 
-    /// Take the entry `badge` of a child whose create procmgr refuses after it
-    /// was inserted (a reply it cannot deliver, a hold it cannot arm), as
-    /// [`Self::take_ended`] takes an ended one, and call `delete_relay` with
-    /// the entry's own death relay too, which is then zero: the creator was
-    /// told the create failed, so no end of the child is posted to it.
-    /// Returns `None` when no live entry holds `badge`.
-    pub fn take_refused(
-        &mut self,
-        badge: u64,
-        mut delete_relay: impl FnMut(u64),
-    ) -> Option<ProcessEntry>
-    {
-        let mut entry = self.take_ended(badge, &mut delete_relay)?;
-        if entry.relay != 0
-        {
-            delete_relay(core::mem::take(&mut entry.relay));
-        }
-        Some(entry)
-    }
-
-    /// Take a doomed entry out of the table ([`Self::take_ended`]), the
-    /// lowest-badged; `None` when none is doomed. A destroy takes the doomed
-    /// entries one by one, each teardown in its own hold of the table lock.
-    /// An entry whose create is unanswered ([`ProcessEntry::unanswered`]) is
-    /// left to that create, which refuses itself once it finds the entry
-    /// doomed ([`Self::answer_create`]).
-    pub fn take_doomed(&mut self, delete_relay: impl FnMut(u64)) -> Option<ProcessEntry>
-    {
-        let badge = self
-            .entries
-            .iter()
-            .find(|e| e.doomed && !e.unanswered)?
-            .badge;
-        self.take_ended(badge, delete_relay)
-    }
-
     /// The children of `parent` above `after` (every child when `after` is
     /// `None`), in badge order, without the doomed: the walk `LIST_CHILDREN`
     /// pages through.
@@ -1580,7 +1590,7 @@ impl ProcessTable
     ) -> impl Iterator<Item = &ProcessEntry>
     {
         self.entries_after(after)
-            .filter(move |e| e.parent == parent && !e.doomed)
+            .filter(move |e| e.parent == parent && !e.is_marked())
     }
 
     /// Whether the live entry `child` is a child of `parent` that no destroy
@@ -1645,12 +1655,13 @@ impl ProcessTable
     /// Visit every live entry in badge order.
     pub fn for_each<F: FnMut(&ProcessEntry)>(&self, f: F)
     {
-        self.entries.iter().for_each(f);
+        self.entries.iter().filter(|e| e.end.is_none()).for_each(f);
     }
 
     /// The death resync's scan (`resync_deaths` in procmgr's `main.rs`):
-    /// push onto `dead` the badge and exit reason of every live entry the
-    /// kernel shows dead, in badge order. `read` gives an entry's kernel
+    /// push onto `dead` the badge and exit reason of every live entry no
+    /// destroy has marked that the kernel shows dead, in badge order (a marked
+    /// one's stop settles its end). `read` gives an entry's kernel
     /// records, its main thread's `CAP_INFO_THREAD_STATE` and its address
     /// space's `CAP_INFO_ASPACE_END` (`None` for a read that
     /// failed), which [`resync_exit_reason`] reads against `exited`, the
@@ -1662,7 +1673,7 @@ impl ProcessTable
         R: FnMut(&ProcessEntry) -> (Option<u64>, Option<u64>),
     {
         let mut listed_all = true;
-        for entry in &self.entries
+        for entry in self.entries.iter().filter(|e| !e.is_marked())
         {
             let (main_thread, aspace_end) = read(entry);
             let Some(exit_reason) = resync_exit_reason(main_thread, exited, aspace_end)
@@ -1682,58 +1693,17 @@ impl ProcessTable
         listed_all
     }
 
-    /// List the process of `entry`, which its teardown has taken out of the
-    /// table, until the teardown has stopped it ([`Self::unlist_ended`]), so
-    /// a process no longer listed runs no thread.
-    pub fn list_ending(&mut self, entry: &ProcessEntry)
-    {
-        let at = self.ending.partition_point(|e| e.badge < entry.badge);
-        // Within the room the entry's insert reserved.
-        self.ending.insert(
-            at,
-            Ending {
-                badge: entry.badge,
-                name: entry.name,
-            },
-        );
-    }
-
-    /// End the listing [`Self::list_ending`] began for the process `badge`,
-    /// whose threads its teardown has stopped.
-    pub fn unlist_ended(&mut self, badge: u64)
-    {
-        self.ending.retain(|e| e.badge != badge);
-    }
-
     /// The badge and the name of each process above `after` (every one when
-    /// `after` is `None`) that may run, in badge order: the live entries, and
-    /// the processes being torn down whose threads have not been stopped yet.
-    /// `LIST_PROCESSES` and [`Self::live_badges_after`] page through it.
+    /// `after` is `None`) that may run, in badge order: the live ones, and the
+    /// marked ones until their teardown takes them, so a process no longer
+    /// listed runs no thread. `LIST_PROCESSES` and [`Self::live_badges_after`]
+    /// page through it.
     pub fn listed_after(
         &self,
         after: Option<u64>,
     ) -> impl Iterator<Item = (u64, &names::ProcessName)>
     {
-        let from = self
-            .ending
-            .partition_point(|e| after.is_some_and(|after| e.badge <= after));
-        let mut live = self
-            .entries_after(after)
-            .map(|e| (e.badge, &e.name))
-            .peekable();
-        let mut ending = self
-            .ending
-            .get(from..)
-            .unwrap_or_default()
-            .iter()
-            .map(|e| (e.badge, &e.name))
-            .peekable();
-        core::iter::from_fn(move || match (live.peek(), ending.peek())
-        {
-            (Some(entry), Some(ended)) if ended.0 < entry.0 => ending.next(),
-            (Some(_), _) => live.next(),
-            (None, _) => ending.next(),
-        })
+        self.entries_after(after).map(|e| (e.badge, &e.name))
     }
 
     /// Copy into `out` the badges of the listed processes above `after`
@@ -1755,8 +1725,8 @@ impl ProcessTable
         copied
     }
 
-    /// The live entries above `after` (every entry when `after` is `None`),
-    /// in badge order.
+    /// The entries above `after` (every entry when `after` is `None`), live or
+    /// waiting for their teardown, in badge order.
     pub fn entries_after(&self, after: Option<u64>) -> impl Iterator<Item = &ProcessEntry>
     {
         let start = match after
@@ -1773,16 +1743,16 @@ impl ProcessTable
     }
 
     /// Lightweight status lookup for `QUERY_PROCESS`: the entry's
-    /// [`QueryEntry`] when one is present; `None` if the badge is unknown
-    /// (already reaped or never existed).
+    /// [`QueryEntry`] when one is present, live or waiting for its teardown;
+    /// `None` if the badge is unknown (torn down or never existed).
     #[must_use]
     pub fn query_by_badge(&self, badge: u64) -> Option<QueryEntry>
     {
-        self.find_by_badge(badge).map(|e| QueryEntry {
+        self.entry(badge).map(|e| QueryEntry {
             started: e.started,
             thread_cap: e.thread_cap,
             aspace_cap: e.aspace_cap,
-            ended_with: e.ended_with,
+            ended_with: e.end.map(|end| end.reason).or(e.ended_with),
         })
     }
 
@@ -2685,8 +2655,8 @@ pub struct QueryEntry
     /// procmgr's slot for the child's address space, for the kernel's
     /// `CAP_INFO_ASPACE_END`.
     pub aspace_cap: u64,
-    /// The reason an earlier `QUERY_PROCESS` answer fixed
-    /// ([`ProcessEntry::ended_with`]).
+    /// The reason of its settled end ([`ProcessEntry::end`]), or the one an
+    /// earlier `QUERY_PROCESS` answer fixed ([`ProcessEntry::ended_with`]).
     pub ended_with: Option<u64>,
 }
 
@@ -3017,6 +2987,8 @@ mod tests
             parent: 0,
             contained: false,
             doomed: false,
+            turn: 0,
+            end: None,
             relay: 0,
             unanswered: false,
             end_queue: 0,
@@ -3036,6 +3008,73 @@ mod tests
             end_note: None,
             tree: crate::jobs::TreePlace::default(),
         }
+    }
+
+    /// Stop the marked process `badge` for good, as procmgr does.
+    pub(crate) fn stop(table: &mut ProcessTable, badge: u64)
+    {
+        use crate::holds::{HoldEvent, KernelAnswer, Plan};
+
+        let holds = &mut table.entry_mut(badge).expect("an entry").holds;
+        match holds.plan(HoldEvent::Ends)
+        {
+            Plan::Call(call) =>
+            {
+                let _ = holds.commit(HoldEvent::Ends, call, KernelAnswer::Made);
+            }
+            Plan::Done(_) =>
+            {}
+            Plan::Wait => panic!("no event is in flight"),
+        }
+        assert!(table.settle_stop(badge, None).is_some());
+    }
+
+    /// Stop every marked process and tear each down, one teardown at a time;
+    /// returns their entries in the order of the teardowns.
+    pub(crate) fn drain(table: &mut ProcessTable) -> Vec<ProcessEntry>
+    {
+        while let Some(badge) = table.next_stop()
+        {
+            stop(table, badge);
+        }
+        let mut taken = Vec::new();
+        while let Some(next) = table.next_teardown()
+        {
+            let teardowns::Teardown::Process(entry) = next
+            else
+            {
+                panic!("no reclaim is held");
+            };
+            table.end_teardown(entry.badge);
+            taken.push(entry);
+        }
+        taken
+    }
+
+    fn badges(entries: &[ProcessEntry]) -> Vec<u64>
+    {
+        entries.iter().map(|e| e.badge).collect()
+    }
+
+    /// The end of a process that exited with `reason`.
+    pub(crate) fn exited(reason: u64) -> ends::End
+    {
+        ends::End::of(Some(reason), None)
+    }
+
+    /// End `badge` as a reap does, and tear it down; returns its entry.
+    pub(crate) fn end_and_take(table: &mut ProcessTable, badge: u64) -> ProcessEntry
+    {
+        assert!(table.end_process(badge, exited(0), |_| {}));
+        stop(table, badge);
+        let Some(teardowns::Teardown::Process(entry)) = table.next_teardown()
+        else
+        {
+            panic!("the ended process's teardown may begin");
+        };
+        assert_eq!(entry.badge, badge);
+        table.end_teardown(badge);
+        entry
     }
 
     // Defect caught: an identity recorded on a child whose create already
@@ -4378,7 +4417,7 @@ mod tests
             query.state(Some(u64::from(EXITED) << 32), EXITED, Some(ended(0x100E))),
             QueryState::Exited(5)
         );
-        assert_eq!(table.take_ended(0x77, |_| {}).unwrap().ended_with, Some(5));
+        assert_eq!(end_and_take(&mut table, 0x77).ended_with, Some(5));
         // No live entry: nothing to fix.
         assert_eq!(table.latch_end(0x77, 9), 9);
     }
@@ -4449,7 +4488,7 @@ mod tests
             |idx| (idx == 0).then_some(()),
             |()| queue.try_recv(),
             |(badge, exit_reason)| {
-                if table.take_ended(badge, |_| {}).is_some()
+                if table.end_process(badge, exited(exit_reason), |_| {})
                 {
                     reaped.push((badge, exit_reason));
                 }
@@ -4473,7 +4512,7 @@ mod tests
         assert!(listed_all);
         for (badge, exit_reason) in dead
         {
-            if table.take_ended(badge, |_| {}).is_some()
+            if table.end_process(badge, exited(exit_reason), |_| {})
             {
                 reaped.push((badge, exit_reason));
             }
@@ -4486,6 +4525,13 @@ mod tests
         let mut live = Vec::new();
         table.for_each(|e| live.push(e.badge));
         assert_eq!(live, [7]);
+        // Each keeps its entry, and its reason, until its teardown.
+        let ends: Vec<Option<u64>> = drain(&mut table)
+            .iter()
+            .map(|e| e.end.map(|end| end.reason))
+            .collect();
+        assert_eq!(ends, [1, 2, 3, 4, 0, 0x100E].map(Some));
+        assert_eq!(table.len(), 1);
     }
 
     #[test]
@@ -4512,12 +4558,12 @@ mod tests
         assert_eq!(table.live_badges_after(Some(b(5)), &mut page), 0);
     }
 
-    // Defect caught: a process whose threads a teardown has not stopped yet
-    // that no listing names, so a holder of the listing that waits for the
-    // process's end goes on while it still runs, or whose badge a create draws
-    // again meanwhile, so the listing's end names the new process.
+    // Defect caught: a marked process no listing names before it is stopped,
+    // so a holder of the listing that waits for the process's end goes on
+    // while it still runs, or whose badge a create draws again before its
+    // teardown ends, so the listing's end names the new process.
     #[test]
-    fn a_process_being_torn_down_stays_listed_until_it_is_stopped()
+    fn an_ended_process_stays_listed_and_keeps_its_badge_until_its_teardown()
     {
         let mut table = ProcessTable::new();
         let b = |n: u64| (n << 32) | (n + 16);
@@ -4526,11 +4572,10 @@ mod tests
             assert_eq!(table.insert(entry_with_badge(b(n))), Ok(()));
         }
         let ending = |table: &mut ProcessTable, n: u64| {
-            let mut entry = table.take_by_badge(b(n)).unwrap();
             let mut name = names::NameCapture::default();
             name.feed(format!("{n}\0").as_bytes());
-            entry.name = name.name();
-            table.list_ending(&entry);
+            table.find_mut_by_badge(b(n)).unwrap().name = name.name();
+            assert!(table.end_process(b(n), exited(0), |_| {}));
         };
         ending(&mut table, 4);
         ending(&mut table, 1);
@@ -4567,9 +4612,16 @@ mod tests
             Err(InsertError::BadgeInUse)
         );
 
-        table.unlist_ended(b(3));
+        // Its teardown takes it off the listing, and its end frees the badge.
+        stop(&mut table, b(3));
+        assert!(matches!(
+            table.next_teardown(),
+            Some(teardowns::Teardown::Process(e)) if e.badge == b(3)
+        ));
         assert_eq!(table.live_badges_after(Some(b(2)), &mut page), 1);
         assert_eq!(page[0], b(4));
+        assert!(table.badge_in_use(b(3)));
+        table.end_teardown(b(3));
         assert!(!table.badge_in_use(b(3)));
     }
 
@@ -4602,7 +4654,7 @@ mod tests
     #[test]
     fn the_per_process_state_has_the_documented_size()
     {
-        assert_eq!(core::mem::size_of::<ProcessEntry>(), 824);
+        assert_eq!(core::mem::size_of::<ProcessEntry>(), 848);
         assert_eq!(core::mem::size_of::<threads::RegisteredThread>(), 24);
     }
 
@@ -5092,7 +5144,14 @@ mod tests
         taken.started = true;
         assert!(table.holds_mut().park(&taken));
         assert!(table.badge_in_use(16));
-        table.holds_mut().release(16).unwrap();
+        table.end_teardown(16);
+        assert!(table.release_hold(16));
+        assert!(table.badge_in_use(16), "its memory is not back yet");
+        assert!(matches!(
+            table.next_teardown(),
+            Some(teardowns::Teardown::Reclaim(r)) if r.badge == 16
+        ));
+        table.end_teardown(16);
         assert!(!table.badge_in_use(16));
     }
 
@@ -5188,13 +5247,8 @@ mod tests
         {
             assert!(!doomed(&table, badge), "{badge:#x} is outside the subtree");
         }
-        let mut taken = Vec::new();
-        while let Some(entry) = table.take_doomed(|_| panic!("no doomed child is re-parented"))
-        {
-            taken.push(entry.badge);
-        }
-        taken.sort_unstable();
-        assert_eq!(taken, [0x10, 0x20, 0x30]);
+        // Each after what is below it.
+        assert_eq!(badges(&drain(&mut table)), [0x10, 0x30, 0x20]);
         assert_eq!(table.len(), 3);
         assert_eq!(parent_of(&table, 0x40), 0x60);
     }
@@ -5223,7 +5277,7 @@ mod tests
                 }
             }
             table.find_mut_by_badge(badge(0)).unwrap().doomed = true;
-            let read = table.doom_descendants();
+            let read = table.doom_descendants(1);
             assert!(read <= table.len() * 4, "{read} entries read");
             for i in 0..PROCESSES
             {
@@ -5248,11 +5302,11 @@ mod tests
         child.relay = 44;
         assert_eq!(table.insert(child), Ok(()));
         assert!(table.doom_subtree(0x10));
-        let taken = table.take_doomed(|_| panic!("no relay is dropped by the destroy"));
-        assert_eq!(taken.map(|e| e.badge), Some(0x10));
-        assert!(
-            table.take_doomed(|_| ()).is_none(),
-            "the destroy took an entry whose create is unanswered"
+        assert_eq!(badges(&drain(&mut table)), [0x10]);
+        assert_eq!(
+            table.entry(0x20).map(|e| (e.holds.over(), e.parent)),
+            Some((false, 0)),
+            "the destroy left the entry whose create is unanswered"
         );
         let answer = table.answer_create(0x20, || panic!("a marked child's create is answered"));
         assert_eq!(answer, CreateAnswer::Refused);
@@ -5275,17 +5329,12 @@ mod tests
         assert_eq!(table.answer_create(0x20, || true), CreateAnswer::Answered);
         assert!(!table.find_by_badge(0x20).expect("live").unanswered);
         assert!(table.doom_subtree(0x10));
-        let mut taken: Vec<u64> = Vec::new();
-        while let Some(entry) = table.take_doomed(|_| ())
-        {
-            taken.push(entry.badge);
-            // The answered child keeps its relay for the end post.
-            if entry.badge == 0x20
-            {
-                assert_eq!(entry.relay, 44);
-            }
-        }
-        assert_eq!(taken, [0x10, 0x20]);
+        // The answered child keeps its relay for the end post.
+        let taken: Vec<(u64, u64)> = drain(&mut table)
+            .iter()
+            .map(|e| (e.badge, e.relay))
+            .collect();
+        assert_eq!(taken, [(0x20, 44), (0x10, 0)]);
     }
 
     #[test]
@@ -5319,8 +5368,12 @@ mod tests
         assert_eq!(taken.badge, 0x20);
         assert_eq!(taken.relay, 0);
         assert_eq!(dropped, [66]);
-        assert!(table.find_by_badge(0x20).is_none());
+        assert!(table.entry(0x20).is_none());
         assert!(table.take_refused(0x20, |_| ()).is_none());
+        // Its worker tears it down meanwhile, so no create draws its badge.
+        assert!(table.badge_in_use(0x20));
+        table.end_refused(0x20);
+        assert!(!table.badge_in_use(0x20));
     }
 
     #[test]
@@ -5330,8 +5383,7 @@ mod tests
         table.find_mut_by_badge(0x30).expect("live").relay = 77;
         assert_eq!(table.reserve_badge(0x50, 0x20, CreateOn::Other), Ok(()));
         let mut dropped = Vec::new();
-        let ended = table.take_ended(0x20, |relay| dropped.push(relay));
-        assert_eq!(ended.map(|e| e.badge), Some(0x20));
+        assert!(table.end_process(0x20, exited(0), |relay| dropped.push(relay)));
         assert_eq!(dropped, [77]);
         assert_eq!(parent_of(&table, 0x30), 0x10);
         assert_eq!(parent_of(&table, 0x40), 0x10);
@@ -5339,13 +5391,14 @@ mod tests
         assert_eq!(table.insert(entry_with_badge(0x50)), Ok(()));
         assert_eq!(parent_of(&table, 0x50), 0x10);
         // With no live ancestor left, the children have no parent.
-        assert!(table.take_ended(0x10, |_| ()).is_some());
+        assert!(table.end_process(0x10, exited(0), |_| ()));
         for badge in [0x30, 0x40, 0x50]
         {
             assert_eq!(parent_of(&table, badge), 0);
             assert!(!doomed(&table, badge));
         }
-        assert!(table.take_ended(0x10, |_| ()).is_none());
+        assert!(!table.end_process(0x10, exited(0), |_| ()));
+        assert_eq!(badges(&drain(&mut table)), [0x20, 0x10]);
     }
 
     #[test]
@@ -5361,8 +5414,9 @@ mod tests
         table.find_mut_by_badge(0x20).expect("live").contained = true;
         table.find_mut_by_badge(0x30).expect("live").relay = 5;
         assert_eq!(table.reserve_badge(0x60, 0x40, CreateOn::Other), Ok(()));
-        let ended = table.take_ended(0x20, |_| panic!("a doomed child keeps its relay"));
-        assert!(ended.is_some_and(|e| e.contained));
+        assert!(table.end_process(0x20, exited(3), |_| panic!(
+            "a doomed child keeps its relay"
+        )));
         assert!(doomed(&table, 0x30));
         assert!(doomed(&table, 0x40));
         assert!(!doomed(&table, 0x50));
@@ -5380,10 +5434,13 @@ mod tests
                 .collect::<Vec<_>>(),
             [0x50]
         );
-        while table
-            .take_doomed(|_| panic!("no doomed child is re-parented"))
-            .is_some()
-        {}
+        // Its end is posted last, once all below it is reclaimed.
+        let taken: Vec<(u64, Option<u64>)> = drain(&mut table)
+            .iter()
+            .map(|e| (e.badge, e.end.map(|end| end.reason)))
+            .collect();
+        let killed = Some(ends::End::of(None, None).reason);
+        assert_eq!(taken, [(0x40, killed), (0x30, killed), (0x20, Some(3))]);
         assert_eq!(table.len(), 2);
     }
 
@@ -5393,10 +5450,9 @@ mod tests
         let mut table = tree(&[(0x10, 0), (0x20, 0x10)]);
         assert_eq!(table.reserve_badge(0x30, 0x20, CreateOn::Other), Ok(()));
         assert!(table.doom_subtree(0x10));
-        // The root goes first; the create's creator, then the create, take its
-        // parent, none, and stay doomed.
-        assert!(table.take_ended(0x10, |_| ()).is_some());
-        assert!(table.take_ended(0x20, |_| ()).is_some());
+        // The create's creator goes first, then the root; the create takes
+        // their parent, none, and stays doomed.
+        assert_eq!(badges(&drain(&mut table)), [0x20, 0x10]);
         assert_eq!(
             table.insert(entry_with_badge(0x30)),
             Err(InsertError::CreatorEnded)
@@ -5426,6 +5482,9 @@ mod tests
         // refuses it with `INVALID_BADGE` as § Label 28 says.
         assert!(!table.is_child(0x10, 0x50));
         assert!(!table.is_child(0x10, 0x30));
+        // Nor is one that ended.
+        assert!(table.end_process(0x40, exited(0), |_| ()));
+        assert!(!table.is_child(0x10, 0x40));
         assert!(!table.is_child(0, 0x10));
         assert!(!table.is_child(0x10, 0x99));
     }

@@ -12,10 +12,12 @@
 //! tree configuration marked a job root draws a fresh id and starts a job
 //! whose first process is the child; every other create inherits its
 //! creator's id, and a re-parenting changes no id. procmgr keeps one record
-//! per job ([`Job`]) while a process of the job lives or a create of one is
-//! in progress, keyed by its first process's badge, which a handle naming the
+//! per job ([`Job`]) from its first create to the teardown of its last
+//! process, keyed by its first process's badge, which a handle naming the
 //! job carries as its identity and which no process takes while the record
-//! lives. The id is a counter of the table's, never reused in a boot and
+//! stands. The job is live, and a handle names it, while a process of it lives
+//! that no destroy has marked, or a create of one is in progress that none
+//! has. The id is a counter of the table's, never reused in a boot and
 //! never on the wire.
 
 use alloc::vec::Vec;
@@ -52,9 +54,12 @@ pub struct Job
     pub first: u64,
     /// The key the root's latest listing gave the job; `0` before one.
     pub key: u64,
-    /// The live entries and the creates in progress that carry the id; the
+    /// The entries and the creates in progress that carry the id; the
     /// record goes when it reaches `0`.
     members: usize,
+    /// Whether the job is live, which [`ProcessTable::list_jobs`] works out
+    /// for every job in one walk; meaningless outside it.
+    live: bool,
     /// Whether the last job verb was a `STOP`, so a member started from
     /// then on starts held.
     pub stopped: bool,
@@ -199,7 +204,8 @@ pub struct TreePlace
     pub job: u64,
     /// The id of the process's tree, under which the bound on the requests
     /// waiting on servers their senders chose shares its places
-    /// ([`crate::client_waits`]): a fresh one when the process was created on
+    /// ([`crate::client_waits`]) and the ended processes take their turns
+    /// ([`crate::teardowns`]): a fresh one when the process was created on
     /// a session creator or a tree creator, or by a fatal service or the
     /// un-badged creator, else its creator's ([`ProcessTable::reserve_badge`]).
     /// So a session is two trees, its leader's with everything the leader
@@ -399,6 +405,7 @@ impl ProcessTable
                 first,
                 key: 0,
                 members: 1,
+                live: false,
                 stopped: false,
                 busy: false,
                 name: ProcessName::EMPTY,
@@ -411,6 +418,46 @@ impl ProcessTable
             job.members = job.members.saturating_add(1);
         }
         Ok(id)
+    }
+
+    /// Whether `badge` is the first process's of a job whose record stands.
+    pub(crate) fn is_job_first(&self, badge: u64) -> bool
+    {
+        self.jobs.iter().any(|j| j.first == badge && badge != 0)
+    }
+
+    /// Whether the job `id` is live: a member no destroy has marked lives, or
+    /// a create of one that none has is in progress.
+    fn is_live_job(&self, id: u64) -> bool
+    {
+        id != 0
+            && (self
+                .entries
+                .iter()
+                .any(|e| e.tree.job == id && !e.is_marked())
+                || self.pending.iter().any(|p| p.job == id && !p.doomed))
+    }
+
+    /// Work out [`Job::live`] of every job, in one walk of the entries and
+    /// the creates in progress.
+    fn find_live_jobs(&mut self)
+    {
+        self.jobs.iter_mut().for_each(|j| j.live = false);
+        let members = self
+            .entries
+            .iter()
+            .filter(|e| !e.is_marked())
+            .map(|e| e.tree.job)
+            .chain(self.pending.iter().filter(|p| !p.doomed).map(|p| p.job));
+        for id in members.filter(|id| *id != 0)
+        {
+            // Sorted: ids are drawn in ascending order and a removal keeps it.
+            if let Ok(idx) = self.jobs.binary_search_by_key(&id, |j| j.id)
+                && let Some(job) = self.jobs.get_mut(idx)
+            {
+                job.live = true;
+            }
+        }
     }
 
     /// Count one member less of the job `id` (`0`: none); when none is
@@ -431,10 +478,10 @@ impl ProcessTable
         {
             return Vec::new();
         }
-        self.jobs.swap_remove(idx).observers.take()
+        self.jobs.remove(idx).observers.take()
     }
 
-    /// Settle the jobs of `entry`, which its end took out of the table: it
+    /// Settle the jobs of `entry`, which its teardown took out of the table: it
     /// leaves its job, whose observers are returned when it was the last
     /// member ([`Self::leave_job`]), and a job root's jobs lose their root,
     /// so a job-root cap of its badge names none of them.
@@ -451,11 +498,14 @@ impl ProcessTable
     }
 
     /// The live job a handle of identity `first` names: the job whose first
-    /// process's badge it is, while a process of the job lives.
+    /// process's badge it is.
     #[must_use]
     pub fn job_named(&self, first: u64) -> Option<&Job>
     {
-        self.jobs.iter().find(|j| j.first == first && first != 0)
+        self.jobs
+            .iter()
+            .find(|j| j.first == first && first != 0)
+            .filter(|j| self.is_live_job(j.id))
     }
 
     /// The badges of the live members of the job `id` no destroy has
@@ -470,7 +520,7 @@ impl ProcessTable
         for entry in self
             .entries
             .iter()
-            .filter(|e| e.tree.job == id && id != 0 && !e.doomed)
+            .filter(|e| e.tree.job == id && id != 0 && !e.is_marked())
         {
             members
                 .try_reserve(1)
@@ -489,7 +539,10 @@ impl ProcessTable
     pub fn job_top_members(&self, id: u64) -> Result<Vec<u64>, u64>
     {
         let mut tops = Vec::new();
-        for entry in self.entries.iter().filter(|e| e.tree.job == id && id != 0)
+        for entry in self
+            .entries
+            .iter()
+            .filter(|e| e.tree.job == id && id != 0 && e.end.is_none())
         {
             let parent_member = self
                 .find_by_badge(entry.parent)
@@ -512,10 +565,14 @@ impl ProcessTable
     /// refuses it. The caller keeps the queue of a refused observer.
     pub fn observe_job(&mut self, first: u64, observer: Observer) -> Result<(), u64>
     {
+        let id = self
+            .job_named(first)
+            .map(|j| j.id)
+            .ok_or(procmgr_errors::INVALID_BADGE)?;
         let job = self
             .jobs
             .iter_mut()
-            .find(|j| j.first == first && first != 0)
+            .find(|j| j.id == id)
             .ok_or(procmgr_errors::INVALID_BADGE)?;
         job.observers
             .add(observer)
@@ -574,9 +631,8 @@ impl ProcessTable
     /// every create in progress that joins the job
     /// ([`Self::doom_job_creates`]), so from this hold on none of them adds a
     /// member. A member `ended` finds already ended is left for the caller to
-    /// reap as its end would ([`Self::take_ended`]), one at a time
-    /// ([`JobDoom::ended`]), unless it is below a marked one. It runs no
-    /// thread, so it sends no further request.
+    /// end as its reap would ([`Self::end_process`]), one at a time
+    /// ([`JobDoom::ended`]), unless it is below a marked one.
     ///
     /// The marks read each entry a fixed number of times, whatever the job's
     /// members, and `ended` is asked once of each member not yet marked.
@@ -586,22 +642,26 @@ impl ProcessTable
         {
             return JobDoom::default();
         }
+        let turn = self.begin_marks();
         let mut found = self.doom_job_creates(id);
         for entry in self
             .entries
             .iter_mut()
-            .filter(|e| e.tree.job == id && !e.doomed)
+            .filter(|e| e.tree.job == id && !e.is_marked())
         {
             found = true;
-            entry.doomed = !ended(entry);
+            if !ended(entry)
+            {
+                entry.doom(turn);
+            }
         }
-        let _ = self.doom_descendants();
+        let _ = self.doom_descendants(turn);
         JobDoom {
             found,
             ended: self
                 .entries
                 .iter()
-                .find(|e| e.tree.job == id && !e.doomed)
+                .find(|e| e.tree.job == id && !e.is_marked())
                 .map(|e| e.badge),
         }
     }
@@ -715,11 +775,12 @@ impl ProcessTable
         {
             return Err(procmgr_errors::INVALID_BADGE);
         }
+        self.find_live_jobs();
         if after.is_none()
         {
             for idx in 0..self.jobs.len()
             {
-                if self.jobs.get(idx).is_none_or(|j| j.root != root)
+                if self.jobs.get(idx).is_none_or(|j| j.root != root || !j.live)
                 {
                     continue;
                 }
@@ -737,7 +798,7 @@ impl ProcessTable
             let Some(next) = self
                 .jobs
                 .iter()
-                .filter(|j| j.root == root && j.key > cursor)
+                .filter(|j| j.root == root && j.live && j.key > cursor)
                 .min_by_key(|j| j.key)
             else
             {
@@ -781,6 +842,7 @@ impl ProcessTable
             .iter()
             .find(|j| j.root == root && j.key == key && key != 0)
             .map(|j| j.id)
+            .filter(|id| self.is_live_job(*id))
             .ok_or(procmgr_errors::INVALID_ARGUMENT)
     }
 
@@ -904,7 +966,7 @@ mod tests
 {
     use super::*;
     use crate::names::NameCapture;
-    use crate::tests::entry_with_badge;
+    use crate::tests::{drain, end_and_take, entry_with_badge};
     use crate::{CreateOn, ProcessTable};
 
     const HOLDER: u64 = 0x10;
@@ -932,7 +994,7 @@ mod tests
     /// End `badge` as a reap does; returns the observers of a job it ended.
     fn end(table: &mut ProcessTable, badge: u64) -> Vec<Observer>
     {
-        let entry = table.take_ended(badge, |_| {}).expect("live entry");
+        let entry = end_and_take(table, badge);
         table.settle_jobs(&entry)
     }
 
@@ -1265,8 +1327,7 @@ mod tests
         assert_eq!(table.insert(entry_with_badge(HOLDER)), Ok(()));
         create_private(&mut table, LEADER, HOLDER, CreateOn::SessionCreator);
         assert_eq!(table.reserve_badge(0x30, LEADER, CreateOn::Other), Ok(()));
-        let ended = table.take_ended(LEADER, |_| {}).expect("live entry");
-        let _ = table.settle_jobs(&ended);
+        assert_eq!(end(&mut table, LEADER), []);
         assert_eq!(table.insert(entry_with_badge(0x30)), Ok(()));
         assert!(private(&table, 0x30));
         assert!(
@@ -1436,14 +1497,24 @@ mod tests
                 Err(InsertError::CreatorEnded)
             );
         }
-        let mut taken = Vec::new();
-        while let Some(entry) = table.take_doomed(|_| panic!("no member is re-parented"))
-        {
-            taken.push(entry.badge);
-            let _ = table.settle_jobs(&entry);
-        }
-        assert_eq!(taken, [0x31, 0x32]);
+        // The job is live for no request from the mark on, and its badge is
+        // no other process's until its last member's teardown.
         assert!(table.job_named(0x30).is_none());
+        assert!(table.badge_in_use(0x30));
+        assert_eq!(
+            table.observe_job(0x30, observer(0x900)),
+            Err(procmgr_errors::INVALID_BADGE)
+        );
+        let taken = drain(&mut table);
+        assert_eq!(
+            taken.iter().map(|e| e.badge).collect::<Vec<_>>(),
+            [0x31, 0x32]
+        );
+        for entry in &taken
+        {
+            let _ = table.settle_jobs(entry);
+        }
+        assert!(!table.badge_in_use(0x30));
         // The root and its other processes are not the job's.
         assert!(table.find_by_badge(LEADER).is_some_and(|e| !e.doomed));
         assert_eq!(table.doom_job(a, |_| false), JobDoom::default());
@@ -1496,8 +1567,7 @@ mod tests
         create(&mut table, 0x40, LEADER, CreateOn::Other);
         let mut keys = [5, 6].into_iter();
         assert_eq!(listing(&mut table, LEADER, &mut keys).len(), 1);
-        let leader = table.take_ended(LEADER, |_| {}).expect("live root");
-        let _ = table.settle_jobs(&leader);
+        assert_eq!(end(&mut table, LEADER), []);
         assert!(table.job_named(0x40).is_some_and(|j| j.root == 0));
         let mut out = [(0, 0, ProcessName::EMPTY); 4];
         assert_eq!(

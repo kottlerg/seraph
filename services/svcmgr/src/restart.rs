@@ -35,7 +35,7 @@ use svcmgr_defs::DeathTag;
 use svcmgr_defs::boot_round::{HungInBootstrap, round_deadline_ns};
 use svcmgr_defs::emergency::PRINT_BOUND_MS;
 use svcmgr_defs::held_lines::{Down, Hangs, HeldLines, KillOf, Line, Service, SinkHeld};
-use svcmgr_defs::launch_retry::{LAUNCH_RETRY_LIMIT, LaunchRetry};
+use svcmgr_defs::launch_retry::{LAUNCH_RETRY_LIMIT, LaunchRetry, RELEASE_BOUND_MS};
 use svcmgr_defs::memory_wait::{
     CreateCause, CreateFailure, CreateStep, MemoryWait, MemoryWaits, Refused, Retry, WaitPath,
     WalkError,
@@ -65,11 +65,12 @@ pub enum DeathOutcome
     /// instance, and waits in the memory wait (`svcmgr_defs::memory_wait`),
     /// which [`retry_memory_wait`] retries.
     WaitingForMemory,
-    /// procmgr's create of the restart failed because the service's binary
-    /// was not read ([`CreateFailure::NotRead`]): the service is inactive,
-    /// holds no instance, and waits in the launch retry
-    /// (`svcmgr_defs::launch_retry`), which [`retry_launch`] retries.
-    WaitingForFile,
+    /// The restart's create failed because the service's binary was not read,
+    /// or was not made because the last instance was not torn down
+    /// ([`CreateFailure::retried_later`]): the service is inactive, holds no
+    /// instance, and waits in the launch retry (`svcmgr_defs::launch_retry`),
+    /// which [`retry_launch`] retries.
+    WaitingForRetry,
 }
 
 /// Result of a successful `CREATE_FROM_FILE` reply, shared by the
@@ -789,16 +790,18 @@ impl RestartCtx
 /// A create procmgr refuses for want of memory moves the restart into the
 /// memory wait (`svcmgr_defs::memory_wait`), which [`retry_memory_wait`]
 /// retries, unless the service may not wait; a create that failed because
-/// the binary was not read moves it into the launch retry
-/// (`svcmgr_defs::launch_retry`), which [`retry_launch`] retries, unless it is
-/// the log sink's; every other failure ends the service down. The log sink's
-/// restart enters the wait on any failure of its create. `waited` is the log sink's wait when a retry of it made an instance
-/// that died during its bootstrap ([`retry_memory_wait`]): its death's held
-/// lines then name the death the wait restarted, count the instances that
-/// died since, and report the wait, and a further wait carries its count of
-/// timed retries on, so the log sink's whole wait stays within
-/// `LOG_SINK_RETRY_LIMIT`, and the failure that entered the first wait, which
-/// its line names. `None` for a routed death.
+/// the binary was not read, or that waits for the teardown of the last
+/// instance, moves it into the launch retry (`svcmgr_defs::launch_retry`),
+/// which [`retry_launch`] retries, unless it is the log sink's; every other
+/// failure ends the service down. The log sink's restart enters the wait on
+/// any failure of its create. `waited` is the log sink's wait when a retry of
+/// it made an instance that died during its bootstrap
+/// ([`retry_memory_wait`]): its death's held lines then name the death the
+/// wait restarted, count the instances that died since, and report the wait,
+/// and a further wait carries its count of timed retries on, so the log
+/// sink's whole wait stays within `LOG_SINK_RETRY_LIMIT`, and the failure
+/// that entered the first wait, which its line names. `None` for a routed
+/// death.
 ///
 /// Returns a [`DeathOutcome`] the caller routes:
 ///
@@ -810,9 +813,10 @@ impl RestartCtx
 ///   shutdown request through the shutdown actuator's declared name).
 /// * `WaitingForMemory` — the restart waits for memory, the service down
 ///   meanwhile; the caller does nothing more.
-/// * `WaitingForFile` — the restart waits to make its create again, its
-///   binary not read (`svcmgr_defs::launch_retry`), the service down
-///   meanwhile; the caller does nothing more.
+/// * `WaitingForRetry` — the restart waits to make its create again, its
+///   binary not read or its last instance not torn down
+///   (`svcmgr_defs::launch_retry`), the service down meanwhile; the caller does
+///   nothing more.
 pub fn handle_death(
     svc: &mut ServiceEntry,
     exit_reason: u64,
@@ -888,9 +892,9 @@ pub fn handle_death(
         if let Respawn::Failed(cause) = respawn
         {
             svc.active = false;
-            if cause.failure() == CreateFailure::NotRead && lines == DeathLines::Written
+            if cause.failure().retried_later() && lines == DeathLines::Written
             {
-                return restart_not_read(svc, ctx, registry, 0, exit_reason, held);
+                return restart_later(svc, ctx, registry, (0, cause), exit_reason, held);
             }
             let Some(mut wait) =
                 refused_create(ctx, Refused::Decided { exit_reason }, cause, recipe)
@@ -1078,21 +1082,27 @@ pub fn retry_memory_wait(
 }
 
 /// The retry that follows attempt `made` (0 for the launch or restart
-/// itself) of the create of `service`, refused because its binary was not
-/// read (`svcmgr_defs::launch_retry`), logged; `None`, logged, once the
+/// itself) of the create of `service`, whose failure `failure` is one retried
+/// later (`svcmgr_defs::launch_retry`), logged; `None`, logged, once the
 /// retries are given up. Shared by the first launch and the restart.
-pub(crate) fn not_read_retry(service: &str, made: u32) -> Option<LaunchRetry>
+pub(crate) fn later_retry(service: &str, made: u32, failure: CreateFailure) -> Option<LaunchRetry>
 {
+    let why = if failure == CreateFailure::NotReleased
+    {
+        "last instance not torn down"
+    }
+    else
+    {
+        "binary not read"
+    };
     let Some(retry) = LaunchRetry::after(made, crate::now_ns())
     else
     {
-        std::os::seraph::log!(
-            warn: "{service}: binary not read after {LAUNCH_RETRY_LIMIT} retries"
-        );
+        std::os::seraph::log!(warn: "{service}: {why} after {LAUNCH_RETRY_LIMIT} retries");
         return None;
     };
     std::os::seraph::log!(
-        warn: "{service}: binary not read, retry={} limit={LAUNCH_RETRY_LIMIT} delay={} ms",
+        warn: "{service}: {why}, retry={} limit={LAUNCH_RETRY_LIMIT} delay={} ms",
         retry.retry(),
         retry.delay_ms()
     );
@@ -1100,26 +1110,26 @@ pub(crate) fn not_read_retry(service: &str, made: u32) -> Option<LaunchRetry>
 }
 
 /// The outcome of the restart of `svc` whose attempt `made` (0 for the
-/// restart itself) procmgr's create refused because the binary was not read,
-/// the death it restarts having exit reason `exit_reason`: the launch retry
+/// restart itself) failed for `cause`, one retried later, the death it
+/// restarts having exit reason `exit_reason`: the launch retry
 /// (`svcmgr_defs::launch_retry`), which [`retry_launch`] makes when it is
 /// due, or, once its retries are given up, the service permanently down, its
 /// lines `held`. Not for the log sink, whose restart waits on any failure in
 /// its memory wait.
-fn restart_not_read(
+fn restart_later(
     svc: &mut ServiceEntry,
     ctx: &RestartCtx,
     registry: &mut registry::Registry,
-    made: u32,
+    (made, cause): (u32, CreateCause),
     exit_reason: u64,
     held: HeldLines,
 ) -> DeathOutcome
 {
     svc.active = false;
-    if let Some(retry) = not_read_retry(svc.name_str(), made)
+    if let Some(retry) = later_retry(svc.name_str(), made, cause.failure())
     {
         svc.launch_retry = Some(RestartRetry { retry, exit_reason });
-        return DeathOutcome::WaitingForFile;
+        return DeathOutcome::WaitingForRetry;
     }
     permanent_death_outcome(svc, ctx, registry, DeathLines::Written, held, Down::GivenUp)
 }
@@ -1129,9 +1139,9 @@ fn restart_not_read(
 /// make its create again, charging the budget nothing, since the death it
 /// restarts was charged when the restart was decided. A new instance that runs
 /// ends the retry; one that dies during its bootstrap is a new death, decided
-/// by [`handle_death`] and charged. A create whose binary was again not read
-/// waits for the next retry, and leaves the service permanently down once the
-/// retries are given up; one refused for want of memory enters the memory
+/// by [`handle_death`] and charged. A create that again fails for a cause
+/// retried later waits for the next retry, and leaves the service permanently
+/// down once the retries are given up; one refused for want of memory enters the memory
 /// wait as a decided restart's refusal does; any other failure leaves the
 /// service permanently down. `None` when the service waits for no retry, or
 /// its retry is not due.
@@ -1167,9 +1177,14 @@ pub fn retry_launch(
             held,
             down,
         )),
-        Respawn::Failed(cause) if cause.failure() == CreateFailure::NotRead => Some(
-            restart_not_read(svc, ctx, registry, retry.retry(), exit_reason, held),
-        ),
+        Respawn::Failed(cause) if cause.failure().retried_later() => Some(restart_later(
+            svc,
+            ctx,
+            registry,
+            (retry.retry(), cause),
+            exit_reason,
+            held,
+        )),
         Respawn::Failed(cause) =>
         {
             if let Some(wait) = refused_create(ctx, Refused::Decided { exit_reason }, cause, recipe)
@@ -1411,9 +1426,10 @@ pub(crate) fn log_line(line: &Line<'_>)
 /// (`crate::emergency`). After a kill whose destroy procmgr did not
 /// answer or refused (`Down::NotDestroyed`) it asks procmgr nothing: it
 /// writes them as the kill's lines say
-/// (`svcmgr_defs::sink_watch::not_destroyed_lines`).
+/// (`svcmgr_defs::sink_watch::not_destroyed_lines`). No instance follows, so
+/// the end queue of the last one is released with no wait for its post.
 fn permanent_death_outcome(
-    svc: &ServiceEntry,
+    svc: &mut ServiceEntry,
     ctx: &RestartCtx,
     registry: &mut registry::Registry,
     lines: DeathLines,
@@ -1421,6 +1437,7 @@ fn permanent_death_outcome(
     down: Down,
 ) -> DeathOutcome
 {
+    release_end_queue(svc);
     if lines == DeathLines::Held
     {
         ctx.sink_hang.set(Hangs::default());
@@ -1537,20 +1554,21 @@ enum Respawn
     NotDestroyed(Down),
 }
 
-/// Release svcmgr's hold on the dead instance of `svc`: reclaim its kernel
-/// objects (thread, address space, `CSpace`, `ProcessInfo` memory cap)
-/// through `DESTROY_PROCESS`, whose `CSpace` teardown cascades the memory caps
-/// handed to the dead process via `REQUEST_MEMORY_CAPS` (which procmgr no longer
-/// holds caps on) back into memmgr's pool, then delete its process handle, its
-/// exited thread, for an instance init created by raw syscalls its address
-/// space, and the node handle of its budget node, which memmgr refuses once it
-/// is gone. Each is zeroed, so a second call does nothing. Run before a restart
-/// creates the next instance, and when a death leaves the service permanently
-/// down, so an entry no instance follows holds none of the dead one's objects.
-/// A service init created by raw syscalls (memmgr, procmgr) has no process
-/// handle; every other service holds the handle its launch, its last restart,
-/// or init's endowment (devmgr, vfsd) recorded. A teardown procmgr already ran
-/// makes the destroy a no-op reply.
+/// Release svcmgr's hold on the dead instance of `svc`: `DESTROY_PROCESS`,
+/// at whose reply no thread of it runs and after which procmgr reclaims its
+/// kernel objects (thread, address space, `CSpace`, `ProcessInfo` memory cap),
+/// whose `CSpace` teardown cascades the memory caps handed to the dead process
+/// via `REQUEST_MEMORY_CAPS` (which procmgr no longer holds caps on) back into
+/// memmgr's pool; then delete its process handle, its exited thread, for an
+/// instance init created by raw syscalls its address space, and the node handle
+/// of its budget node, which memmgr refuses once it is gone. Each is zeroed, so
+/// a second call does nothing. Run before a restart creates the next instance,
+/// which waits for the reclaim ([`await_release`]), and when a death leaves the
+/// service permanently down, so an entry no instance follows holds none of the
+/// dead one's objects. A service init created by raw syscalls (memmgr, procmgr)
+/// has no process handle; every other service holds the handle its launch, its
+/// last restart, or init's endowment (devmgr, vfsd) recorded. The destroy of an
+/// instance procmgr already reaped changes nothing.
 fn release_instance(svc: &mut ServiceEntry, ctx: &RestartCtx)
 {
     if svc.process_handle != 0
@@ -1572,6 +1590,51 @@ fn release_instance(svc: &mut ServiceEntry, ctx: &RestartCtx)
             let _ = syscall::cap_delete(*cap);
             *cap = 0;
         }
+    }
+}
+
+/// Wait for the end of the instance [`release_instance`] destroyed, up to
+/// [`RELEASE_BOUND_MS`]: procmgr posts it to the entry's end queue once it has
+/// reclaimed what the instance and every process below it held. Returns `true`,
+/// the queue released, once it is posted, and at once for an entry with no
+/// queue; `false` when the bound passed first, the queue kept for the next
+/// attempt's wait.
+fn await_release(svc: &mut ServiceEntry) -> bool
+{
+    if svc.end_queue == 0
+    {
+        return true;
+    }
+    let deadline_ns = crate::now_ns().saturating_add(RELEASE_BOUND_MS.saturating_mul(1_000_000));
+    loop
+    {
+        let left_ns = deadline_ns.saturating_sub(crate::now_ns());
+        if left_ns == 0
+        {
+            return false;
+        }
+        match syscall::event_recv_timeout(svc.end_queue, left_ns.div_ceil(1_000_000))
+        {
+            Err(e) if e == SyscallError::Interrupted as i64 =>
+            {}
+            Err(e) if e == SyscallError::WouldBlock as i64 => return false,
+            // Each instance has a queue of its own, so any post is its end; a
+            // queue that answers otherwise will post nothing.
+            Ok(_) | Err(_) => break,
+        }
+    }
+    release_end_queue(svc);
+    true
+}
+
+/// Delete the end queue of `svc`, if it holds one: procmgr's post of an end
+/// it has yet to make then goes nowhere.
+fn release_end_queue(svc: &mut ServiceEntry)
+{
+    if svc.end_queue != 0
+    {
+        let _ = syscall::cap_delete(svc.end_queue);
+        svc.end_queue = 0;
     }
 }
 
@@ -1711,15 +1774,17 @@ fn end_down(
     permanent_death_outcome(svc, ctx, registry, lines, held, down)
 }
 
-/// Release the dead instance ([`release_instance`]), create a new process
-/// via procmgr, bind its death observers (its main thread's, and its address
-/// space's through procmgr) under the slot's next instance, start it, and
-/// serve its bootstrap rounds. The observers are bound before `START_PROCESS`, so no death of the
+/// Release the dead instance ([`release_instance`]), wait for its teardown
+/// ([`await_release`]; past the bound no create is made, a
+/// `CreateStep::Release` failure), create a new process via procmgr, bind its
+/// death observers (its main thread's, and its address space's through procmgr)
+/// under the slot's next instance and its end queue, start it, and serve its
+/// bootstrap rounds. The observers are bound before `START_PROCESS`, so no death of the
 /// new instance precedes them. Returns [`Respawn::Started`] on success, and
 /// [`Respawn::DiedInBootstrap`] when the instance dies before its rounds
 /// reach it ([`serve_boot_slots`]); on a failure after the create the new
-/// child is destroyed and the entry holds no instance (`process_handle` and
-/// `thread_cap` zero), [`Respawn::Failed`].
+/// child is destroyed and the entry holds no instance (`process_handle`,
+/// `thread_cap` and `end_queue` zero), [`Respawn::Failed`].
 fn restart_process(
     svc: &mut ServiceEntry,
     ctx: &RestartCtx,
@@ -1729,6 +1794,15 @@ fn restart_process(
 ) -> Respawn
 {
     release_instance(svc, ctx);
+    let started_ns = crate::now_ns();
+    if !await_release(svc)
+    {
+        return Respawn::Failed(CreateCause::since(
+            CreateStep::Release,
+            started_ns,
+            crate::now_ns(),
+        ));
+    }
 
     let started_ns = crate::now_ns();
     let started = || CreateCause::since(CreateStep::Start, started_ns, crate::now_ns());
@@ -1747,14 +1821,17 @@ fn restart_process(
 
     let instance = svc.instance.wrapping_add(1);
     let tag = DeathTag { slot, instance };
-    if !bind_instance_observers(ctx, new_thread_cap, process_handle, tag.correlator())
+    let Some(end_queue) =
+        bind_instance_observers(ctx, new_thread_cap, process_handle, tag.correlator())
+    else
     {
         lines.restart_step_failed(svc.name_str(), "death observer bind");
         destroy_partial_child(process_handle, new_thread_cap, ctx.ipc_buf);
         delete_caps(&[node_handle, session_creator]);
         return Respawn::Failed(started());
-    }
+    };
     svc.process_handle = process_handle;
+    svc.end_queue = end_queue;
     svc.thread_cap = new_thread_cap;
     svc.node_handle = node_handle;
     svc.instance = instance;
@@ -1763,6 +1840,7 @@ fn restart_process(
     let fail = |svc: &mut ServiceEntry| {
         destroy_partial_child(process_handle, new_thread_cap, ctx.ipc_buf);
         delete_caps(&[node_handle]);
+        release_end_queue(svc);
         svc.process_handle = 0;
         svc.thread_cap = 0;
         svc.node_handle = 0;
@@ -2389,18 +2467,58 @@ pub(crate) fn destroy_partial_child(process_handle: u64, thread_cap: u64, ipc_bu
 /// main thread (`thread_cap`), and one on its address space, which procmgr
 /// binds on svcmgr's behalf through `process_handle` ([`bind_fault_observer`]),
 /// so the first terminal fault or process exit of any of its threads reaches
-/// svcmgr. True when
-/// both are bound. Shared by the launch and restart paths, which call it
-/// before `START_PROCESS`.
+/// svcmgr; and an end queue of its own ([`observe_end`]). Returns the end queue
+/// when all three are bound. Shared by the launch and restart paths, which call
+/// it before `START_PROCESS`.
 pub(crate) fn bind_instance_observers(
     ctx: &RestartCtx,
     thread_cap: u64,
     process_handle: u64,
     correlator: u64,
-) -> bool
+) -> Option<u64>
 {
-    ctx.deaths.bind_thread(thread_cap, correlator).is_ok()
-        && bind_fault_observer(&ctx.deaths, process_handle, correlator, ctx.ipc_buf)
+    let bound = ctx.deaths.bind_thread(thread_cap, correlator).is_ok()
+        && bind_fault_observer(&ctx.deaths, process_handle, correlator, ctx.ipc_buf);
+    if bound
+    {
+        observe_end(process_handle, ctx.ipc_buf)
+    }
+    else
+    {
+        None
+    }
+}
+
+/// Have procmgr post the end of the process `process_handle` names to a new
+/// queue (`procmgr_labels::OBSERVE`), which a restart waits on
+/// ([`await_release`]). The queue holds the one entry an end is. `None`, the
+/// queue released, when it cannot be made or procmgr does not take it.
+pub(crate) fn observe_end(process_handle: u64, ipc_buf: *mut u64) -> Option<u64>
+{
+    let queue = std::os::seraph::object_slab_retype(
+        std::os::seraph::event_queue_retype_bytes(1, 0),
+        |slab| syscall::event_queue_create(slab, 1).ok(),
+    )?;
+    let observed = syscall::cap_derive(queue, syscall::RIGHTS_EQ_POST).is_ok_and(|post| {
+        let msg = IpcMessage::builder(procmgr_labels::OBSERVE)
+            .word(0, 0)
+            .cap(post)
+            .build();
+        // SAFETY: `ipc_buf` is svcmgr's registered IPC buffer.
+        let reply = unsafe { ipc::ipc_call(process_handle, &msg, ipc_buf) };
+        if reply.is_err()
+        {
+            // The call did not transfer the copy.
+            let _ = syscall::cap_delete(post);
+        }
+        reply.is_ok_and(|reply| reply.label == procmgr_errors::SUCCESS)
+    });
+    if !observed
+    {
+        let _ = syscall::cap_delete(queue);
+        return None;
+    }
+    Some(queue)
 }
 
 /// The exit reason of a service the kernel shows dead in the caps svcmgr holds

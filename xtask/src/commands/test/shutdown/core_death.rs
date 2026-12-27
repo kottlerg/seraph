@@ -383,7 +383,7 @@ fn route(target: Target) -> Route
         Target::ProcmgrReaper => Route::Hardware(Breakpoint {
             binary: "system/services/procmgr",
             bias_line: PROCMGR_BIAS,
-            function: "procmgr::process::reap_dead",
+            function: "procmgr::endings::reap_dead",
             take: breakpoint_kill::Take::Any,
             deed: Deed::Kill,
         }),
@@ -926,7 +926,7 @@ mod tests
         {
             unreachable!()
         };
-        assert_eq!(reaper.function, "procmgr::process::reap_dead");
+        assert_eq!(reaper.function, "procmgr::endings::reap_dead");
         // Defect caught: memmgr's kill landing on its main thread, which
         // the death of any receive thread must not need.
         let Route::Hardware(memmgr) = route(Target::Memmgr)

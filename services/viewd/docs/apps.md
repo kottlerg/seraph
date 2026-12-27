@@ -91,11 +91,13 @@ root over it, before it is used, and a node that does not check refuses whatever
   once its leaf is the one its level-0 node holds (`FileCheck::block`, whose `Checked` block is the
   only form a read hands over). A file of one block is handed over once its bytes hash to the line's
   SHA-512. `FS_READ` copies the checked bytes into its reply; `FS_READ_MEMORY` copies the checked
-  block into a page only the view service has mapped, unmaps it, and only then hands the client a
-  map-only cap on it. A block or a node that does not check answers `IO_ERROR`, logged, and
-  nothing of the block is handed over. A file or a tree file the store changes after the open is
-  refused at the next read that meets a changed block or reads a changed node. A read at or past
-  the file's end reads nothing from the store.
+  block into a zeroed page no client can reach yet, and only then hands the client a map-only cap
+  on it. The view service's own mapping of the page stays in the sessions' window until the page
+  goes back (§ Charging), and it writes the page no more while a client can see it. A block or a
+  node that does not check answers `IO_ERROR`, logged, and nothing of the block is handed over. A
+  file or a tree file the store changes after the open is refused at the next read that meets a
+  changed block or reads a changed node. A read at or past the file's end reads nothing from the
+  store.
 
 A client never maps a page the store's server can write, and never reads a byte that has not been
 checked against the seal after the view service read it, but for a seal object's trailer

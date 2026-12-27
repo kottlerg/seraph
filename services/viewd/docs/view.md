@@ -208,11 +208,14 @@ most `VOLUMES_MAX` (16) volumes, and a name once.
   server lives and does not answer costs `CALL_TIMEOUT_MS` (10 s), then `IoError`, as every
   forward's.
 - **The root is the placer's word.** The view service checks that the root is an endpoint
-  capability with Send and Grant, and cannot tell which server's endpoint it is: no syscall compares
-  two capabilities' objects. A root on the view service's own namespace endpoint is served by its
-  other namespace thread, and a walk through it that needs more threads than the view service has
-  waits out `CALL_TIMEOUT_MS` and answers `IoError`. Only the leader mints a placer, and it hands
-  one only to a program it trusts with the session's media.
+  capability with Send and Grant, and does not check which server's endpoint it is. It could
+  recognise its own, which it receives on (`SYS_ENDPOINT_BADGE`), or one it holds a key for
+  (`SYS_ENDPOINT_IDENTIFY`), and name no other. A root on its own namespace endpoint is served by
+  its other namespace thread, and a walk through it that needs more threads than the view service
+  has waits out `CALL_TIMEOUT_MS` and answers `IoError`. `ADD_VOLUME` does not refuse such a root,
+  since a walk can come back to the view service through another server too, where no such check
+  sees it; the deadline ends every such walk. Only the leader mints a placer, and it hands one only
+  to a program it trusts with the session's media.
 
 The session view holds every volume read-write. A launch view holds the volumes its grant names,
 each by its `volume:<name>` ask or `namespace`, `namespace:read` read-only, and lists `/volumes`

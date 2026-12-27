@@ -56,6 +56,7 @@ use firmware::dma::{
     Confinement, DeviceReplay, DmaTable, IommuBlock, Mapping, PhysBase, ReservedRange, Withdrawn,
 };
 use firmware::dma_flow::{self, Calls};
+use firmware::iommu_call::CallError;
 use firmware::iommu_link::Called;
 use firmware::pci::FileUnreached;
 use firmware::worker_request::{map_access, unmap_address};
@@ -310,9 +311,11 @@ impl Calls for Shared
         }
     }
 
-    fn install(&self, to: Called, handle: u64, mapping: &Mapping) -> Result<(), u64>
+    fn install(&self, to: Called, handle: u64, mapping: &Mapping) -> Result<(), CallError>
     {
-        let client = self.client().ok_or(iommu_errors::HARDWARE_TIMEOUT)?;
+        let client = self
+            .client()
+            .ok_or(CallError::Code(iommu_errors::HARDWARE_TIMEOUT))?;
         client.map_on(to, handle, mapping.device_addr, mapping.access, mapping.cap)
     }
 

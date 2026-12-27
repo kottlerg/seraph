@@ -141,8 +141,8 @@ responsibilities are:
   specific matches are a conflict that devmgr logs and binds neither of, and a
   declaration's instance limit counts the devices bound to a driver of its
   name in that order.
-  A pass binds a device at most once a boot, so a drivers-directory declaration
-  never takes a device a boot module's driver holds. The bind
+  A pass binds a device's record at most once for the function that holds it, so a
+  drivers-directory declaration never takes a device a boot module's driver holds. The bind
   (`services/devmgr/src/bind.rs`) gives the driver its own service endpoint
   and, from the device's record only
   ([docs/pci-enumeration.md](pci-enumeration.md) § Per-Device Capability
@@ -419,7 +419,12 @@ responsibilities are:
   no bounded wait in their setup. The synchronous IPC calls every driver's setup makes (memmgr,
   and devmgr's own `QUERY_DEVICE_INFO`) are not bounded; a driver blocked in
   one past the bound is withdrawn like a hung one. The bound is the timeout of
-  the control thread's own wait, so no settle is without it.
+  the control thread's own wait, so no settle is without it. A driver of an
+  earlier batch that dies meanwhile is withdrawn from the settle, which answers
+  no call until that ends, so the time it takes is added to the bound. Once the
+  bound has passed, the settle still takes what is ready, at most one call for
+  each driver, so a report made in time is not lost and a driver that keeps
+  calling does not extend the settle.
 
   A further batch runs for each `devmgr_labels::BIND_DRIVERS`, gated on `BIND_AUTHORITY`, which only
   svctest's seed-only `devmgr.bind` cap carries (seeded as `SEND|GRANT`, as only it and each

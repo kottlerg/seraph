@@ -89,6 +89,7 @@ use firmware::dma::{
     reserved_ranges,
 };
 use firmware::dmar::{self, Bdf, Resolved};
+use firmware::iommu_call::{CallError, transfer_failure};
 use firmware::iommu_link::{Called, Link, Step, Stopped};
 use firmware::iommu_restart::{
     self, Domain, Domains, Holds, Outcome, Refusal, RemapEntry, RemapTable, Remaps, Replay, Widths,
@@ -182,16 +183,6 @@ fn bdf_word(bus: u8, device: u8, function: u8) -> u16
 /// requests of one take of its faults or of one restart's replay and commit
 /// together ([`Until`]).
 const ANSWER_TIMEOUT: Duration = Duration::from_millis(iommu_labels::IOMMU_ANSWER_TIMEOUT_MS);
-
-/// How long a DMA-thread call waits for a restart of the IOMMU driver to
-/// end: the control thread may first finish a settle batch it is in, then
-/// settles the restarted instance, each within the settle bound, then
-/// replays devmgr's records into it and has it commit, within
-/// [`ANSWER_TIMEOUT`]. A call still waiting then fails as it would against a
-/// failed driver.
-const RESTART_WAIT: Duration = settle::SETTLE_TIMEOUT
-    .saturating_mul(2)
-    .saturating_add(ANSWER_TIMEOUT);
 
 /// The `TAKE_FAULTS` requests one take makes at most: enough to empty a full
 /// queue of the driver's, so a driver that reports faults without end holds
@@ -330,26 +321,22 @@ impl IommuClient
         self.link().serving()
     }
 
-    /// The instance serving, waiting up to [`RESTART_WAIT`]
-    /// while a restart runs; `None` when none serves by then.
+    /// The instance serving, waiting while a restart is due or runs; `None`
+    /// when none serves, the driver having failed.
+    ///
+    /// The wait has no bound of its own. A restart always ends, in an instance
+    /// that serves ([`Self::serve`]) or in a failed driver ([`Self::fail`]),
+    /// since the control thread, which runs it, waits for no call of the DMA
+    /// thread's: each file read it makes, which a driver blocked in a
+    /// `DMA_MAP` can hold, each driver's bootstrap rounds, each settle and the
+    /// replay end at bounds of their own. Their sum has no fixed value, as the
+    /// control thread may first finish a bind pass over any number of drivers.
     pub fn await_serving(&self) -> Option<Called>
     {
-        let deadline = std::time::Instant::now().checked_add(RESTART_WAIT);
-        let mut link = self.link();
-        while link.restarting()
-        {
-            let left = deadline?.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero()
-            {
-                return None;
-            }
-            link = self
-                .link_moved
-                .wait_timeout(link, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
-        link.serving()
+        self.link_moved
+            .wait_while(self.link(), |link| link.restarting())
+            .unwrap_or_else(PoisonError::into_inner)
+            .serving()
     }
 
     /// Whether a restart of the driver is due or runs.
@@ -411,12 +398,15 @@ impl IommuClient
     }
 
     /// Send `msg` to the instance `to` from the calling thread and return its
-    /// reply, unjudged. `Err` with `HARDWARE_TIMEOUT` when the call fails.
-    /// Whatever the outcome, no capability of `msg` is left in devmgr's
-    /// `CSpace`. An instance that does not answer by `until` is destroyed
+    /// reply, unjudged. `Err` with [`CallError::CapLost`] when `msg`'s
+    /// capability was revoked before the driver had it, which says nothing of
+    /// the driver ([`transfer_failure`]), with `OUT_OF_RESOURCES` when its
+    /// object takes no further reference, and with `HARDWARE_TIMEOUT` when the
+    /// call fails in any other way. Whatever the outcome, no capability of
+    /// `msg` is left in devmgr's `CSpace`. An instance that does not answer by `until` is destroyed
     /// ([`Self::stop`]), so its late reply reaches no caller and a capability
     /// the request moved to it is deleted with its `CSpace`.
-    fn ask(&self, to: Called, msg: &IpcMessage, until: Until) -> Result<IpcMessage, u64>
+    fn ask(&self, to: Called, msg: &IpcMessage, until: Until) -> Result<IpcMessage, CallError>
     {
         let ipc_buf = std::os::seraph::current_ipc_buf();
         // SAFETY: `ipc_buf` is the calling thread's registered IPC buffer.
@@ -430,12 +420,16 @@ impl IommuClient
         {
             let _ = syscall::cap_delete(cap);
         }
+        if let Some(failed) = transfer_failure(msg, &answer)
+        {
+            return Err(failed);
+        }
         answer.map_err(|err| {
             if err == SyscallError::WouldBlock as i64
             {
                 self.stop(to, "does not answer");
             }
-            iommu_errors::HARDWARE_TIMEOUT
+            CallError::Code(iommu_errors::HARDWARE_TIMEOUT)
         })
     }
 
@@ -458,6 +452,21 @@ impl IommuClient
     /// Call the instance `to` with `msg`, waiting to `until` ([`Self::ask`]),
     /// for the `WORDS` data words of its success reply, which carries no
     /// capability ([`Self::judged`]).
+    fn request<const WORDS: usize>(
+        &self,
+        to: Called,
+        msg: &IpcMessage,
+        until: Until,
+    ) -> Result<[u64; WORDS], CallError>
+    {
+        let reply = self.ask(to, msg, until)?;
+        self.judged(to, ipc::reply::take(&reply, &iommu_errors::REFUSALS))
+            .map(|(words, [])| words)
+            .map_err(CallError::Code)
+    }
+
+    /// [`Self::request`] for a caller that takes a lost capability as the
+    /// driver's refusal of the request ([`CallError::code`]).
     fn call_on<const WORDS: usize>(
         &self,
         to: Called,
@@ -465,9 +474,7 @@ impl IommuClient
         until: Until,
     ) -> Result<[u64; WORDS], u64>
     {
-        let reply = self.ask(to, msg, until)?;
-        self.judged(to, ipc::reply::take(&reply, &iommu_errors::REFUSALS))
-            .map(|(words, [])| words)
+        self.request(to, msg, until).map_err(CallError::code)
     }
 
     /// [`Self::call_on`] for a request whose success reply is empty.
@@ -553,9 +560,10 @@ impl IommuClient
     /// the domain `handle` with `access` (`MAP`), on the instance `to`.
     ///
     /// # Errors
-    /// The driver's error label; `OUT_OF_RESOURCES` when no derivation can be
-    /// made; `HARDWARE_TIMEOUT` when the call fails. After each, devmgr holds
-    /// no derivation ([`Self::ask`]).
+    /// [`CallError::CapLost`] when `source`'s lender revoked the derivation
+    /// before the driver had it; the driver's error label; `OUT_OF_RESOURCES`
+    /// when no derivation can be made; `HARDWARE_TIMEOUT` when the call fails.
+    /// After each, devmgr holds no derivation ([`Self::ask`]).
     pub fn map_on(
         &self,
         to: Called,
@@ -563,10 +571,11 @@ impl IommuClient
         iova: u64,
         access: u64,
         source: u64,
-    ) -> Result<(), u64>
+    ) -> Result<(), CallError>
     {
-        let msg = map_msg(handle, iova, access, source).ok_or(iommu_errors::OUT_OF_RESOURCES)?;
-        self.send(to, &msg, Until::answer())
+        let msg = map_msg(handle, iova, access, source)
+            .ok_or(CallError::Code(iommu_errors::OUT_OF_RESOURCES))?;
+        self.request(to, &msg, Until::answer()).map(|[]| ())
     }
 
     /// Install the firmware-reserved range of `len` bytes at `base` in the

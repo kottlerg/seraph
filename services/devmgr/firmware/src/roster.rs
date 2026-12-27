@@ -14,15 +14,16 @@
 //! device badge, takes those two events, says when the batch is settled, and
 //! yields each driver's outcome in spawn order, so the served drivers keep
 //! that order for the registry's instance ordinals. [`settle`] is devmgr's
-//! settle loop over those events, bounded by a timer wake; the kernel objects
-//! behind them (the wait set, the death event queue, the private driver
-//! endpoint, the timer notification) reach it through [`SettleEvents`], which
-//! keeps this module free of syscalls and host-testable.
+//! settle loop over those events, bounded in time; the kernel objects behind
+//! them (the wait set, the death event queue, the private driver endpoint) and
+//! the clock reach it through [`SettleEvents`], which keeps this module free of
+//! syscalls and host-testable.
 
 extern crate alloc;
 
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
+use core::time::Duration;
 
 use ipc::devmgr_labels::DriverOp;
 use syscall_abi::SyscallError;
@@ -98,7 +99,8 @@ pub enum SettleWake
     Death,
     /// A driver call is queued on the batch's private endpoint.
     Driver,
-    /// The settle's bound elapsed: the drivers still pending are not served.
+    /// No source was ready by the settle's bound: the drivers still pending
+    /// are not served.
     Timeout,
     /// Any other wake; the loop waits again.
     Other,
@@ -181,11 +183,16 @@ pub trait SettleEvents<T>
     /// Why a wait failed.
     type Error;
 
-    /// Block until the batch's wait set reports a source.
+    /// Block until the batch's wait set reports a source, for `left` at
+    /// most: [`SettleWake::Timeout`] when none is ready by then. With `left`
+    /// zero, report a source that is ready now, without blocking.
     ///
     /// # Errors
     /// Returns the wait's failure; [`settle`] then ends early.
-    fn wait(&mut self) -> Result<SettleWake, Self::Error>;
+    fn wait(&mut self, left: Duration) -> Result<SettleWake, Self::Error>;
+
+    /// The time now, from a fixed point of the settle's own.
+    fn now(&self) -> Duration;
 
     /// Take the next death post the event queue holds, if any, without
     /// blocking.
@@ -217,12 +224,20 @@ pub struct DeathPost
 }
 
 /// Settle `roster`: serve the drivers' calls and take their deaths until
-/// every driver has reported ready or died, or the timer wake reports the
-/// bound elapsed, then take every death still queued, so a driver that died
+/// every driver has reported ready or died, or `bound` has elapsed, then take
+/// every death still queued, so a driver that died
 /// after reporting ready, with its death queued when the last report settled
 /// the batch, is not served, unless the caller takes that death itself
 /// ([`Roster::take_early_death`]). A death post for a badge the batch does not
 /// hold goes to [`SettleEvents::on_other_death`], so no post is lost.
+///
+/// The bound is the drivers' time to set up, during which this loop answers
+/// their calls. The time [`SettleEvents::on_other_death`] takes, in which it
+/// answers none, is added to it, so a withdrawal of another batch's driver
+/// takes none of theirs. Once it has elapsed, what is ready already is still
+/// taken: a report made in time is served however late the loop comes to it.
+/// That is at most one wake for each driver, beside the deaths, so a driver
+/// that keeps its endpoint ready does not extend the settle.
 ///
 /// # Errors
 /// Returns the wait's failure, after taking the queued deaths; the drivers
@@ -230,27 +245,44 @@ pub struct DeathPost
 pub fn settle<T, E: SettleEvents<T>>(
     events: &mut E,
     roster: &mut Roster<T>,
+    bound: Duration,
 ) -> Result<SettleEnd, E::Error>
 {
+    // A sum past the clock's range is a bound no settle reaches.
+    let mut deadline = events.now().saturating_add(bound);
+    let mut late_wakes = roster.len();
     let mut result = Ok(SettleEnd::Settled);
     while !roster.is_settled()
     {
-        match events.wait()
+        let left = deadline.saturating_sub(events.now());
+        let wake = match events.wait(left)
         {
-            Ok(SettleWake::Death) => drain_deaths(events, roster),
-            Ok(SettleWake::Driver) => events.serve_driver(roster),
-            Ok(SettleWake::Timeout) =>
-            {
-                result = Ok(SettleEnd::TimedOut);
-                break;
-            }
-            Ok(SettleWake::Other) =>
-            {}
+            Ok(wake) => wake,
             Err(e) =>
             {
                 result = Err(e);
                 break;
             }
+        };
+        if wake == SettleWake::Death
+        {
+            let withdrawing = drain_deaths(events, roster);
+            deadline = deadline.saturating_add(withdrawing);
+            continue;
+        }
+        if wake == SettleWake::Timeout || (left.is_zero() && late_wakes == 0)
+        {
+            result = Ok(SettleEnd::TimedOut);
+            break;
+        }
+        if left.is_zero()
+        {
+            // Above 0, by the check before.
+            late_wakes = late_wakes.saturating_sub(1);
+        }
+        if wake == SettleWake::Driver
+        {
+            events.serve_driver(roster);
         }
     }
     drain_deaths(events, roster);
@@ -262,9 +294,10 @@ pub fn settle<T, E: SettleEvents<T>>(
 /// driver the batch already holds dead is dropped: a fault or exit of a
 /// driver's main thread that is its first terminal end posts to both its
 /// observers, the main thread's and its address space's, with the same
-/// badge.
-fn drain_deaths<T, E: SettleEvents<T>>(events: &mut E, roster: &mut Roster<T>)
+/// badge. Returns the time the caller took with its posts.
+fn drain_deaths<T, E: SettleEvents<T>>(events: &mut E, roster: &mut Roster<T>) -> Duration
 {
+    let mut others = Duration::ZERO;
     while let Some(post) = events.try_death()
     {
         if roster.state(post.badge) == Some(DriverState::Dead)
@@ -277,9 +310,12 @@ fn drain_deaths<T, E: SettleEvents<T>>(events: &mut E, roster: &mut Roster<T>)
         }
         else
         {
+            let begun = events.now();
             events.on_other_death(post);
+            others = others.saturating_add(events.now().saturating_sub(begun));
         }
     }
+    others
 }
 
 /// One driver of the batch: its device badge, the caller's record of it,
@@ -536,7 +572,7 @@ mod tests
             calls: vec![1, 3],
             ..Script::default()
         };
-        assert_eq!(settle(&mut s, &mut r), Ok(SettleEnd::Settled));
+        assert_eq!(settle(&mut s, &mut r, BOUND), Ok(SettleEnd::Settled));
         assert_eq!(s.other_deaths, [] as [DeathPost; 0]);
         // Driver 2 died before a report, driver 3 lives, and no driver 9 is
         // in the batch.
@@ -595,17 +631,36 @@ mod tests
         replies: Vec<bool>,
         deaths: Vec<(u64, u64)>,
         other_deaths: Vec<DeathPost>,
+        /// The time now, which a wait that times out and a death handed to
+        /// the caller, `withdrawal` long, move on.
+        now: Duration,
+        withdrawal: Duration,
+        /// How long each wait may block.
+        waits: Vec<Duration>,
     }
+
+    /// The bound of the scripted settles.
+    const BOUND: Duration = Duration::from_secs(10);
 
     impl SettleEvents<u64> for Script
     {
         type Error = ();
 
-        fn wait(&mut self) -> Result<SettleWake, ()>
+        fn wait(&mut self, left: Duration) -> Result<SettleWake, ()>
         {
+            self.waits.push(left);
             let (wake, posts) = self.wakes.remove(0);
             self.queue.extend(posts);
+            if wake == Ok(SettleWake::Timeout)
+            {
+                self.now += left;
+            }
             wake
+        }
+
+        fn now(&self) -> Duration
+        {
+            self.now
         }
 
         fn try_death(&mut self) -> Option<DeathPost>
@@ -627,6 +682,7 @@ mod tests
         fn on_other_death(&mut self, post: DeathPost)
         {
             self.other_deaths.push(post);
+            self.now += self.withdrawal;
         }
     }
 
@@ -679,7 +735,7 @@ mod tests
             calls: vec![1, 2],
             ..Script::default()
         };
-        assert_eq!(settle(&mut s, &mut r), Ok(SettleEnd::Settled));
+        assert_eq!(settle(&mut s, &mut r, BOUND), Ok(SettleEnd::Settled));
         assert_eq!(s.deaths, [(1, 7)]);
         assert_eq!(served(r), [2]);
     }
@@ -699,7 +755,7 @@ mod tests
             calls: vec![3, 2, 1],
             ..Script::default()
         };
-        assert_eq!(settle(&mut s, &mut r), Ok(SettleEnd::Settled));
+        assert_eq!(settle(&mut s, &mut r, BOUND), Ok(SettleEnd::Settled));
         // Driver 2's report after its death is refused; the post for a badge
         // the batch does not hold goes to the caller; the loop stops once
         // settled.
@@ -722,7 +778,7 @@ mod tests
             calls: vec![1],
             ..Script::default()
         };
-        assert_eq!(settle(&mut s, &mut r), Err(()));
+        assert_eq!(settle(&mut s, &mut r, BOUND), Err(()));
         assert_eq!(s.deaths, [(2, 3)]);
         assert_eq!(served(r), [1]);
     }
@@ -745,7 +801,7 @@ mod tests
             calls: vec![2],
             ..Script::default()
         };
-        assert_eq!(settle(&mut s, &mut r), Ok(SettleEnd::Settled));
+        assert_eq!(settle(&mut s, &mut r, BOUND), Ok(SettleEnd::Settled));
         assert_eq!(s.deaths, [(1, 0x100e)]);
         assert_eq!(s.other_deaths, [] as [DeathPost; 0]);
         assert_eq!(served(r), [2]);
@@ -766,7 +822,7 @@ mod tests
             calls: vec![5],
             ..Script::default()
         };
-        assert_eq!(settle(&mut s, &mut r), Ok(SettleEnd::Settled));
+        assert_eq!(settle(&mut s, &mut r, BOUND), Ok(SettleEnd::Settled));
         assert_eq!(s.deaths, [(wide, 0x1_8000_0001)]);
         assert_eq!(served(r), [5]);
     }
@@ -786,7 +842,7 @@ mod tests
             calls: vec![1],
             ..Script::default()
         };
-        assert_eq!(settle(&mut s, &mut r), Ok(SettleEnd::TimedOut));
+        assert_eq!(settle(&mut s, &mut r, BOUND), Ok(SettleEnd::TimedOut));
         assert_eq!(s.deaths, [(3, 4)]);
         // The wake after the timeout is never taken.
         assert_eq!(s.wakes.len(), 1);
@@ -801,6 +857,52 @@ mod tests
         );
     }
 
+    // Defect caught: a driver whose report was queued in time destroyed as not
+    // ready, since the withdrawal of another batch's driver outlasted the
+    // bound.
+    #[test]
+    fn a_long_withdrawal_takes_no_time_from_the_batch()
+    {
+        let mut r = roster_of(&[1, 2]);
+        let mut s = Script {
+            wakes: vec![
+                (Ok(SettleWake::Death), vec![post(40, 2)]),
+                (Ok(SettleWake::Driver), vec![]),
+                (Ok(SettleWake::Driver), vec![]),
+            ],
+            calls: vec![1, 2],
+            withdrawal: 3 * BOUND,
+            ..Script::default()
+        };
+        assert_eq!(settle(&mut s, &mut r, BOUND), Ok(SettleEnd::Settled));
+        assert_eq!(s.other_deaths, [post(40, 2)]);
+        assert_eq!(s.waits, [BOUND; 3]);
+        assert_eq!(served(r), [1, 2]);
+    }
+
+    // Defect caught: a report queued when the loop finds the bound elapsed
+    // left unread, and a driver that never stops calling holding the settle
+    // past its bound.
+    #[test]
+    fn what_is_ready_at_the_bound_is_taken_once_for_each_driver()
+    {
+        let mut r = roster_of(&[1, 2]);
+        let ready = || (Ok(SettleWake::Driver), vec![]);
+        let mut s = Script {
+            wakes: vec![ready(), ready(), ready(), ready()],
+            // Badge 9 is in no batch, so its reports settle nothing.
+            calls: vec![9, 1, 9, 9],
+            ..Script::default()
+        };
+        assert_eq!(
+            settle(&mut s, &mut r, Duration::ZERO),
+            Ok(SettleEnd::TimedOut)
+        );
+        assert_eq!(s.waits, [Duration::ZERO; 3]);
+        assert_eq!(s.calls, [9, 9]);
+        assert_eq!(served(r), [1]);
+    }
+
     #[test]
     fn death_outside_the_batch_reaches_the_caller_in_the_final_drain()
     {
@@ -812,7 +914,7 @@ mod tests
             calls: vec![1],
             ..Script::default()
         };
-        assert_eq!(settle(&mut s, &mut r), Ok(SettleEnd::Settled));
+        assert_eq!(settle(&mut s, &mut r, BOUND), Ok(SettleEnd::Settled));
         assert_eq!(s.deaths, [] as [(u64, u64); 0]);
         assert_eq!(s.other_deaths, [post(40, 2)]);
         assert_eq!(served(r), [1]);

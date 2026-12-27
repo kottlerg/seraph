@@ -196,7 +196,9 @@ For each matched device, devmgr:
    functions gets a driver that is delivered the shared page. A BAR the layout names that is not an
    MMIO BAR, or a range neither the held BAR pages nor an aperture covers, refuses the device too,
    each with the caps already carved released. The aperture's lower and upper remainders stay in
-   devmgr's growable aperture table (`firmware::resource::SpanTable`) as caps of their own.
+   devmgr's growable aperture table (`firmware::resource::SpanTable`) as ranges of the aperture's
+   one cap, from which each carve derives a child over its own range: no cap exists for a remainder,
+   and a span's `source` is the whole aperture's, never to be deleted or delivered for it.
 3. Carves the `Mmio` cap of the function's configuration page (4 KiB at
    `firmware::pci::function_config_phys`) out of the kept ECAM window that decodes its segment and
    bus. devmgr keeps the cap and delegates it to no driver: at the bind it clears the function's MSI

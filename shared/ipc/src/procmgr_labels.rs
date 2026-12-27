@@ -4173,6 +4173,34 @@ pub fn pipe_direction(req: &crate::IpcMessage) -> Option<u64>
     }
 }
 
+/// An [`ATTACH_PROCESS`] request's data words: the process it names, and the
+/// first thread its reply lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttachRequest
+{
+    /// `data[0]`: the target's process badge, or the crash badge of one of
+    /// its threads, which procmgr looks up.
+    pub target: u64,
+    /// `data[1]`: the index of the first thread to list, 0 when it was not
+    /// sent. An index past the process's threads lists none.
+    pub first: usize,
+}
+
+impl AttachRequest
+{
+    /// The request `req` carries. Every pair of words is one: the target is
+    /// a name the lookup judges, and the index only bounds the page.
+    #[must_use]
+    pub fn decode(req: &crate::IpcMessage) -> Self
+    {
+        Self {
+            target: req.word(0),
+            // An index no `usize` holds is past every process's threads.
+            first: usize::try_from(req.word(1)).unwrap_or(usize::MAX),
+        }
+    }
+}
+
 /// What a [`QUIESCE`] request asks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuiesceRequest
@@ -5851,18 +5879,20 @@ mod proofs
     /// `LIST_PROCESSES`, `LIST_CHILDREN` or `QUERY_LIVE_PROCESSES` request's
     /// (`property::procmgr::list_request_holds`), its pipe direction as a
     /// `CONFIGURE_PIPE` request's (`property::procmgr::pipe_direction_holds`),
-    /// and is read as a `QUIESCE` request
+    /// and is read as an `ATTACH_PROCESS` request
+    /// (`property::procmgr::attach_request_holds`) and as a `QUIESCE` request
     /// (`property::procmgr::quiesce_request_holds`); 3 words reach a request
     /// one word too long. The longest loop is the builder's walk of the
     /// message's caps, up to `MSG_CAP_SLOTS_MAX` (4), so an unwind bound of 5
     /// covers it.
     #[kani::proof]
     #[kani::unwind(5)]
-    fn every_cursor_pipe_and_quiesce_request_is_read_exactly()
+    fn every_cursor_pipe_attach_and_quiesce_request_is_read_exactly()
     {
         let req = property::any_message::<3>();
         property::procmgr::list_request_holds(&req);
         property::procmgr::pipe_direction_holds(&req);
+        property::procmgr::attach_request_holds(&req);
         property::procmgr::quiesce_request_holds(&req);
     }
 
@@ -6012,14 +6042,15 @@ mod tests
     use super::LocalRoot;
 
     // Defect guarded: a listing resumed from its first page or started past
-    // it, a pipe installed for a direction the child has no stream for, or a
-    // quiesce point recorded with no stack pointer or no Notification.
+    // it, a pipe installed for a direction the child has no stream for, an
+    // attach that lists the threads of a page the request did not ask for, or
+    // a quiesce point recorded with no stack pointer or no Notification.
     #[test]
-    fn a_cursor_a_pipe_direction_and_a_quiesce_are_read_from_their_words()
+    fn a_cursor_a_pipe_direction_an_attach_and_a_quiesce_are_read_from_their_words()
     {
         use super::{
-            CONFIGURE_PIPE, LIST_PROCESSES, PIPE_DIR_STDERR, QUIESCE, QuiesceRequest, list_after,
-            pipe_direction,
+            ATTACH_PROCESS, AttachRequest, CONFIGURE_PIPE, LIST_PROCESSES, PIPE_DIR_STDERR,
+            QUIESCE, QuiesceRequest, list_after, pipe_direction,
         };
         let msg = |label: u64, words: &[u64], caps: &[u64]| {
             let mut msg = IpcMessage::builder(label);
@@ -6042,6 +6073,22 @@ mod tests
         assert_eq!(pipe(PIPE_DIR_STDERR), Some(PIPE_DIR_STDERR));
         assert_eq!(pipe(3), None);
         assert_eq!(pipe(1 << 32), None);
+        let attach = |words: &[u64]| AttachRequest::decode(&msg(ATTACH_PROCESS, words, &[]));
+        assert_eq!(
+            attach(&[9]),
+            AttachRequest {
+                target: 9,
+                first: 0
+            }
+        );
+        assert_eq!(
+            attach(&[9, 4]),
+            AttachRequest {
+                target: 9,
+                first: 4
+            }
+        );
+        assert_eq!(attach(&[9, u64::MAX]).first, usize::MAX);
         let quiesce =
             |words: &[u64], caps: &[u64]| QuiesceRequest::decode(&msg(QUIESCE, words, caps));
         assert_eq!(quiesce(&[], &[]), Some(QuiesceRequest::End));

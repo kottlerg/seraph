@@ -738,7 +738,8 @@ service executes as built, since procmgr verified it.
   `INSTALL_VIEW` round (`InstallRound::decode`), its `CONFIGURE_TREE` round (`TreeRound::decode`)
   and `LIST_JOBS` request (`list_jobs_after`), the cursor of its `LIST_PROCESSES`, `LIST_CHILDREN`
   and `QUERY_LIVE_PROCESSES` requests (`list_after`), a `CONFIGURE_PIPE` request's direction
-  (`pipe_direction`), its `QUIESCE` request (`QuiesceRequest::decode`), a job root holder's decode
+  (`pipe_direction`), its `ATTACH_PROCESS` request (`AttachRequest::decode`), its `QUIESCE` request
+  (`QuiesceRequest::decode`), a job root holder's decode
   of a `LIST_JOBS` reply (`unpack_job_entry`), a process's decode of its `TAKE_EVENTS` reply
   (`TakenEvents::decode`), an observer's decode of its events (`ObserverEvent::decode`), logd's sink
   control and flush requests and a client's decode of their replies, memmgr's grant reply, a stream
@@ -847,10 +848,8 @@ service executes as built, since procmgr verified it.
   states that identifier and entry; the app's directory, the root pin and the seal hash are the view
   service's word, so any release of the app that verifies under a root the process tree trusts, an
   older one included, can run as the leader, wherever its bytes come from.
-- procmgr reads the first thread an `ATTACH_PROCESS` asks for in its handler, outside the decoders
-  rule (1) names, with no property, fuzz target or proof
-  ([#2648](https://github.com/kottlerg/seraph/issues/2648)). This is an example: no list of the
-  fatal services' decoders shows that no other is without one.
+- No list of the fatal services' decoders shows that none is without the property, fuzz target and
+  proof rule (1) wants.
 - A holder of the Receive right on an endpoint can end the waiting receives of its other receivers
   at will, by deriving receive capabilities and deleting them ([IPC Design §
   Endpoints](ipc-design.md#endpoints)). Each receives again, so the cost is their CPU time; the

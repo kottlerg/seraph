@@ -1245,7 +1245,8 @@ fn handle_attach_process(
 )
 {
     let watch = req.cap(0);
-    let (entry, named) = match process_table::attach_target(table, req.word(0))
+    let asked = procmgr_labels::AttachRequest::decode(req.message());
+    let (entry, named) = match process_table::attach_target(table, asked.target)
     {
         Ok(found) => found,
         Err(refusal) =>
@@ -1261,7 +1262,6 @@ fn handle_attach_process(
         reply.set_status(procmgr_errors::SPACE_HELD);
         return;
     }
-    let first = usize::try_from(req.word(1)).unwrap_or(usize::MAX);
     let mut page = Err(PageFailed::Gone);
     for _ in 0..ATTACH_PAGE_TRIES
     {
@@ -1269,7 +1269,7 @@ fn handle_attach_process(
             |t| process::thread_is_listed(t.cap),
             process::release_registered_thread,
         );
-        page = derive_attach_page(entry, first);
+        page = derive_attach_page(entry, asked.first);
         if !matches!(page, Err(PageFailed::Gone))
         {
             break;

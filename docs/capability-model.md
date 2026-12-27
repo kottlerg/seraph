@@ -919,12 +919,11 @@ dispatch crate are in
 
 ## Transfer
 
-A capability may be transferred via IPC (see [ipc-design.md](ipc-design.md)) or moved
-with `SYS_CAP_MOVE`. Transfer moves the capability from the source CSpace to the
-destination CSpace — the source slot becomes null, except in the races
-[capability-internals.md](../core/kernel/docs/capability-internals.md) § Move lists. This is
-not derivation; no new entry appears in the derivation tree — the existing node is restamped
-onto the destination slot.
+A capability may be transferred via IPC (see [ipc-design.md](ipc-design.md)) or moved with
+`SYS_CAP_MOVE`. Transfer moves the capability from the source CSpace to the destination CSpace — the
+source slot becomes null, and a transfer that is refused leaves the capability in it. This is not
+derivation; no new entry appears in the derivation tree — the existing node is restamped onto the
+destination slot.
 
 Because the cap keeps its derivation position, a move transfers ownership of the
 slot but not revocation authority over the lineage: the mover, having nulled its own

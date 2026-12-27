@@ -1371,11 +1371,13 @@ impl TrapFrame {
     pub fn arg(&self, n: usize) -> u64;
 
     /// Write IPC return values (primary + label, optionally a badge), and the
-    /// call/recv reply variants used by the IPC fast paths.
+    /// call/recv reply variants used by the IPC fast paths. Their `counts` is the
+    /// delivered count word (`syscall::ipc_delivered_counts`): the data words in
+    /// bits 0 to 7, the delivered capabilities in bits 8 to 15.
     pub fn set_ipc_return(&mut self, primary: u64, label: u64);
     pub fn set_ipc_return_with_badge(&mut self, primary: u64, label: u64, badge: u64);
-    pub fn set_ipc_call_return(&mut self, primary: u64, reply_label: u64, reply_word_count: u64);
-    pub fn set_ipc_recv_return(&mut self, primary: u64, label: u64, badge: u64, word_count: u64);
+    pub fn set_ipc_call_return(&mut self, primary: u64, reply_label: u64, counts: u64);
+    pub fn set_ipc_recv_return(&mut self, primary: u64, label: u64, badge: u64, counts: u64);
 
     /// Initialise the frame for first entry to user mode (entry PC + user SP);
     /// other fields must be zeroed first. `set_arg0` sets the first argument.

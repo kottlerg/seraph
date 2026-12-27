@@ -1465,10 +1465,11 @@ normally when a different thread later releases it), and a slot with a
 Capabilities derived from the deleted slot are re-linked under its own derivation parent, so
 they stay revocable from above, at a cost that does not depend on their number (see
 [capability-internals.md](capability-internals.md) § Structure). A
-concurrent delete or move of the same slot that frees it first makes this call return 0 (the
-generation no longer matches; nothing is released).
+concurrent delete or move of the same slot that frees it first makes this call return 0 while the
+slot is still empty, and `InvalidCapability` once another capability has taken it, the handle's
+generation then being stale. Neither releases anything.
 
-**Errors:** `InvalidCapability`; `InvalidState` (per above).
+**Errors:** `InvalidCapability` (a stale handle included, per above); `InvalidState` (per above).
 
 ---
 

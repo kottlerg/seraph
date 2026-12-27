@@ -935,7 +935,7 @@ Per-type vocabularies (bit positions within each type's own space):
 
 ```text
 Memory        MAP=0  WRITE=1  EXECUTE=2  RETYPE=3  PHYS=4
-AddressSpace  MAP=0  READ=1   CONTROL=2  HOLD=3
+AddressSpace  MAP=0  CONTROL=2  HOLD=3 (bit 1 unassigned)
 Endpoint      SEND=0 RECEIVE=1 GRANT=2 IDENTIFY=3
 Notification  NOTIFY=0 WAIT=1
 EventQueue    POST=0 RECV=1
@@ -978,10 +978,11 @@ pub struct KernelObjectHeader
 {
     ref_count: AtomicU32,
     obj_type: ObjectType,
-    /// The high 24 bits of the dealloc-cascade link while the object is
-    /// queued on one (its low 32 bits sit in `ref_count`, then 0; an
-    /// `AddressSpace` keeps its link in its wrapper instead); zero at every
-    /// other time.
+    /// The high 24 bits of the link while the object is queued on a dealloc
+    /// cascade or for the reaper (its low 32 bits sit in `ref_count`, whose
+    /// count is then 0); zero at every other time. An `AddressSpace`, a
+    /// `CSpace`, a `Thread` and an `Endpoint` keep the link in their wrapper's
+    /// `deferred_next` instead, and neither field ever holds one of theirs.
     cascade_link_hi: [u8; 3],
     /// The Memory object this object's bytes were retyped from.
     ancestor: AtomicPtr<KernelObjectHeader>,

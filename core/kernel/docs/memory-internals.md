@@ -428,16 +428,18 @@ held from one piece to the next.
   frames are pinned and its bound, base and retype-cursor checks made final (§ Frame Map Table,
   Retype check), and the lock is released before the piece is mapped. The pin loop covers one piece,
   so the hold masks a waiting writer for one piece at most: a split or a merge waits on the write
-  lock with interrupts masked, holding the derivation lock, so a hold across the whole span, whose
-  length the caller chooses, would mask that CPU, and every CPU waiting on the derivation lock, for
-  the whole call. From there the piece's pins, held until the piece is mapped, order it against each
-  party the lock ordered it against: a retype's `any_mapped` check sees them, on this object or on a
-  tail split off it later; a revocation is ordered by the handle lookup each piece makes after its
-  pins (Revoke check); and a split reads neither mappings nor pins, so a split that lands while the
-  piece is mapped leaves what the same split after the piece leaves, and the next piece's checks see
-  it. A split that shrank the object below a later piece fails that piece's checks and ends the
-  call, the pages of the earlier pieces mapped, as `SYS_MEM_MAP` documents. The pins drop on every
-  exit, with no lock held, a failed piece's included.
+  lock with interrupts masked, before it takes the derivation lock
+  ([scheduling-internals.md](scheduling-internals.md) § Lock Hierarchy), so a hold across the whole
+  span, whose length the caller chooses, would mask that CPU for the whole call, and with it a CPU
+  that waits for the other object's lock, which a waiting merge can already hold. From there the
+  piece's pins, held until the piece is mapped, order it against each party the lock ordered it
+  against: a retype's `any_mapped` check sees them, on this object or on a tail split off it later;
+  a revocation is ordered by the handle lookup each piece makes after its pins (Revoke check); and a
+  split reads neither mappings nor pins, so a split that lands while the piece is mapped leaves what
+  the same split after the piece leaves, and the next piece's checks see it. A split that shrank the
+  object below a later piece fails that piece's checks and ends the call, the pages of the earlier
+  pieces mapped, as `SYS_MEM_MAP` documents. The pins drop on every exit, with no lock held, a
+  failed piece's included.
 - **The frame pins.** The pin loop, the shared-text marks of `MAP_SHARED_TEXT` and the unpins, one
   frame-map read-modify-write per frame each, cover one piece each and open no window.
 - **Region walks.** `SYS_MEM_UNMAP` (`AddressSpace::unmap_piece`) and the withdrawal of a freed Mmio

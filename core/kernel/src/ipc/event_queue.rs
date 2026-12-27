@@ -97,7 +97,8 @@ pub struct EventQueueState
     /// no separate free is required at drop.
     pub ring: *mut EventEntry,
     /// User-visible capacity (max concurrent entries). `u32` holds it and the
-    /// `count`, `write_idx` and `read_idx` it bounds: `build_event_queue`
+    /// `count`, `write_idx` and `read_idx` it bounds: `event_queue_capacity` in
+    /// `syscall::create`, which reads the size argument of `SYS_CAP_CREATE`,
     /// refuses a capacity above `EVENT_QUEUE_MAX_CAPACITY`.
     pub capacity: u32,
     /// Current number of entries in the ring: the lockless readiness signal that

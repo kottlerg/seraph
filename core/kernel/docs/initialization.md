@@ -940,7 +940,7 @@ calls `sched::enter()`.
         SBI RFENCE `remote_fence_i`): the bootloader loaded the segments and step 1 relocated
         them through data stores ([memory-internals.md](memory-internals.md)
         § Instruction-Fetch Synchronisation)
-   b. Mint the AddressSpace cap (MAP | READ) for init's address space into
+   b. Mint the AddressSpace cap (MAP) for init's address space into
       the root CSpace, then a reclaimable Memory cap per init segment
       (page-aligned base and size, full rights, `owns_memory = true`, the
       range added to the buddy ledger by `register_owned_range`) so init can

@@ -170,26 +170,21 @@ takes, one per window of `MSG_CAP_SLOTS_MAX` slots) carry svcmgr's own
 endpoints plus the publish-role source caps (a `SEND` on vfsd's synthetic
 root, derived from init's system-root cap, a badge-0 `SEND|GRANT` source
 on devmgr's registry endpoint, three badged SENDs on vfsd's service
-endpoint, and a `SWAP_AUTHORITY`-badged `SEND|GRANT` on memmgr's
-endpoint), the `EntropyControl` source svcmgr derives the entropy
-authority service's copy from, and the `PmuControl` source it derives the `pmu_authority`
-service's copy from; each
-subsequent `SUBSTRATE` round carries one `(name, thread_cap, observer)`
-triple for a substrate service init bootstrapped (`memmgr`, `procmgr`,
-`devmgr`, `vfsd`), and a terminal `LOGD_SOURCES` round carries the
-master-log endpoint source and a badge-0 `SEND|GRANT` source on procmgr's
-endpoint, and, when the boot has a persistent-store region, a Memory source over it, from which
-svcmgr launches and restarts real logd (per
-[Restart Protocol](../services/svcmgr/docs/restart-protocol.md#supervision-hierarchy)
-§ Supervision hierarchy). svcmgr — not init — then publishes the
-well-known names it owns into its own registry
-(`ipc::published_names::ROOTFS_ROOT`, `SVCMGR`, `SVCMGR_GRANT` (seed-only, its seeds keeping
-`GRANT`), `DEVMGR_REGISTRY`,
-`DEVMGR_SHUTDOWN`, `DEVMGR_BIND` (seed-only, a name whose seeds receive `SEND|GRANT`),
-`DEVMGR_ACPI`, the `DEVMGR_CLASS_PREFIX` class names, `VFSD_MOUNT`, `VFSD_DENY`, `VFSD_SWAP`,
-`VFSD_SESSIONS`, `VFSD_SESSIONS_TEST`, `MEMMGR_SWAP` (seed-only, its seeds keeping `GRANT`),
-`LOGD_QUERY`, `LOGD_FLUSH`, `LOGD_SESSIONS`, minted from the endowed sources) and
-installs devmgr's `/system/services/drivers/` cap via
+endpoint, and a `SWAP_AUTHORITY`- and a `HOLD_AUTHORITY`-badged `SEND|GRANT` on memmgr's endpoint),
+the `EntropyControl` source svcmgr derives the entropy authority service's copy from, and the
+`PmuControl` source it derives the `pmu_authority` service's copy from; each subsequent `SUBSTRATE`
+round carries one `(name, thread_cap, observer)` triple for a substrate service init bootstrapped
+(`memmgr`, `procmgr`, `devmgr`, `vfsd`), and a terminal `LOGD_SOURCES` round carries the master-log
+endpoint source and a badge-0 `SEND|GRANT` source on procmgr's endpoint, and, when the boot has a
+persistent-store region, a Memory source over it, from which svcmgr launches and restarts real logd
+(per [Restart Protocol](../services/svcmgr/docs/restart-protocol.md#supervision-hierarchy) §
+Supervision hierarchy). svcmgr — not init — then publishes the well-known names it owns into its own
+registry (`ipc::published_names::ROOTFS_ROOT`, `SVCMGR`, `SVCMGR_GRANT` (seed-only, its seeds
+keeping `GRANT`), `DEVMGR_REGISTRY`, `DEVMGR_SHUTDOWN`, `DEVMGR_BIND` (seed-only, a name whose seeds
+receive `SEND|GRANT`), `DEVMGR_ACPI`, the `DEVMGR_CLASS_PREFIX` class names, `VFSD_MOUNT`,
+`VFSD_DENY`, `VFSD_SWAP`, `VFSD_SESSIONS`, `VFSD_SESSIONS_TEST`, `MEMMGR_SWAP` and `MEMMGR_HOLD`
+(seed-only, their seeds keeping `GRANT`), `LOGD_QUERY`, `LOGD_FLUSH`, `LOGD_SESSIONS`, minted from
+the endowed sources) and installs devmgr's `/system/services/drivers/` cap via
 `devmgr_labels::SET_DRIVERS_DIR`.
 The provider names (`timed`, `pwrmgr.shutdown`, `acpid.power`, and, only in an image that stages
 pwrmgr's and acpid's test recipes, an svctest image or a test image, `pwrmgr.deny`, `acpid.deny`

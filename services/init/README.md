@@ -83,25 +83,21 @@ Init runs three stages between `_start` and `sys_thread_exit`:
    and the `MOUNT_AUTHORITY`-, `DENY_BADGE`-, `SWAP_AUTHORITY`- and session-minter-badged SENDs on
    vfsd's service endpoint), a `Contribute` copy of the `EntropyControl` root (svcmgr derives the
    `entropy_authority` service's copy from it), a `Configure` copy of the `PmuControl` root (svcmgr
-   derives the `pmu_authority` service's copy from it), the `SWAP_AUTHORITY`-badged `SEND|GRANT` on
-   memmgr's endpoint,
-   one `(name, thread_cap, observer)` round per init-bootstrapped substrate
-   service (the observer is an address-space cap or a process handle), and a terminal round
-   carrying the reserved log-sink sources
-   (master-log endpoint + procmgr `SEND|GRANT` + `KernelLog` + the persistent-store `Memory` cap)
-   svcmgr keeps to launch and supervise real-logd. Move init's own kernel objects to procmgr in the
-   first `REGISTER_INIT_TEARDOWN` round, which binds
-   [procmgr](../procmgr/README.md)'s death-EQ on both init threads (main +
-   init-logd) before real-logd can release init-logd; notify
-   `HANDOVER_COMPLETE`; stream init's reclaimable Memory caps to procmgr in
-   later `REGISTER_INIT_TEARDOWN` rounds; send `INIT_TEARDOWN_DONE`; call
-   `sys_thread_exit`. Procmgr runs the reap path once both threads have
-   exited — purely death-driven, with no force-stop; a handover that never
-   completes leaves init-logd serving and init's memory caps held until
-   shutdown (a benign hold, not a wedge).
-   svcmgr publishes the well-known names it now owns (`rootfs.root`,
-   `svcmgr`, `devmgr.registry`, `devmgr.shutdown`, `devmgr.bind`,
-   `vfsd.mount`, `vfsd.deny`, `vfsd.swap`, `memmgr.swap`, `logd.query`, `logd.follow`,
+   derives the `pmu_authority` service's copy from it), the `SWAP_AUTHORITY`- and
+   `HOLD_AUTHORITY`-badged `SEND|GRANT`s on memmgr's endpoint, one `(name, thread_cap, observer)`
+   round per init-bootstrapped substrate service (the observer is an address-space cap or a process
+   handle), and a terminal round carrying the reserved log-sink sources (master-log endpoint +
+   procmgr `SEND|GRANT` + `KernelLog` + the persistent-store `Memory` cap) svcmgr keeps to launch
+   and supervise real-logd. Move init's own kernel objects to procmgr in the first
+   `REGISTER_INIT_TEARDOWN` round, which binds [procmgr](../procmgr/README.md)'s death-EQ on both
+   init threads (main + init-logd) before real-logd can release init-logd; notify
+   `HANDOVER_COMPLETE`; stream init's reclaimable Memory caps to procmgr in later
+   `REGISTER_INIT_TEARDOWN` rounds; send `INIT_TEARDOWN_DONE`; call `sys_thread_exit`. Procmgr runs
+   the reap path once both threads have exited — purely death-driven, with no force-stop; a handover
+   that never completes leaves init-logd serving and init's memory caps held until shutdown (a
+   benign hold, not a wedge). svcmgr publishes the well-known names it now owns (`rootfs.root`,
+   `svcmgr`, `devmgr.registry`, `devmgr.shutdown`, `devmgr.bind`, `vfsd.mount`, `vfsd.deny`,
+   `vfsd.swap`, `memmgr.swap`, `memmgr.hold`, `logd.query`, `logd.follow`,
    `logd.control`, `logd.flush`), configures devmgr's device classes and publishes each as
    `devmgr.class.<stem>` (the class file's name without `.class`), and installs devmgr's
    `/system/services/drivers/` cap via `SET_DRIVERS_DIR` from the endowment (see [svcmgr

@@ -1485,7 +1485,8 @@ pub struct SvcmgrEndowment
     /// `SESSION_MINTER_TEST_BADGE`, published as `vfsd.sessions.test`) from it.
     pub vfsd_service_ep: u64,
     /// memmgr's un-badged service endpoint. init mints the endowed
-    /// `SWAP_AUTHORITY` `SEND|GRANT` (published as `memmgr.swap`) from it.
+    /// `SWAP_AUTHORITY` and `HOLD_AUTHORITY` `SEND|GRANT`s (published as
+    /// `memmgr.swap` and `memmgr.hold`) from it.
     pub memmgr_service_ep: u64,
     /// Reserved master-log endpoint source (`cap_derive(log_ep, RIGHTS_ALL)`).
     /// svcmgr mints real-logd's master-log RECV from it on every (re)launch,
@@ -1547,16 +1548,32 @@ fn derive_or_absent(source: u64, rights: u64) -> u64
     syscall::cap_derive(source, rights).unwrap_or(0)
 }
 
-/// memmgr's swap authority's badge: a client badge carrying
-/// [`ipc::memmgr_labels::SWAP_AUTHORITY`] over identity 0, which names no
-/// process record. Badged, so neither svcmgr nor a recipe seeding the cap can
-/// re-badge it into a process or node-handle badge.
-const MEMMGR_SWAP_BADGE: u64 = ipc::badge::Badge::with_identity_bits(
-    ipc::badge::Kind::CLIENT,
-    ipc::memmgr_labels::SWAP_AUTHORITY,
-    0,
-)
-.raw();
+/// The `SEND|GRANT`s on memmgr's endpoint init endows svcmgr with, in the
+/// order swap, hold: client badges carrying
+/// [`ipc::memmgr_labels::SWAP_AUTHORITY`] and
+/// [`ipc::memmgr_labels::HOLD_AUTHORITY`] alone, over identity 0, which names
+/// no process record. Each carries `GRANT`, since every swap label but
+/// `SWAP_DONE`, and the hold's registration, move caps to memmgr. Each is
+/// badged, so neither svcmgr nor a recipe seeding the cap can re-badge it into
+/// a process or node-handle badge. A slot is 0 when memmgr's endpoint is
+/// absent or its derive fails.
+fn memmgr_sends(memmgr_service_ep: u64) -> [u64; 2]
+{
+    use ipc::memmgr_labels::{HOLD_AUTHORITY, SWAP_AUTHORITY};
+    [SWAP_AUTHORITY, HOLD_AUTHORITY].map(|right| {
+        if memmgr_service_ep == 0
+        {
+            return 0;
+        }
+        let badge = ipc::badge::Badge::with_identity_bits(ipc::badge::Kind::CLIENT, right, 0);
+        syscall::cap_derive_badge(
+            memmgr_service_ep,
+            syscall::RIGHTS_EP_SEND_GRANT,
+            badge.raw(),
+        )
+        .unwrap_or(0)
+    })
+}
 
 /// The SENDs on vfsd's service endpoint init endows svcmgr with, in the order
 /// mount, deny, swap, sessions, sessions-test: client badges carrying `MOUNT_AUTHORITY` alone
@@ -1608,9 +1625,9 @@ fn vfsd_sends(vfsd_service_ep: u64) -> [u64; 5]
 /// (`SESSION_MINTER_BADGE`, `vfsd.sessions`; `SESSION_MINTER_TEST_BADGE`,
 /// `vfsd.sessions.test`), and an `EntropyControl` copy
 /// carrying `Contribute`, which svcmgr keeps as a source and never
-/// publishes, and a `SEND|GRANT` on memmgr's endpoint badged
-/// [`MEMMGR_SWAP_BADGE`], which svcmgr publishes seed-only as `memmgr.swap`, and a
-/// `PmuControl` copy carrying `Configure`, which svcmgr keeps as a source
+/// publishes, and the two `SEND|GRANT`s on memmgr's endpoint of
+/// [`memmgr_sends`], which svcmgr publishes seed-only as `memmgr.swap` and
+/// `memmgr.hold`, and a `PmuControl` copy carrying `Configure`, which svcmgr keeps as a source
 /// while a recipe holds `pmu_authority` and never publishes. An absent source
 /// cap is left off its round and its presence bit clear (the
 /// `svcmgr_endowment` encoding), since the kernel refuses a null cap slot.
@@ -1684,21 +1701,7 @@ fn endow_svcmgr(
         vfsd_sessions,
         vfsd_sessions_test,
     ] = vfsd_sends(endow.vfsd_service_ep);
-    // memmgr's swap authority (`MEMMGR_SWAP_BADGE`), with GRANT, since each
-    // swap label but SWAP_DONE moves a cap to memmgr.
-    let memmgr_swap = if endow.memmgr_service_ep == 0
-    {
-        0
-    }
-    else
-    {
-        syscall::cap_derive_badge(
-            endow.memmgr_service_ep,
-            syscall::RIGHTS_EP_SEND_GRANT,
-            MEMMGR_SWAP_BADGE,
-        )
-        .unwrap_or(0)
-    };
+    let [memmgr_swap, memmgr_hold] = memmgr_sends(endow.memmgr_service_ep);
     // EntropyControl source: `Contribute`, the type's one right, so svcmgr
     // can derive the holder's copy and nothing more.
     let entropy_source = derive_or_absent(endow.entropy_root, syscall::RIGHTS_ENTROPY_CONTRIBUTE);
@@ -1707,9 +1710,9 @@ fn endow_svcmgr(
 
     // The CAPS rounds: the positional slot list [service, bootstrap, rootfs,
     // devmgr_reg, vfsd_mount, vfsd_deny, vfsd_swap, entropy, memmgr_swap, pmu,
-    // vfsd_sessions, vfsd_sessions_test], split over as many rounds as it needs, each carrying
-    // the present caps of its window, named by its presence word, and the count of CAPS rounds after it. The
-    // LOGD_SOURCES round is always terminal, so no earlier round is.
+    // vfsd_sessions, vfsd_sessions_test, memmgr_hold], split over as many rounds as it needs, each
+    // carrying the present caps of its window, named by its presence word, and the count of CAPS
+    // rounds after it. The LOGD_SOURCES round is always terminal, so no earlier round is.
     let caps_rounds = svcmgr_endowment::encode_caps(&svcmgr_endowment::CapsRound {
         service_ep: service_copy,
         bootstrap_ep: boot_copy,
@@ -1723,6 +1726,7 @@ fn endow_svcmgr(
         pmu_source,
         vfsd_sessions,
         vfsd_sessions_test,
+        memmgr_hold,
     });
     for caps_round in &caps_rounds
     {

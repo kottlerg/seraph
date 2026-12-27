@@ -1096,10 +1096,11 @@ fn vfs_close(file_cap: u64, ipc_buf: *mut u64, deadline: Deadline)
     let _ = syscall::cap_delete(file_cap);
 }
 
-/// Issue `FS_RELEASE_MEMORY` on the file-cap to drop the fs-side cache
-/// refcount and clear the outstanding-page tracking entry for `cookie`.
-/// Failure is non-fatal — the slot will be reclaimed at `FS_CLOSE` time
-/// even if the proactive release is lost.
+/// Give the page lent under `cookie` back (`FS_RELEASE_MEMORY` on the open
+/// cap), which ends its charge to the read's session or leaves the page as
+/// the one the session's next read lends. A page a failed release leaves held
+/// stays charged until the open is closed or the session ends, so the
+/// session's max refuses the next read (`LIMIT`).
 fn vfs_release_memory(file_cap: u64, ipc_buf: *mut u64, deadline: Deadline, cookie: u64)
 {
     let msg = IpcMessage::builder(ipc::fs_labels::FS_RELEASE_MEMORY)

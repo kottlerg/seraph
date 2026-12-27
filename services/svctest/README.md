@@ -262,7 +262,7 @@ services/svctest/
         ├── fs_ipc.rs          # Raw `FS_*` IPC against vfsd and fatfs
         ├── fs_opens.rs        # Per-open fatfs state: dead-open reclaim, close
         ├── fs_lent_pages.rs   # The pages FS_READ_MEMORY lends: what they show, their bounds, no
-        │                      #   cache slot held
+        │                      #   cache slot held, an image's read at procmgr's max
         ├── fs_sessions.rs     # fatfs sessions: charge on the client's node, LIMIT, return
         ├── fs_create_open.rs  # A create that opens its file in one request: no entry left at
         │                      #   the node's max; a create through a grant-less root refused
@@ -1176,10 +1176,13 @@ opened after holds none ([sessiond](../sessiond/README.md) § Server endpoints;
 `/scratch` and in `/runtime` through its `write`, reads each back, and each tree lists its own file
 alone; the `/temp` file removed reads as missing. On `/temp`, two opens and two `std::fs::File`s of
 one file append in turn with no byte lost, and each sees the length the other's writes made; an open
-of an app's file answers `NS_STAT` as the file does. The roots of the three trees, walked to from
-the view's root, serve a directory while the session runs and none answers `NS_STAT` within 5 s of
-its end. A session of the `scratch` profile, `persist = none`, writes and reads back `/files/kept`,
-and a second session of it reads it as missing: its owner storage is its view's, in memory
+of an app's file answers `NS_STAT` as the file does. A file in `/temp` and an app's executable are
+each read page after page in a session on a node of procmgr's `READ_SESSION_MAX_PAGES`, as procmgr
+reads an image, with no read refused, and a second page held at once is refused `LIMIT`. The roots
+of the three trees, walked to from the view's root, serve a directory while the session runs and
+none answers `NS_STAT` within 5 s of its end. A session of the `scratch` profile, `persist = none`,
+writes and reads back `/files/kept`, and a second session of it reads it as missing: its owner
+storage is its view's, in memory
 ([viewd](../viewd/docs/tmpfs.md); `src/phases/session_scratch.rs`). A session of `keep-client`,
 whose profile uses the endpoint `echo` of `app-server` (an app-led server,
 `leader = app test.seraph.server server`, which admits it by its own `clients`, restarted once, its

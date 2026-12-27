@@ -10,7 +10,7 @@
 //! with the parser a comparison reads it back with ([`Report`],
 //! [`parse_line`]), the windows of a window row ([`WindowShape`]), and the
 //! check that a window whose CPU may halt counted its elapsed time
-//! ([`CycleRate`]), the rate of concurrent workers' own spans
+//! ([`CycleRate`], measured by [`calibrate`]), the rate of concurrent workers' own spans
 //! ([`SpanTally`]), the windows of a threshold row ([`ThresholdLoop`]), and
 //! the settle of a CPU before a measured loop
 //! ([`settle`]). `shared/bench/README.md` specifies the line.
@@ -48,7 +48,10 @@ pub use line::{
     IDLE_HALTS, LineError, MEAN, ParseError, Parsed, RESERVED_KEYS, Report, TAG, THRESHOLD_KEY,
     Unit, Value, parse_line,
 };
-pub use rate::{CycleRate, RATE_SLACK_MICROS, RATE_TOLERANCE_PERCENT};
+pub use rate::{
+    CALIBRATION_SPANS, CycleRate, RATE_SLACK_MICROS, RATE_TOLERANCE_PERCENT, Uncalibrated,
+    calibrate,
+};
 pub use settle::{SETTLE_SLEEP_MS, SETTLE_SLEEPS, Unsettled, settle};
 pub use spans::{Span, SpanError, SpanTally};
 pub use stats::{Samples, Summary, mean, summarize};

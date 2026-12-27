@@ -17,7 +17,7 @@ bench/
     ├── counters.rs         # Counters, Reading
     ├── events.rs           # ColumnPlan, Column, EventCounters (feature `pmu`)
     ├── stats.rs            # Samples, Summary, summarize, mean
-    ├── rate.rs             # CycleRate: the window rate check and cycles to time
+    ├── rate.rs             # CycleRate, calibrate: the window rate check and cycles to time
     ├── line.rs             # Report, Unit, Value, parse_line, Parsed, LineError, ParseError
     ├── window.rs           # WindowShape, WindowEnd, WindowTally
     ├── threshold.rs        # ThresholdCalibration, ThresholdLoop, Observed, THRESHOLD_FACTOR
@@ -338,27 +338,30 @@ as
 [core/kernel/docs/cross-boundary-disclosure.md](../../core/kernel/docs/cross-boundary-disclosure.md)
 records. Such a benchmark therefore reads, around each window, a clock that runs through a halt, the
 kernel's elapsed microseconds (`SYS_SYSTEM_INFO(ElapsedUs)`, from `rdtsc` on x86-64 and `time` on
-riscv64), and measures the counter's rate against it over a span in which its CPU is kept busy. A
-counter stops only while its CPU halts, so a window over which the CPU did not halt counted its
-elapsed time whatever its cycles: the benchmark reads the CPU's halts in each window by marks of its
-idle-halt span (§ Idle halts) on either side of the window's clock reads, and
-`CycleRate::window_counted` takes a window with no halt as read and judges any other, or one whose
-halts were not read, by `CycleRate::counted`. `CycleRate::counted` takes a window whose cycles reach
-its elapsed microseconds at that rate, less `RATE_SLACK_MICROS` (3) for the clock's truncation to
-whole microseconds and its reads, within `RATE_TOLERANCE_PERCENT` (5); a checked window that falls
-short is left out of the samples, so a counter that stops in a halt shows as windows left out, never
-as a sample short of its time. The clock's reads bracket the counter's, so a window also falls short
-when its thread is delayed between a clock read and the counter read beside it by more than the
-slack: under QEMU without icount, where the host may stall a vCPU at any instruction, a short window
-is left out now and then with its counter running (`ubench.pipeline` at `work=0` on riscv64), and
-under icount at more than one CPU the shared clock also counts the other vCPUs' instructions, which
-can fall between a clock read and a counter read in every window of a row and not in the
-calibration's span, so a row's every window can fall short of the rate with its counter running
-(`ubench.pipeline` at `work=1024` on riscv64 at 4 CPUs). The halt test keeps such a window when its
-CPU did not halt. A left-out window therefore says that its sample could not be shown whole, not
-that the counter stopped; a window that counted its time and in which its CPU did not halt is never
-left out. On x86-64 the elapsed clock is the TSC itself, so only such a delay leaves a window out,
-and the check rests on the invariant TSC § Counters requires.
+riscv64), and measures the counter's rate against it over spans in which its CPU is kept busy. One
+rate judges every window of a row, so `calibrate` takes the middle one of the rates of
+`CALIBRATION_SPANS` (5) spans: a host that stalls a virtual CPU, or moves it to a CPU whose counter
+differs, in fewer than half of the spans does not move the rate. A counter stops only while its CPU
+halts, so a window over which the CPU did not halt counted its elapsed time whatever its cycles: the
+benchmark reads the CPU's halts in each window by marks of its idle-halt span (§ Idle halts) on
+either side of the window's clock reads, and `CycleRate::window_counted` takes a window with no halt
+as read and judges any other, or one whose halts were not read, by `CycleRate::counted`.
+`CycleRate::counted` takes a window whose cycles reach its elapsed microseconds at that rate, less
+`RATE_SLACK_MICROS` (3) for the clock's truncation to whole microseconds and its reads, within
+`RATE_TOLERANCE_PERCENT` (5); a checked window that falls short is left out of the samples, so a
+counter that stops in a halt shows as windows left out, never as a sample short of its time. The
+clock's reads bracket the counter's, so a window also falls short when its thread is delayed between
+a clock read and the counter read beside it by more than the slack: under QEMU without icount, where
+the host may stall a vCPU at any instruction, a short window is left out now and then with its
+counter running (`ubench.pipeline` at `work=0` on riscv64), and under icount at more than one CPU
+the shared clock also counts the other vCPUs' instructions, which can fall between a clock read and
+a counter read in every window of a row and not in the calibration's spans, so a row's every window
+can fall short of the rate with its counter running (`ubench.pipeline` at `work=1024` on riscv64 at
+4 CPUs). The halt test keeps such a window when its CPU did not halt. A left-out window therefore
+says that its sample could not be shown whole, not that the counter stopped; a window that counted
+its time and in which its CPU did not halt is never left out. On x86-64 the elapsed clock is the TSC
+itself, so only such a delay leaves a window out, and the check rests on the invariant TSC
+§ Counters requires.
 
 `CycleRate::nanos` converts a count of the counter's cycles to nanoseconds at the rate: ubench's
 `fault_rate` reports memmgr's holds of its ledger lock, which memmgr counts in cycles, as time this

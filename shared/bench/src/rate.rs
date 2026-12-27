@@ -11,10 +11,14 @@
 //! through a halt, which riscv64 leaves to the implementation (README.md
 //! § Window rate check). The reader therefore also reads a clock that runs
 //! through halts, the kernel's elapsed microseconds, around each window, and
-//! measures the counter's rate against that clock over a span in which the
-//! CPU did not halt. A window whose cycles fall short of its elapsed time at
-//! that rate, by more than the check's tolerance, did not count all of it,
-//! unless its CPU did not halt in it, when its counter ran throughout.
+//! measures the counter's rate against that clock over spans in which the
+//! CPU did not halt ([`calibrate`]). A window whose cycles fall short of its
+//! elapsed time at that rate, by more than the check's tolerance, did not
+//! count all of it, unless its CPU did not halt in it, when its counter ran
+//! throughout.
+
+use core::cmp::Ordering;
+use core::fmt;
 
 /// The percentage by which a window's cycles may fall short of its elapsed
 /// time at the measured rate: the rate's own error and the elapsed clock's
@@ -28,6 +32,77 @@ const FLOOR_PERCENT: u64 = 100 - RATE_TOLERANCE_PERCENT;
 /// cycles to cover: the truncation of each of the two elapsed reads to a whole
 /// microsecond, and the reads themselves, which lie outside the cycle reads.
 pub const RATE_SLACK_MICROS: u64 = 3;
+
+/// The spans [`calibrate`] measures: an odd number, so that one is the middle
+/// one, and a fixed one, whatever the spans measure, so that every row reads
+/// the same number of windows before its samples, as
+/// `cargo xtask path-account` needs to divide a program's windows among its
+/// rows (`xtask/README.md` § `cargo xtask path-account`).
+pub const CALIBRATION_SPANS: usize = 5;
+
+/// Why [`calibrate`] measured no rate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Uncalibrated<E>
+{
+    /// A read of the clock or the counter failed, with its error.
+    Read(E),
+    /// A span advanced the counter by `cycles` and the clock by `micros`, one
+    /// of them zero.
+    NoRate
+    {
+        /// The cycles the counter advanced.
+        cycles: u64,
+        /// The microseconds the clock advanced.
+        micros: u64,
+    },
+}
+
+impl<E: fmt::Display> fmt::Display for Uncalibrated<E>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
+    {
+        match self
+        {
+            Self::Read(e) => write!(f, "calibration read: {e}"),
+            Self::NoRate { cycles, micros } =>
+            {
+                write!(f, "no counter rate: {cycles} cycles in {micros} us")
+            }
+        }
+    }
+}
+
+/// The counter's rate against the elapsed-time clock: the middle one of the
+/// rates of [`CALIBRATION_SPANS`] spans.
+///
+/// `span` keeps the calling CPU busy over one span and returns the cycles the
+/// counter advanced in it and the microseconds between a read of the clock
+/// before the counter's first read and one after its last. One rate judges
+/// every window of a row, so a rate too high leaves out all of them. A host
+/// that stalls the CPU between a clock read and the counter read beside it
+/// makes that span's rate low, and one that moves a virtual CPU between CPUs
+/// whose counters differ makes a span's rate high or low; the middle rate is
+/// right as long as fewer than half the spans are disturbed.
+///
+/// # Errors
+/// [`Uncalibrated::Read`] when `span` fails, and [`Uncalibrated::NoRate`] when
+/// a span measures no rate.
+pub fn calibrate<E>(
+    mut span: impl FnMut() -> Result<(u64, u64), E>,
+) -> Result<CycleRate, Uncalibrated<E>>
+{
+    let mut rates = [CycleRate {
+        cycles: 1,
+        micros: 1,
+    }; CALIBRATION_SPANS];
+    for rate in &mut rates
+    {
+        let (cycles, micros) = span().map_err(Uncalibrated::Read)?;
+        *rate = CycleRate::new(cycles, micros).ok_or(Uncalibrated::NoRate { cycles, micros })?;
+    }
+    rates.sort_unstable_by(CycleRate::cmp_speed);
+    Ok(rates[CALIBRATION_SPANS / 2])
+}
 
 /// A cycle counter's rate against the elapsed-time clock: `cycles` over
 /// `micros`, measured over a span in which the counter's CPU did not halt.
@@ -52,6 +127,14 @@ impl CycleRate
             return None;
         }
         Some(Self { cycles, micros })
+    }
+
+    /// The order of two rates, the slower first.
+    fn cmp_speed(&self, other: &Self) -> Ordering
+    {
+        // A product of two u64 values fits a u128.
+        let ours = u128::from(self.cycles).saturating_mul(u128::from(other.micros));
+        ours.cmp(&u128::from(other.cycles).saturating_mul(u128::from(self.micros)))
     }
 
     /// Whether a window of `cycles`, read between two reads of the elapsed
@@ -104,7 +187,70 @@ impl CycleRate
 #[cfg(test)]
 mod tests
 {
-    use super::{CycleRate, RATE_SLACK_MICROS};
+    use super::{CALIBRATION_SPANS, CycleRate, RATE_SLACK_MICROS, Uncalibrated, calibrate};
+
+    /// The outcome of a calibration whose spans measure `spans` in turn.
+    fn calibrated(spans: &[(u64, u64)]) -> Result<CycleRate, Uncalibrated<i64>>
+    {
+        let mut next = spans.iter().copied();
+        let rate = calibrate(|| next.next().ok_or(-1));
+        assert!(rate.is_err() || next.next().is_none(), "spans left over");
+        rate
+    }
+
+    // Defect guarded: one span that measured the counter fast by more than the
+    // tolerance made the rate, and every window of the row, whose counter ran
+    // throughout, was left out as one whose counter had stopped.
+    #[test]
+    fn a_disturbed_span_does_not_make_the_rate()
+    {
+        // 3000 cycles per microsecond; one span 8% fast, one 50% slow.
+        let steady = (6_000_000, 2_000);
+        let mut spans = [
+            (6_480_000, 2_000),
+            steady,
+            (6_000_000, 4_000),
+            (6_001_000, 2_000),
+            steady,
+        ];
+        let window = |rate: CycleRate| rate.window_counted(289 * 3_000, 289, Some(1));
+        for _ in 0..spans.len()
+        {
+            spans.rotate_left(1);
+            let rate = calibrated(&spans).unwrap();
+            assert_eq!(rate, CycleRate::new(6_000_000, 2_000).unwrap());
+            assert!(window(rate));
+        }
+        // The rate of the fast span alone leaves the window out.
+        assert!(!window(CycleRate::new(6_480_000, 2_000).unwrap()));
+    }
+
+    #[test]
+    fn a_calibration_ends_at_a_failed_read_and_at_a_span_without_a_rate()
+    {
+        assert_eq!(calibrated(&[(10, 1); 2]), Err(Uncalibrated::Read(-1)));
+        let mut spans = [(10, 1); CALIBRATION_SPANS];
+        spans[3] = (0, 7);
+        assert_eq!(
+            calibrated(&spans),
+            Err(Uncalibrated::NoRate {
+                cycles: 0,
+                micros: 7
+            })
+        );
+    }
+
+    // Defect guarded: rates compared by their cycles or by a truncated
+    // quotient, or a product that overflows.
+    #[test]
+    fn rates_are_ordered_by_cycles_per_microsecond()
+    {
+        let mut spans = [(u64::MAX, 1); CALIBRATION_SPANS];
+        spans[0] = (10, 10);
+        spans[1] = (11, 10);
+        spans[2] = (5, 4);
+        assert_eq!(calibrated(&spans).unwrap(), CycleRate::new(5, 4).unwrap());
+    }
 
     // Defect guarded: the rate applied inverted, or a product that overflows
     // a u64 for a count of a few seconds at a GHz counter.

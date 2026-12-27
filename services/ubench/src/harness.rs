@@ -35,7 +35,8 @@ pub const LOG_LINE_BYTES: usize = 256;
 /// lines of the cases it could not run, `Err` with the reason it failed.
 pub type Outcome = Result<(), String>;
 
-/// The microseconds over which [`calibrate`] measures the counter's rate.
+/// The microseconds of each span over which [`calibrate`] measures the
+/// counter's rate.
 const CALIBRATION_MICROS: u64 = 2000;
 
 /// A benchmark's timed region: the cycles `region` took between two counter
@@ -45,22 +46,21 @@ const CALIBRATION_MICROS: u64 = 2000;
 /// (xtask/README.md § `cargo xtask path-account`).
 pub type Timed = fn(&Counters, &mut dyn FnMut() -> Outcome) -> Result<u64, String>;
 
-/// The counter's rate against the elapsed clock, over [`CALIBRATION_MICROS`]
-/// in which the calling thread keeps its CPU busy, so that the CPU does not
-/// halt, read through `timed`.
+/// The counter's rate against the elapsed clock ([`bench::calibrate`]), over
+/// spans of [`CALIBRATION_MICROS`] in which the calling thread keeps its CPU
+/// busy, so that the CPU does not halt, each read through `timed`.
 pub fn calibrate(counters: &Counters, timed: Timed) -> Result<CycleRate, String>
 {
-    let first = elapsed_us()?;
-    let mut last = first;
-    let cycles = timed(counters, &mut || {
-        while last.saturating_sub(first) < CALIBRATION_MICROS
-        {
-            last = elapsed_us()?;
-        }
-        Ok(())
-    })?;
-    CycleRate::new(cycles, last.saturating_sub(first))
-        .ok_or_else(|| format!("no counter rate: {cycles} cycles in {CALIBRATION_MICROS} us"))
+    bench::calibrate(|| {
+        let first = elapsed_us()?;
+        let cycles = timed(counters, &mut || {
+            while elapsed_us()?.saturating_sub(first) < CALIBRATION_MICROS
+            {}
+            Ok(())
+        })?;
+        Ok((cycles, elapsed_us()?.saturating_sub(first)))
+    })
+    .map_err(|e: bench::Uncalibrated<String>| e.to_string())
 }
 
 /// The kernel's elapsed microseconds (`SystemInfoType::ElapsedUs`).

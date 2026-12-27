@@ -85,7 +85,9 @@ fn hex_after(line: &str, field: &str) -> Option<u64>
 /// svcmgr's log sender sends its lines beside svcmgr's own calls
 /// (`services/svcmgr/README.md` § Log sender), so procmgr's line for a create
 /// can stand before svcmgr's earlier line for the launch that asked for it.
-/// svcmgr's stamp can be about a millisecond late, less than a create takes.
+/// svcmgr's stamp can be late, but not past procmgr's: the line was sent before
+/// procmgr's and received first, or it carries its age, rounded down by about a
+/// millisecond, less than a create takes.
 fn by_stamp(lines: &[String]) -> Vec<&String>
 {
     let mut last = 0;

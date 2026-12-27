@@ -445,7 +445,7 @@ fn svcmgr_one_shot_death_phase(caps: &Caps)
     );
     let _ = syscall::cap_delete(fixture);
     // Each line after the fault, not after the other: svcmgr's log sender sends
-    // them, and a queued line's stamp can be 1024 us late.
+    // them, and a queued line's stamp can be a little late.
     for line in ONE_SHOT_LINES
     {
         let _ = super::logd_restart::await_line_after(caps.logd_query, line, faulted_us, phase);

@@ -14,7 +14,10 @@
 //! each line once, in the order svcmgr logged them, each but the first stamped
 //! with the time of its request rather than of its receipt. The first is the one
 //! svcmgr's log sender is sending while logd is stopped, and a message's age
-//! leaves out the time its call waits for logd (`ipc::stream_labels`).
+//! leaves out the time its call waits for logd (`ipc::stream_labels`). A later
+//! line's call waits too, for the running logd, so no exact stamp is required:
+//! the phase holds logd stopped for [`HOLD`] after the last request, and a line
+//! must be stamped before logd ran again, as one stamped at its receipt is not.
 
 use std::time::{Duration, Instant};
 
@@ -48,9 +51,11 @@ const SLOTS: [u64; 4] = [7001, 7002, 7003, 7004];
 /// logd is stopped.
 const FIRST_SENT: u64 = SLOTS[0];
 
-/// How much later than its emit a queued line can be stamped, the unit of the
-/// age it is sent with (`ipc::stream_labels::AGE_UNIT_SHIFT`), in microseconds.
-const AGE_UNIT_US: u64 = 1 << ipc::stream_labels::AGE_UNIT_SHIFT;
+/// How long logd stays stopped after the last request: far longer than a
+/// queued line can be stamped late, by its age's rounding
+/// (`ipc::stream_labels::AGE_UNIT_SHIFT`) and its call's wait for a running
+/// logd, and, with the requests, inside the bound of the first line's call.
+const HOLD: Duration = Duration::from_secs(1);
 
 /// How long svcmgr may take to answer one request with logd stopped: well
 /// below the time one log call to a silent receiver takes, and well above
@@ -87,6 +92,8 @@ fn log_sink_stopped_phase(caps: &Caps)
         refused_stop(stop_cap, slot);
         (from_us, asked.elapsed(), super::oom::elapsed_us())
     });
+    std::thread::sleep(HOLD);
+    let resumed_us = super::oom::elapsed_us();
     drop(suspended);
     super::logd_restart::detach(authority, logd, threads, PHASE);
 
@@ -109,9 +116,9 @@ fn log_sink_stopped_phase(caps: &Caps)
             PHASE,
         );
         assert!(
-            slot == FIRST_SENT || us <= to_us.saturating_add(AGE_UNIT_US),
-            "{PHASE}: svcmgr's line for slot {slot} is stamped at {us} us, after its reply at \
-             {to_us} us"
+            slot == FIRST_SENT || us < resumed_us,
+            "{PHASE}: svcmgr's line for slot {slot}, whose request was answered at {to_us} us, is \
+             stamped at {us} us, after logd ran again at {resumed_us} us"
         );
     }
     // Every line is there, so one read holds them all, in receipt order.

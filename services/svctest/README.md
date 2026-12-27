@@ -1023,9 +1023,10 @@ waits on its log sink for nothing ([svcmgr § Log sender](../svcmgr/README.md#lo
 attaches to logd through `caps[33]` and suspends every thread of it, then makes four
 `STOP_CANDIDATE` calls through `caps[34]`, each of a table slot past svcmgr's table, which svcmgr
 refuses with a line logged before the reply. Each must be answered within 2 s, where a log call to a
-logd that does not answer waits 5 s; and once logd runs again, its history, read through `caps[6]`,
-must hold each line once, in order, and each but the first, which the log sender was sending while
-logd was stopped, stamped no more than 1024 µs after its reply.
+logd that does not answer waits 5 s. The phase keeps logd stopped for 1 s after the last reply, and
+once logd runs again, its history, read through `caps[6]`, must hold each line once, in order, and
+each but the first, which the log sender was sending while logd was stopped, stamped before logd ran
+again.
 
 The `oom_policy` phase (`phases/oom.rs`, registered after the svcmgr phases) skips when the staged
 fixture set does not declare `memhog`. It waits for the pressure level to read `NORMAL`, sends

@@ -258,8 +258,9 @@ they are logged, to init-logd, since a setup failure ends svcmgr by a fault, whi
 queued line ([docs/supervision.md](../../docs/supervision.md#setup-failure) § Setup Failure).
 
 - **A line logged while no log sink receives** waits in the queue (16 KiB) and reaches the next
-  instance stamped with the time it was logged, up to 1024 µs late; the one the sender was sending
-  when the log sink stopped receiving is stamped when the next instance receives it
+  instance stamped with the time it was logged, late by up to 1024 µs and the time its own call
+  waits for the log sink; so the one the sender was sending when the log sink stopped receiving is
+  stamped when the next instance receives it
   ([logd IPC interface](../logd/docs/ipc-interface.md#stream_labelsstream_bytes-10)). Lines past the
   queue's room are dropped and counted.
 - **A line about the log sink's own death or hang** is not queued until a log sink is certain to

@@ -2044,7 +2044,7 @@ fn write_file(
     let cluster = written.first_cluster.unwrap_or(0);
     // The write ends within `u32::MAX`, as `write_file_bytes` checked.
     let size = u32::try_from(written.size).map_err(|_| FatError::FileTooLarge.fs_code())?;
-    if (cluster != node.cluster || size != node.size) && node.loc.sector_lba != 0
+    if cluster != node.cluster || size != node.size
     {
         if let Err(failure) = update_entry_metadata(node.loc, cluster, size, cache, ipc_buf)
         {
@@ -3385,8 +3385,7 @@ fn handle_truncate(
     let old_cluster = node.cluster;
     let entry_loc = node.loc;
 
-    if entry_loc.sector_lba != 0
-        && let Err(failure) = update_entry_metadata(entry_loc, 0, 0, cache, ipc_buf)
+    if let Err(failure) = update_entry_metadata(entry_loc, 0, 0, cache, ipc_buf)
     {
         reply_err(failure.error.fs_code(), reply);
         return;

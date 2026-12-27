@@ -30,40 +30,42 @@
 //!
 //! The RTC create-retry phase before it, which runs when the `memhog` fixture
 //! is staged, and `stopsrc` too when oomd stops, has devmgr's restart of the
-//! RTC driver made while memory is critical, so procmgr refuses its create,
-//! and requires devmgr to retry the create until the driver starts
+//! RTC driver made while memory is critical, so procmgr refuses its create, and
+//! requires devmgr to retry the create until the driver starts
 //! (services/devmgr/docs/responsibilities.md § Create retry). It attaches to
 //! devmgr and stops its main thread, which runs every restart, kills the RTC
-//! driver and waits until procmgr no longer lists it, so the driver's frames
-//! are free before the fill. Through `oom::critical_window`, the fixture then
-//! fills the pool down to the growth floor, and once the level reads
-//! `CRITICAL` the phase starts devmgr's main thread again: devmgr withdraws
-//! the dead driver, admits its restart, reads the driver's entry, and makes
-//! its create while the fixture holds every page a driver outside the system
-//! reserve could take, so procmgr refuses it. Nothing bounds how long the
-//! reads before the create take, so the window lasts until the restart has
-//! settled (`oom::critical_window`): the phase waits in it for the `rtc`
-//! class to answer `WITHDRAWN` at the dead driver's ordinal, the withdrawal
-//! having posted the restart, then queries the next ordinal, which waits for
-//! the restart's settle and answers `NO_DEVICE` once the create was refused
-//! and its retry queued. It queries the dead ordinal back to back, which makes
-//! it likely, not certain, that a query naming the dead driver is in flight
-//! when devmgr withdraws it and revokes its endpoint; devmgr sends that reply
-//! before the revoke, and a reply that arrives as `IPC_REPLY_TRANSFER_FAILED`
-//! fails the phase. The count of answers that named the dead driver, logged
-//! at the end, shows whether such a query was made; the phase alone does not
-//! reliably catch a reply sent outside devmgr's registry hold. oomd's stop of the fixture cannot end the window
-//! first: `stopsrc`'s gate holds oomd off it until the phase withdraws the
-//! gate. A driver served at that ordinal inside the window was created while
-//! memory was critical, and fails the phase. The phase requires devmgr's line for the refusal
-//! and its first retry, stamped after the kill, then, once the fixture is
-//! stopped and the level falls, devmgr serving the retried driver at the
-//! `rtc` class's next ordinal, so the next phase's kill of it is a served
-//! driver's death, which devmgr restarts, and devmgr's line for the retry that
-//! started it. Without the retry devmgr logs the restart as
-//! failed and leaves the record with no driver, and the phase fails. Its
-//! restart leaves timed holding the withdrawn ordinal, which the RTC restart
-//! phase's kill of timed resolves again.
+//! driver and waits for logd to evict the driver's log slot, or that of its
+//! crash report, for the death: procmgr stops listing a process as its teardown
+//! begins, and tells logd of the death last, once memmgr has reclaimed the
+//! process, so the driver's frames are free before the fill. Through
+//! `oom::critical_window`, the fixture then fills the pool down to the growth
+//! floor, and once the level reads `CRITICAL` the phase starts devmgr's main
+//! thread again: devmgr withdraws the dead driver, admits its restart, reads
+//! the driver's entry, and makes its create while the fixture holds every page
+//! a driver outside the system reserve could take, so procmgr refuses it.
+//! Nothing bounds how long the reads before the create take, so the window
+//! lasts until the restart has settled (`oom::critical_window`): the phase
+//! waits in it for the `rtc` class to answer `WITHDRAWN` at the dead driver's
+//! ordinal, the withdrawal having posted the restart, then queries the next
+//! ordinal, which waits for the restart's settle and answers `NO_DEVICE` once
+//! the create was refused and its retry queued. It queries the dead ordinal
+//! back to back, which makes it likely, not certain, that a query naming the
+//! dead driver is in flight when devmgr withdraws it and revokes its endpoint;
+//! devmgr sends that reply before the revoke, and a reply that arrives as
+//! `IPC_REPLY_TRANSFER_FAILED` fails the phase. The count of answers that named
+//! the dead driver, logged at the end, shows whether such a query was made; the
+//! phase alone does not reliably catch a reply sent outside devmgr's registry
+//! hold. oomd's stop of the fixture cannot end the window first: `stopsrc`'s
+//! gate holds oomd off it until the phase withdraws the gate. A driver served
+//! at that ordinal inside the window was created while memory was critical, and
+//! fails the phase. The phase requires devmgr's line for the refusal and its
+//! first retry, stamped after the kill, then, once the fixture is stopped and
+//! the level falls, devmgr serving the retried driver at the `rtc` class's next
+//! ordinal, so the next phase's kill of it is a served driver's death, which
+//! devmgr restarts, and devmgr's line for the retry that started it. Without
+//! the retry devmgr logs the restart as failed and leaves the record with no
+//! driver, and the phase fails. Its restart leaves timed holding the withdrawn
+//! ordinal, which the RTC restart phase's kill of timed resolves again.
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -560,7 +562,7 @@ pub fn rtc_create_retry_phase(caps: &Caps)
     let mut suspended = Some(Suspended::new(&[control], phase));
     let killed_us = super::oom::elapsed_us();
     super::logd_sinks::kill(authority, rtc, "RTC");
-    super::logd_sinks::await_gone(authority, rtc, RTC_DRIVER_NAME, "RTC");
+    await_reclaimed(caps.logd_query, rtc, phase);
     let mut settled = (Settle::TimedOut, 0);
     super::oom::critical_window(caps, up, phase, || {
         // The driver's death post waits on devmgr's queue: the restart it
@@ -613,6 +615,37 @@ pub fn rtc_create_retry_phase(caps: &Caps)
         "rtc_create_retry: first create retry {took} ms after the refused restart, {live} \
          answers named the dead driver before WITHDRAWN"
     );
+}
+
+/// How long the RTC create-retry phase waits for the killed driver's memory to
+/// be back. A test wait bound.
+const RECLAIM_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Wait until procmgr has torn down the killed process `badge` and memmgr has
+/// reclaimed it: until logd, asked through `query`, lists the process's slot
+/// or its crash report's as evicted by a death. procmgr posts the death to logd
+/// as the teardown's last step (`services/procmgr/src/endings.rs`
+/// `TeardownTail::finish`). A resync of logd's can evict the slot before that,
+/// under another state (`ipc::log_query::SLOT_EVICTED_RESYNC`), which the death
+/// then replaces. The kill makes a crash report, so there is a slot whether or
+/// not the driver logged a line to this logd.
+fn await_reclaimed(query: u64, badge: u64, phase: &str)
+{
+    let report = ipc::log_labels::crash_report_badge(badge);
+    let start = Instant::now();
+    while !super::procmgr::logd_slots(query)
+        .iter()
+        .any(|&(slot, state, ..)| {
+            (slot == badge || slot == report) && state == ipc::log_query::SLOT_EVICTED_DEATH
+        })
+    {
+        assert!(
+            start.elapsed() < RECLAIM_TIMEOUT,
+            "{phase}: logd has not evicted the killed RTC driver's slot {RECLAIM_TIMEOUT:?} after \
+             the kill, so its memory may not be back"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// What the `rtc` class answered at the end of devmgr's restart of the RTC

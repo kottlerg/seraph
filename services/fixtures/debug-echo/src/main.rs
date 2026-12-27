@@ -60,9 +60,9 @@ fn main()
         std::os::seraph::log!("no debug port served");
         return;
     };
-    if !wrong_notifications_refused(&port, ipc_buf)
+    if let Err(why) = check_registration(&port, ipc_buf)
     {
-        std::os::seraph::log!("the driver took a capability that is no RX notification");
+        std::os::seraph::log!("RX notification check failed: {why}");
         return;
     }
     std::os::seraph::log!("{READY_MARKER}");
@@ -162,49 +162,76 @@ impl Port
     }
 }
 
-/// Whether the port's driver keeps its registered notification to a capability
-/// it may signal: on a receive side of the fixture's own, it takes a working
-/// notification, and refuses an endpoint, a notification it may only wait on,
-/// and no capability at all.
-fn wrong_notifications_refused(port: &Port, ipc_buf: *mut u64) -> bool
+/// Check that the port's driver keeps its registered notification to a
+/// capability it may signal: on a receive side of the fixture's own, it takes a
+/// working notification, and refuses an endpoint, a notification it may only
+/// wait on, and no capability at all.
+///
+/// # Errors
+/// What went wrong at the first step that failed, for the log.
+fn check_registration(port: &Port, ipc_buf: *mut u64) -> Result<(), &'static str>
 {
-    let Some(driver) = port.device.current()
-    else
+    if port.rx == 0
     {
-        return false;
-    };
+        return Err("the fixture has no notification to register");
+    }
+    let driver = port.device.current().ok_or("no driver is served")?;
     // SAFETY: ipc_buf is the registered IPC buffer.
-    let Some(side) = (unsafe { serial_labels::open_receive(driver.cap, ipc_buf) })
-    else
+    let side = unsafe { serial_labels::open_receive(driver.cap, ipc_buf) }
+        .ok_or("the driver opened no receive side")?;
+    let checked = check_receive_side(side, port.rx, ipc_buf);
+    let _ = syscall::cap_delete(side);
+    checked
+}
+
+/// [`check_registration`] on the receive side `side`, with the working
+/// notification `rx`.
+fn check_receive_side(side: u64, rx: u64, ipc_buf: *mut u64) -> Result<(), &'static str>
+{
+    // SAFETY: ipc_buf is the registered IPC buffer.
+    if !unsafe { serial_labels::register_rx_notify(side, rx, ipc_buf) }
     {
-        return false;
-    };
-    // SAFETY: as above.
-    let taken = unsafe { serial_labels::register_rx_notify(side, port.rx, ipc_buf) };
-    let wrong = [
-        syscall::cap_derive(side, syscall::RIGHTS_EP_SEND),
-        syscall::cap_derive(port.rx, syscall_abi::RIGHTS_NTF_WAIT),
-    ];
-    let mut refused = refused_registration(
+        return Err("the driver refused a working notification");
+    }
+    if !refused_registration(
         side,
         &IpcMessage::new(serial_labels::SERIAL_REGISTER_RX_NOTIFY),
         ipc_buf,
-    );
-    for cap in wrong
+    )
     {
-        refused &= cap.is_ok_and(|cap| {
-            let request = IpcMessage::builder(serial_labels::SERIAL_REGISTER_RX_NOTIFY)
-                .cap(cap)
-                .build();
-            let refused = refused_registration(side, &request, ipc_buf);
-            // Gone already when the call moved it (docs/ipc-design.md
-            // § Message Format).
-            let _ = syscall::cap_delete(cap);
-            refused
-        });
+        return Err("the driver did not refuse a registration with no capability");
     }
-    let _ = syscall::cap_delete(side);
-    taken && refused
+    let wrong = [
+        (
+            syscall::cap_derive(side, syscall::RIGHTS_EP_SEND),
+            "the driver did not refuse an endpoint",
+        ),
+        (
+            syscall::cap_derive(rx, syscall_abi::RIGHTS_NTF_WAIT),
+            "the driver did not refuse a notification it may only wait on",
+        ),
+    ];
+    let mut checked = Ok(());
+    for (cap, taken) in wrong
+    {
+        let Ok(cap) = cap
+        else
+        {
+            checked = checked.and(Err("the fixture derived no capability to offer"));
+            continue;
+        };
+        let request = IpcMessage::builder(serial_labels::SERIAL_REGISTER_RX_NOTIFY)
+            .cap(cap)
+            .build();
+        if !refused_registration(side, &request, ipc_buf)
+        {
+            checked = checked.and(Err(taken));
+        }
+        // Gone already when the call moved it (docs/ipc-design.md
+        // § Message Format).
+        let _ = syscall::cap_delete(cap);
+    }
+    checked
 }
 
 /// Whether `request`, a registration on the receive side `side`, is answered

@@ -584,7 +584,7 @@ recipe with the fixtures of one named set, removes every other fixture's recipe 
 | Set | Fixtures | Checks it skips | Used by |
 |---|---|---|---|
 | `ci` | `crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `initflood`, `memhog`, `reserve-creator`, `stopsrc` | none | the canonical svctest cells, and the local host runs that stage svctest as they do |
-| `burn-in` | `memhog`, `reserve-creator`, `stopsrc` | those the four `crasher` fixtures drive | the burn-in svctest cell |
+| `burn-in` | `memhog`, `reserve-creator`, `stopsrc` | those the four `crasher` fixtures and `initflood` drive | the burn-in svctest cell |
 | `none` | none | those any fixture drives | a boot of svctest alone |
 | `crash-endpoint` | none | every phase it does not select | the crash-endpoint boot: no crashd, and svctest runs only its startup phases, `svctest_fixtures` and `crash_endpoint` |
 

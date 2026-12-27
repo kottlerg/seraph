@@ -2163,9 +2163,9 @@ fn draw_room_bit_alone(sig: u64)
 /// memmgr's memory-pressure level and its signal
 /// (services/memmgr/docs/memory-pool.md § Memory pressure):
 ///
-/// 1. `REGISTER_PRESSURE` refuses a missing cap, a Memory cap, a Notification
-///    without Notify, zero level bits, and level or draw-room bits above the
-///    low 32, with `INVALID_ARGUMENT`.
+/// 1. `REGISTER_PRESSURE` refuses a Memory cap, a Notification without Notify,
+///    zero level bits, and level or draw-room bits above the low 32, with
+///    `INVALID_ARGUMENT`.
 /// 2. svctest, which makes no registration of its own at start, holds the one
 ///    the runtime made ([`std::os::seraph::memory_pressure_notification`]), and
 ///    the level reads `Normal`.

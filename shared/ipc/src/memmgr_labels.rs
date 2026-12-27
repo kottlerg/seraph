@@ -1126,7 +1126,7 @@ pub const MARK_CHECKPOINT: u64 = 37;
 /// eviction lends a chunk of the process to a short committed draw, and each
 /// chunk of it lent already is lent no more, so a restore of its chunks
 /// draws on the restore headroom and is never declined with code 11, which
-/// no crash service would hold for it.
+/// would end the crash service, or hold a process it waits on.
 ///
 /// Wire format:
 /// * `data[0]` — the process's memmgr badge (from its `REGISTER_PROCESS`

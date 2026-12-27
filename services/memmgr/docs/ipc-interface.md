@@ -2029,8 +2029,9 @@ process's entry is inserted ([docs/checkpoint-restore.md](../../../docs/checkpoi
 draw, and each chunk of it lent already is lent no more, its pages leaving the lent count
 (`QUERY_POOL_STATUS` `data[30]`), so the restore of any of its chunks draws on the restore
 headroom and is never a lent chunk's restore, which memmgr declines with code 11 while the draw room
-is short, a decline only the crash service holds ([`memory-pool.md`](memory-pool.md#eviction)
-§ Eviction, Lent chunks). The mark stays with the record for its life.
+is short, a decline that would end the crash service, or hold a process it waits on
+([`memory-pool.md`](memory-pool.md#eviction) § Eviction, Lent chunks). The mark stays with the
+record for its life.
 
 The first request sets the mark, so no chunk is lent from then on. The walk of the chunks lent
 already goes in address order from `data[1]` and visits at most `NO_LEND_VISITS` regions and chunks

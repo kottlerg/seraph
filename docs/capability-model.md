@@ -1169,6 +1169,22 @@ space still maps, which memmgr holds out of the pool until none holds (see
 [services/memmgr/docs/memory-pool.md](../services/memmgr/docs/memory-pool.md#reclamation)
 § Reclamation and [userspace-memory-model.md](userspace-memory-model.md)).
 
+Who runs the teardown depends on where the last capability came from. A `CSpace`'s own capability
+(one its threads created or derived with an object of its own, or were given at the `CSpace`'s
+setup) is the holder's work: the delete that drops the last reference tears the object down before
+it returns. For a capability that came in a message, whose object another process sized, the
+kernel's reaper, a kernel thread at a service's priority, tears down a `Thread`, `CSpace`,
+`AddressSpace`, event queue, wait set, or a notification or endpoint with waiters after the delete
+has returned, so a server is not held for a time its client chose. A capability derived from one
+that was sent, and naming the same object, counts as sent. Once the delete has returned, no handle
+names the object, but until the reaper has torn it down its bytes stay debited, its waiters wait,
+and threads bound to it can run: such a delete does not stop a thread by the time it returns, and a
+caller that needs one of these effects waits for it (`CAP_INFO_MEMORY_AVAILABLE`,
+`CAP_INFO_MEMORY_MAPPINGS`, a death observer). An `Mmio`, `IoPort` or `Interrupt` capability is torn
+down by its delete or revoke in every case, so the mappings and bindings made through it are gone
+when the call returns. See [capability-internals.md](../core/kernel/docs/capability-internals.md) §
+Reaper.
+
 A holder that needs to learn when every other reference to an object has gone, a server that lent
 a client a derivation, binds a sole-reference observer to the object with
 `SYS_CAP_BIND_SOLE_REFERENCE`: the kernel posts to the holder's event queue once, the first time it

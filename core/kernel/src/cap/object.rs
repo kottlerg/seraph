@@ -1722,10 +1722,10 @@ impl BatchWindows
 /// of the Mapping Syscalls).
 ///
 /// No lock may be held across it. Every pool is created, and every retyped
-/// object freed, after the timer is
-/// initialised, which enables interrupts with the trap vector in place, so
-/// every caller runs where interrupts may be taken; the idle drain, which
-/// runs with them enabled, keeps them enabled.
+/// object freed, after the timer is initialised, which enables interrupts with
+/// the trap vector in place, so every caller runs where interrupts may be
+/// taken; the idle thread's sole-reference pass, which runs with them enabled,
+/// keeps them enabled.
 ///
 /// The running thread stays on its CPU across the window, but for the reaper,
 /// which gives the CPU up here to a thread that outranks it and may resume on

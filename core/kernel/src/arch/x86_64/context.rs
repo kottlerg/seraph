@@ -164,7 +164,8 @@ pub fn new_state(entry: u64, stack_top: u64, arg: u64, kind: ThreadKind) -> Save
 {
     // User threads start with IF=0 (0x002) so the first-dispatch trampoline runs
     // interrupts-masked, and the reaper so that its first teardown does; idle
-    // threads start with IF=1 (0x200) to wake from `hlt`. See core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership
+    // threads start with IF=1 (0x200) to wake from `hlt`. See
+    // core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership
     // (first-dispatch trampoline, #160).
     let rflags = match kind
     {

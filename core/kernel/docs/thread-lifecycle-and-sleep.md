@@ -71,9 +71,9 @@ touches these):
 - `core/kernel/src/ipc/endpoint.rs` — `endpoint_call`, `endpoint_recv`, `endpoint_try_recv`,
   `endpoint_reply` (`reply_tcb` publish and claim).
 - `core/kernel/src/cap/object.rs` — `dealloc_thread` (the `ObjectType::Thread` arm of
-  `dealloc_object_one`), `push_deferred_reclaim`, `drain_deferred_reclaim` (§ Self-teardown), the
-  sleep-list removal in the Notification, EventQueue and Endpoint arms' queue drains of
-  `dealloc_object_one` (no timer wait: no expiry snapshot holds a source pointer, invariant 9).
+  `dealloc_object_one`), `defer_self_teardown` (§ Self-teardown), the sleep-list removal in the
+  Notification, EventQueue and Endpoint arms' queue drains of `dealloc_object_one` (no timer wait:
+  no expiry snapshot holds a source pointer, invariant 9).
 - The fault handlers in `core/kernel/src/arch/{x86_64/idt.rs,riscv64/interrupts.rs}` that drive
   thread-fault exits (fault → `Exited` transition).
 
@@ -369,8 +369,8 @@ the handler uses for the target's `state` write.
 | arch fault handler (page fault, GP fault, etc.) | `*` | `Exited` | trapping CPU = current CPU | As for `sys_exit`, with reason `EXIT_FAULT_BASE + vector` (x86-64) or `EXIT_FAULT_BASE + cause` (riscv64), plus the address space's end record (`record_aspace_end`, which also snapshots its observers when the fault is the space's first end, so a later end posts none) before `exit_current`, so a reader that sees the thread `Exited` reads the space's end too, and a `post_aspace_death_notification` to the snapshotted observers after `post_death_notification`, before `schedule(Requeue::IfRunnable)`. Not on x86-64 `#DF`, `#MC`, or a hardware NMI that finds no watchdog backtrace request pending: those halt the trapping CPU whatever ring they interrupt and commit no transition. |
 | `sched::run_limit::terminate` (unhandled run-limit fault) | `*` | `Exited` | trapping CPU = current CPU | As for the arch fault handler row, with reason `EXIT_RUN_LIMIT` (`EXIT_FAULT_BASE + 0x100`), which names no vector or cause. |
 | `dealloc_object(Thread)` (caller ≠ tcb) | `*` | `Exited` | calling CPU (refcount → 0) | `commit_cancelling_park(tcb, None)`: cancels any park under its source's lock first, so the thread leaves every wait queue before the mark, then under `(*tcb).sched_lock` (outer) and its `resident_cpu`'s scheduler.lock writes `state = Exited` unless a park was made since (then, after an interrupt window, it cancels that one too), removes the run-queue link from that CPU's queue, releases both. After release: unconditionally spins until `resident_cpu`'s `sched.current` is not `tcb`, then unconditionally on `tcb.context_saved == 1`, then the server-side reply claim and the reply-bound client wake, sleep-list removal, source-IPC unlink, fault-handler release, wake-in-flight gate and expiry-pin wait, registry unlink, and free. See Drain Protocol below. |
-| `dealloc_object(Thread)` (caller == tcb, self-teardown) | `Running` | `Exited` | calling CPU = running CPU | A thread deleting the last capability to its own `Thread` object cannot run the post-release scan (its CPU's `current == tcb` never clears from within the spin). Marks Exited + drains run queues only, queues the object on this CPU's deferred-reclaim stack, and returns; the syscall epilogue reschedules and the free completes off-CPU. See [Self-teardown](#self-teardown-the-caller-is-the-freed-thread) below. |
-| `dealloc_object(CSpaceObj)` / `dealloc_object(AddressSpace)` — bound-thread stop (`stop_threads_bound_to`) | `*` | `Exited` | calling CPU (object refcount → 0) | For every registered thread bound to the dying object: the park-cancelling commit of `Exited` with `EXIT_KILLED` — `cancel_ipc_block` if `Blocked`, then the `Exited` commit with `EXIT_KILLED` recorded in the same hold, one pass per registry walk (`commit_cancelling_park_once`): a pass refused because `park_seq` changed leaves the thread to a new walk after the registry lock's release and an interrupt window (a commit refused because the thread exited on its own meanwhile writes neither, and that thread still posts its own reason — no death walk posts `EXIT_KILLED`; an observer bound after the stop receives it through the bind); each running CPU is prodded inside the registry walk, under the registry lock, and the caller spins until no other CPU has a bound thread as `current` (and, for an `AddressSpace`, until `active_cpus` is empty). The thread is stopped, not freed: its object waits for its own last cap. If the caller's own thread is stopped — bound here, or by a concurrent teardown — nothing is freed: the object goes onto this CPU's deferred-reclaim stack (as in the self-teardown row) and the epilogue schedules the thread away. See [scheduling-internals.md § Thread Registry](scheduling-internals.md#thread-registry). |
+| `dealloc_object(Thread)` (caller == tcb, self-teardown) | `Running` | `Exited` | calling CPU = running CPU | A thread deleting the last capability to its own `Thread` object cannot run the post-release scan (its CPU's `current == tcb` never clears from within the spin). Marks Exited + drains run queues only, gives the object to the reaper, and returns; the syscall epilogue reschedules and the reaper completes the free. See [Self-teardown](#self-teardown-the-caller-is-the-freed-thread) below. |
+| `dealloc_object(CSpaceObj)` / `dealloc_object(AddressSpace)` — bound-thread stop (`stop_threads_bound_to`) | `*` | `Exited` | calling CPU (object refcount → 0) | For every registered thread bound to the dying object: the park-cancelling commit of `Exited` with `EXIT_KILLED` — `cancel_ipc_block` if `Blocked`, then the `Exited` commit with `EXIT_KILLED` recorded in the same hold, one pass per registry walk (`commit_cancelling_park_once`): a pass refused because `park_seq` changed leaves the thread to a new walk after the registry lock's release and an interrupt window (a commit refused because the thread exited on its own meanwhile writes neither, and that thread still posts its own reason — no death walk posts `EXIT_KILLED`; an observer bound after the stop receives it through the bind); each running CPU is prodded inside the registry walk, under the registry lock, and the caller spins until no other CPU has a bound thread as `current` (and, for an `AddressSpace`, until `active_cpus` is empty). The thread is stopped, not freed: its object waits for its own last cap. If the caller's own thread is stopped — bound here, or by a concurrent teardown — nothing is freed: the object goes to the reaper (as in the self-teardown row) and the epilogue schedules the thread away. See [scheduling-internals.md § Thread Registry](scheduling-internals.md#thread-registry). |
 | `sys_aspace_hold` | `Ready` | `Stopped` | calling CPU | `hold_space`'s registry walk: under the thread's `sched_lock`, then its resident CPU's scheduler lock, the `Stopped` commit with the run-queue drain (`stop_ready_resident`). A `Running` or `Blocked` thread is only marked `Pending` under its `sched_lock`; its state is not written. See § Address-Space Hold. |
 | hold divert (a wake, or `schedule()`'s requeue, of a thread marked `Pending`) | `Blocked`, `Running` | `Stopped` | waking CPU, or running CPU | `enqueue_and_wake`'s `Blocked` arm (under the thread's `sched_lock`, clearing the mark and the park's binding and releasing `wake_in_flight`), or `schedule()`'s outgoing requeue (under `current.sched_lock`); neither links the thread. The wake that ends an exception's delivery unhandled links it instead. See § Address-Space Hold. |
 | `sys_thread_start` (held space) | `Created` | `Stopped` | calling CPU | `commit_start`, which returns `StartCommit::Deferred`; nothing is linked and the syscall returns 0. See § Address-Space Hold. |
@@ -573,57 +573,45 @@ stated explicitly.
 
 ### Self-teardown (the caller is the freed thread)
 
-Steps 8-9 assume the dealloc caller is a *different* thread than `tcb`: the
-`current`-anywhere scan waits for whichever CPU runs `tcb` to switch away. When
-the caller **is** `tcb` — a thread that deletes the last capability to its own
-`Thread` object via `SYS_CAP_REVOKE` (`SYS_CAP_DELETE` refuses a self thread-cap delete with
-`InvalidState` before the dec-ref), or whose own object a syscall pin's release or a move
-queued for deferred reclaim (`cap::object::release_ref`) — the running CPU's
-`current == tcb` can never clear from within the scan (the spin holds preemption
-disabled, so the thread never reschedules). Running steps 8-20 inline would wedge
-that CPU (#341).
+Steps 8-9 assume the dealloc caller is a *different* thread than `tcb`: the `current`-anywhere scan
+waits for whichever CPU runs `tcb` to switch away. When the caller **is** `tcb` — a thread that
+deletes the last capability to its own `Thread` object via `SYS_CAP_REVOKE` (`SYS_CAP_DELETE`
+refuses a self thread-cap delete with `InvalidState` before the dec-ref) — the running CPU's
+`current == tcb` can never clear from within the scan (the spin holds preemption disabled, so the
+thread never reschedules). Running steps 8-20 inline would wedge that CPU (#341).
 
 `dealloc_thread` detects this case
 (`tcb == percpu::current_thread()`) and splits the protocol:
 
-- **Inline, on the dying thread:** steps 1-4 only, via
-  `commit_exited(tcb)` (mark Exited + drain the run-queue link).
-  The object header is then pushed onto this CPU's deferred-reclaim stack
-  (`PerCpuScheduler::deferred_reclaim_head`) and `dealloc_object` returns without
-  touching the UAF gate or `retype_free`.
-- **Reschedule:** the syscall epilogue (`syscall::dispatch`) observes the
-  `Exited` state — probed without a lock and confirmed under this CPU's
-  scheduler lock, before its deferred-reclaim drain and again after it, since
-  the drain's own waits can let a concurrent teardown stop the thread — and
-  calls `schedule(Requeue::IfRunnable)` + `halt_loop()`, so the dead thread never returns
-  to user-mode. `schedule()` refuses to re-enqueue an `Exited` thread
-  (invariant 2), and the switch publishes `tcb.context_saved = 1`.
-- **Off-CPU completion:** `drain_deferred_reclaim` — called from the syscall
-  epilogue of the *next* live thread on this CPU, and from the idle loop — pops
-  the object and re-enters `dealloc_object`. The thread is now off-CPU, so the
-  self check is false and the full protocol (steps 1-20) runs: the commit of
-  steps 1-7 finds `Exited` already set and writes nothing, step 8's scan finds no CPU
-  running `tcb` on the first pass and step 9's `context_saved` gate is already
-  satisfied. Any server-side reply-bound client (steps 10/11) is woken here.
+- **Inline, on the dying thread:** steps 1-4 only, via `commit_exited(tcb)` (mark Exited + drain the
+  run-queue link). The object then goes to the reaper (`defer_self_teardown`;
+  [capability-internals.md](capability-internals.md#reaper) § Reaper) and `dealloc_object` returns
+  without touching the UAF gate or `retype_free`.
+- **Reschedule:** the syscall epilogue (`syscall::dispatch`) observes the `Exited` state — probed
+  without a lock and confirmed under this CPU's scheduler lock, before its sole-reference pass and
+  again after it, since the pass's own waits can let a concurrent teardown stop the thread — and
+  calls `schedule(Requeue::IfRunnable)` + `halt_loop()`, so the dead thread never returns to
+  user-mode. `schedule()` refuses to re-enqueue an `Exited` thread (invariant 2), and the switch
+  publishes `tcb.context_saved = 1`.
+- **Off-CPU completion:** the reaper takes the object and runs `dealloc_object` again. It is not
+  `tcb`, so the self check is false and the full protocol (steps 1-20) runs: the commit of steps 1-7
+  finds `Exited` already set and writes nothing, and steps 8 and 9 wait until the dying thread has
+  left its CPU, when the reaper reaches them before its reschedule on another CPU. Any server-side
+  reply-bound client (steps 10/11) is woken here.
 
-The same stack carries `CSpace` and `AddressSpace` objects whose teardown
-found the running thread itself stopped (see
-[scheduling-internals.md § Thread Registry](scheduling-internals.md#thread-registry)); the drain
-re-enters their arms the same way.
+`CSpace` and `AddressSpace` objects whose teardown found the running thread itself stopped (see
+[scheduling-internals.md § Thread Registry](scheduling-internals.md#thread-registry)) go to the
+reaper the same way, which runs their arms again.
 
-The stack also receives `Thread`, `CSpace`, and `AddressSpace` objects whose last reference a
-syscall pin or a capability move dropped (`cap::object::release_ref`), pushed from a live
-thread that may itself be the queued thread or bound to the queued object, and an `AddressSpace`
-whose last reference an Mmio object's mapping record held, released by that object's teardown
-(`MmioObject::withdraw_mappings`) from a syscall or from the idle thread's own drain. The drain runs
-only from a live thread's syscall return or the idle thread, so it is never one of the
-self-teardown's dead threads; a draining thread that is the queued `Thread` (or bound to a queued
-object) is caught by the arm's self net, which marks it `Exited`, re-queues the object, and returns,
-so the drain never re-enters the wedge it exists to avoid. A queued `Thread` left `current` on a CPU
-that `fatal` halted, or a queued `CSpace` or `AddressSpace` with such a thread bound, is the
-exception: its teardown never completes, so the drain spins forever on the CPU that runs it
-(invariant 3 below; [scheduling-internals.md](scheduling-internals.md#thread-registry) § Thread
-Registry).
+The reaper also receives every `Thread`, `CSpace` and `AddressSpace` whose last reference went by
+the free of a sent capability, a move, a syscall pin or a mapping record
+([capability-internals.md](capability-internals.md#reaper) § Reaper), which may be the object of a
+thread still running or one bound to such a thread. It stops that thread as step 1 and the
+bound-thread walk do for any other. No capability names the reaper and it is bound to no object, so
+it never finds itself in the self net. A `Thread` left `current` on a CPU that `fatal` halted, or a
+`CSpace` or `AddressSpace` with such a thread bound, never completes its teardown, and the reaper
+then spins forever while the machine halts (invariant 3 below;
+[scheduling-internals.md](scheduling-internals.md#thread-registry) § Thread Registry).
 
 **Invariants the drain protocol MUST hold:**
 

@@ -5798,13 +5798,13 @@ unsafe fn mark_bound_threads(bound: &impl Fn(*mut ThreadControlBlock) -> bool) -
         else if let ExitCommit::Committed(Some(cpu)) = committed
             && cpu != crate::arch::current::cpu::current_cpu() as usize
         {
-            // The CPU is read per thread: the walk opens an interrupt window
-            // between its batches, where the reaper may be switched out and
-            // resume on another CPU.
             // Prodded here, inside the walk: the prod sends an IPI and
             // waits on no other CPU, which the registry walk allows, so
             // no set of CPUs to prod is held. A CPU running several bound
             // threads is prodded once per thread; the prod is idempotent.
+            // This CPU's number is read for each thread: the walk opens an
+            // interrupt window between its batches, where the reaper may be
+            // switched out and resume on another CPU.
             debug_assert!(
                 cpu < cpu_count,
                 "mark_bound_threads: a thread runs past cpu_count"
@@ -12390,7 +12390,9 @@ pub unsafe fn leave_if_marked() -> bool
 /// # Safety
 /// The end of a syscall, or of an interrupt or exception taken from user mode,
 /// on the running thread's kernel stack with interrupts disabled and no lock
-/// held, the thread's frame holding what it returns to user mode with.
+/// held, the thread's frame holding what it returns to user mode with; or the
+/// same place in the reaper, which returns to no user mode and has no frame
+/// ([`reaper_thread::yield_if_outranked`]).
 #[cfg(not(test))]
 pub unsafe fn preempt_if_outranked() -> bool
 {

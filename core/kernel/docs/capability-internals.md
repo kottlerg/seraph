@@ -214,10 +214,13 @@ free; no path writes an occupied slot's fields in place.
   move that carries a badge writes it in the fill, before the publication. The generation in the
   handle is the one the fill read before the publication, since a sibling can free and refill the
   slot from then on.
-- A free (`CSpace::free_slot`), under the derivation write lock, sets the closing bit, waits until
-  the reader count reads zero (Acquire), writes the `Null` slot, and publishes the `Null` word of
-  the next generation, closing, held and pin clear. The slot is then the freeing CPU's, which gives
-  it back to the free slots. Its caller releases the slot's reference on the object only after
+- A free (`CSpace::free_slot`), under the derivation write lock, uncounts the slot on an object that
+  counts its slots ([§ Kernel Object Reference Counting](#kernel-object-reference-counting)), then
+  sets the closing bit with Release, so a receive that reads the slot closed reads its endpoint's
+  lowered count ([ipc-internals.md](ipc-internals.md) § Wait Queues, Ordering), waits until the
+  reader count reads zero (Acquire), writes the `Null` slot, and publishes the `Null` word of the
+  next generation, closing, held and pin clear. The slot is then the freeing CPU's, which gives it
+  back to the free slots. Its caller releases the slot's reference on the object only after
   `free_slot` returns.
 - The in-flight pin is set and cleared in place (`fetch_or`, `fetch_and` of bit 8) under the
   derivation write lock. A lookup reads no pin, so a pin neither closes the slot nor waits; a

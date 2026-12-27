@@ -439,9 +439,14 @@ impl SlotHeader
     /// Close the slot to new lookups, for a free; returns the word before.
     /// A lookup whose entry follows this in the word's order fails its
     /// compare and finds the slot closing.
+    ///
+    /// Release: a receive that reads its capability's word closing, or a later
+    /// one, then reads the endpoint's count of Receive capabilities as this
+    /// free lowered it, before the close (`core/kernel/src/ipc/recv_park/mod.rs`
+    /// § Ordering).
     pub fn close(&self) -> HeaderWord
     {
-        HeaderWord(self.0.fetch_or(CLOSING, Ordering::Relaxed))
+        HeaderWord(self.0.fetch_or(CLOSING, Ordering::Release))
     }
 
     /// Wait until no lookup is inside the closed slot; returns the word that

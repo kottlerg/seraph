@@ -307,7 +307,7 @@ pub fn run_unit(ctx: &TestContext)
     );
 }
 
-/// Run every Tier I case: the exact count of a user-mode instruction counter
+/// Run every RISC-V-specific Tier I case: the exact count of a user-mode instruction counter
 /// under icount.
 pub fn run_icount(ctx: &TestContext)
 {

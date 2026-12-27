@@ -11,9 +11,10 @@
 //! delete that drops the object's last reference each cost the server the same
 //! whatever the client chose, but for the delete that ends an `Mmio` object's
 //! mappings (core/kernel/docs/capability-internals.md § Reaper). The case is
-//! the server: every capability reaches it in a queued call, and it times that
-//! receive and its delete with one and with many waiters, capabilities,
-//! observers and mappings.
+//! the server: every capability reaches it in a queued call, and it counts the
+//! cycles of that receive and of its delete with one and with many waiters,
+//! capabilities, observers and mappings. Tier 1 checks that every call succeeds
+//! and that what the client sent is reclaimed; `crate::icount` judges the costs.
 
 use syscall::{
     cap_bind_death, cap_copy, cap_create_aspace, cap_create_cspace, cap_create_endpoint,
@@ -27,8 +28,8 @@ use syscall_abi::{
 };
 
 use super::locked_windows::{BOUND, CALL_LABEL, Waiters};
-use super::sent_children::cycles;
 use super::teardown_windows::{Owned, mmio_arena_pages, probe_page_cap};
+use crate::icount::{cycles, grew};
 use crate::spawn::{
     ArgBlock, child_args, configure_and_start_thread, wait_until_exited, wait_until_in_syscall,
 };
@@ -45,14 +46,6 @@ const HELD_MANY: u32 = 16_384;
 const NODES_MANY: u32 = 65_536;
 /// Mappings of the `Mmio` object in the round that has many.
 const MAPPINGS_MANY: u32 = 1024;
-/// Rounds of each size; the least cost of each step counts, so a round the
-/// host interrupted does not.
-const ROUNDS: u32 = 4;
-/// How many times a step may cost with many what it costs with one. Measured
-/// on four CPUs, a step that does not pay for what the client sized costs at
-/// most 1.8 times as much, and one that pays at least 55 times, so the bound is
-/// three times clear of either.
-const MAX_RATIO: u64 = 16;
 /// The CPU the case's thread is pinned to, whose cycle counter it reads.
 const CASE_CPU: u32 = 0;
 /// Base of the mappings in the fresh address space of the `Mmio` path, inside
@@ -71,12 +64,11 @@ struct Costs
 
 impl Costs
 {
-    /// Whether the receive, or the delete when `path` bounds it, cost more than
-    /// [`MAX_RATIO`] times what it cost in `one`.
+    /// Whether the receive, or the delete when `path` bounds it, grew from what
+    /// it cost in `one`.
     fn outgrow(self, one: Self, path: &Path) -> bool
     {
-        self.receive > one.receive.saturating_mul(MAX_RATIO)
-            || (path.bounds_delete && self.delete > one.delete.saturating_mul(MAX_RATIO))
+        grew(one.receive, self.receive) || (path.bounds_delete && grew(one.delete, self.delete))
     }
 }
 
@@ -164,34 +156,40 @@ struct SenderArgs
     page: u64,
 }
 
-/// Senders with a call queued at once.
-const SENDERS: usize = 2;
-
-static SENDER_ARGS: ArgBlock<SenderArgs, SENDERS> = ArgBlock::new(SenderArgs {
+static SENDER_ARGS: ArgBlock<SenderArgs, 1> = ArgBlock::new(SenderArgs {
     call: 0,
     sent: 0,
     page: 0,
 });
-static mut SENDER_STACKS: [ChildStack; SENDERS] = [const { ChildStack::ZERO }; SENDERS];
-static mut SENDER_PAGES: [crate::IpcPage; SENDERS] = [const { crate::IpcPage::ZERO }; SENDERS];
+static mut SENDER_STACK: ChildStack = ChildStack::ZERO;
+static mut SENDER_PAGE: crate::IpcPage = crate::IpcPage::ZERO;
 
-/// The receive and the delete of a sent capability cost the server the same
-/// whatever its client sized, but for the delete of an `Mmio` capability, which
-/// ends the mappings made through it. Fails if either costs more than
-/// [`MAX_RATIO`] times as much with many waiters, capabilities or observers as
-/// with one, or the receive with many mappings, or if what the client sent is
-/// not reclaimed after the delete.
-pub fn pays_a_bounded_cost(ctx: &TestContext) -> TestResult
+/// Tier 1: what a client sends reaches the server, at either size of every
+/// path, and is reclaimed after the server's delete. The verdict on the costs
+/// is dropped, since no boot of this tier runs under icount.
+pub fn reclaimed_after_the_delete(ctx: &TestContext) -> TestResult
+{
+    rounds(ctx, 1).map(drop)
+}
+
+/// `count` rounds of each size of every path. `Err` when a call failed, or when
+/// what the client sent is not reclaimed after the delete; else the verdict on
+/// the least costs. The receive and the delete of a sent capability cost the
+/// server the same whatever its client sized, but for the delete of an `Mmio`
+/// capability, which ends the mappings made through it.
+pub fn rounds(ctx: &TestContext, count: u32) -> Result<TestResult, &'static str>
 {
     thread_set_affinity(ctx.thread_cap, CASE_CPU).map_err(|_| "sent_payer: pin failed")?;
-    let result = compare(ctx);
+    let result = compare(ctx, count);
     let restored = thread_set_affinity(ctx.thread_cap, u32::MAX)
         .map_err(|_| "sent_payer: restore affinity failed");
-    result.and(restored)
+    let verdict = result?;
+    restored?;
+    Ok(verdict)
 }
 
 /// Measure every path before judging any, so a failure's log has them all.
-fn compare(ctx: &TestContext) -> TestResult
+fn compare(ctx: &TestContext, count: u32) -> Result<TestResult, &'static str>
 {
     // The spill chunks of the mappings come from ktest's own arena.
     pool_donate(
@@ -200,26 +198,27 @@ fn compare(ctx: &TestContext) -> TestResult
         mmio_arena_pages(u64::from(MAPPINGS_MANY)),
     )
     .map_err(|_| "sent_payer: fund ktest's arena failed")?;
-    let mut result = Ok(());
+    let mut verdict = Ok(());
     for path in &PATHS
     {
-        let one = least_costs(ctx, path, 1)?;
-        if least_costs(ctx, path, path.many)?.outgrow(one, path)
+        let one = least_costs(ctx, path, 1, count)?;
+        if least_costs(ctx, path, path.many, count)?.outgrow(one, path)
         {
-            result = result.and(Err(path.paid));
+            verdict = verdict.and(Err(path.paid));
         }
     }
-    result
+    Ok(verdict)
 }
 
-/// The least costs of [`ROUNDS`] rounds of `path` at `size`, logged.
-fn least_costs(ctx: &TestContext, path: &Path, size: u32) -> Result<Costs, &'static str>
+/// The least costs of `count` rounds of `path` at `size`, logged.
+fn least_costs(ctx: &TestContext, path: &Path, size: u32, count: u32)
+-> Result<Costs, &'static str>
 {
     let mut least = Costs {
         receive: u64::MAX,
         delete: u64::MAX,
     };
-    for _ in 0..ROUNDS
+    for _ in 0..count
     {
         let before = cap_info(ctx.memory_base, CAP_INFO_MEMORY_AVAILABLE)
             .map_err(|_| "sent_payer: cap_info(MEMORY_AVAILABLE) failed")?;
@@ -259,7 +258,7 @@ pub(super) fn deliver_through(
     queued: impl FnOnce(),
 ) -> Result<(u64, Owned), &'static str>
 {
-    let sender = queue_call(ctx, 0, call, sent.0)?;
+    let sender = queue_call(ctx, call, sent.0)?;
     queued();
     let (took, received) = receive_queued(ctx, carrier)?;
     let received = Owned(received);
@@ -268,50 +267,20 @@ pub(super) fn deliver_through(
     Ok((took, received))
 }
 
-/// [`deliver`], with the receive timed right after the receive and the delete
-/// of another capability, sent by a call queued ahead: the timed receive then
-/// finds the kernel's code and data in the caches, whatever the setup of a
-/// size left there.
-fn deliver_warm(ctx: &TestContext, mut sent: Owned) -> Result<(u64, Owned), &'static str>
+/// Start the sender, whose last thread has exited, and wait until its call
+/// through `call` with `sent` is queued.
+fn queue_call(ctx: &TestContext, call: u64, sent: u64) -> Result<Owned, &'static str>
 {
-    let carrier = endpoint(ctx)?;
-    let call = Owned(
-        cap_derive(carrier.0, RIGHTS_EP_SEND_GRANT)
-            .map_err(|_| "sent_payer: derive the send capability failed")?,
-    );
-    let mut ahead = Owned(
-        cap_create_notification(ctx.memory_base)
-            .map_err(|_| "sent_payer: create a notification failed")?,
-    );
-    let first = queue_call(ctx, 0, call.0, ahead.0)?;
-    let second = queue_call(ctx, 1, call.0, sent.0)?;
-    let (_, warm) = receive_queued(ctx, carrier.0)?;
-    ahead.take();
-    drop(Owned(warm));
-    let (took, received) =
-        take_call(ctx, carrier.0)?.ok_or("sent_payer: the second call was not queued")?;
-    let received = Owned(received);
-    sent.take();
-    wait_until_exited(first.0, crate::scaled_polls(2000))?;
-    wait_until_exited(second.0, crate::scaled_polls(2000))?;
-    Ok((took, received))
-}
-
-/// Start sender `index`, below [`SENDERS`], whose last thread has exited, and
-/// wait until its call through `call` with `sent` is queued.
-fn queue_call(ctx: &TestContext, index: usize, call: u64, sent: u64)
--> Result<Owned, &'static str>
-{
-    let page = crate::IpcPage::addr_at(core::ptr::addr_of_mut!(SENDER_PAGES), index)?;
-    // SAFETY: `SENDER_STACKS` are static stacks, reached only through `addr_of!`.
-    let stack_top = unsafe { ChildStack::top_at(core::ptr::addr_of!(SENDER_STACKS), index) }?;
+    let page = crate::IpcPage::addr(core::ptr::addr_of_mut!(SENDER_PAGE));
+    // SAFETY: `SENDER_STACK` is a static stack, reached only through `addr_of!`.
+    let stack_top = unsafe { ChildStack::top(core::ptr::addr_of!(SENDER_STACK)) };
     let sender = Owned(
         cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, page)
             .map_err(|_| "sent_payer: create a sender failed")?,
     );
-    // SAFETY: the index is in range, since the stack lookup passed; this
-    // sender has not been started, and the entry's last one has exited.
-    let arg = unsafe { SENDER_ARGS.publish(index, SenderArgs { call, sent, page }) };
+    // SAFETY: this sender has not been started, and the entry's last one has
+    // exited.
+    let arg = unsafe { SENDER_ARGS.publish(0, SenderArgs { call, sent, page }) };
     // SAFETY: the stack is this case's own, on which no other live thread runs.
     unsafe { configure_and_start_thread(sender.0, sender_entry, stack_top, arg) }?;
     wait_until_in_syscall(sender.0, SYS_IPC_CALL, crate::scaled_polls(2000))?;
@@ -321,7 +290,7 @@ fn queue_call(ctx: &TestContext, index: usize, call: u64, sent: u64)
 /// Receive `sent` and delete it at once.
 fn deliver_and_delete(ctx: &TestContext, sent: Owned) -> Result<Costs, &'static str>
 {
-    let (receive, received) = deliver_warm(ctx, sent)?;
+    let (receive, received) = deliver(ctx, sent)?;
     let delete = timed_delete(received)?;
     Ok(Costs { receive, delete })
 }
@@ -344,37 +313,27 @@ fn receive_queued(ctx: &TestContext, ep: u64) -> Result<(u64, u64), &'static str
     for _ in 0..crate::scaled_bound(1000)
     {
         thread_sleep(2).map_err(|_| "sent_payer: thread_sleep failed")?;
-        if let Some(taken) = take_call(ctx, ep)?
+        let before = cycles();
+        // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
+        let got = unsafe { ipc::ipc_try_recv(ep, ctx.ipc_buf) };
+        let took = cycles().wrapping_sub(before);
+        let msg = match got
         {
-            return Ok(taken);
-        }
+            Ok(msg) => msg,
+            Err(e) if e == syscall_abi::SyscallError::WouldBlock as i64 => continue,
+            Err(_) => return Err("sent_payer: the receive failed"),
+        };
+        let &[cap] = msg.caps()
+        else
+        {
+            return Err("sent_payer: the queued call brought no capability");
+        };
+        // SAFETY: as above.
+        unsafe { ipc::ipc_reply(&ipc::IpcMessage::new(0), ctx.ipc_buf) }
+            .map_err(|_| "sent_payer: the reply failed")?;
+        return Ok((took, cap));
     }
     Err("sent_payer: the sender's call never queued")
-}
-
-/// Take one queued call and reply to it: the cycles of the receive, and the
-/// capability it carried; `None` when no call is queued.
-fn take_call(ctx: &TestContext, ep: u64) -> Result<Option<(u64, u64)>, &'static str>
-{
-    let before = cycles();
-    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
-    let got = unsafe { ipc::ipc_try_recv(ep, ctx.ipc_buf) };
-    let took = cycles().wrapping_sub(before);
-    let msg = match got
-    {
-        Ok(msg) => msg,
-        Err(e) if e == syscall_abi::SyscallError::WouldBlock as i64 => return Ok(None),
-        Err(_) => return Err("sent_payer: the receive failed"),
-    };
-    let &[cap] = msg.caps()
-    else
-    {
-        return Err("sent_payer: the queued call brought no capability");
-    };
-    // SAFETY: as above.
-    unsafe { ipc::ipc_reply(&ipc::IpcMessage::new(0), ctx.ipc_buf) }
-        .map_err(|_| "sent_payer: the reply failed")?;
-    Ok(Some((took, cap)))
 }
 
 /// The sender: sends its capability in one call.
@@ -429,7 +388,7 @@ fn receivers_of_another(ctx: &TestContext, count: u32) -> Result<Costs, &'static
         cap_derive(kept.0, RIGHTS_ALL)
             .map_err(|_| "sent_payer: derive the sent capability failed")?,
     );
-    let (receive, received) = deliver_warm(ctx, sent)?;
+    let (receive, received) = deliver(ctx, sent)?;
     let waiters = receivers(ctx, kept.0, count)?;
     let delete = timed_delete(received)?;
     drop(kept);

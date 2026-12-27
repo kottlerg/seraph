@@ -397,7 +397,7 @@ pub fn run_unit(ctx: &TestContext)
     );
 }
 
-/// Run every Tier I case: none, since x86-64 under QEMU's TCG, where CI counts
+/// Run every x86-64-specific Tier I case: none, since x86-64 under QEMU's TCG, where CI counts
 /// under icount, has no performance counters.
 pub fn run_icount(_ctx: &TestContext) {}
 

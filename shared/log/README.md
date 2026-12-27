@@ -140,8 +140,8 @@ refuses every message `WINDOW_FULL` for ever, cannot be told from an honest one 
 a process up to 5 s a message. A process that called `set_no_wait` can still wait up to 5 s in one
 call, but on average, past the first 5 s, about 1 s a call. A caller that
 holds a lock while it logs holds it as long, once for each message, which is why a server whose
-requests need the lock holds its lines or has its log sender send them, and why svcmgr, which serves
-every event on one thread, has its log sender send its lines
+requests need the lock holds its lines or has its log sender send them, and why svcmgr, whose main
+thread serves its deaths, client requests and timers, has its log sender send its lines
 ([svcmgr § Log sender](../../services/svcmgr/README.md#log-sender)).
 
 ### Replies

@@ -32,10 +32,17 @@ pub const ADDRESS_IN_USE: u64 = 6;
 /// cannot be funded.
 pub const OUT_OF_RESOURCES: u64 = 7;
 /// The IOMMU driver that confines the device did not complete the
-/// request: it refused it, it timed out, or it is dead. A refused
-/// `DMA_MAP` gives the driver no device address; a refused `DMA_UNMAP`
-/// leaves the mapping standing. Once the IOMMU driver is dead devmgr
-/// refuses every later `DMA_MAP` of every device it confined, and once it
-/// timed out on a device's `DMA_MAP` devmgr refuses that device's later
-/// `DMA_MAP`s until the IOMMU driver restarts.
+/// request: it refused it, it timed out, or it died and no restarted
+/// instance served in time to take it. A refused `DMA_MAP` gives the driver
+/// no device address; a refused `DMA_UNMAP` leaves the mapping standing.
+///
+/// Once the IOMMU driver timed out on a device's `DMA_MAP`, devmgr refuses
+/// that device's later `DMA_MAP`s until the IOMMU driver restarts. When the
+/// IOMMU driver dies by a fault or a kill, devmgr restarts it: a request
+/// meanwhile waits for the restart and is made on the new instance. devmgr
+/// refuses every later `DMA_MAP` of every confined device, and withdraws
+/// their drivers, only once it gives the IOMMU driver up: its restart budget
+/// is spent, devmgr no longer holds what a restart needs, or the driver
+/// exited of its own accord (`docs/device-management.md` § IOMMU Driver
+/// Restart).
 pub const IOMMU_FAILED: u64 = 8;

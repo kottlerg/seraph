@@ -40,11 +40,14 @@ pub const CLIENT_RIGHTS: Rights = LIVE_CORE_AUTHORITY;
 /// ([`crate::with_name_block`]; at most [`crate::svcmgr_labels::NAME_MAX`]
 /// bytes), which is all of the request's data words
 /// ([`crate::svcmgr_labels::unpack_name_block`]). The process is the first in
-/// badge order of those `LIST_PROCESSES` lists under that name. `caps[0]` is
-/// the **account**: a memmgr SEND of the requester's, which crashd presents to
-/// procmgr's `SNAPSHOT` as the account the capture's frames are charged to, so
-/// the requester, not crashd, pays for them. crashd deletes it before it
-/// replies.
+/// badge order of those `LIST_PROCESSES` lists whose whole name, or whose
+/// name's last path component, is that name: `crashme` names a process listed
+/// as `crashme` and one listed as a path ending `/crashme`, so the requester
+/// confirms which process it was given by the badge in the reply's `data[0]`.
+/// `caps[0]` is the **account**: a memmgr SEND of the requester's, which crashd
+/// presents to procmgr's `SNAPSHOT` as the account the capture's frames are
+/// charged to, so the requester, not crashd, pays for them. crashd deletes it
+/// before it replies.
 ///
 /// Replies [`crate::crashd_errors::SUCCESS`] with `data[0]` the process
 /// badge, `data[1]` the core's sequence number (its file is

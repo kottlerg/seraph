@@ -1349,6 +1349,9 @@ virtio-blk while logd is down failed so. A hold keeps a lock's holders off the l
   that path too, but svcmgr's create call to it has no bound, so its wait delays the restart and
   cannot fail it; memmgr logs nothing
   ([svcmgr restart protocol](../../services/svcmgr/docs/restart-protocol.md)).
+- **The server that restarts logd** opts in too: svcmgr, whose one thread for deaths, requests and
+  timers would otherwise wait on the logd it is about to restart. It starts its sender once its
+  setup has succeeded ([svcmgr § Log sender](../../services/svcmgr/README.md#log-sender)).
 - **A server that logs on a thread other processes' requests wait on, as many lines as one of its
   clients causes,** opts in too: devmgr, whose one DMA thread logs the IOMMU faults a driver's
   device raises ([devmgr § Log Sender](../../services/devmgr/docs/responsibilities.md#log-sender)).
@@ -1414,6 +1417,12 @@ process waits on the log receiver. It is called once, at the start; there is no 
   the queue for the next logd. A call that ended unanswered after logd took its message sends that
   line twice. A process killed without its exit or a panic, while logd is not receiving, loses
   what the queue holds, at most `log::SENDER_BYTES`.
+- **Room.** `std::os::seraph::log::queue_takes(n)` says whether the queue has room now for `n` more
+  messages of the largest size, so a process that logs on one thread can keep lines of its own until
+  none of them would be dropped. svcmgr asks before it logs its lines about logd's death ([svcmgr
+  restart
+  protocol](../../services/svcmgr/docs/restart-protocol.md#log-sink-start-and-emergency-print) § Log
+  sink start and emergency print). It is `true` without a sender.
 - **Flush.** `std::os::seraph::log::flush()` moves the calling thread's held lines to the queue and
   gives the sender the same time an exit does (below), then returns; without a sender it only sends
   the thread's held lines. A server about to answer a request after which the machine goes down

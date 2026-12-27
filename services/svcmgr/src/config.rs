@@ -99,7 +99,7 @@ impl IndexedDir
             .is_ok_and(|index| index.matches_digest(name.as_bytes(), data.body_digest()));
         if !matches
         {
-            crate::log!(
+            std::os::seraph::log!(
                 warn: "{}/{name}: body does not match the signed index",
                 self.dir
             );
@@ -133,13 +133,13 @@ impl IndexedDir
             Ok(unnamed) => unnamed,
             Err(e) =>
             {
-                crate::log!(warn: "cannot list {}: {:?}", self.dir, e.kind());
+                std::os::seraph::log!(warn: "cannot list {}: {:?}", self.dir, e.kind());
                 return;
             }
         };
         for entry in &unnamed.kept
         {
-            crate::log!(
+            std::os::seraph::log!(
                 warn: "{}/{}: not named by the index",
                 self.dir,
                 String::from_utf8_lossy(entry.file_name_ref().as_encoded_bytes())
@@ -147,7 +147,7 @@ impl IndexedDir
         }
         if unnamed.more != 0
         {
-            crate::log!(
+            std::os::seraph::log!(
                 warn: "{}: {} more entries not named by the index",
                 self.dir,
                 unnamed.more
@@ -155,7 +155,7 @@ impl IndexedDir
         }
         if unnamed.cut
         {
-            crate::log!(
+            std::os::seraph::log!(
                 warn: "{}: only its first {MAX_DIR_ENTRIES} entries listed",
                 self.dir
             );

@@ -444,14 +444,12 @@ fn svcmgr_one_shot_death_phase(caps: &Caps)
         reply.label
     );
     let _ = syscall::cap_delete(fixture);
-    let died_us = super::logd_restart::await_line_after(
-        caps.logd_query,
-        ONE_SHOT_LINES[0],
-        faulted_us,
-        phase,
-    );
-    let _ =
-        super::logd_restart::await_line_after(caps.logd_query, ONE_SHOT_LINES[1], died_us, phase);
+    // Each line after the fault, not after the other: svcmgr's log sender sends
+    // them, and a queued line's stamp can be a little late.
+    for line in ONE_SHOT_LINES
+    {
+        let _ = super::logd_restart::await_line_after(caps.logd_query, line, faulted_us, phase);
+    }
 }
 
 /// Whether the file at `path` is there; a stat error other
@@ -699,7 +697,7 @@ const UNLISTED_SLOTS: u64 = 32;
 /// The key svcmgr gives the service in table `slot` at `instance`
 /// (`svcmgr_defs::DeathTag`'s correlator): opaque to a stop-authority
 /// holder, and built here only to name keys svcmgr must refuse.
-fn service_key(slot: u64, instance: u64) -> u64
+pub(super) fn service_key(slot: u64, instance: u64) -> u64
 {
     (instance << 32) | slot
 }

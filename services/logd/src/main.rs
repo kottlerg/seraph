@@ -231,7 +231,7 @@ fn main() -> !
     let ipc_buf = startup.ipc_buffer.cast::<u64>();
 
     // The bootstrap request comes before any call to another service, so
-    // svcmgr's round, which holds svcmgr's only thread until it ends at the
+    // svcmgr's round, which holds svcmgr's main thread until it ends at the
     // kill deadline, waits on logd's runtime start alone
     // (`services/svcmgr/docs/restart-protocol.md` § Hung log sink).
     let Some(caps) = bootstrap_caps(startup.creator_endpoint, ipc_buf)

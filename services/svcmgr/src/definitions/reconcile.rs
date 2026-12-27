@@ -222,11 +222,11 @@ impl ServiceTable
     {
         if self.launches.try_reserve(1).is_err()
         {
-            crate::log!(
+            std::os::seraph::log!(
                 warn: "no memory to hold the launch of {}",
                 launch.def.name
             );
-            crate::log!(error: "launch failed: {}", launch.def.name);
+            std::os::seraph::log!(error: "launch failed: {}", launch.def.name);
             self.give_up_precreated(&launch.def, registry);
             return;
         }
@@ -346,7 +346,7 @@ pub fn reconcile_and_launch(
         endowed_servers::death(pending, endowed_servers::VFSD, ctx.ipc_buf).map_or(Ok(()), Err)
     };
     server_death(pending)?;
-    crate::log!(debug: "scanning {SERVICES_DIR}");
+    std::os::seraph::log!(debug: "scanning {SERVICES_DIR}");
 
     let dir = match IndexedDir::open(SERVICES_DIR)
     {
@@ -354,7 +354,7 @@ pub fn reconcile_and_launch(
         Err(e) =>
         {
             server_death(pending)?;
-            crate::log!(
+            std::os::seraph::log!(
                 warn: "{SERVICES_DIR}/index not read, err={:?}",
                 e.kind()
             );
@@ -378,18 +378,18 @@ pub fn reconcile_and_launch(
     {
         if !is_recipe_name(name)
         {
-            crate::log!(warn: "{SERVICES_DIR}/{name}: named by the index, not a recipe");
+            std::os::seraph::log!(warn: "{SERVICES_DIR}/{name}: named by the index, not a recipe");
             continue;
         }
         if entries.try_reserve(1).is_err()
         {
-            crate::log!(warn: "{SERVICES_DIR}/{name}: no memory to list");
+            std::os::seraph::log!(warn: "{SERVICES_DIR}/{name}: no memory to list");
             continue;
         }
         let Some(name) = try_string(name)
         else
         {
-            crate::log!(warn: "{SERVICES_DIR}/{name}: no memory to list");
+            std::os::seraph::log!(warn: "{SERVICES_DIR}/{name}: no memory to list");
             continue;
         };
         // Within the slot reserved above, so the push cannot grow.
@@ -404,7 +404,7 @@ pub fn reconcile_and_launch(
     let Some(mut defs) = parse_recipes(&dir, &entries, pending, ctx.ipc_buf)?
     else
     {
-        crate::log!(warn: "{SERVICES_DIR}: no memory to parse {} recipes", entries.len());
+        std::os::seraph::log!(warn: "{SERVICES_DIR}: no memory to parse {} recipes", entries.len());
         release_unsupervised(pending, "no memory for the recipes");
         return Ok((Reconciled::Running, None));
     };
@@ -425,14 +425,14 @@ pub fn reconcile_and_launch(
     // One entropy-authority holder, the first declaration in launch order;
     // any later one is a configuration error, launched without the cap.
     svcmgr_defs::keep_one_entropy_holder(&mut defs, |def| {
-        crate::log!(
+        std::os::seraph::log!(
             warn: "second entropy_authority ignored: {}",
             def.name
         );
     });
     // One PMU-authority holder, chosen the same way.
     svcmgr_defs::keep_one_pmu_holder(&mut defs, |def| {
-        crate::log!(
+        std::os::seraph::log!(
             warn: "second pmu_authority ignored: {}",
             def.name
         );
@@ -544,13 +544,13 @@ fn precreate_seeded_ahead(
         let Some(name) = name
         else
         {
-            crate::log!(warn: "seed cycle: no memory to record {}'s endpoint", provider.name);
+            std::os::seraph::log!(warn: "seed cycle: no memory to record {}'s endpoint", provider.name);
             launch::release_precreated(provider, endpoint, registry);
             continue;
         };
         // Within the slot reserved above, so the push cannot grow.
         table.precreated.push(Precreated { name, endpoint });
-        crate::log!(
+        std::os::seraph::log!(
             "seed cycle: {} endpoint created, seeder={}",
             provider.name,
             seeder.name
@@ -590,7 +590,7 @@ fn launch_defs(
         };
         if role == launch::Role::Ordinary && def.shutdown_actuator.is_some()
         {
-            crate::log!(
+            std::os::seraph::log!(
                 warn: "second shutdown_actuator ignored: {}",
                 def.name
             );
@@ -610,7 +610,7 @@ fn launch_defs(
         };
         if let Some(holder) = holder
         {
-            crate::log!("{}: launch held, provider={}", def.name, holder.def.name);
+            std::os::seraph::log!("{}: launch held, provider={}", def.name, holder.def.name);
             table.hold(
                 PendingLaunch {
                     def,
@@ -656,7 +656,7 @@ pub fn retry_launches(
             continue;
         };
         let launch = table.launches.remove(i);
-        crate::log!(
+        std::os::seraph::log!(
             debug: "{}: launch retried, retry={} limit={LAUNCH_RETRY_LIMIT}",
             launch.def.name,
             retry.retry()
@@ -755,7 +755,7 @@ fn parse_recipes(
                 {
                     return Err(exit_reason);
                 }
-                crate::log!(
+                std::os::seraph::log!(
                     warn: "{}/{filename}: named by the index, not read, err={:?}",
                     dir.dir(),
                     e.kind()
@@ -766,14 +766,14 @@ fn parse_recipes(
         let Ok(contents) = core::str::from_utf8(verified.bytes())
         else
         {
-            crate::log!(warn: "parse {}/{filename}: not UTF-8", dir.dir());
+            std::os::seraph::log!(warn: "parse {}/{filename}: not UTF-8", dir.dir());
             continue;
         };
         match parse(service_name, contents)
         {
             // Within the capacity reserved above, so the push cannot grow.
             Ok(d) => defs.push(d),
-            Err(e) => crate::log!(warn: "parse {}/{filename}: {e}", dir.dir()),
+            Err(e) => std::os::seraph::log!(warn: "parse {}/{filename}: {e}", dir.dir()),
         }
     }
     Ok(Some(defs))
@@ -801,7 +801,7 @@ fn record_shutdown_actuator(
         {
             table.shutdown_actuator = Some(ShutdownActuator { slot, badge });
         }
-        _ => crate::log!(error: "shutdown actuator {service} has no supervised endpoint"),
+        _ => std::os::seraph::log!(error: "shutdown actuator {service} has no supervised endpoint"),
     }
 }
 
@@ -829,7 +829,7 @@ fn start_definition(
         .find(|p| !p.consumed && p.matches(&def.name))
     {
         slot.consumed = true;
-        crate::log!(debug: "bind only: {}", def.name);
+        std::os::seraph::log!(debug: "bind only: {}", def.name);
         // init-created service: init endowed its thread cap and the cap
         // its address space is observed through. Bind happens after the fact
         // (the thread has been running since its bootstrap spawn);
@@ -840,7 +840,7 @@ fn start_definition(
     }
 
     // Not registered by init → svcmgr launches it.
-    crate::log!("launching {}", def.name);
+    std::os::seraph::log!("launching {}", def.name);
 
     // Every launch is supervised, a `restart = never` one included, whose
     // death is observed and logged and never restarted (`handle_death`).
@@ -863,7 +863,7 @@ fn start_definition(
     let Some((idx, tag)) = table.reserve()
     else
     {
-        crate::log!(
+        std::os::seraph::log!(
             warn: "no memory for {}'s service-table slot",
             def.name
         );
@@ -919,7 +919,7 @@ fn attempt_launch(
     let (Some(mut entry), Some(mut recipe)) = (build_entry(&def), recipe_from(&def))
     else
     {
-        crate::log!(warn: "no memory for {}'s entry", def.name);
+        std::os::seraph::log!(warn: "no memory for {}'s entry", def.name);
         table.give_up_precreated(&def, registry);
         record_actuator(&def, role, table, None);
         return None;
@@ -941,7 +941,7 @@ fn attempt_launch(
                     retry: Some(FirstRetry { idx, tag, retry }),
                 });
             }
-            crate::log!(error: "launch failed: {}", def.name);
+            std::os::seraph::log!(error: "launch failed: {}", def.name);
             table.give_up_precreated(&def, registry);
             record_actuator(&def, role, table, None);
             return None;
@@ -1003,7 +1003,7 @@ fn record_actuator(
 /// it. The `shutdown` case's death boots match the line's `died in bootstrap`.
 fn log_boot_death(def: &Definition, exit_reason: u64)
 {
-    crate::log!(
+    std::os::seraph::log!(
         warn: "{} died in bootstrap, exit reason {exit_reason:#x}",
         def.name
     );
@@ -1055,7 +1055,7 @@ fn bind_only(
     let Some((idx, tag)) = table.reserve()
     else
     {
-        crate::log!(
+        std::os::seraph::log!(
             warn: "no memory for {}'s service-table slot",
             def.name
         );
@@ -1065,7 +1065,7 @@ fn bind_only(
     let (Some(mut entry), Some(recipe)) = (build_entry(def), recipe_from(def))
     else
     {
-        crate::log!(
+        std::os::seraph::log!(
             warn: "{} runs unsupervised: no memory for its entry",
             def.name
         );
@@ -1075,14 +1075,14 @@ fn bind_only(
     // A core member's observers are on the core-death queue, not svcmgr's.
     let core = svcmgr_defs::core_death_correlator(pending.name_str()).is_some();
     if !core
-        && crate::sink_bound::bounded(|| {
-            ctx.deaths.bind_thread(pending.thread_cap, tag.correlator())
-        })
-        .is_err()
+        && ctx
+            .deaths
+            .bind_thread(pending.thread_cap, tag.correlator())
+            .is_err()
     {
         // Recorded all the same: a revoked thread cap is a death the resync
         // after reconciliation routes.
-        crate::log!(warn: "bind only {}: death observer bind failed", def.name);
+        std::os::seraph::log!(warn: "bind only {}: death observer bind failed", def.name);
     }
     entry.thread_cap = pending.thread_cap;
     let bound = match pending.observer
@@ -1101,7 +1101,7 @@ fn bind_only(
     };
     if !bound
     {
-        crate::log!(
+        std::os::seraph::log!(
             warn: "no address-space observer for {}",
             def.name
         );
@@ -1229,7 +1229,7 @@ pub fn release_unsupervised(pending: &mut [PendingRegistration], reason: &str)
 {
     for slot in pending.iter_mut().filter(|p| !p.consumed)
     {
-        crate::log!(
+        std::os::seraph::log!(
             warn: "{} runs unsupervised: {reason}",
             slot.name_str()
         );
@@ -1251,7 +1251,7 @@ fn report_orphans(pending: &mut [PendingRegistration])
 {
     for slot in pending.iter_mut().filter(|p| !p.consumed)
     {
-        crate::log!(
+        std::os::seraph::log!(
             warn: "registered without definition: {}",
             slot.name_str()
         );

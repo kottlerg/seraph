@@ -464,6 +464,46 @@ fn probe(fixture: u64, phase: &str, what: &str) -> (u64, u64)
     (reply.word(0), reply.word(1))
 }
 
+/// The `memhog` fixture, as a phase whose `during` runs inside a
+/// [`critical_window`] checks that the instance that filled memory still holds it.
+pub(super) struct Hog
+{
+    fixture: u64,
+    nonce: u64,
+}
+
+impl Hog
+{
+    /// The instance that serves now, before the window's fill.
+    pub(super) fn find(phase: &str) -> Self
+    {
+        let fixture = super::svcmgr::provided_endpoint(hog::NAME, phase);
+        let (nonce, _) = probe(fixture, phase, "PROBE before the window");
+        Self { fixture, nonce }
+    }
+
+    /// Whether that instance answers within `bound_ms` (not 0) that it holds
+    /// pages. An instance svcmgr has stopped does not, and its next one has
+    /// another nonce. Allocates nothing and writes no log line.
+    pub(super) fn holds(&self, bound_ms: u32) -> bool
+    {
+        let msg = ipc::IpcMessage::new(hog::PROBE);
+        let ipc_buf = std::os::seraph::current_ipc_buf();
+        // SAFETY: ipc_buf is the registered IPC buffer.
+        unsafe { ipc::ipc_call_timeout(self.fixture, &msg, ipc_buf, bound_ms) }.is_ok_and(|reply| {
+            reply.label == hog::SUCCESS && reply.word(0) == self.nonce && reply.word(1) > 0
+        })
+    }
+}
+
+impl Drop for Hog
+{
+    fn drop(&mut self)
+    {
+        let _ = syscall::cap_delete(self.fixture);
+    }
+}
+
 /// Whether the staged set holds what a [`critical_window`] needs:
 /// `stopsrc`, whose gate holds oomd off the fixture, when oomd's recipe sets
 /// its stop mode. Logs the phase's skip, naming `stopsrc`, when it does not.
@@ -487,7 +527,11 @@ pub(super) fn gate_staged(phase: &str) -> bool
 /// With oomd's stop mode, `stopsrc`'s gate (`ipc::stopsrc_labels::GATE`), set
 /// before the fill, holds every act of oomd's off the fixture, a service,
 /// until svctest withdraws it after `during`, and oomd's next act then stops
-/// the fixture, so nothing `during` waits for races oomd's grace; the staged
+/// the fixture, so nothing `during` waits for races oomd's grace, unless
+/// svcmgr leaves oomd's request for its stop sources unanswered for oomd's
+/// bound (2 s, `services/oomd/src/source.rs` `CALL_TIMEOUT_MS`), as it can
+/// while it restarts a service at critical memory: oomd then passes over the
+/// sources, `stopsrc` among them, and stops the fixture early. The staged
 /// set must then declare `stopsrc` ([`gate_staged`]). Otherwise svctest stops
 /// the fixture itself after `during`, through its stop authority. The
 /// fixture's next instance must then answer with a new nonce and no pages.

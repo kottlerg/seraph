@@ -33,8 +33,9 @@ pub const PRINT_CALL_MS: u32 = 1000;
 /// [`PRINT_CALL_MS`] and what is left of this ([`call_bound_ms`]), and the
 /// print stops once nothing is left, so one print holds svcmgr's main loop no
 /// longer than this, however many bytes it writes and however slowly a driver
-/// answers. The lines of a hung log sink's kill that svcmgr logs instead are
-/// bounded by it too. A tuning bound, which the hung log sink's kill counts
+/// answers. svcmgr gives its log sender as long to send what it still holds
+/// before it asks the shutdown actuator to power the system off. A tuning
+/// bound, which the hung log sink's kill counts
 /// (`crate::sink_watch::SINK_START_CAP_MS`).
 pub const PRINT_BOUND_MS: u32 = 2000;
 

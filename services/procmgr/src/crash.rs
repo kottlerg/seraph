@@ -313,9 +313,10 @@ pub fn register(thread: CapGuard) -> Result<Registered, RegisterRefusal>
     }
     let mut registration = lock_registration();
     let took_back = take_back_if_gone(&mut registration);
-    let (mut registration, _) = RELEASED
+    registration = RELEASED
         .wait_timeout_while(registration, RELEASE_WAIT, |r| r.releasing().is_some())
-        .unwrap_or_else(PoisonError::into_inner);
+        .unwrap_or_else(PoisonError::into_inner)
+        .0;
     let claimed = registration.claim();
     drop(registration);
     if took_back

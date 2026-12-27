@@ -432,10 +432,9 @@ fn tear_down(
     state
         .recent
         .record(entry.badge, end.reason, crate::now_ns());
-    let (objects, tail) = teardown_entry(entry, end, &mut state);
+    let tail = teardown_entry(entry, end, &mut state);
     drop(state);
-    at_release_priority(|| objects.release());
-    drop(objects);
+    at_release_priority(|| tail.objects.release());
     tail.finish(memmgr_ep, ipc_buf)
 }
 
@@ -451,7 +450,7 @@ fn tear_down(
 /// the badge is unknown.
 pub fn destroy_created(badge: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &Tables)
 {
-    let (objects, tail) = {
+    let tail = {
         let mut state = tables.lock();
         // A verb on its job may hold it meanwhile.
         while state
@@ -466,11 +465,11 @@ pub fn destroy_created(badge: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &T
         {
             return;
         };
-        let torn_down = teardown_entry(entry, End::destroyed(), &mut state);
+        let tail = teardown_entry(entry, End::destroyed(), &mut state);
         drop(state);
-        torn_down
+        tail
     };
-    objects.release();
+    tail.objects.release();
     let _ = tail.finish(memmgr_ep, ipc_buf);
     let job_observers = tables.lock().table.end_refused(badge);
     crate::job_control::post_job_end(&job_observers);
@@ -488,9 +487,9 @@ fn reclaim(memmgr_ep: u64, memmgr_badge: u64, send: u64, ipc_buf: *mut u64)
 }
 
 /// The step of a teardown under the table lock: settle what the table holds
-/// of the child, and return its kernel objects, which the caller releases
-/// first after the lock ([`Objects::release`]), and the rest, which follows
-/// them ([`TeardownTail::finish`]).
+/// of the child, and return the rest: its kernel objects, which the caller
+/// releases first after the lock ([`Objects::release`]), and what follows them
+/// ([`TeardownTail::finish`]).
 ///
 /// The caller holds the table lock from the entry's take to the return, and
 /// the work here does not grow with what the child holds: a client chooses
@@ -531,11 +530,7 @@ fn reclaim(memmgr_ep: u64, memmgr_badge: u64, send: u64, ipc_buf: *mut u64)
 /// `owns_memory = false` derivations of memmgr's pool, so dropping them
 /// frees nothing to the sealed buddy; memmgr reclaims those pages into its
 /// pool via the process-death notification.
-fn teardown_entry(
-    mut entry: ProcessEntry,
-    end: End,
-    state: &mut TableState,
-) -> (Objects, TeardownTail)
+fn teardown_entry(mut entry: ProcessEntry, end: End, state: &mut TableState) -> TeardownTail
 {
     // memmgr reclaims every memory cap attributed to this child's memmgr
     // badge after the lock, unless the reclaim is held for the creator's
@@ -545,28 +540,28 @@ fn teardown_entry(
     // its hold of its set drops; what they held is returned after the lock.
     let indexes = state.table.settle_trust(&entry);
     let freed_sets = state.table.trust_mut().take_freed();
-    let objects = Objects {
-        thread: entry.thread_cap,
-        threads: core::mem::take(&mut entry.threads),
-        revoked: [
-            entry.cspace_cap,
-            entry.aspace_cap,
-            entry.pi_memory_cap,
-            entry.argv_env_memory_cap,
-            entry.tls_memory_cap,
-        ],
-        deleted: [
-            entry.debugger,
-            entry.holds.dump().map_or(0, |dump| dump.watch),
-            entry.end_quiesce(),
-            entry.namespace_override,
-            entry.cwd_override,
-            entry.log_source,
-        ],
-        view: state.table.take_view(entry.badge),
-    };
-    let tail = TeardownTail {
+    TeardownTail {
         badge: entry.badge,
+        objects: Objects {
+            thread: entry.thread_cap,
+            threads: core::mem::take(&mut entry.threads),
+            revoked: [
+                entry.cspace_cap,
+                entry.aspace_cap,
+                entry.pi_memory_cap,
+                entry.argv_env_memory_cap,
+                entry.tls_memory_cap,
+            ],
+            deleted: [
+                entry.debugger,
+                entry.holds.dump().map_or(0, |dump| dump.watch),
+                entry.end_quiesce(),
+                entry.namespace_override,
+                entry.cwd_override,
+                entry.log_source,
+            ],
+            view: state.table.take_view(entry.badge),
+        },
         end,
         reclaim: (!parked).then_some((entry.memmgr_badge, entry.memmgr_send_cap)),
         relay: entry.relay,
@@ -576,14 +571,12 @@ fn teardown_entry(
         observers: entry.observers.take(),
         indexes,
         freed_sets,
-    };
-    (objects, tail)
+    }
 }
 
 /// What a torn-down child's entry named of its kernel objects and of the
 /// capabilities procmgr held on its behalf, `0` for none
 /// ([`Objects::release`]).
-#[must_use]
 struct Objects
 {
     /// The child's main thread.
@@ -645,12 +638,14 @@ impl Objects
     }
 }
 
-/// What a teardown ([`teardown_entry`]) leaves for after the release of the
-/// child's kernel objects.
+/// What a teardown ([`teardown_entry`]) leaves for after the table lock.
 #[must_use]
 struct TeardownTail
 {
     badge: u64,
+    /// The child's kernel objects, which the caller releases before
+    /// [`Self::finish`].
+    objects: Objects,
     /// The child's end: the exit reason the relay, the end queue and logd
     /// are posted, and the event its observers are.
     end: End,

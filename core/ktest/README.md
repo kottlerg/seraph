@@ -600,7 +600,10 @@ the instructions its CPU retired
 that wakes a thread is judged in no other tier: outside icount the cycle counter follows the host's
 time, and such a step can lose the host's core to the vCPU of the CPU it wakes.
 The benchmark image (`KtestConfig::BENCH`) runs the tier after Tier 3, so that no benchmark's
-count depends on it, and CI boots that image only under icount, in the `bench` cell: a case that
+count depends on it, and so that `cargo xtask path-account trace` can leave out every counter read
+made after `icount::run_all` begins
+([xtask/README.md § `cargo xtask path-account`](../../xtask/README.md#cargo-xtask-path-account)).
+CI boots that image only under icount, in the `bench` cell: a case that
 fails is a `FAIL` line and fails the boot. A focused build that selects a case runs it too
 ([§ Test selection](#test-selection)), for a boot under `cargo xtask run --icount`; a boot without
 icount says nothing of a count. A case both architectures run is registered by `icount::run_all`;

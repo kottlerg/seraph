@@ -79,8 +79,8 @@ and svcmgr decodes with.
 
 **First rounds — `CAPS` (`data[0] = 1`, not terminal):** a positional
 slot list, split into windows of `MSG_CAP_SLOTS_MAX` slots, one `CAPS`
-round per window (`ipc::bootstrap::slot_rounds`); the thirteen slots below take four rounds (slots
-0-3, 4-7, 8-11, then 12), and a longer list takes more with no change to the encoding.
+round per window (`ipc::bootstrap::slot_rounds`); the fourteen slots below take four rounds (slots
+0-3, 4-7, 8-11, then 12-13), and a longer list takes more with no change to the encoding.
 
 | Field | Value |
 |---|---|
@@ -97,6 +97,7 @@ round per window (`ipc::bootstrap::slot_rounds`); the thirteen slots below take 
 | slot 10 | `vfsd_sessions`: SEND on vfsd's service endpoint badged `vfsd_labels::SESSION_MINTER_BADGE` (a session-minter kind, no rights, identity 0), minted by init from its vfsd source with `GRANT` since svcmgr holds none to mint it from (published seed-only, its seeds keeping `GRANT`, as `vfsd.sessions`; absent if its derive fails) |
 | slot 11 | `vfsd_sessions_test`: SEND on vfsd's service endpoint badged `vfsd_labels::SESSION_MINTER_TEST_BADGE` (a session-minter kind, no rights, identity 1), minted by init like slot 10 (published seed-only, its seeds keeping `GRANT`, as `vfsd.sessions.test`; absent if its derive fails) |
 | slot 12 | `memmgr_labels::HOLD_AUTHORITY`-badged `SEND\|GRANT` on memmgr's endpoint (published seed-only, its seeds keeping `GRANT`, as `memmgr.hold`; absent if its derive fails) |
+| slot 13 | un-badged SEND on init-logd's handover endpoint; svcmgr never publishes it, and mints real-logd's one-shot SEND (the `HANDOVER_PULL` drain then `HANDOVER_RELEASE`) from it on the first launch and on a restart until procmgr reports init reaped, whose first restart deletes it; init-logd revokes it as it exits (see [`log_sink`](service-definitions.md#log_sink); absent if its derive fails) |
 | caps[..] | the present slots of the round's window, in slot order |
 | data[0] | `1` (`CAPS`) |
 | data[1] | presence word, relative to the round's window: bit `i` is set when window slot `i` is present |
@@ -134,7 +135,7 @@ vfsd) whose thread cap init captured; logd is not a substrate. See init's
 | Field | Value |
 |---|---|
 | caps[..] | the present slots, in slot order |
-| slot 0 | `master_log_source`: `RIGHTS_ALL` source on init's master log endpoint; svcmgr mints real-logd's master-log RECV from it on every (re)launch, and the handover SEND (the `HANDOVER_PULL` drain then `HANDOVER_RELEASE`) on the first launch and on a restart until procmgr reports init reaped (see [`log_sink`](service-definitions.md#log_sink)), and the caps it publishes as `logd.query`, `logd.follow`, `logd.control` and `logd.flush`, each a client badge over identity 0 carrying one right (`log_labels::authority_badge` of `LOG_QUERY_AUTHORITY`, `LOG_FOLLOW_AUTHORITY`, `LOG_CONTROL_AUTHORITY` or `LOG_FLUSH_AUTHORITY`), and the session-minter SEND it publishes as `logd.sessions` (`log_labels::SESSION_MINTER_BADGE`); holding it keeps the log endpoint alive across a logd crash (absent if its derive fails) |
+| slot 0 | `master_log_source`: `RIGHTS_ALL` source on init's master log endpoint; svcmgr mints real-logd's master-log RECV from it on every (re)launch (see [`log_sink`](service-definitions.md#log_sink)), and the caps it publishes as `logd.query`, `logd.follow`, `logd.control` and `logd.flush`, each a client badge over identity 0 carrying one right (`log_labels::authority_badge` of `LOG_QUERY_AUTHORITY`, `LOG_FOLLOW_AUTHORITY`, `LOG_CONTROL_AUTHORITY` or `LOG_FLUSH_AUTHORITY`), and the session-minter SEND it publishes as `logd.sessions` (`log_labels::SESSION_MINTER_BADGE`); holding it keeps the log endpoint alive across a logd crash (absent if its derive fails) |
 | slot 1 | `procmgr_death_auth_source`: badge-0 `SEND\|GRANT` source on procmgr's service endpoint; svcmgr mints real-logd's `DEATH_EQ_AUTHORITY` `SEND\|GRANT` cap from it per launch (absent if its derive fails), and the `DEBUG_AUTHORITY` `SEND\|GRANT` cap of a `debug_authority = yes` service |
 | slot 2 | `kernel_log_source`: `KernelLog` source carrying `Read`, derived by init from the root `KernelLog` capability the kernel mints into it; svcmgr mints real-logd's slot-5 `KernelLog` cap (`RIGHTS_KLOG_READ`) from it per launch (absent if init holds none or its derive fails) |
 | slot 3 | `pstore_memory_source`: the persistent-store region's `Memory` cap carrying Map and Write, init's `InitInfo.pstore_memory_cap` moved to svcmgr; svcmgr derives real-logd's slot-8 `Memory` cap (`RIGHTS_MEM_MAP_RW`) from it per launch (absent when the boot has no region or its derive fails) |

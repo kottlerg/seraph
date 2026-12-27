@@ -136,7 +136,7 @@ struct BootCaps
     /// RECV-holder; init-logd has already terminated by the time
     /// this cap is in use.
     log_ep_recv: u64,
-    /// SEND cap on the master log endpoint, used only for the
+    /// SEND cap on init-logd's handover endpoint, used only for the
     /// `HANDOVER_PULL` drain and `HANDOVER_RELEASE` rounds with
     /// init-logd. Deleted after handover.
     log_ep_handover_send: u64,
@@ -360,11 +360,10 @@ fn main() -> !
     {
         // First launch, or a restart before procmgr reported init reaped:
         // pull init-logd's accrued boot history, release init-logd, then drop
-        // the single-use SEND so logd carries no SEND cap to its own log
-        // endpoint but the owner's. Until the release, init-logd writes the
-        // UART beside this logd. Every handover call is bounded, so an
-        // init-logd that exited after svcmgr minted the SEND ends the transfer
-        // with nothing pulled.
+        // the single-use SEND. Until the release, init-logd writes the UART
+        // beside this logd. Every handover call is bounded, and fails once
+        // init-logd has exited, so an init-logd that exited after svcmgr
+        // minted the SEND ends the transfer with nothing pulled.
         self_log("started; pulling init-logd handover state");
         // Drain, then the terminal release: init-logd exits on an acknowledged
         // release, not on the drain's DONE, so a dropped data chunk cannot

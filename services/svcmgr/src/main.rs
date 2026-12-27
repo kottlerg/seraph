@@ -830,6 +830,7 @@ fn event_loop(
         ipc_buf,
         deaths,
         master_log_source: caps.master_log_source,
+        log_handover_source: core::cell::Cell::new(caps.log_handover_source),
         procmgr_death_auth_source: caps.procmgr_death_auth_source,
         kernel_log_source: caps.kernel_log_source,
         pstore_memory_source: caps.pstore_memory_source,

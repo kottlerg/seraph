@@ -67,9 +67,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 ///            a child's `ProcessInfo.log_send_cap`, at the child's create,
 ///            or at its start for a child on a session or tree creator
 ///            whose log source is this endpoint. No child gets the
-///            un-badged SEND itself, which on this endpoint is the
-///            authority to end init's log service
-///            (`ipc::init_log::HANDOVER`).
+///            un-badged SEND itself, from which a SEND of any badge,
+///            and so another sender's, can be derived.
 ///            Zero means no log endpoint is available yet; children
 ///            born in that window receive zero and silent-drop
 ///            `std::os::seraph::log!`.

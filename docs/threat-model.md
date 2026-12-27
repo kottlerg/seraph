@@ -195,12 +195,14 @@ service executes as built, since procmgr verified it.
   `services/sessiond/src/statement.rs`).
 - init-logd, which serves the master log endpoint until real-logd takes it over, checks each request
   through the same gate against `ipc::init_log::TABLE`: real-logd's rows, so a badge real-logd makes
-  no sender slot for gets none that the handover would pass on, and the handover labels on an
-  un-badged SEND alone. A process that logs holds a badged SEND, on which it can neither drain
-  init-logd nor end it; real-logd is given an un-badged one for the handover, and procmgr and
-  svcmgr, which hold one to mint the others from, are trusted not to send the two labels
+  no sender slot for gets none that the handover would pass on. The handover's two labels are served
+  on an endpoint of its own (`ipc::init_log::HANDOVER_TABLE`), on which only init, svcmgr and
+  real-logd hold a capability, so nobody who can send a log line can drain init-logd or end it, and
+  no sender's messages stand ahead of real-logd's calls. What one message and one sender write to
+  the console is bounded, so a sender cannot keep init-logd's one thread from the others
   (`services/init/src/logging.rs`;
-  [handover-protocol.md](../services/logd/docs/handover-protocol.md) § Answers before the release).
+  [handover-protocol.md](../services/logd/docs/handover-protocol.md) § Waiting for real-logd,
+  § Console budget).
 - A service that serves one endpoint from a pool of threads, as procmgr and devmgr do, gives the
   pool its table, and the pool's worker hands its handler an admitted request alone
   (`shared/recv-pool/src/lib.rs`).
@@ -746,7 +748,8 @@ service executes as built, since procmgr verified it.
   on sessiond's three tables, a bootstrap round's (`ipc::bootstrap::TABLE`), svcmgr's, pwrmgr's,
   timed's, crashd's two, the `stopsrc`, `memhog` and `crasher` fixtures' and a debugger's
   (`procmgr_labels::DEBUGGER_TABLE`), memmgr's `memmgr_labels::TABLE`, logd's master-endpoint and
-  session-endpoint tables (`log_labels::TABLE`, `SESSION_TABLE`), init-logd's (`init_log::TABLE`),
+  session-endpoint tables (`log_labels::TABLE`, `SESSION_TABLE`), init-logd's
+  (`init_log::TABLE`, `HANDOVER_TABLE`),
   and logd's read of each minter request, devmgr's, acpid's and the IOMMU drivers' tables, the
   serial, framebuffer, input, RTC and block drivers' (`serial_labels::TABLE`, `fb_labels::TABLE`,
   `input_labels::TABLE`, `rtc_labels::TABLE`, `blk_labels::TABLE`) with their read of a byte write

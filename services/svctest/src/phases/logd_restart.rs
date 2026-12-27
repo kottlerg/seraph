@@ -1021,7 +1021,7 @@ fn last_failure(last: Option<&str>) -> String
 /// has seen hold that one holds it too. A failed read is read again every
 /// [`POLL_INTERVAL`], for up to [`RESTART_TIMEOUT`]. `phase` names the phase in
 /// a failure.
-fn oldest_after<T>(
+pub(super) fn oldest_after<T>(
     query: u64,
     after_us: u64,
     phase: &str,

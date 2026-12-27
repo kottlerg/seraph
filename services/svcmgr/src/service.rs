@@ -346,18 +346,18 @@ pub struct SvcmgrCaps
     /// seed-only, with `GRANT`, as `memmgr.hold`. Zero if absent.
     pub memmgr_hold: u64,
     /// Reserved master-log endpoint source (`RIGHTS_ALL`). svcmgr mints
-    /// real-logd's master-log RECV from it on every (re)launch, and the
-    /// one-shot `HANDOVER_PULL` SEND on the first launch and on a restart
-    /// until procmgr reports init reaped, and publishes the
-    /// client badges carrying `LOG_QUERY_AUTHORITY`, `LOG_FOLLOW_AUTHORITY`,
-    /// `LOG_CONTROL_AUTHORITY` and `LOG_FLUSH_AUTHORITY` minted from it as
-    /// `logd.query`, `logd.follow`, `logd.control` and `logd.flush`, and the
-    /// session minters (`log_labels::SESSION_MINTER_BADGE`,
-    /// `SESSION_MINTER_TEST_BADGE`) as `logd.sessions` and
-    /// `logd.sessions.test`. Holding it
-    /// keeps the log endpoint object alive across a logd crash. Zero if
-    /// absent.
+    /// real-logd's master-log RECV from it on every (re)launch, and publishes
+    /// the client badges carrying `LOG_QUERY_AUTHORITY`,
+    /// `LOG_FOLLOW_AUTHORITY`, `LOG_CONTROL_AUTHORITY` and
+    /// `LOG_FLUSH_AUTHORITY` minted from it as `logd.query`, `logd.follow`,
+    /// `logd.control` and `logd.flush`, and the session minters
+    /// (`log_labels::SESSION_MINTER_BADGE`, `SESSION_MINTER_TEST_BADGE`) as
+    /// `logd.sessions` and `logd.sessions.test`. Holding it keeps the log
+    /// endpoint object alive across a logd crash. Zero if absent.
     pub master_log_source: u64,
+    /// Un-badged SEND on init-logd's handover endpoint
+    /// (`RestartCtx::log_handover_source`). Never published. Zero if absent.
+    pub log_handover_source: u64,
     /// Badge-0 `SEND|GRANT` source on procmgr's service endpoint. svcmgr mints
     /// real-logd's `DEATH_EQ_AUTHORITY` `SEND|GRANT` cap from it per launch,
     /// and a `debug_authority = yes` service's `DEBUG_AUTHORITY` `SEND|GRANT`
@@ -424,6 +424,7 @@ pub fn bootstrap_caps(
                             memmgr_swap: c.memmgr_swap,
                             memmgr_hold: c.memmgr_hold,
                             master_log_source: 0,
+                            log_handover_source: c.log_handover_source,
                             procmgr_death_auth_source: 0,
                             kernel_log_source: 0,
                             pstore_memory_source: 0,

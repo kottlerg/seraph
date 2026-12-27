@@ -5,8 +5,8 @@
 
 //! Real-logd → init-logd handover client.
 //!
-//! Sends `log_labels::HANDOVER_PULL` repeatedly on a SEND cap to the
-//! shared log endpoint until init-logd replies with the `DONE`
+//! Sends `log_labels::HANDOVER_PULL` repeatedly on a SEND cap to
+//! init-logd's handover endpoint until init-logd replies with the `DONE`
 //! status, ingesting the (slot table, history ring) payload along the
 //! way into logd's [`SlotTable`], then releases init-logd with
 //! `log_labels::HANDOVER_RELEASE`. A release init-logd defers (a name
@@ -34,10 +34,10 @@ use logd_slot_table::SlotTable;
 /// init-logd released unless a release attempt fails to reach it. A release
 /// that runs out of its bound may have been taken, so the rounds go on while
 /// init-logd answers the next pull. Every call is bounded by
-/// [`wire::HANDOVER_CALL_TIMEOUT_MS`], so an init-logd that has already
-/// exited costs one bound on the pull and one on the release, and the
-/// transfer returns with nothing pulled; one that exits on a release it
-/// answers after the bound costs one bound more, on the next pull.
+/// [`wire::HANDOVER_CALL_TIMEOUT_MS`], and init-logd revokes the SEND as it
+/// exits, so an init-logd that has already exited costs the release's retry
+/// budget, and the transfer returns with nothing pulled; one that exits on a
+/// release it answers after the bound fails the next pull at once.
 ///
 /// # Safety
 /// `ipc_buf` must be the calling thread's registered IPC buffer.
@@ -91,11 +91,10 @@ unsafe fn pull_all(handover_send_cap: u64, ipc_buf: *mut u64, table: &mut SlotTa
         })
         else
         {
-            // Drain aborted (a kernel IPC rendezvous race on the shared log
-            // endpoint dropped this call, or no init-logd answered it within
-            // the bound). Non-fatal: the caller still issues HANDOVER_RELEASE,
-            // so a living init-logd is released regardless — at most some boot
-            // history is not transferred.
+            // Drain aborted (the call failed, or no init-logd answered it
+            // within the bound). Non-fatal: the caller still issues
+            // HANDOVER_RELEASE, so a living init-logd is released regardless —
+            // at most some boot history is not transferred.
             return iter > 0;
         };
         match wire::decode(&reply)
@@ -145,27 +144,26 @@ unsafe fn pull_all(handover_send_cap: u64, ipc_buf: *mut u64, table: &mut SlotTa
 /// [`wire::RELEASE_RETRY_BUDGET_US`] of wall-clock time has passed.
 ///
 /// Issued once [`pull_all`] settles (DONE, abort, or iteration cap).
-/// Init-logd's thread terminates on an acknowledged release — not on the
-/// data drain's `DONE` chunk — so a dropped data chunk (a kernel IPC
-/// rendezvous race on the shared, multi-sender log endpoint) cannot leave
-/// init-logd running and block procmgr's reap of init's memory caps.
+/// Init-logd's thread terminates on an acknowledged release — not on the data
+/// drain's `DONE` chunk — so a dropped data chunk (a call that fails or runs
+/// out of its bound) cannot leave init-logd running and block procmgr's reap of
+/// init's memory caps.
 ///
-/// Init-logd is alive until it acknowledges a release, so the first
-/// *delivered* call returns `Ok`: [`Release::Acked`], or
-/// [`Release::Pending`] when init-logd defers the release because a name
-/// changed after its slot was sent or its history holds an entry the drain
-/// has not sent. The retry recovers a release whose
-/// request was dropped (init-logd never saw it, so it is still serving).
-/// The time budget bounds the loop, whatever the system load does to the
-/// pace of attempts; a genuinely unreachable init-logd is left serving
-/// (procmgr reaps init only on init-logd's natural exit), never wedged by
-/// an unbounded spin here. Each attempt is bounded by
-/// [`wire::HANDOVER_CALL_TIMEOUT_MS`], so a release to an init-logd that has
-/// already exited (a restarted logd minted the SEND before procmgr's reap of
-/// init) ends within the budget and one bound. An attempt that runs out may
-/// have been taken, and init-logd may have answered it either way after the
-/// expiry: [`Release::Unanswered`], which [`wire::run_rounds`] settles by
-/// whether init-logd answers the next pull.
+/// Init-logd is alive until it acknowledges a release, so the first *delivered*
+/// call returns `Ok`: [`Release::Acked`], or [`Release::Pending`] when
+/// init-logd defers the release because a name changed after its slot was sent
+/// or its history holds an entry the drain has not sent. The retry recovers a
+/// release whose request was dropped (init-logd never saw it, so it is still
+/// serving). The time budget bounds the loop, whatever the system load does to
+/// the pace of attempts; a genuinely unreachable init-logd is left serving
+/// (procmgr reaps init only on init-logd's natural exit), never wedged by an
+/// unbounded spin here. Each attempt is bounded by
+/// [`wire::HANDOVER_CALL_TIMEOUT_MS`]; one to an init-logd that has already
+/// exited (a restarted logd minted the SEND just before the exit) fails at
+/// once, its SEND revoked, and the retries end with the budget. An attempt that
+/// runs out may have been taken, and init-logd may have answered it either way
+/// after the expiry: [`Release::Unanswered`], which [`wire::run_rounds`]
+/// settles by whether init-logd answers the next pull.
 ///
 /// # Safety
 /// `ipc_buf` must be the calling thread's registered IPC buffer.

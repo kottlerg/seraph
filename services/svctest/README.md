@@ -69,6 +69,8 @@ services/svctest/
         │                      #   log lines sent in order at the outermost hold's end and
         │                      #   before a panic's (program-modes heldpanic); a log sender's
         │                      #   lines in order before a panic's (program-modes senderpanic)
+        ├── logd_handover.rs   # logd's handover from init-logd complete beside the initflood
+        │                      #   fixture's flood
         ├── logd_restart.rs    # logd killed through an attach and restarted: svcmgr's lines,
         │                      #   names restored by refusal, the new instance's wall clock notice,
         │                      #   a death forward on the new instance, an operator session's
@@ -527,7 +529,7 @@ zero.
 | `caps[3]` | `devmgr.bind`     | devmgr class-deny, `devmgr_registry_gate`, and on-demand-bind phases: the `SEND\|GRANT` registry cap `BIND_DRIVERS` needs |
 | `caps[4]` | `vfsd.mount`      | `vfsd_gate` phase: the request gate's refusals on a mount-authority badge; vfsd `MOUNT` rejection phases; vfsd unmount phases: `UNMOUNT`, the remounts, and the fs-driver death phase's remount; `vfsd_namespace_stray_caps` phase: its `UNMOUNT` and both its `MOUNT`s |
 | `caps[5]` | `vfsd.deny`       | `vfsd_gate` phase: each client label refused for its right; `UNMOUNT` deny case |
-| `caps[6]` | `logd.query` (`SEND\|GRANT`) | `logd_death_forward`, `logd_concurrent`, `logd_reserve`, `logd_restart`, `logd_sinks`, `entropyd_contribution`, `devmgr_on_demand_bind`, `devmgr_iommu_restart`, `rtc_create_retry`, `oom_policy`, `memmgr_swap_commit`, `memmgr_commit_lend`, `vfsd_driver_death`, `procmgr_snapshot`, `sessiond_profiles`, `sessiond_operator` phases: read logd's slots and history; `logd_restart` phase: `QUERY_ORIGIN` and `QUERY_SLOT_IDENTITY` of its session leader's slot; `logd_gate` phase: logd's request gate must refuse each request on it the gate's table does not admit; `logd_follow` phase: `LOG_SUBSCRIBE` from the interactive pool, the signalled lines read oldest first with and without the severity filter, and `QUERY_STALE` on another epoch; `logd_control` phase: the lines logged while a sink is off, and the slots of a previous boot; `crash_report_badges` phase: the crash-report slots of svctest and of an operator session's leader, and the origin of the latter; `crash_origin` phase: the crash-report and job slots of an operator session's jobs, their origin, and their history |
+| `caps[6]` | `logd.query` (`SEND\|GRANT`) | `logd_handover`, `logd_death_forward`, `logd_concurrent`, `logd_reserve`, `logd_restart`, `logd_sinks`, `entropyd_contribution`, `devmgr_on_demand_bind`, `devmgr_iommu_restart`, `rtc_create_retry`, `oom_policy`, `memmgr_swap_commit`, `memmgr_commit_lend`, `vfsd_driver_death`, `procmgr_snapshot`, `sessiond_profiles`, `sessiond_operator` phases: read logd's slots and history; `logd_restart` phase: `QUERY_ORIGIN` and `QUERY_SLOT_IDENTITY` of its session leader's slot; `logd_gate` phase: logd's request gate must refuse each request on it the gate's table does not admit; `logd_follow` phase: `LOG_SUBSCRIBE` from the interactive pool, the signalled lines read oldest first with and without the severity filter, and `QUERY_STALE` on another epoch; `logd_control` phase: the lines logged while a sink is off, and the slots of a previous boot; `crash_report_badges` phase: the crash-report slots of svctest and of an operator session's leader, and the origin of the latter; `crash_origin` phase: the crash-report and job slots of an operator session's jobs, their origin, and their history |
 | `caps[7]` | `devmgr.class.serial` | device-location, drivers request-gate and rx-notify flood phases, and the `serial_transmit` phase: the `serial` class SEND |
 | `caps[8]` | `devmgr.class.input` | input-ordinal, device-location, and drivers request-gate phases: the `input` class SEND |
 | `caps[9]` | `devmgr.class.test-dma` | DMA confinement, DMA gate, DMA mapping bound, IOMMU driver restart and no-answer, and MSI delivery, forge, churn, and release phases: the `test-dma` class SEND |
@@ -652,6 +654,16 @@ kills the RTC driver (`cmos-rtc` on x86-64, `goldfish-rtc` on riscv64) through `
 for devmgr's restart of it, then kills timed (its recipe's `argv = timed` names it), and requires
 `SystemTime::now()` to give a time between 2024 and 2100 again within 30 s: the restarted timed
 resolves the RTC past the withdrawn ordinal ([services/timed/README.md](../timed/README.md)).
+
+The `logd_handover` phase ([`logd_handover.rs`](src/phases/logd_handover.rs)) runs first of the
+phases after the fixture check, while logd's history still holds the boot's start, and skips when
+the staged fixture set does not declare [initflood](../fixtures/service-modes/README.md#initflood),
+which floods init-logd until logd answers. Through `caps[6]` it requires the fixture's line, with
+messages taken and messages refused, so the flood ran until init-logd stopped serving and init-logd
+held it to its console budget, and logd's `handover complete` line with at least 32 history entries
+(`ENTRIES_MIN`). logd pulls each entry in a call of its own, so a handover whose calls waited behind
+the flood ends with fewer ([logd handover
+protocol](../logd/docs/handover-protocol.md#waiting-for-real-logd)).
 
 The `logd_sinks` phase's framebuffer-restarted case queries the framebuffer class's ordinal 1
 through `caps[13]`, finds, attaches to, and stops the instance devmgr restarted through `caps[33]`,
@@ -961,7 +973,7 @@ handover through it for their missing right.
 The `recv_pool` phase, and `bootstrap_gate` below, check the gate of an endpoint svctest serves with
 the shared code a service serves its own with. `recv_pool` requires a `RecvPool` to refuse an
 unknown label, a request with a word too few, one with a cap, one for a missing right and one for
-the badge's kind. init-logd has exited before svctest starts, so host tests check its table
+the badge's kind. init-logd has exited before svctest starts, so host tests check its two tables
 (`shared/ipc/src/init_log.rs`).
 
 The `stopsrc_gate` phase skips when the staged fixture set does not declare `stopsrc`; declared, it
@@ -1090,8 +1102,8 @@ each fill, the hog (`swap::Hog`) once, when it is made. So a new phase cannot le
 out, but no type checks a hog's later fills: a phase that fills to the floor again after it held
 memory critical must wait again first, as `swapd` does.
 
-The `sessiond_profiles` phase (`phases/sessiond.rs`, the first after the startup and fixture-check
-phases) reads sessiond's log through `caps[6]` twice. It reads sessiond's start as soon as sessiond
+The `sessiond_profiles` phase (`phases/sessiond.rs`, the first after the startup, fixture-check and
+handover phases) reads sessiond's log through `caps[6]` twice. It reads sessiond's start once it
 has logged its last line, `serving sessions of`, and fails unless sessiond logged the refusals of
 profile validation, `bound-boot` (a boot profile image policy binds to an interface),
 `restart-unbounded` (a restart limit with no backoff) and `memory-unbounded` (a `services_share`

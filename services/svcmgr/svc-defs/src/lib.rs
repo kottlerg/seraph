@@ -100,8 +100,8 @@ pub fn cwd_rights(subtree_rights: Option<u32>) -> u32
 /// the new instance must pull from it and release it, or init-logd would go
 /// on writing the UART beside it
 /// (`services/logd/docs/handover-protocol.md`). Erring that way
-/// costs at most the bound of logd's handover calls, which end on an
-/// endpoint with no receiver.
+/// costs at most the release's retry budget of logd's handover, whose calls
+/// fail once init-logd has exited.
 #[must_use]
 pub fn log_sink_handover_owed(reap_reply: Option<(u64, u64)>) -> bool
 {

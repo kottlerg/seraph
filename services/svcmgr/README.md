@@ -131,7 +131,8 @@ svcmgr/
   service endpoint), the `EntropyControl` source carrying `Contribute`, which svcmgr never
   publishes and derives the `entropy_authority` service's copy from, the `PmuControl` source
   carrying `Configure`, which svcmgr never publishes and derives the `pmu_authority` service's copy
-  from, the `memmgr.swap` and `memmgr.hold` `SEND|GRANT`s on memmgr's endpoint, one
+  from, the `memmgr.swap` and `memmgr.hold` `SEND|GRANT`s on memmgr's endpoint, the SEND on
+  init-logd's handover endpoint, which svcmgr never publishes, one
   `(name, thread_cap, observer)` round per substrate service init bootstrapped before svcmgr
   existed (the observer is a Control-only address-space cap or a process handle), and a terminal
   `LOGD_SOURCES` round carrying the log-sink source caps svcmgr holds

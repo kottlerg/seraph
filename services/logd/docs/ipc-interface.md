@@ -29,7 +29,7 @@ The shape mirrors the README's "Bootstrap caps" table:
 | Index | Cap |
 |---|---|
 | 0 | `RECV` on the master log endpoint |
-| 1 | `SEND` on the master log endpoint (single-use; carries the `HANDOVER_PULL` history drain, then the terminal `HANDOVER_RELEASE` (a failed call retried for up to `RELEASE_RETRY_BUDGET_US` (1 s); a release init-logd defers is repeated after a further drain; if no attempt is delivered init-logd keeps serving), then `cap_delete` whatever the outcome; see [`handover-protocol.md`](handover-protocol.md)). Absent on a restart once procmgr reports init reaped — no init-logd remains to pull from, so logd skips the history pull; present on a restart before that (or when svcmgr's query fails) |
+| 1 | `SEND` on init-logd's handover endpoint (single-use; carries the `HANDOVER_PULL` history drain, then the terminal `HANDOVER_RELEASE` (a failed call retried for up to `RELEASE_RETRY_BUDGET_US` (1 s); a release init-logd defers is repeated after a further drain; if no attempt is delivered init-logd keeps serving), then `cap_delete` whatever the outcome; see [`handover-protocol.md`](handover-protocol.md)). Absent on a restart once init-logd has exited, which revokes the capability svcmgr mints it from — no init-logd remains to pull from, so logd skips the history pull; present on a restart before that |
 | 2 | badged `SEND\|GRANT` on procmgr's service endpoint carrying `DEATH_EQ_AUTHORITY` |
 | 3 | the `serial` class `SEND`, derived from the `devmgr.class.serial` publication (resolves the serial driver via `QUERY_DEVICE`) |
 | 4 | the `framebuffer` class `SEND`, derived from the `devmgr.class.framebuffer` publication (resolves the framebuffer driver via `QUERY_DEVICE`) |
@@ -72,7 +72,6 @@ lifetime.
 | a service that seeds `logd.flush` | `SEND` badged with the flush right (`LOG_FLUSH_AUTHORITY`) | `LOG_FLUSH` (§ Flush barrier) |
 | a service that seeds `logd.sessions` (sessiond) or `logd.sessions.test` (svctest) | `SEND|GRANT` badged `SESSION_MINTER_BADGE` or `SESSION_MINTER_TEST_BADGE` | `OPEN_SESSION`, `RESET_SESSIONS` (§ Session minter) |
 | a holder of the debug authority, through procmgr's `CRASH_REPORTER` for a process of the system's origin | `SEND` badged `log_labels::crash_report_badge(process badge)` | `STREAM_BYTES`, `STREAM_RECORD`, `STREAM_REGISTER_NAME`, `CRASH_ORIGIN` (§ Crash reports) |
-| real-logd on its first launch, or on a restart before procmgr reports init reaped | `SEND` (un-badged) | single-use `HANDOVER_PULL` drain to init-logd, then `HANDOVER_RELEASE` (a failed call retried for up to `RELEASE_RETRY_BUDGET_US` (1 s); repeated after a further drain while init-logd defers it), then deleted via `cap_delete` whether or not it was acked. Absent (`cap[1]` reads as `0`) on a later restart. Each call is bounded by `HANDOVER_CALL_TIMEOUT_MS` (1 s) |
 
 ### Badge kinds
 
@@ -417,8 +416,8 @@ cap, sends no bit and is never refused.
 One-shot init-logd → real-logd state transfer. Documented in
 [`handover-protocol.md`](handover-protocol.md). real-logd is the caller,
 not a handler: its request gate has no row for this label, and refuses it as
-unknown. init-logd alone serves the label, by a row of its own gate's table
-(`ipc::init_log::TABLE`).
+unknown. init-logd alone serves the label, on its handover endpoint, by that
+endpoint's table (`ipc::init_log::HANDOVER_TABLE`).
 
 ### `log_labels::GET_LOG_CAP` (12) — legacy
 
@@ -1006,8 +1005,9 @@ crash report:
   instances are ([sinks.md](sinks.md) § Display names), and the label carries the session's prefix
   as any slot of its origin does. No other slot shows under the name
   (§ `stream_labels::STREAM_REGISTER_NAME` (11)), a crash report keeps it whatever it registers, and
-  logd never answers a crash report `NAME_UNKNOWN`, since its slot always holds the name. A
-  handover's name for a crash report's badge installs nothing.
+  logd never answers a crash report `NAME_UNKNOWN`, since its slot always holds the name.
+  init-logd names and numbers the slot the same way, and the handover carries the number, so the
+  label stays the same across it; a handover's other name for the badge installs nothing.
 - **The flag.** `QUERY_SLOTS` marks the slot a crash report's (bit 18 of word 1, `crash_report`),
   and its word 0 is the whole badge. A reader that trusts a crash block trusts it only from a
   flagged slot: the block was written by a holder of the debug authority through procmgr, about the
@@ -1261,17 +1261,17 @@ The reply's label is its status:
 | `FLUSH_INVALID` | 4 | none: `data[0]` sets a bit other than `AGAIN`, `ORDERLY` and `RESUME`, or both of the last two |
 
 - **Token.** A new flush's token marks the end of the log as logd holds it when it answers: the
-  `seq` the next retained entry takes (§ History). A client never reads the token. It hands it
-  back unchanged when it asks again. A token holds only for the logd instance that issued it,
-  since the lines it marked went with the instance that held them. An instance reads every token
-  as a number of its own: one above the next `seq` it would issue (from before logd restarted,
-  while the new instance has retained fewer entries) answers `FLUSHED`, and a lower one waits on
-  the new instance's entries up to it, within the same bounds. Before the handover, init-logd
-  answers an authorised flush `FLUSHED`: it writes each line it takes to the UART before it
-  answers ([handover-protocol.md](handover-protocol.md) § Answers before the release). Once
-  real-logd has begun to drain it, init-logd answers `FLUSH_PENDING` with token 0, which no
-  instance issues as a pending token (one is above a sink's cursor), and a client asks again with
-  a new flush.
+  `seq` the next retained entry takes (§ History). A client never reads the token. It hands it back
+  unchanged when it asks again. A token holds only for the logd instance that issued it, since the
+  lines it marked went with the instance that held them. An instance reads every token as a number
+  of its own: one above the next `seq` it would issue (from before logd restarted, while the new
+  instance has retained fewer entries) answers `FLUSHED`, and a lower one waits on the new
+  instance's entries up to it, within the same bounds. Before the handover, init-logd answers an
+  authorised flush `FLUSHED`: it writes each line it takes to the UART, or leaves it off past its
+  bounds, before it answers ([handover-protocol.md](handover-protocol.md) § Answers before the
+  release). Once real-logd has begun to drain it, init-logd answers `FLUSH_PENDING` with token 0,
+  which no instance issues as a pending token (one is above a sink's cursor), and a client asks
+  again with a new flush.
 - **Flushed.** The log is flushed for a token once the cursor of every holding `hold` sink, serial's
   by default, is at or past it: every entry before it that the sink shows written, or given up
   (§ Output sinks). A sink that holds nobody (stalled, unserved, absent or `off`)

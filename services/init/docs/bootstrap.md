@@ -53,8 +53,11 @@ process creation to procmgr IPC.
 - Mint endpoint objects: init's bootstrap endpoint, procmgr's
   service endpoint, memmgr's service endpoint, svcmgr's service
   endpoint (`syscall::cap_create_endpoint`, `../src/main.rs`; minted here so procmgr can receive
-  an un-badged SEND on it during procmgr's bootstrap round), and
-  the master log endpoint (`../src/main.rs`).
+  an un-badged SEND on it during procmgr's bootstrap round), the master log endpoint and init-logd's
+  handover endpoint, on which real-logd alone calls it, and the wait set init-logd waits on both
+  through (`logging::create_endpoints`). A failure to create any of them is reported FATAL and ends
+  the boot, the wait set's included: init-logd has one thread, which without the set could serve
+  either the senders or the handover, never both, so there is no lesser service to fall back to.
 - Spawn the init-logd thread — a second thread of the init process
   that drains the master log endpoint and writes lines to the serial
   UART directly (`logging::spawn_log_thread`, `../src/main.rs`, with the receive loop in
@@ -67,8 +70,9 @@ process creation to procmgr IPC.
   real-logd pulls its captured history via `HANDOVER_PULL` and
   init-logd self-terminates (see [Handover](#handover) and the
   [logd handover protocol](../../logd/docs/handover-protocol.md)). init-logd is also the kernel
-  log's first reader: it uses init's root `KernelLog` cap, creates a notification and a two-member
-  wait set (the log endpoint and the notification) from init's arena, writes each kernel record to
+  log's first reader: it uses init's root `KernelLog` cap, creates a notification from init's
+  arena, the
+  third member of its wait set, writes each kernel record to
   the UART as a `[kernel]` line between the senders' lines, keeps it in its history under
   `LOG_BADGE_KERNEL`, and stops reading at real-logd's first `HANDOVER_PULL`
   ([console-model.md](../../../docs/console-model.md) item 3). It writes every line it receives,
@@ -184,7 +188,7 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
 - Spawn svcmgr from `/system/services/svcmgr` with the `Universal` namespace
   policy (`create_svcmgr_from_file`), then serve it the handover
   endowment over the bootstrap-round protocol (`endow_svcmgr`):
-  - **`CAPS` rounds** (four for these thirteen slots, each with a rounds-left count) — svcmgr's
+  - **`CAPS` rounds** (four for these fourteen slots, each with a rounds-left count) — svcmgr's
     service + bootstrap endpoints (full rights), plus the publish-role source caps: a `SEND` on
     vfsd's synthetic root derived from the system-root cap (svcmgr publishes it as `rootfs.root`)
     and a badge-0 `SEND|GRANT` source on `devmgr_registry_ep` (svcmgr mints the `devmgr.registry`,
@@ -205,7 +209,9 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
     copy from and deletes when no recipe it keeps sets the key, and two `SEND|GRANT`s init mints on
     `memmgr_service_ep`, badged with client badges over identity 0, one carrying
     `memmgr_labels::SWAP_AUTHORITY` (published seed-only as `memmgr.swap`) and one
-    `memmgr_labels::HOLD_AUTHORITY` (CAPS slot 12, published seed-only as `memmgr.hold`). An absent
+    `memmgr_labels::HOLD_AUTHORITY` (CAPS slot 12, published seed-only as `memmgr.hold`), and an
+    un-badged SEND on init-logd's handover endpoint, which svcmgr never publishes and mints
+    real-logd's one-shot SEND from (CAPS slot 13). An absent
     source is left off its round and its bit in the `data[1]` presence word clear, since the kernel
     refuses a null cap slot (the encoding is in the [svcmgr IPC
     interface](../../svcmgr/docs/ipc-interface.md#handover-endowment-bootstrap-rounds)).
@@ -225,8 +231,7 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
     source caps svcmgr holds for the system's lifetime so it can
     launch and restart real-logd: `master_log_source`, a `RIGHTS_ALL` derive of init's master log
     endpoint (svcmgr mints real-logd's master-log RECV from it on every
-    (re)launch, plus the one-shot `HANDOVER_PULL` SEND on the first
-    launch and on a restart until procmgr reports init reaped; see
+    (re)launch; see
     [`log_sink`](../../svcmgr/docs/service-definitions.md#log_sink); and the
     `LOG_QUERY_AUTHORITY`, `LOG_FOLLOW_AUTHORITY`, `LOG_CONTROL_AUTHORITY` and `LOG_FLUSH_AUTHORITY`
     caps it publishes as `logd.query`, `logd.follow`, `logd.control` and `logd.flush`, and the

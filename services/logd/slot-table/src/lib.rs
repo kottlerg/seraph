@@ -2099,22 +2099,32 @@ impl SlotTable
     }
 
     /// Install one slot's badge, name and the name's instance number from the
-    /// init-logd handover replies, and raise the name's count to the number,
-    /// so this table never gives it again. A slot that holds the name under
-    /// the same number is left as it is, and a crash report's sender's badge
-    /// (`ipc::log_labels::CRASH_REPORT`), whose name only logd gives, installs
-    /// nothing. History lines arrive separately as
-    /// [`Self::install_history_line`].
+    /// init-logd handover replies, and raise the name's count to the number, so
+    /// this table never gives it again. A slot that holds the name under the
+    /// same number is left as it is. A crash report's sender's badge
+    /// (`ipc::log_labels::CRASH_REPORT`), whose name only its receiver gives,
+    /// installs the number init-logd gave it, so its label stays the same
+    /// across the handover, and nothing under any other name. History lines
+    /// arrive separately as [`Self::install_history_line`].
     pub fn install_from_handover(&mut self, badge: u64, name: &[u8], instance: u32)
     {
-        if ipc::log_labels::is_crash_report(badge)
+        let crash_report = ipc::log_labels::is_crash_report(badge);
+        if crash_report && name != ipc::log_labels::CRASH_REPORT_NAME
         {
             return;
         }
-        let (slot, names) = self.slot_with_names(badge);
-        names.observe(name.get(..MAX_NAME_LEN).unwrap_or(name), instance);
-        slot.install_label(name, instance);
-        self.keep_system_name(name.get(..MAX_NAME_LEN).unwrap_or(name));
+        let name = name.get(..MAX_NAME_LEN).unwrap_or(name);
+        self.names.0.observe(name, instance);
+        let serials = &mut self.serials;
+        // Named below, a crash report's too, so it takes no number of its own.
+        self.slots
+            .entry(badge)
+            .or_insert_with(|| new_slot(serials, badge, SlotOrigin::SYSTEM, OwnerKey::SYSTEM))
+            .install_label(name, instance);
+        if !crash_report
+        {
+            self.keep_system_name(name);
+        }
     }
 
     /// Raise the count of the stored name `name` to at least `count`, a
@@ -3652,6 +3662,24 @@ mod tests
     fn line_charge(len: usize) -> usize
     {
         ENTRY_FIXED_BYTES + len
+    }
+
+    // Defect caught: a crash report init-logd labelled shown under another
+    // number after the handover, or its number given to the next one.
+    #[test]
+    fn a_crash_reports_number_continues_across_the_handover()
+    {
+        use ipc::log_labels::{CRASH_REPORT_NAME, crash_report_badge};
+        let mut table = SlotTable::default();
+        let child = ipc::log_badges::LOG_BADGE_FIRST_CHILD + 3;
+        let [first, second, third] = [0, 1, 2].map(|i| crash_report_badge(child + i));
+        table.install_from_handover(second, CRASH_REPORT_NAME, 2);
+        table.install_from_handover(first, CRASH_REPORT_NAME, 1);
+        table.install_history_line(second, 5, INFO, b"FAULT");
+        assert_eq!(table.name_of(first), (CRASH_REPORT_NAME, 1));
+        assert_eq!(table.name_of(second), (CRASH_REPORT_NAME, 2));
+        let _ = table.sender_slot(third).unwrap();
+        assert_eq!(table.name_of(third), (CRASH_REPORT_NAME, 3));
     }
 
     // Defect caught: a crash report's slot shown under a name its writer

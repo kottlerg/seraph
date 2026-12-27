@@ -187,7 +187,8 @@ pub(crate) enum LaunchKind
     /// The reconciliation launch, and a respawn while procmgr does not report
     /// init reaped (`svcmgr_defs::log_sink_handover_owed`): init-logd may
     /// still serve the log endpoint, so the round carries the
-    /// `HANDOVER_PULL` SEND.
+    /// `HANDOVER_PULL` SEND, unless init-logd has exited and so revoked
+    /// svcmgr's source of it.
     First,
     /// A respawn once procmgr reports init reaped: init-logd has exited, so
     /// the `HANDOVER_PULL` slot is `0`.
@@ -201,9 +202,10 @@ pub(crate) enum LaunchKind
 ///   * `[0]` master-log endpoint RECV (svcmgr's source stays valid, so a
 ///     fresh RECV reattaches each (re)launched logd to the same object that
 ///     every sender's `log_send_cap` targets);
-///   * `[1]` a SEND on the same endpoint for the one-shot `HANDOVER_PULL`,
-///     present only for [`LaunchKind::First`] — a restart after init's reap has
-///     no init-logd to pull from, so this is `0` and logd skips the history pull;
+///   * `[1]` a SEND on init-logd's handover endpoint for the one-shot
+///     `HANDOVER_PULL`, present only for [`LaunchKind::First`] — a restart
+///     after init's reap has no init-logd to pull from, so this is `0` and logd
+///     skips the history pull;
 ///   * `[2]` a `DEATH_EQ_AUTHORITY` `SEND|GRANT` on procmgr (logd registers sender
 ///     death-notifications for slot reclaim) — `SEND|GRANT` because that
 ///     registration transfers a cap;
@@ -254,9 +256,10 @@ pub(crate) fn mint_logd_boot_caps(
     {
         0
     };
-    let handover_send = if kind == LaunchKind::First && ctx.master_log_source != 0
+    let handover_source = ctx.log_handover_source.get();
+    let handover_send = if kind == LaunchKind::First && handover_source != 0
     {
-        syscall::cap_derive(ctx.master_log_source, syscall::RIGHTS_EP_SEND).unwrap_or(0)
+        syscall::cap_derive(handover_source, syscall::RIGHTS_EP_SEND).unwrap_or(0)
     }
     else
     {

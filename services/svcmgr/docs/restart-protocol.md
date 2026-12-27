@@ -126,7 +126,9 @@ other death:
   for a child that took its rounds, since the endpoint outlives the instance; its death is routed
   before reconciliation launches the next recipe, so a dead log sink is restarted before svcmgr's
   next lines. Until procmgr reports init reaped, each restart of it is served the first launch's
-  round, with the `HANDOVER_PULL` SEND, since init-logd may still wait for the handover
+  round, with the `HANDOVER_PULL` SEND unless init-logd has exited, since init-logd may still wait
+  for
+  the handover
   (§ Supervision hierarchy). An unrecoverable outcome starts the graceful
   shutdown once reconciliation ends, when the shutdown actuator is recorded; while the serial
   clients wait to launch, it starts then when the actuator is already recorded, and otherwise once
@@ -704,8 +706,9 @@ source for the system's life and mints each (re)launched logd a fresh RECV
 on that persistent endpoint, so log senders' caps survive the restart (per
 [service-definitions.md](service-definitions.md#log_sink)). A logd
 restarted while procmgr does not report init reaped (`QUERY_INIT_REAP`, or the query fails) is
-minted the first launch's round, `HANDOVER_PULL` SEND included, since init-logd may still serve
-the endpoint; a reaped answer also tells svcmgr that init-logd no longer serves (§ Log sink start
+minted the first launch's round, since init-logd may still serve the endpoint: the round carries
+the `HANDOVER_PULL` SEND, unless init-logd has exited, which revokes svcmgr's source of it;
+a reaped answer also tells svcmgr that init-logd no longer serves (§ Log sink start
 and emergency print). Any later restarted logd
 skips the history pull, serves a fresh table
 (which holds no sender's display name: logd refuses a sender's next message with `NAME_UNKNOWN`, and

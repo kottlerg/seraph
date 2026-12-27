@@ -3417,11 +3417,11 @@ fails as the search did, on any host. The run exits non-zero.
 | Local | developer host | at will | `cargo xtask fuzz <target>` with `--runs` or `--time` |
 
 **Time.** The default count's time is a stated budget. Each target's run of the default count is
-capped at 16 minutes of wall-clock time (`DEFAULT_CAP_SECS`), about two and a half times the
-slowest target's run in the `fuzz` job (about 6 minutes, beside the targets that share the
-runner's CPUs, of a job of about 11 that runs every target); a target past the cap is stopped and
-fails the job, named as over the cap, and is a defect of the target or of its property, made
-faster before it merges. The usual causes are a property whose checks grow faster than the
+capped at 16 minutes of wall-clock time (`DEFAULT_CAP_SECS`). In the `fuzz` job, which runs every
+target in about 10 to 18 minutes by the runner it lands on, the slowest target, `boot-firmware`,
+takes 7 to 13 minutes beside the targets that share the runner's CPUs. A target past the cap is
+stopped and fails the job, named as over the cap, and is a defect of the target or of its property,
+made faster before it merges. The usual causes are a property whose checks grow faster than the
 input, over inputs of up to the target's longest, and one whose checks cost the same large work
 on every input: a whole structure hashed, copied or compared at each step where the part the
 step can change would do. The job's `timeout-minutes` is the

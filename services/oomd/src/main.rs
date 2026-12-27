@@ -35,12 +35,17 @@ const STACK_TOUCH_BYTES: usize = 32 * 1024;
 const HEAP_TOUCH_BYTES: usize = 16 * 1024;
 
 /// How long oomd waits before it waits on the Notification again after the
-/// wait failed with an error a retry does not clear at once.
+/// wait failed with an error a retry does not clear at once, and before it
+/// asks svcmgr again after a call that failed at once.
 const WAIT_RETRY_MS: u64 = 100;
 
 fn main() -> !
 {
     std::os::seraph::log::register_name(b"oomd");
+    // oomd acts while logd may be down or short of memory itself: its log
+    // sender sends its lines, so none of them delays an act or the read of a
+    // level (runtime/ruststd/README.md § Log sender).
+    std::os::seraph::log::send_from_thread();
     let info = std::os::seraph::startup_info();
     #[expect(
         clippy::cast_ptr_alignment,
@@ -57,14 +62,14 @@ fn main() -> !
         _ =>
         {
             std::os::seraph::log!(error: "no stop authority delivered");
-            syscall::thread_exit();
+            std::process::exit(0);
         }
     };
     let Some(pressure) = std::os::seraph::memory_pressure_notification()
     else
     {
         std::os::seraph::log!(error: "no memory-pressure registration");
-        syscall::thread_exit();
+        std::process::exit(0);
     };
     let config = config();
     let _ = now_ms();
@@ -205,21 +210,48 @@ fn log_transition(transition: Transition)
 /// Act on `act`: walk the stop sources svcmgr lists on the stop authority
 /// `stop`, and svcmgr's own candidates, and stop the candidate stopped first,
 /// or with `OOMD_STOP=no` name it, while the level still reads `CRITICAL`.
-/// The stop is made before its line is logged, so a log write that waits
-/// does not delay it. The cap of the candidate's source is released after.
+/// The cap of the candidate's source is released after.
+/// While svcmgr does not answer for the list of sources and none is known to
+/// have a candidate, it is asked again, for as long as the level reads
+/// `CRITICAL` ([`policy::Best::after_sources`]).
 fn act_on(act: Act, stop: u64, ipc_buf: *mut u64)
 {
-    let Some((order, candidate)) = source::walk(stop, ipc_buf)
-    else
+    let mut silent = false;
+    let (order, candidate) = loop
     {
-        if act.first
+        match source::walk(stop, ipc_buf)
         {
-            std::os::seraph::log!(
-                alert: "memory critical for {} ms: nothing to stop",
-                act.critical_ms
-            );
+            source::Walk::Pick(order, candidate) => break (order, candidate),
+            source::Walk::Nothing =>
+            {
+                if act.first
+                {
+                    std::os::seraph::log!(
+                        alert: "memory critical for {} ms: nothing to stop",
+                        act.critical_ms
+                    );
+                }
+                return;
+            }
+            source::Walk::Unanswered(why) =>
+            {
+                if !silent
+                {
+                    silent = true;
+                    std::os::seraph::log!(
+                        warn: "svcmgr: stop sources not read: {why}; asking again"
+                    );
+                }
+                if read_level() != Level::Critical
+                {
+                    return;
+                }
+                if why.at_once()
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(WAIT_RETRY_MS));
+                }
+            }
         }
-        return;
     };
     // The walk takes calls to each source: a level that fell meanwhile needs
     // no stop.

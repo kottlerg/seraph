@@ -15,7 +15,8 @@
 //! rank within it, then the most pages, a tie going to the candidate offered
 //! first, so to the earlier source and then its earlier entry
 //! (docs/session-supervision.md § Stop Sources); the program class goes
-//! before the service class. The state takes the time and
+//! before the service class. [`Best::after_sources`] keeps a service from being
+//! stopped before the sources of the program class were read. The state takes the time and
 //! the level as arguments and holds no capability, so it is host-tested.
 
 #![cfg_attr(not(test), no_std)]
@@ -384,6 +385,29 @@ impl Order
     }
 }
 
+/// How a walk's read of svcmgr's list of stop sources ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourcesRead
+{
+    /// svcmgr answered every call: the list was read whole, or svcmgr
+    /// refused it, broke its protocol, or was too slow to give it whole.
+    Answered,
+    /// A call svcmgr did not answer ended the read.
+    Unanswered,
+}
+
+/// What a walk does once the read of svcmgr's list of stop sources ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterSources
+{
+    /// Read svcmgr's own candidates, the service class.
+    Services,
+    /// Take the candidate kept: no service goes before it.
+    Take,
+    /// End the walk with nothing chosen, and ask svcmgr for the list again.
+    AskAgain,
+}
+
 /// The candidate a walk stops first. A walk offers each candidate in its
 /// order, the sources in theirs and each source's entries in the order it
 /// lists them; the one kept is stopped first, a tie going to the one offered
@@ -430,6 +454,22 @@ impl<T> Best<T>
     pub const fn kept(&self) -> Option<&(Order, T)>
     {
         self.best.as_ref()
+    }
+
+    /// What the walk does after the read `read` of svcmgr's list of stop
+    /// sources, once each source it listed has offered its candidates. While
+    /// svcmgr does not answer, the program class may hold candidates the walk
+    /// does not know of, which go before every service, and svcmgr would have
+    /// to answer to stop a service too, so asking it again delays no stop.
+    #[must_use]
+    pub const fn after_sources(&self, read: SourcesRead) -> AfterSources
+    {
+        match (read, &self.best)
+        {
+            (SourcesRead::Answered, _) => AfterSources::Services,
+            (SourcesRead::Unanswered, Some(_)) => AfterSources::Take,
+            (SourcesRead::Unanswered, None) => AfterSources::AskAgain,
+        }
     }
 
     /// The candidate kept, if any was offered.
@@ -764,6 +804,32 @@ mod tests
         for code in [0, 2, u64::MAX]
         {
             assert_eq!(Class::from_code(code), None, "{code}");
+        }
+    }
+
+    // Defect caught: a service stopped while a program of a source oomd never
+    // learned of still ran, since svcmgr did not answer for the sources and
+    // answered for its services a moment later.
+    #[test]
+    fn no_service_is_chosen_while_svcmgr_has_not_answered_for_the_sources()
+    {
+        let none = Best::<()>::default();
+        let mut kept = Best::default();
+        assert_eq!(kept.offer(program(0, 1), ()), None);
+        assert_eq!(
+            none.after_sources(SourcesRead::Unanswered),
+            AfterSources::AskAgain
+        );
+        assert_eq!(
+            kept.after_sources(SourcesRead::Unanswered),
+            AfterSources::Take
+        );
+        for best in [none, kept]
+        {
+            assert_eq!(
+                best.after_sources(SourcesRead::Answered),
+                AfterSources::Services
+            );
         }
     }
 

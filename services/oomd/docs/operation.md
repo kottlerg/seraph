@@ -7,7 +7,10 @@ the candidate it stops, and bounds its calls.
 
 ## Startup
 
-oomd takes the stop authority from bootstrap slot 0: its recipe sets `stop_authority = yes` and no
+oomd starts its log sender first (`std::os::seraph::log::send_from_thread`,
+[runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Log sender), so no line of its
+waits on logd, which can be down, or restarting, while memory is critical. It takes the stop
+authority from bootstrap slot 0: its recipe sets `stop_authority = yes` and no
 seeds or debug authority, so the cap is the first slot
 ([`.svc` Service Definitions](../../svcmgr/docs/service-definitions.md) § `stop_authority`). It
 takes the Notification on which the runtime receives memmgr's pressure-level changes
@@ -25,14 +28,13 @@ logs one line:
 [oomd] watching memory: mode=stop grace=2000 ms cooldown=5000 ms
 ```
 
-`mode=stop` reads `mode=advise` in advice mode. After this oomd allocates nothing:
-its walk of the stop sources, its stop and its log lines use the stack and the IPC buffer, and
-the caps a walk receives take CSpace slots, which come from the CSpace's own donated pool and never
-from memmgr at the call: `fund_cspace_slot_budget` is the only call that asks memmgr for them, and
-oomd makes it only here. Its
-recipe sets `reserve = yes`, so its budget node is a reserve node, and a page past what it touched
-is taken from the system reserve
-([memmgr Memory Pool § Distribution policy](../../memmgr/docs/memory-pool.md#distribution-policy)).
+`mode=stop` reads `mode=advise` in advice mode. After this oomd allocates nothing: its walk of the
+stop sources and its stop use the stack and the IPC buffer, its log lines the log sender's queue,
+allocated at its start, and the caps a walk receives take CSpace slots, which come from the CSpace's
+own donated pool and never from memmgr at the call: `fund_cspace_slot_budget` is the only call that
+asks memmgr for them, and oomd makes it only here. Its recipe sets `reserve = yes`, so its budget
+node is a reserve node, and a page past what it touched is taken from the system reserve ([memmgr
+Memory Pool § Distribution policy](../../memmgr/docs/memory-pool.md#distribution-policy)).
 
 ---
 
@@ -102,8 +104,7 @@ the level before oomd stops another. An act:
 3. with `OOMD_STOP=no`, logs `would stop <name>: pages=<pages> critical_ms=<ms>` at
    notice and ends;
 4. stops the candidate through its source, then logs `stopped <name>: pages=<pages>
-   critical_ms=<ms>` at notice, or `stop of <name> failed: <why>` as a warning. The stop is
-   made before its line, so a log write that waits does not delay it.
+   critical_ms=<ms>` at notice, or `stop of <name> failed: <why>` as a warning.
 
 oomd stops at most one candidate per cooldown and never one no source lists. It holds no fault:
 crashd holds the faults memmgr declines, and resumes each when the memory it waits for is there: the
@@ -177,11 +178,24 @@ protocol (an entry that does not decode, a page longer than `LIST_CANDIDATES_PAG
 does not advance), or a list not read whole in time, is logged as `<source>: candidates not read:
 <why>` and the walk goes on with what that source listed before it and with the next source.
 svcmgr's list of sources is bounded the same way, its calls to svcmgr within 4000 ms whatever time
-the sources it lists take; one that fails is logged as `svcmgr: stop sources not read: <why>`, and
-the walk goes on with the sources read before it and with svcmgr's own candidates. A page whose caps
-do not match its entries is out of protocol, and oomd deletes every cap it carried. So an act takes
-at most 4000 ms per source, 4000 ms for the list of sources, and 2000 ms for its stop, and a wedged
-source delays the ladder by that bound, never more. A stop that times out may still have stopped its
+the sources it lists take. One that is refused, breaks the protocol or is not read whole in time is
+logged as `svcmgr: stop sources not read: <why>`, and the walk goes on with the sources read before
+it and with svcmgr's own candidates. A page whose caps do not match its entries is out of protocol,
+and oomd deletes every cap it carried.
+
+A call for the list of sources that svcmgr does not answer ends the walk: a candidate of a source
+listed before it is stopped, and with none, no service is stopped in the place of the programs oomd
+could not ask for. It logs `svcmgr: stop sources not read: <why>; asking again`, once an act, and
+walks again, after 100 ms (`WAIT_RETRY_MS`) when the call failed at once, for as long as the level
+reads `CRITICAL`. svcmgr answers on a thread of its own, which no restart delays
+([svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md) § Stop authority), but which waits for
+procmgr in a stop. So a stop that timed out for oomd, its destroy queued at procmgr behind a create
+that takes longer than the call's bound, can still occupy that thread at the next act. Asking again
+delays no stop: a service's stop needs the same thread.
+
+So an act takes at most 4000 ms per source, 4000 ms for the list of sources, and 2000 ms for its
+stop, once svcmgr answers, and a wedged source delays the ladder by that bound, never more. A stop
+that times out may still have stopped its
 candidate; the next act, a cooldown later, finds the level and the list as they are then.
 
 A read of the level waits for memmgr's answer, as every process's does: memmgr is the pager of every

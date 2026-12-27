@@ -24,11 +24,12 @@
 //! requires each translating through a directory rooted at its anchor, in
 //! the mode the dead instance chose, waits for the dead instance's commands
 //! to complete, replaces both queues with its own, the mode left as it
-//! stands, and builds devmgr's replayed devices under a staging root page of
-//! the same depth. [`Backend::commit`] copies each staged root entry into
-//! the anchor by the [`anchor`] write rule (a non-leaf entry is one word; a
-//! one-level directory's entry is a whole device context, rewritten as the
-//! rule's fifth case says when more than one of its words changed), then
+//! stands, invalidates every cached directory entry, and builds devmgr's
+//! replayed devices under a staging root page of the same depth.
+//! [`Backend::commit`] copies each staged root entry into the anchor by the
+//! [`anchor`] write rule (a non-leaf entry is one word; a one-level
+//! directory's entry is a whole device context, rewritten as the rule's
+//! fifth case says when more than one of its words changed), then
 //! invalidates every cached directory entry and translation, ordering the
 //! device accesses before it. Faults the dead instance had not read are
 //! dropped with its fault queue.
@@ -44,7 +45,7 @@ use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
 
 use iommu_core::anchor::{self, Step};
-use iommu_core::table::TableStore;
+use iommu_core::table::{self, TableStore};
 use iommu_core::{Access, Backend, BackendError, Fault, RemapEntry, Start, UnitInfo};
 use iommu_riscv::regs::{
     self, COMMAND_WORDS, CQ_ENTRIES, Capability, Command, DdtMode, Directory, FAULT_RECORD_WORDS,
@@ -276,15 +277,7 @@ impl Riscv
     /// [`BackendError::Invalid`] is never returned.
     fn write_word(&mut self, page: u64, index: usize, value: u64) -> Result<(), BackendError>
     {
-        let word = self
-            .store
-            .table(page)
-            .get_mut(index)
-            .ok_or(BackendError::Invalid)?;
-        // SAFETY: `word` lies in the table page the store lends exclusively.
-        unsafe { core::ptr::write_volatile(&raw mut *word, value) };
-        self.store.written(page, index);
-        Ok(())
+        table::store_word(&mut self.store, page, index, value).ok_or(BackendError::Invalid)
     }
 
     /// Unit `unit`. [`Service`](iommu_core::Service) passes only a unit the
@@ -354,10 +347,10 @@ impl Riscv
     /// Adopt unit `unit` from a dead instance: require it translating
     /// through a directory rooted at its anchor with the features the
     /// driver needs clear and no command error recorded, wait for the dead
-    /// instance's commands to complete, and replace both queues with ones
-    /// in the pages `cq` and `fq`, the mode left as it stands. Later
-    /// attaches build under a staging root of the same depth until
-    /// [`Backend::commit`].
+    /// instance's commands to complete, replace both queues with ones in
+    /// the pages `cq` and `fq`, the mode left as it stands, and invalidate
+    /// every cached directory entry ([`anchor`]). Later attaches build
+    /// under a staging root of the same depth until [`Backend::commit`].
     fn adopt_unit(&mut self, unit: usize, cq: u64, fq: u64) -> Result<(), BackendError>
     {
         let staging = self.store.alloc().ok_or(BackendError::OutOfMemory)?;
@@ -388,7 +381,16 @@ impl Riscv
         let u = self.unit_mut(unit)?;
         u.start_queues(cq, fq)?;
         u.ddt = Some(ddt);
-        Ok(())
+        // The dead instance may have made a directory entry not valid and
+        // died before its invalidation completed; the commit fills an entry
+        // not valid with no invalidation before it.
+        self.submit(
+            unit,
+            &[
+                regs::iodir_inval_ddt(Directory::All),
+                regs::iofence_c(Fence::Commands),
+            ],
+        )
     }
 
     /// Bring unit `unit` to a state it may be changed in, start empty
@@ -692,9 +694,7 @@ impl Backend for Riscv
         let (page, first) = ddt
             .context(&mut self.store, domain.device_id)
             .map_err(table_error)?;
-        // Clearing `tc` clears the valid bit; the other words are then
-        // don't-care.
-        self.write_word(page, first, 0)?;
+        table::clear_entry(&mut self.store, page, first).ok_or(BackendError::Invalid)?;
         self.submit(
             domain.unit,
             &[

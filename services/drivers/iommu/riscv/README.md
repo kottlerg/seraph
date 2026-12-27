@@ -29,13 +29,13 @@ system runs no guests:
 - each domain gets Sv48 page tables where the IOMMU offers them and Sv39 otherwise; a device may
   issue IOVAs one bit narrower than the format (47 or 38 bits), since a zero-extended address with
   the format's top bit set is not a valid virtual address;
-- `ATTACH` writes the device's context (`tc.V`, the `iosatp` root, `ta.PSCID` as the domain ID),
-  its valid word last, and invalidates its directory entry; `MAP` writes leaf entries readable,
+- `ATTACH` writes the device's context (`tc.V`, the `iosatp` root, `ta.PSCID` as the domain ID), its
+  valid word last, and invalidates its directory entry; `MAP` writes leaf entries readable,
   user-level (every device access without a supervisor process ID is), and accessed, and writable
   and dirty for a write mapping, since the IOMMU's own A/D updating stays off; `UNMAP` invalidates
-  the page or the domain, and `BLOCK` clears the context's valid bit and invalidates its directory
-  entry and its domain, each ordering the device accesses before it (`IOFENCE.C` with `PR` and
-  `PW`); a new valid entry needs no invalidation, since the IOMMU caches no invalid one;
+  the page or the domain, and `BLOCK` clears the context's valid word alone and invalidates its
+  directory entry and its domain, each ordering the device accesses before it (`IOFENCE.C` with `PR`
+  and `PW`); a new valid entry needs no invalidation, since the IOMMU caches no invalid one;
 - every command batch ends in an `IOFENCE.C` and is polled to completion within
   `COMMAND_TIMEOUT`, so the reply follows the hardware; a command error stops the queue and fails
   the IOMMU, as a timeout does; batching is [#772](https://github.com/kottlerg/seraph/issues/772);
@@ -53,12 +53,13 @@ system runs no guests:
 Restart. A driver devmgr restarts adopts each IOMMU (`FLAG_ADOPT`): the IOMMU must be translating
 through a directory rooted at its anchor, in the mode the dead instance chose; the backend waits for
 the dead instance's commands to complete, replaces both queues with its own, leaving the mode as it
-stands, and builds devmgr's replayed devices under a staging root page of the same depth. `COMMIT`
-copies each staged root entry into the anchor (a non-leaf entry is one word; a one-level directory's
-entry is a whole device context, made not valid and invalidated first when more than one of its
-words changed), then invalidates every cached directory entry and translation, ordering the device
-accesses before it. The faults the dead instance had not read are dropped with its fault queue. A
-boot instance builds directly beneath the anchor.
+stands, invalidates every cached directory entry, and builds devmgr's replayed devices under a
+staging root page of the same depth. `COMMIT` copies each staged root entry into the anchor (a
+non-leaf entry is one word; a one-level directory's entry is a whole device context, made not valid
+and invalidated first when more than one of its words changed), then invalidates every cached
+directory entry and translation, ordering the device accesses before it. The faults the dead
+instance had not read are dropped with its fault queue. A boot instance builds directly beneath the
+anchor.
 
 The IOMMU reads its directory, tables, and queues coherently with the processor caches, as the
 platform's PCI host declares (`dma-coherent`) and QEMU's `riscv-iommu-pci` does; the specification

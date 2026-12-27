@@ -295,8 +295,8 @@ pub struct Service<B: Backend, C: CapOps>
     /// `HARDWARE_TIMEOUT`.
     remap_failed: bool,
     faults: FaultQueue,
-    /// The driver adopts its units and has not yet committed its tables
-    /// (`COMMIT`).
+    /// The driver adopts its units and has not yet been asked to commit its
+    /// tables (`COMMIT`).
     uncommitted: bool,
 }
 
@@ -898,18 +898,23 @@ impl<B: Backend, C: CapOps> Service<B, C>
     }
 
     /// Commit a restarted driver's tables (`COMMIT`, [`Backend::commit`]),
-    /// once: refused from a driver that did not adopt its units or has
-    /// committed already. A unit that times out fails the driver's commit,
-    /// which devmgr answers by ending the instance.
+    /// once: refused from a driver that did not adopt its units or has been
+    /// asked to commit already. A commit that fails, which devmgr answers by
+    /// ending the instance, may have changed entries no unit invalidated its
+    /// copy of, so every unit and the remapping are failed with it and nothing
+    /// is written over those entries.
     fn commit(&mut self) -> Result<(), u64>
     {
         if !self.uncommitted
         {
             return Err(iommu_errors::INVALID_REQUEST);
         }
-        self.backend.commit().map_err(backend_code)?;
         self.uncommitted = false;
-        Ok(())
+        self.backend.commit().map_err(|e| {
+            self.failed.fill(true);
+            self.remap_failed = true;
+            backend_code(e)
+        })
     }
 
     /// The handle `word` names in the remapping set up, once it is checked
@@ -1472,11 +1477,32 @@ mod tests
     {
         let mut s = service_starting(Start::Adopt);
         let commit = req(iommu_labels::COMMIT, &[], &[]);
-        s.backend.fail_next = Some(BackendError::Timeout);
-        assert_eq!(ask(&mut s, &commit).label, iommu_errors::HARDWARE_TIMEOUT);
         assert_eq!(ask(&mut s, &commit).label, iommu_errors::SUCCESS);
         assert_eq!(ask(&mut s, &commit).label, iommu_errors::INVALID_REQUEST);
         assert_eq!(s.backend.commits, 1);
+    }
+
+    // Defect caught: a second commit, or a later attach or remapping entry,
+    // that rewrites an entry the failed commit cleared and no unit
+    // invalidated its copy of.
+    #[test]
+    fn a_failed_commit_refuses_every_later_change()
+    {
+        let mut s = service_starting(Start::Adopt);
+        remap_setup(&mut s, 1024, 0);
+        s.backend.fail_next = Some(BackendError::Timeout);
+        let commit = req(iommu_labels::COMMIT, &[], &[]);
+        assert_eq!(ask(&mut s, &commit).label, iommu_errors::HARDWARE_TIMEOUT);
+        assert_eq!(ask(&mut s, &commit).label, iommu_errors::INVALID_REQUEST);
+        assert_eq!(s.backend.commits, 0);
+        for (unit, bdf) in [(0, 0x10), (1, 0x20)]
+        {
+            assert_eq!(
+                attach(&mut s, unit, bdf).label,
+                iommu_errors::HARDWARE_TIMEOUT
+            );
+        }
+        assert_eq!(remap_set(&mut s, SET), iommu_errors::HARDWARE_TIMEOUT);
     }
 
     #[test]

@@ -187,8 +187,9 @@ pub const REMAP_CLEAR: u64 = 11;
 ///
 /// Request: no words. Reply: empty body, label `SUCCESS`, or an
 /// error code: `INVALID_REQUEST` from a driver not started to adopt or
-/// one that has committed already, `HARDWARE_TIMEOUT` when a unit does
-/// not complete a command.
+/// one that has taken a `COMMIT` already, `HARDWARE_TIMEOUT` when a unit
+/// does not complete a command, after which the driver refuses every later
+/// request that would change a table.
 pub const COMMIT: u64 = 12;
 
 /// Make the frames of a mapping devmgr holds reachable again by a domain's

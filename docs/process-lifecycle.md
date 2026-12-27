@@ -241,11 +241,14 @@ both have exited — init is threadless. The main thread exits at the end of ini
 but init-logd keeps serving the master log endpoint until the svcmgr-launched real-logd pulls its
 handover, so it outlives main; reclaiming init's address space while a thread still runs in it would
 fault that thread. On the last death procmgr tears down init's kernel objects in order (Threads →
-AddressSpace → donate Memory caps to memmgr → revoke and delete its CSpace capability). Procmgr's
+AddressSpace → wait until no mapping names the donated pages → donate Memory caps to memmgr → revoke
+and delete its CSpace capability). Init sent procmgr these capabilities, so the kernel's reaper
+tears the objects down after procmgr's deletes have returned, in the order of the deletes
+([capability-model.md § Auto-reclaim](capability-model.md#auto-reclaim)). Procmgr's
 CSpace capability is the last reference to init's CSpace (the kernel keeps none once init runs; see
 [capability-internals.md § Initial CSpace
 Population](../core/kernel/docs/capability-internals.md#initial-cspace-population)), so its
-deletion frees the CSpace through the ordinary CSpace teardown, which releases every cap init still
+deletion ends the CSpace, whose teardown releases every cap init still
 holds: the remaining root caps (see [Kernel → init](#kernel--init)), the endpoints init created,
 its caps on the kernel objects it created for memmgr and procmgr, the intermediate caps it derived,
 and the bootstrap-arena Memory caps it forwarded to memmgr. Releasing a cap is a delete, not a
@@ -264,9 +267,12 @@ Ownership](../core/kernel/docs/memory-internals.md#page-table-node-ownership). O
 the console UART through its boot Mmio capability, whose object records that mapping and holds a
 reference on init's AddressSpace ([capability-model.md § Mmio](capability-model.md#mmio)); init-logd
 deletes that cap as it exits after the handover, so procmgr's delete frees the AddressSpace and its
-mappings on both architectures. The donated Memory caps must be unmapped by then: the kernel refuses
+mappings on both architectures. The donated pages must be unmapped first: the kernel refuses
 to retype a page any address space maps (see
-[capability-model.md § Typed Memory](capability-model.md#typed-memory)).
+[capability-model.md § Typed Memory](capability-model.md#typed-memory)). So procmgr waits, for at
+most 500 ms, until no page of the set is mapped. When the wait runs out it logs a warning and
+donates them all the same: init is threadless, so nothing can reach them through its mappings, and a
+retype of one is refused until the teardown reaches it.
 The procmgr-side protocol is specified in [procmgr IPC
 Interface](../services/procmgr/docs/ipc-interface.md) § `REGISTER_INIT_TEARDOWN` and §
 `INIT_TEARDOWN_DONE`.

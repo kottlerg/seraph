@@ -10,9 +10,10 @@
 //! an object it sends holds. The receive that takes the capability and the
 //! delete that drops the object's last reference each cost the server the same
 //! whatever the client chose, but for the delete that ends an `Mmio` object's
-//! mappings (core/kernel/docs/capability-internals.md § Reaper). The case is the server: every capability reaches it in a queued
-//! call, and it times that receive and its delete with one and with many
-//! waiters, capabilities, observers and mappings.
+//! mappings (core/kernel/docs/capability-internals.md § Reaper). The case is
+//! the server: every capability reaches it in a queued call, and it times that
+//! receive and its delete with one and with many waiters, capabilities,
+//! observers and mappings.
 
 use syscall::{
     cap_bind_death, cap_copy, cap_create_aspace, cap_create_cspace, cap_create_endpoint,
@@ -28,7 +29,9 @@ use syscall_abi::{
 use super::locked_windows::{CALL_LABEL, Waiters};
 use super::sent_children::cycles;
 use super::teardown_windows::{Owned, mmio_arena_pages, probe_page_cap};
-use crate::spawn::{ArgBlock, child_args, configure_and_start_thread, wait_until_exited};
+use crate::spawn::{
+    ArgBlock, child_args, configure_and_start_thread, wait_until_exited, wait_until_in_syscall,
+};
 use crate::{ChildStack, TestContext, TestResult};
 
 /// Threads parked on the endpoint in the round that has many.
@@ -162,7 +165,8 @@ static mut SENDER_PAGE: crate::IpcPage = crate::IpcPage::ZERO;
 /// whatever its client sized, but for the delete of an `Mmio` capability, which
 /// ends the mappings made through it. Fails if either costs more than
 /// [`MAX_RATIO`] times as much with many waiters, capabilities or observers as
-/// with one, or the receive with many mappings, or if what the client sent is not reclaimed after the delete.
+/// with one, or the receive with many mappings, or if what the client sent is
+/// not reclaimed after the delete.
 pub fn pays_a_bounded_cost(ctx: &TestContext) -> TestResult
 {
     thread_set_affinity(ctx.thread_cap, CASE_CPU).map_err(|_| "sent_payer: pin failed")?;
@@ -221,13 +225,26 @@ fn least_costs(ctx: &TestContext, path: &Path, size: u32) -> Result<Costs, &'sta
 
 /// Receive `sent` from a sender thread's queued call: the cycles of the
 /// receive, and the capability received.
-fn deliver(ctx: &TestContext, mut sent: Owned) -> Result<(u64, Owned), &'static str>
+pub(crate) fn deliver(ctx: &TestContext, sent: Owned) -> Result<(u64, Owned), &'static str>
 {
     let carrier = endpoint(ctx)?;
     let call = Owned(
         cap_derive(carrier.0, RIGHTS_EP_SEND_GRANT)
             .map_err(|_| "sent_payer: derive the send capability failed")?,
     );
+    deliver_through(ctx, sent, carrier.0, call.0, || {})
+}
+
+/// [`deliver`] by a call through `call`, received through `carrier`, with
+/// `queued` run once the call is queued.
+pub(super) fn deliver_through(
+    ctx: &TestContext,
+    mut sent: Owned,
+    carrier: u64,
+    call: u64,
+    queued: impl FnOnce(),
+) -> Result<(u64, Owned), &'static str>
+{
     let page = crate::IpcPage::addr(core::ptr::addr_of_mut!(SENDER_PAGE));
     let sender = Owned(
         cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, page)
@@ -235,20 +252,14 @@ fn deliver(ctx: &TestContext, mut sent: Owned) -> Result<(u64, Owned), &'static 
     );
     // SAFETY: this delivery's sender has not been started, and the last one's
     // has exited.
-    let arg = unsafe {
-        SENDER_ARGS.publish(
-            0,
-            SenderArgs {
-                call: call.0,
-                sent: sent.0,
-            },
-        )
-    };
+    let arg = unsafe { SENDER_ARGS.publish(0, SenderArgs { call, sent: sent.0 }) };
     // SAFETY: `SENDER_STACK` is a static stack, reached only through `addr_of!`.
     let stack_top = unsafe { ChildStack::top(core::ptr::addr_of!(SENDER_STACK)) };
     // SAFETY: the stack is this case's own, on which no other live thread runs.
     unsafe { configure_and_start_thread(sender.0, sender_entry, stack_top, arg) }?;
-    let (took, received) = receive_queued(ctx, carrier.0)?;
+    wait_until_in_syscall(sender.0, SYS_IPC_CALL, crate::scaled_polls(2000))?;
+    queued();
+    let (took, received) = receive_queued(ctx, carrier)?;
     let received = Owned(received);
     sent.take();
     wait_until_exited(sender.0, crate::scaled_polls(2000))?;
@@ -415,8 +426,14 @@ fn cspace_of_copies(ctx: &TestContext, count: u32) -> Result<Costs, &'static str
     deliver_and_delete(ctx, full)
 }
 
-/// A `CSpace` that holds the only capabilities to `count` endpoints.
+/// A `CSpace` that holds the only capabilities to `count` endpoints, sent.
 fn cspace_of_objects(ctx: &TestContext, count: u32) -> Result<Costs, &'static str>
+{
+    deliver_and_delete(ctx, cspace_holding(ctx, count)?)
+}
+
+/// A `CSpace` that holds the only capabilities to `count` endpoints.
+pub(super) fn cspace_holding(ctx: &TestContext, count: u32) -> Result<Owned, &'static str>
 {
     let full = cspace(ctx, count)?;
     for _ in 0..count
@@ -425,7 +442,7 @@ fn cspace_of_objects(ctx: &TestContext, count: u32) -> Result<Costs, &'static st
         cap_move(object.0, full.0).map_err(|_| "sent_payer: move an endpoint failed")?;
         object.take();
     }
-    deliver_and_delete(ctx, full)
+    Ok(full)
 }
 
 /// An event queue with room for `nodes` death observers.

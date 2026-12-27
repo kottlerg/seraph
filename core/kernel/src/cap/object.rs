@@ -3423,7 +3423,9 @@ impl LastRef
     /// An `Mmio`, `IoPort` or `Interrupt` object is always torn down here: a
     /// delete promises that the mappings and bindings made through the
     /// capability are gone when it returns, and once the slot is freed no
-    /// revoke reaches them (docs/capability-model.md § Mmio, § `IoPort`).
+    /// revoke reaches them (docs/capability-model.md § Mmio, § `IoPort`). Only
+    /// a capability slot references one, so it is the first of its cascade,
+    /// never past the limit.
     ///
     /// # Safety
     /// The context and lock preconditions of [`release_ref`].

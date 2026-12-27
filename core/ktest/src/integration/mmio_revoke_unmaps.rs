@@ -15,6 +15,10 @@
 //! ([docs/capability-model.md § Mmio](../../../../docs/capability-model.md#mmio)):
 //! the mapping is gone, and the child's next read faults and kills it.
 //!
+//! The same holds when the grantee has already let go of `granted`, sent to it,
+//! while the kernel's reaper has other work: it deleted the capability, or the
+//! `CSpace` that holds it is dead ([`LetGo`]).
+//!
 //! Both derived capabilities are copies with their own objects, so the boot
 //! capability and its own mappings (the riscv64 serial console's) are
 //! untouched.
@@ -22,9 +26,11 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use init_protocol::{CapType, InitInfo};
-use syscall::{cap_delete, cap_derive, cap_revoke, mmio_map, system_info};
+use syscall::{cap_derive, cap_revoke, mmio_map, system_info};
 use syscall_abi::{EXIT_FAULT_BASE, SystemInfoType};
 
+use crate::unit::reaper::LetGo;
+use crate::unit::teardown_windows::Owned;
 use crate::{ChildStack, TestContext, TestResult};
 
 /// Mapping VA, distinct from every other test's mapping window.
@@ -54,42 +60,56 @@ pub fn run(ctx: &TestContext) -> TestResult
         return Ok(());
     };
 
-    let held = cap_derive(boot_cap, syscall::RIGHTS_ALL)
-        .map_err(|_| "integration::mmio_revoke_unmaps: cap_derive(held) failed")?;
-    let result = check(ctx, held);
-    cap_delete(held).ok();
-    result
+    for (let_go, name) in LetGo::ALL
+    {
+        let before = available(ctx)?;
+        let held = Owned(
+            cap_derive(boot_cap, syscall::RIGHTS_ALL)
+                .map_err(|_| "integration::mmio_revoke_unmaps: cap_derive(held) failed")?,
+        );
+        check(ctx, held.0, let_go, before).inspect_err(|_| {
+            crate::log("integration::mmio_revoke_unmaps failing way:");
+            crate::log(name);
+        })?;
+        drop(held);
+        // The next way, and the next test, start with the reaper at rest.
+        crate::spawn::wait_memory_baseline(
+            ctx.memory_base,
+            before,
+            crate::scaled_polls(MAX_POLLS),
+        )?;
+    }
+    Ok(())
 }
 
-fn check(ctx: &TestContext, held: u64) -> TestResult
+/// Available bytes of `memory_base`.
+fn available(ctx: &TestContext) -> Result<u64, &'static str>
 {
-    // Every early return below leaves `granted` derived from `held`, so the
-    // caller's delete of `held` hands it to the boot capability, and its own
-    // delete here unmaps the page; a started child is reaped by its guard
-    // on return.
-    let granted = cap_derive(held, syscall::RIGHTS_ALL)
-        .map_err(|_| "integration::mmio_revoke_unmaps: cap_derive(granted) failed")?;
+    syscall::cap_info(ctx.memory_base, syscall_abi::CAP_INFO_MEMORY_AVAILABLE)
+        .map_err(|_| "integration::mmio_revoke_unmaps: cap_info(MEMORY_AVAILABLE) failed")
+}
+
+/// One round: the grantee lets go of its capability by `let_go`, then `held` is
+/// revoked. `before` is `memory_base`'s free space with the reaper at rest; the
+/// round logs whether the reaper was still at work once the revoke returned.
+fn check(ctx: &TestContext, held: u64, let_go: LetGo, before: u64) -> TestResult
+{
+    // On an early return the guards delete `granted`, which unmaps the page,
+    // and reap a started child.
+    let granted = Owned(
+        cap_derive(held, syscall::RIGHTS_ALL)
+            .map_err(|_| "integration::mmio_revoke_unmaps: cap_derive(granted) failed")?,
+    );
     // SAFETY: `PROBE_VA` is a scratch VA (crate docs § Scratch VAs), so the
     // span holds no Rust object or IPC page of ktest.
     // Only `reader`'s raw `read_volatile` reaches the mapping, never a
     // reference, and the test maps nothing else at PROBE_VA while the reader
     // runs (`mmio_map` § Safety).
-    if unsafe { mmio_map(ctx.aspace_cap, granted, PROBE_VA, 0) }.is_err()
-    {
-        cap_delete(granted).ok();
-        return Err("integration::mmio_revoke_unmaps: mmio_map failed");
-    }
+    unsafe { mmio_map(ctx.aspace_cap, granted.0, PROBE_VA, 0) }
+        .map_err(|_| "integration::mmio_revoke_unmaps: mmio_map failed")?;
 
-    let Ok(mut child) = crate::spawn::new_child(ctx)
-    else
-    {
-        cap_delete(granted).ok();
-        return Err("integration::mmio_revoke_unmaps: spawn::new_child failed");
-    };
-    let abandon = |why: &'static str| -> TestResult {
-        cap_delete(granted).ok();
-        Err(why)
-    };
+    let mut child = crate::spawn::new_child(ctx)
+        .map_err(|_| "integration::mmio_revoke_unmaps: spawn::new_child failed")?;
     // SAFETY: `CHILD_STACK` is a static stack, reached only through `addr_of!`.
     let stack_top = unsafe { ChildStack::top(core::ptr::addr_of!(CHILD_STACK)) };
     READS.store(0, Ordering::Relaxed);
@@ -106,10 +126,7 @@ fn check(ctx: &TestContext, held: u64) -> TestResult
         // which no other live thread runs (`ChildStack`'s rule).
         unsafe { crate::spawn::configure_and_start(&child, reader, stack_top, 0) }
     };
-    if started.is_err()
-    {
-        return abandon("integration::mmio_revoke_unmaps: starting the reader failed");
-    }
+    started.map_err(|_| "integration::mmio_revoke_unmaps: starting the reader failed")?;
 
     let polls = crate::scaled_polls(MAX_POLLS);
     let mut waited = 0u32;
@@ -118,15 +135,19 @@ fn check(ctx: &TestContext, held: u64) -> TestResult
         waited = waited.saturating_add(1);
         if waited >= polls
         {
-            return abandon("integration::mmio_revoke_unmaps: the reader never read the page");
+            return Err("integration::mmio_revoke_unmaps: the reader never read the page");
         }
         syscall::thread_sleep(1).ok();
     }
 
-    if cap_revoke(held).is_err()
-    {
-        return abandon("integration::mmio_revoke_unmaps: cap_revoke failed");
-    }
+    let mut left = let_go.of(ctx, granted)?;
+    cap_revoke(held).map_err(|_| "integration::mmio_revoke_unmaps: cap_revoke failed")?;
+    // The revoke freed it.
+    left.take();
+    crate::log_args(format_args!(
+        "integration::mmio_revoke_unmaps {let_go:?} reaper_at_work={}",
+        let_go != LetGo::Kept && available(ctx)? < before
+    ));
     if crate::page_view::is_mapped(ctx.thread_cap, PROBE_VA)?
     {
         child.delete_cspace().ok();

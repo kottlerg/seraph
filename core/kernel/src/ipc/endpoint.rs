@@ -1753,10 +1753,10 @@ pub unsafe fn end_receives(freed: FreedRef) -> bool
 /// capability on it, or barred one it is about to send
 /// ([`SlotHeader::bar`](crate::cap::slot_header::SlotHeader::bar)): each
 /// receiver parked in a CPU's slot or queued is claimed, its park stamped
-/// `INTERRUPTED`, or `NO_RECEIVER` once no Receive capability on `ep` is left, as
-/// a receive that begins then fails, a timed park's sleep-list entry removed, and the receiver
-/// woken ([`RecvQueue::next_interrupted`], which says which receives that is,
-/// and why the drain ends). Queued callers stay queued. A receive through
+/// `INTERRUPTED`, or `NO_RECEIVER` once no Receive capability on `ep` is left,
+/// as a receive that begins then fails, a timed park's sleep-list entry
+/// removed, and the receiver woken ([`RecvQueue::next_interrupted`], which says
+/// which receives that is, and why the drain ends). Queued callers stay queued. A receive through
 /// another capability that begins meanwhile may be ended too, once, and
 /// receives again.
 ///

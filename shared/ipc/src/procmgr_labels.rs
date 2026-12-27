@@ -3200,8 +3200,8 @@ impl InstallRound
 {
     /// The round `req` carries, or `None`, which procmgr refuses
     /// `INVALID_ARGUMENT`: cap[0] is present in every round, and no cap is
-    /// `0`, the handle the kernel delivers for a cap a revoke freed in
-    /// transfer, which no builder writes;
+    /// `0`, which names no capability, and which neither a builder writes nor
+    /// the kernel delivers (a transfer moves every cap of a message or none);
     /// [`INSTALL_OPEN`] carries 2 data words, `data[1]` within
     /// [`VIEW_FLAGS`], and a cap after cap[0] for each flag set;
     /// [`INSTALL_GRANTS`] carries 1 to [`INSTALL_GRANTS_MAX`] caps after
@@ -3441,8 +3441,9 @@ impl TreeRound
     /// naming the process; or two data words, [`TREE_LOG_SOURCE`] and
     /// [`LOG_SOURCE_SYSTEM`] with that one cap, or [`LOG_SOURCE_SESSION`] or
     /// [`LOG_SOURCE_SERVICE`] with the handle and the endpoint. No cap is
-    /// `0`, the handle the kernel delivers for a cap a revoke freed in
-    /// transfer, so no process is given a log source that names nothing.
+    /// `0`, which names no capability, and which neither a builder writes nor
+    /// the kernel delivers (a transfer moves every cap of a message or none),
+    /// so no round gives a process a log source that names nothing.
     #[must_use]
     pub fn decode(req: &crate::IpcMessage) -> Option<Self>
     {
@@ -7244,13 +7245,14 @@ mod tests
         }
     }
 
-    // Defect caught: a cap the kernel delivered as 0 (a revoke freed it in
-    // transfer) read as a round, so procmgr staged a directory the view then
-    // lacked, or a named grant of cap 0 the child received at its start, and
-    // replied SUCCESS. The fuzz target's regression input
+    // Defect caught: a round with a cap of 0, which names no capability, read
+    // as any other, so procmgr would stage a directory the view then lacks, or
+    // a named grant of cap 0 the child receives at its start, and reply
+    // SUCCESS. The kernel delivers no such cap, so the decoder alone is held to
+    // it. The fuzz target's regression input
     // `fuzz/ipc/regressions/install-grants-null-cap` is such a GRANTS round.
     #[test]
-    fn an_install_round_refuses_a_cap_delivered_as_null()
+    fn an_install_round_refuses_a_cap_of_zero()
     {
         use procmgr_labels::{
             INSTALL_COMMIT, InstallRound, install_grants, install_open, install_step,
@@ -7271,14 +7273,15 @@ mod tests
         }
     }
 
-    // Defect caught: a log source whose session endpoint a revoke freed in
-    // transfer, delivered as 0, read as a round, so procmgr staged a source
-    // that names nothing, replied SUCCESS, started the session's leader with
-    // no log capability and gave its children one on the system's log. The
-    // fuzz target's regression input
+    // Defect caught: a log source whose session endpoint is 0, which names no
+    // capability, read as a round, so procmgr would stage a source that names
+    // nothing, reply SUCCESS, start the session's leader with no log
+    // capability and give its children one on the system's log. The kernel
+    // delivers no such cap, so the decoder alone is held to it. The fuzz
+    // target's regression input
     // `fuzz/ipc/regressions/configure-tree-null-endpoint` is such a round.
     #[test]
-    fn a_tree_round_refuses_a_cap_delivered_as_null()
+    fn a_tree_round_refuses_a_cap_of_zero()
     {
         use procmgr_labels::{LogSource, TreeRound, tree_round};
         for service in [false, true]

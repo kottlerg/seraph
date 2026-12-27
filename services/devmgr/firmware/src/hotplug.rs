@@ -3325,7 +3325,7 @@ mod tests
         );
         assert_eq!(removal.functions, 1);
         // The mapping's commit is refused, and the device, gone, has none.
-        assert!(!table.commit(badge, pending.device_addr));
+        assert!(!table.commit(badge, pending.device_addr, crate::dma::PhysBase::new(PAGE)));
         assert!(table.withdraw(badge).is_none());
         // A fault the removed device still raises is not charged, and a card
         // added at its address starts at zero.

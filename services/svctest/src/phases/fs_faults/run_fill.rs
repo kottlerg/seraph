@@ -90,7 +90,7 @@ fn sequential_scan(disk: &SharedDisk) -> (usize, usize)
     let fs = OwnFatfs::start(disk);
     let (file, _, _) = ns_lookup(fs.root, NAME, 0xFFFF, ipc_buf)
         .unwrap_or_else(|e| panic!("fs_run_fill: lookup of the file: {e}"));
-    let open = fs_open(file, 0, ipc_buf).expect("fs_run_fill: FS_OPEN");
+    let open = fs_open(file, ipc_buf).expect("fs_run_fill: FS_OPEN");
     let mut cookie = 1;
     let end = scan(open, 0, FILE_PAGES * PAGE, 0, &mut cookie);
     assert_eq!(end, FILE_PAGES * PAGE, "fs_run_fill: the scan's end");
@@ -137,7 +137,7 @@ fn off_sequence_read(disk: &SharedDisk)
     let fs = OwnFatfs::start(disk);
     let (file, _, _) = ns_lookup(fs.root, NAME, 0xFFFF, ipc_buf)
         .unwrap_or_else(|e| panic!("fs_run_fill: lookup of the file: {e}"));
-    let open = fs_open(file, 0, ipc_buf).expect("fs_run_fill: FS_OPEN");
+    let open = fs_open(file, ipc_buf).expect("fs_run_fill: FS_OPEN");
     let at = 10 * PAGE;
     let valid = read_check(open, at, 1, 0);
     assert!(
@@ -182,7 +182,7 @@ fn failed_run_read_fills_its_page(disk: &SharedDisk)
         let _ = disk.take_reads();
         disk.arm(run_at, 0, Fault::FailRead);
     }
-    let open = fs_open(file, 0, ipc_buf).expect("fs_run_fill: FS_OPEN");
+    let open = fs_open(file, ipc_buf).expect("fs_run_fill: FS_OPEN");
     let mut cookie = 1;
     let end = scan(open, 0, FILE_PAGES * PAGE, 0, &mut cookie);
     assert_eq!(
@@ -219,7 +219,7 @@ fn cursor_retired_by_fat_change(disk: &SharedDisk)
     let fs = OwnFatfs::start(disk);
     let (file, _, _) = ns_lookup(fs.root, NAME, 0xFFFF, ipc_buf)
         .unwrap_or_else(|e| panic!("fs_run_fill: lookup of the file: {e}"));
-    let open = fs_open(file, 0, ipc_buf).expect("fs_run_fill: FS_OPEN");
+    let open = fs_open(file, ipc_buf).expect("fs_run_fill: FS_OPEN");
     let mut cookie = 1;
     let at = scan(open, 0, 20 * PAGE, 0, &mut cookie);
     assert_eq!(at, 20 * PAGE, "fs_run_fill: the first scan's end");

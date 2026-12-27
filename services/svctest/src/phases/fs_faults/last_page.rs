@@ -68,7 +68,7 @@ pub fn last_page_reads_and_writes()
     let fs = OwnFatfs::start(&disk);
     let (file, _, _) = ns_lookup(fs.root, NAME, 0xFFFF, ipc_buf).expect("L1: lookup of the file");
     let _ = lock(&disk).take_reads();
-    let open = fs_open(file, 0, ipc_buf).expect("L1: FS_OPEN");
+    let open = fs_open(file, ipc_buf).expect("L1: FS_OPEN");
     let mut cookie = 1;
     assert_eq!(
         scan(open, 0, FILE_BYTES, 0, &mut cookie),

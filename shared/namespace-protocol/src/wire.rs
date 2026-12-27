@@ -47,16 +47,21 @@ pub enum NsError
     IsADirectory = 4,
     /// Name failed validation (see [`crate::name::validate_name`]).
     InvalidName = 5,
-    /// Read offset is out of range for the addressed file.
+    /// Read offset is out of range for the addressed file. This and the next
+    /// three are reserved for `NS_READ` and `NS_READ_MEMORY` labels, which are
+    /// not implemented, so no server sends them. An `FS_READ_MEMORY` is
+    /// answered with `ipc::fs_errors` codes, where the same numbers mean other
+    /// things (`services/fs/docs/fs-driver-protocol.md` § Label 7). This one's
+    /// code is `ipc::fs_labels::END_OF_DIR`'s, so no `NS_READDIR` answers it.
     InvalidOffset = 6,
-    /// `FS_READ_MEMORY` reply target Memory cap is missing required
-    /// rights or has the wrong shape.
+    /// Reserved, as [`Self::InvalidOffset`] is: a Memory cap is missing
+    /// required rights or has the wrong shape.
     InvalidMemoryCap = 7,
-    /// `FS_READ_MEMORY` cookie is invalid (e.g., zero, or duplicates an
-    /// outstanding cookie).
+    /// Reserved, as [`Self::InvalidOffset`] is: a cookie is invalid (e.g.,
+    /// zero, or duplicates an outstanding cookie).
     InvalidCookie = 8,
-    /// Page referenced by a held cookie has been evicted; the client
-    /// MUST drop the stale Memory cap and reissue.
+    /// Reserved, as [`Self::InvalidOffset`] is: the page a held cookie names
+    /// has been evicted.
     Evicted = 9,
     /// Backend storage failed (disk read error, filesystem
     /// inconsistency, …).

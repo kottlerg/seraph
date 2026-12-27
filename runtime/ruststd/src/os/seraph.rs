@@ -919,7 +919,6 @@ fn restore_entry(info: &process_abi::ProcessInfo, startup: StartupInfo) -> ! {
         info.self_aspace_cap,
     );
     crate::sys::thread::rebind_threads();
-    crate::sys::fs::rebind_release_handler();
     crate::sys::fs::rebind_fs_sessions();
     crate::sys::time::rebind_timed();
     ::log::rebind_log(info.log_send_cap);
@@ -3577,14 +3576,14 @@ pub mod thread {
         }
     }
 
-    /// Spawn one of the runtime's own threads (the fs release handler, a
-    /// child's death bridge), named `name`, to run `main`, and return once
-    /// it is at its wait (`main` calls [`StartSignal::send`] right before
-    /// it). Every page the thread touches on its way there, its stack's first
-    /// chunk among them, is charged to the process before this returns, so a
-    /// caller that reads its own account afterwards finds the spawn's whole
-    /// charge (runtime/ruststd/README.md § Runtime threads). The thread is not
-    /// counted among the application's (`checkpoint::quiesce`).
+    /// Spawn one of the runtime's own threads (the log sender, a child's death
+    /// bridge), named `name`, to run `main`, and return once it is at its wait
+    /// (`main` calls [`StartSignal::send`] right before it). Every page the
+    /// thread touches on its way there, its stack's first chunk among them, is
+    /// charged to the process before this returns, so a caller that reads its
+    /// own account afterwards finds the spawn's whole charge
+    /// (runtime/ruststd/README.md § Runtime threads). The thread is not counted
+    /// among the application's (`checkpoint::quiesce`).
     ///
     /// The wait covers the thread's registration with procmgr (README
     /// § Thread registration), which the thread makes under the caller's call

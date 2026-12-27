@@ -36,8 +36,8 @@
 use std::time::{Duration, Instant};
 
 use firmware::roster::{
-    self, DeathPost, DriverReply, Roster, SettleEnd, SettleEvents, SettleWake, WS_BADGE_DEATH,
-    WS_BADGE_DRIVER,
+    self, ControlWake, DeathPost, DriverReply, Roster, SettleEnd, SettleEvents, SettleWake,
+    WS_BADGE_DEATH, WS_BADGE_DRIVER, WS_BADGE_JOB,
 };
 use ipc::IpcMessage;
 use ipc::devmgr_labels::DRIVER_TABLE;
@@ -76,26 +76,10 @@ const _: () = assert!(SETTLE_TIMEOUT.as_millis() == ipc::devmgr_labels::SETTLE_T
 /// driver's first terminal end posts to both.
 pub const OBSERVERS_PER_DRIVER: u32 = 2;
 
-/// Wait-set badge of the job notification.
-const WS_BADGE_JOB: u64 = 1;
 const _: () = assert!(WS_BADGE_JOB != WS_BADGE_DRIVER && WS_BADGE_JOB != WS_BADGE_DEATH);
 /// Members of the wait set other than the death queues: either the job
 /// notification or a settling batch's private endpoint.
 const WS_OTHER_MEMBERS: u32 = 1;
-
-/// What woke the control thread's wait.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ControlWake
-{
-    /// The job notification was signalled; its bits are taken.
-    Job,
-    /// A death queue holds at least one post.
-    Death,
-    /// The wait's timeout passed with nothing ready.
-    Timeout,
-    /// Any other wake; the loop waits again.
-    Other,
-}
 
 /// devmgr's death observation for the boot: the death queues every driver's
 /// death observers post to, the job notification, and the wait set over them
@@ -210,7 +194,8 @@ impl DriverWatch
     /// queued, or, with `timeout_ms`, until that many milliseconds have
     /// passed (at least one, so a timeout of 0 does not wait untimed). A
     /// signalled notification stays ready on the set until its bits are
-    /// taken, so a job wake takes them.
+    /// taken, so a job wake takes them. An interrupted wait is a wake of no
+    /// source ([`roster::control_wake`]).
     ///
     /// # Errors
     /// Returns the wait's failure.
@@ -222,25 +207,12 @@ impl DriverWatch
             None => syscall::wait_set_wait(ws),
             Some(ms) => syscall::wait_set_wait_timeout(ws, ms.max(1)),
         };
-        let badge = match woke
+        let source = roster::control_wake(woke)?;
+        if source == ControlWake::Job
         {
-            Ok(badge) => badge,
-            Err(e) if e == SyscallError::WouldBlock as i64 =>
-            {
-                return Ok(ControlWake::Timeout);
-            }
-            Err(e) => return Err(e),
-        };
-        Ok(match badge
-        {
-            WS_BADGE_JOB =>
-            {
-                let _ = syscall::notification_try_wait(self.job_note);
-                ControlWake::Job
-            }
-            WS_BADGE_DEATH => ControlWake::Death,
-            _ => ControlWake::Other,
-        })
+            let _ = syscall::notification_try_wait(self.job_note);
+        }
+        Ok(source)
     }
 
     /// Take the next death post the queues hold, if any, without blocking.

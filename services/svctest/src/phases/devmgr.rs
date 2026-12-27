@@ -110,12 +110,15 @@
 //! a thread copies through it in a loop. It kills the IOMMU driver through the
 //! debug authority and waits for a new instance of it and for the line devmgr
 //! logs when it restarted the driver (read from logd's history through
-//! `logd.query`), which must report at least one mapping installed again and one
-//! hold released. It asserts that the stream's rounds continue after the
-//! restart with none failed and no IOMMU fault taken for the device, that the
-//! fixture's DMA probe and interrupt probe pass as in the phases above, and that
-//! a read of the bootstrap bundle's header from the root filesystem succeeds.
-//! Without an IOMMU confining the device the phase is skipped.
+//! `logd.query`), which must report at least two mappings installed again and
+//! one hold released. Before the kill svctest maps a page of its own for the
+//! same device through a copy of the fixture's SEND and revokes it; the page
+//! must refuse a retype, since devmgr holds it, until its `DMA_UNMAP` after the
+//! restart, and take one after. The phase asserts that the stream's rounds
+//! continue after the restart with none failed and no IOMMU fault taken for
+//! the device, that the fixture's DMA probe and interrupt probe pass as in the
+//! phases above, and that a read of the bootstrap bundle's header from the root
+//! filesystem succeeds. Without an IOMMU confining the device the phase is skipped.
 //!
 //! The IOMMU no-answer phase suspends every thread of the IOMMU driver
 //! through the debug authority, so it holds devmgr's next request and never
@@ -1605,11 +1608,92 @@ fn kill_and_await_restart(caps: &Caps, bound: Duration, phase: &str) -> (u64, u6
     }
 }
 
+/// A page svctest lent the `test-dma` fixture's device (`DMA_MAP`) and then
+/// took back, its cap and every derivation of it revoked, while the mapping
+/// stands.
+struct RevokedLoan
+{
+    send: u64,
+    page: u64,
+    region: u64,
+    iova: u64,
+}
+
+impl RevokedLoan
+{
+    /// Lend a page through a copy of the fixture's SEND and revoke it.
+    fn new(caps: &Caps, phase: &str) -> Self
+    {
+        let send = dma_send(caps, phase);
+        let (page, region) = super::memmgr::try_request_contiguous(1)
+            .unwrap_or_else(|label| panic!("{phase}: REQUEST_MEMORY_CAPS status {label:#x}"));
+        let lent = syscall::cap_derive(page, syscall::RIGHTS_MEM_MAP)
+            .unwrap_or_else(|e| panic!("{phase}: deriving the page to lend failed ({e})"));
+        let ipc_buf = std::os::seraph::current_ipc_buf();
+        // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+        let iova = unsafe {
+            ipc::dma_map(
+                send,
+                lent,
+                ipc::devmgr_dma_labels::ACCESS_DEVICE_READ,
+                ipc_buf,
+            )
+        }
+        .unwrap_or_else(|e| panic!("{phase}: DMA_MAP of the lent page failed ({e:?})"));
+        syscall::cap_revoke(page)
+            .unwrap_or_else(|e| panic!("{phase}: revoking the lent page failed ({e})"));
+        Self {
+            send,
+            page,
+            region,
+            iova,
+        }
+    }
+
+    /// Whether the kernel lets the page become a kernel object, which it
+    /// refuses while an address space maps the page, devmgr's hold space
+    /// among them.
+    fn retypes(&self) -> bool
+    {
+        match syscall::cap_create_notification(self.page)
+        {
+            Ok(object) =>
+            {
+                let _ = syscall::cap_delete(object);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Unmap the page from the device (`DMA_UNMAP`), assert that devmgr held
+    /// it until then and holds it no longer, and return it to memmgr.
+    fn end(self, phase: &str)
+    {
+        assert!(
+            !self.retypes(),
+            "{phase}: devmgr no longer holds a page the device may still reach"
+        );
+        let ipc_buf = std::os::seraph::current_ipc_buf();
+        // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+        unsafe { ipc::dma_unmap(self.send, self.iova, ipc_buf) }.unwrap_or_else(|e| {
+            panic!("{phase}: DMA_UNMAP of the revoked page after the restart failed ({e:?})")
+        });
+        assert!(
+            self.retypes(),
+            "{phase}: devmgr still holds the revoked page after its DMA_UNMAP"
+        );
+        super::memmgr::release_grant(self.page, self.region);
+        let _ = syscall::cap_delete(self.send);
+    }
+}
+
 /// A DMA stream through a page that stays mapped carries a confined device's
 /// copies through the death of the IOMMU driver, devmgr's restart of it and
-/// the new instance's commit, with no round failed and no fault; the new
-/// instance then serves a fresh mapping, an interrupt and a read from the
-/// root filesystem.
+/// the new instance's commit, with no round failed and no fault, although a
+/// page svctest lent the same device was revoked before the death; that page
+/// is held until its unmap on the new instance. The new instance then serves
+/// a fresh mapping, an interrupt and a read from the root filesystem.
 fn iommu_restart_phase(caps: &Caps)
 {
     use ipc::test_dma_labels::{DMA_STREAM_COUNT, DMA_STREAM_START, DMA_STREAM_STOP};
@@ -1649,15 +1733,18 @@ fn iommu_restart_phase(caps: &Caps)
         return;
     }
     await_stream_rounds(caps, ROUNDS_BEFORE, STREAM_BOUND, PHASE);
+    let loan = RevokedLoan::new(caps, PHASE);
     let (domains, mappings, holds) = kill_and_await_restart(caps, RESTART_BOUND, PHASE);
     assert!(
         holds >= 1,
         "{PHASE}: devmgr released {holds} holds after the restart, expected at least one"
     );
     assert!(
-        mappings >= 1,
-        "{PHASE}: devmgr installed {mappings} mappings again, expected at least one"
+        mappings >= 2,
+        "{PHASE}: devmgr installed {mappings} mappings again, expected at least the stream's and \
+         the revoked page's"
     );
+    loan.end(PHASE);
 
     let [before, ..] = stream_words(caps, DMA_STREAM_COUNT, PHASE);
     std::thread::sleep(Duration::from_millis(200));

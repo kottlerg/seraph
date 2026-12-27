@@ -18,16 +18,19 @@
 //! it. A dead instance's DMA hold is released only once a new instance has
 //! committed its tables ([`Holds`]): until then the units may walk the dead
 //! instance's pages. How one device's replay ends ([`replay_device`]): its
-//! domain rebuilt, absent from the new tables, or attached and not blocked
-//! again, which ends the attempt, is decided here over the calls devmgr's
-//! control thread makes on the new instance ([`ReplayCalls`]), and an absent
-//! domain is forgotten only once the attempt commits ([`Outcome`]).
+//! domain rebuilt, absent from the new tables, or neither (attached and not
+//! blocked again, or answered under another name), which ends the attempt, is
+//! decided here over the calls devmgr's control thread makes on the new
+//! instance ([`ReplayCalls`]), and an absent domain is forgotten only once the
+//! attempt commits ([`Outcome`]).
 
 extern crate alloc;
 
 use alloc::vec::Vec;
 use core::fmt;
 
+use driver_binding::resources::MAX_IOMMU_UNITS;
+use ipc::reply::Fault;
 use syscall_abi::EXIT_FAULT_BASE;
 
 use crate::restart::Death;
@@ -98,6 +101,63 @@ pub fn attempt(kept: bool, charge: impl FnOnce() -> bool) -> Result<(), Refusal>
     Ok(())
 }
 
+/// Each unit's IOVA width, by the unit's index in the driver, as an instance
+/// of the driver reported it (`QUERY_UNIT`); a unit no instance has reported
+/// has none, and no device behind it is given a mapping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Widths([Option<u8>; MAX_IOMMU_UNITS]);
+
+impl Widths
+{
+    /// The width of the unit `unit`; `None` when none was reported.
+    #[must_use]
+    pub fn get(&self, unit: usize) -> Option<u8>
+    {
+        self.0.get(unit).copied().flatten()
+    }
+
+    /// Record the width `bits` a driver replied for the unit `unit`, one of
+    /// the at most [`MAX_IOMMU_UNITS`] it was handed.
+    ///
+    /// # Errors
+    /// [`Fault::Malformed`] for a width no unit translates: 0, or more than
+    /// the 64 bits of an address.
+    pub fn report(&mut self, unit: usize, bits: u64) -> Result<(), Fault>
+    {
+        let width = u8::try_from(bits)
+            .ok()
+            .filter(|w| (1..=64).contains(w))
+            .ok_or(Fault::Malformed)?;
+        if let Some(slot) = self.0.get_mut(unit)
+        {
+            *slot = Some(width);
+        }
+        Ok(())
+    }
+
+    /// Whether a restarted instance that reported `now` drives the same
+    /// units: it reports every width known, the same. A unit with no width
+    /// known holds no mapping the instance could fail to reach.
+    #[must_use]
+    pub fn agrees_with(&self, now: &Self) -> bool
+    {
+        self.0
+            .iter()
+            .zip(&now.0)
+            .all(|(known, now)| known.is_none() || known == now)
+    }
+
+    /// Take from `now`, which the instance that serves from now on reported,
+    /// the width of each unit none is known for.
+    pub fn learn(&mut self, now: &Self)
+    {
+        for (known, now) in self.0.iter_mut().zip(now.0)
+        {
+            *known = known.or(now);
+        }
+    }
+}
+
 /// One domain the IOMMU driver attached: a function of one unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Domain
@@ -146,6 +206,39 @@ impl Domains
         Ok(())
     }
 
+    /// The domain an `ATTACH` of the function `rid` of unit `unit`, naming the
+    /// handle `named` and leaving the domain ID to the driver, gave it, from
+    /// the `reply`'s handle and domain ID. Not recorded yet ([`Self::record`]).
+    ///
+    /// # Errors
+    /// [`Fault::Malformed`] for a reply the protocol does not allow: another
+    /// handle than `named`, domain ID 0, which a unit in caching mode
+    /// reserves, or a domain ID another recorded domain of the unit holds.
+    /// Recorded, the first would replace another function's domain, and the
+    /// others would have a restart replay two functions under one tag of the
+    /// unit's caches.
+    pub fn attached(
+        &self,
+        unit: usize,
+        rid: u64,
+        named: u64,
+        reply: [u64; 2],
+    ) -> Result<Domain, Fault>
+    {
+        let [handle, did] = reply;
+        let held = self.domains.iter().any(|d| d.unit == unit && d.did == did);
+        if handle != named || did == 0 || held
+        {
+            return Err(Fault::Malformed);
+        }
+        Ok(Domain {
+            handle,
+            unit,
+            rid,
+            did,
+        })
+    }
+
     /// Forget the domain `handle`, blocked or never attached.
     pub fn forget(&mut self, handle: u64)
     {
@@ -173,7 +266,7 @@ pub trait ReplayCalls
     fn attach(&mut self, domain: &Domain) -> Result<(u64, u64), u64>;
 
     /// Install the device's reserved ranges, interrupt files and mappings in
-    /// the attached domain `domain` (`MAP_RESERVED`, `MAP_MSI`, `MAP`); the
+    /// the attached domain `domain` (`MAP_RESERVED`, `MAP_MSI`, `MAP_HELD`); the
     /// mappings installed.
     ///
     /// # Errors
@@ -200,14 +293,19 @@ pub enum Replay
     /// would undo it: the staged tables hold the domain with part of its
     /// mappings, so the attempt must not commit.
     Unblocked,
+    /// The instance answered the `ATTACH` with another handle or domain ID
+    /// than it named, which the protocol does not allow: what its staged
+    /// tables hold is unknown, so the attempt must not commit. Nothing is
+    /// blocked, since the handle replied can be another device's domain.
+    Misnamed,
 }
 
 /// Replay one confined device, whose recorded domain is `domain` (`None`
 /// when devmgr holds no record of it), through `calls`: `ATTACH` it under
 /// its recorded handle and domain ID, then install what it may reach. A
-/// refusal after the `ATTACH`, or a reply naming another handle or domain
-/// ID, blocks the domain the instance attached, so the device is absent from
-/// the staged tables whichever step was refused.
+/// refusal after the `ATTACH` blocks the domain again, so the device is absent
+/// from the staged tables whichever step was refused; a reply naming another
+/// handle or domain ID ends the attempt ([`Replay::Misnamed`]).
 pub fn replay_device(domain: Option<Domain>, calls: &mut impl ReplayCalls) -> Replay
 {
     use ipc::iommu_errors::INVALID_REQUEST;
@@ -221,19 +319,16 @@ pub fn replay_device(domain: Option<Domain>, calls: &mut impl ReplayCalls) -> Re
         Ok(reply) => reply,
         Err(code) => return Replay::Absent(code),
     };
-    let refused = if handle == domain.handle && did == domain.did
+    if (handle, did) != (domain.handle, domain.did)
     {
-        match calls.fill(&domain)
-        {
-            Ok(mappings) => return Replay::Rebuilt(mappings),
-            Err(code) => code,
-        }
+        return Replay::Misnamed;
     }
-    else
+    let refused = match calls.fill(&domain)
     {
-        INVALID_REQUEST
+        Ok(mappings) => return Replay::Rebuilt(mappings),
+        Err(code) => code,
     };
-    if calls.block(handle)
+    if calls.block(domain.handle)
     {
         Replay::Absent(refused)
     }
@@ -268,7 +363,8 @@ impl Outcome
     ///
     /// # Errors
     /// [`EndsAttempt`]: the domain is attached and not blocked again
-    /// ([`Replay::Unblocked`]), or the record cannot grow.
+    /// ([`Replay::Unblocked`]), the instance named another
+    /// ([`Replay::Misnamed`]), or the record cannot grow.
     pub fn add(&mut self, badge: u64, handle: u64, replay: Replay) -> Result<(), EndsAttempt>
     {
         match replay
@@ -285,26 +381,24 @@ impl Outcome
                 self.absent.push((badge, handle));
                 Ok(())
             }
-            Replay::Unblocked => Err(EndsAttempt),
+            Replay::Unblocked | Replay::Misnamed => Err(EndsAttempt),
         }
     }
 
     /// The attempt committed, so its tables are the ones the units walk:
     /// forget from `domains` each domain absent from them, whose function the
     /// units now block, so a withdrawal finds it blocked and a later restart
-    /// does not replay it. The badges of those devices, whose drivers devmgr
-    /// withdraws. An attempt that does not commit leaves the units on the
-    /// tables before it, where those domains stand, and leaves the ledger
-    /// as it was.
-    pub fn committed(self, domains: &mut Domains) -> Vec<u64>
+    /// does not replay it. The badge and domain handle of each of those
+    /// devices, whose drivers devmgr withdraws. An attempt that does not
+    /// commit leaves the units on the tables before it, where those domains
+    /// stand, and leaves the ledger as it was.
+    pub fn committed(self, domains: &mut Domains) -> Vec<(u64, u64)>
     {
+        for &(_, handle) in &self.absent
+        {
+            domains.forget(handle);
+        }
         self.absent
-            .into_iter()
-            .map(|(badge, handle)| {
-                domains.forget(handle);
-                badge
-            })
-            .collect()
     }
 }
 
@@ -403,11 +497,13 @@ impl Remaps
         self.entries.retain(|e| e.handle != handle);
     }
 
-    /// Every entry written and not cleared.
+    /// The entry at `index` among those written and not cleared; `None` past
+    /// the last. A restart writes them one at a time from here, so it copies
+    /// none.
     #[must_use]
-    pub fn entries(&self) -> &[RemapEntry]
+    pub fn entry(&self, index: usize) -> Option<RemapEntry>
     {
-        &self.entries
+        self.entries.get(index).copied()
     }
 }
 
@@ -544,13 +640,13 @@ mod tests
         let mut outcome = Outcome::default();
         outcome.add(1, REPLAYED.handle, replay).unwrap();
         assert_eq!((outcome.domains, outcome.mappings), (1, 3));
-        assert_eq!(outcome.committed(&mut domains), []);
+        assert_eq!(outcome.committed(&mut domains), Vec::new());
         assert_eq!(domains.get(REPLAYED.handle), Some(REPLAYED));
     }
 
-    /// Commit an attempt whose one replay ended in `replay`: the badges
+    /// Commit an attempt whose one replay ended in `replay`: the devices
     /// withdrawn, and whether the ledger still holds the domain.
-    fn commit_one(replay: Replay) -> (Vec<u64>, bool)
+    fn commit_one(replay: Replay) -> (Vec<(u64, u64)>, bool)
     {
         let mut domains = ledger();
         let mut outcome = Outcome::default();
@@ -571,7 +667,7 @@ mod tests
             "nothing is installed in a domain not attached"
         );
         assert_eq!(fake.blocked, [], "a domain not attached needs no block");
-        assert_eq!(commit_one(replay), (vec![9], false));
+        assert_eq!(commit_one(replay), (vec![(9, REPLAYED.handle)], false));
     }
 
     #[test]
@@ -582,21 +678,118 @@ mod tests
         let replay = replay_device(Some(REPLAYED), &mut fake);
         assert_eq!(replay, Replay::Absent(OUT_OF_RESOURCES));
         assert_eq!(fake.blocked, [REPLAYED.handle]);
-        assert_eq!(commit_one(replay), (vec![9], false));
+        assert_eq!(commit_one(replay), (vec![(9, REPLAYED.handle)], false));
     }
 
     #[test]
-    fn an_attach_naming_another_domain_is_blocked_again()
+    fn an_attach_naming_another_domain_ends_the_attempt_and_blocks_no_domain()
     {
-        let mut fake = Fake::serving(REPLAYED);
-        fake.attach = Ok((REPLAYED.handle + 1, REPLAYED.did));
-        let replay = replay_device(Some(REPLAYED), &mut fake);
-        assert_eq!(replay, Replay::Absent(ipc::iommu_errors::INVALID_REQUEST));
-        assert!(
-            !fake.filled,
-            "nothing is installed in a domain the replay did not ask for"
+        for reply in [
+            (REPLAYED.handle + 1, REPLAYED.did),
+            (REPLAYED.handle, REPLAYED.did + 1),
+        ]
+        {
+            let mut fake = Fake::serving(REPLAYED);
+            fake.attach = Ok(reply);
+            let replay = replay_device(Some(REPLAYED), &mut fake);
+            assert_eq!(replay, Replay::Misnamed);
+            assert!(
+                !fake.filled,
+                "nothing is installed in a domain the replay did not ask for"
+            );
+            assert_eq!(
+                fake.blocked,
+                [],
+                "the handle replied can be another device's, already rebuilt"
+            );
+            let mut outcome = Outcome::default();
+            assert_eq!(outcome.add(9, REPLAYED.handle, replay), Err(EndsAttempt));
+        }
+    }
+
+    /// Widths of which unit 0 reported `first` and unit 1 `second`.
+    fn widths(first: Option<u64>, second: Option<u64>) -> Widths
+    {
+        let mut widths = Widths::default();
+        for (unit, bits) in [first, second].into_iter().enumerate()
+        {
+            if let Some(bits) = bits
+            {
+                assert_eq!(widths.report(unit, bits), Ok(()));
+            }
+        }
+        widths
+    }
+
+    // Defect caught: a unit the boot instance died before reporting is kept
+    // as one of width 0, so every restarted instance reports another width and
+    // no restart succeeds.
+    #[test]
+    fn a_unit_no_instance_reported_is_learned_from_the_one_that_serves()
+    {
+        let mut known = widths(Some(39), None);
+        let now = widths(Some(39), Some(48));
+        assert_eq!(known.get(1), None);
+        assert!(known.agrees_with(&now));
+        known.learn(&now);
+        assert_eq!((known.get(0), known.get(1)), (Some(39), Some(48)));
+    }
+
+    #[test]
+    fn a_restarted_instance_must_report_every_known_width_again()
+    {
+        let known = widths(Some(39), Some(48));
+        assert!(known.agrees_with(&known));
+        assert!(!known.agrees_with(&widths(Some(39), Some(39))));
+        assert!(!known.agrees_with(&widths(Some(39), None)));
+    }
+
+    #[test]
+    fn a_width_no_unit_translates_is_malformed()
+    {
+        let mut widths = Widths::default();
+        for bits in [0, 65, 256 + 39, u64::MAX]
+        {
+            assert_eq!(widths.report(0, bits), Err(Fault::Malformed), "{bits}");
+        }
+        assert_eq!(widths, Widths::default());
+        assert_eq!(widths.report(0, 64), Ok(()));
+        assert_eq!(widths.get(0), Some(64));
+    }
+
+    // Defect caught: a reply that names another function's handle or domain ID
+    // is recorded, so the ledger loses that function's domain, or a restart
+    // replays two functions under one domain ID.
+    #[test]
+    fn an_attach_reply_is_taken_only_for_the_handle_named_and_a_free_domain_id()
+    {
+        let domains = ledger();
+        let (named, unit) = (REPLAYED.handle + 1, REPLAYED.unit);
+        let attached = |unit, reply| domains.attached(unit, 0x20, named, reply);
+        let given = |unit, did| {
+            Ok(Domain {
+                handle: named,
+                unit,
+                rid: 0x20,
+                did,
+            })
+        };
+        assert_eq!(attached(unit, [named, 4]), given(unit, 4));
+        assert_eq!(
+            attached(unit + 1, [named, REPLAYED.did]),
+            given(unit + 1, REPLAYED.did),
+            "domain IDs are each unit's own"
         );
-        assert_eq!(fake.blocked, [REPLAYED.handle + 1]);
+        for reply in [
+            [REPLAYED.handle, 4],
+            [named + 1, 4],
+            [0, 4],
+            [named, 0],
+            [named, REPLAYED.did],
+        ]
+        {
+            assert_eq!(attached(unit, reply), Err(Fault::Malformed), "{reply:?}");
+        }
     }
 
     #[test]
@@ -738,12 +931,13 @@ mod tests
             })
             .unwrap();
         remaps.set(RemapEntry { handle: 4, ..entry }).unwrap();
-        assert_eq!(remaps.entries().len(), 2);
-        assert_eq!(remaps.entries()[0].vector, 0x41);
+        assert_eq!(remaps.entry(2), None);
+        assert_eq!(remaps.entry(0).map(|e| e.vector), Some(0x41));
         remaps.clear(4);
-        assert_eq!(remaps.entries().len(), 1);
+        assert!(remaps.entry(0).is_some());
+        assert_eq!(remaps.entry(1), None);
         assert_eq!(remaps.take_table(), Some(9));
-        assert_eq!(remaps.entries(), []);
+        assert_eq!(remaps.entry(0), None);
         assert_eq!(remaps.table(), None);
     }
 

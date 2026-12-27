@@ -48,7 +48,7 @@ use ipc::vfsd_labels::{MAX_MOUNT_PATH, MountRole, SessionId, VfsdOp};
 use ipc::{IpcMessage, blk_labels, ns_labels};
 use lock::Locked;
 use namespace_protocol::client::readdir_reply;
-use namespace_protocol::driver::{self as fs_driver, DriverOp};
+use namespace_protocol::driver::{self as fs_driver, DriverOp, Holder};
 use namespace_protocol::{NodeOp, NodeRequest, NsError};
 use root_backend::{Mount, VfsdRootBackend};
 use worker_pool::WorkerPool;
@@ -798,7 +798,9 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
 /// The namespace request the fs-driver protocol's table admitted as
 /// `admitted`. A request of another operation (`FS_*`), which only a
 /// filesystem driver serves, is answered `fs_errors::UNKNOWN_OPCODE` with its
-/// caps deleted, and is `None`.
+/// caps deleted, and is `None`. So is an `NS_STAT` on an open cap, answered
+/// [`fs_driver::dead_open`]: vfsd keeps no opens, so the badge names none, and
+/// its id is not a node's.
 ///
 /// The gate deletes the caps of a request it refuses and no `NS_*` row
 /// admits one, so with the deletion here a caller cannot fill vfsd's
@@ -808,12 +810,14 @@ pub(crate) fn node_request<'m>(
     reply: &mut Reply,
 ) -> Option<NodeRequest<'m>>
 {
-    if let DriverOp::Node(op) = admitted.op()
+    let refusal = match (admitted.op(), fs_driver::holder(admitted))
     {
-        return Some(NodeRequest::new(op, admitted));
-    }
+        (DriverOp::Node(_), Holder::Open(..)) => fs_driver::dead_open(admitted.label()),
+        (DriverOp::Node(op), _) => return Some(NodeRequest::new(op, admitted)),
+        _ => ipc::fs_errors::UNKNOWN_OPCODE,
+    };
     delete_caps(admitted.caps());
-    reply.set_status(ipc::fs_errors::UNKNOWN_OPCODE);
+    reply.set_status(refusal);
     None
 }
 

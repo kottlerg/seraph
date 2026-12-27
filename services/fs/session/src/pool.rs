@@ -254,6 +254,19 @@ pub struct Frame
     pub words: [u64; 2],
 }
 
+/// What a read can do next toward the page it lends
+/// ([`SessionPool::lend_step`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LendStep
+{
+    /// Record this page, a zeroed one: the session has room for the record
+    /// until its pool's next change.
+    Hold(Frame),
+    /// Have a page granted, and ask again with it: the session has room for
+    /// the record and keeps no page.
+    Take,
+}
+
 /// Fibonacci hashing of `id` onto a table of `heads` heads, a power of two.
 /// Ids are the pool's own counter, which no client chooses.
 fn bucket(id: u64, heads: usize) -> usize
@@ -735,7 +748,7 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
     /// Whether the session `session` names has room for a held page's record
     /// without a page more.
     #[must_use]
-    pub fn room_for_held(&self, session: Link) -> bool
+    pub(crate) fn room_for_held(&self, session: Link) -> bool
     {
         self.find_slots(session, 1).is_some()
     }
@@ -1124,11 +1137,55 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
         None
     }
 
-    /// Whether the open `open` holds fewer than `limit` pages.
-    #[must_use]
-    pub fn holds_fewer_than(&self, open: Link, limit: u64) -> bool
+    /// What a read on the open `open`, which holds at most `limit` pages, does
+    /// next: record the page it lends, which is `granted`, a zeroed page
+    /// granted for this read, or else the one the session keeps
+    /// ([`Self::keep`]), taken from it and zeroed; or have one granted.
+    ///
+    /// The caller records the page a [`LendStep::Hold`] names before anything
+    /// else changes the pool, so that [`Self::hold`] finds the room this found.
+    /// Whenever the pool may have changed since, as while a page was granted,
+    /// it asks again.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::hold`]; `granted` is the caller's still, and the kept page
+    /// the session's.
+    pub fn lend_step(
+        &mut self,
+        open: Link,
+        limit: u64,
+        granted: Option<Frame>,
+    ) -> Result<LendStep, PoolError>
     {
-        self.word(open, O_HELD_COUNT) < limit
+        if self.open(self.word(open, O_ID)) != Some(open)
+        {
+            return Err(PoolError::Gone);
+        }
+        let session = self.session_of(open).ok_or(PoolError::Gone)?;
+        if self.word(open, O_HELD_COUNT) >= limit
+        {
+            return Err(PoolError::Full);
+        }
+        if !self.room_for_held(session)
+        {
+            return Err(PoolError::NeedPage);
+        }
+        if let Some(frame) = granted
+        {
+            return Ok(LendStep::Hold(frame));
+        }
+        let Some(frame) = self.take_kept(session)
+        else
+        {
+            return Ok(LendStep::Take);
+        };
+        // What an earlier read lent goes before the page is anyone's again.
+        if let Some(page) = self.store.page_mut(frame.page)
+        {
+            page.0 = [0; PAGE_WORDS];
+        }
+        Ok(LendStep::Hold(frame))
     }
 
     // ── kept page ────────────────────────────────────────────────────────
@@ -1570,7 +1627,8 @@ mod tests
         p.hold(o, held(2), 2).unwrap();
         assert_eq!(p.hold(o, held(3), 2), Err(PoolError::Full));
         assert_eq!(p.held(o), vec![held(2), held(1)]);
-        assert!(!p.holds_fewer_than(o, 2) && p.holds_fewer_than(o, 3));
+        assert_eq!(p.lend_step(o, 2, None), Err(PoolError::Full));
+        assert_eq!(p.lend_step(o, 3, None), Ok(LendStep::Take));
         assert_eq!(p.unhold(o, |h| h.cookie == 2), Some((held(2), None)));
         assert!(p.unhold(o, |h| h.cookie == 2).is_none());
         assert_eq!(p.held(o), vec![held(1)]);
@@ -1769,6 +1827,66 @@ mod tests
         assert!(p.unhold(opens[0], |_| true).is_none());
         assert!(p.room_for_held(s));
         p.new_open(s, fields(1)).unwrap();
+    }
+
+    // Defect caught: a read that records its page in room it found before
+    // another thread's close took that room, so it is refused with no page
+    // more asked for.
+    #[test]
+    fn a_read_asks_for_room_again_after_a_close_took_it()
+    {
+        let mut p = pool(4);
+        let s = p.new_session(0, frame(0), 1, 2).unwrap();
+        let first: Vec<Link> = (0..OPENS_PER_PAGE)
+            .map(|_| p.new_open(s, fields(1)).unwrap())
+            .collect();
+        p.add_page(s, 1, frame(1)).unwrap();
+        p.new_open(s, fields(2)).unwrap();
+        // The first page is full and the second has room: the read has a page
+        // granted, and the close of node 2 takes the second page meanwhile.
+        assert_eq!(p.lend_step(first[0], 4, None), Ok(LendStep::Take));
+        p.remove_opens_where(|f| f.node == 2, |_, _| ());
+        assert_eq!(p.take_freed(), Some(freed(1)));
+        let page = held(9);
+        assert_eq!(p.hold(first[0], page, 4), Err(PoolError::NeedPage));
+        assert_eq!(
+            p.lend_step(first[0], 4, Some(page.frame)),
+            Err(PoolError::NeedPage)
+        );
+        p.add_page(s, 2, frame(2)).unwrap();
+        assert_eq!(
+            p.lend_step(first[0], 4, Some(page.frame)),
+            Ok(LendStep::Hold(page.frame))
+        );
+        p.hold(first[0], page, 4).unwrap();
+        assert_eq!(p.held(first[0]), vec![page]);
+    }
+
+    // Defect caught: a kept page lent with an earlier read's bytes in it, or
+    // taken from the session by a read that is refused or has a page.
+    #[test]
+    fn a_read_takes_the_kept_page_zeroed_and_only_when_it_records_it()
+    {
+        let mut p = pool(3);
+        let s = p.new_session(0, frame(0), 1, 2).unwrap();
+        let open = p.new_open(s, fields(1)).unwrap();
+        p.store_mut().page_mut(1).unwrap().0 = [7; PAGE_WORDS];
+        assert!(p.keep(s, freed(1)));
+        assert_eq!(p.lend_step(open, 0, None), Err(PoolError::Full));
+        assert_eq!(p.lend_step(s, 1, None), Err(PoolError::Gone));
+        assert_eq!(
+            p.lend_step(open, 1, Some(freed(2))),
+            Ok(LendStep::Hold(freed(2)))
+        );
+        assert_eq!(
+            p.lend_step(open, 1, None),
+            Ok(LendStep::Hold(freed(1))),
+            "the kept page"
+        );
+        assert_eq!(p.store().page(1).unwrap().0, [0; PAGE_WORDS]);
+        assert_eq!(p.lend_step(open, 1, None), Ok(LendStep::Take));
+        assert!(p.remove_open(open, |_, _| ()));
+        assert_eq!(p.lend_step(open, 1, None), Err(PoolError::Gone));
     }
 
     #[test]

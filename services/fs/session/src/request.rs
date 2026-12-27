@@ -12,7 +12,10 @@
 //! Each step takes the driver's sessions under their lock, and unlocks them
 //! for each memmgr call, which only the thread holding the driver lock makes:
 //! so a session's charge-only handle outlives the call, since only that
-//! thread ends a session. Each returns the `fs_errors` code the driver
+//! thread ends a session. Another thread of the driver can close opens
+//! meanwhile (`Sessions::close_nodes_where`), and a page of records leaves its
+//! session with the last of them, so a step looks for its record's room again
+//! once it has the sessions back. Each returns the `fs_errors` code the driver
 //! answers when it refuses, and leaves the reply to the driver; every cap a
 //! refused step took is deleted by it. The endpoint every badged cap is
 //! minted on is an argument, so the steps hold none of the driver's endpoints, and each
@@ -233,8 +236,9 @@ pub fn record_open<I: PageSource>(
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .open_in_session(session, open.node_id);
-        // Asked again after a page is added: only this thread records an
-        // open, so the second try finds the added page's room.
+        // Asked again after a page is added: only this thread records, and a
+        // page no record was in stays, so the second try finds the added
+        // page's room.
         match recorded
         {
             Ok(id) => return Ok(id),
@@ -305,9 +309,10 @@ pub const fn refusal_code(refusal: SessionRefusal) -> u64
 /// [`crate::lent::reply`] takes.
 ///
 /// The page is the one the session keeps, or else one memmgr charges through
-/// the session's handle, asked for with the sessions unlocked. `fill` runs
-/// with the sessions locked, so it takes no lock that is held while the
-/// sessions are locked.
+/// the session's handle, asked for with the sessions unlocked. The room for
+/// its record is found, and the page filled and recorded, in one hold of the
+/// sessions' lock: `fill` runs with the sessions locked, so it takes no lock
+/// that is held while the sessions are locked.
 ///
 /// # Errors
 /// The `fs_errors` code to answer, nothing then held: `fill`'s own;
@@ -328,36 +333,47 @@ pub fn lend_page<I: PageSource>(
         return Err(ipc::fs_errors::TOO_MANY_OPEN);
     }
     let lock = || sessions.lock().unwrap_or_else(PoisonError::into_inner);
-    let from = loop
+    // The page granted for this read, once memmgr gave one.
+    let mut granted = None;
+    // Asks once more after each memmgr call, at most twice: the page is
+    // granted once, and a record page added stays until this read records in
+    // it, as in `record_open`.
+    loop
     {
         let mut locked = lock();
-        let session = locked.session_of(open);
-        match (locked.lend_from(open), session)
+        match locked.lend_from(open, granted)
         {
-            (Ok(from), _) => break from,
-            (Err(refusal), Some(session)) =>
+            Ok(LendFrom::Page(frame)) =>
+            {
+                return locked.lend(open, cookie, frame, fill).map_err(refusal_code);
+            }
+            Ok(LendFrom::Memmgr(handle)) =>
             {
                 drop(locked);
-                // Asked again after a page is added: only this thread records
-                // a page, so the second try finds the added page's room.
-                take_page(session, refusal, sessions).map_err(refusal_code)?;
+                // As in `take_page`, the handle outlives the call.
+                // SAFETY: current_ipc_buf is this thread's registered IPC buffer.
+                let grant =
+                    unsafe { charged::request_page(handle, std::os::seraph::current_ipc_buf()) }?;
+                granted = Some(lock().map_lent(grant).map_err(refusal_code)?);
             }
-            (Err(refusal), None) => return Err(refusal_code(refusal)),
+            Err(refusal) =>
+            {
+                let session = locked.session_of(open);
+                drop(locked);
+                let added = session
+                    .ok_or(refusal)
+                    .and_then(|session| take_page(session, refusal, sessions));
+                if let Err(refusal) = added
+                {
+                    if let Some(frame) = granted
+                    {
+                        lock().take_unlent(open, frame);
+                    }
+                    return Err(refusal_code(refusal));
+                }
+            }
         }
-    };
-    let frame = match from
-    {
-        LendFrom::Kept(frame) => frame,
-        LendFrom::Memmgr(handle) =>
-        {
-            // As in `take_page`, the handle outlives the call.
-            // SAFETY: current_ipc_buf is this thread's registered IPC buffer.
-            let grant =
-                unsafe { charged::request_page(handle, std::os::seraph::current_ipc_buf()) }?;
-            lock().map_lent(grant).map_err(refusal_code)?
-        }
-    };
-    lock().lend(open, cookie, frame, fill).map_err(refusal_code)
+    }
 }
 
 /// The two caps of a new session's liveness Notification: the parent the

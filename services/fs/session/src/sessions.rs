@@ -24,10 +24,11 @@ use namespace_protocol::{NodeId, OpenRef};
 
 use crate::charged::{self, Grant, PageWindow};
 use crate::lent::{Lent, LentBytes, PAGES_PER_OPEN};
-use crate::page::{PAGE_WORDS, Page, PageStore};
+use crate::page::{Page, PageStore};
 use crate::paged::PageSource;
 use crate::pool::{
-    Frame, HeldPage, Link, OPEN_STATE_WORDS, OpenFields, PoolError, SessionFields, SessionPool,
+    Frame, HeldPage, LendStep, Link, OPEN_STATE_WORDS, OpenFields, PoolError, SessionFields,
+    SessionPool,
 };
 
 /// Whether every copy outside the driver of the liveness cap whose parent
@@ -526,38 +527,33 @@ impl<I: PageSource> Sessions<I>
 
     // ── lent pages ───────────────────────────────────────────────────────
 
-    /// What a read on the open `open` needs before it can lend a page: room
-    /// for the page's record, and the page.
+    /// Where the page a read on the open `open` lends comes from, once the
+    /// page's record has room: `granted`, which [`Self::map_lent`] mapped for
+    /// this read, or else the page the session keeps, or memmgr. A page it
+    /// answers is lent ([`Self::lend`]) in the same hold of the sessions'
+    /// lock, so nothing takes the room between
+    /// ([`SessionPool::lend_step`]).
     ///
     /// # Errors
     ///
     /// `Gone` when the open is not live, `Spent` when it holds
     /// [`PAGES_PER_OPEN`] pages, and `NeedPage` when its session's pages have
-    /// no room for the record.
-    pub(crate) fn lend_from(&mut self, open: OpenRef) -> Result<LendFrom, SessionRefusal>
+    /// no room for the record; `granted` is then the caller's still.
+    pub(crate) fn lend_from(
+        &mut self,
+        open: OpenRef,
+        granted: Option<Frame>,
+    ) -> Result<LendFrom, SessionRefusal>
     {
         let l = self.sessions.open(open.0).ok_or(SessionRefusal::Gone)?;
         let session = self.sessions.session_of(l).ok_or(SessionRefusal::Gone)?;
-        if !self.sessions.holds_fewer_than(l, PAGES_PER_OPEN)
-        {
-            return Err(SessionRefusal::Spent);
-        }
         let handle = self.sessions.session_fields(session).charge_cap;
-        if !self.sessions.room_for_held(session)
+        match self.sessions.lend_step(l, PAGES_PER_OPEN, granted)
         {
-            return Err(SessionRefusal::NeedPage(handle));
+            Ok(LendStep::Hold(frame)) => Ok(LendFrom::Page(frame)),
+            Ok(LendStep::Take) => Ok(LendFrom::Memmgr(handle)),
+            Err(e) => Err(pool_refusal(e, || handle)),
         }
-        let Some(frame) = self.sessions.take_kept(session)
-        else
-        {
-            return Ok(LendFrom::Memmgr(handle));
-        };
-        // What an earlier read lent goes before the page is anyone's again.
-        if let Some(page) = self.sessions.store_mut().page_mut(frame.page)
-        {
-            page.0 = [0; PAGE_WORDS];
-        }
-        Ok(LendFrom::Kept(frame))
     }
 
     /// The frame of `grant`, a page memmgr granted a read, mapped in the
@@ -603,14 +599,21 @@ impl<I: PageSource> Sessions<I>
         let lent = self.fill_and_hold(open, cookie, frame, fill);
         if !matches!(lent, Ok(Some(_)))
         {
-            // No cap on the page left the driver.
-            match self.sessions.open(open.0)
-            {
-                Some(l) => self.keep_or_release(l, frame),
-                None => release_frame(self.sessions.store_mut(), frame),
-            }
+            self.take_unlent(open, frame);
         }
         lent
+    }
+
+    /// Take back `frame`, a page a read on the open `open` did not lend, no
+    /// cap on which left the driver: kept for the session's next read, or
+    /// given back to memmgr.
+    pub(crate) fn take_unlent(&mut self, open: OpenRef, frame: Frame)
+    {
+        match self.sessions.open(open.0)
+        {
+            Some(l) => self.keep_or_release(l, frame),
+            None => release_frame(self.sessions.store_mut(), frame),
+        }
     }
 
     /// [`Self::lend`], the page left to the caller when it is not held.
@@ -657,8 +660,9 @@ impl<I: PageSource> Sessions<I>
 /// Where the page a read lends comes from.
 pub(crate) enum LendFrom
 {
-    /// The page the session kept, zeroed.
-    Kept(Frame),
+    /// This page, zeroed: the one granted for the read, or the one the
+    /// session kept.
+    Page(Frame),
     /// memmgr, charged through this handle, the session's
     /// ([`charged::request_page`]).
     Memmgr(u64),

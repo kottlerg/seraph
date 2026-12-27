@@ -20,10 +20,11 @@
 //! - a session keeps at most one page beside those of its records, given back
 //!   once, when it is taken, when every kept page is freed, or at its end;
 //! - the bounds: the slots a session's pages free are those its records leave
-//!   (`room_for_held`), an open holds at most the limit its `hold` names, an
-//!   id is never given twice nor past the counter, and the index keeps between
-//!   half and twice a head per record, at least [`MIN_HEADS`], or longer
-//!   chains when its source refuses a doubling.
+//!   (`room_for_held`), a read is told to record its page exactly when the
+//!   record has room (`lend_step`), an open holds at most the limit its `hold`
+//!   names, an id is never given twice nor past the counter, and the index
+//!   keeps between half and twice a head per record, at least [`MIN_HEADS`],
+//!   or longer chains when its source refuses a doubling.
 //!
 //! A page is added to a session only on [`PoolError::NeedPage`], as the
 //! module docs ask, and the pages a removal frees are taken right after it.
@@ -32,8 +33,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::paged::test_source::BoxSource;
 use crate::pool::{
-    Frame, HeldPage, ID_BITS, Link, MAX_PAGES, MIN_HEADS, OPEN_STATE_WORDS, OpenFields, PAGE_WORDS,
-    Page, PageStore, PoolError, SLOTS_PER_PAGE, SessionFields, SessionPool,
+    Frame, HeldPage, ID_BITS, LendStep, Link, MAX_PAGES, MIN_HEADS, OPEN_STATE_WORDS, OpenFields,
+    PAGE_WORDS, Page, PageStore, PoolError, SLOTS_PER_PAGE, SessionFields, SessionPool,
 };
 
 /// Pages the store maps for sessions, numbered from 0; [`TOP_PAGE`] besides.
@@ -475,6 +476,10 @@ impl Run
                     .remove_open(link, |_, _| panic!("a page of a session"))
             );
             assert_eq!(self.pool.hold(link, page, MAX_LIMIT), Err(PoolError::Gone));
+            assert_eq!(
+                self.pool.lend_step(link, MAX_LIMIT, None),
+                Err(PoolError::Gone)
+            );
             assert_eq!(self.pool.unhold(link, |_| true), None);
         }
         if let Some(oi) = self.rng.index(self.opens.len())
@@ -548,6 +553,8 @@ impl Run
         o.fields = fields;
     }
 
+    /// Lend a page as a read does: granted for it, or the one its session
+    /// keeps, or one it is told to have granted.
     fn hold(&mut self)
     {
         let Some(oi) = self.rng.index(self.opens.len())
@@ -567,26 +574,42 @@ impl Run
             let o = nth(&self.opens, oi);
             (o.link, o.session, o.held.len())
         };
+        let granted = (self.rng.below(2) == 0).then_some(page.frame);
         let si = self.session_at(sid);
         let full = self.free_slots(si) == 0;
-        let mut got = self.pool.hold(link, page, limit);
+        let mut step = self.pool.lend_step(link, limit, granted);
         if u64::try_from(count).unwrap() >= limit
         {
-            assert_eq!(got, Err(PoolError::Full));
+            assert_eq!(step, Err(PoolError::Full));
+            assert_eq!(self.pool.hold(link, page, limit), Err(PoolError::Full));
             return;
         }
         if full
         {
-            assert_eq!(got, Err(PoolError::NeedPage));
+            assert_eq!(step, Err(PoolError::NeedPage));
+            assert_eq!(self.pool.hold(link, page, limit), Err(PoolError::NeedPage));
             let Some((no, frame)) = self.fresh_page()
             else
             {
                 return;
             };
             self.add_page(si, no, frame);
-            got = self.pool.hold(link, page, limit);
+            step = self.pool.lend_step(link, limit, granted);
         }
-        assert_eq!(got, Ok(()));
+        let kept = match granted
+        {
+            Some(_) => None,
+            None => nth_mut(&mut self.sessions, si).kept.take(),
+        };
+        let want = granted.or(kept).map_or(LendStep::Take, LendStep::Hold);
+        assert_eq!(step, Ok(want));
+        if let Some(frame) = kept
+        {
+            let zeroed = self.pool.store().page(frame.page).unwrap();
+            assert!(zeroed.0.iter().all(|&w| w == 0));
+            self.recycle(frame);
+        }
+        assert_eq!(self.pool.hold(link, page, limit), Ok(()));
         nth_mut(&mut self.opens, oi).held.insert(0, page);
     }
 

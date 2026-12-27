@@ -35,6 +35,7 @@
 //! yields a death entry: a readiness taken before another thread claimed the
 //! mount finds nothing to act on.
 
+use namespace_protocol::NodeId;
 use root_backend::{MAX_MOUNTS, Mount, RestartError, VfsdRootBackend};
 use syscall_abi::WAIT_SET_MAX_MEMBERS;
 
@@ -45,9 +46,6 @@ use crate::partition::{self, DiskState};
 /// handle, whose bit 63 the kernel keeps clear, so no queue's badge is this
 /// one.
 const CLASS_WATCH_BADGE: u64 = u64::MAX;
-
-/// The root mount's node in the tree (`VfsdRootBackend::find` of `/`).
-pub const ROOT_NODE: u32 = 0;
 
 /// The process exit code vfsd ends with when its root filesystem is lost.
 const EXIT_ROOT_LOST: i32 = 1;
@@ -226,7 +224,7 @@ fn held_ordinal(rt: &VfsdRuntime, disk: usize) -> Option<u64>
 fn driver_died(rt: &'static VfsdRuntime, queue: u64, ipc_buf: *mut u64)
 {
     let taken = take_death(rt, &mut rt.root_backend.lock(), queue);
-    let Some((idx, mount, reason, after)) = taken
+    let Some((node, mount, reason, after)) = taken
     else
     {
         return;
@@ -239,7 +237,7 @@ fn driver_died(rt: &'static VfsdRuntime, queue: u64, ipc_buf: *mut u64)
                 warn: "fs driver died, disk_index={} exit_reason={reason:#x}",
                 mount.disk
             );
-            crate::restart::restart_mount(rt, idx, &mount, ipc_buf);
+            crate::restart::restart_mount(rt, node, &mount, ipc_buf);
         }
         AfterDeath::TearDown =>
         {
@@ -248,7 +246,7 @@ fn driver_died(rt: &'static VfsdRuntime, queue: u64, ipc_buf: *mut u64)
                 mount.disk
             );
             crate::teardown_dead_mount(rt, &mount, ipc_buf);
-            crate::finish_unmount(rt, idx, ipc_buf);
+            crate::finish_unmount(rt, node);
         }
     }
     probe_disk(rt, mount.disk, ipc_buf);
@@ -265,24 +263,24 @@ fn take_death(
     rt: &VfsdRuntime,
     backend: &mut VfsdRootBackend,
     queue: u64,
-) -> Option<(u32, Mount, u64, AfterDeath)>
+) -> Option<(NodeId, Mount, u64, AfterDeath)>
 {
-    let idx = backend.find_mounted(|m| m.death_queue == queue)?;
+    let node = backend.find_mounted(|m| m.death_queue == queue)?;
     let reason = syscall::event_try_recv(queue).ok()?;
-    if idx == ROOT_NODE
+    if node == NodeId::ROOT
     {
         root_lost(format_args!("driver exit reason {reason:#x}"));
     }
-    match backend.begin_restart(idx, crate::restart::now_ns())
+    match backend.begin_restart(node, crate::restart::now_ns())
     {
         Ok(mount) =>
         {
             rt.watch.remove(backend, mount.death_queue);
-            Some((idx, mount, reason, AfterDeath::Restart))
+            Some((node, mount, reason, AfterDeath::Restart))
         }
-        Err(RestartError::BudgetSpent) => begin_claim(rt, backend, idx)
+        Err(RestartError::BudgetSpent) => begin_claim(rt, backend, node)
             .ok()
-            .map(|mount| (idx, mount, reason, AfterDeath::TearDown)),
+            .map(|mount| (node, mount, reason, AfterDeath::TearDown)),
         // `find_mounted` found the mount crossed in this hold, below the root.
         Err(RestartError::Root | RestartError::NotMounted | RestartError::InProgress) => None,
     }
@@ -307,9 +305,9 @@ fn disk_lost(rt: &VfsdRuntime, disk: usize, ipc_buf: *mut u64)
         return;
     };
     std::os::seraph::log!(warn: "disk removed, ordinal={ordinal}");
-    while let Some((idx, mount)) = claim(rt, |m| m.disk == disk)
+    while let Some((node, mount)) = claim(rt, |m| m.disk == disk)
     {
-        crate::force_unmount(rt, idx, &mount, ipc_buf);
+        crate::force_unmount(rt, node, &mount, ipc_buf);
     }
     crate::grants::forget_disk(rt, disk);
 }
@@ -335,9 +333,9 @@ pub fn unmount_if_removed(
     // The disk is matched too: once another remover ended the mount, a later
     // mount's death queue may reuse the handle.
     if removed
-        && let Some((idx, mount)) = claim(rt, |m| m.disk == disk && m.death_queue == death_queue)
+        && let Some((node, mount)) = claim(rt, |m| m.disk == disk && m.death_queue == death_queue)
     {
-        crate::force_unmount(rt, idx, &mount, ipc_buf);
+        crate::force_unmount(rt, node, &mount, ipc_buf);
     }
     removed
 }
@@ -352,7 +350,7 @@ pub fn disk_removed(rt: &VfsdRuntime, disk: usize) -> bool
 /// Claim the first mount lookups cross whose record `matches` ([`begin_claim`]
 /// in one hold of the `root_backend` lock). `None` when no such mount is
 /// left. The root mount is never claimed: its loss ends vfsd.
-pub fn claim(rt: &VfsdRuntime, matches: impl Fn(&Mount) -> bool) -> Option<(u32, Mount)>
+pub fn claim(rt: &VfsdRuntime, matches: impl Fn(&Mount) -> bool) -> Option<(NodeId, Mount)>
 {
     claim_in(rt, &mut rt.root_backend.lock(), matches)
 }
@@ -362,41 +360,43 @@ fn claim_in(
     rt: &VfsdRuntime,
     backend: &mut VfsdRootBackend,
     matches: impl Fn(&Mount) -> bool,
-) -> Option<(u32, Mount)>
+) -> Option<(NodeId, Mount)>
 {
-    let idx = backend.find_mounted(matches)?;
-    if idx == ROOT_NODE
+    let node = backend.find_mounted(matches)?;
+    if node == NodeId::ROOT
     {
         root_lost(format_args!("disk removed"));
     }
-    begin_claim(rt, backend, idx).ok().map(|mount| (idx, mount))
+    begin_claim(rt, backend, node)
+        .ok()
+        .map(|mount| (node, mount))
 }
 
-/// Begin the removal of the mount at node `idx` and take its death queue
+/// Begin the removal of the mount at `node` and take its death queue
 /// out of the set, in the hold `backend` of the `root_backend` lock: the
 /// claim every remover makes.
 pub fn begin_claim(
     rt: &VfsdRuntime,
     backend: &mut VfsdRootBackend,
-    idx: u32,
+    node: NodeId,
 ) -> Result<Mount, root_backend::UnmountError>
 {
-    let mount = backend.begin_unmount(idx)?;
+    let mount = backend.begin_unmount(node)?;
     rt.watch.remove(backend, mount.death_queue);
     Ok(mount)
 }
 
-/// Restore the mount at node `idx`, whose removal its claimer abandons, and
+/// Restore the mount at `node`, whose removal its claimer abandons, and
 /// put its death queue `death_queue` back in the set, in the hold `backend`.
 /// Returns whether a removal was under way to restore.
 pub fn restore_claim(
     rt: &VfsdRuntime,
     backend: &mut VfsdRootBackend,
-    idx: u32,
+    node: NodeId,
     death_queue: u64,
 ) -> bool
 {
-    let restored = backend.restore_mount(idx);
+    let restored = backend.restore_mount(node);
     if restored && !rt.watch.add(backend, death_queue)
     {
         std::os::seraph::log!(error: "the kept mount's driver is no longer observed");

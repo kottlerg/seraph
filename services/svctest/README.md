@@ -1549,14 +1549,18 @@ unmounted, `/data/owners` is vfsd's empty synthetic directory: `/data/owners/svc
 though the root volume of the services image carries a decoy copy of it, no spelling of the file's
 path that the root volume's FAT driver would match (another case, a trailing dot) resolves, and
 `/data` lists `machine` beside `owners`. A `MOUNT` of the free data partition at `/data`,
-`/data/machine` and `/data/machine/log` is refused `TABLE_FULL`. The phases then mount the data
+`/data/machine` and `/data/machine/log`, and at paths that spell `data`, `owners` or `machine` in
+another case or with a trailing dot, is refused `TABLE_FULL`. The phases then mount the data
 partition over `/system/config/svcmgr/tests`, the root filesystem's directory of svctest's own
-recipe, read `svctest/large.bin` there, and after unmounting it read
-`/system/config/svcmgr/tests/svctest.svc` through the fall-through again. The `vfsd_driver_death`
-phase holds `/data/owners/svctest/large.bin` open and kills the data mount's fs driver (found by its
-name `fatfs:/data/owners`) through a debug attach `RESTART_BURST` times; the first time a worker
-thread ends the driver with exit code 43 and its main thread then exits with 44
-(`phases/thread_exits.rs`), and vfsd's line about the death must carry the reason of code 43, the
+recipe, read `svctest/large.bin` there, find the root filesystem's directory under it by no other
+spelling and `tests` listed once beside `services`, and after unmounting it read
+`/system/config/svcmgr/tests/svctest.svc` through the fall-through again. Last, they mount it at
+`/svctest-unbacked/dir/data`, below directories the root filesystem lacks, which list the mount
+alone and are not found once it is unmounted. The `vfsd_driver_death` phase holds
+`/data/owners/svctest/large.bin` open and kills the data mount's fs driver (found by its name
+`fatfs:/data/owners`) through a debug attach `RESTART_BURST` times; the first time a worker thread
+ends the driver with exit code 43 and its main thread then exits with 44 (`phases/thread_exits.rs`),
+and vfsd's line about the death must carry the reason of code 43, the
 process's, which procmgr's relay gives. Each time vfsd restarts the driver, a new
 `fatfs:/data/owners` is listed, the file reads again by its path and is never not found, and the
 open file is stale. A session of the `operator` profile, opened before the first kill, finds `files`

@@ -415,12 +415,13 @@ mod tests
         {
             panic!("vfsd-gpt refused the header at LBA {lba}");
         };
-        let scan = vfsd_gpt::collect_partitions(&header, |lba, buf| {
+        let mut list = vfsd_gpt::PartitionList::reserve().unwrap();
+        let read = vfsd_gpt::collect_partitions(&header, &mut list, |lba, buf| {
             buf.copy_from_slice(block(disk, block_size, lba));
             true
         });
-        assert_eq!(scan.stop, None);
-        scan.entries
+        assert_eq!(read, Ok(()));
+        list.into_entries()
     }
 
     #[test]
@@ -480,7 +481,9 @@ mod tests
             // accepted.
             let blocks = disk.len() as u64 / block_size;
             let read = |disk: &[u8]| {
-                vfsd_gpt::read_gpt(usize::try_from(block_size).unwrap(), blocks, |lba, buf| {
+                let list = vfsd_gpt::PartitionList::reserve().unwrap();
+                let size = usize::try_from(block_size).unwrap();
+                vfsd_gpt::read_gpt(size, blocks, list, |lba, buf| {
                     buf.copy_from_slice(block(disk, block_size, lba));
                     true
                 })
@@ -488,12 +491,12 @@ mod tests
             };
             let primary = read(&disk);
             assert_eq!(primary.copy, vfsd_gpt::GptCopy::Primary, "{block_size}");
-            assert_eq!(primary.scan.entries, expected, "{block_size}");
+            assert_eq!(primary.entries, expected, "{block_size}");
             let mut damaged = disk.clone();
             damaged[usize::try_from(block_size).unwrap() + 16] ^= 1;
             let backup = read(&damaged);
             assert_eq!(backup.copy, vfsd_gpt::GptCopy::Backup, "{block_size}");
-            assert_eq!(backup.scan.entries, expected, "{block_size}");
+            assert_eq!(backup.entries, expected, "{block_size}");
 
             // The second entry's name, in UTF-16LE, zero-padded.
             let entries = block(&disk, block_size, 2);

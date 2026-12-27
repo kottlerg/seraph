@@ -50,7 +50,6 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use super::budget;
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use syscall_abi::{
     CAP_INFO_THREAD_STATE, EXIT_FAULT_BASE, EXIT_KILLED, FAULT_CLASS_EXCEPTION, FAULT_CLASS_UPCALL,

@@ -585,10 +585,14 @@ A process's end has three parts, each on the threads that can afford it (`src/en
 top of the fair class, and the thread is back at `PROCMGR_PRIORITY` before it calls memmgr, posts an
 end, or takes a lock (`process::at_release_priority`). At procmgr's own level a client's million
 capabilities would keep every thread below it off a CPU, the only one of a one-CPU machine, for as
-long as their release takes. In the fair class the release gives way to every service of the levels
-above and shares the CPU with the rest. So under load an ended process's memory comes back, and its
-end is posted, later: the release waits while threads of the strict-priority class keep every CPU,
-as memmgr's compression worker at the same level does
+long as their release takes, one release after another. In the fair class the release gives way to
+every service of the levels above, and shares the CPU with the rest, between its syscalls. It does
+so there only: the release of the `CSpace`, whose length the client chose, is one syscall, which the
+kernel does not preempt
+([core/kernel/docs/scheduler.md](../../core/kernel/docs/scheduler.md) § Kernel-Mode Preemption
+Points), so a service woken on that CPU waits for the rest of it. So under load an ended process's
+memory comes back, and its end is posted, later: the release waits while threads of the
+strict-priority class keep every CPU, as memmgr's compression worker at the same level does
 ([core/kernel/docs/scheduler.md](../../core/kernel/docs/scheduler.md) § Priority Authority). Only a
 service the image trusts gets a band that reaches that class. The caps of a crash service that is
 gone are released the same way, on the crash decliner's thread (§ Concurrency).

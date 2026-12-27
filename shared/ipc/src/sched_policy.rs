@@ -74,9 +74,10 @@ pub const PROCMGR_PRIORITY: u8 = 27;
 /// A procmgr thread while it releases the kernel objects and capabilities of
 /// an ended process, or of a crash service that is gone, whose number their
 /// client chose: the top of the fair class, the level of memmgr's compression
-/// worker ([`MEMMGR_WORKER_PRIORITY`]), so the release takes no time a service
-/// above needs, is never starved by a fair thread, and shares the CPU with
-/// both (services/procmgr/README.md § Process Ends).
+/// worker ([`MEMMGR_WORKER_PRIORITY`]), so between two of its syscalls the
+/// release gives way to every service above, is never starved by a fair
+/// thread, and shares the CPU with both. A service woken during one of them
+/// waits for its end (services/procmgr/README.md § Process Ends).
 pub const PROCMGR_RELEASE_PRIORITY: u8 = 20;
 
 /// init's log-mediator thread (init-logd). Above every log producer

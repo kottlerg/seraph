@@ -135,7 +135,7 @@ registers the partition bound with the virtio-blk instance of the disk
 that holds it, spawns a fatfs driver, sends `FS_MOUNT` (see
 [services/fs/docs/fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md))
 to validate the BPB, stores the mount's record (the driver's caps and
-the partition cap; see
+the grant cap of the partition, whose own cap went to the driver; see
 [`namespace-composition.md`](namespace-composition.md#mount-record)
 § Mount record) in `VfsdRootBackend`, and replies with a badged SEND on
 the new filesystem's namespace endpoint addressing its root. A mount
@@ -217,6 +217,10 @@ holding `MAX_MOUNTS` (1023) mounts, or `MAX_NODES` (4096) nodes of which too few
 ([`namespace-composition.md`](namespace-composition.md#synthetic-root-state)), or no memory to grow
 the tree).
 
+A mount path is the list of its non-empty components: `/data/owners`, `data/owners` and
+`/data//owners/` are one path, which vfsd takes in the first spelling, so a storage statement that
+names a partition for `/data/owners` names it for each. A path with no component is `/`.
+
 A mount path may have several components: each component above the mount point becomes a
 synthetic intermediate, through which lookups of the root filesystem's entries of the same
 directory still fall through
@@ -242,7 +246,9 @@ the driver down: it retires the partition grant, revokes and deletes the driver'
 waits a bounded time for the driver's death, destroys its process, and removes the mount's record
 ([`namespace-composition.md`](namespace-composition.md#unmount) § Unmount). The path then falls
 through to the root filesystem: lookups and listings serve its directory of the same name, or
-find the name absent when it has none.
+find the name absent when it has none. `/data/owners` alone does not: it is sealed, and stays an
+empty directory ([`namespace-composition.md`](namespace-composition.md#sealed-nodes) § Sealed
+nodes).
 
 Every cap a client holds on the mount (an open file, a node cap, a cwd) dies with the endpoint;
 a call on one fails, which std reports as `ErrorKind::StaleNetworkFileHandle`

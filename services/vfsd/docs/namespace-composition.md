@@ -225,9 +225,12 @@ restart that cannot start its driver ends as a removal too (§ Driver
 restart).
 
 A `MOUNT` that fails after its driver started releases what its record
-would have held: it cuts off the partition grant (§ Revocation), revokes the
-driver's service endpoint (which stops the driver), and deletes the
-process handle and the death queue.
+would have held: it cuts off the partition grant (§ Revocation), revokes and
+deletes the driver's service endpoint, which ends every cap derived from it,
+ends the driver with `DESTROY_PROCESS`, since a driver that does not receive
+never sees its endpoint go, and deletes the process handle and the death
+queue. A restart whose new driver took no place in the tree releases it the
+same way (§ Driver restart).
 
 ### Unmount
 
@@ -279,7 +282,8 @@ remover claimed the mount, or one for a node a later mount reuses, finds nothing
   or, when the mount's restart budget is spent, its removal, and tears it down without the driver,
   which no longer answers: it cuts off the partition grant and revokes the driver's service
   endpoint, as an unmount does (§ Unmount), destroys what is left of the process, and removes the
-  record. The path then falls through to the root filesystem. Either way every cap a client held
+  record. The path then falls through to the root filesystem, or, for `/data/owners`, stays an
+  empty directory (§ Sealed nodes). Either way every cap a client held
   through the mount dies. The thread then probes the mount's disk, since a driver whose block device
   was revoked exits at its next block request
   ([docs/storage.md](../../../docs/storage.md#failure-and-revocation-invariants) § Failure and
@@ -358,7 +362,8 @@ restarted: its driver's death ends vfsd (§ Driver death and device loss).
   fails again, other than for the block driver's death, a removed disk, a registration that fails, a
   driver that does not start, or a death queue the set refuses ends the restart as a removal
   (`VfsdRootBackend::abandon_restart`): a new grant the restart made is cut off, the record removed
-  as at the end of an unmount, and the path falls through to the root filesystem.
+  as at the end of an unmount, and the path falls through to the root filesystem, or, for
+  `/data/owners`, stays an empty directory (§ Sealed nodes).
 
 A disk added or inserted again is a new driver at a new ordinal. vfsd mounts none of its
 partitions on its own: each runtime role lookup first queries devmgr for the disks served since

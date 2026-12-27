@@ -160,7 +160,8 @@ vfsd/
   `/system/services/fs/fatfs` serves the same partition at the same path, and
   lookups into the mount are answered `IoError` meanwhile; once the
   mount's restart budget (shared/restart-budget) is spent, a death tears
-  the mount down and the path falls through to the root filesystem (see
+  the mount down and the path falls through to the root filesystem, or, for
+  `/data/owners`, stays an empty directory (see
   [`docs/namespace-composition.md`](docs/namespace-composition.md#driver-restart)).
   A disk devmgr withdrew is marked removed and each mount on it torn down
   as a forced unmount; the loss of the root mount's driver or

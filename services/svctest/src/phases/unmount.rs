@@ -644,13 +644,21 @@ fn unbacked_mount(caps: &Caps, data_text: &[u8])
     assert_not_found(UNBACKED_PARENT, "nothing is mounted below it");
 }
 
-/// The data partition mounts at [`OWNERS`] again: sessiond opens sessions
+/// [`OWNERS`] with a doubled and a trailing separator: another spelling of the
+/// same mount path, for which the storage statement's partition for [`OWNERS`]
+/// is mounted too. On the split-data layout the statement names the second
+/// disk's partition and the boot disk has no data partition, so a `MOUNT` that
+/// looks the spelling itself up finds none.
+const OWNERS_RESPELT: &str = "/data//owners/";
+
+/// The data partition mounts at [`OWNERS`] again, asked for as
+/// [`OWNERS_RESPELT`]: sessiond opens sessions
 /// of a profile that uses owner storage again, its files read as before the
 /// unmount, none of [`DECOY_SPELLINGS`] resolves, and svctest's cwd is set to
 /// it again.
 fn unmount_remount_phase(caps: &Caps)
 {
-    mount_data(caps, OWNERS);
+    mount_data(caps, OWNERS_RESPELT);
     super::sessiond::assert_owners_returned(caps, "vfsd_unmount_remount");
     super::session_servers::owner_server_restarts(caps, "vfsd_unmount_remount");
     let text = std::fs::read(DATA_FILE).expect("read the data file after the remount");

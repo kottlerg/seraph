@@ -27,8 +27,9 @@
 //! (`VfsdRootBackend::finish_restart`), and clients resolve the mount's path
 //! again into it. A restart that cannot start the driver, or finds the disk
 //! removed, becomes a removal (`VfsdRootBackend::abandon_restart`), after which
-//! the path falls through to the root filesystem as after an unmount. The root
-//! mount is never restarted: its loss ends vfsd (`watch::root_lost`).
+//! the path resolves as after an unmount: to the root filesystem, or, for a
+//! sealed path, to an empty directory. The root mount is never restarted: its
+//! loss ends vfsd (`watch::root_lost`).
 
 use namespace_protocol::NodeId;
 use root_backend::Mount;
@@ -222,9 +223,9 @@ fn land(
 /// takes it as a mount whose removal has begun
 /// (`VfsdRootBackend::abandon_restart`), and the removal ends as an
 /// unmount's does (`crate::finish_unmount`), so its path falls through to
-/// the root filesystem. The dead driver was torn down, and its partition
-/// grant cut off, when the restart began; a new grant is cut off by the step
-/// that made it.
+/// the root filesystem, or, sealed, is an empty directory. The dead driver
+/// was torn down, and its partition grant cut off, when the restart began; a
+/// new grant is cut off by the step that made it.
 fn abandon(rt: &VfsdRuntime, node: NodeId)
 {
     if rt.root_backend.lock().abandon_restart(node).is_none()

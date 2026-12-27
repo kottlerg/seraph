@@ -384,7 +384,8 @@ The supported failure-handling primitives are:
   that finds it spent, or a restart that cannot start the driver, tears
   the mount down: vfsd retires the partition grant, revokes the driver's
   endpoint, removes the mount, and the path falls through to the root
-  filesystem, as after an unmount. The sequence is owned by
+  filesystem, or, for `/data/owners`, stays an empty directory, as after
+  an unmount. The sequence is owned by
   [`services/vfsd/docs/namespace-composition.md`](../services/vfsd/docs/namespace-composition.md#driver-restart)
   § Driver restart. vfsd also revokes each session's endpoint to the
   dead driver, and a session reaches the new driver on a new endpoint

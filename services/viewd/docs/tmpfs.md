@@ -152,8 +152,9 @@ removed socket or FIFO takes its kernel objects with it (§ Sockets and FIFOs).
   the charge-only handle of the open's session, and counts in no bound of the tree, so a client with
   `READ` alone takes nothing from the tree's node, its pages or its slots. The view service keeps no
   page past its release: each goes back to memmgr.
-- **An undelivered reply.** A reply that hands over an open, a session or a page and is not
-  delivered is undone: the open closed, the session ended, the page released.
+- **An undelivered reply.** A reply that hands over an open, a session, a page or a new socket and
+  is not delivered is undone: the open closed, the session ended, the page released, the socket
+  removed.
 
 ---
 
@@ -167,9 +168,16 @@ The labels are the fs-driver protocol's
 the tree's node as its other pages are.
 
 - **A socket** is an endpoint the view service retypes from a page granted to it, created
-  anchored beneath its copy of the tmpfs endpoint (§ The session's end, below). `FS_BIND`
-  hands the binder the only receive cap on it; each `FS_CONNECT` hands out a send cap badged
-  with the socket's next connection number, which its record keeps and never repeats.
+  anchored beneath a cap of the socket's own, which is derived from the view service's copy of the
+  tmpfs endpoint (§ The session's end, below). `FS_BIND` hands the binder the only receive cap on
+  it; each `FS_CONNECT` hands out a send cap badged with the socket's next connection number,
+  which its record keeps and never repeats. The view service keeps the socket's own cap, whose
+  revoke ends the binder's cap and every connection's, and a send cap to derive the connections'
+  from.
+- **A socket without its binder.** Once the binder has died or deleted its receive cap, no
+  receiver is left, so a call that waits on a connection, and every later one, returns
+  `NoReceiver` ([ipc-design.md](../../../docs/ipc-design.md) § Endpoints). The name stands until it
+  is removed, and `FS_CONNECT` on it still answers.
 - **A FIFO** is one pipe: a ring page, mapped in the view service's tree window, whose SPSC
   header the view service writes when it makes the pipe, and the `data` and `space`
   notifications, retyped from a second page and created anchored as a socket's endpoint is. Each
@@ -187,7 +195,7 @@ the tree's node as its other pages are.
   keeps no page, capability or record of an ended object, so what ends keep mapped adds no work to
   a later request, and the end of a job's tree leaves nothing for another to give back.
 - **The session's end.** The view service creates a socket's endpoint and a FIFO's notifications
-  as children of its copy of the tmpfs endpoint, which sessiond derives from the original it keeps
+  beneath its copy of the tmpfs endpoint, which sessiond derives from the original it keeps
   ([capability-model.md](../../../docs/capability-model.md) § Object Creation). At the session's
   end sessiond revokes that original, which ends every cap handed out on the objects, wherever it
   went, and the objects with them: a caller blocked on a socket returns `NoReceiver`, as its

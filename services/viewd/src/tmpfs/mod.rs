@@ -133,6 +133,12 @@ enum Undo
     Open(OpenRef),
     /// The session, by id, an `FS_SESSION` reply names: ended.
     Session(u64),
+    /// The socket `node` an `FS_BIND` reply names, made in the directory
+    /// `dir`: removed, since the reply's receive cap was the only one.
+    Socket
+    {
+        dir: NodeRef, node: NodeRef
+    },
 }
 
 /// The trees of [`Tmpfs::start`], each in a window of the address space
@@ -375,20 +381,26 @@ impl Tmpfs
         {
             return;
         }
-        let mut sessions = self.sessions();
         match undo
         {
             Undo::Page { open, cookie } =>
             {
-                sessions.release_held(open, cookie);
+                self.sessions().release_held(open, cookie);
             }
             Undo::Open(open) =>
             {
-                sessions.close(open);
+                self.sessions().close(open);
             }
             Undo::Session(id) =>
             {
-                sessions.end_session_by_id(id);
+                self.sessions().end_session_by_id(id);
+            }
+            Undo::Socket { dir, node } =>
+            {
+                // A refusal is a tree that ended meanwhile, the socket with it.
+                let _ = self
+                    .trees()
+                    .apply(dir.tree, |tree, src| tree.remove_node(src, dir, node));
             }
         }
     }
@@ -515,11 +527,7 @@ impl Tmpfs
                 | DriverOp::OpenFifoRead
                 | DriverOp::OpenFifoWrite,
                 None,
-            ) =>
-            {
-                self.rendezvous(request, reply);
-                None
-            }
+            ) => self.rendezvous(request, reply),
             (DriverOp::Read, _) =>
             {
                 self.read(request, reply);

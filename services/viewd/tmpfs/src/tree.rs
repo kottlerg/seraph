@@ -341,6 +341,33 @@ impl Tree
         Ok(removed)
     }
 
+    /// Remove `node` from directory `dir` as [`Self::remove`] does, whatever
+    /// its name.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::remove`]; [`Error::Stale`] when `node` names no live
+    /// node too, and [`Error::NotFound`] when it is no entry of `dir`. A
+    /// refusal changes nothing.
+    pub fn remove_node<S: Source>(
+        &mut self,
+        src: &mut S,
+        dir: NodeRef,
+        node: NodeRef,
+    ) -> Result<(), Error>
+    {
+        let (place, _) = self.live(src, node)?;
+        let mut name = [0; NAME_MAX];
+        let len = usize::from(node::name_into(self.rec(src, place)?, &mut name));
+        let name = name.get(..len).ok_or(Error::Stale)?;
+        // `dir` can hold another node of the name.
+        if self.lookup(src, dir, name)?.0 != node
+        {
+            return Err(Error::NotFound);
+        }
+        self.remove(src, dir, name).map(|_| ())
+    }
+
     /// Rename the entry `from` of directory `dir` to `to`, which it must
     /// not hold; the entry keeps its node and its place in the listing.
     ///
@@ -1404,6 +1431,49 @@ mod tests
         assert_eq!(src.held(), usize::try_from(base).expect("small"));
         assert_eq!(tr.object(&src, s), Err(Error::Stale));
         assert_eq!(tr.renew(&mut src, f), Err(Error::Stale));
+    }
+
+    // The defect caught: an undone bind that removes another node of the same
+    // name, or one that leaves the socket or its object behind.
+    #[test]
+    fn a_node_is_removed_by_its_reference()
+    {
+        let (mut tr, mut src, root) = made(ROOMY, usize::MAX);
+        let base = tr.pages_held();
+        let d = tr
+            .create(&mut src, root, b"d", Kind::Dir)
+            .expect("a directory");
+        let s = tr
+            .create(&mut src, root, b"s", Kind::Socket)
+            .expect("a socket");
+        let other = tr
+            .create(&mut src, d, b"s", Kind::Socket)
+            .expect("another of the name");
+
+        assert_eq!(tr.remove_node(&mut src, d, s), Err(Error::NotFound));
+        assert_eq!(tr.remove_node(&mut src, s, other), Err(Error::NotDir));
+        assert_eq!(tr.remove_node(&mut src, root, d), Err(Error::NotEmpty));
+        assert_eq!(src.objects_held(), 2);
+
+        // By the name it has now.
+        tr.rename(&mut src, root, b"s", b"t").expect("renamed");
+        assert_eq!(tr.remove_node(&mut src, root, s), Ok(()));
+        assert_eq!(tr.lookup(&src, root, b"t"), Err(Error::NotFound));
+        assert_eq!(src.objects_held(), 1);
+        assert_eq!(tr.lookup(&src, d, b"s"), Ok((other, Kind::Socket)));
+
+        // A node made since in its place and of its name is another.
+        let new = tr
+            .create(&mut src, root, b"t", Kind::Socket)
+            .expect("a new socket");
+        assert_eq!(tr.remove_node(&mut src, root, s), Err(Error::Stale));
+        assert_eq!(tr.lookup(&src, root, b"t"), Ok((new, Kind::Socket)));
+
+        assert_eq!(tr.remove_node(&mut src, root, new), Ok(()));
+        assert_eq!(tr.remove_node(&mut src, d, other), Ok(()));
+        assert_eq!(tr.remove_node(&mut src, root, d), Ok(()));
+        assert_eq!(src.objects_held(), 0);
+        assert_eq!(tr.pages_held(), base);
     }
 
     #[test]

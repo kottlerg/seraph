@@ -13,12 +13,12 @@ finds them runs over `core/kernel/src/`, `services/`, `runtime/` and `shared/`, 
 code aside, and covers three classes:
 
 - **Capability mappings and rings.** Every call that maps a Memory capability (`mem_map`,
-  `mem_map_funded`, `SharedBuffer::attach`, a service's window or scratch-mapping type), and
-  every raw read of a mapped address (`slice::from_raw_parts`, `ptr::copy_nonoverlapping`,
-  `ptr::read`, `ptr::read_volatile`, a dereference of a raw pointer). For each mapping, the
-  capability is followed from where it is minted or derived to the reader: the mapping is
-  peer-writable when another process holds a capability with a write right on the same frames
-  while the reader reads them, other than a party § Parties no read form defends against names.
+  `mem_map_funded`, a service's window or scratch-mapping type), and every raw read of a mapped
+  address (`slice::from_raw_parts`, `ptr::copy_nonoverlapping`, `ptr::read`, `ptr::read_volatile`, a
+  dereference of a raw pointer). For each mapping, the capability is followed from where it is
+  minted or derived to the reader: the mapping is peer-writable when another process holds a
+  capability with a write right on the same frames while the reader reads them, other than a party §
+  Parties no read form defends against names.
 - **Device-written memory.** Every DMA buffer a driver hands a device (a virtqueue's rings, a
   request's status or data buffer, an IOMMU queue, a device buffer of a filesystem cache), and
   every read of it.

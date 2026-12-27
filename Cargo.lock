@@ -1225,8 +1225,6 @@ name = "shmem"
 version = "0.1.7"
 dependencies = [
  "rustc-std-workspace-core",
- "syscall",
- "syscall-abi",
 ]
 
 [[package]]

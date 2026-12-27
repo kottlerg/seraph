@@ -38,7 +38,7 @@ Utility crates shared across components, none of them a kernel/userspace ABI;
 | [`registry-client/`](registry-client/README.md) | Client-side helper for the svcmgr name→cap discovery registry |
 | [`restart-budget/`](restart-budget/README.md) | Windowed restart budget svcmgr keeps per service, devmgr per device record whose driver it restarts, and vfsd per mount whose fs driver it restarts |
 | [`riscv-step/`](riscv-step/README.md) | Successor-address decoder a debugger single-steps a riscv64 thread with |
-| [`shmem/`](shmem/README.md) | Shared-memory byte transport — multi-page `SharedBuffer` plus SPSC ring |
+| [`shmem/`](shmem/README.md) | Shared-memory byte transport — SPSC ring, and read-once reads of peer-writable memory |
 | [`storage-statement/`](storage-statement/README.md) | Format, parser and writer of the storage statement, `/system/config/vfsd/storage.conf`, shared by vfsd and xtask, `no_std` with `alloc` |
 | [`svc-grammar/`](svc-grammar/README.md) | Line grammar of the `.svc` files (`key = value`, `#` comments), shared by svcmgr's definition and class parsers, devmgr's platform table parser, the boot-time policy's parser and the app manifest decoder |
 | [`syscall/`](syscall/README.md) | Userspace syscall wrappers — inline asm over `abi/syscall/` |

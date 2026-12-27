@@ -1217,31 +1217,33 @@ reads an image, with no read refused, and a second page held at once is refused 
 of the three trees, walked to from the view's root, serve a directory while the session runs and
 none answers `NS_STAT` within 5 s of its end. A session of the `scratch` profile, `persist = none`,
 writes and reads back `/files/kept`, and a second session of it reads it as missing: its owner
-storage is its view's, in memory
-([viewd](../viewd/docs/tmpfs.md); `src/phases/session_scratch.rs`). A session of `keep-client`,
-whose profile uses the endpoint `echo` of `app-server` (an app-led server,
-`leader = app test.seraph.server server`, which admits it by its own `clients`, restarted once, its
-endpoint originals kept), calls it; a stop of `app-server`'s session, found by its rank
+storage is its view's, in memory ([viewd](../viewd/docs/tmpfs.md); `src/phases/session_scratch.rs`).
+A session of `keep-client`, whose profile uses the endpoint `echo` of `app-server` (an app-led
+server, `leader = app test.seraph.server server`, which admits it by its own `clients`, restarted
+once, its endpoint originals kept), calls it; a stop of `app-server`'s session, found by its rank
 `rank_session(10)`, is followed within 5 s by a session under a new key, and the same client's call
 is answered with the same identity; before it, the `app-server` leader, asked by the client, finds
 that its root lists no `files` and that `/files` is not found, an ask its image grants leave out,
 and that `/temp`, one they grant, is found, and resolves its own app on a job badge it mints, which
-its view service answers from the server session's view; the leader's request gate refuses the
-client a label it does not serve, a word too few and too many, and a capability too few and too
-many, and deletes that capability. A session of `revoke-client` resolves a
-SEND on `revoke-server`'s `echo` (`endpoint_restart = revoke`) and calls it; once a stop of
-`revoke-server`'s session, found by `rank_session(11)`, is followed by a session under a new key,
-the SEND fails, and a SEND resolved again is answered under a new identity
-(`src/phases/session_servers.rs`). sessiond logs the refusal of `unadmitted`, a client no profile
-admits, at load, and, of `other-hidden`, whose leader names an entry its app does not hold, that it
-is not started; `app-server`'s view service logs that it took `app-server.grants`. In a session of
-`administrator`, whose profile sets `administration = machine` and whose image grants name
-`crashd.read`, a job of the reader app (`test.seraph.reader`, the leader fixture under an entry that
-asks `crashd.read` and `logd.read`) reads the ELF magic of a core crashme left in
-`/data/machine/crash` through its `crashd.read`; in a session of `administrator-ungranted`, whose
-grants name `logd.read` alone, and of `unadministered`, whose profile sets no `administration` and
-whose grants name both, the job holds `logd.read` and no `crashd.read`, and finds
-`/data/machine/crash` absent (`src/phases/session_crash.rs`).
+its view service answers from the server session's view at each of 17 requests, one over the jobs a
+view service holds; the leader's request gate refuses the client a label it does not serve, a word
+too few and too many, and a capability too few and too many, and deletes that capability; it keeps
+16 capabilities the client gives and refuses the next; and the client's leader is left no slot of
+its `CSpace` by replies that carry a capability it did not ask for, or by calls that fail with one
+of its own in the message. An operator session whose leader serves an endpoint it cannot receive on
+ends with `EXIT_RECV_WEDGE`. A session of `revoke-client` resolves a SEND on `revoke-server`'s
+`echo` (`endpoint_restart = revoke`) and calls it; once a stop of `revoke-server`'s session, found
+by `rank_session(11)`, is followed by a session under a new key, the SEND fails, and a SEND resolved
+again is answered under a new identity (`src/phases/session_servers.rs`). sessiond logs the refusal
+of `unadmitted`, a client no profile admits, at load, and, of `other-hidden`, whose leader names an
+entry its app does not hold, that it is not started; `app-server`'s view service logs that it took
+`app-server.grants`. In a session of `administrator`, whose profile sets `administration = machine`
+and whose image grants name `crashd.read`, a job of the reader app (`test.seraph.reader`, the leader
+fixture under an entry that asks `crashd.read` and `logd.read`) reads the ELF magic of a core
+crashme left in `/data/machine/crash` through its `crashd.read`; in a session of
+`administrator-ungranted`, whose grants name `logd.read` alone, and of `unadministered`, whose
+profile sets no `administration` and whose grants name both, the job holds `logd.read` and no
+`crashd.read`, and finds `/data/machine/crash` absent (`src/phases/session_crash.rs`).
 
 The `sessiond_share` phase (`phases/session_share.rs`, right after `sessiond_operator`) shows what
 the holder of one operator SEND can take of sessiond ([sessiond](../sessiond/README.md) § Service

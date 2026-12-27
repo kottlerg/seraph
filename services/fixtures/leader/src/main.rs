@@ -17,8 +17,9 @@
 //! under each name in its granted table, and whether it still holds its
 //! creator endpoint, `look <path>` prints how a lookup of the path answers,
 //! `text` prints the address of a page of its own text it has run, `call`,
-//! `give`, `probe`, `resolve`, `view`, `job` and `refused` speak to an endpoint
-//! its granted table holds a SEND or a resolver on (`endpoint`), `write`,
+//! `give`, `probe`, `resolve`, `view`, `job`, `refused` and `leaks` speak to an
+//! endpoint its granted table holds a SEND or a resolver on, and `wedge` serves
+//! one it cannot receive on (`endpoint`), `write`,
 //! `read`, `rm` and `ls` act on files of its own view through `std::fs` (`files`),
 //! `bundle` reads blocks of a file of an app leader's bundle (`bundle`),
 //! `peek <name> <path>` prints the first bytes of a file under the namespace
@@ -157,9 +158,14 @@ fn serve(rx: &Receiver<Event>, tx: &Sender<Event>)
                 let _ = writeln!(out, "{}", look_line(args.first().copied().unwrap_or("/")));
                 let _ = out.flush();
             }
-            "call" | "give" | "probe" | "resolve" | "view" | "job" | "refused" =>
+            "call" | "give" | "probe" | "resolve" | "view" | "job" | "refused" | "leaks" =>
             {
                 let _ = writeln!(out, "{}", endpoint_line(command, &args));
+                let _ = out.flush();
+            }
+            "wedge" =>
+            {
+                let _ = writeln!(out, "{}", endpoint::wedge_line());
                 let _ = out.flush();
             }
             "text" =>
@@ -281,6 +287,10 @@ fn identity_line() -> String
     };
     let reply = match reply
     {
+        Ok(reply) if ipc::reply::capless(&reply).is_err() =>
+        {
+            return String::from("identity: malformed");
+        }
         Ok(reply) if reply.label == ipc::procmgr_errors::SUCCESS => reply,
         Ok(reply) => return format!("identity: refused {}", reply.label),
         Err(e) => return format!("identity: refused {e:?}"),
@@ -311,8 +321,8 @@ fn look_line(path: &str) -> String
 }
 
 /// The line of an endpoint command: `call <name>`, `give <name>`,
-/// `probe <name> <index>`, `resolve <name>`, `view <name>`, `job <name>` or
-/// `refused <name>` (`endpoint`).
+/// `probe <name> <index>`, `resolve <name>`, `view <name>`, `job <name>`,
+/// `refused <name>` or `leaks <name>` (`endpoint`).
 fn endpoint_line(command: &str, args: &[&str]) -> String
 {
     match (command, args)
@@ -324,6 +334,7 @@ fn endpoint_line(command: &str, args: &[&str]) -> String
         ("view", [name]) => endpoint::view_line(name),
         ("job", [name]) => endpoint::job_line(name),
         ("refused", [name]) => endpoint::refused_line(name),
+        ("leaks", [name]) => endpoint::leaks_line(name),
         _ => format!(
             "leader: usage: {command} <name>{}",
             if command == "probe" { " <index>" } else { "" }

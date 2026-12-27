@@ -997,8 +997,11 @@ impl Session
 ///   ([`super::session_endpoints::server_endpoints`]).
 /// - A server's leader started from its profile's hidden entry finds in its
 ///   view only what the profile's asks and its image grants allow, and
-///   resolves its own app on a job badge it mints
+///   resolves its own app on a job badge it mints; no client's requests take
+///   its job places or its `CSpace`, and none of its replies the client's
 ///   ([`super::session_servers::server_view`]).
+/// - A leader that cannot receive on its endpoint ends its session
+///   ([`super::session_servers::wedged_server_ends`]).
 /// - A restart of a server whose profile keeps its endpoint originals
 ///   serves its clients' SENDs under their identities
 ///   ([`super::session_servers::keep_across_restart`]).
@@ -1029,6 +1032,7 @@ fn sessiond_phase(caps: &Caps)
     jobs_max(operator, phase);
     super::session_endpoints::server_endpoints(operator, send, phase);
     super::session_servers::server_view(operator, phase);
+    super::session_servers::wedged_server_ends(operator, phase);
     super::session_servers::keep_across_restart(operator, send, phase);
     super::session_servers::revoke_and_resolve(operator, send, phase);
     super::session_scratch::scratch_trees(operator, phase);

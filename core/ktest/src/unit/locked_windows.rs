@@ -199,6 +199,27 @@ impl Drop for ThreadSet
     }
 }
 
+/// Run `create` with ktest's thread on CPU 0. A thread is on the registry list
+/// of the CPU that created it, and a walk takes the lists in CPU order and each
+/// from its newest thread (core/kernel/docs/scheduling-internals.md § Thread
+/// Registry), so the walk visits the threads `create` makes first of all, in
+/// the reverse of their creation order. Threads made across CPUs are visited in
+/// no such order.
+pub(crate) fn on_the_first_list<T>(
+    ctx: &TestContext,
+    create: impl FnOnce() -> Result<T, &'static str>,
+) -> Result<T, &'static str>
+{
+    thread_set_affinity(ctx.thread_cap, 0)
+        .map_err(|_| "locked_windows: pin the creating thread failed")?;
+    let created = thread_yield()
+        .map_err(|_| "locked_windows: yield to the creating CPU failed")
+        .and_then(|()| create());
+    thread_set_affinity(ctx.thread_cap, u32::MAX)
+        .map_err(|_| "locked_windows: restore the creating thread's affinity failed")?;
+    created
+}
+
 /// How a drain case reports its failures.
 struct Case
 {
@@ -223,8 +244,8 @@ struct Source
 }
 
 /// The parked waiters: one fresh address space with the syscall program in it
-/// and a record page, and up to [`WAITERS`] threads of it. Everything is released on
-/// drop, on every path.
+/// and a record page, and up to [`BOUND`] threads of it, as many as a
+/// [`ThreadSet`] holds. Everything is released on drop, on every path.
 pub(super) struct Waiters
 {
     /// ktest's own space, whose scratch mapping of the record page drop removes.
@@ -348,9 +369,14 @@ impl Waiters
         Ok(())
     }
 
-    /// Record every waiter's remote-wake count in [`BEFORE`].
+    /// Record every waiter's remote-wake count in [`BEFORE`], which holds
+    /// [`WAITERS`] of them; a larger set is refused.
     fn snapshot(&self) -> TestResult
     {
+        if self.threads.len > BEFORE.len()
+        {
+            return Err("locked_windows: more waiters than the wake counts hold");
+        }
         for (count, thread) in BEFORE.iter().zip(self.threads.iter())
         {
             count.store(remote_wakes(thread)?, Ordering::Relaxed);
@@ -359,12 +385,13 @@ impl Waiters
     }
 
     /// Require every waiter to have exited and to have been woken exactly
-    /// once since [`Waiters::snapshot`]. A waiter that does not exit within
-    /// the bound fails the case with `case.not_exited`, and a remote-wake
-    /// count that moved by other than one with `case.not_woken`, each logged
-    /// first with the values read: the first such waiter's index, its count's
-    /// move and CPU, how many waiters were not woken and how many were woken
-    /// more than once, and the worker's CPU.
+    /// once since [`Waiters::snapshot`], which holds the count of each. A
+    /// waiter that does not exit within the bound fails the case with
+    /// `case.not_exited`, and a remote-wake count that moved by other than one
+    /// with `case.not_woken`, each logged first with the values read: the
+    /// first such waiter's index, its count's move and CPU, how many waiters
+    /// were not woken and how many were woken more than once, and the worker's
+    /// CPU.
     fn check_woken_once(&self, case: &Case) -> TestResult
     {
         for (index, thread) in self.threads.iter().enumerate()
@@ -640,9 +667,10 @@ pub fn endpoint_callers_drain_takes_interrupts(ctx: &TestContext) -> TestResult
 }
 
 /// A dying `CSpace`'s stop of the [`BOUND`] threads bound to it takes interrupts
-/// between its batches of visits. The registry walk visits the newest thread
-/// first, so the thread created last reads `Exited` at the walk's first step
-/// and the one created first at its last. Conclusive only in a call during
+/// between its batches of visits. The threads are created on one CPU
+/// ([`on_the_first_list`]), so the registry walk visits the newest of them
+/// first: the thread created last reads `Exited` at the walk's first step on
+/// them and the one created first at its last. Conclusive only in a call during
 /// whose stretch the host runs the probe's CPU ([`BOUND`]).
 pub fn bound_thread_stop_takes_interrupts(ctx: &TestContext) -> TestResult
 {
@@ -656,7 +684,7 @@ pub fn bound_thread_stop_takes_interrupts(ctx: &TestContext) -> TestResult
                 .map_err(|_| "locked_windows::bound_thread_stop: create the dying CSpace failed")?,
         );
         let mut bound = ThreadSet::new();
-        bound.create(ctx, ctx.aspace_cap, dying.0, BOUND)?;
+        on_the_first_list(ctx, || bound.create(ctx, ctx.aspace_cap, dying.0, BOUND))?;
         let (oldest, newest) = bound.ends()?;
         let m = delete_bracketed(
             ctx,

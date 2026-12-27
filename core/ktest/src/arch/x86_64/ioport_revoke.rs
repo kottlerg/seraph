@@ -55,7 +55,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     for (let_go, name) in LetGo::ALL
     {
         let before = available(ctx)?;
-        check(ctx, held.0, let_go, before).inspect_err(|_| {
+        check(ctx, held.0, let_go).inspect_err(|_| {
             crate::log("integration::ioport_revoke failing way:");
             crate::log(name);
         })?;
@@ -77,9 +77,11 @@ fn available(ctx: &TestContext) -> Result<u64, &'static str>
 }
 
 /// One round: the grantee lets go of its capability by `let_go`, then `held` is
-/// revoked. `before` is `memory_base`'s free space with the reaper at rest; the
-/// round logs whether the reaper was still at work once the revoke returned.
-fn check(ctx: &TestContext, held: u64, let_go: LetGo, before: u64) -> TestResult
+/// revoked. The round logs whether the reaper was still at work once the revoke
+/// returned: whether `memory_base`, which holds the reaper's backlog, still had
+/// less free space than just before the grantee let go, when the reaper was at
+/// rest and the reader already made.
+fn check(ctx: &TestContext, held: u64, let_go: LetGo) -> TestResult
 {
     let granted = Owned(
         cap_derive(held, syscall::RIGHTS_ALL)
@@ -120,13 +122,14 @@ fn check(ctx: &TestContext, held: u64, let_go: LetGo, before: u64) -> TestResult
         syscall::thread_sleep(1).ok();
     }
 
+    let at_rest = available(ctx)?;
     let mut left = let_go.of(ctx, granted)?;
     cap_revoke(held).map_err(|_| "integration::ioport_revoke: cap_revoke failed")?;
     // The revoke freed it.
     left.take();
     crate::log_args(format_args!(
         "integration::ioport_revoke {let_go:?} reaper_at_work={}",
-        let_go != LetGo::Kept && available(ctx)? < before
+        let_go != LetGo::Kept && available(ctx)? < at_rest
     ));
     let reason = crate::spawn::wait_until_exited(child.th, polls)?;
     child.delete_thread().ok();

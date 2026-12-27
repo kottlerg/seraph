@@ -36,7 +36,8 @@ use syscall_abi::{
     CAP_INFO_CSPACE_BUDGET, CAP_INFO_CSPACE_CAPACITY, CAP_INFO_CSPACE_USED,
     CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_MEMORY_HAS_RETYPE, CAP_INFO_MEMORY_MAPPINGS_MAX_PAGES,
     CAP_INFO_MEMORY_PHYS_BASE, CAP_INFO_MEMORY_SIZE, CAP_INFO_SOLE_REFERENCE, CAP_INFO_TAG_RIGHTS,
-    CSPACE_SLOTS_PER_PAGE, SyscallError,
+    CSPACE_SLOTS_PER_PAGE, RIGHTS_AS_MAP, RIGHTS_MEM_EXECUTE, RIGHTS_MEM_MAP, RIGHTS_MEM_PHYS,
+    RIGHTS_MEM_RETYPE, RIGHTS_MEM_WRITE, SyscallError,
 };
 
 use crate::{TestContext, TestResult};
@@ -55,6 +56,11 @@ const TAG_CSPACE: u8 = 9;
     reason = "the ABI guarantees every rights bit fits u32"
 )]
 const RIGHTS_RETYPE_BIT: u32 = syscall_abi::RIGHTS_MEM_RETYPE as u32;
+
+/// The rights of every init segment Memory cap, the kernel's
+/// `MemRights::BOOT_RAM`.
+const SEGMENT_RIGHTS: u64 =
+    RIGHTS_MEM_MAP | RIGHTS_MEM_WRITE | RIGHTS_MEM_EXECUTE | RIGHTS_MEM_RETYPE | RIGHTS_MEM_PHYS;
 
 /// Decode a `CAP_INFO_TAG_RIGHTS` packed return: `(tag << 32) | rights`.
 fn unpack_tag_rights(value: u64) -> (u8, u32)
@@ -78,7 +84,7 @@ fn unpack_tag_rights(value: u64) -> (u8, u32)
 /// `cap_info(aspace_cap, CAP_INFO_TAG_RIGHTS)` reports `AddressSpace` tag.
 ///
 /// The cap is allocated by the kernel at boot; its tag is `AddressSpace`
-/// (= 2) and its rights include at least `MAP | READ`.
+/// (= 2) and its rights are `MAP` alone.
 pub fn tag_rights_aspace(ctx: &TestContext) -> TestResult
 {
     let value = cap_info(ctx.aspace_cap, CAP_INFO_TAG_RIGHTS)
@@ -88,33 +94,34 @@ pub fn tag_rights_aspace(ctx: &TestContext) -> TestResult
     {
         return Err("cap_info on aspace cap returned unexpected tag");
     }
-    if rights == 0
+    if u64::from(rights) != RIGHTS_AS_MAP
     {
-        return Err("cap_info on aspace cap reported empty rights bitmask");
+        return Err("cap_info on aspace cap reported rights other than MAP");
     }
     Ok(())
 }
 
 /// `cap_info(<memory cap>, CAP_INFO_TAG_RIGHTS)` reports `Memory` tag.
 ///
-/// Uses the TEXT segment Memory cap (`aspace_cap + 1`), present as a `Memory`
-/// cap with at least `MAP | EXECUTE` rights.
+/// Uses the RODATA segment Memory cap (`aspace_cap + 1`; the layout is
+/// `unit/mm.rs`'s), whose rights are those of every segment cap,
+/// [`SEGMENT_RIGHTS`].
 pub fn tag_rights_memory(ctx: &TestContext) -> TestResult
 {
     let memory_cap = ctx
         .aspace_cap
         .checked_add(1)
-        .ok_or("cap_info::tag_rights_memory: text segment slot out of range")?;
+        .ok_or("cap_info::tag_rights_memory: rodata segment slot out of range")?;
     let value = cap_info(memory_cap, CAP_INFO_TAG_RIGHTS)
         .map_err(|_| "cap_info(memory_cap, TAG_RIGHTS) failed")?;
     let (tag, rights) = unpack_tag_rights(value);
     if tag != TAG_MEMORY
     {
-        return Err("cap_info on TEXT segment cap returned unexpected tag");
+        return Err("cap_info on RODATA segment cap returned unexpected tag");
     }
-    if rights == 0
+    if u64::from(rights) != SEGMENT_RIGHTS
     {
-        return Err("cap_info on TEXT segment cap reported empty rights bitmask");
+        return Err("cap_info on RODATA segment cap reported rights other than the full set");
     }
     Ok(())
 }

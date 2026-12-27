@@ -1094,17 +1094,21 @@ pub fn set_affinity_valid(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
-/// `thread_set_affinity` with an out-of-range CPU ID returns `InvalidArgument`.
+/// `thread_set_affinity` with the first CPU ID past the online CPUs, their
+/// count, returns `InvalidArgument`.
 pub fn set_affinity_invalid_err(ctx: &TestContext) -> TestResult
 {
+    let cpus =
+        system_info(SystemInfoType::CpuCount as u64).map_err(|_| "system_info(CpuCount) failed")?;
+    let past_last = u32::try_from(cpus)
+        .map_err(|_| "thread::set_affinity_invalid_err: the CPU count does not fit an ID")?;
     let mut child = crate::spawn::new_child(ctx)
         .map_err(|_| "thread::set_affinity_invalid_err: spawn::new_child failed")?;
 
-    // CPU 999 is beyond any reasonable CPU count.
-    let err = thread_set_affinity(child.th, 999);
+    let err = thread_set_affinity(child.th, past_last);
     if err != Err(SyscallError::InvalidArgument as i64)
     {
-        return Err("thread_set_affinity(999) did not return InvalidArgument");
+        return Err("thread_set_affinity(CPU count) did not return InvalidArgument");
     }
 
     child

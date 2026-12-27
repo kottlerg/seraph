@@ -12,9 +12,11 @@
 //! own, the second through the controller's. The controller then takes the
 //! first's capability out of its slot, in each of the ways one leaves it
 //! ([`Way`]). Both receives return `Interrupted`. The first receives again and
-//! is refused, its handle naming nothing; the second receives again and takes
-//! the call the controller makes next, which the first, still waiting, would
-//! have taken ahead of it. Each way runs twice: the receivers unpinned, and
+//! is refused, its handle naming nothing, and those two reports are what show
+//! that its receive ended. The second receives again and takes the call the
+//! controller makes next, which shows only that it receives again: which of
+//! several waiting receivers a call takes is not fixed
+//! (core/kernel/docs/ipc-internals.md § Wait Queues). Each way runs twice: the receivers unpinned, and
 //! both on CPU 0, whose second park on the endpoint takes its receive queue,
 //! where the first's holds the CPU's slot for the endpoint.
 //!

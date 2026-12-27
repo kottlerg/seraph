@@ -20,8 +20,11 @@
 //! the caller's buffer at the address and once with the target's. No fault on
 //! the target's side is ever delivered, so there the error alone is checked.
 //!
-//! A null buffer is not among the addresses, since the register syscalls refuse
-//! it with `InvalidArgument`; the tests of each syscall make it.
+//! A null buffer is not among the addresses, since two of the calls treat it
+//! apart: `SYS_THREAD_WRITE_REGS` refuses it with `InvalidArgument`, and
+//! `SYS_CAP_CREATE_THREAD` takes it as no IPC buffer. Every other call,
+//! `SYS_THREAD_READ_REGS` included, refuses it with `InvalidAddress`, as it
+//! does any address below the floor.
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 

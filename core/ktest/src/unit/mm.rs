@@ -18,7 +18,8 @@
 //!   `aspace_cap + 3` — RELRO segment (`.data.rel.ro`, `.dynamic`, `.got`) Memory cap
 //!   `aspace_cap + 4` — DATA/BSS segment (RW) Memory cap
 //!
-//! Every segment cap carries full Memory rights (`MAP|WRITE|EXECUTE|RETYPE`);
+//! Every segment cap carries full Memory rights
+//! (`MAP|WRITE|EXECUTE|RETYPE|PHYS`);
 //! the page-table protection of ktest's own segments is independent of cap
 //! rights (see `core/kernel/docs/initialization.md` § Phase 9: Init Creation and
 //! Scheduler Entry).

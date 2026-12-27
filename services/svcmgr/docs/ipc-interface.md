@@ -295,16 +295,18 @@ which svcmgr resolves itself, so its authority stays with the recipes that seed 
 ([service-definitions.md § `seed`](service-definitions.md#seed)). A seed is `SEND` except
 `devmgr.bind`, `memmgr.swap`, `memmgr.hold`, `logd.query`, `logd.follow`, `svcmgr.grant`, the four
 session-minter names (`vfsd.sessions`, `logd.sessions` and their `.test` twins) and each `:grant`
-entry (`sessiond.operator`, `sessiond.console`, `crashd.core`, and the test twins
+entry (`sessiond.operator`, `sessiond.console`, `crashd.core`, `swapd.restore`, and the test twins
 `acpid.power.test`, `pwrmgr.shutdown.test`, `timed.test` and `stopsrc.ctl.test`), which are
 `SEND|GRANT`: `BIND_DRIVERS` moves a directory cap and the kernel requires `GRANT` for that, the
 swap labels and `HOLD_REGISTER` move caps to memmgr, `LOG_SUBSCRIBE` moves a signal to logd,
 `OPEN_SESSION` moves a session's caps to vfsd or logd, and a `:grant` name's seeds move caps to its
 provider. The public names are `svcmgr`, `timed`, any name published through
-[`PUBLISH_ENDPOINT`](#label-3-publish_endpoint), and, only in an image that stages
-pwrmgr's and acpid's test recipes (an svctest image or a test image), `pwrmgr.deny` and
-`acpid.deny`, only in an image that stages sessiond's test recipe (an svctest or ubench image),
-`sessiond.deny`, and only in an svctest image, which stages crashd's test recipe, `crashd.deny`.
+[`PUBLISH_ENDPOINT`](#label-3-publish_endpoint), and, only in an image that stages pwrmgr's and
+acpid's test recipes (an svctest image or a test image), `pwrmgr.deny` and `acpid.deny`, only in an
+image that stages sessiond's test recipe (an svctest or ubench image), `sessiond.deny`, only in an
+svctest image, which stages crashd's test recipe, `crashd.deny`, and, in an image that stages
+svctest's fixtures, the names their recipes publish with neither a right nor `GRANT`, `stopsrc.ctl`
+among them.
 
 **Request:**
 

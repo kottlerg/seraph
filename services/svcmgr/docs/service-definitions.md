@@ -311,6 +311,9 @@ through `QUERY_ENDPOINT`, which refuses a seed-only name and never yields `GRANT
 | `logd.sessions` | svcmgr (minted from the reserved master-log source) | `log_labels::SESSION_MINTER`-kind SEND (kind 1, no rights, identity 0) on the master log endpoint, published seed-only, its seeds keeping `GRANT` (`OPEN_SESSION` moves the session's endpoint caps to logd) (seeded by sessiond's recipes, which open every session's log endpoint on it) | no |
 | `logd.sessions.test` | svcmgr (minted from the reserved master-log source) | `log_labels::SESSION_MINTER`-kind SEND (kind 1, no rights, identity 1) on the master log endpoint, published seed-only, its seeds keeping `GRANT`, whose sessions logd keeps apart from sessiond's (seeded by svctest's recipe) | no |
 
+The table leaves out the unbadged name that each other fixture recipe of svctest's with a `provides`
+line publishes, such as `memhog.ctl` and `svctest.reserve`: it is public, and no recipe seeds it.
+
 ## `provides`
 
 Declares the registry names a service's own endpoint is published under.

@@ -10,15 +10,20 @@
 //! [`ARMED_MARKER`], which it logs once the SCI is taken and the fixed
 //! power-button event enabled, and the terminal's [`READY_MARKER`]. It then
 //! sends QMP `system_powerdown`, which on q35 sets `PWRBTN_STS` in the PM1
-//! event block and raises the SCI. acpid's event thread finds the press
-//! ([`PRESS_MARKER`]) and hands it to pwrmgr's `WAIT_EVENT`, and pwrmgr
-//! powers off through acpid's `SLEEP(5)` ([`PWRMGR_MARKER`]). Before it does,
-//! it has sessiond end every session, the shutdown step: sessiond's
-//! [`SESSIOND_END_MARKER`], then pwrmgr's [`PWRMGR_END_MARKER`], which it
-//! logs only when sessiond answered within `SHUTDOWN_GRACE_CEILING_MS`, and
-//! before it waits on logd's flush; then acpid's [`SLEEP_MARKER`]. The test
-//! passes on those lines in that order, QMP's `SHUTDOWN` event with reason
-//! `guest-shutdown`, and QEMU exiting on its own. QEMU's `riscv64` `virt` machine has a
+//! event block and raises the SCI. acpid's event thread finds the press and
+//! hands it to acpid's evaluation thread, which logs it ([`PRESS_MARKER`]),
+//! and to pwrmgr's `WAIT_EVENT`. pwrmgr logs that it shuts down
+//! ([`PWRMGR_MARKER`]) and has sessiond end every session, the shutdown
+//! step: sessiond's [`SESSIOND_END_MARKER`], then pwrmgr's
+//! [`PWRMGR_END_MARKER`], which it logs only when sessiond answered within
+//! `SHUTDOWN_GRACE_CEILING_MS`, and before it waits on logd's flush. It then
+//! powers off through acpid's `SLEEP(5)`, which the evaluation thread serves
+//! ([`SLEEP_MARKER`]).
+//!
+//! The test passes on pwrmgr's, sessiond's and acpid's sleep lines in that
+//! order, acpid's press line anywhere before its sleep line
+//! ([`judge_lines`]), QMP's `SHUTDOWN` event with reason `guest-shutdown`,
+//! and QEMU exiting on its own. QEMU's `riscv64` `virt` machine has a
 //! hardware-reduced ACPI with no fixed power button, so the test has no
 //! `riscv64` form.
 //!
@@ -27,7 +32,7 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::error::{Context as _, Result, bail};
 
@@ -53,8 +58,8 @@ const ARMED_MARKER: &str = "events armed";
 /// `services/terminal`.
 const READY_MARKER: &str = "terminal: READY for injection";
 
-/// acpid's line for a press its event thread found. Kept in sync with
-/// `services/acpid/src/server.rs`.
+/// acpid's line for a press its event thread found, which its evaluation
+/// thread logs. Kept in sync with `services/acpid/src/server.rs`.
 const PRESS_MARKER: &str = "power button pressed";
 
 /// pwrmgr's line before it powers off on the press. Kept in sync with
@@ -100,17 +105,10 @@ pub(super) fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
         let sock = sock.clone();
         std::thread::spawn(move || qmp::powerdown(&sock, PRESS_TIMEOUT))
     };
-    // In order: the press, sessiond's end of every session and pwrmgr's line
-    // that it was answered within the ceiling (the shutdown step, before
-    // logd's flush), then acpid's sleep.
-    // Every stage takes what is left of one `PRESS_TIMEOUT` from the press.
-    let pressed = Instant::now();
-    let left = || PRESS_TIMEOUT.saturating_sub(pressed.elapsed());
+    // acpid's sleep line is the last of the press's.
     let lines = guest
-        .wait_for_markers(&[PRESS_MARKER, PWRMGR_MARKER], left())
-        .and_then(|()| guest.wait_for_markers(&[SESSIOND_END_MARKER], left()))
-        .and_then(|()| guest.wait_for_markers(&[PWRMGR_END_MARKER], left()))
-        .and_then(|()| guest.wait_for_markers(&[SLEEP_MARKER], left()));
+        .collect_until(SLEEP_MARKER, PRESS_TIMEOUT)
+        .and_then(|lines| judge_lines(&lines));
     let reason = reason
         .join()
         .map_err(|_| crate::error::Error::msg("the QMP thread panicked"))?;
@@ -170,6 +168,40 @@ fn launch(qemu_binary: &Path, ctx: &Context, args: &CaseArgs, sock: &Path) -> Re
     Ok(Guest::from_child(child)?.holding(vars))
 }
 
+/// The verdict on the serial `lines` from the press on.
+///
+/// The shutdown's lines come in one order: pwrmgr logs that it shuts down,
+/// then calls sessiond, which logs the end of the sessions before it answers;
+/// pwrmgr logs the answer, then calls acpid for the sleep. acpid's evaluation
+/// thread logs the press while pwrmgr runs, so nothing orders the press line
+/// against those; it precedes the sleep line alone, since the same thread
+/// logs both and takes the press first.
+fn judge_lines(lines: &[String]) -> Result<()>
+{
+    let mut rest = lines.iter();
+    for marker in [
+        PWRMGR_MARKER,
+        SESSIOND_END_MARKER,
+        PWRMGR_END_MARKER,
+        SLEEP_MARKER,
+    ]
+    {
+        if !rest.any(|l| l.contains(marker))
+        {
+            bail!("the {marker:?} line did not appear in the shutdown's order");
+        }
+    }
+    let pressed = lines
+        .iter()
+        .take_while(|l| !l.contains(SLEEP_MARKER))
+        .any(|l| l.contains(PRESS_MARKER));
+    if !pressed
+    {
+        bail!("acpid's {PRESS_MARKER:?} line did not appear before its sleep line");
+    }
+    Ok(())
+}
+
 /// The verdict on the `SHUTDOWN` event's `reason`: a power-off passes, a
 /// reset or any other cause fails.
 fn judge(reason: &str) -> Result<()>
@@ -185,6 +217,65 @@ fn judge(reason: &str) -> Result<()>
 mod tests
 {
     use super::*;
+
+    const PRESSED: &str = "[    2.948983] INFO   [acpid] power button pressed";
+    /// The shutdown's lines, in the one order it gives them.
+    const SHUTDOWN: [&str; 4] = [
+        "[    2.947484] INFO   [pwrmgr] power button: shutting down",
+        "[    2.948581] NOTICE [sessiond] every session ended for shutdown (0 ended)",
+        "[    2.949541] INFO   [pwrmgr] sessions ended: 0",
+        "[    2.956973] INFO   [acpid] sleep: entering S5, PM1a_CNT=0x604 typed=0x1 enter=0x2001",
+    ];
+
+    /// [`SHUTDOWN`] with the press line at index `at`.
+    fn pressed_at(at: usize) -> Vec<String>
+    {
+        let mut lines = SHUTDOWN.map(str::to_owned).to_vec();
+        lines.insert(at, PRESSED.to_owned());
+        lines
+    }
+
+    // Defect caught: a machine the press powered off judged a failure since
+    // acpid logged the press after sessiond's line (index 2), or anywhere
+    // else before the sleep.
+    #[test]
+    fn the_press_line_passes_anywhere_before_the_sleep()
+    {
+        for at in 0..=3
+        {
+            judge_lines(&pressed_at(at)).unwrap();
+        }
+    }
+
+    // Defect caught: a press acpid did not log, or logged after the sleep it
+    // brought, judged a pass.
+    #[test]
+    fn no_press_line_before_the_sleep_fails()
+    {
+        judge_lines(&SHUTDOWN.map(str::to_owned)).unwrap_err();
+        judge_lines(&pressed_at(4)).unwrap_err();
+    }
+
+    // Defect caught: a power-off that skipped a step of the shutdown, or took
+    // two out of order, judged a pass.
+    #[test]
+    fn a_shutdown_line_missing_or_out_of_order_fails()
+    {
+        for gone in 0..SHUTDOWN.len()
+        {
+            let mut lines = SHUTDOWN.map(str::to_owned).to_vec();
+            lines.remove(gone);
+            lines.insert(0, PRESSED.to_owned());
+            judge_lines(&lines).unwrap_err();
+        }
+        for first in 0..3
+        {
+            let mut lines = SHUTDOWN.map(str::to_owned).to_vec();
+            lines.swap(first, first + 1);
+            lines.insert(0, PRESSED.to_owned());
+            judge_lines(&lines).unwrap_err();
+        }
+    }
 
     // Defect caught: a press that reset the machine, or a shutdown QEMU
     // made for another cause, judged a pass.

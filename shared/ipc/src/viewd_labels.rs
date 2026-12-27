@@ -1924,8 +1924,8 @@ pub fn add_volume_message(name: &[u8], root: u64) -> Option<IpcMessage>
 /// # Errors
 ///
 /// `viewd_errors::INVALID_ARGUMENT` for no cap or more than
-/// `MSG_CAP_SLOTS_MAX`, a cap of `0`, the handle the kernel delivers for a
-/// cap a revoke freed in transfer, which no builder writes, words
+/// `MSG_CAP_SLOTS_MAX`, a cap of `0`, which names no capability and which
+/// neither a builder writes nor the kernel delivers, words
 /// `unpack_named` refuses, or a name an earlier cap of the request carries.
 /// Whether a name is of a named capability's form or the floor's, and
 /// whether an earlier request carried it, is the view service's to check. The caller deletes the

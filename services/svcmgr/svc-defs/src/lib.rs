@@ -88,7 +88,7 @@ pub fn cwd_rights(subtree_rights: Option<u32>) -> u32
     subtree_rights.map_or(wanted, |mask| wanted & mask)
 }
 
-/// Whether a restarted log sink is minted the `HANDOVER_PULL` SEND, from
+/// Whether a restarted log sink is owed the `HANDOVER_PULL` SEND, from
 /// procmgr's reply to `QUERY_INIT_REAP`: its label and data word 0, or
 /// `None` when the call failed. Only a `SUCCESS` reply that says the reap
 /// has run answers no: procmgr reaps init once init-logd has exited, so
@@ -96,9 +96,10 @@ pub fn cwd_rights(subtree_rights: Option<u32>) -> u32
 /// handover source. Any other answer leaves init-logd possibly serving, and
 /// the new instance must pull from it and release it, or init-logd would go
 /// on writing the UART beside it
-/// (`services/logd/docs/handover-protocol.md`). Erring that way
-/// costs at most the bound of logd's handover calls, which end on an
-/// endpoint with no receiver.
+/// (`services/logd/docs/handover-protocol.md`). An init-logd that has exited
+/// has revoked svcmgr's source of the SEND, so an owed SEND is then not
+/// minted; one minted before the exit costs at most the release's retry
+/// budget of logd's handover, whose calls fail.
 #[must_use]
 pub fn log_sink_handover_owed(reap_reply: Option<(u64, u64)>) -> bool
 {
@@ -460,7 +461,9 @@ pub struct Definition
     /// `log_sink = yes` marks the service as the system log sink (real-logd).
     /// svcmgr mints its bootstrap round — master-log RECV, the
     /// `HANDOVER_PULL` SEND (on the first launch, and on a restart until
-    /// procmgr reports init reaped: [`log_sink_handover_owed`]), a `DEATH_EQ_AUTHORITY` `SEND|GRANT`, and the
+    /// procmgr reports init reaped, [`log_sink_handover_owed`], unless
+    /// init-logd has exited and so revoked svcmgr's source of it), a
+    /// `DEATH_EQ_AUTHORITY` `SEND|GRANT`, and the
     /// `serial` and `framebuffer` class SENDs — from the reserved log-sink
     /// sources and its `devmgr.class.serial` and `devmgr.class.framebuffer`
     /// publications, rather than from `seed` /

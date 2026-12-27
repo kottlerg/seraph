@@ -50,12 +50,12 @@ pub const GET_LOG_CAP: u64 = 12;
 /// Handover drain: real-logd pulls init-logd's captured state.
 ///
 /// Sent by real-logd, one chunk per call, on the single-use SEND cap
-/// on the master log endpoint that svcmgr mints it for its first
-/// launch, and for each restart until procmgr reports init reaped
-/// (bootstrap `cap[1]`); a restarted instance's pull continues the
-/// drain where the dead one's stopped. init-logd still holds the
-/// endpoint's RECV and serves every other sender between pulls. The
-/// replies carry, in order:
+/// on init-logd's handover endpoint (`crate::init_log`) that svcmgr mints
+/// it for its first launch, and for each restart until procmgr reports
+/// init reaped (bootstrap `cap[1]`); a restarted instance's pull continues
+/// the drain where the dead one's stopped. While the pulls come init-logd
+/// receives on the handover endpoint alone, and the master log endpoint's
+/// senders wait. The replies carry, in order:
 ///
 /// * A header — the total history-entry count and the active slot
 ///   count.
@@ -94,8 +94,8 @@ pub const HANDOVER_PULL: u64 = 13;
 /// See `services/logd/docs/handover-protocol.md` § Deferred releases.
 ///
 /// Decoupling termination from the multi-chunk data drain keeps a
-/// dropped data chunk (a kernel IPC rendezvous race on the shared,
-/// multi-sender log endpoint) from wedging init-logd — which would
+/// dropped data chunk (a call that fails or runs out of its bound)
+/// from wedging init-logd — which would
 /// otherwise block procmgr's reap of init's Memory caps indefinitely.
 pub const HANDOVER_RELEASE: u64 = 14;
 
@@ -1023,10 +1023,10 @@ const ROWS: [Row<LogOp>; 17] = [
 
 /// The table logd checks every request on the master log endpoint against
 /// before it serves it. A label with no row ([`GET_LOG_CAP`] among them, and
-/// [`HANDOVER_PULL`] and [`HANDOVER_RELEASE`], which init-logd alone serves,
-/// by `crate::init_log::TABLE`) is refused `crate::gate::Refusal::UnknownLabel`, and a
-/// label on a badge of another kind than its rows'
-/// `crate::gate::Refusal::WrongKind`. Specified in
+/// [`HANDOVER_PULL`] and [`HANDOVER_RELEASE`], which init-logd serves on its
+/// handover endpoint, by `crate::init_log::HANDOVER_TABLE`) is refused
+/// `crate::gate::Refusal::UnknownLabel`, and a label on a badge of another kind
+/// than its rows' `crate::gate::Refusal::WrongKind`. Specified in
 /// `services/logd/docs/ipc-interface.md` § Endpoint.
 pub const TABLE: Table<LogOp, BadgeLayout> = Table::new(&ROWS);
 
@@ -1315,9 +1315,9 @@ mod tests
         }
     }
 
-    // Defect caught: a label the master endpoint does not serve (one init-logd
-    // alone answers, or a session endpoint's) admitted there, or a stream
-    // label refused for its packed length, level or age.
+    // Defect caught: a label the master endpoint does not serve (one of
+    // init-logd's handover endpoint's, or a session endpoint's) admitted there,
+    // or a stream label refused for its packed length, level or age.
     #[test]
     fn a_label_outside_the_table_is_refused_as_unknown()
     {

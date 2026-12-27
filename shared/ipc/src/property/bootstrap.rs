@@ -267,9 +267,9 @@ pub(crate) fn request_refusal_holds(request: &IpcMessage, expected_badge: u64)
 /// round is `INVALID`. A round it reads names each delivered cap in order,
 /// packs back to the same words, and to the same caps with a stand-in for
 /// each cap of `0` ([`named_pack_holds`]), and fills a table as
-/// [`named_table_holds`] states. A delivered cap of `0`, the handle the
-/// kernel delivers for a cap a revoke freed in transfer, is read and named
-/// like any other, though no pack makes it.
+/// [`named_table_holds`] states. A cap of `0`, which names no capability, is
+/// read and named like any other, though no pack makes it and the kernel
+/// delivers none.
 pub(crate) fn named_round_holds(reply: &IpcMessage)
 {
     if let Ok(round) = round_of(reply)
@@ -452,9 +452,8 @@ fn named_read_of_round(round: &BootstrapRound) -> Option<NamedWindow>
 /// round's own words, and to its caps with a stand-in for each cap of `0`.
 fn named_pack_holds(names: &[&[u8]], caps: &[u64], words: &[u64])
 {
-    // No pack sends a cap of `0`, which the kernel delivers for a cap freed
-    // in transfer, so a stand-in packs in its place: the words do not depend
-    // on the caps.
+    // No pack sends a cap of `0`, which names no capability, so a stand-in
+    // packs in its place: the words do not depend on the caps.
     let mut sent = [0u64; MSG_CAP_SLOTS_MAX];
     for (dst, &cap) in sent.iter_mut().zip(caps)
     {

@@ -15,11 +15,12 @@
 //! * **Sender side (init's own log line emission):** early boot writes
 //!   directly to the serial port; once the log thread is up, init's main
 //!   thread switches to the same `STREAM_BYTES` IPC path that std-built
-//!   services use, with a badged SEND cap carrying badge
-//!   `LOG_BADGE_INIT` so the receiver attributes init's lines correctly.
+//!   services use, through the `log` crate and so within its bounds
+//!   (`shared/log/README.md` § Bounds), with a badged SEND cap carrying
+//!   badge `LOG_BADGE_INIT` so the receiver attributes init's lines correctly.
 //!
 //! * **Receiver side (`log_receive_loop`):** the dedicated log thread
-//!   loops on `ipc_recv` over the master log endpoint. Each
+//!   takes every message sent to the master log endpoint. Each
 //!   `STREAM_BYTES` message carries a badge (delivered by the kernel
 //!   from the badged SEND cap they hold) and a length-prefixed payload.
 //!   The thread serves only what the request gate admits
@@ -29,36 +30,41 @@
 //!   history ring for handover to real-logd. A `STREAM_RECORD` message is
 //!   one complete record: the thread renders it as one line
 //!   (`logd_codec::record`) and records it in the same ring, leaving the
-//!   sender's partial text line as it was.
+//!   sender's partial text line as it was. What one message and one sender
+//!   write to the serial port is bounded (`init_sender_table::console`).
 //!
 //! * **Kernel log (`KernelReader`):** the log thread is the kernel log's
-//!   first reader. It waits on a wait set holding the master log endpoint
-//!   and a notification the kernel signals when it appends a line, writes
+//!   first reader. A notification the kernel signals when it appends a line is
+//!   the third member of the wait set the thread waits on. The thread writes
 //!   each kernel line to the serial port as a `[kernel]` line among the
 //!   senders' lines, and records it in the history ring under
 //!   `LOG_BADGE_KERNEL` (`docs/console-model.md` item 3). It stops reading
-//!   at the handover's first pull, after one last read.
+//!   at the handover's first pull and leaves the rest to real-logd.
 //!
 //! * **Handover (`HANDOVER_PULL` + `HANDOVER_RELEASE`):** the receiver
-//!   serves real-logd's drain of the badge table and history ring, and
+//!   serves real-logd's drain of the badge table and history ring on an
+//!   endpoint of its own, so no pull waits behind the senders, and
 //!   exits on the release, as `services/logd/docs/handover-protocol.md`
 //!   § Call shape and § Termination specify; the wire contract is
 //!   `logd_codec::handover` (`services/logd/codec`).
+
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::PAGE_SIZE;
 use crate::arch;
 use crate::bootstrap::BootArena;
 use init_protocol::InitInfo;
-use init_sender_table::{SenderSlot, SenderTable};
+use init_sender_table::console::{Head, write_line};
+use init_sender_table::{Registration, SenderSlot, SenderTable};
 
 use ipc::gate::gate;
-use ipc::init_log::InitLogOp;
+use ipc::init_log::HandoverOp;
 use ipc::log_labels::{LogOp, StreamOp};
 use ipc::log_record::{RECORD_MAX_BYTES, Record};
-use ipc::serve::{Reply, next_request};
+use ipc::serve::Reply;
 use ipc::stream_labels::{
-    LEVEL_CRITICAL, LEVEL_EMERGENCY, LEVEL_INFO, LEVEL_WARN, RECORD_ACCEPTED, RECORD_REJECTED,
-    STREAM_BYTES, age_of, length_bits, length_of, level_bits, level_of,
+    LEVEL_CRITICAL, LEVEL_EMERGENCY, LEVEL_INFO, LEVEL_WARN, NAME_REFUSED, RECORD_ACCEPTED,
+    RECORD_REJECTED, WINDOW_FULL, age_of, length_of, level_of,
 };
 use logd_codec::LINE_BUF_SIZE;
 use logd_codec::handover::{self, NameResend};
@@ -94,9 +100,6 @@ const _: () = assert!(LOG_THREAD_IPC_BUF_VA + crate::PAGE_SIZE <= LOG_THREAD_GUA
 /// capacity: [`SENDERS`] and [`HISTORY`] live in BSS, not on this stack.
 pub(crate) const LOG_THREAD_STACK_PAGES: u64 = 4;
 
-/// Max bytes per IPC chunk. Must match `MSG_DATA_WORDS_MAX * 8` from `syscall_abi`.
-const STREAM_CHUNK_SIZE: usize = syscall_abi::MSG_DATA_WORDS_MAX * 8;
-
 /// Maximum number of distinct sender badges the log receiver tracks at once.
 /// Every process that logs before real-logd takes over the endpoint holds a
 /// slot (boots peak at about 15), and each registers its name once, so a
@@ -114,11 +117,6 @@ const MAX_SENDERS: usize = 32;
 const HISTORY_RING_BYTES: usize = 16 * 1024;
 
 // ── Mutable state (sender side, main-thread bound) ──────────────────────────
-
-/// Badged SEND cap on the log endpoint that init's own `log()` writes to.
-/// Set after the log thread is up. Zero before then; falls back to direct
-/// serial output.
-static mut INIT_LOG_SEND: u64 = 0;
 
 /// IPC buffer pointer for the main thread (set after IPC buffer is mapped).
 static mut MAIN_IPC_BUF: *mut u64 = core::ptr::null_mut();
@@ -151,20 +149,20 @@ pub fn log_fmt(level: u64, args: core::fmt::Arguments<'_>)
 /// boot module's text among them) and hold no newline.
 pub fn log_parts(level: u64, parts: &[&[u8]])
 {
-    // SAFETY: INIT_LOG_SEND and MAIN_IPC_BUF are written once by the main
-    // thread before any IPC log call; log thread only reads its own argument.
-    let cap = unsafe { INIT_LOG_SEND };
-    // SAFETY: see above.
+    // SAFETY: MAIN_IPC_BUF is written once, by this thread, the main one,
+    // before any IPC log call.
     let ipc_buf = unsafe { MAIN_IPC_BUF };
+    let cap = ::log::ensure_badged_cap(ipc_buf);
 
     if cap != 0 && !ipc_buf.is_null()
     {
-        for part in parts
-        {
-            ipc_log(cap, ipc_buf, level, part);
-        }
         // The newline ends the line, so the receiver flushes it.
-        ipc_log(cap, ipc_buf, level, b"\n");
+        for part in parts.iter().copied().chain([&b"\n"[..]])
+        {
+            // SAFETY: ipc_buf is the main thread's registered IPC buffer page
+            // (`set_ipc_logging`), and only that thread logs here.
+            unsafe { ::log::write_bytes(cap, ipc_buf, level, part) };
+        }
     }
     else
     {
@@ -172,45 +170,34 @@ pub fn log_parts(level: u64, parts: &[&[u8]])
     }
 }
 
-/// Switch the main thread from direct serial to IPC-based logging.
+/// Switch the main thread from direct serial to IPC-based logging, and
+/// register [`INIT_NAME`] for its lines.
 ///
 /// Must be called exactly once after the log thread has started. `cap` must
 /// be a badged SEND cap on the log endpoint with the badge identifying the
-/// sender (badge `1` — init's self-identity — for init's own diagnostics).
+/// sender (badge `1` — init's self-identity — for init's own diagnostics),
+/// and `ipc_buf` the main thread's registered IPC buffer page. From here the
+/// main thread's log calls are the `log` crate's, so none waits longer than
+/// its bounds, whoever serves the endpoint, and none leaves a capability of a
+/// reply behind.
 pub fn set_ipc_logging(cap: u64, ipc_buf: *mut u64)
 {
-    // SAFETY: single main thread; log thread only reads its own argument.
-    unsafe {
-        INIT_LOG_SEND = cap;
-    }
-    // SAFETY: single main thread; log thread only reads its own argument.
+    ::log::install_badged_cap(cap);
+    // SAFETY: the main thread, this one, is the only thread that names it.
     unsafe {
         MAIN_IPC_BUF = ipc_buf;
     }
+    // SAFETY: the caller's `ipc_buf` is this thread's registered IPC buffer.
+    unsafe { ::log::register_name(cap, ipc_buf, INIT_NAME) };
 }
 
-/// Send a `STREAM_REGISTER_NAME` message on init's own log SEND cap so the
-/// mediator labels `[init]` lines correctly. Must be called exactly once
-/// after `set_ipc_logging`.
-pub fn register_name(name: &[u8])
+/// Send each later line of the main thread once. Called before
+/// `HANDOVER_COMPLETE`, on which svcmgr starts real-logd: from then on the
+/// endpoint's server is one that init does not wait for, since procmgr reaps
+/// init only once the main thread has exited.
+pub fn set_no_wait()
 {
-    // SAFETY: INIT_LOG_SEND and MAIN_IPC_BUF are written once by the main
-    // thread; log thread only reads its own argument.
-    let cap = unsafe { INIT_LOG_SEND };
-    // SAFETY: see above.
-    let ipc_buf = unsafe { MAIN_IPC_BUF };
-    if cap == 0 || ipc_buf.is_null() || name.is_empty()
-    {
-        return;
-    }
-    let len = name.len().min(STREAM_CHUNK_SIZE);
-    let label = ipc::stream_labels::STREAM_REGISTER_NAME | length_bits(len);
-    let msg = ipc::IpcMessage::builder(label)
-        // `len` is at most `name.len()`.
-        .bytes(0, name.get(..len).unwrap_or_default())
-        .build();
-    // SAFETY: ipc_buf registered by main thread.
-    let _ = unsafe { ipc::ipc_call(cap, &msg, ipc_buf) };
+    ::log::set_no_wait();
 }
 
 // ── Serial output ────────────────────────────────────────────────────────────
@@ -235,30 +222,88 @@ fn serial_line(level: u64, parts: &[&[u8]])
     arch::current::serial_write_byte(b'\n');
 }
 
-// ── Stream byte sender (matches ruststd's stdio path) ──────────────────────
+// ── Log thread ───────────────────────────────────────────────────────────────
 
-/// Send up to `STREAM_CHUNK_SIZE` bytes per IPC call on `cap` using the
-/// `STREAM_BYTES` label at `level` (`level_bits`). Sends multiple calls if
-/// `bytes` exceeds the chunk size; the receiver concatenates each call's
-/// payload in order and gives the line the level of its first byte's call.
-fn ipc_log(cap: u64, ipc_buf: *mut u64, level: u64, bytes: &[u8])
+/// Members of the log thread's wait set: the master log endpoint, the
+/// handover endpoint and the kernel log's notification.
+pub(crate) const LOG_WAIT_MEMBERS: u32 = 3;
+
+/// What the log thread serves: the two endpoints, and the wait set both are
+/// members of. Every capability is init's own.
+pub struct LogEndpoints
 {
-    if bytes.is_empty()
-    {
-        return;
-    }
+    /// The master log endpoint, which every sender's SEND is on and real-logd
+    /// receives on after init-logd.
+    pub log: u64,
+    /// The handover endpoint, on which init-logd alone receives and real-logd
+    /// drains and releases it.
+    pub handover: u64,
+    /// The wait set.
+    wait_set: u64,
+}
 
-    for chunk in bytes.chunks(STREAM_CHUNK_SIZE)
+/// Create what the log thread serves, from init's arena
+/// (`bootstrap::init_retype_reserve_pages`). A failure ends the boot, as the
+/// failure of any of init's endpoints does: with one thread, init-logd could
+/// serve only one of the endpoints without the wait set, and so either no
+/// sender or no handover.
+pub fn create_endpoints() -> LogEndpoints
+{
+    fn made(what: &str, result: Result<u64, i64>) -> u64
     {
-        let chunk_len = chunk.len();
-        let label = STREAM_BYTES | length_bits(chunk_len) | level_bits(level);
-        let msg = ipc::IpcMessage::builder(label).bytes(0, chunk).build();
-        // SAFETY: ipc_buf was registered by the caller (init main thread).
-        let _ = unsafe { ipc::ipc_call(cap, &msg, ipc_buf) };
+        result.unwrap_or_else(|_| {
+            log_fmt(
+                LEVEL_EMERGENCY,
+                format_args!("FATAL: cannot create the {what}"),
+            );
+            syscall::thread_exit()
+        })
+    }
+    let slab = crate::endpoint_slab();
+    let log_ep = made("log endpoint", syscall::cap_create_endpoint(slab));
+    let handover = made("log handover endpoint", syscall::cap_create_endpoint(slab));
+    let wait_set = made(
+        "log wait set",
+        syscall::wait_set_create(slab, LOG_WAIT_MEMBERS).and_then(|ws| {
+            syscall::wait_set_add(ws, log_ep, WS_LOG_EP)?;
+            syscall::wait_set_add(ws, handover, WS_HANDOVER_EP)?;
+            Ok(ws)
+        }),
+    );
+    LogEndpoints {
+        log: log_ep,
+        handover,
+        wait_set,
     }
 }
 
-// ── Log thread ───────────────────────────────────────────────────────────────
+/// The capabilities of [`LogEndpoints`] the log thread runs on, stored by
+/// [`spawn_log_thread`] before the thread starts.
+static LOG_EP: AtomicU64 = AtomicU64::new(0);
+/// See [`LOG_EP`].
+static HANDOVER_EP: AtomicU64 = AtomicU64::new(0);
+/// See [`LOG_EP`].
+static LOG_WAIT_SET: AtomicU64 = AtomicU64::new(0);
+
+/// End the log thread's service as it exits, whatever ends it: no endpoint is
+/// a member of its wait set any more, so real-logd can add the log endpoint to
+/// its own, and every SEND on the handover endpoint, svcmgr's source among
+/// them, is revoked. A logd started from here on is given none, and a call on
+/// one it already holds fails at once instead of waiting for init's reap.
+fn close_endpoints()
+{
+    let ws = LOG_WAIT_SET.swap(0, Ordering::Relaxed);
+    let handover = HANDOVER_EP.swap(0, Ordering::Relaxed);
+    if ws == 0
+    {
+        return;
+    }
+    let _ = syscall::wait_set_remove(ws, LOG_EP.load(Ordering::Relaxed));
+    let _ = syscall::wait_set_remove(ws, handover);
+    let _ = syscall::cap_delete(ws);
+    let _ = syscall::cap_revoke_all(handover);
+    let _ = syscall::cap_delete(handover);
+}
 
 /// Spawn a dedicated log-receiving thread so the main thread can continue
 /// bootstrap orchestration (making IPC calls to vfsd etc.) without blocking
@@ -281,12 +326,15 @@ fn ipc_log(cap: u64, ipc_buf: *mut u64, level: u64, bytes: &[u8])
 pub unsafe fn spawn_log_thread(
     info: &InitInfo,
     arena: &mut BootArena,
-    log_ep: u64,
+    endpoints: &LogEndpoints,
     ioport_cap: u64,
     kernel_log_cap: u64,
 ) -> u64
 {
-    KERNEL_LOG_CAP.store(kernel_log_cap, core::sync::atomic::Ordering::Relaxed);
+    KERNEL_LOG_CAP.store(kernel_log_cap, Ordering::Relaxed);
+    LOG_EP.store(endpoints.log, Ordering::Relaxed);
+    HANDOVER_EP.store(endpoints.handover, Ordering::Relaxed);
+    LOG_WAIT_SET.store(endpoints.wait_set, Ordering::Relaxed);
 
     // Offset-map the log thread's stack pages from init's arena into init's
     // address space, writable (W^X: not executable). `place_page` maps the
@@ -361,8 +409,8 @@ pub unsafe fn spawn_log_thread(
 
     let stack_top = LOG_THREAD_STACK_VA + LOG_THREAD_STACK_PAGES * PAGE_SIZE;
 
-    // The thread's one argument word is log_ep's full handle.
-    let arg = log_ep;
+    // The thread's argument word is unused: it reads the statics stored above.
+    let arg = 0;
 
     // SAFETY: `log_thread_entry` is an `extern "C" fn(u64) -> !`; `stack_top`
     // tops the stack pages placed above for this thread alone, which nothing
@@ -392,16 +440,14 @@ pub unsafe fn spawn_log_thread(
 
 /// Entry point for the log thread: the log receive loop. Never returns.
 ///
-/// Called via `thread_configure` with `arg` = log endpoint cap slot (RECV).
-extern "C" fn log_thread_entry(arg: u64) -> !
+/// Called via `thread_configure`; its argument is unused.
+extern "C" fn log_thread_entry(_arg: u64) -> !
 {
-    let log_ep = arg;
-
     // LOG_THREAD_IPC_BUF_VA is the IPC buffer `spawn_log_thread` created this
     // thread with, page-aligned.
     let ipc_buf = LOG_THREAD_IPC_BUF_VA as *mut u64;
 
-    log_receive_loop(log_ep, ipc_buf);
+    log_receive_loop(ipc_buf);
 }
 
 // ── Log receive loop ─────────────────────────────────────────────────────────
@@ -413,38 +459,39 @@ extern "C" fn log_thread_entry(arg: u64) -> !
 /// thread is its only user; `log_receive_loop` takes the one reference to it.
 static mut SENDERS: SenderTable<MAX_SENDERS> = SenderTable::new();
 
-/// Captured history: the completed log lines `consume_bytes` records and
-/// the records `consume_record` records, for handover to real-logd, oldest
+/// Captured history: the completed log lines and the records
+/// `take_stream` records, for handover to real-logd, oldest
 /// dropped first when full. Too large for the
 /// log thread's 16 KiB stack, so it sits in init's BSS like [`SENDERS`]. The
 /// log thread is its only user; `log_receive_loop` takes the one reference
 /// to it.
 static mut HISTORY: HistoryRing<HISTORY_RING_BYTES> = HistoryRing::new();
 
-/// Set when init-logd acknowledges real-logd's `HANDOVER_RELEASE`. The
-/// receive loop checks this on the next iteration and exits cleanly via
-/// `sys_thread_exit`, terminating the init-logd thread. It writes nothing to
-/// the UART on the way: its last line goes out before the acknowledgement.
-static HANDOVER_COMPLETE: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+/// How long, in milliseconds, init-logd waits for real-logd's next handover
+/// call before it serves the senders again (`log_receive_loop`). real-logd
+/// makes its next call as soon as it has stored the last one's reply, so the
+/// wait runs out only when real-logd died in the drain or waits, in it, on a
+/// service that waits on its own log call; serving the senders ends that wait.
+const HANDOVER_HOLD_MS: u64 = 500;
 
-/// Record a completed line, stamped `us`, in the history ring. Called from
-/// `consume_bytes` for every newline-terminated or buffer-full payload.
-fn history_push(history: &mut HistoryRing<HISTORY_RING_BYTES>, slot: &SenderSlot, us: u64)
-{
-    history.push(slot.badge(), us, slot.level(), slot.line());
-}
+const _: () = assert!(HANDOVER_HOLD_MS < handover::HANDOVER_CALL_TIMEOUT_MS as u64);
 
-/// When the message labelled `label` was emitted, in microseconds since
-/// boot, the time its line or record is stamped with: now, less the age its
-/// sender gave it (`ipc::stream_labels::age_of`), which a message sent from a
-/// queue carries (shared/log's `MessageQueue`) and any other carries as 0.
-fn emitted_at(label: u64) -> u64
+/// Microseconds since boot.
+fn now_us() -> u64
 {
     // Source: `SYS_SYSTEM_INFO(ElapsedUs)` — kernel handler returns
     // `unwrap_or(0)` and never errors.
-    let now = syscall::system_info(syscall_abi::SystemInfoType::ElapsedUs as u64).unwrap_or(0);
-    now.saturating_sub(age_of(label))
+    syscall::system_info(syscall_abi::SystemInfoType::ElapsedUs as u64).unwrap_or(0)
+}
+
+/// When the message labelled `label`, taken at `now_us`, was emitted, in
+/// microseconds since boot, the time its line or record is stamped with: now,
+/// less the age its sender gave it (`ipc::stream_labels::age_of`), which a
+/// message sent from a queue carries (shared/log's `MessageQueue`) and any
+/// other carries as 0.
+fn emitted_at(label: u64, now_us: u64) -> u64
+{
+    now_us.saturating_sub(age_of(label))
 }
 
 /// `RecvGuard` diagnostic hook. Init's serial sink is direct, so emit
@@ -461,30 +508,42 @@ fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, _err: i64)
         ipc::recv_guard::RecvFailureStage::Fatal =>
         {
             flush_synthetic_logd_line(b"log recv loop wedged; exiting");
+            close_endpoints();
         }
     }
 }
 
-/// Receive byte-stream messages from services and write them to the serial
-/// port, prefixing each line with the sender's `[name]` (extracted from the
-/// per-message kernel-delivered badge). The request gate decides each message
-/// first (`ipc::init_log::TABLE`), and one it refuses is answered its refusal,
-/// so only a sender real-logd serves gets a slot. Also services real-logd's
-/// `HANDOVER_PULL` data drain and its terminal `HANDOVER_RELEASE`; an
-/// acknowledged release sets `HANDOVER_COMPLETE`, and the next loop
-/// iteration self-terminates the thread. Every reply ends its turn and goes
-/// through one slot: with the kernel log's wait set the slot sends alone, at
-/// the loop's top before the wait (`Reply::in_wait_set`); without it the
-/// loop is the endpoint's one receiver, and the reply rides the receive
-/// (`Reply::new`). The acknowledged release is sent alone before the exit
-/// (`Reply::send_last`).
+/// Serve the log and handover endpoints until real-logd's acknowledged
+/// `HANDOVER_RELEASE`, then exit the thread.
+///
+/// On the log endpoint, byte-stream messages from services are written to the
+/// serial port, each line prefixed with the sender's `[name]` (extracted from
+/// the per-message kernel-delivered badge). The request gate decides each
+/// message first (`ipc::init_log::TABLE`), and one it refuses is answered its
+/// refusal, so only a sender real-logd serves gets a slot. The handover
+/// endpoint (`ipc::init_log::HANDOVER_TABLE`) serves real-logd's
+/// `HANDOVER_PULL` data drain and its terminal `HANDOVER_RELEASE`.
+///
+/// The wait set gives each ready member its turn, so real-logd's first pull
+/// waits for at most one sender's message and one kernel log read, however
+/// many senders wait. From each pull the loop receives on the handover
+/// endpoint alone until the release or [`HANDOVER_HOLD_MS`] with no call, so
+/// no later one waits for a sender at all.
+///
+/// Every reply goes through one slot, which sends alone, at the loop's top
+/// before the wait (`Reply::in_wait_set`). The acknowledged release is sent
+/// alone before the exit (`Reply::send_last`), and nothing is written to the
+/// UART after it.
 #[expect(
     clippy::large_stack_frames,
-    reason = "the received `recv`, the `reply` and the per-arm `IpcMessage::new` replies \
-              (`IpcMessage`s, 568 B each); on the log thread's 16 KiB stack"
+    reason = "the received `recv` and the `reply` (`IpcMessage`s, 568 B each) and the copies of \
+              them the calls make; on the log thread's 16 KiB stack"
 )]
-fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
+fn log_receive_loop(ipc_buf_raw: *mut u64) -> !
 {
+    let log_ep = LOG_EP.load(Ordering::Relaxed);
+    let handover_ep = HANDOVER_EP.load(Ordering::Relaxed);
+    let ws = LOG_WAIT_SET.load(Ordering::Relaxed);
     // SAFETY: the log thread runs this loop once and never returns from it,
     // and nothing else names SENDERS, so this is the only reference to it.
     let senders = unsafe { &mut *core::ptr::addr_of_mut!(SENDERS) };
@@ -495,152 +554,218 @@ fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
     // sinks and persistent store open, and a flush is deferred to it
     // (`handover::unserved_reply`).
     let mut drain_begun = false;
-    let mut kernel = KernelReader::start(log_ep);
+    // Whether the next receive is on the handover endpoint alone.
+    let mut holding = false;
+    let mut kernel = KernelReader::start(ws);
     kernel.drain(history);
 
-    let mut reply = if kernel.ws == 0
-    {
-        Reply::new()
-    }
-    else
-    {
-        Reply::in_wait_set()
-    };
+    let mut reply = Reply::in_wait_set();
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
     loop
     {
-        if HANDOVER_COMPLETE.load(core::sync::atomic::Ordering::Acquire)
+        // SAFETY: ipc_buf_raw is the log thread's registered IPC buffer page.
+        unsafe { reply.flush(log_ep, ipc_buf_raw) };
+        let ready = if holding
         {
-            kernel.close(log_ep);
-            arch::current::serial_release();
-            syscall::thread_exit();
-        }
-
-        let received = if kernel.ws == 0
-        {
-            // SAFETY: ipc_buf_raw is the log thread's registered IPC buffer page.
-            unsafe { next_request(log_ep, &mut reply, ipc_buf_raw) }
+            Ok(WS_HANDOVER_EP)
         }
         else
         {
-            // SAFETY: ipc_buf_raw is the log thread's registered IPC buffer page.
-            unsafe { reply.flush(log_ep, ipc_buf_raw) };
-            match syscall::wait_set_wait(kernel.ws)
-            {
-                Ok(WS_KERNEL_LOG) =>
-                {
-                    guard.on_success();
-                    kernel.wake(history);
-                    continue;
-                }
-                // The endpoint is ready: a sender waits, so this takes its
-                // message at once. Nothing else receives on the endpoint
-                // while init-logd runs, so a sender gone meanwhile is the
-                // only `WouldBlock`.
-                // SAFETY: ipc_buf_raw is the log thread's registered IPC buffer page.
-                Ok(_) => match unsafe { ipc::ipc_try_recv(log_ep, ipc_buf_raw) }
-                {
-                    Err(e) if e == syscall_abi::SyscallError::WouldBlock as i64 => continue,
-                    other => other,
-                },
-                Err(e) => Err(e),
-            }
+            syscall::wait_set_wait(ws)
         };
-        let Ok(recv) = received.inspect_err(|&e| guard.on_failure(e))
-        else
+        if ready == Ok(WS_KERNEL_LOG)
         {
+            guard.on_success();
+            kernel.wake(history);
             continue;
-        };
-        guard.on_success();
-
-        let request = match gate(&ipc::init_log::TABLE, &recv)
+        }
+        let from_logd = ready == Ok(WS_HANDOVER_EP);
+        let ep = if from_logd { handover_ep } else { log_ep };
+        // A set that names an endpoint has a caller waiting on it, unless the
+        // caller has gone since, so the receive after a wait takes it at once.
+        let wait = if holding
         {
-            Ok(request) => request,
-            Err(refused) =>
+            HANDOVER_HOLD_MS
+        }
+        else
+        {
+            syscall::WAIT_TRY_ONCE
+        };
+        // SAFETY: ipc_buf_raw is the log thread's registered IPC buffer page.
+        let received = ready.and_then(|_| unsafe { ipc::ipc_recv_timeout(ep, ipc_buf_raw, wait) });
+        holding = false;
+        let recv = match received
+        {
+            Ok(recv) => recv,
+            Err(e) if e == syscall_abi::SyscallError::WouldBlock as i64 => continue,
+            Err(e) =>
             {
-                reply.set(refused.reply());
+                guard.on_failure(e);
                 continue;
             }
         };
-        match request.op()
+        guard.on_success();
+
+        if from_logd
         {
-            InitLogOp::Log(LogOp::Stream(op)) =>
+            match gate(&ipc::init_log::HANDOVER_TABLE, &recv)
             {
-                reply.set_status(take_stream(op, senders, history, &mut drain, &recv));
-            }
-            InitLogOp::HandoverPull =>
-            {
-                // The first pull ends the kernel log reading: the kernel's lines
-                // so far are written and in the history this drain sends, and
-                // real-logd reads the rest after the release.
-                kernel.stop(history);
-                drain_begun = true;
-                reply.set(drain.next_chunk(senders, history));
-            }
-            InitLogOp::HandoverRelease =>
-            {
-                // Real-logd's terminal release: the sole init-logd exit trigger,
-                // independent of the data drain's progress (`release_status`). On
-                // an ack the next loop iteration self-terminates the thread.
-                drain_begun = true;
-                let status = release_status(&mut drain, &mut kernel, history);
-                reply.set_status(status);
-                if status == handover::RELEASE_ACK
+                Ok(request) =>
                 {
-                    // The thread exits at the loop's top and receives no more, so
-                    // the acknowledgement goes alone. No flush of this slot binds
-                    // a call (one sends alone, and the other loop makes none), so
-                    // none is held to refuse.
-                    // SAFETY: ipc_buf_raw is the log thread's registered IPC buffer page.
-                    unsafe { reply.send_last(|_| 0, ipc_buf_raw) };
-                    HANDOVER_COMPLETE.store(true, core::sync::atomic::Ordering::Release);
+                    drain_begun = true;
+                    // Real-logd reads the kernel log from here on: what this
+                    // thread has written of it is in the history the drain
+                    // sends, and a release with no pull before it (a pull the
+                    // kernel dropped) hands it over too.
+                    kernel.stop(ws);
+                    let state = (&mut drain, &mut *senders, &mut *history);
+                    if serve_handover(request.op(), state, &mut reply)
+                    {
+                        // SAFETY: ipc_buf_raw is the log thread's registered
+                        // IPC buffer page.
+                        unsafe { reply.send_last(|_| 0, ipc_buf_raw) };
+                        close_endpoints();
+                        arch::current::serial_release();
+                        syscall::thread_exit();
+                    }
+                    holding = true;
                 }
+                Err(refused) => reply.set(refused.reply()),
             }
-            InitLogOp::Log(
-                op @ (LogOp::Read(_)
-                | LogOp::SinkList
-                | LogOp::SinkSet
-                | LogOp::Flush
-                | LogOp::CrashOrigin
-                | LogOp::Minter(_)),
-            ) =>
+        }
+        else
+        {
+            match gate(&ipc::init_log::TABLE, &recv)
             {
-                // A label only real-logd serves: the answer its protocol reads as
-                // no logd serving it yet, or that holds of init-logd.
-                reply.set(handover::unserved_reply(drain_begun, op, &recv));
+                Ok(request) => match request.op()
+                {
+                    LogOp::Stream(op) =>
+                    {
+                        take_stream(op, (&mut *senders, history), &mut drain, &recv, &mut reply);
+                    }
+                    op @ (LogOp::Read(_)
+                    | LogOp::SinkList
+                    | LogOp::SinkSet
+                    | LogOp::Flush
+                    | LogOp::CrashOrigin
+                    | LogOp::Minter(_)) =>
+                    {
+                        // A label only real-logd serves: the answer its
+                        // protocol reads as no logd serving it yet, or that
+                        // holds of init-logd.
+                        reply.set(handover::unserved_reply(drain_begun, op, &recv));
+                    }
+                },
+                Err(refused) => reply.set(refused.reply()),
             }
         }
         delete_moved_caps(&recv);
     }
 }
 
-/// Take an admitted stream message, and return the status to answer it with:
-/// the lines and names go to the sender's slot, which the message's badge
-/// names.
+/// Take an admitted stream message at the time it arrived, and set the reply
+/// to answer it with: the lines and names go to the sender's slot, which the
+/// message's badge names. A line message of a sender past its console budget
+/// is refused `WINDOW_FULL`, nothing of it taken, with the milliseconds after
+/// which to send it again, as real-logd refuses one past its window.
 fn take_stream(
     op: StreamOp,
-    senders: &mut SenderTable<MAX_SENDERS>,
-    history: &mut HistoryRing<HISTORY_RING_BYTES>,
+    (senders, history): (
+        &mut SenderTable<MAX_SENDERS>,
+        &mut HistoryRing<HISTORY_RING_BYTES>,
+    ),
     drain: &mut HandoverDrain,
     recv: &ipc::IpcMessage,
-) -> u64
+    reply: &mut Reply,
+)
 {
-    let byte_len = length_of(recv.label);
+    let out = &mut arch::current::serial_write_byte;
+    let (badge, now) = (recv.badge, now_us());
+    let bytes = recv.data_bytes();
+    let len = length_of(recv.label);
+    let at = (level_of(recv.label), emitted_at(recv.label, now), now);
+    if op == StreamOp::RegisterName
+    {
+        let name = bytes.get(..len.min(bytes.len())).unwrap_or_default();
+        let status = match senders.register_name(badge, name)
+        {
+            Registration::Named(idx) =>
+            {
+                senders.announce(idx, now, out);
+                drain.name_resend.note_name_change(idx);
+                0
+            }
+            Registration::Unchanged => 0,
+            Registration::Refused => NAME_REFUSED,
+        };
+        reply.set_status(status);
+        return;
+    }
+    if let Some(hint) = senders.window_full(badge, now)
+    {
+        reply.set(
+            ipc::IpcMessage::builder(WINDOW_FULL)
+                .word(0, u64::from(hint))
+                .build(),
+        );
+        return;
+    }
+    let new_name = if op == StreamOp::Record
+    {
+        // A payload longer than a record or than the message, or one that is
+        // no record, is neither written nor recorded.
+        let payload = bytes.get(..len).filter(|_| len <= RECORD_MAX_BYTES);
+        let Some(record) = payload.and_then(|payload| Record::decode(payload).ok())
+        else
+        {
+            reply.set_status(RECORD_REJECTED);
+            return;
+        };
+        history.push_record(badge, at.1, at.0, record.payload());
+        reply.set_status(RECORD_ACCEPTED);
+        senders.take_record(badge, &record, at, out)
+    }
+    else
+    {
+        let text = bytes.get(..len.min(bytes.len())).unwrap_or_default();
+        let record = |slot: &SenderSlot| {
+            history.push(slot.badge(), at.1, slot.level(), slot.line());
+        };
+        reply.set_status(0);
+        senders.take_bytes(badge, text, at, record, out)
+    };
+    if let Some(idx) = new_name
+    {
+        drain.name_resend.note_name_change(idx);
+    }
+}
+
+/// Serve one of real-logd's two handover calls, setting the reply. Returns
+/// whether it is the acknowledged release, on which the thread exits: the
+/// sole trigger, independent of the data drain's progress
+/// ([`release_status`]).
+fn serve_handover(
+    op: HandoverOp,
+    (drain, senders, history): (
+        &mut HandoverDrain,
+        &mut SenderTable<MAX_SENDERS>,
+        &mut HistoryRing<HISTORY_RING_BYTES>,
+    ),
+    reply: &mut Reply,
+) -> bool
+{
     match op
     {
-        StreamOp::Bytes =>
+        HandoverOp::Pull =>
         {
-            consume_bytes(senders, history, recv, recv.badge, byte_len);
-            0
+            reply.set(drain.next_chunk(senders, history));
+            false
         }
-        StreamOp::Record => consume_record(senders, history, recv, recv.badge, byte_len),
-        StreamOp::RegisterName =>
+        HandoverOp::Release =>
         {
-            if let Some(slot_idx) = register_sender_name(senders, recv, recv.badge, byte_len)
-            {
-                drain.name_resend.note_name_change(slot_idx);
-            }
-            0
+            let status = release_status(drain, senders, history);
+            reply.set_status(status);
+            status == handover::RELEASE_ACK
         }
     }
 }
@@ -653,17 +778,14 @@ fn take_stream(
 /// real-logd writes its held self-log lines once acked
 /// (`services/logd/docs/handover-protocol.md` § Startup ordering), and a line
 /// of each written at once would interleave on the UART. An ack the bound
-/// forces with entries unsent is counted in a line before the last.
+/// forces with entries unsent is counted in a line before the last, and so are
+/// the lines left off the console that no line has counted yet.
 fn release_status(
     drain: &mut HandoverDrain,
-    kernel: &mut KernelReader,
-    history: &mut HistoryRing<HISTORY_RING_BYTES>,
+    senders: &SenderTable<MAX_SENDERS>,
+    history: &HistoryRing<HISTORY_RING_BYTES>,
 ) -> u64
 {
-    // A release with no pull before it (a pull the kernel dropped) ends the
-    // kernel log reading too, before the unsent entries are counted, so the
-    // kernel's last lines are among them.
-    kernel.stop(history);
     let unsent = history.unread(&drain.history);
     let status = drain.name_resend.release_status(unsent);
     if status == handover::RELEASE_ACK
@@ -674,6 +796,16 @@ fn release_status(
                 LEVEL_WARN,
                 handover::unsent_text(unsent).as_str().as_bytes(),
             );
+        }
+        let left_out = senders.left_out();
+        if left_out != 0
+        {
+            let mut text = logd_codec::BoundedStr::<LINE_BUF_SIZE>::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut text,
+                format_args!("{left_out} more lines left off the console, past its bounds"),
+            );
+            write_init_logd_line(LEVEL_WARN, text.as_str().as_bytes());
         }
         flush_synthetic_logd_line(b"handover complete; init-logd thread exiting");
     }
@@ -695,13 +827,16 @@ fn delete_moved_caps(recv: &ipc::IpcMessage)
 
 /// init's root `KernelLog` capability, stored by [`spawn_log_thread`] before
 /// the log thread starts; 0 when init holds none.
-static KERNEL_LOG_CAP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static KERNEL_LOG_CAP: AtomicU64 = AtomicU64::new(0);
 
 /// Wait-set badge of the master log endpoint.
 const WS_LOG_EP: u64 = 1;
 
 /// Wait-set badge of the kernel log's notification.
 const WS_KERNEL_LOG: u64 = 2;
+
+/// Wait-set badge of the handover endpoint.
+const WS_HANDOVER_EP: u64 = 3;
 
 /// The bit the kernel signals the kernel log's notification with.
 const KERNEL_LOG_BIT: u64 = 1;
@@ -711,13 +846,14 @@ const KERNEL_LOG_BIT: u64 = 1;
 const KERNEL_READ_BYTES: usize = 4096;
 
 /// Reads one wake makes at most. A kernel that prints as fast as init-logd
-/// writes cannot hold it in the drain: past the bound it signals its own
-/// notification, and the wait set gives the endpoint its turn first.
-const KERNEL_WAKE_READS: u32 = 8;
+/// writes cannot hold it: past the bound it signals its own notification, and
+/// the wait set gives the endpoints their turns first.
+const KERNEL_WAKE_READS: u32 = 1;
 
-/// Reads the last drain makes at most: the ring's bytes over a read's, many
-/// times over, so the drain ends with the ring read.
-const KERNEL_STOP_READS: u32 = 64;
+/// Reads the drain at the thread's start makes at most, before it serves its
+/// first sender: the ring's bytes over a read's, many times over, so the drain
+/// ends with the ring read.
+const KERNEL_START_READS: u32 = 64;
 
 /// The kernel log reads' buffer. Too large for the log thread's 16 KiB stack
 /// beside the receive loop's messages, so it sits in BSS; the log thread is
@@ -732,12 +868,9 @@ struct KernelReader
 {
     /// The `KernelLog` capability; 0 when there is none.
     cap: u64,
-    /// The notification the kernel signals when it appends.
+    /// The notification the kernel signals when it appends, a member of the
+    /// log thread's wait set while the reader reads.
     ntf: u64,
-    /// The wait set of the log endpoint and [`Self::ntf`]; 0 when the
-    /// reader could not be set up, and the loop receives on the endpoint
-    /// alone.
-    ws: u64,
     /// The records written so far.
     cursor: Cursor,
     /// Whether the reader reads: from a successful start to [`Self::stop`].
@@ -746,17 +879,16 @@ struct KernelReader
 
 impl KernelReader
 {
-    /// Set up the reader: the notification, bound as the kernel log's, and
-    /// the wait set of the log endpoint and that notification, retyped from
-    /// init's arena (`bootstrap::init_retype_reserve_pages`). A step that
-    /// fails leaves no reader, says so in one line, and the kernel goes on
-    /// writing its lines itself.
-    fn start(log_ep: u64) -> Self
+    /// Set up the reader: the notification, retyped from init's arena
+    /// (`bootstrap::init_retype_reserve_pages`), a member of the log thread's
+    /// wait set `ws` and bound as the kernel log's. A step that fails leaves
+    /// no reader, says so in one line, and the kernel goes on writing its
+    /// lines itself.
+    fn start(ws: u64) -> Self
     {
         let mut reader = Self {
-            cap: KERNEL_LOG_CAP.load(core::sync::atomic::Ordering::Relaxed),
+            cap: KERNEL_LOG_CAP.load(Ordering::Relaxed),
             ntf: 0,
-            ws: 0,
             cursor: Cursor::new(),
             reading: false,
         };
@@ -774,32 +906,20 @@ impl KernelReader
                 return reader;
             }
         };
-        let ws = match syscall::wait_set_create(crate::endpoint_slab(), 2)
-        {
-            Ok(ws) => ws,
-            Err(e) =>
-            {
-                let _ = syscall::cap_delete(ntf);
-                flush_kernel_log_failed("wait set create", e);
-                return reader;
-            }
-        };
         let cap = reader.cap;
-        let ready = syscall::wait_set_add(ws, log_ep, WS_LOG_EP)
-            .and_then(|()| syscall::wait_set_add(ws, ntf, WS_KERNEL_LOG))
+        let ready = syscall::wait_set_add(ws, ntf, WS_KERNEL_LOG)
             .map_err(|e| ("wait set add", e))
             .and_then(|()| {
                 syscall::kernel_log_bind(cap, ntf, KERNEL_LOG_BIT).map_err(|e| ("bind", e))
             });
         if let Err((what, e)) = ready
         {
-            let _ = syscall::cap_delete(ws);
+            let _ = syscall::wait_set_remove(ws, ntf);
             let _ = syscall::cap_delete(ntf);
             flush_kernel_log_failed(what, e);
             return reader;
         }
         reader.ntf = ntf;
-        reader.ws = ws;
         reader.reading = true;
         reader
     }
@@ -810,15 +930,15 @@ impl KernelReader
         let _ = syscall::notification_try_wait(self.ntf);
         if !self.drain_reads(history, KERNEL_WAKE_READS)
         {
-            // Records remain: come back to them after the endpoint's turn.
+            // Records may remain: come back to them after the endpoints' turns.
             let _ = syscall::notification_send(self.ntf, KERNEL_LOG_BIT);
         }
     }
 
-    /// Write every record the kernel holds after the last one written.
+    /// Write every record the kernel holds, before the first sender is served.
     fn drain(&mut self, history: &mut HistoryRing<HISTORY_RING_BYTES>)
     {
-        let _ = self.drain_reads(history, KERNEL_STOP_READS);
+        let _ = self.drain_reads(history, KERNEL_START_READS);
     }
 
     /// Read and write the kernel's records, at most `reads` reads, each
@@ -883,42 +1003,32 @@ impl KernelReader
         for part in line.parts()
         {
             history.push(ipc::log_badges::LOG_BADGE_KERNEL, record.us, level, part);
-            write_line_prefix_at(KERNEL_NAME, 1, level, record.us);
-            logd_codec::console::write_message(part, &mut arch::current::serial_write_byte);
-            arch::current::serial_write_byte(b'\r');
-            arch::current::serial_write_byte(b'\n');
+            let head = Head {
+                us: record.us,
+                level,
+                name: KERNEL_NAME,
+                instance: 1,
+            };
+            write_line(&head, part, &mut arch::current::serial_write_byte);
         }
     }
 
     /// Stop reading at the handover (`services/logd/docs/handover-protocol.md`
-    /// § Kernel log): write what the kernel holds, acknowledge it, and unbind,
-    /// so real-logd reads on from the record after the last one written.
-    /// A second call does nothing.
-    fn stop(&mut self, history: &mut HistoryRing<HISTORY_RING_BYTES>)
+    /// § Kernel log): acknowledge what was written and unbind, so real-logd
+    /// reads on from the record after the last one written. Nothing more is
+    /// written here, since real-logd's call waits. A second call does nothing.
+    fn stop(&mut self, ws: u64)
     {
         if !self.reading
         {
             return;
         }
-        self.drain(history);
         let _ = syscall::kernel_log_read(self.cap, 0, self.cursor.ack(), &mut []);
         let _ = syscall::kernel_log_bind(self.cap, 0, 0);
-        let _ = syscall::wait_set_remove(self.ws, self.ntf);
+        let _ = syscall::wait_set_remove(ws, self.ntf);
         let _ = syscall::cap_delete(self.ntf);
         self.ntf = 0;
         self.reading = false;
-    }
-
-    /// Release the wait set as the thread exits, so the log endpoint, which
-    /// real-logd receives on, is no member of it.
-    fn close(&mut self, log_ep: u64)
-    {
-        if self.ws != 0
-        {
-            let _ = syscall::wait_set_remove(self.ws, log_ep);
-            let _ = syscall::cap_delete(self.ws);
-            self.ws = 0;
-        }
     }
 }
 
@@ -1045,124 +1155,6 @@ fn slot_chunk(slot: &SenderSlot) -> ipc::IpcMessage
     handover::encode_slot(slot.badge(), slot.name(), slot.instance())
 }
 
-/// Record a display name for the sender identified by `badge`. Called
-/// from `log_receive_loop` when a `STREAM_REGISTER_NAME` message
-/// arrives. The name is stored and its instance numbered as
-/// [`SenderTable::register_name`] says:
-///
-/// * Re-registration by the same badge with its own current name is a
-///   silent no-op (no map mutation, no synthetic line).
-/// * Otherwise the name's stored form takes the name's next instance
-///   number, which its lines show (`name` for the first, `name#n` for the
-///   n-th).
-/// * Every non-no-op registration emits a synthetic
-///   `[init-logd] badge=<N> registered name='<label>'` line so the
-///   full `badge → label` history is reconstructable from log output
-///   alone.
-///
-/// Returns the index of the slot whose stored name changed, or `None` for a
-/// no-op (empty request or unchanged name), so the caller can schedule the
-/// slot to be sent again to real-logd if the handover is in progress.
-fn register_sender_name(
-    senders: &mut SenderTable<MAX_SENDERS>,
-    msg: &ipc::IpcMessage,
-    badge: u64,
-    byte_len: usize,
-) -> Option<usize>
-{
-    let bytes = msg.data_bytes();
-    // The bound is at most `bytes.len()`, so the range is in bounds.
-    let requested = bytes.get(..byte_len.min(bytes.len())).unwrap_or_default();
-    let slot_idx = senders.register_name(badge, requested)?;
-    if let Some(slot) = senders.slots().get(slot_idx)
-    {
-        emit_registration_event(badge, slot.name(), slot.instance());
-    }
-    Some(slot_idx)
-}
-
-/// Emit a synthetic registration-event line attributed to the receiver
-/// itself: `[sec.usfrac] INFO   [init-logd] badge=<N> registered name='<label>'`,
-/// the label of the instance `instance` of `name`
-/// (`logd_codec::instance::write_label`). Bypasses the slot machinery so it
-/// does not interfere with active senders' line buffers.
-fn emit_registration_event(badge: u64, name: &[u8], instance: u32)
-{
-    let mut payload = [0u8; LINE_BUF_SIZE];
-    let mut idx = 0usize;
-
-    let prefix = b"badge=";
-    for &b in prefix
-    {
-        idx = put_byte(&mut payload, idx, b);
-    }
-    idx = write_decimal_into(badge, &mut payload, idx);
-    let middle = b" registered name='";
-    for &b in middle
-    {
-        idx = put_byte(&mut payload, idx, b);
-    }
-    // The label, at most `MAX_NAME_LEN` + `SUFFIX_MAX` bytes, fits the line
-    // after the text before it; `put_byte` drops a byte that would not.
-    logd_codec::instance::write_label(name, instance, &mut |b| {
-        idx = put_byte(&mut payload, idx, b);
-    });
-    idx = put_byte(&mut payload, idx, b'\'');
-
-    // `idx` never exceeds the buffer length.
-    flush_synthetic_logd_line(payload.get(..idx).unwrap_or_default());
-}
-
-/// Store `b` at `buf[idx]` and return the next index; a full buffer drops the
-/// byte and returns `idx` unchanged.
-fn put_byte(buf: &mut [u8], idx: usize, b: u8) -> usize
-{
-    if let Some(slot) = buf.get_mut(idx)
-    {
-        *slot = b;
-        // `idx` indexed a slot, so it is below the buffer length.
-        idx.saturating_add(1)
-    }
-    else
-    {
-        idx
-    }
-}
-
-/// Write `value` as base-10 ASCII into `buf` starting at `start`,
-/// returning the new write index. Caps at `buf.len()`.
-fn write_decimal_into(value: u64, buf: &mut [u8; LINE_BUF_SIZE], start: usize) -> usize
-{
-    // Least-significant digit first; a `u64` has at most 20 digits.
-    let mut digits = [0u8; 20];
-    let mut dlen = 0usize;
-    let mut n = value;
-    for slot in &mut digits
-    {
-        *slot = b'0'.saturating_add((n % 10) as u8);
-        // `dlen` indexed a slot, so it is below the array length.
-        dlen = dlen.saturating_add(1);
-        n /= 10;
-        if n == 0
-        {
-            break;
-        }
-    }
-    let mut idx = start;
-    for &d in digits.get(..dlen).unwrap_or_default().iter().rev()
-    {
-        let Some(slot) = buf.get_mut(idx)
-        else
-        {
-            break;
-        };
-        *slot = d;
-        // `idx` indexed a slot, so it is below the buffer length.
-        idx = idx.saturating_add(1);
-    }
-    idx
-}
-
 /// Say, in a line of init-logd's, that step `what` of reading the kernel log
 /// failed with the error code `err`.
 fn flush_kernel_log_failed(what: &str, err: i64)
@@ -1181,134 +1173,17 @@ fn flush_synthetic_logd_line(payload: &[u8])
     write_init_logd_line(LEVEL_INFO, payload);
 }
 
-/// Emit one line of init-logd's own at `level` directly to the serial port:
-/// the prefix (`logd_codec::prefix::write`) under the name `init-logd`, then
-/// `payload` and `\r\n`. Used for registration events, saturation warnings
-/// and the kernel log's own lines; bypasses the per-badge slot/buffer
-/// machinery so it does not collide with in-flight log streams. The `init-`
-/// prefix marks the receiver as init's interim log thread; logd emits the
-/// same lines under bare `[logd]`.
+/// Emit one line of init-logd's own at `level`, stamped now, directly to the
+/// serial port, under the name `init-logd`. Used for the handover's and the
+/// kernel log's lines; bypasses the per-badge slot/buffer machinery so it does
+/// not collide with in-flight log streams. The `init-` prefix marks the
+/// receiver as init's interim log thread; logd emits the same lines under bare
+/// `[logd]`.
 fn write_init_logd_line(level: u64, payload: &[u8])
 {
-    let us = syscall::system_info(syscall_abi::SystemInfoType::ElapsedUs as u64).unwrap_or(0);
-    logd_codec::prefix::write(us, level, b"init-logd", 1, arch::current::serial_write_byte);
-    for &b in payload
-    {
-        if b == b'\n'
-        {
-            arch::current::serial_write_byte(b'\r');
-        }
-        arch::current::serial_write_byte(b);
-    }
-    arch::current::serial_write_byte(b'\r');
-    arch::current::serial_write_byte(b'\n');
-}
-
-/// Append `byte_len` bytes from the IPC buffer onto the slot for `badge`,
-/// flushing complete lines (`\n`-terminated) to the serial port as `[name] <line>\r\n`.
-/// A line takes the level of the message carrying its first byte
-/// ([`SenderSlot::begin_byte`]). A sender new to a full table takes an
-/// evicted slot ([`SenderTable::find_or_alloc`]), whose partial line is
-/// dropped.
-fn consume_bytes(
-    senders: &mut SenderTable<MAX_SENDERS>,
-    history: &mut HistoryRing<HISTORY_RING_BYTES>,
-    msg: &ipc::IpcMessage,
-    badge: u64,
-    byte_len: usize,
-)
-{
-    let len = byte_len.min(STREAM_CHUNK_SIZE);
-    let bytes = msg.data_bytes();
-    let copy_len = len.min(bytes.len());
-    // `copy_len` is at most `bytes.len()`.
-    let copied = bytes.get(..copy_len).unwrap_or_default();
-
-    let level = level_of(msg.label);
-    let us = emitted_at(msg.label);
-    let slot_idx = senders.find_or_alloc(badge);
-    let Some(slot) = senders.slot_mut(slot_idx)
-    else
-    {
-        return;
-    };
-    for &b in copied
-    {
-        slot.begin_byte(level);
-        // A newline ends the line; a full buffer is flushed too, to keep the
-        // prefix visible.
-        if b == b'\n' || slot.push_byte(b)
-        {
-            history_push(history, slot, us);
-            flush_line(slot, us);
-            slot.clear_line();
-        }
-    }
-}
-
-/// Render one `STREAM_RECORD` message's record as one line on the serial
-/// port and record it in the history ring. The record does not touch the
-/// sender's partial text line. Returns the reply label: `RECORD_ACCEPTED`, or
-/// `RECORD_REJECTED` for a payload longer than a record or than the message,
-/// or one `ipc::log_record` refuses, which is neither rendered nor recorded.
-fn consume_record(
-    senders: &mut SenderTable<MAX_SENDERS>,
-    history: &mut HistoryRing<HISTORY_RING_BYTES>,
-    msg: &ipc::IpcMessage,
-    badge: u64,
-    byte_len: usize,
-) -> u64
-{
-    let bytes = msg.data_bytes();
-    if byte_len > RECORD_MAX_BYTES || byte_len > bytes.len()
-    {
-        return RECORD_REJECTED;
-    }
-    let Some(body) = bytes.get(..byte_len)
-    else
-    {
-        return RECORD_REJECTED;
-    };
-    let Ok(record) = Record::decode(body)
-    else
-    {
-        return RECORD_REJECTED;
-    };
-    let level = level_of(msg.label);
-    let us = emitted_at(msg.label);
-    history.push_record(badge, us, level, record.payload());
-    let slot_idx = senders.find_or_alloc(badge);
-    let (name, instance) = senders
-        .slots()
-        .get(slot_idx)
-        .map_or((&[][..], 0), |slot| (slot.name(), slot.instance()));
-    write_line_prefix_at(name, instance, level, us);
-    logd_codec::console::write_record(&record, &mut arch::current::serial_write_byte);
-    arch::current::serial_write_byte(b'\r');
-    arch::current::serial_write_byte(b'\n');
-    RECORD_ACCEPTED
-}
-
-/// Emit the line's prefix, stamped `us` (`write_line_prefix_at`), its
-/// buffered bytes with each control character written `\xNN`, as logd's
-/// console lines write a message (`logd_codec::console::write_message`), and
-/// `\r\n` to the serial port. `[label]` is the label of the display name
-/// registered via `STREAM_REGISTER_NAME` with its instance number; senders
-/// that have not registered yet render as `[?]`.
-fn flush_line(slot: &SenderSlot, us: u64)
-{
-    write_line_prefix_at(slot.name(), slot.instance(), slot.level(), us);
-    logd_codec::console::write_message(slot.line(), &mut arch::current::serial_write_byte);
-    arch::current::serial_write_byte(b'\r');
-    arch::current::serial_write_byte(b'\n');
-}
-
-/// Emit a line's prefix to the serial port, stamped `us` microseconds since
-/// boot, the time its message was emitted ([`emitted_at`]): `[sec.usfrac] `,
-/// the level's tag padded to six columns, and `[label] `, the label of the
-/// instance `instance` of `name`, `[?]` for a sender with no registered
-/// `name` (`logd_codec::prefix::write`).
-fn write_line_prefix_at(name: &[u8], instance: u32, level: u64, us: u64)
-{
-    logd_codec::prefix::write(us, level, name, instance, arch::current::serial_write_byte);
+    write_line(
+        &Head::init_logd(now_us(), level),
+        payload,
+        &mut arch::current::serial_write_byte,
+    );
 }

@@ -202,6 +202,9 @@ pub enum Fixture
     /// `crasher-once`, the crasher's worker-fault role under
     /// `restart = never`, which the `svcmgr_one_shot_death` phase drives.
     CrasherOnce,
+    /// `initflood`, which floods init-logd while logd takes the log service
+    /// over, and whose outcome the `logd_handover` phase reads.
+    InitFlood,
     /// `memhog`, which the `svcmgr_stop_service`, `oom_policy`,
     /// `rtc_create_retry` and `logd_reserve` phases fill memory with.
     Memhog,
@@ -218,11 +221,12 @@ pub enum Fixture
 impl Fixture
 {
     /// Every fixture, in the order a record lists them.
-    pub const ALL: [Fixture; 7] = [
+    pub const ALL: [Fixture; 8] = [
         Fixture::Crasher,
         Fixture::CrasherWorker,
         Fixture::CrasherBoot,
         Fixture::CrasherOnce,
+        Fixture::InitFlood,
         Fixture::Memhog,
         Fixture::ReserveCreator,
         Fixture::Stopsrc,
@@ -239,6 +243,7 @@ impl Fixture
             Fixture::CrasherWorker => "crasher-worker",
             Fixture::CrasherBoot => "crasher-boot",
             Fixture::CrasherOnce => "crasher-once",
+            Fixture::InitFlood => "initflood",
             Fixture::Memhog => "memhog",
             Fixture::ReserveCreator => "reserve-creator",
             Fixture::Stopsrc => "stopsrc",
@@ -255,6 +260,7 @@ impl Fixture
             Fixture::CrasherWorker => "crasher-worker.svc",
             Fixture::CrasherBoot => "crasher-boot.svc",
             Fixture::CrasherOnce => "crasher-once.svc",
+            Fixture::InitFlood => "initflood.svc",
             Fixture::Memhog => "memhog.svc",
             Fixture::ReserveCreator => "reserve-creator.svc",
             Fixture::Stopsrc => "stopsrc.svc",
@@ -271,6 +277,7 @@ impl Fixture
             Fixture::CrasherWorker => "/system/config/svcmgr/services/crasher-worker.svc",
             Fixture::CrasherBoot => "/system/config/svcmgr/services/crasher-boot.svc",
             Fixture::CrasherOnce => "/system/config/svcmgr/services/crasher-once.svc",
+            Fixture::InitFlood => "/system/config/svcmgr/services/initflood.svc",
             Fixture::Memhog => "/system/config/svcmgr/services/memhog.svc",
             Fixture::ReserveCreator => "/system/config/svcmgr/services/reserve-creator.svc",
             Fixture::Stopsrc => "/system/config/svcmgr/services/stopsrc.svc",
@@ -299,8 +306,8 @@ pub enum Set
     /// runs that stage svctest as they do: every fixture.
     Ci,
     /// The burn-in svctest cell (`burnin.yml`): no crasher role, so the
-    /// repeated boots run no fault fixture; `memhog`, `reserve-creator` and
-    /// `stopsrc`.
+    /// repeated boots run no fault fixture, and no `initflood`; `memhog`,
+    /// `reserve-creator` and `stopsrc`.
     BurnIn,
     /// No fixture: every fixture phase skips.
     None,

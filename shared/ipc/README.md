@@ -177,7 +177,7 @@ from `stop_labels::rows`. The requests served this way are:
   is registered (`CRASH_TABLE`);
 - logd's on the master log endpoint and its sessions' endpoints (`log_labels::TABLE`,
   `SESSION_TABLE`), and init-logd's on the master endpoint before the handover
-  (`init_log::TABLE`);
+  (`init_log::TABLE`) and on its handover endpoint (`HANDOVER_TABLE`);
 - vfsd's on its service endpoint (`vfsd_labels::TABLE`), and on its namespace endpoint and its
   sessions' endpoints (`namespace_protocol::driver::TABLE`);
 - a filesystem driver's on its service endpoint and its per-session endpoints

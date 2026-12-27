@@ -582,9 +582,14 @@ pub struct RestartCtx
     /// post of the dead instance.
     pub deaths: death_set::DeathSet,
     /// Reserved master-log endpoint source. svcmgr mints real-logd's RECV from
-    /// it on every (re)launch, and the `HANDOVER_PULL` SEND on the first
-    /// launch and on a restart until procmgr reports init reaped.
+    /// it on every (re)launch.
     pub master_log_source: u64,
+    /// Un-badged SEND on init-logd's handover endpoint, from which svcmgr
+    /// mints real-logd's one-shot SEND on the first launch and on a restart
+    /// until procmgr reports init reaped. `0` when init endowed none, and
+    /// from the first restart after the reap, which deletes it. init-logd
+    /// revokes it as it exits, so no copy is minted from then on either.
+    pub log_handover_source: core::cell::Cell<u64>,
     /// Badge-0 `SEND|GRANT` source on procmgr's service endpoint. svcmgr mints
     /// real-logd's `DEATH_EQ_AUTHORITY` `SEND|GRANT` cap from it, and a
     /// `debug_authority = yes` service's `DEBUG_AUTHORITY` `SEND|GRANT` cap.
@@ -1872,12 +1877,13 @@ fn hung_in_bootstrap(
 /// ([`init_reaped`]), init-logd may still serve the log endpoint: the last
 /// instance can have died anywhere before its `HANDOVER_RELEASE` reached
 /// init-logd, even before its bootstrap request. The round is then the first
-/// launch's, with the `HANDOVER_PULL` SEND, and the restarted logd takes the
+/// launch's, and with its `HANDOVER_PULL` SEND the restarted logd takes the
 /// handover and releases init-logd, which would otherwise write the UART
-/// beside it. Once init is reaped the round carries no SEND, and the
-/// restarted logd takes over the log endpoint directly. Senders are
-/// unaffected: their SENDs target the endpoint object, and svcmgr's reserved
-/// source kept it alive across the crash.
+/// beside it; an init-logd that has exited has revoked svcmgr's source of the
+/// SEND, so the round then carries none. Once init is reaped the round
+/// carries no SEND either, and the restarted logd takes over the log endpoint
+/// directly. Senders are unaffected: their SENDs target the endpoint object,
+/// and svcmgr's reserved source kept it alive across the crash.
 ///
 /// Otherwise the recipe's `seed = ...` names are re-resolved from the
 /// registry, in declaration order — byte-for-byte the positional set first
@@ -1911,6 +1917,7 @@ fn restart_boot_caps(
             }
             else
             {
+                let _ = syscall::cap_delete(ctx.log_handover_source.replace(0));
                 (LaunchKind::Restart, Kind::Restart)
             };
         return Some((mint_logd_boot_caps(ctx, kind, registry), Some(sink_kind)));

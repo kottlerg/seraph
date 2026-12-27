@@ -571,6 +571,7 @@ version = "0.1.7"
 dependencies = [
  "ipc",
  "logd-codec",
+ "syscall-abi",
 ]
 
 [[package]]

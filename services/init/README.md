@@ -84,7 +84,8 @@ Init runs three stages between `_start` and `sys_thread_exit`:
    vfsd's service endpoint), a `Contribute` copy of the `EntropyControl` root (svcmgr derives the
    `entropy_authority` service's copy from it), a `Configure` copy of the `PmuControl` root (svcmgr
    derives the `pmu_authority` service's copy from it), the `SWAP_AUTHORITY`- and
-   `HOLD_AUTHORITY`-badged `SEND|GRANT`s on memmgr's endpoint, one `(name, thread_cap, observer)`
+   `HOLD_AUTHORITY`-badged `SEND|GRANT`s on memmgr's endpoint, a `SEND` on init-logd's handover
+   endpoint, one `(name, thread_cap, observer)`
    round per init-bootstrapped substrate service (the observer is an address-space cap or a process
    handle), and a terminal round carrying the reserved log-sink sources (master-log endpoint +
    procmgr `SEND|GRANT` + `KernelLog` + the persistent-store `Memory` cap) svcmgr keeps to launch

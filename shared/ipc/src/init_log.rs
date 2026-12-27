@@ -3,23 +3,26 @@
 
 // shared/ipc/src/init_log.rs
 
-//! The request gate of init-logd, init's interim log service, on the master
-//! log endpoint until real-logd takes it over
-//! (services/logd/docs/handover-protocol.md).
+//! The request gates of init-logd, init's interim log service: one for the
+//! master log endpoint, which it serves until real-logd takes it over, and one
+//! for the handover endpoint, on which real-logd takes over what init-logd
+//! holds (services/logd/docs/handover-protocol.md).
 //!
-//! init-logd is sent what real-logd is, since every sender's cap is on the
-//! one master log endpoint, and the two handover labels besides, which
-//! real-logd sends it on the un-badged SEND svcmgr mints for the handover. So
-//! its [`TABLE`] is `crate::log_labels::TABLE`'s rows, each as
-//! [`InitLogOp::Log`], and one row for each handover label. A request real-logd
-//! would refuse is refused here with the same refusal, and only a sender
-//! real-logd makes a slot for gets one here, which the handover passes on.
+//! On the master log endpoint init-logd is sent what real-logd is, since every
+//! sender's cap is on that one endpoint, so its [`TABLE`] is
+//! `crate::log_labels::TABLE`'s rows: a request real-logd would refuse is
+//! refused here with the same refusal, and only a sender real-logd makes a slot
+//! for gets one here, which the handover passes on. The badges are read
+//! through [`InitLogLayout`]: a nonzero badge as real-logd reads it
+//! (`crate::badge`), and badge 0, an un-badged SEND's, as a kind of its own,
+//! [`UNBADGED`], which no row admits, so no line is logged under badge 0, the
+//! mark of a free slot of init-logd's sender table.
 //!
-//! The endpoint's badges are read through [`InitLogLayout`]: a nonzero badge
-//! as real-logd reads it (`crate::badge`), and badge 0, the un-badged SEND's,
-//! as a kind of its own, [`HANDOVER`]. No badged sender so drives the handover,
-//! and no line is logged under badge 0, which marks a free slot of init-logd's
-//! sender table.
+//! The handover endpoint is the handover's alone: init makes it, and only init
+//! and svcmgr, which mints real-logd's un-badged SEND, hold a cap on it. Its
+//! [`HANDOVER_TABLE`] admits the two handover labels on badge 0 and nothing
+//! else. On the master log endpoint they are unknown labels, so nothing sent
+//! there drives the handover, whatever its badge.
 
 // Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
 // defines functions, imports the prelude the crate root imports.
@@ -30,17 +33,17 @@ use crate::badge::{Kind, Rights};
 use crate::gate::{BadgeLayout, Count, Decoded, Layout, Need, Row, Table, WHOLE_LABEL};
 use crate::log_labels::{self, HANDOVER_PULL, HANDOVER_RELEASE, LogOp};
 
-/// The kind of an un-badged SEND, badge 0 alone, through which real-logd drives
-/// the handover. Every log sender's SEND carries a nonzero badge
-/// (`crate::log_badges`); procmgr and svcmgr, which hold an un-badged SEND to
-/// mint the badged ones from, are trusted not to send the handover labels.
-pub const HANDOVER: Kind = Kind::new::<15>();
+/// The kind of an un-badged SEND, badge 0 alone: procmgr's and svcmgr's
+/// sources on the master log endpoint, which mint the badged SENDs and send
+/// nothing, and real-logd's SEND on the handover endpoint.
+pub const UNBADGED: Kind = Kind::new::<15>();
 
-/// The kind of a nonzero badge whose kind field holds [`HANDOVER`]'s code,
+/// The kind of a nonzero badge whose kind field holds [`UNBADGED`]'s code,
 /// which nobody mints: no row admits it.
 const NAMELESS: Kind = Kind::new::<14>();
 
-/// The master log endpoint's badges as init-logd reads them.
+/// The badges of the master log endpoint and of the handover endpoint as
+/// init-logd reads them.
 #[derive(Clone, Copy, Debug)]
 pub struct InitLogLayout;
 
@@ -51,13 +54,13 @@ impl Layout for InitLogLayout
         if badge == 0
         {
             return Decoded {
-                kind: HANDOVER,
+                kind: UNBADGED,
                 rights: Rights::NONE,
                 identity: 0,
             };
         }
         let decoded = BadgeLayout::decode(badge);
-        if decoded.kind == HANDOVER
+        if decoded.kind == UNBADGED
         {
             return Decoded {
                 kind: NAMELESS,
@@ -68,117 +71,72 @@ impl Layout for InitLogLayout
     }
 }
 
-/// The operations of the master log endpoint while init-logd serves it.
+/// The operations of the handover endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InitLogOp
+pub enum HandoverOp
 {
-    /// An operation of real-logd's, on the badges real-logd serves it on.
-    Log(LogOp),
     /// [`HANDOVER_PULL`].
-    HandoverPull,
+    Pull,
     /// [`HANDOVER_RELEASE`].
-    HandoverRelease,
+    Release,
 }
 
 /// The row of a handover label: an un-badged SEND, no data word and no
 /// capability.
-const fn handover(op: InitLogOp, opcode: u64) -> Row<InitLogOp>
+const fn handover(op: HandoverOp, opcode: u64) -> Row<HandoverOp>
 {
     Row {
         op,
         opcode,
         mask: WHOLE_LABEL,
-        kind: HANDOVER,
+        kind: UNBADGED,
         rights: Need::Nothing,
         words: Count::exactly(0),
         caps: Count::exactly(0),
     }
 }
 
-/// The handover labels init-logd serves beside real-logd's.
-const HANDOVER_LABELS: [u64; 2] = [HANDOVER_PULL, HANDOVER_RELEASE];
-
-/// The rows of [`TABLE`]: real-logd's, then the handover's.
-const ROWS: [Row<InitLogOp>; log_labels::TABLE.rows().len() + HANDOVER_LABELS.len()] = {
-    let pull = handover(InitLogOp::HandoverPull, HANDOVER_PULL);
-    let release = handover(InitLogOp::HandoverRelease, HANDOVER_RELEASE);
-    let mut rows = [pull; log_labels::TABLE.rows().len() + HANDOVER_LABELS.len()];
-    let mut from = log_labels::TABLE.rows();
-    let mut to: &mut [Row<InitLogOp>] = &mut rows;
-    while let Some((slot, left)) = to.split_first_mut()
-    {
-        if let Some((row, rest)) = from.split_first()
-        {
-            core::assert!(
-                row.kind.code() != HANDOVER.code() && row.kind.code() != NAMELESS.code(),
-                "a kind of the master log endpoint's is one init-logd's layout takes"
-            );
-            *slot = Row {
-                op: InitLogOp::Log(row.op),
-                opcode: row.opcode,
-                mask: row.mask,
-                kind: row.kind,
-                rights: row.rights,
-                words: row.words,
-                caps: row.caps,
-            };
-            from = rest;
-        }
-        else if left.is_empty()
-        {
-            *slot = release;
-        }
-        to = left;
-    }
-    rows
-};
-
 /// The table init-logd checks every request on the master log endpoint
-/// against.
-pub const TABLE: Table<InitLogOp, InitLogLayout> = Table::new(&ROWS);
+/// against: real-logd's rows.
+pub const TABLE: Table<LogOp, InitLogLayout> = Table::new(log_labels::TABLE.rows());
+
+/// The table init-logd checks every request on the handover endpoint against.
+pub const HANDOVER_TABLE: Table<HandoverOp, InitLogLayout> = Table::new(&[
+    handover(HandoverOp::Pull, HANDOVER_PULL),
+    handover(HandoverOp::Release, HANDOVER_RELEASE),
+]);
 
 const _: () = {
-    let mut rest: &[u64] = &log_labels::LABELS;
-    while let Some((&label, tail)) = rest.split_first()
-    {
-        core::assert!(serves(label), "a label of real-logd's has no row");
-        rest = tail;
-    }
-    core::assert!(
-        serves(HANDOVER_PULL) && serves(HANDOVER_RELEASE),
-        "a handover label has no row"
-    );
-};
-
-/// Whether some row of [`ROWS`] matches `label`.
-const fn serves(label: u64) -> bool
-{
-    let mut rest: &[Row<InitLogOp>] = &ROWS;
+    let mut rest = log_labels::TABLE.rows();
     while let Some((row, tail)) = rest.split_first()
     {
-        if row.matches(label)
-        {
-            return true;
-        }
+        core::assert!(
+            row.kind.code() != UNBADGED.code() && row.kind.code() != NAMELESS.code(),
+            "a kind of the master log endpoint's is one init-logd's layout takes"
+        );
+        core::assert!(
+            !row.matches(HANDOVER_PULL) && !row.matches(HANDOVER_RELEASE),
+            "a handover label is served on the master log endpoint"
+        );
         rest = tail;
     }
-    false
-}
+};
 
 #[cfg(kani)]
 mod proofs
 {
-    //! init-logd's gate table, through `property::init_log`.
+    //! init-logd's gate tables, through `property::init_log`.
 
     use crate::property;
 
-    /// Every label, badge, word count and capability count is decided as
-    /// real-logd's table decides it, but for the handover labels and badge 0.
-    /// The longest loop is the search of the table's rows, 19, so an unwind
-    /// bound of 21 covers it.
+    /// Every label, badge, word count and capability count is decided on the
+    /// master log endpoint as real-logd's table decides it, but for badge 0,
+    /// and on the handover endpoint as its two rows say. The longest loop is
+    /// the search of the master table's rows, 17, so an unwind bound of 19
+    /// covers it.
     #[kani::proof]
-    #[kani::unwind(21)]
-    fn every_request_is_decided_as_real_logd_would_but_the_handovers()
+    #[kani::unwind(19)]
+    fn every_request_is_decided_as_its_endpoints_labels_say()
     {
         property::init_log::table_holds(kani::any(), kani::any(), kani::any(), kani::any());
     }
@@ -201,7 +159,7 @@ mod tests
         (STREAM_REGISTER_NAME, StreamOp::RegisterName),
     ];
 
-    fn decide(label: u64, badge: u64) -> Result<InitLogOp, Refusal>
+    fn decide(label: u64, badge: u64) -> Result<LogOp, Refusal>
     {
         TABLE.admit(label, badge, 0, 0).map(|a| a.op)
     }
@@ -216,7 +174,7 @@ mod tests
             .map_or(0, crate::badge::Badge::raw);
         for (label, op) in STREAMS
         {
-            let served = Ok(InitLogOp::Log(LogOp::Stream(op)));
+            let served = Ok(LogOp::Stream(op));
             assert_eq!(decide(label, 1), served);
             assert_eq!(decide(label, crash_report_badge(9)), served);
             assert_eq!(decide(label, authority_badge(LOG_QUERY_AUTHORITY)), served);
@@ -231,18 +189,15 @@ mod tests
         }
     }
 
-    // Defect caught: a log sender pulling the drain or ending init-logd; a
-    // badge whose kind field holds the handover kind's code among them.
+    // Defect caught: a holder of any SEND on the master log endpoint, an
+    // un-badged source among them, pulling the drain or ending init-logd.
     #[test]
-    fn only_the_unbadged_send_drives_the_handover()
+    fn nothing_on_the_master_endpoint_drives_the_handover()
     {
-        for (label, op) in [
-            (HANDOVER_PULL, InitLogOp::HandoverPull),
-            (HANDOVER_RELEASE, InitLogOp::HandoverRelease),
-        ]
+        for label in [HANDOVER_PULL, HANDOVER_RELEASE]
         {
-            assert_eq!(decide(label, 0), Ok(op));
             for badge in [
+                0,
                 1,
                 crash_report_badge(9),
                 SESSION_MINTER_BADGE,
@@ -250,16 +205,41 @@ mod tests
                 u64::MAX,
             ]
             {
-                assert_eq!(decide(label, badge), Err(Refusal::WrongKind), "{badge:#x}");
+                assert_eq!(
+                    decide(label, badge),
+                    Err(Refusal::UnknownLabel),
+                    "{badge:#x}"
+                );
             }
-            assert_eq!(
-                TABLE.admit(label, 0, 1, 0).map(|a| a.op),
-                Err(Refusal::WordCount)
-            );
-            assert_eq!(
-                TABLE.admit(label, 0, 0, 1).map(|a| a.op),
-                Err(Refusal::CapCount)
-            );
+        }
+    }
+
+    // Defect caught: a label of the log's served on the handover endpoint, or
+    // a handover label with a payload, or on a badge nobody mints there.
+    #[test]
+    fn the_handover_endpoint_serves_the_two_labels_alone()
+    {
+        let decide = |label, badge, words, caps| {
+            HANDOVER_TABLE
+                .admit(label, badge, words, caps)
+                .map(|a| a.op)
+        };
+        for (label, op) in [
+            (HANDOVER_PULL, HandoverOp::Pull),
+            (HANDOVER_RELEASE, HandoverOp::Release),
+        ]
+        {
+            assert_eq!(decide(label, 0, 0, 0), Ok(op));
+            assert_eq!(decide(label, 0, 1, 0), Err(Refusal::WordCount));
+            assert_eq!(decide(label, 0, 0, 1), Err(Refusal::CapCount));
+            for badge in [1, 15 << 60, u64::MAX]
+            {
+                assert_eq!(decide(label, badge, 0, 0), Err(Refusal::WrongKind));
+            }
+        }
+        for label in log_labels::LABELS
+        {
+            assert_eq!(decide(label, 0, 0, 0), Err(Refusal::UnknownLabel));
         }
     }
 

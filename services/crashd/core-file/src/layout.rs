@@ -652,21 +652,21 @@ mod tests
             Ok(last.va + last.pages * PAGE)
         };
         let stack = space[MAX_LOADS + 4000];
-        let code = space[MAX_LOADS + 2000];
+        let text = space[MAX_LOADS + 2000];
         let first = [
-            code.va + 16,
+            text.va + 16,
             stack.va + PAGE + 8,
             stack.va + 2 * PAGE,
             space[7].va,
             // Mapped nowhere, and outside the user range.
-            code.va + 5 * PAGE,
+            text.va + 5 * PAGE,
             u64::MAX,
         ];
         let runs = list(&first, call).unwrap();
         assert!(runs.len() >= MAX_LOADS + 2 && runs.len() <= MAX_LOADS + 102);
         assert_eq!(runs[..1000], space[..1000], "the runs two calls split join");
         assert!(runs.is_sorted_by_key(|r| r.va));
-        assert_eq!(runs[runs.len() - 2], code);
+        assert_eq!(runs[runs.len() - 2], text);
         assert_eq!(runs[runs.len() - 1], run(stack.va + PAGE, 2, RW));
         let core = plan(Machine::X86_64, &[0; 64], &runs, &first, 512 * PAGE).unwrap();
         let kept = |addr: u64| {

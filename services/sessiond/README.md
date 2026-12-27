@@ -354,7 +354,12 @@ every holder of one name shares one count, and the holders of two names never do
   sent. Of the other three, one may serve `END_SESSIONS`, one may sit in the power-off call of a
   profile whose `on_exit` is `shutdown`, and one takes the deaths and ends both wait for. A
   request queued ahead of `END_SESSIONS` on the service endpoint is either refused at once or calls
-  no one, so `END_SESSIONS` waits only for such answers.
+  no one, so `END_SESSIONS` waits only for such answers, in the order the requests came.
+- **What is not bounded.** That wait is one answer for each thread that waits on the service
+  endpoint ahead of it, and nothing bounds the threads a holder of an operator SEND calls from.
+  `SHUTDOWN_DESTROY_MARGIN_MS` allows for the ends of the sessions, not for this wait, so a holder
+  with enough threads can keep `END_SESSIONS` waiting past `SHUTDOWN_GRACE_CEILING_MS`. pwrmgr then
+  goes on, and the power-off or reset ends the sessions without their grace.
 - **A revoked end queue.** An interface can revoke the end queue it registered, which the kernel
   then leaves in the wait set, ready while the interface posts to it. A service thread it wakes
   finds no interface for it, or a later interface of the slot whose queue is empty, and replaces the

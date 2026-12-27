@@ -1293,8 +1293,12 @@ of another is dropped. It registers interfaces until one is refused `TABLE_FULL`
 send `OPEN_SESSION` without a pause while the phase opens and closes three sessions of its own: at
 least one open of the flood must be refused `BUSY`, each such reply carrying back the one capability
 its request sent, and a `REGISTER_INTERFACE` that needs no place, sent beside them on the endpoint
-`END_SESSIONS` arrives on, must be answered within 500 ms (`QUEUE_WAIT_MAX_MS`). The phase logs the
-longest it waited.
+`END_SESSIONS` arrives on, must be answered in its turn: at the median of those requests, at most
+192 opens of the flood (`OPENS_BESIDE_MAX`, three a thread) are answered while it waits, and each
+is answered within 5 s (`REQUEST_WAIT`), a liveness bound alone. The phase logs that median and
+the longest wait. It shows the order requests are served in, not that `END_SESSIONS` meets
+pwrmgr's deadline, which a holder with enough threads can delay it past
+([sessiond](../sessiond/README.md) § Service threads).
 
 The `vfsd_unmount_busy_then_forced` and `vfsd_unmount_remount` phases show the restart of
 `owner-server`, a boot server that keeps its owner's storage and restarts 10 s after an end, held

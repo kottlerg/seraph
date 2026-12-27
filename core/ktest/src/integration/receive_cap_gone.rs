@@ -4,7 +4,8 @@
 // core/ktest/src/integration/receive_cap_gone.rs
 
 //! Integration: a parked receive ends when a capability with the Receive
-//! right on its endpoint leaves its slot, and only then
+//! right on its endpoint that a receive was made through leaves its slot or is
+//! sent in a call, and a capability without the right ends none
 //! ([docs/ipc-design.md](../../../../docs/ipc-design.md) § Endpoints).
 //!
 //! Two receivers park on one endpoint: the first through a capability of its

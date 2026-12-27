@@ -1136,8 +1136,9 @@ pub enum SyscallError
     /// upcall, the notification, event queue, or wait set it was blocked on
     /// was destroyed, or, for a call, the server received again, or was
     /// destroyed, before replying. A receive returns it too when a capability
-    /// with the Receive right on its endpoint leaves its slot and others are
-    /// left (`docs/ipc-design.md` § Endpoints); a receiver that still holds the
+    /// with the Receive right on its endpoint that a receive was made through
+    /// leaves its slot or is sent in a call, and others are left
+    /// (`docs/ipc-design.md` § Endpoints); a receiver that still holds the
     /// right receives again. The thread sees this as the return value of its
     /// blocked syscall. `SYS_ASPACE_HOLD` also returns it when a hold of
     /// its caller's own space reaches the caller while it waits (the hold it

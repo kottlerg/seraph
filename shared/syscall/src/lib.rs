@@ -377,10 +377,11 @@ pub fn raw_ipc_call_timeout(
 /// `NoReceiver` (every capability with the Receive right on the endpoint,
 /// `ep` among them, was freed, before the receive or while it was blocked),
 /// or `Interrupted` (an upcall interrupted this thread while the receive was
-/// blocked, or a capability with the Receive right on the endpoint, `ep` or
-/// another, left its slot: `docs/ipc-design.md` § Endpoints; a receiver that
-/// still holds the right receives again). The first four refuse the receive
-/// before any pending reply is released.
+/// blocked, or a capability with the Receive right on the endpoint that a
+/// receive was made through, `ep` or another, left its slot or was sent in a
+/// call: `docs/ipc-design.md` § Endpoints; a receiver that still holds the
+/// right receives again). The first four refuse the receive before any pending
+/// reply is released.
 #[doc(hidden)]
 #[inline]
 pub fn raw_ipc_recv(ep: u64) -> Result<IpcDelivery, i64>
@@ -1722,13 +1723,19 @@ pub fn cap_bind_sole_reference(cap: u64, event_queue_cap: u64, correlator: u64) 
 /// effects waits for it.
 ///
 /// Deleting an `Mmio` or `IoPort` capability unmaps the mappings and withdraws
-/// the port bindings made through it. Deleting a capability with the Receive
-/// right on an endpoint ends every receive waiting on that endpoint
-/// ([`raw_ipc_recv`]). Deleting the caller's own Thread
+/// the port bindings made through it. Deleting the caller's own Thread
 /// capability is refused instead. A teardown of a Thread left `current` on a
 /// CPU that `fatal` halted, or of a `CSpace` or `AddressSpace` with such a
 /// thread bound, never completes, so the call does not return
 /// (`core/kernel/docs/syscalls.md` § `SYS_CAP_DELETE`).
+///
+/// Deleting a capability with the Receive right on an endpoint that a receive
+/// was made through ends every receive waiting on that endpoint, whichever
+/// capability it was made through ([`raw_ipc_recv`]); deleting one that no
+/// receive was made through ends none. Deleting the endpoint's last capability
+/// with the right also ends every call queued on it, with `NoReceiver`: before
+/// the delete returns, or, when that capability came in a message, soon after,
+/// by the kernel's reaper (`docs/ipc-design.md` § Endpoints).
 ///
 /// # Errors
 /// Returns a negative `i64` error code: `InvalidCapability` if the handle
@@ -1748,7 +1755,9 @@ pub fn cap_delete(slot: u64) -> Result<(), i64>
 /// Clears the entire descendant subtree; the root slot is preserved. A
 /// revoked capability that was an object's last reference tears the object
 /// down as [`cap_delete`] describes, including the cases in which the call
-/// never returns.
+/// never returns, and a revoked capability with the Receive right on an
+/// endpoint ends the endpoint's receives and queued calls when a delete of it
+/// would.
 ///
 /// # Errors
 /// - `InvalidCapability` (-2) — the handle names no live slot, or its
@@ -1807,7 +1816,8 @@ pub fn cap_revoke_all(slot: u64) -> Result<(), i64>
 /// `src_cap` is a capability handle (generation-checked). The source slot
 /// is cleared and every capability derived from it follows the move; the
 /// object refcount is unchanged. Moving a capability with the Receive right
-/// on an endpoint ends every receive waiting on that endpoint
+/// on an endpoint that a receive was made through ends every receive waiting
+/// on that endpoint, whichever capability it was made through
 /// ([`raw_ipc_recv`]).
 ///
 /// Returns the destination capability handle.

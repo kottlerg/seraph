@@ -431,8 +431,9 @@ pub const PARK_DISPOSITION_REPLY: u8 = 1;
 /// The park was cancelled (an upcall, the thread's teardown, the dealloc of its
 /// notification, event queue, wait set, or server thread, a refusal of the
 /// park commit, or, for a receive, the endpoint's interrupt drain, when a
-/// capability with the Receive right left its slot and others are left); the
-/// resume returns `Interrupted` and must not read the wake deposit
+/// capability with the Receive right that a receive was made through left its
+/// slot or was sent in a call, and others are left); the resume returns
+/// `Interrupted` and must not read the wake deposit
 /// (`ipc_msg`/`wakeup_value`/`wakeup_tag`).
 pub const PARK_DISPOSITION_INTERRUPTED: u8 = 2;
 

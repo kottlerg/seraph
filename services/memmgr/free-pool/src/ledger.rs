@@ -6992,7 +6992,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     }
 
     /// Mark the record `rec` no-lend, for a process that declared itself
-    /// undebuggable, whose fault memmgr declines no crash service holds: from
+    /// undebuggable: the crash service, whose own faults no hold takes, or one
+    /// the crash service can wait on, whose held fault would delay it. From
     /// then on no eviction lends a chunk of it ([`Self::lends`]), and each
     /// chunk of it lent already is lent no more, the pages of those holding no
     /// frame of their own leaving [`Self::lent_pages`], so they count again
@@ -16397,7 +16398,7 @@ mod tests
 
     // Defect guarded: a chunk of a process that declared itself undebuggable
     // was lent to a short committed draw, and memmgr's code-11 decline of its
-    // restore, which no crash service holds for such a process, killed it.
+    // restore killed the crash service, or held a process it waits on.
     #[test]
     fn a_short_draw_lends_no_chunk_of_a_record_marked_no_lend()
     {

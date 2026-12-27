@@ -2751,16 +2751,19 @@ gives growth no more than another gives it. The committed draws read the floor `
 H_d`, at most the growth floor, which leaves the lent pages out, so a lent eviction opens the draw
 room by the pages it frees, its backed pages less its store pages. Lending goes on past `H = R`
 while `H_d < R`; once `H_d` reaches R an uncommitted chunk's eviction frees pages above both floors,
-and none is lent. No chunk of a process that declared itself undebuggable is lent: memmgr's code-11
-decline of a lent chunk's restore is held by the crash service, which no fault of such a process
-reaches ([docs/fault-handling.md](../../../docs/fault-handling.md) § Crash Reports, Uncovered
-processes), so procmgr marks its record no-lend at the declaration, before it removes the crash
-binding, and at the restore of a checkpoint that declared it, before its entry is inserted
-(`MARK_NO_LEND`, [ipc-interface.md](ipc-interface.md) § Label 38). The mark unlends each
+and none is lent. No chunk of a process that declared itself undebuggable is lent: the restore of a
+lent chunk that memmgr declines with code 11 waits in the crash service's hold, while one is
+registered ([crashd Operation](../../crashd/docs/operation.md#hold) § Hold). The crash service
+itself is such a process, and the one whose faults memmgr redirects to no hold, so a decline would
+end it. The others are held as any process is, but the crash service can wait on them
+([docs/fault-handling.md](../../../docs/fault-handling.md) § Crash Reports, Uncovered processes),
+and the hold of one would delay it. So procmgr marks the record no-lend at the declaration, before
+it removes the crash binding, and at the restore of a checkpoint that declared it, before its entry
+is inserted (`MARK_NO_LEND`, [ipc-interface.md](ipc-interface.md) § Label 38). The mark unlends each
 chunk of the record lent already, a bounded walk a request, procmgr asking again until memmgr
-reports the walk done, so its pages count in `H_d` again and its restore draws on H;
-an uncommitted eviction of a marked record's chunk opens the draw room only once `H_d` reaches R,
-short draw or not. A lent chunk's restore is a committed draw: it reads the draw room above `R +
+reports the walk done, so its pages count in `H_d` again and its restore draws on H; an uncommitted
+eviction of a marked record's chunk opens the draw room only once `H_d` reaches R, short draw or
+not. A lent chunk's restore is a committed draw: it reads the draw room above `R +
 H_d`, is declined with code 11 when it finds too few pages, and its chunk is protected from
 background eviction after the restore while a draw is short (Selection, above). Lending moves
 nothing else: `promised`, `committed_swapped`, the allowance and the free pages outside `promised`

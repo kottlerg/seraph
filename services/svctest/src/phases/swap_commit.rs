@@ -61,9 +61,9 @@
 //! eviction made for the short draw lends such a chunk, which raises no floor
 //! the committed draws read, and opens the draw room by the frames it frees
 //! (services/memmgr/docs/memory-pool.md § Eviction, Lent chunks). No chunk of
-//! svctest's own is lent: svctest declared itself undebuggable, so memmgr's
-//! code-11 decline of a lent chunk's restore would reach no crash service and
-//! kill it, and procmgr marked it no-lend at the declaration. The phase
+//! svctest's own is lent: svctest declared itself undebuggable, and procmgr
+//! marked it no-lend at the declaration, as every process the crash service can
+//! wait on. The phase
 //! requires and logs what the write part of `memmgr_swap_commit` does.
 
 use std::io::{BufRead, BufReader, Write};

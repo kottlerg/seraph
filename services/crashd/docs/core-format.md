@@ -105,10 +105,12 @@ one `PT_LOAD`:
 
 A process can have more runs than the per-core budget holds headers of, 37 447 at 56 bytes each with
 no notes and fewer by what the notes take, or than a core can number: 65 533, since `e_phnum` is 16
-bits and the `PN_XNUM` extension is not written, and crashd lists no more than about that many. The
-core then records some of its runs: the ones the budget keeps first (below), whose bytes are set
-aside where they fit, and the others in address order as far as the rest of the budget holds their
-headers. A run past those has no `PT_LOAD`, and a debugger reports its pages unreadable.
+bits and the `PN_XNUM` extension is not written, and crashd lists about that many from the lowest
+address up. Past them it lists only the runs of the addresses the budget keeps first, each from the
+address's page up. The core then records some of its runs: the ones the budget keeps first (below),
+whose bytes are set aside where they fit, and the others in address order as far as the rest of the
+budget holds their headers. A run past those has no `PT_LOAD`, and a debugger reports its pages
+unreadable.
 
 A run left out keeps its `PT_LOAD`, so the core still shows the mapping. A run is left out when
 the kernel reports it cannot be copied (`PAGE_RUN_NO_COPY`: device memory and the like), or when

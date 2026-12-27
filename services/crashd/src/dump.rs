@@ -211,7 +211,7 @@ fn capture(
     // The list holds only mapped pages: first have memmgr restore, with the
     // threads held, what the core keeps first.
     restore_first(&first, target.process, authority, ipc_buf, &mut bound);
-    let runs = match list_runs(reader)
+    let runs = match list_runs(reader, &first)
     {
         Ok(runs) => runs,
         Err(outcome) => return outcome,
@@ -519,47 +519,30 @@ fn read_thread(cap: u64) -> Option<Held>
 }
 
 /// The mapped pages of the space `reader` executes in, as runs in address
-/// order, the runs two calls split joined.
-fn list_runs(reader: u64) -> Result<Vec<Run>, Outcome>
+/// order: of more than a core records, those that hold an address of `first`
+/// past the others ([`layout::list`]).
+fn list_runs(reader: u64, first: &[u64]) -> Result<Vec<Run>, Outcome>
 {
-    let mut runs: Vec<Run> = Vec::new();
     let mut page = vec![PageRun::default(); usize::try_from(MAX_PAGE_RUNS).unwrap_or(1)];
-    let mut start = 0;
-    loop
-    {
+    layout::list(first, |start, most, out| {
         if expired()
         {
             return Err(Outcome::Cancelled);
         }
-        let Ok((n, resume)) = syscall::thread_list_pages(reader, start, &mut page)
+        let most = most.min(page.len());
+        let into = page.get_mut(..most).unwrap_or_default();
+        let Ok((n, resume)) = syscall::thread_list_pages(reader, start, into)
         else
         {
             return Err(Outcome::Failed("the pages were not listed"));
         };
-        for listed in page.get(..n).unwrap_or_default()
-        {
-            match runs.last_mut()
-            {
-                Some(last)
-                    if last.prot == listed.prot
-                        && last.va.saturating_add(last.pages.saturating_mul(PAGE_SIZE))
-                            == listed.va =>
-                {
-                    last.pages = last.pages.saturating_add(listed.pages);
-                }
-                _ => runs.push(Run {
-                    va: listed.va,
-                    pages: listed.pages,
-                    prot: listed.prot,
-                }),
-            }
-        }
-        if (n == 0 && resume == start) || runs.len() >= layout::MAX_LOADS
-        {
-            return Ok(runs);
-        }
-        start = resume;
-    }
+        out.extend(into.iter().take(n).map(|listed| Run {
+            va: listed.va,
+            pages: listed.pages,
+            prot: listed.prot,
+        }));
+        Ok(resume)
+    })
 }
 
 /// Write `core` for the process named `name`, filed under `owner`, its

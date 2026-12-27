@@ -137,6 +137,71 @@ fn loads_beside(budget: u64, notes: usize) -> Option<usize>
     Some(usize::try_from(headers).map_or(MAX_LOADS, |n| n.min(MAX_LOADS)))
 }
 
+/// The runs of a process's mapped pages, in address order: each, up to about
+/// [`MAX_LOADS`] of them, from the lowest address up, and past those only the
+/// ones that hold an address of `first`, each from the page of that address
+/// up, so a core of a process with more runs still holds what [`plan`] keeps
+/// first. `call(start, most, out)` lists from the page `start`: it appends at
+/// most `most` runs to `out` and returns where the listing goes on, as
+/// `SYS_THREAD_LIST_PAGES` does. The runs two calls split are joined.
+///
+/// # Errors
+///
+/// What `call` returns, from the calls that list from the lowest address up.
+/// One refused for an address of `first` past them (one outside the user
+/// range, say) leaves that address's run out.
+pub fn list<E>(
+    first: &[u64],
+    mut call: impl FnMut(u64, usize, &mut Vec<Run>) -> Result<u64, E>,
+) -> Result<Vec<Run>, E>
+{
+    let mut runs: Vec<Run> = Vec::new();
+    let mut listed = Vec::new();
+    let mut start = 0;
+    while runs.len() < MAX_LOADS
+    {
+        listed.clear();
+        let resume = call(start, usize::MAX, &mut listed)?;
+        if listed.is_empty() && resume == start
+        {
+            return Ok(runs);
+        }
+        for run in &listed
+        {
+            match runs.last_mut()
+            {
+                Some(last)
+                    if last.prot == run.prot && last.va.saturating_add(last.bytes()) == run.va =>
+                {
+                    last.pages = last.pages.saturating_add(run.pages);
+                }
+                _ => runs.push(*run),
+            }
+        }
+        start = resume;
+    }
+    let mut pages: Vec<u64> = first
+        .iter()
+        .map(|addr| addr & !(PAGE_SIZE - 1))
+        .filter(|&page| page >= start)
+        .collect();
+    pages.sort_unstable();
+    for page in pages
+    {
+        if runs.last().is_some_and(|run| run.holds(page))
+        {
+            continue;
+        }
+        listed.clear();
+        if call(page, 1, &mut listed).is_ok()
+            && let Some(run) = listed.first().filter(|run| run.holds(page))
+        {
+            runs.push(*run);
+        }
+    }
+    Ok(runs)
+}
+
 /// Lay out the core of `runs` (in address order) with `notes` on `machine`,
 /// within `budget` bytes. The runs holding an address of `first` (the fault's
 /// instruction pointer, each thread's stack pointer) are kept first, in that
@@ -549,6 +614,77 @@ mod tests
         assert_eq!(loads_within(0), 0);
         assert_eq!(loads_within(PAGE - 1), 0);
         assert_eq!(loads_within(u64::MAX), MAX_LOADS);
+    }
+
+    // Defect caught: the listing stopped at `MAX_LOADS` runs from the lowest
+    // address up, so the core of a process with more lacked the fault's stack
+    // and instruction, which lie above them.
+    #[test]
+    fn a_listing_past_the_most_runs_goes_on_to_the_faults_runs()
+    {
+        const TOP: u64 = 1 << 38;
+        let space: Vec<Run> = (0..MAX_LOADS as u64 + 5000)
+            .map(|i| run(i * 8 * PAGE, if i % 2 == 0 { 1 } else { 3 }, RW))
+            .collect();
+        // As the kernel lists: at most `most` runs and 100 a call, a run the
+        // start lies in cut there, and every 100th run split between calls.
+        let call = |start: u64, most: usize, out: &mut Vec<Run>| -> Result<u64, ()> {
+            if start > TOP
+            {
+                return Err(());
+            }
+            let from = space.partition_point(|r| r.va + r.pages * PAGE <= start);
+            let most = most.min(100);
+            for r in space.iter().skip(from).take(most)
+            {
+                let va = r.va.max(start);
+                out.push(run(va, r.pages - (va - r.va) / PAGE, RW));
+            }
+            let Some(last) = out.last_mut().filter(|_| from + most < space.len())
+            else
+            {
+                return Ok(TOP);
+            };
+            if most > 1 && last.pages > 1
+            {
+                last.pages -= 1;
+            }
+            Ok(last.va + last.pages * PAGE)
+        };
+        let stack = space[MAX_LOADS + 4000];
+        let code = space[MAX_LOADS + 2000];
+        let first = [
+            code.va + 16,
+            stack.va + PAGE + 8,
+            stack.va + 2 * PAGE,
+            space[7].va,
+            // Mapped nowhere, and outside the user range.
+            code.va + 5 * PAGE,
+            u64::MAX,
+        ];
+        let runs = list(&first, call).unwrap();
+        assert!(runs.len() >= MAX_LOADS + 2 && runs.len() <= MAX_LOADS + 102);
+        assert_eq!(runs[..1000], space[..1000], "the runs two calls split join");
+        assert!(runs.is_sorted_by_key(|r| r.va));
+        assert_eq!(runs[runs.len() - 2], code);
+        assert_eq!(runs[runs.len() - 1], run(stack.va + PAGE, 2, RW));
+        let core = plan(Machine::X86_64, &[0; 64], &runs, &first, 512 * PAGE).unwrap();
+        let kept = |addr: u64| {
+            core.loads
+                .iter()
+                .any(|l| l.run.holds(addr) && l.file_bytes > 0)
+        };
+        assert!(first[..4].iter().all(|&addr| kept(addr)));
+        // A space with fewer is listed whole, to its end.
+        let few = &space[..300];
+        let mut calls = 0;
+        let whole = list(&[u64::MAX], |start, _, out| {
+            calls += 1;
+            out.extend(few.iter().filter(|r| r.va >= start));
+            Ok::<u64, ()>(TOP)
+        });
+        assert_eq!((whole.unwrap().as_slice(), calls), (few, 2));
+        assert_eq!(list(&[], |_, _, _| Err::<u64, u8>(3)), Err(3));
     }
 
     // Defect caught: a process with more runs than the budget holds headers of

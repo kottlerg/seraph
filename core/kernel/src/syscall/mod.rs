@@ -573,9 +573,9 @@ unsafe fn leave_syscall()
 /// (`sched::run_return_work`).
 ///
 /// The checks, in order: the self-teardown epilogue, where a live thread
-/// drains the sole-reference posts, and a thread found `Exited` (before or after the drain) reschedules away and
-/// never returns to userspace (core/kernel/docs/thread-lifecycle-and-sleep.md
-/// § Self-teardown); the caller's changed counter-read grant and priority
+/// drains the sole-reference posts, and a thread found `Exited` (before or
+/// after the drain) reschedules away and never returns to userspace
+/// (core/kernel/docs/thread-lifecycle-and-sleep.md § Self-teardown); the caller's changed counter-read grant and priority
 /// (`perfmon::sync_grant`, `sched::apply_changed_level`); the syscall delivery
 /// point of a pending upcall
 /// (docs/fault-handling.md § Asynchronous Upcalls); the store that marks the

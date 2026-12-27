@@ -84,14 +84,24 @@ pub fn next_device_slot(cs: &CSpace, cursor: &mut u32, mut leaf: impl FnMut())
     let end = slot_count(cs);
     while *cursor < end
     {
-        let index = *cursor;
-        *cursor = index.saturating_add(1);
-        if (index as usize).is_multiple_of(L2_SIZE)
+        let from = *cursor as usize;
+        let (page, first) = (from / L2_SIZE, from % L2_SIZE);
+        if first == 0
         {
             leaf();
         }
-        if let Some(found) = NonZeroU32::new(index)
-            && cs.slot(index).is_some_and(names_device)
+        let left = cs.leaf_slots(page).get(first..).unwrap_or_default();
+        // A leaf is far shorter than a `u32` counts.
+        let passed = |slots: usize| cursor.saturating_add(slots as u32);
+        let Some(at) = left.iter().position(names_device)
+        else
+        {
+            *cursor = passed(L2_SIZE.saturating_sub(first));
+            continue;
+        };
+        let found = passed(at);
+        *cursor = found.saturating_add(1);
+        if let Some(found) = NonZeroU32::new(found)
         {
             return Some(found);
         }

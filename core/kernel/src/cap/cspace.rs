@@ -1140,6 +1140,19 @@ impl CSpace
         page.slots.get(idx % L2_SIZE)
     }
 
+    /// The slots of leaf `leaf`, in index order; none when the leaf is not
+    /// allocated. For a walk of every slot, which looks its leaf up once.
+    pub(crate) fn leaf_slots(&self, leaf: usize) -> &[CapabilitySlot]
+    {
+        let page = self.leaf_ptr(leaf);
+        if page == sentinel_leaf()
+        {
+            return &[];
+        }
+        // SAFETY: page is a live leaf, as in `slot`, whose reasons hold here.
+        unsafe { &(*page).slots }
+    }
+
     /// The slot `handle` names, with its index, while the slot holds the
     /// handle's capability: occupied, and of the handle's generation. For the
     /// paths that work on the slot itself under `DERIVATION_LOCK`, under which

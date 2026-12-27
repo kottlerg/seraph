@@ -174,11 +174,16 @@ pub fn serve_if_given()
 
 /// Receive each request on `endpoint`, whose one receiver this thread is, and
 /// answer it, one the gate refuses with its refusal. A receive that keeps
-/// failing ends the process with `EXIT_RECV_WEDGE`, so that a caller gets
-/// `NoReceiver` and does not wait for good; one that ended with `Interrupted`
-/// is made again: the endpoint outlives the session whose leader serves it, so
-/// another session's end can take its capability to the endpoint while this one
-/// waits (docs/ipc-design.md § Receive-Failure Policy).
+/// failing ends the process with `EXIT_RECV_WEDGE` (docs/ipc-design.md,
+/// Receive-Failure Policy), so that the session ends and sessiond can restart
+/// the server; one that ended with `Interrupted` is made again: the endpoint
+/// outlives the session whose leader serves it, so another session's end can
+/// take its capability to the endpoint while this one waits. sessiond holds the
+/// endpoint's original (services/sessiond/README.md § Server endpoints), so the
+/// process's end leaves the endpoint a receiver and fails no caller that waits
+/// in its queue: the server's next session takes that call, or it ends with
+/// `NoReceiver` once sessiond closes the endpoint, or renews it for the next
+/// session. A call this process had taken ends with `Interrupted`.
 fn serve(endpoint: u64) -> !
 {
     let buf = current_ipc_buf();

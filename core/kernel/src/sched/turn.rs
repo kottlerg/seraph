@@ -43,7 +43,7 @@
 //! call the server makes and a tail wake keep it, as they keep a caller's turn
 //! that ran out ([`lend_turn_out`], [`start_turn`]).
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::thread::ThreadControlBlock;
 
@@ -275,7 +275,9 @@ const fn is_spent(word: u64) -> bool
 /// The change writes the level and then reads the word
 /// (`fair::change_level`, [`cut_to_level`]); this writes the word and then reads
 /// the level. All four accesses are `SeqCst`, so at least one side sees the
-/// other's write, and a change made meanwhile leaves no turn uncut.
+/// other's write, and a change made meanwhile leaves no turn uncut. A sum within
+/// the quantum of a fair level, as every reply between two changes leaves it,
+/// needs no cut; any other, and a tagged word, goes to [`cut_given`].
 ///
 /// # Safety
 /// `tcb` is a valid TCB.
@@ -288,8 +290,14 @@ unsafe fn give_ticks(tcb: *mut ThreadControlBlock, more: u64)
     // SAFETY: tcb is valid (contract); lent_turn is atomic.
     let word = unsafe { &(*tcb).lent_turn };
     // A refusal leaves a spent word as it is, dropping the ticks.
+    let mut sum = 0;
     let given = word.try_update(Ordering::SeqCst, Ordering::SeqCst, |w| {
-        (!is_spent(w)).then(|| with_more_ticks(w, more))
+        if is_spent(w)
+        {
+            return None;
+        }
+        sum = with_more_ticks(w, more);
+        Some(sum)
     });
     if given.is_err()
     {
@@ -297,6 +305,19 @@ unsafe fn give_ticks(tcb: *mut ThreadControlBlock, more: u64)
     }
     // SAFETY: tcb is valid (contract); priority is atomic.
     let level = unsafe { (*tcb).priority.load(Ordering::SeqCst) };
+    // A tag lies above every quantum, so a tagged sum fails the comparison.
+    if !super::is_fair_level(level) || sum > u64::from(super::quantum_ticks(level))
+    {
+        cut_given(word, level);
+    }
+}
+
+/// Cut `word`, to which [`give_ticks`] has just added, to `level`
+/// ([`cut_word`]). Out of line: only a level changed while the turn was out, or
+/// a nested call's reply, comes here.
+#[cold]
+fn cut_given(word: &AtomicU64, level: u8)
+{
     let _ = word.try_update(Ordering::Relaxed, Ordering::Relaxed, |w| {
         let cut = cut_word(w, level);
         (cut != w).then_some(cut)

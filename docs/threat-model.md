@@ -859,7 +859,8 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   `last_usable_lba` and ends by the header's own LBA, for either copy; `parse_entry` refuses an
   inverted or overflowing range; `collect_partitions` checks exactly the header's entry count and
   the array's CRC32, stops at a failed read, and refuses an array of more used entries than
-  `MAX_PARTITIONS` (256), so a disk's partition list on vfsd's heap stays within 16 KiB;
+  `MAX_PARTITIONS` (256), so a disk's partition list on vfsd's heap stays within 16 KiB, reserved
+  before the disk is read, so no role is resolved over a list cut short by a failed allocation;
   `read_gpt` reads the backup GPT at the disk's last LBA only when the primary fails. A CRC32
   detects a corrupt table, not this attacker, who recomputes it.
 - A filesystem driver reaches its disk through a block-device capability badged for its partition:

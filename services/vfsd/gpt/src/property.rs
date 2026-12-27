@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 
 use crate::{
     BootDiskError, BoundDisk, GptCopy, GptEntry, GptError, GptFault, GptHeader, GptLookupError,
-    HEADER_LEN, MAX_PARTITIONS, PartitionDescriptor, PartitionLocation, ScanStop,
+    HEADER_LEN, MAX_PARTITIONS, PartitionDescriptor, PartitionList, PartitionLocation, ScanStop,
     collect_partitions, crc32, find_boot_disk, header_crc, header_fields, is_block_size,
     lookup_on_disk, parse_entry, parse_header, read_gpt, resolve_named,
 };
@@ -299,6 +299,16 @@ fn expected_entries(disk: &[u8], header: &GptHeader) -> (Vec<GptEntry>, Option<u
     (entries, Some(crc32(&array)))
 }
 
+/// Room for a disk's partitions, as vfsd reserves it before a read.
+#[expect(
+    clippy::expect_used,
+    reason = "a host without the 16 KiB cannot run the property, which has no caller to tell"
+)]
+fn room() -> PartitionList
+{
+    PartitionList::reserve().expect("partition list")
+}
+
 /// [`collect_partitions`] over `disk` read in `header`'s blocks reads the
 /// array's blocks in order from its first, and returns every used entry of the
 /// slots before the first block past the disk's end; when its walk completes,
@@ -306,12 +316,14 @@ fn expected_entries(disk: &[u8], header: &GptHeader) -> (Vec<GptEntry>, Option<u
 /// exactly when the array's CRC32 is not the header's, and when it stops, it
 /// stops at a block past the end. Those slots holding more than
 /// [`MAX_PARTITIONS`] used entries, it ends at the first past it instead,
-/// with the ones before it. Returns the scan.
-fn disk_holds(disk: &[u8], header: &GptHeader) -> crate::PartitionScan
+/// with the ones before it. Returns the entries listed and what the walk
+/// returned.
+fn disk_holds(disk: &[u8], header: &GptHeader) -> (Vec<GptEntry>, Result<(), ScanStop>)
 {
     let size = usize::try_from(header.block_size).unwrap_or(usize::MAX);
     let mut reads = Vec::new();
-    let scan = collect_partitions(header, |lba, buf| {
+    let mut list = room();
+    let result = collect_partitions(header, &mut list, |lba, buf| {
         reads.push(lba);
         let Some(block) = block_at(disk, lba, buf.len())
         else
@@ -321,6 +333,7 @@ fn disk_holds(disk: &[u8], header: &GptHeader) -> crate::PartitionScan
         buf.copy_from_slice(block);
         true
     });
+    let entries = list.into_entries();
     for (index, &lba) in reads.iter().enumerate()
     {
         let expected = u64::try_from(index)
@@ -333,27 +346,27 @@ fn disk_holds(disk: &[u8], header: &GptHeader) -> crate::PartitionScan
         && expected.len() > MAX_PARTITIONS
     {
         assert_eq!(
-            scan.stop,
-            Some(ScanStop::TooManyPartitions),
+            result,
+            Err(ScanStop::TooManyPartitions),
             "an array of more used entries than the ceiling was not refused"
         );
-        assert_eq!(scan.entries, kept);
-        roles_hold(&scan.entries);
-        return scan;
+        assert_eq!(entries, kept);
+        roles_hold(&entries);
+        return (entries, result);
     }
-    match scan.stop
+    match result
     {
-        None | Some(ScanStop::ChecksumMismatch) =>
+        Ok(()) | Err(ScanStop::ChecksumMismatch) =>
         {
             assert!(array_crc.is_some(), "a walk past the disk's end completed");
             assert_eq!(
-                scan.stop == Some(ScanStop::ChecksumMismatch),
+                result == Err(ScanStop::ChecksumMismatch),
                 array_crc != Some(header.entries_crc),
                 "the walk judged the array's CRC32 wrongly"
             );
-            assert_eq!(scan.entries, expected);
+            assert_eq!(entries, expected);
         }
-        Some(ScanStop::ReadFailed { lba }) =>
+        Err(ScanStop::ReadFailed { lba }) =>
         {
             assert!(
                 array_crc.is_none(),
@@ -363,13 +376,10 @@ fn disk_holds(disk: &[u8], header: &GptHeader) -> crate::PartitionScan
                 block_at(disk, lba, size).is_none(),
                 "the walk stopped at a block it could read"
             );
-            assert_eq!(scan.entries, expected);
+            assert_eq!(entries, expected);
         }
-        // The host's allocator does not fail the few entries of a fuzz input.
-        Some(ScanStop::OutOfMemory) =>
-        {}
         // Taken above when the slots hold more used entries than the ceiling.
-        Some(ScanStop::TooManyPartitions) =>
+        Err(ScanStop::TooManyPartitions) =>
         {
             assert!(
                 expected.len() > MAX_PARTITIONS,
@@ -378,8 +388,8 @@ fn disk_holds(disk: &[u8], header: &GptHeader) -> crate::PartitionScan
             );
         }
     }
-    roles_hold(&scan.entries);
-    scan
+    roles_hold(&entries);
+    (entries, result)
 }
 
 /// One copy of the GPT of `disk`, in `size`-byte blocks: the header at
@@ -390,16 +400,8 @@ fn copy_of(disk: &[u8], size: usize, lba: u64) -> Result<Vec<GptEntry>, GptFault
     let block = block_at(disk, lba, size).ok_or(GptFault::Header(GptError::IoError))?;
     header_holds(block, lba);
     let header = parse_header(block, lba).map_err(GptFault::Header)?;
-    let scan = disk_holds(disk, &header);
-    match scan.stop
-    {
-        Some(
-            stop @ (ScanStop::ReadFailed { .. }
-            | ScanStop::ChecksumMismatch
-            | ScanStop::TooManyPartitions),
-        ) => Err(GptFault::Array(stop)),
-        None | Some(ScanStop::OutOfMemory) => Ok(scan.entries),
-    }
+    let (entries, result) = disk_holds(disk, &header);
+    result.map(|()| entries).map_err(GptFault::Array)
 }
 
 /// [`read_gpt`] over `disk` in `size`-byte blocks reads the primary when it
@@ -409,7 +411,7 @@ fn copy_of(disk: &[u8], size: usize, lba: u64) -> Result<Vec<GptEntry>, GptFault
 fn read_holds(disk: &[u8], size: usize)
 {
     let blocks = u64::try_from(disk.len().checked_div(size).unwrap_or(0)).unwrap_or(u64::MAX);
-    let result = read_gpt(size, blocks, |lba, buf| {
+    let result = read_gpt(size, blocks, room(), |lba, buf| {
         block_at(disk, lba, buf.len())
             .map(|block| buf.copy_from_slice(block))
             .is_some()
@@ -423,15 +425,13 @@ fn read_holds(disk: &[u8], size: usize)
     {
         (Ok(gpt), Ok(entries), _) =>
         {
-            gpt.copy == GptCopy::Primary
-                && gpt.primary_fault.is_none()
-                && gpt.scan.entries == entries
+            gpt.copy == GptCopy::Primary && gpt.primary_fault.is_none() && gpt.entries == entries
         }
         (Ok(gpt), Err(fault), Ok(entries)) =>
         {
             gpt.copy == GptCopy::Backup
                 && gpt.primary_fault == Some(fault)
-                && gpt.scan.entries == entries
+                && gpt.entries == entries
         }
         (Err(faults), Err(primary), Err(backup)) => faults == [primary, backup],
         (Ok(_) | Err(_), _, _) => false,

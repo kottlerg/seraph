@@ -190,8 +190,9 @@ vfsd/
   most `gpt::MAX_PARTITIONS` (256), from the primary GPT or, when the primary fails its CRC32 or
   `MyLBA` checks or holds more used entries than that,
   the backup at the disk's last LBA (a disk neither of whose GPT copies can be read and
-  validated contributes none). It then identifies the boot disk
-  (`gpt::find_boot_disk`: the held disk at the PCI location the bootloader
+  validated contributes none). The list's room is reserved before the disk is read; without the
+  memory for it, discovery ends there and the next one reads the disk. It then identifies the boot
+  disk (`gpt::find_boot_disk`: the held disk at the PCI location the bootloader
   reported that carries the boot ESP) and resolves the arch-conditional
   root GUID in `src/role_guids.rs` on it via `gpt::lookup_on_disk` for
   the self-mount; the DPS priority tie-break runs on the boot disk alone,

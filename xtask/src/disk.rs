@@ -1398,12 +1398,13 @@ mod tests
         {
             panic!("vfsd-gpt refused the GPT header of {}", path.display());
         };
-        let scan = vfsd_gpt::collect_partitions(&header, |lba, buf| {
+        let mut list = vfsd_gpt::PartitionList::reserve().unwrap();
+        let read = vfsd_gpt::collect_partitions(&header, &mut list, |lba, buf| {
             buf.copy_from_slice(&read_range(path, lba * size, size));
             true
         });
-        assert_eq!(scan.stop, None);
-        scan.entries
+        assert_eq!(read, Ok(()));
+        list.into_entries()
             .iter()
             .map(|e| (e.first_lba, e.type_guid))
             .collect()
@@ -1704,11 +1705,13 @@ mod tests
         let entries = |path: &Path| {
             let size = BlockSize::B512.bytes();
             let header = vfsd_gpt::parse_header(&read_range(path, size, size), 1).unwrap();
-            vfsd_gpt::collect_partitions(&header, |lba, buf| {
+            let mut list = vfsd_gpt::PartitionList::reserve().unwrap();
+            vfsd_gpt::collect_partitions(&header, &mut list, |lba, buf| {
                 buf.copy_from_slice(&read_range(path, lba * size, size));
                 true
             })
-            .entries
+            .unwrap();
+            list.into_entries()
         };
         let (ours, theirs) = (entries(&main), entries(&foreign));
         assert_eq!(theirs.len(), ours.len());

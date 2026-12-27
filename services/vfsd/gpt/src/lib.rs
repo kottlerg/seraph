@@ -348,7 +348,7 @@ pub fn parse_entry(entry: &[u8], number: u32) -> Option<GptEntry>
     })
 }
 
-/// Why [`collect_partitions`] did not return the whole verified array.
+/// Why [`collect_partitions`] did not list the whole verified array.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScanStop
 {
@@ -361,35 +361,47 @@ pub enum ScanStop
     /// The walk read every slot, and the array's CRC32 does not match the
     /// header's `entries_crc`: the array is corrupt.
     ChecksumMismatch,
-    /// The partition list could not grow to hold a used entry. The walk read
-    /// every slot and the array's CRC32 matched, but the list holds only the
-    /// entries before that one.
-    OutOfMemory,
     /// The array holds more than [`MAX_PARTITIONS`] used entries: the walk
     /// ended at the first past it, the list holds the ones before it, and the
     /// array is unverified.
     TooManyPartitions,
 }
 
-/// The used partitions of a GPT entry array, in on-disk order.
-pub struct PartitionScan
-{
-    /// Every used entry the walk decoded and could hold.
-    pub entries: Vec<GptEntry>,
-    /// `None` when the walk checked all `num_parts` entries and the array's
-    /// CRC32 matched; otherwise what went wrong. Only `None` and
-    /// [`ScanStop::OutOfMemory`] leave the array verified ([`Self::verified`]).
-    pub stop: Option<ScanStop>,
-}
+/// A list of a disk's used partitions, in on-disk order, with room for
+/// [`MAX_PARTITIONS`] of them from its reservation on. A read fills it
+/// without allocating, so no read ends with part of an array for want of
+/// memory: a caller out of memory learns it before the disk is read.
+pub struct PartitionList(Vec<GptEntry>);
 
-impl PartitionScan
+impl PartitionList
 {
-    /// Whether the walk read the whole array and its CRC32 matched, so the
-    /// entries are the array's.
+    /// An empty list with its room reserved, or `None` when the heap cannot
+    /// hold it.
     #[must_use]
-    pub fn verified(&self) -> bool
+    pub fn reserve() -> Option<Self>
     {
-        matches!(self.stop, None | Some(ScanStop::OutOfMemory))
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(MAX_PARTITIONS).ok()?;
+        Some(Self(entries))
+    }
+
+    /// The partitions listed.
+    #[must_use]
+    pub fn into_entries(self) -> Vec<GptEntry>
+    {
+        self.0
+    }
+
+    /// Add `entry`, within the reserved room; `false`, adding nothing, when
+    /// the list holds [`MAX_PARTITIONS`] entries.
+    fn push(&mut self, entry: GptEntry) -> bool
+    {
+        let room = self.0.len() < MAX_PARTITIONS;
+        if room
+        {
+            self.0.push(entry);
+        }
+        room
     }
 }
 
@@ -485,8 +497,9 @@ impl Iterator for ArrayWalk
     }
 }
 
-/// Walk the partition-entry array `header` describes, collect every used
-/// entry, up to [`MAX_PARTITIONS`], and check the array's CRC32.
+/// Walk the partition-entry array `header` describes, put every used entry,
+/// up to [`MAX_PARTITIONS`], in `list`, emptied first, and check the array's
+/// CRC32.
 ///
 /// `read_block(lba, buf)` fills `buf`, `header.block_size` bytes long, with
 /// the logical block at `lba` and returns whether the read succeeded. The
@@ -494,60 +507,43 @@ impl Iterator for ArrayWalk
 /// once, when its first slot comes up, so it reads the array's blocks in order
 /// from `header.part_entry_lba` and checks exactly `num_parts` entries; their
 /// `num_parts * entry_size` bytes are the bytes the array's CRC32 covers
-/// (UEFI 2.10 § 5.3.2), compared with `header.entries_crc` at the end. The
-/// list grows on the heap, one element per used entry, up to
-/// [`MAX_PARTITIONS`]; a used entry past it ends the walk with
-/// [`ScanStop::TooManyPartitions`]. When the list cannot grow, the walk goes
-/// on to count the used entries and check the CRC32, and reports
-/// [`ScanStop::OutOfMemory`]. A header whose block size or entry size
-/// [`parse_header`] would refuse yields an empty scan stopped at its first
-/// LBA.
+/// (UEFI 2.10 § 5.3.2), compared with `header.entries_crc` at the end. A used
+/// entry past [`MAX_PARTITIONS`] ends the walk. Nothing is allocated.
+///
+/// # Errors
+/// What ended the walk or left the array unverified. `list` then holds the
+/// used entries before that point, which are not the array's: a caller
+/// resolves no role over them. A header whose block size or entry size
+/// [`parse_header`] would refuse is [`ScanStop::ReadFailed`] at its first
+/// LBA, with nothing read.
 pub fn collect_partitions(
     header: &GptHeader,
+    list: &mut PartitionList,
     mut read_block: impl FnMut(u64, &mut [u8]) -> bool,
-) -> PartitionScan
+) -> Result<(), ScanStop>
 {
-    let mut entries = Vec::new();
+    list.0.clear();
     let mut block = [0u8; MAX_BLOCK_SIZE];
     let walk = ArrayWalk::new(header);
     let block_buf = block.get_mut(..header.block_size as usize);
     let (Some(walk), Some(block_buf)) = (walk, block_buf)
     else
     {
-        return PartitionScan {
-            entries,
-            stop: Some(ScanStop::ReadFailed {
-                lba: header.part_entry_lba,
-            }),
-        };
+        return Err(ScanStop::ReadFailed {
+            lba: header.part_entry_lba,
+        });
     };
     // The LBA of the block `block_buf` holds.
     let mut loaded = None;
     let mut crc = CRC32_INIT;
-    let mut out_of_memory = false;
-    // The used entries the walk has decoded, kept or not.
-    let mut used = 0usize;
     for (index, slot) in walk.enumerate()
     {
-        let slot = match slot
-        {
-            Ok(slot) => slot,
-            Err(stop) =>
-            {
-                return PartitionScan {
-                    entries,
-                    stop: Some(stop),
-                };
-            }
-        };
+        let slot = slot?;
         if loaded != Some(slot.lba)
         {
             if !read_block(slot.lba, block_buf)
             {
-                return PartitionScan {
-                    entries,
-                    stop: Some(ScanStop::ReadFailed { lba: slot.lba }),
-                };
+                return Err(ScanStop::ReadFailed { lba: slot.lba });
             }
             loaded = Some(slot.lba);
         }
@@ -556,45 +552,20 @@ pub fn collect_partitions(
         // The walk yields at most `num_parts` slots, a `u32`, so the
         // number fits.
         let number = u32::try_from(index).map_or(u32::MAX, |i| i.saturating_add(1));
-        let Some(entry) = parse_entry(bytes, number)
-        else
+        if let Some(entry) = parse_entry(bytes, number)
+            && !list.push(entry)
         {
-            continue;
-        };
-        // At most one more than `MAX_PARTITIONS`, where the walk ends: no
-        // saturation.
-        used = used.saturating_add(1);
-        if used > MAX_PARTITIONS
-        {
-            return PartitionScan {
-                entries,
-                stop: Some(ScanStop::TooManyPartitions),
-            };
+            return Err(ScanStop::TooManyPartitions);
         }
-        if out_of_memory
-        {
-            continue;
-        }
-        if entries.try_reserve(1).is_err()
-        {
-            out_of_memory = true;
-            continue;
-        }
-        entries.push(entry);
     }
-    let stop = if !crc != header.entries_crc
+    if !crc == header.entries_crc
     {
-        Some(ScanStop::ChecksumMismatch)
-    }
-    else if out_of_memory
-    {
-        Some(ScanStop::OutOfMemory)
+        Ok(())
     }
     else
     {
-        None
-    };
-    PartitionScan { entries, stop }
+        Err(ScanStop::ChecksumMismatch)
+    }
 }
 
 /// Which copy of a disk's GPT [`read_gpt`] read its partitions from.
@@ -639,10 +610,6 @@ impl core::fmt::Display for GptFault
             {
                 f.write_str("entry-array CRC32 mismatch")
             }
-            GptFault::Array(ScanStop::OutOfMemory) =>
-            {
-                f.write_str("no memory for the partition list")
-            }
             GptFault::Array(ScanStop::TooManyPartitions) =>
             {
                 write!(
@@ -660,8 +627,8 @@ pub struct DiskGpt
 {
     /// The header of the copy read.
     pub header: GptHeader,
-    /// Its array's used entries; [`PartitionScan::verified`] holds.
-    pub scan: PartitionScan,
+    /// Every used entry of its verified array, in on-disk order.
+    pub entries: Vec<GptEntry>,
     /// The copy read.
     pub copy: GptCopy,
     /// Why the primary was not used, when the copy is the backup.
@@ -675,7 +642,8 @@ pub struct DiskGpt
 /// same checks, when the disk is longer than two blocks.
 ///
 /// `block_size` is the device's logical block size and `blocks` its
-/// length in those blocks; `read_block` reads a block as for
+/// length in those blocks; `list` is the room for the partitions, reserved
+/// before the disk is read; `read_block` reads a block as for
 /// [`collect_partitions`]. The backup is read only when the primary fails,
 /// and neither copy is written: restoring a damaged copy from the other is
 /// left to firmware and to tools that own the disk.
@@ -686,17 +654,19 @@ pub struct DiskGpt
 pub fn read_gpt(
     block_size: usize,
     blocks: u64,
+    mut list: PartitionList,
     mut read_block: impl FnMut(u64, &mut [u8]) -> bool,
 ) -> Result<DiskGpt, [GptFault; 2]>
 {
-    choose_copy(blocks, |lba| read_copy(block_size, lba, &mut read_block)).map(
-        |((header, scan), copy, primary_fault)| DiskGpt {
-            header,
-            scan,
-            copy,
-            primary_fault,
-        },
-    )
+    let (header, copy, primary_fault) = choose_copy(blocks, |lba| {
+        read_copy(block_size, lba, &mut list, &mut read_block)
+    })?;
+    Ok(DiskGpt {
+        header,
+        entries: list.into_entries(),
+        copy,
+        primary_fault,
+    })
 }
 
 /// Choose the copy of a disk of `blocks` blocks that [`read_gpt`] reads:
@@ -725,24 +695,18 @@ fn choose_copy<T>(
     }
 }
 
-/// One copy of a disk's GPT: the header at `lba` and its verified array.
+/// One copy of a disk's GPT: its header, at `lba`, with the used entries of
+/// its verified array in `list`.
 fn read_copy(
     block_size: usize,
     lba: u64,
+    list: &mut PartitionList,
     read_block: &mut impl FnMut(u64, &mut [u8]) -> bool,
-) -> Result<(GptHeader, PartitionScan), GptFault>
+) -> Result<GptHeader, GptFault>
 {
     let header = read_header(block_size, lba, read_block).map_err(GptFault::Header)?;
-    let scan = collect_partitions(&header, &mut *read_block);
-    match scan.stop
-    {
-        Some(
-            stop @ (ScanStop::ReadFailed { .. }
-            | ScanStop::ChecksumMismatch
-            | ScanStop::TooManyPartitions),
-        ) => Err(GptFault::Array(stop)),
-        None | Some(ScanStop::OutOfMemory) => Ok((header, scan)),
-    }
+    collect_partitions(&header, list, &mut *read_block).map_err(GptFault::Array)?;
+    Ok(header)
 }
 
 /// Read the header block at `lba` and parse it. Its block buffer lives in
@@ -1599,6 +1563,29 @@ mod tests
         }
     }
 
+    /// Room for a disk's partitions, as vfsd reserves it before a read.
+    fn room() -> PartitionList
+    {
+        PartitionList::reserve().expect("partition list")
+    }
+
+    /// What [`collect_partitions`] left in its list, and why it stopped.
+    struct Scan
+    {
+        entries: Vec<GptEntry>,
+        stop: Option<ScanStop>,
+    }
+
+    fn scan_of(header: &GptHeader, read_block: impl FnMut(u64, &mut [u8]) -> bool) -> Scan
+    {
+        let mut list = room();
+        let stop = collect_partitions(header, &mut list, read_block).err();
+        Scan {
+            entries: list.0,
+            stop,
+        }
+    }
+
     #[test]
     fn collect_refuses_a_header_parse_header_would_refuse_without_reading()
     {
@@ -1610,7 +1597,7 @@ mod tests
                 block_size,
                 ..header(4, 128)
             };
-            let scan = collect_partitions(&h, reader(&[], None, &mut reads));
+            let scan = scan_of(&h, reader(&[], None, &mut reads));
             assert_eq!(
                 scan.stop,
                 Some(ScanStop::ReadFailed { lba: 2 }),
@@ -1629,7 +1616,7 @@ mod tests
             block_size: 4096,
             ..header_of(&disk, 128, 128)
         };
-        let scan = collect_partitions(&h, reader(&disk, None, &mut reads));
+        let scan = scan_of(&h, reader(&disk, None, &mut reads));
         assert_eq!(scan.stop, None);
         let firsts: Vec<u64> = scan.entries.iter().map(|e| e.first_lba).collect();
         assert_eq!(firsts, vec![1000, 34_000, 128_000]);
@@ -1643,7 +1630,7 @@ mod tests
         // it, more than the 8 a fixed table once kept.
         let disk = entry_array(128, 128, |i| i % 6 == 5);
         let mut reads = Vec::new();
-        let scan = collect_partitions(&header_of(&disk, 128, 128), reader(&disk, None, &mut reads));
+        let scan = scan_of(&header_of(&disk, 128, 128), reader(&disk, None, &mut reads));
         assert_eq!(scan.stop, None);
         let firsts: Vec<u64> = scan.entries.iter().map(|e| e.first_lba).collect();
         let expected: Vec<u64> = (0..128u64)
@@ -1666,7 +1653,7 @@ mod tests
         // part of the array.
         let disk = entry_array(6, 256, |i| i == 4 || i == 5);
         let mut reads = Vec::new();
-        let scan = collect_partitions(&header_of(&disk, 5, 256), reader(&disk, None, &mut reads));
+        let scan = scan_of(&header_of(&disk, 5, 256), reader(&disk, None, &mut reads));
         assert_eq!(scan.stop, None);
         assert_eq!(scan.entries.len(), 1);
         assert_eq!(scan.entries[0].first_lba, 5000);
@@ -1678,7 +1665,7 @@ mod tests
     {
         let disk = entry_array(16, 128, |_| true);
         let mut reads = Vec::new();
-        let scan = collect_partitions(&header(16, 128), reader(&disk, Some(4), &mut reads));
+        let scan = scan_of(&header(16, 128), reader(&disk, Some(4), &mut reads));
         assert_eq!(scan.stop, Some(ScanStop::ReadFailed { lba: 4 }));
         assert_eq!(scan.entries.len(), 8);
     }
@@ -1693,7 +1680,7 @@ mod tests
             ..header(8, 128)
         };
         let mut reads = Vec::new();
-        let scan = collect_partitions(&header, |lba, _| {
+        let scan = scan_of(&header, |lba, _| {
             reads.push(lba);
             true
         });
@@ -1711,9 +1698,8 @@ mod tests
         let h = header_of(&disk, 16, 128);
         disk[700] ^= 1;
         let mut reads = Vec::new();
-        let scan = collect_partitions(&h, reader(&disk, None, &mut reads));
+        let scan = scan_of(&h, reader(&disk, None, &mut reads));
         assert_eq!(scan.stop, Some(ScanStop::ChecksumMismatch));
-        assert!(!scan.verified());
         assert_eq!(reads, vec![2, 3, 4, 5]);
     }
 
@@ -1721,7 +1707,7 @@ mod tests
     fn collect_of_an_empty_array_reads_nothing()
     {
         let mut reads = Vec::new();
-        let scan = collect_partitions(&header(0, 128), reader(&[], None, &mut reads));
+        let scan = scan_of(&header(0, 128), reader(&[], None, &mut reads));
         assert_eq!(scan.stop, None);
         assert_eq!(scan.entries, [] as [GptEntry; 0]);
         assert_eq!(reads, [] as [u64; 0]);
@@ -1750,10 +1736,32 @@ mod tests
         let disk = many_entries(slots, |i| i % 2 == 1);
         let mut reads = Vec::new();
         let h = header_of(&disk, slots, 128);
-        let scan = collect_partitions(&h, reader(&disk, None, &mut reads));
+        let scan = scan_of(&h, reader(&disk, None, &mut reads));
         assert_eq!(scan.stop, None);
         assert_eq!(scan.entries.len(), MAX_PARTITIONS);
         assert_eq!(scan.entries.last().map(|e| e.number), Some(slots));
+    }
+
+    // Defect caught: a list that grows as the walk fills it, so an allocation
+    // that fails part way leaves a shorter list, and a role is resolved
+    // without the partitions missing from it. A full list lies where it was
+    // reserved, so the walk allocated nothing.
+    #[test]
+    fn a_read_fills_the_reserved_list_without_allocating()
+    {
+        let slots = u32::try_from(MAX_PARTITIONS).unwrap();
+        let disk = many_entries(slots, |_| true);
+        let h = header_of(&disk, slots, 128);
+        let mut list = room();
+        let reserved = (list.0.as_ptr(), list.0.capacity());
+        assert!(reserved.1 >= MAX_PARTITIONS);
+        for _ in 0..2
+        {
+            let result = collect_partitions(&h, &mut list, reader(&disk, None, &mut Vec::new()));
+            assert_eq!(result, Ok(()));
+            assert_eq!(list.0.len(), MAX_PARTITIONS);
+            assert_eq!((list.0.as_ptr(), list.0.capacity()), reserved);
+        }
     }
 
     // Defect caught: a header that declares a huge array of used entries,
@@ -1768,9 +1776,8 @@ mod tests
         let disk = many_entries(slots, |_| true);
         let mut reads = Vec::new();
         let h = header_of(&disk, slots, 128);
-        let scan = collect_partitions(&h, reader(&disk, None, &mut reads));
+        let scan = scan_of(&h, reader(&disk, None, &mut reads));
         assert_eq!(scan.stop, Some(ScanStop::TooManyPartitions));
-        assert!(!scan.verified());
         assert_eq!(scan.entries.len(), MAX_PARTITIONS);
         assert_eq!(
             reads,
@@ -2223,7 +2230,7 @@ mod tests
     fn read_disk(disk: &[u8], failing: &[u64]) -> Result<DiskGpt, [GptFault; 2]>
     {
         let blocks = (disk.len() / 512) as u64;
-        read_gpt(512, blocks, |lba, buf| {
+        read_gpt(512, blocks, room(), |lba, buf| {
             let off = usize::try_from(lba).unwrap() * buf.len();
             if failing.contains(&lba) || off + buf.len() > disk.len()
             {
@@ -2239,8 +2246,7 @@ mod tests
     {
         let gpt = read_disk(disk, &[]).expect("GPT");
         assert_eq!(gpt.copy, GptCopy::Primary);
-        assert_eq!(gpt.scan.stop, None);
-        gpt.scan.entries
+        gpt.entries
     }
 
     #[test]
@@ -2250,7 +2256,7 @@ mod tests
         let gpt = read_disk(&disk, &[DISK_BLOCKS - 1]).expect("GPT");
         assert_eq!(gpt.copy, GptCopy::Primary);
         assert_eq!(gpt.primary_fault, None);
-        assert_eq!(gpt.scan.entries.len(), 1);
+        assert_eq!(gpt.entries.len(), 1);
     }
 
     // Defect caught: a disk whose primary GPT is corrupt shows no partitions,
@@ -2278,7 +2284,7 @@ mod tests
             assert_eq!(gpt.copy, GptCopy::Backup);
             assert_eq!(gpt.primary_fault, Some(fault));
             assert_eq!(gpt.header.part_entry_lba, 1001);
-            assert_eq!(gpt.scan.entries, intact);
+            assert_eq!(gpt.entries, intact);
         }
     }
 
@@ -2297,7 +2303,7 @@ mod tests
         );
         // A disk of no blocks has no last LBA to hold a backup.
         assert_eq!(
-            read_gpt(512, 0, |_, _| false).err(),
+            read_gpt(512, 0, room(), |_, _| false).err(),
             Some([GptFault::Header(GptError::IoError), GptFault::NoBackup])
         );
     }
@@ -2324,7 +2330,7 @@ mod tests
             gpt.primary_fault,
             Some(GptFault::Array(ScanStop::TooManyPartitions))
         );
-        assert_eq!(gpt.scan.entries, intact);
+        assert_eq!(gpt.entries, intact);
     }
 
     // Defect caught: a parser change that breaks its contract on an input
@@ -2362,7 +2368,7 @@ mod tests
         disk.truncate(2 * 512);
         disk[512 + 16] ^= 1;
         let mut reads = Vec::new();
-        let result = read_gpt(512, 2, |lba, buf| {
+        let result = read_gpt(512, 2, room(), |lba, buf| {
             reads.push(lba);
             let off = usize::try_from(lba).unwrap() * 512;
             disk.get(off..off + 512)
@@ -2388,7 +2394,6 @@ mod tests
         let seeds = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/gpt/seeds");
         let primary = read_disk(&std::fs::read(seeds.join("disk-512")).unwrap(), &[]).expect("GPT");
         assert_eq!(primary.copy, GptCopy::Primary);
-        assert!(primary.scan.verified());
         let backup =
             read_disk(&std::fs::read(seeds.join("disk-backup-512")).unwrap(), &[]).expect("GPT");
         assert_eq!(backup.copy, GptCopy::Backup);
@@ -2396,8 +2401,7 @@ mod tests
             backup.primary_fault,
             Some(GptFault::Header(GptError::InvalidHeaderCrc))
         );
-        assert!(backup.scan.verified());
-        assert_eq!(backup.scan.entries.len(), 1);
+        assert_eq!(backup.entries.len(), 1);
     }
 
     // Defect caught: the boot disk or a role resolved from anything but the

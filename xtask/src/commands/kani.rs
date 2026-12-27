@@ -99,7 +99,7 @@ const SHARDS: &[(&str, usize)] = &[
     ("devmgr-firmware", 5),
     ("elf", 3),
     ("fatfs-parse", 3),
-    ("ipc", 20),
+    ("ipc", 25),
     ("objsig", 6),
     ("sessiond-config", 12),
 ];
@@ -108,20 +108,18 @@ const SHARDS: &[(&str, usize)] = &[
 /// of a split crate that takes [`WEIGHT_THRESHOLD_SECS`] or more, by its
 /// package and its path in the crate: the weights [`Shard::of`] deals a
 /// crate's harnesses to its shards by, every harness this table does not name
-/// weighing [`DEFAULT_WEIGHT_SECS`]. Taken from the closing report of the
-/// newest run that verified the crate's every shard; a run flags a harness
+/// weighing [`DEFAULT_WEIGHT_SECS`]. Taken from the closing reports of the
+/// newest runs that verified each shard of the crate; a run flags a harness
 /// whose time has moved from its weight, or that has reached the threshold
 /// with no entry ([`weight_flags`]). A host test fails on an entry that names
-/// no harness of the tree. The times of app-manifest, devmgr-firmware,
-/// fatfs-parse, ipc and sessiond-config are those of `kani-fuzz.yml` run
-/// 50935159438; those of boot-firmware, elf and objsig are those of
-/// `build-test` run 49823436782, but for objsig's two layout proofs of
-/// version 1, whose times are those of `build-test` run 50425469333, and
-/// those of ipc's proofs of procmgr's request table and of vfsd's minter
-/// requests are their times on a development host, scaled by the ratio of the
-/// proof of the view service's request table there to its weight here, and
-/// those of its three proofs of svcmgr's exact names likewise, by the ratio
-/// of the proof of sessiond's open.
+/// no harness of the tree. The times of app-manifest, devmgr-firmware and
+/// fatfs-parse are those of `kani-fuzz.yml` run 50935159438; those of ipc are
+/// those of its runs 52101495159, 52127907292 and 52134516095, each harness's
+/// the newest, since no one run proved its every shard; those of
+/// sessiond-config are those of its run 52123681298; those of boot-firmware,
+/// elf and objsig are those of `build-test` run 49823436782, but for objsig's
+/// two layout proofs of version 1, whose times are those of `build-test` run
+/// 50425469333.
 const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "app-manifest",
@@ -326,101 +324,121 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
         71,
     ),
     ("fatfs-parse", "proofs::every_short_name_is_encoded", 63),
+    ("ipc", "bootstrap::proofs::every_round_is_read_exactly", 79),
     (
         "ipc",
-        "bootstrap::proofs::every_named_round_is_read_exactly",
-        69,
+        "devmgr_labels::proofs::every_block_request_is_read_exactly",
+        154,
     ),
-    ("ipc", "bootstrap::proofs::every_round_is_read_exactly", 63),
     (
         "ipc",
         "log_labels::proofs::every_log_minter_request_is_read_as_its_minters",
-        101,
+        94,
+    ),
+    (
+        "ipc",
+        "log_query::proofs::every_origin_is_read_back_as_it_was_built",
+        261,
+    ),
+    (
+        "ipc",
+        "log_query::proofs::every_origin_reply_is_decoded_exactly",
+        121,
     ),
     (
         "ipc",
         "log_query::proofs::every_slot_entry_is_read_exactly",
-        157,
+        218,
     ),
     (
         "ipc",
         "log_query::proofs::every_slot_entry_round_trips",
-        309,
+        248,
     ),
     (
         "ipc",
-        "log_record::proofs::every_short_record_is_decoded_whole",
-        236,
-    ),
-    (
-        "ipc",
-        "memmgr_capture::proofs::every_destination_is_split_exactly",
-        148,
-    ),
-    (
-        "ipc",
-        "procmgr_labels::proofs::every_child_entry_is_read_exactly",
-        166,
-    ),
-    (
-        "ipc",
-        "procmgr_labels::proofs::every_child_entry_round_trips",
-        168,
-    ),
-    (
-        "ipc",
-        "procmgr_labels::proofs::every_identity_answer_is_decoded_exactly",
-        89,
-    ),
-    (
-        "ipc",
-        "procmgr_labels::proofs::every_identity_answer_is_read_back_as_it_was_built",
-        212,
-    ),
-    (
-        "ipc",
-        "procmgr_labels::proofs::every_install_round_is_decoded_exactly",
-        100,
-    ),
-    (
-        "ipc",
-        "procmgr_labels::proofs::every_open_index_request_of_one_pin_is_decoded_exactly",
-        260,
-    ),
-    (
-        "ipc",
-        "procmgr_labels::proofs::every_open_index_request_shorter_than_one_pin_is_decoded_exactly",
-        358,
-    ),
-    (
-        "ipc",
-        "procmgr_labels::proofs::every_process_entry_is_read_exactly",
-        122,
-    ),
-    (
-        "ipc",
-        "procmgr_labels::proofs::every_process_entry_round_trips",
-        103,
-    ),
-    (
-        "ipc",
-        "procmgr_labels::proofs::every_read_app_file_request_is_decoded_in_place",
-        91,
-    ),
-    (
-        "ipc",
-        "procmgr_labels::proofs::every_read_member_request_is_decoded_in_place",
+        "log_query::proofs::every_slot_identity_is_read_back_as_it_was_built",
         165,
     ),
     (
         "ipc",
+        "log_record::proofs::every_short_record_is_decoded_whole",
+        267,
+    ),
+    (
+        "ipc",
+        "memmgr_capture::proofs::every_destination_is_split_exactly",
+        152,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_app_entry_is_read_back_as_it_was_built",
+        66,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_child_entry_is_read_exactly",
+        152,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_child_entry_round_trips",
+        119,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_identity_answer_is_decoded_exactly",
+        83,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_identity_answer_is_read_back_as_it_was_built",
+        214,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_install_round_is_decoded_exactly",
+        86,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_open_index_request_of_one_pin_is_decoded_exactly",
+        245,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_open_index_request_shorter_than_one_pin_is_decoded_exactly",
+        307,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_process_entry_is_read_exactly",
+        137,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_process_entry_round_trips",
+        140,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_read_app_file_request_is_decoded_in_place",
+        117,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_read_member_request_is_decoded_in_place",
+        202,
+    ),
+    (
+        "ipc",
         "procmgr_labels::proofs::every_read_verified_reply_is_decoded_exactly",
-        89,
+        111,
     ),
     (
         "ipc",
         "procmgr_labels::proofs::every_request_is_decided_by_the_first_failing_check",
-        100,
+        108,
     ),
     (
         "ipc",
@@ -430,118 +448,118 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "ipc",
         "procmgr_snapshot::proofs::every_checkpoint_is_decoded_exactly",
-        232,
+        167,
     ),
     (
         "ipc",
         "procmgr_snapshot::proofs::every_region_entry_is_decoded_exactly",
-        91,
+        104,
     ),
     (
         "ipc",
         "procmgr_snapshot::proofs::every_run_entry_is_decoded_exactly",
-        173,
+        76,
     ),
     (
         "ipc",
         "procmgr_snapshot::proofs::every_thread_record_round_trips",
-        79,
+        69,
+    ),
+    (
+        "ipc",
+        "reply::proofs::every_reply_of_capabilities_is_taken_whole_or_not_at_all",
+        102,
     ),
     (
         "ipc",
         "sessiond_labels::proofs::every_open_is_read_exactly",
-        390,
+        333,
     ),
     (
         "ipc",
         "stop_labels::proofs::every_candidate_is_read_exactly",
-        247,
+        201,
     ),
     (
         "ipc",
         "stop_labels::proofs::every_candidate_round_trips",
-        161,
-    ),
-    (
-        "ipc",
-        "svcmgr_labels::proofs::every_exact_name_is_read_exactly",
         133,
     ),
     (
         "ipc",
-        "svcmgr_labels::proofs::every_name_block_is_read_at_its_length",
-        112,
+        "svcmgr_labels::proofs::every_exact_name_is_read_exactly",
+        145,
     ),
     (
         "ipc",
-        "svcmgr_labels::proofs::every_name_is_read_exactly",
-        89,
+        "svcmgr_labels::proofs::every_name_block_is_read_at_its_length",
+        99,
     ),
-    ("ipc", "svcmgr_labels::proofs::every_name_round_trips", 156),
+    ("ipc", "svcmgr_labels::proofs::every_name_round_trips", 150),
     (
         "ipc",
         "svcmgr_labels::proofs::every_named_request_is_read_at_its_length",
-        103,
+        120,
     ),
     (
         "ipc",
         "svcmgr_labels::proofs::every_stop_source_is_read_exactly",
-        190,
+        165,
     ),
     (
         "ipc",
         "svcmgr_labels::proofs::every_stop_source_round_trips",
-        373,
+        293,
     ),
     (
         "ipc",
         "vfsd_labels::proofs::every_minter_request_is_read_as_its_minters",
-        73,
+        65,
     ),
     (
         "ipc",
         "viewd_labels::proofs::every_grants_init_is_read_in_place",
-        260,
+        229,
     ),
     (
         "ipc",
         "viewd_labels::proofs::every_job_request_is_read_in_place",
-        115,
+        93,
     ),
     (
         "ipc",
         "viewd_labels::proofs::every_launch_request_is_read_in_place",
-        163,
+        164,
     ),
     (
         "ipc",
         "viewd_labels::proofs::every_named_caps_request_is_read_in_place",
-        220,
+        217,
     ),
     (
         "ipc",
         "viewd_labels::proofs::every_referral_reply_is_read_exactly",
-        139,
+        168,
     ),
     (
         "ipc",
         "viewd_labels::proofs::every_reply_is_read_exactly",
-        97,
+        102,
     ),
     (
         "ipc",
         "viewd_labels::proofs::every_request_is_decided_and_read_in_place",
-        131,
+        150,
     ),
     (
         "ipc",
         "viewd_labels::proofs::every_resolve_answer_is_read_in_place",
-        74,
+        60,
     ),
     (
         "ipc",
         "viewd_labels::proofs::every_resolve_is_read_back_as_it_was_built",
-        183,
+        169,
     ),
     (
         "objsig",
@@ -620,58 +638,53 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     ),
     (
         "sessiond-config",
-        "endpoints::proofs::declared_holds_on_every_word_of_up_to_3_bytes",
-        75,
-    ),
-    (
-        "sessiond-config",
         "endpoints::proofs::endpoint_step_holds_from_any_state",
-        172,
+        154,
     ),
     (
         "sessiond-config",
         "endpoints::proofs::endpoints_list_holds_on_every_value_of_up_to_1_byte",
-        68,
+        81,
     ),
     (
         "sessiond-config",
         "endpoints::proofs::use_step_holds_from_any_state",
-        188,
+        128,
     ),
     (
         "sessiond-config",
         "endpoints::proofs::used_holds_on_an_entry_with_a_right_of_1_byte",
-        61,
+        83,
     ),
     (
         "sessiond-config",
         "endpoints::proofs::used_holds_on_every_word_of_up_to_4_bytes",
-        140,
+        156,
     ),
     (
         "sessiond-config",
         "endpoints::proofs::uses_list_holds_on_every_value_of_up_to_1_byte",
-        124,
+        92,
     ),
     (
         "sessiond-config",
         "grants::proofs::ceiling_line_holds_on_every_line_form",
-        79,
+        67,
     ),
     (
         "sessiond-config",
         "grants::proofs::ceiling_step_holds_from_any_state",
-        95,
+        108,
     ),
     (
         "sessiond-config",
         "grants::proofs::grant_line_holds_on_every_line_form",
-        140,
+        166,
     ),
     (
         "sessiond-config",
         "grants::proofs::grants_step_holds_from_any_state",
-        90,
+        69,
     ),
     (
         "sessiond-config",
@@ -681,98 +694,133 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "sessiond-config",
         "policy::proofs::policy_line_holds_on_the_ceiling_lists",
-        80,
+        91,
+    ),
+    (
+        "sessiond-config",
+        "policy::proofs::policy_line_holds_on_the_clamp_and_admission",
+        61,
     ),
     (
         "sessiond-config",
         "policy::proofs::policy_line_holds_on_the_local_root_and_one_pin",
-        255,
+        298,
     ),
     (
         "sessiond-config",
         "policy::proofs::policy_line_holds_on_two_ascending_pins",
-        212,
+        234,
     ),
     (
         "sessiond-config",
         "policy::proofs::policy_line_holds_on_two_descending_pins",
-        111,
+        178,
     ),
     (
         "sessiond-config",
         "policy::proofs::policy_line_holds_on_two_equal_pins",
-        149,
+        172,
     ),
     (
         "sessiond-config",
         "policy::proofs::policy_step_holds_on_clients_and_recovery",
-        74,
+        84,
     ),
     (
         "sessiond-config",
         "policy::proofs::policy_step_holds_on_interface_and_rank",
-        128,
+        155,
+    ),
+    (
+        "sessiond-config",
+        "policy::proofs::policy_step_holds_on_the_clamp_and_admission",
+        100,
     ),
     (
         "sessiond-config",
         "profile::proofs::profile_finish_holds_on_any_state",
-        107,
+        89,
     ),
     (
         "sessiond-config",
         "profile::proofs::profile_step_holds_on_clients",
-        76,
+        69,
     ),
     (
         "sessiond-config",
         "profile::proofs::profile_step_holds_on_endpoints_and_uses",
-        82,
+        87,
     ),
     (
         "sessiond-config",
         "profile::proofs::profile_step_holds_on_grace_and_image",
-        76,
+        156,
+    ),
+    (
+        "sessiond-config",
+        "profile::proofs::profile_step_holds_on_log_scope",
+        61,
+    ),
+    (
+        "sessiond-config",
+        "profile::proofs::profile_step_holds_on_memory",
+        74,
+    ),
+    (
+        "sessiond-config",
+        "profile::proofs::profile_step_holds_on_preset_and_start",
+        77,
+    ),
+    (
+        "sessiond-config",
+        "profile::proofs::profile_step_holds_on_requires",
+        62,
     ),
     (
         "sessiond-config",
         "profile::proofs::profile_step_holds_on_restart",
-        84,
+        117,
     ),
     (
         "sessiond-config",
         "profile::proofs::profile_step_holds_on_seeds_and_on_exit",
-        84,
+        79,
     ),
     (
         "sessiond-config",
         "profile::proofs::profile_step_holds_on_trust",
-        63,
+        113,
     ),
     (
         "sessiond-config",
         "record::proofs::every_record_head_is_judged",
-        80,
+        67,
     ),
     (
         "sessiond-config",
         "record::proofs::every_record_leader_is_judged",
-        122,
+        115,
     ),
     (
         "sessiond-config",
         "record::proofs::every_record_scalar_is_judged",
-        123,
+        107,
     ),
     (
         "sessiond-config",
         "value::proofs::name_step_holds_from_any_word",
-        62,
+        65,
+    ),
+    (
+        "sessiond-config",
+        "value::proofs::names_holds_on_every_value_of_up_to_1_byte",
+        63,
     ),
 ];
 
 /// The weight of a harness [`WEIGHTS`] does not name: about the mean time, in
 /// the same runs, of the harnesses of the split crates under the threshold.
-const DEFAULT_WEIGHT_SECS: u32 = 11;
+const DEFAULT_WEIGHT_SECS: u32 = 16;
 
 /// The verification time, in seconds, from which a harness of a split crate
 /// has its own entry in [`WEIGHTS`].
@@ -4851,7 +4899,7 @@ CBMC timed out. You may want to rerun your proof with a larger timeout or       
         );
         assert_eq!(
             line,
-            "     75.0s  split: a::proofs::other (no weight, takes 11s)\n"
+            "     75.0s  split: a::proofs::other (no weight, takes 16s)\n"
         );
         assert_eq!(weight_in(&weights, "split", "a::proofs::slow"), 200);
         assert_eq!(

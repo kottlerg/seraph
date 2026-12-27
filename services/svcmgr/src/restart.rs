@@ -33,6 +33,7 @@ use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use std::os::seraph::process::ArgvEnvCap;
 use svcmgr_defs::DeathTag;
 use svcmgr_defs::boot_round::{HungInBootstrap, round_deadline_ns};
+use svcmgr_defs::emergency::PRINT_BOUND_MS;
 use svcmgr_defs::held_lines::{Down, Hangs, HeldLines, KillOf, Line, Service, SinkHeld};
 use svcmgr_defs::launch_retry::{LAUNCH_RETRY_LIMIT, LaunchRetry};
 use svcmgr_defs::memory_wait::{
@@ -1270,9 +1271,9 @@ enum DeathLines
 
 /// Hold the log sink's lines once its next instance runs
 /// ([`DeathLines::Held`]) until a receiver takes them ([`SinkHeld`]): log them
-/// now when the log endpoint certainly has one while the instance starts
-/// (`SinkStart::receives_before_gate`) and the log sender's queue has room for
-/// them (`GATE_LINES_MAX`), and otherwise keep them owed
+/// now when init-logd is certain to receive on the log endpoint while the
+/// instance starts (`SinkStart::receives_before_gate`), after it has made room
+/// for them in the log sender's queue ([`make_room`]), and otherwise keep them owed
 /// ([`RestartCtx::sink_held`]) for svcmgr to log at the instance's gate
 /// (`crate::log_gate_lines`) or print first. Either way, tell the log client
 /// now that the receiver restarted: a call the dead instance left unanswered
@@ -1289,11 +1290,37 @@ fn write_held_lines(svc: &ServiceEntry, ctx: &RestartCtx, held: HeldLines)
         .sink_start
         .get()
         .is_none_or(|start| start.receives_before_gate())
-        && std::os::seraph::log::queue_takes(GATE_LINES_MAX)
     {
+        make_room();
         log_held(svc.name_str(), &mut owed);
     }
     ctx.sink_held.set(Some(owed));
+}
+
+/// Have the log sender send what it holds to init-logd when its queue has no
+/// room for the lines about the log sink's death or hang (`GATE_LINES_MAX`)
+/// that the caller logs next, since the queue drops the newest line when it is
+/// full. For the lines logged while init-logd serves the log endpoint: no
+/// instance's gate follows at which svcmgr could log them later, and a print
+/// would land beside init-logd's lines. It waits on init-logd, not on logd, and
+/// for `PRINT_BOUND_MS` at most, as a print of the lines would take; what
+/// init-logd has not taken by then is dropped and counted, so the caller's
+/// lines fit.
+pub(crate) fn make_room()
+{
+    if !std::os::seraph::log::queue_takes(GATE_LINES_MAX)
+    {
+        send_queued();
+    }
+}
+
+/// Give the log sender up to `PRINT_BOUND_MS` to send what it holds
+/// (`std::os::seraph::log::flush`).
+pub(crate) fn send_queued()
+{
+    let now = std::time::Instant::now();
+    let bound = now.checked_add(std::time::Duration::from_millis(u64::from(PRINT_BOUND_MS)));
+    std::os::seraph::with_call_deadline(bound.unwrap_or(now), std::os::seraph::log::flush);
 }
 
 /// Log the log sink's held lines when they are still owed ([`SinkHeld::take`]):
@@ -1301,7 +1328,7 @@ fn write_held_lines(svc: &ServiceEntry, ctx: &RestartCtx, held: HeldLines)
 /// calls may have timed out on the dead instance or on this one before its
 /// gate, and a call too short for this one's answer sends its line twice, then
 /// the lines (`HeldLines::restarted`), the restart's attempt and the restart
-/// last. The caller has asked the log sender's queue for room for them
+/// last. The caller has made sure that the log sender's queue has room for them
 /// (`GATE_LINES_MAX`).
 pub(crate) fn log_held(service: &str, held: &mut SinkHeld)
 {
@@ -1413,6 +1440,7 @@ fn permanent_death_outcome(
         (DeathLines::Held, Down::Policy | Down::NoPath | Down::BudgetSpent | Down::GivenUp)
             if ctx.init_logd_now() == InitLogd::Serves =>
         {
+            make_room();
             for line in held_lines()
             {
                 log_line(&line);

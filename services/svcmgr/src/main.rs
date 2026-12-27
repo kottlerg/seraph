@@ -53,7 +53,6 @@ use service::bootstrap_caps;
 use std::os::seraph::{StartupInfo, startup_info};
 use svcmgr_defs::DeathTag;
 use svcmgr_defs::drivers_dir;
-use svcmgr_defs::emergency::PRINT_BOUND_MS;
 use svcmgr_defs::held_lines::{Hangs, KillOf, Line, SinkHeld};
 use svcmgr_defs::launch_retry;
 use svcmgr_defs::memory_wait::{MemoryWaits, Timer, Waiters, Wake};
@@ -2117,9 +2116,7 @@ fn initiate_graceful_shutdown(state: &mut SvcmgrState, ctx: &restart::RestartCtx
     // The machine goes down without svcmgr's exit, so what its log sender still
     // holds, why it shuts down among it, goes first: within one bound, so a log
     // sink that does not answer delays the shutdown no longer than a print does.
-    let now = std::time::Instant::now();
-    let bound = now.checked_add(std::time::Duration::from_millis(u64::from(PRINT_BOUND_MS)));
-    std::os::seraph::with_call_deadline(bound.unwrap_or(now), std::os::seraph::log::flush);
+    restart::send_queued();
 
     // A shutdown svcmgr starts follows a failure: the actuator keeps logd's
     // persistent store, so the next boot shows it.

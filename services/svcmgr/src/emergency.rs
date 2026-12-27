@@ -35,8 +35,8 @@ use crate::registry_lookup_derived;
 /// (`svcmgr_defs::emergency::log_unprinted`), and not at all for
 /// `KillLines::Held`, whose lines go with a later write. The print takes no
 /// longer than `PRINT_BOUND_MS`, which the hung log sink's kill counts
-/// (`svcmgr_defs::sink_watch::SINK_START_CAP_MS`), and a logged line goes to
-/// svcmgr's log sender, which takes no time of the main loop's.
+/// (`svcmgr_defs::sink_watch::SINK_START_CAP_MS`), and neither does a log of
+/// the lines ([`log`]).
 pub(crate) fn write<'a>(
     how: KillLines,
     registry: &mut registry::Registry,
@@ -65,9 +65,11 @@ pub(crate) fn write<'a>(
     }
 }
 
-/// Log `lines`.
+/// Log `lines`, for init-logd to write, once the log sender's queue has room
+/// for them (`crate::restart::make_room`).
 fn log<'a>(lines: impl IntoIterator<Item = Line<'a>>)
 {
+    crate::restart::make_room();
     for line in lines
     {
         crate::restart::log_line(&line);

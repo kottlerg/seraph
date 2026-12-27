@@ -267,6 +267,10 @@ queued line ([docs/supervision.md](../../docs/supervision.md#setup-failure) § S
   taken back
   ([docs/restart-protocol.md](docs/restart-protocol.md#log-sink-start-and-emergency-print) § Log
   sink start and emergency print).
+- **A full queue while init-logd serves.** svcmgr logs the lines about the log sink's own death or
+  hang to init-logd at once, and first gives the sender up to `PRINT_BOUND_MS` (2 s) to send what it
+  holds when the queue has no room for them: the one wait on a receiver of its lines that svcmgr's
+  main thread makes outside a shutdown, on init-logd and not on logd.
 - **Before a graceful shutdown** svcmgr gives the sender up to `PRINT_BOUND_MS` (2 s) to send what
   it holds, since the machine goes down without svcmgr's exit.
 - **No sender.** A sender that cannot be started leaves svcmgr sending its lines as it logs them,

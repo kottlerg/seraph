@@ -800,9 +800,9 @@ takes, to crashd when the boot stages it, else to procmgr's decliner, and svcmgr
 writes no log line until it finds, through `caps[6]`, svcmgr's `service died: logd` and `service
 restarted: logd` lines in the new instance's history, which svcmgr writes once the instance's gate
 is open, and fails when they do not arrive within 30 s. It then requires svcmgr's open line of the
-new instance, `log sink open: logd`, stamped after its `service restarted: logd` line: svcmgr logs
-it once it reads the instance's gate bit, so the bit reached svcmgr and ended its watch of the
-instance's gate (Restart Protocol, [§ Log sink start and emergency
+new instance, `log sink open: logd`, stamped after the kill: svcmgr logs it once it reads the
+instance's gate bit, so the bit reached svcmgr and ended its watch of the instance's gate (Restart
+Protocol, [§ Log sink start and emergency
 print](../svcmgr/docs/restart-protocol.md#log-sink-start-and-emergency-print)); the `logd_reserve`
 phase requires it too. It logs how long the restart took, as svctest's first line to the new
 instance, whose table holds no name for svctest, and requires that line retained once, in a live

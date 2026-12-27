@@ -729,9 +729,9 @@ for any other instance, which may have no receiver before its gate (kind `restar
 once an earlier instance may have released init-logd), it logs them when it reads the gate bit,
 unless it printed them on the serial driver first,
 at the report of a gate still closed, at the instance's kill (§ Hung log sink), or at the
-instance's death with the lines still owed, so they are never written twice. Either way it logs them
-only once its log sender's queue has room for all of them (§ Log sink start and emergency print, the
-gate's lines). When no
+instance's death with the lines still owed, so they are never written twice. Either way its log
+sender's queue has room for all of them when it logs them (§ Log sink start and emergency print, the
+gate's lines and the lines init-logd takes). When no
 instance follows (the policy or the budget refuses the restart, or its
 restart's memory wait ends down, § Decision tree), svcmgr writes them at once: it logs them while
 init-logd is certain to serve the endpoint, and otherwise, with no receiver certain, prints them on
@@ -810,7 +810,8 @@ the gate bit (§ Supervision hierarchy). It serves its other events meanwhile, a
 line it logs meanwhile, of any other matter, waits in its log sender's queue ([README § Log
 sender](../README.md#log-sender)) and is taken before the held lines, each stamped with the time it
 was logged. No log call holds svcmgr's main loop, whatever a log sink does, so none delays the
-report or the kill. svcmgr's other calls keep their own bounds: the create of a restart procmgr's,
+report or the kill, but for the room svcmgr makes in a full queue for the lines init-logd takes
+(below). svcmgr's other calls keep their own bounds: the create of a restart procmgr's,
 the file operations of a launch `FILE_OP_BOUND_MS` a try (§ Launch retry), a `SHUTDOWN`
 `SHUTDOWN_ANSWER_TIMEOUT_MS`. The bootstrap round of another service's instance holds its thread for
 up to `BOOTSTRAP_ROUND_BOUND_MS` (§ Shared spawn primitives), by which, as by those bounds, the
@@ -841,6 +842,13 @@ of them are queued or none is. Only svcmgr's main thread adds lines to its queue
 only takes them off, so the room it saw is still there when it logs. With no room they stay owed,
 and svcmgr asks again every `GATE_LINES_RETRY_MS` (100 ms) while the gate is open and lines are
 owed; an instance that dies meanwhile has them printed, as one that dies before its gate does.
+
+**The lines init-logd takes.** The lines svcmgr logs while init-logd serves (the held lines of an
+instance `SinkStart::receives_before_gate` names, a hang's and the down lines) wait for no gate, so
+when the queue has no room for `GATE_LINES_MAX` lines, svcmgr first has its log sender send what it
+holds (`make_room` in `restart.rs`), for `PRINT_BOUND_MS` at most, the time a print of the lines
+takes at most. What init-logd has not taken by then is dropped and counted, so the lines about the
+log sink's death fit. That wait is on init-logd, never on logd, and only at a full queue.
 
 **A dead log sink.** When the log sink ends permanently down (§ Decision tree), before
 `route_death` starts any graceful shutdown, svcmgr writes the death's held lines, the line that says
@@ -961,7 +969,8 @@ while svcmgr was busy counts and moves the deadline. When none did:
 (`PRINT_BOUND_MS`: the report's print, which can run past the cap, or the kill's, which is made only
 when the report was not), the destroy's bound, and the next create (2000
 ms, the measured worst rounded up): 19 s. A line svcmgr logs adds nothing to it, since its log
-sender makes the call. A bootstrap
+sender makes the call; the room svcmgr makes for a kill's logged lines (§ Log sink start and
+emergency print) takes the place of a print and has its bound. A bootstrap
 round of another service's instance does: svcmgr's thread serves it for up to
 `BOOTSTRAP_ROUND_BOUND_MS` (12000 ms), and the watch's deadlines pass unread meanwhile. The 19 s and
 the counts below hold while no other service hangs before its bootstrap request; each one that does

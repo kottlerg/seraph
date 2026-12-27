@@ -180,8 +180,12 @@ impl IoLayout
 /// on.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(50);
 
+// A request on the service endpoint waits behind one transfer at most, whatever
+// the partition grants' holders send, and a transfer lasts at most this and the
+// reset that follows a lost one.
 const _: () = assert!(
-    REQUEST_TIMEOUT.as_millis() < ipc::blk_labels::BLK_ANSWER_TIMEOUT_MS as u128,
+    REQUEST_TIMEOUT.as_millis() + virtio_core::pci::RESET_TIMEOUT.as_millis()
+        < ipc::blk_labels::BLK_ANSWER_TIMEOUT_MS as u128,
     "a client would give the driver up before the driver gives its device up"
 );
 

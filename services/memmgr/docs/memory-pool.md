@@ -1988,28 +1988,28 @@ and each later one given back when its last record goes, and a session or an ope
 refuses fails with fatfs's `LIMIT` while other clients' requests go on. What fatfs keeps for its
 clients is, for each session, about 0.35 KiB (three 72-byte capability slots and a 128-byte
 Notification) against the 4 KiB first page the client pays; a 72-byte capability slot for each
-further page; for each open in a session the 72-byte slot of its release SEND, and for each page it
-holds the slot of the page's capability, each matched by the 72-byte slot the client's own `CSpace`
-gives the capability it receives; and the index from ids to records, at most 8 bytes per live
-session or open, which halves as they go. The page tables that map session pages into fatfs stay at
-the most pages mapped at once, at most 8 bytes per page. fatfs refuses an open made without a
-session, so a client can make fatfs spend only these slots and index entries, each beside a record
-the client's node pays for. The stores of fatfs that grow with what its clients do, that index, its
-node table (48 bytes for each distinct entry walked, kept until the entry is removed or renamed) and
-its cache's pages, lie in one-page grants charged to a sub-node of fatfs's own node made without
-`SUB_NODE_RESERVE`, none on its heap, and the pages that grow its `CSpace` for the slots above past
-what it funds at start are charged there too, so the root mount's driver, a reserve node (System
-reserve, above), draws none of them from the reserve. At `CRITICAL` it serves a request while the
-slots one request takes are free, and refuses it `TOO_MANY_OPEN` once they are not. std makes one
-session for each filesystem driver a process opens files on, charged to a sub-node of the process's
-own node with no max of its own, a design decision: the process's node bounds what its sessions
-charge, and a fixed max would cap the files the process can hold open whatever memory its creator
-granted it ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Filesystem sessions).
-procmgr makes one session for each image or `READ_VERIFIED` read, charged to a sub-node of the
-account the read's buffer is granted on with a max of 11 pages, a design decision too: that node is
-not procmgr's own but the creator's, charged once per read, and the pages are the session's record,
-one for each level of the file's hash tree in which the view service keeps an open's checked nodes
-(at most 9), and the one page procmgr holds at a time
+further page; for each page an open in a session holds the 72-byte slot of the page's capability,
+matched by the 72-byte slot the client's own `CSpace` gives the capability it receives; and the
+index from ids to records, at most 8 bytes per live session or open, which halves as they go. The
+page tables that map session pages into fatfs stay at the most pages mapped at once, at most 8 bytes
+per page. fatfs refuses an open made without a session, so a client can make fatfs spend only these
+slots and index entries, each beside a record the client's node pays for. The stores of fatfs that
+grow with what its clients do, that index, its node table (48 bytes for each distinct entry walked,
+kept until the entry is removed or renamed) and its cache's pages, lie in one-page grants charged to
+a sub-node of fatfs's own node made without `SUB_NODE_RESERVE`, none on its heap, and the pages that
+grow its `CSpace` for the slots above past what it funds at start are charged there too, so the root
+mount's driver, a reserve node (System reserve, above), draws none of them from the reserve. At
+`CRITICAL` it serves a request while the slots one request takes are free, and refuses it
+`TOO_MANY_OPEN` once they are not. std makes one session for each filesystem driver a process opens
+files on, charged to a sub-node of the process's own node with no max of its own, a design decision:
+the process's node bounds what its sessions charge, and a fixed max would cap the files the process
+can hold open whatever memory its creator granted it
+([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Filesystem sessions). procmgr
+makes one session for each image or `READ_VERIFIED` read, charged to a sub-node of the account the
+read's buffer is granted on with a max of 11 pages, a design decision too: that node is not
+procmgr's own but the creator's, charged once per read, and the pages are the session's record, one
+for each level of the file's hash tree in which the view service keeps an open's checked nodes (at
+most 9), and the one page procmgr holds at a time
 ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 13, **Read
 session**).
 

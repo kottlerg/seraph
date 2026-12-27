@@ -20,9 +20,10 @@
 //! [`crate::NodeRequest`]; a per-session endpoint request,
 //! [`DriverOp::Endpoint`], is read by `ipc::fs_labels::decode_endpoint`.
 //!
-//! A server that keeps no opens and serves no `FS_*` label (vfsd's
-//! synthetic tree) gates on this table too, and answers the operations it
-//! does not serve from its match on the operation.
+//! A server that keeps no opens and serves no `FS_*` label (vfsd's synthetic
+//! tree) gates on this table too, and answers the operations it does not serve
+//! from its match on the operation, and a `NS_*` request on an open cap from
+//! its match on the [`holder`].
 //!
 //! A new label takes a [`DriverOp`], a row in `ROWS` for each kind of cap
 //! it is sent on, and an entry in [`LABELS`]; the gate refuses a label with
@@ -170,6 +171,13 @@ const LENGTH_MASK: u64 = !(0xFFFF << 16);
 /// length and the two create flags.
 const CREATE_MASK: u64 = LENGTH_MASK & !(fs_labels::CREATE_OPEN | fs_labels::CREATE_OPEN_EXISTING);
 
+/// The label bits outside `FS_WRITE`'s opcode: the payload's length and the
+/// append flag.
+const WRITE_MASK: u64 = LENGTH_MASK & !fs_labels::WRITE_APPEND;
+
+/// The label bits outside `FS_WRITE_MEMORY`'s opcode: the append flag.
+const WRITE_MEMORY_MASK: u64 = !fs_labels::WRITE_APPEND;
+
 /// The label bits outside `FS_UNMOUNT`'s opcode: its force flag.
 const UNMOUNT_MASK: u64 = !fs_labels::UNMOUNT_FORCE;
 
@@ -208,18 +216,20 @@ const fn row(
 
 /// The rows of [`TABLE`]. A request that carries capabilities admits fewer
 /// than it takes, since the kernel delivers a request whose transfer failed
-/// after the sender was committed with none (docs/ipc-design.md
-/// § Receive-Failure Policy); its decoder or its handler refuses it then.
-/// The stateless file labels are served on a node cap and on an open cap,
-/// with the rights the badge carries; `FS_CLOSE`, `FS_READ_MEMORY` and
-/// `FS_RELEASE_MEMORY` only on an open cap.
+/// after the sender was committed with none (docs/ipc-design.md §
+/// Receive-Failure Policy); its decoder or its handler refuses it then. The
+/// stateless file labels and `NS_STAT` are served on a node cap and on an open
+/// cap, with the rights the badge carries; `FS_CLOSE`, `FS_READ_MEMORY` and
+/// `FS_RELEASE_MEMORY` only on an open cap. The driver resolves an open cap to
+/// its open's node, never reading the open's id as a node's ([`holder`],
+/// [`crate::NodeRequest::resolved`]).
 ///
 /// The gate takes the first row of a request's label and kind, and no two
 /// rows match one request, so the order decides only how many rows a request
 /// passes: a program's reads come first, then its walks and opens, and
 /// `FS_SESSION` and the un-badged service labels, sent once a session or a
 /// mount, last.
-const ROWS: [Row<DriverOp>; 30] = {
+const ROWS: [Row<DriverOp>; 31] = {
     use DriverOp as Op;
     let none = Count::exactly(0);
     let name = Count::between(0, NAME_WORDS);
@@ -293,6 +303,15 @@ const ROWS: [Row<DriverOp>; 30] = {
             none,
         ),
         row(
+            Op::Node(NodeOp::Stat),
+            ns_labels::NS_STAT,
+            WHOLE_LABEL,
+            OPEN,
+            Need::Every(right(rights::STAT)),
+            none,
+            none,
+        ),
+        row(
             Op::Node(NodeOp::Readdir),
             ns_labels::NS_READDIR,
             WHOLE_LABEL,
@@ -308,7 +327,7 @@ const ROWS: [Row<DriverOp>; 30] = {
             NODE,
             ANY_RIGHT,
             none,
-            Count::between(0, 2),
+            Count::between(0, 1),
         ),
         row(
             Op::Close,
@@ -322,7 +341,7 @@ const ROWS: [Row<DriverOp>; 30] = {
         row(
             Op::Write,
             fs_labels::FS_WRITE,
-            LENGTH_MASK,
+            WRITE_MASK,
             OPEN,
             write,
             walk,
@@ -331,7 +350,7 @@ const ROWS: [Row<DriverOp>; 30] = {
         row(
             Op::Write,
             fs_labels::FS_WRITE,
-            LENGTH_MASK,
+            WRITE_MASK,
             NODE,
             write,
             walk,
@@ -340,7 +359,7 @@ const ROWS: [Row<DriverOp>; 30] = {
         row(
             Op::WriteMemory,
             fs_labels::FS_WRITE_MEMORY,
-            WHOLE_LABEL,
+            WRITE_MEMORY_MASK,
             OPEN,
             write,
             Count::exactly(3),
@@ -349,7 +368,7 @@ const ROWS: [Row<DriverOp>; 30] = {
         row(
             Op::WriteMemory,
             fs_labels::FS_WRITE_MEMORY,
-            WHOLE_LABEL,
+            WRITE_MEMORY_MASK,
             NODE,
             write,
             Count::exactly(3),
@@ -380,7 +399,7 @@ const ROWS: [Row<DriverOp>; 30] = {
             NODE,
             mutate,
             name,
-            Count::between(0, 2),
+            Count::between(0, 1),
         ),
         row(
             Op::Remove,
@@ -506,9 +525,8 @@ const ROWS: [Row<DriverOp>; 30] = {
 /// endpoint against.
 pub const TABLE: Table<DriverOp, DriverLayout> = Table::new(&ROWS);
 
-/// Every label [`TABLE`] serves: every request label a driver answers on
-/// its namespace endpoint. `FS_RELEASE_ACK` and `END_OF_DIR` are reply
-/// labels, never a driver's request.
+/// Every label [`TABLE`] serves: every request label a driver answers on its
+/// namespace endpoint. `END_OF_DIR` is a reply label, never a driver's request.
 pub const LABELS: [u64; 26] = [
     ns_labels::NS_LOOKUP,
     ns_labels::NS_STAT,
@@ -576,6 +594,23 @@ pub fn holder(admitted: &Admitted<'_, DriverOp>) -> Holder
     }
 }
 
+/// The code that answers a request of `label` on an open cap whose open is not
+/// live: `NS_STAT`'s replies carry [`crate::NsError`] codes, among which
+/// `INVALID_BADGE`'s number means another error. A server that keeps no opens
+/// answers `NS_STAT` on any open cap so.
+#[must_use]
+pub const fn dead_open(label: u64) -> u64
+{
+    if label == ns_labels::NS_STAT
+    {
+        crate::NsError::NotFound.as_label()
+    }
+    else
+    {
+        fs_errors::INVALID_BADGE
+    }
+}
+
 /// The most bytes one `FS_READ` reply carries: the data words after its
 /// count word.
 pub const READ_MAX: usize = (MSG_DATA_WORDS_MAX - 1) * 8;
@@ -612,17 +647,68 @@ pub fn decode_read_memory(admitted: &Admitted<'_, DriverOp>) -> Result<(u64, u64
     }
 }
 
-/// An `FS_WRITE`: the offset and the payload, the label's bits 16 to 31
+/// Where a write's bytes go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteAt
+{
+    /// At this offset.
+    Offset(u64),
+    /// At the end of the file as the driver finds it when it serves the request
+    /// (`fs_labels::WRITE_APPEND`).
+    End,
+}
+
+impl WriteAt
+{
+    /// Where the bytes go in a file of `size` bytes.
+    #[must_use]
+    pub const fn offset(self, size: u64) -> u64
+    {
+        match self
+        {
+            Self::Offset(offset) => offset,
+            Self::End => size,
+        }
+    }
+}
+
+/// Where a write of `label` goes, `offset` its first word: an append's word is
+/// 0, since it names no offset.
+fn write_at(label: u64, offset: u64) -> Result<WriteAt, u64>
+{
+    match (label & fs_labels::WRITE_APPEND != 0, offset)
+    {
+        (false, offset) => Ok(WriteAt::Offset(offset)),
+        (true, 0) => Ok(WriteAt::End),
+        (true, _) => Err(fs_errors::INVALID_ARGUMENT),
+    }
+}
+
+/// The words of the success reply to a write of `count` bytes at `at` that left
+/// them ending at `end`: the count, and for an append the end, which its client
+/// did not know.
+#[must_use]
+pub fn written_reply(at: WriteAt, count: usize, end: u64) -> ipc::IpcMessageBuilder
+{
+    let reply = ipc::IpcMessage::builder(fs_errors::SUCCESS).word(0, count as u64);
+    match at
+    {
+        WriteAt::Offset(_) => reply,
+        WriteAt::End => reply.word(1, end),
+    }
+}
+
+/// An `FS_WRITE`: where it writes and the payload, the label's bits 16 to 31
 /// bytes from byte 8.
 ///
 /// # Errors
 ///
 /// `fs_errors::INVALID_ARGUMENT` for a length of zero, past [`WRITE_MAX`] or
-/// past the words the request carries.
-pub fn decode_write<'a>(admitted: &Admitted<'a, DriverOp>) -> Result<(u64, &'a [u8]), u64>
+/// past the words the request carries, and for an append that names an offset.
+pub fn decode_write<'a>(admitted: &Admitted<'a, DriverOp>) -> Result<(WriteAt, &'a [u8]), u64>
 {
     let payload = write_payload(admitted.label(), admitted.data_bytes())?;
-    Ok((admitted.word(0), payload))
+    Ok((write_at(admitted.label(), admitted.word(0))?, payload))
 }
 
 /// [`decode_write`]'s payload of `label` in the request's data bytes `data`.
@@ -642,28 +728,35 @@ fn write_payload(label: u64, data: &[u8]) -> Result<&[u8], u64>
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WriteMemory
 {
-    /// The file offset the bytes go to.
-    pub offset: u64,
+    /// Where in the file the bytes go.
+    pub at: WriteAt,
     /// The bytes to write, 1 to the page's bytes after `page_offset`.
     pub count: usize,
     /// Where in the source page the bytes begin.
     pub page_offset: usize,
 }
 
-/// An `FS_WRITE_MEMORY`'s offset and the run of the source page it writes.
-/// The source page is the request's cap, which the handler returns in every
-/// reply.
+/// An `FS_WRITE_MEMORY`'s place in the file and the run of the source page it
+/// writes. The source page is the request's cap, which the handler returns in
+/// every reply.
 ///
 /// # Errors
 ///
-/// `fs_errors::BAD_MEMORY_OFFSET` for a zero count or a run past the page.
+/// `fs_errors::BAD_MEMORY_OFFSET` for a zero count or a run past the page,
+/// `fs_errors::INVALID_ARGUMENT` for an append that names an offset.
 pub fn decode_write_memory(admitted: &Admitted<'_, DriverOp>) -> Result<WriteMemory, u64>
 {
-    write_memory_of(admitted.word(0), admitted.word(1), admitted.word(2))
+    let [offset, count, page_offset] = [0, 1, 2].map(|at| admitted.word(at));
+    write_memory_of(admitted.label(), offset, count, page_offset)
 }
 
-/// [`decode_write_memory`] of the request's three words.
-fn write_memory_of(offset: u64, count: u64, page_offset: u64) -> Result<WriteMemory, u64>
+/// [`decode_write_memory`] of the request's label and three words.
+fn write_memory_of(
+    label: u64,
+    offset: u64,
+    count: u64,
+    page_offset: u64,
+) -> Result<WriteMemory, u64>
 {
     let count = usize::try_from(count).unwrap_or(usize::MAX);
     let page_offset = usize::try_from(page_offset).unwrap_or(usize::MAX);
@@ -675,7 +768,7 @@ fn write_memory_of(offset: u64, count: u64, page_offset: u64) -> Result<WriteMem
         return Err(fs_errors::BAD_MEMORY_OFFSET);
     }
     Ok(WriteMemory {
-        offset,
+        at: write_at(label, offset)?,
         count,
         page_offset,
     })
@@ -855,11 +948,24 @@ mod tests
         );
         let create = fs_labels::FS_CREATE | (5 << 16) | fs_labels::CREATE_OPEN;
         assert_eq!(
-            admit(create, node(rights::MUTATE_DIR), 1, 2),
+            admit(create, node(rights::MUTATE_DIR), 1, 1),
             Ok(DriverOp::Create)
         );
         assert_eq!(
-            admit(create, node(rights::MUTATE_DIR), 1, 3),
+            admit(create, node(rights::MUTATE_DIR), 1, 2),
+            Err(Refusal::CapCount)
+        );
+        // An open carries its session cap alone. One whose transfer failed
+        // arrives with none, and its handler refuses it.
+        for caps in [0, 1]
+        {
+            assert_eq!(
+                admit(fs_labels::FS_OPEN, node(rights::READ), 0, caps),
+                Ok(DriverOp::Open)
+            );
+        }
+        assert_eq!(
+            admit(fs_labels::FS_OPEN, node(rights::READ), 0, 2),
             Err(Refusal::CapCount)
         );
         assert_eq!(
@@ -885,7 +991,7 @@ mod tests
             Err(Refusal::WrongKind)
         );
         assert_eq!(
-            admit(fs_labels::FS_RELEASE_ACK, open(rights::READ), 0, 0),
+            admit(fs_labels::END_OF_DIR, open(rights::READ), 0, 0),
             Err(Refusal::UnknownLabel)
         );
     }
@@ -913,7 +1019,10 @@ mod tests
             // whichever node shares the number.
             for badge in [open(right), pack_session(7).unwrap(), 0]
             {
-                assert_eq!(admit(label, badge, words, 0), Err(Refusal::WrongKind));
+                if op != NodeOp::Stat || badge != open(right)
+                {
+                    assert_eq!(admit(label, badge, words, 0), Err(Refusal::WrongKind));
+                }
             }
             assert_eq!(admit(label, node(right), words, 1), Err(Refusal::CapCount));
         }
@@ -1087,6 +1196,9 @@ mod tests
             ),
             Err(fs_errors::INVALID_ARGUMENT)
         );
+        let write_memory_of = |offset, count, page_offset| {
+            write_memory_of(fs_labels::FS_WRITE_MEMORY, offset, count, page_offset)
+        };
         write_memory_of(0, 4096, 0).unwrap();
         write_memory_of(0, 1, 4095).unwrap();
         assert_eq!(
@@ -1099,6 +1211,78 @@ mod tests
             Err(fs_errors::BAD_MEMORY_OFFSET)
         );
     }
+
+    // Defect caught: an append served at the offset its first word holds, or
+    // its reply without the end its client goes on from.
+    #[test]
+    fn an_append_names_no_offset_and_its_reply_names_the_end()
+    {
+        let append = fs_labels::WRITE_APPEND;
+        for (label, words) in [
+            (fs_labels::FS_WRITE | (8 << 16), 2),
+            (fs_labels::FS_WRITE_MEMORY, 3),
+        ]
+        {
+            for badge in [node(rights::WRITE), open(rights::WRITE)]
+            {
+                assert_eq!(
+                    admit(label | append, badge, words, 0),
+                    admit(label, badge, words, 0)
+                );
+                assert_eq!(
+                    admit(label | (append << 1), badge, words, 0),
+                    Err(Refusal::UnknownLabel)
+                );
+            }
+        }
+        // The other file labels carry no such flag.
+        assert_eq!(
+            admit(fs_labels::FS_TRUNCATE | append, open(rights::WRITE), 1, 0),
+            Err(Refusal::UnknownLabel)
+        );
+        assert_eq!(write_at(0, 7), Ok(WriteAt::Offset(7)));
+        assert_eq!(write_at(append, 0), Ok(WriteAt::End));
+        assert_eq!(write_at(append, 7), Err(fs_errors::INVALID_ARGUMENT));
+        assert_eq!(
+            write_memory_of(append, 7, 1, 0),
+            Err(fs_errors::INVALID_ARGUMENT)
+        );
+        assert_eq!(WriteAt::Offset(7).offset(100), 7);
+        assert_eq!(WriteAt::End.offset(100), 100);
+        let words = |at| written_reply(at, 5, 105).build().words().to_vec();
+        assert_eq!(words(WriteAt::Offset(100)), [5]);
+        assert_eq!(words(WriteAt::End), [5, 105]);
+    }
+
+    // Defect caught: an open cap's `NS_STAT` refused, or its open's id read as
+    // the node of that number.
+    #[test]
+    fn a_stat_is_served_on_an_open_cap_by_the_opens_node()
+    {
+        let stat = ns_labels::NS_STAT;
+        let op = DriverOp::Node(NodeOp::Stat);
+        assert_eq!(admit(stat, open(rights::STAT), 0, 0), Ok(op));
+        assert_eq!(
+            admit(stat, open(rights::READ), 0, 0),
+            Err(Refusal::MissingRight)
+        );
+        let mut msg = ipc::IpcMessage::new(stat);
+        msg.badge = open(rights::STAT);
+        let admitted = ipc::gate::gate(&TABLE, &msg).unwrap();
+        let held = NamespaceRights::from_raw(rights::STAT);
+        assert!(matches!(holder(&admitted), Holder::Open(_, rights) if rights == held));
+        // As a node's request it holds nothing; as its open's, the open's
+        // rights on the node the server gives.
+        assert_eq!(
+            crate::NodeRequest::new(NodeOp::Stat, &admitted).rights(),
+            NamespaceRights::NONE
+        );
+        let node = NodeId::new(42).unwrap();
+        let request = crate::NodeRequest::resolved(NodeOp::Stat, node, &admitted);
+        assert_eq!((request.node(), request.rights()), (node, held));
+        assert_eq!(dead_open(stat), crate::NsError::NotFound.as_label());
+        assert_eq!(dead_open(fs_labels::FS_READ), fs_errors::INVALID_BADGE);
+    }
 }
 
 #[cfg(kani)]
@@ -1108,14 +1292,14 @@ mod proofs
     use crate::badge::{pack, pack_open, pack_session};
     use crate::property;
 
-    /// Every request, of any label, badge and counts, is decided as README
-    /// § Request gate says. The longest loop is the search of
-    /// [`ROWS`], so an unwind bound of 31 covers it.
+    /// Every request, of any label, badge and counts, is decided as README §
+    /// Request gate says. The longest loop is the search of [`ROWS`], so an
+    /// unwind bound of 32 covers it.
     #[kani::proof]
-    #[kani::unwind(31)]
+    #[kani::unwind(32)]
     fn every_request_is_gated_by_its_label_badge_and_counts()
     {
-        const _: () = assert!(ROWS.len() < 31);
+        const _: () = assert!(ROWS.len() < 32);
         property::gate_holds(kani::any(), kani::any(), kani::any(), kani::any());
     }
 
@@ -1156,19 +1340,32 @@ mod proofs
         }
     }
 
-    /// An admitted write-memory run lies within one page and is not empty.
+    /// An admitted write-memory run lies within one page and is not empty, and
+    /// goes to its offset, or, for an append, which names none, to the end.
     #[kani::proof]
     fn a_write_memory_run_lies_in_its_page()
     {
         let (offset, count, page_offset): (u64, u64, u64) = (kani::any(), kani::any(), kani::any());
         let fits = count >= 1 && page_offset <= 4096 && count <= 4096 - page_offset;
-        match write_memory_of(offset, count, page_offset)
+        let label: u64 = kani::any();
+        let append = label & fs_labels::WRITE_APPEND != 0;
+        match write_memory_of(label, offset, count, page_offset)
         {
             Ok(run) =>
             {
-                assert!(fits && run.count as u64 == count && run.page_offset as u64 == page_offset)
+                assert!(
+                    fits && match run.at
+                    {
+                        WriteAt::Offset(at) => !append && at == offset,
+                        WriteAt::End => append && offset == 0,
+                    } && run.count as u64 == count
+                        && run.page_offset as u64 == page_offset
+                )
             }
-            Err(code) => assert!(!fits && code == fs_errors::BAD_MEMORY_OFFSET),
+            Err(code) => assert!(
+                !fits && code == fs_errors::BAD_MEMORY_OFFSET
+                    || fits && append && offset != 0 && code == fs_errors::INVALID_ARGUMENT
+            ),
         }
     }
 
@@ -1188,17 +1385,25 @@ mod proofs
         }
     }
 
-    /// A rename's names are its two lengths, together within the message.
+    /// A rename's names are the bytes its two lengths give, one after the
+    /// other, exactly when the bytes hold both and each is a name, and it is
+    /// refused `INVALID_ARGUMENT` otherwise.
     #[kani::proof]
     #[kani::unwind(10)]
     fn rename_names_are_their_lengths()
     {
         let names: [u8; 8] = kani::any();
         let (from_len, to_len): (u64, u64) = (kani::any(), kani::any());
-        if let Ok((from, to)) = rename_of(from_len, to_len, &names)
+        let held = (from_len <= 8 && to_len <= 8 - from_len)
+            .then(|| {
+                let (from_len, to_len) = (from_len as usize, to_len as usize);
+                (&names[..from_len], &names[from_len..from_len + to_len])
+            })
+            .filter(|(from, to)| validate_name(from).is_ok() && validate_name(to).is_ok());
+        match rename_of(from_len, to_len, &names)
         {
-            assert!(from.len() as u64 == from_len && to.len() as u64 == to_len);
-            assert!(!from.is_empty() && !to.is_empty() && from.len() + to.len() <= 8);
+            Ok(read) => assert!(held == Some(read)),
+            Err(code) => assert!(held.is_none() && code == fs_errors::INVALID_ARGUMENT),
         }
     }
 

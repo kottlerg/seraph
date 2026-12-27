@@ -121,10 +121,16 @@ pub fn phases_pre_relative() -> &'static [Phase]
 /// TCG-emulated arches affects subsequent phases.
 pub fn relative_only() -> &'static [Phase]
 {
-    &[Phase {
-        name: "fs_open_relative",
-        run: fs_open_relative_phase,
-    }]
+    &[
+        Phase {
+            name: "fs_open_relative",
+            run: fs_open_relative_phase,
+        },
+        Phase {
+            name: "std_rename_anchors",
+            run: std_rename_anchors_phase,
+        },
+    ]
 }
 
 pub fn fs_open_phase(_: &Caps)
@@ -223,8 +229,8 @@ pub fn fs_removed_node_id_stays_dead_phase(_: &Caps)
 
     let (cap_a, _) = fs_create(svctest, name_a, ipc_buf).expect("FS_CREATE epocha failed");
     fs_write_inline(cap_a, 0, b"AAAA", ipc_buf).expect("FS_WRITE epocha failed");
-    let closed = fs_open(cap_a, 0, ipc_buf).expect("FS_OPEN epocha");
-    let live = fs_open(cap_a, 0, ipc_buf).expect("FS_OPEN epocha again");
+    let closed = fs_open(cap_a, ipc_buf).expect("FS_OPEN epocha");
+    let live = fs_open(cap_a, ipc_buf).expect("FS_OPEN epocha again");
     assert_eq!(
         fs_close(closed, ipc_buf),
         ipc::fs_errors::SUCCESS,
@@ -305,7 +311,7 @@ pub fn fs_rights_attenuation_phase(_: &Caps)
     std::os::seraph::log!("fs_rights_attenuation: FS_READ refused on STAT-only cap");
 
     // An open of the STAT-only cap carries its rights and no more.
-    let stat_open = fs_open(stat_cap, 0, ipc_buf)
+    let stat_open = fs_open(stat_cap, ipc_buf)
         .expect("fs_rights_attenuation: FS_OPEN of the STAT-only cap failed");
     driver_gate(stat_open, "fatfs", "fs_rights_attenuation")
         .refuses_missing_right(ipc::fs_labels::FS_READ_MEMORY);
@@ -1254,6 +1260,33 @@ pub fn fs_open_relative_phase(_: &Caps)
     super::unmount::set_cwd_to_owners();
 }
 
+/// `std::fs::rename` stays within one directory: a relative and an absolute
+/// name of one component each have an empty parent text but name different
+/// directories, so the rename is refused and moves nothing. A repeated
+/// separator names no other directory.
+pub fn std_rename_anchors_phase(_: &Caps)
+{
+    const DIR: &str = "/data/owners/svctest";
+    let kept = format!("{DIR}/anchored.bin");
+    std::fs::write(&kept, b"anchored").expect("std_rename_anchors: seed");
+    std::env::set_current_dir(DIR).expect("std_rename_anchors: set_current_dir");
+    let refused = std::fs::rename("anchored.bin", "/anchored2.bin");
+    super::unmount::set_cwd_to_owners();
+    assert_eq!(
+        refused.map_err(|e| e.kind()),
+        Err(std::io::ErrorKind::InvalidInput),
+        "std_rename_anchors: a rename from the current directory to the root's"
+    );
+    assert_eq!(
+        std::fs::read(&kept).expect("std_rename_anchors: the source is gone"),
+        b"anchored"
+    );
+    let moved = format!("{DIR}/anchored2.bin");
+    std::fs::rename(format!("{DIR}//anchored.bin"), &moved)
+        .expect("std_rename_anchors: a rename whose source path repeats a separator");
+    std::fs::remove_file(&moved).expect("std_rename_anchors: cleanup");
+}
+
 /// A name that needs an LFN run, created in a fresh directory whose
 /// end-of-directory marker follows `.` and `..`: the whole run lands from the
 /// marker on, so lookup and readdir both find the new entry. fatfs once
@@ -1292,12 +1325,12 @@ pub fn fs_long_name_insert_phase(_: &Caps)
     let _ = syscall::cap_delete(svctest);
 }
 
-/// `FS_READ_MEMORY` at `offset` with `cookie` through a fresh open of file
-/// node cap `cap`, opting out of cooperative release. Returns `bytes_valid`
-/// after releasing the page it returned, if any, and closing the open.
+/// `FS_READ_MEMORY` at `offset` with `cookie` through a fresh open of file node
+/// cap `cap`. Returns `bytes_valid` after releasing the page it returned, if
+/// any, and closing the open.
 fn read_memory_bytes_valid(cap: u64, offset: u64, cookie: u64, ipc_buf: *mut u64) -> u64
 {
-    let open = fs_open(cap, 0, ipc_buf).expect("FS_OPEN for FS_READ_MEMORY");
+    let open = fs_open(cap, ipc_buf).expect("FS_OPEN for FS_READ_MEMORY");
     let (page, bytes_valid) = fs_read_memory(open, offset, cookie, ipc_buf)
         .unwrap_or_else(|e| panic!("FS_READ_MEMORY at {offset} status {e}"));
     if page != 0
@@ -1402,8 +1435,8 @@ pub fn fs_carried_caps_dropped_phase(_: &Caps)
     // the pages the cache already holds. The slots free when the requests
     // start are at most that funding (about the slot ceiling) plus the few
     // slot pages a funding rounds up to, and what earlier phases took and gave
-    // back: the release SEND of each open, two for each lent page, and the
-    // three of each session (the reclaim phase starts sessions until a
+    // back: two for each lent page, one for each page of a session's records,
+    // and the three of each session (the reclaim phase starts sessions until a
     // scheduled sweep, at most twice `fs_session::sweep::SWEEP_FLOOR` in a
     // svctest boot). Four times the ceiling and 1024 more clears that at every
     // RAM size.

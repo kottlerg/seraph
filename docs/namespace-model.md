@@ -50,11 +50,11 @@ addressed node:
   `FS_WRITE_MEMORY`, and `FS_TRUNCATE`; the request gate checks each
   request label against the caller's namespace rights
   (`namespace_protocol::driver::TABLE`). `FS_OPEN` mints an **open
-  capability**, a cap of its own kind on the same server that names one
-  open of the file and carries the file cap's rights; the open's
-  `FS_READ_MEMORY`, `FS_RELEASE_MEMORY`, and `FS_CLOSE` go to it
-  ([services/fs/docs/fs-driver-protocol.md](../services/fs/docs/fs-driver-protocol.md)
-  § Label 18).
+  capability**, a cap of its own kind on the same server that names one open of the file and carries
+  the file cap's rights; the open's `FS_READ_MEMORY`, `FS_RELEASE_MEMORY`, and `FS_CLOSE` go to it,
+  and it takes the stateless file labels and `NS_STAT` as the file cap does
+  ([services/fs/docs/fs-driver-protocol.md](../services/fs/docs/fs-driver-protocol.md) § Label 18).
+  A write names an offset or the file's end, where the server appends it within the one request.
 - **Socket and FIFO capabilities** — reference a rendezvous node, which
   only a server that keeps one in memory has (the view service's tmpfs
   trees). Operations: `NS_STAT`, and `FS_CONNECT` on a socket,

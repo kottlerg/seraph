@@ -974,11 +974,11 @@ pub fn reentry_main(role: &str)
     }
 }
 
-/// The `stale-map-child`: open [`DATA_FILE`] (no release SEND), take its
-/// first page with `FS_READ_MEMORY`, map it read-only, record its first
-/// [`MAPPED_BYTES`] bytes, and print `mapped`; then, once stdin gives a line,
-/// read the page again. Exit codes: 0 = the same bytes, 3 = other bytes, 2 =
-/// the setup failed. A fault on the read kills it.
+/// The `stale-map-child`: open [`DATA_FILE`], take its first page with
+/// `FS_READ_MEMORY`, map it read-only, record its first [`MAPPED_BYTES`] bytes,
+/// and print `mapped`; then, once stdin gives a line, read the page again. Exit
+/// codes: 0 = the same bytes, 3 = other bytes, 2 = the setup failed. A fault on
+/// the read kills it.
 fn stale_map_child_main() -> !
 {
     let ipc_buf = current_ipc_buf();
@@ -1004,7 +1004,7 @@ fn map_test_page(ipc_buf: *mut u64) -> Option<(u64, [u8; MAPPED_BYTES])>
     {
         node = ns_lookup(node, name.as_bytes(), 0xFFFF, ipc_buf).ok()?.0;
     }
-    let open = fs_open(node, 0, ipc_buf).ok()?;
+    let open = fs_open(node, ipc_buf).ok()?;
     let (page, valid) = fs_read_memory(open, 0, 1, ipc_buf).ok()?;
     if page == 0 || valid < MAPPED_BYTES as u64
     {

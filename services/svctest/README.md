@@ -282,7 +282,8 @@ services/svctest/
         ├── blk_regions.rs     # virtio-blk's registered DMA regions on a scratch partition:
         │                      #   a round trip, the refusals, one region per cap, the bound,
         │                      #   many grants' regions, unregistration, a killed child's
-        │                      #   registration ended
+        │                      #   registration ended, one grant's backlog delaying no other,
+        │                      #   a retire ending its holder's caps
         ├── app_read.rs        # procmgr's read of an app's file by its seal: a program file
         │                      #   returned as stored, an unlisted name refused, each refusal
         │                      #   fixture refused as its defect says, and more seals than
@@ -946,14 +947,11 @@ too many or with a cap; and through each, an unknown label. The `svcmgr_publishe
 requires the published `svcmgr` SEND to be badged and the gate to refuse the publish and the
 handover through it for their missing right.
 
-Two phases, and `bootstrap_gate` below, check the gate of an endpoint svctest or its child serves
-with the shared code a service serves its own with. `recv_pool` requires a `RecvPool` to refuse an
+The `recv_pool` phase, and `bootstrap_gate` below, check the gate of an endpoint svctest serves with
+the shared code a service serves its own with. `recv_pool` requires a `RecvPool` to refuse an
 unknown label, a request with a word too few, one with a cap, one for a missing right and one for
-the badge's kind. `std_release_matched_by_open` has its fake file server send a `File`'s release
-SEND an unknown label, another label of the driver's and a release without its cookie or with a word
-too many, all that the SEND, which carries no `GRANT` and one badge, lets a driver send that std's
-release handler must refuse. init-logd has exited before svctest starts, so host tests check its
-table (`shared/ipc/src/init_log.rs`).
+the badge's kind. init-logd has exited before svctest starts, so host tests check its table
+(`shared/ipc/src/init_log.rs`).
 
 The `stopsrc_gate` phase skips when the staged fixture set does not declare `stopsrc`; declared, it
 requires the fixture's request gate to refuse, through `caps[32]`, an unknown label, each of the
@@ -1178,10 +1176,12 @@ other client's SEND is gone, a client opened before and started after holds no S
 opened after holds none ([sessiond](../sessiond/README.md) § Server endpoints;
 `src/phases/session_endpoints.rs`). An operator session's leader writes a file in `/temp`, in
 `/scratch` and in `/runtime` through its `write`, reads each back, and each tree lists its own file
-alone; the `/temp` file removed reads as missing. The roots of the three trees, walked to from the
-view's root, serve a directory while the session runs and none answers `NS_STAT` within 5 s of its
-end. A session of the `scratch` profile, `persist = none`, writes and reads back `/files/kept`, and
-a second session of it reads it as missing: its owner storage is its view's, in memory
+alone; the `/temp` file removed reads as missing. On `/temp`, two opens and two `std::fs::File`s of
+one file append in turn with no byte lost, and each sees the length the other's writes made; an open
+of an app's file answers `NS_STAT` as the file does. The roots of the three trees, walked to from
+the view's root, serve a directory while the session runs and none answers `NS_STAT` within 5 s of
+its end. A session of the `scratch` profile, `persist = none`, writes and reads back `/files/kept`,
+and a second session of it reads it as missing: its owner storage is its view's, in memory
 ([viewd](../viewd/docs/tmpfs.md); `src/phases/session_scratch.rs`). A session of `keep-client`,
 whose profile uses the endpoint `echo` of `app-server` (an app-led server,
 `leader = app test.seraph.server server`, which admits it by its own `clients`, restarted once, its
@@ -1310,7 +1310,10 @@ unmatched token falls through to the normal run.
 | `end-queue-child`           | `process_tree` | `process_tree_end_queue` (end queue)       |
 | `exit-fault-child`          | `process_tree` | `process_tree_end_posted_once` (one post)  |
 | `logd-name-probe-child`     | `logd_restart` | `logd_restart` (named-sender refusals)      |
-| `release-child`             | `fs_std`       | `std_release_matched_by_open` (fake fs)     |
+| `session-files-child`       | `fs_std`       | `std_files_in_one_session` (fake fs)        |
+| `silent-close-child`        | `fs_std`       | `std_exit_past_silent_driver` (fake fs)     |
+| `one-file-child`            | `fs_std`       | `sessiond_operator` (`/temp` of a session)  |
+| `write-child`               | `fs_std`       | `std_frame_write_interrupted` (fake fs)     |
 | `open-reclaim-child`        | `fs_opens`     | `fs_reclaims_dead_opens` (killed client)    |
 | `session-undeliverable-child` | `fs_opens` | `fs_reclaims_dead_opens` (failed session reply) |
 | `read-undeliverable-child` | `fs_opens` | `fs_reclaims_dead_opens` (failed memory-cap read replies) |

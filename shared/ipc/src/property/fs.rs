@@ -3,22 +3,25 @@
 
 // shared/ipc/src/property/fs.rs
 
-//! An fs driver's per-session endpoint requests and replies as they are read
-//! (`fs_labels`), and the gate of the release endpoint a process serves a
-//! driver on (`fs_release::TABLE`). The table that admits the requests a driver
-//! serves is `namespace_protocol::driver::TABLE`, which that crate's property
-//! checks.
+//! An fs driver's per-session endpoint requests and replies, and its replies to
+//! a client's reads, as they are read (`fs_labels`). The table that admits the
+//! requests a driver serves is `namespace_protocol::driver::TABLE`, which that
+//! crate's property checks.
 
 use super::Input;
-use crate::{IpcMessage, fs_labels, fs_release};
+use crate::{IpcMessage, fs_labels};
 
-/// The checks of an fs driver's per-session endpoint and of a process's
-/// release endpoint on `input`.
+/// The checks of an fs driver's per-session endpoint and of its replies to
+/// reads on `input`.
 pub(super) fn holds(input: &Input<'_>)
 {
-    input.gate_holds(&fs_release::TABLE);
     fs_endpoint_requests_hold(input.message());
     fs_unmount_reply_reads_what_it_carries(input.message());
+    fs_read_reply_reads_what_it_carries(input.message(), usize::from(input.shape_pair(2)));
+    for cookie in [input.shape(), input.datum(1)]
+    {
+        fs_read_memory_reply_reads_what_it_carries(input.message(), cookie);
+    }
 }
 
 /// An fs driver's per-session endpoint requests and replies
@@ -133,24 +136,78 @@ pub(crate) fn fs_unmount_reply_reads_what_it_carries(msg: &IpcMessage)
     );
 }
 
+/// `msg` read as a driver's reply to an `FS_READ` of `asked` bytes gives the
+/// bytes after its first word, as many as that word counts, exactly when it is
+/// `SUCCESS` with no cap, counts at most `asked`, and has just the words they
+/// fill after it; nothing otherwise.
+pub(crate) fn fs_read_reply_reads_what_it_carries(msg: &IpcMessage, asked: usize)
+{
+    let count = super::word_of(msg, 0);
+    let filled = (msg.word_count() as u64)
+        .saturating_sub(1)
+        .saturating_mul(8);
+    let whole = msg.label == crate::fs_errors::SUCCESS
+        && msg.caps().is_empty()
+        && msg.word_count() != 0
+        && count <= asked as u64
+        && filled.checked_sub(count).is_some_and(|padding| padding < 8);
+    match fs_labels::read_reply(msg, asked)
+    {
+        Some(bytes) => assert!(
+            whole
+                && bytes.len() as u64 == count
+                && msg.data_bytes().get(8..bytes.len().saturating_add(8)) == Some(bytes),
+            "a read reply was read as other than it carries"
+        ),
+        None => assert!(!whole, "a whole read reply was refused"),
+    }
+}
+
+/// `msg` read as a driver's reply to an `FS_READ_MEMORY` under `cookie` is an
+/// end exactly when it is `SUCCESS` with the words 0 and `cookie` and no cap, a
+/// page with its cap, offset and count exactly when it is `SUCCESS` with a
+/// count of at least 1, `cookie`, an offset the count reaches from to the
+/// page's end at most, and one cap, and nothing otherwise.
+pub(crate) fn fs_read_memory_reply_reads_what_it_carries(msg: &IpcMessage, cookie: u64)
+{
+    use fs_labels::{MemoryRead, read_memory_reply};
+    let shape = (msg.word_count(), msg.caps().len());
+    let word = |at| super::word_of(msg, at);
+    let (count, offset) = (word(0), word(2));
+    let taken = msg.label == crate::fs_errors::SUCCESS && word(1) == cookie;
+    let in_page = count != 0 && offset.checked_add(count).is_some_and(|end| end <= 4096);
+    match read_memory_reply(msg, cookie)
+    {
+        Some(MemoryRead::End) => assert!(
+            taken && shape == (2, 0) && count == 0,
+            "a memory read's reply was read as an end it is not"
+        ),
+        Some(MemoryRead::Page { cap, at, len }) => assert!(
+            taken
+                && shape == (3, 1)
+                && in_page
+                && msg.caps().first() == Some(&cap)
+                && at as u64 == offset
+                && len as u64 == count,
+            "a memory read's page was read as other than it carries"
+        ),
+        None => assert!(
+            !(taken && (shape == (2, 0) && count == 0 || shape == (3, 1) && in_page)),
+            "a whole memory read's reply was refused"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
-    use super::super::seeds::{reach, seed_messages};
+    use super::super::seeds::seed_messages;
     use crate::fs_labels::{
         EndpointOp, FS_ADD_SESSION_ENDPOINT, FS_END_SESSION_ENDPOINT, decode_endpoint,
     };
 
-    // Defect caught: no seed that reaches the release endpoint's row, so the
-    // search starts from no input its gate admits.
-    #[test]
-    fn a_seed_reaches_the_release_row()
-    {
-        assert!(reach(&crate::fs_release::TABLE));
-    }
-
-    // Defect caught: seeds that no longer reach a whole add and a whole end,
-    // so the search starts from neither request past the decoder's refusal.
+    // Defect caught: seeds that no longer reach a whole add and a whole end, so
+    // the search starts from neither request past the decoder's refusal.
     #[test]
     fn the_seeds_reach_an_add_and_an_end()
     {

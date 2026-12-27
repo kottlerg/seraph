@@ -495,8 +495,8 @@ impl Apps
 
     /// `FS_OPEN` on a file's node cap: the store's file opened afresh, its
     /// length and its tree file's top node checked against its line, and an
-    /// open in the session the request's session cap names, with the release
-    /// SEND it carries; its open cap in the reply.
+    /// open in the session the request's session cap names; its open cap in
+    /// the reply.
     pub(super) fn open(
         &self,
         request: &Request<'_, '_>,
@@ -514,7 +514,7 @@ impl Apps
                 return None;
             }
         };
-        let (session, release_send) = match request_session(request.admitted.caps(), self.endpoint)
+        let session = match request_session(request.admitted.caps(), self.endpoint)
         {
             Ok(session) => session,
             Err(code) =>
@@ -527,7 +527,6 @@ impl Apps
             node_id: request.node,
             rights: request.rights,
             service: self.endpoint,
-            release_send,
         };
         match self.open_file(reader, session, file, open)
         {
@@ -549,7 +548,7 @@ impl Apps
     }
 
     /// [`Self::open`]'s steps: the open's id and its cap, or the code to
-    /// answer, nothing of the open kept and its release SEND deleted.
+    /// answer, nothing of the open kept.
     fn open_file(
         &self,
         reader: &mut Reader,
@@ -562,7 +561,7 @@ impl Apps
         // could otherwise go on asking for at no charge.
         if self.sessions().charge_handle(session).is_none()
         {
-            return Err(open.refuse(ipc::fs_errors::INVALID_BADGE));
+            return Err(ipc::fs_errors::INVALID_BADGE);
         }
         // The file the opening put out of the cache is closed after the open
         // is made: its close is a call on its own store's server.
@@ -570,13 +569,11 @@ impl Apps
         {
             Served::Line(line) => self.open_afresh(reader, node, line),
             Served::Seal(seal) => self.seal_store_file(node.app, &seal).map(|_| None),
-        }
-        .map_err(|code| open.refuse(code))?;
+        }?;
         let id = record_open(session, open, &self.sessions, self)?;
         let Some(cap) = open.mint(id)
         else
         {
-            // Closing the open deletes its release SEND.
             self.sessions().close(OpenRef(id));
             return Err(ipc::fs_errors::IO_ERROR);
         };

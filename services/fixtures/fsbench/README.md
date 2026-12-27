@@ -73,15 +73,12 @@ without crossing a page tail, memory cap otherwise, per
 For each size in 16 B, 1 KiB, 4 KiB, 16 KiB, and 64 KiB, and for each path, it runs 8 untimed
 warm-up iterations, then the timed ones (256, or `ITERS`). Each iteration seeks to offset 0 and
 reads the full size through as many `read` calls as the path's buffer needs: 144 inline or 16
-memory-cap calls for 64 KiB. A memory-cap `read` that returns `Interrupted` (std discarded a copy
-whose page the driver may have released during it) is read again inside the same timed iteration, so
-such an iteration makes one more `read` call than the size needs for each retry, and its cycles
-include them. Cycles come from [shared/bench](../../../shared/bench/README.md)'s `Counters`, `rdtsc`
-on x86_64 and `csrr cycle` on riscv64, opened once the thread is pinned. Each timed iteration
-blocks on the filesystem driver, and riscv64 keeps no two harts' `cycle` counters in step, so
-`fsbench` pins its thread to CPU 0 before it opens the fixture; the open, the fixture check and the
-warm-up iterations, which block on the driver too, leave it running there. A timed iteration that
-reads fewer bytes than the size panics.
+memory-cap calls for 64 KiB. Cycles come from [shared/bench](../../../shared/bench/README.md)'s
+`Counters`, `rdtsc` on x86_64 and `csrr cycle` on riscv64, opened once the thread is pinned. Each
+timed iteration blocks on the filesystem driver, and riscv64 keeps no two harts' `cycle` counters in
+step, so `fsbench` pins its thread to CPU 0 before it opens the fixture; the open, the fixture check
+and the warm-up iterations, which block on the driver too, leave it running there. A timed iteration
+that reads fewer bytes than the size panics.
 
 Before each timed loop, after its warm-up, and before the first window of each window row, `fsbench`
 settles CPU 0 ([shared/bench § Settling](../../../shared/bench/README.md#settling)): it sleeps until
@@ -197,8 +194,7 @@ failed leaves it out.
 A failed pin or affinity clear, CPU-count read, settle, open, fixture check, seek, read, create,
 write, write read-back, or removal of the scratch file, an `open` case walk of other than one
 `NS_LOOKUP`, or an `ITERS` that is not a positive integer, panics, so the process exits
-unsuccessfully and the `fs_crossover_bench` phase fails, as does ubench's `fsbench` benchmark; a
-memory-cap `read` that returns `Interrupted` is retried, not a failure.
+unsuccessfully and the `fs_crossover_bench` phase fails, as does ubench's `fsbench` benchmark.
 
 ---
 

@@ -34,8 +34,8 @@ entropyd/
 ```
 
 No `arch/` subdirectory: entropyd holds no hardware code, and the same binary runs on both
-architectures. It holds no logic a host test can reach apart from the `hwrng` codec, which
-`hwrng-protocol` tests; svctest's `entropyd_contribution` phase checks it end to end.
+architectures. It holds no logic a host test can reach apart from the reading of a driver's reply,
+which `hwrng-protocol` tests; svctest's `entropyd_contribution` phase checks it end to end.
 
 ---
 
@@ -63,9 +63,9 @@ after it last looks is signalled to it. Then it makes a pass at once, and anothe
    replies `WITHDRAWN`, and stop at `NO_DEVICE`, the end of the served drivers, or at any other
    refusal.
 2. For each live driver, send `hwrng_protocol::READ` for `READ_BYTES` bytes, bounded by
-   `READ_TIMEOUT_MS` (2 s, twice the virtio-rng driver's own wait bound), decode the reply with
-   `hwrng_protocol::decode_reply`, contribute the bytes in one `SYS_ENTROPY_CONTRIBUTE` call, and
-   overwrite the buffer
+   `READ_TIMEOUT_MS` (2 s, twice the virtio-rng driver's own wait bound), read the reply with
+   `hwrng_protocol::read_reply`, which deletes any capability the driver put on it, contribute the
+   bytes in one `SYS_ENTROPY_CONTRIBUTE` call, and overwrite the buffer
    ([shared/hwrng-protocol/README.md](../../shared/hwrng-protocol/README.md)).
 3. Delete the driver's SEND: entropyd keeps no driver cap between passes, so a withdrawn driver's
    revoked endpoint is never called twice.
@@ -76,8 +76,8 @@ signals a change, never polling `QUERY_DEVICE` for a device that is absent
 (`devmgr_errors::NO_DEVICE`). Without a watch (devmgr refused it) and with no live driver,
 entropyd logs that and exits.
 
-A driver that refuses, times out, or replies malformed words yields nothing that pass; the next
-pass asks again.
+A driver that refuses, times out, or sends a malformed reply yields nothing that pass; the next
+pass asks again. A reply that carries a capability is malformed.
 
 ### Pacing
 

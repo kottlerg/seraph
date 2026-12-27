@@ -138,7 +138,7 @@ pub(crate) fn assemble_boot_caps(provided_recv: u64, seeds: Vec<u64>) -> Vec<u64
 /// [`ipc::bootstrap::WATCH_POLL_MS`] svcmgr reads the child's main thread
 /// through `thread_cap` ([`caps_death`]), so a child that dies before a
 /// request ends the serve
-/// instead of holding svcmgr's only thread, and with it every death svcmgr
+/// instead of holding svcmgr's main thread, and with it every death svcmgr
 /// routes, for good. The read is svcmgr's own `cap_info`, which no other
 /// service answers. Then `deadline_ns`, svcmgr's monotonic time, is read: a
 /// live child from which no request was received by then ends the serve
@@ -187,7 +187,8 @@ pub(crate) enum LaunchKind
     /// The reconciliation launch, and a respawn while procmgr does not report
     /// init reaped (`svcmgr_defs::log_sink_handover_owed`): init-logd may
     /// still serve the log endpoint, so the round carries the
-    /// `HANDOVER_PULL` SEND.
+    /// `HANDOVER_PULL` SEND, unless init-logd has exited and so revoked
+    /// svcmgr's source of it.
     First,
     /// A respawn once procmgr reports init reaped: init-logd has exited, so
     /// the `HANDOVER_PULL` slot is `0`.
@@ -201,9 +202,10 @@ pub(crate) enum LaunchKind
 ///   * `[0]` master-log endpoint RECV (svcmgr's source stays valid, so a
 ///     fresh RECV reattaches each (re)launched logd to the same object that
 ///     every sender's `log_send_cap` targets);
-///   * `[1]` a SEND on the same endpoint for the one-shot `HANDOVER_PULL`,
-///     present only for [`LaunchKind::First`] — a restart after init's reap has
-///     no init-logd to pull from, so this is `0` and logd skips the history pull;
+///   * `[1]` a SEND on init-logd's handover endpoint for the one-shot
+///     `HANDOVER_PULL`, present only for [`LaunchKind::First`] — a restart
+///     after init's reap has no init-logd to pull from, so this is `0` and logd
+///     skips the history pull;
 ///   * `[2]` a `DEATH_EQ_AUTHORITY` `SEND|GRANT` on procmgr (logd registers sender
 ///     death-notifications for slot reclaim) — `SEND|GRANT` because that
 ///     registration transfers a cap;
@@ -254,9 +256,10 @@ pub(crate) fn mint_logd_boot_caps(
     {
         0
     };
-    let handover_send = if kind == LaunchKind::First && ctx.master_log_source != 0
+    let handover_source = ctx.log_handover_source.get();
+    let handover_send = if kind == LaunchKind::First && handover_source != 0
     {
-        syscall::cap_derive(ctx.master_log_source, syscall::RIGHTS_EP_SEND).unwrap_or(0)
+        syscall::cap_derive(handover_source, syscall::RIGHTS_EP_SEND).unwrap_or(0)
     }
     else
     {
@@ -382,7 +385,7 @@ fn publish_provided(
         let Some(send) = provided_send(provided_endpoint, p)
         else
         {
-            crate::log!(
+            std::os::seraph::log!(
                 warn: "launch {svc_name}: provider SEND derive for {:?} failed",
                 p.name
             );
@@ -392,7 +395,7 @@ fn publish_provided(
             .publish(p.name.as_bytes(), send, p.visibility())
             .is_err()
         {
-            crate::log!(warn: "launch {svc_name}: publish {:?} failed", p.name);
+            std::os::seraph::log!(warn: "launch {svc_name}: publish {:?} failed", p.name);
             let _ = syscall::cap_delete(send);
         }
     }
@@ -418,7 +421,7 @@ pub(crate) fn precreate(def: &Definition, registry: &mut registry::Registry) -> 
     let Some(endpoint) = endpoint
     else
     {
-        crate::log!(warn: "seed cycle: {} endpoint create failed", def.name);
+        std::os::seraph::log!(warn: "seed cycle: {} endpoint create failed", def.name);
         return None;
     };
     match seed_cycle::reserve(
@@ -431,7 +434,7 @@ pub(crate) fn precreate(def: &Definition, registry: &mut registry::Registry) -> 
         Ok(()) => Some(endpoint),
         Err(p) =>
         {
-            crate::log!(warn: "seed cycle: {} reserve {:?} failed", def.name, p.name);
+            std::os::seraph::log!(warn: "seed cycle: {} reserve {:?} failed", def.name, p.name);
             delete_caps(&[endpoint]);
             None
         }
@@ -460,7 +463,7 @@ fn publish_launched(
         registry,
         &def.provides,
         |cap| delete_caps(&[cap]),
-        |p| crate::log!(warn: "launch {}: publish {:?} failed", def.name, p.name),
+        |p| std::os::seraph::log!(warn: "launch {}: publish {:?} failed", def.name, p.name),
     );
 }
 
@@ -486,7 +489,7 @@ fn provider_endpoint(
     let endpoint = std::os::seraph::create_endpoint();
     if endpoint.is_none()
     {
-        crate::log!(warn: "launch {}: provider endpoint create failed", def.name);
+        std::os::seraph::log!(warn: "launch {}: provider endpoint create failed", def.name);
         destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
         delete_caps(&[created.session_creator]);
     }
@@ -503,7 +506,7 @@ pub(crate) fn release_precreated(def: &Definition, endpoint: u64, registry: &mut
     seed_cycle::release(registry, &def.provides, endpoint, |cap| {
         delete_caps(&[cap]);
     });
-    crate::log!("seed cycle: {} endpoint deleted", def.name);
+    std::os::seraph::log!("seed cycle: {} endpoint deleted", def.name);
 }
 
 /// Assemble the non-log-sink bootstrap cap set: create the persistent
@@ -537,7 +540,7 @@ fn assemble_provided_boot_caps(
         let Some(ep) = std::os::seraph::create_endpoint()
         else
         {
-            crate::log!(warn: "launch {}: stop endpoint create failed", def.name);
+            std::os::seraph::log!(warn: "launch {}: stop endpoint create failed", def.name);
             delete_caps(&[
                 created_endpoint(provided_endpoint, precreated),
                 created.session_creator,
@@ -589,7 +592,7 @@ fn assemble_provided_boot_caps(
         let Ok(recv) = syscall::cap_derive(stop_endpoint, syscall::RIGHTS_EP_RECEIVE)
         else
         {
-            crate::log!(warn: "launch {}: stop RECV derive failed", def.name);
+            std::os::seraph::log!(warn: "launch {}: stop RECV derive failed", def.name);
             delete_caps(&seed_caps);
             delete_caps(&[
                 created_endpoint(provided_endpoint, precreated),
@@ -609,7 +612,7 @@ fn assemble_provided_boot_caps(
         let Ok(recv) = syscall::cap_derive(provided_endpoint, syscall::RIGHTS_EP_RECEIVE)
         else
         {
-            crate::log!(warn: "launch {}: provider RECV derive failed", def.name);
+            std::os::seraph::log!(warn: "launch {}: provider RECV derive failed", def.name);
             delete_caps(&seed_caps);
             delete_caps(&[
                 created_endpoint(provided_endpoint, precreated),
@@ -684,7 +687,7 @@ pub fn launch(
 {
     if !crate::headroom::hold_for(def.seed.len().saturating_add(def.provides.len()))
     {
-        crate::log!(warn: "launch {}: no CSpace headroom", def.name);
+        std::os::seraph::log!(warn: "launch {}: no CSpace headroom", def.name);
         return Err(CreateFailure::OutOfMemory);
     }
     let (argv_blob, argv_count) = build_blob(&def.argv);
@@ -755,7 +758,7 @@ fn launch_created(
         bind_target.correlator(),
     )
     {
-        crate::log!(warn: "launch {}: death observer bind failed", def.name);
+        std::os::seraph::log!(warn: "launch {}: death observer bind failed", def.name);
         destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
         delete_caps(&[created.session_creator]);
         return None;
@@ -834,7 +837,7 @@ fn launch_created(
         }
         Err(RoundEnd::Failed(ServeFailure::Refused)) =>
         {
-            crate::log!(warn: "launch {}: bootstrap serve failed", def.name);
+            std::os::seraph::log!(warn: "launch {}: bootstrap serve failed", def.name);
             // The started child was answered an error, or is still blocked in
             // its request when the receive itself failed. Either way it lacks
             // capabilities of its set; destroy it.
@@ -886,7 +889,7 @@ fn hung_in_rounds(
     else
     {
         let line = HungInBootstrap::new(name, started_ns, crate::now_ns());
-        crate::log!(warn: "{line}");
+        std::os::seraph::log!(warn: "{line}");
         return (syscall_abi::EXIT_KILLED, None);
     };
     match kill_hung_round(name, start, process_handle, ctx, registry, KillOf::Routed)
@@ -919,7 +922,7 @@ pub(crate) fn resolve_seeds(
             Ok(cap) => caps.push(cap),
             Err(code) =>
             {
-                crate::log!(warn: "launch {svc_name}: seed {name:?} unresolved, code={code}");
+                std::os::seraph::log!(warn: "launch {svc_name}: seed {name:?} unresolved, code={code}");
                 caps.push(0);
             }
         }
@@ -945,7 +948,7 @@ fn configure_namespace(def: &Definition, created: &CreatedProcess, ctx: &Restart
         {
             if def.cwd.is_some()
             {
-                crate::log!(warn: "launch {}: cwd with namespace=none rejected", def.name);
+                std::os::seraph::log!(warn: "launch {}: cwd with namespace=none rejected", def.name);
                 destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
                 return false;
             }
@@ -965,14 +968,14 @@ fn configure_namespace(def: &Definition, created: &CreatedProcess, ctx: &Restart
     let root_cap = std::os::seraph::root_dir_cap();
     if root_cap == 0
     {
-        crate::log!(warn: "launch {}: no root_dir_cap configured", def.name);
+        std::os::seraph::log!(warn: "launch {}: no root_dir_cap configured", def.name);
         destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
         return false;
     }
     let Some(info) = std::os::seraph::try_startup_info()
     else
     {
-        crate::log!(warn: "launch {}: no startup info for cap_copy", def.name);
+        std::os::seraph::log!(warn: "launch {}: no startup info for cap_copy", def.name);
         destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
         return false;
     };
@@ -984,7 +987,7 @@ fn configure_namespace(def: &Definition, created: &CreatedProcess, ctx: &Restart
             let Ok(c) = syscall::cap_copy(root_cap, info.self_cspace, syscall::RIGHTS_EP_SEND)
             else
             {
-                crate::log!(warn: "launch {}: cap_copy of root failed", def.name);
+                std::os::seraph::log!(warn: "launch {}: cap_copy of root failed", def.name);
                 destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
                 return false;
             };
@@ -999,7 +1002,7 @@ fn configure_namespace(def: &Definition, created: &CreatedProcess, ctx: &Restart
                 Ok(c) => c,
                 Err(e) =>
                 {
-                    crate::log!(
+                    std::os::seraph::log!(
                         warn: "launch {}: subtree walk {:?} failed: {e}",
                         def.name,
                         path

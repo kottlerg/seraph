@@ -4,16 +4,14 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
-# no_std: shared-memory helpers for cross-process byte transport. Maps
-# peer-granted Memory caps and layers a Lamport-style single-producer /
-# single-consumer byte ring on top. Consumed by the ruststd pipe backing
-# `std::process::Child::stdin/stdout`.
+# no_std: shared-memory helpers for cross-process byte transport: a
+# Lamport-style single-producer / single-consumer byte ring over a mapped
+# region, and read-once reads of peer-writable memory. Consumed by the ruststd
+# pipe backing `std::process::Child::stdin/stdout`.
 [lib]
 doctest = false
 
 [dependencies]
-syscall = { path = "../syscall" }
-syscall-abi = { path = "../../abi/syscall" }
 # When std lists this crate as a dep (`runtime/ruststd/src/sys/pipe/seraph.rs`
 # uses it), build-std activates
 # `rustc-dep-of-std` and forwards the feature to our workspace deps,
@@ -22,11 +20,7 @@ syscall-abi = { path = "../../abi/syscall" }
 rustc-std-workspace-core = { version = "1.0.1", optional = true }
 
 [features]
-rustc-dep-of-std = [
-    "rustc-std-workspace-core",
-    "syscall/rustc-dep-of-std",
-    "syscall-abi/rustc-dep-of-std",
-]
+rustc-dep-of-std = ["rustc-std-workspace-core"]
 
 [lints]
 workspace = true

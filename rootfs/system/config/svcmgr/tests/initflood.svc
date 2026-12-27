@@ -1,0 +1,21 @@
+# /system/tests/fixtures/service-modes initflood — svctest's fixture for a log sender that floods
+# init-logd while real-logd takes the log service over.
+#
+# Recipe lives under /system/config/svcmgr/tests/, which svcmgr does NOT scan.
+# Co-staged with svctest (services-surface harness) by
+# `cargo xtask mkdisk --svctest ci`; a hand copy
+# fails svctest's svctest_fixtures phase (docs/testing.md § Gating).
+#
+# initflood sends to its log endpoint from sixteen threads until real-logd answers, logs what
+# init-logd answered it, and exits (services/fixtures/service-modes/README.md#initflood); svctest's
+# logd_handover phase reads that line and what logd took over.
+# `provides`: the name is served by nobody. svcmgr launches a recipe that provides a name before
+# logd, which provides none (services/svcmgr/docs/service-definitions.md § Reconciliation), so the
+# flood runs when logd starts.
+# `restart = never`: it floods once a boot.
+binary    = /system/tests/fixtures/service-modes
+argv      = service-modes initflood
+restart   = never
+critical  = no
+namespace = none
+provides  = initflood.unserved

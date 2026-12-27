@@ -2924,11 +2924,11 @@ that the counter did not count. `trace` reads the boot's serial log until the ha
 line (`[ktest] ALL` or `SOME`, `[ubench] ALL TESTS PASSED` or `SOME TESTS FAILED`), then
 accounts the record offline:
 
-1. **Images.** The log places each image the boot ran: the kernel at its KASLR slide, init,
-   memmgr and procmgr at the biases the kernel and init log, and each process procmgr spawns at
-   the bias it logs (a spawn logged without a name takes the one svcmgr logged launching it).
-   The texts of two placed images must not overlap at run time, so that an address names one
-   image; process ASLR overlaps two of them in fewer than one boot in 400, and `trace` refuses
+1. **Images.** The log places each image the boot ran: the kernel at its KASLR slide, init, memmgr
+   and procmgr at the biases the kernel and init log, and each process procmgr spawns at the bias it
+   logs (a spawn logged without a name takes the one svcmgr logged launching just before it, by the
+   stamps). The texts of two placed images must not overlap at run time, so that an address names
+   one image; process ASLR overlaps two of them in fewer than one boot in 400, and `trace` refuses
    such a boot, to be booted again.
 2. **Windows.** A program's reads are those in its image's text, and pair in turn into windows,
    an opening read and a closing one, whose values' difference is the window's sample. A

@@ -522,8 +522,10 @@ static NO_WAIT: AtomicBool = AtomicBool::new(false);
 /// [`LOG_CALL_TIMEOUT_MS`] in all, [`LOG_CALL_PROMPT_MS`] more for each
 /// prompt answer, and [`LOG_CALL_UNANSWERED_TIMEOUT_MS`] a call. For a
 /// service logd's own progress waits on (procmgr, which logd calls), whose
-/// progress goes before its log lines.
-/// Called once at start; there is no way back.
+/// progress goes before its log lines, and for init, whose main thread must
+/// exit for procmgr to reap it.
+/// Called once, by procmgr at its start and by init just before it has svcmgr
+/// start logd; there is no way back.
 pub fn set_no_wait()
 {
     NO_WAIT.store(true, Ordering::Relaxed);
@@ -1210,6 +1212,27 @@ impl<const BYTES: usize> MessageQueue<BYTES>
         self.head == self.used && self.cut == 0
     }
 
+    /// Whether `messages` more messages fit the queue now, each of the largest
+    /// payload ([`CHUNK_SIZE`]), with the line end that goes before them when a
+    /// dropped message cut the queued line. The messages already taken off the
+    /// front count as room, since [`MessageQueue::append`] reuses theirs.
+    const fn takes(&self, messages: usize) -> bool
+    {
+        let need = messages
+            .saturating_mul(QUEUE_HEADER.saturating_add(CHUNK_SIZE))
+            .saturating_add(
+                if self.cut == 0
+                {
+                    0
+                }
+                else
+                {
+                    QUEUE_HEADER.saturating_add(1)
+                },
+            );
+        self.used.saturating_sub(self.head).saturating_add(need) <= BYTES
+    }
+
     /// Queue `msg`, emitted at `emitted_us`, after a line end when a dropped
     /// message cut the queued line. `false` when it does not fit, the queue
     /// left as it was but for that line end; a text message dropped so cuts the
@@ -1538,6 +1561,20 @@ fn sender_installed() -> bool
     !SENDER_SOURCE.load(Ordering::Acquire).is_null()
 }
 
+/// Whether the process's log sender has room for `messages` more messages, each
+/// of at most [`CHUNK_SIZE`] bytes, so none of them would be dropped if they
+/// were logged now; `true` in a process with no log sender, which queues
+/// nothing. The room is still there when the caller logs them only if no other
+/// thread of the process logs meanwhile. For a process that keeps lines of its
+/// own until the queue takes them all (svcmgr's lines about logd's death).
+#[must_use]
+pub fn queue_takes(messages: usize) -> bool
+{
+    let mut takes = true;
+    let _ = with_sender(&mut |sender| takes = sender.takes(messages));
+    takes
+}
+
 /// Wait for the log sender through the installed [`SenderDrain`], as
 /// [`drain_within`] bounds it; nothing when the process has no log sender.
 fn drain_sender()
@@ -1608,7 +1645,8 @@ pub unsafe fn release_held(queue: &mut HeldQueue, ipc_buf: *mut u64)
 /// process's installed log cap at `pace`, then a line end when a dropped
 /// message cut the queued line, and empty the queue. Every call and sleep
 /// shares `span`; the messages left when it ends, and all of them on a zero
-/// cap or a null `ipc_buf`, are dropped and their lines counted.
+/// cap or a null `ipc_buf`, are dropped and their lines counted; so are those
+/// left when the calling thread's call deadline ends first.
 ///
 /// # Safety
 /// As for [`release_held`].
@@ -1626,8 +1664,7 @@ unsafe fn send_held<const BYTES: usize>(
         queue.clear();
         return;
     }
-    let left = || span.left_ms(now_us());
-    send_within(queue, left, &DROPPED, &TEXT_LINE, |msg, emitted_us| {
+    let send = |msg: &IpcMessage, emitted_us| {
         let sending = Sending {
             pace,
             owner: Owner::Library,
@@ -1637,16 +1674,21 @@ unsafe fn send_held<const BYTES: usize>(
         // SAFETY: ipc_buf is non-null (checked above), so the caller's
         // contract makes it this thread's registered IPC buffer page.
         let _ = unsafe { send_message(cap, msg, ipc_buf, sending, &mut 0) };
-    });
+    };
+    let clock = (now_us, time_left);
+    send_within(queue, span, clock, &DROPPED, &TEXT_LINE, send);
 }
 
 /// Send each message of `queue` through `send`, given its emit time, while
-/// `left_ms` gives any time, and empty the queue: the lines of the messages
-/// left are counted in `count`, and a line of `line` they would have ended is
-/// cut.
+/// `span` and the calling thread's call deadline leave any time
+/// ([`Span::rest_ms`], by `clock`: the time in microseconds since boot, and
+/// the time left of the deadline), and empty the queue: the lines of the
+/// messages left are counted in `count`, and a line of `line` they would have
+/// ended is cut.
 fn send_within<const BYTES: usize>(
     queue: &mut MessageQueue<BYTES>,
-    left_ms: impl Fn() -> u32,
+    span: Span,
+    (now_us, time_left): (impl Fn() -> u64, impl Fn() -> Option<Duration>),
     count: &AtomicU64,
     line: &TextLine,
     mut send: impl FnMut(&IpcMessage, u64),
@@ -1654,7 +1696,7 @@ fn send_within<const BYTES: usize>(
 {
     while !queue.is_empty()
     {
-        if left_ms() == 0
+        if span.rest_ms(now_us(), time_left()) == 0
         {
             count.fetch_add(queue.queued_lines(), Ordering::Relaxed);
             line.abandon();
@@ -1957,7 +1999,8 @@ static BADGEED_CAP: AtomicU64 = AtomicU64::new(0);
 
 /// Pre-install a badged SEND cap on the log endpoint. Called by
 /// std's `_start` with the cap procmgr seeded in
-/// `ProcessInfo.log_send_cap`. Idempotent — last writer wins.
+/// `ProcessInfo.log_send_cap`, and by init's main thread with one init
+/// derived for itself. Idempotent — last writer wins.
 pub fn install_badged_cap(cap: u64)
 {
     BADGEED_CAP.store(cap, Ordering::Release);
@@ -3220,12 +3263,55 @@ mod tests
         let mut sent = 0;
         send_within(
             &mut queue,
-            || span.left_ms(receiver.now_us.get()),
+            span,
+            (|| receiver.now_us.get(), || None),
             &count,
             &line,
             |msg, _| {
                 sent += 1;
                 receiver.sleep(2500);
+                line.deliver(msg, &mut 0, |_| Outcome::Answered);
+            },
+        );
+        assert_eq!(sent, 2);
+        assert!(queue.is_empty());
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        assert_ne!(line.cut.load(Ordering::Relaxed), 0);
+    }
+
+    // Defect caught: the messages left when the thread's call deadline ends
+    // before the span each given to a call that is not made, and lost
+    // uncounted (svcmgr's flush of its queue within a bound of its own).
+    #[test]
+    fn a_queue_sent_at_once_ends_with_the_threads_call_deadline()
+    {
+        let mut queue = empty();
+        for line in [&b"one\n"[..], b"two", b" more\n", b"three\nfour\n"]
+        {
+            assert!(queue.push(&text(line), 1));
+        }
+        let (count, line) = (AtomicU64::new(0), TextLine::new());
+        let receiver = Receiver::new();
+        let span = receiver.span();
+        let deadline_us = receiver.now_us.get() + 2_000_000;
+        const { assert!(LOG_CALL_TIMEOUT_MS > 2000) };
+        let mut sent = 0;
+        send_within(
+            &mut queue,
+            span,
+            (
+                || receiver.now_us.get(),
+                || {
+                    Some(Duration::from_micros(
+                        deadline_us.saturating_sub(receiver.now_us.get()),
+                    ))
+                },
+            ),
+            &count,
+            &line,
+            |msg, _| {
+                sent += 1;
+                receiver.sleep(1000);
                 line.deliver(msg, &mut 0, |_| Outcome::Answered);
             },
         );
@@ -4197,6 +4283,44 @@ mod tests
         assert_eq!(rest.len(), usize::try_from(fitted).unwrap());
         assert_eq!(rest[0].1, 1);
         assert_eq!(rest.last().unwrap(), &(b"after\n".to_vec(), 99));
+    }
+
+    // Defect caught: a queue that says it takes a caller's lines and then drops
+    // one of them, because the count leaves out a header, the line end a cut
+    // line owes, or a message still queued; or one that refuses them for good,
+    // because the room of the messages already sent is not counted.
+    #[test]
+    fn a_queue_takes_exactly_the_messages_it_has_room_for()
+    {
+        let full = text(&[b'f'; CHUNK_SIZE]);
+        let whole = SENDER_BYTES / (QUEUE_HEADER + CHUNK_SIZE);
+        let mut queue = empty_sender();
+        assert!(queue.takes(whole));
+        assert!(!queue.takes(whole + 1));
+
+        for queued in 0..whole
+        {
+            let left = whole - queued;
+            assert!(
+                queue.takes(left) && !queue.takes(left + 1),
+                "{queued} queued"
+            );
+            assert!(queue.push(&full, 1));
+        }
+        assert!(queue.takes(0) && !queue.takes(1));
+
+        // The last line is open, so the refused message cuts it, and the next
+        // one goes after a line end.
+        assert!(!queue.push(&full, 2));
+        assert_ne!(queue.cut, 0);
+        let mut sent = 0;
+        while !queue.takes(1)
+        {
+            assert!(queue.pop().is_some());
+            sent += 1;
+        }
+        assert!(sent <= 2, "{sent} sent before one more fits");
+        assert!(queue.push(&full, 3), "the room it reported is there");
     }
 
     // Defect caught: the line end of a line a dropped message cut, once the

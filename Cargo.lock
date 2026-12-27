@@ -571,6 +571,7 @@ version = "0.1.7"
 dependencies = [
  "ipc",
  "logd-codec",
+ "syscall-abi",
 ]
 
 [[package]]
@@ -1158,6 +1159,7 @@ dependencies = [
  "shmem",
  "syscall",
  "syscall-abi",
+ "unnamed-files",
 ]
 
 [[package]]
@@ -1225,8 +1227,6 @@ name = "shmem"
 version = "0.1.7"
 dependencies = [
  "rustc-std-workspace-core",
- "syscall",
- "syscall-abi",
 ]
 
 [[package]]
@@ -1277,6 +1277,7 @@ dependencies = [
  "svcmgr-endowment",
  "syscall",
  "syscall-abi",
+ "unnamed-files",
 ]
 
 [[package]]
@@ -1489,6 +1490,10 @@ dependencies = [
  "syscall",
  "syscall-abi",
 ]
+
+[[package]]
+name = "unnamed-files"
+version = "0.1.7"
 
 [[package]]
 name = "uptime"

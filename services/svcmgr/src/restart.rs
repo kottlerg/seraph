@@ -33,6 +33,7 @@ use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use std::os::seraph::process::ArgvEnvCap;
 use svcmgr_defs::DeathTag;
 use svcmgr_defs::boot_round::{HungInBootstrap, round_deadline_ns};
+use svcmgr_defs::emergency::PRINT_BOUND_MS;
 use svcmgr_defs::held_lines::{Down, Hangs, HeldLines, KillOf, Line, Service, SinkHeld};
 use svcmgr_defs::launch_retry::{LAUNCH_RETRY_LIMIT, LaunchRetry};
 use svcmgr_defs::memory_wait::{
@@ -40,8 +41,8 @@ use svcmgr_defs::memory_wait::{
     WalkError,
 };
 use svcmgr_defs::sink_watch::{
-    Destroy, Hang, HungLine, InitLogd, KillLines, Killed, Kind, SINK_DESTROY_BOUND_MS, SinkStart,
-    kill_lines, not_destroyed_lines,
+    Destroy, GATE_LINES_MAX, Hang, HungLine, InitLogd, KillLines, Killed, Kind,
+    SINK_DESTROY_BOUND_MS, SinkStart, kill_lines, not_destroyed_lines,
 };
 use syscall_abi::SyscallError;
 
@@ -200,7 +201,7 @@ pub(crate) fn delete_unheld_pmu_source(ctx: &RestartCtx, table: &ServiceTable)
     if source != 0
     {
         let _ = syscall::cap_delete(source);
-        crate::log!(debug: "PmuControl source deleted");
+        std::os::seraph::log!(debug: "PmuControl source deleted");
     }
 }
 
@@ -303,17 +304,17 @@ pub fn walk_and_create_from_file(
     .inspect_err(|cause| {
         if cause.failure() == CreateFailure::OutOfMemory
         {
-            crate::log!(warn: "create: {path:?} refused for want of memory");
+            std::os::seraph::log!(warn: "create: {path:?} refused for want of memory");
         }
     })
 }
 
 /// Whether a create, from the walk to its binary to the new instance's start,
 /// writes the lines of its failed steps. Every create does but the log sink's
-/// restart: while it runs no log sink receives, so a line would be dropped,
-/// after a first call that holds svcmgr's only thread for the log client's
-/// bound. Its cause rides the line svcmgr writes once a next instance runs
-/// instead (`svcmgr_defs::memory_wait::WaitedLine`).
+/// restart: while it runs no log sink receives, so a line would wait in the
+/// log sender's queue, and be lost there when no next instance follows. Its
+/// cause rides the line svcmgr logs once a next instance runs, or prints when
+/// none does, instead (`svcmgr_defs::memory_wait::WaitedLine`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FailureLine
 {
@@ -331,7 +332,7 @@ impl FailureLine
     {
         if self == FailureLine::Written
         {
-            crate::log!(warn: "restart {name}: {step} failed");
+            std::os::seraph::log!(warn: "restart {name}: {step} failed");
         }
     }
 }
@@ -365,7 +366,7 @@ fn create_from_file(
         {
             if written
             {
-                crate::log!(warn: "create: {path:?} argv/env cap failed: {e}");
+                std::os::seraph::log!(warn: "create: {path:?} argv/env cap failed: {e}");
             }
             return Err(failed(CreateStep::Prepare));
         }
@@ -376,7 +377,7 @@ fn create_from_file(
     {
         if written
         {
-            crate::log!(warn: "create: bootstrap badge mint failed");
+            std::os::seraph::log!(warn: "create: bootstrap badge mint failed");
         }
         return Err(failed(CreateStep::Prepare));
     };
@@ -386,7 +387,7 @@ fn create_from_file(
     {
         if written
         {
-            crate::log!(warn: "create: no root_dir_cap configured");
+            std::os::seraph::log!(warn: "create: no root_dir_cap configured");
         }
         let _ = syscall::cap_delete(badged_creator);
         return Err(failed(CreateStep::Prepare));
@@ -403,7 +404,7 @@ fn create_from_file(
             let error = WalkError::of(e.kind());
             if written && error.logged()
             {
-                crate::log!(warn: "create: NS_LOOKUP {path:?} failed: {e}");
+                std::os::seraph::log!(warn: "create: NS_LOOKUP {path:?} failed: {e}");
             }
             let _ = syscall::cap_delete(badged_creator);
             return Err(failed(CreateStep::Walk(error)));
@@ -430,7 +431,7 @@ fn create_from_file(
     {
         if written
         {
-            crate::log!(warn: "create: {path:?} too long a name to verify");
+            std::os::seraph::log!(warn: "create: {path:?} too long a name to verify");
         }
         delete_caps(&[file_cap, badged_creator]);
         return Err(failed(CreateStep::Prepare));
@@ -457,7 +458,7 @@ fn create_from_file(
         {
             if written
             {
-                crate::log!(warn: "create: CREATE_FROM_FILE call failed, err={e}");
+                std::os::seraph::log!(warn: "create: CREATE_FROM_FILE call failed, err={e}");
             }
             return Err(failed(CreateStep::Call(e)));
         }
@@ -485,11 +486,11 @@ fn created_from_reply(
         delete_caps(reply.caps());
         if written && reply.label == procmgr_errors::SIGNATURE_REFUSED
         {
-            crate::log!(warn: "create: {path:?} refused: its signature did not verify");
+            std::os::seraph::log!(warn: "create: {path:?} refused: its signature did not verify");
         }
         else if written && reply.label != procmgr_errors::OUT_OF_MEMORY
         {
-            crate::log!(warn: "create: CREATE_FROM_FILE returned {:#x}", reply.label);
+            std::os::seraph::log!(warn: "create: CREATE_FROM_FILE returned {:#x}", reply.label);
         }
         return Err(CreateStep::Refused(reply.label));
     }
@@ -499,7 +500,7 @@ fn created_from_reply(
     {
         if written
         {
-            crate::log!(warn: "create: reply missing caps");
+            std::os::seraph::log!(warn: "create: reply missing caps");
         }
         // A label-0 reply means procmgr created the child; destroy it
         // through whatever handle arrived. Slot 0 stands in for an absent
@@ -537,7 +538,7 @@ fn reply_tail_caps(path: &str, label_bits: u64, reply_caps: &[u64]) -> (u64, u64
         let cap = tail.next().unwrap_or(0);
         if cap == 0
         {
-            crate::log!(warn: "create: {path:?} reply carries no {what}");
+            std::os::seraph::log!(warn: "create: {path:?} reply carries no {what}");
         }
         cap
     };
@@ -558,7 +559,7 @@ pub(crate) fn start_process(process_handle: u64, ipc_buf: *mut u64, lines: Failu
     {
         if lines == FailureLine::Written
         {
-            crate::log!(warn: "START_PROCESS failed");
+            std::os::seraph::log!(warn: "START_PROCESS failed");
         }
         return false;
     }
@@ -581,9 +582,14 @@ pub struct RestartCtx
     /// post of the dead instance.
     pub deaths: death_set::DeathSet,
     /// Reserved master-log endpoint source. svcmgr mints real-logd's RECV from
-    /// it on every (re)launch, and the `HANDOVER_PULL` SEND on the first
-    /// launch and on a restart until procmgr reports init reaped.
+    /// it on every (re)launch.
     pub master_log_source: u64,
+    /// Un-badged SEND on init-logd's handover endpoint, from which svcmgr
+    /// mints real-logd's one-shot SEND on the first launch and on a restart
+    /// until procmgr reports init reaped. `0` when init endowed none, and
+    /// from the first restart after the reap, which deletes it. init-logd
+    /// revokes it as it exits, so no copy is minted from then on either.
+    pub log_handover_source: core::cell::Cell<u64>,
     /// Badge-0 `SEND|GRANT` source on procmgr's service endpoint. svcmgr mints
     /// real-logd's `DEATH_EQ_AUTHORITY` `SEND|GRANT` cap from it, and a
     /// `debug_authority = yes` service's `DEBUG_AUTHORITY` `SEND|GRANT` cap.
@@ -632,10 +638,8 @@ pub struct RestartCtx
     /// svcmgr's record of the running log-sink instance's start
     /// (`svcmgr_defs::sink_watch`): set once its bootstrap round is served,
     /// dropped when its death is routed or it is killed
-    /// ([`RestartCtx::drop_sink_start`]). `None` while no instance runs. Kept
-    /// on svcmgr's thread, where its log calls read it
-    /// (`crate::sink_bound`).
-    pub sink_start: crate::sink_bound::WatchedStart,
+    /// ([`RestartCtx::drop_sink_start`]). `None` while no instance runs.
+    pub sink_start: core::cell::Cell<Option<SinkStart>>,
     /// The held lines of the log-sink death the running instance restarted,
     /// until svcmgr logs them, or prints them on the serial driver
     /// (`crate::emergency`) at the report of an instance that does not open
@@ -820,22 +824,14 @@ pub fn handle_death(
 ) -> DeathOutcome
 {
     // The log sink's death leaves the master log endpoint with no receiver
-    // until its next instance runs, so a line svcmgr wrote before then would
-    // wait out its bound (`LOG_CALL_TIMEOUT_MS`, shared/log) and be dropped:
-    // it would delay the respawn and reach no log. For the log-sink service,
-    // svcmgr writes this death's lines once the new instance has started and
-    // been served its bootstrap round. When no instance follows, it writes
-    // them at once with the down lines (`permanent_death_outcome`): logged
-    // while svcmgr knows init-logd serves the endpoint, else printed on the
-    // serial driver.
-    //
-    // A line svcmgr wrote while the dead instance received nothing (one
-    // that died before its owner thread started receiving, in its handover from
-    // init-logd) timed out, and after a timeout the log client bounds each
-    // call by a few milliseconds until one is answered, less than the new
-    // instance takes to start receiving. svcmgr therefore tells the client
-    // that the receiver restarted before it writes the held lines, so they
-    // wait for the new instance as any first line would.
+    // until its next instance runs. A line svcmgr logged before then would
+    // wait in its log sender's queue, which gives nothing back: when no
+    // instance follows, svcmgr could no longer print it. For the log-sink
+    // service, svcmgr therefore writes this death's lines once the new
+    // instance has started and been served its bootstrap round. When no
+    // instance follows, it writes them at once with the down lines
+    // (`permanent_death_outcome`): logged while svcmgr knows init-logd serves
+    // the endpoint, else printed on the serial driver.
     let lines = if matches!(recipe, Some(r) if r.log_sink)
     {
         // The dead instance's start record goes with it, folded into what
@@ -902,7 +898,7 @@ pub fn handle_death(
             {
                 if cause.failure() == CreateFailure::OutOfMemory
                 {
-                    crate::log!(
+                    std::os::seraph::log!(
                         warn: "restart of {} refused for want of memory",
                         svc.name_str()
                     );
@@ -918,7 +914,7 @@ pub fn handle_death(
             // next instance runs (`retry_memory_wait`).
             if lines == DeathLines::Written
             {
-                crate::log!(
+                std::os::seraph::log!(
                     warn: "restart of {} waits for memory",
                     svc.name_str()
                 );
@@ -936,7 +932,7 @@ pub fn handle_death(
         };
         if lines == DeathLines::Written
         {
-            crate::log!(warn: "{} died in bootstrap", svc.name_str());
+            std::os::seraph::log!(warn: "{} died in bootstrap", svc.name_str());
         }
         bootstrap_deaths = bootstrap_deaths.saturating_add(1);
         exit_reason = reason;
@@ -948,7 +944,7 @@ pub fn handle_death(
     }
     else
     {
-        crate::log!(notice: "service restarted: {}", svc.name_str());
+        std::os::seraph::log!(notice: "service restarted: {}", svc.name_str());
     }
     DeathOutcome::Restarted
 }
@@ -990,7 +986,7 @@ pub fn retry_memory_wait(
     };
     if !retry.timed && lines == DeathLines::Written
     {
-        crate::log!(
+        std::os::seraph::log!(
             debug: "restart of {} retried: memory level fell",
             svc.name_str()
         );
@@ -1023,7 +1019,7 @@ pub fn retry_memory_wait(
             {
                 if wait.reaches_limit(retry)
                 {
-                    crate::log!(
+                    std::os::seraph::log!(
                         warn: "restart of {} given up: no memory after {} timed retries",
                         svc.name_str(),
                         svcmgr_defs::memory_wait::MEMORY_RETRY_LIMIT
@@ -1031,7 +1027,7 @@ pub fn retry_memory_wait(
                 }
                 else
                 {
-                    crate::log!(
+                    std::os::seraph::log!(
                         warn: "restart of {} refused for want of memory",
                         svc.name_str()
                     );
@@ -1057,7 +1053,7 @@ pub fn retry_memory_wait(
             }
             else
             {
-                crate::log!(notice: "service restarted: {}", svc.name_str());
+                std::os::seraph::log!(notice: "service restarted: {}", svc.name_str());
             }
             Some(DeathOutcome::Restarted)
         }
@@ -1067,7 +1063,7 @@ pub fn retry_memory_wait(
             svc.restart_count = svc.restart_count.saturating_add(1);
             if lines == DeathLines::Written
             {
-                crate::log!(warn: "{} died in bootstrap", svc.name_str());
+                std::os::seraph::log!(warn: "{} died in bootstrap", svc.name_str());
             }
             let tag = DeathTag {
                 slot,
@@ -1090,12 +1086,12 @@ pub(crate) fn not_read_retry(service: &str, made: u32) -> Option<LaunchRetry>
     let Some(retry) = LaunchRetry::after(made, crate::now_ns())
     else
     {
-        crate::log!(
+        std::os::seraph::log!(
             warn: "{service}: binary not read after {LAUNCH_RETRY_LIMIT} retries"
         );
         return None;
     };
-    crate::log!(
+    std::os::seraph::log!(
         warn: "{service}: binary not read, retry={} limit={LAUNCH_RETRY_LIMIT} delay={} ms",
         retry.retry(),
         retry.delay_ms()
@@ -1149,7 +1145,7 @@ pub fn retry_launch(
 ) -> Option<DeathOutcome>
 {
     let RestartRetry { retry, exit_reason } = svc.launch_retry.take_if(|r| r.retry.due(now_ns))?;
-    crate::log!(
+    std::os::seraph::log!(
         debug: "{}: launch retried, retry={} limit={LAUNCH_RETRY_LIMIT}",
         svc.name_str(),
         retry.retry()
@@ -1179,7 +1175,7 @@ pub fn retry_launch(
             if let Some(wait) = refused_create(ctx, Refused::Decided { exit_reason }, cause, recipe)
             {
                 svc.memory_wait = Some(wait);
-                crate::log!(
+                std::os::seraph::log!(
                     warn: "restart of {} waits for memory",
                     svc.name_str()
                 );
@@ -1187,7 +1183,7 @@ pub fn retry_launch(
             }
             if cause.failure() == CreateFailure::OutOfMemory
             {
-                crate::log!(
+                std::os::seraph::log!(
                     warn: "restart of {} refused for want of memory",
                     svc.name_str()
                 );
@@ -1205,14 +1201,14 @@ pub fn retry_launch(
         {
             svc.active = true;
             svc.restart_count = svc.restart_count.saturating_add(1);
-            crate::log!(notice: "service restarted: {}", svc.name_str());
+            std::os::seraph::log!(notice: "service restarted: {}", svc.name_str());
             Some(DeathOutcome::Restarted)
         }
         Respawn::DiedInBootstrap(reason) =>
         {
             svc.active = true;
             svc.restart_count = svc.restart_count.saturating_add(1);
-            crate::log!(warn: "{} died in bootstrap", svc.name_str());
+            std::os::seraph::log!(warn: "{} died in bootstrap", svc.name_str());
             let tag = DeathTag {
                 slot,
                 instance: svc.instance,
@@ -1280,15 +1276,16 @@ enum DeathLines
 
 /// Hold the log sink's lines once its next instance runs
 /// ([`DeathLines::Held`]) until a receiver takes them ([`SinkHeld`]): log them
-/// now when the log endpoint certainly has one while the instance starts
-/// (`SinkStart::receives_before_gate`), and otherwise keep them owed
+/// now when init-logd is certain to receive on the log endpoint while the
+/// instance starts (`SinkStart::receives_before_gate`), after it has made room
+/// for them in the log sender's queue ([`make_room`]), and otherwise keep them owed
 /// ([`RestartCtx::sink_held`]) for svcmgr to log at the instance's gate
-/// (`crate::sink_steps`) or print first. Either way, tell the log client now
-/// that the receiver restarted, so a line svcmgr writes before the gate waits
-/// for it under the first call's bound rather than being dropped at the bound
-/// a call the dead instance left unanswered set
-/// (`services/svcmgr/docs/restart-protocol.md` § Log sink start and emergency
-/// print).
+/// (`crate::log_gate_lines`) or print first. Either way, tell the log client
+/// now that the receiver restarted: a call the dead instance left unanswered
+/// cut the later ones to a bound a new instance can answer after, and the
+/// sender sends a line again that it called for in vain, so that line would
+/// arrive twice (`services/svcmgr/docs/restart-protocol.md` § Log sink start
+/// and emergency print).
 fn write_held_lines(svc: &ServiceEntry, ctx: &RestartCtx, held: HeldLines)
 {
     ctx.sink_hang.set(Hangs::default());
@@ -1299,17 +1296,45 @@ fn write_held_lines(svc: &ServiceEntry, ctx: &RestartCtx, held: HeldLines)
         .get()
         .is_none_or(|start| start.receives_before_gate())
     {
+        make_room();
         log_held(svc.name_str(), &mut owed);
     }
     ctx.sink_held.set(Some(owed));
 }
 
+/// Have the log sender send what it holds to init-logd when its queue has no
+/// room for the lines about the log sink's death or hang (`GATE_LINES_MAX`)
+/// that the caller logs next, since the queue drops the newest line when it is
+/// full. For the lines logged while init-logd serves the log endpoint: no
+/// instance's gate follows at which svcmgr could log them later, and a print
+/// would land beside init-logd's lines. It waits on init-logd, not on logd, and
+/// for `PRINT_BOUND_MS` at most, as a print of the lines would take; what
+/// init-logd has not taken by then is dropped and counted, so the caller's
+/// lines fit.
+pub(crate) fn make_room()
+{
+    if !std::os::seraph::log::queue_takes(GATE_LINES_MAX)
+    {
+        send_queued();
+    }
+}
+
+/// Give the log sender up to `PRINT_BOUND_MS` to send what it holds
+/// (`std::os::seraph::log::flush`).
+pub(crate) fn send_queued()
+{
+    let now = std::time::Instant::now();
+    let bound = now.checked_add(std::time::Duration::from_millis(u64::from(PRINT_BOUND_MS)));
+    std::os::seraph::with_call_deadline(bound.unwrap_or(now), std::os::seraph::log::flush);
+}
+
 /// Log the log sink's held lines when they are still owed ([`SinkHeld::take`]):
-/// tell the log client that the receiver restarted, since a call may have
-/// timed out on the dead instance or on this one before its gate, and the
-/// lines must wait for this one as for a first line, then
+/// tell the log client that the receiver restarted, since the log sender's
+/// calls may have timed out on the dead instance or on this one before its
+/// gate, and a call too short for this one's answer sends its line twice, then
 /// the lines (`HeldLines::restarted`), the restart's attempt and the restart
-/// last.
+/// last. The caller has made sure that the log sender's queue has room for them
+/// (`GATE_LINES_MAX`).
 pub(crate) fn log_held(service: &str, held: &mut SinkHeld)
 {
     let Some((lines, attempt)) = held.take()
@@ -1322,14 +1347,14 @@ pub(crate) fn log_held(service: &str, held: &mut SinkHeld)
     {
         log_line(&line);
     }
-    crate::log!(notice: "service restarted: {service}");
+    std::os::seraph::log!(notice: "service restarted: {service}");
 }
 
 /// Print on the serial driver the held lines the log sink's instance owed
-/// when it died before its gate ([`SinkHeld`]): owed only by an instance
-/// whose start did not have init-logd certain to receive
-/// (`SinkStart::receives_before_gate`), so no log sink may take a line and
-/// svcmgr writes the UART itself (`crate::emergency`).
+/// when it died before its gate ([`SinkHeld`]), or after it while the log
+/// sender's queue still had no room for them (`crate::log_gate_lines`): no log
+/// sink may take a line now, so svcmgr writes the UART itself
+/// (`crate::emergency`).
 fn print_owed_lines(svc: &ServiceEntry, ctx: &RestartCtx, registry: &mut registry::Registry)
 {
     let Some(mut held) = ctx.sink_held.get()
@@ -1361,12 +1386,12 @@ pub(crate) fn log_line(line: &Line<'_>)
     use ipc::stream_labels::{LEVEL_ALERT, LEVEL_CRITICAL, LEVEL_DEBUG, LEVEL_ERROR, LEVEL_WARN};
     match line.level()
     {
-        LEVEL_ALERT => crate::log!(alert: "{line}"),
-        LEVEL_CRITICAL => crate::log!(critical: "{line}"),
-        LEVEL_ERROR => crate::log!(error: "{line}"),
-        LEVEL_WARN => crate::log!(warn: "{line}"),
-        LEVEL_DEBUG => crate::log!(debug: "{line}"),
-        _ => crate::log!("{line}"),
+        LEVEL_ALERT => std::os::seraph::log!(alert: "{line}"),
+        LEVEL_CRITICAL => std::os::seraph::log!(critical: "{line}"),
+        LEVEL_ERROR => std::os::seraph::log!(error: "{line}"),
+        LEVEL_WARN => std::os::seraph::log!(warn: "{line}"),
+        LEVEL_DEBUG => std::os::seraph::log!(debug: "{line}"),
+        _ => std::os::seraph::log!("{line}"),
     }
 }
 
@@ -1420,6 +1445,7 @@ fn permanent_death_outcome(
         (DeathLines::Held, Down::Policy | Down::NoPath | Down::BudgetSpent | Down::GivenUp)
             if ctx.init_logd_now() == InitLogd::Serves =>
         {
+            make_room();
             for line in held_lines()
             {
                 log_line(&line);
@@ -1821,7 +1847,7 @@ fn hung_in_bootstrap(
     else
     {
         let line = HungInBootstrap::new(svc.name_str(), created_ns, crate::now_ns());
-        crate::log!(warn: "{line}");
+        std::os::seraph::log!(warn: "{line}");
         return Respawn::DiedInBootstrap(syscall_abi::EXIT_KILLED);
     };
     let mut handle = svc.process_handle;
@@ -1851,12 +1877,13 @@ fn hung_in_bootstrap(
 /// ([`init_reaped`]), init-logd may still serve the log endpoint: the last
 /// instance can have died anywhere before its `HANDOVER_RELEASE` reached
 /// init-logd, even before its bootstrap request. The round is then the first
-/// launch's, with the `HANDOVER_PULL` SEND, and the restarted logd takes the
+/// launch's, and with its `HANDOVER_PULL` SEND the restarted logd takes the
 /// handover and releases init-logd, which would otherwise write the UART
-/// beside it. Once init is reaped the round carries no SEND, and the
-/// restarted logd takes over the log endpoint directly. Senders are
-/// unaffected: their SENDs target the endpoint object, and svcmgr's reserved
-/// source kept it alive across the crash.
+/// beside it; an init-logd that has exited has revoked svcmgr's source of the
+/// SEND, so the round then carries none. Once init is reaped the round
+/// carries no SEND either, and the restarted logd takes over the log endpoint
+/// directly. Senders are unaffected: their SENDs target the endpoint object,
+/// and svcmgr's reserved source kept it alive across the crash.
 ///
 /// Otherwise the recipe's `seed = ...` names are re-resolved from the
 /// registry, in declaration order — byte-for-byte the positional set first
@@ -1890,6 +1917,7 @@ fn restart_boot_caps(
             }
             else
             {
+                let _ = syscall::cap_delete(ctx.log_handover_source.replace(0));
                 (LaunchKind::Restart, Kind::Restart)
             };
         return Some((mint_logd_boot_caps(ctx, kind, registry), Some(sink_kind)));
@@ -1940,7 +1968,7 @@ fn restart_boot_caps(
         let Ok(recv) = syscall::cap_derive(svc.stop_endpoint, syscall::RIGHTS_EP_RECEIVE)
         else
         {
-            crate::log!(warn: "restart {}: stop RECV derive failed", svc.name_str());
+            std::os::seraph::log!(warn: "restart {}: stop RECV derive failed", svc.name_str());
             delete_caps(&restart_caps);
             return None;
         };
@@ -1952,7 +1980,7 @@ fn restart_boot_caps(
         let Ok(recv) = syscall::cap_derive(svc.provided_endpoint, syscall::RIGHTS_EP_RECEIVE)
         else
         {
-            crate::log!(warn: "restart {}: provider RECV derive failed", svc.name_str());
+            std::os::seraph::log!(warn: "restart {}: provider RECV derive failed", svc.name_str());
             delete_caps(&restart_caps);
             return None;
         };
@@ -2013,7 +2041,7 @@ fn create_process(
     {
         if lines == FailureLine::Written
         {
-            crate::log!(warn: "restart {}: no vfs_path", svc.name_str());
+            std::os::seraph::log!(warn: "restart {}: no vfs_path", svc.name_str());
         }
         return Err(CreateCause::since(
             CreateStep::Prepare,
@@ -2129,7 +2157,7 @@ pub(crate) fn apply_namespace_policy(
     {
         if written
         {
-            crate::log!(warn: "ns policy: no root_dir_cap for CONFIGURE_NAMESPACE");
+            std::os::seraph::log!(warn: "ns policy: no root_dir_cap for CONFIGURE_NAMESPACE");
         }
         destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
         return false;
@@ -2139,7 +2167,7 @@ pub(crate) fn apply_namespace_policy(
     {
         if written
         {
-            crate::log!(warn: "ns policy: no startup info for cap_copy");
+            std::os::seraph::log!(warn: "ns policy: no startup info for cap_copy");
         }
         destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
         return false;
@@ -2154,7 +2182,7 @@ pub(crate) fn apply_namespace_policy(
             {
                 if written
                 {
-                    crate::log!(warn: "ns policy: cap_copy of root for child failed");
+                    std::os::seraph::log!(warn: "ns policy: cap_copy of root for child failed");
                 }
                 destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
                 return false;
@@ -2174,7 +2202,7 @@ pub(crate) fn apply_namespace_policy(
                 {
                     if written
                     {
-                        crate::log!(warn: "ns policy: subtree walk {path_str:?} failed: {e}");
+                        std::os::seraph::log!(warn: "ns policy: subtree walk {path_str:?} failed: {e}");
                     }
                     destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
                     return false;
@@ -2185,7 +2213,7 @@ pub(crate) fn apply_namespace_policy(
         {
             if written
             {
-                crate::log!(warn: "ns policy: unknown ns_policy_kind {}", svc.ns_policy_kind);
+                std::os::seraph::log!(warn: "ns policy: unknown ns_policy_kind {}", svc.ns_policy_kind);
             }
             destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
             return false;
@@ -2222,7 +2250,7 @@ pub(crate) fn ensure_state_dir(name: &str, lines: FailureLine) -> bool
     {
         if written
         {
-            crate::log!(warn: "state dir of {name}: no memory for its path");
+            std::os::seraph::log!(warn: "state dir of {name}: no memory for its path");
         }
         return false;
     };
@@ -2249,7 +2277,7 @@ pub(crate) fn ensure_state_dir(name: &str, lines: FailureLine) -> bool
         {
             if written
             {
-                crate::log!(warn: "state dir {dir:?} not made: {e}");
+                std::os::seraph::log!(warn: "state dir {dir:?} not made: {e}");
             }
             false
         }
@@ -2292,7 +2320,7 @@ pub(crate) fn configure_namespace_caps(
             {
                 if written
                 {
-                    crate::log!(warn: "ns policy: cwd walk {cwd_path:?} failed: {e}");
+                    std::os::seraph::log!(warn: "ns policy: cwd walk {cwd_path:?} failed: {e}");
                 }
                 let _ = syscall::cap_delete(ns_cap);
                 destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
@@ -2327,7 +2355,7 @@ pub(crate) fn configure_namespace_caps(
         {
             if written
             {
-                crate::log!(warn: "ns policy: CONFIGURE_NAMESPACE returned {:#x}", r.label);
+                std::os::seraph::log!(warn: "ns policy: CONFIGURE_NAMESPACE returned {:#x}", r.label);
             }
             destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
             false
@@ -2336,7 +2364,7 @@ pub(crate) fn configure_namespace_caps(
         {
             if written
             {
-                crate::log!(warn: "ns policy: CONFIGURE_NAMESPACE call failed");
+                std::os::seraph::log!(warn: "ns policy: CONFIGURE_NAMESPACE call failed");
             }
             destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
             false
@@ -2371,8 +2399,7 @@ pub(crate) fn bind_instance_observers(
     correlator: u64,
 ) -> bool
 {
-    // The death set logs a widening of the wait set or a queue it creates.
-    crate::sink_bound::bounded(|| ctx.deaths.bind_thread(thread_cap, correlator)).is_ok()
+    ctx.deaths.bind_thread(thread_cap, correlator).is_ok()
         && bind_fault_observer(&ctx.deaths, process_handle, correlator, ctx.ipc_buf)
 }
 
@@ -2444,9 +2471,8 @@ pub(crate) fn bind_fault_observer(
     ipc_buf: *mut u64,
 ) -> bool
 {
-    // The death set logs a widening of the wait set or a queue it creates.
-    crate::sink_bound::bounded(|| {
-        deaths.bind_with(|queue| {
+    deaths
+        .bind_with(|queue| {
             let post = syscall::cap_derive(queue, syscall::RIGHTS_EQ_POST)?;
             let msg = IpcMessage::builder(procmgr_labels::BIND_DEATH_OBSERVER)
                 .word(0, correlator)
@@ -2471,6 +2497,5 @@ pub(crate) fn bind_fault_observer(
                 Err(e) => Err(e),
             }
         })
-    })
-    .is_ok()
+        .is_ok()
 }

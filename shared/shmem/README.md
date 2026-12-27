@@ -1,31 +1,27 @@
 # shared/shmem
 
-Shared-memory byte transport for Seraph userspace, in two layers.
+Shared-memory byte transport for Seraph userspace: a byte ring over a region its user mapped, and
+read-once reads of memory a peer can still write.
 
 ---
 
 ## Overview
 
-`SharedBuffer` maps Memory
-caps received from a peer contiguously at a chosen VA (`SharedBuffer::attach`, one
-`SharedRegion` per cap, each mapped whole, so a buffer spans as many pages as its caps cover);
-the granting side owns allocation and release of the backing pages.
-`SpscHeader`, `SpscWriter`, and `SpscReader` form a single-producer, single-consumer byte ring
-over any mapped shared region, given by its base VA (for example one attached with
-`SharedBuffer`). The region starts with an `SpscHeader`, six `AtomicU32` words in this order: the
-`head` and `tail` indices, ordered with Acquire/Release; the power-of-two `capacity`, atomic since
-the peer can write it; a `closed` flag that the first peer to drop sets (Release) and the
-surviving peer reads (Acquire) to tell an empty or full ring from a gone peer (reader EOF, writer
-`BrokenPipe`); and the `reader_waiting` and `writer_waiting` waiter words of the doorbell
-protocol below. `capacity` bytes of ring storage follow at offset `SpscHeader::SIZE` (24). Each
-end supplies the capacity it mapped when it builds its half; a half is refused when that is not a
-power of two or the header's `capacity` disagrees, so a peer that rewrites the shared field
-cannot steer the local end past its mapping. A write or a read moves its bytes as at most two
-contiguous copies, split where the body ends, its length bounded by the capacity the end mapped
-whatever the peer wrote into the indices; a read copies each body byte once, into the caller's
-buffer, and reads the body no further. The crate holds the mechanism and the doorbell
-protocol; blocking and wake-up use a notification per direction out of band, which the user of
-the ring rings and waits on.
+`SpscHeader`, `SpscWriter`, and `SpscReader` form a single-producer, single-consumer byte ring over
+a shared region, given by the base VA its user mapped it at. The region starts with an `SpscHeader`,
+six `AtomicU32` words in this order: the `head` and `tail` indices, ordered with Acquire/Release;
+the power-of-two `capacity`, atomic since the peer can write it; a `closed` flag that the first peer
+to drop sets (Release) and the surviving peer reads (Acquire) to tell an empty or full ring from a
+gone peer (reader EOF, writer `BrokenPipe`); and the `reader_waiting` and `writer_waiting` waiter
+words of the doorbell protocol below. `capacity` bytes of ring storage follow at offset
+`SpscHeader::SIZE` (24). Each end supplies the capacity it mapped when it builds its half; a half is
+refused when that is not a power of two or the header's `capacity` disagrees, so a peer that
+rewrites the shared field cannot steer the local end past its mapping. A write or a read moves its
+bytes as at most two contiguous copies, split where the body ends, its length bounded by the
+capacity the end mapped whatever the peer wrote into the indices; a read copies each body byte once,
+into the caller's buffer, and reads the body no further. The crate holds the mechanism and the
+doorbell protocol; blocking and wake-up use a notification per direction out of band, which the user
+of the ring rings and waits on.
 
 `no_std`; builds inside std's dependency graph through the `rustc-dep-of-std` feature.
 
@@ -88,7 +84,7 @@ shared/shmem/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    ├── lib.rs                  # ShmemError, SharedRegion, SharedBuffer, SPSC ring
+    ├── lib.rs                  # SPSC ring and its doorbell protocol
     └── peer.rs                 # PeerMemory: read-once reads of peer-writable memory
 ```
 
@@ -99,7 +95,7 @@ shared/shmem/
 | Document | Content |
 |---|---|
 | [docs/ipc-design.md](../../docs/ipc-design.md) | Large data transfers via shared memory caps; notifications, whose sticky bits the doorbell protocol relies on |
-| [docs/userspace-memory-model.md](../../docs/userspace-memory-model.md) | Userspace VA surfaces the buffer maps into |
+| [docs/userspace-memory-model.md](../../docs/userspace-memory-model.md) | Userspace VA surfaces a shared region maps into |
 
 ---
 

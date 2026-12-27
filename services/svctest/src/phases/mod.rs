@@ -81,6 +81,8 @@
 //!     sessiond instance or reads its stop sources ([`unmount`] and [`vfsd_caps`]
 //!     among them): it kills sessiond, whose next instance starts the boot
 //!     sessions again and holds none of the older ones.
+//! 21. [`logd_handover`] first after [`fixtures`]: it reads two lines of logd's
+//!     start from logd's history, which later phases' lines could evict.
 //!
 //! ### Concurrent group
 //!
@@ -173,6 +175,7 @@ pub mod layout;
 pub mod log_client;
 pub mod logd_flood;
 pub mod logd_follow;
+pub mod logd_handover;
 pub mod logd_readers;
 pub mod logd_restart;
 pub mod logd_sessions;
@@ -223,6 +226,7 @@ pub mod startup;
 pub mod std_runtime;
 pub mod superpage;
 pub mod svcmgr;
+pub mod svcmgr_log;
 pub mod swap;
 pub mod swap_client;
 pub mod swap_commit;
@@ -347,6 +351,7 @@ fn sessiond_phases(out: &mut Vec<Phase>)
 fn ordered() -> Vec<Phase>
 {
     let mut out: Vec<Phase> = Vec::new();
+    out.extend_from_slice(logd_handover::phases());
     out.extend_from_slice(sessiond::profile_phases());
     out.extend_from_slice(memmgr::phases());
     out.extend_from_slice(memory_objects::early());
@@ -405,6 +410,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(fs_ipc::relative_only());
     out.extend_from_slice(pwrmgr::gate_only());
     out.extend_from_slice(svcmgr::phases());
+    out.extend_from_slice(svcmgr_log::phases());
     sessiond_phases(&mut out);
     out.extend_from_slice(crash_origin::phases());
     out.extend_from_slice(session_trust::phases());

@@ -411,9 +411,10 @@ reads its entry from its own recipe (§ External sinks): `DISK` from logdisk's.
   as `LOGD_SINK_SERIAL=level=debug` in logd's recipe; a query of the history (`QUERY_HISTORY`)
   reads them with the sender's level alone.
 - Before the handover, init-logd writes the UART and reads no recipe: the sender's level alone
-  filters what it writes ([init bootstrap](../../init/docs/bootstrap.md) § Bootstrap). logd's serial
-  level applies from the handover on, and serial does not show the `relayed` entries init-logd
-  wrote.
+  filters what it writes, but for the lines past its bounds
+  ([handover-protocol.md](handover-protocol.md) § Console budget) ([init
+  bootstrap](../../init/docs/bootstrap.md) § Bootstrap). logd's serial level applies from the
+  handover on, and serial does not show the `relayed` entries init-logd wrote.
 - The settings live in logd's state, one `SinkSettings` per device sink (`LogdState::settings`,
   held by the owner thread), the defaults with the recipe's entry applied at start. A sink's writer
   reads them at each entry it takes, so a change there applies from the next entry on; `SINK_SET`
@@ -472,8 +473,9 @@ The default console line, the same on serial and the framebuffer:
   character as it is. The sender's name is written in its stored form, printable ASCII alone (§
   Display names), and the other fields hold no byte of a sender's. Serial, the framebuffer, logdisk
   and `log` share the one writer (`logd_codec::console`), and init-logd writes each sender's text
-  line and record and each kernel line on serial before the handover through its `write_message` and
-  `write_record`, so a line written before real-logd serves is escaped the same way.
+  line and record, each kernel line and each line of its own on serial before the handover through
+  its `write_message` and `write_record`, so a line written before real-logd serves is escaped the
+  same way.
 - **Kernel lines** take the same shape, with the name `kernel` and the record's severity.
 - **Patterns.** Every pattern xtask or CI matches on a console line changes with the format, in the
   same PR as the line it matches.

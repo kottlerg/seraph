@@ -22,8 +22,10 @@
 
 #![cfg_attr(not(test), no_std)]
 
+use ipc::IpcMessage;
 use ipc::badge::{Kind, KindRights, Rights, kinds_hold};
 use ipc::gate::{Admitted, BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
+use ipc::reply::{self, Fault};
 use syscall_abi::MSG_DATA_WORDS_MAX;
 
 #[cfg(any(test, kani, fuzzing))]
@@ -37,11 +39,11 @@ pub mod property;
 ///
 /// Reply [`errors::SUCCESS`]: `data[0]` is the byte count `k`, at most
 /// `min(n, MAX_READ_BYTES)`, and the `k` bytes follow from `data[1]`, packed
-/// little-endian, as [`encode_reply`] writes them and [`decode_reply`]
+/// little-endian, as [`encode_reply`] writes them and [`read_reply`]
 /// reads them. `k` is 0 for `n` = 0, and may be below `n` when the device
 /// produced fewer bytes. Reply [`errors::NOT_READY`], with no data, when the
 /// device produced no bytes within the driver's wait bound; the caller asks
-/// again later.
+/// again later. No reply carries a capability.
 pub const READ: u64 = 1;
 
 /// Right of a client badge on a driver of the class, right 0 of kind 0
@@ -157,6 +159,38 @@ fn pack_word(chunk: &[u8]) -> u64
     u64::from_le_bytes(le)
 }
 
+/// The bytes of the [`READ`] reply `reply`, copied into the front of `out`,
+/// whose length is the most the caller asked for. Returns the byte count.
+///
+/// # Errors
+///
+/// [`Fault::Refused`] with [`errors::NOT_READY`] for that label with no data
+/// word and no capability, and [`Fault::Malformed`] for any other reply that
+/// is not a [`errors::SUCCESS`] whose words [`decode_reply`] reads. Every
+/// capability the reply delivered, which no reply of the protocol carries, is
+/// deleted first.
+pub fn read_reply(reply: &IpcMessage, out: &mut [u8]) -> Result<usize, Fault>
+{
+    read_reply_with(reply, out, reply::delete)
+}
+
+/// [`read_reply`], deleting each capability with `delete`: for the host tests
+/// and the property, which have no `CSpace`.
+fn read_reply_with(
+    reply: &IpcMessage,
+    out: &mut [u8],
+    delete: impl FnMut(u64),
+) -> Result<usize, Fault>
+{
+    let reply = reply::capless_with(reply, delete)?;
+    match reply.label
+    {
+        errors::SUCCESS => decode_reply(reply.words(), out).ok_or(Fault::Malformed),
+        errors::NOT_READY if reply.word_count() == 0 => Err(Fault::Refused(errors::NOT_READY)),
+        _ => Err(Fault::Malformed),
+    }
+}
+
 /// The bytes of a [`READ`] reply's data words, copied into the front of
 /// `out`, whose length is the most the caller asked for. Returns the byte
 /// count, or `None` when the reply carries no count word, counts more bytes
@@ -269,6 +303,58 @@ mod tests
     fn decode_refuses_a_reply_without_a_count_word()
     {
         assert_eq!(decode_reply(&[], &mut [0u8; 8]), None);
+    }
+
+    // Defect caught: a capability a driver sends on its reply left in the
+    // consumer's CSpace, or the rest of such a reply read as an answer.
+    #[test]
+    fn a_reply_with_a_capability_is_malformed_and_its_capabilities_are_deleted()
+    {
+        for label in [errors::SUCCESS, errors::NOT_READY, 9]
+        {
+            let reply = IpcMessage::builder(label)
+                .words(0, &[8, 0x0807_0605_0403_0201])
+                .cap(41)
+                .cap(42)
+                .build();
+            let mut deleted = Vec::new();
+            let mut out = [0u8; 8];
+            let read = read_reply_with(&reply, &mut out, |cap| deleted.push(cap));
+            assert_eq!(read, Err(Fault::Malformed), "label {label}");
+            assert_eq!(deleted, [41, 42], "label {label}");
+            assert_eq!(out, [0; 8], "label {label}");
+        }
+    }
+
+    // Defect caught: a label the protocol does not state read as the driver's
+    // refusal, or its one refusal read as a fault.
+    #[test]
+    fn a_reply_is_its_bytes_the_one_refusal_or_malformed()
+    {
+        let read = |reply: IpcMessage| {
+            let mut out = [0u8; 8];
+            read_reply_with(&reply, &mut out, |_| panic!("deleted")).map(|n| out[..n].to_vec())
+        };
+        let build = |label, words: &[u64]| IpcMessage::builder(label).words(0, words).build();
+        assert_eq!(
+            read(build(errors::SUCCESS, &[3, 0x0003_0201])),
+            Ok(vec![1, 2, 3])
+        );
+        assert_eq!(
+            read(build(errors::NOT_READY, &[])),
+            Err(Fault::Refused(errors::NOT_READY))
+        );
+        for malformed in [
+            build(errors::SUCCESS, &[]),
+            build(errors::SUCCESS, &[9, 0]),
+            build(errors::NOT_READY, &[0]),
+            build(ipc::gate::REQUEST_REFUSED, &[1]),
+            build(9, &[]),
+        ]
+        {
+            let label = malformed.label;
+            assert_eq!(read(malformed), Err(Fault::Malformed), "label {label}");
+        }
     }
 
     #[test]
@@ -392,8 +478,9 @@ mod tests
 /// Proofs of the parsers' contract (docs/testing.md § Bounded verification,
 /// Parser proofs), in the induction form over a reply's words.
 ///
-/// The gate proof covers every label, badge and count, and the request proof
-/// every data word. The decoder checks a reply's count word with `reply_count`,
+/// The gate proof covers every label, badge and count, the request proof
+/// every data word, and the reply proof every label and capability set of a
+/// reply of up to a count word and one after it. The decoder checks a reply's count word with `reply_count`,
 /// then walks the counted bytes of the caller's buffer eight at a time beside
 /// the words after the count, and unpacks each word into its chunk with
 /// `unpack_word`; the encoder walks the bytes eight at a time beside the
@@ -499,6 +586,26 @@ mod proofs
         let out_len: usize = kani::any();
         kani::assume(out_len <= OUT_BOUND);
         property::reply_holds_within::<OUT_BOUND>(&words[..len], out_len);
+    }
+
+    /// Every reply of any label and capabilities and of up to two data words is
+    /// its bytes, the one refusal, or malformed with each of its capabilities
+    /// deleted, read into a buffer of up to one byte past a word. The longest
+    /// loops are the walks of a word's 8 bytes and of the buffer's 9, so an
+    /// unwind bound of 10 covers every loop.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_bounded_reply_is_read_whole_or_not_at_all()
+    {
+        let words: [u64; 2] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= words.len());
+        let caps: [u64; 4] = kani::any();
+        let sent: usize = kani::any();
+        kani::assume(sent <= caps.len());
+        let out_len: usize = kani::any();
+        kani::assume(out_len <= 9);
+        property::read_holds::<9>(kani::any(), &caps[..sent], &words[..len], out_len);
     }
 
     /// Base of the encoder's walk: the encode contract holds on every byte

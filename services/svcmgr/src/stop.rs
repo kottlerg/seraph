@@ -100,7 +100,7 @@ pub(crate) fn handle_stop_candidate(
     let Some(svc) = state.table.services.get(idx)
     else
     {
-        crate::log!(
+        std::os::seraph::log!(
             warn: "stop of key {:#x} refused: no service in slot {idx}",
             tag.correlator()
         );
@@ -109,13 +109,13 @@ pub(crate) fn handle_stop_candidate(
     };
     if let Some(refusal) = stop_facts(state, idx).and_then(|f| stop_refusal(&f))
     {
-        crate::log!(warn: "stop {} refused: {}", svc.name_str(), refusal.reason());
+        std::os::seraph::log!(warn: "stop {} refused: {}", svc.name_str(), refusal.reason());
         reply.set_status(stop_labels::NO_CANDIDATE);
         return;
     }
     if !service_running(svc)
     {
-        crate::log!(warn: "stop {} refused: not running", svc.name_str());
+        std::os::seraph::log!(warn: "stop {} refused: not running", svc.name_str());
         reply.set_status(stop_labels::NO_CANDIDATE);
         // SAFETY: ipc_buf is the registered IPC buffer.
         unsafe { reply.flush(ctx.service_ep, ipc_buf) };
@@ -132,7 +132,7 @@ pub(crate) fn handle_stop_candidate(
     }
     if tag.instance != svc.instance
     {
-        crate::log!(
+        std::os::seraph::log!(
             warn: "stop {} refused: instance gone, asked={} running={}",
             svc.name_str(),
             tag.instance,
@@ -143,7 +143,7 @@ pub(crate) fn handle_stop_candidate(
     }
     if !substrate_alive(state) || svc.process_handle == 0
     {
-        crate::log!(warn: "stop {} refused: procmgr cannot be called", svc.name_str());
+        std::os::seraph::log!(warn: "stop {} refused: procmgr cannot be called", svc.name_str());
         reply.set_status(stop_labels::UNAVAILABLE);
         return;
     }
@@ -153,14 +153,14 @@ pub(crate) fn handle_stop_candidate(
     let destroyed = unsafe { ipc::ipc_call(svc.process_handle, &destroy, ipc_buf) };
     if !matches!(destroyed, Ok(r) if r.label == procmgr_errors::SUCCESS)
     {
-        crate::log!(
+        std::os::seraph::log!(
             warn: "stop {} refused: procmgr did not destroy the process",
             svc.name_str()
         );
         reply.set_status(stop_labels::UNAVAILABLE);
         return;
     }
-    crate::log!(
+    std::os::seraph::log!(
         notice: "stop {}: stopped for a stop-authority holder",
         svc.name_str()
     );
@@ -261,7 +261,7 @@ pub(crate) fn handle_list_candidates(
         let Some(pages) = node_usage(svc.node_handle, ipc_buf)
         else
         {
-            crate::log!(
+            std::os::seraph::log!(
                 warn: "list candidates: no usage for {}",
                 svc.name_str()
             );
@@ -349,7 +349,7 @@ pub(crate) fn handle_list_stop_sources(cursor: ListCursor, state: &SvcmgrState, 
             syscall::cap_derive_badge(endpoint, syscall::RIGHTS_EP_SEND, stop_labels::STOP_BADGE)
         else
         {
-            crate::log!(
+            std::os::seraph::log!(
                 warn: "list stop sources: no SEND for {}",
                 svc.name_str()
             );

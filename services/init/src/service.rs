@@ -1489,12 +1489,15 @@ pub struct SvcmgrEndowment
     /// `memmgr.swap` and `memmgr.hold`) from it.
     pub memmgr_service_ep: u64,
     /// Reserved master-log endpoint source (`cap_derive(log_ep, RIGHTS_ALL)`).
-    /// svcmgr mints real-logd's master-log RECV from it on every (re)launch,
-    /// plus the one-shot `HANDOVER_PULL` SEND on the first launch and on a
-    /// restart until procmgr reports init reaped. Holding it
-    /// keeps the endpoint object alive across a logd crash so log senders are
-    /// agnostic to which process holds the RECV.
+    /// svcmgr mints real-logd's master-log RECV from it on every (re)launch.
+    /// Holding it keeps the endpoint object alive across a logd crash so log
+    /// senders are agnostic to which process holds the RECV.
     pub master_log_source: u64,
+    /// Un-badged SEND on init-logd's handover endpoint, or `0` when its derive
+    /// failed. svcmgr mints real-logd's one-shot SEND from it on the first
+    /// launch and on a restart until procmgr reports init reaped. init-logd
+    /// revokes it as it exits (`logging`).
+    pub log_handover_source: u64,
     /// Reserved badge-0 `SEND|GRANT` source on procmgr's service endpoint.
     /// svcmgr mints real-logd's `DEATH_EQ_AUTHORITY` `SEND|GRANT` cap from it per launch
     /// (used by logd to register sender death-notifications for slot reclaim),
@@ -1710,9 +1713,10 @@ fn endow_svcmgr(
 
     // The CAPS rounds: the positional slot list [service, bootstrap, rootfs,
     // devmgr_reg, vfsd_mount, vfsd_deny, vfsd_swap, entropy, memmgr_swap, pmu,
-    // vfsd_sessions, vfsd_sessions_test, memmgr_hold], split over as many rounds as it needs, each
-    // carrying the present caps of its window, named by its presence word, and the count of CAPS
-    // rounds after it. The LOGD_SOURCES round is always terminal, so no earlier round is.
+    // vfsd_sessions, vfsd_sessions_test, memmgr_hold, log_handover], split over
+    // as many rounds as it needs, each carrying the present caps of its window,
+    // named by its presence word, and the count of CAPS rounds after it. The
+    // LOGD_SOURCES round is always terminal, so no earlier round is.
     let caps_rounds = svcmgr_endowment::encode_caps(&svcmgr_endowment::CapsRound {
         service_ep: service_copy,
         bootstrap_ep: boot_copy,
@@ -1727,6 +1731,7 @@ fn endow_svcmgr(
         vfsd_sessions,
         vfsd_sessions_test,
         memmgr_hold,
+        log_handover_source: endow.log_handover_source,
     });
     for caps_round in &caps_rounds
     {
@@ -1873,7 +1878,7 @@ pub fn phase3_svcmgr_handover(
     vfsd_service_ep: u64,
     memmgr_service_ep: u64,
     system_root_cap: u64,
-    log_ep: u64,
+    (log_ep, log_handover_ep): (u64, u64),
     thread_caps: ServiceThreadCaps,
     ipc_buf: *mut u64,
     init_logd_thread_cap: u64,
@@ -1914,7 +1919,7 @@ pub fn phase3_svcmgr_handover(
     // Serve svcmgr its handover endowment: the CAPS rounds carry svcmgr's own
     // endpoints plus the source caps (rootfs root, devmgr registry, the five
     // vfsd SENDs, the EntropyControl source, the PmuControl source, memmgr's
-    // swap authority), then one round per
+    // swap and hold authorities, the log handover SEND), then one round per
     // init-bootstrapped substrate service carries that service's (name,
     // thread_cap, observer) for death-supervision binding, and the terminal
     // round carries the reserved log-sink sources. svcmgr drains it all in `bootstrap_caps`, publishes
@@ -1927,6 +1932,8 @@ pub fn phase3_svcmgr_handover(
     // (vfsd's synthetic root): vfsd self-mounts root, so there is no
     // per-mount fatfs cap to publish.
     let master_log_source = syscall::cap_derive(log_ep, syscall::RIGHTS_ALL).unwrap_or(0);
+    let log_handover_source =
+        syscall::cap_derive(log_handover_ep, syscall::RIGHTS_EP_SEND).unwrap_or(0);
     // Badge-0 `SEND|GRANT` source on procmgr's service endpoint; svcmgr mints
     // logd's `DEATH_EQ_AUTHORITY` `SEND|GRANT` cap from it, and a
     // `debug_authority = yes` service's `DEBUG_AUTHORITY` cap. `GRANT` because
@@ -1948,6 +1955,7 @@ pub fn phase3_svcmgr_handover(
         vfsd_service_ep,
         memmgr_service_ep,
         master_log_source,
+        log_handover_source,
         procmgr_death_auth_source,
         entropy_root: crate::find_cap_by_type(info, CapType::EntropyControl).unwrap_or(0),
         pmu_root: crate::find_cap_by_type(info, CapType::PmuControl).unwrap_or(0),
@@ -1982,6 +1990,9 @@ pub fn phase3_svcmgr_handover(
     // reap unarmed, so it is skipped then.
     if svcmgr_endowed
     {
+        // Real-logd serves the log endpoint soon after the call, and it is no
+        // server init's exit may wait for.
+        crate::logging::set_no_wait();
         send_handover_complete(svcmgr_service_ep, ipc_buf);
     }
     else

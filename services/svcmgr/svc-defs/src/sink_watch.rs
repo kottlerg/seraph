@@ -77,12 +77,13 @@ const SINK_START_CAP_NS: u64 = SINK_START_CAP_MS * NS_PER_MS;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind
 {
-    /// The first launch, from the reconciliation; its round carries a
-    /// handover source.
+    /// The first launch, from the reconciliation, before which no instance can
+    /// have released init-logd; its round carries a handover source.
     Launch,
-    /// A restart whose round carries a handover source: procmgr had not yet
-    /// reported init reaped, so init-logd may still serve the log endpoint
-    /// ([`InitLogd`] says whether it is certain to).
+    /// A restart before procmgr has reported init reaped: init-logd may still
+    /// serve the log endpoint ([`InitLogd`] says whether it is certain to), so
+    /// the round carries a handover source, unless init-logd has already
+    /// exited and so revoked the one svcmgr mints it from.
     HandoverRestart,
     /// A restart whose round carries no handover source: nobody receives on
     /// the log endpoint until the instance's gate opens. The only kind whose
@@ -107,9 +108,11 @@ impl Kind
         }
     }
 
-    /// Whether an instance of this kind is given a handover source: every
-    /// kind but [`Kind::Restart`], whose instance is the log endpoint's only
-    /// possible receiver and takes nothing before its gate opens.
+    /// Whether an instance of this kind is given a handover source when
+    /// init-logd still serves: every kind but [`Kind::Restart`], whose instance
+    /// is the log endpoint's only possible receiver and takes nothing before
+    /// its gate opens. A [`Kind::HandoverRestart`] after init-logd's exit has
+    /// none, so true alone does not say that a handover follows.
     #[must_use]
     pub const fn has_handover_source(self) -> bool
     {
@@ -281,6 +284,20 @@ pub const fn not_destroyed_lines(kill: KillLines) -> KillLines
     }
 }
 
+/// The most lines svcmgr logs at a log-sink instance's gate: the held lines
+/// ([`crate::held_lines::HELD_LINES_MAX`]), `service restarted`, and the open
+/// line ([`OpenLine`]). The log sender's queue drops the newest line when it is
+/// full, and a queue filled while no log sink received is still full when the
+/// gate opens, so svcmgr first asks it for room for this many
+/// (`std::os::seraph::log::queue_takes`).
+pub const GATE_LINES_MAX: usize = crate::held_lines::HELD_LINES_MAX + 2;
+
+/// How long, in milliseconds, svcmgr waits before it asks the log sender's
+/// queue again for room for the lines it owes at an open gate
+/// ([`GATE_LINES_MAX`]). A tuning bound: an instance that serves empties the
+/// queue in less, and the main loop wakes for it only while lines are owed.
+pub const GATE_LINES_RETRY_MS: u64 = 100;
+
 /// The last step of its start a log-sink instance is known to have reached.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Reached
@@ -331,25 +348,6 @@ pub enum Watch
     /// the open Notification, pass its bits to [`SinkStart::on_bits`], then
     /// call [`SinkStart::due`].
     Due,
-}
-
-impl Watch
-{
-    /// The time, in milliseconds, svcmgr gives one of its log calls under this
-    /// watch (`std::os::seraph::with_call_deadline`): what is left to the
-    /// watch's next deadline, 0 once it is due, so no line svcmgr writes to an
-    /// instance whose gate stays closed holds its main loop past the report or
-    /// the kill; `None` when the watch is idle, which bounds nothing.
-    #[must_use]
-    pub const fn call_bound_ms(self) -> Option<u64>
-    {
-        match self
-        {
-            Self::Idle => None,
-            Self::Wait { ms } => Some(ms),
-            Self::Due => Some(0),
-        }
-    }
 }
 
 /// What a deadline that passed owes ([`SinkStart::due`]).
@@ -637,6 +635,17 @@ pub struct SinkStart
     /// svcmgr holds no open Notification, so it reads none of the
     /// instance's steps after its round ([`SinkStart::without_steps`]).
     steps_unread: bool,
+    /// Whether svcmgr logged the lines it writes at the gate.
+    gate_lines: GateLines,
+}
+
+/// The lines svcmgr logs once a log-sink instance's gate is open
+/// ([`SinkStart::gate_lines_owed`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GateLines
+{
+    Unwritten,
+    Logged,
 }
 
 /// The later of `last` and `at`, `last` when `at` is `None`.
@@ -677,6 +686,7 @@ impl SinkStart
             reported: false,
             killed: false,
             steps_unread: false,
+            gate_lines: GateLines::Unwritten,
         }
     }
 
@@ -705,29 +715,12 @@ impl SinkStart
     /// starts, up to its owner step: init-logd, for an instance with a
     /// handover source ([`Kind::has_handover_source`]) started while
     /// init-logd served ([`InitLogd::Serves`]). Otherwise a line svcmgr logs
-    /// before the instance's gate may go to an endpoint no one drains. Past its
-    /// owner step even such an instance's handover may have released
-    /// init-logd, so svcmgr bounds every log call before the gate
-    /// ([`SinkStart::log_call_bound_ms`]).
+    /// before the instance's gate may have no receiver until the gate opens, and
+    /// waits in the log sender's queue, where svcmgr can no longer print it.
     #[must_use]
     pub const fn receives_before_gate(&self) -> bool
     {
         self.kind.has_handover_source() && matches!(self.init_logd, InitLogd::Serves)
-    }
-
-    /// The time, in milliseconds, svcmgr gives one of its log calls at `now_ns`
-    /// while it watches this start (`std::os::seraph::with_call_deadline`):
-    /// [`Watch::call_bound_ms`] of [`SinkStart::poll`], for every start whose
-    /// gate is closed. One with a receiver beside it
-    /// ([`SinkStart::receives_before_gate`]) is bounded too, since past its
-    /// owner step its handover may have released init-logd, which svcmgr may
-    /// not yet have read; before it, init-logd answers at once and the bound
-    /// costs nothing. `None` once the gate is open or the kill taken, so the
-    /// kill's own lines are bounded by the kill alone.
-    #[must_use]
-    pub const fn log_call_bound_ms(&self, now_ns: u64) -> Option<u64>
-    {
-        self.poll(now_ns).call_bound_ms()
     }
 
     /// svcmgr served the instance's bootstrap round at `now_ns`.
@@ -758,6 +751,23 @@ impl SinkStart
             return true;
         }
         false
+    }
+
+    /// Whether svcmgr still owes the lines it logs once the gate is open: the
+    /// held lines, when it has not written them yet, and the open line. They
+    /// are owed from the read of the gate bit until
+    /// [`SinkStart::gate_lines_logged`], since svcmgr logs them only when its
+    /// log sender's queue has room for all of them ([`GATE_LINES_MAX`]).
+    #[must_use]
+    pub const fn gate_lines_owed(&self) -> bool
+    {
+        self.gate_ns.is_some() && matches!(self.gate_lines, GateLines::Unwritten)
+    }
+
+    /// svcmgr logged the lines it owed at the gate.
+    pub const fn gate_lines_logged(&mut self)
+    {
+        self.gate_lines = GateLines::Logged;
     }
 
     /// The last step the instance is known to have reached.
@@ -1205,13 +1215,11 @@ mod tests
         );
     }
 
-    // The defect caught (PR #2020's review): svcmgr logged a restarted
-    // instance's held lines at its round, to an instance that takes nothing
-    // before its gate, so they timed out after the log client's first-call
-    // bound (5000 ms) and were dropped, and a gate that opened after that and
-    // before the report's bound got no report: the lines reached neither logd
-    // nor the serial driver. They are now owed until the gate, whenever it
-    // opens before the report, and taken there once.
+    // The defect caught (PR #2020's review): a restarted instance's held lines
+    // logged at its round, to an instance that takes nothing before its gate,
+    // where the report and the kill can no longer print them. They are owed
+    // until the gate, whenever it opens before the report, and taken there
+    // once.
     #[test]
     fn a_gate_before_the_report_takes_the_owed_lines_once()
     {
@@ -1748,51 +1756,29 @@ mod tests
             + WORST_CREATE_MS
     }
 
+    // Defect caught: the lines svcmgr logs at the gate given up when the log
+    // sender's queue has no room at the read that opened it, owed before it,
+    // which arms a timer for a gate still closed, or logged twice.
+    #[test]
+    fn the_gate_s_lines_are_owed_from_the_gate_until_they_are_logged()
+    {
+        let mut start = SinkStart::new(Kind::Restart, InitLogd::MayBeReleased, 0);
+        start.round_served(MS);
+        assert!(!start.on_bits(OWNER_STARTED | CONSOLE_WRITERS_OPEN, 2 * MS));
+        assert!(!start.gate_lines_owed());
+        assert!(start.on_bits(GATE_OPEN, 3 * MS));
+        assert!(start.gate_lines_owed());
+        assert!(!start.on_bits(GATE_OPEN, 4 * MS));
+        assert!(start.gate_lines_owed(), "a later read keeps them owed");
+        start.gate_lines_logged();
+        assert!(!start.gate_lines_owed());
+        assert!(!start.on_bits(GATE_OPEN, 5 * MS));
+        assert!(!start.gate_lines_owed());
+    }
+
     // A hang that persists is ended down by the restart budget only when
     // `RESTART_BURST` kills fit in one window: otherwise the window reopens
     // between kills and the hung instance is restarted for good.
-    // svcmgr makes each log call under the watch's next deadline, so none
-    // outlasts the report or the kill: the count below holds whatever svcmgr
-    // logs before the gate.
-    #[test]
-    fn a_log_call_under_the_watch_gets_the_time_left_to_its_deadline()
-    {
-        assert_eq!(Watch::Idle.call_bound_ms(), None);
-        assert_eq!(Watch::Wait { ms: 1 }.call_bound_ms(), Some(1));
-        assert_eq!(Watch::Wait { ms: 7_999 }.call_bound_ms(), Some(7_999));
-        assert_eq!(Watch::Due.call_bound_ms(), Some(0));
-    }
-
-    // Defect caught: an instance init-logd stood beside at its start got no
-    // bound on svcmgr's log calls, but past its owner step its handover can
-    // release init-logd, so a line svcmgr logged while it hung before its gate
-    // waited out LOG_CALL_TIMEOUT_MS past the kill's deadline. Every start
-    // whose gate is closed bounds the calls; the kill's lines, written once
-    // the kill is taken, are not cut by it.
-    #[test]
-    fn every_start_bounds_svcmgrs_log_calls_until_its_gate()
-    {
-        let mut start = SinkStart::new(Kind::Launch, InitLogd::Serves, 0);
-        assert!(start.receives_before_gate());
-        start.round_served(MS);
-        assert!(!start.on_bits(OWNER_STARTED, 2 * MS));
-        let now = 3 * MS;
-        let Some(ms) = start.log_call_bound_ms(now)
-        else
-        {
-            panic!("no bound past the owner step");
-        };
-        assert!(ms > 0 && ms <= SINK_STEP_BOUND_MS, "{ms}");
-        let kill_ns = start.kill_deadline_ns().unwrap_or(0);
-        assert_eq!(start.log_call_bound_ms(kill_ns), Some(0));
-        assert!(matches!(start.due(kill_ns), Some(Due::Kill(_))));
-        assert_eq!(start.log_call_bound_ms(kill_ns), None);
-        let mut open = SinkStart::new(Kind::Launch, InitLogd::Serves, 0);
-        open.round_served(MS);
-        assert!(open.on_bits(OWNER_STARTED | CONSOLE_WRITERS_OPEN | GATE_OPEN, 2 * MS));
-        assert_eq!(open.log_call_bound_ms(3 * MS), None);
-    }
-
     #[test]
     fn restart_burst_kills_fit_in_one_restart_window()
     {

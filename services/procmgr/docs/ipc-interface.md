@@ -1486,7 +1486,7 @@ otherwise it reports `HELD` and keeps the page, which the endpoint still backs. 
 Two callers read it. svctest's `init_cspace_released` phase reads both words. svcmgr calls it on
 every restart of the log sink and relies on `data[0] = 1` being reported only after the reap has
 run, which procmgr runs only once both init threads, init-logd among them, have exited; until then
-svcmgr mints the restarted logd the handover SEND.
+svcmgr mints the restarted logd the handover SEND, which it can until init-logd exits.
 
 ---
 
@@ -2756,7 +2756,7 @@ staged caps and gives the opener's root back its open install.
 | Code | Name | Meaning |
 |---|---|---|
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: no view installer, or a data word or cap count out of bounds |
-| 7 | `INVALID_ARGUMENT` | The round's layout does not hold (an unknown round, flags past `VIEW_FLAGS`, a cap count other than the flags', a named round `unpack_named` refuses, a word or cap on `COMMIT` or `ABORT`, a cap of 0, which the kernel delivers for a cap a revoke freed in transfer), or cap[0] is no process, launcher or job-control handle on procmgr's endpoint |
+| 7 | `INVALID_ARGUMENT` | The round's layout does not hold (an unknown round, flags past `VIEW_FLAGS`, a cap count other than the flags', a named round `unpack_named` refuses, a word or cap on `COMMIT` or `ABORT`, a cap of 0, which names no capability and which neither a builder writes nor the kernel delivers), or cap[0] is no process, launcher or job-control handle on procmgr's endpoint |
 | 4 | `INVALID_BADGE` | The installer's root, or the child, names no live process, or one a destroy has begun on |
 | 5 | `ALREADY_STARTED` | The child has started |
 | 13 | `UNAUTHORIZED` | Neither `CREATE_FROM_APP` nor `CREATE_UNSEALED` made the child, or it is neither the installer's root nor below it in the process tree |
@@ -2814,13 +2814,14 @@ every one of them.
 The request gate admits it on a session creator with the right, one or two data words and one or two
 caps, and `procmgr_labels::TreeRound::decode` reads the round: one word and one cap, or, for
 `TREE_LOG_SOURCE`, two words with one cap for the system's source and two for a session's. It
-refuses a round one of whose caps is null, as the kernel delivers a cap a revoke freed in transfer,
-so procmgr stages no log source that names nothing. procmgr deletes cap[0] whatever the outcome, and
-cap[1] on a refusal. The holder configures only a process its own session creator created: the
-process's parent is the holder, the process badge the creator's identity names, and the create was
-made on the creator. A start ends the configuration, and no round follows it. Since procmgr refuses
-the start `LOG_SOURCE_UNSET` until a commit applied a log source, and a commit applies all that is
-staged, a start drops no staged round, and a refused start leaves the staged rounds to be committed.
+refuses a round one of whose caps is 0, which names no capability and which the kernel never
+delivers (a transfer moves every cap of a message or none), so procmgr stages no log source that
+names nothing. procmgr deletes cap[0] whatever the outcome, and cap[1] on a refusal. The holder
+configures only a process its own session creator created: the process's parent is the holder, the
+process badge the creator's identity names, and the create was made on the creator. A start ends the
+configuration, and no round follows it. Since procmgr refuses the start `LOG_SOURCE_UNSET` until a
+commit applied a log source, and a commit applies all that is staged, a start drops no staged round,
+and a refused start leaves the staged rounds to be committed.
 
 **Reply (success):** `SUCCESS`. A commit that applies the job-root mark carries cap[0], the
 process's job root (§ Job root), minted under procmgr's table lock before the commit applies, so a

@@ -10,6 +10,13 @@
 //! The gate phase checks that timed's request gate refuses a request of the
 //! wrong shape, before the restart phases.
 //!
+//! The RTC answer phase starts instances of timed of its own, as svcmgr
+//! starts the system's, and serves them as devmgr and as the RTC driver. The
+//! first driver never receives timed's read, and timed must serve all the
+//! same, without a wall clock; the second answers with a capability its
+//! protocol does not carry, which timed must take as no answer; the third
+//! answers as the protocol says, and timed must serve its time.
+//!
 //! The RTC restart phase kills the RTC driver through the debug authority,
 //! with a fault at an unmapped address, and waits for devmgr's restart of
 //! it, which devmgr serves at the `rtc` class's next ordinal
@@ -61,7 +68,10 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ipc::gate::BadgeLayout;
-use ipc::{IpcMessage, procmgr_errors, procmgr_labels, timed_labels};
+use ipc::{
+    IpcMessage, devmgr_errors, devmgr_labels, procmgr_errors, procmgr_labels, rtc_errors,
+    rtc_labels, timed_errors, timed_labels,
+};
 
 use crate::arch::current::RTC_DRIVER_NAME;
 use crate::bootstrap::Caps;
@@ -88,6 +98,10 @@ pub fn phases() -> &'static [Phase]
         Phase {
             name: "timed_gate",
             run: timed_gate_phase,
+        },
+        Phase {
+            name: "timed_rtc_answer",
+            run: timed_rtc_answer_phase,
         },
         Phase {
             name: "rtc_create_retry",
@@ -147,6 +161,264 @@ fn timed_gate_phase(caps: &Caps)
     through(stop).refuses_wrong_kind(timed_labels::GET_WALL_TIME);
     let _ = syscall::cap_delete(stop);
     let _ = syscall::cap_delete(public);
+}
+
+/// timed's binary, which the RTC answer phase starts.
+const TIMED_BINARY: &str = "/system/services/timed";
+
+/// The bound on each step of the RTC answer phase: timed's requests, and its
+/// answer, which comes once its own bound on the driver's (5 s) has passed. A
+/// test wait bound.
+const STEP_BOUND_MS: u32 = 30_000;
+
+/// The RTC answer phase's name.
+const RTC_ANSWER: &str = "timed_rtc_answer";
+
+/// The badge of every SEND the RTC answer phase gives its timed.
+const OWN_BADGE: u64 = 1;
+
+/// How the driver of the RTC answer phase takes timed's read of the clock.
+#[derive(Clone, Copy, Debug)]
+enum RtcAnswer
+{
+    /// It never receives it.
+    Silent,
+    /// The time, with a capability beside it.
+    ExtraCap,
+    /// The time.
+    Time,
+}
+
+/// The time the RTC answer phase's driver gives, in microseconds since the
+/// Unix epoch.
+const OWN_RTC_US: u64 = SYSTEM_TIME_AFTER_2024_SECS * 1_000_000;
+
+/// timed serves whatever the RTC driver answers, and serves a wall clock only
+/// from an answer the protocol allows (see the module documentation).
+fn timed_rtc_answer_phase(_: &Caps)
+{
+    for (answer, serves) in [
+        (RtcAnswer::Silent, false),
+        (RtcAnswer::ExtraCap, false),
+        (RtcAnswer::Time, true),
+    ]
+    {
+        let began = Instant::now();
+        let reply = own_timed_reply(answer);
+        if serves
+        {
+            assert_eq!(
+                (reply.label, reply.word_count()),
+                (timed_errors::SUCCESS, 1),
+                "{RTC_ANSWER}: {answer:?}: timed serves no wall clock"
+            );
+            // timed's offset is from the midpoint of its read, so its time is
+            // up to half the read's round trip under the driver's, and past
+            // it by the time since.
+            let us = reply.word(0);
+            assert!(
+                Duration::from_micros(us.abs_diff(OWN_RTC_US)) <= RESTART_TIMEOUT,
+                "{RTC_ANSWER}: {answer:?}: timed gives {us} us for the driver's {OWN_RTC_US} us"
+            );
+        }
+        else
+        {
+            assert_eq!(
+                reply.label,
+                timed_errors::WALL_CLOCK_UNAVAILABLE,
+                "{RTC_ANSWER}: {answer:?}: timed took no answer of its driver for one"
+            );
+        }
+        std::os::seraph::log!(
+            "{RTC_ANSWER}: {answer:?} answered {:#x} after {} ms",
+            reply.label,
+            began.elapsed().as_millis()
+        );
+    }
+}
+
+/// A timed the RTC answer phase started, and the endpoints it is served on:
+/// the phase is its creator, its devmgr and its RTC driver, and receives on
+/// each as the holder of the endpoint.
+struct OwnTimed
+{
+    /// Its process handle.
+    process: u64,
+    /// Its main thread.
+    thread: u64,
+    /// Its creator endpoint.
+    creator: u64,
+    /// Its service endpoint, on which timed receives.
+    service: u64,
+    /// The `rtc` class's endpoint.
+    class: u64,
+    /// The RTC driver's endpoint.
+    driver: u64,
+}
+
+/// A SEND on `endpoint` carrying `rights`, badged [`OWN_BADGE`].
+fn own_send(endpoint: u64, rights: u64) -> u64
+{
+    syscall::cap_derive_badge(endpoint, rights, OWN_BADGE)
+        .unwrap_or_else(|e| panic!("{RTC_ANSWER}: deriving a SEND failed ({e})"))
+}
+
+/// Start a timed of the phase's own and serve its bootstrap round.
+fn start_own_timed() -> OwnTimed
+{
+    let endpoint = || {
+        std::os::seraph::create_endpoint()
+            .unwrap_or_else(|| panic!("{RTC_ANSWER}: endpoint creation failed"))
+    };
+    let (creator, service, class, driver) = (endpoint(), endpoint(), endpoint(), endpoint());
+    let (process, thread) = start_timed(own_send(creator, syscall::RIGHTS_EP_SEND), RTC_ANSWER);
+    let receive = syscall::cap_derive(service, syscall::RIGHTS_ALL)
+        .unwrap_or_else(|e| panic!("{RTC_ANSWER}: deriving the service endpoint failed ({e})"));
+    // SAFETY: the buffer is this thread's registered IPC buffer page.
+    unsafe {
+        ipc::bootstrap::serve_round_watched(
+            creator,
+            OWN_BADGE,
+            std::os::seraph::current_ipc_buf(),
+            true,
+            &[receive, own_send(class, syscall::RIGHTS_EP_SEND_GRANT)],
+            &[0b11],
+            ipc::bootstrap::WATCH_POLL_MS,
+            || ipc::bootstrap::thread_cap_death(thread),
+        )
+    }
+    .unwrap_or_else(|failure| panic!("{RTC_ANSWER}: timed's bootstrap ({failure:?})"));
+    OwnTimed {
+        process,
+        thread,
+        creator,
+        service,
+        class,
+        driver,
+    }
+}
+
+/// Take timed's next request on `endpoint`, which must be `label`, and answer
+/// it with `reply`.
+fn answer_own_timed(endpoint: u64, label: u64, reply: &IpcMessage)
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+    let request = unsafe { ipc::ipc_recv_timeout(endpoint, ipc_buf, STEP_BOUND_MS.into()) }
+        .unwrap_or_else(|e| panic!("{RTC_ANSWER}: no request {label:#x} from timed ({e})"));
+    assert_eq!(request.label, label, "{RTC_ANSWER}: timed's request");
+    // SAFETY: as above.
+    unsafe { ipc::ipc_reply(reply, ipc_buf) }
+        .unwrap_or_else(|e| panic!("{RTC_ANSWER}: the reply to {label:#x} failed ({e})"));
+}
+
+/// Serve `own`, as devmgr, a driver of the `rtc` class, and, as that driver,
+/// its read of the clock as `answer` says.
+fn serve_own_clock(own: &OwnTimed, answer: RtcAnswer)
+{
+    let served = IpcMessage::builder(devmgr_errors::SUCCESS)
+        .cap(own_send(own.driver, syscall::RIGHTS_EP_SEND_GRANT))
+        .build();
+    answer_own_timed(own.class, devmgr_labels::QUERY_DEVICE, &served);
+    let time = IpcMessage::builder(rtc_errors::SUCCESS).word(0, OWN_RTC_US);
+    let read = match answer
+    {
+        RtcAnswer::Silent => None,
+        RtcAnswer::ExtraCap => Some(time.cap(own_send(own.driver, syscall::RIGHTS_EP_SEND))),
+        RtcAnswer::Time => Some(time),
+    };
+    if let Some(read) = read
+    {
+        answer_own_timed(own.driver, rtc_labels::RTC_GET_EPOCH_TIME, &read.build());
+    }
+}
+
+/// Start a timed whose `rtc` class serves a driver that answers as `answer`
+/// says, give its reply to a `GET_WALL_TIME`, and destroy it.
+fn own_timed_reply(answer: RtcAnswer) -> IpcMessage
+{
+    let own = start_own_timed();
+    serve_own_clock(&own, answer);
+    let client = own_send(own.service, syscall::RIGHTS_EP_SEND);
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let request = IpcMessage::new(timed_labels::GET_WALL_TIME);
+    // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+    let reply = unsafe { ipc::ipc_call_timeout(client, &request, ipc_buf, STEP_BOUND_MS) }
+        .unwrap_or_else(|e| panic!("{RTC_ANSWER}: {answer:?}: timed does not serve, err={e}"));
+    let _ = syscall::cap_delete(client);
+    destroy_own_timed(&own);
+    reply
+}
+
+/// Destroy `own` and delete its capabilities.
+fn destroy_own_timed(own: &OwnTimed)
+{
+    // SAFETY: the buffer is this thread's registered IPC buffer page.
+    let destroyed = unsafe {
+        ipc::ipc_call(
+            own.process,
+            &IpcMessage::new(procmgr_labels::DESTROY_PROCESS),
+            std::os::seraph::current_ipc_buf(),
+        )
+    };
+    assert!(
+        matches!(destroyed, Ok(ref r) if r.label == procmgr_errors::SUCCESS),
+        "{RTC_ANSWER}: DESTROY_PROCESS of timed failed"
+    );
+    for cap in [
+        own.thread,
+        own.process,
+        own.creator,
+        own.service,
+        own.class,
+        own.driver,
+    ]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+}
+
+/// Create a timed whose creator endpoint is `creator`, a SEND, and start it:
+/// its process handle and its main thread's.
+fn start_timed(creator: u64, phase: &str) -> (u64, u64)
+{
+    let (file, size) =
+        std::os::seraph::namespace_lookup_file(std::os::seraph::root_dir_cap(), TIMED_BINARY)
+            .unwrap_or_else(|e| panic!("{phase}: lookup of {TIMED_BINARY} failed ({e})"));
+    let reply = super::procmgr::create_call(
+        std::os::seraph::startup_info().procmgr_endpoint,
+        procmgr_labels::CREATE_FROM_FILE,
+        &[size],
+        TIMED_BINARY,
+        &[file, creator],
+    )
+    .unwrap_or_else(|e| panic!("{phase}: CREATE_FROM_FILE failed, err={e}"));
+    assert_eq!(
+        reply.label,
+        procmgr_errors::SUCCESS,
+        "{phase}: CREATE_FROM_FILE of timed"
+    );
+    let &[process, thread] = reply.caps()
+    else
+    {
+        panic!(
+            "{phase}: CREATE_FROM_FILE replied {} caps",
+            reply.caps().len()
+        );
+    };
+    // SAFETY: the buffer is this thread's registered IPC buffer page.
+    let started = unsafe {
+        ipc::ipc_call(
+            process,
+            &IpcMessage::new(procmgr_labels::START_PROCESS),
+            std::os::seraph::current_ipc_buf(),
+        )
+    };
+    assert!(
+        matches!(started, Ok(ref r) if r.label == procmgr_errors::SUCCESS),
+        "{phase}: START_PROCESS of timed failed"
+    );
+    (process, thread)
 }
 
 pub fn system_time_phase(_: &Caps)

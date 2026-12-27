@@ -5,14 +5,15 @@ Wire format for the one-shot init-logd → real-logd state transfer.
 svcmgr launches and supervises real-logd, minting its bootstrap caps
 from the reserved log-sink sources init endows (see
 [`services/svcmgr/docs/service-definitions.md`](../../svcmgr/docs/service-definitions.md)).
-On its **first launch**, real-logd holds a single-use SEND cap on the
-master log endpoint (bootstrap `cap[1]`, unbadged) and calls
-`log_labels::HANDOVER_PULL` repeatedly on it. Init-logd's request gate
-(`ipc::init_log::TABLE`) admits the two handover labels only on an
-unbadged SEND and refuses them on a log sender's badged one (§ Answers
-before the release), so no sender can pull the drain or end init-logd.
-procmgr and svcmgr hold an unbadged SEND too, to mint the badged ones
-from, and are trusted not to send the two labels.
+On its **first launch**, real-logd holds a single-use SEND cap on
+init-logd's handover endpoint (bootstrap `cap[1]`, unbadged) and calls
+`log_labels::HANDOVER_PULL` repeatedly on it. The handover endpoint is the
+handover's alone: init creates it beside the master log endpoint, and only
+init and svcmgr, which mints real-logd's SEND from the source init endows,
+hold a capability on it. On the master log endpoint the two handover labels
+are unknown labels (§ Answers before the release), so no log sender can
+pull the drain or end init-logd, and neither can procmgr or svcmgr through
+the unbadged SENDs they mint the badged ones from.
 Init-logd's receive loop,
 on seeing the label, replies one chunk at a time until its captured
 state is drained (`DONE`). Real-logd then issues
@@ -23,14 +24,15 @@ remain valid because the kernel endpoint object is unchanged across the
 transition.
 
 Termination is deliberately decoupled from the data drain. The drain is a
-multi-chunk lockstep over a shared, multi-sender endpoint; a kernel IPC
-rendezvous race can drop one chunk under SMP. If `DONE` were the exit
-trigger, such a drop would leave init-logd running forever, which blocks
+multi-chunk lockstep, and any one of its calls can fail or run out of its
+bound. If `DONE` were the exit
+trigger, such a loss would leave init-logd running forever, which blocks
 procmgr's reap of init's memory caps and breaks the all-RAM-accounted identity.
 Gating exit on the retried `HANDOVER_RELEASE` instead means a dropped data
 chunk costs at most some unrecovered history.
 
-Init-logd keeps serving every other sender while the drain runs, so a
+Init-logd serves the senders again whenever real-logd's calls stop
+([§ Waiting for real-logd](#waiting-for-real-logd)), so a
 sender can register or change its display name after init-logd has sent
 that sender's slot. Each sender registers its name once, at startup; a name
 lost there would reach real-logd only when real-logd refuses the sender's next
@@ -45,8 +47,10 @@ svcmgr asks procmgr `QUERY_INIT_REAP`. While procmgr does not report init reaped
 follows init-logd's exit), or the query fails, the restart's round is the first launch's,
 `cap[1]` included, and the restarted logd pulls init-logd's history and releases it as the first
 launch would have; the pull continues init-logd's drain where a dead instance left it, so history
-that instance already pulled is not resent. Once procmgr reports init reaped, svcmgr mints
-`cap[1] = 0`: there is no handover source. A restarted logd
+that instance already pulled is not resent. Init-logd revokes every capability on the handover
+endpoint as it exits, svcmgr's source among them, so a restart between its exit and the reap mints
+no SEND, and `cap[1]` is 0. Once procmgr reports init reaped, svcmgr mints `cap[1] = 0` and deletes
+its source: there is no handover source. A restarted logd
 minted `cap[1] = 0` skips the pull entirely (guarded on a non-zero
 `cap[1]`) and serves a fresh table on the same endpoint object — svcmgr holds the master-log source
 for the system's life, so the restarted logd's RECV re-attaches to the
@@ -65,7 +69,7 @@ under the sender's name ([`ipc-interface.md`](ipc-interface.md)
 ## Startup ordering
 
 logd makes its bootstrap request to svcmgr before any other call, its `DECLARE_NO_CORE` to procmgr
-included. svcmgr's only thread waits for that request, until the instance's kill deadline
+included. svcmgr's main thread waits for that request, until the instance's kill deadline
 ([svcmgr restart protocol](../../svcmgr/docs/restart-protocol.md#hung-log-sink) § Hung log sink),
 so the wait depends on logd's runtime start alone, never on another service's answer.
 
@@ -125,9 +129,8 @@ clients). A signal never blocks, so logd waits on svcmgr at no step.
   `label = DONE (1)` on the terminal data chunk. `DONE` means only
   "no more data" — it does **not** terminate init-logd.
 * Release: `IpcMessage::new(HANDOVER_RELEASE)`. Empty payload, no caps.
-  Reply: `label = RELEASE_ACK (0)` — init-logd sets its internal
-  `HANDOVER_COMPLETE` flag and self-terminates on its next receive-loop
-  iteration — or `label = RELEASE_PENDING (1)`, by which init-logd defers
+  Reply: `label = RELEASE_ACK (0)` — init-logd exits its thread
+  once it has sent this reply — or `label = RELEASE_PENDING (1)`, by which init-logd defers
   the release and keeps serving (see
   [Deferred releases](#deferred-releases)).
   Real-logd retries a release whose call fails, for up to
@@ -135,7 +138,7 @@ clients). A signal never blocks, so logd waits on svcmgr at no step.
   (see [Termination](#termination)).
 * Every handover call, pull and release, is bounded by `HANDOVER_CALL_TIMEOUT_MS` (1000 ms),
   the wait for a receiver and for the reply together.
-* A pull or a release on a badged SEND, or with a data word or a
+* A pull or a release on the master log endpoint, on a badged SEND, or with a data word or a
   capability, is refused by init-logd's request gate (§ Answers before the release), whose reply is
   neither a chunk's status nor a release's.
 
@@ -146,6 +149,67 @@ convention
 ([`ipc-interface.md`](ipc-interface.md) § Levels). Real-logd masks the
 bottom 16 bits to extract the status code.
 
+## Waiting for real-logd
+
+Init-logd's one thread waits on a wait set of three members: the master log endpoint, the handover
+endpoint, and the kernel log's notification. The wait set gives each ready member its turn
+([kernel IPC internals](../../../core/kernel/docs/ipc-internals.md)), so real-logd's first call
+waits for at most one sender's message and one read of the kernel log, however many senders wait on
+the master endpoint, and what each of those writes to the console is bounded
+([§ Console budget](#console-budget)).
+
+After each handover call it answers, init-logd receives on the handover endpoint alone, until the
+next call or for `HANDOVER_HOLD_MS` (500 ms). No call of the drain after the first therefore waits
+for a sender at all; the senders' messages wait in the master endpoint's queue meanwhile, and
+real-logd takes them once its gate opens. When no call comes within the hold, real-logd has died in
+the drain, or waits in it on a service that waits on a log call of its own; init-logd then serves
+its wait set again, which ends such a wait, and the next handover call starts the hold again.
+
+real-logd waits, during the drain, on memmgr alone, for the memory of its slot table and its
+history, and memmgr makes no log call. It registers with procmgr and starts its owner thread before
+the first pull (§ Startup ordering). No healthy handover therefore runs into the hold's end, which
+bounds what a change to either could cost: one hold for each call real-logd makes to such a
+service, within the kill deadline svcmgr gives the instance.
+
+## Console budget
+
+Init-logd writes each byte to a polled UART on the thread that takes every sender's messages, so the
+bytes one message makes it write are every other sender's wait. A sender chooses them: a message of
+512 newlines would be 512 prefixed lines. Three rules bound them, each in bytes, so what they leave
+out depends on what a sender sends and never on the load of the host
+([`console.rs`](../../init/sender-table/src/console.rs), host-tested):
+
+- An empty line is neither written nor recorded.
+- The text lines of one message take at most `MESSAGE_CONSOLE_BYTES` of the console, room for a full
+  message of the longest lines with every byte escaped. The lines past it are left off the console
+  and stay in the history, so real-logd serves them, and init-logd counts them in a `WARN` line of
+  its own once the sender's budget allows (`badge=<badge>: <n> lines left off the console, past its
+  bounds`), and those no such line has counted in one before its last line.
+- A sender may write `BURST_BYTES` (16 KiB) ahead of a refill of one byte each `US_PER_BYTE` (174
+  µs, two byte times at 115200 baud). Init-logd refuses a line message of a sender past it with
+  `WINDOW_FULL`, consumes nothing of it, and gives in `data[0]` the milliseconds after which to send
+  it again, as logd does to a sender past its hold window ([ipc-interface.md](ipc-interface.md) §
+  Hold window). A name registered past it is taken, and its line left off and counted as above.
+
+The times below were measured on debug builds at 4 CPUs under QEMU, whose UART takes a byte as soon
+as the guest writes it and keeps no baud rate. The flood is the
+[initflood](../../fixtures/service-modes/README.md#initflood) fixture's sixteen threads, and the
+drain is from logd's `started; pulling init-logd handover state` to its `handover complete`.
+
+| Measured | x86_64 under KVM | riscv64 under TCG |
+|---|---|---|
+| A 512-byte message of control characters, 2096 console bytes | 66 to 74 ms | 7 to 13 ms |
+| A 512-byte message of blank lines | about 1 ms | under 8 ms |
+| The drain with no flood | 8 ms (22 slots, 115 entries) | 35 ms (22 slots, 109 entries) |
+| The drain beside the flood | 6 ms (31 slots, 182 entries) | 128 ms (31 slots, 66 entries) |
+
+A UART that keeps 115200 baud takes 87 µs a byte, so by computation the first of these messages
+takes it 0.18 s, which real-logd's first call waits for at most once.
+
+Each control character of a line is written as `\xNN`, as on logd's own console
+([sinks.md](sinks.md)). The kernel log is read once, at most 4096 bytes, between two turns of the
+wait set.
+
 ## Answers before the release
 
 Until it acknowledges the release, init-logd receives on the master log endpoint, so every client of
@@ -153,9 +217,10 @@ logd's interface can reach it: a sink that subscribes at its start, a flush befo
 power-off. It checks each request through the request gate
 ([IPC Design](../../../docs/ipc-design.md) § Request Contract) against `ipc::init_log::TABLE`
 before it reads it. The table holds logd's rows on the master endpoint (`log_labels::TABLE`,
-[ipc-interface.md](ipc-interface.md) § Request gate) and one for each handover label, which it
-admits on an unbadged SEND alone, with no data word and no capability. It reads badge 0 as a kind
-of its own, so no other label is served on such a SEND. A request logd would refuse is so refused
+[ipc-interface.md](ipc-interface.md) § Request gate). It reads badge 0 as a kind
+of its own, which no row admits, so no label is served on an unbadged SEND. The handover endpoint
+has a table of its own (`ipc::init_log::HANDOVER_TABLE`), of the two handover labels alone, each on
+an unbadged SEND, with no data word and no capability. A request logd would refuse is so refused
 here with the same reply, `REQUEST_REFUSED` with the reason in `data[0]` and its capabilities
 deleted, `GET_LOG_CAP` as an unknown label, and only a sender logd makes a slot for gets one from
 init-logd, which the handover passes on: a stream label on the session minter's badge makes none.
@@ -322,47 +387,48 @@ the drain after a deferred release carries every count that rose since
 the last one. A `STREAM_REGISTER_NAME` that changes a slot's stored name after
 the header was sent may land behind the slot pass, so init-logd records
 the slot and sends it again as a further `SLOT` chunk ahead of the
-remaining history entries and before `DONE`. A name change that arrives
+remaining history entries and before `DONE`. A name change it takes
 after `DONE` and before `HANDOVER_RELEASE` is caught at the release:
 init-logd answers `RELEASE_PENDING`, keeps serving, and real-logd pulls
 again (receiving the recorded `SLOT` chunks, any history entries pushed
 since, the count pass, and `DONE`) before it repeats the release.
 
-Init-logd keeps taking the senders' lines between its `DONE` and the release, and a line it takes
-there is written to the console and pushed to the history ring after the drain has caught up, so
-no chunk of that drain carries it. The release is deferred for it the same way: while the ring holds
-an entry the drain has not sent (`HistoryRing::unread`), init-logd answers `RELEASE_PENDING`, and
-the further drain sends the entry before its `DONE`. Every line init-logd takes before the release
-it acknowledges is therefore in the history real-logd serves, except an entry the ring drops before
-the drain sends it (§ `LINE`), an entry whose chunk a failed pull carried (§ Failure modes), and
-the lines of a release the bound below forces.
+When the hold after its `DONE` runs out before the release comes ([§ Waiting for
+real-logd](#waiting-for-real-logd)), init-logd takes the senders' lines again, and a line it takes
+there is written to the console and pushed to the history ring after the drain has caught up, so no
+chunk of that drain carries it. The release is deferred for it the same way: while the ring holds an
+entry the drain has not sent (`HistoryRing::unread`), init-logd answers `RELEASE_PENDING`, and the
+further drain sends the entry before its `DONE`. Every line init-logd takes before the release it
+acknowledges is therefore in the history real-logd serves, except an entry the ring drops before the
+drain sends it (§ `LINE`), an entry whose chunk a failed pull carried (§ Failure modes), and the
+lines of a release the bound below forces.
 
 Init-logd defers at most `MAX_RELEASE_DEFERRALS` (8) releases, for names and entries together, and
 acknowledges the next one whatever is pending, so a sender that keeps renaming itself or logging
-cannot hold the handover open; real-logd makes at most `MAX_RELEASE_DEFERRALS + 1` pull-and-release
-rounds. An acknowledgement the bound forces with entries unsent leaves their lines on the console
-and in no history, and init-logd writes a `WARN` line counting them before its last line
-(`handover: <n> history entries not sent, the release acknowledged after 8 deferrals`).
+cannot hold the handover open however late real-logd's calls come; real-logd makes at most
+`MAX_RELEASE_DEFERRALS + 1` pull-and-release rounds. An acknowledgement the bound forces with
+entries unsent leaves their lines on the console and in no history, and init-logd writes a `WARN`
+line counting them before its last line (`handover: <n> history entries not sent, the release
+acknowledged after 8 deferrals`).
 
 ## Termination
 
-After the count pass's `OVERFLOW` chunk, init-logd replies `DONE` with no
-data words. `DONE` transfers no exit semantics;
-init-logd keeps serving. Real-logd, on seeing `DONE`, returns from its
-drain and issues `HANDOVER_RELEASE`, retrying a call that fails for up to
-`RELEASE_RETRY_BUDGET_US` (1 s) of wall-clock time until one is delivered (both
-steps run in [`handover::transfer`](../src/handover.rs)). The budget is time, not
-an attempt count, so load that slows each attempt does not shorten the window.
-On `RELEASE_ACK` init-logd writes its last line, replies, sets `HANDOVER_COMPLETE`, and its
-next loop iteration calls `sys_thread_exit`; on `RELEASE_PENDING` real-logd drains again and repeats
-the release, as the previous section describes. A call that runs out of
-`HANDOVER_CALL_TIMEOUT_MS` ends the drain as a failed call does; a restarted logd minted the SEND
-after init-logd exited but before procmgr's reap (its owner thread waits behind the gate, so no
-thread receives) ends its transfer with nothing pulled, after at most one bound
-on the pull and one on the release. A release that runs out may have been taken, and init-logd
-may have answered it, acknowledged or deferred, after the expiry, so real-logd does not take it as
-unreached: it drains again, and releases again if init-logd answers any call of that drain. An
-init-logd that exited on the release answers none, which ends the transfer after one bound more
+After the count pass's `OVERFLOW` chunk, init-logd replies `DONE` with no data words. `DONE`
+transfers no exit semantics; init-logd keeps serving. Real-logd, on seeing `DONE`, returns from its
+drain and issues `HANDOVER_RELEASE`, retrying a call that fails for up to `RELEASE_RETRY_BUDGET_US`
+(1 s) of wall-clock time until one is delivered (both steps run in
+[`handover::transfer`](../src/handover.rs)). The budget is time, not an attempt count, so load that
+slows each attempt does not shorten the window. On `RELEASE_ACK` init-logd writes its last line,
+replies, takes both endpoints out of its wait set, revokes every capability on the handover
+endpoint, and exits; on `RELEASE_PENDING` real-logd drains again and repeats the release, as the
+previous section describes. A call that runs out of `HANDOVER_CALL_TIMEOUT_MS` ends the drain as a
+failed call does. A restarted logd whose SEND svcmgr minted before init-logd's exit finds it
+revoked: its pull fails at once, and its release for the retry budget, and the transfer ends with
+nothing pulled. One svcmgr starts after that exit and before procmgr's reap is given no SEND, and
+serves at once. A release that runs out may have been taken, and init-logd may have answered it,
+acknowledged or deferred, after the expiry, so real-logd does not take it as unreached: it drains
+again, and releases again if init-logd answers any call of that drain. An init-logd that exited on
+the release answers none, and its pull fails at once, which ends the transfer
 ([`run_rounds`](../codec/src/handover.rs)).
 
 In-flight `STREAM_BYTES` and `STREAM_RECORD` sends from other processes queue at the kernel
@@ -371,16 +437,14 @@ loop.
 
 ## Kernel log
 
-init-logd is the kernel log's first reader
-([docs/console-model.md](../../../docs/console-model.md) item 3), and its history holds the
-kernel's lines under `LOG_BADGE_KERNEL` (3), which the drain sends as any slot's lines. The first
-`HANDOVER_PULL` ends that reading: before init-logd builds the first chunk it reads what the
-kernel holds, writes and records it, acknowledges it with an empty read, and unbinds its
-notification; it reads no more. A release with no pull before it (a pull the kernel dropped) ends
-the reading the same way, before init-logd counts the entries its drain has not sent, so the
-kernel's last lines defer that release as any unsent entry does
-([Deferred releases](#deferred-releases)). The history the
-drain sends therefore holds every kernel line init-logd wrote, and no line is written twice.
+init-logd is the kernel log's first reader ([docs/console-model.md](../../../docs/console-model.md)
+item 3), and its history holds the kernel's lines under `LOG_BADGE_KERNEL` (3), which the drain
+sends as any slot's lines. The first `HANDOVER_PULL` ends that reading: before init-logd builds the
+first chunk it acknowledges what it has written with an empty read, and unbinds its notification; it
+reads no more, so real-logd's call does not wait for lines the kernel holds, which real-logd writes
+itself. A release with no pull before it (a pull the kernel dropped) ends the reading the same way.
+The history the drain sends therefore holds every kernel line init-logd wrote, and no line is
+written twice.
 
 The records the kernel appends from then on wait in its ring. Once it holds the drained table,
 real-logd names the kernel's slot `kernel` and, through the `KernelLog` cap in its bootstrap slot
@@ -396,10 +460,13 @@ cleared when its notification was freed, and the new one's bind replaces any bin
 
 | Symptom | Cause | Recovery |
 |---|---|---|
-| `HANDOVER_PULL` IPC returns error mid-drain | A kernel IPC rendezvous race on the shared endpoint, or an invalid `log_ep_handover_send` | The drain returns; logd still issues `HANDOVER_RELEASE`. Init-logd defers it while its history holds entries the drain has not sent ([Deferred releases](#deferred-releases)), so real-logd pulls again and the drain goes on where it stopped; the chunk the failed call carried, when init-logd built it, is lost. When the deferrals run out first, the names of slots not yet sent reach real-logd when each sender's next message is refused for its name and the sender registers again ([`ipc-interface.md`](ipc-interface.md) § `stream_labels::STREAM_REGISTER_NAME`). |
+| `HANDOVER_PULL` IPC returns error mid-drain | The call was dropped, or an invalid `log_ep_handover_send` | The drain returns; logd still issues `HANDOVER_RELEASE`. Init-logd defers it while its history holds entries the drain has not sent ([Deferred releases](#deferred-releases)), so real-logd pulls again and the drain goes on where it stopped; the chunk the failed call carried, when init-logd built it, is lost. When the deferrals run out first, the names of slots not yet sent reach real-logd when each sender's next message is refused for its name and the sender registers again ([`ipc-interface.md`](ipc-interface.md) § `stream_labels::STREAM_REGISTER_NAME`). |
 | `HANDOVER_RELEASE` never delivered (logd never launches, or every instance dies before its release and svcmgr restarts none after the last) | No init-logd→logd channel exists | init-logd keeps serving and procmgr never reaps init; init's memory caps stay held until shutdown — a benign hold, not a wedge. procmgr does not force-stop init-logd (see [procmgr IPC interface](../../procmgr/docs/ipc-interface.md) § `INIT_TEARDOWN_DONE`). |
 | `HANDOVER_RELEASE` retries exhausted (`send_release` retries for `RELEASE_RETRY_BUDGET_US` (1 s), no attempt delivered, the last failing other than by running out) | init-logd unreachable on the handover SEND for every attempt | `send_release` returns without an ack and logd deletes `cap[1]` regardless; init-logd keeps serving and procmgr never reaps init, so init's memory caps stay held until shutdown (the same benign hold as the row above, unless a restart of logd releases it). |
-| Handover call runs out (`HANDOVER_CALL_TIMEOUT_MS`) | No init-logd receives (it exited after svcmgr minted the SEND, before procmgr's reap), or init-logd did not answer within the bound | The drain ends as on a failed call, and logd still issues the release, whose attempts are bounded the same way. A release that runs out (the first attempt's bound spends `RELEASE_RETRY_BUDGET_US`) may have been taken and answered after the expiry, so logd drains again and, when init-logd answers that drain, releases again, within the `MAX_RELEASE_DEFERRALS + 1` rounds. With no init-logd receiving, the transfer ends after one bound on the pull and one on the release, and an init-logd that exited on a release it answered late costs one bound more, on the next pull; logd then serves what it pulled. |
+| Handover call runs out (`HANDOVER_CALL_TIMEOUT_MS`) | init-logd did not answer within the bound: the host did not run it, or its console did not take its bytes | The drain ends as on a failed call, and logd still issues the release, whose attempts are bounded the same way. A release that runs out (the first attempt's bound spends `RELEASE_RETRY_BUDGET_US`) may have been taken and answered after the expiry, so logd drains again and, when init-logd answers that drain, releases again, within the `MAX_RELEASE_DEFERRALS + 1` rounds. An init-logd that exited on a release it answered late fails the next pull at once; logd then serves what it pulled. |
+| Handover call fails at once, its SEND revoked | init-logd exited after svcmgr minted the SEND, before procmgr's reap: an earlier instance of logd released it and died | The drain ends with nothing pulled, the release fails until `RELEASE_RETRY_BUDGET_US` (1 s) is spent, and logd serves a fresh table. |
+| svcmgr's source on the handover endpoint is revoked | svcmgr starts a logd after init-logd's exit, before procmgr's reap | `cap[1]` is 0, and logd serves a fresh table at once. |
+| No handover call for `HANDOVER_HOLD_MS` (500 ms) after one | real-logd died in the drain, or waits on another service | init-logd serves the senders again; the next call, a restarted logd's among them, goes on with the drain. |
 | `HANDOVER_RELEASE` deferred `MAX_RELEASE_DEFERRALS` (8) times | Senders kept registering or changing names, or logging between each `DONE` and the release, through every round | Init-logd acknowledges the next release whatever is pending and exits; a name first registered in that last window reaches real-logd when the sender's next message is refused for it and the sender registers again, and a name changed there reaches it only if its sender registers again. A line taken in that last window is on the console and in no history, and init-logd's `WARN` line before its last line counts such lines. |
 | Reply with unknown `word(0)` kind | Wire-format drift; one side built against an out-of-sync `logd-codec` or `shared/ipc` revision | Real-logd skips the chunk and continues. A bounded iteration cap (`MAX_ITERS`) in `pull_all` guarantees termination on a malformed reply stream. |
 | `SLOT`, `LINE`, `RECORD`, or `COUNT` length word larger than the carried payload | A malformed or hostile reply | Real-logd takes the bytes the message carries and ignores the excess; the declared length cannot overflow its bounds arithmetic. |

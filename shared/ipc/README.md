@@ -143,9 +143,11 @@ failure. The state machine is host-tested over a stand-in for the three syscalls
 
 A client that does not trust its server passes each reply to `reply::take` with the count of data
 words and capabilities the protocol's success reply carries and the codes it refuses with, or, when
-the reply carries a count and that many items of a fixed size, to `reply::take_items`. The reply
-is taken whole, or read as the server's refusal or as malformed with every capability it delivered
-deleted, as [Supervision](../../docs/supervision.md) § Fatal Services requires of a fatal service.
+the reply carries a count and that many items of a fixed size, to `reply::take_items`. A protocol
+none of whose replies carries a capability and whose decoder reads its words passes the reply
+through `reply::capless` first. The reply is taken whole, or read as the server's refusal or as
+malformed with every capability it delivered deleted, as [Supervision](../../docs/supervision.md)
+§ Fatal Services requires of a fatal service.
 
 A server whose protocol states a gate table passes each request it receives to `gate::gate` before
 any handler, as [IPC Design](../../docs/ipc-design.md) § Request Contract specifies. The table, a
@@ -175,7 +177,7 @@ from `stop_labels::rows`. The requests served this way are:
   is registered (`CRASH_TABLE`);
 - logd's on the master log endpoint and its sessions' endpoints (`log_labels::TABLE`,
   `SESSION_TABLE`), and init-logd's on the master endpoint before the handover
-  (`init_log::TABLE`);
+  (`init_log::TABLE`) and on its handover endpoint (`HANDOVER_TABLE`);
 - vfsd's on its service endpoint (`vfsd_labels::TABLE`), and on its namespace endpoint and its
   sessions' endpoints (`namespace_protocol::driver::TABLE`);
 - a filesystem driver's on its service endpoint and its per-session endpoints

@@ -181,8 +181,9 @@ pub(crate) fn fund_own_cspace(info: &InitInfo, arena_cap: u64) -> Result<(), i64
 
 /// Endpoints init retypes from its arena before the log thread's retype:
 /// init's bootstrap endpoint, the service endpoints of procmgr, memmgr and
-/// svcmgr, and the log endpoint (`run` in main.rs).
-const INIT_ENDPOINTS_BEFORE_LOG_THREAD: u64 = 5;
+/// svcmgr (`run` in main.rs), and the log endpoint and its handover endpoint
+/// (`logging::create_endpoints`).
+const INIT_ENDPOINTS_BEFORE_LOG_THREAD: u64 = 6;
 
 /// Endpoints init retypes from its arena after the log thread's retype:
 /// devmgr's registry and vfsd's service endpoint (`run` in main.rs), and
@@ -227,29 +228,33 @@ fn front_pages(endpoint_class: u64, endpoints: u64, small: &[u64]) -> u64
 ///
 /// * [`init_cspace_fund_pages`] for the donation [`fund_own_cspace`] makes
 ///   first, page-granular,
-/// * the pages of the [`INIT_ENDPOINTS_BEFORE_LOG_THREAD`] endpoints created
-///   before the log-thread retype ([`front_pages`]),
+/// * the pages of the [`INIT_ENDPOINTS_BEFORE_LOG_THREAD`] endpoints and the
+///   log thread's wait set created before the log-thread retype
+///   ([`front_pages`]),
 /// * [`crate::thread_retype_pages`] (seven or more) for the log thread, which
 ///   page-aligns the bump upward, and
 /// * the pages of the [`INIT_ENDPOINTS_AFTER_LOG_THREAD`] endpoints created
-///   after the log-thread retype with the log thread's notification and
-///   two-member wait set, counted without relying on the allocator reusing
-///   the slack of the pages before them.
+///   after the log-thread retype with the log thread's notification, counted
+///   without relying on the allocator reusing the slack of the pages before
+///   them.
 ///
-/// Up to 192 CPUs each endpoint side takes one page. [`finalize_memmgr`]
+/// Up to 1728 CPUs each endpoint side takes one page. [`finalize_memmgr`]
 /// asserts the front bump never crossed this bound before forwarding the
 /// arena.
 pub(crate) fn init_retype_reserve_pages(info: &InitInfo) -> u64
 {
     let endpoint_class = crate::endpoint_retype_class();
-    let before = front_pages(endpoint_class, INIT_ENDPOINTS_BEFORE_LOG_THREAD, &[]);
+    let before = front_pages(
+        endpoint_class,
+        INIT_ENDPOINTS_BEFORE_LOG_THREAD,
+        &[syscall_abi::wait_set_retype_bytes(u64::from(
+            crate::logging::LOG_WAIT_MEMBERS,
+        ))],
+    );
     let after = front_pages(
         endpoint_class,
         INIT_ENDPOINTS_AFTER_LOG_THREAD,
-        &[
-            syscall_abi::NOTIFICATION_RETYPE_BYTES,
-            syscall_abi::wait_set_retype_bytes(2),
-        ],
+        &[syscall_abi::NOTIFICATION_RETYPE_BYTES],
     );
     // Small page counts, far below `u64::MAX`.
     init_cspace_fund_pages(info)

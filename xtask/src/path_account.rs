@@ -80,18 +80,53 @@ fn hex_after(line: &str, field: &str) -> Option<u64>
     u64::from_str_radix(digits.trim_start_matches("0x"), 16).ok()
 }
 
+/// `lines` in the order of their stamps, a line with no stamp where the line
+/// before it goes. The log holds lines in the order logd received them, and
+/// svcmgr's log sender sends its lines beside svcmgr's own calls
+/// (`services/svcmgr/README.md` § Log sender), so procmgr's line for a create
+/// can stand before svcmgr's earlier line for the launch that asked for it.
+/// svcmgr's stamp can be late, but not past procmgr's: the line was sent before
+/// procmgr's and received first, or it carries its age, rounded down by about a
+/// millisecond, less than a create takes.
+fn by_stamp(lines: &[String]) -> Vec<&String>
+{
+    let mut last = 0;
+    let mut stamped: Vec<(u64, &String)> = lines
+        .iter()
+        .map(|line| {
+            last = stamp_us(line).unwrap_or(last);
+            (last, line)
+        })
+        .collect();
+    stamped.sort_by_key(|&(us, _)| us);
+    stamped.into_iter().map(|(_, line)| line).collect()
+}
+
+/// The microseconds since boot of the `[<sec>.<usfrac>]` `line` starts with.
+fn stamp_us(line: &str) -> Option<u64>
+{
+    let (stamp, _) = line.strip_prefix('[')?.split_once(']')?;
+    let (secs, frac) = stamp.trim().split_once('.')?;
+    let frac: u64 = frac.parse().ok().filter(|_| frac.len() == 6)?;
+    secs.parse::<u64>()
+        .ok()?
+        .checked_mul(1_000_000)?
+        .checked_add(frac)
+}
+
 /// The images a boot's serial log places, in the order it placed them: the
 /// kernel at its slide (`kaslr: slide=`), the init image (`init: PIE bias=`),
 /// named `init` (ktest, in the ktest harness), memmgr and procmgr, which init
 /// loads, and each process procmgr creates (`spawn image bias=0x.. (<name>)`).
 /// A process created without a name takes the name of the service svcmgr
-/// logged it was launching (`[svcmgr] launching <name>`) just before; one
-/// with neither has no placement, and its instructions are no image's.
+/// logged it was launching (`[svcmgr] launching <name>`) just before, by the
+/// lines' stamps ([`by_stamp`]); one with neither has no placement, and its
+/// instructions are no image's.
 pub fn placements(lines: &[String], init: &str) -> Vec<Placement>
 {
     let mut out = Vec::new();
     let mut launching: Option<String> = None;
-    for line in lines
+    for line in by_stamp(lines)
     {
         let named = |name: &str, field: &str| {
             hex_after(line, field).map(|bias| Placement {
@@ -937,6 +972,25 @@ fn		f	1
         ];
         let got: Vec<(&str, u64)> = got.iter().map(|p| (p.name.as_str(), p.bias)).collect();
         assert_eq!(got, want);
+    }
+
+    // Defect caught: an unnamed process named by the launch line before last,
+    // or by none, because svcmgr's log sender sent its line after procmgr's.
+    #[test]
+    fn a_launch_line_received_late_names_its_process()
+    {
+        let lines: Vec<String> = [
+            "[    0.900000] INFO   [svcmgr] launching acpid",
+            "[    1.000000] INFO   [procmgr] spawn image bias=0x1000 ()",
+            "[    1.100007] INFO   [procmgr] spawn image bias=0x2000 ()",
+            "[    1.050000] INFO   [svcmgr] launching pwrmgr",
+            "a line with no stamp",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let got = placements(&lines, "init");
+        let got: Vec<(&str, u64)> = got.iter().map(|p| (p.name.as_str(), p.bias)).collect();
+        assert_eq!(got, [("acpid", 0x1000), ("pwrmgr", 0x2000)]);
     }
 
     #[test]

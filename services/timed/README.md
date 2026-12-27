@@ -44,7 +44,7 @@ for procmgr's `LIST_PROCESSES`):
 | `caps[1]` | `devmgr.class.rtc`: the `rtc` class SEND |
 
 No other caps are needed; the class SEND is used once, to resolve the class's
-first live driver (`ipc::first_device`), which passes an ordinal devmgr answers
+first live driver (`ipc::first_device_from_within`), which passes an ordinal devmgr answers
 `WITHDRAWN`. devmgr serves a restarted driver at the class's next ordinal
 ([Driver Restart](../devmgr/docs/responsibilities.md#driver-restart)), so a
 timed started after an RTC driver restart finds the new instance there.
@@ -66,8 +66,8 @@ whatever its rights, with no data word and no cap. Any other request is refused 
   at request time. `offset` is fixed at startup; future NTP discipline
   will update it in place without any client-side change.
 
-If `QUERY_DEVICE` resolution failed at startup (no RTC reachable
-through devmgr), timed enters a degraded state and replies
+If `QUERY_DEVICE` resolution or the read of the clock failed at startup, or either ran out of its
+bound (§ Startup Sequence), timed logs it, enters a degraded state and replies
 `timed_errors::WALL_CLOCK_UNAVAILABLE` to every `GET_WALL_TIME`.
 
 ---
@@ -77,13 +77,17 @@ through devmgr), timed enters a degraded state and replies
 1. Pull the service endpoint and `rtc` class SEND via the
    spawner's bootstrap round.
 2. `devmgr.QUERY_DEVICE` from ordinal 0, past each `WITHDRAWN` ordinal
-   (`ipc::first_device`) → `READ_AUTHORITY`-badged SEND on the per-board RTC
-   driver bound by devmgr.
-3. `rtc_driver.RTC_GET_EPOCH_TIME` → `rtc_us` (Unix-epoch us).
+   (`ipc::first_device_from_within`) → `READ_AUTHORITY`-badged SEND on the per-board RTC
+   driver bound by devmgr. A query that finds no driver waits for devmgr's drivers-directory pass
+   and its settle, so the whole walk is given `RTC_RESOLVE_BOUND` (60 s).
+3. `rtc_driver.RTC_GET_EPOCH_TIME` → `rtc_us` (Unix-epoch us), within `RTC_READ_TIMEOUT_MS` (5 s).
+   A reply that is not one time and nothing else is a failed read, its capabilities deleted
+   (`ipc::reply::take`).
 4. Bracket the RTC read with two `system_info(ElapsedUs)` samples; `kernel_us` is their
    midpoint.
 5. `offset = rtc_us.wrapping_sub(kernel_us)`.
-6. Enter the service loop.
+6. Enter the service loop, whatever steps 2 to 5 gave: neither devmgr nor the RTC driver can keep
+   timed from serving.
 
 The offset uses wrapping arithmetic so the same `offset + elapsed`
 formula serves every request without branching on whether `rtc_us`

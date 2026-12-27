@@ -352,9 +352,10 @@ badge's its bits 40 to 47, and a session badge has none; the kind flags and the 
 never read as rights ([shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md)
 § Badge shape). An un-badged capability's badge, 0, has no rights; it is kind 0 on a verb-gated
 endpoint, and on a namespace endpoint, whose kind 0 is a node capability, a service kind of its own
-(`namespace_protocol::driver::SERVICE`). On the master log endpoint, while init-logd serves it, it
-is a kind of its own too (`ipc::init_log::HANDOVER`), since the un-badged capability real-logd takes
-the handover through is authority there that no log sender's badge carries
+(`namespace_protocol::driver::SERVICE`). On init-logd's two endpoints it is a kind of its own too
+(`ipc::init_log::UNBADGED`): no label of the master log endpoint is served on it, since init-logd
+keeps each sender's lines under its badge, and the handover endpoint's two labels are served on it
+alone
 ([handover-protocol.md](../services/logd/docs/handover-protocol.md) § Answers before the release).
 
 ### Admission

@@ -15,7 +15,7 @@
 //! deleted.
 
 use crate::caps::{Bootstrap, drop_unused};
-use ipc::{IpcMessage, devmgr_errors, devmgr_labels};
+use ipc::{IpcMessage, devmgr_errors, devmgr_labels, reply};
 
 const SBI_EXT_SRST: u64 = 0x5352_5354; // "SRST" in ASCII.
 const SBI_SRST_RESET: u64 = 0; // function 0: system_reset
@@ -26,6 +26,13 @@ const SRST_REASON_NONE: u64 = 0;
 /// The most a power-off's platform call takes: it is a system call, which
 /// waits on no process.
 pub(crate) const ACTUATION_BOUND_MS: u32 = 0;
+
+/// The bound on the one devmgr call, made at startup, from the send to the
+/// reply, in milliseconds. A time bound that bounds no capacity: devmgr answers
+/// from a capability it holds, so a live one answers far within it, and one
+/// that does not leaves pwrmgr serving without an actuator instead of never
+/// serving.
+const DEVMGR_CALL_TIMEOUT_MS: u32 = 30_000;
 
 /// Resolved shutdown actuation state: a Reset-only derivation of devmgr's
 /// `SbiControl` cap, acquired once at startup and held for pwrmgr's
@@ -38,7 +45,9 @@ pub struct Actuator
 
 /// Resolve the SBI SRST authority from devmgr through the
 /// `devmgr.shutdown` seed, which is then deleted. Returns `None` if the seed
-/// is absent, the query fails, or devmgr served no cap.
+/// is absent, the query fails or is not answered within
+/// [`DEVMGR_CALL_TIMEOUT_MS`], or devmgr's reply is not the one capability:
+/// the reply gate then deletes what it delivered.
 pub fn resolve(bootstrap: &Bootstrap, ipc_buf: *mut u64) -> Option<Actuator>
 {
     drop_unused(bootstrap.acpid_power);
@@ -49,15 +58,27 @@ pub fn resolve(bootstrap: &Bootstrap, ipc_buf: *mut u64) -> Option<Actuator>
     }
     let msg = IpcMessage::new(devmgr_labels::QUERY_SHUTDOWN_DEVICE);
     // SAFETY: `ipc_buf` is the kernel-registered per-thread IPC buffer.
-    let reply = unsafe { ipc::ipc_call(registry, &msg, ipc_buf) };
+    let reply = unsafe { ipc::ipc_call_timeout(registry, &msg, ipc_buf, DEVMGR_CALL_TIMEOUT_MS) };
     let _ = syscall::cap_delete(registry);
-    let reply = reply.ok()?;
-    if reply.label != devmgr_errors::SUCCESS
+    let reply = match reply
     {
-        return None;
+        Ok(reply) => reply,
+        Err(e) =>
+        {
+            std::os::seraph::log!(error: "QUERY_SHUTDOWN_DEVICE failed, err={e}");
+            return None;
+        }
+    };
+    let refusals = [devmgr_errors::NO_DEVICE, devmgr_errors::INVALID_REQUEST];
+    match reply::take::<0, 1>(&reply, &refusals)
+    {
+        Ok(([], [sbi_control_cap])) => Some(Actuator { sbi_control_cap }),
+        Err(fault) =>
+        {
+            std::os::seraph::log!(error: "QUERY_SHUTDOWN_DEVICE gave no capability: {fault}");
+            None
+        }
     }
-    let sbi_control_cap = *reply.caps().first()?;
-    Some(Actuator { sbi_control_cap })
 }
 
 /// A no-op: QEMU `virt`'s ACPI is hardware-reduced, with no fixed power

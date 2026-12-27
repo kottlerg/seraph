@@ -424,9 +424,10 @@ impl HeldLines
 /// init-logd certain to receive and at its gate for any other
 /// (`crate::sink_watch::SinkStart::receives_before_gate`), or prints
 /// the death's lines on the serial driver at the report of a gate still
-/// closed, at the instance's kill, or at its death. A line logged to an
-/// instance that takes nothing would wait out the log client's first-call
-/// bound on svcmgr's only thread and be dropped.
+/// closed, at the instance's kill, or at its death. A line once logged is in
+/// the log sender's queue, which gives nothing back, so a line logged to an
+/// instance that takes nothing could no longer be printed, and is lost when
+/// no instance follows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SinkHeld
 {

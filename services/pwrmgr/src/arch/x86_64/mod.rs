@@ -39,8 +39,10 @@ use std::time::Duration;
 
 use crate::caps::{Bootstrap, drop_unused};
 use ipc::log_flush::Flush;
+use ipc::reply;
 use ipc::{IpcMessage, acpid_errors, acpid_labels};
-use pwrmgr::power_off::{Target, page_and_offset};
+use pwrmgr::events::{Event, watch};
+use pwrmgr::power_off::{Target, page_and_offset, read_answer};
 
 /// The bound on one acpid call, from the send to the reply, in
 /// milliseconds. A time bound that bounds no capacity: far above acpid's
@@ -52,9 +54,9 @@ const ACPID_CALL_TIMEOUT_MS: u32 = 30_000;
 /// The most a power-off's platform call takes: one call to acpid.
 pub(crate) const ACTUATION_BOUND_MS: u32 = ACPID_CALL_TIMEOUT_MS;
 
-/// How long the event thread waits before it calls `WAIT_EVENT` again
-/// after a call that failed in transit: acpid died holding it, and svcmgr
-/// restarts acpid on the same endpoint.
+/// How long the event thread waits before it calls `WAIT_EVENT` again,
+/// whatever ended the call before: an acpid that died holding it, which svcmgr
+/// restarts on the same endpoint, or one whose answers come at once.
 const WAIT_EVENT_RETRY: Duration = Duration::from_secs(1);
 
 /// Resolved actuation state: the `acpid.power` SEND.
@@ -140,7 +142,8 @@ pub enum PowerOff
 /// thread, which runs [`power_off_now`]: a port bound to it, or a page
 /// mapped. `None`, logged, without an actuator, when acpid refuses (no
 /// sleep register, or no usable `\_S5_`) or does not answer, when its
-/// answer is malformed, or when the port cannot be bound or the page mapped.
+/// answer is malformed ([`read_answer`]), or when the port cannot be bound
+/// or the page mapped.
 pub fn resolve_power_off(actuator: Option<&Actuator>, ipc_buf: *mut u64) -> Option<PowerOff>
 {
     let act = actuator?;
@@ -158,22 +161,14 @@ pub fn resolve_power_off(actuator: Option<&Actuator>, ipc_buf: *mut u64) -> Opti
                 return None;
             }
         };
-    let cap = reply.caps().first().copied();
-    if reply.label != acpid_errors::SUCCESS
+    let (target, cap) = match read_answer(&reply, reply::delete)
     {
-        std::os::seraph::log!(error: "QUERY_SLEEP refused, label={:#x}", reply.label);
-        return None;
-    }
-    let target = Target::from_answer(reply.word(2), reply.word(0), reply.word(1));
-    let (Some(cap), Some(target)) = (cap, target)
-    else
-    {
-        if let Some(cap) = cap
+        Ok(answer) => answer,
+        Err(fault) =>
         {
-            let _ = syscall::cap_delete(cap);
+            std::os::seraph::log!(error: "QUERY_SLEEP gave no register: {fault}");
+            return None;
         }
-        std::os::seraph::log!(error: "QUERY_SLEEP reply malformed");
-        return None;
     };
     let power_off = match target
     {
@@ -373,46 +368,38 @@ pub fn watch_events(act: Actuator)
 }
 
 /// The event thread: call `WAIT_EVENT` with no bound, and on the power
-/// button power off as `SHUTDOWN` does, the log flushed first. A call that fails in transit is
-/// made again after [`WAIT_EVENT_RETRY`], and a superseded one at once; any
-/// other reply (acpid has no event to wait for, or refuses the call) ends
-/// the thread, logged.
+/// button power off as `SHUTDOWN` does, the log flushed first. Whatever ends a
+/// call, the next is made after [`WAIT_EVENT_RETRY`]; the thread ends, logged,
+/// when acpid has no event to wait for ([`watch`]).
 fn events(act: &Actuator)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     std::os::seraph::log!("watching the power button");
     let msg = IpcMessage::builder(acpid_labels::WAIT_EVENT).build();
-    loop
-    {
+    watch(
         // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
-        match unsafe { ipc::ipc_call(act.acpid, &msg, ipc_buf) }
+        || unsafe { ipc::ipc_call(act.acpid, &msg, ipc_buf) },
+        || std::thread::sleep(WAIT_EVENT_RETRY),
+        reply::delete,
+        |event| match event
         {
-            Ok(reply) if reply.label == acpid_errors::SUCCESS =>
+            Event::PowerButton =>
             {
-                if reply.word(0) & acpid_labels::EVENT_POWER_BUTTON != 0
-                {
-                    std::os::seraph::log!("power button: shutting down");
-                    crate::end_sessions();
-                    crate::drain_log(crate::FLUSH_BOUND_MS, Flush::OrderlyEnd);
-                    shutdown(act, Flush::OrderlyEnd, ipc_buf);
-                    crate::resume_sessions();
-                    crate::orderly_end_failed();
-                }
+                std::os::seraph::log!("power button: shutting down");
+                crate::end_sessions();
+                crate::drain_log(crate::FLUSH_BOUND_MS, Flush::OrderlyEnd);
+                shutdown(act, Flush::OrderlyEnd, ipc_buf);
+                crate::resume_sessions();
+                crate::orderly_end_failed();
             }
-            Ok(reply) if reply.label == acpid_errors::SUPERSEDED =>
-            {}
-            Ok(reply) =>
+            Event::Failed(e) => std::os::seraph::log!(warn: "WAIT_EVENT failed, err={e}"),
+            Event::Malformed => std::os::seraph::log!(warn: "WAIT_EVENT: malformed reply"),
+            Event::NoEvents =>
             {
-                std::os::seraph::log!("power button watch ended, label={:#x}", reply.label);
-                return;
+                std::os::seraph::log!("power button watch ended: acpid has no event to wait for");
             }
-            Err(e) =>
-            {
-                std::os::seraph::log!(warn: "WAIT_EVENT failed, err={e}");
-                std::thread::sleep(WAIT_EVENT_RETRY);
-            }
-        }
-    }
+        },
+    );
 }
 
 /// The end word `flush` marks a `SLEEP` or `RESET` with: `END_ORDERLY` or
@@ -431,17 +418,22 @@ fn end_of(flush: Flush) -> u64
 /// Call acpid's `label` with `words`, bounded by [`ACPID_CALL_TIMEOUT_MS`].
 /// A `SUCCESS` reply means acpid wrote the register and the platform still
 /// runs, so pwrmgr waits out [`crate::await_reset`]'s grace; any other reply,
-/// a failed call, or no answer within the bound is logged.
+/// whose capabilities the reply gate deletes, a failed call, or no answer
+/// within the bound is logged.
 fn call(act: &Actuator, label: u64, words: &[u64], op: &str, ipc_buf: *mut u64)
 {
     let msg = IpcMessage::builder(label).words(0, words).build();
     // SAFETY: `ipc_buf` is the kernel-registered per-thread IPC buffer.
     match unsafe { ipc::ipc_call_timeout(act.acpid, &msg, ipc_buf, ACPID_CALL_TIMEOUT_MS) }
     {
-        Ok(reply) if reply.label == acpid_errors::SUCCESS => crate::await_reset(op),
         Ok(reply) =>
         {
-            std::os::seraph::log!(error: "{op} refused, label={:#x}", reply.label);
+            let refusals = [acpid_errors::INVALID_REQUEST, acpid_errors::NO_DEVICE];
+            match reply::take::<0, 0>(&reply, &refusals)
+            {
+                Ok(_) => crate::await_reset(op),
+                Err(fault) => std::os::seraph::log!(error: "{op} not carried out: {fault}"),
+            }
         }
         Err(e) if e == syscall_abi::SyscallError::WouldBlock as i64 =>
         {

@@ -136,7 +136,7 @@ struct BootCaps
     /// RECV-holder; init-logd has already terminated by the time
     /// this cap is in use.
     log_ep_recv: u64,
-    /// SEND cap on the master log endpoint, used only for the
+    /// SEND cap on init-logd's handover endpoint, used only for the
     /// `HANDOVER_PULL` drain and `HANDOVER_RELEASE` rounds with
     /// init-logd. Deleted after handover.
     log_ep_handover_send: u64,
@@ -231,7 +231,7 @@ fn main() -> !
     let ipc_buf = startup.ipc_buffer.cast::<u64>();
 
     // The bootstrap request comes before any call to another service, so
-    // svcmgr's round, which holds svcmgr's only thread until it ends at the
+    // svcmgr's round, which holds svcmgr's main thread until it ends at the
     // kill deadline, waits on logd's runtime start alone
     // (`services/svcmgr/docs/restart-protocol.md` § Hung log sink).
     let Some(caps) = bootstrap_caps(startup.creator_endpoint, ipc_buf)
@@ -360,11 +360,10 @@ fn main() -> !
     {
         // First launch, or a restart before procmgr reported init reaped:
         // pull init-logd's accrued boot history, release init-logd, then drop
-        // the single-use SEND so logd carries no SEND cap to its own log
-        // endpoint but the owner's. Until the release, init-logd writes the
-        // UART beside this logd. Every handover call is bounded, so an
-        // init-logd that exited after svcmgr minted the SEND ends the transfer
-        // with nothing pulled.
+        // the single-use SEND. Until the release, init-logd writes the UART
+        // beside this logd. Every handover call is bounded, and fails once
+        // init-logd has exited, so an init-logd that exited after svcmgr
+        // minted the SEND ends the transfer with nothing pulled.
         self_log("started; pulling init-logd handover state");
         // Drain, then the terminal release: init-logd exits on an acknowledged
         // release, not on the drain's DONE, so a dropped data chunk cannot
@@ -392,11 +391,12 @@ fn main() -> !
     }
     else
     {
-        // A restart after procmgr reported init reaped: init-logd has exited,
-        // so there is no handover source (svcmgr serves `cap[1]` to every
-        // restart before that). Serve a fresh table; in-flight history from
-        // the prior instance is not recoverable. No init-logd writes the UART,
-        // so the sinks write at once.
+        // A restart after init-logd exited: procmgr had reported init reaped,
+        // or init-logd had revoked svcmgr's source of `cap[1]` as it exited, so
+        // there is no handover source (svcmgr serves `cap[1]` to every restart
+        // before that). Serve a fresh table; in-flight history from the prior
+        // instance is not recoverable. No init-logd writes the UART, so the
+        // sinks write at once.
         open_sinks(caps.pstore, 0, caps.sink_open);
         self_log("started (restart); no handover source, serving fresh");
     }

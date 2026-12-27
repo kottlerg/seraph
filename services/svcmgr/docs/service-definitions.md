@@ -383,20 +383,19 @@ forwards it, and deletes a cap it does not keep. The parser refuses a `:grant` e
 receive-side owner of the master log endpoint. Exactly one recipe carries
 `log_sink = yes`.
 
-A log-sink service's bootstrap round is **not** assembled from `seed` or
-`provides`. svcmgr mints it from the reserved log-sink sources init endows
-at handover (the master-log endpoint source, the procmgr `SEND|GRANT`
-death-auth source, the `KernelLog` source and the persistent-store `Memory` source — see
-[`process-lifecycle.md`](../../../docs/process-lifecycle.md)) and from
-its `devmgr.class.serial`, `devmgr.class.framebuffer` and `timed` publications, and from the
-Notification it waits on for the [serial clients](#serial-clients). The round has
-nine positional slots, carried with a presence word as
-[`seed`](#seed) describes, so an absent slot rides as no cap:
+A log-sink service's bootstrap round is **not** assembled from `seed` or `provides`. svcmgr mints it
+from the reserved log-sink sources init endows at handover (the master-log endpoint source, the SEND
+on init-logd's handover endpoint, the procmgr `SEND|GRANT` death-auth source, the `KernelLog` source
+and the persistent-store `Memory` source — see
+[`process-lifecycle.md`](../../../docs/process-lifecycle.md)) and from its `devmgr.class.serial`,
+`devmgr.class.framebuffer` and `timed` publications, and from the Notification it waits on for the
+[serial clients](#serial-clients). The round has nine positional slots, carried with a presence word
+as [`seed`](#seed) describes, so an absent slot rides as no cap:
 
 | Index | Cap |
 |---|---|
 | 0 | `RECV` on the master log endpoint |
-| 1 | `SEND` on the master log endpoint (single-use; the `HANDOVER_PULL` drain then the terminal `HANDOVER_RELEASE`, then deleted; see the [logd handover protocol](../../logd/docs/handover-protocol.md#call-shape)). Absent on a restart once procmgr reports init reaped — no init-logd remains to pull from; present on a restart before that ([Restart Protocol § Death detection](restart-protocol.md#death-detection)) |
+| 1 | `SEND` on init-logd's handover endpoint (single-use; the `HANDOVER_PULL` drain then the terminal `HANDOVER_RELEASE`, then deleted; see the [logd handover protocol](../../logd/docs/handover-protocol.md#call-shape)). Absent on a restart once init-logd has exited, which revokes svcmgr's source, or procmgr reports init reaped — no init-logd remains to pull from; present on a restart before that ([Restart Protocol § Death detection](restart-protocol.md#death-detection)) |
 | 2 | badged `SEND\|GRANT` on procmgr carrying `DEATH_EQ_AUTHORITY` (logd registers per-sender death-notifications for slot reclaim; see [logd README](../../logd/README.md#bootstrap-caps)) |
 | 3 | the `serial` class SEND, derived from the `devmgr.class.serial` publication (logd resolves the serial driver via `QUERY_DEVICE`; see [logd README](../../logd/README.md#bootstrap-caps)) |
 | 4 | the `framebuffer` class SEND, derived from the `devmgr.class.framebuffer` publication (logd resolves the framebuffer driver via `QUERY_DEVICE`) |
@@ -417,7 +416,7 @@ requires only `cap[0]`.
 svcmgr holds the master-log source, the `KernelLog` source and the persistent-store source for
 the system's life, so the round
 also drives every restart (`cap[1]` absent and the history pull skipped once
-procmgr reports init reaped; present, with the pull, on a
+init-logd has exited; present, with the pull, on a
 restart before that), each relaunched logd
 re-attaching a fresh RECV to the same endpoint object every sender already
 targets, with `restart` and `critical` behaving as for any other service. On a
@@ -854,21 +853,21 @@ At `HANDOVER_COMPLETE` svcmgr reads the recipes of `/system/config/svcmgr/servic
 | absent | present | **warn** — `registered without definition: <name>`, and svcmgr does not bind it. svcmgr has no recipe; an endowed name without a matching `.svc` is a configuration error. |
 
 svcmgr reads the directory's signed `index` file through procmgr's `READ_VERIFIED` in the
-configuration role, then each file the index names the same way, refuses a body whose SHA-512 is
-not the one its index line holds, and parses only the bodies it accepts. It reports and passes over
-a named file that is missing, refused, or whose body does not match its line, as it does a file
-that does not parse, and reports the files of the directory the index does not name without reading
-them. The filesystem driver, which svcmgr does not trust, gives the listing, so svcmgr reads its
-first `MAX_DIR_ENTRIES` (4096) entries, reports a longer one as cut, names the first
-`UNNAMED_KEPT` (16) files the index does not name on a line each, and gives the others as a count
-(`svcmgr_defs::unnamed`); a listing that fails is reported as such. When the index is missing or
-refused it reads no file of the directory: no recipe is launched, and each service init registered
-is reported as registered without definition. Each of these reports is a line at warn naming the
-install path of the file, or of the index or the directory, and svcmgr logs no line naming a path of
-the directory at warn or a more severe level for any other event: `cargo xtask run --runs` fails a
-boot that logs one, before or after its pass marker
-([xtask/README.md](../../../xtask/README.md#cargo-xtask-run) § `cargo xtask run`), so the level and
-the path are fixed parts of these lines.
+configuration role, then each file the index names the same way, refuses a body whose SHA-512 is not
+the one its index line holds, and parses only the bodies it accepts. It reports and passes over a
+named file that is missing, refused, or whose body does not match its line, as it does a file that
+does not parse, and reports the files of the directory the index does not name without reading them.
+The filesystem driver, which svcmgr does not trust, gives the listing, so svcmgr reads its first
+`MAX_DIR_ENTRIES` (4096) entries, reports a longer one as cut, names the first `UNNAMED_KEPT` (16)
+files the index does not name on a line each, and gives the others as a count
+([`shared/unnamed-files`](../../../shared/unnamed-files/README.md)); a listing that fails is
+reported as such. When the index is missing or refused it reads no file of the directory: no recipe
+is launched, and each service init registered is reported as registered without definition. Each of
+these reports is a line at warn naming the install path of the file, or of the index or the
+directory, and svcmgr logs no line naming a path of the directory at warn or a more severe level for
+any other event: `cargo xtask run --runs` fails a boot that logs one, before or after its pass
+marker ([xtask/README.md](../../../xtask/README.md#cargo-xtask-run) § `cargo xtask run`), so the
+level and the path are fixed parts of these lines.
 
 svcmgr launches the **launching** entries in launch order, which
 `svcmgr_defs::launch_order` computes over every parsed recipe: providers (a non-empty

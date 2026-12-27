@@ -219,7 +219,9 @@ pub struct RestartRecipe
     /// The log-sink service: its restart bootstrap round is minted from the
     /// reserved log-sink sources, not from `seed`/provider caps, and carries
     /// the `HANDOVER_PULL` SEND while `svcmgr_defs::log_sink_handover_owed`
-    /// holds (until procmgr reports init reaped) and none after. See `definitions::launch::mint_logd_boot_caps`.
+    /// holds (until procmgr reports init reaped), unless init-logd has exited
+    /// and so revoked its source, and none after. See
+    /// `definitions::launch::mint_logd_boot_caps`.
     pub log_sink: bool,
     /// The `debug_authority = yes` service: a freshly minted
     /// `DEBUG_AUTHORITY` cap rides the slot after its seeds on every launch.
@@ -346,18 +348,18 @@ pub struct SvcmgrCaps
     /// seed-only, with `GRANT`, as `memmgr.hold`. Zero if absent.
     pub memmgr_hold: u64,
     /// Reserved master-log endpoint source (`RIGHTS_ALL`). svcmgr mints
-    /// real-logd's master-log RECV from it on every (re)launch, and the
-    /// one-shot `HANDOVER_PULL` SEND on the first launch and on a restart
-    /// until procmgr reports init reaped, and publishes the
-    /// client badges carrying `LOG_QUERY_AUTHORITY`, `LOG_FOLLOW_AUTHORITY`,
-    /// `LOG_CONTROL_AUTHORITY` and `LOG_FLUSH_AUTHORITY` minted from it as
-    /// `logd.query`, `logd.follow`, `logd.control` and `logd.flush`, and the
-    /// session minters (`log_labels::SESSION_MINTER_BADGE`,
-    /// `SESSION_MINTER_TEST_BADGE`) as `logd.sessions` and
-    /// `logd.sessions.test`. Holding it
-    /// keeps the log endpoint object alive across a logd crash. Zero if
-    /// absent.
+    /// real-logd's master-log RECV from it on every (re)launch, and publishes
+    /// the client badges carrying `LOG_QUERY_AUTHORITY`,
+    /// `LOG_FOLLOW_AUTHORITY`, `LOG_CONTROL_AUTHORITY` and
+    /// `LOG_FLUSH_AUTHORITY` minted from it as `logd.query`, `logd.follow`,
+    /// `logd.control` and `logd.flush`, and the session minters
+    /// (`log_labels::SESSION_MINTER_BADGE`, `SESSION_MINTER_TEST_BADGE`) as
+    /// `logd.sessions` and `logd.sessions.test`. Holding it keeps the log
+    /// endpoint object alive across a logd crash. Zero if absent.
     pub master_log_source: u64,
+    /// Un-badged SEND on init-logd's handover endpoint
+    /// (`RestartCtx::log_handover_source`). Never published. Zero if absent.
+    pub log_handover_source: u64,
     /// Badge-0 `SEND|GRANT` source on procmgr's service endpoint. svcmgr mints
     /// real-logd's `DEATH_EQ_AUTHORITY` `SEND|GRANT` cap from it per launch,
     /// and a `debug_authority = yes` service's `DEBUG_AUTHORITY` `SEND|GRANT`
@@ -424,6 +426,7 @@ pub fn bootstrap_caps(
                             memmgr_swap: c.memmgr_swap,
                             memmgr_hold: c.memmgr_hold,
                             master_log_source: 0,
+                            log_handover_source: c.log_handover_source,
                             procmgr_death_auth_source: 0,
                             kernel_log_source: 0,
                             pstore_memory_source: 0,
@@ -431,7 +434,7 @@ pub fn bootstrap_caps(
                     }
                     Err(DecodeError::Malformed) =>
                     {
-                        crate::log!(error: "bootstrap: malformed endowment CAPS round");
+                        std::os::seraph::log!(error: "bootstrap: malformed endowment CAPS round");
                         return None;
                     }
                 }
@@ -460,7 +463,7 @@ pub fn bootstrap_caps(
                     {
                         if decoded.is_err()
                         {
-                            crate::log!(
+                            std::os::seraph::log!(
                                 warn: "bootstrap: malformed endowment LOGD_SOURCES round"
                             );
                         }
@@ -475,7 +478,7 @@ pub fn bootstrap_caps(
             {
                 // A round of a kind svcmgr does not know: its caps have no
                 // role here, so release them rather than hold them.
-                crate::log!(warn: "bootstrap: unknown endowment kind {other}");
+                std::os::seraph::log!(warn: "bootstrap: unknown endowment kind {other}");
                 for &cap in round_caps
                 {
                     let _ = syscall::cap_delete(cap);
@@ -510,7 +513,7 @@ fn ingest_substrate(round: &ipc::bootstrap::BootstrapRound, pending: &mut Vec<Pe
     let caps = round.caps.get(..round.cap_count).unwrap_or_default();
     let words = round.data.get(..round.data_words).unwrap_or_default();
     let reject = |why: &str| {
-        crate::log!(warn: "bootstrap: substrate round dropped: {why}");
+        std::os::seraph::log!(warn: "bootstrap: substrate round dropped: {why}");
         for &cap in caps
         {
             let _ = syscall::cap_delete(cap);
@@ -534,7 +537,7 @@ fn ingest_substrate(round: &ipc::bootstrap::BootstrapRound, pending: &mut Vec<Pe
         reject("no memory for a pending registration");
         return;
     };
-    crate::log!(debug: "endowed: {name}");
+    std::os::seraph::log!(debug: "endowed: {name}");
     pending.push(PendingRegistration {
         name,
         thread_cap: substrate.thread,

@@ -104,12 +104,12 @@ direct console paths remain as fallbacks for the life of the system.
    sink).
 
    init-logd is also the kernel log's first reader. It binds a notification the kernel signals
-   when it appends a line, waits on it and the master log endpoint together, writes each record
+   when it appends a line, waits on it and its two endpoints together, writes each record
    to the UART as a `[<t>] LEVEL  [kernel] <text>` line between the senders' lines, stamped with the
    record's own time, and keeps it in its history under the kernel's slot (`LOG_BADGE_KERNEL`).
-   It stops reading at real-logd's first `HANDOVER_PULL`, once it has written and acknowledged
-   what the kernel holds, so the history that pull drains holds every kernel line it wrote; the
-   kernel's later lines wait as records for real-logd (item 4). Before init-logd is spawned no
+   It stops reading at real-logd's first `HANDOVER_PULL`, once it has acknowledged what it has
+   written, so the history that pull drains holds every kernel line it wrote; the
+   kernel's other lines wait as records for real-logd (item 4). Before init-logd is spawned no
    reader is attached, and the kernel writes its lines directly beside init's main thread's.
 
    The handover is unconditional: while devmgr serves no serial driver
@@ -190,10 +190,10 @@ direct console paths remain as fallbacks for the life of the system.
    line no logd takes within it is dropped; the kernel panic console remains the guaranteed output
    path for any fault in that window, and the kernel's own lines wait as records only until one has
    gone unread for `KLOG_STALL_MS`, after which the kernel writes them directly until the restarted
-   logd reads again. svcmgr writes no line of logd's death before the respawn, so none of its own
-   waits on those bounds (but for a first launch's death before its bootstrap request, which
-   init-logd, still serving, receives), and procmgr takes a restarted logd's `REGISTER_DEATH_EQ` in
-   place of the dead instance's, per [svcmgr
+   logd reads again. svcmgr writes no line of logd's death before the respawn (but for a first
+   launch's death before its bootstrap request, which init-logd, still serving, receives), its log
+   sender keeps the lines it logs of anything else until the next logd takes them, and procmgr
+   takes a restarted logd's `REGISTER_DEATH_EQ` in place of the dead instance's, per [svcmgr
    restart protocol](../services/svcmgr/docs/restart-protocol.md) § Supervision hierarchy.
 
    When no log sink takes svcmgr's lines (an instance svcmgr reports with its gate still closed

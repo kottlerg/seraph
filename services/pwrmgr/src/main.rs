@@ -61,6 +61,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use ipc::gate::gate;
 use ipc::log_flush::Flush;
 use ipc::pwrmgr_labels::Op;
+use ipc::reply;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, pwrmgr_errors, pwrmgr_labels, sessiond_labels};
 use pwrmgr::guard::AllocGuard;
@@ -511,14 +512,11 @@ pub(crate) fn end_sessions()
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
     match unsafe { ipc::ipc_call_timeout(cap, &request, ipc_buf, bound) }
     {
-        Ok(reply) if reply.label == sessiond_labels::SUCCESS =>
+        Ok(reply) => match reply::take::<1, 0>(&reply, &[])
         {
-            std::os::seraph::log!("sessions ended: {}", reply.word(0));
-        }
-        Ok(reply) =>
-        {
-            std::os::seraph::log!(warn: "sessions not ended, label={:#x}", reply.label);
-        }
+            Ok(([ended], [])) => std::os::seraph::log!("sessions ended: {ended}"),
+            Err(fault) => std::os::seraph::log!(warn: "sessions not ended: {fault}"),
+        },
         Err(e) => std::os::seraph::log!(warn: "sessions not ended, err={e}"),
     }
 }
@@ -541,14 +539,11 @@ pub(crate) fn resume_sessions()
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
     match unsafe { ipc::ipc_call_timeout(cap, &request, ipc_buf, bound) }
     {
-        Ok(reply) if reply.label == sessiond_labels::SUCCESS =>
+        Ok(reply) => match reply::take::<0, 0>(&reply, &[])
         {
-            std::os::seraph::log!("sessions resumed");
-        }
-        Ok(reply) =>
-        {
-            std::os::seraph::log!(warn: "sessions not resumed, label={:#x}", reply.label);
-        }
+            Ok(_) => std::os::seraph::log!("sessions resumed"),
+            Err(fault) => std::os::seraph::log!(warn: "sessions not resumed: {fault}"),
+        },
         Err(e) => std::os::seraph::log!(warn: "sessions not resumed, err={e}"),
     }
 }

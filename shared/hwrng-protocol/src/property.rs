@@ -11,15 +11,17 @@
 //! their bounds (docs/testing.md § Fuzzing, § Bounded verification). A driver
 //! gates a consumer's request by [`TABLE`] and runs
 //! [`requested_len`](crate::requested_len) on it, and a consumer runs
-//! [`decode_reply`] on a driver's reply: each the other's words, across an
+//! [`read_reply`](crate::read_reply) on a driver's reply: each the other's words, across an
 //! IPC boundary.
 
+use ipc::IpcMessage;
 use ipc::gate::Refusal;
-use syscall_abi::MSG_DATA_WORDS_MAX;
+use ipc::reply::Fault;
+use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX};
 
 use crate::{
-    MAX_READ_BYTES, TABLE, capped_len, decode_reply, encode_reply, pack_word, reply_count,
-    unpack_word,
+    MAX_READ_BYTES, TABLE, capped_len, decode_reply, encode_reply, errors, pack_word,
+    read_reply_with, reply_count, unpack_word,
 };
 
 /// The most words an input is read as: one past what a message carries,
@@ -36,12 +38,16 @@ const OUT_LENGTHS: usize = MAX_OUT + 1;
 /// The byte a decode's buffer holds before it, so a write is seen.
 const UNWRITTEN: u8 = 0xA5;
 
+/// The capabilities of a reply that delivers as many as a message carries.
+const CAPS: [u64; MSG_CAP_SLOTS_MAX] = [11, 12, 13, 14];
+
 /// Check the parsers' contract on `input`: its first two bytes name the
 /// length of the caller's buffer (little-endian, modulo `MAX_OUT + 1`), and
 /// the bytes after them are read as up to [`MAX_WORDS`] little-endian words,
 /// a last partial word zero-padded: as a request for the gate
-/// ([`request_of`]), each as a request's data word, and as a reply; and as
-/// the bytes a reply carries.
+/// ([`request_of`]), each as a request's data word, and as a reply, of each
+/// label the protocol states and of the first word's, with no capability and
+/// with the most a message carries; and as the bytes a reply carries.
 ///
 /// # Panics
 ///
@@ -68,6 +74,12 @@ pub fn hwrng_protocol_holds(input: &[u8])
     let (label, badge, count, caps) = request_of(words);
     gate_holds(label, badge, count, caps);
     reply_holds(words, out_len);
+    let data = words.get(..MSG_DATA_WORDS_MAX).unwrap_or(words);
+    for label in [errors::SUCCESS, errors::NOT_READY, label]
+    {
+        read_holds::<MAX_OUT>(label, &[], data, out_len);
+        read_holds::<MAX_OUT>(label, &CAPS, data, out_len);
+    }
     if let Some((&count, payload)) = words.split_first()
     {
         count_holds(count, payload.len(), out_len);
@@ -212,6 +224,52 @@ pub(crate) fn reply_holds_within<const N: usize>(words: &[u64], out_len: usize)
             }
         }
     }
+}
+
+/// [`read_reply`](crate::read_reply) of the reply of `label`, `caps` and
+/// `words` into a buffer of `out_len` bytes, at most `N`, keeps its contract
+/// (its doc): a reply that carries a capability is malformed, writes nothing,
+/// and has each capability deleted once, in order; any other is what
+/// [`decode_reply`] reads for [`errors::SUCCESS`], refused for
+/// [`errors::NOT_READY`] with no word, and malformed otherwise, and deletes
+/// nothing. `words` and `caps` are no longer than a message's.
+pub(crate) fn read_holds<const N: usize>(label: u64, caps: &[u64], words: &[u64], out_len: usize)
+{
+    let msg = caps
+        .iter()
+        .fold(IpcMessage::builder(label).words(0, words), |b, &cap| {
+            b.cap(cap)
+        })
+        .build();
+    let out_len = out_len.min(N);
+    let mut decoded = [UNWRITTEN; N];
+    let expected = if !caps.is_empty()
+    {
+        Err(Fault::Malformed)
+    }
+    else if label == errors::SUCCESS
+    {
+        decode_reply(words, decoded.get_mut(..out_len).unwrap_or_default()).ok_or(Fault::Malformed)
+    }
+    else if label == errors::NOT_READY && words.is_empty()
+    {
+        Err(Fault::Refused(label))
+    }
+    else
+    {
+        Err(Fault::Malformed)
+    };
+    let mut out = [UNWRITTEN; N];
+    let mut left = caps.iter();
+    let read = read_reply_with(&msg, out.get_mut(..out_len).unwrap_or_default(), |cap| {
+        assert_eq!(left.next(), Some(&cap), "another capability was deleted");
+    });
+    assert_eq!(
+        read, expected,
+        "a reply was read against its label or shape"
+    );
+    assert_eq!(out, decoded, "a reply's bytes were misread");
+    assert!(left.next().is_none(), "a capability of a reply was kept");
 }
 
 /// [`reply_count`], the check [`decode_reply`] puts to a reply before it

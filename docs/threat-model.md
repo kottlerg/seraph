@@ -611,7 +611,7 @@ service executes as built, since procmgr verified it.
   IOMMU driver (`IOMMU_ANSWER_TIMEOUT_MS` in `shared/ipc/src/iommu_labels.rs`), a child's bootstrap
   rounds (`ROUNDS_BOUND_MS` in `shared/ipc/src/bootstrap.rs`), svcmgr's file operations
   (`FILE_OP_BOUND_MS` in `services/svcmgr/svc-defs/src/file_ops.rs`; a listing also ends at
-  `MAX_DIR_ENTRIES` entries, `services/svcmgr/svc-defs/src/unnamed.rs`), its `SHUTDOWN`
+  `MAX_DIR_ENTRIES` entries, `shared/unnamed-files/src/lib.rs`), its `SHUTDOWN`
   (`SHUTDOWN_ANSWER_TIMEOUT_MS` in `shared/ipc/src/pwrmgr_labels.rs`) and its emergency writes to
   the serial driver (`services/svcmgr/src/emergency.rs`), and every log message
   (`LOG_CALL_TIMEOUT_MS` in `shared/log/src/lib.rs`). procmgr also gives each request that waits on
@@ -846,9 +846,7 @@ service executes as built, since procmgr verified it.
   older one included, can run as the leader, wherever its bytes come from.
 - A client of a server it does not trust does not everywhere delete the capabilities of a reply it
   does not take, so such a server can fill the client's `CSpace`
-  ([#2657](https://github.com/kottlerg/seraph/issues/2657),
-  [#2666](https://github.com/kottlerg/seraph/issues/2666),
-  [#2658](https://github.com/kottlerg/seraph/issues/2658)).
+  ([#2657](https://github.com/kottlerg/seraph/issues/2657)).
 - procmgr reads the first thread an `ATTACH_PROCESS` asks for in its handler, outside the decoders
   rule (1) names, with no property, fuzz target or proof
   ([#2648](https://github.com/kottlerg/seraph/issues/2648)). This is an example: no list of the

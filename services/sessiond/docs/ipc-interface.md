@@ -315,13 +315,17 @@ session's job root:
 | A session | Its key | `rank_session(r)` (`2^32 + r`), `r` the rank image policy gives its profile, 0 (`RANK_SESSION`) for none | Its node's subtree pages (memmgr's `NODE_QUERY_USAGE`) | `session <slot>` |
 | A job | Its key in procmgr's listing, nonzero and below 2^47 | `rank_job(r)` (`r`), of its session's profile, 0 (`RANK_JOB`) for none | Its pages (procmgr's `LIST_JOBS`) | procmgr's name of the job's first process, or `job` when it has none |
 
-The cursor is the ordinal of the next entry of the walk, which sessiond makes again for each page;
-a reply's next cursor is greater than the one asked. The first page (cursor 0) starts a `LIST_JOBS`
-listing on every started session's job root, which draws each job's key afresh, so a key of an
-earlier listing names no job; a later page resumes each session's listing without a draw, so the
-keys of the listing's earlier pages still name their jobs, and a job started after its first page is
-listed from the next listing on. A session not started is not listed. The reply
-is `UNAVAILABLE` (3) when memmgr or procmgr does not answer.
+The cursor names the last entry the walk placed, by its session's slot and its job's key, and a page
+holds the entries after it in the walk's order: it starts at the session the cursor names and asks
+procmgr for that session's jobs after the one it names, so a whole listing asks for each job once. A
+reply's next cursor is greater than the one asked. A session that takes a slot the walk has passed
+is listed from the next listing on, and one in a slot past the `LISTED_SLOTS` (2^17 - 1) a cursor
+can name is not listed. The first page (cursor 0) starts a `LIST_JOBS` listing on every started
+session's job root, which draws each job's key afresh, so a key of an earlier listing names no job;
+a later page resumes each session's listing without a draw, so the keys of the listing's earlier
+pages still name their jobs, and a job started after its first page is listed from the next listing
+on. A session not started is not listed. The reply is `UNAVAILABLE` (3) when memmgr or procmgr does
+not answer.
 
 ---
 

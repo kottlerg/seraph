@@ -57,9 +57,9 @@ pub const LAUNCH_RETRY_LIMIT: u32 = 6;
 pub const LAUNCH_RETRY_FIRST_MS: u64 = 1000;
 
 /// The longest svcmgr waits for the end of a service's last instance before
-/// one attempt at the next one's create, in milliseconds. svcmgr serves nothing
-/// else meanwhile, and the log sink's restart budget takes one such wait for
-/// each kill of a hung instance (`crate::sink_watch`), which bounds it. A
+/// one attempt at the next one's create, in milliseconds. svcmgr's main
+/// thread serves nothing else meanwhile, and the log sink's restart budget
+/// takes one such wait for each kill of a hung instance (`crate::sink_watch`), which bounds it. A
 /// tuning value.
 pub const RELEASE_BOUND_MS: u64 = 500;
 

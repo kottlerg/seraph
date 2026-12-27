@@ -7,7 +7,7 @@
 //! launch and on every restart (`services/svcmgr/docs/restart-protocol.md`
 //! § Shared spawn primitives). svcmgr serves the rounds on its main thread,
 //! so a live child that never sends its bootstrap request would hold every
-//! death, stop and restart svcmgr makes; the rounds therefore end at a
+//! death, client request and restart; the rounds therefore end at a
 //! deadline, and svcmgr routes a child from which it has received no request by
 //! then as a death with `EXIT_KILLED`.
 

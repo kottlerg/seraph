@@ -1710,7 +1710,17 @@ pub fn cap_bind_sole_reference(cap: u64, event_queue_cap: u64, correlator: u64) 
 /// caller: the call never returns (or, when another thread's syscall still
 /// pins the object, returns, and the stop follows when that syscall
 /// releases it; likewise when an `Mmio` capability's object records a mapping
-/// into that `AddressSpace`, the stop following when that object is freed).
+/// into that `AddressSpace`, the stop following when that object is freed;
+/// and when the capability came in a message, below).
+///
+/// When the capability came in a message, or was derived from one that did and
+/// names the same object, the call returns before the object is torn down if
+/// its maker chose its size (a `Thread`, `CSpace`, `AddressSpace`, event queue
+/// or wait set, or a notification or endpoint with waiters): the kernel's
+/// reaper returns its memory, releases its waiters and stops the threads bound
+/// to it, the caller among them, later. A caller that needs one of these
+/// effects waits for it.
+///
 /// Deleting an `Mmio` or `IoPort` capability unmaps the mappings and withdraws
 /// the port bindings made through it. Deleting a capability with the Receive
 /// right on an endpoint ends every receive waiting on that endpoint

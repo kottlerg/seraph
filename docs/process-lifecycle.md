@@ -775,12 +775,13 @@ A process dies when:
 - The last capability to its `CSpace` or `AddressSpace` is deleted and the object is freed: the
   kernel stops every thread bound to the object (retained exit reason `EXIT_KILLED`) before
   reclaiming it, so the process's threads cannot outlive either. An `AddressSpace` an Mmio
-  capability's object records a mapping into is freed, and its threads stopped, only when that
-  Mmio object is freed (see [`capability-model.md`](capability-model.md#mmio) § Mmio). A thread
-  deleting the last capability to its own `CSpace` or `AddressSpace` is stopped by that same delete
-  and never returns from it, unless another thread's syscall still pins the object, or an Mmio
-  capability's object records a mapping into that `AddressSpace`: the delete then returns, and the
-  stop follows when that syscall releases the object or that Mmio object is freed.
+  capability's object records a mapping into is freed, and its threads stopped, only when that Mmio
+  object is freed (see [`capability-model.md`](capability-model.md#mmio) § Mmio). A thread deleting
+  the last capability to its own `CSpace` or `AddressSpace` is stopped by that same delete and never
+  returns from it, unless another thread's syscall still pins the object, an Mmio capability's
+  object records a mapping into that `AddressSpace`, or the capability came in a message: the delete
+  then returns, and the stop follows when that syscall releases the object, that Mmio object is
+  freed, or the kernel's reaper reaches the object.
 - An unhandled fault of a thread's own access terminates its threads; an unhandled fault of a
   restartable syscall's copy of a user buffer fails that syscall instead (see
   [Fault Handling § Kernel Copies](fault-handling.md#kernel-copies)). When a crash service is

@@ -907,9 +907,13 @@ pub struct ThreadControlBlock
     /// and, for a thread with a residence, the resident CPU's
     /// `scheduler.lock`, in the hold that moves a queued thread to its new
     /// level's run queue: under both locks it names the queue that links the
-    /// thread. Atomic, accessed Relaxed, since any holder of a live thread
-    /// reads it with no lock, as a hint a write may overtake; a holder of the
-    /// `sched_lock` reads it with [`locked_level`](Self::locked_level).
+    /// thread. Atomic, since any holder of a live thread reads it with no lock,
+    /// Relaxed, as a hint a write may overtake; a holder of the
+    /// `sched_lock` reads it with [`locked_level`](Self::locked_level). Two
+    /// accesses are `SeqCst` and must stay so: the store of a change of level
+    /// (`fair::change_level`) and the load of a giver of a lent turn
+    /// (`turn::give_ticks`), one of which cuts a turn that comes back during
+    /// the change.
     pub priority: core::sync::atomic::AtomicU8,
 
     /// Remaining preemption timer ticks before this thread is descheduled.

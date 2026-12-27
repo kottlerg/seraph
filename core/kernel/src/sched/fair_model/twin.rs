@@ -23,7 +23,7 @@ use super::super::{
     WakeView, fair, is_fair_level, place_reply_wake, place_wake, quantum_ticks,
     reply_wake_exclusion, requeue_local,
 };
-use super::{After, Amid, Event, Mode, Model, Place, Tid, Turn};
+use super::{After, Amid, Event, Meanwhile, Mode, Model, Place, Tid, Turn};
 
 type Tcb = *mut ThreadControlBlock;
 
@@ -411,8 +411,10 @@ impl Kernel
             linked,
             dispatched_on: cpu,
         };
+        let mut requeued = None;
         if outgoing.requeue(requeue, cpu)
         {
+            requeued = Some(requeue);
             // SAFETY: as above.
             unsafe { (*current).state = ThreadState::Ready };
             // SAFETY: current is a live, unlinked test TCB.
@@ -432,7 +434,7 @@ impl Kernel
             // SAFETY: the test's queues link live TCBs.
             unsafe { fair::select_next::<false>(sched, core::ptr::null_mut(), IDLE_PRIORITY) }
         };
-        self.dispatch(cpu, next);
+        self.dispatch(cpu, next, requeued);
         if let Some(t) = passed
             && !core::ptr::eq(next, self.tcbs[t])
         {
@@ -440,11 +442,15 @@ impl Kernel
         }
     }
 
-    /// The dispatch flip of `next`.
-    fn dispatch(&mut self, cpu: usize, next: Tcb)
+    /// The dispatch flip of `next`, the outgoing thread requeued as `requeued`.
+    fn dispatch(&mut self, cpu: usize, next: Tcb, requeued: Option<Requeue>)
     {
         let sched = &self.scheds[cpu];
-        fair::name_running(sched, next);
+        let again = core::ptr::eq(next, sched.current());
+        if !again
+        {
+            fair::name_running(sched, next);
+        }
         if let Some(t) = self.id(next)
         {
             // SAFETY: a live test TCB.
@@ -455,6 +461,10 @@ impl Kernel
         }
         // SAFETY: as above.
         sched.set_current_level(unsafe { (*next).priority.load(Ordering::Relaxed) });
+        if again
+        {
+            fair::settle_reselected(sched, requeued);
+        }
     }
 
     /// `link_passed_held`: the reserved thread the CPU did not switch to.
@@ -684,17 +694,26 @@ impl Kernel
 
     /// The deferred arm of `schedule()`: the selected thread's registers are
     /// not saved, so the CPU hands it back and idles. The CPU's lock is free
-    /// between the claim and the hand-back, where a reply on `amid` links.
-    fn deferred(&mut self, cpu: usize, amid: Option<usize>)
+    /// between the claim and the hand-back, where a reply on another CPU links
+    /// and a priority change finds the thread `current`.
+    fn deferred(&mut self, cpu: usize, amid: Meanwhile)
     {
         let sched = &self.scheds[cpu];
         // SAFETY: the test's queues link live TCBs.
         let next =
             unsafe { fair::select_next::<false>(sched, core::ptr::null_mut(), IDLE_PRIORITY) };
         fair::name_running(sched, next);
-        if let Some(amid) = amid
+        match amid
         {
-            self.reply_and_run(amid);
+            Meanwhile::Nothing => (),
+            Meanwhile::Reply(other) => self.reply_and_run(other),
+            Meanwhile::Level(level) =>
+            {
+                // SAFETY: a live test TCB, claimed on this CPU, where it resides.
+                let change = unsafe { fair::change_level(sched, next, level) };
+                assert_eq!(change, LevelChange::AtReturn);
+                self.stale[cpu] = true;
+            }
         }
         let sched = &self.scheds[cpu];
         // SAFETY: a live test TCB.
@@ -832,13 +851,13 @@ impl Kernel
     /// `pull_under_cpu_locks` and `relocate_ready_thread`.
     fn pull(&mut self, src: usize, dst: usize)
     {
-        let puller = if self.runner(dst).is_some()
+        let puller = if self.scheds[dst].has_no_work()
         {
-            Puller::Busy
+            Puller::Idle
         }
         else
         {
-            Puller::Idle
+            Puller::Busy
         };
         let (from, to) = (&self.scheds[src], &self.scheds[dst]);
         let unpinned = |t: Tcb| {

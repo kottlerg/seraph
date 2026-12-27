@@ -3518,14 +3518,20 @@ pub(super) unsafe fn reap(obj: NonNull<KernelObjectHeader>)
 {
     // SAFETY: the queue's object is live: unreferenced and not freed, or held by
     // the reference that came with it.
-    let refs = references_in(unsafe { obj.as_ref() }.ref_count.load(Ordering::Relaxed));
-    if refs == 0
+    let header = unsafe { obj.as_ref() };
+    let referenced = references_in(header.ref_count.load(Ordering::Relaxed)) != 0;
+    let is_endpoint = header.obj_type == ObjectType::Endpoint;
+    // Only `end_receives` hands over an object that has references.
+    debug_assert!(
+        is_endpoint || !referenced,
+        "reap: a referenced object that is no endpoint"
+    );
+    if !(is_endpoint && referenced)
     {
         // SAFETY: refcount 0 and handed over by its one owner; no lock is held.
         unsafe { dealloc_object(obj) };
         return;
     }
-    // Only `end_receives` hands over an object that has references.
     // SAFETY: an Endpoint header starts an EndpointObject, held as above.
     let state = unsafe { (*obj.as_ptr().cast::<EndpointObject>()).state };
     // SAFETY: the endpoint has no receiver left and its state is live by the
@@ -4272,9 +4278,7 @@ unsafe fn lineage_copy<T>(
         })
 }
 
-/// Free a kernel object that no capability slot references: its reference
-/// count has reached zero, or it is a fresh body that was never published
-/// (see Safety).
+/// Free a kernel object whose reference count has reached zero.
 ///
 /// Dispatches on `obj_type` to run the concrete type's teardown in place,
 /// freeing any sub-resources first, then returns the object's bytes to its
@@ -4284,9 +4288,10 @@ unsafe fn lineage_copy<T>(
 ///
 /// - `ptr` must be the header of a live object constructed in place in
 ///   retype-backed storage (the header sits at offset 0 of its wrapper).
-/// - No capability slot may reference the object: its reference count is 0,
-///   or it is a fresh body that was never published (a create whose insert
-///   fails frees such a body at its initial count of 1).
+/// - The object's reference count is 0. A create whose insert fails drops the
+///   reference it built the object with first: an arm can leave the object to
+///   the reaper (`defer_self_teardown`), which takes a referenced one for an
+///   endpoint handed over with a live reference (`reap`).
 /// - The caller is in one of the contexts [`release_ref`] lists.
 /// - The call may open an [`interrupt_window`]: between every two
 ///   teardowns of its cascade, and between the batches of the walks an arm

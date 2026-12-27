@@ -1346,8 +1346,13 @@ pub(crate) unsafe fn current_tcb() -> *mut crate::sched::thread::ThreadControlBl
 /// object while the handler uses it.
 ///
 /// Dropping the value releases the reference
-/// ([`release_ref`](crate::cap::object::release_ref)); when it was the last,
-/// the object is freed from the dropping context. A `PinnedCap` MUST
+/// ([`release_ref`](crate::cap::object::release_ref)). When it was the last,
+/// the object's teardown starts in the dropping context
+/// ([`LastRef::teardown`](crate::cap::object::LastRef::teardown)): an object
+/// whose teardown is as long as its owner made it, and what a cascade leaves
+/// past its in-place limit, goes to the reaper, which tears it down after the
+/// drop, and any other is freed before the drop returns
+/// (core/kernel/docs/capability-internals.md § Reaper). A `PinnedCap` MUST
 /// therefore be dropped with no lock held, and before the thread parks: a
 /// thread killed while parked never runs its destructor, so a pin held across
 /// a park would keep the object alive for good. Blocking handlers drop it

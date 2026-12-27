@@ -441,7 +441,7 @@ mod tests
         let (root, src, _sib, kids, handle) = mk_tree(a, ID_A, 2, obj);
         DERIVATION_LOCK.write_lock();
         // SAFETY: DERIVATION_LOCK held; the parent of src and sib is live.
-        let whole = unsafe { crate::cap::derivation::splice_out(root) };
+        let whole = unsafe { splice(root) };
         DERIVATION_LOCK.write_unlock();
         assert!(whole);
 

@@ -57,10 +57,10 @@ use core::ptr::NonNull;
 
 use crate::cap::cspace::CSpace;
 use crate::cap::cspace::tests::dummy_object;
-use crate::cap::derivation::harness::{mk_registered_cspace, parent_of};
+use crate::cap::derivation::harness::{mk_registered_cspace, parent_of, splice};
 use crate::cap::derivation::{
     BatchStatus, DERIVATION_LOCK, MAX_REVOKE_EDITS, link_child, replace, resolve_slot,
-    revoke_subtree_batch, revoke_subtree_batch_with_budget, splice_out,
+    revoke_subtree_batch, revoke_subtree_batch_with_budget,
 };
 use crate::cap::drain::drain_batch;
 use crate::cap::object::{KernelObjectHeader, MemoryObject};
@@ -413,7 +413,7 @@ impl World
         let cs = self.cs_of(x);
         DERIVATION_LOCK.write_lock();
         // SAFETY: DERIVATION_LOCK held; x is live.
-        let sound = unsafe { splice_out(x) };
+        let sound = unsafe { splice(x) };
         // SAFETY: single-threaded test ownership; DERIVATION_LOCK held for the
         // occupied-to-free transition.
         unsafe { (*cs).free_slot(x.index.get()) };

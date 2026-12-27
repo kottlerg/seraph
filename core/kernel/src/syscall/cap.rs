@@ -993,8 +993,8 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<u64, SyscallError>
     let node = crate::cap::slot::SlotId::current(cs.id(), target.index);
     // A child list with a dead end (corruption) is dropped and logged; the
     // delete goes on.
-    // SAFETY: DERIVATION_LOCK held; node is a valid SlotId.
-    let _ = unsafe { crate::cap::derivation::splice_out(node) };
+    // SAFETY: DERIVATION_LOCK held; target.slot is the live slot node names.
+    let _ = unsafe { crate::cap::derivation::splice_out(node, target.slot) };
 
     // DERIVATION_LOCK is held, and the slot was found live under this hold.
     let freed = cs.free_found(target.index, target.slot);

@@ -372,7 +372,7 @@ fn serve_fault(
 {
     match gate(&crashd_labels::FAULT_TABLE, msg)
     {
-        Ok(_) => handle_fault(msg, policy, authority, ipc_buf, Dump::Allowed, slot),
+        Ok(_) => handle_fault(msg, policy, authority, ipc_buf, || Dump::Allowed, slot),
         Err(refused) => slot.set(&refused.reply()),
     }
 }
@@ -516,8 +516,8 @@ enum Dump
 /// reaches and log the block on the crash report's `SEND` ([`crash_reporter`]),
 /// or on crashd's own log cap without one, and ask logd the owner a core is
 /// filed under ([`report_owner`]), under a call deadline of [`FAULT_BOUND`],
-/// write a core of the process when `policy` may name it, `dump` allows
-/// one, and the report read it whole, under the dump's own deadline, and log
+/// write a core of the process when `policy` may name it, `dump`, asked once
+/// the block is logged, allows one, and the report read it whole, under the dump's own deadline, and log
 /// the dump's line, wait for logd to write what was logged
 /// ([`await_log_written`], within what is left of the report's deadline),
 /// then end the thread with the report id as the decline reason, and wait
@@ -541,7 +541,7 @@ fn handle_fault(
     policy: &Policy,
     authority: u64,
     ipc_buf: *mut u64,
-    dump: Dump,
+    dump: impl FnOnce() -> Dump,
     slot: &mut Slot,
 )
 {
@@ -604,7 +604,9 @@ fn handle_fault(
                     cause,
                     load_bias: image.load_bias,
                     no_core: gathered.no_core,
-                    dump,
+                    // Asked here: memory that was there as the report began
+                    // may be short again.
+                    dump: dump(),
                     owner,
                 },
                 authority,

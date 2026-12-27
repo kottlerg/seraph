@@ -412,10 +412,10 @@ impl Hold
         self.rooms = read_rooms();
     }
 
-    /// Whether a report or a live core made now may write a core: not while
-    /// crashd holds a fault, nor while memmgr's level reads `CRITICAL` or its
-    /// draw room is short, read now, since memmgr does not signal the draw
-    /// room's closing. A dump's buffers and the file system's writes need
+    /// Whether a report that has logged its block, or a live core, may write a
+    /// core now: not while crashd holds a fault, nor while memmgr's level reads
+    /// `CRITICAL` or its draw room is short, read now, since memmgr does not
+    /// signal the draw room's closing. A dump's buffers and the file system's writes need
     /// pages, and a fault of the file system's threads that memmgr declines for
     /// want of them comes to crashd, which serves nothing until the dump ends,
     /// so a held fault would outlast its stall and the dump would wait on it.
@@ -451,8 +451,7 @@ impl Hold
             reply.set(&refused.reply());
             return;
         }
-        let dump = self.dump();
-        handle_fault(msg, policy, authority, ipc_buf, dump, reply);
+        handle_fault(msg, policy, authority, ipc_buf, || self.dump(), reply);
     }
 
     /// Answer `msg` from the hold endpoint, a fault memmgr declined for want of

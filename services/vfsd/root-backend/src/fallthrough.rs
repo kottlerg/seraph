@@ -106,7 +106,9 @@ pub fn failed_walk(error: NsError) -> IpcMessage
 ///
 /// # Errors
 ///
-/// What kept the directory from being reached or an entry from being read.
+/// What kept the directory from being reached or an entry from being read,
+/// never `InvalidOffset`: its code is `END_OF_DIR`'s, which would end the
+/// listing as if it were complete.
 pub fn readdir(
     fs: &mut impl RootFs,
     through: &Fallthrough,
@@ -117,6 +119,10 @@ pub fn readdir(
     {
         Ok(dir) => dir,
         Err(e) if is_absent(e) => return Ok(IpcMessage::new(fs_labels::END_OF_DIR)),
+        // A driver can answer the walk with any code, `END_OF_DIR`'s included.
+        // An entry's reply cannot bring it here: `readdir_reply` reads that
+        // code as the directory's end.
+        Err(NsError::InvalidOffset) => return Err(NsError::IoError),
         Err(e) => return Err(e),
     };
     let answer = nth_entry(fs, dir, skip);
@@ -329,6 +335,13 @@ mod tests
             assert_eq!(readdir(&mut fs, &at_a(), 1).err(), Some(error));
             assert_eq!((fs.open, fs.discarded), (0, 1));
         }
+        // The walk's error has the code of the directory's end.
+        assert_eq!(NsError::InvalidOffset.as_label(), fs_labels::END_OF_DIR);
+        let mut fs = Fake {
+            enter: Some(NsError::InvalidOffset),
+            ..Fake::default()
+        };
+        assert_eq!(readdir(&mut fs, &at_a(), 0).err(), Some(NsError::IoError));
         let mut fs = Fake {
             replies: vec![entry(b"x")],
             ..Fake::default()

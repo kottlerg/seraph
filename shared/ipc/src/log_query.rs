@@ -699,11 +699,11 @@ pub fn origin_reply(origin: &OriginEntry) -> IpcMessage
 }
 
 /// The origin a [`QUERY_ORIGIN`] reply carries. `None` for a refusal, a
-/// reply of another count, an unknown class, a bit set past the
-/// previous-boot flag, a session id [`SessionId::from_word`] refuses, a
-/// profile name outside the name form or longer than the reply's words, or a
-/// previous boot's origin without the ended flag or with an id word or a
-/// profile name.
+/// reply of another count or of other words than the four and those its
+/// profile name fills, an unknown class, a bit set past the previous-boot
+/// flag, a session id [`SessionId::from_word`] refuses, a profile name outside
+/// the name form, or a previous boot's origin without the ended flag or with
+/// an id word or a profile name.
 #[must_use]
 pub fn origin_entry(reply: &IpcMessage) -> Option<OriginEntry>
 {
@@ -711,21 +711,21 @@ pub fn origin_entry(reply: &IpcMessage) -> Option<OriginEntry>
     {
         return None;
     }
-    let head = reply.word(0);
-    if head >> 18 != 0
+    let (&[head, low, high, id], name) = reply.words().split_first_chunk()?;
+    let len = usize::try_from((head >> 8) & 0xFF).ok()?;
+    if head >> 18 != 0 || name.len() != len.div_ceil(8)
     {
         return None;
     }
-    let len = usize::try_from((head >> 8) & 0xFF).ok()?;
     let ended = head & (1 << 16) != 0;
     let session = if head & ORIGIN_PREVIOUS_BOOT == 0
     {
         Some(OriginSession {
-            id: SessionId::from_word(reply.word(3))?,
-            profile: ProfileName::from_words(reply.words().get(4..)?, len)?,
+            id: SessionId::from_word(id)?,
+            profile: ProfileName::from_words(name, len)?,
         })
     }
-    else if ended && len == 0 && reply.word(3) == 0
+    else if ended && len == 0 && id == 0
     {
         None
     }
@@ -736,7 +736,7 @@ pub fn origin_entry(reply: &IpcMessage) -> Option<OriginEntry>
     Some(OriginEntry {
         class: Class::from_code(head & 0xFF)?,
         ended,
-        owner: OwnerId::from_words(reply.word(1), reply.word(2)),
+        owner: OwnerId::from_words(low, high),
         session,
     })
 }
@@ -785,9 +785,10 @@ pub fn crash_origin_reply(origin: &CrashOrigin) -> IpcMessage
 }
 
 /// The origin a [`CRASH_ORIGIN`] reply carries. `None` for a refusal, a
-/// reply of another count, one that carries a capability, which the caller
-/// deletes as it does any reply's it does not keep, a `data[0]` past a session
-/// class's, or the system's origin with an owner word set.
+/// reply of another count or of other than three words, one that carries a
+/// capability, which the caller deletes as it does any reply's it does not
+/// keep, a `data[0]` past a session class's, or the system's origin with an
+/// owner word set.
 #[must_use]
 pub fn crash_origin(reply: &IpcMessage) -> Option<CrashOrigin>
 {
@@ -797,11 +798,15 @@ pub fn crash_origin(reply: &IpcMessage) -> Option<CrashOrigin>
     {
         return None;
     }
-    let (low, high) = (reply.word(1), reply.word(2));
-    match reply.word(0)
+    let &[head, low, high] = reply.words()
+    else
+    {
+        return None;
+    };
+    match head
     {
         0 => (low == 0 && high == 0).then_some(CrashOrigin::System),
-        head => Some(CrashOrigin::Session {
+        _ => Some(CrashOrigin::Session {
             class: Class::from_code(head.checked_sub(1)?)?,
             owner: OwnerId::from_words(low, high),
         }),
@@ -1688,6 +1693,13 @@ mod tests
             let bad = IpcMessage::builder(reply.label).words(0, &words).build();
             assert_eq!(origin_entry(&bad), None);
         }
+        // A reply short of its four words, or with one past them, is refused.
+        let more = [reply.words(), &[0]].concat();
+        for words in [&more[..1], &more[..3], &more[..]]
+        {
+            let bad = IpcMessage::builder(reply.label).words(0, words).build();
+            assert_eq!(origin_entry(&bad), None, "{} words", words.len());
+        }
         // A bit past the previous-boot flag is refused.
         let mut words = reply.words().to_vec();
         words[0] |= 1 << 18;
@@ -1886,7 +1898,8 @@ mod tests
 
     // Defect caught: a crash origin read as another (a session's class off by
     // one, the system's taken with an owner, an unknown class taken), or read
-    // of a reply that carries a capability, which no such reply does.
+    // of a reply that carries a capability or other than its three words, whose
+    // missing ones read as the system's origin.
     #[test]
     fn a_crash_origin_reads_back_as_built()
     {
@@ -1920,6 +1933,10 @@ mod tests
         assert_eq!(crash_origin(&reply(&[0, 1, 0])), None);
         assert_eq!(crash_origin(&reply(&[0, 0, 1])), None);
         assert_eq!(crash_origin(&reply(&[3, 0, 0])), None);
+        for words in [&[][..], &[0], &[0, 0], &[0, 0, 0, 0]]
+        {
+            assert_eq!(crash_origin(&reply(words)), None, "{words:?}");
+        }
         assert_eq!(crash_origin(&refusal(QUERY_DENIED)), None);
         assert_eq!(
             crash_origin(

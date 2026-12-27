@@ -663,9 +663,9 @@ service executes as built, since procmgr verified it.
   `shared/namespace-protocol/src/client.rs`, which the runtime's walks and listings also run, its
   unmount and session endpoint replies by `unmount_reply` and `endpoint_reply` in
   `shared/ipc/src/fs_labels.rs`, a memory grant's by `memmgr_grant_layout`, logd's answer to a log
-  message by `StreamAnswer::take` in `shared/ipc/src/stream_labels.rs`, and every other by the
-  reply gate, `take`, `take_items` and, for a reply that carries no capability, `capless` in
-  `shared/ipc/src/reply.rs`.
+  message by `StreamAnswer::take` in `shared/ipc/src/stream_labels.rs` and to a flush by
+  `FlushAnswer::take` in `shared/ipc/src/log_flush.rs`, and every other by the reply gate, `take`,
+  `take_items` and, for a reply that carries no capability, `capless` in `shared/ipc/src/reply.rs`.
 
 **Fuzz targets and proof harnesses.**
 
@@ -824,7 +824,9 @@ service executes as built, since procmgr verified it.
   older one included, can run as the leader, wherever its bytes come from.
 - A client of a server it does not trust does not everywhere delete the capabilities of a reply it
   does not take, so such a server can fill the client's `CSpace` (recorded in
-  [#2658](https://github.com/kottlerg/seraph/issues/2658)).
+  [#2657](https://github.com/kottlerg/seraph/issues/2657),
+  [#2658](https://github.com/kottlerg/seraph/issues/2658) and
+  [#2666](https://github.com/kottlerg/seraph/issues/2666)).
 - Some decoders of a fatal service's input carry no property, fuzz target or proof, against rule
   (1). Many handlers of memmgr read words of their requests themselves, outside the decoders rule
   (1) names: `REGISTER_REGION`'s range, protection and flags and, through

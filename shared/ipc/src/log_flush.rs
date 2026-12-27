@@ -14,7 +14,8 @@
 //! status alone: [`FLUSHED`] or [`FLUSH_PENDING`] with the token in `data[0]`
 //! and, for [`FLUSH_PENDING`], the retry hint in milliseconds in `data[1]`,
 //! [`FLUSH_INVALID`] with no data, or the request gate's refusal
-//! (`crate::gate::REQUEST_REFUSED`). The token is logd's: a client hands it back
+//! (`crate::gate::REQUEST_REFUSED`) with its code. No reply carries a capability,
+//! and a client takes none of another shape ([`FlushAnswer::take`]). The token is logd's: a client hands it back
 //! unread, and it holds only for the logd instance that issued it. An
 //! instance reads every token as its own number, so one from before a logd
 //! restart is answered [`FLUSHED`] while it is above every number the new
@@ -26,11 +27,12 @@
 use core::prelude::rust_2024::*;
 
 use crate::IpcMessage;
+use crate::gate::{REQUEST_REFUSED, Refusal};
 use crate::log_labels::LOG_FLUSH;
-use crate::reply;
+use crate::reply::{self, Fault};
 
 /// Reply status: every line before the token is written, or no sink holds
-/// the log for it. `0`, so an empty reply reads as flushed.
+/// the log for it.
 pub const FLUSHED: u64 = 0;
 /// Reply status: lines before the token are still to be written; ask again
 /// with the token after the retry hint. Token 0, which logd never gives (its
@@ -160,24 +162,37 @@ impl FlushAnswer
         }
     }
 
-    /// Read a reply: the answer, or the refusal status. A retry hint past
-    /// `u32::MAX` milliseconds reads as `u32::MAX`.
+    /// Read a reply: the answer, with exactly the words its status carries. A
+    /// retry hint past `u32::MAX` milliseconds reads as `u32::MAX`.
     ///
     /// # Errors
-    /// The reply's status when it is neither [`FLUSHED`] nor
-    /// [`FLUSH_PENDING`].
-    pub fn decode(reply: &IpcMessage) -> Result<Self, u64>
+    /// [`Fault::Refused`] with the status of a refusal: [`FLUSH_INVALID`] with
+    /// no word, or the request gate's [`REQUEST_REFUSED`] with one of its
+    /// codes. [`Fault::Malformed`] for any other reply, one that carries a
+    /// capability among them. Every capability the reply delivered is deleted
+    /// first.
+    pub fn take(reply: &IpcMessage) -> Result<Self, Fault>
     {
-        match reply.label
+        Self::take_with(reply, reply::delete)
+    }
+
+    /// [`FlushAnswer::take`], deleting each capability with `delete`.
+    pub(crate) fn take_with(reply: &IpcMessage, delete: impl FnMut(u64)) -> Result<Self, Fault>
+    {
+        let reply = reply::capless_with(reply, delete)?;
+        match (reply.label, reply.words())
         {
-            FLUSHED => Ok(Self::Flushed {
-                token: reply.word(0),
+            (FLUSHED, &[token]) => Ok(Self::Flushed { token }),
+            (FLUSH_PENDING, &[token, hint]) => Ok(Self::Pending {
+                token,
+                retry_ms: u32::try_from(hint).unwrap_or(u32::MAX),
             }),
-            FLUSH_PENDING => Ok(Self::Pending {
-                token: reply.word(0),
-                retry_ms: u32::try_from(reply.word(1)).unwrap_or(u32::MAX),
-            }),
-            status => Err(status),
+            (FLUSH_INVALID, []) => Err(Fault::Refused(FLUSH_INVALID)),
+            (REQUEST_REFUSED, &[code]) if Refusal::from_code(code).is_some() =>
+            {
+                Err(Fault::Refused(REQUEST_REFUSED))
+            }
+            _ => Err(Fault::Malformed),
         }
     }
 }
@@ -193,8 +208,8 @@ pub const fn refusal(status: u64) -> IpcMessage
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Next
 {
-    /// The wait is over: the log is flushed, logd refused the call or did
-    /// not answer it, or the bound has passed.
+    /// The wait is over: the log is flushed, logd refused the call or gave it
+    /// no valid answer, or the bound has passed.
     Done,
     /// Sleep `wait_ms`, then ask again with `token`, or with a new flush for
     /// token 0 ([`FLUSH_PENDING`]).
@@ -213,20 +228,16 @@ pub fn call_timeout(elapsed_ms: u64, bound_ms: u32) -> Option<u32>
     u32::try_from(left).ok().filter(|&ms| ms > 0)
 }
 
-/// What follows a call that logd answered with `reply` (`None` for a call
-/// that failed or timed out), `elapsed_ms` into a wait bounded by
-/// `bound_ms`: the hint is slept, at least 1 ms and never past the bound.
+/// What follows a call that logd answered with `answer` (`None` for a call
+/// that failed or timed out, or whose reply was a refusal or malformed),
+/// `elapsed_ms` into a wait bounded by `bound_ms`: the hint is slept, at least
+/// 1 ms and never past the bound.
 #[must_use]
-pub fn next(reply: Option<&IpcMessage>, elapsed_ms: u64, bound_ms: u32) -> Next
+pub fn next(answer: Option<FlushAnswer>, elapsed_ms: u64, bound_ms: u32) -> Next
 {
-    let Some(reply) = reply
-    else
+    match answer
     {
-        return Next::Done;
-    };
-    match FlushAnswer::decode(reply)
-    {
-        Ok(FlushAnswer::Pending { token, retry_ms }) =>
+        Some(FlushAnswer::Pending { token, retry_ms }) =>
         {
             let left = u64::from(bound_ms).saturating_sub(elapsed_ms);
             if left == 0
@@ -241,7 +252,7 @@ pub fn next(reply: Option<&IpcMessage>, elapsed_ms: u64, bound_ms: u32) -> Next
                 }
             }
         }
-        Ok(FlushAnswer::Flushed { .. }) | Err(_) => Next::Done,
+        Some(FlushAnswer::Flushed { .. }) | None => Next::Done,
     }
 }
 
@@ -250,11 +261,11 @@ pub fn next(reply: Option<&IpcMessage>, elapsed_ms: u64, bound_ms: u32) -> Next
 /// of `kind`: ask for a new flush, and while logd answers [`FLUSH_PENDING`]
 /// sleep its retry hint and ask again with its token (with a new flush for
 /// token 0), until it answers [`FLUSHED`], refuses, or does not answer, or
-/// the bound passes. No answer carries a capability: a reply that does has
-/// each one deleted ([`reply::capless`]) and ends the wait. `elapsed_ms` reads the milliseconds since the wait
-/// began, `call` makes one `LOG_FLUSH` call with the given timeout in
-/// milliseconds (its reply, or `None` for a call that failed or timed out),
-/// and `sleep_ms` sleeps. Each call's timeout is the time left, so the wait
+/// the bound passes. A malformed reply ends the wait too, each capability it
+/// carries deleted ([`FlushAnswer::take`]). `elapsed_ms` reads the milliseconds
+/// since the wait began, `call` makes one `LOG_FLUSH` call with the given
+/// timeout in milliseconds (its reply, or `None` for a call that failed or
+/// timed out), and `sleep_ms` sleeps. Each call's timeout is the time left, so the wait
 /// never outlasts its bound, whatever logd answers; it allocates nothing.
 pub fn wait(
     bound_ms: u32,
@@ -288,7 +299,7 @@ fn wait_with(
         let reply = call(&request(token, kind), timeout);
         let answer = reply
             .as_ref()
-            .and_then(|reply| reply::capless_with(reply, &mut delete).ok());
+            .and_then(|reply| FlushAnswer::take_with(reply, &mut delete).ok());
         match next(answer, elapsed_ms(), bound_ms)
         {
             Next::Done => return,
@@ -323,7 +334,8 @@ mod proofs
         property::log::flush_request_holds(&property::any_message::<4>());
     }
 
-    /// Every answer is read exactly and round-trips, and the wait takes the
+    /// Every reply of up to 3 data words is read exactly or refused, with its
+    /// capabilities deleted, every answer round-trips, and the wait takes the
     /// next step its contract names. Unwind bound as for the request.
     #[kani::proof]
     #[kani::unwind(6)]
@@ -339,7 +351,6 @@ mod tests
     use core::cell::Cell;
 
     use super::*;
-    use crate::gate::REQUEST_REFUSED;
 
     #[test]
     fn request_round_trips()
@@ -429,28 +440,50 @@ mod tests
             },
         ]
         {
-            assert_eq!(FlushAnswer::decode(&answer.reply()), Ok(answer));
+            assert_eq!(FlushAnswer::take(&answer.reply()), Ok(answer));
         }
     }
 
-    // An empty reply, which a receiver that does not serve the label gives,
-    // reads as flushed, so a client never waits on one.
+    // Defect caught: a reply read by its label alone, its missing words as 0,
+    // so a pending answer without a token or a hint kept the wait going.
     #[test]
-    fn empty_reply_reads_as_flushed()
+    fn a_reply_with_other_words_than_its_status_carries_is_malformed()
     {
-        assert_eq!(
-            FlushAnswer::decode(&IpcMessage::new(0)),
-            Ok(FlushAnswer::Flushed { token: 0 })
-        );
+        let words = [7, 1, 9];
+        for (status, carried) in [
+            (FLUSHED, Some(1)),
+            (FLUSH_PENDING, Some(2)),
+            (FLUSH_INVALID, Some(0)),
+            (REQUEST_REFUSED, None),
+            (2, None),
+        ]
+        {
+            for count in (0..=words.len()).filter(|&count| Some(count) != carried)
+            {
+                let reply = IpcMessage::builder(status)
+                    .words(0, &words[..count])
+                    .build();
+                assert_eq!(
+                    FlushAnswer::take(&reply),
+                    Err(Fault::Malformed),
+                    "status {status:#x} with {count} words"
+                );
+            }
+        }
     }
 
     #[test]
     fn refusals_decode_as_their_status()
     {
-        for status in [FLUSH_INVALID, REQUEST_REFUSED]
-        {
-            assert_eq!(FlushAnswer::decode(&refusal(status)), Err(status));
-        }
+        assert_eq!(
+            FlushAnswer::take(&refusal(FLUSH_INVALID)),
+            Err(Fault::Refused(FLUSH_INVALID))
+        );
+        let gate = IpcMessage::builder(REQUEST_REFUSED).word(0, 1).build();
+        assert_eq!(
+            FlushAnswer::take(&gate),
+            Err(Fault::Refused(REQUEST_REFUSED))
+        );
     }
 
     #[test]
@@ -461,7 +494,7 @@ mod tests
             .word(1, u64::MAX)
             .build();
         assert_eq!(
-            FlushAnswer::decode(&reply),
+            FlushAnswer::take(&reply),
             Ok(FlushAnswer::Pending {
                 token: 3,
                 retry_ms: u32::MAX
@@ -469,21 +502,42 @@ mod tests
         );
     }
 
-    fn pending(token: u64, retry_ms: u32) -> IpcMessage
+    fn pending(token: u64, retry_ms: u32) -> FlushAnswer
     {
-        FlushAnswer::Pending { token, retry_ms }.reply()
+        FlushAnswer::Pending { token, retry_ms }
     }
 
     // Defect caught: a wait that went on after logd said the log is flushed,
-    // refused the call, or did not answer it, holding the power-off or the
-    // decline for its whole bound.
+    // refused the call, gave a malformed reply or did not answer it, holding
+    // the power-off or the decline for its whole bound.
     #[test]
-    fn the_wait_ends_on_flushed_a_refusal_or_no_answer()
+    fn the_wait_ends_on_flushed_a_refusal_a_malformed_reply_or_no_answer()
     {
-        let flushed = FlushAnswer::Flushed { token: 9 }.reply();
-        assert_eq!(next(Some(&flushed), 0, 1000), Next::Done);
-        assert_eq!(next(Some(&refusal(REQUEST_REFUSED)), 0, 1000), Next::Done);
-        assert_eq!(next(None, 0, 1000), Next::Done);
+        let replies = [
+            Some(FlushAnswer::Flushed { token: 9 }.reply()),
+            Some(refusal(FLUSH_INVALID)),
+            Some(IpcMessage::builder(REQUEST_REFUSED).word(0, 1).build()),
+            Some(IpcMessage::builder(FLUSH_PENDING).word(0, 9).build()),
+            Some(refusal(FLUSH_PENDING)),
+            None,
+        ];
+        for reply in replies
+        {
+            let clock = Cell::new(0u64);
+            let mut calls = 0usize;
+            wait(
+                1000,
+                Flush::Barrier,
+                || clock.get(),
+                |_, _| {
+                    calls += 1;
+                    reply
+                },
+                |ms| clock.set(clock.get() + ms.max(100)),
+            );
+            let label = reply.map(|reply| reply.label);
+            assert_eq!((calls, clock.get()), (1, 0), "reply {label:?}");
+        }
     }
 
     // Defect caught: a wait that dropped the token, so each call started a
@@ -492,7 +546,7 @@ mod tests
     fn a_pending_answer_is_asked_again_with_its_token_after_its_hint()
     {
         assert_eq!(
-            next(Some(&pending(41, 12)), 100, 1000),
+            next(Some(pending(41, 12)), 100, 1000),
             Next::Again {
                 token: 41,
                 wait_ms: 12
@@ -507,8 +561,8 @@ mod tests
     fn a_pending_token_0_is_asked_again_as_a_new_flush()
     {
         let replies = [
-            pending(0, 10),
-            pending(5, 3),
+            pending(0, 10).reply(),
+            pending(5, 3).reply(),
             FlushAnswer::Flushed { token: 5 }.reply(),
         ];
         let calls = Cell::new(0usize);
@@ -544,21 +598,21 @@ mod tests
     fn the_hint_is_clamped_to_the_time_left_and_at_least_a_millisecond()
     {
         assert_eq!(
-            next(Some(&pending(1, 900)), 950, 1000),
+            next(Some(pending(1, 900)), 950, 1000),
             Next::Again {
                 token: 1,
                 wait_ms: 50
             }
         );
         assert_eq!(
-            next(Some(&pending(1, 0)), 0, 1000),
+            next(Some(pending(1, 0)), 0, 1000),
             Next::Again {
                 token: 1,
                 wait_ms: 1
             }
         );
-        assert_eq!(next(Some(&pending(1, 5)), 1000, 1000), Next::Done);
-        assert_eq!(next(Some(&pending(1, 5)), u64::MAX, 1000), Next::Done);
+        assert_eq!(next(Some(pending(1, 5)), 1000, 1000), Next::Done);
+        assert_eq!(next(Some(pending(1, 5)), u64::MAX, 1000), Next::Done);
     }
 
     #[test]
@@ -577,8 +631,8 @@ mod tests
     {
         let clock = Cell::new(0u64);
         let replies = [
-            pending(7, 3),
-            pending(7, 4),
+            pending(7, 3).reply(),
+            pending(7, 4).reply(),
             FlushAnswer::Flushed { token: 7 }.reply(),
         ];
         let mut asked = [Some(u64::MAX); 4];
@@ -626,7 +680,7 @@ mod tests
             |_, timeout| {
                 timeouts[calls] = timeout;
                 calls += 1;
-                Some(pending(2, 400))
+                Some(pending(2, 400).reply())
             },
             |ms| clock.set(clock.get() + ms),
         );

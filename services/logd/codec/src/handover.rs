@@ -662,6 +662,7 @@ impl<const N: usize> Default for NameResend<N>
 mod tests
 {
     use ipc::log_labels::authority_badge;
+    use ipc::reply::Fault;
 
     /// `msg` as received with `badge`.
     fn badged(mut msg: ipc::IpcMessage, badge: u64) -> ipc::IpcMessage
@@ -807,7 +808,7 @@ mod tests
                 &badged(request(None, kind), authority_badge(LOG_FLUSH_AUTHORITY)),
             );
             assert_eq!(
-                FlushAnswer::decode(&reply),
+                FlushAnswer::take(&reply),
                 Ok(FlushAnswer::Flushed { token: 0 })
             );
             let reply = answer(
@@ -815,7 +816,7 @@ mod tests
                 &badged(request(Some(7), kind), authority_badge(LOG_FLUSH_AUTHORITY)),
             );
             assert_eq!(
-                FlushAnswer::decode(&reply),
+                FlushAnswer::take(&reply),
                 Ok(FlushAnswer::Flushed { token: 7 })
             );
         }
@@ -826,7 +827,10 @@ mod tests
                 authority_badge(LOG_QUERY_AUTHORITY),
             ),
         );
-        assert_eq!(FlushAnswer::decode(&reply), Err(REQUEST_REFUSED));
+        assert_eq!(
+            FlushAnswer::take(&reply),
+            Err(Fault::Refused(REQUEST_REFUSED))
+        );
         let unknown = ipc::IpcMessage::builder(LOG_FLUSH)
             .word(0, 8)
             .word(1, 0)
@@ -835,7 +839,10 @@ mod tests
             false,
             &badged(unknown, authority_badge(LOG_FLUSH_AUTHORITY)),
         );
-        assert_eq!(FlushAnswer::decode(&reply), Err(FLUSH_INVALID));
+        assert_eq!(
+            FlushAnswer::take(&reply),
+            Err(Fault::Refused(FLUSH_INVALID))
+        );
     }
 
     /// Defect caught: an orderly end or a resume init-logd answered `FLUSHED`
@@ -858,7 +865,7 @@ mod tests
                     &badged(request(token, kind), authority_badge(LOG_FLUSH_AUTHORITY)),
                 );
                 assert_eq!(
-                    FlushAnswer::decode(&reply),
+                    FlushAnswer::take(&reply),
                     Ok(FlushAnswer::Pending {
                         token: 0,
                         retry_ms: super::DRAINING_FLUSH_RETRY_MS
@@ -891,7 +898,10 @@ mod tests
                 authority_badge(LOG_QUERY_AUTHORITY),
             ),
         );
-        assert_eq!(FlushAnswer::decode(&reply), Err(REQUEST_REFUSED));
+        assert_eq!(
+            FlushAnswer::take(&reply),
+            Err(Fault::Refused(REQUEST_REFUSED))
+        );
     }
 
     /// Defect caught: a session minter's `RESET_SESSIONS` and `OPEN_SESSION`

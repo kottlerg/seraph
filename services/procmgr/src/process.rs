@@ -126,8 +126,10 @@ impl Drop for BadgeReservation<'_>
 /// § Concurrency). Every holder of the lock makes only syscalls that do not
 /// block on another process, and an IPC call is made after the lock is
 /// released, with one departure: a growth of procmgr's heap calls memmgr,
-/// which does not call procmgr. A log line calls nothing: procmgr's log
-/// sender sends it (`services/procmgr/README.md` § Log sender).
+/// which does not call procmgr. A log line calls nothing, since procmgr's log
+/// sender sends it, unless no sender could be started: it then calls logd,
+/// which answers without waiting on the lock, for a bounded time
+/// (`services/procmgr/README.md` § Log sender).
 ///
 /// The stop thread waits on `stops`, with the lock released, for a marked
 /// process to stop, and the teardown threads on `teardowns` for a teardown

@@ -202,8 +202,10 @@ pub struct InitReapState
 /// counted, and `Reaped` (terminal) once `run_reap` has torn init down.
 /// A holder can make one IPC call, a departure from holding no lock across
 /// a call: a growth of procmgr's heap calls memmgr, which does not call
-/// procmgr. The log line of a refused round calls nothing: it is queued for
-/// the log sender (`services/procmgr/README.md` § Log sender).
+/// procmgr. The log line of a refused round is queued for the log sender and
+/// calls nothing, unless no sender could be started: it then calls logd,
+/// which answers without waiting on the lock, for a bounded time
+/// (`services/procmgr/README.md` § Log sender).
 static STATE: Mutex<InitReap<InitReapState>> = Mutex::new(InitReap::Empty);
 
 /// Refuse a handoff request through the worker's slot `reply`, and dispose

@@ -703,7 +703,8 @@ The shared state is behind these locks:
 Under any of these locks, one IPC call can still happen, a departure from holding no lock across a
 call ([docs/ipc-design.md](../../docs/ipc-design.md) § Multi-threaded servers), stated where each
 lock is defined: a growth of procmgr's heap calls memmgr, which calls no procmgr label. A log line
-calls nothing: it is queued for the log sender (§ Log sender).
+is queued for the log sender and calls nothing; only when no sender could be started does it call
+logd, for a bounded time and without waiting on the lock (§ Log sender).
 
 The init-reap lock, then the death-set lock, is the only order in which two of them are held. The
 table lock is never held with the death-set lock: the reaper copies each pass's death events out

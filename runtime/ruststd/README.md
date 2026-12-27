@@ -1208,12 +1208,13 @@ own, and neither spawn can deadlock with such a request:
   restored, and a refused `CSpace` top-up, once per streak of refusals;
   [services/procmgr/README.md](../../services/procmgr/README.md) § Concurrency and § CSpace
   headroom), and the line of a refused registration whose debugger binding it cannot bind back to
-  the crash endpoint. A worker can also wait on the table lock while another writes a line under
-  it, on a path no request takes every time. While no logd receives (on a restart; on the first
-  launch init-logd still serves the endpoint), each such line, and each line another of its
-  workers writes meanwhile, waits out its bound (`LOG_CALL_TIMEOUT_MS`, or
-  `LOG_CALL_UNANSWERED_TIMEOUT_MS` once procmgr's calls have waited that long unanswered); a
-  registration served with none of them waits on no logd.
+  the crash endpoint. procmgr's log sender sends them: a worker queues its line and calls nothing
+  ([services/procmgr/README.md](../../services/procmgr/README.md) § Log sender), so a registration
+  waits on no logd, whichever worker writes a line meanwhile and whether or not it holds the table
+  lock. Only when procmgr could not start that sender does each worker send its own lines. While no
+  logd receives (on a restart; on the first launch init-logd still serves the endpoint), each such
+  line then waits out its bound (`LOG_CALL_TIMEOUT_MS`, or `LOG_CALL_UNANSWERED_TIMEOUT_MS` once
+  procmgr's calls have waited that long unanswered).
 
 Two patterns would deadlock once they hold every one of procmgr's request workers, and no in-tree
 process follows either: a spawner that waits on its new thread without bound while procmgr waits on

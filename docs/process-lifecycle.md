@@ -621,7 +621,7 @@ and keeps, per process, which of them stands:
 
 While no transition of the process is in flight:
 
-1. `held` is true exactly when a stop, a capture or a dump stands.
+1. `held` is true exactly when a stop, a capture or a dump stands, until the process ends.
 2. procmgr asks the kernel to hold only a space it does not hold and to release only one it holds,
    so the kernel refuses none of procmgr's own calls.
 3. A capture is refused `SPACE_HELD` only by another capture, and a dump only by another dump. A
@@ -686,13 +686,18 @@ ended answers `INVALID_BADGE`. A hold refused with `InvalidState`, by a hold pro
 which none can be while `RIGHTS_AS_HOLD` stays procmgr's, answers `SPACE_HELD`. A release the
 kernel refuses, of a space whose teardown began or that no hold holds, commits as made.
 
-An end takes no transition: the teardown removes the process's entry and the space ends, held or
-not. A transition in flight across an end finds the entry gone at its commit, releases a hold its
-call took, and answers `INVALID_BADGE`. procmgr posts a stop or a continue to the process's
-observers that asked for them at its commit, under the process table's lock, so each such observer
-receives them in the order of the transitions. The end takes the observers out of the entry in the
-same critical section that ends it, and posts the end to them after, so no stop or continue follows
-the end.
+The process's end is its last transition. Once a destroy, an exit or a fault has marked the
+process, no other transition of it begins: each is answered `INVALID_BADGE`. One in flight at the
+mark commits, and the end waits for that commit. The end then takes the kernel's hold of the space
+for good, or keeps the one that stands: no `CONTINUE` and no end of a capture or a dump releases
+it, so no thread of the process runs again
+([services/procmgr/README.md](../services/procmgr/README.md#process-ends) § Process Ends). The
+process's entry stays in the table until its teardown.
+
+procmgr posts a stop or a continue to the process's observers that asked for them at its commit,
+under the process table's lock, so each such observer receives them in the order of the
+transitions. The teardown takes the observers in the critical section that takes the entry out of
+the table, and posts the end to them after, so no stop or continue follows the end.
 
 `STOP_SELF` arrives while its sender is parked in its call. procmgr holds the sender's space, then
 replies; the kernel deposits the reply in the parked thread, which returns only after a release.

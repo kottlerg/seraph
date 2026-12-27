@@ -279,6 +279,22 @@ impl Host
         reply.label
     }
 
+    /// The host's launcher handle, which names its job.
+    pub(super) fn launcher(&self) -> u64
+    {
+        self.launcher
+    }
+
+    /// Delete the caps of the host, which was destroyed.
+    pub(super) fn release(self)
+    {
+        let _ = syscall::cap_delete(self.relay);
+        for &cap in self.reply.caps()
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+    }
+
     /// End the host, and require it to exit 0.
     pub(super) fn close(self, phase: &str)
     {

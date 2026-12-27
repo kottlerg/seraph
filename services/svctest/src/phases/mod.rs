@@ -150,6 +150,7 @@ pub mod crashd_hold;
 pub mod critical_creates;
 pub mod deadline;
 pub mod debugger;
+pub mod destroy_share;
 pub mod devmgr;
 pub mod discard;
 pub mod drivers;
@@ -406,6 +407,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(namespace::late());
     out.extend_from_slice(procmgr::command_phases());
     out.extend_from_slice(process_tree::phases());
+    out.extend_from_slice(destroy_share::phases());
     out.extend_from_slice(startup::late());
     out.extend_from_slice(fs_ipc::relative_only());
     out.extend_from_slice(pwrmgr::gate_only());

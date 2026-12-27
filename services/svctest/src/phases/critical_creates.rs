@@ -164,7 +164,7 @@ const NO_REPLY: u64 = u64::MAX;
 const ATTEMPTS: usize = 4;
 
 /// The ticks of memhog (`mem_fill::TICK_MS`) the phase sleeps after a destroy,
-/// so memhog takes back what the destroy freed.
+/// so the child is torn down and memhog takes back what that freed.
 const TAKE_BACK_TICKS: u64 = 3;
 
 /// The file caps of `/system/tests/fixtures/programs/spawn-target` and their sizes, as
@@ -330,7 +330,7 @@ fn call_label_within(fixture: u64, label: u64, bound_ms: u32) -> u64
 /// Make up to [`ATTEMPTS`] creates of svctest's own, one from each of `files`,
 /// recording each reply label in `labels`, and stop at the first that is not
 /// `SUCCESS`: the creates made. Destroys each child a create makes, and
-/// sleeps so memhog takes back what the destroy freed. Allocates nothing.
+/// sleeps for [`TAKE_BACK_TICKS`]. Allocates nothing.
 fn own_creates(files: &Files, labels: &mut [u64; ATTEMPTS]) -> usize
 {
     let mut made: usize = 0;
@@ -344,7 +344,6 @@ fn own_creates(files: &Files, labels: &mut [u64; ATTEMPTS]) -> usize
                 if reply.label == procmgr_errors::SUCCESS
                 {
                     discard_child(&reply);
-                    // memhog takes back what the destroy freed.
                     let _ = syscall::thread_sleep(TAKE_BACK_TICKS * mem_fill::TICK_MS);
                 }
                 reply.label

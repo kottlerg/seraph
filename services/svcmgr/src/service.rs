@@ -139,6 +139,14 @@ pub struct ServiceEntry
     /// the handle init endowed; zero for memmgr and procmgr, which procmgr
     /// did not create.
     pub process_handle: u64,
+    /// The queue procmgr posts the current instance's end to, once it has
+    /// reclaimed what the instance and every process below it held
+    /// (`procmgr_labels::OBSERVE`): a restart waits for that post before its
+    /// create (`restart::await_release`). It outlives [`Self::process_handle`]
+    /// until the post, or until no instance follows. Zero for a service of no
+    /// instance, for memmgr and procmgr, and for one whose queue svcmgr could
+    /// not make.
+    pub end_queue: u64,
     /// Namespace-policy kind reconciliation recorded from the `.svc`
     /// `namespace = ...` line; one of `ipc::svcmgr_labels::NS_POLICY_*`.
     /// svcmgr re-applies this shape on every restart so attenuation
@@ -178,6 +186,7 @@ impl ServiceEntry
             node_handle: 0,
             bootstrap_badge: 0,
             process_handle: 0,
+            end_queue: 0,
             // Fail-safe default: an empty slot has no installed
             // policy yet, so `None` (no namespace cap delivered) is
             // the correct shape if any code path were to inspect it

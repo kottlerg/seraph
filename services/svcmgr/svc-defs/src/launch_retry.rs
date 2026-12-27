@@ -5,9 +5,19 @@
 
 //! The launch retry: the bound and the delays on which svcmgr makes again the
 //! create of a launch, a first launch or a restart, that failed because the
-//! service's binary was not read ([`CreateFailure::NotRead`]), and the hold
-//! of a first launch behind a provider whose launch waits to be retried
+//! service's binary was not read ([`CreateFailure::NotRead`]) or, for a
+//! restart, because procmgr had not torn the last instance down
+//! ([`CreateFailure::NotReleased`]), and the hold of a first launch behind a
+//! provider whose launch waits to be retried
 //! (`services/svcmgr/docs/restart-protocol.md` § Launch retry).
+//!
+//! A restart's create follows the end procmgr posts of the last instance once
+//! it has reclaimed what that instance and every process below it held: until
+//! then its memory is not back, and a receive it was parked in can still take
+//! a request of the service's endpoint. svcmgr waits for the post up to
+//! [`RELEASE_BOUND_MS`], and otherwise makes the create after the delays
+//! below: a teardown is as long as what the instance held, and waits for those
+//! procmgr runs before it.
 //!
 //! A file server that stalls or fails a read (slow hardware, error recovery,
 //! a loaded host) fails a create that a later one can outlive: the walk to
@@ -34,8 +44,9 @@
 use crate::Definition;
 use crate::memory_wait::Timer;
 
-/// The retries svcmgr makes of one launch whose create failed because its
-/// binary was not read, before it gives the launch up. With the delays of
+/// The retries svcmgr makes of one launch whose create failed for a cause it
+/// retries later ([`CreateFailure::retried_later`]), before it gives the
+/// launch up. With the delays of
 /// [`retry_delay_ms`] they span 63 s, as devmgr's retries of a driver's
 /// start do (`services/devmgr/docs/responsibilities.md` § Create retry), past
 /// a stall of the root filesystem of tens of seconds. A tuning value.
@@ -44,6 +55,13 @@ pub const LAUNCH_RETRY_LIMIT: u32 = 6;
 /// The delay before a launch's first retry, in milliseconds; each later
 /// retry waits twice the delay before it ([`retry_delay_ms`]).
 pub const LAUNCH_RETRY_FIRST_MS: u64 = 1000;
+
+/// The longest svcmgr waits for the end of a service's last instance before
+/// one attempt at the next one's create, in milliseconds. svcmgr serves nothing
+/// else meanwhile, and the log sink's restart budget takes one such wait for
+/// each kill of a hung instance (`crate::sink_watch`), which bounds it. A
+/// tuning value.
+pub const RELEASE_BOUND_MS: u64 = 500;
 
 /// Nanoseconds per millisecond.
 const NS_PER_MS: u64 = 1_000_000;
@@ -77,8 +95,8 @@ pub struct LaunchRetry
 
 impl LaunchRetry
 {
-    /// The retry that follows attempt `made` of a launch, refused at
-    /// `now_ns` because the binary was not read: `made` is 0 for the launch
+    /// The retry that follows attempt `made` of a launch, failed at
+    /// `now_ns` for a cause retried later: `made` is 0 for the launch
     /// itself and `n` for its retry `n`. Retry `made + 1`, due its delay
     /// ([`retry_delay_ms`]) after `now_ns`; `None` once `made` is
     /// [`LAUNCH_RETRY_LIMIT`]: the launch is given up.

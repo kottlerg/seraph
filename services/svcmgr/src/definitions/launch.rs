@@ -39,6 +39,9 @@ pub struct Launched
 {
     pub thread_cap: u64,
     pub process_handle: u64,
+    /// The queue procmgr posts the child's end to
+    /// (`restart::bind_instance_observers`).
+    pub end_queue: u64,
     /// Persistent service-endpoint source for a `provides = ...` service,
     /// stored on the `ServiceEntry` so restarts re-serve a fresh RECV on
     /// the same object: the one [`precreate`] made for a provider a seed
@@ -751,19 +754,39 @@ fn launch_created(
     // Bind the death observers BEFORE start_process so any immediate
     // post-start death is captured. Thread is suspended at this
     // point — no userspace code has run yet.
-    if !bind_instance_observers(
+    let Some(end_queue) = bind_instance_observers(
         ctx,
         created.thread_cap,
         created.process_handle,
         bind_target.correlator(),
     )
+    else
     {
         std::os::seraph::log!(warn: "launch {}: death observer bind failed", def.name);
         destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
         delete_caps(&[created.session_creator]);
         return None;
-    }
+    };
 
+    let launched = start_created(def, created, ctx, registry, (role, precreated, end_queue));
+    if launched.is_none()
+    {
+        delete_caps(&[end_queue]);
+    }
+    launched
+}
+
+/// The steps of [`launch_created`] once the observers are bound, from the
+/// bootstrap caps on. `None` when a step fails, the child destroyed and
+/// `end_queue` left to the caller.
+fn start_created(
+    def: &Definition,
+    created: &CreatedProcess,
+    ctx: &RestartCtx,
+    registry: &mut registry::Registry,
+    (role, precreated, end_queue): (Role, u64, u64),
+) -> Option<Launched>
+{
     // Bootstrap cap set + (for providers) the persistent service endpoint.
     // The log-sink service (real-logd) gets a svcmgr-minted round from the
     // reserved log-sink sources; the parser guarantees it declares neither
@@ -862,6 +885,7 @@ fn launch_created(
     Some(Launched {
         thread_cap: created.thread_cap,
         process_handle,
+        end_queue,
         provided_endpoint,
         stop_endpoint,
         node_handle: created.node_handle,

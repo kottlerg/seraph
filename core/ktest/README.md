@@ -46,6 +46,7 @@ core/ktest/
     ├── cspace_geometry.rs  # Mirrors of the kernel's CSpace directory geometry
     ├── serial.rs           # Direct serial output
     ├── framebuffer.rs      # Direct framebuffer output
+    ├── icount.rs           # Tier I: instruction counts under QEMU's icount
     ├── frame_pool.rs       # Memory capability pool for tests that map memory
     ├── init_info.rs        # The InitInfo capability-descriptor array, for initial-cap lookups
     ├── spawn.rs            # Child-thread spawn helpers, argument blocks, exit probes,
@@ -74,9 +75,9 @@ core/ktest/
 
 ## Test structure
 
-Tests are organised across five tiers (unit, integration, stress, benchmark, and exact counts
-under icount). The first four run on every boot by default, the last in the benchmark image
-([§ Tier I](#tier-i--archrun_icount)). Each of the first four lives in its own
+Tests are organised across five tiers (unit, integration, stress, benchmark, and instruction
+counts under icount). The first four run on every boot by default, the last in the benchmark image
+([§ Tier I](#tier-i--srcicountrs)). Each of the first four lives in its own
 source directory and follows a one-file rule (one file per surface, scenario, or
 race or resource invariant, as Source Layout lists per tier), except its
 architecture-only tests, which live under `src/arch/<arch>/` (see below).
@@ -85,8 +86,8 @@ architecture-only tests, which live under `src/arch/<arch>/` (see below).
 selected by `target_arch` in `src/arch/mod.rs`, each exposing the same
 entry points, constants, and modules, and no `#[cfg(target_arch)]` appears
 elsewhere in ktest. Tier 1 reaches the tests behind it through
-`crate::arch::run_unit`, Tier 2 through `crate::arch::run_integration`, and Tier I, whose cases
-are all architecture-only, through `crate::arch::run_icount`;
+`crate::arch::run_unit`, Tier 2 through `crate::arch::run_integration`, and Tier I through
+`crate::arch::run_icount`;
 arch-neutral tests take the vector of a not-present user store from
 `crate::arch::PAGE_FAULT_STORE_VECTOR` and that of an illegal-instruction
 fault from `crate::arch::ILLEGAL_INSTRUCTION_VECTOR`, raise the latter through
@@ -138,8 +139,8 @@ subsystem, mirroring the kernel's own source layout.
 |---|---|
 | `cap.rs` | `SYS_CAP_CREATE` (an endpoint or notification anchored or not) and `SYS_CAP_CREATE_THREAD`, `SYS_CAP_DERIVE` (a copy into the same `CSpace` or another, with attenuated rights or a badge), `SYS_CAP_MOVE`, `SYS_ENDPOINT_BADGE` (the badge read back, and the refusals: no Receive, another endpoint, a non-endpoint cap, a deleted handle), `SYS_ENDPOINT_IDENTIFY` (a match through badged, derived and copied caps, and through a key carrying Identify alone; no match for another endpoint or a non-endpoint cap; the refusals: a key without Identify, Receive and Grant included, a key whose `RIGHTS_ALL` derive, badged derive or copy does not regain it, a non-endpoint key, a deleted handle), `SYS_CAP_REVOKE`, `SYS_CAP_DELETE`, `CSpace` teardown, and the bounds of handle resolution (`lookup_bounds`); `create_untaken_argument_err`: each argument a type does not take (an anchor for an event queue, wait set, address space or `CSpace`, a size for an endpoint or notification, observers for anything but an event queue) is `InvalidArgument`, as is an uncreatable type, with no object, slot or debit; `derive_untaken_range_err`: a range on a type with none, or an offset without a length, is `InvalidArgument` and takes no slot |
 | `cap_batches.rs` | The derivation-lock batches of `SYS_CAP_REVOKE`, over a child list of 16,384 copies, and of a dying `CSpace`'s drain, over as many slots: a TLB shootdown of the calling CPU, issued from another CPU while the call runs, is acknowledged before the call returns and within a bound, on the latency rig of `src/latency.rs` that the page-pool latency cases of `retype.rs` share ([core/kernel/docs/capability-internals.md § Global Derivation Lock](../kernel/docs/capability-internals.md#global-derivation-lock)) |
-| `sent_children.rs` | What was derived from a capability costs the threads that handle it nothing: the receive that takes it from a queued call, a call and a reply that carry it, its move and its delete each take at most `MAX_RATIO` (16) times the cycles with 16,384 children that they take with one, the least of `ROUNDS` (4) rounds compared; the revoke of its root then frees every child ([core/kernel/docs/capability-internals.md § Move](../kernel/docs/capability-internals.md#move)) |
-| `sent_payer.rs` | What a client put into an object it sends costs the server nothing: a Receive capability on an endpoint with 1,024 parked receivers or callers, and the last capability to a `CSpace` with 16,384 capabilities, a thread with as many death observers or an event queue with 65,536 observer nodes, each reach the server in a queued call, right after a call that brings another capability, and the receive that takes the capability and the delete of it each take at most `MAX_RATIO` (16) times the cycles they take when the object holds one, the least of `ROUNDS` (4) rounds compared. The delete of an `Mmio` capability with 1,024 mappings is measured and not bounded, since the thread that makes it withdraws them ([core/kernel/docs/capability-internals.md § Reaper](../kernel/docs/capability-internals.md#reaper)) |
+| `sent_children.rs` | What was derived from a sent capability follows it: with one child and with 16,384, the capability is received from a queued call, carried by a call and a reply, moved and deleted, and the revoke of its root then frees every child ([core/kernel/docs/capability-internals.md § Move](../kernel/docs/capability-internals.md#move)). What each step costs is judged in [§ Tier I](#tier-i--srcicountrs) |
+| `sent_payer.rs` | What a client put into an object it sends is reclaimed after the server's delete: a Receive capability on an endpoint with one and with 1,024 parked receivers or callers, and the last capability to a `CSpace` with one and with 16,384 capabilities, a thread with as many death observers, an event queue with one and with 65,536 observer nodes, or an `Mmio` object with one and with 1,024 mappings, each reach the server in a queued call, and it deletes them ([core/kernel/docs/capability-internals.md § Reaper](../kernel/docs/capability-internals.md#reaper)). What the receive and the delete cost is judged in [§ Tier I](#tier-i--srcicountrs) |
 | `reaper.rs` | The reaper: a backlog of 8,192 endpoints is reclaimed within `RECLAIM_MS` (2 s) while RT threads hog every CPU but the case's, and a client that sends `CSpace`s faster than they are torn down gets `OutOfMemory` from its own Memory capability while another client's creation succeeds ([core/kernel/docs/capability-internals.md § Reaper](../kernel/docs/capability-internals.md#reaper)) |
 | `teardown_windows.rs` | The interrupt windows of the teardowns an owner sizes, each made by a `SYS_CAP_DELETE` on the latency rig and judged by a bracket around its stretch (reads of state its first and last steps change, so only a shootdown acknowledged between them counts): the dealloc cascade of a `CSpace` holding the last capabilities to 4,096 endpoints, a dying `CSpace`'s release pass over 16,384 copies, a thread's release of 4,098 death-observer nodes, an address space's frame-map release over 256 leaf tables, a dead `Mmio` object's withdrawal of 1,026 mappings, and the death posts of the rig's worker's own `SYS_THREAD_EXIT` to 4,098 observers ([core/kernel/docs/capability-internals.md § Teardown](../kernel/docs/capability-internals.md#teardown)); after a call inside which no probe was acknowledged, the cascade, the observer release, the withdrawal and the death posts grow the next call's fixture until it outlasts the probe's delay, up to 131,072 endpoints, 262,146 nodes or observers and 8,194 mappings (`src/latency.rs`, `attempt_growing`); and, for the observer release and the death posts, a call whose first probe inside the stretch is held for longer than the whole call, as a host that keeps the probe's CPU off would, is judged inconclusive rather than failed (`src/latency.rs`, `Bracket`), the held call made again on a growing fixture until a probe was issued inside its stretch, and the case failed when none was within the attempt budget (`attempt_held`) |
 | `locked_windows.rs` | The interrupt windows of the walks and wake-all drains that hold a lock, each made on the latency rig: the drains of 512 waiters parked on a deleted notification, event queue and wait set and on an endpoint whose last receive-right slot goes (its receivers and its callers), judged by a bracket around the first and the last waiter's wake (each waiter's `THREAD_PLACEMENT_REMOTE_WAKES`), the stop of 1,024 threads bound to a dying `CSpace`, judged by a bracket around the newest and the oldest thread's `Exited` state, and `SYS_ASPACE_HOLD` over a space of 1,024 threads, judged by the call's first half ([core/kernel/docs/scheduling-internals.md § Lock Hierarchy](../kernel/docs/scheduling-internals.md#lock-hierarchy)); `src/arch/x86_64/ioport_withdraw_windows.rs` adds the withdrawal of a freed `IoPort` object bound to 1,024 threads. These three registry walks last about a millisecond or less on KVM and their fixtures cannot grow, so a call is conclusive only when the host runs the probe's CPU while it is under way, beside the worker's or in a turn inside the stop's bracket or the hold's and the withdrawal's first half: a host that runs the two CPUs in turn mostly ends a call inside one turn of the worker's CPU. With no call acknowledged within the attempt budget, the hold and the withdrawal fail with no conclusive call; the stop's bracket also counts an unacknowledged call whose first probe in the stretch returned within the end margin, so it can fail sooner with no probe acknowledged. Only a probe acknowledged inside a call passes it (`src/latency.rs`, `ATTEMPT_BUDGET_US`) |
@@ -591,20 +592,25 @@ benchmark's measured loop
 | `timer_tick` | One tick of the periodic timer taken from user mode: the entry, the timer interrupt's handler and the scheduler tick ([core/kernel/docs/scheduler.md § Timer-Driven Preemption](../kernel/docs/scheduler.md#timer-driven-preemption)), and the return. The harness, at a fair level for this row alone, times windows back to back, each a spin of 16 steps between two counter reads, and keeps those past a threshold of twice the shortest of 1024 calibration windows in which CPU 0's count of fair ticks (`SYS_SYSTEM_INFO(FairTicks)`) went up by one, the windows a tick fell in, until 128 ticks: a threshold row ([shared/bench/README.md § Threshold rows](../../shared/bench/README.md#threshold-rows)), whose extra `threshold` is that threshold. Each sample holds the spin and its reads too, which the shortest window, half the threshold, measures |
 | `empty_window` | Two counter reads with nothing between them: the offset every other line includes ([docs/testing.md § Benchmarks](../../docs/testing.md#benchmarks-bench-cell)) |
 
-### Tier I — `arch::run_icount`
+### Tier I — `src/icount.rs`
 
-Cases that hold a count exact under QEMU's icount, where a one-CPU count of a window is the
-instructions its CPU retired
-([docs/testing.md § Benchmarks](../../docs/testing.md#benchmarks-bench-cell)).
+Cases that judge a count of instructions under QEMU's icount, where a one-CPU count of a window is
+the instructions its CPU retired
+([docs/testing.md § Benchmarks](../../docs/testing.md#benchmarks-bench-cell)). The cost of a step
+that wakes a thread is judged in no other tier: outside icount the cycle counter follows the host's
+time, and such a step can lose the host's core to the vCPU of the CPU it wakes.
 The benchmark image (`KtestConfig::BENCH`) runs the tier after Tier 3, so that no benchmark's
 count depends on it, and CI boots that image only under icount, in the `bench` cell: a case that
 fails is a `FAIL` line and fails the boot. A focused build that selects a case runs it too
-([§ Test selection](#test-selection)), for a boot under `cargo xtask run --icount`; no boot without
-icount meets its margin. Each case is architecture-only, registered by that architecture's
-`run_icount`, since its windows are written in the architecture's assembly.
+([§ Test selection](#test-selection)), for a boot under `cargo xtask run --icount`; a boot without
+icount says nothing of a count. A case both architectures run is registered by `icount::run_all`;
+one whose windows are written in the architecture's assembly, by that architecture's
+`arch::run_icount`.
 
 | File | Case |
 |---|---|
+| `unit/sent_children.rs` | `icount::sent_children`: the receive that takes a sent capability from a queued call, a call and a reply that carry it, its move and its delete each cost at most `MAX_RATIO` (2) times as much with 16,384 children derived from it as with one, the least of `ROUNDS` (3) rounds compared ([core/kernel/docs/capability-internals.md § Move](../kernel/docs/capability-internals.md#move)). Judged at one CPU; at more, skipped |
+| `unit/sent_payer.rs` | `icount::sent_payer`: for each object of the Tier 1 case, the receive that takes the capability to it and the delete of that capability each cost at most `MAX_RATIO` times as much at the large size as at the small, in as many rounds. The delete of an `Mmio` capability with 1,024 mappings is counted and not bounded, since the thread that makes it withdraws them ([core/kernel/docs/capability-internals.md § Reaper](../kernel/docs/capability-internals.md#reaper)). Judged at one CPU; at more, skipped |
 | `arch/riscv64/pmu_exact.rs` | `icount::pmu_exact`: on CPU 0, a user-mode `Instructions` counter, bound to the harness thread, read around two assembly windows whose every user-mode instruction is written out: a loop of 100000 iterations then 1000 `SYS_SYSTEM_INFO` calls with no other user thread on the CPU (`solo`), and a wake of a bound child parked on CPU 0 that runs a loop of 100000 iterations and wakes the harness thread back (`switch`). At one CPU each count lies within one instruction per `ecall` and per read of the window's instructions, which excludes the kernel's instructions (at least 62 per `ecall`) and includes the child's; at more than one, where the vCPUs share icount's clock, each is held from below only. Each window logs `icount::pmu_exact <window> window count=<n> low=<n> high=<n>` ([core/kernel/docs/perfmon.md § Testing](../kernel/docs/perfmon.md#testing)). x86-64 registers none: QEMU's TCG gives it no counters |
 
 ## Test infrastructure
@@ -749,7 +755,7 @@ until it is re-composed.
 | `run_integration` | `bool` | `true` | Run Tier 2 (`src/integration/`) |
 | `run_stress` | `bool` | `true` | Run Tier S (`src/stress/`) |
 | `run_bench` | `bool` | `true` | Run Tier 3 (`src/bench/`) |
-| `run_icount` | `bool` | `false` | Run Tier I (`arch::run_icount`) after Tier 3; `true` in `KtestConfig::BENCH` and `KtestConfig::SELECTED` |
+| `run_icount` | `bool` | `false` | Run Tier I ([`src/icount.rs`](src/icount.rs)) after Tier 3; `true` in `KtestConfig::BENCH` and `KtestConfig::SELECTED` |
 | `selection` | `Option<&str>` | `None` | The test-name prefixes of a focused build, set only through the build environment ([§ Test selection](#test-selection)) |
 | `bench_iters` | `u32` | `8` | Number of iterations per benchmark, cut to `MAX_ITERS` (4096, [`src/bench/mod.rs`](src/bench/mod.rs)): a functional boot's Tier 3 is a smoke run that no check compares; `KtestConfig::BENCH` sets `MAX_ITERS` |
 

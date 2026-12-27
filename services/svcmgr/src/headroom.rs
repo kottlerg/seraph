@@ -22,9 +22,10 @@ const CREATE_SLOTS: u64 = 9;
 /// two caps a walk to either holds at once.
 const NAMESPACE_SLOTS: u64 = 4;
 
-/// Slots the two death observers take: a `POST` copy for each, and a grown
-/// death set's queue, wait set and their two memory grants.
-const OBSERVER_SLOTS: u64 = 6;
+/// Slots the two death observers and the end queue take: a `POST` copy for
+/// each, a grown death set's queue, wait set and their two memory grants, and
+/// the end queue and its memory grant.
+const OBSERVER_SLOTS: u64 = 9;
 
 /// Slots the persistent endpoints take: the provider and the stop endpoint,
 /// each with its memory grant and its RECV.
@@ -40,7 +41,7 @@ const RUNTIME_SLOTS: u64 = 2 * syscall_abi::MSG_CAP_SLOTS_MAX as u64;
 
 /// General-allocation headroom of svcmgr's `CSpace` below which it tops the
 /// pool up: the slots one launch takes, apart from the recipe's names, which
-/// [`hold_for`] adds. A request takes fewer. 42 slots.
+/// [`hold_for`] adds. A request takes fewer. 45 slots.
 const CSPACE_LOW_WATER: u64 =
     CREATE_SLOTS + NAMESPACE_SLOTS + OBSERVER_SLOTS + ENDPOINT_SLOTS + ROUND_SLOTS + RUNTIME_SLOTS;
 

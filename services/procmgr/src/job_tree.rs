@@ -198,20 +198,19 @@ fn job_pages(id: u64, ipc_buf: *mut u64, ctx: &ProcmgrCtx) -> Result<u64, u64>
 /// Serve `DESTROY_JOB`, admitted by `procmgr_labels::TABLE`: a job
 /// root with `JOB_ROOT_RIGHT_DESTROY`, whose root is `req.badge()`, one word,
 /// no cap. The job the key `data[0]` names (`ProcessTable::job_of_key`)
-/// is destroyed as `process::destroy_job` destroys it, and the reply follows
-/// every teardown it began. `INVALID_ARGUMENT` for a key that names no live
+/// is destroyed as `endings::destroy_job` destroys it: the reply says that its
+/// processes are marked, and that no create joins it. `INVALID_ARGUMENT` for a key that names no live
 /// job of the root; `INVALID_BADGE` when the root no longer lives.
 #[inline(never)]
-pub fn handle_destroy_job(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+pub fn handle_destroy_job(req: &Request<'_>, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let job = ctx.tables.lock().table.job_of_key(req.badge(), req.word(0));
     match job
     {
         Ok(id) =>
         {
-            let _ = crate::process::destroy_job(id, ctx.memmgr_ep, ipc_buf, &ctx.tables);
-            crate::reply_status_now(reply, procmgr_errors::SUCCESS, ctx.self_endpoint, ipc_buf);
-            crate::reap_checks(ctx);
+            crate::endings::destroy_job(id, &ctx.tables);
+            reply.set_status(procmgr_errors::SUCCESS);
         }
         Err(code) => reply.set_status(code),
     }

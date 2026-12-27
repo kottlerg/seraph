@@ -577,10 +577,10 @@ pub(crate) fn trust_dirs_holds(req: &IpcMessage)
 /// `CREATE_FROM_APP`'s app block, `QUERY_IDENTITY`'s answer, a launcher's
 /// `NARROW`, `OBSERVE`, a `START_PROCESS`'s numbers, `INTERRUPT`, `EXIT_AS`,
 /// an `INSTALL_VIEW` round, a `CONFIGURE_TREE` round, `LIST_JOBS`, the other
-/// listings' cursor, `CONFIGURE_PIPE`'s direction, `QUIESCE`,
-/// `TAKE_EVENTS`'s reply, an `OPEN_INDEX` request and reply, a `READ_MEMBER`
-/// request, a `TRUST_EXTEND` request's directories, a `QUERY_ROOT` request and
-/// reply, and a `QUERY_SENDER_IDENTITY` request.
+/// listings' cursor, `CONFIGURE_PIPE`'s direction, `ATTACH_PROCESS`,
+/// `QUIESCE`, `TAKE_EVENTS`'s reply, an `OPEN_INDEX` request and reply, a
+/// `READ_MEMBER` request, a `TRUST_EXTEND` request's directories, a
+/// `QUERY_ROOT` request and reply, and a `QUERY_SENDER_IDENTITY` request.
 fn app_requests_hold(msg: &IpcMessage)
 {
     open_index_request_holds(msg);
@@ -591,6 +591,7 @@ fn app_requests_hold(msg: &IpcMessage)
     list_jobs_request_holds(msg);
     list_request_holds(msg);
     pipe_direction_holds(msg);
+    attach_request_holds(msg);
     quiesce_request_holds(msg);
     create_from_app_request_holds(msg);
     identity_answer_holds(msg);
@@ -1025,6 +1026,18 @@ pub(crate) fn pipe_direction_holds(req: &IpcMessage)
     assert!(
         crate::procmgr_labels::pipe_direction(req) == (word <= 2).then_some(word),
         "a CONFIGURE_PIPE direction was misread"
+    );
+}
+
+/// `procmgr_labels::AttachRequest::decode` reads word 0 as the target and word
+/// 1 as the first thread to list, whatever words follow; a word a request does
+/// not carry reads zero.
+pub(crate) fn attach_request_holds(req: &IpcMessage)
+{
+    let read = crate::procmgr_labels::AttachRequest::decode(req);
+    assert!(
+        read.target == word_of(req, 0) && u64::try_from(read.first) == Ok(word_of(req, 1)),
+        "an ATTACH_PROCESS request was misread"
     );
 }
 
@@ -2066,6 +2079,18 @@ mod tests
             m.label == MINT_VIEW_INSTALLER
                 && crate::gate::gate_with(&TABLE, m, |_| {})
                     .is_err_and(|refused| refused.refusal() == Refusal::WordCount)
+        }));
+    }
+
+    // Defect caught: no seed that asks an ATTACH_PROCESS for a page past the
+    // first, so the search starts from none whose index the decoder reads.
+    #[test]
+    fn the_seeds_reach_an_attach_past_its_first_page()
+    {
+        use crate::procmgr_labels::{ATTACH_PROCESS, ATTACH_THREADS_PAGE, AttachRequest};
+        assert!(badged_seeds().iter().any(|m| {
+            let read = AttachRequest::decode(m);
+            m.label == ATTACH_PROCESS && read.target != 0 && read.first == ATTACH_THREADS_PAGE
         }));
     }
 

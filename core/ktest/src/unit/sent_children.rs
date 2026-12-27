@@ -10,8 +10,10 @@
 //! receive that takes the capability from a queued call, a call and a reply
 //! that carry it, its move and its delete each edit a fixed number of derivation links
 //! whatever that number is (core/kernel/docs/capability-internals.md § Move),
-//! so a server never pays for a list its client sized. The case times each of
-//! them with one child and with [`CHILDREN`].
+//! so a server never pays for a list its client sized. The case counts the
+//! cycles of each with one child and with [`CHILDREN`]. Tier 1 checks that
+//! every call succeeds and that the children stay in the reach of their root's
+//! revoke; `crate::icount` judges the costs.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -23,17 +25,12 @@ use syscall::{
 use syscall_abi::{RIGHTS_ALL, RIGHTS_EP_GRANT, RIGHTS_EP_RECEIVE, RIGHTS_EP_SEND_GRANT};
 
 use super::cap_batches::{Children, Owned};
+use crate::icount::{cycles, grew};
 use crate::spawn::{ArgBlock, SpawnedChild, child_args};
 use crate::{ChildStack, TestContext, TestResult};
 
 /// Children of the capability in the round that has many.
 const CHILDREN: u32 = 16_384;
-/// Rounds of each size; the least cost of each step counts, so a round the
-/// host interrupted does not.
-const ROUNDS: u32 = 4;
-/// How many times a step may cost with [`CHILDREN`] children what it costs
-/// with one. Re-linking each child costs hundreds of times as much.
-const MAX_RATIO: u64 = 16;
 /// The CPU the case's thread is pinned to, whose cycle counter it reads.
 const CASE_CPU: u32 = 0;
 
@@ -95,48 +92,62 @@ static mut PEER_PAGE: crate::IpcPage = crate::IpcPage::ZERO;
 /// The peer's first failed step, 0 for none.
 static PEER_FAILED: AtomicU64 = AtomicU64::new(0);
 
-/// A sent capability costs its receiver, its next holders and the thread that
-/// deletes it the same whatever the number of capabilities derived from it.
-/// Fails if a receive, a round trip, a move or a delete of one with [`CHILDREN`]
-/// children costs more than [`MAX_RATIO`] times one with a single child.
-pub fn cost_their_receiver_nothing(ctx: &TestContext) -> TestResult
+/// Tier 1: a sent capability's children, few or many, follow it through each
+/// step, and the revoke of its root frees them. The verdict on the costs is
+/// dropped, since no boot of this tier runs under icount.
+pub fn freed_by_the_root_revoke(ctx: &TestContext) -> TestResult
 {
-    thread_set_affinity(ctx.thread_cap, CASE_CPU).map_err(|_| "sent_children: pin failed")?;
-    let result = compare(ctx);
-    let restored = thread_set_affinity(ctx.thread_cap, u32::MAX)
-        .map_err(|_| "sent_children: restore affinity failed");
-    result.and(restored)
+    rounds(ctx, 1).map(drop)
 }
 
-fn compare(ctx: &TestContext) -> TestResult
+/// `count` rounds with one child, then with [`CHILDREN`]. `Err` when a call
+/// failed or a child outlived the revoke of the root; else the verdict on the
+/// least costs. A sent capability costs its receiver, its next holders and the
+/// thread that deletes it the same whatever the number of capabilities derived
+/// from it.
+pub fn rounds(ctx: &TestContext, count: u32) -> Result<TestResult, &'static str>
 {
-    let one = least_costs(ctx, 1)?;
-    let many = least_costs(ctx, CHILDREN)?;
-    let grew = |one: u64, many: u64| many > one.saturating_mul(MAX_RATIO);
+    thread_set_affinity(ctx.thread_cap, CASE_CPU).map_err(|_| "sent_children: pin failed")?;
+    let result = compare(ctx, count);
+    let restored = thread_set_affinity(ctx.thread_cap, u32::MAX)
+        .map_err(|_| "sent_children: restore affinity failed");
+    let verdict = result?;
+    restored?;
+    Ok(verdict)
+}
+
+fn compare(ctx: &TestContext, count: u32) -> Result<TestResult, &'static str>
+{
+    let one = least_costs(ctx, 1, count)?;
+    let many = least_costs(ctx, CHILDREN, count)?;
     if grew(one.receive, many.receive)
     {
-        return Err("sent_children: the receiver of a queued call paid for the children");
+        return Ok(Err(
+            "sent_children: the receiver of a queued call paid for the children",
+        ));
     }
     if grew(one.round_trip, many.round_trip)
     {
-        return Err("sent_children: a call or a reply paid for the children");
+        return Ok(Err(
+            "sent_children: a call or a reply paid for the children",
+        ));
     }
     if grew(one.move_cap, many.move_cap)
     {
-        return Err("sent_children: the move paid for the children");
+        return Ok(Err("sent_children: the move paid for the children"));
     }
     if grew(one.delete, many.delete)
     {
-        return Err("sent_children: the delete paid for the children");
+        return Ok(Err("sent_children: the delete paid for the children"));
     }
-    Ok(())
+    Ok(Ok(()))
 }
 
-/// The least costs of [`ROUNDS`] rounds with `children` children, logged.
-fn least_costs(ctx: &TestContext, children: u32) -> Result<Costs, &'static str>
+/// The least costs of `count` rounds with `children` children, logged.
+fn least_costs(ctx: &TestContext, children: u32, count: u32) -> Result<Costs, &'static str>
 {
     let mut least = Costs::NONE;
-    for _ in 0..ROUNDS
+    for _ in 0..count
     {
         least = least.least(round(ctx, children)?);
     }
@@ -307,12 +318,6 @@ fn exchange(ctx: &TestContext, ep: u64, cap: u64) -> Result<(u64, u64), &'static
 fn carrying(cap: u64) -> IpcMessage
 {
     IpcMessage::builder(0).cap(cap).build()
-}
-
-/// The cycle counter of the CPU the case's thread is pinned to.
-pub(super) fn cycles() -> u64
-{
-    ::bench::Counters::open().read().cycles
 }
 
 /// The peer: sends its capability in a call, then serves one call by sending

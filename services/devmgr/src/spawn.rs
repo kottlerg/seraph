@@ -194,11 +194,11 @@ pub fn destroy_held(child: HeldChild, ipc_buf: *mut u64)
 /// Destroy a `CREATE_DMA_HOLD` child as [`destroy_child`] does, then release
 /// its held pages to memmgr (`RELEASE_HOLD` on its release token), and
 /// release both caps. Called only once the child's device is confirmed quiet;
-/// procmgr's teardown of the child, by this destroy or by its own reap of a
-/// dead child, precedes the release: procmgr replies to the destroy only
-/// once the child is torn down and its reclaim parked, by whichever of its
-/// threads tore it down (services/procmgr/README.md § Concurrency). Returns
-/// whether procmgr released the held pages; `false` is logged.
+/// procmgr has the child stopped for good, by this destroy or since its death,
+/// before it replies to the destroy, and takes the release from then on,
+/// whether or not it has torn the child down (services/procmgr/README.md
+/// § Process Ends): memmgr has the pages back once it has. Returns whether
+/// procmgr took the release; `false` is logged.
 pub fn destroy_and_release(child: HeldChild, ipc_buf: *mut u64) -> bool
 {
     send_destroy(child.process_handle, ipc_buf);

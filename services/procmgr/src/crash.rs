@@ -346,7 +346,7 @@ fn is_gone(thread: u64) -> bool
 /// ([`is_gone`]). procmgr's reaper calls it on every pass, which the service's
 /// death wakes; a request worker calls it before it serves each request, so a
 /// request made once the service has exited finds the endpoint taken back; and
-/// the worker that destroys a process calls it after the teardown.
+/// a teardown thread calls it after each teardown.
 pub fn check_registrant()
 {
     let mut registration = lock_registration();

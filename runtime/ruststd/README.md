@@ -1307,13 +1307,14 @@ trust to answer, as crashd bounds a fault's report and a core dump
   failed would abort the process. The `DESTROY_PROCESS` with which a spawn that failed tears its
   child down, which nothing else releases: a call that only gives back what a failed operation
   took is not cut by that operation's deadline, so a spawn whose deadline passed may still wait
-  for that teardown. The same teardown of a child whose `Child` is dropped without a wait, which
-  nothing else releases either; `Child::kill` is bounded and fails `TimedOut`. The `QUIESCE` calls
-  with which `checkpoint::quiesce` enters and ends its point (§ Checkpoint): a call the deadline cut
-  could leave procmgr recording a point the thread has left. The release of a `Checkpoint` on its
-  drop, which nothing else releases. Every wait that is
-  not an IPC call: a thread's join, a child's wait, a pipe, a sleep, a lock. A caller that needs a
-  bound on calls of its own passes `call_time_left` to them, as `ipc::ipc_call_within` takes it.
+  for procmgr's answer to it, which stops the child and precedes its teardown. The same destroy of a
+  child whose `Child` is dropped without a wait, which nothing else releases either; `Child::kill`
+  is bounded and fails `TimedOut`. The `QUIESCE` calls with which `checkpoint::quiesce` enters and
+  ends its point (§ Checkpoint): a call the deadline cut could leave procmgr recording a point the
+  thread has left. The release of a `Checkpoint` on its drop, which nothing else releases. Every
+  wait that is not an IPC call: a thread's join, a child's wait, a pipe, a sleep, a lock. A caller
+  that needs a bound on calls of its own passes `call_time_left` to them, as `ipc::ipc_call_within`
+  takes it.
 - **Scope.** A deadline set inside `f` takes effect only when it is earlier than the one in force.
   The deadline in force before `with_call_deadline` is in force again once `f` returns, unwinds,
   or returns early, so nothing of it is left set. It is thread-local: a thread `f` spawns does not
@@ -1345,9 +1346,9 @@ virtio-blk while logd is down failed so. A hold keeps a lock's holders off the l
   start: sessiond, whose stop thread answers oomd.
 - **A server that a restart of logd waits on through a bounded call, and that logs before a
   reply,** opts in to the log sender at its start: virtio-blk, fatfs and vfsd, whose callers on
-  the path bound their calls (procmgr's file reads, svcmgr's walk). procmgr logs before a reply on
-  that path too, but svcmgr's create call to it has no bound, so its wait delays the restart and
-  cannot fail it; memmgr logs nothing
+  the path bound their calls (procmgr's file reads, svcmgr's walk), and procmgr, whose stop,
+  teardown and create the restart is made of
+  ([procmgr § Log sender](../../services/procmgr/README.md#log-sender)); memmgr logs nothing
   ([svcmgr restart protocol](../../services/svcmgr/docs/restart-protocol.md)).
 - **The server that restarts logd** opts in too: svcmgr, whose one thread for deaths, requests and
   timers would otherwise wait on the logd it is about to restart. It starts its sender once its

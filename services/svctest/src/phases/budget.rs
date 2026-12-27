@@ -269,7 +269,7 @@ fn memory_max_word_refused()
 fn max_refusals_answer_limit()
 {
     use super::node_handle::{expect, handle_copy, handle_of, release_refused};
-    use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
+    use ipc::{memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
 
     let procmgr = startup_info().procmgr_endpoint;
     let (file, size) = spawn_target_file();
@@ -324,12 +324,7 @@ fn max_refusals_answer_limit()
             reply.caps().len()
         );
     };
-    expect_reply(
-        handle,
-        &IpcMessage::new(procmgr_labels::DESTROY_PROCESS),
-        procmgr_errors::SUCCESS,
-        "DESTROY_PROCESS of the child charged to a sub-node with no max",
-    );
+    destroy_reclaimed(handle, "the child charged to a sub-node with no max");
     let _ = syscall::cap_delete(thread);
     let _ = syscall::cap_delete(handle);
     release_refused(small, "the one-page sub-node");
@@ -407,6 +402,90 @@ pub(crate) fn start(handle: u64, what: &str)
         procmgr_errors::SUCCESS,
         &format!("START_PROCESS of {what}"),
     );
+}
+
+/// How long a phase waits for procmgr's post of a child's end. A test wait
+/// bound.
+const END_WAIT_MS: u64 = 30_000;
+
+/// The end of one child, as procmgr posts it to an observer once memmgr has
+/// reclaimed what the child and every process below it held
+/// (`services/procmgr/docs/ipc-interface.md` § Label 44: `OBSERVE`).
+pub(crate) struct EndPost
+{
+    queue: u64,
+    /// Whether [`Self::posted`] took the post.
+    taken: bool,
+}
+
+impl EndPost
+{
+    /// Observe the end of the child `handle` names (`what`, for the
+    /// messages), which procmgr must not have reaped yet.
+    pub(crate) fn of(handle: u64, what: &str) -> Self
+    {
+        use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
+
+        let queue = std::os::seraph::object_slab_retype(
+            std::os::seraph::event_queue_retype_bytes(1, 0),
+            |slab| syscall::event_queue_create(slab, 1).ok(),
+        )
+        .unwrap_or_else(|| panic!("the end queue of {what} was not created"));
+        let post = syscall::cap_derive(queue, syscall::RIGHTS_EQ_POST)
+            .unwrap_or_else(|e| panic!("deriving the POST of {what}'s end queue failed ({e})"));
+        expect_reply(
+            handle,
+            &IpcMessage::builder(procmgr_labels::OBSERVE)
+                .word(0, 0)
+                .cap(post)
+                .build(),
+            procmgr_errors::SUCCESS,
+            &format!("OBSERVE of {what}"),
+        );
+        Self {
+            queue,
+            taken: false,
+        }
+    }
+
+    /// Whether the end is posted.
+    pub(crate) fn posted(&mut self) -> bool
+    {
+        self.taken = self.taken || syscall::event_try_recv(self.queue).is_ok();
+        self.taken
+    }
+
+    /// Wait for the post (`what`, for the message).
+    pub(crate) fn wait(self, what: &str)
+    {
+        let posted = if self.taken
+        {
+            Ok(())
+        }
+        else
+        {
+            syscall::event_recv_timeout(self.queue, END_WAIT_MS).map(|_| ())
+        };
+        let _ = syscall::cap_delete(self.queue);
+        if let Err(e) = posted
+        {
+            panic!("no end of {what} posted in {END_WAIT_MS} ms ({e})");
+        }
+    }
+}
+
+/// Destroy the child `handle` names (`what`, for the messages), and wait for
+/// its end: memmgr then holds nothing of it.
+pub(crate) fn destroy_reclaimed(handle: u64, what: &str)
+{
+    let end = EndPost::of(handle, what);
+    expect_reply(
+        handle,
+        &ipc::IpcMessage::new(ipc::procmgr_labels::DESTROY_PROCESS),
+        ipc::procmgr_errors::SUCCESS,
+        &format!("DESTROY_PROCESS of {what}"),
+    );
+    end.wait(what);
 }
 
 /// Wait for the started child `handle` (`what`, for the messages) to exit and

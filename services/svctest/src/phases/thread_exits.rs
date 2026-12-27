@@ -34,8 +34,8 @@
 //! The other thread's end is the address space's first terminal end, which
 //! the kernel retains before the main thread starts, so every reader of the
 //! process's reason gets the other thread's code whatever the order of its
-//! reads. The main thread's end lands, and posts, unless procmgr's teardown
-//! of the process stops it first; a check that the main thread's code is not
+//! reads. The main thread's end lands, and posts, unless procmgr stops the
+//! process first; a check that the main thread's code is not
 //! taken for the process's therefore never fails for that order, and catches
 //! a defect whenever the main thread's end lands.
 

@@ -16,11 +16,11 @@
 //! the child's grants stop at it with `LIMIT`, that the limit event arrives,
 //! that lowering the max below the usage reclaims nothing and refuses the next
 //! grant, and that the handle, and a sub-node's made through it, are refused
-//! at the reply of the child's destroy. It nests sub-nodes until memmgr
+//! once the child's end is posted. It nests sub-nodes until memmgr
 //! refuses the next with `LIMIT` at `memmgr_labels::MAX_NODE_DEPTH`, and checks
 //! that the release of the deepest frees the whole chain. Last, it destroys
-//! children that have exited, each as procmgr's reaper may be reaping it, and
-//! checks that each child's handle is refused at the destroy's reply.
+//! children that have exited, each as procmgr may be reaping or tearing it
+//! down, and checks that each child's handle is refused once its end is posted.
 
 use std::os::seraph::startup_info;
 use std::time::{Duration, Instant};
@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 
 use crate::bootstrap::Caps;
-use crate::phases::budget;
+use crate::phases::budget::{self, EndPost};
 use crate::phases::memmgr::refuses_by_table;
 use crate::runner::Phase;
 
@@ -60,9 +60,9 @@ const NODE_CHILD_ROLE: &str = "node-handle-child";
 /// procmgr reports it exited ([`reaped_children_destroyed`]).
 const EXIT_CHILD_ROLE: &str = "node-handle-exit";
 /// Children [`reaped_children_destroyed`] destroys after their exit. Each
-/// destroy reaches procmgr before, during or after its reaper's reap of the
-/// child, and only a destroy during it finds the reap's `PROCESS_DIED` to
-/// memmgr in flight; more rounds make that case likelier in one boot.
+/// destroy reaches procmgr before its reaper marks the child, before a
+/// teardown thread takes it, or while the `PROCESS_DIED` of its teardown is in
+/// flight; more rounds make each case likelier in one boot.
 const EXITED_ROUNDS: u32 = 32;
 /// The max of the phase's own sub-node, in pages.
 const SUB_NODE_MAX: u64 = 64;
@@ -445,10 +445,11 @@ fn child_node()
         "NODE_RELEASE of a process's own node",
     );
     let (sig, set, inner) = arm_child_node(node);
+    let end = EndPost::of(process, what);
     budget::start(process, what);
     let own = at_max(node, sig, set);
     lowered_reclaims_nothing(node, sig, own, set);
-    finish_node_child(process, thread, what);
+    finish_node_child(process, thread, end, what);
     // The child's handle state, and that of the sub-node made through it, went
     // with the child.
     gone_with_child(node, "the child's node");
@@ -483,6 +484,8 @@ fn shared_sub_node()
     );
     let (sig_a, set_a, inner_a) = arm_child_node(a.2);
     let (sig_b, set_b, inner_b) = arm_child_node(b.2);
+    let end_a = EndPost::of(a.0, "shared child A");
+    let end_b = EndPost::of(b.0, "shared child B");
     budget::start(a.0, "shared child A");
     budget::start(b.0, "shared child B");
     let own_a = at_max(a.2, sig_a, set_a);
@@ -490,8 +493,8 @@ fn shared_sub_node()
     shared_at_max(shared, a.2, set_a, set_b);
     lowered_reclaims_nothing(a.2, sig_a, own_a, set_a);
     lowered_reclaims_nothing(b.2, sig_b, own_b, set_b);
-    finish_node_child(a.0, a.1, "shared child A");
-    finish_node_child(b.0, b.1, "shared child B");
+    finish_node_child(a.0, a.1, end_a, "shared child A");
+    finish_node_child(b.0, b.1, end_b, "shared child B");
     for (handle, whose) in [
         (a.2, "shared child A's node"),
         (inner_a, "shared child A's sub-node"),
@@ -580,10 +583,12 @@ fn spawn_node_child(role: &str, charge: Option<u64>, what: &str) -> (u64, u64, u
 }
 
 /// Wait for the [`NODE_CHILD_ROLE`] child `process` (`what`, for the
-/// messages) to exit 0, destroy it, and delete its caps.
-fn finish_node_child(process: u64, thread: u64, what: &str)
+/// messages) to exit 0, destroy it, wait for its end's post `end`, and delete
+/// its caps.
+fn finish_node_child(process: u64, thread: u64, end: EndPost, what: &str)
 {
     let reason = budget::finish(process, what);
+    end.wait(what);
     let _ = syscall::cap_delete(thread);
     let _ = syscall::cap_delete(process);
     assert_eq!(
@@ -703,38 +708,40 @@ fn lowered_reclaims_nothing(node: u64, sig: u64, own: u64, set: u64)
 }
 
 /// The handle `handle` (`whose`, for the messages) is refused once its
-/// owner's destroy has replied: the reply follows memmgr's reclaim of the
-/// owner, whichever of the destroy and procmgr's reaper took it
-/// (services/procmgr/docs/ipc-interface.md § Label 8). Then delete it.
+/// owner's end is posted: the post follows memmgr's reclaim of the owner,
+/// whichever of the destroy and procmgr's reaper ended it
+/// (services/procmgr/docs/ipc-interface.md § Label 44). Then delete it.
 fn gone_with_child(handle: u64, whose: &str)
 {
     let reply = call(
         handle,
         &IpcMessage::new(memmgr_labels::NODE_QUERY_USAGE),
-        "NODE_QUERY_USAGE after the child's destroy",
+        "NODE_QUERY_USAGE after the child's end",
     );
     assert_eq!(
         reply.label,
         memmgr_errors::INVALID_ARGUMENT,
-        "the handle of {whose} still served after the child's destroy replied"
+        "the handle of {whose} still served after the child's end was posted"
     );
     let _ = syscall::cap_delete(handle);
 }
 
 /// [`EXITED_ROUNDS`] times: create an [`EXIT_CHILD_ROLE`] child with
 /// `CREATE_NODE_HANDLE`, start it, wait until procmgr answers that it exited,
-/// destroy it at once, and check that its node handle is refused at the
-/// destroy's reply. procmgr's reaper takes an exited child's entry when its
-/// death arrives, so the destroy can find that reap's tail still running and
-/// must wait for it before replying.
+/// destroy it at once, and check that its node handle is refused once its end
+/// is posted. procmgr's reaper marks an exited child when its death arrives, so
+/// the destroy can find the child ended, or its teardown running, and must
+/// change nothing of either.
 fn reaped_children_destroyed()
 {
     let what = "the exiting node-handle child";
     for _ in 0..EXITED_ROUNDS
     {
         let (process, thread, node) = spawn_node_child(EXIT_CHILD_ROLE, None, what);
+        let end = EndPost::of(process, what);
         budget::start(process, what);
         let reason = budget::finish(process, what);
+        end.wait(what);
         let _ = syscall::cap_delete(thread);
         let _ = syscall::cap_delete(process);
         assert_eq!(reason, 0, "{what} exit reason {reason:#x}");

@@ -182,11 +182,12 @@ walked the same path and the driver keeps a node while its entry exists, so a re
 restart depends on no memory outside the reserve. It does depend on a few free capability slots of
 that driver, which other clients' opens can spend while memory is critical, as they can hold every
 page of its cache; a read refused so is a binary not read, which the launch retry makes again (§
-Restart Authority). A first launch has no such walk behind it: while
-memory is critical, the driver refuses the walk of a path no walk, create or rename has reached
-since the mount (`walk error=out-of-memory`), and neither the launch retry nor the memory wait takes
-a first launch so refused, so a reserve service svcmgr first launches then is given up, logged
-`launch failed: <name>` ([Restart Protocol § Decision
+Restart Authority). It waits first for procmgr to have reclaimed the last instance, which the same
+retry outlasts ([Restart Protocol](../services/svcmgr/docs/restart-protocol.md#decision-tree)). A
+first launch has no such walk behind it: while memory is critical, the driver refuses the walk of a
+path no walk, create or rename has reached since the mount (`walk error=out-of-memory`), and neither
+the launch retry nor the memory wait takes a first launch so refused, so a reserve service svcmgr
+first launches then is given up, logged `launch failed: <name>` ([Restart Protocol § Decision
 tree](../services/svcmgr/docs/restart-protocol.md#decision-tree)).
 
 The path from a core or critical death to power-off MUST NOT depend on the service that died.

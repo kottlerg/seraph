@@ -747,8 +747,9 @@ pub const LIVE_PROCESSES_PAGE: usize = super::MSG_DATA_WORDS_MAX - 1;
 /// `RECV` on the crash endpoint; `INVALID_ARGUMENT` for a cap that is not on
 /// procmgr's endpoint, or with no crash endpoint; `INVALID_BADGE` when it
 /// names no live process; `CRASH_SERVICE_PRESENT` while a registered service
-/// lives or another registration is being made; `OUT_OF_MEMORY` when a cap
-/// cannot be derived. Specified in `services/procmgr/docs/ipc-interface.md`
+/// lives, another registration is being made, or the last service's
+/// capabilities are not released yet; `OUT_OF_MEMORY` when a cap cannot be
+/// derived. Specified in `services/procmgr/docs/ipc-interface.md`
 /// § `REGISTER_CRASH_SERVICE`.
 pub const REGISTER_CRASH_SERVICE: u64 = 19;
 

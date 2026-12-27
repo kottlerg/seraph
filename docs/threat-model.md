@@ -863,10 +863,12 @@ service executes as built, since procmgr verified it.
   held: about a tenth of a second for a million on x86_64. It stops nothing and no request waits for
   it, but it delays the end posts, and the return of the memory, of the processes torn down after
   it: those of its own tree, all of them in turn, and one of each other tree of its class for each
-  teardown it makes. So two sessions that end such processes can keep a third session's processes
-  waiting for their teardown, one teardown of each session between two of its own, and a service
-  that ends them can do so to another service, whose restart then waits, by svcmgr's retries, for
-  the memory of its last instance
+  teardown it makes. The part that grows runs in the fair class, below the services' levels, so it
+  takes no time a service of those levels needs, and lasts longer while they are busy. So two
+  sessions that end such processes can keep a third session's processes waiting for their teardown,
+  one teardown of each session between two of its own, and a service that ends them can do so to
+  another service, whose restart then waits, by svcmgr's retries, for the memory of its last
+  instance
   ([services/svcmgr/docs/restart-protocol.md](../services/svcmgr/docs/restart-protocol.md)). A
   client's memory stays charged to it until the teardown, so the delay gives it none.
 - A session's compromised view service chooses which verified seal of the profile's leader runs.

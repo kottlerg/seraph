@@ -23,7 +23,7 @@
 //! | 24 | devmgr, every thread but its DMA thread |
 //! | 23 | vfsd, fs drivers (fatfs) |
 //! | 21 | svcmgr |
-//! | 20 | memmgr's compression worker |
+//! | 20 | memmgr's compression worker; a procmgr thread while it releases what an ended process or crash service held |
 //! | ≤21 | svcmgr-launched services, per `.svc` recipe (crashd 20, logd 18, timed/pwrmgr 16, sessiond/terminal/svctest 10, crasher 5) |
 //! | 5 | every session leader (the shell and usertest among them), which sessiond creates with a band ceiling of 5 |
 //!
@@ -70,6 +70,14 @@ pub const MEMMGR_WORKER_PRIORITY: u8 = 20;
 
 /// procmgr — process lifecycle authority.
 pub const PROCMGR_PRIORITY: u8 = 27;
+
+/// A procmgr thread while it releases the kernel objects and capabilities of
+/// an ended process, or of a crash service that is gone, whose number their
+/// client chose: the top of the fair class, the level of memmgr's compression
+/// worker ([`MEMMGR_WORKER_PRIORITY`]), so the release takes no time a service
+/// above needs, is never starved by a fair thread, and shares the CPU with
+/// both (services/procmgr/README.md § Process Ends).
+pub const PROCMGR_RELEASE_PRIORITY: u8 = 20;
 
 /// init's log-mediator thread (init-logd). Above every log producer
 /// it serves during bootstrap; matches the boot-critical drivers.

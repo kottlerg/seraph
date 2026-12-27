@@ -1425,6 +1425,8 @@ unmatched token falls through to the normal run.
 | `image-sharing`             | `image_sharing` | `procmgr_image_sharing` (reports its image base, waits) |
 | `snapshot-child`            | `snapshot`     | `procmgr_snapshot` (an unregistered writer thread, an object, a zero and a demand fixture, reports their addresses) |
 | `snapshot-delegator`        | `snapshot`     | `procmgr_snapshot` (passes a copy of its own address-space cap on its creator endpoint, waits for the answer) |
+| `crash-foreign-registrar`   | `crash`        | `crash_endpoint` (registers the thread of a `crash-foreign` it starts as one of its own) |
+| `crash-foreign`             | `crash`        | `crash-foreign-registrar` (its one thread faults on an unmapped page) |
 | `snapshot-registrar`        | `snapshot`     | `procmgr_snapshot` (starts `snapshot-spinner` and registers its thread as one of its own) |
 | `snapshot-spinner`          | `snapshot`     | `snapshot-registrar` (one thread that spins until it is destroyed) |
 | `checkpoint-child`          | `checkpoint`   | `procmgr_checkpoint`, `procmgr_job_control`, `procmgr_capture_bound` (quiesces on command, reports each outcome) |
@@ -1475,7 +1477,9 @@ registered threads and none that exited or was joined, and whose spawned thread'
 it; on the first of those it acts as a dumper, whose hold refuses a second dump and a debugger until
 its thread is gone, and as a debugger, finding
 the child with `LIST_PROCESSES` and having procmgr restore a registered thread it rebound, by
-`DETACH_PROCESS` and then by an attach's watch thread exiting; acts as the debugger of a
+`DETACH_PROCESS` and then by an attach's watch thread exiting; takes the fault of a thread that a
+`crash-foreign-registrar` child of svctest registered and that runs in another process, declines it
+with the registrar held for the dump, and sees the registrar run on; acts as the debugger of a
 `debugger-tag` child, whose thread registering with a gone debugger's binding is bound back to the
 crash endpoint and whose declaration, with svctest attached and watched, unbinds svctest's bindings
 and leaves no watch to bind it back; has procmgr unbind a debugger's binding from a thread of its
@@ -1744,7 +1748,8 @@ before it, and answers the ended job's key and a key of an earlier listing `NO_C
 children of svctest that each hold 800,000 capabilities and, in a job of a `job-leader` session, 16
 processes that compute without a syscall, destroys the children one after another and then the job,
 and checks that every destroy was answered before the first child's end was posted, and that every
-process of the job was stopped before the last child's end was; it logs when each came.
+process of the job was stopped before the last child's end was, on a machine of one CPU too, since a
+teardown's release runs in the fair class, below the measuring thread; it logs when each came.
 `procmgr_trust` (`OPEN_INDEX`, `READ_MEMBER` and `CLOSE_INDEX`; § Label 54 to § Label 56 of
 procmgr's IPC interface) opens the test statement under `/data/machine/config/`
 (`svctest_fixtures::statements`; [xtask/README.md](../../xtask/README.md) § Apps and sets) under the

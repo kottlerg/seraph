@@ -287,8 +287,9 @@ frames with the segments that are not writable, laid out as the loader lays them
 memory object (`SEAL_OBJECT`). It attaches the object shared to that process and to every later
 instance of the binary (`ATTACH_OBJECT`): text readable and executable, read-only data read-only.
 The writable segments (data, `.bss`, and the `PT_GNU_RELRO` pages relocations write) are loaded
-private. An image in which two segments touch one page is refused (`INVALID_ELF`,
-`process_table::image_load`), so no page holds bytes of both kinds. memmgr maps an attached page
+private. An image in which two segments touch one page, or one segment is both writable and
+executable, is refused (`INVALID_ELF`, `process_table::image_load`), so no page holds bytes of both
+kinds, and none loses an access its header asks for. memmgr maps an attached page
 read-only on the instance's first fault on it
 ([services/memmgr/docs/memory-pool.md](../memmgr/docs/memory-pool.md#memory-objects) § Memory
 objects), so no instance can write it.
@@ -562,7 +563,11 @@ A process's end has three parts, each on the threads that can afford it (`src/en
    job, whatever the subtree's shape, reading each entry of the table a fixed number of times. An
    end by an exit or a fault re-parents the process's children, or marks them when it was created
    contained; a destroy that finds the process ended and not reaped yet marks it as the reaper
-   would. No request is served for a marked process, and no create of one succeeds.
+   would. A create from a marked process and the start of one are refused, as is each request whose
+   error table names a process a destroy has marked. Any other request is served until the process
+   is stopped, and from the stop on none finds it. A handler that must refuse a marked process tests
+   `ProcessEntry::doomed` itself: `ProcessTable::find_by_badge` hides a process only once its end is
+   set, which for a destroy is at the stop.
 2. **The stop.** procmgr takes the kernel's hold of the process's address space for good
    (`HoldEvent::Ends`, `SYS_ASPACE_HOLD`): once it is made no thread of the process runs, and no
    later event releases it. The worker that serves a request naming one process stops that process
@@ -572,15 +577,29 @@ A process's end has three parts, each on the threads that can afford it (`src/en
    a stopped process's entry out of the table, records the exit and parks a held reclaim in one hold
    of the table lock; then, with no lock held, releases the process's kernel objects, sends
    `PROCESS_DIED` to memmgr, and posts the end to the death relay, the end queue, the observers and
-   logd. How long that takes is the process's choice: it grows with the capabilities it held.
+   logd. How long that takes is the process's choice: it grows with the capabilities it held. A
+   process leaves its job once all of it is done, so the job's end is posted after the end of each
+   of its processes, and with the memory of each back.
 
-**Whose turn it is.** A stop or a teardown is picked by process tree. The trees that wait are served
-in turn, in passes over the ids that waited when the pass began, and one tree's processes in the
-order of their marks. A client makes any number of processes and no tree: a tree comes from a create
-by a fatal service, by the un-badged creator or by a session creator's holder
-([docs/ipc-interface.md](docs/ipc-interface.md) § Session creator). So what one tree ends delays
-another tree's next stop by one stop, and its next teardown by one teardown. Three further rules
-hold of the teardowns:
+**At what level.** The release of the kernel objects runs at `PROCMGR_RELEASE_PRIORITY` (20), the
+top of the fair class, and the thread is back at `PROCMGR_PRIORITY` before it calls memmgr, posts an
+end, or takes a lock (`process::at_release_priority`). At procmgr's own level a client's million
+capabilities would keep every thread below it off a CPU, the only one of a one-CPU machine, for as
+long as their release takes. In the fair class the release gives way to every service of the levels
+above and shares the CPU with the rest. So under load an ended process's memory comes back, and its
+end is posted, later: the release waits while threads of the strict-priority class keep every CPU,
+as memmgr's compression worker at the same level does
+([core/kernel/docs/scheduler.md](../../core/kernel/docs/scheduler.md) § Priority Authority). Only a
+service the image trusts gets a band that reaches that class. The caps of a crash service that is
+gone are released the same way, on the crash decliner's thread (§ Concurrency).
+
+**Whose turn it is.** A stop or a teardown is picked by process tree. The tree served next is the
+one that has waited longest, since it began to wait or since it was last served, whichever is later,
+and one tree's processes are taken in the order of their marks. A client makes any number of
+processes and no tree: a tree comes from a create by a fatal service, by the un-badged creator or by
+a session creator's holder ([docs/ipc-interface.md](docs/ipc-interface.md) § Session creator). So
+what one tree ends delays another tree's next stop by one stop, and its next teardown by one
+teardown. Three further rules hold of the teardowns:
 
 - A process is torn down after every process below it, so its end is posted once memmgr has back
   what its whole subtree held.
@@ -594,10 +613,10 @@ hold of the teardowns:
 it, and one stop of each other tree that has marked processes between two of those. One stop is at
 most one kernel hold, which walks the system's thread registry once and waits for the threads that
 run to leave user mode, and the commit of the one change of the process's holds that may be in
-flight. No teardown's length enters it, nor a process's own. procmgr's threads run at
-`PROCMGR_PRIORITY`, a level above every process's but memmgr's
+flight. No teardown's length enters it, nor a process's own. Every stop runs at `PROCMGR_PRIORITY`,
+a level above every process's but memmgr's
 ([core/kernel/docs/scheduler.md](../../core/kernel/docs/scheduler.md) § Priority Authority), so a
-client's threads take no CPU from a stop.
+client's threads take no CPU from a stop, and neither does a release.
 
 **The queue** is the process table: a marked process keeps its entry until its teardown takes it, so
 marking allocates nothing and no destroy is refused for want of room. The processes that wait are
@@ -607,8 +626,8 @@ create draws its badge.
 
 **A child whose create is refused** after its entry was inserted (a reply that cannot be delivered,
 a hold that cannot be armed) is torn down by the create's worker before its reply. It never ran, so
-its teardown takes no longer than its create did, and its creator holds nothing that would tell it
-of a later end.
+its teardown takes no longer than its create did, and runs at procmgr's own level throughout, and
+its creator holds nothing that would tell it of a later end.
 
 procmgr stops at its start when it cannot start the stop thread or the first teardown thread; with
 fewer than three teardown threads it warns and runs on those it has.
@@ -672,10 +691,13 @@ The shared state is behind these locks:
 - The crash-registration lock guards the record of the registered crash service. It is taken by
   `REGISTER_CRASH_SERVICE`, by the undoing of a registration whose reply failed, and by the check
   that takes the crash endpoint back from a crash service that is gone, which every worker makes
-  before it serves a request. A registration claims the record under the lock, waits for the crash
-  decliner to park, at most about `PARK_CHECK_MS`, with no lock held, and takes the lock again to
-  record its service; a second registration is refused meanwhile, and a check finds none to take
-  back.
+  before it serves a request. No holder does work whose length a client chose: a take-back leaves
+  the caps in the record and wakes the crash decliner, which revokes and deletes them with no lock
+  held, at `PROCMGR_RELEASE_PRIORITY` (§ Process Ends), before it receives again. A registration
+  waits for that release on the lock's condition variable, `RELEASE_WAIT` (1 s) at most, then claims
+  the record under the lock, waits for the decliner to park, at most about `PARK_CHECK_MS`, with no
+  lock held, and takes the lock again to record its service; a second registration is refused
+  meanwhile, and a check finds none to take back.
 - The table lock also guards each process's space holds (`process_table::holds`), a stop's, a
   capture's and a dump's share of the one kernel hold of its address space. A `STOP`, `CONTINUE`,
   capture or dump marks the change in flight under the lock, releases it, makes its
@@ -723,8 +745,8 @@ The marks of a process's end, the choice of the next stop and of the next teardo
 an entry are each one hold of the table lock, none of which grows with what the process holds, so
 one child with many capabilities delays no request that reads the table. Every stop and every
 teardown runs with the lock released (§ Process Ends). Two condition variables of the table lock
-wake the stop thread and the teardown threads: a mark wakes the first; a stop, the end of a
-teardown, an answered create and a `RELEASE_HOLD` the second. Until a teardown thread takes its
+wake the stop thread and the teardown threads: a mark wakes the first; a stop, the end of a teardown
+and a `RELEASE_HOLD` the second. Until a teardown thread takes its
 entry, a marked process stays in the table: `LIST_PROCESSES` and `QUERY_LIVE_PROCESSES` still name
 it, so a process neither names runs no thread, and no create draws its badge before its teardown has
 ended. A `RELEASE_HOLD` that finds the child still in the table lifts its hold, and one that comes

@@ -336,8 +336,9 @@ fn reap_loop(ctx: &ProcmgrCtx) -> !
 /// (docs/process-lifecycle.md, `EXIT_KILLED`):
 /// take the crash endpoint's receive side back from a crash
 /// service that is gone, restore the crash bindings of every process
-/// whose debugger is gone, and end the dump of every process whose dumper is
-/// gone while the dumped fault stands.
+/// whose debugger is gone, and end the dump of every process that lives on
+/// without its dumper or without the thread dumped
+/// ([`job_control::check_dumps`]).
 fn reap_checks(ctx: &ProcmgrCtx)
 {
     crash::check_registrant();
@@ -431,8 +432,8 @@ pub(crate) const CSPACE_RETYPE_PAGES: u64 = 8;
 
 /// Register a new child with memmgr as `budget` says
 /// (`memmgr_labels::REGISTER_PROCESS`: its class and reserve membership in
-/// the flags, its budget node's parent in `data[2]`, and its max in
-/// `data[3]` with `REGISTER_MAX`, `REGISTER_NODE_HANDLE` for a creator that
+/// the flags in `data[0]`, its budget node's parent in `data[1]`, and its max
+/// in `data[2]` with `REGISTER_MAX`, `REGISTER_NODE_HANDLE` for a creator that
 /// asked for the child's node handle, and `REGISTER_CHARGE_NODE` with the
 /// handle in `caps[0]` for one that charges the child to a node handle, which
 /// the call moves to memmgr or this function deletes). On success returns the registration:
@@ -1181,8 +1182,9 @@ fn handle_register_thread(
 /// process ([`crash_service_thread`]). Reply: `SUCCESS` with a `RECV` cap on
 /// the crash endpoint; `INVALID_ARGUMENT` for a cap that is not on procmgr's
 /// endpoint, or with no crash endpoint; `INVALID_BADGE` when it names no
-/// live process; `CRASH_SERVICE_PRESENT` while a registered service lives or
-/// another registration is being made; `OUT_OF_MEMORY` when a cap cannot be
+/// live process; `CRASH_SERVICE_PRESENT` while a registered service lives,
+/// another registration is being made, or the last service's capabilities are
+/// not released within the wait for it; `OUT_OF_MEMORY` when a cap cannot be
 /// derived. `caps[0]` is deleted whatever the outcome. The reply is sent
 /// before the registration's log line, alone from the worker's slot
 /// ([`reply_now`]), and one that does not reach the caller undoes the
@@ -1657,8 +1659,9 @@ fn derive_attach_page(
 /// lends nothing and takes no mark. Then, under the lock, mark it undebuggable, delete the debugger
 /// watch an attach left, unbind its main thread and every thread it
 /// registered from the crash endpoint and from any debugger
-/// (`process::unbind_declared`), and release the registered threads; the
-/// runtime copies a binding, unbound, onto the threads it spawns after. Reply
+/// (`process::unbind_declared`), and release the registered threads; a
+/// thread it spawns after starts unbound, as its spawner is
+/// (`SYS_CAP_CREATE_THREAD`). Reply
 /// `SUCCESS`, `INVALID_BADGE` when the badge names no live process,
 /// `UNAUTHORIZED` from a process of a tree marked no-opt-out (checked first,
 /// so nothing is marked), or `OUT_OF_MEMORY` when the mark failed
@@ -2864,8 +2867,11 @@ fn answer_create(
         Err(code) =>
         {
             // `finalize_creation` moves the relay into the child's table
-            // entry only once that entry exists, which every error return
-            // precedes; procmgr's copy is dropped here.
+            // entry once that entry exists, and every error return but one
+            // precedes it: the relay is still procmgr's, and is dropped here.
+            // After the failed remake of a restore's regions
+            // (`discard_created`) the entry's end has deleted it already, and
+            // the delete of its stale handle here fails harmlessly.
             release_caps(&[caps.relay]);
             reply.set_status(code);
         }
@@ -4075,10 +4081,10 @@ pub struct ProcmgrCtx
     /// Procmgr's baseline `SchedControl` cap, delivered via its own
     /// `ProcessInfo.sched_control_cap` (band
     /// `[1, sched_policy::BASELINE_PRIORITY_MAX]`). The fan-out source for
-    /// every child band (copy-then-split narrowed below the baseline's top)
-    /// and the authority behind creating child threads at their assigned
-    /// level. Zero if init delegated none; children are then created at the floor
-    /// and cannot set any priority.
+    /// every child band (one `cap_copy_range` of the levels `[1, band_max]`
+    /// into the child's `CSpace`) and the authority behind creating child
+    /// threads at their assigned level. Zero if init delegated none; children
+    /// are then created at the floor and cannot set any priority.
     pub sched_baseline: u64,
     /// The trust store every create's object is verified against
     /// ([`image::verify`]), parsed once from procmgr's copy, which lives for

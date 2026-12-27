@@ -23,7 +23,11 @@
 //!   stop.
 //!
 //! The thread that measures runs at a strict-priority level
-//! ([`MEASURE_LEVEL`]), so the members do not keep it from a CPU.
+//! ([`MEASURE_LEVEL`]), so the members do not keep it from a CPU, and neither
+//! does a teardown's release, which runs in the fair class
+//! (`ipc::sched_policy::PROCMGR_RELEASE_PRIORITY`): on a machine of one CPU
+//! too, the phase sends its destroys and reads the stops while a child is torn
+//! down.
 
 use std::io::Read;
 use std::os::seraph::process::ChildExt;

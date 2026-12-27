@@ -282,6 +282,11 @@ pub struct ProcessEntry
     /// destroy or by its end: its tree's processes are stopped and torn down
     /// in this order ([`teardowns`]). `0` before.
     pub turn: u64,
+    /// Since when a marked process waits for its stop, or a stopped one for its
+    /// teardown, in the count [`Self::turn`] is of: since it began to, or since
+    /// its tree was last served, whichever is later. The tree one of whose
+    /// processes has waited longest is served next ([`teardowns`]). `0` before.
+    pub queued: u64,
     /// The process's end, once it is settled: by its exit, its fault or its
     /// `EXIT_AS` ([`ProcessTable::end_process`]), or by the stop a destroy
     /// made ([`ProcessTable::settle_stop`]). From then on the entry is live
@@ -400,6 +405,7 @@ impl ProcessEntry
         if !self.is_marked()
         {
             self.turn = turn;
+            self.queued = turn;
         }
         self.doomed = true;
     }
@@ -1534,6 +1540,7 @@ impl ProcessTable
         };
         entry.end = Some(end);
         entry.turn = turn;
+        entry.queued = turn;
         if entry.contained
         {
             entry.doomed = true;
@@ -1934,10 +1941,10 @@ pub struct ChildBudget
     pub phys: bool,
     /// A system-reserve node (`REGISTER_RESERVE`).
     pub reserve: bool,
-    /// The memmgr badge of the parent node's process (`data[2]`); `0` for a
+    /// The memmgr badge of the parent node's process (`data[1]`); `0` for a
     /// top-level node.
     pub parent: u64,
-    /// The max in pages the creator asked for (`REGISTER_MAX`, `data[3]`);
+    /// The max in pages the creator asked for (`REGISTER_MAX`, `data[2]`);
     /// `None` for no max.
     pub max: Option<u64>,
     /// The creator asked for the child's node handle
@@ -1959,7 +1966,7 @@ pub struct ChildBudget
 
 impl ChildBudget
 {
-    /// The `REGISTER_PROCESS` flags word (`data[1]`).
+    /// The `REGISTER_PROCESS` flags word (`data[0]`).
     #[must_use]
     pub fn register_flags(&self) -> u64
     {
@@ -2988,6 +2995,7 @@ mod tests
             contained: false,
             doomed: false,
             turn: 0,
+            queued: 0,
             end: None,
             relay: 0,
             unanswered: false,
@@ -3062,8 +3070,12 @@ mod tests
         ends::End::of(Some(reason), None)
     }
 
-    /// End `badge` as a reap does, and tear it down; returns its entry.
-    pub(crate) fn end_and_take(table: &mut ProcessTable, badge: u64) -> ProcessEntry
+    /// End `badge` as a reap does, and tear it down; returns its entry and the
+    /// observers of a job it ended.
+    pub(crate) fn end_and_take(
+        table: &mut ProcessTable,
+        badge: u64,
+    ) -> (ProcessEntry, Vec<observers::Observer>)
     {
         assert!(table.end_process(badge, exited(0), |_| {}));
         stop(table, badge);
@@ -3073,8 +3085,8 @@ mod tests
             panic!("the ended process's teardown may begin");
         };
         assert_eq!(entry.badge, badge);
-        table.end_teardown(badge);
-        entry
+        let job_observers = table.end_teardown(badge);
+        (entry, job_observers)
     }
 
     // Defect caught: an identity recorded on a child whose create already
@@ -4417,7 +4429,7 @@ mod tests
             query.state(Some(u64::from(EXITED) << 32), EXITED, Some(ended(0x100E))),
             QueryState::Exited(5)
         );
-        assert_eq!(end_and_take(&mut table, 0x77).ended_with, Some(5));
+        assert_eq!(end_and_take(&mut table, 0x77).0.ended_with, Some(5));
         // No live entry: nothing to fix.
         assert_eq!(table.latch_end(0x77, 9), 9);
     }
@@ -4654,7 +4666,7 @@ mod tests
     #[test]
     fn the_per_process_state_has_the_documented_size()
     {
-        assert_eq!(core::mem::size_of::<ProcessEntry>(), 848);
+        assert_eq!(core::mem::size_of::<ProcessEntry>(), 856);
         assert_eq!(core::mem::size_of::<threads::RegisteredThread>(), 24);
     }
 

@@ -25,27 +25,32 @@
 //! names it, and `DETACH_PROCESS`, then the death of an attach's watch thread,
 //! restore a parked thread's crash binding), and `crashme registry-worker`,
 //! whose spawned thread faults under a crash badge of its own, which names its
-//! process and the thread, its joined sibling no longer listed. `crashme
-//! debugger-tag` then checks, with svctest as its debugger
-//! ([`debugger_tag_check`]), that a thread that registers with a gone
-//! debugger's binding is bound back to the crash endpoint, and that a
-//! declaration unbinds an attached debugger and leaves no watch to bind the
-//! process back. procmgr then refuses a registration from svctest, which
-//! declared itself undebuggable. It then ends the registrant, after which
-//! procmgr takes the endpoint back: a `crashme exception` child it spawns dies
-//! of its fault though svctest receives nothing. A second registration then
-//! succeeds, and is given back the same way, with a thread of svctest still
-//! waiting in a receive on it: the take-back ends that receive with
-//! `Interrupted`, a third registration succeeds without waiting for the
+//! process and the thread, its joined sibling no longer listed. A
+//! `crash-foreign-registrar` child then registers the thread of another
+//! process, whose fault the phase takes with the registrar held for a dump
+//! ([`foreign_dump`]): the decline ends the other process, and the registrar
+//! runs on though the dumper lives. `crashme debugger-tag` then checks, with
+//! svctest as its debugger ([`debugger_tag_check`]), that a thread that
+//! registers with a gone debugger's binding is bound back to the crash
+//! endpoint, and that a declaration unbinds an attached debugger and leaves no
+//! watch to bind the process back. procmgr then refuses a registration from
+//! svctest, which declared itself undebuggable. It then ends the registrant,
+//! after which procmgr takes the endpoint back: a `crashme exception` child it
+//! spawns dies of its fault though svctest receives nothing. A second
+//! registration then succeeds, and is given back the same way, with a thread of
+//! svctest still waiting in a receive on it: the take-back ends that receive
+//! with `Interrupted`, a third registration succeeds without waiting for the
 //! thread, and the second's cap receives nothing more. With crashd staged (a
 //! manual boot of any other set) the endpoint is taken and the phase checks
 //! only the refusal.
 
+use std::io::Write;
 use std::os::seraph::process::ChildExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use super::budget;
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use syscall_abi::{
     CAP_INFO_THREAD_STATE, EXIT_FAULT_BASE, EXIT_KILLED, FAULT_CLASS_EXCEPTION, FAULT_CLASS_UPCALL,
@@ -81,14 +86,72 @@ const REGISTRANT_CALL_MS: u64 = 60_000;
 /// its procmgr cap, or whose call failed.
 const REGISTRANT_FAILED: i32 = 2;
 
-/// Child-mode dispatch for the argv token this module owns. A match
+/// argv[1] of the child that registers a thread of another process
+/// ([`foreign_registrar_main`]).
+const FOREIGN_REGISTRAR_ROLE: &str = "crash-foreign-registrar";
+
+/// argv[1] of the process whose thread it registers, which faults
+/// ([`foreign_main`]).
+const FOREIGN_ROLE: &str = "crash-foreign";
+
+/// How long the phase waits for the registrar to run on once the thread its
+/// dump was of is gone. A test wait bound.
+const FOREIGN_RELEASE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Child-mode dispatch for the argv tokens this module owns. A match
 /// diverges; on a miss control returns to the caller.
 pub fn reentry_main(role: &str)
 {
-    if role == REGISTRANT_ROLE
+    match role
     {
-        registrant_main();
+        REGISTRANT_ROLE => registrant_main(),
+        FOREIGN_REGISTRAR_ROLE => foreign_registrar_main(),
+        FOREIGN_ROLE => foreign_main(),
+        _ => (),
     }
+}
+
+/// The `crash-foreign` role: fault on a page nothing maps.
+fn foreign_main() -> !
+{
+    // SAFETY: the read is meant to fault: address 8 lies in the first page,
+    // which no process has mapped, so it reads no object.
+    let _ = unsafe { std::ptr::read_volatile(std::ptr::without_provenance::<u8>(8)) };
+    panic!("crash_endpoint: a read of the first page did not fault");
+}
+
+/// The `crash-foreign-registrar` role: create a `crash-foreign` process, bind
+/// its thread's exception class under this process's own badge, so procmgr
+/// takes the thread for one of this process, register it, start it, and exit
+/// once the phase writes a line.
+fn foreign_registrar_main() -> !
+{
+    let what = "the crash-foreign child";
+    let own = std::os::seraph::startup_info().procmgr_endpoint;
+    let reply = budget::try_create_role(FOREIGN_ROLE, 0, None, None, None, what);
+    let &[process, thread] = reply.caps()
+    else
+    {
+        panic!(
+            "crash_endpoint: CREATE_FROM_FILE of {what} replied {:#x}",
+            reply.label
+        )
+    };
+    syscall::thread_set_fault_handler(thread, own, FAULT_CLASS_EXCEPTION)
+        .unwrap_or_else(|e| panic!("crash_endpoint: binding {what}'s thread failed ({e})"));
+    let copy = syscall::cap_derive(thread, RIGHTS_THREAD)
+        .unwrap_or_else(|e| panic!("crash_endpoint: deriving {what}'s thread failed ({e})"));
+    budget::expect_reply(
+        own,
+        &IpcMessage::builder(procmgr_labels::REGISTER_THREAD)
+            .cap(copy)
+            .build(),
+        procmgr_errors::SUCCESS,
+        "REGISTER_THREAD of the crash-foreign child's thread",
+    );
+    budget::start(process, what);
+    let read = std::io::stdin().read_line(&mut String::new());
+    std::process::exit(i32::from(!matches!(read, Ok(n) if n > 0)));
 }
 
 /// The `crash-registrant` role: hand the phase a copy of this process's own
@@ -508,6 +571,85 @@ impl ChildFault
             }
         }
     }
+}
+
+/// The dump of a registered thread that runs in another process's space: take
+/// the fault of the thread a `crash-foreign-registrar` child registered, hold
+/// the registrar for its dump (`HOLD_FAULTED` under the thread's crash badge)
+/// and decline the fault, which ends the other process. The dumper lives on,
+/// so what gives the registrar back is that the thread is gone while the
+/// registrar's space is not, which procmgr finds at the latest once it has torn
+/// the other process down, with no request of the phase: the registrar then
+/// reads the line the phase wrote and exits.
+fn foreign_dump(endpoint: u64, authority: u64)
+{
+    let mut child = Command::new("/system/tests/svctest")
+        .arg(FOREIGN_REGISTRAR_ROLE)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("crash_endpoint: spawning the foreign registrar");
+    let mut stdin = child.stdin.take().expect("the registrar's stdin is piped");
+    let registrar = child.main_thread_cap();
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let dumper = WatchThread::spawn();
+    let mut held = false;
+    for _ in 0..MAX_FAULTS
+    {
+        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+        let msg = unsafe { ipc::ipc_recv(endpoint, ipc_buf) }
+            .expect("crash_endpoint: ipc_recv on the crash endpoint");
+        // A fault under a crash badge is of a registered thread, and the one
+        // thread that faults so here is the registrar's: crasher's faults are
+        // its main thread's.
+        held =
+            procmgr_labels::THREAD_CRASH_BINDING == ipc::badge::Badge::from_raw(msg.badge).kind();
+        if held
+        {
+            assert_eq!(
+                hold_faulted(authority, msg.badge, dumper.thread),
+                procmgr_errors::SUCCESS,
+                "crash_endpoint: the dump of a registered thread of another space"
+            );
+            let mut word = [0u8; 8];
+            syscall::thread_read_regs(registrar, 0, &mut word).unwrap_or_else(|e| {
+                panic!("crash_endpoint: reading the registrar held for a dump ({e})")
+            });
+        }
+        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+        unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_KILL), ipc_buf) }
+            .expect("crash_endpoint: declining a fault");
+        if held
+        {
+            break;
+        }
+    }
+    assert!(
+        held,
+        "crash_endpoint: the foreign thread's fault never arrived"
+    );
+    stdin
+        .write_all(b"go\n")
+        .expect("crash_endpoint: writing to the registrar");
+    let start = Instant::now();
+    let status = loop
+    {
+        if let Some(status) = child
+            .try_wait()
+            .expect("crash_endpoint: waiting for the registrar")
+        {
+            break status;
+        }
+        assert!(
+            start.elapsed() < FOREIGN_RELEASE_TIMEOUT,
+            "crash_endpoint: the registrar stays held by the dump of a thread that is gone"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        status.success(),
+        "crash_endpoint: the foreign registrar exited {status:?}"
+    );
+    dumper.end();
 }
 
 /// Receive faults on `endpoint`, declining each, until `child`'s `fault`.
@@ -1065,6 +1207,7 @@ pub fn crash_endpoint_phase(caps: &Caps)
     let child = crashme("registry-worker");
     take_child_fault(endpoint, authority, &child, ChildFault::RegistryWorker);
     expect_fault_death(child, "registry-worker");
+    foreign_dump(endpoint, authority);
     debugger_tag_check(authority);
     expect_registration_refused();
 

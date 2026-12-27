@@ -8,8 +8,9 @@
 //! (`DECLARE_NO_DEBUG`), and who receives on it.
 //!
 //! procmgr creates the endpoint at startup and binds each such process's
-//! main thread to it at creation, badged with the process badge; the runtime
-//! copies the binding onto every thread the process spawns. While no crash
+//! main thread to it at creation, badged with the process badge; the kernel
+//! starts each thread the process creates in its own address space with its
+//! creator's binding (`SYS_CAP_CREATE_THREAD`). While no crash
 //! service is registered, procmgr's decliner thread receives on it and
 //! declines every fault, so a fault takes the outcome it has with no handler.
 //! A crash service that registers (`REGISTER_CRASH_SERVICE`) receives a
@@ -30,8 +31,15 @@
 //! The service's `RECV` cap is derived from one procmgr keeps
 //! ([`Registrant`]) and revokes when it takes the endpoint back. The revoke
 //! ends every receive waiting on the endpoint (docs/ipc-design.md
-//! § Endpoints), so a thread that outlives the service takes no fault after
-//! the take-back.
+//! § Endpoints), so a thread that outlives the service takes no fault once
+//! the decliner receives again.
+//!
+//! That revoke takes as long as the copies the service made of its cap, so
+//! nothing that serves a request makes it. A take-back only leaves the caps in
+//! the record and wakes the decliner, which releases them with no lock held,
+//! at the level of every release a client sizes ([`at_release_priority`]),
+//! before it receives again ([`release_taken_back`]). Until then the faults
+//! wait, and a new registration waits for it, [`RELEASE_WAIT`] at most.
 //!
 //! A registration, its undoing, and the check that takes the endpoint back
 //! run on procmgr's request workers and on its reaper thread, on one record
@@ -52,7 +60,8 @@
 //! endpoint from the decliner for good.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use ipc::IpcMessage;
 use ipc::procmgr_labels::{CRASH_TABLE, CrashOp};
@@ -60,7 +69,7 @@ use ipc::serve::{Reply, next_request_timeout};
 use process_table::crash_registrant::{Registrant, Registration};
 use syscall_abi::{FAULT_FORWARD_REASON_WORD, FAULT_KIND_VM, FAULT_REPLY_KILL, SyscallError};
 
-use crate::process::CapGuard;
+use crate::process::{CapGuard, at_release_priority};
 
 /// The crash endpoint (procmgr's full cap on it); 0 when it could not be
 /// created, and no process is then bound to it.
@@ -81,13 +90,26 @@ static PARKED: AtomicU64 = AtomicU64::new(0);
 /// often while no crash service is registered, and not at all once one is.
 const PARK_CHECK_MS: u64 = 100;
 
+/// The longest a registration waits for the decliner to release the caps of
+/// the crash service before it, whose end came first, before it is refused as
+/// one made while that service lived ([`RegisterRefusal::Present`]). A tuning
+/// value that bounds no capacity: the release of a service that made no copy
+/// of its cap takes microseconds of the fair class's time, and the wait keeps
+/// one request worker.
+const RELEASE_WAIT: Duration = Duration::from_millis(1000);
+
 /// The registered crash service: its Thread cap and the source of its `RECV`
 /// cap in procmgr's `CSpace`, and its registration's generation
-/// ([`Registrant`]). Held by [`unregister`] and [`check_registrant`] for their
-/// whole run, apart from their log lines, which follow its release, and by
-/// [`register`] while it claims the record and again while it records the
-/// service, not across its wait for the decliner to park ([`park_decliner`]).
+/// ([`Registrant`]). Every worker takes this lock before it serves a request,
+/// so each holder only reads and changes the record and makes syscalls that
+/// take no time a client chooses: no revoke, no wait for the decliner to park
+/// ([`park_decliner`]) or to release ([`RELEASED`]), and no log line is made
+/// under it.
 static REGISTRATION: Mutex<Registrant> = Mutex::new(Registrant::new());
+
+/// Signalled when the decliner has released the caps of a registration taken
+/// back; waited on with [`REGISTRATION`].
+static RELEASED: Condvar = Condvar::new();
 
 fn lock_registration() -> MutexGuard<'static, Registrant>
 {
@@ -164,10 +186,10 @@ fn await_signal(notification: u64)
 }
 
 /// Have the decliner park, and wait until it has: it holds no fault then, and
-/// receives none until [`release`] wakes it. The caller holds the claim on
-/// [`REGISTRATION`]'s record, so no other registration signals or waits
-/// meanwhile, and the decliner is receiving, or about to after the wake of the
-/// last take-back.
+/// receives none until a take-back wakes it ([`wake_decliner`]). The caller
+/// holds the claim on [`REGISTRATION`]'s record, so no other registration
+/// signals or waits meanwhile, and the decliner is receiving, or about to after
+/// the wake of the last take-back.
 fn park_decliner()
 {
     let _ = syscall::notification_send(PARK.load(Ordering::Acquire), 1);
@@ -177,7 +199,8 @@ fn park_decliner()
 /// The decliner: receive each message on the crash endpoint and check it
 /// against [`CRASH_TABLE`]; decline a fault, and refuse what no row admits.
 /// Before each receive, which waits [`PARK_CHECK_MS`] at most, look for a
-/// request to park, and park until procmgr takes the endpoint back. It is the
+/// request to park, and park until procmgr takes the endpoint back, whose caps
+/// it then releases ([`release_taken_back`]). It is the
 /// endpoint's one serving thread while it receives ([`Reply::new`]): a decline
 /// ends its turn and rides the next receive, or goes alone before a park.
 fn decline_loop(ep: u64, signals: Signals) -> !
@@ -198,13 +221,20 @@ fn decline_loop(ep: u64, signals: Signals) -> !
             unsafe { slot.send_last(|_| FAULT_REPLY_KILL, ipc_buf) };
             let _ = syscall::notification_send(signals.parked, 1);
             await_signal(signals.wake);
+            release_taken_back();
             continue;
         }
         // SAFETY: ipc_buf is this thread's registered IPC buffer page.
         match unsafe { next_request_timeout(ep, &mut slot, ipc_buf, PARK_CHECK_MS, &mut msg) }
         {
             Ok(()) => guard.on_success(),
-            Err(e) if e == SyscallError::WouldBlock as i64 => continue,
+            // A receive that waited its whole bound worked, and ends a streak
+            // of failures as a message does.
+            Err(e) if e == SyscallError::WouldBlock as i64 =>
+            {
+                guard.on_success();
+                continue;
+            }
             Err(e) =>
             {
                 guard.on_failure(e);
@@ -244,8 +274,9 @@ pub enum RegisterRefusal
     NoEndpoint,
     /// The service has ended.
     Ended,
-    /// A registered crash service still lives, or another registration is
-    /// being made.
+    /// A registered crash service still lives, another registration is
+    /// being made, or the caps of the last service are still being released
+    /// after [`RELEASE_WAIT`].
     Present,
     /// The `RECV` cap for the service could not be derived.
     OutOfSlots,
@@ -282,6 +313,9 @@ pub fn register(thread: CapGuard) -> Result<Registered, RegisterRefusal>
     }
     let mut registration = lock_registration();
     let took_back = take_back_if_gone(&mut registration);
+    let (mut registration, _) = RELEASED
+        .wait_timeout_while(registration, RELEASE_WAIT, |r| r.releasing().is_some())
+        .unwrap_or_else(PoisonError::into_inner);
     let claimed = registration.claim();
     drop(registration);
     if took_back
@@ -308,7 +342,7 @@ pub fn register(thread: CapGuard) -> Result<Registered, RegisterRefusal>
     drop(registration);
     if ended
     {
-        // The take-back revoked `recv` with its source.
+        // The decliner revokes `recv` with its source.
         log_taken_back();
         return Err(RegisterRefusal::Ended);
     }
@@ -359,8 +393,9 @@ pub fn check_registrant()
 }
 
 /// [`check_registrant`]'s check, on the [`REGISTRATION`] record the caller
-/// holds locked. Returns whether it took the endpoint back, which the caller
-/// logs ([`log_taken_back`]) once it releases the lock.
+/// holds locked. Returns whether it took the endpoint back, for the decliner
+/// to release what the service held, which the caller logs
+/// ([`log_taken_back`]) once it releases the lock.
 fn take_back_if_gone(registrant: &mut Registrant) -> bool
 {
     let thread = registrant.thread();
@@ -368,12 +403,12 @@ fn take_back_if_gone(registrant: &mut Registrant) -> bool
     {
         return false;
     }
-    let gone = is_gone(thread);
-    if gone && let Some(registration) = registrant.take_back()
+    let taken = is_gone(thread) && registrant.take_back();
+    if taken
     {
-        release(registration);
+        wake_decliner();
     }
-    gone
+    taken
 }
 
 /// The log line of a take-back [`take_back_if_gone`] made, logged after
@@ -387,27 +422,44 @@ fn log_taken_back()
 /// carrying it failed): forget the registrant and give the endpoint back to
 /// the decliner, so no fault waits on a receiver that holds nothing. A
 /// registration a check has already taken back, and any registration made
-/// after it, is left as it is. [`REGISTRATION`] is held through [`release`],
-/// as by every take-back.
+/// after it, is left as it is.
 pub fn unregister(registered: &Registered)
 {
     let mut registration = lock_registration();
-    if let Some(taken) = registration.take_back_generation(registered.generation)
+    if registration.take_back_generation(registered.generation)
     {
-        release(taken);
+        wake_decliner();
     }
 }
 
-/// Revoke the `RECV` cap of `taken`, the registration just taken back,
-/// delete procmgr's caps of it, and wake the parked decliner, which receives
-/// again, the faults queued for the service first. The caller holds
-/// [`REGISTRATION`], under which it took it back.
-fn release(taken: Registration)
+/// Wake the parked decliner after a take-back: it releases the caps the
+/// record holds ([`release_taken_back`]) and receives again, the faults queued
+/// for the service first.
+fn wake_decliner()
 {
-    let _ = syscall::cap_revoke_all(taken.source);
-    let _ = syscall::cap_delete(taken.source);
-    let _ = syscall::cap_delete(taken.thread);
     let _ = syscall::notification_send(WAKE.load(Ordering::Acquire), 1);
+}
+
+/// Revoke the `RECV` cap of the registration taken back, delete procmgr's
+/// caps of it, and free the record for the next one. The decliner's step
+/// after its wake. The release runs with no lock held; the record names the
+/// caps meanwhile, so no other thread releases them and no registration
+/// claims it.
+fn release_taken_back()
+{
+    let taken = lock_registration().releasing();
+    let Some(taken) = taken
+    else
+    {
+        return;
+    };
+    at_release_priority(|| {
+        let _ = syscall::cap_revoke_all(taken.source);
+        let _ = syscall::cap_delete(taken.source);
+        let _ = syscall::cap_delete(taken.thread);
+    });
+    lock_registration().released();
+    RELEASED.notify_all();
 }
 
 fn delete_nonzero(cap: u64)

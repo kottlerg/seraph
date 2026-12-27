@@ -1209,7 +1209,8 @@ Nothing of a refused message is consumed. A sender whose window is empty is neve
 neither are the kernel's records nor logd's own lines. The refusal allocates nothing, logs nothing
 and calls nothing, so a sender that resends at once costs logd a receive and a reply. The log
 library sleeps the hint and sends the message again while its bound on the message has room, and
-drops it, counted, past that; a process that has set `set_no_wait` (procmgr) drops it at once
+drops it, counted, past that; a process that has set `set_no_wait` (procmgr, and init as it
+hands over) drops it at once
 ([shared/log/README.md](../../../shared/log/README.md)). A line sent through
 `std::os::seraph::log::emit_line` is handed back to its sender instead, uncounted, for the sender to
 send again: crashd's report blocks reach the history whole so, short of a line crashd sends after

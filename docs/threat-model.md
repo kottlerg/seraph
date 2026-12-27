@@ -847,9 +847,6 @@ service executes as built, since procmgr verified it.
   states that identifier and entry; the app's directory, the root pin and the seal hash are the view
   service's word, so any release of the app that verifies under a root the process tree trusts, an
   older one included, can run as the leader, wherever its bytes come from.
-- A client of a server it does not trust does not everywhere delete the capabilities of a reply it
-  does not take, so such a server can fill the client's `CSpace`
-  ([#2657](https://github.com/kottlerg/seraph/issues/2657)).
 - procmgr reads the first thread an `ATTACH_PROCESS` asks for in its handler, outside the decoders
   rule (1) names, with no property, fuzz target or proof
   ([#2648](https://github.com/kottlerg/seraph/issues/2648)). This is an example: no list of the

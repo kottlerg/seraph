@@ -127,10 +127,8 @@ other death:
   before reconciliation launches the next recipe, so a dead log sink is restarted before svcmgr's
   next lines. Until procmgr reports init reaped, each restart of it is served the first launch's
   round, with the `HANDOVER_PULL` SEND unless init-logd has exited, since init-logd may still wait
-  for
-  the handover
-  (§ Supervision hierarchy). An unrecoverable outcome starts the graceful
-  shutdown once reconciliation ends, when the shutdown actuator is recorded; while the serial
+  for the handover (§ Supervision hierarchy). An unrecoverable outcome starts the graceful shutdown
+  once reconciliation ends, when the shutdown actuator is recorded; while the serial
   clients wait to launch, it starts then when the actuator is already recorded, and otherwise once
   they have launched
   ([service-definitions.md § Serial clients](service-definitions.md#serial-clients)). svcmgr logs

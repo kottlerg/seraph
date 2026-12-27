@@ -35,10 +35,10 @@ A message logd refuses `stream_labels::WINDOW_FULL` (the sender holds its window
 serial sink has not written; [logd IPC interface](../../services/logd/docs/ipc-interface.md)
 § Hold window) carries a retry hint in `data[0]`: the library sleeps the hint and sends the message
 again within the message's bound, and drops it, counted, past that. A process that called
-`std::os::seraph::log::set_no_wait()` (procmgr does) drops it at once. The count is written as one
-`notice` line, `log: <n> lines dropped`, on a later log call. A text message lost while logd
-holds the start of its line, from an earlier message of the process, cuts that line, and so does
-one without its newline whose call fails, which logd may hold: the library
+`std::os::seraph::log::set_no_wait()` (procmgr does, and init, § Bounds) drops it at once. The count
+is written as one `notice` line, `log: <n> lines dropped`, on a later log call. A text message lost
+while logd holds the start of its line, from an earlier message of the process, cuts that line, and
+so does one without its newline whose call fails, which logd may hold: the library
 ends the line with a lone newline before the process's next text, and does not send that text while
 the newline is not taken, so no text joins the cut line. The message that cut the line continues it
 when the log sender sends it again. A message whose call fails, one the
@@ -127,10 +127,11 @@ receiver. A step under a short deadline therefore leaves the next step the time 
 gives it, and a silent receiver costs a process, beside the 5 s, what its callers' deadlines allow:
 a caller whose deadlines never exceed the patience waits each of them out.
 
-A process whose progress goes before its log lines calls `set_no_wait` (procmgr does). It never
-sleeps on the window, and every call takes its wait off the patience, answered or not, and one its
-thread's call deadline cut too. An answer within `LOG_CALL_PROMPT_MS` (1 s) gives that second back;
-a later one gives nothing back. So whatever the receiver answers, and to whichever thread, the
+A process whose progress goes before its log lines calls `set_no_wait`: procmgr at its start,
+and init, whose main thread must exit to be reaped, just before `HANDOVER_COMPLETE`. It
+never sleeps on the window, and every call takes its wait off the patience, answered or not, and one
+its thread's call deadline cut too. An answer within `LOG_CALL_PROMPT_MS` (1 s) gives that second
+back; a later one gives nothing back. So whatever the receiver answers, and to whichever thread, the
 process's calls, one after another, wait 5 s in all, a second more for each prompt answer, and 10 ms
 a call.
 

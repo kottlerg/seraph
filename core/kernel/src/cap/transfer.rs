@@ -398,7 +398,7 @@ mod tests
     {
         for (i, n) in [0usize, 1, 2, 3, 1000].into_iter().enumerate()
         {
-            let id_a = 3201 + 2 * i as CSpaceId;
+            let id_a = 3241 + 2 * i as CSpaceId;
             let id_b = id_a + 1;
             let a = mk_registered_cspace(id_a);
             let b = mk_registered_cspace(id_b);

@@ -468,8 +468,9 @@ hold svcmgr's main thread for the call's whole bound, `SHUTDOWN_ANSWER_TIMEOUT_M
 active but whose thread has exited has a death svcmgr has not yet routed; svcmgr routes it first, so
 the actuator restarts under its own `restart` policy or ends down, and then checks again. When no
 actuator is recorded, or the recorded one is down (its own permanent death included), svcmgr logs
-`graceful shutdown impossible` and the system continues degraded. An actuator that dies during the
-call still uses up that bound.
+`graceful shutdown impossible` and the system continues degraded. An actuator that hangs in the
+call uses up that bound too; one that dies once it has received the call ends it with an error when
+procmgr tears it down.
 
 The recognised actuator owns the death of the core set
 ([Supervision § Observing the Core Set](../../../docs/supervision.md#observing-the-core-set)).

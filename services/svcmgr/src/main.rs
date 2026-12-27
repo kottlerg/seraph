@@ -2030,9 +2030,10 @@ fn substrate_alive(state: &SvcmgrState) -> bool
 /// actuator down (its own permanent death included), svcmgr logs the
 /// degraded state and returns: the actuator's endpoint outlives it, so a call
 /// would wait with no receiver to answer. The call waits at most
-/// `pwrmgr_labels::SHUTDOWN_ANSWER_TIMEOUT_MS`, which an actuator that hangs or
-/// dies during it uses up; svcmgr then logs that the system is not powered off
-/// and goes on supervising what still runs. No fallback raw-shutdown path
+/// `pwrmgr_labels::SHUTDOWN_ANSWER_TIMEOUT_MS`, which an actuator that hangs
+/// uses up; one that dies once it has received the call ends it with an error
+/// when procmgr tears it down. svcmgr then logs that the system is not powered
+/// off and goes on supervising what still runs. No fallback raw-shutdown path
 /// exists.
 ///
 /// While serial clients wait to launch and no actuator is recorded, the

@@ -195,7 +195,7 @@ to the measuring thread alone.
   reaches the counters, a configure, a release and a bind refused `NotSupported`, and an unbound
   read's fault.
 - **ktest** `icount::pmu_exact` (Tier I, the benchmark image's boots under icount in CI's `bench`
-  cell; [core/ktest/README.md § Tier I](../../ktest/README.md#tier-i--archrun_icount)): on riscv64,
+  cell; [core/ktest/README.md § Tier I](../../ktest/README.md#tier-i--srcicountrs)): on riscv64,
   a bound `Instructions` counter in user mode read around two assembly windows whose user-mode
   instructions are written out, one alone on the CPU and one across a switch to a bound child on
   the same CPU. At one CPU each count lies within one instruction per `ecall` and per read of the

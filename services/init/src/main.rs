@@ -1072,11 +1072,11 @@ fn run(info_ptr: u64) -> !
     //
     // Caps:
     //   [0] procmgr's own service endpoint (RECV; procmgr ipc_recv on it)
-    //   [1] un-badged SEND on the log endpoint, slotted in procmgr's
+    //   [1] un-badged SEND on the log endpoint, derived in init's
     //       CSpace by `bootstrap_procmgr`. Procmgr re-derives badged
     //       SEND caps from this for every child it spawns.
-    //   [2] un-badged SEND on svcmgr's service endpoint, slotted in
-    //       procmgr's CSpace by `bootstrap_procmgr`. Procmgr derives a
+    //   [2] un-badged SEND on svcmgr's service endpoint, derived in
+    //       init's CSpace by `bootstrap_procmgr`. Procmgr derives a
     //       badged SEND per child for `ProcessInfo.service_registry_cap`.
     //   [3] map-only Memory cap on the `trust-store` boot module, the
     //       store the bootloader verified the boot against

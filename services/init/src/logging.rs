@@ -524,11 +524,13 @@ fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, _err: i64)
 /// endpoint (`ipc::init_log::HANDOVER_TABLE`) serves real-logd's
 /// `HANDOVER_PULL` data drain and its terminal `HANDOVER_RELEASE`.
 ///
-/// The wait set gives each ready member its turn, so real-logd's first pull
-/// waits for at most one sender's message and one kernel log read, however
-/// many senders wait. From each pull the loop receives on the handover
-/// endpoint alone until the release or [`HANDOVER_HOLD_MS`] with no call, so
-/// no later one waits for a sender at all.
+/// The loop tries the handover endpoint before each wait on the set, whose
+/// turns alone would let the log endpoint and the kernel's log go before a call
+/// that arrives in a turn of either. So real-logd's first pull waits for at most
+/// the turn in hand, one sender's message or one kernel log read, however many
+/// senders wait. From each pull the loop receives on the handover endpoint alone
+/// until the release or [`HANDOVER_HOLD_MS`] with no call, so no later one waits
+/// for a sender at all.
 ///
 /// Every reply goes through one slot, which sends alone, at the loop's top
 /// before the wait (`Reply::in_wait_set`). The acknowledged release is sent
@@ -565,24 +567,6 @@ fn log_receive_loop(ipc_buf_raw: *mut u64) -> !
     {
         // SAFETY: ipc_buf_raw is the log thread's registered IPC buffer page.
         unsafe { reply.flush(log_ep, ipc_buf_raw) };
-        let ready = if holding
-        {
-            Ok(WS_HANDOVER_EP)
-        }
-        else
-        {
-            syscall::wait_set_wait(ws)
-        };
-        if ready == Ok(WS_KERNEL_LOG)
-        {
-            guard.on_success();
-            kernel.wake(history);
-            continue;
-        }
-        let from_logd = ready == Ok(WS_HANDOVER_EP);
-        let ep = if from_logd { handover_ep } else { log_ep };
-        // A set that names an endpoint has a caller waiting on it, unless the
-        // caller has gone since, so the receive after a wait takes it at once.
         let wait = if holding
         {
             HANDOVER_HOLD_MS
@@ -591,9 +575,31 @@ fn log_receive_loop(ipc_buf_raw: *mut u64) -> !
         {
             syscall::WAIT_TRY_ONCE
         };
-        // SAFETY: ipc_buf_raw is the log thread's registered IPC buffer page.
-        let received = ready.and_then(|_| unsafe { ipc::ipc_recv_timeout(ep, ipc_buf_raw, wait) });
         holding = false;
+        // SAFETY: ipc_buf_raw is the log thread's registered IPC buffer page.
+        let mut received = unsafe { ipc::ipc_recv_timeout(handover_ep, ipc_buf_raw, wait) };
+        let mut from_logd = true;
+        if received.is_err()
+        {
+            // No call waits there, or its receive failed: a call that still
+            // waits has its turn in the set, whose receive tells the guard.
+            let ready = syscall::wait_set_wait(ws);
+            if ready == Ok(WS_KERNEL_LOG)
+            {
+                // No receive, so it says nothing to the guard.
+                kernel.wake(history);
+                continue;
+            }
+            from_logd = ready == Ok(WS_HANDOVER_EP);
+            let ep = if from_logd { handover_ep } else { log_ep };
+            // A set that names an endpoint has a caller waiting on it, unless
+            // the caller has gone since, so this receive takes it at once.
+            received = ready.and_then(|_| {
+                // SAFETY: ipc_buf_raw is the log thread's registered IPC
+                // buffer page.
+                unsafe { ipc::ipc_recv_timeout(ep, ipc_buf_raw, syscall::WAIT_TRY_ONCE) }
+            });
+        }
         let recv = match received
         {
             Ok(recv) => recv,

@@ -258,8 +258,8 @@ blocked waiters through `ipc::WaitQueue` in `mod.rs`, which also holds the share
 timed-park arming. An endpoint's receivers queue through `RecvQueue` in `recv_park/`, a
 `WaitQueue` beside the receivers published without the endpoint's lock in the CPUs'
 parked-receiver tables, from which a call on the receiver's CPU claims it without the lock.
-`endpoint.rs` also ends the receives of an endpoint when a capability with its Receive right leaves
-its slot.
+`endpoint.rs` also ends the receives of an endpoint when a capability with its Receive right that a
+receive was made through leaves its slot or is sent in a call.
 See [`docs/ipc-internals.md`](docs/ipc-internals.md).
 
 ### `klog/`

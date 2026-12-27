@@ -1402,10 +1402,11 @@ Delete a single capability from the caller's CSpace. Does not affect derived cap
 
 If this is the last reference to the underlying object, the object is freed: before the call returns
 when the capability was the `CSpace`'s own, and, for an object whose size its maker chose (a
-`Thread`, `CSpace`, `AddressSpace`, event queue or wait set, or a notification with waiters) whose
-capability came in a message, by the kernel's reaper, soon after. No handle names the object once
-the call has returned. Its memory comes back, its waiters are released and the threads bound to it
-are stopped when the reaper has done it, so such a thread can run until then
+`Thread`, `CSpace`, `AddressSpace`, event queue or wait set, or a notification or endpoint with
+waiters) whose capability came in a message, or was derived from one that did and names the same
+object, by the kernel's reaper, soon after. No handle names the object once the call has returned.
+Its memory comes back, its waiters are released and the threads bound to it are stopped when the
+reaper has done it, so such a thread can run until then
 ([capability-internals.md](capability-internals.md#reaper) § Reaper;
 [capability-model.md](../../../docs/capability-model.md) § Auto-reclaim). Every `Mmio` and `IoPort`
 capability references an object of its own, so deleting one frees it, which unmaps the mappings and
@@ -1443,8 +1444,9 @@ Reference Counting). The caller's own `Thread` object is treated differently, as
 Deleting a capability with the Receive right on an endpoint that a receive was made through ends
 every receive waiting on that endpoint, whichever capability it was made through, before the call
 returns: with `Interrupted`, or, when the capability was the last such one, with `NoReceiver`, as
-every queued call ends then. When the last one had come in a message, the reaper ends the queued
-calls, soon after the call returns ([ipc-design.md](../../../docs/ipc-design.md) § Endpoints).
+every queued call ends then. When the last one had come in a message, or was derived from one that
+had, the reaper ends the queued calls, soon after the call returns
+([ipc-design.md](../../../docs/ipc-design.md) § Endpoints).
 
 Refused for two cases, both returning `InvalidState` with the capability left in
 place: a thread may not delete any capability to its **own running**

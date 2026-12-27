@@ -832,10 +832,10 @@ pub fn recipe(text: &str) -> Install
 
 /// Whether the recipe line `line` is a `provides` line that publishes a
 /// negative-test twin, a name of the form `<provider>.deny`, which exists only
-/// for a refusal test to resolve (services/svcmgr/docs/service-definitions.md
-/// § `provides`), so the recipe that publishes it is a test feature and the
-/// default image holds none. A right-less `:client` entry under another name
-/// (a stop source's endpoint, § `stop_source` there) is no twin.
+/// to be refused (services/svcmgr/docs/service-definitions.md § `provides`), so
+/// the recipe that publishes it is a test feature and the default image holds
+/// none. A right-less `:client` entry under another name (a stop source's
+/// endpoint, § `stop_source` there) is no twin.
 fn provides_test_twin(line: &str) -> bool
 {
     line.split_once('=').is_some_and(|(key, value)| {
@@ -1569,7 +1569,7 @@ mod tests
 
     // Defect caught: a recipe publishing a negative-test twin (`pwrmgr.deny`,
     // `acpid.deny`) taken as a system file, so the default image could
-    // publish a name that exists only for the refusal tests; or a recipe
+    // publish a name that exists only to be refused; or a recipe
     // publishing another name `:client` (a stop source's endpoint) taken as a
     // test feature.
     #[test]

@@ -67,7 +67,7 @@ layer and the layers below and nothing above.
   services-layer image when svctest or ubench is staged, a test image, the whole system with its
   test features, when a staged recipe names a test feature (sessiond's usertest-image recipe, a
   case's fixture's) or publishes a negative-test twin (a `provides` name of the form
-  `<provider>.deny`, which only a refusal test resolves: pwrmgr's test recipe publishes
+  `<provider>.deny`, which is there to be refused: pwrmgr's test recipe publishes
   `pwrmgr.deny` and `pwrmgr.shutdown.test`, acpid's `acpid.deny` and `acpid.power.test`,
   sessiond's `sessiond.deny`, and crashd's `crashd.deny`), and the
   default image, the whole system without any test feature, otherwise. Every pack reads its images
@@ -930,8 +930,9 @@ result line, its samples' summary in the form
 [shared/bench/README.md § Result line](../shared/bench/README.md#result-line) gives. A functional
 ktest boot runs every benchmark 8 times, a smoke run whose lines no check compares; the bench-only
 image (`cargo xtask build --ktest-bench-only`) runs Tier 3, 4096 iterations each, for the lines
-that are compared, then Tier I, whose cases assert counts exact under icount and fail the boot
-when one misses ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--archrun_icount)).
+that are compared, then Tier I, whose cases judge instruction counts under icount, a count held
+exact or a step's cost compared at two sizes, and fail the boot when one misses
+([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--srcicountrs)).
 The userspace paths are measured by the
 [`ubench`](../services/ubench/README.md) suite, in a boot of the regular init image with its
 recipe (`/system/config/svcmgr/tests/ubench.svc`) staged by `cargo xtask mkdisk --ubench`, which
@@ -948,16 +949,19 @@ the end of each earlier idle, which is at host time, so the ticks a long window 
 switch they cause, can differ from run to run. A thread an earlier step woke that still waits in the
 CPU's run queue as a window opens is one such switch: until a tick lets it run, each direct switch
 of an IPC call or reply tests the queue at a cost of its own, so ubench and fsbench open each
-measured loop on a settled CPU ([services/ubench/README.md § Settled
-CPU](../services/ubench/README.md#settled-cpu)). At more than one CPU the vCPUs share the clock, so
-a window also counts the other vCPUs' instructions. While every vCPU idles, the guest's clock
-follows the host's time up to its next timer deadline (QEMU's `sleep=on`), so a device completion
-ends the idle as it would on hardware, and a window that idles counts host time. It boots each three
-times at one CPU and once at four, the ubench boots with a framebuffer (`--display framebuffer`) and
-their logs saved in `ubench/` beside the ktest boots', and one `cargo xtask bench-check --mode
-icount` over both sets compares each measurement's lowest value over the runs that reported its
-suite, its p50 or an amortized row's mean (below), with its baseline under
-`xtask/baselines/bench/icount/` ([xtask/README.md § `cargo xtask
+measured loop on a settled CPU. The settle does not see a thread woken by the tick that ends its own
+sleep, nor one a device wakes later, so a row is stable only when no periodic sleeper and no
+start-up work of the boot runs beside it, and ubench waits before its first for the end of the
+start-up work that goes on after it starts, init's reap and sessiond's start
+([services/ubench/README.md § Settled CPU](../services/ubench/README.md#settled-cpu)). At more than
+one CPU the vCPUs share the clock, so a window also counts the other vCPUs' instructions. While
+every vCPU idles, the guest's clock follows the host's time up to its next timer deadline (QEMU's
+`sleep=on`), so a device completion ends the idle as it would on hardware, and a window that idles
+counts host time. It boots each three times at one CPU and once at four, the ubench boots with a
+framebuffer (`--display framebuffer`) and their logs saved in `ubench/` beside the ktest boots', and
+one `cargo xtask bench-check --mode icount` over both sets compares each measurement's lowest value
+over the runs that reported its suite, its p50 or an amortized row's mean (below), with its baseline
+under `xtask/baselines/bench/icount/` ([xtask/README.md § `cargo xtask
 bench-check`](../xtask/README.md#cargo-xtask-bench-check)).
 
 The one-CPU counts gate: a count further from its baseline than the larger of 1% of it and 8
@@ -2323,7 +2327,7 @@ registry runs it on (its `md-test-cells` rule).
 | `svctest` | Canonical | x86_64, riscv64; debug, release | the main set with the test devices (`--test-devices`); svctest staged with its fixtures (`crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `initflood`, `memhog`, `reserve-creator`, `stopsrc`), crashd's test recipe, oomd's test recipe and logdisk's test recipe; in release, QEMU std VGA with no window (`--display framebuffer`), failing on `framebuffer case skipped` | none | the services harness: the main set's drivers and the test devices, in release the framebuffer driver and the framebuffer cases of svctest's drivers and `logd_sinks` phases (Framebuffer cell below), in debug the boot with no display, DMA confinement and MSI delivery, the filesystem, the restart, out-of-memory, and stop-source paths its fixtures drive, the crash reports of its boot ([Crash reports](#crash-reports)), and the console's whole lines ([Console whole lines](#console-whole-lines)) |
 | `usertest` | Canonical | x86_64, riscv64; debug, release | the main set; usertest staged; vfsd at debug (`mkdisk --log-levels`) | `terminal`, `pstore-logd`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `vmgenid` (x86_64), `storage-roles`, `blk-stall`, `launch-stall`, `shutdown` | the programs surface, a boot with no crash report ([Crash reports](#crash-reports)), the delivery of log levels ([Log levels](#log-levels-usertest-cell)), and what each case covers (Gating) |
 | `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob; on riscv64 debug with `--idle-wait on`, and on x86_64 debug a second boot of the same image under KVM and a third, of a focused ktest with `--idle-wait on` | `kaslr`, `pstore`, `varstore`, `zicfiss` (riscv64) | the kernel tests, on riscv64 on the kernel's shadow stacks and, in the case, a changed return address and the kernel without them ([Zicfiss shadow stacks](#zicfiss-shadow-stacks-zicfiss-case)), the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, the persistent-store region across a warm reset ([Persistent store](#persistent-store-pstore-case)), the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)), and on x86_64 debug the kernel on the runner's own CPU ([KVM boot](#kvm-boot-ktest-cell)) |
-| `bench` | Canonical | x86_64, riscv64; release | the bench-only ktest bundle, then the init image with ubench staged and a framebuffer, each under icount (`--icount`), at 1 CPU (three runs) and 4 CPUs (one) | none | each kernel and userspace benchmark's instruction count against its baseline ([Benchmarks](#benchmarks-bench-cell)), and ktest's Tier I counts, exact at 1 CPU ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--archrun_icount)) |
+| `bench` | Canonical | x86_64, riscv64; release | the bench-only ktest bundle, then the init image with ubench staged and a framebuffer, each under icount (`--icount`), at 1 CPU (three runs) and 4 CPUs (one) | none | each kernel and userspace benchmark's instruction count against its baseline ([Benchmarks](#benchmarks-bench-cell)), and ktest's Tier I counts, judged at 1 CPU ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--srcicountrs)) |
 | boundary | Local and release host runs | x86_64, riscv64; debug, and release at release runs | the ktest bundle at 16 and at 128 CPUs | none | the CPU-count surface in the crates the ktest bundle builds (Boundary surface below) |
 | userspace-boundary | Local and release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, with the test devices, usertest staged as Gating stages it, or the launch of the cell that runs the changed code, each at riscv64 16 harts and at x86_64 16 and 128 vCPUs on the architectures its cell boots (the TPM cell's on x86_64 alone) | none | the CPU-count surface in the code the userspace images run (Userspace boundary boots below) |
 | memory | Local and release host runs | x86_64 or riscv64; debug | the current sysroot at 4 CPUs and 1024 MiB | none | the memory surface (Memory surface below) |

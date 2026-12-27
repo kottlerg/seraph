@@ -46,6 +46,12 @@ impl<E: fmt::Display> fmt::Display for Unsettled<E>
 /// halted, which it does only once no thread waits to run there. Every thread
 /// an earlier step woke has then run until it blocked.
 ///
+/// The halt came before the tick that ended the sleep, so a thread that tick
+/// woke too, or one that thread woke, can still wait as this returns: a loop
+/// is free of waiting threads only when no periodic sleeper, and no work a
+/// device's completion resumes, runs beside it on the CPU, which is the
+/// caller's to see to.
+///
 /// `idle_halts` is the calling thread's `SYS_SYSTEM_INFO(IdleHalts)` call
 /// (`syscall::idle_halts`), the thread pinned to the CPU: each call returns
 /// the CPU's halts since the thread's previous call and marks the count

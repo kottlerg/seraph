@@ -283,7 +283,8 @@ pub const SESSIOND_SHUTDOWN: &[u8] = b"sessiond.shutdown";
 /// SEND on sessiond's service endpoint with a client badge carrying no
 /// right, so sessiond's gate refuses every operator label: the public
 /// negative-test twin of [`SESSIOND_OPERATOR`], published only by sessiond's
-/// svctest recipe, which svctest resolves through `QUERY_ENDPOINT`.
+/// test recipe. svctest resolves it through `QUERY_ENDPOINT`; ubench's recipe
+/// seeds it, and ubench waits on it for sessiond's start.
 pub const SESSIOND_DENY: &[u8] = b"sessiond.deny";
 
 /// SEND|GRANT on crashd's live-core endpoint with a client badge carrying

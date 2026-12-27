@@ -15,6 +15,8 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use bench::{Counters, CycleRate, IDLE_HALTS, Report, Unit, Value};
+use ipc::gate::{Refusal, refusal_of};
+use ipc::{IpcMessage, procmgr_errors, procmgr_labels, sessiond_labels};
 use syscall_abi::SystemInfoType;
 
 /// The suite of every result line ubench logs itself.
@@ -85,7 +87,8 @@ pub fn pin_to(cpu: u32) -> Result<(), String>
 /// sleep until a sleep in which the CPU halted, which it does only once no
 /// thread waits to run there. Every thread an earlier step woke, such as
 /// logd's sink writer after the previous result line, has then run until it
-/// blocked.
+/// blocked. A thread woken by the tick that ends the sleep is not seen, nor is
+/// one a device wakes later ([`await_boot`]).
 ///
 /// A thread left waiting in the CPU's run queue as the loop opens makes every
 /// direct switch of the loop's IPC test the queue, at a cost of its own, until
@@ -103,6 +106,105 @@ pub fn settle() -> Outcome
         std::thread::sleep(Duration::from_millis(bench::SETTLE_SLEEP_MS));
     })
     .map_err(|e| format!("settle: {e}"))
+}
+
+/// The pause between two of [`await_init_reap`]'s queries, in milliseconds.
+const INIT_REAP_POLL_MS: u64 = 1;
+
+/// The queries [`await_init_reap`] makes before it gives up: at least 30 s of
+/// pauses, past logd's handover, which the reap waits for, and the reap's two
+/// waits of at most 500 ms each.
+const INIT_REAP_POLLS: u32 = 30_000;
+
+/// The longest [`await_sessiond`] waits for its answer, in milliseconds.
+const SESSIOND_WAIT_MS: u32 = 30_000;
+
+/// Wait for the end of the start-up work that runs beside ubench's start:
+/// init's reap, then sessiond's start, whose service endpoint `sessiond`
+/// names. Either can wake a thread inside a loop, or as one opens, where no
+/// [`settle`] sees it (services/ubench/README.md § Settled CPU).
+///
+/// # Errors
+/// As [`await_init_reap`] and [`await_sessiond`].
+pub fn await_boot(sessiond: u64) -> Outcome
+{
+    await_init_reap()?;
+    await_sessiond(sessiond)
+}
+
+/// Wait until sessiond serves its endpoint, on which `sessiond` is a SEND
+/// carrying no right (`sessiond.deny`): a request on it stays queued until a
+/// service thread receives, and is then refused for the right it lacks.
+///
+/// sessiond starts those threads once it has read its configuration and opened
+/// its storage and log sessions. What its start still does then waits for
+/// nothing but the CPU: it starts its other threads and logs a line. It starts
+/// no session, since the ubench staging removes each profile that starts one
+/// at boot, and reads no provisioning statement, since its test recipe runs it
+/// under `sessiond_labels::HOLD_ARG`. The next [`settle`] sees the end of
+/// that.
+///
+/// When sessiond never serves, the kernel ends the call at
+/// [`SESSIOND_WAIT_MS`], whether or not a thread has received it.
+///
+/// # Errors
+/// No seed, no answer in [`SESSIOND_WAIT_MS`], or another answer than that
+/// refusal.
+fn await_sessiond(sessiond: u64) -> Outcome
+{
+    if sessiond == 0
+    {
+        return Err("sessiond's start: no sessiond.deny seed".to_owned());
+    }
+    let request = IpcMessage::new(sessiond_labels::OPEN_SESSION);
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+    let reply = unsafe { ipc::ipc_call_timeout(sessiond, &request, ipc_buf, SESSIOND_WAIT_MS) }
+        .map_err(|e| format!("sessiond's start: call failed: error {e}"))?;
+    match refusal_of(&reply)
+    {
+        Some(Refusal::MissingRight) => Ok(()),
+        _ => Err(format!(
+            "sessiond's start: sessiond replied {:#x}",
+            reply.label
+        )),
+    }
+}
+
+/// Wait until procmgr reports that init is reaped (`QUERY_INIT_REAP`,
+/// services/procmgr/docs/ipc-interface.md), which runs beside ubench's start.
+///
+/// The reap polls the kernel's teardown of init with sleeps of 1 ms, which end
+/// at the ticks that end [`settle`]'s, so a loop opened while it runs can open
+/// with a thread it woke, the kernel's reaper or logd's, waiting on the CPU
+/// (services/ubench/README.md § Settled CPU).
+///
+/// # Errors
+/// A failed or refused query, or [`INIT_REAP_POLLS`] of them with init not
+/// reaped.
+fn await_init_reap() -> Outcome
+{
+    let procmgr = std::os::seraph::startup_info().procmgr_endpoint;
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let query = IpcMessage::new(procmgr_labels::QUERY_INIT_REAP);
+    for _ in 0..INIT_REAP_POLLS
+    {
+        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+        let reply = unsafe { ipc::ipc_call(procmgr, &query, ipc_buf) }
+            .map_err(|e| format!("init's reap: query failed: error {e}"))?;
+        if reply.label != procmgr_errors::SUCCESS
+        {
+            return Err(format!("init's reap: procmgr replied {}", reply.label));
+        }
+        if reply.word(0) != 0
+        {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(INIT_REAP_POLL_MS));
+    }
+    Err(format!(
+        "init's reap: not done after {INIT_REAP_POLLS} queries {INIT_REAP_POLL_MS} ms apart"
+    ))
 }
 
 /// CPUs the system runs (`SystemInfoType::CpuCount`).

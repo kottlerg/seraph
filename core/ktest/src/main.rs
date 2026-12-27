@@ -17,6 +17,8 @@
 //! 3. **Tier S** (`stress/`)      — stress tests: race conditions, resource exhaustion,
 //!    deep capability trees, and concurrent operations.
 //! 4. **Tier 3** (`bench/`)       — cycle-accurate benchmarks (`rdtsc` / `csrr cycle`).
+//! 5. **Tier I** (`icount.rs`)    — instruction counts, in the benchmark image and a focused
+//!    build only.
 //!
 //! Results are printed to the serial console via hardware I/O and to the
 //! framebuffer. Each test logs a start line, then `PASS` or `FAIL`. A summary
@@ -71,6 +73,7 @@ mod cpu_sample;
 mod cspace_geometry;
 mod frame_pool;
 mod framebuffer;
+mod icount;
 mod init_info;
 mod integration;
 mod klog;
@@ -844,11 +847,11 @@ fn run_tiers(ctx: &TestContext, config: &cmdline::KtestConfig)
         bench::run_all(ctx, config.bench_iters);
     }
 
-    // ── Tier I: exact counts under icount ─────────────────────────────────────
+    // ── Tier I: instruction counts under icount ───────────────────────────────
     if config.run_icount
     {
-        log("--- Tier I: exact counts under icount ---");
-        arch::run_icount(ctx);
+        log("--- Tier I: instruction counts under icount ---");
+        icount::run_all(ctx);
     }
 }
 
@@ -1126,8 +1129,7 @@ fn wait_us(target_us: u64)
 /// cap (docs/fault-handling.md § Security), so this binds a cap derived from
 /// `endpoint` with `badge` attached, then deletes that cap: the binding holds
 /// its own reference on the endpoint object and the badge it was bound with.
-/// The derived cap carries no Receive right, since the delete of one that does
-/// ends every receive on the endpoint (docs/ipc-design.md § Endpoints).
+/// The derived cap carries the Send right alone: a binding needs no Receive one.
 ///
 /// # Errors
 /// The failing syscall's error code.

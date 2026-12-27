@@ -442,7 +442,7 @@ args! {
         /// Build ktest with its `bench-only` feature: the benchmark tier,
         /// each benchmark at its full iteration count, for a run whose result
         /// lines are compared (core/ktest/README.md "Tier 3"), then Tier I,
-        /// whose cases hold counts exact under icount. Needs a
+        /// whose cases judge instruction counts under icount. Needs a
         /// build that includes ktest (`--component all` or `ktest`).
         #[arg(long)]
         pub ktest_bench_only: bool,

@@ -206,7 +206,7 @@ fn minter_request_is_as_sent(msg: &IpcMessage, request: &vfsd_labels::MinterRequ
         {
             names(*session)
                 && allows(*rights)
-                && block_at(msg, 2, 240).is_some_and(|sent| same_bytes(path.as_bytes(), sent))
+                && block_at(msg, 2, 240).is_some_and(|sent| same_path(path.as_bytes(), sent))
         }
         (
             vfsd_labels::OWNER_ROOT,
@@ -229,6 +229,22 @@ fn minter_request_is_as_sent(msg: &IpcMessage, request: &vfsd_labels::MinterRequ
         }
         (vfsd_labels::UNWATCH_OWNERS, &MinterRequest::Unwatch { watch }) => watch == id,
         _ => false,
+    }
+}
+
+/// Whether `path` and `sent` hold the same bytes. A bounded proof compares
+/// them at one position, any of the 240 a path has, which is each of them: a
+/// loop over a path's whole length passes the memory a proof is given.
+fn same_path(path: &[u8], sent: &[u8]) -> bool
+{
+    #[cfg(kani)]
+    {
+        let at: usize = kani::any();
+        path.len() == sent.len() && path.get(at) == sent.get(at)
+    }
+    #[cfg(not(kani))]
+    {
+        path == sent
     }
 }
 

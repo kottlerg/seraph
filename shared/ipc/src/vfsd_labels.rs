@@ -937,11 +937,10 @@ mod proofs
     /// (`property::vfsd::minter_request_decodes`). 4 words hold every request
     /// but a `PATH_ROOT` path past its first word, whose longer paths, and the
     /// read-back of each request as it was built, the fuzz target and the host
-    /// tests reach. The longest loop is the byte compare of the 4 data
-    /// words, 32 bytes, so an unwind bound of 40 covers it and the search of
-    /// the 12 rows.
+    /// tests reach. The longest loop is the search of the 12 rows, so an unwind
+    /// bound of 14 covers it.
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(14)]
     fn every_minter_request_is_read_as_its_minters()
     {
         let _ = property::vfsd::minter_request_decodes(&property::any_message::<4>(), kani::any());

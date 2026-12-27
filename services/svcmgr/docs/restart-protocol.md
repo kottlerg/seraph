@@ -233,16 +233,20 @@ System Death](../../../docs/supervision.md#core-set-and-system-death)).
      references to the exited thread and its address space.
    * Wait for the previous instance's end on the entry's `end_queue`, as below (the release of the
      last instance).
+   * Make the new instance's end queue, of one entry. A refusal of its memory fails the create as
+     svcmgr's `CSpace` headroom refused does, with no process made.
    * Spawn a fresh instance via `create_from_file`, the core of the
      shared primitive [`walk_and_create_from_file`](#shared-spawn-primitives)
      (VFS path), replaying the recipe's `argv` / `env` from the stored
      [`RestartRecipe`](../src/service.rs).
+   * Have procmgr post the new instance's end to that queue (`procmgr_labels::OBSERVE`), the entry's
+     `end_queue` from here on. It comes before every other step on the child, so the teardown that
+     follows a failure of one is waited for.
    * Re-apply the per-service namespace policy **and `cwd`** via
      [`apply_namespace_policy`](#shared-spawn-primitives).
-   * Bind both death observers of the new instance (`bind_instance_observers`)
+   * Bind both death observers of the new instance (`bind_death_observers`)
      under the same slot and the next instance, so subsequent crashes route
-     back to the same entry and a late post of the dead instance is dropped, and a one-entry queue
-     procmgr posts the instance's end to (`procmgr_labels::OBSERVE`), the entry's `end_queue`.
+     back to the same entry and a late post of the dead instance is dropped.
    * Start the child via [`start_process`](#shared-spawn-primitives)
      (`START_PROCESS`).
    * Serve the restart bootstrap rounds, re-resolving the recipe's
@@ -259,10 +263,12 @@ System Death](../../../docs/supervision.md#core-set-and-system-death)).
      child via `DESTROY_PROCESS`, as first launch does; then route
      through `permanent_death_outcome`. The entry keeps the failed child's
      `end_queue`, so an attempt that follows waits for its teardown as for
-     any instance's. A create procmgr refuses with
-     `OUT_OF_MEMORY` is decided first, as below (the memory wait), and one whose binary was not
-     read, or whose last instance is not released, waits to be made again (§ Launch retry). A create
-     whose reply caps never reach svcmgr needs no destroy: when the reply's cap transfer into
+     any instance's. A failed child has none when procmgr did not take the queue for it, or when its
+     create reply never named it to svcmgr (below): the next attempt does not wait for it. A create
+     procmgr refuses with `OUT_OF_MEMORY` is decided first, as below (the memory wait), and one
+     whose binary was not read, or whose last instance is not released, waits to be made again (§
+     Launch retry). A create whose reply caps never reach svcmgr needs no destroy: when the reply's
+     cap transfer into
      svcmgr's CSpace fails, svcmgr receives `IPC_REPLY_TRANSFER_FAILED`
      with no process handle, and procmgr destroys the child it created
      (see the [procmgr IPC interface](../../procmgr/docs/ipc-interface.md)
@@ -273,7 +279,8 @@ destroy, and posts the process's end once memmgr has reclaimed what the process 
 below it held ([procmgr IPC interface](../../procmgr/docs/ipc-interface.md) § Label 8). Until that
 post the previous instance's memory, devices and interrupts are not back, and a receive it was
 parked in still stands on the service's endpoint, where a request it took would be lost. So svcmgr
-makes no create, for a restart or a retry of one, before the post: it waits for it up to
+makes no create, for a restart or a retry of one, before the post; the one exception is a failed
+child that has no queue (step 3, On failure), which never ran. It waits for the post up to
 `RELEASE_BOUND_MS` (500 ms, [docs/limits.md](../../../docs/limits.md)), its main thread serving
 nothing else meanwhile. Past the bound the create fails at the step `release` with nothing made
 (`CreateStep::Release`), and the service waits in the launch retry, the log sink in its memory wait;
@@ -302,10 +309,10 @@ wait is one state machine, `svcmgr_defs::memory_wait` (host-tested over every tr
 
 | State | Event | Next state |
 |---|---|---|
-| decided (step 1 charged the death's restart to the budget) | create refused for want of memory (procmgr's `OUT_OF_MEMORY`, the walk to the binary refused so, or svcmgr's own `CSpace` headroom refused), the service outside the reserve and not the log sink, svcmgr holding the pressure Notification | waiting |
+| decided (step 1 charged the death's restart to the budget) | create refused for want of memory (procmgr's `OUT_OF_MEMORY`, the walk to the binary refused so, or svcmgr's own `CSpace` headroom or end queue refused), the service outside the reserve and not the log sink, svcmgr holding the pressure Notification | waiting |
 | decided, a reserve service other than the log sink | the walk to its binary refused for want of memory, svcmgr holding the Notification | waiting |
 | decided, the log sink | its create refused or failed in any way, with or without the Notification | waiting (the log sink's wait) |
-| decided | any other create failure, procmgr's `OUT_OF_MEMORY` or svcmgr's headroom refused for a reserve service other than the log sink, or no Notification | down |
+| decided | any other create failure, procmgr's `OUT_OF_MEMORY` or svcmgr's headroom or end queue refused for a reserve service other than the log sink, or no Notification | down |
 | waiting | a signal (a change of level) read below `CRITICAL` | retry (on a signal) |
 | waiting | a signal read at `CRITICAL` | waiting |
 | waiting, level read, or the log sink waiting | the retry deadline, armed `MEMORY_RETRY_MS` (1 s) ahead and moved by no other event, passes, whatever woke the main loop | retry (timed, counted only when the level reads below `CRITICAL`, and always for the log sink; with the level unread, of the log sink alone); the next deadline armed |
@@ -323,13 +330,14 @@ wait is one state machine, `svcmgr_defs::memory_wait` (host-tested over every tr
   since the mount (`walk error=out-of-memory`). That refusal does not show the reserve spent, so
   every service waits on it, a reserve service included, as a service outside the reserve waits on
   procmgr's `OUT_OF_MEMORY`; procmgr's `OUT_OF_MEMORY` for a reserve service's account still puts
-  it down, since only a spent reserve refuses that account, and so does svcmgr's headroom refused
-  ([README.md](../README.md) § CSpace headroom), svcmgr's own account being in the reserve. A
-  restart's walk is warm: the service's first start walked its binary, and the driver keeps an
-  entry's node while the entry exists and makes it for every file it puts at a path. oomd's restart,
-  the one that ends an episode, therefore takes nothing outside the reserve, and the wait on a
-  refused walk covers a path the first start did not reach, as a service's first start at `CRITICAL`
-  may meet ([docs/supervision.md](../../../docs/supervision.md) § Core Set and System Death).
+  it down, since only a spent reserve refuses that account, and so does svcmgr's headroom or end
+  queue refused ([README.md](../README.md) § CSpace headroom), svcmgr's own account being in the
+  reserve. A restart's walk is warm: the service's first start walked its binary, and the driver
+  keeps an entry's node while the entry exists and makes it for every file it puts at a path. oomd's
+  restart, the one that ends an episode, therefore takes nothing outside the reserve, and the wait
+  on a refused walk covers a path the first start did not reach, as a service's first start at
+  `CRITICAL` may meet ([docs/supervision.md](../../../docs/supervision.md) § Core Set and System
+  Death).
 - **Waiting.** The entry is inactive, holds no instance, and records the death's exit reason and
   its timed retries (`ServiceEntry::memory_wait`); `handle_death` returns `WaitingForMemory`, on
   which the caller does nothing more, `critical = yes` or not. svcmgr logs `restart of <name>
@@ -361,19 +369,20 @@ wait is one state machine, `svcmgr_defs::memory_wait` (host-tested over every tr
   (§ Supervision hierarchy), then
   `restart of logd waited <n> timed retries, first_failure=<failure> <cause>` and
   `service restarted`, `<failure>` naming the failure of the create that entered the wait:
-  `out-of-memory` for procmgr's refusal for want of memory, a walk or svcmgr's headroom refused so,
-  `not-read` for a create whose binary was not read and `not-released` for one not made because the
-  last instance was not torn down (§ Launch retry), `other` for any other. `<cause>` is that
-  create's `svcmgr_defs::memory_wait::CreateCause`, `step=<step> elapsed_ms=<ms>`: `<step>` is `walk
-  error=<error>` for the walk to the binary (`<error>` `io`, `timed-out`, `out-of-memory` or
-  `failed`), `create label=0x<label>` for procmgr's error label, `call error=<code>` for the create
-  call's transport error, `headroom` for svcmgr's `CSpace` headroom refused, `release` for the last
-  instance not torn down in time, `prepare` for a step of svcmgr's before the walk and `start` for a
-  step after the create, and `<ms>` is the time from the create's start to the failure, which tells
-  a bound that ran out (`FALLTHROUGH_TIMEOUT_MS` and procmgr's `FILE_CAP_CALL_TIMEOUT_MS`, 10 s
-  each) from a failure answered at once. The restart writes no line of a failed step, from the walk
-  to the bootstrap round, while no receiver exists (§ Supervision hierarchy), so this line is where
-  its cause is read. When the wait ends down, svcmgr writes them at once, with `restart of logd
+  `out-of-memory` for procmgr's refusal for want of memory, a walk, svcmgr's headroom or the end
+  queue refused so, `not-read` for a create whose binary was not read and `not-released` for one not
+  made because the last instance was not torn down (§ Launch retry), `other` for any other.
+  `<cause>` is that create's `svcmgr_defs::memory_wait::CreateCause`, `step=<step> elapsed_ms=<ms>`:
+  `<step>` is `walk error=<error>` for the walk to the binary (`<error>` `io`, `timed-out`,
+  `out-of-memory` or `failed`), `create label=0x<label>` for procmgr's error label, `call
+  error=<code>` for the create call's transport error, `headroom` for svcmgr's `CSpace` headroom or
+  the end queue refused, `release` for the last instance not torn down in time, `prepare` for a step
+  of svcmgr's before the walk and `start` for a step after the create, and `<ms>` is the time from
+  the create's start to the failure, which tells a bound that ran out (`FALLTHROUGH_TIMEOUT_MS` and
+  procmgr's `FILE_CAP_CALL_TIMEOUT_MS`, 10 s each) from a failure answered at once. The restart
+  writes no line of a failed step, from the walk to the bootstrap round, while no receiver exists (§
+  Supervision hierarchy), so this line is where its cause is read. When the wait ends down, svcmgr
+  writes them at once, with `restart of logd
   given up: create failed` and the waited line counting the last refused retry, on the serial driver
   itself unless svcmgr knows init-logd serves (§ Log sink start and emergency print). An instance a
   retry makes that dies during its bootstrap is a new death, charged to the budget; a wait it enters

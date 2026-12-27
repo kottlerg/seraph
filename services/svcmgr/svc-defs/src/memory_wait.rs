@@ -206,8 +206,8 @@ pub enum CreateFailure
 {
     /// procmgr replied `OUT_OF_MEMORY`, the walk to the binary was
     /// refused for want of memory ([`WalkError::OutOfMemory`]), or memmgr
-    /// refused svcmgr the memory for its `CSpace` headroom
-    /// ([`CreateStep::Headroom`]).
+    /// refused svcmgr the memory for its `CSpace` headroom or the instance's
+    /// end queue ([`CreateStep::Headroom`]).
     OutOfMemory,
     /// The binary was not read: the walk to it answered an I/O error, which
     /// vfsd's bound on a call that falls through to the root filesystem
@@ -291,7 +291,9 @@ pub enum CreateStep
     /// is not known to be back and none of the create's steps was made.
     Release,
     /// svcmgr's `CSpace` had no headroom for the create and memmgr refused
-    /// the memory to grow it, so none of its steps was made.
+    /// the memory to grow it, or memmgr refused the memory of the queue the
+    /// new instance's end is posted to, so none of the create's steps was
+    /// made.
     Headroom,
     /// A step of svcmgr's own before the walk: the argv/env cap, the
     /// bootstrap badge's mint, svcmgr's root cap, the create's name, or the
@@ -306,8 +308,8 @@ pub enum CreateStep
     /// (`ipc::procmgr_errors`).
     Refused(u64),
     /// A step after procmgr's create: a success reply short of its caps, the
-    /// new child's namespace, its death observers, its start, or its
-    /// bootstrap rounds.
+    /// new child's end queue, its namespace, its death observers, its start,
+    /// or its bootstrap rounds.
     Start,
 }
 
@@ -401,7 +403,7 @@ const CALL_ERROR: &str = "call error=";
 const REFUSED_LABEL: &str = "create label=0x";
 /// The teardown of the last instance.
 const RELEASE: &str = "release";
-/// The hold of svcmgr's `CSpace` headroom.
+/// The hold of svcmgr's `CSpace` headroom, and the end queue's memory.
 const HEADROOM: &str = "headroom";
 /// The step before the walk.
 const PREPARE: &str = "prepare";

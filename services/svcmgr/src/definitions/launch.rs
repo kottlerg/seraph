@@ -28,9 +28,9 @@ use crate::registry_lookup_derived;
 use svcmgr_defs::memory_wait::{CreateCause, CreateFailure};
 
 use crate::restart::{
-    CreatedProcess, FailureLine, RestartCtx, StartupBlobs, bind_instance_observers, caps_death,
+    CreatedProcess, FailureLine, RestartCtx, StartupBlobs, bind_death_observers, caps_death,
     destroy_partial_child, kill_hung_round, mint_core_death_recv, mint_debug_authority,
-    mint_entropy_authority, mint_pmu_authority, mint_stop_authority, start_process,
+    mint_entropy_authority, mint_pmu_authority, mint_stop_authority, observe_end, start_process,
     walk_and_create_from_file,
 };
 
@@ -41,7 +41,7 @@ pub struct Launched
     pub thread_cap: u64,
     pub process_handle: u64,
     /// The queue procmgr posts the child's end to
-    /// (`restart::bind_instance_observers`).
+    /// (`restart::observe_end`).
     pub end_queue: u64,
     /// Persistent service-endpoint source for a `provides = ...` service,
     /// stored on the `ServiceEntry` so restarts re-serve a fresh RECV on
@@ -677,7 +677,7 @@ fn assemble_provided_boot_caps(
 ///
 /// `bind_target` is the death tag of the service's table slot and first
 /// instance: both death observers are bound on `ctx.deaths` under it before
-/// `START_PROCESS` ([`bind_instance_observers`]), one on the main thread and
+/// `START_PROCESS` ([`bind_death_observers`]), one on the main thread and
 /// one on the address space, so a death of any thread of the service, from
 /// the instant it runs, reaches svcmgr, whatever its `restart` policy. A bind
 /// that fails destroys the child and fails the launch: svcmgr runs no service
@@ -767,12 +767,15 @@ fn launch_created(
     // Bind the death observers BEFORE start_process so any immediate
     // post-start death is captured. Thread is suspended at this
     // point — no userspace code has run yet.
-    let Some(end_queue) = bind_instance_observers(
+    let bound = bind_death_observers(
         ctx,
         created.thread_cap,
         created.process_handle,
         bind_target.correlator(),
-    )
+    );
+    let Some(end_queue) = bound
+        .then(|| observe_end(created.process_handle, ctx.ipc_buf))
+        .flatten()
     else
     {
         std::os::seraph::log!(warn: "launch {}: death observer bind failed", def.name);

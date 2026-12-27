@@ -102,11 +102,13 @@ Pool](../../memmgr/docs/memory-pool.md#commit) § Commit, Overcommit). What memm
 the free slots before the loss stays promised: a commitment made then can find no page later and end
 as a commit overrun does. swapd does not exit: a new instance would hold the same failed driver.
 
-When a transfer's call fails, swapd asks the kernel about the buffer's region cap and the partition
-cap (`SYS_CAP_INFO`). If either is revoked (devmgr revoked the dead driver's endpoint and every
-cap beneath it, so no instance can take the partition again; or vfsd retired the grant), swapd marks
-the partition lost, as for `DEVICE_FAULT`. An interrupted call (a stop of the calling thread) is
-made again. Any other error is logged and fails that transfer only.
+When a transfer's call fails with `NoReceiver`, the driver is gone, since it alone receives on its
+endpoint, and swapd marks the partition lost, as for `DEVICE_FAULT`: at the driver's end, before
+devmgr has revoked its caps. On every other failed call swapd asks the kernel about the buffer's
+region cap and the partition cap (`SYS_CAP_INFO`). If either is revoked (devmgr revoked the dead
+driver's endpoint and every cap beneath it, so no instance can take the partition again; or vfsd
+retired the grant), it marks the partition lost too. An interrupted call (a stop of the calling
+thread) with both live is made again. Any other error is logged and fails that transfer only.
 
 ---
 

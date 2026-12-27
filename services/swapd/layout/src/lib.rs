@@ -157,8 +157,9 @@ pub enum Transfer
     /// The device failed this request; another may succeed.
     Failed,
     /// The block driver fails every request from now on (`DEVICE_FAULT`),
-    /// or is gone, the partition cap or a region cap revoked: the partition
-    /// is lost for this boot.
+    /// or is gone, nothing receiving on its endpoint any more, or the
+    /// partition cap or a region cap is revoked: the partition is lost for
+    /// this boot.
     Lost,
 }
 
@@ -192,6 +193,8 @@ pub enum CallError
 {
     /// A stop of the calling thread interrupted it.
     Interrupted,
+    /// No thread receives on the endpoint any more (`NoReceiver`).
+    NoReceiver,
     /// Any other error.
     Other,
 }
@@ -201,7 +204,9 @@ pub enum CallError
 /// made again, else its outcome (services/swapd/docs/operation.md § Disk
 /// Failure). A revoked cap is the driver gone, devmgr having revoked its
 /// endpoint and with it every cap minted from it, or vfsd having retired the
-/// partition: the partition is lost however the call failed. A call through
+/// partition: the partition is lost however the call failed. So it is when
+/// nothing receives on the endpoint any more: the driver alone does, and its
+/// end is seen so while devmgr has not revoked the caps yet. A call through
 /// live caps that was interrupted is made again; any other failure fails that
 /// request alone.
 #[must_use]
@@ -209,7 +214,7 @@ pub const fn after_failed_call(caps: Caps, error: CallError) -> Option<Transfer>
 {
     match (caps, error)
     {
-        (Caps::Revoked, _) => Some(Transfer::Lost),
+        (Caps::Revoked, _) | (Caps::Live, CallError::NoReceiver) => Some(Transfer::Lost),
         (Caps::Live, CallError::Interrupted) => None,
         (Caps::Live, CallError::Other) => Some(Transfer::Failed),
     }
@@ -391,18 +396,27 @@ mod tests
 
     // The defect caught: a failed call through a revoked cap read as a
     // passing failure, so swapd would ask the gone driver again for every
-    // chunk instead of losing the partition, or an interrupted call failing
-    // its transfer.
+    // chunk instead of losing the partition; the driver's end read so while
+    // its caps are live still, before devmgr's revoke; or an interrupted call
+    // failing its transfer.
     #[test]
-    fn a_failed_call_loses_the_partition_on_a_revoked_cap_and_is_made_again_when_interrupted()
+    fn a_failed_call_loses_the_partition_of_a_gone_driver_and_is_made_again_when_interrupted()
     {
-        for error in [CallError::Interrupted, CallError::Other]
+        for error in [
+            CallError::Interrupted,
+            CallError::NoReceiver,
+            CallError::Other,
+        ]
         {
             assert_eq!(
                 after_failed_call(Caps::Revoked, error),
                 Some(Transfer::Lost)
             );
         }
+        assert_eq!(
+            after_failed_call(Caps::Live, CallError::NoReceiver),
+            Some(Transfer::Lost)
+        );
         assert_eq!(after_failed_call(Caps::Live, CallError::Interrupted), None);
         assert_eq!(
             after_failed_call(Caps::Live, CallError::Other),

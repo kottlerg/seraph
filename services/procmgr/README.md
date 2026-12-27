@@ -617,10 +617,12 @@ teardown. Three further rules hold of the teardowns:
 it, and one stop of each other tree that has marked processes between two of those. One stop is at
 most one kernel hold, which walks the system's thread registry once and waits for the threads that
 run to leave user mode, and the commit of the one change of the process's holds that may be in
-flight. No teardown's length enters it, nor a process's own. Every stop runs at `PROCMGR_PRIORITY`,
-a level above every process's but memmgr's
+flight. No stop is queued behind a teardown, the process's own included. Every stop runs at
+`PROCMGR_PRIORITY`, a level above every process's but memmgr's
 ([core/kernel/docs/scheduler.md](../../core/kernel/docs/scheduler.md) § Priority Authority), so a
-client's threads take no CPU from a stop, and neither does a release.
+client's threads and a teardown's release give way to it, between their syscalls only: a stop thread
+woken on a CPU that is inside one waits for the rest of it, which is as long as its client made it
+when it releases a `CSpace`.
 
 **The queue** is the process table: a marked process keeps its entry until its teardown takes it, so
 marking allocates nothing and no destroy is refused for want of room. The processes that wait are

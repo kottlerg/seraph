@@ -14,7 +14,7 @@
 //! this module picks:
 //!
 //! * [`ProcessTable::next_stop`] is the next process to stop. A stop takes as
-//!   long as one kernel hold, and no teardown is in its way.
+//!   long as one kernel hold, and is queued behind no teardown.
 //! * [`ProcessTable::next_teardown`] takes the next stopped process out of the
 //!   table, for a teardown whose length its process chose. A process waits for
 //!   the teardowns of all below it, so its end is posted once its whole

@@ -311,8 +311,9 @@ endpoint's dealloc waits for them.
 2. Stage the message in current_tcb.ipc_msg, in place: the label and the
    badge, the data words, read from the sender's message registers in its
    saved frame (data_count <= MSG_REGS_DATA_MAX) or its IPC buffer page
-   (above), and the cap handles; pre-validate the cap slots, end the
-   receives made through the Receive capabilities among them
+   (above), and the cap handles; pre-validate the cap slots, and, when a
+   receive came through a Receive capability among them, return NoReceiver
+   if receivers == 0, then end the receives made through those capabilities
    (end_carried_receives; § Wait Queues, Interrupt drain), open the park
    episode (open_call_episode);
    a non-zero timeout_ms (arg 2's high half) gives the call's deadline

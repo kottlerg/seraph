@@ -455,10 +455,12 @@ unspecified, and the returned count register's cap count is the authority.
 **Receive capabilities:** A message that carries a capability with the Receive right on an endpoint
 that a receive was made through ends the receives waiting on that endpoint, with `Interrupted`,
 before the call sends, in the caller's thread, so the server that takes the message ends none. Every
-other check of the call comes first. A receive made through the capability after that, by another
-thread of the caller and before the server takes the message, leaves the message's capabilities with
-the caller: the message is delivered with none ([ipc-design.md](../../../docs/ipc-design.md) §
-Endpoints).
+other check of the call comes first, that the called endpoint has a receiver included, so a refused
+call has ended no receive, but for one: when the last Receive capability of the called endpoint goes
+while the call ends the receives, the call returns `NoReceiver` with the receives ended. A receive
+made through the capability after that, by another thread of the caller and before the server takes
+the message, leaves the message's capabilities with the caller: the message is delivered with none
+([ipc-design.md](../../../docs/ipc-design.md) § Endpoints).
 
 **Data words:** A message of at most `MSG_REGS_DATA_MAX` (6) data words travels in the
 message registers (§ Calling Convention): the kernel reads the caller's words from MR0 onward and

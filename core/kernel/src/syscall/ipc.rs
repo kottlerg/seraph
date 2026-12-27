@@ -324,15 +324,18 @@ unsafe fn prevalidate_sender_caps(cs: *mut CSpace, handles: &[u64]) -> Result<bo
 /// their transfer, which the receiving server's thread may run, ends none:
 /// the client pays for the threads it kept waiting, and the server for none.
 ///
-/// Every capability is barred before the first drain, so a refused call has
-/// interrupted no thread. The bar stays for the whole drain: a sibling's
+/// Every capability is barred before the first drain, so a call refused here
+/// has interrupted no thread. The bar stays for the whole drain: a sibling's
 /// transfer or free of the capability meanwhile finds it, and refuses the
 /// message or ends the receives itself, and a receive made meanwhile returns
 /// `Interrupted` (`cap::slot_header` § Which receives a Receive capability
 /// owes an end).
 ///
-/// Runs once the call's other checks have passed and before the caller's park
-/// episode opens, since it opens interrupt windows.
+/// Runs once the call's other checks have passed, that the called endpoint has
+/// a receiver among them, and before the caller's park episode opens, since it
+/// opens interrupt windows. One refusal can still follow it: the last Receive
+/// capability of the called endpoint goes during the drain, and the call
+/// returns `NoReceiver` with the receives ended.
 ///
 /// # Errors
 /// `InvalidState` while another call that carries one of the capabilities ends
@@ -1078,6 +1081,14 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
         let received_through = unsafe { prevalidate_sender_caps(cspace_ptr, handles) }?;
         if received_through
         {
+            // `endpoint_call` refuses a call on an endpoint with no receiver;
+            // refused here first, the call ends no receive. Zero is final, so
+            // the answer needs no lock.
+            // SAFETY: `slot` pins the endpoint, whose state lives as long.
+            if !unsafe { (*ep_state).has_receiver() }
+            {
+                return Err(SyscallError::NoReceiver);
+            }
             // SAFETY: cspace_ptr validated above; no lock is held, and no park
             // episode is open.
             unsafe { end_carried_receives(cspace_ptr, handles) }?;

@@ -37,7 +37,7 @@ use syscall::{
     cap_derive, cap_move, cap_revoke, notification_send, notification_wait_timeout,
     raw_ipc_call_timeout, raw_ipc_recv, raw_ipc_reply, thread_exit, thread_yield,
 };
-use syscall_abi::{RIGHTS_EP_RECEIVE, RIGHTS_EP_SEND, SYS_IPC_RECV, SyscallError};
+use syscall_abi::{RIGHTS_EP_GRANT, RIGHTS_EP_RECEIVE, RIGHTS_EP_SEND, SYS_IPC_RECV, SyscallError};
 
 use crate::{ChildStack, IpcPage, TestContext, TestResult, spawn};
 
@@ -145,7 +145,8 @@ pub fn run(ctx: &TestContext) -> TestResult
             })?;
         }
     }
-    without_receive(ctx)
+    without_receive(ctx)?;
+    refused_call(ctx)
 }
 
 /// One capability taken out of its slot by `way` under two parked receives,
@@ -278,6 +279,49 @@ fn without_receive(ctx: &TestContext) -> TestResult
     }
     call(ep, FIRST)?;
     drop(receiver);
+    release(ep, done)
+}
+
+/// A call that carries the capability a receive is parked through, refused
+/// because the endpoint it calls has no receiver left.
+#[expect(
+    clippy::large_stack_frames,
+    reason = "the call and reply `IpcMessage`s (568 B each), the builder's copies and the `Result` \
+              temporaries of its `ipc_call(..)`; on init's 16 KiB stack"
+)]
+fn refused_call(ctx: &TestContext) -> TestResult
+{
+    let (ep, done) = objects(ctx)?;
+    let gone = cap_derive(ep, RIGHTS_EP_RECEIVE)
+        .map_err(|_| "integration::receive_cap_gone: derive of the capability failed")?;
+    let receiver = receiver(ctx, FIRST, gone, done, None)?;
+
+    // An endpoint whose only capability can call and not receive.
+    let called = cap_create_endpoint(ctx.memory_base)
+        .map_err(|_| "integration::receive_cap_gone: create the called ep failed")?;
+    let send = cap_derive(called, RIGHTS_EP_SEND | RIGHTS_EP_GRANT)
+        .map_err(|_| "integration::receive_cap_gone: derive of the Send cap failed")?;
+    cap_delete(called)
+        .map_err(|_| "integration::receive_cap_gone: delete of the last Receive cap failed")?;
+
+    let msg = IpcMessage::builder(LABEL).cap(gone).build();
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
+    let refused = unsafe { ipc::ipc_call(send, &msg, ctx.ipc_buf) }.err();
+    if refused != Some(SyscallError::NoReceiver as i64)
+    {
+        return Err("integration::receive_cap_gone: a call without a receiver was not refused");
+    }
+    let early = notification_wait_timeout(done, crate::scaled_bound(STILL_WAITING_MS))
+        .map_err(|_| "integration::receive_cap_gone: notification_wait_timeout failed")?;
+    if early != 0
+    {
+        return Err("integration::receive_cap_gone: a refused call ended a receive");
+    }
+    call(ep, FIRST)?;
+    drop(receiver);
+    cap_delete(send)
+        .and(cap_delete(gone))
+        .map_err(|_| "integration::receive_cap_gone: teardown of the derived caps failed")?;
     release(ep, done)
 }
 

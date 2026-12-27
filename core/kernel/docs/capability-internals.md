@@ -872,7 +872,9 @@ its ordering against the endpoint):
   caller's thread, once every other check of the call has passed: it bars each such capability, ends
   the receives that wait on the endpoint (`interrupt_receives`), and clears both bits in one step. A
   capability that another call has barred refuses the call with `InvalidState`, and a refused call
-  has interrupted no thread.
+  has interrupted no thread, with one exception: the call reads whether the called endpoint has a
+  receiver before it bars, and when the last one goes during the drain, the call returns
+  `NoReceiver` with the receives ended.
 - The transfer of a call's message, which can run in the receiving server's thread, bars each
   Receive capability of the message under the derivation lock. One that was used again since the
   call, or that another call has barred, refuses the message's capabilities to their caller, which

@@ -41,7 +41,7 @@ use bench::Counters;
 use harness::{BENCH_CPU, Outcome};
 
 /// The recipe's seeds, in its `seed =` order.
-const SEED_SLOTS: usize = 2;
+const SEED_SLOTS: usize = 3;
 
 /// Slot of `devmgr.class.framebuffer`, the class `console_write` writes to.
 const FB_CLASS_SLOT: usize = 0;
@@ -49,13 +49,17 @@ const FB_CLASS_SLOT: usize = 0;
 /// Slot of `pwrmgr.shutdown`, the authority that ends the boot.
 const SHUTDOWN_SLOT: usize = 1;
 
+/// Slot of `sessiond.deny`, a SEND without a right on sessiond's service
+/// endpoint, whose refusal shows that sessiond serves.
+const SESSIOND_SLOT: usize = 2;
+
 fn main()
 {
     std::os::seraph::log::register_name(b"ubench");
     let seeds = bootstrap_seeds();
     std::os::seraph::log!("starting");
 
-    let failed = match setup()
+    let failed = match setup(seeds[SESSIOND_SLOT])
     {
         Ok((counters, cpus)) => run_all(&counters, cpus, seeds[FB_CLASS_SLOT]),
         Err(e) =>
@@ -76,11 +80,13 @@ fn main()
     shutdown(seeds[SHUTDOWN_SLOT]);
 }
 
-/// Pin the harness thread to [`BENCH_CPU`] and open its counters there; the
-/// counters and the CPU count every result line carries.
-fn setup() -> Result<(Counters, u32), String>
+/// Pin the harness thread to [`BENCH_CPU`], wait for the end of the boot's
+/// start-up work, sessiond's (its endpoint `sessiond`) included, and open the
+/// thread's counters; the counters and the CPU count every result line carries.
+fn setup(sessiond: u64) -> Result<(Counters, u32), String>
 {
     harness::pin_to(BENCH_CPU)?;
+    harness::await_boot(sessiond)?;
     let cpus = harness::cpu_count()?;
     Ok((Counters::open(), cpus))
 }

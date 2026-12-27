@@ -279,7 +279,7 @@ through `QUERY_ENDPOINT`, which refuses a seed-only name and never yields `GRANT
 | `acpid.power` | svcmgr (`acpid.svc` provider) | client-kind SEND on acpid's service endpoint carrying `POWER_AUTHORITY`, gating `SLEEP`, `RESET` and `WAIT_EVENT` (seeded by pwrmgr only) | no |
 | `acpid.power.test` | svcmgr (the test `acpid.svc` provider, svctest images and test images only) | client-kind `SEND\|GRANT` on acpid's service endpoint carrying `POWER_AUTHORITY` (seeded by svctest only) | no |
 | `acpid.deny` | svcmgr (the test `acpid.svc` provider, svctest images and test images only) | client-kind SEND carrying no right on acpid's service endpoint (negative-test twin) | yes |
-| `sessiond.deny` | svcmgr (the test `sessiond.svc` provider, svctest and ubench images only) | client-kind SEND carrying no right on sessiond's service endpoint (negative-test twin) | yes |
+| `sessiond.deny` | svcmgr (the test `sessiond.svc` provider, svctest and ubench images only) | client-kind SEND carrying no right on sessiond's service endpoint (negative-test twin; ubench waits on it for sessiond's start) | yes |
 | `timed` | svcmgr (`timed.svc` provider) | un-badged SEND on timed's service endpoint (wall-clock) | yes |
 | `timed.test` | svcmgr (the test `timed.svc` provider, svctest images only) | client-kind `SEND\|GRANT` carrying no right on timed's service endpoint (seeded by svctest only) | no |
 | `stopsrc.ctl` | svcmgr (the `stopsrc.svc` fixture provider, the svctest images that stage it) | client-kind SEND carrying no right on the fixture's service endpoint | yes |
@@ -353,14 +353,15 @@ is public, and `QUERY_ENDPOINT` resolves it.
 provides = pwrmgr.shutdown:client+shutdown pwrmgr.deny:client
 ```
 
-A negative-test twin is named `<provider>.deny` and exists only for a refusal test to resolve, so a
-recipe that provides a name of that form is a test feature: the image packer makes an image staging
-one a test image, unless it stages a services-layer harness, which makes it a services-layer image,
-and the image check refuses one in the default image ([Testing](../../../docs/testing.md) §
-Harnesses). A `:client` entry under another name is no twin. pwrmgr's and acpid's default recipes
-provide no twin; their test recipes under `/system/config/svcmgr/tests/`, which the svctest and
-usertest stagings stage over them ([Testing](../../../docs/testing.md) § Gating), add
-`pwrmgr.deny:client` and `pwrmgr.shutdown.test:client+shutdown:grant`, and `acpid.deny:client` and
+A negative-test twin is named `<provider>.deny` and exists only to be refused, for a refusal test or
+a harness that waits for the provider to serve, so a recipe that provides a name of that form is a
+test feature: the image packer makes an image staging one a test image, unless it stages a
+services-layer harness, which makes it a services-layer image, and the image check refuses one in
+the default image ([Testing](../../../docs/testing.md) § Harnesses). A `:client` entry under another
+name is no twin. pwrmgr's and acpid's default recipes provide no twin; their test recipes under
+`/system/config/svcmgr/tests/`, which the svctest and usertest stagings stage over them
+([Testing](../../../docs/testing.md) § Gating), add `pwrmgr.deny:client` and
+`pwrmgr.shutdown.test:client+shutdown:grant`, and `acpid.deny:client` and
 `acpid.power.test:client+power:grant`. sessiond's test recipe, which the svctest and ubench stagings
 stage, adds `sessiond.deny:client`, and crashd's and timed's, which the svctest staging stages,
 `crashd.deny:client` and `timed.test:client:grant`.

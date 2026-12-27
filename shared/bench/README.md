@@ -303,6 +303,14 @@ blocked. After `SETTLE_SLEEPS` (100) sleeps none of which saw a halt it returns
 `Unsettled::Busy`, and `Unsettled::Read` when a read after a sleep fails; the caller then does not
 measure.
 
+A settle does not see a thread that wakes with its caller. A sleep ends at a tick, and the halt it
+read came before that tick, so another sleeper the tick woke, or a thread that sleeper then woke,
+can wait in the queue as the settle returns. A sleeper or a device that wakes a thread in the loop
+can leave one waiting there too. A row is therefore stable only when no periodic sleeper and no
+start-up work of the boot runs beside it on the CPU, which its harness sees to: ubench first waits
+for the end of init's reap and of sessiond's start ([ubench § Settled
+CPU](../../services/ubench/README.md#settled-cpu)).
+
 The caller passes its idle-halt call and its sleep, so the crate makes no syscall. The settle reads
 the halts as § Idle halts does, with the thread pinned to the CPU: a mark before each sleep, whose
 value it does not read, and a read after it. Its last read falls before the loop's span opens, so

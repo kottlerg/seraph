@@ -67,7 +67,7 @@ layer and the layers below and nothing above.
   services-layer image when svctest or ubench is staged, a test image, the whole system with its
   test features, when a staged recipe names a test feature (sessiond's usertest-image recipe, a
   case's fixture's) or publishes a negative-test twin (a `provides` name of the form
-  `<provider>.deny`, which only a refusal test resolves: pwrmgr's test recipe publishes
+  `<provider>.deny`, which is there to be refused: pwrmgr's test recipe publishes
   `pwrmgr.deny` and `pwrmgr.shutdown.test`, acpid's `acpid.deny` and `acpid.power.test`,
   sessiond's `sessiond.deny`, and crashd's `crashd.deny`), and the
   default image, the whole system without any test feature, otherwise. Every pack reads its images
@@ -948,7 +948,10 @@ the end of each earlier idle, which is at host time, so the ticks a long window 
 switch they cause, can differ from run to run. A thread an earlier step woke that still waits in the
 CPU's run queue as a window opens is one such switch: until a tick lets it run, each direct switch
 of an IPC call or reply tests the queue at a cost of its own, so ubench and fsbench open each
-measured loop on a settled CPU ([services/ubench/README.md § Settled
+measured loop on a settled CPU. The settle does not see a thread woken by the tick that ends its own
+sleep, nor one a device wakes later, so a row is stable only when no periodic sleeper and no start-up
+work of the boot runs beside it, and ubench waits before its first for the end of the start-up work
+that goes on after it starts, init's reap and sessiond's start ([services/ubench/README.md § Settled
 CPU](../services/ubench/README.md#settled-cpu)). At more than one CPU the vCPUs share the clock, so
 a window also counts the other vCPUs' instructions. While every vCPU idles, the guest's clock
 follows the host's time up to its next timer deadline (QEMU's `sleep=on`), so a device completion

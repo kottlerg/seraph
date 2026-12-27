@@ -892,12 +892,14 @@ is `bind::restart` (`services/devmgr/src/bind.rs`), run by the control thread.
 Every driver bound to a device record serves on an endpoint devmgr creates at the bind; the driver
 is delivered its receive copy, and a client holds a SEND devmgr derives from it at
 `QUERY_DEVICE`, badged with the rights the client may use
-([`devmgr_labels`](../../../shared/ipc/src/devmgr_labels.rs)). No driver creates an endpoint of
-its own. What a badge names differs:
+([`devmgr_labels`](../../../shared/ipc/src/devmgr_labels.rs)). No driver but
+`virtio-blk` creates an endpoint of its own; it makes one for each partition grant, a derivation
+child of its service endpoint, so a revoke of the service endpoint takes them too. What a badge
+names differs:
 
 | Driver | A client's badge names | A client registers |
 |---|---|---|
-| `virtio-blk` | its rights (`MOUNT_AUTHORITY`); on a partition's SEND, the partition | a partition range, whose badged SEND the driver derives (vfsd) |
+| `virtio-blk` | its rights (`MOUNT_AUTHORITY`); on a partition's SEND, the partition | a partition range, whose badged SEND and grant cap the driver derives (vfsd) |
 | `virtio-input` | its rights (`READ_AUTHORITY`) | nothing |
 | `virtio-console` | its rights | the receive notification (`SERIAL_REGISTER_RX_NOTIFY`) |
 | `virtio-rng` | its rights (`READ_AUTHORITY`) | nothing |

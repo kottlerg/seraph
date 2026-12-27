@@ -35,7 +35,7 @@ pub enum DriverState
     Pending,
     /// Reported its device ready, and no death observed since.
     Ready,
-    /// Died. Terminal: a later ready report does not revive it.
+    /// Died. A later ready report does not revive it.
     Dead,
 }
 
@@ -104,6 +104,8 @@ pub enum SettleWake
     Other,
 }
 
+/// Wait-set badge of the control thread's job notification.
+pub const WS_BADGE_JOB: u64 = 1;
 /// Wait-set badge of a settling batch's private driver endpoint.
 pub const WS_BADGE_DRIVER: u64 = 2;
 /// Wait-set badge of the driver death queues.
@@ -125,6 +127,40 @@ pub fn settle_wake(waited: Result<u64, i64>) -> Result<SettleWake, i64>
         Ok(_) => Ok(SettleWake::Other),
         Err(e) if e == SyscallError::WouldBlock as i64 => Ok(SettleWake::Timeout),
         Err(e) if e == SyscallError::Interrupted as i64 => Ok(SettleWake::Other),
+        Err(e) => Err(e),
+    }
+}
+
+/// What woke the control thread's wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlWake
+{
+    /// The job notification was signalled.
+    Job,
+    /// A death queue holds at least one post.
+    Death,
+    /// The wait's timeout passed with nothing ready.
+    Timeout,
+    /// Any other wake, an interrupted wait among them; the caller waits again.
+    Other,
+}
+
+/// What a wait of the control thread on the death watch's wait set reports:
+/// the badge of the ready member, or the wait's syscall error. An interrupted
+/// wait names no source and leaves the set as it was, so it is no failure and
+/// ends no caller's loop.
+///
+/// # Errors
+/// Returns the error of a wait that cannot be made again.
+pub fn control_wake(waited: Result<u64, i64>) -> Result<ControlWake, i64>
+{
+    match waited
+    {
+        Ok(WS_BADGE_JOB) => Ok(ControlWake::Job),
+        Ok(WS_BADGE_DEATH) => Ok(ControlWake::Death),
+        Ok(_) => Ok(ControlWake::Other),
+        Err(e) if e == SyscallError::WouldBlock as i64 => Ok(ControlWake::Timeout),
+        Err(e) if e == SyscallError::Interrupted as i64 => Ok(ControlWake::Other),
         Err(e) => Err(e),
     }
 }
@@ -184,7 +220,8 @@ pub struct DeathPost
 /// every driver has reported ready or died, or the timer wake reports the
 /// bound elapsed, then take every death still queued, so a driver that died
 /// after reporting ready, with its death queued when the last report settled
-/// the batch, is not served. A death post for a badge the batch does not
+/// the batch, is not served, unless the caller takes that death itself
+/// ([`Roster::take_early_death`]). A death post for a badge the batch does not
 /// hold goes to [`SettleEvents::on_other_death`], so no post is lost.
 ///
 /// # Errors
@@ -234,7 +271,7 @@ fn drain_deaths<T, E: SettleEvents<T>>(events: &mut E, roster: &mut Roster<T>)
         {
             continue;
         }
-        if roster.mark_dead(post.badge)
+        if roster.mark_dead(post.badge, post.reason)
         {
             events.on_death(post.badge, post.reason);
         }
@@ -252,6 +289,8 @@ struct Entry<T>
     badge: u64,
     driver: T,
     state: DriverState,
+    /// The exit reason of a death that came after the ready report.
+    early_death: Option<u64>,
 }
 
 /// The drivers of one spawn batch, in spawn order.
@@ -307,6 +346,7 @@ impl<T> Roster<T>
             badge,
             driver,
             state: DriverState::Pending,
+            early_death: None,
         });
         Ok(())
     }
@@ -356,17 +396,37 @@ impl<T> Roster<T>
     }
 
     /// Take the death of the driver under `badge`, whatever it reported
-    /// before. Returns `false` when no driver of the batch carries that
-    /// badge.
-    pub fn mark_dead(&mut self, badge: u64) -> bool
+    /// before, `reason` being its post's exit reason. Returns `false` when no
+    /// driver of the batch carries that badge.
+    pub fn mark_dead(&mut self, badge: u64, reason: u64) -> bool
     {
         let Some(entry) = self.entries.iter_mut().find(|e| e.badge == badge)
         else
         {
             return false;
         };
+        if entry.state == DriverState::Ready
+        {
+            entry.early_death = Some(reason);
+        }
         entry.state = DriverState::Dead;
         true
+    }
+
+    /// Serve the driver under `badge` although it died, when it had reported
+    /// ready first: it is [`DriverState::Ready`] again and its death post is
+    /// returned, for a caller that handles the death as a served driver's.
+    /// That is the IOMMU driver's: from its ready report its units translate,
+    /// so its death is a restart's, never a driver that did not start.
+    /// `None`, nothing changed, for a driver that lives or died before it
+    /// reported ready.
+    #[must_use]
+    pub fn take_early_death(&mut self, badge: u64) -> Option<DeathPost>
+    {
+        let entry = self.entries.iter_mut().find(|e| e.badge == badge)?;
+        let reason = entry.early_death.take()?;
+        entry.state = DriverState::Ready;
+        Some(DeathPost { badge, reason })
     }
 
     /// Whether every driver has reported ready or died. An empty roster is
@@ -430,7 +490,7 @@ mod tests
         assert!(!r.is_settled());
         assert_eq!(r.mark_ready(1), ReadyReport::Accepted);
         assert!(!r.is_settled());
-        assert!(r.mark_dead(2));
+        assert!(r.mark_dead(2, 7));
         assert!(!r.is_settled());
         assert_eq!(r.mark_ready(3), ReadyReport::Accepted);
         assert!(r.is_settled());
@@ -442,7 +502,7 @@ mod tests
         // The first of three disks' drivers exits in its device setup: the
         // other two are served at ordinals 0 and 1, in spawn order.
         let mut r = roster_of(&[1, 2, 3]);
-        assert!(r.mark_dead(1));
+        assert!(r.mark_dead(1, 7));
         assert_eq!(r.mark_ready(3), ReadyReport::Accepted);
         assert_eq!(r.mark_ready(2), ReadyReport::Accepted);
         assert!(r.is_settled());
@@ -455,16 +515,47 @@ mod tests
         let mut r = roster_of(&[1, 2]);
         assert_eq!(r.mark_ready(1), ReadyReport::Accepted);
         assert_eq!(r.mark_ready(2), ReadyReport::Accepted);
-        assert!(r.mark_dead(1));
+        assert!(r.mark_dead(1, 7));
         assert_eq!(r.state(1), Some(DriverState::Dead));
         assert_eq!(served(r), [2]);
+    }
+
+    // Defect caught: an IOMMU driver that died between its ready report and
+    // the settle's last drain read as one that never started, its units left
+    // translating with no restart.
+    #[test]
+    fn a_death_after_the_ready_report_can_be_taken_by_the_caller()
+    {
+        let mut r = roster_of(&[1, 2, 3]);
+        let mut s = Script {
+            wakes: vec![
+                (Ok(SettleWake::Driver), vec![post(2, 5)]),
+                (Ok(SettleWake::Death), vec![]),
+                (Ok(SettleWake::Driver), vec![post(1, 7), post(1, 0)]),
+            ],
+            calls: vec![1, 3],
+            ..Script::default()
+        };
+        assert_eq!(settle(&mut s, &mut r), Ok(SettleEnd::Settled));
+        assert_eq!(s.other_deaths, [] as [DeathPost; 0]);
+        // Driver 2 died before a report, driver 3 lives, and no driver 9 is
+        // in the batch.
+        for badge in [2, 3, 9]
+        {
+            assert_eq!(r.take_early_death(badge), None);
+        }
+        assert_eq!(r.state(2), Some(DriverState::Dead));
+        // The first post's reason is the death's.
+        assert_eq!(r.take_early_death(1), Some(post(1, 7)));
+        assert_eq!(r.take_early_death(1), None);
+        assert_eq!(served(r), [1, 3]);
     }
 
     #[test]
     fn ready_report_after_death_does_not_revive()
     {
         let mut r = roster_of(&[1]);
-        assert!(r.mark_dead(1));
+        assert!(r.mark_dead(1, 7));
         assert_eq!(r.mark_ready(1), ReadyReport::AfterDeath);
         assert_eq!(r.state(1), Some(DriverState::Dead));
         assert_eq!(served(r), [] as [u64; 0]);
@@ -477,7 +568,7 @@ mod tests
         assert_eq!(r.mark_ready(1), ReadyReport::Accepted);
         assert_eq!(r.mark_ready(1), ReadyReport::Repeated);
         assert_eq!(r.mark_ready(9), ReadyReport::Unknown);
-        assert!(!r.mark_dead(9));
+        assert!(!r.mark_dead(9, 7));
         assert_eq!(r.state(2), Some(DriverState::Pending));
         assert_eq!(r.state(9), None);
         assert!(!r.is_settled());
@@ -555,6 +646,21 @@ mod tests
         let failed = |e: SyscallError| settle_wake(Err(e as i64));
         assert_eq!(failed(SyscallError::WouldBlock), Ok(SettleWake::Timeout));
         assert_eq!(failed(SyscallError::Interrupted), Ok(SettleWake::Other));
+        let gone = SyscallError::InvalidCapability;
+        assert_eq!(failed(gone), Err(gone as i64));
+    }
+
+    // Defect caught: an interrupted wait ending the wait for the boot IOMMU
+    // driver's death post, the boot devices then bound with no driver serving.
+    #[test]
+    fn a_control_wait_fails_only_on_an_error_of_the_set()
+    {
+        assert_eq!(control_wake(Ok(WS_BADGE_JOB)), Ok(ControlWake::Job));
+        assert_eq!(control_wake(Ok(WS_BADGE_DEATH)), Ok(ControlWake::Death));
+        assert_eq!(control_wake(Ok(WS_BADGE_DRIVER)), Ok(ControlWake::Other));
+        let failed = |e: SyscallError| control_wake(Err(e as i64));
+        assert_eq!(failed(SyscallError::WouldBlock), Ok(ControlWake::Timeout));
+        assert_eq!(failed(SyscallError::Interrupted), Ok(ControlWake::Other));
         let gone = SyscallError::InvalidCapability;
         assert_eq!(failed(gone), Err(gone as i64));
     }
@@ -727,7 +833,7 @@ mod tests
             DriverReply::ReadyAccepted
         );
         assert_eq!(r.state(1), Some(DriverState::Ready));
-        assert!(r.mark_dead(2));
+        assert!(r.mark_dead(2, 7));
         // Neither a dead driver nor a badge outside the batch reports ready.
         for badge in [2, 9]
         {

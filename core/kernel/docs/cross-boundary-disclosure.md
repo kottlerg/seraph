@@ -262,7 +262,10 @@ Who holds `Phys`, and why:
   [services/procmgr/docs/ipc-interface.md](../../../services/procmgr/docs/ipc-interface.md)
   § Label 1): init does so for devmgr, and devmgr for the IOMMU driver. devmgr reads the
   base of a driver's frames to map them for an unconfined device, whose device address is
-  the physical address by necessity, and the IOMMU driver reads the bases of its own table
+  the physical address by necessity, and for a confined one to record the base with the
+  mapping, which a restarted IOMMU driver installs again from it (`iommu_labels::MAP_HELD`)
+  although the driver may have revoked the cap since; devmgr puts it in no log line and in no
+  reply. The IOMMU driver reads the bases of its own table
   pages and of every frame it maps for a device, since the units are programmed with
   physical addresses.
   Each presents a `Phys` page of its own as the credential for a driver's cap, which

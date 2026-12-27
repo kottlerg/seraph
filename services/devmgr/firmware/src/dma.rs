@@ -192,6 +192,56 @@ pub struct Mapping
     pub hold_va: u64,
 }
 
+/// The physical address of the first byte of a mapping's frames, which
+/// devmgr reads for itself and the IOMMU driver alone
+/// (core/kernel/docs/cross-boundary-disclosure.md § Physical-address
+/// surfaces): its `Debug` shows no address, so no log line or panic text
+/// carries one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PhysBase(u64);
+
+impl PhysBase
+{
+    /// The base `addr`.
+    #[must_use]
+    pub const fn new(addr: u64) -> Self
+    {
+        Self(addr)
+    }
+
+    /// The address.
+    #[must_use]
+    pub const fn get(self) -> u64
+    {
+        self.0
+    }
+}
+
+impl core::fmt::Debug for PhysBase
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+    {
+        f.write_str("PhysBase(..)")
+    }
+}
+
+/// A mapping's range as a restarted IOMMU driver is given it again
+/// (`iommu_labels::MAP_HELD`): by its frames' physical base, since the
+/// lender may have revoked the cap it was mapped through, while devmgr's
+/// hold keeps the frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldRange
+{
+    /// The device address of the first byte.
+    pub device_addr: u64,
+    /// The physical base of the frames.
+    pub base: PhysBase,
+    /// Bytes mapped; nonzero.
+    pub len: u64,
+    /// As [`Mapping::access`].
+    pub access: u64,
+}
+
 impl Mapping
 {
     /// Whether the device-address range of `self` shares a byte with
@@ -401,23 +451,43 @@ pub fn check_access(access: u64, rights: u64) -> Result<(), MapError>
     }
 }
 
-/// Where a mapping is in its life.
+/// Where a mapping is in its life, with its frames' physical base once the
+/// device may reach them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State
 {
     /// Reserved, and the IOMMU driver's `MAP` not yet answered.
     Pending,
     /// Standing: the device reaches it.
-    Standing,
+    Standing(PhysBase),
     /// The IOMMU driver's `UNMAP` of it not yet answered.
-    Unmapping,
+    Unmapping(PhysBase),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Entry
 {
     mapping: Mapping,
     state: State,
+}
+
+impl Entry
+{
+    /// The range a restarted IOMMU driver is given again: `None` for a
+    /// pending mapping, whose `MAP` is made again.
+    fn replayed(&self) -> Option<HeldRange>
+    {
+        match self.state
+        {
+            State::Pending => None,
+            State::Standing(base) | State::Unmapping(base) => Some(HeldRange {
+                device_addr: self.mapping.device_addr,
+                base,
+                len: self.mapping.len,
+                access: self.mapping.access,
+            }),
+        }
+    }
 }
 
 /// A registered device, its confinement, its firmware-reserved ranges and
@@ -448,11 +518,18 @@ impl Device
         self.reserved.get(self.firmware..).unwrap_or_default()
     }
 
-    fn entry(&mut self, device_addr: u64, state: State) -> Option<&mut Entry>
+    fn entry(&mut self, device_addr: u64) -> Option<&mut Entry>
     {
         self.entries
             .iter_mut()
-            .find(|e| e.mapping.device_addr == device_addr && e.state == state)
+            .find(|e| e.mapping.device_addr == device_addr)
+    }
+
+    /// Drop the mapping at `device_addr` when its state is one `is` names.
+    fn drop_entry(&mut self, device_addr: u64, is: fn(State) -> bool)
+    {
+        self.entries
+            .retain(|e| !(e.mapping.device_addr == device_addr && is(e.state)));
     }
 
     /// The lowest page-aligned address in `[IOVA_BASE, limit)` where `len`
@@ -523,7 +600,16 @@ pub struct Withdrawn
     /// How the device reached its frames.
     pub confinement: Confinement,
     /// Every standing mapping it held.
-    pub mappings: Vec<Mapping>,
+    standing: Vec<Entry>,
+}
+
+impl Withdrawn
+{
+    /// Every standing mapping the device held.
+    pub fn mappings(&self) -> impl ExactSizeIterator<Item = Mapping>
+    {
+        self.standing.iter().map(|e| e.mapping)
+    }
 }
 
 /// What becomes of the Memory caps a withdrawal took from a device's
@@ -584,7 +670,7 @@ pub struct DeviceReplay
     /// Every mapping the device may reach: each standing one and each whose
     /// `UNMAP` is not yet answered. A pending one is left out: its `MAP`
     /// is made again once the restarted driver serves.
-    pub mappings: Vec<Mapping>,
+    pub mappings: Vec<HeldRange>,
 }
 
 /// Every device devmgr gives DMA, by badge, with its mappings, and the ranges
@@ -783,18 +869,21 @@ impl DmaTable
     }
 
     /// Make the pending mapping of the device `badge` at `device_addr`
-    /// standing. `false` when the device was withdrawn meanwhile, so the
-    /// mapping and its cap are the caller's to drop.
-    pub fn commit(&mut self, badge: u64, device_addr: u64) -> bool
+    /// standing, its frames' physical base `base`, by which a restart of the
+    /// IOMMU driver installs it again ([`Self::replay`]). `false` when the
+    /// device was withdrawn meanwhile, so the mapping and its cap are the
+    /// caller's to drop.
+    pub fn commit(&mut self, badge: u64, device_addr: u64, base: PhysBase) -> bool
     {
         let Some(entry) = self
             .device_mut(badge)
-            .and_then(|d| d.entry(device_addr, State::Pending))
+            .and_then(|d| d.entry(device_addr))
+            .filter(|e| e.state == State::Pending)
         else
         {
             return false;
         };
-        entry.state = State::Standing;
+        entry.state = State::Standing(base);
         true
     }
 
@@ -804,8 +893,7 @@ impl DmaTable
     {
         if let Some(d) = self.device_mut(badge)
         {
-            d.entries
-                .retain(|e| !(e.mapping.device_addr == device_addr && e.state == State::Pending));
+            d.drop_entry(device_addr, |s| s == State::Pending);
         }
     }
 
@@ -841,10 +929,13 @@ impl DmaTable
     {
         let device = self.device_mut(badge).ok_or(UnmapError::UnknownDevice)?;
         let confinement = device.confinement;
-        let entry = device
-            .entry(device_addr, State::Standing)
-            .ok_or(UnmapError::NoMapping)?;
-        entry.state = State::Unmapping;
+        let entry = device.entry(device_addr).ok_or(UnmapError::NoMapping)?;
+        let State::Standing(base) = entry.state
+        else
+        {
+            return Err(UnmapError::NoMapping);
+        };
+        entry.state = State::Unmapping(base);
         Ok((entry.mapping, confinement))
     }
 
@@ -854,8 +945,7 @@ impl DmaTable
     {
         if let Some(d) = self.device_mut(badge)
         {
-            d.entries
-                .retain(|e| !(e.mapping.device_addr == device_addr && e.state == State::Unmapping));
+            d.drop_entry(device_addr, |s| matches!(s, State::Unmapping(_)));
         }
     }
 
@@ -864,14 +954,17 @@ impl DmaTable
     /// so the mapping's cap is the caller's to drop.
     pub fn restore(&mut self, badge: u64, device_addr: u64) -> bool
     {
-        let Some(entry) = self
-            .device_mut(badge)
-            .and_then(|d| d.entry(device_addr, State::Unmapping))
+        let Some(entry) = self.device_mut(badge).and_then(|d| d.entry(device_addr))
         else
         {
             return false;
         };
-        entry.state = State::Standing;
+        let State::Unmapping(base) = entry.state
+        else
+        {
+            return false;
+        };
+        entry.state = State::Standing(base);
         true
     }
 
@@ -945,10 +1038,10 @@ impl DmaTable
     /// device reaches what it reached under the dead one
     /// (`docs/device-management.md` § IOMMU Driver Restart): per device, its
     /// domain handle, its firmware-reserved ranges and held interrupt files,
-    /// and each mapping standing or being unmapped. A mapping whose `UNMAP`
-    /// is in flight is replayed, since the device reaches it until that call
-    /// is answered, and the thread making it calls the restarted driver
-    /// again; one whose `MAP` is in flight is not, and its `MAP` is made
+    /// and each mapping standing or being unmapped, by its frames' physical
+    /// base. A mapping whose `UNMAP` is in flight is replayed, since the
+    /// device reaches it until that call is answered, and the thread making it
+    /// calls the restarted driver again; one whose `MAP` is in flight is not, and its `MAP` is made
     /// again.
     ///
     /// The replay is made into a new instance, which fails no unit yet, so
@@ -976,12 +1069,7 @@ impl DmaTable
             files.extend_from_slice(d.files());
             let mut mappings = Vec::new();
             mappings.try_reserve_exact(d.entries.len())?;
-            mappings.extend(
-                d.entries
-                    .iter()
-                    .filter(|e| e.state != State::Pending)
-                    .map(|e| e.mapping),
-            );
+            mappings.extend(d.entries.iter().filter_map(Entry::replayed));
             out.try_reserve(1)?;
             out.push(DeviceReplay {
                 badge: d.badge,
@@ -1000,20 +1088,17 @@ impl DmaTable
     /// IOMMU call is in flight, which finds the device gone. Every mapping
     /// keeps its hold-space range until [`Self::release_hold`], since its
     /// frames stay mapped there until the device can no longer reach them.
-    /// `None` for an unregistered badge.
+    /// `None` for an unregistered badge. A withdrawal cannot be refused, so
+    /// it allocates nothing: it hands on the device's own record.
     pub fn withdraw(&mut self, badge: u64) -> Option<Withdrawn>
     {
         let idx = self.devices.iter().position(|d| d.badge == badge)?;
         let device = self.devices.swap_remove(idx);
-        let mappings = device
-            .entries
-            .into_iter()
-            .filter(|e| e.state == State::Standing)
-            .map(|e| e.mapping)
-            .collect();
+        let mut standing = device.entries;
+        standing.retain(|e| matches!(e.state, State::Standing(_)));
         Some(Withdrawn {
             confinement: device.confinement,
-            mappings,
+            standing,
         })
     }
 }
@@ -1220,7 +1305,7 @@ mod tests
                 access: RW,
                 hold_va: 0,
             },
-            state: State::Standing,
+            state: State::Standing(PhysBase::new(base)),
         });
     }
 
@@ -1228,15 +1313,18 @@ mod tests
     fn map_at(t: &mut DmaTable, badge: u64, addr: u64, len: u64) -> Result<Mapping, MapError>
     {
         let m = t.reserve(badge, addr >> 12, len, RW, Some(addr))?;
-        assert!(t.commit(badge, m.device_addr));
+        assert!(t.commit(badge, m.device_addr, PhysBase::new(addr)));
         Ok(m)
     }
+
+    /// The frames of every confined mapping the tests make.
+    const FRAMES: PhysBase = PhysBase::new(0x8000_0000);
 
     /// Reserve and commit a confined mapping; its IOVA.
     fn map_iova(t: &mut DmaTable, badge: u64, len: u64) -> Result<u64, MapError>
     {
         let m = t.reserve(badge, 1, len, RW, None)?;
-        assert!(t.commit(badge, m.device_addr));
+        assert!(t.commit(badge, m.device_addr, FRAMES));
         Ok(m.device_addr)
     }
 
@@ -1333,7 +1421,7 @@ mod tests
         let pending = t.reserve(7, 1, PAGE_SIZE, RW, None).unwrap();
         assert_eq!(map_iova(&mut t, 7, PAGE_SIZE), Ok(IOVA_BASE + PAGE_SIZE));
         t.abort(7, pending.device_addr);
-        assert!(!t.commit(7, pending.device_addr));
+        assert!(!t.commit(7, pending.device_addr, FRAMES));
         assert_eq!(map_iova(&mut t, 7, PAGE_SIZE), Ok(IOVA_BASE));
     }
 
@@ -1344,7 +1432,7 @@ mod tests
         t.register(8, DOMAIN, &[]).unwrap();
         let pending = t.reserve(7, 1, PAGE_SIZE, RW, None).unwrap();
         t.abort_failed(7, pending.device_addr);
-        assert!(!t.commit(7, pending.device_addr));
+        assert!(!t.commit(7, pending.device_addr, FRAMES));
         assert_eq!(
             t.reserve(7, 1, PAGE_SIZE, RW, None),
             Err(MapError::IommuFailed)
@@ -1408,8 +1496,21 @@ mod tests
                 len: PAGE_SIZE,
             }]
         );
-        let addrs: Vec<u64> = device.mappings.iter().map(|m| m.device_addr).collect();
-        assert_eq!(addrs, [standing, unmapping]);
+        let held = |device_addr| HeldRange {
+            device_addr,
+            base: FRAMES,
+            len: PAGE_SIZE,
+            access: RW,
+        };
+        assert_eq!(device.mappings, [held(standing), held(unmapping)]);
+    }
+
+    // Defect caught: a physical address in a log line or a panic's text.
+    #[test]
+    fn a_physical_base_is_never_formatted()
+    {
+        let shown = std::format!("{FRAMES:?} {:?}", State::Standing(FRAMES));
+        assert_eq!(shown, "PhysBase(..) Standing(PhysBase(..))");
     }
 
     #[test]
@@ -1423,10 +1524,10 @@ mod tests
         let w = t.withdraw(7).unwrap();
         assert_eq!(w.confinement, DOMAIN);
         assert_eq!(
-            w.mappings.iter().map(|m| m.device_addr).collect::<Vec<_>>(),
+            w.mappings().map(|m| m.device_addr).collect::<Vec<_>>(),
             [standing]
         );
-        assert!(!t.commit(7, pending.device_addr));
+        assert!(!t.commit(7, pending.device_addr, FRAMES));
         assert!(!t.restore(7, unmapping));
     }
 
@@ -1626,7 +1727,7 @@ mod tests
         // A withdrawal hands back the mappings alone: the reserved ranges
         // carry no cap.
         let w = t.withdraw(7).unwrap();
-        assert_eq!(w.mappings.len(), 2);
+        assert_eq!(w.mappings().len(), 2);
     }
 
     #[test]
@@ -1750,7 +1851,7 @@ mod tests
         let first = map_at(&mut t, 7, 0x10_0000, PAGE_SIZE).unwrap();
         let second = map_at(&mut t, 7, 0x20_0000, PAGE_SIZE).unwrap();
         let withdrawn = t.withdraw(7).unwrap();
-        assert_eq!(withdrawn.mappings.len(), 2);
+        assert_eq!(withdrawn.mappings().len(), 2);
         t.register(8, Confinement::Unconfined, &[]).unwrap();
         let other = map_at(&mut t, 8, 0x30_0000, PAGE_SIZE).unwrap();
         assert_eq!(other.hold_va, second.hold_va + PAGE_SIZE);

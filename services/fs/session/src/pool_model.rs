@@ -150,16 +150,6 @@ fn held_keys(pages: &[HeldPage]) -> Vec<(u64, Frame)>
     keys
 }
 
-fn field_keys(fields: &[OpenFields]) -> Vec<(u64, u64, [u64; OPEN_STATE_WORDS])>
-{
-    let mut keys: Vec<_> = fields
-        .iter()
-        .map(|f| (f.node, f.release_cap, f.state))
-        .collect();
-    keys.sort_unstable();
-    keys
-}
-
 fn nth<T>(items: &[T], at: usize) -> &T
 {
     items.get(at).unwrap_or_else(|| panic!("no item {at}"))
@@ -326,7 +316,6 @@ impl Run
         }
         OpenFields {
             node: self.rng.below(NODES),
-            release_cap: self.rng.next(),
             state,
         }
     }
@@ -480,10 +469,10 @@ impl Run
                 self.pool.add_page(link, UNMAPPED, [1, 2]),
                 Err(PoolError::Gone)
             );
-            assert_eq!(
-                self.pool
-                    .remove_open(link, |_, _| panic!("a page of a session")),
-                None
+            assert!(
+                !self
+                    .pool
+                    .remove_open(link, |_, _| panic!("a page of a session"))
             );
             assert_eq!(self.pool.hold(link, page, MAX_LIMIT), Err(PoolError::Gone));
             assert_eq!(self.pool.unhold(link, |_| true), None);
@@ -493,11 +482,9 @@ impl Run
             let link = nth(&self.opens, oi).link;
             let fields = self.random_fields();
             assert_eq!(self.pool.new_open(link, fields), Err(PoolError::Gone));
-            let ended = self.pool.end_session(
-                link,
-                |_, _| panic!("a page of an open's session"),
-                |_| panic!("an open of an open"),
-            );
+            let ended = self
+                .pool
+                .end_session(link, |_, _| panic!("a page of an open's session"));
             assert_eq!(ended, None);
         }
         assert_eq!(self.pool.live(), live);
@@ -715,10 +702,7 @@ impl Run
         };
         let o = self.opens.swap_remove(oi);
         let mut held = Vec::new();
-        assert_eq!(
-            self.pool.remove_open(o.link, |_, h| held.push(h)),
-            Some(o.fields)
-        );
+        assert!(self.pool.remove_open(o.link, |_, h| held.push(h)));
         assert_eq!(held_keys(&held), held_keys(&o.held));
         while let Some(frame) = self.pool.take_freed()
         {
@@ -731,16 +715,13 @@ impl Run
     {
         let node = self.rng.below(NODES);
         let mut held = Vec::new();
-        let mut removed = Vec::new();
         self.pool
-            .remove_opens_where(|f| f.node == node, |_, h| held.push(h), |f| removed.push(f));
+            .remove_opens_where(|f| f.node == node, |_, h| held.push(h));
         let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.opens)
             .into_iter()
             .partition(|o| o.fields.node == node);
         self.opens = kept;
-        let gone_fields: Vec<_> = gone.iter().map(|o| o.fields).collect();
         let gone_held: Vec<_> = gone.iter().flat_map(|o| o.held.iter().copied()).collect();
-        assert_eq!(field_keys(&removed), field_keys(&gone_fields));
         assert_eq!(held_keys(&held), held_keys(&gone_held));
         while let Some(frame) = self.pool.take_freed()
         {
@@ -765,10 +746,7 @@ impl Run
             .partition(|o| o.session == s.id);
         self.opens = kept;
         let mut held = Vec::new();
-        let mut removed = Vec::new();
-        let fields = self
-            .pool
-            .end_session(s.link, |_, h| held.push(h), |f| removed.push(f));
+        let fields = self.pool.end_session(s.link, |_, h| held.push(h));
         assert_eq!(
             fields,
             Some(SessionFields {
@@ -779,9 +757,7 @@ impl Run
                 pages: u64::try_from(s.pages.len()).unwrap(),
             })
         );
-        let gone_fields: Vec<_> = gone.iter().map(|o| o.fields).collect();
         let gone_held: Vec<_> = gone.iter().flat_map(|o| o.held.iter().copied()).collect();
-        assert_eq!(field_keys(&removed), field_keys(&gone_fields));
         assert_eq!(held_keys(&held), held_keys(&gone_held));
         let mut pages = BTreeSet::new();
         while let Some(frame) = self.pool.take_freed()

@@ -17,12 +17,13 @@ virtio/blk/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    ├── lib.rs                 # Geometry, transfer-length bound, partition table, region table
+    ├── lib.rs                 # Geometry, transfer-length bound, grant table, region table
     │                          #   (fresh identifiers, badges, correlators, region bound),
-    │                          #   sweep queues, outcome-to-reply mapping, request timing
-    │                          #   (host-tested)
-    ├── main.rs                # Driver entry, IPC service loop, region handlers, sweeper thread,
-    │                          #   interrupt-service thread, fail-stop
+    │                          #   reaper queue, sweep queues, outcome-to-reply mapping,
+    │                          #   request timing (host-tested)
+    ├── main.rs                # Driver entry, IPC service loop, region handlers, sweeper and
+    │                          #   reaper threads, interrupt-service thread, fail-stop
+    ├── headroom.rs            # The driver's own CSpace held above its low-water mark
     └── io.rs                  # IoLayout (header + status DMA), descriptor chain submission
 ```
 
@@ -53,74 +54,102 @@ obtains a whole-disk `SEND_GRANT` cap through devmgr's `QUERY_DEVICE` on the `bl
 carrying `MOUNT_AUTHORITY`. The delegation chain is owned by
 [docs/storage.md](../../../../docs/storage.md) § Capability Delegation Chain.
 
-Two access tiers exist on this endpoint, distinguished by the kernel-supplied
-caller badge; a request on an un-badged cap reaches nothing:
+The driver serves two kinds of endpoint. The **service endpoint** is the one devmgr made. Each
+partition grant has a **grant endpoint** of its own, which the driver makes at the registration as
+a derivation child of the service endpoint (`SYS_CAP_CREATE`'s anchor), so devmgr's revoke of the
+service endpoint takes every grant endpoint and every cap minted from one with it. A request on an
+un-badged cap reaches nothing. The kernel-supplied badge says what a cap is:
 
-1. **Whole-disk (client badge carrying `MOUNT_AUTHORITY`, right 0, over identity 1)** — minted by
-   devmgr on `QUERY_DEVICE` on the `block` class and held by vfsd. Reads and writes are bounded only
-   by device capacity. Permitted to issue `REGISTER_PARTITION`.
-2. **Per-partition (client badge with no right over an identity of 2 or more)** — minted by
-   the driver (`blk_labels::partition_badge`, one per registration, never reused, within the
-   48-bit identity field) and returned in the `REGISTER_PARTITION` reply; vfsd keeps each
-   and hands a derivation of it to the filesystem driver. The kernel rejects
-   re-badging a badged source, so the caller cannot derive partition caps
-   itself. Reads and writes are bounded by the partition LBA range registered
-   for the badge.
+1. **Whole-disk cap** (on the service endpoint, a client badge carrying `MOUNT_AUTHORITY`, right
+   0, over identity 1): minted by devmgr on `QUERY_DEVICE` on the `block` class and held by vfsd.
+   Reads and writes are bounded only by device capacity. Permitted to issue `REGISTER_PARTITION`.
+2. **Grant cap** (on the service endpoint, `blk_labels::grant_badge`: the grant kind, kind 3, over
+   the grant's identity): returned by `REGISTER_PARTITION` and kept by the registrant, vfsd. It
+   serves `BLK_RETIRE_PARTITION` alone.
+3. **Partition cap** (on the grant endpoint, `blk_labels::partition_badge`: a client badge with no
+   right over the grant's identity, 2 or more, one per registration, never reused, within the
+   48-bit identity field): returned by `REGISTER_PARTITION` beside the grant cap; vfsd hands it to
+   the partition's holder. The kernel rejects re-badging a badged source, so no caller derives a
+   partition cap itself. Reads and writes are bounded by the LBA range registered for the badge.
 
-Either tier's cap may register regions (`BLK_REGISTER_REGION`). Each region
-gets its own **region cap**, a `SEND` on this endpoint the driver mints with
-a region badge (`blk_labels::region_badge`): of the region kind (kind 1), over the region's
+A whole-disk cap and a partition cap may register regions (`BLK_REGISTER_REGION`). Each region
+gets its own **region cap**, a `SEND` the driver mints on the endpoint the registration came on,
+with a region badge (`blk_labels::region_badge`): of the region kind (kind 1), over the region's
 identity. The request gate admits only the three region labels on a region cap, and
 those labels on no other; the cap names its one
 region, bounded by the range of the badge that registered it; every holder of
 a partition cap shares the partition badge, so the partition badge alone names
-no region. A partition badge is of the client kind and a region badge of the region kind, so
-the kinds never collide. Each registration takes a fresh
+no region. The badges of the kinds never collide. Each registration takes a fresh
 identity from a counter that only grows, so a region cap of an ended
-registration names nothing. One badge of a third kind (`blk_labels::DRIVER`, kind 2) is held
+registration names nothing. One badge of a fourth kind (`blk_labels::DRIVER`, kind 2) is held
 only by the driver's own sweeper thread (§ DMA Discipline).
+
+### Service order
+
+The service loop serves one request at a time. Before each it tries the service endpoint, and with
+nothing there it takes the next ready endpoint of a wait set that holds the service endpoint and
+every grant endpoint. The wait set returns its ready members in turn and puts one that is still
+ready behind the others
+([ipc-internals.md](../../../../core/kernel/docs/ipc-internals.md) § Wait Set), so:
+
+- A request on the service endpoint waits for the request in service and for those ahead of it on
+  that endpoint, and for no grant's backlog. The endpoint's senders are the holder of the
+  whole-disk cap and of the grant caps (vfsd, whose threads each wait for the answer), and the
+  sweeper thread, which has one request there at a time and sends one for each region that ended;
+  a region's registration was itself served before, so a holder makes the sweeper send no faster
+  than its own turns let it register.
+- A request on a grant endpoint waits, besides, for at most one request of every other grant that
+  has one waiting, and for those ahead of it on its own endpoint. A holder that keeps many
+  requests queued delays itself.
+
+The two waits give `blk_labels::BLK_ANSWER_TIMEOUT_MS` (60 s) its meaning. It bounds the first,
+since a transfer ends within 50 s and a reset within 5 s: no answer on the service endpoint by
+then means that the driver has failed. It does not bound the second, so silence on a partition or
+region cap says nothing of the driver, and the filesystem drivers and swapd wait for its answer
+without a bound.
 
 ---
 
 ## Grants and regions
 
-A partition badge is one grant of a range, and the driver keeps the grants
-and the regions registered through them in one model, `virtio_blk::Grants`,
+A partition grant is one registration of a range, named by its identity. The driver keeps the
+grants and the regions registered through them in one model, `virtio_blk::Grants`,
 which its host tests drive:
 
-- A partition badge is **registered** from the `REGISTER_PARTITION` that
-  mints it until the `BLK_RETIRE_PARTITION` sent on it, then **retired**.
+- A grant is **registered** from the `REGISTER_PARTITION` that makes it until the
+  `BLK_RETIRE_PARTITION` sent on its grant cap, then **retired**.
   A registration whose reply does not reach its caller (the caller is gone,
-  or its `CSpace` cannot take the cap, which the driver then deletes) is
-  retired before the driver serves its next request, since no cap carries
-  its badge and no `BLK_RETIRE_PARTITION` can name it.
-  Each registration mints a fresh badge from a counter that only grows, a
-  range already registered included, so a retired badge is never minted
-  again on this endpoint. A new driver serves a new endpoint, which no cap
+  or its `CSpace` cannot take the caps, which the driver then deletes) is
+  retired before the driver serves its next request, since no cap
+  names it and no `BLK_RETIRE_PARTITION` can.
+  Each registration takes a fresh identity from a counter that only grows, a
+  range already registered included, so a retired identity is never used
+  again by this driver. A new driver serves a new service endpoint, which no cap
   of the old one reaches.
 - A region belongs to the one badge it was registered through, a partition
-  badge or a whole-disk badge, and cannot outlive a partition badge: the
-  retire unregisters every region of the badge, as `BLK_UNREGISTER_REGION`
+  badge or a whole-disk badge, and cannot outlive a partition grant: the
+  retire unregisters every region of the grant, as `BLK_UNREGISTER_REGION`
   does, before its reply.
-- No request carrying a retired badge is served, whenever its sender sent
-  it: a registration or a geometry request on the badge is answered
-  `OUT_OF_BOUNDS`, and so is a region transfer on a region of the badge,
-  which the retire has ended. A call is bound to the endpoint when its
-  sender resolves the cap, so a request sent before a revoke of the sender's
-  cap can reach the driver after it; the retire refuses it by its badge, not
-  by when it arrives.
+- No request of a retired grant's holder is served, whenever its sender sent
+  it. The partition cap and the region caps of a grant reach its grant endpoint
+  alone, and the retire takes that endpoint out of the wait set before its reply.
+  A request already queued there fails once the reaper thread deletes the
+  endpoint (§ DMA Discipline), and a cap of it names nothing from then on.
 
-Whoever holds a partition cap the driver minted, and grants derivations of
-it, cuts a holder off with three steps in this order: revoke the
-derivations (`cap_revoke_all`), retire the badge (`BLK_RETIRE_PARTITION` on
-the kept cap), delete the kept cap. To grant the range again it registers
-the range again and derives from the new cap. After the retire the cut-off
-holder reaches nothing through the badge, and the next holder's badge is
-another, so nothing the cut-off holder sent reaches the next grant. vfsd is
-that granter
+Whoever registered a range cuts its holder off with `BLK_RETIRE_PARTITION` on the grant cap, and
+then deletes that cap. The holder cannot retire the grant: its caps carry other kinds. To grant the
+range again the registrant registers it again. After the retire the cut-off holder reaches
+nothing, and the next holder's identity and endpoint are others, so nothing the cut-off holder sent
+reaches the next grant. vfsd is that registrant
 ([namespace-composition.md](../../../vfsd/docs/namespace-composition.md#revocation)
 § Revocation). The whole-disk badge is not retired: devmgr mints and revokes
 it, and no granter grants it again.
+
+At most `MAX_GRANTS` (1023) grants stand at once, a retired one counted until its endpoint is
+deleted: the wait set holds 1024 members, one of them the service endpoint. A registration past it
+is refused `REGISTER_REJECTED`. vfsd keeps at most one grant of each partition it found, and takes
+256 a disk at most (`MAX_PARTITIONS`, [docs/limits.md](../../../../docs/limits.md)), so it does
+not reach the bound.
 
 ---
 
@@ -138,14 +167,15 @@ is answered `ipc::gate::REQUEST_REFUSED`, its caps deleted.
 
 ### Label 2: `REGISTER_PARTITION`
 
-Register a partition LBA range and receive a partition-badged `SEND_GRANT`
-cap scoped to it. Admitted only on a `MOUNT_AUTHORITY`-badged cap (the
+Register a partition LBA range and receive a `SEND_GRANT` cap scoped to it and
+the cap that retires it. Admitted only on a `MOUNT_AUTHORITY`-badged cap (the
 whole-disk cap).
-Each registration is a new grant under a fresh badge, a range already
+Each registration is a new grant under a fresh identity, a range already
 registered included, until `BLK_RETIRE_PARTITION` retires it, or until the
-reply carrying its cap fails to reach the caller (§ Grants and regions). The
-driver's table holds one entry per live grant, grows with them, and has no
-fixed size.
+reply carrying its caps fails to reach the caller (§ Grants and regions). The
+driver's table holds one entry per live grant and grows with them, up to
+`MAX_GRANTS`. A registration that fails leaves no grant, no endpoint in the
+wait set and no cap.
 
 **Request:**
 
@@ -159,13 +189,14 @@ fixed size.
 
 | Field | Value |
 |---|---|
-| label | 0 (success), or `REGISTER_REJECTED` (4) for a range that is empty or past the capacity, or a grant the driver cannot make |
-| caps[0] | On success, the partition-badged `SEND_GRANT` cap on this endpoint |
+| label | 0 (success), or `REGISTER_REJECTED` (4) for a range that is empty or past the capacity, or a grant the driver cannot make, one past `MAX_GRANTS` included |
+| caps[0] | On success, the partition cap: `SEND_GRANT` on the grant's endpoint |
+| caps[1] | On success, the grant cap: `SEND` on the service endpoint, serving label 10 alone |
 
 ### Label 5: `BLK_GET_GEOMETRY`
 
 Report the device's logical block size and the caller's addressable length.
-Callable with either tier's cap: a `MOUNT_AUTHORITY` badge addresses the
+Callable with a whole-disk or a partition cap: a `MOUNT_AUTHORITY` badge addresses the
 whole device, a partition badge its registered range. vfsd reads the block
 size before it reads the GPT, and fatfs before it reads the BPB; the geometry
 is fixed for the device's life.
@@ -189,8 +220,8 @@ is fixed for the device's life.
 Register a staging buffer. Sent on a partition or whole-disk cap. The driver
 checks the Memory cap, maps it for the device once with the access the
 request names (`DMA_MAP`), and keeps it, and the mapping, until the region is
-unregistered: by `BLK_UNREGISTER_REGION`, by `BLK_RETIRE_PARTITION` on the
-partition badge it was registered through, by the end of the client's lease (the last copy of the
+unregistered: by `BLK_UNREGISTER_REGION`, by the `BLK_RETIRE_PARTITION` of the
+grant it was registered through, by the end of the client's lease (the last copy of the
 liveness cap outside the driver is gone, its process having died or deleted
 it), by the next transfer after the client revoked the Memory cap it
 registered, or by devmgr's withdrawal of the driver. The
@@ -211,17 +242,17 @@ so the client copies data out once before it parses or checks it.
 | Field | Value |
 |---|---|
 | label | 0 (success) or one of the error codes below |
-| caps[0] | On success, the region cap: a `SEND` on this endpoint naming this region alone |
+| caps[0] | On success, the region cap: a `SEND` on the endpoint the request came on, naming this region alone |
 | caps[1] | On success, the liveness cap: a rights-less derivation of a Notification the driver made for the region; the registration ends once no copy of it is left outside the driver |
 
 **Error codes:**
 
 | Code | Name | Meaning |
 |---|---|---|
-| 3 | `OUT_OF_BOUNDS` | The badge is neither a whole-disk badge nor a registered partition's (a retired partition's is not) |
+| 3 | `OUT_OF_BOUNDS` | The badge is neither a whole-disk badge nor a registered partition's |
 | 5 | `INVALID_MEMORY_CAP` | The cap is absent, not a Memory cap, empty, or missing the rights the access needs; or `data[0]` names no access |
 | 7 | `DEVICE_FAULT` | The driver has failed stop after a lost request, or devmgr refused the mapping for a reason other than its bounds |
-| 8 | `REGION_LIMIT` | The partition already holds `MAX_REGIONS_PER_PARTITION` (4) regions, devmgr refused the mapping (`TOO_MANY_MAPPINGS` at its `MAX_MAPPINGS_PER_DEVICE`; `OUT_OF_RESOURCES` for a region larger than its `MAX_MAPPING_BYTES` or for want of device address space or memory), or the driver could not fund the region's table entry, sweep queue (its `MAX_SWEEP_QUEUES` queues full included) or capabilities |
+| 8 | `REGION_LIMIT` | The partition already holds `MAX_REGIONS_PER_PARTITION` (4) live regions, or `MAX_UNSETTLED_REGIONS` (8) with the ended ones the driver has not settled yet (§ DMA Discipline), devmgr refused the mapping (`TOO_MANY_MAPPINGS` at its `MAX_MAPPINGS_PER_DEVICE`; `OUT_OF_RESOURCES` for a region larger than its `MAX_MAPPING_BYTES` or for want of device address space or memory), or the driver could not fund the region's table entry, sweep queue (its `MAX_SWEEP_QUEUES` queues full included) or capabilities |
 
 A refused request deletes the Memory cap it carried.
 
@@ -264,39 +295,41 @@ serves it.
 Unregister the region. Sent on its region cap, with no data word. Before the
 reply the driver withdraws the region's
 mapping (`DMA_UNMAP`, which replies once the device reaches none of its
-frames), deletes the Memory cap it kept, and revokes every copy of the
-region cap and of the liveness cap. Served after the driver has failed stop
-too. Reply: label 0 (success), or `OUT_OF_BOUNDS` (3) for a cap naming no
+frames) and takes the region from its table, so a later request on a copy of
+its region cap is answered `OUT_OF_BOUNDS`. After the reply its reaper
+thread deletes the Memory cap it kept and revokes every copy of the region
+cap and of the liveness cap (§ DMA Discipline), and a call on such a copy
+then fails. Served after the driver has failed stop too. Reply: label 0 (success), or
+`OUT_OF_BOUNDS` (3) for a cap naming no
 live region (a second unregistration included).
 
 ### Label 10: `BLK_RETIRE_PARTITION`
 
-Retire the partition badge of the cap the request is sent on, with no data word (§ Grants and
-regions). The driver removes the badge, so it serves no later request carrying it, and unregisters
-every region registered through it as `BLK_UNREGISTER_REGION` does, all before the reply: once the
-reply arrives the device reaches no frame of them and no copy of their region or liveness caps is
-left. Served after the driver has failed stop too. Reply: label 0 (success), whether or not the
-badge held a region; or `OUT_OF_BOUNDS` (3) on any other client badge: a retired partition badge (a
-second retire included), or a whole-disk or un-badged cap.
+Retire the partition grant whose grant cap the request is sent on, with no data word (§ Grants and
+regions). The driver takes the grant from its table and its endpoint from the wait set, so it
+serves no request on the partition cap, on a region cap of the grant or on a copy of either, those
+already queued included, and unregisters every region registered through the grant as
+`BLK_UNREGISTER_REGION` does, all before the reply: once the reply arrives the device reaches no
+frame of them. After the reply its reaper thread deletes the grant's endpoint with every cap minted
+from it, and the caps of its regions (§ DMA Discipline): a call queued on the endpoint then fails
+with `NoReceiver`, and a later one with `InvalidCapability`. Served after the driver has failed
+stop too. Reply: label 0 (success), whether or not the grant held a region; or `OUT_OF_BOUNDS` (3)
+for a retired grant's cap (a second retire included).
 
-A region outlives the partition cap it was registered on: its region cap is
-minted from this endpoint, so a revoke of the partition cap does not reach it.
-A granter that revokes a derivation of a partition cap therefore MUST retire
-the badge before it deletes its kept cap or grants the range again, and grants
-it again only through a new registration (§ Grants and regions). A driver that
-died before the retire took its grants and regions with it: devmgr withdraws a
-dead driver and revokes its service endpoint, from which every partition and
-region cap derives
+A driver that died before the retire took its grants and regions with it: devmgr withdraws a
+dead driver and revokes its service endpoint, from which every grant endpoint and every cap of a
+grant derives
 ([docs/device-management.md](../../../../docs/device-management.md#dma-safe-teardown)
-§ DMA-Safe Teardown), so the granter's call failing for the driver's death
-leaves nothing to retire. Any holder of a partition cap can retire its badge:
-the one holder the granter allows at a time, who ends its own grant. A granter
-whose retire on the cap it kept is answered `OUT_OF_BOUNDS` therefore holds a
-retired badge, retired by its holder or by an earlier retire whose reply was
-lost, since the driver minted that badge as a partition badge: its cut-off is
-complete. Any other failure may leave the badge registered and the cut-off
-holder's regions reachable through their region caps until it unregisters them
-or its process ends, and the granter then grants the range to no new holder.
+§ DMA-Safe Teardown), so the registrant's call failing for the driver's death
+leaves nothing to retire. A registrant whose retire is answered `OUT_OF_BOUNDS` holds the cap of a
+grant that an earlier retire ended, its reply lost: its cut-off is complete. Any other failure may
+leave the grant registered and its holder reaching the partition, and the registrant then grants the
+range to no new holder.
+
+A holder sees the same two errors when its grant is retired and when the driver dies. Its reaction
+is
+the same too: the device is lost to it for good, whichever of the two it was
+([fs-driver-protocol.md](../../../fs/docs/fs-driver-protocol.md) § Loss of the block device).
 
 ### Internal label: `SWEEP`
 
@@ -331,8 +364,10 @@ address, length and access, in a table on its heap that grows as regions are
 registered: the room for a region's record is reserved before the region is
 mapped, and its record and room go at its unregistration. Each partition
 grant holds at most `MAX_REGIONS_PER_PARTITION` (4) live regions, the
-whole-disk badge counting as one, and no other count bounds the table, so
-the driver holds memory for the regions its clients registered alone. One
+whole-disk badge counting as one, and at most `MAX_UNSETTLED_REGIONS` (8)
+with the ended ones the driver has not settled (below); no other
+count bounds the table, so the driver holds memory for the regions its
+clients registered alone. One
 disk's regions are bounded by the live grants on it and by devmgr's
 `MAX_MAPPINGS_PER_DEVICE`, which refuses a registration (`REGION_LIMIT`)
 even on a grant below its own 4; vfsd, the mount authority, keeps one live
@@ -361,9 +396,34 @@ as a `SWEEP` request on a `SEND` of its own, so the region table is touched
 only by the service loop's thread and no lock is held across a device wait or
 a call to devmgr. The service loop unregisters the region the post names as
 `BLK_UNREGISTER_REGION` would, with no further block request needed. An
-unregistered region's binding posts too, when the unregistration revokes the
-liveness cap: no identifier is taken twice, so that post names no live
-region and is dropped, and its place in the queue is free again. Until the
+unregistered region's binding posts too, when the revocation of its
+liveness cap leaves the driver's alone: no identifier is taken twice, so that
+post names no live region and is dropped, and its place in the queue is free
+again.
+
+A client derives what it likes from its partition cap, its region cap, its liveness cap and the
+Memory cap it registered, so how long the end of the driver's copies takes is
+the client's choice. The service loop unmaps an ended region and takes it from
+the table itself, and hands the capabilities to a reaper thread, which
+deletes the Memory cap (what the client derived from its own copy stays the
+client's) and revokes and deletes the driver's two parents of the region and
+liveness caps. A retired grant's endpoint goes the same way: the reaper
+revokes every cap minted from it, deletes it, which fails the calls still
+queued on it, and gives its memory back. One turn of the reaper covers one region or grant
+until its caps are gone or the kernel ends a revoke at the descendants one call covers
+(`Interrupted`), and an unfinished one goes behind the others, so a client
+that derived a large tree puts one turn ahead of another client's region, not
+the tree. Room in the reaper's queue is promised at the registration of a region
+or a grant (`virtio_blk::ReapQueue`), so neither end fails for want of it.
+
+An ended region stays charged to the badge it was registered through until
+its post is applied and the reaper has finished with it, so a client that
+registers and unregisters in a loop, or derives a large tree from each
+region, is refused `REGION_LIMIT` at its own bound, before it takes the
+others' places in the sweep queues or fills the reaper's. A retired grant counts
+against `MAX_GRANTS` until the reaper has finished with it.
+
+Until the
 region is unregistered, devmgr holds its
 frames out of memmgr's pool by a mapping of its own, which a revoke of the
 cap the client registered does not withdraw
@@ -418,6 +478,23 @@ Teardown).
 The notify-after-avail-update memory-ordering pair (release fence on the
 producer, the device's implicit load-acquire on the doorbell MMIO)
 matches the VirtIO 1.2 §2.9.3 driver-notification contract.
+
+---
+
+## CSpace headroom
+
+The driver keeps three capabilities for each region and one for each partition grant, so its
+`CSpace`'s slots grow with its clients. The service loop holds its headroom above a low-water mark
+before each registration, of a region or of a partition, through `std::os::seraph::CSpaceHeadroom`,
+whose rule [runtime/ruststd/README.md](../../../../runtime/ruststd/README.md) § CSpace slot headroom
+states: below `CSPACE_LOW_WATER`, the slots one registration takes, it funds the slot-page pool from
+memmgr for `CSPACE_TOPUP_SLOTS` ([`headroom.rs`](src/headroom.rs); values:
+[docs/limits.md](../../../../docs/limits.md)). When memmgr refuses the top-up and the free slots do
+not cover the registration, it is refused with nothing taken, a region's with `REGION_LIMIT` and a
+partition's with `REGISTER_REJECTED`, and every transfer goes on being served, since none takes a
+slot. The driver's other threads register nothing; the slot or two their runtime can take, for the
+heap or for logd's endpoint after its restart, are within the mark, which counts a whole message's
+capabilities for each of the runtime's three grants.
 
 ---
 

@@ -34,7 +34,8 @@
 //! meanwhile neither races the commit nor deletes the cap the call carries.
 //! While the IOMMU driver restarts, the thread's `MAP` and `UNMAP` wait for
 //! the restarted instance, and a call the dead instance answered, or left
-//! unanswered, is made again on it ([`install`], [`remove`]).
+//! unanswered, is made again on it. The order of all this is
+//! `firmware::dma_flow`'s, over the calls [`Shared`] makes for it.
 //!
 //! The frames of every mapping are held for as long as the device may reach
 //! them by a mapping no lender can withdraw: [`HoldSpace`], an address space
@@ -52,8 +53,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::collections::TryReserveError;
 
 use firmware::dma::{
-    Confinement, DeviceReplay, DmaTable, IommuBlock, MapError, Mapping, ReservedRange, UnmapError,
+    Confinement, DeviceReplay, DmaTable, IommuBlock, Mapping, PhysBase, ReservedRange, Withdrawn,
 };
+use firmware::dma_flow::{self, Calls};
+use firmware::iommu_link::Called;
 use firmware::pci::FileUnreached;
 use firmware::worker_request::{map_access, unmap_address};
 use ipc::devmgr_dma_labels::Op;
@@ -237,37 +240,87 @@ impl Drop for HoldSpace
     }
 }
 
-/// Let go of `mapping`'s hold once the device can no longer reach its
-/// frames: unmap them from the hold space and free the range for a later
-/// mapping. A range whose unmap fails stays taken, its frames held, for the
-/// rest of the boot. Called with the table unlocked.
-fn release_hold(shared: &Shared, mapping: &Mapping)
+impl Calls for Shared
 {
-    if shared.hold.unmap(mapping)
+    type Instance = Called;
+
+    const ATTEMPTS: u32 = crate::iommu::CALL_ATTEMPTS;
+
+    fn table<R>(&self, f: impl FnOnce(&mut DmaTable) -> R) -> R
     {
-        lock(&shared.table).release_hold(mapping.hold_va);
+        f(&mut lock(&self.table))
     }
-    else
+
+    /// Read with devmgr's own credential (`crate::phys`), since a driver's
+    /// cap lacks `RIGHTS_MEM_PHYS`.
+    fn base(&self, cap: u64) -> Option<PhysBase>
+    {
+        syscall::cap_info_phys_base(cap, crate::phys::credential())
+            .ok()
+            .map(PhysBase::new)
+    }
+
+    fn delete(&self, cap: u64)
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+
+    fn hold(&self, mapping: &Mapping) -> Result<(), u64>
+    {
+        self.hold.map(mapping)
+    }
+
+    fn unhold(&self, mapping: &Mapping) -> bool
+    {
+        let unmapped = self.hold.unmap(mapping);
+        if !unmapped
+        {
+            std::os::seraph::log!(
+                warn: "DMA hold at {:#x} not unmapped",
+                mapping.hold_va
+            );
+        }
+        unmapped
+    }
+
+    fn kept(&self, badge: u64, mapping: &Mapping)
     {
         std::os::seraph::log!(
-            warn: "DMA hold at {:#x} not unmapped",
-            mapping.hold_va
+            warn: "device {}: DMA mapping at {:#x} held for the boot",
+            badge,
+            mapping.device_addr
         );
     }
-}
 
-/// Keep `mapping`'s hold for the rest of the boot: the IOMMU may map the
-/// range at a point this thread does not see, until a withdrawal that raced
-/// its IOMMU call has its `BLOCK` land, after a `MAP` the unit timed out on
-/// ([`Installed::Unknown`]), or until a restart of the IOMMU driver commits
-/// after the instance that took the call died with its outcome unrecorded.
-fn keep_hold(badge: u64, mapping: &Mapping)
-{
-    std::os::seraph::log!(
-        warn: "device {}: DMA mapping at {:#x} held for the boot",
-        badge,
-        mapping.device_addr
-    );
+    fn await_serving(&self) -> Option<Called>
+    {
+        self.client()?.await_serving()
+    }
+
+    fn serves(&self, to: Called) -> bool
+    {
+        self.client().is_some_and(|c| c.serves(to))
+    }
+
+    fn await_death_report(&self, to: Called)
+    {
+        if let Some(client) = self.client()
+        {
+            client.await_death_report(to);
+        }
+    }
+
+    fn install(&self, to: Called, handle: u64, mapping: &Mapping) -> Result<(), u64>
+    {
+        let client = self.client().ok_or(iommu_errors::HARDWARE_TIMEOUT)?;
+        client.map_on(to, handle, mapping.device_addr, mapping.access, mapping.cap)
+    }
+
+    fn remove(&self, to: Called, handle: u64, device_addr: u64) -> Result<(), u64>
+    {
+        let client = self.client().ok_or(iommu_errors::HARDWARE_TIMEOUT)?;
+        client.unmap_on(to, handle, device_addr)
+    }
 }
 
 /// devmgr's DMA endpoint, its serving thread, and the state it shares with
@@ -559,7 +612,7 @@ impl DmaGrant
             return Withdrawal {
                 device_badge: self.device_badge,
                 blocked: false,
-                mappings: Vec::new(),
+                withdrawn: None,
                 shared: Arc::clone(&self.shared),
             };
         };
@@ -582,7 +635,7 @@ impl DmaGrant
         Withdrawal {
             device_badge: self.device_badge,
             blocked,
-            mappings: withdrawn.mappings,
+            withdrawn: Some(withdrawn),
             shared: Arc::clone(&self.shared),
         }
     }
@@ -612,7 +665,8 @@ pub struct Withdrawal
 {
     device_badge: u64,
     blocked: bool,
-    mappings: Vec<Mapping>,
+    /// The device's place in the table; `None` when it held none.
+    withdrawn: Option<Withdrawn>,
     shared: Arc<Shared>,
 }
 
@@ -636,7 +690,11 @@ impl Withdrawal
     /// stopped.
     pub fn release(self)
     {
-        release_mappings(&self.shared, self.mappings);
+        for m in self.withdrawn.iter().flat_map(Withdrawn::mappings)
+        {
+            dma_flow::let_go(&*self.shared, &m);
+            let _ = syscall::cap_delete(m.cap);
+        }
     }
 
     /// Keep the holds and the Memory caps for the rest of the boot: the
@@ -644,12 +702,13 @@ impl Withdrawal
     /// they stay out of memmgr's pool beside the driver's quarantined memory.
     pub fn quarantine(self)
     {
-        if !self.mappings.is_empty()
+        let kept = self.withdrawn.map_or(0, |w| w.mappings().len());
+        if kept != 0
         {
             std::os::seraph::log!(
                 warn: "device {}: {} DMA mappings' frames kept for the boot",
                 self.device_badge,
-                self.mappings.len()
+                kept
             );
         }
     }
@@ -706,7 +765,7 @@ fn serve(ep: u64, shared: &Shared)
             Op::Map => handle_map(&req, shared, ep, ipc_buf, &mut slot),
             Op::Unmap => slot.set_status(
                 unmap_address(req.words()).map_or(devmgr_dma_errors::INVALID_REQUEST, |address| {
-                    unmap(shared, badge_of(&req), address)
+                    dma_flow::unmap(shared, badge_of(&req), address)
                 }),
             ),
             Op::Faults => slot.set(faults(shared, badge_of(&req))),
@@ -749,14 +808,13 @@ fn handle_map(req: &Admitted<'_, Op>, shared: &Shared, ep: u64, ipc_buf: *mut u6
     unsafe { slot.flush(ep, ipc_buf) };
     if slot.undelivered()
     {
-        let _ = unmap(shared, badge, device_addr);
+        let _ = dma_flow::unmap(shared, badge, device_addr);
     }
 }
 
 /// Check a `DMA_MAP` of `cap` for the device `badge` that carries `words`,
-/// reserve its device address, have the IOMMU driver install it for a confined
-/// device, and commit it; the device address of its first byte, or the
-/// `devmgr_dma_errors` code to reply.
+/// and map it ([`dma_flow::map`]); the device address of its first byte, or
+/// the `devmgr_dma_errors` code to reply.
 fn map(badge: u64, words: &[u64], cap: u64, shared: &Shared) -> Result<u64, u64>
 {
     let invalid = devmgr_dma_errors::INVALID_REQUEST;
@@ -766,77 +824,9 @@ fn map(badge: u64, words: &[u64], cap: u64, shared: &Shared) -> Result<u64, u64>
     {
         return Err(invalid);
     }
-    let access = map_access(words, tag_rights & 0xFFFF_FFFF).map_err(map_error_code)?;
+    let access = map_access(words, tag_rights & 0xFFFF_FFFF).map_err(dma_flow::map_error_code)?;
     let len = syscall::cap_info(cap, syscall::CAP_INFO_MEMORY_SIZE).map_err(|_| invalid)?;
-    let confinement = lock(&shared.table)
-        .confinement(badge)
-        .ok_or(devmgr_dma_errors::UNAUTHORIZED)?;
-    let handle = match confinement
-    {
-        Confinement::Domain { handle, .. } => Some(handle),
-        Confinement::Unconfined => None,
-    };
-    // Unconfined: with no IOMMU between the device and memory, the device
-    // reaches the frames only at their physical address. A confined device's
-    // address is an IOVA, and devmgr reads no physical address for it. The
-    // driver's cap lacks RIGHTS_MEM_PHYS, so devmgr presents its own
-    // credential (`crate::phys`).
-    let phys = if handle.is_none()
-    {
-        Some(syscall::cap_info_phys_base(cap, crate::phys::credential()).map_err(|_| invalid)?)
-    }
-    else
-    {
-        None
-    };
-    let mapping = lock(&shared.table)
-        .reserve(badge, cap, len, access, phys)
-        .map_err(map_error_code)?;
-    // Hold the frames before the device can be given them: from here a
-    // revoke of the cap leaves them mapped in the hold space, and a revoke
-    // that came first refuses the map (`SYS_MEM_MAP`).
-    if let Err(code) = shared.hold.map(&mapping)
-    {
-        release_hold(shared, &mapping);
-        lock(&shared.table).abort(badge, mapping.device_addr);
-        return Err(code);
-    }
-    let committed = match handle
-    {
-        Some(handle) => match install(shared, badge, handle, &mapping)
-        {
-            Installed::Committed => true,
-            Installed::Withdrawn => false,
-            Installed::Refused(code) =>
-            {
-                release_hold(shared, &mapping);
-                return Err(code);
-            }
-            Installed::Unknown =>
-            {
-                keep_hold(badge, &mapping);
-                return Err(devmgr_dma_errors::IOMMU_FAILED);
-            }
-        },
-        None => lock(&shared.table).commit(badge, mapping.device_addr),
-    };
-    if !committed
-    {
-        // Withdrawn while the IOMMU call was in flight: the withdrawal's
-        // BLOCK removes whatever the call installed, at a point this thread
-        // does not see, so a confined device's frames stay held. An
-        // unconfined device was given no address.
-        if handle.is_some()
-        {
-            keep_hold(badge, &mapping);
-        }
-        else
-        {
-            release_hold(shared, &mapping);
-        }
-        return Err(devmgr_dma_errors::UNAUTHORIZED);
-    }
-    Ok(mapping.device_addr)
+    dma_flow::map(shared, badge, cap, len, access)
 }
 
 /// The `DMA_FAULTS` reply for the device `badge`: whether an IOMMU confines
@@ -868,253 +858,4 @@ fn faults(shared: &Shared, badge: u64) -> IpcMessage
         .word(1, count)
         .word(2, last)
         .build()
-}
-
-/// How [`install`] ended.
-enum Installed
-{
-    /// The range is installed and the mapping committed.
-    Committed,
-    /// The device was withdrawn while the call was in flight; the
-    /// withdrawal's `BLOCK` removes whatever the call installed.
-    Withdrawn,
-    /// Nothing is installed: an instance that still served refused the
-    /// range with an error other than `HARDWARE_TIMEOUT`, with the
-    /// `devmgr_dma_errors` code to reply, or no instance served to take the
-    /// call. The mapping is aborted.
-    Refused(u64),
-    /// The device may reach the range at a point this thread does not see.
-    /// Either an instance that still served refused it with
-    /// `HARDWARE_TIMEOUT`: the unit did not complete a flush or an
-    /// invalidation, so the entries the map wrote may stand, or the ones it
-    /// undid stay cached. Or no serving instance recorded the outcome of a
-    /// call that was made and none served again to take it once more, so the
-    /// dead instance may have installed the range, and the units translate
-    /// through its tables until a restart commits. The mapping is aborted,
-    /// and after a timeout the device's later mappings are refused until a
-    /// restart replays the table (`DmaTable::abort_failed`), so a device
-    /// keeps at most one such hold per instance.
-    Unknown,
-}
-
-/// Have the IOMMU driver install `mapping`, pending in the table for the
-/// device `badge`, in the domain `handle`, moving it a derivation of the
-/// mapping's cap, and commit it ([`Installed`]). The outcome is recorded under the
-/// table's lock only while the instance called still serves
-/// ([`IommuClient::serves`]), a `HARDWARE_TIMEOUT` only once the
-/// instance's death watch has had the time to report it dead
-/// ([`IommuClient::await_death_report`]): once a death has moved the client
-/// on, the restart's replay leaves this pending mapping out, so the call is
-/// made again on the instance that serves next, at most
-/// [`crate::iommu::CALL_ATTEMPTS`] times.
-fn install(shared: &Shared, badge: u64, handle: u64, mapping: &Mapping) -> Installed
-{
-    let addr = mapping.device_addr;
-    let mut called = false;
-    if let Some(client) = shared.client()
-    {
-        for _ in 0..crate::iommu::CALL_ATTEMPTS
-        {
-            let Some(to) = client.await_serving()
-            else
-            {
-                break;
-            };
-            called = true;
-            let result = client.map_on(to, handle, addr, mapping.access, mapping.cap);
-            if result == Err(iommu_errors::HARDWARE_TIMEOUT)
-            {
-                client.await_death_report(to);
-            }
-            let recorded = {
-                let mut table = lock(&shared.table);
-                client.serves(to).then(|| match result
-                {
-                    Ok(()) =>
-                    {
-                        if table.commit(badge, addr)
-                        {
-                            Installed::Committed
-                        }
-                        else
-                        {
-                            Installed::Withdrawn
-                        }
-                    }
-                    Err(iommu_errors::HARDWARE_TIMEOUT) =>
-                    {
-                        table.abort_failed(badge, addr);
-                        Installed::Unknown
-                    }
-                    Err(code) =>
-                    {
-                        table.abort(badge, addr);
-                        Installed::Refused(match code
-                        {
-                            iommu_errors::OUT_OF_RESOURCES => devmgr_dma_errors::OUT_OF_RESOURCES,
-                            _ => devmgr_dma_errors::IOMMU_FAILED,
-                        })
-                    }
-                })
-            };
-            if let Some(recorded) = recorded
-            {
-                return recorded;
-            }
-        }
-    }
-    lock(&shared.table).abort(badge, addr);
-    if called
-    {
-        Installed::Unknown
-    }
-    else
-    {
-        Installed::Refused(devmgr_dma_errors::IOMMU_FAILED)
-    }
-}
-
-/// Withdraw the device `badge`'s standing mapping at `device_addr`: have the
-/// IOMMU driver remove it for a confined device, then let go of its hold and
-/// delete devmgr's cap;
-/// the `devmgr_dma_errors` code to reply. A failed IOMMU `UNMAP` leaves the
-/// mapping standing.
-fn unmap(shared: &Shared, badge: u64, device_addr: u64) -> u64
-{
-    let begun = lock(&shared.table).begin_unmap(badge, device_addr);
-    let (mapping, confinement) = match begun
-    {
-        Ok(found) => found,
-        Err(UnmapError::UnknownDevice) => return devmgr_dma_errors::UNAUTHORIZED,
-        Err(UnmapError::NoMapping) => return devmgr_dma_errors::NO_MAPPING,
-    };
-    let removal = match confinement
-    {
-        Confinement::Domain { handle, .. } => remove(shared, badge, handle, device_addr),
-        Confinement::Unconfined =>
-        {
-            lock(&shared.table).finish_unmap(badge, device_addr);
-            Removal::Removed
-        }
-    };
-    match removal
-    {
-        Removal::Removed =>
-        {
-            release_hold(shared, &mapping);
-            let _ = syscall::cap_delete(mapping.cap);
-            devmgr_dma_errors::SUCCESS
-        }
-        Removal::Standing => devmgr_dma_errors::IOMMU_FAILED,
-        Removal::Withdrawn =>
-        {
-            // Its BLOCK withdraws every range, at a point this thread does
-            // not see, so the frames stay held; the cap the table no longer
-            // holds is this thread's.
-            keep_hold(badge, &mapping);
-            let _ = syscall::cap_delete(mapping.cap);
-            devmgr_dma_errors::IOMMU_FAILED
-        }
-    }
-}
-
-/// How an unmap the table began ended.
-enum Removal
-{
-    /// The range is removed and the table's unmap finished.
-    Removed,
-    /// The driver did not remove it: the mapping stands again.
-    Standing,
-    /// The driver did not remove it, and the device was withdrawn meanwhile.
-    Withdrawn,
-}
-
-/// Have the IOMMU driver remove the range at `device_addr` of the domain
-/// `handle`, whose unmap the table began for the device `badge`, and finish
-/// or restore the unmap in the table. As [`install`] does, the outcome is
-/// recorded only while the instance called still serves: the restart's
-/// replay gives the next instance a mapping whose unmap is in flight, so the
-/// call is made again on it.
-fn remove(shared: &Shared, badge: u64, handle: u64, device_addr: u64) -> Removal
-{
-    if let Some(client) = shared.client()
-    {
-        for _ in 0..crate::iommu::CALL_ATTEMPTS
-        {
-            let Some(to) = client.await_serving()
-            else
-            {
-                break;
-            };
-            let result = client.unmap_on(to, handle, device_addr);
-            if result == Err(iommu_errors::HARDWARE_TIMEOUT)
-            {
-                client.await_death_report(to);
-            }
-            let recorded = {
-                let mut table = lock(&shared.table);
-                client.serves(to).then(|| {
-                    if result.is_ok()
-                    {
-                        table.finish_unmap(badge, device_addr);
-                        Removal::Removed
-                    }
-                    else
-                    {
-                        restore(&mut table, badge, device_addr)
-                    }
-                })
-            };
-            if let Some(removal) = recorded
-            {
-                return removal;
-            }
-        }
-    }
-    restore(&mut lock(&shared.table), badge, device_addr)
-}
-
-/// Restore the mapping at `device_addr` of the device `badge`, whose unmap
-/// failed.
-fn restore(table: &mut DmaTable, badge: u64, device_addr: u64) -> Removal
-{
-    if table.restore(badge, device_addr)
-    {
-        Removal::Standing
-    }
-    else
-    {
-        Removal::Withdrawn
-    }
-}
-
-/// Let go of the hold of each removed mapping and delete the Memory cap
-/// devmgr kept for it. Called with the table unlocked.
-fn release_mappings(shared: &Shared, mappings: impl IntoIterator<Item = Mapping>)
-{
-    for m in mappings
-    {
-        release_hold(shared, &m);
-        let _ = syscall::cap_delete(m.cap);
-    }
-}
-
-/// The `devmgr_dma_errors` code a refused mapping replies.
-fn map_error_code(e: MapError) -> u64
-{
-    match e
-    {
-        MapError::UnknownDevice => devmgr_dma_errors::UNAUTHORIZED,
-        MapError::InvalidRequest | MapError::InsufficientRights =>
-        {
-            devmgr_dma_errors::INVALID_REQUEST
-        }
-        MapError::TooMany => devmgr_dma_errors::TOO_MANY_MAPPINGS,
-        MapError::AddressInUse => devmgr_dma_errors::ADDRESS_IN_USE,
-        MapError::IommuFailed => devmgr_dma_errors::IOMMU_FAILED,
-        MapError::TooLarge | MapError::NoAddressSpace | MapError::OutOfMemory =>
-        {
-            devmgr_dma_errors::OUT_OF_RESOURCES
-        }
-    }
 }

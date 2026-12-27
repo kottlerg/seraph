@@ -50,7 +50,7 @@ Each label's wire shape and error set are specified in
 | `FS_READ` | no | inline read on a file cap or open cap |
 | `FS_READ_MEMORY` | no | read into a page charged to the client's node and lent by a `Memory` cap, on an open cap |
 | `FS_RELEASE_MEMORY` | no | the client gives an `FS_READ_MEMORY` page back |
-| `FS_CLOSE` | no | end one open, releasing its pages, its release SEND and its records |
+| `FS_CLOSE` | no | end one open, releasing its pages and its records |
 | `FS_WRITE` | no | inline write on a file cap or open cap |
 | `FS_WRITE_MEMORY` | no | caller-supplied source `Memory` cap |
 | `FS_CREATE` | no | new file in a directory; with `CREATE_OPEN`, opened in a session in the same request, the open recorded before the entry is written |

@@ -1052,13 +1052,11 @@ fn request_session(
     Ok((session, liveness))
 }
 
-/// Open the file a caller-transferred file node cap names in the read's
-/// session (`FS_OPEN`, moving `session_cap` in `caps[0]`, with no release
-/// SEND: procmgr releases each page itself right after its copy, so it opts
-/// out of cooperative release), and delete the node cap. Returns the open
-/// cap every later read and the closing `FS_CLOSE` go to, so procmgr's pages
-/// and close touch no other opener's state (`fs/docs/fs-driver-protocol.md`
-/// § Label 18).
+/// Open the file a caller-transferred file node cap names in the read's session
+/// (`FS_OPEN`, moving `session_cap` in `caps[0]`), and delete the node cap.
+/// Returns the open cap every later read and the closing `FS_CLOSE` go to, so
+/// procmgr's pages and close touch no other opener's state
+/// (`fs/docs/fs-driver-protocol.md` § Label 18).
 ///
 /// # Errors
 /// [`file_reply`]'s: `LIMIT` when the session's max refuses the open,

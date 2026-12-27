@@ -7,11 +7,10 @@
 //! `vfsd_labels::GET_SWAP_PARTITION` (`services/vfsd/docs/vfs-ipc-interface.md`), apart from the
 //! syscalls and IPC that carry them out.
 //!
-//! [`SwapPartition`] keeps the partition cap of the current grant of the swap partition, and
-//! each hand-out derives the caller's cap from a grant of its own. One holder at a time reaches
-//! the partition: a hand-out cuts the previous grant off (`grant::cut_off`: revoke, retire,
-//! delete), refusing when that fails, then looks the partition up, registers it under a new
-//! badge, and derives the caller's cap from that grant. vfsd calls
+//! [`SwapPartition`] keeps the grant cap of the current grant of the swap partition, and each
+//! hand-out is a grant of its own, whose partition cap goes to the caller. One holder at a time
+//! reaches the partition: a hand-out cuts the previous grant off (`grant::cut_off`), refusing
+//! when that fails, then looks the partition up and registers it as a new grant. vfsd calls
 //! [`SwapPartition::hand_out`] under one lock, so two hand-outs never interleave.
 //!
 //! The crate performs no I/O; vfsd supplies the operations through [`SwapOps`], so the hand-out
@@ -21,7 +20,7 @@
 #![cfg_attr(not(test), no_std)]
 
 use gpt::{GptLookupError, PartitionLocation};
-use grant::GrantOps;
+use grant::{GrantOps, Registration};
 
 /// The operations a hand-out runs, which vfsd carries out with IPC and capability syscalls:
 /// those of a cut-off ([`GrantOps`]), and these.
@@ -37,12 +36,9 @@ pub trait SwapOps: GrantOps
     /// answer equally.
     fn lookup(&mut self) -> Result<PartitionLocation, GptLookupError>;
 
-    /// Register `location` with its disk's block driver and return the partition cap the driver
-    /// mints, or `None` when the registration fails.
-    fn register(&mut self, location: &PartitionLocation) -> Option<u64>;
-
-    /// Derive the caller's cap from `cap`, or `None` when the derivation fails.
-    fn derive(&mut self, cap: u64) -> Option<u64>;
+    /// Register `location` with its disk's block driver and return the two caps of the grant,
+    /// or `None` when the registration fails.
+    fn register(&mut self, location: &PartitionLocation) -> Option<Registration>;
 }
 
 /// Why a hand-out returned no cap.
@@ -62,15 +58,13 @@ pub enum HandOutError
     /// The block driver refused the registration, or the call failed. No holder reaches the
     /// partition until a later hand-out succeeds.
     Register,
-    /// The derivation failed. No holder reaches the partition until a later hand-out succeeds.
-    Derive,
 }
 
-/// The partition cap of the swap partition's current grant.
+/// The grant cap of the swap partition's current grant.
 #[derive(Debug, Default)]
 pub struct SwapPartition
 {
-    /// The partition cap of the current grant, or `0` when none is registered.
+    /// The grant cap of the current grant, or `0` when none is registered.
     kept: u64,
 }
 
@@ -83,7 +77,7 @@ impl SwapPartition
         Self { kept: 0 }
     }
 
-    /// The partition cap of the current grant, or `0` when none is registered.
+    /// The grant cap of the current grant, or `0` when none is registered.
     #[must_use]
     pub fn kept(&self) -> u64
     {
@@ -95,8 +89,9 @@ impl SwapPartition
     /// A hand-out with a grant registered first cuts it off (`grant::cut_off`), ending the
     /// previous holder's reach, its block regions included; a block driver that is gone took
     /// them with it. Then it looks the partition up, so a disk served since the last hand-out
-    /// is seen, registers it as a new grant, which the hand-out keeps, and derives the caller's
-    /// cap from it. A step that fails keeps nothing but the grant that stays to be cut off.
+    /// is seen, and registers it as a new grant, whose grant cap the hand-out keeps and whose
+    /// partition cap it returns. A step that fails keeps nothing but the grant that stays to be
+    /// cut off.
     ///
     /// # Errors
     /// The [`HandOutError`] of the step that failed.
@@ -114,8 +109,9 @@ impl SwapPartition
             | GptLookupError::Elsewhere { .. } => HandOutError::NoPartition,
             GptLookupError::DuplicateTie => HandOutError::Ambiguous,
         })?;
-        self.kept = ops.register(&location).ok_or(HandOutError::Register)?;
-        ops.derive(self.kept).ok_or(HandOutError::Derive)
+        let made = ops.register(&location).ok_or(HandOutError::Register)?;
+        self.kept = made.grant;
+        Ok(made.partition)
     }
 }
 
@@ -133,23 +129,21 @@ mod tests
         length_lba: 0x2_0000,
     };
 
-    /// A model of vfsd's operations on one block driver: the grants it holds, the caps derived
-    /// from each kept cap, and the region each holder registered through its grant.
+    /// A model of vfsd's operations on one block driver: the grants it holds, and the region
+    /// each holder registered through its grant.
     struct Model
     {
         lookup: Result<PartitionLocation, GptLookupError>,
-        /// The steps that fail: `"register"`, `"retire"`, `"derive"`.
+        /// The steps that fail: `"register"`, `"retire"`.
         fails: Vec<&'static str>,
         /// The driver is dead: devmgr revoked its endpoint and everything derived from it.
         dead: bool,
         /// Die right before the step this many steps on.
         die_before: Option<usize>,
-        /// Live grants: `(location, kept cap)`.
-        grants: Vec<(PartitionLocation, u64)>,
-        /// `(kept, holder)` of each live derivation.
-        live: Vec<(u64, u64)>,
-        /// `(kept, holder)` of each live region.
-        regions: Vec<(u64, u64)>,
+        /// The location and the two caps of each live grant.
+        grants: Vec<(PartitionLocation, Registration)>,
+        /// The two caps of the grant of each live region.
+        regions: Vec<Registration>,
         /// Kept caps vfsd holds.
         held: Vec<u64>,
         next_cap: u64,
@@ -171,7 +165,6 @@ mod tests
                 dead: false,
                 die_before: None,
                 grants: Vec::new(),
-                live: Vec::new(),
                 regions: Vec::new(),
                 held: Vec::new(),
                 next_cap: 100,
@@ -195,7 +188,6 @@ mod tests
                     self.die_before = None;
                     self.dead = true;
                     self.grants.clear();
-                    self.live.clear();
                     self.regions.clear();
                 }
                 Some(n) => self.die_before = Some(n - 1),
@@ -204,50 +196,44 @@ mod tests
             }
         }
 
-        /// The driver's side of `BLK_RETIRE_PARTITION` on `cap`, sent by vfsd or by the holder
-        /// of a derivation, which carries the same badge.
+        /// The driver's side of `BLK_RETIRE_PARTITION` on `cap`.
         fn serve_retire(&mut self, cap: u64) -> Result<(), Fault>
         {
-            if !self.grants.iter().any(|&(_, g)| g == cap)
+            if !self.grants.iter().any(|(_, made)| made.grant == cap)
             {
                 return Err(Fault::Refused(ipc::blk_errors::OUT_OF_BOUNDS));
             }
-            self.grants.retain(|&(_, g)| g != cap);
-            self.regions.retain(|&(k, _)| k != cap);
+            self.grants.retain(|(_, made)| made.grant != cap);
+            self.regions.retain(|made| made.grant != cap);
             Ok(())
         }
 
-        /// The holders that reach the partition: through a derivation of a live grant, or
+        /// The holders that reach the partition: through the partition cap of a live grant, or
         /// through a region.
         fn reaching(&self) -> Vec<u64>
         {
-            let mut out: Vec<u64> = self
-                .live
-                .iter()
-                .filter(|(k, _)| self.grants.iter().any(|(_, g)| g == k))
+            let granted = self.grants.iter().map(|(_, made)| made);
+            let mut out: Vec<u64> = granted
                 .chain(self.regions.iter())
-                .map(|&(_, h)| h)
+                .map(|made| made.partition)
                 .collect();
             out.sort_unstable();
             out.dedup();
             out
         }
+
+        /// The kept cap of each live grant, with its location.
+        fn kept(&self) -> Vec<(PartitionLocation, u64)>
+        {
+            self.grants
+                .iter()
+                .map(|&(location, made)| (location, made.grant))
+                .collect()
+        }
     }
 
     impl GrantOps for Model
     {
-        fn revoke_descendants(&mut self, cap: u64) -> Step
-        {
-            self.step("revoke");
-            if self.dead
-            {
-                return Step::DriverGone;
-            }
-            // A revoke cuts the holder's derivation, not the region it registered.
-            self.live.retain(|&(parent, _)| parent != cap);
-            Step::Done
-        }
-
         fn retire(&mut self, cap: u64) -> Step
         {
             self.step("retire");
@@ -277,31 +263,22 @@ mod tests
             self.lookup
         }
 
-        fn register(&mut self, location: &PartitionLocation) -> Option<u64>
+        fn register(&mut self, location: &PartitionLocation) -> Option<Registration>
         {
             self.step("register");
             if self.fails.contains(&"register") || self.dead
             {
                 return None;
             }
-            let cap = self.mint();
-            self.grants.push((*location, cap));
-            self.held.push(cap);
-            Some(cap)
-        }
-
-        fn derive(&mut self, cap: u64) -> Option<u64>
-        {
-            self.step("derive");
-            if self.fails.contains(&"derive") || self.dead
-            {
-                return None;
-            }
-            let child = self.mint();
-            self.live.push((cap, child));
+            let made = Registration {
+                partition: self.mint(),
+                grant: self.mint(),
+            };
+            self.grants.push((*location, made));
+            self.held.push(made.grant);
             // Each holder registers a region.
-            self.regions.push((cap, child));
-            Some(child)
+            self.regions.push(made);
+            Some(made)
         }
     }
 
@@ -346,18 +323,18 @@ mod tests
     }
 
     #[test]
-    fn the_first_hand_out_registers_the_partition_and_derives_from_it()
+    fn the_first_hand_out_registers_the_partition_and_returns_its_cap()
     {
         let mut swap = SwapPartition::new();
         let mut ops = Model::with_partition();
         let cap = swap.hand_out(&mut ops).unwrap();
-        assert_eq!(ops.grants, [(LOCATION, swap.kept())]);
-        assert_eq!(ops.live, [(swap.kept(), cap)]);
-        assert_eq!(ops.calls, ["lookup", "register", "derive"]);
+        assert_eq!(ops.kept(), [(LOCATION, swap.kept())]);
+        assert_eq!(ops.reaching(), [cap]);
+        assert_eq!(ops.calls, ["lookup", "register"]);
     }
 
-    // Defect caught: a revoked holder keeping the block regions it registered, or the next
-    // holder's grant sharing the previous one's badge.
+    // Defect caught: a cut-off holder keeping the block regions it registered, or the next
+    // holder's grant sharing the previous one's identity.
     #[test]
     fn a_second_hand_out_cuts_the_first_grant_off_and_grants_anew()
     {
@@ -368,14 +345,13 @@ mod tests
         let second = swap.hand_out(&mut ops).unwrap();
         assert_ne!(first, second);
         assert_ne!(swap.kept(), first_kept);
-        assert_eq!(ops.grants, [(LOCATION, swap.kept())]);
+        assert_eq!(ops.kept(), [(LOCATION, swap.kept())]);
         assert_eq!(ops.held, [swap.kept()]);
         assert_eq!(ops.reaching(), [second]);
         assert_eq!(
             ops.calls,
             [
-                "lookup", "register", "derive", "revoke", "retire", "delete", "lookup", "register",
-                "derive"
+                "lookup", "register", "retire", "delete", "lookup", "register"
             ]
         );
     }
@@ -405,17 +381,18 @@ mod tests
     #[test]
     fn a_driver_death_at_each_step_of_a_hand_out_leaves_no_holder_but_the_new_one()
     {
-        // The steps of a second hand-out: revoke, retire, delete, lookup, register, derive.
-        for die_at in 0..6
+        // The steps of a second hand-out: retire, delete, lookup, register.
+        for die_at in 0..4
         {
             let mut swap = SwapPartition::new();
             let mut ops = Model::with_partition();
             swap.hand_out(&mut ops).unwrap();
             ops.die_before = Some(die_at);
             let got = swap.hand_out(&mut ops);
-            assert!(
-                matches!(got, Err(HandOutError::Register | HandOutError::Derive)),
-                "death before step {die_at}: {got:?}"
+            assert_eq!(
+                got,
+                Err(HandOutError::Register),
+                "death before step {die_at}"
             );
             assert_eq!(
                 ops.reaching(),
@@ -430,22 +407,6 @@ mod tests
     }
 
     #[test]
-    fn a_failed_derive_leaves_no_holder_and_a_later_hand_out_recovers()
-    {
-        let mut swap = SwapPartition::new();
-        let mut ops = Model::with_partition();
-        swap.hand_out(&mut ops).unwrap();
-        ops.fails.push("derive");
-        assert_eq!(swap.hand_out(&mut ops), Err(HandOutError::Derive));
-        assert_eq!(ops.reaching(), Vec::<u64>::new());
-        ops.fails.clear();
-        let cap = swap.hand_out(&mut ops).unwrap();
-        assert_eq!(ops.reaching(), [cap]);
-        assert_eq!(ops.grants.len(), 1);
-        assert_eq!(ops.held, [swap.kept()]);
-    }
-
-    #[test]
     fn a_failed_registration_keeps_nothing_and_a_later_hand_out_registers_again()
     {
         let mut swap = SwapPartition::new();
@@ -455,12 +416,9 @@ mod tests
         assert_eq!(swap.kept(), 0);
         ops.fails.clear();
         let cap = swap.hand_out(&mut ops).unwrap();
-        assert_eq!(ops.grants.len(), 1);
-        assert_eq!(ops.live, [(swap.kept(), cap)]);
-        assert_eq!(
-            ops.calls,
-            ["lookup", "register", "lookup", "register", "derive"]
-        );
+        assert_eq!(ops.kept(), [(LOCATION, swap.kept())]);
+        assert_eq!(ops.reaching(), [cap]);
+        assert_eq!(ops.calls, ["lookup", "register", "lookup", "register"]);
     }
 
     // Defect caught: a partition found once granted from there for good, so a swap partition
@@ -477,21 +435,6 @@ mod tests
         };
         ops.lookup = Ok(moved);
         swap.hand_out(&mut ops).unwrap();
-        assert_eq!(ops.grants, [(moved, swap.kept())]);
-    }
-
-    // Defect caught: a grant its holder retired refusing every later hand-out as a failed
-    // cut-off, so a restarted swap service gets no swap partition.
-    #[test]
-    fn a_grant_its_holder_retired_does_not_block_the_next_hand_out()
-    {
-        let mut swap = SwapPartition::new();
-        let mut ops = Model::with_partition();
-        swap.hand_out(&mut ops).unwrap();
-        let kept = swap.kept();
-        assert_eq!(ops.serve_retire(kept), Ok(()));
-        let cap = swap.hand_out(&mut ops).unwrap();
-        assert_eq!(ops.reaching(), [cap]);
-        assert_eq!(ops.held, [swap.kept()]);
+        assert_eq!(ops.kept(), [(moved, swap.kept())]);
     }
 }

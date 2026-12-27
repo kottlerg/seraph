@@ -56,7 +56,8 @@ pub const ATTACH: u64 = 1;
 /// The whole cap is installed. Reply: empty body, label `SUCCESS`, or an
 /// error code with the cap deleted.
 pub const MAP: u64 = 2;
-/// Withdraw the range [`MAP`] installed at an IOVA of a domain.
+/// Withdraw the range [`MAP`] or [`MAP_HELD`] installed at an IOVA of a
+/// domain.
 ///
 /// Request: `data[0]` = domain, `data[1]` = the IOVA. Reply: empty body,
 /// label `SUCCESS` once the range is removed and the invalidation it
@@ -122,7 +123,9 @@ pub const MAP_MSI: u64 = 8;
 /// turns remapping off again with it when the kernel does not take the
 /// remappable formats. A restarted driver finds remapping on from the
 /// table and adopts it as it stands, interrupts still delivered through
-/// its entries. A request with no answer can have turned remapping on;
+/// its entries, for a request made before its [`COMMIT`]; one made after,
+/// the boot's first when the earlier instance died before it, sets a new
+/// table up. A request with no answer can have turned remapping on;
 /// devmgr then sets no table up again, and the restarted driver's
 /// [`COMMIT`] turns remapping off.
 ///
@@ -143,8 +146,8 @@ pub const MAP_MSI: u64 = 8;
 /// short table cap, a table already set up, units that translate more
 /// than one PCI segment (an entry names its requester by a source ID
 /// with no segment), an IOMMU family or unit that does not remap
-/// interrupts, or a restarted driver whose units do not remap from the
-/// table given.
+/// interrupts, or a restarted driver, before its [`COMMIT`], whose units
+/// do not remap from the table given.
 pub const REMAP_SETUP: u64 = 9;
 /// Make one entry of the remapping table deliver to a CPU's vector for
 /// one requester, replacing what it held; the reply follows the
@@ -187,6 +190,28 @@ pub const REMAP_CLEAR: u64 = 11;
 /// one that has committed already, `HARDWARE_TIMEOUT` when a unit does
 /// not complete a command.
 pub const COMMIT: u64 = 12;
+
+/// Make the frames of a mapping devmgr holds reachable again by a domain's
+/// function, by the physical base devmgr recorded when it had [`MAP`]
+/// install them.
+///
+/// The replay's request for each mapping that stands: the lender of the
+/// frames may have revoked its cap, and devmgr's with it, which withdraws no
+/// mapping, while devmgr's hold space keeps the frames from any other owner
+/// for as long as the mapping stands
+/// (`docs/device-management.md` § DMA-Safe Teardown). So the request
+/// carries no cap. A driver takes it only between its start as the
+/// successor of a dead instance and its [`COMMIT`].
+///
+/// Request: `data[0]` = domain, `data[1]` = the IOVA of the first byte,
+/// page-aligned, `data[2]` = access (`devmgr_dma_labels::ACCESS_*`),
+/// `data[3]` = the physical address of the first byte, page-aligned,
+/// `data[4]` = the length, a nonzero multiple of the page size. [`UNMAP`]
+/// and [`BLOCK`] withdraw the range as one [`MAP`] installed, with no cap
+/// to delete. Reply: empty body, label `SUCCESS`, or an error code;
+/// `INVALID_REQUEST` from a driver that did not adopt its units or has
+/// committed.
+pub const MAP_HELD: u64 = 13;
 
 /// Entries one remapping table holds at most ([`REMAP_SETUP`]): a
 /// remappable interrupt message names its entry in 16 bits.
@@ -247,6 +272,8 @@ pub enum Op
     RemapClear,
     /// [`COMMIT`].
     Commit,
+    /// [`MAP_HELD`].
+    MapHeld,
 }
 
 /// The row of a label: the un-badged SEND devmgr holds, which reads as a
@@ -267,7 +294,7 @@ const fn row(op: Op, opcode: u64, words: u8, caps: Count) -> Row<Op>
 /// The endpoint's gate rows. [`REMAP_SETUP`] carries its table's cap when it
 /// turns remapping on and none when it turns it off, which its handler
 /// checks.
-const ROWS: [Row<Op>; 12] = [
+const ROWS: [Row<Op>; 13] = [
     row(Op::Attach, ATTACH, 4, Count::exactly(0)),
     row(Op::Map, MAP, 3, Count::exactly(1)),
     row(Op::Unmap, UNMAP, 2, Count::exactly(0)),
@@ -280,13 +307,14 @@ const ROWS: [Row<Op>; 12] = [
     row(Op::RemapSet, REMAP_SET, 5, Count::exactly(0)),
     row(Op::RemapClear, REMAP_CLEAR, 1, Count::exactly(0)),
     row(Op::Commit, COMMIT, 0, Count::exactly(0)),
+    row(Op::MapHeld, MAP_HELD, 5, Count::exactly(0)),
 ];
 
 /// The table an IOMMU driver checks every request against.
 pub const TABLE: Table<Op, BadgeLayout> = Table::new(&ROWS);
 
 /// Every label the endpoint serves.
-pub const LABELS: [u64; 12] = [
+pub const LABELS: [u64; 13] = [
     ATTACH,
     MAP,
     UNMAP,
@@ -299,6 +327,7 @@ pub const LABELS: [u64; 12] = [
     REMAP_SET,
     REMAP_CLEAR,
     COMMIT,
+    MAP_HELD,
 ];
 
 const _: () = core::assert!(
@@ -348,8 +377,8 @@ mod tests
     fn each_label_is_admitted_with_its_words_and_caps_alone()
     {
         use iommu_labels::{
-            ATTACH, BLOCK, COMMIT, MAP, MAP_MSI, MAP_RESERVED, QUERY_UNIT, REMAP_CLEAR, REMAP_SET,
-            REMAP_SETUP, TABLE, TAKE_FAULTS, UNMAP,
+            ATTACH, BLOCK, COMMIT, MAP, MAP_HELD, MAP_MSI, MAP_RESERVED, QUERY_UNIT, REMAP_CLEAR,
+            REMAP_SET, REMAP_SETUP, TABLE, TAKE_FAULTS, UNMAP,
         };
         let shapes = [
             (ATTACH, 4, 0..=0),
@@ -364,6 +393,7 @@ mod tests
             (REMAP_SET, 5, 0..=0),
             (REMAP_CLEAR, 1, 0..=0),
             (COMMIT, 0, 0..=0),
+            (MAP_HELD, 5, 0..=0),
         ];
         for (label, words, caps) in shapes
         {

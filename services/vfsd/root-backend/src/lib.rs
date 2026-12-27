@@ -132,9 +132,9 @@ pub struct Mount
     pub process: u64,
     /// `RECV` on the event queue the driver's deaths post to.
     pub death_queue: u64,
-    /// The `REGISTER_PARTITION` reply cap, from which the driver's
-    /// partition cap derives.
-    pub partition: u64,
+    /// The grant cap of the `REGISTER_PARTITION` reply, which ends the
+    /// driver's grant of the mounted partition.
+    pub grant: u64,
     /// The index, in vfsd's disk list, of the disk that holds the
     /// mounted partition.
     pub disk: usize,
@@ -1669,7 +1669,7 @@ mod tests
             endpoint: cap + 100,
             process: cap + 200,
             death_queue: cap + 300,
-            partition: cap + 400,
+            grant: cap + 400,
             disk: 1,
             first_lba: cap + 500,
             length_lba: cap + 600,

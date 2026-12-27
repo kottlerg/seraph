@@ -30,6 +30,8 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+use namespace_protocol::{NameError, validate_name};
+
 // ── Platform description table ────────────────────────────────────────
 
 /// Devices one platform table lists.
@@ -201,6 +203,26 @@ pub fn parse_module(module: &[u8]) -> Result<PlatformTable, ModuleError>
 {
     let signed = objsig::split(module).map_err(ModuleError::Trailer)?;
     parse_body(signed.body())
+}
+
+/// The name of the table an entry of the tables' directory names, `entry`
+/// being what the file server listed: `None` for the directory's own `.` and
+/// its parent's `..`, which are no tables. A server gives any bytes, so the
+/// name joins no path before this check.
+///
+/// # Errors
+/// The rule an entry breaks that is no single path component
+/// ([`namespace_protocol::validate_name`]).
+pub fn table_name(entry: &[u8]) -> Result<Option<&str>, NameError>
+{
+    if entry == b"." || entry == b".."
+    {
+        return Ok(None);
+    }
+    validate_name(entry)?;
+    core::str::from_utf8(entry)
+        .map(Some)
+        .map_err(|_| NameError::NotUtf8)
 }
 
 /// Parse `body`, the body of a platform description table a verifier has
@@ -414,6 +436,30 @@ mod tests
         let mut trailer = vec![0u8; objsig::trailer_len(&[record]).unwrap()];
         objsig::encode_trailer(body, &[record], &mut trailer).unwrap();
         [body, trailer.as_slice()].concat()
+    }
+
+    // Defect caught: an entry whose name a file server made a path, walked to
+    // a file outside the tables' directory and read under a name of its choice.
+    #[test]
+    fn an_entry_names_a_table_only_as_one_path_component()
+    {
+        assert_eq!(
+            table_name(b"qemu-virt.platform"),
+            Ok(Some("qemu-virt.platform"))
+        );
+        assert_eq!(table_name(b"."), Ok(None));
+        assert_eq!(table_name(b".."), Ok(None));
+        for (entry, broken) in [
+            (&b"../svcmgr/a.svc"[..], NameError::ContainsSlash),
+            (b"sub/a.platform", NameError::ContainsSlash),
+            (b"/a.platform", NameError::ContainsSlash),
+            (b"a.platform\0", NameError::ContainsNul),
+            (b"\xff.platform", NameError::NotUtf8),
+            (b"", NameError::Empty),
+        ]
+        {
+            assert_eq!(table_name(entry), Err(broken), "{entry:?}");
+        }
     }
 
     // Defect caught: a table module whose trailer is read as table lines (a

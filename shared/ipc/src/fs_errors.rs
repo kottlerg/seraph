@@ -31,11 +31,9 @@ pub const IO_ERROR: u64 = 2;
 pub const TOO_MANY_OPEN: u64 = 3;
 /// File badge is invalid or expired.
 pub const INVALID_BADGE: u64 = 4;
-/// Reserved; no driver replies it.
-pub const RELEASE_TIMEOUT: u64 = 5;
 /// `FS_READ_MEMORY` cookie is zero, which names no page, or an
-/// `FS_WRITE_MEMORY` byte range does not fit its source page (zero
-/// count, or offset plus count past the page).
+/// `FS_WRITE_MEMORY` byte range does not fit its source page (zero count, or
+/// offset plus count past the page).
 pub const BAD_MEMORY_OFFSET: u64 = 6;
 /// The handler refuses the operation for its rights: the new node's cap
 /// would carry none, say, or an `FS_CREATE` that may open an existing file
@@ -95,5 +93,9 @@ pub const OUT_OF_MEMORY: u64 = 16;
 /// its new length, still below the request's offset. The client sends the same
 /// request again until it answers another code.
 pub const EXTENDED: u64 = 17;
-/// Unknown opcode on fs-driver endpoint.
+/// The endpoint does not serve this label, though the protocol's table admits
+/// it: a service-level `FS_*` label on a per-session endpoint or on a tmpfs or
+/// app tree's endpoint, or an `FS_*` label on a node of vfsd's. A label no row
+/// of the table names is refused by the request gate instead, with
+/// `gate::REQUEST_REFUSED`.
 pub const UNKNOWN_OPCODE: u64 = 0xFF;

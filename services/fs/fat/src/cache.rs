@@ -171,8 +171,8 @@ struct DeviceBuffer
 
 /// General capability slots the fs keeps free for the caps it takes at run
 /// time beyond the cache's own: block-device replies, the liveness cap
-/// `FS_SESSION` records for each session, the release SEND `FS_OPEN` records
-/// for each open, and the caps of a page `FS_READ_MEMORY` lends, until
+/// `FS_SESSION` records for each session, the cap of each page a session takes
+/// for its records, and the caps of a page `FS_READ_MEMORY` lends, until
 /// [`PageCache::fund_run_time_headroom`] next tops the `CSpace` up.
 const RUN_TIME_CSPACE_HEADROOM: usize = 64;
 
@@ -519,11 +519,11 @@ impl PageCache
     /// page, and [`RUN_TIME_CSPACE_HEADROOM`] (the init funding, less the slot
     /// pages and the device buffers' caps already held).
     /// Called before `FS_SESSION` records a session's liveness cap, before
-    /// `FS_OPEN` records an open's release SEND, and before `FS_READ_MEMORY`
-    /// records a lent page's cap, which hold slots for the session's, the
-    /// open's or the lent page's lifetime, so the `CSpace` grows with them
-    /// instead of starving reads. The
-    /// top-up's pages are charged to the store node outside the system reserve
+    /// `FS_OPEN` can record the cap of another page of its session's records,
+    /// and before `FS_READ_MEMORY` records a lent page's cap, which hold slots
+    /// for the session's, the record page's or the lent page's lifetime, so the
+    /// `CSpace` grows with them instead of starving reads. The top-up's pages
+    /// are charged to the store node outside the system reserve
     /// (`crate::charge::fund_cspace`), so the root mount's driver, a reserve
     /// node, grows no `CSpace` from the reserve for its clients. A no-op beyond
     /// reading the `CSpace`'s headroom while it suffices. `true` when the
@@ -1453,11 +1453,10 @@ pub fn block_call_totals() -> (Duration, u64)
 /// A failed call is told apart by the capability it was sent on and the
 /// block capability ([`BLOCK_DEV`]). Once either names nothing
 /// (`InvalidCapability` from `SYS_CAP_INFO`), the device was taken away:
-/// vfsd revokes the block capability and retires its partition, which revokes
-/// the region caps, or the block driver died. A revoke of the block
-/// capability alone ends no region transfer, and is found only by a call
-/// that fails (services/fs/docs/fs-driver-protocol.md § Loss of the block
-/// device). The device is gone for good, so the failure is logged once,
+/// vfsd retired the partition, which revokes every cap on it before a call
+/// still queued fails, or the block driver died
+/// (services/fs/docs/fs-driver-protocol.md § Loss of the block device). The
+/// device is gone for good, so the failure is logged once,
 /// [`device_gone`] turns true, and every later block call fails without a
 /// syscall. A failed call through capabilities that still name their
 /// endpoint, and an error reply, are transient: the caller answers its

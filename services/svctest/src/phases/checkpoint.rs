@@ -14,9 +14,8 @@
 //!   `NOT_QUIESCED`, and procmgr's request gate refuses one without an
 //!   account, one on svctest's own procmgr cap, which is no process handle,
 //!   and a `QUIESCE` on the child's process handle;
-//! - the child's quiesce with a `std::fs::File` open is refused
-//!   `ResourceBusy`, and once the file is closed the fs release handler, the
-//!   runtime's own thread, does not refuse it;
+//! - the child's quiesce with a `std::fs::File` open is refused `ResourceBusy`,
+//!   and once the file is closed it goes through;
 //! - a checkpoint of the child quiesced with no time bound
 //!   (`Duration::MAX`) is complete, memmgr reports its object marked a
 //!   checkpoint (`OBJECT_READ`), its header marks it a checkpoint, and its section holds the child's bootstrap layout: two

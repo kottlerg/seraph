@@ -3,17 +3,26 @@
 
 // core/ktest/src/unit/sent_payer.rs
 
-//! What a server pays for a capability a client sends it.
+//! What a capability a client sends costs the server that receives and deletes
+//! it.
+//!
+//! A client chooses how many threads wait on an endpoint it sends, and how much
+//! an object it sends holds. The receive that takes the capability and the
+//! delete that drops the object's last reference each cost the server the same
+//! whatever the client chose (core/kernel/docs/capability-internals.md
+//! § Teardown). The case is the server: every capability reaches it in a queued
+//! call, and it times that receive and its delete with one and with many
+//! waiters, capabilities, observers and mappings.
 
 use syscall::{
     cap_bind_death, cap_copy, cap_create_aspace, cap_create_cspace, cap_create_endpoint,
-    cap_create_notification, cap_create_thread, cap_delete, cap_derive, cap_move,
+    cap_create_notification, cap_create_thread, cap_delete, cap_derive, cap_info, cap_move,
     event_queue_create_observed, mmio_map, pool_donate, thread_exit, thread_set_affinity,
     thread_sleep,
 };
 use syscall_abi::{
-    CSPACE_IPC_RECV_RESERVE, PAGE_SIZE, RIGHTS_ALL, RIGHTS_EP_RECEIVE, RIGHTS_EP_SEND_GRANT,
-    SYS_IPC_CALL, SYS_IPC_RECV, ipc_call_count_arg,
+    CAP_INFO_MEMORY_AVAILABLE, CSPACE_IPC_RECV_RESERVE, PAGE_SIZE, RIGHTS_ALL, RIGHTS_EP_RECEIVE,
+    RIGHTS_EP_SEND_GRANT, SYS_IPC_CALL, SYS_IPC_RECV, ipc_call_count_arg,
 };
 
 use super::locked_windows::{CALL_LABEL, Waiters};
@@ -22,14 +31,114 @@ use super::teardown_windows::{Owned, mmio_arena_pages, probe_page_cap};
 use crate::spawn::{ArgBlock, child_args, configure_and_start_thread, wait_until_exited};
 use crate::{ChildStack, TestContext, TestResult};
 
+/// Threads parked on the endpoint in the round that has many.
+const WAITERS_MANY: u32 = 512;
+/// Capabilities, observers or observer nodes of the object in the round that
+/// has many.
+const HELD_MANY: u32 = 16_384;
+/// Mappings of the `Mmio` object in the round that has many.
+const MAPPINGS_MANY: u32 = 1024;
+/// Rounds of each size; the least cost of each step counts, so a round the
+/// host interrupted does not.
 const ROUNDS: u32 = 4;
+/// How many times a step may cost with many what it costs with one. A step
+/// that pays for what the client sized costs at least ten times as much, and
+/// one that does not at most twice.
+const MAX_RATIO: u64 = 4;
+/// The CPU the case's thread is pinned to, whose cycle counter it reads.
 const CASE_CPU: u32 = 0;
+/// Base of the mappings in the fresh address space of the `Mmio` path, inside
+/// every paging mode's user range; no thread runs in it.
 const SPACE_VA: u64 = 0x8_0000_0000;
+
+/// What one capability cost the server, in cycles of the case's CPU.
+#[derive(Clone, Copy)]
+struct Costs
+{
+    /// The receive that took it from a queued call.
+    receive: u64,
+    /// The delete of it.
+    delete: u64,
+}
+
+impl Costs
+{
+    /// Whether either step cost more than [`MAX_RATIO`] times what it cost in
+    /// `one`.
+    fn outgrow(self, one: Self) -> bool
+    {
+        self.receive > one.receive.saturating_mul(MAX_RATIO)
+            || self.delete > one.delete.saturating_mul(MAX_RATIO)
+    }
+}
+
+/// One thing a client can size: the round that sends it at a size, the size
+/// that is many, and the failure when the server pays for that.
+struct Path
+{
+    name: &'static str,
+    round: fn(&TestContext, u32) -> Result<Costs, &'static str>,
+    many: u32,
+    paid: &'static str,
+}
+
+const PATHS: [Path; 8] = [
+    Path {
+        name: "receivers",
+        round: receivers_of_the_sent,
+        many: WAITERS_MANY,
+        paid: "sent_payer: the server paid for the receivers parked through the capability",
+    },
+    Path {
+        name: "receivers_of_another",
+        round: receivers_of_another,
+        many: WAITERS_MANY,
+        paid: "sent_payer: the server paid for the receivers parked through another capability",
+    },
+    Path {
+        name: "callers",
+        round: callers,
+        many: WAITERS_MANY,
+        paid: "sent_payer: the server paid for the endpoint's queued callers",
+    },
+    Path {
+        name: "cspace_of_copies",
+        round: cspace_of_copies,
+        many: HELD_MANY,
+        paid: "sent_payer: the server paid for the copies a CSpace held",
+    },
+    Path {
+        name: "cspace_of_objects",
+        round: cspace_of_objects,
+        many: HELD_MANY,
+        paid: "sent_payer: the server paid for the objects a CSpace held",
+    },
+    Path {
+        name: "thread_observers",
+        round: observed_thread,
+        many: HELD_MANY,
+        paid: "sent_payer: the server paid for a thread's death observers",
+    },
+    Path {
+        name: "queue_nodes",
+        round: queue_of_nodes,
+        many: HELD_MANY,
+        paid: "sent_payer: the server paid for an event queue's observer nodes",
+    },
+    Path {
+        name: "mmio_mappings",
+        round: mapped_mmio,
+        many: MAPPINGS_MANY,
+        paid: "sent_payer: the server paid for an Mmio object's mappings",
+    },
+];
 
 #[derive(Clone, Copy)]
 struct SenderArgs
 {
+    /// SEND and GRANT on the endpoint the case receives on.
     call: u64,
+    /// The capability the sender sends.
     sent: u64,
 }
 
@@ -37,9 +146,10 @@ static SENDER_ARGS: ArgBlock<SenderArgs, 1> = ArgBlock::new(SenderArgs { call: 0
 static mut SENDER_STACK: ChildStack = ChildStack::ZERO;
 static mut SENDER_PAGE: crate::IpcPage = crate::IpcPage::ZERO;
 
-/// The cost of one path at one size.
-type Cost = fn(&TestContext, u32) -> Result<u64, &'static str>;
-
+/// The receive and the delete of a sent capability cost the server the same
+/// whatever its client sized. Fails if either costs more than [`MAX_RATIO`]
+/// times as much with many waiters, capabilities, observers or mappings as with
+/// one, or if what the client sent is not reclaimed after the delete.
 pub fn pays_a_bounded_cost(ctx: &TestContext) -> TestResult
 {
     thread_set_affinity(ctx.thread_cap, CASE_CPU).map_err(|_| "sent_payer: pin failed")?;
@@ -49,82 +159,58 @@ pub fn pays_a_bounded_cost(ctx: &TestContext) -> TestResult
     result.and(restored)
 }
 
+/// Measure every path before judging any, so a failure's log has them all.
 fn compare(ctx: &TestContext) -> TestResult
 {
-    let paths: [(&str, Cost, &[u32]); 8] = [
-        ("receive_receivers", receive_with_receivers, &[1, 64, 512]),
-        ("delete_receivers", delete_with_receivers, &[1, 64, 512]),
-        ("delete_callers", delete_with_callers, &[1, 64, 512]),
-        (
-            "delete_cspace_copies",
-            delete_cspace_of_copies,
-            &[1, 1024, 16_384],
-        ),
-        (
-            "delete_cspace_objects",
-            delete_cspace_of_objects,
-            &[1, 1024, 16_384],
-        ),
-        (
-            "delete_thread_observers",
-            delete_thread_with_observers,
-            &[1, 1024, 16_384],
-        ),
-        (
-            "delete_queue_nodes",
-            delete_queue_with_nodes,
-            &[1, 1024, 16_384],
-        ),
-        (
-            "delete_mmio_mappings",
-            delete_mmio_with_mappings,
-            &[1, 256, 1024],
-        ),
-    ];
-    for (name, cost, sizes) in paths
+    // The spill chunks of the mappings come from ktest's own arena.
+    pool_donate(
+        ctx.memory_base,
+        ctx.cspace_cap,
+        mmio_arena_pages(u64::from(MAPPINGS_MANY)),
+    )
+    .map_err(|_| "sent_payer: fund ktest's arena failed")?;
+    let mut result = Ok(());
+    for path in &PATHS
     {
-        for &size in sizes
+        let one = least_costs(ctx, path, 1)?;
+        if least_costs(ctx, path, path.many)?.outgrow(one)
         {
-            let mut least = u64::MAX;
-            for _ in 0..ROUNDS
-            {
-                least = least.min(cost(ctx, size)?);
-            }
-            crate::log_args(format_args!(
-                "sent_payer path={name} size={size} cycles={least}"
-            ));
+            result = result.and(Err(path.paid));
         }
     }
-    Ok(())
+    result
 }
 
-fn timed_delete(mut owner: Owned) -> Result<u64, &'static str>
+/// The least costs of [`ROUNDS`] rounds of `path` at `size`, logged.
+fn least_costs(ctx: &TestContext, path: &Path, size: u32) -> Result<Costs, &'static str>
 {
-    let before = cycles();
-    let deleted = cap_delete(owner.0);
-    let took = cycles().wrapping_sub(before);
-    deleted.map_err(|_| "sent_payer: the delete failed")?;
-    owner.take();
-    Ok(took)
+    let mut least = Costs {
+        receive: u64::MAX,
+        delete: u64::MAX,
+    };
+    for _ in 0..ROUNDS
+    {
+        let before = cap_info(ctx.memory_base, CAP_INFO_MEMORY_AVAILABLE)
+            .map_err(|_| "sent_payer: cap_info(MEMORY_AVAILABLE) failed")?;
+        let costs = (path.round)(ctx, size)?;
+        least.receive = least.receive.min(costs.receive);
+        least.delete = least.delete.min(costs.delete);
+        // The reclaim may follow the delete's return; the next round starts
+        // once it is over.
+        crate::spawn::wait_memory_baseline(ctx.memory_base, before, crate::scaled_polls(2000))?;
+    }
+    crate::log_args(format_args!(
+        "sent_payer path={} size={size} receive={} delete={} (cycles)",
+        path.name, least.receive, least.delete
+    ));
+    Ok(least)
 }
 
-fn endpoint(ctx: &TestContext) -> Result<Owned, &'static str>
-{
-    cap_create_endpoint(ctx.memory_base)
-        .map(Owned)
-        .map_err(|_| "sent_payer: create an endpoint failed")
-}
-
-fn receivers(ctx: &TestContext, ep: u64, count: u32) -> Result<Waiters, &'static str>
-{
-    Waiters::new(ctx, [SYS_IPC_RECV, ep, 0, 0, 0, 0, 0], count as usize)
-}
-
-fn receive_with_receivers(ctx: &TestContext, count: u32) -> Result<u64, &'static str>
+/// Receive `sent` from a sender thread's queued call: the cycles of the
+/// receive, and the capability received.
+fn deliver(ctx: &TestContext, mut sent: Owned) -> Result<(u64, Owned), &'static str>
 {
     let carrier = endpoint(ctx)?;
-    let mut sent = endpoint(ctx)?;
-    let waiters = receivers(ctx, sent.0, count)?;
     let call = Owned(
         cap_derive(carrier.0, RIGHTS_EP_SEND_GRANT)
             .map_err(|_| "sent_payer: derive the send capability failed")?,
@@ -134,7 +220,8 @@ fn receive_with_receivers(ctx: &TestContext, count: u32) -> Result<u64, &'static
         cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, page)
             .map_err(|_| "sent_payer: create the sender failed")?,
     );
-    // SAFETY: this round's sender has not been started and the last round's has exited.
+    // SAFETY: this delivery's sender has not been started, and the last one's
+    // has exited.
     let arg = unsafe {
         SENDER_ARGS.publish(
             0,
@@ -149,13 +236,33 @@ fn receive_with_receivers(ctx: &TestContext, count: u32) -> Result<u64, &'static
     // SAFETY: the stack is this case's own, on which no other live thread runs.
     unsafe { configure_and_start_thread(sender.0, sender_entry, stack_top, arg) }?;
     let (took, received) = receive_queued(ctx, carrier.0)?;
-    let _received = Owned(received);
+    let received = Owned(received);
     sent.take();
     wait_until_exited(sender.0, crate::scaled_polls(2000))?;
-    waiters.await_exits()?;
+    Ok((took, received))
+}
+
+/// Receive `sent` and delete it at once.
+fn deliver_and_delete(ctx: &TestContext, sent: Owned) -> Result<Costs, &'static str>
+{
+    let (receive, received) = deliver(ctx, sent)?;
+    let delete = timed_delete(received)?;
+    Ok(Costs { receive, delete })
+}
+
+/// Delete `cap`: the cycles of the call.
+fn timed_delete(mut cap: Owned) -> Result<u64, &'static str>
+{
+    let before = cycles();
+    let deleted = cap_delete(cap.0);
+    let took = cycles().wrapping_sub(before);
+    deleted.map_err(|_| "sent_payer: the delete failed")?;
+    cap.take();
     Ok(took)
 }
 
+/// Take the sender's call once it is queued: the cycles of the receive that
+/// took it, and the capability it carried.
 fn receive_queued(ctx: &TestContext, ep: u64) -> Result<(u64, u64), &'static str>
 {
     for _ in 0..crate::scaled_bound(1000)
@@ -187,6 +294,7 @@ fn receive_queued(ctx: &TestContext, ep: u64) -> Result<(u64, u64), &'static str
     Err("sent_payer: the sender's call never queued")
 }
 
+/// The sender: sends its capability in one call.
 extern "C" fn sender_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry the case published for this thread.
@@ -195,6 +303,7 @@ extern "C" fn sender_entry(arg: u64) -> !
     thread_exit()
 }
 
+/// The sender's call. Its outcome shows in what the case receives.
 #[inline(never)]
 fn send(args: SenderArgs)
 {
@@ -204,20 +313,53 @@ fn send(args: SenderArgs)
     let _ = unsafe { ipc::ipc_call(args.call, &msg, buf) };
 }
 
-fn delete_with_receivers(ctx: &TestContext, count: u32) -> Result<u64, &'static str>
+/// An endpoint in ktest's own `CSpace`.
+fn endpoint(ctx: &TestContext) -> Result<Owned, &'static str>
 {
-    let ep = endpoint(ctx)?;
-    let waiters = receivers(ctx, ep.0, count)?;
-    let took = timed_delete(ep)?;
-    waiters.await_exits()?;
-    Ok(took)
+    cap_create_endpoint(ctx.memory_base)
+        .map(Owned)
+        .map_err(|_| "sent_payer: create an endpoint failed")
 }
 
-fn delete_with_callers(ctx: &TestContext, count: u32) -> Result<u64, &'static str>
+/// `count` threads parked in a receive through `ep`.
+fn receivers(ctx: &TestContext, ep: u64, count: u32) -> Result<Waiters, &'static str>
 {
-    let ep = endpoint(ctx)?;
+    Waiters::new(ctx, [SYS_IPC_RECV, ep, 0, 0, 0, 0, 0], count as usize)
+}
+
+/// A Receive capability through which `count` threads wait.
+fn receivers_of_the_sent(ctx: &TestContext, count: u32) -> Result<Costs, &'static str>
+{
+    let sent = endpoint(ctx)?;
+    let waiters = receivers(ctx, sent.0, count)?;
+    let costs = deliver_and_delete(ctx, sent)?;
+    waiters.await_exits()?;
+    Ok(costs)
+}
+
+/// A Receive capability of an endpoint on which `count` threads wait through
+/// another one, which the client keeps.
+fn receivers_of_another(ctx: &TestContext, count: u32) -> Result<Costs, &'static str>
+{
+    let kept = endpoint(ctx)?;
+    let sent = Owned(
+        cap_derive(kept.0, RIGHTS_ALL)
+            .map_err(|_| "sent_payer: derive the sent capability failed")?,
+    );
+    let (receive, received) = deliver(ctx, sent)?;
+    let waiters = receivers(ctx, kept.0, count)?;
+    let delete = timed_delete(received)?;
+    drop(kept);
+    waiters.await_exits()?;
+    Ok(Costs { receive, delete })
+}
+
+/// The one Receive capability of an endpoint on which `count` callers wait.
+fn callers(ctx: &TestContext, count: u32) -> Result<Costs, &'static str>
+{
+    let sent = endpoint(ctx)?;
     let send_only = Owned(
-        cap_derive(ep.0, RIGHTS_ALL & !RIGHTS_EP_RECEIVE)
+        cap_derive(sent.0, RIGHTS_ALL & !RIGHTS_EP_RECEIVE)
             .map_err(|_| "sent_payer: derive the send capability failed")?,
     );
     let call = [
@@ -230,11 +372,12 @@ fn delete_with_callers(ctx: &TestContext, count: u32) -> Result<u64, &'static st
         0,
     ];
     let waiters = Waiters::new(ctx, call, count as usize)?;
-    let took = timed_delete(ep)?;
+    let costs = deliver_and_delete(ctx, sent)?;
     waiters.await_exits()?;
-    Ok(took)
+    Ok(costs)
 }
 
+/// A `CSpace` with room for `slots` capabilities.
 fn cspace(ctx: &TestContext, slots: u32) -> Result<Owned, &'static str>
 {
     let slots = u64::from(slots).saturating_add(CSPACE_IPC_RECV_RESERVE);
@@ -244,7 +387,8 @@ fn cspace(ctx: &TestContext, slots: u32) -> Result<Owned, &'static str>
         .map_err(|_| "sent_payer: create a CSpace failed")
 }
 
-fn delete_cspace_of_copies(ctx: &TestContext, count: u32) -> Result<u64, &'static str>
+/// A `CSpace` that holds `count` copies of one capability.
+fn cspace_of_copies(ctx: &TestContext, count: u32) -> Result<Costs, &'static str>
 {
     let root = Owned(
         cap_create_notification(ctx.memory_base)
@@ -255,10 +399,11 @@ fn delete_cspace_of_copies(ctx: &TestContext, count: u32) -> Result<u64, &'stati
     {
         cap_copy(root.0, full.0, RIGHTS_ALL).map_err(|_| "sent_payer: copy failed")?;
     }
-    timed_delete(full)
+    deliver_and_delete(ctx, full)
 }
 
-fn delete_cspace_of_objects(ctx: &TestContext, count: u32) -> Result<u64, &'static str>
+/// A `CSpace` that holds the only capabilities to `count` endpoints.
+fn cspace_of_objects(ctx: &TestContext, count: u32) -> Result<Costs, &'static str>
 {
     let full = cspace(ctx, count)?;
     for _ in 0..count
@@ -267,10 +412,19 @@ fn delete_cspace_of_objects(ctx: &TestContext, count: u32) -> Result<u64, &'stat
         cap_move(object.0, full.0).map_err(|_| "sent_payer: move an endpoint failed")?;
         object.take();
     }
-    timed_delete(full)
+    deliver_and_delete(ctx, full)
 }
 
-fn delete_thread_with_observers(ctx: &TestContext, count: u32) -> Result<u64, &'static str>
+/// An event queue with room for `nodes` death observers.
+fn observed_queue(ctx: &TestContext, nodes: u32) -> Result<Owned, &'static str>
+{
+    event_queue_create_observed(ctx.memory_base, 1, nodes)
+        .map(Owned)
+        .map_err(|_| "sent_payer: create an event queue failed")
+}
+
+/// A thread, never started, whose death `count` observers wait for.
+fn observed_thread(ctx: &TestContext, count: u32) -> Result<Costs, &'static str>
 {
     let queue = observed_queue(ctx, count)?;
     let thread = Owned(
@@ -282,26 +436,19 @@ fn delete_thread_with_observers(ctx: &TestContext, count: u32) -> Result<u64, &'
         cap_bind_death(thread.0, queue.0, correlator)
             .map_err(|_| "sent_payer: bind an observer failed")?;
     }
-    timed_delete(thread)
+    deliver_and_delete(ctx, thread)
 }
 
-fn observed_queue(ctx: &TestContext, nodes: u32) -> Result<Owned, &'static str>
+/// An event queue with `count` observer nodes, none bound.
+fn queue_of_nodes(ctx: &TestContext, count: u32) -> Result<Costs, &'static str>
 {
-    event_queue_create_observed(ctx.memory_base, 1, nodes)
-        .map(Owned)
-        .map_err(|_| "sent_payer: create an event queue failed")
+    deliver_and_delete(ctx, observed_queue(ctx, count)?)
 }
 
-fn delete_queue_with_nodes(ctx: &TestContext, count: u32) -> Result<u64, &'static str>
-{
-    timed_delete(observed_queue(ctx, count)?)
-}
-
-fn delete_mmio_with_mappings(ctx: &TestContext, count: u32) -> Result<u64, &'static str>
+/// An `Mmio` object with `count` one-page mappings in a space of its own.
+fn mapped_mmio(ctx: &TestContext, count: u32) -> Result<Costs, &'static str>
 {
     let count = u64::from(count);
-    pool_donate(ctx.memory_base, ctx.cspace_cap, mmio_arena_pages(count))
-        .map_err(|_| "sent_payer: fund ktest's arena failed")?;
     let space = Owned(
         cap_create_aspace(ctx.memory_base, count.div_ceil(512).saturating_add(14))
             .map_err(|_| "sent_payer: create an address space failed")?,
@@ -318,5 +465,5 @@ fn delete_mmio_with_mappings(ctx: &TestContext, count: u32) -> Result<u64, &'sta
         unsafe { mmio_map(space.0, object.0, va, 0) }
             .map_err(|_| "sent_payer: map the Mmio object failed")?;
     }
-    timed_delete(object)
+    deliver_and_delete(ctx, object)
 }

@@ -1991,21 +1991,21 @@ index from ids to records, at most 8 bytes per live session or open, which halve
 page tables that map session pages into fatfs stay at the most pages mapped at once, at most 8 bytes
 per page. fatfs refuses an open made without a session, so a client can make fatfs spend only these
 slots and index entries, each beside a record the client's node pays for. The stores of fatfs that
-grow with what its clients do, that index, its node table (48 bytes for each distinct entry walked,
-kept until the entry is removed or renamed) and its cache's pages, lie in one-page grants charged to
-a sub-node of fatfs's own node made without `SUB_NODE_RESERVE`, none on its heap, and the pages that
-grow its `CSpace` for the slots above past what it funds at start are charged there too, so the root
-mount's driver, a reserve node (System reserve, above), draws none of them from the reserve. At
-`CRITICAL` it serves a request while the slots one request takes are free, and refuses it
-`TOO_MANY_OPEN` once they are not. std makes one session for each filesystem driver a process opens
-files on, charged to a sub-node of the process's own node with no max of its own, a design decision:
-the process's node bounds what its sessions charge, and a fixed max would cap the files the process
-can hold open whatever memory its creator granted it
-([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Filesystem sessions). procmgr
-makes one session for each image or `READ_VERIFIED` read, charged to a sub-node of the account the
-read's buffer is granted on with a max of 2 pages, a design decision too: that node is not procmgr's
-own but the creator's, charged once per read, and the pages are the session's record and the one
-lent page procmgr holds at a time
+grow with what its clients do, that index, its node table (36 bytes for each distinct entry walked
+and at most about 16 of key index, kept until the entry is removed or renamed) and its cache's
+pages, lie in one-page grants charged to a sub-node of fatfs's own node made without
+`SUB_NODE_RESERVE`, none on its heap, and the pages that grow its `CSpace` for the slots above past
+what it funds at start are charged there too, so the root mount's driver, a reserve node (System
+reserve, above), draws none of them from the reserve. At `CRITICAL` it serves a request while the
+slots one request takes are free, and refuses it `TOO_MANY_OPEN` once they are not. std makes one
+session for each filesystem driver a process opens files on, charged to a sub-node of the process's
+own node with no max of its own, a design decision: the process's node bounds what its sessions
+charge, and a fixed max would cap the files the process can hold open whatever memory its creator
+granted it ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Filesystem sessions).
+procmgr makes one session for each image or `READ_VERIFIED` read, charged to a sub-node of the
+account the read's buffer is granted on with a max of 2 pages, a design decision too: that node is
+not procmgr's own but the creator's, charged once per read, and the pages are the session's record
+and the one lent page procmgr holds at a time
 ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 13, **Read
 session**).
 

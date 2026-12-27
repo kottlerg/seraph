@@ -20,8 +20,6 @@
 //! at lookup time and indexed into [`NodeTable`], which recycles them
 //! under a generation once their on-disk entry is removed or renamed.
 
-use std::hash::RandomState;
-
 use fat_parse::node_slab::{self, NodeSlab, Record};
 
 use crate::alloc::FatError;
@@ -65,16 +63,6 @@ pub struct FatNode
     /// (LBA 0 is the BPB, never a directory sector); the dispatch
     /// rejects mutation requests against such nodes.
     pub loc: DirEntryLocation,
-}
-
-/// The on-disk slot that identifies a node: `(sector_lba, offset_in_sector)`
-/// of its 8.3 entry. Two distinct entries never share one, and repeated walks
-/// of one file always rediscover it, so it keys the node table's dedupe.
-type NodeKey = (u32, usize);
-
-fn node_key(loc: DirEntryLocation) -> NodeKey
-{
-    (loc.sector_lba, loc.offset_in_sector)
 }
 
 /// A node in the table's pages: its cluster and size in one word, its kind,
@@ -153,10 +141,10 @@ impl Record for FatNode
 /// (services/memmgr/docs/memory-pool.md § Distribution policy).
 pub struct NodeTable
 {
-    /// Keyed per process with std's `RandomState`, a secret from the
-    /// kernel's random source, since whoever wrote the disk chooses the keys
-    /// (`fat_parse::node_slab` module docs).
-    slab: NodeSlab<NodeKey, FatNode, RandomState, ChargedPages>,
+    /// Keyed by the on-disk slot of a node's 8.3 entry
+    /// ([`DirEntryLocation::key`]). Two distinct entries never share one, and
+    /// repeated walks of one file always rediscover it.
+    slab: NodeSlab<FatNode, ChargedPages>,
     /// The node [`Self::invalidate_for_loc`] last freed, whose opens the
     /// dispatching thread releases under the open-file table's lock after the
     /// request. One request frees at most one node (its `FS_REMOVE` or
@@ -171,7 +159,7 @@ impl NodeTable
     pub fn new(pages: ChargedPages) -> Self
     {
         Self {
-            slab: NodeSlab::new(RandomState::new(), pages),
+            slab: NodeSlab::new(pages),
             orphaned_node: None,
         }
     }
@@ -223,7 +211,7 @@ impl NodeTable
     /// the slot has none. `None` when the table cannot grow.
     fn alloc(&mut self, node: FatNode) -> Option<NodeId>
     {
-        let raw = self.slab.acquire(node_key(node.loc), || node)?;
+        let raw = self.slab.acquire(node.loc.key(), || node)?;
         NodeId::new(raw)
     }
 
@@ -234,9 +222,9 @@ impl NodeTable
     /// node's id is kept for [`Self::take_orphaned_node`].
     pub fn invalidate_for_loc(&mut self, loc: DirEntryLocation)
     {
-        let key = node_key(loc);
-        let id = self.slab.id_of(&key).and_then(NodeId::new);
-        if self.slab.remove_key(&key).is_some()
+        let key = loc.key();
+        let id = self.slab.id_of(key).and_then(NodeId::new);
+        if self.slab.remove_key(key).is_some()
             && let Some(id) = id
         {
             debug_assert!(

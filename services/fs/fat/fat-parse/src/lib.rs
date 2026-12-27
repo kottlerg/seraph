@@ -22,7 +22,8 @@
 //! [`run_pages`]), encodes
 //! long names ([`encode_lfn`]) and packs their slots ([`pack_lfn_slot`]), picks
 //! short-name numeric tails ([`TailSet`]), and keeps the node table's
-//! recycling identifiers ([`node_slab::NodeSlab`]), whose tables lie in pages
+//! recycling identifiers ([`node_slab::NodeSlab`]) and its index from an
+//! on-disk slot to a node ([`key_index::KeyIndex`]), whose tables lie in pages
 //! the caller grants (`fs_session::paged::PagedWords`), and picks the
 //! page cache's eviction victim ([`lru_victim`]) and the idle pages it keeps
 //! when it gives the others back ([`keep_most_recent`]), and its index from a
@@ -45,6 +46,7 @@ use core::num::{NonZeroU8, NonZeroU32, NonZeroU64};
 pub mod dir_walk;
 mod error;
 pub mod file_write;
+pub mod key_index;
 pub mod labels;
 pub mod node_slab;
 pub mod page_index;

@@ -357,6 +357,47 @@ pub enum Unregistered
     Full,
 }
 
+/// Whether the end queue of an interface just registered is in the wait set
+/// ([`watch_end_queue`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Watched
+{
+    /// It is: the interface's end wakes a thread.
+    Added,
+    /// It is not, and no source of it is left: the interface ended meanwhile.
+    Ended,
+    /// The set refused it, the interface still registered.
+    Refused,
+}
+
+/// Put the end queue of an interface the caller registered and pinned
+/// ([`Tables::register_pinned`]) into the wait set, under the lock the set's
+/// members change under, which the caller holds throughout: `add` puts it in
+/// and says whether the set took it, `live` whether the interface is still
+/// registered, and `remove` takes it out.
+///
+/// A thread that ends the interface retires it first and then takes its queue
+/// out under the same lock. One that came before `add` found no member to
+/// take out, so `live` is read after it; one that retires the interface later
+/// finds the member.
+pub fn watch_end_queue(
+    add: impl FnOnce() -> bool,
+    live: impl FnOnce() -> bool,
+    remove: impl FnOnce(),
+) -> Watched
+{
+    if !add()
+    {
+        return Watched::Refused;
+    }
+    if live()
+    {
+        return Watched::Added;
+    }
+    remove();
+    Watched::Ended
+}
+
 /// A request that holds a place while it is served ([`Tables::admit`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Flight
@@ -597,6 +638,20 @@ impl Tables
         self.interfaces
             .insert(interface)
             .map_err(|_| Unregistered::Full)
+    }
+
+    /// [`Self::register`], the slot pinned for the caller too: its key and the
+    /// slot, whose entry the caller may use until it gives the pin up
+    /// ([`Slots::unpin`]), though another thread ends the interface meanwhile.
+    ///
+    /// # Errors
+    /// As [`Self::register`].
+    pub fn register_pinned(&mut self, interface: Interface) -> Result<(u64, usize), Unregistered>
+    {
+        let key = self.register(interface)?;
+        // A slot just filled is live and has no other pin.
+        let slot = self.interfaces.pin(key).ok_or(Unregistered::Full)?;
+        Ok((key, slot))
     }
 
     /// Take a place for `flight`, a request that waits on another process:
@@ -1441,6 +1496,91 @@ mod tests
     // Defect caught: an interface without the console right taking the last
     // free slots, so a local-console login is refused when the table cannot
     // grow.
+    // Defect caught: an end queue left in the wait set, with no capability to
+    // take it out by, when a thread ends the interface between its insert in
+    // the table and its queue's entry in the set; or a queue whose capability
+    // is given back while the registration still uses it.
+    #[test]
+    fn an_interface_that_ends_while_it_registers_leaves_no_end_queue_behind()
+    {
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum Ends
+        {
+            BeforeTheAdd,
+            BeforeTheCheck,
+            AfterTheCheck,
+            Never,
+        }
+        const QUEUE: u64 = 0x77;
+
+        for ends in [
+            Ends::BeforeTheAdd,
+            Ends::BeforeTheCheck,
+            Ends::AfterTheCheck,
+            Ends::Never,
+        ]
+        {
+            let tables = core::cell::RefCell::new(tables(4).0);
+            let set = core::cell::RefCell::new(Vec::new());
+            let (key, slot) = tables
+                .borrow_mut()
+                .register_pinned(Interface {
+                    end_queue: QUEUE,
+                    ..interface(0x11, 1)
+                })
+                .unwrap();
+            // The ending thread: it retires the interface at once, and takes
+            // the queue out when it gets the set's lock.
+            let retire = || {
+                let pin = tables.borrow_mut().interfaces.retire(key);
+                assert_eq!(pin, Some(slot));
+            };
+            let take_out = || set.borrow_mut().retain(|&q| q != QUEUE);
+            let give_up = || tables.borrow_mut().interfaces.unpin(slot);
+
+            if ends == Ends::BeforeTheAdd
+            {
+                retire();
+                take_out();
+                assert_eq!(give_up(), None, "the registration still holds the queue");
+            }
+            let watched = watch_end_queue(
+                || {
+                    set.borrow_mut().push(QUEUE);
+                    if ends == Ends::BeforeTheCheck
+                    {
+                        retire();
+                    }
+                    true
+                },
+                || tables.borrow().interfaces.get(key).is_some(),
+                take_out,
+            );
+            if ends == Ends::AfterTheCheck
+            {
+                retire();
+            }
+            if matches!(ends, Ends::BeforeTheCheck | Ends::AfterTheCheck)
+            {
+                take_out();
+                assert_eq!(give_up(), None, "the registration still holds the queue");
+            }
+            let expected = match ends
+            {
+                Ends::BeforeTheAdd | Ends::BeforeTheCheck => Watched::Ended,
+                Ends::AfterTheCheck | Ends::Never => Watched::Added,
+            };
+            assert_eq!(watched, expected, "{ends:?}");
+            assert_eq!(set.borrow().is_empty(), ends != Ends::Never, "{ends:?}");
+            let given_back = give_up().map(|i| i.end_queue);
+            let expected = (ends != Ends::Never).then_some(QUEUE);
+            assert_eq!(given_back, expected, "{ends:?}");
+        }
+
+        let refused = watch_end_queue(|| false, || unreachable!(), || unreachable!());
+        assert_eq!(refused, Watched::Refused);
+    }
+
     #[test]
     fn the_console_reserve_is_kept_from_other_interfaces()
     {

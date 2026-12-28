@@ -1523,7 +1523,9 @@ fn should_restart(svc: &mut ServiceEntry, exit_reason: u64, lines: DeathLines) -
     {
         Down::NoPath
     }
-    else if !svc.restart_budget.try_charge(crate::now_ns())
+    else if !svc
+        .restart_budget
+        .try_charge(svc.budget_clock.at(crate::now_ns()))
     {
         Down::BudgetSpent
     }
@@ -1787,17 +1789,23 @@ fn end_down(
 
 /// Release the dead instance ([`release_instance`]), wait for its teardown
 /// ([`await_release`]; past the bound no create is made, a
-/// `CreateStep::Release` failure), create a new process via procmgr, bind its
-/// death observers (its main thread's, and its address space's through procmgr)
-/// under the slot's next instance and its end queue, start it, put it, unless it
+/// `CreateStep::Release` failure), create a new process via procmgr with its end
+/// queue ([`create_process`]), bind its death observers (its main thread's, and
+/// its address space's through procmgr) under the slot's next instance, start it, put it, unless it
 /// is the log sink's, on the stop thread's board (`crate::stop::publish`), and serve its bootstrap
 /// rounds, in which a stop is a death as any other. The observers are bound
 /// before `START_PROCESS`, so no death of the new instance precedes them.
 /// Returns [`Respawn::Started`] on success, and
 /// [`Respawn::DiedInBootstrap`] when the instance dies before its rounds
 /// reach it ([`serve_boot_slots`]); on a failure after the create the new
-/// child is destroyed and the entry holds no instance (`process_handle`,
-/// `thread_cap` and `end_queue` zero), [`Respawn::Failed`].
+/// child is destroyed and the entry holds no instance (`process_handle` and
+/// `thread_cap` zero), [`Respawn::Failed`]. The entry then keeps the failed
+/// child's `end_queue`, bound first after the create ([`create_process`]), so a
+/// further attempt waits for its teardown too; [`permanent_death_outcome`]
+/// releases it when none follows.
+///
+/// The log sink's budget clock ([`ServiceEntry::budget_clock`]) stands still
+/// from the first attempt that failed until the one that starts an instance.
 fn restart_process(
     svc: &mut ServiceEntry,
     ctx: &RestartCtx,
@@ -1806,15 +1814,53 @@ fn restart_process(
     registry: &mut registry::Registry,
 ) -> Respawn
 {
+    let began_ns = crate::now_ns();
+    let respawn = attempt_restart(svc, ctx, slot, recipe, registry);
+    if matches!(recipe, Some(r) if r.log_sink)
+    {
+        match respawn
+        {
+            Respawn::Started | Respawn::DiedInBootstrap(_) =>
+            {
+                svc.budget_clock.attempt_started(began_ns);
+            }
+            Respawn::Failed(_) => svc.budget_clock.attempt_failed(began_ns),
+            Respawn::NotDestroyed(_) =>
+            {}
+        }
+    }
+    respawn
+}
+
+/// Release the dead instance of `svc` and wait for its teardown; the cause of
+/// the failure when it outlasts the bound.
+fn release_previous(svc: &mut ServiceEntry, ctx: &RestartCtx) -> Result<(), CreateCause>
+{
     release_instance(svc, ctx);
     let started_ns = crate::now_ns();
-    if !await_release(svc)
+    if await_release(svc)
     {
-        return Respawn::Failed(CreateCause::since(
-            CreateStep::Release,
-            started_ns,
-            crate::now_ns(),
-        ));
+        return Ok(());
+    }
+    Err(CreateCause::since(
+        CreateStep::Release,
+        started_ns,
+        crate::now_ns(),
+    ))
+}
+
+/// The steps of [`restart_process`].
+fn attempt_restart(
+    svc: &mut ServiceEntry,
+    ctx: &RestartCtx,
+    slot: u32,
+    recipe: Option<&RestartRecipe>,
+    registry: &mut registry::Registry,
+) -> Respawn
+{
+    if let Err(cause) = release_previous(svc, ctx)
+    {
+        return Respawn::Failed(cause);
     }
 
     let started_ns = crate::now_ns();
@@ -1834,17 +1880,14 @@ fn restart_process(
 
     let instance = svc.instance.wrapping_add(1);
     let tag = DeathTag { slot, instance };
-    let Some(end_queue) =
-        bind_instance_observers(ctx, new_thread_cap, process_handle, tag.correlator())
-    else
+    if !bind_death_observers(ctx, new_thread_cap, process_handle, tag.correlator())
     {
         lines.restart_step_failed(svc.name_str(), "death observer bind");
         destroy_partial_child(process_handle, new_thread_cap, ctx.ipc_buf);
         delete_caps(&[node_handle, session_creator]);
         return Respawn::Failed(started());
-    };
+    }
     svc.process_handle = process_handle;
-    svc.end_queue = end_queue;
     svc.thread_cap = new_thread_cap;
     svc.node_handle = node_handle;
     svc.instance = instance;
@@ -1853,7 +1896,6 @@ fn restart_process(
     let fail = |svc: &mut ServiceEntry| {
         destroy_partial_child(process_handle, new_thread_cap, ctx.ipc_buf);
         delete_caps(&[node_handle]);
-        release_end_queue(svc);
         svc.process_handle = 0;
         svc.thread_cap = 0;
         svc.node_handle = 0;
@@ -1887,7 +1929,15 @@ fn restart_process(
     // (`SinkStart::kill_deadline_ns`), every other service's bound.
     let sink = sink_kind.map(|kind| SinkStart::new(kind, ctx.init_logd.get(), created_ns));
     let deadline_ns = round_deadline_ns(created_ns, sink.as_ref());
-    match serve_boot_slots(ctx, child_badge, new_thread_cap, &boot_caps, deadline_ns)
+    let stoppable = (!log_sink).then_some(tag);
+    match serve_boot_slots(
+        ctx,
+        child_badge,
+        new_thread_cap,
+        &boot_caps,
+        deadline_ns,
+        stoppable,
+    )
     {
         Ok(()) =>
         {}
@@ -2117,20 +2167,27 @@ fn failure_line(recipe: Option<&RestartRecipe>) -> FailureLine
 /// Spawn a fresh instance of `svc` via procmgr from its recorded
 /// `vfs_path` ([`create_from_file`]), with the recipe's create
 /// flags, once svcmgr's `CSpace` has headroom for the restart
-/// ([`crate::headroom::hold_for`]; `CreateStep::Headroom` when it has not).
-/// After create, applies the per-service namespace policy recorded at
-/// registration via `CONFIGURE_NAMESPACE`; on its failure the child is
+/// ([`crate::headroom::hold_for`]) and the queue its end is posted to is made
+/// ([`make_end_queue`]); `CreateStep::Headroom` when either is refused, with no
+/// process made. First after the create, procmgr takes the queue
+/// ([`watch_end`]) and the entry its `end_queue`, which held none
+/// ([`await_release`]): whatever step fails from there on, here or in the
+/// caller, the next attempt waits for the destroyed child's teardown. The one
+/// child it does not wait for is one whose queue procmgr refused. Then it
+/// applies the per-service namespace policy recorded at registration via
+/// `CONFIGURE_NAMESPACE`. On a failure after the create the child is
 /// destroyed and its node handle released. The error is the cause of the
 /// failure ([`create_from_file`]), a failure after the create its
 /// `CreateStep::Start`. For the log sink's restart it writes no line of a
 /// failed step of its own or of the create ([`FailureLine::Carried`]).
 fn create_process(
-    svc: &ServiceEntry,
+    svc: &mut ServiceEntry,
     recipe: Option<&RestartRecipe>,
     ctx: &RestartCtx,
 ) -> Result<CreatedProcess, CreateCause>
 {
     let started_ns = crate::now_ns();
+    let failed = |step| CreateCause::since(step, started_ns, crate::now_ns());
     let lines = failure_line(recipe);
     if svc.vfs_path.is_empty()
     {
@@ -2138,21 +2195,17 @@ fn create_process(
         {
             std::os::seraph::log!(warn: "restart {}: no vfs_path", svc.name_str());
         }
-        return Err(CreateCause::since(
-            CreateStep::Prepare,
-            started_ns,
-            crate::now_ns(),
-        ));
+        return Err(failed(CreateStep::Prepare));
     }
     if !crate::headroom::hold_for(recipe.map_or(0, |r| r.seed.len()))
     {
-        return Err(CreateCause::since(
-            CreateStep::Headroom,
-            started_ns,
-            crate::now_ns(),
-        ));
+        return Err(failed(CreateStep::Headroom));
     }
-    let path_str = svc.vfs_path.as_str();
+    let Some(end_queue) = make_end_queue()
+    else
+    {
+        return Err(failed(CreateStep::Headroom));
+    };
     // Replay argv/env from the stored recipe so the respawned child gets the
     // same startup surfaces first launch built. The blobs must outlive the
     // create call — `StartupBlobs` borrows them.
@@ -2176,12 +2229,22 @@ fn create_process(
             )
     });
     let created = create_from_file(
-        path_str,
+        svc.vfs_path.as_str(),
         blobs,
         label_bits,
         (ctx.procmgr_ep, ctx.bootstrap_ep, ctx.ipc_buf),
         lines,
-    )?;
+    )
+    .inspect_err(|_| delete_caps(&[end_queue]))?;
+    if !watch_end(end_queue, created.process_handle, ctx.ipc_buf)
+    {
+        lines.restart_step_failed(svc.name_str(), "end queue bind");
+        delete_caps(&[end_queue]);
+        destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
+        delete_caps(&[created.node_handle, created.session_creator]);
+        return Err(failed(CreateStep::Start));
+    }
+    svc.end_queue = end_queue;
 
     let cwd = recipe.and_then(|r| r.cwd.as_deref());
     let state = recipe.is_some_and(|r| r.state);
@@ -2189,11 +2252,7 @@ fn create_process(
     if !apply_namespace_policy(svc, (cwd, state), child, ctx, lines)
     {
         delete_caps(&[created.node_handle, created.session_creator]);
-        return Err(CreateCause::since(
-            CreateStep::Start,
-            started_ns,
-            crate::now_ns(),
-        ));
+        return Err(failed(CreateStep::Start));
     }
 
     Ok(created)
@@ -2486,58 +2545,58 @@ pub(crate) fn destroy_partial_child(process_handle: u64, thread_cap: u64, ipc_bu
 /// main thread (`thread_cap`), and one on its address space, which procmgr
 /// binds on svcmgr's behalf through `process_handle` ([`bind_fault_observer`]),
 /// so the first terminal fault or process exit of any of its threads reaches
-/// svcmgr; and an end queue of its own ([`observe_end`]). Returns the end queue
-/// when all three are bound. Shared by the launch and restart paths, which call
-/// it before `START_PROCESS`.
-pub(crate) fn bind_instance_observers(
+/// svcmgr. True when both are bound. Shared by the launch and restart paths,
+/// which call it before `START_PROCESS`.
+pub(crate) fn bind_death_observers(
     ctx: &RestartCtx,
     thread_cap: u64,
     process_handle: u64,
     correlator: u64,
-) -> Option<u64>
+) -> bool
 {
-    let bound = ctx.deaths.bind_thread(thread_cap, correlator).is_ok()
-        && bind_fault_observer(&ctx.deaths, process_handle, correlator, ctx.ipc_buf);
-    if bound
-    {
-        observe_end(process_handle, ctx.ipc_buf)
-    }
-    else
-    {
-        None
-    }
+    ctx.deaths.bind_thread(thread_cap, correlator).is_ok()
+        && bind_fault_observer(&ctx.deaths, process_handle, correlator, ctx.ipc_buf)
 }
 
-/// Have procmgr post the end of the process `process_handle` names to a new
-/// queue (`procmgr_labels::OBSERVE`), which a restart waits on
-/// ([`await_release`]). The queue holds the one entry an end is. `None`, the
-/// queue released, when it cannot be made or procmgr does not take it.
+/// A new queue for a process's end ([`watch_end`]), of the one entry an end is;
+/// `None` when memmgr refuses its memory.
+fn make_end_queue() -> Option<u64>
+{
+    std::os::seraph::object_slab_retype(std::os::seraph::event_queue_retype_bytes(1, 0), |slab| {
+        syscall::event_queue_create(slab, 1).ok()
+    })
+}
+
+/// [`watch_end`] with a queue of its own. `None`, the queue released, when it
+/// cannot be made or procmgr does not take it.
 pub(crate) fn observe_end(process_handle: u64, ipc_buf: *mut u64) -> Option<u64>
 {
-    let queue = std::os::seraph::object_slab_retype(
-        std::os::seraph::event_queue_retype_bytes(1, 0),
-        |slab| syscall::event_queue_create(slab, 1).ok(),
-    )?;
-    let observed = syscall::cap_derive(queue, syscall::RIGHTS_EQ_POST).is_ok_and(|post| {
+    let queue = make_end_queue()?;
+    if !watch_end(queue, process_handle, ipc_buf)
+    {
+        let _ = syscall::cap_delete(queue);
+        return None;
+    }
+    Some(queue)
+}
+
+/// Have procmgr post the end of the process `process_handle` names to `queue`
+/// (`procmgr_labels::OBSERVE`), which a restart waits on ([`await_release`]).
+/// False, the queue left to the caller, when procmgr does not take it.
+fn watch_end(queue: u64, process_handle: u64, ipc_buf: *mut u64) -> bool
+{
+    syscall::cap_derive(queue, syscall::RIGHTS_EQ_POST).is_ok_and(|post| {
         let msg = IpcMessage::builder(procmgr_labels::OBSERVE)
             .word(0, 0)
             .cap(post)
             .build();
         // SAFETY: `ipc_buf` is svcmgr's registered IPC buffer.
         let reply = unsafe { ipc::ipc_call(process_handle, &msg, ipc_buf) };
-        if reply.is_err()
-        {
-            // The call did not transfer the copy.
-            let _ = syscall::cap_delete(post);
-        }
+        // The copy is gone whatever the outcome, as in [`bind_fault_observer`]:
+        // a refused transfer leaves it here though the call is answered.
+        let _ = syscall::cap_delete(post);
         reply.is_ok_and(|reply| reply.label == procmgr_errors::SUCCESS)
-    });
-    if !observed
-    {
-        let _ = syscall::cap_delete(queue);
-        return None;
-    }
-    Some(queue)
+    })
 }
 
 /// The exit reason of a service the kernel shows dead in the caps svcmgr holds

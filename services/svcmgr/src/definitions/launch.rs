@@ -28,9 +28,9 @@ use crate::registry_lookup_derived;
 use svcmgr_defs::memory_wait::{CreateCause, CreateFailure};
 
 use crate::restart::{
-    CreatedProcess, FailureLine, RestartCtx, StartupBlobs, bind_instance_observers, caps_death,
+    CreatedProcess, FailureLine, RestartCtx, StartupBlobs, bind_death_observers, caps_death,
     destroy_partial_child, kill_hung_round, mint_core_death_recv, mint_debug_authority,
-    mint_entropy_authority, mint_pmu_authority, mint_stop_authority, start_process,
+    mint_entropy_authority, mint_pmu_authority, mint_stop_authority, observe_end, start_process,
     walk_and_create_from_file,
 };
 
@@ -41,7 +41,7 @@ pub struct Launched
     pub thread_cap: u64,
     pub process_handle: u64,
     /// The queue procmgr posts the child's end to
-    /// (`restart::bind_instance_observers`).
+    /// (`restart::observe_end`).
     pub end_queue: u64,
     /// Persistent service-endpoint source for a `provides = ...` service,
     /// stored on the `ServiceEntry` so restarts re-serve a fresh RECV on
@@ -144,7 +144,11 @@ pub(crate) fn assemble_boot_caps(provided_recv: u64, seeds: Vec<u64>) -> Vec<u64
 /// request ends the serve
 /// instead of holding svcmgr's main thread, and with it every death svcmgr
 /// routes, for good. The read is svcmgr's own `cap_info`, which no other
-/// service answers. Then `deadline_ns`, svcmgr's monotonic time, is read: a
+/// service answers. A child the stop thread stopped reads as alive there until
+/// procmgr tears it down, so for `stoppable`, the tag of a child on the stop
+/// thread's board, the board is asked too (`crate::stop::is_stopped`), and a
+/// stop is a death with `EXIT_KILLED`; `None` for the log sink, which is never
+/// on it. Then `deadline_ns`, svcmgr's monotonic time, is read: a
 /// live child from which no request was received by then ends the serve
 /// ([`RoundEnd::Stopped`]). The deadline covers every round, counted from
 /// the child's `START_PROCESS`: the log sink's kill deadline
@@ -161,8 +165,16 @@ pub(crate) fn serve_boot_slots(
     thread_cap: u64,
     slots: &[u64],
     deadline_ns: u64,
+    stoppable: Option<DeathTag>,
 ) -> Result<(), RoundEnd<()>>
 {
+    let death = || {
+        caps_death(thread_cap, 0).or_else(|| {
+            stoppable
+                .is_some_and(crate::stop::is_stopped)
+                .then_some(syscall_abi::EXIT_KILLED)
+        })
+    };
     let rounds = ipc::bootstrap::slot_round_count(slots.len());
     for (k, packed) in ipc::bootstrap::slot_rounds(slots).enumerate()
     {
@@ -176,7 +188,7 @@ pub(crate) fn serve_boot_slots(
                 packed.caps(),
                 &[packed.presence()],
                 ipc::bootstrap::WATCH_POLL_MS,
-                || caps_death(thread_cap, 0),
+                death,
                 || (crate::now_ns() >= deadline_ns).then_some(()),
             )
         }?;
@@ -665,7 +677,7 @@ fn assemble_provided_boot_caps(
 ///
 /// `bind_target` is the death tag of the service's table slot and first
 /// instance: both death observers are bound on `ctx.deaths` under it before
-/// `START_PROCESS` ([`bind_instance_observers`]), one on the main thread and
+/// `START_PROCESS` ([`bind_death_observers`]), one on the main thread and
 /// one on the address space, so a death of any thread of the service, from
 /// the instant it runs, reaches svcmgr, whatever its `restart` policy. A bind
 /// that fails destroys the child and fails the launch: svcmgr runs no service
@@ -755,12 +767,15 @@ fn launch_created(
     // Bind the death observers BEFORE start_process so any immediate
     // post-start death is captured. Thread is suspended at this
     // point — no userspace code has run yet.
-    let Some(end_queue) = bind_instance_observers(
+    let bound = bind_death_observers(
         ctx,
         created.thread_cap,
         created.process_handle,
         bind_target.correlator(),
-    )
+    );
+    let Some(end_queue) = bound
+        .then(|| observe_end(created.process_handle, ctx.ipc_buf))
+        .flatten()
     else
     {
         std::os::seraph::log!(warn: "launch {}: death observer bind failed", def.name);
@@ -854,6 +869,7 @@ fn start_created(
         created.thread_cap,
         &boot_caps,
         deadline_ns,
+        (!def.log_sink).then_some(bind_target),
     )
     {
         Ok(()) => None,

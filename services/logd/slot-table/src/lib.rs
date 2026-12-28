@@ -1884,6 +1884,26 @@ impl SlotTable
         self.retired.back().map(|r| &r.slot)
     }
 
+    /// The badge of the crash report's slot of the process whose badge is
+    /// `badge` (`ipc::log_labels::crash_report_badge`), which goes with the
+    /// process's: a live one, or one a resync retired before the process's death
+    /// was taken, which [`Self::retire`] gives the death; `None` when the
+    /// process has neither. So a death leaves the recent evictions
+    /// ([`EVICTED_BADGES`]) to the badges that wrote: a crash report written
+    /// after its process's death makes a slot the next resync evicts
+    /// (`logd_codec::resync::resync_key`).
+    #[must_use]
+    pub fn crash_report_of(&self, badge: u64) -> Option<u64>
+    {
+        let report = ipc::log_labels::crash_report_badge(badge);
+        let held = self.slots.contains_key(&report)
+            || self
+                .retired
+                .iter()
+                .any(|r| r.badge == report && r.cause == Eviction::Resync);
+        (logd_codec::resync::resync_key(report).is_some() && held).then_some(report)
+    }
+
     /// The retired slot of `badge`, which holds no live slot, given the cause
     /// of the death `cause` when a resync retired it; `None` for any other.
     fn retired_late(&mut self, badge: u64, cause: Eviction) -> Option<&Slot>
@@ -1982,6 +2002,20 @@ impl SlotTable
             .iter_mut()
             .find(|r| r.badge == badge && r.slot.serial == serial)
             .map(|r| &mut r.slot.identity)
+    }
+
+    /// Give up every ask no answer has come for, as when the thread that asks
+    /// has ended: each live and retired slot that waits on one is unknown.
+    pub fn give_up_asks(&mut self)
+    {
+        let live = self.slots.values_mut();
+        for slot in live.chain(self.retired.iter_mut().map(|r| &mut r.slot))
+        {
+            if matches!(slot.identity, SenderIdentity::Asking { .. })
+            {
+                slot.identity = SenderIdentity::Unknown;
+            }
+        }
     }
 
     /// Every live and retired slot, and every previous slot that holds an
@@ -2563,6 +2597,37 @@ mod tests
         }
     }
 
+    // Defect caught: a slot that reads pending for good once the thread that
+    // asks has ended, or an identity already known that is lost with it.
+    #[test]
+    fn asks_given_up_leave_their_slots_unknown_and_the_others_as_they_were()
+    {
+        let mut table = SlotTable::default();
+        for badge in 0x20..0x23
+        {
+            table.install_history_line(badge, badge, INFO, b"line");
+        }
+        let serials = [0x20, 0x21, 0x22].map(|badge| table.slots[&badge].serial());
+        for (serial, identity) in serials.into_iter().zip([
+            SenderIdentity::Asking { at_us: 5 },
+            SenderIdentity::Asking { at_us: 6 },
+            SenderIdentity::NoApp,
+        ])
+        {
+            *table.identity_by_serial(serial).unwrap().1 = identity;
+        }
+        table.retire(0x20, Eviction::Death { exit_reason: 0 });
+        table.give_up_asks();
+        for (serial, expected) in serials.into_iter().zip([
+            SenderIdentity::Unknown,
+            SenderIdentity::Unknown,
+            SenderIdentity::NoApp,
+        ])
+        {
+            assert_eq!(*table.identity_by_serial(serial).unwrap().1, expected);
+        }
+    }
+
     // Defect caught: the kernel's and logd's own slots, made by
     // `register_name` and filled without a stream message, stayed unasked
     // and read unknown, where a badge that names no process reads none; and
@@ -2802,6 +2867,35 @@ mod tests
             table.retire(badge, death).is_none(),
             "one death is one line"
         );
+    }
+
+    // Defect caught: a crash report's slot that a resync retired with its
+    // process's, left as the resync's when the process's death came, so
+    // `QUERY_SLOTS` never reported it ended by the death; or a death that
+    // enters a crash report nobody wrote among the recent evictions.
+    #[test]
+    fn a_death_after_the_resync_reaches_the_crash_report_s_slot_too()
+    {
+        use ipc::log_badges::LOG_BADGE_FIRST_CHILD;
+
+        let badge = LOG_BADGE_FIRST_CHILD;
+        let report = ipc::log_labels::crash_report_badge(badge);
+        let death = Eviction::Death { exit_reason: 7 };
+        let mut table = SlotTable::default();
+        assert_eq!(table.crash_report_of(badge), None);
+        table.install_history_line(badge, 0, INFO, b"line");
+        assert_eq!(table.crash_report_of(badge), None);
+        table.install_history_line(report, 1, INFO, b"crash");
+        assert_eq!(table.crash_report_of(badge), Some(report));
+        table.retire(badge, Eviction::Resync);
+        table.retire(report, Eviction::Resync);
+
+        assert!(table.retire(badge, death).is_some());
+        assert_eq!(table.crash_report_of(badge), Some(report));
+        assert!(table.retire(report, death).is_some());
+        assert!(table.retired.iter().all(|r| r.cause == death));
+        assert_eq!(table.retired.len(), 2);
+        assert_eq!(table.crash_report_of(badge), None);
     }
 
     // Defect caught: a dead process's log capability, still held by another,

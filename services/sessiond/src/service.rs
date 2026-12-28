@@ -24,7 +24,8 @@ use ipc::{IpcMessage, procmgr_labels, sessiond_labels as sl, vfsd_errors};
 use sessiond_config::launch::{Budget, LeaderCreate};
 use sessiond_config::profile::{Administration, LogScope, OnExit, Restart, Start};
 use sessiond_table::{
-    HangUp, Hung, Interface, OwnerStorage, Refused, Session, Settled, Storage, Tables, Unregistered,
+    HangUp, Hung, Interface, OwnerStorage, Refused, Session, Settled, Storage, Tables,
+    Unregistered, Watched,
 };
 use syscall::DeathEvent;
 use syscall_abi::SyscallError;
@@ -160,34 +161,50 @@ impl Sessiond
             std::os::seraph::log!("holding a registration until its end queue is posted");
             let _ = syscall::event_recv(queue);
         }
-        let registered = self.tables().register(Interface {
+        // Pinned, so that the queue's capability stays while it is used below,
+        // though a wake left over from the slot's last interface has another
+        // thread end this one meanwhile.
+        let registered = self.tables().register_pinned(Interface {
             badge: msg.badge(),
             nonce,
             end_queue: queue,
             console,
             id,
         });
-        let key = match registered
+        let (key, slot) = match registered
         {
-            Ok(key) => key,
+            Ok(registered) => registered,
             Err(Unregistered::Nonce) => return IpcMessage::new(sl::INVALID_ARGUMENT),
             Err(Unregistered::Quota | Unregistered::Full) =>
             {
                 return IpcMessage::new(sl::TABLE_FULL);
             }
         };
-        let slot = sessiond_table::slot_of_key(key);
         let wake = WAKE_INTERFACE.saturating_add(u64::try_from(slot).unwrap_or(0));
         // The entry holds the cap from here on: its last pin deletes it.
         if let Some(cap) = caps.first_mut()
         {
             *cap = 0;
         }
-        if self.deaths().add_member(queue, wake).is_err()
+        let watched = {
+            let deaths = self.deaths();
+            sessiond_table::watch_end_queue(
+                || deaths.add_member(queue, wake).is_ok(),
+                || self.tables().interfaces.get(key).is_some(),
+                || {
+                    let _ = deaths.remove_member(queue);
+                },
+            )
+        };
+        if watched == Watched::Refused
         {
             // An open may have found the interface meanwhile: end it as an
             // interface that ended, its sessions with it.
             self.end_interface(key);
+        }
+        self.release_interface(slot);
+        if watched != Watched::Added
+        {
             return IpcMessage::new(sl::INVALID_ARGUMENT);
         }
         std::os::seraph::log!(

@@ -198,7 +198,7 @@ argument the nonce is an ordinary one.
 | Reply | When |
 |---|---|
 | `SUCCESS` (0) | Registered |
-| `INVALID_ARGUMENT` (5) | A zero nonce, a nonce already registered on the badge, a cap that is not an EventQueue with `RECV`, or a queue the wait set refuses |
+| `INVALID_ARGUMENT` (5) | A zero nonce, a nonce already registered on the badge, a cap that is not an EventQueue with `RECV`, a queue the wait set refuses, or an interface whose end queue held an entry already, so that it ended before the registration was answered |
 | `TABLE_FULL` (4) | The badge has `INTERFACES_PER_BADGE` interfaces, or no slot of the `INTERFACE_MAX` is free to it: a badge without `CONSOLE_AUTHORITY` takes a slot only while the free slots after it cover the `CONSOLE_INTERFACES` slots kept for local consoles that no console interface holds |
 
 ---

@@ -1616,11 +1616,13 @@ Observers; [scheduling-internals.md](scheduling-internals.md#return-work) § Ret
 
 ### Late Ticks
 
-Each CPU's timer interrupt, on entry and before `timer_tick`, reads the clock once, compares it
-with the deadline the previous tick armed, and arms the next (`sched::late_tick::on_tick`: on
-x86-64 the TSC against the TSC-deadline value, or the previous entry plus a period in periodic
-mode; on riscv64 `time` against `stimecmp`). A tick that entered a whole tick period or more past
-its deadline is recorded in a ring of 32 records in the CPU's `CpuDiag`
+Each CPU's timer interrupt, on entry and before `timer_tick`, reads the monotonic clock once,
+compares it with the deadline the previous tick armed, and arms the next
+(`sched::late_tick::on_tick`). The deadline is the previous tick's entry plus a period, a value of
+that clock and not of the counter: the TSC deadline or `stimecmp` holds the counter value it
+converts to, and x86-64's periodic mode, which re-arms in hardware, holds none
+([arch-interface.md](arch-interface.md) § `timer`). A tick that entered a whole tick period or more
+past its deadline is recorded in a ring of 32 records in the CPU's `CpuDiag`
 (`LATE_TICK_RING`): the deadline in microseconds on the `ElapsedUs` clock, the tick's lateness,
 and the host part of it, the part the kernel can prove the guest did not cause. The rest of the
 lateness is the guest's. The lateness and the host part are in microseconds, each saturating at

@@ -123,7 +123,8 @@ services/svctest/
         │                      #   beside a process that fills the slots, and not begun by a
         │                      #   forged reason
         ├── deadline.rs        # The `deadline` fixture: worker cancelled, call deadlines
-        ├── debugger.rs        # The `debugger` fixture: breakpoints, memory, single-step, upcall
+        ├── debugger.rs        # The `debugger` fixture: breakpoints, memory, single-step, upcall;
+        │                      #   a thread held in a call to a server that is held too
         ├── threadchurn.rs     # The `threadchurn` fixture: bounded CSpace-slot growth
         ├── threadstack.rs     # The `threadstack` fixture: stack growth, guard, overflow modes
         ├── pipestress.rs      # The `pipestress` fixture: spawn-drain loop, slot-growth bound,
@@ -445,9 +446,11 @@ concurrent group run at once, each on a thread of its own, and are joined before
 or an IPC error, is logged and svctest exits, leaving the system idle.
 
 A failing phase panics. svctest's targets abort on panic, so nothing unwinds to the runner. Instead,
-`runner::install_failure_hooks` installs two hooks. The panic hook runs after std's default hook
-prints the panic. The allocation-error hook runs when a heap request fails, which aborts without a
-panic; it logs the failed size. The panic hook next puts back the files on the disk that the
+`runner::install_failure_hooks` installs two hooks. Both first let every thread a phase holds
+suspended run on (`suspend::release_all`), since the failure is logged through logd and the files
+are put back through vfsd and the disk's driver. The panic hook then has std's default hook print
+the panic. The allocation-error hook runs when a heap request fails, which aborts without a panic;
+it logs the failed size. The panic hook next puts back the files on the disk that the
 `session_trust` and `machine_config` phases had recorded as changed (`src/put_back.rs`), its calls
 bounded at 5 s in all; the allocation-error hook, which must not allocate, does not. Any other file
 a phase makes stays when the phase fails. Each then logs `SOME TESTS FAILED`, the failure marker of

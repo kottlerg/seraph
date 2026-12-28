@@ -834,9 +834,9 @@ pub(crate) fn kill(authority: u64, process: u64, what: &str)
 }
 
 /// Attach to the process `process`, which must report it on the core path:
-/// its thread caps, its main thread's first, which the caller deletes, and the
-/// reply's `ATTACH_WORD_FLAGS`. `what` names the phase and the process in a
-/// failure.
+/// the caps of all its threads, its main thread's first, which the caller
+/// deletes, and the reply's `ATTACH_WORD_FLAGS`. `what` names the phase and
+/// the process in a failure.
 pub(super) fn attach(authority: u64, process: u64, what: &str) -> (Vec<u64>, u64)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -859,11 +859,13 @@ pub(super) fn attach(authority: u64, process: u64, what: &str) -> (Vec<u64>, u64
         0,
         "{what}: the process is not on the core path (no DECLARE_NO_CORE)"
     );
-    let threads = reply.caps().to_vec();
+    let mut threads = reply.caps().to_vec();
     assert!(
         !threads.is_empty(),
         "{what}: the attach returned no main thread"
     );
+    // A reply carries `ATTACH_THREADS_PAGE` of them.
+    super::vfsd_sessions::list_threads_after(authority, process, &mut threads, what);
     (threads, flags)
 }
 

@@ -10,7 +10,7 @@ touches concurrency in `core/kernel/src/sched/`, `core/kernel/src/ipc/`,
 
 ## Document Boundary
 
-This document is sibling to three kernel-internal docs and supersedes the cross-cutting
+This document is sibling to four kernel-internal docs and supersedes the cross-cutting
 concurrency claims any of them makes:
 
 | Doc | Owns |
@@ -18,6 +18,7 @@ concurrency claims any of them makes:
 | [scheduler.md](scheduler.md) | Scheduling algorithm: priority levels, the strict-priority (RT) and fair classes, FIFO-within-run-queue, time-slice policy, SMT topology preference, hard/soft affinity, idle-thread role, preemption decisions. |
 | [ipc-internals.md](ipc-internals.md) | IPC primitive object layouts, syscall paths (call/reply/recv/send/wait/post), message copy mechanism, recipient wake via `enqueue_and_wake` and the direct switch to a passed thread. |
 | [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) | Per-CPU sleep-list storage and servicing model, the bounded expiry of a timed park and its TCB pin, lifecycle-syscall state-machine table, `dealloc_object(Thread)` cross-CPU drain protocol, the `BlockedOnReply` reply-slot claim protocol (every publisher and claimant of `reply_tcb`). |
+| [wait-protocol.md](wait-protocol.md) | The states of a waiting thread, the events that end a wait, the guarantees of both, and the model the wait code is held to. |
 | **This document** | Lock hierarchy, cross-CPU TCB ownership, wake protocol invariants, BSP boot transient, IPI taxonomy, atomic ordering invariants, ThreadState transition table, process-death and parked-thread protocol. |
 
 Where a sibling doc currently states a cross-cutting concurrency rule, this document is

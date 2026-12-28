@@ -26,6 +26,7 @@ invariants.
 | **This document** | Sleep-list invariants, storage, and per-CPU servicing model (including the bounded expiry of a timed park and its TCB pin); `sys_thread_start` / `sys_exit` / `sys_aspace_exit` state-machine table and the park-cancelling commit (`commit_cancelling_park`); the upcall cancel-and-wake protocol (`cancel_for_upcall`); the address-space hold and release protocol (`hold_space`, `release_space`); `dealloc_object(Thread)` cross-CPU drain protocol; the `BlockedOnReply` reply-slot claim protocol (every publisher and claimant of `reply_tcb`). |
 | [scheduler.md](scheduler.md) | Scheduling algorithm (priority, FIFO, slice, affinity, idle role). |
 | [ipc-internals.md](ipc-internals.md) | IPC primitive object layouts and syscall paths. |
+| [wait-protocol.md](wait-protocol.md) | The states of a waiting thread, the events that end a wait, the guarantees of both, and the model the wait code is held to. |
 
 ---
 

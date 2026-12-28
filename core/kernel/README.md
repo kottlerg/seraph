@@ -36,6 +36,7 @@ core/kernel/
 │   ├── topology.rs             # SMT sibling topology: per-CPU core keys and sibling rings
 │   ├── uaccess.rs              # Fault-recoverable user-memory copies
 │   ├── validate.rs             # Phase 0 boot-info validation
+│   ├── host/                   # Host tests: the arch layer's stand-ins, CPU-step explorer
 │   ├── arch/                   # Architecture-specific implementations
 │   │   ├── mod.rs              # Re-exports the active arch module; declares `nospec`
 │   │   ├── nospec.rs           # Arch-neutral speculation-safe bounds (masks, pointer select)
@@ -135,6 +136,7 @@ core/kernel/
 │   │   ├── fault.rs            # Fault redirection to a thread's fault handler
 │   │   ├── message.rs          # IPC message type: label, data words, cap slots
 │   │   ├── recv_park/          # Endpoint receive queue, per-CPU parked-receiver table, its model
+│   │   ├── source.rs           # The header of every object a thread waits at: lock, waiters, set
 │   │   ├── upcall.rs           # Asynchronous upcalls: post, mask, delivery points
 │   │   └── wait_set.rs         # Wait set: multi-source aggregation
 │   ├── klog/                   # Kernel log
@@ -151,6 +153,7 @@ core/kernel/
 │   │   ├── thread_registry.rs  # Live-thread registry: teardown stops, watchdog walks
 │   │   ├── thread_slot.rs      # Thread retype slot size, from the boot CPU's save area
 │   │   ├── stages.rs           # Stage breakdown of schedule(), the sched-stages feature
+│   │   ├── wait_protocol/      # The wait protocol as one model, and its host tests
 │   │   └── run_queue.rs        # Per-CPU run queues and priority levels
 │   └── syscall/                # Syscall dispatch
 │       ├── mod.rs              # Dispatch; yield/exit/sleep, death-notification binding
@@ -184,7 +187,8 @@ core/kernel/
     ├── scheduler.md            # Scheduler internals and algorithms
     ├── scheduling-internals.md # SMP locking, wake protocol, IPI taxonomy, BSP boot transient
     ├── sched-ipc-redesign.md   # Design rationale: per-TCB sched_lock SMP hotpath redesign (#292)
-    └── thread-lifecycle-and-sleep.md # Lifecycle syscalls, sleep list, dealloc drain protocol
+    ├── thread-lifecycle-and-sleep.md # Lifecycle syscalls, sleep list, dealloc drain protocol
+    └── wait-protocol.md        # How a wait begins and ends: states, events, guarantees, model
 ```
 
 ---
@@ -283,6 +287,8 @@ control blocks, and context switch coordination live here. See
 [`docs/scheduler.md`](docs/scheduler.md) for the scheduling algorithm,
 [`docs/scheduling-internals.md`](docs/scheduling-internals.md) for the SMP
 locking invariants, wake protocol, IPI taxonomy, and BSP boot transient,
+[`docs/wait-protocol.md`](docs/wait-protocol.md) for how a thread's wait begins and
+ends (one event ends it, and leaves one result) and the model the wait code is held to,
 [`docs/sched-ipc-redesign.md`](docs/sched-ipc-redesign.md) for the rationale
 behind the per-TCB scheduler lock on the SMP hot path,
 and [`docs/thread-lifecycle-and-sleep.md`](docs/thread-lifecycle-and-sleep.md)

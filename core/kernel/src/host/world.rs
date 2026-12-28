@@ -9,6 +9,7 @@
 use super::explore::{CPUS, Explorer, Next, Op};
 use crate::sched::thread::ThreadControlBlock;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::any::Any;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -75,6 +76,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T>
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The message of the panic that left `cause`.
+fn message_of(cause: &(dyn Any + Send)) -> String
+{
+    cause
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| cause.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_else(|| "a panic with no message".to_owned())
+}
+
 /// How a run ended.
 #[derive(PartialEq, Eq, Debug)]
 pub enum End
@@ -99,9 +110,9 @@ pub struct World
     end: Mutex<Option<Result<End, String>>>,
     test: Thread,
     /// The timer ticks each CPU has still to take.
-    pub ticks: [AtomicUsize; CPUS],
-    /// The tick the clock shows.
-    pub now: AtomicU64,
+    ticks: [AtomicUsize; CPUS],
+    /// The timer ticks each CPU has taken: its clock.
+    now: [AtomicU64; CPUS],
     /// The objects of the run, for the report: address, length, name.
     names: Mutex<Vec<(usize, usize, String)>>,
     freed: Mutex<Vec<(usize, usize)>>,
@@ -124,13 +135,51 @@ impl World
             end: Mutex::default(),
             test: std::thread::current(),
             ticks: Default::default(),
-            now: AtomicU64::new(0),
+            now: Default::default(),
             names: Mutex::default(),
             freed: Mutex::default(),
         }));
         WORLD.set(Some(world));
-        crate::sched::init_host(u32::try_from(cpus).expect("a few CPUs"));
+        world.begin(&[]);
         world
+    }
+
+    /// Start a run: the per-CPU data as the boot leaves it, no object named or
+    /// freed, every clock at 0, and `ticks` timer ticks for each CPU to take.
+    pub fn begin(&self, ticks: &[usize])
+    {
+        crate::sched::init_host(u32::try_from(self.cpus).expect("a few CPUs"));
+        lock(&self.names).clear();
+        lock(&self.freed).clear();
+        for cpu in 0..CPUS
+        {
+            self.now[cpu].store(0, Ordering::Relaxed);
+            let left = ticks.get(cpu).copied().unwrap_or(0);
+            self.ticks[cpu].store(left, Ordering::Relaxed);
+        }
+    }
+
+    /// Advance the clock of `cpu`, the caller's, by one of its ticks.
+    pub fn take_tick(&self, cpu: usize)
+    {
+        let _ =
+            self.ticks[cpu].try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+        self.now[cpu].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The timer ticks `cpu` has still to take: at least one while its timer
+    /// owes an expiry it could not finish.
+    pub fn ticks_left(&self, cpu: usize) -> usize
+    {
+        self.ticks[cpu]
+            .load(Ordering::Relaxed)
+            .max(usize::from(crate::sched::owes_expiry(cpu)))
+    }
+
+    /// The tick `cpu`'s clock shows.
+    pub fn now(&self, cpu: usize) -> u64
+    {
+        self.now[cpu].load(Ordering::Relaxed)
     }
 
     pub fn explorer(&self) -> MutexGuard<'_, Explorer>
@@ -172,8 +221,7 @@ impl World
     pub fn idle_has_work(&self, cpu: usize) -> bool
     {
         // SAFETY: the world's schedulers live as long as it does.
-        self.ticks[cpu].load(Ordering::Relaxed) > 0
-            || unsafe { crate::sched::scheduler_for(cpu) }.has_queued_thread()
+        self.ticks_left(cpu) > 0 || unsafe { crate::sched::scheduler_for(cpu) }.has_queued_thread()
     }
 
     /// Run `actors` to the end of the run, call `check` on the state they
@@ -182,7 +230,6 @@ impl World
     {
         self.over.store(false, Ordering::Relaxed);
         *lock(&self.end) = None;
-        lock(&self.freed).clear();
         lock(&self.stages).clear();
         let mut hosts: Vec<JoinHandle<()>> = Vec::new();
         for actor in actors
@@ -227,13 +274,12 @@ impl World
             }
             std::thread::park();
         };
-        if end == Ok(End::Quiet)
-            && let Err(cause) = catch_unwind(AssertUnwindSafe(check))
+        let end = match end
         {
-            self.stop(hosts);
-            eprintln!("{}", self.report());
-            resume_unwind(cause);
-        }
+            Ok(End::Quiet) => catch_unwind(AssertUnwindSafe(check)).map_err(|e| message_of(&*e)),
+            Ok(End::Redundant) => Ok(()),
+            Err(message) => Err(message),
+        };
         self.stop(hosts);
         if let Err(message) = end
         {
@@ -279,12 +325,7 @@ impl World
         if let Err(cause) = result
             && !cause.is::<Over>()
         {
-            let message = cause
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| cause.downcast_ref::<&str>().map(|s| (*s).to_owned()))
-                .unwrap_or_else(|| "a kernel thread panicked".to_owned());
-            self.finish(Err(message));
+            self.finish(Err(message_of(&*cause)));
         }
     }
 
@@ -388,12 +429,10 @@ pub fn current_cpu() -> usize
         .map_or(0, |stage| stage.cpu.load(Ordering::Relaxed))
 }
 
-/// The tick the clock shows: 0 with no world.
+/// The tick the calling thread's CPU's clock shows: 0 with no world.
 pub fn now() -> u64
 {
-    WORLD
-        .get()
-        .map_or(0, |world| world.now.load(Ordering::Relaxed))
+    WORLD.get().map_or(0, |world| world.now(current_cpu()))
 }
 
 /// Give this CPU to the host thread of the kernel thread whose saved state is

@@ -12,6 +12,13 @@
 //! (Flanagan and Godefroid, POPL 2005) with sleep sets. A run is replayed from
 //! its start; the stack of [`Node`]s says which CPU took each step, and which
 //! other CPUs have still to be tried there.
+//!
+//! Where even those orders are too many, a number of them is drawn instead
+//! ([`Runs::Drawn`]): each CPU has a random priority, the first that can take a
+//! step takes it, and at a few random steps the CPU that runs falls behind the
+//! others (Burckhardt and others, ASPLOS 2010). A fault that needs few such
+//! steps is met with a chance that depends on the number of steps, not of
+//! orders. The draws are the same every time.
 
 use super::world::{self, World};
 use crate::sync::Spinlock;
@@ -36,8 +43,19 @@ pub enum Kind
     Try,
     /// Reads.
     Load,
+    /// Waits for what another CPU does under a lock, and reads it.
+    Await,
     /// Writes, or reads and writes.
     Store,
+}
+
+impl Kind
+{
+    /// Whether the step changes nothing another CPU can see.
+    fn reads(self) -> bool
+    {
+        matches!(self, Self::Load | Self::Await)
+    }
 }
 
 /// When a pending step may run.
@@ -49,7 +67,8 @@ enum Ready
     Free(usize),
     /// The lock at this address serves this ticket.
     Served(usize, u32),
-    /// Another CPU wrote one of the step's objects at this step or later.
+    /// Another CPU wrote what this one reads, at this event or after it. See
+    /// [`Explorer::next`].
     Written(usize),
     /// The CPU's idle thread has something to do.
     Idle(usize),
@@ -57,13 +76,18 @@ enum Ready
 
 /// The objects one step touches: one, but for a busy-wait that reads several.
 #[derive(Clone, Copy)]
-struct Objects([usize; 4]);
+struct Objects([usize; SEEN]);
+
+/// The most objects one busy-wait reads.
+const SEEN: usize = 16;
 
 impl Objects
 {
     fn one(object: usize) -> Self
     {
-        Self([object, 0, 0, 0])
+        let mut on = [0; SEEN];
+        on[0] = object;
+        Self(on)
     }
 
     fn iter(&self) -> impl Iterator<Item = usize> + '_
@@ -85,7 +109,7 @@ impl Op
 {
     /// A step that conflicts with none: a CPU's start.
     const NONE: Self = Self {
-        on: Objects([0; 4]),
+        on: Objects([0; SEEN]),
         kind: Kind::Load,
         ready: Ready::Always,
     };
@@ -103,17 +127,18 @@ impl Op
     /// Whether the two steps do not commute.
     fn conflicts(&self, other: &Self) -> bool
     {
-        !(self.kind == Kind::Load && other.kind == Kind::Load) && self.meets(other)
+        !(self.kind.reads() && other.kind.reads()) && self.meets(other)
     }
 
     /// Whether the two steps conflict and either may come first. A release and
-    /// a blocking acquire of one lock are ordered by the lock itself.
+    /// a blocking acquire of one lock are ordered by the lock itself, and a
+    /// wait for what a hold does is ordered with the hold's acquire.
     fn races(&self, other: &Self) -> bool
     {
-        use Kind::{Acquire, Release};
+        use Kind::{Acquire, Await, Release};
         !matches!(
             (self.kind, other.kind),
-            (Acquire | Release, Release) | (Release, Acquire)
+            (Acquire | Release | Await, Release) | (Release, Acquire | Await)
         ) && self.conflicts(other)
     }
 }
@@ -193,15 +218,87 @@ pub struct Explorer
     clocks: [Clock; CPUS],
     counts: [u32; CPUS],
     touched: HashMap<usize, Touched>,
-    /// What each CPU read since its last write or busy-wait.
-    reads: [Vec<usize>; CPUS],
-    /// Whether each CPU's last step was a failed or successful `Try`.
-    tried: [bool; CPUS],
+    /// What each CPU read since its last write or turn of a busy-wait, and at
+    /// which event.
+    reads: [Vec<(usize, usize)>; CPUS],
+    /// What each CPU read in its last turn of a busy-wait, with no write since.
+    turn: [Option<Vec<usize>>; CPUS],
     /// The sleep set handed down to the next step node.
     asleep: Vec<(usize, Op)>,
-    /// The locks held: none is, whenever the state is between holds.
-    pub held: usize,
-    pub runs: usize,
+    runs: usize,
+    /// What draws the order of the steps, when they are not all explored.
+    draw: Option<Draw>,
+}
+
+/// The random choices of a drawn run.
+struct Draw
+{
+    /// The state of an xorshift generator.
+    random: u64,
+    /// The CPUs' priorities: the highest that can take a step takes it.
+    priority: [usize; CPUS],
+    /// The steps at which the CPU that would run gets the lowest priority.
+    changes: [usize; Self::CHANGES],
+    /// The most steps a run has taken yet.
+    steps: usize,
+}
+
+impl Draw
+{
+    /// The changes of priority in one run.
+    const CHANGES: usize = 3;
+
+    fn new() -> Self
+    {
+        Self {
+            random: 0x9E37_79B9_7F4A_7C15,
+            priority: [0; CPUS],
+            changes: [0; Self::CHANGES],
+            steps: 64,
+        }
+    }
+
+    fn below(&mut self, n: usize) -> usize
+    {
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 7;
+        self.random ^= self.random << 17;
+        // The high half: the low bits of an xorshift are its weakest.
+        (self.random >> 32) as usize % n
+    }
+
+    /// Draw the priorities and the changes of the next run, after one of
+    /// `steps` steps.
+    fn next_run(&mut self, steps: usize)
+    {
+        self.steps = self.steps.max(steps);
+        self.priority = core::array::from_fn(|cpu| Self::CHANGES + cpu);
+        for cpu in (1..CPUS).rev()
+        {
+            let other = self.below(cpu + 1);
+            self.priority.swap(cpu, other);
+        }
+        self.changes = core::array::from_fn(|_| self.below(self.steps));
+    }
+
+    /// The CPU of `enabled` that takes step number `step`.
+    fn cpu(&mut self, enabled: u8, step: usize) -> usize
+    {
+        let first = |priority: &[usize; CPUS]| {
+            (0..CPUS)
+                .filter(|&c| enabled & bit(c) != 0)
+                .max_by_key(|&c| priority[c])
+                .expect("a CPU can take a step")
+        };
+        for change in 0..Self::CHANGES
+        {
+            if self.changes[change] == step
+            {
+                self.priority[first(&self.priority)] = change;
+            }
+        }
+        first(&self.priority)
+    }
 }
 
 const fn bit(cpu: usize) -> u8
@@ -216,9 +313,15 @@ impl Explorer
     {
         let nodes = std::mem::take(&mut self.nodes);
         let runs = self.runs + 1;
+        let mut draw = self.draw.take();
+        if let Some(draw) = &mut draw
+        {
+            draw.next_run(self.events.len());
+        }
         *self = Self {
             nodes,
             runs,
+            draw,
             ..Self::default()
         };
     }
@@ -283,6 +386,10 @@ impl Explorer
     /// One of `of` ways for the running thread to go on.
     fn choose(&mut self, of: usize) -> usize
     {
+        if let Some(draw) = &mut self.draw
+        {
+            return draw.below(of);
+        }
         let at = self.depth;
         self.depth += 1;
         match self.nodes.get(at)
@@ -317,11 +424,27 @@ impl Explorer
                 // SAFETY: as above.
                 unsafe { &*(lock as *const Spinlock) }.serves(ticket)
             }
-            Ready::Written(since) => self.events[since..]
-                .iter()
-                .any(|e| e.cpu != cpu && (op.on.iter().next().is_none() || e.op.conflicts(op))),
+            Ready::Written(_) => self.wait_is_over(cpu),
             Ready::Idle(cpu) => world.idle_has_work(cpu),
         }
+    }
+
+    /// Whether another CPU wrote what `cpu` waits for in a busy-wait.
+    fn wait_is_over(&self, cpu: usize) -> bool
+    {
+        let Some(op) = &self.pending[cpu]
+        else
+        {
+            return false;
+        };
+        let Ready::Written(since) = op.ready
+        else
+        {
+            return false;
+        };
+        self.events[since..].iter().any(|e| {
+            e.cpu != cpu && matches!(e.op.kind, Kind::Store | Kind::Release) && e.op.meets(op)
+        })
     }
 
     /// Ask for another order wherever `cpu`'s pending step races one already
@@ -351,6 +474,11 @@ impl Explorer
             {
                 bit(cpu)
             }
+            else if op.kind == Kind::Await
+            {
+                // The hold made what the step waits for.
+                0
+            }
             else
             {
                 *enabled
@@ -369,7 +497,7 @@ impl Explorer
         {
             let seen = self.touched.entry(object).or_default();
             join(&mut clock, &seen.writes);
-            if op.kind != Kind::Load
+            if !op.kind.reads()
             {
                 join(&mut clock, &seen.reads);
             }
@@ -377,7 +505,7 @@ impl Explorer
         for object in op.on.iter()
         {
             let seen = self.touched.entry(object).or_default();
-            if op.kind == Kind::Load
+            if op.kind.reads()
             {
                 join(&mut seen.reads, &clock);
             }
@@ -387,14 +515,15 @@ impl Explorer
             }
         }
         self.clocks[cpu] = clock;
-        self.tried[cpu] = op.kind == Kind::Try;
-        if op.kind == Kind::Load
+        if op.kind.reads()
         {
-            self.reads[cpu].extend(op.on.iter());
+            let at = self.events.len();
+            self.reads[cpu].extend(op.on.iter().map(|o| (o, at)));
         }
-        else
+        else if matches!(op.kind, Kind::Store | Kind::Try)
         {
             self.reads[cpu].clear();
+            self.turn[cpu] = None;
         }
         self.events.push(Event {
             cpu,
@@ -405,19 +534,38 @@ impl Explorer
     }
 
     /// Choose the CPU that takes the next step; `running` just asked for one.
+    ///
+    /// Where every order is explored, a run ends as redundant once a busy-wait
+    /// may go on: its last read did nothing but find that it must wait, and that
+    /// read races the write waited for, so another run has the write first. A
+    /// busy-wait nothing ends stays, and the end of the run finds its CPU stuck.
     pub fn next(&mut self, world: &World, running: usize) -> Next
     {
         assert!(
             self.events.len() < STEP_LIMIT,
             "livelock: {STEP_LIMIT} steps without an end"
         );
+        let enabled = (0..CPUS)
+            .filter(|&c| self.may_run(world, c))
+            .fold(0, |m, c| m | bit(c));
+        if let Some(draw) = &mut self.draw
+        {
+            if enabled == 0
+            {
+                return Next::Quiet;
+            }
+            let cpu = draw.cpu(enabled, self.events.len());
+            self.take(cpu, 0);
+            return Next::Cpu(cpu);
+        }
         for cpu in 0..CPUS
         {
             self.ask_for_other_orders(cpu);
         }
-        let enabled = (0..CPUS)
-            .filter(|&c| self.may_run(world, c))
-            .fold(0, |m, c| m | bit(c));
+        if (0..CPUS).any(|c| self.wait_is_over(c))
+        {
+            return Next::Redundant;
+        }
         if enabled == 0
         {
             return Next::Quiet;
@@ -564,48 +712,73 @@ pub fn idle(cpu: usize, queue: &Spinlock)
     let at = core::ptr::from_ref(queue) as usize;
     world::step(|_, _| Op {
         on: Objects::one(at),
-        kind: Kind::Load,
+        kind: Kind::Await,
         ready: Ready::Idle(cpu),
     });
 }
 
-/// One turn of a busy-wait: go on once another CPU has written something this
-/// one read since its last write. After a failed try of a lock it is no step:
-/// the next try is.
+/// One turn of a busy-wait. The first goes on, since the CPU's reads before the
+/// loop are among those it follows. A turn that reads what the one before it
+/// read waits until another CPU writes some of it ([`Explorer::next`]).
 pub fn spin_loop()
 {
     world::step(|explorer, cpu| {
-        if explorer.tried[cpu]
+        let reads = std::mem::take(&mut explorer.reads[cpu]);
+        let since = reads.first().map_or(explorer.events.len(), |&(_, at)| at);
+        let mut read: Vec<usize> = reads.into_iter().map(|(object, _)| object).collect();
+        read.sort_unstable();
+        read.dedup();
+        assert!(read.len() <= SEEN, "a busy-wait reads too much");
+        let mut on = Objects([0; SEEN]);
+        on.0[..read.len()].copy_from_slice(&read);
+        if explorer.turn[cpu].as_ref() != Some(&read)
         {
+            explorer.turn[cpu] = Some(read);
             return Op::NONE;
-        }
-        let mut on = Objects([0; 4]);
-        let mut reads = std::mem::take(&mut explorer.reads[cpu]);
-        reads.sort_unstable();
-        reads.dedup();
-        assert!(reads.len() <= on.0.len(), "a busy-wait reads too much");
-        for (slot, object) in on.0.iter_mut().zip(reads)
-        {
-            *slot = object;
         }
         Op {
             on,
             kind: Kind::Load,
-            ready: Ready::Written(explorer.events.len()),
+            ready: Ready::Written(since),
         }
     });
 }
 
-/// One of `of` ways for the running thread to go on, each explored.
+/// One of `of` ways for the running thread to go on.
 pub fn choose(of: usize) -> usize
 {
     world::with_explorer(|e| e.choose(of)).unwrap_or(0)
 }
 
-/// Run `run` over every order of its CPUs' conflicting steps, and return the
-/// number of runs. `run` sets the world up, runs it, and checks its end.
-pub fn explore(world: &'static World, most: usize, mut run: impl FnMut()) -> usize
+/// How much of a world is explored.
+#[derive(Clone, Copy)]
+pub enum Runs
 {
+    /// Every order of the conflicting steps, in at most this many runs.
+    Every(usize),
+    /// This many runs, drawn.
+    Drawn(usize),
+}
+
+/// Run `run` over the orders of its CPUs' conflicting steps that `runs` asks
+/// for, and return the number of runs. `run` sets the world up, runs it, and
+/// checks its end.
+pub fn explore(world: &'static World, runs: Runs, mut run: impl FnMut()) -> usize
+{
+    let most = match runs
+    {
+        Runs::Every(most) => most,
+        Runs::Drawn(count) =>
+        {
+            world.explorer().draw = Some(Draw::new());
+            for _ in 0..count
+            {
+                world.explorer().restart();
+                run();
+            }
+            return count;
+        }
+    };
     loop
     {
         world.explorer().restart();

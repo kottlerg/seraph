@@ -5222,44 +5222,14 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                 // the binding's lock only when the binding names this state.
                 crate::klog::forget_notification(state);
 
-                // Wake every blocked waiter with its park stamped Interrupted.
-                // Each is claimed under sig.lock, as notification_send claims
-                // (#160), and, as a multi-waiter drain, also woken under it, a
-                // batch at a time (core/kernel/docs/scheduling-internals.md
-                // § Lock Hierarchy rule 5), so a concurrent dealloc(waiter)
-                // BlockedOnNotification unlink (which takes sig.lock and spins
-                // on wake_in_flight) cannot free a TCB before its
-                // enqueue_and_wake commits. No reference is left to park on
-                // the notification through, so no waiter joins meanwhile.
-                {
-                    // SAFETY: state validated non-null; NotificationState live.
-                    let lock = unsafe { &(*state).header.lock };
-                    // SAFETY: the returned flags are passed, through the drain,
-                    // to the `unlock_raw` below.
-                    let mut saved = unsafe { lock.lock_raw() };
-                    // A wait-set member holds no reference on its source:
-                    // detach it, if the set has not, before the free below
-                    // (ipc::wait_set::detach_dying_source).
-                    // SAFETY: state validated non-null and live until its drop
-                    // below; sig.lock is held, and no other lock.
-                    unsafe {
-                        crate::ipc::wait_set::detach_dying_source(crate::ipc::source::Source::of(
-                            state,
-                        ));
-                    }
-                    // SAFETY: state is live (validated above).
-                    let waiters = unsafe { &raw mut (*state).header.waiters };
-                    // SAFETY: sig.lock held with flags `saved`, and no other
-                    // lock; the notification is live until its free below, and
-                    // dealloc_object runs where interrupts may be taken.
-                    unsafe { crate::ipc::interrupt_all_waiters(waiters, lock, &mut saved) };
-                    // SAFETY: state is live, and sig.lock, held, serialises
-                    // the observer.
-                    unsafe { (*state).refresh_observer() };
-                    // SAFETY: `saved` is the flags of the drain's last hold of
-                    // this lock.
-                    unsafe { lock.unlock_raw(saved) };
-                }
+                // A wait-set member holds no reference on its source: the drop
+                // detaches it, if the set has not, before the free below
+                // (ipc::wait_set::detach_dying_source).
+                // It wakes every blocked waiter with its park stamped Interrupted.
+                // SAFETY: state non-null and live, its last reference gone; no
+                // lock is held, and interrupts may be taken (dealloc_object's
+                // preconditions).
+                unsafe { crate::ipc::notification::notification_drop(state) };
             }
 
             debug_assert!(

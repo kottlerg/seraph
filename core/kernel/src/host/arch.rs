@@ -65,6 +65,13 @@ pub unsafe fn save_and_disable_interrupts() -> u64
 /// None: it does nothing.
 pub unsafe fn restore_interrupts(_saved: u64) {}
 
+/// Interrupts are not modelled: a timer interrupt comes where a test asks for
+/// one (`World::take_tick`).
+///
+/// # Safety
+/// None; `unsafe` as the kernel's is.
+pub unsafe fn enable() {}
+
 /// A CPU that waits sees a thread queued on it without a wake-up interrupt.
 ///
 /// # Safety

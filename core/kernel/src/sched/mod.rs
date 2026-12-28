@@ -40,6 +40,8 @@ pub mod thread;
 pub mod thread_registry;
 pub mod thread_slot;
 pub mod turn;
+#[cfg(test)]
+mod wait_protocol;
 
 #[cfg(not(test))]
 use core::mem::MaybeUninit;
@@ -2903,7 +2905,8 @@ const SLEEP_WAKE_BATCH: usize = 64;
 /// and retried at a later tick, and each tick waits in the ticket queue for
 /// one carried expiry only, the one carried longest ([`retry_carried`];
 /// core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants).
-pub(crate) const TIMER_SOURCE_TRIES: u32 = 8;
+/// Two in the host tests, whose exploration runs every number of them.
+pub(crate) const TIMER_SOURCE_TRIES: u32 = if cfg!(test) { 2 } else { 8 };
 
 /// One popped sleep-list entry, as the timer pop snapshotted it under its
 /// list's lock. The expiry dispatches off this snapshot, never the
@@ -3577,6 +3580,18 @@ fn resolve_expiry(
     false
 }
 
+/// Whether CPU `cpu`'s timer owes an expiry it could not finish, which its next
+/// tick tries again.
+#[cfg(test)]
+pub fn owes_expiry(cpu: usize) -> bool
+{
+    // SAFETY: a host test's world has a list for each of its CPUs.
+    let list = unsafe { sleep_list_for(cpu) };
+    // SAFETY: the host threads of a world take turns, and no tick is inside
+    // the queue while another looks.
+    unsafe { &*list.carry.get() }.len() > 0
+}
+
 /// Allocate a thread ID.
 ///
 /// Called during idle thread creation and `SYS_CAP_CREATE_THREAD` (init's TCB
@@ -3959,20 +3974,21 @@ pub unsafe fn init_storage(cpu_count: u32, allocator: &mut BuddyAllocator)
 #[cfg(test)]
 pub fn init_host(cpu_count: u32)
 {
-    fn slab<T>(cpu_count: u32, each: impl Fn() -> T) -> *mut T
-    {
-        let entries: Vec<T> = (0..cpu_count).map(|_| each()).collect();
-        entries.leak().as_mut_ptr()
-    }
-    use core::sync::atomic::Ordering::Release;
+    use crate::host::slab;
+    use core::sync::atomic::Ordering::{Acquire, Release};
     CPU_COUNT.store(cpu_count, Release);
-    let schedulers = slab(cpu_count, PerCpuScheduler::new);
+    let count = cpu_count as usize;
+    let schedulers = slab(SCHEDULERS_PTR.load(Acquire), count, PerCpuScheduler::new);
     SCHEDULERS_PTR.store(schedulers, Release);
-    IDLE_WAKES_PTR.store(slab(cpu_count, idle_wake::IdleWake::new), Release);
-    SLEEP_LISTS_PTR.store(slab(cpu_count, SleepList::new), Release);
-    // SAFETY: every field of a CpuDiag is an atomic, of which zero is a value.
-    let diags = slab(cpu_count, || unsafe { core::mem::zeroed::<CpuDiag>() });
-    crate::percpu::init_host(cpu_count, schedulers, diags);
+    let wakes = slab(
+        IDLE_WAKES_PTR.load(Acquire),
+        count,
+        idle_wake::IdleWake::new,
+    );
+    IDLE_WAKES_PTR.store(wakes, Release);
+    let lists = slab(SLEEP_LISTS_PTR.load(Acquire), count, SleepList::new);
+    SLEEP_LISTS_PTR.store(lists, Release);
+    crate::percpu::init_host(cpu_count, schedulers);
 }
 
 /// Test stub for `init_storage`.
@@ -8212,7 +8228,6 @@ unsafe fn release_wake_pin(tcb: *mut ThreadControlBlock)
 ///
 /// # Safety
 /// As for [`enqueue_and_wake`], with `target.cpu` as `target_cpu`.
-#[cfg(not(test))]
 pub unsafe fn enqueue_and_wake_at(tcb: *mut ThreadControlBlock, target: WakeTarget)
 {
     match target.link
@@ -8262,7 +8277,6 @@ const fn wake_link_of(link: u8) -> WakeLink
 /// linked, or [`link_passed_now`] once it is linked
 /// (core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants, "The
 /// direct switch").
-#[cfg(not(test))]
 #[must_use = "a reserved thread is on no run queue until schedule_passing or link_passed_now \
               settles it"]
 pub struct PassedThread
@@ -8276,7 +8290,6 @@ pub struct PassedThread
     level: u8,
 }
 
-#[cfg(not(test))]
 impl PassedThread
 {
     /// The reserved thread, taken by the [`schedule_passing`] or the
@@ -8322,7 +8335,6 @@ const fn links_front_here(link_cpu: usize, cpu: usize, level: u8) -> bool
 /// mode, with no other `schedule()` between, and opens no interrupt window
 /// until then: it passes it to [`schedule_passing`], or to [`link_passed_now`]
 /// and then yields by [`schedule`].
-#[cfg(not(test))]
 pub unsafe fn wake_passing(tcb: *mut ThreadControlBlock, target: WakeTarget)
 -> Option<PassedThread>
 {
@@ -8774,10 +8786,6 @@ unsafe fn link_woken_at<const LINK: u8, const FAIR_TAIL: bool>(
         unsafe { wake_idle_cpu(target_cpu) };
     }
 }
-
-/// Test stub for `enqueue_and_wake_at` (no-op in test mode).
-#[cfg(test)]
-pub unsafe fn enqueue_and_wake_at(_tcb: *mut ThreadControlBlock, _target: WakeTarget) {}
 
 /// Count in `tcb`'s placement counters the rest of a wake that has just
 /// linked it on another CPU, whose scheduler is `target`, past its move
@@ -10288,7 +10296,6 @@ unsafe fn link_passed(passed: *mut ThreadControlBlock, cpu: usize)
 /// `passed` comes from a [`wake_passing`] of the running thread in this
 /// syscall, with interrupts disabled and no `schedule()` since; no lock is
 /// held.
-#[cfg(not(test))]
 pub unsafe fn link_passed_now(passed: PassedThread)
 {
     let cpu = crate::arch::current::cpu::current_cpu() as usize;
@@ -10601,7 +10608,6 @@ pub unsafe fn schedule(requeue: Requeue)
 /// As for [`schedule`]. `passed` comes from a [`wake_passing`] of the running
 /// thread in this syscall, after its park committed, with interrupts disabled,
 /// no interrupt window opened, and no `schedule()` since.
-#[cfg(not(test))]
 pub unsafe fn schedule_passing(passed: PassedThread)
 {
     let (tcb, level) = passed.into_parts();

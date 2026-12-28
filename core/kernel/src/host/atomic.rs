@@ -7,7 +7,7 @@
 //! exploration. The kernel's names for them are `crate::sync::atomic`.
 
 use super::explore::{Kind, touch};
-use core::sync::atomic::Ordering;
+pub use core::sync::atomic::Ordering;
 
 macro_rules! watched {
     ($name:ident $(<$t:ident>)?, $core:ty, $value:ty, { $($extra:tt)* }) => {
@@ -93,6 +93,17 @@ macro_rules! arithmetic {
         {
             self.step(Kind::Store);
             self.0.fetch_and(v, order)
+        }
+
+        pub fn try_update(
+            &self,
+            success: Ordering,
+            failure: Ordering,
+            f: impl FnMut($value) -> Option<$value>,
+        ) -> Result<$value, $value>
+        {
+            self.step(Kind::Store);
+            self.0.try_update(success, failure, f)
         }
     };
 }

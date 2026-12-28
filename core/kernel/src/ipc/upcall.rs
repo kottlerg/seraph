@@ -248,8 +248,7 @@ pub unsafe fn info(tcb: *mut ThreadControlBlock) -> u64
 ///
 /// # Safety
 /// `tcb` must be the calling CPU's running thread; no lock is held.
-#[cfg(not(test))]
-unsafe fn take(tcb: *mut ThreadControlBlock, point: u64) -> Option<u64>
+pub unsafe fn take(tcb: *mut ThreadControlBlock, point: u64) -> Option<u64>
 {
     // SAFETY: tcb valid; the lock-free check decides nothing, the take
     // re-reads under the sched_lock the post wrote under.

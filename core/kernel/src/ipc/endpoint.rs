@@ -86,7 +86,7 @@ pub struct EndpointState
     /// `Source::is_ready` reads without the lock, Release-stored under it by
     /// [`EndpointState::refresh_send_ready`] at every change of the queue
     /// (core/kernel/docs/ipc-internals.md § Wait Path).
-    pub send_nonempty: core::sync::atomic::AtomicU32,
+    pub send_nonempty: crate::sync::atomic::AtomicU32,
     /// Number of capability slots, in every `CSpace`, that name this endpoint
     /// with the Receive right: raised when such a slot is filled and lowered
     /// when it is freed or its dying `CSpace` releases it
@@ -97,7 +97,7 @@ pub struct EndpointState
     /// reads it under `lock` and fails with `NoReceiver` at zero; the release
     /// that made it zero then drains the queues, or leaves that to the reaper
     /// ([`end_receives`]).
-    pub receivers: core::sync::atomic::AtomicU32,
+    pub receivers: crate::sync::atomic::AtomicU32,
     /// The blocked receivers (servers waiting for a caller).
     pub recv: RecvQueue,
     /// The endpoint's registration with a wait set.
@@ -174,11 +174,11 @@ fn boot_cpu_count() -> usize
 /// `ep` names a live endpoint that `SYS_CAP_CREATE` created, whose
 /// slot is [`retype_bytes`] long, with provenance over the whole slot (the
 /// object's `state` pointer), live for the life of the slice.
-pub unsafe fn hints<'a>(ep: *mut EndpointState) -> &'a [core::sync::atomic::AtomicU8]
+pub unsafe fn hints<'a>(ep: *mut EndpointState) -> &'a [crate::sync::atomic::AtomicU8]
 {
     // SAFETY: the hints start right after the state, inside the slot
     // (contract).
-    let first = unsafe { ep.add(1) }.cast::<core::sync::atomic::AtomicU8>();
+    let first = unsafe { ep.add(1) }.cast::<crate::sync::atomic::AtomicU8>();
     // SAFETY: the slot holds this many bytes after the state, zeroed at
     // creation and from then accessed only as atomics; AtomicU8 has the
     // layout of u8.
@@ -203,11 +203,11 @@ impl EndpointState
     {
         Self {
             header: SourceHeader::new(),
-            send_nonempty: core::sync::atomic::AtomicU32::new(0),
+            send_nonempty: crate::sync::atomic::AtomicU32::new(0),
             recv: RecvQueue::new(),
             link: WaitSetLink::new(),
             recv_round: 0,
-            receivers: core::sync::atomic::AtomicU32::new(0),
+            receivers: crate::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -1200,7 +1200,7 @@ pub unsafe fn endpoint_recv(
 /// `server` is the running thread; interrupts are off.
 unsafe fn park_in_slot(
     ep: *mut EndpointState,
-    hints: &[core::sync::atomic::AtomicU8],
+    hints: &[crate::sync::atomic::AtomicU8],
     cap: NamedCap<'_>,
     server: *mut ThreadControlBlock,
     deadline: u64,
@@ -1479,7 +1479,7 @@ fn recv_parked_of(cpu: usize) -> &'static super::recv_park::RecvParkTable
 #[inline]
 unsafe fn claim_slot_receiver(
     recv: &RecvQueue,
-    hints: &[core::sync::atomic::AtomicU8],
+    hints: &[crate::sync::atomic::AtomicU8],
 ) -> *mut ThreadControlBlock
 {
     if crate::numa::node_count() > 1
@@ -1501,7 +1501,7 @@ unsafe fn claim_slot_receiver(
 #[inline(never)]
 unsafe fn claim_slot_receiver_near(
     recv: &RecvQueue,
-    hints: &[core::sync::atomic::AtomicU8],
+    hints: &[crate::sync::atomic::AtomicU8],
 ) -> *mut ThreadControlBlock
 {
     let cpus = boot_cpu_count();

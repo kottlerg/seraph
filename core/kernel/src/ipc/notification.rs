@@ -21,7 +21,8 @@
 //! `link.observed` follow the lock-free Dekker protocol described on
 //! `link.observed`.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use crate::sync::atomic::AtomicU64;
+use core::sync::atomic::Ordering;
 
 use super::source::{LevelWidth, SourceHeader, SourceShape, WaitSetLink, WaitSource};
 use crate::sched::thread::{IpcThreadState, ThreadControlBlock};
@@ -364,4 +365,42 @@ pub unsafe fn notification_try_wait(sig: *mut NotificationState) -> u64
     // SAFETY: paired with lock_raw above.
     unsafe { sig.header.lock.unlock_raw(saved) };
     bits
+}
+
+/// Interrupt every waiter of a dying notification, and take it out of its wait
+/// set.
+///
+/// # Safety
+/// `sig` must be a valid pointer to a live `NotificationState` whose last
+/// reference is gone. Acquires `sig.lock` internally to claim the waiters; the
+/// caller MUST NOT hold it, or any other lock, and may take interrupts (the
+/// drain opens interrupt windows).
+pub unsafe fn notification_drop(sig: *mut NotificationState)
+{
+    // Claim every waiter under sig.lock, as notification_send claims (#160),
+    // and, as a multi-waiter drain, wake it under the lock too, a batch at a
+    // time (core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 5),
+    // so a concurrent dealloc(waiter) BlockedOnNotification unlink (which takes
+    // sig.lock and spins on wake_in_flight) cannot free a TCB before its
+    // enqueue_and_wake commits. No reference is left to park on the
+    // notification through, so no waiter joins meanwhile.
+    // SAFETY: sig is a valid pointer (contract).
+    let lock = unsafe { &(*sig).header.lock };
+    // SAFETY: the returned flags are passed, through the drain, to the
+    // unlock_raw below.
+    let mut saved = unsafe { lock.lock_raw() };
+    // SAFETY: sig is live until the caller's free, its last reference gone;
+    // sig.lock is held, and no other lock.
+    unsafe {
+        crate::ipc::wait_set::detach_dying_source(crate::ipc::source::Source::of(sig));
+    }
+    // SAFETY: sig is valid (contract).
+    let waiters = unsafe { &raw mut (*sig).header.waiters };
+    // SAFETY: sig.lock held with flags `saved`, and no other lock; sig is live
+    // until the caller's free, and the caller may take interrupts.
+    unsafe { crate::ipc::interrupt_all_waiters(waiters, lock, &mut saved) };
+    // SAFETY: sig is live, and sig.lock, held, serialises the observer.
+    unsafe { (*sig).refresh_observer() };
+    // SAFETY: `saved` is the flags of the drain's last hold of this lock.
+    unsafe { lock.unlock_raw(saved) };
 }

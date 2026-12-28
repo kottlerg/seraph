@@ -111,7 +111,7 @@ pub struct EventQueueState
     /// `Source::is_ready` reads, mutated only under `lock` with Release
     /// ordering (core/kernel/docs/ipc-internals.md § Wait Path). Mirrors
     /// `NotificationState::bits`.
-    pub count: core::sync::atomic::AtomicU32,
+    pub count: crate::sync::atomic::AtomicU32,
     /// Write index into `ring` (next slot to write).
     pub write_idx: u32,
     /// Read index into `ring` (next slot to read).
@@ -183,7 +183,7 @@ impl EventQueueState
             observer_count: 0,
             ring,
             capacity,
-            count: core::sync::atomic::AtomicU32::new(0),
+            count: crate::sync::atomic::AtomicU32::new(0),
             write_idx: 0,
             read_idx: 0,
             link: WaitSetLink::new(),

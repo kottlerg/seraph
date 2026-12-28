@@ -120,10 +120,8 @@ impl Spinlock
         crate::host::before_lock(self);
         // SAFETY: the ticket is waited for at once, below.
         let ticket = unsafe { self.draw_ticket() };
-        // SAFETY: the ticket came from take_ticket on this lock, with
-        // interrupts disabled since; the flags go to the caller, whose
-        // contract is unlock_raw's.
-        unsafe { self.wait_ticket(ticket) }
+        self.wait_served(&ticket);
+        ticket.saved
     }
 
     /// Take the next ticket for the lock without waiting for it, disabling
@@ -223,14 +221,20 @@ impl Spinlock
     )]
     pub unsafe fn wait_ticket(&self, ticket: Ticket) -> u64
     {
-        let Ticket { number, saved } = ticket;
         #[cfg(test)]
-        crate::host::before_serving(self, number);
-        while self.now_serving.load(Ordering::Acquire) != number
+        crate::host::before_serving(self, ticket.number);
+        self.wait_served(&ticket);
+        ticket.saved
+    }
+
+    /// Spin until `ticket`, taken on this lock, is served.
+    #[inline]
+    fn wait_served(&self, ticket: &Ticket)
+    {
+        while self.now_serving.load(Ordering::Acquire) != ticket.number
         {
             core::hint::spin_loop();
         }
-        saved
     }
 
     /// Wait until every ticket taken on the lock before this call has been

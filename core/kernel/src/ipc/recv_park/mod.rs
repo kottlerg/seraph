@@ -89,7 +89,7 @@
 //! claims a live record; the owner alone puts one in transit, and only holders
 //! of the lock of the endpoint it names take one in transit.
 
-use core::sync::atomic::{
+use crate::sync::atomic::{
     AtomicPtr, AtomicU8, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
 };
@@ -1298,7 +1298,7 @@ mod proofs
 #[cfg(test)]
 mod tests
 {
-    use core::sync::atomic::AtomicU8;
+    use crate::sync::atomic::AtomicU8;
 
     use super::{
         InterruptDrain, ParkChoice, RecvParkTable, RecvQueue, Refusal, Settle, WaitQueue,

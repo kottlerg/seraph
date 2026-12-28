@@ -1730,6 +1730,7 @@ pub fn disable() -> bool
 ///
 /// # Safety
 /// Trap vector must be installed before calling.
+#[cfg(not(test))]
 pub unsafe fn enable()
 {
     // SAFETY: csrsi sstatus is a privileged S-mode instruction that sets bit 1
@@ -1741,6 +1742,9 @@ pub unsafe fn enable()
         core::arch::asm!("csrsi sstatus, 0x2", options(nostack, preserves_flags));
     }
 }
+
+#[cfg(test)]
+pub use crate::host::arch::enable;
 
 /// Return `true` if supervisor interrupts are currently enabled.
 pub fn are_enabled() -> bool

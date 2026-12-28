@@ -223,26 +223,12 @@ pub const PERCPU_KERNEL_STACK_FLOOR_OFFSET: usize =
     core::mem::offset_of!(PerCpuData, kernel_stack_floor);
 /// Byte offset of `PerCpuData::scheduler`, GS- or `tp`-relative: the
 /// [`current_scheduler`] inline asm takes it as a `const` operand.
-#[cfg_attr(
-    test,
-    expect(
-        dead_code,
-        reason = "read only by `current_scheduler`, which the host test build does not compile"
-    )
-)]
 pub const PERCPU_SCHEDULER_OFFSET: usize = core::mem::offset_of!(PerCpuData, scheduler);
 /// Byte offset of `PerCpuData::this`, GS- or `tp`-relative: the [`this_cpu`]
 /// inline asm takes it as a `const` operand.
 pub const PERCPU_THIS_OFFSET: usize = core::mem::offset_of!(PerCpuData, this);
 /// Byte offset of `PerCpuData::current`, GS- or `tp`-relative: the
 /// [`current_thread`] inline asm takes it as a `const` operand.
-#[cfg_attr(
-    test,
-    expect(
-        dead_code,
-        reason = "read only by `current_thread`, which the host test build does not compile"
-    )
-)]
 pub const PERCPU_CURRENT_OFFSET: usize = core::mem::offset_of!(PerCpuData, current);
 /// Byte offset of `PerCpuData::diag`, GS- or `tp`-relative: the
 /// `sched::this_cpu_diag` inline asm takes it as a `const` operand.
@@ -604,15 +590,26 @@ unsafe fn init_entries(
 /// The per-CPU data of a host test's machine of `cpu_count` CPUs: what
 /// [`init_storage`], [`init_bsp`] and [`init_ap`] leave behind.
 #[cfg(test)]
-pub fn init_host(cpu_count: u32, schedulers: *const PerCpuScheduler, diags: *const CpuDiag)
+pub fn init_host(cpu_count: u32, schedulers: *const PerCpuScheduler)
 {
-    let entries: Vec<PerCpuData> = (0..cpu_count).map(|_| PerCpuData::new()).collect();
-    let entries = entries.leak().as_mut_ptr();
+    use crate::host::slab;
+    let count = cpu_count as usize;
+    let old = PER_CPU_PTR.load(Ordering::Acquire);
+    // SAFETY: `old` is null or the entries of the world's last run.
+    let diags = unsafe { old.as_ref() }.map_or(core::ptr::null(), |entry| entry.diag);
+    // SAFETY: every field of a CpuDiag is an atomic, of which zero is a value.
+    let diags = slab(diags.cast_mut(), count, || unsafe {
+        core::mem::zeroed::<CpuDiag>()
+    });
+    let entries = slab(old, count, PerCpuData::new);
     // SAFETY: the entries were just made, and the caller's slabs are leaked.
-    unsafe { init_entries(entries, cpu_count as usize, schedulers, diags) };
+    unsafe { init_entries(entries, count, schedulers, diags) };
     PER_CPU_PTR.store(entries, Ordering::Release);
+    let mut ids = 0..cpu_count;
     CPU_APIC_IDS_PTR.store(
-        (0..cpu_count).collect::<Vec<u32>>().leak().as_mut_ptr(),
+        slab(CPU_APIC_IDS_PTR.load(Ordering::Acquire), count, || {
+            ids.next().unwrap_or_default()
+        }),
         Ordering::Release,
     );
     for cpu in 0..cpu_count
@@ -860,7 +857,6 @@ pub unsafe fn set_current_thread(tcb: *mut ThreadControlBlock)
 /// # Safety
 /// `cpu < CPU_COUNT`, [`init_storage`] has run, and `tcb` is the thread
 /// CPU `cpu` runs until its first dispatch, its idle thread.
-#[cfg(not(test))]
 pub unsafe fn init_current_thread(cpu: usize, tcb: *mut ThreadControlBlock)
 {
     let entry = per_cpu_ptr(cpu);

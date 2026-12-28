@@ -827,7 +827,7 @@ fn call_deadline(timeout_ms: u32) -> u64
 /// yield, to the server its wake reserved (`sched::schedule_passing`) or
 /// through `schedule()`. The ordering of [`finish_call`], over a trait so a
 /// host model drives it.
-trait CallFinish
+pub(crate) trait CallFinish
 {
     /// A thread the call's wake reserved (`sched::PassedThread`).
     type Passed;
@@ -876,7 +876,7 @@ trait CallFinish
 /// thread's park committed; `passed` is a reservation of this syscall's wake,
 /// with no `schedule()` since.
 #[inline]
-unsafe fn finish_call<F: CallFinish>(f: &mut F, passed: Option<F::Passed>)
+pub(crate) unsafe fn finish_call<F: CallFinish>(f: &mut F, passed: Option<F::Passed>)
 {
     // SAFETY: this function's contract, which each step's is.
     let last = unsafe { f.release_pin() };
@@ -1805,9 +1805,8 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
 /// contract ([`select_wake_target`](crate::sched::select_wake_target)) holds.
 ///
 /// [`WakeHint::WakerRuns`]: crate::sched::WakeHint::WakerRuns
-#[cfg(not(test))]
 #[inline]
-unsafe fn wake_replied(
+pub(crate) unsafe fn wake_replied(
     caller: *mut crate::sched::thread::ThreadControlBlock,
     server: *mut crate::sched::thread::ThreadControlBlock,
     hint: crate::sched::WakeHint,
@@ -1855,9 +1854,8 @@ unsafe fn wake_replied(
 /// `schedule_passing` with interrupts disabled until then.
 ///
 /// [`WakeHint::Sync`]: crate::sched::WakeHint::Sync
-#[cfg(not(test))]
 #[inline]
-unsafe fn wake_replied_passing(
+pub(crate) unsafe fn wake_replied_passing(
     caller: *mut crate::sched::thread::ThreadControlBlock,
 ) -> Option<crate::sched::PassedThread>
 {

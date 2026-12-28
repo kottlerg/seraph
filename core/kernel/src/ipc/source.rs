@@ -19,7 +19,8 @@
 //! its [`WaitSource`] implementation, and a [`Source`] is a header with its
 //! shape. The wait set works on those alone.
 
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use crate::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
+use core::sync::atomic::Ordering;
 
 use crate::ipc::WaitQueue;
 use crate::ipc::wait_set::WaitSetState;

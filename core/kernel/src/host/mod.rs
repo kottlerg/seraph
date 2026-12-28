@@ -32,7 +32,31 @@ mod explore;
 mod world;
 
 pub use explore::{
-    before_lock, before_look, before_release, before_serving, before_ticket, before_try, choose,
-    explore, idle, spin_loop,
+    Runs, before_lock, before_look, before_release, before_serving, before_ticket, before_try,
+    choose, explore, idle, spin_loop,
 };
 pub use world::{Actor, World, one_cpu, own};
+
+/// The `count` entries of a per-CPU slab of a world, each as `each` makes it:
+/// written over those of the world's last run at `old`, so that an object keeps
+/// its address from run to run, or allocated when `old` is null. Never freed.
+pub fn slab<T>(old: *mut T, count: usize, mut each: impl FnMut() -> T) -> *mut T
+{
+    let entries = if old.is_null()
+    {
+        Vec::with_capacity(count).leak().as_mut_ptr()
+    }
+    else
+    {
+        old
+    };
+    for i in 0..count
+    {
+        // SAFETY: the allocation holds `count` entries.
+        let entry = unsafe { entries.add(i) };
+        // SAFETY: nothing of the last run reads the entry overwritten, and it
+        // owns nothing to drop.
+        unsafe { entry.write(each()) };
+    }
+    entries
+}

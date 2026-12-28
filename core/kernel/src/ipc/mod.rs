@@ -647,7 +647,6 @@ unsafe fn bound_source_lock(
 /// # Safety
 /// `lock` is the lock of a source whose teardown has drained it, so no
 /// binding names it; the caller holds no lock ordered after it.
-#[cfg(not(test))]
 pub(crate) unsafe fn wait_out_bound_tickets(lock: &crate::sync::Spinlock)
 {
     // SAFETY: the caller holds no lock ordered after this one (contract).
@@ -731,9 +730,10 @@ pub(crate) unsafe fn lock_bound_source_bounded(
         {
             break;
         }
+        // A pause, not a wait for another CPU.
         for _ in 0..64
         {
-            crate::sync::spin_loop();
+            core::hint::spin_loop();
         }
     }
     BoundLock::Contended

@@ -42,7 +42,9 @@ use gdb_rsp::target::TARGET_XML_ANNEX;
 use gdbstub::attach::{Procmgr, attach_process};
 use gdbstub::breakpoints;
 use gdbstub::control::{self, Plan, ResumeSelect};
-use gdbstub::session::{self, Idle, Kernel, Page, RegisterAccess, Resumed, Session, Stop};
+use gdbstub::session::{
+    self, Idle, Interrupted, Kernel, Page, RegisterAccess, Resumed, Session, Stop,
+};
 use gdbstub::{regs, signal, stop_signal};
 use ipc::gate::gate;
 use ipc::serial_labels::MESSAGE_BYTES;
@@ -769,13 +771,7 @@ impl Stub
             {
                 // Every thread exited: no stop will come, so the target is
                 // reported gone rather than left running.
-                if let Some(session) = self.session.take()
-                {
-                    session.drop_all(&mut self.sys);
-                }
-                self.send(ipc_buf, |w| {
-                    w.exited(0);
-                });
+                self.report_exit(ipc_buf);
             }
         }
     }
@@ -808,13 +804,7 @@ impl Stub
                 }
                 Some(Idle::Exited) =>
                 {
-                    if let Some(session) = self.session.take()
-                    {
-                        session.drop_all(&mut self.sys);
-                    }
-                    self.send(ipc_buf, |w| {
-                        w.exited(0);
-                    });
+                    self.report_exit(ipc_buf);
                     None
                 }
             },
@@ -826,6 +816,49 @@ impl Stub
                 w.stop_thread(sig, (index as u64).saturating_add(1));
             });
         }
+    }
+
+    /// GDB's interrupt byte: stop the target when it runs, and report the
+    /// stop, or its exit when every thread has exited.
+    fn interrupt(&mut self, ipc_buf: *mut u64)
+    {
+        let Some(session) = &mut self.session
+        else
+        {
+            return;
+        };
+        match session.interrupt(&mut self.sys)
+        {
+            Interrupted::Ignored =>
+            {}
+            Interrupted::Stopped =>
+            {
+                let thread = (self.current() as u64).saturating_add(1);
+                self.send(ipc_buf, |w| {
+                    w.stop_thread(signal::INT, thread);
+                });
+            }
+            Interrupted::Exited => self.report_exit(ipc_buf),
+        }
+    }
+
+    /// End the session of a target whose every thread has exited: the stub
+    /// serves the port detached, and attaches again at GDB's next connection.
+    fn drop_session(&mut self)
+    {
+        if let Some(session) = self.session.take()
+        {
+            session.drop_all(&mut self.sys);
+        }
+    }
+
+    /// Drop the session of an exited target and tell GDB it exited.
+    fn report_exit(&mut self, ipc_buf: *mut u64)
+    {
+        self.drop_session();
+        self.send(ipc_buf, |w| {
+            w.exited(0);
+        });
     }
 
     /// Detach ([`Session::detach`]); also run when the stub's session ends
@@ -916,17 +949,7 @@ impl Stub
         match event
         {
             Some(EventKind::Packet) => self.command(body.get(..len).unwrap_or_default(), ipc_buf),
-            Some(EventKind::Interrupt)
-                if self
-                    .session
-                    .as_mut()
-                    .is_some_and(|s| s.interrupt(&mut self.sys)) =>
-            {
-                let thread = (self.current() as u64).saturating_add(1);
-                self.send(ipc_buf, |w| {
-                    w.stop_thread(signal::INT, thread);
-                });
-            }
+            Some(EventKind::Interrupt) => self.interrupt(ipc_buf),
             Some(EventKind::Nack) =>
             {
                 let last = self.last.clone();
@@ -935,7 +958,7 @@ impl Stub
             Some(EventKind::Overflow) => self.send(ipc_buf, |w| {
                 w.error(2);
             }),
-            _ =>
+            None =>
             {}
         }
     }
@@ -984,28 +1007,35 @@ impl Stub
             self.error(ipc_buf, 1);
             return;
         };
-        if let Some(session) = &mut self.session
+        if matches!(command, Command::Supported(_))
         {
-            if matches!(command, Command::Supported(_))
+            // The first packet of a new connection, whose GDB takes the
+            // target for stopped. One that has exited may have been started
+            // again since.
+            if !self
+                .session
+                .as_mut()
+                .is_some_and(|s| s.connect(&mut self.sys))
             {
-                // The first packet of a new connection, whose GDB takes the
-                // target for stopped.
-                session.connect(&mut self.sys);
+                self.drop_session();
+                self.attach(REATTACH_ATTEMPTS);
             }
-            else if matches!(command, Command::HaltReason)
+        }
+        else if let Some(session) = &mut self.session
+        {
+            if matches!(command, Command::HaltReason)
             {
-                // The answer says the target is stopped.
-                session.interrupt(&mut self.sys);
+                // The answer says the target is stopped, or has exited.
+                if !session.halt(&mut self.sys)
+                {
+                    self.drop_session();
+                }
             }
             else if session.is_running() && control::needs_stopped(&command)
             {
                 self.error(ipc_buf, 1);
                 return;
             }
-        }
-        else if matches!(command, Command::Supported(_))
-        {
-            self.attach(REATTACH_ATTEMPTS);
         }
         match command
         {

@@ -18,9 +18,12 @@
 //! the kernel give it; nothing here is a value the process chose. A fault of a
 //! page crashd resumed is a repeat until the deadline of the hold that ended:
 //! it is held to that deadline at most, and resumed no sooner than
-//! [`RETRY_MS`] after it arrived, so a fault memmgr goes on declining while its
-//! memory reads as there costs crashd a bounded rate of resumes, and the holds
-//! of one page total at most the stall.
+//! [`RETRY_MS`] after it arrived, so the holds of one page total at most the
+//! stall. crashd remembers [`SLOTS`] pages at once, and while it remembers as
+//! many, the resume of another forgets one before its deadline; a first fault
+//! that arrives then waits out the same pause ([`Holds::admit`]). So a fault
+//! memmgr goes on declining while its memory reads as there costs crashd a
+//! bounded rate of resumes, however many pages fault in turn.
 //!
 //! crashd holds [`SLOTS`] faults. A process has no slot of another's: a fault
 //! that takes the one slot past them ends the newest hold of the process that
@@ -58,8 +61,8 @@ pub const SLOTS_MADE: usize = SLOTS + 1;
 pub const STALL_MAX_MS: u64 = 600_000;
 
 /// How long a repeat waits, in milliseconds, before crashd resumes or re-asks
-/// it: 50 resumes a second at most for each held fault that goes on being
-/// declined.
+/// it, and a first fault crashd has no room to remember: 50 resumes a second
+/// at most for each held fault that goes on being declined.
 pub const RETRY_MS: u64 = 20;
 
 /// The stall `CRASHD_OOM_STALL_MS` sets.
@@ -228,7 +231,8 @@ pub enum Admit
     {
         slot: usize, deadline: u64
     },
-    /// Resume it at once: its memory came back after memmgr declined it.
+    /// Resume it at once, its page remembered: its memory came back after
+    /// memmgr declined it.
     Resume,
     /// Forward it now: every slot holds a fault, each of another process.
     Full,
@@ -242,8 +246,9 @@ pub enum Turn
     First,
     /// A repeat of one crashd resumed, its memory short when it arrived.
     Repeat,
-    /// A repeat whose memory was there when it arrived, held for
-    /// [`RETRY_MS`] and resumed again.
+    /// A fault whose memory was there when it arrived, held for
+    /// [`RETRY_MS`] and resumed: a repeat, or a first one that found crashd
+    /// remembering as many pages as it can.
     Retry,
 }
 
@@ -282,7 +287,7 @@ pub struct Held
     pub fault: Fault,
     pub turn: Turn,
     /// What it waits for: as its code says ([`waits_on`]), but a repeat of a
-    /// code-7 fault waits on the level alone.
+    /// code-7 fault that found the draw room open waits on the level alone.
     pub waits: Waits,
     /// Whether it is the first of its page held for want of memory, not only
     /// for [`RETRY_MS`], so the one crashd logs as held.
@@ -396,9 +401,15 @@ impl Holds
     /// `rooms`. A first fault of its page is held until the stall passes while
     /// its memory is short, and resumed at once when it is there. A repeat of
     /// a resumed one is held either way, to its first hold's deadline, and
-    /// resumed no sooner than [`RETRY_MS`] from now. A repeat of a code-7
-    /// fault waits on the level alone: the draw room that was open when crashd
-    /// resumed it did not back it, so it is a demand page the level governs. A
+    /// resumed no sooner than [`RETRY_MS`] from now. So is a first fault, to
+    /// its own deadline, while crashd remembers as many pages as it can: its
+    /// resume forgets one of them, whose next fault would be taken for a first
+    /// one, so with more pages faulting in turn than crashd remembers, no
+    /// repeat would be known and each resumed at once. A repeat of a code-7
+    /// fault that finds the draw room open waits on the level alone: the open
+    /// room did not back it, so it is a demand page the level governs. One
+    /// that finds it short keeps waiting on either, since another draw can
+    /// have taken the room before memmgr read it for a chunk's restore. A
     /// hold takes the slot [`Admit::Hold`] names, which [`Self::end`] frees; an
     /// [`Admit::Resume`] is remembered as the end of a hold is.
     pub fn admit(&mut self, now: u64, fault: Fault, rooms: Rooms) -> Admit
@@ -407,19 +418,22 @@ impl Holds
         let before = self.resumed_of(fault.key);
         let waits = match (before, waits_on(fault.code))
         {
-            (Some(_), Waits::LevelOrDrawRoom) => Waits::Level,
+            (Some(_), Waits::LevelOrDrawRoom) if rooms.draw == Room::Open => Waits::Level,
             (_, waits) => waits,
         };
+        let remembers = self.resumed.iter().any(Option::is_none);
+        let stalled = now.saturating_add(self.stall_ms);
         let (turn, deadline, logged) = match (before, rooms.of(waits))
         {
             (Some(first), Room::Short) => (Turn::Repeat, first.deadline, !first.held),
             (Some(first), Room::Open) => (Turn::Retry, first.deadline, false),
-            (None, Room::Short) => (Turn::First, now.saturating_add(self.stall_ms), true),
+            (None, Room::Short) => (Turn::First, stalled, true),
+            (None, Room::Open) if !remembers => (Turn::Retry, stalled, false),
             (None, Room::Open) =>
             {
                 self.remember(Resumed {
                     key: fault.key,
-                    deadline: now.saturating_add(self.stall_ms),
+                    deadline: stalled,
                     held: false,
                 });
                 return Admit::Resume;
@@ -427,8 +441,8 @@ impl Holds
         };
         let resume_at = match turn
         {
-            Turn::First => now,
-            Turn::Repeat | Turn::Retry => now.saturating_add(RETRY_MS),
+            Turn::First if remembers => now,
+            Turn::First | Turn::Repeat | Turn::Retry => now.saturating_add(RETRY_MS),
         };
         self.hold(Held {
             fault,
@@ -1131,8 +1145,12 @@ mod tests
             let one = fault(1, PAGE + at * 0x1000, 8);
             assert_eq!(holds.admit(at, one, OPEN), Admit::Resume);
         }
-        // Process 2's entry expires first, and process 1's soonest goes.
-        assert_eq!(holds.admit(100, level(3), OPEN), Admit::Resume);
+        // Process 2's entry expires first, and process 1's soonest goes, for a
+        // fault that waited out the pause.
+        let slot = slot_of(holds.admit(60, level(3), OPEN));
+        holds.arrived(slot);
+        assert_eq!(holds.next_end(OPEN), Some(60 + RETRY_MS));
+        assert_eq!(resume(&mut holds, slot).turn, Turn::Retry);
         let is_repeat = |holds: &mut Holds, fault: Fault| {
             let slot = slot_of(holds.admit(101, fault, SHORT));
             let turn = holds.held(slot).map(|h| h.turn);
@@ -1143,6 +1161,134 @@ mod tests
         assert!(is_repeat(&mut holds, level(3)));
         assert!(is_repeat(&mut holds, fault(1, PAGE + 0x2000, 8)));
         assert!(!is_repeat(&mut holds, fault(1, PAGE + 0x1000, 8)));
+    }
+
+    // The defect caught: with more pages faulting in turn than crashd
+    // remembers, each resume forgot the page whose repeat came next, so every
+    // fault was a first one, resumed at once with a fresh deadline, for as long
+    // as memmgr declined it.
+    #[test]
+    fn faults_declined_for_ever_are_resumed_at_a_bounded_rate()
+    {
+        let of_one = |count: u64| -> Vec<Fault> {
+            (0..count)
+                .map(|at| fault(1, PAGE + at * 0x1000, 7))
+                .collect()
+        };
+        let of_many =
+            |count: u64| -> Vec<Fault> { (0..count).map(|p| fault(p, PAGE, 7)).collect() };
+        // The room each waits for reads as there, by the draw room or the
+        // level, and memmgr backs none of them.
+        for (faults, rooms) in [
+            (of_one(SLOTS as u64 + 1), DRAW_ONLY),
+            (of_one(SLOTS as u64 + 1), OPEN),
+            (of_one(40), OPEN),
+            (of_many(SLOTS as u64 + 1), DRAW_ONLY),
+            (of_many(40), OPEN),
+        ]
+        {
+            let mut holds = Holds::new(STALL);
+            let mut arriving: std::collections::VecDeque<Fault> = faults.into();
+            let mut last: Vec<(Key, u64)> = Vec::new();
+            let mut at_once = 0;
+            for now in 0..STALL - 1
+            {
+                let mut resumed = Vec::new();
+                for slot in holds.opened(now, rooms)
+                {
+                    resumed.push(resume(&mut holds, slot).fault);
+                }
+                if let Some(next) = arriving.pop_front()
+                {
+                    match holds.admit(now, next, rooms)
+                    {
+                        Admit::Resume =>
+                        {
+                            at_once += 1;
+                            resumed.push(next);
+                        }
+                        Admit::Hold { slot, .. } => holds.arrived(slot),
+                        Admit::Full =>
+                        {}
+                    }
+                    if let Some(slot) = holds.crowded()
+                    {
+                        let _ = holds.end(slot, Why::Crowded, Found::Fault);
+                    }
+                }
+                for fault in resumed
+                {
+                    let before = last.iter().rfind(|(key, _)| *key == fault.key);
+                    assert!(
+                        before.is_none_or(|(_, at)| now - at >= RETRY_MS),
+                        "{fault:?} resumed twice within the pause"
+                    );
+                    last.push((fault.key, now));
+                    arriving.push_back(fault);
+                }
+            }
+            assert_eq!(at_once, SLOTS, "a page not remembered was resumed at once");
+        }
+    }
+
+    #[test]
+    fn a_first_fault_crashd_cannot_remember_waits_out_the_pause()
+    {
+        let mut holds = Holds::new(STALL);
+        for at in 0..SLOTS as u64
+        {
+            assert_eq!(holds.admit(at, level(at), OPEN), Admit::Resume);
+        }
+        // Its memory there: held for the pause, with no line.
+        let slot = slot_of(holds.admit(100, level(50), OPEN));
+        let held = holds.held(slot).expect("no hold");
+        assert_eq!((held.turn, held.logged), (Turn::Retry, false));
+        assert_eq!(
+            (held.resume_at, held.deadline),
+            (100 + RETRY_MS, 100 + STALL)
+        );
+        let _ = holds.cancel(slot);
+        // Short, a first hold for the whole stall, whose memory coming back at
+        // once does not resume it at once.
+        let slot = slot_of(holds.admit(100, level(50), SHORT));
+        let held = holds.held(slot).expect("no hold");
+        assert_eq!((held.turn, held.logged), (Turn::First, true));
+        assert_eq!(holds.opened(100, OPEN).count(), 0);
+        assert_eq!(holds.opened(100 + RETRY_MS, OPEN).count(), 1);
+        let _ = holds.cancel(slot);
+        // The first entry's deadline passes and leaves room for one.
+        assert_eq!(holds.admit(STALL, level(50), OPEN), Admit::Resume);
+    }
+
+    // The defect caught: a restore that lost the draw room to another draw
+    // waited on the level alone from its repeat on, and was forwarded at its
+    // deadline though the room opened again.
+    #[test]
+    fn a_repeat_that_finds_the_draw_room_closed_goes_on_waiting_for_it()
+    {
+        let mut holds = Holds::new(STALL);
+        let restore = fault(1, PAGE, 7);
+        let slot = slot_of(holds.admit(0, restore, SHORT));
+        holds.arrived(slot);
+        assert_eq!(holds.opened(10, DRAW_ONLY).count(), 1);
+        resume(&mut holds, slot);
+        let slot = slot_of(holds.admit(20, restore, SHORT));
+        holds.arrived(slot);
+        let held = holds.held(slot).expect("no hold");
+        assert_eq!(
+            (held.turn, held.waits),
+            (Turn::Repeat, Waits::LevelOrDrawRoom)
+        );
+        assert_eq!(held.deadline, STALL);
+        assert_eq!(holds.opened(20, DRAW_ONLY).count(), 0);
+        assert_eq!(
+            holds.opened(20 + RETRY_MS, DRAW_ONLY).collect::<Vec<_>>(),
+            [slot]
+        );
+        resume(&mut holds, slot);
+        // The next finds the room open, which did not back it.
+        let slot = slot_of(holds.admit(50, restore, DRAW_ONLY));
+        assert_eq!(holds.held(slot).map(|h| h.waits), Some(Waits::Level));
     }
 
     #[test]

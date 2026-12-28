@@ -213,9 +213,11 @@ devmgr works in this order:
    An event that arrives before the sleep).
 3. devmgr saves each PCI function's configuration and turns bus mastering off on every function and
    bridge, reading each back. A RISC-V IOMMU that is itself a PCI function keeps it, with the
-   bridges above it: it reads its tables by DMA. A chipset function (the host bridge, an LPC bridge)
-   whose bit is hard-wired on is let through, since no write can turn it off; any other function
-   that reads back on aborts the sleep.
+   bridges above it: it reads its tables by DMA. Any other function that reads back on aborts the
+   sleep, but for one of the chipset's own whose bit is hard-wired on (the host bridge, an LPC
+   bridge), which devmgr lets through and logs. A device states its own class, so the class alone
+   does not decide: the function has base class 06 and a type-0 header, is on a root bus, with no
+   bridge above it, has no driver bound, and is not confined by the IOMMU.
 
 The IOMMU driver is sent nothing. Its units go on translating until the sleep takes them.
 
@@ -229,10 +231,11 @@ The order is fixed, and the later steps depend on the earlier ones:
 
 1. **Configuration.** devmgr turns bus mastering off on every function and bridge, whatever the
    firmware left there, then restores each function's saved configuration except Bus Master Enable,
-   its message-signaled interrupts included, and compares the bus with what it saved. A device that
-   is gone is withdrawn as a removed one. One that is new is only noted: its driver is bound with
-   the starts of step 4, since its file is on a disk that does not serve yet and no unit translates
-   for it.
+   its message-signaled interrupts included, and compares the bus with what it saved. The rule of
+   § Before the sleep step 3 decides again on a function whose bit stays on: one it does not let
+   through is withdrawn, or never bound. A device that is gone is withdrawn as a removed one. One
+   that is new is only noted: its driver is bound with the starts of step 4, since its file is on a
+   disk that does not serve yet and no unit translates for it.
 2. **The IOMMU.** devmgr starts a new IOMMU driver instance from the image copy it keeps and
    replays its records into it, as [device-management.md](device-management.md) § IOMMU Driver
    Restart describes, except that the instance adopts no unit. Where the unit is itself a PCI
@@ -268,7 +271,8 @@ before the sleep, and on every bridge: the reset clears it, step 1 clears it aga
 it back only at the end of step 2, after the commit or once devmgr has failed closed, and a
 function only in steps 3 and 4. The RISC-V IOMMU's own function, and the bridges above it, have it
 from the start of step 2, since the unit needs it to translate; what else sits below those bridges
-is held by its own bit. This order holds under both values of `dma-confinement`:
+is held by its own bit. A function of the chipset's own that § Before the sleep lets through has it
+throughout, as it had before the sleep. This order holds under both values of `dma-confinement`:
 
 - A function that was confined before the sleep is confined again before its bus mastering is on,
   or it is refused. It is never given unconfined DMA because its unit failed to come back, under

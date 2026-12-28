@@ -668,13 +668,16 @@ saved clear, and no status register is written.
 1. **Before the sleep.** Save every function, then turn Bus Master Enable off on each, those behind
    a bridge before the bridge, and read each back. A RISC-V IOMMU's own function and the bridges
    above it keep it. A function whose bit reads back on fails the step, and the sleep is aborted,
-   which gives every function its bus mastering back. The one exception is a chipset function, a
-   bridge to something other than PCI (the host bridge, an LPC bridge), whose bit can be hard-wired
-   on.
+   which gives every function its bus mastering back. The one exception is a function of the
+   chipset's own whose bit is hard-wired on (the host bridge, an LPC bridge), which is let through
+   and logged: one of base class 06 with a type-0 header, on a root bus, with no bridge above it,
+   that has no driver bound and is not confined by the IOMMU.
 2. **After the wake.** Turn Bus Master Enable off on every function, whatever the firmware left
    there. Then restore each function without it, in bus order, so a bridge routes to the functions
    behind it before they are reached; a slot whose power the restore turns on again is waited for.
-   A function is written only when it reads as its record.
+   A function is written only when it reads as its record. One whose bit stays on is logged, and
+   unless step 1 would let it through it counts as removed, or, when it was not saved, is never
+   bound: the wake cannot be aborted.
 3. **The comparison.** A function that is gone, that another one replaced, or that does not take its
    BARs back is removed, and its driver withdrawn before the next step. A function that was not
    saved has its bus mastering turned off and is noted.

@@ -38,10 +38,14 @@ use crate::pci::{
 };
 use crate::scan::{ConfigSpace, MAX_BARS, PciDevice, function_slots};
 
+/// The base class of a bridge, the host bridge and an LPC bridge among them.
+const BASE_CLASS_BRIDGE: u32 = 0x06;
 /// The Command register's I/O- and Memory-space decode enables.
 const COMMAND_DECODE: u16 = 0x3;
 /// Cache Line Size and Latency Timer.
 const CACHE_LINE: u16 = 0x0C;
+/// Header Type: bits 6:0 the header's layout.
+const HEADER_TYPE: u16 = 0x0E;
 /// The first BAR register, of a type-0 and a type-1 header.
 const BAR0: u16 = 0x10;
 /// The BAR registers of a type-1 header.
@@ -109,6 +113,27 @@ enum Value
     Word(u32),
 }
 
+/// What devmgr has of a function when it is saved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Standing
+{
+    /// The IOMMU confines the function.
+    pub confined: bool,
+    /// A driver was started for the function, or devmgr took it itself.
+    pub bound: bool,
+}
+
+/// A function whose Bus Master Enable reads back on after the wake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StillOn
+{
+    /// One of the chipset's own ([`Configuration::quiet`]), restored as it is.
+    LetThrough,
+    /// Any other: it counts as removed, or, when it was not saved, is not
+    /// noted as added.
+    Refused,
+}
+
 /// One function of one segment's configuration space.
 struct Function<'a, C>
 {
@@ -159,6 +184,13 @@ impl<'a, C: ConfigSpace> Function<'a, C>
             Value::Half(value) => self.cfg.write16(bus, dev, func, reg, value),
             Value::Word(value) => self.cfg.write32(bus, dev, func, reg, value),
         }
+    }
+
+    /// The layout of the function's header: 0 for a function that is no
+    /// bridge to another bus.
+    fn layout(&self) -> u8
+    {
+        self.read8(HEADER_TYPE) & 0x7F
     }
 
     /// The offset of the function's first capability with ID `id`.
@@ -251,7 +283,7 @@ impl Registers
     /// header's BARs, or a type-1 header's BARs, bus numbers and windows.
     fn header(&mut self, function: &Function<'_, impl ConfigSpace>) -> Result<(), TryReserveError>
     {
-        let layout = function.read8(0x0E) & 0x7F;
+        let layout = function.layout();
         let bars = match layout
         {
             0 => u16::try_from(MAX_BARS).unwrap_or(0),
@@ -360,8 +392,13 @@ struct Saved
     msix: Option<(u16, u16)>,
     /// The MSI-X table, entry by entry ([`Configuration::save_table`]).
     table: Option<Vec<[u32; 4]>>,
-    /// The IOMMU confined the function before the sleep.
-    confined: bool,
+    /// What devmgr had of the function before the sleep.
+    standing: Standing,
+    /// The function has a type-0 header.
+    endpoint: bool,
+    /// The function is one of the chipset's own, whose Bus Master Enable may
+    /// be hard-wired on ([`Configuration::quiet`]).
+    chipset: bool,
     /// The function is an IOMMU unit's, or a bridge above one.
     unit_path: bool,
     presence: Presence,
@@ -372,7 +409,7 @@ impl Saved
     fn of(
         segments: &impl Segments,
         device: &PciDevice,
-        confined: impl FnOnce(Address) -> bool,
+        standing: impl FnOnce(Address) -> Standing,
         units: &[Address],
     ) -> Result<Self, TryReserveError>
     {
@@ -407,7 +444,9 @@ impl Saved
             express,
             msix,
             table: None,
-            confined: confined(at),
+            standing: standing(at),
+            endpoint: function.layout() == 0,
+            chipset: false,
             unit_path: units.iter().any(|unit| *unit == at || above(unit)),
             presence: Presence::Present,
         })
@@ -418,23 +457,19 @@ impl Saved
         self.presence == Presence::Present
     }
 
-    /// Whether the function is one of the chipset's own, a bridge to something
-    /// other than PCI (the host bridge, an LPC bridge), whose Bus Master Enable
-    /// may be hard-wired on.
-    fn chipset(&self) -> bool
+    /// Whether the function may be one of the chipset's own, `functions`
+    /// being all that were saved. A device states its own class, so the class
+    /// alone does not decide.
+    fn is_chipset(&self, functions: &[Saved]) -> bool
     {
-        self.device.class_code >> 16 == 0x06 && self.device.bridge_buses.is_none()
+        self.device.class_code >> 16 == BASE_CLASS_BRIDGE
+            && self.endpoint
+            && !behind_bridge(functions, &self.device)
+            && self.standing == Standing::default()
     }
 
-    /// Clear the function's Bus Master Enable; whether it is off, or can stay
-    /// on ([`Self::chipset`]).
-    fn quiet(&self, function: &Function<'_, impl ConfigSpace>) -> bool
-    {
-        function.clear_bus_master() || self.chipset()
-    }
-
-    /// Write the saved configuration back, Bus Master Enable off, when the
-    /// function there is the one saved: decode off while its BARs are
+    /// Write the saved configuration back to the function, which is the one
+    /// saved and has its bus mastering off or let through: decode off while its BARs are
     /// written (a host bridge's stays on, as in the boot scan), its MSI-X
     /// masked until its table is back ([`Configuration::restore_table`]) and
     /// off when none was saved. A slot whose power this turns on again is
@@ -443,10 +478,6 @@ impl Saved
     fn restore(&self, function: &Function<'_, impl ConfigSpace>, wait: &mut impl FnMut(u64))
     -> bool
     {
-        if !same_function(function.cfg, &self.device) || !self.quiet(function)
-        {
-            return false;
-        }
         if self.device.class_code >> 8 != 0x0600
         {
             function.write16(COMMAND, function.read16(COMMAND) & !COMMAND_DECODE);
@@ -490,6 +521,18 @@ impl Saved
         }
         taken
     }
+}
+
+/// Whether a bridge among `functions` leads to `device`'s bus.
+fn behind_bridge(functions: &[Saved], device: &PciDevice) -> bool
+{
+    functions.iter().any(|saved| {
+        saved.device.segment == device.segment
+            && saved
+                .device
+                .bridge_buses
+                .is_some_and(|(first, last)| (first..=last).contains(&device.bus))
+    })
 }
 
 /// Wait until the link of the port whose PCI Express capability is at
@@ -566,15 +609,15 @@ pub struct Configuration
 impl Configuration
 {
     /// Save the configuration of every function of `devices`, the PCI records
-    /// not removed. `confined` tells whether the IOMMU confines the function
-    /// at an address; `units` are the IOMMU units that are PCI functions.
+    /// not removed. `standing` tells what devmgr has of the function at an
+    /// address; `units` are the IOMMU units that are PCI functions.
     ///
     /// # Errors
     /// The allocation error; nothing was written.
     pub fn save<'d>(
         segments: &impl Segments,
         devices: impl Iterator<Item = &'d PciDevice>,
-        confined: impl Fn(Address) -> bool,
+        standing: impl Fn(Address) -> Standing,
         units: &[Address],
     ) -> Result<Self, TryReserveError>
     {
@@ -582,9 +625,19 @@ impl Configuration
         for device in devices
         {
             functions.try_reserve(1)?;
-            functions.push(Saved::of(segments, device, &confined, units)?);
+            functions.push(Saved::of(segments, device, &standing, units)?);
         }
         functions.sort_unstable_by_key(|saved| address(&saved.device));
+        for index in 0..functions.len()
+        {
+            let chipset = functions
+                .get(index)
+                .is_some_and(|saved: &Saved| saved.is_chipset(&functions));
+            if let Some(saved) = functions.get_mut(index)
+            {
+                saved.chipset = chipset;
+            }
+        }
         Ok(Self {
             functions,
             added: Vec::new(),
@@ -654,31 +707,36 @@ impl Configuration
     /// Turn bus mastering off on every function, those behind a bridge before
     /// it, reading each back. The IOMMU units' functions and the bridges above
     /// them keep it: a unit reads its tables by DMA until the sleep takes it.
-    /// Returns how many chipset functions read back on, which is allowed: their
-    /// bit may be hard-wired, and devmgr binds no driver that masters the bus
-    /// to one.
+    ///
+    /// One of the chipset's own can have the bit hard-wired on, so one that
+    /// reads back on is let through and named to `let_through`: a function of
+    /// base class 06 with a type-0 header, on a bus no bridge leads to, that
+    /// devmgr has not bound and the IOMMU does not confine.
     ///
     /// # Errors
-    /// [`Refusal::StillMaster`] naming a function whose bit stays on; the
-    /// sleep is then aborted ([`Self::undo`]). [`Refusal::OutOfOrder`].
-    pub fn quiet(&mut self, segments: &impl Segments) -> Result<usize, Refusal>
+    /// [`Refusal::StillMaster`] naming any other function whose bit stays on;
+    /// the sleep is then aborted ([`Self::undo`]). [`Refusal::OutOfOrder`].
+    pub fn quiet(
+        &mut self,
+        segments: &impl Segments,
+        mut let_through: impl FnMut(Address),
+    ) -> Result<(), Refusal>
     {
         self.at(Stage::Saved)?;
-        let mut fixed = 0usize;
         for saved in self.functions.iter().rev().filter(|saved| !saved.unit_path)
         {
             let at = address(&saved.device);
             if !Function::new(segments, at).clear_bus_master()
             {
-                if !saved.chipset()
+                if !saved.chipset
                 {
                     return Err(Refusal::StillMaster(at));
                 }
-                fixed = fixed.saturating_add(1);
+                let_through(at);
             }
         }
         self.stage = Stage::Quiet;
-        Ok(fixed)
+        Ok(())
     }
 
     /// Abort before the sleep: give every function the bus mastering it had,
@@ -706,8 +764,10 @@ impl Configuration
     /// before what lies behind it, and compare the bus with what was saved. A
     /// function that is gone, is another one, or does not take its BARs back
     /// is removed ([`Self::next_removed`]); one not saved gets its bus
-    /// mastering turned off and is noted ([`Self::take_added`]). `wait` waits
-    /// the milliseconds it is given.
+    /// mastering turned off and is noted ([`Self::take_added`]). A function
+    /// whose bus mastering stays on is named to `still_on`; no order can undo
+    /// it, so unless [`Self::quiet`] would let it through, no driver keeps it
+    /// or gets it. `wait` waits the milliseconds it is given.
     ///
     /// # Errors
     /// [`Refusal::OutOfOrder`].
@@ -715,6 +775,7 @@ impl Configuration
         &mut self,
         segments: &impl Segments,
         mut wait: impl FnMut(u64),
+        mut still_on: impl FnMut(Address, StillOn),
     ) -> Result<(), Refusal>
     {
         self.at(Stage::Quiet)?;
@@ -724,13 +785,30 @@ impl Configuration
         }
         for saved in &mut self.functions
         {
-            let function = Function::new(segments, address(&saved.device));
-            if !saved.restore(&function, &mut wait)
+            let at = address(&saved.device);
+            let function = Function::new(segments, at);
+            let mut restorable = same_function(function.cfg, &saved.device);
+            if restorable && !function.clear_bus_master()
+            {
+                restorable = saved.chipset;
+                still_on(
+                    at,
+                    if saved.chipset
+                    {
+                        StillOn::LetThrough
+                    }
+                    else
+                    {
+                        StillOn::Refused
+                    },
+                );
+            }
+            if !restorable || !saved.restore(&function, &mut wait)
             {
                 saved.presence = Presence::Gone;
             }
         }
-        self.note_added(segments);
+        self.note_added(segments, &mut still_on);
         self.stage = Stage::Restored;
         Ok(())
     }
@@ -754,7 +832,7 @@ impl Configuration
 
     /// Turn bus mastering off on every function of the saved buses that is not
     /// a saved one, and note it.
-    fn note_added(&mut self, segments: &impl Segments)
+    fn note_added(&mut self, segments: &impl Segments, still_on: &mut impl FnMut(Address, StillOn))
     {
         let mut last = None;
         for index in 0..self.functions.len()
@@ -773,13 +851,19 @@ impl Configuration
             {
                 if self.reaches(segment, bus)
                 {
-                    self.note_bus(segments, segment, bus);
+                    self.note_bus(segments, segment, bus, still_on);
                 }
             }
         }
     }
 
-    fn note_bus(&mut self, segments: &impl Segments, segment: u16, bus: u8)
+    fn note_bus(
+        &mut self,
+        segments: &impl Segments,
+        segment: u16,
+        bus: u8,
+        still_on: &mut impl FnMut(Address, StillOn),
+    )
     {
         for dev in 0..32u8
         {
@@ -796,7 +880,11 @@ impl Configuration
                 {
                     continue;
                 }
-                let _ = function.clear_bus_master();
+                if !function.clear_bus_master()
+                {
+                    still_on(at, StillOn::Refused);
+                    continue;
+                }
                 if self.added.try_reserve(1).is_ok()
                 {
                     self.added.push(at);
@@ -931,7 +1019,7 @@ impl Configuration
             .functions
             .get(self.position(at)?)
             .ok_or(Refusal::Absent)?;
-        if saved.confined && !confined
+        if saved.standing.confined && !confined
         {
             return Err(Refusal::Unconfined);
         }
@@ -1105,6 +1193,16 @@ mod tests
         fn set(&self, bdf: Bdf, reg: u16, value: u32)
         {
             self.functions.borrow_mut().get_mut(&bdf).unwrap().regs[usize::from(reg / 4)] = value;
+        }
+
+        /// Hard-wire the function's Bus Master Enable to 1.
+        fn hard_wire(&self, bdf: Bdf)
+        {
+            let mut functions = self.functions.borrow_mut();
+            let f = functions.get_mut(&bdf).unwrap();
+            f.writable[1] &= !MASTER;
+            f.reset[1] |= MASTER;
+            f.regs[1] |= MASTER;
         }
 
         fn master(&self, bdf: Bdf) -> bool
@@ -1344,22 +1442,32 @@ mod tests
         machine.set(UNIT, 0x10, 0x8030_0000);
     }
 
-    /// Save `machine`, the disk confined.
+    /// What devmgr has of the machine's functions: the disk's driver behind
+    /// the IOMMU, and the unit it took itself.
+    fn standing(of: Address) -> Standing
+    {
+        Standing {
+            confined: of == at(DISK),
+            bound: of == at(DISK) || of == at(UNIT),
+        }
+    }
+
+    /// Save `machine`.
     fn save(machine: &Machine) -> Configuration
     {
         let records = machine.records();
         assert_eq!(records.len(), 4, "the bus scan finds the machine");
-        Configuration::save(machine, records.iter(), |a| a == at(DISK), &[at(UNIT)]).unwrap()
+        Configuration::save(machine, records.iter(), standing, &[at(UNIT)]).unwrap()
     }
 
     /// `machine` put to sleep and woken as `change` leaves it.
     fn woken(machine: &Machine, change: impl FnOnce(&Machine)) -> Configuration
     {
         let mut saved = save(machine);
-        saved.quiet(machine).unwrap();
+        saved.quiet(machine, |_| {}).unwrap();
         machine.sleep();
         change(machine);
-        saved.wake(machine, |_| {}).unwrap();
+        saved.wake(machine, |_| {}, |_, _| {}).unwrap();
         saved
     }
 
@@ -1388,12 +1496,12 @@ mod tests
         let entries = *table.0.borrow();
         let mut saved = save(&machine);
         saved.save_table(at(DISK), &table).unwrap();
-        saved.quiet(&machine).unwrap();
+        saved.quiet(&machine, |_| {}).unwrap();
         machine.sleep();
         assert_ne!(machine.registers(), before);
         *table.0.borrow_mut() = [0, 0, 0, 1, 0, 0, 0, 1];
 
-        saved.wake(&machine, |_| {}).unwrap();
+        saved.wake(&machine, |_| {}, |_, _| {}).unwrap();
         // Masked until the table is back.
         assert_eq!(machine.dword(DISK, 0x40) >> 30, 0b11);
         saved.restore_table(&machine, at(DISK), &table).unwrap();
@@ -1412,7 +1520,9 @@ mod tests
     {
         let machine = machine();
         let mut saved = save(&machine);
-        assert_eq!(saved.quiet(&machine), Ok(1), "the host bridge's is fixed");
+        let mut let_through = Vec::new();
+        saved.quiet(&machine, |a| let_through.push(a)).unwrap();
+        assert_eq!(let_through, [at(HOST)], "the host bridge's is fixed");
         assert!(!machine.master(PORT) && !machine.master(DISK));
         assert!(machine.master(UNIT), "the unit translates until the sleep");
         // The disk before the port it is behind.
@@ -1426,7 +1536,11 @@ mod tests
         }
         machine.set(PORT, 0x18, 0x0001_0100);
         machine.set(DISK, 0x04, 0x0010_0406);
-        saved.wake(&machine, |_| {}).unwrap();
+        let mut still_on = Vec::new();
+        saved
+            .wake(&machine, |_| {}, |a, still| still_on.push((a, still)))
+            .unwrap();
+        assert_eq!(still_on, [(at(HOST), StillOn::LetThrough)]);
         for bdf in [PORT, DISK, UNIT]
         {
             assert!(!machine.master(bdf), "{bdf:?} after the wake");
@@ -1478,12 +1592,17 @@ mod tests
     {
         let machine = machine();
         let records = machine.records();
-        let mut saved =
-            Configuration::save(&machine, records.iter(), |_| false, &[at(DISK)]).unwrap();
-        saved.quiet(&machine).unwrap();
+        let mut saved = Configuration::save(
+            &machine,
+            records.iter(),
+            |_| Standing::default(),
+            &[at(DISK)],
+        )
+        .unwrap();
+        saved.quiet(&machine, |_| {}).unwrap();
         assert!(machine.master(PORT) && machine.master(DISK) && !machine.master(UNIT));
         machine.sleep();
-        saved.wake(&machine, |_| {}).unwrap();
+        saved.wake(&machine, |_| {}, |_, _| {}).unwrap();
         assert!(!machine.master(PORT) && !machine.master(DISK));
         saved.open_units(&machine).unwrap();
         assert!(machine.master(PORT) && machine.master(DISK) && !machine.master(UNIT));
@@ -1496,18 +1615,117 @@ mod tests
     {
         let machine = machine();
         let before = machine.registers();
-        machine
-            .functions
-            .borrow_mut()
-            .get_mut(&PORT)
-            .unwrap()
-            .writable[1] &= !MASTER;
+        machine.hard_wire(PORT);
         let mut saved = save(&machine);
-        assert_eq!(saved.quiet(&machine), Err(Refusal::StillMaster(at(PORT))));
+        assert_eq!(
+            saved.quiet(&machine, |_| {}),
+            Err(Refusal::StillMaster(at(PORT)))
+        );
         assert!(!machine.master(DISK), "turned off before the port");
-        assert_eq!(saved.wake(&machine, |_| {}), Err(Refusal::OutOfOrder));
+        assert_eq!(
+            saved.wake(&machine, |_| {}, |_, _| {}),
+            Err(Refusal::OutOfOrder)
+        );
         saved.undo(&machine).unwrap();
         assert_eq!(machine.registers(), before);
+    }
+
+    /// The outcome of [`Configuration::quiet`] on a machine with a function at
+    /// `bdf` of class `class` and header type `header`, its Bus Master Enable
+    /// hard-wired on, of which devmgr has `standing`; and what it let through.
+    fn quiet_with(
+        bdf: Bdf,
+        class: u32,
+        header: u32,
+        standing: Standing,
+    ) -> (Result<(), Refusal>, Vec<Address>)
+    {
+        let machine = machine();
+        machine.add(
+            bdf,
+            &[
+                (0x00, 0x7A04_8086, 0),
+                (0x04, MASTER, 0x0547),
+                (0x08, class << 8, 0),
+                (0x0C, header << 16, 0),
+            ],
+        );
+        machine.hard_wire(bdf);
+        let records = machine.records();
+        assert!(records.iter().any(|d| address(d) == at(bdf)));
+        let of = |a| {
+            if a == at(bdf)
+            {
+                standing
+            }
+            else
+            {
+                Standing::default()
+            }
+        };
+        let mut saved = Configuration::save(&machine, records.iter(), of, &[]).unwrap();
+        let mut let_through = Vec::new();
+        let outcome = saved.quiet(&machine, |a| let_through.push(a));
+        let_through.retain(|&a| a != at(HOST));
+        (outcome, let_through)
+    }
+
+    // Defect caught: a device kept writing memory across the sleep by the
+    // class it states of itself.
+    #[test]
+    fn only_an_unbound_chipset_function_of_a_root_bus_may_stay_a_bus_master()
+    {
+        let lpc = (0, 31, 0);
+        let none = Standing::default();
+        assert_eq!(quiet_with(lpc, 0x06_0100, 0, none), (Ok(()), vec![at(lpc)]));
+
+        let refused = |bdf| (Err(Refusal::StillMaster(at(bdf))), vec![]);
+        // Behind a bridge, where a card can be plugged in.
+        assert_eq!(quiet_with(DISK, 0x06_0100, 0, none), refused(DISK));
+        let bound = Standing {
+            bound: true,
+            ..none
+        };
+        assert_eq!(quiet_with(lpc, 0x06_0100, 0, bound), refused(lpc));
+        let confined = Standing {
+            confined: true,
+            ..none
+        };
+        assert_eq!(quiet_with(lpc, 0x06_0100, 0, confined), refused(lpc));
+        // A network controller, and a CardBus bridge with its type-2 header.
+        assert_eq!(quiet_with(lpc, 0x02_0000, 0, none), refused(lpc));
+        assert_eq!(quiet_with(lpc, 0x06_0700, 2, none), refused(lpc));
+    }
+
+    // Defect caught: a driver kept, or given, a function no write can stop.
+    #[test]
+    fn a_function_that_stays_a_bus_master_after_the_wake_gets_no_driver()
+    {
+        let machine = machine();
+        let mut saved = save(&machine);
+        saved.quiet(&machine, |_| {}).unwrap();
+        machine.sleep();
+        machine.hard_wire(DISK);
+        // One that arrived, whatever class it states.
+        let new = (0, 9, 0);
+        machine.add(new, &[(0x00, 0x7A04_8086, 0), (0x08, 0x0601_0000, 0)]);
+        machine.hard_wire(new);
+        let mut still_on = Vec::new();
+        saved
+            .wake(&machine, |_| {}, |a, still| still_on.push((a, still)))
+            .unwrap();
+        assert_eq!(
+            still_on,
+            [
+                (at(HOST), StillOn::LetThrough),
+                (at(DISK), StillOn::Refused),
+                (at(new), StillOn::Refused),
+            ]
+        );
+        assert_eq!(removed(&mut saved), [at(DISK)]);
+        saved.settle(&machine).unwrap();
+        saved.answered().unwrap();
+        assert_eq!(saved.take_added(), Ok((vec![], 0)));
     }
 
     // Defect caught: a removed device's driver left bound, or the devices
@@ -1591,24 +1809,28 @@ mod tests
         let machine = machine();
         let slot = PORT_EXPRESS + SLOT_CONTROL;
         let mut saved = save(&machine);
-        saved.quiet(&machine).unwrap();
+        saved.quiet(&machine, |_| {}).unwrap();
         machine.sleep();
         machine.set(PORT, slot, u32::from(SLOTCTL_POWER_OFF));
         machine.set(PORT, PORT_EXPRESS + 0x10, 0);
         machine.link_down_ms.set(50);
         let mut waited = 0;
         saved
-            .wake(&machine, |ms| {
-                waited += ms;
-                machine
-                    .link_down_ms
-                    .set(machine.link_down_ms.get().saturating_sub(ms));
-                if machine.link_down_ms.get() == 0
-                {
-                    let link = u32::from(LINK_ACTIVE) << 16;
-                    machine.set(PORT, PORT_EXPRESS + 0x10, 0x40 | link);
-                }
-            })
+            .wake(
+                &machine,
+                |ms| {
+                    waited += ms;
+                    machine
+                        .link_down_ms
+                        .set(machine.link_down_ms.get().saturating_sub(ms));
+                    if machine.link_down_ms.get() == 0
+                    {
+                        let link = u32::from(LINK_ACTIVE) << 16;
+                        machine.set(PORT, PORT_EXPRESS + 0x10, 0x40 | link);
+                    }
+                },
+                |_, _| {},
+            )
             .unwrap();
         assert_eq!(waited, 50 + LINK_SETTLE_MS);
         assert_eq!(removed(&mut saved), []);
@@ -1646,11 +1868,11 @@ mod tests
             saved.restore_table(&machine, at(DISK), &table),
             Err(Refusal::OutOfOrder)
         );
-        saved.quiet(&machine).unwrap();
+        saved.quiet(&machine, |_| {}).unwrap();
         machine.sleep();
-        saved.wake(&machine, |_| {}).unwrap();
+        saved.wake(&machine, |_| {}, |_, _| {}).unwrap();
         assert_eq!(saved.save_table(at(DISK), &table), Err(Refusal::OutOfOrder));
         assert_eq!(saved.undo(&machine), Err(Refusal::OutOfOrder));
-        assert_eq!(saved.quiet(&machine), Err(Refusal::OutOfOrder));
+        assert_eq!(saved.quiet(&machine, |_| {}), Err(Refusal::OutOfOrder));
     }
 }

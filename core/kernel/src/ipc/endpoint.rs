@@ -45,10 +45,12 @@
 //! core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership, and the swap claim
 //! in core/kernel/docs/ipc-internals.md § Park Dispositions and Episodes.
 
-use super::WaitQueue;
 #[cfg(not(test))]
 use super::recv_park::{InterruptDrain, Refusal};
 use super::recv_park::{ParkChoice, RecvQueue, Settle, recv_park_hint_bytes};
+#[cfg(not(test))]
+use super::source::Source;
+use super::source::{LevelWidth, SourceHeader, SourceShape, WaitSetLink, WaitSource};
 #[cfg(not(test))]
 use crate::cap::cspace::NamedCap;
 #[cfg(not(test))]
@@ -72,21 +74,21 @@ use crate::sched::thread::{IpcThreadState, ThreadControlBlock, ThreadState};
 /// The state follows the 32-byte `EndpointObject` wrapper in the endpoint's
 /// retype slot, and the endpoint's slot hints follow the state ([`hints`],
 /// [`retype_bytes`]). `repr(C)` fixes the order asserted below: the fields a
-/// call or a receive touches (`lock`, `send`, `send_nonempty`, `receivers`,
+/// call or a receive touches (the header, `send_nonempty`, `receivers`,
 /// and the receive queue) take bytes 32 to 63 of the slot, inside its first
-/// 64-byte cache line, and the wait-set back-pointer and its index, which a
-/// call reads only when it queues, end the state.
+/// 64-byte cache line, and the wait-set link, which a call reads only when
+/// it queues, ends the state with `recv_round`.
 #[repr(C)]
 pub struct EndpointState
 {
-    /// Serialises the send/recv queues and the call/recv rendezvous; reply is
-    /// serialised by the `reply_tcb` claim, not this lock.
-    pub lock: crate::sync::Spinlock,
-    /// The blocked senders (callers waiting for a receiver).
-    pub send: WaitQueue,
-    /// `1` iff `send` is not empty: the lockless readiness signal that
-    /// `wait_set::source_is_ready` reads, Release-stored under `lock` by
-    /// [`EndpointState::refresh_send_ready`] at every `send` mutation
+    /// The lock, which serialises the send and receive queues and the
+    /// rendezvous (a reply is serialised by the `reply_tcb` claim, not by
+    /// it), and in `waiters` the blocked senders, the callers waiting for a
+    /// receiver: the send queue.
+    pub header: SourceHeader,
+    /// `1` iff the send queue is not empty: the endpoint's level, which
+    /// `Source::is_ready` reads without the lock, Release-stored under it by
+    /// [`EndpointState::refresh_send_ready`] at every change of the queue
     /// (core/kernel/docs/ipc-internals.md § Wait Path).
     pub send_nonempty: core::sync::atomic::AtomicU32,
     /// Number of capability slots, in every `CSpace`, that name this endpoint
@@ -102,12 +104,8 @@ pub struct EndpointState
     pub receivers: core::sync::atomic::AtomicU32,
     /// The blocked receivers (servers waiting for a caller).
     pub recv: RecvQueue,
-    /// Opaque pointer to the `WaitSetState` this endpoint is registered with,
-    /// or null if not in any wait set. Type-erased to avoid a circular import.
-    /// Cast to `*mut WaitSetState` only inside `wait_set.rs`.
-    pub wait_set: *mut u8,
-    /// Index of this endpoint's entry in `WaitSetState::members`.
-    pub wait_set_member_idx: u16,
+    /// The endpoint's registration with a wait set.
+    pub link: WaitSetLink,
     /// The number of drains that have ended this endpoint's receives
     /// ([`end_receives`]), modulo 2^32: each receiver that joins the receive
     /// queue records it, so a drain leaves those that joined after it raised
@@ -143,7 +141,7 @@ const _: () = {
     use core::mem::{offset_of, size_of};
     assert!(size_of::<crate::cap::object::EndpointObject>() == 32);
     assert!(32 + offset_of!(EndpointState, recv) + size_of::<RecvQueue>() <= 64);
-    assert!(offset_of!(EndpointState, wait_set) > offset_of!(EndpointState, recv));
+    assert!(offset_of!(EndpointState, link) > offset_of!(EndpointState, recv));
     assert!(FIXED_BYTES <= 128);
 };
 
@@ -191,19 +189,28 @@ pub unsafe fn hints<'a>(ep: *mut EndpointState) -> &'a [core::sync::atomic::Atom
     unsafe { core::slice::from_raw_parts(first, recv_park_hint_bytes(boot_cpu_count())) }
 }
 
+// SAFETY: EndpointState is repr(C), starts with its header, and the shape's
+// offsets are those of its link and of `send_nonempty`, an AtomicU32.
+unsafe impl WaitSource for EndpointState
+{
+    const SHAPE: SourceShape = SourceShape::new(
+        core::mem::offset_of!(EndpointState, link),
+        core::mem::offset_of!(EndpointState, send_nonempty),
+        LevelWidth::U32,
+    );
+}
+
 impl EndpointState
 {
     /// Create a new, empty endpoint with no waiting threads.
     pub fn new() -> Self
     {
         Self {
-            send: WaitQueue::new(),
+            header: SourceHeader::new(),
             send_nonempty: core::sync::atomic::AtomicU32::new(0),
             recv: RecvQueue::new(),
-            wait_set: core::ptr::null_mut(),
-            wait_set_member_idx: 0,
+            link: WaitSetLink::new(),
             recv_round: 0,
-            lock: crate::sync::Spinlock::new(),
             receivers: core::sync::atomic::AtomicU32::new(0),
         }
     }
@@ -254,7 +261,7 @@ impl EndpointState
     pub unsafe fn refresh_send_ready(&self)
     {
         self.send_nonempty.store(
-            u32::from(!self.send.is_empty()),
+            u32::from(!self.header.waiters.is_empty()),
             core::sync::atomic::Ordering::SeqCst,
         );
     }
@@ -624,7 +631,7 @@ pub unsafe fn endpoint_call(
 
     // SAFETY: lock serialises the send/recv queues and the call/recv rendezvous
     // (reply is serialised by the `reply_tcb` claim); paired with unlock_raw below.
-    let saved = unsafe { ep.lock.lock_raw() };
+    let saved = unsafe { ep.header.lock.lock_raw() };
 
     // Read under ep.lock: the release that took the count to zero takes this
     // lock after its decrement to drain the queues, so a call either sees zero
@@ -632,7 +639,7 @@ pub unsafe fn endpoint_call(
     if !ep.has_receiver()
     {
         // SAFETY: paired with lock_raw above.
-        unsafe { ep.lock.unlock_raw(saved) };
+        unsafe { ep.header.lock.unlock_raw(saved) };
         return CallRendezvous::NoReceiver;
     }
     // Is a server waiting? The longest-waiting queued receiver, else one
@@ -674,7 +681,7 @@ pub unsafe fn endpoint_call(
         // The message stays in caller.ipc_msg, which the queue's ep.lock owns from
         // the push below, for the receive that binds it.
         // SAFETY: caller is the running thread, on no wait queue; ep.lock held.
-        unsafe { ep.send.push(caller) };
+        unsafe { ep.header.waiters.push(caller) };
         // Publish the queued caller (SeqCst), then scan the slots again: a
         // receiver that published before reading send_nonempty and missed
         // this store is in its slot now.
@@ -686,7 +693,7 @@ pub unsafe fn endpoint_call(
         if !server.is_null()
         {
             // SAFETY: ep.lock held; caller was pushed above.
-            let _ = unsafe { ep.send.remove(caller) };
+            let _ = unsafe { ep.header.waiters.remove(caller) };
             // SAFETY: ep.lock held.
             unsafe { ep.refresh_send_ready() };
         }
@@ -699,7 +706,7 @@ pub unsafe fn endpoint_call(
         // ep.lock; server is claimed and pinned.
         let hint = unsafe { bind_server(server, caller, parked_state, deadline) };
         // SAFETY: paired with lock_raw above.
-        unsafe { ep.lock.unlock_raw(saved) };
+        unsafe { ep.header.lock.unlock_raw(saved) };
         // The message goes to the server after the lock: the claim and the
         // pin, which only the caller's enqueue_and_wake clears, own its
         // ipc_msg until that wake.
@@ -728,7 +735,7 @@ pub unsafe fn endpoint_call(
         // delivery's); unlink from the send queue.
         // SAFETY: ep.lock held; caller is a valid TCB.
         unsafe {
-            let _ = ep.send.remove(caller);
+            let _ = ep.header.waiters.remove(caller);
         }
         // SAFETY: ep.lock held.
         unsafe { ep.refresh_send_ready() };
@@ -758,13 +765,14 @@ pub unsafe fn endpoint_call(
     // that made the send queue non-empty: each arrival wakes one of the
     // threads waiting on the set (core/kernel/docs/ipc-internals.md
     // § Readiness Notification).
-    if committed == crate::sched::ParkCommit::Committed && !ep.wait_set.is_null()
+    if committed == crate::sched::ParkCommit::Committed
+        && let Some((set, member)) = ep.link.get()
     {
-        // SAFETY: wait_set validated non-null.
-        unsafe { crate::ipc::wait_set::waitset_notify(ep.wait_set, ep.wait_set_member_idx) };
+        // SAFETY: a link read under the held ep.lock names a live set.
+        unsafe { crate::ipc::wait_set::waitset_notify(set, member) };
     }
     // SAFETY: paired with lock_raw above.
-    unsafe { ep.lock.unlock_raw(saved) };
+    unsafe { ep.header.lock.unlock_raw(saved) };
     CallRendezvous::Queued
 }
 
@@ -886,7 +894,7 @@ unsafe fn bind_next_sender(
     loop
     {
         // SAFETY: ep.lock is held.
-        let caller = unsafe { ep.send.pop() };
+        let caller = unsafe { ep.header.waiters.pop() };
         // Republish the send-queue level after each dequeue (the queue may now be
         // empty) for the lockless wait-set level self-heal (#285).
         // SAFETY: ep.lock held.
@@ -1083,7 +1091,7 @@ pub unsafe fn endpoint_recv(
 
     // SAFETY: lock serialises the send/recv queues and the call/recv rendezvous
     // (reply is serialised by the `reply_tcb` claim); paired with unlock_raw below.
-    let saved = unsafe { ep.lock.lock_raw() };
+    let saved = unsafe { ep.header.lock.lock_raw() };
 
     // Read under ep.lock, as `endpoint_call` reads it: a receiver parked after
     // the drain that followed the count's last decrement would never be woken.
@@ -1092,7 +1100,7 @@ pub unsafe fn endpoint_recv(
     if let Some(gone) = receive_refused(ep, cap)
     {
         // SAFETY: paired with lock_raw above.
-        unsafe { ep.lock.unlock_raw(saved) };
+        unsafe { ep.header.lock.unlock_raw(saved) };
         return Err(gone);
     }
 
@@ -1105,7 +1113,7 @@ pub unsafe fn endpoint_recv(
             "endpoint_recv: server already held a reply binding"
         );
         // SAFETY: paired with lock_raw above.
-        unsafe { ep.lock.unlock_raw(saved) };
+        unsafe { ep.header.lock.unlock_raw(saved) };
         return Ok(bound);
     }
 
@@ -1168,7 +1176,7 @@ pub unsafe fn endpoint_recv(
         unsafe { crate::ipc::arm_timed_park(server, deadline, "endpoint_recv") };
     }
     // SAFETY: paired with lock_raw above.
-    unsafe { ep.lock.unlock_raw(saved) };
+    unsafe { ep.header.lock.unlock_raw(saved) };
     Err(
         if parked
         {
@@ -1369,8 +1377,8 @@ unsafe fn settle_lost_withdrawal(
         // SAFETY: ep is live (contract); lock_raw is paired at once, and this
         // CPU holds no lock.
         unsafe {
-            let saved = (*ep).lock.lock_raw();
-            (*ep).lock.unlock_raw(saved);
+            let saved = (*ep).header.lock.lock_raw();
+            (*ep).header.lock.unlock_raw(saved);
         }
     }
     // The server's context is its own again, and the resume reads the
@@ -1434,13 +1442,13 @@ unsafe fn link_evicted(
 {
     let ep = endpoint_of_key(queue);
     // SAFETY: the endpoint is live until the transit ends (above).
-    let lock = unsafe { &(*ep).lock };
+    let lock = unsafe { &(*ep).header.lock };
     // SAFETY: paired with unlock_raw below; no other lock is held.
     let saved = unsafe { lock.lock_raw() };
     // SAFETY: ep is live and its lock held.
     let recv = unsafe { &mut (*ep).recv };
     // SAFETY: as above; the field is disjoint from recv.
-    let send = unsafe { &(*ep).send };
+    let send = unsafe { &(*ep).header.waiters };
     // SAFETY: as above.
     let round = unsafe { (*ep).recv_round };
     // SAFETY: this CPU put the record in transit, and holds the endpoint's
@@ -1578,7 +1586,7 @@ pub unsafe fn endpoint_try_recv(
     // SAFETY: ep validated by caller.
     let ep = unsafe { &mut *ep };
     // SAFETY: paired with unlock_raw below.
-    let saved = unsafe { ep.lock.lock_raw() };
+    let saved = unsafe { ep.header.lock.lock_raw() };
     let bound = if let Some(gone) = receive_refused(ep, cap)
     {
         Err(gone)
@@ -1589,7 +1597,7 @@ pub unsafe fn endpoint_try_recv(
         unsafe { bind_next_sender(ep, server) }.ok_or(RecvMiss::NoSender)
     };
     // SAFETY: paired with lock_raw above.
-    unsafe { ep.lock.unlock_raw(saved) };
+    unsafe { ep.header.lock.unlock_raw(saved) };
     let (bound, displaced) = bound?;
     // SAFETY: the rebind's swap claimed `displaced`; no lock held.
     unsafe { release_displaced_caller(displaced) };
@@ -1785,7 +1793,7 @@ pub unsafe fn interrupt_receives(ep: *mut EndpointState)
     // publish and withdraws (recv_park § Ordering).
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     // SAFETY: ep is live (contract).
-    let lock = unsafe { &(*ep).lock };
+    let lock = unsafe { &(*ep).header.lock };
     // SAFETY: ep names the live endpoint with provenance over its slot
     // (contract).
     let hints = unsafe { hints(ep) };
@@ -1869,7 +1877,7 @@ unsafe fn wake_drained(tcb: *mut ThreadControlBlock)
 unsafe fn has_waiter(ep: *mut EndpointState) -> bool
 {
     // SAFETY: ep is live (contract).
-    let lock = unsafe { &(*ep).lock };
+    let lock = unsafe { &(*ep).header.lock };
     // SAFETY: paired with unlock_raw below; no other lock is held (contract).
     let saved = unsafe { lock.lock_raw() };
     // SAFETY: ep is live and its lock is held.
@@ -1893,7 +1901,7 @@ unsafe fn has_waiter_locked(ep: *mut EndpointState) -> bool
     let hints = unsafe { hints(ep) };
     // SAFETY: ep is live and its lock is held (contract).
     let state = unsafe { &*ep };
-    !state.send.is_empty()
+    !state.header.waiters.is_empty()
         || !state.recv.is_empty()
         // SAFETY: as above; hints are the endpoint's.
         || unsafe { state.recv.has_parked(hints, boot_cpu_count(), recv_parked_of) }
@@ -1945,7 +1953,7 @@ unsafe fn has_waiter_locked(ep: *mut EndpointState) -> bool
 pub unsafe fn release_waiters(ep: *mut EndpointState)
 {
     // SAFETY: ep is live (contract).
-    let lock = unsafe { &(*ep).lock };
+    let lock = unsafe { &(*ep).header.lock };
     // SAFETY: the flags go to the drain, which releases the lock.
     let saved = unsafe { lock.lock_raw() };
     // SAFETY: the caller's contract; ep.lock is held with flags `saved`.
@@ -1965,16 +1973,13 @@ pub unsafe fn release_waiters(ep: *mut EndpointState)
 pub unsafe fn endpoint_drop(ep: *mut EndpointState)
 {
     // SAFETY: ep is live (contract).
-    let lock = unsafe { &(*ep).lock };
+    let lock = unsafe { &(*ep).header.lock };
     // SAFETY: the flags go to the drain, which releases the lock.
     let saved = unsafe { lock.lock_raw() };
     // SAFETY: ep is live until the caller's free, its last reference gone;
     // ep.lock is held, and no other lock.
     unsafe {
-        crate::ipc::wait_set::detach_dying_source(
-            ep.cast::<u8>(),
-            crate::ipc::wait_set::WaitSetSourceTag::Endpoint,
-        );
+        crate::ipc::wait_set::detach_dying_source(Source::of(ep));
     }
     // SAFETY: the caller's contract; ep.lock is held with flags `saved`.
     unsafe { release_waiters_locked(ep, saved) };
@@ -1990,7 +1995,7 @@ pub unsafe fn endpoint_drop(ep: *mut EndpointState)
 unsafe fn release_waiters_locked(ep: *mut EndpointState, mut saved: u64)
 {
     // SAFETY: ep is live (contract).
-    let lock = unsafe { &(*ep).lock };
+    let lock = unsafe { &(*ep).header.lock };
     debug_assert!(
         // SAFETY: ep is live (contract); receivers is atomic.
         !unsafe { (*ep).has_receiver() },
@@ -2015,11 +2020,11 @@ unsafe fn release_waiters_locked(ep: *mut EndpointState, mut saved: u64)
         // SAFETY: ep is live; ep.lock is held while the drain calls this, and
         // the drain calls it only while a queue holds a waiter.
         let state = unsafe { &mut *ep };
-        let sender = !state.send.is_empty();
+        let sender = !state.header.waiters.is_empty();
         let tcb = if sender
         {
             // SAFETY: as above.
-            let tcb = unsafe { state.send.pop() };
+            let tcb = unsafe { state.header.waiters.pop() };
             // SAFETY: as above; ep.lock serialises every send-queue writer.
             unsafe { state.refresh_send_ready() };
             tcb

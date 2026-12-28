@@ -28,7 +28,6 @@ use syscall::SyscallError;
 #[cfg(not(test))]
 use super::{current_tcb, lookup_cap, lookup_receiver};
 #[cfg(not(test))]
-use crate::arch::nospec;
 #[cfg(not(test))]
 use crate::cap::CSpace;
 #[cfg(not(test))]
@@ -3011,16 +3010,8 @@ fn set_event_return(tf: UserFrame, entry: crate::ipc::event_queue::EventEntry)
 /// Returns `SyscallError::InvalidArgument` if the wait set is full
 /// or the source is already registered in a wait set.
 #[cfg(not(test))]
-#[expect(
-    clippy::too_many_lines,
-    reason = "this function performs a single logical operation (cap resolution + wait set \
-              registration) that requires dispatching over three source types; splitting it would \
-              obscure the all-or-nothing atomicity contract"
-)]
 pub fn sys_wait_set_add(tf: UserFrame) -> Result<u64, SyscallError>
 {
-    use crate::ipc::wait_set::WaitSetSourceTag;
-
     let ws_idx = tf.arg(0);
     let src_handle = tf.arg(1);
     let badge = tf.arg(2);
@@ -3054,219 +3045,27 @@ pub fn sys_wait_set_add(tf: UserFrame) -> Result<u64, SyscallError>
     // SAFETY: cspace_ptr is the running thread's bound CSpace; no lock held.
     let src = unsafe { super::pin_slot(cspace_ptr, src_handle) }?;
     // SAFETY: src pins the object it names.
-    let (source_ptr, source_tag, member_right) = unsafe { wait_set_source(&src) }?;
-    // The member right is folded into the source pointers as data, from the
+    let (source, member_right) = unsafe { wait_set_source(&src) }?;
+    // The member right is folded into the source's pointer as data, from the
     // rights hidden at resolution, so a path past a mispredicted refusal
     // reaches null.
-    let held = src.rights_mask(member_right);
-    let source_ptr = nospec::select_ptr(held, source_ptr, core::ptr::null_mut());
+    let source = source.select(src.rights_mask(member_right));
     if !src.rights.contains(member_right)
     {
         return Err(SyscallError::InsufficientRights);
     }
 
-    // Hold source.lock outer for the entire registration sequence:
-    // duplicate-registration check, waitset_add (which takes ws.lock
-    // INNER — see WaitSetState::lock for the ordering rationale), and the
-    // back-pointer write must all be atomic from the source's perspective. Otherwise notification_send
-    // / event_queue_post / endpoint_call could read a partially-installed
-    // back-pointer and call into waitset_notify with an unregistered
-    // member, or skip the notify when the source is in fact ready.
-    //
-    // Lock acquired and released for each branch; a shared helper is not used
-    // because the source types differ and the field accesses do not share a
-    // trait. Each arm casts `source_ptr` selected by its own tag
-    // (`PinnedCap::tag_mask`), so an arm a mispredicted match reaches casts
-    // null, never a state of another type; the arm's tag is the slot's, so the
-    // select returns `source_ptr` itself, the state of the source `src` pins.
-    let member_idx_result = match source_tag
-    {
-        WaitSetSourceTag::Endpoint =>
-        {
-            #[expect(
-                clippy::cast_ptr_alignment,
-                reason = "kernel allocator guarantees object alignment"
-            )]
-            let ep = nospec::select_ptr(
-                src.tag_mask(CapTag::Endpoint),
-                source_ptr,
-                core::ptr::null_mut(),
-            )
-            .cast::<crate::ipc::endpoint::EndpointState>();
-            // SAFETY: ep is the state of the Endpoint `src` pins.
-            let lock = unsafe { &(*ep).lock };
-            // SAFETY: lock_raw pairs with the unlock_raw below.
-            let saved = unsafe { lock.lock_raw() };
-            // SAFETY: ep is live (as above), and its held lock serialises
-            // wait_set.
-            let res = if unsafe { (*ep).wait_set }.is_null()
-            {
-                // SAFETY: ws_state is the state of the WaitSet `ws_slot` pins
-                // and source_ptr that of the source `src` pins; the source's
-                // lock is held and no scheduler lock.
-                match unsafe {
-                    crate::ipc::wait_set::waitset_add(ws_state, source_ptr, source_tag, badge)
-                }
-                {
-                    Ok(idx) =>
-                    {
-                        #[expect(
-                            clippy::multiple_unsafe_ops_per_block,
-                            reason = "both writes are to ep fields its held lock serialises"
-                        )]
-                        // SAFETY: ep is live (as above), and its held lock
-                        // serialises the wait-set back-pointer fields.
-                        unsafe {
-                            (*ep).wait_set = ws_state.cast::<u8>();
-                            (*ep).wait_set_member_idx = idx;
-                        }
-                        Ok(idx)
-                    }
-                    Err(()) => Err(SyscallError::InvalidArgument),
-                }
-            }
-            else
-            {
-                Err(SyscallError::InvalidArgument)
-            };
-            // SAFETY: ep is live (as above).
-            let lock = unsafe { &(*ep).lock };
-            // SAFETY: paired with the lock_raw above.
-            unsafe { lock.unlock_raw(saved) };
-            res
-        }
-        WaitSetSourceTag::Notification =>
-        {
-            #[expect(
-                clippy::cast_ptr_alignment,
-                reason = "kernel allocator guarantees object alignment"
-            )]
-            let sig = nospec::select_ptr(
-                src.tag_mask(CapTag::Notification),
-                source_ptr,
-                core::ptr::null_mut(),
-            )
-            .cast::<crate::ipc::notification::NotificationState>();
-            // SAFETY: sig is the state of the Notification `src` pins.
-            let lock = unsafe { &(*sig).lock };
-            // SAFETY: lock_raw pairs with the unlock_raw below.
-            let saved = unsafe { lock.lock_raw() };
-            // SAFETY: sig is live (as above), and its held lock serialises
-            // wait_set.
-            let res = if unsafe { (*sig).wait_set }.is_null()
-            {
-                // Publish the observer before waitset_add reads `bits`
-                // (Dekker add half, pairing with the fence in
-                // notification_send; core/kernel/docs/scheduling-internals.md
-                // § Atomic Ordering Invariants). Either the add's readiness
-                // check sees a concurrent send's bits, or that send sees
-                // has_observer == 1, waits on sig.lock until this
-                // registration is complete, and reaches waitset_notify.
-                // SAFETY: sig is live (as above).
-                unsafe { &(*sig).has_observer }.store(1, core::sync::atomic::Ordering::Relaxed);
-                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-                // SAFETY: ws_state is the state of the WaitSet `ws_slot` pins
-                // and source_ptr that of the source `src` pins; the source's
-                // lock is held and no scheduler lock.
-                if let Ok(idx) = unsafe {
-                    crate::ipc::wait_set::waitset_add(ws_state, source_ptr, source_tag, badge)
-                }
-                {
-                    #[expect(
-                        clippy::multiple_unsafe_ops_per_block,
-                        reason = "both writes are to sig fields its held lock serialises"
-                    )]
-                    // SAFETY: sig is live (as above), and its held lock
-                    // serialises the wait-set back-pointer fields.
-                    unsafe {
-                        (*sig).wait_set = ws_state.cast::<u8>();
-                        (*sig).wait_set_member_idx = idx;
-                    }
-                    Ok(idx)
-                }
-                else
-                {
-                    // No member was installed: has_observer again
-                    // reflects the direct waiters alone.
-                    // SAFETY: sig is live (as above), and its held lock
-                    // serialises the waiters and wait_set fields it reads.
-                    unsafe { (*sig).refresh_observer() };
-                    Err(SyscallError::InvalidArgument)
-                }
-            }
-            else
-            {
-                Err(SyscallError::InvalidArgument)
-            };
-            // SAFETY: sig is live (as above).
-            let lock = unsafe { &(*sig).lock };
-            // SAFETY: paired with the lock_raw above.
-            unsafe { lock.unlock_raw(saved) };
-            res
-        }
-        WaitSetSourceTag::EventQueue =>
-        {
-            #[expect(
-                clippy::cast_ptr_alignment,
-                reason = "kernel allocator guarantees object alignment"
-            )]
-            let eq = nospec::select_ptr(
-                src.tag_mask(CapTag::EventQueue),
-                source_ptr,
-                core::ptr::null_mut(),
-            )
-            .cast::<crate::ipc::event_queue::EventQueueState>();
-            // SAFETY: eq is the state of the EventQueue `src` pins.
-            let lock = unsafe { &(*eq).lock };
-            // SAFETY: lock_raw pairs with the unlock_raw below.
-            let saved = unsafe { lock.lock_raw() };
-            // SAFETY: eq is live (as above), and its held lock serialises
-            // wait_set.
-            let res = if unsafe { (*eq).wait_set }.is_null()
-            {
-                // SAFETY: ws_state is the state of the WaitSet `ws_slot` pins
-                // and source_ptr that of the source `src` pins; the source's
-                // lock is held and no scheduler lock.
-                match unsafe {
-                    crate::ipc::wait_set::waitset_add(ws_state, source_ptr, source_tag, badge)
-                }
-                {
-                    Ok(idx) =>
-                    {
-                        #[expect(
-                            clippy::multiple_unsafe_ops_per_block,
-                            reason = "both writes are to eq fields its held lock serialises"
-                        )]
-                        // SAFETY: eq is live (as above), and its held lock
-                        // serialises the wait-set back-pointer fields.
-                        unsafe {
-                            (*eq).wait_set = ws_state.cast::<u8>();
-                            (*eq).wait_set_member_idx = idx;
-                        }
-                        Ok(idx)
-                    }
-                    Err(()) => Err(SyscallError::InvalidArgument),
-                }
-            }
-            else
-            {
-                Err(SyscallError::InvalidArgument)
-            };
-            // SAFETY: eq is live (as above).
-            let lock = unsafe { &(*eq).lock };
-            // SAFETY: paired with the lock_raw above.
-            unsafe { lock.unlock_raw(saved) };
-            res
-        }
-    };
-    member_idx_result?;
+    // SAFETY: ws_state is the state of the WaitSet `ws_slot` pins and source
+    // that of the object `src` pins; no lock is held.
+    unsafe { crate::ipc::wait_set::waitset_add(ws_state, source, badge) }
+        .map_err(|()| SyscallError::InvalidArgument)?;
 
     Ok(0)
 }
 
 /// Resolve a pinned wait-set source capability (Endpoint, Notification, or
-/// `EventQueue`) to its state pointer, its source tag, and the right a member
-/// registration requires on it (`RECEIVE`, `WAIT`, or `RECV`).
+/// `EventQueue`) to the source it is, and the right a member registration
+/// requires on it (`RECEIVE`, `WAIT`, or `RECV`).
 ///
 /// # Errors
 /// `InvalidCapability` for any other capability type.
@@ -3276,16 +3075,9 @@ pub fn sys_wait_set_add(tf: UserFrame) -> Result<u64, SyscallError>
 #[cfg(not(test))]
 unsafe fn wait_set_source(
     src: &super::PinnedCap,
-) -> Result<
-    (
-        *mut u8,
-        crate::ipc::wait_set::WaitSetSourceTag,
-        crate::cap::slot::Rights,
-    ),
-    SyscallError,
->
+) -> Result<(crate::ipc::source::Source, crate::cap::slot::Rights), SyscallError>
 {
-    use crate::ipc::wait_set::WaitSetSourceTag;
+    use crate::ipc::source::Source;
 
     if src.object.is_none()
     {
@@ -3294,7 +3086,7 @@ unsafe fn wait_set_source(
     // Each arm reads `src.object_of(<its tag>)`, the object selected by the
     // tag as data, so an arm a mispredicted tag match reaches reads through
     // null, never an object of another type.
-    let (state, tag, right) = match src.tag
+    Ok(match src.tag
     {
         CapTag::Endpoint =>
         {
@@ -3304,9 +3096,7 @@ unsafe fn wait_set_source(
                 // names the wrapper type, whose `state` field is read; the
                 // arm's tag is the slot's, so `object_of` returns the pinned
                 // object.
-                unsafe { (*header.cast::<crate::cap::object::EndpointObject>()).state }
-                    .cast::<u8>(),
-                WaitSetSourceTag::Endpoint,
+                Source::of(unsafe { (*header.cast::<crate::cap::object::EndpointObject>()).state }),
                 EpRights::RECEIVE.erase(),
             )
         }
@@ -3315,9 +3105,9 @@ unsafe fn wait_set_source(
             let header = src.object_of(CapTag::Notification);
             (
                 // SAFETY: as in the Endpoint arm.
-                unsafe { (*header.cast::<crate::cap::object::NotificationObject>()).state }
-                    .cast::<u8>(),
-                WaitSetSourceTag::Notification,
+                Source::of(unsafe {
+                    (*header.cast::<crate::cap::object::NotificationObject>()).state
+                }),
                 NtfRights::WAIT.erase(),
             )
         }
@@ -3326,9 +3116,9 @@ unsafe fn wait_set_source(
             let header = src.object_of(CapTag::EventQueue);
             (
                 // SAFETY: as in the Endpoint arm.
-                unsafe { (*header.cast::<crate::cap::object::EventQueueObject>()).state }
-                    .cast::<u8>(),
-                WaitSetSourceTag::EventQueue,
+                Source::of(unsafe {
+                    (*header.cast::<crate::cap::object::EventQueueObject>()).state
+                }),
                 EqRights::RECV.erase(),
             )
         }
@@ -3346,8 +3136,7 @@ unsafe fn wait_set_source(
         | CapTag::EntropyControl
         | CapTag::KernelLog
         | CapTag::PmuControl => return Err(SyscallError::InvalidCapability),
-    };
-    Ok((state, tag, right))
+    })
 }
 
 /// `SYS_WAIT_SET_REMOVE` (27): unregister a source from a wait set.
@@ -3358,15 +3147,8 @@ unsafe fn wait_set_source(
 /// Clears the back-pointer on the source. Stale entries for the removed
 /// member are silently skipped by subsequent `SYS_WAIT_SET_WAIT` calls.
 #[cfg(not(test))]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one logical operation (cap resolution plus the per-source back-pointer clear under \
-              the documented lock order) whose source arms share the lock bookkeeping"
-)]
 pub fn sys_wait_set_remove(tf: UserFrame) -> Result<u64, SyscallError>
 {
-    use crate::ipc::wait_set::WaitSetSourceTag;
-
     let ws_idx = tf.arg(0);
     let src_handle = tf.arg(1);
 
@@ -3392,142 +3174,16 @@ pub fn sys_wait_set_remove(tf: UserFrame) -> Result<u64, SyscallError>
         (*ws_obj).state
     };
 
-    // Look up source to get its raw state pointer, pinned for the call. The
-    // member is vacated and the back-pointer cleared in one critical section
-    // under source.lock, which detaches the member from every wait-set
-    // observation path.
+    // Look up the source, pinned for the call.
     // SAFETY: cspace_ptr is the running thread's bound CSpace; no lock held.
     let src = unsafe { super::pin_slot(cspace_ptr, src_handle) }?;
     // SAFETY: src pins the object it names.
-    let (source_ptr, source_tag, _) = unsafe { wait_set_source(&src) }?;
+    let (source, _) = unsafe { wait_set_source(&src) }?;
 
-    // Hold source.lock outer for waitset_remove (ws.lock INNER) and the
-    // back-pointer clear, mirroring the lock order in sys_wait_set_add.
-    //
-    // Each arm casts `source_ptr` selected by its own tag, as in
-    // `sys_wait_set_add`, so its state pointer is that of the source `src`
-    // pins.
-    let remove_result = match source_tag
-    {
-        WaitSetSourceTag::Endpoint =>
-        {
-            #[expect(
-                clippy::cast_ptr_alignment,
-                reason = "kernel allocator guarantees object alignment"
-            )]
-            let ep = nospec::select_ptr(
-                src.tag_mask(CapTag::Endpoint),
-                source_ptr,
-                core::ptr::null_mut(),
-            )
-            .cast::<crate::ipc::endpoint::EndpointState>();
-            // SAFETY: ep is the state of the Endpoint `src` pins.
-            let lock = unsafe { &(*ep).lock };
-            // SAFETY: lock_raw pairs with the unlock_raw below.
-            let saved = unsafe { lock.lock_raw() };
-            // SAFETY: ws_state is the state of the WaitSet `ws_slot` pins; the
-            // source's lock is held and no scheduler lock.
-            let res = unsafe { crate::ipc::wait_set::waitset_remove(ws_state, source_ptr) };
-            if res.is_ok()
-            {
-                #[expect(
-                    clippy::multiple_unsafe_ops_per_block,
-                    reason = "both writes are to ep fields its held lock serialises"
-                )]
-                // SAFETY: ep is live (as above), and its held lock serialises
-                // the wait-set back-pointer fields.
-                unsafe {
-                    (*ep).wait_set = core::ptr::null_mut();
-                    (*ep).wait_set_member_idx = 0;
-                }
-            }
-            // SAFETY: ep is live (as above).
-            let lock = unsafe { &(*ep).lock };
-            // SAFETY: paired with the lock_raw above.
-            unsafe { lock.unlock_raw(saved) };
-            res
-        }
-        WaitSetSourceTag::Notification =>
-        {
-            #[expect(
-                clippy::cast_ptr_alignment,
-                reason = "kernel allocator guarantees object alignment"
-            )]
-            let sig = nospec::select_ptr(
-                src.tag_mask(CapTag::Notification),
-                source_ptr,
-                core::ptr::null_mut(),
-            )
-            .cast::<crate::ipc::notification::NotificationState>();
-            // SAFETY: sig is the state of the Notification `src` pins.
-            let lock = unsafe { &(*sig).lock };
-            // SAFETY: lock_raw pairs with the unlock_raw below.
-            let saved = unsafe { lock.lock_raw() };
-            // SAFETY: ws_state is the state of the WaitSet `ws_slot` pins; the
-            // source's lock is held and no scheduler lock.
-            let res = unsafe { crate::ipc::wait_set::waitset_remove(ws_state, source_ptr) };
-            if res.is_ok()
-            {
-                #[expect(
-                    clippy::multiple_unsafe_ops_per_block,
-                    reason = "every access is to sig fields its held lock serialises"
-                )]
-                // SAFETY: sig is live (as above), and its held lock serialises
-                // the wait-set back-pointer fields and the waiters
-                // refresh_observer reads.
-                unsafe {
-                    (*sig).wait_set = core::ptr::null_mut();
-                    (*sig).wait_set_member_idx = 0;
-                    // Keep has_observer set only while a direct waiter is queued.
-                    (*sig).refresh_observer();
-                }
-            }
-            // SAFETY: sig is live (as above).
-            let lock = unsafe { &(*sig).lock };
-            // SAFETY: paired with the lock_raw above.
-            unsafe { lock.unlock_raw(saved) };
-            res
-        }
-        WaitSetSourceTag::EventQueue =>
-        {
-            #[expect(
-                clippy::cast_ptr_alignment,
-                reason = "kernel allocator guarantees object alignment"
-            )]
-            let eq = nospec::select_ptr(
-                src.tag_mask(CapTag::EventQueue),
-                source_ptr,
-                core::ptr::null_mut(),
-            )
-            .cast::<crate::ipc::event_queue::EventQueueState>();
-            // SAFETY: eq is the state of the EventQueue `src` pins.
-            let lock = unsafe { &(*eq).lock };
-            // SAFETY: lock_raw pairs with the unlock_raw below.
-            let saved = unsafe { lock.lock_raw() };
-            // SAFETY: ws_state is the state of the WaitSet `ws_slot` pins; the
-            // source's lock is held and no scheduler lock.
-            let res = unsafe { crate::ipc::wait_set::waitset_remove(ws_state, source_ptr) };
-            if res.is_ok()
-            {
-                #[expect(
-                    clippy::multiple_unsafe_ops_per_block,
-                    reason = "both writes are to eq fields its held lock serialises"
-                )]
-                // SAFETY: eq is live (as above), and its held lock serialises
-                // the wait-set back-pointer fields.
-                unsafe {
-                    (*eq).wait_set = core::ptr::null_mut();
-                    (*eq).wait_set_member_idx = 0;
-                }
-            }
-            // SAFETY: eq is live (as above).
-            let lock = unsafe { &(*eq).lock };
-            // SAFETY: paired with the lock_raw above.
-            unsafe { lock.unlock_raw(saved) };
-            res
-        }
-    };
-    remove_result.map_err(|()| SyscallError::InvalidCapability)?;
+    // SAFETY: ws_state is the state of the WaitSet `ws_slot` pins and source
+    // that of the object `src` pins; no lock is held.
+    unsafe { crate::ipc::wait_set::waitset_remove(ws_state, source) }
+        .map_err(|()| SyscallError::InvalidCapability)?;
 
     Ok(0)
 }

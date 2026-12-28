@@ -2653,7 +2653,7 @@ unsafe fn watchdog_read_source(
         {
             let eq = blocked_on.cast::<crate::ipc::event_queue::EventQueueState>();
             // SAFETY: the event queue is live and locked (caller contract).
-            let waiters = unsafe { &(*eq).waiters };
+            let waiters = unsafe { &(*eq).header.waiters };
             // SAFETY: t is a valid TCB and the source lock is held.
             let queued = unsafe { waiters.contains(t) };
             // SAFETY: as for waiters; count is atomic.
@@ -2670,7 +2670,7 @@ unsafe fn watchdog_read_source(
         {
             let sig = blocked_on.cast::<crate::ipc::notification::NotificationState>();
             // SAFETY: the notification is live and locked (caller contract).
-            let waiters = unsafe { &(*sig).waiters };
+            let waiters = unsafe { &(*sig).header.waiters };
             // SAFETY: t is a valid TCB and the source lock is held.
             let queued = unsafe { waiters.contains(t) };
             // SAFETY: as for waiters; bits is atomic.
@@ -2689,7 +2689,7 @@ unsafe fn watchdog_read_source(
             // SAFETY: the endpoint is live and locked (caller contract).
             let state = unsafe { &*ep };
             // SAFETY: as for state; its lock serialises the queues.
-            let send_head = head_tid(unsafe { state.send.head() });
+            let send_head = head_tid(unsafe { state.header.waiters.head() });
             // SAFETY: as for send_head.
             let recv_head = head_tid(unsafe { state.recv.head() });
             SourceSnapshot::Endpoint {
@@ -2701,7 +2701,7 @@ unsafe fn watchdog_read_source(
         {
             let ws = blocked_on.cast::<crate::ipc::wait_set::WaitSetState>();
             // SAFETY: the wait set is live and locked (caller contract).
-            let waiters = unsafe { &(*ws).waiters };
+            let waiters = unsafe { &(*ws).header.waiters };
             // SAFETY: t is a valid TCB and the source lock is held.
             let queued = unsafe { waiters.contains(t) };
             SourceSnapshot::WaitSet { queued }

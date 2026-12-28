@@ -3586,94 +3586,6 @@ unsafe fn defer_self_teardown(ptr: NonNull<KernelObjectHeader>, what: &str)
     unsafe { crate::cap::reaper::hand_over(ptr) };
 }
 
-/// Unlink a dying thread from the source queue its park binding names, under
-/// the source lock `ipc::lock_bound_source` took (step 11 of
-/// core/kernel/docs/thread-lifecycle-and-sleep.md § `dealloc_object(Thread)`
-/// Drain Protocol). A thread a waker already claimed is not on the queue, and
-/// the unlink is a no-op.
-///
-/// # Safety
-/// `tcb` is the dying, valid TCB; `blocked_on` is the source state its
-/// binding names under `bound_state` (a source-blocking state), whose lock the
-/// caller holds together with `tcb`'s `sched_lock`.
-#[expect(
-    clippy::cast_ptr_alignment,
-    reason = "blocked_on_object stores a type-erased pointer to the source state bound_state \
-              names, whose allocation guarantees its alignment"
-)]
-#[cfg(not(test))]
-unsafe fn unlink_dying_waiter(
-    tcb: *mut crate::sched::thread::ThreadControlBlock,
-    bound_state: crate::sched::thread::IpcThreadState,
-    blocked_on: *mut u8,
-)
-{
-    use crate::sched::thread::IpcThreadState;
-
-    // blocked_on is the live source of the named type, and its lock is held
-    // (contract), which serialises every queue edit below.
-    match bound_state
-    {
-        IpcThreadState::BlockedOnNotification =>
-        {
-            let sig = blocked_on.cast::<crate::ipc::notification::NotificationState>();
-            // SAFETY: blocked_on is the live NotificationState bound_state names, its
-            // lock held (contract), which serialises every edit of its wait queue.
-            let waiters = unsafe { &mut (*sig).waiters };
-            // SAFETY: tcb is a valid TCB (contract); the source lock is held.
-            if unsafe { waiters.remove(tcb) }
-            {
-                // SAFETY: as for `waiters`.
-                unsafe { (*sig).refresh_observer() };
-            }
-        }
-        IpcThreadState::BlockedOnSend =>
-        {
-            // SAFETY: blocked_on is the live EndpointState bound_state names, its
-            // lock held (contract).
-            let ep = unsafe { &mut *blocked_on.cast::<crate::ipc::endpoint::EndpointState>() };
-            // SAFETY: tcb is a valid TCB (contract); ep.lock, which serialises
-            // every edit of the send queue, is held.
-            unsafe { ep.send.remove(tcb) };
-            // Republish send-queue level (#285-adjacent): this unlink can
-            // empty the queue, and the wait-set self-heal reads the shadow
-            // locklessly.
-            // SAFETY: ep.lock is held (contract).
-            unsafe { ep.refresh_send_ready() };
-        }
-        IpcThreadState::BlockedOnRecv =>
-        {
-            // SAFETY: blocked_on is the live EndpointState bound_state names, its
-            // lock held (contract).
-            let ep = unsafe { &mut *blocked_on.cast::<crate::ipc::endpoint::EndpointState>() };
-            // SAFETY: tcb is a valid TCB (contract); ep.lock, which serialises
-            // every edit of the recv queue, is held.
-            unsafe { ep.recv.remove(tcb) };
-        }
-        IpcThreadState::BlockedOnEventQueue =>
-        {
-            let eq = blocked_on.cast::<crate::ipc::event_queue::EventQueueState>();
-            // SAFETY: blocked_on is the live EventQueueState bound_state names, its
-            // lock held (contract), which serialises every edit of its wait queue.
-            let waiters = unsafe { &mut (*eq).waiters };
-            // SAFETY: tcb is a valid TCB (contract); the source lock is held.
-            unsafe { waiters.remove(tcb) };
-        }
-        IpcThreadState::BlockedOnWaitSet =>
-        {
-            let ws = blocked_on.cast::<crate::ipc::wait_set::WaitSetState>();
-            // SAFETY: blocked_on is the live WaitSetState bound_state names, its
-            // lock held (contract), which serialises every edit of its wait queue.
-            let waiters = unsafe { &mut (*ws).waiters };
-            // SAFETY: tcb is a valid TCB (contract); the source lock is held.
-            unsafe { waiters.remove(tcb) };
-        }
-        // Not a source-blocking state: no wait queue holds the thread.
-        IpcThreadState::None | IpcThreadState::BlockedOnReply | IpcThreadState::BlockedOnFault =>
-        {}
-    }
-}
-
 // ── Dealloc cascade stack ─────────────────────────────────────────────────────
 
 /// Width of the cascade link a queued header holds: the 32 bits of
@@ -5246,7 +5158,7 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                 // detach above came after that turn, so this queues behind it
                 // too (ipc::wait_set::wait_set_drop).
                 // SAFETY: state is live until its drop below.
-                let lock = unsafe { &(*state).lock };
+                let lock = unsafe { &(*state).header.lock };
                 // SAFETY: the state is drained, so no binding names it;
                 // dealloc_object holds no lock.
                 unsafe { crate::ipc::wait_out_bound_tickets(lock) };
@@ -5317,7 +5229,7 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                 // the notification through, so no waiter joins meanwhile.
                 {
                     // SAFETY: state validated non-null; NotificationState live.
-                    let lock = unsafe { &(*state).lock };
+                    let lock = unsafe { &(*state).header.lock };
                     // SAFETY: the returned flags are passed, through the drain,
                     // to the `unlock_raw` below.
                     let mut saved = unsafe { lock.lock_raw() };
@@ -5327,13 +5239,12 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                     // SAFETY: state validated non-null and live until its drop
                     // below; sig.lock is held, and no other lock.
                     unsafe {
-                        crate::ipc::wait_set::detach_dying_source(
-                            state.cast::<u8>(),
-                            crate::ipc::wait_set::WaitSetSourceTag::Notification,
-                        );
+                        crate::ipc::wait_set::detach_dying_source(crate::ipc::source::Source::of(
+                            state,
+                        ));
                     }
                     // SAFETY: state is live (validated above).
-                    let waiters = unsafe { &raw mut (*state).waiters };
+                    let waiters = unsafe { &raw mut (*state).header.waiters };
                     // SAFETY: sig.lock held with flags `saved`, and no other
                     // lock; the notification is live until its free below, and
                     // dealloc_object runs where interrupts may be taken.
@@ -5382,7 +5293,7 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                 // detach above came after that turn, so this queues behind it
                 // too (ipc::wait_set::wait_set_drop).
                 // SAFETY: state is live until its drop below.
-                let lock = unsafe { &(*state).lock };
+                let lock = unsafe { &(*state).header.lock };
                 // SAFETY: the state is drained, so no binding names it;
                 // dealloc_object holds no lock.
                 unsafe { crate::ipc::wait_out_bound_tickets(lock) };
@@ -5478,7 +5389,7 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                 // detach above came after that turn, so this queues behind it
                 // too (ipc::wait_set::wait_set_drop).
                 // SAFETY: state is live until its drop below.
-                let lock = unsafe { &(*state).lock };
+                let lock = unsafe { &(*state).header.lock };
                 // SAFETY: the state is drained, so no binding names it;
                 // dealloc_object holds no lock.
                 unsafe { crate::ipc::wait_out_bound_tickets(lock) };
@@ -5562,7 +5473,7 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                 // detached, so this queues behind that turn too
                 // (ipc::wait_set::detach_dying_source).
                 // SAFETY: state is live until its drop below.
-                let lock = unsafe { &(*state).lock };
+                let lock = unsafe { &(*state).header.lock };
                 // SAFETY: the state is drained, so no binding names it;
                 // dealloc_object holds no lock.
                 unsafe { crate::ipc::wait_out_bound_tickets(lock) };
@@ -5934,7 +5845,7 @@ unsafe fn dealloc_thread(
                         {
                             // SAFETY: `held` holds the live source's
                             // lock and tcb's sched_lock.
-                            unsafe { unlink_dying_waiter(tcb, bound_state, blocked_obj) };
+                            unsafe { crate::ipc::unlink_waiter(tcb, bound_state, blocked_obj) };
                             // Retire the binding inside the hold, so
                             // no later reader passes its re-read once
                             // the source no longer queues tcb.

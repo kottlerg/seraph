@@ -1300,7 +1300,7 @@ unsafe fn claim_queued_fault(
     )]
     let ep = blocked_on.cast::<crate::ipc::endpoint::EndpointState>();
     // SAFETY: `held` holds ep.lock on the live endpoint the binding names.
-    let send = unsafe { &mut (*ep).send };
+    let send = unsafe { &mut (*ep).header.waiters };
     // SAFETY: ep.lock is held, and tcb is a valid TCB.
     let unlinked = unsafe { send.remove(tcb) };
     if unlinked

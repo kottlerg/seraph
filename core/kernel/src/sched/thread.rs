@@ -260,6 +260,23 @@ pub enum IpcThreadState
 
 impl IpcThreadState
 {
+    /// Whether a thread in this state waits on a source, an object whose state
+    /// starts with a [`SourceHeader`](crate::ipc::source::SourceHeader) and
+    /// which `blocked_on_object` names. A thread that waits for a reply names
+    /// the server's TCB there, and one that only sleeps nothing.
+    pub const fn waits_on_source(self) -> bool
+    {
+        match self
+        {
+            Self::BlockedOnSend
+            | Self::BlockedOnRecv
+            | Self::BlockedOnNotification
+            | Self::BlockedOnEventQueue
+            | Self::BlockedOnWaitSet => true,
+            Self::None | Self::BlockedOnReply | Self::BlockedOnFault => false,
+        }
+    }
+
     /// This state's code in a carry word (`sched::sleep_home::CarrySnap`).
     pub const fn carry_code(self) -> u8
     {

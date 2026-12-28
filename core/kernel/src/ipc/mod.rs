@@ -750,16 +750,17 @@ pub(crate) unsafe fn lock_bound_source_bounded(
     BoundLock::Contended
 }
 
-/// The lock of the source state `blocked_on` points at, typed by the
-/// source-blocking `ipc_state`; `None` for any other state.
+/// The lock of the source `blocked_on` points at, for the source-blocking
+/// `ipc_state` that recorded it; `None` for any other state, whose binding
+/// names no source.
 ///
 /// # Safety
-/// `blocked_on` must point at a live source state of the type `ipc_state`
-/// names. Only the lock field's address is computed; nothing is read.
+/// For a source-blocking `ipc_state`, `blocked_on` points at a live source's
+/// state. Only the lock field's address is computed; nothing is read.
 #[expect(
     clippy::cast_ptr_alignment,
-    reason = "blocked_on_object stores a type-erased pointer to the source state ipc_state names, \
-              whose allocation guarantees its alignment"
+    reason = "blocked_on_object stores a type-erased pointer to a source state, whose allocation \
+              guarantees its alignment"
 )]
 #[cfg(not(test))]
 pub(crate) unsafe fn source_lock_of(
@@ -767,33 +768,81 @@ pub(crate) unsafe fn source_lock_of(
     blocked_on: *mut u8,
 ) -> Option<*const crate::sync::Spinlock>
 {
+    ipc_state.waits_on_source().then(|| {
+        // SAFETY: every source's state starts with its header, and blocked_on
+        // points at a live one (contract).
+        unsafe { &raw const (*blocked_on.cast::<source::SourceHeader>()).lock }
+    })
+}
+
+/// Remove `tcb` from the queue of the source it is parked on, and republish
+/// what the source derives from that queue. Returns whether it was there: for a
+/// canceller the claim of the wait, and `false` when a waker or another
+/// canceller claimed it first.
+///
+/// # Safety
+/// `tcb` is a valid TCB. For a source-blocking `ipc_state`, `blocked_on` is
+/// the live source that state names, and the caller holds its lock.
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "blocked_on_object stores a type-erased pointer to the source state ipc_state names, \
+              whose allocation guarantees its alignment"
+)]
+#[cfg(not(test))]
+pub(crate) unsafe fn unlink_waiter(
+    tcb: *mut crate::sched::thread::ThreadControlBlock,
+    ipc_state: crate::sched::thread::IpcThreadState,
+    blocked_on: *mut u8,
+) -> bool
+{
     use crate::sched::thread::IpcThreadState;
 
-    #[expect(
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "every operation projects to the lock field of the state blocked_on points at, \
-                  whose type ipc_state names by the contract"
-    )]
-    // SAFETY: blocked_on points at a live state of the named type (contract),
-    // so each field projection stays in bounds of that allocation.
-    unsafe {
-        match ipc_state
+    match ipc_state
+    {
+        IpcThreadState::BlockedOnSend =>
         {
-            IpcThreadState::BlockedOnSend | IpcThreadState::BlockedOnRecv => Some(
-                core::ptr::addr_of!((*blocked_on.cast::<endpoint::EndpointState>()).lock),
-            ),
-            IpcThreadState::BlockedOnNotification => Some(core::ptr::addr_of!(
-                (*blocked_on.cast::<notification::NotificationState>()).lock
-            )),
-            IpcThreadState::BlockedOnEventQueue => Some(core::ptr::addr_of!(
-                (*blocked_on.cast::<event_queue::EventQueueState>()).lock
-            )),
-            IpcThreadState::BlockedOnWaitSet => Some(core::ptr::addr_of!(
-                (*blocked_on.cast::<wait_set::WaitSetState>()).lock
-            )),
-            IpcThreadState::None
-            | IpcThreadState::BlockedOnReply
-            | IpcThreadState::BlockedOnFault => None,
+            // SAFETY: blocked_on is a live endpoint, its lock held (contract).
+            let ep = unsafe { &mut *blocked_on.cast::<endpoint::EndpointState>() };
+            // SAFETY: tcb is valid, and the held lock owns the queue.
+            let unlinked = unsafe { ep.header.waiters.remove(tcb) };
+            // SAFETY: ep.lock is held.
+            unsafe { ep.refresh_send_ready() };
+            unlinked
+        }
+        IpcThreadState::BlockedOnRecv =>
+        {
+            // SAFETY: as for BlockedOnSend.
+            let recv = unsafe { &mut (*blocked_on.cast::<endpoint::EndpointState>()).recv };
+            // The queue, or the parked-receiver slot, holds the receive.
+            // SAFETY: tcb is valid, and the held lock owns the queue.
+            unsafe { recv.remove(tcb) }
+        }
+        IpcThreadState::BlockedOnNotification =>
+        {
+            // SAFETY: blocked_on is a live notification, its lock held
+            // (contract).
+            let sig = unsafe { &mut *blocked_on.cast::<notification::NotificationState>() };
+            // SAFETY: tcb is valid, and the held lock owns the queue.
+            let unlinked = unsafe { sig.header.waiters.remove(tcb) };
+            if unlinked
+            {
+                // Left set, the observer would keep every later send on the
+                // slow path.
+                sig.refresh_observer();
+            }
+            unlinked
+        }
+        IpcThreadState::BlockedOnEventQueue | IpcThreadState::BlockedOnWaitSet =>
+        {
+            // SAFETY: blocked_on is a live source, whose state starts with its
+            // header, and its lock is held (contract).
+            let waiters = unsafe { &mut (*blocked_on.cast::<source::SourceHeader>()).waiters };
+            // SAFETY: tcb is valid, and the held lock owns the queue.
+            unsafe { waiters.remove(tcb) }
+        }
+        IpcThreadState::None | IpcThreadState::BlockedOnReply | IpcThreadState::BlockedOnFault =>
+        {
+            false
         }
     }
 }
@@ -806,6 +855,7 @@ pub mod fault;
 pub mod message;
 pub mod notification;
 pub mod recv_park;
+pub mod source;
 pub mod upcall;
 pub mod wait_set;
 #[cfg(test)]

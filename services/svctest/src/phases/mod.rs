@@ -44,10 +44,9 @@
 //!     at the class's next ordinal, and requires the restart at ordinal 1.
 //!     The `drivers_hwrng_restart` phase last inside [`drivers`], after the
 //!     phases that read the entropy driver, for the same reason.
-//! 11. [`entropyd`] early, before [`logd_restart`]: it reads entropyd's
-//!     first-contribution line, logged once at entropyd's start, from logd's
-//!     history, which a later phase's lines could evict and which the next
-//!     logd instance does not hold.
+//! 11. [`entropyd`] before [`logd_restart`]: it ends entropyd and reads the
+//!     next instance's first-contribution line, logged once at its start, from
+//!     logd's history, which the next logd instance does not hold.
 //! 12. [`swap`] after every phase that uses the `memhog` fixture ([`svcmgr`],
 //!     [`oom`], [`timed`], [`logd_restart`]): it holds the level at `CRITICAL` while it
 //!     restores chunks from the restore headroom, which on a slow host outlasts

@@ -267,9 +267,10 @@ start-up work of the ubench image that goes on after ubench starts must end befo
 and whoever adds a service to that image checks that its start does. Two pieces of it do go on, and
 ubench waits for the end of each before its first benchmark:
 
-- init's reap: procmgr polls the kernel's teardown of init's objects with 1 ms sleeps, which end at
-  the ticks that end the settle's. ubench asks procmgr whether init is reaped (`QUERY_INIT_REAP`,
-  [procmgr IPC Interface](../procmgr/docs/ipc-interface.md)), every 1 ms for at least 30 s;
+- init's reap: the kernel's reaper tears init's objects down after procmgr's reap has deleted them,
+  init's CSpace last. ubench asks procmgr whether init is reaped and its CSpace freed
+  (`QUERY_INIT_REAP`, [procmgr IPC Interface](../procmgr/docs/ipc-interface.md)), every 1 ms for at
+  least 30 s;
 - sessiond's start, which reads its configuration from the disk and waits for logd's handover.
   ubench calls sessiond through its `sessiond.deny` seed, a `SEND` without a right that sessiond's
   test recipe provides: the call waits, for at most 30 s, until a service thread receives it, and is

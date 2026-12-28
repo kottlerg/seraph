@@ -50,13 +50,26 @@ sources, reclaim scratch, AP trampoline; see
 §"Handover"). Both entry points feed the same free
 pool, so every pool frame is uniform anonymous RAM: a consumer may map any of
 it read-only, read-write, or read-execute (W^X still enforced at map time). A
-donated run joins the pool only when memmgr's cap is the only reference to its
-Memory object and none of its bytes is retyped (the first three reads of the
-quiescence check, [Reclamation](#reclamation)), as a reclaimed frame does; one
-that another capability (devmgr's derivation of a boot module's source) or a
-kernel object init retyped still reaches waits on the deferred list, charged to
-no budget node, until a recheck finds it quiescent, since the kernel refuses its
-merges until then ([Coalescing](#coalescing)).
+donated run joins the pool only when it passes the whole quiescence check
+([Reclamation](#reclamation)), as a reclaimed frame does; one that another
+capability (devmgr's derivation of a boot module's source), a kernel object init
+retyped, or a mapping still reaches waits on the deferred list, charged to no
+budget node, until a recheck finds it quiescent. The kernel refuses its merges
+until then ([Coalescing](#coalescing)), and it refuses to retype a mapped page, so
+a mapped run in the pool could fail the process it is granted to. procmgr donates
+init's pages as soon as it has deleted init's AddressSpace, which the kernel's
+reaper tears down some time later, so most of init's runs wait at first.
+
+What pools them needs no failed selection. procmgr deletes init's CSpace after
+its AddressSpace, and the reaper tears the two down in that order, so once the
+CSpace is freed no mapping of init's is left. procmgr then returns the page of
+its release probe
+([`services/procmgr/docs/ipc-interface.md`](../../procmgr/docs/ipc-interface.md)
+§"`QUERY_INIT_REAP`"), and that `RELEASE_MEMORY_CAPS` rechecks the list. One
+recheck checks at most 64 runs, more than init donates on a QEMU boot (35);
+runs past that, and all of them when procmgr could not place the probe, wait for
+a later recheck, which every release and every process death makes.
+
 This requires each pool frame's Memory cap to carry **WRITE, EXECUTE,
 RETYPE, and PHYS** rights — memmgr derives the R/RW/RX inner from the pooled
 outer on demand and `cap_derive` only narrows rights, so a frame whose outer
@@ -1633,29 +1646,31 @@ descriptor node is rewritten into a run node in place, as a pooled frame's is, s
 never allocates and cannot fail. A deferred run is owned by memmgr and counted in `pool_total`, lent
 to no process, and never granted; it keeps its budget node and stays charged to it until a recheck
 pools it (§ Distribution policy), and a donated run, charged to none, waits the same way (§ Pool
-Ingest). Before every `PROCESS_DIED`, `RELEASE_MEMORY_CAPS`, and
-`UNREGISTER_REGION`, and before any selection from the free pool fails (a `REQUEST_MEMORY_CAPS`
-grant, a demand fault's run, or memmgr's own arena, index, page-table, or `CSpace` growth), memmgr
-rechecks the deferred list, oldest run first, after a failed selection has drained the receive
-threads' caches into the pool and failed again (§ Per-CPU caches): each run that has become
-quiescent joins the free pool (and the failed selection runs once more), and each that has not goes
-to the back of the list, so successive rechecks visit every run. Only the first of these in a
-section of G rechecks; later ones in the same section find the recheck done. A section starts each
-time a receive thread takes G: for the message's handling, if any, again after each release of G
-within the turn (a reply sent alone, a demand fault's write, map or unmap, a cache refill's split,
-a teardown's revokes),
-and for the `CSpace` top-up before the next receive (§ Receive loop, Sections of G). A handler's
-recheck at entry therefore always runs, and so does the top-up's before a failed receive's retry,
-which is what refills a spent receive reserve. One recheck checks at most `DEFERRED_RECHECK_BATCH`
-(64) runs and spends at most `DEFERRED_RECHECK_WINDOWS` (256) mapping-count queries of up to 512
-pages each, plus the rest of the run that crosses that budget, after which it stops and leaves the
-runs behind at the head for the next recheck. A section's deferred kernel queries are therefore
-bounded by three per run checked plus 256, plus the windows of the largest deferred run. No timer
-drives it; a run that becomes quiescent while no message arrives waits for the next one, or for the
-next retry of a failed receive. A run whose reaching capability, object, or mapping never goes, held
-by a process that never drops it, stays deferred for the rest of the boot, and `QUERY_POOL_STATUS`
-reports the deferred total (see [`ipc-interface.md`](ipc-interface.md#label-6-query_pool_status) §
-Label 6).
+Ingest). A donation checks each of its at most 4 runs once: three queries and one mapping-count
+query per 512 pages of the run, with G held. On a QEMU boot init's 35 donated runs hold about 1130
+pages together on riscv64 and 1270 on x86_64, so none takes more than 3 of those; a RAM cap that
+init did not forward can be of any size, and takes one per 2 MiB. Before every `PROCESS_DIED`,
+`RELEASE_MEMORY_CAPS`, and `UNREGISTER_REGION`, and before any selection from the free pool fails (a
+`REQUEST_MEMORY_CAPS` grant, a demand fault's run, or memmgr's own arena, index, page-table, or
+`CSpace` growth), memmgr rechecks the deferred list, oldest run first, after a failed selection has
+drained the receive threads' caches into the pool and failed again (§ Per-CPU caches): each run that
+has become quiescent joins the free pool (and the failed selection runs once more), and each that
+has not goes to the back of the list, so successive rechecks visit every run. Only the first of
+these in a section of G rechecks; later ones in the same section find the recheck done. A section
+starts each time a receive thread takes G: for the message's handling, if any, again after each
+release of G within the turn (a reply sent alone, a demand fault's write, map or unmap, a cache
+refill's split, a teardown's revokes), and for the `CSpace` top-up before the next receive (§
+Receive loop, Sections of G). A handler's recheck at entry therefore always runs, and so does the
+top-up's before a failed receive's retry, which is what refills a spent receive reserve. One recheck
+checks at most `DEFERRED_RECHECK_BATCH` (64) runs and spends at most `DEFERRED_RECHECK_WINDOWS`
+(256) mapping-count queries of up to 512 pages each, plus the rest of the run that crosses that
+budget, after which it stops and leaves the runs behind at the head for the next recheck. A
+section's deferred kernel queries are therefore bounded by three per run checked plus 256, plus the
+windows of the largest deferred run. No timer drives it; a run that becomes quiescent while no
+message arrives waits for the next one, or for the next retry of a failed receive. A run whose
+reaching capability, object, or mapping never goes, held by a process that never drops it, stays
+deferred for the rest of the boot, and `QUERY_POOL_STATUS` reports the deferred total (see
+[`ipc-interface.md`](ipc-interface.md#label-6-query_pool_status) § Label 6).
 
 memmgr does not revoke its intermediary's derivations before pooling: a revoke reaches no mapping
 already made, and it would cut off every holder below the intermediary, a holder of a derivation

@@ -196,17 +196,17 @@ fn await_sessiond(sessiond: u64) -> Outcome
     }
 }
 
-/// Wait until procmgr reports that init is reaped (`QUERY_INIT_REAP`,
-/// services/procmgr/docs/ipc-interface.md), which runs beside ubench's start.
+/// Wait until procmgr reports that init is reaped and its `CSpace` freed
+/// (`QUERY_INIT_REAP`, services/procmgr/docs/ipc-interface.md), which runs
+/// beside ubench's start.
 ///
-/// The reap polls the kernel's teardown of init with sleeps of 1 ms, which end
-/// at the ticks that end [`settle`]'s, so a loop opened while it runs can open
-/// with a thread it woke, the kernel's reaper or logd's, waiting on the CPU
-/// (services/ubench/README.md § Settled CPU).
+/// The kernel's reaper frees the `CSpace` last of init's objects, some time
+/// after procmgr's reap, so a loop opened before that can open with the reaper
+/// waiting on the CPU (services/ubench/README.md § Settled CPU).
 ///
 /// # Errors
 /// A failed or refused query, or [`INIT_REAP_POLLS`] of them with init not
-/// reaped.
+/// reaped or its `CSpace` still held.
 fn await_init_reap() -> Outcome
 {
     let procmgr = std::os::seraph::startup_info().procmgr_endpoint;
@@ -221,7 +221,7 @@ fn await_init_reap() -> Outcome
         {
             return Err(format!("init's reap: procmgr replied {}", reply.label));
         }
-        if reply.word(0) != 0
+        if reply.word(0) != 0 && reply.word(1) != procmgr_labels::INIT_REAP_PROBE_HELD
         {
             return Ok(());
         }

@@ -756,25 +756,37 @@ pub fn init_reap() -> &'static [Phase]
     }]
 }
 
-/// Wait for init's reap, then assert that it released init's `CSpace`:
-/// procmgr's release probe, an endpoint it moved into init's `CSpace` just
-/// before deleting its last cap on that `CSpace`, must have been freed with
-/// it (`QUERY_INIT_REAP` reports `INIT_REAP_PROBE_RELEASED`; see
-/// `services/procmgr/docs/ipc-interface.md` § `QUERY_INIT_REAP`). A kernel
-/// that kept init's `CSpace` alive past its last capability reports
-/// `INIT_REAP_PROBE_HELD`. The reap waits for init-logd's exit after
-/// real-logd's handover, which races svctest's startup, so the phase polls.
+/// Wait until init's reap released init's `CSpace`: procmgr's release probe, an
+/// endpoint it moved into init's `CSpace` just before deleting its last cap on
+/// that `CSpace`, must be freed with it (`QUERY_INIT_REAP` reports
+/// `INIT_REAP_PROBE_RELEASED`; see `services/procmgr/docs/ipc-interface.md` §
+/// `QUERY_INIT_REAP`). The reap waits for init-logd's exit after real-logd's
+/// handover, which races svctest's startup, and the kernel frees the `CSpace`
+/// some time after the reap (`INIT_REAP_PROBE_HELD` until then), so the phase
+/// polls for both. A kernel that kept init's `CSpace` alive past its last
+/// capability reports `INIT_REAP_PROBE_HELD` to the end of the poll.
 pub fn init_cspace_released_phase(_: &Caps)
+{
+    await_init_released();
+}
+
+/// Wait until procmgr reports init's `CSpace` freed, which it is only after
+/// init's `AddressSpace` (docs/process-lifecycle.md § Init reap): from the
+/// return on, no mapping of init's holds a donated run on memmgr's deferred
+/// list. Panics when the probe was not placed or does not read released within
+/// the poll budget.
+pub(crate) fn await_init_released()
 {
     use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 
     const POLL_INTERVAL_MS: u64 = 10;
     // 30 s: far past the handover on every CI cell, short enough to fail
-    // rather than hang when the reap never runs.
+    // rather than hang when the reap never runs or never releases.
     const MAX_POLLS: u32 = 3000;
 
     let procmgr = startup_info().procmgr_endpoint;
     let query = IpcMessage::builder(procmgr_labels::QUERY_INIT_REAP).build();
+    let mut reaped = false;
     for _ in 0..MAX_POLLS
     {
         // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
@@ -786,19 +798,22 @@ pub fn init_cspace_released_phase(_: &Caps)
             "QUERY_INIT_REAP: procmgr replied {}",
             reply.label
         );
-        if reply.word(0) != 0
+        reaped = reply.word(0) != 0;
+        if reaped
         {
-            assert_eq!(
+            assert_ne!(
                 reply.word(1),
-                procmgr_labels::INIT_REAP_PROBE_RELEASED,
-                "init's CSpace was not released at its reap (probe outcome {})",
-                reply.word(1)
+                procmgr_labels::INIT_REAP_PROBE_UNCHECKED,
+                "procmgr could not place its release probe in init's CSpace"
             );
-            return;
+            if reply.word(1) == procmgr_labels::INIT_REAP_PROBE_RELEASED
+            {
+                return;
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(POLL_INTERVAL_MS));
     }
-    panic!("init_cspace_released: init's reap did not run within the poll budget");
+    panic!("init's reap: init's CSpace not released within the poll budget (reap ran: {reaped})");
 }
 
 /// `command_*`, `stdio_file_unsupported`, `procmgr_refusals`, `crash_endpoint`,

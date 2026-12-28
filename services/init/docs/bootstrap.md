@@ -394,14 +394,16 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
   deaths down and tears init down on the second (normally init-logd's
   death, after real-logd's `HANDOVER_RELEASE`), armed by
   `INIT_TEARDOWN_DONE` or not: both Thread caps are deleted, init's `AddressSpace` is
-  revoked + deleted (its pool donations `retype_free`'d, user-page
-  mappings vanish), the accumulated Memory caps are `DONATE_MEMORY_CAPS`'d to
-  memmgr's pool, and procmgr's cap on init's `CSpace` is revoked +
-  deleted; that capability is the last reference to init's `CSpace`, so
-  the deletion frees it and releases the caps init still holds
+  revoked + deleted, the accumulated Memory caps are `DONATE_MEMORY_CAPS`'d to
+  memmgr, and procmgr's cap on init's `CSpace` is revoked + deleted. The
+  deletes only start the teardown, which the kernel's reaper finishes some
+  time later, so init's mappings can still name the donated pages when memmgr
+  receives them; memmgr defers each run until no mapping names it.
+  procmgr's cap is the last reference to init's `CSpace`, so its deletion ends
+  the `CSpace`, whose teardown releases the caps init still holds
   ([Process Lifecycle](../../../docs/process-lifecycle.md#init-reap)
-  § Init reap describes those caps). Every page init owned was forwarded
-  or donated to memmgr's pool, so no `owns_memory` cap reaches its last
+  § Init reap describes the order and those caps). Every page init owned was
+  forwarded or donated to memmgr's pool, so no `owns_memory` cap reaches its last
   reference and nothing frees to the sealed buddy. Procmgr logs a summary
   line. No init-related kernel object remains, except that the kernel-direct
   page-table nodes behind init's bootstrap mappings stay consumed, an

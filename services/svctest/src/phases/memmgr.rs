@@ -1189,11 +1189,15 @@ pub(crate) fn recheck_deferred()
 /// within its budget (services/memmgr/docs/memory-pool.md § Reclamation), so
 /// the total counts as settled only after [`SETTLE_QUIET`] rechecks in a row
 /// leave it unlowered: enough to cycle a list of `SETTLE_QUIET` batches of
-/// runs, far past what a svctest boot defers.
+/// runs, far past what a svctest boot defers. The settle first waits for
+/// init's release: the pages init donated stay deferred while its dying
+/// address space maps them, and would leave the total later, at a moment of
+/// the kernel's choosing.
 pub(crate) fn settled_deferred_bytes() -> u64
 {
     // A test wait bound: it limits only how many rechecks the settle takes.
     const MAX_SETTLE: u32 = 256;
+    super::procmgr::await_init_released();
     let mut last = deferred_bytes();
     let mut quiet = 0u32;
     for _ in 0..MAX_SETTLE

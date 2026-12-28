@@ -335,8 +335,8 @@ pub struct InitInfo
     /// Each cap covers one 4 KiB stack page; init holds
     /// `init_stack_memory_count` consecutive caps starting at this slot.
     /// Used by init's reap-handoff (`procmgr.REGISTER_INIT_TEARDOWN`) to
-    /// donate the stack pages back to memmgr's pool after init's
-    /// `AddressSpace` is torn down.
+    /// donate the stack pages to memmgr, which pools them once no mapping
+    /// of init's names them.
     pub init_stack_memory_base: u64,
     /// Number of stack `Memory` caps (typically `INIT_STACK_PAGES = 4`).
     pub init_stack_memory_count: u64,

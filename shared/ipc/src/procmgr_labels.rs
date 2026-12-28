@@ -831,9 +831,13 @@ pub const CRASH_REPORTER: u64 = 63;
 /// naming the faulted thread as [`ATTACH_PROCESS`]'s target does: a process
 /// badge for the process's main thread, or a thread's crash badge. `caps[0]`
 /// is the dumper's own Thread cap with `OBSERVE`, its **watch**. There is no
-/// release request: the hold stands until the process is torn down, or until
-/// the watched thread is destroyed while the named thread's fault still
-/// stands, when the process runs again once that fault is answered.
+/// release request: the hold stands until the process is torn down, except in
+/// two cases, in which procmgr ends it and the process runs again. In one the
+/// watched thread is destroyed while the named thread's fault still stands;
+/// the named thread then runs on once that fault is answered. In the other the
+/// named thread is gone while the held space has not ended: a registered
+/// thread that runs in another process's space, whose declined fault ended
+/// that process.
 ///
 /// Replies `SUCCESS` once the space is held. `INVALID_BADGE` and
 /// `NOT_ATTACHABLE` as for [`ATTACH_PROCESS`]; `INVALID_ARGUMENT` when the
@@ -5444,11 +5448,13 @@ pub const QUERY_INIT_REAP: u64 = 17;
 /// [`QUERY_INIT_REAP`] probe outcome: no probe result (the reap has not
 /// run, or procmgr could not place the probe).
 pub const INIT_REAP_PROBE_UNCHECKED: u64 = 0;
-/// [`QUERY_INIT_REAP`] probe outcome: deleting procmgr's cap on init's
-/// `CSpace` freed it, releasing the probe endpoint init's `CSpace` held.
+/// [`QUERY_INIT_REAP`] probe outcome: init's `CSpace` is freed, which
+/// released the probe endpoint it held. Final.
 pub const INIT_REAP_PROBE_RELEASED: u64 = 1;
-/// [`QUERY_INIT_REAP`] probe outcome: the probe endpoint survived the
-/// deletion, so init's `CSpace` was not freed.
+/// [`QUERY_INIT_REAP`] probe outcome: the probe endpoint is not released yet,
+/// so init's `CSpace` is not freed. The kernel frees it some time after procmgr
+/// deleted its last capability, so a later query can answer
+/// [`INIT_REAP_PROBE_RELEASED`]; the caller bounds its own wait.
 pub const INIT_REAP_PROBE_HELD: u64 = 2;
 
 /// Reserved death-notification correlator used by `REGISTER_INIT_TEARDOWN`.

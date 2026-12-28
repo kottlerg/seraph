@@ -21,15 +21,15 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use free_pool::{
     ArenaLayout, Attachment, CHUNK_BYTES, CacheFill, ChargeError, ChunkState, Commit, CommitNeed,
-    DEMAND_CHUNK_PAGES, DeferredRun, DemandRegion, Evict, Fit, FrameDesc, FreeRun, GRANT_RUN_SLOTS,
-    Grant, HANDLE_SLOTS, Ledger, MAX_GRANT_RUNS, NO_MAX, NO_REGION_ID, NODE_NULL, Node, NodeError,
+    DEMAND_CHUNK_PAGES, DemandRegion, Evict, Fit, FrameDesc, FreeRun, GRANT_RUN_SLOTS, Grant,
+    HANDLE_SLOTS, Ledger, MAX_GRANT_RUNS, NO_MAX, NO_REGION_ID, NODE_NULL, Node, NodeError,
     NodeHandle, NodeIdx, NodeOrder, NodeSpec, OWN_CAP, PRESSURE_SLICE, PROCESS_SLOTS,
     PT_DONATION_PAGES, PressureBits, PressureLevel, PressureState, RecheckBudget, RegionError,
-    ResidentPath, ResizeError, SLOT_CACHE_MARK, SLOT_CACHE_SLOTS, SUB_NODE_SLOTS, SUPERPAGE_BYTES,
-    SealError, SelectError, Share, SlotCache, SlotStore, Superpages, Teardown, TeardownBudget,
-    WindowCuts, WordStore, ZERO_FRAME_SPAN, arena::Slot, chunk::table_height, chunk_count,
-    chunk_for, commit::grow_need, commit::regrow_need, fault_window, leaf_windows, pending_from,
-    region_grants, region_slots, reserve_pages,
+    ResidentPath, ResizeError, RunProbe, SLOT_CACHE_MARK, SLOT_CACHE_SLOTS, SUB_NODE_SLOTS,
+    SUPERPAGE_BYTES, SealError, SelectError, Share, SlotCache, SlotStore, Superpages, Teardown,
+    TeardownBudget, WindowCuts, WordStore, ZERO_FRAME_SPAN, arena::Slot, chunk::table_height,
+    chunk_count, chunk_for, commit::grow_need, commit::regrow_need, fault_window, leaf_windows,
+    pending_from, region_grants, region_slots, reserve_pages, run_windows,
 };
 
 use free_pool::lock::{
@@ -1263,66 +1263,41 @@ const OBJECT_WHOLE: TeardownBudget = TeardownBudget {
     cost: u64::MAX,
 };
 
-/// The mapping-count windows a quiescence check of `run` reads
-/// ([`unmapped`]): the cost unit of a recheck's and a teardown's budget.
-fn run_windows(run: &FreeRun) -> u64
+/// The kernel's answers to the quiescence check, about memmgr's own cap of a
+/// run.
+struct KernelProbe;
+
+impl RunProbe for KernelProbe
 {
-    run.page_count
-        .div_ceil(syscall::CAP_INFO_MEMORY_MAPPINGS_MAX_PAGES)
+    fn sole_reference(&self, cap: u64) -> Option<bool>
+    {
+        syscall::cap_info(cap, syscall::CAP_INFO_SOLE_REFERENCE)
+            .ok()
+            .map(|sole| sole == 1)
+    }
+
+    fn size(&self, cap: u64) -> Option<u64>
+    {
+        syscall::cap_info(cap, syscall::CAP_INFO_MEMORY_SIZE).ok()
+    }
+
+    fn available(&self, cap: u64) -> Option<u64>
+    {
+        syscall::cap_info(cap, syscall::CAP_INFO_MEMORY_AVAILABLE).ok()
+    }
+
+    fn mappings(&self, cap: u64, first: u64, pages: u64) -> Option<u64>
+    {
+        syscall::cap_info_memory_mappings(cap, first, pages).ok()
+    }
 }
 
-/// Whether no process but memmgr can still reach the frame `run` names
-/// through a capability, a kernel object, or a user mapping
-/// (services/memmgr/docs/memory-pool.md § Reclamation): memmgr's retained
-/// cap is the only reference to its Memory object (no other capability to
-/// it, no retype lease, no donation), still covers every page memmgr granted,
-/// has no byte retyped (`available_bytes == size`), and no address space maps
-/// any page of it. The sole-reference answer is read first: once true it stays
-/// true, since no one else holds a capability through which to add a
-/// reference or a mapping, so the later reads cannot be raced. A query that
-/// fails answers no, so the run waits rather than joining the pool.
+/// The quiescence check ([`free_pool::quiescent`]) of `run` on the kernel's
+/// answers: whether no process but memmgr can still reach its frames
+/// (services/memmgr/docs/memory-pool.md § Reclamation).
 fn quiescent(run: &FreeRun) -> bool
 {
-    held_alone(run) && unmapped(run.cap_slot, run.page_count)
-}
-
-/// The reads of [`quiescent`] before the mappings: memmgr's cap in `run` is
-/// the only reference to its Memory object, covers the run's pages, and has
-/// no byte retyped. A run that passes is one the kernel merges with an
-/// adjacent run of the same rights and ownership flag that passes too; a query
-/// that fails answers no.
-fn held_alone(run: &FreeRun) -> bool
-{
-    let Some(bytes) = run.page_count.checked_mul(PAGE_SIZE)
-    else
-    {
-        return false;
-    };
-    syscall::cap_info(run.cap_slot, syscall::CAP_INFO_SOLE_REFERENCE) == Ok(1)
-        && syscall::cap_info(run.cap_slot, syscall::CAP_INFO_MEMORY_SIZE) == Ok(bytes)
-        && syscall::cap_info(run.cap_slot, syscall::CAP_INFO_MEMORY_AVAILABLE) == Ok(bytes)
-}
-
-/// Whether no address space maps any of the first `pages` pages of the
-/// Memory region `cap` names, read window by window
-/// (`CAP_INFO_MEMORY_MAPPINGS`).
-fn unmapped(cap: u64, pages: u64) -> bool
-{
-    let mut first = 0;
-    while first < pages
-    {
-        // The loop condition keeps `first` below `pages`.
-        let window = pages
-            .saturating_sub(first)
-            .min(syscall::CAP_INFO_MEMORY_MAPPINGS_MAX_PAGES);
-        if syscall::cap_info_memory_mappings(cap, first, window) != Ok(0)
-        {
-            return false;
-        }
-        // `window` is at most `pages - first`, so `first` stays within `pages`.
-        first = first.saturating_add(window);
-    }
-    true
+    free_pool::quiescent(&KernelProbe, run)
 }
 
 /// Start a section of a turn, when G is taken exclusive: its first
@@ -2943,37 +2918,24 @@ fn handle_donate_memory_caps(l: &mut MemLedger, req: &Request<'_>, answer: &mut 
     answer.set(reply);
 }
 
-/// Place a donated run: in the free pool when memmgr's cap is the only
-/// reference to its Memory object and none of its bytes is retyped
-/// ([`held_alone`]), else on the deferred list, charged to no budget node,
-/// until a recheck finds it quiescent. A donated run can still be reached
-/// (devmgr's derivation of a boot module's source, or a kernel object init
-/// retyped that outlives it), and the kernel refuses its merges until then,
-/// so it waits where a recheck pools it, merging it as it joins. With no slot
-/// for the deferred run, even the reserve, it stays owned and counted in
-/// `pool_total` but out of circulation.
+/// Place a donated run: in the free pool when it passes the quiescence check
+/// ([`quiescent`]), else on the deferred list, charged to no budget node, until
+/// a recheck finds it quiescent (`free_pool::Ledger::defer_reachable`). A
+/// donated run can still be reached: by devmgr's derivation of a boot module's
+/// source, by a kernel object init retyped that outlives it, or by the mappings
+/// of init's address space, which the kernel tears down after procmgr deleted
+/// it. The kernel refuses to retype a mapped page and to merge a run that
+/// another capability names, so it waits where a recheck pools it, merging it
+/// as it joins. With no slot for the deferred run, even the reserve, it stays
+/// owned and counted in `pool_total` but out of circulation.
 fn take_donated(l: &mut MemLedger, run: FreeRun)
 {
-    if held_alone(&run)
+    // Grows the arena while it can, so that a deferred run takes a slot of
+    // the reserve only when the arena cannot grow.
+    let _ = ensure_slots(l, 1);
+    if let Some(run) = l.defer_reachable(run, &KernelProbe)
     {
         insert_run(l, run);
-        return;
-    }
-    let node = Node::Deferred(DeferredRun {
-        run,
-        budget: NODE_NULL,
-    });
-    let idx = if ensure_slots(l, 1)
-    {
-        l.arena.alloc(node, NODE_NULL)
-    }
-    else
-    {
-        l.arena.alloc_reserved(node, NODE_NULL)
-    };
-    if let Some(idx) = idx
-    {
-        l.deferred.park(&mut l.arena, idx);
     }
 }
 

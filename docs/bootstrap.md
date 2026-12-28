@@ -146,11 +146,11 @@ slot for specialised purposes and follow their own bootstrap shape.
 At the end of init's Handover stage (logged as `phase 3`), init
 transfers its kernel-object and reclaimable Memory capabilities to
 procmgr via `REGISTER_INIT_TEARDOWN` and exits; once both init threads
-have exited, procmgr tears down init's threads and AddressSpace, donates
-the Memory caps to memmgr's pool, and deletes its capability on init's
-CSpace, the last reference to it, which frees the CSpace and releases
-the caps left in it. See [`process-lifecycle.md`](process-lifecycle.md)
-§"Init reap".
+have exited, procmgr deletes init's threads and AddressSpace, donates
+the Memory caps to memmgr, which pools each run once no mapping names
+it, and deletes its capability on init's CSpace, the last reference to
+it, whose teardown releases the caps left in it. See
+[`process-lifecycle.md`](process-lifecycle.md) §"Init reap".
 
 Once init exits, svcmgr is the resident supervisor. See
 [`services/svcmgr/README.md`](../services/svcmgr/README.md).

@@ -1458,8 +1458,7 @@ machine is already armed. Init proceeds to `sys_thread_exit` immediately (per
 [services/init/docs/bootstrap.md](../../init/docs/bootstrap.md#handover) § Handover). Each death-EQ
 event with `INIT_REAP_CORRELATOR` (reserved `u64::MAX`, which no 48-bit process badge equals) calls
 [`init_reap::run_reap`](../src/init_reap.rs), which counts the death and, on the second, executes
-the seven-step teardown (Threads → AddressSpace → wait until no mapping names the pages to donate,
-for at most 500 ms, then warn and go on → DONATE_MEMORY_CAPS → revoke and delete procmgr's CSpace
+the teardown (Threads → AddressSpace → DONATE_MEMORY_CAPS → revoke and delete procmgr's CSpace
 capability, the last reference to init's CSpace, whose teardown releases the caps init still holds →
 log), whether or not `INIT_TEARDOWN_DONE` has armed the reap: a threadless init can send no further
 round. init-logd normally exits last, once real-logd's `HANDOVER_RELEASE` releases it; procmgr never
@@ -1483,25 +1482,28 @@ no state. Reply `SUCCESS` with:
 | Field | Meaning |
 |---|---|
 | `data[0]` | `1` once the reap has run, `0` before |
-| `data[1]` | The release probe's outcome: `INIT_REAP_PROBE_UNCHECKED` (0) before the reap, or when procmgr could not place the probe; `INIT_REAP_PROBE_RELEASED` (1) when deleting procmgr's CSpace capability freed init's CSpace; `INIT_REAP_PROBE_HELD` (2) when it did not |
+| `data[1]` | The release probe's outcome: `INIT_REAP_PROBE_UNCHECKED` (0) before the reap, or when procmgr could not place the probe; `INIT_REAP_PROBE_RELEASED` (1) once init's CSpace is freed; `INIT_REAP_PROBE_HELD` (2) while it is not freed yet, which a later query can find released |
 
 The probe is an Endpoint procmgr retypes from a one-page memmgr grant and moves into init's CSpace
 through its CSpace capability after the donation step and before the revoke and delete. Freeing
 init's CSpace releases the endpoint, whose bytes return to the grant, and nothing else retypes from
-or returns bytes to the grant. procmgr reads the grant's `available_bytes` before the move and again
-after the revoke and delete, re-reading with a 1 ms sleep between reads for up to 500 ms of
-wall-clock time: init sent procmgr the capability, so the kernel's reaper frees the CSpace after the
-delete has returned
-([capability-internals.md](../../../core/kernel/docs/capability-internals.md#reaper) § Reaper). It
-reports `RELEASED` once the value rose, and returns the page to memmgr (`RELEASE_MEMORY_CAPS`);
-otherwise it reports `HELD` and keeps the page, which the endpoint still backs. svctest's
-`init_cspace_released` phase asserts `RELEASED`.
+or returns bytes to the grant. Init sent procmgr the capability, so the kernel's reaper frees the
+CSpace some time after the delete has returned
+([capability-internals.md](../../../core/kernel/docs/capability-internals.md#reaper) § Reaper),
+later the busier the machine is. The reap therefore does not wait for it. procmgr reads the grant's
+`available_bytes` before the move, and again on every pass of its reaper, before it serves any
+request, this one included, and after every teardown, until the value rose. It then reports
+`RELEASED` and returns the page to memmgr (`RELEASE_MEMORY_CAPS`), whether or not anybody asks;
+until then it reports `HELD` and keeps the page, which the endpoint still backs. How long `HELD` may
+last is the caller's to bound: svctest's `init_cspace_released` phase polls for `RELEASED` for up to
+30 s.
 
-Three callers read it. svctest's `init_cspace_released` phase reads both words. ubench waits for
-`data[0] = 1` before its first benchmark. svcmgr calls it on every restart of the log sink and
-relies on `data[0] = 1` being reported only after the reap has run, which procmgr runs only once
-both init threads, init-logd among them, have exited; until then svcmgr mints the restarted logd the
-handover SEND, which it can until init-logd exits.
+Three callers read it. svctest reads both words: its `init_cspace_released` phase waits for
+`RELEASED`, and so does each phase that takes memmgr's deferred total as a baseline. ubench waits
+for `data[0] = 1` and an outcome other than `HELD` before its first benchmark. svcmgr calls it on
+every restart of the log sink and relies on `data[0] = 1` being reported only after the reap has
+run, which procmgr runs only once both init threads, init-logd among them, have exited; until then
+svcmgr mints the restarted logd the handover SEND, which it can until init-logd exits.
 
 ---
 

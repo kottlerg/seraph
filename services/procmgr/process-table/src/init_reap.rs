@@ -218,33 +218,47 @@ impl<T> Default for InitReap<T>
     }
 }
 
-/// Retry `attempt` until it succeeds or `budget_ns` of `now_ns` time has
-/// passed since the first try, calling `pause` between tries. Returns whether
-/// an attempt succeeded.
+/// What procmgr knows of the release of init's `CSpace` (`QUERY_INIT_REAP`).
 ///
-/// The bound is wall-clock time, not a count of tries, so a loaded system
-/// that stretches each pause does not exhaust it early; the first try always
-/// runs, whatever the budget. procmgr's init reap waits out the
-/// teardown of init's `AddressSpace` and `CSpace` with it.
-pub fn poll_within(
-    budget_ns: u64,
-    mut now_ns: impl FnMut() -> u64,
-    mut attempt: impl FnMut() -> bool,
-    mut pause: impl FnMut(),
-) -> bool
+/// The kernel frees the `CSpace` some time after procmgr deleted its last
+/// capability, so the reap leaves its probe `P` here, and each later
+/// [`Release::settle`] reads it until it is released.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Release<P>
 {
-    let start = now_ns();
-    loop
+    /// The reap has not run.
+    Unreaped,
+    /// The reap ran without a probe.
+    Unchecked,
+    /// The probe is not released yet.
+    Held(P),
+    /// The probe was released, and with it the `CSpace`.
+    Released,
+}
+
+impl<P> Release<P>
+{
+    /// Record that the reap ran, with the probe it placed, if any.
+    pub fn reaped(&mut self, probe: Option<P>)
     {
-        if attempt()
+        *self = probe.map_or(Self::Unchecked, Self::Held);
+    }
+
+    /// Read a probe still held with `freed`. Returns the probe once, when it
+    /// reads released, for the caller to give its page back. Any other state
+    /// asks `freed` nothing.
+    pub fn settle(&mut self, freed: impl FnOnce(&P) -> bool) -> Option<P>
+    {
+        if !matches!(self, Self::Held(probe) if freed(probe))
         {
-            return true;
+            return None;
         }
-        if now_ns().saturating_sub(start) >= budget_ns
+        match core::mem::replace(self, Self::Released)
         {
-            return false;
+            Self::Held(probe) => Some(probe),
+            // Matched as `Held` above; the other arms cannot occur.
+            Self::Unreaped | Self::Unchecked | Self::Released => None,
         }
-        pause();
     }
 }
 
@@ -358,64 +372,31 @@ mod tests
         assert_eq!(InitReap::<u32>::new().death(), DeathOutcome::Ignored);
     }
 
+    // Defect caught: an outcome fixed at the first read, which reports init's
+    // `CSpace` held for the rest of the boot when the kernel frees it late.
     #[test]
-    fn poll_within_outlasts_any_try_count_until_the_budget_is_spent()
+    fn a_probe_released_late_reads_released_and_is_returned_once()
     {
-        // The clock advances one unit per pause: 10_000 tries fit a budget of
-        // 10_000 units, far past the former 64-try bound.
-        let clock = core::cell::Cell::new(0u64);
-        let mut tries = 0u32;
-        let ok = poll_within(
-            10_000,
-            || clock.get(),
-            || {
-                tries += 1;
-                tries == 10_000
-            },
-            || clock.set(clock.get() + 1),
-        );
-        assert!(ok);
-        assert_eq!(tries, 10_000);
+        let mut r = Release::Unreaped;
+        r.reaped(Some(7u32));
+        for _ in 0..1000
+        {
+            assert_eq!(r.settle(|_| false), None);
+            assert_eq!(r, Release::Held(7));
+        }
+        assert_eq!(r.settle(|&p| p == 7), Some(7));
+        assert_eq!(r, Release::Released);
+        assert_eq!(r.settle(|_| panic!("a released probe is not read")), None);
     }
 
     #[test]
-    fn poll_within_gives_up_once_the_budget_has_passed()
+    fn a_release_with_no_probe_reads_nothing()
     {
-        let clock = core::cell::Cell::new(0u64);
-        let mut tries = 0u32;
-        let ok = poll_within(
-            5,
-            || clock.get(),
-            || {
-                tries += 1;
-                false
-            },
-            || clock.set(clock.get() + 2),
-        );
-        assert!(!ok);
-        // Tries at t = 0, 2, 4, 6; the check after the fourth sees 6 >= 5.
-        assert_eq!(tries, 4);
-    }
-
-    #[test]
-    fn poll_within_tries_once_on_a_zero_budget()
-    {
-        let mut tries = 0u32;
-        assert!(!poll_within(
-            0,
-            || 7,
-            || {
-                tries += 1;
-                false
-            },
-            || {}
-        ));
-        assert_eq!(tries, 1);
-        assert!(poll_within(
-            0,
-            || 7,
-            || true,
-            || panic!("no pause after success")
-        ));
+        let mut r = Release::<u32>::Unreaped;
+        assert_eq!(r.settle(|_| panic!("no probe before the reap")), None);
+        assert_eq!(r, Release::Unreaped);
+        r.reaped(None);
+        assert_eq!(r.settle(|_| panic!("no probe was placed")), None);
+        assert_eq!(r, Release::Unchecked);
     }
 }

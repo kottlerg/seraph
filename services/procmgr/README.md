@@ -382,20 +382,21 @@ that natural exit and never force-stops init-logd. If a handover never completes
 mid-pull or never launches), init-logd serves on and init's memory caps stay held until shutdown — a
 benign hold, not a wedge; the all-RAM-accounted identity correspondingly closes only once the
 handover completes. The reap path tears down init's kernel objects in order — Threads → AddressSpace
-→ wait until no mapping names the pages to donate, for at most 500 ms (the kernel's reaper tears the
-space down after the delete returns), then warn and donate anyway → donate Memory caps to memmgr via
-`DONATE_MEMORY_CAPS` → revoke and delete procmgr's CSpace capability, the last reference to init's
-CSpace, whose teardown releases the caps init still holds (see [process-lifecycle.md § Init
-reap](../../docs/process-lifecycle.md#init-reap)). Just before that deletion procmgr moves a probe
-endpoint into init's CSpace, and afterwards confirms its bytes returned to their Memory cap, which
-`QUERY_INIT_REAP` reports. The one init residue is, as an accepted cost, the kernel-direct
-page-table nodes behind init's bootstrap mappings, which stay consumed (see [memory-internals.md §
-Page Table Node Ownership](../../core/kernel/docs/memory-internals.md#page-table-node-ownership)).
-On riscv64 init-logd deletes init's boot UART Mmio capability as it exits, so that capability's
-mapping record no longer holds init's AddressSpace and the reap frees it (see process-lifecycle.md §
-Init reap). Implementation in [`src/init_reap.rs`](src/init_reap.rs). The two-thread, death-driven
-reap model is in [docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Init reap; the hold
-when a handover never completes is in
+→ donate Memory caps to memmgr via `DONATE_MEMORY_CAPS` → revoke and delete procmgr's CSpace
+capability, the last reference to init's CSpace, whose teardown releases the caps init still holds
+(see [process-lifecycle.md § Init reap](../../docs/process-lifecycle.md#init-reap)). Just before
+that deletion procmgr moves a probe endpoint into init's CSpace. The kernel's reaper frees the
+CSpace some time after the delete returns, so procmgr reads whether the endpoint's bytes returned to
+their Memory cap on every pass of its own reaper, before each request and after each teardown until
+they have, and `QUERY_INIT_REAP` reports what it read. The one init residue is, as an accepted cost,
+the kernel-direct page-table nodes behind init's bootstrap mappings, which stay consumed (see
+[memory-internals.md § Page Table Node
+Ownership](../../core/kernel/docs/memory-internals.md#page-table-node-ownership)). On riscv64
+init-logd deletes init's boot UART Mmio capability as it exits, so that capability's mapping record
+no longer holds init's AddressSpace and the reap frees it (see process-lifecycle.md § Init reap).
+Implementation in [`src/init_reap.rs`](src/init_reap.rs). The two-thread, death-driven reap model is
+in [docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Init reap; the hold when a
+handover never completes is in
 [services/logd/docs/handover-protocol.md](../logd/docs/handover-protocol.md) § Failure modes; the
 handoff protocol is in [docs/ipc-interface.md](docs/ipc-interface.md) § `REGISTER_INIT_TEARDOWN` and
 § `INIT_TEARDOWN_DONE`.
@@ -762,9 +763,11 @@ so memmgr takes the child's frames back only once its page tables are gone.
 The reaper checks, after each pass, for a gone crash service, for gone debuggers and for gone
 dumpers, whose deaths woke it. A worker makes the same checks before it serves each request: the
 watch of a debugger or a dumper that is a thread other than its process's main thread posts no death
-when it exits, and a crash service's death may not have reached the reaper yet. procmgr's stop of
-a process posts no death either ([docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Exit
-reason), so each teardown thread makes them after its teardown.
+when it exits, and a crash service's death may not have reached the reaper yet. procmgr's stop of a
+process posts no death either ([docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Exit
+reason), so each teardown thread makes them after its teardown. All three also read the init reap's
+release probe until init's CSpace is freed (§ Init reap), an event that wakes no thread of
+procmgr's.
 
 ---
 

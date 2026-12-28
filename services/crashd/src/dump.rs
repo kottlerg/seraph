@@ -383,7 +383,10 @@ pub fn process_name(badge: u64, authority: u64, ipc_buf: *mut u64) -> Result<Vec
 /// `fault_badge` names, this thread its watch, for the dump of that thread's
 /// fault (`HOLD_FAULTED`), under the dump's deadline. The hold stands until
 /// the process's teardown: the decline that follows the dump ends the process,
-/// and no thread of it runs before that.
+/// and no thread of it runs before that. When the faulted thread runs in
+/// another process's space, the decline ends that process instead, and procmgr
+/// then ends the hold, so the held process runs again: everything the dump
+/// reads of it is read before the decline.
 fn hold_process(fault_badge: u64, authority: u64, ipc_buf: *mut u64) -> Result<(), Outcome>
 {
     const NOT_HELD: Outcome = Outcome::Failed("the process was not held");

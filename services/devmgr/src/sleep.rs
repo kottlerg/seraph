@@ -24,7 +24,7 @@ use firmware::acpid::Address;
 use firmware::pci_records::RecordState;
 use firmware::phase::{self, Answer, Iommu, Kept, NotQuiet, Phase, Suspended};
 use firmware::resource::SpanTable;
-use firmware::restart::{Death, RecordId};
+use firmware::restart::RecordId;
 use firmware::roster::DeathPost;
 use firmware::scan::ConfigSpace;
 use firmware::sleep::{Configuration, Refusal, Segments, Standing, StillOn};
@@ -770,16 +770,19 @@ impl phase::Machine for Moves<'_, '_, '_>
             std::os::seraph::log!(warn: "sleep: no memory to save the configuration space");
             return Err(NotQuiet::NotSaved);
         };
-        if let Some(iommu) = &self.machine.carve.caps.iommu
-        {
-            iommu.client().rest();
-        }
         let quiet = saved.quiet(&self.held.windows, |(segment, bus, dev, func)| {
             std::os::seraph::log!(
                 "sleep: {segment}:{bus}:{dev}.{func}: chipset function stays a bus master"
             );
         });
         self.held.configuration = Some(saved);
+        // Only now: a phase that failed goes on withdrawing dead drivers, whose
+        // domains the IOMMU driver must still block.
+        if quiet.is_ok()
+            && let Some(iommu) = &self.machine.carve.caps.iommu
+        {
+            iommu.client().rest();
+        }
         quiet.map_err(|why| {
             if let Refusal::StillMaster((segment, bus, dev, func)) = why
             {
@@ -1062,15 +1065,15 @@ impl Registry
     }
 }
 
-/// Whether devmgr could start `driver` again once it withdrew it: from its
-/// entry of the drivers directory `dir`, as after a kill.
+/// Whether devmgr could start `driver` again once it withdrew it, from its
+/// entry of the drivers directory `dir` ([`firmware::restart::starts_again`]).
 fn starts_again(driver: &ServedDriver, dir: Option<&[u8]>) -> bool
 {
-    let killed = Death {
-        posted: EXIT_KILLED,
-        answer: None,
-    };
+    let resets = driver
+        .dev_caps
+        .as_ref()
+        .is_none_or(bind::PciDeviceCaps::resets);
     driver.restart.as_ref().is_some_and(|source| {
-        firmware::restart::restart_entry(killed, driver.declined, dir, &source.path).is_ok()
+        firmware::restart::starts_again(resets, driver.declined, dir, &source.path).is_ok()
     })
 }

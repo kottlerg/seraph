@@ -700,8 +700,8 @@ fn restart_iommu(
 /// One attempt to bring the IOMMU driver back after a sleep
 /// ([`iommu::Iommu::rebuild`]), the `first` one or a later; the driver of each
 /// device whose domain it did not rebuild is withdrawn, as after a restart.
-/// When none may follow a failed one the driver is failed closed, every unit
-/// left without a table and every confined device without bus mastering; and
+/// When none may follow a failed one the driver is failed closed and no
+/// confined device gets its bus mastering back; and
 /// with interrupt remapping on nothing is withdrawn, since no interrupt has a
 /// route any more.
 #[expect(

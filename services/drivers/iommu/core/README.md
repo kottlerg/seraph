@@ -78,10 +78,12 @@ pages of [`iommu-store`](../store/README.md). The split, and devmgr's side of it
   its tables, which devmgr's restarted instance adopts (Restart below).
 - **Rebuild.** After a system sleep the units have lost their state. devmgr starts the driver with
   `FLAG_REBUILD` on its units: the backend programs them as at boot (`Start::Reset`), and the
-  service takes devmgr's replay (`Units::replays`), which builds each domain and the remapping
-  table in place. `COMMIT` ends the replay without a call to the backend. No function has its bus
-  mastering on meanwhile. A rebuild that fails turns every unit's translation off, as a failed setup
-  does, and devmgr then fails the IOMMU and leaves the bus mastering of the devices it confined off
+  service takes devmgr's replay (`Units::replays`), which builds each domain and the remapping table
+  in place. `COMMIT` ends the replay without a call to the backend. No function has its bus
+  mastering on meanwhile. A rebuild that fails before the driver reports ready turns every unit's
+  translation off, as a failed setup does; one that fails later leaves the units translating through
+  the driver's tables, whose pages devmgr keeps. When no attempt succeeds devmgr fails the IOMMU and
+  leaves the bus mastering of the devices it confined off
   ([docs/power-management.md](../../../../docs/power-management.md#devices) § Devices).
 - **Restart.** A driver devmgr restarts starts with `FLAG_ADOPT` on its units (`Start::Adopt`,
   `Units::start`), and each unit must be translating from its anchor, or the backend refuses it and

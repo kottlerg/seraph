@@ -164,6 +164,36 @@ pub fn restart_entry<'a>(
     entry(dir, path).ok_or(Refusal::NotInstalled)
 }
 
+/// Whether devmgr can start the served driver installed at `path` again once it
+/// withdrew it alive, for a system sleep: what [`restart_entry`] and
+/// [`after_withdrawal`] will say of it that is known before the withdrawal.
+/// `resets` is whether its device can be confirmed quiet: a platform device
+/// always, a PCI function when its driver declares a reset the device offers.
+///
+/// # Errors
+/// [`Refusal::NotQuiet`] with `resets` false, else as [`restart_entry`].
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "each is data: what the device offers, and the mark `DECLINE_RESTART` left"
+)]
+pub fn starts_again(
+    resets: bool,
+    declined: bool,
+    drivers_dir: Option<&[u8]>,
+    path: &[u8],
+) -> Result<(), Refusal>
+{
+    if !resets
+    {
+        return Err(Refusal::NotQuiet);
+    }
+    let killed = Death {
+        posted: syscall_abi::EXIT_KILLED,
+        answer: None,
+    };
+    restart_entry(killed, declined, drivers_dir, path).map(|_| ())
+}
+
 /// What a driver's withdrawal left of its device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Teardown
@@ -727,6 +757,31 @@ mod tests
         );
         assert_eq!(s.get(0), Lookup::Live(&false));
         assert_eq!(s.get(1), Lookup::Live(&true));
+    }
+
+    // Defect caught: a driver withdrawn for a sleep that no withdrawal confirms
+    // quiet, and so nothing starts again.
+    #[test]
+    fn a_driver_starts_again_when_its_restart_can_pass_every_check()
+    {
+        let path = b"/system/services/drivers/serial";
+        assert_eq!(starts_again(true, false, Some(DIR), path), Ok(()));
+        assert_eq!(
+            starts_again(false, false, Some(DIR), path),
+            Err(Refusal::NotQuiet)
+        );
+        assert_eq!(
+            starts_again(true, true, Some(DIR), path),
+            Err(Refusal::Declined)
+        );
+        assert_eq!(
+            starts_again(true, false, None, path),
+            Err(Refusal::NoDriversDir)
+        );
+        assert_eq!(
+            starts_again(true, false, Some(DIR), b"/elsewhere/serial"),
+            Err(Refusal::NotInstalled)
+        );
     }
 
     #[test]

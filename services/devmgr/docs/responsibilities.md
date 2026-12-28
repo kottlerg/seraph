@@ -929,11 +929,13 @@ stop being final (an ordinal's driver once answered could change).
 ### When a driver restarts
 
 A restart is considered for the death of a served driver of a class, which devmgr's death watch
-takes (§ Relationship to drivers). No other withdrawal restarts its driver: a hotplug removal's,
-the withdrawal of a device whose replay into a restarted IOMMU driver failed, the withdrawals of
-the IOMMU driver's fail-closed (`fail_iommu`), or a settle's withdrawal of a driver that died or
-did not report ready before its batch settled, which was never served. The IOMMU driver itself is
-restarted beneath its units, not by this policy ([docs/device-management.md § IOMMU Driver
+takes (§ Relationship to drivers), and for a withdrawal of a live one for a system sleep
+([docs/power-management.md](../../../docs/power-management.md#devices) § Devices), which checks 2 to
+4 decide and which is charged to no budget. No other withdrawal restarts its driver: a hotplug
+removal's, the withdrawal of a device whose replay into a restarted IOMMU driver failed, the
+withdrawals of the IOMMU driver's fail-closed (`fail_iommu`), or a settle's withdrawal of a driver
+that died or did not report ready before its batch settled, which was never served. The IOMMU driver
+itself is restarted beneath its units, not by this policy ([docs/device-management.md § IOMMU Driver
 Restart](../../../docs/device-management.md#iommu-driver-restart)).
 
 The death is restarted when every check passes, in this order:

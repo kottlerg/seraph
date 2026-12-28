@@ -3227,6 +3227,13 @@ impl PciDeviceCaps
         self.table
     }
 
+    /// Whether a withdrawal resets the function, without which it is never
+    /// confirmed quiet ([`StopReset::None`]).
+    pub fn resets(&self) -> bool
+    {
+        !matches!(self.reset, StopReset::None)
+    }
+
     /// Whether the device was given message-signaled vectors.
     fn has_messages(&self) -> bool
     {

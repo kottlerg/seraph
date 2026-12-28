@@ -678,9 +678,10 @@ saved clear, and no status register is written.
    A function is written only when it reads as its record. One whose bit stays on is logged, and
    unless step 1 would let it through it counts as removed, or, when it was not saved, is never
    bound: the wake cannot be aborted.
-3. **The comparison.** A function that is gone, that another one replaced, or that does not take its
-   BARs back is removed, and its driver withdrawn before the next step. A function that was not
-   saved has its bus mastering turned off and is noted.
+3. **The comparison.** A function that is gone, that another one replaced, that did not answer as
+   its record when it was saved, or that does not take its BARs back is removed, with every function
+   behind it when it is a bridge, and its driver withdrawn before the next step. A function that was
+   not saved has its bus mastering turned off and is noted.
 4. **The IOMMU.** Turn on the bus mastering of a RISC-V IOMMU's function and of the bridges above
    it, and start the IOMMU driver. Once it has committed, or there is no IOMMU, or devmgr has failed
    closed and withdrawn every confined device, the bridges get their saved bus mastering back.

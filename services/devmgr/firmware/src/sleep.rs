@@ -117,7 +117,9 @@ enum Value
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Standing
 {
-    /// The IOMMU confines the function.
+    /// The IOMMU confines the function: devmgr attached it to a domain. A
+    /// unit blocks the functions it translates and devmgr did not attach, and
+    /// those are not confined.
     pub confined: bool,
     /// A driver was started for the function, or devmgr took it itself.
     pub bound: bool,
@@ -284,12 +286,7 @@ impl Registers
     fn header(&mut self, function: &Function<'_, impl ConfigSpace>) -> Result<(), TryReserveError>
     {
         let layout = function.layout();
-        let bars = match layout
-        {
-            0 => u16::try_from(MAX_BARS).unwrap_or(0),
-            1 => BRIDGE_BARS,
-            _ => 0,
-        };
+        let bars = bar_registers(layout);
         self.half(function, CACHE_LINE, 0)?;
         for bar in 0..bars
         {
@@ -367,6 +364,18 @@ impl Registers
     }
 }
 
+/// How many BAR registers a header of layout `layout` has: none but those of
+/// a type-0 and a type-1 header are saved.
+fn bar_registers(layout: u8) -> u16
+{
+    match layout
+    {
+        0 => u16::try_from(MAX_BARS).unwrap_or(0),
+        1 => BRIDGE_BARS,
+        _ => 0,
+    }
+}
+
 /// Where a saved function stands after the wake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Presence
@@ -394,8 +403,11 @@ struct Saved
     table: Option<Vec<[u32; 4]>>,
     /// What devmgr had of the function before the sleep.
     standing: Standing,
-    /// The function has a type-0 header.
-    endpoint: bool,
+    /// The function there was the record's when it was saved. One that was
+    /// not has nothing saved to restore, and counts as removed at the wake.
+    known: bool,
+    /// The layout of the function's header.
+    layout: u8,
     /// The function is one of the chipset's own, whose Bus Master Enable may
     /// be hard-wired on ([`Configuration::quiet`]).
     chipset: bool,
@@ -416,6 +428,7 @@ impl Saved
         let at = address(device);
         let function = Function::new(segments, at);
         let mut registers = Registers::default();
+        let known = same_function(function.cfg, device);
         let express = function.capability(CAP_ID_PCI_EXPRESS);
         registers.extended(&function)?;
         registers.header(&function)?;
@@ -431,12 +444,6 @@ impl Saved
             let control = capability.saturating_add(MESSAGE_CONTROL);
             (control, function.read16(control))
         });
-        let above = |unit: &Address| {
-            device.segment == unit.0
-                && device
-                    .bridge_buses
-                    .is_some_and(|(first, last)| (first..=last).contains(&unit.1))
-        };
         Ok(Self {
             device: *device,
             command: function.read16(COMMAND),
@@ -445,9 +452,12 @@ impl Saved
             msix,
             table: None,
             standing: standing(at),
-            endpoint: function.layout() == 0,
+            known,
+            layout: function.layout(),
             chipset: false,
-            unit_path: units.iter().any(|unit| *unit == at || above(unit)),
+            unit_path: units
+                .iter()
+                .any(|unit| *unit == at || leads_to(device, unit.0, unit.1)),
             presence: Presence::Present,
         })
     }
@@ -463,7 +473,7 @@ impl Saved
     fn is_chipset(&self, functions: &[Saved]) -> bool
     {
         self.device.class_code >> 16 == BASE_CLASS_BRIDGE
-            && self.endpoint
+            && self.layout == 0
             && !behind_bridge(functions, &self.device)
             && self.standing == Standing::default()
     }
@@ -505,15 +515,16 @@ impl Saved
             };
             function.write16(control, value);
         }
-        let bars = BAR0..BAR0.saturating_add(24);
+        let count = bar_registers(self.layout);
+        let bars = BAR0..BAR0.saturating_add(count.saturating_mul(4));
         let taken = self.registers.0.iter().all(|&(reg, value)| {
-            !bars.contains(&reg)
-                || self.device.bridge_buses.is_some()
-                || value == Value::Word(function.read32(reg))
+            !bars.contains(&reg) || value == Value::Word(function.read32(reg))
         });
         if taken
         {
-            function.write16(COMMAND, command_without_bus_master(self.command));
+            // Without its BARs saved, the function has none to decode.
+            let decode = if count == 0 { COMMAND_DECODE } else { 0 };
+            function.write16(COMMAND, command_without_bus_master(self.command) & !decode);
         }
         if powered && let Some(express) = self.express
         {
@@ -523,16 +534,22 @@ impl Saved
     }
 }
 
+/// Whether `device` is a bridge that leads to `bus` of `segment`. One whose
+/// secondary bus is not above its own is not configured and leads nowhere.
+fn leads_to(device: &PciDevice, segment: u16, bus: u8) -> bool
+{
+    device.segment == segment
+        && device
+            .bridge_buses
+            .is_some_and(|(first, last)| first > device.bus && (first..=last).contains(&bus))
+}
+
 /// Whether a bridge among `functions` leads to `device`'s bus.
 fn behind_bridge(functions: &[Saved], device: &PciDevice) -> bool
 {
-    functions.iter().any(|saved| {
-        saved.device.segment == device.segment
-            && saved
-                .device
-                .bridge_buses
-                .is_some_and(|(first, last)| (first..=last).contains(&device.bus))
-    })
+    functions
+        .iter()
+        .any(|saved| leads_to(&saved.device, device.segment, device.bus))
 }
 
 /// Wait until the link of the port whose PCI Express capability is at
@@ -762,7 +779,8 @@ impl Configuration
     /// After the wake: turn bus mastering off on every function, whatever the
     /// firmware left there, then restore each saved one without it, a bridge
     /// before what lies behind it, and compare the bus with what was saved. A
-    /// function that is gone, is another one, or does not take its BARs back
+    /// function that is gone, is another one, does not take its BARs back, did
+    /// not answer as its record when it was saved, or lies behind such a bridge
     /// is removed ([`Self::next_removed`]); one not saved gets its bus
     /// mastering turned off and is noted ([`Self::take_added`]). A function
     /// whose bus mastering stays on is named to `still_on`; no order can undo
@@ -783,11 +801,24 @@ impl Configuration
         {
             let _ = Function::new(segments, address(&saved.device)).clear_bus_master();
         }
-        for saved in &mut self.functions
+        for index in 0..self.functions.len()
         {
+            // In bus order, so the bridges above were restored already. Behind
+            // one that was not, nothing decodes.
+            let cut_off = self.functions.get(index).is_some_and(|saved| {
+                self.functions.iter().any(|bridge| {
+                    !bridge.present()
+                        && leads_to(&bridge.device, saved.device.segment, saved.device.bus)
+                })
+            });
+            let Some(saved) = self.functions.get_mut(index)
+            else
+            {
+                break;
+            };
             let at = address(&saved.device);
             let function = Function::new(segments, at);
-            let mut restorable = same_function(function.cfg, &saved.device);
+            let mut restorable = saved.known && same_function(function.cfg, &saved.device);
             if restorable && !function.clear_bus_master()
             {
                 restorable = saved.chipset;
@@ -803,7 +834,7 @@ impl Configuration
                     },
                 );
             }
-            if !restorable || !saved.restore(&function, &mut wait)
+            if cut_off || !restorable || !saved.restore(&function, &mut wait)
             {
                 saved.presence = Presence::Gone;
             }
@@ -821,12 +852,7 @@ impl Configuration
             .iter()
             .filter(|saved| saved.device.segment == segment)
             .any(|saved| {
-                saved.device.bus == bus
-                    || saved.present()
-                        && saved
-                            .device
-                            .bridge_buses
-                            .is_some_and(|(first, last)| (first..=last).contains(&bus))
+                saved.device.bus == bus || saved.present() && leads_to(&saved.device, segment, bus)
             })
     }
 
@@ -872,9 +898,12 @@ impl Configuration
                 let at = (segment, bus, dev, func);
                 let function = Function::new(segments, at);
                 // The saved function itself, present or refused by the restore,
-                // is no arrival; one that replaced it is.
+                // is no arrival; one that replaced it, or a card that was not
+                // there when its record was saved, is.
                 let saved = self.functions.iter().any(|saved| {
-                    address(&saved.device) == at && same_function(function.cfg, &saved.device)
+                    saved.known
+                        && address(&saved.device) == at
+                        && same_function(function.cfg, &saved.device)
                 });
                 if saved || function.read16(0) == u16::MAX
                 {
@@ -948,16 +977,28 @@ impl Configuration
         Ok(())
     }
 
+    /// Refuse while a removed function is left to name.
+    fn none_pending(&self) -> Result<(), Refusal>
+    {
+        let mut functions = self.functions.iter();
+        if functions.any(|saved| saved.presence == Presence::Gone)
+        {
+            return Err(Refusal::RemovedPending);
+        }
+        Ok(())
+    }
+
     /// Turn on the bus mastering of the IOMMU units' functions and of the
     /// bridges above them, before the IOMMU driver starts. What else lies below
     /// those bridges is held by its own bit.
     ///
     /// # Errors
-    /// [`Refusal::OutOfOrder`] but between [`Self::wake`] and
-    /// [`Self::settle`].
+    /// [`Refusal::RemovedPending`] as [`Self::settle`];
+    /// [`Refusal::OutOfOrder`] but between [`Self::wake`] and it.
     pub fn open_units(&self, segments: &impl Segments) -> Result<(), Refusal>
     {
         self.at(Stage::Restored)?;
+        self.none_pending()?;
         for saved in self.functions.iter().filter(|saved| saved.unit_path)
         {
             give_back(&Function::new(segments, address(&saved.device)), saved);
@@ -975,13 +1016,7 @@ impl Configuration
     pub fn settle(&mut self, segments: &impl Segments) -> Result<(), Refusal>
     {
         self.at(Stage::Restored)?;
-        if self
-            .functions
-            .iter()
-            .any(|saved| saved.presence == Presence::Gone)
-        {
-            return Err(Refusal::RemovedPending);
-        }
+        self.none_pending()?;
         for saved in &self.functions
         {
             if saved.device.bridge_buses.is_some()
@@ -1737,6 +1772,8 @@ mod tests
         let mut saved = woken(&machine, |m| {
             m.functions.borrow_mut().remove(&DISK);
         });
+        assert_eq!(saved.open_units(&machine), Err(Refusal::RemovedPending));
+        assert!(!machine.master(UNIT));
         assert_eq!(saved.settle(&machine), Err(Refusal::RemovedPending));
         assert!(!machine.master(PORT));
         assert_eq!(removed(&mut saved), [at(DISK)]);
@@ -1799,6 +1836,102 @@ mod tests
         saved.settle(&machine).unwrap();
         saved.answered().unwrap();
         assert_eq!(saved.take_added(), Ok((vec![], 0)));
+    }
+
+    // Defect caught: a bridge decoding at an address that is not its own, and
+    // drivers kept for functions no access reaches.
+    #[test]
+    fn a_bridge_that_does_not_take_its_bars_back_is_removed_with_what_lies_behind()
+    {
+        let machine = machine();
+        let mut saved = woken(&machine, |m| {
+            m.functions.borrow_mut().get_mut(&PORT).unwrap().writable[4] = 0;
+        });
+        assert_eq!(machine.dword(PORT, 0x04) & 0x3, 0, "its decode stays off");
+        assert_eq!(removed(&mut saved), [at(PORT), at(DISK)]);
+        saved.settle(&machine).unwrap();
+        assert!(!machine.master(PORT));
+        saved.answered().unwrap();
+        assert_eq!(saved.take_added(), Ok((vec![], 0)));
+    }
+
+    // Defect caught: a card with nothing saved of it given decode at 0 and
+    // counted as restored.
+    #[test]
+    fn a_card_absent_when_it_was_saved_is_removed_and_added()
+    {
+        let machine = machine();
+        let records = machine.records();
+        let card = machine.functions.borrow_mut().remove(&DISK).unwrap();
+        let mut saved =
+            Configuration::save(&machine, records.iter(), standing, &[at(UNIT)]).unwrap();
+        saved.quiet(&machine, |_| {}).unwrap();
+        machine.sleep();
+        let mut card = card;
+        card.regs.clone_from(&card.reset);
+        machine.functions.borrow_mut().insert(DISK, card);
+        saved.wake(&machine, |_| {}, |_, _| {}).unwrap();
+        assert_eq!(machine.dword(DISK, 0x04) & 0x3, 0, "nothing decodes at 0");
+        assert_eq!(removed(&mut saved), [at(DISK)]);
+        saved.settle(&machine).unwrap();
+        saved.answered().unwrap();
+        assert_eq!(saved.take_added(), Ok((vec![at(DISK)], 0)));
+    }
+
+    // Defect caught: decode on over registers that were not saved.
+    #[test]
+    fn a_header_whose_bars_are_not_saved_comes_back_without_decode()
+    {
+        let machine = machine();
+        let card_bus = (0, 6, 0);
+        machine.add(
+            card_bus,
+            &[
+                (0x00, 0xAC56_104C, 0),
+                (0x04, 0, 0x0547),
+                (0x08, 0x0607_0000, 0),
+                (0x0C, 0x0002_0000, 0),
+                (0x10, 0, 0xFFFF_F000),
+            ],
+        );
+        machine.set(card_bus, 0x04, 0x0103);
+        machine.set(card_bus, 0x10, 0x8040_0000);
+        let records = machine.records();
+        let mut saved =
+            Configuration::save(&machine, records.iter(), standing, &[at(UNIT)]).unwrap();
+        saved.quiet(&machine, |_| {}).unwrap();
+        machine.sleep();
+        saved.wake(&machine, |_| {}, |_, _| {}).unwrap();
+        assert_eq!(machine.dword(card_bus, 0x04), 0x0100);
+        assert_eq!(removed(&mut saved), []);
+    }
+
+    // Defect caught: every sleep aborted, or a bridge left a bus master, by a
+    // bridge the firmware did not configure.
+    #[test]
+    fn a_bridge_that_is_not_configured_leads_nowhere()
+    {
+        let machine = machine();
+        let idle = (0, 7, 0);
+        machine.add(
+            idle,
+            &[
+                (0x00, 0x000C_1B36, 0),
+                (0x04, 0, 0x0547),
+                (0x08, 0x0604_0000, 0),
+                (0x0C, 0x0001_0000, 0),
+            ],
+        );
+        machine.set(idle, 0x04, MASTER);
+        let records = machine.records();
+        let of_idle = records.iter().find(|d| address(d) == at(idle)).unwrap();
+        assert_eq!(of_idle.bridge_buses, Some((0, 0)));
+        let mut saved =
+            Configuration::save(&machine, records.iter(), standing, &[at(UNIT)]).unwrap();
+        let mut let_through = Vec::new();
+        saved.quiet(&machine, |a| let_through.push(a)).unwrap();
+        assert_eq!(let_through, [at(HOST)]);
+        assert!(!machine.master(idle), "it is above no unit");
     }
 
     // Defect caught: a card in a slot the wake left unpowered taken for a

@@ -1847,8 +1847,9 @@ that outlives it.
   machine runs, and for as long as the sleep lasts (§ Attackers Out of Scope).
 - From the wake until the IOMMU driver commits its tables no unit translates. A device that masters
   the bus with Bus Master Enable clear, and DMA the firmware starts, reach any memory in that time,
-  as they do at boot before the first commit. A chipset function let through with its bit
-  hard-wired on does no more than it could before the sleep, when no unit confined it either.
+  as they do at boot before the first commit. So does a chipset function let through with its bit
+  hard-wired on: a unit that translates it blocked its DMA before the sleep, since devmgr never
+  attached it, and until the commit nothing does.
 - No person is asked to prove who they are after a wake: a session open before the sleep is open
   after it. Identity enters with v0.5.0 (§ Attackers Out of Scope).
 - Firmware whose memory map omits memory it writes at a wake corrupts that memory unseen. One build

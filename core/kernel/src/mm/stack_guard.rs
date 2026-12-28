@@ -20,7 +20,8 @@
 //! Thread slot's with its guard ([`hole`], [`close`]). A stale translation of
 //! a thread's shadow page is a hazard on every CPU, not only on the one that
 //! runs the thread, so with shadow stacks on every CPU also compares its record
-//! with the guard epoch at each timer tick ([`flush_if_behind`]).
+//! with the guard epoch at each timer tick that finds a thread running and before each halt of
+//! its idle thread ([`flush_if_behind`]).
 //!
 //! Neither [`hole`] nor [`close`] sends a shootdown, whose cost would grow with
 //! the CPU count at every thread creation. [`hole`] advances the guard epoch
@@ -251,8 +252,9 @@ mod live
     /// A stale writable translation of the shadow page on any CPU, not only on
     /// the one that runs the thread, lets an ordinary store reach the thread's
     /// shadow stack. This CPU drops its translation before this returns, and
-    /// every other one at its next timer tick ([`flush_if_behind`]), or before
-    /// it runs the thread, whichever is first. Until then only a store through
+    /// every other one within a tick of its running time ([`flush_if_behind`]:
+    /// at its next tick, or, idle, before its next halt; a halted CPU stores
+    /// nothing), or before it runs the thread, whichever is first. Until then only a store through
     /// a corrupted pointer uses such a translation: the page is the new
     /// thread's alone (`core/kernel/docs/memory-internals.md` § Shadow-Stack
     /// Pages).
@@ -329,9 +331,10 @@ mod live
 
     /// Flush this CPU's whole TLB when the guard epoch has advanced since its
     /// last such flush, and return whether it did. With shadow stacks on, every
-    /// CPU calls it at each timer tick, which ends its stale translations of
-    /// the pages that became shadow stacks since the last one, and riscv64
-    /// calls it at a store access fault too.
+    /// CPU calls it at each timer tick that finds a thread running and, in its
+    /// idle loop, before each halt, which ends its stale translations of the
+    /// pages that became shadow stacks since the last call, and riscv64 calls
+    /// it at a store access fault too.
     ///
     /// `false` proves that this CPU keeps no stale translation from a [`hole`]
     /// or [`close`] that happened before this call: each edits the page tables
@@ -372,7 +375,7 @@ mod live
     ///
     /// Ending a shadow stack advances the guard epoch after the fill, so a CPU
     /// that kept the page's shadow-stack entry is behind it and drops the entry
-    /// at its next tick. riscv64 needs the advance: a store through the entry
+    /// at its next tick or before its next halt. riscv64 needs the advance: a store through the entry
     /// raises a fault there that has other causes too, so only a CPU behind the
     /// epoch retries it ([`flush_if_behind`]). On x86-64 the fault is a page
     /// fault, which the live leaf alone decides

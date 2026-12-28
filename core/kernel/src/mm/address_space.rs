@@ -1701,47 +1701,35 @@ impl AddressSpace
         }
     }
 
-    /// Lower the frame-map count of every frame this address space's user half
-    /// still maps (core/kernel/docs/memory-internals.md § Frame Map Table).
-    /// Leaves the page tables as they are.
+    /// Lower the frame-map count of the frames this address space's user half
+    /// maps through its next leaf table, from `*from` on, which starts at 0 and
+    /// is where the next call goes on
+    /// (core/kernel/docs/memory-internals.md § Frame Map Table); returns
+    /// whether one is left. Leaves the page tables as they are.
     ///
     /// Run by the `AddressSpace` teardown once no CPU has the space loaded and
     /// every bound thread is stopped, so no leaf can be used again: the tag is
     /// flushed before any later space runs under it.
     ///
-    /// The walk reads every entry of every table the space holds, as many as
-    /// its owner paid for, so it takes this CPU's pending interrupts between
-    /// tables (`cap::object::interrupt_window`), each at most 512 entries and
-    /// 512 frame-map updates.
+    /// The teardown reads every entry of every table the space holds, as many
+    /// as its owner paid for, one call each: a call makes at most 512 frame-map
+    /// updates.
     ///
     /// # Safety
     /// The address space is being reclaimed: no CPU has it active, no thread
-    /// can run in it, and nothing maps or unmaps in it any more. No lock is
-    /// held, and the caller runs where an interrupt window may open
-    /// (`cap::object::dealloc_object`'s contract).
+    /// can run in it, and nothing maps or unmaps in it any more.
     #[cfg(not(test))]
-    pub unsafe fn release_mapped_frames(&self)
+    pub unsafe fn release_frames_step(&self, from: &mut u64) -> bool
     {
-        let mut windows = crate::cap::object::BatchWindows::new(1);
-        // No lock is held (contract), and nothing else reads or writes these
-        // tables, so a window between two tables exposes nothing.
-        let mut on_table = || {
-            if windows.step()
-            {
-                crate::cap::object::interrupt_window();
-            }
-        };
         // SAFETY: root_virt is this space's valid root; nothing modifies its
-        // tables during the walk (contract).
-        unsafe {
-            crate::arch::current::paging::for_each_user_leaf(
-                self.root_virt,
-                &mut on_table,
-                &mut |phys| {
-                    crate::mm::frame_map::lower(phys);
-                },
-            );
-        }
+        // tables any more (contract).
+        let next = unsafe {
+            crate::arch::current::paging::next_user_leaves(self.root_virt, *from, |phys| {
+                crate::mm::frame_map::lower(phys);
+            })
+        };
+        *from = next.unwrap_or(0);
+        next.is_some()
     }
 
     /// Invalidate the TLB entries of `[virt_base, + page_count pages)` on this

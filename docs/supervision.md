@@ -405,9 +405,10 @@ svcmgr holds:
 - each launched service's recipe, recorded at reconciliation, and the universal root capability it
   walks the recipe's binary path from on every launch
   ([Restart Protocol § Recipe storage](../services/svcmgr/docs/restart-protocol.md#recipe-storage));
-- the original of each provider's service endpoint, which it creates on the provider's first launch,
-  or, for a provider a seed cycle seeds ahead of its launch, before the reconciliation launches any
-  recipe, deleting it when that first launch is given up ([svcmgr Service Definitions §
+- the original of each provider's service endpoint, and of sessiond's shutdown endpoint, which it
+  creates on the provider's first launch, or, for a provider a seed cycle seeds ahead of its launch,
+  before the reconciliation launches any recipe, deleting them when that first launch is given up
+  ([svcmgr Service Definitions §
   Reconciliation](../services/svcmgr/docs/service-definitions.md#reconciliation));
 - the master log endpoint source and a source on procmgr's endpoint, from which it mints each logd
   instance's caps and each `debug_authority` service's debug authority, and the `EntropyControl`

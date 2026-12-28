@@ -3,9 +3,9 @@
 
 // core/ktest/src/integration/idle_pull_starved_ready.rs
 
-//! Integration: an idle CPU pulls an unpinned thread queued behind a running
-//! higher-level thread that never blocks or yields, so the queued thread runs
-//! within a bound (core/kernel/docs/scheduler.md § Load Balancing).
+//! Integration: a CPU pushes an unpinned thread queued behind its running
+//! higher-level thread that never blocks or yields to an idle CPU, so the
+//! queued thread runs within a bound (core/kernel/docs/scheduler.md § Load Balancing).
 //!
 //! Setup (≥ 2 CPUs):
 //!
@@ -23,19 +23,18 @@
 //! created with `resident_cpu` 0, the CPU its wakes stay on while it idles or
 //! while no CPU idles),
 //! and a queue that holds them beside Low has a load above the balancer's
-//! imbalance threshold, which lets even a threshold-gated pull take Low.
+//! imbalance threshold, which lets even a threshold-gated push take Low.
 //!
 //! Verification: the parent, which blocks while it waits so every CPU but the
 //! spinner's idles, takes each Low's "ran" bit within `PULL_BUDGET_US` of wall
 //! time of its unpin, stretched past 16 CPUs by the width's oversubscription
 //! factor ([`crate::scaled_bound`]). On the spinner's CPU Low cannot run while
-//! the spinner spins, so the bit means an idle CPU pulled it. A pull gated on a
-//! queued load above the imbalance threshold does not take it at that load (Low
-//! and the CPU's linked idle thread); it can take it only on a transient, a
-//! lock-free scan that sees the spinner's slice-expiry requeue (every RT slice,
-//! 10 ms at the 1 ms tick) before the dequeue, and wins the try-lock just after;
-//! that takes Low within a round's budget only some of the time, so repeating
-//! the round makes a pass by that path unlikely. Skipped below 2 CPUs, and if no `SchedControl`
+//! the spinner spins, so the bit means the spinner's CPU pushed it. A push
+//! gated on a queued load above the imbalance threshold does not take it at
+//! that load (Low and the CPU's linked idle thread); it can take it only on a
+//! transient, a tick that finds a further thread queued there beside Low; that
+//! takes Low within a round's budget only some of the time, so repeating the
+//! round makes a pass by that path unlikely. Skipped below 2 CPUs, and if no `SchedControl`
 //! cap exists in the initial cap set (no path to the children's levels).
 
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -59,18 +58,18 @@ const SPINNER_PRIORITY: u8 = 26;
 /// Level of the low children: a fair level, below [`SPINNER_PRIORITY`], so
 /// strict priority keeps them off the spinner's CPU while it spins, and not an
 /// RT one, which the spinner's CPU would push to an idle CPU at its tick
-/// (core/kernel/docs/scheduler.md § Load Balancing, "RT push") before an idle
-/// CPU's pull could take it.
+/// (core/kernel/docs/scheduler.md § Load Balancing, "RT push") before the idle
+/// push could take it.
 const LOW_PRIORITY: u8 = 10;
 
 /// `SYS_THREAD_SET_AFFINITY`'s value clearing a hard affinity.
 const AFFINITY_ANY: u32 = u32::MAX;
 
-/// Low children queued and pulled, one after another.
+/// Low children queued and pushed, one after another.
 const ROUNDS: u32 = 8;
 
 /// Wall-time budget each low child has to run after its unpin (µs): the idle
-/// pull's one-tick confirmation and its try-lock retries, a few ms, with room
+/// push's one-tick confirmation and its try-lock retries, a few ms, with room
 /// for a slow emulated host. Applied through [`crate::scaled_bound`].
 const PULL_BUDGET_US: u64 = 50_000;
 

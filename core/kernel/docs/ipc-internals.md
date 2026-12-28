@@ -679,7 +679,7 @@ same `(*tcb).sched_lock`, which carries it to the refusing parker (see
 | `cancel_ipc_block` BlockedOnNotification / EventQueue / WaitSet arms | removal of the snapshotted park (`park_seq` equal to the cancel's snapshot) from the source's waiter queue under the source lock (every genuine waker claims under the same lock) | INTERRUPTED |
 | `cancel_ipc_block` plain-sleep cleanup | `sleep_list_remove` returning `true` under the target's `sched_lock` (the deadline was still pending; the timer pop clears it under the same sleep-list lock, its `sleep_cpu`'s, and a commit→add window cancel makes the later add refuse) | INTERRUPTED |
 | `cancel_for_upcall` (a posted upcall, `ipc::upcall::post`): the `cancel_ipc_block` arms but BlockedOnFault, BlockedOnSend and BlockedOnReply (a fault sender's or a call's park), which its snapshot refuses, as does a delivering thread | the claim of the same arm; the BlockedOnReply arm also refuses an upcall's claim in its own hold | episode + INTERRUPTED, with `wake_in_flight = 1` set in the claim's hold for the poster's own `enqueue_and_wake`; the woken syscall returns `Interrupted` ([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Upcall Cancel-and-Wake Protocol) |
-| `dealloc_object(Notification)` wake of every waiter (`interrupt_all_waiters`) | removal from the waiter queue under `sig.lock` | INTERRUPTED |
+| `dealloc_object(Notification)` wake of every waiter (`interrupt_waiters_batch`) | removal from the waiter queue under `sig.lock` | INTERRUPTED |
 | `event_queue_drop` (`dealloc_object(EventQueue)`) wake of every waiter | removal from the waiter queue under `eq.lock` | INTERRUPTED |
 | `wait_set_drop` (`dealloc_object(WaitSet)`) wake of every waiter | removal from the waiter queue under `ws.lock` | INTERRUPTED |
 | the endpoint's send-queue drain (`release_waiters`, run by `end_receives` when the last capability with the Receive right left its slot, by the reaper when that capability had been sent, and by `dealloc_object(Endpoint)`) | dequeue under `ep.lock`, one batch per hold | episode + NO_RECEIVER (faulter: episode, `fault_outcome` = `FAULT_OUTCOME_NO_RECEIVER` (8)) |
@@ -836,7 +836,7 @@ notification. A bound binding holds a reference on its notification's object, ta
 `SYS_IRQ_REGISTER` and given up only by the change that takes the notification from the binding (a
 rebind to another notification, or the binding's removal when its Interrupt object is freed). A
 notification a binding names is therefore never freed, and the Notification teardown
-(`dealloc_object`, Notification arm) makes no IRQ change: deleting a notification's capabilities
+(`notification_drop`) makes no IRQ change: deleting a notification's capabilities
 leaves its bindings in place until their Interrupt objects rebind or are freed.
 
 Every delivery runs under its CPU's delivery gate (`irq::DeliveryGate`, one per CPU): a count the
@@ -1338,7 +1338,7 @@ member, under the source's lock and then the set's, the canonical order:
   source's free and in the first hold of the source's lock that its waiter drain takes, takes the
   set's lock under it when the back-pointer names a set, removes the member with its ring entry, and
   clears the back-pointer. A free takes the source's lock no extra time for the detach. The member's
-  slot takes a new add. The Notification arm does so after `klog::forget_notification`.
+  slot takes a new add. `notification_drop` does so after `klog::forget_notification`.
 - **The set first.** `wait_set_drop` walks the members under the set's lock. For each occupied
   member it takes a ticket on the source's lock (`Spinlock::take_ticket`, which never waits). A
   ticket served at once holds both locks, and the member is removed and the back-pointer cleared.
@@ -1499,8 +1499,9 @@ Invariants](scheduling-internals.md#wake-protocol-invariants). The wake-one prim
 ready-at-add wake release `ws.lock` but wake while the notifying or registering source's lock is
 still held. The multi-waiter drains — the endpoint drains (`release_waiters` and
 `interrupt_receives`) and the Notification, EventQueue, and WaitSet destroy wakes
-(`interrupt_all_waiters`) — hold the source lock for one batch of `DRAIN_BATCH_WAITERS` (16) waiters
-at a time and open an interrupt window between batches (`ipc::drain_in_batches`). All are per rule 5
+(`interrupt_waiters_batch`) — hold the source lock for one batch of `DRAIN_BATCH_WAITERS` (16)
+waiters at a time, and the CPU takes its pending interrupts between batches: in an interrupt window
+within an endpoint drain, and between two steps of a teardown. All are per rule 5
 of [scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy).
 
 ### Lock-Free Notification Fast Path

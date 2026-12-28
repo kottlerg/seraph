@@ -587,11 +587,11 @@ top of the fair class, and the thread is back at `PROCMGR_PRIORITY` before it ca
 end, or takes a lock (`process::at_release_priority`). At procmgr's own level a client's million
 capabilities would keep every thread below it off a CPU, the only one of a one-CPU machine, for as
 long as their release takes, one release after another. In the fair class the release gives way to
-every service of the levels above, and shares the CPU with the rest, between its syscalls. It does
-so there only: the release of the `CSpace`, whose length the client chose, is one syscall, which the
-kernel does not preempt
+every service of the levels above, and shares the CPU with the rest, between its syscalls and
+within the longest of them: the delete of the `CSpace`, whose length the client chose, and that of
+the address space give up the CPU between two steps
 ([core/kernel/docs/scheduler.md](../../core/kernel/docs/scheduler.md) § Kernel-Mode Preemption
-Points), so a service woken on that CPU waits for the rest of it. So under load an ended process's
+Points), so a service woken on that CPU waits for one step. So under load an ended process's
 memory comes back, and its end is posted, later: the release waits while threads of the
 strict-priority class keep every CPU, as memmgr's compression worker at the same level does
 ([core/kernel/docs/scheduler.md](../../core/kernel/docs/scheduler.md) § Priority Authority). Only a
@@ -621,9 +621,9 @@ run to leave user mode, and the commit of the one change of the process's holds 
 flight. No stop is queued behind a teardown, the process's own included. Every stop runs at
 `PROCMGR_PRIORITY`, a level above every process's but memmgr's
 ([core/kernel/docs/scheduler.md](../../core/kernel/docs/scheduler.md) § Priority Authority), so a
-client's threads and a teardown's release give way to it, between their syscalls only: a stop thread
-woken on a CPU that is inside one waits for the rest of it, which is as long as its client made it
-when it releases a `CSpace`.
+client's threads and a teardown's release give way to it, between their syscalls or two batches of
+a long one: a stop thread woken on a CPU that is inside one waits for the rest of that syscall or
+batch.
 
 **The queue** is the process table: a marked process keeps its entry until its teardown takes it, so
 marking allocates nothing and no destroy is refused for want of room. The processes that wait are

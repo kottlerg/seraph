@@ -29,7 +29,8 @@ devmgr/
 │                                   #   acpid's side (request decode, region policy,
 │                                   #   configuration access, per-bridge results), PCI
 │                                   #   Express hotplug (slots, control grant, poller
-│                                   #   decisions, BAR placement), the decode of the
+│                                   #   decisions, BAR placement), each function's
+│                                   #   configuration across a sleep, the decode of the
 │                                   #   requests a worker answers itself, the driver restart
 │                                   #   policy, the fuzz properties of the firmware-table,
 │                                   #   PCI scan and request decoders

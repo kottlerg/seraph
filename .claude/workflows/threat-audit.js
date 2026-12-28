@@ -150,7 +150,8 @@ const FINDING_SCHEMA = {
             type: 'integer',
             description:
                 'The open Issue that already names this defect, when one does (0 otherwise): its ' +
-                'body states it, it is an item of a rolling Issue, or an Issue comment lists it.',
+                'body states it, it is an open item of a rolling Issue, or an Issue comment ' +
+                'lists it. A ticked item names a fixed defect, never this one.',
         },
         gap: {
             type: 'integer',
@@ -467,9 +468,12 @@ const GAPS_BLOCK = [
 
 const ISSUES_BLOCK = [
     'Open Issues. Set `issue` on a defect one of them already names: its body states it, it ' +
-        'is an item of a rolling Issue (title `<scope>: defects found by review`), or a ' +
-        'comment on the Issue lists it. Read the body and comments of any Issue whose title ' +
-        'matches the area (`gh issue view <N> --comments`); 0 otherwise.',
+        'is an open (unticked) item of a rolling Issue (title `<scope>: defects found by ' +
+        'review`), or a comment on the Issue lists it. Read the body and comments of any ' +
+        'Issue whose title matches the area (`gh issue view <N> --json title,body,comments`; ' +
+        '`--comments` prints the comments alone); 0 otherwise. A ticked item records a defect ' +
+        'as fixed: when its defect is still present, or is back, set 0, so that it is judged ' +
+        'as a new defect, and cite the Issue and the item in the evidence.',
     bullets(open_issues, (i) => '- #' + i.number + ' ' + i.title),
 ].join('\n')
 

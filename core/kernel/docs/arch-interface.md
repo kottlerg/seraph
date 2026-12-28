@@ -265,18 +265,19 @@ pub unsafe fn unmap_user_region_pooled(
     on_leaf: &mut impl FnMut(u64),
 ) -> usize;
 
-/// Pass the frame of every present 4 KiB leaf in the user half of the page
-/// table rooted at `root_virt`, and each of the 512 frames of a large leaf, to
-/// `on_leaf`, changing nothing, and run
-/// `on_table` before each table's entries are read, the root's included;
-/// drives the frame-map release of an address space's teardown, which opens
-/// an interrupt window in `on_table`
+/// Pass the frames of the first leaf table at or above `from` in the user half
+/// of the page table rooted at `root_virt` to `on_leaf`, one for every present
+/// 4 KiB leaf, changing nothing, and return where the next call goes on;
+/// `None` once the half has no more. A large user leaf passes its 512 frames,
+/// as the leaf table it stands for would. A call reads at most one table of each
+/// level and passes at most 512 frames. Drives the frame-map release of an
+/// address space's teardown, one call a step
 /// (core/kernel/docs/memory-internals.md § Frame Map Table).
-pub unsafe fn for_each_user_leaf(
+pub unsafe fn next_user_leaves(
     root_virt: u64,
-    on_table: &mut impl FnMut(),
-    on_leaf: &mut impl FnMut(u64),
-);
+    from: u64,
+    on_leaf: impl FnMut(u64),
+) -> Option<u64>;
 
 /// Pass the VA of each present 4 KiB leaf in `[virt_base, virt_base +
 /// page_count * 4 KiB)` whose accessed bit is set to `on_accessed`, in VA
@@ -832,6 +833,22 @@ without it fails `cargo xtask test`. The idle loop stamps
 the clock before it halts and clears the stamp after (`late_tick::note_halt`, `end_halt`), and
 every other interrupt taken in kernel mode clears it on entry.
 
+**The clock.** The monotonic clock is the architecture's counter plus one offset
+(`clock::MonotonicClock`), in the counter's unit. It reads 0 when the timer is initialised. A
+system sleep may reset the counter or let it run on, so the wake sets the offset again
+(`continue_clock`), and the clock continues from the value it had just before the sleep: it neither
+jumps nor runs backwards, and time asleep does not count
+([docs/power-management.md](../../../docs/power-management.md) § The Monotonic Clock; design intent:
+no path sleeps yet, so nothing calls `continue_clock`). Three rules keep every value in one domain:
+
+- A stamp that is kept, compared with another CPU's, or converted is a clock value (`clock_now`),
+  never a counter value. `current_tick`, `elapsed_us`, the sleep deadlines, the heartbeats and the
+  late-tick record all derive from it.
+- A deadline is a clock value. It becomes a counter value where it is written to the timer
+  (`MonotonicClock::counter_at`), and nowhere else.
+- A wait that begins and ends with no sleep between (`delay_us`, a rate probe, the first deadline a
+  CPU arms) may read the counter itself.
+
 The tick mechanism is arch-internal: x86-64 uses TSC-deadline mode where CPUID advertises
 it and falls back to the periodic local-APIC timer; riscv64 arms the Sstc `stimecmp` CSR
 using the bootloader-discovered timebase (`init` refuses to boot without Sstc or a
@@ -844,8 +861,8 @@ discovered timebase, per
 pub unsafe fn init(period_us: u64);
 pub unsafe fn init_ap(period_us: u64);
 
-/// Monotonic system-wide tick counter (units of timer periods), derived from a
-/// globally consistent clock (x86-64 TSC; RISC-V `time` CSR), and its rate.
+/// Monotonic system-wide tick counter (units of timer periods), derived from the
+/// monotonic clock (over the x86-64 TSC or the RISC-V `time` CSR), and its rate.
 pub fn current_tick() -> u64;
 pub fn ticks_per_second() -> u64;
 
@@ -853,6 +870,10 @@ pub fn ticks_per_second() -> u64;
 /// a hot-path stamp reads the clock alone and a reader converts it.
 pub fn clock_now() -> u64;
 pub fn tick_at(clock: u64) -> u64;
+
+/// On the wake from a system sleep, before anything reads the clock: make it
+/// continue from `held`, which `clock_now` returned just before the sleep.
+pub fn continue_clock(held: u64);
 
 /// Microseconds elapsed since timer init, if available; busy-wait helper.
 pub fn elapsed_us() -> Option<u64>;

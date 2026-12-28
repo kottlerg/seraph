@@ -17,9 +17,9 @@
 //! [thread-lifecycle-and-sleep.md](../../../kernel/docs/thread-lifecycle-and-sleep.md)
 //! § `dealloc_object(Thread)` Drain Protocol (step 13) and
 //! § `BlockedOnReply` Edge — Symmetry Rules (actor 6; implemented in
-//! `core/kernel/src/cap/object.rs`, the Thread arm's `server_reply_wake`). The
-//! server's own `thread_exit` does **not** wake the client — only the dealloc
-//! does.
+//! `core/kernel/src/cap/object/mod.rs`, `stop_thread`'s `server_reply_wake`).
+//! The server's own `thread_exit` does **not** wake the client — only the
+//! dealloc does.
 //!
 //! If that deferred cross-CPU wake is ever lost — coalesced against a stale
 //! live/not-live classification, or enqueued without the target CPU ever

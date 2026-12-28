@@ -129,7 +129,7 @@ impl ReapQueue
 #[cfg(not(test))]
 static QUEUE: ReapQueue = ReapQueue::new();
 
-/// What the reaper waits on while its queue is empty.
+/// What the reaper waits on while its queue and its list are empty.
 #[cfg(not(test))]
 struct Bell(UnsafeCell<crate::ipc::notification::NotificationState>);
 
@@ -166,6 +166,19 @@ pub unsafe fn hand_over(obj: NonNull<KernelObjectHeader>)
         // takes every object before it waits again.
         return;
     }
+    // SAFETY: caller contract.
+    unsafe { ring() };
+}
+
+/// Wake the reaper, which may have had nothing to do: its queue or the list of
+/// the teardowns left to it ([`super::hosted`]) was empty.
+///
+/// # Safety
+/// No lock is held, and the caller runs in kernel context with interrupts
+/// disabled or preemption disabled, or is the idle thread.
+#[cfg(not(test))]
+pub(super) unsafe fn ring()
+{
     // SAFETY: BELL is a static, live for ever; no lock is held (contract).
     let woken = unsafe { crate::ipc::notification::notification_send(BELL.0.get(), 1) };
     if let Some(reaper) = woken
@@ -179,7 +192,11 @@ pub unsafe fn hand_over(obj: NonNull<KernelObjectHeader>)
 }
 
 /// The reaper's loop, run by its thread `tcb`: take each object from the queue
-/// in turn and finish its teardown, and wait when there is none.
+/// in turn and finish its teardown, take each teardown a delete left on by a step
+/// ([`super::hosted`]), and wait when there is neither.
+///
+/// The two take turns, a step of the one between two steps of the other, so that
+/// neither a long queue nor many unfinished deletes hold the other back.
 ///
 /// # Safety
 /// `tcb` is the calling thread, the reaper's, on its own kernel stack with
@@ -191,21 +208,45 @@ pub unsafe fn run(tcb: *mut crate::sched::thread::ThreadControlBlock) -> !
     {
         while let Some(obj) = QUEUE.take()
         {
+            let between_steps = || {
+                // SAFETY: the reaper's thread, no lock held.
+                unsafe { step_left() };
+            };
             // SAFETY: the reaper's thread, no lock held; `obj` came from the
             // queue.
-            unsafe { super::object::reap(obj) };
-            // The teardown's releases can have fired sole-reference observers,
-            // which this thread, returning to no user mode, posts here.
-            // SAFETY: the reaper's thread, no lock held.
-            unsafe { super::sole_reference::drain() };
-            super::object::interrupt_window();
+            unsafe { super::object::reap(obj, between_steps) };
+            between_steps();
+        }
+        // SAFETY: the reaper's thread, no lock held.
+        if unsafe { step_left() }
+        {
+            continue;
         }
         // SAFETY: the calling thread, holding no lock.
         unsafe { wait_for_bell(tcb) };
     }
 }
 
-/// Park until [`hand_over`] rings, or return at once when it has since the
+/// Take the first teardown on the list on by a step, if there is one, and give
+/// up the CPU to a thread that outranks the reaper. Returns whether there was
+/// one.
+///
+/// # Safety
+/// As for [`run`], with no lock held.
+#[cfg(not(test))]
+unsafe fn step_left() -> bool
+{
+    // SAFETY: contract.
+    let stepped = unsafe { super::object::teardown::step_left() };
+    // A step's releases can have fired sole-reference observers, which this
+    // thread, returning to no user mode, posts here.
+    // SAFETY: the reaper's thread, no lock held.
+    unsafe { super::sole_reference::drain() };
+    super::object::interrupt_window();
+    stepped
+}
+
+/// Park until [`ring`] has been called, or return at once when it has since the
 /// last wait.
 ///
 /// # Safety

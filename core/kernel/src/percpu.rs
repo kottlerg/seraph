@@ -997,6 +997,17 @@ pub fn preemption_disabled() -> bool
     unsafe { (*this).preempt_count > 0 }
 }
 
+/// How many times preemption is disabled on this CPU, for a check that a step
+/// returned as it was called (`cap::object::teardown`).
+#[cfg(not(test))]
+pub fn preempt_depth() -> u32
+{
+    // SAFETY: as in preempt_disable.
+    let this = unsafe { this_cpu() };
+    // SAFETY: preempt_count is per-CPU, read-only here.
+    unsafe { (*this).preempt_count }
+}
+
 // ── FPU owner ─────────────────────────────────────────────────────────────────
 
 /// Return a reference to CPU `cpu`'s FPU owner slot.

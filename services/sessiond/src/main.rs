@@ -56,10 +56,10 @@
 //! holds on server-session endpoints (`named`, `service`).
 //!
 //! Every request passes the request gate (`ipc::gate`) on its endpoint's
-//! table before a handler sees it: `sessiond_labels::SERVICE_TABLE` or
-//! `STOP_TABLE`, `bootstrap::TABLE` on the endpoints the view services'
-//! and the configuration reader's named rounds are served on, and
-//! `RESOLVE_TABLE` on the resolve endpoint.
+//! table before a handler sees it: `sessiond_labels::SERVICE_TABLE`,
+//! `SHUTDOWN_TABLE` or `STOP_TABLE`, `bootstrap::TABLE` on the endpoints the
+//! view services' and the configuration reader's named rounds are served on,
+//! and `RESOLVE_TABLE` on the resolve endpoint.
 //!
 //! # Threads and locks
 //!
@@ -68,7 +68,10 @@
 //! interface's end queue, each wait bounded by the earliest armed hangup
 //! deadline, after which the thread ends the sessions
 //! whose deadline passed; the main thread is the stop thread, the stop
-//! endpoint's one receiver. The end thread tells vfsd of each session's end
+//! endpoint's one receiver. The shutdown thread is the shutdown endpoint's one
+//! receiver, on which pwrmgr alone holds a SEND, so no caller of the service
+//! endpoint, however many threads it calls from, stands ahead of
+//! `END_SESSIONS` or `RESUME_SESSIONS`. The end thread tells vfsd of each session's end
 //! (`vfsd::Vfsd::serve_ends`), so no other thread waits on vfsd at a
 //! session's end; the log end thread tells logd (`logd::Logd::serve_ends`),
 //! and the restart thread opens the sessions' log endpoints again on a logd
@@ -108,6 +111,16 @@
 //!   reply is built in a fixed array, its stack is touched at start, and the
 //!   thread parks once at start, so the notification its locks wait on is made
 //!   before memory runs short.
+//! - The shutdown thread, from its receipt of a request to its reply, takes no
+//!   lock but the tables' and the log queue's, neither of which a thread holds
+//!   across a call, and its calls are to procmgr and memmgr, which never call
+//!   sessiond: the ends it makes post to the end threads' queues. It never
+//!   takes [`Sessiond::owners`], [`Sessiond::deaths`], [`Sessiond::registry`]
+//!   or the reader's locks, which a service thread holds while it waits on
+//!   another process. It waits for what other threads do in two places alone,
+//!   each bounded: for the sessions to end, by their profiles' longest grace,
+//!   after which it ends the rest itself, and for the log sender
+//!   (`service::SHUTDOWN_LOG_MS`).
 
 mod calls;
 mod deadline;
@@ -165,24 +178,23 @@ const CONSOLE_RESERVE: usize = 2;
 /// The threads that serve the service endpoint, the death queues and the
 /// interfaces' end queues (docs/limits.md). At most [`IN_FLIGHT`] of them sit
 /// in requests a holder of the operator SEND makes that call another server
-/// ([`Sessiond::dispatch`]). Three more are left whatever those wait for: one
-/// in `END_SESSIONS`, one in the power-off call of a profile whose `on_exit`
-/// is `shutdown`, whose `END_SESSIONS` pwrmgr sends while that call waits, and
-/// one that drains the deaths and ends both wait for. A fixed count, not one
-/// per CPU.
-const SERVICE_THREADS: usize = 5;
+/// ([`Sessiond::dispatch`]). Two more are left whatever those wait for: one
+/// in the power-off call of a profile whose `on_exit` is `shutdown`, which
+/// waits while pwrmgr's `END_SESSIONS` runs, and one that drains the deaths
+/// that step waits for. A fixed count, not one per CPU.
+const SERVICE_THREADS: usize = 4;
 
 const _: () = assert!(
-    SERVICE_THREADS >= IN_FLIGHT + 3,
-    "requests in flight could hold a thread the shutdown needs"
+    SERVICE_THREADS >= IN_FLIGHT + 2,
+    "requests in flight could hold the thread that drains the deaths a shutdown waits for"
 );
 
 /// The bootstrap slots sessiond asks svcmgr for: its service endpoint, its
 /// two session minters, `timed`'s endpoint, the usertest image's test seeds
 /// (`sessiond_labels::TEST_SEEDS`, under `TEST_SEEDS_ARG` alone), its
-/// session creator and its stop endpoint. Without the argument the creator
-/// and the stop endpoint follow `timed`'s, and the last slots are absent.
-const SLOTS_MAX: usize = 6 + ipc::sessiond_labels::TEST_SEEDS.len();
+/// session creator, its stop endpoint and its shutdown endpoint. Without the
+/// argument the last three follow `timed`'s, and the last slots are absent.
+const SLOTS_MAX: usize = 7 + ipc::sessiond_labels::TEST_SEEDS.len();
 
 /// Ring entries of each death queue: procmgr posts each leader's end alone,
 /// since sessiond's `OBSERVE` asks for no stop or continue; a post a full
@@ -205,9 +217,9 @@ const WAKE_OWNERS: u64 = 2;
 /// takes `WAKE_INTERFACE + n`.
 const WAKE_INTERFACE: u64 = 3;
 
-/// Bytes of stack the stop thread touches at start, below its loop's frame,
-/// so its list and stop paths fault no new stack page while memory is
-/// critical.
+/// Bytes of stack the stop thread and the shutdown thread each touch at start,
+/// below their loops' frames, so their paths fault no new stack page while
+/// memory is critical.
 const STACK_TOUCH_BYTES: usize = 16 * 1024;
 
 /// How long the threads that wait on vfsd's and logd's end queues wait after
@@ -225,6 +237,9 @@ struct Sessiond
     service: u64,
     /// The stop endpoint's RECV, which the stop thread alone receives on.
     stop: u64,
+    /// The shutdown endpoint's RECV, which the shutdown thread alone receives
+    /// on.
+    shutdown: u64,
     /// The session creator, a SEND|GRANT on procmgr of the session-creator kind
     /// (`procmgr_labels::SESSION_CREATOR`) over sessiond's own process: a
     /// session's view service (`calls::create_process`) and its leader
@@ -301,6 +316,7 @@ struct Slots
     test_seeds: [u64; sl::TEST_SEEDS.len()],
     session_creator: u64,
     stop: u64,
+    shutdown: u64,
 }
 
 /// The slot of `timed`'s endpoint, after the service endpoint and the two
@@ -315,7 +331,8 @@ impl Slots
     /// Place `slots`: the service endpoint, vfsd's and logd's session
     /// minters, `timed`'s endpoint, `seeded` test seeds (all of them when the recipe's argument
     /// is `sessiond_labels::TEST_SEEDS_ARG`, otherwise none), then the
-    /// session creator and the stop endpoint. A slot past the end reads as 0.
+    /// session creator, the stop endpoint and the shutdown endpoint. A slot
+    /// past the end reads as 0.
     fn read(slots: &[u64], seeded: usize) -> Self
     {
         let slot = |index: usize| slots.get(index).copied().unwrap_or(0);
@@ -337,6 +354,7 @@ impl Slots
             }),
             session_creator: slot(creator),
             stop: slot(creator.saturating_add(1)),
+            shutdown: slot(creator.saturating_add(2)),
         }
     }
 
@@ -344,12 +362,13 @@ impl Slots
     /// not.
     fn complete(&self) -> bool
     {
-        if self.service == 0 || self.stop == 0
+        if self.service == 0 || self.stop == 0 || self.shutdown == 0
         {
             std::os::seraph::log!(
-                error: "no endpoint (service {}, stop {})",
+                error: "no endpoint (service {}, stop {}, shutdown {})",
                 self.service != 0,
-                self.stop != 0
+                self.stop != 0,
+                self.shutdown != 0
             );
             return false;
         }
@@ -409,6 +428,32 @@ fn spawn_end_threads(sessiond: &'static Sessiond)
         std::os::seraph::log!(error: "logd restart thread not started: {e}");
         setup_failed();
     }
+}
+
+/// Spawn the shutdown thread; end sessiond when it does not start: without it
+/// no `END_SESSIONS` is answered, so every shutdown waits pwrmgr's deadline out
+/// and ends no session.
+fn spawn_shutdown(sessiond: &'static Sessiond)
+{
+    if let Err(e) = headroom::spawn(headroom::Thread::Shutdown, move || {
+        prepare_for_low_memory();
+        sessiond.serve_shutdown()
+    })
+    {
+        std::os::seraph::log!(error: "shutdown thread not started: {e}");
+        setup_failed();
+    }
+}
+
+/// Make ready the calling thread, the stop thread or the shutdown thread, to
+/// serve while memory is critical: touch its stack, and park once, since the
+/// first blocking park makes the thread's notification, so a wait for the
+/// tables' lock later allocates nothing. Nothing unparks the thread yet, so
+/// the park waits its 1 ms.
+fn prepare_for_low_memory()
+{
+    std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
+    std::thread::park_timeout(Duration::from_millis(1));
 }
 
 /// Start the thread that serves the resolve endpoint, when sessiond made
@@ -487,7 +532,8 @@ fn main() -> !
     // endpoint (`timed`), and under `TEST_SEEDS_ARG` the usertest image's
     // test seeds after them
     // (`sessiond_labels::TEST_SEEDS`); the recipe takes no authority cap,
-    // so the session creator follows, and the stop endpoint last.
+    // so the session creator follows, then the stop endpoint, and the shutdown
+    // endpoint last.
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let slots =
         unsafe { ipc::bootstrap::request_slots::<SLOTS_MAX>(info.creator_endpoint, ipc_buf) }
@@ -505,12 +551,9 @@ fn main() -> !
         test_seeds: seeds,
         session_creator,
         stop,
+        shutdown,
     } = slots;
-    std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
-    // The first blocking park makes the thread's notification; make it now,
-    // so a wait for the tables' lock while memory is critical allocates
-    // nothing. Nothing unparks this thread yet, so the park waits its 1 ms.
-    std::thread::park_timeout(Duration::from_millis(1));
+    prepare_for_low_memory();
     let named = if hold
     {
         named::Named::held()
@@ -536,7 +579,7 @@ fn main() -> !
     };
     let Some(sessiond) = named.and_then(|named| {
         Sessiond::start(
-            (service, stop, session_creator),
+            (service, stop, shutdown, session_creator),
             (loaded, registry),
             (named, hold),
             (vfsd, logd),
@@ -558,6 +601,7 @@ fn main() -> !
         std::os::seraph::log!(error: "no service thread started");
         setup_failed();
     }
+    spawn_shutdown(sessiond);
     spawn_end_threads(sessiond);
     // Without the view round thread no view service starts, so no session.
     if let Err(e) = headroom::spawn(headroom::Thread::ViewRound, move || {
@@ -586,14 +630,14 @@ impl Sessiond
     /// Make the death set, with the service endpoint and `vfsd`'s owners
     /// Notification in its wait set, and the tables, with the restarts of the
     /// profiles in `loaded` and vfsd's state of `/data/owners`, the leaders'
-    /// granted tables holding `named`,
-    /// for the service endpoint's RECV `service`, the stop endpoint's `stop`
-    /// and the session creator `session_creator`, under the services
-    /// layer's `hold` or not; `None`, logged, when one of them cannot be
-    /// made or the state cannot be read. Made on the heap and kept for the
-    /// life of sessiond, so no copy of it is on `main`'s stack.
+    /// granted tables holding `named`, for the service endpoint's RECV
+    /// `service`, the stop endpoint's `stop`, the shutdown endpoint's
+    /// `shutdown` and the session creator `session_creator`, under the services
+    /// layer's `hold` or not; `None`, logged, when one of them cannot be made
+    /// or the state cannot be read. Made on the heap and kept for the life of
+    /// sessiond, so no copy of it is on `main`'s stack.
     fn start(
-        (service, stop, session_creator): (u64, u64, u64),
+        (service, stop, shutdown, session_creator): (u64, u64, u64, u64),
         (loaded, registry): (profiles::Loaded, sessiond_owners::Registry),
         (named, hold): (named::Named, bool),
         (vfsd, logd): (vfsd::Vfsd, logd::Logd),
@@ -672,6 +716,7 @@ impl Sessiond
         Some(Box::leak(Box::new(Self {
             service,
             stop,
+            shutdown,
             session_creator,
             named,
             vfsd,
@@ -708,8 +753,8 @@ impl Sessiond
     }
 
     /// The death set, locked; taken by a service thread and by any thread that
-    /// opens a session, never by the stop thread and never with the tables'
-    /// lock held. The tables' lock may be taken under it, so that a lost
+    /// opens a session, never by the stop or the shutdown thread and never
+    /// with the tables' lock held. The tables' lock may be taken under it, so that a lost
     /// member's badge names the interface it was added for
     /// ([`Self::wait_set`]), and that a queue is added for an interface still
     /// registered ([`Self::register`]).
@@ -787,8 +832,8 @@ impl Sessiond
     /// that calls another server holds one of the places in flight while its
     /// handler runs, given back before the reply is sent, so a caller's next
     /// request finds it free; one that finds none is answered `BUSY` at once,
-    /// its caps moved back. The others answer from sessiond's own state, or
-    /// are pwrmgr's. An admitted request's caps are deleted after its
+    /// its caps moved back. The others answer from sessiond's own state. An
+    /// admitted request's caps are deleted after its
     /// handler, but those it keeps or moves, which it clears from `caps`.
     fn dispatch(&self, msg: &IpcMessage) -> IpcMessage
     {
@@ -803,10 +848,7 @@ impl Sessiond
             | sl::ServiceOp::Stdio
             | sl::ServiceOp::Start
             | sl::ServiceOp::ReadStatement => true,
-            sl::ServiceOp::Register
-            | sl::ServiceOp::EndSessions
-            | sl::ServiceOp::ResumeSessions
-            | sl::ServiceOp::HoldRoots => false,
+            sl::ServiceOp::Register | sl::ServiceOp::HoldRoots => false,
         };
         let _place = if counted
         {
@@ -836,8 +878,6 @@ impl Sessiond
             sl::ServiceOp::Open => self.open(&request, &mut caps),
             sl::ServiceOp::Stdio => self.stdio(&request, &mut caps),
             sl::ServiceOp::Start => self.start_session(&request),
-            sl::ServiceOp::EndSessions => self.end_sessions(),
-            sl::ServiceOp::ResumeSessions => self.resume_sessions(),
             sl::ServiceOp::HoldRoots => self.hold_roots(&request),
             sl::ServiceOp::ReadStatement => self.read_statement_hook(request.word(0)),
         };
@@ -881,6 +921,44 @@ impl Sessiond
             {
                 sl::StopOp::List => self.list(request.word(0)),
                 sl::StopOp::Stop => self.stop(request.word(0)),
+            },
+            Err(refused) => refused.reply(),
+        }
+    }
+
+    /// The shutdown thread: serve the shutdown endpoint, whose one receiver it
+    /// is, so it sends each reply with its next receive ([`Reply::new`]).
+    fn serve_shutdown(&self) -> !
+    {
+        let ipc_buf = std::os::seraph::current_ipc_buf();
+        let mut reply = Reply::new();
+        let mut receives = RecvGuard::new(recv_pool::log_recv_failure);
+        loop
+        {
+            // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+            match unsafe { next_request(self.shutdown, &mut reply, ipc_buf) }
+            {
+                Ok(msg) =>
+                {
+                    receives.on_success();
+                    reply.set(self.dispatch_shutdown(&msg));
+                }
+                Err(e) => receives.on_failure(e),
+            }
+        }
+    }
+
+    /// Answer one request on the shutdown endpoint: the gate refuses what
+    /// `SHUTDOWN_TABLE` does not admit, its caps deleted; no admitted request
+    /// carries a cap.
+    fn dispatch_shutdown(&self, msg: &IpcMessage) -> IpcMessage
+    {
+        match gate(&sl::SHUTDOWN_TABLE, msg)
+        {
+            Ok(request) => match request.op()
+            {
+                sl::ShutdownOp::End => self.end_sessions(),
+                sl::ShutdownOp::Resume => self.resume_sessions(),
             },
             Err(refused) => refused.reply(),
         }

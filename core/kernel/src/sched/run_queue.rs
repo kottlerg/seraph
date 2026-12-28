@@ -60,9 +60,21 @@ const _: () = assert!(NUM_RUN_QUEUES <= u32::BITS as usize);
 /// queued thread other than the idle thread.
 const QUEUED_THREAD_MASK: u32 = !(1 << IDLE_QUEUE);
 
-/// The `idle_pull_candidate` value that names no CPU; no CPU index reaches it,
-/// since every index is below `MAX_CPUS`.
-const NO_IDLE_PULL_CANDIDATE: usize = usize::MAX;
+/// The `tick_backlog` value of a tick that found no backlog: odd, where every
+/// episode [`PerCpuScheduler::backlog`] returns is even.
+const NO_TICK_BACKLOG: u32 = 1;
+
+/// How long a CPU's backlog, its queued threads other than its idle thread, has
+/// stood when its tick reads it ([`PerCpuScheduler::confirm_backlog`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Backlog
+{
+    /// The CPU's previous tick found none, or one its dispatch has run dry
+    /// since.
+    New,
+    /// The previous tick found the same backlog.
+    Confirmed,
+}
 
 /// The run queue of every `u8` level, as [`queue_of`] computes it, so the
 /// wake and link paths, which ask for several levels' queues on every wake,
@@ -1307,23 +1319,11 @@ pub struct PerCpuScheduler
     /// `KERNEL_STACK_PAGES + 2` pages, so 2^32 threads would need 96 TiB.
     load: AtomicU32,
 
-    /// The other CPU this CPU found with a queued thread other than its idle
-    /// thread at its previous idle balance tick, or [`NO_IDLE_PULL_CANDIDATE`]:
-    /// the confirmation sample of the idle pull
-    /// (core/kernel/docs/scheduler.md § Load Balancing), which pulls a backlog
-    /// below the imbalance threshold only once it has stood for a tick without
-    /// a break (`idle_pull_episode`).
+    /// The backlog episode this CPU's previous tick found
+    /// ([`confirm_backlog`](Self::confirm_backlog)), or [`NO_TICK_BACKLOG`].
     /// Written and read only by this CPU's `timer_tick`, so Relaxed suffices;
     /// atomic only so a shared reference can reach it.
-    idle_pull_candidate: AtomicUsize,
-
-    /// The backlog episode `idle_pull_candidate` was recorded in: the value of
-    /// that CPU's `backlog_episode` the sample read. The idle pull confirms the
-    /// candidate only while that CPU's backlog is still the same episode
-    /// (core/kernel/docs/scheduler.md § Load Balancing). Meaningful only while a
-    /// candidate is set. Written and read only by this CPU's `timer_tick`, so
-    /// Relaxed suffices; atomic only so a shared reference can reach it.
-    idle_pull_episode: AtomicU32,
+    tick_backlog: AtomicU32,
 
     /// This CPU's backlog episode, a wrapping count that is even while a thread
     /// other than the idle thread is queued, and odd from a removal
@@ -1336,34 +1336,26 @@ pub struct PerCpuScheduler
     /// unlinked and linked again without running keeps its episode
     /// (core/kernel/docs/scheduler.md § Load Balancing). `dequeue_highest`
     /// never writes it, so the dispatch path pays for it only at the link.
-    /// Owned by `lock`: written only under it, by `link` and
-    /// `remove_from_queue`, each before the `non_empty` Release that publishes
-    /// its change. Read under `lock` by a pull's re-check, and without it by an
-    /// idle CPU's sample, Relaxed after an Acquire load of `non_empty`, both
-    /// through [`backlog`](Self::backlog), which rounds an odd count up to the
-    /// even count of the episode it continues. A wrap can make two samples a
-    /// tick apart match across a break only after 2^31 backlogs between them,
-    /// and would cost one pull the bound already allows.
+    /// Owned by `lock`: written under it by `link` and `remove_from_queue`, and
+    /// read under it by this CPU's tick. A wrap can make two ticks in a row
+    /// match across a break only after 2^31 backlogs between them, and would
+    /// cost one push the bound already allows.
     backlog_episode: AtomicU32,
 
-    /// Whether this CPU's previous idle balance tick held `idle_pull_candidate`
-    /// confirmed for one more tick, because a sibling of this CPU had work
-    /// (core/kernel/docs/scheduler.md § SMT Awareness), so the next
-    /// confirmation pulls it. Set only while a candidate is. Written and read
-    /// only by this CPU's `timer_tick`, so Relaxed suffices; atomic only so a
-    /// shared reference can reach it.
-    idle_pull_held: AtomicBool,
+    /// Whether this CPU is in the idle-CPU set (`idle_cpus::IdleCpus`), so the
+    /// shared set is written only when that changes. Written and read only by
+    /// this CPU, by its idle loop and its `timer_tick`, so Relaxed suffices;
+    /// atomic only so a shared reference can reach it.
+    in_idle_set: AtomicBool,
 
-    /// Where this CPU's idle pull starts its scan of the other CPUs: the CPU
-    /// after the last one whose confirmed backlog its pull found nothing it
-    /// could take on (pinned threads only, or none fully saved), so the next
-    /// backlog it records is another CPU's, and, in a boot with more other CPUs
-    /// than `sched::CPU_SCAN_WINDOW`, the CPU after the window a tick that
-    /// found no backlog read, so successive such ticks read successive windows
-    /// (core/kernel/docs/scheduler.md § Load Balancing). Written and read only
-    /// by this CPU's `timer_tick`, so Relaxed suffices; atomic only so a shared
+    /// Where this CPU's idle push starts its scan of the idle-CPU set: the CPU
+    /// after this one, or, in a set of more than `sched::CPU_SCAN_WINDOW` CPUs,
+    /// the CPU after the last one the previous scan read when it found no CPU
+    /// without work (core/kernel/docs/scheduler.md § Load Balancing, "Idle
+    /// push"). Set by `sched::init` at boot, then written and read only by this
+    /// CPU's `timer_tick`, so Relaxed suffices; atomic only so a shared
     /// reference can reach it.
-    idle_pull_cursor: AtomicUsize,
+    idle_push_cursor: AtomicUsize,
 
     /// Where this CPU's RT push starts its scan of the other CPUs: the CPU
     /// after the window the previous scan read when it found no target, so
@@ -1514,11 +1506,10 @@ impl PerCpuScheduler
             outranking: AtomicU32::new(queues_above(IDLE_PRIORITY)),
             lock: crate::sync::Spinlock::new(),
             load: AtomicU32::new(0),
-            idle_pull_candidate: AtomicUsize::new(NO_IDLE_PULL_CANDIDATE),
-            idle_pull_episode: AtomicU32::new(0),
+            tick_backlog: AtomicU32::new(NO_TICK_BACKLOG),
             backlog_episode: AtomicU32::new(0),
-            idle_pull_held: AtomicBool::new(false),
-            idle_pull_cursor: AtomicUsize::new(0),
+            in_idle_set: AtomicBool::new(false),
+            idle_push_cursor: AtomicUsize::new(0),
             rt_push_cursor: AtomicUsize::new(0),
             balance_cursor: AtomicUsize::new(0),
             wake_cursor: AtomicUsize::new(0),
@@ -2278,9 +2269,7 @@ impl PerCpuScheduler
         // ran is no break. `(episode | 1) + 1` takes an even count two on and
         // an odd one up to the even count before the removal, without a branch.
         // Every write of `non_empty` holds `lock`, so this load reads the
-        // queues as they were before the link; the store precedes the Release
-        // below, so a sample that sees this link's bit reads this episode or a
-        // later one.
+        // queues as they were before the link.
         if q != IDLE_QUEUE && self.non_empty.load(Ordering::Relaxed) & QUEUED_THREAD_MASK == 0
         {
             let episode = self.backlog_episode.load(Ordering::Relaxed);
@@ -2883,8 +2872,7 @@ impl PerCpuScheduler
 
     /// Whether a run queue other than [`IDLE_QUEUE`] links a thread: a thread
     /// other than the idle thread is queued. Lockless and Relaxed, a snapshot
-    /// for [`has_no_work`](Self::has_no_work); the idle pull reads
-    /// [`backlog`](Self::backlog) instead.
+    /// for [`has_no_work`](Self::has_no_work), exact under `lock`.
     pub fn has_queued_thread(&self) -> bool
     {
         self.non_empty.load(Ordering::Relaxed) & QUEUED_THREAD_MASK != 0
@@ -2894,17 +2882,47 @@ impl PerCpuScheduler
     /// [`IDLE_QUEUE`] links a thread, or `None` when none does (see the
     /// `backlog_episode` field). Two reads that return the same episode saw no
     /// dispatch run this CPU's backlog dry between them, since the link after
-    /// every such dispatch starts a new episode. Under `lock` the answer is
-    /// exact; without it, a sample for the idle pull: the Acquire load of
-    /// `non_empty` pairs with the Release of the link that set the bit it
-    /// sees, so the episode read after it is that link's or a later one, and a
-    /// sample can name a newer episode than the backlog it saw but never an
-    /// older one. A sample that reads the odd count of a removal it raced
-    /// rounds it up to the episode that removal continues.
-    pub fn backlog(&self) -> Option<u32>
+    /// every such dispatch starts a new episode. Exact, since every writer
+    /// holds `lock`.
+    ///
+    /// # Safety
+    /// The caller holds `self.lock`.
+    unsafe fn backlog(&self) -> Option<u32>
     {
-        let queued = self.non_empty.load(Ordering::Acquire) & QUEUED_THREAD_MASK != 0;
-        queued.then(|| self.backlog_episode.load(Ordering::Relaxed).wrapping_add(1) & !1)
+        self.has_queued_thread()
+            .then(|| self.backlog_episode.load(Ordering::Relaxed))
+    }
+
+    /// Record this CPU's backlog for its next tick, and return whether it has
+    /// stood since the previous one: the confirmation of the idle push
+    /// (core/kernel/docs/scheduler.md § Load Balancing, "Idle push"), so a
+    /// thread this CPU's dispatch reaches within a tick is not moved.
+    /// [`Backlog::New`] when nothing is queued.
+    ///
+    /// # Safety
+    /// Called by this CPU's `timer_tick` once a tick, with `self.lock` held.
+    pub unsafe fn confirm_backlog(&self) -> Backlog
+    {
+        // SAFETY: the caller holds `self.lock` (contract).
+        let now = unsafe { self.backlog() }.unwrap_or(NO_TICK_BACKLOG);
+        let previous = self.tick_backlog.load(Ordering::Relaxed);
+        self.tick_backlog.store(now, Ordering::Relaxed);
+        if now != NO_TICK_BACKLOG && now == previous
+        {
+            Backlog::Confirmed
+        }
+        else
+        {
+            Backlog::New
+        }
+    }
+
+    /// Forget the backlog [`confirm_backlog`](Self::confirm_backlog) recorded:
+    /// this CPU's tick pushed the last queued thread away, so a thread queued
+    /// here next waits for its own confirmation.
+    pub fn forget_backlog(&self)
+    {
+        self.tick_backlog.store(NO_TICK_BACKLOG, Ordering::Relaxed);
     }
 
     /// Whether this CPU has no work: it runs its idle thread and no run queue
@@ -2969,8 +2987,7 @@ impl PerCpuScheduler
                 // The removal took the last thread other than the idle thread
                 // without its running: make the episode odd, one below it, so
                 // the link that refills the queues continues it (`link`). Every
-                // write of `non_empty` holds `lock`, so the load is exact, and
-                // the store precedes the Release below.
+                // write of `non_empty` holds `lock`, so the load is exact.
                 let ne = self.non_empty.load(Ordering::Relaxed);
                 if q != IDLE_QUEUE && ne & !(1 << q) & QUEUED_THREAD_MASK == 0
                 {
@@ -2994,8 +3011,8 @@ impl PerCpuScheduler
     /// [`remove_from_queue`](Self::remove_from_queue)'s does. Unlike that
     /// removal and a link after it, the move sets the new queue's `non_empty`
     /// bit before it clears the old one's, so a lock-free reader (the idle
-    /// loop's `has_runnable`, the idle pull's [`backlog`](Self::backlog)) never
-    /// sees the queues empty in between, and it changes neither the load nor the
+    /// loop's `has_runnable`, [`has_no_work`](Self::has_no_work)) never sees the
+    /// queues empty in between, and it changes neither the load nor the
     /// backlog episode: the thread never left this CPU's queues
     /// (core/kernel/docs/scheduler.md § Load Balancing).
     ///
@@ -3273,74 +3290,47 @@ impl PerCpuScheduler
         self.load.load(Ordering::Relaxed)
     }
 
-    /// The CPU recorded at this CPU's previous idle balance tick and the
-    /// backlog episode it was recorded in, if any (see the
-    /// `idle_pull_candidate` and `idle_pull_episode` fields).
+    /// Record that this CPU is in the idle-CPU set, and return whether it was
+    /// not: the caller then adds it. Called only by this CPU's idle loop.
     #[cfg(not(test))]
-    pub fn idle_pull_candidate(&self) -> Option<(usize, u32)>
+    pub fn joins_idle_set(&self) -> bool
     {
-        let cpu = self.idle_pull_candidate.load(Ordering::Relaxed);
-        (cpu != NO_IDLE_PULL_CANDIDATE)
-            .then(|| (cpu, self.idle_pull_episode.load(Ordering::Relaxed)))
-    }
-
-    /// Whether this CPU's previous idle balance tick held its candidate (see
-    /// the `idle_pull_held` field).
-    #[cfg(not(test))]
-    pub fn idle_pull_held(&self) -> bool
-    {
-        self.idle_pull_held.load(Ordering::Relaxed)
-    }
-
-    /// Record `candidate`, a CPU and the backlog episode it was sampled in, as
-    /// this CPU's idle-pull candidate, not held, or clear it (`None`). Called
-    /// only by this CPU's `timer_tick`.
-    #[cfg(not(test))]
-    pub fn set_idle_pull_candidate(&self, candidate: Option<(usize, u32)>)
-    {
-        let (cpu, episode) = candidate.unwrap_or((NO_IDLE_PULL_CANDIDATE, 0));
-        self.idle_pull_episode.store(episode, Ordering::Relaxed);
-        self.idle_pull_candidate.store(cpu, Ordering::Relaxed);
-        self.idle_pull_held.store(false, Ordering::Relaxed);
-    }
-
-    /// Mark the candidate [`set_idle_pull_candidate`](Self::set_idle_pull_candidate)
-    /// just recorded as held for one tick (see the `idle_pull_held` field).
-    /// Called only by this CPU's `timer_tick`, after it recorded a candidate.
-    #[cfg(not(test))]
-    pub fn hold_idle_pull_candidate(&self)
-    {
-        self.idle_pull_held.store(true, Ordering::Relaxed);
-    }
-
-    /// Clear this CPU's idle-pull candidate and its hold, storing only when a
-    /// candidate is set, so the busy tick that calls it writes nothing in the
-    /// steady state.
-    #[cfg(not(test))]
-    pub fn forget_idle_pull_candidate(&self)
-    {
-        if self.idle_pull_candidate.load(Ordering::Relaxed) != NO_IDLE_PULL_CANDIDATE
+        let joins = !self.in_idle_set.load(Ordering::Relaxed);
+        if joins
         {
-            self.idle_pull_candidate
-                .store(NO_IDLE_PULL_CANDIDATE, Ordering::Relaxed);
-            self.idle_pull_held.store(false, Ordering::Relaxed);
+            self.in_idle_set.store(true, Ordering::Relaxed);
         }
+        joins
     }
 
-    /// Where this CPU's idle pull starts its scan (see the `idle_pull_cursor`
+    /// Record that this CPU is out of the idle-CPU set, and return whether it
+    /// was in it: the caller then removes it. Called only by this CPU's
+    /// `timer_tick`.
+    #[cfg(not(test))]
+    pub fn leaves_idle_set(&self) -> bool
+    {
+        let leaves = self.in_idle_set.load(Ordering::Relaxed);
+        if leaves
+        {
+            self.in_idle_set.store(false, Ordering::Relaxed);
+        }
+        leaves
+    }
+
+    /// Where this CPU's idle push starts its scan (see the `idle_push_cursor`
     /// field).
     #[cfg(not(test))]
-    pub fn idle_pull_cursor(&self) -> usize
+    pub fn idle_push_cursor(&self) -> usize
     {
-        self.idle_pull_cursor.load(Ordering::Relaxed)
+        self.idle_push_cursor.load(Ordering::Relaxed)
     }
 
-    /// Record `cpu` as where this CPU's idle pull starts its next scan. Called
+    /// Record `cpu` as where this CPU's idle push starts its next scan. Called
     /// only by `sched::init` and this CPU's `timer_tick`.
     #[cfg(not(test))]
-    pub fn set_idle_pull_cursor(&self, cpu: usize)
+    pub fn set_idle_push_cursor(&self, cpu: usize)
     {
-        self.idle_pull_cursor.store(cpu, Ordering::Relaxed);
+        self.idle_push_cursor.store(cpu, Ordering::Relaxed);
     }
 
     /// Where this CPU's RT push starts its scan (see the `rt_push_cursor`
@@ -3552,6 +3542,12 @@ mod tests
     {
         // SAFETY: single-threaded test; tcb is a live boxed TCB.
         unsafe { s.remove_from_queue(tcb, prio) }
+    }
+
+    fn backlog(sched: &PerCpuScheduler) -> Option<u32>
+    {
+        // SAFETY: single-threaded test, which owns `sched`.
+        unsafe { sched.backlog() }
     }
 
     fn mv(s: &PerCpuScheduler, tcb: *mut ThreadControlBlock, old: u8, new: u8) -> bool
@@ -4171,8 +4167,8 @@ mod tests
     }
 
     // The defect caught: a queue that links only the idle thread read as a
-    // backlog (every busy CPU then draws idle CPUs' try-lock attempts for a
-    // pull that finds nothing), or a queued thread at the lowest fair level,
+    // backlog (every busy CPU then tries, at every tick, a push that finds
+    // nothing), or a queued thread at the lowest fair level,
     // whose queue sits just above the idle queue, read as none.
     #[test]
     fn only_a_thread_other_than_the_idle_one_counts_as_queued()
@@ -4191,11 +4187,11 @@ mod tests
     }
 
     // The defect caught: a backlog episode that does not change when the
-    // queues drain and refill (an idle CPU then reads a ping-pong pair's
+    // queues drain and refill (the tick then reads a ping-pong pair's
     // queueings, each far shorter than a tick, as one backlog that outlived
-    // the tick, and pulls the pair apart), or one that changes while a
+    // the tick, and pushes the pair apart), or one that changes while a
     // backlog stands (a thread queued behind one that never yields is then
-    // never pulled), or one that the idle thread's own link starts.
+    // never pushed), or one that the idle thread's own link starts.
     #[test]
     fn a_backlog_episode_starts_only_when_the_queues_refill_after_a_dispatch_drained_them()
     {
@@ -4208,26 +4204,26 @@ mod tests
         let pb = &raw mut *b;
         sched.set_idle(p_idle);
 
-        assert_eq!(sched.backlog(), None);
+        assert_eq!(backlog(&sched), None);
         assert!(enq(&sched, p_idle, IDLE_PRIORITY));
-        assert_eq!(sched.backlog(), None);
+        assert_eq!(backlog(&sched), None);
         assert!(enq(&sched, pa, syscall::PRIORITY_MIN));
-        let first = sched.backlog().unwrap();
+        let first = backlog(&sched).unwrap();
         // A second thread queued behind the first, and the first dispatched
         // while the second stays queued: one backlog, one episode.
         assert!(enq(&sched, pb, RT_PRIORITY_MIN));
-        assert_eq!(sched.backlog(), Some(first));
+        assert_eq!(backlog(&sched), Some(first));
         assert_eq!(deq(&sched), pb);
-        assert_eq!(sched.backlog(), Some(first));
+        assert_eq!(backlog(&sched), Some(first));
         // Drained (the idle thread stays linked) and refilled: a new episode.
         assert_eq!(deq(&sched), pa);
-        assert_eq!(sched.backlog(), None);
+        assert_eq!(backlog(&sched), None);
         assert!(enq(&sched, pa, syscall::PRIORITY_MIN));
-        assert_eq!(sched.backlog(), Some(first.wrapping_add(2)));
+        assert_eq!(backlog(&sched), Some(first.wrapping_add(2)));
     }
 
     // The defect caught: an unlink and re-link of a CPU's only queued thread,
-    // without its running, started a new backlog episode, so an idle CPU never
+    // without its running, started a new backlog episode, so the tick never
     // confirmed a backlog whose thread was so moved once a tick (#1565).
     #[test]
     fn a_thread_unlinked_and_linked_again_without_running_keeps_its_episode()
@@ -4243,21 +4239,68 @@ mod tests
 
         assert!(enq(&sched, p_idle, IDLE_PRIORITY));
         assert!(enq(&sched, pa, syscall::PRIORITY_MIN));
-        let episode = sched.backlog().unwrap();
+        let episode = backlog(&sched).unwrap();
         // Unlinked and linked again, the queues empty in between.
         assert!(rm(&sched, pa, syscall::PRIORITY_MIN));
-        assert_eq!(sched.backlog(), None);
+        assert_eq!(backlog(&sched), None);
         assert!(enq(&sched, pa, RT_PRIORITY_MIN));
-        assert_eq!(sched.backlog(), Some(episode));
+        assert_eq!(backlog(&sched), Some(episode));
         // A removal that empties the queues ends no episode either: the next
         // backlog reads as the one before.
         assert!(rm(&sched, pa, RT_PRIORITY_MIN));
         assert!(enq(&sched, pb, syscall::PRIORITY_MIN));
-        assert_eq!(sched.backlog(), Some(episode));
+        assert_eq!(backlog(&sched), Some(episode));
         // This CPU's dispatch running the backlog dry ends it.
         assert_eq!(deq(&sched), pb);
         assert!(enq(&sched, pa, syscall::PRIORITY_MIN));
-        assert_eq!(sched.backlog(), Some(episode.wrapping_add(2)));
+        assert_eq!(backlog(&sched), Some(episode.wrapping_add(2)));
+    }
+
+    // The defect caught: a backlog confirmed at the first tick that finds it, or
+    // across a break its CPU's dispatch made between two ticks (a ping-pong
+    // pair's queueings, #1557), so a thread about to run here is moved away; or
+    // one never confirmed because the queued thread's level changes, or it is
+    // unlinked and linked again, between every two ticks (#1565).
+    #[test]
+    fn a_backlog_is_confirmed_at_the_second_tick_it_stands()
+    {
+        let sched = PerCpuScheduler::new();
+        let mut idle = make_tcb();
+        let mut a = make_tcb();
+        let pa = &raw mut *a;
+        sched.set_idle(&raw mut *idle);
+        // SAFETY: single-threaded test, which owns `sched`.
+        let tick = || unsafe { sched.confirm_backlog() } == Backlog::Confirmed;
+
+        assert!(!tick());
+        assert!(!tick());
+        assert!(enq(&sched, pa, syscall::PRIORITY_MIN));
+        assert!(!tick());
+        assert!(tick());
+        assert!(tick());
+        // Dispatched and queued again between two ticks: a new backlog.
+        assert_eq!(deq(&sched), pa);
+        assert!(enq(&sched, pa, syscall::PRIORITY_MIN));
+        assert!(!tick());
+        // Moved to another level, and unlinked and linked again, without running.
+        assert!(mv(&sched, pa, syscall::PRIORITY_MIN, RT_PRIORITY_MIN));
+        assert!(tick());
+        assert!(rm(&sched, pa, RT_PRIORITY_MIN));
+        assert!(enq(&sched, pa, syscall::PRIORITY_MIN));
+        assert!(tick());
+        // Gone at one tick: the next backlog waits for its own second tick.
+        assert_eq!(deq(&sched), pa);
+        assert!(!tick());
+        assert!(enq(&sched, pa, syscall::PRIORITY_MIN));
+        assert!(!tick());
+        assert!(tick());
+        // Pushed away: a removal ends no episode, so the tick forgets it, and
+        // the next thread queued waits for its own second tick.
+        assert!(rm(&sched, pa, syscall::PRIORITY_MIN));
+        sched.forget_backlog();
+        assert!(enq(&sched, pa, syscall::PRIORITY_MIN));
+        assert!(!tick());
+        assert!(tick());
     }
 
     // The defect caught: a priority change's move of a queued thread to
@@ -4279,7 +4322,7 @@ mod tests
         assert!(enq(&sched, p_idle, IDLE_PRIORITY));
         assert!(enq(&sched, pa, syscall::PRIORITY_MIN));
         assert!(enq(&sched, pb, syscall::PRIORITY_MIN));
-        let episode = sched.backlog().unwrap();
+        let episode = backlog(&sched).unwrap();
         // Not linked at the level named: no move.
         assert!(!mv(&sched, pa, RT_PRIORITY_MIN, syscall::PRIORITY_MIN));
         // To an RT level: the RT queue's bit set, the fair queue's kept for b.
@@ -4291,14 +4334,14 @@ mod tests
         // SAFETY: pa valid.
         let tag = unsafe { (*pa).queued_on.load(Ordering::Relaxed) };
         assert_eq!(tag, i16::from(RT_PRIORITY_MIN));
-        assert_eq!(sched.backlog(), Some(episode));
+        assert_eq!(backlog(&sched), Some(episode));
         // Back to the fair queue, at its tail behind b: the RT bit cleared.
         assert!(mv(&sched, pa, RT_PRIORITY_MIN, syscall::PRIORITY_MIN));
         assert_eq!(
             sched.non_empty.load(Ordering::Relaxed),
             bit(IDLE_PRIORITY) | bit(syscall::PRIORITY_MIN)
         );
-        assert_eq!(sched.backlog(), Some(episode));
+        assert_eq!(backlog(&sched), Some(episode));
         assert_eq!(deq(&sched), pb);
         assert_eq!(deq(&sched), pa);
         assert_eq!(deq(&sched), p_idle);
@@ -4306,9 +4349,7 @@ mod tests
 
     // The defect caught: a priority change of the only queued thread unlinked
     // it and linked it again, so between the two a reader without the lock
-    // saw no thread queued: an idle CPU's backlog sample read `None`, and its
-    // confirmation failed or its scan passed the CPU, at every tick that fell
-    // in the window (#1565).
+    // saw no thread queued, and took a CPU with work for an idle one (#1565).
     #[test]
     fn a_relink_never_shows_a_lock_free_reader_the_queues_empty()
     {
@@ -4326,7 +4367,6 @@ mod tests
         sched.set_idle(p_idle);
         assert!(enq(&sched, p_idle, IDLE_PRIORITY));
         assert!(enq(&sched, pa, syscall::PRIORITY_MIN));
-        let episode = sched.backlog().unwrap();
 
         let done = core::sync::atomic::AtomicBool::new(false);
         let misses = std::thread::scope(|scope| {
@@ -4347,7 +4387,7 @@ mod tests
             let mut misses = 0u64;
             while !done.load(Ordering::Acquire)
             {
-                if sched.backlog() != Some(episode)
+                if !sched.has_queued_thread()
                 {
                     misses = misses.saturating_add(1);
                 }
@@ -6005,9 +6045,9 @@ mod tests
 
     // Defect caught (#1732): a busy CPU's pull that takes a passed thread from
     // the CPU it runs on next, so its call or reply waits behind the puller's
-    // work; an idle CPU that cannot pull a caller passed behind a server that
+    // work; a push to an idle CPU that skips a caller passed behind a server that
     // runs on, so the caller waits out the server's run-on while that CPU
-    // idles; an idle CPU's pull that takes a passed thread ahead of a thread
+    // idles; a push to an idle CPU that takes a passed thread ahead of a thread
     // linked at the tail, splitting a pair it need not; or a passed thread
     // stranded behind an RT thread that holds its CPU, which no pull may then
     // take (a thread looping on yield at an RT level holds it for good).
@@ -6040,7 +6080,7 @@ mod tests
     }
 
     // Defect caught (#1732): the front_steals witness counting a pull the rule
-    // allows (a tail thread, an idle puller's take of a passed thread, a take
+    // allows (a tail thread, a push of a passed thread to an idle CPU, a take
     // under RT work), so the steal stress fails a correct scan; or missing a
     // passed thread behind the segment's first, so it passes a broken one.
     #[test]

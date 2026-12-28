@@ -852,17 +852,27 @@ impl Stand
             On::Notification =>
             {
                 // SAFETY: the object's last reference is gone, and no lock is held.
-                unsafe { notification::notification_drop(self.notification()) };
+                while unsafe { notification::notification_drop(self.notification()) }
+                {
+                    crate::cap::object::interrupt_window();
+                }
             }
             On::EventQueue =>
             {
                 // SAFETY: as above.
-                unsafe { event_queue::event_queue_drop(self.queue()) };
+                while unsafe { event_queue::event_queue_drop(self.queue()) }
+                {
+                    crate::cap::object::interrupt_window();
+                }
             }
             On::WaitSet =>
             {
+                let mut from = 0;
                 // SAFETY: as above.
-                unsafe { wait_set::wait_set_drop(self.set()) };
+                while unsafe { wait_set::wait_set_drop(self.set(), &mut from) }
+                {
+                    crate::cap::object::interrupt_window();
+                }
             }
             On::Endpoint =>
             {
@@ -1034,12 +1044,13 @@ impl Stand
         }
     }
 
-    /// `dealloc_thread`: end the thread's waits, and free it.
+    /// `stop_thread` and `free_thread`: end the thread's waits, and free it.
     fn kill(&self, tcb: Tcb) -> Told
     {
         // SAFETY: a scene kills a thread once, and names it nowhere after; no
         // lock is held.
-        unsafe { crate::cap::object::end_dying_waits(tcb) };
+        let ended = unsafe { crate::cap::object::end_dying_waits(tcb) };
+        assert!(ended, "a scene kills no thread that kills another");
         // SAFETY: as above.
         unsafe { sched::expiry_pins_wait(tcb) };
         // SAFETY: nothing names the thread any more.

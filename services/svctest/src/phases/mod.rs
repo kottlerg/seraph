@@ -80,7 +80,9 @@
 //!     sessiond instance or reads its stop sources ([`unmount`] and [`vfsd_caps`]
 //!     among them): it kills sessiond, whose next instance starts the boot
 //!     sessions again and holds none of the older ones.
-//! 21. [`logd_handover`] first after [`fixtures`]: it reads two lines of logd's
+//! 21. [`session_shutdown`] after [`session_restart`]: it ends the boot sessions
+//!     of the instance that one started, and they stay ended.
+//! 22. [`logd_handover`] first after [`fixtures`]: it reads two lines of logd's
 //!     start from logd's history, which later phases' lines could evict.
 //!
 //! ### Concurrent group
@@ -217,6 +219,7 @@ mod session_restart;
 mod session_scratch;
 mod session_servers;
 mod session_share;
+mod session_shutdown;
 pub mod session_trust;
 pub mod sessiond;
 pub mod setup_failure;
@@ -460,6 +463,8 @@ fn ordered() -> Vec<Phase>
     // After every phase that opens a session of the first sessiond instance:
     // it kills sessiond, whose next instance holds none of their sessions.
     out.extend_from_slice(session_restart::phases());
+    // After it, since it ends the boot sessions the next instance started.
+    out.extend_from_slice(session_shutdown::phases());
     out.extend_from_slice(procmgr::init_reap());
     out.extend_from_slice(memmgr::identity());
     out

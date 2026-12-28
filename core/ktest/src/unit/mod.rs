@@ -130,6 +130,10 @@ pub fn run_all(ctx: &TestContext)
         "cap::delete_intermediate_keeps_grandchildren_revocable",
         cap::delete_intermediate_keeps_grandchildren_revocable(ctx)
     );
+    run_test!(
+        "cap::revoke_spares_a_siblings_descendants",
+        cap::revoke_spares_a_siblings_descendants(ctx)
+    );
     run_test!("cap::delete", cap::delete(ctx));
     run_test!(
         "cap::copy_into_non_cspace_err",
@@ -1298,6 +1302,10 @@ pub fn run_all(ctx: &TestContext)
     run_test!(
         "klog::bound_notification_signalled",
         klog::bound_notification_signalled(ctx)
+    );
+    run_test!(
+        "klog::idle_cpu_signals_reader",
+        klog::idle_cpu_signals_reader(ctx)
     );
     run_test!(
         "klog::bind_replaced_and_cleared",

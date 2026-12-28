@@ -386,7 +386,7 @@ sysroot/
 │       ├── drivers/          # test-only drivers bound only on demand
 │       │   └── test-fault    # fault-injection driver, bound by BIND_DRIVERS
 │       ├── fixtures/         # fixtures started as services
-│       │   ├── service-modes # the service-role modes: crasher, initflood, memhog, stopsrc
+│       │   ├── service-modes # the service-role modes (crasher, initflood, memhog, …)
 │       │   ├── debug-echo    # debug-port fixture (`debug-port` case)
 │       │   ├── hotplug-check # PCI Express hotplug fixture (`hotplug` case)
 │       │   ├── …
@@ -442,8 +442,8 @@ four release fixtures the build derives from `spawn-target` (`release-absent`, `
 recipe starts as services, `debug-echo`, `hotplug-check`, and `service-modes`. `program-modes` is
 one image whose first argument names the mode, `capexhaust`, `deadline`, `demandpaged`,
 `faultstorm`, `narrow`, `pipefault`, `pipestress`, `relrofault`, `stackoverflow`, `threadchurn` or
-`threadstack`; `service-modes` likewise, `crasher`, `initflood`, `memhog` or `stopsrc`. Which
-consumer spawns or drives each one is owned by [services/svctest/README.md §
+`threadstack`; `service-modes` likewise, `crasher`, `fault`, `hang`, `initflood`, `memhog` or
+`stopsrc`. Which consumer spawns or drives each one is owned by [services/svctest/README.md §
 Fixtures](../services/svctest/README.md#fixtures) for `svctest` phases and by each fixture's README
 (`services/fixtures/<name>/README.md`, the modes of `program-modes` and `service-modes` each a
 section of theirs). Under `/system/config/svcmgr/tests/` are the harness recipes, and under
@@ -745,7 +745,7 @@ VMGENID) drives QEMU's save/restore recipe host-side:
    (releasing the raw disk image's write lock).
 3. Boot again with a different GUID and `-incoming exec:cat <state>`; assert
    the kernel's `entropy: VM generation change detected` marker — printed by the
-   BSP timer tick's poll of the same live GUID (the per-draw reseed compare is
+   first timer tick's poll of the same live GUID to see it (the per-draw reseed compare is
    separate; see [core/kernel/docs/entropy.md](../core/kernel/docs/entropy.md)).
 4. Inject the terminal `help` sequence over QMP and assert the shell's output:
    the resumed guest still draws randomness and schedules normally after the
@@ -2197,14 +2197,15 @@ ends with it, and its `oom_policy` phase has it start a job that oomd stops befo
 `/apps/test.seraph.crashme/bin/crashme oom-hold 512`, the `crashme` entry of the fixtures set's app
 `test.seraph.crashme`, a job oomd stops before `stopsrc`'s, and svctest's `sessiond_operator` phase
 checks sessiond's operator interface, its gates' refusals of a label its endpoint does not serve and
-of a missing right (`END_SESSIONS` and `RESUME_SESSIONS` among them), its stop endpoint answering
-`LIST_CANDIDATES` while a held `REGISTER_INTERFACE` waits, and 20 sessions at once; oomd is a
-default service, which every svctest boot stages, and every svctest boot stages sessiond's test
-recipe in place of its default one, and the services layer's profiles and image policy over the
-image's, whose profiles name the `leader` fixture, the entry `leader` of `test.seraph.leader`, as
-the session leader, but for those [services/sessiond/README.md](../services/sessiond/README.md) §
-Role lists. The `reserve-creator` fixture (`reserve-creator.svc`, `reserve = yes`) is in both sets:
-svctest's `logd_reserve` phase has it make a `CREATE_FROM_FILE | CREATE_RESERVE` of
+of a missing right, its stop endpoint answering `LIST_CANDIDATES` while a held `REGISTER_INTERFACE`
+waits, and 20 sessions at once, and its `sessiond_shutdown` phase that `END_SESSIONS` and
+`RESUME_SESSIONS` are answered while every service thread is held; oomd is a default service, which
+every svctest boot stages, and every svctest boot stages sessiond's test recipe in place of its
+default one, and the services layer's profiles and image policy over the image's, whose profiles
+name the `leader` fixture, the entry `leader` of `test.seraph.leader`, as the session leader, but
+for those [services/sessiond/README.md](../services/sessiond/README.md) § Role lists. The
+`reserve-creator` fixture (`reserve-creator.svc`, `reserve = yes`) is in both sets: svctest's
+`logd_reserve` phase has it make a `CREATE_FROM_FILE | CREATE_RESERVE` of
 `/system/tests/fixtures/programs/spawn-target` while memhog holds memory critical, which must
 succeed, and of a copy of it renamed into place on `/data/owners`. The build installs 192 empty
 files under `/system/tests/fixtures/cold-names/` on the root volume of every image that holds the
@@ -3418,8 +3419,8 @@ fails as the search did, on any host. The run exits non-zero.
 
 **Time.** The default count's time is a stated budget. Each target's run of the default count is
 capped at 16 minutes of wall-clock time (`DEFAULT_CAP_SECS`). In the `fuzz` job, which runs every
-target in about 10 to 18 minutes by the runner it lands on, the slowest target, `boot-firmware`,
-takes 7 to 13 minutes beside the targets that share the runner's CPUs. A target past the cap is
+target in about 8 to 14 minutes by the runner it lands on, the slowest target, `gpt`, takes 4 to
+7 minutes beside the targets that share the runner's CPUs. A target past the cap is
 stopped and fails the job, named as over the cap, and is a defect of the target or of its property,
 made faster before it merges. The usual causes are a property whose checks grow faster than the
 input, over inputs of up to the target's longest, and one whose checks cost the same large work

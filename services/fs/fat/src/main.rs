@@ -1852,7 +1852,7 @@ fn reply_err(code: u64, reply: &mut Reply)
 /// Send `msg` now, through the loop's slot, for a handler with work after
 /// its reply ([`Reply::flush`]: an RT caller fatfs outranks waits behind none
 /// of it, and a fair caller, passed onto fatfs's CPU, waits behind it until
-/// fatfs parks or an idle CPU pulls it). A handler with no work after its
+/// fatfs parks or fatfs's CPU pushes it to an idle CPU). A handler with no work after its
 /// reply but the undo of one not delivered leaves the reply in the slot
 /// instead, and the undo to the loop ([`Undo`]): the reply then rides the
 /// next receive, which parks, so the caller's wake is placed on fatfs's CPU

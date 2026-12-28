@@ -59,13 +59,14 @@ xtask/
 │   │                           #   attribution, the result file, the documents' blocks
 │   ├── path_record.rs          # The path-account plugin's record: reads, windows, rows
 │   ├── qemu.rs                 # Shared QEMU argv construction
-│   ├── qmp.rs                  # Minimal QMP client for the QMP-driven tests and capture-acpi
+│   ├── qmp.rs                  # Minimal QMP client for the QMP-driven tests, capture-acpi and wake
 │   ├── qemu_gdb.rs             # GDB remote client: QEMU's gdbstub and the GDB stub service
 │   ├── regex/                  # Pattern matching: Pike VM over the syntax of § Pattern syntax
 │   ├── rust_src.rs             # In-project toolchain sysroot with the ruststd overlay
 │   ├── signing/                # Signing of packed images, the signing identity, the trust
 │   │                           #   store (§ Signing); trust requests (request.rs)
 │   ├── shadow_stack_check.rs   # The riscv64 kernel return-address check over the machine code
+│   ├── sleep_launch.rs         # What a launch adds so that its guest can sleep (run --suspend)
 │   ├── socket_dir.rs           # Private short directory for the unix sockets QEMU and swtpm serve
 │   ├── stack_sizes.rs          # The riscv64 kernel frame check over `.stack_sizes`
 │   ├── stall_record.rs         # The stall record of a virtio-blk request in flight (run --runs,
@@ -86,7 +87,7 @@ xtask/
 │   │   │                       #   mkdisk, clean, crypto_vectors, fuzz, kani, cells,
 │   │   │                       #   compare_images, lint_docs, pr_check, review,
 │   │   │                       #   release_scope, threat_scope, issue, orch, hook, host,
-│   │   │                       #   trust_request)
+│   │   │                       #   trust_request, wake)
 │   │   └── test/               # `test`: the unit tests, the cases, the cells
 │   │       ├── mod.rs          # Dispatch: the unit tests, a case, a cell
 │   │       ├── cases.rs        # The case registry; the runners of a case and of a cell
@@ -444,7 +445,7 @@ cargo xtask run [--arch x86_64|riscv64] \
     [--riscv-zkr on|off] [--riscv-zicfiss on|off] [--x86-paging 4|5] \
     [--x86-shadow-stack off|on] [--idle-wait off|on] [--iommu attached|absent] \
     [--second-disk PATH [--second-disk-block-size BYTES] [--second-disk-shared-line]] \
-    [--debug-port PORT [--debug-target NAME]] [--test-devices] [--icount] \
+    [--debug-port PORT [--debug-target NAME]] [--test-devices] [--suspend] [--icount] \
     [--display window|framebuffer|headless] [--debug-listen] [--gdb] [--verbose]
 
 cargo xtask run --runs N [launch options] [--display framebuffer|headless] [--debug-listen] \
@@ -475,6 +476,7 @@ The launch options, the same in both modes:
 | `--debug-port` | Attach the debug port (see Attached devices): a `virtio-serial-pci` device with one `virtconsole` port, which devmgr binds as the debug port ([services/drivers/virtio/console/README.md](../services/drivers/virtio/console/README.md)), its host end a TCP server on `127.0.0.1:PORT` that does not wait for a client. A host debugger connects with `target remote localhost:PORT`. The console keeps the UART on `-serial stdio` |
 | `--debug-target` | Stage the GDB stub ([system/services/gdbstub/README.md](../services/gdbstub/README.md)) for this boot, attached to the process whose `argv[0]` is `NAME` (for a service, the first word of its recipe's `argv`): write the stub's template from `system/config/svcmgr/debug/` into `system/config/svcmgr/services/` with `NAME` appended to its `argv`, repack the disk images in the layout they have (`disk.img`'s block size, and `disk-data.img` when it is there), and print the host GDB command line, with the store file of the process binary's build id (`symbols/<build-id>.elf`) for symbols when a staged recipe names it or it is installed in `programs/`, `system/services/`, `system/tests/fixtures/programs/` or `system/tests/fixtures/`, searched in that order; the stub reports the load bias, so GDB relocates the symbols itself. `NAME` is one word of at most 64 bytes, procmgr's name length. The stub is removed and the images repacked in that layout when QEMU exits; a `run` interrupted before that leaves it staged until a `build` or a full `mkdisk` reinstalls the sysroot's recipes, or the next `run --debug-target`; `mkdisk --repack-only` keeps it. Requires `--debug-port` |
 | `--test-devices` | Attach the test devices (see Attached devices): `edu` and five `pci-testdev` functions, which svctest's devmgr phases drive and which no other launch attaches. svctest fails, naming this flag, when they are missing. The svctest boot also needs the test class files staged ([docs/testing.md](../docs/testing.md#gating) § Gating) |
+| `--suspend` | Launch a machine whose guest can sleep ([docs/power-management.md](../docs/power-management.md)). On x86_64 it passes `-global ICH9-LPC.disable_s3=0`, and the interactive boot also serves a QMP socket and prints the [`cargo xtask wake`](#cargo-xtask-wake) command that names it. On riscv64 it starts QEMU once more, before the boot, to write the machine's device tree, adds the node that has OpenSBI offer System Suspend, and passes the result with `-dtb` (`src/sleep_launch.rs`; [docs/build-system.md](../docs/build-system.md#qemu-and-firmware) § QEMU and Firmware); an interrupt the guest armed wakes it. With `--runs` no wake socket is served, so on both architectures the guest arms its own wake |
 | `--icount` | Count instructions: QEMU runs the machine on single-threaded TCG (`-accel tcg,thread=single`) with `-icount shift=0,sleep=on,align=off`, so while a vCPU runs, the guest's clock, and the cycle counters the benchmarks read, advance one tick per retired instruction, and at one CPU a window that does not idle, and that no interrupt or other thread enters, counts the same from run to run unless its path's cost depends on the order of earlier host-timed events; at more than one CPU the vCPUs share the clock, so a window also counts the other vCPUs' instructions ([docs/testing.md § Benchmarks](../docs/testing.md#benchmarks-bench-cell)). While every vCPU idles, the clock follows the host's time up to the next timer deadline (`sleep=on`), so a device completion, which lands on the host's clock, ends the idle as it would on hardware; under `sleep=off` the clock would jump to that deadline ahead of the host's I/O, and a guest's I/O timeout would expire before the device answered. A window that idles therefore counts host time: a gated benchmark's window must not idle, and a benchmark that waits on a device is reported, not gated ([§ `cargo xtask bench-check`](#cargo-xtask-bench-check)). Always TCG, whatever `SERAPH_ACCEL` says. On x86_64 the `-cpu` model also takes `-x2apic`: QEMU's icount cannot serve the x2APIC timer (`Bad icount read` once the kernel arms it), so the kernel runs its xAPIC paths. The bench cell's boots ([§ `cargo xtask bench-check`](#cargo-xtask-bench-check)); a functional boot does not take it |
 | `--display` | What the guest presents for display (see Attached devices): `window`, QEMU std VGA in a display window; `framebuffer`, the adapter with no window (`-display none`), on a host with or without a graphical backend, so the bootloader hands the kernel a GOP framebuffer and devmgr spawns the framebuffer driver: the framebuffer device cell ([docs/testing.md](../docs/testing.md#coverage-tiers) § Coverage tiers); `headless`, no adapter, so devmgr spawns no framebuffer driver. Default: `window` for the interactive boot, `headless` with `--runs`, which refuses `window` |
 | `--debug-listen` | Expose the guest's gdbstub without pausing it (QEMU `-s`, tcp::1234), so a wedged guest can be attached to post hoc: `gdb -ex 'target remote :1234'`. With `--runs`, requires `--parallel 1` (one gdbstub port). Conflicts with `--gdb` |
@@ -768,6 +770,23 @@ that fails is recorded as failed, and neither the record nor its failure changes
    excluded (the `--timeout` kill, or an OOM).
 9. Other exit code → `ERR rc=<n>` (a signal death is reported as `128 + signum`,
    e.g. `139` for SIGSEGV)
+
+---
+
+### `cargo xtask wake`
+
+Wake the sleeping guest of an interactive `cargo xtask run --suspend` on x86_64.
+
+```
+cargo xtask wake SOCKET [--timeout SECONDS]
+```
+
+`SOCKET` is the QMP socket the launch printed. The command waits up to `--timeout` seconds
+(default: 10) for QEMU to report the guest asleep, since QEMU refuses a wake while the guest runs,
+then sends `system_wakeup`. It fails when the guest does not fall asleep in that time, naming the
+state QEMU reports, and on a machine that takes no wake request from the host, as QEMU's riscv64
+`virt` does not. A `cargo xtask test` case that drives a sleep calls the same code
+(`qmp::wake`, with `sleep_launch::SleepLaunch` for the launch).
 
 ---
 
@@ -3826,7 +3845,7 @@ error prints no `tip:` lines. An argument that is not valid UTF-8 is refused wit
 `InvalidUtf8` error wherever it stands, a path value among them, which clap passed on as its
 bytes.
 
-`src/argparse/reference/` holds the evidence: every help screen of the table (99), and 7260 command
+`src/argparse/reference/` holds the evidence: every help screen of the table (113), and 7340 command
 lines with their outcome (the command and the values parsed, or the error's kind and message),
 recorded from clap 4.6 before the parser replaced it. `cargo xtask test` parses each command line
 and prints each screen through the table, and fails on any difference. A change to the table that

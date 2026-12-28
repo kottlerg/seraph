@@ -15,9 +15,9 @@
 //! Detection is per-draw and per-CPU through [`read_guid`] (a volatile read
 //! of the 16 GUID bytes through the direct map); the detection model is specified
 //! in [entropy.md](../../docs/entropy.md) § Whole-VM-snapshot detection (VMGENID).
-//! The BSP timer tick additionally polls the GUID purely for observability
+//! Every CPU's timer tick additionally polls the GUID purely for observability
 //! ([`poll_log`]); the draw path never depends on it, and it takes no lock
-//! except the console lock when logging a change.
+//! except the kernel log's and the console's when logging a change.
 //!
 //! The GUID's physical address is discovered by the bootloader (QEMU VMGENID
 //! SSDT scan; see `abi/boot-protocol` v13, `BootInfo.vmgenid_paddr`) and is
@@ -32,9 +32,9 @@ use super::pool;
 /// arms detection; zero forever when the platform has no VMGENID.
 static GUID_VA: AtomicU64 = AtomicU64::new(0);
 
-/// BSP poll cache for [`poll_log`], as two little-endian words. BSP-private
-/// (written at Phase 5 single-threaded boot and from the BSP tick only), so
-/// `Relaxed` suffices. Two words because the VMGENID GUID is 128 bits.
+/// The generation [`poll_log`] last saw, as two little-endian words, since the
+/// VMGENID GUID is 128 bits. Written at Phase 5 single-threaded boot and by
+/// the ticks that find a change ([`claim_change`]).
 static LAST_SEEN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// Arm snapshot detection. Phase 5, BSP, after paging (direct map live) and
@@ -98,12 +98,41 @@ fn split(guid: &[u8; 16]) -> (u64, u64)
     (u64::from_le_bytes(lo), u64::from_le_bytes(hi))
 }
 
-/// BSP timer-tick observability hook: log once per generation change.
+/// Read the generation with `read`, and return whether `seen` did not hold it
+/// and the caller is the one to log that: of the CPUs whose ticks poll one
+/// change, exactly one. A poll that finds no change only loads.
 ///
-/// Interrupt context — lock-free except the console lock inside `kprintln`
-/// on the (once-per-resume) change path, matching the tick-path watchdog
-/// precedent. The reseed guarantee never depends on this poll; the draw
-/// path performs its own compare.
+/// `seen` is read before the generation: a poll the change interrupts between
+/// the two reads the new generation, or finds the old one in both, and never
+/// takes the old one for a change after another CPU stored the new one. The
+/// low word, stored last, decides a change that moves it, so the CPU that finds
+/// it moved already finds the high one stored too.
+fn claim_change(seen: &[AtomicU64; 2], read: impl FnOnce() -> (u64, u64)) -> bool
+{
+    let [seen_lo, seen_hi] = seen;
+    let old_lo = seen_lo.load(Ordering::Acquire);
+    let old_hi = seen_hi.load(Ordering::Acquire);
+    let (lo, hi) = read();
+    if lo != old_lo
+    {
+        seen_hi.store(hi, Ordering::Relaxed);
+        return seen_lo
+            .compare_exchange(old_lo, lo, Ordering::Release, Ordering::Relaxed)
+            .is_ok();
+    }
+    hi != old_hi
+        && seen_hi
+            .compare_exchange(old_hi, hi, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
+/// Timer-tick observability hook: log once per generation change, from the
+/// first tick any CPU takes after it. A tick that finds no change reads the
+/// GUID and [`LAST_SEEN`] and writes nothing.
+///
+/// Interrupt context, with no lock held: lock-free except the locks `kprintln`
+/// takes on the (once-per-resume) change path. The reseed guarantee never
+/// depends on this poll; the draw path performs its own compare.
 pub fn poll_log()
 {
     let va = GUID_VA.load(Ordering::Acquire);
@@ -111,11 +140,49 @@ pub fn poll_log()
     {
         return;
     }
-    let (lo, hi) = split(&read_at(va));
-    if LAST_SEEN[0].load(Ordering::Relaxed) != lo || LAST_SEEN[1].load(Ordering::Relaxed) != hi
+    if claim_change(&LAST_SEEN, || split(&read_at(va)))
     {
-        LAST_SEEN[0].store(lo, Ordering::Relaxed);
-        LAST_SEEN[1].store(hi, Ordering::Relaxed);
         crate::kprintln!(notice: "entropy: VM generation change detected");
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    fn seen(lo: u64, hi: u64) -> [AtomicU64; 2]
+    {
+        [AtomicU64::new(lo), AtomicU64::new(hi)]
+    }
+
+    #[test]
+    fn a_change_of_either_word_is_claimed_once()
+    {
+        // Defect caught: a change of one half of the GUID missed, or one logged
+        // again at every later tick.
+        for now in [(1, 9), (9, 2), (9, 9)]
+        {
+            let s = seen(1, 2);
+            assert!(!claim_change(&s, || (1, 2)), "no change");
+            assert!(claim_change(&s, || now), "{now:?}");
+            assert!(!claim_change(&s, || now), "{now:?} again");
+        }
+    }
+
+    #[test]
+    fn a_poll_that_meets_another_cpus_claim_logs_nothing()
+    {
+        // Defect caught: two CPUs whose ticks poll one change both logging it.
+        // The other CPU's whole poll falls between this one's reads.
+        for now in [(1, 9), (9, 2), (9, 9)]
+        {
+            let s = seen(1, 2);
+            let claimed = claim_change(&s, || {
+                assert!(claim_change(&s, || now), "{now:?}");
+                now
+            });
+            assert!(!claimed, "{now:?}");
+        }
     }
 }

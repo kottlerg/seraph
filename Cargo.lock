@@ -646,12 +646,17 @@ dependencies = [
  "elf",
  "font",
  "init-protocol",
+ "kernel-teardown",
  "mmio",
  "pmu",
  "process-layout",
  "syscall-abi",
  "text",
 ]
+
+[[package]]
+name = "kernel-teardown"
+version = "0.1.8"
 
 [[package]]
 name = "ktest"
@@ -1720,6 +1725,7 @@ dependencies = [
  "crypto",
  "elf",
  "fatfs-parse",
+ "firmware-tables",
  "gdb-rsp",
  "init-log-levels",
  "ipc",

@@ -24,6 +24,7 @@ mod fair_model;
 pub mod fpu_switch;
 pub(crate) mod hardlockup;
 pub mod hold;
+mod idle_cpus;
 pub mod idle_wake;
 pub mod late_tick;
 #[cfg(not(test))]
@@ -214,6 +215,37 @@ unsafe fn scheduler_ptr(cpu: usize) -> *mut PerCpuScheduler
 /// is.
 static IDLE_WAKES_PTR: Booted<core::sync::atomic::AtomicPtr<idle_wake::IdleWake>> =
     booted(core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()));
+
+/// The idle-CPU set (`idle_cpus`): the [`idle_cpus::IdleCpus`] view, then, from
+/// [`IDLE_CPU_WORDS_OFFSET`], its words, one bit per CPU of this boot, so the
+/// words, which every CPU writes, share no line with the view, which none does
+/// after boot.
+#[cfg(not(test))]
+static IDLE_CPUS_PTR: core::sync::atomic::AtomicPtr<idle_cpus::IdleCpus> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Bytes from the idle-CPU set's view to its words: one cache line.
+#[cfg(not(test))]
+const IDLE_CPU_WORDS_OFFSET: usize = 64;
+
+#[cfg(not(test))]
+const _: () = assert!(core::mem::size_of::<idle_cpus::IdleCpus>() <= IDLE_CPU_WORDS_OFFSET);
+
+/// The idle-CPU set. Called by an idle loop or a timer tick, which run only
+/// after [`init_per_cpu_storage`].
+#[cfg(not(test))]
+#[inline]
+fn idle_cpu_set() -> &'static idle_cpus::IdleCpus
+{
+    let set = IDLE_CPUS_PTR.load(core::sync::atomic::Ordering::Acquire);
+    if set.is_null()
+    {
+        crate::fatal("idle_cpu_set: used before init_per_cpu_storage");
+    }
+    // SAFETY: a non-null pointer is the view init_per_cpu_storage wrote before
+    // it published the slab, which is never freed.
+    unsafe { &*set }
+}
 
 /// Return CPU `cpu`'s idle wake word.
 ///
@@ -704,7 +736,7 @@ pub(crate) struct CpuDiag
     /// shows the gate here, turning an opaque `current = Exited` dump into a
     /// named site (#351). The reporting sites are the three
     /// `dealloc_object(Thread)` gates (the first of which
-    /// `stop_threads_bound_to`'s phase-2 spin shares), the
+    /// `stop_bound_batch`'s phase-2 spin shares), the
     /// `dealloc_object(AddressSpace)` root-free gate, the Thread dealloc's
     /// expiry-pin wait ([`expiry_pins_wait`]), the IRQ route drain
     /// (`irq::register`, `irq::unregister`, `irq::free_message`), the
@@ -803,7 +835,7 @@ fn cpu_diag(cpu: usize) -> Option<&'static CpuDiag>
 /// Spin-site code: this CPU is not in any bounded protocol-spin.
 pub const SPIN_SITE_NONE: u32 = 0;
 /// `dealloc_object(Thread)` UAF gate, step 1: spinning until the dying TCB is
-/// no longer `current` on any CPU. Also `stop_threads_bound_to`'s phase-2
+/// no longer `current` on any CPU. Also `stop_bound_batch`'s phase-2
 /// spin, which waits for the same condition over every bound thread.
 pub const SPIN_SITE_DEALLOC_NOT_CURRENT: u32 = 1;
 /// `dealloc_object(Thread)` UAF gate, step 2: spinning until the dying TCB's
@@ -840,6 +872,9 @@ pub const SPIN_SITE_HOLD_SETTLE: u32 = 10;
 /// Address-space release (`sched::hold::release_walk`): spinning between
 /// passes until every thread the hold stopped is settled enough to start.
 pub const SPIN_SITE_RELEASE_SETTLE: u32 = 11;
+/// A continued delete (`cap::object::teardown::resume_delete`): spinning until
+/// the reaper's step of its teardown ends.
+pub const SPIN_SITE_DELETE_RECLAIM: u32 = 12;
 
 /// Record that the current CPU has entered bounded protocol-spin `site`. The
 /// gates that call this run preempt-disabled, so the CPU index is stable across
@@ -878,6 +913,7 @@ fn spin_site_name(site: u32) -> &'static str
         SPIN_SITE_FAULT_REBIND => "fault:rebind",
         SPIN_SITE_HOLD_SETTLE => "hold:settle",
         SPIN_SITE_RELEASE_SETTLE => "release:settle",
+        SPIN_SITE_DELETE_RECLAIM => "delete:reclaim",
         _ => "none",
     }
 }
@@ -2171,30 +2207,62 @@ fn watchdog_dump_sleep_list()
 #[cfg(not(test))]
 static DUMP_WALK: thread_registry::TryWalk = thread_registry::TryWalk::new();
 
-/// The CPU, plus one, whose timer ticks carry the dump's registry walk on
+/// The CPU, plus one, that carries the dump's registry walk on
 /// ([`watchdog_dump_resume`]); 0 while none does. Set once, by the CPU that
 /// began the dump, and cleared by that CPU at the dump's end. Every CPU's
-/// `timer_tick` reads it: Relaxed, since only the CPU it names acts on it.
+/// `timer_tick` and idle loop read it ([`dump_owed_here`]): Relaxed, since only
+/// the CPU it names acts on it.
 #[cfg(not(test))]
 static DUMP_RESUME_CPU: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// Whether the dump that goes on at later ticks kept the print turn it was
+/// Whether the dump that goes on in later batches kept the print turn it was
 /// given (`hardlockup::PrintTurn::keep`), which its end releases. Written and
 /// read by the CPU [`DUMP_RESUME_CPU`] names: Relaxed.
 #[cfg(not(test))]
 static DUMP_TURN_KEPT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Consecutive ticks on which the dump's registry walk found the registry
-/// contended ([`watchdog_dump_resume`]). Accessed as [`DUMP_TURN_KEPT`] is.
+/// The tick at which the dump's registry walk first found the registry
+/// contended with no batch read since ([`watchdog_dump_resume`]);
+/// [`DUMP_NOT_CONTENDED`] otherwise. Accessed as [`DUMP_TURN_KEPT`] is.
 #[cfg(not(test))]
-static DUMP_CONTENDED_TICKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static DUMP_CONTENDED_SINCE: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(DUMP_NOT_CONTENDED);
 
-/// Consecutive contended ticks after which the dump's registry walk is cut
-/// short and the dump ends: a CPU that died holding the registry lock would
-/// otherwise keep the dump, and its print turn, forever. A diagnostic bound;
-/// it bounds no capacity.
+/// The [`DUMP_CONTENDED_SINCE`] value of a walk that is not held up; no tick
+/// count reaches it.
+const DUMP_NOT_CONTENDED: u64 = u64::MAX;
+
+/// How long, in ticks of the clock, the dump's registry walk waits on a
+/// contended registry before it is cut short and the dump ends: a CPU that died
+/// holding the registry lock would otherwise keep the dump, and its print turn,
+/// forever. Time, not a count of batches, since the idle loop tries again at
+/// once. A diagnostic bound; it bounds no capacity.
+const WATCHDOG_DUMP_CONTENDED_TICKS: u64 = 64;
+
+/// A batch of the dump's walk that found the registry contended at tick `now`,
+/// `since` being [`DUMP_CONTENDED_SINCE`]: the tick the contention began, or
+/// `None` when it has lasted [`WATCHDOG_DUMP_CONTENDED_TICKS`] and the walk is
+/// cut short.
+fn dump_contended_since(since: u64, now: u64) -> Option<u64>
+{
+    let since = if since == DUMP_NOT_CONTENDED
+    {
+        now
+    }
+    else
+    {
+        since
+    };
+    (now.saturating_sub(since) < WATCHDOG_DUMP_CONTENDED_TICKS).then_some(since)
+}
+
+/// Whether CPU `cpu` is to carry a dump's registry walk on
+/// ([`DUMP_RESUME_CPU`]).
 #[cfg(not(test))]
-const WATCHDOG_DUMP_CONTENDED_TICKS: u32 = 64;
+fn dump_owed_here(cpu: usize) -> bool
+{
+    DUMP_RESUME_CPU.load(core::sync::atomic::Ordering::Relaxed) == cpu.saturating_add(1)
+}
 
 /// One batch of the dump's registry walk: each thread printed costs a
 /// [`thread_registry::Visit::Acted`], so a batch prints at most
@@ -2234,7 +2302,7 @@ fn watchdog_dump_batch() -> thread_registry::TryBatch
 /// From an overflow handler ([`DUMP_FROM_NMI`]) the walk runs to its end
 /// here, and a contended registry cuts it short. From interrupt context it
 /// prints one batch; when the registry has more, or was contended, this CPU
-/// keeps `turn` and its later ticks go on ([`watchdog_dump_resume`]).
+/// keeps `turn` and goes on later ([`watchdog_dump_resume`]).
 #[cfg(not(test))]
 fn watchdog_dump_registry(turn: Option<hardlockup::PrintTurn>)
 {
@@ -2271,11 +2339,12 @@ fn watchdog_dump_registry(turn: Option<hardlockup::PrintTurn>)
     }
 }
 
-/// Carry the dump's registry walk on by one batch, from the timer tick of the
-/// CPU that began the dump ([`DUMP_RESUME_CPU`]), and end the dump at the
-/// registry's end, or after [`WATCHDOG_DUMP_CONTENDED_TICKS`] contended ticks
-/// in a row: print `=== END WATCHDOG ===` and release the print turn the dump
-/// kept.
+/// Carry the dump's registry walk on by one batch, on the CPU that began the
+/// dump ([`dump_owed_here`]): from each timer tick that finds a thread running
+/// there, or from each pass of its idle loop, which does not halt while the dump
+/// is owed. Ends the dump at the registry's end, or once the registry has been
+/// contended for [`WATCHDOG_DUMP_CONTENDED_TICKS`]: print
+/// `=== END WATCHDOG ===` and release the print turn the dump kept.
 #[cfg(not(test))]
 fn watchdog_dump_resume()
 {
@@ -2284,17 +2353,16 @@ fn watchdog_dump_resume()
     {
         thread_registry::TryBatch::More =>
         {
-            DUMP_CONTENDED_TICKS.store(0, Ordering::Relaxed);
+            DUMP_CONTENDED_SINCE.store(DUMP_NOT_CONTENDED, Ordering::Relaxed);
             return;
         }
         thread_registry::TryBatch::Contended =>
         {
-            let ticks = DUMP_CONTENDED_TICKS
-                .load(Ordering::Relaxed)
-                .saturating_add(1);
-            DUMP_CONTENDED_TICKS.store(ticks, Ordering::Relaxed);
-            if ticks < WATCHDOG_DUMP_CONTENDED_TICKS
+            let now = crate::arch::current::timer::current_tick();
+            if let Some(since) =
+                dump_contended_since(DUMP_CONTENDED_SINCE.load(Ordering::Relaxed), now)
             {
+                DUMP_CONTENDED_SINCE.store(since, Ordering::Relaxed);
                 return;
             }
             dump_println!("    registry_walk=cut-short");
@@ -3620,10 +3688,178 @@ pub fn alloc_thread_id() -> u32
 
 // ── Idle thread entry ─────────────────────────────────────────────────────────
 
+/// The idle loop's duties before each halt, which the timer tick does on a CPU
+/// that runs a thread (`timer_tick`), so a halted CPU owes none of them and
+/// needs no tick for them (core/kernel/docs/scheduler.md § Idle Thread): the
+/// flush of a CPU behind the guard epoch, a jitter sample, the kernel log
+/// reader's signal, and one batch of a watchdog dump this CPU carries.
+/// Interrupts stay masked from here to the halt, so a record this CPU appends
+/// is signalled before the halt; the signal comes before the loop's last check
+/// of the run queues, which sees a reader the signal links here. A CPU woken for
+/// a thread does none of them before it runs the thread.
+///
+/// # Safety
+/// Called by CPU `cpu`'s idle thread with interrupts disabled and no lock held.
+#[cfg(not(test))]
+unsafe fn idle_duties(cpu: usize)
+{
+    if crate::arch::current::shadow_stack::enabled()
+    {
+        // SAFETY: interrupts are disabled (contract), on a CPU whose per-CPU
+        // pointer is installed, since its idle thread runs.
+        unsafe { crate::mm::stack_guard::flush_if_behind() };
+    }
+    crate::entropy::jitter::sample(
+        cpu,
+        crate::entropy::jitter::Source::Idle,
+        crate::arch::current::entropy::read_cycle_counter(),
+    );
+    // SAFETY: interrupts are disabled and no lock is held (contract).
+    unsafe { crate::klog::signal_pending() };
+    if dump_owed_here(cpu)
+    {
+        watchdog_dump_resume();
+    }
+}
+
+/// What the idle loop does after its masked check of the run queues ([`idle_next`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IdleNext
+{
+    /// Dispatch the queued thread.
+    Run,
+    /// Make another pass: the CPU has work of its own to do before a halt.
+    Again,
+    /// Halt.
+    Halt,
+}
+
+/// What a pass of the idle loop did with its duties ([`idle_duties`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IdleDuties
+{
+    /// Did them.
+    Done,
+    /// Left them, for a queued thread.
+    Left,
+}
+
+/// The idle loop's step after its duties: its last check of the run queues,
+/// `runnable`, then, with no thread queued, `owed`, whether the CPU has other
+/// work of its own. A halt follows only a pass that did the duties, since
+/// another CPU can take the thread a pass left them for before this check.
+fn idle_next(
+    duties: IdleDuties,
+    runnable: impl FnOnce() -> bool,
+    owed: impl FnOnce() -> bool,
+) -> IdleNext
+{
+    if runnable()
+    {
+        IdleNext::Run
+    }
+    else if duties == IdleDuties::Left || owed()
+    {
+        IdleNext::Again
+    }
+    else
+    {
+        IdleNext::Halt
+    }
+}
+
+/// The duties of the timer tick of a CPU that runs a thread, which an idle CPU's
+/// loop does before each halt instead ([`idle_duties`]): the flush of a CPU
+/// behind the guard epoch, the post of sole-reference work, a jitter sample, one
+/// batch of a watchdog dump this CPU carries, and the kernel log reader's
+/// signal. The CPU also leaves the idle-CPU set, being no push's target.
+///
+/// # Safety
+/// Called from CPU `cpu`'s `timer_tick`, `sched` its scheduler, with interrupts
+/// disabled and no lock held.
+#[cfg(not(test))]
+unsafe fn running_tick_duties(sched: &PerCpuScheduler, cpu: usize)
+{
+    if sched.leaves_idle_set()
+    {
+        idle_cpu_set().leave(cpu);
+    }
+
+    // Bounds how long this CPU can keep a writable translation of a page that
+    // became another thread's shadow stack (`mm::stack_guard::hole`).
+    if crate::arch::current::shadow_stack::enabled()
+    {
+        // SAFETY: interrupts are disabled (contract), on a CPU whose per-CPU
+        // pointer is installed.
+        unsafe { crate::mm::stack_guard::flush_if_behind() };
+    }
+
+    // A mark, or fired nodes a pass left, on any CPU: this CPU's next return
+    // to user mode makes a pass. A tick taken in user mode returns there at
+    // once; one taken in kernel mode leaves the bit for that syscall's return.
+    if crate::cap::sole_reference::work_pending()
+    {
+        // SAFETY: an interrupt on a CPU whose per-CPU pointer is installed.
+        unsafe { crate::percpu::post_return_work(crate::percpu::return_work::SOLE_REF) };
+    }
+
+    // Allocation-free, lock-free; no-op until the entropy slab is allocated.
+    crate::entropy::jitter::sample(
+        cpu,
+        crate::entropy::jitter::Source::Tick,
+        crate::arch::current::entropy::read_cycle_counter(),
+    );
+
+    // A watchdog dump this CPU began at an earlier tick goes on, one registry
+    // batch per tick.
+    if dump_owed_here(cpu)
+    {
+        watchdog_dump_resume();
+    }
+
+    // Signal the reader when records were appended since it was last signalled
+    // (core/kernel/docs/kernel-log.md § Reader notification).
+    // SAFETY: interrupts are disabled and no lock is held (contract).
+    unsafe { crate::klog::signal_pending() };
+}
+
+/// The backlog behind `sched`'s running thread when this tick is to push from it
+/// to an idle CPU ([`try_push_to_idle`]), or `None`. Only while the push rule
+/// holds and a CPU idles does it look for a thread it can move, so a CPU whose
+/// queued threads are all pinned, or one of a machine with no idle CPU, reads no
+/// other CPU (core/kernel/docs/scheduler.md § Load Balancing, "Idle push").
+///
+/// # Safety
+/// Called once a tick by the `timer_tick` of `sched`'s CPU, which runs a thread,
+/// with `sched`'s lock held.
+#[cfg(not(test))]
+unsafe fn idle_push_due(sched: &PerCpuScheduler) -> Option<run_queue::Backlog>
+{
+    // SAFETY: once a tick, with the lock held (contract).
+    let backlog = unsafe { sched.confirm_backlog() };
+    if !sched.has_queued_thread()
+        || !idle_cpus::pushes(backlog, sched.current_load())
+        || idle_cpu_set().is_empty()
+    {
+        return None;
+    }
+    let movable = |tcb| {
+        // SAFETY: the lock is held (contract), so every TCB the predicate sees
+        // is linked on this CPU.
+        unsafe { pullable(tcb) }
+    };
+    // SAFETY: the lock is held (contract); the predicate is read-only.
+    let found = unsafe { sched.find_runnable(u32::MAX, run_queue::Puller::Idle, movable) };
+    found.map(|_| backlog)
+}
+
 /// Entry function for idle threads.
 ///
-/// Runs at priority 0. Each iteration disables interrupts, checks
-/// `has_runnable`, and halts atomically if the run queues are empty.
+/// Runs at priority 0. Each iteration drains the sole-reference table, disables
+/// interrupts, does the duties a halted CPU leaves to no tick ([`idle_duties`])
+/// unless a thread is queued, checks `has_runnable`, and halts atomically if the
+/// run queues are empty, neither the table nor a watchdog dump has work left,
+/// and the pass did the duties ([`idle_next`]).
 ///
 /// Correctness against racing producers is specified in
 /// core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants.
@@ -3674,6 +3910,21 @@ fn idle_thread_entry(_cpu_id: u64) -> !
                 crate::arch::current::cpu::disable_interrupts();
             }
 
+            let cpu = crate::arch::current::cpu::current_cpu() as usize;
+            // Not when a wake left this CPU a thread: it runs at once, and
+            // the tick has the duties while it does.
+            let duties = if idle_sched.has_runnable()
+            {
+                IdleDuties::Left
+            }
+            else
+            {
+                // SAFETY: the idle thread of this CPU, holding no lock, with
+                // interrupts disabled (step 1).
+                unsafe { idle_duties(cpu) };
+                IdleDuties::Done
+            };
+
             // With the monitored wait, set the idle wake flag before the
             // check: a waker from here on clears it with the store that ends
             // the wait below, or that the wait's re-check sees, and sends no
@@ -3682,7 +3933,7 @@ fn idle_thread_entry(_cpu_id: u64) -> !
             // See core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants.
             // SAFETY: current_cpu() is this CPU's index, below CPU_COUNT, and
             // the idle thread runs only after init_per_cpu_storage.
-            let wake = unsafe { idle_wake_for(crate::arch::current::cpu::current_cpu() as usize) };
+            let wake = unsafe { idle_wake_for(cpu) };
             let monitored = crate::arch::current::cpu::idle_wait_available();
             if monitored
             {
@@ -3691,9 +3942,13 @@ fn idle_thread_entry(_cpu_id: u64) -> !
 
             // Step 2: check the run queues. A producer links its thread before
             // it clears the flag or sends the wake IPI.
-            let has_work = idle_sched.has_runnable();
+            let next = idle_next(
+                duties,
+                || idle_sched.has_runnable(),
+                || crate::cap::sole_reference::work_pending() || dump_owed_here(cpu),
+            );
 
-            if has_work
+            if next == IdleNext::Run
             {
                 // Clear the flag before anything else runs, so a waker from
                 // here on sends the IPI a running thread's preemption needs.
@@ -3713,9 +3968,36 @@ fn idle_thread_entry(_cpu_id: u64) -> !
                 continue;
             }
 
+            // Work this loop does itself before it halts: a sole-reference
+            // mark made since the drain above (an interrupt's release, or
+            // another CPU's), a watchdog dump this CPU is to carry on, or the
+            // duties, left for a queued thread that another CPU has taken
+            // since.
+            if next == IdleNext::Again
+            {
+                if monitored
+                {
+                    wake.end_poll();
+                }
+                // SAFETY: paired with the `disable_interrupts` above.
+                unsafe {
+                    crate::arch::current::interrupts::enable();
+                }
+                core::hint::spin_loop();
+                continue;
+            }
+
             // Step 3: no work → halt. Atomic on both arches: x86
             // `sti;hlt` or `sti;mwait`, RISC-V `wfi` or `wrs.nto`, then
             // `csrsi sstatus, SIE`.
+            // From here a busy CPU's tick may push a thread to this one
+            // (idle_cpus): its link and wake come after the check above, which
+            // the masking and the flag cover.
+            if idle_sched.joins_idle_set()
+            {
+                idle_cpu_set().enter(cpu);
+            }
+
             // Returns with interrupts enabled; any pending wake interrupt
             // has been recognised. The halt is counted before it is
             // taken: the interrupt that ends it can switch straight to the
@@ -3818,6 +4100,7 @@ fn idle_tcb(cpu: usize, stack_top: u64) -> ThreadControlBlock
             crate::ipc::fault::FAULT_CLASSES],
         fault_outcome: core::sync::atomic::AtomicU8::new(0),
         fault_redirect: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+        owed_delete: crate::cap::hosted::OwedDelete::new(),
         in_fault_delivery: false,
         fault_delivery_class: 0,
         fault_rebound: false,
@@ -3927,10 +4210,11 @@ pub unsafe fn init(cpu_count: u32) -> u32
         s.set_idle(tcb);
         s.set_current(tcb);
         // Each scan cursor starts where this CPU's first window does not
-        // repeat every other CPU's (initial_scan_cursor).
+        // repeat every other CPU's (initial_scan_cursor), the idle push's at
+        // the next CPU, so that CPUs pushing at once choose apart.
         let n = cpu_count as usize;
         let pull_start = initial_scan_cursor(cpu, n, Some(cpu));
-        s.set_idle_pull_cursor(pull_start);
+        s.set_idle_push_cursor(cpu_after(cpu, n));
         s.set_rt_push_cursor(pull_start);
         s.set_balance_cursor(pull_start);
         s.set_wake_cursor(initial_scan_cursor(cpu, n, None));
@@ -4235,6 +4519,23 @@ fn init_per_cpu_storage(cpu_count: u32, allocator: &mut BuddyAllocator)
         unsafe { core::ptr::write(slot, idle_wake::IdleWake::new()) };
     }
     IDLE_WAKES_PTR.store(wake_ptr, core::sync::atomic::Ordering::Release);
+
+    // The idle-CPU set, empty: no CPU has halted.
+    let mask_words = crate::cpu_mask::mask_words();
+    let set_bytes = mask_words
+        .wrapping_mul(core::mem::size_of::<core::sync::atomic::AtomicU64>())
+        .wrapping_add(IDLE_CPU_WORDS_OFFSET);
+    let set_ptr = alloc_zeroed_slab::<idle_cpus::IdleCpus>(set_bytes, allocator, "idle-CPU set");
+    // SAFETY: the slab holds set_bytes, more than the offset.
+    let words = unsafe { set_ptr.byte_add(IDLE_CPU_WORDS_OFFSET) };
+    let words = words.cast::<core::sync::atomic::AtomicU64>();
+    // SAFETY: mask_words zeroed words at a 64-byte offset in the page-aligned
+    // slab, reserved for this mask and never freed.
+    let mask = unsafe { crate::cpu_mask::AtomicCpuMask::attach(words, mask_words) };
+    // SAFETY: the view fits before the words (const assertion) at the start of
+    // the fresh slab, which nothing else reaches before it is published below.
+    unsafe { core::ptr::write(set_ptr, idle_cpus::IdleCpus::new(mask)) };
+    IDLE_CPUS_PTR.store(set_ptr, core::sync::atomic::Ordering::Release);
 
     // Per-CPU diagnostic records. Zero is every field's idle value, the
     // idle-halt count's included, except the last-syscall stamp, whose "none
@@ -4749,7 +5050,7 @@ pub unsafe fn commit_cancelling_park(
 /// One pass of [`commit_cancelling_park`]: `None` when its commit was
 /// refused because the thread parked again after the pass's snapshot, which
 /// leaves that park for another pass. The object-teardown walk
-/// ([`mark_bound_threads`]) makes its passes this way, under
+/// ([`mark_bound_batch`]) makes its passes this way, under
 /// a registry list lock, where no interrupt window may open, and passes a
 /// thread so refused again on a later walk, once the lock is released.
 ///
@@ -5099,7 +5400,7 @@ pub unsafe fn with_held_frame<R>(
 /// space's last reference is gone.
 ///
 /// A thread holds no reference on its address space: the space's teardown
-/// marks every bound thread `Exited` (`stop_threads_bound_to`), under its
+/// marks every bound thread `Exited` (`stop_bound_batch`), under its
 /// `sched_lock`, before it frees anything. So under that lock a thread not
 /// yet `Exited` names an object whose storage is live, and
 /// [`KernelObjectHeader::inc_ref_if_live`](crate::cap::object::KernelObjectHeader::inc_ref_if_live)
@@ -5537,15 +5838,21 @@ pub enum ExitCommit
 
 /// Wait until `tcb` has left every CPU and its in-flight register save has
 /// published — `dealloc_object(Thread)`'s UAF gate. (The object-teardown
-/// stop path, [`stop_threads_bound_to`], waits only for its bound threads
+/// stop path, [`stop_bound_batch`], waits only for its bound threads
 /// to leave `current`; their register save is gated here when each Thread
 /// object is later freed.)
+///
+/// Returns `false` when the running thread was itself stopped by a teardown on
+/// another CPU before `tcb` left its own: two threads that free each other would
+/// otherwise wait on each other for ever, both with preemption disabled. The
+/// wait is then another thread's to make.
 ///
 /// # Safety
 /// `tcb` must be a valid TCB already committed `Exited`, which unlinked it
 /// from every run queue, and must not be the running thread on this CPU. No
 /// scheduler lock and no `sched_lock` may be held.
-pub unsafe fn wait_until_off_cpu(tcb: *mut ThreadControlBlock)
+#[must_use]
+pub unsafe fn wait_until_off_cpu(tcb: *mut ThreadControlBlock) -> bool
 {
     // UAF gate: a TCB that is `current` on any CPU MUST NOT be
     // reclaimed until every CPU has switched away from it AND
@@ -5598,7 +5905,7 @@ pub unsafe fn wait_until_off_cpu(tcb: *mut ThreadControlBlock)
     // without the lock and confirms a clear read under it, which orders it
     // after that CPU's switch away.
     crate::sched::spin_site_enter(crate::sched::SPIN_SITE_DEALLOC_NOT_CURRENT);
-    loop
+    let left = loop
     {
         if sched.current() != tcb
         {
@@ -5610,22 +5917,32 @@ pub unsafe fn wait_until_off_cpu(tcb: *mut ThreadControlBlock)
             unsafe { sched.lock.unlock_raw(g) };
             if !still_current
             {
-                break;
+                break true;
             }
         }
+        // SAFETY: the running thread stays on this CPU with preemption disabled;
+        // no scheduler lock is held.
+        if unsafe { running_thread_stopped() }
+        {
+            break false;
+        }
         crate::sync::spin_loop();
-    }
+    };
 
-    // Step 2: register save published.
-    crate::sched::spin_site_enter(crate::sched::SPIN_SITE_DEALLOC_CONTEXT_SAVED);
-    // SAFETY: tcb is valid (contract); context_saved is atomic.
-    while unsafe {
-        (*tcb)
-            .context_saved
-            .load(core::sync::atomic::Ordering::Acquire)
-    } == 0
+    // Step 2: register save published. The CPU that publishes it is within its
+    // switch and waits for no thread.
+    if left
     {
-        crate::sync::spin_loop();
+        crate::sched::spin_site_enter(crate::sched::SPIN_SITE_DEALLOC_CONTEXT_SAVED);
+        // SAFETY: tcb is valid (contract); context_saved is atomic.
+        while unsafe {
+            (*tcb)
+                .context_saved
+                .load(core::sync::atomic::Ordering::Acquire)
+        } == 0
+        {
+            crate::sync::spin_loop();
+        }
     }
     crate::sched::spin_site_exit();
 
@@ -5633,10 +5950,11 @@ pub unsafe fn wait_until_off_cpu(tcb: *mut ThreadControlBlock)
     // SAFETY: saved_int from save_and_disable_interrupts above.
     unsafe { crate::arch::current::cpu::restore_interrupts(saved_int) };
     crate::percpu::preempt_enable();
+    left
 }
 
 /// Warn-once timer for the unbounded protocol spins in object teardown
-/// ([`stop_threads_bound_to`], [`wait_until_aspace_inactive`]). The first
+/// ([`stop_bound_batch`], [`wait_until_aspace_inactive`]). The first
 /// `due` call more than 100 ms after construction returns `true` so the
 /// caller prints one diagnostic line; the spin itself continues — giving up
 /// would free storage under a thread still using it.
@@ -5696,7 +6014,6 @@ impl SpinWarnOnce
 /// The caller must be the thread running on this CPU, with interrupts or
 /// preemption disabled so it cannot migrate, and must hold no scheduler
 /// lock and no `sched_lock`.
-#[cfg(not(test))]
 pub(crate) unsafe fn running_thread_stopped() -> bool
 {
     // SAFETY: kernel context on a CPU whose per-CPU pointer is installed,
@@ -5730,36 +6047,60 @@ pub(crate) unsafe fn running_thread_stopped() -> bool
     stopped
 }
 
-/// What one phase-1 walk of [`stop_threads_bound_to`] found.
+/// The place of the stop of an object's bound threads ([`stop_bound_batch`]).
 #[cfg(not(test))]
-#[derive(Clone, Copy, Default)]
-struct BoundMark
+pub struct StopWalk
 {
-    /// The running thread on this CPU was among the bound threads.
-    self_bound: bool,
-    /// A bound thread's commit was refused: it parked again inside the walk's
-    /// pass on it, and is still to be stopped.
+    registry: thread_registry::Walk,
+    /// A bound thread's commit was refused on this walk: it parked again inside
+    /// the walk's pass on it, and is still to be stopped.
     refused: bool,
 }
 
-/// Phase 1 of [`stop_threads_bound_to`]: walk the registry
-/// ([`thread_registry::for_each`], under its lock a batch at a time), stop
-/// every bound thread not already `Exited` with one pass of the park-cancelling
-/// commit each ([`commit_cancelling_park_once`]), and prod each CPU found
-/// running one as the walk finds it.
+#[cfg(not(test))]
+impl StopWalk
+{
+    pub const fn new() -> Self
+    {
+        Self {
+            registry: thread_registry::Walk::new(),
+            refused: false,
+        }
+    }
+
+    /// The walk's registry walk, for another walk of the registry between two
+    /// stops.
+    ///
+    /// # Safety
+    /// `walk` is valid.
+    pub unsafe fn registry(walk: *mut Self) -> *mut thread_registry::Walk
+    {
+        // SAFETY: a projection within `walk` (contract).
+        unsafe { &raw mut (*walk).registry }
+    }
+}
+
+/// Phase 1 of [`stop_bound_batch`]: take the registry walk on by one batch
+/// ([`thread_registry::walk_batch`]), stop every bound thread it reaches that
+/// is not already `Exited` with one pass of the park-cancelling commit each
+/// ([`commit_cancelling_park_once`]), and prod each CPU found running one as
+/// the walk finds it. Returns whether the walk has ended.
 ///
 /// # Safety
-/// As for [`stop_threads_bound_to`].
+/// As for [`stop_bound_batch`].
 #[cfg(not(test))]
-unsafe fn mark_bound_threads(bound: &impl Fn(*mut ThreadControlBlock) -> bool) -> BoundMark
+unsafe fn mark_bound_batch(
+    bound: &impl Fn(*mut ThreadControlBlock) -> bool,
+    walk: *mut StopWalk,
+) -> bool
 {
     let cpu_count = CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
-    let mut found = BoundMark::default();
+    let mut refused = false;
     // The walk body takes only locks ordered after the registry lock and
     // never waits on another CPU. Each `tcb` it is given stays registered,
     // and so valid, while it runs.
     let mark = |tcb: *mut ThreadControlBlock| {
-        // `state` is read without `sched_lock` here and below: `Exited`
+        // `state` is read without `sched_lock` here: `Exited`
         // is terminal, so a positive read is final, and a negative read
         // is re-decided under the commit's locks by
         // `commit_cancelling_park_once`, which refuses an exited thread
@@ -5783,7 +6124,7 @@ unsafe fn mark_bound_threads(bound: &impl Fn(*mut ThreadControlBlock) -> bool) -
         // reason. Not posted: kernel-initiated teardown is silent, as for
         // a thread reaped through its own capability. A pass refused
         // because the thread parked again inside it is left for the next
-        // walk, which stop_threads_bound_to makes once this one has released
+        // walk, made once this one has released
         // the lock; the thread is not `Exited`, so that walk passes it again.
         // SAFETY: tcb is a valid registered TCB; only its list's registry lock
         // is held (the caller holds no scheduler, IPC-source or sched_lock),
@@ -5792,26 +6133,20 @@ unsafe fn mark_bound_threads(bound: &impl Fn(*mut ThreadControlBlock) -> bool) -
         let Some(committed) = committed
         else
         {
-            found.refused = true;
+            refused = true;
             return thread_registry::Visit::Acted;
         };
-        if is_self
-        {
-            found.self_bound = true;
-        }
-        else if let ExitCommit::Committed(Some(cpu)) = committed
+        if !is_self
+            && let ExitCommit::Committed(Some(cpu)) = committed
             && cpu != crate::arch::current::cpu::current_cpu() as usize
         {
             // Prodded here, inside the walk: the prod sends an IPI and
             // waits on no other CPU, which the registry walk allows, so
             // no set of CPUs to prod is held. A CPU running several bound
             // threads is prodded once per thread; the prod is idempotent.
-            // This CPU's number is read for each thread: the walk opens an
-            // interrupt window between its batches, where the reaper may be
-            // switched out and resume on another CPU.
             debug_assert!(
                 cpu < cpu_count,
-                "mark_bound_threads: a thread runs past cpu_count"
+                "mark_bound_batch: a thread runs past cpu_count"
             );
             // SAFETY: cpu < cpu_count: a thread is current only on a
             // started CPU.
@@ -5819,44 +6154,19 @@ unsafe fn mark_bound_threads(bound: &impl Fn(*mut ThreadControlBlock) -> bool) -
         }
         thread_registry::Visit::Acted
     };
+    // SAFETY: `walk` is the caller's, and its registry walk is reached by this
+    // call and by removals alone.
+    let registry_walk = unsafe { &raw mut (*walk).registry };
     // SAFETY: caller contract (no conflicting locks held); `mark` registers
     // and unregisters no thread, takes only locks ordered after the registry
     // lock, and never waits on another CPU.
-    unsafe { thread_registry::for_each(mark) };
-    found
+    let ended = unsafe { thread_registry::walk_batch(registry_walk, mark) };
+    // SAFETY: as above; this field is this call's alone.
+    unsafe { (*walk).refused |= refused };
+    ended
 }
 
-/// Phase 1 of [`stop_threads_bound_to`], repeated while a walk left a bound
-/// thread whose commit a new park refused, with an interrupt window between
-/// walks. Each walk finds the threads again through the registry, so none is
-/// held across the release of its lock: a thread a later walk reaches is
-/// registered, and so valid, for its visit, and one freed meanwhile was
-/// unregistered first, after its own `dealloc_object(Thread)` committed it
-/// `Exited`. Returns whether the running thread was among the bound threads. A
-/// walk that finds it among them ends the phase at once, with no window, a
-/// refused thread left or not: the caller then gives the object to the reaper
-/// ([`crate::cap::reaper`]), which runs the whole teardown again, this phase
-/// included, and is bound to nothing.
-///
-/// # Safety
-/// As for [`stop_threads_bound_to`].
-#[cfg(not(test))]
-unsafe fn mark_all_bound_threads(bound: &impl Fn(*mut ThreadControlBlock) -> bool) -> bool
-{
-    loop
-    {
-        // SAFETY: caller contract.
-        let found = unsafe { mark_bound_threads(bound) };
-        if found.self_bound || !found.refused
-        {
-            return found.self_bound;
-        }
-        // No lock is held between walks (caller contract).
-        crate::cap::object::interrupt_window();
-    }
-}
-
-/// Result of one phase-2 pass of [`stop_threads_bound_to`] over every other
+/// Result of one phase-2 pass of [`stop_bound_batch`] over every other
 /// CPU's `current`.
 #[cfg(not(test))]
 enum BoundScan
@@ -5945,10 +6255,13 @@ unsafe fn scan_bound_current(
     }
 }
 
-/// Stop every live thread bound to an object under teardown, identified by
-/// `bound`, before the object's storage is reclaimed.
+/// Take one batch of stopping every live thread bound to an object under
+/// teardown, identified by `bound`, before the object's storage is reclaimed;
+/// returns whether every one is stopped and off its CPU. The batches of one
+/// `walk` may be made by several threads in turn, with anything between two of
+/// them; a call after it has returned `true` begins again.
 ///
-/// Phase 1 ([`mark_bound_threads`]) walks the thread registry, under its
+/// Phase 1 ([`mark_bound_batch`]) walks the thread registry, under its
 /// lock a batch at a time: each bound thread not already `Exited` has any park cancelled and
 /// is marked `Exited` under its `sched_lock` and its resident CPU's lock with
 /// `EXIT_KILLED` recorded as its retained exit reason in the same hold, in one
@@ -5956,53 +6269,60 @@ unsafe fn scan_bound_current(
 /// unlinks it), and the CPU found running one is prodded at
 /// once, inside the walk (the prod waits on no CPU). A thread that parked
 /// again inside its pass is refused the commit and left for another walk,
-/// made after this one has released the registry lock, with an interrupt
-/// window between the two ([`mark_all_bound_threads`]). Phase 2, with the
+/// which finds the threads again through the registry, so none is held across
+/// a release of its lock. The batch that ends a walk with no thread refused
+/// goes on to phase 2: with the
 /// registry released — a CPU spinning on the registry lock inside `register`
-/// cannot deschedule, so it must not be waited for while the lock is held —
+/// cannot deschedule, so it must not be waited for while the lock is held — it
 /// spins until no CPU other than this one has a bound thread as `current`.
 /// A bound thread that appears as `current` without being `Exited` (bound
 /// after the walk, through a cap lookup that raced the object's last delete)
-/// sends the loop back to phase 1. Threads stopped here are dead but not
+/// begins another walk. Threads stopped here are dead but not
 /// freed: each object lives until its own last capability goes, and
 /// `dealloc_object(Thread)` then runs its full drain on an already-Exited,
 /// off-CPU thread. A stopped server's reply-bound client is released by
 /// that later drain.
 ///
-/// Returns `true` if the running thread has itself been stopped — it was
-/// bound to this object, or a concurrent teardown on another CPU stopped it
-/// while this one waited (two teardowns each bound to the other's object
-/// would otherwise wait on each other forever, both preempt-disabled). In
-/// that case no wait is performed and the caller MUST NOT free the object:
-/// it gives it to the reaper ([`crate::cap::reaper`]) and returns, the syscall
-/// epilogue schedules this thread away, and the reaper, bound to no object,
-/// runs the teardown again.
+/// When the running thread has itself been stopped — it was
+/// bound to this object, or a concurrent teardown on another CPU stopped it —
+/// phase 2 does not wait (two teardowns each bound to the other's object
+/// would otherwise wait on each other forever, both preempt-disabled): the
+/// call returns `false`, the caller's own mark ends its syscall
+/// (`syscall::long_call::stops_after_batch`), and the reaper
+/// ([`crate::cap::reaper`]), bound to no object, begins another walk.
 ///
-/// Phase 1 holds the registry lock, with interrupts disabled on this CPU, for
-/// one batch at a time ([`thread_registry::REGISTRY_BATCH_COST`]: 64 threads
+/// A batch of phase 1 holds the registry lock, with interrupts disabled on
+/// this CPU, for [`thread_registry::REGISTRY_BATCH_COST`]: 64 threads
 /// passed, or 8 stopped, each stop one pass: a park's cancel, whose wait for
 /// the park's source lock is that lock's ticket queue
 /// (`ipc::lock_bound_source`), and a commit under the stopped thread's
-/// resident CPU's lock), and
-/// opens an interrupt window between batches, so its stretches with
-/// interrupts masked do not grow with the number of live threads. The phase-2
+/// resident CPU's lock. The phase-2
 /// spin has no bound; it warns once after 100 ms.
 ///
 /// # Safety
-/// The caller must hold no scheduler, IPC-source, or registry lock. `bound`
-/// must only read through the TCB pointer it is given.
+/// The caller holds no scheduler, IPC-source, or registry lock, and stays on
+/// its CPU. `bound` must only read through the TCB pointer it is given.
+/// `walk` is valid, stays in place until this has returned `true`, and is
+/// used by one call at a time.
 #[cfg(not(test))]
-pub unsafe fn stop_threads_bound_to(bound: impl Fn(*mut ThreadControlBlock) -> bool) -> bool
+pub unsafe fn stop_bound_batch(
+    bound: impl Fn(*mut ThreadControlBlock) -> bool,
+    walk: *mut StopWalk,
+) -> bool
 {
     // SAFETY: caller contract.
-    if unsafe { mark_all_bound_threads(&bound) }
+    if !unsafe { mark_bound_batch(&bound, walk) }
     {
-        return true;
+        return false;
+    }
+    // SAFETY: `walk` is this call's (contract).
+    if core::mem::take(unsafe { &mut (*walk).refused })
+    {
+        return false;
     }
 
     // Phase 2: wait with interrupts enabled and preemption disabled, as the
-    // dealloc UAF gate does (see `wait_until_off_cpu`). The CPU is this
-    // thread's from here on; phase 1's windows can move the reaper.
+    // dealloc UAF gate does (see `wait_until_off_cpu`).
     crate::percpu::preempt_disable();
     let this_cpu = crate::arch::current::cpu::current_cpu() as usize;
     // SAFETY: ring 0; restored below.
@@ -6011,57 +6331,47 @@ pub unsafe fn stop_threads_bound_to(bound: impl Fn(*mut ThreadControlBlock) -> b
     unsafe { crate::arch::current::interrupts::enable() };
     spin_site_enter(SPIN_SITE_DEALLOC_NOT_CURRENT);
     let mut warn = SpinWarnOnce::new();
-    let mut stopped = false;
-    loop
+    let done = loop
     {
         // SAFETY: we are the running thread on this_cpu with preemption
         // disabled; no scheduler lock held.
         if unsafe { running_thread_stopped() }
         {
-            stopped = true;
-            break;
+            break false;
         }
         if warn.due()
         {
             crate::kprintln!(
-                warn: "sched: spin over 100 ms, site=stop_threads_bound_to cpu={this_cpu}"
+                warn: "sched: spin over 100 ms, site=stop_bound_batch cpu={this_cpu}"
             );
         }
         // SAFETY: preempt disabled; no scheduler lock held.
         match unsafe { scan_bound_current(&bound, this_cpu) }
         {
-            BoundScan::Clear => break,
-            BoundScan::Unmarked =>
-            {
-                // SAFETY: caller contract.
-                if unsafe { mark_all_bound_threads(&bound) }
-                {
-                    stopped = true;
-                    break;
-                }
-            }
+            BoundScan::Clear => break true,
+            BoundScan::Unmarked => break false,
             BoundScan::Waiting => crate::sync::spin_loop(),
         }
-    }
+    };
     spin_site_exit();
     // SAFETY: saved_int from save_and_disable_interrupts above.
     unsafe { crate::arch::current::cpu::restore_interrupts(saved_int) };
     crate::percpu::preempt_enable();
-    stopped
+    done
 }
 
 /// Wait until no CPU has `aspace` loaded in satp/CR3 — the gate before an
 /// `AddressSpace`'s root page table is freed.
 ///
-/// [`stop_threads_bound_to`] returns once no other CPU has a bound thread as
+/// The last [`stop_bound_batch`] returns once no other CPU has a bound thread as
 /// `current`, but a CPU switching away from one loads another root, and only
 /// then clears its `active_cpus` bit, after that `current` hand-off, outside
 /// the locks (`schedule()`'s address-space switch). An empty set therefore
 /// means no CPU can still walk the space's tables. Nothing can set a bit anew:
 /// every bound thread is `Exited` and off every run queue, and the dispatch
 /// flip aborts on an `Exited` candidate before the switch. Returns `false`
-/// if the running thread was stopped by a concurrent teardown while waiting
-/// (the caller defers, as for a `true` from `stop_threads_bound_to`).
+/// if the running thread was stopped by a concurrent teardown while waiting;
+/// the caller's step is then made again by a thread that is not.
 ///
 /// # Safety
 /// `aspace` must be a valid `AddressSpace` that no thread other than
@@ -6491,7 +6801,7 @@ pub unsafe fn commit_reply_rebind_under_local_lock(
 /// running a thread has its flag clear, so it always takes the IPI's trap.
 ///
 /// Used wherever a path needs a remote CPU running a thread to take a trap: the
-/// object-teardown stop (`stop_threads_bound_to`) on a CPU running a target it
+/// object-teardown stop (`stop_bound_batch`) on a CPU running a target it
 /// marked `Exited`, `sys_thread_set_affinity` on a CPU running a
 /// target whose affinity it changed, and [`set_priority`] on a CPU whose
 /// running thread's priority it changed, whose return from the trap applies
@@ -6842,8 +7152,8 @@ pub unsafe fn migrate_ready_thread(
 // ── CPU scan windows ─────────────────────────────────────────────────────────
 
 /// Most CPUs one scan of the CPUs on a wake or tick path reads: the least-load
-/// and lowest-rank scans of a wake's placement, the busy and idle balance steps'
-/// scans, the RT push's, and each window of the BSP watchdog's sweeps
+/// and lowest-rank scans of a wake's placement, the busy balance step's scan,
+/// the RT push's, the idle push's, and each window of the BSP watchdog's sweeps
 /// ([`sweep_window`]). A boot of up to `CPU_SCAN_WINDOW` CPUs, or one more
 /// for a scan that leaves its own CPU out, is read whole by every scan; a larger
 /// one is read a window per scan from a cursor of the scanning CPU, so the cost
@@ -7044,8 +7354,8 @@ const fn initial_scan_cursor(cpu: usize, cpu_count: usize, own: Option<usize>) -
 static LOAD_BALANCE_TICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Difference in per-CPU `current_load` above which a busy CPU's balance step
-/// attempts a pull, and above which an idle CPU pulls without first confirming
-/// the backlog. Set high enough that two busy CPUs in a steady state do not
+/// attempts a pull, and above which a busy CPU pushes to an idle one without
+/// first confirming its backlog. Set high enough that two busy CPUs in a steady state do not
 /// trade threads every tick, low enough that severe imbalances converge in a
 /// few ticks; the rule it sets is core/kernel/docs/scheduler.md § Load
 /// Balancing's.
@@ -7077,15 +7387,15 @@ fn keeps_preferred(preferred: u32, least: u32) -> bool
 enum PullRule
 {
     /// The source's load exceeds the destination's past the threshold
-    /// ([`exceeds_imbalance`]): a busy CPU's pull, and an idle CPU's pull that
-    /// does not wait for a confirming tick.
+    /// ([`exceeds_imbalance`]): a busy CPU's pull.
     Imbalance,
-    /// A backlog an idle CPU confirmed across two ticks, in the backlog episode
-    /// it carries: the pull from its candidate, which no load decides. The
-    /// source must still be in that episode under its lock, so its dispatch has
-    /// not run the backlog dry since the idle CPU sampled it, and the locked
-    /// pick of a queued unpinned thread takes from it.
-    Backlog(u32),
+    /// A thread its own CPU pushes to an idle CPU at its tick
+    /// ([`idle_cpus::push`]): the source is the CPU that takes the pull, and the
+    /// destination must have no work under its lock (`has_no_work`). A
+    /// confirmed backlog moves whatever the load, and needs no second look: only
+    /// a dispatch on the source, which is in its tick, can end its backlog
+    /// episode. Any other moves while the source's load is past the threshold.
+    Idle(run_queue::Backlog),
     /// A waiting RT thread its own CPU pushes at its tick: the source is the
     /// CPU that takes the pull, and the pick is the highest unpinned
     /// fully-saved thread of the source's waiting RT queues whose level outranks
@@ -7097,16 +7407,19 @@ enum PullRule
 
 impl PullRule
 {
-    /// Whether the rule holds for a source whose load, read under its lock, is
-    /// `src_load` and whose backlog episode, read under the same lock, is
-    /// `src_backlog` (`PerCpuScheduler::backlog`), and a destination whose
-    /// load, read under its lock, is `dst_load`.
-    fn passes(self, src_load: u32, src_backlog: Option<u32>, dst_load: u32) -> bool
+    /// Whether the rule holds for a source whose load is `src_load` and a
+    /// destination whose load is `dst_load` and which takes a thread as `dst`
+    /// says ([`run_queue::Puller::Idle`] when it has no work), each read under
+    /// its CPU's lock.
+    fn passes(self, src_load: u32, dst_load: u32, dst: run_queue::Puller) -> bool
     {
         match self
         {
             Self::Imbalance => exceeds_imbalance(src_load, dst_load),
-            Self::Backlog(episode) => src_backlog == Some(episode),
+            Self::Idle(backlog) =>
+            {
+                dst == run_queue::Puller::Idle && idle_cpus::pushes(backlog, src_load)
+            }
             Self::Waiting => true,
         }
     }
@@ -7120,7 +7433,7 @@ impl PullRule
     {
         match self
         {
-            Self::Imbalance | Self::Backlog(_) => u32::MAX,
+            Self::Imbalance | Self::Idle(_) => u32::MAX,
             Self::Waiting => run_queue::push_window(src_waiting, dst),
         }
     }
@@ -7146,179 +7459,13 @@ enum PullOutcome
     Deferred,
 }
 
-/// What an idle CPU's scan of the other CPUs found, folded one CPU at a time, in
-/// the scan's order, by [`IdleScan::note`] (see [`idle_scan`]).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct IdleScan
+/// Whether a thread may be placed on, or pushed to, `cpu` in a boot of
+/// `cpu_count` CPUs: the one test every such choice asks, a wake's placement
+/// ([`place_wake`]), the RT push ([`rt_push_target`]) and the idle push
+/// ([`try_push_to_idle`]).
+const fn takes_threads(cpu: usize, cpu_count: usize) -> bool
 {
-    /// The most-loaded CPU noted and its `current_load`, or `None` when every
-    /// one noted had a load of zero.
-    heaviest: Option<(usize, u32)>,
-    /// The first CPU noted with a queued thread other than its idle thread and
-    /// the backlog episode it read there, or `None` when none had one: the load
-    /// alone does not tell a backlog, since it counts a linked idle thread
-    /// (core/kernel/docs/scheduler.md § Load Balancing).
-    backlogged: Option<Backlog>,
-}
-
-/// A backlog as an idle CPU sampled it: the CPU with a queued thread other than
-/// its idle thread, and the backlog episode it read there
-/// (`PerCpuScheduler::backlog`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Backlog
-{
-    /// The CPU whose queues hold the thread.
-    cpu: usize,
-    /// The CPU's backlog episode at the sample.
-    episode: u32,
-}
-
-impl IdleScan
-{
-    /// A scan that has noted no CPU.
-    const EMPTY: Self = Self {
-        heaviest: None,
-        backlogged: None,
-    };
-
-    /// Fold in `cpu`, whose `current_load` is `load`. `backlog` reads its
-    /// backlog episode while it has a queued thread other than its idle thread,
-    /// `None` otherwise, and is called only for a non-zero load while no
-    /// backlogged CPU is recorded, the one case where the answer can matter, so
-    /// an idle CPU's scan reads no run-queue mask of an idle remote CPU, nor
-    /// any past the first backlog. A CPU replaces the recorded heaviest with a
-    /// strictly greater load, and with an equal load past the imbalance
-    /// threshold only when `off_node` places the recorded CPU on another NUMA
-    /// node than the idle CPU and `cpu` on its own (core/kernel/docs/scheduler.md
-    /// § NUMA Awareness); other ties go to the CPU noted first. `off_node` is
-    /// called only for such a tie, the only one whose CPU the idle CPU pulls
-    /// from at once.
-    fn note(
-        &mut self,
-        cpu: usize,
-        load: u32,
-        backlog: impl FnOnce() -> Option<u32>,
-        off_node: impl Fn(usize) -> bool,
-    )
-    {
-        if load == 0
-        {
-            return;
-        }
-        if self.heaviest.is_none_or(|(heaviest, max)| {
-            load > max
-                || (load == max
-                    && exceeds_imbalance(load, 0)
-                    && off_node(heaviest)
-                    && !off_node(cpu))
-        })
-        {
-            self.heaviest = Some((cpu, load));
-        }
-        if self.backlogged.is_none()
-            && let Some(episode) = backlog()
-        {
-            self.backlogged = Some(Backlog { cpu, episode });
-        }
-    }
-
-    /// The scan with its most-loaded CPU dropped, so that [`idle_pull_step`]
-    /// decides by the confirmation rule alone: the step that follows a pull at
-    /// once that moved nothing.
-    fn without_heaviest(self) -> Self
-    {
-        Self {
-            heaviest: None,
-            ..self
-        }
-    }
-}
-
-/// What an idle CPU's balance step does, decided by [`idle_pull_step`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum IdlePullStep
-{
-    /// Pull an unpinned `Ready` thread from this CPU now under this rule, and
-    /// clear the candidate.
-    Pull(usize, PullRule),
-    /// Record this backlog as the candidate and pull nothing this tick.
-    Remember(Backlog),
-    /// Keep this backlog, which is confirmed, as the candidate for one more
-    /// tick and pull nothing this tick: a sibling of the idle CPU has work, so
-    /// a CPU of an idle core takes the backlog first if one is there
-    /// (core/kernel/docs/scheduler.md § SMT Awareness).
-    Hold(Backlog),
-    /// Clear the candidate: no other CPU has a queued thread.
-    Forget,
-}
-
-/// The idle pull's decision, the rule core/kernel/docs/scheduler.md § Load
-/// Balancing states, from what an idle CPU read this tick: `scan`, its scan of
-/// the other CPUs, and `candidate`, the backlog it recorded at its previous
-/// idle tick with whether that CPU's backlog is still the same episode, so its
-/// dispatch has not run it dry since (`None` when none is recorded). `hold` tells
-/// whether the idle CPU keeps a confirmed candidate one more tick rather than
-/// pull it (§ SMT Awareness), and is called only when a candidate is confirmed.
-fn idle_pull_step(
-    scan: IdleScan,
-    candidate: Option<(Backlog, bool)>,
-    hold: impl FnOnce() -> bool,
-) -> IdlePullStep
-{
-    // An idle CPU's own load is zero (`try_pull_idle` returns otherwise).
-    if let Some((cpu, load)) = scan.heaviest
-        && exceeds_imbalance(load, 0)
-    {
-        return IdlePullStep::Pull(cpu, PullRule::Imbalance);
-    }
-    if let Some((backlog, true)) = candidate
-    {
-        if hold()
-        {
-            return IdlePullStep::Hold(backlog);
-        }
-        return IdlePullStep::Pull(backlog.cpu, PullRule::Backlog(backlog.episode));
-    }
-    match scan.backlogged
-    {
-        Some(backlog) => IdlePullStep::Remember(backlog),
-        None => IdlePullStep::Forget,
-    }
-}
-
-/// The other CPUs as an idle CPU's balance step reads and pulls them: the
-/// kernel's run queues (`KernelCpus`), or a host test's model of them.
-trait IdlePullView
-{
-    /// The `current_load` of `cpu`.
-    fn load(&self, cpu: usize) -> u32;
-    /// The backlog episode of `cpu` while it has a queued thread other than its
-    /// idle thread, `None` otherwise (`PerCpuScheduler::backlog`).
-    fn backlog(&self, cpu: usize) -> Option<u32>;
-    /// Pull an unpinned `Ready` thread from `src` to the idle CPU under `rule`
-    /// (`pull_unpinned_ready`).
-    fn pull(&mut self, src: usize, rule: PullRule) -> PullOutcome;
-    /// Whether a sibling of the idle CPU, another CPU of its core, has work
-    /// (`PerCpuScheduler::has_no_work` does not hold for it).
-    fn sibling_busy(&self) -> bool;
-    /// Whether `cpu` lies on another NUMA node than the idle CPU
-    /// ([`on_other_node`]).
-    fn off_node(&self, cpu: usize) -> bool;
-}
-
-/// What an idle CPU keeps from one idle tick to the next: the
-/// `idle_pull_candidate`, `idle_pull_episode`, `idle_pull_held` and
-/// `idle_pull_cursor` fields of its `PerCpuScheduler`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct IdlePullMemory
-{
-    /// The backlog recorded at the previous idle tick.
-    candidate: Option<Backlog>,
-    /// Whether the previous idle tick held the candidate ([`IdlePullStep::Hold`]),
-    /// so its next confirmation pulls it whatever the siblings run.
-    held: bool,
-    /// The CPU the scan starts at.
-    cursor: usize,
+    cpu < cpu_count
 }
 
 /// The CPU after `cpu` in index order, wrapping to 0 after the last of
@@ -7329,189 +7476,6 @@ const fn cpu_after(cpu: usize, cpu_count: usize) -> usize
     {
         Some(next) => next,
         None => 0,
-    }
-}
-
-/// Scan the window of `this_cpu` from `start` ([`ScanWindow`], which leaves
-/// `this_cpu` out) but `skip` through [`IdleScan::note`]: one load per CPU,
-/// one run-queue mask read per CPU whose load is non-zero up to the first
-/// with a queued thread, and on a machine of more than one NUMA node the nodes
-/// of two CPUs per tie on the heaviest load past the threshold. `skip` stays in the window, so a scan that skips the
-/// victim of a pull reads the same window less that CPU.
-fn idle_scan(
-    view: &impl IdlePullView,
-    this_cpu: usize,
-    cpu_count: usize,
-    start: usize,
-    skip: Option<usize>,
-) -> IdleScan
-{
-    let mut scan = IdleScan::EMPTY;
-    for cpu in ScanWindow::new(cpu_count, start, Some(this_cpu))
-        .cpus()
-        .filter(|&cpu| Some(cpu) != skip)
-    {
-        scan.note(
-            cpu,
-            view.load(cpu),
-            || view.backlog(cpu),
-            |c| view.off_node(c),
-        );
-    }
-    scan
-}
-
-/// One idle tick's balance step of `this_cpu`, the rule
-/// core/kernel/docs/scheduler.md § Load Balancing states: scan from the cursor,
-/// decide by [`idle_pull_step`], pull, and return what the next idle tick
-/// starts from.
-///
-/// A pull above the threshold that moves nothing is followed in the same tick
-/// by the confirmation rule: over a scan and a candidate without its source
-/// when it found nothing pullable, so a CPU whose load stays past the threshold
-/// with nothing pullable on it does not hide the backlog behind it, and over
-/// the same scan and candidate when the re-check refused it or a lock was
-/// contended, so a transient load does not hide that CPU's own backlog.
-/// A pull from the confirmed candidate that finds nothing pullable moves the
-/// cursor past that CPU, so the next backlog recorded is another CPU's rather
-/// than the same pinned one again; so do a candidate whose backlog did not
-/// stand ([`pass_broken_candidate`]) and a backlog pull the re-check refuses.
-/// A confirmed candidate is held one tick, once, when a sibling of `this_cpu`
-/// has work ([`IdlePullStep::Hold`]). A tick that finds no backlog in its
-/// window ([`IdlePullStep::Forget`]) moves the cursor past the window
-/// ([`ScanWindow::next`]), which leaves it where it is in a boot whose window
-/// holds every other CPU.
-fn idle_pull_tick(
-    view: &mut impl IdlePullView,
-    this_cpu: usize,
-    cpu_count: usize,
-    memory: IdlePullMemory,
-) -> IdlePullMemory
-{
-    let cursor = if memory.cursor < cpu_count
-    {
-        memory.cursor
-    }
-    else
-    {
-        0
-    };
-    let candidate = memory
-        .candidate
-        .filter(|backlog| backlog.cpu < cpu_count && backlog.cpu != this_cpu)
-        .map(|backlog| (backlog, view.backlog(backlog.cpu) == Some(backlog.episode)));
-    let cursor = pass_broken_candidate(cursor, cpu_count, candidate);
-    let scan = idle_scan(view, this_cpu, cpu_count, cursor, None);
-
-    let held = memory.held;
-    let mut step = idle_pull_step(scan, candidate, || !held && view.sibling_busy());
-    if let IdlePullStep::Pull(src, PullRule::Imbalance) = step
-    {
-        let outcome = view.pull(src, PullRule::Imbalance);
-        if outcome == PullOutcome::Moved
-        {
-            return IdlePullMemory {
-                candidate: None,
-                held: false,
-                cursor,
-            };
-        }
-        // The load past the threshold yielded nothing this tick, so the
-        // confirmation rule decides. Nothing pullable leaves that CPU out of
-        // the scan and the candidate. A re-check that refused the pull found a
-        // transient, and a contended lock says nothing of what the CPU holds,
-        // so the rule reads the same scan and candidate there; after a
-        // contended lock, a pull from that CPU itself waits for the next tick
-        // rather than try the lock again.
-        step = if outcome == PullOutcome::NothingPullable
-        {
-            let rest = idle_scan(view, this_cpu, cpu_count, cursor, Some(src));
-            idle_pull_step(
-                rest.without_heaviest(),
-                candidate.filter(|&(backlog, _)| backlog.cpu != src),
-                || !held && view.sibling_busy(),
-            )
-        }
-        else
-        {
-            match idle_pull_step(scan.without_heaviest(), candidate, || {
-                !held && view.sibling_busy()
-            })
-            {
-                IdlePullStep::Pull(cpu, PullRule::Backlog(episode))
-                    if cpu == src && outcome == PullOutcome::Deferred =>
-                {
-                    IdlePullStep::Remember(Backlog { cpu, episode })
-                }
-                other @ (IdlePullStep::Pull(..)
-                | IdlePullStep::Remember(_)
-                | IdlePullStep::Hold(_)
-                | IdlePullStep::Forget) => other,
-            }
-        };
-    }
-
-    match step
-    {
-        IdlePullStep::Pull(src, rule) =>
-        {
-            // A backlog pull the re-check refuses found the backlog broken
-            // since the sample, so the cursor passes that CPU as after a
-            // failed confirmation.
-            let outcome = view.pull(src, rule);
-            let passed = outcome == PullOutcome::NothingPullable
-                || (outcome == PullOutcome::RuleFailed && matches!(rule, PullRule::Backlog(_)));
-            let cursor = if passed
-            {
-                cpu_after(src, cpu_count)
-            }
-            else
-            {
-                cursor
-            };
-            IdlePullMemory {
-                candidate: None,
-                held: false,
-                cursor,
-            }
-        }
-        IdlePullStep::Remember(backlog) => IdlePullMemory {
-            candidate: Some(backlog),
-            held: false,
-            cursor,
-        },
-        IdlePullStep::Hold(backlog) => IdlePullMemory {
-            candidate: Some(backlog),
-            held: true,
-            cursor,
-        },
-        IdlePullStep::Forget => IdlePullMemory {
-            candidate: None,
-            held: false,
-            cursor: ScanWindow::new(cpu_count, cursor, Some(this_cpu)).next(),
-        },
-    }
-}
-
-/// The cursor an idle tick's scan starts at, given the `cursor` it kept and
-/// its `candidate` as [`idle_pull_tick`] read it. A candidate whose backlog
-/// did not stand since it was recorded moves the cursor to the CPU after its
-/// own, so the scan reads that CPU last and records another CPU's backlog when
-/// there is one: a CPU whose queues keep draining and filling again within a
-/// tick, recorded afresh on every tick, would otherwise hide every backlog
-/// behind it in the scan's order. The candidate is always the first backlog at
-/// or after the cursor, so the cursor only moves forward past backlogs that
-/// did not stand (core/kernel/docs/scheduler.md § Load Balancing).
-const fn pass_broken_candidate(
-    cursor: usize,
-    cpu_count: usize,
-    candidate: Option<(Backlog, bool)>,
-) -> usize
-{
-    match candidate
-    {
-        Some((broken, false)) => cpu_after(broken.cpu, cpu_count),
-        _ => cursor,
     }
 }
 
@@ -7603,91 +7567,16 @@ fn heaviest_in_window(
     heaviest
 }
 
-/// The kernel's run queues as [`idle_pull_tick`] reads and pulls them: one
-/// Relaxed load per read, and a pull through [`pull_unpinned_ready`] to
-/// `this_cpu`.
-#[cfg(not(test))]
-struct KernelCpus
-{
-    /// The idle CPU that pulls.
-    this_cpu: usize,
-    /// `CPU_COUNT`, which bounds every index read.
-    cpu_count: usize,
-}
-
-#[cfg(not(test))]
-impl KernelCpus
-{
-    /// The view of idle CPU `this_cpu`.
-    ///
-    /// # Safety
-    /// `cpu_count` is `CPU_COUNT`, the scheduler slab is initialised, and no
-    /// scheduler lock is held while the view pulls.
-    unsafe fn new(this_cpu: usize, cpu_count: usize) -> Self
-    {
-        Self {
-            this_cpu,
-            cpu_count,
-        }
-    }
-
-    /// `cpu`'s scheduler.
-    fn scheduler(&self, cpu: usize) -> &'static PerCpuScheduler
-    {
-        assert!(
-            cpu < self.cpu_count,
-            "idle pull reads cpu {cpu} past CPU_COUNT"
-        );
-        // SAFETY: cpu < CPU_COUNT (asserted) and the slab is initialised
-        // (`new`'s contract).
-        let sched = unsafe { scheduler_ptr(cpu) };
-        // SAFETY: the slot holds CPU `cpu`'s initialised scheduler, which lives
-        // for the kernel's life and is reached through shared references only.
-        unsafe { &*sched }
-    }
-}
-
-#[cfg(not(test))]
-impl IdlePullView for KernelCpus
-{
-    fn load(&self, cpu: usize) -> u32
-    {
-        self.scheduler(cpu).current_load()
-    }
-
-    fn backlog(&self, cpu: usize) -> Option<u32>
-    {
-        self.scheduler(cpu).backlog()
-    }
-
-    fn pull(&mut self, src: usize, rule: PullRule) -> PullOutcome
-    {
-        // SAFETY: pull_unpinned_ready refuses an equal or out-of-range index
-        // itself, and no scheduler lock is held (`new`'s contract).
-        unsafe { pull_unpinned_ready(src, self.this_cpu, rule) }
-    }
-
-    fn sibling_busy(&self) -> bool
-    {
-        crate::topology::busy_siblings(self.this_cpu, |cpu| !self.scheduler(cpu).has_no_work()) != 0
-    }
-
-    fn off_node(&self, cpu: usize) -> bool
-    {
-        on_other_node(self.this_cpu, cpu)
-    }
-}
-
 /// Per-tick load-balance step of a CPU running a thread other than its idle
-/// thread, run from that CPU's `timer_tick`; an idle CPU balances through
-/// [`try_pull_idle`] instead. It clears this CPU's idle-pull candidate, then
-/// picks a victim by its own load (a pseudo-random one when its load is
-/// non-zero, otherwise a CPU past the imbalance threshold in the window from
-/// its `balance_cursor`: the most-loaded when the window holds every other
-/// CPU, else the first in the window's order ([`empty_queue_victim`]; a miss
-/// moves the cursor past the window and a pull that finds nothing pullable
-/// past the victim) and pulls from it only past the imbalance threshold,
-/// through the try-lock-only `pull_unpinned_ready` (#375). The modes, their rationale, and their hot-path cost are
+/// thread, run from that CPU's `timer_tick`; an idle CPU pulls nothing, a busy
+/// one pushing to it ([`try_push_to_idle`]). It picks a victim by its own load
+/// (a pseudo-random one when its load is non-zero, otherwise a CPU past the
+/// imbalance threshold in the window from its `balance_cursor`: the most-loaded
+/// when the window holds every other CPU, else the first in the window's order
+/// ([`empty_queue_victim`]); a miss moves the cursor past the window and a pull
+/// that finds nothing pullable past the victim) and pulls from it only past the
+/// imbalance threshold, through the try-lock-only `pull_unpinned_ready` (#375).
+/// The modes, their rationale, and their hot-path cost are
 /// core/kernel/docs/scheduler.md § Load Balancing's.
 ///
 /// # Safety
@@ -7708,9 +7597,6 @@ unsafe fn try_pull_balance(this_cpu: usize)
     // init() initialised its scheduler, reached through shared references
     // only.
     let sched = unsafe { crate::percpu::current_scheduler() };
-    // A busy tick ends an idle stretch: the idle pull's next sample starts over,
-    // so its one-tick confirmation never rests on a sample taken before it.
-    sched.forget_idle_pull_candidate();
     let my_load = sched.current_load();
 
     let mut empty_queue_window = None;
@@ -7778,62 +7664,6 @@ unsafe fn try_pull_balance(this_cpu: usize)
 #[cfg(test)]
 unsafe fn try_pull_balance(_this_cpu: usize) {}
 
-/// Per-tick load-balance step of a CPU running its idle thread, run from that
-/// CPU's `timer_tick`, which keeps firing while the CPU halts. It pulls an
-/// unpinned `Ready` thread queued behind another CPU's running thread as
-/// [`idle_pull_tick`] decides, so such a thread is not starved while a CPU
-/// idles; the rule, its bounds, and its hot-path cost are
-/// core/kernel/docs/scheduler.md § Load Balancing's.
-///
-/// # Safety
-/// Must be called with no scheduler lock held, from `timer_tick` after the
-/// local scheduler lock has been released.
-#[cfg(not(test))]
-unsafe fn try_pull_idle(this_cpu: usize)
-{
-    use core::sync::atomic::Ordering;
-
-    let cpu_count = CPU_COUNT.load(Ordering::Relaxed) as usize;
-    if cpu_count < 2 || this_cpu >= cpu_count
-    {
-        return;
-    }
-
-    // SAFETY: as in try_pull_balance.
-    let sched = unsafe { crate::percpu::current_scheduler() };
-    if sched.current_load() != 0
-    {
-        // The idle thread dispatches its own queue at its next check.
-        sched.forget_idle_pull_candidate();
-        return;
-    }
-
-    let memory = IdlePullMemory {
-        candidate: sched
-            .idle_pull_candidate()
-            .map(|(cpu, episode)| Backlog { cpu, episode }),
-        held: sched.idle_pull_held(),
-        cursor: sched.idle_pull_cursor(),
-    };
-    // SAFETY: cpu_count is CPU_COUNT; slab initialised; no scheduler lock held
-    // (this function's contract).
-    let mut cpus = unsafe { KernelCpus::new(this_cpu, cpu_count) };
-    let next = idle_pull_tick(&mut cpus, this_cpu, cpu_count, memory);
-    sched.set_idle_pull_candidate(next.candidate.map(|backlog| (backlog.cpu, backlog.episode)));
-    if next.held
-    {
-        sched.hold_idle_pull_candidate();
-    }
-    if next.cursor != memory.cursor
-    {
-        sched.set_idle_pull_cursor(next.cursor);
-    }
-}
-
-/// Test stub.
-#[cfg(test)]
-unsafe fn try_pull_idle(_this_cpu: usize) {}
-
 /// Migrate the first unpinned Ready thread on `src_cpu`'s run queues to
 /// `dst_cpu` under both scheduler locks (ascending order, try-acquired — a
 /// contended pull backs off to the next balance tick), when `rule` still holds
@@ -7873,9 +7703,9 @@ unsafe fn pull_unpinned_ready(src_cpu: usize, dst_cpu: usize, rule: PullRule) ->
     // SAFETY: as above.
     let hi_sched = unsafe { scheduler_for(hi) };
 
-    // Try-lock, never queue: this path runs from every CPU's timer tick with
-    // interrupts disabled, and under a pinned-heavy imbalance every idle CPU
-    // converges on the same victim every tick. A blocking acquisition here
+    // Try-lock, never queue: this path runs from every busy CPU's timer tick
+    // with interrupts disabled, and many CPUs can converge on one, a victim of
+    // their pulls or a target of their pushes. A blocking acquisition here
     // forms a FIFO ticket convoy of interrupts-off spinners — with the lock
     // held ~always by the queue itself, ticks, IPIs, and serial output stop
     // system-wide, and under host vCPU oversubscription the handoff latency
@@ -7941,7 +7771,18 @@ unsafe fn pull_under_cpu_locks(src_cpu: usize, dst_cpu: usize, rule: PullRule) -
     let dst_ptr = unsafe { scheduler_ptr(dst_cpu) };
     // SAFETY: as for src.
     let dst = unsafe { &*dst_ptr };
-    if !rule.passes(src.current_load(), src.backlog(), dst.current_load())
+    // A destination with no work runs the thread it takes at once, so it may
+    // take a passed thread, after every other (run_queue::FrontSegment::Last);
+    // read under the destination's lock, held.
+    let puller = if dst.has_no_work()
+    {
+        run_queue::Puller::Idle
+    }
+    else
+    {
+        run_queue::Puller::Busy
+    };
+    if !rule.passes(src.current_load(), dst.current_load(), puller)
     {
         return PullOutcome::RuleFailed;
     }
@@ -7971,17 +7812,6 @@ unsafe fn pull_under_cpu_locks(src_cpu: usize, dst_cpu: usize, rule: PullRule) -
         // SAFETY: src's lock is held (caller's contract), so every TCB the
         // predicate sees is linked on src.
         unsafe { pullable(tcb) }
-    };
-    // A destination with no work runs the thread it takes at once, so it may
-    // take a passed thread, after every other (run_queue::FrontSegment::Last);
-    // read under the destination's lock, held.
-    let puller = if dst.has_no_work()
-    {
-        run_queue::Puller::Idle
-    }
-    else
-    {
-        run_queue::Puller::Busy
     };
     // The front segment's rule is read once, so the scan and the witness below
     // judge the take by the same reading of src's running level.
@@ -8119,7 +7949,9 @@ fn rt_push_target(
     let level_rank = run_queue::level_rank(level);
     let window = ScanWindow::new(cpu_count, start, Some(this_cpu));
     let best = least_loaded_cpu(
-        window.cpus().filter(|&cpu| rank(cpu) < level_rank),
+        window
+            .cpus()
+            .filter(|&cpu| takes_threads(cpu, cpu_count) && rank(cpu) < level_rank),
         |cpu| (rank(cpu), load(cpu)),
         busy_siblings,
         off_node,
@@ -8177,6 +8009,105 @@ unsafe fn try_push_waiting_rt(this_cpu: usize, level: u8)
     // (rt_push_target leaves this_cpu out); no scheduler lock is held
     // (contract).
     unsafe { pull_unpinned_ready(this_cpu, target, PullRule::Waiting) };
+}
+
+/// The kernel's [`idle_cpus::PushView`]: the idle-CPU set and the other CPUs'
+/// schedulers, read lock-free, as CPU `this_cpu` pushes from them.
+#[cfg(not(test))]
+struct KernelPush
+{
+    set: &'static idle_cpus::IdleCpus,
+    this_cpu: usize,
+    cpu_count: usize,
+}
+
+#[cfg(not(test))]
+impl KernelPush
+{
+    /// CPU `cpu`'s scheduler; `cpu` is this CPU, one of the set, or an SMT
+    /// sibling of one, all below the CPU count.
+    fn scheduler(cpu: usize) -> &'static PerCpuScheduler
+    {
+        // SAFETY: `cpu` is below CPU_COUNT (above) and the slab is initialised.
+        let sched = unsafe { scheduler_ptr(cpu) };
+        // SAFETY: the slot holds CPU `cpu`'s initialised scheduler, which lives
+        // for the kernel's life and is reached through shared references only.
+        unsafe { &*sched }
+    }
+}
+
+#[cfg(not(test))]
+impl idle_cpus::PushView for KernelPush
+{
+    fn idle_from(&self, start: usize) -> impl Iterator<Item = usize>
+    {
+        self.set.from(start)
+    }
+
+    fn has_no_work(&self, cpu: usize) -> bool
+    {
+        takes_threads(cpu, self.cpu_count) && Self::scheduler(cpu).has_no_work()
+    }
+
+    fn busy_siblings(&self, cpu: usize) -> u32
+    {
+        crate::topology::busy_siblings(cpu, |sibling| !Self::scheduler(sibling).has_no_work())
+    }
+
+    fn off_node(&self, cpu: usize) -> bool
+    {
+        on_other_node(self.this_cpu, cpu)
+    }
+
+    fn queues(&self) -> bool
+    {
+        Self::scheduler(self.this_cpu).has_queued_thread()
+    }
+
+    fn own_load(&self) -> u32
+    {
+        Self::scheduler(self.this_cpu).current_load()
+    }
+
+    fn push(&mut self, target: usize, rule: PullRule) -> PullOutcome
+    {
+        // SAFETY: both CPUs are below CPU_COUNT and distinct (`choose` leaves
+        // this CPU out), and no scheduler lock is held (`try_push_to_idle`'s
+        // contract).
+        unsafe { pull_unpinned_ready(self.this_cpu, target, rule) }
+    }
+}
+
+/// The idle push of `this_cpu`'s busy tick, which found under its lock that the
+/// push rule holds and that a queued thread can move: moves waiting threads to
+/// CPUs with no work ([`idle_cpus::push`]), each through
+/// [`pull_unpinned_ready`] under [`PullRule::Idle`], which decides again under
+/// both locks and wakes the target
+/// (core/kernel/docs/scheduler.md § Load Balancing, "Idle push").
+///
+/// # Safety
+/// Called from `this_cpu`'s `timer_tick` with no scheduler lock held;
+/// `this_cpu` is below `CPU_COUNT`.
+#[cfg(not(test))]
+unsafe fn try_push_to_idle(this_cpu: usize, backlog: run_queue::Backlog)
+{
+    let cpu_count = CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
+    let own = KernelPush::scheduler(this_cpu);
+    let mut view = KernelPush {
+        set: idle_cpu_set(),
+        this_cpu,
+        cpu_count,
+    };
+    let cursor = own.idle_push_cursor();
+    let next = idle_cpus::push(&mut view, this_cpu, cpu_count, backlog, cursor);
+    if next != cursor
+    {
+        own.set_idle_push_cursor(next);
+    }
+    if !own.has_queued_thread()
+    {
+        own.forget_backlog();
+    }
 }
 
 /// Test stub.
@@ -9470,7 +9401,7 @@ fn passes(view: &impl WakeView, hint: WakeHint, exclude: Option<usize>) -> bool
 fn place_unpinned(view: &impl WakeView, exclude: Option<usize>, hint: WakeHint) -> WakeTarget
 {
     let cpu_count = view.cpu_count();
-    let eligible = |c: usize| -> bool { c < cpu_count && Some(c) != exclude };
+    let eligible = |c: usize| -> bool { takes_threads(c, cpu_count) && Some(c) != exclude };
 
     // The pass: a fair thread woken by a call, a fault delivery or a reply,
     // that does not outrank its waker, takes the waker's place in the front
@@ -9557,7 +9488,7 @@ fn place_unpinned(view: &impl WakeView, exclude: Option<usize>, hint: WakeHint) 
 fn place_by_rank_and_load(view: &impl WakeView, exclude: Option<usize>, hint: WakeHint) -> usize
 {
     let cpu_count = view.cpu_count();
-    let eligible = |c: usize| -> bool { c < cpu_count && Some(c) != exclude };
+    let eligible = |c: usize| -> bool { takes_threads(c, cpu_count) && Some(c) != exclude };
 
     if let Some(cpu) = place_rt_wake(view, cpu_count, exclude, hint)
     {
@@ -9641,7 +9572,7 @@ fn place_rt_wake(
     hint: WakeHint,
 ) -> Option<usize>
 {
-    let eligible = |c: usize| -> bool { c < cpu_count && Some(c) != exclude };
+    let eligible = |c: usize| -> bool { takes_threads(c, cpu_count) && Some(c) != exclude };
     let level = view.level();
     if level < RT_PRIORITY_MIN
     {
@@ -11590,7 +11521,7 @@ pub(crate) unsafe fn post_one_death_event(
 /// observer; one not yet `Exited` posts to it at its death.
 ///
 /// Returns `Ok(None)` when `node` was linked, holding a reference on `eq` that
-/// the thread's teardown releases (`dealloc_object`, Thread arm);
+/// the thread's teardown releases (the teardown of the `Thread`);
 /// `Ok(Some(reason))` when the thread has exited (the caller posts `reason` to
 /// `eq` and returns `node` to its pool; no reference is taken);
 /// `Err(OutOfMemory)` when `node` is null and the thread has not exited; and
@@ -11924,19 +11855,19 @@ unsafe fn current_marked_to_leave(
 /// When the slice expires ([`run_queue::PerCpuScheduler::tick_outcome`]), call
 /// `schedule(Requeue::Always)` unless preemption is disabled, and when it is,
 /// owe the expired slice to the threads queued in the running thread's run
-/// queue or a higher one, for its next return to user mode ([`tick_switch`]). A running thread
-/// marked to leave its CPU ([`current_marked_to_leave`]: stopped, exited,
+/// queue or a higher one, for its next return to user mode ([`tick_switch`]). A
+/// running thread marked to leave its CPU ([`current_marked_to_leave`]: stopped, exited,
 /// held, or moved by its affinity) is descheduled at the tick too, its slice
 /// left as it is (`Requeue::Preempted`), so a slice the turn it runs on keeps
 /// uncharged does not hold it there. A thread queued
 /// here that outranks the running one is not the tick's to decide: the
 /// interrupt's return to user mode does ([`preempt_if_outranked`]).
-/// Also, with shadow stacks on, flushes the TLB of a CPU behind the guard epoch
-/// (`mm::stack_guard::flush_if_behind`), expires this CPU's sleep list, runs the
-/// BSP's watchdog checks and the per-CPU load balancer, and posts this CPU's
-/// `SOLE_REF` return-work bit while the sole-reference table has work,
-/// whichever CPU left it, so the next return to user mode of any CPU a tick
-/// reaches makes a pass (core/kernel/docs/capability-internals.md
+/// On every CPU it also expires the CPU's sleep list, polls the VM generation and
+/// the kernel log reader's stall, and runs the BSP's watchdog checks. On a CPU
+/// that runs a thread it does [`running_tick_duties`] and moves work between
+/// CPUs: the RT push, the idle push and the busy pull. The posting of the
+/// `SOLE_REF` return-work bit there makes the next return to user mode of any
+/// CPU such a tick reaches make a pass (core/kernel/docs/capability-internals.md
 /// § Sole-Reference Observers). This function is called from the timer
 /// interrupt handler on each CPU independently.
 ///
@@ -11952,36 +11883,12 @@ pub unsafe fn timer_tick()
         return;
     }
 
-    // Bounds how long this CPU can keep a writable translation of a page that
-    // became another thread's shadow stack (`mm::stack_guard::hole`).
-    if crate::arch::current::shadow_stack::enabled()
-    {
-        // SAFETY: an interrupt handler, so interrupts are disabled, on a CPU
-        // whose per-CPU pointer is installed.
-        unsafe { crate::mm::stack_guard::flush_if_behind() };
-    }
-
-    // A mark, or fired nodes a pass left, on any CPU: this CPU's next return
-    // to user mode makes a pass. A tick taken in user mode returns there at
-    // once; one taken in kernel mode leaves the bit for that syscall's return.
-    if crate::cap::sole_reference::work_pending()
-    {
-        // SAFETY: an interrupt on a CPU whose per-CPU pointer is installed, as
-        // for current_scheduler below.
-        unsafe { crate::percpu::post_return_work(crate::percpu::return_work::SOLE_REF) };
-    }
-
+    // SAFETY: an interrupt on a CPU whose per-CPU pointer is installed;
+    // percpu::init_storage named its scheduler, initialised by init().
+    let sched = unsafe { crate::percpu::current_scheduler() };
     let cpu = crate::arch::current::cpu::current_cpu() as usize;
     let cpu_count = CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
     debug_assert!(cpu < cpu_count, "timer_tick: cpu={cpu} out of range");
-
-    // Fold a per-tick jitter sample into this CPU's entropy accumulator
-    // (allocation-free, lock-free; no-op until the entropy slab is allocated).
-    crate::entropy::jitter::sample(
-        cpu,
-        crate::entropy::jitter::Source::Tick,
-        crate::arch::current::entropy::read_cycle_counter(),
-    );
 
     // Cross-CPU liveness heartbeat (one Relaxed store), plus the BSP
     // cross-check on APs. See [`CpuDiag::tick_heartbeat`].
@@ -11989,39 +11896,35 @@ pub unsafe fn timer_tick()
     this_cpu_diag()
         .tick_heartbeat
         .store(heartbeat, core::sync::atomic::Ordering::Relaxed);
-    // A watchdog dump this CPU began at an earlier tick goes on, one registry
-    // batch per tick.
-    if DUMP_RESUME_CPU.load(core::sync::atomic::Ordering::Relaxed) == cpu.saturating_add(1)
+    // The duties an idle CPU's loop carries itself, before each halt
+    // (idle_duties), are the tick's only while a thread runs here. The
+    // interrupt runs on `current`'s stack, so neither pointer changes under it.
+    if !core::ptr::eq(sched.current(), sched.idle())
     {
-        watchdog_dump_resume();
+        // SAFETY: this CPU's timer_tick, interrupts disabled, no lock held.
+        unsafe { running_tick_duties(sched, cpu) };
     }
+    // After the duties, whose dump step would print a second registry batch in
+    // the tick in which this check begins a dump.
     if cpu != 0
     {
         bsp_stall_check(heartbeat);
     }
 
-    // VMGENID observability poll (BSP only): two loads and a 16-byte compare
-    // per tick; logs once per generation change. The snapshot-reseed
-    // guarantee lives on the draw path, not here.
-    if cpu == 0
-    {
-        crate::entropy::vmgenid::poll_log();
-    }
+    // VMGENID observability poll, on every CPU, so the first tick after a
+    // resume logs it whichever CPU takes it: a 16-byte read and compare, with
+    // no write while the generation stands. The snapshot-reseed guarantee
+    // lives on the draw path, not here.
+    crate::entropy::vmgenid::poll_log();
 
-    // Kernel log: signal the reader once records were appended since the
-    // last tick, and on the BSP end a stalled reader's attach
-    // (core/kernel/docs/kernel-log.md § Reader notification).
-    // SAFETY: interrupt context, interrupts disabled, no lock held.
-    unsafe { crate::klog::tick(cpu) };
+    // End the attach of a kernel log reader that has stalled, on whichever CPU
+    // finds it (core/kernel/docs/kernel-log.md § Readers).
+    crate::klog::check_stall();
 
     // This CPU's sleepers: every CPU expires the entries of its own sleep
     // list, with no lock held (the pop takes the list's lock, and the
     // expiries scheduler and source locks).
     sleep_check_wakeups(cpu);
-
-    // SAFETY: an interrupt on a CPU whose per-CPU pointer is installed;
-    // percpu::init_storage named its scheduler, initialised by init().
-    let sched = unsafe { crate::percpu::current_scheduler() };
 
     // SAFETY: Acquire scheduler lock to prevent race with schedule().
     // lock_raw is used so the lock can be dropped before a potential
@@ -12072,13 +11975,11 @@ pub unsafe fn timer_tick()
     let ticked = unsafe { fair::tick(sched, current) };
     if ticked == fair::Ticked::Idle
     {
-        // Idle threads have slice_remaining = 0 and are not preempted.
-        // Still run the idle pull so this CPU takes work queued on busy
-        // ones (the whole point of pull-based balancing).
+        // Idle threads have slice_remaining = 0 and are not preempted, and
+        // work queued elsewhere comes to this CPU by the push of the CPU that
+        // queues it (try_push_to_idle).
         // SAFETY: Paired with lock_raw above.
         unsafe { sched.lock.unlock_raw(saved) };
-        // SAFETY: cpu validated against cpu_count above; no lock held.
-        unsafe { try_pull_idle(cpu) };
         return;
     }
     let reschedule = ticked == fair::Ticked::Expired;
@@ -12106,6 +12007,9 @@ pub unsafe fn timer_tick()
             .map(|(_, level)| level)
     };
 
+    // SAFETY: this CPU's timer_tick, once a tick, with its scheduler lock held.
+    let push_backlog = unsafe { idle_push_due(sched) };
+
     // SAFETY: Unlock before calling schedule(), which will re-acquire.
     unsafe { sched.lock.unlock_raw(saved) };
 
@@ -12113,6 +12017,11 @@ pub unsafe fn timer_tick()
     {
         // SAFETY: cpu validated against cpu_count above; no lock held.
         unsafe { try_push_waiting_rt(cpu, level) };
+    }
+    if let Some(backlog) = push_backlog
+    {
+        // SAFETY: cpu validated against cpu_count above; no lock held.
+        unsafe { try_push_to_idle(cpu, backlog) };
     }
 
     // Run the cross-CPU load balancer with no scheduler lock held, on every
@@ -12876,6 +12785,58 @@ mod class_tests
 }
 
 #[cfg(test)]
+mod idle_next_tests
+{
+    use super::{IdleDuties, IdleNext, idle_next};
+
+    // The defect caught: a halt on a pass that left the duties for a queued
+    // thread, which another CPU took before the last check; or one with a mark
+    // or a dump left.
+    #[test]
+    fn a_halt_follows_only_a_pass_that_did_the_duties_and_left_no_work()
+    {
+        let next = |duties, owed| idle_next(duties, || false, || owed);
+        assert_eq!(next(IdleDuties::Done, false), IdleNext::Halt);
+        assert_eq!(next(IdleDuties::Left, false), IdleNext::Again);
+        assert_eq!(next(IdleDuties::Done, true), IdleNext::Again);
+    }
+
+    // The defect caught: another pass made while a thread waits to run.
+    #[test]
+    fn a_queued_thread_runs_whatever_the_pass_left()
+    {
+        let next = |duties, owed| idle_next(duties, || true, || owed);
+        assert_eq!(next(IdleDuties::Left, true), IdleNext::Run);
+        assert_eq!(next(IdleDuties::Done, false), IdleNext::Run);
+    }
+}
+
+#[cfg(test)]
+mod dump_resume_tests
+{
+    use super::{DUMP_NOT_CONTENDED, WATCHDOG_DUMP_CONTENDED_TICKS, dump_contended_since};
+
+    // The defect caught: a cut-off counted in batches, which the idle loop's
+    // back-to-back batches use up within microseconds of the first contended
+    // one; or one that is never reached.
+    #[test]
+    fn a_contended_dump_is_cut_short_by_time_not_by_tries()
+    {
+        let mut since = DUMP_NOT_CONTENDED;
+        for _ in 0..10 * WATCHDOG_DUMP_CONTENDED_TICKS
+        {
+            since = dump_contended_since(since, 500).unwrap();
+        }
+        assert_eq!(since, 500);
+        let end = 500 + WATCHDOG_DUMP_CONTENDED_TICKS;
+        assert_eq!(dump_contended_since(since, end - 1), Some(500));
+        assert_eq!(dump_contended_since(since, end), None);
+        // A batch read in between starts the time over.
+        assert_eq!(dump_contended_since(DUMP_NOT_CONTENDED, end), Some(end));
+    }
+}
+
+#[cfg(test)]
 mod all_idle_tests
 {
     use super::{AllIdleSweep, CPU_SCAN_WINDOW, all_idle_tick, sweep_window};
@@ -13173,273 +13134,22 @@ mod all_idle_tests
 }
 
 #[cfg(test)]
-mod idle_pull_tests
+mod balance_tests
 {
     use super::{
-        Backlog, CPU_SCAN_WINDOW, IdlePullMemory, IdlePullStep, IdlePullView, IdleScan,
-        LOAD_BALANCE_IMBALANCE_THRESHOLD, MAX_CPUS, PullOutcome, PullRule, ScanWindow,
-        balance_cursor_after_pull, cpu_after, empty_queue_victim, exceeds_imbalance,
-        idle_pull_step, idle_pull_tick, idle_scan, initial_scan_cursor,
+        CPU_SCAN_WINDOW, LOAD_BALANCE_IMBALANCE_THRESHOLD, MAX_CPUS, PullOutcome, PullRule,
+        ScanWindow, balance_cursor_after_pull, cpu_after, empty_queue_victim, exceeds_imbalance,
+        initial_scan_cursor, run_queue,
     };
 
-    /// A scan whose most-loaded CPU is `heaviest` and whose first CPU with a
-    /// queued thread other than its idle thread is `backlogged`, read in
-    /// backlog episode 0.
-    fn scan(heaviest: Option<(usize, u32)>, backlogged: Option<usize>) -> IdleScan
-    {
-        IdleScan {
-            heaviest,
-            backlogged: backlogged.map(bl),
-        }
-    }
-
-    /// The backlog of `cpu` in episode 0, the episode every model CPU starts in.
-    const fn bl(cpu: usize) -> Backlog
-    {
-        Backlog { cpu, episode: 0 }
-    }
-
-    /// The scan [`IdleScan::note`] folds from `(cpu, load, queued)`
-    /// samples, in order.
-    fn folded(samples: &[(usize, u32, bool)]) -> IdleScan
-    {
-        let mut scan = IdleScan::EMPTY;
-        for &(cpu, load, queued) in samples
-        {
-            scan.note(cpu, load, || queued.then_some(0), |_| false);
-        }
-        scan
-    }
-
-    /// One CPU of the model: whether its idle thread is linked (it runs
-    /// another thread), and the pinned and unpinned threads queued behind its
-    /// running one, none of which ever yields.
-    #[derive(Clone, Copy)]
-    struct Cpu
-    {
-        idle_linked: bool,
-        pinned: u32,
-        unpinned: u32,
-        /// The CPU's backlog episode (`PerCpuScheduler::backlog`).
-        episode: u32,
-    }
-
-    /// A CPU running a thread with `pinned` pinned and `unpinned` unpinned
-    /// threads queued behind it, its idle thread linked.
-    const fn busy(pinned: u32, unpinned: u32) -> Cpu
-    {
-        Cpu {
-            idle_linked: true,
-            pinned,
-            unpinned,
-            episode: 0,
-        }
-    }
-
-    /// A CPU running its idle thread with nothing queued.
-    const IDLE: Cpu = Cpu {
-        idle_linked: false,
-        pinned: 0,
-        unpinned: 0,
-        episode: 0,
-    };
-
-    /// The other CPUs as `pull_unpinned_ready` treats them: it re-checks the
-    /// rule on the source's load against the idle puller's zero, and takes an
-    /// unpinned thread or reports that there is none.
-    struct Model
-    {
-        cpus: Vec<Cpu>,
-        /// A CPU whose lock-free load reads just past the threshold while its
-        /// settled load, which the pull re-checks, does not: the transient
-        /// `schedule()` raises by counting a requeue before its dequeue.
-        raised: Option<usize>,
-        /// A CPU whose run-queue lock another CPU holds, so a pull from it
-        /// defers.
-        contended: Option<usize>,
-        /// Every pull attempted, in order.
-        pulls: Vec<(usize, PullRule)>,
-        /// The CPU a thread moved from, once one has.
-        moved_from: Option<usize>,
-        /// Whether a sibling of the idle CPU has work.
-        sibling_busy: bool,
-        /// A CPU whose queues drain and fill again between an idle CPU's
-        /// lock-free sample and its pull, so the pull's re-check reads a new
-        /// backlog episode.
-        relink_on_pull: Option<usize>,
-        /// The loads read, one per read.
-        load_reads: core::cell::Cell<usize>,
-        /// The most loads one tick read.
-        most_reads_in_a_tick: usize,
-        /// The CPUs on another NUMA node than the idle CPU.
-        other_node: Vec<bool>,
-    }
-
-    impl Model
-    {
-        fn new(cpus: &[Cpu]) -> Self
-        {
-            Self {
-                cpus: cpus.to_vec(),
-                raised: None,
-                contended: None,
-                pulls: Vec::new(),
-                moved_from: None,
-                sibling_busy: false,
-                relink_on_pull: None,
-                load_reads: core::cell::Cell::new(0),
-                most_reads_in_a_tick: 0,
-                other_node: vec![false; cpus.len()],
-            }
-        }
-
-        /// `count` CPUs, all idle but those of `busy_cpus`.
-        fn idle_but(count: usize, busy_cpus: &[(usize, Cpu)]) -> Self
-        {
-            let mut cpus = vec![IDLE; count];
-            for &(cpu, state) in busy_cpus
-            {
-                cpus[cpu] = state;
-            }
-            Self::new(&cpus)
-        }
-
-        /// Run idle ticks of `this_cpu` until a thread moves or `ticks` have
-        /// passed; the tick (counted from 1) whose pull moved one, if any.
-        fn ticks_to_pull(&mut self, this_cpu: usize, ticks: usize) -> Option<usize>
-        {
-            self.ticks_to_pull_from(this_cpu, 0, ticks)
-        }
-
-        /// As [`Self::ticks_to_pull`], with `this_cpu`'s cursor at `cursor`.
-        fn ticks_to_pull_from(
-            &mut self,
-            this_cpu: usize,
-            cursor: usize,
-            ticks: usize,
-        ) -> Option<usize>
-        {
-            let count = self.cpus.len();
-            let mut memory = IdlePullMemory {
-                candidate: None,
-                held: false,
-                cursor,
-            };
-            for tick in 1..=ticks
-            {
-                self.load_reads.set(0);
-                memory = idle_pull_tick(self, this_cpu, count, memory);
-                self.most_reads_in_a_tick = self.most_reads_in_a_tick.max(self.load_reads.get());
-                if self.moved_from.is_some()
-                {
-                    return Some(tick);
-                }
-            }
-            None
-        }
-
-        /// The load of `cpu` under its lock.
-        fn settled_load(&self, cpu: usize) -> u32
-        {
-            let c = self.cpus[cpu];
-            u32::from(c.idle_linked) + c.pinned + c.unpinned
-        }
-    }
-
-    impl IdlePullView for Model
-    {
-        fn load(&self, cpu: usize) -> u32
-        {
-            self.load_reads.set(self.load_reads.get() + 1);
-            let settled = self.settled_load(cpu);
-            if self.raised == Some(cpu)
-            {
-                settled.max(LOAD_BALANCE_IMBALANCE_THRESHOLD + 1)
-            }
-            else
-            {
-                settled
-            }
-        }
-
-        fn backlog(&self, cpu: usize) -> Option<u32>
-        {
-            let c = self.cpus[cpu];
-            (c.pinned + c.unpinned != 0).then_some(c.episode)
-        }
-
-        fn pull(&mut self, src: usize, rule: PullRule) -> PullOutcome
-        {
-            self.pulls.push((src, rule));
-            if self.relink_on_pull == Some(src)
-            {
-                self.cpus[src].episode = self.cpus[src].episode.wrapping_add(1);
-            }
-            if self.contended == Some(src)
-            {
-                return PullOutcome::Deferred;
-            }
-            if !rule.passes(self.settled_load(src), self.backlog(src), 0)
-            {
-                return PullOutcome::RuleFailed;
-            }
-            if self.cpus[src].unpinned == 0
-            {
-                return PullOutcome::NothingPullable;
-            }
-            self.cpus[src].unpinned -= 1;
-            self.moved_from = Some(src);
-            PullOutcome::Moved
-        }
-
-        fn sibling_busy(&self) -> bool
-        {
-            self.sibling_busy
-        }
-
-        fn off_node(&self, cpu: usize) -> bool
-        {
-            self.other_node[cpu]
-        }
-    }
-
-    // The defect caught: an idle CPU's pull above the threshold, or a busy
-    // CPU's empty-queue pull, taking from a CPU of another NUMA node while one
-    // of its own node is as loaded, or the node overriding a heavier load; or
-    // a tie at or below the threshold, which no pull takes at once, reading
-    // nodes.
+    // The defect caught: a busy CPU's empty-queue pull taking from a CPU of
+    // another NUMA node while one of its own node is as loaded, or the node
+    // overriding a heavier load.
     #[test]
-    fn a_tie_on_the_heaviest_load_past_the_threshold_goes_to_the_pullers_node()
+    fn a_tie_on_the_heaviest_load_goes_to_the_pullers_node()
     {
         let past = LOAD_BALANCE_IMBALANCE_THRESHOLD + 1;
         let off = [true, true, false, false];
-        let fold = |samples: &[(usize, u32)]| {
-            let mut scan = IdleScan::EMPTY;
-            for &(cpu, load) in samples
-            {
-                scan.note(cpu, load, || None, |c| off[c]);
-            }
-            scan.heaviest
-        };
-        assert_eq!(fold(&[(0, past), (1, past), (2, past)]), Some((2, past)));
-        assert_eq!(fold(&[(0, past + 1), (2, past)]), Some((0, past + 1)));
-        let mut below = IdleScan::EMPTY;
-        below.note(0, 2, || None, |_| false);
-        below.note(
-            2,
-            2,
-            || None,
-            |_| panic!("a node read for a tie below the threshold"),
-        );
-        assert_eq!(below.heaviest, Some((0, 2)));
-
-        // The tick of idle CPU 3 pulls from CPU 2, of its node.
-        let mut model = Model::idle_but(4, &[(0, busy(0, past - 1)), (2, busy(0, past - 1))]);
-        model.other_node = off.to_vec();
-        assert_eq!(model.ticks_to_pull(3, 1), Some(1));
-        assert_eq!(model.moved_from, Some(2));
-
-        // A busy CPU 3's empty-queue scan likewise.
         let window = ScanWindow::new(4, 0, Some(3));
         let loads = [past, past, past, 0];
         assert_eq!(
@@ -13451,61 +13161,6 @@ mod idle_pull_tests
             empty_queue_victim(window, |cpu| loads[cpu], |c| off[c]),
             Ok(0)
         );
-    }
-
-    // The defect caught: a backlog at or below the threshold left on its CPU
-    // for good once confirmed (the starvation of a thread queued behind a
-    // running thread that never yields), or pulled from a CPU whose queue has
-    // since drained.
-    #[test]
-    fn a_backlog_below_the_threshold_is_pulled_once_it_has_outlived_one_tick()
-    {
-        // A queued thread beside the idle thread: load 2, at the threshold.
-        let backlog = scan(Some((3, 2)), Some(3));
-        assert_eq!(
-            idle_pull_step(backlog, None, || false),
-            IdlePullStep::Remember(bl(3))
-        );
-        assert_eq!(
-            idle_pull_step(backlog, Some((bl(3), true)), || false),
-            IdlePullStep::Pull(3, PullRule::Backlog(0))
-        );
-        // The candidate drained but another CPU holds a backlog: that one is
-        // sampled afresh rather than pulled unconfirmed.
-        assert_eq!(
-            idle_pull_step(scan(Some((5, 2)), Some(5)), Some((bl(3), false)), || false),
-            IdlePullStep::Remember(bl(5))
-        );
-    }
-
-    // The defect caught: a busy CPU whose queue holds only its idle thread
-    // (load 1) taken for a backlog, so every idle CPU try-locks every busy CPU
-    // every other tick for a pull that finds nothing.
-    #[test]
-    fn a_queue_holding_only_the_idle_thread_is_no_backlog()
-    {
-        assert_eq!(
-            idle_pull_step(folded(&[(2, 1, false)]), None, || false),
-            IdlePullStep::Forget
-        );
-        // The backlogged CPU is remembered, not the more-loaded one.
-        assert_eq!(
-            idle_pull_step(folded(&[(2, 2, false), (4, 1, true)]), None, || false),
-            IdlePullStep::Remember(bl(4))
-        );
-    }
-
-    // The defect caught: a severe imbalance made to wait a tick for the
-    // confirmation sample, or pulled from the confirmed candidate instead of
-    // the CPU that is past the threshold.
-    #[test]
-    fn a_load_above_the_threshold_is_pulled_at_once()
-    {
-        let heavy = LOAD_BALANCE_IMBALANCE_THRESHOLD + 1;
-        let past = scan(Some((2, heavy)), Some(2));
-        let at_once = IdlePullStep::Pull(2, PullRule::Imbalance);
-        assert_eq!(idle_pull_step(past, None, || false), at_once);
-        assert_eq!(idle_pull_step(past, Some((bl(4), true)), || false), at_once);
     }
 
     // The defect caught: a threshold test off by one at the boundary (a pull at
@@ -13522,683 +13177,26 @@ mod idle_pull_tests
         assert!(!exceeds_imbalance(u32::MAX, u32::MAX));
     }
 
-    // The defect caught: a pull chosen on a load `schedule()` had raised for a
-    // moment (a requeue of the running thread counted before its dequeue)
-    // migrating a thread once that load has settled at a value the threshold
-    // rule fails, or a confirmed backlog refused for a load no rule asks of it.
+    // The defect caught: a busy CPU's pull chosen on a load `schedule()` had
+    // raised for a moment (a requeue of the running thread counted before its
+    // dequeue) migrating a thread once that load has settled at a value the
+    // threshold rule fails. The idle push's rule is idle_cpus' to test.
     #[test]
-    fn a_pull_re_decided_under_the_locks_applies_only_its_own_rule()
+    fn a_pull_re_decided_under_the_locks_applies_the_threshold()
     {
         let t = LOAD_BALANCE_IMBALANCE_THRESHOLD;
-        assert!(!PullRule::Imbalance.passes(t, None, 0));
-        assert!(PullRule::Imbalance.passes(t + 1, None, 0));
-        // A backlog of one queued thread beside the idle thread, load 2.
-        assert!(PullRule::Backlog(0).passes(2, Some(0), 0));
-    }
-
-    // The defect caught: an idle CPU whose pull at once the re-check refused
-    // records nothing, so a scan that keeps reading a transient load never
-    // samples the backlog behind it and the queued thread starves; or one that
-    // passes over a candidate it has confirmed.
-    #[test]
-    fn a_refused_pull_at_once_falls_back_to_the_confirmation_rule()
-    {
-        let heavy = LOAD_BALANCE_IMBALANCE_THRESHOLD + 1;
-        let past = scan(Some((2, heavy)), Some(2)).without_heaviest();
-        assert_eq!(
-            idle_pull_step(past, None, || false),
-            IdlePullStep::Remember(bl(2))
-        );
-        assert_eq!(
-            idle_pull_step(past, Some((bl(4), true)), || false),
-            IdlePullStep::Pull(4, PullRule::Backlog(0))
-        );
-    }
-
-    // The defect caught: a tick whose pull at once the re-check refused leaving
-    // that CPU out of its fallback, so a backlog there whose load the scan
-    // keeps reading raised is never recorded or pulled (the starvation the
-    // confirmation fallback closes).
-    #[test]
-    fn a_transient_past_the_threshold_does_not_hide_its_own_backlog()
-    {
-        // CPU 0: one unpinned thread and its idle thread queued, load 2, read
-        // past the threshold on every tick. CPU 1 idles.
-        let mut model = Model::new(&[busy(0, 1), IDLE]);
-        model.raised = Some(0);
-        assert_eq!(model.ticks_to_pull(1, 2), Some(2));
-        assert_eq!(
-            model.pulls,
-            vec![
-                (0, PullRule::Imbalance),
-                (0, PullRule::Imbalance),
-                (0, PullRule::Backlog(0))
-            ]
-        );
-    }
-
-    // The defect caught: a tick whose pull at once found the lock contended
-    // (as a read of a transient often does, the CPU being inside `schedule()`
-    // under its lock) leaving that CPU out of its fallback, so its own backlog
-    // is neither recorded nor kept as the candidate; or one that tries that
-    // contended lock a second time in the same tick.
-    #[test]
-    fn a_contended_transient_keeps_its_own_backlog_for_the_next_tick()
-    {
-        let mut model = Model::new(&[busy(0, 1), IDLE]);
-        model.raised = Some(0);
-        model.contended = Some(0);
-        let mut memory = IdlePullMemory {
-            candidate: None,
-            held: false,
-            cursor: 0,
-        };
-        let kept = IdlePullMemory {
-            candidate: Some(bl(0)),
-            held: false,
-            cursor: 0,
-        };
-        memory = idle_pull_tick(&mut model, 1, 2, memory);
-        assert_eq!(memory, kept);
-        memory = idle_pull_tick(&mut model, 1, 2, memory);
-        assert_eq!(memory, kept);
-        model.contended = None;
-        idle_pull_tick(&mut model, 1, 2, memory);
-        assert_eq!(model.moved_from, Some(0));
-        assert_eq!(
-            model.pulls,
-            vec![
-                (0, PullRule::Imbalance),
-                (0, PullRule::Imbalance),
-                (0, PullRule::Imbalance),
-                (0, PullRule::Backlog(0))
-            ]
-        );
-    }
-
-    // The defect caught: a pull from the confirmed candidate that a contended
-    // lock defers costing more than the two ticks the bound counts for it: the
-    // tick it defers, and one to record the candidate again.
-    #[test]
-    fn a_deferred_pull_from_the_candidate_costs_at_most_two_ticks()
-    {
-        let mut model = Model::new(&[busy(0, 1), IDLE]);
-        let mut memory = IdlePullMemory {
-            candidate: None,
-            held: false,
-            cursor: 0,
-        };
-        memory = idle_pull_tick(&mut model, 1, 2, memory);
-        model.contended = Some(0);
-        memory = idle_pull_tick(&mut model, 1, 2, memory);
-        model.contended = None;
-        memory = idle_pull_tick(&mut model, 1, 2, memory);
-        assert_eq!(memory.candidate, Some(bl(0)));
-        idle_pull_tick(&mut model, 1, 2, memory);
-        assert_eq!(model.moved_from, Some(0));
-        assert_eq!(
-            model.pulls,
-            vec![(0, PullRule::Backlog(0)), (0, PullRule::Backlog(0))]
-        );
-    }
-
-    // The defect caught: a contended pull at once from a pinned-only CPU past
-    // the threshold that keeps the idle CPU from pulling a backlog it has
-    // confirmed on another CPU in the same tick.
-    #[test]
-    fn a_contended_pinned_load_does_not_hold_back_a_confirmed_backlog()
-    {
-        let heavy = LOAD_BALANCE_IMBALANCE_THRESHOLD + 1;
-        let mut model = Model::new(&[busy(heavy, 0), busy(0, 1), IDLE]);
-        let memory = IdlePullMemory {
-            candidate: None,
-            held: false,
-            cursor: 0,
-        };
-        let memory = idle_pull_tick(&mut model, 2, 3, memory);
-        assert_eq!(memory.candidate, Some(bl(1)));
-        model.contended = Some(0);
-        idle_pull_tick(&mut model, 2, 3, memory);
-        assert_eq!(model.moved_from, Some(1));
-    }
-
-    // The defect caught: a stale candidate kept across ticks on which no CPU
-    // had a queued thread, so a later backlog is pulled without its own
-    // one-tick sample.
-    #[test]
-    fn no_queued_thread_anywhere_clears_the_candidate()
-    {
-        assert_eq!(
-            idle_pull_step(scan(None, None), Some((bl(3), false)), || false),
-            IdlePullStep::Forget
-        );
-        assert_eq!(
-            idle_pull_step(scan(None, None), None, || false),
-            IdlePullStep::Forget
-        );
-    }
-
-    // The defect caught: the scan naming a less-loaded CPU as the heaviest, or
-    // letting a later equal load displace the first; a backlog other than the
-    // first in the scan's order; or a read of the run-queue mask of a CPU with
-    // nothing linked, or of any CPU past the first backlog.
-    #[test]
-    fn the_scan_keeps_the_first_most_loaded_cpu_and_the_first_backlog()
-    {
-        let mut empty = IdleScan::EMPTY;
-        empty.note(
-            1,
-            0,
-            || panic!("the mask of an empty CPU is read"),
-            |_| false,
-        );
-        assert_eq!(empty, IdleScan::EMPTY);
-
-        let mut scan = folded(&[(0, 2, false), (1, 3, false), (2, 2, true), (3, 3, true)]);
-        scan.note(
-            4,
-            4,
-            || panic!("a mask past the first backlog is read"),
-            |_| false,
-        );
-        assert_eq!(scan.heaviest, Some((4, 4)));
-        assert_eq!(scan.backlogged, Some(bl(2)));
-    }
-
-    // The defect caught: a scan that does not start at the cursor and wrap, so
-    // a cursor moved past a CPU with nothing pullable still records that CPU
-    // first; or one that notes the idle CPU itself or the CPU it skips.
-    #[test]
-    fn the_scan_starts_at_the_cursor_and_wraps()
-    {
-        let model = Model::new(&[busy(1, 0), busy(0, 1), IDLE, busy(0, 1)]);
-        let from_three = idle_scan(&model, 2, 4, 3, None);
-        assert_eq!(from_three.backlogged, Some(bl(3)));
-        assert_eq!(from_three.heaviest, Some((3, 2)));
-        assert_eq!(idle_scan(&model, 2, 4, 3, Some(3)).backlogged, Some(bl(0)));
-        assert_eq!(idle_scan(&model, 2, 4, 2, None).backlogged, Some(bl(3)));
-        assert_eq!(idle_scan(&model, 3, 4, 3, Some(0)).backlogged, Some(bl(1)));
-    }
-
-    // The defect caught (#862): a CPU whose load stays past the threshold with
-    // only pinned threads queued is tried first every tick, and a fallback
-    // that keeps recording it as the backlog leaves a thread queued on another
-    // CPU there for as long as the pinned backlog lasts.
-    #[test]
-    fn a_pinned_load_past_the_threshold_does_not_hide_a_backlog_behind_it()
-    {
-        // CPU 0: two pinned threads and its idle thread queued, load 3. CPU 1:
-        // one unpinned thread and its idle thread queued, load 2. CPU 2 idles.
-        let mut model = Model::new(&[busy(2, 0), busy(0, 1), IDLE]);
-        assert_eq!(model.ticks_to_pull(2, 2), Some(2));
-        assert_eq!(model.moved_from, Some(1));
-    }
-
-    // The defect caught: a pinned-only backlog that the scan records first
-    // (more loaded, or first in its order) recorded again after its pull found
-    // nothing, so a backlog behind it at the same load starves.
-    #[test]
-    fn a_pinned_backlog_below_the_threshold_does_not_hide_one_behind_it()
-    {
-        let mut model = Model::new(&[busy(1, 0), busy(0, 1), IDLE]);
-        assert_eq!(model.ticks_to_pull(2, 4), Some(4));
-        assert_eq!(model.moved_from, Some(1));
-    }
-
-    // The defect caught: a bound that does not hold past one pinned-only CPU:
-    // two of them taking turns as the recorded backlog, so the one behind them
-    // is never reached. The bound is two ticks plus two per pinned-only
-    // backlog ahead of it in the cursor's order; the one whose load past the
-    // threshold makes it the heaviest adds none.
-    #[test]
-    fn a_backlog_behind_several_pinned_ones_is_pulled_within_the_bound()
-    {
-        let heavy = LOAD_BALANCE_IMBALANCE_THRESHOLD + 1;
-        let mut model = Model::new(&[busy(heavy, 0), busy(1, 0), busy(1, 0), busy(0, 1), IDLE]);
-        assert_eq!(model.ticks_to_pull(4, 2 + 2 * 2), Some(2 + 2 * 2));
-        assert_eq!(model.moved_from, Some(3));
-    }
-
-    // The defect caught: a pinned-only CPU past the threshold that is not the
-    // heaviest costing more than the two ticks of any other pinned backlog
-    // ahead of the one pulled.
-    #[test]
-    fn a_second_pinned_load_past_the_threshold_costs_two_ticks()
-    {
-        let t = LOAD_BALANCE_IMBALANCE_THRESHOLD;
-        let mut model = Model::new(&[busy(t + 2, 0), busy(t + 1, 0), busy(0, 1), IDLE]);
-        assert_eq!(model.ticks_to_pull(3, 2 + 2), Some(2 + 2));
-        assert_eq!(model.moved_from, Some(2));
-    }
-
-    // The defect caught: a pinned-only backlog that draws more try-lock
-    // attempts than the documented cost: past the threshold, one per idle tick;
-    // at or below it, one every two ticks.
-    #[test]
-    fn a_lone_pinned_backlog_draws_the_documented_attempts()
-    {
-        let heavy = LOAD_BALANCE_IMBALANCE_THRESHOLD + 1;
-        let mut past = Model::new(&[busy(heavy, 0), IDLE]);
-        assert_eq!(past.ticks_to_pull(1, 10), None);
-        assert_eq!(past.pulls.len(), 10);
-        assert!(past.pulls.iter().all(|&p| p == (0, PullRule::Imbalance)));
-
-        let mut below = Model::new(&[busy(1, 0), IDLE]);
-        assert_eq!(below.ticks_to_pull(1, 10), None);
-        assert_eq!(below.pulls, vec![(0, PullRule::Backlog(0)); 5]);
-    }
-
-    // The defect caught: an idle pull that moves a thread but leaves its
-    // candidate recorded, or moves its cursor, so the next idle stretch starts
-    // from a stale sample.
-    #[test]
-    fn a_pull_that_moves_a_thread_clears_the_candidate_and_keeps_the_cursor()
-    {
-        let mut model = Model::new(&[IDLE, busy(0, 1), IDLE]);
-        let memory = IdlePullMemory {
-            candidate: Some(bl(1)),
-            held: false,
-            cursor: 2,
-        };
-        assert_eq!(
-            idle_pull_tick(&mut model, 0, 3, memory),
-            IdlePullMemory {
-                candidate: None,
-                held: false,
-                cursor: 2,
-            }
-        );
-        assert_eq!(model.pulls, vec![(1, PullRule::Backlog(0))]);
-    }
-    // The defect caught: an idle CPU whose sibling has work pulling a
-    // confirmed backlog as soon as one whose core is idle would (no core
-    // spread), holding it more than once (the bound of
-    // core/kernel/docs/scheduler.md § Load Balancing broken), or calling the
-    // sibling check when no candidate is confirmed.
-    #[test]
-    fn a_busy_sibling_holds_a_confirmed_backlog_one_tick()
-    {
-        let mut spread = Model::new(&[busy(0, 1), IDLE]);
-        spread.sibling_busy = true;
-        assert_eq!(spread.ticks_to_pull(1, 3), Some(3));
-        assert_eq!(spread.pulls, vec![(0, PullRule::Backlog(0))]);
-
-        let backlog = scan(None, Some(2));
-        assert_eq!(
-            idle_pull_step(backlog, Some((bl(2), false)), || panic!("checked")),
-            IdlePullStep::Remember(bl(2))
-        );
-        assert_eq!(
-            idle_pull_step(backlog, Some((bl(2), true)), || true),
-            IdlePullStep::Hold(bl(2))
-        );
-    }
-
-    // The defect caught: a hold that delays a pull above the threshold, which
-    // is not a tie between idle CPUs (several threads wait on one CPU).
-    #[test]
-    fn a_busy_sibling_does_not_hold_an_imbalance()
-    {
-        let heavy = LOAD_BALANCE_IMBALANCE_THRESHOLD + 1;
-        let mut model = Model::new(&[busy(0, heavy), IDLE]);
-        model.sibling_busy = true;
-        assert_eq!(model.ticks_to_pull(1, 1), Some(1));
-        assert_eq!(model.pulls, vec![(0, PullRule::Imbalance)]);
-    }
-
-    // The defect caught: the hold breaking the bound's arithmetic for a CPU
-    // with a busy sibling, 3 + 3k ticks with k pinned-only backlogs ahead, or
-    // drawing more than one try-lock attempt every three ticks from a lone
-    // pinned backlog.
-    #[test]
-    fn a_busy_sibling_keeps_the_held_bound_and_attempt_rate()
-    {
-        let mut model = Model::new(&[busy(1, 0), busy(0, 1), IDLE]);
-        model.sibling_busy = true;
-        assert_eq!(model.ticks_to_pull(2, 3 + 3), Some(3 + 3));
-        assert_eq!(model.moved_from, Some(1));
-
-        let mut below = Model::new(&[busy(1, 0), IDLE]);
-        below.sibling_busy = true;
-        assert_eq!(below.ticks_to_pull(1, 9), None);
-        assert_eq!(below.pulls, vec![(0, PullRule::Backlog(0)); 3]);
-    }
-
-    // The defect caught: a held candidate whose backlog clears kept held, so a
-    // later backlog on another CPU is pulled without its own confirmation.
-    #[test]
-    fn a_held_candidate_that_clears_is_forgotten()
-    {
-        let mut model = Model::new(&[busy(0, 1), IDLE]);
-        model.sibling_busy = true;
-        let mut memory = IdlePullMemory {
-            candidate: None,
-            held: false,
-            cursor: 0,
-        };
-        memory = idle_pull_tick(&mut model, 1, 2, memory);
-        memory = idle_pull_tick(&mut model, 1, 2, memory);
-        assert!(memory.held);
-        model.cpus[0].unpinned = 0;
-        memory = idle_pull_tick(&mut model, 1, 2, memory);
-        assert_eq!(
-            memory,
-            IdlePullMemory {
-                candidate: None,
-                held: false,
-                cursor: 1,
-            }
-        );
-        assert_eq!(model.pulls, Vec::<(usize, PullRule)>::new());
-    }
-
-    // The defect caught (#1557): a ping-pong pair's queueings, each far
-    // shorter than a tick, read by two idle ticks as one backlog that
-    // outlived the tick, so an idle CPU pulls the pair apart and every round
-    // trip then pays two wakes of a halted CPU. A backlog that drains and
-    // forms again between two ticks is a new episode, recorded afresh and
-    // never pulled; this is the documented loss of a sub-tick backlog to wake
-    // placement (core/kernel/docs/scheduler.md § Load Balancing).
-    #[test]
-    fn a_backlog_that_drains_and_forms_again_between_ticks_is_not_pulled()
-    {
-        let mut model = Model::new(&[busy(0, 1), IDLE]);
-        let mut memory = IdlePullMemory {
-            candidate: None,
-            held: false,
-            cursor: 0,
-        };
-        for tick in 1..=10u32
+        for dst in [run_queue::Puller::Idle, run_queue::Puller::Busy]
         {
-            memory = idle_pull_tick(&mut model, 1, 2, memory);
-            model.cpus[0].episode = tick;
+            assert!(!PullRule::Imbalance.passes(t, 0, dst));
+            assert!(PullRule::Imbalance.passes(t + 1, 0, dst));
         }
-        assert_eq!(model.moved_from, None);
-        assert_eq!(model.pulls, Vec::<(usize, PullRule)>::new());
     }
 
-    // The defect caught: a backlog pull that takes a thread from a queue that
-    // drained and formed again since the idle CPU recorded it, whether the
-    // break falls before the next tick's lock-free sample (the tick records
-    // the new episode afresh) or between that sample and the pull under the
-    // source's lock (the re-check refuses it): the sub-tick backlog the
-    // episode exists to leave in place.
-    #[test]
-    fn a_backlog_pull_is_refused_under_the_lock_once_its_episode_has_ended()
-    {
-        assert!(PullRule::Backlog(7).passes(2, Some(7), 0));
-        assert!(!PullRule::Backlog(7).passes(2, Some(8), 0));
-        assert!(!PullRule::Backlog(7).passes(1, None, 0));
-
-        let mut model = Model::new(&[busy(0, 1), IDLE]);
-        let memory = IdlePullMemory {
-            candidate: Some(bl(0)),
-            held: false,
-            cursor: 0,
-        };
-        model.cpus[0].episode = 1;
-        let next = idle_pull_tick(&mut model, 1, 2, memory);
-        assert_eq!(model.moved_from, None);
-        assert_eq!(
-            next,
-            IdlePullMemory {
-                candidate: Some(Backlog { cpu: 0, episode: 1 }),
-                held: false,
-                cursor: 1,
-            }
-        );
-
-        // Confirmed lock-free, broken by the time the pull holds the lock.
-        let mut model = Model::new(&[IDLE, busy(0, 1), IDLE]);
-        model.relink_on_pull = Some(1);
-        let memory = IdlePullMemory {
-            candidate: Some(bl(1)),
-            held: false,
-            cursor: 0,
-        };
-        let next = idle_pull_tick(&mut model, 0, 3, memory);
-        assert_eq!(model.moved_from, None);
-        assert_eq!(model.pulls, vec![(1, PullRule::Backlog(0))]);
-        assert_eq!(
-            next,
-            IdlePullMemory {
-                candidate: None,
-                held: false,
-                cursor: 2,
-            }
-        );
-    }
-
-    // The defect caught: a CPU whose queues drain and fill again within every
-    // tick, recorded afresh as the candidate on every tick, hiding a backlog
-    // behind it in the scan's order for good, so a thread queued behind one
-    // that never yields starves while a CPU idles. Each such CPU ahead costs
-    // at most two ticks (core/kernel/docs/scheduler.md § Load Balancing).
-    #[test]
-    fn a_backlog_that_keeps_breaking_does_not_hide_one_behind_it()
-    {
-        // CPU 0 holds a ping-pong pair, CPU 1 a thread queued behind one that
-        // never yields; CPU 2 idles.
-        let mut model = Model::new(&[busy(0, 1), busy(0, 1), IDLE]);
-        let mut memory = IdlePullMemory {
-            candidate: None,
-            held: false,
-            cursor: 0,
-        };
-        let mut pulled_at = None;
-        for tick in 1..=6u32
-        {
-            memory = idle_pull_tick(&mut model, 2, 3, memory);
-            if model.moved_from.is_some()
-            {
-                pulled_at = Some(tick);
-                break;
-            }
-            model.cpus[0].episode = tick;
-        }
-        assert_eq!(model.moved_from, Some(1));
-        assert!(pulled_at.is_some_and(|tick| tick <= 2 + 2));
-    }
-
-    // The defect caught: a broken candidate moving the cursor past its CPU
-    // while the backlog recorded in the same tick lay before that CPU, so the
-    // next refusal moved the cursor back and the same breaking backlog was
-    // passed twice in one pass, past the 2 + 2r bound.
-    #[test]
-    fn the_cursor_passes_each_breaking_backlog_once_per_pass()
-    {
-        // CPU 0 idles with its cursor at 2; CPU 1 holds a thread queued behind
-        // one that never yields. CPU 2 is sampled empty at the first tick and
-        // CPU 3 queued; both then form new backlogs before the second, and
-        // every pull from either finds a later episode under its lock.
-        let mut model = Model::new(&[IDLE, busy(0, 1), IDLE, busy(0, 1)]);
-        let mut memory = IdlePullMemory {
-            candidate: None,
-            held: false,
-            cursor: 2,
-        };
-        let mut pulled_at = None;
-        for tick in 1..=8u32
-        {
-            model.relink_on_pull = memory
-                .candidate
-                .map(|backlog| backlog.cpu)
-                .filter(|&cpu| cpu >= 2);
-            memory = idle_pull_tick(&mut model, 0, 4, memory);
-            if model.moved_from.is_some()
-            {
-                pulled_at = Some(tick);
-                break;
-            }
-            if tick == 1
-            {
-                model.cpus[2] = Cpu {
-                    episode: 1,
-                    ..busy(0, 1)
-                };
-                model.cpus[3].episode = 1;
-            }
-        }
-        assert_eq!(model.moved_from, Some(1));
-        assert!(pulled_at.is_some_and(|tick| tick <= 2 + 2 * 2));
-    }
-
-    // The defect caught: the only thread queued behind one that never yields,
-    // its level changed between every two idle ticks, never pulled: the
-    // priority change's move started a new backlog episode, so every
-    // confirmation found the backlog broken (#1565).
-    #[test]
-    fn a_queued_thread_whose_level_changes_every_tick_is_still_pulled()
-    {
-        use super::run_queue::PerCpuScheduler;
-        use super::thread::{TCB_MAGIC, ThreadControlBlock};
-        use super::{IDLE_PRIORITY, RT_PRIORITY_MIN};
-
-        /// A zeroed, unlinked TCB.
-        fn tcb() -> Box<ThreadControlBlock>
-        {
-            // SAFETY: the run queue reads only `run_queue_next`, `queued_on`,
-            // `last_enqueue`, `ipc_state`, `resident_cpu`, `thread_id` and
-            // `magic`; every other field stays zero/null, and the debug-only
-            // `last_enqueue` zeroes to `None` through its niche.
-            let mut tcb: ThreadControlBlock = unsafe { core::mem::zeroed() };
-            tcb.magic = TCB_MAGIC;
-            tcb.queued_on = core::sync::atomic::AtomicI16::new(-1);
-            Box::new(tcb)
-        }
-
-        // CPU 1's queues: its idle thread linked (it runs a thread that never
-        // yields) and one queued thread, whose level a priority change moves
-        // between a fair and an RT level after every idle tick of CPU 0.
-        let sched = PerCpuScheduler::new();
-        let mut idle = tcb();
-        let mut queued = tcb();
-        let p_idle = &raw mut *idle;
-        let p_queued = &raw mut *queued;
-        sched.set_idle(p_idle);
-        // SAFETY: single-threaded test, which owns `sched`; p_idle is a live box.
-        assert!(unsafe { sched.enqueue(p_idle, IDLE_PRIORITY) });
-        let mut levels = [syscall::PRIORITY_MIN, RT_PRIORITY_MIN];
-        // SAFETY: as above; p_queued is a live box.
-        assert!(unsafe { sched.enqueue(p_queued, levels[0]) });
-
-        let mut model = Model::new(&[IDLE, busy(0, 1)]);
-        let mut memory = IdlePullMemory {
-            candidate: None,
-            held: false,
-            cursor: 0,
-        };
-        let mut pulled_at = None;
-        for tick in 1..=6u32
-        {
-            model.cpus[1].episode = sched.backlog().unwrap();
-            memory = idle_pull_tick(&mut model, 0, 2, memory);
-            if model.moved_from.is_some()
-            {
-                pulled_at = Some(tick);
-                break;
-            }
-            // `fair::change_level`'s move on the same CPU.
-            // SAFETY: as above.
-            assert!(unsafe { sched.relink(p_queued, levels[0], levels[1]) });
-            levels.swap(0, 1);
-        }
-        assert_eq!(model.moved_from, Some(1));
-        assert!(pulled_at.is_some_and(|tick| tick <= 2));
-    }
-
-    /// CPU counts at and past the window's edge, where an idle CPU's window
-    /// holds every other CPU (`CPU_SCAN_WINDOW + 1`) and where it narrows.
-    const WINDOWED_COUNTS: [usize; 3] = [
-        CPU_SCAN_WINDOW + 1,
-        CPU_SCAN_WINDOW + 2,
-        3 * CPU_SCAN_WINDOW + 7,
-    ];
-
-    /// Cursors to start an idle CPU at: the first CPU, `this_cpu` itself, and
-    /// the CPUs at and after `target`, the last of which reads `target` last.
+    /// Cursors to start a CPU at: the first CPU, `this_cpu` itself, and the
+    /// CPUs at and after `target`, the last of which reads `target` last.
     fn cursors(count: usize, this_cpu: usize, target: usize) -> [usize; 4]
     {
         [0, this_cpu, target, cpu_after(target, count)]
-    }
-
-    // The defect caught: an idle tick that reads every other CPU, so its cost
-    // grows with the CPU count, or a tick that finds no backlog in its window
-    // and keeps its cursor, so a backlog past the window is never recorded.
-    // The bound of core/kernel/docs/scheduler.md § Load Balancing: two ticks,
-    // plus one per window read ahead of the backlog's,
-    // ceil((n - 1) / CPU_SCAN_WINDOW) - 1 at most.
-    #[test]
-    fn a_lone_backlog_past_the_window_is_pulled_within_one_tick_per_window()
-    {
-        for count in WINDOWED_COUNTS
-        {
-            let bound = 2 + (count - 1).div_ceil(CPU_SCAN_WINDOW) - 1;
-            for this_cpu in [0, count / 2, count - 1]
-            {
-                for target in [0, 1, count / 3, count - 2, count - 1]
-                {
-                    if target == this_cpu
-                    {
-                        continue;
-                    }
-                    for cursor in cursors(count, this_cpu, target)
-                    {
-                        let mut model = Model::idle_but(count, &[(target, busy(0, 1))]);
-                        let ticks = model.ticks_to_pull_from(this_cpu, cursor, bound);
-                        let case = format!("n={count} cpu={this_cpu} at={target} from={cursor}");
-                        assert!(ticks.is_some(), "{case}");
-                        assert_eq!(model.moved_from, Some(target), "{case}");
-                        assert!(model.most_reads_in_a_tick <= CPU_SCAN_WINDOW, "{case}");
-                    }
-                }
-            }
-        }
-    }
-
-    // The defect caught: a load past the threshold outside an idle CPU's
-    // window left for good, or found later than one tick per window.
-    #[test]
-    fn a_lone_imbalance_past_the_window_is_pulled_within_one_tick_per_window()
-    {
-        let heavy = busy(LOAD_BALANCE_IMBALANCE_THRESHOLD, 1);
-        for count in WINDOWED_COUNTS
-        {
-            let bound = (count - 1).div_ceil(CPU_SCAN_WINDOW);
-            for this_cpu in [0, count - 1]
-            {
-                for target in [count / 3, count - 2]
-                {
-                    for cursor in cursors(count, this_cpu, target)
-                    {
-                        let mut model = Model::idle_but(count, &[(target, heavy)]);
-                        let case = format!("n={count} cpu={this_cpu} at={target} from={cursor}");
-                        assert!(
-                            model.ticks_to_pull_from(this_cpu, cursor, bound).is_some(),
-                            "{case}"
-                        );
-                        assert_eq!(model.moved_from, Some(target), "{case}");
-                    }
-                }
-            }
-        }
-    }
-
-    // The defect caught: an idle CPU in a boot whose window holds every other
-    // CPU moving its cursor on a tick that found nothing, which reorders its
-    // scan (and so the CPU its ties go to) from the order the bound counts.
-    #[test]
-    fn a_tick_that_finds_nothing_keeps_the_cursor_when_the_window_holds_every_cpu()
-    {
-        let count = CPU_SCAN_WINDOW + 1;
-        let mut model = Model::idle_but(count, &[]);
-        let memory = IdlePullMemory {
-            candidate: None,
-            held: false,
-            cursor: 5,
-        };
-        assert_eq!(idle_pull_tick(&mut model, 4, count, memory), memory);
-        assert_eq!(model.load_reads.get(), count - 1);
     }
 
     // The defect caught: a busy CPU with an empty queue whose scan reads every
@@ -14254,6 +13252,7 @@ mod idle_pull_tests
             }
         }
     }
+
     // The defect caught: a busy CPU whose empty-queue scan picks, at every
     // tick, a CPU past the threshold with nothing pullable on it, its cursor
     // kept on that window or moved past CPUs it did not take, so a pullable

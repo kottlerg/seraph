@@ -11,15 +11,21 @@
 //! syscall it is blocked in returns `Interrupted`, unless it is a call, which
 //! the upcall waits for, as it waits for a fault in delivery. The delivery then
 //! suspends the thread until a handler answers. While it is queued on the
-//! endpoint, the thread's registers read ([`Suspended`]); once svctest
-//! received it, they can be written too ([`Suspender::redirect`]).
+//! endpoint, the thread's registers read ([`Suspended::await_delivered`]); once
+//! svctest received it, they can be written too ([`Suspender::redirect`]).
+//!
+//! What a failure needs can be what a phase holds: logd, or the driver of the
+//! disk. The failure hooks therefore let every held thread run on before they
+//! log or write anything ([`release_all`]).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use ipc::bootstrap::thread_cap_death;
 use ipc::{IpcMessage, procmgr_labels};
 use syscall_abi::{
     CAP_INFO_THREAD_UPCALL, FAULT_CLASS_UPCALL, FAULT_KIND_UPCALL, FAULT_LABEL, FAULT_REPLY_RESUME,
-    THREAD_REGS_FAULT, THREAD_UPCALL_PENDING, UPCALL_ANY_INSTRUCTION,
+    THREAD_REGS_FAULT, THREAD_UPCALL_IN_CALL, THREAD_UPCALL_PENDING, UPCALL_ANY_INSTRUCTION,
 };
 
 use crate::arch::current::{IP_OFFSET, REGS_SIZE};
@@ -42,6 +48,39 @@ const UNMAPPED_IP: u64 = 0;
 /// The registers of a thread, as `SYS_THREAD_READ_REGS` reads them.
 pub type Regs = [u8; REGS_SIZE];
 
+/// How many [`Suspender`]s can live at once.
+const SUSPENDERS_MAX: usize = 8;
+
+/// The endpoint of each living [`Suspender`], 0 for a free place.
+static ENDPOINTS: [AtomicU64; SUSPENDERS_MAX] = [const { AtomicU64::new(0) }; SUSPENDERS_MAX];
+
+/// Put `to` in the first place of [`ENDPOINTS`] that holds `from`; `false` when
+/// none does.
+fn replace(from: u64, to: u64) -> bool
+{
+    ENDPOINTS.iter().any(|place| {
+        place
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    })
+}
+
+/// Let every thread held in a delivery queued on a [`Suspender`]'s endpoint run
+/// on, and every upcall still pending come to nothing, by deleting the
+/// endpoints. For a run that has failed: a phase that goes on holds nothing
+/// afterwards. Allocates nothing and does not wait.
+pub fn release_all()
+{
+    for place in &ENDPOINTS
+    {
+        let endpoint = place.swap(0, Ordering::AcqRel);
+        if endpoint != 0
+        {
+            let _ = syscall::cap_delete(endpoint);
+        }
+    }
+}
+
 /// An endpoint the upcalls of threads are delivered to. Dropping it deletes
 /// the endpoint, which ends each delivery queued on it, and the thread of each
 /// runs on at its registers.
@@ -58,6 +97,10 @@ impl Suspender
     {
         let endpoint = std::os::seraph::create_endpoint()
             .unwrap_or_else(|| panic!("{what}: creating an upcall endpoint"));
+        assert!(
+            replace(0, endpoint),
+            "{what}: more than {SUSPENDERS_MAX} suspenders live"
+        );
         let send = syscall::cap_derive_badge(endpoint, syscall::RIGHTS_EP_SEND, DEBUGGER_BADGE)
             .unwrap_or_else(|e| panic!("{what}: an upcall SEND ({e})"));
         Self { endpoint, send }
@@ -74,9 +117,15 @@ impl Suspender
     /// Post `thread` the upcall that suspends it, delivered to this endpoint.
     fn post(&self, thread: u64, what: &str)
     {
-        self.bind(thread, what);
-        syscall::thread_post_upcall(thread, 0, UPCALL_ANY_INSTRUCTION)
+        self.try_post(thread)
             .unwrap_or_else(|e| panic!("{what}: posting a thread an upcall ({e})"));
+    }
+
+    /// [`Self::post`], or the error of a thread that takes no upcall.
+    fn try_post(&self, thread: u64) -> Result<(), i64>
+    {
+        syscall::thread_set_fault_handler(thread, self.send, FAULT_CLASS_UPCALL)?;
+        syscall::thread_post_upcall(thread, 0, UPCALL_ANY_INSTRUCTION)
     }
 
     /// Suspend `thread` and write to it the registers `edit` makes of its
@@ -146,7 +195,11 @@ impl Drop for Suspender
     fn drop(&mut self)
     {
         let _ = syscall::cap_delete(self.send);
-        let _ = syscall::cap_delete(self.endpoint);
+        // Unless a failure took it first ([`release_all`]).
+        if replace(self.endpoint, 0)
+        {
+            let _ = syscall::cap_delete(self.endpoint);
+        }
     }
 }
 
@@ -167,8 +220,12 @@ pub fn set_word(regs: &mut Regs, offset: usize, value: u64, what: &str)
 
 /// Threads that run no instruction until this is dropped, each suspended in an
 /// upcall's delivery that no thread received, so this thread stays free to
-/// receive. A thread that waited in a blocking syscall returns from it,
-/// `Interrupted`, when it runs on.
+/// receive. A thread that waited in a blocking syscall other than a call
+/// returns from it, `Interrupted`, when it runs on. One in a call stays in it,
+/// its upcall pending, until the call returns, and is suspended there; a call
+/// to a thread that is itself suspended returns only once this is dropped. A
+/// thread that ended, before or after its upcall was posted, counts as one of
+/// them: a service can have threads that come and go.
 pub struct Suspended
 {
     threads: Vec<u64>,
@@ -179,7 +236,7 @@ pub struct Suspended
 impl Suspended
 {
     /// Suspend `threads`, whose caps the caller keeps. `what` names the phase
-    /// and the process in a failure, which leaves none of them suspended.
+    /// and the process in a failure.
     pub fn new(threads: &[u64], what: &str) -> Self
     {
         let suspended = Self {
@@ -188,13 +245,31 @@ impl Suspended
         };
         for &thread in threads
         {
-            suspended.suspender.post(thread, what);
+            if let Err(e) = suspended.suspender.try_post(thread)
+            {
+                assert!(
+                    thread_cap_death(thread).is_some(),
+                    "{what}: posting a thread an upcall ({e})"
+                );
+            }
         }
         for &thread in threads
         {
-            await_suspended(thread, what);
+            await_held(thread, what, is_suspended);
         }
         suspended
+    }
+
+    /// Wait until each of the threads is in its upcall's delivery, where its
+    /// registers read as those of a thread at a fault. One in a call gets there
+    /// at the call's return, so its server must be able to answer. A thread that
+    /// ended never does.
+    pub fn await_delivered(&self, what: &str)
+    {
+        for &thread in &self.threads
+        {
+            await_held(thread, what, is_delivered);
+        }
     }
 }
 
@@ -209,24 +284,35 @@ impl Drop for Suspended
     }
 }
 
-/// Wait until `thread` is suspended in the delivery of the upcall posted to
-/// it: the delivery takes the pending upcall, and the thread then reads as
-/// held at a fault. While the upcall pends, a thread that reads so is at a
-/// fault of its own.
-fn await_suspended(thread: u64, what: &str)
+/// Whether `thread`, posted an upcall, is in its delivery: the delivery takes
+/// the pending upcall, and the thread then reads as held at a fault. While the
+/// upcall pends, a thread that reads so is at a fault of its own.
+fn is_delivered(thread: u64) -> bool
+{
+    let mut word = [0u8; 8];
+    syscall::cap_info(thread, CAP_INFO_THREAD_UPCALL)
+        .is_ok_and(|flags| flags & THREAD_UPCALL_PENDING == 0)
+        && syscall::thread_read_regs(thread, 0, &mut word)
+            .is_ok_and(|read| read.held == THREAD_REGS_FAULT)
+}
+
+/// Whether `thread`, posted an upcall, runs no instruction before a handler
+/// answers: it is in the delivery, or in a call with the upcall pending, which
+/// the call's return delivers, or it ended.
+fn is_suspended(thread: u64) -> bool
+{
+    let in_call = THREAD_UPCALL_IN_CALL | THREAD_UPCALL_PENDING;
+    syscall::cap_info(thread, CAP_INFO_THREAD_UPCALL).is_ok_and(|flags| flags & in_call == in_call)
+        || is_delivered(thread)
+        || thread_cap_death(thread).is_some()
+}
+
+/// Wait until `held` holds of `thread`.
+fn await_held(thread: u64, what: &str, held: fn(u64) -> bool)
 {
     let start = Instant::now();
-    let mut word = [0u8; 8];
-    loop
+    while !held(thread)
     {
-        let taken = syscall::cap_info(thread, CAP_INFO_THREAD_UPCALL)
-            .is_ok_and(|flags| flags & THREAD_UPCALL_PENDING == 0);
-        if taken
-            && syscall::thread_read_regs(thread, 0, &mut word)
-                .is_ok_and(|read| read.held == THREAD_REGS_FAULT)
-        {
-            return;
-        }
         assert!(
             start.elapsed() < DELIVERY_TIMEOUT,
             "{what}: a thread was not suspended within {DELIVERY_TIMEOUT:?}"

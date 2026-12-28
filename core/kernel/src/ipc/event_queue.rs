@@ -544,10 +544,11 @@ pub unsafe fn event_queue_recv(
 /// ([`detach_dying_source`](crate::ipc::wait_set::detach_dying_source)), and
 /// wake every thread blocked on it with its park stamped
 /// [`PARK_DISPOSITION_INTERRUPTED`], so its `SYS_EVENT_RECV` returns
-/// `Interrupted`.
+/// `Interrupted`. A call wakes one batch of them, and returns whether one is
+/// left.
 ///
-/// Called from `dealloc_object` when the `EventQueue` cap's ref count
-/// hits zero. The ring buffer lives inline in the surrounding retype
+/// Called by the teardown of an `EventQueue` whose last reference is gone, until
+/// none is left. The ring buffer lives inline in the surrounding retype
 /// slot and is reclaimed by the caller via `retype_free`; there is
 /// nothing for this function to deallocate.
 ///
@@ -557,8 +558,8 @@ pub unsafe fn event_queue_recv(
 /// `eq` must be a valid pointer to a live `EventQueueState` whose last
 /// reference is gone. Acquires `eq.lock`
 /// internally to claim the waiters; the caller MUST NOT hold it, or any other
-/// lock, and may take interrupts (the drain opens interrupt windows).
-pub unsafe fn event_queue_drop(eq: *mut EventQueueState)
+/// lock.
+pub unsafe fn event_queue_drop(eq: *mut EventQueueState) -> bool
 {
     // Claim every waiter under eq.lock, as event_queue_post claims (#160),
     // and, as a multi-waiter drain, wake it under the lock too, a batch at a
@@ -569,21 +570,21 @@ pub unsafe fn event_queue_drop(eq: *mut EventQueueState)
     // through, so no waiter joins meanwhile.
     // SAFETY: eq is a valid pointer (contract).
     let lock = unsafe { &(*eq).header.lock };
-    // SAFETY: the returned flags are passed, through the drain, to the
-    // unlock_raw below.
-    let mut saved = unsafe { lock.lock_raw() };
+    // SAFETY: the returned flags are passed to the unlock_raw below.
+    let saved = unsafe { lock.lock_raw() };
     // SAFETY: eq is live until the caller's free, its last reference gone;
-    // eq.lock is held, and no other lock.
+    // eq.lock is held, and no other lock. A later batch finds no set left.
     unsafe {
         crate::ipc::wait_set::detach_dying_source(Source::of(eq));
     }
     // SAFETY: eq is valid (contract).
     let waiters = unsafe { &raw mut (*eq).header.waiters };
-    // SAFETY: eq.lock held with flags `saved`, and no other lock; eq is live
-    // until the caller's free, and the caller may take interrupts.
-    unsafe { crate::ipc::interrupt_all_waiters(waiters, lock, &mut saved) };
-    // SAFETY: `saved` is the flags of the drain's last hold of this lock.
+    // SAFETY: eq.lock is held, and no other lock; eq is live until the
+    // caller's free.
+    let left = unsafe { crate::ipc::interrupt_waiters_batch(waiters) };
+    // SAFETY: `saved` is this hold's flags.
     unsafe { lock.unlock_raw(saved) };
+    left
 }
 
 #[cfg(test)]

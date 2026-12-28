@@ -151,6 +151,12 @@ pub const fn retype_bytes_for(cpu_count: usize) -> u64
     FIXED_BYTES.saturating_add(recv_park_hint_bytes(cpu_count)) as u64
 }
 
+// An endpoint's teardown clears its slot in one step (`cap::object::free_source`).
+const _: () = assert!(
+    retype_bytes_for(crate::sched::MAX_CPUS) <= crate::mm::PAGE_SIZE as u64,
+    "an endpoint takes more than a page"
+);
+
 /// This boot's raw retype debit of one endpoint, [`retype_bytes_for`] the
 /// boot CPU count: what `SYS_CAP_CREATE` debits and its reclaim
 /// credits back, and `SYS_SYSTEM_INFO` reports as `EndpointRetypeBytes`.
@@ -1606,7 +1612,7 @@ pub unsafe fn endpoint_reply(server: *mut ThreadControlBlock) -> Option<*mut Thr
         return None;
     }
     // CAS-claim the reply slot: `cancel_ipc_block` and the
-    // `dealloc_object_one(Thread)` client and server arms CAS this slot
+    // `dealloc_object(Thread)` client and server arms CAS this slot
     // independently of `ep.lock`. A plain load+store would let one of
     // them clear `reply_tcb` between our load and store while we still
     // proceed to wake `caller` — yielding two `enqueue_and_wake` calls
@@ -1890,9 +1896,10 @@ unsafe fn has_waiter_locked(ep: *mut EndpointState) -> bool
 /// ([`RecvQueue::wait_transits`]), so the endpoint's dealloc frees nothing an
 /// evicting CPU still reaches.
 ///
-/// Run by [`end_receives`], by the reaper for an endpoint handed to it, and by the
-/// endpoint's dealloc ([`endpoint_drop`]), where no slot names the endpoint,
-/// so none with the Receive right does.
+/// Run by [`end_receives`] and by the endpoint's dealloc ([`endpoint_drop`]),
+/// where no slot names the endpoint, so none with the Receive right does; the
+/// reaper, for an endpoint handed to it, and a dying `CSpace`'s release of its
+/// slots make the batches themselves.
 ///
 /// Each waiter is popped from its queue under `ep.lock` (its episode claim),
 /// pinned (`wake_in_flight = 1`, the #160 discipline, so a
@@ -1901,8 +1908,8 @@ unsafe fn has_waiter_locked(ep: *mut EndpointState) -> bool
 /// the TCB under it), stamped, and woken, all in one hold of the lock, as
 /// core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 5 allows.
 /// The drain holds the lock for [`super::DRAIN_BATCH_WAITERS`] waiters at a
-/// time and opens an interrupt window between batches
-/// ([`super::drain_in_batches`]): the waiters it has not reached stay queued
+/// time ([`release_waiters_batch`]) and opens an interrupt window between
+/// batches: the waiters it has not reached stay queued
 /// and unclaimed meanwhile, so a canceller, a timed park's expiry or the
 /// waiter's own dealloc claims one by its usual removal under `ep.lock`, and
 /// no thread joins either queue, since a call or a receive reads
@@ -1920,45 +1927,20 @@ unsafe fn has_waiter_locked(ep: *mut EndpointState) -> bool
 /// taken.
 pub unsafe fn release_waiters(ep: *mut EndpointState)
 {
-    // SAFETY: ep is live (contract).
-    let lock = unsafe { &(*ep).header.lock };
-    // SAFETY: the flags go to the drain, which releases the lock.
-    let saved = unsafe { lock.lock_raw() };
-    // SAFETY: the caller's contract; ep.lock is held with flags `saved`.
-    unsafe { release_waiters_locked(ep, saved) };
-}
-
-/// Tear down `ep`, whose last reference is gone: detach it from the wait set
-/// that holds it, if any
-/// ([`detach_dying_source`](crate::ipc::wait_set::detach_dying_source)), and
-/// release every waiter ([`release_waiters`]), the detach in the drain's first
-/// hold of `ep.lock`. The caller, the `Endpoint` arm of
-/// `cap::object::dealloc_object_one`, frees the endpoint afterwards.
-///
-/// # Safety
-/// As for [`release_waiters`], and the endpoint's last reference is gone.
-pub unsafe fn endpoint_drop(ep: *mut EndpointState)
-{
-    // SAFETY: ep is live (contract).
-    let lock = unsafe { &(*ep).header.lock };
-    // SAFETY: the flags go to the drain, which releases the lock.
-    let saved = unsafe { lock.lock_raw() };
-    // SAFETY: ep is live until the caller's free, its last reference gone;
-    // ep.lock is held, and no other lock.
-    unsafe {
-        crate::ipc::wait_set::detach_dying_source(Source::of(ep));
+    // SAFETY: the caller's contract, which holds until every batch is made.
+    while unsafe { release_waiters_batch(ep) }
+    {
+        crate::cap::object::interrupt_window();
     }
-    // SAFETY: the caller's contract; ep.lock is held with flags `saved`.
-    unsafe { release_waiters_locked(ep, saved) };
 }
 
-/// The drain of [`release_waiters`], from its first hold of `ep.lock`, which
-/// it releases.
+/// Release one batch of the waiters of `ep`, as [`release_waiters`] says, in
+/// one hold of `ep.lock`; returns whether one may be left. The batch that
+/// leaves none waits out the transits.
 ///
 /// # Safety
-/// As for [`release_waiters`], but that the caller holds `ep.lock`, taken with
-/// flags `saved`, and no other lock.
-unsafe fn release_waiters_locked(ep: *mut EndpointState, mut saved: u64)
+/// As for [`release_waiters`], but that interrupts need not be taken.
+pub unsafe fn release_waiters_batch(ep: *mut EndpointState) -> bool
 {
     // SAFETY: ep is live (contract).
     let lock = unsafe { &(*ep).header.lock };
@@ -1970,89 +1952,139 @@ unsafe fn release_waiters_locked(ep: *mut EndpointState, mut saved: u64)
     // SAFETY: ep names the live endpoint with provenance over its slot
     // (contract).
     let hints = unsafe { hints(ep) };
-    // SAFETY: ep is live; ep.lock is held while the drain calls this.
-    let has_waiter = || unsafe { has_waiter_locked(ep) };
-    // A queued fault sender (its handler never received) takes the
-    // no-receiver kill outcome when woken (its copy fault fails the syscall,
-    // its upcall is dropped): its resume runs the fault helper, which reads
-    // `fault_outcome`. A caller or a receiver gets NO_RECEIVER, so its
-    // syscall's resume returns the error instead of reading the deposit.
+    // SAFETY: paired with the unlock_raw below; no other lock is held.
+    let saved = unsafe { lock.lock_raw() };
     // The receivers parked in the CPUs' tables go before the queued ones:
     // while a CPU's first receiver of the endpoint stays in its slot, the
     // receivers that queued behind it from that CPU follow it. Once a scan
     // finds none in the tables, the queue goes first.
     let mut tables_drained = false;
-    let release_next = || {
-        // SAFETY: ep is live; ep.lock is held while the drain calls this, and
-        // the drain calls it only while a queue holds a waiter.
-        let state = unsafe { &mut *ep };
-        let sender = !state.header.waiters.is_empty();
-        let tcb = if sender
+    let mut left = true;
+    for _ in 0..super::DRAIN_BATCH_WAITERS
+    {
+        // SAFETY: ep is live and ep.lock is held.
+        left = unsafe { has_waiter_locked(ep) };
+        if !left
         {
-            // SAFETY: as above.
-            let tcb = unsafe { state.header.waiters.pop() };
-            // SAFETY: as above; ep.lock serialises every send-queue writer.
-            unsafe { state.refresh_send_ready() };
-            tcb
+            break;
         }
-        else
+        // SAFETY: as above, and a waiter is there.
+        unsafe { release_waiter(ep, hints, &mut tables_drained) };
+    }
+    // SAFETY: `saved` is this hold's flags.
+    unsafe { lock.unlock_raw(saved) };
+    if !left
+    {
+        // No lock is held.
+        RecvQueue::wait_transits(hints, boot_cpu_count(), recv_parked_of);
+    }
+    left
+}
+
+/// Claim, stamp and wake the next waiter of `ep` for [`release_waiters_batch`]:
+/// a sender, then a receiver parked in a CPU's table until a scan of them has
+/// found none (`tables_drained`), then a queued one.
+///
+/// # Safety
+/// As for [`release_waiters_batch`], with `ep.lock` held and a waiter there;
+/// `hints` are the endpoint's.
+unsafe fn release_waiter(
+    ep: *mut EndpointState,
+    hints: &[crate::sync::atomic::AtomicU8],
+    tables_drained: &mut bool,
+)
+{
+    // SAFETY: ep is live and its lock held (contract).
+    let state = unsafe { &mut *ep };
+    let sender = !state.header.waiters.is_empty();
+    let tcb = if sender
+    {
+        // SAFETY: as above.
+        let tcb = unsafe { state.header.waiters.pop() };
+        // SAFETY: as above; ep.lock serialises every send-queue writer.
+        unsafe { state.refresh_send_ready() };
+        tcb
+    }
+    else
+    {
+        let mut tcb = core::ptr::null_mut();
+        if !*tables_drained
         {
-            let mut tcb = core::ptr::null_mut();
-            if !tables_drained
-            {
-                // SAFETY: as above; hints are the endpoint's.
-                tcb = unsafe {
-                    state
-                        .recv
-                        .claim_parked(hints, boot_cpu_count(), recv_parked_of)
-                };
-                tables_drained = tcb.is_null();
-            }
-            if tcb.is_null()
-            {
-                // SAFETY: as above.
-                tcb = unsafe { state.recv.pop() };
-            }
-            if tcb.is_null()
-            {
-                // A receiver has_waiter saw published after the tables' scan.
-                // SAFETY: as above; hints are the endpoint's.
-                tcb = unsafe {
-                    state
-                        .recv
-                        .claim_parked(hints, boot_cpu_count(), recv_parked_of)
-                };
-            }
-            tcb
-        };
+            // SAFETY: as above; hints are the endpoint's.
+            tcb = unsafe {
+                state
+                    .recv
+                    .claim_parked(hints, boot_cpu_count(), recv_parked_of)
+            };
+            *tables_drained = tcb.is_null();
+        }
         if tcb.is_null()
         {
-            // The receiver has_waiter saw in a slot withdrew, or a lock-free
-            // call claimed it, meanwhile.
-            return;
+            // SAFETY: as above.
+            tcb = unsafe { state.recv.pop() };
         }
-        let kind = if sender
+        if tcb.is_null()
         {
-            // SAFETY: tcb is a valid TCB whose park this drain has claimed by
-            // popping it under ep.lock.
-            unsafe { crate::sched::thread::ParkKind::of_sender(tcb) }
+            // A receiver has_waiter_locked saw published after the tables' scan.
+            // SAFETY: as above; hints are the endpoint's.
+            tcb = unsafe {
+                state
+                    .recv
+                    .claim_parked(hints, boot_cpu_count(), recv_parked_of)
+            };
         }
-        else
-        {
-            crate::sched::thread::ParkKind::Call
-        };
-        // SAFETY: tcb is a valid TCB whose park episode this drain has
-        // claimed under ep.lock; exactly one stamp per episode.
-        unsafe { crate::sched::thread::stamp_no_receiver_deposit(tcb, kind) };
-        // SAFETY: tcb's park episode was just claimed under ep.lock, which is
-        // held, and stamped; it is not yet woken.
-        unsafe { wake_drained(tcb) };
+        tcb
     };
-    // SAFETY: ep.lock is held with flags `saved` and no other lock; no waiter
-    // joins either queue (above); interrupts may be taken (contract).
-    unsafe { super::drain_in_batches(lock, &mut saved, has_waiter, release_next) };
-    // SAFETY: `saved` is the flags of the drain's last hold of this lock.
+    if tcb.is_null()
+    {
+        // The receiver has_waiter_locked saw in a slot withdrew, or a lock-free
+        // call claimed it, meanwhile.
+        return;
+    }
+    // A queued fault sender (its handler never received) takes the
+    // no-receiver kill outcome when woken (its copy fault fails the syscall,
+    // its upcall is dropped): its resume runs the fault helper, which reads
+    // `fault_outcome`. A caller or a receiver gets NO_RECEIVER, so its
+    // syscall's resume returns the error instead of reading the deposit.
+    let kind = if sender
+    {
+        // SAFETY: tcb is a valid TCB whose park this drain has claimed by
+        // popping it under ep.lock.
+        unsafe { crate::sched::thread::ParkKind::of_sender(tcb) }
+    }
+    else
+    {
+        crate::sched::thread::ParkKind::Call
+    };
+    // SAFETY: tcb is a valid TCB whose park episode this drain has
+    // claimed under ep.lock; exactly one stamp per episode.
+    unsafe { crate::sched::thread::stamp_no_receiver_deposit(tcb, kind) };
+    // SAFETY: tcb's park episode was just claimed under ep.lock, which is
+    // held, and stamped; it is not yet woken.
+    unsafe { wake_drained(tcb) };
+}
+
+/// Tear down `ep`, whose last reference is gone: detach it from the wait set
+/// that holds it, if any
+/// ([`detach_dying_source`](crate::ipc::wait_set::detach_dying_source)), and
+/// release every waiter ([`release_waiters`]). The caller frees the endpoint
+/// afterwards.
+///
+/// # Safety
+/// As for [`release_waiters`], and the endpoint's last reference is gone.
+pub unsafe fn endpoint_drop(ep: *mut EndpointState)
+{
+    // SAFETY: ep is live (contract).
+    let lock = unsafe { &(*ep).header.lock };
+    // SAFETY: paired with the unlock_raw below.
+    let saved = unsafe { lock.lock_raw() };
+    // SAFETY: ep is live until the caller's free, its last reference gone;
+    // ep.lock is held, and no other lock.
+    unsafe {
+        crate::ipc::wait_set::detach_dying_source(Source::of(ep));
+    }
+    // SAFETY: `saved` is this hold's flags.
     unsafe { lock.unlock_raw(saved) };
-    // No lock is held.
-    RecvQueue::wait_transits(hints, boot_cpu_count(), recv_parked_of);
+    // SAFETY: the caller's contract; no lock is held.
+    unsafe { release_waiters(ep) };
 }

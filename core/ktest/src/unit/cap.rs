@@ -709,6 +709,129 @@ pub fn move_large_subtree(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
+/// A revoke reaches only what was derived from its root: a delete and a move
+/// beside other children of one parent change no reach but their own.
+///
+/// `root` has three children, each with children of its own. With the middle
+/// one deleted, a revoke of either neighbour leaves the deleted one's children
+/// alone, which are `root`'s now. With the middle one moved, a revoke of the
+/// moved slot takes its children and leaves the neighbours'. A revoke of
+/// `root` then clears what is left.
+pub fn revoke_spares_a_siblings_descendants(ctx: &TestContext) -> TestResult
+{
+    let used_before = cap_info(ctx.cspace_cap, syscall_abi::CAP_INFO_CSPACE_USED)
+        .map_err(|_| "revoke_spares: cap_info(used before) failed")?;
+    let root = cap_create_notification(ctx.memory_base)
+        .map_err(|_| "revoke_spares: create_notification failed")?;
+
+    // Everything below hangs off `root`, so its revoke cleans up a failure.
+    let result = middle_child_deleted(root).and_then(|()| middle_child_moved(ctx, root));
+    let cleared = cap_revoke(root).map_err(|_| "revoke_spares: cap_revoke(root) failed");
+    cap_delete(root).map_err(|_| "revoke_spares: cap_delete(root) failed")?;
+    result?;
+    cleared?;
+
+    let used_after = cap_info(ctx.cspace_cap, syscall_abi::CAP_INFO_CSPACE_USED)
+        .map_err(|_| "revoke_spares: cap_info(used after) failed")?;
+    if used_after != used_before
+    {
+        return Err("revoke_spares: USED did not return to baseline");
+    }
+    Ok(())
+}
+
+/// A child of `root` and the two capabilities derived from it.
+struct Branch
+{
+    top: u64,
+    below: [u64; 2],
+}
+
+impl Branch
+{
+    fn derive(root: u64) -> Result<Self, &'static str>
+    {
+        let derive =
+            |from| cap_derive(from, RIGHTS_NOTIFY).map_err(|_| "revoke_spares: cap_derive failed");
+        let top = derive(root)?;
+        Ok(Self {
+            top,
+            below: [derive(top)?, derive(top)?],
+        })
+    }
+}
+
+/// Whether every one of `caps` can still be used.
+fn all_usable(caps: &[u64]) -> bool
+{
+    caps.iter().all(|&cap| notification_send(cap, 0x1).is_ok())
+}
+
+/// Whether none of `caps` can be used any more.
+fn none_usable(caps: &[u64]) -> bool
+{
+    caps.iter().all(|&cap| notification_send(cap, 0x1).is_err())
+}
+
+/// The first half of [`revoke_spares_a_siblings_descendants`].
+fn middle_child_deleted(root: u64) -> TestResult
+{
+    let [left, middle, right] = [
+        Branch::derive(root)?,
+        Branch::derive(root)?,
+        Branch::derive(root)?,
+    ];
+    cap_delete(middle.top).map_err(|_| "revoke_spares: cap_delete(middle) failed")?;
+    for side in [&left, &right]
+    {
+        cap_revoke(side.top).map_err(|_| "revoke_spares: cap_revoke(neighbour) failed")?;
+        if !none_usable(&side.below)
+        {
+            return Err("revoke_spares: a neighbour's child survived its revoke");
+        }
+        if !all_usable(&middle.below)
+        {
+            return Err("revoke_spares: a neighbour's revoke took a deleted capability's child");
+        }
+    }
+    if !all_usable(&[left.top, right.top])
+    {
+        return Err("revoke_spares: a revoke took its own root");
+    }
+    cap_revoke(root).map_err(|_| "revoke_spares: cap_revoke(root) failed")?;
+    if !none_usable(&middle.below) || !none_usable(&[left.top, right.top])
+    {
+        return Err("revoke_spares: a child of the root survived the root's revoke");
+    }
+    Ok(())
+}
+
+/// The second half of [`revoke_spares_a_siblings_descendants`].
+fn middle_child_moved(ctx: &TestContext, root: u64) -> TestResult
+{
+    let [left, middle, right] = [
+        Branch::derive(root)?,
+        Branch::derive(root)?,
+        Branch::derive(root)?,
+    ];
+    let moved = cap_move(middle.top, ctx.cspace_cap).map_err(|_| "revoke_spares: move failed")?;
+    cap_revoke(moved).map_err(|_| "revoke_spares: cap_revoke(moved) failed")?;
+    if !none_usable(&middle.below)
+    {
+        return Err("revoke_spares: a moved capability's child survived its revoke");
+    }
+    if !all_usable(&left.below) || !all_usable(&right.below)
+    {
+        return Err("revoke_spares: a moved capability's revoke took a neighbour's child");
+    }
+    cap_revoke(root).map_err(|_| "revoke_spares: cap_revoke(root) failed")?;
+    if !none_usable(&[moved]) || !none_usable(&left.below) || !none_usable(&right.below)
+    {
+        return Err("revoke_spares: a descendant of the root survived the root's revoke");
+    }
+    Ok(())
+}
+
 // ── SYS_CAP_DERIVE to another CSpace, negative ────────────────────────────────
 
 /// `cap_copy` using a non-`CSpace` cap as the destination `CSpace` must fail.

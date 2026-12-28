@@ -802,6 +802,18 @@ other launch attaches a TPM, so the reference boot set and every other command n
 `hwrng` class's only member ([xtask/README.md](../xtask/README.md#the-tpm-case);
 [services/drivers/docs/tpm.md](../services/drivers/docs/tpm.md)).
 
+**Sleep (opt-in):** `cargo xtask run --suspend` launches a machine whose guest can sleep
+([power-management.md](power-management.md)); an ordinary launch is unchanged. On x86-64 it sets
+`ICH9-LPC.disable_s3=0`, so the firmware tables offer S3 whatever the QEMU's own default, and the
+interactive boot serves a QMP socket and prints the command that wakes the guest from the host,
+`cargo xtask wake <socket>`. On riscv64 the bundled OpenSBI offers the SBI System Suspend extension
+only when the device tree holds `/chosen/opensbi-config` with `system-suspend-test`. The launch
+therefore has QEMU write the device tree of the machine it is about to start
+(`-machine dumpdtb=<file>`), adds that node, whose `compatible` is `opensbi,config`, and passes the
+result with `-dtb`. QEMU's `virt` takes no wake request from the host: an interrupt the guest armed,
+such as the RTC's alarm, wakes it, as the alarm does on x86-64. The Secure Boot firmware is no sleep
+host (power-management.md § Evidence), so xtask refuses a launch that can sleep on it.
+
 **Acceleration:** controlled by `SERAPH_ACCEL` (`auto` / `tcg` / `kvm` /
 `hvf` / `whpx` / `nvmm`). Default `auto` runs per-host detection: KVM on
 Linux (`/dev/kvm` opened O_RDWR), HVF on macOS, WHPX on Windows, NVMM on

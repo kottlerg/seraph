@@ -1524,7 +1524,7 @@ the configured periodic interval on each CPU. The tick handler, `timer_tick`, ru
 
 ```
 timer_tick():
-    heartbeat; if cpu != 0: bsp_stall_check() // scheduling-internals.md § Softlockup Watchdog
+    heartbeat                                 // scheduling-internals.md § Softlockup Watchdog
     if current != idle:                       // on an idle CPU, its loop does these (§ Idle Thread)
         leave the idle-CPU set, if in it      // § Load Balancing, "Idle push"
         if shadow_stack::enabled():
@@ -1534,6 +1534,7 @@ timer_tick():
         jitter::sample(Tick)                  // entropy.md
         if a watchdog dump is owed here: watchdog_dump_resume()
         klog::signal_pending()                // kernel-log.md § Reader notification
+    if cpu != 0: bsp_stall_check()            // after the dump's step: one batch a tick
     vmgenid::poll_log(); klog::check_stall()  // whichever CPU ticks first; one read each
     sleep_check_wakeups(cpu)                  // this CPU's own sleep list
     if cpu == 0:                              // BSP only

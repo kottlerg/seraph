@@ -3856,8 +3856,9 @@ unsafe fn idle_push_due(sched: &PerCpuScheduler) -> Option<run_queue::Backlog>
 ///
 /// Runs at priority 0. Each iteration drains the sole-reference table, disables
 /// interrupts, does the duties a halted CPU leaves to no tick ([`idle_duties`])
-/// unless a thread is queued, checks `has_runnable`, and halts atomically if the run queues are empty and
-/// neither the table nor a watchdog dump has work left.
+/// unless a thread is queued, checks `has_runnable`, and halts atomically if the
+/// run queues are empty, neither the table nor a watchdog dump has work left,
+/// and the pass did the duties ([`idle_next`]).
 ///
 /// Correctness against racing producers is specified in
 /// core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants.
@@ -11988,10 +11989,6 @@ pub unsafe fn timer_tick()
     this_cpu_diag()
         .tick_heartbeat
         .store(heartbeat, core::sync::atomic::Ordering::Relaxed);
-    if cpu != 0
-    {
-        bsp_stall_check(heartbeat);
-    }
     // The duties an idle CPU's loop carries itself, before each halt
     // (idle_duties), are the tick's only while a thread runs here. The
     // interrupt runs on `current`'s stack, so neither pointer changes under it.
@@ -11999,6 +11996,12 @@ pub unsafe fn timer_tick()
     {
         // SAFETY: this CPU's timer_tick, interrupts disabled, no lock held.
         unsafe { running_tick_duties(sched, cpu) };
+    }
+    // After the duties, whose dump step would print a second registry batch in
+    // the tick in which this check begins a dump.
+    if cpu != 0
+    {
+        bsp_stall_check(heartbeat);
     }
 
     // VMGENID observability poll, on every CPU, so the first tick after a

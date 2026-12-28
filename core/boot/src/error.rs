@@ -65,6 +65,21 @@ pub enum BootError
     )]
     PagingModeUnsupported,
 
+    /// Neither firmware source names, for every enabled hart, the RISC-V
+    /// extension the `&'static str` payload gives, whose encodings the kernel
+    /// image holds (docs/platform-requirements.md § Boot-Time Feature Gate).
+    /// The hart may have it: the firmware's report is all that is read.
+    /// Constructed only by the riscv64 `populate_kernel_mmio`.
+    #[cfg_attr(
+        all(target_arch = "x86_64", not(test)),
+        expect(
+            dead_code,
+            reason = "only the riscv64 hart-capability pass constructs it; the x86-64 build has no \
+                      constructor, and the host tests construct every variant"
+        )
+    )]
+    ExtensionNotReported(&'static str),
+
     /// The final map's buffer could hold more descriptors than the entry array
     /// step 6 sized, on every one of the `MEM_MAP_ATTEMPTS` runs of steps 6
     /// and 7, the slack doubling each time. The `usize` is the last attempt's
@@ -250,6 +265,7 @@ impl BootError
             | BootError::FileNotFound(s)
             | BootError::InvalidElf(s)
             | BootError::InvalidBundle(s)
+            | BootError::ExtensionNotReported(s)
             | BootError::InvalidMemoryMap(s) => Some(s),
             BootError::UefiError(_)
             | BootError::WxViolation
@@ -289,6 +305,11 @@ impl BootError
             BootError::PagingModeUnsupported =>
             {
                 "no supported RISC-V paging mode (Sv39 is the platform minimum)"
+            }
+            BootError::ExtensionNotReported(_) =>
+            {
+                "the firmware does not report, for every hart, an extension RVA23 requires and \
+                 the kernel image is built with"
             }
             BootError::MemoryMapKeptGrowing(_) =>
             {
@@ -408,6 +429,7 @@ mod tests
             BootError::ExitBootServicesFailed,
             BootError::InvalidBundle("b"),
             BootError::PagingModeUnsupported,
+            BootError::ExtensionNotReported("x"),
             BootError::MemoryMapKeptGrowing(1),
             BootError::InvalidMemoryMap("m"),
             BootError::ReclaimRangesOverflow,
@@ -479,6 +501,18 @@ mod tests
         assert_eq!(
             BootError::InvalidMemoryMap("descriptor size below EFI_MEMORY_DESCRIPTOR").detail(),
             Some("descriptor size below EFI_MEMORY_DESCRIPTOR")
+        );
+    }
+
+    // Defect caught: a refusal that does not name the extension, or says that
+    // the hart lacks it, when all that is known is what the firmware reports.
+    #[test]
+    fn an_unreported_extension_is_named_as_the_firmwares_omission()
+    {
+        assert_eq!(
+            std::format!("{}", BootError::ExtensionNotReported("Zimop")),
+            "the firmware does not report, for every hart, an extension RVA23 requires and the \
+             kernel image is built with: Zimop"
         );
     }
 

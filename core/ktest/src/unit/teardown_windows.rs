@@ -163,7 +163,7 @@ impl Drop for Piece<'_>
 }
 
 /// Whether `cap` is the only reference to its object.
-fn sole(cap: u64) -> Result<bool, &'static str>
+pub(super) fn sole(cap: u64) -> Result<bool, &'static str>
 {
     cap_info(cap, CAP_INFO_SOLE_REFERENCE)
         .map(|answer| answer == 1)

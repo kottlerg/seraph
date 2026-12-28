@@ -351,7 +351,7 @@ const RHCT_OFF_NODE_OFFSET: usize = 52;
 const RHCT_NODE_HDR_LEN: usize = 6;
 const RHCT_NODE_TYPE_ISA_STRING: u16 = 0;
 
-/// The RHCT node at `off` of `rhct`: the `HART_CAP_*` bits its ISA string
+/// The RHCT node at `off` of `rhct`: the [`hart_caps`] bits its ISA string
 /// names when it is an ISA-string node (`None` for a node of another type),
 /// and the offset of the next node. `None` where the walk ends, as for
 /// [`rhct_node_isa`].
@@ -401,7 +401,7 @@ pub fn rhct_node_isa(rhct: &[u8], off: usize) -> Option<(Option<&[u8]>, usize)>
 /// The RHCT `rhct`'s `(time_base_frequency, hart_caps)`.
 ///
 /// Walks at most the node count the table states, from its node offset, to
-/// where [`rhct_node`] ends the walk. Each `HART_CAP_*` bit is set only when
+/// where [`rhct_node`] ends the walk. Each [`hart_caps`] bit is set only when
 /// at least one ISA-string node was read and every one names the extension: a
 /// per-bit AND, the conservative reading of firmware that deduplicates
 /// identical ISA strings into shared nodes, which spares the hart-info node
@@ -1051,6 +1051,27 @@ mod tests
                 HART_CAP_SSTC | HART_CAP_SVPBMT | HART_CAP_SVINVAL | HART_CAP_SVNAPOT
             )
         );
+    }
+
+    // Defect guarded: an RHCT that names Zimop and Zcmop, as the pinned QEMU's
+    // does for its rva23s64 model, whose boot the bootloader would refuse, or
+    // one whose second string lacks them, whose boot it would not.
+    #[test]
+    fn rhct_confirms_the_image_extensions_every_string_names()
+    {
+        use crate::isa::{IMAGE_EXT_ZCMOP, IMAGE_EXT_ZIMOP};
+        let with = isa_payload(b"rv64imafdcbvh_zimop_zmmul_zca_zcb_zcd_zcmop_zba");
+        let without = isa_payload(b"rv64imafdcbvh_zca");
+        let named = rhct(10_000_000, &[(RHCT_NODE_TYPE_ISA_STRING, &with)]);
+        assert_eq!(rhct_hart_caps(&named).1, IMAGE_EXT_ZIMOP | IMAGE_EXT_ZCMOP);
+        let mixed = rhct(
+            10_000_000,
+            &[
+                (RHCT_NODE_TYPE_ISA_STRING, &with),
+                (RHCT_NODE_TYPE_ISA_STRING, &without),
+            ],
+        );
+        assert_eq!(rhct_hart_caps(&mixed).1, 0);
     }
 
     #[test]

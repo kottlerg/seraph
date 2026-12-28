@@ -23,7 +23,8 @@ DTB: MMIO-backed peripherals matched by known `compatible` strings,
 the supervisor-level AIA interrupt controllers (§ AIA Controllers), PCI
 host bridges, the `/cpus` hart IDs (the
 CPU-topology fallback when no ACPI is present), the `/cpus` hart
-capabilities (`timebase-frequency` and the `HART_CAP_*` bits) and the
+capabilities (`timebase-frequency`, the `HART_CAP_*` bits, and whether
+every hart has Zimop and Zcmop) and the
 boot hart's `mmu-type` claim for paging-mode negotiation, and the NUMA topology (§ NUMA
 Topology). It also extracts the `/chosen/rng-seed` boot-entropy fallback and scrubs the
 property in place while the blob is still writable (before
@@ -58,13 +59,14 @@ firmware data; [firmware-parsing.md](firmware-parsing.md) § Table Bounds),
 yields no resources (the walkers return `None` or zero) and
 the bootloader proceeds without DTB-derived resources; the
 `BootInfo.device_tree` passthrough is unaffected. The bootloader never
-halts on a rejected blob. The kernel falls back to its compiled-in
+halts on a rejected blob itself. The kernel falls back to its compiled-in
 defaults for any zero MMIO base but the riscv64 `aplics` and `imsic`,
-which it requires. On a RISC-V platform whose only interrupt controllers
-and hart facts come from the DTB (no ACPI MADT AIA entries or RHCT), a
-rejected blob therefore leaves `imsic` zero and `aplics` empty, which halts the
-kernel at Phase 4, and `timebase_freq` zero and `hart_caps` empty, which
-would halt it at Phase 5 (see [boot-flow.md](boot-flow.md) §"Step 9"). The kernel sizes the
+which it requires. On a RISC-V platform whose hart facts come from the DTB
+alone (no ACPI RHCT), a rejected blob names no ISA extension for any hart, so
+step 9 ends the boot (`BootError::ExtensionNotReported`, see
+[boot-flow.md](boot-flow.md) §"Step 9"); where only the interrupt controllers
+do (no MADT AIA entries), it leaves `imsic` zero and `aplics` empty, which
+halts the kernel at Phase 4. The kernel sizes the
 passed-through blob from its own header to keep its pages out of the frame
 allocator, and halts at Phase 3 when the magic is wrong, the `totalsize` is below
 the 40-byte header, or the blob extends past the direct-mapped span (see

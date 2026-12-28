@@ -25,8 +25,7 @@
 //!      never returns to user mode after the delete returns.
 //!   6. **`exit_remote_spin`.** As 5, for a child spinning in user mode.
 //!   7. **`sole_ref_remote_busy`.** A sole-reference post for a capability whose
-//!      other copy a child on CPU B deletes arrives although CPU B never
-//!      idles.
+//!      other copy a child on CPU B deletes arrives although no CPU idles.
 //!   8. **`reclaim_busy_cpu`.** The `CSpace` objects that threads tearing
 //!      themselves down give to the reaper on a CPU that never idles are
 //!      reclaimed while it stays busy.
@@ -100,7 +99,7 @@ const STACK_SELF: usize = 9;
 
 /// First stack slot of case 7's spinners, one per CPU other than CPUs A and B,
 /// and how many slots there are: CPUs past that many are left unspun, so on a
-/// boot wider than eight CPUs an idle CPU can drain the post and the case
+/// boot wider than eight CPUs an idle CPU can drain the post too, and the case
 /// checks only that it arrives. CI's ktest boots run at four CPUs.
 const SPINNER_BASE: usize = 10;
 const SPINNER_SLOTS: usize = 6;
@@ -695,12 +694,14 @@ fn exit_local_self_teardown(ctx: &TestContext) -> TestResult
 }
 
 /// Case 7: the sole-reference post for an object whose other copy a child on
-/// CPU B deletes arrives within the bound while CPU B never idles.
+/// CPU B deletes arrives within the bound while no CPU idles: CPU B's child
+/// loops on a syscall once it deleted the copy, the case thread polls the queue
+/// without blocking on CPU A, and a spinner runs on every other CPU.
 ///
-/// CPU B's own return path must be the only drain of the post: the case
-/// thread polls the queue without blocking, so CPU A never idles, and one
-/// spinner runs on every other CPU, so none idles; no idle CPU can pick the
-/// work up.
+/// So no idle CPU drains the post, and the return path does. Which CPU's is not
+/// checked: CPU B's return owes it from the delete on, and each CPU's timer
+/// tick makes that CPU's next return owe it too while it is outstanding
+/// (core/kernel/docs/capability-internals.md § Sole-Reference Observers).
 fn sole_ref_remote_busy(ctx: &TestContext, cpus: u64) -> TestResult
 {
     let eq = event_queue_create_observed(ctx.memory_base, 4, 1)

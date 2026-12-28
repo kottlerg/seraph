@@ -24,7 +24,8 @@ use syscall::{
 };
 use syscall_abi::{RIGHTS_ALL, RIGHTS_EP_GRANT, RIGHTS_EP_RECEIVE, RIGHTS_EP_SEND_GRANT};
 
-use super::cap_batches::{Children, Owned};
+use super::cap_batches::Children;
+use super::teardown_windows::Owned;
 use crate::icount::{cycles, grew};
 use crate::spawn::{ArgBlock, SpawnedChild, child_args};
 use crate::{ChildStack, TestContext, TestResult};

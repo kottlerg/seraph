@@ -14,7 +14,7 @@
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
-use bench::{Counters, CycleRate, IDLE_HALTS, Report, Unit, Value};
+use bench::{ClockedSpan, Counters, CycleRate, IDLE_HALTS, Report, Unit, Value};
 use ipc::gate::{Refusal, refusal_of};
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, sessiond_labels};
 use syscall_abi::SystemInfoType;
@@ -35,32 +35,57 @@ pub const LOG_LINE_BYTES: usize = 256;
 /// lines of the cases it could not run, `Err` with the reason it failed.
 pub type Outcome = Result<(), String>;
 
-/// The microseconds over which [`calibrate`] measures the counter's rate.
+/// The microseconds of each span over which [`calibrate`] measures the
+/// counter's rate.
 const CALIBRATION_MICROS: u64 = 2000;
 
-/// A benchmark's timed region: the cycles `region` took between two counter
-/// reads. Each window row passes its own, so that its calibration and its
-/// windows read the counter at the same two addresses, which
-/// `cargo xtask path-account` divides a program's windows by
-/// (xtask/README.md § `cargo xtask path-account`).
-pub type Timed = fn(&Counters, &mut dyn FnMut() -> Outcome) -> Result<u64, String>;
+/// A benchmark's timed region: `region` run in one [`clocked`] span. Each
+/// window row passes its own, so that its calibration and its windows read the
+/// counter at the same four addresses, which `cargo xtask path-account` divides
+/// a program's windows by (xtask/README.md § `cargo xtask path-account`).
+pub type Timed = fn(&Counters, &mut dyn FnMut() -> Outcome) -> Result<ClockedSpan, String>;
 
-/// The counter's rate against the elapsed clock, over [`CALIBRATION_MICROS`]
-/// in which the calling thread keeps its CPU busy, so that the CPU does not
-/// halt, read through `timed`.
+/// Run `region` in a span checked against the elapsed clock: between two
+/// counter reads, those between two reads of the clock, and those between two
+/// more counter reads.
+#[expect(
+    clippy::inline_always,
+    reason = "each window row's own function holds the counter reads, so that no two rows share their addresses"
+)]
+#[inline(always)]
+pub fn clocked(
+    counters: &Counters,
+    region: &mut dyn FnMut() -> Outcome,
+) -> Result<ClockedSpan, String>
+{
+    let outer = counters.read();
+    let first = elapsed_us()?;
+    let start = counters.read();
+    let ran = region();
+    let cycles = counters.read().since(&start).cycles;
+    let last = elapsed_us()?;
+    let covering = counters.read().since(&outer).cycles;
+    ran.map(|()| ClockedSpan {
+        cycles,
+        covering,
+        micros: last.saturating_sub(first),
+    })
+}
+
+/// The counter's rate against the elapsed clock ([`bench::calibrate`]), over
+/// spans of [`CALIBRATION_MICROS`] in which the calling thread keeps its CPU
+/// busy, so that the CPU does not halt, each read through `timed`.
 pub fn calibrate(counters: &Counters, timed: Timed) -> Result<CycleRate, String>
 {
-    let first = elapsed_us()?;
-    let mut last = first;
-    let cycles = timed(counters, &mut || {
-        while last.saturating_sub(first) < CALIBRATION_MICROS
-        {
-            last = elapsed_us()?;
-        }
-        Ok(())
-    })?;
-    CycleRate::new(cycles, last.saturating_sub(first))
-        .ok_or_else(|| format!("no counter rate: {cycles} cycles in {CALIBRATION_MICROS} us"))
+    bench::calibrate(|| {
+        timed(counters, &mut || {
+            let first = elapsed_us()?;
+            while elapsed_us()?.saturating_sub(first) < CALIBRATION_MICROS
+            {}
+            Ok(())
+        })
+    })
+    .map_err(|e: bench::Uncalibrated<String>| e.to_string())
 }
 
 /// The kernel's elapsed microseconds (`SystemInfoType::ElapsedUs`).

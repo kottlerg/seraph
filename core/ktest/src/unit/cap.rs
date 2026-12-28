@@ -22,7 +22,7 @@ use syscall::{
     cap_revoke, endpoint_badge, endpoint_identify, event_queue_create, event_try_recv,
     notification_send, notification_wait, pool_donate,
 };
-use syscall_abi::SyscallError;
+use syscall_abi::{CSPACE_IPC_RECV_RESERVE, SyscallError};
 
 use crate::{ChildStack, TestContext, TestResult};
 
@@ -1501,9 +1501,11 @@ pub fn cspace_teardown_keeps_children_revocable(ctx: &TestContext) -> TestResult
 /// more slots than one drain batch clears (`MAX_DRAIN_EDITS`).
 const REVERSE_CHAIN_LEN: usize = 300;
 
-/// Slot pages for each of the test's two `CSpace`s: the five leaves 300
-/// slots span, and headroom.
-const REVERSE_CHAIN_PAGES: u64 = 10;
+/// Pages donated to each of the test's two `CSpace`s: its wrapper's page, and
+/// the slot pages that cover the chain, whose slots start at index 1, and the
+/// receive reserve each move leaves free.
+const REVERSE_CHAIN_PAGES: u64 =
+    1 + crate::cspace_geometry::pages_to_cover(REVERSE_CHAIN_LEN as u64 + CSPACE_IPC_RECV_RESERVE);
 
 /// A teardown leaves the children of a long chain of dying slots under the
 /// chain's ancestor whatever the order of the chain's indices

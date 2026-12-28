@@ -287,7 +287,8 @@ Each feature is classified per architecture as one of:
 - **Zimop and Zcmop** — the may-be-operations whose encodings the kernel's shadow-stack
   instructions use: every riscv64 kernel image holds them, and a hart without the two extensions
   takes an illegal-instruction exception at the first one, whether or not the kernel runs on shadow
-  stacks (Zicfiss, below). The RVA23 floor mandates both.
+  stacks (Zicfiss, below). The bootloader checks for both
+  ([§ Boot-Time Feature Gate](#boot-time-feature-gate)). The RVA23 floor mandates both.
 - **Ssstateen — `sstateen0`, granted to S-mode** — the state-enable CSR through which the kernel
   keeps U-mode from every state it does not save and restore on a context switch: state a process
   could reach and the kernel does not switch would persist into the next process on the hart, a
@@ -426,6 +427,7 @@ authoritative DMA safety model, the setting, the refusal and the recovery includ
 The kernel verifies the required set during early boot — after the console is live so a diagnostic
 can be printed, and before any subsystem that assumes a required feature initializes. On a missing
 feature it halts with a message naming the specific feature, rather than failing obscurely later.
+The bootloader makes the one check no kernel code could make (riscv64, below).
 
 - **x86-64**: a single `cpu::verify_baseline()` checks the cross-vendor, CPUID-detectable required
   features (the v3 instruction set, long mode / `SYSCALL` / `NX`, SMEP/SMAP, `XSAVE`,
@@ -453,6 +455,15 @@ feature it halts with a message naming the specific feature, rather than failing
   interrupt initialisation unless it confirmed Ssaia for every hart and reported at least one
   supervisor-level APLIC domain and an IMSIC layout, and halts when no reported domain passes the
   boot probe.
+
+  Zimop and Zcmop are the bootloader's to check, since nearly every kernel function holds their
+  encodings and none could report a hart without them. Before it enters the kernel, the bootloader
+  refuses the boot, naming the extension, unless the firmware tables name both for every hart: the
+  RHCT's ISA strings, or the `riscv,isa-extensions` list or `riscv,isa` string of the DTB `/cpus`
+  nodes. A string that leaves the extension out, one that names only a profile, and a firmware that
+  gives no string are all refused, as the kernel's own checks of Sstc, Svpbmt, Svinval, Svnapot and
+  Ssaia refuse them: no name is taken to imply another. The message says that the firmware does not
+  report the extension, not that the hart lacks it, since the report is all that is known.
 
 Platform features that are not CPU-detectable (the PIT, UEFI, ACPI/DTB, the UART) are not probed by
 the gate; their absence manifests as a boot failure on the discovery path they feed. Where the

@@ -21,7 +21,7 @@ use std::path::{Path as FsPath, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use bench::THRESHOLD_KEY;
+use bench::{CLOCK_STOPPED_KEY, THRESHOLD_KEY};
 use object::{Object as _, ObjectSection as _, ObjectSymbol as _, SectionKind, SymbolKind};
 
 use crate::arch::Arch;
@@ -1069,8 +1069,8 @@ fn boot(
     outcome
 }
 
-/// Every benchmark result line of a boot, as its measurement, summary and
-/// threshold.
+/// Every benchmark result line of a boot, as its measurement, summary, and
+/// the form of its windows.
 ///
 /// # Errors
 /// A malformed result line, or a benchmark that failed.
@@ -1091,8 +1091,9 @@ fn result_lines(lines: &[String]) -> Result<Vec<Line>>
     Ok(out)
 }
 
-/// The measurement, summary and threshold (`bench::THRESHOLD_KEY`) of a
-/// benchmark result line, if `line` is one.
+/// The measurement and summary of a benchmark result line, its threshold
+/// (`bench::THRESHOLD_KEY`) and whether its windows are checked against the
+/// elapsed clock (`bench::CLOCK_STOPPED_KEY`), if `line` is one.
 fn result_of(line: &str) -> Result<Option<Line>>
 {
     let parsed = match bench::parse_line(line)
@@ -1113,10 +1114,12 @@ fn result_of(line: &str) -> Result<Option<Line>>
     let threshold = parsed
         .extras()
         .find_map(|(k, v)| (k == THRESHOLD_KEY).then_some(v));
+    let clocked = parsed.extras().any(|(k, _)| k == CLOCK_STOPPED_KEY);
     Ok(Some(Line {
         key,
         summary: parsed.summary,
         threshold,
+        clocked,
     }))
 }
 
@@ -1185,6 +1188,7 @@ mod tests
             key,
             summary,
             threshold,
+            clocked,
         } = result_of(line).unwrap().unwrap();
         assert_eq!(
             key.to_string(),
@@ -1194,9 +1198,14 @@ mod tests
         assert_eq!(summary.p50, 4790);
         assert_eq!(summary.n, 4096);
         assert_eq!(threshold, None);
+        assert!(!clocked);
         let tick = "[1.0] bench ktest.timer_tick arch=riscv64 cpus=1 unit=cycles n=128 min=900 \
                     p50=910 p90=950 p99=1400 max=1500 threshold=16 idle_halts=0";
         assert_eq!(result_of(tick).unwrap().unwrap().threshold, Some(16));
+        let window = "[1.0] bench ubench.pipeline work=0 arch=riscv64 cpus=1 unit=cycles n=32 \
+                      min=900 p50=910 p90=950 p99=1400 max=1500 window_ops=64 clock_stopped=0 \
+                      idle_halts=0";
+        assert!(result_of(window).unwrap().unwrap().clocked);
         assert!(
             result_of("[0.416305] [ktest] ALL TESTS PASSED")
                 .unwrap()

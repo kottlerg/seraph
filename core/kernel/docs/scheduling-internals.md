@@ -2613,10 +2613,10 @@ and, on every tick, reads one window of the detector's sweep of the CPUs (`sweep
 `CPU_SCAN_WINDOW`, 128, CPUs from the sweep's cursor, so a sweep of n CPUs takes ceil(n / 128)
 ticks and a boot of up to 128 CPUs reads every CPU at every tick). For each CPU of the window it
 samples whether the CPU has work: whether its `current` is its idle thread and no run queue but
-the idle queue links a thread (`PerCpuScheduler::has_no_work`). A stopped CPU
-([cpu-stop.md](cpu-stop.md)) counts as one without work: the threads it queues wait for its start,
-not for a dispatch it missed. A sweep that finds every CPU idle
-records the tick it ends at (`WATCHDOG_LAST_IDLE_TICK`, printed in the dump's header). The
+the idle queue links a thread (`PerCpuScheduler::has_no_work`). A CPU asked to stop, or stopped
+([cpu-stop.md](cpu-stop.md)), counts as one without work, by the stop request in its run-queue word:
+the threads it queues wait for its start, not for a dispatch it missed. A sweep that finds every
+CPU idle records the tick it ends at (`WATCHDOG_LAST_IDLE_TICK`, printed in the dump's header). The
 detector fires at the end of a sweep when the system has not been seen idle for
 `WATCHDOG_THRESHOLD_SECONDS` (3 s, converted to ticks at `ticks_per_second()`) and every CPU's
 last non-idle dispatch, read by that sweep, is that old (`all_idle_tick`, which is host-tested).

@@ -101,9 +101,14 @@ pub unsafe fn start(cpu: usize, hw_id: u32)
 
     // Bounded in time, not spins: an AP that never answers (an unacknowledged
     // SIPI, a hart the SBI started into a fault) halts the system naming it
-    // instead of hanging it.
+    // instead of hanging it. At a restart this CPU's ticks run, and the all-idle
+    // softlockup detector allows it less time without a dispatch than the wait
+    // may take, so the wait records its progress.
     let online = crate::bounded_wait::spin_until(
-        || crate::cpu_online::is_online(cpu),
+        || {
+            crate::sched::note_progress();
+            crate::cpu_online::is_online(cpu)
+        },
         crate::arch::current::timer::elapsed_us,
         AP_ONLINE_BUDGET_US,
     );

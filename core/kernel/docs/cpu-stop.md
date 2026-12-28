@@ -29,7 +29,8 @@ asks at every wake.
 
 `CPU_COUNT` stays the count of the CPUs the boot started, stopped ones included: it bounds every
 CPU index and sizes every per-CPU table. Code that waits for another CPU, or gives it work, asks
-the online set:
+the online set, or, for the sweep, the stop request (§ The stop) that the CPU keeps while it is
+stopped:
 
 | Reader | What it does with a stopped CPU |
 |---|---|

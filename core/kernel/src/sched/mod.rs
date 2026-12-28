@@ -1430,8 +1430,10 @@ fn all_idle_tick(
     sweep.stale && now.saturating_sub(*last_idle) >= threshold
 }
 
-/// Whether CPU `cpu` has no work: it runs its idle thread and queues no other
-/// thread ([`run_queue::PerCpuScheduler::has_no_work`]). Lock-free: it reads
+/// Whether CPU `cpu` owes no thread a dispatch: it runs its idle thread and
+/// queues no other thread ([`run_queue::PerCpuScheduler::has_no_work`]), or it is
+/// asked to stop or stopped (`cpu_stop`), when the threads it queues wait for its
+/// start. Lock-free: it reads
 /// the scheduler's atomics with no lock and dereferences no TCB, so a wedged
 /// lock holder cannot stall the BSP tick.
 ///
@@ -1447,7 +1449,8 @@ unsafe fn cpu_has_no_work(cpu: usize) -> bool
     // it, and only its atomics are read.
     let sched_ptr = unsafe { scheduler_ptr(cpu) };
     // SAFETY: as above.
-    unsafe { (*sched_ptr).has_no_work() }
+    let sched = unsafe { &*sched_ptr };
+    sched.has_no_work() || sched.stop_requested()
 }
 
 /// BSP-only: tick the global counter and run the wedge detectors — the
@@ -1502,11 +1505,9 @@ fn watchdog_tick_and_check()
         &mut sweep,
         &mut last_idle,
         cpu_count,
-        // The threads a stopped CPU queues wait for its start, not for a
-        // dispatch it missed.
         // SAFETY: the window holds only CPUs below cpu_count, which is
         // CPU_COUNT.
-        |cpu| !crate::cpu_online::is_online(cpu) || unsafe { cpu_has_no_work(cpu) },
+        |cpu| unsafe { cpu_has_no_work(cpu) },
         |cpu| last_non_idle_tick(cpu).map(|slot| slot.load(core::sync::atomic::Ordering::Relaxed)),
     );
     WATCHDOG_LAST_IDLE_TICK.store(last_idle, core::sync::atomic::Ordering::Relaxed);
@@ -4847,7 +4848,7 @@ pub(crate) unsafe fn quiesce_for_stop(cpu: usize)
 
 /// Record that this CPU makes progress, for the all-idle softlockup detector: a
 /// caller that keeps it for seconds without a dispatch while every other CPU is
-/// stopped (`cpu_stop`).
+/// stopped or idle (`cpu_stop`, `ap_start`).
 #[cfg(not(test))]
 pub(crate) fn note_progress()
 {

@@ -900,7 +900,7 @@ impl Kernel
         }
     }
 
-    /// `dealloc_thread`: `t` leaves its queue or CPU, ends its call, and
+    /// `stop_thread` and `free_thread`: `t` leaves its queue or CPU, ends its call, and
     /// releases the caller it owes a reply; then its memory is gone.
     fn exit(&mut self, t: Tid)
     {

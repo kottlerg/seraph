@@ -128,13 +128,14 @@ Downsides of the direction:
   function.
 - Each unit of the riscv64 kernel build is compiled twice, and the debug kernel as one codegen unit.
 - On both architectures another CPU that had the page cached can write a new thread's shadow stack
-  until that CPU's next timer tick, at most 1 ms later, and longer while it runs with interrupts
-  masked. A TLB shootdown at each thread's creation would end that sooner. It interrupts every
-  online CPU, and measured on x86-64 it costs 2.6 times the rest of the thread's life at 4 CPUs and
-  14 times at 16, on a host where an interrupt between CPUs is dearer than on bare metal (check 9).
+  until that CPU's next timer tick, at most 1 ms of its running time later, and longer while it runs
+  with interrupts masked; an idle CPU ends it before it next waits. A TLB shootdown at each thread's
+  creation would end that sooner. It interrupts every online CPU, and measured on x86-64 it costs
+  2.6 times the rest of the thread's life at 4 CPUs and 14 times at 16, on a host where an interrupt
+  between CPUs is dearer than on bare metal (check 9).
 - While shadow stacks are on, a CPU that is behind the guard epoch flushes its whole TLB at the
-  tick, at most once a tick. What the refill after it costs was not measured
-  ([memory-internals.md](memory-internals.md) § Shadow-Stack Pages).
+  tick, at most once a tick, or, when idle, before it waits. What the refill after it costs was not
+  measured ([memory-internals.md](memory-internals.md) § Shadow-Stack Pages).
 
 ---
 

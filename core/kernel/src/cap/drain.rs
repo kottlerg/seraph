@@ -72,24 +72,38 @@ fn names_device(slot: &CapabilitySlot) -> bool
     )
 }
 
-/// The next slot of `cs` from `cursor` on, which starts at 0, that holds a
-/// device capability (`Mmio`, `IoPort`, `Interrupt`); `None` when no more does.
-/// `leaf` runs before each leaf the scan enters, with no lock held. In a closed
+/// What a batch of the scan for device capabilities found
+/// ([`next_device_slot`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceScan
+{
+    /// The batch is over, with slots left to scan.
+    More,
+    /// This slot holds a device capability.
+    Found(NonZeroU32),
+    /// No slot is left.
+    End,
+}
+
+/// Scan the slots of `cs` from `cursor` on, which starts at 0, for one that
+/// holds a device capability, through at most `leaves` leaves, and move the
+/// cursor past what it scanned.
+///
+/// The scan holds no lock, so a slot can change under it. In a closed
 /// `CSpace` ([`close_dying_cspace`]) a slot the scan passed never holds one
 /// again; one it returns can be emptied by a revoke until
 /// [`free_device_slot`] takes it.
-pub fn next_device_slot(cs: &CSpace, cursor: &mut u32, mut leaf: impl FnMut())
--> Option<NonZeroU32>
+pub fn next_device_slot(cs: &CSpace, cursor: &mut u32, leaves: usize) -> DeviceScan
 {
     let end = slot_count(cs);
-    while *cursor < end
+    for _ in 0..leaves
     {
+        if *cursor >= end
+        {
+            return DeviceScan::End;
+        }
         let from = *cursor as usize;
         let (page, first) = (from / L2_SIZE, from % L2_SIZE);
-        if first == 0
-        {
-            leaf();
-        }
         let left = cs.leaf_slots(page).get(first..).unwrap_or_default();
         // A leaf is far shorter than a `u32` counts.
         let passed = |slots: usize| cursor.saturating_add(slots as u32);
@@ -103,10 +117,10 @@ pub fn next_device_slot(cs: &CSpace, cursor: &mut u32, mut leaf: impl FnMut())
         *cursor = found.saturating_add(1);
         if let Some(found) = NonZeroU32::new(found)
         {
-            return Some(found);
+            return DeviceScan::Found(found);
         }
     }
-    None
+    DeviceScan::More
 }
 
 /// Free slot `index` of a dying `CSpace`, as a delete does: its children take
@@ -646,9 +660,8 @@ mod tests
         assert!(dying.is_draining());
 
         let mut cursor = 0;
-        let mut leaves = 0;
-        let found = next_device_slot(dying, &mut cursor, || leaves += 1);
-        assert_eq!(found, Some(first.index));
+        let found = next_device_slot(dying, &mut cursor, 1);
+        assert_eq!(found, DeviceScan::Found(first.index));
         // SAFETY: closed above; the index came from the scan.
         let freed = unsafe { free_device_slot(d_cs, ID_D, epoch, first.index) };
         assert!(freed.is_some(), "the scan's slot is freed once");
@@ -662,8 +675,14 @@ mod tests
             "its child stays under the ancestor"
         );
 
-        let found = next_device_slot(dying, &mut cursor, || leaves += 1);
-        assert_eq!(found, Some(second.index));
+        let found = next_device_slot(dying, &mut cursor, 1);
+        assert_eq!(
+            found,
+            DeviceScan::More,
+            "a batch of one leaf stops at its end"
+        );
+        let found = next_device_slot(dying, &mut cursor, 1);
+        assert_eq!(found, DeviceScan::Found(second.index));
         // The ancestor's revoke runs before the found slot is freed.
         let (count, status) = locked(|| {
             // SAFETY: DERIVATION_LOCK held; anc is live.
@@ -674,8 +693,10 @@ mod tests
         // SAFETY: as above.
         let late = unsafe { free_device_slot(d_cs, ID_D, epoch, second.index) };
         assert_eq!(late, None, "the revoke's free is not repeated");
-        assert_eq!(next_device_slot(dying, &mut cursor, || leaves += 1), None);
-        assert_eq!(leaves, slots_of(d_cs) / L2_SIZE, "one call a leaf");
+        assert_eq!(
+            next_device_slot(dying, &mut cursor, usize::MAX),
+            DeviceScan::End
+        );
         assert!(live(other) && filler.iter().all(|&s| live(s)));
         crate::cap::unregister_cspace(ID_D);
         crate::cap::unregister_cspace(ID_F);

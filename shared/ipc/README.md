@@ -112,7 +112,8 @@ a loop that is its endpoint's one receiving thread (`Reply::new`). The kernel pl
 reply wake as it places a plain reply's: an RT caller the server outranks goes to another CPU, and a
 fair caller is passed onto the server's CPU, where it runs when the server parks (a fair caller
 pinned to another CPU is passed home there, displacing the fair thread that CPU runs), or on an idle
-CPU that pulls it within the idle pull's bound of 2 + 2k + 2d + 2r + w idle ticks
+CPU that the server's CPU's tick pushes it to, within the idle push's bound of
+2 + floor((q + f) / c) + w ticks
 ([scheduler.md](../../core/kernel/docs/scheduler.md) § Thread Assignment and § Load Balancing). What
 the receive adds is the waiting call it binds: that call is held in the `Reply`, and the next
 `next_request` or `next_request_timeout` returns it with no syscall, so it is served once the loop's
@@ -160,7 +161,7 @@ has deleted and whose `reply` the loop sends: `REQUEST_REFUSED` with the reason,
 from `stop_labels::rows`. The requests served this way are:
 
 - sessiond's, a table for each kind of its endpoints (`sessiond_labels::SERVICE_TABLE`,
-  `STOP_TABLE`, `RESOLVE_TABLE`);
+  `SHUTDOWN_TABLE`, `STOP_TABLE`, `RESOLVE_TABLE`);
 - a creator's on the endpoint it serves its child's bootstrap rounds on (`bootstrap::TABLE`);
 - svcmgr's on its service endpoint and on its stop endpoint (`svcmgr_labels::TABLE`,
   `STOP_TABLE`), pwrmgr's (`pwrmgr_labels::TABLE`) and

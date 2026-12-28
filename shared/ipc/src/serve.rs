@@ -267,8 +267,9 @@ impl Reply
     /// places that send's reply wake as it places a plain `SYS_IPC_REPLY`'s:
     /// an RT caller the server outranks goes to another CPU, and a fair caller
     /// is passed onto the server's CPU, where it runs when the server parks,
-    /// or on an idle CPU that pulls it within the idle pull's bound of
-    /// 2 + 2k + 2d + 2r + w idle ticks (`core/kernel/docs/scheduler.md`
+    /// or on an idle CPU that the server's CPU's tick pushes it to, within
+    /// the idle push's bound of 2 + floor((q + f) / c) + w ticks
+    /// (`core/kernel/docs/scheduler.md`
     /// § Thread Assignment and § Load Balancing). What the receive adds is the
     /// waiting call it binds: that call is held in the slot, and the next [`next_request`] or
     /// [`next_request_timeout`] returns it with no syscall, so it is served

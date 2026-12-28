@@ -27,7 +27,7 @@ use ipc::svcmgr_labels::NAME_MAX;
 
 use crate::class::{self, GrantsRefusal, parse_class, valid_class_name};
 use crate::parse::{ParseError, parse};
-use crate::provides::{self, Entry, PROVIDERS, Refusal};
+use crate::provides::{self, Endpoint, Entry, PROVIDERS, Refusal};
 use crate::stop::ListCursor;
 use crate::{DeathTag, Definition, NamespaceShape, RestartPolicy};
 
@@ -169,9 +169,9 @@ fn entry_reading(service: &str, token: &[u8]) -> Result<Entry, Refusal>
         return Err(Refusal::Name);
     }
     let name_len = name.len();
-    let (badge, grant) = match suffix
+    let (badge, grant, endpoint) = match suffix
     {
-        None => (0, false),
+        None => (0, false, Endpoint::Service),
         Some(suffix) =>
         {
             let mut parts = suffix.splitn(2, |&b| b == b':');
@@ -207,6 +207,7 @@ fn entry_reading(service: &str, token: &[u8]) -> Result<Entry, Refusal>
                 return Err(Refusal::UnknownKind);
             };
             let mut rights = 0u16;
+            let (mut on_service, mut on_shutdown) = (false, false);
             for piece in pieces
             {
                 if piece.is_empty()
@@ -227,20 +228,32 @@ fn entry_reading(service: &str, token: &[u8]) -> Result<Entry, Refusal>
                     return Err(Refusal::RepeatedRight);
                 }
                 rights |= right.right.raw();
+                match right.endpoint
+                {
+                    Endpoint::Service => on_service = true,
+                    Endpoint::Shutdown => on_shutdown = true,
+                }
             }
+            let endpoint = match (on_service, on_shutdown)
+            {
+                (true, true) => return Err(Refusal::TwoEndpoints),
+                (false, true) => Endpoint::Shutdown,
+                (_, false) => Endpoint::Service,
+            };
             let badge = (u64::from(kind.kind.code()) << 60) | (u64::from(rights) << 48) | 1;
-            (badge, grant)
+            (badge, grant, endpoint)
         }
     };
     Ok(Entry {
         name_len,
         badge,
         grant,
+        endpoint,
     })
 }
 
-/// [`provides::entry`] reads `token` as the grammar does: the same name, badge
-/// and `GRANT`, or the same refusal; an entry naming a kind is never of the
+/// [`provides::entry`] reads `token` as the grammar does: the same name, badge,
+/// `GRANT` and endpoint, or the same refusal; an entry naming a kind is never of the
 /// stop kind, and its badge has identity 1.
 pub(crate) fn entry_holds(service: &str, token: &[u8])
 {
@@ -367,6 +380,14 @@ fn definition_holds(service: &str, def: &Definition)
             "a provides badge no entry mints"
         );
         assert!(!p.grant || p.badge != 0, "GRANT on an unbadged entry");
+        let shutdown = service == "sessiond"
+            && rights_of(p.badge)
+                .is_some_and(|r| r.contains(ipc::sessiond_labels::SHUTDOWN_AUTHORITY));
+        assert_eq!(
+            p.endpoint == Endpoint::Shutdown,
+            shutdown,
+            "a name on the wrong endpoint of its provider"
+        );
     }
     for name in &def.seed
     {
@@ -707,6 +728,7 @@ mod tests
                     && def.stop_endpoint
                     && def.session_creator
                     && def.reserve
+                    && def.shutdown_endpoint()
                     && def.provides.iter().any(|p| p.grant)
             }),
             "no seed is a taken recipe of sessiond"

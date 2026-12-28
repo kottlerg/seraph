@@ -80,7 +80,7 @@ unsafe impl Sync for NotificationState {}
 // Pins the retype-slot budget assumed by `cap::retype::dispatch_for(Notification)`:
 // `NOTIFICATION_RAW_BYTES` (the 24 B `NotificationObject` wrapper plus this state,
 // asserted equal in `cap::retype` to the ABI `NOTIFICATION_RETYPE_BYTES` that
-// `dispatch_for` and `dealloc_object_one` charge) must fit BIN_128
+// `dispatch_for` and `cap::object::source_bytes` charge) must fit BIN_128
 // (128 B). Catches a future field addition that would overflow the bin.
 const _: () = {
     assert!(crate::cap::retype::NOTIFICATION_RAW_BYTES <= 128);
@@ -214,6 +214,61 @@ pub unsafe fn notification_send(
     // SAFETY: paired with lock_raw above.
     unsafe { sig.lock.unlock_raw(saved) };
     result
+}
+
+/// Take the kernel log's binding and the wait set that holds it, if any, off
+/// `sig` ([`detach_dying_source`](crate::ipc::wait_set::detach_dying_source)),
+/// and wake one batch of the threads blocked on it with their parks stamped
+/// `Interrupted`; returns whether one is left.
+///
+/// Called by the teardown of a notification whose last reference is gone, until
+/// none is left. An IRQ binding holds a reference on the notification it names,
+/// released only once no device-IRQ delivery can reach it (`irq` module doc
+/// § Notification references), so no binding names this one.
+///
+/// # Safety
+/// `sig` must be a valid pointer to a live `NotificationState` whose last
+/// reference is gone. No lock is held.
+#[cfg(not(test))]
+pub unsafe fn notification_drop(sig: *mut NotificationState) -> bool
+{
+    // The kernel log's binding holds no reference: it is cleared
+    // before the state is freed, so the timer tick's signal never
+    // reaches a freed notification, and its wake of a waiter the
+    // signal claimed has nulled that waiter's binding. It takes
+    // the binding's lock only when the binding names this state.
+    crate::klog::forget_notification(sig);
+
+    // Each waiter is claimed under sig.lock, as notification_send claims
+    // (#160), and, as a multi-waiter drain, also woken under it, a
+    // batch at a time (core/kernel/docs/scheduling-internals.md
+    // § Lock Hierarchy rule 5), so a concurrent dealloc(waiter)
+    // BlockedOnNotification unlink (which takes sig.lock and spins
+    // on wake_in_flight) cannot free a TCB before its
+    // enqueue_and_wake commits. No reference is left to park on
+    // the notification through, so no waiter joins meanwhile.
+    // SAFETY: sig is live (contract).
+    let lock = unsafe { &(*sig).lock };
+    // SAFETY: the returned flags are passed to the unlock_raw below.
+    let saved = unsafe { lock.lock_raw() };
+    // SAFETY: sig is live until the caller's free, its last reference gone;
+    // sig.lock is held, and no other lock. A later batch finds no set left.
+    unsafe {
+        crate::ipc::wait_set::detach_dying_source(
+            sig.cast::<u8>(),
+            crate::ipc::wait_set::WaitSetSourceTag::Notification,
+        );
+    }
+    // SAFETY: sig is live (contract).
+    let waiters = unsafe { &raw mut (*sig).waiters };
+    // SAFETY: sig.lock is held, and no other lock; sig is live until the
+    // caller's free.
+    let left = unsafe { crate::ipc::interrupt_waiters_batch(waiters) };
+    // SAFETY: sig is live, and sig.lock, held, serialises the observer.
+    unsafe { (*sig).refresh_observer() };
+    // SAFETY: `saved` is this hold's flags.
+    unsafe { lock.unlock_raw(saved) };
+    left
 }
 
 /// Whether a thread waits on `sig`. Exact when nobody can start a wait or send

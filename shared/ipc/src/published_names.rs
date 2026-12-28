@@ -282,7 +282,7 @@ pub const SESSIOND_OPERATOR: &[u8] = b"sessiond.operator";
 /// `GRANT`; seeded by the terminal.
 pub const SESSIOND_CONSOLE: &[u8] = b"sessiond.console";
 
-/// SEND on sessiond's service endpoint with a client badge carrying
+/// SEND on sessiond's shutdown endpoint with a client badge carrying
 /// `sessiond_labels::SHUTDOWN_AUTHORITY`: `END_SESSIONS`, which ends every
 /// session before a power-off or reset, and `RESUME_SESSIONS`, which admits
 /// opens again when the act did not take effect

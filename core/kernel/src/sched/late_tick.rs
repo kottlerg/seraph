@@ -318,9 +318,9 @@ pub struct LateTickSlot
 /// is every field's initial value: no deadline armed, no halt, no record.
 pub struct LateTicks
 {
-    /// The clock value the next tick is due at, as the previous tick armed it
-    /// (the TSC-deadline value, the periodic timer's entry plus a period, or
-    /// `stimecmp`); 0 before the first tick.
+    /// The clock value the next tick is due at, the previous tick's entry plus
+    /// a period; 0 before the first tick. It is no register's value: the TSC
+    /// deadline or `stimecmp` holds the counter value it converts to.
     armed: AtomicU64,
     /// The clock value at which the idle loop last halted this CPU, 0 when it
     /// is not halted: set by [`note_halt`], cleared by [`end_halt`] and by

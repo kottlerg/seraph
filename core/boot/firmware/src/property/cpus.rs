@@ -14,6 +14,13 @@ use crate::cpus::{cpu_id_capacity, place_cpu_ids, record_cpu_id};
 /// Slots the check gives the placement at most.
 const MAX_SLOTS: usize = 8;
 
+/// The IDs whose records the check makes one by one, at most. A record reads
+/// the slots, the count and its ID and no position in the list, so the records
+/// of a longer list, which any large input is read as, meet the array in no
+/// other state: at most [`MAX_SLOTS`] new IDs fill it, and each ID after them
+/// is held or finds it full.
+const MAX_RECORDS: usize = 64;
+
 /// Check the placement on `input`, read as a slot count (its first byte,
 /// modulo 9), the BSP's ID and the listed IDs (little-endian `u16`s).
 ///
@@ -38,11 +45,11 @@ pub(crate) fn cpus_holds(input: &[u8])
     let slots = usize::from(slots) % (MAX_SLOTS + 1);
     let mut out = [0u32; MAX_SLOTS];
     place_holds(bsp, &list, out.get_mut(..slots).unwrap_or_default());
-    // The records the placement makes, one by one.
+    // The first records the placement makes, one by one.
     let mut ids = [0u32; MAX_SLOTS];
     let ids = ids.get_mut(..slots).unwrap_or_default();
     let mut count = 0;
-    for id in core::iter::once(bsp).chain(list)
+    for id in core::iter::once(bsp).chain(list).take(MAX_RECORDS)
     {
         count = record_holds(id, ids, count);
     }

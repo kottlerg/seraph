@@ -12,7 +12,7 @@
 # (docs/conventions.md § CI Gating). A pull request owes a local run of each
 # harness and fuzz target its change touches instead. docs/testing.md
 # § Bounded verification (Measured time) gives the time of a run that proves
-# every job of .github/workflows/kani.yml; the fuzz job takes about 10 to 18
+# every job of .github/workflows/kani.yml; the fuzz job takes about 8 to 14
 # minutes, by the runner it lands on.
 
 name: kani-fuzz
@@ -61,7 +61,7 @@ jobs:
   # a run is reproduced by the same command.
   fuzz:
     runs-on: ubuntu-latest
-    # A run of every target takes about 10 to 18 minutes, by the runner; each
+    # A run of every target takes about 8 to 14 minutes, by the runner; each
     # target's run of the default count is capped at 16 minutes
     # (DEFAULT_CAP_SECS of xtask/src/commands/fuzz.rs), and this is the
     # backstop for the rest.

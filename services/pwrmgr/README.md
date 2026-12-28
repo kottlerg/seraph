@@ -93,22 +93,22 @@ issued, and a reboot about one second after.
 
 Before logd's flush on `SHUTDOWN`, `REBOOT` and the x86-64 power button, pwrmgr calls sessiond's
 `END_SESSIONS` (`sessiond_labels::END_SESSIONS`, label 7, no data word, no cap) through its
-`sessiond.shutdown` seed, bounded by `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS` (2000 ms), and
-goes on whether or not sessiond answered. sessiond then refuses every `OPEN_SESSION` with
-`SHUTTING_DOWN` (8), posts `TERMINATE_CODE` to each started leader, waits for the sessions to end
-up to their profiles' shutdown grace, counted from the step's start and clamped to the ceiling less
+`sessiond.shutdown` seed, a SEND on sessiond's shutdown endpoint, on which no operator's request can
+be ahead of it, bounded by `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS` (2000 ms), and goes on
+whether or not sessiond answered. sessiond then refuses every `OPEN_SESSION` with `SHUTTING_DOWN`
+(8), posts `TERMINATE_CODE` to each started leader, waits for the sessions to end up to their
+profiles' shutdown grace, counted from the step's start and clamped to the ceiling less
 `SHUTDOWN_DESTROY_MARGIN_MS` (500 ms), ends each session still running (it destroys the leader,
-where procmgr destroys every process below it and posts its relay, and the session's view
-service), logs `every session ended for shutdown (<n> ended)` and replies `SUCCESS` with `data[0]`
-the number ended, within the ceiling for up to about 100 sessions left past their grace
+where procmgr destroys every process below it and posts its relay, and the session's view service),
+logs `every session ended for shutdown (<n> ended)` and replies `SUCCESS` with `data[0]` the number
+ended, within the ceiling for up to about 100 sessions left past their grace
 ([docs/session-supervision.md](../../docs/session-supervision.md#session-end) § Session end;
-[docs/limits.md](../../docs/limits.md)).
-pwrmgr logs `sessions ended: <n>` on that reply when it comes
-within the ceiling, before it waits on logd's flush, or `sessions not ended, ...` at warn otherwise.
-When the power-off or reset then returns and the platform runs on, pwrmgr calls `RESUME_SESSIONS`
-(label 8) under the same bound, so sessiond admits opens again (`sessions resumed`, or
-`sessions not resumed, ...` at warn). An image without sessiond leaves the seed absent and pwrmgr
-skips the step; the core-death power-off does not take it.
+[docs/limits.md](../../docs/limits.md)). pwrmgr logs `sessions ended: <n>` on that reply when it
+comes within the ceiling, before it waits on logd's flush, or `sessions not ended, ...` at warn
+otherwise. When the power-off or reset then returns and the platform runs on, pwrmgr calls
+`RESUME_SESSIONS` (label 8) under the same bound, so sessiond admits opens again (`sessions
+resumed`, or `sessions not resumed, ...` at warn). An image without sessiond leaves the seed absent
+and pwrmgr skips the step; the core-death power-off does not take it.
 
 Before it acts on `SHUTDOWN`, `REBOOT` or the power button, pwrmgr waits on logd's flush barrier
 (`log_labels::LOG_FLUSH`, with the `ORDERLY` flag in `data[0]` for an orderly end, through its
@@ -202,12 +202,12 @@ its power-off is armed, and checks the power-off
    `REGISTRY_QUERY_AUTHORITY | SHUTDOWN_DEVICE_AUTHORITY`-badged SEND on devmgr's registry as
    bootstrap `cap[1]`, and the `POWER_AUTHORITY`-badged SEND on acpid's endpoint as `cap[2]`, and
    the `LOG_FLUSH_AUTHORITY`-badged SEND on logd's master log endpoint as `cap[3]`, the flush
-   barrier pwrmgr waits on before every power-off and reset, and the SEND on sessiond's service
+   barrier pwrmgr waits on before every power-off and reset, and the SEND on sessiond's shutdown
    endpoint carrying `sessiond_labels::SHUTDOWN_AUTHORITY` (right 1) as `cap[4]`, for `END_SESSIONS`
-   and `RESUME_SESSIONS`, which pwrmgr alone seeds; pwrmgr is the only recipe seeding the first two.
-   RISC-V uses the first and x86-64 the second (see Responsibilities). svcmgr publishes
-   `acpid.power` once acpid has launched, and launches acpid before pwrmgr because pwrmgr seeds it
-   ([Reconciliation](../svcmgr/docs/service-definitions.md#reconciliation)).
+   and `RESUME_SESSIONS`, which no other recipe of the default image seeds; pwrmgr is the only
+   recipe seeding the first two. RISC-V uses the first and x86-64 the second (see Responsibilities).
+   svcmgr publishes `acpid.power` once acpid has launched, and launches acpid before pwrmgr because
+   pwrmgr seeds it ([Reconciliation](../svcmgr/docs/service-definitions.md#reconciliation)).
 3. Consumers permitted to power the platform off seed `pwrmgr.shutdown`
    (e.g. svctest); the badge rides through the registry lookup unchanged,
    and the name is seed-only, so `QUERY_ENDPOINT` does not hand it out

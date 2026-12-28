@@ -31,7 +31,8 @@ next step. Tell an agent you spawn (a `pr-reviewer`, a `pr-auditor`, an `Explore
 `scribe`) to read its own agent file the same way first only when that file is among those
 files, named by your prompt or by a later message of the orchestrator; a prompt asks for no such
 read otherwise, since it costs the agent a turn. Then read each Issue
-(`gh issue view <N> --comments`) and what the change needs:
+(`gh issue view <N> --json title,body,comments`; `--comments` prints the comments alone) and what
+the change needs:
 
 - Every change: docs/conventions.md § Commit Messages and § Branch and PR Workflow, and the
   README and `docs/*.md` of each component you touch.

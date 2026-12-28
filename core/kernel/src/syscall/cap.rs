@@ -594,6 +594,7 @@ pub fn sys_cap_create_thread(tf: UserFrame) -> Result<u64, SyscallError>
                 fault_badges: bindings.badges(),
                 fault_outcome: core::sync::atomic::AtomicU8::new(0),
                 fault_redirect: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+                owed_delete: crate::cap::hosted::OwedDelete::new(),
                 in_fault_delivery: false,
                 fault_delivery_class: 0,
                 fault_rebound: false,
@@ -660,7 +661,7 @@ pub fn sys_cap_create_thread(tf: UserFrame) -> Result<u64, SyscallError>
     }
     // Register before the cap becomes visible: the TCB already names its
     // CSpace and AddressSpace, and the teardown of either must find it
-    // (`sched::stop_threads_bound_to`). The rollback arm unregisters.
+    // (`sched::stop_bound_batch`). The rollback arm unregisters.
     // SAFETY: tcb_ptr holds the TCB just constructed above, which is not yet
     // on the registry.
     unsafe { crate::sched::thread_registry::register(tcb_ptr) };
@@ -952,9 +953,19 @@ fn resolve_delete_target(
 /// specified in `core/kernel/docs/syscalls.md` § `SYS_CAP_DELETE`.
 ///
 /// Idempotent: deleting a Null slot returns success.
+///
+/// The delete of the caller's own last capability to a `CSpace` or an address
+/// space tears the object down, for a time whoever filled it chose, and ends its
+/// entry between two steps when its CPU has other work
+/// ([`super::long_call::stops_after_batch`]). It is a continued call: its thread
+/// makes it again with the same handle, which by then names no slot, and it goes
+/// on with the teardown its thread's TCB names, or finds that the reaper has
+/// ended it meanwhile (`cap::hosted`).
 #[cfg(not(test))]
-pub fn sys_cap_delete(tf: UserFrame) -> Result<u64, SyscallError>
+pub fn sys_cap_delete(tf: UserFrame) -> Result<super::Progress, SyscallError>
 {
+    use super::Progress;
+    use crate::cap::object::teardown::Deleted;
     let slot_handle = tf.arg(0);
     let slot_idx = syscall::cap_handle_index(slot_handle);
 
@@ -991,7 +1002,26 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<u64, SyscallError>
         Err(early) =>
         {
             crate::cap::DERIVATION_LOCK.write_unlock();
-            return early;
+            // SAFETY: tcb is the running thread's.
+            if !unsafe { &(*tcb).owed_delete }.owes(slot_handle)
+            {
+                return early.map(|_| Progress::Done);
+            }
+            // The freed slot's handle: an entry of this call before this one
+            // freed it.
+            // SAFETY: the running thread, in a syscall, with no lock held.
+            let deleted = unsafe {
+                crate::cap::object::teardown::resume_delete(
+                    tcb,
+                    slot_handle,
+                    super::long_call::stops_after_batch,
+                )
+            };
+            return Ok(match deleted
+            {
+                Deleted::Done => Progress::Done,
+                Deleted::Stopped => Progress::Continued(tf.continue_call(&[])),
+            });
         }
     };
     let obj_ptr = target.object;
@@ -1030,15 +1060,25 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<u64, SyscallError>
     else
     {
         // No slot without an object passes resolve_delete_target.
-        return Ok(0);
+        return Ok(Progress::Done);
     };
 
     // Outside the lock: the release may take others.
-    // SAFETY: the freed slot's reference, which nothing else can release;
-    // syscall context with no lock held.
-    unsafe { crate::cap::object::release_freed(freed) };
-
-    Ok(0)
+    // SAFETY: the freed slot's reference, which nothing else can release; the
+    // running thread's syscall with no lock held.
+    let deleted = unsafe {
+        crate::cap::object::release_deleted(
+            freed,
+            tcb,
+            slot_handle,
+            super::long_call::stops_after_batch,
+        )
+    };
+    Ok(match deleted
+    {
+        Deleted::Done => Progress::Done,
+        Deleted::Stopped => Progress::Continued(tf.continue_call(&[])),
+    })
 }
 
 /// `SYS_CAP_REVOKE` (15): revoke all capabilities derived from a slot.

@@ -22,8 +22,8 @@
 //! of the restart cap set.
 
 use crate::definitions::launch::{
-    LaunchKind, assemble_boot_caps, delete_caps, mint_logd_boot_caps, resolve_seeds,
-    serve_boot_slots,
+    LaunchKind, assemble_boot_caps, delete_caps, mint_logd_boot_caps, push_last_recvs,
+    resolve_seeds, serve_boot_slots,
 };
 use crate::definitions::reconcile::ServiceTable;
 use crate::definitions::{build_blob, cwd_rights};
@@ -2014,7 +2014,7 @@ fn hung_in_bootstrap(
 
 /// Assemble the restart bootstrap cap set for `svc`, with, for the log sink,
 /// the kind of its start (`svcmgr_defs::sink_watch::Kind`). Returns `None`,
-/// with the resolved seeds released, when the provider-RECV derive fails; the
+/// with the resolved seeds released, when a RECV derive fails; the
 /// caller then destroys the new child.
 ///
 /// The log-sink service (real-logd) gets a freshly-minted round from the
@@ -2106,18 +2106,18 @@ fn restart_boot_caps(
     {
         restart_caps.push(session_creator);
     }
-    // A `stop_endpoint = yes` service's stop-endpoint RECV rides the last
-    // slot, as on first launch, derived from the source the entry holds.
-    if svc.stop_endpoint != 0
+    // A RECV on the stop endpoint, then one on the shutdown endpoint, ride the
+    // last slots of a service that has them, as on first launch, derived from
+    // the sources the entry holds.
+    if let Err(endpoint) =
+        push_last_recvs(&mut restart_caps, svc.stop_endpoint, svc.shutdown_endpoint)
     {
-        let Ok(recv) = syscall::cap_derive(svc.stop_endpoint, syscall::RIGHTS_EP_RECEIVE)
-        else
-        {
-            std::os::seraph::log!(warn: "restart {}: stop RECV derive failed", svc.name_str());
-            delete_caps(&restart_caps);
-            return None;
-        };
-        restart_caps.push(recv);
+        std::os::seraph::log!(
+            warn: "restart {}: {endpoint} RECV derive failed",
+            svc.name_str()
+        );
+        delete_caps(&restart_caps);
+        return None;
     }
 
     let provided_recv = if svc.provided_endpoint != 0

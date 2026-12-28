@@ -432,11 +432,11 @@ serves [`STOP_CANDIDATE`](#label-5-stop_candidate) and [`LIST_CANDIDATES`](#labe
 ([Session Supervision § Stop Sources](../../../docs/session-supervision.md#stop-sources)). That
 endpoint is the service endpoint, or, for a recipe that sets
 [`stop_endpoint = yes`](service-definitions.md#stop_endpoint), the second, stop endpoint svcmgr
-creates for it, on which no name is published and whose RECV the instance receives in the last
-bootstrap slot. svcmgr derives each SEND (`cap_derive_badge`) from the original of that endpoint it
-holds for the service's life; the endpoint persists across the source's restarts. The class is the
-recipe's, never the source's own claim. A service is listed while an instance runs; one whose SEND
-svcmgr cannot derive is logged and left out of the page.
+creates for it, on which no name is published and whose RECV the instance receives in the bootstrap
+slot that section states. svcmgr derives each SEND (`cap_derive_badge`) from the original of that
+endpoint it holds for the service's life; the endpoint persists across the source's restarts. The
+class is the recipe's, never the source's own claim. A service is listed while an instance runs; one
+whose SEND svcmgr cannot derive is logged and left out of the page.
 
 The walk is in svcmgr's table order, from a slot cursor, as
 [`LIST_CANDIDATES`](#label-6-list_candidates)' is. A page holds at most

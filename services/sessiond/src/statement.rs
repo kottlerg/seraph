@@ -56,6 +56,10 @@ const READER_PATH: &str = "/system/services/sessiond-reader";
 /// faults at once.
 const CRASH_FIXTURE: (&str, &[&str]) = ("/system/tests/fixtures/service-modes", &["fault"]);
 
+/// The service fixture a services-layer read of `READ_HANG` creates in the
+/// reader's place, in the mode in which it waits for good.
+const HANG_FIXTURE: (&str, &[&str]) = ("/system/tests/fixtures/service-modes", &["hang"]);
+
 /// The max of the reader's budget node in pages (docs/limits.md): its image,
 /// stacks and heap, the index and each file procmgr reads for it, and the
 /// buffer.
@@ -89,6 +93,8 @@ pub enum Mode
     Fault,
     /// Judged as image policy's `machine-config = refuse` judges it.
     AsRefuse,
+    /// The hanging fixture in the reader's place.
+    Hang,
 }
 
 impl Mode
@@ -101,6 +107,7 @@ impl Mode
             sl::READ_PLAIN => Some(Self::Plain),
             sl::READ_FAULT => Some(Self::Fault),
             sl::READ_AS_REFUSE => Some(Self::AsRefuse),
+            sl::READ_HANG => Some(Self::Hang),
             _ => None,
         }
     }
@@ -287,6 +294,7 @@ impl Reader
         let program = match mode
         {
             Mode::Fault => CRASH_FIXTURE,
+            Mode::Hang => HANG_FIXTURE,
             Mode::Plain | Mode::AsRefuse => (READER_PATH, &[][..]),
         };
         let options = LeaderCreate {

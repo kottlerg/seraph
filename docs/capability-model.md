@@ -876,7 +876,8 @@ number of rights it defines:
 | memmgr | client (5: phys class, swap, pool status, process authority, hold); node handle (8: its 7 node labels and registering a process under the node, a charge-only handle holding a subset); object handle (0) | 3 | 8 |
 | svcmgr service endpoint | client (2: publish, handover) | 1 | 2 |
 | svcmgr stop endpoint | client (0); stop (0) | 2 | 0 |
-| sessiond service endpoint | client (4: operator, shutdown, console, remote) | 1 | 4 |
+| sessiond service endpoint | client (3: operator, console, remote) | 1 | 3 |
+| sessiond shutdown endpoint | client (1: shutdown) | 1 | 1 |
 | sessiond stop endpoint (a stop source) | client (0); stop (0) | 2 | 0 |
 | a server session's declared endpoint | client (up to 12: those its server's profile declares, `endpoints`) | 1 | 12 |
 | sessiond resolve endpoint | client (up to 8: the one set names the client session's `uses` entry by its index) | 1 | 8 |

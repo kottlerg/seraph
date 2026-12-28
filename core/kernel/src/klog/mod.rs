@@ -9,8 +9,8 @@
 //!
 //! Before a reader attaches, and after one stalls, [`print`] writes each line
 //! straight to the console as it always did. While one is attached it
-//! appends the line to the ring instead, and the next timer tick signals the
-//! reader's bound notification. Failure reports ([`print_direct`]), the
+//! appends the line to the ring instead, and the CPU signals the reader's bound
+//! notification at its next timer tick, or before it halts. Failure reports ([`print_direct`]), the
 //! panic handler and the hardlockup detector's report always write directly,
 //! after printing the records no reader has acknowledged ([`flush`]). The
 //! design, the lock order and the reader protocol are in
@@ -108,11 +108,11 @@ static LAST_READ_SEQ: AtomicU64 = AtomicU64::new(0);
 static SINCE_US: AtomicU64 = AtomicU64::new(0);
 static STALLED_AT: AtomicU64 = AtomicU64::new(0);
 
-/// A record was appended since the last timer tick signalled the reader.
+/// A record was appended since the reader was last signalled.
 static PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Serialises the binding: its change, its clearing when the notification
-/// is freed, and the tick's signal through it. The signal's send takes, under
+/// is freed, and the signal through it. The signal's send takes, under
 /// it, the notification's lock and, for a notification in a wait set, the
 /// wait set's lock, then the woken waiter's `sched_lock` and a CPU's
 /// scheduler lock; so it is never taken while any of those is held
@@ -167,7 +167,7 @@ pub fn print(level: Level, sink: Sink, args: core::fmt::Arguments)
 }
 
 /// Append one line as a record formed at `us`, and leave the reader's signal
-/// pending for the next tick. Under [`KLOG_LOCK`].
+/// pending ([`signal_pending`]). Under [`KLOG_LOCK`].
 fn append(level: Level, us: u64, args: core::fmt::Arguments)
 {
     let mut w = RING.begin();
@@ -374,33 +374,37 @@ pub fn complete_read(ack_seq: u64, returned_last: u64)
     unsafe { KLOG_LOCK.unlock_raw(saved) };
 }
 
-/// The timer tick's work, on every CPU: signal the reader once records were
-/// appended since the last tick, and, on the BSP, end the attach of a reader
-/// that has stalled (`ring::Cursor::stalled`). `cpu` is the ticking CPU's
-/// index; the BSP is CPU 0.
+/// Signal the reader when records were appended since it was last signalled.
+/// Called by the timer tick of a CPU that runs a thread, and by the idle loop,
+/// with interrupts masked up to its halt, so an append on a CPU is signalled at
+/// that CPU's next tick or before it halts, whichever comes first
+/// (core/kernel/docs/kernel-log.md § Reader notification). One load when
+/// nothing was appended.
 ///
 /// # Safety
-/// Interrupt context with interrupts disabled, holding no lock.
+/// Interrupts are disabled, and the caller holds no lock.
 #[cfg(not(test))]
-pub unsafe fn tick(cpu: usize)
+pub unsafe fn signal_pending()
 {
-    let bsp = cpu == 0;
     if PENDING.load(Ordering::Relaxed) && PENDING.swap(false, Ordering::Acquire)
     {
         // SAFETY: caller contract.
         unsafe { signal_reader() };
     }
-    if bsp && ATTACHED.load(Ordering::Relaxed)
-    {
-        stall_check();
-    }
 }
 
-/// End the attach of a reader that has stalled, checked first without the
-/// lock and again under it, and report the stall in the same hold.
+/// The timer tick's check, on every CPU: end the attach of a reader that has
+/// stalled (`ring::Cursor::stalled`), checked first without the lock and again
+/// under it, and report the stall in the same hold. Loads alone while no
+/// reader has stalled; of the CPUs whose ticks find one stall, the first to
+/// take the lock reports it.
 #[cfg(not(test))]
-fn stall_check()
+pub fn check_stall()
 {
+    if !ATTACHED.load(Ordering::Relaxed)
+    {
+        return;
+    }
     let Some(now) = crate::console::now_us()
     else
     {
@@ -451,7 +455,7 @@ fn stall_check()
 /// (`crate::ipc::lock_bound_source`).
 ///
 /// # Safety
-/// Interrupt context with interrupts disabled.
+/// Interrupts are disabled, and the caller holds no lock.
 #[cfg(not(test))]
 unsafe fn signal_reader()
 {
@@ -481,7 +485,8 @@ unsafe fn signal_reader()
         // allocated until the wake has nulled the waiter's binding (the
         // function's doc).
         // SAFETY: tcb is the waiter notification_send claimed for wake; the
-        // waker is the timer tick, not a thread, so the wake takes no hint.
+        // waker is the timer tick or the idle loop, not a thread, so the wake
+        // takes no hint.
         let target_cpu = unsafe { crate::sched::select_target_cpu(tcb) };
         // SAFETY: tcb and target_cpu are valid; as in irq's signal.
         unsafe { crate::sched::enqueue_and_wake(tcb, target_cpu) };
@@ -517,7 +522,7 @@ pub unsafe fn bind(sig: *mut NotificationState, bits: u64)
 /// stored it did so before releasing its pin, which happens before the
 /// deallocation. A load that finds another value reads a store made, under
 /// [`BINDING_LOCK`] and with `Release`, after every critical section that read
-/// `sig` from the binding, the tick's signal through `sig` among them; the
+/// `sig` from the binding, the signal through `sig` among them; the
 /// `Acquire` load orders those sections before the state is freed.
 pub fn forget_notification(sig: *mut NotificationState)
 {
@@ -541,7 +546,7 @@ mod tests
 {
     use super::*;
 
-    // Defect caught: the tick's signal woke the waiter its send claimed after
+    // Defect caught: the reader's signal woke the waiter its send claimed after
     // releasing BINDING_LOCK, so a deallocation's forget_notification could
     // pass before the wake nulled the waiter's binding, and a canceller then
     // took a ticket on the freed notification's lock through that binding.

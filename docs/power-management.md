@@ -154,7 +154,8 @@ until a consumer needs one.
   offset so that the clock continues from that value. The offset is applied where the clock is read
   and where a deadline is written to the timer, and nowhere else. It reads the counter afresh and
   assumes nothing about it, since the counter restarts on some machines and runs on across the
-  sleep on others (§ Evidence).
+  sleep on others (§ Evidence). The kernel has the offset and the function that sets it
+  ([arch-interface.md](../core/kernel/docs/arch-interface.md) § `timer`); nothing calls it yet.
 - **Why.** Every bound in userspace is an interval on this clock. If suspended time counted, every
   one of them would expire at the first instruction after a wake, before the devices they wait on
   are back. The consumers are the threads' sleep deadlines and the kernel's own heartbeats; the
@@ -554,6 +555,6 @@ is what is wrong.
 
 ## Summarized By
 
-[README.md](../README.md), [Capability Model](capability-model.md),
-[Device Management](device-management.md), [Threat Model](threat-model.md),
-[services/pwrmgr/README.md](../services/pwrmgr/README.md)
+[README.md](../README.md), [Architecture Abstraction Layer](../core/kernel/docs/arch-interface.md),
+[Capability Model](capability-model.md), [Device Management](device-management.md),
+[Threat Model](threat-model.md), [services/pwrmgr/README.md](../services/pwrmgr/README.md)

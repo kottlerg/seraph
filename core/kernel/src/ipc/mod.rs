@@ -20,7 +20,7 @@
 //! This module also defines [`WaitQueue`], the FIFO of threads parked on an
 //! endpoint, a notification, an event queue, or a wait set, the claims every
 //! such source's waiters share ([`claim_waiter`], [`arm_timed_park`], and
-//! [`interrupt_all_waiters`]), and the batching of the drains that release
+//! [`interrupt_waiters_batch`]), and the batching of the drains that release
 //! every waiter of a source ([`drain_in_batches`]).
 
 use crate::sched::thread::ThreadControlBlock;
@@ -369,28 +369,29 @@ fn run_batches(
     }
 }
 
-/// Empty `queue` for the destruction of its source: pop every waiter, claim it
+/// Take one batch of emptying `queue` for the destruction of its source: pop
+/// at most [`DRAIN_BATCH_WAITERS`] waiters, claim each
 /// ([`claim_waiter`], value 0), stamp its park `INTERRUPTED`, and wake it,
-/// under the source lock `lock`, a batch at a time ([`drain_in_batches`]).
+/// all in the caller's hold of the source lock
+/// (core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 5, the
+/// multi-waiter drain). Returns whether a waiter is left, which stays queued
+/// and unclaimed until the next batch, as in [`drain_in_batches`].
 ///
 /// # Safety
-/// As for [`drain_in_batches`]: the caller holds `lock`, the source lock that
-/// owns `queue`, with flags `*saved`, and no other lock, where interrupts may
-/// be taken; the source is dying, so no thread parks on it again.
+/// The caller holds the source lock that owns `queue`, and no other lock; the
+/// source is dying, so no thread parks on it again.
 #[cfg(not(test))]
-pub(crate) unsafe fn interrupt_all_waiters(
-    queue: *mut WaitQueue,
-    lock: &crate::sync::Spinlock,
-    saved: &mut u64,
-)
+pub(crate) unsafe fn interrupt_waiters_batch(queue: *mut WaitQueue) -> bool
 {
-    // SAFETY: the queue is live and its lock held while the drain calls this.
-    let has_waiter = || !unsafe { (*queue).is_empty() };
-    let release_next = || {
-        // SAFETY: source lock held, and the queue not empty, while the drain
-        // calls this.
-        let waiters = unsafe { &mut *queue };
-        // SAFETY: as above.
+    // SAFETY: the queue is live and its lock held (contract).
+    let waiters = unsafe { &mut *queue };
+    for _ in 0..DRAIN_BATCH_WAITERS
+    {
+        if waiters.is_empty()
+        {
+            return false;
+        }
+        // SAFETY: source lock held, and the queue not empty.
         let tcb = unsafe { waiters.pop() };
         // SAFETY: tcb was just popped under the held source lock, which is its
         // episode claim.
@@ -409,9 +410,8 @@ pub(crate) unsafe fn interrupt_all_waiters(
         // and the lock order source → sched_lock → run-queue lock allows the
         // wake here.
         unsafe { crate::sched::enqueue_and_wake(tcb, cpu) };
-    };
-    // SAFETY: forwarded caller contract.
-    unsafe { drain_in_batches(lock, saved, has_waiter, release_next) };
+    }
+    !waiters.is_empty()
 }
 
 /// A parked thread's source lock held together with that thread's

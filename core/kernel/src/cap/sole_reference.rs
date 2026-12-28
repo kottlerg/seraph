@@ -430,10 +430,10 @@ fn claim_bucket(chains: &mut Chains, bucket: usize)
 /// with no lock held. A return reaches it when its CPU's
 /// `percpu::return_work::SOLE_REF` bit is set: a decrement on that CPU marked
 /// the table (`KernelObjectHeader::dec_ref`), a pass on it left fired nodes
-/// ([`drain_pass`] posts the bit again), or its timer tick found the table
-/// with work (`sched::timer_tick`), so every mark and every leftover is
-/// drained by a later return or idle pass on the CPU that made it, or by the
-/// next return to user mode of any CPU a tick reached meanwhile, one pass per
+/// ([`drain_pass`] posts the bit again), or its timer tick found a thread
+/// running and the table with work (`sched::timer_tick`), so every mark and
+/// every leftover is drained by a later return or idle pass on the CPU that
+/// made it, or by the next return to user mode of any CPU a tick reached meanwhile, one pass per
 /// return (core/kernel/docs/scheduling-internals.md § Return Work).
 ///
 /// Inline, it is one load and a branch when nothing is pending; the pass is

@@ -175,26 +175,21 @@ pub struct PerCpuScheduler
     /// read via current_load() by the load balancer and select_target_cpu.
     load: AtomicU32,
 
-    /// The idle pull's confirmation sample: the CPU this CPU found backlogged at its
-    /// previous idle tick (§ Load Balancing).
-    idle_pull_candidate: AtomicUsize,
-
-    /// The backlog episode of that CPU the sample read (§ Load Balancing).
-    idle_pull_episode: AtomicU32,
-
     /// This CPU's backlog episode under `lock`: advanced by the `link` that refills
     /// queues holding no thread but the idle thread, unless a removal emptied them,
-    /// which makes it odd for that link to restore (§ Load Balancing).
+    /// which makes it odd for that link to restore (§ Load Balancing, "Idle push").
     backlog_episode: AtomicU32,
 
-    /// Whether the previous idle tick held the candidate one tick more, a sibling of
-    /// this CPU being busy (§ SMT Awareness).
-    idle_pull_held: AtomicBool,
+    /// The episode this CPU's previous tick found, if any.
+    tick_backlog: AtomicU32,
 
-    /// Where the idle pull's scan starts: past the last candidate on which a pull
-    /// found nothing it could take, or past a window in which a tick found no
-    /// backlog (§ Load Balancing, "Scan windows").
-    idle_pull_cursor: AtomicUsize,
+    /// Whether this CPU is in the idle-CPU set, so it writes the shared set only when
+    /// that changes.
+    in_idle_set: AtomicBool,
+
+    /// Where the idle push starts its scan of the idle-CPU set (§ Load Balancing,
+    /// "Scan windows").
+    idle_push_cursor: AtomicUsize,
 
     /// The thread a home pass, a pull that keeps a pass, or a tick that finds a tail
     /// thread due, or a passed one waiting past the running thread's quantum, asks
@@ -836,7 +831,7 @@ they do not pass it (below).
 The fair rule is work-conserving, as the RT rule below is: a fair thread whose wake does not pass (a
 notification's, an interrupt's, a timer's, a wait set's, or its start) is not left queued behind a
 running thread while a CPU of its window idles. A producer that wakes its consumer and runs on so
-runs beside it, rather than holding it off until the producer blocks or an idle CPU's pull takes it
+runs beside it, rather than holding it off until the producer blocks or its CPU's idle push moves it
 a tick or two later (§ Load Balancing), and `ubench.pipeline` measures such a pair
 ([services/ubench/README.md](../../../services/ubench/README.md)). The rule reads nothing the
 least-load scan does not already read: the loads of the window, of which an idle CPU's is 0. Its
@@ -985,13 +980,14 @@ completes its round trip on one CPU.
 
 ### Load Balancing
 
-A pull-based balancer runs on every CPU's `timer_tick`: `sched::try_pull_idle` on a CPU
-running its idle thread, `sched::try_pull_balance` on any other. The timer keeps firing
-whatever the CPU runs, so a halted idle CPU keeps ticking: riscv64 re-arms `stimecmp` in its
-interrupt handler, and x86_64 re-arms the TSC deadline there or, in periodic APIC mode,
-reloads in hardware. The balancer consumes each CPU's run-queue load counter
+A CPU that runs a thread balances the machine at its own `timer_tick`, in three steps: the RT push
+(`sched::try_push_waiting_rt`) and the idle push (`sched::try_push_to_idle`) move threads that wait
+behind its running one to other CPUs, and the busy pull (`sched::try_pull_balance`) takes a thread
+from a busier CPU. A CPU that runs its idle thread does none of them, at its tick or in its idle
+loop: a CPU with queued threads runs one, so its own tick finds them, and an idle CPU has nothing to
+look for. The balancer consumes each CPU's run-queue load counter
 (`PerCpuScheduler::current_load()`, maintained by `enqueue` / `dequeue_highest` /
-`remove_from_queue`) and migrates at most one `Ready` thread per tick per CPU. The load is
+`remove_from_queue`). The load is
 the number of threads linked on the CPU's run queues. The running thread is not counted,
 and the CPU's idle thread is counted while it is linked: the idle loop leaves the idle
 thread through `schedule(Requeue::Always)`, which links it on the idle queue, where it stays
@@ -1000,59 +996,58 @@ than the threads queued behind its running one.
 
 The balancer counts queued threads without weighing them by class or level (§ Scheduling
 Classes): it evens out the number of queued threads per CPU, and `find_runnable` scans the
-victim's queues from the highest, so an RT thread is pulled before a fair one. A busy CPU's pull
-skips the fair queue's front segment, whose passed threads run on the victim when its running
-thread blocks, yields or its slice ends, and an idle CPU's pull reads it after every other queued
-thread, since a thread it takes runs at once: a caller passed behind a server that runs on is
-pulled by an idle CPU as any queued fair thread is, within the bound below. While RT work runs or
-waits on the victim, every pull reads the segment (§ Run Queue Structure), so a thread that loops
+source's queues from the highest, so an RT thread is moved before a fair one. A move to a busy CPU
+skips the fair queue's front segment, whose passed threads run on the source when its running
+thread blocks, yields or its slice ends, and a move to an idle CPU reads it after every other queued
+thread, since the thread moved runs at once: a caller passed behind a server that runs on is
+pushed to an idle CPU as any queued fair thread is, within the bound below. While RT work runs or
+waits on the source, every move reads the segment (§ Run Queue Structure), so a thread that loops
 at an RT level cannot strand a passed thread.
 
-A pulled thread that was passed keeps its pass: a thread taken from the victim's front segment,
-which holds the threads passed there and those that left the CPU for RT work or another fair thread,
-each on a turn it began ahead of the tail, or a fair server running on its caller's turn
-(`turn::holds_callers_turn`) wherever it is linked. The puller links it last of the passes in its
-own front segment, as a home pass links (`WakeLink::Home`), and, when it runs a fair thread, asks to
-displace that thread (§ Wake Preemption), which its next return to user mode decides; an idle puller
-runs the thread at once. The thread so waits behind no fair thread's slice on the puller, and runs
-on the turn it has: a server goes on charging its caller's turn. Every other pulled thread links at
-the puller's tail, with a due point there (§ Run Queue Structure), and its removal from the victim's
-tail keeps the victim's due chain exact. The turn is read once, without the lock of the caller that
-may take it back, so a claimant that ends the call meanwhile leaves the thread one pass on its own
-slice.
+A thread moved off a CPU that passed it keeps its pass: a thread taken from the source's front
+segment, which holds the threads passed there and those that left the CPU for RT work or another
+fair thread, each on a turn it began ahead of the tail, or a fair server running on its caller's
+turn (`turn::holds_callers_turn`) wherever it is linked. It links last of the passes in the
+destination's front segment, as a home pass links (`WakeLink::Home`), and, when the destination runs
+a fair thread, asks to displace that thread (§ Wake Preemption), which its next return to user mode
+decides; an idle destination runs the thread at once. The thread so waits behind no fair thread's
+slice there, and runs on the turn it has: a server goes on charging its caller's turn. Every other
+moved thread links at the destination's tail, with a due point there (§ Run Queue Structure), and
+its removal from the source's tail keeps the source's due chain exact. The turn is read once,
+without the lock of the caller that may take it back, so a claimant that ends the call meanwhile
+leaves the thread one pass on its own slice.
 
 **Scan windows.** Each scan of the CPUs on a wake or a tick path reads at most `CPU_SCAN_WINDOW`
-(128) of them (`sched::ScanWindow`): consecutive CPUs in index order from a cursor of the
-scanning CPU, wrapping. A wake's placement scans (§ Thread Assignment) read from the waker CPU's
-`wake_cursor`, a busy CPU's empty-queue scan from its `balance_cursor`, the idle scan from its
-`idle_pull_cursor`, and the RT push's scan from its `rt_push_cursor` (below); the scans of the
-balancer and the push leave their own CPU out and do not count it. In a boot whose window holds
-every CPU the scan may read, up to 128 CPUs for a wake and 129 for the others, a scan reads them
-all in index order from its cursor, and no scan moves its cursor past a window: a wake's cursor
-stays at CPU 0 and a wake does not load it, the busy pull's stays at CPU 0, the idle pull's moves
-only past a candidate as the idle rule below says, and the RT push's miss stores its cursor
-unchanged. In a larger boot every placement scan, and each balancer or push scan that finds
-nothing to act on (as each says below), moves its cursor to the CPU after its window, so
-successive scans of one CPU read successive windows and every CPU they may read within
-ceil(m / 128) scans, m being those CPUs' count. Each CPU's cursors start there at the CPU after
-its own, so the first windows of the CPUs
-read each CPU equally often, rather than every idle CPU reading CPUs 0 to 127 at the same tick and
-contending for their locks. After `sched::init` sets them at boot, only the CPU a cursor belongs
-to writes or reads it. The window caps a
-scan's cost at 128 CPUs' reads whatever the CPU count, where a full scan at the 8192 CPUs of
-`MAX_CPUS` reads 8192 remote cache lines at every wake and at every tick of every idle CPU. What
-it costs a boot above 128 CPUs is reach: a wake sees the least load or the lowest rank of its
-window rather than of every CPU, and a pull's bound gains one tick per window read before the one
-that holds its victim (below). The BSP's softlockup watchdog reads the CPUs in windows of the same
-size, a sweep across its ticks and scans rather than a scan of every CPU at each
-([scheduling-internals.md](scheduling-internals.md) § Softlockup Watchdog).
+(128) of them (`sched::ScanWindow`): consecutive CPUs in index order from a cursor of the scanning
+CPU, wrapping. A wake's placement scans (§ Thread Assignment) read from the waker CPU's
+`wake_cursor`, a busy CPU's empty-queue scan from its `balance_cursor`, and the RT push's scan from
+its `rt_push_cursor` (below); the scans of the balancer and the push leave their own CPU out and do
+not count it. In a boot whose window holds every CPU the scan may read, up to 128 CPUs for a wake
+and 129 for the others, a scan reads them all in index order from its cursor, and no scan moves its
+cursor: a wake's stays at CPU 0 and a wake does not load it, the busy pull's stays at CPU 0, and the
+RT push's miss stores its cursor unchanged. In a larger boot every placement scan, and each balancer
+or push scan that finds nothing to act on (as each says below), moves its cursor to the CPU after
+its window, so successive scans of one CPU read successive windows and every CPU they may read
+within ceil(m / 128) scans, m being those CPUs' count. Each CPU's cursors start there at the CPU
+after its own, so the first windows of the CPUs read each CPU equally often. The idle push reads the
+idle-CPU set rather than the CPUs: at most 128 CPUs of the set, in index order from its
+`idle_push_cursor`, which starts at the CPU after its own in every boot, so that CPUs pushing at
+once choose apart, and moves only past 128 CPUs of the set of which none was idle. After
+`sched::init` sets the cursors at boot, only the CPU a cursor belongs to writes or reads it. The
+window caps a scan's cost at 128 CPUs' reads whatever the CPU count, where a full scan at the 8192
+CPUs of `MAX_CPUS` reads 8192 remote cache lines at every wake. What it costs a boot above 128 CPUs
+is reach: a wake sees the least load or the lowest rank of its window rather than of every CPU, and
+a move's bound gains one tick per window read before the one that holds its CPU (below). The BSP's
+softlockup watchdog reads the CPUs in windows of the same size, a sweep across its ticks and scans
+rather than a scan of every CPU at each ([scheduling-internals.md](scheduling-internals.md) §
+Softlockup Watchdog).
 
-Victim selection is mode-dependent:
+**Busy pull.** Victim selection depends on the CPU's own load:
 
-- **Busy CPU, `my_load > 0`** — pick a pseudo-random victim (splitmix-style hash of the global
+- **`my_load > 0`** — pick a pseudo-random victim (splitmix-style hash of the global
   `LOAD_BALANCE_TICK` counter and the local CPU id). Skip if the victim is not significantly busier
   than us (`their_load <= my_load + LOAD_BALANCE_IMBALANCE_THRESHOLD`).
-- **Busy CPU, `my_load == 0`** — scan the other CPUs of its window (from
+- **`my_load == 0`** — scan the other CPUs of its window (from
   `PerCpuScheduler::balance_cursor`) and pull from a CPU whose load exceeds
   `LOAD_BALANCE_IMBALANCE_THRESHOLD` (`sched::empty_queue_victim`). In a boot of up to 129 CPUs the
   window holds every other CPU and the scan pulls from the heaviest, a tie past the threshold going
@@ -1073,108 +1068,105 @@ Victim selection is mode-dependent:
   the re-check under the locks refuses, which reads the same window again. Pure random victim
   selection converges only probabilistically and on small topologies sometimes wastes many ticks
   before picking the busy CPU.
-- **Idle CPU** (running its idle thread, its own queue empty) — a scan of the other CPUs of its
-  window, from its cursor (`PerCpuScheduler::idle_pull_cursor`), and a pull whatever the victim's
-  load; a tick whose scan finds no backlog moves the cursor past its window. The heaviest CPU's load
-  above `LOAD_BALANCE_IMBALANCE_THRESHOLD` is pulled at once, a tie on it going to a CPU of the idle
-  CPU's NUMA node (§ NUMA Awareness), any other tie to the first read. A smaller backlog, a thread
-  other than the idle thread queued on a CPU (a bit of the run-queue mask above the idle queue's),
-  is pulled once it has stood for a tick without a break: the idle CPU records the first such CPU in
-  its scan's order as its candidate, whatever its node, which keeps the bound below
-  (`PerCpuScheduler::idle_pull_candidate`; § NUMA Awareness), with that CPU's backlog episode
-  (`PerCpuScheduler::backlog`), and, at its next idle tick, pulls from that CPU if its backlog is
-  still the same episode, else moves its cursor to the CPU after that one and records afresh,
-  another CPU's backlog first when there is one. A CPU's backlog episode is a wrapping count,
-  advanced under the CPU's run-queue lock, that ends a backlog only when the CPU's own dispatch runs
-  it dry: the link that queues a thread other than the idle thread into queues holding none starts a
-  new episode, unless a removal from the queues (`remove_from_queue`) emptied them, which makes the
-  count odd so that the link restores the episode the removal broke off. So the same episode at both
-  ticks is one backlog that the CPU did not run dry between them, and the dispatch
-  (`dequeue_highest`) leaves the count alone. A priority change moves a queued thread between its
-  CPU's run queues with `PerCpuScheduler::relink`, which sets the new queue's bit before it clears
-  the old one's and changes neither the load nor the episode, so no reader, the lock-free sample
-  included, sees that backlog break. A removal ends no episode either: a thread unlinked and linked
-  again without running keeps its episode, and a backlog that a pull, a migration or a hold empties
-  and a link refills reads as the one before, which can cost one pull of a backlog that did not
-  stand a tick, a pull the bound below allows. The lock-free sample has one imprecision of its own:
-  a sample whose two loads (the run-queue mask, then the episode) straddle a dispatch running the
-  backlog dry and the link that refills it reads the refilled backlog's episode for the one it saw.
-  The next idle tick confirms it only if that backlog stood unbroken from the refill, inside the
-  sample, to that tick, so the pull takes a backlog that stood a tick less two loads; a pair that
-  runs the queues dry on every round trip has moved its episode on by that tick, and the race never
-  confirms it. The bound still holds: the early pull is a pull of a queued thread by an idle CPU,
-  which leaves that CPU busy, so it adds no tick to any thread's wait and never makes two busy CPUs
-  trade threads. Threads time-slicing behind one another on a CPU stay one episode, since
-  `schedule()` requeues the outgoing thread before it dequeues the next. An idle CPU with a busy SMT
-  sibling holds a confirmed candidate one tick more before it pulls (§ SMT Awareness). A CPU whose
-  queue holds only its idle thread is no backlog. The candidate is cleared after every attempt, when
-  no CPU has a backlog, and on every tick the CPU runs another thread. A pull from the candidate
-  that finds no thread it can take (`sched::PullOutcome::NothingPullable`: the backlog is pinned, or
-  still mid-handoff) moves the cursor to the CPU after the candidate, so the next backlog recorded
-  is another CPU's, and so does one whose re-check under the candidate's lock finds its backlog in a
-  later episode (below). So neither a CPU whose backlog no pull can take nor one whose backlog keeps
-  breaking within a tick, which would be recorded afresh at every tick, hides a backlog behind it.
-  The scan is `sched::idle_scan`, the decision `sched::idle_pull_step`, and the tick
-  `sched::idle_pull_tick`.
 
-The idle CPU's pull below the threshold is what keeps a thread from starving while a CPU
-idles. A thread queued behind a running thread that never blocks or yields to its level
-(an RT thread spinning on a lock the queued thread holds, under § Scheduling Classes'
-strict priority) stays queued for as long as that thread runs, save an unpinned RT thread, which
-the RT push below moves to a CPU running a lower level when one exists; a fair or pinned thread,
-and an RT thread while every other CPU runs at or above its level, stays. The threshold does not see
-one queued thread as an imbalance (a load of 2 with the linked idle thread), and a wake queues a
-thread behind a running one at that load by a pass, by the save-window pin, by a placement that read
-a CPU idle before it stopped idling, or, while no CPU of its window idles, by the sticky preferred
-CPU of `select_target_cpu`. An idle CPU
-therefore pulls it, or another queued thread, within 2 + 2k + 2d + 2r + w idle ticks: one tick
-to record it and one to pull it, plus what each other outcome of an idle tick costs. An idle CPU
-with a busy SMT sibling holds each confirmed candidate one tick before it pulls (§ SMT
-Awareness), so each two-tick cost below is three for it, and its bound is
-3 + 3k + 3d + 3r + w; the outcomes that cost no tick still cost none, since a pull above the
-threshold is not held.
+A busy CPU pulls at most one thread a tick, and only past the threshold, so two busy CPUs never
+trade threads: the steady state the threshold protects.
 
-- A window read ahead of the one holding the thread's CPU that holds no backlog costs one tick,
-  after which the cursor passes it ("Scan windows" above). w counts these windows: none in a boot
-  of up to 129 CPUs, and at most ceil((n - 1) / 128) - 1 in a boot of n CPUs above that.
+**Idle push.** The threshold does not see one queued thread as an imbalance (a load of 2 with the
+linked idle thread), and a thread queued behind a running thread that never blocks or yields to its
+level (an RT thread spinning on a lock the queued thread holds, under § Scheduling Classes' strict
+priority) stays queued for as long as that thread runs. So a CPU's tick also moves threads that wait
+behind its running one to CPUs with no work, whatever its load:
 
-- Recording a CPU ahead of it in the cursor's order whose queued threads no pull can take
-  (pinned, or mid-handoff) costs two ticks: one to record that CPU and one to find nothing
-  on it, after which the cursor passes it. k counts these CPUs.
-- A deferred pull (`sched::PullOutcome::Deferred`) costs at most two ticks. A pull is
-  deferred when a try-lock is contended, or when the revalidation under the thread's
-  `sched_lock` refuses a thread that `sys_thread_set_affinity` pinned after the pick (below).
-  A deferred pull from the candidate costs the tick it defers and one more to record a
-  candidate again, since every attempt clears the candidate. A deferred pull above the
-  threshold costs at most the tick in which the rule keeps its victim as the candidate, or
-  records it in the backlog's place. d counts these pulls.
-- Recording a candidate whose backlog clears before the pull from it, the thread running on its own
-  CPU, costs at most two ticks: the one that recorded it, and the pull's when the pull, rather than
-  the next tick's check, finds it cleared or in a later episode. r counts these candidates, a
-  backlog that clears and forms again among them; each moves the cursor past its CPU, where the next
-  scan starts, so the cursor only moves forward and r counts at most the CPUs ahead of the thread's
-  in the cursor's order. The queued thread the bound is for cannot be one: its CPU's queues hold it,
-  so no dispatch runs them dry, and its backlog stays one episode, with a queued-thread bit set,
-  until it runs; a priority change meanwhile moves it with `relink`, which neither empties the
-  queues to the lock-free sample nor changes the episode.
-- A pull above the threshold that the re-check of its rule refuses
-  (`sched::PullOutcome::RuleFailed`) or that finds nothing pullable
-  (`sched::PullOutcome::NothingPullable`) costs no tick, since the confirmation rule decides
-  the same tick (below). So the heaviest CPU, when its load is past the threshold with
-  nothing pullable on it, costs nothing; any other CPU past the threshold with nothing
-  pullable on it is recorded, and counts in k.
+1. Under its own run-queue lock, the tick records the CPU's backlog, its queued threads other than
+   the idle thread, and decides whether to push (`sched::idle_push_due`, `idle_cpus::pushes`): when
+   its load is above `LOAD_BALANCE_IMBALANCE_THRESHOLD`, at once; otherwise when the backlog is the
+   one its previous tick recorded (`PerCpuScheduler::confirm_backlog`), so that a backlog that
+   drains within a tick stays with the CPU whose caches hold it. It goes on only when the idle-CPU
+   set is not empty and `find_runnable` finds a thread a move may take (unpinned, `context_saved ==
+   1`), so a CPU whose waiting threads are all pinned scans nothing.
+2. With the lock released, it moves up to `PUSHES_PER_TICK` (4) threads, one after another, while
+   threads wait and the rule of step 1 holds (`idle_cpus::push`). For each it reads the CPUs of the
+   idle-CPU set and picks, of those with no work (`PerCpuScheduler::has_no_work`), the one with the
+   fewest busy SMT siblings (§ SMT Awareness), then one of its own NUMA node (§ NUMA Awareness),
+   then the first read. The scan ends at the first CPU of its node with no busy sibling, which
+   nothing ranks above.
+3. `pull_unpinned_ready(this CPU, target, PullRule::Idle)` moves the thread: the rule is decided
+   again under both run-queue locks, where the target must still have no work, and the wake of a
+   moved thread is the wake of any link on another CPU (§ Idle Thread). A target that was given work
+   meanwhile, or whose lock another CPU holds, is passed over for the next CPU of the set within the
+   same tick. A tick that empties the CPU's queues forgets the backlog, so a thread queued next has
+   a tick of its own.
 
-The rule stays bounded: only an idle CPU pulls below the threshold, and a pull leaves it busy, so
-two busy CPUs never trade threads (the steady state the threshold protects); a busy CPU with nothing
-queued but its idle thread draws no attempt; a backlog its CPU's dispatch runs dry between two idle
-ticks, even one that forms again, stays with the CPU whose caches hold it (one that a removal
-empties and a link refills reads as the one before, above); and a backlog of pinned threads, which
-no pull can take, draws at most one try-lock attempt per idle CPU every two ticks (three for an
-idle CPU with a busy SMT sibling) while its load reads at or below the threshold (above it, one per
-idle CPU every tick, and two in a tick whose pull above the threshold moves nothing while a
-candidate is confirmed).
+*The backlog episode.* The same backlog at two ticks means that the CPU's dispatch did not run its
+queues dry between them. A CPU's backlog episode is a wrapping count, advanced under the CPU's
+run-queue lock, that ends a backlog only when the CPU's own dispatch runs it dry: the link that
+queues a thread other than the idle thread into queues holding none starts a new episode, unless a
+removal from the queues (`remove_from_queue`) emptied them, which makes the count odd so that the
+link restores the episode the removal broke off. The dispatch (`dequeue_highest`) leaves the count
+alone. A priority change moves a queued thread between its CPU's run queues with
+`PerCpuScheduler::relink`, which changes neither the load nor the episode. A thread unlinked and
+linked again without running keeps its episode, which can cost one push of a backlog that did not
+stand a tick, a push the bound below allows. Threads time-slicing behind one another on a CPU stay
+one episode, since `schedule()` requeues the outgoing thread before it dequeues the next. Only this
+CPU's dispatch ends an episode, and it is in its tick, so the push needs no second look at it.
 
-A backlog that drains within a tick is not the pull's to spread: where its threads run is wake
+*The idle-CPU set.* The set (`sched::idle_cpus::IdleCpus`) is one bit per CPU of the boot. A CPU
+enters it in its idle loop, after the masked check that found no work and before the halt, and
+leaves it at its next tick that finds a thread running, so a CPU that a wake dispatched a thread on
+can stay in it for up to a tick. The set is a hint that names the CPUs worth reading: it decides no
+move, since the push reads `has_no_work` before it picks a CPU and again under both locks, and it
+carries no order, so every access to it is `Relaxed`. A push that reads the set before a CPU enters
+it finds that CPU at its next tick, since the backlog stands. A push that links a thread on a CPU
+about to halt cannot be missed there, whichever the push read: the link comes before the clear of
+the CPU's idle wake flag or the wake IPI, and the idle loop masks interrupts and sets the flag
+before it checks its queues, so either the check finds the thread or the wake ends the halt (§ Idle
+Thread; [scheduling-internals.md](scheduling-internals.md) § Wake Protocol Invariants).
+
+Each CPU records in its own scheduler whether it is in the set, so it writes the shared words only
+when that changes: at most two writes per CPU and tick, from a CPU that goes idle within every tick
+and runs a thread at every tick. 512 CPUs share a cache line of the set. A saturated machine finds
+the set empty and only reads it, and an idle one does not touch it. The case that writes most, every
+CPU both halting and ticking busy in each period, costs each CPU two transfers of that line per
+tick; the set is not split by node, since a push has to find an idle CPU of any node, and reading
+every node's words costs the reader what the split saves the writers.
+
+*The bound.* While some CPU has no work, a thread that a move may take waits at most
+2 + floor((q + f) / c) + w ticks of the CPU it waits on before that CPU's tick moves it or its own
+CPU runs it:
+
+- One tick records the backlog and one pushes, or one alone when the load is above the threshold.
+- c is how many threads a tick can move: `PUSHES_PER_TICK` (4), or the number of CPUs with no work
+  at that tick when fewer.
+- q counts the threads the pick takes before it: those queued ahead of it that can move.
+- f counts the pushes that the locks refuse: the target was given work since the scan read it, or a
+  try-lock was contended. Each uses one of the tick's attempts.
+- w counts the windows of 128 CPUs of the set read before one with an idle CPU in it, one tick each:
+  none in a boot of up to 129 CPUs. A CPU of the set that is not idle leaves it within its next
+  tick, so such a window holds CPUs dispatched on in the last tick.
+
+No CPU's tick but the one the thread waits on takes part, so the bound is in that CPU's ticks. A CPU
+whose tick is held off does not shed its queue for as long: a tick that falls in a masked stretch is
+taken at the next unmasking (§ Late Ticks), so the bound grows by the longest such stretch of that
+CPU, and a virtual CPU the host does not run takes no tick until it runs again. A wake does not add
+threads to such a queue while it has a choice: placement reads the loads and the running threads
+themselves, never the ticks, so it passes over a CPU that runs a thread, whether or not that CPU
+ticks, while a CPU of its window idles. It places a thread behind a running one, with a CPU idle
+elsewhere, only in these cases (§ Thread Assignment):
+
+- a hard affinity;
+- a pass or a home pass, whose thread is to run next where it is linked;
+- the save-window pin, while the thread's registers are still being saved on that CPU;
+- a synchronous wake that its guard admits onto the waker's CPU, where the waker is about to block;
+- an RT thread whose preferred CPU it outranks, since it runs there at once and the thread it
+  displaces waits;
+- a boot of more than 128 CPUs whose window holds no idle CPU;
+- a placement that read a CPU idle before another wake gave it work.
+
+The threads such a wake leaves queued are the ones the push is for. A backlog of pinned threads,
+which no push can move, draws no scan.
+
+A backlog that drains within a tick is not the push's to spread: where its threads run is wake
 placement's ([scheduling-internals.md](scheduling-internals.md) § Target CPU selection
 (`select_target_cpu`)). The episode leaves such a backlog on its CPU even when its threads could run
 in parallel, and wake placement keeps one from forming while a CPU idles: a fair thread whose wake
@@ -1199,43 +1191,30 @@ thread of its level or above for one of a lower rank, an idle CPU among them (§
 unless the save-window pin or a synchronous wake's guard keeps it there. An RT thread that outranks
 the thread it shares a CPU with does stay, since it runs there at once, save when its wake is the
 reply of a server that runs on there (`WakeHint::WakerRuns`, § Thread Assignment), and the lower
-thread waits behind it until it blocks, the idle pull takes the lower one, or, for an unpinned RT
+thread waits behind it until it blocks, the idle push moves the lower one, or, for an unpinned RT
 lower thread, the RT push moves it to a CPU running a lower level (below). What the episode leaves
-is bounded by the threshold: a load above it is pulled at once, so a backlog the pull leaves to
+is bounded by the threshold: a load above it is pushed at once, so a backlog the push leaves to
 break and re-form is one at a load of at most `LOAD_BALANCE_IMBALANCE_THRESHOLD` (2), the running
 thread and one queued behind it.
 
-The loads that choose a pull are read without the CPUs' locks, and a CPU's `schedule()`
+The loads that choose a move are read without the CPUs' locks, and a CPU's `schedule()`
 raises its own load for a moment under its lock: it counts every requeue of the running
 thread on its own queues (such as a slice expiry, a yield, a wake preemption, the idle loop
 leaving its idle thread, or a park a wake overtook, which `Requeue::IfRunnable` requeues)
 before the dequeue that follows (a requeue its affinity routes to another CPU raises that
 CPU's load instead, as a wake there would). A reading taken while the load is raised can pass the
 threshold at a load that, settled, fails it, and a load can also change between the reading
-and the pull. The pull therefore decides its rule again under the two run-queue locks, where
+and the move. Every move therefore decides its rule again under the two run-queue locks, where
 every load change has completed, and moves nothing when it no longer holds
-(`sched::PullRule`): a pull above the threshold, a busy CPU's or an idle CPU's, re-checks that
-the victim's load exceeds the puller's by more than `LOAD_BALANCE_IMBALANCE_THRESHOLD`; an idle
-CPU's pull from its confirmed candidate re-checks no load but that the victim's backlog is
-still the episode it confirmed, which under the victim's lock is exact, and the locked pick of
-a queued unpinned thread takes from that backlog. An idle CPU whose pull above the threshold
-moves nothing applies the confirmation rule in the same tick: it records or pulls its
-candidate as if the scan had seen no load past the threshold. When the victim had no thread a
-pull can take, the rule reads a second scan that leaves that victim out, and a candidate other
-than it. When the re-check refused the pull, the load it read was a transient, and a deferred
-pull (most often a contended try-lock, the outcome of a read taken while the victim's
-`schedule()` holds its lock) says nothing of what the victim holds; in both cases the victim
-may hold a backlog of its own, so the rule reads the same scan and candidate. After a deferred
-pull, a pull the rule would make from the victim itself waits for the next tick, which keeps
-the victim as the candidate, rather than try its locks a second time. So neither a scan that
-keeps reading a transient nor a CPU whose pinned threads keep its load past the threshold
-hides a backlog beyond the ticks the bound above counts for deferred pulls.
+(`sched::PullRule`): a busy CPU's pull re-checks that the victim's load exceeds the puller's by more
+than `LOAD_BALANCE_IMBALANCE_THRESHOLD`, and an idle push that its target has no work and, for a
+backlog not yet confirmed, that the load is still above the threshold.
 
-**RT push.** The balancer above counts threads, so it does not move an RT thread that waits behind a
-thread of its own level or above on its CPU while another CPU runs a lower level: the wake that
-placed it may have read ranks gone stale, or the other CPU's dispatch may have lowered its level
-since. The CPU the thread waits on moves it, at its own busy tick (`timer_tick`), to a CPU where it
-runs at once:
+**RT push.** The moves above count threads, so they do not move an RT thread that waits behind a
+thread of its own level or above on its CPU while no CPU idles and another runs a lower level: the
+wake that placed it may have read ranks gone stale, or the other CPU's dispatch may have lowered its
+level since. The CPU the thread waits on moves it, at its own busy tick (`timer_tick`), to a CPU
+where it runs at once:
 
 1. Under its own run-queue lock, the tick reads its waiting RT queues,
    `PerCpuScheduler::waiting_rt`: the RT queues that link a thread and that the running thread is
@@ -1305,11 +1284,12 @@ pull_unpinned_ready(src, dst, rule):
     if !try_lock(min(src, dst).scheduler.lock): return   // ascending-CPU order
     if !try_lock(max(src, dst).scheduler.lock):
         unlock(min); return
-    if !rule.passes(src.current_load(), src.backlog(), dst.current_load()):
+    puller = Idle if dst.has_no_work() else Busy         // whether it runs what it takes at once
+    if !rule.passes(src.current_load(), dst.current_load(), puller):
         unlock both; return RuleFailed                   // the caller's reading no longer holds
     within = rule.queues(src.waiting_rt(), dst.ranks()) // every queue; the push window for Waiting
     if within == 0: unlock both; return RuleFailed
-    (tcb, prio) = src.find_runnable(within, |t| t.cpu_affinity == AFFINITY_ANY
+    (tcb, prio) = src.find_runnable(within, puller, |t| t.cpu_affinity == AFFINITY_ANY
                                         && t.context_saved.load(Acquire) == 1)
     if tcb is None: unlock both; return NothingPullable  // pinned or mid-handoff only
     if !try_lock(tcb.sched_lock): unlock both; return  // taken after run-queue locks
@@ -1343,43 +1323,35 @@ and migrates it (or, once dispatched there, moves it at its next `schedule()`
 cross-affinity requeue).
 
 Lock order follows [scheduling-internals.md](scheduling-internals.md) § Lock Hierarchy rule 4
-(ascending CPU id), and both acquisitions are **try-locks**: the pull runs
-from every CPU's timer tick with interrupts disabled, and under a
-pinned-heavy imbalance every idle CPU converges on the same victim every
-tick. Queuing there forms a FIFO ticket convoy of interrupts-off spinners
-that silences ticks, IPIs, and serial output system-wide and livelocks the
-guest under host vCPU oversubscription (#375). A contended pull is simply
-deferred to a later tick. Pinned threads (`cpu_affinity != AFFINITY_ANY`)
+(ascending CPU id), and both acquisitions are **try-locks**: a move runs
+from a CPU's timer tick with interrupts disabled, and several CPUs' ticks can
+choose the same CPU at once. Queuing there forms a FIFO ticket convoy of
+interrupts-off spinners that silences ticks, IPIs, and serial output
+system-wide and livelocks the guest under host vCPU oversubscription (#375). A
+contended pull is simply deferred to a later tick, and a contended idle push
+goes on to another CPU of the set. Pinned threads (`cpu_affinity != AFFINITY_ANY`)
 are invisible to the `find_runnable` predicate and are never migrated.
 
 Hot-path cost per CPU per tick:
-- Idle CPU: one Relaxed load of its own load, one Relaxed load of the load per CPU of its window (at
-  most `CPU_SCAN_WINDOW`) to find the heaviest victim, with up to two node tests (§ NUMA Awareness)
-  for each tie on the heaviest load past the threshold, one Acquire load of the run-queue mask per
-  CPU of the window whose load is non-zero up to the first with a queued thread and one Relaxed load
-  of that CPU's backlog episode, one Relaxed load each of its own candidate, its episode and its
-  cursor, one Acquire load of the candidate's run-queue mask and one Relaxed load of its backlog
-  episode, and a Relaxed store of its own candidate and episode (and of its cursor when a pull from
-  the candidate found nothing pullable or, in a boot above 129 CPUs, the scan found no backlog),
-  fields only this CPU writes. A pull above the threshold that finds nothing pullable adds a second
-  scan of the same cost. Each idle tick also loads its own `idle_pull_held` (Relaxed) and stores it
-  with its candidate, and a confirmed candidate not held the tick before adds a `has_no_work` read
-  of each of the idle CPU's SMT siblings (§ SMT Awareness).
-- Busy CPU: one Relaxed load of its own candidate (a store only on the first busy tick after an idle
-  one) and one of its own load, plus, with an empty queue, one Relaxed load of its `balance_cursor`
-  and one per CPU of its window (at most `CPU_SCAN_WINDOW`), with, in a boot of up to 129 CPUs, up
-  to two node tests (§ NUMA Awareness) for each tie on the heaviest load past the threshold, and in
-  a boot above 129 CPUs a Relaxed store of the cursor when the scan finds no load past the threshold
-  or its pull finds nothing pullable, or, with queued threads, one Relaxed increment + one Relaxed
-  load for the victim. Before the balancer, the RT push's waiting test makes two Relaxed loads of
-  its own run-queue mask and `outranking` under the lock the tick already holds; only a hit costs
-  more (above, "RT push").
-- Scheduler locks are try-acquired: by a busy CPU only when an imbalance above
-  `LOAD_BALANCE_IMBALANCE_THRESHOLD` is observed, and by an idle CPU when the idle rule
-  above decides a pull (a second time in the tick when a pull above the threshold moves
-  nothing and the confirmation rule pulls the candidate). Under both locks the pull
-  makes one Relaxed load of each CPU's load, and one load of the victim's run-queue mask and
-  backlog episode, for the re-check.
+- Idle CPU: nothing. It reads no other CPU, at its tick or before its halt; a CPU that halts with
+  its bit clear sets it.
+- Idle push, on a busy CPU, under the run-queue lock the tick already holds: one Relaxed load of its
+  own `in_idle_set`, of the run-queue mask, of the backlog episode and of the episode it recorded,
+  and one Relaxed store of the latter. A CPU with queued threads and a push due also loads the words
+  of the idle-CPU set up to the first non-zero one (at 128 CPUs, two), and, when the set is not
+  empty, walks its queues to the first thread a move may take. Each of up to four attempts then
+  reads the set's words, `has_no_work` of each CPU of the set read (at most 128, and up to the first
+  of its node with no busy sibling) and of that CPU's SMT siblings, and takes the two run-queue
+  try-locks and the thread's; a moved thread adds one wake.
+- Busy pull: one Relaxed load of the CPU's own load, plus, with an empty queue, one Relaxed load of
+  its `balance_cursor` and one per CPU of its window (at most `CPU_SCAN_WINDOW`), with, in a boot of
+  up to 129 CPUs, up to two node tests (§ NUMA Awareness) for each tie on the heaviest load past the
+  threshold, and in a boot above 129 CPUs a Relaxed store of the cursor when the scan finds no load
+  past the threshold or its pull finds nothing pullable, or, with queued threads, one Relaxed
+  increment + one Relaxed load for the victim. Scheduler locks are try-acquired only when an
+  imbalance above `LOAD_BALANCE_IMBALANCE_THRESHOLD` is observed.
+- The RT push's waiting test makes two Relaxed loads of the CPU's own run-queue mask and
+  `outranking` under the lock the tick already holds; only a hit costs more (above, "RT push").
 - `link`, under the run-queue lock it already holds: one Relaxed load of the run-queue mask
   and, when the queues hold no thread but the idle thread, one Relaxed load and store of the
   episode. `remove_from_queue`, under the same lock: when its removal empties its queue, one
@@ -1403,7 +1375,7 @@ a producer and a consumer thread, neither pinned
 | `remote_wakes` | Wakes (`enqueue_and_wake`) that linked the thread on a CPU other than the waker's, each of which cleared that CPU's idle wake flag or sent it a wake IPI ([scheduling-internals.md](scheduling-internals.md#wake-protocol-invariants) § Wake Protocol Invariants) |
 | `idle_wakes` | Of those, the wakes whose CPU ran its idle thread at the link, which halts or waits while it has no work, so that the thread waited for the CPU to leave its halt or wait |
 | `wake_moves` | Wakes that linked the thread on a CPU other than its `resident_cpu` |
-| `pulls` | Load-balancer pulls and RT pushes that moved the thread (`pull_unpinned_ready`, § Load Balancing) |
+| `pulls` | Load-balancer pulls, idle pushes and RT pushes that moved the thread (`pull_unpinned_ready`, § Load Balancing) |
 | `sync_wakes` | Synchronous-hint wakes that reached the synchronous wake rule (§ Thread Assignment) |
 | `sync_local` | Of those, the wakes the rule placed on the waker's CPU |
 | `front_steals` | Of the pulls, those that took the thread out of its source CPU's front segment while the scan for that destination skips the segment, by the rule as that scan read it (§ Load Balancing): none, unless the scan breaks that rule. ktest's `load_balance_handoff_steal` asserts it stays zero |
@@ -1479,18 +1451,14 @@ changes state under it costs one placement its tie-break, never correctness.
   threshold, since the caches it holds outweigh the spread. An RT thread keeps its preferred CPU
   only when it runs there at once. The save-window pin and a synchronous wake's waker CPU, when its
   guard holds, come before both, and a hard affinity still wins.
-- **Idle pull** (`try_pull_idle`, § Load Balancing): idle CPUs decide independently, each at its own
-  tick, so the preference is a delay. An idle CPU that would pull from its confirmed candidate while
-  one of its siblings is busy holds the candidate for one tick, once (`sched::IdlePullStep::Hold`,
-  recorded in `PerCpuScheduler::idle_pull_held`); an idle CPU of an idle core that confirms the same
-  backlog in that tick pulls it first. A pull above the threshold is not held, since a load past it
-  is an imbalance rather than a tie. The hold raises that CPU's bound to 3 + 3k + 3d + 3r + w ticks
-  (§ Load Balancing).
+- **Idle push** (`idle_cpus::choose`, § Load Balancing): of the idle CPUs it reads, the push takes
+  the one with the fewest busy siblings, so a CPU of an idle core before one whose sibling runs a
+  thread. The preference costs no tick.
 - A busy CPU's pull (`try_pull_balance`) takes no account of siblings: its own core is busy already.
 
 The preference is soft: when every core has a busy CPU, threads go to siblings as the loads
 direct, and affinity is unchanged. On a machine without SMT every CPU is alone on its core, no
-CPU has a busy sibling, and placement and the idle pull behave as they would without the
+CPU has a busy sibling, and placement and the idle push behave as they would without the
 preference.
 
 ---
@@ -1526,12 +1494,8 @@ term.
   a thread on the CPU it last ran on, or put it on its waker's, whose node may differ.
 - **RT push** (§ Load Balancing): among the CPUs the push ranks alike, one of the pushing CPU's
   node, where the thread waits.
-- **Idle pull** (§ Load Balancing): a tie on the heaviest load past the imbalance threshold goes to
-  a CPU of the idle CPU's node. The backlog the idle CPU records as its candidate stays the first in
-  its cursor's order, whatever its node: a candidate of its own node taken ahead of one earlier in
-  that order would let a backlog of that node that breaks within every tick be recorded afresh at
-  every tick ahead of the other, which the cursor's move past a broken candidate exists to prevent,
-  and the pull's bound would no longer hold.
+- **Idle push** (§ Load Balancing): among the idle CPUs with the fewest busy siblings, one of the
+  pushing CPU's node, where the thread waits.
 - **A busy CPU's empty-queue pull** (§ Load Balancing): in a boot whose window holds every other
   CPU, a tie on the heaviest load past the threshold goes to a CPU of the busy CPU's node. In a
   larger boot the scan takes the first CPU past the threshold in its window's order, which the
@@ -1560,23 +1524,32 @@ the configured periodic interval on each CPU. The tick handler, `timer_tick`, ru
 
 ```
 timer_tick():
-    if shadow_stack::enabled():
-        stack_guard::flush_if_behind()        // memory-internals.md § Shadow-Stack Pages
-    if sole_reference::work_pending():        // the table has work, left on any CPU
-        post_return_work(SOLE_REF)            // this CPU's next return makes a pass
+    heartbeat                                 // scheduling-internals.md § Softlockup Watchdog
+    if current != idle:                       // on an idle CPU, its loop does these (§ Idle Thread)
+        leave the idle-CPU set, if in it      // § Load Balancing, "Idle push"
+        if shadow_stack::enabled():
+            stack_guard::flush_if_behind()    // memory-internals.md § Shadow-Stack Pages
+        if sole_reference::work_pending():    // the table has work, left on any CPU
+            post_return_work(SOLE_REF)        // this CPU's next return makes a pass
+        jitter::sample(Tick)                  // entropy.md
+        if a watchdog dump is owed here: watchdog_dump_resume()
+        klog::signal_pending()                // kernel-log.md § Reader notification
+    if cpu != 0: bsp_stall_check()            // after the dump's step: one batch a tick
+    vmgenid::poll_log(); klog::check_stall()  // whichever CPU ticks first; one read each
     sleep_check_wakeups(cpu)                  // this CPU's own sleep list
     if cpu == 0:                              // BSP only
         watchdog_tick_and_check()
     run_limit::tick(current)                  // count toward the run limit (§ Run Limit)
     match fair::tick(current):                // the turn, then the slice; the fair clock
-        Idle:                                 // zero slice: the idle thread
-            try_pull_idle(cpu); return
+        Idle: return                          // zero slice: the idle thread
         RunsOn:                               // a due or a passed thread may have requested its
             reschedule = false                // displacement, for the return (§ Wake Preemption)
         Expired:                              // slice_remaining = quantum_ticks(current_level)
             reschedule = true
     if a movable RT thread waits on this CPU:  // waiting_rt + find_runnable, under its lock
         try_push_waiting_rt(cpu, its level)   // § Load Balancing, "RT push"
+    if a backlog is due (idle_push_due):      // confirmed, or past the threshold; under its lock
+        try_push_to_idle(cpu)                 // § Load Balancing, "Idle push"
     try_pull_balance(cpu)
     leaves = !reschedule && marked_to_leave(current)   // under current.sched_lock, below
     if !reschedule && !leaves: return
@@ -1635,9 +1608,9 @@ preemption by a thread that outranks it, so within one tick, inside the one-slic
 preemption-disabled window leaves it there, as it leaves a thread whose slice expired there (§
 Kernel-Mode Preemption Points).
 
-While the sole-reference table has work, each tick posts its own CPU's `SOLE_REF` return-work
-bit, so the next return to user mode of every CPU a tick reaches makes a drain pass, whichever
-CPU made the mark or left the fired nodes
+While the sole-reference table has work, each tick of a CPU that runs a thread posts its CPU's
+`SOLE_REF` return-work bit, so that CPU's next return to user mode makes a drain pass, whichever CPU
+made the mark or left the fired nodes; an idle CPU's loop drains without the tick (§ Idle Thread)
 ([capability-internals.md](capability-internals.md#sole-reference-observers) § Sole-Reference
 Observers; [scheduling-internals.md](scheduling-internals.md#return-work) § Return Work).
 
@@ -2131,11 +2104,31 @@ Each iteration of `idle_thread_entry` first runs a sole-reference pass
 (`cap::sole_reference::drain`) with interrupts enabled. While its run queues are empty and the
 sole-reference table still has work, it runs further passes, each bounded by `POST_BUDGET`
 ([capability-internals.md](capability-internals.md#sole-reference-observers) § Sole-Reference
-Observers). It then masks interrupts and checks `has_runnable`. If the run queues hold work, it
-re-enables interrupts and calls `schedule(Requeue::Always)`, then loops. Otherwise it waits, with
-interrupts enabled atomically at the wait, until an interrupt or a waker ends the wait, and loops.
-Masking before the check means a wake IPI that lands between the check and the wait stays pending
-and ends the wait.
+Observers). It then masks interrupts and, unless a thread is queued, which a CPU woken for one runs
+at once, does the duties below. It then checks `has_runnable` again, which sees a thread that a duty
+queued. If the run queues hold work, it re-enables interrupts and calls `schedule(Requeue::Always)`,
+then loops. If the sole-reference table has work again, this CPU has a watchdog dump to carry on, or
+the pass left the duties for a thread that another CPU has taken since, it re-enables interrupts and
+loops, so a halt follows only a pass that did them. Otherwise it enters the idle-CPU set (§ Load
+Balancing, "Idle push") and waits, with interrupts enabled atomically at the wait, until an
+interrupt or a waker ends the wait, and loops. Masking before the checks means a wake IPI that lands
+between them and the wait stays pending and ends the wait.
+
+A duty of the timer tick that a CPU without a running thread owes is done by the loop before each
+wait (`sched::idle_duties`), or needs nothing of an idle CPU. So the tick of an idle CPU does only
+the watchdog's heartbeat, checks and dump requests, the expiry of its sleep list, and the checks
+that any CPU's tick makes:
+
+| Duty | On a CPU that runs a thread | On an idle CPU | Bound |
+|---|---|---|---|
+| Sole-reference work ([capability-internals.md](capability-internals.md#sole-reference-observers)) | The tick posts a pass for the next return to user mode | Passes before the wait, until the table has none | The marking CPU's next return to user mode or idle pass |
+| Guard-epoch TLB flush ([memory-internals.md](memory-internals.md) § Shadow-Stack Pages) | The tick | Before the wait | One tick of the CPU's running time; a CPU in the wait stores nothing |
+| Jitter sample ([entropy.md](entropy.md)) | The tick | One before each wait | None owed: a contribution, not a deadline |
+| Kernel-log reader signal ([kernel-log.md](kernel-log.md) § Reader notification) | The tick | Before the wait | One tick, or the appending CPU's next wait when that comes first |
+| Watchdog dump this CPU carries on ([scheduling-internals.md](scheduling-internals.md) § Softlockup Watchdog) | One registry batch a tick | One batch a pass, with no wait in between | The registry's batches |
+| VMGENID log line, kernel-log stall check | Every CPU's tick | The same | The first tick any CPU takes after the change or the due time |
+| Stuck I/O APIC entries (x86-64, `ioapic` § Stuck entries) | The timer interrupt of the CPU that owns the line, by a count of its ticks | The same | `CHECK_PERIOD_MS` of its ticks |
+| Run limit, fair clock, slice, RT push, idle push, busy pull | The tick | Nothing: each acts on a running or a queued thread | — |
 
 The wait is a monitored wait on the CPU's idle wake word where every CPU has one: x86-64
 `MONITOR`/`MWAIT` (CPUID.01H:ECX.MONITOR), riscv64 Zawrs `WRS.NTO` (the bootloader's
@@ -2261,8 +2254,8 @@ warmth of a busy CPU's caches does not outweigh a CPU on which the thread runs a
 of the window that the load and the busy SMT siblings rank alike, one of `resident_cpu`'s NUMA node
 takes the thread (§ NUMA Awareness), which keeps it near the memory it touched there. The
 threshold is the same hysteresis a busy CPU's pull uses to decide an imbalance is real, so soft
-affinity, wake placement, and the busy-CPU pull share one knob while every CPU is busy; an idle CPU
-pulls below it (§ Load Balancing).
+affinity, wake placement, and the busy-CPU pull share one knob while every CPU is busy; a busy CPU
+pushes to an idle one below it (§ Load Balancing, "Idle push").
 
 Hard affinity (`cpu_affinity != AFFINITY_ANY`), save-window pinning (`context_saved == 0`) and a
 synchronous wake whose guard holds (§ Thread Assignment) short-circuit ahead of the soft-affinity

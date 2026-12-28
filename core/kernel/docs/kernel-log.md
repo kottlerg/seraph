@@ -104,19 +104,20 @@ keeps one reader cursor, not one per capability: whoever reads is the reader.
   before it chooses where the read starts, so a read with `from_seq` 0 returns the records after
   the mark. A reader acknowledges what it has written on its next read; an empty buffer only
   acknowledges.
-- **Stall.** On each timer tick the bootstrap CPU checks whether unread records exist and the bound
-  of `KLOG_STALL_MS` (1000 ms) has passed (`ring::Cursor::stalled`). A record is unread when it
-  is past both the last one a read returned and the committed mark: a flush raises the mark past
-  the records it prints, which no read then waits on (`ring::Cursor::seen`). The bound is
-  measured from the append of the oldest unread record, or from the reader's last read that
-  attached it or returned a record it had not read, whichever came later: a read that returns no
-  new record, an acknowledgement alone among them, does not restart it, and a quiet period with
-  nothing unread does not count against the next record. The check is a few loads, and takes the
-  lock only when they find a stall. A stalled reader is detached, and in the same hold of
-  `KLOG_LOCK` the kernel writes one R line directly, `klog: reader stalled, record=<n>
-  stalled_for=<ms> ms`, at warn, naming the record the reader stalled at, the oldest unread one.
-  Every other direct write of `print` holds the same lock, so none comes before the report; the
-  kernel's lines after it are written directly too. The records already in the ring stay there.
+- **Stall.** Every CPU checks at its timer tick (`klog::check_stall`) whether unread records exist
+  and the bound of `KLOG_STALL_MS` (1000 ms) has passed (`ring::Cursor::stalled`). A record is
+  unread when it is past both the last one a read returned and the committed mark: a flush raises
+  the mark past the records it prints, which no read then waits on (`ring::Cursor::seen`). The bound
+  is measured from the append of the oldest unread record, or from the reader's last read that
+  attached it or returned a record it had not read, whichever came later: a read that returns no new
+  record, an acknowledgement alone among them, does not restart it, and a quiet period with nothing
+  unread does not count against the next record. The check is a few loads, writes nothing while no
+  reader has stalled, and takes the lock only when they find a stall; the CPU that takes it first
+  detaches the reader. A stalled reader is detached, and in the same hold of `KLOG_LOCK` the kernel
+  writes one R line directly, `klog: reader stalled, record=<n> stalled_for=<ms> ms`, at warn,
+  naming the record the reader stalled at, the oldest unread one. Every other direct write of
+  `print` holds the same lock, so none comes before the report; the kernel's lines after it are
+  written directly too. The records already in the ring stay there.
 - **Attach after a stall.** The next read attaches the reader again and returns those records,
   and in the same hold appends one record, `klog: reader attached again, record=<n>`, at info,
   naming the record the stall report named (`ring::Cursor::on_read`, `ring::Cursor::detach`).
@@ -137,15 +138,18 @@ keeps one reader cursor, not one per capability: whoever reads is the reader.
 ## Reader notification
 
 A reader binds a notification with `SYS_KERNEL_LOG_BIND` ([syscalls.md](syscalls.md)
-§ `SYS_KERNEL_LOG_BIND` (76)). An append sets a pending flag; the next timer tick, on whichever
-CPU takes it, clears the flag and signals the bound notification with the bound bits. A print
-therefore wakes no thread: the signal is at most a tick behind the append, and a burst of lines
-costs one signal.
+§ `SYS_KERNEL_LOG_BIND` (76)). An append sets a pending flag. The next timer tick of any
+CPU that runs a thread, or the next pass of any CPU's idle loop before it waits, clears the flag and
+signals the bound notification with the bound bits (`klog::signal_pending`). A print therefore wakes
+no thread, and a burst of lines costs one signal. The appending CPU makes the signal itself at the
+latest: at its next tick while it goes on running a thread, one tick period behind the append and
+longer while it runs with interrupts masked, or before it halts when it goes idle first. So the
+signal needs no other CPU's tick, and no tick at all of a CPU that idles.
 
 - One binding exists. A bind replaces it, whoever made it; a bind of no notification clears it.
 - The binding holds no reference on the notification. The notification's deallocation clears
   the binding (`klog::forget_notification`) before it frees the state, under `BINDING_LOCK`, the
-  lock the tick's signal holds, so the tick never signals freed memory. It reads the binding
+  lock the signal holds, so it never signals freed memory. It reads the binding
   first without the lock and takes the lock only when the binding names this notification, so
   the deallocation of any other notification costs one load.
 
@@ -180,14 +184,15 @@ come out before its report.
   cursor. It is taken with interrupts disabled. The one lock taken under it is the console lock,
   by a line written directly while no reader is attached. No holder of the console lock takes
   `KLOG_LOCK`.
-- `BINDING_LOCK` serialises the binding's change, its clearing and the tick's signal. The send
-  takes, under it, the notification's own lock and, when the notification is a member of a wait set,
-  the wait set's lock and then, waking the wait set's waiter, that thread's `sched_lock` and a CPU's
+- `BINDING_LOCK` serialises the binding's change, its clearing and the signal. The send takes, under
+  it, the notification's own lock and, when the notification is a member of a wait set, the wait
+  set's lock and then, waking the wait set's waiter, that thread's `sched_lock` and a CPU's
   scheduler lock; the waiter the send releases directly is enqueued before `BINDING_LOCK` is
   released, taking its `sched_lock` and a CPU's scheduler lock, so a deallocation's or a rebind's
   acquisition of `BINDING_LOCK` follows the wake that nulls the waiter's binding to the
   notification. `BINDING_LOCK` is never taken while any of those locks is held: the bind syscall and
-  a notification's deallocation take it holding none of them, and the tick holding no lock.
+  a notification's deallocation take it holding none of them, and the tick or the idle loop holding
+  no lock.
 - `SYS_KERNEL_LOG_READ` copies to the caller's buffer with neither lock held: it copies records
   into a kernel buffer under `KLOG_LOCK`, releases it, then copies to the user buffer.
 

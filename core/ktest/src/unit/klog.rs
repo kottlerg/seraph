@@ -18,6 +18,7 @@
 
 use syscall_abi::{
     EXIT_FAULT_BASE, KLOG_READ_MAX, KLOG_RECORD_MAX, KLOG_STALL_MS, RIGHTS_NTF_WAIT, SyscallError,
+    SystemInfoType,
 };
 
 use crate::{ChildStack, Line, TestContext, TestResult};
@@ -33,11 +34,21 @@ const FAULT_BASE: u64 = 0x3E_0010_0000;
 const MAX_POLLS: u32 = 2000;
 
 /// How long a test waits for a bound notification, in milliseconds: far past
-/// the two timer ticks the signal takes.
+/// the signal's own time, one timer tick at most.
 const SIGNAL_WAIT_MS: u64 = 2000;
 
 /// A wait of several timer ticks, in milliseconds.
 const TICKS_MS: u64 = 100;
+
+/// Rounds of `idle_cpu_signals_reader`.
+const IDLE_SIGNAL_ROUNDS: u64 = 4;
+
+/// How long that test's child sleeps before it faults, in milliseconds: long
+/// enough for the harness to park on the Notification.
+const LATE_FAULT_MS: u64 = 20;
+
+/// The address that test's children fault at.
+const LATE_FAULT_VA: u64 = FAULT_BASE + 0x10_0000;
 
 /// A kernel-half address no user span may reach.
 const KERNEL_VA: u64 = 0xFFFF_FFFF_FFFF_F000;
@@ -62,14 +73,19 @@ fn klog_cap(ctx: &TestContext) -> Result<u64, &'static str>
 /// and wait until the kernel has killed it, its fault lines printed.
 fn fault_at(ctx: &TestContext, va: u64) -> TestResult
 {
-    let mut child = crate::spawn::new_child(ctx).map_err(|_| "klog: spawn::new_child failed")?;
+    let child = crate::spawn::new_child(ctx).map_err(|_| "klog: spawn::new_child failed")?;
     // SAFETY: `CHILD_STACK` is a static stack, reached only through `addr_of!`.
     let stack_top = unsafe { ChildStack::top(core::ptr::addr_of!(CHILD_STACK)) };
     // SAFETY: the stack is `CHILD_STACK`, this module's own `ChildStack`, on
     // which no other live thread runs: each child exits before the next starts.
-    let started = unsafe { crate::spawn::configure_and_start(&child, fault_child, stack_top, va) };
-    let reason = started
-        .and_then(|()| crate::spawn::wait_until_exited(child.th, crate::scaled_polls(MAX_POLLS)));
+    unsafe { crate::spawn::configure_and_start(&child, fault_child, stack_top, va) }?;
+    reap_faulted(child)
+}
+
+/// Wait until the kernel has killed `child` for its fault, and delete it.
+fn reap_faulted(mut child: crate::spawn::SpawnedChild) -> TestResult
+{
+    let reason = crate::spawn::wait_until_exited(child.th, crate::scaled_polls(MAX_POLLS));
     child.delete_thread().ok();
     child.delete_cspace().ok();
     if reason? != EXIT_FAULT_BASE + crate::arch::PAGE_FAULT_STORE_VECTOR
@@ -326,6 +342,92 @@ pub fn bound_notification_signalled(ctx: &TestContext) -> TestResult
     syscall::kernel_log_bind(cap, 0, 0).ok();
     syscall::cap_delete(ntf).ok();
     result
+}
+
+/// The signal reaches a bound reader from the CPU that appended, with no timer
+/// tick taking part: the appending CPU goes idle right after the append, every
+/// other CPU idles, and an idle CPU's tick does not signal, so the idle loop
+/// does, before it halts (core/kernel/docs/kernel-log.md § Reader
+/// notification). A child pinned to the last CPU sleeps until this thread is
+/// parked on the Notification, then faults and dies. The slowest time from the
+/// record to this thread's wake is logged, not judged: a loaded host stops a
+/// vCPU for longer than the tick the signal no longer waits for.
+pub fn idle_cpu_signals_reader(ctx: &TestContext) -> TestResult
+{
+    let cpus = syscall::system_info(SystemInfoType::CpuCount as u64)
+        .map_err(|_| "klog: system_info(CpuCount) failed")?;
+    if cpus < 2
+    {
+        crate::log("klog::idle_cpu_signals_reader SKIP (needs 2 CPUs)");
+        return Ok(());
+    }
+    let last = u32::try_from(cpus.saturating_sub(1)).map_err(|_| "klog: CPU count past u32")?;
+    let cap = klog_cap(ctx)?;
+    let ntf = syscall::cap_create_notification(ctx.memory_base)
+        .map_err(|_| "klog: cap_create_notification failed")?;
+    let result = (|| {
+        syscall::kernel_log_bind(cap, ntf, 0x4).map_err(|_| "klog: the bind failed")?;
+        let mut slowest_us = 0;
+        for _ in 0..IDLE_SIGNAL_ROUNDS
+        {
+            slowest_us = slowest_us.max(idle_signal_round(ctx, cap, ntf, last)?);
+        }
+        crate::log_u64("klog: slowest signal from an idle CPU us=", slowest_us);
+        Ok(())
+    })();
+    syscall::kernel_log_bind(cap, 0, 0).ok();
+    syscall::cap_delete(ntf).ok();
+    result
+}
+
+/// One round of [`idle_cpu_signals_reader`]: the time from the fault's first
+/// record to this thread's wake, in microseconds.
+fn idle_signal_round(ctx: &TestContext, cap: u64, ntf: u64, cpu: u32) -> Result<u64, &'static str>
+{
+    let from = next_seq();
+    settle(ntf);
+    let child = crate::spawn::new_child(ctx).map_err(|_| "klog: spawn::new_child failed")?;
+    // SAFETY: `CHILD_STACK` is a static stack, reached only through `addr_of!`.
+    let stack_top = unsafe { ChildStack::top(core::ptr::addr_of!(CHILD_STACK)) };
+    // SAFETY: the stack is `CHILD_STACK`, this module's own `ChildStack`, on
+    // which no other live thread runs: each child exits before the next starts.
+    unsafe {
+        crate::spawn::configure_and_start_pinned(
+            &child,
+            late_fault_child,
+            stack_top,
+            LATE_FAULT_VA,
+            cpu,
+        )
+    }?;
+    let bits = syscall::notification_wait_timeout(ntf, SIGNAL_WAIT_MS)
+        .map_err(|_| "klog: the wait on the bound Notification failed")?;
+    let woke_us = syscall::system_info(SystemInfoType::ElapsedUs as u64)
+        .map_err(|_| "klog: system_info(ElapsedUs) failed")?;
+    reap_faulted(child)?;
+    if bits & 0x4 == 0
+    {
+        return Err("klog: an append on a CPU that went idle did not signal the reader");
+    }
+    let mut appended_us = None;
+    // SAFETY: only the main thread runs the tests, one at a time, and no other
+    // code reaches READ_BUF.
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(READ_BUF) };
+    let n = syscall::kernel_log_read(cap, from, crate::klog::written(), buf)
+        .map_err(|_| "klog: a read through the KernelLog cap failed")?;
+    for rec in syscall_abi::kernel_log_records(buf.get(..n).unwrap_or_default())
+    {
+        appended_us = appended_us.or(Some(rec.us));
+    }
+    let appended_us = appended_us.ok_or("klog: the signalled append left no record")?;
+    Ok(woke_us.saturating_sub(appended_us))
+}
+
+/// [`fault_child`] after a sleep that lets the harness park first.
+extern "C" fn late_fault_child(va: u64) -> !
+{
+    let _ = syscall::thread_sleep(LATE_FAULT_MS);
+    fault_child(va)
 }
 
 /// A bind replaces the one before it, and deleting the bound Notification

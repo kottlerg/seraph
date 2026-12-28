@@ -400,7 +400,9 @@ pub(crate) fn vgia_search_holds(table: &[u8]) -> Option<(u64, bool)>
     {
         for at in 36..table.len()
         {
-            if table.get(at..at.saturating_add(6)) == Some(&pattern[..])
+            // The first byte alone decides most positions.
+            if table.get(at) == pattern.first()
+                && table.get(at..at.saturating_add(6)) == Some(&pattern[..])
             {
                 found = Some(at.saturating_add(6));
                 break;
@@ -420,7 +422,12 @@ pub(crate) fn vgia_search_holds(table: &[u8]) -> Option<(u64, bool)>
 }
 
 /// Check the `VGIA` search and the VMGENID reading of `table`, read as an
-/// SSDT, and the choice over it, alone and twice over.
+/// SSDT, and the choice over it: before or after an empty table, which gives no
+/// reading, by the parity of its length, so that the inputs of a run see a
+/// choice that misses either place, and over its reading given twice. A table
+/// without a reading, as most inputs are, adds nothing to the choice over the
+/// tables, so the choice over the readings alone is checked and the table is
+/// not searched again.
 ///
 /// # Panics
 ///
@@ -428,10 +435,18 @@ pub(crate) fn vgia_search_holds(table: &[u8]) -> Option<(u64, bool)>
 pub(crate) fn vgia_holds(table: &[u8])
 {
     let vmgenid = vgia_search_holds(table);
-    let guid = vmgenid.map_or(0, |(g, _)| g);
-    assert_eq!(vmgenid_guid([table]), guid);
-    assert_eq!(vmgenid_guid([table, table]), guid);
-    assert_eq!(vmgenid_guid([&[][..], table]), guid);
+    if let Some((guid, _)) = vmgenid
+    {
+        let tables = if table.len().is_multiple_of(2)
+        {
+            [table, &[]]
+        }
+        else
+        {
+            [&[], table]
+        };
+        assert_eq!(vmgenid_guid(tables), guid);
+    }
     pick_holds([vmgenid, None, vmgenid]);
 }
 

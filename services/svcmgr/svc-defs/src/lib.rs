@@ -552,9 +552,10 @@ pub struct Definition
     pub stop_source: Option<stop::StopClass>,
     /// `stop_endpoint = yes` gives a stop source an endpoint of its own for the
     /// stop protocol: svcmgr creates it with the service, holds its original
-    /// across the service's restarts, delivers its RECV in the last bootstrap
-    /// slot, after the seeds, the authority caps, the core-death RECV and the
-    /// session creator, and derives from it the SEND
+    /// across the service's restarts, delivers its RECV in the bootstrap slot
+    /// after the seeds, the authority caps, the core-death RECV and the session
+    /// creator, before the shutdown endpoint's when the service has one
+    /// ([`Definition::shutdown_endpoint`]), and derives from it the SEND
     /// `svcmgr_labels::LIST_STOP_SOURCES` hands a stop-authority holder, in
     /// place of one on the service endpoint. No name is published for it. The
     /// parser requires `stop_source`. `false` for every other service.

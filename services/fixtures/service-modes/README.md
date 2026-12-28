@@ -18,6 +18,7 @@ first argument.
 | [`crasher`](#crasher) | `crasher-worker.svc` | `service-modes crasher worker-fault state` |
 | [`crasher`](#crasher) | `crasher-once.svc` | `service-modes crasher worker-fault` |
 | [`fault`](#fault) | a service-role recipe whose process must die before it serves | `service-modes fault` |
+| [`hang`](#hang) | none; sessiond creates it in its configuration reader's place | `service-modes hang` |
 | [`initflood`](#initflood) | `initflood.svc` | `service-modes initflood` |
 | [`memhog`](#memhog) | `memhog.svc` | `service-modes memhog` |
 | [`stopsrc`](#stopsrc) | `stopsrc.svc` | `service-modes stopsrc`; its job `/system/tests/fixtures/service-modes stopsrc job <pages>` |
@@ -140,6 +141,16 @@ Test-tier fixture for a service that faults at once: it registers the log name `
 `faulting`, and writes to the null pointer, so the kernel ends its process with a fault before it
 asks for a bootstrap round or serves anything. It stands in for sessiond's configuration reader in
 svctest's `READ_FAULT` read. It takes no further argument. Source: `src/fault.rs`.
+
+---
+
+## hang
+
+Test-tier fixture for a service that does not end: it registers the log name `hang`, logs
+`waiting to be destroyed`, and sleeps until its process is destroyed. It asks for no bootstrap round
+and serves nothing. It stands in for sessiond's configuration reader in svctest's `READ_HANG` read,
+so that a service thread of sessiond's waits on another process. It takes no further argument.
+Source: `src/hang.rs`.
 
 ---
 

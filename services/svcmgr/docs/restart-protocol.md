@@ -508,12 +508,12 @@ sink's waits, the serial clients' wait counts a log sink that will run
 ([service-definitions.md § Serial clients](service-definitions.md#serial-clients)), and while that
 of a recipe that sets `pmu_authority` waits, svcmgr keeps the `PmuControl` source
 ([service-definitions.md § `pmu_authority`](service-definitions.md#pmu_authority)). While that
-of a provider a seed cycle seeds ahead of its launch waits, svcmgr keeps the endpoint it created for
-the provider and the names reserved on it, so the calls made through them wait; once that first
-launch lands the provider's entry holds the endpoint, as any provider's, and once it is given up,
-by the end of its retries or any other failure, svcmgr removes the names and deletes the endpoint's
-source, so those calls fail with `NoReceiver`
-([service-definitions.md § Reconciliation](service-definitions.md#reconciliation)).
+of a provider a seed cycle seeds ahead of its launch waits, svcmgr keeps the endpoints it created
+for the provider and the names reserved on them, so the calls made through them wait; once that
+first launch lands the provider's entry holds the endpoints, as any provider's, and once it is given
+up, by the end of its retries or any other failure, svcmgr removes the names and deletes the
+endpoints' sources, so those calls fail with `NoReceiver` ([service-definitions.md §
+Reconciliation](service-definitions.md#reconciliation)).
 
 **A restart** refused so, the death decided by step 1, waits in the launch retry
 (`ServiceEntry::launch_retry`, the death's exit reason kept): `handle_death` returns

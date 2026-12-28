@@ -71,7 +71,7 @@ pub fn phases() -> &'static [Phase]
 /// 3. While [`FLOOD_THREADS`] threads send opens without a pause, sessiond
 ///    refuses the ones past the badge's place `BUSY`, each with its
 ///    capability; a request that needs no place, sent beside them on the same
-///    endpoint as pwrmgr's `END_SESSIONS`, is answered in its turn, after at
+///    endpoint, is answered in its turn, after at
 ///    most [`OPENS_BESIDE_MAX`] opens at the median; and svctest's own
 ///    sessions open.
 fn share_phase(caps: &Caps)
@@ -361,7 +361,7 @@ fn flood_opens(operator: u64, queue: u64, flood: &Flood)
 /// Send registrations sessiond refuses `INVALID_ARGUMENT`, their capability
 /// the wrong one, a millisecond apart until `flood` is done, and return what
 /// each waited. They need no place among the requests in flight and call
-/// no other server, as `END_SESSIONS`, which svctest's badge does not admit.
+/// no other server.
 fn probe(operator: u64, queue: u64, flood: &Flood) -> Vec<Waited>
 {
     let mut waits = Vec::new();

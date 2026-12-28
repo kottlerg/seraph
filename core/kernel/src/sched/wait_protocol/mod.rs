@@ -5,5 +5,7 @@
 
 //! The wait protocol under test: `core/kernel/docs/wait-protocol.md`.
 
+mod defects;
+mod model;
 mod scenes;
 mod stand;

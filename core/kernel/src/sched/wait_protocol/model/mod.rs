@@ -1,0 +1,863 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// core/kernel/src/sched/wait_protocol/model/mod.rs
+
+//! The wait protocol as a state machine: the states, the steps and the
+//! guarantees of `core/kernel/docs/wait-protocol.md`.
+//!
+//! A step is what one CPU does under one hold of a lock, or by one atomic
+//! operation. Where the kernel picks by a policy (which waiter of a queue,
+//! which CPU a wake links on, which queued thread runs next), a step has every
+//! outcome the protocol allows, so a guarantee that holds here rests on no
+//! policy. `conform.rs` checks the kernel's own code against the machine, and
+//! `defects.rs` holds the past defects as rules taken away from it.
+
+use super::stand::{Act, On, Scene, Told};
+use core::fmt::Write as _;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+
+mod ends;
+mod steps;
+
+/// The most threads and CPUs of a scene.
+pub const THREADS: usize = 3;
+pub const CPUS: usize = 3;
+const ACTS: usize = 3;
+const DEPTH: usize = 14;
+
+/// The tries a timer makes on a source's lock.
+const TRIES: u8 = 2;
+/// The most ticks a timeout may come after its deadline, for a lock another
+/// CPU keeps busy.
+const LATE: u8 = 2;
+
+type T = u8;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Run
+{
+    Ready,
+    Running,
+    Blocked,
+    Stopped,
+    Exited,
+    Freed,
+}
+
+/// The queue of an object that a waiting thread is linked in.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Queue
+{
+    Notification,
+    Events,
+    WaitSet,
+    /// The callers no server has received.
+    Send,
+    Receive,
+}
+
+impl Queue
+{
+    pub const fn on(self) -> On
+    {
+        match self
+        {
+            Self::Notification => On::Notification,
+            Self::Events => On::EventQueue,
+            Self::WaitSet => On::WaitSet,
+            Self::Send | Self::Receive => On::Endpoint,
+        }
+    }
+}
+
+/// What a blocked thread waits for.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Wait
+{
+    /// Its deadline alone, or nothing.
+    None,
+    At(Queue),
+    /// The reply of the thread bound to the call; none once that thread is
+    /// being freed.
+    Reply(Option<T>),
+}
+
+/// Who ends a wait that its event did not end.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Mode
+{
+    Kill,
+    Stop,
+    Upcall,
+    Timeout(Expiry),
+}
+
+/// A deadline a timer took off its list: the wait it bounded.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Expiry
+{
+    popped: Wait,
+    number: u8,
+    due: u8,
+    /// The timer waits for the source's lock, rather than try it.
+    waits: bool,
+    /// The call's first cancel found it on neither side of its rebinding.
+    again: bool,
+}
+
+/// Why a CPU looks for another thread to run.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Switch
+{
+    /// The CPU is taken from a thread that would run on.
+    Yield,
+    /// The thread waits, or has ended.
+    Park,
+}
+
+/// The CPU a woken thread is linked on.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Place
+{
+    Any,
+    /// Any but the waker's, which stays in the kernel.
+    Elsewhere,
+}
+
+/// A switch under way to `next`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Flip
+{
+    next: T,
+    /// The CPU's last thread handed it over, with its pin.
+    was_passed: bool,
+    from_idle: bool,
+}
+
+/// One step a CPU has still to take.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Do
+{
+    // ── A thread between two acts ──
+    User,
+    TakeUpcall,
+    Begin,
+    Leave,
+    Say(Told),
+    /// Take what ended the wait.
+    Take,
+
+    // ── Waits, and the events that end them ──
+    Look(Queue, u8),
+    Peek(On),
+    Raise(u8),
+    Announce,
+    Post(u8),
+    Sleep(u8),
+    ListSleep,
+    /// Link and wake a claimed thread.
+    Wake(T, Place),
+    Unpin(On),
+
+    // ── Calls ──
+    Call(u8),
+    Bind(T, u8),
+    CommitCall(T),
+    UndoCall(T),
+    Copy(T),
+    HandOver(T),
+    /// Drop the call's reference, and switch to the thread passed.
+    Finish(T),
+    LetGo,
+    Seek(u8, Option<T>),
+    ParkReceive(Option<T>),
+    Withdraw(Option<T>),
+    ParkClaimed(Option<T>),
+    TryReceive,
+    /// Bind the caller taken off the queue: for a receive of so many ticks,
+    /// after the answer to a caller, or for a poll.
+    Rebind(T, Option<(u8, Option<T>)>),
+    Answer(Option<u8>),
+    Claim(Option<u8>),
+    UseUnclaimed(T),
+    /// A claimed caller, used once more by the server that claimed it.
+    Ended(T, Told),
+    WakeCaller(T),
+    MayYield,
+
+    // ── The end of a wait from outside ──
+    Upcall(T),
+    Cancel(T, Mode),
+    Draw(T, Mode, Queue, u8),
+    AtSource(T, Mode, Queue, u8, u8),
+    AtReply(T, Mode, T, u8),
+    Unexpire(T),
+    Pop,
+
+    // ── The end of a thread ──
+    Kill(T),
+    Exit(T, u8),
+    OffCpu(T),
+    Orphan(T),
+    Unbind(T, T),
+    Unsleep(T),
+    Unpinned(T),
+    Unexpired(T),
+    Free(T),
+
+    // ── The end of an object ──
+    Close,
+    NoReceivers,
+    DropCap(On),
+    Detach(On),
+    Drain(On),
+    FreeObject(On),
+
+    // ── The switch ──
+    Schedule(Switch, Option<T>),
+    LinkPassed(T),
+    Dispatch(Flip),
+    SwitchIn(T),
+    Publish(T),
+
+    // ── Steps no scene of the kernel's code takes ──
+    Spin,
+    Hog,
+    Stop(T),
+    Halt(T, u8),
+    Drained(T),
+    Resume(T),
+    Relink(T, u8),
+    Evict(T),
+    LinkEvicted(T),
+    PollParked,
+    Unlinked,
+}
+
+/// The steps still to take, the next one last.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Todo
+{
+    steps: [Do; DEPTH],
+    len: u8,
+}
+
+impl Todo
+{
+    const NONE: Self = Self {
+        steps: [Do::User; DEPTH],
+        len: 0,
+    };
+
+    fn top(&self) -> Option<Do>
+    {
+        self.steps[..usize::from(self.len)].last().copied()
+    }
+
+    /// Have `steps` come next, in their order.
+    fn then(&mut self, steps: &[Do])
+    {
+        for &step in steps.iter().rev()
+        {
+            self.steps[usize::from(self.len)] = step;
+            self.len += 1;
+        }
+    }
+
+    fn pop(&mut self)
+    {
+        self.len -= 1;
+        // A spent entry must not tell two equal states apart.
+        self.steps[usize::from(self.len)] = Do::User;
+    }
+
+    fn has(&self, test: impl Fn(Do) -> bool) -> bool
+    {
+        self.steps[..usize::from(self.len)]
+            .iter()
+            .any(|&step| test(step))
+    }
+}
+
+impl core::fmt::Debug for Todo
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+    {
+        f.debug_list()
+            .entries(self.steps[..usize::from(self.len)].iter().rev())
+            .finish()
+    }
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "marks of the protocol that change apart from each other"
+)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Thread
+{
+    pub run: Run,
+    /// The CPU whose queue links the thread, or that ran it last.
+    pub on: u8,
+    pub queued: bool,
+    /// Its registers are saved: another CPU may run it.
+    pub saved: bool,
+    pub wait: Wait,
+    pub linked: Option<Queue>,
+    /// The number of its waits, twice, and 1 more once its call is received.
+    pub number: u8,
+    /// The tick that ends its wait, 0 for none.
+    pub deadline: u8,
+    timer: u8,
+    listed: bool,
+    /// A wake found it running.
+    pending: bool,
+    upcall: bool,
+    /// A claimant has still to wake it: it is not freed.
+    pinned: bool,
+    /// Timers have still to finish with it: it is not freed.
+    expiring: u8,
+    /// The caller that waits for its reply.
+    pub owes: Option<T>,
+    /// Its wait has ended, by an event that no other shares.
+    claimed: bool,
+    told: Option<Told>,
+    /// The label of the call it received last.
+    answer: Option<u64>,
+    /// A stop asked its CPU to schedule.
+    posted: bool,
+    act: u8,
+    pub said: [Option<Told>; ACTS],
+    todo: Todo,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Cpu
+{
+    /// None for its idle thread.
+    pub current: Option<T>,
+    pub now: u8,
+    ticks: u8,
+    preempts: u8,
+    carried: [Option<(T, Expiry)>; 2],
+    /// The steps of an interrupt or a switch, before those of its thread.
+    todo: Todo,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Object
+{
+    capability: bool,
+    refs: u8,
+    pub freed: bool,
+    /// The bits, or the entries, there to take.
+    pub level: u8,
+    member: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct State
+{
+    pub threads: [Thread; THREADS],
+    pub cpus: [Cpu; CPUS],
+    pub objects: [Object; 4],
+    /// The endpoint's receive capability is closed, and counts no more.
+    closed: bool,
+    receivers: bool,
+}
+
+/// A guarantee that does not hold.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Broken
+{
+    /// Two events ended one wait.
+    TwoEnds,
+    /// A wait was given two results, or one by an event that did not end it.
+    ForeignResult,
+    /// A wait ended with no result.
+    NoResult,
+    /// A wake came for a wait that was over.
+    LateWake,
+    /// A queue links a thread that does not wait there.
+    StaleLink,
+    /// A run queue links a thread that is not ready, or that runs.
+    StaleQueued,
+    /// Two CPUs run one thread.
+    TwoCpus,
+    /// A CPU runs a thread whose registers are not saved.
+    Unsaved,
+    /// Freed memory is reached, or something still names what is freed.
+    Freed,
+    /// A CPU waits in the kernel for what does not come.
+    Stuck,
+    /// A thread waits for what has come.
+    Missed,
+    /// A CPU tries a lock again and again with interrupts masked, or a
+    /// timeout stays off while another CPU keeps a lock busy.
+    Unbounded,
+    /// An upcall ended a call.
+    CutCall,
+    /// A stop ended the thread it was to hold.
+    KilledByStop,
+    /// A teardown left the thread it woke behind its own waits.
+    Stranded,
+}
+
+/// A rule of the protocol, each the fix of a past defect.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Rule
+{
+    /// A change of priority moves the thread under its own lock.
+    PriorityUnderLock,
+    /// A CPU with a save of its own to publish waits for no other's.
+    DeferUnsaved,
+    /// A thread runs only once its registers are saved.
+    AwaitSave,
+    /// A caller is bound to its server under its own lock, while it waits.
+    RebindUnderLock,
+    /// A schedule requeues no thread that waits.
+    LeaveBlocked,
+    /// A schedule requeues no thread another CPU has.
+    LeaveOwned,
+    /// A dying server's name is taken off its caller before it is freed.
+    UnbindServer,
+    /// The wait for a stopped thread ends when the stop is undone.
+    StopMayBeUndone,
+    /// A dying server looks for its caller after the last call that claimed it
+    /// has bound one.
+    BinderFirst,
+    /// A teardown wakes a caller on another CPU than its own.
+    WakeElsewhere,
+    /// A poll never parks.
+    PollIsNoWait,
+    /// A cancel leaves the result it ended the wait with.
+    CancelTells,
+    /// A canceller holds a ticket on the source's lock before it lets the
+    /// waiter go, and a source is freed after the last ticket.
+    TicketPinsSource,
+    /// A replier uses its caller only after it claimed it.
+    ClaimBeforeUse,
+    /// A fault's delivery pins its handler's endpoint.
+    FaultPinsEndpoint,
+    /// An upcall ends no call.
+    UpcallSparesCalls,
+    /// A stop has a cancelled fault delivered again.
+    StopRedelivers,
+    /// A dying thread leaves its queue before it is marked exited.
+    CancelBeforeExit,
+    /// A receiver moved from a CPU's slot to the queue can be claimed all
+    /// along.
+    EvictedIsClaimable,
+    /// A canceller waits its turn for a lock, and does not try it again and
+    /// again.
+    WaitInTurn,
+    /// A timer that found a lock busy waits its turn at its next tick.
+    CarryInTurn,
+}
+
+/// A scene, and the protocol it runs under.
+#[derive(Clone, Copy)]
+pub struct Model
+{
+    pub scene: Scene,
+    /// The times each CPU's timer preempts the thread it runs.
+    pub preempts: [u8; CPUS],
+    /// The rule taken away, if one is.
+    pub without: Option<Rule>,
+}
+
+/// A number of a scene: a thread, a CPU, a tick, a bit.
+fn small<N: TryInto<u8>>(n: N) -> u8
+{
+    n.try_into().ok().expect("a scene's numbers are small")
+}
+
+/// Whether the timeout of the wait `popped` may end the wait `live`.
+fn may_expire(popped: (Wait, u8), live: (Wait, u8)) -> bool
+{
+    let is_call = |wait| matches!(wait, Wait::At(Queue::Send) | Wait::Reply(_));
+    if is_call(popped.0)
+    {
+        return is_call(live.0) && popped.1 | 1 == live.1 | 1;
+    }
+    popped == live
+}
+
+/// The object whose lock a step takes.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "every other kind of step takes no object's lock"
+)]
+const fn takes(step: Do) -> Option<On>
+{
+    match step
+    {
+        Do::Look(queue, _) | Do::AtSource(_, _, queue, ..) => Some(queue.on()),
+        Do::Peek(on) | Do::Detach(on) | Do::Drain(on) => Some(on),
+        Do::Announce => Some(On::Notification),
+        Do::Post(_) | Do::PollParked => Some(On::EventQueue),
+        Do::Call(_) | Do::Seek(..) | Do::TryReceive => Some(On::Endpoint),
+        _ => None,
+    }
+}
+
+type Step = Result<(), Broken>;
+
+/// A step under way: the state it changes, and what is added to the outcomes.
+struct Taking<'a>
+{
+    model: &'a Model,
+    s: State,
+    cpu: usize,
+    /// The step came from the CPU's own steps, not from its thread's.
+    masked: bool,
+    out: &'a mut Vec<State>,
+}
+
+impl Model
+{
+    pub fn start(&self) -> State
+    {
+        let scene = &self.scene;
+        let mut first = [None; CPUS];
+        for (at, does) in scene.threads.iter().enumerate()
+        {
+            first[does.on].get_or_insert(small(at));
+        }
+        let mut idle = Todo::NONE;
+        idle.then(&[Do::User]);
+        State {
+            threads: core::array::from_fn(|at| {
+                let does = scene.threads.get(at);
+                let on = does.map_or(0, |d| d.on);
+                let runs = first[on] == Some(small(at));
+                Thread {
+                    run: match does
+                    {
+                        None => Run::Freed,
+                        Some(_) if runs => Run::Running,
+                        Some(_) => Run::Ready,
+                    },
+                    on: small(on),
+                    queued: does.is_some() && !runs,
+                    saved: true,
+                    wait: Wait::None,
+                    linked: None,
+                    number: 0,
+                    deadline: 0,
+                    timer: 0,
+                    listed: false,
+                    pending: false,
+                    upcall: false,
+                    pinned: false,
+                    expiring: 0,
+                    owes: None,
+                    claimed: false,
+                    told: None,
+                    answer: None,
+                    posted: false,
+                    act: 0,
+                    said: [None; ACTS],
+                    todo: if does.is_some() { idle } else { Todo::NONE },
+                }
+            }),
+            cpus: core::array::from_fn(|cpu| Cpu {
+                current: first[cpu],
+                now: 0,
+                ticks: small(scene.ticks.get(cpu).copied().unwrap_or(0)),
+                preempts: self.preempts[cpu],
+                carried: [None; 2],
+                todo: Todo::NONE,
+            }),
+            objects: [On::Notification, On::EventQueue, On::WaitSet, On::Endpoint].map(|on| {
+                Object {
+                    capability: true,
+                    refs: 0,
+                    freed: false,
+                    level: 0,
+                    member: scene.members.contains(&on),
+                }
+            }),
+            closed: false,
+            receivers: true,
+        }
+    }
+
+    fn keeps(&self, rule: Rule) -> bool
+    {
+        self.without != Some(rule)
+    }
+
+    fn acts(&self, at: T) -> &'static [Act]
+    {
+        self.scene.threads[usize::from(at)].acts
+    }
+
+    /// Whether the scene drops the object's capability: without that, its
+    /// references are no steps.
+    fn drops(&self, on: On) -> bool
+    {
+        (0..self.scene.threads.len()).any(|at| self.acts(small(at)).contains(&Act::Drop(on)))
+    }
+
+    /// Add to `out` every state that one step of `cpu` leads to.
+    pub fn steps(&self, s: &State, cpu: usize, out: &mut Vec<State>) -> Step
+    {
+        let own = &s.cpus[cpu];
+        let mut taking = Taking {
+            model: self,
+            s: *s,
+            cpu,
+            masked: true,
+            out,
+        };
+        if let Some(step) = own.todo.top()
+        {
+            return taking.step(step);
+        }
+        let Some(current) = own.current
+        else
+        {
+            if own.ticks > 0 || own.carried[0].is_some()
+            {
+                taking.tick();
+                taking.s = *s;
+            }
+            if s.threads
+                .iter()
+                .any(|th| th.queued && usize::from(th.on) == cpu)
+            {
+                taking.schedule(Switch::Yield, None)?;
+            }
+            return Ok(());
+        };
+        taking.masked = false;
+        if own.preempts > 0
+        {
+            taking.s.cpus[cpu].preempts -= 1;
+            taking.then(&[Do::Schedule(Switch::Yield, None)]);
+            taking.done();
+            taking.s = *s;
+        }
+        let todo = &s.threads[usize::from(current)].todo;
+        let step = todo.top().expect("a running thread has a step");
+        taking.step(step)
+    }
+
+    /// Whether the next step of `cpu` neither reads nor changes what another
+    /// CPU's step does, nor what a guarantee is about: the others may then wait
+    /// for it, and no state is missed that tells.
+    fn is_own(&self, s: &State, cpu: usize) -> bool
+    {
+        match s.next_of(cpu)
+        {
+            Some(Do::Say(_) | Do::MayYield) => true,
+            Some(Do::Unpin(on)) => !self.drops(on),
+            _ => false,
+        }
+    }
+
+    /// The guarantees that hold in every state.
+    fn check(s: &State) -> Step
+    {
+        for (at, th) in s.threads.iter().enumerate()
+        {
+            let runs_on = |cpu: &&Cpu| {
+                cpu.current == Some(small(at))
+                    && !cpu
+                        .todo
+                        .has(|step| matches!(step, Do::Dispatch(..) | Do::SwitchIn(_)))
+            };
+            if s.cpus.iter().filter(runs_on).count() > 1
+            {
+                return Err(Broken::TwoCpus);
+            }
+            if th.queued && th.run != Run::Ready
+            {
+                return Err(Broken::StaleQueued);
+            }
+            let parks = th
+                .todo
+                .has(|step| matches!(step, Do::ParkReceive(_) | Do::Withdraw(_)));
+            if let Some(queue) = th.linked
+                && !(th.run == Run::Blocked && th.wait == Wait::At(queue) || parks)
+            {
+                return Err(Broken::StaleLink);
+            }
+        }
+        Ok(())
+    }
+
+    /// The guarantees of a state in which no CPU has a step to take.
+    fn check_end(&self, s: &State) -> Step
+    {
+        let stuck = |cpu: &Cpu| {
+            cpu.todo.top().is_some()
+                || cpu.current.is_some_and(|at| {
+                    let th = &s.threads[usize::from(at)];
+                    !matches!(th.todo.top(), Some(Do::Spin | Do::Hog))
+                })
+        };
+        if s.cpus.iter().any(stuck)
+        {
+            return Err(Broken::Stuck);
+        }
+        let linked = |queue| s.threads.iter().any(|th| th.linked == Some(queue));
+        for (at, th) in s.threads.iter().enumerate()
+        {
+            if th.run == Run::Ready
+            {
+                return Err(Broken::Missed);
+            }
+            if th.run != Run::Blocked
+            {
+                continue;
+            }
+            let late = th.deadline != 0 && th.deadline <= s.cpus[usize::from(th.timer)].now;
+            let came = match th.wait
+            {
+                Wait::None => th.deadline == 0,
+                Wait::At(Queue::Send) => linked(Queue::Receive),
+                Wait::At(Queue::WaitSet) => self
+                    .scene
+                    .members
+                    .iter()
+                    .any(|&on| s.objects[on as usize].member && s.is_ready(on)),
+                Wait::At(queue) => th.linked != Some(queue) || s.is_ready(queue.on()),
+                Wait::Reply(_) => !s.threads.iter().any(|by| by.owes == Some(small(at))),
+            };
+            if late || came
+            {
+                return Err(Broken::Missed);
+            }
+            if th.expiring != 0 || th.pinned != matches!(th.wait, Wait::Reply(_))
+            {
+                return Err(Broken::Stuck);
+            }
+        }
+        Ok(())
+    }
+
+    /// Visit every state the scene can reach, and return their number, or a
+    /// guarantee that does not hold and the way there.
+    pub fn explore(&self, most: usize) -> Result<usize, (Broken, String)>
+    {
+        let hash = BuildHasherDefault::<DefaultHasher>::default();
+        let start = self.start();
+        // By its hash: the CPU that took a step here, and from which state.
+        let mut seen: HashMap<u64, (u64, u8)> = HashMap::new();
+        let mut next = VecDeque::from([start]);
+        seen.insert(hash.hash_one(start), (0, 0));
+        let mut out = Vec::new();
+        while let Some(state) = next.pop_front()
+        {
+            let from = hash.hash_one(state);
+            let fail = |broken, last: &State, seen: &HashMap<u64, (u64, u8)>| {
+                Err((broken, self.way_to(from, last, seen)))
+            };
+            let mut ended = true;
+            let own = (0..self.scene.cpus).find(|&cpu| self.is_own(&state, cpu));
+            let cpus = own.map_or(0..self.scene.cpus, |cpu| cpu..cpu + 1);
+            for cpu in cpus
+            {
+                out.clear();
+                if let Err(broken) = self.steps(&state, cpu, &mut out)
+                {
+                    return fail(broken, &state, &seen);
+                }
+                ended &= out.is_empty();
+                for &to in &out
+                {
+                    let key = hash.hash_one(to);
+                    if seen.contains_key(&key)
+                    {
+                        continue;
+                    }
+                    seen.insert(key, (from, small(cpu)));
+                    if let Err(broken) = Self::check(&to)
+                    {
+                        return fail(broken, &to, &seen);
+                    }
+                    next.push_back(to);
+                }
+            }
+            if ended && let Err(broken) = self.check_end(&state)
+            {
+                return fail(broken, &state, &seen);
+            }
+            assert!(seen.len() <= most, "more than {most} states");
+        }
+        Ok(seen.len())
+    }
+
+    /// The steps that led to the state of this hash, and the state `last`.
+    fn way_to(&self, to: u64, last: &State, seen: &HashMap<u64, (u64, u8)>) -> String
+    {
+        let hash = BuildHasherDefault::<DefaultHasher>::default();
+        let mut way = Vec::new();
+        let mut at = to;
+        while let Some(&(from, cpu)) = seen.get(&at)
+            && from != 0
+        {
+            way.push((at, cpu));
+            at = from;
+        }
+        let mut state = self.start();
+        let mut out = Vec::new();
+        let mut report = String::new();
+        for (key, cpu) in way.into_iter().rev()
+        {
+            let cpu = usize::from(cpu);
+            let _ = writeln!(report, "  cpu{cpu} {:?}", state.next_of(cpu));
+            out.clear();
+            let _ = self.steps(&state, cpu, &mut out);
+            state = *out
+                .iter()
+                .find(|s| hash.hash_one(s) == key)
+                .expect("the way back holds");
+        }
+        report + &format!("  {last:#?}")
+    }
+}
+
+impl State
+{
+    fn is_ready(&self, on: On) -> bool
+    {
+        let object = &self.objects[on as usize];
+        !object.freed
+            && match on
+            {
+                On::Notification | On::EventQueue => object.level != 0,
+                On::WaitSet => false,
+                On::Endpoint => self.threads.iter().any(|th| th.linked == Some(Queue::Send)),
+            }
+    }
+
+    /// The step `cpu` takes next, unless a tick comes first; none when idle.
+    pub fn next_of(&self, cpu: usize) -> Option<Do>
+    {
+        let own = &self.cpus[cpu];
+        own.todo.top().or_else(|| {
+            own.current
+                .and_then(|at| self.threads[usize::from(at)].todo.top())
+        })
+    }
+
+    /// Whether some CPU still has a step that satisfies `test`.
+    fn any_step(&self, test: impl Fn(Do) -> bool) -> bool
+    {
+        self.cpus.iter().any(|cpu| cpu.todo.has(&test))
+            || self.threads.iter().any(|th| th.todo.has(&test))
+    }
+
+    fn linked(&self, queue: Queue) -> Vec<T>
+    {
+        (0..THREADS)
+            .filter(|&at| self.threads[at].linked == Some(queue))
+            .map(small)
+            .collect()
+    }
+}

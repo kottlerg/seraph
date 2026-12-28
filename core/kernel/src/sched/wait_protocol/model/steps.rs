@@ -1,0 +1,1122 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// core/kernel/src/sched/wait_protocol/model/steps.rs
+
+//! The steps of the wait protocol: what each does to the state, and the
+//! guarantees it checks as it does it.
+
+use super::super::stand::{Act, On, Only, Told};
+use super::{
+    Broken, Do, Place, Queue, Rule, Run, State, Step, Switch, T, Taking, Thread, Wait, small,
+};
+
+impl Taking<'_>
+{
+    pub fn th(&mut self, at: T) -> &mut Thread
+    {
+        &mut self.s.threads[usize::from(at)]
+    }
+
+    /// The thread whose act the step is part of.
+    pub fn me(&self) -> T
+    {
+        self.s.cpus[self.cpu]
+            .current
+            .expect("an act belongs to a thread")
+    }
+
+    /// Have `steps` come next, before the rest of what the CPU was doing.
+    pub fn then(&mut self, steps: &[Do])
+    {
+        if self.masked
+        {
+            self.s.cpus[self.cpu].todo.then(steps);
+        }
+        else
+        {
+            let me = self.me();
+            self.th(me).todo.then(steps);
+        }
+    }
+
+    /// The state is one the step leads to.
+    pub fn done(&mut self)
+    {
+        self.out.push(self.s);
+    }
+
+    /// The step has several outcomes: go on with one, and come back.
+    pub fn either(&mut self, one: impl FnOnce(&mut Self))
+    {
+        let before = self.s;
+        one(self);
+        self.done();
+        self.s = before;
+    }
+
+    pub fn act(&self) -> Act
+    {
+        let me = self.me();
+        self.model.acts(me)[usize::from(self.s.threads[usize::from(me)].act)]
+    }
+
+    /// The label of the call `at` makes.
+    pub fn label(&self, at: T) -> u64
+    {
+        ((u64::from(at) + 1) << 8) | u64::from(self.s.threads[usize::from(at)].act)
+    }
+
+    /// Take `step`, the next one of this CPU.
+    pub fn step(mut self, step: Do) -> Step
+    {
+        if self.masked
+        {
+            self.s.cpus[self.cpu].todo.pop();
+        }
+        else
+        {
+            let me = self.me();
+            self.th(me).todo.pop();
+        }
+        let taken = match step
+        {
+            Do::User | Do::TakeUpcall | Do::Begin | Do::Leave | Do::Say(_) | Do::Take =>
+            {
+                self.between_acts(step)
+            }
+            Do::Look(..)
+            | Do::Peek(_)
+            | Do::Raise(_)
+            | Do::Announce
+            | Do::Post(_)
+            | Do::Sleep(_)
+            | Do::ListSleep
+            | Do::Wake(..)
+            | Do::Unpin(_) => self.wait_or_wake(step),
+            Do::Call(_)
+            | Do::Bind(..)
+            | Do::CommitCall(_)
+            | Do::UndoCall(_)
+            | Do::Copy(_)
+            | Do::HandOver(_)
+            | Do::Finish(_) => self.call_step(step),
+            Do::LetGo
+            | Do::Seek(..)
+            | Do::ParkReceive(_)
+            | Do::Withdraw(_)
+            | Do::ParkClaimed(_)
+            | Do::TryReceive
+            | Do::Rebind(..)
+            | Do::Answer(_)
+            | Do::Claim(_)
+            | Do::UseUnclaimed(_)
+            | Do::Ended(..)
+            | Do::WakeCaller(_)
+            | Do::MayYield => self.serve(step),
+            Do::Upcall(_)
+            | Do::Cancel(..)
+            | Do::Draw(..)
+            | Do::AtSource(..)
+            | Do::AtReply(..)
+            | Do::Unexpire(_)
+            | Do::Pop => self.end_from_outside(step),
+            Do::Kill(_)
+            | Do::Exit(..)
+            | Do::OffCpu(_)
+            | Do::Orphan(_)
+            | Do::Unbind(..)
+            | Do::Unsleep(_)
+            | Do::Unpinned(_)
+            | Do::Unexpired(_)
+            | Do::Free(_) => self.kill_step(step),
+            Do::Close
+            | Do::NoReceivers
+            | Do::DropCap(_)
+            | Do::Detach(_)
+            | Do::Drain(_)
+            | Do::FreeObject(_) => self.drop_step(step),
+            Do::Schedule(..)
+            | Do::LinkPassed(_)
+            | Do::Dispatch(..)
+            | Do::SwitchIn(_)
+            | Do::Publish(_) => self.switch(step),
+            Do::Spin
+            | Do::Hog
+            | Do::Stop(_)
+            | Do::Halt(..)
+            | Do::Drained(_)
+            | Do::Resume(_)
+            | Do::Relink(..)
+            | Do::Evict(_)
+            | Do::LinkEvicted(_)
+            | Do::PollParked
+            | Do::Unlinked => self.beyond(step),
+        }?;
+        if taken
+        {
+            self.done();
+        }
+        Ok(())
+    }
+
+    // ── What every event that ends a wait does ───────────────────────────────
+
+    /// An event ends the wait of `at`: the only one that does.
+    pub fn claim(&mut self, at: T) -> Step
+    {
+        let th = self.th(at);
+        if th.run == Run::Freed
+        {
+            return Err(Broken::Freed);
+        }
+        if th.claimed
+        {
+            return Err(Broken::TwoEnds);
+        }
+        th.claimed = true;
+        Ok(())
+    }
+
+    /// The event that ended the wait of `at` leaves its result.
+    pub fn tell(&mut self, at: T, told: Told) -> Step
+    {
+        let th = self.th(at);
+        if th.run == Run::Freed
+        {
+            return Err(Broken::Freed);
+        }
+        if !th.claimed || th.told.is_some()
+        {
+            return Err(Broken::ForeignResult);
+        }
+        th.told = Some(told);
+        Ok(())
+    }
+
+    pub fn drop_deadline(&mut self, at: T)
+    {
+        let th = self.th(at);
+        th.deadline = 0;
+        th.listed = false;
+    }
+
+    /// Take `at` out of its queue for the event that ends its wait: one hold
+    /// of the source's lock. Its wake is still to come.
+    pub fn release(&mut self, at: T, told: Told) -> Step
+    {
+        self.claim(at)?;
+        self.tell(at, told)?;
+        self.drop_deadline(at);
+        let th = self.th(at);
+        th.linked = None;
+        th.pinned = true;
+        Ok(())
+    }
+
+    /// Release each waiter of `queue` in turn, as one outcome each. False when
+    /// there is none.
+    pub fn release_one(&mut self, queue: Queue, told: Told, then: &[Do]) -> Result<bool, Broken>
+    {
+        let waiters = self.s.linked(queue);
+        for &at in &waiters
+        {
+            let before = self.s;
+            self.release(at, told)?;
+            self.then(then);
+            self.then(&[Do::Wake(at, Place::Any)]);
+            self.done();
+            self.s = before;
+        }
+        Ok(!waiters.is_empty())
+    }
+
+    /// What was sent is there to take: tell the wait set of the object.
+    /// True when the state goes on as it is.
+    pub fn ring(&mut self, on: On) -> Result<bool, Broken>
+    {
+        let badge = (0..)
+            .zip(self.model.scene.members)
+            .find_map(|(badge, &m)| (m == on).then_some(badge));
+        if let Some(badge) = badge
+            && self.s.objects[on as usize].member
+        {
+            return Ok(!self.release_one(Queue::WaitSet, Told::Badge(badge), &[])?);
+        }
+        Ok(true)
+    }
+
+    /// Set the deadline `for_ticks` ticks from now, on this CPU's timer.
+    pub fn arm(&mut self, at: T, for_ticks: u8)
+    {
+        let timer = small(self.cpu);
+        let now = self.s.cpus[self.cpu].now;
+        let th = self.th(at);
+        th.timer = timer;
+        th.deadline = if for_ticks == 0 { 0 } else { now + for_ticks };
+    }
+
+    /// Mark `me` as waiting, under its own lock. An error when a wake or a
+    /// cancel came first, true for the wake; an upcall is no cancel of a call.
+    pub fn commit(&mut self, me: T, wait: Wait) -> Result<(), bool>
+    {
+        let is_call = matches!(wait, Wait::At(Queue::Send) | Wait::Reply(_));
+        let spares = is_call && self.model.keeps(Rule::UpcallSparesCalls);
+        let th = self.th(me);
+        if th.run != Run::Running
+        {
+            return Err(false);
+        }
+        if th.pending
+        {
+            th.pending = false;
+            return Err(true);
+        }
+        if th.upcall && !spares
+        {
+            return Err(false);
+        }
+        th.run = Run::Blocked;
+        th.wait = wait;
+        th.number = (th.number | 1) + 1;
+        th.saved = false;
+        th.listed = th.deadline != 0;
+        Ok(())
+    }
+
+    /// Link `me` in `queue` and mark it as waiting, under the source's lock.
+    pub fn park(&mut self, me: T, queue: Queue, for_ticks: u8) -> Result<bool, Broken>
+    {
+        self.arm(me, for_ticks);
+        if self.commit(me, Wait::At(queue)).is_ok()
+        {
+            self.th(me).linked = Some(queue);
+            Ok(true)
+        }
+        else
+        {
+            self.th(me).deadline = 0;
+            self.claim(me)?;
+            self.tell(me, Told::Interrupted)?;
+            Ok(false)
+        }
+    }
+
+    // ── A thread between two acts ────────────────────────────────────────────
+
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`step` routes each kind of step to one function"
+    )]
+    pub fn between_acts(&mut self, step: Do) -> Result<bool, Broken>
+    {
+        let me = self.me();
+        match step
+        {
+            Do::User => self.user(me)?,
+            Do::TakeUpcall =>
+            {
+                let th = self.th(me);
+                th.upcall &= th.run != Run::Running;
+            }
+            Do::Begin => self.begin(me),
+            Do::Leave =>
+            {
+                self.th(me).run = Run::Exited;
+                self.then(&[Do::Schedule(Switch::Park, None)]);
+            }
+            Do::Say(told) =>
+            {
+                let th = self.th(me);
+                th.said[usize::from(th.act)] = Some(told);
+                th.act += 1;
+                if let Told::Call(label) = told
+                {
+                    th.answer = Some(label);
+                }
+            }
+            _ => self.take_result(me)?,
+        }
+        Ok(true)
+    }
+
+    pub fn user(&mut self, me: T) -> Step
+    {
+        self.may_tick(Do::User);
+        let acts = self.model.acts(me).len();
+        let th = self.th(me);
+        match th.run
+        {
+            Run::Exited => self.then(&[Do::Schedule(Switch::Park, None)]),
+            Run::Stopped | Run::Ready =>
+            {
+                if !th.posted
+                {
+                    return Err(Broken::StaleQueued);
+                }
+                self.then(&[Do::Schedule(Switch::Park, None), Do::User]);
+            }
+            Run::Running if usize::from(th.act) < acts =>
+            {
+                self.then(&[Do::TakeUpcall, Do::Begin, Do::User]);
+            }
+            Run::Running => self.then(&[Do::TakeUpcall, Do::Leave]),
+            Run::Blocked | Run::Freed => return Err(Broken::StaleQueued),
+        }
+        Ok(())
+    }
+
+    /// The CPU's timer may interrupt the thread, which goes on at `step`.
+    pub fn may_tick(&mut self, step: Do)
+    {
+        let own = &self.s.cpus[self.cpu];
+        if own.ticks > 0 || own.carried[0].is_some()
+        {
+            let before = self.s;
+            self.then(&[step]);
+            self.masked = true;
+            self.tick();
+            self.masked = false;
+            self.s = before;
+        }
+    }
+
+    /// Take the reference an act needs, and turn the act into its steps.
+    pub fn begin(&mut self, me: T)
+    {
+        let act = self.act();
+        if let Some(on) = act.uses()
+            && self.model.drops(on)
+        {
+            let unpinned = self.is_unpinned_fault();
+            let object = &mut self.s.objects[on as usize];
+            if !object.capability
+            {
+                self.then(&[Do::Say(Told::Gone)]);
+                return;
+            }
+            object.refs += u8::from(!unpinned);
+        }
+        let th = self.th(me);
+        th.told = None;
+        th.claimed = false;
+        let said = Do::Say(Told::Done);
+        match act
+        {
+            Act::Wait { for_ticks } =>
+            {
+                self.then(&[Do::Look(Queue::Notification, small(for_ticks))]);
+            }
+            Act::Take { for_ticks } =>
+            {
+                self.then(&[Do::Look(Queue::Events, small(for_ticks))]);
+            }
+            Act::WaitAny { for_ticks } =>
+            {
+                self.then(&[Do::Look(Queue::WaitSet, small(for_ticks))]);
+            }
+            Act::TryWait => self.then(&[Do::Peek(On::Notification)]),
+            Act::Send(bits) => self.then(&[
+                Do::Raise(small(bits)),
+                Do::Announce,
+                Do::Unpin(On::Notification),
+                said,
+            ]),
+            Act::Post(entry) =>
+            {
+                self.then(&[Do::Post(small(entry)), Do::Unpin(On::EventQueue), said]);
+            }
+            Act::Sleep { for_ticks } => self.then(&[Do::Sleep(small(for_ticks))]),
+            Act::Call { for_ticks } => self.then(&[Do::Call(small(for_ticks))]),
+            Act::Receive { for_ticks } =>
+            {
+                self.then(&[Do::LetGo, Do::Seek(small(for_ticks), None)]);
+            }
+            Act::TryReceive => self.then(&[Do::TryReceive]),
+            Act::Reply => self.then(&[Do::Answer(None)]),
+            Act::ReplyReceive { for_ticks } => self.then(&[Do::Answer(Some(small(for_ticks)))]),
+            Act::Upcall(to) => self.then(&[Do::Upcall(small(to))]),
+            Act::Kill(to) => self.then(&[Do::Kill(small(to))]),
+            Act::Drop(On::Endpoint) => self.then(&[
+                Do::Close,
+                Do::NoReceivers,
+                Do::Drain(On::Endpoint),
+                Do::DropCap(On::Endpoint),
+                said,
+            ]),
+            Act::Drop(on) => self.then(&[Do::DropCap(on), said]),
+            Act::Yield => self.then(&[Do::Schedule(Switch::Yield, None), said]),
+            Act::Only(only) => self.begin_only(only),
+        }
+    }
+
+    pub fn is_unpinned_fault(&self) -> bool
+    {
+        !self.model.keeps(Rule::FaultPinsEndpoint) && self.act() == Act::Only(Only::Fault)
+    }
+
+    pub fn begin_only(&mut self, only: Only)
+    {
+        let said = Do::Say(Told::Done);
+        match only
+        {
+            Only::Fault => self.then(&[Do::Call(0)]),
+            Only::Spin => self.then(&[Do::Spin]),
+            Only::Hog => self.then(&[Do::Hog]),
+            Only::Stop(to) => self.then(&[Do::Stop(small(to)), said]),
+            Only::Resume(to) => self.then(&[Do::Resume(small(to)), said]),
+            Only::Reprioritise(to) =>
+            {
+                let Thread { queued, on, .. } = *self.th(small(to));
+                if queued && !self.model.keeps(Rule::PriorityUnderLock)
+                {
+                    self.then(&[Do::Relink(small(to), on), said]);
+                }
+                else
+                {
+                    self.then(&[said]);
+                }
+            }
+            Only::Evict(to) => self.then(&[Do::Evict(small(to)), said]),
+            Only::Poll =>
+            {
+                let poll = if self.model.keeps(Rule::PollIsNoWait)
+                {
+                    Do::Peek(On::EventQueue)
+                }
+                else
+                {
+                    Do::PollParked
+                };
+                self.then(&[poll]);
+            }
+        }
+    }
+
+    pub fn take_result(&mut self, me: T) -> Step
+    {
+        let act = self.act();
+        let redelivers = self.model.keeps(Rule::StopRedelivers);
+        let th = self.th(me);
+        let told = th.told.take().ok_or(Broken::NoResult)?;
+        th.claimed = false;
+        if told == Told::Interrupted && act == Act::Only(Only::Fault)
+        {
+            if !redelivers
+            {
+                return Err(Broken::KilledByStop);
+            }
+            // The access faults again.
+            self.then(&[Do::Begin]);
+            return Ok(());
+        }
+        self.then(&[Do::Say(told)]);
+        Ok(())
+    }
+
+    // ── Waits at a source, and the events that end them ──────────────────────
+
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`step` routes each kind of step to one function"
+    )]
+    pub fn wait_or_wake(&mut self, step: Do) -> Result<bool, Broken>
+    {
+        match step
+        {
+            Do::Look(queue, for_ticks) => return self.look(queue, for_ticks),
+            Do::Peek(on) =>
+            {
+                if self.take_offered(on)
+                {
+                    return Ok(false);
+                }
+                self.then(&[Do::Unpin(on), Do::Say(Told::Empty)]);
+            }
+            Do::Raise(bits) => self.s.objects[On::Notification as usize].level |= bits,
+            Do::Announce =>
+            {
+                let waiters = self.s.linked(Queue::Notification);
+                if waiters.is_empty()
+                {
+                    return self.ring(On::Notification);
+                }
+                let bits = core::mem::take(&mut self.s.objects[On::Notification as usize].level);
+                if bits != 0
+                {
+                    let told = Told::Bits(u64::from(bits));
+                    return Ok(!self.release_one(Queue::Notification, told, &[])?);
+                }
+            }
+            Do::Post(entry) =>
+            {
+                if self.release_one(Queue::Events, Told::Entry(u64::from(entry)), &[])?
+                {
+                    return Ok(false);
+                }
+                self.s.objects[On::EventQueue as usize].level |= 1 << entry;
+                return self.ring(On::EventQueue);
+            }
+            Do::Sleep(for_ticks) => self.sleep(for_ticks)?,
+            Do::ListSleep =>
+            {
+                let me = self.me();
+                let th = self.th(me);
+                th.listed = th.deadline != 0;
+            }
+            Do::Wake(at, place) => return self.wake(at, place),
+            Do::Unpin(on) => self.unpin(on),
+            _ => unreachable!("no wait and no wake"),
+        }
+        Ok(true)
+    }
+
+    /// Take what is there at the source, as one outcome for each way to: every
+    /// bit, some entry, or some ready member's badge. False when nothing is.
+    pub fn take_offered(&mut self, on: On) -> bool
+    {
+        let level = self.s.objects[on as usize].level;
+        let mut offers = Vec::new();
+        match on
+        {
+            On::Notification if level != 0 => offers.push((0, Told::Bits(u64::from(level)))),
+            On::EventQueue => offers.extend(
+                (0..8)
+                    .filter(|entry| level & (1 << entry) != 0)
+                    .map(|entry| (level & !(1 << entry), Told::Entry(entry))),
+            ),
+            On::WaitSet => offers.extend(
+                (0..)
+                    .zip(self.model.scene.members)
+                    .filter(|&(_, &m)| self.s.objects[m as usize].member && self.s.is_ready(m))
+                    .map(|(badge, _)| (0, Told::Badge(badge))),
+            ),
+            On::Notification | On::Endpoint =>
+            {}
+        }
+        for &(left, told) in &offers
+        {
+            self.either(|s| {
+                s.s.objects[on as usize].level = left;
+                s.then(&[Do::Unpin(on), Do::Say(told)]);
+            });
+        }
+        !offers.is_empty()
+    }
+
+    pub fn look(&mut self, queue: Queue, for_ticks: u8) -> Result<bool, Broken>
+    {
+        let me = self.me();
+        let on = queue.on();
+        if self.s.objects[on as usize].freed
+        {
+            return Err(Broken::Freed);
+        }
+        if self.take_offered(on)
+        {
+            return Ok(false);
+        }
+        self.park(me, queue, for_ticks)?;
+        self.then(&[Do::Unpin(on), Do::Schedule(Switch::Park, None), Do::Take]);
+        Ok(true)
+    }
+
+    pub fn sleep(&mut self, for_ticks: u8) -> Step
+    {
+        let me = self.me();
+        self.arm(me, for_ticks);
+        match self.commit(me, Wait::None)
+        {
+            Ok(()) =>
+            {
+                self.th(me).listed = false;
+                self.then(&[Do::ListSleep, Do::Schedule(Switch::Park, None), Do::Take]);
+            }
+            Err(woken) =>
+            {
+                self.th(me).deadline = 0;
+                self.claim(me)?;
+                self.tell(me, if woken { Told::Done } else { Told::Interrupted })?;
+                self.then(&[Do::Schedule(Switch::Park, None), Do::Take]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Make a claimed thread ready, under its lock, and link it on any CPU.
+    pub fn wake(&mut self, at: T, place: Place) -> Result<bool, Broken>
+    {
+        let cpus = self.model.scene.cpus;
+        let here = self.cpu;
+        let th = self.th(at);
+        if th.run != Run::Exited && !th.claimed
+        {
+            return Err(Broken::LateWake);
+        }
+        th.pinned = false;
+        match th.run
+        {
+            Run::Freed => return Err(Broken::Freed),
+            Run::Running => th.pending = true,
+            Run::Ready | Run::Stopped | Run::Exited => th.wait = Wait::None,
+            Run::Blocked =>
+            {
+                th.run = Run::Ready;
+                th.wait = Wait::None;
+                th.pending = false;
+                th.queued = true;
+                for cpu in 0..cpus
+                {
+                    if cpu == here && place == Place::Elsewhere && cpus > 1
+                    {
+                        if self.model.keeps(Rule::WakeElsewhere)
+                        {
+                            continue;
+                        }
+                        return Err(Broken::Stranded);
+                    }
+                    self.either(|s| s.th(at).on = small(cpu));
+                }
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn unpin(&mut self, on: On)
+    {
+        if !self.model.drops(on) || self.is_unpinned_fault()
+        {
+            return;
+        }
+        let object = &mut self.s.objects[on as usize];
+        object.refs -= 1;
+        if object.refs == 0 && !object.capability
+        {
+            self.then(&[Do::Detach(on), Do::Drain(on), Do::FreeObject(on)]);
+        }
+    }
+
+    // ── A call ───────────────────────────────────────────────────────────────
+
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`step` routes each kind of step to one function"
+    )]
+    pub fn call_step(&mut self, step: Do) -> Result<bool, Broken>
+    {
+        let me = self.me();
+        match step
+        {
+            Do::Call(for_ticks) => return self.call(me, for_ticks),
+            Do::Bind(server, for_ticks) =>
+            {
+                self.drop_deadline(server);
+                self.arm(me, for_ticks);
+                let th = self.th(me);
+                th.saved = false;
+                th.pinned = true;
+                if self.th(server).owes.replace(me).is_some()
+                {
+                    return Err(Broken::TwoEnds);
+                }
+                self.then(&[Do::CommitCall(server)]);
+            }
+            Do::CommitCall(server) => match self.commit(me, Wait::Reply(Some(server)))
+            {
+                Ok(()) => self.then(&[Do::Copy(server), Do::HandOver(server), Do::Take]),
+                Err(_) => self.then(&[
+                    Do::UndoCall(server),
+                    Do::Copy(server),
+                    Do::Wake(server, Place::Any),
+                    Do::Unpin(On::Endpoint),
+                    Do::Schedule(Switch::Park, None),
+                    Do::Take,
+                ]),
+            },
+            Do::UndoCall(server) =>
+            {
+                if self.th(server).owes == Some(me)
+                {
+                    self.th(server).owes = None;
+                    self.claim(me)?;
+                    self.tell(me, Told::Interrupted)?;
+                    self.drop_deadline(me);
+                    self.th(me).pinned = false;
+                }
+                self.th(me).saved = true;
+            }
+            Do::Copy(server) =>
+            {
+                let label = self.label(me);
+                self.tell(server, Told::Call(label))?;
+            }
+            Do::HandOver(server) =>
+            {
+                // The switch goes to the server itself, or it is woken as any
+                // thread is.
+                self.pass(server, Do::Finish(server));
+                self.then(&[
+                    Do::Wake(server, Place::Any),
+                    Do::Unpin(On::Endpoint),
+                    Do::Schedule(Switch::Park, None),
+                ]);
+            }
+            Do::Finish(passed) => self.finish(passed),
+            _ => unreachable!("no step of a call"),
+        }
+        Ok(true)
+    }
+
+    pub fn call(&mut self, me: T, for_ticks: u8) -> Result<bool, Broken>
+    {
+        let ep = On::Endpoint;
+        if self.s.objects[ep as usize].freed
+        {
+            return Err(Broken::Freed);
+        }
+        if !self.s.receivers
+        {
+            self.then(&[Do::Unpin(ep), Do::Say(Told::NoReceiver)]);
+            return Ok(true);
+        }
+        let servers = self.s.linked(Queue::Receive);
+        for &server in &servers
+        {
+            let before = self.s;
+            self.claim(server)?;
+            let th = self.th(server);
+            th.linked = None;
+            th.pinned = true;
+            self.then(&[Do::Bind(server, for_ticks)]);
+            self.done();
+            self.s = before;
+        }
+        if !servers.is_empty()
+        {
+            return Ok(false);
+        }
+        let parked = self.park(me, Queue::Send, for_ticks)?;
+        self.then(&[Do::Unpin(ep), Do::Schedule(Switch::Park, None), Do::Take]);
+        if parked { self.ring(ep) } else { Ok(true) }
+    }
+
+    /// Reserve the blocked thread `to` for this CPU's switch, as one outcome.
+    pub fn pass(&mut self, to: T, next: Do)
+    {
+        if self.th(to).run != Run::Blocked
+        {
+            return;
+        }
+        let here = small(self.cpu);
+        self.either(|s| {
+            let th = s.th(to);
+            th.run = Run::Ready;
+            th.wait = Wait::None;
+            th.pending = false;
+            th.on = here;
+            s.then(&[next]);
+        });
+    }
+
+    /// Drop the call's reference, and switch: with the object's last, the
+    /// passed thread is linked before the object is ended.
+    pub fn finish(&mut self, passed: T)
+    {
+        let ep = &self.s.objects[On::Endpoint as usize];
+        if self.model.drops(On::Endpoint) && ep.refs == 1 && !ep.capability
+        {
+            self.then(&[Do::Schedule(Switch::Park, None)]);
+            self.unpin(On::Endpoint);
+            self.then(&[Do::LinkPassed(passed)]);
+        }
+        else
+        {
+            self.unpin(On::Endpoint);
+            self.then(&[Do::Schedule(Switch::Park, Some(passed))]);
+        }
+    }
+
+    // ── A receive, and a reply ───────────────────────────────────────────────
+
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`step` routes each kind of step to one function"
+    )]
+    pub fn serve(&mut self, step: Do) -> Result<bool, Broken>
+    {
+        let me = self.me();
+        match step
+        {
+            Do::LetGo =>
+            {
+                if let Some(caller) = self.th(me).owes.take()
+                {
+                    self.claim(caller)?;
+                    self.then(&[
+                        Do::Ended(caller, Told::Interrupted),
+                        Do::Wake(caller, Place::Any),
+                    ]);
+                }
+            }
+            Do::Seek(for_ticks, answered) => return self.seek(me, for_ticks, answered),
+            Do::ParkReceive(answered) => match self.commit(me, Wait::At(Queue::Receive))
+            {
+                Ok(()) => self.receive_parked(answered),
+                // The caller that claimed this thread was as quick as to wake it.
+                Err(true) if self.th(me).linked.is_some() => return Err(Broken::LateWake),
+                Err(true) =>
+                {
+                    self.th(me).saved = true;
+                    self.receive_refused(answered);
+                }
+                Err(false) => self.then(&[Do::Withdraw(answered)]),
+            },
+            Do::Withdraw(answered) =>
+            {
+                if self.th(me).linked.take().is_some()
+                {
+                    self.drop_deadline(me);
+                    self.claim(me)?;
+                    self.tell(me, Told::Interrupted)?;
+                    self.th(me).saved = true;
+                    self.receive_refused(answered);
+                }
+                else
+                {
+                    self.then(&[Do::ParkClaimed(answered)]);
+                }
+            }
+            Do::ParkClaimed(answered) =>
+            {
+                // The caller that claimed this thread wakes it: it waits for
+                // that wake, whatever cancels it.
+                if self.commit_claimed(me)
+                {
+                    self.receive_parked(answered);
+                }
+                else
+                {
+                    self.th(me).saved = true;
+                    self.receive_refused(answered);
+                }
+            }
+            Do::TryReceive => return Ok(self.try_receive()),
+            Do::Rebind(caller, seek) => self.rebind(me, caller, seek)?,
+            Do::Answer(receives) => match self.s.threads[usize::from(me)].owes
+            {
+                Some(caller) if !self.model.keeps(Rule::ClaimBeforeUse) =>
+                {
+                    self.then(&[Do::UseUnclaimed(caller), Do::Claim(receives)]);
+                }
+                _ => self.answer(me, receives)?,
+            },
+            Do::Claim(receives) => self.answer(me, receives)?,
+            Do::UseUnclaimed(caller) =>
+            {
+                if self.th(caller).run == Run::Freed
+                {
+                    return Err(Broken::Freed);
+                }
+            }
+            Do::Ended(caller, told) =>
+            {
+                self.drop_deadline(caller);
+                self.tell(caller, told)?;
+            }
+            Do::WakeCaller(caller) =>
+            {
+                self.pass(caller, Do::Schedule(Switch::Park, Some(caller)));
+                self.then(&[
+                    Do::Wake(caller, Place::Any),
+                    Do::Schedule(Switch::Park, None),
+                ]);
+            }
+            Do::MayYield =>
+            {
+                self.either(|s| s.then(&[Do::Schedule(Switch::Yield, None)]));
+            }
+            _ => unreachable!("no step of a server"),
+        }
+        Ok(true)
+    }
+
+    /// The commit of a thread a caller claimed: only its wake, or its end,
+    /// refuses it.
+    pub fn commit_claimed(&mut self, me: T) -> bool
+    {
+        let upcall = core::mem::take(&mut self.th(me).upcall);
+        let parked = self.commit(me, Wait::At(Queue::Receive)).is_ok();
+        self.th(me).upcall = upcall;
+        parked
+    }
+
+    /// The server parked: it wakes the caller it answered, and switches.
+    pub fn receive_parked(&mut self, answered: Option<T>)
+    {
+        let switch = answered.map_or(Do::Schedule(Switch::Park, None), Do::WakeCaller);
+        self.then(&[Do::Unpin(On::Endpoint), switch, Do::Take]);
+    }
+
+    pub fn receive_refused(&mut self, answered: Option<T>)
+    {
+        self.then(&[
+            Do::Unpin(On::Endpoint),
+            Do::Schedule(Switch::Park, None),
+            Do::Take,
+        ]);
+        if let Some(caller) = answered
+        {
+            self.then(&[Do::Wake(caller, Place::Any)]);
+        }
+    }
+
+    /// End a receive that does not park.
+    pub fn receive_told(&mut self, answered: Option<T>, told: Told)
+    {
+        self.then(&[Do::Say(told)]);
+        if let Some(caller) = answered
+        {
+            self.then(&[Do::Wake(caller, Place::Any), Do::MayYield]);
+        }
+        self.then(&[Do::Unpin(On::Endpoint)]);
+    }
+
+    pub fn refused(&self) -> Option<Told>
+    {
+        if !self.s.receivers
+        {
+            Some(Told::NoReceiver)
+        }
+        else if self.s.closed
+        {
+            Some(Told::Interrupted)
+        }
+        else
+        {
+            None
+        }
+    }
+
+    /// Take a caller of the queue, or link as a receiver.
+    pub fn seek(&mut self, me: T, for_ticks: u8, answered: Option<T>) -> Result<bool, Broken>
+    {
+        if self.s.objects[On::Endpoint as usize].freed
+        {
+            return Err(Broken::Freed);
+        }
+        if let Some(told) = self.refused()
+        {
+            self.receive_told(answered, told);
+            return Ok(true);
+        }
+        if self.take_callers(Some((for_ticks, answered)))
+        {
+            return Ok(false);
+        }
+        self.arm(me, for_ticks);
+        let th = self.th(me);
+        th.saved = false;
+        th.linked = Some(Queue::Receive);
+        self.then(&[Do::ParkReceive(answered)]);
+        Ok(true)
+    }
+
+    /// Take each queued caller off the queue, as one outcome each. False when
+    /// there is none.
+    pub fn take_callers(&mut self, seek: Option<(u8, Option<T>)>) -> bool
+    {
+        let callers = self.s.linked(Queue::Send);
+        for &caller in &callers
+        {
+            self.either(|s| {
+                let th = s.th(caller);
+                th.linked = None;
+                th.pinned = true;
+                s.then(&[Do::Rebind(caller, seek)]);
+            });
+        }
+        !callers.is_empty()
+    }
+
+    /// Bind `caller`, off the queue, to the server `me`, or let it go when it
+    /// no longer waits.
+    pub fn rebind(&mut self, me: T, caller: T, seek: Option<(u8, Option<T>)>) -> Step
+    {
+        let checks = self.model.keeps(Rule::RebindUnderLock);
+        let th = self.th(caller);
+        if checks && th.run != Run::Blocked
+        {
+            th.pinned = false;
+            th.wait = Wait::None;
+            self.claim(caller)?;
+            self.tell(caller, Told::Interrupted)?;
+            self.drop_deadline(caller);
+            self.then(&[seek.map_or(Do::TryReceive, |(n, answered)| Do::Seek(n, answered))]);
+            return Ok(());
+        }
+        th.wait = Wait::Reply(Some(me));
+        th.number |= 1;
+        let displaced = self.th(me).owes.replace(caller);
+        let label = self.label(caller);
+        self.receive_told(seek.and_then(|(_, answered)| answered), Told::Call(label));
+        if let Some(displaced) = displaced
+        {
+            self.claim(displaced)?;
+            self.then(&[
+                Do::Ended(displaced, Told::Interrupted),
+                Do::Wake(displaced, Place::Any),
+            ]);
+        }
+        Ok(())
+    }
+
+    pub fn try_receive(&mut self) -> bool
+    {
+        if let Some(told) = self.refused()
+        {
+            self.receive_told(None, told);
+            return true;
+        }
+        if self.take_callers(None)
+        {
+            return false;
+        }
+        self.receive_told(None, Told::Empty);
+        true
+    }
+
+    /// Claim the caller this thread owes a reply, and answer it. `receives`
+    /// says that the act then receives, for that many ticks.
+    pub fn answer(&mut self, me: T, receives: Option<u8>) -> Step
+    {
+        let Some(caller) = self.th(me).owes.take()
+        else
+        {
+            self.then(&[Do::Say(Told::Empty)]);
+            if receives.is_some()
+            {
+                self.then(&[Do::Unpin(On::Endpoint)]);
+            }
+            return Ok(());
+        };
+        self.claim(caller)?;
+        let label = self.th(me).answer.take().ok_or(Broken::ForeignResult)?;
+        if label != self.label(caller)
+        {
+            return Err(Broken::ForeignResult);
+        }
+        let ended = Do::Ended(caller, Told::Reply(label));
+        match receives
+        {
+            None => self.then(&[
+                ended,
+                Do::Wake(caller, Place::Any),
+                Do::MayYield,
+                Do::Say(Told::Done),
+            ]),
+            Some(for_ticks) => self.then(&[ended, Do::Seek(for_ticks, Some(caller))]),
+        }
+        Ok(())
+    }
+}

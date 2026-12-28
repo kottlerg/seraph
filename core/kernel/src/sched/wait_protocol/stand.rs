@@ -54,7 +54,7 @@ const MEMBERS: usize = 3;
 const HINTS: usize = 8;
 
 /// An object a thread waits on.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum On
 {
     Notification,
@@ -119,10 +119,56 @@ pub enum Act
     /// Drop the capability to the object.
     Drop(On),
     Yield,
+    /// What the model alone does.
+    Only(Only),
+}
+
+/// The acts whose code the host tests do not run, for the model.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Only
+{
+    /// A fault, delivered as a call of the endpoint and made again if a stop
+    /// ends it.
+    Fault,
+    /// Run user code until stopped.
+    Spin,
+    /// The same, and keep every source's lock busy.
+    Hog,
+    Stop(usize),
+    Resume(usize),
+    /// Change this thread's priority.
+    Reprioritise(usize),
+    /// Move this parked receiver from a CPU's slot to the endpoint's queue.
+    Evict(usize),
+    /// Take an entry already there.
+    Poll,
 }
 
 impl Act
 {
+    /// The object whose reference the act takes.
+    pub const fn uses(self) -> Option<On>
+    {
+        match self
+        {
+            Self::Wait { .. } | Self::TryWait | Self::Send(_) => Some(On::Notification),
+            Self::Take { .. } | Self::Post(_) | Self::Only(Only::Poll) => Some(On::EventQueue),
+            Self::WaitAny { .. } => Some(On::WaitSet),
+            Self::Call { .. }
+            | Self::Receive { .. }
+            | Self::ReplyReceive { .. }
+            | Self::TryReceive
+            | Self::Only(Only::Fault) => Some(On::Endpoint),
+            Self::Sleep { .. }
+            | Self::Reply
+            | Self::Upcall(_)
+            | Self::Kill(_)
+            | Self::Drop(_)
+            | Self::Yield
+            | Self::Only(_) => None,
+        }
+    }
+
     fn is_bounded(self) -> bool
     {
         match self
@@ -142,13 +188,14 @@ impl Act
             | Self::Upcall(_)
             | Self::Kill(_)
             | Self::Drop(_)
-            | Self::Yield => false,
+            | Self::Yield
+            | Self::Only(_) => false,
         }
     }
 }
 
 /// How an act ended.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Told
 {
     Done,
@@ -757,23 +804,7 @@ impl Stand
     fn act(&self, t: usize, act: Act, label: u64, answers: &mut Option<u64>) -> Told
     {
         let tcb = self.tcb(t);
-        let uses = match act
-        {
-            Act::Wait { .. } | Act::TryWait | Act::Send(_) => Some(On::Notification),
-            Act::Take { .. } | Act::Post(_) => Some(On::EventQueue),
-            Act::WaitAny { .. } => Some(On::WaitSet),
-            Act::Call { .. } | Act::Receive { .. } | Act::ReplyReceive { .. } | Act::TryReceive =>
-            {
-                Some(On::Endpoint)
-            }
-            Act::Sleep { .. }
-            | Act::Reply
-            | Act::Upcall(_)
-            | Act::Kill(_)
-            | Act::Drop(_)
-            | Act::Yield => None,
-        };
-        if let Some(on) = uses
+        if let Some(on) = act.uses()
             && !self.pin(on)
         {
             return Told::Gone;
@@ -852,6 +883,7 @@ impl Stand
                 unsafe { sched::schedule(Requeue::Always) };
                 Told::Done
             }
+            Act::Only(_) => unreachable!("an act of the model alone"),
         }
     }
 

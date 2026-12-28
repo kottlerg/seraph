@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// core/kernel/src/sched/wait_protocol/defects.rs
+
+//! The guarantees on the protocol as it is, and on what it was before each fix.
+//!
+//! Every case is a scene that keeps the guarantees under all the rules, and
+//! breaks one without the rule its defects' fix brought.
+
+use super::model::{Broken, Model, Rule};
+use super::scenes::{ALL, Case};
+use super::stand::{Act, Does, On, Only, Scene};
+use crate::host::Runs;
+
+const WAIT: Act = Act::Wait { for_ticks: 0 };
+const TAKE: Act = Act::Take { for_ticks: 0 };
+const CALL: Act = Act::Call { for_ticks: 0 };
+const RECEIVE: Act = Act::Receive { for_ticks: 0 };
+
+struct Defect
+{
+    /// The Issues that report it.
+    issues: &'static [u32],
+    without: Rule,
+    broken: Broken,
+    scene: Scene,
+    preempts: [u8; 3],
+}
+
+const fn defect(
+    issues: &'static [u32],
+    without: Rule,
+    broken: Broken,
+    threads: &'static [Does],
+) -> Defect
+{
+    let mut cpus = 1;
+    let mut at = 0;
+    while at < threads.len()
+    {
+        if threads[at].on >= cpus
+        {
+            cpus = threads[at].on + 1;
+        }
+        at += 1;
+    }
+    Defect {
+        issues,
+        without,
+        broken,
+        scene: Scene {
+            cpus,
+            ticks: &[],
+            members: &[],
+            threads,
+            runs: Runs::Every(1),
+        },
+        preempts: [0; 3],
+    }
+}
+
+impl Defect
+{
+    const fn ticks(mut self, ticks: &'static [usize]) -> Self
+    {
+        self.scene.ticks = ticks;
+        self
+    }
+
+    const fn preempted(mut self, cpu: usize) -> Self
+    {
+        self.preempts[cpu] = 1;
+        self
+    }
+}
+
+const fn on(on: usize, acts: &'static [Act]) -> Does
+{
+    Does { on, acts }
+}
+
+const DEFECTS: &[Defect] = &[
+    defect(
+        &[122],
+        Rule::PriorityUnderLock,
+        Broken::StaleQueued,
+        &[
+            on(0, &[Act::Yield]),
+            on(0, &[Act::Yield]),
+            on(1, &[Act::Only(Only::Reprioritise(1))]),
+        ],
+    ),
+    // Two CPUs that each go to the thread the other is leaving.
+    defect(
+        &[144, 529],
+        Rule::DeferUnsaved,
+        Broken::Stuck,
+        &[
+            on(0, &[WAIT]),
+            on(1, &[TAKE]),
+            on(2, &[Act::Send(1), Act::Post(1)]),
+        ],
+    ),
+    defect(
+        &[293, 314],
+        Rule::AwaitSave,
+        Broken::Unsaved,
+        &[on(0, &[WAIT]), on(1, &[Act::Send(1)])],
+    ),
+    defect(
+        &[289],
+        Rule::RebindUnderLock,
+        Broken::Stuck,
+        &[on(0, &[RECEIVE]), on(1, &[CALL]), on(2, &[Act::Kill(1)])],
+    ),
+    defect(
+        &[299],
+        Rule::LeaveBlocked,
+        Broken::StaleLink,
+        &[on(0, &[WAIT]), on(1, &[Act::Send(1)])],
+    )
+    .preempted(0),
+    defect(
+        &[1221],
+        Rule::LeaveOwned,
+        Broken::TwoCpus,
+        &[on(0, &[WAIT]), on(1, &[Act::Send(1)])],
+    ),
+    defect(
+        &[317],
+        Rule::UnbindServer,
+        Broken::Freed,
+        &[
+            on(0, &[RECEIVE]),
+            on(1, &[Act::Call { for_ticks: 1 }]),
+            on(2, &[Act::Kill(0)]),
+        ],
+    )
+    .ticks(&[0, 2]),
+    defect(
+        &[333],
+        Rule::StopMayBeUndone,
+        Broken::Stuck,
+        &[
+            on(0, &[Act::Only(Only::Spin)]),
+            on(1, &[Act::Only(Only::Stop(0))]),
+            on(2, &[Act::Only(Only::Resume(0))]),
+        ],
+    ),
+    // The caller claims the server in its own CPU's slot, under no lock.
+    defect(
+        &[],
+        Rule::BinderFirst,
+        Broken::Freed,
+        &[on(0, &[RECEIVE]), on(0, &[CALL]), on(1, &[Act::Kill(0)])],
+    ),
+    defect(
+        &[351],
+        Rule::WakeElsewhere,
+        Broken::Stranded,
+        &[on(0, &[RECEIVE]), on(1, &[CALL]), on(2, &[Act::Kill(0)])],
+    ),
+    defect(
+        &[352],
+        Rule::PollIsNoWait,
+        Broken::StaleQueued,
+        &[on(0, &[Act::Only(Only::Poll)]), on(1, &[Act::Post(1)])],
+    ),
+    defect(
+        &[363],
+        Rule::CancelTells,
+        Broken::NoResult,
+        &[on(0, &[WAIT]), on(1, &[Act::Upcall(0)])],
+    ),
+    defect(
+        &[501],
+        Rule::TicketPinsSource,
+        Broken::Freed,
+        &[
+            on(0, &[WAIT]),
+            on(1, &[Act::Upcall(0)]),
+            on(2, &[Act::Drop(On::Notification)]),
+        ],
+    ),
+    defect(
+        &[513],
+        Rule::ClaimBeforeUse,
+        Broken::Freed,
+        &[
+            on(0, &[RECEIVE, Act::Reply]),
+            on(1, &[CALL]),
+            on(2, &[Act::Kill(1)]),
+        ],
+    ),
+    defect(
+        &[538],
+        Rule::FaultPinsEndpoint,
+        Broken::Freed,
+        &[
+            on(0, &[Act::Only(Only::Fault)]),
+            on(1, &[Act::Drop(On::Endpoint)]),
+        ],
+    ),
+    defect(
+        &[1383],
+        Rule::UpcallSparesCalls,
+        Broken::CutCall,
+        &[on(0, &[CALL]), on(1, &[Act::Upcall(0)])],
+    ),
+    defect(
+        &[1886],
+        Rule::StopRedelivers,
+        Broken::KilledByStop,
+        &[
+            on(0, &[Act::Only(Only::Fault)]),
+            on(1, &[Act::Only(Only::Stop(0)), Act::Only(Only::Resume(0))]),
+        ],
+    ),
+    defect(
+        &[2021],
+        Rule::CancelBeforeExit,
+        Broken::StaleLink,
+        &[on(0, &[WAIT]), on(1, &[Act::Kill(0)])],
+    ),
+    defect(
+        &[2205],
+        Rule::EvictedIsClaimable,
+        Broken::StaleLink,
+        &[
+            on(0, &[RECEIVE]),
+            on(1, &[Act::Only(Only::Evict(0))]),
+            on(2, &[CALL]),
+        ],
+    ),
+    defect(
+        &[2221],
+        Rule::WaitInTurn,
+        Broken::Unbounded,
+        &[
+            on(0, &[WAIT]),
+            on(1, &[Act::Upcall(0)]),
+            on(2, &[Act::Only(Only::Hog)]),
+        ],
+    ),
+    defect(
+        &[2231],
+        Rule::CarryInTurn,
+        Broken::Unbounded,
+        &[
+            on(0, &[Act::Wait { for_ticks: 1 }]),
+            on(1, &[Act::Only(Only::Hog)]),
+        ],
+    )
+    .ticks(&[1]),
+];
+
+/// The most states of a scene.
+const MOST: usize = 600_000;
+
+#[test]
+fn a_past_defect_breaks_the_guarantee_its_rule_keeps()
+{
+    for case in DEFECTS
+    {
+        let kept = Model {
+            scene: case.scene,
+            preempts: case.preempts,
+            without: None,
+        };
+        if let Err((broken, way)) = kept.explore(MOST)
+        {
+            panic!("the scene of {:?} breaks {broken:?}:\n{way}", case.issues);
+        }
+        let without = Model {
+            without: Some(case.without),
+            ..kept
+        };
+        match without.explore(MOST)
+        {
+            Ok(_) => panic!("{:?} is of no use in its scene", case.without),
+            Err((broken, way)) =>
+            {
+                assert_eq!(broken, case.broken, "without {:?}:\n{way}", case.without);
+            }
+        }
+    }
+}
+
+/// Explore the model in every scene the kernel's code is explored in.
+fn keep_guarantees(cases: &[Case])
+{
+    for case in cases
+    {
+        let model = Model {
+            scene: case.scene,
+            preempts: [0; 3],
+            without: None,
+        };
+        match model.explore(MOST)
+        {
+            Ok(_) =>
+            {}
+            Err((broken, way)) => panic!("{} breaks {broken:?}:\n{way}", case.name),
+        }
+    }
+}
+
+#[test]
+fn the_guarantees_hold_in_every_scene()
+{
+    std::thread::scope(|s| {
+        for cases in ALL
+        {
+            s.spawn(|| keep_guarantees(cases));
+        }
+    });
+}

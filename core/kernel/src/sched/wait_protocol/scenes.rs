@@ -22,12 +22,25 @@ const WHOLE: Runs = Runs::Every(4000);
 const DRAWN: Runs = Runs::Drawn(1000);
 
 /// A scene, and sets of what its threads are told that some run ends in.
-struct Case
+pub struct Case
 {
-    name: &'static str,
-    scene: Scene,
+    pub name: &'static str,
+    pub scene: Scene,
     reached: &'static [&'static [&'static [Told]]],
 }
+
+/// Every table of cases.
+pub const ALL: &[&[Case]] = &[
+    NOTIFICATION,
+    EVENT_QUEUE,
+    WAIT_SET,
+    SLEEP,
+    CALLS,
+    TIMED_CALLS,
+    UPCALLS,
+    THREAD_DEATHS,
+    OBJECT_DEATHS,
+];
 
 fn explore(cases: &[Case])
 {

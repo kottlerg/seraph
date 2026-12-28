@@ -27,6 +27,7 @@ pub mod cap_move_into_fresh_cspace_then_ipc;
 pub mod cap_transfer;
 pub mod cap_transfer_large;
 pub mod child_stack_guard;
+pub mod cpu_stop_restart;
 pub mod cross_cspace_revoke_no_alias;
 pub mod cspace_nested_teardown;
 pub mod death_notification_late_bind;
@@ -419,5 +420,21 @@ pub fn run_all(ctx: &TestContext)
     run_integration_test!(
         "integration::idle_past_watchdog_threshold",
         idle_past_watchdog_threshold::run(ctx)
+    );
+    run_integration_test!(
+        "integration::cpu_stop_refusals",
+        cpu_stop_restart::refusals(ctx)
+    );
+    run_integration_test!(
+        "integration::cpu_stop_each_cpu",
+        cpu_stop_restart::each_cpu(ctx)
+    );
+    run_integration_test!(
+        "integration::cpu_stop_others_run_on",
+        cpu_stop_restart::others_run_on(ctx)
+    );
+    run_integration_test!(
+        "integration::cpu_stop_cycles_under_wakes",
+        cpu_stop_restart::cycles_under_wakes(ctx)
     );
 }

@@ -1356,7 +1356,7 @@ is done with it (see
 [capability-internals.md](../core/kernel/docs/capability-internals.md#storage-hybrid-radix-directory)
 § Storage: Hybrid Radix Directory and
 [thread-lifecycle-and-sleep.md](../core/kernel/docs/thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol)
-§ `dealloc_object(Thread)` Drain Protocol, step 11).
+§ `dealloc_object(Thread)` Drain Protocol, step 10).
 
 Beyond that stop, the kernel's role in death is *notification*. An `AddressSpace` carries a
 death-observer set (mirroring the per-thread death observers). A fault of a thread's own access is

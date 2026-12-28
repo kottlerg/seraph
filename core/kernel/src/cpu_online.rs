@@ -10,6 +10,10 @@
 //! ([`leave`]; `cpu_stop`), each on its own CPU, so the set never names a CPU
 //! that cannot answer.
 //!
+//! Placement asks the set at every wake, and nearly always no CPU is missing
+//! from it. So the module also counts the CPUs of the boot that are missing, and
+//! [`is_online`] reads the set only while there are some.
+//!
 //! # The set and a TLB shootdown
 //!
 //! A shootdown must neither wait for a stopped CPU nor miss one that starts
@@ -30,24 +34,29 @@
 //! request that names it in earnest, since the CPU is online again only after
 //! it halted.
 
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicU32, Ordering, fence};
 
 use crate::cpu_mask::AtomicCpuMask;
 
-/// Take `cpu` out of `online`. A full fence follows, so the caller's next reads of
+/// Take `cpu` out of `online`, counted in `offline` first, so that a CPU which sees
+/// a count of 0 is one that did not yet see the CPU leave. A full fence follows, so the caller's next reads of
 /// the shootdown requests see every request whose initiator did not see the
 /// CPU leave.
-fn leave_set(online: &AtomicCpuMask, cpu: usize)
+fn leave_set(online: &AtomicCpuMask, offline: &AtomicU32, cpu: usize)
 {
+    offline.fetch_add(1, Ordering::Relaxed);
     online.clear_cpu(cpu, Ordering::Release);
     fence(Ordering::SeqCst);
 }
 
-/// Add `cpu` to `online`. A full fence follows, so the TLB flush the caller makes
+/// Add `cpu` to `online`, then take it off the count `offline`: Release, so a CPU
+/// that sees the count reach 0 sees what every CPU that entered wrote before. A
+/// full fence follows, so the TLB flush the caller makes
 /// next sees every page-table entry whose shootdown did not see the CPU enter.
-fn enter_set(online: &AtomicCpuMask, cpu: usize)
+fn enter_set(online: &AtomicCpuMask, offline: &AtomicU32, cpu: usize)
 {
     online.set_cpu(cpu, Ordering::Release);
+    offline.fetch_sub(1, Ordering::Release);
     fence(Ordering::SeqCst);
 }
 
@@ -93,7 +102,7 @@ pub mod host
 #[cfg(not(test))]
 mod live
 {
-    use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
     use super::{enter_set, leave_set, release_offline_from};
     use crate::cpu_mask::{AtomicCpuMask, mask_words};
@@ -101,15 +110,23 @@ mod live
     /// The set's words, `mask_words()` of them; null until [`init_storage`].
     static ONLINE_WORDS: AtomicPtr<AtomicU64> = AtomicPtr::new(core::ptr::null_mut());
 
+    /// The CPUs below `CPU_COUNT` that are not in the set. Not 0 before
+    /// [`init_storage`], when no CPU is.
+    static OFFLINE: AtomicU32 = AtomicU32::new(u32::MAX);
+
     /// Allocate the set, holding the boot CPU alone. Called once from
-    /// `percpu::init_storage` (Phase 4), after the mask width is set and before
-    /// any AP starts.
+    /// `percpu::init_storage` (Phase 4), after the CPU count and the mask
+    /// width are set and before any AP starts.
     pub fn init_storage(allocator: &mut crate::mm::BuddyAllocator)
     {
         // At most `MAX_MASK_WORDS` words, so the byte count does not wrap.
         let bytes = mask_words().wrapping_mul(core::mem::size_of::<AtomicU64>());
         let words = crate::sched::alloc_zeroed_slab::<AtomicU64>(bytes, allocator, "CPU_ONLINE");
         ONLINE_WORDS.store(words, Ordering::Release);
+        OFFLINE.store(
+            crate::sched::CPU_COUNT.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         enter(0);
     }
 
@@ -128,7 +145,16 @@ mod live
 
     /// Whether `cpu`, below `CPU_COUNT`, is online. Acquire: what a CPU wrote
     /// before it entered is visible to one that sees it here.
+    #[inline]
     pub fn is_online(cpu: usize) -> bool
+    {
+        OFFLINE.load(Ordering::Acquire) == 0 || in_set(cpu)
+    }
+
+    /// [`is_online`] while a CPU is missing from the set.
+    #[cold]
+    #[inline(never)]
+    fn in_set(cpu: usize) -> bool
     {
         online().test_cpu(cpu, Ordering::Acquire)
     }
@@ -137,14 +163,14 @@ mod live
     /// its whole TLB (module documentation).
     pub fn enter(cpu: usize)
     {
-        enter_set(&online(), cpu);
+        enter_set(&online(), &OFFLINE, cpu);
     }
 
     /// Take this CPU, `cpu`, offline: right before it serves the shootdown
     /// requests that name it for the last time and halts (module documentation).
     pub fn leave(cpu: usize)
     {
-        leave_set(&online(), cpu);
+        leave_set(&online(), &OFFLINE, cpu);
     }
 
     /// Take every CPU that is not online out of `pending`, the request this CPU
@@ -525,8 +551,9 @@ mod tests
         }
     }
 
-    // Defect caught: an operation that acts on another CPU's bit, or a release
-    // that drops an online target or keeps an offline one.
+    // Defect caught: an operation that acts on another CPU's bit; a release
+    // that drops an online target or keeps an offline one; or a count of the
+    // CPUs missing that is 0 while one is, which hides it from `is_online`.
     #[test]
     fn a_request_keeps_exactly_its_online_targets()
     {
@@ -537,13 +564,16 @@ mod tests
             unsafe { AtomicCpuMask::attach(words.as_mut_ptr(), words.len()) }
         };
         let (online, pending) = (mask(), mask());
+        let offline = AtomicU32::new(4);
         for cpu in [0, 1, 64, 70]
         {
-            enter_set(&online, cpu);
+            enter_set(&online, &offline, cpu);
             pending.set_cpu(cpu, Ordering::Relaxed);
         }
+        assert_eq!(offline.load(Ordering::Relaxed), 0, "every CPU of the boot");
         pending.set_cpu(100, Ordering::Relaxed);
-        leave_set(&online, 64);
+        leave_set(&online, &offline, 64);
+        assert_eq!(offline.load(Ordering::Relaxed), 1);
         release_offline_from(&online, &pending);
         assert_eq!(
             pending.iter(Ordering::Relaxed).collect::<Vec<_>>(),

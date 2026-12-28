@@ -23,7 +23,9 @@ implemented: the callers of the sleep entry,
 The online set (`cpu_online`, one bit per CPU) holds the CPUs that run the kernel and answer an
 interrupt. The boot CPU is in it from Phase 4. An application processor enters it at the end of its
 start and leaves it at the end of its stop, by its own hand, so the set never names a CPU that
-cannot answer. The boot CPU is never stopped.
+cannot answer. The boot CPU is never stopped. The kernel also counts the CPUs of the boot that are
+not in the set, so while none is stopped a reader (`is_online`) loads the count alone: placement
+asks at every wake.
 
 `CPU_COUNT` stays the count of the CPUs the boot started, stopped ones included: it bounds every
 CPU index and sizes every per-CPU table. Code that waits for another CPU, or gives it work, asks

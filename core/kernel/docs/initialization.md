@@ -774,8 +774,8 @@ The scratch pages and bundle layout are described in
    a. Patch per-AP startup parameters into the trampoline page
    b. Send SIPI (x86-64) / SBI HSM hart_start after a data fence (RISC-V)
    c. Spin until the AP is in the online set (`cpu_online::is_online`, an Acquire load of
-      the bit the AP sets with Release) before launching the next AP (the Acquire load
-      doubles as the barrier guaranteeing the AP has jumped from the trampoline page to its
+      what the AP writes with Release as it enters) before launching the next AP (the Acquire
+      load doubles as the barrier guaranteeing the AP has jumped from the trampoline page to its
       kernel-VA entry). The spin is bounded by elapsed time, AP_ONLINE_BUDGET_US per AP.
       Before it enters the set the AP records its core key
       (`topology::record_this_cpu(cpu_id)` in `kernel_entry_ap`), and after it the AP

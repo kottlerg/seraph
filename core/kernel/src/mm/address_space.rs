@@ -1673,6 +1673,54 @@ impl AddressSpace
         unmapped
     }
 
+    /// Whether one of the `page_count` pages from `virt_base` maps the matching
+    /// page of the physical span from `phys_base`: whether
+    /// [`unmap_region_if_phys`](Self::unmap_region_if_phys) would find a page to
+    /// unmap. The walk stops at the first such page, and goes by the same
+    /// pieces, each under one `pt_lock` hold, with an interrupt window between
+    /// two.
+    ///
+    /// A `SYS_MMIO_MAP` that finds every mapping record of its `Mmio` object
+    /// taken asks it of each (`cap::mmio_mappings`).
+    ///
+    /// # Safety
+    /// As [`unmap_region_if_phys`](Self::unmap_region_if_phys).
+    #[cfg(not(test))]
+    pub unsafe fn maps_region_page(&self, virt_base: u64, page_count: usize, phys_base: u64)
+    -> bool
+    {
+        // As in `unmap_region_if_phys`.
+        if span_pages(phys_base, page_count).is_none()
+        {
+            return false;
+        }
+        let mut windows = crate::cap::object::BatchWindows::new(1);
+        region_pieces(virt_base, page_count).any(|(base, pages)| {
+            if windows.step()
+            {
+                // No lock is held between two pieces.
+                crate::cap::object::interrupt_window();
+            }
+            let phys = phys_base.wrapping_add(base.wrapping_sub(virt_base));
+            let (Some(virts), Some(physes)) = (span_pages(base, pages), span_pages(phys, pages))
+            else
+            {
+                return false;
+            };
+            crate::percpu::preempt_disable();
+            self.pt_lock();
+            let mapped = virts.zip(physes).any(|(virt, phys)| {
+                // SAFETY: root_virt is valid; virt is in user range (contract);
+                // pt_lock is held.
+                unsafe { crate::arch::current::paging::translate_user_page(self.root_virt, virt) }
+                    .is_some_and(|(p, _)| p == phys)
+            });
+            self.pt_unlock();
+            crate::percpu::preempt_enable();
+            mapped
+        })
+    }
+
     /// Add the frame of a leaf just cleared from the span `[virt_base, +
     /// page_count pages)` to `batch`, whose counts are lowered once the
     /// clearing walk's TLB invalidation completes

@@ -57,6 +57,7 @@ pub mod hosted;
 pub mod ioport_bindings;
 #[cfg(test)]
 mod lookup_model;
+pub mod mmio_mappings;
 pub mod object;
 pub mod reaper;
 pub mod registry;
@@ -2291,7 +2292,7 @@ fn populate_cspace(
 
     if let Some((uart_base, uart_size)) = crate::arch::current::platform::console_mmio()
     {
-        let ptr = mint_phase7_body(MmioObject::new_root(uart_base, uart_size, 0));
+        let ptr = mint_phase7_body(MmioObject::new_root(uart_base, uart_size));
         let slot = insert_or_fatal(
             cspace,
             MmioRights::MAP | MmioRights::WRITE,
@@ -2319,7 +2320,7 @@ fn populate_cspace(
 
     for ap in mmio_apertures.iter()
     {
-        let ptr = mint_phase7_body(MmioObject::new_root(ap.phys_base, ap.size, 0));
+        let ptr = mint_phase7_body(MmioObject::new_root(ap.phys_base, ap.size));
         let slot = insert_or_fatal(
             cspace,
             MmioRights::MAP | MmioRights::WRITE,

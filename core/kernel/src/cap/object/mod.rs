@@ -40,6 +40,10 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use super::freed_ref::FreedRef;
+use super::ioport_bindings::BoundThreads;
+use super::mmio_mappings::MmioMappings;
+#[cfg(not(test))]
+use super::mmio_mappings::Place;
 #[cfg(not(test))]
 use super::slot_header::Origin;
 
@@ -923,109 +927,11 @@ unsafe fn lineage_of<'a>(hdr: NonNull<KernelObjectHeader>) -> &'a RangeLineage
     }
 }
 
-/// `SYS_MMIO_MAP` mapping records an `Mmio` object holds inline. Mappings past
-/// them go to spill chunks ([`MmioSpill`]) funded by the mapping caller's
-/// `CSpace`; mapping the same region again at the same VA of the same address
-/// space reuses its record.
-pub const MMIO_INLINE_MAPPINGS: usize = 4;
-
-/// Mapping records one spill chunk holds.
-const MMIO_SPILL_RECORDS: usize = 7;
-
-/// One `SYS_MMIO_MAP` mapping of an `Mmio` object's whole region.
-///
-/// Both fields are atomics: concurrent `SYS_MMIO_MAP` calls through one object
-/// each hold only a shared reference to it. A record is claimed by moving
-/// `aso` from null to [`MMIO_RECORD_CLAIMED`], then filled (`va` first, `aso`
-/// published last with Release), so a reader that sees a real `aso` with
-/// Acquire also sees its `va`.
-#[repr(C)]
-struct MmioMapping
-{
-    /// The address space mapped into, holding one reference on it; null for an
-    /// empty record, [`MMIO_RECORD_CLAIMED`] while a map is filling it.
-    aso: AtomicPtr<AddressSpaceObject>,
-    /// User virtual address of the region's first page.
-    va: AtomicU64,
-}
-
-/// The `MmioMapping::aso` value of a record a map has claimed and not yet
-/// filled; never dereferenced.
-const MMIO_RECORD_CLAIMED: *mut AddressSpaceObject = core::ptr::dangling_mut();
-
-impl MmioMapping
-{
-    const fn vacant() -> Self
-    {
-        Self {
-            aso: AtomicPtr::new(core::ptr::null_mut()),
-            va: AtomicU64::new(0),
-        }
-    }
-
-    /// Whether this record maps `va` in `aso`.
-    fn names(&self, aso: *mut AddressSpaceObject, va: u64) -> bool
-    {
-        core::ptr::eq(self.aso.load(Ordering::Acquire), aso)
-            && self.va.load(Ordering::Relaxed) == va
-    }
-
-    /// Claim this record if it is empty.
-    fn claim(&self) -> bool
-    {
-        self.aso
-            .compare_exchange(
-                core::ptr::null_mut(),
-                MMIO_RECORD_CLAIMED,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            )
-            .is_ok()
-    }
-
-    /// Fill a claimed record with `va` in `aso`, handing it a reference on
-    /// `aso` the caller took for it.
-    ///
-    /// # Safety
-    /// The caller claimed the record and took the reference it hands over.
-    unsafe fn fill(&self, aso: *mut AddressSpaceObject, va: u64)
-    {
-        self.va.store(va, Ordering::Relaxed);
-        self.aso.store(aso, Ordering::Release);
-    }
-}
-
-/// A chunk of further mapping records of one `Mmio` object, chained from
-/// [`MmioObject`]'s spill head, newest first. Taken from the arena of the
-/// `CSpace` the map that needed it resolved through, and returned there when
-/// the object is freed.
-#[repr(C)]
-pub struct MmioSpill
-{
-    /// The next (older) chunk, or null.
-    next: AtomicPtr<MmioSpill>,
-    records: [MmioMapping; MMIO_SPILL_RECORDS],
-}
-
-const _: () = assert!(core::mem::size_of::<MmioSpill>() <= crate::cap::arena::CHUNK_BYTES);
-
-impl MmioSpill
-{
-    /// An empty chunk.
-    #[must_use]
-    pub const fn new() -> Self
-    {
-        Self {
-            next: AtomicPtr::new(core::ptr::null_mut()),
-            records: [const { MmioMapping::vacant() }; MMIO_SPILL_RECORDS],
-        }
-    }
-}
-
 /// Kernel object for a memory-mapped I/O region (`Mmio` capability).
 ///
-/// Records every `SYS_MMIO_MAP` mapping made through it; freeing the object
-/// unmaps each one ([`MmioObject::withdraw_mappings`]).
+/// Records every live `SYS_MMIO_MAP` mapping made through it
+/// ([`MmioMappings`]); freeing the object unmaps each one
+/// ([`MmioObject::withdraw_mappings`]).
 #[repr(C)]
 pub struct MmioObject
 {
@@ -1034,16 +940,10 @@ pub struct MmioObject
     pub base: u64,
     /// Size of the MMIO region in bytes.
     pub size: u64,
-    /// Flags word; always `0` today (boot mints set `0`, derived children take
-    /// the source's value, and no mapping path reads it).
-    pub flags: u32,
-    _pad: u32,
     /// The lineage this object belongs to (see [`RangeLineage`]).
     lineage: RangeLineage,
-    /// Mappings made through this object.
-    mappings: [MmioMapping; MMIO_INLINE_MAPPINGS],
-    /// Newest spill chunk of further mappings, or null.
-    spill: AtomicPtr<MmioSpill>,
+    /// The mappings made through this object.
+    pub mappings: MmioMappings,
 }
 
 // MmioObject fits the 128-byte size class of the SEED mints
@@ -1055,7 +955,7 @@ impl MmioObject
     /// A lineage-root `Mmio` object over `[base, base + size)`, with SEED as its
     /// ancestor; a body allocated in an arena is restamped with its funding
     /// `CSpace` ([`CSpaceKernelObject::alloc_body`]).
-    pub fn new_root(base: u64, size: u64, flags: u32) -> Self
+    pub fn new_root(base: u64, size: u64) -> Self
     {
         Self {
             header: KernelObjectHeader::with_ancestor(
@@ -1064,108 +964,9 @@ impl MmioObject
             ),
             base,
             size,
-            flags,
-            _pad: 0,
             lineage: RangeLineage::new_root(),
-            mappings: [const { MmioMapping::vacant() }; MMIO_INLINE_MAPPINGS],
-            spill: AtomicPtr::new(core::ptr::null_mut()),
+            mappings: MmioMappings::new(),
         }
-    }
-
-    /// Record a mapping of this object's region at `va` in `aso`, taking a
-    /// reference on `aso` for the record through the [`REF_COUNT_LIMIT`]
-    /// check: the number of records on one address space grows with the
-    /// mappings its mappers fund. A mapping already recorded at the same
-    /// place is not recorded again; two maps racing to record the same place
-    /// may each take a record, which costs a record and is otherwise harmless
-    /// (the teardown withdraws both). When every record is taken, a spill chunk
-    /// from `new_spill` is chained on with this mapping's record in it.
-    ///
-    /// # Errors
-    /// `QuotaExceeded` when `aso`'s count is at [`REF_COUNT_LIMIT`], and the
-    /// error of `new_spill` (`OutOfMemory` when the caller's arena cannot fund
-    /// a chunk), each with nothing recorded.
-    ///
-    /// # Safety
-    /// `aso` is a live `AddressSpaceObject` the caller holds a reference on, and
-    /// the caller pins this object. A chunk `new_spill` returns is a fresh
-    /// [`MmioSpill`] the object then owns, freed by its teardown.
-    pub unsafe fn record_mapping(
-        &self,
-        aso: *mut AddressSpaceObject,
-        va: u64,
-        new_spill: impl FnOnce() -> Result<NonNull<MmioSpill>, syscall::SyscallError>,
-    ) -> Result<(), syscall::SyscallError>
-    {
-        if self.records().any(|m| m.names(aso, va))
-        {
-            return Ok(());
-        }
-        // SAFETY: aso is live and referenced by the caller (contract).
-        unsafe { (*aso).header.try_inc_ref() }?;
-        if let Some(m) = self.records().find(|m| m.claim())
-        {
-            // SAFETY: claimed above, with the reference just taken.
-            unsafe { m.fill(aso, va) };
-            return Ok(());
-        }
-        let chunk = match new_spill()
-        {
-            Ok(chunk) => chunk,
-            Err(e) =>
-            {
-                // The caller's own reference keeps the count above 0, so this
-                // release never frees aso.
-                // SAFETY: aso is live and referenced by the caller (contract).
-                unsafe { (*aso).header.dec_ref() };
-                return Err(e);
-            }
-        };
-        // SAFETY: a fresh chunk, ours alone until published below.
-        let fresh = unsafe { chunk.as_ref() };
-        let first = &fresh.records[0];
-        let claimed = first.claim();
-        debug_assert!(claimed, "a fresh spill chunk has a vacant first record");
-        let mut head = self.spill.load(Ordering::Acquire);
-        loop
-        {
-            fresh.next.store(head, Ordering::Relaxed);
-            match self.spill.compare_exchange_weak(
-                head,
-                chunk.as_ptr(),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            {
-                Ok(_) => break,
-                Err(now) => head = now,
-            }
-        }
-        // SAFETY: claimed above, with the reference taken before it.
-        unsafe { first.fill(aso, va) };
-        Ok(())
-    }
-
-    /// Every record: the inline ones, then each spill chunk's, newest chunk
-    /// first.
-    fn records(&self) -> impl Iterator<Item = &MmioMapping>
-    {
-        self.mappings
-            .iter()
-            .chain(self.spill_chunks().flat_map(|c| c.records.iter()))
-    }
-
-    /// The spill chunks, newest first.
-    fn spill_chunks(&self) -> impl Iterator<Item = &MmioSpill>
-    {
-        let mut next = self.spill.load(Ordering::Acquire);
-        core::iter::from_fn(move || {
-            // SAFETY: a published chunk stays live, owned by this object, until
-            // its teardown frees the chain.
-            let chunk = unsafe { next.as_ref() }?;
-            next = chunk.next.load(Ordering::Acquire);
-            Some(chunk)
-        })
     }
 
     /// Unmap every recorded mapping, with TLB shootdown, and release each
@@ -1175,13 +976,8 @@ impl MmioObject
     /// has since remapped to other memory is left in place
     /// (`AddressSpace::unmap_region_if_phys`).
     ///
-    /// The spill chunks then go back to the arenas that funded them; a release
-    /// that frees an arena page its `CSpace` outlived pushes it onto `stack`.
-    ///
-    /// The records and chunks are as many as the mappings the owners made, so
-    /// the walk takes this CPU's pending interrupts between two withdrawn
-    /// mappings, each one unmap and its shootdown, and between batches of
-    /// [`SPILL_BATCH_CHUNKS`] chunks.
+    /// The walk takes this CPU's pending interrupts between two withdrawn
+    /// mappings, each one unmap of the object's region and its shootdowns.
     ///
     /// # Safety
     /// No capability slot or syscall pin references the object (its reference
@@ -1190,29 +986,19 @@ impl MmioObject
     /// is stable (`release_ref`'s preconditions), and the caller runs where
     /// an [`interrupt_window`] may open ([`dealloc_object`]'s contract).
     #[cfg(not(test))]
-    unsafe fn withdraw_mappings(&self, stack: &mut CascadeStack)
+    unsafe fn withdraw_mappings(&self)
     {
         let pages = (self.size / super::PAGE_BYTES) as usize;
         let mut windows = BatchWindows::new(1);
-        for m in self.records()
+        while let Some(Place { aso, va }) = self.mappings.take()
         {
-            let Some(aso) = NonNull::new(m.aso.swap(core::ptr::null_mut(), Ordering::Acquire))
-            else
-            {
-                continue;
-            };
             if windows.step()
             {
-                // No lock is held (contract); the records not yet withdrawn
-                // still hold their address spaces, and no map records into
-                // the object at refcount zero.
+                // No lock is held (contract); the record's reference, now this
+                // walk's, still holds the address space, and no map records
+                // into the object at refcount zero.
                 interrupt_window();
             }
-            debug_assert!(
-                !core::ptr::eq(aso.as_ptr(), MMIO_RECORD_CLAIMED),
-                "withdraw_mappings: a record was being filled at refcount zero"
-            );
-            let va = m.va.load(Ordering::Relaxed);
             // SAFETY: the record's reference keeps the address space object live.
             let aspace_ptr = unsafe { (*aso.as_ptr()).address_space };
             // SAFETY: the record's reference keeps the address space live.
@@ -1225,23 +1011,6 @@ impl MmioObject
             // SAFETY: the record held this reference; no lock is held and the
             // CPU is stable (contract).
             unsafe { release_ref(aso.cast::<KernelObjectHeader>()) };
-        }
-        let mut next = self.spill.swap(core::ptr::null_mut(), Ordering::Acquire);
-        let mut windows = BatchWindows::new(SPILL_BATCH_CHUNKS);
-        while let Some(chunk) = NonNull::new(next)
-        {
-            if windows.step()
-            {
-                // No lock is held (contract), and the chain is this
-                // teardown's alone.
-                interrupt_window();
-            }
-            // SAFETY: a chunk of this object's chain, which nothing else reads
-            // at refcount zero.
-            next = unsafe { chunk.as_ref().next.load(Ordering::Acquire) };
-            // SAFETY: the chunk came from an arena and is unused now; no lock
-            // is held (contract).
-            unsafe { free_arena_chunk(chunk.as_ptr().cast::<u8>(), stack) };
         }
     }
 }
@@ -1308,8 +1077,9 @@ impl InterruptObject
 
 /// Kernel object for an x86-64 I/O port range (`IoPort` capability).
 ///
-/// The threads bound through it record it in their port-binding tables
-/// (`cap::ioport_bindings`); freeing the object withdraws those bindings.
+/// The threads bound through it record it in their port-binding tables, and it
+/// records them (`cap::ioport_bindings`); freeing the object withdraws those
+/// bindings.
 #[repr(C)]
 pub struct IoPortObject
 {
@@ -1322,6 +1092,8 @@ pub struct IoPortObject
     _pad: u32,
     /// The lineage this object belongs to (see [`RangeLineage`]).
     lineage: RangeLineage,
+    /// The threads bound through this object.
+    pub bound: BoundThreads,
 }
 
 impl IoPortObject
@@ -1340,6 +1112,7 @@ impl IoPortObject
             size,
             _pad: 0,
             lineage: RangeLineage::new_root(),
+            bound: BoundThreads::new(),
         }
     }
 
@@ -1608,13 +1381,6 @@ const ARENA_BATCH_PAGES: usize = 64;
 /// and the leaves are as many as the owner paid for.
 #[cfg(not(test))]
 const RELEASE_BATCH_LEAVES: usize = 4;
-
-/// Spill chunks a dead `Mmio` object returns to their arenas per stretch with
-/// interrupts masked (`MmioObject::withdraw_mappings`). A chunk costs one
-/// arena-page lock hold, and the chunks are as many as the owners' mappings
-/// need, so the return takes this CPU's pending interrupts between batches of
-/// this many chunks.
-const SPILL_BATCH_CHUNKS: u64 = 64;
 
 /// Death-observer nodes [`release_observer_batch`] returns, and a death post
 /// (`sched::post_death_walk`) posts to, per stretch with interrupts masked. A
@@ -2548,9 +2314,8 @@ const _: () = assert!(core::mem::size_of::<ArenaPage>() <= crate::cap::arena::CH
 /// The release that frees a page its `CSpace` outlived pushes it onto `stack`.
 ///
 /// # Safety
-/// `chunk` came from a `CSpace` arena ([`CSpaceKernelObject::alloc_body`],
-/// [`CSpaceKernelObject::alloc_mmio_spill`]) and nothing references it any
-/// more; no lock is held.
+/// `chunk` came from a `CSpace` arena ([`CSpaceKernelObject::alloc_body`]) and
+/// nothing references it any more; no lock is held.
 #[cfg(not(test))]
 #[track_caller]
 unsafe fn free_arena_chunk(chunk: *mut u8, stack: &mut CascadeStack)
@@ -2715,27 +2480,6 @@ impl CSpaceKernelObject
         }
         // SAFETY: chunk is non-null.
         Ok(unsafe { NonNull::new_unchecked(header) })
-    }
-
-    /// Take an empty [`MmioSpill`] chunk from the arena; the `Mmio` object that
-    /// chains it frees it at its teardown.
-    ///
-    /// # Errors
-    /// `OutOfMemory` when no chunk is free and the pool has no page to carve.
-    #[cfg(not(test))]
-    pub fn alloc_mmio_spill(&self) -> Result<NonNull<MmioSpill>, syscall::SyscallError>
-    {
-        #[expect(
-            clippy::cast_ptr_alignment,
-            reason = "a chunk is CHUNK_BYTES-aligned within its page, which satisfies MmioSpill's \
-                      alignment"
-        )]
-        let chunk = self.alloc_chunk()?.cast::<MmioSpill>();
-        // SAFETY: the chunk is CHUNK_BYTES (MmioSpill fits, asserted with its
-        // definition), chunk-aligned, and exclusively ours.
-        unsafe { core::ptr::write(chunk, MmioSpill::new()) };
-        // SAFETY: chunk is non-null.
-        Ok(unsafe { NonNull::new_unchecked(chunk) })
     }
 
     /// Take one chunk from the arena, carving a fresh pool page into a new
@@ -4093,7 +3837,7 @@ pub unsafe fn object_for_new_slot(
             unsafe {
                 lineage_copy(src, &mo.lineage, dest, |lineage| MmioObject {
                     lineage,
-                    ..MmioObject::new_root(base, size, mo.flags)
+                    ..MmioObject::new_root(base, size)
                 })
             }
         }
@@ -4648,7 +4392,7 @@ unsafe fn free_object(ptr: NonNull<KernelObjectHeader>, stack: &mut CascadeStack
             // SAFETY: refcount 0, so no slot or pin names the object and no map
             // records into it; no lock is held; the CPU is stable
             // (dealloc_object's contract).
-            unsafe { mmio.withdraw_mappings(stack) };
+            unsafe { mmio.withdraw_mappings() };
             // SAFETY: a refcount-0 Mmio object; no lock held.
             unsafe { release_range_object::<MmioObject>(ptr, stack) };
         }
@@ -4707,9 +4451,11 @@ unsafe fn free_object(ptr: NonNull<KernelObjectHeader>, stack: &mut CascadeStack
         {
             // Withdraw every port binding made through this capability's
             // object before its bytes go (docs/capability-model.md § IoPort).
-            // SAFETY: no lock held; the pointer is only compared, never
-            // dereferenced, by the withdrawal walk.
-            unsafe { crate::cap::ioport_bindings::withdraw_everywhere(ptr.as_ptr() as usize) };
+            // SAFETY: ptr points to a live IoPortObject; header at offset 0.
+            let ports = unsafe { &*ptr.as_ptr().cast::<IoPortObject>() };
+            // SAFETY: refcount 0, so no slot or pin names the object and no bind
+            // records into it; no lock is held.
+            unsafe { crate::cap::ioport_bindings::withdraw(ports) };
             // SAFETY: a refcount-0 IoPort object; no lock held.
             unsafe { release_range_object::<IoPortObject>(ptr, stack) };
         }
@@ -5385,46 +5131,12 @@ unsafe fn free_thread(ptr: NonNull<KernelObjectHeader>, stack: &mut CascadeStack
         // removed, and the dying thread never parks again; no lock is held.
         unsafe { crate::sched::expiry_pins_wait(tcb) };
 
-        // Release the per-thread port-binding table to its thread's
-        // CSpace's pool if one was
-        // bound via `sys_ioport_bind` (x86-64 only). RISC-V threads never
-        // set this field — there is no I/O port space — so `iopb` is
-        // always null and this is a no-op there. The pointer is taken
-        // under the thread's `sched_lock`: an `IoPort` teardown's
-        // withdrawal walk (`ioport_bindings::withdraw_everywhere`) reads
-        // the table under that lock while this TCB is still registered.
-        // The table goes back under the same hold: the thread's
-        // `CSpace`, whose pool funded it, frees the tables of its
-        // threads under each one's lock before it reclaims its pool, so
-        // a free inside the hold always finds that pool live.
-        // A non-null table was installed by sys_ioport_bind, and the
-        // thread is off every CPU, so no TSS load reads it.
-        {
-            // SAFETY: tcb validated non-null and live; only the lock field is
-            // borrowed, and it is a lock.
-            let sched_lock = unsafe { &(*tcb).sched_lock };
-            // SAFETY: the flags `lock_raw` returns are passed to the `unlock_raw`
-            // below.
-            let saved = unsafe { sched_lock.lock_raw() };
-            // SAFETY: tcb validated non-null; sched_lock held.
-            let table = unsafe {
-                (*tcb)
-                    .iopb
-                    .cast::<crate::cap::ioport_bindings::IoPortBindings>()
-            };
-            // SAFETY: tcb validated non-null; sched_lock held.
-            unsafe { (*tcb).iopb = core::ptr::null_mut() };
-            if !table.is_null()
-            {
-                // SAFETY: a non-null table came from sys_ioport_bind's
-                // `alloc_port_binding_table` and nothing references it any more; its
-                // funder is live, as the thread is registered and its `sched_lock`
-                // is held.
-                unsafe { free_port_binding_table(table) };
-            }
-            // SAFETY: `saved` is the value `lock_raw` returned for this lock above.
-            unsafe { sched_lock.unlock_raw(saved) };
-        }
+        // The thread's port-binding table goes back to its CSpace's pool, and
+        // the IoPort objects it was bound through forget the thread.
+        // SAFETY: the thread runs on no CPU (`stop_thread`) and never does again,
+        // no capability names it, so none binds it, and it is still registered;
+        // no lock is held.
+        unsafe { crate::cap::ioport_bindings::free_table(tcb) };
 
         // A delete this thread left unfinished goes on without it: the
         // teardown's name of the record goes before the record does.
@@ -5546,7 +5258,7 @@ pub(super) mod tests
     }
 
     // The walks batched inside one step (a death post's observer nodes, a dead
-    // Mmio object's mappings and spill chunks) run over nodes and page tables,
+    // Mmio object's mappings) run over nodes and page tables,
     // which a host test has none of; their batching is
     // `BatchWindows` at each walk's size, checked here. The defect caught: a
     // window missing after a full batch, one before the first step or after
@@ -5556,7 +5268,6 @@ pub(super) mod tests
     {
         for size in [
             super::OBSERVER_BATCH_NODES,
-            super::SPILL_BATCH_CHUNKS,
             // A dead Mmio object's mappings.
             1,
         ]
@@ -5715,7 +5426,7 @@ pub(super) mod tests
     {
         for share in [ROOT_SHARE, 0]
         {
-            let mut root = MmioObject::new_root(0x1000_0000, 0x1000, 0);
+            let mut root = MmioObject::new_root(0x1000_0000, 0x1000);
             let root_hdr = NonNull::from(&mut root).cast::<KernelObjectHeader>();
             // Copies up to one short of the limit, as if reserved one by one.
             root.lineage
@@ -5732,88 +5443,6 @@ pub(super) mod tests
                 share + RANGE_COPY_LIMIT,
                 "the limit is reached without touching the root's share"
             );
-        }
-    }
-
-    // The defect caught: a mapping past the inline records that is refused or
-    // dropped (so the teardown misses its pages), a repeat that takes a second
-    // reference, or a spill chunk taken while a record is still free.
-    #[test]
-    fn mappings_past_the_inline_records_spill_into_chained_chunks()
-    {
-        const N: usize = MMIO_INLINE_MAPPINGS + 2 * MMIO_SPILL_RECORDS + 1;
-        let mmio = MmioObject::new_root(0x1000_0000, 0x1000, 0);
-        let mut spaces: [core::mem::MaybeUninit<AddressSpaceObject>; N] =
-            [const { core::mem::MaybeUninit::uninit() }; N];
-        let mut asos = [core::ptr::null_mut::<AddressSpaceObject>(); N];
-        for (slot, aso) in spaces.iter_mut().zip(asos.iter_mut())
-        {
-            let p = slot.as_mut_ptr();
-            // SAFETY: `p` points to the live `MaybeUninit` slot; only the header is ever touched
-            // (record_mapping's inc_ref), and the field address is taken without a reference.
-            let header = unsafe { core::ptr::addr_of_mut!((*p).header) };
-            // SAFETY: `header` is valid and aligned for a write of the header, and nothing else
-            // accesses it.
-            unsafe { header.write(KernelObjectHeader::new(ObjectType::AddressSpace)) };
-            *aso = p;
-        }
-        let mut chunks = Vec::new();
-        let mut spill = || {
-            let c = Box::into_raw(Box::new(MmioSpill::new()));
-            chunks.push(c);
-            Ok(NonNull::new(c).unwrap())
-        };
-        for &aso in &asos
-        {
-            // SAFETY: each aso has a live header; mmio is exclusively ours.
-            unsafe { mmio.record_mapping(aso, 0x4000_0000, &mut spill) }.unwrap();
-        }
-        // SAFETY: as above.
-        unsafe { mmio.record_mapping(asos[N - 1], 0x4000_0000, &mut spill) }.unwrap();
-        assert_eq!(
-            chunks.len(),
-            3,
-            "a chunk is taken only once every record is full"
-        );
-        let recorded = mmio
-            .records()
-            .filter(|m| !m.aso.load(Ordering::Relaxed).is_null())
-            .count();
-        assert_eq!(recorded, N, "every distinct mapping holds one record");
-        for &aso in &asos
-        {
-            // SAFETY: the header was initialised above.
-            let refs = unsafe { (*aso).header.ref_count.load(Ordering::Relaxed) };
-            assert_eq!(refs, 2, "one record reference per mapping, repeat or not");
-        }
-        // An unfunded spill leaves nothing recorded.
-        let mut extra: core::mem::MaybeUninit<AddressSpaceObject> =
-            core::mem::MaybeUninit::uninit();
-        let extra = extra.as_mut_ptr();
-        // SAFETY: `extra` points to uninitialised storage of an `AddressSpaceObject` that is live
-        // for this function; the field address is taken without creating a reference.
-        let extra_header = unsafe { core::ptr::addr_of_mut!((*extra).header) };
-        // SAFETY: `extra_header` is valid and aligned for a write of the header, and nothing else
-        // accesses it.
-        unsafe { extra_header.write(KernelObjectHeader::new(ObjectType::AddressSpace)) };
-        // Every record is taken but one: N fills the third chunk but one, so
-        // first take the last free record.
-        let free_left = MMIO_INLINE_MAPPINGS + 3 * MMIO_SPILL_RECORDS - N;
-        assert_eq!(free_left, MMIO_SPILL_RECORDS - 1);
-        // SAFETY: `extra`'s header was initialised above; mmio is exclusively ours.
-        let refused = unsafe {
-            mmio.record_mapping(extra, 0x5000_0000 + 0x1000 * free_left as u64, || {
-                Err(syscall::SyscallError::OutOfMemory)
-            })
-        };
-        assert!(
-            refused.is_ok(),
-            "a free record in the newest chunk is used first"
-        );
-        for chunk in chunks
-        {
-            // SAFETY: allocated above; mmio is no longer used.
-            drop(unsafe { Box::from_raw(chunk) });
         }
     }
 

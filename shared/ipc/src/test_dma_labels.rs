@@ -116,10 +116,10 @@ pub const EXIT_DELAY_MS: u64 = 100;
 /// `data[3]` = whether the forged write reached it (1) or not (0);
 /// `data[4]` = the fixture's own message address, 0 when the device is
 /// not confined or holds no MSI vector; `data[5]` = the forged address;
-/// `data[6]` = the IOMMU faults devmgr has taken for the device and
-/// `data[7]` the IOVA of the latest; `data[8]` = the faults devmgr had
-/// taken before the forged write, 0 when it was not made. Any other reply
-/// label is a setup failure.
+/// `data[6]` = the IOMMU faults devmgr has taken for the device,
+/// `data[7]` = the IOVA of the latest and `data[8]` = the faults devmgr had
+/// taken before the forged write, all three 0 when it was not made, whatever
+/// devmgr has counted. Any other reply label is a setup failure.
 pub const MSI_FORGE: u64 = 5;
 /// Start the DMA stream: map one page of the fixture's memory for the
 /// device (`devmgr_dma_labels::DMA_MAP`, as [`DMA_PROBE`] maps its page),

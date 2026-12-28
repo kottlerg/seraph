@@ -1563,7 +1563,8 @@ fn make_region(
     let Some((kept, region_cap, liveness_cap)) = region_caps(endpoint, id, mem_cap, queue)
     else
     {
-        unmap_region(rt.dma_ep, &region, ipc_buf);
+        // The refusal says nothing of the frames, and a failure is logged.
+        let _ = unmap_region(rt.dma_ep, &region, ipc_buf);
         return Err(ipc::blk_errors::REGION_LIMIT);
     };
     // The binding is made: it awaits its post on `queue`, which `place`
@@ -1576,7 +1577,7 @@ fn make_region(
         // names no live region and is dropped.
         // The caller deletes `mem_cap` with the refusal; no client has held
         // the caps made here.
-        unmap_region(rt.dma_ep, &region, ipc_buf);
+        let _ = unmap_region(rt.dma_ep, &region, ipc_buf);
         drop_caps(&[region_cap, kept.root, liveness_cap, kept.liveness]);
         return Err(ipc::blk_errors::REGION_LIMIT);
     }
@@ -1639,15 +1640,21 @@ fn region_caps(
 }
 
 /// Withdraw `region`'s mapping for the device (`DMA_UNMAP`), which replies
-/// once the device reaches none of its frames. A failure is logged: devmgr
-/// then still holds its copy of the region's Memory cap, so the frames stay
+/// once the device reaches none of its frames. Returns whether it was
+/// withdrawn. A failure is logged: the device may still reach the frames, and
+/// devmgr then still holds its copy of the region's Memory cap, so they stay
 /// out of memmgr's pool.
-fn unmap_region(dma_ep: u64, region: &Region, ipc_buf: *mut u64)
+fn unmap_region(dma_ep: u64, region: &Region, ipc_buf: *mut u64) -> bool
 {
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    if let Err(e) = unsafe { virtio_core::dma::unmap(dma_ep, region.device_addr, ipc_buf) }
+    match unsafe { virtio_core::dma::unmap(dma_ep, region.device_addr, ipc_buf) }
     {
-        std::os::seraph::log!(warn: "region not unmapped for the device, {e}");
+        Ok(()) => true,
+        Err(e) =>
+        {
+            std::os::seraph::log!(warn: "region not unmapped for the device, {e}");
+            false
+        }
     }
 }
 
@@ -1655,7 +1662,8 @@ fn unmap_region(dma_ep: u64, region: &Region, ipc_buf: *mut u64)
 /// the device, and hand its capabilities to the reaper thread, which deletes
 /// the Memory cap kept for it and revokes every copy of its region cap and
 /// liveness cap soon after. The region cap names no live region meanwhile, so
-/// a request on it is refused.
+/// a request on it is refused. Returns whether the device's mapping was
+/// withdrawn ([`unmap_region`]); the region has ended either way.
 fn release_region(
     dma_ep: u64,
     reaper: &Reaper,
@@ -1663,10 +1671,11 @@ fn release_region(
     region: &Region,
     kept: &RegionCaps,
     ipc_buf: *mut u64,
-)
+) -> bool
 {
-    unmap_region(dma_ep, region, ipc_buf);
+    let unmapped = unmap_region(dma_ep, region, ipc_buf);
     reaper.hand(kept.end(id));
+    unmapped
 }
 
 /// Run the transfer a `BLK_READ_REGION` (`dir` = [`io::IoDirection::Read`])
@@ -1716,7 +1725,9 @@ fn region_transfer(
         if let Some((region, kept)) = rt.grants.remove_region(id)
         {
             std::os::seraph::log!(warn: "region ended: registered Memory cap revoked");
-            release_region(rt.dma_ep, &rt.reaper, id, &region, &kept, ipc_buf);
+            // The refusal promises nothing of the frames, and a failure is
+            // logged.
+            let _ = release_region(rt.dma_ep, &rt.reaper, id, &region, &kept, ipc_buf);
         }
         return ipc::blk_errors::OUT_OF_BOUNDS;
     }
@@ -1783,10 +1794,12 @@ fn region_transfer(
 
 /// Handle a `BLK_UNREGISTER_REGION` request on a region cap (README § Label
 /// 9: `BLK_UNREGISTER_REGION`): take the region from the table and release
-/// it ([`release_region`])
-/// before the reply, so the device reaches none of its frames once the client
-/// has the reply. Served after a lost request too, since the reset device
-/// reaches nothing. A badge naming no live region is answered `OUT_OF_BOUNDS`.
+/// it ([`release_region`]) before the reply, so the device reaches none of its
+/// frames once the client has a `SUCCESS`. When devmgr did not withdraw the
+/// mapping the region has ended all the same, and the reply is `DEVICE_FAULT`,
+/// since the device may still reach the frames. Served after a lost request
+/// too, since the reset device reaches nothing. A badge naming no live region
+/// is answered `OUT_OF_BOUNDS`.
 fn handle_unregister_region(
     msg: &Request<'_>,
     ipc_buf: *mut u64,
@@ -1800,8 +1813,14 @@ fn handle_unregister_region(
     {
         Some((id, (region, kept))) =>
         {
-            release_region(rt.dma_ep, &rt.reaper, id, &region, &kept, ipc_buf);
-            ipc::blk_errors::SUCCESS
+            if release_region(rt.dma_ep, &rt.reaper, id, &region, &kept, ipc_buf)
+            {
+                ipc::blk_errors::SUCCESS
+            }
+            else
+            {
+                ipc::blk_errors::DEVICE_FAULT
+            }
         }
         None => ipc::blk_errors::OUT_OF_BOUNDS,
     });
@@ -1812,7 +1831,9 @@ fn handle_unregister_region(
 /// release every region registered through it as `BLK_UNREGISTER_REGION`
 /// would ([`release_region`]), and end its endpoint ([`end_grant`]), so no
 /// request of its holder is served, whenever it was sent, all before the
-/// reply. A retired grant's cap is answered `OUT_OF_BOUNDS`. Served after a
+/// reply. The reply is `SUCCESS` when devmgr did not withdraw a region's
+/// mapping too, since the grant has ended, which is what its registrant asks.
+/// A retired grant's cap is answered `OUT_OF_BOUNDS`. Served after a
 /// lost request too, since the reset device reaches nothing.
 fn handle_retire_partition(
     msg: &Request<'_>,
@@ -1823,7 +1844,8 @@ fn handle_retire_partition(
 {
     let (dma_ep, reaper) = (rt.dma_ep, &rt.reaper);
     let retired = rt.grants.retire(msg.identity(), |id, region, kept| {
-        release_region(dma_ep, reaper, id, &region, &kept, ipc_buf);
+        // A failure is logged, and leaves the grant's end complete.
+        let _ = release_region(dma_ep, reaper, id, &region, &kept, ipc_buf);
     });
     out.set_status(match retired
     {
@@ -1848,7 +1870,8 @@ fn handle_sweep(msg: &Admitted<'_, OwnOp>, ipc_buf: *mut u64, rt: &mut BlkRuntim
     let _ = rt.sweep.posted(msg.word(1));
     if let Post::Ended(id, region, kept) = rt.grants.post(msg.word(0))
     {
-        release_region(rt.dma_ep, &rt.reaper, id, &region, &kept, ipc_buf);
+        // No client awaits the outcome, and a failure is logged.
+        let _ = release_region(rt.dma_ep, &rt.reaper, id, &region, &kept, ipc_buf);
     }
     out.set_status(ipc::blk_errors::SUCCESS);
 }

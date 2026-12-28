@@ -11,9 +11,11 @@ pub const SUCCESS: u64 = 0;
 pub const NOT_FOUND: u64 = 1;
 /// A failure: a block access failed, the volume is corrupt, the driver could
 /// not mint a capability, a call to memmgr failed or its reply carried no
-/// usable page, or the kernel refused a session page's map for a reason other
-/// than memory. Never a want of memory (`OUT_OF_MEMORY`) or a bound
-/// (`TOO_MANY_OPEN`, `LIMIT`); services/fs/docs/fs-driver-protocol.md §
+/// usable page, the kernel refused a session page's map for a reason other
+/// than memory, or the driver's cache has no page to read a block into (memmgr
+/// refuses it one and it holds none it can reuse), which the client may retry.
+/// Never a want of the memory the request itself needs (`OUT_OF_MEMORY`) or a
+/// bound (`TOO_MANY_OPEN`, `LIMIT`); services/fs/docs/fs-driver-protocol.md §
 /// Refusals: memory, bounds, and failures.
 pub const IO_ERROR: u64 = 2;
 /// Refused at a bound of the driver's: its per-client bookkeeping, which
@@ -94,8 +96,10 @@ pub const OUT_OF_MEMORY: u64 = 16;
 /// request again until it answers another code.
 pub const EXTENDED: u64 = 17;
 /// The endpoint does not serve this label, though the protocol's table admits
-/// it: a service-level `FS_*` label on a per-session endpoint or on a tmpfs or
-/// app tree's endpoint, or an `FS_*` label on a node of vfsd's. A label no row
-/// of the table names is refused by the request gate instead, with
-/// `gate::REQUEST_REFUSED`.
+/// it: a service-level `FS_*` label on a per-session endpoint or on a tmpfs
+/// endpoint, a socket or FIFO label (`FS_BIND`, `FS_CONNECT`, `FS_MKFIFO` and a
+/// FIFO's opens) on a driver whose filesystem holds no such node, or an `FS_*`
+/// label on a node of vfsd's. An app tree's endpoint answers a service-level
+/// label `PERMISSION_DENIED`. A label no row of the table names is refused by
+/// the request gate instead, with `gate::REQUEST_REFUSED`.
 pub const UNKNOWN_OPCODE: u64 = 0xFF;

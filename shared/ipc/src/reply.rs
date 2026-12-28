@@ -23,6 +23,7 @@
 use core::prelude::rust_2024::*;
 
 use crate::IpcMessage;
+use crate::gate::{REQUEST_REFUSED, Refusal};
 
 /// The label of every success reply [`take`] reads: each protocol's
 /// `*_errors::SUCCESS`.
@@ -32,12 +33,13 @@ pub const SUCCESS: u64 = 0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault
 {
-    /// The server refused the request with this code, one its protocol
-    /// states.
+    /// The server refused the request with this code, one the client named:
+    /// one its protocol states, or [`REQUEST_REFUSED`], the request gate's.
     Refused(u64),
     /// The reply is none the protocol allows: another label, the request
-    /// gate's refusal among them, or a count of data words or capabilities
-    /// its label does not carry. The client takes it as the server's failure.
+    /// gate's refusal among them when the client did not name it, or a count of
+    /// data words or capabilities its label does not carry. The client takes it
+    /// as the server's failure.
     Malformed,
 }
 
@@ -95,9 +97,11 @@ pub fn capless_with(reply: &IpcMessage, delete: impl FnMut(u64)) -> Result<&IpcM
 ///
 /// # Errors
 ///
-/// [`Fault::Refused`] for a label in `refusals` with no data word and no
-/// capability, [`Fault::Malformed`] for any other reply; every capability the
-/// reply delivered is deleted first.
+/// [`Fault::Refused`] for a label in `refusals` in the shape a refusal has: no
+/// capability and no data word, or, for [`REQUEST_REFUSED`], the one data word
+/// that is a [`Refusal`]'s code (docs/ipc-design.md § Refusal reply).
+/// [`Fault::Malformed`] for any other reply; every capability the reply
+/// delivered is deleted first.
 pub fn take<const WORDS: usize, const CAPS: usize>(
     reply: &IpcMessage,
     refusals: &[u64],
@@ -163,13 +167,19 @@ pub(crate) fn take_items_with<'r, const ITEM: usize>(
 }
 
 /// Delete every capability of `reply`, which carries no result, with
-/// `delete`, and say why it carries none: refused by a bare nonzero label of
-/// `refusals`, malformed otherwise.
+/// `delete`, and say why it carries none: refused by a nonzero label of
+/// `refusals` in the shape [`take`] states, malformed otherwise.
 pub(crate) fn refuse(reply: &IpcMessage, refusals: &[u64], delete: impl FnMut(u64)) -> Fault
 {
-    let bare = reply.word_count() == 0 && reply.caps().is_empty();
+    let shaped = reply.caps().is_empty()
+        && match (reply.label, reply.words())
+        {
+            (REQUEST_REFUSED, &[code]) => Refusal::from_code(code).is_some(),
+            (SUCCESS | REQUEST_REFUSED, _) => false,
+            (_, words) => words.is_empty(),
+        };
     reply.caps().iter().copied().for_each(delete);
-    if bare && reply.label != SUCCESS && refusals.contains(&reply.label)
+    if shaped && refusals.contains(&reply.label)
     {
         Fault::Refused(reply.label)
     }
@@ -187,15 +197,16 @@ mod proofs
     use crate::property;
 
     /// Any reply of up to 3 data words is taken with exactly its words and
-    /// capabilities, refused with its code, or malformed, by its label and
-    /// counts alone, and its capabilities are deleted exactly when it is not
-    /// taken (`property::reply_is_taken_whole`), for a request whose success
-    /// reply carries `WORDS` words and `CAPS` capabilities, and any 3 refusal
-    /// codes. The proofs below call it with each shape a fatal service takes
-    /// from a block, IOMMU or file server and from a memmgr a client names,
-    /// two or three shapes to a proof, since the seven together pass the
-    /// memory a proof is given. The longest loop walks the 4 capabilities, so
-    /// an unwind bound of 5 covers it.
+    /// capabilities, refused with its code, or malformed, by its label, its
+    /// counts and the reason of a gate's refusal alone, and its capabilities
+    /// are deleted exactly when it is not taken
+    /// (`property::reply_is_taken_whole`), for a request whose success reply
+    /// carries `WORDS` words and `CAPS` capabilities, and any 3 refusal codes.
+    /// The proofs below call it with each shape a fatal service takes from a
+    /// block, IOMMU or file server and from a memmgr a client names, two or
+    /// three shapes to a proof, since the seven together pass the memory a
+    /// proof is given. The longest loop walks the 4 capabilities, so an unwind
+    /// bound of 5 covers it.
     fn taken_whole<const WORDS: usize, const CAPS: usize>()
     {
         let msg = property::any_message::<3>();
@@ -244,10 +255,11 @@ mod proofs
 
     /// Every reply of up to 5 data words, read as a count and items of two
     /// words, the shape of a take of the IOMMU's faults, is taken with
-    /// exactly its items, refused with its code, or malformed, by its label
-    /// and counts alone, and its capabilities are deleted exactly when it is
-    /// not taken (`property::items_are_taken_whole`). The longest loop is the
-    /// walk of the 5 data words, so an unwind bound of 10 covers it.
+    /// exactly its items, refused with its code, or malformed, by its label, its
+    /// counts and the reason of a gate's refusal alone, and its capabilities
+    /// are deleted exactly when it is not taken
+    /// (`property::items_are_taken_whole`). The longest loop is the walk of the
+    /// 5 data words, so an unwind bound of 10 covers it.
     #[kani::proof]
     #[kani::unwind(10)]
     fn every_counted_reply_is_taken_whole_or_not_at_all()
@@ -264,7 +276,6 @@ mod tests
     extern crate std;
 
     use super::*;
-    use crate::gate::REQUEST_REFUSED;
 
     /// What [`take_with`] gives for a shape of two words and one capability.
     type Judged = Result<([u64; 2], [u64; 1]), Fault>;
@@ -304,6 +315,50 @@ mod tests
             assert_eq!(taken, expected, "label {}", reply.label);
             let left: &[u64] = if expected.is_ok() { &[] } else { reply.caps() };
             assert_eq!(deleted, left, "label {}", reply.label);
+        }
+    }
+
+    // Defect caught: the request gate's refusal, which carries its reason,
+    // read as a malformed reply by a client that names it, so that the client
+    // takes its own request's fault for the server's; or a reply in a shape no
+    // gate sends read as one.
+    #[test]
+    fn a_named_gate_refusal_is_refused_in_the_shape_the_gate_sends()
+    {
+        let judge = |reply: &IpcMessage| {
+            let mut deleted = std::vec::Vec::new();
+            let taken = take_with::<0, 0>(reply, &[5, REQUEST_REFUSED], |cap| deleted.push(cap));
+            assert_eq!(deleted, reply.caps());
+            taken
+        };
+        for refusal in [
+            Refusal::UnknownLabel,
+            Refusal::WrongKind,
+            Refusal::MissingRight,
+            Refusal::WordCount,
+            Refusal::CapCount,
+        ]
+        {
+            assert_eq!(
+                judge(
+                    &IpcMessage::builder(REQUEST_REFUSED)
+                        .word(0, refusal.code())
+                        .build()
+                ),
+                Err(Fault::Refused(REQUEST_REFUSED)),
+                "{refusal:?}"
+            );
+        }
+        let sent = |words: &[u64]| IpcMessage::builder(REQUEST_REFUSED).words(0, words);
+        for reply in [
+            sent(&[]).build(),
+            sent(&[0]).build(),
+            sent(&[6]).build(),
+            sent(&[1, 0]).build(),
+            sent(&[1]).cap(9).build(),
+        ]
+        {
+            assert_eq!(judge(&reply), Err(Fault::Malformed), "{:?}", reply.words());
         }
     }
 

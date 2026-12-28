@@ -1560,11 +1560,15 @@ mod tests
             .build();
         let e = slot_entry(&reply, 0).expect("entry");
         assert_eq!((e.generation, e.session, e.service), (5, 7, true));
-        // init-logd's empty answer reads as an empty last page.
+        // A QUERY_OK with no entry reads as an empty last page.
         let empty = IpcMessage::new(0);
         assert_eq!(reply_status(empty.label), QUERY_OK);
         assert!(slot_entry(&empty, 0).is_none());
         assert!(!reply_more(empty.label));
+        // A query before the handover is refused, not an empty page.
+        let stale = refusal(QUERY_STALE);
+        assert_eq!(reply_status(stale.label), QUERY_STALE);
+        assert!(slot_entry(&stale, 0).is_none());
     }
 
     // Defect caught: a QUERY_SLOT_IDENTITY request read for serial 0, which no

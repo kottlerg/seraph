@@ -869,16 +869,17 @@ impl IpcMessageBuilder
 /// a cap slot is stale or Null (`InvalidCapability`), a cap slot is
 /// repeated in the message or its label is `syscall_abi::FAULT_LABEL`, which
 /// only the kernel sends (`InvalidArgument`), a cap slot is pinned by an
-/// in-flight `SYS_CAP_REVOKE` (`InvalidState`), a cap's object has its reference count at its 2^30
-/// ceiling (`QuotaExceeded`), no capability with the Receive right on the
-/// endpoint is left, at the call or while it was queued (`NoReceiver`), or the
-/// call is interrupted (`Interrupted`: the caller is stopped, or the server
-/// received again, or its thread is destroyed, before it replies).
-/// Cap-slot problems are rejected before blocking; a
-/// refusal arising only afterwards delivers the message with zero caps (the
-/// caller keeps its capabilities). An upcall never interrupts a call: it is
-/// delivered at the call's return, with the reply in hand
-/// (`docs/fault-handling.md` § Asynchronous Upcalls).
+/// in-flight `SYS_CAP_REVOKE` or, transiently, another thread's call that
+/// carries the same Receive capability is ending its receives, which leaves the
+/// capability live (`InvalidState`), a cap's object has its reference count at
+/// its 2^30 ceiling (`QuotaExceeded`), no capability with the Receive right on
+/// the endpoint is left, at the call or while it was queued (`NoReceiver`), or
+/// the call is interrupted (`Interrupted`: the caller is stopped, or the server
+/// received again, or its thread is destroyed, before it replies). Cap-slot
+/// problems are rejected before blocking; a refusal arising only afterwards
+/// delivers the message with zero caps (the caller keeps its capabilities). An
+/// upcall never interrupts a call: it is delivered at the call's return, with
+/// the reply in hand (`docs/fault-handling.md` § Asynchronous Upcalls).
 #[inline]
 pub unsafe fn ipc_call(ep: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Result<IpcMessage, i64>
 {

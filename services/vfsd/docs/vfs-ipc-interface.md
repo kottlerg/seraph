@@ -470,12 +470,12 @@ Open a session on the endpoint whose receive side the request carries (§ Sessio
 | `caps[2]` | Charge-only handle to the node the session's page is charged to |
 
 **Reply**: `SUCCESS` with `data[0]` the session's id; `INVALID_ARGUMENT` for fewer than three caps,
-a `caps[0]` that is not a `RECEIVE` on an endpoint, or a `caps[1]` that is not a `SEND|GRANT` on
-one; `TABLE_FULL` at 1024 sessions;
-`OUT_OF_MEMORY` when the page cannot be charged to the node or mapped, the wait set or its thread
-cannot be made, or vfsd's `CSpace` cannot be topped up
+a `caps[0]` that is not a `RECEIVE` on an endpoint, a `caps[1]` that is not a `SEND|GRANT` on
+one, or a `caps[2]` that is no handle to a live node; `TABLE_FULL` at 1024 sessions;
+`OUT_OF_MEMORY` when memmgr refuses the page for memory or a limit of the node, the page cannot be
+mapped, the wait set or its thread cannot be made, or vfsd's `CSpace` cannot be topped up
 ([namespace-composition.md](namespace-composition.md) § `CSpace` headroom); `IO_ERROR` when the
-receive side does not join the set.
+call to memmgr fails or its reply carries no usable page, or the receive side does not join the set.
 
 ---
 
@@ -504,11 +504,11 @@ is not absolute or holds an invalid component; `UNAUTHORIZED` for `/data/owners`
 any other spelling of `/data` or of `/data/owners`, since only `OWNER_ROOT` reaches an owner's
 directory; `NOT_FOUND` when no directory is at the path, a component of it is another spelling of a
 name the synthetic tree shows, the mount the path meets is
-being restarted, the walk or the narrowing to the rights fails or goes unanswered within vfsd's
-bound, or the session's endpoint to its driver cannot be made; `TABLE_FULL` when the session holds
-16 anchors, or reaches 8 drivers and the path needs another, or the driver serves its most
-per-session endpoints or answers the walk `OutOfResources`, or vfsd's `CSpace` cannot be topped up
-for the anchor; `IO_ERROR` when the mint fails.
+being restarted, the walk or the narrowing to the rights fails otherwise or goes unanswered within
+vfsd's bound, or the session's endpoint to its driver cannot be made; `TABLE_FULL` when the session
+holds 16 anchors, or reaches 8 drivers and the path needs another, or the driver serves its most
+per-session endpoints or answers the walk or the narrowing `OutOfResources`, or vfsd's `CSpace`
+cannot be topped up for the anchor; `IO_ERROR` when the mint fails.
 
 ---
 

@@ -22,8 +22,8 @@
 //! stack immediately after `activate`. The framebuffer and arch kernel MMIO
 //! regions above the RAM ceiling (`max_phys_rounded`, the 2 MiB-rounded top of
 //! RAM-backed memory) get 4 KiB direct-map pages, and the AP trampoline page
-//! is identity-mapped until [`unmap_identity_page`] retires it after SMP
-//! bringup.
+//! is identity-mapped until [`unmap_identity_page`] retires the mapping after
+//! SMP bringup; [`map_identity_page`] maps it again while a stopped CPU starts.
 //!
 //! ## Table frames: a BSS seed, then carved RAM
 //!
@@ -1170,7 +1170,7 @@ fn check_direct_map_below_image(info: &BootInfo, dm_base: u64)
 /// The kernel's other mappings are at high virtual addresses (direct map,
 /// kernel image), so the low-VA identity mapping does not conflict. Once SMP
 /// bringup completes, [`unmap_identity_page`] (called in Phase 8) retires the
-/// mapping so the page can be reclaimed as a Memory cap.
+/// mapping, so no writable and executable page stays mapped.
 #[cfg(not(test))]
 fn map_ap_trampoline(root_va: u64, trampoline: u64, pool: &mut PoolState)
 -> Result<(), PagingError>
@@ -1179,15 +1179,18 @@ fn map_ap_trampoline(root_va: u64, trampoline: u64, pool: &mut PoolState)
     {
         return Ok(());
     }
-    // R/W/X: the trampoline page contains startup code AND writable patch areas.
-    let rwx = PageFlags {
-        readable: true,
-        writable: true,
-        executable: true,
-        cache: CacheMode::WriteBack,
-    };
-    arch_paging::map_page(root_va, trampoline, trampoline, rwx, pool)
+    arch_paging::map_page(root_va, trampoline, trampoline, TRAMPOLINE_FLAGS, pool)
 }
+
+/// Flags of the AP trampoline page's identity mapping: the page holds startup
+/// code and the areas the starting CPU writes.
+#[cfg(not(test))]
+const TRAMPOLINE_FLAGS: PageFlags = PageFlags {
+    readable: true,
+    writable: true,
+    executable: true,
+    cache: CacheMode::WriteBack,
+};
 
 /// Find the handoff stack's guard page (`handoff_guard_for`), reading the
 /// stack's base mark through the bootloader's tables, and record it for
@@ -1300,20 +1303,21 @@ fn framebuffer_above(info: &BootInfo, max_phys_rounded: u64) -> Option<(u64, u64
 
 /// Tear down a 4 KiB identity mapping (VA == PA) in the kernel root page
 /// table, flush the local TLB, and broadcast a shootdown to all other
-/// online CPUs so the underlying physical page becomes reclaim-safe.
+/// online CPUs.
 ///
-/// Used to retire the AP-trampoline identity mapping after SMP bringup
-/// completes. The walk only clears the leaf PTE; intermediate tables are
-/// left in place because they host other live low-VA mappings — notably
-/// the boot-stack identity mapping installed by `init_kernel_page_tables`
-/// — and freeing them would corrupt unrelated live state.
+/// Used to retire the AP trampoline page's identity mapping once every CPU it
+/// started is online: after SMP bringup, and after each later start. The walk
+/// only clears the leaf PTE; intermediate tables are left in place because they
+/// host other live low-VA mappings (the boot-stack identity mapping installed
+/// by `init_kernel_page_tables`) and the leaf of the next start.
 ///
 /// # Safety
-/// `pa` must be 4 KiB-aligned. No thread (BSP or AP) may execute code on
-/// or reference data inside the page after this returns. Caller need not
-/// hold any lock, but must not migrate between CPUs during the call (each
-/// implementation flushes the local TLB and reads the current CPU to exclude
-/// it from the shootdown before disabling preemption).
+/// `pa` must be 4 KiB-aligned. No CPU may execute code on the page, or
+/// reference its data through the identity mapping, after this returns. The
+/// caller serialises every [`map_identity_page`] and `unmap_identity_page` of
+/// `pa`, and must not migrate between CPUs during the call (each implementation
+/// flushes the local TLB and reads the current CPU to exclude it from the
+/// shootdown before disabling preemption).
 #[cfg(not(test))]
 pub unsafe fn unmap_identity_page(pa: u64)
 {
@@ -1328,6 +1332,22 @@ pub unsafe fn unmap_identity_page(pa: u64)
 /// Test stub.
 #[cfg(test)]
 pub unsafe fn unmap_identity_page(_pa: u64) {}
+
+/// Map the AP trampoline page at its physical address again (VA = PA), as
+/// [`map_ap_trampoline`] did, in the leaf table [`unmap_identity_page`] left in
+/// place. Returns whether there was one, which there is once Phase 3 mapped
+/// `pa`.
+///
+/// # Safety
+/// `pa` must be the AP trampoline page, and the caller serialises every
+/// `map_identity_page` and [`unmap_identity_page`] of it.
+#[cfg(not(test))]
+#[must_use]
+pub unsafe fn map_identity_page(pa: u64) -> bool
+{
+    // SAFETY: forwards the caller's contract.
+    unsafe { arch_paging::map_identity_page(pa, TRAMPOLINE_FLAGS) }
+}
 
 /// Map kernel image sections with W^X permissions using 4 KiB pages.
 ///

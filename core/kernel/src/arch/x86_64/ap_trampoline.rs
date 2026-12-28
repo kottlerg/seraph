@@ -559,7 +559,7 @@ pub unsafe fn setup_ap_params(
 /// Start one AP: carve its IST stacks from the per-CPU slab, write params, send INIT+SIPI.
 ///
 /// Returns `true` whenever it returns — SIPI delivery success is detected via
-/// `APS_READY` after this call. Halts the boot through `fatal`, before any
+/// `cpu_online::is_online` after this call. Halts the boot through `fatal`, before any
 /// SIPI, when the kernel root page table lies above 4 GiB
 /// (`kernel_root_table_pa()` does not fit the PM32 stub's 32-bit
 /// `mov cr3, eax`), which a bootloader honouring `BootInfo.kernel_physical_base`

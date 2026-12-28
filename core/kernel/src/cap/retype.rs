@@ -1360,9 +1360,8 @@ fn credit_freed(memory: &MemoryObject, need: u64)
 /// `header.obj_type` dispatch.
 ///
 /// Called only through `cap::mint_phase7_body`, which serves
-/// `cap::populate_cspace`, `mint_module_memory_caps`, and the reclaim mints
-/// (`mint_reclaim_memory_caps` at Phase 7, `mint_late_reclaim_memory_caps` at
-/// the end of Phase 8), and `kernel_entry_post_rebase` in
+/// `cap::populate_cspace`, `mint_module_memory_caps` and
+/// `mint_reclaim_memory_caps` at Phase 7, and `kernel_entry_post_rebase` in
 /// `core/kernel/src/main.rs` (Phase 9, init segment Memory caps).
 ///
 /// Calls [`crate::fatal`] on any `retype_allocate` error — a boot-time mint

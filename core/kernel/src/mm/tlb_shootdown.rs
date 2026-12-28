@@ -408,8 +408,8 @@ pub unsafe fn shootdown(root_phys: u64, targets: &MaskSource<'_>, virt: u64, tag
 /// - `pages` must be at least 1 and small enough that the per-page handler
 ///   loop stays cheap — callers cap ranges at
 ///   [`RANGE_FLUSH_CEILING_PAGES`] and use the full-flush sentinel above it.
-/// - `targets` must name only online CPU indices; the current CPU is left out
-///   of them here.
+/// - `targets` must name only boot CPU indices; the current CPU and those that are
+///   not online are left out of them here.
 /// - `tag` is the hardware address-space tag (PCID / ASID) to invalidate, or `0`
 ///   for the untagged path. A non-zero `tag` must imply tagging is enabled.
 ///

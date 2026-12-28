@@ -2190,8 +2190,8 @@ fn finish_init_reap_handoff(
     //    not here: it lives in init's bootstrap arena, forwarded to memmgr at
     //    `finalize_memmgr` as an in-use run, not donated at reap.)
     //  - a descriptor walk for the unnamed reclaimable Memory caps — the
-    //    bootloader and bundle reclaim ranges plus the AP-trampoline late
-    //    cap — which carry no named InitInfo slot.
+    //    bootloader and bundle reclaim ranges — which carry no named InitInfo
+    //    slot.
     //  - MemoryAlloc's orphans: free remainders abandoned while carving the
     //    bootstrap arenas, below the floor with no descriptor.
     //  - the log-level env page (`log_levels::SpawnEnv`), when init allocated

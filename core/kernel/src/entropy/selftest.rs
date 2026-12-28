@@ -63,7 +63,7 @@ pub fn capture(cpu: usize)
     // below it, so the offset stays inside the slab.
     let row = unsafe { base.add(cpu) };
     // SAFETY: `row` is the calling CPU's own row, which only this CPU writes;
-    // the BSP reads after the APS_READY Acquire barrier.
+    // the BSP reads after its Acquire wait for the CPU to be online.
     unsafe {
         core::ptr::write(
             row,

@@ -2400,55 +2400,65 @@ impl<F: FnMut(u64, u64, u64) -> bool, V: Fn(u64) -> u64> LeafScan<'_, F, V>
     }
 }
 
-/// RISC-V counterpart to [`crate::mm::paging::unmap_identity_page`].
-///
-/// Walks the kernel root from `phys_to_virt(kernel_root_table_pa())` down to the
-/// leaf covering `pa` and clears the leaf entry. Bails silently if any
-/// intermediate level is absent or is a large leaf (clearing inside one
-/// would corrupt unrelated memory). Issues a local `sfence.vma pa, x0`,
-/// then broadcasts a TLB shootdown to every other online hart.
-///
-/// The kernel installs this identity mapping in Phase 3
-/// (`crate::mm::paging::init_kernel_page_tables`) so the AP trampoline page can
-/// execute the three instructions after `csrw satp` (sfence.vma, mv sp, jr)
-/// while PC is still inside the trampoline at its physical address. Once the AP has
-/// reached its kernel-VA entry, the mapping is no longer needed.
-///
-/// Intermediate tables are NOT freed — they may host other low-VA
-/// mappings (notably the boot-stack identity mapping installed by
-/// `crate::mm::paging::map_boot_stack`, and any future low-PA identity entries).
+/// The kernel root's leaf entry of the identity page at `pa` (VA = PA): the walk
+/// from `phys_to_virt(kernel_root_table_pa())` down to the leaf table. `None`
+/// before Phase 3, and when an intermediate level is absent or is a large leaf.
 ///
 /// # Safety
-/// Must execute in S-mode after Phase 3 installed the kernel root. `pa` must be
-/// 4 KiB-aligned, and no thread (BSP or AP) may execute code on or reference
-/// data inside the page after this returns. The caller must not migrate
-/// between harts during the call: the local flush and the `current_cpu()` read
-/// that excludes this hart from the shootdown precede the routine's own
-/// `preempt_disable()`, which covers only the remote shootdown. The sole
-/// caller, the Phase 8 boot path, runs on the BSP before `sched::enter` and
-/// cannot migrate.
+/// After Phase 3; the caller is the only one that reads or writes the entry
+/// while the reference lives.
 #[cfg(not(test))]
-#[expect(
-    clippy::similar_names,
-    reason = "root_va and root_pa are a VA/PA pair — the similarity is intentional and follows the \
-              pattern used elsewhere in this file"
-)]
-pub unsafe fn unmap_identity_page(pa: u64)
+unsafe fn identity_leaf(pa: u64) -> Option<&'static mut PageTableEntry>
 {
     use crate::mm::paging::{kernel_root_table_pa, phys_to_virt};
 
     let root_pa = kernel_root_table_pa();
     if root_pa == 0
     {
-        return;
+        return None;
     }
-    let root_va = phys_to_virt(root_pa);
+    // SAFETY: the root is the kernel root installed in Phase 3, reached through
+    // the direct map, and the walk only reads.
+    let l0 = unsafe { descend_existing(phys_to_virt(root_pa), pa, root_level(), 0, phys_to_virt) };
+    l0.and_then(|l0| entry_mut(l0, 0, pa))
+}
+
+/// RISC-V implementation of [`crate::mm::paging::map_identity_page`]: write the
+/// leaf entry ([`identity_leaf`]). A hart may cache the invalid entry this
+/// replaces; the one hart that fetches through the mapping, the one being
+/// started, flushes its whole TLB before it turns paging on
+/// (`ap_trampoline` § Trampoline code).
+#[cfg(not(test))]
+#[must_use]
+pub unsafe fn map_identity_page(pa: u64, flags: PageFlags) -> bool
+{
+    // SAFETY: the caller serialises the entry's writers.
+    let Some(leaf) = (unsafe { identity_leaf(pa) })
+    else
+    {
+        return false;
+    };
+    *leaf = PageTableEntry::new_page(pa, flags);
+    true
+}
+
+/// RISC-V implementation of [`crate::mm::paging::unmap_identity_page`].
+///
+/// Clears the leaf entry ([`identity_leaf`]), and bails silently when there is
+/// none. Issues a local `sfence.vma pa, x0`, then broadcasts a TLB shootdown to
+/// every other online hart.
+///
+/// The tables above the leaf are not freed: they host other low-VA mappings
+/// (the boot-stack identity mapping installed by
+/// `crate::mm::paging::map_boot_stack`), and [`map_identity_page`] writes the same
+/// leaf again.
+#[cfg(not(test))]
+pub unsafe fn unmap_identity_page(pa: u64)
+{
     let virt = pa; // identity: VA == PA
 
-    // SAFETY: root_va is the direct-map VA of the kernel root installed in
-    // Phase 3; table walk is read-only until the leaf clear at the bottom.
-    let Some(leaf) = (unsafe { descend_existing(root_va, virt, root_level(), 0, phys_to_virt) })
-        .and_then(|l0| entry_mut(l0, 0, virt))
+    // SAFETY: the caller serialises the entry's writers.
+    let Some(leaf) = (unsafe { identity_leaf(pa) })
     else
     {
         return;
@@ -2465,11 +2475,18 @@ pub unsafe fn unmap_identity_page(pa: u64)
     let cpu_count = crate::sched::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
     let remote = crate::cpu_mask::MaskSource::Below(cpu_count);
     crate::percpu::preempt_disable();
-    // SAFETY: root_pa is the active kernel root; remote names only online harts
-    // (the shootdown leaves this one out, and returns at once when it is the
-    // only one); preemption disabled around the shootdown. Tag 0: this is a
-    // kernel identity mapping torn down at boot, not a tagged user space.
-    unsafe { crate::mm::tlb_shootdown::shootdown(root_pa, &remote, virt, 0) };
+    // SAFETY: the kernel root is a live root; remote names every hart (the
+    // shootdown leaves this one and those not online out, and returns at once
+    // when no other is left); preemption disabled around the shootdown. Tag 0:
+    // this is a kernel identity mapping, not a tagged user space.
+    unsafe {
+        crate::mm::tlb_shootdown::shootdown(
+            crate::mm::paging::kernel_root_table_pa(),
+            &remote,
+            virt,
+            0,
+        );
+    };
     crate::percpu::preempt_enable();
 }
 

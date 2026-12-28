@@ -16,8 +16,8 @@
 //! ## Trampoline page layout (4 KiB page at `trampoline_pa`)
 //!
 //! ```text
-//! 0x000  Trampoline code (32 bytes, 8 PIC instructions)
-//! 0x020  Zero padding
+//! 0x000  Trampoline code (36 bytes, 9 PIC instructions)
+//! 0x024  Zero padding
 //! 0x040  Param block: 32 bytes, rewritten by the BSP for each
 //!        AP before its hart_start; the BSP waits for that AP to come online
 //!        (it has loaded every word by then) before starting the next.
@@ -38,11 +38,16 @@
 //!     ld   t1,  8(a1)    // kernel_entry_ap VA
 //!     ld   t2, 16(a1)    // kernel stack top
 //!     ld   a0, 24(a1)    // cpu_id (overwrites hart_id)
+//!     sfence.vma x0, x0  // flush all TLB entries
 //!     csrw satp, t0      // enable paging (mode baked into the value)
 //!     sfence.vma x0, x0  // flush all TLB entries
 //!     mv   sp, t2        // switch to kernel stack
 //!     jr   t1            // jump to kernel_entry_ap
 //! ```
+//!
+//! The first flush is for a hart started again after a stop: the page's identity
+//! mapping is absent between starts, a hart may cache an invalid entry, and the
+//! fetch that follows `csrw satp` goes through that mapping.
 //!
 //! ## SBI HSM extension
 //! Extension ID: `0x48534D` ("HSM"), Function ID: 0 (`hart_start`).
@@ -132,6 +137,7 @@ core::arch::global_asm!(
     "    ld   t1,  8(a1)",   // kernel_entry_ap VA
     "    ld   t2, 16(a1)",   // kernel stack top
     "    ld   a0, 24(a1)",   // cpu_id (overwrite hart_id)
+    "    sfence.vma x0, x0", // flush all TLB entries, invalid ones included
     "    csrw satp, t0",     // enable paging (mode baked into the value)
     "    sfence.vma x0, x0", // flush all TLB entries
     "    mv   sp, t2",       // switch to kernel stack
@@ -151,7 +157,7 @@ unsafe extern "C" {
 
 /// Copy the AP trampoline code to the physical trampoline page.
 ///
-/// Must be called once before any [`sbi_hart_start`] call. Copies the
+/// Must be called before the first [`sbi_hart_start`] call. Copies the
 /// trampoline machine code from its link-time location into the physical page
 /// at `trampoline_pa`, accessible via the direct map at
 /// `phys_to_virt(trampoline_pa)`.
@@ -161,8 +167,8 @@ unsafe extern "C" {
 /// - `trampoline_pa` must be the physical address of the 4 KiB page reported
 ///   in `BootInfo::ap_trampoline_page` and identity-mapped RWX by Phase 3.
 /// - The code section must fit within the first [`PARAMS_OFFSET`] bytes of the
-///   page (32 bytes of code, 32 bytes of padding). This is guaranteed by the
-///   trampoline definition (8 × 4-byte RISC-V instructions = 32 bytes).
+///   page (36 bytes of code, 28 bytes of padding). This is guaranteed by the
+///   trampoline definition (9 × 4-byte RISC-V instructions = 36 bytes).
 #[cfg(not(test))]
 pub unsafe fn setup_trampoline(trampoline_pa: u64)
 {
@@ -198,7 +204,7 @@ pub unsafe fn setup_trampoline(trampoline_pa: u64)
 /// - [`setup_trampoline`] must have been called.
 /// - Phase 3–8 must be active (direct map, per-CPU storage, scheduler state).
 /// - `hart_id` must be a valid secondary hart listed in `BootInfo::cpu_ids`.
-/// - The previously started AP must have come online (`APS_READY` observed),
+/// - The previously started AP must have come online (`cpu_online::is_online`),
 ///   since it read its parameters from the same block.
 #[cfg(not(test))]
 pub unsafe fn start_ap(

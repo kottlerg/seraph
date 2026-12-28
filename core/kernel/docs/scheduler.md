@@ -1968,7 +1968,8 @@ preemption and the requeue of a displacement (`sched::preempt_if_outranked`); a 
 reads the debt at its next test between two batches and ends its entry there as a continuation
 (`syscall::long_call`): `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY`, and
 `SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` and `SYS_MMIO_MAP`, whose batches are 2 MiB
-pieces; the thread makes the rest of the call when it runs again ([syscalls.md](syscalls.md) §
+pieces, and `SYS_CAP_DELETE` of a `CSpace` or an `AddressSpace`, whose batches are the steps of its
+teardown; the thread makes the rest of the call when it runs again ([syscalls.md](syscalls.md) §
 Continued Syscalls). A thread of the running thread's queue queued at the expiry therefore runs when
 the running thread next returns to user mode, inside a caller-sized syscall at most one batch after
 the expiry; one linked just after an expiry waits for the next expiry. A selection of another thread
@@ -1980,7 +1981,11 @@ first later tick with preemption enabled, or at the return of a caller-sized sys
 mark between two batches. Kernel-mode preemption therefore happens only at a slice-expiry or
 marked-thread tick with preemption enabled, and in the reaper, a kernel thread that has no return to
 user mode and makes that return's decision at each interrupt window of a teardown
-([scheduling-internals.md](scheduling-internals.md) § Reaper Thread). The model, the spinlock
+([scheduling-internals.md](scheduling-internals.md) § Reaper Thread). So a thread
+that outranks the running one waits for one batch of a caller-sized syscall at most. For the release
+of a `CSpace` that is one step of its teardown, whose length does not grow with the capabilities the
+`CSpace` held ([capability-internals.md](capability-internals.md#teardown) § Teardown lists the
+steps, and the two whose length is not a constant). The model, the spinlock
 hold-time bound, and lock ordering are specified in [scheduling-internals.md § Lock
 Hierarchy](scheduling-internals.md#lock-hierarchy) (its numbered ordering rules and the "Lock
 primitive" and "Bare spin locks" paragraphs).

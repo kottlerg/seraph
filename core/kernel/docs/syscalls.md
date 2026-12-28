@@ -223,8 +223,12 @@ stored.
 | `SYS_MEMORY_WRITE` | `offset_pages` (1), `page_count` (2), `src_va` (3) |
 | `SYS_MEMORY_COPY` | `dst_offset` (1), `page_count` (2), `src_offset` (4) |
 
+`SYS_CAP_DELETE` is continued too, between two steps of the teardown of a `CSpace` or an
+`AddressSpace` it freed. It advances no argument: the next entry, made with the same handle, goes on
+with the teardown (§ `SYS_CAP_DELETE` (31)).
+
 Every other register keeps what the thread entered with, the syscall number's among them (`rax`
-on x86-64, `a7` on RISC-V). The argument registers of these seven calls are therefore not
+on x86-64, `a7` on RISC-V). The argument registers of the seven calls in the table are therefore not
 preserved, and a caller declares them all clobbered, as `shared/syscall`'s wrappers do. No lock and
 no pin is held from one entry to the next: another thread of the address space may map, unmap or
 protect pages of the span in between, as between two calls.
@@ -1408,12 +1412,12 @@ Delete a single capability from the caller's CSpace. Does not affect derived cap
 **Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
 
 If this is the last reference to the underlying object, the object is freed: before the call returns
-when the capability was the `CSpace`'s own, and, for an object whose size its maker chose (a
-`Thread`, `CSpace`, `AddressSpace`, event queue or wait set, or a notification or endpoint with
-waiters) whose capability came in a message, or was derived from one that did and names the same
-object, by the kernel's reaper, soon after. No handle names the object once the call has returned.
-Its memory comes back, its waiters are released and the threads bound to it are stopped when the
-reaper has done it, so such a thread can run until then
+when the capability was the `CSpace`'s own (one exception below), and, for an object whose size its
+maker chose (a `Thread`, `CSpace`, `AddressSpace`, event queue or wait set, or a notification or
+endpoint with waiters) whose capability came in a message, or was derived from one that did and
+names the same object, by the kernel's reaper, soon after. No handle names the object once the call
+has returned. Its memory comes back, its waiters are released and the threads bound to it are
+stopped when the reaper has done it, so such a thread can run until then
 ([capability-internals.md](capability-internals.md#reaper) § Reaper;
 [capability-model.md](../../../docs/capability-model.md) § Auto-reclaim). Every `Mmio` and `IoPort`
 capability references an object of its own, so deleting one frees it, which unmaps the mappings and
@@ -1447,6 +1451,28 @@ Notification, fault delivery through its pin on the endpoint, the death post thr
 binding's reference; see
 [capability-internals.md](capability-internals.md#kernel-object-reference-counting) § Kernel Object
 Reference Counting). The caller's own `Thread` object is treated differently, as below.
+
+How long the free of a `CSpace` or an `AddressSpace` takes is the choice of whoever filled it, so
+when the capability was the `CSpace`'s own the delete makes it in steps, each of a length that does
+not grow with what the object held but for the object of a device capability a `CSpace` holds, which
+goes in one step with every mapping or binding made through it
+([capability-internals.md](capability-internals.md#teardown) § Teardown). Between two steps the call
+gives its CPU up as § Continued Syscalls describes, with these points of its own:
+
+- The slot is freed by the first entry, and the handle names nothing from then on, for every thread.
+  A later entry with the same handle by the same thread goes on with the free.
+- The kernel goes on with the free while the thread does not run, and to the end when it never makes
+  the call again: a thread that is killed, held or sent elsewhere by a handler in the middle of a
+  delete leaves nothing behind.
+- To its caller the call returns once, 0, with the object's memory back in the Memory object it was
+  retyped from.
+- No other object is freed in steps: a delete that frees an event queue, a wait set or a `Thread` of
+  the caller's own takes the interrupts pending on its CPU between two steps, and gives the CPU to
+  no thread until it returns.
+- The exception: a thread that makes a delete of another such object before the first has returned
+  (in an upcall handler, at a run-limit fault, or because a debugger wrote its registers) has the
+  second freed without it when that one must give up the CPU. The second call then returns 0 at
+  once, and its object is freed soon after, as one the reaper has; the first is unaffected.
 
 Deleting a capability with the Receive right on an endpoint that a receive was made through ends
 every receive waiting on that endpoint, whichever capability it was made through, before the call

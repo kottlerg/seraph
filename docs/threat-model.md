@@ -864,10 +864,12 @@ service executes as built, since procmgr verified it.
   it, but it delays the end posts, and the return of the memory, of the processes torn down after
   it: those of its own tree, all of them in turn, and one of each other tree of its class for each
   teardown it makes. The part that grows runs in the fair class, below the services' levels, and
-  lasts longer while they are busy. It gives way to them between its syscalls only, and the release
-  of the process's `CSpace` is one syscall, which the kernel does not preempt: a service thread
-  woken on that CPU waits for the rest of it, that tenth of a second for a million capabilities, and
-  on a machine of one CPU every service does. So two sessions that end such processes can keep a
+  lasts longer while they are busy. It gives way to them between its syscalls and between two steps
+  of the deletes that free the process's `CSpace` and address space, none of which grows with the
+  capabilities the process held but the step that ends the mappings of an `Mmio` object, which the
+  process needs a device capability for
+  ([capability-internals.md](../core/kernel/docs/capability-internals.md#teardown) § Teardown). So
+  two sessions that end such processes can keep a
   third session's processes waiting for their teardown, one teardown of each session between two of
   its own, and a service that ends them can do so to another service, whose restart then waits, by
   svcmgr's retries, for the memory of its last instance
@@ -885,12 +887,15 @@ service executes as built, since procmgr verified it.
   Endpoints](ipc-design.md#endpoints)). Each receives again, so the cost is their CPU time; the
   holder gains no right, since it could take their calls instead.
 - The reaper is one fair thread for the whole kernel, and takes objects in the order they were left
-  to it. A client that keeps leaving large objects can take that thread's share of a contended CPU,
-  and delays the reclaim of what other processes left behind its own: their memory, and the
-  `NoReceiver` of callers on an endpoint. Its backlog is bounded by the memory it paid for, which
-  stays debited until the reaper has freed it, so it runs out of its own memory and takes none of
-  another's. A holder of real-time priority on every CPU, which no client has by default, can hold
-  the reaper back for as long as it runs
+  to it. It also takes the deletes on that their threads have not finished, a step of one between
+  two steps of an object, so a client whose processes end one after another can take half of it
+  while procmgr's releases wait for a CPU, and an object left to it then takes twice as long. A
+  client that keeps leaving large objects can take that thread's share of a contended CPU, and
+  delays the reclaim of what other processes left behind its own: their memory, and the `NoReceiver`
+  of callers on an endpoint. Its backlog is bounded by the memory it paid for, which stays debited
+  until the reaper has freed it, so it runs out of its own memory and takes none of another's. A
+  holder of real-time priority on every CPU, which no client has by default, can hold the reaper
+  back for as long as it runs
   ([scheduling-internals.md](../core/kernel/docs/scheduling-internals.md) § Reaper Thread).
 - A server that deletes the last capability to an `Mmio` or `IoPort` object a client sent it
   withdraws the mappings and bindings the client made through it, in its own thread, because the

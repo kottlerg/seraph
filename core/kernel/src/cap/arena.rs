@@ -21,8 +21,7 @@
 //!
 //! This module holds the parts that are pure logic: the carving and linking of
 //! chunks within a page ([`carve_page`], [`push_chunk`], [`pop_chunk`]), and
-//! the sort of a donation's kept arena pages ([`sort_list`]) and the cut of its
-//! span around them ([`for_each_run`]). The caller serialises the chunk list (the
+//! the cut of a donation's span around its kept arena pages ([`cut`]). The caller serialises the chunk list (the
 //! wrapper's pool lock).
 
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -113,137 +112,61 @@ pub fn page_of(chunk: usize) -> usize
     chunk & !(crate::mm::PAGE_SIZE - 1)
 }
 
-/// Call `run(from, to)` for each run of the page-aligned span `[start, end)`
-/// left between `holes`, the page addresses of the arena pages a dying
-/// `CSpace` keeps past it, given in ascending order. A hole outside the span
-/// is skipped. The cost is one pass over `holes`.
-pub fn for_each_run(
+/// One step of the cut of a page-aligned span around the arena pages a dying
+/// `CSpace` keeps past it, its holes: what the step frees, and where the next
+/// one starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cut
+{
+    /// The end of the run that starts where the step did; empty when the step
+    /// started at its hole.
+    pub to: u64,
+    /// Where the next step starts; the span is done when this is its end or
+    /// past it.
+    pub next: u64,
+}
+
+/// Cut the span `[at, end)` at `hole`, the lowest hole not yet passed: the run
+/// before it, and the span after it. A hole below `at` cuts nothing off, and
+/// one at or past `end`, or none, leaves the whole span as the last run.
+#[must_use]
+pub fn cut(at: u64, end: u64, hole: Option<u64>) -> Cut
+{
+    match hole
+    {
+        Some(hole) if hole < at => Cut { to: at, next: at },
+        // A hole in the address space's last page leaves nothing above it:
+        // the saturated start is at or past `end`.
+        Some(hole) if hole < end => Cut {
+            to: hole,
+            next: hole.saturating_add(crate::mm::PAGE_SIZE as u64),
+        },
+        _ => Cut { to: end, next: end },
+    }
+}
+
+/// Call `run(from, to)` for each run of `[start, end)` the steps of [`cut`]
+/// give for `holes`, in ascending order, one step a hole and one after the last:
+/// the walk of the teardown, whose steps pause between them.
+#[cfg(any(test, kani))]
+fn for_each_run(
     start: u64,
     end: u64,
     holes: impl Iterator<Item = u64>,
     mut run: impl FnMut(u64, u64),
 )
 {
-    let page = crate::mm::PAGE_SIZE as u64;
-    let mut cur = start;
-    for h in holes
+    let mut at = start;
+    let mut holes = holes.fuse();
+    while at < end
     {
-        if h < cur || h >= end
+        let step = cut(at, end, holes.next());
+        if at < step.to
         {
-            continue;
+            run(at, step.to);
         }
-        if h > cur
-        {
-            run(cur, h);
-        }
-        // A hole in the address space's last page leaves nothing above it:
-        // the saturated cursor is at or past `end`.
-        cur = h.saturating_add(page);
+        at = step.next;
     }
-    if cur < end
-    {
-        run(cur, end);
-    }
-}
-
-/// Number of bins [`sort_list`] merges through: bin `i` holds a sorted run of
-/// `2^i` nodes, so 64 bins cover any list a 64-bit address space can hold.
-const SORT_BINS: usize = 64;
-
-/// Sort the intrusive singly linked list headed by `head` ascending by `key`
-/// and return its new head: a bottom-up merge sort through [`SORT_BINS`]
-/// sorted runs, `O(n log n)` with a fixed stack, which allocates nothing and
-/// does not recurse. `next` reads a node's link and `set_next` writes it.
-///
-/// `step` runs before each node the sort takes off the list or places in a
-/// merged run, at most `n * (2 + floor(log2 n))` times for `n` nodes, with
-/// every node on the list or in a sorted run in between: the caller counts the
-/// sort's work there and may open an interrupt window
-/// (`cap::object::free_donation_group`).
-///
-/// # Safety
-/// Every node on the list is valid for `next`, `set_next`, and `key`, and
-/// the list ends in null and has no cycle.
-pub unsafe fn sort_list<N, S>(
-    head: *mut N,
-    next: &impl Fn(*mut N) -> *mut N,
-    set_next: &impl Fn(*mut N, *mut N),
-    key: &impl Fn(*mut N) -> u64,
-    step: &mut S,
-) -> *mut N
-where
-    S: FnMut(),
-{
-    let merge = |mut a: *mut N, mut b: *mut N, step: &mut S| -> *mut N {
-        let mut merged: *mut N = core::ptr::null_mut();
-        let mut tail: *mut N = core::ptr::null_mut();
-        while !a.is_null() || !b.is_null()
-        {
-            step();
-            // `a` holds the earlier nodes, so ties keep their list order.
-            let take_a = b.is_null() || (!a.is_null() && key(a) <= key(b));
-            let node = if take_a { a } else { b };
-            if take_a
-            {
-                a = next(a);
-            }
-            else
-            {
-                b = next(b);
-            }
-            set_next(node, core::ptr::null_mut());
-            if tail.is_null()
-            {
-                merged = node;
-            }
-            else
-            {
-                set_next(tail, node);
-            }
-            tail = node;
-        }
-        merged
-    };
-    let mut bins: [*mut N; SORT_BINS] = [core::ptr::null_mut(); SORT_BINS];
-    let mut cur = head;
-    while !cur.is_null()
-    {
-        step();
-        let after = next(cur);
-        set_next(cur, core::ptr::null_mut());
-        // Carry the one-node run up through the occupied bins, as a binary
-        // counter carries a bit.
-        // The last bin keeps its merged run in place.
-        let mut run = cur;
-        for (i, bin) in bins.iter_mut().enumerate()
-        {
-            if bin.is_null()
-            {
-                *bin = run;
-                break;
-            }
-            run = merge(*bin, run, step);
-            *bin = if i == SORT_BINS - 1
-            {
-                run
-            }
-            else
-            {
-                core::ptr::null_mut()
-            };
-        }
-        cur = after;
-    }
-    // Higher bins hold earlier nodes; merge them in last, each as `a`.
-    let mut sorted: *mut N = core::ptr::null_mut();
-    for &bin in &bins
-    {
-        if !bin.is_null()
-        {
-            sorted = merge(bin, sorted, step);
-        }
-    }
-    sorted
 }
 
 #[cfg(test)]
@@ -360,94 +283,6 @@ mod tests
     {
         let last = u64::MAX - (P - 1);
         assert_eq!(runs(last - P, u64::MAX, &[last]), [(last - P, last)]);
-    }
-
-    struct Node
-    {
-        key: u64,
-        next: *mut Node,
-    }
-
-    // The defect caught: a sort that drops or duplicates a node, leaves the
-    // list out of order, or loops, which would leave a kept page out of the
-    // cut or cut a span twice; and a sort that runs work between two of its
-    // steps that grows with the list, or takes more steps than its bound,
-    // which would leave the caller's interrupt windows (`step`) unbounded
-    // apart.
-    #[test]
-    fn an_intrusive_list_sorts_ascending_keeping_every_node()
-    {
-        use core::cell::Cell;
-        // Node accesses (link reads and writes, key reads) since the last step.
-        let since_step = Cell::new(0usize);
-        let touch = || since_step.set(since_step.get() + 1);
-        for n in [0usize, 1, 2, 3, 7, 64, 257, 1030, 4096]
-        {
-            let mut nodes: Vec<Box<Node>> = (0..n)
-                .map(|i| {
-                    Box::new(Node {
-                        key: ((i * 7919) % 1009) as u64,
-                        next: core::ptr::null_mut(),
-                    })
-                })
-                .collect();
-            let mut head: *mut Node = core::ptr::null_mut();
-            for node in nodes.iter_mut().rev()
-            {
-                node.next = head;
-                head = core::ptr::from_mut(&mut **node);
-            }
-            let next = |p: *mut Node| {
-                touch();
-                // SAFETY: every node is a live Box above.
-                unsafe { (*p).next }
-            };
-            let set_next = |p: *mut Node, q| {
-                touch();
-                // SAFETY: every node is a live Box above.
-                unsafe { (*p).next = q };
-            };
-            let key = |p: *mut Node| {
-                touch();
-                // SAFETY: every node is a live Box above.
-                unsafe { (*p).key }
-            };
-            let (mut steps, mut longest) = (0usize, 0usize);
-            since_step.set(0);
-            let mut step = || {
-                steps += 1;
-                longest = longest.max(since_step.get());
-                since_step.set(0);
-            };
-            // SAFETY: every node is a live Box above; the list ends in null.
-            let mut cur = unsafe { sort_list(head, &next, &set_next, &key, &mut step) };
-            let longest = longest.max(since_step.get());
-            // A merge step reads two keys and a link and writes two links.
-            assert!(
-                longest <= 5,
-                "{n} nodes: {longest} node accesses between two steps"
-            );
-            // A node is taken once, merged once per bin it climbs, and once per
-            // final merge from its bin up: at most 2 + floor(log2 n) steps.
-            let log2 = n.checked_ilog2().unwrap_or(0) as usize;
-            assert!(steps >= n, "{n} nodes: {steps} steps");
-            assert!(
-                steps <= n * (2 + log2),
-                "{n} nodes: {steps} steps exceed n * (2 + floor(log2 n))"
-            );
-            let mut got = Vec::new();
-            while !cur.is_null()
-            {
-                // SAFETY: `cur` is a live Box node above (non-null by the loop test).
-                let key = unsafe { (*cur).key };
-                got.push(key);
-                // SAFETY: as above.
-                cur = unsafe { (*cur).next };
-            }
-            let mut want: Vec<u64> = nodes.iter().map(|b| b.key).collect();
-            want.sort_unstable();
-            assert_eq!(got, want, "{n} nodes");
-        }
     }
 }
 

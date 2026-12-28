@@ -1656,94 +1656,77 @@ unsafe fn unmap_large_leaf(
     }
 }
 
-/// Pass the frame of every present 4 KiB leaf in the user half (root slots
-/// 0..256, below the active depth's canonical split) of the page table rooted
-/// at `root_virt` to `on_leaf`, changing nothing. A 2 MiB user leaf passes
-/// its 512 frames, after an `on_table` call of its own, as the leaf table it
-/// stands for would.
+/// Pass the frames of the first leaf table at or above `from` in the user half
+/// of the page table rooted at `root_virt` to `on_leaf`, one for every present
+/// 4 KiB leaf, changing nothing, and return where the next call goes on;
+/// `None` once the half has no more. A 2 MiB user leaf passes its
+/// 512 frames, as the leaf table it stands for would.
 ///
-/// Drives the frame-map release of an address space's teardown
-/// (`AddressSpace::release_mapped_frames`). `on_table` runs before each
-/// table's entries are read, the root's included, so the caller counts the
-/// walk's work in tables and may open an interrupt window there.
+/// One step of the frame-map release of an address space's teardown
+/// (`AddressSpace::release_frames_step`). A call reads at most one table of
+/// each level and passes at most 512 frames; one that finds a table with no
+/// entry left returns the address past it.
 ///
 /// # Safety
 /// `root_virt` must be the direct-map VA of a valid 4 KiB root frame whose
-/// tables no other CPU modifies during the walk.
+/// tables no other CPU modifies during the call.
 #[cfg(not(test))]
-pub unsafe fn for_each_user_leaf(
+pub unsafe fn next_user_leaves(
     root_virt: u64,
-    on_table: &mut impl FnMut(),
-    on_leaf: &mut impl FnMut(u64),
-)
-{
-    let limit = USER_CANONICAL_LIMIT.load(Ordering::Relaxed);
-    // SAFETY: root_virt is the direct-map VA of a valid root (caller's contract).
-    let root = unsafe { table_at(root_virt) };
-    // SAFETY: root is a live table at the root level, unmodified meanwhile.
-    unsafe { walk_leaves(root, root_level(), 0, limit, on_table, on_leaf) };
-}
-
-/// Pass the frame of every present leaf of `[lo, hi)` under `table` (a table
-/// at `level`) to `on_leaf`, running `on_table` before each table's entries
-/// are read, `table`'s first. Bounded recursion: `level <= 4`.
-///
-/// # Safety
-/// `table` must be a live table at `level` whose reachable child frames are
-/// live and unmodified during the walk.
-#[cfg(not(test))]
-unsafe fn walk_leaves(
-    table: &[PageTableEntry; 512],
-    level: usize,
-    lo: u64,
-    hi: u64,
-    on_table: &mut impl FnMut(),
-    on_leaf: &mut impl FnMut(u64),
-)
+    from: u64,
+    mut on_leaf: impl FnMut(u64),
+) -> Option<u64>
 {
     use crate::mm::PAGE_SIZE;
     use crate::mm::paging::phys_to_virt;
 
-    on_table();
-    let Some(child_level) = level.checked_sub(1)
-    else
+    // The root's slots 0..256, below the active depth's canonical split.
+    let limit = USER_CANONICAL_LIMIT.load(Ordering::Relaxed);
+    // SAFETY: root_virt is the direct-map VA of a valid root (caller's contract).
+    let mut table = unsafe { table_at(root_virt) };
+    let mut level = root_level();
+    // The end of what `table` maps.
+    let mut end = limit;
+    let mut va = from;
+    while va < end
     {
-        // Level 0: report the span's present leaves.
-        for va in (lo..hi).step_by(PAGE_SIZE)
+        let Some(child_level) = level.checked_sub(1)
+        else
         {
-            if let Some(e) = entry(table, 0, va)
-                && e.is_present()
+            for va in (va..end).step_by(PAGE_SIZE)
             {
-                on_leaf(e.phys_addr());
+                if let Some(e) = entry(table, 0, va)
+                    && e.is_present()
+                {
+                    on_leaf(e.phys_addr());
+                }
             }
-        }
-        return;
-    };
-
-    let mut va = lo;
-    while va < hi
-    {
-        let entry_end = hi.min(next_level_boundary(level, va));
+            break;
+        };
+        let entry_end = end.min(next_level_boundary(level, va));
         if let Some(e) = entry(table, level, va)
         {
             if level == 1 && is_user_large_leaf(e)
             {
-                on_table();
                 for page in (va..entry_end).step_by(PAGE_SIZE)
                 {
                     on_leaf(large_leaf_frame(e.0, page));
                 }
+                end = entry_end;
+                break;
             }
-            else if names_table(e, level)
+            if names_table(e, level)
             {
                 // SAFETY: a present non-leaf entry points at a live child table.
-                let child = unsafe { table_at(phys_to_virt(e.phys_addr())) };
-                // SAFETY: child is a live table at child_level (this call's contract).
-                unsafe { walk_leaves(child, child_level, va, entry_end, on_table, on_leaf) };
+                table = unsafe { table_at(phys_to_virt(e.phys_addr())) };
+                level = child_level;
+                end = entry_end;
+                continue;
             }
         }
         va = entry_end;
     }
+    (end < limit).then_some(end)
 }
 
 // ── Accessed-bit harvest ──────────────────────────────────────────────────────

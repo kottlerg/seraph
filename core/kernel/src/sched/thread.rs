@@ -39,7 +39,7 @@ use crate::arch::current::context::SavedState;
 /// retype slot, on a free list under its lock
 /// (`ipc::event_queue::event_queue_take_observer`). A bind takes one and links
 /// it into the thread's or address space's chain; the owner's teardown (the
-/// `dealloc_object` Thread and `AddressSpace` arms) returns it. A linked node
+/// teardown of a `Thread` or an `AddressSpace`) returns it. A linked node
 /// owns one reference on its `EventQueueObject`, taken at bind and released by
 /// that teardown, so the queue, and the node inside it, outlive every post
 /// through the binding however the queue's capabilities are deleted
@@ -1275,6 +1275,12 @@ pub struct ThreadControlBlock
     /// pass took the field, so a reply claiming one finds it null.
     pub fault_redirect: core::sync::atomic::AtomicPtr<crate::cap::object::EndpointObject>,
 
+    /// The delete (`SYS_CAP_DELETE`) this thread left between two steps of a
+    /// `CSpace`'s or an address space's teardown, and goes on with when the call
+    /// is made again. `dealloc_object(Thread)` cuts it from the teardown
+    /// (`cap::hosted::List::forget`).
+    pub owed_delete: crate::cap::hosted::OwedDelete,
+
     /// True while this thread is delivering / blocked on a fault. Written only
     /// by this thread, outside any park and under its `sched_lock`:
     /// `fault_dispatch` sets it with the binding read that opens a delivery,
@@ -1457,7 +1463,7 @@ pub struct ThreadControlBlock
     /// on the waiter's behalf, an event-queue payload, a wait-set member badge
     /// from `waitset_notify` or `waitset_add`'s ready-at-add wake, or `0` from
     /// the sleep-list timer claim and from a source's or wait set's dealloc
-    /// drain, `interrupt_all_waiters`). The resuming syscall reads and then clears
+    /// drain, `interrupt_waiters_batch`). The resuming syscall reads and then clears
     /// it with no lock, before the thread can park again (the bare-field
     /// exception of docs/coding-standards.md § Concurrency).
     pub wakeup_value: u64,
@@ -1489,7 +1495,7 @@ pub struct ThreadControlBlock
     /// a TSS, under that lock; `dealloc_object(Thread)` detaches and frees it
     /// under that lock once the thread is off every CPU, unless the thread's
     /// `CSpace` died first, whose teardown frees it under the same lock
-    /// (`ioport_bindings::free_tables_bound_to`)
+    /// (`ioport_bindings::free_tables_batch`)
     /// (core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership, the
     /// Address-space / capability row).
     pub iopb: *mut crate::arch::current::ThreadIopb,
@@ -1664,7 +1670,7 @@ pub struct ThreadControlBlock
     /// registry. Spliced in at construction and removed at dealloc, both under
     /// the list's lock. Read by the softlockup watchdog, to enumerate
     /// `Blocked` waiters the per-CPU `current` dump cannot reach (#351), by
-    /// object teardown (`stop_threads_bound_to`), to find every thread bound to a
+    /// object teardown (`stop_bound_batch`), to find every thread bound to a
     /// dying `CSpace` or `AddressSpace`, by the `IoPort` binding walks, and by
     /// the address-space hold and release, to find every thread of the held
     /// space. Never read on any scheduling hot path.

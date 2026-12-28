@@ -265,18 +265,19 @@ pub unsafe fn unmap_user_region_pooled(
     on_leaf: &mut impl FnMut(u64),
 ) -> usize;
 
-/// Pass the frame of every present 4 KiB leaf in the user half of the page
-/// table rooted at `root_virt`, and each of the 512 frames of a large leaf, to
-/// `on_leaf`, changing nothing, and run
-/// `on_table` before each table's entries are read, the root's included;
-/// drives the frame-map release of an address space's teardown, which opens
-/// an interrupt window in `on_table`
+/// Pass the frames of the first leaf table at or above `from` in the user half
+/// of the page table rooted at `root_virt` to `on_leaf`, one for every present
+/// 4 KiB leaf, changing nothing, and return where the next call goes on;
+/// `None` once the half has no more. A large user leaf passes its 512 frames,
+/// as the leaf table it stands for would. A call reads at most one table of each
+/// level and passes at most 512 frames. Drives the frame-map release of an
+/// address space's teardown, one call a step
 /// (core/kernel/docs/memory-internals.md § Frame Map Table).
-pub unsafe fn for_each_user_leaf(
+pub unsafe fn next_user_leaves(
     root_virt: u64,
-    on_table: &mut impl FnMut(),
-    on_leaf: &mut impl FnMut(u64),
-);
+    from: u64,
+    on_leaf: impl FnMut(u64),
+) -> Option<u64>;
 
 /// Pass the VA of each present 4 KiB leaf in `[virt_base, virt_base +
 /// page_count * 4 KiB)` whose accessed bit is set to `on_accessed`, in VA

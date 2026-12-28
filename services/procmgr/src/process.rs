@@ -2936,8 +2936,8 @@ pub(crate) fn release_registry(registry: &process_table::ThreadRegistry)
 /// return the thread to [`ipc::sched_policy::PROCMGR_PRIORITY`]. At procmgr's
 /// own level it would keep every thread below it from its CPU for as long as
 /// the client chose; in the fair class it shares the CPU, and every thread of
-/// the levels above goes first at the end of each syscall `release` makes. The
-/// kernel preempts none of them, so a thread woken during one waits for it.
+/// the levels above goes first at the end of each syscall `release` makes, and
+/// between two steps of a delete that frees a `CSpace` or an address space.
 ///
 /// `release` makes syscalls alone: a lock of procmgr's, the heap's included,
 /// an IPC call or a log line made here would leave a procmgr thread at its

@@ -706,7 +706,7 @@ pub(crate) struct CpuDiag
     /// shows the gate here, turning an opaque `current = Exited` dump into a
     /// named site (#351). The reporting sites are the three
     /// `dealloc_object(Thread)` gates (the first of which
-    /// `stop_threads_bound_to`'s phase-2 spin shares), the
+    /// `stop_bound_batch`'s phase-2 spin shares), the
     /// `dealloc_object(AddressSpace)` root-free gate, the Thread dealloc's
     /// expiry-pin wait ([`expiry_pins_wait`]), the IRQ route drain
     /// (`irq::register`, `irq::unregister`, `irq::free_message`), the
@@ -805,7 +805,7 @@ fn cpu_diag(cpu: usize) -> Option<&'static CpuDiag>
 /// Spin-site code: this CPU is not in any bounded protocol-spin.
 pub const SPIN_SITE_NONE: u32 = 0;
 /// `dealloc_object(Thread)` UAF gate, step 1: spinning until the dying TCB is
-/// no longer `current` on any CPU. Also `stop_threads_bound_to`'s phase-2
+/// no longer `current` on any CPU. Also `stop_bound_batch`'s phase-2
 /// spin, which waits for the same condition over every bound thread.
 pub const SPIN_SITE_DEALLOC_NOT_CURRENT: u32 = 1;
 /// `dealloc_object(Thread)` UAF gate, step 2: spinning until the dying TCB's
@@ -842,6 +842,9 @@ pub const SPIN_SITE_HOLD_SETTLE: u32 = 10;
 /// Address-space release (`sched::hold::release_walk`): spinning between
 /// passes until every thread the hold stopped is settled enough to start.
 pub const SPIN_SITE_RELEASE_SETTLE: u32 = 11;
+/// A continued delete (`cap::object::teardown::resume_delete`): spinning until
+/// the reaper's step of its teardown ends.
+pub const SPIN_SITE_DELETE_RECLAIM: u32 = 12;
 
 /// Record that the current CPU has entered bounded protocol-spin `site`. The
 /// gates that call this run preempt-disabled, so the CPU index is stable across
@@ -880,6 +883,7 @@ fn spin_site_name(site: u32) -> &'static str
         SPIN_SITE_FAULT_REBIND => "fault:rebind",
         SPIN_SITE_HOLD_SETTLE => "hold:settle",
         SPIN_SITE_RELEASE_SETTLE => "release:settle",
+        SPIN_SITE_DELETE_RECLAIM => "delete:reclaim",
         _ => "none",
     }
 }
@@ -3821,6 +3825,7 @@ fn idle_tcb(cpu: usize, stack_top: u64) -> ThreadControlBlock
             crate::ipc::fault::FAULT_CLASSES],
         fault_outcome: core::sync::atomic::AtomicU8::new(0),
         fault_redirect: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+        owed_delete: crate::cap::hosted::OwedDelete::new(),
         in_fault_delivery: false,
         fault_delivery_class: 0,
         fault_rebound: false,
@@ -4735,7 +4740,7 @@ pub unsafe fn commit_cancelling_park(
 /// One pass of [`commit_cancelling_park`]: `None` when its commit was
 /// refused because the thread parked again after the pass's snapshot, which
 /// leaves that park for another pass. The object-teardown walk
-/// ([`mark_bound_threads`]) makes its passes this way, under
+/// ([`mark_bound_batch`]) makes its passes this way, under
 /// a registry list lock, where no interrupt window may open, and passes a
 /// thread so refused again on a later walk, once the lock is released.
 ///
@@ -5086,7 +5091,7 @@ pub unsafe fn with_held_frame<R>(
 /// space's last reference is gone.
 ///
 /// A thread holds no reference on its address space: the space's teardown
-/// marks every bound thread `Exited` (`stop_threads_bound_to`), under its
+/// marks every bound thread `Exited` (`stop_bound_batch`), under its
 /// `sched_lock`, before it frees anything. So under that lock a thread not
 /// yet `Exited` names an object whose storage is live, and
 /// [`KernelObjectHeader::inc_ref_if_live`](crate::cap::object::KernelObjectHeader::inc_ref_if_live)
@@ -5532,7 +5537,7 @@ pub enum ExitCommit
 
 /// Wait until `tcb` has left every CPU and its in-flight register save has
 /// published — `dealloc_object(Thread)`'s UAF gate. (The object-teardown
-/// stop path, [`stop_threads_bound_to`], waits only for its bound threads
+/// stop path, [`stop_bound_batch`], waits only for its bound threads
 /// to leave `current`; their register save is gated here when each Thread
 /// object is later freed.)
 ///
@@ -5632,7 +5637,7 @@ pub unsafe fn wait_until_off_cpu(tcb: *mut ThreadControlBlock)
 }
 
 /// Warn-once timer for the unbounded protocol spins in object teardown
-/// ([`stop_threads_bound_to`], [`wait_until_aspace_inactive`]). The first
+/// ([`stop_bound_batch`], [`wait_until_aspace_inactive`]). The first
 /// `due` call more than 100 ms after construction returns `true` so the
 /// caller prints one diagnostic line; the spin itself continues — giving up
 /// would free storage under a thread still using it.
@@ -5726,36 +5731,60 @@ pub(crate) unsafe fn running_thread_stopped() -> bool
     stopped
 }
 
-/// What one phase-1 walk of [`stop_threads_bound_to`] found.
+/// The place of the stop of an object's bound threads ([`stop_bound_batch`]).
 #[cfg(not(test))]
-#[derive(Clone, Copy, Default)]
-struct BoundMark
+pub struct StopWalk
 {
-    /// The running thread on this CPU was among the bound threads.
-    self_bound: bool,
-    /// A bound thread's commit was refused: it parked again inside the walk's
-    /// pass on it, and is still to be stopped.
+    registry: thread_registry::Walk,
+    /// A bound thread's commit was refused on this walk: it parked again inside
+    /// the walk's pass on it, and is still to be stopped.
     refused: bool,
 }
 
-/// Phase 1 of [`stop_threads_bound_to`]: walk the registry
-/// ([`thread_registry::for_each`], under its lock a batch at a time), stop
-/// every bound thread not already `Exited` with one pass of the park-cancelling
-/// commit each ([`commit_cancelling_park_once`]), and prod each CPU found
-/// running one as the walk finds it.
+#[cfg(not(test))]
+impl StopWalk
+{
+    pub const fn new() -> Self
+    {
+        Self {
+            registry: thread_registry::Walk::new(),
+            refused: false,
+        }
+    }
+
+    /// The walk's registry walk, for another walk of the registry between two
+    /// stops.
+    ///
+    /// # Safety
+    /// `walk` is valid.
+    pub unsafe fn registry(walk: *mut Self) -> *mut thread_registry::Walk
+    {
+        // SAFETY: a projection within `walk` (contract).
+        unsafe { &raw mut (*walk).registry }
+    }
+}
+
+/// Phase 1 of [`stop_bound_batch`]: take the registry walk on by one batch
+/// ([`thread_registry::walk_batch`]), stop every bound thread it reaches that
+/// is not already `Exited` with one pass of the park-cancelling commit each
+/// ([`commit_cancelling_park_once`]), and prod each CPU found running one as
+/// the walk finds it. Returns whether the walk has ended.
 ///
 /// # Safety
-/// As for [`stop_threads_bound_to`].
+/// As for [`stop_bound_batch`].
 #[cfg(not(test))]
-unsafe fn mark_bound_threads(bound: &impl Fn(*mut ThreadControlBlock) -> bool) -> BoundMark
+unsafe fn mark_bound_batch(
+    bound: &impl Fn(*mut ThreadControlBlock) -> bool,
+    walk: *mut StopWalk,
+) -> bool
 {
     let cpu_count = CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
-    let mut found = BoundMark::default();
+    let mut refused = false;
     // The walk body takes only locks ordered after the registry lock and
     // never waits on another CPU. Each `tcb` it is given stays registered,
     // and so valid, while it runs.
     let mark = |tcb: *mut ThreadControlBlock| {
-        // `state` is read without `sched_lock` here and below: `Exited`
+        // `state` is read without `sched_lock` here: `Exited`
         // is terminal, so a positive read is final, and a negative read
         // is re-decided under the commit's locks by
         // `commit_cancelling_park_once`, which refuses an exited thread
@@ -5779,7 +5808,7 @@ unsafe fn mark_bound_threads(bound: &impl Fn(*mut ThreadControlBlock) -> bool) -
         // reason. Not posted: kernel-initiated teardown is silent, as for
         // a thread reaped through its own capability. A pass refused
         // because the thread parked again inside it is left for the next
-        // walk, which stop_threads_bound_to makes once this one has released
+        // walk, made once this one has released
         // the lock; the thread is not `Exited`, so that walk passes it again.
         // SAFETY: tcb is a valid registered TCB; only its list's registry lock
         // is held (the caller holds no scheduler, IPC-source or sched_lock),
@@ -5788,26 +5817,20 @@ unsafe fn mark_bound_threads(bound: &impl Fn(*mut ThreadControlBlock) -> bool) -
         let Some(committed) = committed
         else
         {
-            found.refused = true;
+            refused = true;
             return thread_registry::Visit::Acted;
         };
-        if is_self
-        {
-            found.self_bound = true;
-        }
-        else if let ExitCommit::Committed(Some(cpu)) = committed
+        if !is_self
+            && let ExitCommit::Committed(Some(cpu)) = committed
             && cpu != crate::arch::current::cpu::current_cpu() as usize
         {
             // Prodded here, inside the walk: the prod sends an IPI and
             // waits on no other CPU, which the registry walk allows, so
             // no set of CPUs to prod is held. A CPU running several bound
             // threads is prodded once per thread; the prod is idempotent.
-            // This CPU's number is read for each thread: the walk opens an
-            // interrupt window between its batches, where the reaper may be
-            // switched out and resume on another CPU.
             debug_assert!(
                 cpu < cpu_count,
-                "mark_bound_threads: a thread runs past cpu_count"
+                "mark_bound_batch: a thread runs past cpu_count"
             );
             // SAFETY: cpu < cpu_count: a thread is current only on a
             // started CPU.
@@ -5815,44 +5838,19 @@ unsafe fn mark_bound_threads(bound: &impl Fn(*mut ThreadControlBlock) -> bool) -
         }
         thread_registry::Visit::Acted
     };
+    // SAFETY: `walk` is the caller's, and its registry walk is reached by this
+    // call and by removals alone.
+    let registry_walk = unsafe { &raw mut (*walk).registry };
     // SAFETY: caller contract (no conflicting locks held); `mark` registers
     // and unregisters no thread, takes only locks ordered after the registry
     // lock, and never waits on another CPU.
-    unsafe { thread_registry::for_each(mark) };
-    found
+    let ended = unsafe { thread_registry::walk_batch(registry_walk, mark) };
+    // SAFETY: as above; this field is this call's alone.
+    unsafe { (*walk).refused |= refused };
+    ended
 }
 
-/// Phase 1 of [`stop_threads_bound_to`], repeated while a walk left a bound
-/// thread whose commit a new park refused, with an interrupt window between
-/// walks. Each walk finds the threads again through the registry, so none is
-/// held across the release of its lock: a thread a later walk reaches is
-/// registered, and so valid, for its visit, and one freed meanwhile was
-/// unregistered first, after its own `dealloc_object(Thread)` committed it
-/// `Exited`. Returns whether the running thread was among the bound threads. A
-/// walk that finds it among them ends the phase at once, with no window, a
-/// refused thread left or not: the caller then gives the object to the reaper
-/// ([`crate::cap::reaper`]), which runs the whole teardown again, this phase
-/// included, and is bound to nothing.
-///
-/// # Safety
-/// As for [`stop_threads_bound_to`].
-#[cfg(not(test))]
-unsafe fn mark_all_bound_threads(bound: &impl Fn(*mut ThreadControlBlock) -> bool) -> bool
-{
-    loop
-    {
-        // SAFETY: caller contract.
-        let found = unsafe { mark_bound_threads(bound) };
-        if found.self_bound || !found.refused
-        {
-            return found.self_bound;
-        }
-        // No lock is held between walks (caller contract).
-        crate::cap::object::interrupt_window();
-    }
-}
-
-/// Result of one phase-2 pass of [`stop_threads_bound_to`] over every other
+/// Result of one phase-2 pass of [`stop_bound_batch`] over every other
 /// CPU's `current`.
 #[cfg(not(test))]
 enum BoundScan
@@ -5941,10 +5939,13 @@ unsafe fn scan_bound_current(
     }
 }
 
-/// Stop every live thread bound to an object under teardown, identified by
-/// `bound`, before the object's storage is reclaimed.
+/// Take one batch of stopping every live thread bound to an object under
+/// teardown, identified by `bound`, before the object's storage is reclaimed;
+/// returns whether every one is stopped and off its CPU. The batches of one
+/// `walk` may be made by several threads in turn, with anything between two of
+/// them; a call after it has returned `true` begins again.
 ///
-/// Phase 1 ([`mark_bound_threads`]) walks the thread registry, under its
+/// Phase 1 ([`mark_bound_batch`]) walks the thread registry, under its
 /// lock a batch at a time: each bound thread not already `Exited` has any park cancelled and
 /// is marked `Exited` under its `sched_lock` and its resident CPU's lock with
 /// `EXIT_KILLED` recorded as its retained exit reason in the same hold, in one
@@ -5952,53 +5953,60 @@ unsafe fn scan_bound_current(
 /// unlinks it), and the CPU found running one is prodded at
 /// once, inside the walk (the prod waits on no CPU). A thread that parked
 /// again inside its pass is refused the commit and left for another walk,
-/// made after this one has released the registry lock, with an interrupt
-/// window between the two ([`mark_all_bound_threads`]). Phase 2, with the
+/// which finds the threads again through the registry, so none is held across
+/// a release of its lock. The batch that ends a walk with no thread refused
+/// goes on to phase 2: with the
 /// registry released — a CPU spinning on the registry lock inside `register`
-/// cannot deschedule, so it must not be waited for while the lock is held —
+/// cannot deschedule, so it must not be waited for while the lock is held — it
 /// spins until no CPU other than this one has a bound thread as `current`.
 /// A bound thread that appears as `current` without being `Exited` (bound
 /// after the walk, through a cap lookup that raced the object's last delete)
-/// sends the loop back to phase 1. Threads stopped here are dead but not
+/// begins another walk. Threads stopped here are dead but not
 /// freed: each object lives until its own last capability goes, and
 /// `dealloc_object(Thread)` then runs its full drain on an already-Exited,
 /// off-CPU thread. A stopped server's reply-bound client is released by
 /// that later drain.
 ///
-/// Returns `true` if the running thread has itself been stopped — it was
-/// bound to this object, or a concurrent teardown on another CPU stopped it
-/// while this one waited (two teardowns each bound to the other's object
-/// would otherwise wait on each other forever, both preempt-disabled). In
-/// that case no wait is performed and the caller MUST NOT free the object:
-/// it gives it to the reaper ([`crate::cap::reaper`]) and returns, the syscall
-/// epilogue schedules this thread away, and the reaper, bound to no object,
-/// runs the teardown again.
+/// When the running thread has itself been stopped — it was
+/// bound to this object, or a concurrent teardown on another CPU stopped it —
+/// phase 2 does not wait (two teardowns each bound to the other's object
+/// would otherwise wait on each other forever, both preempt-disabled): the
+/// call returns `false`, the caller's own mark ends its syscall
+/// (`syscall::long_call::stops_after_batch`), and the reaper
+/// ([`crate::cap::reaper`]), bound to no object, begins another walk.
 ///
-/// Phase 1 holds the registry lock, with interrupts disabled on this CPU, for
-/// one batch at a time ([`thread_registry::REGISTRY_BATCH_COST`]: 64 threads
+/// A batch of phase 1 holds the registry lock, with interrupts disabled on
+/// this CPU, for [`thread_registry::REGISTRY_BATCH_COST`]: 64 threads
 /// passed, or 8 stopped, each stop one pass: a park's cancel, whose wait for
 /// the park's source lock is that lock's ticket queue
 /// (`ipc::lock_bound_source`), and a commit under the stopped thread's
-/// resident CPU's lock), and
-/// opens an interrupt window between batches, so its stretches with
-/// interrupts masked do not grow with the number of live threads. The phase-2
+/// resident CPU's lock. The phase-2
 /// spin has no bound; it warns once after 100 ms.
 ///
 /// # Safety
-/// The caller must hold no scheduler, IPC-source, or registry lock. `bound`
-/// must only read through the TCB pointer it is given.
+/// The caller holds no scheduler, IPC-source, or registry lock, and stays on
+/// its CPU. `bound` must only read through the TCB pointer it is given.
+/// `walk` is valid, stays in place until this has returned `true`, and is
+/// used by one call at a time.
 #[cfg(not(test))]
-pub unsafe fn stop_threads_bound_to(bound: impl Fn(*mut ThreadControlBlock) -> bool) -> bool
+pub unsafe fn stop_bound_batch(
+    bound: impl Fn(*mut ThreadControlBlock) -> bool,
+    walk: *mut StopWalk,
+) -> bool
 {
     // SAFETY: caller contract.
-    if unsafe { mark_all_bound_threads(&bound) }
+    if !unsafe { mark_bound_batch(&bound, walk) }
     {
-        return true;
+        return false;
+    }
+    // SAFETY: `walk` is this call's (contract).
+    if core::mem::take(unsafe { &mut (*walk).refused })
+    {
+        return false;
     }
 
     // Phase 2: wait with interrupts enabled and preemption disabled, as the
-    // dealloc UAF gate does (see `wait_until_off_cpu`). The CPU is this
-    // thread's from here on; phase 1's windows can move the reaper.
+    // dealloc UAF gate does (see `wait_until_off_cpu`).
     crate::percpu::preempt_disable();
     let this_cpu = crate::arch::current::cpu::current_cpu() as usize;
     // SAFETY: ring 0; restored below.
@@ -6007,57 +6015,47 @@ pub unsafe fn stop_threads_bound_to(bound: impl Fn(*mut ThreadControlBlock) -> b
     unsafe { crate::arch::current::interrupts::enable() };
     spin_site_enter(SPIN_SITE_DEALLOC_NOT_CURRENT);
     let mut warn = SpinWarnOnce::new();
-    let mut stopped = false;
-    loop
+    let done = loop
     {
         // SAFETY: we are the running thread on this_cpu with preemption
         // disabled; no scheduler lock held.
         if unsafe { running_thread_stopped() }
         {
-            stopped = true;
-            break;
+            break false;
         }
         if warn.due()
         {
             crate::kprintln!(
-                warn: "sched: spin over 100 ms, site=stop_threads_bound_to cpu={this_cpu}"
+                warn: "sched: spin over 100 ms, site=stop_bound_batch cpu={this_cpu}"
             );
         }
         // SAFETY: preempt disabled; no scheduler lock held.
         match unsafe { scan_bound_current(&bound, this_cpu) }
         {
-            BoundScan::Clear => break,
-            BoundScan::Unmarked =>
-            {
-                // SAFETY: caller contract.
-                if unsafe { mark_all_bound_threads(&bound) }
-                {
-                    stopped = true;
-                    break;
-                }
-            }
+            BoundScan::Clear => break true,
+            BoundScan::Unmarked => break false,
             BoundScan::Waiting => core::hint::spin_loop(),
         }
-    }
+    };
     spin_site_exit();
     // SAFETY: saved_int from save_and_disable_interrupts above.
     unsafe { crate::arch::current::cpu::restore_interrupts(saved_int) };
     crate::percpu::preempt_enable();
-    stopped
+    done
 }
 
 /// Wait until no CPU has `aspace` loaded in satp/CR3 — the gate before an
 /// `AddressSpace`'s root page table is freed.
 ///
-/// [`stop_threads_bound_to`] returns once no other CPU has a bound thread as
+/// The last [`stop_bound_batch`] returns once no other CPU has a bound thread as
 /// `current`, but a CPU switching away from one loads another root, and only
 /// then clears its `active_cpus` bit, after that `current` hand-off, outside
 /// the locks (`schedule()`'s address-space switch). An empty set therefore
 /// means no CPU can still walk the space's tables. Nothing can set a bit anew:
 /// every bound thread is `Exited` and off every run queue, and the dispatch
 /// flip aborts on an `Exited` candidate before the switch. Returns `false`
-/// if the running thread was stopped by a concurrent teardown while waiting
-/// (the caller defers, as for a `true` from `stop_threads_bound_to`).
+/// if the running thread was stopped by a concurrent teardown while waiting;
+/// the caller's step is then made again by a thread that is not.
 ///
 /// # Safety
 /// `aspace` must be a valid `AddressSpace` that no thread other than
@@ -6532,7 +6530,7 @@ pub unsafe fn commit_reply_rebind_under_local_lock(
 /// running a thread has its flag clear, so it always takes the IPI's trap.
 ///
 /// Used wherever a path needs a remote CPU running a thread to take a trap: the
-/// object-teardown stop (`stop_threads_bound_to`) on a CPU running a target it
+/// object-teardown stop (`stop_bound_batch`) on a CPU running a target it
 /// marked `Exited`, `sys_thread_set_affinity` on a CPU running a
 /// target whose affinity it changed, and [`set_priority`] on a CPU whose
 /// running thread's priority it changed, whose return from the trap applies
@@ -11697,7 +11695,7 @@ pub(crate) unsafe fn post_one_death_event(
 /// observer; one not yet `Exited` posts to it at its death.
 ///
 /// Returns `Ok(None)` when `node` was linked, holding a reference on `eq` that
-/// the thread's teardown releases (`dealloc_object`, Thread arm);
+/// the thread's teardown releases (the teardown of the `Thread`);
 /// `Ok(Some(reason))` when the thread has exited (the caller posts `reason` to
 /// `eq` and returns `node` to its pool; no reference is taken);
 /// `Err(OutOfMemory)` when `node` is null and the thread has not exited; and

@@ -138,7 +138,7 @@ enum Violation
     /// thread.
     FreedWhileBound,
     /// A ticket was outstanding at the free (the debug assertion of the
-    /// dealloc arms).
+    /// teardowns).
     TicketAtFree,
     /// Two parties held the source lock at once.
     TwoHolders,
@@ -155,7 +155,7 @@ enum Violation
 enum Free
 {
     /// After taking the lock once more ([`super::wait_out_bound_tickets`]),
-    /// as the dealloc arms do.
+    /// as the teardowns do.
     AfterWaitOut,
     /// Right after its drain, the negative control.
     AfterDrain,

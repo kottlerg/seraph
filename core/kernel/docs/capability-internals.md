@@ -227,9 +227,10 @@ free; no path writes an occupied slot's fields in place.
   back to the free slots. Its caller releases the slot's reference on the object only after
   `free_slot` returns.
 - A burial ([§ Unfinished Revokes](#unfinished-revokes)), under the derivation write lock, begins as
-  a free does: it sets the closing bit and waits until the reader count reads zero. It then writes
-  the burial's number over the badge, which no lookup of a closing slot reads, and leaves the slot
-  closed and occupied until a free takes it.
+  a free does: it uncounts the slot, sets the closing bit and waits until the reader count reads
+  zero. It then writes the burial's number, and whether the slot was its endpoint's last with the
+  Receive right, over the badge, which no lookup of a closing slot reads, and leaves the slot closed
+  and occupied until a free, which does not uncount it again, takes it.
 - The listed bit is set and cleared in place (`fetch_or`, `fetch_and` of bit 8) under the
   derivation write lock. A lookup does not read it; a lookup's compare-and-swap that loses to its
   change is one of its tries.
@@ -1078,27 +1079,28 @@ whether the count holds anything beyond its own slot with `SYS_CAP_INFO`'s `CAP_
 ([syscalls.md](syscalls.md#sys_cap_info-36) § `SYS_CAP_INFO`).
 
 A Memory object also counts, apart from its reference count, the capability slots that name it
-(`MemoryObject::slot_count`): `SlotPermit::fill`, the one fill every insert goes through, raises
-it, and `CSpace::free_slot` and a dying `CSpace`'s object drop (§ Teardown) lower it. A slot that
-names an existing object is filled, and an occupied slot freed, only under the derivation lock
-(§ Global Derivation Lock), so the count is exact for a holder of that lock; the dying `CSpace`'s
-drop runs outside it but only lowers the count. `SYS_MEMORY_SPLIT` and `SYS_MEMORY_MERGE` read it
-to refuse an object another slot names
+(`MemoryObject::slot_count`): `SlotPermit::fill`, the one fill every insert goes through, raises it,
+and `CSpace::free_slot`, a burial (§ Unfinished Revokes) and a dying `CSpace`'s object drop (§
+Teardown) lower it, once for each slot. A slot that names an existing object is filled, and an
+occupied slot freed or buried, only under the derivation lock (§ Global Derivation Lock), so the
+count is exact for a holder of that lock; the dying `CSpace`'s drop runs outside it but only lowers
+the count. `SYS_MEMORY_SPLIT` and `SYS_MEMORY_MERGE` read it to refuse an object another slot names
 ([syscalls.md](syscalls.md#sys_memory_split-33) § `SYS_MEMORY_SPLIT`).
 
 An Endpoint counts the slots that name it with the Receive right (`EndpointState::receivers`)
-through the same hooks: `SlotPermit::fill` calls `note_slot_filled`, and `CSpace::free_slot` and a
-dying `CSpace`'s object drop call `note_slot_released`, each of which dispatches on the slot's tag
-and rights (a Memory slot to `slot_count`, an Endpoint slot with the Receive right to `receivers`).
-A slot without the Receive right and a fault-handler binding are not counted, and a wait-set
-membership is no reference at all. Where a release leaves the count at zero, the endpoint's queued
-callers and parked receivers are released before the reference goes, by `end_receives` or, for a
-capability that had been sent, by the reaper ([§ Reaper](#reaper)). `CSpace::free_slot` returns the
-slot's reference as a `FreedRef` (`cap/freed_ref.rs`), which carries the capability's origin and
-what the free owes the endpoint: the end of the receives, when one may wait that came through the
-capability, and the release of every waiter, when it was the last with the Receive right. Any other
-freed capability costs one test ([§ Receives Through a Capability](#receives-through-a-capability);
-[ipc-internals.md](ipc-internals.md) § Wait Queues, Interrupt drain).
+through the same hooks: `SlotPermit::fill` calls `note_slot_filled`, and `CSpace::free_slot`, a
+burial and a dying `CSpace`'s object drop call `note_slot_released` (`CapabilitySlot::uncount`),
+each of which dispatches on the slot's tag and rights (a Memory slot to `slot_count`, an Endpoint
+slot with the Receive right to `receivers`). A slot without the Receive right and a fault-handler
+binding are not counted, and a wait-set membership is no reference at all. Where a release leaves
+the count at zero, the endpoint's queued callers and parked receivers are released before the
+reference goes, by `end_receives` or, for a capability that had been sent, by the reaper ([§
+Reaper](#reaper)). `CSpace::free_slot` returns the slot's reference as a `FreedRef`
+(`cap/freed_ref.rs`), which carries the capability's origin and what the free owes the endpoint: the
+end of the receives, when one may wait that came through the capability, and the release of every
+waiter, when it was the last with the Receive right. Any other freed capability costs one test ([§
+Receives Through a Capability](#receives-through-a-capability); [ipc-internals.md](ipc-internals.md)
+§ Wait Queues, Interrupt drain).
 
 The count is the low 31 bits of the 32-bit word and cannot wrap; bit 31 is `REF_OBSERVED`, set while
 a sole-reference observer is bound (§ Sole-Reference Observers), and every reader masks it
@@ -1784,13 +1786,17 @@ listed, the payment is one load.
 
 **Burial.** The deriving thread frees nothing: the release of a freed slot's reference can end an
 endpoint's receives or be an object's last, and that work is not the deriver's. It *buries* the
-slot. In its own hold it splices the slot out, closes it to lookups, writes the burial's number over
-its badge, and puts it at the end of the **grave**, the kernel's one list of buried slots, linked
-through their `deriv_prev` and `deriv_next`. From then on no handle names the slot; a delete of it
-succeeds, as of a freed one, and any other use answers `InvalidCapability`. It still counts as used
-in its `CSpace` and keeps its reference until it is *exhumed*: freed, and its reference released,
-oldest first. A revoke whose tree is empty exhumes with what is left of its batch, and the reaper
-exhumes a few slots a step, so no slot waits for a revoker that never calls again.
+slot. In its own hold it splices the slot out, takes it off the count its object keeps of the slots
+that name it, if it keeps one, closes it to lookups, writes the burial's number over its badge, and
+puts it at the end of the **grave**, the kernel's one list of buried slots, linked through their
+`deriv_prev` and `deriv_next`. From then on no handle resolves to the slot, and any use of it but a
+delete answers `InvalidCapability`. It still counts as used in its `CSpace` and keeps its reference
+until it is *exhumed*: freed, and its reference released, oldest first. A revoke whose tree is empty
+exhumes with what is left of its batch, and the reaper exhumes a few slots a step, so no slot waits
+for a revoker that never calls again. A delete of a buried slot's handle exhumes that slot in its
+own hold and releases the reference as any delete does, since it too promises that what was made
+through the capability is gone; the one it leaves to the reaper is the running thread's own `Thread`
+object.
 
 **The entries.** A `CSpace` has `UNFINISHED_ROOTS` (16) entries (`Unfinished`), each a slot of its
 own whose revoke has not ended, marked by the listed bit of its header word; the first call that
@@ -1815,14 +1821,16 @@ bring about.
 **What the answer waits for.** A burial or another revoke can have taken a capability from below the
 root whose mapping is still being withdrawn. The revoke therefore ends only once every slot buried
 before its tree was empty is exhumed, which its waiting entry records, so that later burials do not
-hold it back, and once every release under way in its last hold is over (`Releases`). The releases
-of revokes and of the reaper's exhumations are counted in two counts in turn. One that begins counts
-in the count of the present phase, and the phase advances only when the other count is zero, so two
-advances after an instant every release that was under way at it is over, however many have begun
-since. The wait is outside the lock, with interrupt windows, in which the CPU answers the TLB
-shootdowns those releases can wait for. Each release is one batch's and keeps its CPU (interrupts
-masked, or preemption disabled in the reaper), so the wait is at most the rest of one batch's
-release on each other CPU.
+hold it back, and once every release under way in its last hold is over (`Releases`). A delete that
+finds its slot empty waits for the releases then under way too, since one can be that of its
+capability. The releases of revokes, of the reaper's exhumations, and of the device capabilities
+that a delete or the teardown of a `CSpace` frees are counted in two counts in turn. One that begins
+counts in the count of the present phase, and the phase advances only when the other count is zero,
+so two advances after an instant every release that was under way at it is over, however many have
+begun since. The wait is outside the lock, with interrupt windows, in which the CPU answers the TLB
+shootdowns those releases can wait for. Each release is one batch's at most and keeps its CPU
+(interrupts masked, or preemption disabled in the reaper), so the wait is at most the rest of one
+batch's release on each other CPU.
 
 ### Teardown Drain
 
@@ -1854,9 +1862,9 @@ The device capabilities go first (`next_device_slot`, `free_device_slot`), each 
 takes no lock and freed under one hold, because their teardown ends mappings and bindings that a
 revoke above the slot promises are gone when it returns. Until such a slot's hold the capability is
 in the forest, where a revoke reaches and frees it; from the hold on its object is torn down with no
-other thread able to run on the CPU between, so a revoke that no longer finds the slot runs beside
-the same short stretch it runs beside when another CPU deletes the capability. A `CSpace` that waits
-for the reaper has every slot in the forest still.
+other thread able to run on the CPU between, and the release is counted as a delete's is ([§
+Unfinished Revokes](#unfinished-revokes)), so a revoke that no longer finds the slot waits until it
+is over. A `CSpace` that waits for the reaper has every slot in the forest still.
 
 Every splice leaves the forest consistent, so the drain releases the derivation lock between holds,
 taking the interrupts pending on its CPU there or pausing ([§ Global Derivation

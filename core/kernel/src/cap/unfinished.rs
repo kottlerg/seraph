@@ -21,14 +21,17 @@
 //! receives, or be an object's last, and that work is not the deriver's. It
 //! *buries* the slot: takes it out of the derivation tree, closes it to lookups,
 //! and puts it at the end of the [`Grave`], the one list of buried slots, which
-//! runs through their derivation links. The slot keeps its reference and stays
-//! taken until a revoke or the reaper *exhumes* it ([`exhume`]): frees it and
-//! releases the reference.
+//! runs through their derivation links. The slot counts no more on an object that
+//! counts the slots that name it, but it keeps its reference and stays taken until
+//! a revoke or the reaper *exhumes* it ([`exhume`]): frees it and releases the
+//! reference. A delete of its handle does so too, for that slot.
 //!
 //! A revoke promises that the mappings and bindings made below its capability
 //! are gone when it answers that it has ended. So it ends only once every slot
 //! buried before its tree was empty has been exhumed, by whichever CPU, and once
-//! every release that was under way then is over ([`Releases`]).
+//! every release that was under way then is over ([`Releases`]). A delete that
+//! finds its capability gone waits for those too, since it promises the same of
+//! that capability.
 //!
 //! ## Which revokes are listed
 //!
@@ -207,14 +210,14 @@ pub fn unlist(cs: &CSpace, index: NonZeroU32, slot: &CapabilitySlot)
 }
 
 /// The buried slots, oldest first, on one list through their previous and next
-/// links, which name nothing at its ends. A slot's badge holds the number of
-/// its burial.
+/// links, which name nothing at its ends. Each slot holds the number of its
+/// burial.
 struct Grave
 {
     first: SlotLink,
     last: SlotLink,
-    /// The burials so far, so the number of the last one: from 1, and in 64 bits
-    /// never back at a number it had.
+    /// The burials so far, so the number of the last one: from 1, and in the 63
+    /// bits a slot holds never back at a number it had.
     burials: AtomicU64,
 }
 
@@ -266,8 +269,8 @@ unsafe fn unbury(slot: &CapabilitySlot)
 }
 
 /// Take `slot`, the occupied slot `node` names in `cs`, off every list a slot can
-/// be on, for the teardown of its `CSpace`: the derivation tree, its children
-/// taking its place, or the grave, and the unfinished revokes.
+/// be on, for its delete or the teardown of its `CSpace`: the derivation tree,
+/// its children taking its place, or the grave, and the unfinished revokes.
 ///
 /// # Safety
 /// The caller holds `DERIVATION_LOCK`.
@@ -280,8 +283,7 @@ pub unsafe fn withdraw(node: SlotId, cs: &CSpace, slot: &CapabilitySlot)
         return;
     }
     unlist(cs, node.index, slot);
-    // A child list with a dead end is dropped and logged, and the teardown goes
-    // on.
+    // A child list with a dead end is dropped and logged, and the caller goes on.
     // SAFETY: contract.
     let _ = unsafe { splice_out(node, slot) };
 }
@@ -366,7 +368,7 @@ pub unsafe fn exhume(batch: &mut Batch<'_>, until: u64) -> bool
             .first
             .get()
             .and_then(|id| Some((id, unsafe { resolve_in(id) }?)))
-            .filter(|(_, (_, slot))| slot.badge() <= until);
+            .filter(|(_, (_, slot))| slot.burial() <= until);
         let Some((id, (cs, slot))) = oldest
         else
         {
@@ -455,7 +457,9 @@ pub unsafe fn settle(
     Turn::More
 }
 
-/// The batches of freed references whose release is under way.
+/// The batches of freed references whose release is under way: those of revokes
+/// and of the reaper's exhumations, and a device capability's that a delete or the
+/// teardown of its `CSpace` freed.
 ///
 /// The reference of a slot is released after the lock's hold that freed it, so
 /// a revoke that finds its tree empty waits for the releases then under way:
@@ -631,6 +635,83 @@ pub(super) mod tests
         (batch.freed().count(), turn)
     }
 
+    // Defect guarded: a buried slot that its object still counts, so that a receive
+    // whose capability was the endpoint's last is told that another is left, and a
+    // split of a Memory object that one handle names is refused; and an exhumation
+    // that counts the slot off again, or forgets that it was the endpoint's last,
+    // whose callers would then wait for ever.
+    #[test]
+    fn a_burial_takes_its_slot_off_the_objects_count_once()
+    {
+        use crate::cap::cspace::tests::dummy_object;
+        use crate::cap::freed_ref::{FreedRef, Receives};
+        use crate::cap::object::{EndpointObject, KernelObjectHeader, MemoryObject, ObjectType};
+        use crate::cap::slot::{CapTag, EpRights, MemRights};
+        use crate::cap::slot_header::Origin;
+        use crate::ipc::endpoint::EndpointState;
+        use core::ptr::NonNull;
+
+        const ID: CSpaceId = 3907;
+        let _alone = alone();
+        let cs = mk_registered_cspace(ID);
+        // SAFETY: a leaked, registered test CSpace.
+        let space = unsafe { &*cs };
+        let state: &EndpointState = Box::leak(Box::new(EndpointState::new()));
+        let endpoint = NonNull::from(Box::leak(Box::new(EndpointObject {
+            header: KernelObjectHeader::new(ObjectType::Endpoint),
+            state: core::ptr::from_ref(state).cast_mut(),
+            deferred_next: core::ptr::null_mut(),
+        })))
+        .cast::<KernelObjectHeader>();
+        let memory = dummy_object();
+        // SAFETY: a leaked MemoryObject.
+        let alone_named = || unsafe { memory.cast::<MemoryObject>().as_ref() }.named_by_one_slot();
+
+        let root = occupy(cs, ID);
+        let fill = |tag, rights, object| {
+            let index = space.insert_cap(tag, rights, 0, object).expect("insert");
+            SlotId::current(ID, index)
+        };
+        let _kept = fill(CapTag::Memory, MemRights::MAP.erase(), memory);
+        let received = fill(CapTag::Endpoint, EpRights::RECEIVE.erase(), endpoint);
+        let shared = fill(CapTag::Memory, MemRights::MAP.erase(), memory);
+        for child in [received, shared, occupy(cs, ID)]
+        {
+            // SAFETY: DERIVATION_LOCK held; both slots are live.
+            assert!(held(|| unsafe { link_child(root, child) }));
+        }
+        assert_eq!(
+            call(cs, root, 1),
+            (1, Turn::More),
+            "the last linked is freed"
+        );
+        assert!(state.has_receiver() && !alone_named());
+
+        // SAFETY: DERIVATION_LOCK held.
+        assert!(held(|| unsafe { pay() }));
+        assert!(!open(received) && !open(shared), "both are buried");
+        assert!(!state.has_receiver(), "no receiver is left at the burial");
+        assert!(alone_named(), "one handle names the Memory object");
+
+        let mut entries = [None; MAX_REVOKE_EDITS];
+        let mut batch = Batch::new(&mut entries);
+        // SAFETY: DERIVATION_LOCK held.
+        assert!(held(|| unsafe { exhume(&mut batch, all_burials()) }));
+        let last = Receives {
+            used: false,
+            last: true,
+        };
+        let freed: Vec<FreedRef> = batch.freed().collect();
+        let released = |object, receives| FreedRef::new(object, receives, Origin::Own);
+        assert_eq!(freed.len(), 2);
+        assert!(freed.contains(&released(endpoint, last)));
+        assert!(freed.contains(&released(memory, Receives::default())));
+        assert_eq!(state.receivers.load(Ordering::Relaxed), 0);
+        assert!(alone_named(), "the exhumation counts nothing off");
+        assert_eq!(call(cs, root, 1), (0, Turn::Last));
+        crate::cap::unregister_cspace(ID);
+    }
+
     /// Derive from `parent` into `cs` as the syscall does: pay, then link while
     /// the parent is still there.
     fn derive(cs: *mut CSpace, id: CSpaceId, parent: SlotId) -> Option<SlotId>
@@ -747,7 +828,7 @@ pub(super) mod tests
             let oldest = held(|| {
                 GRAVE.first.get().map(|id| {
                     // SAFETY: DERIVATION_LOCK held.
-                    unsafe { resolve_slot(id) }.expect("buried").badge()
+                    unsafe { resolve_slot(id) }.expect("buried").burial()
                 })
             });
             assert!(oldest.is_none_or(|number| number > until));

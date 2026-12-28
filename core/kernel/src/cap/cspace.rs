@@ -1177,9 +1177,28 @@ impl CSpace
     /// and an empty slot, so no object is reached through either.
     pub fn live_slot(&self, handle: u64) -> Option<(NonZeroU32, &CapabilitySlot)>
     {
+        self.slot_if(handle, HeaderWord::resolves)
+    }
+
+    /// [`Self::live_slot`], a buried slot included: the slot `handle` names while
+    /// it is occupied and of the handle's generation. For the delete, which
+    /// frees a buried slot too.
+    pub fn occupied_slot(&self, handle: u64) -> Option<(NonZeroU32, &CapabilitySlot)>
+    {
+        self.slot_if(handle, HeaderWord::live)
+    }
+
+    /// The slot at `handle`'s index, with the index, when `admits` says of its
+    /// word that a handle of this generation names it.
+    fn slot_if(
+        &self,
+        handle: u64,
+        admits: impl FnOnce(HeaderWord, u32) -> bool,
+    ) -> Option<(NonZeroU32, &CapabilitySlot)>
+    {
         let index = syscall::cap_handle_index(handle);
         let slot = self.slot(index)?;
-        let live = nospec::mask_if(slot.word().resolves(syscall::cap_handle_gen(handle)));
+        let live = nospec::mask_if(admits(slot.word(), syscall::cap_handle_gen(handle)));
         let named = nospec::select_ptr(live, core::ptr::from_ref(slot).cast_mut(), empty_slot());
         // SAFETY: `named` is `slot`, or the first slot of the static
         // `SENTINEL_LEAF`; both live as long as this borrow, and a slot is
@@ -1271,14 +1290,7 @@ impl CSpace
         }
         // Uncounted before the slot closes: a receive reads the two in the
         // other order (core/kernel/src/ipc/recv_park/mod.rs § Ordering).
-        let released = slot.object().map(|object| {
-            // SAFETY: an occupied slot holds a reference on its object, so the
-            // object it names is live, of the type its tag names, and its fill
-            // counted it.
-            let last =
-                unsafe { super::object::note_slot_released(word.tag(), word.rights(), object) };
-            (object, last)
-        });
+        let released = slot.object().map(|object| (object, slot.uncount()));
         // Its revoke goes with it.
         if word.listed()
         {

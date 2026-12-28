@@ -901,7 +901,9 @@ struct DeleteTarget<'a>
 
 /// Resolve `SYS_CAP_DELETE`'s target under `DERIVATION_LOCK`: the slot and
 /// its object, or the syscall's early result, `Ok(0)` for
-/// an idempotent Null slot, else the rejecting error.
+/// an idempotent Null slot, else the rejecting error. The slot can be one a
+/// derive buried for a revoke (`cap::unfinished`): its capability is gone, but
+/// what was made through it is there until the slot is freed.
 ///
 /// The caller holds the `DERIVATION_LOCK` write lock, under which the slot
 /// stays as it was found.
@@ -911,19 +913,18 @@ fn resolve_delete_target(
     slot_handle: u64,
 ) -> Result<DeleteTarget<'_>, Result<u64, SyscallError>>
 {
-    let Some((index, slot)) = cs.live_slot(slot_handle)
+    let Some((index, slot)) = cs.occupied_slot(slot_handle)
     else
     {
         // A Null slot, empty on entry or cleared by a concurrent delete or
-        // revoke, is a success, and so is one whose capability a derive buried
-        // for a revoke, which is gone and waits for its free. A stale handle to
-        // a recycled slot (#349) is not: it must not succeed against the
-        // unrelated capability now at the index.
+        // revoke, is a success. A stale handle to a recycled slot (#349) is
+        // not: it must not succeed against the unrelated capability now at the
+        // index.
         let slot = cs
             .slot(syscall::cap_handle_index(slot_handle))
             .ok_or(Err(SyscallError::InvalidCapability))?;
         return Err(
-            if slot.is_null() || slot.word().live(syscall::cap_handle_gen(slot_handle))
+            if slot.is_null()
             {
                 Ok(0)
             }
@@ -953,7 +954,10 @@ fn resolve_delete_target(
 /// derived from the capability; the concurrency contract and the refusals are
 /// specified in `core/kernel/docs/syscalls.md` § `SYS_CAP_DELETE`.
 ///
-/// Idempotent: deleting a Null slot returns success.
+/// Idempotent: deleting a Null slot returns success. Whoever freed it can still
+/// be releasing its reference, so the call returns only when the releases then
+/// under way are over: no mapping or binding made through a deleted capability is
+/// left, whoever freed the slot.
 ///
 /// The delete of the caller's own last capability to a `CSpace` or an address
 /// space tears the object down, for a time whoever filled it chose, and ends its
@@ -967,6 +971,7 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<super::Progress, SyscallError>
 {
     use super::Progress;
     use crate::cap::object::teardown::Deleted;
+    use crate::cap::unfinished::RELEASES;
     let slot_handle = tf.arg(0);
     let slot_idx = syscall::cap_handle_index(slot_handle);
 
@@ -1002,11 +1007,14 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<super::Progress, SyscallError>
         Ok(target) => target,
         Err(early) =>
         {
+            let others = RELEASES.others();
             crate::cap::DERIVATION_LOCK.write_unlock();
             // SAFETY: tcb is the running thread's.
             if !unsafe { &(*tcb).owed_delete }.owes(slot_handle)
             {
-                return early.map(|_| Progress::Done);
+                early?;
+                RELEASES.wait(others);
+                return Ok(Progress::Done);
             }
             // The freed slot's handle: an entry of this call before this one
             // freed it.
@@ -1041,19 +1049,27 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<super::Progress, SyscallError>
         core::ptr::eq(obj_tcb, tcb)
     }
     {
+        let buried = target.slot.word().closing();
         crate::cap::DERIVATION_LOCK.write_unlock();
+        if buried
+        {
+            // The capability is gone, and its free is left to the reaper, which
+            // can tear this thread down.
+            return Ok(Progress::Done);
+        }
         // After the hold: the console's lock is a queue.
         log_self_cap_delete_refused(tcb, slot_idx);
         return Err(SyscallError::InvalidState);
     }
 
     let node = crate::cap::slot::SlotId::current(cs.id(), target.index);
-    // A child list with a dead end (corruption) is dropped and logged; the
-    // delete goes on.
-    // SAFETY: DERIVATION_LOCK held; target.slot is the live slot node names.
-    let _ = unsafe { crate::cap::derivation::splice_out(node, target.slot) };
+    // SAFETY: DERIVATION_LOCK held; target.slot is the occupied slot node names.
+    unsafe { crate::cap::unfinished::withdraw(node, cs, target.slot) };
 
-    // DERIVATION_LOCK is held, and the slot was found live under this hold.
+    // A revoke that ends meanwhile, or another delete of the handle, waits until
+    // the mappings and bindings made through the capability are gone.
+    let releasing = crate::cap::drain::names_device(target.slot).then(|| RELEASES.begin());
+    // DERIVATION_LOCK is held, and the slot was found occupied under this hold.
     let freed = cs.free_found(target.index, target.slot);
 
     crate::cap::DERIVATION_LOCK.write_unlock();
@@ -1075,6 +1091,7 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<super::Progress, SyscallError>
             super::long_call::stops_after_batch,
         )
     };
+    drop(releasing);
     Ok(match deleted
     {
         Deleted::Done => Progress::Done,
@@ -1094,10 +1111,10 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<super::Progress, SyscallError>
 ///
 /// Answers 0 once nothing is left below the target and every reference that
 /// revokes, and the derives that paid towards them, took from below it is
-/// released, whichever CPU released it, so that no mapping or binding made
-/// through one of those is left. A capability that a delete on another CPU took
-/// out, or that a syscall there still uses, is released when that call ends,
-/// which can be just after.
+/// released, whichever CPU released it, and that of every device capability a
+/// delete or a teardown took, so that no mapping or binding made through one of
+/// those is left. An object that a syscall on another CPU still uses goes when
+/// that is done with it, which can be just after.
 ///
 /// # Errors
 ///

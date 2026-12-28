@@ -40,8 +40,8 @@ use super::{
     ARENA_BATCH_PAGES, AddressSpaceObject, ArenaPage, CSpaceKernelObject, CascadeStack,
     DonationRecord, HolesCell, KernelObjectHeader, LastRef, MemoryObject, ObjectType, PagePool,
     RECORDS_PER_PAGE, RELEASE_BATCH_LEAVES, RecordPage, ancestor_group, block_page, donation_key,
-    free_object, interrupt_window, log_self_teardown, note_slot_released, pool_lock, pool_unlock,
-    release_freed, release_observer_batch, release_source_waiters, retype_place, source_bytes,
+    free_object, interrupt_window, log_self_teardown, pool_lock, pool_unlock, release_freed,
+    release_observer_batch, release_source_waiters, retype_place, source_bytes,
 };
 use crate::cap::PAGE_BYTES;
 use crate::cap::cspace::{CSpace, L2_SIZE};
@@ -569,10 +569,7 @@ impl Kernel
         let object = slot.object()?;
         // The slot stops naming its object here, as a freed slot does in
         // `CSpace::free_slot`.
-        // SAFETY: a live object, until its reference is released below, with the
-        // tag and rights of the slot that names it; it is uncounted while live
-        // and once, as its fill counted it.
-        let last = unsafe { note_slot_released(word.tag(), word.rights(), object) };
+        let last = slot.uncount();
         if last
         {
             if word.origin() == Origin::Own
@@ -710,8 +707,8 @@ impl Steps for Kernel
     // The mappings and bindings made through an Mmio, IoPort or Interrupt
     // capability end before the capability leaves the reach of a revoke for
     // good, as a delete ends them: each such slot is freed by itself and its
-    // object torn down in the same step, which runs with preemption disabled, so
-    // the teardown is over within what a revoke beside a delete can see. Until
+    // object torn down in the same step, which runs with preemption disabled and is
+    // counted (`cap::unfinished`), so a revoke that finds it gone waits for it. Until
     // its turn the slot stays in the forest, so a revoke of an ancestor reaches
     // it however long this `CSpace` waits for its next step.
     fn free_device_slot(&mut self, cspace: Object) -> Step
@@ -745,12 +742,13 @@ impl Steps for Kernel
                 // SAFETY: closed above and still registered; `index` is the
                 // scan's; no lock is held.
                 let freed = unsafe { crate::cap::drain::free_device_slot(dying, id, epoch, index) };
-                if let Some(freed) = freed
+                if let Some((freed, releasing)) = freed
                 {
                     // As a sent one's: what the object's own teardown leaves
                     // unreferenced is not torn down in this step.
                     // SAFETY: the freed slot's reference; no lock is held.
                     unsafe { release_freed(freed.as_sent()) };
+                    drop(releasing);
                 }
             }
         }

@@ -33,6 +33,10 @@ use super::object::KernelObjectHeader;
 use super::slot_header::{HeaderWord, Origin, SlotHeader};
 use crate::arch::nospec;
 
+/// The bit of a buried slot's badge that says that the slot was its endpoint's
+/// last with the Receive right ([`CapabilitySlot::bury`]).
+const BURIED_LAST: u64 = 1 << 63;
+
 // ── Identifiers ───────────────────────────────────────────────────────────────
 
 /// Unique identifier for a capability space.
@@ -888,15 +892,45 @@ impl CapabilitySlot
 
     /// Close this occupied slot, which the caller took out of the derivation
     /// tree, until it is freed: no lookup resolves it any more, and it keeps its
-    /// reference. Its badge, which nothing reads from now on, holds `number`
-    /// (`cap::unfinished`).
+    /// reference. Its badge, which nothing else reads from now on, holds
+    /// `number` ([`burial`](Self::burial)) and what [`uncount`](Self::uncount)
+    /// answered, which its free answers again.
     ///
     /// Called under `DERIVATION_LOCK`. Waits as [`free`](Self::free) does.
     pub(super) fn bury(&self, number: u64)
     {
+        // Before the close, as every free (core/kernel/src/ipc/recv_park/mod.rs
+        // § Ordering).
+        let last = if self.uncount() { BURIED_LAST } else { 0 };
         self.header.close();
         self.header.wait_drained();
-        self.badge.store(number, Ordering::Relaxed);
+        self.badge.store(number | last, Ordering::Relaxed);
+    }
+
+    /// The number of this buried slot's burial (`cap::unfinished`).
+    pub(super) fn burial(&self) -> u64
+    {
+        self.badge() & !BURIED_LAST
+    }
+
+    /// Take this occupied slot, whose capability goes, off the count its object
+    /// keeps of the slots that name it, if it keeps one, and return whether it
+    /// was the last with the Receive right on an endpoint
+    /// ([`note_slot_released`](super::object::note_slot_released)). A buried
+    /// slot's burial took it off: the answer is the one it got.
+    pub(super) fn uncount(&self) -> bool
+    {
+        let word = self.word();
+        if word.closing()
+        {
+            return self.badge() & BURIED_LAST != 0;
+        }
+        self.object().is_some_and(|object| {
+            // SAFETY: an occupied slot holds a reference on its object, so the
+            // object it names is live, of the type its tag names, and its fill
+            // counted it.
+            unsafe { super::object::note_slot_released(word.tag(), word.rights(), object) }
+        })
     }
 
     // ── Free and the recycled stack's link ────────────────────────────────────

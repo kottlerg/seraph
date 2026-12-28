@@ -373,14 +373,14 @@ fifth is refused with `QuotaExceeded`, and a holder that needs the region in mor
 capability. When the capability goes — deleted, or revoked through an ancestor — its object is freed
 and every mapping made through it is unmapped, with TLB shootdown, before the delete returns or the
 revoke reports that nothing is left (see [Revocation](#revocation)), unless a syscall on another CPU
-still uses the object or another call is deleting the capability just then, in which case that call
-unmaps them before it ends. A page the address space has since remapped to other memory is left
-alone. The revoked capability itself is preserved (see [Revocation](#revocation)), so mappings made
-through it remain. Each recorded mapping holds a reference on its address space, so an address space
-an Mmio capability's object has mapped into outlives its own last capability until that Mmio object
-is freed. A derivation's object is funded by the `CSpace` that receives it, so a range's derivations
-are bounded only by the memory their holders donate (and the lineage count's encoding, 2^31 - 1 live
-objects, past which a derivation returns `QuotaExceeded`).
+still uses the object just then, in which case that call unmaps them before it ends. A page the
+address space has since remapped to other memory is left alone. The revoked capability itself is
+preserved (see [Revocation](#revocation)), so mappings made through it remain. Each recorded mapping
+holds a reference on its address space, so an address space an Mmio capability's object has mapped
+into outlives its own last capability until that Mmio object is freed. A derivation's object is
+funded by the `CSpace` that receives it, so a range's derivations are bounded only by the memory
+their holders donate (and the lineage count's encoding, 2^31 - 1 live objects, past which a
+derivation returns `QuotaExceeded`).
 
 Any holder of an ancestor capability, in any process, can withdraw a mapping this way, so
 the soundness obligation sits on the mapper: the userspace `mmio_map` wrapper is `unsafe`, and
@@ -462,8 +462,8 @@ permission bitmap from the bindings that remain, so a port another live binding 
 permitted. Before the delete returns or the revoke reports that nothing is left, every CPU's TSS
 bitmap is invalidated, so a bound thread running on another CPU reloads its current bitmap at its
 next port access and a withdrawn port faults. As for Mmio, a syscall on another CPU that still uses
-the object, or deletes the capability just then, withdraws its bindings before it ends. The revoked
-capability itself is preserved (see [Revocation](#revocation)), so bindings made through it remain.
+the object just then withdraws its bindings before it ends. The revoked capability itself is
+preserved (see [Revocation](#revocation)), so bindings made through it remain.
 
 ### SbiControl (RISC-V only)
 

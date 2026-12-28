@@ -381,7 +381,10 @@ enum Role
         t: usize
     },
     /// The free of `cap`, the last Receive capability on `ep`, the drain of
-    /// `ep`, and its dealloc after when `dealloc`.
+    /// `ep`, and its dealloc after when `dealloc`. A burial of `cap` is the
+    /// same two writes, with any number of the others' steps before the drain:
+    /// the drain is then another CPU's, which reads both, since the derivation
+    /// lock passes between them.
     Drain
     {
         ep: usize,

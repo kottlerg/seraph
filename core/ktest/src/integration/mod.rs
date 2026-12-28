@@ -67,6 +67,7 @@ pub mod mem_unmap_preempt;
 pub mod memory_lifecycle;
 pub mod memory_zero_held;
 pub mod memory_zero_preempt;
+pub mod mmio_buried_delete;
 pub mod mmio_mappings_bounded;
 pub mod mmio_revoke_unmaps;
 pub mod multi_caller_ipc_fifo;
@@ -236,6 +237,10 @@ pub fn run_all(ctx: &TestContext)
     run_integration_test!(
         "integration::mmio_mappings_bounded",
         mmio_mappings_bounded::run(ctx)
+    );
+    run_integration_test!(
+        "integration::mmio_buried_delete",
+        mmio_buried_delete::run(ctx)
     );
     run_integration_test!(
         "integration::range_copy_lineage",

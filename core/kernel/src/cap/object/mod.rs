@@ -521,10 +521,10 @@ pub struct MemoryObject
     pub lock: AtomicU32,
     /// Number of capability slots, in every `CSpace`, that name this object:
     /// raised when a slot is filled with it ([`MemoryObject::note_slot_filled`])
-    /// and lowered when such a slot is freed or its dying `CSpace` releases it
+    /// and lowered when such a slot is freed or buried or its dying `CSpace` releases it
     /// ([`MemoryObject::note_slot_released`]). Unlike `header.ref_count` it
     /// counts no retype lease, donation, or syscall pin. A slot that names an
-    /// existing object is filled, and an occupied slot freed, only under
+    /// existing object is filled, and an occupied slot freed or buried, only under
     /// `DERIVATION_LOCK` for writing (core/kernel/docs/capability-internals.md
     /// § Global Derivation Lock), so a reader holding that lock sees a count
     /// no other path can raise; a dying `CSpace`'s release, the one decrement
@@ -564,8 +564,8 @@ pub unsafe fn note_slot_filled(
 }
 
 /// Uncount a capability slot that names `object` under `tag` and `rights`
-/// and is being freed (`CSpace::free_slot`) or released by its dying
-/// `CSpace` (`dealloc_object(CSpaceObj)`), on the counts
+/// and is being freed (`CSpace::free_slot`), buried (`cap::unfinished`) or
+/// released by its dying `CSpace` (`dealloc_object(CSpaceObj)`), on the counts
 /// [`note_slot_filled`] raised. Returns whether it was the last slot with the
 /// Receive right on an endpoint, whose waiters no thread can serve from now on.
 /// The reference the slot held stays the caller's to release.
@@ -636,7 +636,7 @@ impl MemoryObject
     }
 
     /// Uncount a capability slot that named the Memory object `object` and is
-    /// being freed, or whose dying `CSpace` releases it
+    /// being freed or buried, or whose dying `CSpace` releases it
     /// ([`MemoryObject::slot_count`]).
     ///
     /// # Safety

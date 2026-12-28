@@ -561,13 +561,14 @@ impl SlotHeader
         );
     }
 
-    /// Close the slot to new lookups, for a free; returns the word before.
+    /// Close the slot to new lookups, for a free or a burial; returns the word
+    /// before.
     /// A lookup whose entry follows this in the word's order fails its
     /// compare and finds the slot closing.
     ///
     /// Release: a receive that reads its capability's word closing, or a later
-    /// one, then reads the endpoint's count of Receive capabilities as this
-    /// free lowered it, before the close (`core/kernel/src/ipc/recv_park/mod.rs`
+    /// one, then reads the endpoint's count of Receive capabilities as the
+    /// free or burial lowered it, before the close (`core/kernel/src/ipc/recv_park/mod.rs`
     /// § Ordering). Acquire: a free that finds the use cleared comes after the
     /// drain that let [`Self::end_use`] clear it.
     pub fn close(&self) -> HeaderWord

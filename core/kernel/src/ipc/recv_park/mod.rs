@@ -82,7 +82,9 @@
 //! the receive loads the header, then the count ([`Refusal::of`]). A load that
 //! reads the header closed, or any later word of it, is an acquire of that
 //! close, so the load of the count reads the decrement: a receive whose
-//! capability was the last answers `NoReceiver`, never `Interrupted`.
+//! capability was the last answers `NoReceiver`, never `Interrupted`. A burial
+//! (`cap::slot::CapabilitySlot::bury`) makes the same two writes in the same
+//! order, and leaves the drain to whoever frees the slot.
 //!
 //! Only the owning CPU writes a slot's queue and receiver words and a record's
 //! stamp, with interrupts off, so none of its own accesses interleave. Any CPU

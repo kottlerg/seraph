@@ -67,15 +67,16 @@ only when it queues, end the state at byte 79. Every CPU's hint is at byte 80 or
 line. `SYS_CAP_CREATE` zeroes the hints.
 
 `receivers` is raised when a slot with the Receive right on the endpoint is filled and lowered when
-one is freed or its dying CSpace releases it (`note_receiver_filled` and `note_receiver_released`,
-called from the generic slot hooks `note_slot_filled` and `note_slot_released` that a slot's fill
-and free call; see [capability-internals.md](capability-internals.md)). Increments are `AcqRel`,
-decrements `SeqCst`, the read (`has_receiver`) `Acquire`. Zero is final: a slot with the Receive
-right is filled only from another one (a derive or move) or at creation, so once none is left no
-thread can receive on the endpoint again. A fault-handler binding holds a reference to the endpoint,
-not a capability slot, and is not counted; a wait-set membership holds neither. The endpoint keeps
-no state field: the pseudo-code below tests the queues directly (a waiting receiver is a non-empty
-receive queue, a waiting sender a non-empty send queue).
+one is freed or buried or its dying CSpace releases it (`note_receiver_filled` and
+`note_receiver_released`, called from the generic slot hooks `note_slot_filled` and
+`note_slot_released` that a slot's fill and free call; see
+[capability-internals.md](capability-internals.md)). Increments are `AcqRel`, decrements `SeqCst`,
+the read (`has_receiver`) `Acquire`. Zero is final: a slot with the Receive right is filled only
+from another one (a derive or move) or at creation, so once none is left no thread can receive on
+the endpoint again. A fault-handler binding holds a reference to the endpoint, not a capability
+slot, and is not counted; a wait-set membership holds neither. The endpoint keeps no state field:
+the pseudo-code below tests the queues directly (a waiting receiver is a non-empty receive queue, a
+waiting sender a non-empty send queue).
 
 ### Wait Queues
 
@@ -200,17 +201,20 @@ one reads the free. The free takes no endpoint lock, so such a hold can also mee
 free lowers `receivers`, then closes the header with Release, and the receive loads the header, then
 the count (`Refusal::of`): a load that reads the capability gone acquires that close, so the count
 it reads next is the one the free lowered. A receive whose capability was the last therefore returns
-`NoReceiver`, and `Interrupted` only while another was left. The model in `ipc/recv_park/model.rs`
-runs every interleaving of a park, an eviction, a local and a locked call, a removal, the free of a
-receiver's capability with its interrupt drain, two such drains at once, and the last receiver's
-drain and dealloc, over the slots' real claim words, under x86-64's store buffering, and checks that
-each episode is claimed once and only for its endpoint, that no queued caller and parked receiver
-are left apart and no waiter is left on a drained endpoint, that no receive made through a freed
-capability takes a call or stays parked once the free's drain has returned, that such a drain loses
-no other receiver, that no receive made through the last capability is refused with `Interrupted`,
-that no claimed receiver is linked to a queue, that a removal that loses to a local claim returns
-only after the pin, that no step touches a freed endpoint, and that no path waits on a transit
-holding a lock; each weakened variant of the protocol breaks one of these.
+`NoReceiver`, and `Interrupted` only while another was left. A burial
+([capability-internals.md](capability-internals.md#unfinished-revokes) § Unfinished Revokes) makes
+the same two writes in the same order, and the drain follows from whichever CPU frees the slot. The
+model in `ipc/recv_park/model.rs` runs every interleaving of a park, an eviction, a local and a
+locked call, a removal, the free of a receiver's capability with its interrupt drain, two such
+drains at once, and the last receiver's drain and dealloc, over the slots' real claim words, under
+x86-64's store buffering, and checks that each episode is claimed once and only for its endpoint,
+that no queued caller and parked receiver are left apart and no waiter is left on a drained
+endpoint, that no receive made through a freed capability takes a call or stays parked once the
+free's drain has returned, that such a drain loses no other receiver, that no receive made through
+the last capability is refused with `Interrupted`, that no claimed receiver is linked to a queue,
+that a removal that loses to a local claim returns only after the pin, that no step touches a freed
+endpoint, and that no path waits on a transit holding a lock; each weakened variant of the protocol
+breaks one of these.
 
 **Commit after publish.** A receiver publishes and settles its record before its park commits, so a
 call can claim it, copy its message and wake it first; the wake coalesces, and the commit refuses

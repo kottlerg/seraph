@@ -28,9 +28,11 @@
 //!
 //! # One wait set per source
 //! A source can be in at most one wait set at a time. `sys_wait_set_add`
-//! returns `InvalidArgument` if the source's `wait_set` pointer is non-null.
-//! This is a design choice, not a capacity bound: each source carries one
-//! `wait_set` pointer and member index, a fixed cost per source.
+//! returns `InvalidArgument` if the source's [`WaitSetLink`] already names a
+//! set. This is a design choice, not a capacity bound: each source carries one
+//! link (set pointer and member index), a fixed cost per source.
+//!
+//! [`WaitSetLink`]: super::source::WaitSetLink
 //!
 //! # Lifetime — members hold no reference
 //! A member holds no reference on its source, and a source's back-pointer
@@ -62,7 +64,7 @@ use crate::sched::thread::{IpcThreadState, ThreadControlBlock};
 /// more sources splits them across sets and waiting threads.
 pub const WAIT_SET_MAX_MEMBERS: usize = syscall::WAIT_SET_MAX_MEMBERS as usize;
 
-// A member index travels as a `u16` (`wait_set_member_idx` on every source,
+// A member index travels as a `u16` (in every source's `WaitSetLink`,
 // the ready ring's entries), and the ring holds `capacity + 1` of them.
 const _: () = assert!(WAIT_SET_MAX_MEMBERS < u16::MAX as usize);
 

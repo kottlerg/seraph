@@ -500,7 +500,7 @@ stated explicitly.
     even when a waker
     that claimed tcb before its Exited mark has yet to land its wake, or a
     concurrent last-cap delete is tearing the source down. Holding both
-    locks, unlink_dying_waiter unlinks tcb from the source's wait or waiter
+    locks, ipc::unlink_waiter unlinks tcb from the source's wait or waiter
     queue (a no-op, as the waker dequeued it) and blocked_on_object is
     nulled inside the same hold. A binding that no longer matches was
     retired by its claimant, and nothing is touched. Branches:

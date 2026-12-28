@@ -3144,8 +3144,8 @@ unsafe fn wait_set_source(
 /// arg0 = wait set cap index (must have MODIFY right).
 /// arg1 = source cap index (same cap used to add).
 ///
-/// Clears the back-pointer on the source. Stale entries for the removed
-/// member are silently skipped by subsequent `SYS_WAIT_SET_WAIT` calls.
+/// Removes the member, with its ready-ring entry, and clears the back-pointer
+/// on the source (`ipc::wait_set::waitset_remove`).
 #[cfg(not(test))]
 pub fn sys_wait_set_remove(tf: UserFrame) -> Result<u64, SyscallError>
 {

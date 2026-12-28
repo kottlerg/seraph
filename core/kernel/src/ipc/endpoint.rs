@@ -118,14 +118,14 @@ pub struct EndpointState
     reason = "the fields that are not `Send`, the wait queues and the wait-set back-pointer, \
               are read and written only under the endpoint's `lock`"
 )]
-// SAFETY: every access to the queues (`send`, `recv`) and to the wait-set
-// back-pointer fields happens under `EndpointState::lock`, and
+// SAFETY: every access to the queues (`header.waiters`, `recv`) and to the
+// wait-set link happens under `EndpointState.header.lock`, and
 // `send_nonempty` and `receivers` are atomics, so moving the state between
 // CPUs exposes no unsynchronised write.
 unsafe impl Send for EndpointState {}
 // SAFETY: concurrent shared access writes the queues and raw-pointer fields only under
-// `EndpointState::lock`; the lock-free readiness check
-// (`wait_set::source_is_ready`) reads only the atomic `send_nonempty`.
+// `EndpointState.header.lock`; the lock-free readiness check
+// (`Source::is_ready`) reads only the atomic `send_nonempty`.
 unsafe impl Sync for EndpointState {}
 
 /// Bytes of an endpoint's retype slot before its slot hints: the
@@ -247,17 +247,17 @@ impl EndpointState
         self.receivers.load(core::sync::atomic::Ordering::Acquire) != 0
     }
 
-    /// Republish the `send_nonempty` shadow from the current `send` queue.
+    /// Republish the `send_nonempty` shadow from the current send queue.
     ///
-    /// MUST be called under `lock` after every `send` mutation so the
-    /// lockless readers observe the current level: `wait_set::source_is_ready`
+    /// MUST be called under `lock` after every send-queue mutation so the
+    /// lockless readers observe the current level: `Source::is_ready`
     /// with Acquire, and a receiver after its lock-free publish with `SeqCst`.
     /// The store is `SeqCst`, the caller's side of that rendezvous
     /// (`core/kernel/src/ipc/recv_park/mod.rs` § Ordering), and its release
     /// pairs with either load.
     ///
     /// # Safety
-    /// Caller holds `self.lock` (serialises with all `send` writers).
+    /// Caller holds `self.lock` (serialises with all send-queue writers).
     pub unsafe fn refresh_send_ready(&self)
     {
         self.send_nonempty.store(

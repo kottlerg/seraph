@@ -178,8 +178,8 @@ const FINDING_SCHEMA = {
             type: 'integer',
             description:
                 'The open Issue that already names this defect, when one does (0 otherwise): ' +
-                'its body states it, it is an item of a rolling Issue, or an Issue comment ' +
-                'lists it.',
+                'its body states it, it is an open item of a rolling Issue, or an Issue ' +
+                'comment lists it. A ticked item names a fixed defect, never this one.',
         },
         prs: {
             type: 'array',
@@ -247,11 +247,22 @@ const AUDIT_SCHEMA = {
             description: 'The known-issue entries the audit\'s known-issues section establishes.',
             items: {
                 type: 'object',
-                required: ['number', 'title', 'summary'],
+                required: ['number', 'title', 'summary', 'candidates'],
                 properties: {
-                    number: { type: 'integer' },
+                    number: {
+                        type: 'integer',
+                        description: 'The Issue. One Issue takes an entry for each of its defects.',
+                    },
                     title: { type: 'string' },
                     summary: { type: 'string', description: 'One sentence: the shipped defect.' },
+                    candidates: {
+                        type: 'array',
+                        items: { type: 'integer' },
+                        description:
+                            'The numbers of the listed candidates whose defect this entry ' +
+                            'states: one, or several that are the same defect; empty when the ' +
+                            'entry comes from none.',
+                    },
                 },
             },
         },
@@ -642,8 +653,11 @@ const audit_prompt = (candidates) => [
         ? 'Known-issue candidates: the entries of the Known Issues section of ' +
             '`docs/releases/' + TAG + '.md` at the head, checked out at `' +
             scope.repo_root + '`.'
-        : 'Known-issue candidates of the review (an open Issue names each defect):\n' +
-            bullets(candidates, (k) => '- #' + k.number + ': ' + k.summary),
+        : 'Known-issue candidates of the review, one per defect (an open Issue names each, ' +
+            'and one Issue can name several; return an entry for each defect, with the ' +
+            'candidates it states):\n' +
+            bullets(candidates, (k) => '- candidate ' + k.candidate + ', #' + k.number + ', ' +
+                k.where + ': ' + k.summary),
     'Units of the range:',
     bullets(scope.units, unit_line),
     '',
@@ -754,9 +768,11 @@ const HEAD_LINE =
 
 const ISSUES_BLOCK = [
     'Open Issues. Set `issue` on a defect one of them already names: its body states it, it ' +
-        'is an item of a rolling Issue (title `<scope>: defects found by review`), or a ' +
-        'comment on the Issue lists it. Read the body and comments of any Issue whose title ' +
-        'matches the area; 0 otherwise.',
+        'is an open (unticked) item of a rolling Issue (title `<scope>: defects found by ' +
+        'review`), or a comment on the Issue lists it. Read the body and comments of any ' +
+        'Issue whose title matches the area; 0 otherwise. A ticked item records a defect as ' +
+        'fixed: when its defect is still present, or is back, set 0, so that it is judged as ' +
+        'a new defect, and cite the Issue and the item in the evidence.',
     bullets(scope.open_issues, (i) => '- #' + i.number + ' ' + i.title),
 ].join('\n')
 
@@ -1209,12 +1225,13 @@ log(
 
 phase('Audit')
 
-const candidates = []
-for (const f of known) {
-    if (f.issue && !candidates.some((e) => e.number === f.issue)) {
-        candidates.push({ number: f.issue, summary: f.claim })
-    }
-}
+// One candidate per defect: an Issue can name several.
+const candidates = known.map((f, i) => ({
+    candidate: i + 1,
+    number: f.issue,
+    where: f.file + ':' + f.line,
+    summary: f.claim,
+}))
 const audit = await run_audit(candidates)
 const outcome = audit_outcome(audit)
 const audit_verdict = outcome.verdict
@@ -1240,17 +1257,17 @@ if (failed_verifiers.length) {
 }
 
 // The known issues of the release are the audit's list, which takes in the
-// candidates above when their defect is still present, plus this run's own
-// Issue-named defects; one entry per Issue.
-const known_issues = []
-for (const k of (audit && audit.known_issues) || []) {
-    if (!known_issues.some((e) => e.number === k.number)) known_issues.push(k)
-}
-for (const f of known) {
-    if (f.issue && !known_issues.some((e) => e.number === f.issue)) {
-        known_issues.push({ number: f.issue, title: issue_title(f.issue), summary: f.claim })
-    }
-}
+// candidates above when their defect is still present, plus each candidate no
+// entry of the audit states; one entry per defect, several of one Issue
+// included.
+const audited = (audit && audit.known_issues) || []
+const stated = new Set(audited.flatMap((k) => k.candidates))
+const known_issues = [
+    ...audited.map(({ number, title, summary }) => ({ number, title, summary })),
+    ...candidates.filter((c) => !stated.has(c.candidate)).map((c) => ({
+        number: c.number, title: issue_title(c.number), summary: c.summary,
+    })),
+]
 
 // `failed` is read again after Synthesize, which can add to it.
 const stats = {
@@ -1353,7 +1370,8 @@ const NOTES_PROMPT = [
         ' ' + scope.head + '` for the ABI, protocol and format version ' +
         'constants (docs/conventions.md § ABI / wire-protocol versions names the handover ' +
         'structures\'; list each whose value changed, with its new value). Known Issues lists ' +
-        'exactly the entries below, each linking its Issue, or `None` when there are none.',
+        'exactly the entries below, an item for each, several of one Issue included, each ' +
+        'linking its Issue, or `None` when there are none.',
     '',
     'PRs of the range:',
     bullets(scope.units, unit_line),

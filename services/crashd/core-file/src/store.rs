@@ -404,8 +404,15 @@ fn oldest_of(cores: &[Held], kept: &[bool], owner: Owner) -> Option<usize>
 fn largest_owner(cores: &[Held], kept: &[bool], owner: Owner, incoming: u64) -> Option<Owner>
 {
     let mut best: Option<(Owner, (u64, u64))> = None;
-    for (_, core) in kept_cores(cores, kept)
+    for (at, core) in kept_cores(cores, kept)
     {
+        // An owner stands alike at each of its cores: read at the first.
+        if kept_cores(cores, kept)
+            .take_while(|&(earlier, _)| earlier < at)
+            .any(|(_, earlier)| earlier.owner == core.owner)
+        {
+            continue;
+        }
         let standing = standing(cores, kept, core.owner, owner, incoming);
         if best.is_none_or(|(_, most)| standing > most)
         {

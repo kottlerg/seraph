@@ -75,8 +75,8 @@ use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors};
 use process_table::app_read::WaitBudget;
 use process_table::holds::{HoldEvent, Outcome};
 use process_table::snapshot::{
-    Ask, Builder, Layout, LayoutWriter, Outside, Pages, Refused, Role, SwapWait, Unread,
-    WriteError, copied_pages, unread_thread,
+    Ask, Builder, CountPass, Layout, LayoutWriter, Outside, Pages, Refusal, Refused, Role,
+    SwapWait, Unread, WriteError, copied_pages, one_seal_names, unread_thread,
 };
 use std::cell::Cell;
 use std::time::Duration;
@@ -306,7 +306,7 @@ fn take(
         Ok(())
     })?;
     let mut data = Grants::new(&account);
-    data.cover(mapped.saturating_add(unmapped))?;
+    data.cover(mapped.saturating_add(unmapped), 0)?;
     // The layout's frames, requested under the hold. Declared before it, as
     // `data` is: a capture that fails ends the hold before it calls the
     // account to return its grants.
@@ -345,7 +345,11 @@ fn take(
         .builder
         .finish(tail_bytes)
         .map_err(refused("layout"))?;
-    head.cover(layout.layout_pages)?;
+    // The survey can have counted more than the walk found. What the data does
+    // not fill goes back before the layout asks for its frames, since one seal
+    // names the grants of both.
+    data.keep(layout.data_pages);
+    head.cover(layout.layout_pages, data.list.len())?;
     let about = About {
         target,
         threads: &threads,
@@ -361,7 +365,6 @@ fn take(
     }
     drop(hold);
 
-    data.keep(layout.data_pages);
     // A complete checkpoint's object is marked as one before any reply names
     // it (docs/checkpoint-restore.md § Checkpoint).
     let mark = checkpoint.is_some() && layout.complete;
@@ -543,8 +546,11 @@ fn target_failure(step: &'static str, err: i64) -> Failure
 }
 
 /// Call memmgr with `msg` on procmgr's own endpoint, the request of step
-/// `step`: its reply when it succeeded; `INVALID_BADGE` when memmgr knows
-/// the target's badge no more, the target torn down; else `OUT_OF_MEMORY`.
+/// `step`: its reply when it succeeded; `INVALID_BADGE` when memmgr answers
+/// `INVALID_ARGUMENT`, which under the hold says that memmgr knows the
+/// target's badge no more, the target torn down; else `OUT_OF_MEMORY`. Before
+/// the hold a running target gets the same answer for a cursor its regions
+/// moved across, which [`count`] tells apart.
 fn memmgr_call(ctx: &Context, step: &'static str, msg: &IpcMessage) -> Result<IpcMessage, Failure>
 {
     // SAFETY: `ipc_buf` is the calling worker's registered IPC buffer.
@@ -595,31 +601,45 @@ fn survey(
 
 /// One `CAPTURE_COUNT` pass over the user half up to `top`: the pages memmgr
 /// would write of the target's regions that no mapping shows, and its chunks
-/// on disk memmgr posted.
+/// on disk memmgr posted. A target that changes its regions meanwhile has the
+/// pass start again, a bounded number of times, and then what the last one
+/// counted stands ([`CountPass`]).
+///
+/// # Errors
+/// As [`memmgr_call`], `INVALID_BADGE` only once the target has ended.
 fn count(ctx: &Context, target: &Target, top: u64) -> Result<(u64, u64), Failure>
 {
-    let (mut unmapped, mut on_disk, mut at) = (0u64, 0u64, 0u64);
-    while at < top
+    let mut pass = CountPass::default();
+    while pass.at() < top
     {
         let (flags, image) = image_arg(target)?;
         let words = [
             target.memmgr_badge,
-            at,
+            pass.at(),
             top,
             memmgr_labels::CAPTURE_COUNT | flags,
         ];
-        let reply = call_with(ctx, "count", &words, &[], image)?;
-        let (next, pages, posted) = (reply.word(0), reply.word(1), reply.word(2));
-        unmapped = unmapped.saturating_add(pages);
-        on_disk = on_disk.saturating_add(posted);
+        let reply = match call_with(ctx, "count", &words, &[], image)
+        {
+            Ok(reply) => reply,
+            Err(failure) if failure.code == procmgr_errors::INVALID_BADGE =>
+            {
+                match pass.refused(space_end(target))
+                {
+                    Refusal::Ended => return Err(failure),
+                    Refusal::Again => continue,
+                    Refusal::Settled => break,
+                }
+            }
+            Err(failure) => return Err(failure),
+        };
         // memmgr moves forward on every reply; one that did not would loop.
-        if next <= at
+        if !pass.add(reply.word(0), reply.word(1), reply.word(2))
         {
             return Err(Failure::oom("count-progress"));
         }
-        at = next;
     }
-    Ok((unmapped, on_disk))
+    Ok(pass.found())
 }
 
 /// Call memmgr on procmgr's own endpoint ([`memmgr_call`]) with a
@@ -820,7 +840,7 @@ impl Capture
             }
             Ok(())
         })?;
-        data.cover(self.filled.saturating_add(pages))?;
+        data.cover(self.filled.saturating_add(pages), 0)?;
         let mut batch = Batch::new(self.filled)?;
         let mut walk = Outside::default();
         listing.each(|mut run| {
@@ -860,11 +880,11 @@ impl Capture
     /// one seal names.
     fn make_room(&mut self, need: u64, data: &mut Grants<'_>) -> Result<(), Failure>
     {
-        data.cover(self.filled.saturating_add(need))?;
+        data.cover(self.filled.saturating_add(need), 0)?;
         while !data.holds(self.filled, need)
         {
             self.filled = data.next_grant(self.filled);
-            data.cover(self.filled.saturating_add(need))?;
+            data.cover(self.filled.saturating_add(need), 0)?;
         }
         Ok(())
     }
@@ -1288,16 +1308,17 @@ impl<'a> Grants<'a>
     }
 
     /// Request frames on the account until the grants hold at least `pages`
-    /// pages, as many runs as memmgr has.
+    /// pages, as many runs as memmgr has. `beside` is the number of grants
+    /// the capture's other list holds, which goes into the same seal.
     ///
     /// # Errors
     /// `LIMIT` when memmgr refuses a request for the max of the account's
     /// budget node or of an ancestor ([`process_table::memmgr_refusal`]);
     /// `OUT_OF_MEMORY` when a call fails, memmgr refuses a request otherwise, a
     /// reply grants more pages than were asked for, a grant's cap does not
-    /// cover the pages its reply names, or the grants would be more than one
-    /// seal names.
-    fn cover(&mut self, pages: u64) -> Result<(), Failure>
+    /// cover the pages its reply names, or the grants, those beside them
+    /// included, would be more than one seal names ([`one_seal_names`]).
+    fn cover(&mut self, pages: u64, beside: usize) -> Result<(), Failure>
     {
         while self.pages < pages
         {
@@ -1329,6 +1350,12 @@ impl<'a> Grants<'a>
             {
                 // More than was asked for would only be procmgr's to hold.
                 Some("grant-excess")
+            }
+            else if !one_seal_names(self.list.len().saturating_add(beside), regions.len())
+            {
+                // Refused here, before their caps are kept, and not at the
+                // seal, which comes after the hold.
+                Some("grant-count")
             }
             else if reply.caps().len() == regions.len()
             {
@@ -1369,10 +1396,6 @@ impl<'a> Grants<'a>
             if !whole
             {
                 return Err(Failure::oom("grant-size"));
-            }
-            if self.list.len() as u64 > memmgr_labels::SEAL_OBJECT_MAX_GRANTS
-            {
-                return Err(Failure::oom("grant-count"));
             }
         }
         Ok(())

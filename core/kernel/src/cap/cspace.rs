@@ -1397,8 +1397,9 @@ impl CSpace
     /// O(1): derived from `allocated_slots - free_count`.
     pub fn populated_count(&self) -> usize
     {
-        // Every free slot is an allocated one. Read first: a grow between the
-        // two reads then counts its slots as used, never the reverse.
+        // Every free slot is an allocated one. Read first, and with Acquire
+        // (`FreeSlots::permits`): a grow between the two reads then counts its
+        // slots as used, never the reverse.
         let free = self.free_count();
         self.allocated_slots().saturating_sub(free)
     }

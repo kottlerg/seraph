@@ -240,7 +240,7 @@ pub fn evict_holds(cores: &[Held], owner: Owner, incoming: u64, budget: u64)
         );
         assert!(
             standing_bytes(cores, &left, victim.owner, owner, incoming)
-                .saturating_mul(owners_holding(cores, &left))
+                .saturating_mul(owners_of(cores, &left).iter().map(|_| 1).sum())
                 > u128::from(budget.saturating_sub(incoming)),
             "a core deleted from an owner within an equal share"
         );
@@ -295,8 +295,8 @@ fn standing_bytes(cores: &[Held], left: &[bool], of: Owner, owner: Owner, incomi
     }
 }
 
-/// How many owners hold one of the cores `left`.
-fn owners_holding(cores: &[Held], left: &[bool]) -> u128
+/// Each owner that holds one of the cores `left`, once.
+fn owners_of(cores: &[Held], left: &[bool]) -> Vec<Owner>
 {
     let mut owners: Vec<Owner> = Vec::new();
     for (core, _) in cores.iter().zip(left).filter(|(_, held)| **held)
@@ -306,51 +306,42 @@ fn owners_holding(cores: &[Held], left: &[bool]) -> u128
             owners.push(core.owner);
         }
     }
-    owners.iter().map(|_| 1u128).sum()
+    owners
 }
 
 /// The owner the rule names among the cores `left`: the one holding the
 /// most bytes, `owner` counted with `incoming` more, of two holding as many
 /// the one with the newer newest core, `owner`'s newest the incoming core.
+/// Each owner's bytes and newest core are read once, so a step costs a pass
+/// over the cores an owner, not two a core.
 fn named_owner(cores: &[Held], left: &[bool], owner: Owner, incoming: u64) -> Option<Owner>
 {
-    let held = || {
+    let newest_of = |of: Owner| -> u64 {
+        if of == owner
+        {
+            return u64::MAX;
+        }
         cores
             .iter()
             .zip(left)
-            .filter(|(_, l)| **l)
-            .map(|(core, _)| core)
+            .filter(|(core, held)| **held && core.owner == of)
+            .map(|(core, _)| core.seq)
+            .max()
+            .unwrap_or(0)
     };
-    let bytes_of = |o: Owner| standing_bytes(cores, left, o, owner, incoming);
-    let newest_of = |o: Owner| -> u64 {
-        if o == owner
-        {
-            u64::MAX
-        }
-        else
-        {
-            held()
-                .filter(|core| core.owner == o)
-                .map(|core| core.seq)
-                .max()
-                .unwrap_or(0)
-        }
-    };
-    let mut best: Option<Owner> = None;
-    for core in held()
+    let mut best: Option<((u128, u64), Owner)> = None;
+    for of in owners_of(cores, left)
     {
-        let candidate = core.owner;
-        best = match best
+        let rank = (
+            standing_bytes(cores, left, of, owner, incoming),
+            newest_of(of),
+        );
+        if best.is_none_or(|(named, _)| rank > named)
         {
-            Some(b)
-                if (bytes_of(b), newest_of(b)) >= (bytes_of(candidate), newest_of(candidate)) =>
-            {
-                Some(b)
-            }
-            _ => Some(candidate),
-        };
+            best = Some((rank, of));
+        }
     }
-    best
+    best.map(|(_, of)| of)
 }
 
 /// What follows `name`'s sequence number, its owner field taken off when it

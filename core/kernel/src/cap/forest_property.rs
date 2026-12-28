@@ -421,8 +421,12 @@ impl World
         sound
     }
 
-    /// Link `child` under `parent` as derive, copy and the anchored create do:
-    /// the child inserted before the hold that links it, the parent live.
+    /// Link `child` under `parent`, which is live, with the `link_child` that
+    /// derive, copy and the anchored create use. They take the slot's permit
+    /// before the hold, and fill the slot and link it under one hold of
+    /// `DERIVATION_LOCK` (`insert_beneath`). This test is single-threaded and
+    /// fills the slot before the hold, so that no call that can fail runs under
+    /// the global lock.
     fn link_under(&mut self, parent: SlotId, child: SlotId)
     {
         DERIVATION_LOCK.write_lock();

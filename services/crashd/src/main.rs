@@ -279,11 +279,12 @@ fn wait_set_of(endpoint: u64, live: u64) -> Option<u64>
 
 /// Serve the crash endpoint `endpoint` and the live-core endpoint `live`
 /// from `wait_set`, which holds both, one request at a time, as crashd's
-/// main loop. A live core delays the faults that arrive meanwhile by at most
-/// the dump's bound, as a crash core does. Every receive goes through a
-/// receive guard: the wait set returns a source whose message a failed
-/// receive left queued again at once, so a failure that keeps repeating ends
-/// crashd with `EXIT_RECV_WEDGE` for svcmgr's restart
+/// main loop. A crash core delays the faults that arrive meanwhile by at most
+/// the dump's bound ([`dump::DUMP_BOUND`]), and a live core by that and the
+/// bound of its snapshot's release ([`live::RELEASE_BOUND`]). Every receive
+/// goes through a receive guard: the wait set returns a source whose message a
+/// failed receive left queued again at once, so a failure that keeps repeating
+/// ends crashd with `EXIT_RECV_WEDGE` for svcmgr's restart
 /// (docs/ipc-design.md § Receive-Failure Policy).
 fn serve_both(
     wait_set: u64,

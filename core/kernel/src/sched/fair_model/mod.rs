@@ -225,9 +225,8 @@ pub enum Event
     /// An idle CPU takes a thread from its queue.
     Dispatch(usize),
     /// An idle CPU takes a thread whose registers another CPU still saves, and
-    /// hands it back. The thread running on the second CPU, when one is named,
-    /// replies in between.
-    Deferred(usize, Option<usize>),
+    /// hands it back, another CPU's step falling in between.
+    Deferred(usize, Meanwhile),
     /// The running thread blocks outside IPC.
     Block(usize),
     /// The running thread yields.
@@ -259,6 +258,18 @@ pub enum Event
     Level(Tid, u8),
     /// A thread exits.
     Exit(Tid),
+}
+
+/// The step another CPU makes between a [`Event::Deferred`]'s claim and its
+/// hand-back.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Meanwhile
+{
+    Nothing,
+    /// The thread running on the CPU replies.
+    Reply(usize),
+    /// The claimed thread's level changes.
+    Level(u8),
 }
 
 /// The step another CPU makes inside a [`Event::Cancel`]'s claim.
@@ -734,13 +745,20 @@ impl Model
 
     // ── The turn ──────────────────────────────────────────────────────────
 
-    /// Cut what `t` holds to its level: its slice, and its turn, a caller's
-    /// only out of the class, where it is spent.
+    /// Cut what `t` holds to its level: its slice, and its turn.
     fn cut(&mut self, t: Tid)
     {
         let thread = &mut self.threads[t];
+        thread.slice = thread.slice.min(quantum_ticks(thread.level));
+        self.cut_turn(t);
+    }
+
+    /// Cut the turn `t` holds to its level, a caller's only out of the class,
+    /// where it is spent.
+    fn cut_turn(&mut self, t: Tid)
+    {
+        let thread = &mut self.threads[t];
         let quantum = quantum_ticks(thread.level);
-        thread.slice = thread.slice.min(quantum);
         if !is_fair_level(thread.level)
         {
             thread.turn.ticks = 0;
@@ -813,8 +831,9 @@ impl Model
         }
     }
 
-    /// The caller's turn moves back: by a reply, which finds a spent one, or by
-    /// a claimant that ends the call, which leaves one that ran out spent.
+    /// The caller's turn moves back, cut to the level the caller has now: by a
+    /// reply, which finds a spent one, or by a claimant that ends the call, which
+    /// leaves one that ran out spent.
     fn give_back(&mut self, server: Tid, caller: Tid, by: By) -> Found
     {
         if self.threads[server].place == Place::Gone
@@ -843,6 +862,7 @@ impl Model
         if !to.spent
         {
             to.ticks += held.ticks;
+            self.cut_turn(caller);
         }
         Found::InTime
     }
@@ -953,18 +973,15 @@ impl Model
             // A thread that gave way is never deferred: this CPU linked it as
             // its outgoing thread, whose registers the switch saves before the
             // next dispatch.
-            Event::Deferred(cpu, None) =>
+            Event::Deferred(cpu, amid) =>
             {
-                let c = &self.cpus[cpu];
                 runner(cpu).is_none()
-                    && (!c.rt.is_empty()
-                        || !c.passes.is_empty()
-                        || self.tail_due(cpu)
-                        || (c.gave_way.is_empty() && !c.tail.is_empty()))
-            }
-            Event::Deferred(cpu, Some(amid)) =>
-            {
-                self.enabled(Event::Deferred(cpu, None)) && self.enabled(Event::Reply(amid))
+                    && self.claims(cpu).is_some_and(|t| match amid
+                    {
+                        Meanwhile::Nothing => true,
+                        Meanwhile::Reply(other) => self.enabled(Event::Reply(other)),
+                        Meanwhile::Level(level) => self.threads[t].level != level,
+                    })
             }
             Event::Wake(t, _) => self.threads[t].place == Place::Waits,
             Event::Call(cpu, server) =>
@@ -1202,11 +1219,31 @@ impl Model
         self.wake_replied(cpu, caller, found, After::RunsOn, place);
     }
 
+    /// The thread the idle `cpu` takes from its queue next, unless that gave way.
+    fn claims(&self, cpu: usize) -> Option<Tid>
+    {
+        let c = &self.cpus[cpu];
+        let tail = c.tail.front().map(|&(t, _)| t);
+        if !c.rt.is_empty()
+        {
+            c.rt.first().copied()
+        }
+        else if self.tail_due(cpu) || c.segment().next().is_none()
+        {
+            tail
+        }
+        else
+        {
+            c.passes.front().copied()
+        }
+    }
+
     /// An idle CPU's selection, undone: the thread returns to where it stood,
-    /// with its promise and its due point, whatever the reply on `amid` linked
-    /// meanwhile. One taken from the tail is due no later than the thread
-    /// behind it, as [`link_due`] keeps the tail.
-    fn deferred(&mut self, cpu: usize, amid: Option<usize>, place: PlaceTail<'_>)
+    /// with its promise and its due point, whatever a reply linked meanwhile.
+    /// One taken from the tail is due no later than the thread behind it, as
+    /// [`link_due`] keeps the tail. One whose level changed meanwhile goes to its
+    /// new level's tail, as the change moves a queued thread.
+    fn deferred(&mut self, cpu: usize, amid: Meanwhile, place: PlaceTail<'_>)
     {
         let tail = self.cpus[cpu].tail.front().copied();
         let promises = self.promises.clone();
@@ -1216,9 +1253,17 @@ impl Model
         (self.due_turns[cpu], self.due_turn) = due_turns;
         let t = self.runner(cpu);
         let segment = self.cpus[cpu].segment().count();
-        if let Some(amid) = amid
+        match amid
         {
-            self.reply_and_run(amid, place);
+            Meanwhile::Nothing => (),
+            Meanwhile::Reply(other) => self.reply_and_run(other, place),
+            Meanwhile::Level(level) =>
+            {
+                self.set_level(t, level);
+                self.run(cpu, None);
+                self.link_tail(t, cpu);
+                return;
+            }
         }
         let passed = self.cpus[cpu].segment().count() > segment;
         let promise = self.promises[t];
@@ -1363,10 +1408,11 @@ impl Model
     /// The thread `dst` takes from `src`, and whether it stands in the segment:
     /// the highest unpinned one. While `src` serves RT work, the whole fair
     /// queue in its order; else the segment, whose threads run here next, only
-    /// after the tail and only for an idle CPU.
+    /// after the tail and only for a CPU with no work, running nothing and
+    /// queueing nothing.
     fn pulled(&self, src: usize, dst: usize) -> Option<(Tid, bool)>
     {
-        let c = &self.cpus[src];
+        let (c, to) = (&self.cpus[src], &self.cpus[dst]);
         let free = |t: &Tid| self.threads[*t].pin.is_none();
         if let Some(t) = c.rt.iter().copied().find(free)
         {
@@ -1383,7 +1429,7 @@ impl Model
         {
             front.or(tail)
         }
-        else if self.cpus[dst].runs.is_none()
+        else if to.runs.is_none() && to.rt.is_empty() && to.queued().next().is_none()
         {
             tail.or(front)
         }
@@ -1563,9 +1609,9 @@ impl Model
 
     /// `t` takes a tick on `cpu` from a turn or slice of its own longer than
     /// the `quantum` of the level it runs at: one it held when its level
-    /// changed and that no cut reached, as it left its CPU first or had lent it
-    /// to a server. A change leaves it one quantum of the old level at most, and
-    /// the threads behind it wait that much longer.
+    /// changed and that no cut reached, as it left its CPU first. A change leaves
+    /// it one quantum of the old level at most, and the threads behind it wait
+    /// that much longer.
     fn overruns(&mut self, t: Tid, cpu: usize, quantum: u32)
     {
         let thread = &mut self.threads[t];

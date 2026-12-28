@@ -22,7 +22,8 @@ use ipc::procmgr_labels::{
 };
 use process_table::ends::End;
 use process_table::holds::{
-    Dump, HoldEvent, KernelAnswer, KernelCall, Outcome, Plan, Posted, StopCause,
+    Dump, Dumped, HoldEvent, KernelAnswer, KernelCall, Outcome, Plan, Posted, StopCause,
+    dump_is_over,
 };
 use process_table::jobs::{JobVerbKind, MemberAnswers, StartStep};
 use process_table::observers::Observer;
@@ -400,23 +401,20 @@ fn held_at_fault(entry: &ProcessEntry, thread: NamedThread) -> bool
     })
 }
 
-/// End the dump of every process whose dumper is gone, its thread destroyed
-/// and its cap so revoked, while the fault the dump is of stands: another
-/// handler holds it, and the process lives on by that handler's answer. A
-/// fault the dumper itself had received ended with its thread, unhandled, and
-/// ends the process, whose hold then stays until its own teardown; that
-/// holds from the destruction on, not from the thread's exit, so an exited
-/// watch alone ends no dump. A dump whose end could not be made is found again by
-/// the next check. Every caller of `process::check_debuggers` calls this
-/// after it, with the table lock released, since a transition takes it.
+/// End the dump of every process that lives on without its dumper or without
+/// the thread the dump is of ([`dump_is_over`]). The dumper is gone once its
+/// thread is destroyed and its cap so revoked, not once it exited: a fault the
+/// dumper itself had received ends unhandled with the destruction. A dump
+/// whose end could not be made is found again by the next check. Every caller
+/// of `process::check_debuggers` calls this after it, with the table lock
+/// released, since a transition takes it.
 pub fn check_dumps(tables: &Tables)
 {
     let mut gone: Vec<(u64, Dump)> = Vec::new();
     tables.lock().table.for_each(|entry| {
         if let Some(dump) = entry.holds.dump()
             && !entry.holds.in_flight()
-            && syscall::cap_info(dump.watch, syscall_abi::CAP_INFO_THREAD_STATE).is_err()
-            && held_at_fault(entry, dump.faulted)
+            && is_over(entry, dump)
             && gone.try_reserve(1).is_ok()
         {
             gone.push((entry.badge(), dump));
@@ -429,6 +427,25 @@ pub fn check_dumps(tables: &Tables)
             let _ = syscall::cap_delete(dump.watch);
         }
     }
+}
+
+/// Whether `dump`, which stands on `entry`, ends with the process still
+/// living ([`dump_is_over`]). The space's end is asked after the thread's
+/// state, as that judgement needs.
+fn is_over(entry: &ProcessEntry, dump: Dump) -> bool
+{
+    let state_of = |cap| syscall::cap_info(cap, syscall_abi::CAP_INFO_THREAD_STATE).ok();
+    let watch = state_of(dump.watch);
+    let dumped = if held_at_fault(entry, dump.faulted)
+    {
+        Dumped::AtFault
+    }
+    else
+    {
+        Dumped::Loose(dump.faulted.cap_in(entry).and_then(state_of))
+    };
+    let end = syscall::cap_info(entry.aspace_cap, syscall_abi::CAP_INFO_ASPACE_END).ok();
+    dump_is_over(watch, dumped, end)
 }
 
 /// Handle `STOP`, `CONTINUE` or `STOP_SELF` (`event`) on the process

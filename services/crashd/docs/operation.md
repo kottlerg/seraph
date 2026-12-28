@@ -209,7 +209,8 @@ tell the two apart.
   between memmgr's decline and crashd's receive, is resumed at once (`FAULT_REPLY_RESUME`), logged
   `fault resumed at once: <back>`, `<back>` being `memory no longer critical` for the level, `commit
   draw room open` for the draw room, and `memory no longer critical or commit draw room open` for
-  either;
+  either; while crashd remembers 16 resumes ([below](#hold)), it takes a slot instead and is resumed
+  after the repeat's 20 ms, with no line;
 - while crashd remembers a resume of its page, is a repeat, as [below](#hold).
 
 **The slots' share.** The slots are shared by process, by memmgr's identity, which no process
@@ -238,11 +239,15 @@ others. A fault of code 7 is not re-asked: memmgr's decline of it starts no such
 fault's hold deadline, in 16 entries; with none free, the process with the most entries loses the
 one that expires first. A fault of the same process and page before then repeats it, and is held to
 that deadline at most, so the holds of one page total at most the stall. A repeat of a fault of code
-7 waits on the level alone: the open draw room that resumed it did not back it, so it is a demand
-page the level governs. Only the first hold of a page for want of memory is logged. With its memory
-there when it arrives, it is resumed after 20 ms (`RETRY_MS`): a fault memmgr goes
-on declining while its memory reads as there costs crashd at most 50 resumes a second, until the
-deadline.
+7 that finds the draw room open waits on the level alone: the open room did not back it, so it is a
+demand page the level governs. One that finds the room short goes on waiting on either, since
+another draw can have taken the room before memmgr read it for the restore. Only the first hold of a
+page for want of memory is logged. With its memory there when it arrives, a repeat is resumed after
+20 ms (`RETRY_MS`): a fault memmgr goes on declining while its memory reads as there costs crashd at
+most 50 resumes a second, until the deadline. A first fault that arrives while all 16 entries are
+taken is resumed no sooner than that either, since its resume forgets another page, whose repeat is
+then a first fault: with more pages faulting in turn than crashd remembers, the bound of 50 resumes
+a second holds for each held fault, while a page forgotten starts a new stall.
 
 **The end of the stall.** When a hold's deadline passes first, crashd receives that fault, forwards
 it (`FAULT_REPLY_FORWARD`) with memmgr's code, and logs `fault hold timed out` as a warning. The

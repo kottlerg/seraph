@@ -529,11 +529,11 @@ pub fn sys_irq_remap(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 ///
 /// The `Mmio` object records the mapping, holding a reference on the address
 /// space, before any page is mapped; freeing the object (its capability
-/// deleted, consumed by a split or a merge, or revoked through an ancestor)
-/// unmaps it, with TLB shootdown (docs/capability-model.md § Mmio). A record
-/// past the object's `MMIO_INLINE_MAPPINGS` inline ones is a spill chunk from
-/// the caller's `CSpace` arena; the map returns `OutOfMemory` when that arena
-/// cannot fund one.
+/// deleted, or revoked through an ancestor) unmaps it, with TLB shootdown
+/// (docs/capability-model.md § Mmio). A record past the object's
+/// `MMIO_INLINE_MAPPINGS` inline ones is a spill chunk from the caller's
+/// `CSpace` arena; the map returns `OutOfMemory` when that arena cannot fund
+/// one.
 ///
 /// Intermediate page-table pages come from the target AS's PT growth pool; the
 /// map fails with `OutOfMemory` when that pool is exhausted, so a caller
@@ -802,7 +802,7 @@ pub fn sys_ioport_bind(tf: UserFrame) -> Result<u64, SyscallError>
         let (port_object, port_base, port_count) = {
             let obj = port_slot.object.ok_or(SyscallError::InvalidCapability)?;
             // SAFETY: tag confirmed IoPort; the object is an IoPortObject built in
-            // place (from SEED at boot, or from an arena by a split or a copy).
+            // place (from SEED at boot, or from an arena by a derivation).
             let po = unsafe { &*obj.as_ptr().cast::<IoPortObject>() };
             (obj.as_ptr() as usize, u32::from(po.base), po.port_count())
         };

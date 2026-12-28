@@ -258,7 +258,9 @@ impl DeathSet
     ///
     /// # Errors
     /// `OutOfMemory` when the new set cannot be funded; the error that stopped
-    /// the move into it, every member back in the old set.
+    /// the move into it, every member that can be back in the old set. A
+    /// member the service added that could not be moved is left out of both,
+    /// and [`Self::take_lost`] names it, after a failure as after a success.
     pub fn drop_strays(&self) -> Result<(), i64>
     {
         if !self.members.borrow().has_stray()
@@ -318,7 +320,9 @@ impl DeathSet
     /// `InsufficientRights` or `InvalidArgument`; the queue is deleted and
     /// its memory returned); or the `SYS_WAIT_SET_REMOVE` /
     /// `SYS_WAIT_SET_ADD` error that stopped the move into a wider set
-    /// (every member is back in the old one).
+    /// (every member that can be is back in the old one). A member the service
+    /// added that could not be moved is left out of both, and
+    /// [`Self::take_lost`] names it, after a failure as after a success.
     pub fn bind_thread(&self, thread_cap: u64, correlator: u64) -> Result<(), i64>
     {
         self.bind_with(|q| syscall::cap_bind_death(thread_cap, q, correlator))

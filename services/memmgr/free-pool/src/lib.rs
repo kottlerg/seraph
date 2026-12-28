@@ -19,8 +19,8 @@
 //! merging two adjacent Memory caps (`memory_merge`) and splitting one
 //! (`memory_split`) — are injected as closures, so memmgr keeps the syscall
 //! surface and this logic stays host-testable. The quiescence check that
-//! decides whether a reclaimed frame may join the pool is injected the same
-//! way. See
+//! decides whether a reclaimed or donated run may join the pool reads the
+//! kernel through the [`RunProbe`] trait. See
 //! [coding-standards.md](../../../../docs/coding-standards.md#d-testing-invariants).
 
 #![cfg_attr(not(test), no_std)]
@@ -41,6 +41,7 @@ pub mod lock;
 mod lock_model;
 pub mod pool;
 pub mod pressure;
+pub mod quiescence;
 #[cfg(test)]
 mod reserve_model;
 pub mod residency;
@@ -83,6 +84,7 @@ pub use pressure::{
     PRESSURE_BAND_DIVISOR, PRESSURE_LOW_DIVISOR, PRESSURE_SLICE, PassStep, PressureBits,
     PressureLevel, PressurePass, PressureSignal, PressureState, band, normal_room, pressure_level,
 };
+pub use quiescence::{RunProbe, quiescent, run_windows};
 pub use residency::{RESIDENCY_NODE_READS, RESIDENCY_VISITS, Residency};
 pub use short_draw::{SHORT_DRAW_PROTECTED, ShortDraw};
 

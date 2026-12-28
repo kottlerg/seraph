@@ -81,6 +81,7 @@ use crate::deferred::{DeferredList, RecheckBudget};
 use crate::disk::{RestoreFor, SwapSlots};
 use crate::index::{ProcessIndex, WordStore};
 use crate::pool::{FreePool, MAX_GRANT_RUNS};
+use crate::quiescence::{RunProbe, quiescent};
 use crate::short_draw::{ShortDraw, Weighed};
 use crate::window::{self, FaultSpan, WindowRuns};
 use crate::{
@@ -8684,6 +8685,30 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         true
     }
 
+    /// Decide where a donated `run` goes: a run that passes the quiescence check
+    /// ([`quiescent`]) is returned, for the caller to put in the free pool. Any
+    /// other is parked on the deferred list, charged to no budget node, until a
+    /// recheck finds it quiescent, and `None` is returned. The parked run takes
+    /// a slot of the reserve when no other is free; with none at all it stays
+    /// out of circulation.
+    #[must_use = "a quiescent run is in no list until the caller pools it"]
+    pub fn defer_reachable(&mut self, run: FreeRun, probe: &impl RunProbe) -> Option<FreeRun>
+    {
+        if quiescent(probe, &run)
+        {
+            return Some(run);
+        }
+        let node = Node::Deferred(DeferredRun {
+            run,
+            budget: NODE_NULL,
+        });
+        if let Some(idx) = self.arena.alloc_reserved(node, NODE_NULL)
+        {
+            self.deferred.park(&mut self.arena, idx);
+        }
+        None
+    }
+
     /// Check deferred runs within `budget`, charging each `cost`, and move
     /// each `quiescent` accepts to the free pool ([`DeferredList::recheck`]).
     /// Returns the pages moved.
@@ -9303,6 +9328,8 @@ mod tests
     use crate::budget::{NO_MAX, reserve_pages};
     use crate::chunk::{COLD_SWEEPS, ChunkState};
     use crate::pool::Fit;
+    use crate::quiescence::run_windows;
+    use crate::quiescence::tests::Region;
 
     const UNMAPPED: u64 = u64::MAX;
 
@@ -21031,6 +21058,40 @@ mod tests
         assert_eq!(held_by(&l, node), 4);
         assert_eq!(usage(&l, other), (0, 0));
         assert_eq!(promised(&l), 0);
+    }
+
+    // Defect caught: a donated run pooled while an address space still maps it,
+    // which the kernel then refuses to retype for the process it is granted to
+    // (init's pages, donated before the kernel tore init's space down).
+    #[test]
+    fn a_donated_run_waits_while_an_address_space_maps_it_and_is_pooled_after()
+    {
+        let mut l = roomy_ledger(1000);
+        let free = l.pool.free_pages();
+        let run = FreeRun {
+            cap_slot: 77,
+            page_count: 8,
+            phys_base: 0x4000_0000,
+        };
+        let idle = Region::idle(8);
+        let mapped = Region {
+            mapped_page: Some(5),
+            ..idle
+        };
+        assert_eq!(l.defer_reachable(run, &mapped), None);
+        assert_eq!((l.deferred.pages(), l.pool.free_pages()), (8, free));
+        let recheck = |l: &mut Ledger<VecStore, VecWords>, probe: Region| {
+            l.recheck_deferred(RecheckBudget::UNBOUNDED, run_windows, |r| {
+                quiescent(&probe, r)
+            })
+        };
+        assert_eq!(recheck(&mut l, mapped), 0);
+        assert_eq!(l.pool.free_pages(), free);
+        assert_eq!(recheck(&mut l, idle), 8);
+        assert_eq!((l.deferred.pages(), l.pool.free_pages()), (0, free + 8));
+        // A run nothing reaches is the caller's to pool.
+        assert_eq!(l.defer_reachable(run, &idle), Some(run));
+        assert_eq!(l.deferred.pages(), 0);
     }
 
     // The defect caught: a shared attachment that promises data pages it

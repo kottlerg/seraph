@@ -618,11 +618,13 @@ cap that is not a Memory cap or lacks a required right is deleted and not
 counted. Each accepted cap is owned by memmgr for the rest of its life: it is
 added to `pool_total` (see Label 6) at its whole size, read with `cap_info` (a
 page count of any width), and placed in the free pool, coalescing where
-possible, or on the deferred list while another capability or a kernel object
-still reaches it (see [`memory-pool.md`](memory-pool.md) §"Pool Ingest"). When
-no arena node is free outside the arena's reserve and none can be carved, the
-run takes the reserved node; it stays owned and counted but out of circulation
-only when that reserve is already spent and the arena cannot grow (see
+possible, or on the deferred list while another capability, a kernel object, or
+a mapping still reaches it, so procmgr donates init's pages without waiting for
+the kernel to end init's mappings of them (see
+[`memory-pool.md`](memory-pool.md) §"Pool Ingest"). When no arena node is free
+outside the arena's reserve and none can be carved, the run takes the reserved
+node; it stays owned and counted but out of circulation only when that reserve
+is already spent and the arena cannot grow (see
 [`memory-pool.md`](memory-pool.md) §"Free-Pool Data Structure").
 
 ### Label 6: `QUERY_POOL_STATUS`

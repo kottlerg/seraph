@@ -50,13 +50,26 @@ sources, reclaim scratch, AP trampoline; see
 §"Handover"). Both entry points feed the same free
 pool, so every pool frame is uniform anonymous RAM: a consumer may map any of
 it read-only, read-write, or read-execute (W^X still enforced at map time). A
-donated run joins the pool only when memmgr's cap is the only reference to its
-Memory object and none of its bytes is retyped (the first three reads of the
-quiescence check, [Reclamation](#reclamation)), as a reclaimed frame does; one
-that another capability (devmgr's derivation of a boot module's source) or a
-kernel object init retyped still reaches waits on the deferred list, charged to
-no budget node, until a recheck finds it quiescent, since the kernel refuses its
-merges until then ([Coalescing](#coalescing)).
+donated run joins the pool only when it passes the whole quiescence check
+([Reclamation](#reclamation)), as a reclaimed frame does; one that another
+capability (devmgr's derivation of a boot module's source), a kernel object init
+retyped, or a mapping still reaches waits on the deferred list, charged to no
+budget node, until a recheck finds it quiescent. The kernel refuses its merges
+until then ([Coalescing](#coalescing)), and it refuses to retype a mapped page, so
+a mapped run in the pool could fail the process it is granted to. procmgr donates
+init's pages as soon as it has deleted init's AddressSpace, which the kernel's
+reaper tears down some time later, so most of init's runs wait at first.
+
+What pools them needs no failed selection. procmgr deletes init's CSpace after
+its AddressSpace, and the reaper tears the two down in that order, so once the
+CSpace is freed no mapping of init's is left. procmgr then returns the page of
+its release probe
+([`services/procmgr/docs/ipc-interface.md`](../../procmgr/docs/ipc-interface.md)
+§"`QUERY_INIT_REAP`"), and that `RELEASE_MEMORY_CAPS` rechecks the list. One
+recheck checks at most 64 runs, more than init donates on a QEMU boot (35);
+runs past that, and all of them when procmgr could not place the probe, wait for
+a later recheck, which every release and every process death makes.
+
 This requires each pool frame's Memory cap to carry **WRITE, EXECUTE,
 RETYPE, and PHYS** rights — memmgr derives the R/RW/RX inner from the pooled
 outer on demand and `cap_derive` only narrows rights, so a frame whose outer
@@ -1633,7 +1646,10 @@ descriptor node is rewritten into a run node in place, as a pooled frame's is, s
 never allocates and cannot fail. A deferred run is owned by memmgr and counted in `pool_total`, lent
 to no process, and never granted; it keeps its budget node and stays charged to it until a recheck
 pools it (§ Distribution policy), and a donated run, charged to none, waits the same way (§ Pool
-Ingest). Before every `PROCESS_DIED`, `RELEASE_MEMORY_CAPS`, and
+Ingest). A donation checks each of its at most 4 runs once: three queries and one mapping-count
+query per 512 pages of the run, with G held. Init's 35 donated runs hold about 1130 pages together
+on a QEMU boot, so none takes more than 3 of those; a RAM cap that init did not forward can be of
+any size, and takes one per 2 MiB. Before every `PROCESS_DIED`, `RELEASE_MEMORY_CAPS`, and
 `UNREGISTER_REGION`, and before any selection from the free pool fails (a `REQUEST_MEMORY_CAPS`
 grant, a demand fault's run, or memmgr's own arena, index, page-table, or `CSpace` growth), memmgr
 rechecks the deferred list, oldest run first, after a failed selection has drained the receive

@@ -526,10 +526,10 @@ docs/conventions.md § Release Production or docs/testing.md § Benchmarks has y
 other Issue only with the maintainer's approval, per Issue or as the batch's advance approval of the
 routine cases. The worker drafts the body in the scratchpad; file it with
 `cargo xtask issue-file`, which checks the labels and milestone docs/conventions.md requires
-and verifies them after filing. Before filing, search the open follow-up Issues of the scope: an
-item one already holds is recorded nowhere else. Close an Issue only through a PR's `Fixes`, or
-when you have verified its acceptance yourself and the maintainer agrees; put the evidence in
-the closing comment.
+and verifies them after filing. Before filing, search the open follow-up Issues of the scope: a
+defect an unticked item there states is recorded nowhere else, and a ticked item, which records a
+fix, holds none. Close an Issue only through a PR's `Fixes`, or when you have verified its
+acceptance yourself and the maintainer agrees; put the evidence in the closing comment.
 
 ## Worktree removal
 

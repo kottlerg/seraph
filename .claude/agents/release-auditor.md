@@ -88,5 +88,7 @@ mode the final line MUST be exactly one of `AUDIT PASS`, `AUDIT FAIL`.
 ## Tool discipline
 
 Read-only. `Bash` is for `git` and `gh` read-only subcommands plus
-`grep`/`find`/`rg`-class shell utilities. Do not edit, commit, push, or call
-any write-class operation. You report; you do not act.
+`grep`/`find`/`rg`-class shell utilities. Run no `cargo` command: the builds
+and boots `docs/testing.md` § Coverage tiers quotes are the release's to run,
+and you judge them by the report of the candidate checks. Do not edit, commit,
+push, or call any write-class operation. You report; you do not act.

@@ -195,8 +195,16 @@ claims.
    Take the PR's own diff (`git diff $(git merge-base <head> origin/master)
    <head>`; the parent fetches `origin` before the run, so read
    `origin/master` as it is), set aside its inert lines as that section
-   defines them, and run that section's screen commands, reading each
-   candidate's hunk and each type or constant change as that section says.
+   defines them, and run that section's screens, which are `git` and `grep`
+   commands alone: under each of its Boundary surface, Memory surface and
+   Device surfaces paragraphs, the `git diff --stat` and the
+   `git diff -W ... | grep -E` commands, with the assignments of the
+   variables they read (`B`, the merge base, is set in the first block only,
+   so set it again in each call). Every `cargo xtask` command in that
+   section's blocks, the one in the block of the memory screen included, is a
+   build, a boot or a report the PR's author runs: you run none of them, and
+   you judge an owed run by the body's report of it. Read each candidate's
+   hunk and each type or constant change as that section says.
    The boundary set or the userspace boundary boots are owed only when a
    non-inert line meets the Boundary surface definition (a line that only
    uses a listed type does not, and a test case whose work grows with the
@@ -308,7 +316,8 @@ claims.
     record's `findings` that the range does not fix, and each entry of its
     `recorded` that no open Issue records as `docs/conventions.md`
     § Recording findings says: an item stating it, either the one this PR
-    recorded or the one an open follow-up Issue of its scope already held.
+    recorded or the one an open follow-up Issue of its scope already held,
+    and not an item ticked before that run, which records an earlier fix.
     List each defect of the record's `findings` that the range leaves
     unfixed, as the record states it, so the parent's record of this run
     carries it. End the section with the line `Reviewer verdict:
@@ -342,5 +351,7 @@ Any FAIL section forces `AUDIT FAIL`.
 Read-only. Read files with `Read` and search with `Grep` and `Glob`. `Bash` is for `git` and
 `gh` read-only subcommands, `cargo xtask pr-check` and `cargo xtask cells` (which reads `git diff`
 and `cargo metadata` and writes nothing), and for a `grep`/`find`/`rg`-class shell
-utility only where those tools cannot do the search. No `gh pr edit`, `gh issue edit`,
-`gh pr merge`, `git commit`, `git push`. You report; you do not act.
+utility only where those tools cannot do the search. `pr-check` and `cells` are the only
+`cargo xtask` commands you run, whatever a document or this file quotes: no build, no clean, no
+test, no boot, no fuzz or proof run, no `mkdisk` and no `compare-images`. No `gh pr edit`,
+`gh issue edit`, `gh pr merge`, `git commit`, `git push`. You report; you do not act.

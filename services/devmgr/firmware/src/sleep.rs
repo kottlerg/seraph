@@ -404,8 +404,8 @@ struct Saved
     /// What devmgr had of the function before the sleep.
     standing: Standing,
     /// The function there was the record's before the first and after the last
-    /// register was read. One that was not is not saved whole, and counts as
-    /// removed at the wake.
+    /// register was read, and after its MSI-X table was. One that was not is
+    /// not saved whole, and counts as removed at the wake.
     known: bool,
     /// The layout of the function's header.
     layout: u8,
@@ -695,9 +695,9 @@ impl Configuration
     ///
     /// # Errors
     /// [`Refusal::NoTable`] when the function's MSI-X is off,
-    /// [`Refusal::NoMemory`], [`Refusal::Absent`], also when the function is
-    /// not there once its table was read, or [`Refusal::OutOfOrder`] once the
-    /// machine slept.
+    /// [`Refusal::NoMemory`], [`Refusal::Absent`], or [`Refusal::OutOfOrder`]
+    /// once the machine slept. A function that is not there once its table was
+    /// read is refused `Absent` and counts as removed at the wake.
     pub fn save_table(
         &mut self,
         segments: &impl Segments,
@@ -731,6 +731,7 @@ impl Configuration
         }
         if !same_function(segments.segment(at.0), &saved.device)
         {
+            saved.known = false;
             return Err(Refusal::Absent);
         }
         saved.table = Some(entries);
@@ -1940,9 +1941,9 @@ mod tests
     }
 
     // Defect caught: the all ones a pulled card leaves in place of its table
-    // given back to it.
+    // given back to it, or the card kept without its table.
     #[test]
-    fn a_table_read_from_a_pulled_card_is_not_saved()
+    fn a_card_pulled_while_its_table_is_read_is_removed_and_added()
     {
         let machine = machine();
         let mut saved = save(&machine);
@@ -1958,8 +1959,12 @@ mod tests
         saved.wake(&machine, |_| {}, |_, _| {}).unwrap();
         assert_eq!(
             saved.restore_table(&machine, at(DISK), &table),
-            Err(Refusal::NoTable)
+            Err(Refusal::Absent)
         );
+        assert_eq!(removed(&mut saved), [at(DISK)]);
+        saved.settle(&machine).unwrap();
+        saved.answered().unwrap();
+        assert_eq!(saved.take_added(), Ok((vec![at(DISK)], 0)));
     }
 
     // Defect caught: decode on over registers that were not saved.

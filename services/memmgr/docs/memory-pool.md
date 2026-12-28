@@ -1647,9 +1647,9 @@ never allocates and cannot fail. A deferred run is owned by memmgr and counted i
 to no process, and never granted; it keeps its budget node and stays charged to it until a recheck
 pools it (§ Distribution policy), and a donated run, charged to none, waits the same way (§ Pool
 Ingest). A donation checks each of its at most 4 runs once: three queries and one mapping-count
-query per 512 pages of the run, with G held. Init's 35 donated runs hold about 1130 pages together
-on a QEMU boot, so none takes more than 3 of those; a RAM cap that init did not forward can be of
-any size, and takes one per 2 MiB. Before every `PROCESS_DIED`, `RELEASE_MEMORY_CAPS`, and
+query per 512 pages of the run, with G held. On a QEMU boot init's 35 donated runs hold about 1130
+pages together on riscv64 and 1270 on x86_64, so none takes more than 3 of those; a RAM cap that
+init did not forward can be of any size, and takes one per 2 MiB. Before every `PROCESS_DIED`, `RELEASE_MEMORY_CAPS`, and
 `UNREGISTER_REGION`, and before any selection from the free pool fails (a `REQUEST_MEMORY_CAPS`
 grant, a demand fault's run, or memmgr's own arena, index, page-table, or `CSpace` growth), memmgr
 rechecks the deferred list, oldest run first, after a failed selection has drained the receive

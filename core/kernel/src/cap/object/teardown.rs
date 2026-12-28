@@ -40,7 +40,7 @@ use super::{
     ARENA_BATCH_PAGES, AddressSpaceObject, ArenaPage, CSpaceKernelObject, CascadeStack,
     DonationRecord, HolesCell, KernelObjectHeader, LastRef, MemoryObject, ObjectType, PagePool,
     RECORDS_PER_PAGE, RELEASE_BATCH_LEAVES, RecordPage, ancestor_group, block_page, donation_key,
-    free_object, interrupt_window, log_self_teardown, pool_lock, pool_unlock, release_freed,
+    free_object, interrupt_window, log_self_teardown, pool_lock, pool_unlock,
     release_observer_batch, release_source_waiters, retype_place, source_bytes,
 };
 use crate::cap::PAGE_BYTES;
@@ -747,8 +747,7 @@ impl Steps for Kernel
                     // As a sent one's: what the object's own teardown leaves
                     // unreferenced is not torn down in this step.
                     // SAFETY: the freed slot's reference; no lock is held.
-                    unsafe { release_freed(freed.as_sent()) };
-                    drop(releasing);
+                    unsafe { releasing.release(freed) };
                 }
             }
         }

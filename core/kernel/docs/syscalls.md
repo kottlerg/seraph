@@ -1425,21 +1425,23 @@ stopped when the reaper has done it, so such a thread can run until then
 ([capability-internals.md](capability-internals.md#reaper) § Reaper;
 [capability-model.md](../../../docs/capability-model.md) § Auto-reclaim). Every `Mmio` and `IoPort`
 capability references an object of its own, so deleting one frees it, which unmaps the mappings and
-withdraws the port bindings made through it (see § `SYS_MMIO_MAP` and § `SYS_IOPORT_BIND`). Freeing
-a `CSpace` or an `AddressSpace` first stops every thread bound to it (each becomes `Exited` with
-retained exit reason `EXIT_KILLED`; its Thread object is freed when its own last capability goes),
-so a process's threads never outlive either object (see
-[scheduling-internals.md](scheduling-internals.md) § Thread Registry). **The stop includes the
-caller**: a thread deleting the last capability to its own `CSpace` or `AddressSpace` — directly, or
-because the deleted object's teardown cascades into it — is stopped by that delete and the call does
-not return; the object is reclaimed once the thread is off its CPU. A delete that leaves the object
-to the reaper returns, and the reaper stops the caller at a later point. When another thread's
-syscall holds a pin on the object at the delete (see below), the delete is not the last release: it
-returns 0, and the reaper stops the threads and frees the object once that syscall has dropped its
-pin. An `AddressSpace` an Mmio capability's object has recorded a mapping into (§ `SYS_MMIO_MAP`) is
-likewise not released by the delete of its last capability: the delete returns 0, and the reaper
-makes the stop and the free once that Mmio object is freed and its record has released the space. A
-teardown of a Thread left `current` on a CPU that `fatal` halted never completes (see
+withdraws the port bindings made through it (see § `SYS_MMIO_MAP` and § `SYS_IOPORT_BIND`). What the
+free of an `Mmio`, `IoPort` or `Interrupt` object leaves unreferenced (the notification an
+`Interrupt` was bound to) is freed as if its capability had come in a message. Freeing a `CSpace` or
+an `AddressSpace` first stops every thread bound to it (each becomes `Exited` with retained exit
+reason `EXIT_KILLED`; its Thread object is freed when its own last capability goes), so a process's
+threads never outlive either object (see [scheduling-internals.md](scheduling-internals.md) § Thread
+Registry). **The stop includes the caller**: a thread deleting the last capability to its own
+`CSpace` or `AddressSpace` — directly, or because the deleted object's teardown cascades into it —
+is stopped by that delete and the call does not return; the object is reclaimed once the thread is
+off its CPU. A delete that leaves the object to the reaper returns, and the reaper stops the caller
+at a later point. When another thread's syscall holds a pin on the object at the delete (see below),
+the delete is not the last release: it returns 0, and the reaper stops the threads and frees the
+object once that syscall has dropped its pin. An `AddressSpace` an Mmio capability's object has
+recorded a mapping into (§ `SYS_MMIO_MAP`) is likewise not released by the delete of its last
+capability: the delete returns 0, and the reaper makes the stop and the free once that Mmio object
+is freed and its record has released the space. A teardown of a Thread left `current` on a CPU that
+`fatal` halted never completes (see
 [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol) §
 `dealloc_object(Thread)` Drain Protocol, invariant 3), nor does one of a `CSpace` or `AddressSpace`
 with such a thread bound (see [scheduling-internals.md](scheduling-internals.md) § Thread Registry):

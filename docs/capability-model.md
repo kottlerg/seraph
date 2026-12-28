@@ -1193,8 +1193,9 @@ and threads bound to it can run: such a delete does not stop a thread by the tim
 caller that needs one of these effects waits for it (`CAP_INFO_MEMORY_AVAILABLE`,
 `CAP_INFO_MEMORY_MAPPINGS`, a death observer). An `Mmio`, `IoPort` or `Interrupt` capability is torn
 down by its delete or revoke in every case, so the mappings and bindings made through it are gone
-when the call returns. See [capability-internals.md](../core/kernel/docs/capability-internals.md) §
-Reaper.
+when the call returns; an object that leaves unreferenced, as the notification an `Interrupt` was
+bound to, is torn down as if its capability had been sent. See
+[capability-internals.md](../core/kernel/docs/capability-internals.md) § Reaper.
 
 A holder that needs to learn when every other reference to an object has gone, a server that lent
 a client a derivation, binds a sole-reference observer to the object with

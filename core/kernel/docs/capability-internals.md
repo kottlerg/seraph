@@ -698,7 +698,8 @@ goes through `release_ref`. When the reference was the last one:
 
 | Last reference dropped by | Teardown |
 |---|---|
-| a delete of a capability of the `CSpace`'s own ([§ Origin of a Capability](#origin-of-a-capability)) | here: a `CSpace` or an `AddressSpace` with pauses ([§ Unfinished Deletes](#unfinished-deletes)), any other object to the end (`dealloc_object`) |
+| a delete of a capability of the `CSpace`'s own ([§ Origin of a Capability](#origin-of-a-capability)) | here: a `CSpace` or an `AddressSpace` with pauses ([§ Unfinished Deletes](#unfinished-deletes)), any other object to the end (`dealloc_object`), but for a device capability's |
+| the free of a device capability (`Mmio`, `IoPort`, `Interrupt`) by a delete or a teardown | `LastRef::teardown`, as each release that a revoke waits for ([§ Unfinished Revokes](#unfinished-revokes)) |
 | the free of any capability by a revoke, or of a buried one ([§ Unfinished Revokes](#unfinished-revokes)) by the reaper | `LastRef::teardown`: a revoke frees what others derived, whose size its caller did not choose |
 | the free of a capability that came in a message, or the source of a move | `LastRef::teardown` |
 | `release_ref`: a syscall's or a fault delivery's pin, a merge's consumed tail, a mapping record's address space, a replaced binding | `LastRef::teardown` |
@@ -1828,9 +1829,10 @@ that a delete or the teardown of a `CSpace` frees are counted in two counts in t
 counts in the count of the present phase, and the phase advances only when the other count is zero,
 so two advances after an instant every release that was under way at it is over, however many have
 begun since. The wait is outside the lock, with interrupt windows, in which the CPU answers the TLB
-shootdowns those releases can wait for. Each release is one batch's at most and keeps its CPU
-(interrupts masked, or preemption disabled in the reaper), so the wait is at most the rest of one
-batch's release on each other CPU.
+shootdowns those releases can wait for. Each release is one batch's at most, gives the reaper every
+object whose size its maker chose (`UnderWay::release`), and keeps its CPU (interrupts masked, or
+preemption disabled in the reaper), so the wait is at most the rest of one batch's release on each
+other CPU.
 
 ### Teardown Drain
 

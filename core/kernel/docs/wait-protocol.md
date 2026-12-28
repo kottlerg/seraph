@@ -78,16 +78,18 @@ one that does leaves the result and makes the thread ready.
 | A change of the thread's handler for the class of the delivery | The wait of the delivery | None: the delivery is made again |
 | The thread's death | Its own wait | None is read |
 | The death of the server, or its next receive without a reply | The wait for its reply | Interrupted; a delivery is unhandled |
-| The end of a receive capability while the endpoint has another | Every receive that waits at the endpoint | Interrupted |
+| The end of a receive capability that a receive was made through, while the endpoint has another | Every receive that waits at the endpoint | Interrupted |
 | The death of the object, or of an endpoint's last receive right | Every wait in its queues | Interrupted, or that no receiver is left; a delivery is unhandled |
 
-A receive capability ends for this when it is deleted, revoked or sent. What becomes of a thread
-whose delivery is unhandled is in [docs/fault-handling.md](../../../docs/fault-handling.md)
+A receive capability ends for this when it is deleted, revoked, moved or sent. What becomes of a
+thread whose delivery is unhandled is in [docs/fault-handling.md](../../../docs/fault-handling.md)
 § Delivery, Resume, and Kill.
 
 A hold of the thread's address space ends no wait. The event that ends the wait of a held thread
 leaves its result as for any other, and makes the thread stopped in place of ready until the
-release ([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Address-Space Hold).
+release. One thread goes on in spite of a hold: the one whose exception-class fault ends unhandled
+is made ready, and runs only to exit
+([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Address-Space Hold).
 
 A thread whose wait is over can begin the next one at once, on any object. An event that is still
 on its way to the old wait MUST find by the wait's number that it is over.
@@ -104,7 +106,7 @@ on its way to the old wait MUST find by the wait's number that it is over.
 - **No stale link.** A queue holds only threads that wait there, a run queue only threads that are
   ready and run nowhere.
 - **One CPU.** One CPU at a time runs a thread, and only from saved registers. None runs a thread
-  that is held.
+  that is held, but to end it after an unhandled exception.
 - **Nothing freed is reached.** While a thread or an object is freed, no CPU still has a step to
   take on it, and nothing names it.
 - **Every step ends.** No CPU waits in the kernel for what does not come, tries a busy lock again

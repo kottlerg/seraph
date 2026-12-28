@@ -316,6 +316,15 @@ const FAULTS: &[(&[Does], Told)] = &[
         &[on(0, &[Act::Drop(On::Endpoint)]), on(1, FAULT)],
         Told::NoReceiver,
     ),
+    // A hold that is never released does not keep it.
+    (
+        &[
+            on(0, &[RECEIVE, Act::Only(Only::Spin)]),
+            on(1, FAULT),
+            on(2, &[Act::Only(Only::Hold(1)), Act::Kill(0)]),
+        ],
+        Told::Unhandled,
+    ),
 ];
 
 #[test]
@@ -328,11 +337,14 @@ fn a_fault_ends_its_thread_unless_it_is_answered()
             Ok(explored) => explored.ends,
             Err((broken, way)) => panic!("the fault's {told:?} breaks {broken:?}:\n{way}"),
         };
-        let goes_on = matches!(told, Told::Reply(_)).then_some(Told::Done);
         assert!(ends.iter().any(|said| said[1][0] == Some(told)), "{ends:?}");
-        for said in ends.iter().filter(|said| said[1][0] == Some(told))
-        {
-            assert_eq!(said[1][1], goes_on, "after {told:?}");
-        }
+        // An act follows a fault that was answered and no other, and a fault
+        // that was delivered has an end.
+        let wrong = ends.iter().find(|[handler, [fault, next, _], _]| {
+            let goes_on = matches!(fault, Some(Told::Reply(_))).then_some(Told::Done);
+            let delivered = matches!(handler[0], Some(Told::Call(_)));
+            *next != goes_on || delivered && fault.is_none()
+        });
+        assert_eq!(wrong, None, "where a fault ends {told:?}");
     }
 }

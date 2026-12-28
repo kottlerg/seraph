@@ -413,7 +413,8 @@ impl Taking<'_>
             let object = &mut self.s.objects[on as usize];
             if !object.capability
             {
-                self.then(&[Do::Say(Told::Gone)]);
+                let fault = self.is_fault(me);
+                self.then(&[Do::Say(if fault { Told::NoReceiver } else { Told::Gone })]);
                 return;
             }
             object.refs += u8::from(!unpinned);
@@ -670,7 +671,14 @@ impl Taking<'_>
     {
         let cpus = self.model.scene.cpus;
         let here = self.cpu;
+        let fault = self.is_fault(at);
         let th = self.th(at);
+        let unhandled = matches!(th.told, Some(Told::Unhandled | Told::NoReceiver));
+        if th.run == Run::Blocked && th.marked && fault && unhandled
+        {
+            th.marked = false;
+            th.exits = true;
+        }
         if th.run != Run::Exited && !th.claimed
         {
             return Err(Broken::LateWake);

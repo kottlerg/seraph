@@ -377,6 +377,8 @@ pub struct Thread
     /// The hold found it running or waiting: it stops where it would next be
     /// ready.
     marked: bool,
+    /// The wake of its fault, unhandled, let it through a hold: it only exits.
+    exits: bool,
     act: u8,
     pub said: [Option<Told>; ACTS],
     todo: Todo,
@@ -450,7 +452,7 @@ pub enum Broken
     CutCall,
     /// The cancel of a fault's wait ended its thread.
     LostFault,
-    /// A held thread runs, or may.
+    /// A held thread runs, or may, and not only to exit.
     HeldRuns,
     /// A teardown left the thread it woke behind its own waits.
     Stranded,
@@ -690,6 +692,7 @@ impl Model
                     answer: None,
                     hold: Hold::Free,
                     marked: false,
+                    exits: false,
                     act: 0,
                     said: [None; ACTS],
                     todo: if does.is_some() { idle } else { Todo::NONE },
@@ -810,7 +813,7 @@ impl Model
             {
                 return Err(Broken::StaleQueued);
             }
-            if th.hold == Hold::Held && matches!(th.run, Run::Ready | Run::Running)
+            if th.hold == Hold::Held && !th.exits && matches!(th.run, Run::Ready | Run::Running)
             {
                 return Err(Broken::HeldRuns);
             }

@@ -2521,8 +2521,8 @@ fn populate_cspace(
         );
     }
 
-    // RISC-V: one SbiControl capability — the root forwarding authority. It
-    // carries every sanctioned SBI right; init attenuates per-consumer copies
+    // RISC-V: one SbiControl capability — the root authority over forwarded SBI
+    // calls and over the system sleep. It carries every sanctioned SBI right; init attenuates per-consumer copies
     // (devmgr serves pwrmgr a `SBI_RESET`-only derivative).
     let sbi_control_slot = if crate::arch::current::HAS_SBI
     {
@@ -2531,7 +2531,7 @@ fn populate_cspace(
         });
         let slot = insert_or_fatal(
             cspace,
-            SbiRights::RESET | SbiRights::BASE,
+            SbiRights::RESET | SbiRights::SUSPEND | SbiRights::BASE,
             ptr,
             "cannot allocate SbiControl capability",
         );

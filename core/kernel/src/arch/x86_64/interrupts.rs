@@ -1148,8 +1148,9 @@ pub fn remap_handles() -> Result<u64, crate::irq::RemapError>
 /// `SYS_IRQ_ACK` once it has registered a handler. Called by `irq::route` for the GSI's
 /// first route holder; the route is kept while a holder or a binding remains.
 ///
-/// The destination is the next CPU in turn (`irq::next_target_cpu`) that the current
-/// formats can name ([`nameable`]) and that has a free device vector. With remapping off
+/// The destination is the boot CPU, or the next CPU in turn when that cannot take the line
+/// (`irq::line_target_cpu`): one the current formats can name ([`nameable`]) and that has
+/// a free device vector. With remapping off
 /// the entry names the CPU's APIC id in the compatibility format; with it on, the
 /// vector's handle in the remappable format ([`super::remap`]), whose remapping entry
 /// devmgr has the IOMMU driver write before the line is unmasked.
@@ -1171,7 +1172,7 @@ pub unsafe fn route_device_irq(
         return Err(crate::irq::RouteError::NoSuchLine);
     }
     let destination =
-        crate::irq::next_target_cpu(can_take_source).ok_or(crate::irq::RouteError::Exhausted)?;
+        crate::irq::line_target_cpu(can_take_source).ok_or(crate::irq::RouteError::Exhausted)?;
     #[expect(
         clippy::cast_possible_truncation,
         reason = "the destination is below CPU_COUNT, which fits u32"
@@ -1185,7 +1186,7 @@ pub unsafe fn route_device_irq(
     };
     let entry_destination = if remap() == crate::irq::Remap::Off
     {
-        // SAFETY: `destination` is below CPU_COUNT (`next_target_cpu`).
+        // SAFETY: `destination` is below CPU_COUNT (`line_target_cpu`).
         let apic_id = unsafe { crate::percpu::apic_id_for(destination) };
         u8::try_from(apic_id)
             .ok()

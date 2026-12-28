@@ -886,6 +886,8 @@ unsafe fn kernel_entry_post_rebase(
     // read it.)
     // SAFETY: single-threaded boot Phase 6; first and only call.
     let mmio_apertures = unsafe { platform::validate_mmio_apertures(boot_info_phys) };
+    // SAFETY: single-threaded boot Phase 6, before any syscall; the one call.
+    unsafe { platform::init_sleep(boot_info_phys, mmio_apertures) };
 
     // ── Phase 7: capability system ─────────────────────────────────────────────
     // Initialises the root CSpace and mints initial capabilities for all

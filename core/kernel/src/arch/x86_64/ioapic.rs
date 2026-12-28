@@ -86,9 +86,10 @@
 //! dispatch on its own CPU, inside that CPU's delivery gate (`irq::DeliveryGate`).
 //!
 //! # Destination
-//! Each route names one destination CPU, chosen at route time by `irq::next_target_cpu`
-//! among the CPUs whose APIC id the 8-bit physical destination field of a redirection
-//! entry can name: below [`BROADCAST_APIC_ID`] (`0xFF`, which delivers to every CPU;
+//! Each route names one destination CPU, chosen at route time by `irq::line_target_cpu`
+//! (the boot CPU, or another when that cannot take the line) among the CPUs whose APIC id
+//! the 8-bit physical destination field of a redirection entry can name: below
+//! [`BROADCAST_APIC_ID`] (`0xFF`, which delivers to every CPU;
 //! `interrupts::route_device_irq`). An I/O APIC cannot name a CPU with a wider x2APIC id
 //! without interrupt remapping (`SYS_IRQ_REMAP`, `super::remap`); with it on, an entry names
 //! a handle, and the CPU's index must be below `super::remap::REMAP_CPU_LIMIT`.

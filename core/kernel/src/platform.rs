@@ -157,22 +157,7 @@ fn validate_apertures_inner(info: &'static BootInfo) -> ValidatedApertures
         crate::fatal("mmio_apertures.entries is null with non-zero count");
     }
 
-    let mmap: &'static [MemoryMapEntry] = if info.memory_map.count == 0
-        || info.memory_map.entries.is_null()
-    {
-        &[]
-    }
-    else
-    {
-        // SAFETY: Phase 0 confirmed memory_map pointer is valid and non-null;
-        // direct map is active; count bounds the slice.
-        unsafe {
-            core::slice::from_raw_parts(
-                phys_to_virt(info.memory_map.entries as u64) as *const MemoryMapEntry,
-                info.memory_map.count as usize,
-            )
-        }
-    };
+    let mmap = boot_memory_map(info);
 
     let entries_phys = ap.entries as u64;
     // A slice whose end wraps lies in no memory.
@@ -198,6 +183,42 @@ fn validate_apertures_inner(info: &'static BootInfo) -> ValidatedApertures
         counts.skipped
     );
     ValidatedApertures { raw, mmap }
+}
+
+/// The boot memory map, or no entries when `info` names none.
+fn boot_memory_map(info: &'static BootInfo) -> &'static [MemoryMapEntry]
+{
+    let map = &info.memory_map;
+    if map.count == 0 || map.entries.is_null()
+    {
+        return &[];
+    }
+    // SAFETY: Phase 0 confirmed the memory map pointer is valid and non-null;
+    // the direct map is active; count bounds the slice.
+    unsafe {
+        core::slice::from_raw_parts(
+            phys_to_virt(map.entries as u64) as *const MemoryMapEntry,
+            map.count as usize,
+        )
+    }
+}
+
+/// Hand the boot handover's sleep registers to the architecture, with the
+/// memory map and the `apertures` it judges them against
+/// (`arch::current::sleep::init`).
+///
+/// # Safety
+/// Must be called once, during Phase 6, single-threaded, with the direct map
+/// active.
+#[cfg(not(test))]
+pub unsafe fn init_sleep(boot_info_phys: u64, apertures: ValidatedApertures)
+{
+    // SAFETY: boot_info_phys was validated in Phase 0; the direct physical map
+    // is active since Phase 3.
+    let info: &'static BootInfo = unsafe { &*(phys_to_virt(boot_info_phys) as *const BootInfo) };
+    let ranges = apertures.iter().map(|ap| (ap.phys_base, ap.size));
+    // SAFETY: the one call, single-threaded, before any syscall (contract).
+    unsafe { crate::arch::current::sleep::init(&info.sleep, boot_memory_map(info), ranges) };
 }
 
 /// The end of the `count`-entry aperture slice at `entries_phys`, or `None`

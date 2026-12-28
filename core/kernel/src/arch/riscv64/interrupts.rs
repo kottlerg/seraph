@@ -30,8 +30,10 @@
 //! # Device interrupts
 //! The controller is AIA, whose mechanism [`super::aia`] holds: each routed APLIC
 //! source is forwarded as a message to one hart's IMSIC file, its target, chosen at
-//! route time ([`route_device_irq`], through `irq::next_target_cpu`): the harts in
-//! turn, so device interrupts spread over the harts. The hart that takes the
+//! route time ([`route_device_irq`], through `irq::line_target_cpu`): the boot hart,
+//! which enters and leaves a system sleep, while it has a free identity. A message
+//! target takes the harts in turn ([`alloc_message_target`], through
+//! `irq::next_target_cpu`), so message interrupts spread over them. The hart that takes the
 //! external-interrupt trap claims the identity and dispatches the source its entry
 //! names; masking and unmasking are APLIC register writes any hart can make.
 //!
@@ -1222,8 +1224,8 @@ pub fn unmask(irq: u32)
 
 /// Route device IRQ `irq` (an APLIC domain's source, `aia::route`), leaving it masked
 /// at the controller: pick
-/// its target hart (the next in turn with a free IMSIC identity,
-/// `irq::next_target_cpu`), take an identity in that hart's file, and program the
+/// its target hart (the boot hart, or another when that has no free IMSIC identity,
+/// `irq::line_target_cpu`), take an identity in that hart's file, and program the
 /// source's trigger and polarity from `mode` (the `SYS_IRQ_ROUTE` word, which
 /// `irq::route` validated and recorded) and its target (`aia::route`). The driver
 /// unmasks via `SYS_IRQ_ACK` once it has registered a handler. Returns the hart and

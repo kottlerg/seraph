@@ -694,6 +694,11 @@ pub unsafe fn init_bsp_local();
 /// `mask` and `unmask` both hold `IOAPIC_LOCK`, and each writes the line's kept
 /// low dword with no read of the entry.
 pub fn acknowledge(irq: u32);
+/// End a delivery of `irq` that this CPU accepted and lost over a stop, with the
+/// line masked and no interrupt in service: on x86-64 an EOI of the line's I/O
+/// APIC pin when its entry still waits for one (cpu-stop.md § Interrupts);
+/// nothing on RISC-V, whose APLIC keeps nothing of a delivery it forwarded.
+pub fn acknowledge_lost(irq: u32);
 pub fn mask(irq: u32);
 pub fn unmask(irq: u32);
 

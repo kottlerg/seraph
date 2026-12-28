@@ -7711,6 +7711,22 @@ fn heaviest_in_window(
     heaviest
 }
 
+/// The load the busy pull weighs `cpu` by as a victim: its queued `load`, or 0
+/// for a stopped CPU, which keeps the threads queued on it until it starts again
+/// (`cpu_stop`; [`pull_under_cpu_locks`] refuses one that is being stopped). A
+/// load no pull would act on does not read the online set.
+fn victim_load(cpu: usize, load: u32) -> u32
+{
+    if exceeds_imbalance(load, 0) && !crate::cpu_online::is_online(cpu)
+    {
+        0
+    }
+    else
+    {
+        load
+    }
+}
+
 /// Per-tick load-balance step of a CPU running a thread other than its idle
 /// thread, run from that CPU's `timer_tick`; an idle CPU pulls nothing, a busy
 /// one pushing to it ([`try_push_to_idle`]). It picks a victim by its own load
@@ -7756,7 +7772,7 @@ unsafe fn try_pull_balance(this_cpu: usize)
             let their_sched = unsafe { scheduler_ptr(cpu) };
             // SAFETY: the slot holds CPU `cpu`'s initialised scheduler, reached
             // through shared references only; the load is atomic.
-            unsafe { (*their_sched).current_load() }
+            victim_load(cpu, unsafe { (*their_sched).current_load() })
         };
         match empty_queue_victim(window, load, |cpu| on_other_node(this_cpu, cpu))
         {
@@ -7787,7 +7803,7 @@ unsafe fn try_pull_balance(this_cpu: usize)
         let their_sched = unsafe { scheduler_ptr(v) };
         // SAFETY: the slot holds CPU `v`'s initialised scheduler, reached
         // through shared references only; the load is atomic.
-        let their_load = unsafe { (*their_sched).current_load() };
+        let their_load = victim_load(v, unsafe { (*their_sched).current_load() });
         if !exceeds_imbalance(their_load, my_load)
         {
             return;
@@ -7915,9 +7931,10 @@ unsafe fn pull_under_cpu_locks(src_cpu: usize, dst_cpu: usize, rule: PullRule) -
     let dst_ptr = unsafe { scheduler_ptr(dst_cpu) };
     // SAFETY: as for src.
     let dst = unsafe { &*dst_ptr };
-    // Exact under the destination's lock, where the request is made: a CPU
-    // asked to stop would keep the thread until it starts again.
-    if dst.stop_requested()
+    // Exact under both locks, where a request is made: a CPU asked to stop
+    // keeps the threads queued on it until it starts again, and would keep one
+    // moved to it as long.
+    if src.stop_requested() || dst.stop_requested()
     {
         return PullOutcome::Deferred;
     }
@@ -13789,6 +13806,26 @@ mod rt_push_tests
             matches!(target(0), Some(1 | 3)),
             "the least loaded is stopped"
         );
+    }
+
+    // Defect caught: a busy CPU that pulls the threads a stopped CPU keeps, or
+    // that finds no other victim while the stopped one is the heaviest.
+    #[test]
+    fn a_stopped_cpu_is_no_victim()
+    {
+        crate::cpu_online::host::stop(&[2]);
+        let loads = [0, 5, 9, 4];
+        let window = ScanWindow::new(4, 0, Some(0));
+        let pick = |loads: [u32; 4]| {
+            empty_queue_victim(window, |cpu| victim_load(cpu, loads[cpu]), |_| false)
+        };
+        assert_eq!(pick(loads), Ok(1), "the heaviest is stopped");
+        assert_eq!(
+            pick([0, 1, 9, 1]),
+            Err(None),
+            "only the stopped CPU is past it"
+        );
+        assert_eq!(victim_load(1, 9), 9);
     }
 
     // Defect caught: a scan that reads more than CPU_SCAN_WINDOW CPUs, so a

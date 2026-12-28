@@ -3804,14 +3804,14 @@ pub enum SystemInfoType
     LateTicks           = 22,
 
     /// Stop the application processor arg2 names, or start it again, as the
-    /// word in arg1 says (CPU_STOP_STOP 0, CPU_STOP_START 1), for a caller
+    /// word in arg1 says (CPU_STOP_STOP 1, CPU_STOP_START 2), for a caller
     /// whose SchedControl capability in arg3 covers every settable level:
-    /// the threads queued on a stopped CPU, and those pinned to it, wait for
-    /// its start whatever their level. Returns 0 once the CPU has halted, or
-    /// once it is online again. A CPU that does not start again halts the
-    /// system. A test entry (cpu-stop.md § The test entry): only a kernel
-    /// built with debug assertions answers it, and every other one answers
-    /// InvalidArgument.
+    /// the threads queued on a stopped CPU, those pinned to it, and those whose
+    /// deadline is on its sleep list wait for its start whatever their level.
+    /// Returns 0 once the CPU has halted, or once it is online again. A CPU
+    /// that does not start again halts the system. A test entry (cpu-stop.md
+    /// § The test entry): only a kernel built with debug assertions answers it,
+    /// and every other one answers InvalidArgument.
     CpuStop             = 23,
 }
 ```

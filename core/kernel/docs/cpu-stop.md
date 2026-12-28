@@ -33,6 +33,7 @@ the online set:
 |---|---|
 | A TLB shootdown | Takes it out of the request ([memory-internals.md](memory-internals.md) § SMP TLB Shootdown) |
 | Every choice of a CPU for a thread (`takes_threads`) | Passes over it ([scheduler.md](scheduler.md) § Affinity) |
+| The busy pull's choice of a CPU to take a thread from (`victim_load`) | Counts it as a CPU without load ([scheduler.md](scheduler.md) § Load Balancing) |
 | The choice of a CPU for an interrupt (`irq::next_target_cpu`) | Passes over it |
 | The all-idle softlockup sweep | Counts it as a CPU without work ([scheduling-internals.md](scheduling-internals.md) § Softlockup Watchdog) |
 
@@ -84,6 +85,13 @@ wait so whatever its level, an RT thread too. The wait is bounded by the time th
 and whoever stops a CPU bounds that: the kernel holds no timer for it. No placement gives a stopped
 CPU a thread that may run elsewhere, but a wake of a thread pinned to it does.
 
+The same holds for a thread that waits with a deadline (a sleep, or a timed wait of any kind). Its
+deadline is on the sleep list of the CPU it parked on, whose ticks alone expire it
+([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Timed-Wake Delay). While that CPU
+is stopped the deadline passes unseen, whatever the thread's affinity, and the thread wakes at the
+CPU's first ticks after its start. A wake by what it waits for reaches it meanwhile, as any wake
+does.
+
 An evacuation was rejected. A sleep stops every application processor, so it would pile every thread
 on the boot CPU, lose where each ran, and be undone by the load balancer after the wake, to move
 threads that run nowhere meanwhile.
@@ -119,8 +127,10 @@ A stopped CPU keeps the interrupt sources that were routed to it. One that a dev
 meanwhile is lost, or stays accepted at a controller that waits for its acknowledgement, and the
 kernel cannot tell which. So a CPU that starts again signals the receivers of every source it
 serves once, wired lines and message targets alike (`irq::redeliver`), as a delivery of each would,
-before it enters its idle loop. A line is masked by it until its receivers acknowledge, and its
-acknowledgement at the controller frees one that was accepted and never served. A receiver can
+before it enters its idle loop. A line is masked by it until its receivers acknowledge. On x86-64 an
+I/O APIC entry whose delivery was accepted and never served still waits for an EOI, which the CPU's
+own local APIC cannot give, since the start cleared the vector from it; the CPU gives it at the I/O
+APIC, before it signals (`ioapic::release_lost`). A receiver can
 therefore be signalled when its device raised nothing, which the interrupt contract allows
 ([docs/device-management.md](../../../docs/device-management.md) § Interrupt Delivery).
 

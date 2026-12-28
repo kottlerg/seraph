@@ -1073,6 +1073,9 @@ Softlockup Watchdog).
   selection converges only probabilistically and on small topologies sometimes wastes many ticks
   before picking the busy CPU.
 
+A stopped CPU ([cpu-stop.md](cpu-stop.md)) counts as one with no load, so neither choice takes it
+(`sched::victim_load`); a load past the threshold costs one read of the online set.
+
 A busy CPU pulls at most one thread a tick, and only past the threshold, so two busy CPUs never
 trade threads: the steady state the threshold protects.
 
@@ -1288,6 +1291,7 @@ pull_unpinned_ready(src, dst, rule):
     if !try_lock(min(src, dst).scheduler.lock): return   // ascending-CPU order
     if !try_lock(max(src, dst).scheduler.lock):
         unlock(min); return
+    if src or dst is asked to stop: unlock both; return Deferred  // cpu-stop.md
     puller = Idle if dst.has_no_work() else Busy         // whether it runs what it takes at once
     if !rule.passes(src.current_load(), dst.current_load(), puller):
         unlock both; return RuleFailed                   // the caller's reading no longer holds
@@ -2206,7 +2210,9 @@ A stopped CPU ([cpu-stop.md](cpu-stop.md)) is still named by an affinity. A thre
 waits in its run queue until it starts again, and so does every thread queued there at the stop.
 That wait is bounded only by the time the CPU stays stopped, which is for whoever stops it to bound;
 the kernel's one such caller is a test entry. Placement for a thread with no hard affinity passes
-over a stopped CPU, as do the RT push and the idle push (`takes_threads`).
+over a stopped CPU, as do the RT push and the idle push (`takes_threads`), and the busy pull takes
+no thread from one (`victim_load`, `pull_under_cpu_locks`). A thread that parked there with a
+deadline waits for the restart too, once its deadline has passed.
 
 Hard affinity is intended for:
 - Interrupt-handling threads that must run on specific CPUs (NUMA, IRQ affinity)

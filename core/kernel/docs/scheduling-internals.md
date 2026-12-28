@@ -1880,12 +1880,14 @@ Consumer side (`idle_thread_entry`, `core/kernel/src/sched/mod.rs`):
    while sole_reference::work_pending()
          && !has_runnable() { sole_reference::drain() }  // unmasked; a hint only
 1. Mask interrupts;
-   duties_done = !has_runnable();
+   duties_done = !dispatches_thread();             // a stop request (cpu-stop.md) is no thread
    if duties_done { idle_duties() }                // scheduler.md § Idle Thread
 1a. if monitored: idle_wake.begin_poll()           // swap(POLLING, AcqRel)
 2. has_work = current_scheduler().has_runnable()   // non_empty.load(Acquire)
 3. if has_work {
        if monitored: idle_wake.end_poll()          // swap(0, AcqRel)
+       if duties_done && stop_requested()
+             && !holds_against_stop() { stop_this_cpu() }  // returns only if the halt is refused
        enable interrupts;
        schedule(Requeue::Always);                  // pick up the work
        continue;

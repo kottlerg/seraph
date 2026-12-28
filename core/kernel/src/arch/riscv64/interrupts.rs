@@ -1776,6 +1776,12 @@ pub fn are_enabled() -> bool
 /// pended again at its unmask ([`unmask`]), once its receivers have acknowledged.
 pub fn acknowledge(_irq: u32) {}
 
+/// End a delivery of interrupt id `irq` that the hart lost over a stop: a no-op,
+/// for the reasons [`acknowledge`] is one. The APLIC keeps nothing of a delivery it
+/// forwarded, and pends a level-sensitive source again at its unmask.
+#[cfg(not(test))]
+pub fn acknowledge_lost(_irq: u32) {}
+
 // ── IPI infrastructure ────────────────────────────────────────────────────────
 
 /// Send a TLB shootdown IPI to a target hart ([`super::aia::send_ipi`]).

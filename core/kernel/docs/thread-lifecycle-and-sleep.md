@@ -342,6 +342,10 @@ wake does, within the terms of [scheduler.md § Wake Preemption](scheduler.md#wa
 | The carry, when every try met a busy source: the thread is linked at the tail of the CPU's carry queue, or, when another CPU's queue already holds it (an earlier park of the thread carried there), the park is merged into that queue, which then retries it | `c` | One compare-exchange of the carry word, repeated only after another CPU's merge or retry |
 | The retries: the queue's CPU tries the thread within `ceil(n / 63)` of its ticks of its link or its last try, `n` being the queue's length, a try being the claim above, and a try that meets a busy source on every try-lock puts the park back in its place; once the thread is the queue's head, the next round's first retry claims it through the source lock's ticket queue (`ipc::lock_bound_source`), behind at most one hold per other CPU; each tick with that CPU's masked interval, tick work and the retries ahead of the thread | `q` | Within `k + 1` ticks of `q` after the link, `k` being the threads linked ahead of it then, so linear in the parks carried ahead of it, which a holder of many timed parks on sources it keeps busy can raise; a park whose source is free resolves at its first try, within `ceil(n / 63)` ticks |
 
+The bounds hold while `c` and `q` run. A CPU that is stopped ([cpu-stop.md](cpu-stop.md) § The
+threads of a stopped CPU) takes no tick, so an entry on its list waits for its restart as well. Its
+carry queue is empty, since a CPU does not stop while it carries a park.
+
 A plain sleep, and a timed IPC park claimed in the tick that pops it, wait for the first seven
 terms, the first on the parker's CPU and the rest on `c`. A carried park adds the last two, on the
 CPU whose queue holds the thread: `c`, unless the carry merged the park into another CPU's queue.

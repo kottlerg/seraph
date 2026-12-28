@@ -959,8 +959,9 @@ pub fn eoi() {}
 /// and a write of the whole entry, outside the lock its register writes take, so an
 /// entry write landing between the two is lost or restores the Remote IRR the
 /// broadcast cleared. The EOI is a trapping write, done when the broadcast is, and
-/// every entry write ([`super::ioapic::route`], [`mask`], [`unmask`], the
-/// stuck-entry check's pin EOI) holds the same lock, so none overlaps it.
+/// every entry write ([`super::ioapic::route`], [`mask`], [`unmask`], a pin EOI of
+/// [`acknowledge_lost`] or the stuck-entry check) holds the same lock, so none
+/// overlaps it.
 ///
 /// Must be called from within an interrupt handler before returning.
 /// `_irq` is ignored (the local-APIC EOI register is level-independent).
@@ -973,6 +974,18 @@ pub fn acknowledge(_irq: u32)
 /// No-op test stub.
 #[cfg(test)]
 pub fn acknowledge(_irq: u32) {}
+
+/// End a delivery of line `irq` that the executing CPU accepted and lost to the
+/// INIT that started it again, at the line's I/O APIC
+/// ([`super::ioapic::release_lost`]). The INIT cleared the vector from the local
+/// APIC, whose EOI would find nothing in service and broadcast nothing. A message
+/// target has no entry, and needs none. The line is masked, and the CPU serves no
+/// interrupt.
+#[cfg(not(test))]
+pub fn acknowledge_lost(irq: u32)
+{
+    super::ioapic::release_lost(irq);
+}
 
 /// The offset from the ISR or IRR base of the bank holding `vector`'s bit, and the bit
 /// within that bank.

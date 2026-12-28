@@ -2554,9 +2554,9 @@ pub enum SystemInfoType
     /// CPU has halted, or is online again. A test entry, which only a kernel
     /// built with debug assertions answers: a release kernel returns
     /// `InvalidArgument` whatever the arguments. It is the only way to leave one
-    /// CPU stopped while others run, and the threads that CPU queues, or that
-    /// are pinned to it, wait until it starts again
-    /// (core/kernel/docs/syscalls.md § `SYS_SYSTEM_INFO`).
+    /// CPU stopped while others run, and the threads that CPU queues, that are
+    /// pinned to it, or whose deadline is on its sleep list wait until it starts
+    /// again (core/kernel/docs/syscalls.md § `SYS_SYSTEM_INFO`).
     CpuStop = 23,
 }
 

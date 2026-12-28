@@ -1905,11 +1905,49 @@ pub unsafe fn dispatch_device_irq(entry: &SlotEntry)
     unsafe { dispatch(&Hardware, gate(cpu), entry, route_of, &signal_one) };
 }
 
+/// The controls of a delivery the CPU makes for an interrupt it lost
+/// ([`redeliver`]): [`Hardware`]'s, but for the acknowledgement. The CPU has no
+/// interrupt in service, so an acknowledgement through it would reach no
+/// controller, and the line's own is given to its controller instead.
+#[cfg(not(test))]
+struct LostDelivery;
+
+#[cfg(not(test))]
+impl Controls for LostDelivery
+{
+    fn mask(&self, irq: u32)
+    {
+        Hardware.mask(irq);
+    }
+
+    fn acknowledge(&self, irq: u32)
+    {
+        crate::arch::current::interrupts::acknowledge_lost(irq);
+    }
+
+    fn unmask(&self, irq: u32)
+    {
+        Hardware.unmask(irq);
+    }
+
+    unsafe fn unroute(&self, irq: u32, target: Target)
+    {
+        // SAFETY: the caller's contract is the callee's.
+        unsafe { Hardware.unroute(irq, target) };
+    }
+
+    fn wait_out(&self, cpu: u32)
+    {
+        Hardware.wait_out(cpu);
+    }
+}
+
 /// Deliver once, through each occupied slot of `row`, what its interrupt would
 /// have: called by a CPU that starts after a stop (`cpu_stop`), whose controller
 /// lost every interrupt raised for it since it halted. A line is masked until its
-/// receivers acknowledge it, as at any delivery, and its acknowledgement at the
-/// controller also frees one the CPU accepted before its halt and never served.
+/// receivers acknowledge it, as at any delivery, and a delivery of it that the
+/// CPU accepted and never served is ended at the line's controller
+/// ([`LostDelivery`]), which would otherwise forward nothing more of the line.
 /// A receiver can be signalled with nothing raised, which the interrupt contract
 /// allows (docs/device-management.md § Interrupt Delivery).
 ///
@@ -1930,7 +1968,7 @@ pub unsafe fn redeliver(row: &[SlotEntry])
         // SAFETY: interrupts are disabled; this is the executing CPU's gate and
         // `entry` a slot of its row (contract), and `route_of` is
         // dispatch_device_irq's.
-        unsafe { dispatch(&Hardware, gate, entry, route_of, &signal_one) };
+        unsafe { dispatch(&LostDelivery, gate, entry, route_of, &signal_one) };
         // SAFETY: `saved` is this CPU's, from the save above.
         unsafe { crate::arch::current::cpu::restore_interrupts(saved) };
     }

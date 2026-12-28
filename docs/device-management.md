@@ -189,7 +189,8 @@ its own or devmgr withdrew it:
    copy of its Interrupt capabilities, and runs the reset the driver's declaration names (the VirtIO
    status reset, a PCI Express Function Level Reset, or none), waiting for a VirtIO reset to be
    confirmed for at most `RESET_TIMEOUT` (5 s) and for a Function Level Reset `FLR_COMPLETION_MS`
-   (100 ms). A device whose declaration names no reset is never confirmed quiet.
+   (100 ms). A device whose declaration names no reset, or one the device does not offer, is never
+   confirmed quiet.
 3. **Memory freed.** procmgr holds back the `PROCESS_DIED` of a driver devmgr created with
    `CREATE_DMA_HOLD`, however the driver died, so memmgr keeps its frames on the driver's record,
    out of the pool. devmgr releases the hold (`RELEASE_HOLD`) only when the IOMMU blocked the

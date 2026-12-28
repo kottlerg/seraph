@@ -304,8 +304,9 @@ responsibilities are:
      (`devmgr_firmware::pci`, 100 ms), and, once the Vendor ID answers, writes back the BARs and
      Device Control as they read before the reset, which clears them, with the function's decode off
      (`devmgr_firmware::flr`). It confirms the reset when the BARs read back as written: the next
-     bind's caps cover the addresses they hold. A declaration of no reset, or of a VirtIO reset for
-     a device whose status byte no delivered BAR holds, is never confirmed.
+     bind's caps cover the addresses they hold. A declaration of no reset, of a VirtIO reset for a
+     device whose status byte no delivered BAR holds, or of a Function Level Reset the function does
+     not offer, both of which the bind finds, is never confirmed.
   5. devmgr sends `DESTROY_PROCESS` on the driver's process handle, which it
      keeps while the driver is served; procmgr tears a live driver down, and a
      dead one it has reaped already is a no-op. Every driver of a DMA

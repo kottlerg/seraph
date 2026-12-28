@@ -2143,7 +2143,15 @@ fn fill_pci_device(
     dev.reset = match decl.reset
     {
         Reset::None => StopReset::None,
-        Reset::PcieFlr => StopReset::Flr,
+        Reset::PcieFlr if dev.config.offers_function_level_reset() => StopReset::Flr,
+        Reset::PcieFlr =>
+        {
+            std::os::seraph::log!(
+                warn: "{}: the device offers no function level reset",
+                name
+            );
+            StopReset::None
+        }
         Reset::VirtioStatus { .. } =>
         {
             // The layout is `Some`: a VirtIO status reset without one was
@@ -4095,6 +4103,17 @@ impl FunctionConfig
         confirmed
     }
 
+    /// Whether the function offers a Function Level Reset
+    /// ([`firmware::flr::offered`]); `false` when its page cannot be mapped.
+    fn offers_function_level_reset(&self) -> bool
+    {
+        self.mapped("function level reset", |va| {
+            // SAFETY: `va` is the configuration page mapped for this closure.
+            firmware::flr::offered(&unsafe { ConfigRegs::new(va) })
+        })
+        .unwrap_or(false)
+    }
+
     /// Reset the function with a PCI Express Function Level Reset
     /// ([`firmware::flr`]): initiate it, wait
     /// [`firmware::pci::FLR_COMPLETION_MS`] (PCI Express Base Specification
@@ -4102,7 +4121,7 @@ impl FunctionConfig
     /// A completed reset leaves the function's Command register clear, so it
     /// neither performs DMA nor asserts its line. Returns whether the function
     /// answers after the wait with its BARs restored; `false`, logged, when
-    /// the page cannot be mapped, the function does not support the reset,
+    /// the page cannot be mapped, the function no longer offers the reset,
     /// it does not answer, or its BARs do not read back.
     fn function_level_reset(&self) -> bool
     {

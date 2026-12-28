@@ -12,7 +12,7 @@
 //! The parties, each a sequence of steps that are atomic with respect to the
 //! others (a lock acquisition, a ticket taken, a read under a held lock):
 //! - two cancellers of the thread's snapshotted park, each a dying
-//!   thread's drain step 11, an upcall's cancel, or the sleep
+//!   thread's drain step 10, an upcall's cancel, or the sleep
 //!   timer's waited retry of the expiry its CPU has carried longest
 //!   (`cancel_for_timeout` with `ExpiryLock::Ticket`): take the
 //!   thread's `sched_lock`, read the binding, take a ticket on the source

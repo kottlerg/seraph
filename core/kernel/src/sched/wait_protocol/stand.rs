@@ -862,8 +862,6 @@ impl Stand
         // lock is held.
         unsafe { crate::cap::object::end_dying_waits(tcb) };
         // SAFETY: as above.
-        unsafe { crate::cap::object::await_wake_in_flight(tcb) };
-        // SAFETY: as above.
         unsafe { sched::expiry_pins_wait(tcb) };
         // SAFETY: nothing names the thread any more.
         unsafe { (*tcb).magic = 0 };

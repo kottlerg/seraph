@@ -1648,7 +1648,7 @@ the stops' cancellations, like a dying thread's own drain, reach the IPC source 
 parked on only through its binding, re-read under the thread's `sched_lock`, which proves the source
 not yet freed (see
 [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol) §
-`dealloc_object(Thread)` Drain Protocol, step 11). A waker that claimed the thread holds the source
+`dealloc_object(Thread)` Drain Protocol, step 10). A waker that claimed the thread holds the source
 live until its wake nulls the binding: device IRQ delivery through the reference its binding holds
 on the Notification, which a change gives up only after waiting out the CPU's delivery gate
 (`irq::DeliveryGate`), fault delivery through the reference it pins on the handler endpoint, and the

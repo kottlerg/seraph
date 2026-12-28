@@ -398,6 +398,22 @@ const UPCALLS: &[Case] = &[
 ];
 
 const THREAD_DEATHS: &[Case] = &[
+    // The caller claims the server in its own CPU's slot, without the endpoint's
+    // lock, so nothing but the server's pin orders its bind before the kill.
+    Case {
+        name: "kill_local_server",
+        scene: Scene {
+            cpus: 2,
+            ticks: &[],
+            members: &[],
+            threads: &[on(0, &[RECEIVE]), on(0, &[CALL]), on(1, &[Act::Kill(0)])],
+            runs: DRAWN,
+        },
+        reached: &[
+            &[&[], &[Interrupted], &[Done]],
+            &[&[Call(512)], &[Interrupted], &[Done]],
+        ],
+    },
     Case {
         name: "kill_waiter",
         scene: Scene {

@@ -188,9 +188,9 @@ under the source lock before any waker can claim them. The reply wake takes no s
 § Lock Hierarchy rule 5). `endpoint_reply` reaches the binding only after the caller's
 `Blocked` commit under `ep.lock`, and so does the dying-server reply-bound wake in
 `dealloc_object(Thread)`, which takes no `ep.lock`: its claim follows the dying thread's
-park-cancelling `Exited` commit and off-CPU gates, which order it after the caller's commit
+park-cancelling `Exited` commit and its gates, which order it after the caller's commit
 ([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § `dealloc_object(Thread)`
-Drain Protocol, step 10). No current waker reaches the `Running` arm; a waker that did would
+Drain Protocol, step 13). No current waker reaches the `Running` arm; a waker that did would
 set `wake_pending`, the caller's commit would return `RefusedWake`, and `endpoint_call`
 would roll the call back.
 

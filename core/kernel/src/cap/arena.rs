@@ -11,17 +11,17 @@
 //! part of its band, and a message-signaled `Interrupt` are funded by the
 //! `CSpace` the syscall inserts into: each takes a 128-byte chunk of a page
 //! from that `CSpace`'s slot-page pool, which its holder funds the way it
-//! funds slots. Chunk 0 of each arena page holds the page's header (`cap::object::ArenaPage`), a kernel
-//! object whose reference count counts the page's live chunks; the wrapper
-//! keeps the free-chunk list and the list of its arena pages.
-//! core/kernel/docs/capability-internals.md § Body Arena owns the design,
-//! including how a dying `CSpace` keeps only the pages that still hold a live
-//! body.
+//! funds slots. Chunk 0 of each arena page holds the page's header
+//! (`cap::object::ArenaPage`), a kernel object whose reference count counts the
+//! page's live chunks; the wrapper keeps the free-chunk list and the list of
+//! its arena pages. core/kernel/docs/capability-internals.md § Body Arena owns
+//! the design, including how a dying `CSpace` keeps only the pages that still
+//! hold a live body.
 //!
 //! This module holds the parts that are pure logic: the carving and linking of
 //! chunks within a page ([`carve_page`], [`push_chunk`], [`pop_chunk`]), and
-//! the cut of a donation's span around its kept arena pages ([`cut`]). The caller serialises the chunk list (the
-//! wrapper's pool lock).
+//! the cut of a donation's span around its kept arena pages ([`cut`]). The
+//! caller serialises the chunk list (the wrapper's pool lock).
 
 use core::sync::atomic::{AtomicU64, Ordering};
 

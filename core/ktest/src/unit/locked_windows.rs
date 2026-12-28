@@ -50,15 +50,15 @@ use crate::{TestContext, TestResult};
 /// acknowledged inside it on a host whose acknowledgements take hundreds of
 /// microseconds.
 const WAITERS: usize = 512;
-/// Threads bound to the dying object of the stop, hold and withdrawal cases: 1024 acted visits of
+/// Threads bound to the dying object of the stop and hold cases: 1024 acted visits of
 /// the registry walk, 128 batches of its `REGISTRY_BATCH_COST`, a walk of about a millisecond or
 /// less on KVM. A probe is seen acknowledged inside it only when the host runs the probe's CPU
 /// while the call is under way: beside the worker's CPU, or in a turn of its own that falls inside
-/// the stop case's bracket, or inside the first half of the hold's and the withdrawal's call, the
+/// the stop case's bracket, or inside the first half of the hold's call, the
 /// narrower window. A host that runs the two CPUs in turn mostly ends the call inside one turn of
-/// the worker's CPU, so most calls are inconclusive. The hold and the withdrawal count only an
+/// the worker's CPU, so most calls are inconclusive. The hold counts only an
 /// acknowledged call as conclusive, so with no call acknowledged within
-/// [`latency::ATTEMPT_BUDGET_US`] they fail by the rig's message for a measure with no conclusive
+/// [`latency::ATTEMPT_BUDGET_US`] it fails by the rig's message for a measure with no conclusive
 /// call. The stop case's bracket also counts an unacknowledged call whose first probe inside the
 /// stretch returned within the end margin of the call's end ([`latency::Bracket`]), so `ATTEMPTS`
 /// such calls fail it, possibly before the budget ends, by the message that no probe was

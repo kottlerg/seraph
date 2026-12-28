@@ -134,13 +134,11 @@ objects the boot mints are retyped from the SEED reserve, pinned at the Phase 7 
 the front of the largest extent drained from the buddy allocator
 ([initialization.md](initialization.md) § Phase 7: Capability System). The bodies of
 the `sys_memory_split` tail and of Mmio, IoPort, Interrupt, and narrowed SchedControl
-derivations, and the spilled mapping records of Mmio objects are placed in the body arena of the
-`CSpace` the call inserts into or
-resolves through, and per-thread port-binding tables in pages of the bound thread's `CSpace`, each
-funded from that `CSpace`'s pool ([capability-internals.md](capability-internals.md) § Body Arena);
-every other userspace object comes from the capability a `SYS_CAP_CREATE` or
-`SYS_CAP_CREATE_THREAD` call names.
-Address spaces and CSpaces additionally own a page pool for their page tables and slot pages
+derivations are placed in the body arena of the `CSpace` the call inserts into, and per-thread
+port-binding tables in pages of the bound thread's `CSpace`, each funded from that `CSpace`'s pool
+([capability-internals.md](capability-internals.md) § Body Arena); every other userspace object
+comes from the capability a `SYS_CAP_CREATE` or `SYS_CAP_CREATE_THREAD` call names. Address spaces
+and CSpaces additionally own a page pool for their page tables and slot pages
 ([capability-internals.md](capability-internals.md) § Page Pools).
 
 The retype allocator (`core/kernel/src/cap/retype.rs`) rounds each request to a size class: two

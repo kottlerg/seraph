@@ -714,8 +714,8 @@ pub fn sys_mmio_map(tf: UserFrame) -> Result<super::Progress, SyscallError>
 }
 
 /// Record a mapping of the `pages` pages of `mmio` at `va` in the space of `aso`
-/// for as long as the result lives, giving up the record of a mapping with no page left when all
-/// are taken ([`MmioMappings::begin`]).
+/// for as long as the result lives, giving up the record of a mapping with no
+/// page left when all are taken ([`MmioMappings::begin`]).
 ///
 /// # Errors
 /// `QuotaExceeded`, as `begin` says.

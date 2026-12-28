@@ -14,9 +14,9 @@
 //! wide cap's whole range (docs/capability-model.md § `IoPort`), and times
 //! the delete of one copy, after which each thread keeps every other binding,
 //! against the delete of a copy bound to [`THREADS`] threads that keep none.
-//! Both deletes make the same number of rebuilds, so the first must cost at most [`COST_FACTOR`] times the second: a rebuild
-//! whose work grows with the ports of the kept bindings, up to 65,536 each,
-//! holds interrupts masked for milliseconds.
+//! Both deletes make the same number of rebuilds, so the first must cost at most [`COST_FACTOR`]
+//! times the second: a rebuild whose work grows with the ports of the kept bindings, up to 65,536
+//! each, holds interrupts masked for milliseconds.
 
 use syscall::{cap_create_cspace, cap_create_thread, cap_delete, cap_derive, ioport_bind};
 use syscall_abi::{IOPORT_BINDING_TABLE_PAGES, RIGHTS_ALL, SyscallError};

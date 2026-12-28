@@ -629,7 +629,7 @@ impl Measured
     /// The measure of a call whose kernel opens an interrupt window near
     /// its end whatever the windows under test do, and whose stretch changes
     /// no state a [`Bracket`] could read (the registry walk of a
-    /// `SYS_ASPACE_HOLD` or of an `IoPort` withdrawal): the first probe
+    /// `SYS_ASPACE_HOLD`): the first probe
     /// counts as acknowledged inside only when it was acknowledged in the
     /// first half of the call, and a call without such a probe is
     /// inconclusive. A kernel that masks interrupts until that late window

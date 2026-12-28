@@ -14,8 +14,8 @@
 //! from the bindings that remain, so a port another live binding still grants
 //! stays permitted. A table that is freed first takes its thread out of every
 //! object it names. [`LINKS`] is held over each change of the two records, so
-//! that each names only what is live. The rebuilt bitmap reaches a CPU that is running the thread
-//! through the lazy IOPB reload of `arch::current::gdt`
+//! that each names only what is live. The rebuilt bitmap reaches a CPU that is
+//! running the thread through the lazy IOPB reload of `arch::current::gdt`
 //! (`invalidate_all_iopbs`). See
 //! core/kernel/docs/capability-internals.md § `IoPort` Bindings.
 //!
@@ -23,12 +23,12 @@
 //! (`ThreadIopb`, `IOPB_PARTS` page-sized parts), all taken from the pool of
 //! the bound thread's own `CSpace` ([`TABLE_PAGES`]). The table never outlives
 //! that pool: the thread's dealloc returns it, and if the `CSpace` dies first
-//! its teardown does ([`free_tables_batch`]), each through [`free_table`]. The bitmap sits at offset 0,
-//! so the TCB's `iopb` pointer is the bitmap the context switch loads. Every
-//! change of the bitmap's bytes gives it a new generation ([`next_generation`]),
-//! which the context switch compares with the one its CPU's TSS holds to skip
-//! the copy of an unchanged bitmap. On RISC-V the bitmap has no part and no
-//! thread ever binds.
+//! its teardown does ([`free_tables_batch`]), each through [`free_table`]. The
+//! bitmap sits at offset 0, so the TCB's `iopb` pointer is the bitmap the
+//! context switch loads. Every change of the bitmap's bytes gives it a new
+//! generation ([`next_generation`]), which the context switch compares with the
+//! one its CPU's TSS holds to skip the copy of an unchanged bitmap. On RISC-V
+//! the bitmap has no part and no thread ever binds.
 
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 

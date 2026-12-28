@@ -331,8 +331,8 @@ object state in donated memory sits behind a live user mapping, whichever order
 the map and the retype came in. A `CSpace`'s pool pages also hold its body
 arena ([capability-internals.md](capability-internals.md) § Body Arena): the
 bodies of memory-split tails and derived range capabilities (Memory, Mmio, Interrupt,
-IoPort and SchedControl objects, with lineage and ancestor pointers), Mmio
-mapping-record spill chunks (address-space pointers), the arena page headers
+IoPort and SchedControl objects, with lineage and ancestor pointers, and an Mmio
+object's address-space and an IoPort object's thread pointers), the arena page headers
 (their owner and list pointers, and the Memory object of a kept page), the
 free-chunk links (kernel virtual addresses), and x86-64 port-binding tables
 (object addresses and bitmap-part pointers). They are pool pages retyped from the donating

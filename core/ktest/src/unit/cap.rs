@@ -522,10 +522,10 @@ pub fn delete_intermediate_keeps_grandchildren_revocable(ctx: &TestContext) -> T
 /// The revokes here run to their end (`cap_revoke_all`), each over more than one
 /// call; what one call frees is `unit::revoke_calls`'s to check. Each of
 /// the three shapes exceeds one batch (`MAX_REVOKE_EDITS`;
-/// core/kernel/docs/capability-internals.md § Revocation Algorithm): a 600-child fan-out, a 300-deep
-/// derive chain, and a bushy 4×100 two-level tree whose second level
-/// straddles the batch boundary. Probes cover head, middle, and tail
-/// positions of the child lists. Three consecutive cycles on one root
+/// core/kernel/docs/capability-internals.md § Revocation Algorithm): a
+/// 600-child fan-out, a 300-deep derive chain, and a bushy 4×100 two-level tree
+/// whose second level straddles the batch boundary. Probes cover head, middle,
+/// and tail positions of the child lists. Three consecutive cycles on one root
 /// verify the tree and the free slots stay healthy across batched revokes.
 pub fn revoke_large_subtree(ctx: &TestContext) -> TestResult
 {

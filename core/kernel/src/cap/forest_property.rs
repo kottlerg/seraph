@@ -18,9 +18,9 @@
 //! its place in every other; a delete takes the deleted capability out of every
 //! set; a revoke frees exactly the capabilities that have its root in their
 //! set, over any number of calls between which its root is as any capability; a
-//! derive's payment buries two of them; a drain takes the dying `CSpace`'s capabilities out of every set
-//! (core/kernel/docs/capability-internals.md § Derivation Tree, § Teardown
-//! Drain).
+//! derive's payment buries two of them; a drain takes the dying `CSpace`'s
+//! capabilities out of every set (core/kernel/docs/capability-internals.md §
+//! Derivation Tree, § Teardown Drain).
 //!
 //! After every batch and at intervals between edits the test checks:
 //!

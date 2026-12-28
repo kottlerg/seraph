@@ -111,7 +111,9 @@ core/kernel/
 │   │   ├── freed_ref.rs        # The reference a freed slot held, marked when it carried Receive
 │   │   ├── derivation.rs       # Derivation tree, revocation algorithm
 │   │   ├── drain.rs            # CSpace teardown drain: splices dying slots out of the tree
-│   │   ├── ioport_bindings.rs  # Per-thread I/O-port binding table and its withdrawal
+│   │   ├── ioport_bindings.rs  # Per-thread I/O-port binding table, the threads an object binds
+│   │   ├── mmio_mappings.rs    # The mappings an Mmio object records
+│   │   ├── unfinished.rs       # Revokes that have not ended, what derives pay towards them
 │   │   ├── hosted.rs           # Teardowns a delete left in the middle: their list and owners
 │   │   ├── object/             # Kernel objects
 │   │   │   ├── mod.rs          # Object headers and wrappers, page pools, releases
@@ -240,7 +242,9 @@ mappings an Mmio object records; `object/teardown.rs` implements the steps of a 
 order is the crate `kernel-teardown`'s ([`core/kernel/teardown`](teardown/README.md)); `hosted.rs`
 holds the teardowns a delete left in the middle, for its thread or the reaper to go on with, and
 `reaper.rs` is that thread's queue and loop; `ioport_bindings.rs` records each thread's I/O-port
-bindings and withdraws those made through a freed IoPort object; `registry.rs` is the RAM-sized
+bindings and withdraws those made through a freed IoPort object; `mmio_mappings.rs` records the
+mappings made through an Mmio object; `unfinished.rs` lists the revokes that have not ended, which
+every derive pays towards, and counts the releases they wait for; `registry.rs` is the RAM-sized
 arena that maps each `CSpaceId` to its live CSpace and epoch; `retype.rs` is the allocator that
 carves kernel objects out of Memory-cap backing; `sub_range.rs` is the part of a range capability
 `SYS_CAP_DERIVE` gives the child; `transfer.rs` moves a capability, with its derived children, to

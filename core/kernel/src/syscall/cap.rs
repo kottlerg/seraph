@@ -916,9 +916,9 @@ fn resolve_delete_target(
     {
         // A Null slot, empty on entry or cleared by a concurrent delete or
         // revoke, is a success, and so is one whose capability a derive buried
-        // for a revoke, which is gone and waits for its free. A stale handle to a recycled slot (#349) is
-        // not: it must not succeed against the unrelated capability now at the
-        // index.
+        // for a revoke, which is gone and waits for its free. A stale handle to
+        // a recycled slot (#349) is not: it must not succeed against the
+        // unrelated capability now at the index.
         let slot = cs
             .slot(syscall::cap_handle_index(slot_handle))
             .ok_or(Err(SyscallError::InvalidCapability))?;
@@ -1092,9 +1092,12 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<super::Progress, SyscallError>
 /// again, and until it has, every derive in the system pays towards the revoke
 /// (`cap::unfinished`), so it ends whatever the holders of the rest do.
 ///
-/// Answers 0 once nothing is left below the target and every reference that was
-/// held below it is released, whichever CPU released it, so that no mapping or
-/// binding made through one is left.
+/// Answers 0 once nothing is left below the target and every reference that
+/// revokes, and the derives that paid towards them, took from below it is
+/// released, whichever CPU released it, so that no mapping or binding made
+/// through one of those is left. A capability that a delete on another CPU took
+/// out, or that a syscall there still uses, is released when that call ends,
+/// which can be just after.
 ///
 /// # Errors
 ///

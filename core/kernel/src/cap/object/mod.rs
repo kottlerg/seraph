@@ -1458,11 +1458,11 @@ impl BatchWindows
 /// IPIs are acknowledged, and the timer and the heartbeat tick, meanwhile.
 /// Such are the page-pool seeding, the retype free's clear of a dead object's
 /// bytes (`cap::retype`, § Freed bytes), an event-queue creation
-/// (`syscall::create`, `build_event_queue`), a teardown between two of its steps and the withdrawal of an Mmio
-/// object's mappings within one ([`teardown`], [`LastRef::teardown`]), the
-/// end of an endpoint's receives, before its drain
-/// ([`end_receives`](crate::ipc::endpoint::end_receives)), the batches of a
-/// large-leaf promotion (`AddressSpace::promote_windows`), and the
+/// (`syscall::create`, `build_event_queue`), a teardown between two of its
+/// steps and the withdrawal of an Mmio object's mappings within one
+/// ([`teardown`], [`LastRef::teardown`]), the end of an endpoint's receives,
+/// before its drain ([`end_receives`](crate::ipc::endpoint::end_receives)), the
+/// batches of a large-leaf promotion (`AddressSpace::promote_windows`), and the
 /// syscalls that end their entry between two batches
 /// (`syscall::long_call::stops_after_batch`)
 /// (core/kernel/docs/capability-internals.md § Storage: Hybrid Radix

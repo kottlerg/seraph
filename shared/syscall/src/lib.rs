@@ -298,8 +298,8 @@ impl IpcDelivery
 /// thread with no IPC buffer page), `InvalidAddress` (the
 /// IPC buffer page is unmapped), `InvalidState` (another thread's call that
 /// carries the same Receive capability is ending its receives), `QuotaExceeded` (a cap's
-/// object has its reference count at its 2^30 ceiling), `NoReceiver` (no capability with the Receive
-/// right on the endpoint is left, at the call or while it was queued), or `Interrupted`
+/// object has its reference count at its 2^30 ceiling), `NoReceiver` (no capability with the
+/// Receive right on the endpoint is left, at the call or while it was queued), or `Interrupted`
 /// (the call was cancelled while blocked, including by the receiver receiving again
 /// before it replied). A `data_count` above `MSG_DATA_WORDS_MAX` or a `cap_count` above
 /// `MSG_CAP_SLOTS_MAX` is clamped to the maximum, not rejected. Cap-slot problems are
@@ -2919,8 +2919,9 @@ pub unsafe fn mmio_map(aspace_cap: u64, mmio_cap: u64, virt: u64, flags: u64) ->
 /// Returns a negative `i64` error code: `NotSupported` (RISC-V),
 /// `InvalidCapability`, `InsufficientRights` (a cap lacks Control/Use),
 /// `QuotaExceeded` (the capability's object has 4 other threads bound, or the
-/// thread already records 252 bindings through other caps), or `OutOfMemory` (the first bind's binding table cannot be taken
-/// from the target thread's `CSpace` pool).
+/// thread already records 252 bindings through other caps), or `OutOfMemory`
+/// (the first bind's binding table cannot be taken from the target thread's
+/// `CSpace` pool).
 #[inline]
 pub fn ioport_bind(thread_cap: u64, ioport_cap: u64) -> Result<(), i64>
 {

@@ -365,11 +365,10 @@ pub const CAP_INFO_CSPACE_CAPACITY: u64 = 5;
 pub const CAP_INFO_CSPACE_USED: u64 = 6;
 
 /// `CSpace` only — bytes available to back new slot pages, the pages of the
-/// `CSpace`'s body arena (the objects a split, an `Mmio`, `IoPort`, or
-/// `Interrupt` copy, or a spilled `Mmio` mapping record funded by this `CSpace`
-/// needs; see
-/// [`cspace_topup_pages`]), and the three pages of the port-binding table of a
-/// thread bound to it, taken at the thread's first `ioport_bind`.
+/// `CSpace`'s body arena (the objects a split or an `Mmio`, `IoPort`, or
+/// `Interrupt` copy funded by this `CSpace` needs; see [`cspace_topup_pages`]),
+/// and the three pages of the port-binding table of a thread bound to it, taken
+/// at the thread's first `ioport_bind`.
 ///
 /// Returns the current value of `CSpaceKernelObject::cspace_growth_budget_bytes`.
 /// Calling on a non-`CSpace` slot returns [`SyscallError::InvalidArgument`].
@@ -1361,11 +1360,10 @@ pub const CSPACE_IPC_RECV_RESERVE: u64 = MSG_CAP_SLOTS_MAX as u64;
 pub const CSPACE_SLOTS_PER_PAGE: u64 = 56;
 
 /// Capability bodies one page of a `CSpace`'s body arena holds: the objects a
-/// Memory split, an `Mmio`, `IoPort`, or `Interrupt` derivation, or a spilled
-/// `Mmio` mapping record funded by the `CSpace` needs, one 128-byte chunk
-/// each, past the page's header chunk. Each arena page spends one page of
-/// [`CAP_INFO_CSPACE_BUDGET`]; a funder that knows how many bodies it will
-/// make sizes its donation with this.
+/// Memory split or an `Mmio`, `IoPort`, or `Interrupt` derivation funded by the
+/// `CSpace` needs, one 128-byte chunk each, past the page's header chunk. Each
+/// arena page spends one page of [`CAP_INFO_CSPACE_BUDGET`]; a funder that
+/// knows how many bodies it will make sizes its donation with this.
 pub const CSPACE_BODIES_PER_PAGE: u64 = 31;
 
 /// Most pages of a `CSpace`'s growth budget ([`CAP_INFO_CSPACE_BUDGET`]) a
@@ -1381,10 +1379,9 @@ pub const IOPORT_BINDING_TABLE_PAGES: u64 = 3;
 /// `headroom` is the `CSpace`'s general headroom
 /// (`CAP_INFO_CSPACE_CAPACITY - CAP_INFO_CSPACE_USED - CSPACE_IPC_RECV_RESERVE`)
 /// and `budget_bytes` its [`CAP_INFO_CSPACE_BUDGET`]. The body arena takes
-/// whole pages from the same budget as slot pages, for the objects a Memory split, an
-/// `Mmio`, `IoPort`, or `Interrupt` derivation, or a spilled `Mmio` mapping record
-/// needs: headroom
-/// of one page beyond `slots` keeps a page for it after `slots` allocations
+/// whole pages from the same budget as slot pages, for the objects a Memory
+/// split or an `Mmio`, `IoPort`, or `Interrupt` derivation needs: headroom of
+/// one page beyond `slots` keeps a page for it after `slots` allocations
 /// drawn from the budget, and a budget of a page keeps one when the slots come
 /// from pages already in use. A thread's first `ioport_bind` takes three more
 /// pages from its `CSpace`'s budget, which this floor does not cover. The

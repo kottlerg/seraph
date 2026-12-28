@@ -141,7 +141,8 @@ pub enum Visit
     Passed,
     /// The visit acted on the thread: a park's cancel and a commit under its
     /// `sched_lock` and the lock of the CPU it resides on, a hold's stop or
-    /// start under the same two locks, or the free of its port-binding table; [`VISIT_ACTED_COST`] units.
+    /// start under the same two locks, or the free of its port-binding table;
+    /// [`VISIT_ACTED_COST`] units.
     Acted,
 }
 

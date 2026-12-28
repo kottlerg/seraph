@@ -3,13 +3,12 @@
 
 // core/kernel/src/sched/wait_protocol/defects.rs
 
-//! The guarantees on the protocol as it is, and on what it was before each fix.
+//! The guarantees on what the protocol was before each fix.
 //!
 //! Every case is a scene that keeps the guarantees under all the rules, and
 //! breaks one without the rule its defects' fix brought.
 
 use super::model::{Broken, Model, Rule};
-use super::scenes::{ALL, Case};
 use super::stand::{Act, Does, On, Only, Scene};
 use crate::host::Runs;
 
@@ -285,34 +284,4 @@ fn a_past_defect_breaks_the_guarantee_its_rule_keeps()
             }
         }
     }
-}
-
-/// Explore the model in every scene the kernel's code is explored in.
-fn keep_guarantees(cases: &[Case])
-{
-    for case in cases
-    {
-        let model = Model {
-            scene: case.scene,
-            preempts: [0; 3],
-            without: None,
-        };
-        match model.explore(MOST)
-        {
-            Ok(_) =>
-            {}
-            Err((broken, way)) => panic!("{} breaks {broken:?}:\n{way}", case.name),
-        }
-    }
-}
-
-#[test]
-fn the_guarantees_hold_in_every_scene()
-{
-    std::thread::scope(|s| {
-        for cases in ALL
-        {
-            s.spawn(|| keep_guarantees(cases));
-        }
-    });
 }

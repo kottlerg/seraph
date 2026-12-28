@@ -16,9 +16,10 @@
 //! Where even those orders are too many, a number of them is drawn instead
 //! ([`Runs::Drawn`]): each CPU has a random priority, the first that can take a
 //! step takes it, and at a few random steps the CPU that runs falls behind the
-//! others (Burckhardt and others, ASPLOS 2010). A fault that needs few such
-//! steps is met with a chance that depends on the number of steps, not of
-//! orders. The draws are the same every time.
+//! others (Burckhardt and others, ASPLOS 2010). In every other run it falls
+//! behind at the end of a random hold of a lock: most races need one there, and
+//! a run has far fewer holds than steps. A fault that needs few such steps is
+//! met with a chance that depends on the number of steps, not of orders. The draws are the same every time.
 
 use super::world::{self, World};
 use crate::sync::Spinlock;
@@ -237,10 +238,15 @@ struct Draw
     random: u64,
     /// The CPUs' priorities: the highest that can take a step takes it.
     priority: [usize; CPUS],
-    /// The steps at which the CPU that would run gets the lowest priority.
+    /// The steps, or the releases of a lock, at which the CPU that would run
+    /// gets the lowest priority.
     changes: [usize; Self::CHANGES],
-    /// The most steps a run has taken yet.
-    steps: usize,
+    /// Whether `changes` counts releases.
+    at_releases: bool,
+    /// The releases of the run under way.
+    releases: usize,
+    /// The most steps, and the most releases, a run has taken yet.
+    most: [usize; 2],
 }
 
 impl Draw
@@ -254,7 +260,9 @@ impl Draw
             random: 0x9E37_79B9_7F4A_7C15,
             priority: [0; CPUS],
             changes: [0; Self::CHANGES],
-            steps: 64,
+            at_releases: true,
+            releases: 0,
+            most: [64, 16],
         }
     }
 
@@ -271,19 +279,33 @@ impl Draw
     /// `steps` steps.
     fn next_run(&mut self, steps: usize)
     {
-        self.steps = self.steps.max(steps);
+        self.most = [self.most[0].max(steps), self.most[1].max(self.releases)];
+        self.at_releases = !self.at_releases;
+        self.releases = 0;
         self.priority = core::array::from_fn(|cpu| Self::CHANGES + cpu);
         for cpu in (1..CPUS).rev()
         {
             let other = self.below(cpu + 1);
             self.priority.swap(cpu, other);
         }
-        self.changes = core::array::from_fn(|_| self.below(self.steps));
+        let most = self.most[usize::from(self.at_releases)];
+        self.changes = core::array::from_fn(|_| self.below(most));
     }
 
-    /// The CPU of `enabled` that takes step number `step`.
-    fn cpu(&mut self, enabled: u8, step: usize) -> usize
+    /// The CPU of `enabled` that takes step number `step`, after a step of the
+    /// kind `last`.
+    fn cpu(&mut self, enabled: u8, step: usize, last: Option<Kind>) -> usize
     {
+        let released = last == Some(Kind::Release);
+        self.releases += usize::from(released);
+        let now = if self.at_releases
+        {
+            released.then(|| self.releases - 1)
+        }
+        else
+        {
+            Some(step)
+        };
         let first = |priority: &[usize; CPUS]| {
             (0..CPUS)
                 .filter(|&c| enabled & bit(c) != 0)
@@ -292,7 +314,7 @@ impl Draw
         };
         for change in 0..Self::CHANGES
         {
-            if self.changes[change] == step
+            if Some(self.changes[change]) == now
             {
                 self.priority[first(&self.priority)] = change;
             }
@@ -554,7 +576,8 @@ impl Explorer
             {
                 return Next::Quiet;
             }
-            let cpu = draw.cpu(enabled, self.events.len());
+            let last = self.events.last().map(|event| event.op.kind);
+            let cpu = draw.cpu(enabled, self.events.len(), last);
             self.take(cpu, 0);
             return Next::Cpu(cpu);
         }

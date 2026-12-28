@@ -62,9 +62,9 @@ impl Taking<'_>
     }
 
     /// The label of the call `at` makes.
-    pub fn label(&self, at: T) -> u64
+    pub fn label(&self, at: T) -> u16
     {
-        ((u64::from(at) + 1) << 8) | u64::from(self.s.threads[usize::from(at)].act)
+        ((u16::from(at) + 1) << 8) | u16::from(self.s.threads[usize::from(at)].act)
     }
 
     /// Take `step`, the next one of this CPU.
@@ -138,6 +138,7 @@ impl Taking<'_>
             | Do::FreeObject(_) => self.drop_step(step),
             Do::Schedule(..)
             | Do::LinkPassed(_)
+            | Do::UnpinEnded(_)
             | Do::Dispatch(..)
             | Do::SwitchIn(_)
             | Do::Publish(_) => self.switch(step),
@@ -544,13 +545,13 @@ impl Taking<'_>
                 let bits = core::mem::take(&mut self.s.objects[On::Notification as usize].level);
                 if bits != 0
                 {
-                    let told = Told::Bits(u64::from(bits));
+                    let told = Told::Bits(u16::from(bits));
                     return Ok(!self.release_one(Queue::Notification, told, &[])?);
                 }
             }
             Do::Post(entry) =>
             {
-                if self.release_one(Queue::Events, Told::Entry(u64::from(entry)), &[])?
+                if self.release_one(Queue::Events, Told::Entry(u16::from(entry)), &[])?
                 {
                     return Ok(false);
                 }
@@ -579,7 +580,7 @@ impl Taking<'_>
         let mut offers = Vec::new();
         match on
         {
-            On::Notification if level != 0 => offers.push((0, Told::Bits(u64::from(level)))),
+            On::Notification if level != 0 => offers.push((0, Told::Bits(u16::from(level)))),
             On::EventQueue => offers.extend(
                 (0..8)
                     .filter(|entry| level & (1 << entry) != 0)
@@ -653,12 +654,17 @@ impl Taking<'_>
         {
             return Err(Broken::LateWake);
         }
-        th.pinned = false;
+        th.pinned = th.run == Run::Exited;
         match th.run
         {
             Run::Freed => return Err(Broken::Freed),
             Run::Running => th.pending = true,
-            Run::Ready | Run::Stopped | Run::Exited => th.wait = Wait::None,
+            Run::Ready | Run::Stopped => th.wait = Wait::None,
+            Run::Exited =>
+            {
+                th.wait = Wait::None;
+                self.then(&[Do::UnpinEnded(at)]);
+            }
             Run::Blocked =>
             {
                 th.run = Run::Ready;

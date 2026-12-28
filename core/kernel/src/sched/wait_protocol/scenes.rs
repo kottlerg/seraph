@@ -7,6 +7,8 @@
 //! wait ends, and the deaths of threads and objects beside them. The small ones
 //! are explored whole; of the others a fixed number of orders is drawn.
 
+use super::conform::Kinds;
+use super::model::Model;
 use super::stand::{Act, Does, On, Scene, Told, run};
 use crate::host::Runs;
 use Told::{Badge, Bits, Call, Done, Empty, Entry, Gone, Interrupted, NoReceiver, Reply, TimedOut};
@@ -19,34 +21,34 @@ const RECEIVE: Act = Act::Receive { for_ticks: 0 };
 const REPLY_RECEIVE: Act = Act::ReplyReceive { for_ticks: 0 };
 
 const WHOLE: Runs = Runs::Every(4000);
-const DRAWN: Runs = Runs::Drawn(1000);
+const DRAWN: Runs = Runs::Drawn(300);
 
 /// A scene, and sets of what its threads are told that some run ends in.
-pub struct Case
+struct Case
 {
-    pub name: &'static str,
-    pub scene: Scene,
+    name: &'static str,
+    scene: Scene,
     reached: &'static [&'static [&'static [Told]]],
 }
 
-/// Every table of cases.
-pub const ALL: &[&[Case]] = &[
-    NOTIFICATION,
-    EVENT_QUEUE,
-    WAIT_SET,
-    SLEEP,
-    CALLS,
-    TIMED_CALLS,
-    UPCALLS,
-    THREAD_DEATHS,
-    OBJECT_DEATHS,
-];
+/// The most states the model has in a scene.
+const STATES: usize = 600_000;
 
-fn explore(cases: &[Case])
+/// Explore each case, in the model and in the kernel's code, and return the
+/// kinds of step each took.
+fn explore(cases: &[Case]) -> (Kinds, Kinds)
 {
+    let mut modelled = Kinds::new();
+    let mut taken = Kinds::new();
     for case in cases
     {
-        let (_, ends) = run(case.scene);
+        match Model::of(case.scene).explore(STATES)
+        {
+            Ok(kinds) => modelled.extend(kinds),
+            Err((broken, way)) => panic!("{}: the model breaks {broken:?}:\n{way}", case.name),
+        }
+        let (kinds, ends) = run(case.scene);
+        taken.extend(kinds);
         for &end in case.reached
         {
             assert!(
@@ -57,6 +59,7 @@ fn explore(cases: &[Case])
             );
         }
     }
+    (modelled, taken)
 }
 
 const fn on(on: usize, acts: &'static [Act]) -> Does
@@ -165,7 +168,8 @@ const WAIT_SET: &[Case] = &[
                 on(0, &[Act::WaitAny { for_ticks: 1 }, ANY]),
                 on(1, &[Act::Send(1), Act::Send(2)]),
             ],
-            runs: DRAWN,
+            // A timeout finds the lock of the set busy in few orders.
+            runs: Runs::Drawn(2000),
         },
         reached: &[&[&[TimedOut, Badge(0)], &[Done, Done]]],
     },
@@ -321,6 +325,21 @@ const TIMED_CALLS: &[Case] = &[
             &[&[Call(512), Done], &[Reply(512), TimedOut]],
             &[&[Call(513), Empty], &[TimedOut, TimedOut]],
         ],
+    },
+    Case {
+        name: "late_timeout",
+        scene: Scene {
+            cpus: 2,
+            ticks: &[0, 2],
+            members: &[],
+            threads: &[
+                on(0, &[RECEIVE, REPLY_RECEIVE]),
+                on(1, &[Act::Call { for_ticks: 1 }, CALL]),
+            ],
+            // The timeout of a call answered and followed by another is late.
+            runs: Runs::Drawn(2000),
+        },
+        reached: &[&[&[Call(512), Call(513)], &[Reply(512)]]],
     },
     Case {
         name: "recv_timeout",
@@ -611,55 +630,30 @@ const OBJECT_DEATHS: &[Case] = &[
 ];
 
 #[test]
-fn notification()
+fn the_kernel_follows_the_model()
 {
-    explore(NOTIFICATION);
-}
-
-#[test]
-fn event_queue()
-{
-    explore(EVENT_QUEUE);
-}
-
-#[test]
-fn wait_set()
-{
-    explore(WAIT_SET);
-}
-
-#[test]
-fn sleep()
-{
-    explore(SLEEP);
-}
-
-#[test]
-fn calls()
-{
-    explore(CALLS);
-}
-
-#[test]
-fn timed_calls()
-{
-    explore(TIMED_CALLS);
-}
-
-#[test]
-fn upcalls()
-{
-    explore(UPCALLS);
-}
-
-#[test]
-fn thread_deaths()
-{
-    explore(THREAD_DEATHS);
-}
-
-#[test]
-fn object_deaths()
-{
-    explore(OBJECT_DEATHS);
+    let tables = [
+        NOTIFICATION,
+        EVENT_QUEUE,
+        WAIT_SET,
+        SLEEP,
+        CALLS,
+        TIMED_CALLS,
+        UPCALLS,
+        THREAD_DEATHS,
+        OBJECT_DEATHS,
+    ];
+    let mut modelled = Kinds::new();
+    let mut taken = Kinds::new();
+    std::thread::scope(|s| {
+        for table in tables.map(|cases| s.spawn(|| explore(cases)))
+        {
+            let (of_model, of_kernel) = table.join().expect("the scenes hold");
+            modelled.extend(of_model);
+            taken.extend(of_kernel);
+        }
+    });
+    modelled.retain(|kind, _| !taken.contains_key(kind));
+    let untaken: Vec<_> = modelled.values().collect();
+    assert!(untaken.is_empty(), "no run took a step like {untaken:?}");
 }

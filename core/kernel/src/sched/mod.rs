@@ -3592,6 +3592,14 @@ pub fn owes_expiry(cpu: usize) -> bool
     unsafe { &*list.carry.get() }.len() > 0
 }
 
+/// Whether no CPU holds the lock of CPU `cpu`'s sleep list.
+#[cfg(test)]
+pub fn sleep_list_is_free(cpu: usize) -> bool
+{
+    // SAFETY: a host test's world has a list for each of its CPUs.
+    unsafe { sleep_list_for(cpu) }.lock.is_free()
+}
+
 /// Allocate a thread ID.
 ///
 /// Called during idle thread creation and `SYS_CAP_CREATE_THREAD` (init's TCB

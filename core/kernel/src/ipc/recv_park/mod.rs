@@ -266,6 +266,23 @@ impl RecvParkSlot
         self.stamp.store(stamp | PARK_TENTATIVE, SeqCst);
     }
 
+    /// Whether the slot holds `receiver` for a call to find: in a live record,
+    /// or one in transit that no lock holder took. A call that won the record
+    /// has the receiver once it pinned it. For the host tests, between the
+    /// CPUs' steps.
+    #[cfg(test)]
+    pub fn holds(&self, receiver: &ThreadControlBlock) -> bool
+    {
+        let stamp = self.stamp.peek();
+        core::ptr::eq(self.receiver.peek(), receiver)
+            && match stamp & PARK_FLAGS
+            {
+                PARK_TRANSIT => true,
+                PARK_PINNING => receiver.wake_in_flight.peek() == 0,
+                _ => live(stamp),
+            }
+    }
+
     /// Settle the tentative record `stamp` as `how` says. A plain store, since
     /// no other CPU writes a tentative stamp.
     /// Release: a claimant that reads the live stamp sees the record's words,

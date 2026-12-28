@@ -11,6 +11,8 @@
 //! system call makes, in the same order, without the capability lookup and the
 //! copies from and to user memory.
 
+use super::conform::{Conform, Kinds, ThreadView, View, Waiting};
+use super::model::{self, Model, Queue, Run, Wait, short, small};
 use crate::cap::cspace::NamedCap;
 use crate::cap::slot::{CapTag, Rights};
 use crate::cap::slot_header::{HeaderWord, SlotHeader};
@@ -30,7 +32,7 @@ use crate::sync::atomic::AtomicU32;
 use crate::syscall::ipc::{CallFinish, finish_call, wake_replied, wake_replied_passing};
 use core::mem::MaybeUninit;
 use core::sync::atomic::Ordering;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 type Tcb = *mut ThreadControlBlock;
 
@@ -199,13 +201,13 @@ impl Act
 pub enum Told
 {
     Done,
-    Bits(u64),
-    Entry(u64),
-    Badge(u64),
+    Bits(u16),
+    Entry(u16),
+    Badge(u16),
     /// Received the call with this label.
-    Call(u64),
+    Call(u16),
     /// Got the reply with this label.
-    Reply(u64),
+    Reply(u16),
     TimedOut,
     Interrupted,
     NoReceiver,
@@ -277,6 +279,7 @@ pub struct Stand
     at: *mut Objects,
     pools: *mut Pools,
     told: Mutex<Vec<Vec<(Act, Told)>>>,
+    conform: Mutex<Conform>,
 }
 
 // SAFETY: the host threads of a run take turns, and reach the objects through
@@ -320,13 +323,150 @@ impl Stand
             members: [const { MaybeUninit::uninit() }; MEMBERS],
             ready: [0; MEMBERS + 1],
         }));
-        Box::leak(Box::new(Self {
+        let stand: &'static Self = Box::leak(Box::new(Self {
             scene,
             world: World::enter(scene.cpus),
             at,
             pools,
             told: Mutex::default(),
-        }))
+            conform: Mutex::new(Conform::new(Model::of(scene))),
+        }));
+        stand.world.watch(|cpu| stand.follow(cpu));
+        stand
+    }
+
+    fn conform(&self) -> MutexGuard<'_, Conform>
+    {
+        self.conform.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Have the model follow what `cpu` did up to the step it now takes.
+    fn follow(&self, cpu: usize)
+    {
+        let mut conform = self.conform();
+        conform.note_ran(cpu);
+        if let Some(view) = self.view()
+            && let Err(message) = conform.observe(&view)
+        {
+            drop(conform);
+            panic!("{message}");
+        }
+    }
+
+    /// What shows of the state, unless a CPU is changing it under a lock.
+    fn view(&self) -> Option<View>
+    {
+        let cpus = 0..self.scene.cpus;
+        let threads = 0..self.scene.threads.len();
+        let live = |t: &usize| !self.world.is_freed(self.tcb(*t));
+        let objects = [On::Notification, On::EventQueue, On::WaitSet, On::Endpoint];
+        let there = |on: &On| !self.world.is_freed(self.header(*on));
+        let quiet = cpus.clone().all(|cpu| {
+            // SAFETY: the world's schedulers live as long as it does.
+            unsafe { sched::scheduler_for(cpu) }.lock.is_free() && sched::sleep_list_is_free(cpu)
+        }) && threads.clone().filter(live).all(|t| {
+            // SAFETY: a live thread of the stand.
+            unsafe { &(*self.tcb(t)).sched_lock }.is_free()
+        }) && objects.iter().filter(|on| there(on)).all(|&on| {
+            // SAFETY: a live object of the stand.
+            unsafe { &(*self.header(on)).lock }.is_free()
+        });
+        if !quiet
+        {
+            return None;
+        }
+        let mut view = View {
+            threads: [ThreadView::FREED; model::THREADS],
+            cpus: [(None, 0); model::CPUS],
+            objects: objects.map(|on| there(&on).then(|| self.level(on))),
+        };
+        for cpu in cpus
+        {
+            // SAFETY: as above.
+            let current = unsafe { sched::scheduler_for(cpu) }.current();
+            view.cpus[cpu] = (self.number_of(current), small(self.world.now(cpu)));
+        }
+        for t in threads.filter(live)
+        {
+            view.threads[t] = self.thread_view(t);
+        }
+        Some(view)
+    }
+
+    /// The scene's number of the thread at `tcb`, none for an idle thread.
+    fn number_of(&self, tcb: *const ThreadControlBlock) -> Option<u8>
+    {
+        (0..self.scene.threads.len())
+            .find(|&t| core::ptr::eq(self.tcb(t), tcb))
+            .map(small)
+    }
+
+    /// The bits, or the entries, there to take.
+    fn level(&self, on: On) -> u8
+    {
+        match on
+        {
+            // SAFETY: a live object of the stand, whose lock is free.
+            On::Notification => small(unsafe { &(*self.notification()).bits }.peek()),
+            On::EventQueue =>
+            {
+                // SAFETY: as above.
+                let queue = unsafe { &*self.queue() };
+                // SAFETY: the pools are the stand's.
+                let ring = unsafe { &(*self.pools).ring };
+                (0..queue.count.peek() as usize)
+                    .map(|n| ring[(queue.read_idx as usize + n) % ring.len()].payload)
+                    .fold(0, |entries, payload| entries | (1 << payload))
+            }
+            On::WaitSet | On::Endpoint => 0,
+        }
+    }
+
+    fn thread_view(&self, t: usize) -> ThreadView
+    {
+        // SAFETY: a live thread of the stand, whose lock is free.
+        let tcb = unsafe { &*self.tcb(t) };
+        let run = match tcb.state
+        {
+            ThreadState::Created | ThreadState::Ready => Run::Ready,
+            ThreadState::Running => Run::Running,
+            ThreadState::Blocked => Run::Blocked,
+            ThreadState::Stopped => Run::Stopped,
+            ThreadState::Exited => Run::Exited,
+        };
+        let on = match tcb.ipc_state
+        {
+            IpcThreadState::None => Wait::None,
+            IpcThreadState::BlockedOnNotification => Wait::At(Queue::Notification),
+            IpcThreadState::BlockedOnEventQueue => Wait::At(Queue::Events),
+            IpcThreadState::BlockedOnWaitSet => Wait::At(Queue::WaitSet),
+            IpcThreadState::BlockedOnSend | IpcThreadState::BlockedOnFault => Wait::At(Queue::Send),
+            IpcThreadState::BlockedOnRecv => Wait::At(Queue::Receive),
+            IpcThreadState::BlockedOnReply =>
+            {
+                Wait::Reply(self.number_of(tcb.blocked_on_object.cast()))
+            }
+        };
+        // SAFETY: the slot is null or one of the world's, which are never freed.
+        let slot = unsafe { tcb.recv_park_slot.as_ref() };
+        let linked = !tcb.ipc_wait_queue.load(Ordering::Relaxed).is_null()
+            || slot.is_some_and(|slot| slot.holds(tcb));
+        let told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
+        ThreadView {
+            run,
+            queued: (tcb.queued_on.load(Ordering::Relaxed) >= 0).then(|| small(tcb.resident_cpu)),
+            waits: (run == Run::Blocked).then(|| Waiting {
+                on,
+                linked,
+                deadline: small(tcb.sleep_deadline.peek()),
+            }),
+            number: small(tcb.park_seq.peek()),
+            owes: self.number_of(tcb.reply_tcb.peek()),
+            pending: tcb.wake_pending,
+            upcall: tcb.upcall_pending.load(Ordering::Relaxed),
+            pinned: run != Run::Running && tcb.wake_in_flight.peek() != 0,
+            told: (small(told[t].len()), told[t].last().map(|&(_, told)| told)),
+        }
     }
 
     fn tcb(&self, t: usize) -> Tcb
@@ -417,6 +557,7 @@ impl Stand
         self.name_objects();
         *self.told.lock().unwrap_or_else(PoisonError::into_inner) =
             vec![Vec::new(); scene.threads.len()];
+        self.conform().begin();
         self.actors(first)
     }
 
@@ -823,7 +964,7 @@ impl Stand
                 }
                 else
                 {
-                    Told::Bits(bits)
+                    Told::Bits(short(bits))
                 }
             }
             Act::Send(bits) =>
@@ -927,11 +1068,11 @@ impl Stand
         if let Ok(bits) = got
         {
             self.release(On::Notification, 1);
-            return Told::Bits(bits);
+            return Told::Bits(short(bits));
         }
         match self.parked(tcb, On::Notification)
         {
-            Ok(()) => Told::Bits(Self::word(tcb)),
+            Ok(()) => Told::Bits(short(Self::word(tcb))),
             Err(told) =>
             {
                 Self::word(tcb);
@@ -951,11 +1092,11 @@ impl Stand
         if let Ok(entry) = got
         {
             self.release(On::EventQueue, 1);
-            return Told::Entry(entry.payload);
+            return Told::Entry(short(entry.payload));
         }
         match self.parked(tcb, On::EventQueue)
         {
-            Ok(()) => Told::Entry(Self::word(tcb)),
+            Ok(()) => Told::Entry(short(Self::word(tcb))),
             Err(told) =>
             {
                 Self::word(tcb);
@@ -975,11 +1116,11 @@ impl Stand
         if let Some(badge) = got
         {
             self.release(On::WaitSet, 1);
-            return Told::Badge(badge);
+            return Told::Badge(short(badge));
         }
         match self.parked(tcb, On::WaitSet)
         {
-            Ok(()) => Told::Badge(Self::word(tcb)),
+            Ok(()) => Told::Badge(short(Self::word(tcb))),
             Err(told) =>
             {
                 Self::word(tcb);
@@ -1092,7 +1233,7 @@ impl Stand
         match disposition
         {
             // SAFETY: as above; the result was stamped after the message.
-            PARK_DISPOSITION_REPLY => Told::Reply(unsafe { (*tcb).ipc_msg.label }),
+            PARK_DISPOSITION_REPLY => Told::Reply(short(unsafe { (*tcb).ipc_msg.label })),
             PARK_DISPOSITION_TIMED_OUT => Told::TimedOut,
             PARK_DISPOSITION_NO_RECEIVER => Told::NoReceiver,
             _ => Told::Interrupted,
@@ -1132,7 +1273,7 @@ impl Stand
                 // SAFETY: the running thread's own message.
                 let label = unsafe { (*tcb).ipc_msg.label };
                 *answers = Some(label);
-                Told::Call(label)
+                Told::Call(short(label))
             }
             Err(RecvMiss::NoReceiver) => Told::NoReceiver,
             Err(RecvMiss::Interrupted) => Told::Interrupted,
@@ -1464,7 +1605,7 @@ impl End<'_>
         {
             for (n, &(act, told)) in told.iter().enumerate()
             {
-                let own = ((t as u64 + 1) << 8) | n as u64;
+                let own = ((short(t) + 1) << 8) | short(n);
                 match told
                 {
                     Told::Reply(label) => assert_eq!(label, own, "t{t} got another call's reply"),
@@ -1508,7 +1649,7 @@ impl End<'_>
             return;
         }
         // SAFETY: the run is over, and nothing was freed.
-        let left = unsafe { &(*self.stand.notification()).bits }.peek();
+        let left = short(unsafe { &(*self.stand.notification()).bits }.peek());
         assert_eq!(bits & left, 0, "a bit was taken and is still there");
         // SAFETY: as above.
         let queued = unsafe { &(*self.stand.queue()).count }.peek() as usize;
@@ -1518,7 +1659,7 @@ impl End<'_>
         {
             if let (Act::Send(bits), Told::Done) = (act, told)
             {
-                sent |= bits;
+                sent |= short(bits);
             }
             posted += usize::from(matches!((act, told), (Act::Post(_), Told::Done)));
         }
@@ -1527,15 +1668,21 @@ impl End<'_>
     }
 }
 
-/// Explore `scene`, and return the number of runs and every distinct set of
-/// what the threads were told.
-pub fn run(scene: Scene) -> (usize, Vec<Vec<Vec<Told>>>)
+/// Explore `scene`, and return the kinds of step the model took with the
+/// kernel, and every distinct set of what the threads were told.
+pub fn run(scene: Scene) -> (Kinds, Vec<Vec<Vec<Told>>>)
 {
     let stand = Stand::new(scene);
     let mut ends: Vec<Vec<Vec<Told>>> = Vec::new();
-    let runs = host::explore(stand.world, scene.runs, || {
+    host::explore(stand.world, scene.runs, || {
         let actors = stand.set_up();
         stand.world.run(actors, || {
+            let view = stand.view().expect("no lock is held at the end of a run");
+            let ended = stand.conform().end(&view);
+            if let Err(message) = ended
+            {
+                panic!("{message}");
+            }
             let told =
                 core::mem::take(&mut *stand.told.lock().unwrap_or_else(PoisonError::into_inner));
             let end = End { stand, told: &told };
@@ -1551,5 +1698,5 @@ pub fn run(scene: Scene) -> (usize, Vec<Vec<Vec<Told>>>)
             }
         });
     });
-    (runs, ends)
+    (stand.conform().taken().clone(), ends)
 }

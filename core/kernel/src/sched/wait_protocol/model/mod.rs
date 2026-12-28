@@ -13,10 +13,12 @@
 //! policy. `conform.rs` checks the kernel's own code against the machine, and
 //! `defects.rs` holds the past defects as rules taken away from it.
 
+use super::conform::Kinds;
 use super::stand::{Act, On, Scene, Told};
 use core::fmt::Write as _;
 use std::collections::{HashMap, VecDeque};
-use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
+use std::mem::{Discriminant, discriminant};
 
 mod ends;
 mod steps;
@@ -33,7 +35,8 @@ const TRIES: u8 = 2;
 /// CPU keeps busy.
 const LATE: u8 = 2;
 
-type T = u8;
+/// A thread, a CPU or a small count.
+pub type T = u8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Run
@@ -218,6 +221,9 @@ pub enum Do
     // ── The switch ──
     Schedule(Switch, Option<T>),
     LinkPassed(T),
+    /// Release the pin of a thread that ended before its wake, as the last
+    /// touch, after its lock.
+    UnpinEnded(T),
     Dispatch(Flip),
     SwitchIn(T),
     Publish(T),
@@ -234,6 +240,37 @@ pub enum Do
     LinkEvicted(T),
     PollParked,
     Unlinked,
+}
+
+/// What tells two steps apart as kinds: beside the step, the queue it goes to,
+/// and who ends the wait.
+pub type Kind = (Discriminant<Do>, Option<Queue>, Option<Discriminant<Mode>>);
+
+impl Do
+{
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "the other steps name neither"
+    )]
+    pub const fn kind(&self) -> Kind
+    {
+        let (queue, mode) = match self
+        {
+            Self::Look(queue, _) => (Some(*queue), None),
+            Self::Cancel(_, mode) | Self::AtReply(_, mode, ..) => (None, Some(mode)),
+            Self::Draw(_, mode, queue, _) | Self::AtSource(_, mode, queue, ..) =>
+            {
+                (Some(*queue), Some(mode))
+            }
+            _ => (None, None),
+        };
+        let mode = match mode
+        {
+            Some(mode) => Some(discriminant(mode)),
+            None => None,
+        };
+        (discriminant(self), queue, mode)
+    }
 }
 
 /// The steps still to take, the next one last.
@@ -313,10 +350,10 @@ pub struct Thread
     timer: u8,
     listed: bool,
     /// A wake found it running.
-    pending: bool,
-    upcall: bool,
+    pub pending: bool,
+    pub upcall: bool,
     /// A claimant has still to wake it: it is not freed.
-    pinned: bool,
+    pub pinned: bool,
     /// Timers have still to finish with it: it is not freed.
     expiring: u8,
     /// The caller that waits for its reply.
@@ -325,7 +362,7 @@ pub struct Thread
     claimed: bool,
     told: Option<Told>,
     /// The label of the call it received last.
-    answer: Option<u64>,
+    answer: Option<u16>,
     /// A stop asked its CPU to schedule.
     posted: bool,
     act: u8,
@@ -469,9 +506,61 @@ pub struct Model
 }
 
 /// A number of a scene: a thread, a CPU, a tick, a bit.
-fn small<N: TryInto<u8>>(n: N) -> u8
+pub fn small<N: TryInto<u8>>(n: N) -> u8
 {
     n.try_into().ok().expect("a scene's numbers are small")
+}
+
+/// A word a thread was told: a label, some bits, an entry or a badge.
+pub fn short<N: TryInto<u16>>(n: N) -> u16
+{
+    n.try_into().ok().expect("a scene's words are short")
+}
+
+/// The hash states are told apart by: that of the standard library costs more
+/// than the steps do.
+#[derive(Default)]
+pub struct Mix(u64);
+
+impl Hasher for Mix
+{
+    fn write(&mut self, bytes: &[u8])
+    {
+        for chunk in bytes.chunks(8)
+        {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u8(&mut self, i: u8)
+    {
+        self.write_u64(u64::from(i));
+    }
+
+    fn write_u16(&mut self, i: u16)
+    {
+        self.write_u64(u64::from(i));
+    }
+
+    fn write_u64(&mut self, i: u64)
+    {
+        // Both halves of the product, so that every bit reaches every other.
+        let product = u128::from(self.0 ^ i ^ 0x9E37_79B9_7F4A_7C15) * 0xD6E8_FEB8_6659_FD93;
+        self.0 = (product as u64) ^ ((product >> 64) as u64);
+    }
+
+    fn finish(&self) -> u64
+    {
+        self.0
+    }
+}
+
+/// What tells `state` from the others.
+pub fn key_of(state: &State) -> u64
+{
+    BuildHasherDefault::<Mix>::default().hash_one(state)
 }
 
 /// Whether the timeout of the wait `popped` may end the wait `live`.
@@ -516,8 +605,28 @@ struct Taking<'a>
     out: &'a mut Vec<State>,
 }
 
+impl Thread
+{
+    /// How many acts have ended, and how the last one did.
+    pub fn told_last(&self) -> (u8, Option<Told>)
+    {
+        let last = self.act.checked_sub(1);
+        (self.act, last.and_then(|at| self.said[usize::from(at)]))
+    }
+}
+
 impl Model
 {
+    /// The protocol as it is, in this scene.
+    pub fn of(scene: Scene) -> Self
+    {
+        Self {
+            scene,
+            preempts: [0; CPUS],
+            without: None,
+        }
+    }
+
     pub fn start(&self) -> State
     {
         let scene = &self.scene;
@@ -740,20 +849,20 @@ impl Model
         Ok(())
     }
 
-    /// Visit every state the scene can reach, and return their number, or a
-    /// guarantee that does not hold and the way there.
-    pub fn explore(&self, most: usize) -> Result<usize, (Broken, String)>
+    /// Visit every state the scene can reach, and return the kinds of step
+    /// taken, or a guarantee that does not hold and the way there.
+    pub fn explore(&self, most: usize) -> Result<Kinds, (Broken, String)>
     {
-        let hash = BuildHasherDefault::<DefaultHasher>::default();
         let start = self.start();
         // By its hash: the CPU that took a step here, and from which state.
         let mut seen: HashMap<u64, (u64, u8)> = HashMap::new();
         let mut next = VecDeque::from([start]);
-        seen.insert(hash.hash_one(start), (0, 0));
+        seen.insert(key_of(&start), (0, 0));
+        let mut kinds = Kinds::new();
         let mut out = Vec::new();
         while let Some(state) = next.pop_front()
         {
-            let from = hash.hash_one(state);
+            let from = key_of(&state);
             let fail = |broken, last: &State, seen: &HashMap<u64, (u64, u8)>| {
                 Err((broken, self.way_to(from, last, seen)))
             };
@@ -768,9 +877,14 @@ impl Model
                     return fail(broken, &state, &seen);
                 }
                 ended &= out.is_empty();
+                if !out.is_empty()
+                    && let Some(step) = state.next_of(cpu)
+                {
+                    kinds.entry(step.kind()).or_insert(step);
+                }
                 for &to in &out
                 {
-                    let key = hash.hash_one(to);
+                    let key = key_of(&to);
                     if seen.contains_key(&key)
                     {
                         continue;
@@ -789,13 +903,12 @@ impl Model
             }
             assert!(seen.len() <= most, "more than {most} states");
         }
-        Ok(seen.len())
+        Ok(kinds)
     }
 
     /// The steps that led to the state of this hash, and the state `last`.
     fn way_to(&self, to: u64, last: &State, seen: &HashMap<u64, (u64, u8)>) -> String
     {
-        let hash = BuildHasherDefault::<DefaultHasher>::default();
         let mut way = Vec::new();
         let mut at = to;
         while let Some(&(from, cpu)) = seen.get(&at)
@@ -815,7 +928,7 @@ impl Model
             let _ = self.steps(&state, cpu, &mut out);
             state = *out
                 .iter()
-                .find(|s| hash.hash_one(s) == key)
+                .find(|s| key_of(s) == key)
                 .expect("the way back holds");
         }
         report + &format!("  {last:#?}")

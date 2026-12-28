@@ -13,7 +13,7 @@ use std::any::Any;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{JoinHandle, Thread};
 
 thread_local! {
@@ -21,6 +21,8 @@ thread_local! {
     /// too, for the per-CPU statics, but takes no step.
     static WORLD: Cell<Option<&'static World>> = const { Cell::new(None) };
     static ACTOR: Cell<Option<&'static Stage>> = const { Cell::new(None) };
+    /// The watcher looks at the state: what it reads is no step.
+    static WATCHING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The payload that unwinds a host thread at the end of a run.
@@ -116,6 +118,8 @@ pub struct World
     /// The objects of the run, for the report: address, length, name.
     names: Mutex<Vec<(usize, usize, String)>>,
     freed: Mutex<Vec<(usize, usize)>>,
+    /// Called before each step of a CPU, with the CPU.
+    watch: OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
 }
 
 impl World
@@ -138,6 +142,7 @@ impl World
             now: Default::default(),
             names: Mutex::default(),
             freed: Mutex::default(),
+            watch: OnceLock::new(),
         }));
         WORLD.set(Some(world));
         world.begin(&[]);
@@ -180,6 +185,14 @@ impl World
     pub fn now(&self, cpu: usize) -> u64
     {
         self.now[cpu].load(Ordering::Relaxed)
+    }
+
+    /// Have `watch` called before each step of a CPU, with the CPU, once every
+    /// step before it has had its effect.
+    pub fn watch(&self, watch: impl Fn(usize) + Send + Sync + 'static)
+    {
+        let set = self.watch.set(Box::new(watch));
+        assert!(set.is_ok(), "a world has one watcher");
     }
 
     pub fn explorer(&self) -> MutexGuard<'_, Explorer>
@@ -372,6 +385,17 @@ pub fn step(op: impl FnOnce(&mut Explorer, usize) -> Op)
         return;
     };
     let cpu = stage.cpu.load(Ordering::Relaxed);
+    if WATCHING.get()
+    {
+        return;
+    }
+    if !world.over.load(Ordering::Acquire)
+        && let Some(watch) = world.watch.get()
+    {
+        WATCHING.set(true);
+        watch(cpu);
+        WATCHING.set(false);
+    }
     let next = {
         let mut explorer = world.explorer();
         let op = op(&mut explorer, cpu);

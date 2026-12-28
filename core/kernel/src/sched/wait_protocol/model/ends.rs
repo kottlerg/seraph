@@ -451,7 +451,7 @@ impl Taking<'_>
             || self.s.any_step(|step| {
                 matches!(
                     step,
-                    Do::Wake(to, _) | Do::Cancel(to, _) | Do::Unexpire(to) | Do::Ended(to, _)
+                    Do::Wake(to, _) | Do::UnpinEnded(to) | Do::Cancel(to, _) | Do::Unexpire(to) | Do::Ended(to, _)
                         | Do::Draw(to, ..) | Do::AtSource(to, ..) | Do::Unbind(to, _)
                         | Do::Copy(to) | Do::Rebind(to, _) | Do::Bind(to, _)
                         if to == at
@@ -551,6 +551,7 @@ impl Taking<'_>
                 return Ok(false);
             }
             Do::LinkPassed(to) => self.link_passed(to),
+            Do::UnpinEnded(of) => self.th(of).pinned = false,
             Do::Dispatch(flip) => self.dispatch(flip),
             Do::SwitchIn(next) =>
             {
@@ -664,11 +665,14 @@ impl Taking<'_>
         let th = self.th(next);
         if was_passed
         {
-            th.pinned = false;
+            th.pinned = th.run == Run::Exited;
         }
         if th.run != Run::Ready
         {
-            self.s.cpus[self.cpu].current = None;
+            let left = th.pinned.then_some(Do::UnpinEnded(next));
+            let own = &mut self.s.cpus[self.cpu];
+            own.current = None;
+            own.todo.then(left.as_slice());
         }
         else if defers && !from_idle && !th.saved
         {
@@ -689,11 +693,15 @@ impl Taking<'_>
     {
         let cpu = small(self.cpu);
         let th = self.th(to);
-        th.pinned = false;
+        th.pinned = th.run == Run::Exited;
         if th.run == Run::Ready
         {
             th.queued = true;
             th.on = cpu;
+        }
+        if th.pinned
+        {
+            self.then(&[Do::UnpinEnded(to)]);
         }
     }
 

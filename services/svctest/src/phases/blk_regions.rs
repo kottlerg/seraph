@@ -44,9 +44,9 @@
 //! - no retype carves a registered region's pages, with svctest's own view of
 //!   them unmapped, until the region is unregistered, and a registration of a
 //!   region holding a kernel object is refused `DEVICE_FAULT`;
-//! - while [`BACKLOG_THREADS`] threads keep reads of one grant queued, a
-//!   request on the whole-disk cap and one on another grant are answered after
-//!   a few of them, not after all ([`backlog_of_one_grant`]);
+//! - with [`BACKLOG_READS`] reads of one grant queued, a write through another
+//!   grant and a retire on the service endpoint, queued behind them, are served
+//!   after a few of them, not after all ([`backlog_of_one_grant`]);
 //! - `BLK_RETIRE_PARTITION` on the grant cap ends every region of the grant
 //!   and every cap its holder has on the partition, a registration a thread
 //!   sends in a loop on a derivation of the partition cap while the retire
@@ -64,6 +64,7 @@ use ipc::{IpcMessage, blk_errors, blk_labels};
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
 use crate::runner::Phase;
+use crate::suspend::Suspended;
 
 pub fn phases() -> &'static [Phase]
 {
@@ -111,11 +112,15 @@ const CHILD_STOP_BADGE: u64 = 0x5B02;
 /// mounted filesystems and swapd hold on the same disk.
 const MANY_GRANTS: usize = 20;
 
-/// Threads that keep reads of one grant queued ([`backlog_of_one_grant`]).
-const BACKLOG_THREADS: usize = 16;
+/// Reads of one grant [`backlog_of_one_grant`] queues, each on a thread.
+const BACKLOG_READS: usize = 16;
 
-/// Requests [`backlog_of_one_grant`] makes beside the queued reads, on each cap.
-const BACKLOG_PROBES: usize = 33;
+/// How long [`behind_backlog`] gives a thread about to send to have sent.
+const QUEUE_WAIT: Duration = Duration::from_millis(20);
+
+/// The process name of a virtio-blk driver: its install path, which devmgr
+/// creates it with as its `argv[0]`.
+const DRIVER_NAME: &[u8] = b"/system/services/drivers/virtio-blk";
 
 /// Copies of region b's cap that must go with its registration.
 const REGION_CAP_COPIES: usize = 64;
@@ -204,9 +209,15 @@ impl Region
     /// driver's refusal label, the grant then released.
     fn register(partition: u64, access: u64, what: &str) -> Result<Self, u64>
     {
-        let (grant, grant_id) = super::memmgr::try_request_contiguous(REGION_PAGES)
+        Self::register_pages(partition, access, REGION_PAGES, what)
+    }
+
+    /// [`Self::register`] with a grant of `pages` pages.
+    fn register_pages(partition: u64, access: u64, pages: u32, what: &str) -> Result<Self, u64>
+    {
+        let (grant, grant_id) = super::memmgr::try_request_contiguous(pages)
             .unwrap_or_else(|label| panic!("blk_regions: {what}: grant refused ({label:#x})"));
-        let pages = u64::from(REGION_PAGES);
+        let pages = u64::from(pages);
         let range = std::os::seraph::reserve_pages(pages)
             .unwrap_or_else(|_| panic!("blk_regions: {what}: reserving {pages} pages failed"));
         // SAFETY: `range` is a fresh reservation from the per-process arena,
@@ -299,7 +310,9 @@ impl Region
             .checked_add(len)
             .expect("blk_regions: region span overflowed");
         let size = page()
-            .checked_mul(usize::try_from(REGION_PAGES).expect("REGION_PAGES fits a usize"))
+            .checked_mul(
+                usize::try_from(self.range.page_count()).expect("a page count fits a usize"),
+            )
             .expect("blk_regions: region size overflowed");
         assert!(end <= size, "blk_regions: a copy past the region's end");
         let base = usize::try_from(self.range.va_start()).expect("a VA fits a usize");
@@ -433,7 +446,7 @@ fn blk_regions_phase(caps: &Caps)
     revoked_memory(partition);
     released_while_mapped(partition);
     retype_while_mapped(partition);
-    backlog_of_one_grant(disk);
+    backlog_of_one_grant(caps.debug_authority, disk);
     retire_ends_the_holder(disk, &scratch);
 
     let _ = syscall::cap_delete(disk);
@@ -1004,88 +1017,212 @@ fn retype_while_mapped(partition: u64)
     super::memmgr::release_grant(region.grant, region.grant_id);
 }
 
-/// While [`BACKLOG_THREADS`] threads keep reads of one grant queued, a
-/// geometry request on the whole-disk cap `disk` and one on another grant are
-/// each answered within half as many of those reads: the driver serves its
-/// service endpoint first and gives each grant one request in turn
-/// (`services/drivers/virtio/blk/README.md` § Grants and regions), where a
-/// single queue in arrival order would answer them behind every queued read.
-/// The reads a probe waited behind are counted as they complete, so a probe
-/// whose own thread was held up counts too many; the median of the probes is
-/// judged.
-fn backlog_of_one_grant(disk: u64)
+/// With [`BACKLOG_READS`] reads of one grant queued, a write through another
+/// grant and a retire on the service endpoint, each queued behind them, are
+/// served before most of them: the driver serves its service endpoint first
+/// and gives each grant one request in turn
+/// (`services/drivers/virtio/blk/README.md` § Service order), where a single
+/// queue in arrival order would serve them last.
+///
+/// The queue forms while the driver's service thread is held suspended, and
+/// the order it is then served in is read from what the reads answer, never
+/// from when a thread of svctest runs: a read served before the write returns
+/// the block's old bytes, and one served after it the new ones; a read served
+/// before the retire succeeds, and one after it does not.
+fn backlog_of_one_grant(authority: u64, disk: u64)
 {
     let busy = scratch_partition(disk);
     let other = scratch_partition(disk);
-    let region = Region::register(
-        busy.cap,
-        blk_labels::REGION_DEVICE_READS_WRITES,
-        "the busy grant's region",
-    )
-    .unwrap_or_else(|label| panic!("blk_regions: the busy grant's region refused ({label:#x})"));
-    let served = Arc::new(AtomicUsize::new(0));
-    let stop = Arc::new(AtomicBool::new(false));
-    let readers: Vec<_> = (0..BACKLOG_THREADS)
-        .map(|_| {
-            let (cap, served, stop) = (region.cap, Arc::clone(&served), Arc::clone(&stop));
-            std::thread::Builder::new()
-                .name("blk_regions_reader".into())
-                .spawn(move || {
-                    let read = IpcMessage::builder(blk_labels::BLK_READ_REGION)
+    let block = usize::try_from(busy.block).expect("a block size fits a usize");
+    let bytes = block
+        .checked_mul(BACKLOG_READS)
+        .expect("blk_regions: the backlog's bytes overflowed");
+    let pages = u32::try_from(bytes.div_ceil(page())).expect("the backlog's pages fit a u32");
+    let access = blk_labels::REGION_DEVICE_READS_WRITES;
+    let reads = Region::register_pages(busy.cap, access, pages, "the busy grant's region")
+        .unwrap_or_else(|label| panic!("blk_regions: the busy grant's region ({label:#x})"));
+    let writer = Region::register(other.cap, access, "the other grant's region")
+        .unwrap_or_else(|label| panic!("blk_regions: the other grant's region ({label:#x})"));
+    let (read, write) = (blk_labels::BLK_READ_REGION, blk_labels::BLK_WRITE_REGION);
+
+    writer.transfer_ok(read, 0, 1, 0, "saving the backlog's block");
+    let old = writer.get(0, block);
+    let new: Vec<u8> = old.iter().map(|byte| !byte).collect();
+    writer.put(0, &new);
+
+    let drivers = attached_drivers(authority);
+    let service: Vec<u64> = drivers
+        .iter()
+        .filter_map(|(_, threads)| threads.first().copied())
+        .collect();
+    let answers = behind_backlog(&service, &reads, block, || {
+        writer.transfer_ok(write, 0, 1, 0, "the write behind the backlog");
+    });
+    let mut before = 0usize;
+    for (slot, answer) in answers.iter().enumerate()
+    {
+        assert_eq!(
+            *answer,
+            Some(blk_errors::SUCCESS),
+            "blk_regions: a queued read"
+        );
+        let got = reads.get(slot.saturating_mul(block), block);
+        assert!(
+            got == old || got == new,
+            "blk_regions: a queued read returned neither the old block nor the new one"
+        );
+        before = before.saturating_add(usize::from(got == old));
+    }
+    judge_backlog(before, "a write through another grant");
+
+    writer.put(0, &old);
+    writer.transfer_ok(write, 0, 1, 0, "restoring the backlog's block");
+
+    let answers = behind_backlog(&service, &reads, block, || {
+        retire(
+            busy.grant,
+            blk_errors::SUCCESS,
+            "the retire behind the backlog",
+        );
+    });
+    let before = answers
+        .iter()
+        .filter(|&&answer| answer == Some(blk_errors::SUCCESS))
+        .count();
+    judge_backlog(before, "a retire on the service endpoint");
+
+    for (process, threads) in drivers
+    {
+        super::logd_restart::detach(authority, process, threads, "blk_regions: virtio-blk");
+    }
+    await_gone(
+        &[reads.cap, reads.liveness, busy.cap],
+        "the retire of the busy grant",
+    );
+    let _ = syscall::cap_delete(busy.grant);
+    reads.release("the busy grant's region");
+    writer.unregister("the other grant's region");
+    end_scratch(&other, "the retire of the other grant");
+}
+
+/// Attach to every virtio-blk process: each one's badge and the caps of its
+/// threads, the service thread, its main one, first. With a second disk
+/// attached there are two, and the process list does not say which of them
+/// serves which disk.
+fn attached_drivers(authority: u64) -> Vec<(u64, Vec<u64>)>
+{
+    let drivers = super::crash::badges_named(authority, DRIVER_NAME);
+    assert!(
+        !drivers.is_empty(),
+        "blk_regions: LIST_PROCESSES lists no virtio-blk"
+    );
+    drivers
+        .into_iter()
+        .map(|process| {
+            let (threads, _) =
+                super::logd_restart::attach(authority, process, "blk_regions: virtio-blk");
+            (process, threads)
+        })
+        .collect()
+}
+
+/// Queue [`BACKLOG_READS`] reads of block 0 on `reads`, one into each
+/// `block`-byte slot of it, and then `probe`'s request, while the threads
+/// `service` are suspended; let them run on, and return each read's reply
+/// label, `None` for a call that ended with none.
+///
+/// A thread counts itself in just before its call, and no query says that the
+/// call is queued, so each step also waits [`QUEUE_WAIT`]. A read queued later
+/// than that is served after the probe's request, as the driver may serve any
+/// of them.
+///
+/// Every thread exists before the drivers stop, so none is started while the
+/// disk answers nothing.
+fn behind_backlog(
+    service: &[u64],
+    reads: &Region,
+    block: usize,
+    probe: impl FnOnce() + Send,
+) -> Vec<Option<u64>>
+{
+    let (read_gate, probe_gate) = (AtomicBool::new(false), AtomicBool::new(false));
+    let waiting = AtomicUsize::new(0);
+    let sending = AtomicUsize::new(0);
+    let pass = |gate: &AtomicBool| {
+        waiting.fetch_add(1, Ordering::Release);
+        while !gate.load(Ordering::Acquire)
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        sending.fetch_add(1, Ordering::Release);
+    };
+    let reach = |count: &AtomicUsize, want: usize| {
+        let start = Instant::now();
+        while count.load(Ordering::Acquire) < want
+        {
+            assert!(
+                start.elapsed() < REVOKE_WAIT,
+                "blk_regions: the backlog's threads did not start"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    std::thread::scope(|scope| {
+        let (pass, read_gate, probe_gate) = (&pass, &read_gate, &probe_gate);
+        let readers: Vec<_> = (0..BACKLOG_READS)
+            .map(|slot| {
+                let offset = u64::try_from(slot.saturating_mul(block)).expect("an offset fits");
+                scope.spawn(move || {
+                    let msg = IpcMessage::builder(blk_labels::BLK_READ_REGION)
                         .word(0, 0)
                         .word(1, 1)
-                        .word(2, 0)
+                        .word(2, offset)
                         .build();
-                    while !stop.load(Ordering::Acquire)
-                    {
-                        assert_eq!(
-                            call(cap, &read, "a queued read").label,
-                            blk_errors::SUCCESS,
-                            "blk_regions: a queued read"
-                        );
-                        served.fetch_add(1, Ordering::Release);
-                    }
+                    pass(read_gate);
+                    // SAFETY: `current_ipc_buf` is this thread's registered
+                    // IPC buffer page.
+                    unsafe { ipc::ipc_call(reads.cap, &msg, current_ipc_buf()) }
+                        .ok()
+                        .map(|reply| reply.label)
                 })
-                .expect("blk_regions: reader thread spawn failed")
-        })
-        .collect();
-    let start = Instant::now();
-    while served.load(Ordering::Acquire) < BACKLOG_THREADS
-    {
-        assert!(
-            start.elapsed() < REVOKE_WAIT,
-            "blk_regions: the queued reads are not served"
-        );
-        let _ = syscall::thread_yield();
-    }
-    for (cap, what) in [(disk, "the whole-disk cap"), (other.cap, "another grant")]
-    {
-        let mut behind: Vec<usize> = (0..BACKLOG_PROBES)
-            .map(|_| {
-                let before = served.load(Ordering::Acquire);
-                let _ = geometry(cap, what);
-                served.load(Ordering::Acquire).saturating_sub(before)
             })
             .collect();
-        behind.sort_unstable();
-        let median = behind
-            .get(BACKLOG_PROBES / 2)
-            .copied()
-            .expect("blk_regions: a median of the probes");
-        assert!(
-            median < BACKLOG_THREADS / 2,
-            "blk_regions: a request on {what} waited behind {median} reads of a grant with \
-             {BACKLOG_THREADS} queued (every probe: {behind:?})"
-        );
-    }
-    stop.store(true, Ordering::Release);
-    for reader in readers
-    {
-        reader.join().expect("blk_regions: reader thread panicked");
-    }
-    region.unregister("the busy grant's region");
-    end_scratch(&busy, "the retire of the busy grant");
-    end_scratch(&other, "the retire of the other grant");
+        let probing = scope.spawn(move || {
+            pass(probe_gate);
+            probe();
+        });
+        reach(&waiting, BACKLOG_READS.saturating_add(1));
+
+        let held = Suspended::new(service, "blk_regions: virtio-blk");
+        read_gate.store(true, Ordering::Release);
+        reach(&sending, BACKLOG_READS);
+        std::thread::sleep(QUEUE_WAIT);
+        probe_gate.store(true, Ordering::Release);
+        reach(&sending, BACKLOG_READS.saturating_add(1));
+        std::thread::sleep(QUEUE_WAIT);
+        drop(held);
+
+        probing
+            .join()
+            .expect("blk_regions: the probing thread panicked");
+        readers
+            .into_iter()
+            .map(|reader| reader.join().expect("blk_regions: a reader panicked"))
+            .collect()
+    })
+}
+
+/// Require that fewer than half of the queued reads were served before `what`.
+fn judge_backlog(before: usize, what: &str)
+{
+    std::os::seraph::log!(
+        "blk_regions: {what} served after {before} of {BACKLOG_READS} reads queued before it"
+    );
+    assert!(
+        before < BACKLOG_READS / 2,
+        "blk_regions: {what} was served after {before} of the {BACKLOG_READS} reads of one grant \
+         queued before it"
+    );
 }
 
 /// `BLK_RETIRE_PARTITION` on `scratch`'s grant cap, while a thread registers

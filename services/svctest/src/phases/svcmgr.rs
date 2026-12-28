@@ -862,7 +862,7 @@ fn check_source_contained(authority: u64, phase: &str)
     use ipc::stopsrc_labels as src;
     assert_ne!(
         authority, 0,
-        "{phase}: no debug-authority cap in slot 33 (debug_authority = yes)"
+        "{phase}: no debug-authority cap in slot 34 (debug_authority = yes)"
     );
     let fixture = provided_endpoint(src::NAME, phase);
     let before = badges_named(authority, STOPSRC_PATH);
@@ -935,7 +935,7 @@ fn svcmgr_stop_service_phase(caps: &Caps)
     let stop_cap = caps.stop_authority;
     assert_ne!(
         stop_cap, 0,
-        "{phase}: no stop-authority cap in slot 34 (stop_authority = yes)"
+        "{phase}: no stop-authority cap in slot 35 (stop_authority = yes)"
     );
 
     let staged = fixtures::staged(Fixture::CrasherWorker);
@@ -1075,7 +1075,7 @@ fn svcmgr_gate_phase(caps: &Caps)
 
     assert_ne!(
         caps.stop_authority, 0,
-        "{phase}: no stop-authority cap in slot 34 (stop_authority = yes)"
+        "{phase}: no stop-authority cap in slot 35 (stop_authority = yes)"
     );
     let stop = GateCheck {
         table: &svcmgr_labels::STOP_TABLE,
@@ -1323,6 +1323,7 @@ const SEED_ONLY_NAMES: &[&[u8]] = &[
     ipc::published_names::DEVMGR_SHUTDOWN,
     ipc::published_names::DEVMGR_BIND,
     ipc::published_names::DEVMGR_ACPI,
+    ipc::published_names::DEVMGR_SLEEP,
     ipc::published_names::VFSD_MOUNT,
     ipc::published_names::VFSD_DENY,
     ipc::published_names::SVCMGR_GRANT,
@@ -1414,6 +1415,7 @@ fn svcmgr_seed_only_names_refused_phase(caps: &Caps)
         (caps.swapd_restore, "swapd.restore"),
         (caps.pwrmgr_shutdown_test, "pwrmgr.shutdown.test"),
         (caps.timed_test, "timed.test"),
+        (caps.devmgr_sleep, "devmgr.sleep"),
     ]
     {
         assert_ne!(cap, 0, "svcmgr_seed_only_names_refused: no {shown} seed");

@@ -151,6 +151,7 @@ pub mod deadline;
 pub mod debugger;
 pub mod destroy_share;
 pub mod devmgr;
+pub mod devmgr_sleep;
 pub mod discard;
 pub mod drivers;
 pub mod entropyd;
@@ -451,6 +452,10 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(logd_follow::phases());
     out.extend_from_slice(logdisk::phases());
     out.extend_from_slice(acpi::phases());
+    // After every phase that reads a class at its first ordinal, or the console
+    // whole, and after the fixtures `devmgr_on_demand_bind` binds are gone:
+    // devmgr cannot start those again, so a live one refuses the phase.
+    out.extend_from_slice(devmgr_sleep::phases());
     out.extend_from_slice(vfsd::phases());
     out.extend_from_slice(session_minters::phases());
     logd_session_phases(&mut out);

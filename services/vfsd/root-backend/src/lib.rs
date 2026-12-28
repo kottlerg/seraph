@@ -1203,6 +1203,29 @@ fn path_components(path: &[u8]) -> impl Iterator<Item = &[u8]>
     path.split(|&b| b == b'/').filter(|c| !c.is_empty())
 }
 
+/// `path` in the one spelling its mount is known by, the one
+/// [`VfsdRootBackend::path_of`] gives its node: each non-empty component after
+/// one `/`, and `/` for the root. The tree takes any spelling of a path, but
+/// what compares a path's bytes, as the storage statement's lookup does, finds
+/// it under this one alone. `None` when it cannot be allocated.
+#[must_use]
+pub fn canonical_path(path: &[u8]) -> Option<Vec<u8>>
+{
+    let mut out = Vec::new();
+    // One byte more than `path` for the leading separator it may lack.
+    out.try_reserve_exact(path.len().saturating_add(1)).ok()?;
+    for component in path_components(path)
+    {
+        out.push(b'/');
+        out.extend_from_slice(component);
+    }
+    if out.is_empty()
+    {
+        out.push(b'/');
+    }
+    Some(out)
+}
+
 /// The tree as vfsd's namespace endpoint serves it. A request on a node that
 /// has left the tree is `IoError`: a filesystem driver answers one on a stale
 /// node `NotFound`, since it drops a node only once its entry is gone, but a
@@ -2096,6 +2119,36 @@ mod tests
         let a = intermediate_a(&mut b);
         let stat = b.stat(a).expect("installed node resolves");
         assert_eq!(stat.kind, NodeKind::Dir);
+    }
+
+    // Defect caught: a mount path that names the storage statement's path with
+    // a leading separator missing, a doubled or a trailing one, and is not
+    // found there, so another partition than the statement's is mounted.
+    #[test]
+    fn every_spelling_of_a_mount_path_has_one_canonical_path()
+    {
+        for path in [
+            &b"/data/owners"[..],
+            b"data/owners",
+            b"//data/owners",
+            b"/data//owners",
+            b"/data/owners/",
+            b"///data///owners//",
+        ]
+        {
+            let canonical = canonical_path(path).expect("allocated");
+            assert_eq!(canonical, b"/data/owners", "{path:?}");
+            let mut b = VfsdRootBackend::new();
+            assert!(b.install(path, mount(CAP)));
+            let node = b.find(&canonical).expect("installed");
+            assert_eq!(b.path_of(node), Some(canonical));
+        }
+        for path in [&b""[..], b"/", b"///"]
+        {
+            assert_eq!(canonical_path(path).as_deref(), Some(&b"/"[..]), "{path:?}");
+        }
+        // A component is not judged here: the tree refuses it.
+        assert_eq!(canonical_path(b"/a/../b").as_deref(), Some(&b"/a/../b"[..]));
     }
 
     #[test]

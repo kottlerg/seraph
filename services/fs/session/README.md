@@ -78,7 +78,9 @@ A driver implements `Driver`, and gives the crate these as data:
 The driver serves one request at a time, under its driver lock, and only the thread that holds
 the lock ends a session, so a session's charge-only handle outlives a memmgr call made with
 the sessions unlocked. The call that takes a lent page from memmgr is one: memmgr calls no server
-while it serves a request, so the driver lock waits on memmgr alone.
+while it serves a request, so the driver lock waits on memmgr alone. Another thread of a driver can
+close opens meanwhile without that lock (`Sessions::close_nodes_where`, as the view service does
+when a job's `/scratch` ends), and a page of records leaves its session with its last record.
 
 ---
 
@@ -99,7 +101,10 @@ copy of its liveness cap outside the driver, by `FS_UNMOUNT`, or by the driver's
   own writes. A new open's state words are zero.
 - **Pages.** A session's first page holds its session record and is held for the session's life;
   a later page leaves the session, handed back to the driver for release, when its last record
-  does. A page memmgr refused or the window could not map leaves no record.
+  does. A page memmgr refused or the window could not map leaves no record. A step that had the
+  sessions unlocked looks for room again before it records, so a close meanwhile costs it another
+  page and never a refusal; a read finds the room and records the page it lends in one hold of the
+  sessions' lock.
 - **Lent pages.** An open holds at most `PAGES_PER_OPEN`. A lent page holds zeros but for the bytes
   the driver copied in. Each is released once: the client's caps on it are revoked, and it is kept
   for the session's next read only when that revoke completed, the kernel counts the driver's
@@ -141,6 +146,7 @@ refuses every page, and an id counter that runs out:
 | A session's first page lives with it; a later page returns when it empties | `the_first_page_is_held_while_its_session_lives`, `a_full_session_asks_for_a_page_and_a_later_page_returns_when_it_empties`, `a_held_page_in_a_later_page_returns_that_page_when_unheld`, and the property |
 | A refused page leaves no record and takes no id | `a_session_on_an_unmapped_page_is_refused_and_takes_no_id` |
 | Lent pages are bounded and given back once; a session keeps one page at most | `held_pages_are_kept_bounded_and_given_back`, `a_session_keeps_one_page_and_gives_it_back_once`, and the property |
+| A read records its page only in room it has just found, and takes the kept page zeroed | `a_read_asks_for_room_again_after_a_close_took_it`, `a_read_takes_the_kept_page_zeroed_and_only_when_it_records_it`, and the property |
 | A session end returns everything and spares the others | `a_session_end_returns_every_record_and_page_and_spares_the_others`, `the_session_list_unlinks_from_its_middle` |
 | The close of a node reaches every session | `the_opens_of_a_node_go_from_every_session_with_their_pages` |
 | The index stays bounded and loses nothing | `the_index_grows_with_its_records_and_shrinks_after_them`, `a_refused_index_page_lengthens_the_chains_and_loses_no_record`, `links_refuse_headers_and_out_of_range_places`, and the property |

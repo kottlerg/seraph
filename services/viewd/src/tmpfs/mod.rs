@@ -456,7 +456,8 @@ impl Tmpfs
 
     /// `FS_RELEASE_MEMORY` of the page held under `cookie` on `open`, or
     /// `FS_CLOSE` of `open` when `cookie` is `None`: `INVALID_BADGE` when
-    /// it names no live open or held page.
+    /// `open` is not live. A cookie no page of a live open is held under
+    /// releases nothing and is answered `SUCCESS`.
     fn end_open(&self, open: OpenRef, cookie: Option<u64>, reply: &mut Reply)
     {
         let ended = match cookie

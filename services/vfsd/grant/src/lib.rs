@@ -172,8 +172,10 @@ impl Grants
     }
 
     /// Take `place` for a new grant. `Some` is the kept cap of an earlier grant of it that the
-    /// caller must cut off, settling the place with the outcome, before it registers the
-    /// partition again.
+    /// caller must cut off before it registers the partition again. When that cut-off fails, the
+    /// caller settles the place with the failure, which keeps the cap for the next take, and
+    /// registers nothing. When it succeeds, the place stays taken for the new grant: the caller
+    /// settles it only when that grant ends, or gives it back when it does not register one.
     ///
     /// # Errors
     /// [`TakeError`], with the ledger unchanged.

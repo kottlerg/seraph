@@ -72,8 +72,9 @@ struct Swap
 impl Swap
 {
     /// Whether the partition is lost: the block driver fails every request
-    /// (`DEVICE_FAULT`) or is gone, the partition cap or a region cap revoked,
-    /// so no slot is read or written again.
+    /// (`DEVICE_FAULT`) or is gone, nothing receiving on its endpoint any
+    /// more, or the partition cap or a region cap is revoked, so no slot is
+    /// read or written again.
     fn lost(&self) -> bool
     {
         self.lost.load(Ordering::Acquire)
@@ -337,12 +338,13 @@ fn call(ep: u64, msg: &IpcMessage, what: &str) -> IpcMessage
 /// the partition.
 ///
 /// No cap moves, so a call that fails leaves swapd its buffer. It is told
-/// apart by the caps (services/swapd/docs/operation.md § Disk Failure): a
-/// region cap or partition cap that names nothing any more was revoked, by
-/// devmgr when the driver died or by vfsd's retire of the partition, which
-/// loses the partition; an interrupted call with both live is made again,
-/// queued on the endpoint of a driver that died until devmgr's revoke ends
-/// it; any other failure fails the transfer.
+/// apart by its error and the caps (services/swapd/docs/operation.md § Disk
+/// Failure). The driver alone receives on its endpoint, so its end ends each
+/// call with `NoReceiver`, before devmgr revokes the caps; a region cap or
+/// partition cap that names nothing any more was revoked, by devmgr after the
+/// driver died or by vfsd's retire of the partition. Either loses the
+/// partition. An interrupted call with both live is made again, and ends as
+/// above when the driver is gone; any other failure fails the transfer.
 fn transfer(swap: &Swap, label: u64, extent: Extent, buf: &Buffer) -> Transfer
 {
     let msg = IpcMessage::builder(label)
@@ -378,6 +380,10 @@ fn transfer(swap: &Swap, label: u64, extent: Extent, buf: &Buffer) -> Transfer
                 let error = if e == SyscallError::Interrupted as i64
                 {
                     layout::CallError::Interrupted
+                }
+                else if e == SyscallError::NoReceiver as i64
+                {
+                    layout::CallError::NoReceiver
                 }
                 else
                 {

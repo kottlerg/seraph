@@ -556,11 +556,13 @@ pub struct VfsdRuntime
     /// The grant cap of the swap partition's current grant, which each
     /// `GET_SWAP_PARTITION` cuts off and registers anew. The lock is held
     /// across a whole hand-out, so one request's registration and another's
-    /// cut-off never interleave.
+    /// cut-off never interleave. It is the outermost lock: taken with none of
+    /// the others held, while a hand-out can take any of them under it, since
+    /// its discovery may find a disk withdrawn and unmount what was on it.
     pub swap: Locked<swap::SwapPartition>,
     /// The partitions granted to mounts' drivers ([`grants`]). Held only for
-    /// a read or an update of the ledger, never across IPC, and never together
-    /// with another lock.
+    /// a read or an update of the ledger, never across IPC, with no other lock
+    /// taken under it, and taken with none held but `swap`.
     pub grants: Locked<grant::Grants>,
     /// The disk the firmware booted from, identified once at startup
     /// ([`identify_boot_disk`]); `None` when there is none, and then no
@@ -632,16 +634,19 @@ pub struct BootDisk
 ///   table, taken after `rt.discovery` when both are, and never together
 ///   with `rt.root_backend`.
 /// - `rt.grants` — `Locked`; held only for a read or an update of the
-///   ledger, and never together with another lock. Of two concurrent MOUNTs
+///   ledger, with no other lock taken under it, and taken with none held but
+///   `rt.swap`. Of two concurrent MOUNTs
 ///   of a partition, the second is refused at the ledger
 ///   (`grants::make`) while the first one's grant of it stands.
 ///
 /// No `do_mount`- or `do_unmount`-touched state is shared without one of
 /// these locks. Each is taken with a hold of the thread's log lines, sent
 /// once the lock is released (`lock`). `GET_SWAP_PARTITION` holds
-/// `rt.swap` across a hand-out; each runs a discovery while it holds it,
-/// taking `rt.discovery` and then `rt.disks`, and nothing takes `rt.swap`
-/// while it holds either.
+/// `rt.swap` across a hand-out, which runs a discovery: it takes
+/// `rt.discovery` and then `rt.disks`, and, when it finds a disk withdrawn,
+/// unmounts what was on it (`watch::probe_disk`) under `rt.root_backend`,
+/// `rt.grants` and the sessions' locks. So `rt.swap` is outermost: nothing
+/// takes it while it holds any other of these locks.
 fn service_loop(rt: &'static VfsdRuntime) -> !
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -1768,6 +1773,11 @@ fn mount_path_is_root(path: &[u8]) -> bool
 /// system-root cap resolves into the new mount, with the driver's caps and
 /// the grant cap (`docs/namespace-composition.md` § Mount record).
 ///
+/// The caller may spell `path` with separators doubled, trailing or none
+/// leading: everything below takes its canonical spelling
+/// ([`root_backend::canonical_path`]), the one the storage statement names a
+/// mount path in, so the role lookup and the tree see one path.
+///
 /// On success returns a fresh badged SEND for the caller (zero if
 /// minting failed; the mount itself still landed). On failure
 /// returns the matching `vfsd_errors::*` label.
@@ -1778,7 +1788,13 @@ pub(crate) fn do_mount(
     path: &[u8],
 ) -> Result<u64, u64>
 {
-    do_mount_internal(rt, ipc_buf, want(role, path), path, Discover::First)
+    let Some(path) = root_backend::canonical_path(path)
+    else
+    {
+        std::os::seraph::log!(warn: "mount: no memory for the mount path");
+        return Err(ipc::vfsd_errors::TABLE_FULL);
+    };
+    do_mount_internal(rt, ipc_buf, want(role, &path), &path, Discover::First)
 }
 
 /// Whether a mount's role lookup first discovers the disks devmgr served

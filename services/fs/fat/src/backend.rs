@@ -56,12 +56,9 @@ pub struct FatNode
     pub cluster: u32,
     pub size: u32,
     pub kind: NodeKind,
-    /// On-disk position of this entry's 8.3 record. Populated by
-    /// `lookup()` so write / metadata-update handlers can patch
-    /// `first_cluster` and `size` in place after extending the cluster
-    /// chain. `sector_lba == 0` is the sentinel "no location known"
-    /// (LBA 0 is the BPB, never a directory sector); the dispatch
-    /// rejects mutation requests against such nodes.
+    /// On-disk position of this entry's 8.3 record, which a write, a
+    /// truncate and a rename patch in place. Every node has one: a node is
+    /// made only for an entry a directory walk found or one just written.
     pub loc: DirEntryLocation,
 }
 

@@ -7,7 +7,10 @@
 //! leader's bundle (`ProcessInfo.bundle_cap`, an app leader's app tree) and
 //! read the start of its block 0 and of its block `block` through the
 //! file protocol (`FS_OPEN`, `FS_READ`), as svctest's sessiond phase
-//! drives it for an app leader whose app's store changes a block.
+//! drives it for an app leader whose app's store changes a block. Before the
+//! file, it asks for the same of the bundle's own node, a directory, which the
+//! protocol refuses `INVALID_BADGE` (services/fs/docs/fs-driver-protocol.md
+//! § Label 18, § Label 2).
 
 use ipc::{IpcMessage, fs_errors, fs_labels, reply};
 
@@ -51,6 +54,7 @@ fn reads(path: &str, block: u64) -> Result<(String, String), String>
     {
         return Err("no bundle".to_owned());
     }
+    directory_refused(info.bundle_cap)?;
     let (node, _) = std::os::seraph::namespace_lookup_file(info.bundle_cap, path)
         .map_err(|e| format!("not found: {e}"))?;
     let open = open(node);
@@ -59,6 +63,29 @@ fn reads(path: &str, block: u64) -> Result<(String, String), String>
     let outcomes = (read(open, 0), read(open, block.saturating_mul(BLOCK_LEN)));
     close(open);
     Ok(outcomes)
+}
+
+/// Whether the server of the directory node `directory` refuses an `FS_OPEN`
+/// and an `FS_READ` on it `INVALID_BADGE`, as the protocol has it; what it
+/// answered otherwise.
+fn directory_refused(directory: u64) -> Result<(), String>
+{
+    let refused = match open(directory)
+    {
+        Ok(open) =>
+        {
+            close(open);
+            return Err("its directory opened".to_owned());
+        }
+        Err(code) => (format!("refused {code:#x}"), read(directory, 0)),
+    };
+    let wanted = format!("refused {:#x}", fs_errors::INVALID_BADGE);
+    if refused == (wanted.clone(), wanted)
+    {
+        return Ok(());
+    }
+    let (opened, read) = refused;
+    Err(format!("its directory's open {opened}, read {read}"))
 }
 
 /// `FS_CLOSE` the open `open` and delete its cap, and what the reply, which
@@ -112,10 +139,10 @@ pub(crate) fn open(node: u64) -> Result<u64, u64>
     }
 }
 
-/// `FS_READ` of [`READ_LEN`] bytes at `offset` on the open `open`:
+/// `FS_READ` of [`READ_LEN`] bytes at `offset` on `file`, an open or a node:
 /// `read`, or `refused <code>` (`u64::MAX` when the call fails or the reply
 /// carries a capability).
-fn read(open: u64, offset: u64) -> String
+fn read(file: u64, offset: u64) -> String
 {
     let msg = IpcMessage::builder(fs_labels::FS_READ)
         .word(0, offset)
@@ -123,7 +150,7 @@ fn read(open: u64, offset: u64) -> String
         .build();
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: ipc_buf is the calling thread's registered IPC buffer page.
-    let reply = unsafe { ipc::ipc_call(open, &msg, ipc_buf) };
+    let reply = unsafe { ipc::ipc_call(file, &msg, ipc_buf) };
     // No reply to it carries a capability; what one delivers is deleted.
     match reply.as_ref().map(reply::capless)
     {

@@ -309,8 +309,8 @@ impl Apps
 
     /// What the node `node`, a file of an app tree, serves: by the file
     /// `reader` holds for it, or by its tree. `INVALID_BADGE` for a node of no
-    /// app or no node, `IS_A_DIRECTORY` for a directory, `IO_ERROR` for an app
-    /// whose tree cannot be had.
+    /// app or no node and for a directory, `IO_ERROR` for an app whose tree
+    /// cannot be had.
     fn served(&self, reader: &Reader, node: AppNode) -> Result<Served, u64>
     {
         if let Some(file) = reader.files.held(node)
@@ -320,8 +320,7 @@ impl Apps
         let tree = self.tree(node.app).ok_or(ipc::fs_errors::IO_ERROR)?;
         match tree.kind(node.node)
         {
-            None => Err(ipc::fs_errors::INVALID_BADGE),
-            Some(Kind::Dir) => Err(ipc::fs_errors::IS_A_DIRECTORY),
+            None | Some(Kind::Dir) => Err(ipc::fs_errors::INVALID_BADGE),
             Some(Kind::File) =>
             {
                 if let Some(seal) = tree.seal_file(node.node)

@@ -1128,7 +1128,7 @@ pub fn user_leaf_flags(pte: u64) -> Option<PageFlags>
 ///
 /// # Safety
 /// Must run at ring 0 in the faulting thread's context, i.e. before CR3 has
-/// been changed by a context switch.
+/// been changed by a context switch, with interrupts off.
 #[cfg(not(test))]
 pub unsafe fn user_fault_is_spurious(va: u64, access: UserAccess) -> bool
 {
@@ -1166,7 +1166,8 @@ unsafe fn translate_active(va: u64) -> Option<(u64, u64)>
 /// the error code's P bit would report for the same access from user mode.
 ///
 /// # Safety
-/// Must run at ring 0 in the faulting thread's context, with its CR3 active.
+/// Must run at ring 0 in the faulting thread's context, with its CR3 active and
+/// interrupts off.
 #[cfg(not(test))]
 pub unsafe fn copy_fault_present(va: u64) -> bool
 {

@@ -364,12 +364,15 @@ other, or one whose halts were not read, by `CycleRate::counted` of its outer cy
 `CycleRate::counted` takes cycles that reach the elapsed microseconds at that rate, less
 `RATE_SLACK_MICROS` (1), which two reads truncated to whole microseconds can differ by past the
 time between them, within `RATE_TOLERANCE_PERCENT` (5). A checked window that falls short is left
-out of the samples, so a counter that stops in a halt shows as windows left out. What the check
-cannot see is a stop shorter than the tolerance and the time of the window's clock reads together:
-such a window's sample is short by at most that. A window is left out with its counter running only
-when the counter itself differs between two reads, as when a host moves a virtual CPU in the window
-between CPUs whose counters differ by more than the tolerance. On x86-64 the elapsed clock is the
-TSC itself, and the check rests on the invariant TSC § Counters requires.
+out of the samples, so a counter that stops in a halt shows as windows left out. A stop goes unseen
+when it is no longer than the sum of the tolerance, the slack, the time between each outer counter
+read and the clock read beside it, and what a low calibrated rate leaves uncovered. A stall beside
+a window's clock read is part of that time, and stalls in most calibration spans lower the rate, so
+where a host can stall a vCPU the sum has no fixed bound: `clock_stopped=0` says that no stop was
+seen, not that every sample is whole. A window is left out with its counter running only when the
+counter itself differs between two reads, as when a host moves a virtual CPU in the window between
+CPUs whose counters differ by more than the tolerance. On x86-64 the elapsed clock is the TSC
+itself, and the check rests on the invariant TSC § Counters requires.
 
 `CycleRate::nanos` converts a count of the counter's cycles to nanoseconds at the rate: ubench's
 `fault_rate` reports memmgr's holds of its ledger lock, which memmgr counts in cycles, as time this

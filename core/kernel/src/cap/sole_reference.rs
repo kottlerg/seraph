@@ -546,6 +546,7 @@ mod tests
     /// An object held by one capability slot (count 1, no flag).
     fn object() -> KernelObjectHeader
     {
+        crate::host::one_cpu();
         KernelObjectHeader::new(ObjectType::Notification)
     }
 

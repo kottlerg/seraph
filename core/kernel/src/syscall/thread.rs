@@ -110,7 +110,6 @@ pub fn sys_thread_start(tf: UserFrame) -> Result<u64, SyscallError>
 ///
 /// # Safety
 /// `tcb` must be a valid TCB whose `sched_lock` the caller holds.
-#[cfg(not(test))]
 unsafe fn clear_park_binding(tcb: *mut crate::sched::thread::ThreadControlBlock)
 {
     #[expect(
@@ -164,7 +163,6 @@ unsafe fn clear_park_binding(tcb: *mut crate::sched::thread::ThreadControlBlock)
 /// hold any IPC source lock or sleep-list lock either. The caller MAY hold
 /// a registry list lock (ordered before every lock taken here; the
 /// object-teardown walk does), which keeps `tcb` from being freed meanwhile.
-#[cfg(not(test))]
 pub(crate) unsafe fn cancel_ipc_block(tcb: *mut crate::sched::thread::ThreadControlBlock)
 {
     // SAFETY: this fn's contract is cancel_park's.
@@ -186,7 +184,6 @@ pub(crate) unsafe fn cancel_ipc_block(tcb: *mut crate::sched::thread::ThreadCont
 ///
 /// # Safety
 /// As for [`cancel_ipc_block`].
-#[cfg(not(test))]
 pub(crate) unsafe fn cancel_for_upcall(tcb: *mut crate::sched::thread::ThreadControlBlock) -> bool
 {
     // SAFETY: this fn's contract is cancel_park's.
@@ -225,7 +222,6 @@ pub(crate) unsafe fn cancel_for_upcall(tcb: *mut crate::sched::thread::ThreadCon
 /// # Safety
 /// As for [`cancel_ipc_block`]; `tcb` is kept allocated by the expiry pin
 /// the timer's pop took on it (`ThreadControlBlock::expiry_pins`).
-#[cfg(not(test))]
 pub(crate) unsafe fn cancel_for_timeout(
     tcb: *mut crate::sched::thread::ThreadControlBlock,
     popped: crate::sched::thread::IpcThreadState,
@@ -269,7 +265,6 @@ pub(crate) unsafe fn cancel_for_timeout(
 ///
 /// # Safety
 /// `tcb` must be a valid TCB whose `sched_lock` the caller holds.
-#[cfg(not(test))]
 unsafe fn timeout_may_cancel(
     tcb: *mut crate::sched::thread::ThreadControlBlock,
     (live, live_seq): (crate::sched::thread::IpcThreadState, u32),
@@ -288,7 +283,6 @@ unsafe fn timeout_may_cancel(
 
 /// How the timer's expiry of a timed park reaches the park's source lock
 /// ([`cancel_for_timeout`]).
-#[cfg(not(test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExpiryLock
 {
@@ -305,7 +299,6 @@ pub(crate) enum ExpiryLock
 }
 
 /// How a cancel through [`cancel_park`] ended.
-#[cfg(not(test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CancelOutcome
 {
@@ -322,7 +315,6 @@ pub(crate) enum CancelOutcome
 }
 
 /// Who cancels a park through [`cancel_park`].
-#[cfg(not(test))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CancelMode
 {
@@ -347,7 +339,6 @@ enum CancelMode
     },
 }
 
-#[cfg(not(test))]
 impl CancelMode
 {
     /// The disposition a won claim stamps on a non-fault park.
@@ -375,7 +366,6 @@ impl CancelMode
 ///
 /// # Safety
 /// `tcb` must be a valid TCB whose `sched_lock` the caller holds.
-#[cfg(not(test))]
 pub(crate) unsafe fn upcall_may_cancel(
     tcb: *mut crate::sched::thread::ThreadControlBlock,
     ipc: crate::sched::thread::IpcThreadState,
@@ -414,7 +404,6 @@ pub(crate) unsafe fn upcall_may_cancel(
 /// # Safety
 /// `tcb` must be a valid TCB whose `sched_lock` the caller holds, inside the
 /// hold of a claim it just won.
-#[cfg(not(test))]
 unsafe fn keep_wake(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: CancelMode) -> bool
 {
     let keep = mode != CancelMode::Exit;
@@ -443,7 +432,6 @@ unsafe fn keep_wake(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: Ca
     reason = "flat dispatch over every `IpcThreadState` variant; splitting adds no clarity (each \
               arm is independent and short)"
 )]
-#[cfg(not(test))]
 unsafe fn cancel_park(
     tcb: *mut crate::sched::thread::ThreadControlBlock,
     mode: CancelMode,
@@ -854,7 +842,6 @@ unsafe fn cancel_park(
 ///
 /// # Safety
 /// As for `ipc::lock_bound_source`.
-#[cfg(not(test))]
 unsafe fn lock_park_source(
     tcb: *mut crate::sched::thread::ThreadControlBlock,
     (ipc_state, blocked_on, park_seq): (crate::sched::thread::IpcThreadState, *mut u8, u32),

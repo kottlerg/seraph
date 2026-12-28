@@ -801,7 +801,7 @@ unsafe fn settle_spin(
             let cpu = crate::arch::current::cpu::current_cpu();
             crate::kprintln!(warn: "sched: spin over 100 ms, site={what} cpu={cpu}");
         }
-        core::hint::spin_loop();
+        crate::sync::spin_loop();
     };
     super::spin_site_exit();
     // SAFETY: saved_int from save_and_disable_interrupts above.

@@ -1146,7 +1146,7 @@ pub unsafe fn redeliver_in_flight(tcb: *mut ThreadControlBlock, class: usize)
             unsafe { crate::arch::current::interrupts::enable() };
             crate::sched::spin_site_enter(crate::sched::SPIN_SITE_FAULT_REBIND);
         }
-        core::hint::spin_loop();
+        crate::sync::spin_loop();
     }
     if let Some(saved_int) = spinning
     {

@@ -738,12 +738,9 @@ pub fn current_tick() -> u64
     tick_at(clock_now())
 }
 
-/// Test stub — host tests have no TSC calibration.
+// The host tests' machine keeps the tick.
 #[cfg(test)]
-pub fn current_tick() -> u64
-{
-    0
-}
+pub use crate::host::arch::current_tick;
 
 /// The clock [`current_tick`] counts, read raw: the TSC. A stamp taken on a
 /// hot path, which a reader converts with [`tick_at`] when it needs the
@@ -802,6 +799,10 @@ pub fn tsc_hz() -> u64
 {
     TSC_PER_US.load(Ordering::Relaxed).saturating_mul(1_000_000)
 }
+
+// The host tests' machine stands in for it.
+#[cfg(test)]
+pub use crate::host::arch::elapsed_us;
 
 /// Return microseconds elapsed since timer calibration, or `None` if the
 /// timer has not yet been calibrated (pre-Phase 5).

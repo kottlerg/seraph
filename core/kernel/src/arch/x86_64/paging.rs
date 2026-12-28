@@ -628,6 +628,10 @@ pub fn user_va_top() -> u64
     USER_VA_TOP_VAL.load(Ordering::Relaxed)
 }
 
+// The host tests' machine stands in for it.
+#[cfg(test)]
+pub use crate::host::arch::write_satp_no_fence;
+
 /// Write CR3 without an explicit TLB flush.
 ///
 /// On x86-64 without PCID, writing CR3 implicitly flushes the TLB, so this

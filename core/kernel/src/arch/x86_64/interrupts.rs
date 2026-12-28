@@ -590,6 +590,10 @@ pub unsafe fn send_tlb_shootdown_ipi(target_apic_id: u32)
     }
 }
 
+// The host tests' machine stands in for it.
+#[cfg(test)]
+pub use crate::host::arch::send_wakeup_ipi;
+
 /// Send a wakeup IPI to a target CPU.
 ///
 /// Used to break an idle CPU out of `hlt` when work is enqueued on its run queue.

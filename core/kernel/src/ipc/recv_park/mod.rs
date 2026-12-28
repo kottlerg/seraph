@@ -828,7 +828,7 @@ impl RecvQueue
             }
             else if rec.pinning()
             {
-                core::hint::spin_loop();
+                crate::sync::spin_loop();
             }
             else
             {
@@ -1088,7 +1088,7 @@ impl RecvQueue
             {
                 while slot.transit() == Some(count)
                 {
-                    core::hint::spin_loop();
+                    crate::sync::spin_loop();
                 }
             }
         }
@@ -1127,7 +1127,7 @@ fn claim_in(slot: &RecvParkSlot, queue: *const RecvQueue) -> *mut ThreadControlB
         }
         else if rec.tentative()
         {
-            core::hint::spin_loop();
+            crate::sync::spin_loop();
         }
         else
         {

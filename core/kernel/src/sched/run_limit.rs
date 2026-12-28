@@ -19,12 +19,9 @@
 //! exception binding, or ends the thread with `EXIT_RUN_LIMIT` when none is
 //! bound or the handler declines.
 
-#[cfg(not(test))]
 use core::sync::atomic::Ordering;
 
-#[cfg(not(test))]
 use crate::ipc::fault;
-#[cfg(not(test))]
 use crate::sched::thread::{ThreadControlBlock, ThreadState};
 
 /// What a timer tick does for the run limit of its current thread.
@@ -126,7 +123,6 @@ pub unsafe fn tick(tcb: *mut ThreadControlBlock)
 /// `tcb` is null or a valid TCB whose `context_saved` the caller has read
 /// with Acquire; this CPU's per-CPU pointer is installed and interrupts are
 /// disabled.
-#[cfg(not(test))]
 #[inline]
 pub unsafe fn follow_to_cpu(tcb: *mut ThreadControlBlock)
 {

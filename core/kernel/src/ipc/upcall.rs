@@ -52,7 +52,6 @@ use syscall::SyscallError;
     reason = "`any_instruction` is data: the `UPCALL_ANY_INSTRUCTION` bit of the caller's flags, \
               which the pending upcall records in `upcall_any_instruction`"
 )]
-#[cfg(not(test))]
 pub unsafe fn post(
     target: *mut ThreadControlBlock,
     cookie: u64,
@@ -169,7 +168,6 @@ pub unsafe fn post(
 /// # Safety
 /// `tcb` must be a valid TCB whose `sched_lock` the caller holds, the lock
 /// the post and the take write the upcall fields under.
-#[cfg(not(test))]
 pub unsafe fn return_work_of(tcb: *mut ThreadControlBlock) -> u32
 {
     #[expect(

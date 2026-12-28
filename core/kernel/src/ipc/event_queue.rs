@@ -19,7 +19,6 @@
 //! # Thread safety
 //! All operations serialise internally on `eq.lock`; callers must not hold it.
 
-#[cfg(not(test))]
 use super::source::Source;
 use super::source::{LevelWidth, SourceHeader, SourceShape, WaitSetLink, WaitSource};
 use crate::sched::thread::{IpcThreadState, ThreadControlBlock};
@@ -340,7 +339,6 @@ fn ring_step(at: u32, last: u32) -> u32
 /// # Safety
 /// `eq` must be a valid pointer; acquires `eq.lock` internally — the caller
 /// must not hold it.
-#[cfg(not(test))]
 pub unsafe fn event_queue_post(
     eq: *mut EventQueueState,
     entry: EventEntry,
@@ -411,7 +409,6 @@ pub unsafe fn event_queue_post(
 }
 
 /// Pop the ring head, or `None` if empty. Caller MUST hold `eq.lock`.
-#[cfg(not(test))]
 fn pop_entry_locked(eq: &mut EventQueueState) -> Option<EventEntry>
 {
     // Relaxed suffices for the occupancy read: `eq.lock` orders it.
@@ -444,7 +441,6 @@ fn pop_entry_locked(eq: &mut EventQueueState) -> Option<EventEntry>
 /// # Safety
 /// `eq` must be a valid pointer; acquires `eq.lock` internally — the caller
 /// must not hold it.
-#[cfg(not(test))]
 pub unsafe fn event_queue_try_recv(eq: *mut EventQueueState) -> Option<EventEntry>
 {
     // SAFETY: caller guarantees eq is valid.
@@ -468,7 +464,6 @@ pub unsafe fn event_queue_try_recv(eq: *mut EventQueueState) -> Option<EventEntr
 /// # Safety
 /// `eq` and `caller` must be valid pointers; acquires `eq.lock` internally —
 /// the caller must not hold it.
-#[cfg(not(test))]
 pub unsafe fn event_queue_recv(
     eq: *mut EventQueueState,
     caller: *mut ThreadControlBlock,
@@ -563,7 +558,6 @@ pub unsafe fn event_queue_recv(
 /// reference is gone. Acquires `eq.lock`
 /// internally to claim the waiters; the caller MUST NOT hold it, or any other
 /// lock, and may take interrupts (the drain opens interrupt windows).
-#[cfg(not(test))]
 pub unsafe fn event_queue_drop(eq: *mut EventQueueState)
 {
     // Claim every waiter under eq.lock, as event_queue_post claims (#160),

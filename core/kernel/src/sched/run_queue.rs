@@ -3377,7 +3377,6 @@ impl PerCpuScheduler
 
     /// Where the placement of this CPU's next wake starts its scan (see the
     /// `wake_cursor` field).
-    #[cfg(not(test))]
     pub fn wake_cursor(&self) -> usize
     {
         self.wake_cursor.load(Ordering::Relaxed)
@@ -3386,7 +3385,6 @@ impl PerCpuScheduler
     /// Record `cpu` as where the placement of this CPU's next wake starts its
     /// scan. Called only by `sched::init` and the placements of wakes this
     /// CPU makes.
-    #[cfg(not(test))]
     pub fn set_wake_cursor(&self, cpu: usize)
     {
         self.wake_cursor.store(cpu, Ordering::Relaxed);

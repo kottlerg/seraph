@@ -45,15 +45,11 @@
 //! core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership, and the swap claim
 //! in core/kernel/docs/ipc-internals.md § Park Dispositions and Episodes.
 
-#[cfg(not(test))]
 use super::recv_park::{InterruptDrain, Refusal};
 use super::recv_park::{ParkChoice, RecvQueue, Settle, recv_park_hint_bytes};
-#[cfg(not(test))]
 use super::source::Source;
 use super::source::{LevelWidth, SourceHeader, SourceShape, WaitSetLink, WaitSource};
-#[cfg(not(test))]
 use crate::cap::cspace::NamedCap;
-#[cfg(not(test))]
 use crate::cap::freed_ref::FreedRef;
 use crate::sched::thread::{IpcThreadState, ThreadControlBlock, ThreadState};
 
@@ -286,7 +282,6 @@ impl EndpointState
 /// `server` and `caller` must be valid TCBs: `caller` the running thread,
 /// and `server` the receiver its call claimed and pinned, not yet woken.
 /// The sleep-list lock is not held.
-#[cfg(not(test))]
 unsafe fn rollback_uncommitted_call(
     server: *mut ThreadControlBlock,
     caller: *mut ThreadControlBlock,
@@ -341,7 +336,6 @@ unsafe fn rollback_uncommitted_call(
 /// `src` and `dst` must be distinct valid TCBs; the caller holds `dst`'s
 /// park claim, which owns its `ipc_msg`, and no thread writes `src`'s
 /// `ipc_msg` during the copy.
-#[cfg(not(test))]
 unsafe fn copy_message(src: *const ThreadControlBlock, dst: *mut ThreadControlBlock)
 {
     // SAFETY: src is valid and its ipc_msg is not written meanwhile
@@ -358,7 +352,6 @@ unsafe fn copy_message(src: *const ThreadControlBlock, dst: *mut ThreadControlBl
 ///
 /// # Safety
 /// Interrupts are off, so the CPU stays this one while the table is used.
-#[cfg(not(test))]
 unsafe fn local_receiver_table() -> Option<&'static super::recv_park::RecvParkTable>
 {
     // SAFETY: the per-CPU pointer is installed before any thread runs.
@@ -374,7 +367,6 @@ unsafe fn local_receiver_table() -> Option<&'static super::recv_park::RecvParkTa
 }
 
 /// What [`endpoint_call`] did with a call.
-#[cfg(not(test))]
 pub enum CallRendezvous
 {
     /// A receiver was waiting: it is dequeued and bound, and its wake is
@@ -417,7 +409,6 @@ pub enum CallRendezvous
 /// # Safety
 /// `caller` is the running thread, its message staged in its `ipc_msg`, with
 /// interrupts off; `server` is the valid TCB the call claimed and pinned.
-#[cfg(not(test))]
 unsafe fn bind_server(
     server: *mut ThreadControlBlock,
     caller: *mut ThreadControlBlock,
@@ -533,7 +524,6 @@ unsafe fn bind_server(
 ///
 /// # Safety
 /// `server` is a valid TCB whose park a call has just claimed.
-#[cfg(not(test))]
 unsafe fn pin_claimed(server: *mut ThreadControlBlock)
 {
     // SAFETY: server is valid (contract); wake_in_flight is an atomic.
@@ -585,7 +575,6 @@ unsafe fn pin_claimed(server: *mut ThreadControlBlock)
 /// provenance covers the slot hints after the state ([`hints`]). `caller`
 /// must be valid and the running thread, its message staged in its `ipc_msg`. Call with no scheduler lock and no
 /// `ep.lock` held.
-#[cfg(not(test))]
 pub unsafe fn endpoint_call(
     ep: *mut EndpointState,
     caller: *mut ThreadControlBlock,
@@ -790,7 +779,6 @@ pub unsafe fn endpoint_call(
 /// # Safety
 /// `server` must be the running thread's valid TCB. Call with no scheduler
 /// or endpoint lock held.
-#[cfg(not(test))]
 unsafe fn release_unreplied_caller(server: *mut ThreadControlBlock)
 {
     // SAFETY: server valid per contract; reply_tcb is AtomicPtr.
@@ -822,7 +810,6 @@ unsafe fn release_unreplied_caller(server: *mut ThreadControlBlock)
 /// # Safety
 /// `caller` is null, or the valid TCB of a binding the caller's swap claimed.
 /// Call with no scheduler or endpoint lock held.
-#[cfg(not(test))]
 unsafe fn release_displaced_caller(caller: *mut ThreadControlBlock)
 {
     if caller.is_null()
@@ -853,7 +840,6 @@ unsafe fn release_displaced_caller(caller: *mut ThreadControlBlock)
 /// canceller can claim the reply binding and wake the sender, which can exit
 /// and be freed. The capability transfer resolves the source `CSpace` from
 /// `cspace`.
-#[cfg(not(test))]
 pub struct BoundSender
 {
     pub cspace: crate::cap::CSpaceIdentity,
@@ -872,7 +858,6 @@ pub struct BoundSender
 ///
 /// # Safety
 /// `server` must be the running thread's valid TCB, and `ep.lock` held.
-#[cfg(not(test))]
 unsafe fn bind_next_sender(
     ep: &mut EndpointState,
     server: *mut ThreadControlBlock,
@@ -986,7 +971,6 @@ unsafe fn bind_next_sender(
 }
 
 /// Why a receive bound no sender.
-#[cfg(not(test))]
 pub enum RecvMiss
 {
     /// No sender was waiting. From [`endpoint_recv`], the server's park
@@ -1047,7 +1031,6 @@ pub enum RecvMiss
 /// caller holds a reference to it. `cap` is the capability with the Receive
 /// right on it that the caller resolved. `server` must be valid and the
 /// running thread. Call with no scheduler lock and no `ep.lock` held.
-#[cfg(not(test))]
 #[expect(
     clippy::inline_always,
     reason = "the receive of SYS_IPC_RECV and SYS_IPC_REPLY_RECV is the one caller; out of \
@@ -1215,7 +1198,6 @@ pub unsafe fn endpoint_recv(
 /// `ep` is a live endpoint's state pointer with provenance over its retype
 /// slot, kept live by the caller's reference; `hints` are its slot hints;
 /// `server` is the running thread; interrupts are off.
-#[cfg(not(test))]
 unsafe fn park_in_slot(
     ep: *mut EndpointState,
     hints: &[core::sync::atomic::AtomicU8],
@@ -1339,7 +1321,6 @@ unsafe fn park_in_slot(
 /// # Safety
 /// `ep` is live, kept so by the caller's reference; `server` is the running
 /// thread; interrupts are off and no lock is held.
-#[cfg(not(test))]
 unsafe fn settle_lost_withdrawal(
     ep: *mut EndpointState,
     server: *mut ThreadControlBlock,
@@ -1398,7 +1379,6 @@ unsafe fn settle_lost_withdrawal(
 ///
 /// # Safety
 /// `server` is the running thread.
-#[cfg(not(test))]
 unsafe fn undo_slot_park(server: *mut ThreadControlBlock)
 {
     #[expect(
@@ -1431,7 +1411,6 @@ unsafe fn undo_slot_park(server: *mut ThreadControlBlock)
 /// # Safety
 /// `queue` is the queue word of a record of `table` this CPU put in transit;
 /// this CPU holds no lock, with interrupts off.
-#[cfg(not(test))]
 unsafe fn link_evicted(
     queue: *mut u8,
     table: &super::recv_park::RecvParkTable,
@@ -1461,7 +1440,6 @@ unsafe fn link_evicted(
 /// The key a parked-receiver slot names `ep` by: the address of its receive
 /// queue, carrying `ep`'s provenance over the whole retype slot, so that
 /// [`endpoint_of_key`] turns it back into the endpoint.
-#[cfg(not(test))]
 fn park_key(ep: *mut EndpointState) -> *mut u8
 {
     ep.wrapping_byte_add(core::mem::offset_of!(EndpointState, recv))
@@ -1469,7 +1447,6 @@ fn park_key(ep: *mut EndpointState) -> *mut u8
 }
 
 /// The endpoint whose [`park_key`] `key` is.
-#[cfg(not(test))]
 fn endpoint_of_key(key: *mut u8) -> *mut EndpointState
 {
     #[expect(
@@ -1482,7 +1459,6 @@ fn endpoint_of_key(key: *mut u8) -> *mut EndpointState
 }
 
 /// CPU `cpu`'s parked-receiver table, for the scans of the receive queue.
-#[cfg(not(test))]
 fn recv_parked_of(cpu: usize) -> &'static super::recv_park::RecvParkTable
 {
     // SAFETY: the scans pass a CPU below the boot CPU count, whose per-CPU
@@ -1500,7 +1476,6 @@ fn recv_parked_of(cpu: usize) -> &'static super::recv_park::RecvParkTable
 /// # Safety
 /// The endpoint's lock is held, with interrupts off, so the CPU stays this
 /// one; `hints` are its slot hints.
-#[cfg(not(test))]
 #[inline]
 unsafe fn claim_slot_receiver(
     recv: &RecvQueue,
@@ -1523,7 +1498,6 @@ unsafe fn claim_slot_receiver(
 ///
 /// # Safety
 /// As [`claim_slot_receiver`].
-#[cfg(not(test))]
 #[inline(never)]
 unsafe fn claim_slot_receiver_near(
     recv: &RecvQueue,
@@ -1546,7 +1520,6 @@ unsafe fn claim_slot_receiver_near(
 /// it, or `None` when it may. Read under `ep.lock`, which a free of a
 /// capability does not hold: `cap`'s slot is read first and the count after
 /// it, against the order the free writes them in (`recv_park` § Ordering).
-#[cfg(not(test))]
 fn receive_refused(ep: &EndpointState, cap: NamedCap<'_>) -> Option<RecvMiss>
 {
     Refusal::of(|| cap.receivable(), || ep.has_receiver()).map(|refusal| match refusal
@@ -1573,7 +1546,6 @@ fn receive_refused(ep: &EndpointState, cap: NamedCap<'_>) -> Option<RecvMiss>
 /// `ep` and `server` must be valid, and `server` must be the running thread;
 /// `cap` is the capability with the Receive right on `ep` that the caller
 /// resolved. Call with no scheduler lock and no `ep.lock` held.
-#[cfg(not(test))]
 pub unsafe fn endpoint_try_recv(
     ep: *mut EndpointState,
     cap: NamedCap<'_>,
@@ -1621,7 +1593,6 @@ pub unsafe fn endpoint_try_recv(
 /// # Safety
 /// `server` must be the calling thread's valid TCB. Call with no scheduler or
 /// endpoint lock held.
-#[cfg(not(test))]
 pub unsafe fn endpoint_reply(server: *mut ThreadControlBlock) -> Option<*mut ThreadControlBlock>
 {
     // SAFETY: server validated by syscall layer; reply_tcb field always valid in TCB.
@@ -1849,7 +1820,6 @@ pub unsafe fn interrupt_receives(ep: *mut EndpointState)
 /// `tcb` is a valid TCB whose park episode the caller claimed under
 /// `ep.lock`, which it holds, and stamped, and has not woken; no scheduler or
 /// sleep-list lock is held.
-#[cfg(not(test))]
 unsafe fn wake_drained(tcb: *mut ThreadControlBlock)
 {
     // SAFETY: tcb's park episode is the caller's claim, not yet woken; no
@@ -1893,7 +1863,6 @@ unsafe fn has_waiter(ep: *mut EndpointState) -> bool
 /// # Safety
 /// `ep` is a live endpoint's `EndpointObject::state` pointer, whose lock the
 /// caller holds.
-#[cfg(not(test))]
 unsafe fn has_waiter_locked(ep: *mut EndpointState) -> bool
 {
     // SAFETY: ep names the live endpoint with provenance over its slot
@@ -1949,7 +1918,6 @@ unsafe fn has_waiter_locked(ep: *mut EndpointState) -> bool
 /// receiver left, live until this returns. Call with no `DERIVATION_LOCK`,
 /// `CSpace`, IPC, scheduler, or sleep-list lock held, where interrupts may be
 /// taken.
-#[cfg(not(test))]
 pub unsafe fn release_waiters(ep: *mut EndpointState)
 {
     // SAFETY: ep is live (contract).
@@ -1969,7 +1937,6 @@ pub unsafe fn release_waiters(ep: *mut EndpointState)
 ///
 /// # Safety
 /// As for [`release_waiters`], and the endpoint's last reference is gone.
-#[cfg(not(test))]
 pub unsafe fn endpoint_drop(ep: *mut EndpointState)
 {
     // SAFETY: ep is live (contract).
@@ -1991,7 +1958,6 @@ pub unsafe fn endpoint_drop(ep: *mut EndpointState)
 /// # Safety
 /// As for [`release_waiters`], but that the caller holds `ep.lock`, taken with
 /// flags `saved`, and no other lock.
-#[cfg(not(test))]
 unsafe fn release_waiters_locked(ep: *mut EndpointState, mut saved: u64)
 {
     // SAFETY: ep is live (contract).

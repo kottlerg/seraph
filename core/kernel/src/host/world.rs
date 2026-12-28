@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// core/kernel/src/host/world.rs
+
+//! A world: a few CPUs, their per-CPU data, and the host threads that stand for
+//! the kernel threads.
+
+use super::explore::{CPUS, Explorer, Next, Op};
+use crate::sched::thread::ThreadControlBlock;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{JoinHandle, Thread};
+
+thread_local! {
+    /// The world this host thread belongs to: the test's own thread names it
+    /// too, for the per-CPU statics, but takes no step.
+    static WORLD: Cell<Option<&'static World>> = const { Cell::new(None) };
+    static ACTOR: Cell<Option<&'static Stage>> = const { Cell::new(None) };
+}
+
+/// The payload that unwinds a host thread at the end of a run.
+struct Over;
+
+/// A kernel thread and what it does.
+pub struct Actor
+{
+    pub tcb: *mut ThreadControlBlock,
+    /// The CPU the thread runs on at the start, if it runs.
+    pub on: Option<usize>,
+    pub program: Box<dyn FnOnce() + Send>,
+}
+
+/// What the world keeps of a kernel thread's host thread.
+struct Stage
+{
+    tcb: AtomicPtr<ThreadControlBlock>,
+    /// The CPU it runs on, or ran on last.
+    cpu: AtomicUsize,
+    /// Set for the host thread to go on.
+    go: AtomicBool,
+    host: Mutex<Option<Thread>>,
+}
+
+impl Stage
+{
+    fn resume(&self)
+    {
+        self.go.store(true, Ordering::Release);
+        if let Some(host) = &*lock(&self.host)
+        {
+            host.unpark();
+        }
+    }
+
+    /// Wait for the turn; unwind when the run is over.
+    fn await_turn(&self, world: &World)
+    {
+        while !self.go.swap(false, Ordering::Acquire)
+        {
+            std::thread::park();
+        }
+        if world.over.load(Ordering::Acquire)
+        {
+            resume_unwind(Box::new(Over));
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T>
+{
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How a run ended.
+#[derive(PartialEq, Eq, Debug)]
+pub enum End
+{
+    /// No CPU has a step left to take.
+    Quiet,
+    /// The rest of the run repeats another.
+    Redundant,
+}
+
+/// The state shared by the host threads of one test.
+pub struct World
+{
+    pub cpus: usize,
+    explorer: Mutex<Explorer>,
+    /// The world's own value of each per-CPU static, by the static's address.
+    own: Mutex<HashMap<usize, usize>>,
+    /// Which host thread runs on each CPU.
+    running: [AtomicPtr<Stage>; CPUS],
+    stages: Mutex<Vec<&'static Stage>>,
+    over: AtomicBool,
+    end: Mutex<Option<Result<End, String>>>,
+    test: Thread,
+    /// The timer ticks each CPU has still to take.
+    pub ticks: [AtomicUsize; CPUS],
+    /// The tick the clock shows.
+    pub now: AtomicU64,
+    /// The objects of the run, for the report: address, length, name.
+    names: Mutex<Vec<(usize, usize, String)>>,
+    freed: Mutex<Vec<(usize, usize)>>,
+}
+
+impl World
+{
+    /// A world of `cpus` CPUs, which this thread enters. It is never freed:
+    /// a test makes one, and runs it again and again.
+    pub fn enter(cpus: usize) -> &'static Self
+    {
+        assert!(cpus <= CPUS);
+        let world: &'static Self = Box::leak(Box::new(Self {
+            cpus,
+            explorer: Mutex::default(),
+            own: Mutex::default(),
+            running: Default::default(),
+            stages: Mutex::default(),
+            over: AtomicBool::new(false),
+            end: Mutex::default(),
+            test: std::thread::current(),
+            ticks: Default::default(),
+            now: AtomicU64::new(0),
+            names: Mutex::default(),
+            freed: Mutex::default(),
+        }));
+        WORLD.set(Some(world));
+        crate::sched::init_host(u32::try_from(cpus).expect("a few CPUs"));
+        world
+    }
+
+    pub fn explorer(&self) -> MutexGuard<'_, Explorer>
+    {
+        lock(&self.explorer)
+    }
+
+    /// Name the `len` bytes at `object` in a report.
+    pub fn name<T>(&self, object: *const T, name: impl Into<String>)
+    {
+        lock(&self.names).push((object as usize, core::mem::size_of::<T>(), name.into()));
+    }
+
+    /// The kernel freed `object`: any later step on it fails the run.
+    pub fn free<T>(&self, object: *const T)
+    {
+        lock(&self.freed).push((object as usize, core::mem::size_of::<T>()));
+    }
+
+    pub fn is_freed<T>(&self, object: *const T) -> bool
+    {
+        let at = object as usize;
+        lock(&self.freed)
+            .iter()
+            .any(|&(base, len)| at >= base && at < base + len)
+    }
+
+    fn name_of(&self, address: usize) -> String
+    {
+        lock(&self.names)
+            .iter()
+            .find(|&&(base, len, _)| address >= base && address < base + len)
+            .map_or_else(
+                || format!("{address:#x}"),
+                |(base, _, name)| format!("{name}+{:#x}", address - base),
+            )
+    }
+
+    pub fn idle_has_work(&self, cpu: usize) -> bool
+    {
+        // SAFETY: the world's schedulers live as long as it does.
+        self.ticks[cpu].load(Ordering::Relaxed) > 0
+            || unsafe { crate::sched::scheduler_for(cpu) }.has_queued_thread()
+    }
+
+    /// Run `actors` to the end of the run, call `check` on the state they
+    /// leave, unless the run repeats another, and end their host threads.
+    pub fn run(&'static self, actors: Vec<Actor>, check: impl FnOnce())
+    {
+        self.over.store(false, Ordering::Relaxed);
+        *lock(&self.end) = None;
+        lock(&self.freed).clear();
+        lock(&self.stages).clear();
+        let mut hosts: Vec<JoinHandle<()>> = Vec::new();
+        for actor in actors
+        {
+            let stage: &'static Stage = Box::leak(Box::new(Stage {
+                tcb: AtomicPtr::new(actor.tcb),
+                cpu: AtomicUsize::new(actor.on.unwrap_or(0)),
+                go: AtomicBool::new(false),
+                host: Mutex::default(),
+            }));
+            if let Some(cpu) = actor.on
+            {
+                self.running[cpu].store(core::ptr::from_ref(stage).cast_mut(), Ordering::Relaxed);
+            }
+            lock(&self.stages).push(stage);
+            let program = actor.program;
+            let host = std::thread::Builder::new()
+                .stack_size(512 * 1024)
+                .spawn(move || self.host(stage, program))
+                .expect("a host thread starts");
+            *lock(&stage.host) = Some(host.thread().clone());
+            hosts.push(host);
+        }
+        // The CPUs start with the same step each, taken by the exploration as
+        // any other.
+        {
+            let mut explorer = self.explorer();
+            for cpu in 0..self.cpus
+            {
+                explorer.set_start(cpu);
+            }
+            let next = explorer.next(self, 0);
+            drop(explorer);
+            self.hand_over(next);
+        }
+        let end = loop
+        {
+            let ended = lock(&self.end).take();
+            if let Some(end) = ended
+            {
+                break end;
+            }
+            std::thread::park();
+        };
+        if end == Ok(End::Quiet)
+            && let Err(cause) = catch_unwind(AssertUnwindSafe(check))
+        {
+            self.stop(hosts);
+            eprintln!("{}", self.report());
+            resume_unwind(cause);
+        }
+        self.stop(hosts);
+        if let Err(message) = end
+        {
+            panic!("{message}\n{}", self.report());
+        }
+    }
+
+    fn stop(&self, hosts: Vec<JoinHandle<()>>)
+    {
+        self.over.store(true, Ordering::Release);
+        for stage in &*lock(&self.stages)
+        {
+            stage.resume();
+        }
+        for host in hosts
+        {
+            let _ = host.join();
+        }
+        let stages = std::mem::take(&mut *lock(&self.stages));
+        for stage in stages
+        {
+            // SAFETY: the stage was leaked by `run`, and its host thread, the
+            // last to use it, has ended.
+            drop(unsafe { Box::from_raw(core::ptr::from_ref(stage).cast_mut()) });
+        }
+    }
+
+    fn report(&self) -> String
+    {
+        self.explorer().trace(|at| self.name_of(at))
+    }
+
+    /// The body of a host thread.
+    fn host(&'static self, stage: &'static Stage, program: Box<dyn FnOnce() + Send>)
+    {
+        WORLD.set(Some(self));
+        ACTOR.set(Some(stage));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            stage.await_turn(self);
+            program();
+            panic!("a kernel thread returned");
+        }));
+        if let Err(cause) = result
+            && !cause.is::<Over>()
+        {
+            let message = cause
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| cause.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_else(|| "a kernel thread panicked".to_owned());
+            self.finish(Err(message));
+        }
+    }
+
+    fn finish(&self, end: Result<End, String>)
+    {
+        *lock(&self.end) = Some(end);
+        self.test.unpark();
+    }
+
+    /// Let the CPU `next` names go on, or end the run.
+    fn hand_over(&self, next: Next)
+    {
+        match next
+        {
+            Next::Cpu(cpu) =>
+            {
+                let stage = self.running[cpu].load(Ordering::Relaxed);
+                // SAFETY: a CPU's stage lives until the run is stopped.
+                unsafe { (*stage).resume() };
+            }
+            Next::Quiet => self.finish(Ok(End::Quiet)),
+            Next::Redundant => self.finish(Ok(End::Redundant)),
+        }
+    }
+}
+
+/// Give this thread, a test's own, the per-CPU data of a one-CPU world, for a
+/// test that explores nothing but runs code that reads it.
+pub fn one_cpu()
+{
+    if WORLD.get().is_none()
+    {
+        World::enter(1);
+    }
+}
+
+/// Ask for the step `op` makes, and take it when its turn comes. No step for a
+/// thread that is no CPU of a world.
+pub fn step(op: impl FnOnce(&mut Explorer, usize) -> Op)
+{
+    let (Some(world), Some(stage)) = (WORLD.get(), ACTOR.get())
+    else
+    {
+        return;
+    };
+    let cpu = stage.cpu.load(Ordering::Relaxed);
+    let next = {
+        let mut explorer = world.explorer();
+        let op = op(&mut explorer, cpu);
+        for object in op.objects()
+        {
+            assert!(
+                !world.is_freed(object as *const u8),
+                "cpu{cpu} reached {} after its free",
+                world.name_of(object)
+            );
+        }
+        explorer.ask(cpu, op);
+        explorer.next(world, cpu)
+    };
+    if !matches!(next, Next::Cpu(c) if c == cpu)
+    {
+        world.hand_over(next);
+        stage.await_turn(world);
+    }
+}
+
+pub fn with_explorer<R>(f: impl FnOnce(&mut Explorer) -> R) -> Option<R>
+{
+    ACTOR.get()?;
+    WORLD.get().map(|world| f(&mut world.explorer()))
+}
+
+/// The world's own value of `shared`, a static the boot writes once; the
+/// static itself in a test with no world.
+pub fn own<A>(shared: &A) -> &A
+{
+    let Some(world) = WORLD.get()
+    else
+    {
+        return shared;
+    };
+    let at = *lock(&world.own)
+        .entry(core::ptr::from_ref(shared) as usize)
+        .or_insert_with(|| {
+            // SAFETY: the statics so kept are atomics of plain words, whose
+            // bytes are a value of their own.
+            let value = unsafe { core::ptr::read(shared) };
+            Box::into_raw(Box::new(value)) as usize
+        });
+    // SAFETY: the box above, of this type since the address is the static's, is
+    // never freed.
+    unsafe { &*(at as *const A) }
+}
+
+/// The CPU the calling host thread runs on: 0 with no world.
+pub fn current_cpu() -> usize
+{
+    ACTOR
+        .get()
+        .map_or(0, |stage| stage.cpu.load(Ordering::Relaxed))
+}
+
+/// The tick the clock shows: 0 with no world.
+pub fn now() -> u64
+{
+    WORLD
+        .get()
+        .map_or(0, |world| world.now.load(Ordering::Relaxed))
+}
+
+/// Give this CPU to the host thread of the kernel thread whose saved state is
+/// at `next`, and wait until a CPU switches back to this one.
+pub fn switch_to(next: *const crate::arch::current::context::SavedState)
+{
+    let (Some(world), Some(stage)) = (WORLD.get(), ACTOR.get())
+    else
+    {
+        panic!("a context switch outside a world");
+    };
+    let cpu = stage.cpu.load(Ordering::Relaxed);
+    let to = lock(&world.stages)
+        .iter()
+        .copied()
+        .find(|s| {
+            // SAFETY: the TCBs of a run live until it is stopped.
+            core::ptr::eq(next, unsafe {
+                &raw const (*s.tcb.load(Ordering::Relaxed)).saved_state
+            })
+        })
+        .expect("a switch to a thread of the world");
+    to.cpu.store(cpu, Ordering::Relaxed);
+    world.running[cpu].store(core::ptr::from_ref(to).cast_mut(), Ordering::Relaxed);
+    to.resume();
+    stage.await_turn(world);
+}

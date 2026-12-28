@@ -522,7 +522,6 @@ impl WaitSetState
 /// Acquires the wait set's internal `Spinlock` for the duration; the
 /// source's lock is expected to already be held by the caller (see the
 /// lock-ordering note on [`WaitSetState::header`]).
-#[cfg(not(test))]
 pub unsafe fn waitset_notify(ws: *mut WaitSetState, member_idx: u16)
 {
     // SAFETY: ws is live (contract).
@@ -576,7 +575,6 @@ pub unsafe fn waitset_notify(ws: *mut WaitSetState, member_idx: u16)
 /// # Safety
 /// `ws` must be a valid pointer. Acquires the wait set's internal
 /// `Spinlock` for the duration; no caller-side locks are required.
-#[cfg(not(test))]
 pub unsafe fn waitset_wait(
     ws: *mut WaitSetState,
     caller: *mut ThreadControlBlock,
@@ -682,7 +680,6 @@ pub unsafe fn waitset_try_wait(ws: *mut WaitSetState) -> Option<u64>
 ///
 /// # Safety
 /// The caller holds `ws.lock`.
-#[cfg(not(test))]
 unsafe fn next_ready_member(ws: &mut WaitSetState) -> Option<u64>
 {
     // An entry is a hint: the member's source is re-checked as it is popped,
@@ -711,7 +708,6 @@ unsafe fn next_ready_member(ws: &mut WaitSetState) -> Option<u64>
 ///
 /// # Safety
 /// `ws` and `source` are live and stay so for the call. No lock is held.
-#[cfg(not(test))]
 pub unsafe fn waitset_add(ws: *mut WaitSetState, source: Source, badge: u64) -> Result<(), ()>
 {
     // SAFETY: source is live for the call (contract).
@@ -763,7 +759,6 @@ pub unsafe fn waitset_add(ws: *mut WaitSetState, source: Source, badge: u64) -> 
 /// `ws` and `source` are live. The caller holds the source's lock, which is
 /// outer to the `ws.lock` taken here, and no scheduler lock (a ready-at-add
 /// wake runs under the source lock).
-#[cfg(not(test))]
 unsafe fn install_member(ws: *mut WaitSetState, source: Source, badge: u64) -> Result<u16, ()>
 {
     // SAFETY: ws valid for &mut access for the duration; cap pins it.
@@ -825,7 +820,6 @@ unsafe fn install_member(ws: *mut WaitSetState, source: Source, badge: u64) -> R
 ///
 /// # Safety
 /// As [`waitset_add`].
-#[cfg(not(test))]
 pub unsafe fn waitset_remove(ws: *mut WaitSetState, source: Source) -> Result<(), ()>
 {
     // SAFETY: source is live for the call (contract).
@@ -855,7 +849,6 @@ pub unsafe fn waitset_remove(ws: *mut WaitSetState, source: Source) -> Result<()
 /// [`interrupt_window`](crate::cap::object::interrupt_window) opened after
 /// each such batch, so the walk of a set sized to `WAIT_SET_MAX_MEMBERS`
 /// masks interrupts for one batch at a time.
-#[cfg(not(test))]
 const DETACH_BATCH_MEMBERS: u32 = 16;
 
 /// Tear down `ws`, whose last reference is gone: detach every member from
@@ -889,7 +882,6 @@ const DETACH_BATCH_MEMBERS: u32 = 16;
 /// `WaitSetObject` storage, after waiting out the tickets on `ws.lock`. No
 /// lock is held, and interrupts may be taken (the walk and the waiter drain
 /// open interrupt windows).
-#[cfg(not(test))]
 pub unsafe fn wait_set_drop(ws: *mut WaitSetState)
 {
     // SAFETY: ws valid for &mut access for the duration; the caller is
@@ -1012,7 +1004,6 @@ pub unsafe fn wait_set_drop(ws: *mut WaitSetState)
 /// # Safety
 /// `source` is an object whose last reference is gone, live until the
 /// caller's free. The caller holds the source's lock and no other.
-#[cfg(not(test))]
 pub unsafe fn detach_dying_source(source: Source)
 {
     // SAFETY: the source is live, and its held lock serialises the link
@@ -1048,7 +1039,6 @@ pub unsafe fn detach_dying_source(source: Source)
 /// # Safety
 /// The caller holds `ws.lock` and the lock of `source`, which member `idx`
 /// names.
-#[cfg(not(test))]
 unsafe fn detach_locked(ws: &mut WaitSetState, idx: usize, source: Source)
 {
     ws.remove_member(idx);

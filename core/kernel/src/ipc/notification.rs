@@ -127,7 +127,6 @@ impl NotificationState
 ///
 /// # Safety
 /// `sig` must be a valid pointer to a live `NotificationState`.
-#[cfg(not(test))]
 pub unsafe fn notification_send(
     sig: *mut NotificationState,
     bits: u64,
@@ -250,7 +249,6 @@ pub unsafe fn notification_has_waiter(sig: *mut NotificationState) -> bool
 ///
 /// # Safety
 /// `sig` and `caller` must be valid pointers.
-#[cfg(not(test))]
 pub unsafe fn notification_wait(
     sig: *mut NotificationState,
     caller: *mut ThreadControlBlock,
@@ -355,7 +353,6 @@ pub unsafe fn notification_wait(
 ///
 /// # Safety
 /// `sig` must be a valid pointer to a live `NotificationState`.
-#[cfg(not(test))]
 pub unsafe fn notification_try_wait(sig: *mut NotificationState) -> u64
 {
     // SAFETY: caller guarantees sig is valid.

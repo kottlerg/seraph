@@ -1783,6 +1783,10 @@ pub unsafe fn send_tlb_shootdown_ipi(target_hart_id: u32)
     super::aia::send_ipi(target_hart_id);
 }
 
+// The host tests' machine stands in for it.
+#[cfg(test)]
+pub use crate::host::arch::send_wakeup_ipi;
+
 /// Send a wakeup IPI to a target hart ([`super::aia::send_ipi`]).
 ///
 /// Used to break an idle hart out of `wfi` when work is enqueued on its run queue.

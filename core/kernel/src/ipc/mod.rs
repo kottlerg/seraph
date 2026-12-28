@@ -218,7 +218,6 @@ impl WaitQueue
 /// # Safety
 /// The caller holds the source lock and has just removed `tcb`, a valid
 /// parked TCB, from the source's queue.
-#[cfg(not(test))]
 pub(crate) unsafe fn claim_waiter(tcb: *mut ThreadControlBlock, value: u64)
 {
     // SAFETY: tcb is valid and claimed per the caller contract.
@@ -246,7 +245,6 @@ pub(crate) unsafe fn claim_waiter(tcb: *mut ThreadControlBlock, value: u64)
 /// removal from a source queue under the source lock, by a claim of a parked
 /// receiver's slot record, or by a claim of the server's `reply_tcb`), and
 /// has not yet woken; no sleep-list lock is held.
-#[cfg(not(test))]
 pub(crate) unsafe fn cancel_timed_entry(tcb: *mut ThreadControlBlock)
 {
     // Acquire: a 0 the timer pop stored (Release) orders its snapshot of the
@@ -275,7 +273,6 @@ pub(crate) unsafe fn cancel_timed_entry(tcb: *mut ThreadControlBlock)
 /// # Safety
 /// `tcb` is the running caller, committed `Blocked` on a source whose lock the
 /// caller holds; no scheduler or sleep-list lock is held.
-#[cfg(not(test))]
 pub(crate) unsafe fn arm_timed_park(tcb: *mut ThreadControlBlock, deadline: u64, wait: &str)
 {
     // SAFETY: tcb is the running caller per the contract, not yet claimable
@@ -326,7 +323,6 @@ pub(crate) const DRAIN_BATCH_WAITERS: u32 = 16;
 /// stays live until the drain returns, and `has_waiter` turns false whatever
 /// joins its queues meanwhile. `has_waiter` and `release_next` run under the
 /// lock, and `release_next` runs only after `has_waiter` held in the same hold.
-#[cfg(not(test))]
 pub(crate) unsafe fn drain_in_batches(
     lock: &crate::sync::Spinlock,
     saved: &mut u64,
@@ -377,7 +373,6 @@ fn run_batches(
 /// As for [`drain_in_batches`]: the caller holds `lock`, the source lock that
 /// owns `queue`, with flags `*saved`, and no other lock, where interrupts may
 /// be taken; the source is dying, so no thread parks on it again.
-#[cfg(not(test))]
 pub(crate) unsafe fn interrupt_all_waiters(
     queue: *mut WaitQueue,
     lock: &crate::sync::Spinlock,
@@ -417,7 +412,6 @@ pub(crate) unsafe fn interrupt_all_waiters(
 /// A parked thread's source lock held together with that thread's
 /// `sched_lock`, as [`lock_bound_source`] returns them. [`Self::unlock`]
 /// releases both.
-#[cfg(not(test))]
 pub(crate) struct BoundSource
 {
     source_lock: *const crate::sync::Spinlock,
@@ -426,7 +420,6 @@ pub(crate) struct BoundSource
     sched_saved: u64,
 }
 
-#[cfg(not(test))]
 impl BoundSource
 {
     /// Release the source lock, then the thread's `sched_lock`. The source
@@ -518,7 +511,6 @@ impl BoundSource
 /// `tcb` must be a valid TCB. The caller must hold no IPC source lock, no
 /// `sched_lock`, no per-CPU scheduler lock, and no sleep-list lock; it MAY
 /// hold a registry list lock, which orders before all of them.
-#[cfg(not(test))]
 pub(crate) unsafe fn lock_bound_source(
     tcb: *mut ThreadControlBlock,
     ipc_state: crate::sched::thread::IpcThreadState,
@@ -609,7 +601,6 @@ pub(crate) unsafe fn lock_bound_source(
 ///
 /// # Safety
 /// `tcb` must be a valid TCB whose `sched_lock` the caller holds.
-#[cfg(not(test))]
 unsafe fn bound_source_lock(
     tcb: *mut ThreadControlBlock,
     ipc_state: crate::sched::thread::IpcThreadState,
@@ -664,7 +655,6 @@ pub(crate) unsafe fn wait_out_bound_tickets(lock: &crate::sync::Spinlock)
 }
 
 /// What [`lock_bound_source_bounded`] found.
-#[cfg(not(test))]
 pub(crate) enum BoundLock
 {
     /// The binding still names the park, and both locks are held.
@@ -691,7 +681,6 @@ pub(crate) enum BoundLock
 ///
 /// # Safety
 /// As for [`lock_bound_source`].
-#[cfg(not(test))]
 pub(crate) unsafe fn lock_bound_source_bounded(
     tcb: *mut ThreadControlBlock,
     ipc_state: crate::sched::thread::IpcThreadState,
@@ -744,7 +733,7 @@ pub(crate) unsafe fn lock_bound_source_bounded(
         }
         for _ in 0..64
         {
-            core::hint::spin_loop();
+            crate::sync::spin_loop();
         }
     }
     BoundLock::Contended
@@ -762,7 +751,6 @@ pub(crate) unsafe fn lock_bound_source_bounded(
     reason = "blocked_on_object stores a type-erased pointer to a source state, whose allocation \
               guarantees its alignment"
 )]
-#[cfg(not(test))]
 pub(crate) unsafe fn source_lock_of(
     ipc_state: crate::sched::thread::IpcThreadState,
     blocked_on: *mut u8,
@@ -788,7 +776,6 @@ pub(crate) unsafe fn source_lock_of(
     reason = "blocked_on_object stores a type-erased pointer to the source state ipc_state names, \
               whose allocation guarantees its alignment"
 )]
-#[cfg(not(test))]
 pub(crate) unsafe fn unlink_waiter(
     tcb: *mut crate::sched::thread::ThreadControlBlock,
     ipc_state: crate::sched::thread::IpcThreadState,

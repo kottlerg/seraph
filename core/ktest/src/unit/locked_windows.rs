@@ -8,8 +8,7 @@
 //! A registry walk (`sched::thread_registry::for_each`) holds the registry lock for
 //! one batch of visits at a time and opens an interrupt window between batches;
 //! its callers are the stop of every thread bound to a dying `CSpace` or
-//! address space, `SYS_ASPACE_HOLD`, and the withdrawal of an `IoPort` object's bindings
-//! (`arch::x86_64::ioport_withdraw_windows`). A wake-all drain releases the waiters of a
+//! address space, and `SYS_ASPACE_HOLD`. A wake-all drain releases the waiters of a
 //! notification, an event queue, a wait set or an endpoint a fixed number to a
 //! hold of the source's lock, with a window between holds
 //! (core/kernel/docs/scheduling-internals.md § Lock Hierarchy, rules 3 and 5).
@@ -205,7 +204,7 @@ impl Drop for ThreadSet
 /// Registry), so the walk visits the threads `create` makes first of all, in
 /// the reverse of their creation order. Threads made across CPUs are visited in
 /// no such order.
-pub(crate) fn on_the_first_list<T>(
+fn on_the_first_list<T>(
     ctx: &TestContext,
     create: impl FnOnce() -> Result<T, &'static str>,
 ) -> Result<T, &'static str>

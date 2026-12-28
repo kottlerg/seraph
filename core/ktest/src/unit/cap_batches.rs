@@ -3,24 +3,24 @@
 
 // core/ktest/src/unit/cap_batches.rs
 
-//! Interrupts taken between the derivation-lock batches of the capability
-//! syscalls whose length the caller chooses.
+//! Interrupts taken between the derivation-lock batches of a dying `CSpace`'s
+//! drain.
 //!
-//! A revoke works through a subtree the caller built and a dying `CSpace`'s
-//! drain through the slots its holder filled, one bounded batch per hold of the
-//! derivation lock, and the kernel takes interrupts between the batches
-//! (core/kernel/docs/capability-internals.md § Global Derivation Lock). Each
-//! case gives one capability [`CHILDREN`] children, 64 batches' worth, and
-//! makes the call on the `crate::latency` rig: a TLB shootdown of the calling
-//! CPU, issued from another CPU while the call runs, is acknowledged before the
-//! call returns and within the rig's bound.
+//! The drain works through the slots its holder filled, one bounded batch per
+//! hold of the derivation lock, and the kernel takes interrupts between the
+//! batches (core/kernel/docs/capability-internals.md § Global Derivation Lock).
+//! The case fills a `CSpace` with at least [`CHILDREN`] copies of one
+//! capability, 64 batches' worth, and deletes it on the `crate::latency` rig: a
+//! TLB shootdown of the calling CPU, issued from another CPU while the call
+//! runs, is acknowledged before the call returns and within the rig's bound.
+//! One call of `SYS_CAP_REVOKE` makes one batch, so it has no such windows;
+//! `unit::revoke_calls` counts what it frees.
 //!
-//! No object reaches a reference count of zero in the measured revoke, so it
-//! opens no other window. The delete of a `CSpace` opens others before its
-//! drain (its scan for device capabilities) and after it (its release pass and
-//! its pool return), so the drain case judges its call by a bracket around the
-//! drain alone ([`latency::Bracket`]): only a probe acknowledged between the
-//! drain's first batch and its last passes it.
+//! The delete opens other windows before its drain (its scan for device
+//! capabilities) and after it (its release pass and its pool return), so the
+//! case judges its call by a bracket around the drain alone
+//! ([`latency::Bracket`]): only a probe acknowledged between the drain's first
+//! batch and its last passes it.
 
 use syscall::{
     cap_copy, cap_create_aspace, cap_create_cspace, cap_create_notification, cap_derive, cap_info,
@@ -29,11 +29,11 @@ use syscall::{
 use syscall_abi::{CAP_INFO_CSPACE_USED, CSPACE_IPC_RECV_RESERVE, RIGHTS_ALL, cap_handle_index};
 
 use super::teardown_windows::{Owned, delete_bracketed, probe_page_cap, sole};
-use crate::latency::{self, Call, Measured};
+use crate::latency;
 use crate::{TestContext, TestResult};
 
-/// Children each case gives a capability: 64 batches of the kernel's
-/// `MAX_REVOKE_EDITS` and `MAX_DRAIN_EDITS` (256 each).
+/// Copies the first call's `CSpace` holds: 64 batches of the kernel's
+/// `MAX_DRAIN_EDITS` (256).
 const CHILDREN: u32 = 16_384;
 /// The most children a later attempt's dying `CSpace` holds, 8 times
 /// [`CHILDREN`]: an attempt inside which no probe was acknowledged grows the
@@ -54,7 +54,7 @@ const DEVICE_VA: u64 = 0x8_0000_0000;
 
 /// A `CSpace` that holds copies of one capability, each a child of it; deleted
 /// on drop.
-pub(super) struct Children
+pub(crate) struct Children
 {
     cspace: Owned,
     /// The slots the `CSpace` held before the copies.
@@ -64,7 +64,7 @@ pub(super) struct Children
 impl Children
 {
     /// Copy `parent` `count` times into a fresh `CSpace` with room for them.
-    pub(super) fn of(ctx: &TestContext, parent: u64, count: u32) -> Result<Self, &'static str>
+    pub(crate) fn of(ctx: &TestContext, parent: u64, count: u32) -> Result<Self, &'static str>
     {
         let children = Self::with_room(ctx, u64::from(count))?;
         for copied in 0..count
@@ -103,10 +103,16 @@ impl Children
             .map_err(|_| "cap_batches: cap_info(CSPACE_USED) failed")
     }
 
-    /// Whether every child is gone from the `CSpace`.
-    pub(super) fn all_gone(&self) -> Result<bool, &'static str>
+    /// The children the `CSpace` still holds.
+    pub(crate) fn held(&self) -> Result<u64, &'static str>
     {
-        Ok(self.used()? == self.empty)
+        Ok(self.used()?.saturating_sub(self.empty))
+    }
+
+    /// Whether every child is gone from the `CSpace`.
+    pub(crate) fn all_gone(&self) -> Result<bool, &'static str>
+    {
+        Ok(self.held()? == 0)
     }
 }
 
@@ -116,49 +122,6 @@ fn notification(ctx: &TestContext) -> Result<Owned, &'static str>
     cap_create_notification(ctx.memory_base)
         .map(Owned)
         .map_err(|_| "cap_batches: cap_create_notification failed")
-}
-
-/// Measure `call`, failing when the worker's call itself failed.
-fn measure_ok(ctx: &TestContext, call: Call, what: &'static str) -> Result<Measured, &'static str>
-{
-    let m = latency::measure_call(ctx, call)?;
-    if m.result == u64::MAX
-    {
-        return Err(what);
-    }
-    Ok(m)
-}
-
-/// Run `once` on a fresh fixture per call until the rig's attempts end,
-/// then check the measure, logged as `line`.
-fn run(line: &'static str, once: impl FnMut() -> Result<Measured, &'static str>) -> TestResult
-{
-    if !latency::cpus_present()
-    {
-        return Ok(());
-    }
-    let m = latency::attempt_until_acked(once)?;
-    latency::check_measured(line, &m)
-}
-
-/// `SYS_CAP_REVOKE` of a notification with `CHILDREN` children deletes them
-/// all, taking interrupts between its batches.
-pub fn revoke_takes_interrupts(ctx: &TestContext) -> TestResult
-{
-    run("cap_batches call=cap_revoke", || {
-        let root = notification(ctx)?;
-        let children = Children::of(ctx, root.0, CHILDREN)?;
-        let m = measure_ok(
-            ctx,
-            Call::Revoke(root.0),
-            "cap_batches::revoke: the worker's revoke failed",
-        )?;
-        if !children.all_gone()?
-        {
-            return Err("cap_batches::revoke: a child outlived the revoke");
-        }
-        Ok(m)
-    })
 }
 
 /// Whether a dying `CSpace`'s drain has made its first batch, read from

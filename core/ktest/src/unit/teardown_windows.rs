@@ -36,7 +36,7 @@ use syscall::{
     cap_bind_death, cap_copy, cap_create_aspace, cap_create_cspace, cap_create_endpoint,
     cap_create_notification, cap_create_thread, cap_delete, cap_derive, cap_info,
     cap_info_memory_mappings, cap_move, event_queue_create_observed, event_try_recv_death, mem_map,
-    memory_merge, memory_split, mmio_map, pool_donate, system_info,
+    memory_merge, memory_split, mmio_map, system_info,
 };
 use syscall_abi::{
     CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_MEMORY_SIZE, CAP_INFO_SOLE_REFERENCE,
@@ -77,25 +77,13 @@ const MAPPED_TABLES: u64 = 256;
 /// Pages of the frame-release case's address space: its leaf tables, the
 /// tables above them, and the pool's spare.
 const MAPPED_ASPACE_PAGES: u64 = MAPPED_TABLES + 16;
-/// Mappings of the `Mmio` case's object into its bulk address space at its
-/// first attempt, each a record the withdrawal visits a window apart.
-const BULK_MAPPINGS: u64 = 1024;
-/// The most bulk mappings a later attempt of the `Mmio` case makes, 8 times
-/// [`BULK_MAPPINGS`]: an attempt inside which no probe was acknowledged grows
-/// the next one's withdrawal until the call outlasts the probe's delay
-/// (`latency::attempt_growing`). Each map scans the object's records, so a
-/// fixture's setup grows with the square of its mappings: 64 times the first
-/// attempt's at this ceiling.
-const MOST_BULK_MAPPINGS: u64 = 8 * BULK_MAPPINGS;
-/// Pages of the `Mmio` case's bulk address space beyond one page table per
+/// Fewest pages of the device region the `Mmio` case maps, 16 of the 2 MiB
+/// pieces a withdrawal takes interrupts between.
+const DEVICE_REGION_MIN_PAGES: u64 = 16 * REGION_PAGES;
+/// Pages of an `Mmio` case's address space beyond one page table per
 /// [`REGION_PAGES`] of its mappings: the tables above them and the pool's
 /// spare.
-const BULK_SPACE_EXTRA_PAGES: u64 = 14;
-/// Bulk mappings made before the `Mmio` case's last address space's: the
-/// inline records but the first, and the first spill chunk but its last
-/// record, so that the last address space holds the record the withdrawal
-/// visits last (the oldest chunk's last).
-const BULK_BEFORE_LAST: u64 = 3 + 6;
+const DEVICE_SPACE_EXTRA_PAGES: u64 = 14;
 /// Base of the mappings in the fresh address spaces the frame-release and
 /// `Mmio` cases make, inside every paging mode's user range; no thread runs
 /// in them.
@@ -509,89 +497,90 @@ pub fn frame_release_takes_interrupts(ctx: &TestContext) -> TestResult
     })
 }
 
-/// A dead `Mmio` object's withdrawal of its mappings takes interrupts
-/// between its records. The object is a derivation of the side-effect-free
-/// register page (`crate::arch::MMIO_PROBE_PHYS`) mapped into three fresh
-/// address spaces: `first`'s mapping takes the first inline record, the
-/// withdrawal's first, and `last`'s the first spill chunk's last record,
-/// the withdrawal's last, with [`BULK_MAPPINGS`] mappings into a bulk space
-/// between them (more, up to [`MOST_BULK_MAPPINGS`], once a call was too
-/// short for the probe's delay); each space is sole once its record's
-/// reference is released.
+/// A dead `Mmio` object's withdrawal of its mappings takes interrupts between
+/// its mappings and inside each. The object is a derivation of the smallest
+/// device region of the boot capabilities that has
+/// [`DEVICE_REGION_MIN_PAGES`], since the largest, a 64-bit PCI window, has
+/// more page tables than memory holds. It is mapped as often as an object can
+/// be, four times: `first`'s mapping takes the first record, the withdrawal's
+/// first, `last`'s the last, and `bulk`'s two lie between them. The spaces
+/// `first` and `last` are sole once their records' references are released.
+/// Nothing reads the mappings, so no access reaches the device.
 pub fn mmio_withdrawal_takes_interrupts(ctx: &TestContext) -> TestResult
 {
     if !latency::cpus_present()
     {
         return Ok(());
     }
-    let boot_cap = probe_page_cap(ctx)?;
-    // Arena pages donated to ktest's own `CSpace` so far: the spill chunks come
-    // from its arena, and a grown attempt donates the pages it needs beyond them.
-    let mut funded = 0u64;
-    let m = latency::attempt_growing(BULK_MAPPINGS, MOST_BULK_MAPPINGS, |bulk_mappings| {
-        let arena = mmio_arena_pages(bulk_mappings);
-        if arena > funded
-        {
-            pool_donate(
-                ctx.memory_base,
-                ctx.cspace_cap,
-                arena.saturating_sub(funded),
-            )
-            .map_err(|_| "teardown_windows::mmio_withdrawal: fund ktest's arena failed")?;
-            funded = arena;
-        }
-        let space = |pages: u64| {
-            cap_create_aspace(ctx.memory_base, pages)
-                .map(Owned)
-                .map_err(|_| "teardown_windows::mmio_withdrawal: create a space failed")
-        };
-        let bulk_pages = bulk_mappings
-            .div_ceil(REGION_PAGES)
-            .saturating_add(BULK_SPACE_EXTRA_PAGES);
-        let (first, last, bulk) = (space(8)?, space(8)?, space(bulk_pages)?);
-        let mut granted = Owned(
-            cap_derive(boot_cap, RIGHTS_ALL)
-                .map_err(|_| "teardown_windows::mmio_withdrawal: derive the object failed")?,
-        );
-        let map = |space: u64, place: u64| {
-            let va = place
-                .checked_mul(PAGE_SIZE)
-                .and_then(|offset| SPACE_VA.checked_add(offset))
-                .ok_or("teardown_windows::mmio_withdrawal: mapping address out of range")?;
-            // SAFETY: the space is fresh and no thread runs in it, so nothing
-            // reads the mapping and no Rust object of ktest is at the address
-            // (`mmio_map` § Safety).
-            unsafe { mmio_map(space, granted.0, va, 0) }
-                .map_err(|_| "teardown_windows::mmio_withdrawal: map the object failed")
-        };
-        map(first.0, 0)?;
-        for place in 0..BULK_BEFORE_LAST
-        {
-            map(bulk.0, place)?;
-        }
-        map(last.0, 0)?;
-        for place in BULK_BEFORE_LAST..bulk_mappings
-        {
-            map(bulk.0, place)?;
-        }
-        if sole(first.0)? || sole(last.0)?
-        {
-            return Err("teardown_windows::mmio_withdrawal: a mapping took no reference");
-        }
-        let m = delete_bracketed(
-            ctx,
-            &mut granted,
-            || sole(first.0),
-            || sole(last.0),
-            "teardown_windows::mmio_withdrawal: the worker's delete failed",
-        )?;
-        if !sole(first.0)? || !sole(last.0)?
-        {
-            return Err("teardown_windows::mmio_withdrawal: a mapping outlived its object");
-        }
-        Ok(m)
-    })?;
+    // SAFETY: the kernel maps the read-only InitInfo page at init_info_va for
+    // ktest's lifetime.
+    let info = unsafe { &*(ctx.init_info_va as *const InitInfo) };
+    let Some((boot_cap, pages)) = crate::init_info::descriptors(info)
+        .iter()
+        .filter(|d| d.cap_type == CapType::Mmio)
+        .map(|d| (d.slot, d.aux1 / PAGE_SIZE))
+        .filter(|&(_, pages)| pages >= DEVICE_REGION_MIN_PAGES)
+        .min_by_key(|&(_, pages)| pages)
+    else
+    {
+        return Err("teardown_windows::mmio_withdrawal: no Mmio cap covers a large region");
+    };
+    crate::log_u64("teardown_windows::mmio_withdrawal pages=", pages);
+    let m = latency::attempt_until_acked(|| withdraw_once(ctx, boot_cap, pages))?;
     latency::check_measured("teardown_windows call=mmio_withdrawal", &m)
+}
+
+/// One attempt of [`mmio_withdrawal_takes_interrupts`], over a fresh derivation
+/// of `boot_cap`, a region of `pages` pages.
+fn withdraw_once(ctx: &TestContext, boot_cap: u64, pages: u64) -> Result<Measured, &'static str>
+{
+    let tables = pages.div_ceil(REGION_PAGES);
+    let space = |regions: u64| {
+        let pool = tables
+            .saturating_mul(regions)
+            .saturating_add(DEVICE_SPACE_EXTRA_PAGES);
+        cap_create_aspace(ctx.memory_base, pool)
+            .map(Owned)
+            .map_err(|_| "teardown_windows::mmio_withdrawal: create a space failed")
+    };
+    let (first, last, bulk) = (space(1)?, space(1)?, space(2)?);
+    let mut granted = Owned(
+        cap_derive(boot_cap, RIGHTS_ALL)
+            .map_err(|_| "teardown_windows::mmio_withdrawal: derive the object failed")?,
+    );
+    let above = pages
+        .checked_mul(PAGE_SIZE)
+        .and_then(|bytes| SPACE_VA.checked_add(bytes))
+        .ok_or("teardown_windows::mmio_withdrawal: mapping address out of range")?;
+    for (space, va) in [
+        (first.0, SPACE_VA),
+        (bulk.0, SPACE_VA),
+        (bulk.0, above),
+        (last.0, SPACE_VA),
+    ]
+    {
+        // SAFETY: the space is fresh and no thread runs in it, so nothing
+        // reads the mapping and no Rust object of ktest is at the address
+        // (`mmio_map` § Safety).
+        unsafe { mmio_map(space, granted.0, va, 0) }
+            .map_err(|_| "teardown_windows::mmio_withdrawal: map the object failed")?;
+    }
+    if sole(first.0)? || sole(last.0)?
+    {
+        return Err("teardown_windows::mmio_withdrawal: a mapping took no reference");
+    }
+    let m = delete_bracketed(
+        ctx,
+        &mut granted,
+        || sole(first.0),
+        || sole(last.0),
+        "teardown_windows::mmio_withdrawal: the worker's delete failed",
+    )?;
+    if !sole(first.0)? || !sole(last.0)?
+    {
+        return Err("teardown_windows::mmio_withdrawal: a mapping outlived its object");
+    }
+    Ok(m)
 }
 
 /// The boot capability to the side-effect-free register page
@@ -606,13 +595,6 @@ pub(super) fn probe_page_cap(ctx: &TestContext) -> Result<u64, &'static str>
         .find(|d| d.cap_type == CapType::Mmio && d.aux0 == crate::arch::MMIO_PROBE_PHYS)
         .map(|d| d.slot)
         .ok_or("teardown_windows: no Mmio cap covers MMIO_PROBE_PHYS")
-}
-
-/// Pages donated to ktest's `CSpace` for `bulk_mappings` mappings' spill
-/// chunks: seven records a chunk, 31 chunks an arena page, and a spare.
-pub(super) fn mmio_arena_pages(bulk_mappings: u64) -> u64
-{
-    (bulk_mappings / 7 / 31).saturating_add(2)
 }
 
 /// A thread's exit posts its death to every observer bound to it, taking

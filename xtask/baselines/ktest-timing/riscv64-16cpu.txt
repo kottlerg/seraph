@@ -404,7 +404,7 @@ cell	Tier 2	integration::mem_map_retyped_refused	0.000713	PASS
 cell	Tier 2	integration::freed_object_bytes_zeroed	0.001560	PASS
 cell	Tier 2	integration::retype_over_mapped_refused	0.001817	PASS
 cell	Tier 2	integration::mmio_revoke_unmaps	0.005102	PASS
-cell	Tier 2	integration::mmio_spill_withdrawn	0.002599	PASS
+cell	Tier 2	integration::mmio_mappings_bounded	0.002599	PASS
 cell	Tier 2	integration::range_copy_lineage	0.003703	PASS
 cell	Tier 2	integration::arena_reclaim	0.005781	PASS
 cell	Tier 2	integration::irq_shared_line	0.146963	PASS
@@ -475,7 +475,7 @@ cell	Tier S	stress::cap_tree_deep	0.039843	PASS
 cell	Tier S	stress::cspace_recycle	0.155504	PASS
 cell	Tier S	stress::cspace_registry_arena	0.053434	PASS
 cell	Tier S	stress::copy_source_delete	0.032023	PASS
-cell	Tier S	stress::anchored_create_pinned	0.291909	PASS
+cell	Tier S	stress::anchored_create_revoked	0.291909	PASS
 cell	Tier S	stress::event_queue_fill_drain	0.040579	PASS
 cell	Tier S	stress::idle_wake_race	3.192320	PASS
 cell	Tier S	stress::thread_churn	0.204964	PASS

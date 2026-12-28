@@ -42,7 +42,7 @@
 //! wake last takes its end.
 //!
 //! The cases are `unit::retype`'s page-pool and placement cases,
-//! `unit::cap_batches`'s derivation-lock cases, `unit::teardown_windows`'s
+//! `unit::cap_batches`'s drain case, `unit::teardown_windows`'s
 //! teardown cases and `unit::locked_windows`'s cases of the registry walks and
 //! wake-all drains that hold a lock for one batch at a time, `unit::creation_windows`'s
 //! event-queue creation, `unit::memory_zero`'s zero of a
@@ -54,8 +54,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use syscall::{
     aspace_hold, cap_bind_death, cap_create_aspace, cap_create_cspace, cap_create_thread,
-    cap_delete, cap_revoke, event_queue_create_observed, event_recv_entry, mem_map, mem_protect,
-    mem_unmap, mem_unmap_reclaim, system_info, thread_configure, thread_set_affinity, thread_start,
+    cap_delete, event_queue_create_observed, event_recv_entry, mem_map, mem_protect, mem_unmap,
+    mem_unmap_reclaim, system_info, thread_configure, thread_set_affinity, thread_start,
     thread_yield,
 };
 use syscall_abi::{MAP_WRITABLE, SystemInfoType};
@@ -152,8 +152,6 @@ pub enum Call
 {
     /// `SYS_CAP_DELETE` of the cap.
     Delete(u64),
-    /// `SYS_CAP_REVOKE` of the cap.
-    Revoke(u64),
     /// `SYS_CAP_CREATE` of a `CSpace` from `memory` with `pages` pages.
     CreateCSpace
     {
@@ -226,7 +224,6 @@ impl Call
         match self
         {
             Call::Delete(cap) => (1, [cap, 0, 0, 0]),
-            Call::Revoke(cap) => (2, [cap, 0, 0, 0]),
             Call::CreateCSpace { memory, pages } => (3, [memory, pages, 0, 0]),
             Call::CreateAspace { memory, pages } => (4, [memory, pages, 0, 0]),
             Call::Exit => (8, [0; 4]),
@@ -267,7 +264,6 @@ fn make_call(op: u64, args: [u64; 4]) -> Result<(u64, u64), i64>
     match op
     {
         1 => cap_delete(a0).map(|()| (0, 0)),
-        2 => cap_revoke(a0).map(|()| (0, 0)),
         3 => cap_create_cspace(a0, a1).map(|c| (c, 0)),
         4 => cap_create_aspace(a0, a1).map(|c| (c, 0)),
         8 => syscall::thread_exit(),

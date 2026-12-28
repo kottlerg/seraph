@@ -23,8 +23,7 @@
 //! - `ioport_syscalls.rs` — `SYS_IOPORT_BIND` and derived port ranges
 //! - `ioport_withdraw_cost.rs` — withdrawing a binding from a thread costs no more
 //!   for the width of the bindings it keeps
-//! - `ioport_withdraw_windows.rs` — the withdrawal of a freed `IoPort` object's bindings
-//!   takes interrupts between its registry walk's batches
+//! - `ioport_bound_threads.rs` — an `IoPort` object binds at most four threads
 //! - `configure_wrapped_stack.rs` — `thread_configure` refuses a stack top the
 //!   entry alignment wraps below zero
 //! - `sbi_call.rs` — `SYS_SBI_CALL` returns `NotSupported`
@@ -56,11 +55,11 @@ pub mod code_stub;
 mod configure_wrapped_stack;
 pub mod fpu;
 mod ioport;
+mod ioport_bound_threads;
 mod ioport_revoke;
 mod ioport_switch;
 mod ioport_syscalls;
 mod ioport_withdraw_cost;
-mod ioport_withdraw_windows;
 mod irq_level_no_false_recovery;
 mod page_fault_present_bit;
 mod sbi_call;
@@ -380,8 +379,8 @@ pub fn run_unit(ctx: &TestContext)
         ioport_withdraw_cost::withdraw_cost_ignores_kept_widths(ctx)
     );
     crate::run_test!(
-        "locked_windows::ioport_withdraw_takes_interrupts",
-        ioport_withdraw_windows::withdraw_takes_interrupts(ctx)
+        "hw::ioport_bound_threads",
+        ioport_bound_threads::a_fifth_is_refused(ctx)
     );
     crate::run_test!(
         "thread::configure_wrapped_stack_err",

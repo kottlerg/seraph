@@ -67,8 +67,8 @@ pub mod mem_unmap_preempt;
 pub mod memory_lifecycle;
 pub mod memory_zero_held;
 pub mod memory_zero_preempt;
+pub mod mmio_mappings_bounded;
 pub mod mmio_revoke_unmaps;
-pub mod mmio_spill_withdrawn;
 pub mod multi_caller_ipc_fifo;
 pub mod numa_topology;
 pub mod numa_wake_placement;
@@ -234,8 +234,8 @@ pub fn run_all(ctx: &TestContext)
         mmio_revoke_unmaps::run(ctx)
     );
     run_integration_test!(
-        "integration::mmio_spill_withdrawn",
-        mmio_spill_withdrawn::run(ctx)
+        "integration::mmio_mappings_bounded",
+        mmio_mappings_bounded::run(ctx)
     );
     run_integration_test!(
         "integration::range_copy_lineage",

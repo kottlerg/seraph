@@ -8,13 +8,20 @@ architecture's test proves.
 
 ## Implementation Status
 
-Design intent; not yet implemented: every statement about a sleep in this document. No path
-suspends the system today. The launch of a machine that can sleep exists, `cargo xtask run
---suspend` ([build-system.md](build-system.md) § QEMU and Firmware). The statements about what
-exists already (the driver restart, the IOMMU driver restart, the interrupt debt, S5, the power
-button) describe the code, and each links the document that owns it. § Evidence records what QEMU
-does, as measured with a throwaway EFI program that enters the sleep state itself; no Seraph code
-has slept.
+No path suspends the system today. The call that will exists, `SYS_SYSTEM_SLEEP`
+([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_SYSTEM_SLEEP`), with its authority, the
+order of its checks, the handover of the sleep registers and the delivery of every wired line to the
+boot CPU. It makes every check of § The Sleep Entry and § An event that arrives before the sleep
+that needs no other CPU stopped, and then refuses with `NotSupported` where the machine would go to
+sleep, on both architectures, until the architecture's resume path exists
+([#1933](https://github.com/kottlerg/seraph/issues/1933) on riscv64,
+[#1934](https://github.com/kottlerg/seraph/issues/1934) on x86-64). Design intent; not yet
+implemented: every other statement about a sleep in this document. The launch of a machine that can
+sleep exists, `cargo xtask run --suspend` ([build-system.md](build-system.md) § QEMU and Firmware).
+The statements about what exists already (the driver restart, the IOMMU driver restart, the
+interrupt debt, S5, the power button) describe the code, and each links the document that owns it.
+§ Evidence records what QEMU does, as measured with a throwaway EFI program that enters the sleep
+state itself; no Seraph code has slept.
 
 The work is v0.1.9's: the kernel ([#1930](https://github.com/kottlerg/seraph/issues/1930) to
 [#1934](https://github.com/kottlerg/seraph/issues/1934)), devmgr and the drivers
@@ -82,7 +89,11 @@ arguments are:
 No argument is an address, a register or a register's value apart from those. The kernel takes the
 addresses of the sleep registers (`PM1a_CNT_BLK` and `PM1b_CNT_BLK`, or `SLEEP_CONTROL_REG` and
 `SLEEP_STATUS_REG`) and of the Firmware ACPI Control Structure (FACS) from the boot handover, where
-the bootloader puts them from the FADT, so the kernel parses no ACPI table. It writes the resume
+the bootloader puts them from the FADT (`BootInfo.sleep`), so the kernel parses no ACPI table; it
+takes the record whole or drops it, and then the machine has no sleep
+([initialization.md](../core/kernel/docs/initialization.md) § Phase 6). The PM1 registers are those
+of the FADT's 32-bit fields, which devmgr's capabilities cover and acpid writes for S5, so firmware
+that fills only the `X_` fields has neither S5 nor S3 through PM1. It writes the resume
 address itself, its own startup page, into the FACS just before the entry, or passes it to SUSP,
 and clears it from the FACS on the wake and on a refusal. No capability is ever minted over the
 FACS or the startup page.
@@ -417,8 +428,8 @@ parts:
    wake source that is an interrupt, on both architectures. A masked line could not report a wake
    in any case.
 
-**Every wired line is delivered to the boot CPU**, from the moment it is routed, where today it
-takes the next CPU in turn as a message does. The last check sees only what reaches the CPU that
+**Every wired line is delivered to the boot CPU**, from the moment it is routed, where a message
+takes the next CPU in turn. The last check sees only what reaches the CPU that
 stays, and on riscv64 only an interrupt that reaches the sleeping hart wakes it. A line cannot be
 moved at the sleep instead: with interrupt remapping on, its entry names a handle computed from its
 CPU, whose remapping entry only devmgr has written (`core/kernel/src/irq.rs` § Routes), so a moved

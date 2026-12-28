@@ -1168,10 +1168,10 @@ is.
   `boot-firmware` (`xtask/fuzz/targets/src/bin/boot-firmware.rs`) drives
   `boot_firmware::property::boot_firmware_holds` over the bootloader's readings of them, from the
   seeds in `core/boot/firmware/fuzz/boot-firmware/seeds/`: a memory map with the range a table
-  claims, the MADT, RHCT, SSDT, TPM2, SPCR and DMAR the bootloader reads, the aperture seeds of any
-  ACPI table, a flattened device tree, and a list of CPU IDs. A pull request whose change can affect
-  them runs them locally (`cargo xtask fuzz boot-firmware`), `kani-fuzz.yml`'s `fuzz` job runs them
-  on each push to `master`, and the campaign for 30 minutes each.
+  claims, the MADT, RHCT, SSDT, TPM2, SPCR, DMAR, FADT and FACS the bootloader reads, the aperture
+  seeds of any ACPI table, a flattened device tree, and a list of CPU IDs. A pull request whose
+  change can affect them runs them locally (`cargo xtask fuzz boot-firmware`), `kani-fuzz.yml`'s
+  `fuzz` job runs them on each push to `master`, and the campaign for 30 minutes each.
 - The `proofs` modules of `shared/firmware-tables/src/acpi.rs`,
   `shared/firmware-tables/src/fadt.rs`, `shared/firmware-tables/src/dmar.rs`,
   `shared/firmware-tables/src/spcr.rs` and `shared/firmware-tables/src/fdt.rs` prove that crate's
@@ -1797,11 +1797,12 @@ configuration role ([signing.md](signing.md)).
 
 ## System Sleep
 
-Implementation status: design intent, not yet implemented. No path suspends the system today, and
-the kernel's firmware-call floor rejects SBI System Suspend (`core/kernel/src/syscall/sbi.rs`).
-[power-management.md](power-management.md) is authoritative for this boundary; this section
-summarizes what it defends. The work is Issues
-[#1932](https://github.com/kottlerg/seraph/issues/1932) (the kernel's entry),
+Implementation status: in part. No path suspends the system today. The kernel's entry exists with
+its checks, and refuses with `NotSupported` where the machine would go to sleep, since no resume
+path exists (`core/kernel/src/syscall/sleep.rs`). [power-management.md](power-management.md) is
+authoritative for this boundary; this section summarizes what it defends. The work left is Issues
+[#1933](https://github.com/kottlerg/seraph/issues/1933) and
+[#1934](https://github.com/kottlerg/seraph/issues/1934) (the resume paths),
 [#1935](https://github.com/kottlerg/seraph/issues/1935) and
 [#1937](https://github.com/kottlerg/seraph/issues/1937) (the PCI configuration and the IOMMU) and
 [#1941](https://github.com/kottlerg/seraph/issues/1941) (the request).
@@ -1818,24 +1819,30 @@ nothing verifies memory afterwards. The kernel trusts firmware to jump to the ad
 gave it, to leave alone the memory its own map gives to the system, and to start no DMA of its own
 that outlives it.
 
-**Mitigations.** All planned, with the Issues above.
+**Mitigations.** Each says whether it is in place; a planned one comes with the Issues above.
 
-- Only the kernel chooses where it resumes. The sleep call takes no address, no capability is
-  minted over the startup page or the FACS, and `SYS_SBI_CALL` goes on rejecting System Suspend
+- Only the kernel chooses where it resumes. In place: `SYS_SYSTEM_SLEEP` takes no address and
+  refuses a word it does not define, `SYS_SBI_CALL` rejects System Suspend whatever rights its
+  capability carries, and the kernel drops the handover's sleep record when the FACS lies in memory
+  or an aperture it mints a capability over (`SleepRegisters::check`). Planned: the write of the
+  resume address, and a startup page kept for the whole run and never minted
   ([power-management.md](power-management.md) § The Sleep Entry).
-- The authority is held by three processes. On x86-64 it is the capability over the sleep register,
-  which acpid and pwrmgr hold and which already lets its holder power the machine off; on riscv64 it
-  is an `SbiControl` right that pwrmgr holds. devmgr keeps the wider capability each is derived
-  from, on both. A client asks pwrmgr, under a badge right of its own. What a misuse costs is
-  availability until something wakes the machine.
-- Bus mastering is off on every function and bridge from before the sleep until the IOMMU translates
-  again, or until devmgr has failed closed and withdrawn every confined device. A RISC-V IOMMU's own
-  function and the bridges above it are excepted. A function that was confined before the sleep is
-  confined again or refused, under either value of `dma-confinement`
+- A sleep needs a capability. In place: the kernel refuses a caller without one before it tells it
+  anything of the platform. On x86-64 it is the capability over the sleep control register, which
+  acpid and pwrmgr hold and which already lets its holder power the machine off; devmgr keeps the
+  wider capability each is derived from. On riscv64 it is the `SbiControl` `Suspend` right, which
+  no process holds after init's reap. Planned: devmgr keeps that right, pwrmgr holds a derivation,
+  and a client asks pwrmgr, under a badge right of its own. What a misuse costs is availability
+  until something wakes the machine.
+- Planned: bus mastering is off on every function and bridge from before the sleep until the IOMMU
+  translates again, or until devmgr has failed closed and withdrawn every confined device. A RISC-V
+  IOMMU's own function and the bridges above it are excepted. A function that was confined before
+  the sleep is confined again or refused, under either value of `dma-confinement`
   ([power-management.md](power-management.md) § DMA until the IOMMU is back).
 - A wake event that arrives as the machine goes to sleep refuses the entry, and the kernel checks
-  for one last ([power-management.md](power-management.md) § An event that arrives before the
-  sleep).
+  for one last. In place: every wired line goes to the boot CPU, and the check
+  (`irq::lines_admit_sleep`). Planned: the stop of the other CPUs before it
+  ([power-management.md](power-management.md) § An event that arrives before the sleep).
 
 **Fuzz targets and proof harnesses.** None.
 

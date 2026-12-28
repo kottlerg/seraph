@@ -736,16 +736,18 @@ reports a run of `UNDELIVERED_WARN` interrupts it found with no delivery between
 driver, which logs it at WARN (services/drivers/virtio/core/README.md). A device whose driver asks
 for message-signaled vectors gets them in place of its wired line (below); a vector is its device's
 alone, so none of this applies to it.
-The kernel delivers each routed line to one CPU, chosen when the line is routed by taking the
-CPUs in turn, so the interrupts of several devices spread over the CPUs. On x86-64 with interrupt
-remapping off only CPUs whose APIC id an I/O APIC can name (below `0xFF`, the broadcast id) take
-part; with it on (`SYS_IRQ_REMAP`) only CPUs whose index is below 302, and under `IRQ_REMAP_ON`
-whose APIC id is below `0xFF`. Each x86-64 CPU has its own 217 device vectors, shared by the
-routed lines and the message targets on that CPU, and a route or mint fails only when no
-eligible CPU has a free vector; on riscv64 a hart's IMSIC identities, but the one
+The kernel delivers each routed line to one CPU, chosen when the line is routed: the boot CPU, which
+alone runs when the machine goes to sleep ([power-management.md](power-management.md) § An event
+that arrives before the sleep), or the next CPU in turn when that cannot take the line. The
+message targets take the CPUs in turn, so the interrupts of devices that use messages spread over
+the CPUs. On x86-64 with interrupt remapping off only CPUs whose APIC id an I/O APIC can name
+(below `0xFF`, the broadcast id) take part; with it on (`SYS_IRQ_REMAP`) only CPUs whose index is
+below 302, and under `IRQ_REMAP_ON` whose APIC id is below `0xFF`. Each x86-64 CPU has its own 217
+device vectors, shared by the routed lines and the message targets on that CPU, and a route or mint
+fails only when no eligible CPU has a free vector; on riscv64 a hart's IMSIC identities, but the one
 the kernel keeps for its IPIs, are shared the same way by routed APLIC sources and message targets.
-The mechanism is specified
-in [core/kernel/docs/arch-interface.md](../core/kernel/docs/arch-interface.md) § `interrupts`.
+The mechanism is specified in
+[core/kernel/docs/arch-interface.md](../core/kernel/docs/arch-interface.md) § `interrupts`.
 
 ### Message-Signaled Interrupts
 

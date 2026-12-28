@@ -778,7 +778,7 @@ fn take_identity(slot: Slot) -> Option<crate::irq::Target>
     let cpu = match slot
     {
         Slot::Line(_) => crate::irq::line_target_cpu(has_free),
-        _ => crate::irq::next_target_cpu(has_free),
+        Slot::Free | Slot::Unbound | Slot::Bound(_) => crate::irq::next_target_cpu(has_free),
     }?;
     let row = eid_row(cpu)?;
     let eid = lowest_free_eid(row)?;

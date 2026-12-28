@@ -18,14 +18,19 @@
 //!
 //! 1. **The bound** ([`gives_way`]). The deleter, a fair thread at
 //!    [`DELETER_PRIORITY`], shares CPU [`CPU`] with a peer at [`PEER_PRIORITY`],
-//!    a strict-priority level, which sleeps a millisecond at a time and records
-//!    how long after its call each sleep returned. An attempt whose delete took
-//!    at least [`CONCLUSIVE`] times the bound tells whether the peer waited for
-//!    it: it passes when no sleep under way during the delete took longer than
-//!    [`PEER_BOUND_MS`]. A shorter one is made again with twice the copies. A
-//!    host that keeps the vCPU off for longer than the bound looks like a kernel
-//!    that keeps it, so the case fails only when [`ATTEMPTS`] conclusive attempts
-//!    in a row pass the bound.
+//!    a strict-priority level, which sleeps a millisecond at a time and counts
+//!    the ticks of the CPU that found a fair thread, the deleter, running during
+//!    each sleep (`SYS_SYSTEM_INFO(FairTicks)`). An attempt whose delete took at
+//!    least [`CONCLUSIVE`] times the bound tells whether the peer waited for it:
+//!    it passes when no sleep under way during the delete took more than
+//!    [`PEER_BOUND_TICKS`]. A shorter one is made again with twice the copies.
+//!    A CPU the host keeps off takes one tick each time the host runs it again,
+//!    so the count holds what the deleter ran and not what the host took, which
+//!    the logged times include. A step that spins on a lock whose holder's CPU
+//!    the host keeps off does take ticks, so the case fails only when
+//!    [`ATTEMPTS`] conclusive attempts in a row pass the bound. A stretch with
+//!    interrupts masked takes one tick, however long; `unit::teardown_windows`
+//!    judges those.
 //! 2. **The thread ends in the middle** ([`thread_ends`]). The deleter runs under
 //!    a run limit of [`LIMIT_TICKS`] ticks, whose faults the harness receives. It
 //!    resumes the deleter until a fault finds the release under way, and then
@@ -81,10 +86,11 @@ const DELETER_PRIORITY: u8 = 20;
 const PEER_PRIORITY: u8 = 22;
 /// The CPU of the deleter and the peer.
 const CPU: u32 = 0;
-/// The longest a sleep of the peer of one millisecond takes while the delete
-/// runs (ms), applied through [`crate::scaled_bound`]: the sleep, the ticks its
-/// ends round to, a step of the teardown, and a margin.
-const PEER_BOUND_MS: u64 = 5;
+/// The most ticks that find the deleter running during a sleep of the peer of
+/// one millisecond: the sleep, the ticks its ends round to, a step of the
+/// teardown, and a margin. No wall-clock bound, so it does not grow with the
+/// width of an oversubscribed boot.
+const PEER_BOUND_TICKS: u64 = 5;
 /// How many times the bound a delete takes at least to tell anything.
 const CONCLUSIVE: u64 = 2;
 /// The conclusive attempts of [`gives_way`].
@@ -145,6 +151,10 @@ static LEFT_AT_RETURN: AtomicU64 = AtomicU64::new(0);
 /// The longest sleep of the peer that ended while the delete ran, in
 /// microseconds.
 static LONGEST_US: AtomicU64 = AtomicU64::new(0);
+/// The most ticks that found the deleter running during one of those sleeps.
+static MOST_TICKS: AtomicU64 = AtomicU64::new(0);
+/// The ticks of all of them.
+static TICKS: AtomicU64 = AtomicU64::new(0);
 /// The peer's sleeps, or wakes, that ended while the delete ran.
 static SLEEPS: AtomicU64 = AtomicU64::new(0);
 
@@ -208,20 +218,28 @@ extern "C" fn deleter(arg: u64) -> !
     thread_exit();
 }
 
-/// Peer: sleep a millisecond at a time until the delete is over, and keep the
-/// longest sleep that ended during it.
+/// Peer: sleep a millisecond at a time until the delete is over, and keep how
+/// long the sleeps that ended during it took, in time and in the CPU's ticks
+/// that found a fair thread running. The peer itself is none.
 extern "C" fn peer(arg: u64) -> !
 {
     // SAFETY: arg is this child's ARGS entry, published before its start.
     let a: Args = unsafe { spawn::child_args(arg) };
+    // The ticks since the previous call; the first one only marks the CPU, to
+    // which the peer is pinned.
+    let fair_ticks = || system_info(SystemInfoType::FairTicks as u64).unwrap_or(0);
+    fair_ticks();
     while !OVER.load(Ordering::Acquire)
     {
         let before = crate::elapsed_us();
         thread_sleep(1).ok();
         let took = crate::elapsed_us().saturating_sub(before);
+        let ticks = fair_ticks();
         if DELETING.load(Ordering::Acquire)
         {
             LONGEST_US.fetch_max(took, Ordering::Relaxed);
+            MOST_TICKS.fetch_max(ticks, Ordering::Relaxed);
+            TICKS.fetch_add(ticks, Ordering::Relaxed);
             SLEEPS.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -400,7 +418,15 @@ fn reset()
 {
     DELETING.store(false, Ordering::Relaxed);
     OVER.store(false, Ordering::Relaxed);
-    for word in [&CALL_US, &FAILED, &LEFT_AT_RETURN, &LONGEST_US, &SLEEPS]
+    for word in [
+        &CALL_US,
+        &FAILED,
+        &LEFT_AT_RETURN,
+        &LONGEST_US,
+        &MOST_TICKS,
+        &TICKS,
+        &SLEEPS,
+    ]
     {
         word.store(0, Ordering::Relaxed);
     }
@@ -464,24 +490,26 @@ pub fn gives_way(ctx: &TestContext) -> TestResult
     {
         return Ok(());
     }
-    let bound_us = crate::scaled_bound(PEER_BOUND_MS).saturating_mul(1000);
     let mut copies = FIRST_COPIES;
     let mut left = ATTEMPTS;
     while left != 0
     {
         release_beside_a_peer(ctx, copies)?;
-        let call = CALL_US.load(Ordering::Relaxed);
-        let longest = LONGEST_US.load(Ordering::Relaxed);
+        let call = TICKS.load(Ordering::Relaxed);
+        let longest = MOST_TICKS.load(Ordering::Relaxed);
         crate::log_args(format_args!(
-            "cspace_release: copies={copies} call_us={call} longest_sleep_us={longest} sleeps={}",
-            SLEEPS.load(Ordering::Relaxed)
+            "cspace_release: copies={copies} call_ticks={call} longest_sleep_ticks={longest} \
+             sleeps={} call_us={} longest_sleep_us={}",
+            SLEEPS.load(Ordering::Relaxed),
+            CALL_US.load(Ordering::Relaxed),
+            LONGEST_US.load(Ordering::Relaxed)
         ));
-        if call < bound_us.saturating_mul(CONCLUSIVE)
+        if call < PEER_BOUND_TICKS.saturating_mul(CONCLUSIVE)
         {
             copies = grown(copies)?;
             continue;
         }
-        if longest <= bound_us
+        if longest <= PEER_BOUND_TICKS
         {
             return Ok(());
         }

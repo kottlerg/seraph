@@ -4461,7 +4461,8 @@ impl Source
 /// # Safety
 /// `source` is an endpoint without a receiver, live by a reference of the
 /// caller's, or a notification, event queue or wait set at refcount 0. No lock is
-/// held. `at` is 0 at the first call and only this function's between two.
+/// held. `at` is 0 at the first call and only this function's between two; it is
+/// 0 again once none is left.
 #[cfg(not(test))]
 unsafe fn release_source_waiters(source: NonNull<KernelObjectHeader>, at: &mut u64) -> bool
 {
@@ -4489,7 +4490,8 @@ unsafe fn release_source_waiters(source: NonNull<KernelObjectHeader>, at: &mut u
             let mut from = *at as usize;
             // SAFETY: contract.
             let more = unsafe { crate::ipc::wait_set::wait_set_drop(state, &mut from) };
-            *at = from as u64;
+            // Done, the place is the next walk's, which begins at 0.
+            *at = if more { from as u64 } else { 0 };
             more
         }
     }

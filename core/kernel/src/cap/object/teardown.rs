@@ -613,6 +613,10 @@ impl Steps for Kernel
 {
     fn next(&mut self) -> Option<Object>
     {
+        debug_assert!(
+            self.at == 0,
+            "teardown: a walk that is done left its place to the next object's"
+        );
         self.stack.pop().map(object_of)
     }
 

@@ -11,15 +11,15 @@
 //! `crate::numa` documents. The device tree's `numa-node-id` and
 //! `distance-map` are `super::dtb`'s.
 
-use boot_protocol::{MAX_NUMA_NODES, NUMA_LOCAL_DISTANCE, NumaRange};
+use boot_protocol::{NUMA_LOCAL_DISTANCE, NumaRange};
 use firmware_tables::acpi::{madt_structure, madt_structures};
 
 use super::{byte, le32, le64};
 use crate::numa::{
-    Affinity, Built, Domains, NO_DOMAIN, Refusal, SRAT_ENTRIES_OFF, build, distance_holds,
-    fill_distances, madt_rintc_hart, page_ranges, place_range, record_cpu_domain, rintc_uid,
-    slit_distance, srat_affinities, srat_affinity, srat_cpu_domains, srat_end, srat_entries,
-    srat_range_count, srat_ranges,
+    Affinity, Domains, NO_DOMAIN, Refusal, SRAT_ENTRIES_OFF, build, distance_holds, fill_distances,
+    madt_rintc_hart, page_ranges, place_range, record_cpu_domain, rintc_uid, slit_distance,
+    srat_affinities, srat_affinity, srat_cpu_domains, srat_end, srat_entries, srat_range_count,
+    srat_ranges,
 };
 
 /// Slots of the output arrays the checks give the decoders at most: CPU IDs,
@@ -79,7 +79,6 @@ pub(crate) fn numa_holds(input: &[u8])
     domains_hold(input);
     ranges_place_holds(input);
     build_holds(input);
-    too_many_holds(byte(input, 0).unwrap_or(0));
     for (a, b) in [(0, 0), (0, 1), (u32::MAX, u32::MAX)]
     {
         for distance in [9, 10, 11, byte(input, 0).unwrap_or(0)]
@@ -561,7 +560,7 @@ fn byte_domain(b: u8) -> u32
 fn domains_hold(input: &[u8])
 {
     let mut domains = Domains::<4>::new();
-    for &b in input.iter().take(64)
+    for &b in input.iter().take(32)
     {
         domains_add_holds(&mut domains, byte_domain(b));
     }
@@ -1153,38 +1152,4 @@ fn kept_ranges_hold(want: &[NumaRange], kept: &[NumaRange], count: usize)
         }
     }
     assert_eq!(kept, want);
-}
-
-/// Check the build over `MAX_NUMA_NODES` and one more distinct domains of
-/// CPUs, the first at `base`: the more are refused, the exact number built.
-fn too_many_holds(base: u8)
-{
-    let base = u32::from(base);
-    let mut cpus = [0u32; MAX_NUMA_NODES + 1];
-    for (cpu, domain) in cpus.iter_mut().zip(base..)
-    {
-        *cpu = domain;
-    }
-    let none = |_: u32, _: u32| -> Option<u8> { None };
-    assert_eq!(
-        build(&mut cpus, &mut [], none, &mut []),
-        Err(Refusal::TooManyNodes)
-    );
-    let mut cpus = [0u32; MAX_NUMA_NODES];
-    for (cpu, domain) in cpus.iter_mut().zip(base..)
-    {
-        *cpu = domain;
-    }
-    assert_eq!(
-        build(&mut cpus, &mut [], none, &mut []),
-        Ok(Built {
-            node_count: u32::try_from(MAX_NUMA_NODES).unwrap_or(u32::MAX),
-            range_count: 0,
-            distances: false,
-        })
-    );
-    for (cpu, node) in cpus.iter().zip(0u32..)
-    {
-        assert_eq!(*cpu, node);
-    }
 }

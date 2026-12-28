@@ -9,13 +9,14 @@ architecture's test proves.
 ## Implementation Status
 
 Design intent; not yet implemented: every statement about a sleep in this document. No path
-suspends the system today. The statements about what exists already (the driver restart, the IOMMU
-driver restart, the interrupt debt, S5, the power button) describe the code, and each links the
-document that owns it. § Evidence records what QEMU does, as measured with a throwaway EFI program
-that enters the sleep state itself; no Seraph code has slept.
+suspends the system today. The launch of a machine that can sleep exists, `cargo xtask run
+--suspend` ([build-system.md](build-system.md) § QEMU and Firmware). The statements about what
+exists already (the driver restart, the IOMMU driver restart, the interrupt debt, S5, the power
+button) describe the code, and each links the document that owns it. § Evidence records what QEMU
+does, as measured with a throwaway EFI program that enters the sleep state itself; no Seraph code
+has slept.
 
-The work is v0.1.9's: the launch ([#1925](https://github.com/kottlerg/seraph/issues/1925)), the
-kernel ([#1930](https://github.com/kottlerg/seraph/issues/1930) to
+The work is v0.1.9's: the kernel ([#1930](https://github.com/kottlerg/seraph/issues/1930) to
 [#1934](https://github.com/kottlerg/seraph/issues/1934)), devmgr and the drivers
 ([#1935](https://github.com/kottlerg/seraph/issues/1935) to
 [#1939](https://github.com/kottlerg/seraph/issues/1939)), the disk tier
@@ -151,7 +152,8 @@ until a consumer needs one.
   offset so that the clock continues from that value. The offset is applied where the clock is read
   and where a deadline is written to the timer, and nowhere else. It reads the counter afresh and
   assumes nothing about it, since the counter restarts on some machines and runs on across the
-  sleep on others (§ Evidence).
+  sleep on others (§ Evidence). The kernel has the offset and the function that sets it
+  ([arch-interface.md](../core/kernel/docs/arch-interface.md) § `timer`); nothing calls it yet.
 - **Why.** Every bound in userspace is an interval on this clock. If suspended time counted, every
   one of them would expire at the first instruction after a wake, before the devices they wait on
   are back. The consumers are the threads' sleep deadlines and the kernel's own heartbeats; the
@@ -452,8 +454,8 @@ what QEMU's machines do:
   proves the call, the stop and restart of every hart, the restore of the hart's own state, which
   SUSP does lose, the wake by a device's interrupt through the APLIC and IMSIC, and the order of
   the device phases; it cannot show that a device or the IOMMU was restored, since none lost its
-  state. It needs the device tree node `/chosen/opensbi-config` with `system-suspend-test`, passed
-  with `-dtb`.
+  state. It needs the device tree node `/chosen/opensbi-config` with `system-suspend-test`, which
+  `--suspend` passes with `-dtb` ([build-system.md](build-system.md) § QEMU and Firmware).
 
 **What QEMU leaves untested on riscv64.** These are limits of the test, not of the design:
 
@@ -523,6 +525,8 @@ is what is wrong.
 
 ## Summarized By
 
-[README.md](../README.md), [Capability Model](capability-model.md),
-[Device Management](device-management.md), [Threat Model](threat-model.md),
+[README.md](../README.md),
+[Architecture Abstraction Layer](../core/kernel/docs/arch-interface.md),
+[Capability Model](capability-model.md), [Device Management](device-management.md),
+[Threat Model](threat-model.md),
 [services/pwrmgr/README.md](../services/pwrmgr/README.md)

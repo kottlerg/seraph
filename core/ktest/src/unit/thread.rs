@@ -1655,11 +1655,11 @@ pub fn load_balancer_redistributes_skewed(ctx: &TestContext) -> TestResult
     let mut triples = balance_spawn_spinners(ctx, n, 0, u32::MAX)?;
 
     // Sleep in short increments so the parent is Blocked and off CPU 0's run
-    // queue, leaving the spinners and the idle CPUs' per-tick pull balancer
+    // queue, leaving the spinners and CPU 0's per-tick idle push
     // (core/kernel/docs/scheduler.md § Load Balancing) unimpeded.
     //
     // BALANCE_CONVERGE_POLLS × 4 ms = 1 s total budget up to UNSCALED_CPUS
-    // CPUs, ample for an idle CPU's heaviest-CPU scan to pull a spinner while
+    // CPUs, ample for the idle push to move a spinner while
     // keeping the test fast in the common case (PASS fires on the first
     // observed migration).
     let mut converged = false;

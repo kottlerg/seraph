@@ -86,6 +86,7 @@ mod rust_src;
 mod secure_boot;
 mod shadow_stack_check;
 mod signing;
+mod sleep_launch;
 mod socket_dir;
 mod stack_sizes;
 mod stall_record;
@@ -170,6 +171,7 @@ fn main()
         CliCommand::IssueFile(args) => commands::issue::run_file(&ctx, args),
         CliCommand::Orch(args) => commands::orch::run(&ctx, args),
         CliCommand::Host(args) => commands::host::run(&ctx, args),
+        CliCommand::Wake(args) => commands::wake::run(args),
         CliCommand::Hook(args) =>
         {
             commands::hook::run(&ctx, args);

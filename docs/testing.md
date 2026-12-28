@@ -745,7 +745,7 @@ VMGENID) drives QEMU's save/restore recipe host-side:
    (releasing the raw disk image's write lock).
 3. Boot again with a different GUID and `-incoming exec:cat <state>`; assert
    the kernel's `entropy: VM generation change detected` marker — printed by the
-   BSP timer tick's poll of the same live GUID (the per-draw reseed compare is
+   first timer tick's poll of the same live GUID to see it (the per-draw reseed compare is
    separate; see [core/kernel/docs/entropy.md](../core/kernel/docs/entropy.md)).
 4. Inject the terminal `help` sequence over QMP and assert the shell's output:
    the resumed guest still draws randomness and schedules normally after the
@@ -3418,8 +3418,8 @@ fails as the search did, on any host. The run exits non-zero.
 
 **Time.** The default count's time is a stated budget. Each target's run of the default count is
 capped at 16 minutes of wall-clock time (`DEFAULT_CAP_SECS`). In the `fuzz` job, which runs every
-target in about 10 to 18 minutes by the runner it lands on, the slowest target, `boot-firmware`,
-takes 7 to 13 minutes beside the targets that share the runner's CPUs. A target past the cap is
+target in about 8 to 14 minutes by the runner it lands on, the slowest target, `gpt`, takes 4 to
+7 minutes beside the targets that share the runner's CPUs. A target past the cap is
 stopped and fails the job, named as over the cap, and is a defect of the target or of its property,
 made faster before it merges. The usual causes are a property whose checks grow faster than the
 input, over inputs of up to the target's longest, and one whose checks cost the same large work

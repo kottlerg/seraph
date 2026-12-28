@@ -108,8 +108,14 @@ Four source classes are mixed into the pool:
   The samples are raw, unconditioned entropy. Hardware output is health-gated
   (below) before it is trusted.
 - **Timing jitter** — cycle-counter samples (`read_cycle_counter`: TSC on
-  x86-64; the `time` CSR on riscv64) taken at distinct interrupt event classes.
-  This is the always-available source.
+  x86-64; the `time` CSR on riscv64) taken at three classes of event: a timer
+  tick that finds a thread running, a device interrupt, and each pass of a CPU's
+  idle loop before it waits (`jitter::Source`). This is the always-available
+  source. A CPU that runs threads contributes a sample a tick. An idle CPU
+  contributes one per wait instead: one for each interrupt or wake that ends a
+  wait, whose time the interrupt or the waker sets, and none while it stays
+  halted. A CPU that takes no interrupt so adds nothing until its next one,
+  which its first reseed after it folds.
 - **Contributed bytes** — bytes a userspace holder of the `EntropyControl`
   capability passes through `SYS_ENTROPY_CONTRIBUTE`, at most
   `MAX_ENTROPY_CONTRIBUTE_LEN` (256) per call: for example the output of a
@@ -291,8 +297,10 @@ execution history forks.
   in-flight draw completes from replayed state and can repeat across clones; the
   next draw on that CPU re-reads the GUID and reseeds. There is no cross-CPU
   detection state: the GUID in guest RAM is the shared authority.
-- **Observability**: the BSP timer tick polls the same GUID and prints
-  `entropy: VM generation change detected` once per change. The reseed
+- **Observability**: every CPU's timer tick polls the same GUID, a read and a
+  compare with no write while it stands, and the CPU that first sees a change
+  claims it and prints `entropy: VM generation change detected`, once per
+  change (`vmgenid::poll_log`). The reseed
   guarantee never depends on this poll.
 - **riscv64 residual**: QEMU's riscv64 `virt` machine has no VMGENID, so
   detection stays disarmed there and the reseed **time budget** is the bound: a
@@ -335,8 +343,9 @@ also implements `Zkr` (`--riscv-zkr`,
 shows `entropy: seeded from hardware RNG, N words`. Where no such device is
 present, riscv64 seeds from the `seed` CSR where the hart implements `Zkr` and
 the firmware grants it, and otherwise falls back to jitter only — narrowed
-continuously at runtime by the timer-tick jitter hook, which feeds a fresh
-sample into each CPU's accumulator on every tick (and per device IRQ). The
+continuously at runtime by the jitter hooks, which feed a fresh sample into
+each CPU's accumulator on every tick of a running thread, every pass of its
+idle loop and every device IRQ. The
 bootloader also keeps a DTB
 `/chosen/rng-seed` reader as a secondary fallback for firmware that delivers a
 DTB, scrubbed from the userspace-visible blob and split between the KASLR word
@@ -464,9 +473,9 @@ validates the API once per boot.
   draw), then mark it stale.
 - **Post-SMP** (`selftest::run`, BSP): run the power-on self-test across all
   CPUs.
-- **Runtime**: the scheduler timer tick and device-IRQ dispatch feed jitter
-  samples into the per-CPU accumulators; the BSP tick additionally runs the
-  VMGENID observability poll; and `SYS_ENTROPY_CONTRIBUTE` absorbs contributed
+- **Runtime**: the scheduler timer tick, the idle loop and device-IRQ dispatch
+  feed jitter samples into the per-CPU accumulators; every CPU's tick
+  additionally runs the VMGENID observability poll; and `SYS_ENTROPY_CONTRIBUTE` absorbs contributed
   bytes into the pool.
 
 ## Testing

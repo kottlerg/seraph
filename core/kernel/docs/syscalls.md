@@ -1267,16 +1267,17 @@ object counts until it returns: when the slot `cap` names is the only other refe
 release is the fall to one, and a drain posts it as for any other release.
 
 **When it posts:** a release that leaves one reference marks the object for the kernel's drain,
-which runs at the next return to user mode of the CPU that made the release, or of any CPU after its
-next timer tick, each when its `SOLE_REF` return-work bit is set, in the idle loop, and in the
-reaper after each object it tears down; the post is made when a drain finds the object still at one
-reference. That drain may run on another CPU, so the post can reach the queue just after the call
-that made the release returns: a binder waits for it on the queue (`SYS_EVENT_RECV` with a timeout
-or none), and does not poll once. A drain posts at most `POST_BUDGET` (64) bindings; the rest wait
-for the next drain: the next return to user mode of the CPU that left them, or of any CPU after its
-next timer tick, or an idle CPU before it halts. The next pass comes within a timer tick while any
-CPU runs user code or idles, and at the first such return or idle pass when every CPU is in the
-kernel across a tick; each posts at most `POST_BUDGET` more. A count that falls to one and rises
+which runs at the next return to user mode of the CPU that made the release, or of any CPU that runs
+a thread after its next timer tick, each when its `SOLE_REF` return-work bit is set, in the idle
+loop, and in the reaper after each object it tears down; the post is made when a drain finds the
+object still at one reference. That drain may run on another CPU, so the post can reach the queue
+just after the call that made the release returns: a binder waits for it on the queue
+(`SYS_EVENT_RECV` with a timeout or none), and does not poll once. A drain posts at most
+`POST_BUDGET` (64) bindings; the rest wait for the next drain: the next return to user mode of the
+CPU that left them, or of any CPU that runs a thread after its next timer tick, or an idle CPU
+before it halts. The next pass comes within a timer tick while any CPU runs user code, and before
+the CPU that made the release halts, and at the first such return or idle pass when every CPU is in
+the kernel across a tick; each posts at most `POST_BUDGET` more. A count that falls to one and rises
 again before the drain looks is found at its next fall to one or at the object's death, which posts
 every binding the object still has. The binding posts once and then ends. No post is made while a
 copy of the capability is in an IPC transfer: a queued message holds a slot handle, not a reference,
@@ -3609,8 +3610,10 @@ pub enum SystemInfoType
     /// Userspace can use this to interpret fields in the boot info struct.
     BootProtocolVersion = 5,
 
-    /// Microseconds elapsed since kernel timer initialisation. Returns 0 if
-    /// the timer has not been initialised yet.
+    /// Microseconds elapsed since kernel timer initialisation, on the monotonic
+    /// clock, which stops across a system sleep
+    /// ([arch-interface.md](arch-interface.md) § `timer`). Returns 0 if the
+    /// timer has not been initialised yet.
     ElapsedUs           = 6,
 
     /// Index of the CPU on which the calling thread is currently executing.
@@ -3969,8 +3972,9 @@ Name the notification the kernel signals when it appends a kernel log record
 | 2 | `bits` | Bits to signal; non-zero unless unbinding |
 
 The binding replaces any earlier one, whoever made it. The kernel signals the bound notification
-from the first timer tick after an append: one signal for all the records appended since the tick
-before.
+from the first timer tick of a CPU that runs a thread after an append, or from an idle CPU's loop
+before it waits, whichever comes first: one signal for all the records appended since the last
+([kernel-log.md](kernel-log.md) § Reader notification).
 The binding holds no reference on the notification: freeing the notification ends it.
 
 **Return:** `rax`/`a0`: 0 on success; negative `SyscallError` on failure.

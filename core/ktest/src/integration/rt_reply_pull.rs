@@ -5,8 +5,8 @@
 
 //! Integration: a plain `SYS_IPC_REPLY` from an RT server that then runs on
 //! wakes its fair, unpinned caller into the front segment of the server's
-//! CPU's fair queue, and an idle CPU pulls it from there within the idle
-//! pull's bound while the server works on
+//! CPU's fair queue, and that CPU's tick pushes it from there to an idle CPU
+//! within the idle push's bound while the server works on
 //! (core/kernel/docs/scheduler.md § Thread Assignment and § Load Balancing).
 //!
 //! ## The hazard
@@ -14,7 +14,7 @@
 //! A fair caller of an RT server that replies plain and runs on is either
 //! bounced to another CPU at every call, or stranded behind the server: it
 //! sits in the server's CPU's queue, which the server does not leave until it
-//! blocks, past the bound within which an idle CPU pulls it.
+//! blocks, past the bound within which the idle push moves it.
 //!
 //! ## How this exercises it
 //!
@@ -33,7 +33,7 @@
 //!
 //! In every round, on C's return [`WORK_DONE`] is below the round (S is still
 //! spinning, so C was not left waiting behind S until S parked), and C's pull
-//! count rose by at least one (an idle CPU pulled it). A round that fails
+//! count rose by at least one (the idle push moved it). A round that fails
 //! names the round and both values.
 
 use core::sync::atomic::{AtomicU32, Ordering};

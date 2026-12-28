@@ -12,7 +12,8 @@
 //! test), and
 //! `block_set_io_throttle` and `query-pci` (the `blk-stall` case),
 //! `system_powerdown` (the power-button test), `system_reset` (the persistent-store
-//! test), and `x-query-virtio`, `x-query-virtio-queue-status` and
+//! test), `query-current-machine`, `query-status` and `system_wakeup`
+//! (`cargo xtask wake`), and `x-query-virtio`, `x-query-virtio-queue-status` and
 //! `x-query-virtio-queue-element` (the stall record, `crate::stall_record`); and
 //! waits for the
 //! `SHUTDOWN` event (the reboot and power-button tests, and the classified
@@ -298,6 +299,50 @@ pub fn powerdown(socket: &Path, timeout: Duration) -> Result<String>
     client.wait_shutdown(timeout)
 }
 
+/// Wake the sleeping guest: wait up to `timeout` for it to be asleep, then
+/// send `system_wakeup`. The wait closes the race between a guest that says it
+/// is about to sleep and QEMU, which refuses a wake while the guest runs.
+///
+/// # Errors
+/// Fails when the machine takes no wake request from the host, as riscv64's
+/// `virt` does not, when the guest is not asleep within `timeout`, and on a QMP
+/// error.
+pub fn wake(socket: &Path, timeout: Duration) -> Result<()>
+{
+    let mut client = Client::connect(socket)?;
+    client.send(r#"{"execute":"query-current-machine"}"#)?;
+    let machine = client.read_result().context("query-current-machine")?;
+    if !flag_field(&machine, "wakeup-suspend-support")
+    {
+        bail!(
+            "the machine takes no wake request from the host: only an interrupt its guest armed, \
+             such as the RTC's alarm, wakes it"
+        );
+    }
+    let start = Instant::now();
+    loop
+    {
+        client.send(r#"{"execute":"query-status"}"#)?;
+        let reply = client.read_result().context("query-status")?;
+        let status = string_field(&reply, "status").unwrap_or("unknown");
+        if status == "suspended"
+        {
+            break;
+        }
+        if start.elapsed() >= timeout
+        {
+            bail!(
+                "the guest is not asleep after {}s: QEMU reports it {status}",
+                timeout.as_secs()
+            );
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    client.send(r#"{"execute":"system_wakeup"}"#)?;
+    client.read_result().context("system_wakeup")?;
+    Ok(())
+}
+
 /// The `reason` of the QMP line `line` when it is the `SHUTDOWN` event;
 /// `"unknown"` for a `SHUTDOWN` event without one; `None` for any other
 /// line.
@@ -319,6 +364,15 @@ pub(crate) fn string_field<'a>(line: &'a str, key: &str) -> Option<&'a str>
         .trim_start()
         .strip_prefix('"')?;
     rest.split_once('"').map(|(v, _)| v)
+}
+
+/// Whether the first `"key"` of the QMP line `line` is `true`; false when it has
+/// none.
+fn flag_field(line: &str, key: &str) -> bool
+{
+    line.split_once(&format!("\"{key}\""))
+        .and_then(|(_, rest)| rest.trim_start().strip_prefix(':'))
+        .is_some_and(|rest| rest.trim_start().starts_with("true"))
 }
 
 /// The unsigned integer value of the first `"key"` of the QMP text `text`;
@@ -669,7 +723,85 @@ fn json_string(s: &str) -> String
 #[cfg(test)]
 mod tests
 {
+    use std::os::unix::net::UnixListener;
+
     use super::*;
+    use crate::socket_dir::SocketDir;
+
+    /// Run `client` against a QMP server that answers each command after the
+    /// handshake with the next of `replies`; what `client` returned, and the
+    /// commands it sent.
+    fn served<T>(replies: &[&str], client: impl FnOnce(&Path) -> T) -> (T, Vec<String>)
+    {
+        let dir = SocketDir::create().unwrap();
+        let socket = dir.socket("t.qmp").unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        thread::scope(|scope| {
+            let server = scope.spawn(move || {
+                let (mut out, _) = listener.accept().unwrap();
+                let mut commands = BufReader::new(out.try_clone().unwrap()).lines();
+                out.write_all(b"{\"QMP\": {}}\n").unwrap();
+                commands.next().unwrap().unwrap();
+                out.write_all(b"{\"return\": {}}\n").unwrap();
+                let mut sent = Vec::new();
+                for reply in replies
+                {
+                    let Some(Ok(command)) = commands.next()
+                    else
+                    {
+                        break;
+                    };
+                    sent.push(string_field(&command, "execute").unwrap().to_owned());
+                    out.write_all(format!("{reply}\n").as_bytes()).unwrap();
+                }
+                sent
+            });
+            let returned = client(&socket);
+            (returned, server.join().unwrap())
+        })
+    }
+
+    const WAKES: &str = r#"{"return": {"wakeup-suspend-support": true}}"#;
+    const RUNNING: &str = r#"{"return": {"running": true, "status": "running"}}"#;
+    const SUSPENDED: &str = r#"{"return": {"running": false, "status": "suspended"}}"#;
+
+    // Defect caught: a wake sent before the guest is asleep, which QEMU
+    // refuses, so a request that races the guest's entry is lost.
+    #[test]
+    fn a_wake_waits_for_the_guest_to_be_asleep()
+    {
+        let (woken, sent) = served(
+            &[WAKES, RUNNING, SUSPENDED, r#"{"return": {}}"#],
+            |socket| wake(socket, Duration::from_secs(30)),
+        );
+        woken.unwrap();
+        assert_eq!(
+            sent,
+            [
+                "query-current-machine",
+                "query-status",
+                "query-status",
+                "system_wakeup"
+            ]
+        );
+    }
+
+    // Defect caught: a wake reported as done of a guest that is awake, or of a
+    // machine the host cannot wake.
+    #[test]
+    fn a_wake_that_cannot_happen_is_refused_and_not_sent()
+    {
+        let (refused, sent) = served(&[WAKES, RUNNING], |socket| wake(socket, Duration::ZERO));
+        assert!(format!("{:#}", refused.unwrap_err()).contains("QEMU reports it running"));
+        assert_eq!(sent, ["query-current-machine", "query-status"]);
+
+        let (refused, sent) = served(
+            &[r#"{"return": {"wakeup-suspend-support": false}}"#],
+            |socket| wake(socket, Duration::ZERO),
+        );
+        assert!(format!("{:#}", refused.unwrap_err()).contains("no wake request"));
+        assert_eq!(sent, ["query-current-machine"]);
+    }
 
     #[test]
     fn exec_uris_pass_a_path_with_shell_metacharacters_as_one_word()

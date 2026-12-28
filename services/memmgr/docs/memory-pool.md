@@ -1493,9 +1493,10 @@ slice, a donation or a pressure slice. The one exception is step 2's retirement 
 request queued, bounded by its runs, which goes before the reply so that its frames are back when
 the caller hears it. A fair caller is passed onto this thread's CPU
 ([scheduler.md](../../../core/kernel/docs/scheduler.md) § Thread Assignment): it runs when the
-thread parks, or sooner on an idle CPU that pulls it within the idle pull's bound (§ Load Balancing
-of the same document), which a reply sent after the work would not let it do. The send makes no
-receive: a receive that does not wait would find a call only when every other thread is busy, and
+thread parks, or sooner on an idle CPU that this CPU's tick pushes it to, within the idle push's
+bound (§ Load Balancing of the same document), which a reply sent after the work would not let it
+do. The send makes no receive: a receive that does not wait would find a call only when every other
+thread is busy, and
 would bind it to this thread for as long as the step's work lasts, when the next free thread would
 have taken it from the queue (IPC Design § Multi-threaded servers). The checks are: a dropped handle
 state with a holder left to tell, or an object queued for retirement; a job slot marked done, or a

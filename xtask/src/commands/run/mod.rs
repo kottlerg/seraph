@@ -25,11 +25,13 @@ use crate::arch::Arch;
 use crate::cli::RunArgs;
 use crate::context::Context as BuildContext;
 use crate::disk::{logical_block_size, second_disk_block_size};
+use crate::qemu::{Execution, QemuDisplay, X86Irqchip};
 use crate::qemu::{
     Firmware, GdbMode, InterruptRemapping, QemuLaunchSpec, SecondDisk, SecondSlot,
     build_qemu_argv_for, validate_sysroot_for_launch,
 };
-use crate::qemu::{QemuDisplay, X86Irqchip};
+use crate::sleep_launch::{SleepLaunch, takes_wake_request};
+use crate::socket_dir::SocketDir;
 use crate::term::filter::FilterWriter;
 use crate::term::guard::TerminalGuard;
 use crate::term::line_gate::LineGate;
@@ -163,7 +165,13 @@ fn boot_qemu(
         test_devices: launch.test_devices,
         hotplug_port: None,
     };
-    let qemu_args = build_qemu_argv_for(&spec, launch.execution())?;
+    let mut qemu_args = build_qemu_argv_for(&spec, launch.execution())?;
+    // Held until QEMU has exited: the launch's device tree and the directory
+    // of its wake socket.
+    let _sleep = launch
+        .suspend
+        .then(|| add_sleep(&spec, launch.execution(), &mut qemu_args))
+        .transpose()?;
 
     let desc = match launch.arch
     {
@@ -187,6 +195,32 @@ fn boot_qemu(
         QemuOutput::Filtered
     };
     launch_qemu(launch.arch.qemu_binary(), &qemu_args, &desc, output)
+}
+
+/// Add to `qemu_args` what lets `spec`'s guest sleep, and print how it is
+/// woken. What is returned is held until QEMU has exited.
+fn add_sleep(
+    spec: &QemuLaunchSpec,
+    execution: Execution,
+    qemu_args: &mut Vec<String>,
+) -> Result<(SleepLaunch, SocketDir)>
+{
+    let sockets = SocketDir::create()?;
+    let socket = sockets.socket("wake.qmp")?;
+    let sleep = SleepLaunch::prepare(spec, execution, Some(&socket))?;
+    qemu_args.extend_from_slice(sleep.args());
+    if takes_wake_request(spec.arch)
+    {
+        step(&format!(
+            "The guest can sleep; wake it with:\n    cargo xtask wake {}",
+            socket.display()
+        ));
+    }
+    else
+    {
+        step("The guest can sleep; an interrupt it armed, such as the RTC's alarm, wakes it");
+    }
+    Ok((sleep, sockets))
 }
 
 /// How QEMU's serial output reaches the host terminal.

@@ -155,24 +155,25 @@ not a scan of every entry.
    every park it does not refuse as cancelled: a sleep never fails for room, and a timed wait never
    times out before its deadline.
 
-5. **Each CPU expires its own list and retries its own carry queue.** Every CPU's `timer_tick`
-   calls `sleep_check_wakeups` on its own list, before it takes its scheduler lock. A CPU stuck in
-   an interrupt-disabled critical section, or halted, delays the expiry of the entries on its own
-   list and the retries of the threads in its own carry queue, which can hold a park another CPU
-   popped and merged there (invariant 6). Another CPU's tick takes some locks with a blocking
-   acquisition, and while the stuck or halted CPU holds one of them that tick spins on it, with
-   interrupts masked, and stops: every expiry, retry and wake that CPU's tick owes waits, not only
-   the one that needs the lock. Those locks are the CPU's own sleep-list lock (the pop); an expired
-   thread's `sched_lock` (the cancel's holds, and each try of `ipc::lock_bound_source_bounded`);
-   the source lock of the carried expiry the retry round waits for (`ipc::lock_bound_source`); a
-   woken thread's `sched_lock` and the run-queue lock of the CPU the wake links it on, which can be
-   any CPU (`enqueue_and_wake`); the CPU's own run-queue lock and its running thread's
-   `sched_lock` (the tick's accounting); the kernel log's binding lock, its reader's notification
-   lock and the lock of a wait set holding that notification, with the woken reader's locks above
-   (`klog::tick`), and, on the bootstrap CPU, the log's lock and the console's (its stall check);
-   and, when the tick reschedules, the run-queue locks and the tag pool's lock `schedule()` takes.
-   A source lock the stuck CPU holds otherwise fails only the tries on that source, so the parks on
-   it stay carried, the one a retry round waits for stopping its CPU's tick as above.
+5. **Each CPU expires its own list and retries its own carry queue.** Every CPU's `timer_tick` calls
+   `sleep_check_wakeups` on its own list, before it takes its scheduler lock. A CPU stuck in an
+   interrupt-disabled critical section, or halted, delays the expiry of the entries on its own list
+   and the retries of the threads in its own carry queue, which can hold a park another CPU popped
+   and merged there (invariant 6). Another CPU's tick takes some locks with a blocking acquisition,
+   and while the stuck or halted CPU holds one of them that tick spins on it, with interrupts
+   masked, and stops: every expiry, retry and wake that CPU's tick owes waits, not only the one that
+   needs the lock. Those locks are the CPU's own sleep-list lock (the pop); an expired thread's
+   `sched_lock` (the cancel's holds, and each try of `ipc::lock_bound_source_bounded`); the source
+   lock of the carried expiry the retry round waits for (`ipc::lock_bound_source`); a woken thread's
+   `sched_lock` and the run-queue lock of the CPU the wake links it on, which can be any CPU
+   (`enqueue_and_wake`); the CPU's own run-queue lock and its running thread's `sched_lock` (the
+   tick's accounting); the kernel log's binding lock, its reader's notification lock and the lock of
+   a wait set holding that notification, with the woken reader's locks above
+   (`klog::signal_pending`); the log's lock and the console's (the log's stall check, when it finds
+   a stall); and, when the tick reschedules, the run-queue locks and the tag pool's lock
+   `schedule()` takes. A source lock the stuck CPU holds otherwise fails only the tries on that
+   source, so the parks on it stay carried, the one a retry round waits for stopping its CPU's tick
+   as above.
 
 6. **Snapshot-then-claim arbitration.** A CPU's tick retries its carried expiries (below), then pops
    the entries of its list whose deadline has passed, up to its batch, under its list's lock,

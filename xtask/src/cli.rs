@@ -71,6 +71,12 @@ subcommands! {
         /// N unattended boots, each classified by its log.
         Run(RunArgs),
 
+        /// Wake the sleeping guest of an interactive `run --suspend`, over the
+        /// socket that launch prints. `x86_64` only: QEMU's riscv64 machine
+        /// wakes on an interrupt its guest armed, never on a request of the
+        /// host's.
+        Wake(WakeArgs),
+
         /// Remove the sysroot, the symbols store and the disk images (and with
         /// `--all` cargo's target/).
         Clean(CleanArgs),
@@ -291,6 +297,7 @@ impl CliCommand
             // A run that verifies admits itself as a kani run.
             Self::Kani(_)
             | Self::Run(_)
+            | Self::Wake(_)
             | Self::Cells(_)
             | Self::KtestTiming(_)
             | Self::BenchCheck(_)
@@ -714,6 +721,15 @@ args! {
         /// functions. A svctest boot needs them (docs/testing.md § Gating).
         #[arg(long)]
         pub test_devices: bool,
+
+        /// Launch a machine that can sleep (docs/power-management.md). On
+        /// `x86_64` the firmware tables offer S3, and the interactive boot
+        /// prints the `cargo xtask wake` command that wakes the guest. On
+        /// riscv64 the machine boots on its own device tree with the node that
+        /// has OpenSBI offer System Suspend, and an interrupt the guest armed,
+        /// such as the RTC's alarm, wakes it.
+        #[arg(long)]
+        pub suspend: bool,
 
         /// Count instructions: run the machine on single-threaded TCG with
         /// QEMU's `-icount shift=0,sleep=on,align=off`, so the guest's clock
@@ -1167,6 +1183,21 @@ value_enum! {
         Signed,
         /// No request adds a root.
         Closed,
+    }
+}
+
+// ── Wake ──────────────────────────────────────────────────────────────────────
+
+args! {
+    pub struct WakeArgs
+    {
+        /// The QMP socket `run --suspend` printed.
+        #[arg(value_name = "SOCKET")]
+        pub socket: PathBuf,
+
+        /// Seconds to wait for the guest to be asleep.
+        #[arg(long, value_name = "SECONDS", default_value = "10")]
+        pub timeout: u64,
     }
 }
 

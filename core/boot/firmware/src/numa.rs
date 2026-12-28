@@ -639,6 +639,46 @@ mod tests
 
     use super::*;
 
+    // Defect caught: a build that takes a node more than the protocol holds,
+    // or refuses the number it holds.
+    #[test]
+    fn a_domain_past_the_most_nodes_is_refused_wherever_the_domains_start()
+    {
+        let none = |_: u32, _: u32| -> Option<u8> { None };
+        for base in 0..=u32::from(u8::MAX)
+        {
+            let mut cpus = [0u32; MAX_NUMA_NODES + 1];
+            for (cpu, domain) in cpus.iter_mut().zip(base..)
+            {
+                *cpu = domain;
+            }
+            let (exact, _) = cpus.split_at_mut(MAX_NUMA_NODES);
+            assert_eq!(
+                build(exact, &mut [], none, &mut []),
+                Ok(Built {
+                    node_count: u32::try_from(MAX_NUMA_NODES).unwrap(),
+                    range_count: 0,
+                    distances: false,
+                })
+            );
+            assert!(
+                exact
+                    .iter()
+                    .copied()
+                    .eq(0..u32::try_from(MAX_NUMA_NODES).unwrap())
+            );
+
+            for (cpu, domain) in cpus.iter_mut().zip(base..)
+            {
+                *cpu = domain;
+            }
+            assert_eq!(
+                build(&mut cpus, &mut [], none, &mut []),
+                Err(Refusal::TooManyNodes)
+            );
+        }
+    }
+
     /// A synthetic SDT: `signature`, the length field over `body`, then `body` after the
     /// 36-byte header.
     fn sdt(signature: [u8; 4], body: &[u8]) -> Vec<u8>

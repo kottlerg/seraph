@@ -158,8 +158,7 @@ pub unsafe fn check_transfer_ref_limits(cs: &CSpace, handles: &[u64]) -> Result<
 ///
 /// # Errors
 ///
-/// `InvalidCapability` when the handle names no live capability,
-/// `InvalidState` while a revoke rooted at the source is in flight, and
+/// `InvalidCapability` when the handle names no live capability, and
 /// `QuotaExceeded` at the reference ceiling with [`MoveKind::Holder`]. Both
 /// slots and the object's reference count are then as they were, and the
 /// permit is given back.

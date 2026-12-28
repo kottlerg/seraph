@@ -15,9 +15,8 @@
 //! is a `Blocked` thread referenced only by the IPC object it parked on, invisible
 //! to a `current`-only dump. Object teardown walks them ([`for_each`]) to find
 //! and stop every thread bound to a dying `CSpace` or `AddressSpace`
-//! (`sched::stop_bound_batch`), and to withdraw a dying `IoPort`'s
-//! bindings and free a dying `CSpace`'s port-binding tables
-//! (`cap::ioport_bindings`). The address-space hold and release walk them
+//! (`sched::stop_bound_batch`), and to free a dying `CSpace`'s port-binding
+//! tables (`cap::ioport_bindings`). The address-space hold and release walk them
 //! ([`for_each`]) to find every thread of the held space.
 //!
 //! The list locks sit above every IPC-source, sleep-list, `sched_lock`, and
@@ -142,8 +141,7 @@ pub enum Visit
     Passed,
     /// The visit acted on the thread: a park's cancel and a commit under its
     /// `sched_lock` and the lock of the CPU it resides on, a hold's stop or
-    /// start under the same two locks, or the rebuild or free of its
-    /// port-binding table; [`VISIT_ACTED_COST`] units.
+    /// start under the same two locks, or the free of its port-binding table; [`VISIT_ACTED_COST`] units.
     Acted,
 }
 
@@ -151,7 +149,7 @@ pub enum Visit
 /// holds (and, in a syscall, opens an `interrupt_window`): 64 threads passed
 /// or lists taken, or 8 threads acted on. The live threads
 /// are as many as their creators made, and a visit costs at most a park's
-/// cancel and a commit under two locks or a port-binding bitmap's rebuild, so
+/// cancel and a commit under two locks or the free of a port-binding table, so
 /// each hold, and each stretch with interrupts masked, is one such batch.
 pub const REGISTRY_BATCH_COST: u32 = 64;
 
@@ -274,7 +272,7 @@ pub unsafe fn walk_batch(
 /// Walk the live-thread registry ([`walk_batch`]) to its end, with an
 /// `interrupt_window` between two batches, so the walk masks interrupts for
 /// one batch at a time whatever the number of live threads: the walk of an
-/// address-space hold or release and of an `IoPort` withdrawal.
+/// address-space hold or release.
 ///
 /// # Safety
 /// As for [`walk_batch`], and the caller may take interrupts.

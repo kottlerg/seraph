@@ -273,9 +273,7 @@ pub fn sys_irq_register(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 /// `Interrupt` cap; `InsufficientRights` when it lacks `RIGHTS_IRQ_MINT`;
 /// `QuotaExceeded` when no CPU a message can reach has a free slot;
 /// `OutOfMemory` when the caller's arena cannot fund the object, which a
-/// refill of its pool cures; `InvalidState` when the authority's slot is
-/// pinned by an in-flight revoke; and the error of a full
-/// `CSpace`.
+/// refill of its pool cures; and the error of a full `CSpace`.
 #[cfg(not(test))]
 pub fn sys_irq_msg_alloc(tf: UserFrame) -> Result<u64, SyscallError>
 {
@@ -544,7 +542,6 @@ pub fn sys_irq_remap(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 #[cfg(not(test))]
 pub fn sys_mmio_map(tf: UserFrame) -> Result<super::Progress, SyscallError>
 {
-    use crate::cap::mmio_mappings::Place;
     use crate::cap::object::{AddressSpaceObject, MmioObject};
     use crate::cap::slot::{AsRights, MmioRights};
     use crate::mm::PAGE_SIZE;
@@ -654,26 +651,11 @@ pub fn sys_mmio_map(tf: UserFrame) -> Result<super::Progress, SyscallError>
     // record is this call's until it returns.
     // SAFETY: `mmio_slot` pins the Mmio object for the whole call.
     let mmio = unsafe { &*mmio_obj };
-    let place = Place {
-        aso: NonNull::new(aso_raw).ok_or(SyscallError::InvalidCapability)?,
-        va: virt_base,
-    };
-    let maps_page = |old: Place| {
-        // SAFETY: the record under check keeps its reference on the address
-        // space object.
-        let aspace = unsafe { &*(*old.aso.as_ptr()).address_space };
-        // SAFETY: the range is one an earlier call validated for this region;
-        // no lock is held, and a syscall may open an interrupt window.
-        unsafe { aspace.maps_region_page(old.va, page_count, mmio_phys) }
-    };
-    let release = |aso: NonNull<AddressSpaceObject>| {
-        // SAFETY: the reference the record gave up; no lock is held, in syscall
-        // context.
-        unsafe { crate::cap::object::release_ref(aso.cast()) };
-    };
+    let space = NonNull::new(aso_raw).ok_or(SyscallError::InvalidCapability)?;
     // SAFETY: `as_slot` pins the address space object for the whole call, and
-    // `mmio_slot` pins this object; a syscall keeps its CPU until it returns.
-    let _recorded = unsafe { mmio.mappings.begin(place, maps_page, release) }?;
+    // `mmio_slot` pins this object; a syscall keeps its CPU until it returns,
+    // and holds no lock here.
+    let _recorded = unsafe { record_mapping(mmio, page_count, space, virt_base) }?;
 
     // Map the pages from `offset_pages` on, in the 2 MiB pieces of
     // `long_call::in_pieces`, each one `LeafPiece`, so that the leaves a piece
@@ -729,6 +711,46 @@ pub fn sys_mmio_map(tf: UserFrame) -> Result<super::Progress, SyscallError>
             tf.continue_call(&[(4, offset_pages.wrapping_add(done as u64))]),
         ),
     })
+}
+
+/// Record a mapping of the `pages` pages of `mmio` at `va` in the space of `aso`
+/// for as long as the result lives, giving up the record of a mapping with no page left when all
+/// are taken ([`MmioMappings::begin`]).
+///
+/// # Errors
+/// `QuotaExceeded`, as `begin` says.
+///
+/// # Safety
+/// The caller pins `mmio` and the object at `aso`, holds no lock, may open an
+/// interrupt window, and keeps its CPU until it drops the result.
+///
+/// [`MmioMappings::begin`]: crate::cap::mmio_mappings::MmioMappings::begin
+#[cfg(not(test))]
+unsafe fn record_mapping(
+    mmio: &crate::cap::object::MmioObject,
+    pages: usize,
+    aso: core::ptr::NonNull<crate::cap::object::AddressSpaceObject>,
+    va: u64,
+) -> Result<crate::cap::mmio_mappings::InFlight<'_>, SyscallError>
+{
+    use crate::cap::mmio_mappings::Place;
+
+    let maps_page = |old: Place| {
+        // SAFETY: the record under check keeps its reference on the address
+        // space object.
+        let old_aso = unsafe { old.aso.as_ref() };
+        // SAFETY: an `AddressSpaceObject` keeps its address space for its life.
+        let aspace = unsafe { &*old_aso.address_space };
+        // SAFETY: the range is one an earlier call validated for this region;
+        // no lock is held, and an interrupt window may open (contract).
+        unsafe { aspace.maps_region_page(old.va, pages, mmio.base) }
+    };
+    let release = |aso: core::ptr::NonNull<crate::cap::object::AddressSpaceObject>| {
+        // SAFETY: the reference the record gave up; no lock is held (contract).
+        unsafe { crate::cap::object::release_ref(aso.cast()) };
+    };
+    // SAFETY: the contract is `begin`'s own.
+    unsafe { mmio.mappings.begin(Place { aso, va }, maps_page, release) }
 }
 
 #[cfg(test)]

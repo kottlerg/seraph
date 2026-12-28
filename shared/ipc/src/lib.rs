@@ -868,10 +868,9 @@ impl IpcMessageBuilder
 /// caller has insufficient rights (`GRANT` missing on a cap-bearing call),
 /// a cap slot is stale or Null (`InvalidCapability`), a cap slot is
 /// repeated in the message or its label is `syscall_abi::FAULT_LABEL`, which
-/// only the kernel sends (`InvalidArgument`), a cap slot is pinned by an
-/// in-flight `SYS_CAP_REVOKE` or, transiently, another thread's call that
-/// carries the same Receive capability is ending its receives, which leaves the
-/// capability live (`InvalidState`), a cap's object has its reference count at
+/// only the kernel sends (`InvalidArgument`), transiently, another thread's
+/// call that carries the same Receive capability is ending its receives, which
+/// leaves the capability live (`InvalidState`), a cap's object has its reference count at
 /// its 2^30 ceiling (`QuotaExceeded`), no capability with the Receive right on
 /// the endpoint is left, at the call or while it was queued (`NoReceiver`), or
 /// the call is interrupted (`Interrupted`: the caller is stopped, or the server
@@ -1104,7 +1103,7 @@ pub unsafe fn ipc_try_recv(ep: u64, ipc_buf: *mut u64) -> Result<IpcMessage, i64
 /// all-or-nothing with the reply. An `Err` return consumes the pending
 /// reply either way: when a caller was claimed it has already been woken
 /// with the synthetic `IPC_REPLY_TRANSFER_FAILED` label (a reply cap slot
-/// stale, repeated, pinned by an in-flight revoke, naming an object at its reference
+/// stale, repeated, naming an object at its reference
 /// ceiling, or unacceptable to its `CSpace`), and when none was pending
 /// there is nothing to wake — in both cases the reply must not be retried.
 ///
@@ -1115,8 +1114,7 @@ pub unsafe fn ipc_try_recv(ep: u64, ipc_buf: *mut u64) -> Result<IpcMessage, i64
 /// # Errors
 /// Returns a negative `i64` error code: `InvalidCapability` (no pending
 /// reply target, or a reply cap slot is stale or Null), `InvalidArgument`
-/// (a cap slot repeated in the reply), `InvalidState` (a reply cap slot is
-/// pinned by an in-flight `SYS_CAP_REVOKE`), `QuotaExceeded` (the caller's `CSpace`
+/// (a cap slot repeated in the reply), `QuotaExceeded` (the caller's `CSpace`
 /// directory cannot accept the reply caps, or a reply cap's object has its reference
 /// count at its 2^30 ceiling), or `OutOfMemory` (the caller's `CSpace` slot pool cannot
 /// back them). The reply never blocks, so it never returns

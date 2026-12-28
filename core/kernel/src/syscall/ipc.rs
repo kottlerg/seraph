@@ -334,7 +334,7 @@ unsafe fn prevalidate_sender_caps(cs: *mut CSpace, handles: &[u64]) -> Result<bo
 ///
 /// # Errors
 /// `InvalidState` while another call that carries one of the capabilities ends
-/// its receives. Transient, as for a slot a revoke has pinned.
+/// its receives. Transient.
 ///
 /// # Safety
 /// `cspace` must be the running thread's bound, live `CSpace`, in syscall
@@ -533,8 +533,7 @@ unsafe fn transfer_in_one_hold(
 /// `src` names to the one `dst` names.
 ///
 /// All-or-nothing: if either `CSpace` is gone, any slot is
-/// null/invalid, repeated within the same message, pinned by a revoke in
-/// flight on it (`CapabilitySlot::pinned`), names
+/// null/invalid, repeated within the same message, names
 /// an object whose reference count is at `REF_COUNT_LIMIT` (`QuotaExceeded`),
 /// or the destination is full and cannot grow, returns an error and no caps
 /// are transferred. So does a call's message that carries a Receive capability
@@ -671,8 +670,8 @@ unsafe fn transfer_caps_between_threads(
 /// `dealloc_object(Thread)` can clear to null or free. The server found
 /// worst-case headroom before blocking, and a move that finds less, since other
 /// transfers into the same `CSpace` took it, grows the `CSpace`. On failure —
-/// reachable when that growth is refused, or when a source cap goes stale, is
-/// pinned by an in-flight revoke or is received through between the send and
+/// reachable when that growth is refused, or when a source cap goes stale or
+/// is received through between the send and
 /// this transfer, or its object reaches the reference ceiling meanwhile — the
 /// message is delivered without caps (the sender keeps them; the transfer fails
 /// atomically) rather than stranding the already-parked caller.
@@ -978,8 +977,8 @@ fn refuse_fault_label() -> Result<u64, SyscallError>
 ///
 /// If `cap_count` > 0, the endpoint cap must have `EpRights::GRANT`. Capabilities
 /// at the specified slots are moved from the caller's `CSpace` to the server's
-/// `CSpace` all-or-nothing with the message: doomed transfers (duplicate,
-/// stale, or slots pinned by an in-flight revoke) are rejected before blocking; a refusal
+/// `CSpace` all-or-nothing with the message: doomed transfers (duplicate
+/// or stale slots) are rejected before blocking; a refusal
 /// that arises only after the caller has blocked degrades to delivery with zero caps (the
 /// caller keeps its capabilities).
 ///
@@ -1428,8 +1427,8 @@ pub fn sys_ipc_recv(tf: UserFrame) -> Result<u64, SyscallError>
         //
         // Transfer caps from caller to server (if any). The pre-allocation
         // above makes a destination OOM unlikely but does not reserve the
-        // headroom. A failure here (a source cap gone stale, pinned by an
-        // in-flight revoke or received through since the call, a cap's object at
+        // headroom. A failure here (a source cap gone stale or
+        // received through since the call, a cap's object at
         // the reference ceiling, or a destination OOM) is post-commit —
         // endpoint_recv already dequeued the sender and rebound it
         // BlockedOnReply — so the message MUST still be delivered: degrade to
@@ -2215,8 +2214,8 @@ unsafe fn reply_to_call(
 /// # Errors
 /// [`stage_reply_payload`]'s; and the transfer's: `InvalidCapability` for a
 /// caller `CSpace` the registry no longer resolves, that `CSpace`'s error when
-/// it is full and cannot grow, or a source cap's when it goes stale or gains
-/// an in-flight pin between the pre-validation and the transfer. Each is
+/// it is full and cannot grow, or a source cap's when it goes stale
+/// between the pre-validation and the transfer. Each is
 /// post-claim: the caller still takes a deposit ([`reply_to_call`]).
 ///
 /// # Safety
@@ -2275,7 +2274,7 @@ unsafe fn stage_call_reply(
 ///
 /// Capabilities move from the server's `CSpace` to the caller's `CSpace`
 /// all-or-nothing with the reply; a transfer refused after the caller was
-/// claimed (a reply slot stale, repeated, or pinned by an in-flight revoke)
+/// claimed (a reply slot stale or repeated)
 /// wakes the caller with the synthetic
 /// `IPC_REPLY_TRANSFER_FAILED` label and returns the error to the server. No
 /// GRANT right check: the server is trusted by virtue of holding RECEIVE on the

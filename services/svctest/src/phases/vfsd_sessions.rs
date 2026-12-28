@@ -429,7 +429,7 @@ fn grants(cap: u64) -> bool
 /// End `session` as its minter does: revoke the parent, then `END_SESSION`.
 fn end(minter: u64, session: &Session, what: &str)
 {
-    syscall::cap_revoke(session.parent)
+    syscall::cap_revoke_all(session.parent)
         .unwrap_or_else(|e| panic!("{what}: revoking the parent failed ({e})"));
     minter_call(
         minter,
@@ -585,7 +585,7 @@ fn open_end_phase(caps: &Caps)
     let probe = syscall::cap_derive(session.original, syscall::RIGHTS_EP_SEND)
         .unwrap_or_else(|e| panic!("{phase}: deriving a SEND from the original failed ({e})"));
 
-    syscall::cap_revoke(session.parent)
+    syscall::cap_revoke_all(session.parent)
         .unwrap_or_else(|e| panic!("{phase}: revoking the parent failed ({e})"));
     for (root, shown) in [(local, "/data root"), (anchor, "/system anchor root")]
     {
@@ -955,7 +955,7 @@ fn driver_caps_phase(caps: &Caps)
         "{phase}: a second driver's endpoint charged the session's node again"
     );
 
-    syscall::cap_revoke(session.parent)
+    syscall::cap_revoke_all(session.parent)
         .unwrap_or_else(|e| panic!("{phase}: revoking the parent failed ({e})"));
     for (cap, shown) in roots
     {
@@ -1074,7 +1074,7 @@ fn receive_revoked_phase(caps: &Caps)
     // The thread that watches the drivers, and one for each set of sessions.
     let before = settled_waits(&threads, |waiting| waiting >= 2, phase);
 
-    syscall::cap_revoke(kept)
+    syscall::cap_revoke_all(kept)
         .unwrap_or_else(|e| panic!("{phase}: revoking the receive side failed ({e})"));
     let (publish, published) = std::sync::mpsc::channel();
     let caller = std::thread::spawn(move || {

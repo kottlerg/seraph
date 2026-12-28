@@ -891,7 +891,7 @@ pub fn irq_msg_exhaustion_and_reuse(ctx: &TestContext) -> TestResult
         {
             return Err("hw::irq_msg_exhaustion_and_reuse: minted past exhaustion");
         }
-        syscall::cap_revoke(authority)
+        syscall::cap_revoke_all(authority)
             .map_err(|_| "hw::irq_msg_exhaustion_and_reuse: cap_revoke failed")?;
         if syscall::cap_info(probe, CAP_INFO_IRQ_MSG_DATA)
             != Err(SyscallError::InvalidCapability as i64)
@@ -907,7 +907,7 @@ pub fn irq_msg_exhaustion_and_reuse(ctx: &TestContext) -> TestResult
     {
         syscall::cap_delete(line).ok();
     }
-    syscall::cap_revoke(authority).ok();
+    syscall::cap_revoke_all(authority).ok();
     syscall::cap_delete(authority).ok();
     result
 }
@@ -1117,7 +1117,7 @@ pub fn irq_msg_every_slot_one_notification(ctx: &TestContext) -> TestResult
     let authority = msg_authority(ctx);
     let result = authority.and_then(|authority| {
         let probed = every_slot_probe(ctx, authority, memory);
-        syscall::cap_revoke(authority).ok();
+        syscall::cap_revoke_all(authority).ok();
         syscall::cap_delete(authority).ok();
         probed
     });
@@ -1152,7 +1152,7 @@ fn every_slot_probe(ctx: &TestContext, authority: u64, memory: u64) -> TestResul
     {
         return Err("hw::irq_msg_every_slot_one_notification: freed with bindings naming it");
     }
-    syscall::cap_revoke(authority)
+    syscall::cap_revoke_all(authority)
         .map_err(|_| "hw::irq_msg_every_slot_one_notification: cap_revoke failed")?;
     if sole(memory)? != 1
     {

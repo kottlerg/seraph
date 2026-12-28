@@ -19,7 +19,7 @@
 use syscall::{
     cap_bind_death, cap_copy, cap_create_aspace, cap_create_cspace, cap_create_endpoint,
     cap_create_notification, cap_delete, cap_derive, cap_derive_badge, cap_info, cap_move,
-    cap_revoke, endpoint_badge, endpoint_identify, event_queue_create, event_try_recv,
+    cap_revoke_all, endpoint_badge, endpoint_identify, event_queue_create, event_try_recv,
     notification_send, notification_wait, pool_donate,
 };
 use syscall_abi::{CSPACE_IPC_RECV_RESERVE, SyscallError};
@@ -123,7 +123,7 @@ pub fn anchored_create_links_under_anchor(ctx: &TestContext) -> TestResult
         return Err("anchored: the copies did not land in the other CSpace");
     }
 
-    cap_revoke(root).map_err(|_| "anchored: revoke root failed")?;
+    cap_revoke_all(root).map_err(|_| "anchored: revoke root failed")?;
 
     let gone = SyscallError::InvalidCapability as i64;
     if rights_of(anchor) != Err(gone) || rights_of(ep) != Err(gone) || rights_of(ntf) != Err(gone)
@@ -431,7 +431,7 @@ pub fn revoke_invalidates(ctx: &TestContext) -> TestResult
         cap_derive(sig, RIGHTS_NOTIFY).map_err(|_| "cap_derive for revoke test failed")?;
 
     // Revoke all descendants of sig (derived is now invalid).
-    cap_revoke(sig).map_err(|_| "cap_revoke failed")?;
+    cap_revoke_all(sig).map_err(|_| "cap_revoke failed")?;
 
     // Derived cap must now fail.
     let err = notification_send(derived, 0x1);
@@ -489,7 +489,7 @@ pub fn delete_intermediate_keeps_grandchildren_revocable(ctx: &TestContext) -> T
             )?;
         }
 
-        cap_revoke(sig).map_err(|_| "delete_intermediate: cap_revoke(sig) failed")?;
+        cap_revoke_all(sig).map_err(|_| "delete_intermediate: cap_revoke_all(sig) failed")?;
         for probe in probes.iter().flatten()
         {
             if notification_send(*probe, 0x1).is_ok()
@@ -502,7 +502,7 @@ pub fn delete_intermediate_keeps_grandchildren_revocable(ctx: &TestContext) -> T
     let result = body();
     if result.is_err()
     {
-        cap_revoke(sig).ok();
+        cap_revoke_all(sig).ok();
     }
     cap_delete(sig).map_err(|_| "delete_intermediate: cap_delete(sig) failed")?;
     result?;
@@ -562,7 +562,7 @@ pub fn revoke_large_subtree(ctx: &TestContext) -> TestResult
     {
         notification_send(*probe, 0x1).map_err(|_| "wide probe unusable before revoke")?;
     }
-    cap_revoke(sig).map_err(|_| "cap_revoke (wide) failed")?;
+    cap_revoke_all(sig).map_err(|_| "cap_revoke (wide) failed")?;
     for probe in probes.iter().flatten()
     {
         if notification_send(*probe, 0x1).is_ok()
@@ -583,7 +583,7 @@ pub fn revoke_large_subtree(ctx: &TestContext) -> TestResult
         }
     }
     let mid = mid.ok_or("deep chain built no midpoint")?;
-    cap_revoke(sig).map_err(|_| "cap_revoke (deep) failed")?;
+    cap_revoke_all(sig).map_err(|_| "cap_revoke (deep) failed")?;
     if notification_send(mid, 0x1).is_ok() || notification_send(cur, 0x1).is_ok()
     {
         return Err("derived cap still usable after deep batched revoke");
@@ -606,7 +606,7 @@ pub fn revoke_large_subtree(ctx: &TestContext) -> TestResult
         }
     }
     let bushy_probe = bushy_probe.ok_or("bushy tree built no probe")?;
-    cap_revoke(sig).map_err(|_| "cap_revoke (bushy) failed")?;
+    cap_revoke_all(sig).map_err(|_| "cap_revoke (bushy) failed")?;
     if notification_send(bushy_probe, 0x1).is_ok()
     {
         return Err("grandchild cap still usable after bushy batched revoke");
@@ -684,7 +684,7 @@ pub fn move_large_subtree(ctx: &TestContext) -> TestResult
     // The deleted probe's child takes its place in the moved slot's list.
     cap_delete(mid).map_err(|_| "cap_delete (mid probe) failed")?;
     notification_send(grandchild, 0x1).map_err(|_| "grandchild unusable before revoke")?;
-    cap_revoke(moved).map_err(|_| "cap_revoke (moved) failed")?;
+    cap_revoke_all(moved).map_err(|_| "cap_revoke (moved) failed")?;
     for cap in [head, tail, grandchild]
     {
         if notification_send(cap, 0x1).is_ok()
@@ -726,7 +726,7 @@ pub fn revoke_spares_a_siblings_descendants(ctx: &TestContext) -> TestResult
 
     // Everything below hangs off `root`, so its revoke cleans up a failure.
     let result = middle_child_deleted(root).and_then(|()| middle_child_moved(ctx, root));
-    let cleared = cap_revoke(root).map_err(|_| "revoke_spares: cap_revoke(root) failed");
+    let cleared = cap_revoke_all(root).map_err(|_| "revoke_spares: cap_revoke_all(root) failed");
     cap_delete(root).map_err(|_| "revoke_spares: cap_delete(root) failed")?;
     result?;
     cleared?;
@@ -784,7 +784,7 @@ fn middle_child_deleted(root: u64) -> TestResult
     cap_delete(middle.top).map_err(|_| "revoke_spares: cap_delete(middle) failed")?;
     for side in [&left, &right]
     {
-        cap_revoke(side.top).map_err(|_| "revoke_spares: cap_revoke(neighbour) failed")?;
+        cap_revoke_all(side.top).map_err(|_| "revoke_spares: cap_revoke_all(neighbour) failed")?;
         if !none_usable(&side.below)
         {
             return Err("revoke_spares: a neighbour's child survived its revoke");
@@ -798,7 +798,7 @@ fn middle_child_deleted(root: u64) -> TestResult
     {
         return Err("revoke_spares: a revoke took its own root");
     }
-    cap_revoke(root).map_err(|_| "revoke_spares: cap_revoke(root) failed")?;
+    cap_revoke_all(root).map_err(|_| "revoke_spares: cap_revoke_all(root) failed")?;
     if !none_usable(&middle.below) || !none_usable(&[left.top, right.top])
     {
         return Err("revoke_spares: a child of the root survived the root's revoke");
@@ -815,7 +815,7 @@ fn middle_child_moved(ctx: &TestContext, root: u64) -> TestResult
         Branch::derive(root)?,
     ];
     let moved = cap_move(middle.top, ctx.cspace_cap).map_err(|_| "revoke_spares: move failed")?;
-    cap_revoke(moved).map_err(|_| "revoke_spares: cap_revoke(moved) failed")?;
+    cap_revoke_all(moved).map_err(|_| "revoke_spares: cap_revoke_all(moved) failed")?;
     if !none_usable(&middle.below)
     {
         return Err("revoke_spares: a moved capability's child survived its revoke");
@@ -824,7 +824,7 @@ fn middle_child_moved(ctx: &TestContext, root: u64) -> TestResult
     {
         return Err("revoke_spares: a moved capability's revoke took a neighbour's child");
     }
-    cap_revoke(root).map_err(|_| "revoke_spares: cap_revoke(root) failed")?;
+    cap_revoke_all(root).map_err(|_| "revoke_spares: cap_revoke_all(root) failed")?;
     if !none_usable(&[moved]) || !none_usable(&left.below) || !none_usable(&right.below)
     {
         return Err("revoke_spares: a descendant of the root survived the root's revoke");
@@ -1089,7 +1089,7 @@ pub fn revoke_null_slot_err(ctx: &TestContext) -> TestResult
     cap_delete(sig).map_err(|_| "cap_delete failed")?;
 
     // Slot is now null; revoke must fail.
-    let err = cap_revoke(sig);
+    let err = cap_revoke_all(sig);
     if err.is_ok()
     {
         return Err("cap_revoke on null slot should fail");
@@ -1537,7 +1537,7 @@ pub fn cspace_teardown_multibatch(ctx: &TestContext) -> TestResult
 
     // The ancestor's revoke must be clean: a dangling link left by the
     // drain would surface as InvalidState (dead-link truncation).
-    cap_revoke(ep).map_err(|_| "teardown_batch: cap_revoke(ep) failed after teardown")?;
+    cap_revoke_all(ep).map_err(|_| "teardown_batch: cap_revoke_all(ep) failed after teardown")?;
     // And the endpoint itself must still be intact.
     let probe = cap_derive(ep, syscall_abi::RIGHTS_EP_SEND)
         .map_err(|_| "teardown_batch: endpoint unusable after teardown")?;
@@ -1586,7 +1586,7 @@ pub fn cspace_teardown_keeps_children_revocable(ctx: &TestContext) -> TestResult
         notification_send(c_here, 0x1)
             .map_err(|_| "teardown_revocable: C unusable after its parent's CSpace teardown")?;
 
-        cap_revoke(a).map_err(|_| "teardown_revocable: cap_revoke(A) failed")?;
+        cap_revoke_all(a).map_err(|_| "teardown_revocable: cap_revoke_all(A) failed")?;
         match notification_send(c_here, 0x1)
         {
             Ok(()) => return Err("teardown_revocable: C survived A's revoke after B's teardown"),
@@ -1612,7 +1612,7 @@ pub fn cspace_teardown_keeps_children_revocable(ctx: &TestContext) -> TestResult
         {
             cap_delete(c).ok();
         }
-        cap_revoke(a).ok();
+        cap_revoke_all(a).ok();
         cap_delete(cs2).ok();
     }
     cap_delete(cs3).map_err(|_| "teardown_revocable: cap_delete(third CSpace) failed")?;
@@ -1683,7 +1683,7 @@ pub fn cspace_teardown_reverse_chain_stays_revocable(ctx: &TestContext) -> TestR
 
         // The second CSpace's last capability: its teardown drains the chain.
         cap_delete(cs2).map_err(|_| "reverse_chain: cap_delete(second CSpace) failed")?;
-        cap_revoke(a).map_err(|_| "reverse_chain: cap_revoke(A) failed")?;
+        cap_revoke_all(a).map_err(|_| "reverse_chain: cap_revoke_all(A) failed")?;
         let used3_after = cap_info(cs3, syscall_abi::CAP_INFO_CSPACE_USED)
             .map_err(|_| "reverse_chain: cap_info(third USED after) failed")?;
         if used3_after != 0
@@ -1695,7 +1695,7 @@ pub fn cspace_teardown_reverse_chain_stays_revocable(ctx: &TestContext) -> TestR
     let result = body();
     if result.is_err()
     {
-        cap_revoke(a).ok();
+        cap_revoke_all(a).ok();
         cap_delete(cs2).ok();
     }
     cap_delete(cs3).map_err(|_| "reverse_chain: cap_delete(third CSpace) failed")?;

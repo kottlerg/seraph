@@ -1145,8 +1145,8 @@ pub enum SyscallError
     /// blocked syscall. `SYS_ASPACE_HOLD` also returns it when a hold of
     /// its caller's own space reaches the caller while it waits (the hold it
     /// asked for is undone).
-    /// `SYS_CAP_REVOKE` also returns it at its liveness backstop, and its entry
-    /// in core/kernel/docs/syscalls.md gives the state the backstop leaves.
+    /// `SYS_CAP_REVOKE` also returns it while it has more to do, and the caller
+    /// makes the call again (core/kernel/docs/syscalls.md).
     Interrupted = -16,
     /// A structural per-object ceiling was reached (e.g. a `CSpace`'s
     /// directory is full, or the object a new capability or a retype would
@@ -1424,8 +1424,8 @@ const _: () = assert!(
 /// when `SYS_IPC_REPLY` cannot deliver the server's reply intact: rejected
 /// before delivery (caller's `CSpace` cannot accept reply caps, server
 /// cap-slot lookup failed, malformed IPC buffer), or the reply-cap transfer
-/// refused after the caller was claimed (a reply cap slot went stale, was
-/// repeated, or is pinned by an in-flight `SYS_CAP_REVOKE`) — in the latter case this
+/// refused after the caller was claimed (a reply cap slot went stale or was
+/// repeated) — in the latter case this
 /// label replaces the already-staged reply. The caller un-parks with this label so it can
 /// surface a graceful failure instead of dead-locking. Reserved by the kernel; servers
 /// must not produce this label themselves.

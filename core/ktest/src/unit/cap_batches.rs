@@ -24,7 +24,7 @@
 
 use syscall::{
     cap_copy, cap_create_aspace, cap_create_cspace, cap_create_notification, cap_derive, cap_info,
-    cap_move, cap_revoke, mmio_map,
+    cap_move, cap_revoke_all, mmio_map,
 };
 use syscall_abi::{CAP_INFO_CSPACE_USED, CSPACE_IPC_RECV_RESERVE, RIGHTS_ALL, cap_handle_index};
 
@@ -190,7 +190,7 @@ impl DrainStart
         }
         if let Some(mark) = self.marks.get(self.spent)
         {
-            cap_revoke(mark.0).map_err(|_| "cap_batches::drain: revoke a mark failed")?;
+            cap_revoke_all(mark.0).map_err(|_| "cap_batches::drain: revoke a mark failed")?;
             self.drained = !sole(mark.0)?;
             self.spent = self.spent.saturating_add(1);
         }
@@ -327,7 +327,7 @@ pub fn cspace_drain_takes_interrupts(ctx: &TestContext) -> TestResult
         }
         syscall::notification_send(survivor.0, 1)
             .map_err(|_| "cap_batches::drain: the survivor went with the CSpace")?;
-        cap_revoke(root.0).map_err(|_| "cap_batches::drain: revoke the root failed")?;
+        cap_revoke_all(root.0).map_err(|_| "cap_batches::drain: revoke the root failed")?;
         if syscall::notification_send(survivor.0, 1).is_ok()
         {
             return Err("cap_batches::drain: the survivor left the reach of the root's revoke");

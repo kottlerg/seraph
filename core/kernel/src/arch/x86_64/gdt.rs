@@ -802,7 +802,7 @@ unsafe fn refresh_bitmap(bitmap: &mut [u8; IOPB_SIZE], held: &mut u64, src: &Thr
 ///
 /// Called after a thread's bitmap changed while it may be running on another
 /// CPU: an `IoPort` binding withdrawn
-/// (`cap::ioport_bindings::withdraw_everywhere`), or a `SYS_IOPORT_BIND` of a
+/// (`cap::ioport_bindings::withdraw`), or a `SYS_IOPORT_BIND` of a
 /// thread other than the caller. Sets every CPU's
 /// `iopb_offset` to [`IOPB_OFFSET_INVALID`], so the next port access on each
 /// raises `#GP`, whose handler reloads the running thread's current bitmap

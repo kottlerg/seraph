@@ -526,7 +526,7 @@ impl CSpace
     /// host-test heap path); call [`Self::set_kobj`] to switch to a retype
     /// pool.
     ///
-    /// The fields are written in place, one by one, so the `CSpace` (2104 B,
+    /// The fields are written in place, one by one, so the `CSpace` (2312 B,
     /// 2 KiB of it the 256 level-one directory pointers) is never built on
     /// the caller's stack, and the callers' frames stay within the riscv64
     /// kernel frame bound (docs/coding-standards.md § Kernel Stack Frames).
@@ -591,7 +591,7 @@ impl CSpace
     #[cfg(test)]
     #[expect(
         clippy::large_stack_frames,
-        reason = "the returned `CSpace` (2104 B) and the `MaybeUninit` it is built in, on the \
+        reason = "the returned `CSpace` (2312 B) and the `MaybeUninit` it is built in, on the \
                   host test thread's stack; the kernel builds a `CSpace` only in place"
     )]
     pub fn new(id: CSpaceId) -> Self

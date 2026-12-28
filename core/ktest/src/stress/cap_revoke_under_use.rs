@@ -17,7 +17,7 @@
 //! that the pin was released when the revoke completed.
 
 use syscall::{
-    cap_copy, cap_create_notification, cap_delete, cap_derive, cap_revoke, notification_send,
+    cap_copy, cap_create_notification, cap_delete, cap_derive, cap_revoke_all, notification_send,
     notification_wait, thread_exit,
 };
 
@@ -106,7 +106,7 @@ pub fn run(ctx: &TestContext) -> TestResult
                 "cap_revoke_under_use: a child never started sending",
             )
         })
-        .and_then(|()| cap_revoke(root).map_err(|_| "cap_revoke_under_use: cap_revoke failed"));
+        .and_then(|()| cap_revoke_all(root).map_err(|_| "cap_revoke_under_use: cap_revoke failed"));
     if let Err(e) = revoked
     {
         // Senders whose caps were not revoked loop forever; delete them so

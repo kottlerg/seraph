@@ -75,7 +75,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use ipc::IpcMessage;
 use syscall::{
-    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, cap_revoke,
+    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, cap_revoke_all,
     notification_send, notification_wait, notification_wait_timeout, system_info, thread_exit,
     thread_set_affinity, thread_sleep, thread_yield,
 };
@@ -486,7 +486,7 @@ fn teardown(fx: &mut Fixture) -> TestResult
     {
         if *ep != 0
         {
-            let _ = cap_revoke(*ep);
+            let _ = cap_revoke_all(*ep);
             released &= cap_delete(*ep).is_ok();
             *ep = 0;
         }
@@ -894,7 +894,7 @@ fn stress_round(ctx: &TestContext, fx: &mut Fixture, removal: Removal) -> TestRe
         }
         Removal::Destroy =>
         {
-            cap_revoke(ep).map_err(|_| "ipc_receiver_order: cap_revoke endpoint failed")?;
+            cap_revoke_all(ep).map_err(|_| "ipc_receiver_order: cap_revoke endpoint failed")?;
             cap_delete(ep).map_err(|_| "ipc_receiver_order: cap_delete endpoint failed")?;
             if let Some(slot) = fx.eps.first_mut()
             {

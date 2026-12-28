@@ -296,10 +296,9 @@ impl IpcDelivery
 /// is `FAULT_LABEL`, which only the kernel sends, a cap slot repeated in one
 /// message, or `data_count > MSG_REGS_DATA_MAX` or `cap_count > 0` from a
 /// thread with no IPC buffer page), `InvalidAddress` (the
-/// IPC buffer page is unmapped), `InvalidState` (a cap slot is
-/// pinned by an in-flight `SYS_CAP_REVOKE`, or another thread's call that carries the
-/// same Receive capability is ending its receives), `QuotaExceeded` (a cap's object has
-/// its reference count at its 2^30 ceiling), `NoReceiver` (no capability with the Receive
+/// IPC buffer page is unmapped), `InvalidState` (another thread's call that
+/// carries the same Receive capability is ending its receives), `QuotaExceeded` (a cap's
+/// object has its reference count at its 2^30 ceiling), `NoReceiver` (no capability with the Receive
 /// right on the endpoint is left, at the call or while it was queued), or `Interrupted`
 /// (the call was cancelled while blocked, including by the receiver receiving again
 /// before it replied). A `data_count` above `MSG_DATA_WORDS_MAX` or a `cap_count` above
@@ -433,8 +432,7 @@ pub fn raw_ipc_recv_timeout(ep: u64, timeout_ms: u64) -> Result<IpcDelivery, i64
 /// a reply cap slot is stale or Null), `InvalidArgument` (a cap slot
 /// repeated in the reply, or `data_count > MSG_REGS_DATA_MAX` or
 /// `cap_count > 0` from a thread with no IPC buffer page), `InvalidAddress` (the
-/// IPC buffer page is unmapped), `InvalidState` (a reply cap slot
-/// is pinned by an in-flight `SYS_CAP_REVOKE`), `QuotaExceeded` (the caller's `CSpace` directory
+/// IPC buffer page is unmapped), `QuotaExceeded` (the caller's `CSpace` directory
 /// cannot accept the reply caps, or a reply cap's object has its reference
 /// count at its 2^30 ceiling), or `OutOfMemory` (the caller's `CSpace` slot
 /// pool cannot back them). The reply never blocks, so it never
@@ -684,9 +682,8 @@ pub fn cap_create_notification(memory_cap: u64) -> Result<u64, i64>
 /// # Errors
 /// As [`cap_create_endpoint`], and `InvalidCapability` if `anchor` is not a
 /// live Endpoint capability (a null handle, 0, is refused here, since the
-/// kernel reads it as no anchor and would insert a derivation root), or
-/// `InvalidState` if a revoke is in flight on it. A refused call carves nothing and
-/// inserts nothing.
+/// kernel reads it as no anchor and would insert a derivation root). A refused
+/// call carves nothing and inserts nothing.
 #[inline]
 pub fn cap_create_endpoint_anchored(memory_cap: u64, anchor: u64) -> Result<u64, i64>
 {
@@ -1120,8 +1117,7 @@ pub unsafe fn mem_protect(
 /// Returns a negative `i64` error code: `InvalidArgument` (`split_offset`
 /// not page-aligned, out of range, inside the cap's bump region, or another
 /// slot names the parent's object), `InvalidCapability` (also a parent a
-/// concurrent delete freed before the tail was inserted), `InvalidState` (a
-/// `cap_revoke` is in flight on the parent), `InsufficientRights` (cap lacks Map),
+/// concurrent delete freed before the tail was inserted), `InsufficientRights` (cap lacks Map),
 /// `OutOfMemory` (the caller's `CSpace` pool cannot back the tail's slot or its body,
 /// which comes from the pool's body arena; `syscall_abi::cspace_topup_pages`), or
 /// `QuotaExceeded` (`CSpace` directory structurally full).
@@ -1163,9 +1159,8 @@ pub fn memory_split(memory_cap: u64, split_offset: u64) -> Result<u64, i64>
 /// object, rights or ownership-flag mismatch, not contiguous, tail not
 /// virgin, or another slot names either object),
 /// `InvalidCapability` (also a cap a concurrent delete freed before the
-/// merge took the derivation lock),
-/// `InvalidState` (a `cap_revoke` is in flight on either cap), or `InsufficientRights`
-/// (either cap lacks Map).
+/// merge took the derivation lock), or `InsufficientRights` (either cap lacks
+/// Map).
 #[inline]
 pub fn memory_merge(parent_cap: u64, tail_cap: u64) -> Result<(), i64>
 {
@@ -1507,8 +1502,7 @@ pub fn raw_cap_derive(
 /// `QuotaExceeded` also means the object's reference count is at its 2^30
 /// ceiling. `InvalidCapability`
 /// also covers a source a concurrent delete, move, or revoke freed before the
-/// copy was linked; `InvalidState` means a `cap_revoke` is in flight on
-/// the source. A `dest_cspace_cap` of 0 is
+/// copy was linked. A `dest_cspace_cap` of 0 is
 /// refused here with `InvalidCapability`: the kernel reads it as the caller's
 /// own `CSpace`.
 #[inline]
@@ -1742,8 +1736,7 @@ pub fn cap_bind_sole_reference(cap: u64, event_queue_cap: u64, correlator: u64) 
 /// # Errors
 /// Returns a negative `i64` error code: `InvalidCapability` if the handle
 /// is out of range or carries a stale generation (deleting a Null slot
-/// succeeds); `InvalidState` if the slot names the caller's own thread or a
-/// `SYS_CAP_REVOKE` on it is in flight.
+/// succeeds); `InvalidState` if the slot names the caller's own thread.
 pub fn cap_delete(slot: u64) -> Result<(), i64>
 {
     // SAFETY: syscall2 issues raw syscall instruction; slot is cap index as u64;
@@ -1754,8 +1747,16 @@ pub fn cap_delete(slot: u64) -> Result<(), i64>
 
 /// Revoke all capabilities derived from a slot (`SYS_CAP_REVOKE`).
 ///
-/// Clears the entire descendant subtree; the root slot is preserved. A
-/// revoked capability that was an object's last reference tears the object
+/// Frees one batch of the capabilities below the slot (256), which itself
+/// stays, and returns `Interrupted` while there is more to do; the caller
+/// calls again, at once or between other work, until it gets `Ok`. By then
+/// every capability that was below the slot is gone, and so is every mapping
+/// and binding made through one. Until then others may still use and derive
+/// from the capabilities that are left, and each derive in the system removes
+/// more of them than it adds, so the calls end (`docs/capability-model.md`
+/// § Revocation). [`cap_revoke_all`] makes the calls.
+///
+/// A revoked capability that was an object's last reference tears the object
 /// down as [`cap_delete`] describes, including the cases in which the call
 /// never returns, and a revoked capability with the Receive right on an
 /// endpoint ends the endpoint's receives and queued calls when a delete of it
@@ -1764,53 +1765,40 @@ pub fn cap_delete(slot: u64) -> Result<(), i64>
 /// # Errors
 /// - `InvalidCapability` (-2) — the handle names no live slot, or its
 ///   generation is stale.
-/// - `InvalidState` (-15) — another revoke is already in flight on this slot, or the
-///   kernel found a corrupted derivation link (the revoke is incomplete).
-/// - `Interrupted` (-16) — the kernel's liveness backstop tripped: the
-///   subtree was larger than one call covers (about 10^6 nodes), or
-///   concurrent derivation kept extending it; everything revoked so far stays
-///   revoked, and a retry continues (see [`cap_revoke_all`]).
+/// - `InvalidState` (-15) — the kernel found a corrupted derivation link (the
+///   revoke is incomplete).
+/// - `Interrupted` (-16) — there is more to do. What was freed stays freed,
+///   and a further call goes on from there.
 pub fn cap_revoke(slot: u64) -> Result<(), i64>
 {
     // SAFETY: syscall2 issues raw syscall instruction; slot is cap index as u64;
-    // kernel validates slot and revokes entire descendant subtree.
+    // kernel validates slot and frees a batch of its descendant subtree.
     let ret = unsafe { syscall2(SYS_CAP_REVOKE, slot, 0) };
     if ret < 0 { Err(ret) } else { Ok(()) }
 }
 
-/// [`cap_revoke`], retried while the kernel reports `Interrupted` (the
-/// multi-batch liveness backstop), after a yield of the CPU, which also
-/// resets the thread's run count, so a caller under a run limit may revoke a
-/// subtree of any size — each retry continues clearing the surviving subtree,
-/// so the loop finishes on a fixed subtree, however large, and once concurrent
-/// derivation stops. The call sites that must fully clear a subtree before
-/// releasing its root (teardown/reclaim paths) use this form.
+/// [`cap_revoke`], called until the kernel reports that the revoke has ended,
+/// with a yield of the CPU before each further call, which also resets the
+/// thread's run count, so a caller under a run limit may revoke a subtree of
+/// any size.
 ///
-/// Retries are bounded: each `Interrupted` round has already revoked
-/// about 10^6 nodes, so 2^20 rounds cover a fixed subtree of about 10^12 nodes
-/// (some 79 TB of 72-byte slots), and exhausting the bound means an adversarial
-/// deriver is outpacing revocation — the caller gets the
-/// final `Interrupted` back rather than this wrapper spinning forever.
+/// The loop ends whatever the holders of the subtree do ([`cap_revoke`]), after
+/// a number of calls that grows with the subtree: some 4,000 for a million
+/// capabilities. A thread that serves others while it revokes a subtree another
+/// program sized makes the calls itself, one between two pieces of its work.
 ///
 /// # Errors
-/// As for [`cap_revoke`]; `Interrupted` only after the retry bound.
+/// As for [`cap_revoke`], but never `Interrupted`.
 pub fn cap_revoke_all(slot: u64) -> Result<(), i64>
 {
-    const MAX_RETRIES: u32 = 1 << 20;
-    let mut last = Ok(());
-    for _ in 0..MAX_RETRIES
+    loop
     {
-        last = cap_revoke(slot);
-        match last
+        match cap_revoke(slot)
         {
-            Err(e) if e == SyscallError::Interrupted as i64 =>
-            {
-                thread_yield()?;
-            }
-            other => return other,
+            Err(e) if e == SyscallError::Interrupted as i64 => thread_yield()?,
+            ended => return ended,
         }
     }
-    last
 }
 
 /// Move a capability to another `CSpace` (`SYS_CAP_MOVE`).
@@ -1831,8 +1819,7 @@ pub fn cap_revoke_all(slot: u64) -> Result<(), i64>
 /// lacks Insert; `OutOfMemory` if the destination's slot pool cannot back the
 /// slot; `QuotaExceeded` at the structural ceiling, or when the object's
 /// reference count is at its 2^30 ceiling, since the destination takes its
-/// reference before the source releases its own;
-/// `InvalidState` if a revoke is in flight on the source. The source keeps the
+/// reference before the source releases its own. The source keeps the
 /// capability on an error.
 #[expect(
     clippy::cast_sign_loss,
@@ -2811,8 +2798,7 @@ pub fn irq_ack(irq_cap: u64) -> Result<(), i64>
 ///
 /// # Errors
 /// Returns a negative `i64` error code: `InvalidCapability`,
-/// `InsufficientRights` (`authority` lacks Mint), `InvalidState` (a
-/// `cap_revoke` is in flight on `authority`; retry once it completes),
+/// `InsufficientRights` (`authority` lacks Mint),
 /// `QuotaExceeded` (no free target is left), or an error of the caller's `CSpace` (`OutOfMemory`, a
 /// full `CSpace`).
 #[expect(
@@ -2900,12 +2886,12 @@ pub fn irq_remap(authority: u64, setting: u64) -> Result<(), i64>
 /// half), `InvalidCapability`,
 /// `InsufficientRights` (a cap lacks Map), `InvalidArgument` (MMIO region
 /// size zero, unaligned, or overflowing), `OutOfMemory` (page-table growth
-/// pool exhausted; refill with [`pool_donate`]; or, for a
-/// mapping past the object's four inline records, the caller's `CSpace` pool
-/// cannot fund a spill chunk; refill it the same way), or
-/// `QuotaExceeded` (the address space's reference count is at its 2^30
-/// ceiling, which the mapping's record is checked against; nothing is
-/// recorded or mapped). An `OutOfMemory` failure keeps the mapping's record
+/// pool exhausted; refill with [`pool_donate`]), or
+/// `QuotaExceeded` (the capability's object is mapped at 4 other places, or
+/// the address space's reference count is at its 2^30 ceiling, which the
+/// mapping's record is checked against; nothing is recorded or mapped). A
+/// derived capability for the same range has an object, and 4 places, of its
+/// own. An `OutOfMemory` failure keeps the mapping's record
 /// and the pages already mapped; a retry at the same `virt` reuses the
 /// record.
 #[inline]
@@ -2932,8 +2918,8 @@ pub unsafe fn mmio_map(aspace_cap: u64, mmio_cap: u64, virt: u64, flags: u64) ->
 /// # Errors
 /// Returns a negative `i64` error code: `NotSupported` (RISC-V),
 /// `InvalidCapability`, `InsufficientRights` (a cap lacks Control/Use),
-/// `QuotaExceeded` (the thread already records 252 bindings through other
-/// caps), or `OutOfMemory` (the first bind's binding table cannot be taken
+/// `QuotaExceeded` (the capability's object has 4 other threads bound, or the
+/// thread already records 252 bindings through other caps), or `OutOfMemory` (the first bind's binding table cannot be taken
 /// from the target thread's `CSpace` pool).
 #[inline]
 pub fn ioport_bind(thread_cap: u64, ioport_cap: u64) -> Result<(), i64>

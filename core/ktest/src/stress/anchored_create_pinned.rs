@@ -61,7 +61,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use syscall::{
     cap_create_endpoint, cap_create_endpoint_anchored, cap_create_notification,
-    cap_create_notification_anchored, cap_create_thread, cap_delete, cap_info, cap_revoke,
+    cap_create_notification_anchored, cap_create_thread, cap_delete, cap_info, cap_revoke_all,
     notification_send, system_info, thread_configure, thread_exit, thread_set_affinity,
     thread_start,
 };
@@ -336,7 +336,7 @@ fn round(ctx: &TestContext, done: u64) -> Result<bool, &'static str>
         };
         if created.is_err()
         {
-            let _ = cap_revoke(anchor);
+            let _ = cap_revoke_all(anchor);
             let _ = cap_delete(anchor);
             return Err("stress::anchored_create_pinned: create ballast failed");
         }
@@ -351,7 +351,7 @@ fn round(ctx: &TestContext, done: u64) -> Result<bool, &'static str>
         ROUND_OKS.load(Ordering::Acquire) != 0
     })?;
     let before = results();
-    let revoked = cap_revoke(anchor);
+    let revoked = cap_revoke_all(anchor);
     let overlapped = results().wrapping_sub(before) >= 2;
     CLOSED.store(1, Ordering::Release);
     let mut acc = 0u64;
@@ -362,7 +362,7 @@ fn round(ctx: &TestContext, done: u64) -> Result<bool, &'static str>
         "stress::anchored_create_pinned: the creator never acknowledged the round",
     );
     // The creator no longer uses the anchor once it has acknowledged.
-    let _ = cap_revoke(anchor);
+    let _ = cap_revoke_all(anchor);
     let deleted = cap_delete(anchor);
     revoked.map_err(|_| "stress::anchored_create_pinned: revoke failed")?;
     acked?;

@@ -26,7 +26,7 @@
 //! Runs on a single CPU (the children are timer-preempted peers).
 
 use syscall::{
-    RIGHTS_ALL, cap_copy, cap_create_notification, cap_delete, cap_revoke, event_queue_create,
+    RIGHTS_ALL, cap_copy, cap_create_notification, cap_delete, cap_revoke_all, event_queue_create,
     event_recv, notification_send, notification_wait, notification_wait_timeout, thread_exit,
     thread_sleep, wait_set_add, wait_set_create, wait_set_wait,
 };
@@ -129,7 +129,7 @@ fn run_phase(ctx: &TestContext, source: Source) -> TestResult
     let mut reaped = true;
     if let Some(obj) = object
     {
-        reaped &= cap_revoke(obj).is_ok();
+        reaped &= cap_revoke_all(obj).is_ok();
         reaped &= cap_delete(obj).is_ok();
     }
     for child in children.iter_mut().flatten()
@@ -176,7 +176,7 @@ fn park_and_destroy(
     // source); the delete then drops the last reference and runs the dealloc
     // wake. `object` keeps the cap until the delete succeeds, so a failure
     // leaves it to the phase's teardown.
-    cap_revoke(obj).map_err(|_| "integration::destroyed_source_interrupts: revoke failed")?;
+    cap_revoke_all(obj).map_err(|_| "integration::destroyed_source_interrupts: revoke failed")?;
     cap_delete(obj).map_err(|_| "integration::destroyed_source_interrupts: delete failed")?;
     *object = None;
     for index in 0..MAX_CHILDREN

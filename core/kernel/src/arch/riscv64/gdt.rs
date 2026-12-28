@@ -79,8 +79,7 @@ pub fn permit_port_range(_part: &mut [u8], _first_port: u32, _base: u32, _count:
 ///
 /// RISC-V has no I/O port space, so no thread holds a port binding to
 /// withdraw. Present so the architecture-neutral `IoPort` code
-/// (`cap::ioport_bindings::withdraw_everywhere` and `sys_ioport_bind`)
-/// compiles on both arches; the `HAS_IO_PORTS` gate makes this unreachable on
+/// (`cap::ioport_bindings::withdraw` and `sys_ioport_bind`) compiles on both arches; the `HAS_IO_PORTS` gate makes this unreachable on
 /// RISC-V.
 #[cfg(not(test))]
 pub fn invalidate_all_iopbs() {}

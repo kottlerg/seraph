@@ -27,25 +27,46 @@ use ipc::procmgr_errors::INVALID_ELF;
 /// Bytes in a page.
 const PAGE: u64 = 4096;
 
-/// Whether the image whose `PT_LOAD` segments are `segments`, each its
-/// unbiased address and its size in memory, is one procmgr loads: at most
-/// [`LOAD_SEGMENTS_MAX`] segments, of at most [`IMAGE_PAGES_MAX`] pages
-/// together, no page touched by two. A page of two segments would hold the
-/// bytes and the protection of the one loaded last. Reads no segment past the
-/// first it refuses.
+/// A `PT_LOAD` segment as [`check`] judges it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Segment
+{
+    /// Its unbiased address.
+    pub vaddr: u64,
+    /// Its size in memory.
+    pub memsz: u64,
+    /// Whether its header asks for write access.
+    pub writable: bool,
+    /// Whether its header asks for execute access.
+    pub executable: bool,
+}
+
+/// Whether the image whose `PT_LOAD` segments are `segments` is one procmgr
+/// loads: at most [`LOAD_SEGMENTS_MAX`] segments, of at most
+/// [`IMAGE_PAGES_MAX`] pages together, no page touched by two, and none both
+/// writable and executable. A page of two segments would hold the bytes and
+/// the protection of the one loaded last, and no page of a process is both
+/// writable and executable (docs/memory-model.md § W^X Enforcement), so a
+/// segment that asks for both would lose one without a word.
+/// Reads no segment past the first it refuses.
 ///
 /// # Errors
-/// `INVALID_ELF` past either bound, for a segment whose end overflows, and
-/// for one that touches a page of another.
-pub fn check(segments: impl IntoIterator<Item = (u64, u64)>) -> Result<(), u64>
+/// `INVALID_ELF` past either bound, for a segment whose end overflows, for
+/// one that touches a page of another, and for one both writable and
+/// executable, an empty one included.
+pub fn check(segments: impl IntoIterator<Item = Segment>) -> Result<(), u64>
 {
     let mut room = IMAGE_PAGES_MAX;
     // The pages of the segments read so far, `(0, 0)` for an empty one, which
     // meets none.
     let mut read = [(0u64, 0u64); LOAD_SEGMENTS_MAX];
-    for (index, (vaddr, memsz)) in segments.into_iter().enumerate()
+    for (index, segment) in segments.into_iter().enumerate()
     {
-        let (first, end) = pages(vaddr, memsz).ok_or(INVALID_ELF)?;
+        if segment.writable && segment.executable
+        {
+            return Err(INVALID_ELF);
+        }
+        let (first, end) = pages(segment.vaddr, segment.memsz).ok_or(INVALID_ELF)?;
         let (before, rest) = read.split_at_mut_checked(index).ok_or(INVALID_ELF)?;
         let slot = rest.first_mut().ok_or(INVALID_ELF)?;
         if before.iter().any(|&(f, e)| f < end && first < e)
@@ -82,6 +103,16 @@ mod tests
     use super::*;
 
     const REFUSED: Result<(), u64> = Err(INVALID_ELF);
+
+    /// [`super::check`] of read-only segments at these addresses and sizes.
+    fn check(segments: impl IntoIterator<Item = (u64, u64)>) -> Result<(), u64>
+    {
+        super::check(segments.into_iter().map(|(vaddr, memsz)| Segment {
+            vaddr,
+            memsz,
+            ..Segment::default()
+        }))
+    }
 
     // Defect caught: a segment whose size in memory no file backs, loaded
     // page by page into lists and capabilities of procmgr's own until a
@@ -134,5 +165,25 @@ mod tests
         assert_eq!(check([(0, 0x3000), (0x1000, 1)]), REFUSED, "within another");
         // An empty segment touches no page.
         assert_eq!(check([(0, 0x1800), (0x1800, 0), (0, 0)]), Ok(()));
+    }
+
+    // Defect caught: an image with a writable and executable segment, loaded
+    // with one of the two accesses it asked for.
+    #[test]
+    fn an_image_with_a_writable_and_executable_segment_is_refused()
+    {
+        let segment = |vaddr, writable, executable| Segment {
+            vaddr,
+            memsz: PAGE,
+            writable,
+            executable,
+        };
+        let (text, data) = (segment(PAGE, false, true), segment(2 * PAGE, true, false));
+        assert_eq!(super::check([text, data]), Ok(()));
+        let both = segment(3 * PAGE, true, true);
+        assert_eq!(super::check([both]), REFUSED);
+        assert_eq!(super::check([text, data, both]), REFUSED);
+        let empty = Segment { memsz: 0, ..both };
+        assert_eq!(super::check([empty]), REFUSED);
     }
 }

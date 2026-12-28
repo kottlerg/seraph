@@ -50,7 +50,7 @@ The struct MUST be `#[repr(C)]` with stable layout. The process MUST check
 The authoritative field list, with per-field doc comments and exact order, is
 [`src/lib.rs`](src/lib.rs) (`struct ProcessInfo`). This README summarises the
 field groups rather than mirroring every field, so the two cannot drift. As of
-`PROCESS_ABI_VERSION` 31 the groups are (every `*_cap` field a `u64` capability
+`PROCESS_ABI_VERSION` 32 the groups are (every `*_cap` field a `u64` capability
 handle):
 
 - **Process identity** — `version`, `self_thread_cap`, `self_aspace_cap`,
@@ -229,10 +229,10 @@ data via `std::os::seraph::startup_info()`; init and ktest define neither.
 
 - **std-built services** — `std::os::seraph::_start` (shipped via the
   [`ruststd/`](../../runtime/ruststd/README.md) overlay) takes the `ProcessInfo` page
-  address as its argument (entry register), reads `ProcessInfo`, registers the IPC buffer,
-  bootstraps the heap against the `memmgr_endpoint` delivered in
-  `ProcessInfo`, registers for memmgr's memory-pressure signal, then jumps to `lang_start` →
-  user `fn main`. procmgr is itself a std-built service and follows this path.
+  address as its argument (entry register), reads `ProcessInfo`, bootstraps the heap against the
+  `memmgr_endpoint` delivered in `ProcessInfo`, registers for memmgr's memory-pressure signal,
+  then jumps to `lang_start` → user `fn main`. procmgr is itself a std-built service and follows
+  this path.
 - **[memmgr](../../services/memmgr/README.md)** — bespoke `core`-only `_start` and panic
   handler. memmgr cannot heap-bootstrap against itself (it owns the frame pool) and
   uses no `alloc` collections. It is the only std-less process init spawns via raw

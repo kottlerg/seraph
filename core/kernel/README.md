@@ -12,123 +12,183 @@ this boundary.
 ## Source Layout
 
 ```
-core/kernel/ ├── Cargo.toml # Workspace member; no_std crate ├── vendor/ │ └──
-intel-affected-processor-list/ # Intel's affected-processor list, vendored verbatim ├── linker/ │
-├── x86_64.ld # Linker script for x86-64 │ └── riscv64.ld # Linker script for RISC-V ├── src/ │ ├──
-main.rs # kernel_entry() — arch-neutral init sequence │ ├── ap_step.rs # The bring-up step the AP
-being started last reached │ ├── bounded_wait.rs # Clock-bounded busy waits with a spin-count
-fallback │ ├── console.rs # Early console: serial and framebuffer output │ ├── cpu_mask.rs # Sets of
-logical CPU indices, as wide as the boot's CPU count │ ├── framebuffer.rs # Framebuffer text
-renderer │ ├── irq.rs # IRQ routing: wired-line table (sized at boot), delivery gates │ ├── numa.rs
-# NUMA topology: checked BootInfo.numa copy, node readers │ ├── percpu.rs # Per-CPU private state │
-├── perfmon.rs # User performance counters: per-CPU description, configure, bind │ ├── platform.rs #
-kernel_mmio cache (Phase 2), Phase 6 MMIO-aperture validation │ ├── stack_depth.rs # Kernel stack
-paint and deepest-use report (StackHighWater) │ ├── sync.rs # Kernel synchronisation primitives │
-├── topology.rs # SMT sibling topology: per-CPU core keys and sibling rings │ ├── uaccess.rs #
-Fault-recoverable user-memory copies │ ├── validate.rs # Phase 0 boot-info validation │ ├── arch/ #
-Architecture-specific implementations │ │ ├── mod.rs # Re-exports the active arch module; declares
-`nospec` │ │ ├── nospec.rs # Arch-neutral speculation-safe bounds (masks, pointer select) │ │ ├──
-x86_64/ # x86-64 implementation │ │ │ ├── mod.rs │ │ │ ├── paging.rs # Page table management
-(PML5/PML4/PDPT/PD/PT, depth from CR4.LA57) │ │ │ ├── context.rs # Thread context save/restore,
-context switch │ │ │ ├── trap_frame.rs # Trap/syscall frame: user register snapshot │ │ │ ├──
-interrupts.rs # Phase 5 interrupt init, local APIC (xAPIC/x2APIC), IPIs │ │ │ ├── idt.rs # IDT, ISR
-stubs, exception and IRQ handlers │ │ │ ├── ioapic.rs # I/O APIC driver │ │ │ ├── timer.rs #
-TSC-deadline / periodic-APIC timer for preemption │ │ │ ├── timer_rate.rs # TSC rate source order
-and arithmetic, APIC timer rate; host-tested │ │ │ ├── syscall.rs # SYSCALL/SYSRET entry glue │ │ │
-├── cpu.rs # CPUID, CR4/MSRs, SMEP/SMAP/PCID, baseline gate, per-CPU GS base │ │ │ ├── gdt.rs #
-Global Descriptor Table and TSS │ │ │ ├── fpu.rs # Extended-state (x87/SSE/AVX) control │ │ │ ├──
-ap_trampoline.rs # AP SIPI startup trampoline │ │ │ ├── platform.rs # Bootloader-discovered hardware
-accessors │ │ │ ├── pmu.rs # Intel and AMD performance counters: describe, configure, grant │ │ │
-├── console.rs # Early serial (COM1 16550, I/O-port) output │ │ │ ├── entropy.rs # Hardware RNG
-(RDSEED/RDRAND) + cycle counter │ │ │ ├── speculation.rs # Bound mask (cmp/sbb), opaque identity,
-enumeration, controls │ │ │ ├── mitigation.rs # Transient-execution controls: selection, MSRs,
-thunks; host-tested │ │ │ ├── shadow_stack.rs # CET supervisor shadow stacks: decision, tokens,
-pages, enable │ │ │ └── vulnerability.rs # Transient-execution table (CPUID, ARCH_CAPABILITIES);
-host-tested │ │ └── riscv64/ # RISC-V implementation │ │ ├── mod.rs │ │ ├── aia.rs # APLIC (MSI
-delivery mode) and IMSIC interrupt files │ │ ├── aia_encoding.rs # AIA bounds, source modes, MSI
-targets, EID rows, IPIs; host-tested │ │ ├── paging.rs # Page table management (mode-parameterized)
-│ │ ├── context.rs # Thread context save/restore, context switch │ │ ├── trap_frame.rs # Trap frame:
-user register snapshot │ │ ├── interrupts.rs # stvec, trap handler, IPI and device-interrupt
-dispatch │ │ ├── idt.rs # IDT stub │ │ ├── sbi.rs # Generic SBI ecall forwarding │ │ ├── timer.rs #
-Sstc (stimecmp) timer for preemption │ │ ├── syscall.rs # No-op syscall init; interrupts.rs
-trap_entry calls the dispatcher │ │ ├── cpu.rs # Baseline gate, ASID probe, tp per-hart pointer,
-user copy │ │ ├── encoding.rs # F/D/V, page/tick math, PTE permissions; host-tested │ │ ├── gdt.rs #
-GDT stub │ │ ├── fpu.rs # Extended-state (F/D/V) control │ │ ├── ap_trampoline.rs # AP startup
-trampoline (SBI HSM hart_start) │ │ ├── platform.rs # Bootloader-discovered hardware accessors │ │
-├── pmu.rs # SBI PMU counters: describe, configure, grant │ │ ├── console.rs # Early serial (ns16550
-MMIO UART) output │ │ ├── entropy.rs # Zkr seed CSR hardware RNG; cycle counter for jitter │ │ ├──
-shadow_stack.rs # Zicfiss supervisor shadow stacks: decision, pages, enable │ │ └── speculation.rs #
-Bound mask (sltu/neg), opaque identity, no-op enumeration │ ├── mm/ # Memory management subsystem │
-│ ├── mod.rs │ │ ├── buddy.rs # Physical frame allocator (buddy algorithm) │ │ ├── direct_map.rs #
-Lock-free edits of single direct-map pages; the 2 MiB split │ │ ├── frame_map.rs # Per-frame
-user-mapping counts (the retype/map boundary) │ │ ├── icache.rs # Instruction-fetch sync for user
-code written through data paths │ │ ├── paging.rs # Phase 3 kernel page tables and the direct
-physical map │ │ ├── address_space.rs # Virtual address space objects and lifecycle │ │ ├── init.rs
-# Boot memory-map parsing; seeds the buddy allocator │ │ ├── init_reloc.rs # Phase 9 PIE init
-fix-ups: RELATIVE relocation + RELRO sealing │ │ ├── kernel_pt_pool.rs # Cap-backed pool for
-intermediate PT frames │ │ ├── stack_guard.rs # Kernel-stack guard pages: direct-map holes,
-leaf-table reserve │ │ ├── tag_allocator.rs # PCID/ASID tag allocation │ │ ├── tlb_shootdown.rs #
-Cross-CPU TLB shootdown protocol (per-CPU request slots) │ │ └── user_span.rs # Checked user spans,
-which every copy of user memory takes │ ├── cap/ # Capability subsystem │ │ ├── mod.rs │ │ ├──
-arena.rs # CSpace body arena: chunk carving, span cuts │ │ ├── cspace.rs # CSpace: slot storage,
-lookup, growth │ │ ├── slot.rs # Capability slot representation and rights │ │ ├── slot_header.rs #
-A slot's header word: its fields and the lookups' read section │ │ ├── free_slots.rs # A CSpace's
-free slots and the permits to fill them │ │ ├── freed_ref.rs # The reference a freed slot held,
-marked when it carried Receive │ │ ├── derivation.rs # Derivation tree, revocation algorithm │ │ ├──
-drain.rs # CSpace teardown drain: splices dying slots out of the tree │ │ ├── ioport_bindings.rs #
-Per-thread I/O-port binding table and its withdrawal │ │ ├── hosted.rs # Teardowns a delete left in
-the middle: their list and owners │ │ ├── object/ # Kernel objects │ │ │ ├── mod.rs # Object headers
-and wrappers, page pools, releases │ │ │ └── teardown.rs # The steps of a teardown, who polls it,
-where its state lies │ │ ├── reaper.rs # The queue and loop of the thread that tears down what is
-left to it │ │ ├── registry.rs # RAM-sized CSpaceId registry arena (id → CSpace, epoch, free list) │
-│ ├── retype.rs # Memory-cap retype allocator (object carving) │ │ ├── sole_reference.rs #
-Sole-reference observers: the flagged count's table and drain │ │ ├── sub_range.rs # The part of a
-range capability a derive gives the child │ │ └── transfer.rs # Capability move in one hold
-(SYS_CAP_MOVE, IPC transfer) │ ├── entropy/ # Entropy subsystem and per-CPU CSPRNG │ │ ├── mod.rs #
-Storage alloc, seeding, draw API (fill_bytes) │ │ ├── sponge.rs # Forward-secure duplex PRNG │ │ ├──
-pool.rs # Central multi-source entropy pool │ │ ├── cpurng.rs # Per-CPU CSPRNG (acts on the reseed
-policy) │ │ ├── reseed_policy.rs # Pure reseed decision function (host-tested) │ │ ├── jitter.rs #
-Per-CPU interrupt-time jitter accumulator │ │ ├── vmgenid.rs # VM Generation ID snapshot-resume
-detector │ │ ├── health.rs # NIST SP 800-90B health tests (RCT/APT) │ │ └── selftest.rs # Boot-time
-power-on self-test │ ├── ipc/ # IPC subsystem │ │ ├── mod.rs # Shared waiter queue (WaitQueue),
-claims, timed-park arming │ │ ├── endpoint.rs # Endpoint object: send/recv queues, call/recv/reply
-rendezvous │ │ ├── notification.rs # Notification object: atomic bitmask │ │ ├── event_queue.rs #
-Event queue: ring buffer │ │ ├── fault.rs # Fault redirection to a thread's fault handler │ │ ├──
-message.rs # IPC message type: label, data words, cap slots │ │ ├── recv_park/ # Endpoint receive
-queue, per-CPU parked-receiver table, its model │ │ ├── upcall.rs # Asynchronous upcalls: post,
-mask, delivery points │ │ └── wait_set.rs # Wait set: multi-source aggregation │ ├── klog/ # Kernel
-log │ │ ├── mod.rs # Kernel log: records for a userspace reader, flushes │ │ └── ring.rs # The log's
-ring of atomic words and the reader cursor │ ├── sched/ # Scheduler │ │ ├── mod.rs # Public API:
-init, schedule, timer_tick, wake protocol │ │ ├── deadline_heap.rs # Intrusive deadline heap: the
-sleep list's storage │ │ ├── fair.rs # Steps of the fair class: links, the tick, the selection │ │
-├── fair_model/ # The fair class as one model, and its host tests │ │ ├── turn.rs # Lent turns: the
-turn a call moves to its server │ │ ├── thread.rs # Thread control block (TCB) definition │ │ ├──
-split_registry.rs # A registry's list and lock per CPU, and its walks │ │ ├── thread_registry.rs #
-Live-thread registry: teardown stops, watchdog walks │ │ ├── thread_slot.rs # Thread retype slot
-size, from the boot CPU's save area │ │ ├── stages.rs # Stage breakdown of schedule(), the
-sched-stages feature │ │ └── run_queue.rs # Per-CPU run queues and priority levels │ └── syscall/ #
-Syscall dispatch │ ├── mod.rs # Dispatch; yield/exit/sleep, death-notification binding │ ├── cap.rs
-# Capability syscall implementations │ ├── create.rs # SYS_CAP_CREATE and SYS_POOL_DONATE │ ├──
-entropy.rs # SYS_GETRANDOM, SYS_ENTROPY_CONTRIBUTE │ ├── hw.rs # MMIO, IRQ, and I/O-port syscalls │
-├── ipc.rs # IPC syscall implementations │ ├── klog.rs # SYS_KERNEL_LOG_READ and SYS_KERNEL_LOG_BIND
-│ ├── long_call.rs # When a caller-sized call stops between two batches │ ├── mem.rs # Memory
-syscall implementations │ ├── pmu.rs # SYS_PMU_CONFIGURE, SYS_PMU_BIND │ ├── sbi.rs # SYS_SBI_CALL
-(riscv64) │ ├── sysinfo.rs # SYS_SYSTEM_INFO │ └── thread.rs # Thread lifecycle and control syscalls
-└── docs/ ├── arch-interface.md # Architecture abstraction layer and dispatch surface ├──
-initialization.md # Boot-to-init sequence, phase by phase ├── syscalls.md # Syscall ABI and complete
-syscall table ├── hot-path-account.md # Instructions of each benchmarked path by function; ranked
-cuts ├── hot-path-account-userspace.md # The same account of the ubench and fsbench paths ├──
-transient-execution.md # x86-64 transient-execution table: classes, sources, rules ├──
-return-address-integrity.md # Kernel shadow stacks: threat model, options, direction ├──
-cross-boundary-disclosure.md # Kernel-pointer leak audit of outputs ├── memory-internals.md # Memory
-subsystem implementation details ├── capability-internals.md # Capability subsystem implementation
-details ├── entropy.md # Entropy subsystem, CSPRNG, health tests, draw API ├── kernel-log.md #
-Kernel log: ring, print classes, reader protocol, flushes ├── perfmon.md # Kernel Performance
-Counters: per-CPU state, counters, the grant ├── ipc-internals.md # IPC subsystem implementation
-details ├── scheduler.md # Scheduler internals and algorithms ├── scheduling-internals.md # SMP
-locking, wake protocol, IPI taxonomy, BSP boot transient ├── sched-ipc-redesign.md # Design
-rationale: per-TCB sched_lock SMP hotpath redesign (#292) └── thread-lifecycle-and-sleep.md #
-Lifecycle syscalls, sleep list, dealloc drain protocol
+core/kernel/
+├── Cargo.toml                  # Workspace member; no_std crate
+├── vendor/
+│   └── intel-affected-processor-list/ # Intel's affected-processor list, vendored verbatim
+├── linker/
+│   ├── x86_64.ld               # Linker script for x86-64
+│   └── riscv64.ld              # Linker script for RISC-V
+├── src/
+│   ├── main.rs                 # kernel_entry() — arch-neutral init sequence
+│   ├── ap_step.rs              # The bring-up step the AP being started last reached
+│   ├── bounded_wait.rs         # Clock-bounded busy waits with a spin-count fallback
+│   ├── console.rs              # Early console: serial and framebuffer output
+│   ├── cpu_mask.rs             # Sets of logical CPU indices, as wide as the boot's CPU count
+│   ├── framebuffer.rs          # Framebuffer text renderer
+│   ├── irq.rs                  # IRQ routing: wired-line table (sized at boot), delivery gates
+│   ├── numa.rs                 # NUMA topology: checked BootInfo.numa copy, node readers
+│   ├── percpu.rs               # Per-CPU private state
+│   ├── perfmon.rs              # User performance counters: per-CPU description, configure, bind
+│   ├── platform.rs             # kernel_mmio cache (Phase 2), Phase 6 MMIO-aperture validation
+│   ├── stack_depth.rs          # Kernel stack paint and deepest-use report (StackHighWater)
+│   ├── sync.rs                 # Kernel synchronisation primitives
+│   ├── topology.rs             # SMT sibling topology: per-CPU core keys and sibling rings
+│   ├── uaccess.rs              # Fault-recoverable user-memory copies
+│   ├── validate.rs             # Phase 0 boot-info validation
+│   ├── arch/                   # Architecture-specific implementations
+│   │   ├── mod.rs              # Re-exports the active arch module; declares `nospec`
+│   │   ├── nospec.rs           # Arch-neutral speculation-safe bounds (masks, pointer select)
+│   │   ├── x86_64/             # x86-64 implementation
+│   │   │   ├── mod.rs
+│   │   │   ├── paging.rs       # Page table management (PML5/PML4/PDPT/PD/PT, depth from CR4.LA57)
+│   │   │   ├── context.rs      # Thread context save/restore, context switch
+│   │   │   ├── trap_frame.rs   # Trap/syscall frame: user register snapshot
+│   │   │   ├── interrupts.rs   # Phase 5 interrupt init, local APIC (xAPIC/x2APIC), IPIs
+│   │   │   ├── idt.rs          # IDT, ISR stubs, exception and IRQ handlers
+│   │   │   ├── ioapic.rs       # I/O APIC driver
+│   │   │   ├── timer.rs        # TSC-deadline / periodic-APIC timer for preemption
+│   │   │   ├── timer_rate.rs   # TSC rate source order and arithmetic, APIC timer rate; host-tested
+│   │   │   ├── syscall.rs      # SYSCALL/SYSRET entry glue
+│   │   │   ├── cpu.rs          # CPUID, CR4/MSRs, SMEP/SMAP/PCID, baseline gate, per-CPU GS base
+│   │   │   ├── gdt.rs          # Global Descriptor Table and TSS
+│   │   │   ├── fpu.rs          # Extended-state (x87/SSE/AVX) control
+│   │   │   ├── ap_trampoline.rs # AP SIPI startup trampoline
+│   │   │   ├── platform.rs     # Bootloader-discovered hardware accessors
+│   │   │   ├── pmu.rs          # Intel and AMD performance counters: describe, configure, grant
+│   │   │   ├── console.rs      # Early serial (COM1 16550, I/O-port) output
+│   │   │   ├── entropy.rs      # Hardware RNG (RDSEED/RDRAND) + cycle counter
+│   │   │   ├── speculation.rs  # Bound mask (cmp/sbb), opaque identity, enumeration, controls
+│   │   │   ├── mitigation.rs   # Transient-execution controls: selection, MSRs, thunks; host-tested
+│   │   │   ├── shadow_stack.rs # CET supervisor shadow stacks: decision, tokens, pages, enable
+│   │   │   └── vulnerability.rs # Transient-execution table (CPUID, ARCH_CAPABILITIES); host-tested
+│   │   └── riscv64/            # RISC-V implementation
+│   │       ├── mod.rs
+│   │       ├── aia.rs          # APLIC (MSI delivery mode) and IMSIC interrupt files
+│   │       ├── aia_encoding.rs # AIA bounds, source modes, MSI targets, EID rows, IPIs; host-tested
+│   │       ├── paging.rs       # Page table management (mode-parameterized)
+│   │       ├── context.rs      # Thread context save/restore, context switch
+│   │       ├── trap_frame.rs   # Trap frame: user register snapshot
+│   │       ├── interrupts.rs   # stvec, trap handler, IPI and device-interrupt dispatch
+│   │       ├── idt.rs          # IDT stub
+│   │       ├── sbi.rs          # Generic SBI ecall forwarding
+│   │       ├── timer.rs        # Sstc (stimecmp) timer for preemption
+│   │       ├── syscall.rs      # No-op syscall init; interrupts.rs trap_entry calls the dispatcher
+│   │       ├── cpu.rs          # Baseline gate, ASID probe, tp per-hart pointer, user copy
+│   │       ├── encoding.rs     # F/D/V, page/tick math, PTE permissions; host-tested
+│   │       ├── gdt.rs          # GDT stub
+│   │       ├── fpu.rs          # Extended-state (F/D/V) control
+│   │       ├── ap_trampoline.rs # AP startup trampoline (SBI HSM hart_start)
+│   │       ├── platform.rs     # Bootloader-discovered hardware accessors
+│   │       ├── pmu.rs          # SBI PMU counters: describe, configure, grant
+│   │       ├── console.rs      # Early serial (ns16550 MMIO UART) output
+│   │       ├── entropy.rs      # Zkr seed CSR hardware RNG; cycle counter for jitter
+│   │       ├── shadow_stack.rs # Zicfiss supervisor shadow stacks: decision, pages, enable
+│   │       └── speculation.rs  # Bound mask (sltu/neg), opaque identity, no-op enumeration
+│   ├── mm/                     # Memory management subsystem
+│   │   ├── mod.rs
+│   │   ├── buddy.rs            # Physical frame allocator (buddy algorithm)
+│   │   ├── direct_map.rs       # Lock-free edits of single direct-map pages; the 2 MiB split
+│   │   ├── frame_map.rs        # Per-frame user-mapping counts (the retype/map boundary)
+│   │   ├── icache.rs           # Instruction-fetch sync for user code written through data paths
+│   │   ├── paging.rs           # Phase 3 kernel page tables and the direct physical map
+│   │   ├── address_space.rs    # Virtual address space objects and lifecycle
+│   │   ├── init.rs             # Boot memory-map parsing; seeds the buddy allocator
+│   │   ├── init_reloc.rs       # Phase 9 PIE init fix-ups: RELATIVE relocation + RELRO sealing
+│   │   ├── kernel_pt_pool.rs   # Cap-backed pool for intermediate PT frames
+│   │   ├── stack_guard.rs      # Kernel-stack guard pages: direct-map holes, leaf-table reserve
+│   │   ├── tag_allocator.rs    # PCID/ASID tag allocation
+│   │   ├── tlb_shootdown.rs    # Cross-CPU TLB shootdown protocol (per-CPU request slots)
+│   │   └── user_span.rs        # Checked user spans, which every copy of user memory takes
+│   ├── cap/                    # Capability subsystem
+│   │   ├── mod.rs
+│   │   ├── arena.rs            # CSpace body arena: chunk carving, span cuts
+│   │   ├── cspace.rs           # CSpace: slot storage, lookup, growth
+│   │   ├── slot.rs             # Capability slot representation and rights
+│   │   ├── slot_header.rs      # A slot's header word: its fields and the lookups' read section
+│   │   ├── free_slots.rs       # A CSpace's free slots and the permits to fill them
+│   │   ├── freed_ref.rs        # The reference a freed slot held, marked when it carried Receive
+│   │   ├── derivation.rs       # Derivation tree, revocation algorithm
+│   │   ├── drain.rs            # CSpace teardown drain: splices dying slots out of the tree
+│   │   ├── ioport_bindings.rs  # Per-thread I/O-port binding table and its withdrawal
+│   │   ├── hosted.rs           # Teardowns a delete left in the middle: their list and owners
+│   │   ├── object/             # Kernel objects
+│   │   │   ├── mod.rs          # Object headers and wrappers, page pools, releases
+│   │   │   └── teardown.rs     # The steps of a teardown, who polls it, where its state lies
+│   │   ├── reaper.rs           # Queue and loop of the thread that tears down what is left to it
+│   │   ├── registry.rs         # RAM-sized CSpaceId registry arena (id → CSpace, epoch, free list)
+│   │   ├── retype.rs           # Memory-cap retype allocator (object carving)
+│   │   ├── sole_reference.rs   # Sole-reference observers: the flagged count's table and drain
+│   │   ├── sub_range.rs        # The part of a range capability a derive gives the child
+│   │   └── transfer.rs         # Capability move in one hold (SYS_CAP_MOVE, IPC transfer)
+│   ├── entropy/                # Entropy subsystem and per-CPU CSPRNG
+│   │   ├── mod.rs              # Storage alloc, seeding, draw API (fill_bytes)
+│   │   ├── sponge.rs           # Forward-secure duplex PRNG
+│   │   ├── pool.rs             # Central multi-source entropy pool
+│   │   ├── cpurng.rs           # Per-CPU CSPRNG (acts on the reseed policy)
+│   │   ├── reseed_policy.rs    # Pure reseed decision function (host-tested)
+│   │   ├── jitter.rs           # Per-CPU interrupt-time jitter accumulator
+│   │   ├── vmgenid.rs          # VM Generation ID snapshot-resume detector
+│   │   ├── health.rs           # NIST SP 800-90B health tests (RCT/APT)
+│   │   └── selftest.rs         # Boot-time power-on self-test
+│   ├── ipc/                    # IPC subsystem
+│   │   ├── mod.rs              # Shared waiter queue (WaitQueue), claims, timed-park arming
+│   │   ├── endpoint.rs         # Endpoint object: send/recv queues, call/recv/reply rendezvous
+│   │   ├── notification.rs     # Notification object: atomic bitmask
+│   │   ├── event_queue.rs      # Event queue: ring buffer
+│   │   ├── fault.rs            # Fault redirection to a thread's fault handler
+│   │   ├── message.rs          # IPC message type: label, data words, cap slots
+│   │   ├── recv_park/          # Endpoint receive queue, per-CPU parked-receiver table, its model
+│   │   ├── upcall.rs           # Asynchronous upcalls: post, mask, delivery points
+│   │   └── wait_set.rs         # Wait set: multi-source aggregation
+│   ├── klog/                   # Kernel log
+│   │   ├── mod.rs              # Kernel log: records for a userspace reader, flushes
+│   │   └── ring.rs             # The log's ring of atomic words and the reader cursor
+│   ├── sched/                  # Scheduler
+│   │   ├── mod.rs              # Public API: init, schedule, timer_tick, wake protocol
+│   │   ├── deadline_heap.rs    # Intrusive deadline heap: the sleep list's storage
+│   │   ├── fair.rs             # Steps of the fair class: links, the tick, the selection
+│   │   ├── fair_model/         # The fair class as one model, and its host tests
+│   │   ├── turn.rs             # Lent turns: the turn a call moves to its server
+│   │   ├── thread.rs           # Thread control block (TCB) definition
+│   │   ├── split_registry.rs   # A registry's list and lock per CPU, and its walks
+│   │   ├── thread_registry.rs  # Live-thread registry: teardown stops, watchdog walks
+│   │   ├── thread_slot.rs      # Thread retype slot size, from the boot CPU's save area
+│   │   ├── stages.rs           # Stage breakdown of schedule(), the sched-stages feature
+│   │   └── run_queue.rs        # Per-CPU run queues and priority levels
+│   └── syscall/                # Syscall dispatch
+│       ├── mod.rs              # Dispatch; yield/exit/sleep, death-notification binding
+│       ├── cap.rs              # Capability syscall implementations
+│       ├── create.rs           # SYS_CAP_CREATE and SYS_POOL_DONATE
+│       ├── entropy.rs          # SYS_GETRANDOM, SYS_ENTROPY_CONTRIBUTE
+│       ├── hw.rs               # MMIO, IRQ, and I/O-port syscalls
+│       ├── ipc.rs              # IPC syscall implementations
+│       ├── klog.rs             # SYS_KERNEL_LOG_READ and SYS_KERNEL_LOG_BIND
+│       ├── long_call.rs        # When a caller-sized call stops between two batches
+│       ├── mem.rs              # Memory syscall implementations
+│       ├── pmu.rs              # SYS_PMU_CONFIGURE, SYS_PMU_BIND
+│       ├── sbi.rs              # SYS_SBI_CALL (riscv64)
+│       ├── sysinfo.rs          # SYS_SYSTEM_INFO
+│       └── thread.rs           # Thread lifecycle and control syscalls
+└── docs/
+    ├── arch-interface.md       # Architecture abstraction layer and dispatch surface
+    ├── initialization.md       # Boot-to-init sequence, phase by phase
+    ├── syscalls.md             # Syscall ABI and complete syscall table
+    ├── hot-path-account.md     # Instructions of each benchmarked path by function; ranked cuts
+    ├── hot-path-account-userspace.md # The same account of the ubench and fsbench paths
+    ├── transient-execution.md  # x86-64 transient-execution table: classes, sources, rules
+    ├── return-address-integrity.md # Kernel shadow stacks: threat model, options, direction
+    ├── cross-boundary-disclosure.md # Kernel-pointer leak audit of outputs
+    ├── memory-internals.md     # Memory subsystem implementation details
+    ├── capability-internals.md # Capability subsystem implementation details
+    ├── entropy.md              # Entropy subsystem, CSPRNG, health tests, draw API
+    ├── kernel-log.md           # Kernel log: ring, print classes, reader protocol, flushes
+    ├── perfmon.md              # Kernel Performance Counters: per-CPU state, counters, the grant
+    ├── ipc-internals.md        # IPC subsystem implementation details
+    ├── scheduler.md            # Scheduler internals and algorithms
+    ├── scheduling-internals.md # SMP locking, wake protocol, IPI taxonomy, BSP boot transient
+    ├── sched-ipc-redesign.md   # Design rationale: per-TCB sched_lock SMP hotpath redesign (#292)
+    └── thread-lifecycle-and-sleep.md # Lifecycle syscalls, sleep list, dealloc drain protocol
 ```
 
 ---

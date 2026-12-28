@@ -403,8 +403,9 @@ struct Saved
     table: Option<Vec<[u32; 4]>>,
     /// What devmgr had of the function before the sleep.
     standing: Standing,
-    /// The function there was the record's when it was saved. One that was
-    /// not has nothing saved to restore, and counts as removed at the wake.
+    /// The function there was the record's before the first and after the last
+    /// register was read. One that was not is not saved whole, and counts as
+    /// removed at the wake.
     known: bool,
     /// The layout of the function's header.
     layout: u8,
@@ -428,7 +429,7 @@ impl Saved
         let at = address(device);
         let function = Function::new(segments, at);
         let mut registers = Registers::default();
-        let known = same_function(function.cfg, device);
+        let answered = same_function(function.cfg, device);
         let express = function.capability(CAP_ID_PCI_EXPRESS);
         registers.extended(&function)?;
         registers.header(&function)?;
@@ -444,16 +445,21 @@ impl Saved
             let control = capability.saturating_add(MESSAGE_CONTROL);
             (control, function.read16(control))
         });
+        let command = function.read16(COMMAND);
+        let layout = function.layout();
+        // After the last read: a card pulled between two of them left all
+        // ones in the ones that followed.
+        let known = answered && same_function(function.cfg, device);
         Ok(Self {
             device: *device,
-            command: function.read16(COMMAND),
+            command,
             registers,
             express,
             msix,
             table: None,
             standing: standing(at),
             known,
-            layout: function.layout(),
+            layout,
             chipset: false,
             unit_path: units
                 .iter()
@@ -689,9 +695,15 @@ impl Configuration
     ///
     /// # Errors
     /// [`Refusal::NoTable`] when the function's MSI-X is off,
-    /// [`Refusal::NoMemory`], [`Refusal::Absent`], or
-    /// [`Refusal::OutOfOrder`] once the machine slept.
-    pub fn save_table(&mut self, at: Address, table: &impl MsixTable) -> Result<(), Refusal>
+    /// [`Refusal::NoMemory`], [`Refusal::Absent`], also when the function is
+    /// not there once its table was read, or [`Refusal::OutOfOrder`] once the
+    /// machine slept.
+    pub fn save_table(
+        &mut self,
+        segments: &impl Segments,
+        at: Address,
+        table: &impl MsixTable,
+    ) -> Result<(), Refusal>
     {
         if !matches!(self.stage, Stage::Saved | Stage::Quiet)
         {
@@ -716,6 +728,10 @@ impl Configuration
         {
             let base = entry.saturating_mul(MSIX_ENTRY_BYTES);
             entries.push(ENTRY_FIELDS.map(|field| table.read(base.saturating_add(field))));
+        }
+        if !same_function(segments.segment(at.0), &saved.device)
+        {
+            return Err(Refusal::Absent);
         }
         saved.table = Some(entries);
         Ok(())
@@ -1140,6 +1156,10 @@ mod tests
         writes: RefCell<Vec<(Bdf, u16, u32)>>,
         /// Milliseconds until the link of a slot powered on again is up.
         link_down_ms: Cell<u64>,
+        /// The reads the disk answers until it is pulled, when it is.
+        disk_answers: Cell<Option<usize>>,
+        /// A read reached the disk's address after it was pulled.
+        missed: Cell<bool>,
     }
 
     const PORT: Bdf = (0, 3, 0);
@@ -1198,6 +1218,17 @@ mod tests
             if !self.routed(bdf)
             {
                 return u32::MAX;
+            }
+            if bdf == DISK
+                && let Some(left) = self.disk_answers.get()
+            {
+                let Some(left) = left.checked_sub(1)
+                else
+                {
+                    self.missed.set(true);
+                    return u32::MAX;
+                };
+                self.disk_answers.set(Some(left));
             }
             self.functions
                 .borrow()
@@ -1530,7 +1561,7 @@ mod tests
         ]));
         let entries = *table.0.borrow();
         let mut saved = save(&machine);
-        saved.save_table(at(DISK), &table).unwrap();
+        saved.save_table(&machine, at(DISK), &table).unwrap();
         saved.quiet(&machine, |_| {}).unwrap();
         machine.sleep();
         assert_ne!(machine.registers(), before);
@@ -1878,6 +1909,59 @@ mod tests
         assert_eq!(saved.take_added(), Ok((vec![at(DISK)], 0)));
     }
 
+    // Defect caught: a card pulled between two reads of its save kept over the
+    // all ones they left.
+    #[test]
+    fn a_card_pulled_during_its_save_is_removed_and_added()
+    {
+        for answers in 0..1000
+        {
+            let machine = machine();
+            let records = machine.records();
+            machine.disk_answers.set(Some(answers));
+            let mut saved =
+                Configuration::save(&machine, records.iter(), standing, &[at(UNIT)]).unwrap();
+            machine.disk_answers.set(None);
+            saved.quiet(&machine, |_| {}).unwrap();
+            machine.sleep();
+            saved.wake(&machine, |_| {}, |_, _| {}).unwrap();
+            let gone = removed(&mut saved);
+            if !machine.missed.get()
+            {
+                assert_eq!(gone, [], "a card there for the whole save is kept");
+                return;
+            }
+            assert_eq!(gone, [at(DISK)], "pulled after {answers} reads");
+            saved.settle(&machine).unwrap();
+            saved.answered().unwrap();
+            assert_eq!(saved.take_added(), Ok((vec![at(DISK)], 0)));
+        }
+        panic!("the save never ends");
+    }
+
+    // Defect caught: the all ones a pulled card leaves in place of its table
+    // given back to it.
+    #[test]
+    fn a_table_read_from_a_pulled_card_is_not_saved()
+    {
+        let machine = machine();
+        let mut saved = save(&machine);
+        let table = Memory(RefCell::new([u32::MAX; 8]));
+        machine.disk_answers.set(Some(0));
+        assert_eq!(
+            saved.save_table(&machine, at(DISK), &table),
+            Err(Refusal::Absent)
+        );
+        machine.disk_answers.set(None);
+        saved.quiet(&machine, |_| {}).unwrap();
+        machine.sleep();
+        saved.wake(&machine, |_| {}, |_, _| {}).unwrap();
+        assert_eq!(
+            saved.restore_table(&machine, at(DISK), &table),
+            Err(Refusal::NoTable)
+        );
+    }
+
     // Defect caught: decode on over registers that were not saved.
     #[test]
     fn a_header_whose_bars_are_not_saved_comes_back_without_decode()
@@ -1992,9 +2076,12 @@ mod tests
         let machine = machine();
         let table = Memory(RefCell::new([0; 8]));
         let mut saved = save(&machine);
-        assert_eq!(saved.save_table(at(UNIT), &table), Err(Refusal::NoTable));
         assert_eq!(
-            saved.save_table(at((0, 9, 0)), &table),
+            saved.save_table(&machine, at(UNIT), &table),
+            Err(Refusal::NoTable)
+        );
+        assert_eq!(
+            saved.save_table(&machine, at((0, 9, 0)), &table),
             Err(Refusal::Absent)
         );
         assert_eq!(
@@ -2004,7 +2091,10 @@ mod tests
         saved.quiet(&machine, |_| {}).unwrap();
         machine.sleep();
         saved.wake(&machine, |_| {}, |_, _| {}).unwrap();
-        assert_eq!(saved.save_table(at(DISK), &table), Err(Refusal::OutOfOrder));
+        assert_eq!(
+            saved.save_table(&machine, at(DISK), &table),
+            Err(Refusal::OutOfOrder)
+        );
         assert_eq!(saved.undo(&machine), Err(Refusal::OutOfOrder));
         assert_eq!(saved.quiet(&machine, |_| {}), Err(Refusal::OutOfOrder));
     }

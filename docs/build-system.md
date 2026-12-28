@@ -808,11 +808,12 @@ other launch attaches a TPM, so the reference boot set and every other command n
 interactive boot serves a QMP socket and prints the command that wakes the guest from the host,
 `cargo xtask wake <socket>`. On riscv64 the bundled OpenSBI offers the SBI System Suspend extension
 only when the device tree holds `/chosen/opensbi-config` with `system-suspend-test`. The launch
-therefore has QEMU write the device tree of the machine it is about to start
+therefore has QEMU write the device tree of the machine it is about to start, without its IOMMU
 (`-machine dumpdtb=<file>`), adds that node, whose `compatible` is `opensbi,config`, and passes the
-result with `-dtb`. QEMU's `virt` takes no wake request from the host: an interrupt the guest armed,
-such as the RTC's alarm, wakes it, as the alarm does on x86-64. The Secure Boot firmware is no sleep
-host (power-management.md § Evidence), so xtask refuses a launch that can sleep on it.
+result with `-dtb`; QEMU adds the IOMMU's node to the tree it is given, and does not start on one
+that holds it. QEMU's `virt` takes no wake request from the host: an interrupt the guest armed, such
+as the RTC's alarm, wakes it, as the alarm does on x86-64. The Secure Boot firmware is no sleep host
+(power-management.md § Evidence), so xtask refuses a launch that can sleep on it.
 
 **Acceleration:** controlled by `SERAPH_ACCEL` (`auto` / `tcg` / `kvm` /
 `hvf` / `whpx` / `nvmm`). Default `auto` runs per-host detection: KVM on

@@ -14,7 +14,8 @@
 //! which QEMU's own tree does not. The launch therefore has QEMU write the
 //! tree of the very machine it is about to start (`-machine dumpdtb=`), adds
 //! the node, and passes the result with `-dtb`. The rest of the tree is
-//! QEMU's: its CPUs, memory, IOMMU and boot seed are the launch's own.
+//! QEMU's: its CPUs, memory and boot seed are the launch's own, and QEMU adds
+//! the IOMMU's node to it as it adds it to its own tree.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -24,7 +25,7 @@ use firmware_tables::fdt::{self, Fdt, FdtEvent};
 use crate::arch::Arch;
 use crate::error::{Context as _, Result, bail};
 use crate::qemu::{
-    Execution, GdbMode, QemuDisplay, QemuLaunchSpec, build_qemu_argv_for, probe_monitor_args,
+    Execution, GdbMode, Iommu, QemuDisplay, QemuLaunchSpec, build_qemu_argv_for, probe_monitor_args,
 };
 use crate::util::require_tool;
 
@@ -142,8 +143,10 @@ fn sleep_args(arch: Arch, tree: &Path, wake_socket: Option<&Path>) -> Vec<String
 }
 
 /// The argv that has QEMU write the device tree of `spec`'s machine to `path`
-/// and exit: the launch's own, less what would wait for or take a client, and
-/// less the display, none of which is in the tree.
+/// and exit: the launch's own, less what would wait for or take a client, less
+/// the display, none of which is in the tree, and less the IOMMU. QEMU adds
+/// the IOMMU's node to the tree it was given as the launch attaches the
+/// device, and refuses to start on a tree that holds the node already.
 fn dump_argv(spec: &QemuLaunchSpec, execution: Execution, path: &Path) -> Result<Vec<String>>
 {
     let machine = QemuLaunchSpec {
@@ -152,6 +155,7 @@ fn dump_argv(spec: &QemuLaunchSpec, execution: Execution, path: &Path) -> Result
         qmp_socket: None,
         qmp_wait: false,
         debug_port: None,
+        iommu: Iommu::Absent,
         ..*spec
     };
     let mut args = build_qemu_argv_for(&machine, execution)?;
@@ -459,7 +463,8 @@ mod tests
     }
 
     // Defect caught: a dump that waits for a QMP client or a debugger, which
-    // hangs the launch, or that describes another machine than the one booted.
+    // hangs the launch, that describes another machine than the one booted, or
+    // that holds the IOMMU's node, on which the launch's QEMU does not start.
     #[test]
     fn the_dumping_qemu_takes_no_client_and_is_the_launch_s_machine()
     {
@@ -471,8 +476,13 @@ mod tests
             debug_port: Some(4444),
             ..plain
         };
+        assert_eq!(launched.iommu, Iommu::Attached);
         let execution = Execution::Standard;
-        let mut expected = build_qemu_argv_for(&plain, execution).unwrap();
+        let bare = QemuLaunchSpec {
+            iommu: Iommu::Absent,
+            ..plain
+        };
+        let mut expected = build_qemu_argv_for(&bare, execution).unwrap();
         expected.extend(["-machine".to_owned(), "dumpdtb=/v/1.dtb".to_owned()]);
         assert_eq!(
             dump_argv(&launched, execution, Path::new("/v/1.dtb")).unwrap(),

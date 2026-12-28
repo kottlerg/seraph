@@ -3418,8 +3418,8 @@ fails as the search did, on any host. The run exits non-zero.
 
 **Time.** The default count's time is a stated budget. Each target's run of the default count is
 capped at 16 minutes of wall-clock time (`DEFAULT_CAP_SECS`). In the `fuzz` job, which runs every
-target in about 10 to 18 minutes by the runner it lands on, the slowest target, `boot-firmware`,
-takes 7 to 13 minutes beside the targets that share the runner's CPUs. A target past the cap is
+target in about 8 to 14 minutes by the runner it lands on, the slowest target, `gpt`, takes 4 to
+7 minutes beside the targets that share the runner's CPUs. A target past the cap is
 stopped and fails the job, named as over the cap, and is a defect of the target or of its property,
 made faster before it merges. The usual causes are a property whose checks grow faster than the
 input, over inputs of up to the target's longest, and one whose checks cost the same large work

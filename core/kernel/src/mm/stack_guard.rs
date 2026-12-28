@@ -100,21 +100,22 @@ mod live
 
     use super::is_behind;
     use crate::arch::current::paging::{
-        CACHES_NOT_PRESENT_ENTRIES, KernelEntries, PageTableEntry, flush_kernel_page, root_level,
+        CACHES_NOT_PRESENT_ENTRIES, Entries, PageTableEntry, flush_kernel_page,
     };
     use crate::mm::direct_map::{DirectMap, TableReserve};
+    use crate::mm::page_table::{DirectMapped, EntryFormat};
     use crate::mm::paging::{PagingError, kernel_root_table_pa, phys_to_virt};
 
     /// The guard-table reserve.
-    static RESERVE: TableReserve<KernelEntries> = TableReserve::new();
+    static RESERVE: TableReserve<DirectMapped> = TableReserve::new();
 
     /// The kernel's tables, for the edits of single direct-map pages.
-    fn direct_map() -> DirectMap<'static, KernelEntries>
+    fn direct_map() -> DirectMap<'static, DirectMapped>
     {
         // SAFETY: Phase 3 built the tables under the kernel root before any
         // caller of this module runs, they are never freed, and the entries of
         // the pages this module edits are written nowhere else.
-        unsafe { DirectMap::new(kernel_root_table_pa(), root_level(), &RESERVE) }
+        unsafe { DirectMap::new(kernel_root_table_pa(), Entries::root_level(), &RESERVE) }
     }
 
     /// Frames [`seed`] put in the reserve.

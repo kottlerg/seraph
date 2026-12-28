@@ -1186,9 +1186,9 @@ fn drain_into_descriptors(
 ///
 /// MUST run before any [`mint_phase7_body`] / [`boot_retype_aspace`] /
 /// [`boot_retype_cspace`] call against the seed, before Phase 9's
-/// `retype_allocate` of init's Thread slab, and before any `map_user_page`
-/// consumer (the kernel PT pool must be live before Phase 9's init bootstrap
-/// maps run).
+/// `retype_allocate` of init's Thread slab, and before any consumer of
+/// `AddressSpace::map_page` (the kernel PT pool must be live before Phase 9's
+/// init bootstrap maps run).
 ///
 /// # Safety
 /// Single-threaded Phase 7. Buddy active.

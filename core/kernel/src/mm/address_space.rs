@@ -65,6 +65,10 @@ use crate::cpu_mask::{AtomicCpuMask, MaskSource};
 use crate::mm::PAGE_SIZE;
 #[cfg(not(test))]
 use crate::mm::UserSpan;
+#[cfg(not(test))]
+use crate::mm::kernel_pt_pool::KernelPtPool;
+#[cfg(not(test))]
+use crate::mm::page_table::{UserTables, WarmLargeLeaf};
 use crate::mm::paging::phys_to_virt;
 #[cfg(not(test))]
 use crate::mm::user_span::{Caller, Target};
@@ -1158,6 +1162,39 @@ impl AddressSpace
         taken
     }
 
+    /// This space's tables, their frames from `aso`'s pool.
+    ///
+    /// # Safety
+    /// `aso` wraps *this* `AddressSpace`, and `pt_lock` is held for as long as
+    /// the result is used.
+    #[cfg(not(test))]
+    #[inline]
+    unsafe fn tables<'a>(
+        &'a self,
+        aso: &'a crate::cap::object::AddressSpaceObject,
+    ) -> UserTables<'a, crate::cap::object::AddressSpaceObject>
+    {
+        // SAFETY: root_virt is this space's live root, aso the source of its
+        // pooled tables, and the lock is held (caller's contract).
+        unsafe { UserTables::new(self.root_virt, aso) }
+    }
+
+    /// This space's tables for a walk that takes no frame of the space's pool:
+    /// a read, or a map of the boot path, whose tables come from the kernel's
+    /// page-table pool.
+    ///
+    /// # Safety
+    /// `pt_lock` is held for as long as the result is used, or no other CPU can
+    /// reach the tables.
+    #[cfg(not(test))]
+    #[inline]
+    unsafe fn unpooled_tables(&self) -> UserTables<'_, KernelPtPool>
+    {
+        // SAFETY: root_virt is this space's live root, and the lock is held
+        // (caller's contract).
+        unsafe { UserTables::new(self.root_virt, &KernelPtPool) }
+    }
+
     /// Map `virt` → `phys` as a 4 KiB page with the given permission flags,
     /// whose [`LeafGrant`](crate::mm::paging::LeafGrant) is those flags: no
     /// capability installed the leaf, so no permission change widens it.
@@ -1194,7 +1231,7 @@ impl AddressSpace
         flags: crate::mm::paging::PageFlags,
     ) -> Result<(), ()>
     {
-        use crate::arch::current::paging::{flush_page, map_user_page, translate_user_page};
+        use crate::arch::current::paging::flush_page;
 
         // No user leaf is ever installed outside the user range: below
         // `USER_VA_FLOOR`, a kernel load through a null pointer would read it.
@@ -1208,17 +1245,14 @@ impl AddressSpace
         crate::percpu::preempt_disable();
         self.pt_lock();
 
-        // SAFETY: root_virt is valid; virt is in user range; pt_lock is held,
-        // so the translation sees the leaf the map below replaces.
-        let prior = unsafe { translate_user_page(self.root_virt, virt) }.map(|(p, _)| p);
         // Intermediate page table frames are drawn from
         // `mm::kernel_pt_pool` (seeded once at Phase 7 with `POOL_SEED_PAGES`
         // from the pristine buddy). No buddy lock is taken on this path; the
         // pool lock nests under `pt_lock` (see the module's Concurrency note).
         let grant = crate::mm::paging::LeafGrant::of(flags);
-        // SAFETY: contract passed to caller; root_virt is valid; virt is
-        // in user range; phys is a valid 4 KiB-aligned physical address.
-        let Ok(outcome) = (unsafe { map_user_page(self.root_virt, virt, phys, flags, grant) })
+        // SAFETY: pt_lock is held until the unlock below.
+        let tables = unsafe { self.unpooled_tables() };
+        let Ok((outcome, prior)) = tables.map(virt, phys, flags, grant)
         else
         {
             self.pt_unlock();
@@ -1283,7 +1317,7 @@ impl AddressSpace
         aso: &crate::cap::object::AddressSpaceObject,
     ) -> Result<(), ()>
     {
-        use crate::arch::current::paging::{flush_page, map_user_page_pooled, translate_user_page};
+        use crate::arch::current::paging::flush_page;
 
         // The user range bounds every leaf, as in `map_page`.
         if !crate::mm::in_user_range(virt)
@@ -1295,11 +1329,10 @@ impl AddressSpace
         crate::percpu::preempt_disable();
         self.pt_lock();
 
-        // SAFETY: as in `map_page`.
-        let prior = unsafe { translate_user_page(self.root_virt, virt) }.map(|(p, _)| p);
-        // SAFETY: caller's contract; aso pairs with this AS.
-        let Ok(outcome) =
-            (unsafe { map_user_page_pooled(self.root_virt, virt, phys, flags, grant, aso) })
+        // SAFETY: aso wraps this AS (caller's contract); pt_lock is held until
+        // the unlock below.
+        let tables = unsafe { self.tables(aso) };
+        let Ok((outcome, prior)) = tables.map(virt, phys, flags, grant)
         else
         {
             self.pt_unlock();
@@ -1329,11 +1362,10 @@ impl AddressSpace
         Ok(())
     }
 
-    /// Map the [`USER_MAP_GROUP_PAGES`](crate::arch::current::paging::USER_MAP_GROUP_PAGES)
-    /// pages from `virt` to the contiguous frames from `phys` as one
-    /// contiguity group, a RISC-V Svnapot 64 KiB group
-    /// (core/kernel/docs/memory-internals.md § NAPOT Contiguity (RISC-V)), in
-    /// one hold of `pt_lock`: `true` when every page is mapped. `false`, with
+    /// Map the pages of [`GROUP_BYTES`](crate::mm::page_table::GROUP_BYTES) from
+    /// `virt` to the contiguous frames from `phys` as one contiguity group, a
+    /// RISC-V Svnapot 64 KiB group (core/kernel/docs/memory-internals.md
+    /// § NAPOT Contiguity (RISC-V)), in one hold of `pt_lock`: `true` when every page is mapped. `false`, with
     /// nothing changed, when the architecture has no group (x86-64), `virt`
     /// or `phys` is not aligned to a group, a page of the window lies outside
     /// the user range or is already mapped, a frame's mapping count is
@@ -1358,14 +1390,12 @@ impl AddressSpace
         aso: &crate::cap::object::AddressSpaceObject,
     ) -> bool
     {
-        use crate::arch::current::paging::{
-            USER_MAP_GROUP_PAGES, flush_page, map_user_group_pooled,
-        };
+        use crate::arch::current::paging::flush_page;
         use crate::mm::PAGE_SIZE;
+        use crate::mm::page_table::GROUP_BYTES;
 
-        const GROUP_BYTES: u64 = (USER_MAP_GROUP_PAGES as u64).wrapping_mul(PAGE_SIZE as u64);
         const LAST_PAGE: u64 = GROUP_BYTES.wrapping_sub(PAGE_SIZE as u64);
-        if USER_MAP_GROUP_PAGES <= 1 || !(virt | phys).is_multiple_of(GROUP_BYTES)
+        if LAST_PAGE == 0 || !(virt | phys).is_multiple_of(GROUP_BYTES)
         {
             return false;
         }
@@ -1402,10 +1432,8 @@ impl AddressSpace
         }
         crate::percpu::preempt_disable();
         self.pt_lock();
-        // SAFETY: caller's contract; pt_lock is held; virt and phys are
-        // group-aligned (checked above); aso pairs with this AS.
-        let mapped =
-            unsafe { map_user_group_pooled(self.root_virt, virt, phys, flags, grant, aso) };
+        // SAFETY: aso wraps this AS (caller's contract); pt_lock is held.
+        let mapped = unsafe { self.tables(aso) }.map_group(virt, phys, flags, grant);
         if mapped
         {
             for offset in pages()
@@ -1519,18 +1547,14 @@ impl AddressSpace
     #[cfg(not(test))]
     pub unsafe fn unmap_page(&self, virt: u64, aso: &crate::cap::object::AddressSpaceObject)
     {
-        use crate::arch::current::paging::{flush_page, translate_user_page, unmap_user_page};
+        use crate::arch::current::paging::flush_page;
 
         crate::percpu::preempt_disable();
         self.pt_lock();
 
-        // SAFETY: root_virt is valid; virt is in user range (caller's
-        // contract); pt_lock is held, so this is the leaf the unmap clears.
-        let prior = unsafe { translate_user_page(self.root_virt, virt) }.map(|(p, _)| p);
-        // Remove the mapping via arch-specific page table walk.
-        // SAFETY: root_virt is valid; virt is in user range and aso wraps this
-        // AS (caller's contract); pt_lock is held.
-        unsafe { unmap_user_page(self.root_virt, virt, aso) };
+        // SAFETY: aso wraps this AS (caller's contract); pt_lock is held until
+        // the unlock below.
+        let prior = unsafe { self.tables(aso) }.unmap(virt);
 
         // Local TLB invalidation for the unmapped page, under pt_lock. The
         // current CPU does not IPI itself.
@@ -1632,8 +1656,6 @@ impl AddressSpace
         aso: &crate::cap::object::AddressSpaceObject,
     ) -> usize
     {
-        use crate::arch::current::paging::{translate_user_page, unmap_user_page};
-
         let (Some(virts), Some(physes)) = (
             span_pages(virt_base, page_count),
             span_pages(phys_base, page_count),
@@ -1647,17 +1669,14 @@ impl AddressSpace
         self.pt_lock();
         let mut unmapped = 0usize;
         let mut batch = crate::mm::frame_map::ReleaseBatch::new();
+        // SAFETY: aso wraps this AS (caller's contract); pt_lock is held until
+        // the unlock below.
+        let tables = unsafe { self.tables(aso) };
         for (virt, phys) in virts.zip(physes)
         {
-            // SAFETY: root_virt is valid; virt is in user range (caller's
-            // contract); pt_lock is held, so the translation and the unmap see
-            // the same entry.
-            let mapped = unsafe { translate_user_page(self.root_virt, virt) };
-            if mapped.is_some_and(|(p, _)| p == phys)
+            if tables.translate(virt).is_some_and(|(p, _)| p == phys)
             {
-                // SAFETY: as for the translation above, under the same
-                // pt_lock hold; aso wraps this AS (caller's contract).
-                unsafe { unmap_user_page(self.root_virt, virt, aso) };
+                tables.unmap(virt);
                 // At most page_count, so the count never saturates.
                 unmapped = unmapped.saturating_add(1);
                 self.batch_cleared_frame(&mut batch, phys, virt_base, page_count);
@@ -1721,13 +1740,9 @@ impl AddressSpace
     #[cfg(not(test))]
     pub unsafe fn release_frames_step(&self, from: &mut u64) -> bool
     {
-        // SAFETY: root_virt is this space's valid root; nothing modifies its
-        // tables any more (contract).
-        let next = unsafe {
-            crate::arch::current::paging::next_user_leaves(self.root_virt, *from, |phys| {
-                crate::mm::frame_map::lower(phys);
-            })
-        };
+        // SAFETY: nothing else reaches the tree any more (contract).
+        let tables = unsafe { self.unpooled_tables() };
+        let next = tables.next_leaves(*from, crate::mm::frame_map::lower);
         *from = next.unwrap_or(0);
         next.is_some()
     }
@@ -1899,8 +1914,6 @@ impl AddressSpace
         tables: crate::mm::paging::EmptyTables,
     ) -> usize
     {
-        use crate::arch::current::paging::unmap_user_region_pooled;
-
         crate::percpu::preempt_disable();
         self.pt_lock();
 
@@ -1910,21 +1923,12 @@ impl AddressSpace
         // its frame-map release.
         let mut batch = crate::mm::frame_map::ReleaseBatch::new();
         let mut cleared = false;
-        // SAFETY: root_virt is valid; aso wraps this AS; the piece is
-        // user-range (caller's contract); pt_lock is held.
-        let freed = unsafe {
-            unmap_user_region_pooled(
-                self.root_virt,
-                virt_base,
-                page_count,
-                aso,
-                tables,
-                &mut |phys| {
-                    cleared = true;
-                    self.batch_cleared_frame(&mut batch, phys, virt_base, page_count);
-                },
-            )
-        };
+        // SAFETY: aso wraps this AS (caller's contract); pt_lock is held.
+        let freed =
+            unsafe { self.tables(aso) }.unmap_span(virt_base, page_count, tables, &mut |phys| {
+                cleared = true;
+                self.batch_cleared_frame(&mut batch, phys, virt_base, page_count);
+            });
         if cleared || freed != 0
         {
             let tables = if freed == 0
@@ -1970,24 +1974,22 @@ impl AddressSpace
         aso: &crate::cap::object::AddressSpaceObject,
     ) -> Result<bool, crate::mm::paging::PagingError>
     {
-        use crate::arch::current::paging::{flush_page, protect_user_page};
+        use crate::arch::current::paging::flush_page;
 
         crate::percpu::preempt_disable();
         self.pt_lock();
 
-        // SAFETY: root_virt is valid; virt is in user range and aso wraps this
-        // AS (caller's contract); pt_lock is held.
-        let (outcome, may_promote) =
-            match unsafe { protect_user_page(self.root_virt, virt, flags, aso) }
+        // SAFETY: aso wraps this AS (caller's contract); pt_lock is held.
+        let (outcome, may_promote) = match unsafe { self.tables(aso) }.protect(virt, flags)
+        {
+            Ok(protected) => protected,
+            Err(e) =>
             {
-                Ok(protected) => protected,
-                Err(e) =>
-                {
-                    self.pt_unlock();
-                    crate::percpu::preempt_enable();
-                    return Err(e);
-                }
-            };
+                self.pt_unlock();
+                crate::percpu::preempt_enable();
+                return Err(e);
+            }
+        };
 
         // Local TLB invalidation for the protected page, under pt_lock. The
         // current CPU does not IPI itself.
@@ -2027,24 +2029,19 @@ impl AddressSpace
     pub unsafe fn read_accessed(&self, virt_base: u64, page_count: usize, bitmap: &mut [u8])
     -> u64
     {
-        use crate::arch::current::paging::read_user_accessed;
-
         let mut accessed = 0u64;
         crate::percpu::preempt_disable();
         self.pt_lock();
-        // SAFETY: root_virt is valid, pt_lock is held, and the range is in the
-        // user half (caller's contract).
-        unsafe {
-            read_user_accessed(self.root_virt, virt_base, page_count, &mut |va| {
-                if let Some((index, bit)) = harvest_bit(virt_base, va)
-                    && let Some(byte) = bitmap.get_mut(index)
-                {
-                    *byte |= bit;
-                }
-                // At most `page_count` pages are reported.
-                accessed = accessed.saturating_add(1);
-            });
-        }
+        // SAFETY: pt_lock is held.
+        unsafe { self.unpooled_tables() }.read_accessed(virt_base, page_count, &mut |va| {
+            if let Some((index, bit)) = harvest_bit(virt_base, va)
+                && let Some(byte) = bitmap.get_mut(index)
+            {
+                *byte |= bit;
+            }
+            // At most `page_count` pages are reported.
+            accessed = accessed.saturating_add(1);
+        });
         self.pt_unlock();
         crate::percpu::preempt_enable();
         accessed
@@ -2076,23 +2073,29 @@ impl AddressSpace
         split: Option<&crate::cap::object::AddressSpaceObject>,
     )
     {
-        use crate::arch::current::paging::clear_user_accessed;
-
+        let reported = |va| {
+            harvest_bit(virt_base, va)
+                .and_then(|(index, bit)| Some(bitmap.get(index)? & bit != 0))
+                .unwrap_or(false)
+        };
         crate::percpu::preempt_disable();
         self.pt_lock();
-        // SAFETY: as for read_accessed (caller's contract).
-        let demoted = unsafe {
-            clear_user_accessed(
-                self.root_virt,
+        let demoted = match split
+        {
+            // SAFETY: aso wraps this AS (caller's contract); pt_lock is held.
+            Some(aso) => unsafe { self.tables(aso) }.clear_accessed(
                 virt_base,
                 page_count,
-                &|va| {
-                    harvest_bit(virt_base, va)
-                        .and_then(|(index, bit)| Some(bitmap.get(index)? & bit != 0))
-                        .unwrap_or(false)
-                },
-                split,
-            )
+                &reported,
+                WarmLargeLeaf::Split,
+            ),
+            // SAFETY: pt_lock is held.
+            None => unsafe { self.unpooled_tables() }.clear_accessed(
+                virt_base,
+                page_count,
+                &reported,
+                WarmLargeLeaf::Keep,
+            ),
         };
         self.pt_unlock();
         if demoted
@@ -2173,22 +2176,20 @@ impl AddressSpace
         aso: &crate::cap::object::AddressSpaceObject,
     ) -> (u64, usize)
     {
-        use crate::arch::current::paging::{finish_user_promotion, promote_user_window};
-
         let mut replaced = [(0u64, 0u64); PROMOTE_BATCH];
         let mut count = 0usize;
         crate::percpu::preempt_disable();
         self.pt_lock();
+        // SAFETY: aso wraps this AS (caller's contract); pt_lock is held until
+        // the unlock below.
+        let tables = unsafe { self.tables(aso) };
         for slot in &mut replaced
         {
             if window >= hi
             {
                 break;
             }
-            // SAFETY: root_virt is valid, pt_lock is held with preemption
-            // disabled, and the window is 2 MiB-aligned in the user half
-            // (hi lies there).
-            if let Some(table) = unsafe { promote_user_window(self.root_virt, window) }
+            if let Some(table) = tables.promote(window)
             {
                 *slot = (window, table);
                 // At most PROMOTE_BATCH.
@@ -2204,10 +2205,9 @@ impl AddressSpace
             self.invalidate_everywhere();
             for &(promoted_window, table) in replaced.iter().filter(|&&(_, table)| table != 0)
             {
-                // SAFETY: the same pt_lock hold, after the invalidation;
-                // table is what promote_user_window returned for the
-                // window, and aso wraps this AS (caller's contract).
-                unsafe { finish_user_promotion(self.root_virt, promoted_window, table, aso) };
+                // SAFETY: table is what promote returned for the window under
+                // this pt_lock hold, and the invalidation is done.
+                unsafe { tables.finish_promotion(promoted_window, table) };
             }
         }
         self.pt_unlock();
@@ -2261,25 +2261,21 @@ impl AddressSpace
     #[cfg(not(test))]
     pub unsafe fn list_pages(&self, start: u64, hi: u64, runs: &mut PageRuns<'_>) -> u64
     {
-        use crate::arch::current::paging::{scan_user_leaves, user_leaf_flags};
+        use crate::arch::current::paging::user_leaf_flags;
 
         let ram_top = crate::mm::init::ram_top();
         crate::percpu::preempt_disable();
         self.pt_lock();
-        // SAFETY: root_virt is the valid root, pt_lock is held, and the span
-        // is page-aligned in the user half (caller's contract).
-        let resume = unsafe {
-            scan_user_leaves(
-                self.root_virt,
-                start,
-                hi,
-                PAGE_SCAN_BUDGET,
-                &mut |va, phys, pte| {
-                    user_leaf_flags(pte)
-                        .is_none_or(|flags| runs.push(va, page_run_prot(flags, phys, ram_top)))
-                },
-            )
-        };
+        // SAFETY: pt_lock is held.
+        let resume = unsafe { self.unpooled_tables() }.scan(
+            start,
+            hi,
+            PAGE_SCAN_BUDGET,
+            &mut |va, phys, pte| {
+                user_leaf_flags(pte)
+                    .is_none_or(|flags| runs.push(va, page_run_prot(flags, phys, ram_top)))
+            },
+        );
         self.pt_unlock();
         crate::percpu::preempt_enable();
         resume
@@ -2320,7 +2316,7 @@ impl AddressSpace
     ) -> Result<(), SyscallError>
     {
         use crate::arch::current::cpu::copy_once;
-        use crate::arch::current::paging::{translate_user_page, user_leaf_flags, user_leaf_grant};
+        use crate::arch::current::paging::{user_leaf_flags, user_leaf_grant};
 
         let (buffer, write) = match &copy
         {
@@ -2331,12 +2327,13 @@ impl AddressSpace
         let ram_top = crate::mm::init::ram_top();
         crate::percpu::preempt_disable();
         self.pt_lock();
+        // SAFETY: pt_lock is held until the unlock below.
+        let tables = unsafe { self.unpooled_tables() };
         let checked = (|| {
             for span in page_spans(va, len)
             {
-                // SAFETY: root_virt is the valid root; pt_lock is held, so no
-                // concurrent walk edits the tables.
-                let (phys, pte) = unsafe { translate_user_page(self.root_virt, span.page) }
+                let (phys, pte) = tables
+                    .translate(span.page)
                     .ok_or(SyscallError::InvalidAddress)?;
                 let flags = user_leaf_flags(pte).ok_or(SyscallError::InvalidAddress)?;
                 thread_mem_page_check(flags, phys, ram_top)?;
@@ -2353,9 +2350,9 @@ impl AddressSpace
         {
             for span in page_spans(va, len)
             {
-                // SAFETY: as above; the check pass found every page mapped
-                // under this hold, so the translation repeats.
-                let Some((phys, _)) = (unsafe { translate_user_page(self.root_virt, span.page) })
+                // The check pass found every page mapped under this hold, so the
+                // translation repeats.
+                let Some((phys, _)) = tables.translate(span.page)
                 else
                 {
                     continue;
@@ -2365,7 +2362,7 @@ impl AddressSpace
                 // the frame below the top of RAM (thread_mem_page_check). Such
                 // a user leaf names normal memory (a Memory capability's
                 // frame, or RAM the kernel mapped for init): SYS_MMIO_MAP
-                // installs device frames uncacheable, and protect_user_page
+                // installs device frames uncacheable, and UserTables::protect
                 // keeps a leaf's memory type. The direct map covers every
                 // frame below the top of RAM but the kernel's stack guard
                 // pages, which no user leaf maps, so `frame` is a mapped alias
@@ -2442,7 +2439,7 @@ impl AddressSpace
     ) -> Result<(), crate::uaccess::RestartableError>
     {
         use crate::arch::current::cpu::copy_once;
-        use crate::arch::current::paging::{translate_user_page, user_leaf_flags};
+        use crate::arch::current::paging::user_leaf_flags;
         use crate::uaccess::{RestartableError, UserCopyFault};
 
         let (buffer, access) = match &copy
@@ -2454,11 +2451,10 @@ impl AddressSpace
         let ram_top = crate::mm::init::ram_top();
         crate::percpu::preempt_disable();
         self.pt_lock();
+        // SAFETY: pt_lock is held until the unlock below.
+        let tables = unsafe { self.unpooled_tables() };
         let checked = page_spans(va, len).try_for_each(|span| {
-            // SAFETY: root_virt is the valid root; pt_lock is held, so no
-            // concurrent walk edits the tables.
-            let leaf = unsafe { translate_user_page(self.root_virt, span.page) };
-            let (phys, flags) = match leaf
+            let (phys, flags) = match tables.translate(span.page)
             {
                 Some((phys, pte)) => (phys, user_leaf_flags(pte)),
                 None => (0, None),
@@ -2481,9 +2477,9 @@ impl AddressSpace
         {
             for span in page_spans(va, len)
             {
-                // SAFETY: as above; the check pass found every page mapped
-                // under this hold, so the translation repeats.
-                let Some((phys, _)) = (unsafe { translate_user_page(self.root_virt, span.page) })
+                // The check pass found every page mapped under this hold, so the
+                // translation repeats.
+                let Some((phys, _)) = tables.translate(span.page)
                 else
                 {
                     continue;
@@ -2563,18 +2559,17 @@ impl AddressSpace
         mut pin: impl FnMut(u64) -> Result<(), ()>,
     ) -> Result<(), (usize, SourceStop)>
     {
-        use crate::arch::current::paging::{translate_user_page, user_leaf_flags};
+        use crate::arch::current::paging::user_leaf_flags;
 
         let ram_top = crate::mm::init::ram_top();
         crate::percpu::preempt_disable();
         self.pt_lock();
+        // SAFETY: pt_lock is held until the unlock below.
+        let tables = unsafe { self.unpooled_tables() };
         let mut walk = || {
             for (index, page) in page_spans(src.base(), src.size()).enumerate()
             {
-                // SAFETY: root_virt is the valid root; pt_lock is held, so no
-                // concurrent walk edits the tables.
-                let leaf = unsafe { translate_user_page(self.root_virt, page.page) };
-                let (phys, flags) = match leaf
+                let (phys, flags) = match tables.translate(page.page)
                 {
                     Some((phys, pte)) => (phys, user_leaf_flags(pte)),
                     None => (0, None),
@@ -2961,7 +2956,7 @@ impl<'a> LeafPiece<'a>
         grant: crate::mm::paging::LeafGrant,
     ) -> Result<(), ()>
     {
-        use crate::arch::current::paging::{flush_page, map_user_page_pooled, translate_user_page};
+        use crate::arch::current::paging::flush_page;
 
         // The user range bounds every leaf, as in `AddressSpace::map_page`.
         if !crate::mm::in_user_range(virt)
@@ -2972,13 +2967,10 @@ impl<'a> LeafPiece<'a>
         // `AddressSpace::map_page` does.
         crate::mm::frame_map::raise(phys)?;
         self.aspace.pt_lock();
-        // SAFETY: root_virt is valid; virt is in user range; pt_lock is held,
-        // so the translation sees the leaf the map below replaces.
-        let prior = unsafe { translate_user_page(self.aspace.root_virt, virt) }.map(|(p, _)| p);
-        // SAFETY: the caller's contract and `begin`'s; pt_lock is held.
-        let Ok(outcome) = (unsafe {
-            map_user_page_pooled(self.aspace.root_virt, virt, phys, flags, grant, self.aso)
-        })
+        // SAFETY: aso wraps this AS (`begin`'s contract); pt_lock is held until
+        // the unlock below.
+        let tables = unsafe { self.aspace.tables(self.aso) };
+        let Ok((outcome, prior)) = tables.map(virt, phys, flags, grant)
         else
         {
             self.aspace.pt_unlock();
@@ -3029,21 +3021,20 @@ impl<'a> LeafPiece<'a>
         flags: crate::mm::paging::PageFlags,
     ) -> Result<bool, crate::mm::paging::PagingError>
     {
-        use crate::arch::current::paging::{flush_page, protect_user_page};
+        use crate::arch::current::paging::flush_page;
 
         self.aspace.pt_lock();
-        // SAFETY: root_virt is valid; virt is in user range and aso wraps this
-        // AS (`begin`'s contract); pt_lock is held.
-        let (outcome, may_promote) =
-            match unsafe { protect_user_page(self.aspace.root_virt, virt, flags, self.aso) }
+        // SAFETY: aso wraps this AS (`begin`'s contract); pt_lock is held.
+        let (outcome, may_promote) = match unsafe { self.aspace.tables(self.aso) }
+            .protect(virt, flags)
+        {
+            Ok(protected) => protected,
+            Err(e) =>
             {
-                Ok(protected) => protected,
-                Err(e) =>
-                {
-                    self.aspace.pt_unlock();
-                    return Err(e);
-                }
-            };
+                self.aspace.pt_unlock();
+                return Err(e);
+            }
+        };
         // SAFETY: virt is a valid user virtual address.
         unsafe { flush_page(virt) };
         self.aspace.pt_unlock();

@@ -20,7 +20,7 @@
 //!   `pt_growth_budget_bytes`-zero failure path on both arches.
 //! - **Deep PT walk** — mapping into a wide VA range forces the per-AS
 //!   pool to allocate multiple intermediate PT pages. Verifies the
-//!   per-arch `map_user_page_pooled` walker handles intermediate-page
+//!   kernel's `UserTables::map` handles intermediate-page
 //!   allocation correctly.
 //! - **`CSpace` slot-page growth** — populating slots beyond the first
 //!   `CSpace` slot page demonstrates `CSpace::grow` consuming pool pages.

@@ -1252,6 +1252,7 @@ pub(super) fn read_stack(authority: u64, name: &[u8], what: &str) -> StackPages
     let threads = attach(authority, process, what);
     let main = *threads.first().expect("the attach returned a thread");
     let suspended = Suspended::new(&[main], what);
+    suspended.await_delivered(what);
     let mut regs = [0u8; REGS_SIZE];
     let read = syscall::thread_read_regs(main, 0, &mut regs);
     drop(suspended);

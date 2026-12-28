@@ -16,6 +16,10 @@
 //! raw bit position, is refused, and so is the stop kind
 //! (`ipc::stop_labels::STOP_AUTHORITY`), which svcmgr alone mints.
 //!
+//! Each right is served on one of the provider's endpoints ([`Endpoint`]),
+//! which its row states, and svcmgr publishes the entry's SEND on that one. An
+//! entry naming rights served on two endpoints is refused.
+//!
 //! [`entry`] reads an entry with no allocation, so its proofs take every
 //! entry up to their bounds (`crate::property`).
 
@@ -26,6 +30,43 @@ use ipc::badge::{Badge, Kind, Rights};
 /// badged, so its holder cannot badge it.
 pub const PROVIDED_IDENTITY: u64 = 1;
 
+/// The endpoint of a provider that an entry's SEND is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Endpoint
+{
+    /// The service endpoint, which svcmgr makes for every provider.
+    Service,
+    /// The shutdown endpoint, which svcmgr makes for a provider an entry of
+    /// whose recipe names a right served on it, so no caller of the service
+    /// endpoint stands ahead of a shutdown request.
+    Shutdown,
+}
+
+/// svcmgr's source capability of each of a provider's endpoints, 0 where it
+/// made none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Endpoints
+{
+    /// The service endpoint's source.
+    pub service: u64,
+    /// The shutdown endpoint's source.
+    pub shutdown: u64,
+}
+
+impl Endpoints
+{
+    /// The source of the endpoint `endpoint`.
+    #[must_use]
+    pub const fn of(self, endpoint: Endpoint) -> u64
+    {
+        match endpoint
+        {
+            Endpoint::Service => self.service,
+            Endpoint::Shutdown => self.shutdown,
+        }
+    }
+}
+
 /// A right of a kind, by the name a recipe gives it.
 #[derive(Clone, Copy, Debug)]
 pub struct NamedRight
@@ -34,6 +75,18 @@ pub struct NamedRight
     pub name: &'static str,
     /// The right.
     pub right: Rights,
+    /// The endpoint that serves the right.
+    pub endpoint: Endpoint,
+}
+
+/// The right `right` of the service endpoint, named `name`.
+const fn right(name: &'static str, right: Rights) -> NamedRight
+{
+    NamedRight {
+        name,
+        right,
+        endpoint: Endpoint::Service,
+    }
 }
 
 /// A kind of a provider's endpoint that a recipe may name, with its rights.
@@ -80,44 +133,36 @@ const fn client(rights: &'static [NamedRight]) -> NamedKind
 pub const PROVIDERS: &[Provider] = &[
     Provider {
         service: "acpid",
-        kinds: &[client(&[NamedRight {
-            name: "power",
-            right: ipc::acpid_labels::POWER_AUTHORITY,
-        }])],
+        kinds: &[client(&[right(
+            "power",
+            ipc::acpid_labels::POWER_AUTHORITY,
+        )])],
     },
     Provider {
         service: "crashd",
-        kinds: &[client(&[NamedRight {
-            name: "live-core",
-            right: ipc::crashd_labels::LIVE_CORE_AUTHORITY,
-        }])],
+        kinds: &[client(&[right(
+            "live-core",
+            ipc::crashd_labels::LIVE_CORE_AUTHORITY,
+        )])],
     },
     Provider {
         service: "pwrmgr",
-        kinds: &[client(&[NamedRight {
-            name: "shutdown",
-            right: ipc::pwrmgr_labels::SHUTDOWN_AUTHORITY,
-        }])],
+        kinds: &[client(&[right(
+            "shutdown",
+            ipc::pwrmgr_labels::SHUTDOWN_AUTHORITY,
+        )])],
     },
     Provider {
         service: "sessiond",
         kinds: &[client(&[
-            NamedRight {
-                name: "operator",
-                right: ipc::sessiond_labels::OPERATOR_AUTHORITY,
-            },
+            right("operator", ipc::sessiond_labels::OPERATOR_AUTHORITY),
             NamedRight {
                 name: "shutdown",
                 right: ipc::sessiond_labels::SHUTDOWN_AUTHORITY,
+                endpoint: Endpoint::Shutdown,
             },
-            NamedRight {
-                name: "console",
-                right: ipc::sessiond_labels::CONSOLE_AUTHORITY,
-            },
-            NamedRight {
-                name: "remote",
-                right: ipc::sessiond_labels::REMOTE_AUTHORITY,
-            },
+            right("console", ipc::sessiond_labels::CONSOLE_AUTHORITY),
+            right("remote", ipc::sessiond_labels::REMOTE_AUTHORITY),
         ])],
     },
     Provider {
@@ -144,8 +189,8 @@ pub fn provider(service: &str) -> Option<&'static Provider>
     PROVIDERS.iter().find(|p| p.service == service)
 }
 
-/// One entry read: the name's length, the badge, and whether the SEND is
-/// published with `GRANT`.
+/// One entry read: the name's length, the badge, whether the SEND is
+/// published with `GRANT`, and the endpoint it is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry
 {
@@ -155,6 +200,9 @@ pub struct Entry
     pub badge: u64,
     /// Whether svcmgr publishes the SEND with `GRANT`.
     pub grant: bool,
+    /// The endpoint the SEND is on: the one that serves the entry's rights,
+    /// the service endpoint for an entry naming none.
+    pub endpoint: Endpoint,
 }
 
 /// Why an entry is refused.
@@ -177,6 +225,8 @@ pub enum Refusal
     UnknownRight,
     /// A right is named twice.
     RepeatedRight,
+    /// The entry names rights served on two endpoints.
+    TwoEndpoints,
 }
 
 impl Refusal
@@ -198,6 +248,7 @@ impl Refusal
             Self::UnknownKind => "provides names a kind its provider does not define",
             Self::UnknownRight => "provides names a right its kind does not define",
             Self::RepeatedRight => "provides names a right twice",
+            Self::TwoEndpoints => "provides names rights its provider serves on two endpoints",
         }
     }
 }
@@ -238,19 +289,21 @@ pub fn entry(service: &str, token: &[u8]) -> Result<Entry, Refusal>
             name_len,
             badge: 0,
             grant: false,
+            endpoint: Endpoint::Service,
         });
     };
-    let (badge, grant) = kind_suffix(service, suffix)?;
+    let (badge, grant, endpoint) = kind_suffix(service, suffix)?;
     Ok(Entry {
         name_len,
         badge,
         grant,
+        endpoint,
     })
 }
 
-/// Read a suffix naming a kind: `<kind>[+<right>]...[:grant]`, into the badge
-/// and whether it asks for `GRANT`.
-fn kind_suffix(service: &str, suffix: &[u8]) -> Result<(u64, bool), Refusal>
+/// Read a suffix naming a kind: `<kind>[+<right>]...[:grant]`, into the badge,
+/// whether it asks for `GRANT`, and the endpoint its rights are served on.
+fn kind_suffix(service: &str, suffix: &[u8]) -> Result<(u64, bool, Endpoint), Refusal>
 {
     let (spec, grant) = match find(suffix, b':')
     {
@@ -284,6 +337,8 @@ fn kind_suffix(service: &str, suffix: &[u8]) -> Result<(u64, bool), Refusal>
         .find(|k| k.name.as_bytes() == kind_name)
         .ok_or(Refusal::UnknownKind)?;
     let mut rights = Rights::NONE;
+    let mut endpoint = None;
+    let mut split = false;
     for piece in pieces
     {
         if piece.is_empty()
@@ -294,20 +349,24 @@ fn kind_suffix(service: &str, suffix: &[u8]) -> Result<(u64, bool), Refusal>
         {
             return Err(Refusal::RawBit);
         }
-        let right = kind
+        let named = kind
             .rights
             .iter()
             .find(|r| r.name.as_bytes() == piece)
-            .ok_or(Refusal::UnknownRight)?
-            .right;
-        if rights.contains(right)
+            .ok_or(Refusal::UnknownRight)?;
+        if rights.contains(named.right)
         {
             return Err(Refusal::RepeatedRight);
         }
-        rights = rights.union(right);
+        rights = rights.union(named.right);
+        split |= *endpoint.get_or_insert(named.endpoint) != named.endpoint;
+    }
+    if split
+    {
+        return Err(Refusal::TwoEndpoints);
     }
     let badge = Badge::with_identity_bits(kind.kind, rights, PROVIDED_IDENTITY).raw();
-    Ok((badge, grant))
+    Ok((badge, grant, endpoint.unwrap_or(Endpoint::Service)))
 }
 
 /// Whether an entry of badge `badge` can be a shutdown actuator's: the
@@ -420,7 +479,8 @@ mod tests
                 Ok(Entry {
                     name_len: 5,
                     badge: 0,
-                    grant: false
+                    grant: false,
+                    endpoint: Endpoint::Service
                 })
             );
         }
@@ -466,6 +526,51 @@ mod tests
             read("sessiond", "s:client+operator+operator"),
             Err(Refusal::RepeatedRight)
         );
+    }
+
+    // Defect caught: sessiond's shutdown name published on its service
+    // endpoint, where an operator SEND's holders queue ahead of END_SESSIONS,
+    // or another name on the shutdown endpoint, whose one thread its holder
+    // could then keep from it; or one SEND asked to reach both.
+    #[test]
+    fn a_right_is_served_on_the_endpoint_its_row_states()
+    {
+        let endpoint = |service, token| read(service, token).map(|e| e.endpoint);
+        assert_eq!(
+            endpoint("sessiond", "s:client+shutdown"),
+            Ok(Endpoint::Shutdown)
+        );
+        for token in [
+            "s",
+            "s:client",
+            "s:client+operator+remote:grant",
+            "s:client+operator+console:grant",
+        ]
+        {
+            assert_eq!(
+                endpoint("sessiond", token),
+                Ok(Endpoint::Service),
+                "{token}"
+            );
+        }
+        for token in [
+            "s:client+shutdown+operator",
+            "s:client+operator+shutdown:grant",
+        ]
+        {
+            assert_eq!(
+                endpoint("sessiond", token),
+                Err(Refusal::TwoEndpoints),
+                "{token}"
+            );
+        }
+        for row in PROVIDERS.iter().filter(|p| p.service != "sessiond")
+        {
+            for named in row.kinds.iter().flat_map(|k| k.rights)
+            {
+                assert_eq!(named.endpoint, Endpoint::Service, "{}", row.service);
+            }
+        }
     }
 
     // Defect caught: a kind entry minted with another kind, rights or a zero

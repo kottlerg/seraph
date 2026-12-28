@@ -451,14 +451,17 @@ pub struct Definition
     /// Published-registry names svcmgr resolves at launch time and
     /// injects positionally into the child's bootstrap rounds.
     pub seed: Vec<String>,
-    /// Registry names this service's own service endpoint is published
+    /// Registry names this service's own endpoints are published
     /// under. When non-empty, svcmgr's launch path creates a service
     /// endpoint, serves its RECV half as bootstrap cap[0] (ahead of the
     /// `seed` caps), and publishes one SEND half per entry — each stamped
-    /// with that entry's [`ProvidedName::badge`] — into the discovery
-    /// registry. The endpoint persists across restarts (svcmgr holds the
-    /// source), so cached client caps survive a crash-restart cycle and no
-    /// re-publish is needed. Empty for pure-consumer services that only
+    /// with that entry's [`ProvidedName::badge`], on the endpoint
+    /// [`ProvidedName::endpoint`] states — into the discovery
+    /// registry. When an entry is on the shutdown endpoint
+    /// ([`Definition::shutdown_endpoint`]) it creates that one too and serves
+    /// its RECV half in the last bootstrap slot. The endpoints persist across
+    /// restarts (svcmgr holds the sources), so cached client caps survive a
+    /// crash-restart cycle and no re-publish is needed. Empty for pure-consumer services that only
     /// receive `seed` caps. Reconciliation launches a provider ahead of pure
     /// consumers, and after each provider whose name it seeds
     /// ([`launch_order`]), so its names resolve before they are queried.
@@ -549,9 +552,10 @@ pub struct Definition
     pub stop_source: Option<stop::StopClass>,
     /// `stop_endpoint = yes` gives a stop source an endpoint of its own for the
     /// stop protocol: svcmgr creates it with the service, holds its original
-    /// across the service's restarts, delivers its RECV in the last bootstrap
-    /// slot, after the seeds, the authority caps, the core-death RECV and the
-    /// session creator, and derives from it the SEND
+    /// across the service's restarts, delivers its RECV in the bootstrap slot
+    /// after the seeds, the authority caps, the core-death RECV and the session
+    /// creator, before the shutdown endpoint's when the service has one
+    /// ([`Definition::shutdown_endpoint`]), and derives from it the SEND
     /// `svcmgr_labels::LIST_STOP_SOURCES` hands a stop-authority holder, in
     /// place of one on the service endpoint. No name is published for it. The
     /// parser requires `stop_source`. `false` for every other service.
@@ -573,6 +577,19 @@ pub struct Definition
     /// when both are present). `None` = unspecified: the service inherits
     /// a copy of svcmgr's own band.
     pub sched_max: Option<u8>,
+}
+
+impl Definition
+{
+    /// Whether svcmgr makes the service a shutdown endpoint: an entry of its
+    /// `provides` names a right served there (`provides::Endpoint::Shutdown`).
+    #[must_use]
+    pub fn shutdown_endpoint(&self) -> bool
+    {
+        self.provides
+            .iter()
+            .any(|p| p.endpoint == provides::Endpoint::Shutdown)
+    }
 }
 
 /// One published name in a service's `provides = ...` list, with the
@@ -597,6 +614,9 @@ pub struct ProvidedName
     /// can move caps to the provider. Such a name is seed-only, so
     /// `QUERY_ENDPOINT` never yields `GRANT`.
     pub grant: bool,
+    /// The endpoint of the provider's the SEND is on, which the entry's rights
+    /// decide (`provides::NamedRight::endpoint`).
+    pub endpoint: provides::Endpoint,
 }
 
 impl ProvidedName

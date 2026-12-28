@@ -1557,7 +1557,7 @@ impl Sessiond
         // docs/ipc-design.md § Multi-threaded servers, taken because procmgr
         // never calls sessiond, so the call cannot wait on a thread that waits
         // for this lock; the threads that open sessions and the service threads
-        // take it, the stop thread never does.
+        // take it, the stop thread and the shutdown thread never do.
         self.deaths()
             .bind_with(|queue| calls::observe(handle, queue, key))
     }
@@ -2086,9 +2086,10 @@ impl Sessiond
     /// End the session in `slot`, retired for its leader's end (`why`, for
     /// the log), then power the system off when its profile's `on_exit` is
     /// `shutdown`, as the usertest image's test profile's is. The call to
-    /// pwrmgr holds this service thread: pwrmgr's shutdown asks for
-    /// `END_SESSIONS` on another, and with the power off no reply comes. A
-    /// reply, pwrmgr's refusal, is logged, and the system runs on.
+    /// pwrmgr holds this service thread: the shutdown thread serves the
+    /// `END_SESSIONS` pwrmgr's shutdown asks for, and with the power off no
+    /// reply comes. A reply, pwrmgr's refusal, is logged, and the system runs
+    /// on.
     fn end_by_leader(&self, slot: usize, why: &str)
     {
         let profile = self

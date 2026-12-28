@@ -68,7 +68,7 @@ seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount v
 | `namespace` | yes | One of `none`, `universal`, `subtree:<path>:<rights>`. |
 | `cwd` | no | Path interpreted relative to svcmgr's universal root; must lie inside the namespace (see [`cwd`](#cwd)). Forbidden when `namespace = none`. |
 | `seed` | no | Space-separated discovery-registry names, resolved positionally (cap[i] = i-th name; cap[i+1] for a `provides` service). Any number of names; slots past one bootstrap round's `MSG_CAP_SLOTS_MAX` (4) caps ride in further rounds; see [`seed`](#seed). |
-| `provides` | no | Space-separated entries, each a name alone or `name:<kind>[+<right>]...[:grant]`. svcmgr creates this service's endpoint, serves its RECV as bootstrap `cap[0]`, and publishes one badged SEND per entry into the discovery registry. See [`provides`](#provides). |
+| `provides` | no | Space-separated entries, each a name alone or `name:<kind>[+<right>]...[:grant]`. svcmgr creates this service's endpoint, serves its RECV as bootstrap `cap[0]`, and publishes one badged SEND per entry into the discovery registry; an entry whose right the provider serves on its shutdown endpoint (sessiond's `shutdown`) has svcmgr create that endpoint too and serve its RECV in the last bootstrap slot. See [`provides`](#provides). |
 | `log_sink` | no | `yes` or `no` (default `no`). Marks the service as the system log sink (real-logd); svcmgr mints its bootstrap round from the reserved log-sink sources init endows. Mutually exclusive with `seed` and `provides`. See [`log_sink`](#log_sink). |
 | `shutdown_actuator` | no | One name of this recipe's `provides` list, of the client kind carrying a right (not `:grant`). Declares the service the system's shutdown actuator: svcmgr calls the shutdown request through that name when a `critical = yes` service is permanently down, and serves it a receive-only derivation of the core-death queue in the bootstrap slot after its `seed` caps and its authority slots. Needs `restart` other than `never`. See [`shutdown_actuator`](#shutdown_actuator). |
 | `debug_authority` | no | `yes` or `no` (default `no`). Endows the service with procmgr's debug authority, a `DEBUG_AUTHORITY` `SEND\|GRANT` on procmgr, in the bootstrap slot after its `seed` caps. Mutually exclusive with `log_sink`. See [`debug_authority`](#debug_authority). |
@@ -77,7 +77,7 @@ seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount v
 | `pmu_authority` | no | `yes` or `no` (default `no`). Endows the service with the kernel's performance-counter authority, a `PmuControl` capability carrying `Configure`, in the bootstrap slot after its `seed` caps and its debug-, stop- and entropy-authority slots. One service holds it: the first recipe in launch order that sets it. With no recipe holding it, svcmgr deletes its source once the recipes are read. Mutually exclusive with `log_sink`. A core role. See [`pmu_authority`](#pmu_authority). |
 | `session_creator` | no | `yes` or `no` (default `no`). Asks procmgr for a session creator over the service at each create (`CREATE_SESSION_CREATOR`), a `SEND\|GRANT` on procmgr of the session-creator kind, and delivers it in the bootstrap slot after its `seed` caps, its authority slots and its core-death slot. Mutually exclusive with `log_sink`. Not a core role. See [`session_creator`](#session_creator). |
 | `stop_source` | no | `program`. Makes the service a stop source of that class: svcmgr creates it contained and lists it, with a stop-badged SEND on its stop endpoint (`stop_endpoint = yes`) or its service endpoint, to a stop-authority holder. A core role. Needs `provides` with every entry badged (no bare name), and `restart` other than `never`. See [`stop_source`](#stop_source). |
-| `stop_endpoint` | no | `yes` \| `no` (default `no`). Gives a stop source a stop endpoint apart from its service endpoint: svcmgr creates and holds it, serves its RECV in the last bootstrap slot, after the seeds, the authority slots, the core-death slot and the session creator, and lists the source with a stop-badged SEND on it. Needs `stop_source`. See [`stop_endpoint`](#stop_endpoint). |
+| `stop_endpoint` | no | `yes` \| `no` (default `no`). Gives a stop source a stop endpoint apart from its service endpoint: svcmgr creates and holds it, serves its RECV in the bootstrap slot after the seeds, the authority slots, the core-death slot and the session creator, and lists the source with a stop-badged SEND on it. Needs `stop_source`. See [`stop_endpoint`](#stop_endpoint). |
 | `oom_stop` | no | `yes` or `no` (default `no`). Opts the service in to being stopped by a stop-authority holder. Refused, as a parser error, on a recipe the eligibility rule refuses. See [`oom_stop`](#oom_stop). |
 | `reserve` | no | `yes` or `no` (default `no`). Creates the service inside memmgr's system reserve. A core role: the eligibility rule never stops it. See [`reserve`](#reserve). |
 | `private_image` | no | `yes` or `no` (default `no`). Loads the service's image private, so its text and read-only data are not shared with the binary's other instances. Not a core role. See [`private_image`](#private_image). |
@@ -298,7 +298,7 @@ through `QUERY_ENDPOINT`, which refuses a seed-only name and never yields `GRANT
 | `memmgr.hold` | svcmgr (endowed `HOLD_AUTHORITY` `SEND\|GRANT`) | `HOLD_AUTHORITY`-badged `SEND\|GRANT` on memmgr's endpoint, the registration of the endpoint memmgr redirects the faults it has no memory for to (`HOLD_REGISTER`); its seeds keep `GRANT` (seeded by crashd's recipe only) | no |
 | `sessiond.operator` | svcmgr (`sessiond.svc` provider) | client-kind `SEND\|GRANT` on sessiond's service endpoint carrying `OPERATOR_AUTHORITY`, the operator authority, which is not of the stop kind, and `REMOTE_AUTHORITY`, under which image policy knows its interface as `remote` (seeded by svctest) | no |
 | `sessiond.console` | svcmgr (`sessiond.svc` provider) | client-kind `SEND\|GRANT` on sessiond's service endpoint carrying `OPERATOR_AUTHORITY` and `CONSOLE_AUTHORITY`, the local console's operator authority, whose opens may take the slots sessiond reserves for local-console logins (seeded by terminal) | no |
-| `sessiond.shutdown` | svcmgr (`sessiond.svc` provider) | client-kind SEND on sessiond's service endpoint carrying `SHUTDOWN_AUTHORITY`, gating `END_SESSIONS`, which ends every session before a power-off or reset, and `RESUME_SESSIONS`, which admits opens again when the act did not take effect (seeded by pwrmgr only) | no |
+| `sessiond.shutdown` | svcmgr (`sessiond.svc` provider) | client-kind SEND on sessiond's shutdown endpoint carrying `SHUTDOWN_AUTHORITY`, gating `END_SESSIONS`, which ends every session before a power-off or reset, and `RESUME_SESSIONS`, which admits opens again when the act did not take effect (seeded by pwrmgr, and by svctest) | no |
 | `swapd.restore` | svcmgr (`swapd.svc` provider) | client-kind `SEND\|GRANT` on swapd's endpoint with no right, of which swapd's gate admits no request: it serves the redirect kind alone (`swapd_labels::REDIRECT_BADGE`, which swapd mints for memmgr) (seeded by svctest only, to check those refusals) | no |
 | `crashd.core` | svcmgr (`crashd.svc` provider) | client-kind `SEND\|GRANT` carrying `LIVE_CORE_AUTHORITY` on crashd's live-core endpoint, the authority to ask for a live core, whose request moves the account the capture is charged to (seeded by svctest only) | no |
 | `crashd.deny` | svcmgr (the test `crashd.svc` provider, svctest images only) | client-kind SEND carrying no right on crashd's live-core endpoint (negative-test twin) | yes |
@@ -316,18 +316,29 @@ line publishes, such as `memhog.ctl` and `svctest.reserve`: it is public, and no
 
 ## `provides`
 
-Declares the registry names a service's own endpoint is published under.
-svcmgr creates a service endpoint, serves its RECV as bootstrap `cap[0]`
-(ahead of the `seed` caps), and publishes one SEND per entry. If the RECV
-derive fails, on first launch or on a restart, svcmgr destroys the new
-child instead of shifting the seeds down into cap[0]. Providers
-launch ahead of pure consumers during reconciliation, and a provider after
-each provider whose name it seeds (§ Reconciliation), so a provided name
-is resolvable before any service launched in the scan queries it; the endpoint of a provider a seed
-cycle seeds ahead of its launch is created, and its names reserved for seeds, before the scan
-launches any recipe (§ Reconciliation). The endpoint persists across
+Declares the registry names a service's own endpoints are published under. svcmgr creates a service
+endpoint, serves its RECV as bootstrap `cap[0]` (ahead of the `seed` caps), and publishes one SEND
+per entry, on the service endpoint but for the entries below. If a RECV derive fails, on first
+launch or on a restart, svcmgr destroys the new child instead of shifting the seeds down into
+cap[0]. Providers launch ahead of pure consumers during reconciliation, and a provider after each
+provider whose name it seeds (§ Reconciliation), so a provided name is resolvable before any service
+launched in the scan queries it; the endpoints of a provider a seed
+cycle seeds ahead of its launch are created, and its names reserved for seeds, before the scan
+launches any recipe (§ Reconciliation). Each endpoint persists across
 restarts (svcmgr holds the source), so a cached client cap survives a
 crash-restart and no re-publish is needed.
+
+The provider's row of `PROVIDERS` states the endpoint each right is served on. Every right is served
+on the service endpoint but sessiond's `shutdown`, which is served on a shutdown endpoint, so
+pwrmgr's request never queues behind the callers of the service endpoint
+([services/sessiond/README.md](../../sessiond/README.md) § Service threads). An entry that names
+such a right publishes its SEND on that endpoint; the recipe needs no key for it, and cannot publish
+the right on the service endpoint. svcmgr creates the shutdown endpoint and holds its original as it
+does the service endpoint's, and on every launch serves the instance a derivation of it carrying the
+receive right alone in the last bootstrap slot, after the [`stop_endpoint`](#stop_endpoint) slot
+(`cap[6]` for sessiond, after its three seeds, its session creator and its stop endpoint). The
+parser refuses an entry whose rights are served on two endpoints, as
+`sessiond.shutdown:client+operator+shutdown`.
 
 Each space-separated entry is a name, alone or with a suffix after a `:`. The suffix selects the
 badge svcmgr stamps on that name's SEND (the badge rides through to a consumer unchanged): a kind
@@ -345,7 +356,8 @@ and `remote`), and stopsrc, swapd and timed (`client`, no named right).
 `<name>:client` mints badge `1`: the client kind, no rights, identity `1`, on which no label that
 needs a right is served. The parser refuses an entry that names a number (a raw bit position), the
 stop kind (`stop`, which svcmgr alone mints), a kind or right the provider does not define (a
-provider with no row defines none), a right repeated, or an empty piece.
+provider with no row defines none), a right repeated, rights served on two endpoints, or an empty
+piece.
 
 A provided name is published seed-only ([ipc-interface.md § Label
 4](ipc-interface.md#label-4-query_endpoint)) when its badge has any kind or rights bit (bits 48 to
@@ -606,9 +618,10 @@ Interface](../../procmgr/docs/ipc-interface.md) § Session creator). A create ma
 instance's own create, and one that starts an app's hidden entry is admitted whatever the
 instance's identity. svcmgr delivers it in the bootstrap slot after the `seed` caps, after any
 debug-, stop-, entropy- and PMU-authority slots and the shutdown actuator's core-death slot, and
-before the [`stop_endpoint`](#stop_endpoint) slot (`cap[4]` for sessiond, after its three seeds). A
-launch that fails after the create deletes it with the rest of the round; svcmgr keeps no copy, so
-a restart's create mints the next instance its own, and the old one names a process that is gone.
+before the [`stop_endpoint`](#stop_endpoint) slot and the shutdown endpoint's
+([`provides`](#provides)) (`cap[4]` for sessiond, after its three seeds). A launch that fails after
+the create deletes it with the rest of the round; svcmgr keeps no copy, so a restart's create mints
+the next instance its own, and the old one names a process that is gone.
 
 `session_creator = yes` alongside `log_sink = yes` is a parser error: the log sink's round is
 minted from the log-sink sources and has no slot for it. The key is not a core role: a holder is
@@ -669,11 +682,11 @@ Stop Sources](../../../docs/session-supervision.md#stop-sources)). svcmgr create
 the service's first launch and holds its original for the service's life, as it holds the provided
 endpoint, so a SEND on it that is still held reaches the next instance. On every launch it serves
 the instance a derivation of it carrying the receive right alone, in the bootstrap slot after the
-`seed` caps and after any authority slots, the last slot (`cap[5]` for sessiond, after its three
-seeds and its session creator), and `LIST_STOP_SOURCES` hands a stop-authority holder the
-stop-badged SEND on this endpoint in place of one on the service endpoint. svcmgr publishes no name
-on it, so the only SENDs on it are those the stop-source list hands out. A create or derive that
-fails fails the launch.
+`seed` caps, any authority slots and the session creator, before the shutdown endpoint's when it has
+one (`cap[5]` for sessiond, after its three seeds and its session creator), and `LIST_STOP_SOURCES`
+hands a stop-authority holder the stop-badged SEND on this endpoint in place of one on the service
+endpoint. svcmgr publishes no name on it, so the only SENDs on it are those the stop-source list
+hands out. A create or derive that fails fails the launch.
 
 The parser rejects `yes` on a recipe without `stop_source`, since only a stop source is listed.
 sessiond's recipe sets it: its stop thread is the stop endpoint's one receiver
@@ -887,18 +900,18 @@ come after every other launching entry, once the log sink has opened its console
 
 When providers seed each other in a cycle, the first of them in name order is placed first, ahead
 of the providers of the cycle it seeds (`svcmgr_defs::seed_cycle::seeded_ahead`). Before it
-launches any recipe, svcmgr creates the endpoint of each provider seeded so and reserves the
-provider's names on it seed-only, logged `seed cycle: <provider> endpoint created,
-seeder=<seeder>` at info. The seed then resolves, at the seeder's launch and at each of its
-restarts, and a call made through it waits in the endpoint's queue, svcmgr holding the endpoint's
-source, until the provider launches and receives on it. `QUERY_ENDPOINT` finds a public name of
-the provider from its launch, as any provider's. A pre-creation that fails is logged at warn and
-leaves nothing reserved, and the seed resolves to nothing at the seeder's launch. When the
-provider's first launch is given up, svcmgr removes the reserved names and deletes the endpoint's
-source, logged `seed cycle: <provider> endpoint deleted` at info, so the calls waiting in the
-queue and every later call through the seed fail with `NoReceiver` ([Restart Protocol § Launch
-retry](restart-protocol.md#launch-retry)). Outside a cycle no endpoint is created before its
-provider's launch.
+launches any recipe, svcmgr creates the endpoints of each provider seeded so, the shutdown endpoint
+among them when it has one ([`provides`](#provides)), and reserves the provider's names on them
+seed-only, logged `seed cycle: <provider> endpoint created, seeder=<seeder>` at info. The seed then
+resolves, at the seeder's launch and at each of its restarts, and a call made through it waits in
+its endpoint's queue, svcmgr holding the endpoint's source, until the provider launches and receives
+on it. `QUERY_ENDPOINT` finds a public name of the provider from its launch, as any provider's. A
+pre-creation that fails is logged at warn and leaves nothing reserved, and the seed resolves to
+nothing at the seeder's launch. When the provider's first launch is given up, svcmgr removes the
+reserved names and deletes the endpoints' sources, logged `seed cycle: <provider> endpoint deleted`
+at info, so the calls waiting in the queues and every later call through the seed fail with
+`NoReceiver` ([Restart Protocol § Launch retry](restart-protocol.md#launch-retry)). Outside a cycle
+no endpoint is created before its provider's launch.
 
 A member of a seed cycle therefore must not call a peer of the cycle before the member has taken
 its bootstrap rounds: svcmgr serves a launch's rounds before it launches the next recipe, so such a
@@ -917,7 +930,7 @@ The order promises only which launch is attempted first, within the one pass:
 - A **bind only** service, which init already launched, is not launched again, so its place in
   the order does nothing.
 - A restarted service's seeds are resolved again at its restart, from what the registry then
-  holds; a provider's endpoint, and so its published names, outlive its restarts.
+  holds; a provider's endpoints, and so its published names, outlive its restarts.
 
 Out of memory changes two outcomes. When the scan has no room for the list of parsed recipes, it
 launches nothing and releases every pending registration's thread cap: each endowed service runs

@@ -19,6 +19,7 @@ use svcmgr_defs::DeathTag;
 use svcmgr_defs::boot_round::{HungInBootstrap, round_deadline_ns};
 use svcmgr_defs::class::class_publication;
 use svcmgr_defs::held_lines::{Down, KillOf};
+use svcmgr_defs::provides::Endpoints;
 use svcmgr_defs::seed_cycle;
 use svcmgr_defs::sink_watch::{Killed, Kind, SinkStart};
 use svcmgr_defs::stop_board::Instance;
@@ -43,14 +44,16 @@ pub struct Launched
     /// The queue procmgr posts the child's end to
     /// (`restart::observe_end`).
     pub end_queue: u64,
-    /// Persistent service-endpoint source for a `provides = ...` service,
+    /// Persistent sources of the endpoints of a `provides = ...` service,
     /// stored on the `ServiceEntry` so restarts re-serve a fresh RECV on
-    /// the same object: the one [`precreate`] made for a provider a seed
-    /// cycle seeds before its launch, otherwise one the launch creates. Zero
-    /// for pure-consumer services.
-    pub provided_endpoint: u64,
+    /// the same objects: those [`precreate`] made for a provider a seed
+    /// cycle seeds before its launch, otherwise ones the launch creates. The
+    /// service endpoint's is zero for pure-consumer services, the shutdown
+    /// endpoint's for a service without one
+    /// ([`Definition::shutdown_endpoint`]).
+    pub provided: Endpoints,
     /// Persistent stop-endpoint source for a `stop_endpoint = yes` service,
-    /// stored on the `ServiceEntry` like [`Self::provided_endpoint`]. Zero
+    /// stored on the `ServiceEntry` like [`Self::provided`]. Zero
     /// for every other service.
     pub stop_endpoint: u64,
     /// The node handle of the child's budget node for an `oom_stop = yes`
@@ -81,20 +84,68 @@ pub enum Role
     Ordinary,
 }
 
-/// The endpoint a failed launch deletes of `provided_endpoint`, its provider
-/// endpoint: the endpoint itself when the launch created it, `0` when it is
-/// `precreated`, the one [`precreate`] made, which the caller releases or
+/// The sources a failed launch deletes: `stop_endpoint`, and of `provided`,
+/// its provider endpoints, those the launch created, `0` for each when they
+/// are `precreated`, the ones [`precreate`] made, which the caller releases or
 /// keeps for the launch's retry.
-const fn created_endpoint(provided_endpoint: u64, precreated: u64) -> u64
+const fn created_endpoints(
+    provided: Endpoints,
+    precreated: Endpoints,
+    stop_endpoint: u64,
+) -> [u64; 3]
 {
-    if precreated == 0
+    if precreated.service == 0
     {
-        provided_endpoint
+        [provided.service, provided.shutdown, stop_endpoint]
     }
     else
     {
-        0
+        [0, 0, stop_endpoint]
     }
+}
+
+/// Create the endpoints of `def`, a provider: its service endpoint, and its
+/// shutdown endpoint when it has one ([`Definition::shutdown_endpoint`]).
+/// `None`, nothing left created, when a create fails.
+fn create_endpoints(def: &Definition) -> Option<Endpoints>
+{
+    let service = std::os::seraph::create_endpoint()?;
+    if !def.shutdown_endpoint()
+    {
+        return Some(Endpoints {
+            service,
+            shutdown: 0,
+        });
+    }
+    let Some(shutdown) = std::os::seraph::create_endpoint()
+    else
+    {
+        delete_caps(&[service]);
+        return None;
+    };
+    Some(Endpoints { service, shutdown })
+}
+
+/// Push onto `caps`, a child's bootstrap slots after its session creator, a
+/// RECV on each of the endpoints that ride the last slots, from svcmgr's
+/// sources of them: the stop endpoint, then the shutdown endpoint, each only
+/// when its source is not `0`. The error names the endpoint whose derive
+/// failed; `caps` is then the caller's to delete.
+pub(crate) fn push_last_recvs(
+    caps: &mut Vec<u64>,
+    stop_endpoint: u64,
+    shutdown_endpoint: u64,
+) -> Result<(), &'static str>
+{
+    for (name, source) in [("stop", stop_endpoint), ("shutdown", shutdown_endpoint)]
+    {
+        if source != 0
+        {
+            let recv = syscall::cap_derive(source, syscall::RIGHTS_EP_RECEIVE).map_err(|_| name)?;
+            caps.push(recv);
+        }
+    }
+    Ok(())
 }
 
 /// Delete a set of cap slots, skipping the zero sentinel. Used on the
@@ -349,14 +400,16 @@ pub(crate) fn mint_logd_boot_caps(
     ]
 }
 
-/// The SEND svcmgr publishes for the provided name `p` on `provided_endpoint`,
+/// The SEND svcmgr publishes for the provided name `p` on the one of `provided`,
+/// its provider's endpoints, that serves it ([`ProvidedName::endpoint`]),
 /// stamped with its [`ProvidedName::badge`] (`cap_derive_badge` when
 /// non-zero, plain `cap_derive` for a bare entry), the badge riding through
 /// to a consumer unchanged, and `SEND|GRANT` for an entry ending `:grant`
 /// ([`ProvidedName::grant`]), so its seeds can move caps to the provider.
 /// `None` when the derive fails.
-fn provided_send(provided_endpoint: u64, p: &ProvidedName) -> Option<u64>
+fn provided_send(provided: Endpoints, p: &ProvidedName) -> Option<u64>
 {
+    let endpoint = provided.of(p.endpoint);
     let rights = if p.grant
     {
         syscall::RIGHTS_EP_SEND_GRANT
@@ -367,38 +420,34 @@ fn provided_send(provided_endpoint: u64, p: &ProvidedName) -> Option<u64>
     };
     let derived = if p.badge == 0
     {
-        syscall::cap_derive(provided_endpoint, rights)
+        syscall::cap_derive(endpoint, rights)
     }
     else
     {
-        syscall::cap_derive_badge(provided_endpoint, rights, p.badge)
+        syscall::cap_derive_badge(endpoint, rights, p.badge)
     };
     derived.ok()
 }
 
 /// Publish each name in a provider's `provides` list under the discovery
-/// registry once the endpoint exists, so consumers launched after it
+/// registry once its endpoints exist, so consumers launched after it
 /// resolve them: its SEND ([`provided_send`]) at the name's visibility
 /// ([`ProvidedName::visibility`]). A name whose badge carries a kind or a
 /// right (`svcmgr_defs::provides::badge_is_authority`) is published
 /// seed-only, so `QUERY_ENDPOINT` refuses it; a `:grant` name is published
-/// [`registry::Visibility::SeedOnlyGrant`]. The endpoint persists on
+/// [`registry::Visibility::SeedOnlyGrant`]. The endpoints persist on
 /// the `ServiceEntry`, so the SENDs stay valid across restarts. No-op for
-/// a pure consumer (`provided_endpoint == 0`) or an empty list.
+/// a pure consumer, whose list is empty.
 fn publish_provided(
-    provided_endpoint: u64,
+    endpoints: Endpoints,
     provides: &[ProvidedName],
     registry: &mut registry::Registry,
     svc_name: &str,
 )
 {
-    if provided_endpoint == 0
-    {
-        return;
-    }
     for p in provides
     {
-        let Some(send) = provided_send(provided_endpoint, p)
+        let Some(send) = provided_send(endpoints, p)
         else
         {
             std::os::seraph::log!(
@@ -417,24 +466,24 @@ fn publish_provided(
     }
 }
 
-/// Create the service endpoint of `def`, a provider a recipe placed before
+/// Create the endpoints of `def` ([`create_endpoints`]), a provider a recipe placed before
 /// it in launch order seeds (a seed cycle, `svcmgr_defs::seed_cycle::seeded_ahead`),
 /// before the reconciliation launches any recipe, and reserve its provided
 /// names seed-only (`seed_cycle::reserve`), so a seed of one resolves at the
 /// launch and every restart of that recipe, and a call made through it waits
-/// in the endpoint's queue, svcmgr holding the source, until `def`'s launch
-/// receives on it. The endpoint is then the one [`launch`] takes for `def`.
+/// in its endpoint's queue, svcmgr holding the source, until `def`'s launch
+/// receives on it. The endpoints are then the ones [`launch`] takes for `def`.
 /// `None`, logged, with nothing left created or reserved, when svcmgr's
 /// `CSpace` has no headroom for them or the create, a derive or a publish
 /// fails: the seeds of `def`'s names made before its
 /// launch then resolve to nothing, as a seed of a provider not yet launched
 /// does.
-pub(crate) fn precreate(def: &Definition, registry: &mut registry::Registry) -> Option<u64>
+pub(crate) fn precreate(def: &Definition, registry: &mut registry::Registry) -> Option<Endpoints>
 {
-    let endpoint = crate::headroom::hold_for(def.provides.len())
-        .then(std::os::seraph::create_endpoint)
+    let endpoints = crate::headroom::hold_for(def.provides.len())
+        .then(|| create_endpoints(def))
         .flatten();
-    let Some(endpoint) = endpoint
+    let Some(endpoints) = endpoints
     else
     {
         std::os::seraph::log!(warn: "seed cycle: {} endpoint create failed", def.name);
@@ -443,36 +492,36 @@ pub(crate) fn precreate(def: &Definition, registry: &mut registry::Registry) -> 
     match seed_cycle::reserve(
         registry,
         &def.provides,
-        |p| provided_send(endpoint, p),
+        |p| provided_send(endpoints, p),
         |cap| delete_caps(&[cap]),
     )
     {
-        Ok(()) => Some(endpoint),
+        Ok(()) => Some(endpoints),
         Err(p) =>
         {
             std::os::seraph::log!(warn: "seed cycle: {} reserve {:?} failed", def.name, p.name);
-            delete_caps(&[endpoint]);
+            delete_caps(&[endpoints.service, endpoints.shutdown]);
             None
         }
     }
 }
 
-/// Publish `def`'s provided names at its launch, `provided_endpoint` its
-/// endpoint: each on it ([`publish_provided`]), or, when the endpoint is
-/// `precreated`, the one [`precreate`] made, the names reserved on it
+/// Publish `def`'s provided names at its launch, `provided` its
+/// endpoints: each on its own ([`publish_provided`]), or, when they are
+/// `precreated`, the ones [`precreate`] made, the names reserved on them
 /// (`seed_cycle::publish_reserved`), a public name becoming queryable with
 /// the SEND its seeds were derived from and a seed-only one staying as
 /// reserved.
 fn publish_launched(
     def: &Definition,
-    provided_endpoint: u64,
-    precreated: u64,
+    provided: Endpoints,
+    precreated: Endpoints,
     registry: &mut registry::Registry,
 )
 {
-    if precreated == 0
+    if precreated.service == 0
     {
-        publish_provided(provided_endpoint, &def.provides, registry, &def.name);
+        publish_provided(provided, &def.provides, registry, &def.name);
         return;
     }
     seed_cycle::publish_reserved(
@@ -483,84 +532,84 @@ fn publish_launched(
     );
 }
 
-/// The service endpoint of the launch of `def`, a provider, whose child
-/// `created` is: `precreated` when non-zero, the one [`precreate`] made,
-/// otherwise a new one; `0` for a pure consumer. `None`, the partial child
-/// destroyed, when the create fails.
-fn provider_endpoint(
+/// The endpoints of the launch of `def`, whose child `created` is:
+/// `precreated` when made, the ones [`precreate`] made, otherwise new ones
+/// ([`create_endpoints`]); none for a pure consumer. `None`, the partial child
+/// destroyed, when a create fails.
+fn provider_endpoints(
     def: &Definition,
     created: &CreatedProcess,
     ctx: &RestartCtx,
-    precreated: u64,
-) -> Option<u64>
+    precreated: Endpoints,
+) -> Option<Endpoints>
 {
-    if def.provides.is_empty()
-    {
-        return Some(0);
-    }
-    if precreated != 0
+    if def.provides.is_empty() || precreated.service != 0
     {
         return Some(precreated);
     }
-    let endpoint = std::os::seraph::create_endpoint();
-    if endpoint.is_none()
+    let endpoints = create_endpoints(def);
+    if endpoints.is_none()
     {
         std::os::seraph::log!(warn: "launch {}: provider endpoint create failed", def.name);
         destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
         delete_caps(&[created.session_creator]);
     }
-    endpoint
+    endpoints
 }
 
-/// Release the endpoint [`precreate`] made for `def`, `endpoint` its source,
+/// Release the endpoints [`precreate`] made for `def`, `endpoints` their sources,
 /// once `def`'s first launch is given up (`seed_cycle::release`): its
-/// reserved names are removed and the source deleted, so the endpoint has no
-/// Receive right left, and every call made through a seed of it, waiting or
+/// reserved names are removed and the sources deleted, so neither endpoint has a
+/// Receive right left, and every call made through a seed of one, waiting or
 /// later, fails with `NoReceiver`.
-pub(crate) fn release_precreated(def: &Definition, endpoint: u64, registry: &mut registry::Registry)
+pub(crate) fn release_precreated(
+    def: &Definition,
+    endpoints: Endpoints,
+    registry: &mut registry::Registry,
+)
 {
-    seed_cycle::release(registry, &def.provides, endpoint, |cap| {
+    seed_cycle::release(registry, &def.provides, endpoints, |cap| {
         delete_caps(&[cap]);
     });
     std::os::seraph::log!("seed cycle: {} endpoint deleted", def.name);
 }
 
 /// Assemble the non-log-sink bootstrap cap set: create the persistent
-/// provider service endpoint (when `provides` is non-empty) so svcmgr owns the
-/// restart-stable source, or take `precreated`, the one [`precreate`] made
-/// when non-zero, resolve the `seed` caps, and lead with the provider
-/// RECV as cap[0] ahead of the positional seeds. Returns
-/// `(provided_endpoint, stop_endpoint, boot_caps)`; `provided_endpoint` is
-/// `0` for a pure consumer, `stop_endpoint` `0` without `stop_endpoint = yes`. Runs after namespace + death bind and before `START_PROCESS`, so
-/// any failure destroys the partial child and returns `None`, deleting the
-/// endpoints created here and leaving `precreated` to the caller. The recognised
+/// provider endpoints (when `provides` is non-empty) so svcmgr owns the
+/// restart-stable sources, or take `precreated`, the ones [`precreate`] made
+/// when it made them, resolve the `seed` caps, and lead with the service
+/// endpoint's RECV as cap[0] ahead of the positional seeds. Returns
+/// `(provided, stop_endpoint, boot_caps)`; `provided` is none for a pure
+/// consumer, `stop_endpoint` `0` without `stop_endpoint = yes`. Runs after
+/// namespace + death bind and before `START_PROCESS`, so any failure destroys
+/// the partial child and returns `None`, deleting the endpoints created here
+/// and leaving `precreated` to the caller. The recognised
 /// shutdown actuator ([`Role::ShutdownActuator`]) also receives a receive-only
 /// derivation of the core-death queue, in the slot after its seeds and
 /// authority caps. A `session_creator = yes` service's session creator, from
 /// its create reply ([`CreatedProcess::session_creator`]), rides the slot after
 /// those; this function delivers it into the set or deletes it. A
 /// `stop_endpoint = yes` service's persistent stop endpoint is created here
-/// too, and its RECV rides the last slot, after those.
+/// too; its RECV rides the slot after those, and the shutdown endpoint's the
+/// slot after that ([`push_last_recvs`]).
 fn assemble_provided_boot_caps(
     def: &Definition,
     created: &CreatedProcess,
     ctx: &RestartCtx,
     registry: &mut registry::Registry,
     role: Role,
-    precreated: u64,
-) -> Option<(u64, u64, Vec<u64>)>
+    precreated: Endpoints,
+) -> Option<(Endpoints, u64, Vec<u64>)>
 {
-    let provided_endpoint = provider_endpoint(def, created, ctx, precreated)?;
+    let provided = provider_endpoints(def, created, ctx, precreated)?;
     let stop_endpoint = if def.stop_endpoint
     {
         let Some(ep) = std::os::seraph::create_endpoint()
         else
         {
             std::os::seraph::log!(warn: "launch {}: stop endpoint create failed", def.name);
-            delete_caps(&[
-                created_endpoint(provided_endpoint, precreated),
-                created.session_creator,
-            ]);
+            delete_caps(&created_endpoints(provided, precreated, 0));
+            delete_caps(&[created.session_creator]);
             destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
             return None;
         };
@@ -603,37 +652,26 @@ fn assemble_provided_boot_caps(
     {
         seed_caps.push(created.session_creator);
     }
-    if stop_endpoint != 0
+    if let Err(endpoint) = push_last_recvs(&mut seed_caps, stop_endpoint, provided.shutdown)
     {
-        let Ok(recv) = syscall::cap_derive(stop_endpoint, syscall::RIGHTS_EP_RECEIVE)
-        else
-        {
-            std::os::seraph::log!(warn: "launch {}: stop RECV derive failed", def.name);
-            delete_caps(&seed_caps);
-            delete_caps(&[
-                created_endpoint(provided_endpoint, precreated),
-                stop_endpoint,
-            ]);
-            destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
-            return None;
-        };
-        seed_caps.push(recv);
+        std::os::seraph::log!(warn: "launch {}: {endpoint} RECV derive failed", def.name);
+        delete_caps(&seed_caps);
+        delete_caps(&created_endpoints(provided, precreated, stop_endpoint));
+        destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
+        return None;
     }
 
     // A provider's own service-endpoint RECV is cap[0], ahead of the positional
     // seeds. Derive it before assembly so a derive failure tears the partial
     // child down cleanly.
-    let provided_recv = if provided_endpoint != 0
+    let provided_recv = if provided.service != 0
     {
-        let Ok(recv) = syscall::cap_derive(provided_endpoint, syscall::RIGHTS_EP_RECEIVE)
+        let Ok(recv) = syscall::cap_derive(provided.service, syscall::RIGHTS_EP_RECEIVE)
         else
         {
             std::os::seraph::log!(warn: "launch {}: provider RECV derive failed", def.name);
             delete_caps(&seed_caps);
-            delete_caps(&[
-                created_endpoint(provided_endpoint, precreated),
-                stop_endpoint,
-            ]);
+            delete_caps(&created_endpoints(provided, precreated, stop_endpoint));
             destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
             return None;
         };
@@ -644,7 +682,7 @@ fn assemble_provided_boot_caps(
         0
     };
     Some((
-        provided_endpoint,
+        provided,
         stop_endpoint,
         assemble_boot_caps(provided_recv, seed_caps),
     ))
@@ -655,8 +693,8 @@ fn assemble_provided_boot_caps(
 /// Returns `Ok(Launched)` on success, with the child running and
 /// its bootstrap rounds delivered, or with the child dead during them
 /// ([`Launched::died`]): the rounds not served are released, the provided
-/// names are published as for a child that took them, since the endpoint
-/// outlives the instance, and the caller routes the death. Returns the
+/// names are published as for a child that took them, since the endpoints
+/// outlive the instance, and the caller routes the death. Returns the
 /// failure if any step fails, the class of the create's own cause
 /// ([`walk_and_create_from_file`]: [`CreateFailure::NotRead`] when the binary
 /// was not read), [`CreateFailure::OutOfMemory`] when svcmgr's `CSpace` has
@@ -687,10 +725,10 @@ fn assemble_provided_boot_caps(
 /// whose round carries a receive-only derivation of the core-death queue
 /// (docs/supervision.md § Core Set and System Death).
 ///
-/// `precreated` is the endpoint [`precreate`] made for `def` when a seed
-/// cycle seeds it before its launch, `0` otherwise. The launch serves its
-/// RECV in place of one on a new endpoint, and once the child is started
-/// publishes the names reserved on it ([`publish_reserved`]) in place of
+/// `precreated` is the endpoints [`precreate`] made for `def` when a seed
+/// cycle seeds it before its launch, none otherwise. The launch serves their
+/// RECVs in place of ones on new endpoints, and once the child is started
+/// publishes the names reserved on them ([`publish_reserved`]) in place of
 /// publishing new ones.
 pub fn launch(
     def: &Definition,
@@ -698,7 +736,7 @@ pub fn launch(
     registry: &mut registry::Registry,
     bind_target: DeathTag,
     role: Role,
-    precreated: u64,
+    precreated: Endpoints,
 ) -> Result<Launched, CreateFailure>
 {
     if !crate::headroom::hold_for(def.seed.len().saturating_add(def.provides.len()))
@@ -745,9 +783,9 @@ pub fn launch(
 
 /// The steps of [`launch`] after the create: namespace, death observers,
 /// bootstrap caps, `START_PROCESS` and the bootstrap rounds, then the
-/// publication of the provided names, on `precreated` when non-zero. `None` when a step fails, the child
-/// destroyed; a child that died during its rounds is no failed step
-/// ([`Launched::died`]).
+/// publication of the provided names, on `precreated` when made. `None` when
+/// a step fails, the child destroyed; a child that died during its rounds is
+/// no failed step ([`Launched::died`]).
 fn launch_created(
     def: &Definition,
     created: &CreatedProcess,
@@ -755,7 +793,7 @@ fn launch_created(
     registry: &mut registry::Registry,
     bind_target: DeathTag,
     role: Role,
-    precreated: u64,
+    precreated: Endpoints,
 ) -> Option<Launched>
 {
     if !configure_namespace(def, created, ctx)
@@ -808,17 +846,21 @@ fn start_created(
     created: &CreatedProcess,
     ctx: &RestartCtx,
     registry: &mut registry::Registry,
-    (bind_target, role, precreated, end_queue): (DeathTag, Role, u64, u64),
+    (bind_target, role, precreated, end_queue): (DeathTag, Role, Endpoints, u64),
 ) -> Option<Launched>
 {
-    // Bootstrap cap set + (for providers) the persistent service endpoint.
+    // Bootstrap cap set + (for providers) the persistent endpoints.
     // The log-sink service (real-logd) gets a svcmgr-minted round from the
     // reserved log-sink sources; the parser guarantees it declares neither
     // `provides` nor `seed`, so it never enters the provider/seed path, nor
     // `session_creator`, so its create reply carries no session creator.
-    let (provided_endpoint, stop_endpoint, boot_caps) = if def.log_sink
+    let (provided, stop_endpoint, boot_caps) = if def.log_sink
     {
-        (0, 0, mint_logd_boot_caps(ctx, LaunchKind::First, registry))
+        (
+            Endpoints::default(),
+            0,
+            mint_logd_boot_caps(ctx, LaunchKind::First, registry),
+        )
     }
     else
     {
@@ -833,10 +875,7 @@ fn start_created(
     if !start_process(created.process_handle, ctx.ipc_buf, FailureLine::Written)
     {
         delete_caps(&boot_caps);
-        delete_caps(&[
-            created_endpoint(provided_endpoint, precreated),
-            stop_endpoint,
-        ]);
+        delete_caps(&created_endpoints(provided, precreated, stop_endpoint));
         destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
         return None;
     }
@@ -850,7 +889,7 @@ fn start_created(
                 thread: created.thread_cap,
                 aspace: 0,
                 node: created.node_handle,
-                endpoint: crate::stop::source_endpoint(provided_endpoint, stop_endpoint),
+                endpoint: crate::stop::source_endpoint(provided.service, stop_endpoint),
             },
         );
     }
@@ -904,11 +943,10 @@ fn start_created(
             // its request when the receive itself failed. Either way it lacks
             // capabilities of its set; destroy it.
             delete_caps(&boot_caps);
-            // First, since it takes the child, whose endpoint these are, off
+            // First, since it takes the child, whose endpoints these are, off
             // the stop thread's board.
             destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
-            let provided = created_endpoint(provided_endpoint, precreated);
-            delete_caps(&[provided, stop_endpoint]);
+            delete_caps(&created_endpoints(provided, precreated, stop_endpoint));
             return None;
         }
     };
@@ -919,15 +957,15 @@ fn start_created(
         ctx.sink_started(Kind::Launch, created_ns);
     }
 
-    // Publish the provided names now that the endpoint exists, so consumers
+    // Publish the provided names now that the endpoints exist, so consumers
     // launched after this provider resolve them.
-    publish_launched(def, provided_endpoint, precreated, registry);
+    publish_launched(def, provided, precreated, registry);
 
     Some(Launched {
         thread_cap: created.thread_cap,
         process_handle,
         end_queue,
-        provided_endpoint,
+        provided,
         stop_endpoint,
         node_handle: created.node_handle,
         died,

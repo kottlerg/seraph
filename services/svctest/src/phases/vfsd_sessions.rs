@@ -1304,6 +1304,14 @@ impl HeldStarts
 pub(super) fn threads_of(authority: u64, process: u64, phase: &str) -> Vec<u64>
 {
     let mut threads = Vec::new();
+    list_threads_after(authority, process, &mut threads, phase);
+    threads
+}
+
+/// Add to `threads`, the first caps `ATTACH_PROCESS` lists for `process`, those
+/// of the threads after them.
+pub(super) fn list_threads_after(authority: u64, process: u64, threads: &mut Vec<u64>, phase: &str)
+{
     loop
     {
         let request = IpcMessage::builder(procmgr_labels::ATTACH_PROCESS)
@@ -1319,7 +1327,7 @@ pub(super) fn threads_of(authority: u64, process: u64, phase: &str) -> Vec<u64>
         );
         if page.caps().is_empty()
         {
-            return threads;
+            return;
         }
         threads.extend_from_slice(page.caps());
     }

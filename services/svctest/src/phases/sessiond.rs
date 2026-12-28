@@ -929,16 +929,14 @@ impl Session
 /// list and stop of its candidates through svcmgr's stop authority.
 ///
 /// - Each endpoint's gate refuses, with `REQUEST_REFUSED`, its reason and no
-///   cap: a label sessiond does not define, the service endpoint's labels
-///   through sessiond's stop SEND, and the stop labels through the operator
-///   SEND (each a label its endpoint does not serve: the stop SEND is on the
-///   stop endpoint, whose table holds the stop labels alone); the operator
+///   cap: a label sessiond does not define, and each of the service, stop and
+///   shutdown endpoints' labels through the SENDs on the other two (each a
+///   label its endpoint does not serve); the operator
 ///   labels through the public `sessiond.deny`, the client kind without
-///   `OPERATOR_AUTHORITY`, and `END_SESSIONS` and `RESUME_SESSIONS` through
-///   it and through the operator SEND, neither carrying `SHUTDOWN_AUTHORITY`
-///   (a missing right);
+///   `OPERATOR_AUTHORITY` (a missing right);
 ///   `REGISTER_INTERFACE` with a second data word, as a client of the
-///   versioned protocol sent it (the word count); and `REGISTER_INTERFACE`
+///   versioned protocol sent it, and `END_SESSIONS` and `RESUME_SESSIONS` with
+///   one (the word count); and `REGISTER_INTERFACE`
 ///   without its cap and `OPEN_SESSION` with a second one (the cap count).
 /// - `OPEN_SESSION` under a nonce sessiond never registered replies
 ///   `UNKNOWN_INTERFACE`; a second `REGISTER_INTERFACE` under one nonce
@@ -1018,7 +1016,7 @@ fn sessiond_phase(caps: &Caps)
     requires_restart(caps, send, phase);
     opt_out(operator, phase);
     private_image(caps.debug_authority, operator, send, phase);
-    gates(operator, send, phase);
+    gates(caps, operator, send, phase);
     cap_checks(operator, phase);
     held_stop(operator, send, phase);
     many_sessions(operator, phase);
@@ -1344,7 +1342,7 @@ fn service_gate(send: u64, phase: &str) -> GateCheck<'_, sl::ServiceOp, BadgeLay
 
 /// The gates' refusals by label and right, and the refusal of an open under
 /// an unregistered nonce.
-fn gates(operator: u64, send: u64, phase: &str)
+fn gates(caps: &Caps, operator: u64, send: u64, phase: &str)
 {
     let deny = std::os::seraph::registry::lookup(ipc::published_names::SESSIOND_DENY)
         .unwrap_or_else(|| panic!("{phase}: sessiond.deny must resolve"));
@@ -1356,13 +1354,27 @@ fn gates(operator: u64, send: u64, phase: &str)
         server: "sessiond's stop endpoint",
         phase,
     };
+    assert_ne!(
+        caps.sessiond_shutdown, 0,
+        "{phase}: no sessiond.shutdown seed: sessiond did not publish its shutdown SEND"
+    );
+    let shutdown = GateCheck {
+        table: &sl::SHUTDOWN_TABLE,
+        send: caps.sessiond_shutdown,
+        server: "sessiond's shutdown endpoint",
+        phase,
+    };
+    shutdown.refuses_unknown_label();
     for label in sl::SERVICE_LABELS
     {
         stop.refuses_other_label(label);
+        shutdown.refuses_other_label(label);
     }
-    for label in [sl::END_SESSIONS, sl::RESUME_SESSIONS]
+    for label in sl::SHUTDOWN_LABELS
     {
-        service.refuses_missing_right(label);
+        stop.refuses_other_label(label);
+        service.refuses_other_label(label);
+        shutdown.refuses_extra_words(label);
     }
     let denied = service_gate(deny, phase);
     for label in [
@@ -1370,8 +1382,6 @@ fn gates(operator: u64, send: u64, phase: &str)
         sl::OPEN_SESSION,
         sl::SESSION_STDIO,
         sl::START_SESSION,
-        sl::END_SESSIONS,
-        sl::RESUME_SESSIONS,
         sl::HOLD_ROOTS,
     ]
     {
@@ -1381,6 +1391,7 @@ fn gates(operator: u64, send: u64, phase: &str)
     for label in stop_labels::LABELS
     {
         service.refuses_other_label(label);
+        shutdown.refuses_other_label(label);
     }
     let got = open_label(operator, fresh_nonce(phase), OPERATOR_PROFILE, phase);
     assert_eq!(

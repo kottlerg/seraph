@@ -44,7 +44,9 @@ static MARKER_CLAIMED: AtomicBool = AtomicBool::new(false);
 /// and an allocation failure aborts through `handle_alloc_error` without
 /// running the panic hook. Each hook is therefore the last code its
 /// failing thread runs: the panic hook after std's default hook prints the
-/// panic, the allocation-error hook after it logs the failed size. The panic
+/// panic, the allocation-error hook after it logs the failed size. Both first
+/// let every thread a phase holds suspended run on
+/// ([`crate::suspend::release_all`]), since logd can be among them. The panic
 /// hook puts back the files the phase changed on the disk
 /// ([`crate::put_back`]), which allocates, so the other does not. Both then
 /// log `SOME TESTS FAILED` and request pwrmgr shutdown, so the run ends
@@ -56,16 +58,19 @@ pub fn install_failure_hooks()
 {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        crate::suspend::release_all();
         default_hook(info);
         fail_run(crate::put_back::on_failure);
     }));
     std::alloc::set_alloc_error_hook(alloc_error_hook);
 }
 
-/// Allocation-error hook. It must not allocate: `log!` formats into a
-/// stack buffer, and [`fail_run`] builds its IPC messages on the stack.
+/// Allocation-error hook. It must not allocate:
+/// [`crate::suspend::release_all`] does not, `log!` formats into a stack
+/// buffer, and [`fail_run`] builds its IPC messages on the stack.
 fn alloc_error_hook(layout: std::alloc::Layout)
 {
+    crate::suspend::release_all();
     std::os::seraph::log!(
         "memory allocation of {} failed",
         byte_size::ByteSize(layout.size() as u64)

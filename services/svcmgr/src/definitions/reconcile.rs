@@ -43,6 +43,7 @@ use super::parse::parse;
 use super::{Definition, NamespaceShape, RestartPolicy, SERVICES_DIR, launch, shutdown_actuator};
 use svcmgr_defs::DeathTag;
 use svcmgr_defs::launch_retry::{LAUNCH_RETRY_LIMIT, LaunchRetry, first_released, held_by};
+use svcmgr_defs::provides::Endpoints;
 use svcmgr_defs::serial_clients::SinkOpenWait;
 use svcmgr_endowment::SubstrateObserver;
 
@@ -135,12 +136,12 @@ pub struct ServiceTable
     precreated: Vec<Precreated>,
 }
 
-/// An endpoint svcmgr created, and whose names it reserved, before the first
+/// The endpoints svcmgr created, and whose names it reserved, before the first
 /// launch of `name`, a provider a seed cycle seeds ahead of its launch.
 struct Precreated
 {
     name: String,
-    endpoint: u64,
+    endpoints: Endpoints,
 }
 
 impl ServiceTable
@@ -156,38 +157,33 @@ impl ServiceTable
         }
     }
 
-    /// The endpoint created ahead of the first launch of the service `name`
-    /// (`launch::precreate`); `0` when there is none.
-    fn precreated(&self, name: &str) -> u64
+    /// The endpoints created ahead of the first launch of the service `name`
+    /// (`launch::precreate`); both `0` when there are none.
+    fn precreated(&self, name: &str) -> Endpoints
     {
         self.precreated
             .iter()
             .find(|p| p.name == name)
-            .map_or(0, |p| p.endpoint)
+            .map_or_else(Endpoints::default, |p| p.endpoints)
     }
 
-    /// Remove the endpoint created ahead of the first launch of `name` from
-    /// the table and return it, `0` when there is none: the launch that took
-    /// it now holds it on the service's entry, or its release is the caller's.
-    fn take_precreated(&mut self, name: &str) -> u64
+    /// Remove the endpoints created ahead of the first launch of `name` from
+    /// the table and return them, `None` when there are none: the launch that took
+    /// them now holds them on the service's entry, or their release is the caller's.
+    fn take_precreated(&mut self, name: &str) -> Option<Endpoints>
     {
-        let Some(at) = self.precreated.iter().position(|p| p.name == name)
-        else
-        {
-            return 0;
-        };
-        self.precreated.swap_remove(at).endpoint
+        let at = self.precreated.iter().position(|p| p.name == name)?;
+        Some(self.precreated.swap_remove(at).endpoints)
     }
 
-    /// Release the endpoint created ahead of the first launch of `def`, which
+    /// Release the endpoints created ahead of the first launch of `def`, which
     /// is given up (`launch::release_precreated`), so every call made through
-    /// a seed of it fails; nothing when there is none.
+    /// a seed of one fails; nothing when there are none.
     fn give_up_precreated(&mut self, def: &Definition, registry: &mut registry::Registry)
     {
-        let endpoint = self.take_precreated(&def.name);
-        if endpoint != 0
+        if let Some(endpoints) = self.take_precreated(&def.name)
         {
-            launch::release_precreated(def, endpoint, registry);
+            launch::release_precreated(def, endpoints, registry);
         }
     }
 
@@ -218,7 +214,7 @@ impl ServiceTable
 
     /// Add `launch` after the launches that wait. When the heap cannot grow
     /// the list the launch is given up, logged, its slot, when it reserved
-    /// one, left inactive, and its pre-created endpoint released.
+    /// one, left inactive, and its pre-created endpoints released.
     fn hold(&mut self, launch: PendingLaunch, registry: &mut registry::Registry)
     {
         if self.launches.try_reserve(1).is_err()
@@ -510,7 +506,7 @@ pub fn launch_deferred(
     reconciled
 }
 
-/// Create, before the reconciliation launches any recipe, the endpoint of
+/// Create, before the reconciliation launches any recipe, the endpoints of
 /// each provider of `defs`, a recipe set in launch order, that a recipe placed
 /// before it seeds (`svcmgr_defs::seed_cycle::seeded_ahead`, which only a seed
 /// cycle produces), and reserve its names (`launch::precreate`), so the seed
@@ -534,11 +530,11 @@ fn precreate_seeded_ahead(
         {
             continue;
         };
-        if bind_only(seeder) || bind_only(provider) || table.precreated(&provider.name) != 0
+        if bind_only(seeder) || bind_only(provider) || table.precreated(&provider.name).service != 0
         {
             continue;
         }
-        let Some(endpoint) = launch::precreate(provider, registry)
+        let Some(endpoints) = launch::precreate(provider, registry)
         else
         {
             continue;
@@ -552,11 +548,11 @@ fn precreate_seeded_ahead(
         else
         {
             std::os::seraph::log!(warn: "seed cycle: no memory to record {}'s endpoint", provider.name);
-            launch::release_precreated(provider, endpoint, registry);
+            launch::release_precreated(provider, endpoints, registry);
             continue;
         };
         // Within the slot reserved above, so the push cannot grow.
-        table.precreated.push(Precreated { name, endpoint });
+        table.precreated.push(Precreated { name, endpoints });
         std::os::seraph::log!(
             "seed cycle: {} endpoint created, seeder={}",
             provider.name,
@@ -956,13 +952,14 @@ fn attempt_launch(
             return None;
         }
     };
-    // The entry holds the pre-created endpoint from here, as any provider's.
+    // The entry holds the pre-created endpoints from here, as any provider's.
     table.take_precreated(&def.name);
 
     entry.thread_cap = launched.thread_cap;
     entry.process_handle = launched.process_handle;
     entry.end_queue = launched.end_queue;
-    entry.provided_endpoint = launched.provided_endpoint;
+    entry.provided_endpoint = launched.provided.service;
+    entry.shutdown_endpoint = launched.provided.shutdown;
     entry.stop_endpoint = launched.stop_endpoint;
     entry.node_handle = launched.node_handle;
     if table.install(idx, entry, recipe).is_none()

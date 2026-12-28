@@ -338,7 +338,8 @@ fn reap_loop(ctx: &ProcmgrCtx) -> !
 /// service that is gone, restore the crash bindings of every process
 /// whose debugger is gone, and end the dump of every process that lives on
 /// without its dumper or without the thread dumped
-/// ([`job_control::check_dumps`]).
+/// ([`job_control::check_dumps`]). It also reads the init reap's release probe
+/// until the kernel has freed init's `CSpace` ([`init_reap::check_release`]).
 fn reap_checks(ctx: &ProcmgrCtx)
 {
     crash::check_registrant();
@@ -346,6 +347,7 @@ fn reap_checks(ctx: &ProcmgrCtx)
     // follow the lock's release.
     let restored = process::check_debuggers(&mut ctx.tables.lock().table);
     job_control::check_dumps(&ctx.tables);
+    init_reap::check_release(ctx.memmgr_ep);
     for _ in 0..restored
     {
         std::os::seraph::log!("debugger gone; crash bindings restored");
@@ -369,7 +371,7 @@ pub(crate) fn uptime_us() -> Option<u64>
 }
 
 /// Monotonic time since the first call, in nanoseconds, for the
-/// recent-exits retention window and the init-reap probe budget. Saturates
+/// recent-exits retention window. Saturates
 /// rather than wraps (a `u64` of nanoseconds covers about 584 years).
 pub(crate) fn now_ns() -> u64
 {

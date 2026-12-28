@@ -86,7 +86,7 @@ pub mod view;
 
 pub use create_blobs::{ArgvEnvRefusal, ArgvEnvTally, checked_total, decode_header};
 pub use dma_holds::{DmaHolds, HeldReclaim, release_token_badge};
-pub use init_reap::{CapDisposition, DeathOutcome, InitReap, Refusal, poll_within};
+pub use init_reap::{CapDisposition, DeathOutcome, InitReap, Refusal, Release};
 pub use names::ProcessName;
 pub use request_caps::{CreateCaps, CreateTailCaps, split_create_caps};
 pub use threads::{

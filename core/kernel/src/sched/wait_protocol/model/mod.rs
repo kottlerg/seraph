@@ -22,6 +22,7 @@ use std::mem::{Discriminant, discriminant};
 
 mod ends;
 mod steps;
+mod word;
 
 /// The most threads and CPUs of a scene.
 pub const THREADS: usize = 3;
@@ -150,6 +151,20 @@ pub struct Flip
     from_idle: bool,
 }
 
+/// What the end of a call is to a thread that took its caller off the reply
+/// link.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Taken
+{
+    /// The server answers with this label, and then receives for so many
+    /// ticks, if it does.
+    Answered(u16, Option<u8>),
+    /// The server went on without an answer.
+    Dropped,
+    /// The server is being freed.
+    Orphaned,
+}
+
 /// One step a CPU has still to take.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Do
@@ -221,6 +236,22 @@ pub enum Do
     Unexpired(T),
     Free(T),
 
+    // ── What a claim by the word needs beside it ──
+    /// Claim the caller taken off the reply link.
+    Own(T, Taken),
+    /// Take the caller, claimed from outside, off the reply link.
+    Recall(T),
+    /// Mark that the claimed thread goes to leave its queue.
+    Quit(T),
+    LeaveQueue(T, Queue),
+    /// Go on past waits that are over, for what an event left at the object or
+    /// for a poll: the threads still to look at, a bit for each.
+    Past(Queue, u8),
+    /// The same for a post that has still to leave its entry.
+    PostLate(u8, u8),
+    /// Look on for a partner for this thread, which waits at the endpoint.
+    Meet,
+
     // ── The end of an object ──
     Close,
     NoReceivers,
@@ -258,6 +289,15 @@ pub type Kind = (Discriminant<Do>, Option<Queue>, Option<Discriminant<Mode>>);
 
 impl Do
 {
+    /// Whether another thread waits for this step, or may be missed until it.
+    const fn is_brief(&self) -> bool
+    {
+        matches!(
+            self,
+            Self::Own(..) | Self::LeaveQueue(..) | Self::Past(..) | Self::PostLate(..) | Self::Meet
+        )
+    }
+
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "the other steps name neither"
@@ -266,7 +306,7 @@ impl Do
     {
         let (queue, mode) = match self
         {
-            Self::Look(queue, _) => (Some(*queue), None),
+            Self::Look(queue, _) | Self::Past(queue, _) => (Some(*queue), None),
             Self::Cancel(_, mode) | Self::AtReply(_, mode, ..) => (None, Some(mode)),
             Self::Draw(_, mode, queue, _) | Self::AtSource(_, mode, queue, ..) =>
             {
@@ -379,6 +419,17 @@ pub struct Thread
     marked: bool,
     /// The wake of its fault, unhandled, let it through a hold: it only exits.
     exits: bool,
+    /// Its server runs on its turn.
+    lent: bool,
+    /// A server has it on its reply link, or in hand on the way to it or off
+    /// it (a claim by the word).
+    bound: bool,
+    /// It, or who ended its wait, is about to take it off its queue under the
+    /// lock (a claim by the word).
+    leaving: bool,
+    /// The threads its receive or its call has still to look at, in the queue
+    /// it looks for a partner in: a bit for each (a claim by the word).
+    seen: u8,
     act: u8,
     pub said: [Option<Told>; ACTS],
     todo: Todo,
@@ -456,9 +507,12 @@ pub enum Broken
     HeldRuns,
     /// A teardown left the thread it woke behind its own waits.
     Stranded,
+    /// A caller goes on while its server runs on its turn.
+    LentOut,
 }
 
-/// A rule of the protocol, each the fix of a past defect.
+/// A rule of the protocol: each the fix of a past defect, but those from
+/// [`Self::QuitBeforeNext`] on, which a claim by the word needs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Rule
 {
@@ -508,6 +562,34 @@ pub enum Rule
     WaitInTurn,
     /// A timer that found a lock busy waits its turn at its next tick.
     CarryInTurn,
+    /// A thread leaves the queue of a wait that is over before it goes on.
+    QuitBeforeNext,
+    /// Who ends a wait from outside takes the thread off its queue, but a
+    /// timer.
+    OutsiderQuits,
+    /// A thread that is about to leave its queue is left to do so, and the end
+    /// of the object waits for it.
+    SpareLeaving,
+    /// A caller goes on only once no server has it in hand.
+    AwaitServer,
+    /// A CPU is not taken from a thread that has another in hand, is about to
+    /// leave a queue, or has still to go past waits that are over.
+    StayOn,
+    /// One hold takes a bounded number of waits that are over off a queue.
+    PastInTurns,
+    /// An event is at the object before it goes on past waits that are over.
+    OfferFirst,
+}
+
+/// What ends a wait.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Claims
+{
+    /// The removal from the queue that holds the thread: the kernel's.
+    ByQueue,
+    /// One exchange on a word of the thread, apart from any queue: the design
+    /// that would replace it.
+    ByWord,
 }
 
 /// What a scene leads to.
@@ -527,6 +609,7 @@ pub struct Model
     pub preempts: [u8; CPUS],
     /// The rule taken away, if one is.
     pub without: Option<Rule>,
+    pub claims: Claims,
 }
 
 /// A number of a scene: a thread, a CPU, a tick, a bit.
@@ -648,6 +731,7 @@ impl Model
             scene,
             preempts: [0; CPUS],
             without: None,
+            claims: Claims::ByQueue,
         }
     }
 
@@ -693,6 +777,10 @@ impl Model
                     hold: Hold::Free,
                     marked: false,
                     exits: false,
+                    lent: false,
+                    bound: false,
+                    leaving: false,
+                    seen: 0,
                     act: 0,
                     said: [None; ACTS],
                     todo: if does.is_some() { idle } else { Todo::NONE },
@@ -723,6 +811,11 @@ impl Model
     fn keeps(&self, rule: Rule) -> bool
     {
         self.without != Some(rule)
+    }
+
+    fn by_word(&self) -> bool
+    {
+        self.claims == Claims::ByWord
     }
 
     fn acts(&self, at: T) -> &'static [Act]
@@ -769,15 +862,16 @@ impl Model
             return Ok(());
         };
         taking.masked = false;
-        if own.preempts > 0
+        let todo = &s.threads[usize::from(current)].todo;
+        let step = todo.top().expect("a running thread has a step");
+        let stays = self.by_word() && self.keeps(Rule::StayOn) && step.is_brief();
+        if own.preempts > 0 && !stays
         {
             taking.s.cpus[cpu].preempts -= 1;
             taking.then(&[Do::Schedule(Switch::Yield, None)]);
             taking.done();
             taking.s = *s;
         }
-        let todo = &s.threads[usize::from(current)].todo;
-        let step = todo.top().expect("a running thread has a step");
         taking.step(step)
     }
 
@@ -795,7 +889,7 @@ impl Model
     }
 
     /// The guarantees that hold in every state.
-    fn check(s: &State) -> Step
+    fn check(&self, s: &State) -> Step
     {
         for (at, th) in s.threads.iter().enumerate()
         {
@@ -820,10 +914,19 @@ impl Model
             let parks = th
                 .todo
                 .has(|step| matches!(step, Do::ParkReceive(_) | Do::Withdraw(_)));
+            // Only a timeout leaves it to the thread to leave its queue.
+            let quits = th.told == Some(Told::Interrupted) && th.run != Run::Blocked;
             if let Some(queue) = th.linked
-                && !(th.run == Run::Blocked && th.wait == Wait::At(queue) || parks)
+                && !(th.run == Run::Blocked && th.wait == Wait::At(queue)
+                    || parks
+                    || self.by_word() && th.claimed && !quits)
             {
                 return Err(Broken::StaleLink);
+            }
+            let runs = s.cpus.iter().any(|cpu| cpu.current == Some(small(at)));
+            if self.by_word() && !runs && th.todo.has(|step| step.is_brief())
+            {
+                return Err(Broken::Unbounded);
             }
         }
         Ok(())
@@ -843,7 +946,11 @@ impl Model
         {
             return Err(Broken::Stuck);
         }
-        let linked = |queue| s.threads.iter().any(|th| th.linked == Some(queue));
+        let linked = |queue| {
+            s.threads
+                .iter()
+                .any(|th| th.linked == Some(queue) && !th.claimed)
+        };
         for (at, th) in s.threads.iter().enumerate()
         {
             if th.run == Run::Ready
@@ -871,7 +978,15 @@ impl Model
             {
                 return Err(Broken::Missed);
             }
-            if th.expiring != 0 || th.pinned != matches!(th.wait, Wait::Reply(_))
+            let (kept, free) = if self.by_word()
+            {
+                (th.bound, th.pinned)
+            }
+            else
+            {
+                (th.pinned, th.bound)
+            };
+            if th.expiring != 0 || free || kept != matches!(th.wait, Wait::Reply(_))
             {
                 return Err(Broken::Stuck);
             }
@@ -921,7 +1036,7 @@ impl Model
                         continue;
                     }
                     seen.insert(key, (from, small(cpu)));
-                    if let Err(broken) = Self::check(&to)
+                    if let Err(broken) = self.check(&to)
                     {
                         return fail(broken, &to, &seen);
                     }
@@ -980,7 +1095,10 @@ impl State
             {
                 On::Notification | On::EventQueue => object.level != 0,
                 On::WaitSet => false,
-                On::Endpoint => self.threads.iter().any(|th| th.linked == Some(Queue::Send)),
+                On::Endpoint => self
+                    .threads
+                    .iter()
+                    .any(|th| th.linked == Some(Queue::Send) && !th.claimed),
             }
     }
 

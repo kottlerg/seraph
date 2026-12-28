@@ -9,9 +9,10 @@
 //! code takes.
 
 use super::super::stand::{On, Told};
+use super::word::ALL;
 use super::{
     Broken, CPUS, Do, Expiry, Flip, Hold, LATE, Mode, Place, Queue, Rule, Run, State, Step, Switch,
-    T, THREADS, TRIES, Taking, Todo, Wait, may_expire, small, takes,
+    T, THREADS, TRIES, Taken, Taking, Todo, Wait, may_expire, small, takes,
 };
 
 impl Taking<'_>
@@ -46,6 +47,8 @@ impl Taking<'_>
         match step
         {
             Do::Upcall(to) => self.upcall(to),
+            Do::Cancel(at, mode) if self.model.by_word() => self.cancel_by_word(at, mode)?,
+            Do::Pop if self.model.by_word() => self.pop_by_word()?,
             Do::Cancel(at, mode) => self.cancel(at, mode)?,
             Do::Draw(at, mode, queue, number) =>
             {
@@ -333,6 +336,7 @@ impl Taking<'_>
             if self.th(server).owes == Some(at)
             {
                 self.th(server).owes = None;
+                self.th(at).lent = false;
                 return self.won(at, mode);
             }
         }
@@ -417,25 +421,32 @@ impl Taking<'_>
             {
                 if let Some(caller) = self.th(at).owes.take()
                 {
-                    self.claim(caller)?;
-                    self.then(&[
-                        Do::Ended(caller, self.unanswered(caller)),
-                        Do::Unbind(caller, at),
-                        Do::Wake(caller, Place::Elsewhere),
-                    ]);
+                    self.off_link(caller, Taken::Orphaned)?;
                 }
             }
             Do::Unbind(caller, server) =>
             {
                 let unbinds = self.model.keeps(Rule::UnbindServer);
+                let by_word = self.model.by_word();
                 let th = self.th(caller);
+                // A caller that no longer finds the server cannot take its turn
+                // back from it.
+                th.lent &= !by_word;
                 if unbinds && th.wait == Wait::Reply(Some(server))
                 {
                     th.wait = Wait::Reply(None);
                 }
             }
             Do::Unsleep(at) => self.drop_deadline(at),
-            Do::Unpinned(at) => return Ok(!self.th(at).pinned),
+            Do::Unpinned(at) =>
+            {
+                if self.must_quit(at)
+                {
+                    self.then(&[Do::Quit(at), Do::Unpinned(at)]);
+                    return Ok(true);
+                }
+                return Ok(!self.th(at).pinned);
+            }
             Do::Unexpired(at) => return Ok(self.th(at).expiring == 0),
             Do::Free(at) => self.free_thread(at)?,
             _ => unreachable!("no step of a thread's end"),
@@ -456,10 +467,11 @@ impl Taking<'_>
                     Do::Wake(to, _) | Do::UnpinEnded(to) | Do::Cancel(to, _) | Do::Unexpire(to) | Do::Ended(to, _)
                         | Do::Draw(to, ..) | Do::AtSource(to, ..) | Do::Unbind(to, _)
                         | Do::Copy(to) | Do::Rebind(to, _) | Do::Bind(to, _)
+                        | Do::Own(to, _) | Do::Recall(to) | Do::Quit(to) | Do::LeaveQueue(to, _)
                         if to == at
                 )
             });
-        if named || th.queued || th.listed || th.linked.is_some() || th.owes.is_some()
+        if named || th.queued || th.listed || th.linked.is_some() || th.owes.is_some() || th.bound
         {
             return Err(Broken::Freed);
         }
@@ -510,8 +522,12 @@ impl Taking<'_>
                 for &queue in queues
                 {
                     found |= self.release_one(queue, told, &[Do::Drain(on)])?;
+                    found |= self.take_off(queue, ALL, |s, _| {
+                        s.then(&[Do::Drain(on)]);
+                        Ok(())
+                    })?;
                 }
-                return Ok(!found);
+                return Ok(!found && !self.leaves(queues));
             }
             Do::FreeObject(on) =>
             {

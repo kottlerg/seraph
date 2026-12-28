@@ -18,14 +18,14 @@ const TAKE: Act = Act::Take { for_ticks: 0 };
 const CALL: Act = Act::Call { for_ticks: 0 };
 const RECEIVE: Act = Act::Receive { for_ticks: 0 };
 
-struct Defect
+pub struct Defect
 {
     /// The Issues that report it.
     issues: &'static [u32],
-    without: Rule,
+    pub without: Rule,
     broken: Broken,
-    scene: Scene,
-    preempts: [u8; 3],
+    pub scene: Scene,
+    pub preempts: [u8; 3],
 }
 
 const fn scene(threads: &'static [Does]) -> Scene
@@ -85,7 +85,7 @@ const fn on(on: usize, acts: &'static [Act]) -> Does
     Does { on, acts }
 }
 
-const DEFECTS: &[Defect] = &[
+pub const DEFECTS: &[Defect] = &[
     defect(
         &[122],
         Rule::PriorityUnderLock,
@@ -276,9 +276,8 @@ fn a_past_defect_breaks_the_guarantee_its_rule_keeps()
     for case in DEFECTS
     {
         let kept = Model {
-            scene: case.scene,
             preempts: case.preempts,
-            without: None,
+            ..Model::of(case.scene)
         };
         if let Err((broken, way)) = kept.explore(MOST)
         {

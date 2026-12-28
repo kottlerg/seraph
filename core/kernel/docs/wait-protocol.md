@@ -113,7 +113,8 @@ on its way to the old wait MUST find by the wait's number that it is over.
   and again with interrupts masked, or puts a deadline off for as long as another CPU keeps a lock
   busy.
 - **What an end may do.** An upcall ends no call, the cancel of a delivery ends no thread, and a
-  teardown leaves no thread it woke behind its own waits.
+  teardown leaves no thread it woke behind its own waits. A caller goes on only once its server has
+  given back the turn it lent.
 
 ---
 
@@ -202,10 +203,80 @@ no run of the kernel took.
   steps of the model that no scene takes in the kernel's code.
 - **What neither runs.** The end of a receive capability while the endpoint has another, the
   delivery of an upcall, and the replies to a fault that forward, redirect or decline it.
-- **Lent turns, the ready ring, the carry queue and the hold of several threads.** They have models
-  of their own (`sched/turn.rs`, `ipc/wait_set_member_model.rs`, `sched/expiry_carry.rs`,
-  `sched/hold.rs`).
+- **How a lent turn moves, the ready ring, the carry queue and the hold of several threads.** They
+  have models of their own (`sched/turn.rs`, `ipc/wait_set_member_model.rs`,
+  `sched/expiry_carry.rs`, `sched/hold.rs`).
 - **Larger scenes.** A defect that needs a fourth thread or CPU is outside the search.
+
+---
+
+## Design Intent
+
+*Design intent; not yet implemented.* This section states the design that is to replace the claim
+of § Events (#2762). The states, the events and the results stay as they are above, and so do the
+guarantees but one: a queue may also hold a thread whose wait is over, until that thread goes on.
+
+One atomic word of the thread says whether its wait is live. It holds the number of the wait, a
+phase (idle, waiting, ended) and the state of the queue link (none, linked, leaving). Every event
+ends a wait by one compare-and-exchange of the word, from waiting to ended. The one that makes it
+leaves the result and wakes the thread.
+
+- **An event at the object** makes the exchange under the object's lock, and takes the thread off
+  the queue in the same hold. A server that receives a queued caller binds it in the hold that takes
+  it off the queue.
+- **An event from outside** (the deadline, an upcall, a change of fault handler, the thread's death)
+  makes the exchange with no lock of the object. The timer makes it under its sleep list's lock.
+  Any other then takes the thread off the queue, with no other lock held. After a timeout the
+  thread does so itself, before it takes its result, or whoever ends the thread does it.
+- **A reply.** An event from outside takes the caller off its server's reply slot. When the server
+  has the caller in hand already, it finds the word changed and lets the caller go, and the caller
+  goes on only then. The turn a caller lent goes back in the step that unbinds the server.
+
+A queue can so hold threads whose wait is over. An event that meets one takes it off:
+
+- One hold takes a fixed number of them off. The event then lets the lock go, takes interrupts, and
+  goes on.
+- Before it goes on, the event is at the object: the bits, the entry or the ready member are there
+  to take, or the caller or the server is linked and waits. A thread that comes to wait takes that
+  and is not linked.
+- So the event has only the threads to look at that were in the queue when it came. It ends after
+  at most that many, whatever others add behind them. A poll ends in the same way, and leaves
+  nothing.
+- The object's end takes threads off in the same bounded holds. None comes to wait at an object
+  that ends.
+
+A held thread whose wait timed out runs no step, so it stays linked until an event at the object or
+the object's end takes it off, or until the release. It costs either of them one place in one hold.
+
+**The waits that remain.** Two steps wait for another CPU, each for one stretch of its kernel code
+with interrupts masked and no switch, so neither a low nor a lent priority draws it out:
+
+| Who waits | For | At most |
+|---|---|---|
+| A caller whose wait an event from outside ended, or who ends that caller | The server that has it in hand | From the server's step that empties its reply slot to its exchange of the caller's word: two holds of the caller's own lock |
+| The end of an object | A thread that is leaving a queue of it | From the thread's mark to its unlink: one turn at the object's lock, which it waits for in the lock's order |
+
+An event that goes on past waits that are over is not switched away from either: a thread behind
+them waits for it.
+
+The model holds this design too (`Claims::ByWord`, `model/word.rs`). `design.rs` runs every scene
+of the conformance test and of the past defects under both protocols, with scenes in which waits
+that are over stand in the way. Each guarantee holds, and the threads are told the same under both.
+The design needs these rules beside those of § Rules, and each breaks a guarantee when it is taken
+away:
+
+| Rule | Without it |
+|---|---|
+| `QuitBeforeNext`: a thread leaves the queue of a wait that is over before it goes on | It waits again while the old queue links it |
+| `OutsiderQuits`: an event from outside, but a timeout, takes the thread off its queue itself | A thread that was told its result is still linked |
+| `SpareLeaving`: a thread that is about to leave its queue is left to do so, and the object's end waits for it | It takes the lock of a freed object |
+| `AwaitServer`: a caller goes on only once no server has it in hand | The server reaches a freed caller |
+| `StayOn`: a CPU is not taken from a thread that has another in hand, is leaving a queue, or goes past waits that are over | Another CPU waits for a thread that does not run |
+| `PastInTurns`: one hold takes a fixed number of threads off | A hold grows with the waits that are over |
+| `OfferFirst`: an event is at the object before it goes past waits that are over | A thread that came meanwhile waits for what is there |
+
+The model takes one thread off in a hold, the least a bound can be. It does not hold the memory
+orderings of the word: they are to be named here with the code.
 
 ---
 

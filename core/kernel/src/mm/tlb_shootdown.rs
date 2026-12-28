@@ -192,6 +192,31 @@ pub fn any_pending() -> bool
         .any(|r| !r.pending_cpus.is_empty(Ordering::Acquire))
 }
 
+/// Answer every shootdown request that names this CPU as it stops, once it has
+/// left the online set (`cpu_online`), with a flush of the whole TLB for each.
+///
+/// It reads nothing of a request but this CPU's bit: an initiator that already
+/// released this CPU can be rewriting the slot, so the root, range and tag read
+/// here could belong to two requests. This CPU touches no page a shootdown ends
+/// between its last flush here and the flush of its start.
+///
+/// # Safety
+/// Must run on the CPU `my_cpu` names, at ring 0 / S-mode, with interrupts
+/// disabled from before it left the online set until it halts.
+#[cfg(not(test))]
+pub unsafe fn answer_at_stop(my_cpu: usize)
+{
+    for req in requests()
+    {
+        if req.pending_cpus.test_cpu(my_cpu, Ordering::Acquire)
+        {
+            // SAFETY: ring 0 / S-mode (caller contract).
+            unsafe { crate::arch::current::paging::flush_all_contexts() };
+            req.pending_cpus.clear_cpu(my_cpu, Ordering::Release);
+        }
+    }
+}
+
 /// Service every shootdown request that names this CPU.
 ///
 /// Called from each arch's TLB-shootdown IPI handler. Scans all live slots and,
@@ -444,12 +469,14 @@ pub unsafe fn shootdown_range(
     req.tag.store(tag, Ordering::Release);
     req.pending_cpus.fill_from(targets, me, Ordering::Release);
 
-    // A full fence between the request's publication and the sends. It does
-    // not by itself order the stores before the interrupt: on RISC-V it is
-    // `fence rw, rw`, which does not order the send's device write, and on
+    // Release the targets that are not online, which would never answer: a
+    // stopped CPU flushes its whole TLB when it starts again (`cpu_online`).
+    // Its full fence stands between the request's publication and the sends too.
+    // It does not by itself order the stores before the interrupt: on RISC-V it
+    // is `fence rw, rw`, which does not order the send's device write, and on
     // x86-64 an `mfence`, which does not order a WRMSR; each send path fences
     // itself (`aia::send_ipi`'s `fence rw, o`, `apic_send_icr`).
-    core::sync::atomic::fence(Ordering::SeqCst);
+    crate::cpu_online::release_offline(&req.pending_cpus);
 
     // Helper: send IPIs to every CPU in `mask`.
     let send_ipis = |mask: &AtomicCpuMask| {

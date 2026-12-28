@@ -52,16 +52,8 @@ const _: &[u8] = include_bytes!("../linker/riscv64.ld");
 
 // ── AP ready counter ──────────────────────────────────────────────────────────
 
-/// Number of APs that have completed SMP startup and are online.
-///
-/// Incremented by each AP in `kernel_entry_ap` just before entering the idle
-/// loop. The BSP spins on this counter after sending SIPIs to wait for all APs
-/// to come online before entering the scheduler.
-#[cfg(not(test))]
-static APS_READY: AtomicU32 = AtomicU32::new(0);
-
-/// Time one AP may take, from its start request to its `APS_READY` increment,
-/// before the BSP halts the boot naming it. A healthy AP answers in
+/// Time one AP may take, from its start request to its bit in the online set
+/// (`cpu_online`), before the BSP halts the boot naming it. A healthy AP answers in
 /// milliseconds; the budget covers a host that runs the guest's vCPUs at 32x
 /// oversubscription (a 512-vCPU guest on a 16-core host), where every step of
 /// the AP's bringup waits for a host core. It bounds no capacity.
@@ -111,6 +103,7 @@ mod bounded_wait;
 mod cap;
 mod console;
 mod cpu_mask;
+mod cpu_online;
 mod entropy;
 mod framebuffer;
 mod ipc;
@@ -925,7 +918,7 @@ unsafe fn kernel_entry_post_rebase(
 
     // SMP startup brings every AP online on the idle threads `sched::init` just
     // initialised, through `ap_trampoline::setup_trampoline` / `start_ap` behind
-    // the `arch::current` facade; the APS_READY dependency and barrier rules are
+    // the `arch::current` facade; the online-set wait and its barrier rules are
     // in core/kernel/docs/initialization.md § Phase 8.
     #[cfg(not(test))]
     {
@@ -979,8 +972,7 @@ unsafe fn kernel_entry_post_rebase(
                 // cpu_idx < boot_cpu_count by the loop bound.
                 let stack_top = unsafe { sched::idle_stack_top_for(cpu_idx) };
 
-                // The previous AP's records precede its APS_READY increment,
-                // which the wait below observed (ap_step module doc).
+                // The previous AP's records precede its online bit, which the wait below observed (ap_step module doc).
                 ap_step::clear();
 
                 // Arch-specific: write params + send SIPI / SBI hart_start.
@@ -1009,7 +1001,7 @@ unsafe fn kernel_entry_post_rebase(
                 // (an unacknowledged SIPI, a hart the SBI started into a
                 // fault) halts the boot naming it instead of hanging it.
                 let online = bounded_wait::spin_until(
-                    || APS_READY.load(Ordering::Acquire) >= cpu_idx as u32,
+                    || cpu_online::is_online(cpu_idx),
                     arch::current::timer::elapsed_us,
                     AP_ONLINE_BUDGET_US,
                 );
@@ -1023,8 +1015,8 @@ unsafe fn kernel_entry_post_rebase(
             kprintln!("smp: {} APs online", ap_count);
         }
 
-        // Every CPU has recorded its core key: each AP before the APS_READY
-        // increment the wait above observed with Acquire. Link and publish
+        // Every CPU has recorded its core key: each AP before the online bit
+        // the wait above observed with Acquire. Link and publish
         // the sibling rings the scheduler's placement reads.
         // SAFETY: the boot CPU, once, with the count init_storage sized the
         // slabs for; every AP's record is ordered before this by the wait.
@@ -1050,8 +1042,7 @@ unsafe fn kernel_entry_post_rebase(
     #[cfg(not(test))]
     if trampoline_pa != 0
     {
-        // SAFETY: the Acquire wait above observed `APS_READY` reach the AP
-        // count, so no AP is still inside the trampoline page; this boot
+        // SAFETY: the Acquire wait above observed every AP online, so no AP is still inside the trampoline page; this boot
         // path runs on the BSP before `sched::enter`, so it cannot migrate between
         // harts during the call (the riscv64 implementation's precondition).
         unsafe {
@@ -2235,14 +2226,18 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     // Record this AP's core key for the sibling rings the BSP links once every
     // AP is online.
     // SAFETY: on this AP, cpu_id below CPU_COUNT, once, after Phase 4's
-    // topology::init_storage and before the APS_READY increment below, which
+    // topology::init_storage and before the online bit below, which
     // the BSP's Acquire wait pairs with before it links the rings.
     unsafe {
         topology::record_this_cpu(cpu_id);
     }
 
-    // 7. Notify the BSP that this AP is ready.
-    APS_READY.fetch_add(1, Ordering::Release);
+    // 7. Enter the online set, which the CPU that started this one waits for,
+    //    then drop every translation cached before: no shootdown until now
+    //    waited for this CPU (`cpu_online`).
+    cpu_online::enter(cpu_id as usize);
+    // SAFETY: ring 0 / S-mode on this AP, after its tags were enabled above.
+    unsafe { arch::current::paging::flush_all_contexts() };
 
     // 8. Enter idle loop (never returns).
     // SAFETY: once, on this AP and its idle stack (installed by the trampoline),

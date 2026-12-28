@@ -112,11 +112,12 @@ unsafe fn this_cpu_pmu<'a>() -> &'a mut CpuPmu
 }
 
 /// Describe this CPU's counters and leave its user counters stopped at zero,
-/// with no grant in effect. The boot CPU logs the description.
+/// with no user configuration and no grant in effect: a configuration does not
+/// survive the CPU's stop (`cpu_stop`). The boot CPU logs the description.
 ///
 /// # Safety
 /// Ring 0 or S-mode on the CPU being initialised, with interrupts disabled,
-/// once, after its per-CPU pointer is installed and before it enters user
+/// once in each start, after its per-CPU pointer is installed and before it enters user
 /// mode; on x86-64 after `cpu::enable_smep_smap` cleared `CR4.PCE`, on
 /// riscv64 after `interrupts` wrote `scounteren`.
 #[cfg(not(test))]
@@ -129,6 +130,7 @@ pub unsafe fn init_this_cpu(boot: bool)
     // SAFETY: the per-CPU pointer is installed and interrupts are disabled
     // (contract).
     let pmu = unsafe { this_cpu_pmu() };
+    *pmu = CpuPmu::new();
     // SAFETY: ring 0 or S-mode on this CPU with interrupts disabled
     // (contract); the state is this CPU's.
     let info = unsafe { crate::arch::current::pmu::init(&mut pmu.arch) };
@@ -158,7 +160,7 @@ pub unsafe fn init_this_cpu(boot: bool)
 /// x86-64 period is set at the TSC rate the boot CPU's `timer::init` takes.
 ///
 /// # Safety
-/// Ring 0 or S-mode on this CPU, once, after [`init_this_cpu`], after
+/// Ring 0 or S-mode on this CPU, once in each start, after [`init_this_cpu`], after
 /// Phase 4 allocated the per-CPU storage and after the CPU's timer started
 /// (`timer::init` on the boot CPU, `timer::init_ap` on an AP), before it
 /// enters user mode.

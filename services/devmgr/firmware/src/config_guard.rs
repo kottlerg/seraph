@@ -34,7 +34,7 @@ const EXTENDED_START: u16 = 0x100;
 const MAX_EXTENDED: usize = 480;
 /// Extended capability ID of Access Control Services, by which a port sends
 /// one function's requests to another upstream, to the IOMMU (§ 7.7.8).
-const EXT_ID_ACS: u16 = 0x0D;
+pub(crate) const EXT_ID_ACS: u16 = 0x0D;
 /// The P2P Egress Control bit of the ACS Capability register: the port has
 /// the control's vector (§ 7.7.8.2).
 const ACS_P2P_EGRESS_CONTROL: u32 = 1 << 5;
@@ -45,7 +45,7 @@ const EXT_ID_SRIOV: u16 = 0x10;
 /// (§ 7.9.11).
 const EXT_ID_MULTICAST: u16 = 0x12;
 /// Extended capability ID of Resizable BAR (§ 7.8.6).
-const EXT_ID_RESIZABLE_BAR: u16 = 0x15;
+pub(crate) const EXT_ID_RESIZABLE_BAR: u16 = 0x15;
 /// Extended capability ID of VF Resizable BAR (§ 7.8.7).
 const EXT_ID_VF_RESIZABLE_BAR: u16 = 0x24;
 /// Vendor ID of a `VirtIO` function.
@@ -147,10 +147,13 @@ fn enhanced_allocation(base: u16, entries: u16, read32: &impl Fn(u16) -> u32) ->
     at.min(EXTENDED_START).saturating_sub(base)
 }
 
-/// The base and length of each extended capability acpid may not write. The
-/// walk ends at a next pointer below [`EXTENDED_START`], at a header of 0 or
-/// all ones, which no capability has, or after [`MAX_EXTENDED`].
-fn extended(read32: &impl Fn(u16) -> u32) -> impl Iterator<Item = (u16, u16)>
+/// The offset and capability ID of each extended capability of the function
+/// whose configuration dwords `read32` reads. The walk ends at a next pointer
+/// below [`EXTENDED_START`], at a header of 0 or all ones, which no capability
+/// has, or after [`MAX_EXTENDED`].
+pub(crate) fn extended_capabilities(
+    read32: &impl Fn(u16) -> u32,
+) -> impl Iterator<Item = (u16, u16)>
 {
     let mut next = EXTENDED_START;
     core::iter::from_fn(move || {
@@ -168,7 +171,28 @@ fn extended(read32: &impl Fn(u16) -> u32) -> impl Iterator<Item = (u16, u16)>
         Some((at, low(head)))
     })
     .take(MAX_EXTENDED)
-    .filter_map(move |(at, id)| {
+}
+
+/// Bytes of the Access Control Services capability whose Capability register
+/// reads `capability`: up to its control register, and with P2P Egress Control
+/// the egress vector the register gives the bits of (0 for 256). Without it
+/// the size is undefined and there is no vector.
+pub(crate) fn acs_bytes(capability: u32) -> u16
+{
+    let bits = match (capability & ACS_P2P_EGRESS_CONTROL, byte(capability, 1))
+    {
+        (0, _) => 0,
+        (_, 0) => 256,
+        (_, bits) => u16::from(bits),
+    };
+    bits.div_ceil(32).saturating_mul(4).saturating_add(8)
+}
+
+/// The base and length of each extended capability acpid may not write
+/// ([`extended_capabilities`]).
+fn extended(read32: &impl Fn(u16) -> u32) -> impl Iterator<Item = (u16, u16)>
+{
+    extended_capabilities(read32).filter_map(move |(at, id)| {
         // Clear of the bytes past the configuration space.
         let dword = |off: u16| {
             let at = at.saturating_add(off);
@@ -183,19 +207,7 @@ fn extended(read32: &impl Fn(u16) -> u32) -> impl Iterator<Item = (u16, u16)>
         };
         let len = match id
         {
-            // The control register, and with P2P Egress Control the egress
-            // vector its capability register gives the bits of (0 for 256).
-            // Without it the size is undefined and there is no vector.
-            EXT_ID_ACS =>
-            {
-                let bits = match (dword(4) & ACS_P2P_EGRESS_CONTROL, byte(dword(4), 1))
-                {
-                    (0, _) => 0,
-                    (_, 0) => 256,
-                    (_, bits) => u16::from(bits),
-                };
-                bits.div_ceil(32).saturating_mul(4).saturating_add(8)
-            }
+            EXT_ID_ACS => acs_bytes(dword(4)),
             EXT_ID_SRIOV => 0x40,
             EXT_ID_MULTICAST => 0x30,
             // A capability and a control register per BAR; the first control

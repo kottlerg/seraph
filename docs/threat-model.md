@@ -1839,8 +1839,11 @@ that outlives it.
   availability until something wakes the machine.
 - Bus mastering is off on every function and bridge from before the sleep until the IOMMU translates
   again, or until devmgr has failed closed and withdrawn every confined device. A RISC-V IOMMU's own
-  function and the bridges above it are excepted. A function that was confined before the sleep is
-  confined again or refused, under either value of `dma-confinement`
+  function and the bridges above it are excepted, and so is a function of the chipset's own whose
+  bit is hard-wired on: one of base class 06 with a type-0 header, on a root bus, that has no
+  driver bound and is not confined ([power-management.md](power-management.md) § Before the sleep).
+  A device cannot claim the exception by the class it states. A function that was confined before
+  the sleep is confined again or refused, under either value of `dma-confinement`
   ([power-management.md](power-management.md) § DMA until the IOMMU is back).
 - A wake event that arrives as the machine goes to sleep refuses the entry, and the kernel checks
   for one last ([power-management.md](power-management.md) § An event that arrives before the
@@ -1854,7 +1857,9 @@ that outlives it.
   machine runs, and for as long as the sleep lasts (§ Attackers Out of Scope).
 - From the wake until the IOMMU driver commits its tables no unit translates. A device that masters
   the bus with Bus Master Enable clear, and DMA the firmware starts, reach any memory in that time,
-  as they do at boot before the first commit.
+  as they do at boot before the first commit. So does a chipset function let through with its bit
+  hard-wired on: a unit that translates it blocked its DMA before the sleep, since devmgr never
+  attached it, and until the commit nothing does.
 - No person is asked to prove who they are after a wake: a session open before the sleep is open
   after it. Identity enters with v0.5.0 (§ Attackers Out of Scope).
 - Firmware whose memory map omits memory it writes at a wake corrupts that memory unseen. One build

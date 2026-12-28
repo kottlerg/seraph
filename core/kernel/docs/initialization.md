@@ -594,8 +594,9 @@ can sleep.
      warning that names the defect; an absent record logs one line. The check asks for a known
      kind; for each register the kind needs, aligned to its width and inside its space, and a
      memory one outside RAM; and for a FACS aligned to 64 bytes, below the highest RAM address,
-     and outside every region and aperture Phase 7 mints a capability over, since the kernel is
-     to write the address the machine resumes at there.
+     and outside every range Phase 7 mints a capability over (the map's RAM and ACPI regions,
+     the apertures, the RSDP's page and the device tree), since the kernel is to write the
+     address the machine resumes at there.
    - RISC-V: probe the firmware for SBI System Suspend; the record is not read.
 ```
 

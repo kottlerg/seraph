@@ -3877,8 +3877,9 @@ The checks are made in this order, and the first that fails gives the error:
 
 1. The operand is well formed and arguments 2 to 5 are 0, else `InvalidArgument`.
 2. `authority` names a capability of an accepted type (else `InvalidCapability`) with the type's
-   rights (else `InsufficientRights`). A caller without the authority learns nothing of the
-   platform.
+   rights (else `InsufficientRights`). A caller this refuses learns nothing of the platform. On
+   x86-64 the capability's range is not judged here, so the holder of one over other ports or
+   another aperture learns from check 3 whether the platform can sleep, and nothing past check 4.
 3. The platform can sleep, else `NotSupported`: on x86-64 the kernel accepted the handover's sleep
    registers, on riscv64 the firmware offered SUSP when probed at boot.
 4. On x86-64 the capability's range covers the whole sleep control register, in its space, else

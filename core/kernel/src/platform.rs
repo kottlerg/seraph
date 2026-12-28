@@ -203,9 +203,28 @@ fn boot_memory_map(info: &'static BootInfo) -> &'static [MemoryMapEntry]
     }
 }
 
-/// Hand the boot handover's sleep registers to the architecture, with the
-/// memory map and the `apertures` it judges them against
-/// (`arch::current::sleep::init`).
+/// The page `(base, size)` of the ACPI RSDP, over which Phase 7 mints a Memory
+/// capability wherever the RSDP lies, or `None` when `rsdp`, its address, is 0.
+pub fn rsdp_page(rsdp: u64) -> Option<(u64, u64)>
+{
+    (rsdp != 0).then_some((rsdp & !0xFFF, 0x1000))
+}
+
+/// The ranges `(base, size)` Phase 7 mints capabilities over apart from the
+/// memory map: the `apertures`, the page of the RSDP at `rsdp` and the device
+/// tree's extent `dtb`.
+fn minted_apart_from_map(
+    apertures: impl Iterator<Item = (u64, u64)>,
+    rsdp: u64,
+    dtb: Option<(u64, u64)>,
+) -> impl Iterator<Item = (u64, u64)>
+{
+    apertures.chain(rsdp_page(rsdp)).chain(dtb)
+}
+
+/// Hand the boot handover's sleep registers to the architecture
+/// (`arch::current::sleep::init`), with the memory map and every range Phase 7
+/// mints a capability over apart from it ([`minted_apart_from_map`]).
 ///
 /// # Safety
 /// Must be called once, during Phase 6, single-threaded, with the direct map
@@ -216,9 +235,13 @@ pub unsafe fn init_sleep(boot_info_phys: u64, apertures: ValidatedApertures)
     // SAFETY: boot_info_phys was validated in Phase 0; the direct physical map
     // is active since Phase 3.
     let info: &'static BootInfo = unsafe { &*(phys_to_virt(boot_info_phys) as *const BootInfo) };
-    let ranges = apertures.iter().map(|ap| (ap.phys_base, ap.size));
+    let minted = minted_apart_from_map(
+        apertures.iter().map(|ap| (ap.phys_base, ap.size)),
+        info.acpi_rsdp,
+        crate::mm::init::dtb_extent(),
+    );
     // SAFETY: the one call, single-threaded, before any syscall (contract).
-    unsafe { crate::arch::current::sleep::init(&info.sleep, boot_memory_map(info), ranges) };
+    unsafe { crate::arch::current::sleep::init(&info.sleep, boot_memory_map(info), minted) };
 }
 
 /// The end of the `count`-entry aperture slice at `entries_phys`, or `None`
@@ -423,6 +446,40 @@ mod tests
             phys_base: base,
             size,
         }
+    }
+
+    // Defect caught: a FACS in firmware memory that the page of the RSDP or the
+    // device tree shares, so a boot capability reaches the resume address.
+    #[test]
+    fn a_facs_beside_the_rsdp_or_in_the_device_tree_is_refused()
+    {
+        use boot_protocol::{SLEEP_KIND_FIXED, SleepDefect, SleepRegister, SleepRegisters};
+        let map = [
+            usable(0x10_0000, 0x7FE0_0000),
+            MemoryMapEntry {
+                physical_base: 0x7FF0_0000,
+                size: 0x10_0000,
+                memory_type: MemoryType::Reserved,
+            },
+            usable(0x8000_0000, 0x10_0000),
+        ];
+        let record = SleepRegisters {
+            kind: SLEEP_KIND_FIXED,
+            control: SleepRegister::io(0x604),
+            facs: 0x7FF0_1040,
+            ..SleepRegisters::NONE
+        };
+        let check = |rsdp, dtb| {
+            let aperture = core::iter::once((0xFEC0_0000, 0x1000));
+            record.check(&map, minted_apart_from_map(aperture, rsdp, dtb))
+        };
+        assert_eq!(check(0, None), Ok(()));
+        assert_eq!(check(0x7FF0_2014, Some((0x7FF0_3000, 0x1000))), Ok(()));
+        assert_eq!(check(0x7FF0_1F80, None), Err(SleepDefect::FacsExposed));
+        assert_eq!(
+            check(0, Some((0x7FF0_0000, 0x2000))),
+            Err(SleepDefect::FacsExposed)
+        );
     }
 
     fn usable(base: u64, size: u64) -> MemoryMapEntry

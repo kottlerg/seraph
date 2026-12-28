@@ -1824,16 +1824,19 @@ that outlives it.
 - Only the kernel chooses where it resumes. In place: `SYS_SYSTEM_SLEEP` takes no address and
   refuses a word it does not define, `SYS_SBI_CALL` rejects System Suspend whatever rights its
   capability carries, and the kernel drops the handover's sleep record when the FACS lies in memory
-  or an aperture it mints a capability over (`SleepRegisters::check`). Planned: the write of the
-  resume address, and a startup page kept for the whole run and never minted
-  ([power-management.md](power-management.md) § The Sleep Entry).
-- A sleep needs a capability. In place: the kernel refuses a caller without one before it tells it
-  anything of the platform. On x86-64 it is the capability over the sleep control register, which
+  or an aperture it mints a boot capability over, the RSDP's page and the device tree among them
+  (`SleepRegisters::check`, `platform::init_sleep`). Planned: the write of the resume address, and a
+  startup page kept for the whole run and never minted ([power-management.md](power-management.md)
+  § The Sleep Entry).
+- A sleep needs a capability. In place: the kernel refuses a caller without one before it reads the
+  state of any interrupt line. On x86-64 it is the capability over the sleep control register, which
   acpid and pwrmgr hold and which already lets its holder power the machine off; devmgr keeps the
-  wider capability each is derived from. On riscv64 it is the `SbiControl` `Suspend` right, which
-  no process holds after init's reap. Planned: devmgr keeps that right, pwrmgr holds a derivation,
-  and a client asks pwrmgr, under a badge right of its own. What a misuse costs is availability
-  until something wakes the machine.
+  wider capability each is derived from. There, a holder of a capability over other ports or another
+  aperture is refused too, but learns whether the platform can sleep
+  ([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_SYSTEM_SLEEP`). On riscv64 it is
+  the `SbiControl` `Suspend` right, which no process holds after init's reap. Planned: devmgr keeps
+  that right, pwrmgr holds a derivation, and a client asks pwrmgr, under a badge right of its own.
+  What a misuse costs is availability until something wakes the machine.
 - Planned: bus mastering is off on every function and bridge from before the sleep until the IOMMU
   translates again, or until devmgr has failed closed and withdrawn every confined device. A RISC-V
   IOMMU's own function and the bridges above it are excepted. A function that was confined before

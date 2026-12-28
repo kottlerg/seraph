@@ -60,7 +60,8 @@ trait Machine
 /// 1. the arguments are well formed, else `InvalidArgument`;
 /// 2. the capability authorises a sleep, else `InvalidCapability` or
 ///    `InsufficientRights`, ahead of every fact about the platform, so a
-///    caller without the authority learns none;
+///    caller without one learns none (on x86-64 any `IoPort` or `Mmio`
+///    capability with the rights passes here, and its range is check 4's);
 /// 3. the platform can sleep, else `NotSupported`;
 /// 4. the capability covers the sleep control register, else
 ///    `InsufficientRights`;

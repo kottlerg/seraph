@@ -62,13 +62,13 @@ fn defect_words(defect: SleepDefect) -> &'static str
         SleepDefect::UnknownKind => "unknown kind",
         SleepDefect::BadRegister => "bad register",
         SleepDefect::BadFacs => "bad FACS address",
-        SleepDefect::FacsExposed => "FACS inside memory or an aperture",
+        SleepDefect::FacsExposed => "FACS inside memory a capability covers",
     }
 }
 
 /// Phase 6: accept `record` when `SleepRegisters::check` passes it against the
-/// memory map and the apertures Phase 7 mints capabilities over, or drop it
-/// with one line naming the defect, so that the platform has no sleep.
+/// memory map and `minted`, the ranges Phase 7 mints capabilities over apart
+/// from the map (`platform::init_sleep`), or drop it with one line naming the defect, so that the platform has no sleep.
 ///
 /// # Safety
 /// Called at most once, single-threaded, before the first syscall.
@@ -76,7 +76,7 @@ fn defect_words(defect: SleepDefect) -> &'static str
 pub unsafe fn init(
     record: &SleepRegisters,
     map: &[MemoryMapEntry],
-    apertures: impl Iterator<Item = (u64, u64)>,
+    minted: impl Iterator<Item = (u64, u64)>,
 )
 {
     if !record.is_present()
@@ -84,7 +84,7 @@ pub unsafe fn init(
         crate::kprintln!(info: "sleep: the firmware names no sleep registers");
         return;
     }
-    if let Err(defect) = record.check(map, apertures)
+    if let Err(defect) = record.check(map, minted)
     {
         crate::kprintln!(warn: "sleep: registers refused, {}", defect_words(defect));
         return;

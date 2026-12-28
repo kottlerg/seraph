@@ -1505,7 +1505,8 @@ impl SleepRegister
 }
 
 /// Whether `[base, end)` shares an address with an entry of `map` that is not
-/// [`MemoryType::Reserved`]: the memory the kernel mints capabilities over.
+/// [`MemoryType::Reserved`]: the RAM and the ACPI tables, over which the kernel
+/// mints capabilities by the map.
 fn meets_ram(map: &[MemoryMapEntry], base: u64, end: u64) -> bool
 {
     map.iter().any(|e| {
@@ -1556,7 +1557,7 @@ pub enum SleepDefect
     /// The FACS is absent, not aligned to [`FACS_BYTES`], or not below the
     /// highest RAM address, past which the direct map does not reach.
     BadFacs = 2,
-    /// The FACS shares an address with memory or an aperture that a
+    /// The FACS shares an address with memory or an aperture that a boot
     /// capability is minted over.
     FacsExposed = 3,
 }
@@ -1587,9 +1588,10 @@ impl SleepRegisters
         if self.kind == SLEEP_KIND_FIXED { 2 } else { 1 }
     }
 
-    /// Check a present record against the memory map `map` and the physical
-    /// ranges `(base, size)` of the MMIO apertures the kernel mints
-    /// capabilities over, `apertures`.
+    /// Check a present record against the memory map `map` and `minted`, the
+    /// physical ranges `(base, size)` the kernel mints boot capabilities over
+    /// apart from the map: the MMIO apertures, the RSDP's page and the device
+    /// tree, which can lie in [`MemoryType::Reserved`] memory.
     ///
     /// # Errors
     /// The first [`SleepDefect`] the record carries, in the order the
@@ -1597,7 +1599,7 @@ impl SleepRegisters
     pub fn check(
         &self,
         map: &[MemoryMapEntry],
-        mut apertures: impl Iterator<Item = (u64, u64)>,
+        mut minted: impl Iterator<Item = (u64, u64)>,
     ) -> Result<(), SleepDefect>
     {
         if self.reserved != 0
@@ -1638,7 +1640,7 @@ impl SleepRegisters
             return Err(SleepDefect::BadFacs);
         }
         if meets_ram(map, facs, facs_end)
-            || apertures.any(|(base, size)| {
+            || minted.any(|(base, size)| {
                 base < facs_end && facs < base.saturating_add(size) && size != 0
             })
         {

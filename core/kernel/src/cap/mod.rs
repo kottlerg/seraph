@@ -2410,10 +2410,10 @@ fn populate_cspace(
     // The cap's backing region covers the page (aligned base, 4 KiB size),
     // but the descriptor's `aux0` carries the exact RSDP physical address
     // so userspace knows where inside the page to start reading.
-    let acpi_rsdp_memory_slot: u32 = if info.acpi_rsdp != 0
+    let acpi_rsdp_memory_slot: u32 = if let Some((page_base, page_size)) =
+        crate::platform::rsdp_page(info.acpi_rsdp)
     {
-        let page_base = info.acpi_rsdp & !0xFFF;
-        let ptr = mint_phase7_body(unowned_memory(page_base, 0x1000));
+        let ptr = mint_phase7_body(unowned_memory(page_base, page_size));
         let slot = insert_or_fatal(
             cspace,
             MemRights::MAP,

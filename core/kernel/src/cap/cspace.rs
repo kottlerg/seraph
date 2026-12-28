@@ -57,6 +57,7 @@ use super::freed_ref::{FreedRef, Receives};
 use super::object::{CSpaceKernelObject, KernelObjectHeader};
 use super::slot::{CSpaceId, CapTag, CapabilitySlot, Rights};
 use super::slot_header::{Entry, HeaderWord, Origin, SlotHeader};
+use super::unfinished::Unfinished;
 use crate::arch::nospec;
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -509,6 +510,9 @@ pub struct CSpace
     /// while the drain runs (core/kernel/docs/capability-internals.md
     /// § Teardown Drain).
     draining: AtomicBool,
+    /// The revokes of its capabilities that have not ended
+    /// (`cap::unfinished`); read and written only under `DERIVATION_LOCK`.
+    unfinished: Unfinished,
     /// Host-test stand-in for a finite slot-page pool: the heap pages the
     /// test stub may still allocate, `usize::MAX` for unbounded.
     #[cfg(test)]
@@ -557,6 +561,7 @@ impl CSpace
                 lock: _,
                 kobj: _,
                 draining: _,
+                unfinished: _,
                 #[cfg(test)]
                     test_page_budget: _,
             } = cs;
@@ -575,6 +580,7 @@ impl CSpace
             (&raw mut (*dst).lock).write(crate::sync::Spinlock::new());
             (&raw mut (*dst).kobj).write(AtomicPtr::new(core::ptr::null_mut()));
             (&raw mut (*dst).draining).write(AtomicBool::new(false));
+            (&raw mut (*dst).unfinished).write(Unfinished::new());
             #[cfg(test)]
             (&raw mut (*dst).test_page_budget)
                 .write(core::sync::atomic::AtomicUsize::new(usize::MAX));
@@ -643,6 +649,12 @@ impl CSpace
     pub fn id(&self) -> CSpaceId
     {
         self.id
+    }
+
+    /// The revokes of its capabilities that have not ended.
+    pub(super) fn unfinished(&self) -> &Unfinished
+    {
+        &self.unfinished
     }
 
     /// Mark this `CSpace` as draining: its teardown has begun the
@@ -1154,7 +1166,8 @@ impl CSpace
     }
 
     /// The slot `handle` names, with its index, while the slot holds the
-    /// handle's capability: occupied, and of the handle's generation. For the
+    /// handle's capability: occupied, of the handle's generation, and not buried
+    /// (`cap::unfinished`). For the
     /// paths that work on the slot itself under `DERIVATION_LOCK`, under which
     /// no slot is freed, so the answer holds for the caller's hold.
     ///
@@ -1166,7 +1179,7 @@ impl CSpace
     {
         let index = syscall::cap_handle_index(handle);
         let slot = self.slot(index)?;
-        let live = nospec::mask_if(slot.word().live(syscall::cap_handle_gen(handle)));
+        let live = nospec::mask_if(slot.word().resolves(syscall::cap_handle_gen(handle)));
         let named = nospec::select_ptr(live, core::ptr::from_ref(slot).cast_mut(), empty_slot());
         // SAFETY: `named` is `slot`, or the first slot of the static
         // `SENTINEL_LEAF`; both live as long as this borrow, and a slot is
@@ -1266,6 +1279,11 @@ impl CSpace
                 unsafe { super::object::note_slot_released(word.tag(), word.rights(), object) };
             (object, last)
         });
+        // Its revoke goes with it.
+        if word.listed()
+        {
+            super::unfinished::unlist(self, index, slot);
+        }
         // The free bumps the per-slot generation: every outstanding handle to
         // the prior occupant now carries a stale generation and fails
         // lookup_cap (#349).

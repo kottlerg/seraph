@@ -8,7 +8,7 @@
 //! Before a `CSpace` torn down at refcount zero unregisters, its teardown
 //! takes every one of its slots out of the derivation forest, as a delete
 //! does: the slot's children take its place on the list it was on
-//! ([`splice_out`]). Once every slot is out, each capability
+//! ([`splice_out`](super::derivation::splice_out)). Once every slot is out, each capability
 //! derived through a dying one is below the nearest ancestor
 //! outside the dying `CSpace`, so it stays inside every revoke above it; it
 //! becomes a derivation root only when no such ancestor exists. The drain runs
@@ -26,9 +26,10 @@
 use core::num::NonZeroU32;
 
 use super::cspace::{CSpace, L2_SIZE};
-use super::derivation::{DERIVATION_LOCK, splice_out};
+use super::derivation::DERIVATION_LOCK;
 use super::freed_ref::FreedRef;
 use super::slot::{CSpaceId, CapTag, CapabilitySlot, SlotId};
+use super::unfinished::withdraw;
 
 /// Maximum slots per `DERIVATION_LOCK` hold while draining a dying
 /// `CSpace` (mirrors `MAX_REVOKE_EDITS`), so the teardown of an arbitrarily
@@ -64,7 +65,7 @@ fn slot_count(cs: &CSpace) -> u32
 
 /// Whether `slot` holds a capability whose object records mappings or
 /// bindings made through it.
-fn names_device(slot: &CapabilitySlot) -> bool
+pub(super) fn names_device(slot: &CapabilitySlot) -> bool
 {
     matches!(
         slot.tag(),
@@ -148,7 +149,7 @@ pub unsafe fn free_device_slot(
             let node = SlotId::with_epoch(dying_id, dying_epoch, index);
             // SAFETY: DERIVATION_LOCK held; slot is the occupied slot node
             // names.
-            let _ = unsafe { splice_out(node, slot) };
+            unsafe { withdraw(node, cs, slot) };
             cs.free_found(index, slot)
         });
     DERIVATION_LOCK.write_unlock();
@@ -215,18 +216,19 @@ pub(super) unsafe fn drain_batch(
     // Most slots of a small CSpace are empty.
     let linked = |index: NonZeroU32| {
         let slot = cs.slot(index.get())?;
-        (!slot.is_null() && !slot.unlinked()).then_some((index, slot))
+        let word = slot.word();
+        // A buried or listed slot can carry no link of its own.
+        let elsewhere = word.closing() || word.listed();
+        (!slot.is_null() && (elsewhere || !slot.unlinked())).then_some((index, slot))
     };
     for (index, slot) in (*cursor..end)
         .filter_map(NonZeroU32::new)
         .filter_map(linked)
     {
         let node = SlotId::with_epoch(dying_id, dying_epoch, index);
-        // A child list with a dead end is dropped and logged, and the drain
-        // goes on.
         // SAFETY: DERIVATION_LOCK held (caller contract); slot is the occupied
         // slot node names.
-        let _ = unsafe { splice_out(node, slot) };
+        unsafe { withdraw(node, cs, slot) };
     }
     *cursor = end;
     end >= slot_count
@@ -239,9 +241,7 @@ mod tests
 {
     use super::*;
     use crate::cap::derivation::harness::*;
-    use crate::cap::derivation::{
-        BatchStatus, DERIVATION_LOCK, link_child, resolve_slot, revoke_subtree_batch,
-    };
+    use crate::cap::derivation::{BatchStatus, DERIVATION_LOCK, link_child, resolve_slot};
     use crate::cap::registry_epoch;
     use crate::cap::slot::Rights;
 

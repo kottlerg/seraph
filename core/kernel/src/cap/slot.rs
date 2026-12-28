@@ -667,7 +667,7 @@ impl SlotLink
 ///
 /// ```text
 ///  offset  size  field
-///       0     8  header (`SlotHeader`): tag, in-flight pin, read section,
+///       0     8  header (`SlotHeader`): tag, listed bit, read section,
 ///                rights, generation (see cap/slot_header.rs)
 ///       8     8  badge  (caller-identifying label; 0 = unbadged)
 ///      16     8  object (null when tag == Null)
@@ -692,7 +692,7 @@ impl SlotLink
 #[repr(C)]
 pub struct CapabilitySlot
 {
-    /// Tag, in-flight pin, read section, rights and generation.
+    /// Tag, listed bit, read section, rights and generation.
     header: SlotHeader,
     /// Caller-identifying badge, set when the slot is filled (by the
     /// `SYS_CAP_DERIVE` that attaches it and the derivations that inherit it). Zero means
@@ -718,7 +718,7 @@ pub struct CapabilitySlot
 
 // The 72-byte size is what lets `L2_SIZE` (56) slots fit a 4 KiB `CSpacePage`
 // (see core/kernel/docs/capability-internals.md § Representation). The
-// header word packs the tag, the pin, the read section, the rights and the
+// header word packs the tag, the listed bit, the read section, the rights and the
 // per-slot generation and must not grow the slot.
 const _: () = assert!(core::mem::size_of::<CapabilitySlot>() == 72);
 const _: () = assert!(core::mem::offset_of!(CapabilitySlot, badge) == 8);
@@ -741,7 +741,7 @@ impl CapabilitySlot
         }
     }
 
-    /// The header word, as one snapshot of tag, pin, rights and generation.
+    /// The header word, as one snapshot of tag, listed bit, rights and generation.
     pub fn word(&self) -> HeaderWord
     {
         self.header.load()
@@ -884,34 +884,19 @@ impl CapabilitySlot
         self.word().generation()
     }
 
-    // ── In-flight pin ─────────────────────────────────────────────────────────
+    // ── Burial ────────────────────────────────────────────────────────────────
 
-    /// Return `true` if a `SYS_CAP_REVOKE` rooted at this slot is in flight
-    /// (the pin bit of the header), which can span several lock holds.
+    /// Close this occupied slot, which the caller took out of the derivation
+    /// tree, until it is freed: no lookup resolves it any more, and it keeps its
+    /// reference. Its badge, which nothing reads from now on, holds `number`
+    /// (`cap::unfinished`).
     ///
-    /// The operations that refuse a pinned slot, and why, are defined in
-    /// core/kernel/docs/capability-internals.md § Revocation Algorithm.
-    /// Written only under `DERIVATION_LOCK` and read under it by every
-    /// path that acts on it; the advisory IPC and capability-tree pre-checks
-    /// read it without that lock, and their locked path re-decides. A lookup
-    /// reads no pin. [`free`](Self::free) clears the pin, so a slot freed
-    /// while pinned does not carry the pin to its next occupant.
-    pub fn pinned(&self) -> bool
+    /// Called under `DERIVATION_LOCK`. Waits as [`free`](Self::free) does.
+    pub(super) fn bury(&self, number: u64)
     {
-        self.word().pinned()
-    }
-
-    /// Set the in-flight pin (see [`pinned`](Self::pinned)): one bit of the
-    /// header, set in place.
-    pub fn pin(&self)
-    {
-        self.header.pin();
-    }
-
-    /// Clear the in-flight pin (see [`pinned`](Self::pinned)).
-    pub fn unpin(&self)
-    {
-        self.header.unpin();
+        self.header.close();
+        self.header.wait_drained();
+        self.badge.store(number, Ordering::Relaxed);
     }
 
     // ── Free and the recycled stack's link ────────────────────────────────────
@@ -929,8 +914,8 @@ impl CapabilitySlot
     /// `1 << syscall::CAP_GEN_BITS` (2^31), so it always fits the handle's
     /// field. A handle aliases a later occupant only when it is held across
     /// exactly a multiple of 2^31 recycles of its index (§ Per-Slot
-    /// Generation). Clears the pin, and a Receive capability's use and bar: a
-    /// slot freed while pinned must not carry the pin into its next occupant.
+    /// Generation). Clears the listed bit, and a Receive capability's use and
+    /// bar: they are of the capability, not of the slot.
     ///
     /// Returns the word the close found, which says whether the free owes the
     /// endpoint the end of its receives ([`HeaderWord::owes_end`]).
@@ -1156,16 +1141,34 @@ mod tests
         }
     }
 
-    // A free clears the in-flight pin, so a slot freed while pinned does not
-    // carry the pin to its next occupant.
+    // A slot freed with the listed bit, or buried, does not carry either to its
+    // next occupant, and a buried slot resolves no handle.
     #[test]
-    fn a_free_clears_the_pin()
+    fn a_free_clears_the_listing_and_the_burial()
     {
         let s = CapabilitySlot::null();
-        s.pin();
-        assert!(s.pinned());
+        s.header().list();
+        assert!(s.word().listed());
         s.free();
-        assert!(!s.pinned());
+        assert!(!s.word().listed());
+        s.fill(
+            CapTag::Endpoint,
+            Rights::NONE,
+            7,
+            NonNull::dangling(),
+            Origin::Own,
+        );
+        let generation = s.word().generation();
+        assert!(s.word().resolves(generation));
+        s.bury(3);
+        assert!(!s.word().resolves(generation) && s.word().closing());
+        assert!(
+            !s.is_null() && s.object().is_some(),
+            "it keeps its reference"
+        );
+        assert_eq!(s.badge(), 3);
+        assert!(!s.free().owes_end());
+        assert!(s.is_null() && !s.word().closing() && s.badge() == 0);
     }
 
     // The generation passes 255 without wrapping (an 8-bit store would wrap

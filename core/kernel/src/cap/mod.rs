@@ -66,6 +66,7 @@ pub mod slot_header;
 pub mod sole_reference;
 pub mod sub_range;
 pub mod transfer;
+pub mod unfinished;
 
 #[expect(
     unused_imports,

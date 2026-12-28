@@ -229,9 +229,8 @@ fn write_cap_results(buf: Option<UserPage>, handles: &[u64])
 
 // ── Capability transfer ───────────────────────────────────────────────────────
 
-/// Validate a set of transfer source slots: distinct, non-null, and not
-/// pinned by a revoke in flight on one. With the
-/// reference-ceiling check
+/// Validate a set of transfer source slots: distinct, and each holding the
+/// capability its handle names. With the reference-ceiling check
 /// ([`check_transfer_ref_limits`](crate::cap::transfer::check_transfer_ref_limits)),
 /// the predicate for every cap-transfer direction — `sys_ipc_call`'s and
 /// `deposit_reply`'s fail-fast rejects on the running thread's own `CSpace`
@@ -260,13 +259,9 @@ fn prevalidate_transfer_slots(cs: &CSpace, handles: &[u64]) -> Result<(), Syscal
         // generation, so a transfer that would otherwise move the slot's
         // current occupant fails closed instead (#349).
         let word = slot.word();
-        if !word.live(syscall::cap_handle_gen(handle))
+        if !word.resolves(syscall::cap_handle_gen(handle))
         {
             return Err(SyscallError::InvalidCapability);
-        }
-        if word.pinned()
-        {
-            return Err(SyscallError::InvalidState);
         }
     }
     Ok(())
@@ -276,7 +271,7 @@ fn prevalidate_transfer_slots(cs: &CSpace, handles: &[u64]) -> Result<(), Syscal
 /// commits: [`prevalidate_transfer_slots`], then the reference ceiling of each
 /// cap's object, read inside its slot's read section, which keeps the object
 /// live. The checks are advisory, since the derivation lock is not held (a slot
-/// can be freed, or gain an in-flight pin, before the transfer);
+/// can be freed before the transfer);
 /// `transfer_caps` repeats both under the lock it moves under.
 ///
 /// Returns whether one of them is a Receive capability that a receive came

@@ -23,7 +23,7 @@
 //! model finds the schedule that does.
 //!
 //! One slot is resolved by two lookups while one writer frees and refills it.
-//! The in-flight pin changes one bit of the word in place, at any time: the
+//! The listed bit of the word changes in place, at any time: the
 //! model runs it beside every other actor, which holds more schedules than
 //! `DERIVATION_LOCK` allows. The search is a depth-first walk over the states
 //! the actors reach, each step one atomic operation or one lock acquisition or
@@ -44,7 +44,7 @@ use crate::cap::slot_header::{ENTER_TRIES, HeaderWord, READERS_MAX, SlotHeader};
 const READERS: usize = 2;
 
 /// The changes of the word that can make a held entry lose its compare: the
-/// other lookup leaving, the pin set and cleared, the close, and the three
+/// other lookup leaving, the listed bit set and cleared, the close, and the three
 /// steps in which the further lookups of a full count leave.
 const HELD_LOSSES_MAX: u8 = 7;
 
@@ -265,9 +265,9 @@ enum Writer
     Done,
 }
 
-/// Where the in-flight pin's writer is.
+/// Where the listed bit's writer is.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Pinner
+enum Lister
 {
     Set,
     Clear,
@@ -302,16 +302,16 @@ struct State
     lookups: [Lookup; READERS],
     writer: Writer,
     reference: Reference,
-    pinner: Pinner,
+    lister: Lister,
     marks: Marks,
 }
 
 impl State
 {
     /// The slot holding A at generation 0, lookups of `handles` starting at
-    /// `at`, and the in-flight pin's writer at `pinner` (`Pinner::Done`
+    /// `at`, and the listed bit's writer at `lister` (`Lister::Done`
     /// leaves it out).
-    fn start(handles: [u32; READERS], at: [Lookup; READERS], pinner: Pinner) -> Self
+    fn start(handles: [u32; READERS], at: [Lookup; READERS], lister: Lister) -> Self
     {
         Self {
             word: occupied_word(0),
@@ -323,7 +323,7 @@ impl State
             lookups: at,
             writer: Writer::Close,
             reference: Reference::Held,
-            pinner,
+            lister,
             marks: Marks(0),
         }
     }
@@ -683,22 +683,22 @@ fn release_step(mut s: State) -> Step
     Some(Ok(s))
 }
 
-/// Run one step of the in-flight pin's writer.
-fn pinner_step(mut s: State) -> Step
+/// Run one step of the listed bit's writer.
+fn lister_step(mut s: State) -> Step
 {
-    s.pinner = match s.pinner
+    s.lister = match s.lister
     {
-        Pinner::Set =>
+        Lister::Set =>
         {
-            s.header(SlotHeader::pin);
-            Pinner::Clear
+            s.header(SlotHeader::list);
+            Lister::Clear
         }
-        Pinner::Clear =>
+        Lister::Clear =>
         {
-            s.header(SlotHeader::unpin);
-            Pinner::Done
+            s.header(SlotHeader::unlist);
+            Lister::Done
         }
-        Pinner::Done => return None,
+        Lister::Done => return None,
     };
     Some(Ok(s))
 }
@@ -769,7 +769,7 @@ fn search(p: Protocol, start: State) -> (Option<Violation>, Vec<State>)
         let steps = (0..READERS).map(|i| lookup_step(p, s, i)).chain([
             writer_step(p, s),
             release_step(s),
-            pinner_step(s),
+            lister_step(s),
             others_step(s),
         ]);
         let mut moved = false;
@@ -804,7 +804,7 @@ fn clean_finals(start: State) -> Vec<State>
             s.lookups.iter().all(|l| *l == Lookup::Done)
                 && s.writer == Writer::Done
                 && s.reference == Reference::Released
-                && s.pinner == Pinner::Done,
+                && s.lister == Lister::Done,
             "a schedule stopped with an actor stuck: {s:?}"
         );
         assert_eq!(s.lock, None);
@@ -826,7 +826,7 @@ fn some(finals: &[State], mark: u8) -> bool
 /// The violation `p` reaches with lookups of `handles` starting at `at`.
 fn violation(p: Protocol, handles: [u32; READERS], at: [Lookup; READERS]) -> Option<Violation>
 {
-    search(p, State::start(handles, at, Pinner::Done)).0
+    search(p, State::start(handles, at, Lister::Done)).0
 }
 
 /// Every lookup starting without the lock.
@@ -834,11 +834,11 @@ const FAST: [Lookup; READERS] = [Lookup::Load; READERS];
 
 // Defect guarded: a lookup that pins a freed object, or reads a snapshot that
 // mixes the slot's contents before a free and after the fill that reuses it,
-// beside a free, a fill and the in-flight pin.
+// beside a free, a fill and the listed bit.
 #[test]
 fn lookups_pin_live_objects_through_a_free_and_a_refill()
 {
-    let finals = clean_finals(State::start([0, 1], FAST, Pinner::Set));
+    let finals = clean_finals(State::start([0, 1], FAST, Lister::Set));
     // Not vacuous: lookups pin, find their handle stale, and the fill comes
     // before the release in some schedule.
     assert!(some(&finals, Marks::PINNED));
@@ -850,7 +850,7 @@ fn lookups_pin_live_objects_through_a_free_and_a_refill()
 #[test]
 fn a_free_drains_every_reader_inside()
 {
-    let finals = clean_finals(State::start([0, 0], FAST, Pinner::Done));
+    let finals = clean_finals(State::start([0, 0], FAST, Lister::Done));
     assert!(
         some(&finals, Marks::SHARED),
         "two lookups share the read section"
@@ -867,7 +867,7 @@ fn a_fallback_beside_a_free_pins_live_objects_and_leaves_no_held_bit()
     {
         for at in [[Lookup::Lock; READERS], [Lookup::Lock, Lookup::Load]]
         {
-            let finals = clean_finals(State::start(handles, at, Pinner::Set));
+            let finals = clean_finals(State::start(handles, at, Lister::Set));
             assert!(some(&finals, Marks::LOCKED_PIN));
             assert!(some(&finals, Marks::HELD_INVALID));
         }
@@ -879,7 +879,7 @@ fn a_fallback_beside_a_free_pins_live_objects_and_leaves_no_held_bit()
 #[test]
 fn a_fallback_enters_once_a_place_is_free_of_a_full_count()
 {
-    let finals = clean_finals(State::start([0, 0], FAST, Pinner::Done).full());
+    let finals = clean_finals(State::start([0, 0], FAST, Lister::Done).full());
     assert!(
         finals
             .iter()

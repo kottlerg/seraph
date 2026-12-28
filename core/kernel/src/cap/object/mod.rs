@@ -1692,10 +1692,7 @@ impl BatchWindows
 /// IPIs are acknowledged, and the timer and the heartbeat tick, meanwhile.
 /// Such are the page-pool seeding, the retype free's clear of a dead object's
 /// bytes (`cap::retype`, § Freed bytes), an event-queue creation
-/// (`syscall::create`, `build_event_queue`), every derivation-lock loop
-/// between its holds
-/// ([`DerivationLock::write_unlock_between_batches`](crate::cap::derivation::DerivationLock::write_unlock_between_batches)),
-/// a teardown between two of its steps and the withdrawal of an Mmio
+/// (`syscall::create`, `build_event_queue`), a teardown between two of its steps and the withdrawal of an Mmio
 /// object's mappings within one ([`teardown`], [`LastRef::teardown`]), the
 /// end of an endpoint's receives, before its drain
 /// ([`end_receives`](crate::ipc::endpoint::end_receives)), the batches of a

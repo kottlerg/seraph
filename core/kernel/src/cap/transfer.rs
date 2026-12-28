@@ -182,12 +182,6 @@ pub unsafe fn move_cap(
         .live_slot(src_handle)
         .ok_or(SyscallError::InvalidCapability)?;
     let word = src.word();
-    // A revoke of several batches is rooted here (see
-    // `CapabilitySlot::pinned`). Transient: retry once it ends.
-    if word.pinned()
-    {
-        return Err(SyscallError::InvalidState);
-    }
     let object = src.object().ok_or(SyscallError::InvalidCapability)?;
 
     // The destination takes its own object reference: the source's is released
@@ -310,7 +304,7 @@ mod tests
         (root, src, sib, kids, src_handle)
     }
 
-    /// Snapshot of one slot's derivation links and pin, read under the lock.
+    /// Snapshot of one slot's derivation links, read under the lock.
     #[derive(Debug, PartialEq, Eq)]
     struct Snap
     {
@@ -319,7 +313,6 @@ mod tests
         last_child: Option<SlotId>,
         prev: Option<SlotId>,
         next: Option<SlotId>,
-        pinned: bool,
         object: Option<NonNull<KernelObjectHeader>>,
     }
 
@@ -335,7 +328,6 @@ mod tests
             last_child: s.deriv_last_child.get(),
             prev: s.deriv_prev.get(),
             next: s.deriv_next.get(),
-            pinned: s.pinned(),
             object: s.object(),
         });
         DERIVATION_LOCK.write_unlock();
@@ -492,7 +484,7 @@ mod tests
     }
 
     #[test]
-    fn pinned_or_stale_source_is_refused_untouched()
+    fn buried_or_stale_source_is_refused_untouched()
     {
         const ID_A: CSpaceId = 3207;
         const ID_B: CSpaceId = 3208;
@@ -512,16 +504,16 @@ mod tests
 
         DERIVATION_LOCK.write_lock();
         // SAFETY: DERIVATION_LOCK held; src live.
-        unsafe { resolve_slot(src) }.expect("src").pin();
+        unsafe { resolve_slot(src) }.expect("src").bury(1);
         DERIVATION_LOCK.write_unlock();
         assert!(matches!(
             move_general(a, handle, b),
-            Err(SyscallError::InvalidState)
+            Err(SyscallError::InvalidCapability)
         ));
 
         assert_eq!(count_populated(b), 0, "nothing inserted");
         assert_eq!(refcount(obj), 1, "no reference taken");
-        assert!(snap(src).is_some_and(|s| s.pinned), "source untouched");
+        assert!(snap(src).is_some(), "source untouched");
         crate::cap::unregister_cspace(ID_A);
         crate::cap::unregister_cspace(ID_B);
     }

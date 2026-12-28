@@ -170,14 +170,15 @@ pub unsafe fn hand_over(obj: NonNull<KernelObjectHeader>)
     unsafe { ring() };
 }
 
-/// Wake the reaper, which may have had nothing to do: its queue or the list of
-/// the teardowns left to it ([`super::hosted`]) was empty.
+/// Wake the reaper, which may have had nothing to do: its queue, the list of the
+/// teardowns left to it ([`super::hosted`]) or the buried slots
+/// ([`super::unfinished`]) were none.
 ///
 /// # Safety
 /// No lock is held, and the caller runs in kernel context with interrupts
 /// disabled or preemption disabled, or is the idle thread.
 #[cfg(not(test))]
-pub(super) unsafe fn ring()
+pub(crate) unsafe fn ring()
 {
     // SAFETY: BELL is a static, live for ever; no lock is held (contract).
     let woken = unsafe { crate::ipc::notification::notification_send(BELL.0.get(), 1) };
@@ -193,10 +194,11 @@ pub(super) unsafe fn ring()
 
 /// The reaper's loop, run by its thread `tcb`: take each object from the queue
 /// in turn and finish its teardown, take each teardown a delete left on by a step
-/// ([`super::hosted`]), and wait when there is neither.
+/// ([`super::hosted`]), free the slots derives buried a few at a time
+/// ([`super::unfinished`]), and wait when there is none of these.
 ///
-/// The two take turns, a step of the one between two steps of the other, so that
-/// neither a long queue nor many unfinished deletes hold the other back.
+/// They take turns, a step of the others between two steps of a queued object, so
+/// that neither a long queue nor many unfinished deletes hold the rest back.
 ///
 /// # Safety
 /// `tcb` is the calling thread, the reaper's, on its own kernel stack with
@@ -227,9 +229,9 @@ pub unsafe fn run(tcb: *mut crate::sched::thread::ThreadControlBlock) -> !
     }
 }
 
-/// Take the first teardown on the list on by a step, if there is one, and give
-/// up the CPU to a thread that outranks the reaper. Returns whether there was
-/// one.
+/// Take the first teardown on the list on by a step and free a few buried slots, if
+/// there are any, and give up the CPU to a thread that outranks the reaper.
+/// Returns whether there was either.
 ///
 /// # Safety
 /// As for [`run`], with no lock held.
@@ -237,13 +239,53 @@ pub unsafe fn run(tcb: *mut crate::sched::thread::ThreadControlBlock) -> !
 unsafe fn step_left() -> bool
 {
     // SAFETY: contract.
-    let stepped = unsafe { super::object::teardown::step_left() };
+    let torn = unsafe { super::object::teardown::step_left() };
+    // SAFETY: contract.
+    let freed = unsafe { free_buried() };
     // A step's releases can have fired sole-reference observers, which this
     // thread, returning to no user mode, posts here.
     // SAFETY: the reaper's thread, no lock held.
     unsafe { super::sole_reference::drain() };
     super::object::interrupt_window();
-    stepped
+    torn || freed
+}
+
+/// The buried slots the reaper frees in a step.
+#[cfg(not(test))]
+const BURIED_STEP: usize = 16;
+
+/// Free the oldest buried slots, [`BURIED_STEP`] at most, and release their
+/// references. Returns whether there were any.
+///
+/// # Safety
+/// As for [`run`], with no lock held.
+#[cfg(not(test))]
+unsafe fn free_buried() -> bool
+{
+    use super::unfinished::{self, RELEASES};
+
+    if !unfinished::any_buried()
+    {
+        return false;
+    }
+    let mut freed = [None; BURIED_STEP];
+    let mut batch = super::derivation::Batch::new(&mut freed);
+    // A revoke that waits for this release waits for a CPU that works on it.
+    crate::percpu::preempt_disable();
+    super::DERIVATION_LOCK.write_lock();
+    // SAFETY: the lock is held.
+    let _ = unsafe { unfinished::exhume(&mut batch, unfinished::all_burials()) };
+    let own = RELEASES.begin();
+    super::DERIVATION_LOCK.write_unlock();
+    let mut drains = super::freed_ref::DrainRun::default();
+    for freed in batch.freed()
+    {
+        // SAFETY: the freed slot's reference; no lock is held.
+        unsafe { super::object::release_freed(drains.owed(freed.as_sent())) };
+    }
+    drop(own);
+    crate::percpu::preempt_enable();
+    true
 }
 
 /// Park until [`ring`] has been called, or return at once when it has since the

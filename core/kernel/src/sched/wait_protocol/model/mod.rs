@@ -16,7 +16,7 @@
 use super::conform::Kinds;
 use super::stand::{Act, On, Scene, Told};
 use core::fmt::Write as _;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 use std::mem::{Discriminant, discriminant};
 
@@ -92,8 +92,9 @@ pub enum Wait
 pub enum Mode
 {
     Kill,
-    Stop,
     Upcall,
+    /// A change of the handler of the fault the thread waits for.
+    Rebind,
     Timeout(Expiry),
 }
 
@@ -108,6 +109,16 @@ pub struct Expiry
     waits: bool,
     /// The call's first cancel found it on neither side of its rebinding.
     again: bool,
+}
+
+/// How far the hold of a thread's address space is.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Hold
+{
+    Free,
+    /// The holder waits for the thread to leave its CPU.
+    Holding,
+    Held,
 }
 
 /// Why a CPU looks for another thread to run.
@@ -231,10 +242,9 @@ pub enum Do
     // ── Steps no scene of the kernel's code takes ──
     Spin,
     Hog,
-    Stop(T),
-    Halt(T, u8),
-    Drained(T),
-    Resume(T),
+    Hold(T),
+    Settled(T),
+    Release(T),
     Relink(T, u8),
     Evict(T),
     LinkEvicted(T),
@@ -363,8 +373,10 @@ pub struct Thread
     told: Option<Told>,
     /// The label of the call it received last.
     answer: Option<u16>,
-    /// A stop asked its CPU to schedule.
-    posted: bool,
+    pub hold: Hold,
+    /// The hold found it running or waiting: it stops where it would next be
+    /// ready.
+    marked: bool,
     act: u8,
     pub said: [Option<Told>; ACTS],
     todo: Todo,
@@ -436,8 +448,10 @@ pub enum Broken
     Unbounded,
     /// An upcall ended a call.
     CutCall,
-    /// A stop ended the thread it was to hold.
-    KilledByStop,
+    /// The cancel of a fault's wait ended its thread.
+    LostFault,
+    /// A held thread runs, or may.
+    HeldRuns,
     /// A teardown left the thread it woke behind its own waits.
     Stranded,
 }
@@ -460,8 +474,8 @@ pub enum Rule
     LeaveOwned,
     /// A dying server's name is taken off its caller before it is freed.
     UnbindServer,
-    /// The wait for a stopped thread ends when the stop is undone.
-    StopMayBeUndone,
+    /// A release is refused until the hold has seen the thread leave its CPU.
+    ReleaseAfterHold,
     /// A dying server looks for its caller after the last call that claimed it
     /// has bound one.
     BinderFirst,
@@ -480,8 +494,8 @@ pub enum Rule
     FaultPinsEndpoint,
     /// An upcall ends no call.
     UpcallSparesCalls,
-    /// A stop has a cancelled fault delivered again.
-    StopRedelivers,
+    /// A fault whose wait is cancelled is delivered again.
+    FaultMadeAgain,
     /// A dying thread leaves its queue before it is marked exited.
     CancelBeforeExit,
     /// A receiver moved from a CPU's slot to the queue can be claimed all
@@ -492,6 +506,14 @@ pub enum Rule
     WaitInTurn,
     /// A timer that found a lock busy waits its turn at its next tick.
     CarryInTurn,
+}
+
+/// What a scene leads to.
+pub struct Explored
+{
+    pub kinds: Kinds,
+    /// What the threads were told, for each way the scene ends.
+    pub ends: HashSet<[[Option<Told>; ACTS]; THREADS]>,
 }
 
 /// A scene, and the protocol it runs under.
@@ -666,7 +688,8 @@ impl Model
                     claimed: false,
                     told: None,
                     answer: None,
-                    posted: false,
+                    hold: Hold::Free,
+                    marked: false,
                     act: 0,
                     said: [None; ACTS],
                     todo: if does.is_some() { idle } else { Todo::NONE },
@@ -787,6 +810,10 @@ impl Model
             {
                 return Err(Broken::StaleQueued);
             }
+            if th.hold == Hold::Held && matches!(th.run, Run::Ready | Run::Running)
+            {
+                return Err(Broken::HeldRuns);
+            }
             let parks = th
                 .todo
                 .has(|step| matches!(step, Do::ParkReceive(_) | Do::Withdraw(_)));
@@ -849,9 +876,9 @@ impl Model
         Ok(())
     }
 
-    /// Visit every state the scene can reach, and return the kinds of step
-    /// taken, or a guarantee that does not hold and the way there.
-    pub fn explore(&self, most: usize) -> Result<Kinds, (Broken, String)>
+    /// Visit every state the scene can reach, and return what it leads to, or a
+    /// guarantee that does not hold and the way there.
+    pub fn explore(&self, most: usize) -> Result<Explored, (Broken, String)>
     {
         let start = self.start();
         // By its hash: the CPU that took a step here, and from which state.
@@ -859,6 +886,7 @@ impl Model
         let mut next = VecDeque::from([start]);
         seen.insert(key_of(&start), (0, 0));
         let mut kinds = Kinds::new();
+        let mut ends = HashSet::new();
         let mut out = Vec::new();
         while let Some(state) = next.pop_front()
         {
@@ -897,13 +925,17 @@ impl Model
                     next.push_back(to);
                 }
             }
-            if ended && let Err(broken) = self.check_end(&state)
+            if ended
             {
-                return fail(broken, &state, &seen);
+                if let Err(broken) = self.check_end(&state)
+                {
+                    return fail(broken, &state, &seen);
+                }
+                ends.insert(state.threads.map(|th| th.said));
             }
             assert!(seen.len() <= most, "more than {most} states");
         }
-        Ok(kinds)
+        Ok(Explored { kinds, ends })
     }
 
     /// The steps that led to the state of this hash, and the state `last`.

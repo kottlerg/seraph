@@ -6,10 +6,11 @@
 //! The guarantees on what the protocol was before each fix.
 //!
 //! Every case is a scene that keeps the guarantees under all the rules, and
-//! breaks one without the rule its defects' fix brought.
+//! breaks one without the rule its defects' fix brought. The last cases say how
+//! a fault ends, which no scene of the kernel's code does.
 
 use super::model::{Broken, Model, Rule};
-use super::stand::{Act, Does, On, Only, Scene};
+use super::stand::{Act, Does, On, Only, Scene, Told};
 use crate::host::Runs;
 
 const WAIT: Act = Act::Wait { for_ticks: 0 };
@@ -27,12 +28,7 @@ struct Defect
     preempts: [u8; 3],
 }
 
-const fn defect(
-    issues: &'static [u32],
-    without: Rule,
-    broken: Broken,
-    threads: &'static [Does],
-) -> Defect
+const fn scene(threads: &'static [Does]) -> Scene
 {
     let mut cpus = 1;
     let mut at = 0;
@@ -44,17 +40,27 @@ const fn defect(
         }
         at += 1;
     }
+    Scene {
+        cpus,
+        ticks: &[],
+        members: &[],
+        threads,
+        runs: Runs::Every(1),
+    }
+}
+
+const fn defect(
+    issues: &'static [u32],
+    without: Rule,
+    broken: Broken,
+    threads: &'static [Does],
+) -> Defect
+{
     Defect {
         issues,
         without,
         broken,
-        scene: Scene {
-            cpus,
-            ticks: &[],
-            members: &[],
-            threads,
-            runs: Runs::Every(1),
-        },
+        scene: scene(threads),
         preempts: [0; 3],
     }
 }
@@ -139,12 +145,12 @@ const DEFECTS: &[Defect] = &[
     .ticks(&[0, 2]),
     defect(
         &[333],
-        Rule::StopMayBeUndone,
-        Broken::Stuck,
+        Rule::ReleaseAfterHold,
+        Broken::HeldRuns,
         &[
             on(0, &[Act::Only(Only::Spin)]),
-            on(1, &[Act::Only(Only::Stop(0))]),
-            on(2, &[Act::Only(Only::Resume(0))]),
+            on(1, &[Act::Only(Only::Hold(0))]),
+            on(2, &[Act::Only(Only::Release(0))]),
         ],
     ),
     // The caller claims the server in its own CPU's slot, under no lock.
@@ -209,11 +215,18 @@ const DEFECTS: &[Defect] = &[
     ),
     defect(
         &[1886],
-        Rule::StopRedelivers,
-        Broken::KilledByStop,
+        Rule::FaultMadeAgain,
+        Broken::LostFault,
         &[
             on(0, &[Act::Only(Only::Fault)]),
-            on(1, &[Act::Only(Only::Stop(0)), Act::Only(Only::Resume(0))]),
+            on(
+                1,
+                &[
+                    Act::Only(Only::Hold(0)),
+                    Act::Only(Only::Rebind(0)),
+                    Act::Only(Only::Release(0)),
+                ],
+            ),
         ],
     ),
     defect(
@@ -282,6 +295,44 @@ fn a_past_defect_breaks_the_guarantee_its_rule_keeps()
             {
                 assert_eq!(broken, case.broken, "without {:?}:\n{way}", case.without);
             }
+        }
+    }
+}
+
+const FAULT: &[Act] = &[Act::Only(Only::Fault), Act::Yield];
+
+/// How a fault ends in some run of a scene.
+const FAULTS: &[(&[Does], Told)] = &[
+    (
+        &[on(0, &[RECEIVE, Act::Reply]), on(1, FAULT)],
+        Told::Reply(0x200),
+    ),
+    (&[on(0, &[RECEIVE, RECEIVE]), on(1, FAULT)], Told::Unhandled),
+    (
+        &[on(0, &[RECEIVE]), on(1, FAULT), on(2, &[Act::Kill(0)])],
+        Told::Unhandled,
+    ),
+    (
+        &[on(0, &[Act::Drop(On::Endpoint)]), on(1, FAULT)],
+        Told::NoReceiver,
+    ),
+];
+
+#[test]
+fn a_fault_ends_its_thread_unless_it_is_answered()
+{
+    for &(threads, told) in FAULTS
+    {
+        let ends = match Model::of(scene(threads)).explore(MOST)
+        {
+            Ok(explored) => explored.ends,
+            Err((broken, way)) => panic!("the fault's {told:?} breaks {broken:?}:\n{way}"),
+        };
+        let goes_on = matches!(told, Told::Reply(_)).then_some(Told::Done);
+        assert!(ends.iter().any(|said| said[1][0] == Some(told)), "{ends:?}");
+        for said in ends.iter().filter(|said| said[1][0] == Some(told))
+        {
+            assert_eq!(said[1][1], goes_on, "after {told:?}");
         }
     }
 }

@@ -4,13 +4,14 @@
 // core/kernel/src/sched/wait_protocol/model/ends.rs
 
 //! The steps of the wait protocol that end a wait from outside: a timeout, an
-//! upcall, a stop, the end of a thread and the end of an object. And the steps
-//! of the switch, which every wait goes through.
+//! upcall, the end of a thread and the end of an object. And the steps of the
+//! switch, which every wait goes through, and those no scene of the kernel's
+//! code takes.
 
 use super::super::stand::{On, Told};
 use super::{
-    Broken, CPUS, Do, Expiry, Flip, LATE, Mode, Place, Queue, Rule, Run, State, Step, Switch, T,
-    THREADS, TRIES, Taking, Todo, Wait, may_expire, small, takes,
+    Broken, CPUS, Do, Expiry, Flip, Hold, LATE, Mode, Place, Queue, Rule, Run, State, Step, Switch,
+    T, THREADS, TRIES, Taking, Todo, Wait, may_expire, small, takes,
 };
 
 impl Taking<'_>
@@ -134,7 +135,7 @@ impl Taking<'_>
                 self.then(&[Do::Cancel(at, Mode::Timeout(again))]);
             }
             Mode::Timeout(_) => self.then(&[Do::Unexpire(at)]),
-            Mode::Kill | Mode::Stop | Mode::Upcall =>
+            Mode::Kill | Mode::Upcall | Mode::Rebind =>
             {}
         }
     }
@@ -146,7 +147,7 @@ impl Taking<'_>
         let told = match mode
         {
             Mode::Timeout(_) => Told::TimedOut,
-            Mode::Kill | Mode::Stop | Mode::Upcall => Told::Interrupted,
+            Mode::Kill | Mode::Upcall | Mode::Rebind => Told::Interrupted,
         };
         let call = matches!(self.th(at).wait, Wait::At(Queue::Send) | Wait::Reply(_));
         if call && mode == Mode::Upcall
@@ -162,12 +163,12 @@ impl Taking<'_>
         let th = self.th(at);
         th.linked = None;
         th.wait = Wait::None;
-        th.pinned = !matches!(mode, Mode::Kill | Mode::Stop);
+        th.pinned = mode != Mode::Kill;
         match mode
         {
             Mode::Timeout(_) => self.then(&[Do::Wake(at, Place::Any), Do::Unexpire(at)]),
-            Mode::Upcall => self.then(&[Do::Wake(at, Place::Any)]),
-            Mode::Kill | Mode::Stop =>
+            Mode::Upcall | Mode::Rebind => self.then(&[Do::Wake(at, Place::Any)]),
+            Mode::Kill =>
             {}
         }
         Ok(())
@@ -185,7 +186,7 @@ impl Taking<'_>
         let (wait, number) = (th.wait, th.number);
         let refused = match mode
         {
-            Mode::Kill | Mode::Stop => false,
+            Mode::Kill | Mode::Rebind => false,
             Mode::Upcall =>
             {
                 !th.upcall || spares && matches!(wait, Wait::At(Queue::Send) | Wait::Reply(_))
@@ -210,7 +211,7 @@ impl Taking<'_>
                 let tries = match mode
                 {
                     Mode::Timeout(expiry) => !expiry.waits,
-                    Mode::Kill | Mode::Stop | Mode::Upcall => false,
+                    Mode::Kill | Mode::Upcall | Mode::Rebind => false,
                 };
                 let step = if tries
                 {
@@ -270,7 +271,7 @@ impl Taking<'_>
             match mode
             {
                 Mode::Timeout(expiry) if tries == TRIES => self.carry(at, expiry)?,
-                Mode::Kill | Mode::Stop | Mode::Upcall | Mode::Timeout(_) =>
+                Mode::Kill | Mode::Upcall | Mode::Rebind | Mode::Timeout(_) =>
                 {
                     self.then(&[Do::AtSource(at, mode, queue, number, tries + 1)]);
                 }
@@ -385,6 +386,7 @@ impl Taking<'_>
                 }
                 th.run = Run::Exited;
                 th.queued = false;
+                th.marked = false;
                 let waits_first = self.model.keeps(Rule::BinderFirst);
                 self.then(&[
                     Do::OffCpu(at),
@@ -417,7 +419,7 @@ impl Taking<'_>
                 {
                     self.claim(caller)?;
                     self.then(&[
-                        Do::Ended(caller, Told::Interrupted),
+                        Do::Ended(caller, self.unanswered(caller)),
                         Do::Unbind(caller, at),
                         Do::Wake(caller, Place::Elsewhere),
                     ]);
@@ -588,12 +590,19 @@ impl Taking<'_>
             let th = self.th(from);
             let runs = matches!(th.run, Run::Running | Run::Ready)
                 || !blocked && why == Switch::Yield && th.run == Run::Blocked;
-            th.posted = false;
             if runs && !th.queued && (th.on == cpu || !owned)
             {
-                th.run = Run::Ready;
-                th.queued = true;
-                th.on = cpu;
+                if th.marked
+                {
+                    th.marked = false;
+                    th.run = Run::Stopped;
+                }
+                else
+                {
+                    th.run = Run::Ready;
+                    th.queued = true;
+                    th.on = cpu;
+                }
             }
         }
         let queued: Vec<T> = (0..small(THREADS))
@@ -716,66 +725,48 @@ impl Taking<'_>
         let me = self.me();
         match step
         {
-            // A program that never leaves user mode, until it is stopped.
+            // A program that never leaves user mode, until it is held.
             Do::Spin | Do::Hog =>
             {
                 if self.th(me).run == Run::Running
                 {
                     self.may_tick(step);
-                    // Its time slice ends when another thread waits for the CPU.
+                    // Its tick takes the CPU from it when it is marked, or when
+                    // another thread waits for the CPU.
                     let cpu = small(self.cpu);
                     let waits = self.s.threads.iter().any(|th| th.queued && th.on == cpu);
+                    let leaves = waits || self.th(me).marked;
                     self.then(&[Do::Schedule(Switch::Yield, None), step]);
-                    return Ok(waits);
+                    return Ok(leaves);
                 }
                 self.then(&[Do::Schedule(Switch::Park, None), step]);
             }
-            Do::Stop(at) =>
+            Do::Hold(at) =>
             {
                 let th = self.th(at);
-                let halt = Do::Halt(at, th.number);
-                if th.run == Run::Blocked
+                th.hold = Hold::Holding;
+                match th.run
                 {
-                    self.then(&[Do::Cancel(at, Mode::Stop), halt]);
+                    Run::Ready =>
+                    {
+                        th.run = Run::Stopped;
+                        th.queued = false;
+                    }
+                    Run::Running | Run::Blocked => th.marked = true,
+                    Run::Stopped | Run::Exited | Run::Freed =>
+                    {}
                 }
-                else
-                {
-                    self.then(&[halt]);
-                }
+                self.then(&[Do::Settled(at)]);
             }
-            Do::Halt(at, number) =>
+            Do::Settled(at) =>
             {
-                let on_cpu = self.s.cpus.iter().any(|cpu| cpu.current == Some(at));
-                let th = self.th(at);
-                if th.run == Run::Exited
+                if !self.off_cpu(at)
                 {
-                    return Ok(true);
+                    return Ok(false);
                 }
-                if th.number != number
-                {
-                    self.then(&[Do::Stop(at)]);
-                    return Ok(true);
-                }
-                th.run = Run::Stopped;
-                th.queued = false;
-                th.posted = on_cpu;
-                self.then(&[Do::Drained(at)]);
+                self.th(at).hold = Hold::Held;
             }
-            Do::Drained(at) =>
-            {
-                let undone =
-                    self.model.keeps(Rule::StopMayBeUndone) && self.th(at).run != Run::Stopped;
-                return Ok(undone || self.s.cpus.iter().all(|cpu| cpu.current != Some(at)));
-            }
-            Do::Resume(at) =>
-            {
-                let th = self.th(at);
-                if th.run == Run::Stopped
-                {
-                    th.run = Run::Ready;
-                    th.queued = true;
-                }
-            }
+            Do::Release(at) => return Ok(self.end_hold(at)),
             // The old change of priority: off the queue it was found in, and
             // onto it again, whatever happened between.
             Do::Relink(at, on) =>
@@ -797,6 +788,31 @@ impl Taking<'_>
             _ => unreachable!("a step of the kernel's scenes"),
         }
         Ok(true)
+    }
+
+    /// Whether the release has started the thread its hold stopped, or was
+    /// refused. It waits for the thread's save, and for a wake under way.
+    pub fn end_hold(&mut self, at: T) -> bool
+    {
+        let refuses = self.model.keeps(Rule::ReleaseAfterHold);
+        let settled = self.off_cpu(at);
+        let th = self.th(at);
+        if refuses && th.hold != Hold::Held
+        {
+            return true;
+        }
+        if th.run == Run::Stopped
+        {
+            if !settled || th.pinned
+            {
+                return false;
+            }
+            th.run = Run::Ready;
+            th.queued = true;
+        }
+        th.marked = false;
+        th.hold = Hold::Free;
+        true
     }
 
     /// The old poll: a wait it takes back at once.

@@ -129,15 +129,19 @@ pub enum Act
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Only
 {
-    /// A fault, delivered as a call of the endpoint and made again if a stop
-    /// ends it.
+    /// A fault, delivered as a call of the endpoint, and made again if its wait
+    /// is cancelled.
     Fault,
-    /// Run user code until stopped.
+    /// Change the fault handler of this thread.
+    Rebind(usize),
+    /// Run user code until held.
     Spin,
     /// The same, and keep every source's lock busy.
     Hog,
-    Stop(usize),
-    Resume(usize),
+    /// Hold the address space of this thread, which has no other.
+    Hold(usize),
+    /// Release it.
+    Release(usize),
     /// Change this thread's priority.
     Reprioritise(usize),
     /// Move this parked receiver from a CPU's slot to the endpoint's queue.
@@ -215,6 +219,8 @@ pub enum Told
     Empty,
     /// The object was gone.
     Gone,
+    /// The handler of the fault let it go.
+    Unhandled,
 }
 
 /// A thread of a scene.
@@ -1639,6 +1645,7 @@ impl End<'_>
                         "{act:?} of t{t} found no receiver"
                     ),
                     Told::Gone => assert!(self.scene_has(|a| matches!(a, Act::Drop(_)))),
+                    Told::Unhandled => unreachable!("a fault is an act of the model alone"),
                     Told::Badge(_) | Told::Done | Told::Empty =>
                     {}
                 }

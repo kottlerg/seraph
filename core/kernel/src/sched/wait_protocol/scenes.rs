@@ -44,7 +44,7 @@ fn explore(cases: &[Case]) -> (Kinds, Kinds)
     {
         match Model::of(case.scene).explore(STATES)
         {
-            Ok(kinds) => modelled.extend(kinds),
+            Ok(explored) => modelled.extend(explored.kinds),
             Err((broken, way)) => panic!("{}: the model breaks {broken:?}:\n{way}", case.name),
         }
         let (kinds, ends) = run(case.scene);

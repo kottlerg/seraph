@@ -14,7 +14,7 @@ is owned elsewhere:
 |---|---|
 | **This document** | The states of a waiting thread, the events that end a wait, the guarantees, the rules with the defects each prevents, the model and its tie to the code. |
 | [scheduling-internals.md](scheduling-internals.md) | The lock order, the owner of each thread field, the producer and consumer steps of a wake, the memory orderings. |
-| [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) | The sleep lists and their timer, the thread teardown's steps, the claim of a reply, the cancel an upcall makes. |
+| [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) | The sleep lists and their timer, the thread teardown's steps, the claim of a reply, the cancel an upcall makes, the hold of an address space. |
 | [ipc-internals.md](ipc-internals.md) | The objects, their queues, the syscall paths, and the result each end of a wait leaves. |
 
 ---
@@ -28,17 +28,18 @@ A thread is in one of six states of the protocol. A thread not yet started is ou
 | Ready | It can run. A CPU's run queue links it, or the CPU about to switch to it holds it. |
 | Running | A CPU runs it. |
 | Blocked | It waits. |
-| Stopped | An address-space hold keeps it from running. |
+| Stopped | An address-space hold keeps it from running. It waits for nothing. |
 | Exited | It never runs again. |
 | Freed | Its control block is gone. |
 
-A blocked thread waits in one of three ways. A deadline can bound each of them.
+A blocked thread waits in one of three ways. A deadline can bound each of them, but not the wait of
+a *delivery*, in which a fault or an upcall of the thread is handed to its handler as a call.
 
 | Wait | What holds the thread for its event |
 |---|---|
 | A sleep | Its CPU's sleep list, alone |
 | At an object | One queue of the object: a notification's, an event queue's or a wait set's waiters, an endpoint's callers or its receivers (the queue or a CPU's parked-receiver slot) |
-| For a reply, of a call or of a fault delivery | The reply slot of the server bound to it |
+| For a reply, of a call or of a delivery | The reply slot of the server bound to it |
 
 Beside its state a thread carries:
 
@@ -58,10 +59,10 @@ Beside its state a thread carries:
 ## Events
 
 A wait begins in two steps: under the object's lock the thread finds nothing to take and is linked
-to the queue, and under its own lock it is marked blocked, unless a wake is pending, or it is
-stopped or exited. A refused thread undoes the link itself. A receive can also begin with no lock
-of the endpoint, in a slot of its CPU, and a call that finds a receiver is bound to it without
-being queued.
+to the queue, and under its own lock it is marked blocked, unless a wake is pending, an upcall that
+may end this wait is pending, or it is exited. A refused thread undoes the link itself. A receive
+can also begin with no lock of the endpoint, in a slot of its CPU, and a call that finds a receiver
+is bound to it without being queued.
 
 These events end a wait. Each first *claims* it, by taking the thread out of what holds it, and the
 one that does leaves the result and makes the thread ready.
@@ -73,11 +74,20 @@ one that does leaves the result and makes the thread ready.
 | A receive | Nothing: the caller goes on to wait for the reply, in the same call | |
 | A reply, a fault reply | The wait for it | The reply |
 | The deadline | Any wait it bounds | Timed out; a sleep is over |
-| An upcall | Any wait but a call | Interrupted |
-| A stop | Any wait | Interrupted; a fault is delivered again at the resume |
+| An upcall | Any wait but a call's or a delivery's | Interrupted |
+| A change of the thread's handler for the class of the delivery | The wait of the delivery | None: the delivery is made again |
 | The thread's death | Its own wait | None is read |
-| The death of the server, or its next receive without a reply | The wait for its reply | Interrupted |
-| The death of the object, or of an endpoint's last receive right | Every wait in its queues | Interrupted, or that no receiver is left |
+| The death of the server, or its next receive without a reply | The wait for its reply | Interrupted; a delivery is unhandled |
+| The end of a receive capability while the endpoint has another | Every receive that waits at the endpoint | Interrupted |
+| The death of the object, or of an endpoint's last receive right | Every wait in its queues | Interrupted, or that no receiver is left; a delivery is unhandled |
+
+A receive capability ends for this when it is deleted, revoked or sent. What becomes of a thread
+whose delivery is unhandled is in [docs/fault-handling.md](../../../docs/fault-handling.md)
+§ Delivery, Resume, and Kill.
+
+A hold of the thread's address space ends no wait. The event that ends the wait of a held thread
+leaves its result as for any other, and makes the thread stopped in place of ready until the
+release ([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Address-Space Hold).
 
 A thread whose wait is over can begin the next one at once, on any object. An event that is still
 on its way to the old wait MUST find by the wait's number that it is over.
@@ -93,14 +103,15 @@ on its way to the old wait MUST find by the wait's number that it is over.
   too: an event that comes between a cancel and the next wait is found by that wait.
 - **No stale link.** A queue holds only threads that wait there, a run queue only threads that are
   ready and run nowhere.
-- **One CPU.** One CPU at a time runs a thread, and only from saved registers.
+- **One CPU.** One CPU at a time runs a thread, and only from saved registers. None runs a thread
+  that is held.
 - **Nothing freed is reached.** While a thread or an object is freed, no CPU still has a step to
   take on it, and nothing names it.
 - **Every step ends.** No CPU waits in the kernel for what does not come, tries a busy lock again
   and again with interrupts masked, or puts a deadline off for as long as another CPU keeps a lock
   busy.
-- **What an end may do.** An upcall ends no call, a stop ends no thread, and a teardown leaves no
-  thread it woke behind its own waits.
+- **What an end may do.** An upcall ends no call, the cancel of a delivery ends no thread, and a
+  teardown leaves no thread it woke behind its own waits.
 
 ---
 
@@ -119,7 +130,7 @@ scenes are in `defects.rs` beside it).
 | `LeaveBlocked`: a schedule requeues no thread that waits | A wait goes on running, linked to its queue | #299 |
 | `LeaveOwned`: a schedule requeues no thread another CPU has | Two CPUs run one thread | #1221 |
 | `UnbindServer`: a dying server is taken out of its caller's binding before it is freed | The caller's timeout reaches the freed server | #317 |
-| `StopMayBeUndone`: the wait for a stopped thread to leave its CPU ends when the stop is undone | The stopper waits for ever | #333 |
+| `ReleaseAfterHold`: a release is refused until the hold has seen the thread leave its CPU | The hold returns while the thread may run, or waits for ever | #333 |
 | `BinderFirst`: a dying server looks for its caller only after the last call that claimed it has bound one | A caller waits for the reply of a freed thread | none filed |
 | `WakeElsewhere`: a teardown wakes a caller on another CPU than its own | The caller waits behind the teardown | #351 |
 | `PollIsNoWait`: a poll never waits | A later post makes a running thread ready | #352 |
@@ -128,11 +139,14 @@ scenes are in `defects.rs` beside it).
 | `ClaimBeforeUse`: a reply uses the caller only after it has claimed it | It reads a freed thread | #513 |
 | `FaultPinsEndpoint`: a fault's delivery holds a reference on its handler's endpoint | It uses a freed endpoint | #538 |
 | `UpcallSparesCalls`: an upcall ends no call | A call the server has taken is cut off | #1383 |
-| `StopRedelivers`: a fault whose wait a stop ends is delivered again | The stop ends the thread | #1886 |
+| `FaultMadeAgain`: a fault whose wait is cancelled is delivered again | The cancel ends the thread | #1886 |
 | `CancelBeforeExit`: a dying thread leaves its queue before it is marked exited | An event claims an exited thread | #2021 |
 | `EvictedIsClaimable`: a receiver moved from a CPU's slot to the endpoint's queue can be claimed all along | A call queues beside a server that waits | #2205 |
 | `WaitInTurn`: an event from outside waits its turn for the object's lock | It tries a busy lock without end | #2221 |
 | `CarryInTurn`: a timer that found the lock busy waits its turn at its next tick | The timeout is put off without end | #2231 |
+
+#333 and #1886 were defects of a system call that stopped one thread, whose place the hold of an
+address space has taken. Their rules keep the hold and a change of handler from the same defects.
 
 ### Defects the model does not hold as a rule
 
@@ -181,11 +195,14 @@ no run of the kernel took.
   store-buffer cases have models of their own (`ipc/recv_park/model.rs`, `sched/idle_wake.rs`).
 - **The register switch.** Its assembly is a stand-in. A thread's residence on a CPU has a model of
   its own (`sched/residence.rs`).
-- **What only the model runs.** Faults, stops and resumes, priority changes, the move of a receiver
-  out of a CPU's slot, polls and a CPU that keeps a lock busy are steps of the model that no scene
-  takes in the kernel's code.
-- **Lent turns, the ready ring and the carry queue.** They have models of their own
-  (`sched/turn.rs`, `ipc/wait_set_member_model.rs`, `sched/expiry_carry.rs`).
+- **What only the model runs.** Faults, a change of their handler, holds and releases, priority
+  changes, the move of a receiver out of a CPU's slot, polls and a CPU that keeps a lock busy are
+  steps of the model that no scene takes in the kernel's code.
+- **What neither runs.** The end of a receive capability while the endpoint has another, the
+  delivery of an upcall, and the replies to a fault that forward, redirect or decline it.
+- **Lent turns, the ready ring, the carry queue and the hold of several threads.** They have models
+  of their own (`sched/turn.rs`, `ipc/wait_set_member_model.rs`, `sched/expiry_carry.rs`,
+  `sched/hold.rs`).
 - **Larger scenes.** A defect that needs a fourth thread or CPU is outside the search.
 
 ---

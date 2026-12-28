@@ -8,7 +8,7 @@
 
 use super::super::stand::{Act, On, Only, Told};
 use super::{
-    Broken, Do, Place, Queue, Rule, Run, State, Step, Switch, T, Taking, Thread, Wait, small,
+    Broken, Do, Mode, Place, Queue, Rule, Run, State, Step, Switch, T, Taking, Thread, Wait, small,
 };
 
 impl Taking<'_>
@@ -65,6 +65,26 @@ impl Taking<'_>
     pub fn label(&self, at: T) -> u16
     {
         ((u16::from(at) + 1) << 8) | u16::from(self.s.threads[usize::from(at)].act)
+    }
+
+    pub fn is_fault(&self, at: T) -> bool
+    {
+        let act = usize::from(self.s.threads[usize::from(at)].act);
+        self.model.acts(at).get(act) == Some(&Act::Only(Only::Fault))
+    }
+
+    /// What `at` is told when its server ends, or receives again, without a
+    /// reply.
+    pub fn unanswered(&self, at: T) -> Told
+    {
+        if self.is_fault(at)
+        {
+            Told::Unhandled
+        }
+        else
+        {
+            Told::Interrupted
+        }
     }
 
     /// Take `step`, the next one of this CPU.
@@ -144,10 +164,9 @@ impl Taking<'_>
             | Do::Publish(_) => self.switch(step),
             Do::Spin
             | Do::Hog
-            | Do::Stop(_)
-            | Do::Halt(..)
-            | Do::Drained(_)
-            | Do::Resume(_)
+            | Do::Hold(_)
+            | Do::Settled(_)
+            | Do::Release(_)
             | Do::Relink(..)
             | Do::Evict(_)
             | Do::LinkEvicted(_)
@@ -323,11 +342,17 @@ impl Taking<'_>
             Do::Begin => self.begin(me),
             Do::Leave =>
             {
-                self.th(me).run = Run::Exited;
+                let th = self.th(me);
+                th.run = Run::Exited;
+                th.marked = false;
                 self.then(&[Do::Schedule(Switch::Park, None)]);
             }
             Do::Say(told) =>
             {
+                if self.is_fault(me) && matches!(told, Told::Unhandled | Told::NoReceiver)
+                {
+                    self.then(&[Do::Leave]);
+                }
                 let th = self.th(me);
                 th.said[usize::from(th.act)] = Some(told);
                 th.act += 1;
@@ -349,20 +374,15 @@ impl Taking<'_>
         match th.run
         {
             Run::Exited => self.then(&[Do::Schedule(Switch::Park, None)]),
-            Run::Stopped | Run::Ready =>
-            {
-                if !th.posted
-                {
-                    return Err(Broken::StaleQueued);
-                }
-                self.then(&[Do::Schedule(Switch::Park, None), Do::User]);
-            }
             Run::Running if usize::from(th.act) < acts =>
             {
                 self.then(&[Do::TakeUpcall, Do::Begin, Do::User]);
             }
             Run::Running => self.then(&[Do::TakeUpcall, Do::Leave]),
-            Run::Blocked | Run::Freed => return Err(Broken::StaleQueued),
+            Run::Ready | Run::Blocked | Run::Stopped | Run::Freed =>
+            {
+                return Err(Broken::StaleQueued);
+            }
         }
         Ok(())
     }
@@ -453,7 +473,7 @@ impl Taking<'_>
 
     pub fn is_unpinned_fault(&self) -> bool
     {
-        !self.model.keeps(Rule::FaultPinsEndpoint) && self.act() == Act::Only(Only::Fault)
+        !self.model.keeps(Rule::FaultPinsEndpoint) && self.is_fault(self.me())
     }
 
     pub fn begin_only(&mut self, only: Only)
@@ -464,8 +484,9 @@ impl Taking<'_>
             Only::Fault => self.then(&[Do::Call(0)]),
             Only::Spin => self.then(&[Do::Spin]),
             Only::Hog => self.then(&[Do::Hog]),
-            Only::Stop(to) => self.then(&[Do::Stop(small(to)), said]),
-            Only::Resume(to) => self.then(&[Do::Resume(small(to)), said]),
+            Only::Rebind(to) => self.then(&[Do::Cancel(small(to), Mode::Rebind), said]),
+            Only::Hold(to) => self.then(&[Do::Hold(small(to)), said]),
+            Only::Release(to) => self.then(&[Do::Release(small(to)), said]),
             Only::Reprioritise(to) =>
             {
                 let Thread { queued, on, .. } = *self.th(small(to));
@@ -496,16 +517,16 @@ impl Taking<'_>
 
     pub fn take_result(&mut self, me: T) -> Step
     {
-        let act = self.act();
-        let redelivers = self.model.keeps(Rule::StopRedelivers);
+        let redelivers = self.model.keeps(Rule::FaultMadeAgain);
+        let fault = self.is_fault(me);
         let th = self.th(me);
         let told = th.told.take().ok_or(Broken::NoResult)?;
         th.claimed = false;
-        if told == Told::Interrupted && act == Act::Only(Only::Fault)
+        if told == Told::Interrupted && fault
         {
             if !redelivers
             {
-                return Err(Broken::KilledByStop);
+                return Err(Broken::LostFault);
             }
             // The access faults again.
             self.then(&[Do::Begin]);
@@ -665,6 +686,13 @@ impl Taking<'_>
                 th.wait = Wait::None;
                 self.then(&[Do::UnpinEnded(at)]);
             }
+            Run::Blocked if th.marked =>
+            {
+                th.run = Run::Stopped;
+                th.marked = false;
+                th.wait = Wait::None;
+                th.pending = false;
+            }
             Run::Blocked =>
             {
                 th.run = Run::Ready;
@@ -810,7 +838,7 @@ impl Taking<'_>
     /// Reserve the blocked thread `to` for this CPU's switch, as one outcome.
     pub fn pass(&mut self, to: T, next: Do)
     {
-        if self.th(to).run != Run::Blocked
+        if self.th(to).run != Run::Blocked || self.th(to).marked
         {
             return;
         }
@@ -860,7 +888,7 @@ impl Taking<'_>
                 {
                     self.claim(caller)?;
                     self.then(&[
-                        Do::Ended(caller, Told::Interrupted),
+                        Do::Ended(caller, self.unanswered(caller)),
                         Do::Wake(caller, Place::Any),
                     ]);
                 }
@@ -1070,7 +1098,7 @@ impl Taking<'_>
         {
             self.claim(displaced)?;
             self.then(&[
-                Do::Ended(displaced, Told::Interrupted),
+                Do::Ended(displaced, self.unanswered(displaced)),
                 Do::Wake(displaced, Place::Any),
             ]);
         }

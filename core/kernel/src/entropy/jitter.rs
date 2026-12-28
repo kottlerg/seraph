@@ -10,9 +10,9 @@
 //! a readable `Zkr` `seed` CSR, where any firmware boot seed is absorbed at
 //! boot only; see
 //! [entropy.md](../../docs/entropy.md) § Sources and graceful degradation). Each
-//! CPU folds cycle-counter samples — taken at distinct event classes (per-tick,
-//! per-IRQ) — into a small per-CPU buffer at interrupt time: allocation-free
-//! and lock-free, as required of interrupt context. The buffer is mixed into
+//! CPU folds cycle-counter samples — taken at distinct event classes (the tick of a
+//! CPU that runs a thread, the idle loop's pass before a halt, a device IRQ) — into a
+//! small per-CPU buffer: allocation-free and lock-free, as interrupt context requires. The buffer is mixed into
 //! the central pool, or into the CPU's own generator, off the interrupt path, at
 //! reseed time.
 //!
@@ -32,16 +32,21 @@ const ACC_WORDS: usize = 4;
 /// and the cycle counter.
 pub const CONTRIBUTION_BYTES: usize = (ACC_WORDS + 2) * 8;
 
-/// Distinct event classes sampled, for source diversity (`tick`, `irq`).
+/// Distinct event classes sampled, for source diversity.
 #[derive(Clone, Copy)]
 pub enum Source
 {
+    /// The timer tick of a CPU that runs a thread.
     Tick = 0,
+    /// A device interrupt.
     Irq = 1,
+    /// A pass of the idle loop, before its halt: one for each interrupt or wake
+    /// that ended the last halt.
+    Idle = 2,
 }
 
 /// Per-CPU staging buffer. All fields are atomic so the owning CPU's
-/// interrupt-time writes and off-interrupt reads never tear; a zeroed slab slot
+/// writes with interrupts masked and its other reads never tear; a zeroed slab slot
 /// is a valid, empty accumulator.
 #[repr(C)]
 struct Acc
@@ -113,7 +118,7 @@ pub fn sample(cpu: usize, source: Source, cycle: u64)
 
 /// One contribution of CPU `cpu`'s jitter: its accumulator's staging words and
 /// sample count, and the instantaneous cycle counter (so every contribution
-/// carries fresh timing even when no interrupt-time samples accrued since the
+/// carries fresh timing even when no samples accrued since the
 /// last one). A reseed mixes it into the pool, or, for a small draw whose pool
 /// is held, into the CPU's own generator. Returns
 /// `None` before `init_storage`.

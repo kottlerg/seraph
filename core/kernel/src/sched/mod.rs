@@ -2173,30 +2173,62 @@ fn watchdog_dump_sleep_list()
 #[cfg(not(test))]
 static DUMP_WALK: thread_registry::TryWalk = thread_registry::TryWalk::new();
 
-/// The CPU, plus one, whose timer ticks carry the dump's registry walk on
+/// The CPU, plus one, that carries the dump's registry walk on
 /// ([`watchdog_dump_resume`]); 0 while none does. Set once, by the CPU that
 /// began the dump, and cleared by that CPU at the dump's end. Every CPU's
-/// `timer_tick` reads it: Relaxed, since only the CPU it names acts on it.
+/// `timer_tick` and idle loop read it ([`dump_owed_here`]): Relaxed, since only
+/// the CPU it names acts on it.
 #[cfg(not(test))]
 static DUMP_RESUME_CPU: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// Whether the dump that goes on at later ticks kept the print turn it was
+/// Whether the dump that goes on in later batches kept the print turn it was
 /// given (`hardlockup::PrintTurn::keep`), which its end releases. Written and
 /// read by the CPU [`DUMP_RESUME_CPU`] names: Relaxed.
 #[cfg(not(test))]
 static DUMP_TURN_KEPT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Consecutive ticks on which the dump's registry walk found the registry
-/// contended ([`watchdog_dump_resume`]). Accessed as [`DUMP_TURN_KEPT`] is.
+/// The tick at which the dump's registry walk first found the registry
+/// contended with no batch read since ([`watchdog_dump_resume`]);
+/// [`DUMP_NOT_CONTENDED`] otherwise. Accessed as [`DUMP_TURN_KEPT`] is.
 #[cfg(not(test))]
-static DUMP_CONTENDED_TICKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static DUMP_CONTENDED_SINCE: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(DUMP_NOT_CONTENDED);
 
-/// Consecutive contended ticks after which the dump's registry walk is cut
-/// short and the dump ends: a CPU that died holding the registry lock would
-/// otherwise keep the dump, and its print turn, forever. A diagnostic bound;
-/// it bounds no capacity.
+/// The [`DUMP_CONTENDED_SINCE`] value of a walk that is not held up; no tick
+/// count reaches it.
+const DUMP_NOT_CONTENDED: u64 = u64::MAX;
+
+/// How long, in ticks of the clock, the dump's registry walk waits on a
+/// contended registry before it is cut short and the dump ends: a CPU that died
+/// holding the registry lock would otherwise keep the dump, and its print turn,
+/// forever. Time, not a count of batches, since the idle loop tries again at
+/// once. A diagnostic bound; it bounds no capacity.
+const WATCHDOG_DUMP_CONTENDED_TICKS: u64 = 64;
+
+/// A batch of the dump's walk that found the registry contended at tick `now`,
+/// `since` being [`DUMP_CONTENDED_SINCE`]: the tick the contention began, or
+/// `None` when it has lasted [`WATCHDOG_DUMP_CONTENDED_TICKS`] and the walk is
+/// cut short.
+fn dump_contended_since(since: u64, now: u64) -> Option<u64>
+{
+    let since = if since == DUMP_NOT_CONTENDED
+    {
+        now
+    }
+    else
+    {
+        since
+    };
+    (now.saturating_sub(since) < WATCHDOG_DUMP_CONTENDED_TICKS).then_some(since)
+}
+
+/// Whether CPU `cpu` is to carry a dump's registry walk on
+/// ([`DUMP_RESUME_CPU`]).
 #[cfg(not(test))]
-const WATCHDOG_DUMP_CONTENDED_TICKS: u32 = 64;
+fn dump_owed_here(cpu: usize) -> bool
+{
+    DUMP_RESUME_CPU.load(core::sync::atomic::Ordering::Relaxed) == cpu.saturating_add(1)
+}
 
 /// One batch of the dump's registry walk: each thread printed costs a
 /// [`thread_registry::Visit::Acted`], so a batch prints at most
@@ -2236,7 +2268,7 @@ fn watchdog_dump_batch() -> thread_registry::TryBatch
 /// From an overflow handler ([`DUMP_FROM_NMI`]) the walk runs to its end
 /// here, and a contended registry cuts it short. From interrupt context it
 /// prints one batch; when the registry has more, or was contended, this CPU
-/// keeps `turn` and its later ticks go on ([`watchdog_dump_resume`]).
+/// keeps `turn` and goes on later ([`watchdog_dump_resume`]).
 #[cfg(not(test))]
 fn watchdog_dump_registry(turn: Option<hardlockup::PrintTurn>)
 {
@@ -2273,11 +2305,12 @@ fn watchdog_dump_registry(turn: Option<hardlockup::PrintTurn>)
     }
 }
 
-/// Carry the dump's registry walk on by one batch, from the timer tick of the
-/// CPU that began the dump ([`DUMP_RESUME_CPU`]), and end the dump at the
-/// registry's end, or after [`WATCHDOG_DUMP_CONTENDED_TICKS`] contended ticks
-/// in a row: print `=== END WATCHDOG ===` and release the print turn the dump
-/// kept.
+/// Carry the dump's registry walk on by one batch, on the CPU that began the
+/// dump ([`dump_owed_here`]): from each timer tick that finds a thread running
+/// there, or from each pass of its idle loop, which does not halt while the dump
+/// is owed. Ends the dump at the registry's end, or once the registry has been
+/// contended for [`WATCHDOG_DUMP_CONTENDED_TICKS`]: print
+/// `=== END WATCHDOG ===` and release the print turn the dump kept.
 #[cfg(not(test))]
 fn watchdog_dump_resume()
 {
@@ -2286,17 +2319,16 @@ fn watchdog_dump_resume()
     {
         thread_registry::TryBatch::More =>
         {
-            DUMP_CONTENDED_TICKS.store(0, Ordering::Relaxed);
+            DUMP_CONTENDED_SINCE.store(DUMP_NOT_CONTENDED, Ordering::Relaxed);
             return;
         }
         thread_registry::TryBatch::Contended =>
         {
-            let ticks = DUMP_CONTENDED_TICKS
-                .load(Ordering::Relaxed)
-                .saturating_add(1);
-            DUMP_CONTENDED_TICKS.store(ticks, Ordering::Relaxed);
-            if ticks < WATCHDOG_DUMP_CONTENDED_TICKS
+            let now = crate::arch::current::timer::current_tick();
+            if let Some(since) =
+                dump_contended_since(DUMP_CONTENDED_SINCE.load(Ordering::Relaxed), now)
             {
+                DUMP_CONTENDED_SINCE.store(since, Ordering::Relaxed);
                 return;
             }
             dump_println!("    registry_walk=cut-short");
@@ -3623,10 +3655,95 @@ pub fn alloc_thread_id() -> u32
 
 // ── Idle thread entry ─────────────────────────────────────────────────────────
 
+/// The idle loop's duties before each halt, which the timer tick does on a CPU
+/// that runs a thread (`timer_tick`), so a halted CPU owes none of them and
+/// needs no tick for them (core/kernel/docs/scheduler.md § Idle Thread): the
+/// flush of a CPU behind the guard epoch, a jitter sample, the kernel log
+/// reader's signal, and one batch of a watchdog dump this CPU carries.
+/// Interrupts stay masked from here to the halt, so a record this CPU appends
+/// is signalled before the halt; the signal comes before the loop's last check
+/// of the run queues, which sees a reader the signal links here. A CPU woken for
+/// a thread does none of them before it runs the thread.
+///
+/// # Safety
+/// Called by CPU `cpu`'s idle thread with interrupts disabled and no lock held.
+#[cfg(not(test))]
+unsafe fn idle_duties(cpu: usize)
+{
+    if crate::arch::current::shadow_stack::enabled()
+    {
+        // SAFETY: interrupts are disabled (contract), on a CPU whose per-CPU
+        // pointer is installed, since its idle thread runs.
+        unsafe { crate::mm::stack_guard::flush_if_behind() };
+    }
+    crate::entropy::jitter::sample(
+        cpu,
+        crate::entropy::jitter::Source::Idle,
+        crate::arch::current::entropy::read_cycle_counter(),
+    );
+    // SAFETY: interrupts are disabled and no lock is held (contract).
+    unsafe { crate::klog::signal_pending() };
+    if dump_owed_here(cpu)
+    {
+        watchdog_dump_resume();
+    }
+}
+
+/// The duties of the timer tick of a CPU that runs a thread, which an idle CPU's
+/// loop does before each halt instead ([`idle_duties`]): the flush of a CPU
+/// behind the guard epoch, the post of sole-reference work, a jitter sample, one
+/// batch of a watchdog dump this CPU carries, and the kernel log reader's
+/// signal.
+///
+/// # Safety
+/// Called from CPU `cpu`'s `timer_tick` with interrupts disabled and no lock held.
+#[cfg(not(test))]
+unsafe fn running_tick_duties(cpu: usize)
+{
+    // Bounds how long this CPU can keep a writable translation of a page that
+    // became another thread's shadow stack (`mm::stack_guard::hole`).
+    if crate::arch::current::shadow_stack::enabled()
+    {
+        // SAFETY: interrupts are disabled (contract), on a CPU whose per-CPU
+        // pointer is installed.
+        unsafe { crate::mm::stack_guard::flush_if_behind() };
+    }
+
+    // A mark, or fired nodes a pass left, on any CPU: this CPU's next return
+    // to user mode makes a pass. A tick taken in user mode returns there at
+    // once; one taken in kernel mode leaves the bit for that syscall's return.
+    if crate::cap::sole_reference::work_pending()
+    {
+        // SAFETY: an interrupt on a CPU whose per-CPU pointer is installed.
+        unsafe { crate::percpu::post_return_work(crate::percpu::return_work::SOLE_REF) };
+    }
+
+    // Allocation-free, lock-free; no-op until the entropy slab is allocated.
+    crate::entropy::jitter::sample(
+        cpu,
+        crate::entropy::jitter::Source::Tick,
+        crate::arch::current::entropy::read_cycle_counter(),
+    );
+
+    // A watchdog dump this CPU began at an earlier tick goes on, one registry
+    // batch per tick.
+    if dump_owed_here(cpu)
+    {
+        watchdog_dump_resume();
+    }
+
+    // Signal the reader when records were appended since it was last signalled
+    // (core/kernel/docs/kernel-log.md § Reader notification).
+    // SAFETY: interrupts are disabled and no lock is held (contract).
+    unsafe { crate::klog::signal_pending() };
+}
+
 /// Entry function for idle threads.
 ///
-/// Runs at priority 0. Each iteration disables interrupts, checks
-/// `has_runnable`, and halts atomically if the run queues are empty.
+/// Runs at priority 0. Each iteration drains the sole-reference table, disables
+/// interrupts, does the duties a halted CPU leaves to no tick ([`idle_duties`])
+/// unless a thread is queued, checks `has_runnable`, and halts atomically if the run queues are empty and
+/// neither the table nor a watchdog dump has work left.
 ///
 /// Correctness against racing producers is specified in
 /// core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants.
@@ -3677,6 +3794,16 @@ fn idle_thread_entry(_cpu_id: u64) -> !
                 crate::arch::current::cpu::disable_interrupts();
             }
 
+            let cpu = crate::arch::current::cpu::current_cpu() as usize;
+            // Not when a wake left this CPU a thread: it runs at once, and
+            // the tick has the duties while it does.
+            if !idle_sched.has_runnable()
+            {
+                // SAFETY: the idle thread of this CPU, holding no lock, with
+                // interrupts disabled (step 1).
+                unsafe { idle_duties(cpu) };
+            }
+
             // With the monitored wait, set the idle wake flag before the
             // check: a waker from here on clears it with the store that ends
             // the wait below, or that the wait's re-check sees, and sends no
@@ -3685,7 +3812,7 @@ fn idle_thread_entry(_cpu_id: u64) -> !
             // See core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants.
             // SAFETY: current_cpu() is this CPU's index, below CPU_COUNT, and
             // the idle thread runs only after init_per_cpu_storage.
-            let wake = unsafe { idle_wake_for(crate::arch::current::cpu::current_cpu() as usize) };
+            let wake = unsafe { idle_wake_for(cpu) };
             let monitored = crate::arch::current::cpu::idle_wait_available();
             if monitored
             {
@@ -3713,6 +3840,23 @@ fn idle_thread_entry(_cpu_id: u64) -> !
                 unsafe {
                     schedule(Requeue::Always);
                 }
+                continue;
+            }
+
+            // Work this loop does itself before it halts: a sole-reference
+            // mark made since the drain above (an interrupt's release, or
+            // another CPU's), or a watchdog dump this CPU is to carry on.
+            if crate::cap::sole_reference::work_pending() || dump_owed_here(cpu)
+            {
+                if monitored
+                {
+                    wake.end_poll();
+                }
+                // SAFETY: paired with the `disable_interrupts` above.
+                unsafe {
+                    crate::arch::current::interrupts::enable();
+                }
+                core::hint::spin_loop();
                 continue;
             }
 
@@ -12059,36 +12203,12 @@ pub unsafe fn timer_tick()
         return;
     }
 
-    // Bounds how long this CPU can keep a writable translation of a page that
-    // became another thread's shadow stack (`mm::stack_guard::hole`).
-    if crate::arch::current::shadow_stack::enabled()
-    {
-        // SAFETY: an interrupt handler, so interrupts are disabled, on a CPU
-        // whose per-CPU pointer is installed.
-        unsafe { crate::mm::stack_guard::flush_if_behind() };
-    }
-
-    // A mark, or fired nodes a pass left, on any CPU: this CPU's next return
-    // to user mode makes a pass. A tick taken in user mode returns there at
-    // once; one taken in kernel mode leaves the bit for that syscall's return.
-    if crate::cap::sole_reference::work_pending()
-    {
-        // SAFETY: an interrupt on a CPU whose per-CPU pointer is installed, as
-        // for current_scheduler below.
-        unsafe { crate::percpu::post_return_work(crate::percpu::return_work::SOLE_REF) };
-    }
-
+    // SAFETY: an interrupt on a CPU whose per-CPU pointer is installed;
+    // percpu::init_storage named its scheduler, initialised by init().
+    let sched = unsafe { crate::percpu::current_scheduler() };
     let cpu = crate::arch::current::cpu::current_cpu() as usize;
     let cpu_count = CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
     debug_assert!(cpu < cpu_count, "timer_tick: cpu={cpu} out of range");
-
-    // Fold a per-tick jitter sample into this CPU's entropy accumulator
-    // (allocation-free, lock-free; no-op until the entropy slab is allocated).
-    crate::entropy::jitter::sample(
-        cpu,
-        crate::entropy::jitter::Source::Tick,
-        crate::arch::current::entropy::read_cycle_counter(),
-    );
 
     // Cross-CPU liveness heartbeat (one Relaxed store), plus the BSP
     // cross-check on APs. See [`CpuDiag::tick_heartbeat`].
@@ -12096,39 +12216,33 @@ pub unsafe fn timer_tick()
     this_cpu_diag()
         .tick_heartbeat
         .store(heartbeat, core::sync::atomic::Ordering::Relaxed);
-    // A watchdog dump this CPU began at an earlier tick goes on, one registry
-    // batch per tick.
-    if DUMP_RESUME_CPU.load(core::sync::atomic::Ordering::Relaxed) == cpu.saturating_add(1)
+    // The duties an idle CPU's loop carries itself, before each halt
+    // (idle_duties), are the tick's only while a thread runs here. The
+    // interrupt runs on `current`'s stack, so neither pointer changes under it.
+    if !core::ptr::eq(sched.current(), sched.idle())
     {
-        watchdog_dump_resume();
+        // SAFETY: this CPU's timer_tick, interrupts disabled, no lock held.
+        unsafe { running_tick_duties(cpu) };
     }
     if cpu != 0
     {
         bsp_stall_check(heartbeat);
     }
 
-    // VMGENID observability poll (BSP only): two loads and a 16-byte compare
-    // per tick; logs once per generation change. The snapshot-reseed
-    // guarantee lives on the draw path, not here.
-    if cpu == 0
-    {
-        crate::entropy::vmgenid::poll_log();
-    }
+    // VMGENID observability poll, on every CPU, so the first tick after a
+    // resume logs it whichever CPU takes it: a 16-byte read and compare, with
+    // no write while the generation stands. The snapshot-reseed guarantee
+    // lives on the draw path, not here.
+    crate::entropy::vmgenid::poll_log();
 
-    // Kernel log: signal the reader once records were appended since the
-    // last tick, and on the BSP end a stalled reader's attach
-    // (core/kernel/docs/kernel-log.md § Reader notification).
-    // SAFETY: interrupt context, interrupts disabled, no lock held.
-    unsafe { crate::klog::tick(cpu) };
+    // End the attach of a kernel log reader that has stalled, on whichever CPU
+    // finds it (core/kernel/docs/kernel-log.md § Readers).
+    crate::klog::check_stall();
 
     // This CPU's sleepers: every CPU expires the entries of its own sleep
     // list, with no lock held (the pop takes the list's lock, and the
     // expiries scheduler and source locks).
     sleep_check_wakeups(cpu);
-
-    // SAFETY: an interrupt on a CPU whose per-CPU pointer is installed;
-    // percpu::init_storage named its scheduler, initialised by init().
-    let sched = unsafe { crate::percpu::current_scheduler() };
 
     // SAFETY: Acquire scheduler lock to prevent race with schedule().
     // lock_raw is used so the lock can be dropped before a potential
@@ -12979,6 +13093,31 @@ mod class_tests
         assert_eq!(quantum_ticks(RT_PRIORITY_MIN), TIME_SLICE_TICKS);
         assert_eq!(quantum_ticks(syscall::PRIORITY_MAX), TIME_SLICE_TICKS);
         assert_eq!(quantum_ticks(0), TIME_SLICE_TICKS);
+    }
+}
+
+#[cfg(test)]
+mod dump_resume_tests
+{
+    use super::{DUMP_NOT_CONTENDED, WATCHDOG_DUMP_CONTENDED_TICKS, dump_contended_since};
+
+    // The defect caught: a cut-off counted in batches, which the idle loop's
+    // back-to-back batches use up within microseconds of the first contended
+    // one; or one that is never reached.
+    #[test]
+    fn a_contended_dump_is_cut_short_by_time_not_by_tries()
+    {
+        let mut since = DUMP_NOT_CONTENDED;
+        for _ in 0..10 * WATCHDOG_DUMP_CONTENDED_TICKS
+        {
+            since = dump_contended_since(since, 500).unwrap();
+        }
+        assert_eq!(since, 500);
+        let end = 500 + WATCHDOG_DUMP_CONTENDED_TICKS;
+        assert_eq!(dump_contended_since(since, end - 1), Some(500));
+        assert_eq!(dump_contended_since(since, end), None);
+        // A batch read in between starts the time over.
+        assert_eq!(dump_contended_since(DUMP_NOT_CONTENDED, end), Some(end));
     }
 }
 

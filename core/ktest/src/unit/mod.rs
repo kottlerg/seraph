@@ -1304,6 +1304,10 @@ pub fn run_all(ctx: &TestContext)
         klog::bound_notification_signalled(ctx)
     );
     run_test!(
+        "klog::idle_cpu_signals_reader",
+        klog::idle_cpu_signals_reader(ctx)
+    );
+    run_test!(
         "klog::bind_replaced_and_cleared",
         klog::bind_replaced_and_cleared(ctx)
     );

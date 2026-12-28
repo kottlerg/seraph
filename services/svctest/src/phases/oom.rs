@@ -14,6 +14,7 @@
 //! (docs/session-supervision.md). oomd and sessiond are of the default service
 //! set, which svctest requires staged ([`super::fixtures`]).
 
+use std::cell::Cell;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -514,12 +515,6 @@ impl Drop for Hog
 const BOOT_HOLD: &str = "/data/machine/state/crasher-boot/hold";
 const BOOT_HELD: &str = "/data/machine/state/crasher-boot/held";
 
-/// How long past oomd's grace the phase waits for oomd's act: more than the act
-/// takes when every source answers, and less than one call that svcmgr leaves
-/// unanswered (`services/oomd/src/source.rs` `CALL_TIMEOUT_MS`, 2000 ms), so an
-/// oomd that waited for svcmgr has logged nothing by then.
-const ACT_MARGIN_MS: u64 = 1500;
-
 /// The longest the stop of the fixture may take while svcmgr's main thread is
 /// held: the bound of oomd's calls (`services/oomd/src/source.rs` `CALL_TIMEOUT_MS`).
 const STOP_BOUND_MS: u32 = 2000;
@@ -532,6 +527,20 @@ const HELD_CALL_MS: u32 = 200;
 /// (`ipc::bootstrap::ROUNDS_BOUND_MS`): the phase must have checked what it
 /// checks by then.
 const HOLD_BOUND: Duration = Duration::from_millis(ipc::bootstrap::ROUNDS_BOUND_MS);
+
+/// What the phase leaves of the hold, past the bounds of its own calls, for the
+/// last read of logd's history and the removal of the hold.
+const HOLD_SLACK_MS: u64 = 600;
+
+/// How long after the hold began the phase waits for oomd's act on
+/// `stopsrc`'s gate: until what is left of [`HOLD_BOUND`] is the query, the
+/// stop and the probe the phase then makes. oomd makes one act per cooldown
+/// from its grace on, and stops the sessions of the boot servers, which it
+/// ranks below the gate, first (services/oomd/docs/operation.md § Ladder).
+const ACT_WAIT_MS: u64 = ipc::bootstrap::ROUNDS_BOUND_MS
+    - 2 * HELD_CALL_MS as u64
+    - STOP_BOUND_MS as u64
+    - HOLD_SLACK_MS;
 
 /// The parts of oomd's line for a stop of `stopsrc`'s gate, which `stopsrc`
 /// refuses: the act read svcmgr's list of stop sources, and the source's.
@@ -558,8 +567,8 @@ struct WhileHeld
 /// (services/svcmgr/docs/ipc-interface.md § Stop authority). With the
 /// boot-fault fixture's hold set, the phase has a worker of the fixture fault,
 /// so svcmgr's main thread waits on the next instance's bootstrap round; the
-/// level then reads `CRITICAL` past oomd's grace, with `stopsrc`'s gate set.
-/// Before the hold ends:
+/// level then reads `CRITICAL`, with `stopsrc`'s gate set, until oomd's act
+/// reaches the gate. Before the hold ends:
 ///
 /// - svcmgr's service endpoint must leave a query unanswered, so the main
 ///   thread is held;
@@ -613,11 +622,17 @@ fn oomd_stop_in_restart_phase(caps: &Caps)
     {
         std::fs::remove_file(token).unwrap_or_else(|e| panic!("{phase}: removing {token}: {e}"));
     }
-    let begun_us = elapsed_us();
+    let since = super::procmgr::logd_newest_seq(caps.logd_query);
+    // Set as the hold begins: the window first waits for memhog's restart
+    // budget and for the level, which are no part of the hold.
+    let begun_us = Cell::new(0);
     let mut seen = WhileHeld::default();
-    let before_fill = || hold_svcmgr(crasher, phase);
+    let before_fill = || {
+        begun_us.set(elapsed_us());
+        hold_svcmgr(crasher, phase);
+    };
     critical_window_after(caps, up, phase, before_fill, || {
-        let _ = syscall::thread_sleep(config.grace_ms.saturating_add(ACT_MARGIN_MS));
+        await_gate_stop(caps.logd_query, since, begun_us.get());
         seen.answered = super::svcmgr::answers_query(HELD_CALL_MS);
         seen.stop = super::svcmgr::stop_candidate_within(caps.stop_authority, key, STOP_BOUND_MS);
         seen.kept = memhog.holds(HELD_CALL_MS);
@@ -628,7 +643,7 @@ fn oomd_stop_in_restart_phase(caps: &Caps)
         let _ = std::fs::remove_file(BOOT_HOLD);
     });
     drop(memhog);
-    let took = check_while_held(caps, begun_us, seen, phase);
+    let took = check_while_held(caps, begun_us.get(), seen, phase);
     let next = super::svcmgr::probe_nonce(crasher, phase, "PROBE_INSTANCE after the hold");
     assert_ne!(
         next, nonce,
@@ -659,6 +674,27 @@ fn hold_svcmgr(crasher: u64, phase: &str)
             "{phase}: the fixture's next instance is not held {CHILD_WAIT:?} after the fault"
         );
         std::thread::sleep(LEVEL_POLL);
+    }
+}
+
+/// Wait until logd's history holds, past the entry numbered `since`, oomd's
+/// line for a stop of `stopsrc`'s gate, or for [`ACT_WAIT_MS`] from `begun_us`
+/// after boot. A read that fails is made again; [`check_while_held`] fails the
+/// phase when the line never came. Allocates nothing and writes no log line.
+fn await_gate_stop(query: u64, since: u64, begun_us: u64)
+{
+    let until_us = begun_us.saturating_add(ACT_WAIT_MS.saturating_mul(1000));
+    let mut named = false;
+    while !named && elapsed_us() < until_us
+    {
+        let _ = super::procmgr::logd_history_quiet(query, HELD_CALL_MS, |entry| {
+            named = entry.seq > since && contains(entry.bytes, GATE_STOP_LINE);
+            entry.seq > since && !named
+        });
+        if !named
+        {
+            std::thread::sleep(LEVEL_POLL);
+        }
     }
 }
 

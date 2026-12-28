@@ -88,6 +88,9 @@ pub const IDENTITY_TAKE: u64 = 15;
 /// Store procmgr's answer to one identity ask, which the asker lends in
 /// [`ANSWER`], on the slot it was asked for.
 pub const IDENTITY_ANSWER: u64 = 16;
+/// The asker thread ends, its wait failed: the owner queues it no further ask
+/// and gives up those it has not answered (`crate::end_asks`).
+pub const IDENTITY_END: u64 = 19;
 
 /// A writer's call, whose word 0 is its sink's index.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,6 +140,8 @@ pub enum InternalOp
     IdentityTake,
     /// [`IDENTITY_ANSWER`].
     IdentityAnswer,
+    /// [`IDENTITY_END`].
+    IdentityEnd,
 }
 
 /// The row of `op`, whose label is `opcode` and whose calls carry `words`
@@ -156,7 +161,7 @@ const fn row(op: InternalOp, opcode: u64, words: Count) -> Row<InternalOp>
 }
 
 /// The rows of the calls.
-const ROWS: [Row<InternalOp>; 18] = {
+const ROWS: [Row<InternalOp>; 19] = {
     use InternalOp as Op;
     const fn writer(op: WriterOp, opcode: u64, words: u8) -> Row<InternalOp>
     {
@@ -189,6 +194,7 @@ const ROWS: [Row<InternalOp>; 18] = {
         row(Op::SessionRead, SESSION_READ, NONE),
         row(Op::IdentityTake, IDENTITY_TAKE, NONE),
         row(Op::IdentityAnswer, IDENTITY_ANSWER, NONE),
+        row(Op::IdentityEnd, IDENTITY_END, NONE),
     ]
 };
 
@@ -215,6 +221,7 @@ const _: () = assert!(TABLE.serves_labels(&[
     SESSION_READ,
     IDENTITY_TAKE,
     IDENTITY_ANSWER,
+    IDENTITY_END,
 ]));
 
 /// [`SESSION_READ`]: the lent buffer holds the answer.

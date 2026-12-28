@@ -10809,6 +10809,9 @@ unsafe fn schedule_dispatch<const PASS: bool>(
     // return or the context switch.
     let mut saved_flags = unsafe { sched.lock.lock_raw() };
     stages::lap(cpu, stages::Stage::Lock);
+    // How this call requeues `current` on this CPU, if it does, for a
+    // selection that takes it again.
+    let mut requeued = None;
 
     // Decide whether `current` must be (re)placed on a run queue before we pick
     // the next thread.
@@ -11012,6 +11015,7 @@ unsafe fn schedule_dispatch<const PASS: bool>(
                 // SAFETY: this CPU's run-queue lock is held; current is a valid
                 // TCB, unlinked (`!already_queued`).
                 let linked = unsafe { requeue_local(sched, current, prio, requeue) };
+                requeued = Some(requeue);
                 debug_assert!(
                     linked,
                     "schedule local requeue: enqueue skipped despite \
@@ -11066,6 +11070,9 @@ unsafe fn schedule_dispatch<const PASS: bool>(
             // whose sched_lock this CPU holds; `sched` is this CPU's scheduler,
             // its per-CPU pointer is installed, and interrupts are disabled.
             let (cleared_live_wake, tid) = unsafe { mark_dispatched(sched, current, cpu) };
+            // What `current` owed is settled when it went behind the threads it
+            // owed the CPU to, and stands when it was linked at the head.
+            fair::settle_reselected(sched, requeued);
             if cleared_live_wake
                 && !WAKE_PENDING_CLEAR_TRIPPED.swap(true, core::sync::atomic::Ordering::Relaxed)
             {
@@ -11252,7 +11259,8 @@ unsafe fn schedule_dispatch<const PASS: bool>(
         let dispatchable = ready && !deferred;
         if deferred
         {
-            // Re-link `next` here, still `Ready`, where it stood, and claim
+            // Re-link `next` here, still `Ready`, where it stood, or at its new
+            // level's tail when its level changed since the claim, and claim
             // idle, which clears a displacement request that named `next`.
             // Lock order: `next.sched_lock` (held) → this CPU's run-queue
             // lock. IRQs stay disabled across the relock/release.

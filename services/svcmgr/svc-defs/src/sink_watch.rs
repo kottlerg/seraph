@@ -57,7 +57,9 @@ pub const SINK_STEP_BOUND_MS: u64 = 12_000;
 /// [`SINK_DESTROY_BOUND_MS`], the wait for the killed instance's teardown
 /// (`crate::launch_retry::RELEASE_BOUND_MS`) and the worst create, fit in one
 /// `RESTART_WINDOW_NS`, so a hang that persists ends the log sink down
-/// within `2 x RESTART_BURST - 1` kills (docs/limits.md).
+/// within `2 x RESTART_BURST - 1` kills (docs/limits.md). A restart that waits
+/// after a failed attempt adds nothing to the window, which runs on
+/// `crate::budget_clock`.
 pub const SINK_START_CAP_MS: u64 = 13_000;
 
 /// The bound, in milliseconds, on svcmgr's `DESTROY_PROCESS` of a hung
@@ -1798,13 +1800,25 @@ mod tests
     // passed, so a window the restarts before the hang opened can take a kill
     // and pass before the next: a hang that persists then ends down at the
     // fifth kill, `2 x RESTART_BURST - 1`, and never later, whatever the
-    // budget held when it began and however quickly its kills come.
+    // budget held when it began, however quickly its kills come, and however
+    // long each restart waits: not at all, for one retry after a teardown that
+    // outlasted the bound, or for every retry the wait has, each with the bound
+    // run out, or with a create as slow as the worst.
     #[test]
     fn a_hang_that_persists_ends_down_within_twice_the_burst_less_one_kills()
     {
+        use crate::budget_clock::BudgetClock;
         use restart_budget::{RESTART_BURST, RESTART_WINDOW_NS, RestartBudget};
 
         const S: u64 = 1_000_000_000;
+        let retry_ms = crate::memory_wait::MEMORY_RETRY_MS + crate::launch_retry::RELEASE_BOUND_MS;
+        let retries = u64::from(crate::memory_wait::LOG_SINK_RETRY_LIMIT);
+        let waits = [
+            0,
+            crate::launch_retry::RELEASE_BOUND_MS + retry_ms,
+            retries * retry_ms,
+            retries * (retry_ms + WORST_CREATE_MS),
+        ];
         let most = 2 * RESTART_BURST - 1;
         let base = 10 * RESTART_WINDOW_NS;
         let mut worst = 0;
@@ -1819,8 +1833,12 @@ mod tests
             {
                 for opened_s in 0..=RESTART_WINDOW_NS / S
                 {
-                    for gap in [kill_ms() * NS_PER_MS, kill_ms() * NS_PER_MS / 2, S]
+                    let gaps = [kill_ms() * NS_PER_MS, kill_ms() * NS_PER_MS / 2, S];
+                    for (gap, wait_ms) in gaps
+                        .into_iter()
+                        .flat_map(|gap| waits.map(|wait_ms| (gap, wait_ms)))
                     {
+                        let mut clock = BudgetClock::new();
                         let mut budget = RestartBudget::new();
                         for _ in 0..earlier
                         {
@@ -1836,10 +1854,16 @@ mod tests
                         {
                             now += gap;
                             kills += 1;
-                            if !budget.try_charge(now)
+                            if !budget.try_charge(clock.at(now))
                             {
                                 break;
                             }
+                            if wait_ms != 0
+                            {
+                                clock.attempt_failed(now);
+                                now += wait_ms * NS_PER_MS;
+                            }
+                            clock.attempt_started(now);
                             assert!(kills <= most, "restarted past {most} kills");
                         }
                         assert!(kills <= most, "{kills} kills");

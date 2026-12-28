@@ -287,12 +287,23 @@ impl StopBoard
         Ok((service.name, instance))
     }
 
+    /// Whether the board holds the instance `tag` names: from its
+    /// [`Self::publish`] until it is withdrawn or stopped.
+    #[must_use]
+    pub fn holds(&self, tag: DeathTag) -> bool
+    {
+        self.rows
+            .get(tag.index())
+            .and_then(|row| row.instance)
+            .is_some_and(|instance| instance.number == tag.instance)
+    }
+
     /// Take the instance `tag` names off the board: it is stopped, so no list
     /// names it and a further stop of its key is refused.
     pub fn stopped(&mut self, tag: DeathTag)
     {
-        if let Some(row) = self.rows.get_mut(tag.index())
-            && row.instance.is_some_and(|i| i.number == tag.instance)
+        if self.holds(tag)
+            && let Some(row) = self.rows.get_mut(tag.index())
         {
             row.instance = None;
         }
@@ -493,12 +504,16 @@ mod tests
 
     // Defect caught: a stopped instance listed again, or stopped twice, before
     // the main thread routes its death; or a stop that takes the instance the
-    // main thread published since off the board.
+    // main thread published since off the board; or an instance stopped in its
+    // bootstrap rounds that the main thread still reads as running, and one
+    // that runs read as stopped.
     #[test]
     fn a_stopped_instance_leaves_the_board_and_its_successor_stays()
     {
         let mut board = running();
+        assert!(board.holds(TAG));
         board.stopped(TAG);
+        assert!(!board.holds(TAG));
         assert_eq!(board.candidate(1, dead), None);
         assert!(matches!(
             board.check(TAG, dead),
@@ -507,6 +522,7 @@ mod tests
         board.publish(1, instance(5, 50));
         board.stopped(TAG);
         let next = DeathTag { instance: 5, ..TAG };
+        assert!(board.holds(next) && !board.holds(TAG));
         assert_eq!(
             board.candidate(1, dead),
             Some(Candidate {

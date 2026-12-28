@@ -83,10 +83,11 @@ const QUEUE_CAPACITY: u32 = 2;
 /// bound: it limits only how long the phase waits before it fails.
 const POST_TIMEOUT_MS: u64 = 10_000;
 
-/// How long a phase waits, after the post it expects, for a second post or
-/// a post it does not expect. procmgr makes every post of one end at that
-/// end's one teardown, and the expected post has already arrived, so this
-/// only guards against a post that should not exist.
+/// How long a phase waits for a second post, or for a post it does not
+/// expect. procmgr makes every post of one end at that end's one teardown,
+/// which can follow a destroy's reply, so a check first awaits a post that is
+/// made no earlier than the one it looks for: this then only guards against a
+/// post that should not exist.
 const QUIET_MS: u64 = 100;
 
 /// Exit reason of a `/system/tests/fixtures/programs/spawn-target` that runs to its end.
@@ -544,7 +545,8 @@ pub fn reparent_phase(_: &Caps)
         [leaf_badge],
         "process_tree: the exited process's child is not the root's"
     );
-    destroy(leaf.handle, "the re-parented child");
+    // The observer it waits on is posted after the relay would be.
+    crate::phases::budget::destroy_reclaimed(leaf.handle, "the re-parented child");
     expect_no_post(
         leaf.relay,
         "the relay of a re-parented child received the child's end",
@@ -599,13 +601,15 @@ pub fn destroy_after_end_phase(_: &Caps)
             [leaf_badge],
             "process_tree: round {round}: a destroy after the end took the ended process's child"
         );
+
+        destroy(root.handle, "the root");
+        expect_one_post(root.relay, EXIT_KILLED, "the destroyed root");
+        // procmgr tears the root down after everything below it, the leaf
+        // included, so a post on the leaf's relay would be there by now.
         expect_no_post(
             leaf.relay,
             "the relay of a child re-parented by a destroy after its creator's end",
         );
-
-        destroy(root.handle, "the root");
-        expect_one_post(root.relay, EXIT_KILLED, "the destroyed root");
         let _ = syscall::cap_delete(observed);
         for node in [root, middle, leaf]
         {

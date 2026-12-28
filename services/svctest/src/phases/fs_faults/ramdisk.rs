@@ -512,13 +512,13 @@ pub fn serve(ep: u64, disk: &SharedDisk)
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let aspace = std::os::seraph::startup_info().self_aspace;
     // One page past a run, for a region transfer that starts inside a page.
-    let va = std::os::seraph::reserve_pages(
+    let scratch = std::os::seraph::reserve_pages(
         (RUN_PAGES as u64)
             .checked_add(1)
             .expect("a run's pages plus one fit"),
     )
-    .expect("fs_faults block server: reserve_pages failed")
-    .va_start();
+    .expect("fs_faults block server: reserve_pages failed");
+    let va = scratch.va_start();
     let mut regions = Regions::default();
     loop
     {
@@ -534,6 +534,8 @@ pub fn serve(ep: u64, disk: &SharedDisk)
                 syscall::cap_revoke_all(ep).expect("fs_faults block server: revoke of the device");
             }
             regions.clear();
+            // Every transfer unmapped the pages it mapped there.
+            std::os::seraph::unreserve_pages(scratch);
             // SAFETY: as above.
             let _ = unsafe { ipc::ipc_reply(&IpcMessage::new(0), ipc_buf) };
             return;

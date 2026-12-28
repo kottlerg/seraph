@@ -339,7 +339,12 @@ fn run_budget_child()
     use ipc::{procmgr_errors, procmgr_labels};
 
     let (handle, thread) = create_with_max(BUDGET_CHILD_ROLE, CHILD_MAX_PAGES, "the budget child");
+    // The destroy's reply says only that the child is stopped. Its pages are
+    // back once its end is posted, and both this window's pool reading and the
+    // next one's start need them back.
+    let end = EndPost::of(handle, "the budget child");
     let reason = run_to_exit(handle, "the budget child");
+    end.wait("the budget child");
     let (file, size) = spawn_target_file();
     expect_create(
         handle,

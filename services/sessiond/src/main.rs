@@ -711,7 +711,8 @@ impl Sessiond
     /// opens a session, never by the stop thread and never with the tables'
     /// lock held. The tables' lock may be taken under it, so that a lost
     /// member's badge names the interface it was added for
-    /// ([`Self::wait_set`]).
+    /// ([`Self::wait_set`]), and that a queue is added for an interface still
+    /// registered ([`Self::register`]).
     fn deaths(&self) -> MutexGuard<'_, DeathSet>
     {
         self.deaths.lock().unwrap_or_else(PoisonError::into_inner)

@@ -13,18 +13,19 @@
 //! on its debug authority, and holds procmgr's first call on it,
 //! `REQUEST_MEMORY_CAPS`, unanswered ([`AccountStall`]). While it is held:
 //!
-//! - a second `SNAPSHOT` on the authority is refused `BUSY`, carrying back
-//!   both caps it carried and keeping no copy of them
+//! - a second `SNAPSHOT` on the authority is refused `BUSY`, carrying back the
+//!   one cap it carried, its account, and keeping no copy of it
 //!   (`super::procmgr::expect_busy_returns`): the authority is one sender.
 //!
 //! svctest then holds a `CHECKPOINT` on the child's process handle the same
 //! way, counted under the child. While both are held:
 //!
-//! - a second `CHECKPOINT` on the handle is refused `BUSY`, as above;
-//! - svctest's own `CREATE_FROM_FILE` is refused `BUSY` as above: the
-//!   `CHECKPOINT`, counted under the child, holds the one place of svctest's
-//!   process tree, of which the child is one (`procmgr_concurrent_spawn`
-//!   shows the other senders' places);
+//! - a second `CHECKPOINT` on the handle, whose one cap is its account too, is
+//!   refused `BUSY` as above;
+//! - svctest's own `CREATE_FROM_FILE` is refused `BUSY` as above, carrying back
+//!   both of its caps: the `CHECKPOINT`, counted under the child, holds the one
+//!   place of svctest's process tree, of which the child is one
+//!   (`procmgr_concurrent_spawn` shows the other senders' places);
 //! - a `std::os::seraph::checkpoint::take` of the child, started on a thread
 //!   of its own, is refused `BUSY` and sends the request again;
 //! - a `READ_MEMBER` on the child's process handle, which is no

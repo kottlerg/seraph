@@ -61,7 +61,7 @@ const _: () = assert!(HEADER_BYTES as u64 <= PAGE_SIZE);
 /// `SNAPSHOT`). The object's handle is a cap of the server behind the
 /// requester's account, which may never answer, so the wait has a bound of
 /// its own past the live core's ([`dump::DUMP_BOUND`]).
-const RELEASE_BOUND: Duration = Duration::from_secs(10);
+pub const RELEASE_BOUND: Duration = Duration::from_secs(10);
 
 /// A live core written.
 struct Written
@@ -672,8 +672,8 @@ fn vet(process: u64, bias: u64, authority: u64, ipc_buf: *mut u64) -> Result<Opt
 }
 
 /// Write the file bytes of each load of `core` to `file`, from the object
-/// pages the snapshot holds them in, a window at a time. Loads are in the
-/// runs' order, so load `i` is run `i` of the snapshot.
+/// pages the snapshot holds them in, a window at a time. The core was laid out
+/// from the snapshot's runs, so a load's index is its run's there.
 fn write_loads(
     file: &mut File,
     core: &layout::Core,
@@ -682,13 +682,9 @@ fn write_loads(
     ipc_buf: *mut u64,
 ) -> Result<(), Outcome>
 {
-    for (index, load) in core
-        .loads
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| l.file_bytes > 0)
+    for load in core.loads.iter().filter(|l| l.file_bytes > 0)
     {
-        let Some(base) = snap.object_page(index)
+        let Some(base) = snap.object_page(load.index)
         else
         {
             return Err(Outcome::Failed("a kept run has no bytes in the snapshot"));

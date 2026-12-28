@@ -60,6 +60,7 @@ use ipc::recv_guard::RecvGuard;
 use ipc::serve::Reply;
 use logd_slot_table::{SlotOrigin, SlotTable};
 use std::os::seraph::ObjectGrant;
+use std::sync::mpsc::{SendError, Sender};
 use syscall_abi::SyscallError;
 
 use crate::{delete_caps, internal};
@@ -97,12 +98,21 @@ pub fn start(end_queue: u64) -> Sessions
     if let Some((set, grant)) = create_set()
     {
         SET.store(set, Ordering::SeqCst);
-        if spawn(grant)
+        let kept = match spawn()
         {
-            return Sessions::new(LOG_SESSIONS_MAX, end_queue);
-        }
+            Some(gate) => match gate.send(grant)
+            {
+                Ok(()) => return Sessions::new(LOG_SESSIONS_MAX, end_queue),
+                Err(SendError(grant)) => grant,
+            },
+            None => grant,
+        };
         SET.store(0, Ordering::SeqCst);
         delete_caps(&[set]);
+        if let Some(kept) = kept
+        {
+            std::os::seraph::object_slab_release(kept);
+        }
     }
     crate::self_log("sessions: wait set or session thread start failed; serving none");
     Sessions::new(0, end_queue)
@@ -125,20 +135,24 @@ fn create_set() -> Option<(u64, Option<ObjectGrant>)>
     )
 }
 
-/// Spawn the session thread, on the set in [`SET`] with its `grant`; `false`
-/// when it cannot be spawned.
-fn spawn(grant: Option<ObjectGrant>) -> bool
+/// Spawn the session thread, which serves the set in [`SET`] once it is sent
+/// that set's grant on the returned sender, so the grant stays the caller's when
+/// the thread cannot be spawned (`None`) or does not take it.
+fn spawn() -> Option<Sender<Option<ObjectGrant>>>
 {
+    let (gate, granted) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("logd-sessions".into())
         .spawn(move || {
             let ipc_buf = std::os::seraph::current_ipc_buf();
             if !ipc_buf.is_null()
+                && let Ok(grant) = granted.recv()
             {
                 serve(grant, ipc_buf);
             }
         })
-        .is_ok()
+        .ok()?;
+    Some(gate)
 }
 
 /// The session thread's loop: wait for a session's receive side, receive its

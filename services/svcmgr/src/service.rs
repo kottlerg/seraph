@@ -12,6 +12,7 @@
 use std::os::seraph::StartupInfo;
 
 use restart_budget::RestartBudget;
+use svcmgr_defs::budget_clock::BudgetClock;
 use svcmgr_endowment::{DecodeError, kind as endow_kind};
 
 use crate::definitions::reconcile::PendingRegistration;
@@ -97,6 +98,9 @@ pub struct ServiceEntry
     /// Windowed restart budget: whether a death may restart the service
     /// (`services/svcmgr/docs/restart-protocol.md` § Decision tree).
     pub restart_budget: RestartBudget,
+    /// The time [`Self::restart_budget`] is charged at: monotonic time, less,
+    /// for the log sink, the time its restarts waited.
+    pub budget_clock: BudgetClock,
     /// Whether this service is currently active.
     pub active: bool,
     /// The restart's memory wait, when procmgr refused its create for want of
@@ -106,9 +110,12 @@ pub struct ServiceEntry
     /// is inactive and holds no instance meanwhile. `None` otherwise.
     pub memory_wait: Option<svcmgr_defs::memory_wait::MemoryWait>,
     /// The restart's launch retry, when procmgr's create failed because the
-    /// binary was not read (`svcmgr_defs::launch_retry`;
-    /// `services/svcmgr/docs/restart-protocol.md` § Launch retry). The entry
-    /// is inactive and holds no instance meanwhile. `None` otherwise.
+    /// binary was not read, or none was made because the last instance was not
+    /// torn down (`CreateFailure::retried_later`; `svcmgr_defs::launch_retry`;
+    /// `services/svcmgr/docs/restart-protocol.md` § Launch retry). The entry is
+    /// inactive and holds no instance meanwhile, and in the second case still
+    /// holds the last one's [`Self::end_queue`], which the retry waits on.
+    /// `None` otherwise.
     pub launch_retry: Option<RestartRetry>,
     /// Whether svcmgr launched the service from its recipe, as against
     /// binding one init started (memmgr, procmgr, devmgr, vfsd). Only a
@@ -143,9 +150,9 @@ pub struct ServiceEntry
     /// reclaimed what the instance and every process below it held
     /// (`procmgr_labels::OBSERVE`): a restart waits for that post before its
     /// create (`restart::await_release`). It outlives [`Self::process_handle`]
-    /// until the post, or until no instance follows. Zero for a service of no
-    /// instance, for memmgr and procmgr, and for one whose queue svcmgr could
-    /// not make.
+    /// until the post, or until no instance follows, so an inactive entry
+    /// whose restart waits can hold it. Zero once released, for memmgr and
+    /// procmgr, and for a service whose queue svcmgr could not make.
     pub end_queue: u64,
     /// Namespace-policy kind reconciliation recorded from the `.svc`
     /// `namespace = ...` line; one of `ipc::svcmgr_labels::NS_POLICY_*`.
@@ -179,6 +186,7 @@ impl ServiceEntry
             system_critical: false,
             restart_count: 0,
             restart_budget: RestartBudget::new(),
+            budget_clock: BudgetClock::new(),
             active: false,
             memory_wait: None,
             launch_retry: None,

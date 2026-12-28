@@ -205,9 +205,10 @@ pub(super) fn server_view(operator: u64, phase: &str)
     client.close(phase);
 }
 
-/// A leader whose endpoint loop cannot receive (its `wedge` command, which
-/// runs the loop the servers run) ends with `EXIT_RECV_WEDGE`, and its session
-/// with it, so a server's restart follows and its callers get `NoReceiver`.
+/// A leader whose endpoint loop cannot receive (its `wedge` command, which runs
+/// the loop the servers run) ends with `EXIT_RECV_WEDGE`, and its session with
+/// it, so a server's restart follows, whose session takes the calls that wait
+/// on the endpoint sessiond kept.
 pub(super) fn wedged_server_ends(operator: u64, phase: &str)
 {
     let mut session = Session::open(operator, phase);

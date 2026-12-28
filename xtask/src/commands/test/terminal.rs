@@ -119,10 +119,12 @@ const EVENTS: &[(&str, bool)] = &[
 /// in one `write_all`, so this first line lands contiguously.
 const CHILD_LINE: &str = "shell built-ins:";
 
-/// Local-echo proof: each typed key-down is echoed to serial as its own write,
-/// so the characters appear (interleaving-tolerant) as this subsequence —
-/// including the `x` typed before the backspace erased it from the line.
-const ECHO_SUBSEQUENCE: &str = "helpx";
+/// Local-echo proof ([`echo_shown`]): each typed key-down is echoed to serial
+/// as its own write, so the characters appear (interleaving-tolerant) as this
+/// subsequence — including the `x` typed before the backspace, and the
+/// backspace the terminal erases it with, which no log line holds. Kept in
+/// sync with `discipline` of `services/terminal/src/main.rs`.
+const ECHO_SUBSEQUENCE: &str = "helpx\x08";
 
 /// The shell's prompt, rendered to serial via the terminal. Acceptance for
 /// #112 requires it appears once the shell is the terminal session's leader.
@@ -404,7 +406,7 @@ impl Test<'_>
         }
         let saw_child = self.transcript.contains(CHILD_LINE);
         let saw_prompt = self.saw_prompt();
-        let saw_echo = is_subsequence(&self.transcript, ECHO_SUBSEQUENCE);
+        let saw_echo = echo_shown(&self.transcript);
         if let Round::Apps(turn) = self.round
         {
             bail!(
@@ -484,9 +486,7 @@ impl Test<'_>
     /// Act on `line`, the latest, for the current round.
     fn advance(&mut self, line: &str) -> Result<()>
     {
-        let round_done = self.transcript.contains(CHILD_LINE)
-            && self.saw_prompt()
-            && is_subsequence(&self.transcript, ECHO_SUBSEQUENCE);
+        let round_done = self.sequence_shown() && self.saw_prompt();
         match self.round
         {
             Round::Boot if line.contains(READY_MARKER) =>
@@ -542,12 +542,13 @@ impl Test<'_>
         Ok(())
     }
 
-    /// Whether a restart round's transcript shows the sequence's echo and the
-    /// child's output. The shell's prompt came before the transcript was cleared,
-    /// and the next one waits on a line no later output ends.
+    /// Whether the round's transcript shows the sequence's echo and the
+    /// child's output, all a restart round waits for: the shell's prompt came
+    /// before its transcript was cleared, and the next one waits on a line no
+    /// later output ends.
     fn sequence_shown(&self) -> bool
     {
-        self.transcript.contains(CHILD_LINE) && is_subsequence(&self.transcript, ECHO_SUBSEQUENCE)
+        self.transcript.contains(CHILD_LINE) && echo_shown(&self.transcript)
     }
 
     /// Write `input` to the guest UART.
@@ -736,6 +737,18 @@ fn read_serial(mut stdout: impl Read, tx: &mpsc::Sender<Serial>)
     }
 }
 
+/// Whether `transcript` shows the terminal's echo of the typed sequence. Only
+/// what precedes the child's output counts: the terminal echoes each key
+/// before it sends the line, and the `help` text itself holds the typed
+/// letters in order.
+fn echo_shown(transcript: &str) -> bool
+{
+    let typed = transcript
+        .split_once(CHILD_LINE)
+        .map_or(transcript, |(before, _)| before);
+    is_subsequence(typed, ECHO_SUBSEQUENCE)
+}
+
 /// Whether `needle`'s characters appear in `haystack` in order, not
 /// necessarily contiguously — tolerates logd output interleaving with the
 /// terminal's per-keypress single-byte echoes on the shared serial stream.
@@ -763,7 +776,7 @@ mod tests
     use std::io::Read;
     use std::sync::mpsc;
 
-    use super::{APP_TURNS, Missing, Serial, read_serial, turn_failure};
+    use super::{APP_TURNS, CHILD_LINE, Missing, Serial, echo_shown, read_serial, turn_failure};
 
     /// A reader that hands out one chunk per read, as a pipe does.
     struct Chunks(VecDeque<&'static [u8]>);
@@ -835,6 +848,32 @@ mod tests
             events(&[b"$ [1.0] log", b" line\nnext\n"]),
             ["<prompt>", "$ [1.0] log line", "next"]
         );
+    }
+
+    // Defect caught: the echo looked for in the whole transcript, where the
+    // shell's own help text holds the typed letters in order, or a log line
+    // before it does, so a terminal that echoes nothing passes every round.
+    #[test]
+    fn the_echo_is_the_terminal_s_and_not_the_child_s_output()
+    {
+        let child = format!(
+            "{CHILD_LINE}\nhelp            show this help\nexit            exit the shell\n"
+        );
+        assert!(!echo_shown(&child));
+        assert!(!echo_shown(&format!(
+            "[1.0] [svcmgr] shell: help, exit\n{child}"
+        )));
+        // An echo of the letters whose backspace never came.
+        assert!(!echo_shown(&format!("$ helpx\n{child}")));
+        assert!(echo_shown(&format!("$ helpx\x08 \x08\n{child}")));
+        // Log lines fall between the echoed bytes.
+        assert!(echo_shown(&format!(
+            "$ he[1.0] log line\nlp[1.1] another\nx\x08 \x08\n{child}"
+        )));
+        // An echo after the output is not the round's.
+        assert!(!echo_shown(&format!("{child}helpx\x08 \x08\n")));
+        // The echo alone, before the output came.
+        assert!(echo_shown("$ helpx\x08 \x08\n"));
     }
 
     // Defect caught: a shell that never prompts after a child's output

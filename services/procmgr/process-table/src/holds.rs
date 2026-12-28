@@ -12,6 +12,7 @@
 //! kernel's answer.
 
 use crate::NamedThread;
+use syscall_abi::THREAD_STATE_EXITED;
 
 /// What a stop that stands was caused by, which its observers are told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -397,11 +398,56 @@ impl SpaceHolds
     }
 }
 
+/// What the thread a dump is of reads as ([`dump_is_over`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dumped
+{
+    /// Held at a fault, which stands.
+    AtFault,
+    /// Held at none: its `CAP_INFO_THREAD_STATE` answer, `None` when it is
+    /// destroyed or no longer registered.
+    Loose(Option<u64>),
+}
+
+/// Whether a dump ends with its process still living, so procmgr releases its
+/// hold ([`HoldEvent::DumpEnds`]). `watch` is the `CAP_INFO_THREAD_STATE`
+/// answer of the dumper's thread, `None` once it is destroyed, `dumped` what
+/// the dumped thread reads as, and `end` the held space's
+/// `CAP_INFO_ASPACE_END` answer, asked after `dumped`, `None` when the space
+/// is gone.
+///
+/// Two dumps end so. In one the dumper is gone while the fault stands: another
+/// handler holds it, and the process lives on by that handler's answer. In
+/// the other the thread is gone while the space lives: a registered thread can
+/// run in another process's space
+/// (`services/procmgr/docs/ipc-interface.md` § Label 22), and its declined
+/// fault ends that process, not the one the dump holds.
+///
+/// A thread of the held space whose fault was declined runs to its end under
+/// the hold, and its end is the process's: the hold then stays until the
+/// teardown, so no other thread of the process runs again. The kernel records
+/// that end before the thread's exit, so a thread read as gone of it finds it
+/// in `end`, and one that is not gone yet ends no dump.
+#[must_use]
+pub fn dump_is_over(watch: Option<u64>, dumped: Dumped, end: Option<u64>) -> bool
+{
+    match dumped
+    {
+        Dumped::AtFault => watch.is_none(),
+        Dumped::Loose(state) =>
+        {
+            state.is_none_or(|packed| (packed >> 32) as u32 == THREAD_STATE_EXITED)
+                && end == Some(0)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
     use super::{
-        Dump, HoldEvent, KernelAnswer, KernelCall, Outcome, Plan, Posted, SpaceHolds, StopCause,
+        Dump, Dumped, HoldEvent, KernelAnswer, KernelCall, Outcome, Plan, Posted, SpaceHolds,
+        StopCause, THREAD_STATE_EXITED, dump_is_over,
     };
     use crate::NamedThread;
     use std::collections::{BTreeSet, VecDeque};
@@ -900,5 +946,39 @@ mod tests
         assert_eq!(Outcome::SpaceHeld.code(), SPACE_HELD);
         assert_eq!(Outcome::Ended.code(), INVALID_BADGE);
         assert_eq!(Outcome::NotMade.code(), OUT_OF_MEMORY);
+    }
+
+    // Defect caught: a process held for good by the dump of a registered
+    // thread that ran in another process's space, whose fault ended that one;
+    // or the hold of a process a declined fault ends released before its
+    // teardown, so its other threads run on.
+    #[test]
+    fn a_dump_ends_when_its_thread_is_gone_and_the_process_is_not()
+    {
+        use syscall_abi::{EXIT_FAULT_BASE, EXIT_KILLED, THREAD_STATE_ALIVE};
+        let exited = |reason: u64| Some((u64::from(THREAD_STATE_EXITED) << 32) | reason);
+        let alive = Some(u64::from(THREAD_STATE_ALIVE) << 32);
+        let ended = Some(1 << 63);
+        for watch in [None, alive, exited(0)]
+        {
+            for gone in [None, exited(EXIT_FAULT_BASE + 14), exited(EXIT_KILLED)]
+            {
+                assert!(
+                    dump_is_over(watch, Dumped::Loose(gone), Some(0)),
+                    "{gone:x?}"
+                );
+                for end in [None, ended]
+                {
+                    assert!(!dump_is_over(watch, Dumped::Loose(gone), end), "{gone:x?}");
+                }
+            }
+            // On its way to its end, whose space reads live still.
+            assert!(!dump_is_over(watch, Dumped::Loose(alive), Some(0)));
+            // The fault stands: only a destroyed dumper ends the dump.
+            assert_eq!(
+                dump_is_over(watch, Dumped::AtFault, Some(0)),
+                watch.is_none()
+            );
+        }
     }
 }

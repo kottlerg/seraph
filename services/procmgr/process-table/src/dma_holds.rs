@@ -66,6 +66,8 @@ pub struct HeldReclaim
     pub tree: u64,
     /// The attributes of the child's tree.
     pub attrs: TreeAttrs,
+    /// Since when the released reclaim waits, as [`ProcessEntry::queued`].
+    pub queued: u64,
     /// The creator's `RELEASE_HOLD` came.
     released: bool,
     /// The child's teardown has ended, so its page tables no longer map the
@@ -154,6 +156,7 @@ impl DmaHolds
             memmgr_send_cap: entry.memmgr_send_cap,
             tree: entry.tree.id,
             attrs: entry.tree.attrs,
+            queued: 0,
             released: false,
             settled: false,
         });
@@ -161,16 +164,29 @@ impl DmaHolds
     }
 
     /// Mark the held record of the child `badge`, which a `RELEASE_HOLD`
-    /// names, released. Returns `false` when no record is held for it, since
-    /// it is live, was never armed or never existed, or when it was released
-    /// already.
-    pub fn release(&mut self, badge: u64) -> bool
+    /// names, released, to wait from the turn `turn` on. Returns `false` when
+    /// no record is held for it, since it is live, was never armed or never
+    /// existed, or when it was released already.
+    pub fn release(&mut self, badge: u64, turn: u64) -> bool
     {
         self.held
             .iter_mut()
             .find(|r| r.badge == badge && !r.released)
-            .map(|r| r.released = true)
+            .map(|r| {
+                r.released = true;
+                r.queued = turn;
+            })
             .is_some()
+    }
+
+    /// Count the tree `tree` as served in the turn `turn`: its records wait
+    /// from there on.
+    pub(crate) fn serve(&mut self, tree: u64, turn: u64)
+    {
+        for r in self.held.iter_mut().filter(|r| r.tree == tree)
+        {
+            r.queued = turn;
+        }
     }
 
     /// Mark the held record of the child `badge`, if one is held, settled:
@@ -270,6 +286,7 @@ mod tests
             contained: false,
             doomed: false,
             turn: 0,
+            queued: 0,
             end: None,
             relay: 0,
             unanswered: false,
@@ -298,7 +315,7 @@ mod tests
         let mut holds = DmaHolds::new();
         assert!(!holds.park(&entry(7, false, true)));
         assert!(holds.is_empty());
-        assert!(!holds.release(7));
+        assert!(!holds.release(7, 1));
     }
 
     // Defect caught: a record a teardown thread takes before its creator's
@@ -317,7 +334,7 @@ mod tests
             assert!(holds.holds(7));
             if release_first
             {
-                assert!(holds.release(7));
+                assert!(holds.release(7, 1));
             }
             else
             {
@@ -330,14 +347,14 @@ mod tests
             }
             else
             {
-                assert!(holds.release(7));
+                assert!(holds.release(7, 1));
             }
-            assert!(!holds.release(7));
+            assert!(!holds.release(7, 1));
             assert_eq!(ready(&holds), [7]);
             let taken = holds.take(7).unwrap();
             assert_eq!((taken.memmgr_badge, taken.memmgr_send_cap), (7 ^ 0xFF, 41));
             assert!(!holds.holds(7));
-            assert!(!holds.release(7));
+            assert!(!holds.release(7, 1));
         }
     }
 
@@ -373,11 +390,11 @@ mod tests
         // must not let the reap free the frames.
         let mut holds = DmaHolds::new();
         holds.arm().unwrap();
-        assert!(!holds.release(7));
+        assert!(!holds.release(7, 1));
         assert!(holds.park(&entry(7, true, true)));
         holds.settle(7);
         assert_eq!(holds.ready().count(), 0);
-        assert!(holds.release(7));
+        assert!(holds.release(7, 1));
     }
 
     #[test]
@@ -407,7 +424,7 @@ mod tests
             holds.arm().unwrap();
             assert!(holds.park(&entry(badge, true, true)));
         }
-        assert!(holds.release(2));
+        assert!(holds.release(2, 1));
         for badge in 1..=5
         {
             holds.settle(badge);

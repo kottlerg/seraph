@@ -18,7 +18,8 @@
 
 use crate::image_cache;
 use crate::process::{
-    TableState, Tables, forward_death_to_logd, notify_memmgr_died, release_registry,
+    TableState, Tables, at_release_priority, forward_death_to_logd, notify_memmgr_died,
+    release_registry,
 };
 use process_table::ends::End;
 use process_table::holds::{HoldEvent, KernelAnswer, Plan};
@@ -393,8 +394,9 @@ fn run_teardown(tables: &Tables, memmgr_ep: u64, ipc_buf: *mut u64)
             held.badge
         }
     };
-    tables.lock().table.end_teardown(badge);
+    let job_observers = tables.lock().table.end_teardown(badge);
     tables.wake_teardowns();
+    crate::job_control::post_job_end(&job_observers);
 }
 
 /// Wait for a teardown that may begin, and return it with the table lock
@@ -432,6 +434,7 @@ fn tear_down(
         .record(entry.badge, end.reason, crate::now_ns());
     let tail = teardown_entry(entry, end, &mut state);
     drop(state);
+    at_release_priority(|| tail.objects.release());
     tail.finish(memmgr_ep, ipc_buf)
 }
 
@@ -440,10 +443,11 @@ fn tear_down(
 /// the create's worker, before its reply: the creator of a refused create
 /// holds nothing that would tell it of a later end. The child never ran, so
 /// it started no process, and its teardown takes no longer than its create
-/// did. Its exit is not recorded, since no handle to it survives. Its death
-/// relay is deleted unposted, as for a create refused before its entry was
-/// inserted (`CREATE_DEATH_RELAY`): the creator was told the create failed,
-/// and holds no child to end. Nothing when the badge is unknown.
+/// did, so it runs at procmgr's own level throughout. Its exit is not recorded,
+/// since no handle to it survives. Its death relay is deleted unposted, as for
+/// a create refused before its entry was inserted (`CREATE_DEATH_RELAY`): the
+/// creator was told the create failed, and holds no child to end. Nothing when
+/// the badge is unknown.
 pub fn destroy_created(badge: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &Tables)
 {
     let tail = {
@@ -465,8 +469,10 @@ pub fn destroy_created(badge: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &T
         drop(state);
         tail
     };
+    tail.objects.release();
     let _ = tail.finish(memmgr_ep, ipc_buf);
-    tables.lock().table.end_refused(badge);
+    let job_observers = tables.lock().table.end_refused(badge);
+    crate::job_control::post_job_end(&job_observers);
 }
 
 /// Have memmgr reclaim the memory of the dead process `memmgr_badge`, then
@@ -481,14 +487,15 @@ fn reclaim(memmgr_ep: u64, memmgr_badge: u64, send: u64, ipc_buf: *mut u64)
 }
 
 /// The step of a teardown under the table lock: settle what the table holds
-/// of the child, and return the rest, which runs after the lock
+/// of the child, and return the rest: its kernel objects, which the caller
+/// releases first after the lock ([`Objects::release`]), and what follows them
 /// ([`TeardownTail::finish`]).
 ///
 /// The caller holds the table lock from the entry's take to the return, and
 /// the work here does not grow with what the child holds: a client chooses
 /// how many capabilities and threads its process has, and every request that
 /// reads the table, and the reaper, wait on this lock. So the child's kernel
-/// objects are released by the tail. The child was stopped before the take,
+/// objects are released after the lock. The child was stopped before the take,
 /// so a holder of `LIST_PROCESSES` that no longer finds a process knows that
 /// no thread of it runs.
 ///
@@ -507,7 +514,7 @@ fn reclaim(memmgr_ep: u64, memmgr_badge: u64, send: u64, ipc_buf: *mut u64)
 /// the end an `INTERRUPT`'s destroy noted or an `EXIT_AS` stated).
 ///
 /// For each kernel object procmgr held on behalf of a child
-/// (`thread`, `aspace`, `cspace`, `ProcessInfo` memory cap) the tail
+/// (`thread`, `aspace`, `cspace`, `ProcessInfo` memory cap) the release
 /// first `cap_revoke`s to kill every descendant cap anywhere in the system —
 /// crucially, the self-ref copies procmgr installed inside the child's
 /// `CSpace` during `populate_child_info`. Without the revoke, those
@@ -529,7 +536,6 @@ fn teardown_entry(mut entry: ProcessEntry, end: End, state: &mut TableState) -> 
     // badge after the lock, unless the reclaim is held for the creator's
     // `RELEASE_HOLD`.
     let parked = state.table.holds_mut().park(&entry);
-    let job_observers = state.table.settle_jobs(&entry);
     // The child's handles close, the tree creators minted for it end, and
     // its hold of its set drops; what they held is returned after the lock.
     let indexes = state.table.settle_trust(&entry);
@@ -563,7 +569,6 @@ fn teardown_entry(mut entry: ProcessEntry, end: End, state: &mut TableState) -> 
         end_correlator: entry.end_correlator,
         image_ref: entry.image_ref,
         observers: entry.observers.take(),
-        job_observers,
         indexes,
         freed_sets,
     }
@@ -597,7 +602,10 @@ struct Objects
 impl Objects
 {
     /// Revoke and delete every object and capability. It takes as long as the
-    /// capabilities the child held make it, so it runs with no lock held. No
+    /// capabilities the child held make it, so a teardown thread runs it with
+    /// no lock held and at the level of every such release
+    /// ([`at_release_priority`]), and it makes syscalls alone: the memory of
+    /// `self` goes back to the heap after it, at the caller's drop. No
     /// thread of the child runs meanwhile ([`stop_process`]; one whose create
     /// is refused never ran), so none adds a capability to what the revokes
     /// walk, or sends a request.
@@ -605,7 +613,7 @@ impl Objects
     /// The bound death-notification observers in the child thread's TCB and
     /// address space are released automatically when the objects are torn
     /// down by the cap-revokes: no explicit unbind syscall is required.
-    fn release(self)
+    fn release(&self)
     {
         // Threads first, so the scheduler drops any residual reference to the
         // aspace before its page tables go: the main thread, then the
@@ -613,7 +621,7 @@ impl Objects
         // out, go with procmgr's.
         let _ = syscall::cap_revoke_all(self.thread);
         let _ = syscall::cap_delete(self.thread);
-        release_registry(self.threads);
+        release_registry(&self.threads);
         for cap in self.revoked.into_iter().filter(|cap| *cap != 0)
         {
             let _ = syscall::cap_revoke_all(cap);
@@ -635,6 +643,8 @@ impl Objects
 struct TeardownTail
 {
     badge: u64,
+    /// The child's kernel objects, which the caller releases before
+    /// [`Self::finish`].
     objects: Objects,
     /// The child's end: the exit reason the relay, the end queue and logd
     /// are posted, and the event its observers are.
@@ -652,10 +662,6 @@ struct TeardownTail
     /// The child's observers (`OBSERVE`), taken out of the entry with it, so
     /// no stop or continue is posted to them after the end.
     observers: Vec<Observer>,
-    /// The observers of the child's job when the child was its last member
-    /// (`process_table::ProcessTable::settle_jobs`), taken out with the job's
-    /// record, posted the job's end after the child's.
-    job_observers: Vec<Observer>,
     /// The child's verified-index handles, closed at its end, whose runs lie
     /// on its account (`process_table::ProcessTable::settle_trust`).
     indexes: process_table::trust_sets::IndexHolds,
@@ -665,29 +671,30 @@ struct TeardownTail
 
 impl TeardownTail
 {
-    /// Release the child's kernel objects ([`Objects::release`]); have memmgr
-    /// reclaim its memory, then drop procmgr's badged SEND copy, unless the
-    /// reclaim was parked; then release the child's reference to its image
-    /// object, the last one releasing the object ([`image_cache::release`]),
-    /// which memmgr frees once no region attaches it, a parked reclaim's
-    /// included; then post the child's end; then forward the death to logd.
-    /// Returns the child's badge. Called with no lock held.
+    /// Give back the child's verified indexes; have memmgr reclaim its memory,
+    /// then drop procmgr's badged SEND copy, unless the reclaim was parked;
+    /// then release the child's reference to its image object, the last one
+    /// releasing the object ([`image_cache::release`]), which memmgr frees once
+    /// no region attaches it, a parked reclaim's included; then post the
+    /// child's end; then forward the death to logd. Returns the child's badge.
+    /// Called with no lock held, once the child's kernel objects are released
+    /// ([`Objects::release`]).
     ///
     /// The end goes to the death relay as the entry `(exit_reason, 0)` and to
     /// the end queue as `(exit_reason, end_correlator)`, the entries a death
     /// observer bound with those correlators receives, and to each observer
     /// (`OBSERVE`) as the end's `ObserverEvent` ([`End::observed`]), tagged
-    /// with the observer's correlator, then, when the child was its job's last
-    /// member, to the job's observers as the job's end; each cap is deleted
-    /// after its post. Each is posted here alone, and the teardown
-    /// that leads here takes the entry once, so each receives one post in the
-    /// child's life. They follow the reclaim, and the teardown of all below
-    /// the child, so a holder that learns of the end finds the pages of the
-    /// subtree a destroy ended back in memmgr's pool, unless held. A post to a
-    /// full queue is dropped, as the kernel drops a death post.
+    /// with the observer's correlator; each cap is deleted after its post. Each
+    /// is posted here alone, and the teardown that leads here takes the entry
+    /// once, so each receives one post in the child's life. The child leaves
+    /// its job once this returns, so the end of a job it was the last member of
+    /// is posted after its own (`process_table::ProcessTable::end_teardown`).
+    /// They follow the reclaim, and the teardown of all below the child, so a
+    /// holder that learns of the end finds the pages of the subtree a destroy
+    /// ended back in memmgr's pool, unless held. A post to a full queue is
+    /// dropped, as the kernel drops a death post.
     fn finish(self, memmgr_ep: u64, ipc_buf: *mut u64) -> u64
     {
-        self.objects.release();
         // The child's index runs come down from procmgr before memmgr
         // reclaims its account, and the sets it held last go back.
         for held in self.indexes.iter().flatten()
@@ -717,7 +724,6 @@ impl TeardownTail
             crate::job_control::post(observer, self.end.observed);
             let _ = syscall::cap_delete(observer.queue);
         }
-        crate::job_control::post_job_end(&self.job_observers);
         forward_death_to_logd(self.badge, self.end.reason);
         self.badge
     }

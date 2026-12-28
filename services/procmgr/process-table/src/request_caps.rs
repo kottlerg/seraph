@@ -87,8 +87,10 @@ impl CreateTailCaps
 /// flags. The creator endpoint is cap[1] when a cap sits between the source
 /// cap and the flagged tail caps; every cap after it, up to them, is extra.
 ///
-/// Returns `None` when no cap arrived, the source cap or a flagged tail cap
-/// is zero, as one revoked in transit arrives, the label flags more tail caps
+/// Returns `None` when no cap arrived (as when the kernel refused the
+/// request's transfer, which delivers it with none), the source cap or a
+/// flagged tail cap is zero, which names no capability and which the kernel
+/// never delivers, the label flags more tail caps
 /// than arrived after the source cap, or it flags both `CREATE_ARGV_ENV` and
 /// `CREATE_RESTORE`, since a restore carries the checkpoint's argv and env
 /// (docs/checkpoint-restore.md § Restore creation). A zero in the split

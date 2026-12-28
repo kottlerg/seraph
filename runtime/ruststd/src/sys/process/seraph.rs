@@ -1196,8 +1196,10 @@ impl Command {
 }
 
 /// The badge of the SEND a child given bootstrap caps holds on its creator
-/// endpoint: the endpoint is the one spawn's own, so any non-zero badge names
-/// the child, and the serve refuses a request without it.
+/// endpoint: a non-zero client badge (`ipc::badge::Kind::CLIENT`, whose kind
+/// bits are 0), the only kind the serve's request gate admits
+/// (`ipc::bootstrap::TABLE`). The endpoint is the one spawn's own, so any such
+/// badge names the child, and the serve refuses a request without it.
 const BOOTSTRAP_BADGE: u64 = 1;
 
 /// The copy of the spawner's cwd cap a child inherits, with the path the

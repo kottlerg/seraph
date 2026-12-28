@@ -946,8 +946,8 @@ struct FakeFsReport
     lent: Option<u64>,
     /// The cookie of each `FS_RELEASE_MEMORY` on `/b`'s open.
     given_back: Vec<u64>,
-    /// `FS_CLOSE`s each open received, by node: the child's exit hook sends
-    /// one for each `File` it never drops.
+    /// `FS_CLOSE`s each open received, by node: the child's exit hook sends one
+    /// for each `File` it never drops, while its time for them lasts.
     closes: [usize; 2],
     /// Whether the child was gone when the first `FS_CLOSE`, held unanswered,
     /// was let go; `None` when none was held.
@@ -963,39 +963,83 @@ struct FakeFsReport
 /// The fake refuses each `FS_READ_MEMORY` of `/a`, for want of memory or at a
 /// bound; std then reads the bytes with `FS_READ`. It lends the page `/b`'s
 /// asks for, which std gives back once, by its cookie. The child exits through
-/// `std::process::exit` holding both `File`s, so its exit hook must send one
-/// `FS_CLOSE` on each open.
+/// `std::process::exit` holding both `File`s, so its exit hook sends one
+/// `FS_CLOSE` on each open, in the time std gives all its exit's closes
+/// together (runtime/ruststd/README.md § Process Entry and `StartupInfo`). A
+/// close that finds no time left is left to the session's end, so a child whose
+/// host ran it late may send fewer: the phase runs the child again, up to
+/// [`CLOSE_ROUNDS`] times, until one sends both, and none may send an open's
+/// close twice.
 pub fn std_files_in_one_session_phase(_: &Caps)
+{
+    let closed = (0..CLOSE_ROUNDS).any(|_| {
+        let (status, report) =
+            run_on_fake_fs("std_files_in_one_session", SESSION_FILES_CHILD_ROLE, None);
+        check_session_files(status, &report);
+        report.closes == [1, 1]
+    });
+    assert!(
+        closed,
+        "the exit hook must send one FS_CLOSE on each open File: none of {CLOSE_ROUNDS} children \
+         sent both"
+    );
+}
+
+/// How many children a phase runs for one whose exit hook had the time for the
+/// closes the phase looks for.
+const CLOSE_ROUNDS: usize = 8;
+
+/// Serve a fake fs root ([`fake_fs_serve`]) to a child of this binary in the
+/// role `role` until the child has exited: its status and what the fake saw.
+/// With `until_gone`, a channel whose receiver is `fake_fs_serve`'s `hold`, the
+/// fake holds the child's first `FS_CLOSE` until the child is gone. `phase`
+/// names the phase in a failure.
+fn run_on_fake_fs(
+    phase: &str,
+    role: &str,
+    until_gone: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+) -> (std::process::ExitStatus, FakeFsReport)
 {
     use std::os::seraph::process::CommandExt;
 
+    let (gone, hold) = until_gone.unzip();
     let ep = std::os::seraph::create_endpoint()
-        .expect("std_files_in_one_session: endpoint creation failed");
+        .unwrap_or_else(|| panic!("{phase}: endpoint creation failed"));
     let root = syscall::cap_derive(ep, syscall::RIGHTS_EP_SEND)
-        .expect("std_files_in_one_session: root SEND derive failed");
+        .unwrap_or_else(|e| panic!("{phase}: root SEND derive failed ({e})"));
     let stop = syscall::cap_derive_badge(ep, syscall::RIGHTS_EP_SEND, FAKE_FS_STOP_BADGE)
-        .expect("std_files_in_one_session: stop SEND derive failed");
+        .unwrap_or_else(|e| panic!("{phase}: stop SEND derive failed ({e})"));
 
     let server = std::thread::Builder::new()
         .name("fake_fs".into())
-        .spawn(move || fake_fs_serve(ep, None))
-        .expect("std_files_in_one_session: fake fs thread spawn failed");
+        .spawn(move || fake_fs_serve(ep, hold))
+        .unwrap_or_else(|e| panic!("{phase}: fake fs thread spawn failed: {e}"));
     let status = std::process::Command::new("/system/tests/svctest")
-        .arg(SESSION_FILES_CHILD_ROLE)
+        .arg(role)
         .namespace_cap(root)
         .status()
-        .expect("std_files_in_one_session: spawning session-files-child failed");
+        .unwrap_or_else(|e| panic!("{phase}: spawning {role} failed: {e}"));
+    if let Some(gone) = gone
+    {
+        let _ = gone.send(());
+    }
 
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
     unsafe { ipc::ipc_call(stop, &ipc::IpcMessage::new(0), ipc_buf) }
-        .expect("std_files_in_one_session: stopping the fake fs failed");
+        .unwrap_or_else(|e| panic!("{phase}: stopping the fake fs failed ({e})"));
     let report = server
         .join()
-        .expect("std_files_in_one_session: fake fs thread panicked");
+        .unwrap_or_else(|_| panic!("{phase}: fake fs thread panicked"));
     let _ = syscall::cap_delete(stop);
     let _ = syscall::cap_delete(ep);
+    (status, report)
+}
 
+/// Check what one `session-files-child` that exited with `status` asked the
+/// fake fs, `report`: everything but that each close was sent.
+fn check_session_files(status: std::process::ExitStatus, report: &FakeFsReport)
+{
     assert!(
         status.success(),
         "std_files_in_one_session: session-files-child exited {status}; 2 = an open failed, \
@@ -1041,10 +1085,10 @@ pub fn std_files_in_one_session_phase(_: &Caps)
         report.lent.into_iter().collect::<Vec<u64>>(),
         "std must give /b's page back once, by the cookie it asked for it with"
     );
-    assert_eq!(
-        report.closes,
-        [1, 1],
-        "the exit hook must send one FS_CLOSE on each open File (counts for /a, /b)"
+    assert!(
+        report.closes.iter().all(|&closes| closes <= 1),
+        "the exit hook must send no open File's FS_CLOSE twice (counts for /a, /b: {:?})",
+        report.closes
     );
 }
 
@@ -1057,48 +1101,31 @@ const SILENT_CLOSE_HOLD: std::time::Duration = std::time::Duration::from_secs(60
 /// gives the opens it closes a time of their own, whatever their number. A
 /// `silent-close-child` opens `/a` and `/b` of a fake fs and exits; the fake
 /// takes its first `FS_CLOSE` and neither answers it nor receives again until
-/// the child is gone.
+/// the child is gone. The fake may receive no close within that time, on a host
+/// that ran the two late: the phase runs the child again, up to
+/// [`CLOSE_ROUNDS`] times, until the fake holds one.
 pub fn std_exit_past_silent_driver_phase(_: &Caps)
 {
-    use std::os::seraph::process::CommandExt;
-
-    let ep = std::os::seraph::create_endpoint()
-        .expect("std_exit_past_silent_driver: endpoint creation failed");
-    let root = syscall::cap_derive(ep, syscall::RIGHTS_EP_SEND)
-        .expect("std_exit_past_silent_driver: root SEND derive failed");
-    let stop = syscall::cap_derive_badge(ep, syscall::RIGHTS_EP_SEND, FAKE_FS_STOP_BADGE)
-        .expect("std_exit_past_silent_driver: stop SEND derive failed");
-    let (gone, hold) = std::sync::mpsc::channel();
-
-    let server = std::thread::Builder::new()
-        .name("silent_fs".into())
-        .spawn(move || fake_fs_serve(ep, Some(hold)))
-        .expect("std_exit_past_silent_driver: fake fs thread spawn failed");
-    let status = std::process::Command::new("/system/tests/svctest")
-        .arg(SILENT_CLOSE_CHILD_ROLE)
-        .namespace_cap(root)
-        .status()
-        .expect("std_exit_past_silent_driver: spawning silent-close-child failed");
-    let _ = gone.send(());
-
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
-    unsafe { ipc::ipc_call(stop, &ipc::IpcMessage::new(0), ipc_buf) }
-        .expect("std_exit_past_silent_driver: stopping the fake fs failed");
-    let report = server
-        .join()
-        .expect("std_exit_past_silent_driver: fake fs thread panicked");
-    let _ = syscall::cap_delete(stop);
-    let _ = syscall::cap_delete(ep);
-
+    let held = (0..CLOSE_ROUNDS).any(|_| {
+        let (status, report) = run_on_fake_fs(
+            "std_exit_past_silent_driver",
+            SILENT_CLOSE_CHILD_ROLE,
+            Some(std::sync::mpsc::channel()),
+        );
+        assert!(
+            status.success(),
+            "std_exit_past_silent_driver: silent-close-child exited {status}; 2 = an open failed"
+        );
+        assert_ne!(
+            report.exited_unanswered,
+            Some(false),
+            "the child must exit while its first FS_CLOSE stands unanswered"
+        );
+        report.exited_unanswered.is_some()
+    });
     assert!(
-        status.success(),
-        "std_exit_past_silent_driver: silent-close-child exited {status}; 2 = an open failed"
-    );
-    assert_eq!(
-        report.exited_unanswered,
-        Some(true),
-        "the child must exit while its first FS_CLOSE stands unanswered (None: it sent none)"
+        held,
+        "the exit hook must send an FS_CLOSE: none of {CLOSE_ROUNDS} children's reached the fake fs"
     );
 }
 

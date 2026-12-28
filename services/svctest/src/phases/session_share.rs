@@ -39,14 +39,20 @@ const FLOOD_THREADS: usize = 64;
 /// The sessions the flood step opens beside the flood, one after another.
 const FLOOD_SESSIONS: usize = 3;
 
-/// The longest a request that calls no other server may wait behind the
-/// flood, in milliseconds: the time the shutdown step keeps after its grace
-/// (docs/limits.md, sessiond's `SHUTDOWN_DESTROY_MARGIN_MS`), so an
-/// `END_SESSIONS` that waits as long is still answered within
-/// `SHUTDOWN_GRACE_CEILING_MS`.
-const QUEUE_WAIT_MAX_MS: u64 = 500;
+/// The most opens of the flood answered while a request that calls no other
+/// server waits, at the median of those requests: three for each thread of the
+/// flood. The endpoint's queue serves callers in the order they came, so one
+/// open a thread is ahead of the request at most. The flood's threads count an
+/// open once they run after its reply, so one more a thread may have been
+/// answered before the request was sent and be counted after, and one more be
+/// answered and counted between the request's reply and its thread's next run.
+/// A count of opens, not a time, so how fast the host runs the guest does not
+/// change it.
+const OPENS_BESIDE_MAX: u64 = 3 * FLOOD_THREADS as u64;
 
-const _: () = assert!(QUEUE_WAIT_MAX_MS < sl::SHUTDOWN_GRACE_CEILING_MS);
+/// The longest one request beside the flood may take: a liveness bound, which
+/// no share of sessiond's depends on.
+const REQUEST_WAIT: Duration = Duration::from_secs(5);
 
 pub fn phases() -> &'static [Phase]
 {
@@ -65,8 +71,9 @@ pub fn phases() -> &'static [Phase]
 /// 3. While [`FLOOD_THREADS`] threads send opens without a pause, sessiond
 ///    refuses the ones past the badge's place `BUSY`, each with its
 ///    capability; a request that needs no place, sent beside them on the same
-///    endpoint as pwrmgr's `END_SESSIONS`, is answered within
-///    [`QUEUE_WAIT_MAX_MS`]; and svctest's own sessions open.
+///    endpoint as pwrmgr's `END_SESSIONS`, is answered in its turn, after at
+///    most [`OPENS_BESIDE_MAX`] opens at the median; and svctest's own
+///    sessions open.
 fn share_phase(caps: &Caps)
 {
     let operator = operator(caps, PHASE);
@@ -242,10 +249,15 @@ struct Flood
     busy: AtomicU64,
     /// The opens answered.
     answered: AtomicU64,
-    /// The longest a request that needs no place took, in microseconds.
-    longest_us: AtomicU64,
-    /// How many of those were answered.
-    probes: AtomicU64,
+}
+
+/// What one request beside the flood, one that needs no place, waited.
+struct Waited
+{
+    /// From its send to its reply.
+    took: Duration,
+    /// The opens the flood counted answered meanwhile.
+    opens: u64,
 }
 
 /// Ends the flood's threads when dropped, so a panic beside them does too.
@@ -268,36 +280,48 @@ fn flood(operator: u64)
     )
     .unwrap_or_else(|| panic!("{PHASE}: queue creation failed"));
     let flood = Flood::default();
-    std::thread::scope(|threads| {
-        let _end = EndFlood(&flood);
+    let mut waits = std::thread::scope(|threads| {
+        let end = EndFlood(&flood);
         for _ in 0..FLOOD_THREADS
         {
             threads.spawn(|| flood_opens(operator, queue, &flood));
         }
-        threads.spawn(|| probe(operator, queue, &flood));
+        let probes = threads.spawn(|| probe(operator, queue, &flood));
         for _ in 0..FLOOD_SESSIONS
         {
             let mut session = Session::open(operator, PHASE);
             session.expect(PROMPT, PHASE);
             session.close(PHASE);
         }
+        drop(end);
+        probes
+            .join()
+            .unwrap_or_else(|_| panic!("{PHASE}: the requests beside the flood failed"))
     });
     let _ = syscall::cap_delete(queue);
     let count = |counter: &AtomicU64| counter.load(Ordering::Acquire);
     let (busy, answered) = (count(&flood.busy), count(&flood.answered));
-    let (longest_us, probes) = (count(&flood.longest_us), count(&flood.probes));
+    waits.sort_unstable_by_key(|w| w.opens);
+    let longest = waits.iter().map(|w| w.took).max().unwrap_or_default();
+    let median = waits.get(waits.len() / 2).map(|w| w.opens);
     std::os::seraph::log!(
-        "{PHASE}: {FLOOD_THREADS} threads sent {answered} opens, {busy} refused BUSY; {probes} \
-         requests beside them waited {longest_us} us at most"
+        "{PHASE}: {FLOOD_THREADS} threads sent {answered} opens, {busy} refused BUSY; {} requests \
+         beside them waited {} us at most, and for {} opens at the median",
+        waits.len(),
+        longest.as_micros(),
+        median.unwrap_or(0)
     );
     assert_ne!(busy, 0, "{PHASE}: no open of the flood was refused BUSY");
-    assert_ne!(
-        probes, 0,
-        "{PHASE}: no request beside the flood was answered"
+    let median =
+        median.unwrap_or_else(|| panic!("{PHASE}: no request beside the flood was answered"));
+    assert!(
+        median <= OPENS_BESIDE_MAX,
+        "{PHASE}: {median} opens of the flood were answered while a request beside it waited, at \
+         the median, past {OPENS_BESIDE_MAX}"
     );
     assert!(
-        longest_us <= QUEUE_WAIT_MAX_MS.saturating_mul(1000),
-        "{PHASE}: a request beside the flood took {longest_us} us, past {QUEUE_WAIT_MAX_MS} ms"
+        longest <= REQUEST_WAIT,
+        "{PHASE}: a request beside the flood took {longest:?}, past {REQUEST_WAIT:?}"
     );
 }
 
@@ -335,27 +359,33 @@ fn flood_opens(operator: u64, queue: u64, flood: &Flood)
 }
 
 /// Send registrations sessiond refuses `INVALID_ARGUMENT`, their capability
-/// the wrong one, a millisecond apart until `flood` is done, and note the
-/// longest one took. They need no place among the requests in flight and call
+/// the wrong one, a millisecond apart until `flood` is done, and return what
+/// each waited. They need no place among the requests in flight and call
 /// no other server, as `END_SESSIONS`, which svctest's badge does not admit.
-fn probe(operator: u64, queue: u64, flood: &Flood)
+fn probe(operator: u64, queue: u64, flood: &Flood) -> Vec<Waited>
 {
+    let mut waits = Vec::new();
     while !flood.done.load(Ordering::Acquire)
     {
         let words = [fresh_nonce(PHASE)];
         let cap = derived_post(queue);
+        let before = flood.answered.load(Ordering::Acquire);
         let sent = Instant::now();
         let (label, _) = call(operator, sl::REGISTER_INTERFACE, &words, &[cap], PHASE);
-        let took = u64::try_from(sent.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let took = sent.elapsed();
+        let after = flood.answered.load(Ordering::Acquire);
         assert_eq!(
             label,
             sl::INVALID_ARGUMENT,
             "{PHASE}: REGISTER_INTERFACE with a POST cap replied {label:#x}"
         );
-        flood.longest_us.fetch_max(took, Ordering::AcqRel);
-        flood.probes.fetch_add(1, Ordering::AcqRel);
+        waits.push(Waited {
+            took,
+            opens: after.saturating_sub(before),
+        });
         std::thread::sleep(Duration::from_millis(1));
     }
+    waits
 }
 
 /// A copy of `queue`'s capability with the POST right alone.

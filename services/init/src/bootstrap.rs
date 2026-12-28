@@ -752,11 +752,10 @@ pub struct MemmgrBootstrap
     /// Init-side bootstrap badge for memmgr's `request_round` reply.
     pub bootstrap_badge: u64,
     /// Badge init used when minting the procmgr-side badged SEND on
-    /// memmgr's endpoint. Memmgr stores this and uses it to gate the
-    /// procmgr-only labels (`REGISTER_PROCESS`, `PROCESS_DIED`,
-    /// `DONATE_MEMORY_CAPS`, `DELEGATE_ASPACE`, `MAKE_RESIDENT`,
-    /// `MAKE_PRIVATE`, `CAPTURE_CHUNKS`, `MARK_CHECKPOINT`, `MARK_NO_LEND`,
-    /// `QUERY_RESIDENCY`).
+    /// memmgr's endpoint. It carries `memmgr_labels::PROCESS_AUTHORITY`, the
+    /// right memmgr's request gate asks of the procmgr-only labels
+    /// (services/memmgr/docs/ipc-interface.md), and memmgr keeps procmgr's
+    /// own process record under its value.
     pub procmgr_badge: u64,
     /// Slot in init's `CSpace` of the badged SEND cap on memmgr's
     /// endpoint that init will install in procmgr's `ProcessInfo`.
@@ -1710,16 +1709,18 @@ pub struct ProcmgrBootstrap
     pub service_ep: u64,
     /// Procmgr's bootstrap badge on init's bootstrap endpoint.
     pub bootstrap_badge: u64,
-    /// Slot in procmgr's `CSpace` holding an un-badged SEND cap on
-    /// the system log endpoint, used by procmgr as the *source* for
+    /// Slot in init's `CSpace` holding an un-badged SEND cap on the
+    /// system log endpoint, which procmgr's bootstrap round moves to
+    /// procmgr, used by procmgr as the *source* for
     /// `cap_derive_badge` to mint a badged SEND cap per child (badge =
     /// the child's process badge). The minted cap is placed in the
     /// child's `ProcessInfo.log_send_cap`. Zero when no log endpoint
     /// is available (very early boot); children born in that window
     /// receive zero and silent-drop `seraph::log!`.
     pub log_endpoint_slot: u64,
-    /// Slot in procmgr's `CSpace` holding an un-badged SEND cap on
-    /// svcmgr's service endpoint (the global service registry).
+    /// Slot in init's `CSpace` holding an un-badged SEND cap on
+    /// svcmgr's service endpoint (the global service registry), which
+    /// procmgr's bootstrap round moves to procmgr.
     /// Procmgr uses it as the *source* for `cap_derive_badge` to mint
     /// a badged SEND cap per child (badge = the child's process
     /// badge, a client badge without the `PUBLISH_AUTHORITY` right), which is placed in the
@@ -1758,9 +1759,11 @@ pub fn mint_bootstrap_badge() -> Option<u64>
 /// `pm_service_ep` is procmgr's own service endpoint (created by init, copied
 /// into procmgr's `CSpace` so procmgr can `ipc_recv` on it).
 ///
-/// `log_ep` is the system log endpoint; a SEND cap is copied into procmgr's
-/// `CSpace` and recorded in `ProcessInfo.log_endpoint_cap` so procmgr (and
-/// every child it populates `ProcessInfo` for) has an ambient log sink.
+/// `log_ep` is the system log endpoint; a SEND cap badged
+/// `LOG_BADGE_PROCMGR` is copied into procmgr's `CSpace` and recorded in
+/// `ProcessInfo.log_send_cap`, procmgr's own ambient log sink. An un-badged
+/// SEND cap, from which procmgr mints each child's, goes to it in its
+/// bootstrap round ([`ProcmgrBootstrap::log_endpoint_slot`]).
 ///
 /// Returns the [`ProcmgrBootstrap`] record so the caller can issue bootstrap
 /// rounds and subsequent `CREATE_PROCESS` calls.

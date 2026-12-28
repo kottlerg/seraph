@@ -368,6 +368,19 @@ impl ThreadRegistry
         self.threads.push(thread);
     }
 
+    /// The registered threads, in registration order.
+    pub fn iter(&self) -> impl Iterator<Item = RegisteredThread> + '_
+    {
+        self.threads.iter().copied()
+    }
+
+    /// The caps of the pages the process paid for, which its teardown deletes.
+    #[must_use]
+    pub fn pages(&self) -> &[u64]
+    {
+        &self.pages
+    }
+
     /// The registered threads, in registration order, for `DETACH_PROCESS`
     /// to bind each back to the crash endpoint and record its badge.
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut RegisteredThread>
@@ -397,21 +410,14 @@ impl ThreadRegistry
             .map(|t| t.cap)
     }
 
-    /// Remove and return every registered thread, for the teardown or the
-    /// `DECLARE_NO_DEBUG` that releases them. The pages the process paid for
-    /// stay until its teardown ([`Self::take_pages`]).
+    /// Remove and return every registered thread, for the `DECLARE_NO_DEBUG`
+    /// that releases them. The pages the process paid for stay until its
+    /// teardown ([`Self::pages`]).
     pub fn take_all(&mut self) -> Vec<RegisteredThread>
     {
         self.sweep_at = FIRST_SWEEP_AT;
         self.requests = 0;
         core::mem::take(&mut self.threads)
-    }
-
-    /// Remove and return the caps of the pages the process paid for, for its
-    /// teardown, which deletes them.
-    pub fn take_pages(&mut self) -> Vec<u64>
-    {
-        core::mem::take(&mut self.pages)
     }
 }
 
@@ -510,8 +516,7 @@ mod tests
             .div_ceil(REGISTERED_THREADS_PER_PAGE);
         // The pages outlive the threads of a declaration, and go at the end.
         assert_eq!(reg.take_all().len(), REGISTERED_THREADS_MAX);
-        assert_eq!(reg.take_pages().len(), pages);
-        assert_eq!(reg.take_pages(), [0u64; 0]);
+        assert_eq!(reg.pages().len(), pages);
     }
 
     /// Serve one registration of `cap` as procmgr does, with the threads
@@ -564,7 +569,7 @@ mod tests
                 "thread {cap}"
             );
         }
-        assert_eq!(reg.take_pages(), [1]);
+        assert_eq!(reg.pages(), [1]);
     }
 
     // Defect caught: threads a sweep kept, and that exit after it, hold the

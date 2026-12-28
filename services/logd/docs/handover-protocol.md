@@ -156,10 +156,10 @@ bottom 16 bits to extract the status code.
 
 Init-logd's one thread waits on a wait set of three members: the master log endpoint, the handover
 endpoint, and the kernel log's notification. The wait set gives each ready member its turn
-([kernel IPC internals](../../../core/kernel/docs/ipc-internals.md)), so real-logd's first call
-waits for at most one sender's message and one read of the kernel log, however many senders wait on
-the master endpoint, and what each of those writes to the console is bounded
-([§ Console budget](#console-budget)).
+([kernel IPC internals](../../../core/kernel/docs/ipc-internals.md)), and init-logd tries the
+handover endpoint before each wait on the set, so real-logd's first call waits for at most the turn
+in hand, one sender's message or one read of the kernel log, however many senders wait on the master
+endpoint, and what that turn writes to the console is bounded ([§ Console budget](#console-budget)).
 
 After each handover call it answers, init-logd receives on the handover endpoint alone, until the
 next call or for `HANDOVER_HOLD_MS` (500 ms). No call of the drain after the first therefore waits
@@ -243,7 +243,9 @@ origin, with the answer that holds, never with an empty reply that reads as succ
 `QUERY_STALE` is the answer a follower already reads as the end of the logd instance it reached
 ([ipc-interface.md](ipc-interface.md) § Subscriptions): it subscribes again, and reaches logd once
 the handover is done. `FLUSHED` holds for init-logd before the drain begins: it writes each line it
-takes to the UART before it answers its sender, and holds no persistent store. Once the drain has
+takes to the UART, or leaves it off past its bounds ([§ Console budget](#console-budget)), before it
+answers its sender, and holds no persistent store. So `FLUSHED` says that no line waits to be
+written, not that each line reached the console. Once the drain has
 begun, real-logd may have opened its sinks and its persistent store, which only it clears at an
 orderly end or reopens at a resume, so init-logd defers every flush to it: the client asks again
 after the hint, for a new flush, until real-logd's owner thread takes the call and marks the token

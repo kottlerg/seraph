@@ -370,6 +370,19 @@ pub enum Idle
     Exited,
 }
 
+/// What GDB's interrupt found ([`Session::interrupt`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interrupted
+{
+    /// The target was stopped already, and GDB told of it: nothing to report.
+    Ignored,
+    /// The target ran and is stopped: a stop of the current thread, which is
+    /// alive, is to be reported.
+    Stopped,
+    /// The target ran and every thread of it has exited; the session is over.
+    Exited,
+}
+
 /// One attached session.
 #[derive(Debug)]
 pub struct Session
@@ -1204,25 +1217,62 @@ impl Session
         Some((index, stop))
     }
 
-    /// GDB's interrupt: stop the target when it runs. Returns whether it
-    /// ran, so a stop of the current thread is to be reported; `false`
-    /// leaves the session as it is. The current thread is one GDB resumed,
-    /// since GDB is told of no stop of a thread it did not resume: the one
-    /// it was when GDB resumed it, or else the first such thread held, or
-    /// else the first such thread alive, as one held in a call. When every
-    /// thread GDB resumed has exited, a thread the stop names must still be
-    /// one GDB can select, so it is the first live thread held, or else the
-    /// first live one; with none live, the target has exited, which the
-    /// next look at it reports.
-    pub fn interrupt(&mut self, k: &mut impl Kernel) -> bool
+    /// GDB's interrupt: stop the target when it runs ([`Self::halt`]) and say
+    /// what is to be reported of it. A target stopped already is left as it
+    /// is.
+    pub fn interrupt(&mut self, k: &mut impl Kernel) -> Interrupted
     {
         if !self.running
         {
-            return false;
+            Interrupted::Ignored
         }
-        self.stop_all(k);
+        else if self.halt(k)
+        {
+            Interrupted::Stopped
+        }
+        else
+        {
+            Interrupted::Exited
+        }
+    }
+
+    /// Stop the target when it runs, and make the current thread one the
+    /// stub can name to GDB as stopped, whether or not it ran: a thread can
+    /// exit while the target is stopped (its process destroyed), and a
+    /// report that no resumed thread is left ([`Idle::NoResumed`]) leaves the
+    /// current one exited. Returns `false` once every thread has exited and
+    /// the table holds every thread of the target: the session is over.
+    ///
+    /// Of a target that ran, the current thread is one GDB resumed, since GDB
+    /// is told of no stop of a thread it did not resume: the one it was when
+    /// GDB resumed it, or else the first such thread held, or else the first
+    /// such thread alive, as one held in a call. When every thread GDB
+    /// resumed has exited, a thread the stop names must still be one GDB can
+    /// select, so it is the first live thread held, or else the first live
+    /// one. Of a target already stopped, the current thread stays while it is
+    /// alive, and is chosen the same way once it is not.
+    pub fn halt(&mut self, k: &mut impl Kernel) -> bool
+    {
+        let ran = self.running;
+        if ran
+        {
+            self.stop_all(k);
+        }
+        if self.alive_count(k) == 0 && self.complete
+        {
+            // A thread registered since the last refresh lives on: the
+            // all-stop takes the list again and holds it.
+            self.stop_all(k);
+            if self.alive_count(k) == 0 && self.complete
+            {
+                return false;
+            }
+        }
         let resumed = |t: &Slot| t.resumed && t.live();
-        if !self.threads.get(self.current).is_some_and(resumed)
+        if !self
+            .threads
+            .get(self.current)
+            .is_some_and(|t| if ran { resumed(t) } else { t.live() })
             && let Some(index) = self
                 .threads
                 .iter()
@@ -1243,14 +1293,18 @@ impl Session
     /// A new GDB connection to the attached target. The one before can have
     /// vanished with the target running and its breakpoints planted, which
     /// the new GDB takes for stopped and knows nothing of: stop the target
-    /// ([`Self::interrupt`]), take the stops that have arrived, write each
-    /// breakpoint back, a thread held at a hit of one set back to it, and
-    /// select every thread for a `c` or `s`.
-    /// A breakpoint whose write is refused stays in the table, so a detach
-    /// tries it again.
-    pub fn connect(&mut self, k: &mut impl Kernel)
+    /// and name a live thread the current one ([`Self::halt`]), take the
+    /// stops that have arrived, write each breakpoint back, a thread held at
+    /// a hit of one set back to it, and select every thread for a `c` or
+    /// `s`. A breakpoint whose write is refused stays in the table, so a
+    /// detach tries it again. Returns `false` when every thread has exited:
+    /// the session is over, and the target is to be looked for again.
+    pub fn connect(&mut self, k: &mut impl Kernel) -> bool
     {
-        self.interrupt(k);
+        if !self.halt(k)
+        {
+            return false;
+        }
         self.take_arrived(k);
         self.resume_thread = None;
         let taken = self.breakpoints.take_all();
@@ -1269,6 +1323,7 @@ impl Session
                 self.set_back(k, t.cap, &h.stop, &taken);
             }
         }
+        true
     }
 
     /// Set the thread `cap`, blocked at `stop`, back to the breakpoint of
@@ -1449,7 +1504,10 @@ impl Session
     pub fn detach(mut self, k: &mut impl Kernel) -> bool
     {
         // The text is written only while the target is stopped.
-        self.interrupt(k);
+        if self.running
+        {
+            self.stop_all(k);
+        }
         if self.threads.iter().any(|t| t.armed && t.live())
         {
             // An interrupted step's thread runs on: one more all-stop for its
@@ -1662,8 +1720,9 @@ impl Session
     /// ([`READ_TRIES`]), since the thread can leave the call `await_call`
     /// found it in before the read. A thread held in a call reads as blocked
     /// in a syscall; a [`RegisterAccess::Write`] of it is refused, since the
-    /// kernel writes only a stopped or fault-blocked thread's registers. A
-    /// write needs the thread stopped or held by the session: once the call
+    /// kernel writes only the registers of a thread held in the delivery of
+    /// an upcall or a fault, and refuses one an address-space hold stopped. A
+    /// write therefore needs the thread held by the session: once the call
     /// returned, its upcall's delivery can wait queued for the stub's
     /// receive, which reads as fault-blocked but which the kernel writes only
     /// once the session holds it, so the write's read is made again.
@@ -1691,10 +1750,7 @@ impl Session
             };
             match k.read_regs(cap, file)
             {
-                Ok(held)
-                    if access == RegisterAccess::Write
-                        && held != syscall_abi::THREAD_REGS_STOPPED
-                        && !self.is_held(index) =>
+                Ok(_) if access == RegisterAccess::Write && !self.is_held(index) =>
                 {
                     if k.in_call(cap)
                     {
@@ -1937,6 +1993,9 @@ mod tests
         /// A thread the stub cannot bind spawns another, which faults at
         /// once, whenever a stop is answered with a kill.
         successors: bool,
+        /// Threads an address-space hold stopped in user mode, which the
+        /// kernel reads and does not write.
+        space_held: Vec<usize>,
     }
 
     fn cap_of(t: usize) -> u64
@@ -1982,6 +2041,7 @@ mod tests
                 queue_at_read: Vec::new(),
                 stop_cost: 0,
                 successors: false,
+                space_held: Vec::new(),
             };
             sim.spawn(None, true);
             sim
@@ -2299,6 +2359,10 @@ mod tests
             {
                 Run::Blocked(_) => return Ok(syscall_abi::THREAD_REGS_FAULT),
                 Run::Exited => return Err(refused),
+                Run::Running if self.space_held.contains(&t) =>
+                {
+                    return Ok(syscall_abi::THREAD_REGS_STOPPED);
+                }
                 Run::Running =>
                 {}
             }
@@ -2721,7 +2785,7 @@ mod tests
         assert_eq!(s.current, 0);
         let plan = vcont(&s, &[(Resume::Continue, Some(2))]);
         assert_eq!(s.resume(&mut sim, plan, None), Resumed::Running);
-        assert!(s.interrupt(&mut sim));
+        assert_eq!(s.interrupt(&mut sim), Interrupted::Stopped);
         assert_eq!(s.current, 1);
         assert!(s.is_held(0) && s.is_held(1));
         sim.assert_sound();
@@ -2820,12 +2884,12 @@ mod tests
         let mut s = Session::attach(&mut sim, ADVANCE, page);
         let plan = vcont(&s, &[(Resume::Continue, Some(2))]);
         assert_eq!(s.resume(&mut sim, plan, None), Resumed::Running);
-        assert!(s.interrupt(&mut sim));
+        assert_eq!(s.interrupt(&mut sim), Interrupted::Stopped);
         assert_eq!(s.current, a);
         let plan = vcont(&s, &[(Resume::Continue, Some(2))]);
         assert_eq!(s.resume(&mut sim, plan, None), Resumed::Running);
         sim.exit(a);
-        assert!(s.interrupt(&mut sim));
+        assert_eq!(s.interrupt(&mut sim), Interrupted::Stopped);
         assert_eq!(s.current, 0);
         assert!(s.threads[0].live() && s.is_held(0));
         sim.assert_sound();
@@ -2844,7 +2908,7 @@ mod tests
         assert!(!s.is_held(a));
         let plan = vcont(&s, &[(Resume::Continue, Some(2))]);
         assert_eq!(s.resume(&mut sim, plan, None), Resumed::Running);
-        assert!(s.interrupt(&mut sim));
+        assert_eq!(s.interrupt(&mut sim), Interrupted::Stopped);
         assert_eq!(s.current, a);
         sim.assert_sound();
     }
@@ -3341,7 +3405,7 @@ mod tests
         resume(&mut sim, &mut s);
         sim.exit(0);
         let n = sim.spawn(Some(worker), true);
-        assert!(s.interrupt(&mut sim));
+        assert_eq!(s.interrupt(&mut sim), Interrupted::Stopped);
         assert_eq!(slots_of(&s, worker), 1, "the worker takes one slot");
         assert_eq!(slots_of(&s, n), 1, "the new thread is added once");
         assert_eq!(s.live_ids().len(), 2);
@@ -3375,13 +3439,13 @@ mod tests
         resume(&mut sim, &mut s);
         let new: Vec<usize> = (0..6).map(|_| sim.spawn(Some(0), true)).collect();
         sim.exit_mid_list.push(new[1]);
-        assert!(s.interrupt(&mut sim));
+        assert_eq!(s.interrupt(&mut sim), Interrupted::Stopped);
         for &t in new.iter().filter(|&&t| t != new[1])
         {
             assert_eq!(slots_of(&s, t), 1, "thread {t} is in one slot");
         }
         resume(&mut sim, &mut s);
-        assert!(s.interrupt(&mut sim));
+        assert_eq!(s.interrupt(&mut sim), Interrupted::Stopped);
         for &t in new.iter().filter(|&&t| t != new[1])
         {
             assert_eq!(slots_of(&s, t), 1, "thread {t} is in one slot");
@@ -3679,6 +3743,31 @@ mod tests
         sim.assert_sound();
     }
 
+    // Defect caught: a write of a thread an address-space hold stopped, which
+    // the session does not hold, passed the read's check and failed only at
+    // the kernel's write.
+    #[test]
+    fn a_thread_a_space_hold_stopped_reads_its_registers_and_refuses_a_write()
+    {
+        let mut sim = Sim::new();
+        let a = sim.spawn(Some(0), true);
+        sim.deaf.push(a);
+        sim.space_held.push(a);
+        let page = sim.page();
+        let mut s = Session::attach(&mut sim, ADVANCE, page);
+        assert!(!s.is_held(a));
+        let mut file = [0u8; 8];
+        assert_eq!(
+            s.read_registers(&mut sim, a, &mut file, RegisterAccess::Read),
+            Ok(())
+        );
+        assert_eq!(
+            s.read_registers(&mut sim, a, &mut file, RegisterAccess::Write),
+            Err(1)
+        );
+        sim.assert_sound();
+    }
+
     // Defect caught: a read refused because the thread's call returned
     // after the session found it in the call answered `E06`, while the
     // thread was about to stop at its upcall.
@@ -3764,7 +3853,7 @@ mod tests
         sim.stop_cost = 1;
         let start = sim.time;
         sim.fault(stray);
-        assert!(s.interrupt(&mut sim));
+        assert_eq!(s.interrupt(&mut sim), Interrupted::Stopped);
         assert!(s.is_held(0) && !s.is_held(a));
         assert_eq!(sim.time - start, STOP_WAIT);
         sim.assert_sound();
@@ -3837,14 +3926,118 @@ mod tests
         s.resume_thread = Some(1);
         resume(&mut sim, &mut s);
         assert!(s.is_running());
-        s.connect(&mut sim);
+        assert!(s.connect(&mut sim));
         assert!(!s.is_running());
         assert!(s.is_held(0) && s.is_held(1));
         assert_eq!(s.resume_thread, None);
         // One that connects to a stopped target finds it as it was.
-        s.connect(&mut sim);
+        assert!(s.connect(&mut sim));
         assert!(s.is_held(0) && s.is_held(1));
         assert!(s.detach(&mut sim));
+        sim.assert_sound();
+    }
+
+    // Defect caught: a GDB that connected after another's one stepped or
+    // continued thread had exited was told that the target stopped in that
+    // thread, which it could neither select nor read.
+    #[test]
+    fn a_connection_after_the_resumed_thread_s_exit_names_a_live_thread()
+    {
+        for step in [false, true]
+        {
+            let mut sim = Sim::new();
+            let other = sim.spawn(Some(0), true);
+            let page = sim.page();
+            let mut s = Session::attach(&mut sim, ADVANCE, page);
+            sim.exit_on_resume.push(0);
+            let plan = if step
+            {
+                Plan::Step { thread: 0 }
+            }
+            else
+            {
+                vcont(&s, &[(Resume::Continue, Some(1))])
+            };
+            assert_eq!(s.resume(&mut sim, plan, None), Resumed::Running);
+            assert_eq!(s.idle(&mut sim, true), Some(Idle::NoResumed));
+            assert!(!sim.alive(cap_of(s.current)), "the state under test");
+            assert!(s.connect(&mut sim));
+            assert_eq!(s.current, other);
+            assert!(s.is_held(other));
+            assert_eq!(s.live_ids(), [other as u64 + 1]);
+            // Once chosen it stays, and `?` names it too.
+            assert!(s.halt(&mut sim));
+            assert_eq!(s.current, other);
+            assert!(s.detach(&mut sim));
+            sim.assert_sound();
+        }
+    }
+
+    // Defect caught: a target destroyed while it was stopped kept its session,
+    // so every later GDB was told of a stop of a dead thread and none attached
+    // to the target started again.
+    #[test]
+    fn a_connection_to_a_target_that_exited_while_stopped_ends_the_session()
+    {
+        for gone in [1, 2]
+        {
+            let mut sim = Sim::new();
+            sim.spawn(Some(0), true);
+            let page = sim.page();
+            let mut s = Session::attach(&mut sim, ADVANCE, page);
+            for t in 0..gone
+            {
+                sim.exit(t);
+            }
+            assert_eq!(s.halt(&mut sim), gone == 1, "`?` of {gone} exited");
+            assert_eq!(s.connect(&mut sim), gone == 1);
+            // An interrupt byte is answered nothing while the target is stopped.
+            assert_eq!(s.interrupt(&mut sim), Interrupted::Ignored);
+            if gone == 1
+            {
+                assert_eq!(s.current, 1);
+                assert!(s.detach(&mut sim));
+            }
+            else
+            {
+                s.drop_all(&mut sim);
+            }
+            sim.assert_sound();
+        }
+    }
+
+    // Defect caught: with every listed thread exited, a thread registered
+    // since the last refresh taken for none, the live target dropped; and a
+    // target past the table reported gone while a thread it does not hold may
+    // live.
+    #[test]
+    fn a_connection_finds_a_thread_the_table_does_not_hold_yet()
+    {
+        let (mut sim, mut s) = attached();
+        let late = sim.spawn(None, true);
+        sim.exit(0);
+        assert!(s.connect(&mut sim));
+        assert!(!s.is_running());
+        assert_eq!(s.cap(s.current), Some(cap_of(late)));
+        assert!(s.is_held(s.current));
+        assert!(s.detach(&mut sim));
+        sim.assert_sound();
+        let (mut sim, mut s) = attached();
+        s.complete = false;
+        sim.exit(0);
+        assert!(s.connect(&mut sim));
+    }
+
+    // Defect caught: an interrupt that raced the target's exit reported a
+    // stop of an exited thread, and the exit was never reported.
+    #[test]
+    fn an_interrupt_as_the_target_exits_reports_it_exited()
+    {
+        let (mut sim, mut s) = attached();
+        resume(&mut sim, &mut s);
+        sim.exit(0);
+        assert_eq!(s.interrupt(&mut sim), Interrupted::Exited);
+        s.drop_all(&mut sim);
         sim.assert_sound();
     }
 
@@ -3865,7 +4058,7 @@ mod tests
                 assert!(s.poll(&mut sim).is_some());
                 assert_eq!(sim.threads[0].pc, 0x100 + ADVANCE);
             }
-            s.connect(&mut sim);
+            assert!(s.connect(&mut sim));
             assert!(sim.planted.is_empty() && !s.breakpoints.contains(0x100));
             if hit
             {
@@ -3902,7 +4095,7 @@ mod tests
         for detach in [false, true]
         {
             let (mut sim, mut s, returns) = stepped_into_a_call();
-            s.connect(&mut sim);
+            assert!(s.connect(&mut sim));
             assert!(!s.is_running() && !s.is_held(0));
             assert!(!sim.step_text);
             assert_eq!(sim.planted.first(), None);
@@ -3928,7 +4121,7 @@ mod tests
     {
         let (mut sim, mut s, returns) = stepped_into_a_call();
         let other = sim.spawn(Some(0), true);
-        assert!(s.interrupt(&mut sim));
+        assert_eq!(s.interrupt(&mut sim), Interrupted::Stopped);
         assert!(!s.is_held(0) && s.is_held(other));
         let r = s.resume(&mut sim, Plan::Step { thread: other }, None);
         assert_eq!(r, Resumed::Running);
@@ -3976,7 +4169,7 @@ mod tests
         sim.hit(0, 0x100);
         assert!(s.poll(&mut sim).is_some());
         sim.threads[0].pc = 0x200;
-        s.connect(&mut sim);
+        assert!(s.connect(&mut sim));
         assert_eq!(sim.threads[0].pc, 0x200);
         assert!(s.detach(&mut sim));
         sim.assert_sound();
@@ -4035,7 +4228,7 @@ mod tests
         assert_eq!(s.poll(&mut sim), None);
         assert!(s.is_held(a));
         resume(&mut sim, &mut s);
-        assert!(s.interrupt(&mut sim));
+        assert_eq!(s.interrupt(&mut sim), Interrupted::Stopped);
         assert!(s.is_held(0));
         assert!(
             s.is_held(a),

@@ -584,7 +584,7 @@ recipe with the fixtures of one named set, removes every other fixture's recipe 
 | Set | Fixtures | Checks it skips | Used by |
 |---|---|---|---|
 | `ci` | `crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `initflood`, `memhog`, `reserve-creator`, `stopsrc` | none | the canonical svctest cells, and the local host runs that stage svctest as they do |
-| `burn-in` | `memhog`, `reserve-creator`, `stopsrc` | those the four `crasher` fixtures drive | the burn-in svctest cell |
+| `burn-in` | `memhog`, `reserve-creator`, `stopsrc` | those the four `crasher` fixtures and `initflood` drive | the burn-in svctest cell |
 | `none` | none | those any fixture drives | a boot of svctest alone |
 | `crash-endpoint` | none | every phase it does not select | the crash-endpoint boot: no crashd, and svctest runs only its startup phases, `svctest_fixtures` and `crash_endpoint` |
 
@@ -3417,11 +3417,11 @@ fails as the search did, on any host. The run exits non-zero.
 | Local | developer host | at will | `cargo xtask fuzz <target>` with `--runs` or `--time` |
 
 **Time.** The default count's time is a stated budget. Each target's run of the default count is
-capped at 16 minutes of wall-clock time (`DEFAULT_CAP_SECS`), about two and a half times the
-slowest target's run in the `fuzz` job (about 6 minutes, beside the targets that share the
-runner's CPUs, of a job of about 11 that runs every target); a target past the cap is stopped and
-fails the job, named as over the cap, and is a defect of the target or of its property, made
-faster before it merges. The usual causes are a property whose checks grow faster than the
+capped at 16 minutes of wall-clock time (`DEFAULT_CAP_SECS`). In the `fuzz` job, which runs every
+target in about 10 to 18 minutes by the runner it lands on, the slowest target, `boot-firmware`,
+takes 7 to 13 minutes beside the targets that share the runner's CPUs. A target past the cap is
+stopped and fails the job, named as over the cap, and is a defect of the target or of its property,
+made faster before it merges. The usual causes are a property whose checks grow faster than the
 input, over inputs of up to the target's longest, and one whose checks cost the same large work
 on every input: a whole structure hashed, copied or compared at each step where the part the
 step can change would do. The job's `timeout-minutes` is the
@@ -3505,7 +3505,7 @@ ones a deal by weight gives the k-th part: the deal takes the harnesses heaviest
 among equal weights, and gives each to the part whose weights sum least so far, the lowest-numbered
 among equals. A harness's weight is its verification time on CI's runner as `WEIGHTS` in the same
 file lists it, for each harness of a split crate that takes 60 s or more (`WEIGHT_THRESHOLD_SECS`);
-every other harness weighs 11 s (`DEFAULT_WEIGHT_SECS`). The deal depends only on the paths and the
+every other harness weighs 16 s (`DEFAULT_WEIGHT_SECS`). The deal depends only on the paths and the
 weights, so the n shards of a crate take each harness exactly once, every job of a run deals alike,
 and a harness added to the crate joins a shard with no change to either table; a host test fails on
 a `WEIGHTS` entry that names no harness of a split crate. Dealt by position instead, every n-th by
@@ -3513,8 +3513,9 @@ path, a crate's slow harnesses fall together by chance: ipc's 96 harnesses, 4413
 run 49513072415, gave a largest shard of 406 s at 17 shards and 827 s at 18, and a few more
 harnesses could move either past 600 s. Dealt by weight, its 120 harnesses, 6495 s in `build-test`
 run 50116663585, took 312 to 400 s in 18 shards; its 132 harnesses, 7916 s in `kani-fuzz.yml` run
-50935159438, take 363 to 439 s in 20 shards, which leaves about 1080 s of new harnesses before its
-mean shard reaches 450 s. Every
+50935159438, took 363 to 439 s in 20 shards; its 186 harnesses, 9906 s by the newest closing report
+that gives each, of `kani-fuzz.yml` runs 52101495159, 52127907292 and 52134516095, take 307 to 449 s
+in 26 shards, which leaves about 1790 s of new harnesses before its mean shard reaches 450 s. Every
 run closes with each harness's time and each crate's sum, a shard job's labelled with its shard
 (`<package> k/n`), so a split crate's sum is the total over its shard jobs, and names each harness
 of a split crate whose time lies past twice its weight or under half of it, by at least 30 s
@@ -3522,11 +3523,11 @@ of a split crate whose time lies past twice its weight or under half of it, by a
 tables. The runs that prove are `kani-fuzz.yml`'s (Where the proofs run, above), so a change to the
 tables takes its times from the newest of those that proved each shard of the crate, or from a
 dispatch of `kani-fuzz.yml` with `kani-prove-all` on its branch. A run that shows a shard past the
-10 minutes updates the weights of the harnesses it names, from its own times, and moves the
-crate's count only when the deal by the new weights would leave a shard past 450 s. A run that shows
-a whole crate past them splits it, with a weight for each of its harnesses that reaches the
-threshold. A split crate that one shard fewer would deal with no shard past 450 s moves its count
-down. Each `prove` job has a `timeout-minutes` of 40, the backstop beside the time limit below.
+10 minutes updates the weights of the harnesses it names, from its own times, and moves the crate's
+count only when the deal by the new weights would leave a shard past 450 s. A run that shows a whole
+crate past them splits it, with a weight for each of its harnesses that reaches the threshold. A
+split crate that one shard fewer would deal with no shard past 450 s moves its count down. Each
+`prove` job has a `timeout-minutes` of 40, the backstop beside the time limit below.
 
 **Stored passes.** A job whose harnesses all passed stores its pass, and a later job with the same
 key runs no `prove` job: a harness's verdict depends only on its inputs, so a pass keyed on every
@@ -3617,19 +3618,19 @@ than the limit. The slowest harnesses of `kani-fuzz.yml` run 50935159438, ipc's
 `sessiond_labels::proofs::every_open_is_read_exactly` at 390 s and
 `svcmgr_labels::proofs::every_stop_source_round_trips` at 373 s,
 leave it more than the runner's spread of a third between runs. Split as `SHARDS` and `WEIGHTS`
-give, a `prove` job holds at most 439 s of harnesses by the times the weights were taken from
-(`kani-fuzz.yml` run 50935159438 for app-manifest, devmgr-firmware, fatfs-parse, ipc and
-sessiond-config; `build-test` run 49823436782 for boot-firmware, elf and objsig, but run 50425469333
-for objsig's two layout proofs of version 1): app-manifest's 1371 s in four shards of 314 to 389 s,
-boot-firmware's 1380 s in four of 311 to 365 s, devmgr-firmware's 1685 s in five of 297 to 363 s,
-elf's 911 s in three of 281 to 325 s, fatfs-parse's 1261 s in three of 411 to 436 s, ipc's 7916 s in
-twenty of 363 to 439 s, objsig's 2279 s in six of 361 to 409 s, and sessiond-config's 4201 s in
-twelve of 307 to 418 s. Each job adds about
-1.5 minutes of setup and build. The whole set is 76 jobs, at most four side by side
-(`max-parallel` in `kani.yml`), an estimated 2 hours 10 minutes at the 6.9 minutes a job took in
-run 50601983086. Before the bound, the 19 jobs of `build-test` run 45811677579 took 22.5 minutes
-from the first start to the last end, as runners came free beside the rest of the run, which ended a
-minute later.
+give, a `prove` job holds at most 449 s of harnesses by the times the weights were taken from
+(`kani-fuzz.yml` run 50935159438 for app-manifest, devmgr-firmware and fatfs-parse, runs
+52101495159, 52127907292 and 52134516095 for ipc, and run 52123681298 for sessiond-config;
+`build-test` run 49823436782 for boot-firmware, elf and objsig, but run 50425469333 for objsig's two
+layout proofs of version 1): app-manifest's 1371 s in four shards of 333 to 369 s, boot-firmware's
+1380 s in four of 311 to 370 s, devmgr-firmware's 1685 s in five of 318 to 371 s, elf's 911 s in
+three of 281 to 325 s, fatfs-parse's 1261 s in three of 411 to 436 s, ipc's 9906 s in twenty-six of
+307 to 449 s, objsig's 2279 s in six of 355 to 409 s, and sessiond-config's 4580 s in twelve of 342
+to 448 s. Each job adds about 1.5 minutes of setup and build. The whole set is 82 jobs, at most four
+side by side (`max-parallel` in `kani.yml`), an estimated 2 hours 20 minutes at the 6.9 minutes a
+job took in run 50601983086. Before the bound, the 19 jobs of `build-test` run 45811677579 took 22.5
+minutes from the first start to the last end, as runners came free beside the rest of the run, which
+ended a minute later.
 
 Kani verifies sequential code only: concurrency stays with the booted harnesses and the coverage
 tiers above. It compiles inline assembly to a failing check, so a harness fails only if it reaches

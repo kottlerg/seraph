@@ -659,12 +659,14 @@ thread leaves the hold to its end, which ends the process
 ([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_ASPACE_HOLD` (71)). No other thread of the
 process runs in between, so none sees the process half dead. procmgr checks the thread the dump
 names once the space is held, and refuses a dump of one held at no fault, whose hold nothing would
-end. The dump ends with the process living on in one case, when the dumper's thread is destroyed
-while the fault still stands, another handler holding it. procmgr finds that when its reaper runs,
-before it serves any request, and after a teardown, and releases the hold unless a stop or a capture
-needs it. While a dump stands, procmgr refuses a debugger's attach (`ATTACH_PROCESS` with a
-watch), and it refuses a dump of a process with a debugger, since the debugger would take the fault
-the dump waits on and leave the hold standing.
+end. The dump ends with the process living on in two cases: when the dumper's thread is destroyed
+while the fault still stands, another handler holding it; and when the faulting thread is gone and
+the held space has not ended, since a thread the process registered can run in another process's
+space, which its declined fault ends instead. procmgr finds either when its reaper runs, before it
+serves any request, and after a teardown, and releases the hold unless a stop or a capture needs it.
+While a dump stands, procmgr refuses a debugger's attach (`ATTACH_PROCESS` with a watch), and it
+refuses a dump of a process with a debugger, since the debugger would take the fault the dump waits
+on and leave the hold standing.
 
 A capture takes a process as it lives. When a thread of the process ends of a fault while the
 capture reads it, declined by its handler under the hold, the capture fails `INVALID_BADGE`: the

@@ -27,10 +27,12 @@
 //!
 //! - The board (`svcmgr_defs::stop_board`), under [`BOARD`]'s lock, is all the
 //!   stop thread knows of the services. The main thread takes the lock only to
-//!   set, change or clear an entry, and makes no call and takes no memory with
-//!   it held. The stop thread holds it across at most one call to procmgr or
-//!   memmgr, so a capability the call names is not deleted under it, and never
-//!   across a page of them. So the main thread waits for one such call at most.
+//!   set, change, clear or look at an entry, and makes no call and takes no
+//!   memory with it held. The stop thread holds it across at most one call to
+//!   procmgr or memmgr, so a capability the call names is not deleted under it,
+//!   and never across a page of them; before each hold it gives way to a main
+//!   thread that waits (`svcmgr_defs::board_lock`). So the main thread waits for
+//!   one such call at most.
 //! - The log sink's instance is never on the board ([`publish`]), so the main
 //!   thread ends a hung one without that wait, which a procmgr that does not
 //!   answer would make without end.
@@ -47,7 +49,9 @@
 //!   by the main thread (`crate::headroom`).
 //! - The main thread alone routes deaths. The teardown of a stopped process ends
 //!   its threads with no kernel death post, so the stop thread posts the death
-//!   to svcmgr's first death queue, under the instance's tag. When the queue is
+//!   to svcmgr's first death queue, under the instance's tag. While the main
+//!   thread serves the instance's bootstrap rounds, and so drains no queue, it
+//!   finds the stop on the board instead ([`is_stopped`]). When the queue is
 //!   full, the drain that empties it resyncs, which finds the instance dead as
 //!   it does for a kernel post the queue dropped (`resync_deaths` in
 //!   `main.rs`).
@@ -55,7 +59,7 @@
 //!   thread's is (docs/supervision.md § Core Set and System Death).
 
 use std::os::seraph::thread::BuilderExt;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::MutexGuard;
 use std::time::Duration;
 
 use ipc::gate::gate;
@@ -65,6 +69,7 @@ use ipc::svcmgr_labels::StopOp;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
 use ipc::{stop_labels, svcmgr_errors, svcmgr_labels};
 use svcmgr_defs::DeathTag;
+use svcmgr_defs::board_lock::BoardLock;
 use svcmgr_defs::stop::{ListCursor, StopFacts, core_role, stop_refusal};
 use svcmgr_defs::stop_board::{Instance, Name, Refused, Service, Source, StopBoard};
 use syscall::DeathEvent;
@@ -79,15 +84,12 @@ const STACK_TOUCH_BYTES: usize = 16 * 1024;
 /// Rows the board first gets room for; each further room is twice the last.
 const FIRST_ROWS: usize = 16;
 
-/// What the stop thread knows of the supervised services.
-static BOARD: Mutex<StopBoard> = Mutex::new(StopBoard::new());
+/// How long the stop thread sleeps before it looks again whether the main
+/// thread has had the board.
+const GIVE_WAY: Duration = Duration::from_millis(1);
 
-/// The board, locked. A thread that panics with it ends svcmgr, so a poisoned
-/// lock is never met.
-fn board() -> MutexGuard<'static, StopBoard>
-{
-    BOARD.lock().unwrap_or_else(PoisonError::into_inner)
-}
+/// What the stop thread knows of the supervised services.
+static BOARD: BoardLock<StopBoard> = BoardLock::new(StopBoard::new());
 
 /// Whether the kernel shows `instance` dead.
 fn dead(instance: &Instance) -> bool
@@ -142,7 +144,7 @@ pub(crate) fn start(deaths: &death_set::DeathSet) -> Option<u64>
 pub(crate) fn add_row() -> bool
 {
     let rows = {
-        let mut board = board();
+        let mut board = BOARD.first();
         if board.push()
         {
             return true;
@@ -156,7 +158,7 @@ pub(crate) fn add_row() -> bool
     {
         return false;
     }
-    let mut board = board();
+    let mut board = BOARD.first();
     let old = board.widen(wider);
     let added = board.push();
     drop(board);
@@ -191,7 +193,7 @@ pub(crate) fn describe(idx: usize, svc: &ServiceEntry, recipe: &RestartRecipe)
     {
         return;
     };
-    board().describe(
+    BOARD.first().describe(
         idx,
         Service {
             name,
@@ -203,7 +205,7 @@ pub(crate) fn describe(idx: usize, svc: &ServiceEntry, recipe: &RestartRecipe)
 
 /// Put the running instance `tag` names, the one `svc` holds, on the board:
 /// from here it is listed and can be stopped, in its bootstrap round too, which
-/// then ends as one whose child died.
+/// then ends as one whose child died ([`is_stopped`]).
 ///
 /// The caller leaves out the log sink's instance, whose kill must not wait for
 /// the lock (`crate::restart::kill_hung_sink`). The stop thread needs no
@@ -229,7 +231,16 @@ pub(crate) fn publish(tag: DeathTag, svc: &ServiceEntry)
 /// its bootstrap rounds are served.
 pub(crate) fn publish_instance(tag: DeathTag, instance: Instance)
 {
-    board().publish(tag.index(), instance);
+    BOARD.first().publish(tag.index(), instance);
+}
+
+/// Whether the instance `tag` names, which the main thread published and has not
+/// withdrawn, was stopped. procmgr's teardown, after which the kernel shows the
+/// instance dead, runs after its reply to the stop, with no bound, so the round
+/// that serves the instance asks here too.
+pub(crate) fn is_stopped(tag: DeathTag) -> bool
+{
+    !BOARD.first().holds(tag)
 }
 
 /// Take the instance whose process handle is `process_handle` off the board,
@@ -237,7 +248,7 @@ pub(crate) fn publish_instance(tag: DeathTag, instance: Instance)
 /// the stop thread names one.
 pub(crate) fn withdraw(process_handle: u64)
 {
-    board().withdraw(process_handle);
+    BOARD.first().withdraw(process_handle);
 }
 
 /// The endpoint a stop source is stopped on: its stop endpoint, apart from the
@@ -255,6 +266,12 @@ pub(crate) const fn source_endpoint(provided_endpoint: u64, stop_endpoint: u64) 
 }
 
 // ── The stop thread's side ──────────────────────────────────────────────────
+
+/// The board, for the stop thread, once the main thread does not wait for it.
+fn board() -> MutexGuard<'static, StopBoard>
+{
+    BOARD.yielding(|| std::thread::sleep(GIVE_WAY))
+}
 
 /// The stop thread: serve the stop endpoint `endpoint`, whose one receiver it
 /// is, so it sends each reply with its next receive ([`Reply::new`]). `deaths`

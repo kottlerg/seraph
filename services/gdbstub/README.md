@@ -108,14 +108,14 @@ Framing, command parsing, and the target descriptions are `shared/gdb-rsp`
    and counts the attach as failed.
 
 When the walk or the attach fails, the stub serves the port detached: `?` reports the target
-exited, and the next `qSupported`, a new GDB connection, tries the walk and the attach again,
-looking for the target `REATTACH_ATTEMPTS` times ([Limits](#limits)), well inside the 30 s
-`remotetimeout` of the GDB command line xtask prints. Each attach first declines any stop left
-over from an earlier session (below), so none is taken for one of its own, as the stub does with
-every stop that arrives while it is detached. It takes at most `MAX_RECEIVERS` stops before it
-looks at the port again: each receiver passes one stop on and waits for its answer, so that many
-reaches every stop that had arrived, and a target that keeps stopping does not keep the stub from
-the port.
+exited, and the next `qSupported`, a new GDB connection, tries the walk and the attach again, as it
+does once an attached target has exited, looking for the target `REATTACH_ATTEMPTS` times
+([Limits](#limits)), well inside the 30 s `remotetimeout` of the GDB command line xtask prints. Each
+attach first declines any stop left over from an earlier session (below), so none is taken for one
+of its own, as the stub does with every stop that arrives while it is detached. It takes at most
+`MAX_RECEIVERS` stops before it looks at the port again: each receiver passes one stop on and waits
+for its answer, so that many reaches every stop that had arrived, and a target that keeps stopping
+does not keep the stub from the port.
 
 ---
 
@@ -218,11 +218,11 @@ stub's endpoint.
   syscall: the frame of the call's entry, at the instruction past the `syscall` on x86-64 and at
   the `ecall` on riscv64, with result registers that hold the call's arguments until it returns
   (core/kernel/docs/syscalls.md § `SYS_THREAD_READ_REGS`); `G` and `P` of it are answered
-  `E06`, since the kernel writes only a stopped or fault-blocked thread's registers, the call's
-  return still writing them. A read the kernel refuses because the thread left its call after the
-  stub found it there, or a write's read that finds the upcall the call's return takes queued for
-  the stub's receive, is made again once the stub has waited for that upcall. `qThreadExtraInfo`
-  shows such a thread as `held in a call`.
+  `E06` whatever state the kernel reads the thread in, since the call's return still writes its
+  registers: a register is written only once the stub holds the thread at a stop. A read the kernel
+  refuses because the thread left its call after the stub found it there, or a write's read that
+  finds the upcall the call's return takes queued for the stub's receive, is made again once the
+  stub has waited for that upcall. `qThreadExtraInfo` shows such a thread as `held in a call`.
 - **Memory.** `m` reads and `M` and `X` write the target's memory through a live thread of it, in
   the chunks the kernel copies at once. A chunk on a page memmgr evicted, into its compressed store
   or to disk, is not present to the kernel's copy, so the stub asks procmgr, through its debug
@@ -273,13 +273,15 @@ stub's endpoint.
   another thread does. GDB's interrupt reports the current thread when GDB resumed it, and
   otherwise the first thread it resumed, held or else in a call; when every thread GDB resumed has
   exited, it reports the first live thread, held or else in a call, since its stop names a thread
-  GDB then selects. A `vCont` whose actions name no
-  live thread is answered `E01`; a resume with no target, or after which every thread has exited,
-  is answered `W00`, as is a target whose threads all exit while it runs, but only when the stub's
-  table holds every thread of the target, since threads it could not take may run on. Once no
-  thread GDB resumed runs on, each having exited, while others are held, the stub stops the target
-  and answers `N` when GDB's `qSupported` offered `no-resumed+`; otherwise the target waits for
-  GDB's interrupt.
+  GDB then selects. `?` and a new connection select a thread the same way when the current one has
+  exited, and each, the interrupt too, looks at the target's threads again when the table holds none
+  alive, so a target that lives on in a thread registered late is not taken for exited. A `vCont`
+  whose actions name no live thread is answered `E01`; a resume with no target, or after which every
+  thread has exited, is answered `W00`, as is an interrupt or `?` that finds every thread exited,
+  and a target whose threads all exit while it runs, but only when the stub's table holds every
+  thread of the target, since threads it could not take may run on. Once no thread GDB resumed runs
+  on, each having exited, while others are held, the stub stops the target and answers `N` when
+  GDB's `qSupported` offered `no-resumed+`; otherwise the target waits for GDB's interrupt.
 - **Memory.** `m`, `M`, and `X` read and write the target's address space through any held
   thread's cap; a write that a read-only page refuses goes through the text route, which reaches
   text, mapped through a capability that carries Execute, but not read-only data such as `.rodata`
@@ -298,9 +300,9 @@ stub's endpoint.
 
 | Packet | Answer |
 |---|---|
-| `qSupported` | `PacketSize`, `QStartNoAckMode+`, `qXfer:features:read+`, `vContSupported+`; attaches first when detached, or readies the attached target for a new connection ([Detach](#detach)), and notes whether GDB offered `no-resumed+` |
+| `qSupported` | `PacketSize`, `QStartNoAckMode+`, `qXfer:features:read+`, `vContSupported+`; attaches first when detached or when the attached target has exited, or readies the attached target for a new connection ([Detach](#detach)), and notes whether GDB offered `no-resumed+` |
 | `QStartNoAckMode` | `OK`, then no acknowledgements until the next `qSupported`, which a new GDB connection sends first and which is acknowledged |
-| `?` | `T05` for the current thread, the target stopped first when it runs; `W00` when detached |
+| `?` | `T05` for the current thread, the target stopped first when it runs; `W00` when detached, or when every thread has exited, which ends the session |
 | `qAttached` | `1`: GDB detaches on quit rather than killing the target |
 | `qOffsets` | the image's load bias, so GDB relocates the host binary's symbols |
 | `qXfer:features:read:target.xml` | the architecture's target description |
@@ -312,7 +314,7 @@ stub's endpoint.
 | `c`, `C`, `s`, `S`, `vCont?`, `vCont` | resume and step, as above; `N` once no resumed thread runs on |
 | `D` | detach ([Detach](#detach)), then `OK` |
 | `k` | detach; the target is not killed |
-| the interrupt byte `0x03` | stop every thread; `T02` |
+| the interrupt byte `0x03` | stop every thread; `T02`, or `W00` when every thread has exited; ignored while the target is stopped |
 | any other packet | an empty reply |
 
 While the target runs, a packet that reads or writes registers or memory, plants or removes a
@@ -362,7 +364,8 @@ The debug port is a byte stream with no connection state: the stub cannot observ
 disconnects without `D`. The target then stays as that GDB left it, held or running with its
 breakpoints planted, until a GDB connects again. A `qSupported`, the first packet of a connection,
 finds it still attached: the stub stops it when it runs, writes every planted breakpoint back, sets
-a thread held at a hit of one back to it, and forgets the thread `Hc` selected.
+a thread held at a hit of one back to it, and forgets the thread `Hc` selected. One whose every
+thread has exited it drops, and attaches again to the instance that runs now.
 
 ---
 
@@ -375,7 +378,7 @@ a thread held at a hit of one back to it, and forgets the thread `Hc` selected.
 | `STOP_WAIT`, `STOP_LIMIT` | 2 s per all-stop, and from the post to a thread its creator starts during it, 4 s in all | a thread whose upcall has not arrived runs on; an attach whose target is unstarted at the all-stop's last read detaches |
 | `START_POLL` | 10 ms | the all-stop's interval between reads of a thread its creator has not started, and of a posted thread's upcall state |
 | `FIND_ATTEMPTS` × `FIND_INTERVAL` | 600 × 100 ms, for the target at startup | the stub serves detached (no target) |
-| `REATTACH_ATTEMPTS` × `FIND_INTERVAL` | 50 × 100 ms, for the target at a `qSupported` that finds the stub detached | the stub stays detached; `?` reports the target exited |
+| `REATTACH_ATTEMPTS` × `FIND_INTERVAL` | 50 × 100 ms, for the target at a `qSupported` that finds the stub detached or its target exited | the stub stays detached; `?` reports the target exited |
 | `REFRESH_TRIES` | 3 walks of the thread list per refresh or attach | a refresh's stop is settled as no new thread's, and the next stop that is not its thread's own refreshes again; the attach keeps its last list and refreshes no more |
 | `DRAIN_WAIT`, `DRAIN_QUIET` | 500 ms, ended early by 50 ms with no stop, per detach | a stop that reaches the stub's endpoint after procmgr's rebind is a thread's procmgr did not rebind, and the stub declines it |
 | `POLL_MS` | 10 ms | the serve loop's wait for port bytes between looks at the threads' stops |
@@ -415,10 +418,12 @@ resumed thread's stop, and a continue or step whose one thread exits; and a deta
 pending, with every thread exited, and with the step's thread exited or never stopped; a step
 interrupted while its thread is in a call, up to the call's return, a new connection or a detach; an
 all-stop, a look at a stopped target, a detach and a detached drain while stops keep arriving; and a
-new connection to a target left running, or stopped at a breakpoint left planted. The attach's walk
-of procmgr is driven through a refused page, a watch that cannot be derived, and one that does not
-arrive, and the packets a running target refuses are listed. The `debug-port` case's second boot
-boots the `gdb-target` fixture (`services/fixtures/debugger --gdb-target`,
+new connection to a target left running, or stopped at a breakpoint left planted; a register write
+to a thread held in a call, whatever state the kernel reads it in; and an interrupt, `?` and a new
+connection that find the current thread, or every thread, exited, or a thread registered late. The
+attach's walk of procmgr is driven through a refused page, a watch that cannot be derived, and one
+that does not arrive, and the packets a running target refuses are listed. The `debug-port` case's
+second boot boots the `gdb-target` fixture (`services/fixtures/debugger --gdb-target`,
 [services/fixtures/debugger/README.md](../fixtures/debugger/README.md)) with the stub and runs a
 batch GDB session over the debug port: it lists two threads, single-steps the main thread from where
 the attach stopped it, on text the fixture attaches shared, breaks on the fixture's tick function

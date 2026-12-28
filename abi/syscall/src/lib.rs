@@ -255,7 +255,9 @@ pub const SYS_CAP_CREATE_THREAD: u64 = 10;
 /// an equal or smaller range, in the caller's `CSpace` or another. See
 /// `core/kernel/docs/syscalls.md` § `SYS_CAP_DERIVE` (14).
 pub const SYS_CAP_DERIVE: u64 = 14;
-/// Capability: revoke a capability and all descendants.
+/// Capability: revoke every capability derived from a capability; the
+/// capability itself is kept. See `core/kernel/docs/syscalls.md`
+/// § `SYS_CAP_REVOKE` (15).
 pub const SYS_CAP_REVOKE: u64 = 15;
 /// Memory: map a Memory cap into an address space.
 pub const SYS_MEM_MAP: u64 = 16;

@@ -991,8 +991,10 @@ pub enum RecvMiss
     /// receive's own capability was freed after its lookup. Nothing of the
     /// server changed under `ep.lock`.
     NoReceiver,
-    /// The receive's own capability was freed after its lookup, and the
-    /// endpoint has another receiver. Nothing of the server changed under
+    /// The endpoint has another receiver, but the receive's own capability has
+    /// left its slot since its lookup, or a call that carries it is ending its
+    /// receives or has ended them ([`NamedCap::receivable`]), in which case the
+    /// capability may still be in its slot. Nothing of the server changed under
     /// `ep.lock`.
     Interrupted,
 }
@@ -1554,8 +1556,10 @@ fn receive_refused(ep: &EndpointState, cap: NamedCap<'_>) -> Option<RecvMiss>
 /// `ep.lock` drops. Returns [`RecvMiss::NoSender`] when no sender was
 /// waiting, [`RecvMiss::NoReceiver`] when no capability with the Receive
 /// right on the endpoint is left, and [`RecvMiss::Interrupted`] when another
-/// is but `cap`, the one this receive came through, has left its slot; each
-/// leaves `server`'s earlier binding in place, so a later `SYS_IPC_REPLY` still reaches that caller.
+/// is but `cap`, the one this receive came through, has left its slot, or a
+/// call that carries it is ending its receives or has ended them
+/// ([`NamedCap::receivable`]); each leaves `server`'s earlier binding in place,
+/// so a later `SYS_IPC_REPLY` still reaches that caller.
 ///
 /// # Safety
 /// `ep` and `server` must be valid, and `server` must be the running thread;

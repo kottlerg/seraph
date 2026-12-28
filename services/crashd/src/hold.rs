@@ -311,11 +311,12 @@ impl Hold
     /// a signal from memmgr, or the next end. A report delays the holds' ends
     /// and the faults that arrive meanwhile by at most its bounds, and a core,
     /// which none is written of while a fault is held, delays the faults that
-    /// arrive meanwhile by at most the dump's. Each reply goes through one slot
-    /// that sends alone ([`Reply::in_wait_set`]), and a turn's last reply is
-    /// sent at the loop's top, before the holds' ends receive from their
-    /// endpoints, since a receive would release a caller whose reply is still
-    /// owed.
+    /// arrive meanwhile by at most the dump's, and a live one by the bound of
+    /// its snapshot's release more ([`crate::live::RELEASE_BOUND`]). Each reply
+    /// goes through one slot that sends alone ([`Reply::in_wait_set`]), and a
+    /// turn's last reply is sent at the loop's top, before the holds' ends
+    /// receive from their endpoints, since a receive would release a caller
+    /// whose reply is still owed.
     fn serve(
         mut self,
         endpoint: u64,
@@ -803,9 +804,9 @@ fn log_event(event: &Event)
     }
 }
 
-/// Log how the hold in `slot` ended after `held_ms`. A repeat that only waited
-/// out the time between two resumes ([`Turn::Retry`]) is resumed with no line:
-/// the fault's first resume has one.
+/// Log how the hold in `slot` ended after `held_ms`. A fault that only waited
+/// out the pause before its resume ([`Turn::Retry`]) is resumed with no line,
+/// so one memmgr goes on declining does not fill the log.
 fn log_ended(ended: Ended, why: Why, slot: usize, held_ms: u64)
 {
     match ended

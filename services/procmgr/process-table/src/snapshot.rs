@@ -111,6 +111,102 @@ pub fn unread_thread(role: Role, state: Option<u64>, end: Option<u64>) -> Unread
     }
 }
 
+/// What a refused request of a count makes of it ([`CountPass::refused`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal
+{
+    /// The process is gone.
+    Ended,
+    /// The count goes on, from the cursor it now stands at.
+    Again,
+    /// The count ends with what it has.
+    Settled,
+}
+
+/// One count of a target's regions before its hold, over several requests to
+/// memmgr, each from the cursor the reply before it gave.
+///
+/// The target runs, so it can put a region across that cursor between two
+/// requests, and memmgr then refuses the cursor as it refuses a process it
+/// does not know. Such a count starts again, [`Self::RESTARTS`] times at most:
+/// a target that keeps changing its regions ends no capture and delays it by
+/// that many counts alone. The count is an estimate, taken so that few frames
+/// are requested under the hold, where the walk covers the rest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CountPass
+{
+    at: u64,
+    unmapped: u64,
+    on_disk: u64,
+    restarts: u32,
+}
+
+impl CountPass
+{
+    /// How often one count starts again.
+    pub const RESTARTS: u32 = 3;
+
+    /// The cursor of the next request.
+    #[must_use]
+    pub const fn at(&self) -> u64
+    {
+        self.at
+    }
+
+    /// The pages counted that no mapping shows, and the chunks on disk.
+    #[must_use]
+    pub const fn found(&self) -> (u64, u64)
+    {
+        (self.unmapped, self.on_disk)
+    }
+
+    /// Add a reply that counted `unmapped` pages and `on_disk` chunks before
+    /// the cursor `next`. `false` when the reply did not move forward, which
+    /// memmgr's never does.
+    #[must_use]
+    pub const fn add(&mut self, next: u64, unmapped: u64, on_disk: u64) -> bool
+    {
+        self.unmapped = self.unmapped.saturating_add(unmapped);
+        self.on_disk = self.on_disk.saturating_add(on_disk);
+        let forward = next > self.at;
+        self.at = next;
+        forward
+    }
+
+    /// memmgr refused the request at the cursor; `end` is the
+    /// `CAP_INFO_ASPACE_END` answer of the target's space, asked after the
+    /// refusal, `None` when the space is gone. The first
+    /// cursor lies below every region, so its refusal is the target's end.
+    #[must_use]
+    pub const fn refused(&mut self, end: Option<u64>) -> Refusal
+    {
+        if !matches!(end, Some(0)) || self.at == 0
+        {
+            return Refusal::Ended;
+        }
+        if self.restarts == Self::RESTARTS
+        {
+            return Refusal::Settled;
+        }
+        *self = Self {
+            at: 0,
+            unmapped: 0,
+            on_disk: 0,
+            restarts: self.restarts.saturating_add(1),
+        };
+        Refusal::Again
+    }
+}
+
+/// Whether one seal names `held` grants and `granted` more
+/// (`memmgr_labels::SEAL_OBJECT_MAX_GRANTS`): a capture's layout and data go
+/// into one object, so the grants of both count.
+#[must_use]
+pub fn one_seal_names(held: usize, granted: usize) -> bool
+{
+    held.saturating_add(granted) as u64 <= ipc::memmgr_labels::SEAL_OBJECT_MAX_GRANTS
+}
+
 /// What an ask for a target's chunks on disk found since the ask before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ask
@@ -991,6 +1087,54 @@ mod tests
             unread_thread(Role::Registered, alive, Some(0)),
             Unread::Running
         );
+    }
+
+    // Defect caught: the capture of a process that lives, whose regions change
+    // between two requests of its count, failing as if the process had ended;
+    // or a target that keeps changing them holding its capture for good.
+    #[test]
+    fn a_count_whose_cursor_is_refused_starts_again_a_bounded_number_of_times()
+    {
+        let mut pass = CountPass::default();
+        for _ in 0..CountPass::RESTARTS
+        {
+            assert_eq!(pass.at(), 0);
+            assert_eq!(pass.found(), (0, 0));
+            assert!(pass.add(0x1000, 3, 1));
+            assert!(pass.add(0x5000, 4, 0));
+            assert_eq!(pass.found(), (7, 1));
+            assert_eq!(pass.refused(Some(0)), Refusal::Again);
+        }
+        assert!(pass.add(0x3000, 5, 2));
+        assert_eq!(pass.refused(Some(0)), Refusal::Settled);
+        assert_eq!(pass.found(), (5, 2));
+        // The next count of the capture starts afresh.
+        assert_eq!(CountPass::default().refused(Some(1 << 63)), Refusal::Ended);
+    }
+
+    #[test]
+    fn a_count_refused_at_its_start_or_of_an_ended_space_is_the_targets_end()
+    {
+        let mut pass = CountPass::default();
+        assert_eq!(pass.refused(Some(0)), Refusal::Ended);
+        assert!(pass.add(0x1000, 1, 0));
+        assert_eq!(pass.refused(None), Refusal::Ended);
+        // A reply that stands still, or goes back, would loop.
+        assert!(!pass.add(0x1000, 0, 0));
+        assert!(!pass.add(0x800, 0, 0));
+    }
+
+    // Defect caught: the layout's grants counted apart from the data's, so one
+    // capture holds the capabilities of two seals.
+    #[test]
+    fn the_layout_and_the_data_share_one_seals_grants()
+    {
+        let max = usize::try_from(ipc::memmgr_labels::SEAL_OBJECT_MAX_GRANTS).unwrap();
+        assert!(one_seal_names(0, max));
+        assert!(one_seal_names(max - 1, 1));
+        assert!(!one_seal_names(max, 1));
+        assert!(!one_seal_names(max - 1, 2));
+        assert!(!one_seal_names(usize::MAX, 1));
     }
 
     const MS: u64 = 1_000_000;

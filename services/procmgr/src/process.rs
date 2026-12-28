@@ -899,13 +899,13 @@ pub struct UniversalCaps
     /// Baseline `SchedControl` cap in procmgr's `CSpace` (procmgr's own
     /// `ProcessInfo.sched_control_cap`, band
     /// `[1, sched_policy::BASELINE_PRIORITY_MAX]`). Source of every child's
-    /// band: copy-then-split narrowed to `[1, band_max]` at `band_max + 1`,
-    /// `band_max` being at most `PROCMGR_PRIORITY`, below the baseline's top;
-    /// the result is recorded in the child's
-    /// `ProcessInfo.sched_control_cap`. Also the authority procmgr invokes
-    /// to create child threads at their assigned level. Zero when procmgr
-    /// was given no baseline; children then receive zero, are created at
-    /// the floor, and cannot set any priority.
+    /// band: one `cap_copy_range` of its levels `[1, band_max]` into the
+    /// child's `CSpace`, `band_max` being at most `PROCMGR_PRIORITY`, below the
+    /// baseline's top; the result is recorded in the child's
+    /// `ProcessInfo.sched_control_cap`. Also the authority procmgr invokes to
+    /// create child threads at their assigned level. Zero when procmgr was
+    /// given no baseline; children then receive zero, are created at the floor,
+    /// and cannot set any priority.
     pub sched_baseline: u64,
     /// Whether the child is demand-paged ([`Paging`]).
     pub paging: Paging,
@@ -2577,6 +2577,7 @@ fn finalize_creation(
         contained: sched.contained,
         doomed: false,
         turn: 0,
+        queued: 0,
         end: None,
         relay: parent_relay_cap,
         // The create owns the entry until its reply delivers the handle.
@@ -2722,8 +2723,9 @@ fn insert_refusal(e: process_table::InsertError) -> u64
 /// Bind a child's main thread's exception class to the crash endpoint
 /// (`crate::crash`), badged with the child's process badge, so its
 /// exceptions, and the virtual-memory faults memmgr forwards, reach the crash
-/// service, or procmgr's decliner while none is registered. The runtime
-/// copies the binding onto every thread the child spawns. Best-effort: a
+/// service, or procmgr's decliner while none is registered. The kernel starts
+/// each thread the child creates in its own address space with its creator's
+/// binding (`SYS_CAP_CREATE_THREAD`). Best-effort: a
 /// failure, logged, leaves the class unbound, and an exception then takes the
 /// outcome it has with no handler.
 fn bind_crash_endpoint(child_thread: u64, badge: u64)
@@ -2917,16 +2919,42 @@ pub fn thread_is_listed(cap: u64) -> bool
 
 /// Release what a process's registry holds, at its teardown: every thread
 /// ([`release_registered_thread`]), and the caps of the pages the process paid
-/// for, which memmgr frees with the rest of its record.
-pub(crate) fn release_registry(mut registry: process_table::ThreadRegistry)
+/// for, which memmgr frees with the rest of its record. The registry's own
+/// memory is the caller's to drop, so nothing here takes the heap's lock
+/// ([`at_release_priority`]).
+pub(crate) fn release_registry(registry: &process_table::ThreadRegistry)
 {
-    registry
-        .take_all()
-        .into_iter()
-        .for_each(release_registered_thread);
-    for page in registry.take_pages()
+    registry.iter().for_each(release_registered_thread);
+    for &page in registry.pages()
     {
         let _ = syscall::cap_delete(page);
+    }
+}
+
+/// Run `release`, whose length the capabilities a client made decide, on the
+/// calling thread at [`ipc::sched_policy::PROCMGR_RELEASE_PRIORITY`], and
+/// return the thread to [`ipc::sched_policy::PROCMGR_PRIORITY`]. At procmgr's
+/// own level it would keep every thread below it from its CPU for as long as
+/// the client chose; in the fair class it shares the CPU, and every thread of
+/// the levels above goes first at the end of each syscall `release` makes. The
+/// kernel preempts none of them, so a thread woken during one waits for it.
+///
+/// `release` makes syscalls alone: a lock of procmgr's, the heap's included,
+/// an IPC call or a log line made here would leave a procmgr thread at its
+/// own level waiting for one a busy service keeps from running. The return
+/// cannot fail where the lowering did not: both name the same two caps, and
+/// procmgr's band covers both levels. Where the lowering fails, `release` runs
+/// at the thread's own level.
+pub(crate) fn at_release_priority(release: impl FnOnce())
+{
+    use ipc::sched_policy::{PROCMGR_PRIORITY, PROCMGR_RELEASE_PRIORITY};
+    let thread = std::os::seraph::thread::current_thread_cap();
+    let sched = std::os::seraph::startup_info().sched_control_cap;
+    let lowered = syscall::thread_set_priority(thread, PROCMGR_RELEASE_PRIORITY, sched).is_ok();
+    release();
+    if lowered && let Err(e) = syscall::thread_set_priority(thread, PROCMGR_PRIORITY, sched)
+    {
+        std::os::seraph::log!(error: "release priority not raised again, err={e}");
     }
 }
 
@@ -3021,7 +3049,7 @@ pub fn restore_crash_bindings(table: &mut ProcessTable, badge: u64)
     {
         // Nothing above removes the entry; were it gone, its registry is
         // released as its teardown would have.
-        release_registry(threads);
+        release_registry(&threads);
         return;
     };
     entry.threads = threads;
@@ -3754,10 +3782,17 @@ fn image_segments(ehdr: &elf::Elf64Ehdr, module_bytes: &[u8])
 {
     // A segment the iterator refuses counts as nothing here and is refused
     // below.
-    process_table::image_load::check(
-        elf::load_segments(ehdr, module_bytes)
-            .map(|segment| segment.map_or((0, 0), |s| (s.vaddr, s.memsz))),
-    )?;
+    process_table::image_load::check(elf::load_segments(ehdr, module_bytes).map(|segment| {
+        segment.map_or_else(
+            |_| process_table::image_load::Segment::default(),
+            |s| process_table::image_load::Segment {
+                vaddr: s.vaddr,
+                memsz: s.memsz,
+                writable: s.writable,
+                executable: s.executable,
+            },
+        )
+    }))?;
     let mut segments = Vec::new();
     segments
         .try_reserve_exact(elf::load_segments(ehdr, module_bytes).count())

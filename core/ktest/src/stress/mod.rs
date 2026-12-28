@@ -31,6 +31,7 @@ mod cspace_registry_arena;
 mod double_enqueue_storm;
 mod event_queue_fill_drain;
 mod event_try_recv_post_race;
+mod failed_create_kill;
 mod fault_bind_race;
 mod fpu_migration_churn;
 mod hold_wake_race;
@@ -196,6 +197,7 @@ pub fn run_all(ctx: &TestContext)
         "stress::anchored_create_pinned",
         anchored_create_pinned::run(ctx)
     );
+    run_integration_test!("stress::failed_create_kill", failed_create_kill::run(ctx));
     run_integration_test!(
         "stress::event_queue_fill_drain",
         event_queue_fill_drain::run(ctx)

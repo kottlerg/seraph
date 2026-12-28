@@ -12,8 +12,8 @@
 //! tree configuration marked a job root draws a fresh id and starts a job
 //! whose first process is the child; every other create inherits its
 //! creator's id, and a re-parenting changes no id. procmgr keeps one record
-//! per job ([`Job`]) from its first create to the teardown of its last
-//! process, keyed by its first process's badge, which a handle naming the
+//! per job ([`Job`]) from its first create to the end of its last process's
+//! teardown, keyed by its first process's badge, which a handle naming the
 //! job carries as its identity and which no process takes while the record
 //! stands. The job is live, and a handle names it, while a process of it lives
 //! that no destroy has marked, or a create of one is in progress that none
@@ -54,8 +54,8 @@ pub struct Job
     pub first: u64,
     /// The key the root's latest listing gave the job; `0` before one.
     pub key: u64,
-    /// The entries and the creates in progress that carry the id; the
-    /// record goes when it reaches `0`.
+    /// The entries, the teardowns that run and the creates in progress that
+    /// carry the id; the record goes when it reaches `0`.
     members: usize,
     /// Whether the job is live, which [`ProcessTable::list_jobs`] works out
     /// for every job in one walk; meaningless outside it.
@@ -481,20 +481,15 @@ impl ProcessTable
         self.jobs.remove(idx).observers.take()
     }
 
-    /// Settle the jobs of `entry`, which its teardown took out of the table: it
-    /// leaves its job, whose observers are returned when it was the last
-    /// member ([`Self::leave_job`]), and a job root's jobs lose their root,
-    /// so a job-root cap of its badge names none of them.
-    pub fn settle_jobs(&mut self, entry: &ProcessEntry) -> Vec<Observer>
+    /// Take their root from the jobs of the job root `root`, whose teardown
+    /// took it out of the table, so a job-root cap of its badge names none of
+    /// them.
+    pub(crate) fn unroot_jobs(&mut self, root: u64)
     {
-        if entry.tree.job_root
-        {
-            self.jobs
-                .iter_mut()
-                .filter(|j| j.root == entry.badge)
-                .for_each(|j| j.root = 0);
-        }
-        self.leave_job(entry.tree.job)
+        self.jobs
+            .iter_mut()
+            .filter(|j| j.root == root)
+            .for_each(|j| j.root = 0);
     }
 
     /// The live job a handle of identity `first` names: the job whose first
@@ -966,8 +961,9 @@ mod tests
 {
     use super::*;
     use crate::names::NameCapture;
-    use crate::tests::{drain, end_and_take, entry_with_badge};
-    use crate::{CreateOn, ProcessTable};
+    use crate::teardowns::Teardown;
+    use crate::tests::{drain, end_and_take, entry_with_badge, exited, stop};
+    use crate::{CreateAnswer, CreateOn, ProcessTable};
 
     const HOLDER: u64 = 0x10;
     const LEADER: u64 = 0x20;
@@ -994,8 +990,7 @@ mod tests
     /// End `badge` as a reap does; returns the observers of a job it ended.
     fn end(table: &mut ProcessTable, badge: u64) -> Vec<Observer>
     {
-        let entry = end_and_take(table, badge);
-        table.settle_jobs(&entry)
+        end_and_take(table, badge).1
     }
 
     fn job_of(table: &ProcessTable, badge: u64) -> u64
@@ -1431,6 +1426,81 @@ mod tests
         assert!(!table.badge_in_use(0x30));
     }
 
+    // Defect caught: a job's end handed over at the refusal of its last
+    // create, or at the end of its refused child's teardown, while the
+    // teardown of a member still runs, so the job's observers are posted its
+    // end before that member's is posted and its memory is back.
+    #[test]
+    fn a_job_ends_after_the_teardown_of_every_member()
+    {
+        for inserted in [false, true]
+        {
+            let mut table = table_with_root();
+            create(&mut table, 0x30, LEADER, CreateOn::Other);
+            let a = job_of(&table, 0x30);
+            assert_eq!(table.observe_job(0x30, observer(0x900)), Ok(()));
+            assert_eq!(table.reserve_badge(0x31, 0x30, CreateOn::Other), Ok(()));
+            if inserted
+            {
+                let mut child = entry_with_badge(0x31);
+                child.unanswered = true;
+                assert_eq!(table.insert(child), Ok(()));
+            }
+            assert!(table.doom_job(a, |_| false).found);
+            stop(&mut table, 0x30);
+            assert!(matches!(
+                table.next_teardown(),
+                Some(Teardown::Process(e)) if e.badge == 0x30
+            ));
+            // The create is refused and ends while the member's teardown runs.
+            if inserted
+            {
+                assert_eq!(table.answer_create(0x31, || true), CreateAnswer::Refused);
+                assert!(table.take_refused(0x31, |_| ()).is_some());
+                assert_eq!(table.end_refused(0x31), []);
+            }
+            else
+            {
+                assert_eq!(table.release_badge(0x31), []);
+            }
+            assert!(table.badge_in_use(0x30));
+            assert_eq!(table.end_teardown(0x30), [observer(0x900)]);
+            assert!(!table.badge_in_use(0x30));
+            assert_eq!(table.end_teardown(0x30), []);
+        }
+    }
+
+    // Defect caught: a refused child counted out of its job before its own
+    // teardown ends, the member's having ended first; or one a held reclaim
+    // counts out a second time, so the job ends while a member lives.
+    #[test]
+    fn a_job_counts_each_teardown_out_once_at_its_end()
+    {
+        let mut table = table_with_root();
+        create(&mut table, 0x30, LEADER, CreateOn::Other);
+        create(&mut table, 0x31, 0x30, CreateOn::Other);
+        create(&mut table, 0x32, 0x31, CreateOn::Other);
+        assert_eq!(table.observe_job(0x30, observer(0x900)), Ok(()));
+        assert!(table.take_refused(0x32, |_| ()).is_some());
+        table.entry_mut(0x31).expect("inserted").started = true;
+        assert_eq!(table.arm_dma_hold(0x31), Ok(()));
+        assert!(table.end_process(0x31, exited(0), |_| {}));
+        stop(&mut table, 0x31);
+        let Some(Teardown::Process(held)) = table.next_teardown()
+        else
+        {
+            panic!("0x31's teardown may begin");
+        };
+        assert!(table.holds_mut().park(&held));
+        assert_eq!(table.end_teardown(0x31), []);
+        assert!(table.release_hold(0x31));
+        assert!(matches!(table.next_teardown(), Some(Teardown::Reclaim(_))));
+        assert_eq!(table.end_teardown(0x31), []);
+        // The first process and the refused child are left.
+        assert_eq!(end(&mut table, 0x30), []);
+        assert_eq!(table.end_refused(0x32), [observer(0x900)]);
+    }
+
     // Defect caught: a destroy of a job that leaves a create of the job in
     // progress, whose creator ended in flight, to complete after the destroy
     // answered, so the job outlives it.
@@ -1510,10 +1580,6 @@ mod tests
             taken.iter().map(|e| e.badge).collect::<Vec<_>>(),
             [0x31, 0x32]
         );
-        for entry in &taken
-        {
-            let _ = table.settle_jobs(entry);
-        }
         assert!(!table.badge_in_use(0x30));
         // The root and its other processes are not the job's.
         assert!(table.find_by_badge(LEADER).is_some_and(|e| !e.doomed));

@@ -35,10 +35,10 @@ use crate::util::{CI_CARGO_ENV, run_cmd, run_cmd_capture, step};
 pub const DEFAULT_RUNS: u64 = 200_000;
 
 /// The wall-clock cap, in seconds, of a target's run of [`DEFAULT_RUNS`]: a
-/// backstop of about two and a half times the slowest target's run in
-/// `kani-fuzz.yml`'s `fuzz` job (about 6 minutes, beside the targets that share the
-/// runner's CPUs), so a target that slows the job fails, named, in minutes
-/// instead of holding it for hours (docs/testing.md § Fuzzing).
+/// backstop above the slowest target's run in `kani-fuzz.yml`'s `fuzz` job (7
+/// to 13 minutes, by the runner, beside the targets that share its CPUs), so
+/// a target that slows the job fails, named, in minutes instead of holding it
+/// for hours (docs/testing.md § Fuzzing).
 pub const DEFAULT_CAP_SECS: u64 = 960;
 
 /// How often a run is checked for its end, its cap and Ctrl+C.

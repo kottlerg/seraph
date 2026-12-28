@@ -131,7 +131,13 @@ use core::prelude::rust_2024::*;
 ///      zero names the path an agent's creator walked to its executable
 ///      (`procmgr_labels::CREATE_UNSEALED`), which [`ProcessInfo::agent_exec`]
 ///      reads; the layout is unchanged.
-pub const PROCESS_ABI_VERSION: u32 = 31;
+/// v32: The creator gives the initial thread its IPC buffer: it names the page
+///      at [`ProcessInfo::ipc_buffer_vaddr`] to `SYS_CAP_CREATE_THREAD`, and
+///      the process registers nothing, since the kernel has no call to
+///      register one. The layout is unchanged. A process built against v31
+///      would register the page with that call, and one built against v32
+///      under a v31 creator would have no IPC buffer.
+pub const PROCESS_ABI_VERSION: u32 = 32;
 
 /// The longest [`ProcessInfo::exec_identifier`], in bytes: the bound of an
 /// app's identifier (`objsig::app::ident::IDENTIFIER_MAX`), which procmgr

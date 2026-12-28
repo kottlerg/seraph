@@ -297,8 +297,9 @@ impl IpcDelivery
 /// message, or `data_count > MSG_REGS_DATA_MAX` or `cap_count > 0` from a
 /// thread with no IPC buffer page), `InvalidAddress` (the
 /// IPC buffer page is unmapped), `InvalidState` (a cap slot is
-/// pinned by an in-flight `SYS_CAP_REVOKE`), `QuotaExceeded` (a cap's object has its
-/// reference count at its 2^30 ceiling), `NoReceiver` (no capability with the Receive
+/// pinned by an in-flight `SYS_CAP_REVOKE`, or another thread's call that carries the
+/// same Receive capability is ending its receives), `QuotaExceeded` (a cap's object has
+/// its reference count at its 2^30 ceiling), `NoReceiver` (no capability with the Receive
 /// right on the endpoint is left, at the call or while it was queued), or `Interrupted`
 /// (the call was cancelled while blocked, including by the receiver receiving again
 /// before it replied). A `data_count` above `MSG_DATA_WORDS_MAX` or a `cap_count` above
@@ -2810,8 +2811,9 @@ pub fn irq_ack(irq_cap: u64) -> Result<(), i64>
 ///
 /// # Errors
 /// Returns a negative `i64` error code: `InvalidCapability`,
-/// `InsufficientRights` (`authority` lacks Mint), `QuotaExceeded` (no free
-/// target is left), or an error of the caller's `CSpace` (`OutOfMemory`, a
+/// `InsufficientRights` (`authority` lacks Mint), `InvalidState` (a
+/// `cap_revoke` is in flight on `authority`; retry once it completes),
+/// `QuotaExceeded` (no free target is left), or an error of the caller's `CSpace` (`OutOfMemory`, a
 /// full `CSpace`).
 #[expect(
     clippy::cast_sign_loss,
@@ -3405,7 +3407,8 @@ pub fn thread_list_pages(
 /// memory, and below the top of RAM. A page the thread's mapping makes read-only, such as its text,
 /// takes the write only with `flags` = `THREAD_MEM_TEXT`, and only when the page
 /// was mapped through a cap carrying WRITE or EXECUTE and its
-/// frame is mapped nowhere else. The written bytes are visible to instruction
+/// frame is mapped nowhere else and does not carry the shared-text mark
+/// (`MAP_SHARED_TEXT`). The written bytes are visible to instruction
 /// fetch on every CPU when the call returns; another thread of the space that
 /// runs during the write may run old or new bytes, so a debugger stops the
 /// space's threads around it (`docs/fault-handling.md` § Debugging).
@@ -3428,7 +3431,7 @@ pub fn thread_list_pages(
 /// `InsufficientRights` also for a read-only page without `THREAD_MEM_TEXT`
 /// or one mapped through a Map-only cap;
 /// `InvalidState` also when a read-only page's frame is mapped more than
-/// once.
+/// once or carries the shared-text mark.
 #[inline]
 pub unsafe fn thread_write_mem(thread_cap: u64, va: u64, buf: &[u8], flags: u64)
 -> Result<(), i64>

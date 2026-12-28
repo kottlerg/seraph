@@ -116,10 +116,12 @@ impl FreeSlots
         }
     }
 
-    /// The permits: the slots free for a taker.
+    /// The permits: the slots free for a taker. Acquire, with the Release of
+    /// [`give_permits`](Self::give_permits): a reader that counts a leaf's
+    /// permits also sees the leaf published before they were given.
     pub fn permits(&self) -> usize
     {
-        self.permits.load(Ordering::Relaxed)
+        self.permits.load(Ordering::Acquire)
     }
 
     /// Take `n` permits, unless that would leave fewer than `keep`. Each

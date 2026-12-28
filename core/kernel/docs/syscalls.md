@@ -455,10 +455,12 @@ unspecified, and the returned count register's cap count is the authority.
 **Receive capabilities:** A message that carries a capability with the Receive right on an endpoint
 that a receive was made through ends the receives waiting on that endpoint, with `Interrupted`,
 before the call sends, in the caller's thread, so the server that takes the message ends none. Every
-other check of the call comes first. A receive made through the capability after that, by another
-thread of the caller and before the server takes the message, leaves the message's capabilities with
-the caller: the message is delivered with none ([ipc-design.md](../../../docs/ipc-design.md) §
-Endpoints).
+other check of the call comes first, that the called endpoint has a receiver included, so a refused
+call has ended no receive, but for one: when the last Receive capability of the called endpoint goes
+while the call ends the receives, the call returns `NoReceiver` with the receives ended. A receive
+made through the capability after that, by another thread of the caller and before the server takes
+the message, leaves the message's capabilities with the caller: the message is delivered with none
+([ipc-design.md](../../../docs/ipc-design.md) § Endpoints).
 
 **Data words:** A message of at most `MSG_REGS_DATA_MAX` (6) data words travels in the
 message registers (§ Calling Convention): the kernel reads the caller's words from MR0 onward and
@@ -1463,10 +1465,11 @@ normally when a different thread later releases it), and a slot with a
 Capabilities derived from the deleted slot are re-linked under its own derivation parent, so
 they stay revocable from above, at a cost that does not depend on their number (see
 [capability-internals.md](capability-internals.md) § Structure). A
-concurrent delete or move of the same slot that frees it first makes this call return 0 (the
-generation no longer matches; nothing is released).
+concurrent delete or move of the same slot that frees it first makes this call return 0 while the
+slot is still empty, and `InvalidCapability` once another capability has taken it, the handle's
+generation then being stale. Neither releases anything.
 
-**Errors:** `InvalidCapability`; `InvalidState` (per above).
+**Errors:** `InvalidCapability` (a stale handle included, per above); `InvalidState` (per above).
 
 ---
 
@@ -2332,7 +2335,8 @@ The call succeeds whatever the thread's state, and does not report how the chang
 - A thread that blocks, or otherwise leaves its CPU, before that return keeps what is left of its
   time slice, one quantum of its old level at most, which is never more than 20 timer ticks; so does
   a server it lends that time to by a call. Every later slice is the new level's.
-- A blocked, stopped or not yet started thread takes the level when it next becomes ready.
+- A blocked, stopped or not yet started thread takes the level when it next becomes ready. Time a
+  blocked thread has lent to a server by a call comes back to it as at most the new level's quantum.
 - An exited thread is left as it is.
 
 [scheduler.md § Changing a Thread's Priority](scheduler.md#changing-a-threads-priority) states the

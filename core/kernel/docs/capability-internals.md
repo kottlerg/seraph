@@ -872,7 +872,9 @@ its ordering against the endpoint):
   caller's thread, once every other check of the call has passed: it bars each such capability, ends
   the receives that wait on the endpoint (`interrupt_receives`), and clears both bits in one step. A
   capability that another call has barred refuses the call with `InvalidState`, and a refused call
-  has interrupted no thread.
+  has interrupted no thread, with one exception: the call reads whether the called endpoint has a
+  receiver before it bars, and when the last one goes during the drain, the call returns
+  `NoReceiver` with the receives ended.
 - The transfer of a call's message, which can run in the receiving server's thread, bars each
   Receive capability of the message under the derivation lock. One that was used again since the
   call, or that another call has barred, refuses the message's capabilities to their caller, which
@@ -933,7 +935,7 @@ Per-type vocabularies (bit positions within each type's own space):
 
 ```text
 Memory        MAP=0  WRITE=1  EXECUTE=2  RETYPE=3  PHYS=4
-AddressSpace  MAP=0  READ=1   CONTROL=2  HOLD=3
+AddressSpace  MAP=0  CONTROL=2  HOLD=3 (bit 1 unassigned)
 Endpoint      SEND=0 RECEIVE=1 GRANT=2 IDENTIFY=3
 Notification  NOTIFY=0 WAIT=1
 EventQueue    POST=0 RECV=1
@@ -976,10 +978,11 @@ pub struct KernelObjectHeader
 {
     ref_count: AtomicU32,
     obj_type: ObjectType,
-    /// The high 24 bits of the dealloc-cascade link while the object is
-    /// queued on one (its low 32 bits sit in `ref_count`, then 0; an
-    /// `AddressSpace` keeps its link in its wrapper instead); zero at every
-    /// other time.
+    /// The high 24 bits of the link while the object is queued on a dealloc
+    /// cascade or for the reaper (its low 32 bits sit in `ref_count`, whose
+    /// count is then 0); zero at every other time. An `AddressSpace`, a
+    /// `CSpace`, a `Thread` and an `Endpoint` keep the link in their wrapper's
+    /// `deferred_next` instead, and neither field ever holds one of theirs.
     cascade_link_hi: [u8; 3],
     /// The Memory object this object's bytes were retyped from.
     ancestor: AtomicPtr<KernelObjectHeader>,
@@ -990,9 +993,9 @@ When a slot is cleared (for example by deletion, revocation, or the teardown of 
 it) or a kernel-internal owner releases its reference, the reference count is decremented. When it
 reaches zero, the object's bytes are returned to the Memory object it was retyped from
 (`retype_free`). Apart from a never-published body that a failed memory split or a failed
-`SYS_CAP_CREATE` or `SYS_CAP_CREATE_THREAD` insert rolls back at its initial count, this is the only
-mechanism by
-which kernel objects are freed — there is no explicit "destroy" syscall (see
+`SYS_CAP_CREATE_THREAD` insert rolls back at its initial count, this is the only mechanism by which
+kernel objects are freed: a failed `SYS_CAP_CREATE` insert drops the creator's reference and then
+frees the object like any other — there is no explicit "destroy" syscall (see
 [docs/capability-model.md](../../../docs/capability-model.md) § Auto-reclaim). A holder reads
 whether the count holds anything beyond its own slot with `SYS_CAP_INFO`'s `CAP_INFO_SOLE_REFERENCE`
 ([syscalls.md](syscalls.md#sys_cap_info-36) § `SYS_CAP_INFO`).

@@ -1225,7 +1225,7 @@ fn line_after(query: u64, line: &[u8], after_us: u64) -> Result<u64, Option<Stri
 }
 
 /// Whether `needle` occurs in `haystack`.
-fn contains(haystack: &[u8], needle: &[u8]) -> bool
+pub(super) fn contains(haystack: &[u8], needle: &[u8]) -> bool
 {
     haystack.windows(needle.len()).any(|w| w == needle)
 }

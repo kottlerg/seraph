@@ -340,8 +340,8 @@ impl NewObject
     }
 
     /// Construct the object in the carved bytes, complete and with a
-    /// reference count of 1, so its teardown (`cap::object::dealloc_object`)
-    /// undoes it.
+    /// reference count of 1, the creator's: dropping that reference and tearing
+    /// the object down (`cap::object::dealloc_object`) undoes it.
     ///
     /// # Errors
     /// `OutOfMemory` when a kernel table the object needs is full; nothing is
@@ -456,8 +456,17 @@ pub fn sys_cap_create(tf: UserFrame) -> Result<u64, SyscallError>
     };
     if inserted.is_err()
     {
-        // SAFETY: a complete object at its first reference that no slot names;
-        // syscall context with interrupts disabled and no lock held.
+        // The creator's reference, which no slot took over. It is dropped
+        // before the teardown, since an object the teardown leaves to the
+        // reaper must have none (`dealloc_object`).
+        // SAFETY: the object built above, live by that reference.
+        let left = unsafe { object.as_ref() }.dec_ref();
+        debug_assert_eq!(left, 0, "a failed create's object is referenced");
+        // Torn down here and not released with `release_ref`, which leaves a
+        // large object to the reaper: the call then returns with the bytes back
+        // in the region.
+        // SAFETY: a complete object with no reference left; syscall context
+        // with interrupts disabled and no lock held.
         unsafe { crate::cap::object::dealloc_object(object) };
     }
     inserted
@@ -670,7 +679,8 @@ unsafe fn zero_event_queue_ring(
 /// reachable.
 ///
 /// # Safety
-/// As for [`NewObject::build`].
+/// As for [`NewObject::build`], and `capacity` and `observers` are at most
+/// `EVENT_QUEUE_MAX_CAPACITY`, which [`NewObject::from_args`] checks.
 #[cfg(not(test))]
 unsafe fn build_event_queue(
     carve: &Carve,
@@ -685,7 +695,8 @@ unsafe fn build_event_queue(
     let wrapper = carve.field::<EventQueueObject>(0);
     let state = carve.field::<EventQueueState>(core::mem::size_of::<EventQueueObject>() as u64);
     let ring = carve.field::<EventEntry>(EVENT_QUEUE_RING_OFFSET);
-    // `capacity` is at most EVENT_QUEUE_MAX_CAPACITY, so the sum is exact.
+    // `capacity` is at most EVENT_QUEUE_MAX_CAPACITY (contract), so the sum is
+    // exact.
     let ring_len = (capacity as usize).saturating_add(1);
     let nodes = carve.field::<ObserverNode>(event_queue_observer_offset(u64::from(capacity)));
 

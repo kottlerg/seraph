@@ -199,8 +199,8 @@ pub struct PerCpuScheduler
     /// The thread a home pass, a pull that keeps a pass, or a tick that finds a tail
     /// thread due, or a passed one waiting past the running thread's quantum, asks
     /// this CPU to displace, or null: `current` as the link or the tick found it
-    /// under `lock`, cleared under `lock` when `schedule()` selects another thread
-    /// (§ Wake Preemption).
+    /// under `lock`, cleared under `lock` when `schedule()` selects another thread,
+    /// or the same one from a link that paid the request (§ Wake Preemption).
     displace: AtomicPtr<ThreadControlBlock>,
 
     /// The fair clock: the ticks that found a fair thread running on this CPU, by
@@ -209,10 +209,14 @@ pub struct PerCpuScheduler
 
     /// The thread the last dispatch took from the fair queue's tail, or null: written
     /// by every dispatch under `lock`, and cleared where a thread becomes `current` with
-    /// no dequeue and where a level above the recorded one is recorded, so it names
-    /// `current` exactly when `current` was taken from the tail, runs a turn of its own,
-    /// and no record since its dispatch has put its level above the level recorded before.
+    /// no dequeue, so it names `current` exactly when `current` was taken from the tail,
+    /// whatever its level since. A hand-back returns the thread there.
     tail_pick: AtomicPtr<ThreadControlBlock>,
+
+    /// Whether the thread `tail_pick` names was raised since its dispatch: set under
+    /// `lock` by the raise, on any CPU (`end_tail_exemption`), and cleared by the next
+    /// dispatch from the tail. A due tail thread displaces a raised one.
+    pick_raised: AtomicBool,
 }
 
 struct RunQueue
@@ -306,10 +310,10 @@ due:
   slice (§ Timer-Driven Preemption), unless a dispatch took it from the tail (`tail_pick`) and it
   ran the tick on a turn or slice of its own, which its slice bounds at the level the threads behind
   it counted; a thread passed ahead of the tail, one whose tick was charged to a caller's turn
-  (`TickCharge::Callers`), which no slice of its own bounds, and one raised since the dispatch,
-  which the threads behind it counted at its lower level (§ Changing a Thread's Priority), are
-  displaced. The last tick of a caller's turn displaces as the others do: a server whose callers
-  each lend it one tick runs one of their turns out at every tick.
+  (`TickCharge::Callers`), which no slice of its own bounds, and one raised since the dispatch
+  (`pick_raised`), which the threads behind it counted at its lower level (§ Changing a Thread's
+  Priority), are displaced. The last tick of a caller's turn displaces as the others do: a server
+  whose callers each lend it one tick runs one of their turns out at every tick.
 
 **The count of ticks run.** A thread that serves callers runs on their turns, which its slice does
 not bound, so a server that finds a request queued at each reply could run on past any quantum. Each
@@ -345,12 +349,14 @@ one it links, which leaves the queue before it, and appends that one. A dispatch
 its thread out of the chain when it leads it. A thread taken from the tail that a deferred dispatch
 hands back before it runs (§ Wake Preemption) returns to where it stood, first at the tail, with its
 due point (`PerCpuScheduler::enqueue_handed_back`): first in the chain when it is due before the
-chain's first, and outside it otherwise, the first then holding it due as early. A thread that gave
-way is never handed back: its own CPU linked it as it left, and saved its registers before the next
-dispatch. A removal out of order (a pull, a hold, a change of level or of affinity) of a chain
-thread passes its due point and its place in the chain to the thread of its part right ahead of it
-when that thread is outside the chain, a thread the removed one had dropped: the threads it held due
-stay due as early, and the chain's first stays the least due point of the part.
+chain's first, and outside it otherwise, the first then holding it due as early. One whose level
+changed in between links at the tail of its new level's queue instead, as the change moves a queued
+thread. A thread that gave way is never handed back: its own CPU linked it as it left, and saved its
+registers before the next dispatch. A removal out of order (a pull, a hold, a change of level or of
+affinity) of a chain thread passes its due point and its place in the chain to the thread of its
+part right ahead of it when that thread is outside the chain, a thread the removed one had dropped:
+the threads it held due stay due as early, and the chain's first stays the least due point of the
+part.
 
 **The bound.** Three waits are bounded, each in fair ticks of the CPU, to which the RT work there
 adds its own time. The bounds are reasoned from the rules above, and the model of § The Fair Class
@@ -449,8 +455,14 @@ nothing.
 step, as a fresh link at that level, posting `PREEMPT` when it now outranks the running thread, and
 its CPU is woken as after a link. A blocked, stopped or not yet started thread takes the level at
 its next link, which reads it under the `sched_lock`; so does a `Ready` thread that a dispatch has
-just taken off its queue, at that dispatch's flip. A thread that no CPU has as `current` and whose
-registers are saved has its slice and its own turn cut to the new level's quantum with the change.
+just taken off its queue, at that dispatch's flip, or, when the dispatch hands it back instead, at a
+link at the tail of its new level's queue. A thread that no CPU has as `current` and whose registers
+are saved has its slice and its own turn cut to the new level's quantum with the change. A turn it
+has lent to a server is out of the change's reach, and is cut as it comes back, by the reply or by a
+claim that ends the call (`sched::turn::give_ticks`): to the quantum of the level its owner has
+then, and to nothing outside the fair class. The level's write and the turn's return are each
+followed by a read of the other, all sequentially consistent, so a change that meets the return
+leaves no turn uncut.
 
 **A thread a CPU runs, or is switching out.** Its CPU cuts the slice and the turn and records the
 level it runs at (`current_level`), at its next return to user mode: the call posts
@@ -474,7 +486,7 @@ it lends to a server, which its next ticks use up. Every later slice and turn is
 counts it, waits longer by at most one quantum of the old level for each thread there that left its
 CPU uncut, and by at most one quantum of the new level for a running thread that is raised within
 the class or lowered into it. A raise also ends the exemption of a thread its CPU took from the tail
-(`end_tail_pick`), so a due tail thread displaces it at its next tick.
+(`end_tail_exemption`), so a due tail thread displaces it at its next tick.
 
 ### Selection
 
@@ -1602,8 +1614,7 @@ thread (`request_displacement`), as a home pass does, in two cases:
   gave way and is due (§ Run Queue Structure, "The count of ticks run");
 - a thread at the tail of the fair queue is due (§ Run Queue Structure, "The due point"), unless a
   dispatch took the running thread from the tail, the tick was charged to a turn or slice of its own
-  rather than to a caller's turn, and no record since that dispatch has put its level above the
-  level recorded before it.
+  rather than to a caller's turn, and the thread has not been raised since that dispatch.
 
 The decision at the interrupt's return to user mode links the thread into the front segment, keeping
 its turn and the rest of its slice, and the waiting thread runs. An expired slice requeues the
@@ -1786,20 +1797,27 @@ does not wait behind it once the RT work is done. In both branches a slice the r
 comes first: the decision takes the debt with the request and calls `schedule(Requeue::Always)`,
 which links the thread at its queue's tail, as the expiry the tick deferred would have (§
 Kernel-Mode Preemption Points). The request is never applied to an RT thread or to a thread other
-than the one it names: `schedule()` clears it under the same lock where it makes another thread
-current, so a request names the running thread or none. A thread that `schedule()` made current and
-hands back before it runs (a deferred dispatch, whose registers another CPU has not yet saved)
-returns to where it stood, keeping its turn: to the head, or, taken from the tail of the fair queue,
-to the first place there with its due point (§ Run Queue Structure). The claim is undone, and a
-request made since that names the thread is dropped with it: the thread has run nothing, so a caller
-passed home meanwhile waits behind it when it was itself passed or is due, and goes ahead of it
-otherwise, as if no claim had been made. A home pass that finds the caller still the thread its CPU
-runs, the reply having come inside the caller's block window, links it at the head and makes no
-request: the CPU's `schedule()` re-selects it, as it would have run on had it not blocked, and the
-thread a displacement would name is the caller itself. A decision that the boot transient or a
-preemption-disabled window declines keeps the request and posts `PREEMPT` again. A caller-sized
-syscall ends its call between batches for a request as it does for an outranking thread
-(`syscall::long_call::stops_after_batch`).
+than the one it names: `schedule()` clears it under the same lock where it selects another thread,
+so a request names the running thread or none. A selection of the same thread
+(`sched::fair::settle_reselected`) clears it when the link the thread was taken from put it behind
+the threads it owed the CPU to (a requeue at the tail or a displacement, or the tail link of a wake
+inside its block window), which pays the request, and keeps it for the next return to user mode when
+the thread was linked at the head (a preemption's requeue, or a home pass inside the block window),
+which pays nothing. The debt of an expired slice is cleared or kept with it, and what is kept posts
+`PREEMPT` again, since the return whose work made the selection may have taken the bit. A thread
+that `schedule()` made current and hands back before it runs (a deferred dispatch, whose registers
+another CPU has not yet saved) returns to where it stood, keeping its turn: to the head, or, taken
+from the tail of the fair queue, to the first place there with its due point, unless its level
+changed since the claim (§ Run Queue Structure). The claim is undone, and a request made since that
+names the thread is dropped with it: the thread has run nothing, so a caller passed home meanwhile
+waits behind it when it was itself passed or is due, and goes ahead of it otherwise, as if no claim
+had been made. A home pass that finds the caller still the thread its CPU runs, the reply having
+come inside the caller's block window, links it at the head and makes no request: the CPU's
+`schedule()` re-selects it, as it would have run on had it not blocked, a request made before it
+still standing, and the thread a displacement would name is the caller itself. A decision that the
+boot transient or a preemption-disabled window declines keeps the request and posts `PREEMPT` again.
+A caller-sized syscall ends its call between batches for a request as it does for an outranking
+thread (`syscall::long_call::stops_after_batch`).
 
 **Latency bound.** A cross-CPU wake of an RT thread onto a CPU whose running thread it outranks runs
 within the waker's release of the thread's `sched_lock` and of the target's run-queue lock, the wake
@@ -1953,17 +1971,18 @@ reads the debt at its next test between two batches and ends its entry there as 
 pieces; the thread makes the rest of the call when it runs again ([syscalls.md](syscalls.md) §
 Continued Syscalls). A thread of the running thread's queue queued at the expiry therefore runs when
 the running thread next returns to user mode, inside a caller-sized syscall at most one batch after
-the expiry; one linked just after an expiry waits for the next expiry. `set_running` clears the debt
-wherever the CPU makes a thread current, and taking it clears it too, so it names the running thread
-or none. A queued thread that outranks the running one is decided at its next return to user mode (§
-Wake Preemption), and only there. A tick that finds the thread marked to leave likewise deschedules
-nothing there, and deschedules it at the first later tick with preemption enabled, or at the return
-of a caller-sized syscall that reads the mark between two batches. Kernel-mode preemption therefore
-happens only at a slice-expiry or marked-thread tick with preemption enabled, and in the reaper, a
-kernel thread that has no return to user mode and makes that return's decision at each interrupt
-window of a teardown ([scheduling-internals.md](scheduling-internals.md) § Reaper Thread). The
-model, the spinlock hold-time bound, and lock ordering are specified in [scheduling-internals.md §
-Lock Hierarchy](scheduling-internals.md#lock-hierarchy) (its numbered ordering rules and the "Lock
+the expiry; one linked just after an expiry waits for the next expiry. A selection of another thread
+clears the debt, as one of the same thread does from a link that paid it (§ Wake Preemption), and
+taking it clears it too, so it names the running thread or none. A queued thread that outranks the
+running one is decided at its next return to user mode (§ Wake Preemption), and only there. A tick
+that finds the thread marked to leave likewise deschedules nothing there, and deschedules it at the
+first later tick with preemption enabled, or at the return of a caller-sized syscall that reads the
+mark between two batches. Kernel-mode preemption therefore happens only at a slice-expiry or
+marked-thread tick with preemption enabled, and in the reaper, a kernel thread that has no return to
+user mode and makes that return's decision at each interrupt window of a teardown
+([scheduling-internals.md](scheduling-internals.md) § Reaper Thread). The model, the spinlock
+hold-time bound, and lock ordering are specified in [scheduling-internals.md § Lock
+Hierarchy](scheduling-internals.md#lock-hierarchy) (its numbered ordering rules and the "Lock
 primitive" and "Bare spin locks" paragraphs).
 
 ---
@@ -1978,14 +1997,14 @@ it is.
 **State.** Of each CPU: the passes, the threads that gave way and the tail, each in order, and the
 due point of each thread of the last two; the fair clock; the running thread, its recorded level,
 whether a dispatch took it from the tail and its slice still bounds it as the queue counted it
-(`tail_pick`), and whether a level change is posted there; and two debts of the running thread, a
-displacement requested and an expired slice owed. Of each thread: its level, its hard affinity, the
-ticks of its slice, the fair ticks it has run since the threads queued on its CPU last went ahead of
-it, its turn (its ticks, the caller it belongs to when it is a caller's, and whether that caller
-took it back spent), and its place: linked on a CPU, running on one, waiting in a receive, queued on
-a server's endpoint, waiting for a reply, blocked outside IPC, or gone. RT threads take part in the
-model only as what runs ahead of the class. The kernel holds this state in `PerCpuScheduler` and the
-`ThreadControlBlock`.
+(`tail_pick`, `pick_raised`), and whether a level change is posted there; and two debts of the
+running thread, a displacement requested and an expired slice owed. Of each thread: its level, its
+hard affinity, the ticks of its slice, the fair ticks it has run since the threads queued on its CPU
+last went ahead of it, its turn (its ticks, the caller it belongs to when it is a caller's, and
+whether that caller took it back spent), and its place: linked on a CPU, running on one, waiting in
+a receive, queued on a server's endpoint, waiting for a reply, blocked outside IPC, or gone. RT
+threads take part in the model only as what runs ahead of the class. The kernel holds this state in
+`PerCpuScheduler` and the `ThreadControlBlock`.
 
 **Events.** Each is one step of the kernel under the locks its section names.
 
@@ -1998,8 +2017,8 @@ model only as what runs ahead of the class. The kernel holds this state in `PerC
 | A call ended from the caller's side | Hands the turn back, then claims the reply binding | § Time Slice Policy |
 | A tick | Charges the running thread's turn, else its slice; advances the clock and the thread's count of ticks run; requests a displacement when the tail is due, or when the thread has run its quantum and a passed one waits | § Timer-Driven Preemption |
 | A return to user mode | Pays an owed expiry at the tail or a displacement in the segment, or sends an outranked thread to the head | § Wake Preemption |
-| A dispatch | Takes the first tail thread when the tail is due, else the head; a deferred one hands it back where it stood | § Selection, § Wake Preemption |
-| A level change | Moves a queued thread to its new level's tail and cuts what a thread on no CPU holds; a running one is cut, and its level recorded, at its CPU's next return to user mode | § Changing a Thread's Priority |
+| A dispatch | Takes the first tail thread when the tail is due, else the head; a deferred one hands it back where it stood, or, its level changed, to the tail | § Selection, § Wake Preemption |
+| A level change | Moves a queued thread to its new level's tail and cuts what a thread on no CPU holds, a turn it has lent as that comes back; a running one is cut, and its level recorded, at its CPU's next return to user mode | § Changing a Thread's Priority |
 | A pull | Moves a queued thread to another CPU, a passed one into the segment there, where it displaces | § Load Balancing |
 | An exit | Takes the thread out, and hands back the turn it holds | § Time Slice Policy |
 

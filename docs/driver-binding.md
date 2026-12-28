@@ -430,10 +430,13 @@ at `BIND_DRIVERS`, and for a hot-added device:
 replies at once and its control thread runs a drivers-directory pass over it against the records
 still unbound, through that directory's signed index and under the declaration bounds of the
 `SET_DRIVERS_DIR` pass (§ Driver Declarations), and settles the drivers
-it binds within the production settle bound. A pass binds a record at most once a boot, and none
-binds it again once its driver is withdrawn; only devmgr's restart of a served driver that died and
-its retry of a start whose read or create procmgr refused start that driver again on the record,
-which stays bound ([Create retry](../services/devmgr/docs/responsibilities.md#create-retry)).
+it binds under the production settle bound. A pass binds a record at most once for the function
+that holds it, and none binds it again once that function's driver is withdrawn, until a hotplug
+arrival at the function's address takes the record over, which a pass may then bind again. So a
+second request over the same directory binds nothing unless a function has arrived since. Only
+devmgr's restart of a served driver that died and its retry of a start whose read or create procmgr
+refused start that driver again on the record, which stays bound
+([Create retry](../services/devmgr/docs/responsibilities.md#create-retry)).
 
 Each bind pass is one settle batch: the IOMMU pass, the boot pass over boot-module drivers,
 the pass at `SET_DRIVERS_DIR`, one pass per `BIND_DRIVERS`, and a hotplug pass. Withdrawing a

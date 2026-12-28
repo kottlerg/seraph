@@ -225,7 +225,9 @@ mapping made through them
   § Capability Syscalls).
 
 A capability revoked before the hold is mapped, and one whose region already holds a kernel
-object, cannot be mapped there, and `DMA_MAP` refuses it (`INVALID_REQUEST`). devmgr unmaps the
+object, cannot be mapped there, and `DMA_MAP` refuses it (`INVALID_REQUEST`). One revoked after
+that, before the IOMMU driver takes it, is refused the same way and undone like any refused map: the
+driver never had it, so no instance of the driver is ended for it. devmgr unmaps the
 hold, and then deletes its capability, only once the device can no longer reach the frames: after
 the IOMMU `UNMAP` for a confined device, once the table no longer holds the mapping for an
 unconfined one, and at a withdrawal on the terms below. A hold whose device may still reach the
@@ -546,8 +548,10 @@ interrupt files and mappings.
 independent of the control thread, which may be blocked in a call to the dead instance. It marks the
 IOMMU client restarting and answers every call queued on the dead instance's endpoint with an error
 for the rest of the boot. While the driver restarts, the DMA thread's `DMA_MAP` and `DMA_UNMAP` wait
-for it, up to two settle bounds and one answer bound (a settle the control thread may be in, the new
-instance's, and the replay), and the fault-log thread's take fails. A DMA-thread call that fails
+until an instance serves again or the driver has failed, and the fault-log thread's take fails. That
+wait has no bound of its own: the control thread, which may first finish a bind pass and its settle,
+waits for no call of the DMA thread's, and each of its steps (a file read, a driver's bootstrap
+rounds, a settle, the replay) ends at a bound. A DMA-thread call that fails
 with `HARDWARE_TIMEOUT` while its instance still reads as serving waits up to `DEATH_REPORT_WAIT` (1
 s) for the watch to report that instance's death, since the call can end before the watch receives
 the death post, and only then decides whether the failure is the call's outcome or the call is made
@@ -883,7 +887,9 @@ devmgr serves any driver it spawns, the platform drivers (serial, framebuffer, a
 only once it has reported its device set up (`devmgr_labels::DRIVER_READY`). A driver that dies
 first, its device setup failed, or that neither reports nor dies within devmgr's settle bound
 (`SETTLE_TIMEOUT`, 10 s: twice the VirtIO reset timeout, the longest bounded wait of a driver's
-setup) is withdrawn and never served; one still pending at the bound is destroyed. devmgr waits
+setup) is withdrawn and never served; one still pending at the bound is destroyed. The time devmgr
+spends in the settle withdrawing another batch's driver that died does not count, and a report
+queued by the bound is taken. devmgr waits
 for every driver of a batch to report, die, or overrun the bound before it serves that batch's
 classes (devmgr's
 [responsibilities.md § Responsibilities](../services/devmgr/docs/responsibilities.md#responsibilities)

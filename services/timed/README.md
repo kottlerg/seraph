@@ -11,8 +11,9 @@ clock, then serves
 `std::time::SystemTime::now()` resolves through this service (via `SystemTime`'s PAL in
 `runtime/ruststd`), by the capability `timed` a session's leader and every process its view service
 installs hold by name (`process_abi::TIMED_NAME`), and through the service registry when no name
-holds it, outside a session's tree. logd calls it once at start, through slot 6 of its `log_sink`
-round, for the wall time its sinks show ([logd sinks](../logd/docs/sinks.md) § Wall time).
+holds it, outside a session's tree. logd calls it at start, through slot 6 of its `log_sink` round,
+and again while it answers that it has no wall clock, for the wall time its sinks show ([logd
+sinks](../logd/docs/sinks.md) § Wall time).
 
 ---
 
@@ -23,6 +24,7 @@ timed/
 ├── Cargo.toml
 ├── README.md
 └── src/
+    ├── lib.rs             # The wall clock while the RTC is resolved and after; host-tested
     └── main.rs            # Service entry, RTC resolve, event loop
 ```
 
@@ -44,7 +46,7 @@ for procmgr's `LIST_PROCESSES`):
 | `caps[1]` | `devmgr.class.rtc`: the `rtc` class SEND |
 
 No other caps are needed; the class SEND is used once, to resolve the class's
-first live driver (`ipc::first_device_from_within`), which passes an ordinal devmgr answers
+first live driver (`ipc::first_device_from`), which passes an ordinal devmgr answers
 `WITHDRAWN`. devmgr serves a restarted driver at the class's next ordinal
 ([Driver Restart](../devmgr/docs/responsibilities.md#driver-restart)), so a
 timed started after an RTC driver restart finds the new instance there.
@@ -66,28 +68,31 @@ whatever its rights, with no data word and no cap. Any other request is refused 
   at request time. `offset` is fixed at startup; future NTP discipline
   will update it in place without any client-side change.
 
-If `QUERY_DEVICE` resolution or the read of the clock failed at startup, or either ran out of its
-bound (§ Startup Sequence), timed logs it, enters a degraded state and replies
-`timed_errors::WALL_CLOCK_UNAVAILABLE` to every `GET_WALL_TIME`.
+While devmgr has not answered the `QUERY_DEVICE` resolution, timed replies
+`timed_errors::WALL_CLOCK_UNAVAILABLE` to a `GET_WALL_TIME`; the first one after the clock is
+resolved, however late, has the time. If the resolution or the read of the clock failed, or the read
+ran out of its bound (§ Startup Sequence), timed logs it and gives that reply to every request until
+its next start.
 
 ---
 
 ## Startup Sequence
 
 1. Pull the service endpoint and `rtc` class SEND via the
-   spawner's bootstrap round.
-2. `devmgr.QUERY_DEVICE` from ordinal 0, past each `WITHDRAWN` ordinal
-   (`ipc::first_device_from_within`) → `READ_AUTHORITY`-badged SEND on the per-board RTC
-   driver bound by devmgr. A query that finds no driver waits for devmgr's drivers-directory pass
-   and its settle, so the whole walk is given `RTC_RESOLVE_BOUND` (60 s).
+   spawner's bootstrap round, and start the thread that takes steps 2 to 5.
+2. `devmgr.QUERY_DEVICE` from ordinal 0, past each `WITHDRAWN` ordinal (`ipc::first_device_from`) →
+   `READ_AUTHORITY`-badged SEND on the per-board RTC driver bound by devmgr. A query that finds no
+   driver waits for devmgr's drivers-directory job, which reads each driver's image from the disk
+   and so has no fixed length. The calls have no bound.
 3. `rtc_driver.RTC_GET_EPOCH_TIME` → `rtc_us` (Unix-epoch us), within `RTC_READ_TIMEOUT_MS` (5 s).
    A reply that is not one time and nothing else is a failed read, its capabilities deleted
    (`ipc::reply::take`).
 4. Bracket the RTC read with two `system_info(ElapsedUs)` samples; `kernel_us` is their
    midpoint.
 5. `offset = rtc_us.wrapping_sub(kernel_us)`.
-6. Enter the service loop, whatever steps 2 to 5 gave: neither devmgr nor the RTC driver can keep
-   timed from serving.
+6. Meanwhile the main thread waits for the offset, at most `CLOCK_WAIT` (60 s), so a client that
+   asks early in a healthy boot has the time and not a refusal. It then enters the service loop,
+   whatever the thread gave: neither devmgr nor the RTC driver can keep timed from serving.
 
 The offset uses wrapping arithmetic so the same `offset + elapsed`
 formula serves every request without branching on whether `rtc_us`

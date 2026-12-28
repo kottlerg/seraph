@@ -34,7 +34,7 @@ The shape mirrors the README's "Bootstrap caps" table:
 | 3 | the `serial` class `SEND`, derived from the `devmgr.class.serial` publication (resolves the serial driver via `QUERY_DEVICE`) |
 | 4 | the `framebuffer` class `SEND`, derived from the `devmgr.class.framebuffer` publication (resolves the framebuffer driver via `QUERY_DEVICE`) |
 | 5 | a `KernelLog` cap carrying `Read`, derived with `RIGHTS_KLOG_READ` from the `KernelLog` source svcmgr holds (reads the kernel's console lines; [`handover-protocol.md`](handover-protocol.md) § Kernel log); absent when svcmgr holds none |
-| 6 | the `timed` `SEND`, derived from the `timed` publication (reads the wall clock once; [`sinks.md`](sinks.md) § Wall time); absent when no recipe provides `timed` |
+| 6 | the `timed` `SEND`, derived from the `timed` publication (reads the wall clock; [`sinks.md`](sinks.md) § Wall time); absent when no recipe provides `timed` |
 | 7 | a signal-only copy of svcmgr's log-sink open Notification (signalled with one `logd_codec::sink_open` bit per step of logd's start: `OWNER_STARTED`, `CONSOLE_WRITERS_OPEN` and `GATE_OPEN`; [`handover-protocol.md`](handover-protocol.md) § Startup ordering); absent when svcmgr has none |
 | 8 | a `Memory` cap carrying Map and Write over the persistent-store region, derived with `RIGHTS_MEM_MAP_RW` from the persistent-store source init endows svcmgr (logd keeps its ring there; [`sinks.md`](sinks.md) § Persistent store); absent when the boot has no region |
 
@@ -53,12 +53,12 @@ the serial driver's write endpoint and, when a framebuffer driver is present, `c
 framebuffer driver's, on its main thread, which resolves a driver again only when devmgr signals
 that class's watch; `cap[1]` is deleted after the handover release. logd keeps `cap[5]` for its
 lifetime and reads the kernel log through it. A helper thread calls `timed_labels::GET_WALL_TIME`
-once through `cap[6]`, then deletes it. logd signals `cap[7]` at each step of its start:
-`OWNER_STARTED` once its owner thread has started, `CONSOLE_WRITERS_OPEN`
-once its console writers are open (after the handover, or at once on a restart with no handover
-source), and `GATE_OPEN` once its owner's gate is open. It deletes the cap after `GATE_OPEN`.
-logd maps the region of `cap[8]` at its start and keeps the mapping and the cap for its
-lifetime.
+through `cap[6]`, again a minute after each `WALL_CLOCK_UNAVAILABLE` and at most
+`WALL_CLOCK_RETRIES` (10) times, and deletes it after the last answer. logd signals `cap[7]` at each
+step of its start: `OWNER_STARTED` once its owner thread has started, `CONSOLE_WRITERS_OPEN` once
+its console writers are open (after the handover, or at once on a restart with no handover source),
+and `GATE_OPEN` once its owner's gate is open. It deletes the cap after `GATE_OPEN`. logd maps the
+region of `cap[8]` at its start and keeps the mapping and the cap for its lifetime.
 
 ## Endpoint
 

@@ -158,7 +158,7 @@ struct BootCaps
     /// writing its lines itself.
     kernel_log: u64,
     /// The SEND of the `timed` publication, through which logd reads the
-    /// wall clock once ([`read_wall_clock`]). Zero leaves the boot wall
+    /// wall clock ([`read_wall_clock`]). Zero leaves the boot wall
     /// offset unknown.
     timed: u64,
     /// A signal-only Notification svcmgr waits on, which logd signals at each
@@ -3019,19 +3019,42 @@ fn start_wall_clock_reader(timed: u64)
     }
 }
 
-/// Read the wall clock once through `timed` (`timed_labels::GET_WALL_TIME`,
+/// How often logd asks timed again after a `WALL_CLOCK_UNAVAILABLE`, and the
+/// pause before each: a clock that devmgr is slow to serve comes to timed
+/// after it has answered so, and a board without one never has it.
+const WALL_CLOCK_RETRIES: u32 = 10;
+const WALL_CLOCK_RETRY_PAUSE: Duration = Duration::from_secs(60);
+
+/// Read the wall clock through `timed` (`timed_labels::GET_WALL_TIME`,
 /// with no bound), store the boot wall offset, and retain the notice that
 /// names the wall time and its uptime; `WALL_CLOCK_UNAVAILABLE` leaves the
-/// offset unknown and is retained at notice too. Its own thread: timed's log
+/// offset unknown, is retained at notice the first time, and is asked again
+/// at most [`WALL_CLOCK_RETRIES`] times. Its own thread: timed's log
 /// calls are served by the owner thread, which waits on no call of logd's,
 /// so the call cannot deadlock (`services/logd/docs/sinks.md` § Wall time).
 fn read_wall_clock(timed: u64)
 {
     let ipc_buf = emit_ipc_buf();
     let msg = IpcMessage::new(ipc::timed_labels::GET_WALL_TIME);
-    // SAFETY: ipc_buf is this thread's registered IPC buffer.
-    let reply = capless(unsafe { ipc::ipc_call(timed, &msg, ipc_buf) });
-    let uptime = elapsed_us();
+    let mut retries = 0;
+    let (reply, uptime) = loop
+    {
+        // SAFETY: ipc_buf is this thread's registered IPC buffer.
+        let reply = capless(unsafe { ipc::ipc_call(timed, &msg, ipc_buf) });
+        let uptime = elapsed_us();
+        let absent =
+            matches!(&reply, Ok(r) if r.label == ipc::timed_errors::WALL_CLOCK_UNAVAILABLE);
+        if !absent || retries == WALL_CLOCK_RETRIES
+        {
+            break (reply, uptime);
+        }
+        if retries == 0
+        {
+            retain_own(LEVEL_NOTICE, b"wall clock unavailable");
+        }
+        retries = retries.saturating_add(1);
+        std::thread::sleep(WALL_CLOCK_RETRY_PAUSE);
+    };
     let _ = syscall::cap_delete(timed);
     let mut buf = SerialFmt::new();
     match reply
@@ -3043,10 +3066,9 @@ fn read_wall_clock(timed: u64)
             let text = logd_codec::wall::wall_clock_text(wall, uptime);
             retain_own(LEVEL_NOTICE, text.as_str().as_bytes());
         }
+        // Retained at the first such answer.
         Ok(reply) if reply.label == ipc::timed_errors::WALL_CLOCK_UNAVAILABLE =>
-        {
-            retain_own(LEVEL_NOTICE, b"wall clock unavailable");
-        }
+        {}
         Ok(reply) =>
         {
             let _ = write!(buf, "wall clock query failed err={:#x}", reply.label);

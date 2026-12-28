@@ -50,7 +50,10 @@ pub const fn root_entry(context_phys: u64) -> [u64; 2]
 /// A context entry's two words: present, translating untranslated requests
 /// through second-level tables (`TT` = 00) rooted at `table_phys`, `levels`
 /// deep (3 or 4: `AW` 1 or 2), for domain `did`. A blocked function's entry
-/// is the all-zero entry: not present, so every request from it faults.
+/// is one not present, so every request from it faults: its first word is 0
+/// and its second may still hold what an earlier attach wrote
+/// (`iommu_core::table::clear_entry`). So a blocked entry is told by its
+/// present bit alone, and filling one writes both words.
 #[must_use]
 pub const fn context_entry(table_phys: u64, levels: u32, did: u16) -> [u64; 2]
 {

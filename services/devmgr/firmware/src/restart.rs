@@ -286,9 +286,14 @@ pub fn retry_delay_ms(retry: u32) -> Option<u64>
 }
 
 /// The create retries pending, each with the monotonic time, in
-/// nanoseconds, it falls due at. A record has at most one start pending, so
-/// the list holds at most one retry per device record, beside one per
-/// drivers-directory pass whose read of its directory's index is retried.
+/// nanoseconds, it falls due at. The list holds at most one retry of a start
+/// per platform record and per function that has held a PCI record
+/// ([`crate::pci_records::PciRecordId`]), one per drivers-directory entry a
+/// pass could not walk to or read, and one per drivers-directory pass whose
+/// read of its directory's index is retried. A removed function's retry stays
+/// until it falls due and is then dropped, so a PCI record taken over by a
+/// hot-added function can have more than one pending: a retry is told by the
+/// record's `PciRecordId`, not by its index.
 #[derive(Debug)]
 pub struct Retries<T>
 {

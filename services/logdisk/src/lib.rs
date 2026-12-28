@@ -1070,6 +1070,16 @@ mod tests
         }
     }
 
+    /// The sink as a recipe with no settings has it.
+    fn default_render(wall_offset: Option<u64>) -> Render
+    {
+        Render {
+            settings: default_settings(),
+            wall_offset,
+            host: None,
+        }
+    }
+
     fn unfiltered(walk: Walk) -> ipc::IpcMessage
     {
         HistoryRequest {
@@ -1302,6 +1312,53 @@ mod tests
             .find(|l| l.contains("dropped"))
             .expect("the drop line");
         assert!(drop.contains("0.001000"), "{drop}");
+    }
+
+    // Defect caught: lines written with no wall clock, as when timed answers
+    // too late, that nothing in the file dates.
+    #[test]
+    fn the_wall_clock_notice_dates_the_lines_written_without_one()
+    {
+        let entry = |seq, us, level, bytes| HistoryEntryView {
+            seq,
+            us,
+            serial: 1,
+            generation: 0,
+            level: u8::try_from(level).unwrap(),
+            kind: ENTRY_TEXT,
+            origin: ORIGIN_LIVE,
+            bytes,
+        };
+        // 2025-11-25T09:01:11.500000Z at uptime 40.250000.
+        let (wall, uptime) = (1_764_061_271_500_000, 40_250_000);
+        let text = logd_codec::wall::wall_clock_text(wall, uptime);
+        let mut sink = Sink::new(default_render(None), Kept::default());
+        sink.add(&entry(0, 10_250_000, LEVEL_INFO, b"early"), None, 0);
+        sink.add(
+            &entry(1, uptime, LEVEL_NOTICE, text.as_str().as_bytes()),
+            None,
+            0,
+        );
+        sink.write();
+        let file = text_of(&sink);
+        let line = |of: &str| file.lines().find(|l| l.contains(of)).unwrap().to_owned();
+        assert!(line("early").starts_with("[   10.250000]"), "{file}");
+        // 30 s before the notice's uptime is 30 s before its wall time.
+        assert!(
+            line("wall clock").ends_with("wall clock 2025-11-25T09:01:11Z at uptime 40.250000"),
+            "{file}"
+        );
+        let mut dated = Vec::new();
+        default_render(Some(wall - uptime)).entry(
+            &entry(0, 10_250_000, LEVEL_INFO, b"early"),
+            None,
+            &mut dated,
+        );
+        assert!(
+            String::from_utf8(dated)
+                .unwrap()
+                .starts_with("[2025-11-25T09:00:41.500000Z]")
+        );
     }
 
     // Defect caught: a line whose time, host, sender or procid differs from

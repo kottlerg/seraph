@@ -28,6 +28,8 @@
 //! again (`restart`), whether the IOMMU driver is, and the domains and
 //! remapping entries its restart rebuilds (`iommu_restart`), holds which
 //! instance of that driver devmgr calls and whether it serves (`iommu_link`),
+//! tells a request to it whose capability its client revoked from a failure of
+//! the driver's (`iommu_call`),
 //! keeps each DMA-capable device's DMA mappings (`dma`), orders the steps that
 //! hold, install and withdraw one (`dma_flow`), walks the DMA Remapping table's
 //! device scopes for the VT-d units and the functions each translates (`dmar`),
@@ -76,6 +78,7 @@ pub mod dtb;
 pub mod flr;
 pub mod headroom;
 pub mod hotplug;
+pub mod iommu_call;
 pub mod iommu_link;
 pub mod iommu_restart;
 pub mod lines;

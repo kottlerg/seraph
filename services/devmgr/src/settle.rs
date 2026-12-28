@@ -50,7 +50,9 @@ use crate::DeviceCatalog;
 
 /// How long a batch's settle waits for its drivers to report ready or die,
 /// from the start of the settle (after the batch's last spawn), before the
-/// drivers still pending are destroyed and withdrawn.
+/// drivers still pending are destroyed and withdrawn. The time the settle
+/// spends withdrawing a driver of an earlier batch that died meanwhile, when
+/// it answers no call, is added to it.
 ///
 /// Derived from the longest bounded wait a driver's setup makes before its
 /// ready report: the `VirtIO` reset, which a virtio-blk or virtio-input
@@ -64,8 +66,8 @@ use crate::DeviceCatalog;
 /// the bound is withdrawn like a hung one.
 ///
 /// The registry protocol publishes the bound as
-/// `ipc::devmgr_labels::SETTLE_TIMEOUT_MS`, which a client waiting on a settle
-/// reads; the two are asserted equal.
+/// `ipc::devmgr_labels::SETTLE_TIMEOUT_MS`, which tells a client that waits on a
+/// settle what it waits for; the two are asserted equal.
 pub const SETTLE_TIMEOUT: Duration =
     Duration::from_secs(2 * virtio_core::pci::RESET_TIMEOUT.as_secs());
 const _: () = assert!(SETTLE_TIMEOUT.as_millis() == ipc::devmgr_labels::SETTLE_TIMEOUT_MS as u128);
@@ -259,7 +261,8 @@ impl SettleBatch
 
     /// Serve the batch's drivers until `roster` is settled (every driver
     /// has called `DRIVER_READY` or died) or `bound` elapses ([`SETTLE_TIMEOUT`]
-    /// for every production batch), then
+    /// for every production batch), the time `on_other_death` takes not
+    /// counted ([`roster::settle`]), then
     /// take every death still queued; a death post naming no driver of the
     /// batch goes to `on_other_death`. Returns how the settle ended. A
     /// wait-set failure ends the settle early, logged, and the drivers still
@@ -293,10 +296,10 @@ impl SettleBatch
                 ipc_buf,
                 guard: RecvGuard::new(recv_pool::log_recv_failure),
                 reply: Reply::in_wait_set(),
-                deadline: Instant::now().checked_add(bound),
+                start: Instant::now(),
                 on_other_death,
             };
-            let end = roster::settle(&mut events, roster);
+            let end = roster::settle(&mut events, roster, bound);
             let _ = deaths.remove_member(self.driver_ep);
             end.unwrap_or_else(|e| {
                 std::os::seraph::log!(warn: "settle: wait set failed, err={e}");
@@ -338,9 +341,8 @@ struct BatchEvents<'a>
     /// The reply to the driver call last served, sent alone before the
     /// loop's next wait, since no reply rides the wait set's wait.
     reply: Reply,
-    /// When the settle's bound elapses; `None`, a time the clock cannot name,
-    /// reads as passed.
-    deadline: Option<Instant>,
+    /// The settle's start, from which its time counts.
+    start: Instant,
     on_other_death: &'a mut dyn FnMut(DeathPost),
 }
 
@@ -348,25 +350,22 @@ impl<T> SettleEvents<T> for BatchEvents<'_>
 {
     type Error = i64;
 
-    /// The bound is read before each wait, so it ends a settle whose drivers
-    /// keep the set ready too.
-    fn wait(&mut self) -> Result<SettleWake, i64>
+    fn wait(&mut self, left: Duration) -> Result<SettleWake, i64>
     {
-        let left = self.deadline.map_or(Duration::ZERO, |deadline| {
-            deadline.saturating_duration_since(Instant::now())
-        });
         let ms = match ipc::call_timeout(Some(left))
         {
             ipc::CallTimeout::Ms(ms) => u64::from(ms),
-            ipc::CallTimeout::Expired | ipc::CallTimeout::Unbounded =>
-            {
-                return Ok(SettleWake::Timeout);
-            }
+            ipc::CallTimeout::Expired | ipc::CallTimeout::Unbounded => syscall_abi::WAIT_TRY_ONCE,
         };
         roster::settle_wake(syscall::wait_set_wait_timeout(
             self.watch.deaths.ws_cap(),
             ms,
         ))
+    }
+
+    fn now(&self) -> Duration
+    {
+        self.start.elapsed()
     }
 
     fn try_death(&mut self) -> Option<DeathPost>

@@ -18,6 +18,7 @@
 
 extern crate alloc;
 
+use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
 
 pub use ipc::devmgr_labels::{MAX_CLASS_WATCHERS, MAX_HOLDER_WATCHES};
@@ -27,11 +28,27 @@ pub use ipc::devmgr_labels::{MAX_CLASS_WATCHERS, MAX_HOLDER_WATCHES};
 pub enum WatchError
 {
     /// The class holds [`MAX_CLASS_WATCHERS`] watchers, or
-    /// [`MAX_HOLDER_WATCHES`] of the holder, none of which is gone, or the
-    /// list cannot grow.
+    /// [`MAX_HOLDER_WATCHES`] of the holder, none of which is gone.
     Full,
+    /// There is room, and the list cannot grow: an allocation failed.
+    NoMemory,
     /// The class slot names no class ([`crate::classes::Classes::watch`]).
     NoClass,
+}
+
+impl WatchError
+{
+    /// The `devmgr_errors` code `WATCH_CLASS` answers.
+    #[must_use]
+    pub const fn code(self) -> u64
+    {
+        match self
+        {
+            Self::Full => ipc::devmgr_errors::WATCHERS_FULL,
+            Self::NoMemory => ipc::devmgr_errors::OUT_OF_RESOURCES,
+            Self::NoClass => ipc::devmgr_errors::UNAUTHORIZED,
+        }
+    }
 }
 
 /// One watch: the holder of the class SEND it was registered on, and its
@@ -72,8 +89,9 @@ impl Watchers
     /// cap.
     ///
     /// # Errors
-    /// [`WatchError::Full`] when no room is left; `cap` is not recorded and
-    /// stays the caller's.
+    /// [`WatchError::Full`] when no room is left, [`WatchError::NoMemory`]
+    /// when the list cannot grow; `cap` is not recorded and stays the
+    /// caller's.
     pub fn add(
         &mut self,
         holder: u32,
@@ -81,14 +99,29 @@ impl Watchers
         gone: impl FnMut(u64) -> bool,
     ) -> Result<(), WatchError>
     {
+        self.add_reserving(holder, cap, gone, |list| list.try_reserve(1))
+    }
+
+    /// [`Self::add`], growing the list with `reserve`.
+    fn add_reserving<R>(
+        &mut self,
+        holder: u32,
+        cap: u64,
+        gone: impl FnMut(u64) -> bool,
+        reserve: R,
+    ) -> Result<(), WatchError>
+    where
+        R: FnOnce(&mut Vec<Watcher>) -> Result<(), TryReserveError>,
+    {
         if !self.has_room(holder)
         {
             self.drop_gone(gone);
         }
-        if !self.has_room(holder) || self.list.try_reserve(1).is_err()
+        if !self.has_room(holder)
         {
             return Err(WatchError::Full);
         }
+        reserve(&mut self.list).map_err(|_| WatchError::NoMemory)?;
         self.list.push(Watcher { holder, cap });
         Ok(())
     }
@@ -177,6 +210,23 @@ mod tests
         );
         assert_eq!(asked, MAX_CLASS_WATCHERS);
         assert_eq!(w.len(), MAX_CLASS_WATCHERS);
+    }
+
+    // Defect caught: a list that cannot grow answered as a class at its
+    // bound, which a client waiting for a device takes as final.
+    #[test]
+    fn a_list_that_cannot_grow_is_told_apart_from_a_full_class()
+    {
+        let refuse = |list: &mut Vec<Watcher>| list.try_reserve(usize::MAX);
+        let mut w = Watchers::new();
+        let refused = w.add_reserving(1, 10, |_| false, refuse).unwrap_err();
+        assert_eq!(refused, WatchError::NoMemory);
+        assert_eq!(refused.code(), ipc::devmgr_errors::OUT_OF_RESOURCES);
+        assert!(w.is_empty());
+        let mut full = filled();
+        let refused = full.add_reserving(100, 100, |_| false, refuse).unwrap_err();
+        assert_eq!(refused.code(), ipc::devmgr_errors::WATCHERS_FULL);
+        assert_eq!(full.len(), MAX_CLASS_WATCHERS);
     }
 
     #[test]

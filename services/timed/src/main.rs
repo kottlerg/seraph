@@ -9,22 +9,28 @@
 //! `rtc` class SEND its definition seeds, reads the current wall-clock
 //! time once, computes a fixed offset against the kernel monotonic
 //! clock, and serves [`timed_labels::GET_WALL_TIME`] from `offset +
-//! system_info(ElapsedUs)` thereafter.
+//! system_info(ElapsedUs)` thereafter. A thread of its own resolves and
+//! reads the RTC, so a devmgr that is slow to serve the RTC's driver delays
+//! the wall clock and one that hangs costs it, but neither keeps timed from
+//! serving.
 
 use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
 use ipc::timed_labels::Op;
 use ipc::{IpcMessage, rtc_errors, rtc_labels, timed_errors, timed_labels};
 use std::os::seraph::startup_info;
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::time::Duration;
 use syscall_abi::SystemInfoType;
+use timed::Clock;
 
-/// The bound on devmgr's answers to the whole walk of the `rtc` class. An
-/// honest answer can be slow: a query that finds no driver waits for devmgr's
-/// drivers-directory pass and its settle. The bound is above a listing of the
-/// directory and a settle that both run to their own bounds (devmgr's
-/// `LIST_TIMEOUT`, 30 s, and `SETTLE_TIMEOUT`, 10 s).
-const RTC_RESOLVE_BOUND: Duration = Duration::from_secs(60);
+/// How long timed waits for the wall clock before it serves. It bounds only
+/// what a client's first request waits while devmgr serves no RTC driver:
+/// a query that finds none waits for devmgr's whole drivers-directory job,
+/// which has no fixed length on a slow disk, and a clock resolved later is
+/// served from then on. A healthy boot under full emulation has the clock
+/// within about 10 s of its start.
+const CLOCK_WAIT: Duration = Duration::from_secs(60);
 
 /// The bound on the RTC driver's answer to the one read of its clock. A
 /// driver answers in milliseconds, and one whose clock is stuck answers
@@ -100,9 +106,9 @@ fn kernel_elapsed_us() -> u64
 
 /// Answer a single request, once the request gate admits it
 /// (`timed_labels::TABLE`), leaving the reply for the loop's next receive.
-/// `offset` is `Some` once the RTC has been successfully sampled; `None`
-/// means the boot-time lookup failed.
-fn handle_request(msg: &IpcMessage, offset: Option<u64>, reply: &mut Reply)
+/// With no offset, because the RTC gave none or has not yet, the answer is
+/// `WALL_CLOCK_UNAVAILABLE`.
+fn handle_request(msg: &IpcMessage, clock: &mut Clock, reply: &mut Reply)
 {
     let request = match gate(&timed_labels::TABLE, msg)
     {
@@ -113,7 +119,7 @@ fn handle_request(msg: &IpcMessage, offset: Option<u64>, reply: &mut Reply)
             return;
         }
     };
-    let answer = match (request.op(), offset)
+    let answer = match (request.op(), clock.offset())
     {
         (Op::GetWallTime, Some(off)) =>
         {
@@ -129,15 +135,16 @@ fn handle_request(msg: &IpcMessage, offset: Option<u64>, reply: &mut Reply)
     reply.set(answer);
 }
 
-fn service_loop(service_ep: u64, ipc_buf: *mut u64, offset: Option<u64>) -> !
+fn service_loop(service_ep: u64, ipc_buf: *mut u64, mut clock: Clock) -> !
 {
-    if offset.is_some()
+    match clock
     {
-        std::os::seraph::log!("ready");
-    }
-    else
-    {
-        std::os::seraph::log!(warn: "ready without a wall clock");
+        Clock::Known(_) => std::os::seraph::log!("ready"),
+        Clock::Absent => std::os::seraph::log!(warn: "ready without a wall clock"),
+        Clock::Resolving(_) =>
+        {
+            std::os::seraph::log!(warn: "ready, the wall clock not resolved yet");
+        }
     }
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut reply = Reply::new();
@@ -154,27 +161,23 @@ fn service_loop(service_ep: u64, ipc_buf: *mut u64, offset: Option<u64>) -> !
             }
         };
         guard.on_success();
-        handle_request(&msg, offset, &mut reply);
+        handle_request(&msg, &mut clock, &mut reply);
     }
 }
 
 // ── Entry ──────────────────────────────────────────────────────────────────
 
 /// Resolve the RTC driver's SEND through `rtc_class`, the `rtc` class SEND:
-/// the class's first live driver (`ipc::first_device_from_within`), which
-/// passes an ordinal devmgr answers `WITHDRAWN`. devmgr serves a restarted
-/// driver at the class's next ordinal, so a timed started after an RTC driver
-/// restart finds the new instance there. `None`, logged, when devmgr serves
-/// no RTC driver, refuses, or does not give one within [`RTC_RESOLVE_BOUND`].
+/// the class's first live driver (`ipc::first_device_from`), which passes an
+/// ordinal devmgr answers `WITHDRAWN`. devmgr serves a restarted driver at the
+/// class's next ordinal, so a timed started after an RTC driver restart finds
+/// the new instance there. The calls have no bound, since devmgr's honest
+/// answer has none. `None`, logged, when devmgr serves no RTC driver or
+/// refuses.
 fn resolve_rtc_cap(rtc_class: u64, ipc_buf: *mut u64) -> Option<u64>
 {
-    let start = Instant::now();
-    let left = || {
-        let left = RTC_RESOLVE_BOUND.saturating_sub(start.elapsed());
-        u32::try_from(left.as_millis()).ok()
-    };
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    match unsafe { ipc::first_device_from_within(rtc_class, 0, ipc_buf, left) }
+    match unsafe { ipc::first_device_from(rtc_class, 0, ipc_buf) }
     {
         Ok((_, cap)) => Some(cap),
         Err(e) =>
@@ -187,14 +190,16 @@ fn resolve_rtc_cap(rtc_class: u64, ipc_buf: *mut u64) -> Option<u64>
 
 /// Resolve the RTC via devmgr and compute the wall-clock offset.
 /// Returns `None` if any step fails (devmgr unreachable, no RTC, RTC
-/// read error, an answer that does not come within its bound); the service
-/// then runs in `WALL_CLOCK_UNAVAILABLE` mode. No server it asks here can
-/// keep it from its service loop.
+/// read error, no answer to the read within its bound); the service then
+/// runs in `WALL_CLOCK_UNAVAILABLE` mode.
 ///
 /// Brackets the RTC IPC with two `ElapsedUs` reads so the kernel-side
 /// moment of the RTC sample is approximated as the midpoint of the
 /// roundtrip; subtracting that midpoint from the RTC value removes
 /// most of the IPC-roundtrip bias from the resulting offset.
+///
+/// Runs on the resolving thread ([`start_resolving`]), which waits on devmgr
+/// without a bound.
 fn compute_offset(rtc_class: u64, ipc_buf: *mut u64) -> Option<u64>
 {
     let rtc_cap = resolve_rtc_cap(rtc_class, ipc_buf)?;
@@ -205,6 +210,25 @@ fn compute_offset(rtc_class: u64, ipc_buf: *mut u64) -> Option<u64>
     let rtc_us = rtc_us?;
     let kernel_mid = kernel_pre.wrapping_add(kernel_post.wrapping_sub(kernel_pre) / 2);
     Some(rtc_us.wrapping_sub(kernel_mid))
+}
+
+/// Start the thread that resolves the wall clock through `rtc_class`
+/// ([`compute_offset`]). A thread that cannot be had, logged, leaves no clock.
+fn start_resolving(rtc_class: u64) -> Clock
+{
+    let (offset, resolved) = mpsc::channel();
+    let spawned = std::thread::Builder::new().spawn(move || {
+        if let Some(computed) = compute_offset(rtc_class, std::os::seraph::current_ipc_buf())
+        {
+            // The service loop, which holds the receiver, runs for good.
+            let _ = offset.send(computed);
+        }
+    });
+    if let Err(e) = spawned
+    {
+        std::os::seraph::log!(warn: "RTC thread not started, {e}");
+    }
+    Clock::Resolving(resolved)
 }
 
 fn main() -> !
@@ -225,7 +249,8 @@ fn main() -> !
         syscall::thread_exit();
     };
 
-    let offset = compute_offset(caps.rtc_class, ipc_buf);
+    let mut clock = start_resolving(caps.rtc_class);
+    clock.wait(CLOCK_WAIT);
 
-    service_loop(caps.service_ep, ipc_buf, offset);
+    service_loop(caps.service_ep, ipc_buf, clock);
 }

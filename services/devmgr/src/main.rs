@@ -196,7 +196,7 @@ fn main() -> !
     {
         d.set_iommu(Arc::clone(i));
     }
-    recover_boot_iommu(
+    recover_iommu(
         &registry,
         &mut bind::Carve {
             caps: &mut caps,
@@ -270,6 +270,20 @@ fn main() -> !
             &mut watch,
             ipc_buf,
         );
+        // Again after the jobs, whose settles can take the driver's death:
+        // acpid's SCI request writes a remapping entry, and an acpid that is
+        // refused it runs on with no SCI.
+        let waited = recover_iommu(
+            &registry,
+            &mut bind::Carve {
+                caps: &mut caps,
+                irq_range: &mut irq_range,
+                catalog: &mut catalog,
+                bridges: acpi.bridges(),
+            },
+            &mut watch,
+            ipc_buf,
+        );
         let acpi_queued = acpi.run(&records, &mut caps, &mut irq_range, &hotplug);
         hotplug.grant(acpi.bridges(), &mut records, &mut caps);
         let hotplug_queued = hotplug.run(
@@ -287,8 +301,9 @@ fn main() -> !
         registry.withdraw_deaths(&watch, &mut caps.slot_bars, ipc_buf);
         // No longer than the earliest create retry is due, so it runs then
         // whatever else wakes the thread meanwhile; and not for a wake while
-        // a queue may still hold jobs, whose signals an earlier turn took.
-        let timeout_ms = if acpi_queued || hotplug_queued
+        // a queue may still hold jobs, whose signals an earlier turn, or the
+        // wait for the IOMMU driver's death, took.
+        let timeout_ms = if waited || acpi_queued || hotplug_queued
         {
             Some(0)
         }
@@ -306,10 +321,11 @@ fn main() -> !
 
 /// The death watch of the drivers the boot's records can be given: one per
 /// device record (a record's function is bound at most once, by whichever
-/// pass binds it) and the IOMMU driver. The watch's first death queue is sized to both
-/// death observers of each; a driver past them, as a record appended later
-/// gets, binds on a further queue (`settle::DriverWatch::new`). Exits,
-/// logged, when the watch cannot be made.
+/// pass binds it) and the IOMMU driver. The watch's first death queue is sized
+/// to both death observers of each; a driver past them, as a record appended
+/// later, or taken over by a hot-added function, gets, binds on a further
+/// queue (`settle::DriverWatch::new`). Exits, logged, when the watch cannot be
+/// made.
 fn driver_watch(records: &bind::Records) -> settle::DriverWatch
 {
     let driver_count = records.count().saturating_add(IOMMU_DRIVERS);
@@ -559,7 +575,8 @@ fn run_jobs(
 /// the instance itself, whose end is taken here
 /// ([`Registry::take_stopped_iommu`]), so either can post the restart mid-pass. Called before each step that binds or withdraws, each
 /// hotplug job among them ([`hotplug::Hotplug::run`]), each of which calls
-/// the driver, so none runs while the driver restarts.
+/// the driver, so none runs while the driver restarts. acpid's requests
+/// come after [`recover_iommu`], which waits for the post of a death too.
 fn restart_iommu_if_due(
     registry: &Registry,
     tables: &mut bind::Carve,
@@ -576,25 +593,28 @@ fn restart_iommu_if_due(
     }
 }
 
-/// Restart the boot instance of the IOMMU driver when it died, or devmgr
-/// destroyed it, once it had reported ready, before interrupt remapping is
-/// set up on it and the boot batch attaches its devices: each of those calls
-/// is made once, on the instance then serving. The instance's own death
-/// watch can report the death before devmgr's death queue holds its post, on
-/// which the restart runs, so the post is waited for, up to
-/// [`iommu::DEATH_REPORT_WAIT`].
-fn recover_boot_iommu(
+/// Restart the IOMMU driver when its serving instance died, or devmgr
+/// destroyed it, before calls that are made once, on the instance then
+/// serving: at boot, before interrupt remapping is set up and the boot batch
+/// attaches its devices, and in each turn of the control loop, before acpid's
+/// requests, one of which has the SCI's remapping entry written. The
+/// instance's own death watch can report the death before devmgr's death
+/// queue holds its post, on which the restart runs, so the post is waited
+/// for, up to [`iommu::DEATH_REPORT_WAIT`]. Returns whether it waited, which
+/// can have taken the signal of a job posted meanwhile.
+fn recover_iommu(
     registry: &Registry,
     tables: &mut bind::Carve,
     watch: &mut settle::DriverWatch,
     ipc_buf: *mut u64,
-)
+) -> bool
 {
     let Some(iommu) = tables.caps.iommu.clone()
     else
     {
-        return;
+        return false;
     };
+    let mut waited = false;
     let deadline = std::time::Instant::now().checked_add(iommu::DEATH_REPORT_WAIT);
     loop
     {
@@ -607,12 +627,14 @@ fn recover_boot_iommu(
             break;
         }
         let left_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
+        waited = true;
         if watch.wait(Some(left_ms)).is_err()
         {
             break;
         }
     }
     restart_iommu_if_due(registry, tables, watch, ipc_buf);
+    waited
 }
 
 /// Restart the IOMMU driver ([`iommu::Iommu::restart`]), and withdraw,
@@ -669,7 +691,9 @@ struct Jobs
     /// The restart of the IOMMU driver, whose serving instance died
     /// ([`Registry::iommu_died`]); run before every other job, whose binds
     /// and withdrawals call the driver, and, when a death posts it mid-pass,
-    /// before the next step that binds ([`restart_iommu_if_due`]).
+    /// before the next step that binds ([`restart_iommu_if_due`]) and before
+    /// acpid's requests, whose SCI may take a remapping entry
+    /// ([`recover_iommu`]).
     iommu: bool,
 }
 
@@ -1587,7 +1611,9 @@ impl Registry
     /// call memmgr. A reply that fails deletes the copy, so the watch is
     /// found gone and dropped at the next sweep ([`release_if_gone`]).
     /// Refused `WATCHERS_FULL` when the badge's holder, or the class, has as
-    /// many watches as it may ([`firmware::watchers`]).
+    /// many watches as it may ([`firmware::watchers`]), and
+    /// `OUT_OF_RESOURCES` when the Notification, its copy or the watcher's
+    /// place cannot be made.
     /// Logs nothing, as `QUERY_DEVICE` does not.
     fn watch_class(&self, req: &Admitted<'_, RegistryOp>, reply: &mut Reply)
     {
@@ -1609,7 +1635,7 @@ impl Registry
         else
         {
             let _ = syscall::cap_delete(note);
-            reply.set_status(ipc::devmgr_errors::INVALID_REQUEST);
+            reply.set_status(ipc::devmgr_errors::OUT_OF_RESOURCES);
             return;
         };
         let watched = self
@@ -1617,13 +1643,16 @@ impl Registry
             .served
             .classes
             .watch(slot, holder, note, release_if_gone);
-        let Ok(ordinals) = watched
-        else
+        let ordinals = match watched
         {
-            let _ = syscall::cap_delete(copy);
-            let _ = syscall::cap_delete(note);
-            reply.set_status(ipc::devmgr_errors::WATCHERS_FULL);
-            return;
+            Ok(ordinals) => ordinals,
+            Err(refused) =>
+            {
+                let _ = syscall::cap_delete(copy);
+                let _ = syscall::cap_delete(note);
+                reply.set_status(refused.code());
+                return;
+            }
         };
         let answer = IpcMessage::builder(ipc::devmgr_errors::SUCCESS)
             .word(0, u64::try_from(ordinals).unwrap_or(u64::MAX))

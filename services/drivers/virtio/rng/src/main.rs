@@ -548,9 +548,10 @@ impl virtio_rng::RequestBuffer for ReadTurns<'_>
         self.rt.wait_completion(self.start)
     }
 
-    fn pause(&mut self)
+    fn pause(&mut self) -> bool
     {
         std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
+        self.start.elapsed() < READ_WAIT
     }
 }
 

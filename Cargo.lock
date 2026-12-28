@@ -1419,6 +1419,7 @@ version = "0.1.7"
 dependencies = [
  "driver-binding",
  "ipc",
+ "mmio",
  "syscall",
  "syscall-abi",
  "virtio-core",

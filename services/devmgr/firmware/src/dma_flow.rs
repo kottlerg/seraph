@@ -20,8 +20,9 @@
 //!   overtook is not recorded, and the call is made again.
 //! - *Its `MAP` in flight*: a restart leaves the row out. The hold is let go
 //!   of only when an instance that still serves refused the `MAP` with nothing
-//!   installed, or none was called; an answer lost with its instance, and
-//!   never had again from another, keeps it for the boot.
+//!   installed, or never had it because the lender revoked the cap on its way,
+//!   or none was called; an answer lost with its instance, and never had again
+//!   from another, keeps it for the boot.
 //! - *Its device withdrawn during either*: the hold is kept unless the
 //!   `UNMAP` was answered, since the `BLOCK` lands at a point this thread does
 //!   not see.
@@ -33,6 +34,7 @@
 use ipc::{devmgr_dma_errors, iommu_errors};
 
 use crate::dma::{Confinement, DmaTable, MapError, Mapping, PhysBase, UnmapError};
+use crate::iommu_call::CallError;
 
 /// What the DMA thread's work on a mapping calls: the table it shares with
 /// the control thread, the hold space, the kernel's cap operations, and the
@@ -87,9 +89,9 @@ pub trait Calls
     /// `handle` (`iommu_labels::MAP`).
     ///
     /// # Errors
-    /// The `iommu_errors` code; nothing is installed, but for
+    /// [`CallError`]; nothing is installed, but for the code
     /// `HARDWARE_TIMEOUT`, after which the range may be.
-    fn install(&self, to: Self::Instance, handle: u64, mapping: &Mapping) -> Result<(), u64>;
+    fn install(&self, to: Self::Instance, handle: u64, mapping: &Mapping) -> Result<(), CallError>;
 
     /// Have `to` remove the range at `device_addr` of the domain `handle`
     /// (`iommu_labels::UNMAP`).
@@ -184,7 +186,8 @@ enum Installed
     /// withdrawal's `BLOCK` removes whatever the call installed.
     Withdrawn,
     /// Nothing is installed: an instance that still served refused the
-    /// range with an error other than `HARDWARE_TIMEOUT`, with the
+    /// range with an error other than `HARDWARE_TIMEOUT`, or never had the
+    /// cap, which the lender revoked on its way, with the
     /// `devmgr_dma_errors` code to reply, or no instance served to take the
     /// call. The mapping is aborted.
     Refused(u64),
@@ -230,7 +233,7 @@ fn install<C: Calls>(
         };
         called = true;
         let result = calls.install(to, handle, mapping);
-        if result == Err(iommu_errors::HARDWARE_TIMEOUT)
+        if result == Err(CallError::Code(iommu_errors::HARDWARE_TIMEOUT))
         {
             calls.await_death_report(to);
         }
@@ -248,18 +251,22 @@ fn install<C: Calls>(
                         Installed::Withdrawn
                     }
                 }
-                Err(iommu_errors::HARDWARE_TIMEOUT) =>
+                Err(CallError::Code(iommu_errors::HARDWARE_TIMEOUT)) =>
                 {
                     table.abort_failed(badge, addr);
                     Installed::Unknown
                 }
-                Err(code) =>
+                Err(refused) =>
                 {
                     table.abort(badge, addr);
-                    Installed::Refused(match code
+                    Installed::Refused(match refused
                     {
-                        iommu_errors::OUT_OF_RESOURCES => devmgr_dma_errors::OUT_OF_RESOURCES,
-                        _ => devmgr_dma_errors::IOMMU_FAILED,
+                        CallError::CapLost => devmgr_dma_errors::INVALID_REQUEST,
+                        CallError::Code(iommu_errors::OUT_OF_RESOURCES) =>
+                        {
+                            devmgr_dma_errors::OUT_OF_RESOURCES
+                        }
+                        CallError::Code(_) => devmgr_dma_errors::IOMMU_FAILED,
                     })
                 }
             })
@@ -425,13 +432,16 @@ pub fn map_error_code(e: MapError) -> u64
 mod tests
 {
     use super::*;
-    use core::cell::RefCell;
+    use core::cell::{Cell, RefCell};
     use std::vec::Vec;
 
     use ipc::devmgr_dma_labels::{ACCESS_DEVICE_READ, ACCESS_DEVICE_WRITE};
-    use syscall_abi::PAGE_SIZE;
+    use ipc::gate::gate;
+    use ipc::{IpcMessage, iommu_labels};
+    use syscall_abi::{PAGE_SIZE, SyscallError};
 
     use crate::dma::HeldRange;
+    use crate::iommu_call::{derive_failure, transfer_failure};
 
     const RW: u64 = ACCESS_DEVICE_READ | ACCESS_DEVICE_WRITE;
     const BADGE: u64 = 7;
@@ -439,6 +449,8 @@ mod tests
     const LENT: u64 = 1;
     /// The cap of a mapping of another lender's that stands from the start.
     const OTHER: u64 = 2;
+    /// The cap of a mapping made after the run's.
+    const LATER: u64 = 3;
     const DOMAIN: Confinement = Confinement::Domain {
         handle: 3,
         limit: 1 << 39,
@@ -541,6 +553,9 @@ mod tests
         kept: Vec<u64>,
         /// The events of this run, for a failure's message.
         events: Vec<Event>,
+        /// The `MAP`s whose cap the lender revoked before its derivation, before
+        /// the kernel took the request, and in transit.
+        lost: [usize; 3],
     }
 
     struct Model
@@ -609,6 +624,7 @@ mod tests
                     deleted: Vec::new(),
                     kept: Vec::new(),
                     events: Vec::new(),
+                    lost: [0; 3],
                 }),
             };
             map(&model, BADGE, OTHER, PAGE_SIZE, RW).unwrap();
@@ -910,11 +926,42 @@ mod tests
             }
         }
 
-        fn install(&self, to: u32, _handle: u64, mapping: &Mapping) -> Result<(), u64>
+        fn install(&self, to: u32, _handle: u64, mapping: &Mapping) -> Result<(), CallError>
         {
+            // Before the derivation: the kernel refuses it.
             if !self.answers_for(mapping.cap)
             {
-                return Err(iommu_errors::OUT_OF_RESOURCES);
+                self.world.borrow_mut().lost[0] += 1;
+                return Err(derive_failure(SyscallError::InvalidCapability as i64));
+            }
+            let request = IpcMessage::builder(iommu_labels::MAP).words(0, &[0; 3]);
+            let request = request.cap(mapping.cap).build();
+            // Between the derivation and the call: the kernel refuses a stale
+            // cap, whether or not the instance lives.
+            self.any();
+            if !self.answers_for(mapping.cap)
+            {
+                self.world.borrow_mut().lost[1] += 1;
+                let refused = Err(SyscallError::InvalidCapability as i64);
+                return Err(transfer_failure(&request, &refused).unwrap());
+            }
+            // Between the send and the delivery: the instance, when it lives,
+            // is given the request with no cap.
+            self.any();
+            if !self.answers_for(mapping.cap)
+            {
+                let delivered = IpcMessage::builder(iommu_labels::MAP).words(0, &[0; 3]);
+                let reply = gate(&iommu_labels::TABLE, &delivered.build())
+                    .unwrap_err()
+                    .reply();
+                let answered = self.world.borrow().alive == Some(to);
+                self.any();
+                if answered && self.world.borrow().alive == Some(to)
+                {
+                    self.world.borrow_mut().lost[2] += 1;
+                    return Err(transfer_failure(&request, &Ok(reply)).unwrap());
+                }
+                return Err(CallError::Code(iommu_errors::HARDWARE_TIMEOUT));
             }
             let range = HeldRange {
                 device_addr: mapping.device_addr,
@@ -926,6 +973,7 @@ mod tests
                 w.units.push(range);
                 Ok(())
             })
+            .map_err(CallError::Code)
         }
 
         fn remove(&self, to: u32, _handle: u64, device_addr: u64) -> Result<(), u64>
@@ -941,8 +989,9 @@ mod tests
         }
     }
 
-    /// Make every run of `work` with at most `budget` events and faults.
-    fn every_run(budget: usize, work: impl Fn(&Model))
+    /// Make every run of `work` with at most `budget` events and faults, and
+    /// return how many there are.
+    fn every_run(budget: usize, work: impl Fn(&Model)) -> u64
     {
         let mut tape = Tape::default();
         let mut runs = 0u64;
@@ -960,7 +1009,7 @@ mod tests
                 break;
             }
         }
-        assert!(runs > 1000, "the model made {runs} runs alone");
+        runs
     }
 
     // Defect caught: a hold let go of while the unit still walks the range,
@@ -970,7 +1019,7 @@ mod tests
     #[test]
     fn frames_the_device_reaches_stay_held_however_a_map_is_overtaken()
     {
-        every_run(4, |model| {
+        let runs = every_run(4, |model| {
             let mapped = map(model, BADGE, LENT, PAGE_SIZE, RW);
             let w = model.world.borrow();
             if let Ok(addr) = mapped
@@ -981,6 +1030,43 @@ mod tests
                 assert!(table.restore(BADGE, addr));
             }
         });
+        assert!(runs > 1000, "the model made {runs} runs alone");
+    }
+
+    // Defect caught: a lender's revoke that reaches a `MAP` before its
+    // derivation reported as a want of room, or one before its delivery taken for a unit's timeout, which keeps the
+    // hold for the boot and refuses the device every later mapping, or for a
+    // failure of the driver's, which costs its restart.
+    #[test]
+    fn a_revoke_refuses_the_one_map_it_reaches_and_nothing_else()
+    {
+        let lost = Cell::new([0; 3]);
+        every_run(1, |model| {
+            let mapped = map(model, BADGE, LENT, PAGE_SIZE, RW);
+            if model.world.borrow().events != [Event::Revoke]
+            {
+                return;
+            }
+            model.world.borrow_mut().budget = 0;
+            {
+                let w = model.world.borrow();
+                if w.lost != [0; 3]
+                {
+                    assert_eq!(mapped, Err(devmgr_dma_errors::INVALID_REQUEST));
+                }
+                let [derived, sent, transit] = lost.get();
+                lost.set([derived + w.lost[0], sent + w.lost[1], transit + w.lost[2]]);
+                assert_eq!(w.kept, []);
+                assert_eq!(w.link, Some(0), "the instance serves on");
+                assert_eq!(w.holds.len(), 1 + usize::from(mapped.is_ok()));
+            }
+            map(model, BADGE, LATER, PAGE_SIZE, RW).unwrap();
+        });
+        assert!(
+            lost.get().iter().all(|&runs| runs > 0),
+            "the revoke reached each point: {:?}",
+            lost.get()
+        );
     }
 
     // Defect caught: as above, for an unmap; and a mapping whose lender has
@@ -988,7 +1074,7 @@ mod tests
     #[test]
     fn frames_the_device_reaches_stay_held_however_an_unmap_is_overtaken()
     {
-        every_run(4, |model| {
+        let runs = every_run(4, |model| {
             let budget = core::mem::take(&mut model.world.borrow_mut().budget);
             let addr = map(model, BADGE, LENT, PAGE_SIZE, RW).unwrap();
             model.world.borrow_mut().budget = budget;
@@ -1001,6 +1087,7 @@ mod tests
                 assert!(!w.holds.iter().any(|h| h.1 == frames(LENT)));
             }
         });
+        assert!(runs > 1000, "the model made {runs} runs alone");
     }
 
     #[test]
@@ -1083,7 +1170,7 @@ mod tests
                 self.0.await_death_report(to);
             }
 
-            fn install(&self, to: u32, handle: u64, mapping: &Mapping) -> Result<(), u64>
+            fn install(&self, to: u32, handle: u64, mapping: &Mapping) -> Result<(), CallError>
             {
                 Calls::install(&self.0, to, handle, mapping)
             }

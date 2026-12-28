@@ -119,9 +119,12 @@ more than its partition holds has its writes fail, which logdisk counts as dropp
 
 The wall time a line shows is the uptime of its entry plus the boot wall offset, which logdisk reads
 once at start through its `timed` seed, as logd does ([sinks.md](../logd/docs/sinks.md) § Wall
-time). Without the seed, or while timed knows no wall time, a console line shows its uptime and an
-rfc5424 line `-`. A `previous` entry takes no wall time, whatever `time` is: a console line shows
-the previous boot's uptime and an rfc5424 line `-`.
+time). It waits at most 30 s for the answer, since it writes no line before. Without the seed, while
+timed knows no wall time, or when the answer does not come in that time (logged at warning), a
+console line shows its uptime and an rfc5424 line `-`. logd's notice of the wall clock, once timed
+answers logd, is itself a line of the file, and the wall time and uptime it names convert every
+other uptime of that boot to the second. A `previous` entry takes no wall time, whatever `time`
+is: a console line shows the previous boot's uptime and an rfc5424 line `-`.
 
 ---
 

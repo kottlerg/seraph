@@ -114,7 +114,7 @@ follows the rules.
 | `EventRing::read_event` | `services/drivers/virtio/input/src/input.rs` | Following: one volatile read of each event |
 | `poll_faults` | `services/drivers/iommu/riscv/src/backend.rs` | Following: volatile reads of each fault record, once |
 | `poll_faults` and the queue's wait | `services/drivers/iommu/vtd/src/backend.rs` | Following: each status read is a fresh volatile read, compared at once |
-| `Console::drain_rx` | `services/drivers/virtio/console/src/main.rs` | Following: one `PeerMemory::read` of the received bytes, their length clamped to the buffer |
+| `Receiver::drain_rx` | `services/drivers/virtio/console/src/main.rs` | Following: one `PeerMemory::read` of the received bytes, their length clamped to the buffer |
 | `reload_sector`, `copy_from_transfer` | `services/fs/fat/src/cache.rs` | Following: one `PeerMemory::read` of a sector, or of each page, into fatfs's own memory |
 
 ### The kernel's reads of user memory

@@ -47,8 +47,10 @@ pub trait RequestBuffer
     /// has passed, with the buffer still posted.
     fn wait(&mut self) -> Option<(u32, u32)>;
 
-    /// Pause before the device is asked again.
-    fn pause(&mut self);
+    /// Pause before the device is asked again. Returns whether the read's
+    /// bound still stands: `false` once it has passed, when the device is not
+    /// asked again.
+    fn pause(&mut self) -> bool;
 }
 
 /// Have the device fill `buffer` for a read of `asked` bytes, more than 0.
@@ -56,7 +58,8 @@ pub trait RequestBuffer
 /// the device produced none within the read's bound
 /// (`hwrng_protocol::errors::NOT_READY`). A completion that carries no byte
 /// is not an answer: the device is asked again after a pause, so one that
-/// completes every buffer empty at once is not asked in a tight loop.
+/// completes every buffer empty at once is not asked in a tight loop, nor past
+/// the read's bound.
 pub fn fill(buffer: &mut impl RequestBuffer, asked: usize) -> Option<usize>
 {
     loop
@@ -71,7 +74,10 @@ pub fn fill(buffer: &mut impl RequestBuffer, asked: usize) -> Option<usize>
         {
             return Some(len);
         }
-        buffer.pause();
+        if !buffer.pause()
+        {
+            return None;
+        }
     }
 }
 
@@ -81,12 +87,14 @@ mod tests
     use super::*;
 
     /// A device that completes each posted buffer with the next of
-    /// `written`, and completes none once they run out.
+    /// `written`, and completes none once they run out. The read's bound
+    /// passes at the `bound`th pause.
     struct Script<'a>
     {
         written: &'a [u32],
         posts: usize,
         pauses: usize,
+        bound: usize,
     }
 
     impl RequestBuffer for Script<'_>
@@ -104,9 +112,10 @@ mod tests
             Some((written, 32))
         }
 
-        fn pause(&mut self)
+        fn pause(&mut self) -> bool
         {
             self.pauses += 1;
+            self.pauses < self.bound
         }
     }
 
@@ -119,6 +128,7 @@ mod tests
             written: &[0, 0],
             posts: 0,
             pauses: 0,
+            bound: usize::MAX,
         };
         assert_eq!(fill(&mut device, 32), None);
         assert_eq!((device.posts, device.pauses), (3, 2));
@@ -133,9 +143,25 @@ mod tests
             written: &[0, 5],
             posts: 0,
             pauses: 0,
+            bound: usize::MAX,
         };
         assert_eq!(fill(&mut device, 32), Some(5));
         assert_eq!((device.posts, device.pauses), (2, 1));
+    }
+
+    // Defect caught: a device that completes every buffer empty before it is
+    // looked at keeping a read, and the driver's one thread, for good.
+    #[test]
+    fn a_device_that_never_stops_completing_empty_is_given_up_at_the_bound()
+    {
+        let mut device = Script {
+            written: &[0; 100],
+            posts: 0,
+            pauses: 0,
+            bound: 4,
+        };
+        assert_eq!(fill(&mut device, 32), None);
+        assert_eq!((device.posts, device.pauses), (4, 4));
     }
 
     #[test]

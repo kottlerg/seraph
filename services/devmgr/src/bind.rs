@@ -15,11 +15,15 @@
 //! match an unbound record ([`crate::decls`]) into a
 //! [`MatchTable`], walks the records in record order, and binds each to the
 //! declaration the table chooses ([`bind_pci`]). A record is bound at most
-//! once a boot: once a driver was started for it or a retry of its refused
-//! create queued ([`queue_retry`]), or, for a RISC-V IOMMU's
-//! function, once devmgr took it as a unit for the IOMMU driver
+//! once for the function that holds it: once a driver was started for it or a
+//! retry of its refused create queued ([`queue_retry`]), or, for a RISC-V
+//! IOMMU's function, once devmgr took it as a unit for the IOMMU driver
 //! ([`crate::iommu`]), and, for a hotplug slot's port, once devmgr
-//! managed the slot ([`crate::hotplug`]).
+//! managed the slot ([`crate::hotplug`]). A function that arrives by hotplug
+//! at a removed one's address takes its record over, unbound again under the
+//! next generation (`firmware::pci_records::PciRecords::append`), and is bound
+//! in its turn. So whatever outlives a bind names the record by its
+//! `PciRecordId`, never by its index alone.
 //!
 //! No step names a driver. What a bound driver is given follows from its
 //! declaration (its interrupt need, whether it performs DMA, its reset, its
@@ -113,9 +117,9 @@ impl Records
         Some(out)
     }
 
-    /// The number of records, PCI and platform, removed ones included: the
-    /// most drivers the bind passes can start over them, each record being
-    /// bound at most once for each function that holds it.
+    /// The number of records, PCI and platform, removed ones included. The
+    /// bind passes can start more drivers than that over a boot, since a record
+    /// is bound once for each function that holds it.
     pub fn count(&self) -> usize
     {
         self.pci

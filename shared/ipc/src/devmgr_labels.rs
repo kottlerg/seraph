@@ -656,7 +656,7 @@ pub const MAX_CLASS_NAME_BYTES: usize = 32;
 /// pass over the directory, under that pass's declaration bounds (the auxiliary
 /// tier, no physical access, no IOMMU family key), against the device records
 /// still unbound, starts each driver it binds in a settle batch of its own, and
-/// serves the batch once it settles, within [`SETTLE_TIMEOUT_MS`]. A
+/// serves the batch once it settles ([`SETTLE_TIMEOUT_MS`]). A
 /// [`QUERY_DEVICE`] whose answer would name no driver waits until that pass and
 /// its settle are done. A pass binds a record at most once for the function
 /// that holds it, and none binds it again once its driver is withdrawn, so a
@@ -710,8 +710,10 @@ pub const QUERY_DEVICE_LOCATION: u64 = 33;
 /// The bound of a bind pass's settle, in milliseconds: how long devmgr
 /// waits, from the start of a batch's settle (after its last spawn), for
 /// each of the batch's drivers to report ready or die before it destroys
-/// the drivers still pending. A query that waits for a settle
-/// ([`QUERY_DEVICE`]) can wait this long past the batch's spawns.
+/// the drivers still pending. The time devmgr spends in the settle
+/// withdrawing a driver of an earlier batch that died does not count, so the
+/// settle, and a query that waits for it ([`QUERY_DEVICE`]), can last longer
+/// than this past the batch's spawns: it is no bound on a client's wait.
 pub const SETTLE_TIMEOUT_MS: u64 = 10_000;
 
 /// Driver-only: report that the driver has set its device up and is

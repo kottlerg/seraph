@@ -141,8 +141,8 @@ responsibilities are:
   specific matches are a conflict that devmgr logs and binds neither of, and a
   declaration's instance limit counts the devices bound to a driver of its
   name in that order.
-  A pass binds a device at most once a boot, so a drivers-directory declaration
-  never takes a device a boot module's driver holds. The bind
+  A pass binds a device's record at most once for the function that holds it, so a
+  drivers-directory declaration never takes a device a boot module's driver holds. The bind
   (`services/devmgr/src/bind.rs`) gives the driver its own service endpoint
   and, from the device's record only
   ([docs/pci-enumeration.md](pci-enumeration.md) § Per-Device Capability
@@ -419,7 +419,12 @@ responsibilities are:
   no bounded wait in their setup. The synchronous IPC calls every driver's setup makes (memmgr,
   and devmgr's own `QUERY_DEVICE_INFO`) are not bounded; a driver blocked in
   one past the bound is withdrawn like a hung one. The bound is the timeout of
-  the control thread's own wait, so no settle is without it.
+  the control thread's own wait, so no settle is without it. A driver of an
+  earlier batch that dies meanwhile is withdrawn from the settle, which answers
+  no call until that ends, so the time it takes is added to the bound. Once the
+  bound has passed, the settle still takes what is ready, at most one call for
+  each driver, so a report made in time is not lost and a driver that keeps
+  calling does not extend the settle.
 
   A further batch runs for each `devmgr_labels::BIND_DRIVERS`, gated on `BIND_AUTHORITY`, which only
   svctest's seed-only `devmgr.bind` cap carries (seeded as `SEND|GRANT`, as only it and each
@@ -429,14 +434,14 @@ responsibilities are:
   `DRIVERS_DIR_PATH_WORD` (`decode_dir_path`), under the same declaration bounds as the
   `SET_DRIVERS_DIR` pass (auxiliary tier, no physical access, no IOMMU family key) against the
   device records still unbound, starts the drivers it binds in a settle batch of its own, and serves
-  them once it settles, within `SETTLE_TIMEOUT`. A pass binds a record at most once for the function
-  that holds it, and none binds it again once its driver is withdrawn, until a hotplug arrival takes
-  the record over, so a second request over the same directory binds nothing; a limited driver's
-  bound devices are counted across passes by driver name (`BoundCounts`), so each pass binds it only
-  to the devices its limit leaves, and a device's hotplug removal returns its instance. A request
-  with no directory cap or no path, before `SET_DRIVERS_DIR`, or while an earlier one is not done
-  gets `INVALID_REQUEST`. A `QUERY_DEVICE` whose answer would name no driver waits until the pass
-  and its settle end, or is refused `BUSY` (§ Registry Workers).
+  them once it settles, under the settle bound above. A pass binds a record at most once for the
+  function that holds it, and none binds it again once its driver is withdrawn, until a hotplug
+  arrival takes the record over, so a second request over the same directory binds nothing; a
+  limited driver's bound devices are counted across passes by driver name (`BoundCounts`), so each
+  pass binds it only to the devices its limit leaves, and a device's hotplug removal returns its
+  instance. A request with no directory cap or no path, before `SET_DRIVERS_DIR`, or while an
+  earlier one is not done gets `INVALID_REQUEST`. A `QUERY_DEVICE` whose answer would name no driver
+  waits until the pass and its settle end, or is refused `BUSY` (§ Registry Workers).
 
   The [`test-dma`](../../drivers/test-dma/README.md) fixture is bound like any
   driver: its declaration matches QEMU's `edu` device (PCI `1234:11e8`, which

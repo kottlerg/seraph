@@ -257,6 +257,25 @@ pub const fn decode_fault(lo: u64, hi: u64) -> Option<Fault>
     })
 }
 
+/// Read and decode the fault recording register at offset `off` through
+/// `read`, which reads a 64-bit register; `None` when it records no fault.
+/// The unit sets `F` once the record's other fields are written (section
+/// 11.4.11), so the high word, which holds it, is read first: read after the
+/// low word, it could name a fault recorded between the two reads, whose
+/// address the low word read does not hold.
+pub fn read_fault(off: usize, mut read: impl FnMut(usize) -> u64) -> Option<Fault>
+{
+    let high = read(off.saturating_add(FAULT_HIGH));
+    if high & FAULT_CLEAR == 0
+    {
+        return None;
+    }
+    decode_fault(read(off), high)
+}
+
+/// The offset of a fault recording register's high word in it.
+pub const FAULT_HIGH: usize = 8;
+
 /// The high word written back to clear a fault recording register: its `F`
 /// bit, which is write-1-to-clear.
 pub const FAULT_CLEAR: u64 = 1 << 63;
@@ -265,6 +284,31 @@ pub const FAULT_CLEAR: u64 = 1 << 63;
 mod tests
 {
     use super::*;
+
+    // Defect caught: a fault the unit records while its register is read
+    // reported with the address the register held before.
+    #[test]
+    fn a_fault_recorded_during_its_read_is_read_whole_or_left_for_the_next_poll()
+    {
+        const OFF: usize = 0x220;
+        let recorded = [0xdead_b000, (1 << 63) | (6 << 32) | 0x18];
+        // The unit records the fault before the read numbered `at`.
+        for at in 0..3
+        {
+            let mut register = [0x1111_1000, 0];
+            let mut reads = 0;
+            let fault = read_fault(OFF, |off| {
+                if reads == at
+                {
+                    register = recorded;
+                }
+                reads += 1;
+                register[(off - OFF) / 8]
+            });
+            let whole = decode_fault(recorded[0], recorded[1]);
+            assert_eq!(fault, if at == 0 { whole } else { None });
+        }
+    }
 
     #[test]
     fn a_q35_default_capability_decodes()

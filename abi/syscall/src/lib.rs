@@ -2374,7 +2374,8 @@ pub enum SystemInfoType
     /// Boot protocol version used by the bootloader.
     /// Userspace can use this to interpret fields in the boot info struct.
     BootProtocolVersion = 5,
-    /// Microseconds elapsed since kernel timer initialisation.
+    /// Microseconds elapsed since kernel timer initialisation, on the
+    /// monotonic clock, which stops across a system sleep.
     /// Returns 0 if the timer has not been initialised yet.
     ElapsedUs = 6,
     /// Index of the CPU on which the calling thread is currently executing.

@@ -109,6 +109,7 @@ mod ap_step;
 mod arch;
 mod bounded_wait;
 mod cap;
+mod clock;
 mod console;
 mod cpu_mask;
 mod entropy;

@@ -23,6 +23,7 @@ core/kernel/
 │   ├── main.rs                 # kernel_entry() — arch-neutral init sequence
 │   ├── ap_step.rs              # The bring-up step the AP being started last reached
 │   ├── bounded_wait.rs         # Clock-bounded busy waits with a spin-count fallback
+│   ├── clock.rs                # Monotonic clock: a counter plus an offset; host-tested
 │   ├── console.rs              # Early console: serial and framebuffer output
 │   ├── cpu_mask.rs             # Sets of logical CPU indices, as wide as the boot's CPU count
 │   ├── framebuffer.rs          # Framebuffer text renderer

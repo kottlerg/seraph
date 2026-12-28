@@ -54,6 +54,13 @@
 //! [`current_tick`]) so that sleep deadlines stay phase-locked with
 //! userspace `Instant::now()` across host preemption windows.
 //!
+//! # Clock
+//! The monotonic clock is the TSC plus one offset ([`crate::clock`]), so it
+//! continues where it was when a system sleep resets the TSC. Every stamp the
+//! kernel keeps and every deadline is a clock value; `IA32_TSC_DEADLINE` takes
+//! the TSC value a deadline falls due at. The rate probes, [`delay_us`] and a
+//! CPU's first deadline read the TSC itself.
+//!
 //! # Modification notes
 //! - To change the tick period: pass a different `period_us` to `init()`.
 //! - To get higher resolution (periodic mode): reduce divide ratio and
@@ -97,6 +104,8 @@ use super::interrupts;
 use super::interrupts::{apic_read, apic_write};
 #[cfg(not(test))]
 use super::timer_rate::{self, Leaf15, NoSource, PitFault, PitWindow, Source, TscRate};
+#[cfg(not(test))]
+use crate::clock::{self, MonotonicClock};
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -179,9 +188,10 @@ static PERIOD_TSC_TICKS: AtomicU64 = AtomicU64::new(0);
 
 // ── High-resolution time state ────────────────────────────────────────────────
 
-/// TSC value recorded once the TSC rate is known ("boot time = 0").
-/// Zero means not yet calibrated.
-static BOOT_TSC: AtomicU64 = AtomicU64::new(0);
+/// The monotonic clock over the TSC, started once the TSC rate is known
+/// ("boot time = 0").
+#[cfg(not(test))]
+static CLOCK: MonotonicClock = MonotonicClock::new();
 
 /// TSC ticks per microsecond, from the rate source [`init`] takes (whole
 /// ticks; the plausible floor keeps it at 100 or more). Zero means not yet
@@ -516,7 +526,7 @@ pub unsafe fn init(period_us: u64)
             crate::fatal("timer: no TSC rate source");
         }
     };
-    BOOT_TSC.store(read_tsc(), Ordering::Relaxed);
+    CLOCK.set(0, read_tsc());
     TSC_PER_US.store(tsc_hz / 1_000_000, Ordering::Relaxed);
     // A zero period is taken as one microsecond.
     INTERRUPT_RATE.store(
@@ -691,7 +701,7 @@ pub fn delay_us(_us: u64) {}
 /// `common_irq_trampoline` invokes for the timer vector, with the interrupted
 /// RIP when the tick interrupted ring 3 (`user_pc`), `None` otherwise.
 ///
-/// Reads the TSC once. In TSC-deadline mode, re-arms the (one-shot) deadline
+/// Reads the clock once. In TSC-deadline mode, re-arms the (one-shot) deadline
 /// first, a period from that read; periodic mode reloads in hardware, and the
 /// next tick is due a period from the read. Then records the tick's lateness
 /// against the deadline the previous tick armed (`sched::late_tick::on_tick`),
@@ -702,7 +712,7 @@ pub fn delay_us(_us: u64) {}
 #[cfg(not(test))]
 pub fn timer_isr(user_pc: Option<u64>)
 {
-    let now = read_tsc();
+    let now = clock_now();
     let period = PERIOD_TSC_TICKS.load(Ordering::Relaxed);
     let next = now.wrapping_add(period);
     if TSC_DEADLINE_MODE.load(Ordering::Relaxed)
@@ -712,7 +722,7 @@ pub fn timer_isr(user_pc: Option<u64>)
         // SAFETY: wrmsr to IA32_TSC_DEADLINE with a future TSC value; the
         // mode was established by init()/init_ap() on this core.
         unsafe {
-            cpu::write_msr(IA32_TSC_DEADLINE, next);
+            cpu::write_msr(IA32_TSC_DEADLINE, CLOCK.counter_at(next));
         }
     }
     crate::sched::late_tick::on_tick(now, next, period, user_pc);
@@ -745,14 +755,31 @@ pub fn current_tick() -> u64
     0
 }
 
-/// The clock [`current_tick`] counts, read raw: the TSC. A stamp taken on a
-/// hot path, which a reader converts with [`tick_at`] when it needs the
-/// tick, pays a counter read and none of `current_tick`'s divisions.
+/// The clock [`current_tick`] counts, read raw: the monotonic clock in TSC
+/// ticks. A stamp taken on a hot path, which a reader converts with
+/// [`tick_at`] when it needs the tick, pays a counter read and none of
+/// `current_tick`'s divisions.
 #[cfg(not(test))]
 #[inline]
 pub fn clock_now() -> u64
 {
-    read_tsc()
+    CLOCK.at(read_tsc())
+}
+
+/// Make the clock continue from `held`, the value [`clock_now`] returned just
+/// before a system sleep, whatever the TSC reads after it
+/// (docs/power-management.md § The Monotonic Clock).
+///
+/// The wake calls it on the boot CPU before anything reads the clock, with
+/// interrupts off and before it starts another CPU.
+#[cfg(not(test))]
+#[expect(
+    dead_code,
+    reason = "the resume path of a system sleep, its one caller, does not exist yet (#1934)"
+)]
+pub fn continue_clock(held: u64)
+{
+    CLOCK.set(held, read_tsc());
 }
 
 /// Test stub — host tests have no TSC.
@@ -768,17 +795,9 @@ pub fn clock_now() -> u64
 #[cfg(not(test))]
 pub fn tick_at(clock: u64) -> u64
 {
-    let Some(us) = us_at(clock)
-    else
-    {
-        return 0;
-    };
-    let tps = INTERRUPT_RATE.load(Ordering::Relaxed);
-    if tps == 0
-    {
-        return 0;
-    }
-    us.saturating_mul(tps) / 1_000_000
+    us_at(clock).map_or(0, |us| {
+        clock::tick_of(us, INTERRUPT_RATE.load(Ordering::Relaxed))
+    })
 }
 
 /// Test stub — host tests have no TSC calibration.
@@ -812,16 +831,33 @@ pub fn tsc_hz() -> u64
 #[cfg(not(test))]
 pub fn elapsed_us() -> Option<u64>
 {
-    us_at(read_tsc())
+    us_at(clock_now())
 }
 
-/// Microseconds from timer calibration to the TSC value `tsc`, or `None`
+/// Microseconds from timer calibration to the clock value `clock`, or `None`
 /// before calibration: [`elapsed_us`]'s conversion, which the late-tick
 /// record (`sched::late_tick`) applies to the clock values it stamps.
 #[cfg(not(test))]
-pub fn us_at(tsc: u64) -> Option<u64>
+pub fn us_at(clock: u64) -> Option<u64>
 {
-    let per_us = TSC_PER_US.load(Ordering::Relaxed);
-    let boot = BOOT_TSC.load(Ordering::Relaxed);
-    tsc.saturating_sub(boot).checked_div(per_us)
+    us_of(
+        clock::since_start(clock),
+        TSC_PER_US.load(Ordering::Relaxed),
+    )
 }
+
+/// `ticks` TSC ticks in microseconds at `rate` ticks a microsecond
+/// ([`TSC_PER_US`]); `None` while the rate is 0, not yet known.
+#[inline]
+pub fn us_of(ticks: u64, rate: u64) -> Option<u64>
+{
+    ticks.checked_div(rate)
+}
+
+/// The rate the clock's host tests run at, in [`us_of`]'s unit: a 3 GHz TSC.
+#[cfg(test)]
+pub const TEST_RATE: u64 = 3_000;
+
+/// Counter ticks in a microsecond at [`TEST_RATE`].
+#[cfg(test)]
+pub const TEST_COUNTS_PER_US: u64 = 3_000;

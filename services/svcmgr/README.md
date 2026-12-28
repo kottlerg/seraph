@@ -14,7 +14,7 @@ svcmgr also owns the system-wide discovery registry: it publishes the well-known
 registry itself, its own names from the source caps init endows it with at handover, a
 `devmgr.class.<stem>` per device class file (`<stem>` is the file's name without `.class`), and each
 provider's `provides` names, like `pwrmgr.shutdown`, `acpid.power` and `timed`, from the provider's
-launch, or for a provider a seed cycle seeds ahead of its launch, from the endpoint svcmgr creates
+launch, or for a provider a seed cycle seeds ahead of its launch, from the endpoints svcmgr creates
 for it first, its names reserved for seeds until it launches
 ([docs/service-definitions.md](docs/service-definitions.md) § Reconciliation). Consumers resolve any
 name through their `.svc` `seed = ...` line at launch time, and a public name also via
@@ -234,15 +234,15 @@ mark through `std::os::seraph::CSpaceHeadroom`, whose rule
 `CSPACE_LOW_WATER` plus a page's slots, or a growth budget below a page, it funds the slot-page pool
 from memmgr for `CSPACE_TOPUP_SLOTS` ([`headroom.rs`](src/headroom.rs)). The mark is the slots one
 launch takes apart from its recipe's names, and the four the stop thread takes for one
-`LIST_STOP_SOURCES` reply, which a launch then leaves free: 49.
+`LIST_STOP_SOURCES` reply, which a launch then leaves free: 52.
 
 svcmgr holds it before each turn of its main loop and before it stores a `PUBLISH_ENDPOINT`'s
 capability, and, with a slot more for each name the recipe seeds or provides, before each launch,
-each restart, and each endpoint it creates ahead of a seed cycle. A failed top-up is retried at the
-next hold, and the main loop logs a run of them once, after the log sink's wait when the run
-outlasts one, since no log sink receives a line meanwhile. While a top-up is refused, a publish is
-answered `REGISTER_REJECTED`, and a launch or restart the free slots do not cover fails as refused
-for want of memory before it creates anything, so a restart waits for memory
+each restart, and the endpoints it creates for a provider ahead of a seed cycle. A failed top-up is
+retried at the next hold, and the main loop logs a run of them once, after the log sink's wait when
+the run outlasts one, since no log sink receives a line meanwhile. While a top-up is refused, a
+publish is answered `REGISTER_REJECTED`, and a launch or restart the free slots do not cover fails
+as refused for want of memory before it creates anything, so a restart waits for memory
 ([docs/restart-protocol.md](docs/restart-protocol.md) § Decision tree). Any other request keeps no
 capability. A name's derive that fails for want of a slot all the same leaves the name published
 ([docs/ipc-interface.md](docs/ipc-interface.md) § Label 4: `QUERY_ENDPOINT`).

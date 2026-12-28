@@ -72,12 +72,18 @@ pub struct ServiceEntry
     pub provided_endpoint: u64,
     /// Persistent stop endpoint svcmgr created for a `stop_endpoint = yes`
     /// service: the source half, held like [`Self::provided_endpoint`] for the
-    /// service's life. Each instance receives a RECV derivation in its last
-    /// bootstrap slot, after its seeds, its authority caps, its core-death RECV
+    /// service's life. Each instance receives a RECV derivation in the bootstrap
+    /// slot after its seeds, its authority caps, its core-death RECV
     /// and its session creator, and `svcmgr_labels::LIST_STOP_SOURCES` hands a
     /// stop-authority holder its stop-badged SEND on this endpoint in place of
     /// the service endpoint. Zero for every other service.
     pub stop_endpoint: u64,
+    /// Persistent shutdown endpoint svcmgr created for a service whose
+    /// `provides` has an entry on it (`Definition::shutdown_endpoint`): the
+    /// source half, held like [`Self::provided_endpoint`] for the service's
+    /// life. Each instance receives a RECV derivation in its last bootstrap
+    /// slot. Zero for every other service.
+    pub shutdown_endpoint: u64,
     /// VFS path used to respawn this service via svcmgr-side walk +
     /// `CREATE_FROM_FILE`. The sole restart source: every restartable
     /// service is reloaded from the filesystem.
@@ -181,6 +187,7 @@ impl ServiceEntry
             aspace_cap: 0,
             provided_endpoint: 0,
             stop_endpoint: 0,
+            shutdown_endpoint: 0,
             vfs_path: String::new(),
             restart_policy: 0,
             system_critical: false,

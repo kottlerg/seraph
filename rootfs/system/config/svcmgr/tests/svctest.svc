@@ -111,6 +111,11 @@
 # timed_gate and stopsrc_gate phases send malformed requests alone. They ride
 # after swapd.restore; stopsrc.ctl.test stays zero in a boot that stages no
 # stopsrc.
+# sessiond.shutdown is the SHUTDOWN_AUTHORITY SEND on sessiond's shutdown
+# endpoint, which pwrmgr's recipe seeds too: the sessiond_operator phase checks
+# that endpoint's gate through it, and the sessiond_shutdown phase ends and
+# resumes every session while sessiond's service threads are held. It rides
+# after stopsrc.ctl.test.
 # stop_authority = yes delivers svcmgr's stop-kind SEND in the slot
 # after that, through which the svcmgr_stop_service phase stops and lists
 # services and lists the stop sources. pmu_authority = yes delivers svcmgr's
@@ -138,7 +143,7 @@ restart   = never
 critical  = no
 namespace = universal
 cwd       = /data/owners
-seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount vfsd.deny logd.query devmgr.class.serial devmgr.class.input devmgr.class.test-dma devmgr.class.test-fault devmgr.class.serial-deny devmgr.class.input-deny devmgr.class.framebuffer-deny vfsd.swap sessiond.operator devmgr.class.hwrng devmgr.class.hwrng-deny memmgr.swap devmgr.class.rtc svcmgr.grant crashd.core logd.flush logd.follow logd.control devmgr.class.block vfsd.sessions.test logd.sessions.test acpid.power.test swapd.restore pwrmgr.shutdown.test timed.test stopsrc.ctl.test
+seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount vfsd.deny logd.query devmgr.class.serial devmgr.class.input devmgr.class.test-dma devmgr.class.test-fault devmgr.class.serial-deny devmgr.class.input-deny devmgr.class.framebuffer-deny vfsd.swap sessiond.operator devmgr.class.hwrng devmgr.class.hwrng-deny memmgr.swap devmgr.class.rtc svcmgr.grant crashd.core logd.flush logd.follow logd.control devmgr.class.block vfsd.sessions.test logd.sessions.test acpid.power.test swapd.restore pwrmgr.shutdown.test timed.test stopsrc.ctl.test sessiond.shutdown
 debug_authority = yes
 stop_authority  = yes
 pmu_authority   = yes

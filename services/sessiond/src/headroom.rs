@@ -27,6 +27,8 @@ pub enum Thread
     Service,
     /// The stop thread, sessiond's main thread.
     Stop,
+    /// The shutdown thread (`Sessiond::serve_shutdown`).
+    Shutdown,
     /// The end thread (`vfsd::Vfsd::serve_ends`).
     End,
     /// The log end thread (`logd::Logd::serve_ends`).
@@ -47,9 +49,10 @@ pub enum Thread
 impl Thread
 {
     /// Every kind.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Service,
         Self::Stop,
+        Self::Shutdown,
         Self::End,
         Self::LogEnd,
         Self::LogdRestart,
@@ -66,6 +69,7 @@ impl Thread
         {
             Self::Service => "service",
             Self::Stop => "main",
+            Self::Shutdown => "shutdown",
             Self::End => "end",
             Self::LogEnd => "log end",
             Self::LogdRestart => "logd restart",
@@ -83,6 +87,7 @@ impl Thread
         {
             Self::Service => crate::SERVICE_THREADS,
             Self::Stop
+            | Self::Shutdown
             | Self::End
             | Self::LogEnd
             | Self::LogdRestart

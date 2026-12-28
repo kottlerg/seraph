@@ -451,14 +451,17 @@ pub struct Definition
     /// Published-registry names svcmgr resolves at launch time and
     /// injects positionally into the child's bootstrap rounds.
     pub seed: Vec<String>,
-    /// Registry names this service's own service endpoint is published
+    /// Registry names this service's own endpoints are published
     /// under. When non-empty, svcmgr's launch path creates a service
     /// endpoint, serves its RECV half as bootstrap cap[0] (ahead of the
     /// `seed` caps), and publishes one SEND half per entry — each stamped
-    /// with that entry's [`ProvidedName::badge`] — into the discovery
-    /// registry. The endpoint persists across restarts (svcmgr holds the
-    /// source), so cached client caps survive a crash-restart cycle and no
-    /// re-publish is needed. Empty for pure-consumer services that only
+    /// with that entry's [`ProvidedName::badge`], on the endpoint
+    /// [`ProvidedName::endpoint`] states — into the discovery
+    /// registry. When an entry is on the shutdown endpoint
+    /// ([`Definition::shutdown_endpoint`]) it creates that one too and serves
+    /// its RECV half in the last bootstrap slot. The endpoints persist across
+    /// restarts (svcmgr holds the sources), so cached client caps survive a
+    /// crash-restart cycle and no re-publish is needed. Empty for pure-consumer services that only
     /// receive `seed` caps. Reconciliation launches a provider ahead of pure
     /// consumers, and after each provider whose name it seeds
     /// ([`launch_order`]), so its names resolve before they are queried.
@@ -575,6 +578,19 @@ pub struct Definition
     pub sched_max: Option<u8>,
 }
 
+impl Definition
+{
+    /// Whether svcmgr makes the service a shutdown endpoint: an entry of its
+    /// `provides` names a right served there (`provides::Endpoint::Shutdown`).
+    #[must_use]
+    pub fn shutdown_endpoint(&self) -> bool
+    {
+        self.provides
+            .iter()
+            .any(|p| p.endpoint == provides::Endpoint::Shutdown)
+    }
+}
+
 /// One published name in a service's `provides = ...` list, with the
 /// badge svcmgr stamps on the SEND it publishes ([`provides`]).
 ///
@@ -597,6 +613,9 @@ pub struct ProvidedName
     /// can move caps to the provider. Such a name is seed-only, so
     /// `QUERY_ENDPOINT` never yields `GRANT`.
     pub grant: bool,
+    /// The endpoint of the provider's the SEND is on, which the entry's rights
+    /// decide (`provides::NamedRight::endpoint`).
+    pub endpoint: provides::Endpoint,
 }
 
 impl ProvidedName

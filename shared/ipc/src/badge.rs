@@ -440,11 +440,16 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
             rights: Rights::NONE,
         },
     ],
-    // sessiond's service endpoint: the client, with its operator, shutdown,
-    // console and remote rights.
+    // sessiond's service endpoint: the client, with its operator, console and
+    // remote rights.
     &[KindRights {
         kind: Kind::CLIENT,
         rights: sessiond_labels::CLIENT_RIGHTS,
+    }],
+    // sessiond's shutdown endpoint: the client, with its one right.
+    &[KindRights {
+        kind: Kind::CLIENT,
+        rights: sessiond_labels::SHUTDOWN_AUTHORITY,
     }],
     // sessiond's stop endpoint, a stop source: the client and the stop kind.
     &[

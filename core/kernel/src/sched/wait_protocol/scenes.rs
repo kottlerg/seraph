@@ -559,6 +559,25 @@ const OBJECT_DEATHS: &[Case] = &[
         ],
     },
     Case {
+        // Two ends from outside wait for the lock of the object that goes.
+        name: "drop_cancel",
+        scene: Scene {
+            cpus: 3,
+            ticks: &[2],
+            members: &[],
+            threads: &[
+                on(0, &[Act::Wait { for_ticks: 1 }, WAIT]),
+                on(1, &[Act::Upcall(0)]),
+                on(2, &[Act::Drop(On::Notification)]),
+            ],
+            runs: DRAWN,
+        },
+        reached: &[
+            &[&[TimedOut, Interrupted], &[Done], &[Done]],
+            &[&[Interrupted, Gone], &[Done], &[Done]],
+        ],
+    },
+    Case {
         name: "queue_drop",
         scene: Scene {
             cpus: 3,

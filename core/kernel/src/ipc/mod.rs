@@ -834,8 +834,6 @@ pub(crate) unsafe fn unlink_waiter(
     }
 }
 
-#[cfg(test)]
-mod bound_source_model;
 pub mod endpoint;
 pub mod event_queue;
 pub mod fault;

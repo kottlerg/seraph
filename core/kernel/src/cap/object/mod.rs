@@ -4281,6 +4281,30 @@ const _: () = assert!(
     "an IPC source needs a drop its teardown does not make"
 );
 
+/// What the objects of the IPC sources and wait sets start with: the header,
+/// then the pointer to the state, which starts with a
+/// [`SourceHeader`](crate::ipc::source::SourceHeader) whatever its type.
+#[cfg(not(test))]
+#[repr(C)]
+struct SourceObject
+{
+    header: KernelObjectHeader,
+    state: *mut crate::ipc::source::SourceHeader,
+}
+
+#[cfg(not(test))]
+const _: () = {
+    use core::mem::offset_of;
+    let state = offset_of!(SourceObject, state);
+    assert!(
+        offset_of!(EndpointObject, state) == state
+            && offset_of!(NotificationObject, state) == state
+            && offset_of!(EventQueueObject, state) == state
+            && offset_of!(WaitSetObject, state) == state,
+        "an IPC source's object keeps its state pointer elsewhere"
+    );
+};
+
 /// The state of an object that threads wait on, by its type.
 #[cfg(not(test))]
 enum Source
@@ -4337,37 +4361,6 @@ impl Source
             | ObjectType::EntropyControl
             | ObjectType::KernelLog
             | ObjectType::PmuControl => crate::fatal("Source::of: nothing waits on the object"),
-        }
-    }
-
-    /// The lock of the state.
-    ///
-    /// # Safety
-    /// The object is live for `'a`.
-    unsafe fn lock<'a>(&self) -> &'a crate::sync::Spinlock
-    {
-        match *self
-        {
-            Self::Endpoint(state) =>
-            {
-                // SAFETY: contract.
-                unsafe { &(*state).header.lock }
-            }
-            Self::Notification(state) =>
-            {
-                // SAFETY: contract.
-                unsafe { &(*state).header.lock }
-            }
-            Self::EventQueue(state) =>
-            {
-                // SAFETY: contract.
-                unsafe { &(*state).header.lock }
-            }
-            Self::WaitSet(state) =>
-            {
-                // SAFETY: contract.
-                unsafe { &(*state).header.lock }
-            }
         }
     }
 }
@@ -4464,10 +4457,12 @@ unsafe fn source_bytes(source: NonNull<KernelObjectHeader>) -> u64
 #[cfg(not(test))]
 unsafe fn wait_out_source(source: NonNull<KernelObjectHeader>)
 {
-    // SAFETY: contract.
-    let state = unsafe { Source::of(source) };
-    // SAFETY: live until the object's free.
-    let lock = unsafe { state.lock() };
+    // SAFETY: the header starts the object of an IPC source or a wait set
+    // (contract), each a SourceObject up to its state pointer.
+    let state = unsafe { (*source.as_ptr().cast::<SourceObject>()).state };
+    // SAFETY: the state is live until the object's free, and starts with a
+    // SourceHeader.
+    let lock = unsafe { &(*state).lock };
     // SAFETY: the source is drained, so no binding names it; no lock is held.
     unsafe { crate::ipc::wait_out_bound_tickets(lock) };
     debug_assert!(

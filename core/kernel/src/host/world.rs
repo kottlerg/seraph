@@ -13,8 +13,9 @@ use std::any::Any;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::thread::{JoinHandle, Thread};
+use std::thread::Thread;
 
 thread_local! {
     /// The world this host thread belongs to: the test's own thread names it
@@ -73,6 +74,19 @@ impl Stage
     }
 }
 
+/// What a host thread does in one run.
+type Part = (&'static Stage, Box<dyn FnOnce() + Send>);
+
+/// A host thread, kept from one run to the next: to start one for each run
+/// costs more than the run.
+struct Host
+{
+    thread: Thread,
+    parts: Sender<Part>,
+    /// It has done its part, and no longer uses the stage.
+    done: Receiver<()>,
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T>
 {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -108,6 +122,7 @@ pub struct World
     /// Which host thread runs on each CPU.
     running: [AtomicPtr<Stage>; CPUS],
     stages: Mutex<Vec<&'static Stage>>,
+    hosts: Mutex<Vec<Host>>,
     over: AtomicBool,
     end: Mutex<Option<Result<End, String>>>,
     test: Thread,
@@ -135,6 +150,7 @@ impl World
             own: Mutex::default(),
             running: Default::default(),
             stages: Mutex::default(),
+            hosts: Mutex::default(),
             over: AtomicBool::new(false),
             end: Mutex::default(),
             test: std::thread::current(),
@@ -238,33 +254,33 @@ impl World
     }
 
     /// Run `actors` to the end of the run, call `check` on the state they
-    /// leave, unless the run repeats another, and end their host threads.
+    /// leave, unless the run repeats another, and end their parts.
     pub fn run(&'static self, actors: Vec<Actor>, check: impl FnOnce())
     {
         self.over.store(false, Ordering::Relaxed);
         *lock(&self.end) = None;
         lock(&self.stages).clear();
-        let mut hosts: Vec<JoinHandle<()>> = Vec::new();
-        for actor in actors
+        let mut hosts = lock(&self.hosts);
+        while hosts.len() < actors.len()
+        {
+            hosts.push(self.start_host());
+        }
+        for (actor, host) in actors.into_iter().zip(&*hosts)
         {
             let stage: &'static Stage = Box::leak(Box::new(Stage {
                 tcb: AtomicPtr::new(actor.tcb),
                 cpu: AtomicUsize::new(actor.on.unwrap_or(0)),
                 go: AtomicBool::new(false),
-                host: Mutex::default(),
+                host: Mutex::new(Some(host.thread.clone())),
             }));
             if let Some(cpu) = actor.on
             {
                 self.running[cpu].store(core::ptr::from_ref(stage).cast_mut(), Ordering::Relaxed);
             }
             lock(&self.stages).push(stage);
-            let program = actor.program;
-            let host = std::thread::Builder::new()
-                .stack_size(512 * 1024)
-                .spawn(move || self.host(stage, program))
-                .expect("a host thread starts");
-            *lock(&stage.host) = Some(host.thread().clone());
-            hosts.push(host);
+            host.parts
+                .send((stage, actor.program))
+                .expect("a host thread takes its part");
         }
         // The CPUs start with the same step each, taken by the exploration as
         // any other.
@@ -293,29 +309,54 @@ impl World
             Ok(End::Redundant) => Ok(()),
             Err(message) => Err(message),
         };
-        self.stop(hosts);
+        self.stop(&hosts);
+        drop(hosts);
         if let Err(message) = end
         {
             panic!("{message}\n{}", self.report());
         }
     }
 
-    fn stop(&self, hosts: Vec<JoinHandle<()>>)
+    fn start_host(&'static self) -> Host
+    {
+        let (parts, taken) = channel::<Part>();
+        let (says, done) = channel();
+        let host = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                for (stage, program) in taken
+                {
+                    self.host(stage, program);
+                    if says.send(()).is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .expect("a host thread starts");
+        Host {
+            thread: host.thread().clone(),
+            parts,
+            done,
+        }
+    }
+
+    fn stop(&self, hosts: &[Host])
     {
         self.over.store(true, Ordering::Release);
         for stage in &*lock(&self.stages)
         {
             stage.resume();
         }
-        for host in hosts
-        {
-            let _ = host.join();
-        }
         let stages = std::mem::take(&mut *lock(&self.stages));
+        for host in &hosts[..stages.len()]
+        {
+            host.done.recv().expect("a host thread ends its part");
+        }
         for stage in stages
         {
             // SAFETY: the stage was leaked by `run`, and its host thread, the
-            // last to use it, has ended.
+            // last to use it, has ended its part.
             drop(unsafe { Box::from_raw(core::ptr::from_ref(stage).cast_mut()) });
         }
     }

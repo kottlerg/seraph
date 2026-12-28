@@ -1830,7 +1830,7 @@ counts in the count of the present phase, and the phase advances only when the o
 so two advances after an instant every release that was under way at it is over, however many have
 begun since. The wait is outside the lock, with interrupt windows, in which the CPU answers the TLB
 shootdowns those releases can wait for. Each release is one batch's at most, gives the reaper every
-object whose size its maker chose (`UnderWay::release`), and keeps its CPU (interrupts masked, or
+object whose size its maker chose (`release_counted`), and keeps its CPU (interrupts masked, or
 preemption disabled in the reaper), so the wait is at most the rest of one batch's release on each
 other CPU.
 

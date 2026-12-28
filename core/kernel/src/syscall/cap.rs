@@ -1085,7 +1085,7 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<super::Progress, SyscallError>
     {
         // SAFETY: the freed slot's reference, which nothing else can release;
         // the running thread's syscall with no lock held.
-        unsafe { releasing.release(freed) };
+        unsafe { crate::cap::unfinished::release_counted(&releasing, freed) };
         return Ok(Progress::Done);
     }
     // SAFETY: the freed slot's reference, which nothing else can release; the
@@ -1188,7 +1188,7 @@ pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
     {
         // SAFETY: the freed slot's reference, which the batch collected;
         // syscall context with no lock held.
-        unsafe { own.release(drains.owed(freed)) };
+        unsafe { unfinished::release_counted(&own, drains.owed(freed)) };
     }
     drop(own);
 

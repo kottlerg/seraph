@@ -2845,7 +2845,7 @@ fn log_self_teardown(tcb: *mut crate::sched::thread::ThreadControlBlock, what: &
 /// ([`FreedRef::as_sent`]). What a thread made itself it tears down itself;
 /// what it was sent, the reaper does ([`crate::cap::reaper`]). A device
 /// capability's reference is a sent one's in every free
-/// ([`UnderWay::release`](crate::cap::unfinished::UnderWay::release)). A dying
+/// ([`release_counted`](crate::cap::unfinished::release_counted)). A dying
 /// `CSpace`'s other slots follow the same rule in its own teardown.
 ///
 /// # Safety

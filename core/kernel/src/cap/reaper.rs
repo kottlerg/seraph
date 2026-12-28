@@ -281,7 +281,7 @@ unsafe fn free_buried() -> bool
     for freed in batch.freed()
     {
         // SAFETY: the freed slot's reference; no lock is held.
-        unsafe { own.release(drains.owed(freed)) };
+        unsafe { unfinished::release_counted(&own, drains.owed(freed)) };
     }
     drop(own);
     crate::percpu::preempt_enable();

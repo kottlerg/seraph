@@ -747,7 +747,7 @@ impl Steps for Kernel
                     // As a sent one's: what the object's own teardown leaves
                     // unreferenced is not torn down in this step.
                     // SAFETY: the freed slot's reference; no lock is held.
-                    unsafe { releasing.release(freed) };
+                    unsafe { crate::cap::unfinished::release_counted(&releasing, freed) };
                 }
             }
         }

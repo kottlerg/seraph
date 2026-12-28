@@ -482,21 +482,18 @@ pub static RELEASES: Releases = Releases::new();
 #[must_use = "a release is counted until this is dropped"]
 pub struct UnderWay<'a>(&'a AtomicU32);
 
+/// Release the reference of a freed slot that `_counted` counts, as a sent
+/// capability's whatever its origin: the object of a device capability is torn
+/// down here, and an unreferenced object whose size its maker chose is the
+/// reaper's. That bounds [`Releases::wait`].
+///
+/// # Safety
+/// As for [`super::object::release_freed`].
 #[cfg(not(test))]
-impl UnderWay<'_>
+pub unsafe fn release_counted(_counted: &UnderWay<'_>, freed: super::freed_ref::FreedRef)
 {
-    /// Release the reference of a freed slot counted in this release, as a sent
-    /// capability's whatever its origin: the object of a device capability is
-    /// torn down here, and an unreferenced object whose size its maker chose is
-    /// the reaper's. That bounds [`Releases::wait`].
-    ///
-    /// # Safety
-    /// As for [`super::object::release_freed`].
-    pub unsafe fn release(&self, freed: super::freed_ref::FreedRef)
-    {
-        // SAFETY: contract.
-        unsafe { super::object::release_freed(freed.as_sent()) };
-    }
+    // SAFETY: contract.
+    unsafe { super::object::release_freed(freed.as_sent()) };
 }
 
 impl Drop for UnderWay<'_>

@@ -1417,43 +1417,19 @@ impl CSpace
 
     /// Call `f` with each non-null slot's header word and kernel object
     /// pointer. Skips slot 0 (permanently null) and unallocated pages.
-    pub fn for_each_object<F>(&self, f: F)
+    pub fn for_each_object<F>(&self, mut f: F)
     where
         F: FnMut(HeaderWord, NonNull<KernelObjectHeader>),
     {
-        self.for_each_object_by_leaf(|| {}, f);
-    }
-
-    /// [`Self::for_each_object`], calling `leaf` before each leaf's slots are
-    /// visited, once per leaf below the grow cursor.
-    ///
-    /// Used by `dealloc_object(CSpaceObj)` to uncount and dec-ref all objects
-    /// before the `CSpace` pages are freed, opening an interrupt window from
-    /// `leaf` every few leaves, since the leaf count is the owner's to choose.
-    pub fn for_each_object_by_leaf<L, F>(&self, mut leaf: L, mut f: F)
-    where
-        L: FnMut(),
-        F: FnMut(HeaderWord, NonNull<KernelObjectHeader>),
-    {
-        for leaf_idx in 0..self.next_leaf()
+        for leaf in 0..self.next_leaf()
         {
-            leaf();
-            let page = self.leaf_ptr(leaf_idx);
-            if page != sentinel_leaf()
+            for slot in self.leaf_slots(leaf)
             {
-                // SAFETY: page is a live leaf of this CSpace (not the
-                // sentinel, checked above), which it keeps until it is
-                // dropped, and every field of a slot is an atomic.
-                let page = unsafe { &*page };
-                let start = usize::from(leaf_idx == 0);
-                for slot in page.slots.iter().skip(start)
+                let word = slot.word();
+                if word.tag() != CapTag::Null
+                    && let Some(obj) = slot.object()
                 {
-                    let word = slot.word();
-                    if word.tag() != CapTag::Null
-                        && let Some(obj) = slot.object()
-                    {
-                        f(word, obj);
-                    }
+                    f(word, obj);
                 }
             }
         }
@@ -2153,8 +2129,6 @@ pub(super) mod tests
     #[test]
     fn for_each_object_yields_each_slot_tag_and_rights()
     {
-        // A dying CSpace's release uncounts each slot from the tag and rights
-        // this walk passes, so they must be the slot's own.
         use crate::cap::slot::EpRights;
         let cs = CSpace::new(0);
         let obj = dummy_object();
@@ -2174,37 +2148,6 @@ pub(super) mod tests
                 (CapTag::Endpoint, EpRights::SEND.erase())
             ]
         );
-    }
-
-    // The defect caught: a release pass whose leaf hook, where its interrupt
-    // windows open, skips a leaf or runs after the slots it should precede,
-    // so a pass over many leaves visits them with no window between.
-    #[test]
-    fn for_each_object_by_leaf_runs_the_hook_before_each_leaf()
-    {
-        use core::cell::Cell;
-        let cs = CSpace::new(0);
-        let obj = dummy_object();
-        // One cap in each of the first three leaves: an insert into a CSpace
-        // with no free slot grows a leaf, and the leaf's other slots are taken
-        // but left empty.
-        for _ in 0..3
-        {
-            transfer(&cs, CapTag::Memory, MemRights::MAP.erase(), obj).unwrap();
-            while cs.free.take_permits(1, 0)
-            {
-                let _empty = cs.take_slot();
-            }
-        }
-        let leaves = Cell::new(0usize);
-        let mut seen_in_leaf = Vec::new();
-        cs.for_each_object_by_leaf(
-            || leaves.set(leaves.get() + 1),
-            |_, _| seen_in_leaf.push(leaves.get()),
-        );
-        assert_eq!(leaves.get(), cs.next_leaf());
-        // Each cap is passed after its own leaf's hook and before the next's.
-        assert_eq!(seen_in_leaf, [1, 2, 3]);
     }
 
     #[test]

@@ -1776,6 +1776,7 @@ unsafe fn kernel_entry_post_rebase(
                             crate::ipc::fault::FAULT_CLASSES],
                         fault_outcome: core::sync::atomic::AtomicU8::new(0),
                         fault_redirect: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+                        owed_delete: cap::hosted::OwedDelete::new(),
                         in_fault_delivery: false,
                         fault_delivery_class: 0,
                         fault_rebound: false,

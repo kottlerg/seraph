@@ -814,18 +814,17 @@ pub unsafe fn waitset_remove(ws: *mut WaitSetState, source_ptr: *mut u8) -> Resu
     Ok(())
 }
 
-/// Members [`wait_set_drop`] detaches between two interrupt windows: the
-/// set's lock is released and an
-/// [`interrupt_window`](crate::cap::object::interrupt_window) opened after
-/// each such batch, so the walk of a set sized to `WAIT_SET_MAX_MEMBERS`
-/// masks interrupts for one batch at a time.
+/// Members a call of [`wait_set_drop`] detaches, so the walk of a set sized to
+/// `WAIT_SET_MAX_MEMBERS` holds the set's lock, and masks interrupts, for one
+/// batch at a time.
 #[cfg(not(test))]
 const DETACH_BATCH_MEMBERS: u32 = 16;
 
 /// Tear down `ws`, whose last reference is gone: detach every member from
 /// its source, then wake every blocked waiter with its park stamped
-/// `PARK_DISPOSITION_INTERRUPTED`. The caller, the `WaitSet` arm of
-/// `cap::object::dealloc_object_one`, frees the set afterwards.
+/// `PARK_DISPOSITION_INTERRUPTED`. A call does one batch of either and returns
+/// whether something is left; `*from`, which starts at 0, is the member the
+/// next call goes on with. The set's teardown frees it afterwards.
 ///
 /// A member holds no reference on its source, so the source may be torn down
 /// at the same time; whichever teardown reaches the source's lock first
@@ -851,10 +850,9 @@ const DETACH_BATCH_MEMBERS: u32 = 16;
 /// `ws` must be a valid pointer to a set whose last reference is gone. After
 /// this call `ws` itself is NOT freed — the caller drops the outer
 /// `WaitSetObject` storage, after waiting out the tickets on `ws.lock`. No
-/// lock is held, and interrupts may be taken (the walk and the waiter drain
-/// open interrupt windows).
+/// lock is held.
 #[cfg(not(test))]
-pub unsafe fn wait_set_drop(ws: *mut WaitSetState)
+pub unsafe fn wait_set_drop(ws: *mut WaitSetState, from: &mut usize) -> bool
 {
     // SAFETY: ws valid for &mut access for the duration; the caller is
     // dealloc_object on a refcount==0 cap, and every other path that reaches
@@ -862,21 +860,18 @@ pub unsafe fn wait_set_drop(ws: *mut WaitSetState)
     let ws_ref = unsafe { &mut *ws };
 
     // SAFETY: the returned flags are passed, through the walk and the drain,
-    // to the unlock_raw below; no lock is held (contract).
-    let mut saved = unsafe { ws_ref.lock.lock_raw() };
+    // to an unlock_raw below; no lock is held (contract).
+    let saved = unsafe { ws_ref.lock.lock_raw() };
     let mut in_batch = 0u32;
-    for idx in 0..usize::from(ws_ref.capacity)
+    for idx in *from..usize::from(ws_ref.capacity)
     {
         if in_batch == DETACH_BATCH_MEMBERS
         {
-            in_batch = 0;
             // SAFETY: ws.lock is held with flags `saved`, and no other lock.
             unsafe { ws_ref.lock.unlock_raw(saved) };
-            crate::cap::object::interrupt_window();
-            // SAFETY: the set is live until the caller's free; paired with
-            // the next unlock_raw of `saved`.
-            saved = unsafe { ws_ref.lock.lock_raw() };
+            return true;
         }
+        *from = idx.saturating_add(1);
         let Some((source_ptr, source_tag)) = ws_ref
             .members()
             .get(idx)
@@ -947,18 +942,16 @@ pub unsafe fn wait_set_drop(ws: *mut WaitSetState)
         "wait_set_drop: a member or a ready entry outlived the detach walk"
     );
 
-    // Under ws.lock, a batch at a time, claim and wake every blocked waiter
-    // with its park stamped INTERRUPTED (the destroyed wait set cancels the
+    // Under ws.lock claim and wake a batch of the blocked waiters
+    // with their parks stamped INTERRUPTED (the destroyed wait set cancels the
     // wait; `SYS_WAIT_SET_WAIT` returns Interrupted). No reference is left
     // to wait on the set through, so no waiter joins meanwhile.
-    // SAFETY: ws.lock held with flags `saved`, and no other lock; the wait
-    // set is live until the caller's free, and the caller may take
-    // interrupts.
-    unsafe {
-        crate::ipc::interrupt_all_waiters(&raw mut ws_ref.waiters, &ws_ref.lock, &mut saved);
-    }
-    // SAFETY: `saved` is the flags of the drain's last hold of this lock.
+    // SAFETY: ws.lock is held, and no other lock; the wait set is live until
+    // the caller's free.
+    let left = unsafe { crate::ipc::interrupt_waiters_batch(&raw mut ws_ref.waiters) };
+    // SAFETY: `saved` is this hold's flags.
     unsafe { ws_ref.lock.unlock_raw(saved) };
+    left
 }
 
 /// Detach a source being torn down from the wait set its back-pointer names,

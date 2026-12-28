@@ -217,13 +217,12 @@ code's comments refer here rather than restate it:
   cleared frames in a bounded batch and lower them after the piece's invalidation; a full batch is
   drained first behind an invalidation of the piece on every CPU running the space.
 - **Teardown.** An address space's teardown lowers the count of every frame its user half still
-  maps (`AddressSpace::release_mapped_frames`, a read-only walk of its page tables). It runs only
+  maps (`AddressSpace::release_frames_step`, a read-only walk of its page tables). It runs only
   after every bound thread is stopped and `wait_until_aspace_inactive` confirms no CPU has the
   space loaded; the space's stale TLB entries are then unusable, since a reissued PCID/ASID is
-  flushed before the space that claims it runs. The tables are as many as the owner mapped, so the
-  walk takes the interrupts pending on its CPU before every table but the root
-  (`cap::object::interrupt_window`, with no lock held; capability-internals.md § Teardown): one
-  table's 512 entries at most between two windows.
+  flushed before the space that claims it runs. The tables are as many as the owner mapped, so
+  each step of the teardown takes one leaf table, 512 frames at most, and the pending interrupts
+  are taken between two steps (capability-internals.md § Teardown).
 
 The count belongs to the frame, not to a Memory object, so it follows the frame through
 derivation, split, merge, and the free of the object that mapped it.
@@ -380,7 +379,7 @@ the retained reason under it (`AddressSpace::retained_end`).
 4. **Destruction**: when the address space's reference count reaches zero (see
    [capability-internals.md](capability-internals.md) § Kernel Object Reference
    Counting), the frame-map count of every frame its user half still maps is lowered
-   (`release_mapped_frames`; see Frame Map Table above), then every
+   (`release_frames_step`; see Frame Map Table above), then every
    donation to its page-table pool — the create-time slab included, with the root
    table and the `AddressSpace` itself — is returned to its source Memory cap
    wholesale (see Page Table Node Ownership below and
@@ -770,7 +769,7 @@ lowers 512 counts (§ Frame Map Table), and the stack's frames go back with the 
 the space is destroyed (§ Page Table Node Ownership).
 
 **Readers.** `translate_user_page` adds the page's offset in the window to
-the leaf's frame. The teardown walk (`for_each_user_leaf`) and the page-run scan
+the leaf's frame. The teardown walk (`next_user_leaves`) and the page-run scan
 (`SYS_THREAD_LIST_PAGES`) report each of the 512 pages. The x86-64 spurious-fault check reads
 the large leaf as the page's leaf, and on RISC-V the Svade path sets a missing A or D on a
 megapage with one compare-and-swap, as on a 4 KiB leaf.

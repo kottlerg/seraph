@@ -34,8 +34,8 @@ In scope:
 - `core/kernel/src/ipc/{mod,endpoint,notification,event_queue,wait_set}.rs`
 - `core/kernel/src/syscall/{thread,ipc}.rs`
 - `core/kernel/src/syscall/mod.rs` (`sys_thread_sleep`)
-- `core/kernel/src/cap/object.rs` (`dealloc_object_one` IPC-object arms, and `dealloc_thread` for
-  its Thread arm)
+- `core/kernel/src/cap/object/mod.rs` (the teardown of the IPC objects, and `stop_thread` and
+  `free_thread` for a Thread)
 - `core/kernel/src/arch/{x86_64,riscv64}/{interrupts,timer,context,cpu}.rs`
 - `core/kernel/src/arch/x86_64/{gdt,ap_trampoline}.rs` (per-CPU storage and AP start; riscv64 uses
   `tp` and SBI HSM in `core/kernel/src/arch/riscv64/ap_trampoline.rs`)
@@ -110,7 +110,7 @@ skipping levels, risks deadlock.
    run-queue lock, and is never taken under any of them; at most one registry list lock is held at a
    time.** The live-thread registry (`core/kernel/src/sched/thread_registry.rs`) is one list per
    CPU, each under its own lock; a thread is linked at construction and unlinked at dealloc with its
-   list's registry lock held alone. The object-teardown walk (`stop_threads_bound_to`) holds the
+   list's registry lock held alone. The object-teardown walk (`stop_bound_batch`) holds the
    registry lock while cancelling IPC blocks (`cancel_ipc_block`: the target's `sched_lock`, with
    its sleep-list lock nested for a plain sleeper, then the source lock, waited for in its ticket
    queue with no `sched_lock` held and then held with the target's `sched_lock` under it (rule 7),
@@ -207,23 +207,23 @@ skipping levels, risks deadlock.
    source-lock critical section that commits its park (`arm_timed_park`), before any waker can claim
    it. The multi-waiter drains — the endpoint's send/recv drain (`release_waiters`), its interrupt
    drain (`interrupt_receives`) and the Notification, EventQueue, and WaitSet destroy wakes
-   (`interrupt_all_waiters`) — instead HOLD the source lock across each waiter's pop, claim and
+   (`interrupt_waiters_batch`) — instead HOLD the source lock across each waiter's pop, claim and
    `enqueue_and_wake` (sound precisely because the order is canonical, and `wake_in_flight = 1` per
    waiter blocks a racing `dealloc(waiter)` unlink from freeing a TCB mid-wake), for one batch of
-   `DRAIN_BATCH_WAITERS` (16) waiters at a time (`ipc::drain_in_batches`): between batches the drain
-   releases the lock, opens an interrupt window (`interrupt_window`), and takes the lock again. The
-   waiters not yet released stay queued and unclaimed across the gap, so a canceller, a timed park's
-   expiry, or the waiter's own dealloc claims one by its usual removal under the lock and the drain
-   never meets it again, and each released waiter is woken in the hold that popped it. No thread
-   joins a draining queue (a dying source leaves no reference to park through, and an endpoint with
-   no Receive-right capability left refuses a call or a receive under `ep.lock`), so the queues only
-   shrink and the drain ends, at the source's destruction or its last receiver's release. The
-   interrupt drain, which runs while receivers can still join, visits each CPU's slot once and stops
-   at the first queued receiver of its own round or a later one
-   ([ipc-internals.md](ipc-internals.md) § Wait Queues), so what joins meanwhile does not prolong
-   it. `enqueue_and_wake` dispatches its wakeup IPI only after BOTH the run-queue lock and
-   `(*tcb).sched_lock` are released (never IPI under `sched_lock`). `pull_unpinned_ready` and the
-   softlockup watchdog's per-CPU snapshot (`watchdog_snapshot_cpu`) are the two sites that take
+   `DRAIN_BATCH_WAITERS` (16) waiters at a time: between batches the lock is released, the CPU takes
+   its pending interrupts (in `interrupt_window` within an endpoint drain; between two steps of a
+   teardown), and the lock is taken again. The waiters not yet released stay queued and unclaimed
+   across the gap, so a canceller, a timed park's expiry, or the waiter's own dealloc claims one by
+   its usual removal under the lock and the drain never meets it again, and each released waiter is
+   woken in the hold that popped it. No thread joins a draining queue (a dying source leaves no
+   reference to park through, and an endpoint with no Receive-right capability left refuses a call
+   or a receive under `ep.lock`), so the queues only shrink and the drain ends, at the source's
+   destruction or its last receiver's release. The interrupt drain, which runs while receivers can
+   still join, visits each CPU's slot once and stops at the first queued receiver of its own round
+   or a later one ([ipc-internals.md](ipc-internals.md) § Wait Queues), so what joins meanwhile does
+   not prolong it. `enqueue_and_wake` dispatches its wakeup IPI only after BOTH the run-queue lock
+   and `(*tcb).sched_lock` are released (never IPI under `sched_lock`). `pull_unpinned_ready` and
+   the softlockup watchdog's per-CPU snapshot (`watchdog_snapshot_cpu`) are the two sites that take
    `(*tcb).sched_lock` via `try_lock_raw` while already holding a run-queue lock — the inverse of
    the canonical order; the `try` backs off on contention (a canonical holder makes it fail), so
    both are deadlock-free. For the pull, the source CPU's run-queue lock pins the candidate so the
@@ -289,8 +289,8 @@ skipping levels, risks deadlock.
    retires `blocked_on_object` inside that hold, at step 11 of [thread-lifecycle-and-sleep.md §
    `dealloc_object(Thread)` Drain
    Protocol](thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol) (the freed TCB's
-   `ipc_state` is never read again). The dealloc paths in `core/kernel/src/cap/object.rs` (Endpoint,
-   Notification, EventQueue, WaitSet, and Thread arms) follow the same source-lock rule. The timer's
+   `ipc_state` is never read again). The teardowns of an Endpoint, Notification, EventQueue,
+   WaitSet, and Thread follow the same source-lock rule. The timer's
    expiry of a timed IPC park (`cancel_for_timeout`) runs this arm code under the same locks, gated
    on the popped park's `park_seq`, with the source lock tried at most `TIMER_SOURCE_TRIES` times
    (`ipc::lock_bound_source_bounded`); a park whose source stays busy is carried and retried at a
@@ -424,8 +424,9 @@ skipping levels, risks deadlock.
    concurrent address-space hold or `dealloc_object(Thread)` already won (preventing UAF / a
    re-introduced run-queue entry over a being-freed TCB). Every exit path clears the target's
    `wake_in_flight` so a waiting `dealloc_object(Thread)` can proceed. This rule applies equally to
-   dealloc-time wake walks (the `dealloc_object_one` Endpoint arm's send/recv heads, its
-   Notification arm's waiter queue (`interrupt_all_waiters`), `event_queue_drop`, `wait_set_drop`).
+   dealloc-time wake walks (an Endpoint teardown's send/recv heads (`release_waiters_batch`), and
+   the waiter queues of `notification_drop`, `event_queue_drop` and `wait_set_drop`
+   (`interrupt_waiters_batch`)).
    The DELIBERATE-placement sibling `enqueue_ready_thread` skips the wake gate's state
    classification: it links a thread already `Ready`, but only one still `Ready` at the `start_seq`
    its caller's commit advanced (otherwise it links nothing and reports the commit superseded, or
@@ -590,29 +591,30 @@ a death-observer chain's release, of an address space's frame release and of an 
 mapping withdrawal, the windows of an exiting thread's death posts, the windows between the 2 MiB
 pieces of `SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` and `SYS_MMIO_MAP`, the windows between
 a registry walk's batches (`thread_registry::for_each`) and between a multi-waiter drain's batches
-(`ipc::drain_in_batches`), the windows between the batches of a `SYS_MEMORY_ZERO`, a
-`SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY` (`syscall::long_call`), the windows between the batches of
-retype's free clear (`FreedClear` in `cap/retype.rs`), the windows between the batches of an
-event-queue creation's ring and observer pool (`zero_event_queue_ring`), and the windows between the
-derivation-lock holds of revocation and the teardown drain (`interrupt_window` in `cap/object.rs`,
-through `DerivationLock::write_unlock_between_batches` for the last) — runs preempt-disabled and
-returns to the saved interrupt state through `restore_interrupts`, which writes that state whatever
-the current one; the contract is stated in [arch-interface.md](arch-interface.md). A window that
-left interrupts enabled behind it would make the rest of the syscall preemptible, and a lock taken
-there could be descheduled mid-hold. A holder MUST NOT park, and MUST NOT wait for another CPU to
-reach the scheduler while holding one of them. `check_lock_hold_preemptible` enforces the rule at
-every acquisition of these locks: an acquisition with interrupts and preemption both enabled by any
-thread other than the idle thread is reported once per lock kind, a debug build halts, and the idle
-exemption asserts the zero slice it rests on. Their order, outermost first: the `MemoryObject` write
-lock(s) of a split or merge (two in pointer order) → `DERIVATION_LOCK`; and the SEED `MemoryObject`
-read lock taken by a retype allocation or free → that object's retype-allocator lock. A
-`SYS_MEMORY_COPY` batch holds the read locks of its source's and its destination's `MemoryObject`
-together, taken in the same pointer order as a merge's two write locks, and one lock when both are
-the same object; a reader waits only for a writer that holds the lock, never for one that waits, so
-the pair could close a cycle only with a merge that holds the lower object's write lock and waits
-for the higher one's, which the order rules out. None of these locks, the `CSpace` lock and the pool
-locks included, is taken inside `DERIVATION_LOCK`: every other tree edit waits for its holder, so a
-hold queues behind no other CPU ([capability-internals.md § Global Derivation
+(`ipc::drain_in_batches`, `ipc::endpoint::release_waiters`), the windows between the batches of a
+`SYS_MEMORY_ZERO`, a `SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY` (`syscall::long_call`), the windows
+between the batches of retype's free clear (`FreedClear` in `cap/retype.rs`), the windows between
+the batches of an event-queue creation's ring and observer pool (`zero_event_queue_ring`), and the
+windows between the derivation-lock holds of revocation and the teardown drain (`interrupt_window`
+in `cap/object/mod.rs`, through `DerivationLock::write_unlock_between_batches` for the last) — runs
+preempt-disabled and returns to the saved interrupt state through `restore_interrupts`, which writes
+that state whatever the current one; the contract is stated in
+[arch-interface.md](arch-interface.md). A window that left interrupts enabled behind it would make
+the rest of the syscall preemptible, and a lock taken there could be descheduled mid-hold. A holder
+MUST NOT park, and MUST NOT wait for another CPU to reach the scheduler while holding one of them.
+`check_lock_hold_preemptible` enforces the rule at every acquisition of these locks: an acquisition
+with interrupts and preemption both enabled by any thread other than the idle thread is reported
+once per lock kind, a debug build halts, and the idle exemption asserts the zero slice it rests on.
+Their order, outermost first: the `MemoryObject` write lock(s) of a split or merge (two in pointer
+order) → `DERIVATION_LOCK`; and the SEED `MemoryObject` read lock taken by a retype allocation or
+free → that object's retype-allocator lock. A `SYS_MEMORY_COPY` batch holds the read locks of its
+source's and its destination's `MemoryObject` together, taken in the same pointer order as a merge's
+two write locks, and one lock when both are the same object; a reader waits only for a writer that
+holds the lock, never for one that waits, so the pair could close a cycle only with a merge that
+holds the lower object's write lock and waits for the higher one's, which the order rules out. None
+of these locks, the `CSpace` lock and the pool locks included, is taken inside `DERIVATION_LOCK`:
+every other tree edit waits for its holder, so a hold queues behind no other CPU
+([capability-internals.md § Global Derivation
 Lock](capability-internals.md#global-derivation-lock)). The `CSpace` lock is taken for growth and
 for a lookup of a busy slot, with no other lock held but in one case: each batch of
 `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY` looks its handle, or both its handles,
@@ -662,7 +664,7 @@ write, and the canonical helper / locks held. Deviations from this table are bug
 | `Running` | `Blocked` (`BlockedOnFault`) | fault redirection — `ipc::fault::fault_dispatch`, or `ipc::fault::copy_fault_dispatch` for a restartable syscall's user-copy fault, delivering a kernel-unresolvable fault to the thread's bound handler endpoint | running CPU (arch fault handler, or the syscall dispatcher's `syscall::deliver_copy_fault` for a user-copy fault) | `endpoint_call(ep, tcb, BlockedOnFault)`, the fault message built in `tcb`'s `ipc_msg`: with a handler waiting it commits `commit_blocked_under_local_lock(tcb, BlockedOnFault, handler)`; otherwise it commits `BlockedOnSend` (`in_fault_delivery` set), and a later receive rebinds it to `BlockedOnFault` via `commit_reply_rebind_under_local_lock`; kernel-synthesized, the faulter takes the caller role in the endpoint call/reply machinery (see [fault-handling.md](../../../docs/fault-handling.md#mechanism-overview)) |
 | `Blocked` (`BlockedOnFault`) | `Ready` | fault reply (`sys_ipc_reply`), cancellation (handler-thread destruction in `dealloc_object(Thread)`, via `server_reply_wake`; the endpoint's drain (`release_waiters`) when no Receive-right capability is left, which records `NoReceiver`; the handler's next `SYS_IPC_RECV`, via `release_unreplied_caller`; each records `Kill`), or a fault-handler binding change (`ipc::fault::claim_fault_park`, which records `Redeliver`; the binding-change `Blocked` → `Ready` row above gives its locks) | wake-issuing CPU | the wake-claim winner records `fault_outcome` (`Resume`, `Declined` for a `FAULT_REPLY_KILL` reply, `Forwarded` for a `FAULT_REPLY_FORWARD` reply to a virtual-memory delivery, `Redirected` or `RedirectRefused` for a `FAULT_REPLY_REDIRECT` reply, `Kill`, `Redeliver`, or `NoReceiver` (`FAULT_OUTCOME_NO_RECEIVER` = 8, a handler endpoint with no Receive-right capability left)) then `enqueue_and_wake(target_cpu)` (`cancel_ipc_block` records `Redeliver` without a wake — the teardown commit that follows leaves the faulter `Exited` — and the `dealloc_object(Thread)` unlink of a dying faulter records nothing); the faulter resumes inside `fault_dispatch` or `copy_fault_dispatch` (re-executing its faulting instruction or syscall, delivering the fault again under the binding current then on `Redeliver`, delivering it to the endpoint `fault_redirect` holds on `Redirected`, delivering it through the exception class on `Forwarded` (`copy_fault_dispatch` takes `Forwarded` as a decline), or taking the unhandled outcome: the kill path, or a copy fault's `InvalidAddress`; `NoReceiver` is also the unhandled outcome, and `deliver_once` returns it at once, without parking, for a delivery to an endpoint with none left, or `Redeliver` when a binding change cancelled that delivery first (`fault_rebound`)) rather than returning a syscall value (see [fault-handling.md](../../../docs/fault-handling.md#delivery-resume-and-kill)) |
 | `*` | `Exited` | `sys_exit` / `sys_aspace_exit` (self) or fault handler | running CPU | `exit_current(reason)` (on the dying CPU; the exit reason and `Exited` are written in one hold of the thread's `sched_lock` and its CPU's `scheduler.lock`, refused if already `Exited`; the case `resident_cpu ==` this CPU of *Residence* below), then `schedule(Requeue::IfRunnable)` |
-| `*` | `Exited` | object teardown (`stop_threads_bound_to`) | calling CPU | under its list's registry lock: one pass of the park-cancelling commit (`commit_cancelling_park_once(Exited)`) with `EXIT_KILLED` (cancelling a `Blocked` target's park first); a pass refused because the target parked again inside it is made again by a later walk, after the registry lock is released and an interrupt window; waits for marked threads after releasing the registry lock (§ Thread Registry) |
+| `*` | `Exited` | object teardown (`stop_bound_batch`) | calling CPU | under its list's registry lock: one pass of the park-cancelling commit (`commit_cancelling_park_once(Exited)`) with `EXIT_KILLED` (cancelling a `Blocked` target's park first); a pass refused because the target parked again inside it is made again by a later walk, after the registry lock is released and the teardown has paused; waits for marked threads after releasing the registry lock (§ Thread Registry) |
 | `*` | `Exited` | `dealloc_object(Thread)` (refcount → 0) | calling CPU | `commit_cancelling_park(Exited)` with no exit reason: `cancel_ipc_block` first (the thread leaves any wait queue before the mark), then the commit under its `sched_lock` and its resident CPU's lock, refused while `park_seq` differs from the snapshot and made again by a new pass after an interrupt window, which writes `Exited` and removes the thread from that CPU's queue; then waits unconditionally for `sched.current != tcb` on its resident CPU *and* `tcb.context_saved == 1` (*Residence*, R3) (see Cross-CPU TCB Ownership) before freeing |
 | `Exited` | `*` | any lifecycle write (`sys_thread_start`, a second exit) | calling CPU | refused: the `Exited` commit (`commit_exited`, `exit_current`, `commit_cancelling_park`) returns `ExitCommit::Refused` before it takes any CPU lock; `commit_start` returns `StartCommit::Refused`, and `enqueue_ready_thread` returns `ReadyLink::Exited` when the target is `Exited` under the thread's `sched_lock` — `Exited` is terminal. A `sys_thread_start` that races an object teardown (§ Thread Registry) or an exit returns `InvalidArgument` and does not revive the thread (see [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#lifecycle-state-machine)). |
 | `Ready` | `Stopped` | `sys_aspace_hold` on a `Ready` thread of the held space | calling CPU | registry walk (its list's registry lock), the thread's `sched_lock`, then its resident CPU's scheduler.lock (*Residence*): the `Stopped` commit, the hold mark set, and `remove_from_queue` on that CPU (`stop_ready_resident`; for a link off that CPU, the same under every CPU's lock, `stop_ready_all_locks`; [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Address-Space Hold) |
@@ -837,7 +839,7 @@ R3, that an `Exited` thread runs on no CPU its `STOPPED` post missed, and that a
 `current`, linked and reserved nowhere, after every step of a three-CPU model of the protocol.
 
 **Sweeps kept.** Two paths still read every CPU, one lock at a time, and neither holds two CPU
-locks. `scan_bound_current`, phase 2 of `stop_threads_bound_to` (§ Thread Registry), must find a
+locks. `scan_bound_current`, phase 2 of `stop_bound_batch` (§ Thread Registry), must find a
 bound thread `current` on any CPU that phase 1 did not commit (one that exited on its own, or was
 bound after the walk): a question about every CPU or every thread. A registry walk would cost O(live
 threads) per pass and hold each list's registry lock in turn, which serialises creation and deletion
@@ -1038,7 +1040,7 @@ to any field MUST hold the lock specified for that field's group. Documented exc
 of `state` that hold no `sched_lock`: `running_thread_stopped` (`core/kernel/src/sched/mod.rs`)
 probes the running thread's own `state` with a volatile read that decides only whether to confirm —
 a positive probe is confirmed under the thread's `sched_lock`, which every `Exited` writer holds;
-and the object-teardown walk (`mark_bound_threads` under its list's registry lock) reads `state` to
+and the object-teardown walk (`mark_bound_batch` under its list's registry lock) reads `state` to
 skip threads already `Exited` (`scan_bound_current` reads it under the bound thread's `sched_lock`,
 try-locked under the remote CPU's `scheduler.lock`). Those reads are sound only because `Exited` is
 monotone (§ ThreadState Transitions): a positive `Exited` read is final, and a negative read is
@@ -1065,7 +1067,7 @@ after it and the idle push bound (§ Wake Protocol Invariants, "Target CPU selec
 | **Reply slot** | `reply_tcb` | `AtomicPtr<ThreadControlBlock>`; lock-free with `Acquire`/`Release` ordering, and `compare_exchange` for cancel. | `endpoint_call` sets it in `bind_server` (and its commit-fail teardown, `rollback_uncommitted_call`, clears it): under `ep.lock` when the call took the server from the receive queue or claimed its slot record under that lock, and under no lock on the local claim of a receiver parked in the call's own CPU's slot, the claim, not a lock, making the server the call's alone and the Release publish ordering the binding ([ipc-internals.md](ipc-internals.md) § Wait Queues); the receive's rebind (`bind_next_sender`) publishes it by an AcqRel `swap` inside the caller's `sched_lock` hold, with a refused rebind publishing nothing; `endpoint_reply` takes no lock and claims it by `compare_exchange(client, null)` for every `SYS_IPC_REPLY`, before the reply reads the caller (a payload, capability, or destination failure after the claim deposits the `IPC_REPLY_TRANSFER_FAILED` reply through `reply_to_call`); `release_unreplied_caller` (the receive entry, releasing a caller an earlier receive bound and the server never replied to) claims it by `swap(null)` (see [ipc-internals.md § Park Dispositions and Episodes](ipc-internals.md#park-dispositions-and-episodes)); cancel/dealloc paths on a remote CPU use `compare_exchange(client, null)` so they never clobber a different client's binding. `reply_tcb` is the one TCB field with no single owning lock — multiple lock domains write it (`endpoint_call` under `ep.lock`, or under no lock on the local claim; the receive's rebind swap under the caller's `sched_lock`; the `endpoint_reply` CAS, which serves every `SYS_IPC_REPLY` (the fault reply and the failure path included), and the `release_unreplied_caller` swap under no lock; the `cancel_ipc_block` and `cancel_for_timeout` `BlockedOnReply`/`BlockedOnFault` CAS, the `ipc::fault::claim_fault_park` CAS of a fault-handler binding change, and the `dealloc_object(Thread)` dying-client arms under the client's `sched_lock`; the `dealloc_object(Thread)` dying-server reply-bound CAS, which runs after the off-CPU gates under no lock), which is why it is atomic. The fault redirection (`BlockedOnFault`) reuses this slot identically: `fault_dispatch` parks the faulter exactly as a caller, so every CAS claimant arbitrates over the same slot. **The binding must be published consistently with the `(ipc_state, blocked_on_object)` pair `dealloc_object(Thread)` uses to find and clear it (#289):** `endpoint_call` commits that pair under `(*tcb).sched_lock` via `commit_blocked_under_local_lock`; the `BlockedOnSend → BlockedOnReply` rebind in the receive (`bind_next_sender`) does the same via `commit_reply_rebind_under_local_lock`, serialising with dealloc's `Exited` mark on the shared per-TCB `sched_lock` (dealloc takes `sched_lock` outer before its resident CPU's scheduler lock). If the caller was stopped or died concurrently the rebind is refused and publishes nothing: inside the same hold it removes a timed call's sleep-list entry and retires the sender's stale `BlockedOnSend` binding, and the receive, whose send-queue dequeue claimed the episode, stamps the abandoned deposit (INTERRUPTED, or REDELIVER for a faulter) and clears `wake_in_flight` before skipping that sender — without the shared hold, dealloc reads a stale `BlockedOnSend` state, takes the wrong unlink arm, and leaves a dangling `reply_tcb` that fires against the freed/reused slot (#289 use-after-free / double-enqueue; #284 TCB-field corruption). **Stop-path UAF (#317) — CLOSURE LEMMA:** the client-side `reply_tcb` CAS (`cancel_ipc_block`, `cancel_for_timeout`, `ipc::fault::claim_fault_park`, and `dealloc_object(Thread)`'s own `BlockedOnReply`/`BlockedOnFault` client arms) dereferences the *server*, which `dealloc_object(Thread)` on the server may concurrently `retype_free`. The CAS therefore runs under the *client's* `(*tcb).sched_lock` gated by a `blocked_on_object == server` re-read, and `dealloc_object(Thread)` on the server nulls a claimed client's `blocked_on_object` under that same client `sched_lock` *strictly before* `retype_free` (and before clearing the client's `wake_in_flight`, so an Exited client cannot be freed first). Hence observing `blocked_on == server` under the client lock witnesses the server is not yet freed, and the CAS dereferences live memory. The lemma covers a client-side claimant up to its own CAS and no further: once that CAS wins, the server's `dealloc_object(Thread)` finds `reply_tcb` empty and frees the server without taking the client's `sched_lock`. So a client-side claimant dereferences the server only inside the hold in which it re-read the binding, and only up to its CAS, which is its last access to the server: it hands the caller's lent turn back (`sched::turn::reclaim_turn`, which debug-asserts the server's `magic`) before the CAS, never after it. That needs a second premise: a claimant that empties the server's `reply_tcb` leaves no binding naming the server that a withdrawer could still pass its re-read on once the server is freed. `cancel_ipc_block`, `cancel_for_timeout` and `claim_fault_park` clear the binding inside their CAS hold; the server-side claimants (`endpoint_reply`, `release_unreplied_caller`, `release_displaced_caller`) clear it in their own `enqueue_and_wake`, while the server is still running its syscall and so cannot be freed; the `dealloc_object(Thread)` dying-client arms clear it in a later hold, which is sound because the client is already `Exited` and no canceller passes its `Blocked` re-check; and `endpoint_call`'s commit-fail rollback empties a slot whose binding was never committed (a refused rebind publishes none); the symmetric `endpoint_reply → client` deref stays pinned by the client's `wake_in_flight` as before. No new atomic — `reply_tcb`'s `Release`-publish / `AcqRel`-CAS / `Acquire`-load pairing is unchanged; this is a lock-scope tightening of the existing rules. `sleep_check_wakeups` claims a timed call's reply park through `cancel_for_timeout`, whose `BlockedOnReply` arm makes the same client-`sched_lock`-held re-read + CAS as `cancel_ipc_block`; no fault park is ever timed. |
 | **Context save/restore** | `saved_state`, `kernel_stack_top`, `trap_frame`, `context_saved` | Owning-CPU's scheduler.lock for the dequeue-side `saved_state` read; each entry from user mode at which the thread can be descheduled points `trap_frame` at the frame it built (see [arch-interface.md](arch-interface.md) § `trap_frame`); another CPU reads or writes the `trap_frame` contents only through `sched::with_held_frame` (the register syscalls), under the target's `sched_lock`, while the target is `current` on no CPU with `context_saved == 1`: a read admits a `Stopped` target, or a `Blocked` one in any IPC state, and a write a `Created` target, whose first register file it stores, or a fault-blocked one; the running CPU writes `saved_state` during `context::switch` (no lock; write is serialised with the next reader by `context_saved` Acquire/Release). | A remote CPU dequeueing this TCB MUST spin-wait on `context_saved` (Acquire load) before reading any other context field. |
 | **Extended-state liveness** | `extended.fpu_cpu` (the CPU whose registers last held the thread's state, `NO_CPU` at creation), `extended.in_use` (riscv64 only: the thread has executed an F/D/V instruction) | The CPU the thread runs on, with interrupts disabled: `fpu::switch_in_restore` and the riscv64 first-use trap (`fpu::first_use_trap`) write `fpu_cpu` when they load the area, and the first-use trap sets `in_use`. | The next CPU to switch the thread in reads both after its Acquire of `context_saved`; no other CPU reads or writes them. ([scheduler.md](scheduler.md) § What Gets Saved and Restored) |
-| **Address-space / capability** | `address_space`, `cspace` (with its registry identity `cspace_id`, `cspace_epoch`), `iopb` | `address_space` and `cspace` are set once at create-time / configure-time and treated as read-only after `sys_thread_start`; `iopb` (the pointer and the port-binding table it heads, bitmap and records) is owned by `(*tcb).sched_lock`. | No cross-CPU write of `address_space` or `cspace` is permitted; reads of them need no lock. `sys_ioport_bind` allocates and installs `iopb` under the lock, from the thread's own `CSpace` pool, while the thread is not `Exited`, and edits its table under the target's `sched_lock`; that `CSpace`'s teardown, when it comes before the thread's, frees the table under the lock (`ioport_bindings::free_tables_bound_to`); an `IoPort` teardown's withdrawal walk rebuilds it under that lock, from any CPU, inside the thread registry walk; `schedule()`'s dispatch flip loads a non-idle `next`'s bitmap into the CPU's TSS under `next`'s `sched_lock` (a copy only when the TSS does not hold the bitmap's generation; for a null `iopb`, the out-of-limit offset and no byte), and the `#GP` lazy reload loads the running thread's under its own; `dealloc_object(Thread)` detaches and frees it under that lock once the thread is off every CPU and no capability names it ([capability-internals.md](capability-internals.md) § IoPort Bindings). |
+| **Address-space / capability** | `address_space`, `cspace` (with its registry identity `cspace_id`, `cspace_epoch`), `iopb` | `address_space` and `cspace` are set once at create-time / configure-time and treated as read-only after `sys_thread_start`; `iopb` (the pointer and the port-binding table it heads, bitmap and records) is owned by `(*tcb).sched_lock`. | No cross-CPU write of `address_space` or `cspace` is permitted; reads of them need no lock. `sys_ioport_bind` allocates and installs `iopb` under the lock, from the thread's own `CSpace` pool, while the thread is not `Exited`, and edits its table under the target's `sched_lock`; that `CSpace`'s teardown, when it comes before the thread's, frees the table under the lock (`ioport_bindings::free_tables_batch`); an `IoPort` teardown's withdrawal walk rebuilds it under that lock, from any CPU, inside the thread registry walk; `schedule()`'s dispatch flip loads a non-idle `next`'s bitmap into the CPU's TSS under `next`'s `sched_lock` (a copy only when the TSS does not hold the bitmap's generation; for a null `iopb`, the out-of-limit offset and no byte), and the `#GP` lazy reload loads the running thread's under its own; `dealloc_object(Thread)` detaches and frees it under that lock once the thread is off every CPU and no capability names it ([capability-internals.md](capability-internals.md) § IoPort Bindings). |
 | **Identity** | `thread_id`, `magic`, `is_user`, `extended` (the save-area pointer), `guard_epoch` (the kernel-stack guard's stamp, which every switch-in compares, and `sched::enter` before init's first run; [memory-internals.md](memory-internals.md) § Kernel Stack Guards) | Immutable after construction (`magic` until the `dealloc_object(Thread)` poison). `thread_id` is a random correlator (`alloc_thread_id` draws from the CSPRNG, #248; init's boot thread is the fixed correlator 1), not a monotonic counter; it is diagnostic only (no `tid → TCB` lookup; see [cross-boundary-disclosure.md](cross-boundary-disclosure.md#surface-inventory)). | Read freely. |
 | **IPC buffer** | `ipc_buffer` | Set at the thread's creation (`sys_cap_create_thread`) and never after; logically owned by the thread itself. | The thread reads it under no lock from its own kernel-mode syscall path; other CPUs MUST NOT read it. |
 | **Death observers** | `death_observers`, `exit_reason`, `sleep_cpu`, `sleep_deadline`, `sleep_node`, `expiry_pins`, `expiry_carry` | The thread's own `sched_lock` for the `death_observers` chain head (`SYS_CAP_BIND_DEATH` pushes a node under it, taking the node's reference on its `EventQueueObject` in the same hold; `post_death_notification` reads the head under it and walks the chain after, whose links behind the head never change; `dealloc_object(Thread)` takes the chain without it at drain step 13, returning each node to its queue's pool and releasing each observer's reference, since the thread is then off every CPU and unpinnable, so no other path reaches the fields); for `exit_reason`, the hold of the `Exited` commit (`commit_resident`, behind `exit_current` and `commit_cancelling_park`: the thread's `sched_lock` and its resident CPU's `scheduler.lock`, or every CPU's in the fallback `commit_all_locks`), every one of which holds the thread's `sched_lock`; for `sleep_cpu` (an `AtomicU32`), the parker's own store before its deadline's, which every remover reads to pick the list it locks; for `sleep_deadline` (an `AtomicU64`), the owner's `tcb.sleep_deadline` row in [thread-lifecycle-and-sleep.md § Atomic Ordering for Sleep List and Lifecycle](thread-lifecycle-and-sleep.md#atomic-ordering-for-sleep-list-and-lifecycle): the lock of its `sleep_cpu`'s list for every load-bearing read and every clear except a parker's own rollback of a deadline it never listed, the parker's own store before its park commit for a plain sleep, and the source IPC lock for a timed wait's arming store (a lock-free park, a slot-parked receive's or a rendezvous call's, stores it before its publish instead) and the wakers' prechecks ([thread-lifecycle-and-sleep.md § Sleep List Invariants](thread-lifecycle-and-sleep.md#sleep-list-invariants)); for `sleep_node`, that list's lock, under which `sleep_list_add`, `sleep_list_remove`, and the timer pop link and unlink it; for `expiry_pins` (an `AtomicU32`), the pop of a timed IPC park, which takes a pin under its list's lock, and the expiry that resolves the park, which drops it; `expiry_pins_wait` in the Thread dealloc spins until it reads 0; for `expiry_carry`, the timer path of a CPU that carries one of the thread's expiries (`sleep_check_wakeups`), non-reentrant, which reaches it only while it holds one of the thread's expiry pins: its atomic word decides which CPU's carry queue owns the link, as the owner's `tcb.expiry_carry` rows state. | Cross-CPU writes follow the per-field rule above. A reader of `exit_reason` holds the thread's `sched_lock` (`CAP_INFO_THREAD_STATE` and `SYS_CAP_BIND_DEATH`). |
@@ -1339,7 +1341,7 @@ Ownership, the address-space hold and release, the watchdogs. Its `PerCpuData::c
 the CPU's own code reads: `percpu::current_thread` is one load relative to the per-CPU pointer, at
 `gs:[104]` on x86-64 and `104(tp)` on riscv64 (`PERCPU_CURRENT_OFFSET`). `syscall::current_tcb`, the
 lock-holder stamps (`holder_info`), `running_thread_stopped`, and the self-teardown checks of
-`dealloc_thread`, `defer_self_teardown` and `mark_bound_threads` read it.
+`stop_thread`, `defer_self_teardown` and `mark_bound_batch` read it.
 
 Rules:
 
@@ -2287,7 +2289,7 @@ the ordering choice is required for correctness; relaxations would introduce a r
 | `wake_cursor` (per `PerCpuScheduler`, `AtomicUsize`) | `core/kernel/src/sched/run_queue.rs` (decl in `PerCpuScheduler`; ops `wake_cursor` / `set_wake_cursor`, called through `WakeView` from `place_by_rank_and_load` and `place_rt_wake`) | Relaxed `store`, by `sched::init` at boot, then by a wake's placement on the owning CPU | Relaxed `load`, by a wake's placement on the owning CPU | Single-CPU state: one CPU writes and reads it, so no ordering edge is needed. A wake an interrupt makes on the CPU can fall between another placement's load and store there, and either store leaves a valid cursor: any value is a valid start, taken modulo the CPU count, and it only decides which CPUs a placement reads, whose lock-free reads are advisory with it as without it. |
 | `park_disposition` (per TCB, `AtomicU8`) | `core/kernel/src/sched/thread.rs` (decl; ops `open_park_episode`, `stamp_park_deposit`, `consume_park_interrupted`, `consume_park_cancel`; `consume_call_disposition` in `core/kernel/src/syscall/ipc.rs`) | Release `store` of `NONE` by `open_park_episode` (directly or via `open_call_episode`) before the thread becomes claimable; Release `store` of the disposition by the wake-claim winner in `stamp_park_deposit` (directly or via `stamp_cancelled_deposit`) | Acquire `load` on resume in `consume_park_interrupted` / `consume_park_cancel` / `consume_call_disposition` | The claim winner's Release orders its deposit (`ipc_msg`, `wakeup_value`) before the stamp, so a resuming thread whose Acquire load observes the stamp also observes the deposit; see [ipc-internals.md § Park Dispositions and Episodes](ipc-internals.md#park-dispositions-and-episodes) for the episode protocol. |
 | `fault_handlers` (per TCB, one per fault class) | `core/kernel/src/sched/thread.rs` (decl) | AcqRel `swap` in `ipc::fault::publish_bindings` (`sys_thread_set_fault_handler`: bind/rebind/unbind of each selected class) under the target's `sched_lock`, the new thread's construction (the creator's bindings, before the thread is visible), and the `dealloc_object(Thread)` release of every class | Acquire `load` in `ipc::fault::fault_dispatch` (`pin_binding`, the faulting class) under the faulting thread's own `sched_lock`, with `inc_ref` of the loaded endpoint in the same hold, and in `ipc::fault::InheritedBindings::of` (a creator's bindings, for a new thread) and `sys_thread_get_fault_handler` under the thread's `sched_lock`; lock-free in the `has_handler` pre-check, which decides nothing | The binder holds the thread's `CONTROL` cap and runs on another CPU than the target. Binder and dispatcher serialise on the target's `sched_lock`: the dispatcher's single load under it sees one binding whole, and its `inc_ref` lands while that binding's reference still holds the endpoint, because the binder releases the previous object (`release_ref`) only after it unlocks, exactly once per rebind (the binder's `lookup_cap` pins the target Thread and the new endpoint for the call; [capability-internals.md](capability-internals.md#kernel-object-reference-counting) § Kernel Object Reference Counting). A null load means no handler: the fault is unhandled (the kill, or, for a restartable syscall's user copy, `InvalidAddress`; [docs/fault-handling.md](../../../docs/fault-handling.md) § Reply). The `dealloc_object(Thread)` release runs once the thread is off every CPU and no binder can pin it, so it races neither side. |
-| `DeliveryGate::seq` (per CPU), `IrqRoute::bindings`, the `LineMasks` words, and `IrqBinding::next`, `IrqBinding::notification` and `IrqBinding::holder` (per IRQ line and binding) | `core/kernel/src/irq.rs` (decl) | `seq`: written only by its own CPU, with interrupts disabled: SeqCst `fetch_add` in `DeliveryGate::enter` (`deliver`, from `dispatch_device_irq`; and on x86-64 `within_own_gate`, from the stuck-entry check `ioapic::check_stuck_entries`) before the slot entry is read, Release `fetch_add` in `DeliveryGate::exit` after the delivery's last access to a binding, a notification, and a woken waiter. `bindings` and `next`: SeqCst `store` in `link_line` (a new binding, linked at the head after its own fields) and in `unbind_line` (the unlink), under the routing lock. `notification`: SeqCst `store` in `link_line`, `bind_message`, and `renotify` (a rebind), under the routing lock. After the wait, `unregister` stores null to `notification` and `next` with Relaxed, under the lock: the binding is unlinked or its slot unbound, and no delivery that could read it is running. `holder` (the object whose counted reference the binding holds), `IrqBinding::bit`, `IrqRoute::mode` (the mode the line's route recorded), `IrqRoute::target` (the packed CPU and slot a routed line is delivered to) and `IrqRoute::holders` (the route holders) are read and written only under the lock, Relaxed. `InterruptObject::route_held` is stored `true` Relaxed by `irq::route` under the lock and loaded Relaxed in the Interrupt dealloc arm (`cap/object.rs`) after the object's last reference is gone. `bound`: SeqCst `fetch_or` in `take` and `fetch_and` in `unbind_begin`, under the lock; `owing`: SeqCst `fetch_or` in `LineMasks::deliver` (interrupt context) and `take`, `fetch_and` in `ack` and `unbind_settle`, under the lock | `seq`: SeqCst `load`, then an Acquire `load` spin while it is odd and unchanged (`DeliveryGate::wait_out`, spin site `irq:route-drain`), on the CPU that delivers the source a change just unlinked a binding from, unbound a message target of, replaced a binding's notification on, released the slot of, or linked a first binding to, before the change releases the routing lock. `bound`: SeqCst `load` in `deliver_line` after the gate's entry. `bindings`, `next`, `notification`: SeqCst `load` in `deliver_line`'s walk and in `deliver` for a bound message target | A Dekker pair: the gate's entry precedes the slot-entry, mask, list, and notification loads, and a change's SeqCst slot-entry store, unlink, bound-bit clear, or notification store precedes its gate load, all SeqCst. A delivery that read a binding or a notification before a change removed it is therefore ordered before that write, so it either reads the new state and touches nothing removed, or its odd count is seen by the change, which waits for the Release exit before releasing the lock. An unbind clears its owing bit only after that wait, so a delivery that read the old bound mask cannot leave the removed bit owing. A line's first binding is linked before its gate load, so a delivery that read the empty list entered first and is waited for, and its mask, which precedes its exit, reaches the controller before the receiver's first acknowledgement can unmask the line. A bound binding holds a counted reference on its Notification's object, so a `NotificationState` outlives every binding that names it, and the Notification teardown touches no route. The exit orders every access the delivery made to the `IrqBinding` before the Interrupt arm frees its object, and to the `NotificationState` before a rebind or an unbind gives up the reference the binding held ([ipc-internals.md](ipc-internals.md) § Device IRQ delivery). |
+| `DeliveryGate::seq` (per CPU), `IrqRoute::bindings`, the `LineMasks` words, and `IrqBinding::next`, `IrqBinding::notification` and `IrqBinding::holder` (per IRQ line and binding) | `core/kernel/src/irq.rs` (decl) | `seq`: written only by its own CPU, with interrupts disabled: SeqCst `fetch_add` in `DeliveryGate::enter` (`deliver`, from `dispatch_device_irq`; and on x86-64 `within_own_gate`, from the stuck-entry check `ioapic::check_stuck_entries`) before the slot entry is read, Release `fetch_add` in `DeliveryGate::exit` after the delivery's last access to a binding, a notification, and a woken waiter. `bindings` and `next`: SeqCst `store` in `link_line` (a new binding, linked at the head after its own fields) and in `unbind_line` (the unlink), under the routing lock. `notification`: SeqCst `store` in `link_line`, `bind_message`, and `renotify` (a rebind), under the routing lock. After the wait, `unregister` stores null to `notification` and `next` with Relaxed, under the lock: the binding is unlinked or its slot unbound, and no delivery that could read it is running. `holder` (the object whose counted reference the binding holds), `IrqBinding::bit`, `IrqRoute::mode` (the mode the line's route recorded), `IrqRoute::target` (the packed CPU and slot a routed line is delivered to) and `IrqRoute::holders` (the route holders) are read and written only under the lock, Relaxed. `InterruptObject::route_held` is stored `true` Relaxed by `irq::route` under the lock and loaded Relaxed in the Interrupt teardown (`cap/object/mod.rs`) after the object's last reference is gone. `bound`: SeqCst `fetch_or` in `take` and `fetch_and` in `unbind_begin`, under the lock; `owing`: SeqCst `fetch_or` in `LineMasks::deliver` (interrupt context) and `take`, `fetch_and` in `ack` and `unbind_settle`, under the lock | `seq`: SeqCst `load`, then an Acquire `load` spin while it is odd and unchanged (`DeliveryGate::wait_out`, spin site `irq:route-drain`), on the CPU that delivers the source a change just unlinked a binding from, unbound a message target of, replaced a binding's notification on, released the slot of, or linked a first binding to, before the change releases the routing lock. `bound`: SeqCst `load` in `deliver_line` after the gate's entry. `bindings`, `next`, `notification`: SeqCst `load` in `deliver_line`'s walk and in `deliver` for a bound message target | A Dekker pair: the gate's entry precedes the slot-entry, mask, list, and notification loads, and a change's SeqCst slot-entry store, unlink, bound-bit clear, or notification store precedes its gate load, all SeqCst. A delivery that read a binding or a notification before a change removed it is therefore ordered before that write, so it either reads the new state and touches nothing removed, or its odd count is seen by the change, which waits for the Release exit before releasing the lock. An unbind clears its owing bit only after that wait, so a delivery that read the old bound mask cannot leave the removed bit owing. A line's first binding is linked before its gate load, so a delivery that read the empty list entered first and is waited for, and its mask, which precedes its exit, reaches the controller before the receiver's first acknowledgement can unmask the line. A bound binding holds a counted reference on its Notification's object, so a `NotificationState` outlives every binding that names it, and the Notification teardown touches no route. The exit orders every access the delivery made to the `IrqBinding` before the Interrupt teardown frees its object, and to the `NotificationState` before a rebind or an unbind gives up the reference the binding held ([ipc-internals.md](ipc-internals.md) § Device IRQ delivery). |
 | `GUARD_EPOCH` (the kernel-stack guard epoch) | `core/kernel/src/mm/stack_guard.rs` (decl; advanced in `hole` and, with shadow stacks on, in `close`; read in `flush_before_run` and `flush_if_behind`) | AcqRel `fetch_add` in `hole` and `close`, after the edit, which takes no lock | Acquire `load` in `flush_before_run` (every `schedule()` switch-in and `sched::enter`), before the CPU's whole-TLB flush, whose record is the epoch loaded then; and in `flush_if_behind` (with shadow stacks on: each timer tick that finds a thread running, each pass of the idle loop before it waits, and on riscv64 an S-mode store access fault) | The edit is published before the epoch it is stamped with; a CPU whose Acquire load reads an epoch at or past a thread's stamp therefore flushes after that thread's edit is visible and drops its stale guard translation. Each advance is an RMW on one chain, so every earlier hole is covered too. The same flush drops a stale not-present entry for any page a guard fill (`close`) made present again before the thread's hole, since that fill's edit precedes the advance of the hole: `close` runs before the slab's free, and the retype allocator's lock (Release at its unlock, Acquire at the next owner's lock) hands the page to the creator whose `hole` advances the epoch; a page reused as the thread's kernel stack is such a page, which is why the flush is the whole TLB rather than the guard page alone. A CPU whose record equals the epoch keeps no translation of a page as a shadow stack after the `close` that ended it, which is what lets riscv64 retry a store access fault on a CPU that is behind and halt on one that is not. A Relaxed advance or read, or a record of an epoch read after the flush, would let a CPU record an epoch whose edit it did not flush. |
 | `TABLE_BASE`, `TABLE_LINES`, and `GATES` (the IRQ routing table and the delivery gates) | `core/kernel/src/irq.rs` (decl) | Release `store` of the gate slab's base, then of the table's base, then of its line count, once in `init_table` (Phase 5, BSP) | Acquire `load` of the line count, then of the table's base, in `route_of` (`dispatch_device_irq`); Acquire `load` of the gate slab's base in `gate` (`dispatch_device_irq`, and a change's wait) | Publication: a reader of a nonzero line count sees the base and the zero-filled table stored before it, and a reader of a non-null gate base the zero-filled gates. No source is routed or minted before `init_table`, so a delivery before it finds no gate, delivers nothing, and is acknowledged. |
 | `VECTOR_ROWS` and `EID_ROWS`, and the `SlotEntry` words of their rows (per-CPU slot to source: x86-64 device vectors, riscv64 IMSIC identities) | `core/kernel/src/arch/x86_64/ioapic.rs`, `core/kernel/src/arch/riscv64/aia.rs` (decl); `SlotEntry` in `core/kernel/src/irq.rs` | `VECTOR_ROWS`: Release `store` of the slab base once in `init_vector_storage`, and `EID_ROWS` once in `init_eid_storage` (both from `init_ap_percpu_storage`, Phase 4, BSP, before any source is routed). Entries: SeqCst `store` (`SlotEntry::store`) under the IRQ routing lock, on the row of the CPU the source is routed or minted to: `Line` when a line is routed to the slot and `Unbound` when a message target is minted on it (`ioapic::assign_vector`, `aia::take_identity`), `Bound` by `irq::bind_message`, `Unbound` by `irq::unbind_message`, and `Free` when the slot is released (`ioapic::release_vector`, `aia::release_identity`); the x86-64 row's `cursor` is read and written only under that lock, Relaxed, and its `level_lines` written under that lock by `ioapic::route` and `ioapic::unroute`, Relaxed; its `check_countdown` is read and written only by the row's CPU's timer interrupt, Relaxed | `VECTOR_ROWS`, `EID_ROWS`: Acquire `load` in `vector_row`, `eid_row`. Entries: SeqCst `load` in `irq::deliver` after the CPU's gate entry, on the current CPU's row, reached through `ioapic::slot_for_vector` (`idt::irq_dispatch`) or `aia::claim` (`dispatch_external`), interrupt context, and in `ioapic::check_stuck_entries` inside the gate, which also loads the row's `level_lines` Relaxed before it; SeqCst `load` under the routing lock by its holder | Publication: the entry is stored before the controller is programmed to deliver the source to the slot (an x86-64 redirection entry, an APLIC target), or before the message target's capability is returned to its minter, so a delivery on the slot reads the source it was assigned; a clearing store pairs with the CPU's gate (the `DeliveryGate::seq` row). A delivery latched before a release reads `Free` and signals nothing, unless the slot was taken again before it was serviced, when it reaches the new owner as one spurious delivery. On a level-triggered x86-64 line a delivery latched before a release also leaves the entry's Remote IRR set until its EOI. The release's mask writes the entry from its kept low dword, whose Remote IRR bit is zero, which clears the bit on an I/O APIC that lists it read/write (the ICH9); on one that makes it read-only (the 82093AA) it stays set when the line is routed again before that delivery's EOI, and `ioapic::route` EOIs the pin before programming the line again. A stale `level_lines` read only runs or skips one check: the check judges only the slots it reads inside the gate. |
@@ -2426,15 +2428,16 @@ The kernel does not auto-cascade IPC unblock on process exit. The contract:
      under both locks, clearing the back-pointer, then wakes every thread blocked on the wait set
      itself, stamped INTERRUPTED.
      See [ipc-internals.md](ipc-internals.md) § Wait Set Add/Remove.
-   - `endpoint_drop` (`core/kernel/src/ipc/endpoint.rs`, called by the `dealloc_object` Endpoint
-     arm): under `ep.lock`, a batch at a time (rule 5), releases every queued sender and every
+   - `endpoint_drop` (`core/kernel/src/ipc/endpoint.rs`, called by the Endpoint
+     teardown): under `ep.lock`, a batch at a time (rule 5), releases every queued sender and every
      parked receiver as `release_waiters` does. Callers and receivers are stamped NO_RECEIVER, a
      queued fault sender `FAULT_OUTCOME_NO_RECEIVER`.
-   - `dealloc_object` Notification arm (`core/kernel/src/cap/object.rs`): under the notification
-     lock, a batch at a time (rule 5), claims and wakes every queued waiter, stamped INTERRUPTED.
-   - `dealloc_object` Thread arm, dying server (`core/kernel/src/cap/object.rs`): claims the bound
-     reply client by `reply_tcb` `compare_exchange`, deposits INTERRUPTED (KILL for a fault-blocked
-     client), and wakes it after the off-CPU gates, holding no lock; see
+   - Notification teardown (`notification_drop`, `core/kernel/src/ipc/notification.rs`): under the
+     notification lock, a batch at a time (rule 5), claims and wakes every queued waiter, stamped
+     INTERRUPTED.
+   - Thread teardown, dying server (`stop_thread`, `core/kernel/src/cap/object/mod.rs`): claims the
+     bound reply client by `reply_tcb` `compare_exchange`, deposits INTERRUPTED (KILL for a
+     fault-blocked client), and wakes it after the off-CPU gates, holding no lock; see
      [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § `dealloc_object(Thread)` Drain
      Protocol.
 
@@ -2444,7 +2447,7 @@ The kernel does not auto-cascade IPC unblock on process exit. The contract:
 3. **A wait-set member holds no reference on its source.** `core/kernel/src/ipc/wait_set.rs`
    holds raw `source_ptr`s into endpoint/notification/EQ objects, and a source's back-pointer names
    its set, but neither keeps the other allocated. Whichever is torn down first detaches the member
-   under both locks: the source's dealloc arm through `detach_dying_source` before its free, the
+   under both locks: the source's teardown through `detach_dying_source` before its free, the
    set's through `wait_set_drop` (Lock Hierarchy rules 2 and 7). An occupied member read under
    `ws.lock` therefore names a source not yet freed, so `waitset_wait`'s readiness reads cannot
    dereference a dangling `source_ptr`. The protocol is in [ipc-internals.md](ipc-internals.md)
@@ -2482,8 +2485,9 @@ The kernel does not auto-cascade IPC unblock on process exit. The contract:
 ## Reaper Thread
 
 The reaper is the one kernel thread besides the idle threads (`sched/reaper_thread.rs`). It runs the
-loop of `cap::reaper::run`: tear down each object that was handed to it, run one sole-reference
-pass, and wait when its queue is empty. Which objects those are, and what bounds the queue, is
+loop of `cap::reaper::run`: tear down each object that was handed to it, take each delete that its
+thread left in the middle on by a step between two of its own, with a sole-reference pass after
+each, and wait when there is neither. Which objects those are, and what bounds the queue, is
 [capability-internals.md](capability-internals.md#reaper) § Reaper.
 
 - **To the scheduler it is a fair thread.** It has level 10, the middle of the fair range, at which
@@ -2501,9 +2505,10 @@ pass, and wait when its queue is empty. Which objects those are, and what bounds
   thread it does itself: at the end of each interrupt window (`cap::object::interrupt_window`) it
   gives up its CPU to a queued thread that outranks it or that is owed the CPU for an expired slice
   (`reaper_thread::yield_if_outranked`, which makes the preemption decision of a return), and it may
-  resume on another CPU. A teardown opens a window after each bounded stretch, so a thread waits
-  behind the reaper for one such stretch at most. With preemption disabled the window only takes the
-  pending interrupts, which keeps a stretch that must stay on its CPU whole.
+  resume on another CPU. It opens a window after each step of a teardown, so a thread waits behind
+  the reaper for one step at most ([capability-internals.md](capability-internals.md#teardown) §
+  Teardown). With preemption disabled the window only takes the pending interrupts, which keeps a
+  stretch that must stay on its CPU whole.
 - **Progress.** As a fair thread it waits behind RT threads. Queued behind one that keeps its CPU,
   it is moved by the balancer as any fair thread is ([scheduler.md](scheduler.md) § Load Balancing):
   that CPU's tick pushes it to an idle CPU within a few ticks. It waits for as long as RT threads
@@ -2548,7 +2553,7 @@ PR #167).
 Outside the two contexts above, no ceiling-sized stack array remains either: CPU
 sets are `AtomicCpuMask` views over storage held with their object, as wide as
 the boot's CPU count (`core/kernel/src/cpu_mask.rs`), and none is held by value
-on a stack; `mark_bound_threads` (`core/kernel/src/sched/mod.rs`) prods each CPU
+on a stack; `mark_bound_batch` (`core/kernel/src/sched/mod.rs`) prods each CPU
 it finds running a bound thread inside its registry walk instead of collecting
 a set.
 
@@ -2929,7 +2934,7 @@ stalled CPU may hold (its output still takes the console lock).
 
 **Bounded-spin diagnostics elsewhere:** the protocol-required spins (the `context_saved` Acquire
 spin in `schedule()`, which also reports a spin-site breadcrumb as above; the waits of
-`stop_threads_bound_to` and `wait_until_aspace_inactive`; and the hold's and release's settle spins)
+`stop_bound_batch` and `wait_until_aspace_inactive`; and the hold's and release's settle spins)
 carry single-shot overlong-duration warnings. These are not the watchdog; they fire only when the
 spin overruns and identify the stuck participants. Zero overhead in healthy paths.
 
@@ -2957,7 +2962,7 @@ A thread is registered in `sys_cap_create_thread` as soon as its TCB is
 constructed — before its capability is inserted, because the TCB already names
 its `CSpace` and `AddressSpace` and a teardown of either must find it (the
 rollback arm unregisters before freeing the TCB) — and on init's bootstrap
-thread. It is unregistered in the `dealloc_object(Thread)` arm strictly before
+thread. It is unregistered by its teardown (`free_thread`) strictly before
 the TCB is poisoned/freed: a walk dereferences a node only under
 its list's lock, and keeps no pointer to one across a release of it but
 its cursor, which the unregister moves on, so unlinking before the free
@@ -2993,53 +2998,54 @@ call; the dump cuts its walk short once the lock has been contended for
 ends it rather than keeping it forever, since the watchdog must never block, and a cycle ends its
 walk of that list.
 
-**Object teardown (`stop_threads_bound_to`).** Deleting the last capability to a `CSpace` or
-`AddressSpace` must not free storage a bound thread is still using, so `dealloc_object` for either
-type first stops every thread bound to it. Phase 1 (`mark_bound_threads`) walks the registry under
-its lock, a batch at a time — a TCB a batch is given cannot be unregistered, and so cannot be freed,
-until the batch ends — and for each bound thread not already `Exited`: cancels its IPC block if
-`Blocked` and writes `Exited` under its `sched_lock` and its resident CPU's lock (draining its
-run-queue link), in one pass of the park-cancelling commit (`commit_cancelling_park_once`, a pass of
-`commit_cancelling_park`), with `EXIT_KILLED` recorded as its retained exit reason in the same hold
-(the commit posts no death event — an observer bound afterwards receives the retained reason through
-the bind; a commit refused because the thread exited on its own meanwhile writes neither, so the
-thread keeps its own reason; a thread stopped mid-exit, whose own exit commit then loses, still
-posts its own reason — only the retained value says killed), and records the CPU it was running on,
-and `mark_bound_threads` prods that CPU at once, inside the walk: one IPI per bound running thread,
-sent under the registry lock with interrupts off, inside its batch (`wake_idle_cpu` takes no lock
-and waits on no remote CPU). A pass whose commit is refused, because the thread was woken, ran and
-parked again inside it, leaves that thread for another walk: no window may open under the registry
-lock, so phase 1 makes a new walk once this one has released it, after an interrupt window
-(`mark_all_bound_threads`), until a walk meets no such refusal. No TCB pointer is kept across that
-release. Each walk finds the bound threads again through the registry, so a thread a later walk
-reaches is registered, and so allocated, for its visit, and one freed meanwhile was committed
-`Exited` by its own `dealloc_object(Thread)` before it was unregistered; a thread the refused pass
-left is not `Exited`, so the next walk passes it again. Phase 2 then spins — interrupts enabled,
-preemption disabled, as the dealloc UAF gate does — until no CPU other than the caller's has a bound
-thread as `current`. A bound thread found `current` but not `Exited` was bound after the walk (a
-`sys_cap_create_thread` whose unlocked cap lookup raced the object's last delete); the loop returns
-to phase 1 for it. The spin has no bound and warns once after 100 ms. It never ends while a bound
-thread is `current` on a CPU that `fatal` halted, which never schedules again.
-`wait_until_aspace_inactive` (below) likewise never ends while a CPU that `fatal` halted still has
-the address space's `active_cpus` bit set, halted between the `current` hand-off and `schedule()`'s
-address-space switch.
+**Object teardown (`stop_bound_batch`).** Deleting the last capability to a `CSpace` or
+`AddressSpace` must not free storage a bound thread is still using, so the teardown of either type
+first stops every thread bound to it, a step of the teardown a call. Phase 1 (`mark_bound_batch`)
+walks the registry under its lock, one batch a call — a TCB a batch is given cannot be unregistered,
+and so cannot be freed, until the batch ends — and for each bound thread not already `Exited`:
+cancels its IPC block if `Blocked` and writes `Exited` under its `sched_lock` and its resident
+CPU's lock (draining its run-queue link), in one pass of the park-cancelling commit
+(`commit_cancelling_park_once`, a pass of `commit_cancelling_park`), with `EXIT_KILLED` recorded as
+its retained exit reason in the same hold (the commit posts no death event — an observer bound
+afterwards receives the retained reason through the bind; a commit refused because the thread exited
+on its own meanwhile writes neither, so the thread keeps its own reason; a thread stopped mid-exit,
+whose own exit commit then loses, still posts its own reason — only the retained value says killed),
+and records the CPU it was running on, and `mark_bound_batch` prods that CPU at once, inside the
+walk: one IPI per bound running thread, sent under the registry lock with interrupts off, inside its
+batch (`wake_idle_cpu` takes no lock and waits on no remote CPU). The teardown keeps the walk's
+place (`StopWalk`) in its state. A pass whose commit is refused, because the thread was woken, ran
+and parked again inside it, leaves that thread for another walk: no window may open under the
+registry lock, so the walk that met a refusal ends with a batch left, and a later step begins a new
+walk, until a walk meets no such refusal. No TCB pointer is kept across a release of the lock. Each
+walk finds the bound threads again through the registry, so a thread a later walk reaches is
+registered, and so allocated, for its visit, and one freed meanwhile was committed `Exited` by its
+own `dealloc_object(Thread)` before it was unregistered; a thread the refused pass left is not
+`Exited`, so the next walk passes it again. Phase 2, in the step whose batch ends a walk, then spins
+— interrupts enabled, preemption disabled, as the dealloc UAF gate does — until no CPU other than
+the caller's has a bound thread as `current`. A bound thread found `current` but not `Exited` was
+bound after the walk (a `sys_cap_create_thread` whose unlocked cap lookup raced the object's last
+delete); the step then ends with work left, and a later one returns to phase 1 for it. The spin has
+no bound and warns once after 100 ms. It never ends while a bound thread is `current` on a CPU that
+`fatal` halted, which never schedules again. `wait_until_aspace_inactive` (below) likewise never
+ends while a CPU that `fatal` halted still has the address space's `active_cpus` bit set, halted
+between the `current` hand-off and `schedule()`'s address-space switch.
 
-*The caller is itself stopped.* `stop_threads_bound_to` returns `true`, and skips the wait, when the
+*The caller is itself stopped.* `stop_bound_batch` returns `false`, and does not wait, when the
 running thread has been marked `Exited`: it was bound to the object (it deleted the last capability
 to its own `CSpace` or `AddressSpace`, directly or through a teardown cascade), or a concurrent
 teardown on another CPU stopped it while it waited — two teardowns each bound to the other's object
 would otherwise spin on each other forever, both preempt-disabled, so every iteration of the phase-2
-spin re-reads the running thread's own state. The caller then frees nothing: it gives the object to
-the reaper (`defer_self_teardown`) and returns, the syscall epilogue schedules the thread away, and
-the reaper, which is bound to no object, runs the teardown again and waits until the bound threads,
-all `Exited` by then, are off their CPUs. One left `current` on a CPU that `fatal` halted never
-leaves it, and the reaper then spins forever; the machine is halting.
+spin re-reads the running thread's own state. The teardown then pauses, the stopped caller's syscall
+ends at the pause, the caller is scheduled away, and the reaper, which is bound to no object, goes
+on with the teardown and waits until the bound threads, all `Exited` by then, are off their CPUs.
+One left `current` on a CPU that `fatal` halted never leaves it, and the reaper then spins forever;
+the machine is halting.
 
 *AddressSpace root free.* `current` changing hands is not enough for an
 `AddressSpace`: the CPU switching away loads another root (the incoming
 space's or the kernel's) and only then clears its `active_cpus` bit, after the
 hand-off and outside the locks (`schedule()`'s address-space switch). The
-`AddressSpace` arm therefore also spins in `wait_until_aspace_inactive`
+teardown of an `AddressSpace` therefore also spins in `wait_until_aspace_inactive`
 (breadcrumb `dealloc:as-active`) until `active_cpus` is empty before freeing
 the root page table; nothing can set a bit anew, because every bound thread is
 `Exited` and off every run queue and the dispatch flip aborts on an `Exited`
@@ -3051,14 +3057,14 @@ goes, and `dealloc_object(Thread)` then runs its full drain protocol on an alrea
 that is off-CPU, except one left `current` on a CPU that `fatal` halted, whose drain never completes
 (invariant 3 of [thread-lifecycle-and-sleep.md § `dealloc_object(Thread)` Drain
 Protocol](thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol)). The off-CPU wait
-itself is the shared `wait_until_off_cpu`. The unlocked cap lookup in `sys_cap_create_thread` is not
-a window either: after `register`, the syscall looks both capabilities up again and requires the
-same objects. A teardown that ran between the first lookup and the registration removed the last
-capability to its object, so the second lookup fails and the create rolls back; a teardown that
-starts after the registration finds the thread in the walk. `sys_thread_start` is not a window: its
-commit refuses a target that is not `Created` under the target's `sched_lock`, and its link refuses
-an `Exited` one (§ ThreadState Transitions), so a thread the walk stopped cannot be revived and
-linked behind the `current`-only phase-2 scan.
+itself is the shared `wait_until_off_cpu`, which bails as phase 2 does. The unlocked cap lookup in
+`sys_cap_create_thread` is not a window either: after `register`, the syscall looks both
+capabilities up again and requires the same objects. A teardown that ran between the first lookup
+and the registration removed the last capability to its object, so the second lookup fails and the
+create rolls back; a teardown that starts after the registration finds the thread in the walk.
+`sys_thread_start` is not a window: its commit refuses a target that is not `Created` under the
+target's `sched_lock`, and its link refuses an `Exited` one (§ ThreadState Transitions), so a thread
+the walk stopped cannot be revived and linked behind the `current`-only phase-2 scan.
 
 **Not a scheduling structure.** The registry is never read on any hot path; it
 adds one lock acquire at thread create/destroy and a walk per `CSpace` or

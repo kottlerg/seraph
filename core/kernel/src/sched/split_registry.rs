@@ -76,6 +76,40 @@ impl<T: RegistryNode> CpuList<T>
 }
 
 /// The place of a walk that resumes across calls of
+/// [`SplitRegistry::walk_batch`], each made by whoever has the walk then. Its
+/// cursor stays attached between calls, so it stays in place until the walk has
+/// ended.
+pub struct Walk<T>
+{
+    /// The list the walk is on or will begin next.
+    at: usize,
+    /// The walk's place on that list, reached by a removal too, under the
+    /// list's lock.
+    cursor: Cursor<T>,
+    /// Whether `cursor` is attached to that list.
+    attached: bool,
+}
+
+impl<T> Walk<T>
+{
+    /// A walk that has not begun.
+    pub const fn new() -> Self
+    {
+        Self {
+            at: 0,
+            cursor: Cursor::new(),
+            attached: false,
+        }
+    }
+
+    /// Whether the walk has begun and has not ended.
+    pub fn has_begun(&self) -> bool
+    {
+        self.attached || self.at != 0
+    }
+}
+
+/// The place of a walk that resumes across calls of
 /// [`SplitRegistry::try_walk_batch`]. Its cursor stays attached between calls,
 /// so it lives in static storage.
 pub struct TryWalk<T>
@@ -184,79 +218,85 @@ impl<'a, T: SplitNode> SplitRegistry<'a, T>
         })
     }
 
-    /// Visit every node linked for the walk's whole span, waiting for each
-    /// list's lock. `f` returns what its visit cost. When the visits and the
-    /// lists taken, one unit each, have cost `budget`, the walk releases the
-    /// lock it holds and calls `window`, so neither a lock nor masked
-    /// interrupts are held for longer than one batch. Returns `false` when a
-    /// list corrupted into a cycle ended the walk early.
+    /// Take `walk` on by one batch: visit nodes linked for the walk's whole
+    /// span, waiting for each list's lock. `f` returns what its visit cost; the
+    /// batch ends once the visits and the lists taken, one unit each, have cost
+    /// `budget`. No lock is held between two batches, where the walk stays
+    /// attached to its list: a removal moves it off the node it unlinks. A walk
+    /// that ended starts again at the first list.
     ///
     /// # Safety
     /// No lock ordered after a list's is held. `f` neither links nor removes a
     /// node, keeps no node pointer past its return, and waits for no other CPU.
-    pub unsafe fn for_each(
+    /// `walk` is valid, stays in place until it ends
+    /// ([`BatchEnd::End`] or [`BatchEnd::Cycle`]), and is taken on by one call
+    /// at a time.
+    pub unsafe fn walk_batch(
         &self,
+        walk: *mut Walk<T>,
         budget: u32,
         mut f: impl FnMut(*mut T) -> u32,
-        mut window: impl FnMut(),
-    ) -> bool
+    ) -> BatchEnd
     {
+        // SAFETY: caller contract; the two fields are reached by the calls on
+        // the walk alone, a removal reaches only the cursor.
+        let at = unsafe { &mut (*walk).at };
+        // SAFETY: as above.
+        let attached = unsafe { &mut (*walk).attached };
+        // SAFETY: caller contract.
+        let cursor = unsafe { &raw mut (*walk).cursor };
         let mut spent = 0u32;
-        for cpu_list in self.lists
+        while let Some(cpu_list) = self.lists.get(*at)
         {
             if spent >= budget
             {
-                window();
-                spent = 0;
+                return BatchEnd::More;
             }
-            spent = spent.saturating_add(1);
-            let mut cursor = Cursor::new();
-            let cursor: *mut Cursor<T> = &raw mut cursor;
             // SAFETY: released below; caller contract.
-            let mut saved = unsafe { cpu_list.lock.lock_raw() };
+            let saved = unsafe { cpu_list.lock.lock_raw() };
             // SAFETY: the lock is held, so this is the list's only reference.
             let list = unsafe { &mut *cpu_list.list.get() };
-            // SAFETY: the lock is held, and the cursor stays on this frame
-            // until its detach below.
-            unsafe { list.attach(cursor) };
-            let end = loop
+            if !*attached
             {
-                // SAFETY: the lock is held for the batch and the cursor is
-                // attached to the list; `f` links and removes nothing.
-                let end = unsafe { walk_on(cursor, budget, &mut spent, &mut f) };
-                if end != BatchEnd::More
-                {
-                    break end;
-                }
-                // The cursor stays attached across the window: a removal
-                // moves it off the node it unlinks.
-                // SAFETY: paired with the lock_raw that returned `saved`.
-                unsafe { cpu_list.lock.unlock_raw(saved) };
-                window();
-                spent = 0;
-                // SAFETY: as for the first acquisition.
-                saved = unsafe { cpu_list.lock.lock_raw() };
-            };
-            // SAFETY: the lock is held, so this is the list's only reference:
-            // the one made before the first window is not used after it.
-            let list = unsafe { &mut *cpu_list.list.get() };
-            // SAFETY: the lock is held and the cursor attached to this list.
-            unsafe { list.detach(cursor) };
-            // SAFETY: paired with the last lock_raw.
+                spent = spent.saturating_add(1);
+                // SAFETY: the lock is held, the cursor is on no list, and it
+                // stays in place until its detach below (contract).
+                unsafe { list.attach(cursor) };
+                *attached = true;
+            }
+            // SAFETY: the lock is held for the batch and the cursor is attached
+            // to the list; `f` links and removes nothing.
+            let end = unsafe { walk_on(cursor, budget, &mut spent, &mut f) };
+            if end != BatchEnd::More
+            {
+                // SAFETY: the lock is held and the cursor attached to this list.
+                unsafe { list.detach(cursor) };
+                *attached = false;
+                *at = at.saturating_add(1);
+            }
+            // SAFETY: paired with the lock_raw above.
             unsafe { cpu_list.lock.unlock_raw(saved) };
-            if end == BatchEnd::Cycle
+            match end
             {
-                return false;
+                BatchEnd::More => return BatchEnd::More,
+                BatchEnd::Cycle =>
+                {
+                    *at = 0;
+                    return BatchEnd::Cycle;
+                }
+                BatchEnd::End =>
+                {}
             }
         }
-        true
+        *at = 0;
+        BatchEnd::End
     }
 
     /// Take `walk` on by one batch of `budget`, counted as
-    /// [`Self::for_each`] counts it, without ever waiting for a lock.
+    /// [`Self::walk_batch`] counts it, without ever waiting for a lock.
     ///
     /// # Safety
-    /// As [`Self::for_each`], and every call with `walk` is made on this
+    /// As [`Self::walk_batch`], and every call with `walk` is made on this
     /// registry, whose lists live as long as `walk`.
     pub unsafe fn try_walk_batch(
         &self,
@@ -454,6 +494,33 @@ mod tests
         });
     }
 
+    /// Walk `registry` to the end, with `window` between two batches of
+    /// `budget`; returns whether no list was found in a cycle.
+    ///
+    /// # Safety
+    /// As for [`SplitRegistry::walk_batch`], whose walk is this call's own.
+    unsafe fn walk_all<T: SplitNode>(
+        registry: &SplitRegistry<'_, T>,
+        budget: u32,
+        mut f: impl FnMut(*mut T) -> u32,
+        mut window: impl FnMut(),
+    ) -> bool
+    {
+        let mut walk = Walk::new();
+        let walk: *mut Walk<T> = &raw mut walk;
+        loop
+        {
+            // SAFETY: caller contract; the walk stays on this frame until it
+            // has ended.
+            match unsafe { registry.walk_batch(walk, budget, &mut f) }
+            {
+                BatchEnd::More => window(),
+                BatchEnd::End => return true,
+                BatchEnd::Cycle => return false,
+            }
+        }
+    }
+
     // The defects caught: a walk that skips a CPU's list or visits one twice,
     // that runs past its budget with a lock held, or that visits a node
     // removed in a window.
@@ -482,7 +549,7 @@ mod tests
             let _ = unsafe { registry.remove(ns[9]) };
         };
         // SAFETY: no lock is held; the visit links and removes nothing.
-        assert!(unsafe { registry.for_each(BUDGET, visit, window) });
+        assert!(unsafe { walk_all(&registry, BUDGET, visit, window) });
         assert_eq!(seen, [4, 3, 2, 1, 0, 6, 5, 8, 7]);
     }
 
@@ -495,7 +562,7 @@ mod tests
         let lists = lists(2);
         let registry = SplitRegistry::new(&lists);
         // SAFETY: no lock is held.
-        assert!(unsafe { registry.for_each(64, |_| 1, || {}) });
+        assert!(unsafe { walk_all(&registry, 64, |_| 1, || {}) });
         for l in &lists
         {
             assert_eq!(l.lock.tickets_taken(), 1);

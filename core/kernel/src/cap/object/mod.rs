@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// core/kernel/src/cap/object.rs
+// core/kernel/src/cap/object/mod.rs
 
 //! Kernel object types backing capability objects.
 //!
@@ -41,9 +41,10 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use super::freed_ref::FreedRef;
 #[cfg(not(test))]
-use super::freed_ref::Receives;
+use super::slot_header::Origin;
+
 #[cfg(not(test))]
-use super::slot_header::{HeaderWord, Origin};
+pub mod teardown;
 
 // ── ObjectType ────────────────────────────────────────────────────────────────
 
@@ -1496,7 +1497,8 @@ const INLINE_RECORDS: usize = 16;
 /// At dealloc, every non-vacant record is fed back to its `ancestor`
 /// `MemoryObject` (`retype::retype_free_runs`), then the ancestor is `dec_ref`'d.
 /// The type builds in every configuration because the wrapper structs
-/// embed it; only the non-test pool code reads it.
+/// embed it; only the non-test pool code reads it. The teardown reads it as a
+/// [`DonationRecord`], whose layout it has.
 #[repr(C)]
 struct InlineRecord
 {
@@ -1508,7 +1510,7 @@ struct InlineRecord
     page_count: AtomicU64,
     /// A dying `CSpace`'s arena pages in this donation that its teardown keeps
     /// past it, linked through [`ArenaPage::next`]; null otherwise. Written
-    /// only by that teardown's pass (`CSpaceKernelObject::orphan_arena_pages`).
+    /// only by that teardown's pass over the arena (`object::teardown`).
     holes: AtomicPtr<ArenaPage>,
 }
 
@@ -1525,18 +1527,12 @@ impl InlineRecord
         }
     }
 
-    /// The record, or `None` while vacant. The Acquire load of `ancestor`
+    /// Whether the record names a donation. The Acquire load of `ancestor`
     /// pairs with the Release store that publishes a populated record.
     #[cfg(not(test))]
-    fn load(&self) -> Option<DonationRecord>
+    fn is_populated(&self) -> bool
     {
-        let ancestor = self.ancestor.load(Ordering::Acquire);
-        (!ancestor.is_null()).then(|| DonationRecord {
-            ancestor,
-            base_offset: self.base_offset.load(Ordering::Relaxed),
-            page_count: self.page_count.load(Ordering::Relaxed),
-            holes: self.holes.load(Ordering::Relaxed),
-        })
+        !self.ancestor.load(Ordering::Acquire).is_null()
     }
 }
 
@@ -1566,6 +1562,22 @@ impl DonationRecord
     };
 }
 
+// An inline record is a donation record of atomics, as a teardown reads it.
+#[cfg(not(test))]
+const _: () = assert!(
+    core::mem::size_of::<InlineRecord>() == core::mem::size_of::<DonationRecord>()
+        && core::mem::align_of::<InlineRecord>() >= core::mem::align_of::<DonationRecord>()
+        && core::mem::offset_of!(InlineRecord, ancestor)
+            == core::mem::offset_of!(DonationRecord, ancestor)
+        && core::mem::offset_of!(InlineRecord, base_offset)
+            == core::mem::offset_of!(DonationRecord, base_offset)
+        && core::mem::offset_of!(InlineRecord, page_count)
+            == core::mem::offset_of!(DonationRecord, page_count)
+        && core::mem::offset_of!(InlineRecord, holes)
+            == core::mem::offset_of!(DonationRecord, holes),
+    "an inline record does not read as a donation record"
+);
+
 /// Where a donation's record keeps its list of kept arena pages (the `holes`
 /// field of an [`InlineRecord`] or of a `RecordPage` entry). Every free page
 /// of a pool carries its donation's cell in its second word, so an arena page
@@ -1583,31 +1595,19 @@ type HolesCell = *mut *mut ArenaPage;
 #[cfg(not(test))]
 const SEED_BATCH_PAGES: u64 = 64;
 
-/// Arena pages `CSpaceKernelObject::orphan_arena_pages` passes per stretch
-/// with interrupts masked. A pass costs one arena-page lock hold and a
-/// reference-count read per page, and the arena's page count is the owner's
-/// to choose, so the pass takes this CPU's pending interrupts between
-/// batches of this many pages.
-const ORPHAN_BATCH_PAGES: u64 = 64;
+/// Arena pages a step of a dying `CSpace`'s teardown passes: the parting of a
+/// page from its owner, one arena-page lock hold and a reference-count read; the
+/// lease a kept page takes on its Memory object; and the release of the
+/// teardown's hold on it. The pages are as many as the bodies the owner funded.
+#[cfg(not(test))]
+const ARENA_BATCH_PAGES: usize = 64;
 
-/// Kept arena pages a dying `CSpace`'s donation return passes per stretch
-/// with interrupts masked: the lease each takes on its Memory object
-/// ([`free_donation_group`]) and the release of the teardown's hold on each
-/// ([`reclaim_cspace_donations`]). Each costs an atomic or two per page, and
-/// the kept pages are as many as the bodies the owner funded that outlive the
-/// `CSpace`, so each loop takes this CPU's pending interrupts between batches
-/// of this many pages.
-const KEPT_BATCH_PAGES: u64 = 64;
-
-/// Slot leaves a dying `CSpace`'s release pass visits per stretch with
-/// interrupts masked (the `CSpaceObj` arm of `dealloc_object_one`): four
-/// leaves are 224 slots, about one batch of the drain before it
-/// (`cap::drain::MAX_DRAIN_EDITS`). A slot costs at most one reference release
-/// and the leaves are as many as the owner paid for, so the pass takes this
-/// CPU's pending interrupts between batches of this many leaves. (An endpoint
-/// slot's release also releases the endpoint's waiters, sixteen per hold of
-/// its lock, with an interrupt window between holds.)
-const RELEASE_BATCH_LEAVES: u64 = 4;
+/// Slot leaves a step of a dying `CSpace`'s teardown visits: four leaves are 224
+/// slots, about one batch of its derivation drain
+/// (`cap::drain::MAX_DRAIN_EDITS`). A slot costs at most one reference release,
+/// and the leaves are as many as the owner paid for.
+#[cfg(not(test))]
+const RELEASE_BATCH_LEAVES: usize = 4;
 
 /// Spill chunks a dead `Mmio` object returns to their arenas per stretch with
 /// interrupts masked (`MmioObject::withdraw_mappings`). A chunk costs one
@@ -1616,14 +1616,7 @@ const RELEASE_BATCH_LEAVES: u64 = 4;
 /// this many chunks.
 const SPILL_BATCH_CHUNKS: u64 = 64;
 
-/// Steps of the sort of a donation's kept arena pages
-/// ([`crate::cap::arena::sort_list`]) per stretch with interrupts masked. A
-/// step takes one page off the list or places one in a merged run, and the
-/// sort of `k` pages takes `O(k log k)` of them, so the sort takes this
-/// CPU's pending interrupts between batches of this many steps.
-const KEPT_SORT_BATCH_STEPS: u64 = 256;
-
-/// Death-observer nodes [`release_death_observers`] returns, and a death post
+/// Death-observer nodes [`release_observer_batch`] returns, and a death post
 /// (`sched::post_death_walk`) posts to, per stretch with interrupts masked. A
 /// node costs one hold of its queue's lock and a reference release or a post,
 /// and a thread or address space carries as many nodes as its binders bound,
@@ -1693,29 +1686,22 @@ impl BatchWindows
 
 /// Let this CPU take the interrupts pending on it, then return to the
 /// caller's interrupt state, with preemption disabled throughout so that an
-/// interrupt taken here cannot switch the thread out. The page-pool seeding
-/// and reclaim walks call it between their batches, whose number a caller
-/// chooses, and so do the retype free's clear of a dead object's bytes
-/// between its batches (`cap::retype`, § Freed bytes), an event-queue
-/// creation between the batches of its ring and observer pool
-/// (`syscall::create`, `build_event_queue`), every derivation-lock
-/// loop between its holds
-/// ([`DerivationLock::write_unlock_between_batches`](crate::cap::derivation::DerivationLock::write_unlock_between_batches))
-/// a dying `CSpace`'s pass over its arena pages
-/// (`CSpaceKernelObject::orphan_arena_pages`), the dealloc cascade between
-/// two teardowns ([`dealloc_object`]), the end of an endpoint's receives,
-/// before its drain ([`end_receives`](crate::ipc::endpoint::end_receives)),
-/// and the teardown walks whose length
-/// an owner chose: a dying `CSpace`'s release pass and the sort, leases and
-/// release of its kept arena pages, a death-observer chain's release, an
-/// address space's frame release and an Mmio object's mapping withdrawal
-/// (between mappings, and between the 2 MiB pieces of one), the batches of a
+/// interrupt taken here cannot switch the thread out. A syscall whose work a
+/// caller chose the size of calls it between its batches, so that it masks
+/// interrupts for one batch at a time: shootdown and wakeup
+/// IPIs are acknowledged, and the timer and the heartbeat tick, meanwhile.
+/// Such are the page-pool seeding, the retype free's clear of a dead object's
+/// bytes (`cap::retype`, § Freed bytes), an event-queue creation
+/// (`syscall::create`, `build_event_queue`), every derivation-lock loop
+/// between its holds
+/// ([`DerivationLock::write_unlock_between_batches`](crate::cap::derivation::DerivationLock::write_unlock_between_batches)),
+/// a teardown between two of its steps and the withdrawal of an Mmio
+/// object's mappings within one ([`teardown`], [`LastRef::teardown`]), the
+/// end of an endpoint's receives, before its drain
+/// ([`end_receives`](crate::ipc::endpoint::end_receives)), the batches of a
 /// large-leaf promotion (`AddressSpace::promote_windows`), and the
-/// syscalls whose work the caller sizes, between two of their batches
-/// (`syscall::long_call::stops_after_batch`): the direct-map stores' batches
-/// and the 2 MiB pieces of the mapping calls, so that a syscall
-/// running one masks interrupts for one batch at a time: shootdown and wakeup
-/// IPIs are acknowledged, and the timer and the heartbeat tick, meanwhile
+/// syscalls that end their entry between two batches
+/// (`syscall::long_call::stops_after_batch`)
 /// (core/kernel/docs/capability-internals.md § Storage: Hybrid Radix
 /// Directory, § Donation Records, § Teardown, § Body Arena and § Global
 /// Derivation Lock; core/kernel/docs/memory-internals.md § Interrupt Windows
@@ -2060,7 +2046,7 @@ impl PagePool
         unsafe { (*page).used = used.saturating_add(1) };
         // Re-publish the head with Release so the appended record and the
         // new `used` are visible to a reader that Acquire-loads the head
-        // (`reclaim_donations`), as they are for an inline record's ancestor
+        // (`object::teardown`), as they are for an inline record's ancestor
         // store; teardown otherwise leans on the refcount edge alone.
         self.record_head_phys.store(page_phys, Ordering::Release);
         Some(cell)
@@ -2092,114 +2078,31 @@ impl PagePool
         self.record_head_phys.store(page_phys, Ordering::Release);
         cell
     }
-
-    /// Hand every recorded donation to `free`, in groups of records that
-    /// share a Memory object, each group sorted by offset, in an order that
-    /// keeps each record readable until it is used: the spilled records
-    /// newest page first, a page's other records before its record 0 (whose
-    /// donation holds the page), then the inline records, snapshotted up
-    /// front, with record 0 (the create-time slab that holds the owner and
-    /// this pool) last. A record's `holes` is its list of kept arena pages
-    /// (null for an `AddressSpace` pool, or a record with none); `free` may
-    /// rewrite it.
-    ///
-    /// The other records of a page, or of the inline set, are sorted in
-    /// place by Memory object and offset, so a group is one run of them; a
-    /// record 0 is a group of its own. An [`interrupt_window`] follows every
-    /// group but the create-time slab's, so the walk masks interrupts for at
-    /// most one group, of at most `RECORDS_PER_PAGE` records, at a time,
-    /// whatever the donation count; its context and cost are in
-    /// core/kernel/docs/capability-internals.md § Teardown.
-    ///
-    /// # Safety
-    /// The owner is being torn down at refcount 0: no other reference to
-    /// it, the pool, or any recorded page exists, and `free` must not touch
-    /// the pool. `self` is dangling once this returns. `free` receives raw
-    /// records and may push onto the dealloc cascade stack; the caller
-    /// holds no lock.
-    #[cfg(not(test))]
-    unsafe fn reclaim_donations<F>(&self, mut free: F)
-    where
-        F: FnMut(&mut [DonationRecord]),
-    {
-        let mut inline_snapshot = [DonationRecord::VACANT; INLINE_RECORDS];
-        let count = inline_snapshot
-            .iter_mut()
-            .zip(self.inline.iter().filter_map(InlineRecord::load))
-            .map(|(slot, record)| *slot = record)
-            .count();
-
-        let mut page_phys = self.record_head_phys.load(Ordering::Acquire);
-        while page_phys != 0
-        {
-            let page = crate::mm::paging::phys_to_virt(page_phys) as *mut RecordPage;
-            // SAFETY: caller's contract; the page stays intact until its
-            // record 0 is freed below, after every read of it.
-            let next = unsafe { (*page).next_phys };
-            // SAFETY: as above.
-            let used = unsafe { (*page).used };
-            debug_assert!((1..=RECORDS_PER_PAGE).contains(&used));
-            // The page is trusted kernel state and a corrupt record is not
-            // survivable; the clamp only keeps the access inside the page.
-            let used = used.min(RECORDS_PER_PAGE);
-            // SAFETY: as above, and the dead pool's page is this walk's alone
-            // to reorder. `used` is within it, so the empty fallback is never
-            // taken.
-            let records = unsafe { &mut (*page).records };
-            let records = records.get_mut(..used).unwrap_or_default();
-            if let Some((own, others)) = records.split_first_mut()
-            {
-                // Record 0 is copied out first: its return releases the page.
-                let mut own = *own;
-                free_in_groups(others, &mut free);
-                free(core::slice::from_mut(&mut own));
-                interrupt_window();
-            }
-            page_phys = next;
-        }
-
-        // `count` is at most INLINE_RECORDS (the zip above), so the slice is
-        // always there.
-        if let Some((slab, others)) = inline_snapshot
-            .get_mut(..count)
-            .and_then(<[DonationRecord]>::split_first_mut)
-        {
-            free_in_groups(others, &mut free);
-            free(core::slice::from_mut(slab));
-        }
-    }
 }
 
-/// Sort `records` in place by `key`, a record's `(ancestor, offset)`, and hand
-/// `group` each maximal run of the records that share an ancestor, lowest
-/// ancestor first, each run in ascending offset order.
-fn for_each_ancestor_group<T>(
-    records: &mut [T],
-    key: impl Fn(&T) -> (usize, u64),
-    mut group: impl FnMut(&mut [T]),
-)
-{
-    records.sort_unstable_by_key(&key);
-    for run in records.chunk_by_mut(|a, b| key(a).0 == key(b).0)
-    {
-        group(run);
-    }
-}
-
-/// Hand `free` the donation records `records` in groups that share a Memory
-/// object ([`for_each_ancestor_group`]), each followed by an
-/// [`interrupt_window`].
+/// A donation record's place in the order donations go back in: by Memory
+/// object, then by offset.
 #[cfg(not(test))]
-fn free_in_groups(records: &mut [DonationRecord], free: &mut impl FnMut(&mut [DonationRecord]))
+fn donation_key(record: &DonationRecord) -> (usize, u64)
 {
-    for_each_ancestor_group(
-        records,
-        |record| (record.ancestor.addr(), record.base_offset),
-        |group| {
-            free(group);
-            interrupt_window();
-        },
-    );
+    (record.ancestor.addr(), record.base_offset)
+}
+
+/// How many of the first of `records`, sorted by `key`, a record's
+/// `(ancestor, offset)`, share an ancestor: the next group of donations that go
+/// back to their Memory object together.
+fn ancestor_group<T>(records: &[T], key: impl Fn(&T) -> (usize, u64)) -> usize
+{
+    let Some(first) = records.first()
+    else
+    {
+        return 0;
+    };
+    let ancestor = key(first).0;
+    records
+        .iter()
+        .take_while(|&record| key(record).0 == ancestor)
+        .count()
 }
 
 impl Default for PagePool
@@ -2620,8 +2523,7 @@ impl AddressSpaceObject
 /// donations around the page. A page that still holds a live chunk when its
 /// `CSpace` dies is kept past it: the teardown sets `header.ancestor` to the
 /// Memory object the page's donation came from, with a lease, and the page
-/// returns there when its last chunk goes (the `ArenaPage` arm of
-/// [`dealloc_object`]).
+/// returns there when its last chunk goes (`free_object`).
 #[repr(C)]
 pub struct ArenaPage
 {
@@ -2919,70 +2821,6 @@ impl CSpaceKernelObject
         pool_unlock(&self.cs_pool.lock);
     }
 
-    /// Pass over every arena page at teardown, after the objects the
-    /// `CSpace`'s slots held are torn down: clear its owner under its lock,
-    /// so no later chunk free touches this wrapper, and keep the pages that
-    /// still hold a live chunk, each with the teardown's hold (the owner's,
-    /// carried over): each is linked onto its donation record's list of kept
-    /// pages (through [`ArenaPage::next`]), and all of them onto the returned
-    /// list (through [`ArenaPage::kept_next`]). A page with no live chunk is
-    /// left to go back with its donation. The pass takes this CPU's pending
-    /// interrupts after every [`ORPHAN_BATCH_PAGES`] pages, since the arena's
-    /// page count is the owner's to choose.
-    ///
-    /// # Safety
-    /// The wrapper's reference count is zero and its `CSpace` is drained, so no
-    /// chunk is allocated any more; no lock is held, and the caller runs where
-    /// an [`interrupt_window`] may open (the `CSpace` arm of
-    /// `dealloc_object_one`).
-    #[cfg(not(test))]
-    unsafe fn orphan_arena_pages(&self) -> *mut ArenaPage
-    {
-        let mut kept: *mut ArenaPage = core::ptr::null_mut();
-        let mut cur = self
-            .arena_pages
-            .swap(core::ptr::null_mut(), Ordering::AcqRel);
-        let mut windows = BatchWindows::new(ORPHAN_BATCH_PAGES);
-        while !cur.is_null()
-        {
-            if windows.step()
-            {
-                // No lock is held between pages; a chunk free on another CPU
-                // meanwhile finds a passed page's owner cleared, or a page not
-                // yet passed still owned, as it does without the window.
-                interrupt_window();
-            }
-            // SAFETY: a page of this arena, live: it is held by the owner hold
-            // the teardown now carries.
-            let page = unsafe { &*cur };
-            let next = page.next.load(Ordering::Relaxed);
-            pool_lock(&page.lock);
-            page.owner.store(core::ptr::null_mut(), Ordering::Release);
-            pool_unlock(&page.lock);
-            // No chunk can be allocated, so a count of 1 (the hold alone)
-            // stays 1; a higher count can only fall, never below the hold.
-            if page.header.ref_count.load(Ordering::Acquire) > 1
-            {
-                let cell = page.record.load(Ordering::Relaxed) as HolesCell;
-                if cell.is_null()
-                {
-                    crate::fatal("CSpace teardown: an arena page carries no donation record");
-                }
-                // SAFETY: the cell is a field of a record of this pool, which
-                // stays intact until the donations are reclaimed after this
-                // pass; only this pass writes it.
-                let kept_head = unsafe { *cell };
-                page.next.store(kept_head, Ordering::Relaxed);
-                // SAFETY: as above.
-                unsafe { *cell = cur };
-                page.kept_next.store(kept, Ordering::Relaxed);
-                kept = cur;
-            }
-            cur = next;
-        }
-        kept
-    }
-
     /// Record a freshly-retyped donation, seed its pool pages, and credit the
     /// growth budget with the pages actually seeded.
     ///
@@ -3078,7 +2916,7 @@ pub fn alloc_port_binding_table(
 /// or its parts any more; its funder is live, which holds while the table's
 /// thread is registered and its `sched_lock` is held, since a `CSpace`'s
 /// teardown frees the tables of its threads under that lock first
-/// (`ioport_bindings::free_tables_bound_to`), and passes that over only once
+/// (`ioport_bindings::free_tables_batch`), and passes that over only once
 /// no table is left to count.
 #[cfg(not(test))]
 pub unsafe fn free_port_binding_table(table: *mut crate::cap::ioport_bindings::IoPortBindings)
@@ -3125,7 +2963,7 @@ pub unsafe fn free_port_binding_table(table: *mut crate::cap::ioport_bindings::I
 /// `sys_ioport_bind` uses. A `CSpace`'s teardown marks every thread bound to
 /// it `Exited` under that lock before it frees anything, and frees their
 /// port-binding tables under it before it reclaims the pool
-/// (`ioport_bindings::free_tables_bound_to`).
+/// (`ioport_bindings::free_tables_batch`).
 #[cfg(not(test))]
 pub unsafe fn arena_of<'a>(
     cspace: *mut crate::cap::cspace::CSpace,
@@ -3265,7 +3103,7 @@ fn log_self_teardown(tcb: *mut crate::sched::thread::ThreadControlBlock, what: &
 /// of a revoke, and the source slot of a move, whose reference is a sent one's
 /// ([`FreedRef::as_sent`]). What a thread made itself it tears down itself;
 /// what it was sent, the reaper does ([`crate::cap::reaper`]). A dying
-/// `CSpace`'s slots follow the same rule in its own arm.
+/// `CSpace`'s slots follow the same rule in its own teardown.
 ///
 /// # Safety
 ///
@@ -3295,14 +3133,71 @@ pub unsafe fn release_freed(freed: FreedRef)
     if freed.origin() == Origin::Own
     {
         // SAFETY: refcount 0, so no capability slot or pin references the
-        // object (a `CSpace` wrapper's arena pages' `owner` aside, which
-        // `dealloc_object` allows); no lock is held (contract).
-        unsafe { dealloc_object(last.obj) };
+        // object (a `CSpace` wrapper's arena pages' `owner` aside, which the
+        // teardown allows); no lock is held (contract).
+        unsafe { last.teardown_own() };
     }
     else
     {
         // SAFETY: the preconditions are this function's.
         unsafe { last.teardown() };
+    }
+}
+
+/// Release the reference of a slot that the delete of `handle` by the running
+/// thread `tcb` freed, as [`release_freed`] does; and when it was the last one,
+/// the caller's own, on a `CSpace` or an address space, run its teardown until it
+/// is over or `stops` says that the call returns
+/// ([`teardown::resume_delete`] goes on with it).
+///
+/// # Safety
+/// As for [`release_freed`]; `tcb` is the running thread, in a syscall.
+#[cfg(not(test))]
+pub unsafe fn release_deleted(
+    freed: FreedRef,
+    tcb: *mut crate::sched::thread::ThreadControlBlock,
+    handle: u64,
+    stops: impl Fn() -> bool,
+) -> teardown::Deleted
+{
+    // SAFETY: the slot's reference keeps the object live.
+    let obj_type = unsafe { freed.object().as_ref() }.obj_type;
+    if freed.origin() != Origin::Own
+        || !matches!(obj_type, ObjectType::CSpaceObj | ObjectType::AddressSpace)
+    {
+        // SAFETY: contract.
+        unsafe { release_freed(freed) };
+        return teardown::Deleted::Done;
+    }
+    // SAFETY: the caller owns the reference (contract).
+    let Some(last) = (unsafe { LastRef::release(freed.object()) })
+    else
+    {
+        return teardown::Deleted::Done;
+    };
+    // SAFETY: refcount 0; the running thread's syscall, with no lock held.
+    unsafe { teardown::delete(last.obj, tcb, handle, stops) }
+}
+
+/// Undo a create: free an object that no slot ever named, with its bytes back in
+/// its Memory object when this returns, unless the running thread is stopped
+/// meanwhile.
+///
+/// # Safety
+/// `obj` is a complete object at refcount 0, the caller's alone; syscall
+/// context with interrupts disabled and no lock held.
+#[cfg(not(test))]
+pub unsafe fn undo_create(obj: NonNull<KernelObjectHeader>)
+{
+    if (LastRef { obj }).is_space()
+    {
+        // SAFETY: contract.
+        unsafe { teardown::undo(obj) };
+    }
+    else
+    {
+        // SAFETY: contract.
+        unsafe { dealloc_object(obj) };
     }
 }
 
@@ -3353,6 +3248,7 @@ pub unsafe fn release_freed(freed: FreedRef)
 ///   the caller runs where an [`interrupt_window`] may open (the
 ///   preconditions `dealloc_object` states).
 #[cfg(not(test))]
+#[inline]
 pub unsafe fn release_ref(obj: NonNull<KernelObjectHeader>)
 {
     // SAFETY: the caller owns an outstanding reference on obj (contract).
@@ -3427,9 +3323,14 @@ impl LastRef
     /// a capability slot references one, so it is the first of its cascade,
     /// never past the limit.
     ///
+    /// Out of line, so that a syscall's release of its pin is a decrement and a
+    /// test in the caller's own code.
+    ///
     /// # Safety
     /// The context and lock preconditions of [`release_ref`].
     #[cfg(not(test))]
+    #[cold]
+    #[inline(never)]
     pub unsafe fn teardown(self)
     {
         let mut in_place = 0u32;
@@ -3450,11 +3351,61 @@ impl LastRef
             in_place = in_place.saturating_add(1);
             // SAFETY: refcount 0; nothing references the object; no lock held
             // (contract).
-            unsafe { dealloc_object_one(obj, stack) };
+            unsafe { free_in_place(obj, stack) };
         };
         // No lock is held between two objects, and the caller runs where a
         // window may open (contract); the queued ones are as across
         // `dealloc_object`'s windows.
+        run_cascade(self.obj, teardown, interrupt_window);
+    }
+
+    /// Whether the object is a `CSpace` or an address space, to which threads
+    /// are bound.
+    #[cfg(not(test))]
+    fn is_space(&self) -> bool
+    {
+        // SAFETY: refcount reached 0 and the object is not yet freed; its type
+        // is never written.
+        let obj_type = unsafe { self.obj.as_ref() }.obj_type;
+        matches!(obj_type, ObjectType::CSpaceObj | ObjectType::AddressSpace)
+    }
+
+    /// Tear down an object whose last capability was the freeing side's own, with
+    /// what that leaves unreferenced, on this thread to the end, but for a
+    /// `CSpace` or an address space, which the reaper gets: such a teardown can
+    /// stop the thread that runs it, and only a delete has a way to give up its
+    /// CPU in the middle of one ([`release_deleted`]).
+    ///
+    /// # Safety
+    /// The context and lock preconditions of [`release_ref`].
+    #[cfg(not(test))]
+    unsafe fn teardown_own(self)
+    {
+        let teardown = |obj, stack: &mut CascadeStack| {
+            let last = LastRef { obj };
+            if last.is_space()
+            {
+                // SAFETY: refcount 0, on no stack, and exclusively owned (but for a
+                // `CSpace` wrapper's arena-page `owner` back-pointer and an
+                // `AddressSpace`'s bound threads, which the reaper allows); no lock
+                // is held.
+                unsafe { crate::cap::reaper::hand_over(obj) };
+            }
+            // SAFETY: refcount 0; no lock is held.
+            else if unsafe { last.is_owner_sized() }
+            {
+                // SAFETY: as above. No thread, queue or wait set leaves a space
+                // unreferenced.
+                unsafe { dealloc_object(obj) };
+            }
+            else
+            {
+                // SAFETY: as above.
+                unsafe { free_in_place(obj, stack) };
+            }
+        };
+        // No lock is held between two objects, and the caller runs where a window
+        // may open (contract).
         run_cascade(self.obj, teardown, interrupt_window);
     }
 
@@ -3485,10 +3436,9 @@ impl LastRef
             {
                 // SAFETY: a Notification header starts a NotificationObject.
                 let state = unsafe { (*self.obj.as_ptr().cast::<NotificationObject>()).state };
-                // SAFETY: a non-null state is live until the object's free; no
-                // lock is held (contract).
-                !state.is_null()
-                    && unsafe { crate::ipc::notification::notification_has_waiter(state) }
+                // SAFETY: the state is live until the object's free; no lock is
+                // held (contract).
+                unsafe { crate::ipc::notification::notification_has_waiter(state) }
             }
             ObjectType::Memory
             | ObjectType::Mmio
@@ -3508,81 +3458,63 @@ impl LastRef
 /// Finish the teardown of an object the reaper took from its queue: an
 /// endpoint handed over with a live reference has its waiters released and the
 /// reference dropped, and it and every other object is freed once no reference
-/// is left.
+/// is left. `pause` runs between two steps of it, holding nothing.
 ///
 /// # Safety
 /// The reaper's own thread, with no lock held; `obj` came from
 /// [`crate::cap::reaper::hand_over`] and is on no queue.
 #[cfg(not(test))]
-pub(super) unsafe fn reap(obj: NonNull<KernelObjectHeader>)
+pub(super) unsafe fn reap(obj: NonNull<KernelObjectHeader>, mut pause: impl FnMut())
 {
     // SAFETY: the queue's object is live: unreferenced and not freed, or held by
     // the reference that came with it.
     let header = unsafe { obj.as_ref() };
-    let referenced = references_in(header.ref_count.load(Ordering::Relaxed)) != 0;
-    let is_endpoint = header.obj_type == ObjectType::Endpoint;
-    // Only `end_receives` hands over an object that has references.
-    debug_assert!(
-        is_endpoint || !referenced,
-        "reap: a referenced object that is no endpoint"
-    );
-    if !(is_endpoint && referenced)
+    if references_in(header.ref_count.load(Ordering::Relaxed)) != 0
     {
-        // SAFETY: refcount 0 and handed over by its one owner; no lock is held.
-        unsafe { dealloc_object(obj) };
-        return;
+        // Only `end_receives` hands over an object that has references.
+        debug_assert!(
+            header.obj_type == ObjectType::Endpoint,
+            "reap: a referenced object that is no endpoint"
+        );
+        // SAFETY: the endpoint has no receiver left and is live by the
+        // reference; no lock is held.
+        while unsafe { release_source_waiters(obj, &mut 0) }
+        {
+            pause();
+        }
+        // SAFETY: the reference that came with the endpoint is the reaper's.
+        if unsafe { LastRef::release(obj) }.is_none()
+        {
+            return;
+        }
+        pause();
     }
-    // SAFETY: an Endpoint header starts an EndpointObject, held as above.
-    let state = unsafe { (*obj.as_ptr().cast::<EndpointObject>()).state };
-    // SAFETY: the endpoint has no receiver left and its state is live by the
-    // reference; no lock is held.
-    unsafe { crate::ipc::endpoint::release_waiters(state) };
-    // SAFETY: the reference that came with the endpoint is the reaper's.
-    if let Some(last) = unsafe { LastRef::release(obj) }
-    {
-        // SAFETY: refcount 0; no lock is held.
-        unsafe { dealloc_object(last.obj) };
-    }
+    // SAFETY: refcount 0, the reaper's alone; no lock is held.
+    unsafe { teardown::in_place(obj, pause) };
 }
 
-/// Give `ptr` to the reaper because the running thread has been stopped (it is
-/// bound to the object, or a concurrent teardown stopped it while this free
-/// waited), and so cannot free it; log the first occurrence. The syscall
-/// epilogue then schedules the thread away, and the reaper's own wait for the
-/// bound threads to leave their CPUs passes once it has.
+/// Give the `Thread` object `ptr` to the reaper because the running thread is the
+/// one it frees, and log the first occurrence. The syscall epilogue then
+/// schedules the thread away, and the reaper's own wait for it to leave its CPU
+/// passes once it has.
 ///
 /// Reached only when the running thread is `Exited`, which neither the idle
-/// thread nor the reaper can ever be: each binds no `CSpace` or address space
-/// and is named by no capability, so no teardown can mark it. Every caller is
-/// therefore in a syscall handler, where interrupts are disabled.
+/// thread nor the reaper can ever be: no capability names either, so no
+/// teardown can mark it. Every caller is therefore in a syscall handler, where
+/// interrupts are disabled.
 ///
 /// # Safety
-/// `ptr` must be a refcount-0 `Thread`, `CSpace`, or `AddressSpace` object
-/// referenced by no slot, and the caller must be the running thread with
+/// `ptr` must be a refcount-0 `Thread` object referenced by no slot, and the
+/// caller must be the running thread `tcb` it names, marked `Exited`, with
 /// interrupts disabled, so this CPU and its `current` are stable.
 #[cfg(not(test))]
-unsafe fn defer_self_teardown(ptr: NonNull<KernelObjectHeader>, what: &str)
+unsafe fn defer_self_teardown(
+    ptr: NonNull<KernelObjectHeader>,
+    tcb: *mut crate::sched::thread::ThreadControlBlock,
+)
 {
-    // SAFETY: `current` is written only by this CPU at dispatch, and per
-    // contract we are that running thread, on a CPU whose per-CPU pointer is
-    // installed.
-    let cur = unsafe { crate::percpu::current_thread() };
-    // Tripwire for the contract above: the caller observed its own `Exited`
-    // state under the scheduler lock, so the read here is stable.
-    // SAFETY: cur is this CPU's `current`, valid while installed.
-    let cur_exited =
-        !cur.is_null() && unsafe { (*cur).state } == crate::sched::thread::ThreadState::Exited;
-    debug_assert!(
-        cur_exited,
-        "defer_self_teardown: running thread is not Exited"
-    );
-    if !cur.is_null()
-    {
-        log_self_teardown(cur, what);
-    }
-    // SAFETY: refcount 0, exclusively owned but for a `CSpace` wrapper's
-    // arena-page `owner` back-pointer and an `AddressSpace`'s bound threads,
-    // which the reaper allows; no lock is held.
+    log_self_teardown(tcb, "Thread");
+    // SAFETY: refcount 0, exclusively owned; no lock is held.
     unsafe { crate::cap::reaper::hand_over(ptr) };
 }
 
@@ -3955,35 +3887,33 @@ where
     }
 }
 
-/// Return each death-observer node of the chain starting at `first` to its
-/// queue's pool and release the `EventQueueObject` reference the node held,
-/// queueing a queue whose last reference this was on the cascade stack (its
-/// dealloc then runs from the caller's loop, not by recursion). Called by an
-/// owner's teardown (the Thread and `AddressSpace` arms) with the chain it
-/// took, once no death walk can read it. The chain is as long as the owner's
-/// binders made it, so the walk takes this CPU's pending interrupts between
-/// batches of [`OBSERVER_BATCH_NODES`] nodes.
+/// Return at most [`OBSERVER_BATCH_NODES`] death-observer nodes of the chain
+/// starting at `first` to their queues' pools and release the
+/// `EventQueueObject` reference each held, queueing a queue whose last reference
+/// this was on the cascade stack; returns the rest of the chain. Run by an
+/// owner's teardown (a thread's and an address space's) with the chain it took,
+/// once no death walk can read it. The chain is as long as the owner's binders
+/// made it.
 ///
 /// # Safety
-/// The caller owns every node of the chain, holds no lock, and runs where an
-/// [`interrupt_window`] may open ([`dealloc_object`]'s contract).
+/// The caller owns every node of the chain and holds no lock.
 #[cfg(not(test))]
-unsafe fn release_death_observers(
+unsafe fn release_observer_batch(
     first: *mut crate::sched::thread::DeathObserver,
     stack: &mut CascadeStack,
-)
+) -> *mut crate::sched::thread::DeathObserver
 {
-    let mut windows = BatchWindows::new(OBSERVER_BATCH_NODES);
-    let release = |node: *mut crate::sched::thread::DeathObserver| {
-        if windows.step()
+    let mut node = first;
+    for _ in 0..OBSERVER_BATCH_NODES
+    {
+        if node.is_null()
         {
-            // No lock is held (contract), the walk has read this node's
-            // successor, and the nodes not yet returned are the caller's
-            // alone, each holding its queue live.
-            interrupt_window();
+            break;
         }
-        // SAFETY: the caller took the chain, so it owns every node; `node` is valid
-        // until this closure returns for it.
+        // SAFETY: the caller took the chain, so it owns every node; the link is
+        // read before the node goes back to its queue.
+        let next = unsafe { (*node).next };
+        // SAFETY: as above.
         let eq = unsafe { (*node).eq };
         // SAFETY: each node lives in its queue, which the node's reference keeps
         // live until the dec_ref below, issued after the node is back in the pool.
@@ -4001,11 +3931,9 @@ unsafe fn release_death_observers(
             // unreferenced for the push.
             unsafe { stack.push(eq_header) };
         }
-    };
-    // SAFETY: the caller took the chain, so it owns every node and holds no lock; each
-    // node is valid until `release` returns for it, and nothing else changes the links
-    // during the walk.
-    unsafe { crate::sched::thread::for_each_observer(first, release) };
+        node = next;
+    }
+    node
 }
 
 /// Free the body of an object of concrete type `T`: drop it in place and
@@ -4278,26 +4206,24 @@ unsafe fn lineage_copy<T>(
         })
 }
 
-/// Free a kernel object whose reference count has reached zero.
-///
-/// Dispatches on `obj_type` to run the concrete type's teardown in place,
-/// freeing any sub-resources first, then returns the object's bytes to its
-/// ancestor `MemoryObject`.
+/// Free a kernel object whose reference count has reached zero, with
+/// everything that leaves unreferenced, and return each object's bytes to its
+/// ancestor `MemoryObject`: the whole teardown (`object::teardown`) on the
+/// caller's stack, to the end, with an [`interrupt_window`] between two steps.
 ///
 /// # Safety
 ///
 /// - `ptr` must be the header of a live object constructed in place in
-///   retype-backed storage (the header sits at offset 0 of its wrapper).
+///   retype-backed storage (the header sits at offset 0 of its wrapper), and no
+///   `CSpace` or address space: such a teardown can stop the thread that runs it.
 /// - The object's reference count is 0. A create whose insert fails drops the
-///   reference it built the object with first: an arm can leave the object to
-///   the reaper (`defer_self_teardown`), which takes a referenced one for an
+///   reference it built the object with first: a thread can be left to
+///   the reaper (`defer_self_teardown`), which takes a referenced object for an
 ///   endpoint handed over with a live reference (`reap`).
 /// - The caller is in one of the contexts [`release_ref`] lists.
 /// - The call may open an [`interrupt_window`]: between every two
-///   teardowns of its cascade, and between the batches of the walks an arm
-///   makes (a dying `CSpace`'s release pass and donation return, a
-///   death-observer chain, an address space's frame release, an Mmio
-///   object's mapping withdrawal, a freed body's clear). So no lock of any
+///   steps, and within one that ends an Mmio object's mappings or clears a
+///   freed body. So no lock of any
 ///   kind may be held across it, the bare spin locks of
 ///   core/kernel/docs/scheduling-internals.md § Lock Hierarchy included, and
 ///   the caller runs where an interrupt may be taken with preemption
@@ -4306,15 +4232,14 @@ unsafe fn lineage_copy<T>(
 ///   (§ `ThreadState` Transitions, "Voluntary-block window"), and one taken
 ///   at the end of an interrupt from user mode leaves the return-work bits
 ///   it posts to the next return (§ Return Work).
-/// - Must NOT be called with `DERIVATION_LOCK` held: the `CSpaceObj` arm
-///   takes that (non-recursive) lock for its batched derivation drain, and
-///   the Memory arm takes the frame-allocator lock.
+/// - Must NOT be called with `DERIVATION_LOCK` held: the Memory teardown takes
+///   the frame-allocator lock.
 /// - Must NOT be called with any IPC source, per-TCB `sched_lock`, per-CPU
-///   scheduler, or sleep-list lock held: the Thread and Interrupt arms spin
+///   scheduler, or sleep-list lock held: the Thread and Interrupt teardowns spin
 ///   until work on other CPUs that takes those locks finishes (with
 ///   interrupts enabled: the Thread drain gates and
 ///   `sched::expiry_pins_wait`; with interrupts disabled under the IRQ
-///   routing lock: the Interrupt arm's wait for in-flight device-IRQ
+///   routing lock: the Interrupt teardown's wait for in-flight device-IRQ
 ///   deliveries, `irq::unregister`).
 ///
 /// # Cascade handling
@@ -4324,249 +4249,358 @@ unsafe fn lineage_copy<T>(
 /// object, the references a dying `CSpace`'s slots hold, a thread's
 /// fault-handler binding, death-observer nodes' queue references, an
 /// interrupt binding's Notification reference.
-/// Each object one of those releases leaves unreferenced is pushed onto a
-/// [`CascadeStack`] local to this call (and a `CSpace` wrapper's first run re-pushes the wrapper beneath its slots'
-/// objects, for the second run that returns its pool), linked through the
-/// objects themselves, and this function tears the stack down, most recent
-/// first, until it is empty. No arm recurses into `dealloc_object`, so the
-/// call's stack use is a constant whatever the fan-out (a chain of observer
-/// nodes, a `CSpace`'s slots) or the depth of the
+/// Each object one of those releases leaves unreferenced is pushed onto the
+/// teardown's [`CascadeStack`], linked through the objects themselves, and one
+/// loop tears the stack down, most recent first, until it is empty. Nothing
+/// recurses, so the stack use is a constant whatever the fan-out (a chain of
+/// observer nodes, a `CSpace`'s slots) or the depth of the
 /// chain (a `CSpace` holding the last reference to another, a Memory object
-/// whose last child frees it), and no arm runs inside another's lock scope.
+/// whose last child frees it), and no teardown runs inside another's lock scope.
 /// The stack is unbounded and allocates nothing
 /// (core/kernel/docs/capability-internals.md § Teardown).
 #[cfg(not(test))]
-pub unsafe fn dealloc_object(ptr: core::ptr::NonNull<KernelObjectHeader>)
+pub unsafe fn dealloc_object(ptr: NonNull<KernelObjectHeader>)
 {
-    run_cascade(
-        ptr,
-        |next, stack| {
-            // SAFETY: `next` is the caller's object (this function's contract)
-            // or one an arm pushed, which `CascadeStack::push`'s contract leaves
-            // unreferenced and exclusively owned but for a `CSpace` wrapper's
-            // arena-page `owner` back-pointer and an `AddressSpace`'s bound
-            // threads, whose pins its count of 0 refuses; no lock is held
-            // between arms.
-            unsafe { dealloc_object_one(next, stack) };
-        },
-        // No lock is held between arms, and every caller runs where an
-        // interrupt window may open (this function's contract). The popped
-        // object is on no stack and referenced by nothing an interrupt handler
-        // reaches, and the queued ones only through a `CSpace` wrapper's
-        // arena-page `owner`, as across the windows the arms open themselves,
-        // and an `AddressSpace`'s bound threads, whose pins its count of 0
-        // refuses (`CascadeStack`).
-        interrupt_window,
+    // SAFETY: contract.
+    unsafe { teardown::in_place(ptr, interrupt_window) };
+}
+
+/// Tear down one refcount-0 object whose teardown no owner sized
+/// ([`LastRef::is_owner_sized`]), pushing what it leaves unreferenced onto
+/// `stack`.
+///
+/// # Safety
+/// As for [`dealloc_object`].
+#[cfg(not(test))]
+unsafe fn free_in_place(ptr: NonNull<KernelObjectHeader>, stack: &mut CascadeStack)
+{
+    // SAFETY: a live header.
+    if unsafe { ptr.as_ref() }.obj_type == ObjectType::Notification
+    {
+        // It has no waiter, and may be a wait set's member or the kernel log's.
+        // SAFETY: refcount 0; no lock is held.
+        while unsafe { release_source_waiters(ptr, &mut 0) }
+        {
+            interrupt_window();
+        }
+    }
+    // SAFETY: contract; its waiters are released.
+    unsafe { free_object(ptr, stack) };
+}
+
+/// The page pool of the `CSpace` or address space `owner`.
+///
+/// # Safety
+/// `owner` is the live header of one.
+#[cfg(not(test))]
+unsafe fn pool_of(owner: NonNull<KernelObjectHeader>) -> *const PagePool
+{
+    // SAFETY: a live header.
+    if unsafe { owner.as_ref() }.obj_type == ObjectType::CSpaceObj
+    {
+        // SAFETY: the header starts a CSpaceKernelObject.
+        unsafe { &raw const (*owner.as_ptr().cast::<CSpaceKernelObject>()).cs_pool }
+    }
+    else
+    {
+        // SAFETY: the header starts an AddressSpaceObject.
+        unsafe { &raw const (*owner.as_ptr().cast::<AddressSpaceObject>()).pt_pool }
+    }
+}
+
+/// The Memory object a retyped object was carved from, and the object's offset
+/// in its region.
+///
+/// # Safety
+/// `obj` is the live header of a retyped object, whose lease keeps the Memory
+/// object live.
+#[cfg(not(test))]
+unsafe fn retype_place(obj: NonNull<KernelObjectHeader>) -> (NonNull<MemoryObject>, u64)
+{
+    // SAFETY: contract.
+    let ancestor = unsafe { obj.as_ref() }.ancestor.load(Ordering::Acquire);
+    let Some(memory) = NonNull::new(ancestor.cast::<MemoryObject>())
+    else
+    {
+        crate::fatal("dealloc: an object without an ancestor");
+    };
+    // The object lies inside its ancestor's region.
+    let offset = crate::mm::paging::virt_to_phys(obj.as_ptr() as u64)
+        // SAFETY: live by the object's lease (contract).
+        .wrapping_sub(unsafe { memory.as_ref() }.base);
+    (memory, offset)
+}
+
+/// Release a freed object's lease on the Memory object it was carved from,
+/// queueing that object when it was its last reference.
+///
+/// # Safety
+/// The lease is the caller's to release, and the object's bytes are back.
+#[cfg(not(test))]
+unsafe fn release_lease(memory: NonNull<MemoryObject>, stack: &mut CascadeStack)
+{
+    let memory = memory.cast::<KernelObjectHeader>();
+    // SAFETY: contract.
+    if unsafe { LastRef::release(memory) }.is_some()
+    {
+        // SAFETY: the reference just released was its last.
+        unsafe { stack.push(memory) };
+    }
+}
+
+// ── IPC sources and wait sets ─────────────────────────────────────────────────
+
+// Their wrappers and states hold plain fields, so nothing is owed a drop when
+// their bytes go back.
+#[cfg(not(test))]
+const _: () = assert!(
+    !core::mem::needs_drop::<EndpointObject>()
+        && !core::mem::needs_drop::<crate::ipc::endpoint::EndpointState>()
+        && !core::mem::needs_drop::<NotificationObject>()
+        && !core::mem::needs_drop::<crate::ipc::notification::NotificationState>()
+        && !core::mem::needs_drop::<EventQueueObject>()
+        && !core::mem::needs_drop::<crate::ipc::event_queue::EventQueueState>()
+        && !core::mem::needs_drop::<WaitSetObject>()
+        && !core::mem::needs_drop::<crate::ipc::wait_set::WaitSetState>(),
+    "an IPC source needs a drop its teardown does not make"
+);
+
+/// The state of an object that threads wait on, by its type.
+#[cfg(not(test))]
+enum Source
+{
+    Endpoint(*mut crate::ipc::endpoint::EndpointState),
+    Notification(*mut crate::ipc::notification::NotificationState),
+    EventQueue(*mut crate::ipc::event_queue::EventQueueState),
+    WaitSet(*mut crate::ipc::wait_set::WaitSetState),
+}
+
+#[cfg(not(test))]
+impl Source
+{
+    /// The state of `source`.
+    ///
+    /// # Safety
+    /// `source` is the live header of an IPC source or a wait set.
+    unsafe fn of(source: NonNull<KernelObjectHeader>) -> Self
+    {
+        let object = source.as_ptr();
+        // SAFETY: live (contract); its type is never written.
+        match unsafe { (*object).obj_type }
+        {
+            ObjectType::Endpoint =>
+            {
+                // SAFETY: the header starts an EndpointObject.
+                Self::Endpoint(unsafe { (*object.cast::<EndpointObject>()).state })
+            }
+            ObjectType::Notification =>
+            {
+                // SAFETY: the header starts a NotificationObject.
+                Self::Notification(unsafe { (*object.cast::<NotificationObject>()).state })
+            }
+            ObjectType::EventQueue =>
+            {
+                // SAFETY: the header starts an EventQueueObject.
+                Self::EventQueue(unsafe { (*object.cast::<EventQueueObject>()).state })
+            }
+            ObjectType::WaitSet =>
+            {
+                // SAFETY: the header starts a WaitSetObject.
+                Self::WaitSet(unsafe { (*object.cast::<WaitSetObject>()).state })
+            }
+            ObjectType::Memory
+            | ObjectType::Mmio
+            | ObjectType::Interrupt
+            | ObjectType::IoPort
+            | ObjectType::SchedControl
+            | ObjectType::Thread
+            | ObjectType::AddressSpace
+            | ObjectType::CSpaceObj
+            | ObjectType::SbiControl
+            | ObjectType::ArenaPage
+            | ObjectType::EntropyControl
+            | ObjectType::KernelLog
+            | ObjectType::PmuControl => crate::fatal("Source::of: nothing waits on the object"),
+        }
+    }
+
+    /// The lock of the state.
+    ///
+    /// # Safety
+    /// The object is live for `'a`.
+    unsafe fn lock<'a>(&self) -> &'a crate::sync::Spinlock
+    {
+        match *self
+        {
+            Self::Endpoint(state) =>
+            {
+                // SAFETY: contract.
+                unsafe { &(*state).lock }
+            }
+            Self::Notification(state) =>
+            {
+                // SAFETY: contract.
+                unsafe { &(*state).lock }
+            }
+            Self::EventQueue(state) =>
+            {
+                // SAFETY: contract.
+                unsafe { &(*state).lock }
+            }
+            Self::WaitSet(state) =>
+            {
+                // SAFETY: contract.
+                unsafe { &(*state).lock }
+            }
+        }
+    }
+}
+
+/// Release one batch of the threads that wait on `source`, and detach it from
+/// the wait set that holds it, or its members from it, from member `at` on;
+/// returns whether any is left. No reference is left to wait through, so none
+/// joins.
+///
+/// A wait-set member holds no reference on its source: a dying source detaches
+/// itself, if the set has not (`ipc::wait_set::detach_dying_source`).
+///
+/// # Safety
+/// `source` is an endpoint without a receiver, live by a reference of the
+/// caller's, or a notification, event queue or wait set at refcount 0. No lock is
+/// held. `at` is 0 at the first call and only this function's between two; it is
+/// 0 again once none is left.
+#[cfg(not(test))]
+unsafe fn release_source_waiters(source: NonNull<KernelObjectHeader>, at: &mut u64) -> bool
+{
+    // SAFETY: contract.
+    match unsafe { Source::of(source) }
+    {
+        Source::Endpoint(state) =>
+        {
+            // SAFETY: contract.
+            unsafe { crate::ipc::endpoint::release_waiters_batch(state) }
+        }
+        Source::Notification(state) =>
+        {
+            // SAFETY: contract.
+            unsafe { crate::ipc::notification::notification_drop(state) }
+        }
+        Source::EventQueue(state) =>
+        {
+            // SAFETY: contract.
+            unsafe { crate::ipc::event_queue::event_queue_drop(state) }
+        }
+        Source::WaitSet(state) =>
+        {
+            // A member index.
+            let mut from = *at as usize;
+            // SAFETY: contract.
+            let more = unsafe { crate::ipc::wait_set::wait_set_drop(state, &mut from) };
+            // Done, the place is the next walk's, which begins at 0.
+            *at = if more { from as u64 } else { 0 };
+            more
+        }
+    }
+}
+
+/// The bytes the retype of the IPC source or wait set `source` was debited, by
+/// the same formulas (`cap::retype::dispatch_for`): wrapper, state and storage.
+///
+/// # Safety
+/// `source` is the live header of one.
+#[cfg(not(test))]
+unsafe fn source_bytes(source: NonNull<KernelObjectHeader>) -> u64
+{
+    // SAFETY: contract.
+    match unsafe { Source::of(source) }
+    {
+        Source::Endpoint(_) => crate::ipc::endpoint::retype_bytes(),
+        Source::Notification(_) => crate::cap::retype::NOTIFICATION_RAW_BYTES,
+        Source::EventQueue(state) =>
+        {
+            // SAFETY: live until the object's free; the sizes are never written.
+            let capacity = unsafe { (*state).capacity };
+            // SAFETY: as above.
+            let observers = unsafe { (*state).observer_count };
+            syscall::event_queue_retype_bytes(u64::from(capacity), u64::from(observers))
+        }
+        Source::WaitSet(state) =>
+        {
+            // SAFETY: as above.
+            syscall::wait_set_retype_bytes(u64::from(unsafe { (*state).capacity() }))
+        }
+    }
+}
+
+/// Wait until nobody holds, or has a ticket for, the lock of `source`, whose
+/// waiters are released and which is detached from every wait set or member.
+///
+/// A canceller that took its turn on this lock while a thread's binding named the
+/// source waits for that turn with no lock held; the release nulled every such
+/// binding, so this acquisition queues behind each such turn and returns once all
+/// are released (`ipc::lock_bound_source`). A wait set's teardown that took its
+/// turn on a member source's lock, and a source's that took its turn on its set's,
+/// wait the same way; the detach came after that turn, so this queues behind it
+/// too (`ipc::wait_set`).
+///
+/// # Safety
+/// As the first sentence says, at refcount 0, with no lock held.
+#[cfg(not(test))]
+unsafe fn wait_out_source(source: NonNull<KernelObjectHeader>)
+{
+    // SAFETY: contract.
+    let state = unsafe { Source::of(source) };
+    // SAFETY: live until the object's free.
+    let lock = unsafe { state.lock() };
+    // SAFETY: the source is drained, so no binding names it; no lock is held.
+    unsafe { crate::ipc::wait_out_bound_tickets(lock) };
+    debug_assert!(
+        lock.no_ticket_outstanding(),
+        "dealloc: a ticket on a freed IPC source's lock is outstanding"
     );
 }
 
-/// Return a group of a dead pool's donations that share one Memory object,
-/// sorted by offset, to that object through one walk of its page free list
-/// (`retype::retype_free_runs`), but for the arena pages on each record's
-/// `holes` list, which a `CSpace`'s teardown keeps (an `AddressSpace` pool's
-/// records have none): each such page takes a lease of its own on the Memory
-/// object and records it as its ancestor, and returns there with its last
-/// chunk. Then drop the reference each donation held, pushing the Memory
-/// object onto `stack` if that was its last.
-///
-/// Each record's kept pages are sorted once (the sorted list replaces its
-/// `holes`) and its span walked with them in order, so a group of `g` records
-/// with `k` kept pages costs one walk of the Memory object's page free list,
-/// at most `g + k` insertions, and the sorts, `O(k log k)`.
+/// Free the IPC source or wait set `source`, whose waiters are released.
 ///
 /// # Safety
-/// `group` is one group `PagePool::reclaim_donations` hands out, under that
-/// function's contract; each record's `holes` is its list of kept pages
-/// (linked through [`ArenaPage::next`] by
-/// `CSpaceKernelObject::orphan_arena_pages`), every page on it held. No lock
-/// is held.
+/// As for [`wait_out_source`]; for an event queue or a wait set, the storage
+/// past its first page is cleared.
 #[cfg(not(test))]
-unsafe fn free_donation_group(group: &mut [DonationRecord], stack: &mut CascadeStack)
+unsafe fn free_source(source: NonNull<KernelObjectHeader>, stack: &mut CascadeStack)
 {
-    use crate::mm::paging::virt_to_phys;
-    let Some(first) = group.first()
-    else
-    {
-        return;
-    };
-    let anc_ptr = first.ancestor;
-    debug_assert!(group.iter().all(|record| record.ancestor == anc_ptr));
-    // SAFETY: the records' references keep their Memory object live until the
-    // releases at the end.
-    let anc_memory = unsafe { &*anc_ptr.cast::<MemoryObject>() };
-    // A kept page lies inside its donation, inside the Memory object's region.
-    let offset_of = |page: *mut ArenaPage| virt_to_phys(page as u64).wrapping_sub(anc_memory.base);
-    // No lock is held (contract), and every kept page is held, on its list
-    // or in a sorted run, with no other path reading the links, so a window
-    // between two sort steps or two leases exposes nothing another CPU could
-    // use; the record's reference and the leases taken so far keep the Memory
-    // object live. The counts run across the group's records.
-    let mut sort_windows = BatchWindows::new(KEPT_SORT_BATCH_STEPS);
-    let mut sort_step = || {
-        if sort_windows.step()
-        {
-            interrupt_window();
-        }
-    };
-    let mut lease_windows = BatchWindows::new(KEPT_BATCH_PAGES);
-    for record in group.iter_mut()
-    {
-        let next_of = |page: *mut ArenaPage| {
-            // SAFETY: every page on the list is held (contract) and lies in this
-            // donation's span (its record cell named this record).
-            unsafe { (*page).next.load(Ordering::Relaxed) }
-        };
-        let set_next = |page: *mut ArenaPage, to| {
-            // SAFETY: every page on the list is held (contract) and lies in this
-            // donation's span (its record cell named this record).
-            unsafe { (*page).next.store(to, Ordering::Relaxed) }
-        };
-        // SAFETY: every page on the list is held (contract) and lies in this
-        // donation's span (its record cell named this record), so each is valid
-        // for `next_of`, `set_next`, and `offset_of`.
-        record.holes = unsafe {
-            crate::cap::arena::sort_list(
-                record.holes,
-                &next_of,
-                &set_next,
-                &offset_of,
-                &mut sort_step,
-            )
-        };
-        let mut cur = record.holes;
-        // SAFETY: every page on the list is held (contract).
-        while let Some(page) = unsafe { cur.as_ref() }
-        {
-            if lease_windows.step()
-            {
-                interrupt_window();
-            }
-            cur = page.next.load(Ordering::Relaxed);
-            // The page's lease on the Memory object is taken while the
-            // record's reference still holds it.
-            anc_memory.header.inc_ref();
-            page.header.ancestor.store(anc_ptr, Ordering::Release);
-        }
-    }
-    // `retype_free_runs` produces the runs twice, so walking the kept pages
-    // has no side effect: their leases are taken above.
-    let kept = |sorted: *mut ArenaPage| {
-        let mut cur = sorted;
-        core::iter::from_fn(move || {
-            // SAFETY: every page on the list is held (contract).
-            let page = unsafe { cur.as_ref() }?;
-            cur = page.next.load(Ordering::Relaxed);
-            Some(offset_of(core::ptr::from_ref(page).cast_mut()))
-        })
-    };
-    // SAFETY: the runs are the parts of the records' page-class retypes that
-    // no kept page covers, in ascending order (the records are sorted by
-    // offset and their spans disjoint); the dead pool uses none of them, and no
-    // lock is held (contract).
-    unsafe {
-        crate::cap::retype::retype_free_runs(anc_memory, |free_run| {
-            for record in &*group
-            {
-                let start = record.base_offset;
-                let end = block_page(start, record.page_count);
-                // A run is never empty (`for_each_run`), so the length does not
-                // saturate.
-                crate::cap::arena::for_each_run(start, end, kept(record.holes), |from, to| {
-                    free_run(from, to.saturating_sub(from));
-                });
-            }
-        });
-    }
-    for _ in 0..group.len()
-    {
-        // SAFETY: one record's reference, released once, after every run.
-        if unsafe { &*anc_ptr }.dec_ref() == 0
-        {
-            // SAFETY: anc_ptr is non-null: it named the live Memory object above.
-            let anc_header = unsafe { NonNull::new_unchecked(anc_ptr) };
-            // SAFETY: refcount reached 0; no live cap holds it, and the
-            // donations' bytes have been returned to it above.
-            unsafe { stack.push(anc_header) };
-        }
-    }
+    // SAFETY: contract.
+    let bytes = unsafe { source_bytes(source) };
+    // SAFETY: a retyped object, live until the free below.
+    let (memory, offset) = unsafe { retype_place(source) };
+    // SAFETY: the object's lease keeps its Memory object live.
+    let pool = unsafe { memory.as_ref() };
+    // SAFETY: contract.
+    unsafe { wait_out_source(source) };
+    // SAFETY: the object was retyped from `memory` at `offset` with `bytes`; at
+    // refcount 0, drained and waited out, nothing references it. An endpoint and
+    // a notification take less than a page.
+    unsafe { crate::cap::retype::retype_free_cleared(pool, offset, bytes) };
+    // SAFETY: the object's lease, whose bytes are back.
+    unsafe { release_lease(memory, stack) };
 }
 
-/// Return every donation of a dead `CSpace`'s pool, the create-time slab
-/// (holding the wrapper and the pool) last, but for the arena pages the
-/// teardown keeps, on its records' lists; `obj` is dangling afterwards. Then
-/// release the teardown's hold on each kept page, through `kept`, pushing one
-/// whose last chunk has gone meanwhile onto `stack`. No lock is held across
-/// the walk (each return takes only its ancestor's cap lock), so nothing else
-/// waits on it; it returns the donations in groups that share a Memory object
-/// ([`free_donation_group`]), with interrupts taken between groups, and its
-/// length is the number of donations the owner paid for plus the sort of the
-/// kept pages.
-///
-/// # Safety
-/// `obj`'s reference count is zero, its derivation drain has run and its
-/// in-place `CSpace` is dropped, `kept` came from its
-/// `CSpaceKernelObject::orphan_arena_pages`, and no lock is held.
-#[cfg(not(test))]
-unsafe fn reclaim_cspace_donations(
-    obj: &CSpaceKernelObject,
-    kept: *mut ArenaPage,
-    stack: &mut CascadeStack,
-)
-{
-    let free = |group: &mut [DonationRecord]| {
-        // SAFETY: a group handed out by reclaim_donations under its
-        // contract, with its kept pages; no lock held.
-        unsafe { free_donation_group(group, stack) }
-    };
-    // SAFETY: caller contract.
-    unsafe { obj.cs_pool.reclaim_donations(free) };
-    let mut cur = kept;
-    let mut windows = BatchWindows::new(KEPT_BATCH_PAGES);
-    while !cur.is_null()
-    {
-        if windows.step()
-        {
-            // No lock is held (contract), and the pages not yet passed are
-            // still held, so none is freed by another CPU meanwhile.
-            interrupt_window();
-        }
-        // SAFETY: a kept page, held by the teardown until the release below;
-        // its ancestor and lease were set when its donation went back.
-        let page = unsafe { &*cur };
-        cur = page.kept_next.load(Ordering::Relaxed);
-        debug_assert!(
-            !page.header.ancestor.load(Ordering::Relaxed).is_null(),
-            "a kept arena page lies in no donation of its CSpace"
-        );
-        if page.header.dec_ref() == 0
-        {
-            // SAFETY: its last chunk went while the teardown held it.
-            unsafe { stack.push(NonNull::from(&page.header)) };
-        }
-    }
-}
-
-/// Reclaim one already-zero-refcount object. Every object the reclaim
-/// leaves unreferenced (its ancestor `MemoryObject` when `dec_ref` returns
-/// 0 against it, and the like) is pushed onto `stack` instead of recursing.
+/// Free one refcount-0 object in one step, queueing every object that leaves
+/// unreferenced (its ancestor `MemoryObject` when this held its last reference,
+/// and the like) on `stack`.
 ///
 /// # Safety
 ///
-/// Same contract as [`dealloc_object`].
+/// As for [`dealloc_object`]; an event queue, a wait set or a notification has
+/// its waiters released ([`release_source_waiters`]) and its storage past its
+/// first page cleared.
 #[expect(
     clippy::too_many_lines,
-    reason = "structural dispatch over all object types, each arm the teardown of its type; the \
-              longest, the Thread arm, is `dealloc_thread`"
-)]
-#[expect(
-    clippy::items_after_statements,
-    reason = "each arm imports the retype helpers it uses beside that use, after the arm's own \
-              statements"
+    reason = "structural dispatch over the object types, each arm the free of its type"
 )]
 #[cfg(not(test))]
-unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack: &mut CascadeStack)
+unsafe fn free_object(ptr: NonNull<KernelObjectHeader>, stack: &mut CascadeStack)
 {
-    // SAFETY: ptr is NonNull<KernelObjectHeader>, validated at call site.
+    // SAFETY: a live header (contract).
     let header = unsafe { ptr.as_ref() };
     match header.obj_type
     {
@@ -4718,7 +4752,7 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
         {
             // Its last chunk has gone, and its CSpace with it: the page returns
             // to the Memory object its donation came from, releasing the lease
-            // the CSpace's teardown gave it (free_donation_group).
+            // the CSpace's teardown gave it (`object::teardown`).
             let ancestor_ptr = header.ancestor.load(Ordering::Acquire);
             let Some(ancestor) = NonNull::new(ancestor_ptr)
             else
@@ -4748,860 +4782,46 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
             }
         }
 
-        // ── Thread ────────────────────────────────────────────────────────
-        ObjectType::Thread =>
-        {
-            // SAFETY: this function's contract is dealloc_thread's, and ptr
-            // names a ThreadObject (its header's type).
-            unsafe { dealloc_thread(ptr, header, stack) };
-        }
-
-        // ── AddressSpace ──────────────────────────────────────────────────
-        //
-        // All `AddressSpace` objects are retype-backed: init's bootstrap AS
-        // lands in a slab from `SEED_MEMORY` (Phase 9), and every userspace
-        // AS lands in a slab from a Memory cap (`build_address_space`).
-        // Both inline `AddressSpace` into the same wrapper page as
-        // `AddressSpaceObject`; both record the create-time slab (wrapper,
-        // root PT, and PT growth pool) as the pool's first donation.
-        // Reclamation returns every donation to its Memory object wholesale
-        // and drops the reference each held, the create-time slab last.
-        ObjectType::AddressSpace =>
-        {
-            // SAFETY: ptr points at an in-place AddressSpaceObject; header at offset 0.
-            let obj = unsafe { &*(ptr.as_ptr().cast::<AddressSpaceObject>()) };
-            let as_ptr = obj.address_space;
-
-            debug_assert!(
-                obj.pt_pool.has_create_donation(),
-                "dealloc AddressSpace: donation-less AS reached typed-memory dealloc path"
-            );
-
-            if !as_ptr.is_null()
-            {
-                // ── Stop bound threads ──
-                // Same discipline as the CSpace arm: every thread bound to
-                // this address space is marked Exited and waited off-CPU
-                // before its root page table is freed, so no CPU can run in
-                // it afterwards. Objects of the stopped threads are freed
-                // when their own last caps go. If the running thread is
-                // itself stopped, bound here or by a concurrent teardown, the
-                // reaper frees the space (see defer_self_teardown).
-                let bound_here = |tcb: *mut crate::sched::thread::ThreadControlBlock| {
-                    // SAFETY: stop_threads_bound_to hands `bound` only valid TCB pointers, and
-                    // this only reads `address_space` through it.
-                    let tcb_aspace = unsafe { (*tcb).address_space };
-                    core::ptr::eq(tcb_aspace, as_ptr)
-                };
-                // SAFETY: as_ptr uniquely owned (refcount 0); no scheduler,
-                // IPC, or registry lock is held here; `bound_here` only reads
-                // through the TCB pointer it is given.
-                let stopped = unsafe { crate::sched::stop_threads_bound_to(bound_here) };
-                // SAFETY: as_ptr valid; every bound thread is Exited and
-                // off every run queue; no scheduler lock held.
-                if stopped || !unsafe { crate::sched::wait_until_aspace_inactive(as_ptr) }
-                {
-                    // SAFETY: refcount 0, no slot references the object; the
-                    // running thread is `Exited`, which rules out the idle
-                    // thread and the reaper (see defer_self_teardown), so this
-                    // is the syscall path with interrupts disabled.
-                    unsafe { defer_self_teardown(ptr, "AddressSpace") };
-                    return;
-                }
-
-                // No CPU still has this address space loaded in satp/CR3
-                // (waited for above), so the root page table can go.
-                debug_assert!(
-                    // SAFETY: as_ptr non-null; inactive_everywhere reads the set with Acquire.
-                    unsafe { (*as_ptr).inactive_everywhere() },
-                    "dealloc AddressSpace: freeing root while active_cpus != 0"
-                );
-
-                // Return this space's hardware tag (PCID/ASID) to the pool, if
-                // any. No TLB flush is needed: active_cpus is empty (asserted
-                // above), and any CPU that cached the tag while switched away is
-                // flushed lazily by the generation check the next time it loads
-                // the tag for whatever space claims it next.
-                // free_tag reads the tag under the pool lock, since an eviction
-                // can reissue this inactive space's tag to another space.
-                // SAFETY: as_ptr is a valid AddressSpace being reclaimed.
-                crate::mm::tag_allocator::free_tag(unsafe { &*as_ptr });
-
-                // Lower the frame-map count of every frame the space still
-                // maps (core/kernel/docs/memory-internals.md § Frame Map
-                // Table): no CPU has it loaded and no bound thread can run
-                // (both established above), so none of its leaves is used
-                // again.
-                // SAFETY: as_ptr is valid and being reclaimed.
-                let space = unsafe { &*as_ptr };
-                // SAFETY: the address space is being reclaimed; nothing maps
-                // into it any more (refcount 0, no slot references it), and
-                // every bound thread is stopped and off-CPU.
-                unsafe { space.release_mapped_frames() };
-
-                // Release the terminal-end observers' EventQueue references.
-                // Every bound thread is stopped and off-CPU (above), so no
-                // terminal-end post can still read them.
-                // SAFETY: as_ptr valid and uniquely owned; death_lock not held.
-                let first =
-                    unsafe { crate::mm::address_space::AddressSpace::take_death_observers(as_ptr) };
-                // SAFETY: the chain was just taken; no lock is held here.
-                unsafe { release_death_observers(first, stack) };
-
-                // Drop in-place objects before reclaiming their storage.
-                // `AddressSpace` and `AddressSpaceObject` have no Drop logic
-                // today; the explicit calls keep the contract correct if
-                // either grows one.
-                // SAFETY: as_ptr and obj are about to be reclaimed; no
-                // outside reference can outlive the cap deletion that
-                // brought us here.
-                unsafe {
-                    core::ptr::drop_in_place(as_ptr);
-                }
-            }
-
-            // Return every donation, the create-time slab (holding the
-            // wrapper and this pool) last; `obj` is dangling afterwards.
-            // An address space's pool carves no arena page, so no record has
-            // a kept page.
-            let free = |group: &mut [DonationRecord]| {
-                // SAFETY: a group handed out by reclaim_donations under its
-                // contract, whose records list no kept page; no lock held.
-                unsafe { free_donation_group(group, stack) }
-            };
-            // SAFETY: refcount 0, no slot references the object, the
-            // in-place AddressSpace (if any) has been dropped, and no lock
-            // is held.
-            unsafe { obj.pt_pool.reclaim_donations(free) };
-
-            // No separate free of the wrapper — it lives inside the slab reclaimed above.
-        }
-
-        // ── CSpaceObj ─────────────────────────────────────────────────────
-        //
-        // All `CSpaceKernelObject`s are retype-backed: the root CSpace lands
-        // in a slab from `SEED_MEMORY` (Phase 7), and every userspace CSpace
-        // lands in a slab from a Memory cap (`build_cspace`). Both
-        // inline `CSpace` directly into the wrapper page; both record the
-        // create-time slab (wrapper plus slot-page pool) as the pool's first
-        // donation.
-        //
-        // The arm runs twice. The first run stops the bound threads, drains
-        // and drops the `CSpace`, and queues itself on the cascade stack
-        // beneath the objects its slots held, so those objects, and every
-        // cascade they start, are torn down first, their arena chunks freed.
-        // The second run, with `cspace` null, returns every donation to its
-        // Memory object but for the arena pages still holding a live body,
-        // cut out of their donations' spans, and drops the reference each
-        // donation held, the create-time slab last.
-        //
-        // Before `unregister_cspace` and the dec_ref cascade run, the
-        // derivation drain (`drain::drain_dying_cspace_batch`) takes every
-        // slot of this dying `CSpace` out of the forest, which leaves the
-        // capabilities derived through them under their nearest ancestor
-        // outside it. Combined with the [`SlotId`] epoch check in
-        // `lookup_cspace`, this is the defense-in-depth that lets
-        // `free_cspace_id` recycle the id safely: foreign slots cannot retain
-        // a back-link, and any that somehow slip through fail-fast on epoch
-        // mismatch.
-        ObjectType::CSpaceObj =>
-        {
-            // SAFETY: ptr points at an in-place CSpaceKernelObject; header at offset 0.
-            let obj = unsafe { &*(ptr.as_ptr().cast::<CSpaceKernelObject>()) };
-            let cs_ptr = obj.cspace;
-
-            debug_assert!(
-                obj.cs_pool.has_create_donation(),
-                "dealloc CSpaceObj: donation-less CSpace reached typed-memory dealloc path"
-            );
-
-            if !cs_ptr.is_null()
-            {
-                // ── Stop bound threads ──
-                // Every thread bound to this CSpace is marked Exited and
-                // waited off-CPU before anything below runs: no thread can
-                // be mid-syscall against these slot pages when they are
-                // freed, and none can wire derivation links during the drain.
-                // Their objects are freed when their own last caps go — in
-                // the dec_ref cascade below if those caps live here. If the
-                // running thread is itself stopped — it is destroying its
-                // own CSpace, or a concurrent teardown stopped it — nothing
-                // is freed now: the object goes to the reaper and the syscall
-                // epilogue schedules the thread away.
-                let bound_here = |tcb: *mut crate::sched::thread::ThreadControlBlock| {
-                    // SAFETY: stop_threads_bound_to hands `bound` only valid TCB pointers, and
-                    // this only reads `cspace` through it.
-                    let tcb_cspace = unsafe { (*tcb).cspace };
-                    core::ptr::eq(tcb_cspace, cs_ptr)
-                };
-                // SAFETY: cs_ptr uniquely owned (refcount 0); no scheduler,
-                // IPC, or registry lock is held here; `bound_here` only reads
-                // through the TCB pointer it is given.
-                let stopped = unsafe { crate::sched::stop_threads_bound_to(bound_here) };
-                if stopped
-                {
-                    // SAFETY: refcount 0, no slot references the object; the
-                    // running thread is `Exited`, which rules out the idle
-                    // thread and the reaper (see defer_self_teardown), so this
-                    // is the syscall path with interrupts disabled.
-                    unsafe { defer_self_teardown(ptr, "CSpace") };
-                    return;
-                }
-
-                // The port-binding tables of the threads bound here came from
-                // this pool; they go back before it is reclaimed.
-                // SAFETY: no lock is held; every thread bound to this CSpace
-                // is stopped, so none binds again.
-                unsafe { crate::cap::ioport_bindings::free_tables_bound_to(obj) };
-
-                // SAFETY: cs_ptr non-null; allocated at creation.
-                let id = unsafe { (*cs_ptr).id() };
-                let dying_epoch = crate::cap::registry_epoch(id);
-
-                // ── Device capabilities first ──
-                // The mappings and bindings made through an Mmio, IoPort or
-                // Interrupt capability end before the capability leaves the
-                // reach of a revoke for good, as a delete ends them: each such
-                // slot is freed by itself, as a delete frees one, and its
-                // object torn down at once with preemption off, so the
-                // teardown is over within what a revoke beside a delete can
-                // see. Until its turn it stays in the forest, so a revoke of an
-                // ancestor reaches it however long this CSpace waited in the
-                // reaper's queue.
-                // The scan takes this CPU's pending interrupts, and lets a
-                // thread that outranks the reaper run, between batches of
-                // RELEASE_BATCH_LEAVES leaves and after each object.
-                // SAFETY: cs_ptr uniquely owned at refcount 0, its bound
-                // threads stopped above; no lock is held.
-                unsafe { crate::cap::drain::close_dying_cspace(cs_ptr) };
-                // SAFETY: cs_ptr non-null and live until its drop below.
-                let cs = unsafe { &*cs_ptr };
-                let mut windows = BatchWindows::new(RELEASE_BATCH_LEAVES);
-                let mut between_leaves = || {
-                    if windows.step()
-                    {
-                        interrupt_window();
-                    }
-                };
-                let mut cursor = 0;
-                while let Some(index) =
-                    crate::cap::drain::next_device_slot(cs, &mut cursor, &mut between_leaves)
-                {
-                    crate::percpu::preempt_disable();
-                    // SAFETY: closed above and still registered; `index` is the
-                    // scan's; no lock is held.
-                    let freed = unsafe {
-                        crate::cap::drain::free_device_slot(cs_ptr, id, dying_epoch, index)
-                    };
-                    if let Some(freed) = freed
-                    {
-                        // As a sent one's: what the object's own teardown
-                        // leaves unreferenced is not torn down in this stretch.
-                        // SAFETY: the freed slot's reference; no lock is held.
-                        unsafe { release_freed(freed.as_sent()) };
-                    }
-                    crate::percpu::preempt_enable();
-                    interrupt_window();
-                }
-
-                // ── Batched pre-unregister derivation drain ──
-                // DERIVATION_LOCK is held per batch (bounded by
-                // MAX_DRAIN_EDITS slots), released between batches so an
-                // arbitrarily large donor-funded CSpace never stalls
-                // concurrent derivation traffic behind its teardown, and this
-                // CPU takes its pending interrupts there, so the drain masks
-                // them for one batch at a time (this arm runs only where a
-                // window may open: its second run opens them too). The
-                // first batch marks the CSpace draining, which closes it to
-                // IPC capability transfer.
-                // `unregister_cspace` runs inside the FINAL batch's
-                // critical section so any concurrent foreign reader sees a
-                // consistent "drained, then absent" transition.
-                //
-                // The lock is released BEFORE the `for_each_object` dec_ref
-                // pass below: the objects that pass orphans are torn down
-                // later from the cascade stack, and a `CSpace` among them
-                // takes this same non-recursive lock for its own drain. The
-                // drain already took every slot out of the forest before this
-                // point, so the dec_ref pass has no derivation-tree work to
-                // do — releasing is safe.
-                let mut drained: u32 = 0;
-                loop
-                {
-                    crate::cap::derivation::DERIVATION_LOCK.write_lock();
-                    // SAFETY: DERIVATION_LOCK held; cs_ptr uniquely owned at
-                    // refcount=0, its bound threads stopped above; registry
-                    // entry still live (unregister below, in the final
-                    // batch's hold).
-                    let done = unsafe {
-                        crate::cap::drain::drain_dying_cspace_batch(
-                            cs_ptr,
-                            id,
-                            dying_epoch,
-                            &mut drained,
-                        )
-                    };
-                    if done
-                    {
-                        crate::cap::unregister_cspace(id);
-                        crate::cap::derivation::DERIVATION_LOCK.write_unlock();
-                        break;
-                    }
-                    crate::cap::derivation::DERIVATION_LOCK.write_unlock_between_batches();
-                }
-
-                // The wrapper's second run, which returns the pool, comes
-                // after the objects the slots queue below: `cspace` null marks
-                // it, and pushing the wrapper first puts it beneath them.
-                // SAFETY: ptr is the live wrapper; refcount 0, so no capability or pin
-                // reaches it, and it was popped, so it is on no stack, and nothing else
-                // writes `cspace`.
-                unsafe {
-                    (*ptr.as_ptr().cast::<CSpaceKernelObject>()).cspace = core::ptr::null_mut();
-                };
-                // SAFETY: refcount 0, so no capability or pin reaches the
-                // wrapper, and it was popped, so it is on no stack. Between the
-                // runs another CPU reaches it only through an arena page's
-                // `owner`, which a chunk free borrows for `cs_pool`'s lock and
-                // `arena_free` alone, never the whole wrapper, `cspace`, or the
-                // header (`free_arena_chunk`), as `CascadeStack::push` allows;
-                // this arm uses neither after the push.
-                unsafe { stack.push(ptr) };
-
-                // Dec-ref all objects referenced by non-null slots, queueing
-                // each one this leaves unreferenced, a nested CSpace
-                // included, on the cascade stack: a chain of CSpaces each
-                // holding the last reference to the next is torn down
-                // iteratively, not one recursion per level.
-                // One whose teardown its owner sized goes to the reaper instead
-                // when its capability had been sent to this CSpace.
-                let release = |word: HeaderWord, obj_ptr: NonNull<KernelObjectHeader>| {
-                    // The slot stops naming its object here, as a freed
-                    // slot does in `CSpace::free_slot`.
-                    // SAFETY: for_each_object yields only live objects, each live until
-                    // its reference is released below, with the tag and rights of the
-                    // slot that names it; it is uncounted while live and once, as its
-                    // fill counted it.
-                    let last = unsafe { note_slot_released(word.tag(), word.rights(), obj_ptr) };
-                    // An endpoint this slot's release leaves with no receiver
-                    // has its waiters released, here or by the reaper, before
-                    // the reference goes. No other receive waits that came
-                    // through this CSpace: its bound threads are stopped.
-                    let receives = Receives { used: false, last };
-                    let freed = FreedRef::new(obj_ptr, receives, word.origin());
-                    // SAFETY: the slot's reference is still held;
-                    // DERIVATION_LOCK was released above, and no IPC,
-                    // scheduler, or sleep-list lock is held
-                    // (dealloc_object's preconditions).
-                    if last && unsafe { crate::ipc::endpoint::end_receives(freed) }
-                    {
-                        // The reaper has the reference.
-                        return;
-                    }
-                    // SAFETY: the object is live until this reference is released.
-                    let Some(orphan) = (unsafe { LastRef::release(obj_ptr) })
-                    else
-                    {
-                        return;
-                    };
-                    // SAFETY: the object's last reference is gone; no lock is
-                    // held.
-                    if word.origin() == Origin::Sent && unsafe { orphan.is_owner_sized() }
-                    {
-                        // SAFETY: as for the push below, which it replaces.
-                        unsafe { crate::cap::reaper::hand_over(obj_ptr) };
-                    }
-                    else
-                    {
-                        // SAFETY: the slot's reference is released once, and this one was
-                        // its object's last, leaving the object referenced by no slot, pin,
-                        // or kernel owner and on no stack; a nested `CSpace` wrapper among
-                        // them stays reachable only through its arena pages' `owner`, which
-                        // `CascadeStack::push` allows.
-                        unsafe { stack.push(obj_ptr) };
-                    }
-                };
-                // The pass visits every slot below the grow cursor, as many as
-                // the owner paid for, so it takes this CPU's pending interrupts
-                // between batches of RELEASE_BATCH_LEAVES leaves. No lock is
-                // held between leaves, and the CSpace is drained, unregistered
-                // and its bound threads stopped, so no other CPU reads its slot
-                // pages meanwhile; the objects already queued are reached only
-                // as `CascadeStack::push` allows.
-                let mut windows = BatchWindows::new(RELEASE_BATCH_LEAVES);
-                let leaf = || {
-                    if windows.step()
-                    {
-                        interrupt_window();
-                    }
-                };
-                cs.for_each_object_by_leaf(leaf, release);
-
-                // Drop the inline CSpace before reclaiming its storage; its
-                // own `Drop` is a no-op for retype-backed (pool pages flow
-                // back through the donation reclaim of the second run).
-                // SAFETY: cs_ptr is about to be reclaimed; no outside
-                // reference outlives the cap deletion that brought us here.
-                unsafe {
-                    core::ptr::drop_in_place(cs_ptr);
-                }
-
-                // Recycle the id once DERIVATION_LOCK is released and the
-                // CSpace is unregistered and dropped. Randomizing the epoch
-                // now invalidates any surviving SlotId stamped with the
-                // pre-recycle value — subsequent `lookup_cspace` returns None.
-                // The slot pages go back with the donations in the second
-                // run; no live structure names them.
-                crate::cap::free_cspace_id(id);
-                return;
-            }
-
-            // Second run (or a wrapper that never had a CSpace): the objects
-            // the slots held are torn down. Every donation goes back now but
-            // for the arena pages that still hold a live body, one this
-            // CSpace funded that lives on in another CSpace, its capability
-            // moved there. Each kept page returns to its donation's Memory
-            // object with its last chunk (core/kernel/docs/capability-internals.md
-            // § Body Arena).
-            // SAFETY: refcount 0, the CSpace is drained and dropped, so no
-            // chunk is allocated; no lock is held.
-            let kept = unsafe { obj.orphan_arena_pages() };
-            // SAFETY: as above; `kept` lists the pages the pass kept, each held.
-            unsafe { reclaim_cspace_donations(obj, kept, stack) };
-        }
-
-        // ── Endpoint ──────────────────────────────────────────────────────
         ObjectType::Endpoint =>
         {
-            // `header.ancestor` names the source Memory object (every Endpoint
-            // is retype-backed): the blocked-queue and wait-set teardown runs,
-            // then the slot is reclaimed to it.
-            let ancestor_ptr = header.ancestor.load(Ordering::Acquire);
-
-            // SAFETY: ptr originally points to an EndpointObject; header at offset 0.
-            let obj = unsafe { &*(ptr.as_ptr().cast::<EndpointObject>()) };
-            let state = obj.state;
-
-            if !state.is_null()
-            {
-                // A wait-set member holds no reference on its source: the drop
-                // detaches it, if the set has not, before the free below
-                // (ipc::wait_set::detach_dying_source).
-                // It releases the threads still queued: no slot names it, so
-                // none with the Receive right does, and each queued call and
-                // parked receive fails with NoReceiver (a queued fault
-                // delivery is unhandled), as when the last such slot went
-                // while the endpoint stayed referenced
-                // (`ipc::endpoint::end_receives`). This also covers
-                // the unbind that drops the last reference
-                // (fault-handling.md § Liveness rule 3).
-                // SAFETY: state validated non-null; EndpointState live, its last
-                // reference gone; no lock held (dealloc_object's
-                // preconditions).
-                unsafe { crate::ipc::endpoint::endpoint_drop(state) };
-            }
-
-            debug_assert!(
-                !ancestor_ptr.is_null(),
-                "Endpoint: every endpoint is retype-backed"
-            );
-            // Wrapper + state live in-place inside the ancestor Memory cap's
-            // region. Drop in place, return the slot to the per-Memory
-            // allocator, then dec_ref the ancestor — cascading through the
-            // cascade stack if it hits zero.
-            use crate::cap::retype::{dispatch_for, retype_free};
-            // dispatch_for is total over the kernel's retypable types; the
-            // Endpoint arm always returns Some. Unwrap-or-fall-through with
-            // a fallback raw size keeps the lint quiet without panicking. The
-            // fallback is the boot's endpoint debit the Endpoint arm returns,
-            // so it cannot drift from the alloc-side size.
-            let raw_bytes = dispatch_for(ObjectType::Endpoint, 0)
-                .map_or_else(crate::ipc::endpoint::retype_bytes, |e| e.raw_bytes);
-
-            // SAFETY: ancestor_ptr is non-null; it was set by `with_ancestor`
-            // at retype time and points at the source MemoryObject's header.
-            // The retype primitive holds a +1 refcount on the MemoryObject
-            // for the lifetime of every retyped descendant, so the target
-            // is still live.
-            let ancestor_memory = unsafe { &*ancestor_ptr.cast::<MemoryObject>() };
-
-            let header_virt = ptr.as_ptr() as u64;
-            let header_phys = crate::mm::paging::virt_to_phys(header_virt);
-            // The object lies inside its ancestor's region.
-            let offset = header_phys.wrapping_sub(ancestor_memory.base);
-
-            // Drop in place. EndpointObject and EndpointState contain only
-            // primitive fields and Spinlock; no Drop impl, but the call is
-            // explicit for clarity and to keep parity with future types
-            // that may require it.
-            if !state.is_null()
-            {
-                // A canceller that took its turn on this source's lock while a
-                // thread's binding named it waits for that turn with no lock
-                // held; the drain above nulled every such binding, so this
-                // acquisition queues behind each such turn and returns once
-                // all are released (ipc::lock_bound_source).
-                // A wait set's teardown that took its turn here while its
-                // member named this source waits for it the same way; the
-                // detach above came after that turn, so this queues behind it
-                // too (ipc::wait_set::wait_set_drop).
-                // SAFETY: state is live until its drop below.
-                let lock = unsafe { &(*state).lock };
-                // SAFETY: the state is drained, so no binding names it;
-                // dealloc_object holds no lock.
-                unsafe { crate::ipc::wait_out_bound_tickets(lock) };
-                debug_assert!(
-                    lock.no_ticket_outstanding(),
-                    "dealloc: a ticket on a freed IPC source's lock is outstanding"
-                );
-                // SAFETY: state points into the ancestor Memory cap region;
-                // refcount reached 0 so we are the unique accessor.
-                unsafe { core::ptr::drop_in_place(state) };
-            }
-            // SAFETY: ptr is the in-place EndpointObject; unique access.
-            unsafe { core::ptr::drop_in_place(ptr.as_ptr().cast::<EndpointObject>()) };
-
-            // Return the bytes to the per-Memory allocator.
-            // SAFETY: the object was retyped from `ancestor_memory` at `offset`
-            // with `raw_bytes`, and is dropped above; nothing references it.
-            unsafe { retype_free(ancestor_memory, offset, raw_bytes) };
-
-            // Drop the retype-time refcount lease. If this was the Memory cap's last
-            // reference, push it onto the cascade stack; dealloc_object frees it on
-            // a later iteration (the Memory arm returns its buddy pages).
-            let ancestor_nn =
-                // SAFETY: ancestor_ptr is non-null per debug_assert.
-                unsafe { core::ptr::NonNull::new_unchecked(ancestor_ptr) };
-            let new_rc = ancestor_memory.header.dec_ref();
-            if new_rc == 0
-            {
-                // SAFETY: the reference just released was its last; the
-                // cascade runs the Memory arm above (which frees the buddy
-                // pages).
-                unsafe { stack.push(ancestor_nn) };
-            }
+            // SAFETY: the header starts an EndpointObject.
+            let state = unsafe { (*ptr.as_ptr().cast::<EndpointObject>()).state };
+            // The drop detaches it from its wait set and
+            // releases the threads still queued: no slot names it, so
+            // none with the Receive right does, and each queued call and
+            // parked receive fails with NoReceiver (a queued fault
+            // delivery is unhandled), as when the last such slot went
+            // while the endpoint stayed referenced
+            // (`ipc::endpoint::end_receives`). This also covers
+            // the unbind that drops the last reference
+            // (fault-handling.md § Liveness rule 3).
+            // SAFETY: the state is live, its last reference gone; no lock is held.
+            unsafe { crate::ipc::endpoint::endpoint_drop(state) };
+            // SAFETY: its waiters are released.
+            unsafe { free_source(ptr, stack) };
         }
-
-        // ── Notification ────────────────────────────────────────────────────────
-        ObjectType::Notification =>
+        ObjectType::Notification | ObjectType::EventQueue | ObjectType::WaitSet =>
         {
-            // `header.ancestor` names the source Memory object the slot returns to.
-            let ancestor_ptr = header.ancestor.load(Ordering::Acquire);
-
-            // SAFETY: ptr originally points to a NotificationObject; header at offset 0.
-            let obj = unsafe { &*(ptr.as_ptr().cast::<NotificationObject>()) };
-            let state = obj.state;
-
-            if !state.is_null()
-            {
-                // An IRQ binding holds a reference on the Notification it
-                // names, released only once no device-IRQ delivery can reach
-                // it (`irq` module doc § Notification references), so at zero
-                // no binding names this state.
-
-                // The kernel log's binding holds no reference: clear it here,
-                // before the state is freed, so the timer tick's signal never
-                // reaches a freed notification, and its wake of a waiter the
-                // signal claimed has nulled that waiter's binding. It takes
-                // the binding's lock only when the binding names this state.
-                crate::klog::forget_notification(state);
-
-                // Wake every blocked waiter with its park stamped Interrupted.
-                // Each is claimed under sig.lock, as notification_send claims
-                // (#160), and, as a multi-waiter drain, also woken under it, a
-                // batch at a time (core/kernel/docs/scheduling-internals.md
-                // § Lock Hierarchy rule 5), so a concurrent dealloc(waiter)
-                // BlockedOnNotification unlink (which takes sig.lock and spins
-                // on wake_in_flight) cannot free a TCB before its
-                // enqueue_and_wake commits. No reference is left to park on
-                // the notification through, so no waiter joins meanwhile.
-                {
-                    // SAFETY: state validated non-null; NotificationState live.
-                    let lock = unsafe { &(*state).lock };
-                    // SAFETY: the returned flags are passed, through the drain,
-                    // to the `unlock_raw` below.
-                    let mut saved = unsafe { lock.lock_raw() };
-                    // A wait-set member holds no reference on its source:
-                    // detach it, if the set has not, before the free below
-                    // (ipc::wait_set::detach_dying_source).
-                    // SAFETY: state validated non-null and live until its drop
-                    // below; sig.lock is held, and no other lock.
-                    unsafe {
-                        crate::ipc::wait_set::detach_dying_source(
-                            state.cast::<u8>(),
-                            crate::ipc::wait_set::WaitSetSourceTag::Notification,
-                        );
-                    }
-                    // SAFETY: state is live (validated above).
-                    let waiters = unsafe { &raw mut (*state).waiters };
-                    // SAFETY: sig.lock held with flags `saved`, and no other
-                    // lock; the notification is live until its free below, and
-                    // dealloc_object runs where interrupts may be taken.
-                    unsafe { crate::ipc::interrupt_all_waiters(waiters, lock, &mut saved) };
-                    // SAFETY: state is live, and sig.lock, held, serialises
-                    // the observer.
-                    unsafe { (*state).refresh_observer() };
-                    // SAFETY: `saved` is the flags of the drain's last hold of
-                    // this lock.
-                    unsafe { lock.unlock_raw(saved) };
-                }
-            }
-
-            debug_assert!(
-                !ancestor_ptr.is_null(),
-                "Notification: every notification is retype-backed"
-            );
-            // Wrapper + state are in-place inside the ancestor Memory cap's
-            // region.
-            use crate::cap::retype::{dispatch_for, retype_free};
-            // dispatch_for always returns Some for Notification; the fallback is
-            // the same ABI constant its Notification arm returns.
-            let raw_bytes = dispatch_for(ObjectType::Notification, 0)
-                .map_or(syscall::NOTIFICATION_RETYPE_BYTES, |e| e.raw_bytes);
-
-            // SAFETY: ancestor_ptr is non-null per debug_assert; the
-            // MemoryObject is kept alive by the retype-time refcount lease.
-            let ancestor_memory = unsafe { &*ancestor_ptr.cast::<MemoryObject>() };
-
-            let header_virt = ptr.as_ptr() as u64;
-            let header_phys = crate::mm::paging::virt_to_phys(header_virt);
-            // The object lies inside its ancestor's region.
-            let offset = header_phys.wrapping_sub(ancestor_memory.base);
-
-            if !state.is_null()
-            {
-                // A canceller that took its turn on this source's lock while a
-                // thread's binding named it waits for that turn with no lock
-                // held; the drain above nulled every such binding, and
-                // forget_notification above followed the kernel log's wake of
-                // a waiter its signal claimed, so this acquisition queues
-                // behind each such turn and returns once all are released
-                // (ipc::lock_bound_source).
-                // A wait set's teardown that took its turn here while its
-                // member named this source waits for it the same way; the
-                // detach above came after that turn, so this queues behind it
-                // too (ipc::wait_set::wait_set_drop).
-                // SAFETY: state is live until its drop below.
-                let lock = unsafe { &(*state).lock };
-                // SAFETY: the state is drained, so no binding names it;
-                // dealloc_object holds no lock.
-                unsafe { crate::ipc::wait_out_bound_tickets(lock) };
-                debug_assert!(
-                    lock.no_ticket_outstanding(),
-                    "dealloc: a ticket on a freed IPC source's lock is outstanding"
-                );
-                // SAFETY: state lives in-place inside the ancestor Memory
-                // cap; refcount reached 0 — unique accessor.
-                unsafe { core::ptr::drop_in_place(state) };
-            }
-            // SAFETY: ptr is the in-place NotificationObject; unique access.
-            unsafe { core::ptr::drop_in_place(ptr.as_ptr().cast::<NotificationObject>()) };
-
-            // SAFETY: the object was retyped from `ancestor_memory` at `offset`
-            // with `raw_bytes`, and is dropped above; nothing references it.
-            unsafe { retype_free(ancestor_memory, offset, raw_bytes) };
-
-            // Drop the retype-time refcount lease; on full release, queue the Memory
-            // cap on the cascade stack.
-            let ancestor_nn =
-                // SAFETY: ancestor_ptr non-null.
-                unsafe { core::ptr::NonNull::new_unchecked(ancestor_ptr) };
-            let new_rc = ancestor_memory.header.dec_ref();
-            if new_rc == 0
-            {
-                // SAFETY: the reference just released was its last.
-                unsafe { stack.push(ancestor_nn) };
-            }
+            // SAFETY: contract.
+            unsafe { free_source(ptr, stack) };
         }
-
-        // ── EventQueue ────────────────────────────────────────────────────
-        ObjectType::EventQueue =>
+        ObjectType::Thread | ObjectType::AddressSpace | ObjectType::CSpaceObj =>
         {
-            let ancestor_ptr = header.ancestor.load(Ordering::Acquire);
-
-            // SAFETY: ptr points to an EventQueueObject; header at offset 0.
-            let obj = unsafe { &*(ptr.as_ptr().cast::<EventQueueObject>()) };
-            let state = obj.state;
-
-            // Read the sizes before any drop; they determine how many bytes
-            // belong to the slot (wrapper + state + inline ring + node pool).
-            // Every node is free by now: a bound node holds a reference on
-            // this queue, which has none left.
-            let (capacity, observers) = if state.is_null()
-            {
-                (0u32, 0u32)
-            }
-            else
-            {
-                // SAFETY: state non-null; EventQueueState live.
-                let capacity = unsafe { (*state).capacity };
-                // SAFETY: state non-null; EventQueueState live.
-                let observer_count = unsafe { (*state).observer_count };
-                (capacity, observer_count)
-            };
-
-            if !state.is_null()
-            {
-                // A wait-set member holds no reference on its source: the drop
-                // detaches it, if the set has not, before the free below
-                // (ipc::wait_set::detach_dying_source).
-                // It wakes every blocked waiter with its park stamped Interrupted.
-                // The inline ring is part of this slot and gets reclaimed
-                // below alongside the wrapper + state via `retype_free`.
-                // SAFETY: state non-null and live.
-                unsafe { crate::ipc::event_queue::event_queue_drop(state) };
-            }
-
-            debug_assert!(
-                !ancestor_ptr.is_null(),
-                "EventQueue: every production cap is retype-backed via SYS_CAP_CREATE"
-            );
-            use crate::cap::retype::retype_free;
-            // The same ABI formula `dispatch_for` debited at creation.
-            let raw_bytes =
-                syscall::event_queue_retype_bytes(u64::from(capacity), u64::from(observers));
-            // SAFETY: ancestor_ptr non-null.
-            let ancestor_memory = unsafe { &*ancestor_ptr.cast::<MemoryObject>() };
-            let header_phys = crate::mm::paging::virt_to_phys(ptr.as_ptr() as u64);
-            // The object lies inside its ancestor's region.
-            let offset = header_phys.wrapping_sub(ancestor_memory.base);
-
-            if !state.is_null()
-            {
-                // A canceller that took its turn on this source's lock while a
-                // thread's binding named it waits for that turn with no lock
-                // held; the drain above nulled every such binding, so this
-                // acquisition queues behind each such turn and returns once
-                // all are released (ipc::lock_bound_source).
-                // A wait set's teardown that took its turn here while its
-                // member named this source waits for it the same way; the
-                // detach above came after that turn, so this queues behind it
-                // too (ipc::wait_set::wait_set_drop).
-                // SAFETY: state is live until its drop below.
-                let lock = unsafe { &(*state).lock };
-                // SAFETY: the state is drained, so no binding names it;
-                // dealloc_object holds no lock.
-                unsafe { crate::ipc::wait_out_bound_tickets(lock) };
-                debug_assert!(
-                    lock.no_ticket_outstanding(),
-                    "dealloc: a ticket on a freed IPC source's lock is outstanding"
-                );
-                // SAFETY: state lives in-place; refcount reached 0.
-                unsafe { core::ptr::drop_in_place(state) };
-            }
-            // SAFETY: ptr is in-place EventQueueObject.
-            unsafe { core::ptr::drop_in_place(ptr.as_ptr().cast::<EventQueueObject>()) };
-
-            // SAFETY: the object was retyped from `ancestor_memory` at `offset`
-            // with `raw_bytes`, and is dropped above; nothing references it.
-            unsafe { retype_free(ancestor_memory, offset, raw_bytes) };
-
-            let ancestor_nn =
-                // SAFETY: ancestor_ptr non-null.
-                unsafe { core::ptr::NonNull::new_unchecked(ancestor_ptr) };
-            let new_rc = ancestor_memory.header.dec_ref();
-            if new_rc == 0
-            {
-                // SAFETY: refcount reached 0.
-                // SAFETY: the reference just released was its last.
-                unsafe { stack.push(ancestor_nn) };
-            }
-        }
-
-        // ── WaitSet ───────────────────────────────────────────────────────
-        ObjectType::WaitSet =>
-        {
-            let ancestor_ptr = header.ancestor.load(Ordering::Acquire);
-
-            // SAFETY: ptr points to a WaitSetObject; header at offset 0.
-            let obj = unsafe { &*(ptr.as_ptr().cast::<WaitSetObject>()) };
-            let state = obj.state;
-            // Read the capacity before any drop; it sizes the slot.
-            let capacity = if state.is_null()
-            {
-                0
-            }
-            else
-            {
-                // SAFETY: state is the live in-place WaitSetState.
-                unsafe { (*state).capacity() }
-            };
-
-            if !state.is_null()
-            {
-                // wait_set_drop detaches every member from its source, which
-                // it holds no reference on, and wakes any blocked waiter.
-                // SAFETY: state non-null and live until its drop below; no
-                // lock held (dealloc_object's preconditions).
-                unsafe { crate::ipc::wait_set::wait_set_drop(state) };
-            }
-
-            debug_assert!(
-                !ancestor_ptr.is_null(),
-                "WaitSet: every production cap is retype-backed via SYS_CAP_CREATE"
-            );
-            use crate::cap::retype::retype_free;
-            // The same ABI formula `wait_set_dispatch` debited at creation.
-            let raw_bytes = syscall::wait_set_retype_bytes(u64::from(capacity));
-            // SAFETY: ancestor_ptr non-null.
-            let ancestor_memory = unsafe { &*ancestor_ptr.cast::<MemoryObject>() };
-            let header_phys = crate::mm::paging::virt_to_phys(ptr.as_ptr() as u64);
-            // The object lies inside its ancestor's region.
-            let offset = header_phys.wrapping_sub(ancestor_memory.base);
-
-            if !state.is_null()
-            {
-                // A canceller that took its turn on this source's lock while a
-                // thread's binding named it waits for that turn with no lock
-                // held; the drain above nulled every such binding, so this
-                // acquisition queues behind each such turn and returns once
-                // all are released (ipc::lock_bound_source).
-                // A source's teardown that took its turn here while its
-                // back-pointer named this set detaches its member in that
-                // turn, and the walk above passes a member only once it is
-                // detached, so this queues behind that turn too
-                // (ipc::wait_set::detach_dying_source).
-                // SAFETY: state is live until its drop below.
-                let lock = unsafe { &(*state).lock };
-                // SAFETY: the state is drained, so no binding names it;
-                // dealloc_object holds no lock.
-                unsafe { crate::ipc::wait_out_bound_tickets(lock) };
-                debug_assert!(
-                    lock.no_ticket_outstanding(),
-                    "dealloc: a ticket on a freed IPC source's lock is outstanding"
-                );
-                // SAFETY: state lives in-place.
-                unsafe { core::ptr::drop_in_place(state) };
-            }
-            // SAFETY: ptr is in-place WaitSetObject.
-            unsafe { core::ptr::drop_in_place(ptr.as_ptr().cast::<WaitSetObject>()) };
-
-            // SAFETY: the object was retyped from `ancestor_memory` at `offset`
-            // with `raw_bytes`, and is dropped above; nothing references it.
-            unsafe { retype_free(ancestor_memory, offset, raw_bytes) };
-
-            let ancestor_nn =
-                // SAFETY: ancestor_ptr non-null.
-                unsafe { core::ptr::NonNull::new_unchecked(ancestor_ptr) };
-            let new_rc = ancestor_memory.header.dec_ref();
-            if new_rc == 0
-            {
-                // SAFETY: refcount reached 0.
-                // SAFETY: the reference just released was its last.
-                unsafe { stack.push(ancestor_nn) };
-            }
+            crate::fatal("free_object: an object torn down in steps")
         }
     }
 }
 
-/// Reclaim one already-zero-refcount `Thread` object for
-/// [`dealloc_object_one`]: stop the thread, release what it holds, and free
-/// its retype slot, pushing every object left unreferenced onto `stack`.
+/// Stop the `Thread` object `ptr`, whose last reference is gone, and take it out
+/// of every wait and binding, pushing every object that leaves unreferenced onto
+/// `stack`. Returns its death observers, which are the caller's to release
+/// before it frees the thread ([`free_thread`]); `None` when the reaper has the
+/// teardown from here on: the thread is the running one, or the running one was
+/// stopped while it waited for the thread to leave its CPU.
 ///
 /// # Safety
 ///
-/// Same contract as [`dealloc_object`]; `ptr` names a `ThreadObject` and
-/// `header` is its header.
+/// Same contract as [`dealloc_object`]; `ptr` names a `ThreadObject`.
 #[expect(
     clippy::cast_ptr_alignment,
     reason = "in the reply and fault arms `blocked_obj` names the server's ThreadControlBlock, \
@@ -5610,25 +4830,16 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
 #[expect(
     clippy::too_many_lines,
     reason = "one Thread teardown in the order its locks fix: the self-teardown guard, the drain \
-              gate, the cancel of each IPC block state, and the slot free"
-)]
-#[expect(
-    clippy::items_after_statements,
-    reason = "each step imports the helpers it uses beside that use, after the step's own \
-              statements"
+              gate and the cancel of each IPC block state"
 )]
 #[cfg(not(test))]
-unsafe fn dealloc_thread(
-    ptr: core::ptr::NonNull<KernelObjectHeader>,
-    header: &KernelObjectHeader,
+unsafe fn stop_thread(
+    ptr: NonNull<KernelObjectHeader>,
     stack: &mut CascadeStack,
-)
+) -> Option<*mut crate::sched::thread::DeathObserver>
 {
-    let ancestor_ptr = header.ancestor.load(Ordering::Acquire);
-
     // SAFETY: ptr points to a ThreadObject; header at offset 0.
-    let obj = unsafe { &*(ptr.as_ptr().cast::<ThreadObject>()) };
-    let tcb = obj.tcb;
+    let tcb = unsafe { (*ptr.as_ptr().cast::<ThreadObject>()).tcb };
 
     // Self-teardown guard (#341): a dealloc of the running thread's own
     // Thread object (a self-targeting SYS_CAP_REVOKE, or a teardown cascade;
@@ -5642,7 +4853,7 @@ unsafe fn dealloc_thread(
     // reschedules), which wedges the CPU. Instead mark `Exited` + drain
     // the run queues (no free), give the object to the reaper, and return:
     // the syscall epilogue observes the `Exited` state and `schedule()`s
-    // away, and the reaper re-enters this arm, where the gate passes once
+    // away, and the reaper begins this teardown again, where the gate passes once
     // the thread is off its CPU.
     if !tcb.is_null()
     {
@@ -5666,8 +4877,8 @@ unsafe fn dealloc_thread(
             }
             // SAFETY: refcount 0, no slot references the object, and the
             // running thread is Exited (above), in syscall context.
-            unsafe { defer_self_teardown(ptr, "Thread") };
-            return;
+            unsafe { defer_self_teardown(ptr, tcb) };
+            return None;
         }
     }
 
@@ -5691,7 +4902,16 @@ unsafe fn dealloc_thread(
         // in-flight register save has published; see `wait_until_off_cpu`.
         // SAFETY: tcb is Exited and unlinked from every run queue (the commit
         // above); not the running thread here.
-        unsafe { crate::sched::wait_until_off_cpu(tcb) };
+        if !unsafe { crate::sched::wait_until_off_cpu(tcb) }
+        {
+            // Another teardown stopped the running thread, and may be waiting for
+            // it in turn. Nothing but the commit is done, and the reaper, which
+            // nothing stops, finds it done.
+            // SAFETY: refcount 0 and this teardown's alone; no lock is held, and
+            // the caller runs with preemption or interrupts disabled.
+            unsafe { crate::cap::reaper::hand_over(ptr) };
+            return None;
+        }
 
         // No fpu_owner sweep is needed: a CPU's owner slot may still name
         // this TCB, but it is only ever compared, never dereferenced, and a
@@ -6075,20 +5295,36 @@ unsafe fn dealloc_thread(
             }
         }
 
-        // Release the death observers' EventQueue references. The
-        // thread runs on no CPU (the gate above), so its death walk is
+        // The thread runs on no CPU (the gate above), so its death walk is
         // over or never runs, and no binder can pin it (refcount 0).
         // SAFETY: tcb valid (not yet freed) and unreachable by any
         // other path.
-        let first = unsafe { (*tcb).death_observers.take() };
-        // SAFETY: the chain was just taken; no lock is held here.
-        unsafe { release_death_observers(first, stack) };
+        return Some(unsafe { (*tcb).death_observers.take() });
+    }
+    Some(core::ptr::null_mut())
+}
 
+/// Free the `Thread` object `ptr`, which [`stop_thread`] stopped and whose
+/// observers are released, and its retype slot, pushing every object that leaves
+/// unreferenced onto `stack`.
+///
+/// # Safety
+///
+/// Same contract as [`dealloc_object`]; `ptr` names a `ThreadObject` that
+/// `stop_thread` stopped.
+#[cfg(not(test))]
+unsafe fn free_thread(ptr: NonNull<KernelObjectHeader>, stack: &mut CascadeStack)
+{
+    // SAFETY: ptr points to a ThreadObject; header at offset 0.
+    let tcb = unsafe { (*ptr.as_ptr().cast::<ThreadObject>()).tcb };
+
+    if !tcb.is_null()
+    {
         // Wake-in-flight gate (#160): a waker that popped this thread
         // from a wait object (notification/endpoint/event_queue/wait_set)
         // under that object's lock sets `wake_in_flight = 1` before
         // releasing the lock and clears it in `enqueue_and_wake`. The
-        // unlink above acquired the same wait-object lock after any
+        // unlink (`stop_thread`) acquired the same wait-object lock after any
         // such waker released it, so this load cannot miss the set.
         // A server whose receive dequeued this thread and found its
         // rebind refused set the flag under `ep.lock` and retired the
@@ -6193,6 +5429,13 @@ unsafe fn dealloc_thread(
             unsafe { sched_lock.unlock_raw(saved) };
         }
 
+        // A delete this thread left unfinished goes on without it: the
+        // teardown's name of the record goes before the record does.
+        // SAFETY: the thread runs on no CPU (`stop_thread`) and never does again.
+        let owed = unsafe { &(*tcb).owed_delete };
+        // SAFETY: as above.
+        unsafe { crate::cap::hosted::LIST.forget(owed) };
+
         // The per-thread XSAVE / FP-save area is the pages after the
         // wrapper page of the Thread retype slot
         // (`sched::thread_slot::EXTENDED_OFFSET`); it
@@ -6231,24 +5474,18 @@ unsafe fn dealloc_thread(
         unsafe { core::ptr::drop_in_place(tcb) };
     }
 
-    debug_assert!(
-        !ancestor_ptr.is_null(),
-        "Thread: every production cap is retype-backed"
-    );
-    use crate::cap::retype::{dispatch_for, retype_free};
-    let raw_bytes = dispatch_for(ObjectType::Thread, 0)
+    let raw_bytes = crate::cap::retype::dispatch_for(ObjectType::Thread, 0)
         .map_or(crate::sched::thread_slot::thread_slot_bytes(), |e| {
             e.raw_bytes
         });
-    // SAFETY: ancestor_ptr is non-null: every production object is
-    // retype-backed (`KernelObjectHeader::ancestor`).
-    let ancestor_memory = unsafe { &*ancestor_ptr.cast::<MemoryObject>() };
+    // SAFETY: a retyped object, live until the free below.
+    let (memory, wrapper) = unsafe { retype_place(ptr) };
     // The wrapper sits at the slot's `WRAPPER_OFFSET`, immediately
     // after the guard and the kstack pages (`sched::thread_slot`).
-    let wrapper_phys = crate::mm::paging::virt_to_phys(ptr.as_ptr() as u64);
     // Offsets inside the slot, which lies inside its ancestor's region.
-    let block_phys = wrapper_phys.wrapping_sub(crate::sched::thread_slot::WRAPPER_OFFSET);
-    let offset = block_phys.wrapping_sub(ancestor_memory.base);
+    let offset = wrapper.wrapping_sub(crate::sched::thread_slot::WRAPPER_OFFSET);
+    // SAFETY: live by the object's lease, released below.
+    let block_phys = unsafe { memory.as_ref() }.base.wrapping_add(offset);
     // Count this thread's stack depth before the slot is freed.
     // SAFETY: the kstack pages lie above the guard in the retype
     // slot, mapped through the direct map; the thread is dead, so
@@ -6266,28 +5503,21 @@ unsafe fn dealloc_thread(
     // back into the direct map read-write before their memory returns to
     // the cap, then free the slot.
     // SAFETY: thread creation holed the slot's guard and made its shadow
-    // stack, and the thread is dead; this arm holds no lock
-    // (`dealloc_object_one`'s contract), after SMP bringup.
+    // stack, and the thread is dead; no lock is held (contract), after SMP
+    // bringup.
     unsafe {
         crate::mm::stack_guard::close(
             block_phys,
             crate::sched::thread_slot::shadow_page(block_phys),
         );
     }
-    // SAFETY: the object was retyped from `ancestor_memory` at `offset`
-    // with `raw_bytes`, and is dropped above; nothing references it.
-    unsafe { retype_free(ancestor_memory, offset, raw_bytes) };
-
-    let ancestor_nn =
-        // SAFETY: ancestor_ptr non-null.
-        unsafe { core::ptr::NonNull::new_unchecked(ancestor_ptr) };
-    let new_rc = ancestor_memory.header.dec_ref();
-    if new_rc == 0
-    {
-        // SAFETY: refcount reached 0.
-        // SAFETY: the reference just released was its last.
-        unsafe { stack.push(ancestor_nn) };
-    }
+    // SAFETY: the object's lease keeps its Memory object live.
+    let pool = unsafe { memory.as_ref() };
+    // SAFETY: the object was retyped from `memory` at `offset` with `raw_bytes`,
+    // and is dropped above; nothing references it.
+    unsafe { crate::cap::retype::retype_free(pool, offset, raw_bytes) };
+    // SAFETY: the object's lease, whose bytes are back.
+    unsafe { release_lease(memory, stack) };
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -6318,11 +5548,9 @@ pub(super) mod tests
         assert!(!obj.holds_port_tables(), "reading the count changes it");
     }
 
-    // The walks a teardown batches (the orphan pass, the kept pages' sort,
-    // leases and releases, the release pass's leaves, the death-observer
-    // nodes, a dead Mmio object's mappings and spill chunks, an address
-    // space's tables) run over physical pages, slot leaves, observer nodes or
-    // page tables, which a host test has none of; their batching is
+    // The walks batched inside one step (a death post's observer nodes, a dead
+    // Mmio object's mappings and spill chunks) run over nodes and page tables,
+    // which a host test has none of; their batching is
     // `BatchWindows` at each walk's size, checked here. The defect caught: a
     // window missing after a full batch, one before the first step or after
     // the last, or a batch longer than its size.
@@ -6330,13 +5558,9 @@ pub(super) mod tests
     fn teardown_walks_open_a_window_per_batch()
     {
         for size in [
-            super::ORPHAN_BATCH_PAGES,
-            super::KEPT_BATCH_PAGES,
-            super::KEPT_SORT_BATCH_STEPS,
-            super::RELEASE_BATCH_LEAVES,
             super::OBSERVER_BATCH_NODES,
             super::SPILL_BATCH_CHUNKS,
-            // A dead Mmio object's mappings and an address space's tables.
+            // A dead Mmio object's mappings.
             1,
         ]
         {
@@ -6464,8 +5688,15 @@ pub(super) mod tests
             (0x1000, 9),
             (0x2000, 4),
         ];
+        records.sort_unstable();
         let mut groups: Vec<Vec<(usize, u64)>> = Vec::new();
-        for_each_ancestor_group(&mut records, |&r| r, |group| groups.push(group.to_vec()));
+        let mut rest = &records[..];
+        while !rest.is_empty()
+        {
+            let (group, after) = rest.split_at(ancestor_group(rest, |&r| r));
+            groups.push(group.to_vec());
+            rest = after;
+        }
         assert_eq!(
             groups,
             [
@@ -6475,10 +5706,8 @@ pub(super) mod tests
             ]
         );
 
-        let mut none: [(usize, u64); 0] = [];
-        let mut calls = 0;
-        for_each_ancestor_group(&mut none, |&r| r, |_| calls += 1);
-        assert_eq!(calls, 0, "no records, no group");
+        let none: [(usize, u64); 0] = [];
+        assert_eq!(ancestor_group(&none, |&r| r), 0, "no records, no group");
     }
 
     // The defect caught: a copy count that runs into the root's share (the
@@ -6591,7 +5820,7 @@ pub(super) mod tests
         }
     }
 
-    // The protocol `CSpaceKernelObject::orphan_arena_pages` and
+    // The protocol a dying `CSpace`'s teardown (`object::teardown`) and
     // `free_arena_chunk` run on an arena page's count: the owner's hold plus
     // one per live chunk, the hold passed to the teardown, which keeps the page
     // when a chunk is live at its pass and releases the hold after the cut.

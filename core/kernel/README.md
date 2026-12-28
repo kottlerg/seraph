@@ -112,7 +112,11 @@ core/kernel/
 │   │   ├── derivation.rs       # Derivation tree, revocation algorithm
 │   │   ├── drain.rs            # CSpace teardown drain: splices dying slots out of the tree
 │   │   ├── ioport_bindings.rs  # Per-thread I/O-port binding table and its withdrawal
-│   │   ├── object.rs           # Kernel object headers and wrappers, page pools, teardown
+│   │   ├── hosted.rs           # Teardowns a delete left in the middle: their list and owners
+│   │   ├── object/             # Kernel objects
+│   │   │   ├── mod.rs          # Object headers and wrappers, page pools, releases
+│   │   │   └── teardown.rs     # The steps of a teardown, who polls it, where its state lies
+│   │   ├── reaper.rs           # Queue and loop of the thread that tears down what is left to it
 │   │   ├── registry.rs         # RAM-sized CSpaceId registry arena (id → CSpace, epoch, free list)
 │   │   ├── retype.rs           # Memory-cap retype allocator (object carving)
 │   │   ├── sole_reference.rs   # Sole-reference observers: the flagged count's table and drain
@@ -228,16 +232,19 @@ the global derivation tree used for revocation. `drain.rs` is the teardown drain
 `CSpace`'s slots out of the derivation tree (see
 [`docs/capability-internals.md`](docs/capability-internals.md) § Teardown Drain).
 `sole_reference.rs` finds the observers bound to an object whose count falls to one reference and
-posts them (§ Sole-Reference Observers of the same document). `object.rs` defines the kernel object
-headers and wrappers, the page pools that back address-space page tables and CSpace slot pages, the
-CSpace body arena that funds the objects a memory split or a range derive creates (its pure logic in
-`arena.rs`), and their allocation and teardown, including the withdrawal of the MMIO mappings an
-Mmio object records; `ioport_bindings.rs` records each thread's I/O-port bindings and withdraws
-those made through a freed IoPort object; `registry.rs` is the RAM-sized arena that maps each
-`CSpaceId` to its live CSpace and epoch; `retype.rs` is the allocator that carves kernel objects out
-of Memory-cap backing; `sub_range.rs` is the part of a range capability `SYS_CAP_DERIVE` gives the
-child; `transfer.rs` moves a capability, with its derived children, to another slot — the mechanism
-behind `SYS_CAP_MOVE` and IPC capability transfer. See
+posts them (§ Sole-Reference Observers of the same document). `object/mod.rs` defines the kernel
+object headers and wrappers, the page pools that back address-space page tables and CSpace slot
+pages, the CSpace body arena that funds the objects a memory split or a range derive creates (its
+pure logic in `arena.rs`), and their allocation and release, including the withdrawal of the MMIO
+mappings an Mmio object records; `object/teardown.rs` implements the steps of a teardown, whose
+order is the crate `kernel-teardown`'s ([`core/kernel/teardown`](teardown/README.md)); `hosted.rs`
+holds the teardowns a delete left in the middle, for its thread or the reaper to go on with, and
+`reaper.rs` is that thread's queue and loop; `ioport_bindings.rs` records each thread's I/O-port
+bindings and withdraws those made through a freed IoPort object; `registry.rs` is the RAM-sized
+arena that maps each `CSpaceId` to its live CSpace and epoch; `retype.rs` is the allocator that
+carves kernel objects out of Memory-cap backing; `sub_range.rs` is the part of a range capability
+`SYS_CAP_DERIVE` gives the child; `transfer.rs` moves a capability, with its derived children, to
+another slot — the mechanism behind `SYS_CAP_MOVE` and IPC capability transfer. See
 [`docs/capability-internals.md`](docs/capability-internals.md).
 
 ### `entropy/`

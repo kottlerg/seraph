@@ -22,6 +22,8 @@ pmu = { path = "../../shared/pmu" }
 process-layout = { workspace = true }
 font = { workspace = true }
 syscall = { workspace = true }
+# The order of an object's teardown and its pauses (`cap/object/teardown.rs`).
+kernel-teardown = { path = "teardown" }
 text = { workspace = true }
 # The cycle counter read of the `sched-stages` feature, the one the
 # benchmarks read.

@@ -254,6 +254,7 @@ pub const FILE_ROWS: &[(&str, Class, &str)] = &[
         Class::Host,
         HOST_TOOL,
     ),
+    ("xtask/src/commands/wake.rs", Class::Host, HOST_TOOL),
     ("xtask/src/diag.rs", Class::Host, HOST_TOOL),
     ("xtask/src/markdown.rs", Class::Host, HOST_TOOL),
     ("xtask/src/path_account.rs", Class::Host, HOST_TOOL),

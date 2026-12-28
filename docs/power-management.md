@@ -212,8 +212,10 @@ devmgr works in this order:
    driver sets the alarm that long from then. An alarm that passes before the entry refuses it (§
    An event that arrives before the sleep).
 3. devmgr saves each PCI function's configuration and turns bus mastering off on every function and
-   bridge, reading each back. The one exception is a RISC-V IOMMU that is itself a PCI function,
-   with the bridges above it: it reads its tables by DMA.
+   bridge, reading each back. A RISC-V IOMMU that is itself a PCI function keeps it, with the
+   bridges above it: it reads its tables by DMA. A chipset function (the host bridge, an LPC bridge)
+   whose bit is hard-wired on is let through, since no write can turn it off; any other function
+   that reads back on aborts the sleep.
 
 The IOMMU driver is sent nothing. Its units go on translating until the sleep takes them.
 
@@ -518,4 +520,5 @@ is what is wrong.
 ## Summarized By
 
 [README.md](../README.md), [Capability Model](capability-model.md),
-[Threat Model](threat-model.md), [services/pwrmgr/README.md](../services/pwrmgr/README.md)
+[Device Management](device-management.md), [Threat Model](threat-model.md),
+[services/pwrmgr/README.md](../services/pwrmgr/README.md)

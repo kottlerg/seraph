@@ -1829,7 +1829,8 @@ that outlives it.
   availability until something wakes the machine.
 - Bus mastering is off on every function and bridge from before the sleep until the IOMMU translates
   again, or until devmgr has failed closed and withdrawn every confined device. A RISC-V IOMMU's own
-  function and the bridges above it are excepted. A function that was confined before the sleep is
+  function and the bridges above it are excepted, and so is a chipset function whose bit is
+  hard-wired on. A function that was confined before the sleep is
   confined again or refused, under either value of `dma-confinement`
   ([power-management.md](power-management.md) § DMA until the IOMMU is back).
 - A wake event that arrives as the machine goes to sleep refuses the entry, and the kernel checks

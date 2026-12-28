@@ -425,16 +425,28 @@ pub fn run_all(ctx: &TestContext)
         "integration::cpu_stop_refusals",
         cpu_stop_restart::refusals(ctx)
     );
-    run_integration_test!(
-        "integration::cpu_stop_each_cpu",
-        cpu_stop_restart::each_cpu(ctx)
-    );
-    run_integration_test!(
-        "integration::cpu_stop_others_run_on",
-        cpu_stop_restart::others_run_on(ctx)
-    );
-    run_integration_test!(
-        "integration::cpu_stop_cycles_under_wakes",
-        cpu_stop_restart::cycles_under_wakes(ctx)
-    );
+    // The rest need the query a release kernel refuses.
+    if cfg!(debug_assertions)
+    {
+        run_integration_test!(
+            "integration::cpu_stop_each_cpu",
+            cpu_stop_restart::each_cpu(ctx)
+        );
+        run_integration_test!(
+            "integration::cpu_stop_others_run_on",
+            cpu_stop_restart::others_run_on(ctx)
+        );
+        run_integration_test!(
+            "integration::cpu_stop_keeps_threads",
+            cpu_stop_restart::keeps_threads(ctx)
+        );
+        run_integration_test!(
+            "integration::cpu_stop_level_line",
+            cpu_stop_restart::level_line(ctx)
+        );
+        run_integration_test!(
+            "integration::cpu_stop_cycles_under_wakes",
+            cpu_stop_restart::cycles_under_wakes(ctx)
+        );
+    }
 }

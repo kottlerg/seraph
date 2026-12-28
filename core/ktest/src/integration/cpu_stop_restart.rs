@@ -17,24 +17,32 @@
 //!   new message targets land on the other CPUs, and no watchdog reports the
 //!   stopped CPU; after its restart it holds no translation from before, and an
 //!   interrupt source it serves is delivered once.
+//! - [`keeps_threads`]: unpinned threads queued on a stopped CPU, enough that a
+//!   busy CPU would pull them, stay there and run after its restart.
+//! - [`level_line`]: a level-triggered line that asserts while its CPU is stopped
+//!   is delivered at the restart, and again at its next assertion.
 //! - [`cycles_under_wakes`]: stops and restarts among threads that wake each
 //!   other on every CPU lose no thread.
 //!
 //! The harness thread is pinned to the boot CPU, which never stops, as the
 //! query refuses the caller's own CPU. A cell that fails starts its CPU again
-//! before it returns ([`Stopped`]). Skipped below 2 CPUs.
+//! before it returns ([`Stopped`]). Skipped below 2 CPUs. A release build
+//! registers [`refusals`] alone.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use syscall::{
-    cap_copy, cap_create_notification, cap_delete, cap_derive_range, cpu_stop, irq_msg_alloc,
-    irq_register, notification_send, notification_try_wait, notification_wait,
-    notification_wait_timeout, system_info, thread_exit, thread_set_affinity, thread_sleep,
+    cap_copy, cap_create_notification, cap_delete, cap_derive_range, cpu_stop, irq_ack,
+    irq_msg_alloc, irq_register, irq_route, notification_send, notification_try_wait,
+    notification_wait, notification_wait_timeout, system_info, thread_exit, thread_set_affinity,
+    thread_sleep,
 };
 use syscall_abi::{
-    CPU_STOP_START, CPU_STOP_STOP, PRIORITY_MAX, RIGHTS_ALL, SyscallError, SystemInfoType,
+    CPU_STOP_START, CPU_STOP_STOP, IRQ_MODE_LEVEL, PRIORITY_MAX, RIGHTS_ALL, SyscallError,
+    SystemInfoType,
 };
 
+use crate::arch::serial::{UART_IRQ, quiet_tx_interrupt, raise_tx_interrupt};
 use crate::frame_pool::FrameGuard;
 use crate::spawn::{ArgBlock, SpawnedChild, child_args};
 use crate::unit::klog;
@@ -77,15 +85,16 @@ static ARGS: ArgBlock<ChildArgs, MAX_CHILDREN> = ArgBlock::new(ChildArgs {
     index: 0,
 });
 
-/// The CPU count and the last CPU, when these cells can run: with at least 2 CPUs,
-/// on a kernel that answers the query.
+/// The CPU count and the last CPU, when these cells can run: with at least 2 CPUs.
+/// Only a debug kernel answers the query, and only a debug build registers the
+/// cells that need the answer.
 fn cpus_to_stop() -> Result<Option<(u32, u32)>, &'static str>
 {
     let cpus = system_info(SystemInfoType::CpuCount as u64)
         .map_err(|_| "cpu_stop_restart: system_info(CpuCount) failed")?;
-    if cpus < 2 || !cfg!(debug_assertions)
+    if cpus < 2
     {
-        crate::log("cpu_stop_restart SKIP (needs 2 CPUs and a debug kernel)");
+        crate::log("cpu_stop_restart SKIP (needs 2 CPUs)");
         return Ok(None);
     }
     u32::try_from(cpus)
@@ -840,6 +849,187 @@ fn land_elsewhere(ctx: &TestContext, stopped: u32) -> TestResult
         return Err("cpu_stop_restart: an unpinned thread ran on the stopped CPU");
     }
     children.into_iter().try_for_each(reap)
+}
+
+// ── What a stopped CPU keeps ─────────────────────────────────────────────────
+
+/// Threads [`keeps_threads`] queues: past the load at which a CPU that runs one
+/// thread pulls from another (core/kernel/docs/scheduler.md § Load Balancing).
+const KEPT: usize = 5;
+
+/// How long the harness thread runs on beside them (µs): many ticks, each of
+/// which would pull one.
+const KEPT_US: u64 = 50_000;
+
+/// Queue [`KEPT`] threads on the stopped last CPU, free to run on any, and keep
+/// the boot CPU busy: none is pulled, and all run after the restart.
+pub fn keeps_threads(ctx: &TestContext) -> TestResult
+{
+    let Some((_, cpu)) = cpus_to_stop()?
+    else
+    {
+        return Ok(());
+    };
+    let _boot = OnBootCpu::pin(ctx)?;
+    let done = Notification::new(ctx)?;
+    let stopped = Stopped::stop(ctx, cpu)?;
+    let mut children = [const { SpawnedChild::EMPTY }; KEPT];
+    for (index, child) in children.iter_mut().enumerate()
+    {
+        *child = start(
+            ctx,
+            index,
+            &ChildPlan {
+                entry: queued_entry,
+                priority: FAIR_LEVEL,
+                cpu,
+                done: &done,
+                wait: &done,
+                other: &done,
+            },
+        )?;
+        // Clearing the pin of a queued thread leaves it where it is.
+        thread_set_affinity(child.th, AFFINITY_ANY)
+            .map_err(|_| "cpu_stop_restart: clearing a pin failed")?;
+    }
+    let now = || system_info(SystemInfoType::ElapsedUs as u64).unwrap_or(u64::MAX);
+    let end = now().saturating_add(KEPT_US);
+    while now() < end
+    {
+        core::hint::spin_loop();
+    }
+    if notification_try_wait(done.0) != Err(SyscallError::WouldBlock as i64)
+    {
+        return Err("cpu_stop_restart: a thread left the stopped CPU");
+    }
+    stopped.restart()?;
+    if !done.collect(((1 << KEPT) - 1) << RAN_SHIFT)
+    {
+        return Err("cpu_stop_restart: a thread the stopped CPU kept did not run");
+    }
+    children.into_iter().try_for_each(reap)
+}
+
+/// How long an assertion of the line has to reach a CPU that runs (ms). Applied
+/// through [`crate::scaled_bound`].
+const ARRIVAL_MS: u64 = 100;
+
+/// Start of the line the kernel logs when it finds an I/O APIC entry that waits
+/// for an EOI no CPU owes (x86-64, `arch::x86_64::ioapic` § Stuck entries).
+const STUCK: &str = "ioapic: stuck entry recovered";
+
+/// The UART's line, routed level-triggered, bound to a notification and
+/// unmasked; quiet and released when this drops.
+struct UartLine
+{
+    cap: u64,
+    asserted: Notification,
+}
+
+impl UartLine
+{
+    fn route(ctx: &TestContext) -> Result<Self, &'static str>
+    {
+        let line = Self {
+            asserted: Notification::new(ctx)?,
+            cap: crate::unit::hw::isolate_irq_id(ctx, UART_IRQ)
+                .ok_or("cpu_stop_restart: no Interrupt cap covers the UART line")?,
+        };
+        irq_route(line.cap, IRQ_MODE_LEVEL)
+            .and_then(|()| irq_register(line.cap, line.asserted.0, IRQ_MODE_LEVEL))
+            .map_err(|_| "cpu_stop_restart: routing the UART line failed")?;
+        line.acknowledge()?;
+        Ok(line)
+    }
+
+    /// Lower the line, and unmask it.
+    fn acknowledge(&self) -> TestResult
+    {
+        quiet_tx_interrupt();
+        irq_ack(self.cap).map_err(|_| "cpu_stop_restart: irq_ack failed")
+    }
+
+    /// Assert the line over a stop of `cpu`. False when another CPU took the
+    /// interrupt; otherwise `cpu` serves the line, and delivered this assertion
+    /// at its restart and the next one after.
+    fn lost_on(&self, ctx: &TestContext, cpu: u32) -> Result<bool, &'static str>
+    {
+        let stopped = Stopped::stop(ctx, cpu)?;
+        raise_tx_interrupt();
+        let elsewhere = notification_wait_timeout(self.asserted.0, crate::scaled_bound(ARRIVAL_MS))
+            .is_ok_and(|bits| bits != 0);
+        stopped.restart()?;
+        if elsewhere
+        {
+            self.acknowledge()?;
+            return Ok(false);
+        }
+        if !self.asserted.collect(1)
+        {
+            return Err("cpu_stop_restart: the restarted CPU did not deliver its line");
+        }
+        let log = klog::klog_cap(ctx)?;
+        let from = klog::next_seq();
+        self.acknowledge()?;
+        raise_tx_interrupt();
+        if !self.asserted.collect(1)
+        {
+            return Err("cpu_stop_restart: the line was not delivered after the restart");
+        }
+        self.acknowledge()?;
+        // A line left waiting for an EOI is delivered too, but only once the
+        // kernel has found it so.
+        if klog::recorded(log, from, STUCK)?
+        {
+            return Err("cpu_stop_restart: the restart left the line waiting for an EOI");
+        }
+        Ok(true)
+    }
+}
+
+impl Drop for UartLine
+{
+    fn drop(&mut self)
+    {
+        quiet_tx_interrupt();
+        cap_delete(self.cap).ok();
+    }
+}
+
+/// Assert a level-triggered line while the CPU it is routed to is stopped
+/// ([`UartLine::lost_on`]). No call names that CPU, so each application processor
+/// is stopped in turn until the interrupt reaches no other. Routes take the CPUs
+/// in turn, so of two routes one is to an application processor. Skipped on a
+/// wide boot, where the search would be long.
+pub fn level_line(ctx: &TestContext) -> TestResult
+{
+    let Some((cpus, _)) = cpus_to_stop()?
+    else
+    {
+        return Ok(());
+    };
+    if usize::try_from(cpus).map_or(true, |count| count > MAX_TARGETS)
+    {
+        crate::log("cpu_stop_level_line SKIP (more than 16 CPUs)");
+        return Ok(());
+    }
+    if !crate::serial::is_ready()
+    {
+        return Err("cpu_stop_restart: UART not initialised");
+    }
+    let _boot = OnBootCpu::pin(ctx)?;
+    for _ in 0..2
+    {
+        let line = UartLine::route(ctx)?;
+        for cpu in 1..cpus
+        {
+            if line.lost_on(ctx, cpu)?
+            {
+                return Ok(());
+            }
+        }
+    }
+    Err("cpu_stop_restart: the line reached another CPU at every stop")
 }
 
 // ── Stops among wakes ────────────────────────────────────────────────────────

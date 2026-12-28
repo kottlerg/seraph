@@ -56,7 +56,7 @@ pub(crate) fn dtb_holds(input: &[u8])
         assert!(Fdt::new(input).is_none() && Tree::new(input).is_none());
         return;
     };
-    let uart = compatible_walks_hold(&fdt, &tree);
+    let uart = compatible_walks_hold(&fdt, &tree, input.len());
     cpu_walks_hold(&fdt, &tree);
     numa_walks_hold(&fdt, &tree);
     if let Some((at, data)) = tree.find_prop(b"rng-seed")
@@ -90,17 +90,30 @@ fn aplics_hold(aplics: &AplicDomains)
 /// Check the compatible walks over `fdt` against `tree`'s, and return the
 /// UART the tree reports: the first `ns16550a` node's first `reg` entry
 /// with a non-zero base.
-fn compatible_walks_hold(fdt: &Fdt<'_>, tree: &Tree<'_>) -> Option<(u64, u64)>
+///
+/// The walks take the same steps but for the string a `compatible` property
+/// is searched for, so a fuzz input has the steps of one of them checked, the
+/// one its length `len` picks, and a run checks those of each; the crate's
+/// tests, which replay few inputs, check every walk's.
+fn compatible_walks_hold(fdt: &Fdt<'_>, tree: &Tree<'_>, len: usize) -> Option<(u64, u64)>
 {
     let mut limits = Limits::default();
     let mut uart = None;
-    for compat in COMPATS
+    for (i, compat) in COMPATS.into_iter().enumerate()
     {
+        let checked = cfg!(test) || len.checked_rem(COMPATS.len()) == Some(i);
         let mut walk = CompatibleWalk::<MAX_DEPTH>::new(compat);
         let mut nodes = 0usize;
         for event in fdt.events()
         {
-            let step = compatible_step_holds(&mut walk, event);
+            let step = if checked
+            {
+                compatible_step_holds(&mut walk, event)
+            }
+            else
+            {
+                walk.step(event)
+            };
             if let Step::Yield(node) = step
             {
                 imsic_holds(&node);
@@ -717,7 +730,8 @@ fn numa_walks_hold(fdt: &Fdt<'_>, tree: &Tree<'_>)
 
 /// Check the tree's CPU domains: the IDs are its first harts' and one that no
 /// CPU node has, and each slot holds the `numa-node-id` of the last enabled CPU
-/// node of that hart that has one, else [`NO_DOMAIN`].
+/// node of that hart that has one, else [`NO_DOMAIN`]. The nodes come from the
+/// walk's own steps, which `cpu_walks_hold` checks over the same events.
 fn cpu_domains_hold(fdt: &Fdt<'_>, tree: &Tree<'_>)
 {
     let mut ids = [0xdead_beef; MAX_IDS];
@@ -725,7 +739,7 @@ fn cpu_domains_hold(fdt: &Fdt<'_>, tree: &Tree<'_>)
     let mut walk = CpuWalk::<MAX_DEPTH>::default();
     for event in fdt.events()
     {
-        match cpu_step_holds(&mut walk, event)
+        match walk.step(event)
         {
             Step::Yield(cpu) =>
             {
@@ -749,7 +763,7 @@ fn cpu_domains_hold(fdt: &Fdt<'_>, tree: &Tree<'_>)
     let mut walk = CpuWalk::<MAX_DEPTH>::default();
     for event in fdt.events()
     {
-        match cpu_step_holds(&mut walk, event)
+        match walk.step(event)
         {
             Step::Yield(Cpu {
                 hart_id,

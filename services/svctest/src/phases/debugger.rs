@@ -13,7 +13,7 @@
 //!
 //! `suspended_in_call` holds two of svctest's own threads with
 //! [`Suspended`], as other phases hold a service's: a server, then the
-//! client whose call it left unanswered.
+//! client whose call it left unanswered. It also holds one that has ended.
 
 use std::io::Read;
 use std::os::seraph::process::CommandExt;
@@ -88,6 +88,7 @@ const WATCHED: Duration = Duration::from_millis(50);
 /// server has run on and answered, when its upcall is delivered instead. It
 /// goes on when it is let go. The client is seen in its call only after the
 /// server is held, so no answer can end that call before the client is held.
+/// A thread that has ended counts as suspended too.
 fn suspended_in_call_phase(_: &Caps)
 {
     let what = "suspended_in_call";
@@ -151,6 +152,25 @@ fn suspended_in_call_phase(_: &Caps)
         assert_eq!(after, before, "{what}: the held client ran on");
         more_than(before);
         end.store(true, Ordering::Release);
+
+        let (ended_tx, ended_rx) = mpsc::channel();
+        let unjoined = scope.spawn(move || {
+            let _ = ended_tx.send(std::os::seraph::thread::current_thread_cap());
+        });
+        let ended = ended_rx
+            .recv()
+            .expect("suspended_in_call: the ended thread's cap");
+        let start = Instant::now();
+        while ipc::bootstrap::thread_cap_death(ended).is_none()
+        {
+            assert!(
+                start.elapsed() < SEEN_BOUND,
+                "{what}: the third thread did not end within {SEEN_BOUND:?}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(Suspended::new(&[ended], what));
+        let _ = unjoined.join();
     });
     let _ = syscall::cap_delete(send);
     let _ = syscall::cap_delete(endpoint);

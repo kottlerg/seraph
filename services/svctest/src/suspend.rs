@@ -21,6 +21,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use ipc::bootstrap::thread_cap_death;
 use ipc::{IpcMessage, procmgr_labels};
 use syscall_abi::{
     CAP_INFO_THREAD_UPCALL, FAULT_CLASS_UPCALL, FAULT_KIND_UPCALL, FAULT_LABEL, FAULT_REPLY_RESUME,
@@ -116,9 +117,15 @@ impl Suspender
     /// Post `thread` the upcall that suspends it, delivered to this endpoint.
     fn post(&self, thread: u64, what: &str)
     {
-        self.bind(thread, what);
-        syscall::thread_post_upcall(thread, 0, UPCALL_ANY_INSTRUCTION)
+        self.try_post(thread)
             .unwrap_or_else(|e| panic!("{what}: posting a thread an upcall ({e})"));
+    }
+
+    /// [`Self::post`], or the error of a thread that takes no upcall.
+    fn try_post(&self, thread: u64) -> Result<(), i64>
+    {
+        syscall::thread_set_fault_handler(thread, self.send, FAULT_CLASS_UPCALL)?;
+        syscall::thread_post_upcall(thread, 0, UPCALL_ANY_INSTRUCTION)
     }
 
     /// Suspend `thread` and write to it the registers `edit` makes of its
@@ -216,7 +223,9 @@ pub fn set_word(regs: &mut Regs, offset: usize, value: u64, what: &str)
 /// receive. A thread that waited in a blocking syscall other than a call
 /// returns from it, `Interrupted`, when it runs on. One in a call stays in it,
 /// its upcall pending, until the call returns, and is suspended there; a call
-/// to a thread that is itself suspended returns only once this is dropped.
+/// to a thread that is itself suspended returns only once this is dropped. A
+/// thread that ended, before or after its upcall was posted, counts as one of
+/// them: a service can have threads that come and go.
 pub struct Suspended
 {
     threads: Vec<u64>,
@@ -236,7 +245,13 @@ impl Suspended
         };
         for &thread in threads
         {
-            suspended.suspender.post(thread, what);
+            if let Err(e) = suspended.suspender.try_post(thread)
+            {
+                assert!(
+                    thread_cap_death(thread).is_some(),
+                    "{what}: posting a thread an upcall ({e})"
+                );
+            }
         }
         for &thread in threads
         {
@@ -247,7 +262,8 @@ impl Suspended
 
     /// Wait until each of the threads is in its upcall's delivery, where its
     /// registers read as those of a thread at a fault. One in a call gets there
-    /// at the call's return, so its server must be able to answer.
+    /// at the call's return, so its server must be able to answer. A thread that
+    /// ended never does.
     pub fn await_delivered(&self, what: &str)
     {
         for &thread in &self.threads
@@ -282,12 +298,13 @@ fn is_delivered(thread: u64) -> bool
 
 /// Whether `thread`, posted an upcall, runs no instruction before a handler
 /// answers: it is in the delivery, or in a call with the upcall pending, which
-/// the call's return delivers.
+/// the call's return delivers, or it ended.
 fn is_suspended(thread: u64) -> bool
 {
     let in_call = THREAD_UPCALL_IN_CALL | THREAD_UPCALL_PENDING;
     syscall::cap_info(thread, CAP_INFO_THREAD_UPCALL).is_ok_and(|flags| flags & in_call == in_call)
         || is_delivered(thread)
+        || thread_cap_death(thread).is_some()
 }
 
 /// Wait until `held` holds of `thread`.

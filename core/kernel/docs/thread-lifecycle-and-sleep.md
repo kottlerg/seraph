@@ -312,7 +312,7 @@ not a scan of every entry.
    allocated the TCB's `expiry_carry`, which holds a carried expiry's snapshot and queue link. A
    plain sleeper takes no pin: its `wake_in_flight` claim at the pop holds the dealloc at its
    wake-in-flight gate until the same tick's wake. The teardown of a `Thread`, after its entry
-   removal and IPC unlink (drain step 11), calls `expiry_pins_wait` before the free: it reads the
+   removal and IPC unlink (drain step 10), calls `expiry_pins_wait` before the free: it reads the
    count with Acquire (a pin the pop took before the removal is visible, the removal having read the
    deadline or taken the lock after it, and a 0 orders the last expiry's accesses before the free),
    and while it is non-zero spins (interrupts enabled, preemption disabled; spin site

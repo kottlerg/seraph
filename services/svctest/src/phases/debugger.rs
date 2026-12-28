@@ -3,25 +3,44 @@
 
 // services/svctest/src/phases/debugger.rs
 
-//! svctest phase for `/system/tests/fixtures/programs/debugger`. Spawns it once and asserts
+//! Phases of what a debugger does to threads.
+//!
+//! `debugger` spawns `/system/tests/fixtures/programs/debugger` once and asserts
 //! that it printed `PASS` and exited cleanly: its debugger thread took the
 //! debuggee's breakpoint, inspected and modified its memory, single-stepped
 //! it, and async-broke it with an upcall, then debugged a debuggee process
 //! through its memory and a breakpoint in its text.
+//!
+//! `suspended_in_call` holds two of svctest's own threads with
+//! [`Suspended`], as other phases hold a service's: a server, then the
+//! client whose call it left unanswered.
 
 use std::io::Read;
 use std::os::seraph::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use ipc::IpcMessage;
+use syscall_abi::{CAP_INFO_THREAD_UPCALL, SyscallError, THREAD_UPCALL_IN_CALL};
 
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
+use crate::suspend::Suspended;
 
 pub fn phases() -> &'static [Phase]
 {
-    &[Phase {
-        name: "debugger",
-        run: debugger_phase,
-    }]
+    &[
+        Phase {
+            name: "debugger",
+            run: debugger_phase,
+        },
+        Phase {
+            name: "suspended_in_call",
+            run: suspended_in_call_phase,
+        },
+    ]
 }
 
 pub fn debugger_phase(_: &Caps)
@@ -53,4 +72,134 @@ pub fn debugger_phase(_: &Caps)
         "debugger: exited non-clean: {:?}",
         status.code()
     );
+}
+
+/// The label of the client's last request, which ends the server.
+const LAST: u64 = 1;
+
+/// How long the client's calls may take to be seen: a bound for a hang.
+const SEEN_BOUND: Duration = Duration::from_secs(10);
+
+/// How long the held client is watched for an instruction it must not run.
+const WATCHED: Duration = Duration::from_millis(50);
+
+/// A thread in a call that its server, held first, does not answer counts as
+/// suspended: it runs no instruction while the server is held, nor once the
+/// server has run on and answered, when its upcall is delivered instead. It
+/// goes on when it is let go. The client is seen in its call only after the
+/// server is held, so no answer can end that call before the client is held.
+fn suspended_in_call_phase(_: &Caps)
+{
+    let what = "suspended_in_call";
+    let endpoint = std::os::seraph::create_endpoint().expect("suspended_in_call: an endpoint");
+    let send = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND)
+        .expect("suspended_in_call: a SEND on it");
+    // The calls answered, which the client alone counts, and its order to end.
+    let answered = AtomicU64::new(0);
+    let end = AtomicBool::new(false);
+    let more_than = |n: u64| {
+        let start = Instant::now();
+        while answered.load(Ordering::Acquire) <= n
+        {
+            assert!(
+                start.elapsed() < SEEN_BOUND,
+                "{what}: the client had no more than {n} calls answered within {SEEN_BOUND:?}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    std::thread::scope(|scope| {
+        let (server_tx, server_rx) = mpsc::channel();
+        let (client_tx, client_rx) = mpsc::channel();
+        scope.spawn(move || {
+            let _ = server_tx.send(std::os::seraph::thread::current_thread_cap());
+            serve_until_last(endpoint);
+        });
+        let (ended, count) = (&end, &answered);
+        scope.spawn(move || {
+            let _ = client_tx.send(std::os::seraph::thread::current_thread_cap());
+            call_until(send, ended, count);
+        });
+        let server = server_rx
+            .recv()
+            .expect("suspended_in_call: the server's cap");
+        let client = client_rx
+            .recv()
+            .expect("suspended_in_call: the client's cap");
+        // Both are in their loops, which hold nothing svctest's main thread needs.
+        more_than(0);
+
+        let held_server = Suspended::new(&[server], what);
+        let start = Instant::now();
+        while !syscall::cap_info(client, CAP_INFO_THREAD_UPCALL)
+            .is_ok_and(|flags| flags & THREAD_UPCALL_IN_CALL != 0)
+        {
+            assert!(
+                start.elapsed() < SEEN_BOUND,
+                "{what}: the client was in no call within {SEEN_BOUND:?}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let held_client = Suspended::new(&[client], what);
+        let before = answered.load(Ordering::Acquire);
+        std::thread::sleep(WATCHED);
+        drop(held_server);
+        held_client.await_delivered(what);
+        std::thread::sleep(WATCHED);
+        let after = answered.load(Ordering::Acquire);
+        drop(held_client);
+        assert_eq!(after, before, "{what}: the held client ran on");
+        more_than(before);
+        end.store(true, Ordering::Release);
+    });
+    let _ = syscall::cap_delete(send);
+    let _ = syscall::cap_delete(endpoint);
+    std::os::seraph::log!(
+        "suspended_in_call: a client held in a call to a held server, answered={}",
+        answered.load(Ordering::Acquire)
+    );
+}
+
+/// Answer each request on `endpoint`, up to the one labelled [`LAST`].
+/// Allocates nothing. A receive ends `Interrupted` when this thread is held in
+/// it, and is made again.
+fn serve_until_last(endpoint: u64)
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    loop
+    {
+        // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+        let request = match unsafe { ipc::ipc_recv(endpoint, ipc_buf) }
+        {
+            Ok(request) => request,
+            Err(e) if e == SyscallError::Interrupted as i64 => continue,
+            Err(e) => panic!("suspended_in_call: the server's receive failed ({e})"),
+        };
+        // SAFETY: as above.
+        unsafe { ipc::ipc_reply(&IpcMessage::new(0), ipc_buf) }
+            .unwrap_or_else(|e| panic!("suspended_in_call: the server's reply failed ({e})"));
+        if request.label == LAST
+        {
+            return;
+        }
+    }
+}
+
+/// Call on `send` and count each answer in `answered`, until `end` is set,
+/// and then once more, with [`LAST`]. Allocates nothing.
+fn call_until(send: u64, end: &AtomicBool, answered: &AtomicU64)
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    loop
+    {
+        let last = end.load(Ordering::Acquire);
+        // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+        unsafe { ipc::ipc_call(send, &IpcMessage::new(u64::from(last) * LAST), ipc_buf) }
+            .unwrap_or_else(|e| panic!("suspended_in_call: the client's call failed ({e})"));
+        if last
+        {
+            return;
+        }
+        answered.fetch_add(1, Ordering::AcqRel);
+    }
 }

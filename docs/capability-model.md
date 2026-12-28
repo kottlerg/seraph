@@ -437,16 +437,17 @@ A capability to a contiguous range of x86 I/O port numbers. Rights:
 
 The kernel mints one root IoPort capability over the full 64K port space at boot (x86-64 only);
 IoPort capabilities are not creatable at runtime. Init keeps the root and hands devmgr a full-rights
-derivation, and devmgr derives from it for each driver only its assigned
-port range (see
+derivation, and devmgr derives from it for each driver only its assigned port range (see
 [services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md)). devmgr's
 `QUERY_SHUTDOWN_DEVICE` serves a Reset-only `SbiControl` derivation on RISC-V (it replies
-`NO_DEVICE` on x86-64, where pwrmgr reaches the sleep and reset registers through acpid), only to
-a caller whose badge carries `SHUTDOWN_DEVICE_AUTHORITY`: the seed-only `devmgr.shutdown` cap,
-which pwrmgr alone seeds and svcmgr's `QUERY_ENDPOINT` refuses. The
-`ACPI_AUTHORITY` badge bit, carried only by the seed-only `devmgr.acpi` cap that acpid's recipe
-alone seeds, gates the labels acpid calls. acpid's `IoPort` and `Mmio` region grants, and on
-x86-64 its `Interrupt` cap on the SCI's line, are derivations devmgr makes of caps it holds
+`NO_DEVICE` on x86-64, where pwrmgr reaches the sleep and reset registers through acpid), only to a
+caller whose badge carries `SHUTDOWN_DEVICE_AUTHORITY`: the seed-only `devmgr.shutdown` cap, which
+pwrmgr alone seeds and svcmgr's `QUERY_ENDPOINT` refuses. The `ACPI_AUTHORITY` badge bit, carried
+only by the seed-only `devmgr.acpi` cap that acpid's recipe alone seeds, gates the labels acpid
+calls. The `SLEEP_AUTHORITY` badge bit, carried only by the seed-only `devmgr.sleep` cap that
+svctest's recipe alone seeds, gates the steps of a system sleep's device phase, with which a holder
+stops every device of the machine. acpid's `IoPort` and `Mmio` region grants, and on x86-64 its
+`Interrupt` cap on the SCI's line, are derivations devmgr makes of caps it holds
 ([services/acpid/docs/devmgr.md](../services/acpid/docs/devmgr.md) § Capabilities and § Region
 grants).
 
@@ -884,7 +885,8 @@ number of rights it defines:
 | a session's log endpoint (logd) | client (0); session minter (0); session service (0); session reader (0); crash report (0) | 5 | 0 |
 | vfsd | client (3: mount, seed, swap); session minter (0) | 2 | 3 |
 | viewd request | client (0); sessiond (0); leader resolver (1: start jobs); job (2: launch, leader); volume placer (1: add a volume) | 5 | 2 |
-| devmgr registry | client (6: registry query, drivers directory, shutdown device, bind, class, ACPI); class (2: the rights its class grants on the driver endpoint); device (0) | 3 | 6 |
+| devmgr registry | client (7: registry query, drivers directory, shutdown device, bind, class, ACPI, sleep); class (2: the rights its class grants on the driver endpoint); device (0) | 3 | 6 |
+| a kept driver's control endpoint | client (2: suspend, resume) | 1 | 2 |
 | virtio-blk's service and grant endpoints, and svctest's ramdisk | client, a partition or the whole disk (1: mount); region (0); the driver's own threads (0); grant (0) | 4 | 1 |
 | swapd | client (0); redirect (0) | 2 | 0 |
 | pwrmgr, acpid, crashd, framebuffer, input, rtc, hwrng | client (1) | 1 | 1 |

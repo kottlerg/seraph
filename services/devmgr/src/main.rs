@@ -30,6 +30,7 @@ mod pci;
 mod phys;
 mod platform;
 mod settle;
+mod sleep;
 mod spawn;
 mod tables;
 
@@ -43,7 +44,7 @@ use firmware::resource::{CarveError, Carved, DeriveError, Span, SpanTable};
 use firmware::restart::{Decline, Teardown};
 use firmware::roster::{DeathPost, DriverState, Roster};
 use firmware::served::{Lookup, Served};
-use firmware::waits::{REGISTRY_WORKERS, Waits};
+use firmware::waits::{Kind, REGISTRY_WORKERS, Waits};
 use firmware::worker_request;
 use ipc::IpcMessage;
 use ipc::badge::Badge;
@@ -51,6 +52,8 @@ use ipc::devmgr_labels::class_badge::{self, ClassBadge};
 use ipc::devmgr_labels::{DriverOp, MintRequest, RegistryOp};
 use ipc::gate::Admitted;
 use ipc::serve::Reply;
+use restart_budget::RestartBudget;
+use sleep::Devices;
 use std::os::seraph::{reserve_pages, startup_info, unreserve_pages};
 use syscall_abi::PAGE_SIZE;
 
@@ -124,6 +127,8 @@ fn main() -> !
     // (`acpi`), checked against the apertures as init gave them.
     let (acpi_jobs, acpi_queue) = std::sync::mpsc::channel();
     let mut acpi = acpi::AcpiService::new(&caps, acpi_queue);
+    // The steps of a system sleep's device phase, posted the same way.
+    let (mut sleep, sleep_steps) = sleep::SleepService::new();
 
     let (mut records, modules, slots, platform_grant) = enumerate_records(&mut caps);
 
@@ -162,6 +167,7 @@ fn main() -> !
         caps.registry_ep,
         Arc::clone(&caps.firmware),
         acpi_jobs,
+        sleep_steps,
     ));
 
     // The DMA endpoint every DMA-capable driver maps its device's buffers
@@ -248,8 +254,11 @@ fn main() -> !
     // the device records, the carve tables, the catalog, and the death
     // watch, and runs the work a request leaves for it (the drivers-directory
     // pass and settle after `SET_DRIVERS_DIR`, the on-demand pass and settle
-    // after `BIND_DRIVERS`, and acpid's requests), every withdrawal of a
-    // driver whose death the watch takes, and each create retry once due.
+    // after `BIND_DRIVERS`, acpid's requests, and the steps of a system
+    // sleep), every withdrawal of a driver whose death the watch takes, and
+    // each create retry once due. While a sleep's device phase is open no
+    // driver is started: the jobs, the retries and the hotplug slots wait for
+    // its end.
     start_registry_workers(&registry);
     std::os::seraph::log!("enumeration complete, registry open");
 
@@ -257,59 +266,77 @@ fn main() -> !
     loop
     {
         headroom::hold_and_report();
-        run_jobs(
-            &registry,
-            &mut records,
-            &mut hotplug,
-            &mut bind::Carve {
-                caps: &mut caps,
-                irq_range: &mut irq_range,
-                catalog: &mut catalog,
-                bridges: acpi.bridges(),
-            },
-            &mut watch,
-            ipc_buf,
-        );
+        sleep.take_deaths(&registry, &watch, &mut caps.slot_bars, ipc_buf);
+        let devices = sleep.devices();
+        if devices == Devices::Running
+        {
+            run_jobs(
+                &registry,
+                &mut records,
+                &mut hotplug,
+                &mut bind::Carve {
+                    caps: &mut caps,
+                    irq_range: &mut irq_range,
+                    catalog: &mut catalog,
+                    bridges: acpi.bridges(),
+                },
+                &mut watch,
+                ipc_buf,
+            );
+        }
         // Again after the jobs, whose settles can take the driver's death:
         // acpid's SCI request writes a remapping entry, and an acpid that is
-        // refused it runs on with no SCI.
-        let waited = recover_iommu(
-            &registry,
-            &mut bind::Carve {
-                caps: &mut caps,
-                irq_range: &mut irq_range,
-                catalog: &mut catalog,
-                bridges: acpi.bridges(),
-            },
-            &mut watch,
+        // refused it runs on with no SCI. The phase itself brings the driver
+        // back after a sleep.
+        let waited = devices != Devices::Asleep
+            && recover_iommu(
+                &registry,
+                &mut bind::Carve {
+                    caps: &mut caps,
+                    irq_range: &mut irq_range,
+                    catalog: &mut catalog,
+                    bridges: acpi.bridges(),
+                },
+                &mut watch,
+                ipc_buf,
+            );
+        let acpi_queued = acpi.run(&records, &mut caps, &mut irq_range, &hotplug, devices);
+        let mut carve = bind::Carve {
+            caps: &mut caps,
+            irq_range: &mut irq_range,
+            catalog: &mut catalog,
+            bridges: acpi.bridges(),
+        };
+        let hotplug_queued = devices == Devices::Running && {
+            hotplug.grant(carve.bridges, &mut records, carve.caps);
+            hotplug.run(&registry, &mut records, &mut carve, &mut watch, ipc_buf)
+        };
+        let phase_over = sleep.run(&mut sleep::Machine {
+            registry: &registry,
+            records: &mut records,
+            hotplug: &hotplug,
+            carve: &mut carve,
+            watch: &mut watch,
             ipc_buf,
-        );
-        let acpi_queued = acpi.run(&records, &mut caps, &mut irq_range, &hotplug);
-        hotplug.grant(acpi.bridges(), &mut records, &mut caps);
-        let hotplug_queued = hotplug.run(
-            &registry,
-            &mut records,
-            &mut bind::Carve {
-                caps: &mut caps,
-                irq_range: &mut irq_range,
-                catalog: &mut catalog,
-                bridges: acpi.bridges(),
-            },
-            &mut watch,
-            ipc_buf,
-        );
-        registry.withdraw_deaths(&watch, &mut caps.slot_bars, ipc_buf);
+        });
+        sleep.take_deaths(&registry, &watch, &mut caps.slot_bars, ipc_buf);
         // No longer than the earliest create retry is due, so it runs then
-        // whatever else wakes the thread meanwhile; and not for a wake while
-        // a queue may still hold jobs, whose signals an earlier turn, or the
-        // wait for the IOMMU driver's death, took.
-        let timeout_ms = if waited || acpi_queued || hotplug_queued
+        // whatever else wakes the thread meanwhile, or than the owner of an
+        // open device phase has for its next step; and not for a wake while a
+        // queue may still hold jobs, whose signals an earlier turn, or the
+        // wait for the IOMMU driver's death, took, nor once a phase left the
+        // jobs it held back.
+        let timeout_ms = if waited || acpi_queued || hotplug_queued || phase_over
         {
             Some(0)
         }
-        else
+        else if sleep.devices() == Devices::Running
         {
             registry.retry_wait_ms(now_ns())
+        }
+        else
+        {
+            sleep.wait_ms()
         };
         match watch.wait(timeout_ms)
         {
@@ -670,6 +697,75 @@ fn restart_iommu(
     }
 }
 
+/// One attempt to bring the IOMMU driver back after a sleep
+/// ([`iommu::Iommu::rebuild`]), the `first` one or a later; the driver of each
+/// device whose domain it did not rebuild is withdrawn, as after a restart.
+/// When none may follow a failed one the driver is failed closed, every unit
+/// left without a table and every confined device without bus mastering; and
+/// with interrupt remapping on nothing is withdrawn, since no interrupt has a
+/// route any more.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "`first` is where the attempt stands in the phase, which its caller holds"
+)]
+fn rebuild_iommu(
+    first: bool,
+    registry: &Registry,
+    tables: &mut bind::Carve,
+    watch: &mut settle::DriverWatch,
+    ipc_buf: *mut u64,
+) -> firmware::phase::Iommu
+{
+    use firmware::phase::Iommu;
+    let Some(iommu) = tables.caps.iommu.clone()
+    else
+    {
+        return Iommu::Settled;
+    };
+    let lost = if tables.irq_range.remap.is_some()
+    {
+        Iommu::NoInterruptRoute
+    }
+    else
+    {
+        Iommu::Settled
+    };
+    if iommu.client().failed()
+    {
+        return lost;
+    }
+    // A restart posted before the sleep is this one's.
+    if first && core::mem::take(&mut registry.lock().jobs.iommu)
+    {
+        registry.finish_job(|_| ());
+    }
+    match iommu.rebuild(first, tables.caps, watch, tables.catalog, registry, ipc_buf)
+    {
+        Ok(None) => Iommu::Again,
+        Ok(Some(replayed)) =>
+        {
+            for (badge, _) in replayed.failed
+            {
+                registry.withdraw_unconfined(badge, &mut tables.caps.slot_bars, ipc_buf);
+            }
+            Iommu::Settled
+        }
+        Err(why) =>
+        {
+            std::os::seraph::log!(critical: "IOMMU driver not back after the sleep: {}", why);
+            if lost == Iommu::Settled
+            {
+                registry.fail_iommu(&mut tables.caps.slot_bars, ipc_buf);
+            }
+            else
+            {
+                iommu.client().fail();
+            }
+            lost
+        }
+    }
+}
+
 /// Work a registry request leaves for the control thread, each due at most
 /// once at a time.
 #[derive(Default)]
@@ -880,11 +976,19 @@ struct Registry
     firmware: Arc<caps::Firmware>,
     /// The control thread's acpid job channel ([`acpi::run_on_control`]).
     acpi: acpi::Jobs,
+    /// Its channel of the device phase's steps ([`sleep`]).
+    sleep: acpi::Jobs<sleep::Step>,
 }
 
 impl Registry
 {
-    fn new(job_note: u64, endpoint: u64, firmware: Arc<caps::Firmware>, acpi: acpi::Jobs) -> Self
+    fn new(
+        job_note: u64,
+        endpoint: u64,
+        firmware: Arc<caps::Firmware>,
+        acpi: acpi::Jobs,
+        sleep: acpi::Jobs<sleep::Step>,
+    ) -> Self
     {
         Self {
             state: Mutex::new(RegistryState {
@@ -905,6 +1009,7 @@ impl Registry
             endpoint,
             firmware,
             acpi,
+            sleep,
         }
     }
 
@@ -940,7 +1045,7 @@ impl Registry
         {
             return Ok(state);
         }
-        if !state.waits.enter(badge)
+        if !state.waits.enter(badge, Kind::Query)
         {
             return Err(ipc::devmgr_errors::BUSY);
         }
@@ -951,7 +1056,7 @@ impl Registry
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        state.waits.leave(badge);
+        state.waits.leave(badge, Kind::Query);
         Ok(state)
     }
 
@@ -1175,7 +1280,9 @@ impl Registry
                     kept.take_from_driver();
                 }
                 let teardown = driver.withdraw(held, ipc_buf);
-                let restarted = entry.and_then(|()| self.admit_restart(driver, teardown, kept));
+                let restarted = entry.and_then(|()| {
+                    self.admit_restart(driver, teardown, kept, |budget| budget.try_charge(now_ns()))
+                });
                 match restarted
                 {
                     Ok(()) => std::os::seraph::log!(
@@ -1214,8 +1321,8 @@ impl Registry
     /// The second step of a restart [`Self::withdraw_dead`] admitted on the
     /// death: once `driver` is withdrawn, `teardown` saying what the
     /// withdrawal left of its device, charge its record's restart budget
-    /// ([`firmware::restart::after_withdrawal`]) and queue it for the
-    /// restart job, with `kept`, a platform record's caps taken from the
+    /// through `charge` ([`firmware::restart::after_withdrawal`]) and queue it
+    /// for the restart job, with `kept`, a platform record's caps taken from the
     /// dead instance, which a refusal releases.
     ///
     /// # Errors
@@ -1225,6 +1332,7 @@ impl Registry
         driver: ServedDriver,
         teardown: Teardown,
         kept: Option<bind::PlatformDeviceCaps>,
+        charge: impl FnOnce(&mut RestartBudget) -> bool,
     ) -> Result<(), firmware::restart::Refusal>
     {
         let Some(mut source) = driver.restart
@@ -1238,7 +1346,7 @@ impl Registry
         };
         source.platform = kept;
         if let Err(why) =
-            firmware::restart::after_withdrawal(teardown, || source.budget.try_charge(now_ns()))
+            firmware::restart::after_withdrawal(teardown, || charge(&mut source.budget))
         {
             source.release();
             return Err(why);
@@ -1483,6 +1591,13 @@ impl Registry
             | RegistryOp::Hotplug
             | RegistryOp::HostBridge => self.acpi_request(req, reply),
             RegistryOp::BindDrivers => self.bind_drivers(req, ipc_buf, reply),
+            RegistryOp::SleepStep =>
+            {
+                let delay_ms = req.words().first().copied().unwrap_or(0);
+                self.sleep_step(sleep::Step::sleep(badge_of(req), delay_ms), reply);
+            }
+            RegistryOp::WakeStep => self.sleep_step(sleep::Step::wake(badge_of(req)), reply),
+            RegistryOp::AbortStep => self.sleep_step(sleep::Step::abort(badge_of(req)), reply),
             RegistryOp::WatchClass => self.watch_class(req, reply),
             RegistryOp::DeclineRestart => self.decline_restart(req, reply),
             RegistryOp::DeviceLocation => self.query_device_location(req, reply),
@@ -1549,16 +1664,31 @@ impl Registry
             Ok(request) =>
             {
                 let badge = badge_of(req);
-                if !self.lock().waits.enter(badge)
+                if !self.lock().waits.enter(badge, Kind::Acpi)
                 {
                     reply.set_status(ipc::devmgr_errors::BUSY);
                     return;
                 }
                 acpi::run_on_control(&self.acpi, || self.signal_jobs(), request, reply);
-                self.lock().waits.leave(badge);
+                self.lock().waits.leave(badge, Kind::Acpi);
             }
             Err(code) => reply.set_status(code),
         }
+    }
+
+    /// A step of a system sleep's device phase, run on the control thread as
+    /// an acpid request is ([`sleep::SleepService::run`]). One is run at a
+    /// time, in a place of its own among the requests that wait, and a second
+    /// is refused `BUSY` ([`Waits::enter_step`]).
+    fn sleep_step(&self, step: sleep::Step, reply: &mut Reply)
+    {
+        if !self.lock().waits.enter_step()
+        {
+            reply.set_status(ipc::devmgr_errors::BUSY);
+            return;
+        }
+        acpi::run_on_control(&self.sleep, || self.signal_jobs(), step, reply);
+        self.lock().waits.leave_step();
     }
 
     /// `SET_DRIVERS_DIR`, svcmgr's handshake: keep the subtree cap it
@@ -1863,7 +1993,11 @@ fn reply_served(
         Lookup::Absent => return reply.set_status(absent),
     };
     let badge = ipc::devmgr_labels::driver_badge(rights);
-    let Ok(derived) = syscall::cap_derive_badge(driver.ep, syscall::RIGHTS_EP_SEND_GRANT, badge)
+    let Ok(derived) = syscall::cap_derive_badge(
+        driver.endpoints.service,
+        syscall::RIGHTS_EP_SEND_GRANT,
+        badge,
+    )
     else
     {
         return reply.set_status(ipc::devmgr_errors::INVALID_REQUEST);
@@ -2035,16 +2169,89 @@ fn enumerate_ecam(
     true
 }
 
-/// Map the `Mmio` cap `cap`, `pages` pages, into devmgr's own address space
-/// `aspace` at fresh VA, run `access` on the mapping's base address, then
-/// unmap it and return what `access` returned. Returns `None`, logged under
-/// `what`, when the VA reservation or the mapping, page-table funding
-/// included (`mmio_map_funded`), fails; `access` then does not run.
+/// A window of `Mmio` pages mapped into devmgr's own address space, unmapped
+/// when it is dropped.
 ///
 /// The VA is a fresh reservation from the per-process arena that no Rust
-/// object or IPC page occupies, mapped for exactly the call to `access`:
-/// `access` may reach the `pages` pages from its base only through raw
-/// volatile accesses, never a reference, and must not keep the address.
+/// object or IPC page occupies. Its holder reaches the pages only through raw
+/// volatile accesses, never a reference, and no address of them outlives it.
+pub(crate) struct MmioWindow
+{
+    aspace: u64,
+    va: u64,
+    bytes: u64,
+    /// Taken by the drop alone.
+    range: Option<std::os::seraph::ReservedRange>,
+}
+
+impl MmioWindow
+{
+    /// Map the `Mmio` cap `cap`, `pages` pages, into devmgr's own address
+    /// space `aspace`. Returns `None`, logged under `what`, when the VA
+    /// reservation or the mapping, page-table funding included
+    /// (`mmio_map_funded`), fails.
+    pub(crate) fn map(aspace: u64, cap: u64, pages: u64, what: &str) -> Option<Self>
+    {
+        let Ok(range) = reserve_pages(pages)
+        else
+        {
+            std::os::seraph::log!(warn: "{}: not mapped, no VA", what);
+            return None;
+        };
+        // Unmapped on every path from here, a map that failed part way included.
+        let window = Self {
+            aspace,
+            va: range.va_start(),
+            bytes: pages.saturating_mul(PAGE_SIZE),
+            range: Some(range),
+        };
+        // SAFETY: `va` starts `range`, a fresh reservation of `pages` pages from
+        // the per-process arena, owned by the window: VA no Rust object or IPC
+        // page occupies. Its holders reach the mapping only through raw volatile
+        // accesses, never a reference, and `range` is unreserved only after the
+        // unmap at the window's drop (`mmio_map` § Safety).
+        let mapped = unsafe { std::os::seraph::mmio_map_funded(aspace, cap, window.va, pages) };
+        if mapped.is_err()
+        {
+            std::os::seraph::log!(warn: "{}: mapping failed", what);
+            return None;
+        }
+        Some(window)
+    }
+
+    /// The address of the window's first byte.
+    pub(crate) fn base(&self) -> u64
+    {
+        self.va
+    }
+
+    /// The 32-bit register at byte `offset`; `None` for one not dword-aligned
+    /// or not inside the window.
+    pub(crate) fn register(&self, offset: u64) -> Option<*mut u32>
+    {
+        let end = offset.checked_add(4)?;
+        (offset.is_multiple_of(4) && end <= self.bytes)
+            .then(|| self.va.wrapping_add(offset) as *mut u32)
+    }
+}
+
+impl Drop for MmioWindow
+{
+    fn drop(&mut self)
+    {
+        if let Some(range) = self.range.take()
+        {
+            // SAFETY: the span is `range`, owned by the window, which no
+            // reference reaches and no address of outlives it.
+            unsafe { unmap_window(self.aspace, range) };
+        }
+    }
+}
+
+/// Map the `Mmio` cap `cap`, `pages` pages, into devmgr's own address space
+/// `aspace` ([`MmioWindow::map`]), run `access` on the mapping's base address,
+/// then unmap it and return what `access` returned. `None` when it could not be
+/// mapped; `access` then does not run. `access` must not keep the address.
 fn with_mmio_mapped<R>(
     aspace: u64,
     cap: u64,
@@ -2053,31 +2260,8 @@ fn with_mmio_mapped<R>(
     access: impl FnOnce(u64) -> R,
 ) -> Option<R>
 {
-    let Ok(range) = reserve_pages(pages)
-    else
-    {
-        std::os::seraph::log!(warn: "{}: not mapped, no VA", what);
-        return None;
-    };
-    let va = range.va_start();
-    // SAFETY: `va` starts `range`, a fresh reservation of `pages` pages from
-    // the per-process arena, owned here: VA no Rust object or IPC page
-    // occupies. `access` reaches the mapping only through raw volatile
-    // accesses, never a reference, and `range` is unreserved only after the
-    // unmap below (`mmio_map` § Safety).
-    let mapped = unsafe { std::os::seraph::mmio_map_funded(aspace, cap, va, pages) };
-    if mapped.is_err()
-    {
-        std::os::seraph::log!(warn: "{}: mapping failed", what);
-        // SAFETY: the span is `range`, owned here, which no reference reaches.
-        unsafe { unmap_window(aspace, range) };
-        return None;
-    }
-    let result = access(va);
-    // SAFETY: `access` has returned, and was the mapping's only use; the span
-    // is `range`, owned here.
-    unsafe { unmap_window(aspace, range) };
-    Some(result)
+    let window = MmioWindow::map(aspace, cap, pages, what)?;
+    Some(access(window.base()))
 }
 
 /// Unmap the whole span of `range`, a reservation in devmgr's own address
@@ -2099,13 +2283,17 @@ pub(crate) unsafe fn unmap_window(aspace: u64, range: std::os::seraph::ReservedR
 }
 
 /// Keep a scanned ECAM window's cap and location in `caps.config_space` and
-/// `caps.ecam_windows`, from which the configuration page of each function
+/// `caps.ecam_windows`, with a derivation of the whole cap in
+/// `caps.ecam_caps`, from which the configuration page of each function
 /// devmgr binds is carved ([`bind::carve_function_config`]). A window the
 /// tables cannot hold is logged; its cap stays held, and its functions get
 /// no driver, since devmgr could not clear their Bus Master Enable.
 fn keep_ecam(caps: &mut caps::DevmgrCaps, loc: &firmware_tables::EcamLocation, ecam_cap: u64)
 {
+    // Derived before the carves split the cap.
+    let whole = syscall::cap_derive(ecam_cap, syscall::RIGHTS_ALL).unwrap_or(0);
     let kept = caps.ecam_windows.try_reserve(1).is_ok()
+        && caps.ecam_caps.try_reserve(1).is_ok()
         && matches!(
             caps.config_space.insert(ecam_cap, loc.phys_base, loc.size),
             Ok(true)
@@ -2113,9 +2301,14 @@ fn keep_ecam(caps: &mut caps::DevmgrCaps, loc: &firmware_tables::EcamLocation, e
     if kept
     {
         caps.ecam_windows.push(*loc);
+        caps.ecam_caps.push(whole);
     }
     else
     {
+        if whole != 0
+        {
+            let _ = syscall::cap_delete(whole);
+        }
         std::os::seraph::log!(
             warn: "ECAM segment {}: configuration space not kept, its devices unbound",
             loc.segment
@@ -2550,17 +2743,81 @@ enum Serves
     Iommu,
 }
 
-/// A driver the registry serves: its service endpoint, which devmgr owns,
-/// for a driver bound to a PCI record the device caps devmgr carved for it,
-/// and the driver's process handle.
+/// The endpoints devmgr creates for one driver and owns.
+struct DriverEndpoints
+{
+    /// The driver's service endpoint; 0 for none.
+    service: u64,
+    /// A kept driver's control endpoint
+    /// (`driver_binding::resources::SLOT_CONTROL`); 0 for any other's.
+    control: u64,
+    /// devmgr's SEND on `control`, with the one badge the driver admits
+    /// (`ipc::driver_power_labels::DEVMGR_BADGE`); 0 with it.
+    power: u64,
+}
+
+impl DriverEndpoints
+{
+    const NONE: Self = Self {
+        service: 0,
+        control: 0,
+        power: 0,
+    };
+
+    /// The endpoints of a driver, a control endpoint among them when its
+    /// declaration is `kept`; `None`, nothing created, when one cannot be.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "`kept` is the declaration's field of that name"
+    )]
+    fn create(kept: bool) -> Option<Self>
+    {
+        let mut endpoints = Self::NONE;
+        endpoints.service = create_service_endpoint()?;
+        if kept
+        {
+            endpoints.control = create_service_endpoint().unwrap_or(0);
+            endpoints.power = syscall::cap_derive_badge(
+                endpoints.control,
+                syscall::RIGHTS_EP_SEND,
+                ipc::driver_power_labels::DEVMGR_BADGE,
+            )
+            .unwrap_or(0);
+            if endpoints.power == 0
+            {
+                endpoints.release();
+                return None;
+            }
+        }
+        Some(endpoints)
+    }
+
+    /// Revoke every copy derived from each endpoint (the driver's receive
+    /// copies, every client SEND and devmgr's), then delete it.
+    fn release(&self)
+    {
+        for endpoint in [self.service, self.control]
+        {
+            if endpoint != 0
+            {
+                let _ = syscall::cap_revoke_all(endpoint);
+                let _ = syscall::cap_delete(endpoint);
+            }
+        }
+    }
+}
+
+/// A driver the registry serves: its endpoints, which devmgr owns, for a driver
+/// bound to a PCI record the device caps devmgr carved for it, and the
+/// driver's process handle.
 struct ServedDriver
 {
-    /// The driver's service endpoint, which [`Self::release`] revokes and
-    /// deletes; 0 for the IOMMU driver, whose endpoints are the IOMMU
+    /// The driver's endpoints, which [`Self::release`] revokes and deletes;
+    /// none for the IOMMU driver, whose service endpoints are the IOMMU
     /// client's (`iommu::IommuClient`), deleted only once a restarted
     /// instance commits, so no withdrawal of the driver deletes one a thread
     /// still drains.
-    ep: u64,
+    endpoints: DriverEndpoints,
     dev_caps: Option<bind::PciDeviceCaps>,
     /// For a driver bound to a platform record, the caps devmgr carved for
     /// it.
@@ -2623,19 +2880,14 @@ impl ServedDriver
         teardown
     }
 
-    /// Release what the registry holds for the driver: revoke its service
-    /// endpoint, when it holds one (every copy derived from it: the driver's
-    /// receive copy and every client SEND), and delete it, so callers queued
-    /// on it return, and release the device's caps, those on a PCI device's
-    /// BARs given back to `held` (`bind::PciDeviceCaps::release`). The
-    /// device's catalog entry stays, so its badge is never recycled.
+    /// Release what the registry holds for the driver: its endpoints
+    /// ([`DriverEndpoints::release`]), so callers queued on them return, and
+    /// the device's caps, those on a PCI device's BARs given back to `held`
+    /// (`bind::PciDeviceCaps::release`). The device's catalog entry stays, so its
+    /// badge is never recycled.
     fn release(&self, held: &mut SpanTable<u64>)
     {
-        if self.ep != 0
-        {
-            let _ = syscall::cap_revoke_all(self.ep);
-            let _ = syscall::cap_delete(self.ep);
-        }
+        self.endpoints.release();
         if let Some(dev_caps) = &self.dev_caps
         {
             dev_caps.release(held);

@@ -194,7 +194,9 @@ from `stop_labels::rows`. The requests served this way are:
   (`rtc_labels::TABLE`), the virtio-rng and TPM drivers' (`hwrng_protocol::TABLE`), virtio-blk's
   (`blk_labels::TABLE`, on its grant endpoints too, and `virtio_blk::SWEEP_TABLE` for the call its
   own sweep thread makes), and the `test-fault` and `test-dma` fixtures'
-  (`test_fault_labels::TABLE`, `test_dma_labels::TABLE`).
+  (`test_fault_labels::TABLE`, `test_dma_labels::TABLE`);
+- the four kept drivers', virtio-blk's, the TPM's and the RTCs', on the control endpoint devmgr
+  takes them through a sleep with (`driver_power_labels::TABLE`).
 
 A receive that serves no protocol has no table. devmgr answers every call queued on a dead IOMMU
 driver's endpoint with one status, and reads none of them (`drain` in

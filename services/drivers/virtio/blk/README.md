@@ -54,6 +54,12 @@ obtains a whole-disk `SEND_GRANT` cap through devmgr's `QUERY_DEVICE` on the `bl
 carrying `MOUNT_AUTHORITY`. The delegation chain is owned by
 [docs/storage.md](../../../../docs/storage.md) § Capability Delegation Chain.
 
+The driver is kept through a system sleep
+([docs/power-management.md](../../../../docs/power-management.md#devices) § Devices): its
+declaration says so, the end round also carries the RECV of its control endpoint, and each request
+passes the gate of [`driver-power`](../../power/README.md). It refuses devmgr's `SUSPEND`, which
+aborts the sleep, since it has no code that suspends its device (`driver_power::Refuses`).
+
 The driver serves two kinds of endpoint. The **service endpoint** is the one devmgr made. Each
 partition grant has a **grant endpoint** of its own, which the driver makes at the registration as
 a derivation child of the service endpoint (`SYS_CAP_CREATE`'s anchor), so devmgr's revoke of the

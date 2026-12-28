@@ -53,6 +53,7 @@ driver_binding::driver_declaration!(driver_binding::decl::Declaration {
     phys_access: true,
     reset: driver_binding::decl::Reset::None,
     tier: driver_binding::decl::Tier::Boot,
+    kept: false,
 });
 
 /// The driver's one [`Service`], shared by the service loop and the fault

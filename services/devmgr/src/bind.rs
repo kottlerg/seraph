@@ -54,8 +54,8 @@ use objsig::index::Digest;
 use crate::decls::{self, Binary, DriverFile, IndexUnread, Unread};
 use crate::spawn::{self, MAX_BOUND_RESOURCES};
 use crate::{
-    DeviceCatalog, IrqRangeAllocator, ServedDriver, Serves, SpawnedDriver, arch, caps, dma, pci,
-    settle,
+    DeviceCatalog, DriverEndpoints, IrqRangeAllocator, ServedDriver, Serves, SpawnedDriver, arch,
+    caps, dma, pci, settle,
 };
 
 // ── Records ─────────────────────────────────────────────────────────────────
@@ -137,6 +137,23 @@ impl Records
         let pci = &self.pci;
         self.bound_counts
             .release_removed(|index| pci.state(index) == Some(RecordState::Removed))
+    }
+
+    /// Mark the record of the function at `at`, which is gone, bound, so no
+    /// pass binds it before its slot's removal job takes it.
+    pub fn hold(&mut self, at: (u16, u8, u8, u8)) -> bool
+    {
+        firmware::hotplug::hold_port(&mut self.pci, at)
+    }
+
+    /// Mark the record of the function at `at` removed: it is gone. Whether
+    /// one was.
+    pub fn remove(&mut self, at: (u16, u8, u8, u8)) -> bool
+    {
+        let index = self.pci.devices().iter().enumerate().position(|(i, d)| {
+            firmware::acpid::address(d) == at && self.pci.state(i) != Some(RecordState::Removed)
+        });
+        index.is_some_and(|i| self.pci.remove(i))
     }
 
     /// The PCI functions of every record not removed, in record order.
@@ -1541,10 +1558,10 @@ fn bind_platform(
     {
         return false;
     };
-    let Some(service_ep) = crate::create_service_endpoint()
+    let Some(endpoints) = DriverEndpoints::create(decl.kept)
     else
     {
-        std::os::seraph::log!(warn: "{}: not bound, no service endpoint", name);
+        std::os::seraph::log!(warn: "{}: not bound, no endpoints", name);
         dev_caps.release();
         return false;
     };
@@ -1552,7 +1569,7 @@ fn bind_platform(
     else
     {
         std::os::seraph::log!(warn: "{}: not bound, binary cap not copied", name);
-        let _ = syscall::cap_delete(service_ep);
+        endpoints.release();
         dev_caps.release();
         return false;
     };
@@ -1566,7 +1583,8 @@ fn bind_platform(
         held: false,
         phys_access: grants.phys_access,
         reserve: grants.reserve,
-        service_ep,
+        service_ep: endpoints.service,
+        control_ep: endpoints.control,
         query_ep: pass.batch.driver_ep(),
         watch: pass.watch,
         watch_eq: None,
@@ -1582,7 +1600,7 @@ fn bind_platform(
                 serves: Serves::Class(class),
                 badge: dev_caps.device_badge,
                 driver: ServedDriver {
-                    ep: service_ep,
+                    endpoints,
                     dev_caps: None,
                     platform_caps: Some(dev_caps),
                     process_handle: child.process_handle,
@@ -1596,14 +1614,14 @@ fn bind_platform(
         {
             dev_caps.take_from_driver();
             spawn::destroy_child(child.process_handle, ipc_buf);
-            let _ = syscall::cap_delete(service_ep);
+            endpoints.release();
             dev_caps.release();
         }
         // No driver was created, so no copy of the caps was derived: a
         // retry keeps them, and they are released otherwise.
         failed @ (spawn::DriverSpawn::Refused(_) | spawn::DriverSpawn::Failed) =>
         {
-            let _ = syscall::cap_delete(service_ep);
+            endpoints.release();
             return queue_retry(candidate, restart, Some(dev_caps), failed.refusal(), pass);
         }
     }
@@ -1924,10 +1942,10 @@ fn bind_pci(
     {
         return false;
     };
-    let Some(service_ep) = crate::create_service_endpoint()
+    let Some(endpoints) = DriverEndpoints::create(decl.kept)
     else
     {
-        std::os::seraph::log!(warn: "{}: not bound, no service endpoint", name);
+        std::os::seraph::log!(warn: "{}: not bound, no endpoints", name);
         dev_caps.release(&mut carve.caps.slot_bars);
         return false;
     };
@@ -1935,7 +1953,7 @@ fn bind_pci(
     else
     {
         std::os::seraph::log!(warn: "{}: not bound, binary cap not copied", name);
-        let _ = syscall::cap_delete(service_ep);
+        endpoints.release();
         dev_caps.release(&mut carve.caps.slot_bars);
         return false;
     };
@@ -1949,7 +1967,8 @@ fn bind_pci(
         held: dev_caps.dma.is_some(),
         phys_access: grants.phys_access,
         reserve: grants.reserve,
-        service_ep,
+        service_ep: endpoints.service,
+        control_ep: endpoints.control,
         query_ep: pass.batch.driver_ep(),
         watch: pass.watch,
         watch_eq: None,
@@ -1971,7 +1990,7 @@ fn bind_pci(
                 serves: Serves::Class(class),
                 badge: dev_caps.device_badge,
                 driver: ServedDriver {
-                    ep: service_ep,
+                    endpoints,
                     dev_caps: Some(dev_caps),
                     platform_caps: None,
                     process_handle: child.process_handle,
@@ -1984,13 +2003,13 @@ fn bind_pci(
         spawn::DriverSpawn::Unbootstrapped(child) =>
         {
             withdraw_device(&dev_caps, child, ipc_buf);
-            let _ = syscall::cap_delete(service_ep);
+            endpoints.release();
             dev_caps.release(&mut carve.caps.slot_bars);
         }
         // A retry carves the device again, as a restart does.
         failed @ (spawn::DriverSpawn::Refused(_) | spawn::DriverSpawn::Failed) =>
         {
-            let _ = syscall::cap_delete(service_ep);
+            endpoints.release();
             dev_caps.release(&mut carve.caps.slot_bars);
             return queue_retry(candidate, restart, None, failed.refusal(), pass);
         }
@@ -2777,6 +2796,7 @@ fn give_msix(
         return Err(not_given(widened));
     }
     dev.push_bar(table.bar);
+    dev.table = Some(table);
     dev.remap = carve.irq_range.remap();
     for (vector, m) in (0..=u8::MAX).zip(&messages)
     {
@@ -2791,7 +2811,8 @@ fn give_msix(
 }
 
 /// devmgr's own cap on the pages holding a function's MSI-X table.
-struct MsixTable
+#[derive(Clone, Copy)]
+pub struct MsixTable
 {
     cap: u64,
     /// The cap with the range it covers and its BAR's pages, under which it
@@ -2801,6 +2822,57 @@ struct MsixTable
     pages: u64,
     /// The table's byte offset from the cap's first page.
     offset: u64,
+}
+
+impl MsixTable
+{
+    /// The table, mapped into devmgr's own address space `aspace` until the
+    /// value is dropped; `None`, logged, when it cannot be mapped.
+    pub fn map(&self, aspace: u64) -> Option<MappedMsixTable>
+    {
+        Some(MappedMsixTable {
+            window: crate::MmioWindow::map(aspace, self.cap, self.pages, "MSI-X table")?,
+            offset: self.offset,
+        })
+    }
+}
+
+/// A function's MSI-X table mapped into devmgr's own address space
+/// ([`MsixTable::map`]).
+pub struct MappedMsixTable
+{
+    window: crate::MmioWindow,
+    /// The table's byte offset from the window's base.
+    offset: u64,
+}
+
+impl MappedMsixTable
+{
+    /// The register at byte `offset` of the table; `None` past the window.
+    fn register(&self, offset: u64) -> Option<*mut u32>
+    {
+        self.window.register(self.offset.checked_add(offset)?)
+    }
+}
+
+impl firmware::sleep::MsixTable for MappedMsixTable
+{
+    fn read(&self, offset: u64) -> u32
+    {
+        self.register(offset).map_or(u32::MAX, |at| {
+            // SAFETY: `at` is a dword inside the pages `window` maps.
+            unsafe { core::ptr::read_volatile(at) }
+        })
+    }
+
+    fn write(&self, offset: u64, value: u32)
+    {
+        if let Some(at) = self.register(offset)
+        {
+            // SAFETY: as in `read`.
+            unsafe { core::ptr::write_volatile(at, value) };
+        }
+    }
 }
 
 /// Carve devmgr's cap on the pages of `pci_dev` holding the MSI-X table of
@@ -3073,6 +3145,9 @@ pub struct PciDeviceCaps
     /// which [`Self::release`] gives back to the held BAR pages; room for one
     /// more than [`MAX_BOUND_RESOURCES`] reserved at [`Self::empty`].
     bars: Vec<BarCap>,
+    /// The pages of the function's MSI-X table, for a function given MSI-X;
+    /// the cap is one of `bars`, which gives it back.
+    table: Option<MsixTable>,
     /// The device's DMA capability, kept by devmgr, and its mappings
     /// ([`dma::DmaGrant`]); `None` for a driver that declares no DMA.
     pub dma: Option<dma::DmaGrant>,
@@ -3107,6 +3182,7 @@ impl PciDeviceCaps
         Some(Self {
             resources: bound_resources()?,
             bars,
+            table: None,
             dma: None,
             config: FunctionConfig { cap: 0, aspace },
             reset: StopReset::None,
@@ -3142,6 +3218,13 @@ impl PciDeviceCaps
     pub fn resources(&self) -> &[Resource]
     {
         &self.resources
+    }
+
+    /// devmgr's cap on the function's MSI-X table; `None` for a function given
+    /// no MSI-X.
+    pub fn msix_table(&self) -> Option<MsixTable>
+    {
+        self.table
     }
 
     /// Whether the device was given message-signaled vectors.

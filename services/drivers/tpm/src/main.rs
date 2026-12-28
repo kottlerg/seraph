@@ -20,9 +20,11 @@
 //! The driver holds the TPM's registers and nothing more: no kernel
 //! authority. The design is in `services/drivers/docs/tpm.md`.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use driver_binding::resources::{self, PlatformDelivery, Resource};
+use driver_power::{Control, Gate, Refuses};
 use hwrng_protocol::{MAX_READ_BYTES, errors as hwrng_errors};
 use ipc::IpcMessage;
 use ipc::gate::gate;
@@ -50,6 +52,7 @@ driver_binding::driver_declaration!(driver_binding::decl::Declaration {
     phys_access: false,
     reset: driver_binding::decl::Reset::None,
     tier: driver_binding::decl::Tier::Auxiliary,
+    kept: true,
 });
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -381,7 +384,9 @@ impl Reader
     }
 }
 
-fn service_loop(service_ep: u64, ipc_buf: *mut u64, reader: &mut Reader) -> !
+/// Serve the class. A read passes `reader`'s gate, so none reaches the TPM
+/// while the system sleeps.
+fn service_loop(service_ep: u64, ipc_buf: *mut u64, reader: &Gate<Reader>) -> !
 {
     std::os::seraph::log!("ready");
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
@@ -406,7 +411,8 @@ fn service_loop(service_ep: u64, ipc_buf: *mut u64, reader: &mut Reader) -> !
             {
                 hwrng_protocol::Op::Read =>
                 {
-                    reader.read(hwrng_protocol::requested_len(&admitted), &mut reply);
+                    let asked = hwrng_protocol::requested_len(&admitted);
+                    reader.pass(|reader| reader.read(asked, &mut reply));
                 }
             },
             Err(refused) => reply.set(refused.reply()),
@@ -446,6 +452,17 @@ fn main() -> !
         syscall::thread_exit();
     }
     std::os::seraph::log!(debug: "probe answered");
+    let reader = Arc::new(Gate::new(Reader {
+        session,
+        answered: false,
+        failing: false,
+    }));
+    let control = Control::new(Arc::clone(&reader), Refuses);
+    if let Err(e) = driver_power::start(device.endpoints.control, control)
+    {
+        std::os::seraph::log!(error: "power thread not started, {e}");
+        syscall::thread_exit();
+    }
 
     // SAFETY: ipc_buf is the registered IPC buffer page.
     if let Err(e) = unsafe { ipc::report_driver_ready(device.endpoints.devmgr_query, ipc_buf) }
@@ -453,10 +470,5 @@ fn main() -> !
         std::os::seraph::log!(error: "DRIVER_READY failed, {e}");
         syscall::thread_exit();
     }
-    let mut reader = Reader {
-        session,
-        answered: false,
-        failing: false,
-    };
-    service_loop(device.endpoints.service, ipc_buf, &mut reader);
+    service_loop(device.endpoints.service, ipc_buf, &reader);
 }

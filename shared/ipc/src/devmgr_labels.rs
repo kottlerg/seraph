@@ -707,6 +707,57 @@ pub const DECLINE_RESTART: u64 = 32;
 /// [`super::devmgr_errors::BUSY`], as [`QUERY_DEVICE`]'s does. The
 /// handler logs nothing, as [`QUERY_DEVICE`]'s does not.
 pub const QUERY_DEVICE_LOCATION: u64 = 33;
+/// Take the drivers one step nearer a system sleep: withdraw one driver that
+/// is not kept, suspend one that is, or, at the last step, turn every PCI
+/// function's bus mastering off (docs/power-management.md § Devices). The
+/// first call opens the device phase, and the badge it came with owns the
+/// phase until it is over.
+///
+/// Served on a client badge holding [`SLEEP_AUTHORITY`]. Request: `data[0]` =
+/// the time to the timed wake in milliseconds, 0 for none; the call that opens
+/// the phase sets it, and later ones repeat it. Reply
+/// ([`super::devmgr_errors::SUCCESS`]): `data[0]` = 1 when another step
+/// follows, 0 at the last; `data[1]` = the wake sources the drivers set,
+/// [`WAKE_RTC_ALARM`] or none, stated by the last step alone. A step that
+/// failed replies [`super::devmgr_errors::DRIVER_REFUSED`],
+/// [`super::devmgr_errors::DRIVER_MISSED`],
+/// [`super::devmgr_errors::STILL_MASTER`], or, with a function's
+/// configuration not saved, [`super::devmgr_errors::REFUSED`], after which
+/// only [`ABORT_STEP`] is taken. A first call on a machine devmgr could not
+/// bring back replies `REFUSED` too, with nothing changed and no phase open.
+///
+/// All three step labels reply [`super::devmgr_errors::NOT_OWNER`] to
+/// another badge than the owner's, and
+/// [`super::devmgr_errors::OUT_OF_ORDER`] to a step that does not follow the
+/// last one. An owner that sends no step for [`STEP_TIMEOUT_MS`] is taken as
+/// gone, and devmgr ends the phase itself.
+pub const SLEEP_STEP: u64 = 34;
+/// Take the devices one step back after the wake: the configuration space
+/// restored, one attempt at the IOMMU, or one kept driver resumed. Follows the
+/// last [`SLEEP_STEP`] alone.
+///
+/// Served on a client badge holding [`SLEEP_AUTHORITY`]. Request: no data.
+/// Reply ([`super::devmgr_errors::SUCCESS`]): `data[0]` as
+/// [`SLEEP_STEP`]'s; devmgr starts the withdrawn drivers again after the last
+/// step's reply. [`super::devmgr_errors::NO_INTERRUPT_ROUTE`] when the IOMMU is
+/// lost on a machine whose interrupts need it, and
+/// [`super::devmgr_errors::ROOT_DISK_LOST`] when the root disk's driver did not
+/// resume: no step follows either.
+pub const WAKE_STEP: u64 = 35;
+/// Take the devices one step back without a sleep: bus mastering given back,
+/// or one suspended driver resumed. Follows any [`SLEEP_STEP`], a failed one
+/// included, and no [`WAKE_STEP`].
+///
+/// Served on a client badge holding [`SLEEP_AUTHORITY`]. Request: no data.
+/// Reply as [`WAKE_STEP`]'s, without
+/// [`super::devmgr_errors::NO_INTERRUPT_ROUTE`].
+pub const ABORT_STEP: u64 = 36;
+/// The wake source of [`SLEEP_STEP`]: a real-time clock's alarm is set and its
+/// interrupt wakes the machine.
+pub const WAKE_RTC_ALARM: u64 = 1;
+/// How long devmgr waits for the owner's next step once it has answered one.
+/// A clock that stands while the machine sleeps does not count the sleep.
+pub const STEP_TIMEOUT_MS: u64 = 60_000;
 /// The bound of a bind pass's settle, in milliseconds: how long devmgr
 /// waits, from the start of a batch's settle (after its last spawn), for
 /// each of the batch's drivers to report ready or die before it destroys
@@ -769,6 +820,11 @@ pub const CLASS_AUTHORITY: Rights = Rights::bit::<4>();
 /// the SEND it publishes seed-only as
 /// [`crate::published_names::DEVMGR_ACPI`], which acpid alone seeds.
 pub const ACPI_AUTHORITY: Rights = Rights::bit::<5>();
+/// Right gating the device phase of a system sleep, [`SLEEP_STEP`],
+/// [`WAKE_STEP`] and [`ABORT_STEP`]. svcmgr mints it, alone, only onto the SEND
+/// it publishes seed-only as [`crate::published_names::DEVMGR_SLEEP`], which
+/// svctest alone seeds.
+pub const SLEEP_AUTHORITY: Rights = Rights::bit::<6>();
 /// The threads of acpid that call devmgr, each with one request at a time: its
 /// evaluation thread and its hotplug thread. acpid makes exactly this many
 /// handles on its SEND, one per thread, and devmgr admits as many requests of
@@ -783,7 +839,8 @@ pub const CLIENT_RIGHTS: Rights = REGISTRY_QUERY_AUTHORITY
     .union(SHUTDOWN_DEVICE_AUTHORITY)
     .union(BIND_AUTHORITY)
     .union(CLASS_AUTHORITY)
-    .union(ACPI_AUTHORITY);
+    .union(ACPI_AUTHORITY)
+    .union(SLEEP_AUTHORITY);
 
 /// The class kind of the registry endpoint: a class SEND
 /// ([`MINT_CLASS_SEND`]), whose identity is the class's slot in devmgr's
@@ -860,6 +917,12 @@ pub enum RegistryOp
     PrtTable,
     /// [`ACPI_HOTPLUG`].
     Hotplug,
+    /// [`SLEEP_STEP`].
+    SleepStep,
+    /// [`WAKE_STEP`].
+    WakeStep,
+    /// [`ABORT_STEP`].
+    AbortStep,
     /// [`QUERY_DEVICE`].
     Device,
     /// [`WATCH_CLASS`].
@@ -933,7 +996,7 @@ const PRT_WORDS: Count = Count::exactly(36);
 const _: () = core::assert!(PRT_WORDS.most() as usize == PRT_TABLE_WORDS);
 
 /// The registry endpoint's gate rows.
-const REGISTRY_ROWS: [Row<RegistryOp>; 17] = [
+const REGISTRY_ROWS: [Row<RegistryOp>; 20] = [
     client_row(
         RegistryOp::AcpiTable,
         QUERY_ACPI_TABLE,
@@ -1007,6 +1070,24 @@ const REGISTRY_ROWS: [Row<RegistryOp>; 17] = [
         ACPI_AUTHORITY,
         Count::exactly(2),
     ),
+    client_row(
+        RegistryOp::SleepStep,
+        SLEEP_STEP,
+        SLEEP_AUTHORITY,
+        Count::exactly(1),
+    ),
+    client_row(
+        RegistryOp::WakeStep,
+        WAKE_STEP,
+        SLEEP_AUTHORITY,
+        Count::exactly(0),
+    ),
+    client_row(
+        RegistryOp::AbortStep,
+        ABORT_STEP,
+        SLEEP_AUTHORITY,
+        Count::exactly(0),
+    ),
     class_row(RegistryOp::Device, QUERY_DEVICE, 1),
     class_row(RegistryOp::WatchClass, WATCH_CLASS, 0),
     class_row(RegistryOp::DeclineRestart, DECLINE_RESTART, 1),
@@ -1021,7 +1102,7 @@ const REGISTRY_ROWS: [Row<RegistryOp>; 17] = [
 pub const REGISTRY_TABLE: Table<RegistryOp, BadgeLayout> = Table::new(&REGISTRY_ROWS);
 
 /// Every label the registry endpoint serves.
-pub const REGISTRY_LABELS: [u64; 17] = [
+pub const REGISTRY_LABELS: [u64; 20] = [
     QUERY_ACPI_TABLE,
     QUERY_HOST_BRIDGE,
     SET_DRIVERS_DIR,
@@ -1035,6 +1116,9 @@ pub const REGISTRY_LABELS: [u64; 17] = [
     BRIDGE_WINDOWS,
     PRT_TABLE,
     ACPI_HOTPLUG,
+    SLEEP_STEP,
+    WAKE_STEP,
+    ABORT_STEP,
     QUERY_DEVICE,
     WATCH_CLASS,
     DECLINE_RESTART,
@@ -1576,7 +1660,7 @@ mod tests
     type Expected = (u64, Option<Rights>, [usize; 2], [usize; 2]);
 
     /// What the registry endpoint serves, stated apart from its table.
-    fn registry_labels() -> [Expected; 17]
+    fn registry_labels() -> [Expected; 20]
     {
         use devmgr_labels::*;
         let acpi = Some(ACPI_AUTHORITY);
@@ -1614,6 +1698,9 @@ mod tests
             (BRIDGE_WINDOWS, acpi, [3, 51], [0, 0]),
             (PRT_TABLE, acpi, [36, 36], [0, 0]),
             (ACPI_HOTPLUG, acpi, [2, 2], [0, 0]),
+            (SLEEP_STEP, Some(SLEEP_AUTHORITY), [1, 1], [0, 0]),
+            (WAKE_STEP, Some(SLEEP_AUTHORITY), [0, 0], [0, 0]),
+            (ABORT_STEP, Some(SLEEP_AUTHORITY), [0, 0], [0, 0]),
             (QUERY_DEVICE, None, [1, 1], [0, 0]),
             (WATCH_CLASS, None, [0, 0], [0, 0]),
             (DECLINE_RESTART, None, [1, 1], [0, 0]),

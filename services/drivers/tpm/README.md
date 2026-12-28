@@ -43,6 +43,12 @@ rights (`rootfs/system/config/devmgr/classes/hwrng.class`: `hwrng_protocol::READ
 `devmgr_labels::QUERY_DEVICE` on the `devmgr.class.hwrng` class SEND (see [devmgr
 Responsibilities](../../devmgr/docs/responsibilities.md#responsibilities)).
 
+The driver is kept through a system sleep
+([docs/power-management.md](../../../docs/power-management.md#devices) § Devices): its declaration
+says so, the end round also carries the RECV of its control endpoint, and each request passes the
+gate of [`driver-power`](../power/README.md). It refuses devmgr's `SUSPEND`, which aborts the sleep,
+since it has no code that suspends its device (`driver_power::Refuses`).
+
 ---
 
 ## Messages

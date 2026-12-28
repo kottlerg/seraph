@@ -477,33 +477,26 @@ responsibilities are:
   the ordinals after it keep their drivers, so vfsd's probe of block
   ordinals, which continues past a `WITHDRAWN` reply, skips no live disk.
 
-  The serving order follows from where each batch settles. devmgr's main
-  thread is its control thread: it enumerates, spawns and settles every
-  batch, and withdraws every driver whose death it takes. Four registry
-  worker threads (`REGISTRY_WORKERS`, a concurrency setting that bounds no
-  capacity) receive on the registry endpoint once the boot batch has
-  settled, each on its own IPC buffer page
-  ([shared/recv-pool](../../../shared/recv-pool/README.md)); vfsd's block
-  class probes, and every query of the serial and framebuffer drivers, wait
-  in the registry endpoint's queue until then. A request that leaves work
-  for the control thread (`SET_DRIVERS_DIR`'s drivers-directory pass and
-  on-disk settle, and `BIND_DRIVERS`'s pass and settle) posts it
-  as a job and replies; the control thread runs it. A query whose answer
-  names no driver (an ordinal past the class's last served driver, so
-  `NO_DEVICE`) waits while a posted job is not done, and is answered once it
-  is, so a query received after `SET_DRIVERS_DIR`'s reply sees the on-disk
-  batch's drivers, at most the settle bound plus the bound of each withdrawn
-  device's reset (above) after its pass. A query whose answer names a
-  driver, live or withdrawn, is answered at once, during a settle too: a
-  class's ordinals only grow, so that answer is final. The requests that wait
-  are bounded, so they never hold every worker (§ Registry Workers). The workers and the
-  control thread share the served drivers under one lock, under which no
-  thread makes an IPC call or logs; a reply carrying a SEND derived from a
-  driver's endpoint is sent while the lock is held, so a withdrawal, which
-  takes the driver out under the lock and revokes its endpoint after, cannot
-  delete that SEND before the reply. Such a reply would otherwise reach its
-  caller as `IPC_REPLY_TRANSFER_FAILED` with no cap. The hold then spans one
-  `SYS_IPC_REPLY` from the pooled worker, which never blocks, so it adds no
+  The serving order follows from where each batch settles. devmgr's main thread is its control
+  thread: it enumerates, spawns and settles every batch, and withdraws every driver whose death it
+  takes. Five registry worker threads (`REGISTRY_WORKERS`, a concurrency setting that bounds no
+  capacity) receive on the registry endpoint once the boot batch has settled, each on its own IPC
+  buffer page ([shared/recv-pool](../../../shared/recv-pool/README.md)); vfsd's block class probes,
+  and every query of the serial and framebuffer drivers, wait in the registry endpoint's queue until
+  then. A request that leaves work for the control thread (`SET_DRIVERS_DIR`'s drivers-directory
+  pass and on-disk settle, and `BIND_DRIVERS`'s pass and settle) posts it as a job and replies; the
+  control thread runs it. A query whose answer names no driver (an ordinal past the class's last
+  served driver, so `NO_DEVICE`) waits while a posted job is not done, and is answered once it is,
+  so a query received after `SET_DRIVERS_DIR`'s reply sees the on-disk batch's drivers, at most the
+  settle bound plus the bound of each withdrawn device's reset (above) after its pass. A query whose
+  answer names a driver, live or withdrawn, is answered at once, during a settle too: a class's
+  ordinals only grow, so that answer is final. The requests that wait are bounded, so they never
+  hold every worker (§ Registry Workers). The workers and the control thread share the served
+  drivers under one lock, under which no thread makes an IPC call or logs; a reply carrying a SEND
+  derived from a driver's endpoint is sent while the lock is held, so a withdrawal, which takes the
+  driver out under the lock and revokes its endpoint after, cannot delete that SEND before the
+  reply. Such a reply would otherwise reach its caller as `IPC_REPLY_TRANSFER_FAILED` with no cap.
+  The hold then spans one `SYS_IPC_REPLY` from the pooled worker, which never blocks, so it adds no
   unbounded wait to the lock.
 
   The settle does not deadlock against the log path as long as the drivers' synchronous log calls
@@ -677,6 +670,14 @@ responsibilities are:
   - Every acpid request but `QUERY_ACPI_RESOURCES` for a register block (the PM1a and GPE0
     blocks and `SMI_CMD`) runs on the control thread
     ([acpid and devmgr](../../acpid/docs/devmgr.md) § Ordering).
+- **Take the devices through a system sleep** — `SLEEP_STEP`, `WAKE_STEP` and `ABORT_STEP` (labels
+  34 to 36) take the device phase of
+  [docs/power-management.md](../../../docs/power-management.md#devices) § Devices one step at a
+  time, on the control thread. They are gated on `SLEEP_AUTHORITY`, which only the seed-only
+  `devmgr.sleep` cap carries, seeded by svctest alone. From the first step to the last answer devmgr
+  runs no bind pass, restart or hotplug job, leaving each posted for the phase's end, answers
+  `ACPI_HOTPLUG` and, while no IOMMU unit may be called, the request for the SCI with `BUSY`, and it
+  keeps the poller off the slots from the save of the configuration space on.
 - **Handle hotplug** — devmgr finds the PCI Express hotplug slots in the boot scan and manages
   each under a native-control grant (its host bridge's `_OSC`, or the platform description
   table's `pcie_native_hotplug`). A poller thread reads each managed slot's Slot Status every
@@ -747,24 +748,29 @@ the RISC-V IOMMU driver, keeping its own cap of each for a restart (see
 
 ## Registry Workers
 
-A registry worker is held by its request until it replies. Two kinds of request wait for the control
-thread meanwhile: each acpid request it answers (`ACPI_REGION_GRANT`, `ACPI_PCI_CONFIG`,
-`OSC_RESULT`, `BRIDGE_WINDOWS`, `PRT_TABLE`, `ACPI_HOTPLUG`, `QUERY_ACPI_RESOURCES` for the SCI,
-the reset and the sleep registers) with `QUERY_HOST_BRIDGE`, and a `QUERY_DEVICE` or
-`QUERY_DEVICE_LOCATION` whose answer a posted job can still change. devmgr bounds them, so neither a
-compromised acpid nor the holders of a class SEND can hold every worker
-(`firmware::waits::Waits`, under the registry's lock):
+A registry worker is held by its request until it replies. Three kinds of request wait for the
+control thread meanwhile: a step of a system sleep's device phase (`SLEEP_STEP`, `WAKE_STEP`,
+`ABORT_STEP`); each acpid request it answers (`ACPI_REGION_GRANT`, `ACPI_PCI_CONFIG`, `OSC_RESULT`,
+`BRIDGE_WINDOWS`, `PRT_TABLE`, `ACPI_HOTPLUG`, `QUERY_ACPI_RESOURCES` for the SCI, the reset and the
+sleep registers) with `QUERY_HOST_BRIDGE`, and a `QUERY_DEVICE` or `QUERY_DEVICE_LOCATION` whose
+answer a posted job can still change, that of a driver withdrawn for a sleep among them, until the
+phase is over. devmgr bounds them, so neither a compromised acpid nor the holders of a class SEND
+can hold every worker (`firmware::waits::Waits`, under the registry's lock):
 
-- at most `REGISTRY_WORKERS - 1` of them hold a worker at a time, so one worker is always left for
-  the requests answered at once. When fewer workers started the bound falls with them, to one
-  waiting request at least: a registry with one worker still serves acpid;
+- one step holds a worker at a time, in a place of its own, and a second is refused, so the phase
+  goes on whatever else waits;
+- at most `MAX_WAITS`, `REGISTRY_WORKERS - 2`, of the others hold a worker at a time, so one worker
+  is always left for the requests answered at once. When fewer workers started the bound falls with
+  them, to one waiting request at least: a registry with one worker still serves acpid;
+- at most `MAX_QUERY_WAITS`, all but one, of those places are held by queries, so the queries of
+  drivers withdrawn for a sleep leave one to acpid, whose requests the way into the sleep makes;
 - at most `devmgr_labels::ACPI_CALLERS` of them are of one badge, so one client never holds every
   place. The count is the number of threads acpid calls devmgr from, one request each, its
   evaluation thread and its hotplug thread ([acpid's devmgr.md](../../acpid/docs/devmgr.md#ordering)
   § Ordering), so acpid alone is never past it.
 
-A request past either bound is refused `devmgr_errors::BUSY` before devmgr acts on it, and leaves
-its worker at once. Its client sends it again after a pause (`shared/ipc/src/devmgr_busy.rs`, which
+A request past a bound is refused `devmgr_errors::BUSY` before devmgr acts on it, and leaves its
+worker at once. Its client sends it again after a pause (`shared/ipc/src/devmgr_busy.rs`, which
 `ipc::devmgr_client` and acpid call through). The bound is on the requests that wait, not on what
 they ask for: a client whose request is refused is served once another's ends.
 

@@ -615,6 +615,16 @@ no longer holds what a restart needs, or the death was an exit of the driver's o
 closed: it logs once, refuses every later `DMA_MAP` of every confined device, and withdraws the
 driver of every confined device.
 
+**After a sleep.** A system sleep takes the units' registers with the power, so nothing translates
+after the wake and there is nothing to adopt ([power-management.md](power-management.md) § After
+the wake). devmgr destroys the instance that served and starts another from its image copy, with
+each unit flagged to be rebuilt (`FLAG_REBUILD`): the instance clears the kept anchors, turns off a
+translation the firmware left on, sets the unit up as at boot, and takes devmgr's records as a
+restarted instance does, `MAP_HELD` until its `COMMIT` included. A list in which one unit is to be
+rebuilt and another not is refused. The first attempt is charged to no budget, each later one to the
+driver's. When no attempt succeeds devmgr fails the driver closed, with translation off, and gives
+no function that was confined its bus mastering back.
+
 devmgr deletes a dead instance's endpoint and event queue once a later instance has committed,
 which ends the thread that answered the endpoint; a thread still holding the endpoint fails its
 call, since a deleted cap's handle is refused even once its slot is reused

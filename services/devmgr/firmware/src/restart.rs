@@ -640,6 +640,7 @@ mod tests
                 phys_access: false,
                 reset: Reset::None,
                 tier: Tier::Auxiliary,
+                kept: false,
             })
             .as_bytes(),
         )

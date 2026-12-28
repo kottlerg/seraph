@@ -13,6 +13,7 @@ Usage: xtask <COMMAND>
 Commands:
   build           Build Seraph components and populate the sysroot
   run             Boot Seraph under QEMU against the populated sysroot (run `cargo xtask build` first): one interactive boot, or with `--runs N` N unattended boots, each classified by its log
+  wake            Wake the sleeping guest of an interactive `run --suspend`, over the socket that launch prints. `x86_64` only: QEMU's riscv64 machine wakes on an interrupt its guest armed, never on a request of the host's
   clean           Remove the sysroot, the symbols store and the disk images (and with `--all` cargo's target/)
   test            Run Seraph's tests: without a case, check formatting and lint the test code (and over the whole workspace the host crates, as `build` does), then run the unit tests on the host and, built for riscv64, under QEMU's user-mode emulator; with a CASE, boot the current sysroot for that host-driven QEMU case; with `--cell`, run every case a CI validate cell runs (see xtask/README.md)
   crypto-vectors  Regenerate the reference vectors of shared/crypto/testkit with OpenSSL, or with `--check` fail unless they regenerate identically
@@ -52,6 +53,7 @@ Usage: xtask <COMMAND>
 Commands:
   build           Build Seraph components and populate the sysroot
   run             Boot Seraph under QEMU against the populated sysroot (run `cargo xtask build` first): one interactive boot, or with `--runs N` N unattended boots, each classified by its log
+  wake            Wake the sleeping guest of an interactive `run --suspend`, over the socket that launch prints. `x86_64` only: QEMU's riscv64 machine wakes on an interrupt its guest armed, never on a request of the host's
   clean           Remove the sysroot, the symbols store and the disk images (and with `--all` cargo's target/)
   test            Run Seraph's tests: without a case, check formatting and lint the test code (and over the whole workspace the host crates, as `build` does), then run the unit tests on the host and, built for riscv64, under QEMU's user-mode emulator; with a CASE, boot the current sysroot for that host-driven QEMU case; with `--cell`, run every case a CI validate cell runs (see xtask/README.md)
   crypto-vectors  Regenerate the reference vectors of shared/crypto/testkit with OpenSSL, or with `--check` fail unless they regenerate identically
@@ -196,6 +198,8 @@ Options:
           Stage the GDB stub for this boot, attached to the process named NAME (its argv[0]), and print the GDB command line that connects to it; the stub is unstaged when QEMU exits. Requires `--debug-port`
       --test-devices
           Attach the test devices svctest's devmgr phases drive through the test-only drivers: QEMU's `edu` device and five `pci-testdev` functions. A svctest boot needs them (docs/testing.md § Gating)
+      --suspend
+          Launch a machine that can sleep (docs/power-management.md). On `x86_64` the firmware tables offer S3, and the interactive boot prints the `cargo xtask wake` command that wakes the guest. On riscv64 the machine boots on its own device tree with the node that has OpenSBI offer System Suspend, and an interrupt the guest armed, such as the RTC's alarm, wakes it
       --icount
           Count instructions: run the machine on single-threaded TCG with QEMU's `-icount shift=0,sleep=on,align=off`, so the guest's clock and cycle counters advance one tick per retired instruction while a vCPU runs, the measure `bench-check --mode icount` compares, which repeats for a one-CPU window that does not idle and that no interrupt or other thread enters, unless its cost depends on the order of earlier host-timed events (docs/testing.md § Benchmarks), and follow the host's time while every vCPU idles, so a device completion ends an idle as it would on hardware. Always TCG; on `x86_64` the CPU model drops x2APIC, whose timer QEMU's icount cannot serve, so the kernel runs its xAPIC paths
       --runs <N>
@@ -361,6 +365,9 @@ Options:
       --test-devices
           Attach the test devices svctest's devmgr phases drive through the test-only drivers: QEMU's `edu` device and five `pci-testdev` functions. A svctest boot needs them (docs/testing.md § Gating)
 
+      --suspend
+          Launch a machine that can sleep (docs/power-management.md). On `x86_64` the firmware tables offer S3, and the interactive boot prints the `cargo xtask wake` command that wakes the guest. On riscv64 the machine boots on its own device tree with the node that has OpenSBI offer System Suspend, and an interrupt the guest armed, such as the RTC's alarm, wakes it
+
       --icount
           Count instructions: run the machine on single-threaded TCG with QEMU's `-icount shift=0,sleep=on,align=off`, so the guest's clock and cycle counters advance one tick per retired instruction while a vCPU runs, the measure `bench-check --mode icount` compares, which repeats for a one-CPU window that does not idle and that no interrupt or other thread enters, unless its cost depends on the order of earlier host-timed events (docs/testing.md § Benchmarks), and follow the host's time while every vCPU idles, so a device completion ends an idle as it would on hardware. Always TCG; on `x86_64` the CPU model drops x2APIC, whose timer QEMU's icount cannot serve, so the kernel runs its xAPIC paths
 
@@ -451,6 +458,28 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+=== xtask wake -h
+Wake the sleeping guest of an interactive `run --suspend`, over the socket that launch prints. `x86_64` only: QEMU's riscv64 machine wakes on an interrupt its guest armed, never on a request of the host's
+
+Usage: xtask wake [OPTIONS] <SOCKET>
+
+Arguments:
+  <SOCKET>  The QMP socket `run --suspend` printed
+
+Options:
+      --timeout <SECONDS>  Seconds to wait for the guest to be asleep [default: 10]
+  -h, --help               Print help
+=== xtask wake --help
+Wake the sleeping guest of an interactive `run --suspend`, over the socket that launch prints. `x86_64` only: QEMU's riscv64 machine wakes on an interrupt its guest armed, never on a request of the host's
+
+Usage: xtask wake [OPTIONS] <SOCKET>
+
+Arguments:
+  <SOCKET>  The QMP socket `run --suspend` printed
+
+Options:
+      --timeout <SECONDS>  Seconds to wait for the guest to be asleep [default: 10]
+  -h, --help               Print help
 === xtask clean -h
 Remove the sysroot, the symbols store and the disk images (and with `--all` cargo's target/)
 
@@ -2030,6 +2059,7 @@ Usage: xtask help [COMMAND]
 Commands:
   build           Build Seraph components and populate the sysroot
   run             Boot Seraph under QEMU against the populated sysroot (run `cargo xtask build` first): one interactive boot, or with `--runs N` N unattended boots, each classified by its log
+  wake            Wake the sleeping guest of an interactive `run --suspend`, over the socket that launch prints. `x86_64` only: QEMU's riscv64 machine wakes on an interrupt its guest armed, never on a request of the host's
   clean           Remove the sysroot, the symbols store and the disk images (and with `--all` cargo's target/)
   test            Run Seraph's tests: without a case, check formatting and lint the test code (and over the whole workspace the host crates, as `build` does), then run the unit tests on the host and, built for riscv64, under QEMU's user-mode emulator; with a CASE, boot the current sysroot for that host-driven QEMU case; with `--cell`, run every case a CI validate cell runs (see xtask/README.md)
   crypto-vectors  Regenerate the reference vectors of shared/crypto/testkit with OpenSSL, or with `--check` fail unless they regenerate identically

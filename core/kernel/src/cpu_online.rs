@@ -63,6 +63,33 @@ fn release_offline_from(online: &AtomicCpuMask, pending: &AtomicCpuMask)
 #[cfg(not(test))]
 pub use live::{enter, init_storage, is_online, leave, release_offline};
 
+#[cfg(test)]
+pub use host::is_online;
+
+/// The set a host test sees: every CPU, but for those the test took out.
+#[cfg(test)]
+pub mod host
+{
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+
+    std::thread_local! {
+        static STOPPED: RefCell<HashSet<usize>> = RefCell::default();
+    }
+
+    /// Whether `cpu` is online in the running test.
+    pub fn is_online(cpu: usize) -> bool
+    {
+        STOPPED.with_borrow(|stopped| !stopped.contains(&cpu))
+    }
+
+    /// Take `cpus` out of the set for the rest of the running test.
+    pub fn stop(cpus: &[usize])
+    {
+        STOPPED.with_borrow_mut(|stopped| stopped.extend(cpus));
+    }
+}
+
 #[cfg(not(test))]
 mod live
 {

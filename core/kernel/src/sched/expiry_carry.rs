@@ -97,6 +97,19 @@ impl<E: CarryLink> CarryQueue<E>
         self.len
     }
 
+    /// Whether nothing is queued.
+    #[cfg_attr(
+        test,
+        expect(
+            dead_code,
+            reason = "the idle loop's stop test, its one caller, is kernel-only"
+        )
+    )]
+    pub const fn is_empty(&self) -> bool
+    {
+        self.len == 0
+    }
+
     /// Append `e` at the tail.
     ///
     /// # Safety

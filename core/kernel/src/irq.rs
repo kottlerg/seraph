@@ -1838,17 +1838,21 @@ fn first_eligible_cpu(
 }
 
 /// The CPU a source being routed or minted is delivered to: the boot CPUs in turn
-/// (round-robin over the logical indices), skipping those `eligible` refuses,
+/// (round-robin over the logical indices), skipping those that are stopped
+/// (`cpu_stop`) or that `eligible` refuses,
 /// so device interrupts spread over the CPUs rather than all landing on one.
 /// Called by the controllers' `route_device_irq` and `alloc_message_target`,
 /// under the routing lock.
-/// Returns `None` when `eligible` accepts no CPU.
+/// Returns `None` when `eligible` accepts no online CPU.
 #[cfg(not(test))]
 pub fn next_target_cpu(eligible: impl Fn(usize) -> bool) -> Option<usize>
 {
     let cpu_count = crate::sched::CPU_COUNT.load(Ordering::Relaxed) as usize;
     let start = NEXT_TARGET_CPU.load(Ordering::Relaxed) as usize;
-    let cpu = first_eligible_cpu(start, cpu_count.max(1), eligible)?;
+    // A stopped CPU would lose the source's interrupts until it starts again.
+    let cpu = first_eligible_cpu(start, cpu_count.max(1), |cpu| {
+        crate::cpu_online::is_online(cpu) && eligible(cpu)
+    })?;
     #[expect(
         clippy::cast_possible_truncation,
         reason = "the successor is below the CPU count, which fits u32"
@@ -1899,6 +1903,37 @@ pub unsafe fn dispatch_device_irq(entry: &SlotEntry)
     // kernel's lifetime. Every slot is routed or minted after `init_table`
     // published the gates, so an entry that names a source always finds one.
     unsafe { dispatch(&Hardware, gate(cpu), entry, route_of, &signal_one) };
+}
+
+/// Deliver once, through each occupied slot of `row`, what its interrupt would
+/// have: called by a CPU that starts after a stop (`cpu_stop`), whose controller
+/// lost every interrupt raised for it since it halted. A line is masked until its
+/// receivers acknowledge it, as at any delivery, and its acknowledgement at the
+/// controller also frees one the CPU accepted before its halt and never served.
+/// A receiver can be signalled with nothing raised, which the interrupt contract
+/// allows (docs/device-management.md § Interrupt Delivery).
+///
+/// # Safety
+/// `row` holds the executing CPU's slots; the CPU serves no interrupt, holds no
+/// lock and cannot migrate.
+#[cfg(not(test))]
+pub unsafe fn redeliver(row: &[SlotEntry])
+{
+    let gate = gate(crate::arch::current::cpu::current_cpu() as usize);
+    // SAFETY: as for dispatch_device_irq's.
+    let signal_one = |notification| unsafe { signal(notification) };
+    for entry in row.iter().filter(|entry| !entry.is_free())
+    {
+        // SAFETY: ring 0 / S-mode; restored below. One section for each slot, so
+        // a full row does not hold the tick off.
+        let saved = unsafe { crate::arch::current::cpu::save_and_disable_interrupts() };
+        // SAFETY: interrupts are disabled; this is the executing CPU's gate and
+        // `entry` a slot of its row (contract), and `route_of` is
+        // dispatch_device_irq's.
+        unsafe { dispatch(&Hardware, gate, entry, route_of, &signal_one) };
+        // SAFETY: `saved` is this CPU's, from the save above.
+        unsafe { crate::arch::current::cpu::restore_interrupts(saved) };
+    }
 }
 
 /// One delivery through `entry` under `gate` ([`deliver`]), acknowledged at the

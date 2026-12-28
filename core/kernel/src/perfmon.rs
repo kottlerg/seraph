@@ -188,6 +188,23 @@ pub unsafe fn arm_this_cpu(boot: bool)
     crate::sched::hardlockup::log_arming(boot, crate::arch::current::cpu::current_cpu(), armed);
 }
 
+/// Disarm this CPU's hardlockup detector, armed or not, as the CPU stops
+/// (`cpu_stop`): its counter counts on in a halt and would report the stop.
+/// [`arm_this_cpu`] arms it again.
+///
+/// # Safety
+/// Ring 0 or S-mode on this CPU with interrupts disabled, after
+/// [`arm_this_cpu`].
+#[cfg(not(test))]
+pub unsafe fn disarm_this_cpu()
+{
+    // SAFETY: the per-CPU pointer is installed and interrupts are disabled
+    // (contract).
+    let pmu = unsafe { this_cpu_pmu() };
+    // SAFETY: the caller's contract is the callee's.
+    unsafe { crate::arch::current::pmu::disarm_hardlockup(&pmu.arch) };
+}
+
 /// This CPU's counters, [`Info::NONE`] for none.
 ///
 /// # Safety

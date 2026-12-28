@@ -1627,6 +1627,13 @@ pub unsafe fn init_bsp_local()
 #[cfg(test)]
 pub unsafe fn init_bsp_local() {}
 
+/// CPU `cpu`'s device-interrupt slots, for `irq::redeliver`.
+#[cfg(not(test))]
+pub fn device_slots(cpu: usize) -> &'static [crate::irq::SlotEntry]
+{
+    super::aia::slots_of(cpu)
+}
+
 /// Initialise supervisor trap infrastructure for an AP hart.
 ///
 /// Called from `kernel_entry_ap` on each secondary hart. Mirrors the
@@ -1694,6 +1701,10 @@ pub unsafe fn init_ap()
     // SAFETY: this hart in S-mode with SIE clear (above); the EID rows were
     // allocated in Phase 4, before any AP started.
     unsafe { super::aia::init_hart(current_hart()) };
+
+    // A stopped hart takes no remote `fence.i`, so its next start drops what it
+    // fetched before.
+    super::cpu::fence_i();
 }
 
 /// No-op stub for host tests.

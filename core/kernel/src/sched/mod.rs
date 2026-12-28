@@ -403,6 +403,10 @@ pub unsafe fn cpu_shadow_pages(cpu: usize) -> u64
 /// by the scheduler, the IPI paths, and `SYS_SYSTEM_INFO(CpuCount)`.
 pub static CPU_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
+/// The period of every CPU's scheduler tick, in microseconds.
+#[cfg(not(test))]
+pub const TICK_PERIOD_US: u64 = 1_000;
+
 // ── Softlockup watchdog ──────────────────────────────────────────────────────
 //
 // Detects "every CPU stalled in kernel mode" and dumps per-CPU TCB state.
@@ -1498,9 +1502,11 @@ fn watchdog_tick_and_check()
         &mut sweep,
         &mut last_idle,
         cpu_count,
+        // The threads a stopped CPU queues wait for its start, not for a
+        // dispatch it missed.
         // SAFETY: the window holds only CPUs below cpu_count, which is
         // CPU_COUNT.
-        |cpu| unsafe { cpu_has_no_work(cpu) },
+        |cpu| !crate::cpu_online::is_online(cpu) || unsafe { cpu_has_no_work(cpu) },
         |cpu| last_non_idle_tick(cpu).map(|slot| slot.load(core::sync::atomic::Ordering::Relaxed)),
     );
     WATCHDOG_LAST_IDLE_TICK.store(last_idle, core::sync::atomic::Ordering::Relaxed);
@@ -3911,8 +3917,9 @@ fn idle_thread_entry(_cpu_id: u64) -> !
 
             let cpu = crate::arch::current::cpu::current_cpu() as usize;
             // Not when a wake left this CPU a thread: it runs at once, and
-            // the tick has the duties while it does.
-            let duties = if idle_sched.has_runnable()
+            // the tick has the duties while it does. A CPU asked to stop runs
+            // none, so its passes do them.
+            let duties = if idle_sched.dispatches_thread()
             {
                 IdleDuties::Left
             }
@@ -3954,6 +3961,18 @@ fn idle_thread_entry(_cpu_id: u64) -> !
                 if monitored
                 {
                     wake.end_poll();
+                }
+                // A stop request reads as work, so a loop with none tests for
+                // it at no cost. The CPU stops here, where it holds nothing
+                // another CPU waits for and has done its duties, or on a later
+                // pass.
+                if duties == IdleDuties::Done
+                    && idle_sched.stop_requested()
+                    && !holds_against_stop(cpu)
+                {
+                    // SAFETY: the idle thread, holding no lock, interrupts
+                    // disabled (step 1), with nothing held against the stop.
+                    unsafe { crate::cpu_stop::stop_this_cpu(cpu) };
                 }
                 // SAFETY: paired with the `disable_interrupts` above.
                 unsafe {
@@ -4745,16 +4764,107 @@ pub unsafe fn init(_cpu_count: u32) -> u32
 
 // ── AP entry and helpers ──────────────────────────────────────────────────────
 
+/// Ask CPU `cpu` to stop at its idle loop (`cpu_stop`): its running thread
+/// leaves it at its next return to user mode, and the threads it queues wait for
+/// its next start or the request's end ([`end_stop_request`]).
+///
+/// # Safety
+/// `cpu` is an online CPU below `CPU_COUNT` other than this one, and no
+/// scheduler lock is held.
+#[cfg(not(test))]
+pub(crate) unsafe fn request_stop(cpu: usize)
+{
+    // SAFETY: cpu is below CPU_COUNT (contract).
+    let sched = unsafe { scheduler_for(cpu) };
+    // SAFETY: no scheduler lock is held (contract); paired with the unlock.
+    let saved = unsafe { sched.lock.lock_raw() };
+    // SAFETY: the lock is held.
+    unsafe { sched.request_stop() };
+    // SAFETY: paired with the lock_raw above.
+    unsafe { sched.lock.unlock_raw(saved) };
+    // SAFETY: cpu is online (contract).
+    unsafe { wake_idle_cpu(cpu) };
+}
+
+/// End CPU `cpu`'s stop request ([`request_stop`]), before it starts again or
+/// when it did not stop. An idle CPU needs no wake for it: with the request, its
+/// loop does not halt.
+///
+/// # Safety
+/// `cpu` is below `CPU_COUNT`, and no scheduler lock is held.
+#[cfg(not(test))]
+pub(crate) unsafe fn end_stop_request(cpu: usize)
+{
+    // SAFETY: cpu is below CPU_COUNT (contract).
+    let sched = unsafe { scheduler_for(cpu) };
+    // SAFETY: no scheduler lock is held (contract); paired with the unlock.
+    let saved = unsafe { sched.lock.lock_raw() };
+    // SAFETY: the lock is held.
+    unsafe { sched.end_stop_request() };
+    // SAFETY: paired with the lock_raw above.
+    unsafe { sched.lock.unlock_raw(saved) };
+}
+
+/// Whether this CPU, `cpu`, holds something only it gives back: a timer expiry
+/// it carries, whose thread's teardown waits for it and its next ticks end, or a
+/// watchdog dump it is to continue, whose print turn others wait for and the idle
+/// loop's passes end ([`idle_duties`]).
+///
+/// Called by the idle loop with interrupts disabled, which keeps the tick, the
+/// carry queue's one user, out.
+#[cfg(not(test))]
+fn holds_against_stop(cpu: usize) -> bool
+{
+    // SAFETY: cpu is this CPU, below CPU_COUNT, whose idle loop runs after
+    // init_per_cpu_storage.
+    let list = unsafe { sleep_list_for(cpu) };
+    // SAFETY: only this CPU's tick reaches the queue, and interrupts are
+    // disabled (above).
+    let carry = unsafe { &*list.carry.get() };
+    !carry.is_empty() || dump_owed_here(cpu)
+}
+
+/// Take this CPU, `cpu`, which is about to stop, out of what other CPUs and its
+/// own later ticks read of it: no heartbeat to go silent (0 is a CPU that has
+/// not ticked yet), no tick due, and no place in the idle-CPU set.
+///
+/// # Safety
+/// The idle thread of `cpu`, with interrupts disabled and its timer stopped.
+#[cfg(not(test))]
+pub(crate) unsafe fn quiesce_for_stop(cpu: usize)
+{
+    this_cpu_diag()
+        .tick_heartbeat
+        .store(0, core::sync::atomic::Ordering::Relaxed);
+    late_tick::forget_due();
+    // SAFETY: this CPU's per-CPU pointer is installed (its idle thread runs).
+    let sched = unsafe { crate::percpu::current_scheduler() };
+    if sched.leaves_idle_set()
+    {
+        idle_cpu_set().leave(cpu);
+    }
+}
+
+/// Record that this CPU makes progress, for the all-idle softlockup detector: a
+/// caller that keeps it for seconds without a dispatch while every other CPU is
+/// stopped (`cpu_stop`).
+#[cfg(not(test))]
+pub(crate) fn note_progress()
+{
+    watchdog_mark_non_idle(crate::arch::current::cpu::current_cpu() as usize);
+}
+
 /// Enter the idle loop for an AP (Application Processor).
 ///
 /// Called from `kernel_entry_ap` after per-CPU hardware initialisation is
-/// complete. The AP has an empty run queue at this point; it idles until
+/// complete. At the first start the AP's run queue is empty; after a stop it can
+/// hold threads, which the loop dispatches. It idles until
 /// `enqueue_and_wake` places work on this CPU and wakes it (`wake_idle_cpu`).
 ///
 /// This function never returns.
 ///
 /// # Safety
-/// Must be called exactly once per AP, from the AP being initialised and on
+/// Must be called exactly once in each start, from the AP being started and on
 /// that AP's idle kernel stack, with `cpu_id` its logical index, after
 /// per-CPU GDT, IDT, LAPIC, and SYSCALL have been set up: the idle loop runs
 /// as the idle TCB `sched::init` built for `cpu_id`.
@@ -7496,10 +7606,10 @@ enum PullOutcome
 /// Whether a thread may be placed on, or pushed to, `cpu` in a boot of
 /// `cpu_count` CPUs: the one test every such choice asks, a wake's placement
 /// ([`place_wake`]), the RT push ([`rt_push_target`]) and the idle push
-/// ([`try_push_to_idle`]).
-const fn takes_threads(cpu: usize, cpu_count: usize) -> bool
+/// ([`try_push_to_idle`]). A stopped CPU (`cpu_stop`) takes none.
+fn takes_threads(cpu: usize, cpu_count: usize) -> bool
 {
-    cpu < cpu_count
+    cpu < cpu_count && crate::cpu_online::is_online(cpu)
 }
 
 /// The CPU after `cpu` in index order, wrapping to 0 after the last of
@@ -7805,6 +7915,12 @@ unsafe fn pull_under_cpu_locks(src_cpu: usize, dst_cpu: usize, rule: PullRule) -
     let dst_ptr = unsafe { scheduler_ptr(dst_cpu) };
     // SAFETY: as for src.
     let dst = unsafe { &*dst_ptr };
+    // Exact under the destination's lock, where the request is made: a CPU
+    // asked to stop would keep the thread until it starts again.
+    if dst.stop_requested()
+    {
+        return PullOutcome::Deferred;
+    }
     // A destination with no work runs the thread it takes at once, so it may
     // take a passed thread, after every other (run_queue::FrontSegment::Last);
     // read under the destination's lock, held.
@@ -13645,6 +13761,34 @@ mod rt_push_tests
             }
         }
         None
+    }
+
+    // Defect caught: a push to a stopped CPU, which strands the thread there.
+    #[test]
+    fn an_rt_push_and_every_placement_skip_a_stopped_cpu()
+    {
+        crate::cpu_online::host::stop(&[2]);
+        assert!(super::takes_threads(1, 4));
+        assert!(!super::takes_threads(2, 4));
+        assert!(!super::takes_threads(4, 4));
+        let level = syscall::PRIORITY_MAX;
+        let target = |stopped_load: u32| {
+            rt_push_target(
+                0,
+                4,
+                1,
+                level,
+                |_| 0,
+                |cpu| if cpu == 2 { stopped_load } else { 1 },
+                |_| 0,
+                |_| false,
+            )
+            .target
+        };
+        assert!(
+            matches!(target(0), Some(1 | 3)),
+            "the least loaded is stopped"
+        );
     }
 
     // Defect caught: a scan that reads more than CPU_SCAN_WINDOW CPUs, so a

@@ -36,7 +36,6 @@
 
 #[cfg(not(test))]
 use core::panic::PanicInfo;
-#[cfg(not(test))]
 
 // ── Linker script ─────────────────────────────────────────────────────────────
 
@@ -95,6 +94,7 @@ mod cap;
 mod console;
 mod cpu_mask;
 mod cpu_online;
+mod cpu_stop;
 mod entropy;
 mod framebuffer;
 mod ipc;
@@ -800,7 +800,7 @@ unsafe fn kernel_entry_post_rebase(
     // SAFETY: IDT/GDT/interrupts initialized above; percpu initialized;
     // called once during boot with all prerequisites met.
     unsafe {
-        arch::current::timer::init(1_000);
+        arch::current::timer::init(sched::TICK_PERIOD_US);
     }
     // Arm the BSP's hardlockup detector now that its timer runs: the x86-64
     // overflow period is set at the TSC rate `timer::init` took.
@@ -2120,7 +2120,7 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     // SAFETY: local APIC/interrupt delivery initialized above; timer IRQ
     // handler registered (Phase 5, BSP); per-CPU timer configuration.
     unsafe {
-        arch::current::timer::init_ap(1_000);
+        arch::current::timer::init_ap(sched::TICK_PERIOD_US);
     }
     ap_step::record(ap_step::Step::Timer);
 
@@ -2180,6 +2180,17 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     cpu_online::enter(cpu_id as usize);
     // SAFETY: ring 0 / S-mode on this AP, after its tags were enabled above.
     unsafe { arch::current::paging::flush_all_contexts() };
+
+    // An interrupt raised for this CPU while it was stopped is lost, so each of
+    // its sources is delivered once more.
+    if ap_start::is_restart()
+    {
+        // SAFETY: this AP's own slots, on its idle stack with no lock held, its
+        // interrupt controller initialised above.
+        unsafe {
+            irq::redeliver(arch::current::interrupts::device_slots(cpu_id as usize));
+        }
+    }
 
     // 8. Enter idle loop (never returns).
     // SAFETY: once, on this AP and its idle stack (installed by the trampoline),

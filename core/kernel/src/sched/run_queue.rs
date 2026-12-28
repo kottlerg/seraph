@@ -53,12 +53,18 @@ const FAIR_QUEUE: usize = 1;
 /// [`RT_PRIORITY_MIN`] to the reserved top level.
 const NUM_RUN_QUEUES: usize = FAIR_QUEUE + 1 + (NUM_PRIORITY_LEVELS - RT_PRIORITY_MIN as usize);
 
-// `non_empty` holds one bit per run queue in a `u32`.
-const _: () = assert!(NUM_RUN_QUEUES <= u32::BITS as usize);
+/// The `non_empty` bit of a stop request ([`PerCpuScheduler::request_stop`]): the
+/// bit of a queue no level has, above every run queue. So it outranks every
+/// thread, and the dispatch that finds it takes the idle thread, with no test
+/// of its own on either path.
+const STOP_QUEUE: usize = u32::BITS as usize - 1;
+
+// `non_empty` holds one bit per run queue in a `u32`, and the stop request's.
+const _: () = assert!(NUM_RUN_QUEUES <= STOP_QUEUE);
 
 /// The `non_empty` bits of every run queue but [`IDLE_QUEUE`]: a set bit is a
 /// queued thread other than the idle thread.
-const QUEUED_THREAD_MASK: u32 = !(1 << IDLE_QUEUE);
+const QUEUED_THREAD_MASK: u32 = !((1 << IDLE_QUEUE) | (1 << STOP_QUEUE));
 
 /// The `tick_backlog` value of a tick that found no backlog: odd, where every
 /// episode [`PerCpuScheduler::backlog`] returns is even.
@@ -232,10 +238,12 @@ impl CpuRanks
 {
     /// The ranks of a CPU whose running thread was dispatched at
     /// `current_level` and whose `non_empty` mask is `non_empty`. The
-    /// idle queue's bit counts for nothing: it links only the idle thread.
+    /// idle queue's bit counts for nothing: it links only the idle thread. A
+    /// stop request's ranks above every level, so no thread outranks a CPU that
+    /// is to stop.
     pub const fn of(current_level: u8, non_empty: u32) -> Self
     {
-        let queued = non_empty & QUEUED_THREAD_MASK;
+        let queued = non_empty & !(1 << IDLE_QUEUE);
         Self {
             running: level_rank(current_level),
             queued: if queued == 0 { 0 } else { queued.ilog2() },
@@ -2296,12 +2304,54 @@ impl PerCpuScheduler
         true
     }
 
-    /// Heal a `non_empty` bit set for queue `q` while the queue is empty, a
-    /// desynchronised state [`dequeue_highest`](Self::dequeue_highest) finds,
-    /// and return the idle thread.
-    #[cold]
-    fn heal_stale_bit(&self, q: usize) -> *mut ThreadControlBlock
+    /// Ask this CPU to stop (`cpu_stop`): from here its dispatches take the idle
+    /// thread, whatever is queued, the running thread is outranked, and no
+    /// push lands here. The caller wakes the CPU after it drops `lock`.
+    ///
+    /// # Safety
+    /// The caller holds `lock`.
+    pub unsafe fn request_stop(&self)
     {
+        // Release, as a link's: `has_runnable`'s Acquire reads it.
+        self.non_empty.fetch_or(1 << STOP_QUEUE, Ordering::Release);
+        self.post_preempt();
+    }
+
+    /// End a stop request ([`request_stop`](Self::request_stop)): the CPU
+    /// dispatches its queued threads again.
+    ///
+    /// # Safety
+    /// The caller holds `lock`.
+    pub unsafe fn end_stop_request(&self)
+    {
+        self.non_empty
+            .fetch_and(!(1 << STOP_QUEUE), Ordering::Release);
+    }
+
+    /// Whether this CPU is asked to stop, or stopped so. Lockless and Relaxed,
+    /// exact under `lock`.
+    pub fn stop_requested(&self) -> bool
+    {
+        self.non_empty.load(Ordering::Relaxed) & (1 << STOP_QUEUE) != 0
+    }
+
+    /// The dispatch of a `non_empty` bit `q` whose queue gives no thread: the
+    /// idle thread, for a stop request ([`STOP_QUEUE`]), which stays set, and for
+    /// a bit left set while its queue is empty, a desynchronised state
+    /// that this heals.
+    ///
+    /// # Safety
+    /// As for [`dequeue_highest`](Self::dequeue_highest).
+    #[cold]
+    unsafe fn idle_for_bit(&self, q: usize) -> *mut ThreadControlBlock
+    {
+        if q == STOP_QUEUE
+        {
+            // SAFETY: the caller holds `lock` (contract). The idle thread is on
+            // its queue when this CPU left it for another thread.
+            unsafe { self.remove_from_queue(self.idle(), IDLE_PRIORITY) };
+            return self.idle();
+        }
         // Invariant: the `non_empty` bit is set iff the queue is non-empty.
         // If desynchronised, heal the stale bit and fall back to idle rather
         // than panicking the whole kernel.
@@ -2348,7 +2398,8 @@ impl PerCpuScheduler
         let Some(queue) = queues.get_mut(q)
         else
         {
-            return self.heal_stale_bit(q);
+            // SAFETY: the caller's contract is idle_for_bit's.
+            return unsafe { self.idle_for_bit(q) };
         };
         // With a thread of the fair queue behind its passes, the dispatch from
         // that queue decides between the tail and the head, out of line. With
@@ -2364,7 +2415,8 @@ impl PerCpuScheduler
         let Some(tcb) = queue.dequeue()
         else
         {
-            return self.heal_stale_bit(q);
+            // SAFETY: the caller's contract is idle_for_bit's.
+            return unsafe { self.idle_for_bit(q) };
         };
         // The taken thread's level, recorded under this lock for a tail link's
         // due point (see the `current_level` field): the level the fair queue
@@ -2452,7 +2504,8 @@ impl PerCpuScheduler
         let Some(queue) = queues.get_mut(FAIR_QUEUE)
         else
         {
-            return self.heal_stale_bit(FAIR_QUEUE);
+            // SAFETY: the caller's contract is idle_for_bit's.
+            return unsafe { self.idle_for_bit(FAIR_QUEUE) };
         };
         let clock = self.fair_clock.load(Ordering::Relaxed);
         let part = if queue.front.is_none() || queue.at_tail.due(clock)
@@ -2475,7 +2528,8 @@ impl PerCpuScheduler
         let Some(tcb) = taken
         else
         {
-            return self.heal_stale_bit(FAIR_QUEUE);
+            // SAFETY: the caller's contract is idle_for_bit's.
+            return unsafe { self.idle_for_bit(FAIR_QUEUE) };
         };
         let level = queue.uncount(tcb);
         self.current_level.store(level, Ordering::Relaxed);
@@ -2861,6 +2915,16 @@ impl PerCpuScheduler
     pub fn has_runnable(&self) -> bool
     {
         self.non_empty.load(Ordering::Acquire) != 0
+    }
+
+    /// Whether this CPU's next dispatch takes a queued thread: one is, and no stop
+    /// is requested ([`request_stop`](Self::request_stop)). Lockless and Relaxed,
+    /// a snapshot for the idle loop's duties, which its last check
+    /// ([`has_runnable`](Self::has_runnable)) follows.
+    pub fn dispatches_thread(&self) -> bool
+    {
+        let queued = self.non_empty.load(Ordering::Relaxed);
+        queued != 0 && queued & (1 << STOP_QUEUE) == 0
     }
 
     /// Diagnostic: snapshot of the per-run-queue `non_empty` bitmask (bit 0 the
@@ -4151,6 +4215,78 @@ mod tests
         let idle = &raw mut *idle_tcb;
         sched.set_idle(idle);
         assert_eq!(deq(&sched), idle);
+    }
+
+    // Defects caught: a dispatch that runs a queued thread, or a pass, on a CPU
+    // asked to stop, or that ends the request.
+    #[test]
+    fn a_stop_request_dispatches_the_idle_thread_until_it_ends()
+    {
+        let sched = PerCpuScheduler::new();
+        let mut idle_tcb = make_tcb();
+        let idle = &raw mut *idle_tcb;
+        let mut fair = make_tcb();
+        let mut rt = make_tcb();
+        let (fair, rt) = (&raw mut *fair, &raw mut *rt);
+        sched.set_idle(idle);
+        assert!(enq(&sched, idle, IDLE_PRIORITY));
+        assert!(enq(&sched, fair, 5));
+        assert!(enq(&sched, rt, syscall::PRIORITY_MAX));
+
+        // SAFETY: single-threaded test, so nothing contends for the queues.
+        unsafe { sched.request_stop() };
+        assert!(sched.stop_requested());
+        assert_eq!(deq(&sched), idle, "from its queue");
+        assert_eq!(deq(&sched), idle, "with the idle queue empty");
+        assert!(sched.stop_requested());
+        assert!(sched.has_runnable(), "the idle loop does not halt");
+        assert!(sched.has_queued_thread());
+
+        // SAFETY: as above.
+        unsafe { sched.end_stop_request() };
+        assert!(!sched.stop_requested());
+        assert_eq!(deq(&sched), rt);
+        assert_eq!(deq(&sched), fair);
+        assert_eq!(deq(&sched), idle);
+        assert!(!sched.has_runnable());
+    }
+
+    // Defects caught: a running thread, of any level, that keeps a CPU asked to
+    // stop, a push that lands there, or a request that reads as a queued thread.
+    #[test]
+    fn a_stop_request_outranks_every_level_and_is_no_queued_thread()
+    {
+        for level in [IDLE_PRIORITY, syscall::PRIORITY_MIN, syscall::PRIORITY_MAX]
+        {
+            let sched = PerCpuScheduler::new();
+            sched.set_current_level(level);
+            assert!(!sched.outranked());
+            // SAFETY: single-threaded test, so nothing contends for the queues.
+            unsafe { sched.request_stop() };
+            assert!(sched.outranked(), "level {level}");
+            assert!(sched.ranks().effective() > level_rank(syscall::PRIORITY_MAX));
+            assert!(!sched.has_queued_thread());
+            assert_eq!(sched.waiting_rt(), 0);
+        }
+    }
+
+    // The defect caught: a CPU asked to stop leaves its idle duties for a thread
+    // that no dispatch takes, so a watchdog dump it carries, which holds the
+    // stop off, never goes on.
+    #[test]
+    fn a_stop_request_leaves_no_thread_to_dispatch()
+    {
+        let sched = PerCpuScheduler::new();
+        let mut a = make_tcb();
+        assert!(!sched.dispatches_thread());
+        assert!(enq(&sched, &raw mut *a, 5));
+        assert!(sched.dispatches_thread());
+        // SAFETY: single-threaded test, so nothing contends for the queues.
+        unsafe { sched.request_stop() };
+        assert!(sched.has_runnable() && !sched.dispatches_thread());
+        // SAFETY: as above.
+        unsafe { sched.end_stop_request() };
+        assert!(sched.dispatches_thread());
     }
 
     #[test]

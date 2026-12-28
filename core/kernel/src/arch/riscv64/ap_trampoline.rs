@@ -79,6 +79,14 @@ const SBI_EXT_HSM: u64 = 0x0048_534D;
 /// SBI HSM `hart_start` function ID (FID 0).
 const SBI_FID_HART_START: u64 = 0;
 
+/// SBI HSM `hart_stop` function ID (FID 1).
+const SBI_FID_HART_STOP: u64 = 1;
+
+/// The state [`firmware_start_status`] gives a stopped hart (SBI HSM
+/// `STOPPED`).
+#[cfg(not(test))]
+pub const FIRMWARE_STOPPED: u64 = 1;
+
 /// SBI HSM `hart_get_status` function ID (FID 2).
 const SBI_FID_HART_GET_STATUS: u64 = 2;
 
@@ -227,6 +235,21 @@ pub unsafe fn start_ap(
 
     // SAFETY: trampoline_pa is identity-mapped RWX; params_pa is in the same page.
     unsafe { sbi_hart_start(u64::from(hart_id), trampoline_pa, params_pa) }
+}
+
+/// Return this hart to the firmware until its next start (SBI HSM
+/// `hart_stop`), which enters the trampoline again. Returns only when the
+/// firmware refuses, with the hart as it was.
+///
+/// # Safety
+/// S-mode with interrupts disabled, as the SBI specification asks, on a hart
+/// that nothing waits for (`cpu_stop`).
+#[cfg(not(test))]
+pub unsafe fn halt_until_start()
+{
+    // SAFETY: HSM hart_stop takes no argument and names no address; interrupts
+    // are disabled (contract). On success it does not return.
+    let _ = unsafe { super::sbi::sbi_call(SBI_EXT_HSM, SBI_FID_HART_STOP, 0, 0, 0) };
 }
 
 /// The firmware's state of a hart the boot CPU started, for its report of an

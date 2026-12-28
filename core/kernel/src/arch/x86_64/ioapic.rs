@@ -437,6 +437,13 @@ pub fn slot_of(cpu: usize, vector: u8) -> Option<&'static SlotEntry>
     vector_row(cpu)?.slots.get(index_of(vector)?)
 }
 
+/// CPU `cpu`'s device-vector slots, empty when it has none.
+#[cfg(not(test))]
+pub fn slots_of(cpu: usize) -> &'static [SlotEntry]
+{
+    vector_row(cpu).map_or(&[], |row| &row.slots)
+}
+
 /// The slot entry of device vector `vector` on the executing CPU, or `None` for a vector
 /// outside the device range. Read in interrupt context (`idt::irq_dispatch`), which passes
 /// it to `irq::dispatch_device_irq`: an interrupt latched before its vector was released

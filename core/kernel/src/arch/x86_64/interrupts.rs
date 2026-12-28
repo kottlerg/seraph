@@ -791,6 +791,13 @@ pub unsafe fn start_ap(target_apic_id: u32, trampoline_phys: u64)
     }
 }
 
+/// CPU `cpu`'s device-interrupt slots, for `irq::redeliver`.
+#[cfg(not(test))]
+pub fn device_slots(cpu: usize) -> &'static [crate::irq::SlotEntry]
+{
+    super::ioapic::slots_of(cpu)
+}
+
 /// Initialise the local APIC for an AP.
 ///
 /// Software-enables the LAPIC and masks all LVT entries.

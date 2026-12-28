@@ -3248,6 +3248,7 @@ pub unsafe fn release_freed(freed: FreedRef)
 ///   the caller runs where an [`interrupt_window`] may open (the
 ///   preconditions `dealloc_object` states).
 #[cfg(not(test))]
+#[inline]
 pub unsafe fn release_ref(obj: NonNull<KernelObjectHeader>)
 {
     // SAFETY: the caller owns an outstanding reference on obj (contract).
@@ -3322,9 +3323,14 @@ impl LastRef
     /// a capability slot references one, so it is the first of its cascade,
     /// never past the limit.
     ///
+    /// Out of line, so that a syscall's release of its pin is a decrement and a
+    /// test in the caller's own code.
+    ///
     /// # Safety
     /// The context and lock preconditions of [`release_ref`].
     #[cfg(not(test))]
+    #[cold]
+    #[inline(never)]
     pub unsafe fn teardown(self)
     {
         let mut in_place = 0u32;

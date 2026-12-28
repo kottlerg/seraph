@@ -2191,6 +2191,24 @@ mod tests
         let group = (base + 29 * PAGE) & !(GROUP_BYTES - 1);
         let want: Vec<u64> = pages(group, Entries::GROUP_PAGES).collect();
         assert_eq!(accessed(&space, base, 64), want);
+        // The same harvest when a reported member alone holds the record of an
+        // access to its group: page 5's group has the unreported page, and page
+        // 20's the pages past the span.
+        assert!(!clear(&space, base, 64, WarmLargeLeaf::Keep));
+        for page in [5, 20]
+        {
+            space
+                .slot(0, base + page * PAGE)
+                .fetch_or(Entries::ACCESSED, Ordering::Relaxed);
+        }
+        space
+            .tables()
+            .clear_accessed(base, 24, &|va| va != unreported, WarmLargeLeaf::Keep);
+        let kept = if Entries::GROUP_PAGES > 1 { 32 } else { 0 };
+        assert_eq!(
+            accessed(&space, base, 64),
+            pages(base, kept).collect::<Vec<_>>()
+        );
     }
 
     // The defects caught: a large leaf cleared by a harvest that does not cover

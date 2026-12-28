@@ -698,7 +698,7 @@ goes through `release_ref`. When the reference was the last one:
 | the free of a capability that came in a message, or the source of a move | `LastRef::teardown` |
 | `release_ref`: a syscall's or a fault delivery's pin, a merge's consumed tail, a mapping record's address space, a replaced binding | `LastRef::teardown` |
 | a dying `CSpace`'s slots | in that `CSpace`'s teardown, by whoever runs it; an object of the types below whose capability had been sent to that `CSpace` goes to the reaper |
-| a thread bound to the `CSpace` or `AddressSpace` it frees, or stopped meanwhile by another teardown | the reaper goes on with it from the list ([§ Unfinished Deletes](#unfinished-deletes)); a thread that frees its own `Thread` object gives it to the queue (`defer_self_teardown`) |
+| a thread bound to the `CSpace` or `AddressSpace` it frees, or stopped meanwhile by another teardown | the reaper goes on with it from the list ([§ Unfinished Deletes](#unfinished-deletes)); a `Thread` object goes to the queue, freed by its own thread (`defer_self_teardown`) or by one that was stopped while it waited for the thread to leave its CPU |
 
 `LastRef::teardown` gives an object whose teardown is as long as its owner made it to the reaper
 whole: a `Thread` (its observers), a `CSpace`, an `AddressSpace`, an `EventQueue`, a `WaitSet`, and

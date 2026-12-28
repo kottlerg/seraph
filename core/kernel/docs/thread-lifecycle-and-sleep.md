@@ -370,7 +370,7 @@ the handler uses for the target's `state` write.
 | `sys_aspace_exit` (self) | `*` | `Exited` | running CPU = current CPU | `record_aspace_end` (the address space's terminal end, first end wins, under its `death_lock`, which also snapshots its observers when this end is the space's first), `exit_current(self, encode_exit_code(code))`, `post_death_notification`, `post_aspace_death_notification` to the snapshotted observers, then `schedule(Requeue::IfRunnable)`. A refusal means the thread was already torn down: an object-teardown stop recorded `EXIT_KILLED`, or a `dealloc_object(Thread)` committed `Exited`; the post still carries this path's own reason. |
 | arch fault handler (page fault, GP fault, etc.) | `*` | `Exited` | trapping CPU = current CPU | As for `sys_exit`, with reason `EXIT_FAULT_BASE + vector` (x86-64) or `EXIT_FAULT_BASE + cause` (riscv64), plus the address space's end record (`record_aspace_end`, which also snapshots its observers when the fault is the space's first end, so a later end posts none) before `exit_current`, so a reader that sees the thread `Exited` reads the space's end too, and a `post_aspace_death_notification` to the snapshotted observers after `post_death_notification`, before `schedule(Requeue::IfRunnable)`. Not on x86-64 `#DF`, `#MC`, or a hardware NMI that finds no watchdog backtrace request pending: those halt the trapping CPU whatever ring they interrupt and commit no transition. |
 | `sched::run_limit::terminate` (unhandled run-limit fault) | `*` | `Exited` | trapping CPU = current CPU | As for the arch fault handler row, with reason `EXIT_RUN_LIMIT` (`EXIT_FAULT_BASE + 0x100`), which names no vector or cause. |
-| `dealloc_object(Thread)` (caller ≠ tcb) | `*` | `Exited` | calling CPU (refcount → 0) | `commit_cancelling_park(tcb, None)`: cancels any park under its source's lock first, so the thread leaves every wait queue before the mark, then under `(*tcb).sched_lock` (outer) and its `resident_cpu`'s scheduler.lock writes `state = Exited` unless a park was made since (then, after an interrupt window, it cancels that one too), removes the run-queue link from that CPU's queue, releases both. After release: unconditionally spins until `resident_cpu`'s `sched.current` is not `tcb`, then unconditionally on `tcb.context_saved == 1`, then the server-side reply claim and the reply-bound client wake, sleep-list removal, source-IPC unlink, fault-handler release, wake-in-flight gate and expiry-pin wait, registry unlink, and free. See Drain Protocol below. |
+| `dealloc_object(Thread)` (caller ≠ tcb) | `*` | `Exited` | calling CPU (refcount → 0) | `commit_cancelling_park(tcb, None)`: cancels any park under its source's lock first, so the thread leaves every wait queue before the mark, then under `(*tcb).sched_lock` (outer) and its `resident_cpu`'s scheduler.lock writes `state = Exited` unless a park was made since (then, after an interrupt window, it cancels that one too), removes the run-queue link from that CPU's queue, releases both. After release: unconditionally spins until `resident_cpu`'s `sched.current` is not `tcb`, then unconditionally on `tcb.context_saved == 1`, then (a caller stopped by another teardown in the first spin gives the object to the reaper instead, which makes the whole protocol again) the server-side reply claim and the reply-bound client wake, sleep-list removal, source-IPC unlink, fault-handler release, wake-in-flight gate and expiry-pin wait, registry unlink, and free. See Drain Protocol below. |
 | `dealloc_object(Thread)` (caller == tcb, self-teardown) | `Running` | `Exited` | calling CPU = running CPU | A thread deleting the last capability to its own `Thread` object cannot run the post-release scan (its CPU's `current == tcb` never clears from within the spin). Marks Exited + drains run queues only, gives the object to the reaper, and returns; the syscall epilogue reschedules and the reaper completes the free. See [Self-teardown](#self-teardown-the-caller-is-the-freed-thread) below. |
 | teardown of a `CSpace` or an `AddressSpace` — bound-thread stop (`stop_bound_batch`) | `*` | `Exited` | calling CPU (object refcount → 0) | For every registered thread bound to the dying object: the park-cancelling commit of `Exited` with `EXIT_KILLED` — `cancel_ipc_block` if `Blocked`, then the `Exited` commit with `EXIT_KILLED` recorded in the same hold, one pass per registry walk (`commit_cancelling_park_once`): a pass refused because `park_seq` changed leaves the thread to a new walk after the registry lock's release and a pause of the teardown (a commit refused because the thread exited on its own meanwhile writes neither, and that thread still posts its own reason — no death walk posts `EXIT_KILLED`; an observer bound after the stop receives it through the bind); each running CPU is prodded inside the registry walk, under the registry lock, and the caller spins until no other CPU has a bound thread as `current` (and, for an `AddressSpace`, until `active_cpus` is empty). The thread is stopped, not freed: its object waits for its own last cap. If the caller's own thread is stopped — bound here, or by a concurrent teardown — it does not wait: the teardown pauses, the caller's syscall ends at that pause, and the reaper goes on with the teardown. See [scheduling-internals.md § Thread Registry](scheduling-internals.md#thread-registry). |
 | `sys_aspace_hold` | `Ready` | `Stopped` | calling CPU | `hold_space`'s registry walk: under the thread's `sched_lock`, then its resident CPU's scheduler lock, the `Stopped` commit with the run-queue drain (`stop_ready_resident`). A `Running` or `Blocked` thread is only marked `Pending` under its `sched_lock`; its state is not written. See § Address-Space Hold. |
@@ -449,7 +449,9 @@ stated explicitly.
    `scheduler_for(cpu).current() == tcb`, spin, the read confirmed under that
    CPU's scheduler.lock. Proceed only when cpu's `current` is not tcb. tcb is
    `Exited` and unlinked from its run queue (steps 3-4), so no CPU can
-   re-install it afterwards.
+   re-install it afterwards. Each turn of the spin also reads the caller's own
+   state: a caller stopped meanwhile leaves the protocol here (see The caller
+   is itself stopped, below).
 9. Spin on tcb.context_saved.load(Acquire) == 1 (UNCONDITIONAL — see invariant 5).
    Steps 8-9 run with `preempt_disable` and interrupts enabled
    (`save_and_disable_interrupts` → `enable`); the local CPU MUST be
@@ -602,6 +604,18 @@ thread never reschedules). Running steps 8-20 inline would wedge that CPU (#341)
   left its CPU, when the reaper reaches them before its reschedule on another CPU. Any server-side
   reply-bound client (steps 10/11) is woken here.
 
+### The caller is itself stopped
+
+Two threads on two CPUs can each delete the last capability to the other. Each commits the other
+`Exited` in steps 1-7 and then waits in step 8 for it to leave its CPU, which neither does while it
+spins with preemption disabled. `wait_until_off_cpu` therefore reads the running thread's own state
+on every turn of step 8 (`running_thread_stopped`) and returns `false` once a teardown on another
+CPU has stopped it. `stop_thread` then gives the object to the reaper (`cap::reaper::hand_over`),
+having done steps 1-7 only, and the stopped caller leaves its CPU as in the self-teardown above. The
+reaper, which no capability names, is never stopped: it makes the protocol from step 1, whose commit
+finds `Exited` set and writes nothing. Step 9 has no such check: the CPU that publishes the save is
+within its switch and waits for no thread.
+
 `CSpace` and `AddressSpace` objects whose teardown found the running thread itself stopped (see
 [scheduling-internals.md § Thread Registry](scheduling-internals.md#thread-registry)) go to the
 reaper the same way, which runs their arms again.
@@ -641,9 +655,11 @@ then spins forever while the machine halts (invariant 3 below;
    there and the wait for that thread never ends. The wait does not rely on an in-region
    `running_on` snapshot, which names at most one CPU and may be stale once the lock drops. This
    bound holds only when the dealloc caller is a *different* thread than `tcb`: the running CPU
-   reaches `schedule()` and switches away. When the caller *is* `tcb` (self-teardown), it never
-   reaches `schedule()` from within the spin, so steps 8-20 are skipped inline and deferred
-   off-CPU instead — see
+   reaches `schedule()` and switches away, or its thread waits in this step for the caller in turn,
+   and the caller, which that thread has stopped, leaves the step
+   ([The caller is itself stopped](#the-caller-is-itself-stopped)). When the caller *is* `tcb`
+   (self-teardown), it never reaches `schedule()` from within the spin, so steps 8-20 are skipped
+   inline and deferred off-CPU instead — see
    [Self-teardown](#self-teardown-the-caller-is-the-freed-thread).
 
 4. **No `fpu_owner` sweep is needed.** `fpu_owner` is compared, never dereferenced, so a slot

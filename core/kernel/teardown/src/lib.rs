@@ -89,7 +89,8 @@ pub enum Stopped
     /// It runs no more, and its death observers are taken
     /// ([`Steps::release_observers`]).
     Yes,
-    /// It is the running thread: the kernel left its teardown to another.
+    /// The kernel left its teardown to another: it is the running thread, or the
+    /// running thread was itself stopped while it waited for this one.
     GivenAway,
 }
 

@@ -4809,8 +4809,9 @@ unsafe fn free_object(ptr: NonNull<KernelObjectHeader>, stack: &mut CascadeStack
 /// Stop the `Thread` object `ptr`, whose last reference is gone, and take it out
 /// of every wait and binding, pushing every object that leaves unreferenced onto
 /// `stack`. Returns its death observers, which are the caller's to release
-/// before it frees the thread ([`free_thread`]); `None` when the thread is the
-/// running one, whose teardown the reaper has from here on.
+/// before it frees the thread ([`free_thread`]); `None` when the reaper has the
+/// teardown from here on: the thread is the running one, or the running one was
+/// stopped while it waited for the thread to leave its CPU.
 ///
 /// # Safety
 ///
@@ -4895,7 +4896,16 @@ unsafe fn stop_thread(
         // in-flight register save has published; see `wait_until_off_cpu`.
         // SAFETY: tcb is Exited and unlinked from every run queue (the commit
         // above); not the running thread here.
-        unsafe { crate::sched::wait_until_off_cpu(tcb) };
+        if !unsafe { crate::sched::wait_until_off_cpu(tcb) }
+        {
+            // Another teardown stopped the running thread, and may be waiting for
+            // it in turn. Nothing but the commit is done, and the reaper, which
+            // nothing stops, finds it done.
+            // SAFETY: refcount 0 and this teardown's alone; no lock is held, and
+            // the caller runs with preemption or interrupts disabled.
+            unsafe { crate::cap::reaper::hand_over(ptr) };
+            return None;
+        }
 
         // No fpu_owner sweep is needed: a CPU's owner slot may still name
         // this TCB, but it is only ever compared, never dereferenced, and a

@@ -3040,21 +3040,20 @@ the root page table; nothing can set a bit anew, because every bound thread is
 `Exited` and off every run queue and the dispatch flip aborts on an `Exited`
 candidate before the switch. This spin bails the same way as phase 2 if the
 running thread is stopped meanwhile.
-running thread is stopped meanwhile.
 
 Stopped threads are dead but not freed — each Thread object lives until its own last capability
 goes, and `dealloc_object(Thread)` then runs its full drain protocol on an already-`Exited` thread
 that is off-CPU, except one left `current` on a CPU that `fatal` halted, whose drain never completes
 (invariant 3 of [thread-lifecycle-and-sleep.md § `dealloc_object(Thread)` Drain
 Protocol](thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol)). The off-CPU wait
-itself is the shared `wait_until_off_cpu`. The unlocked cap lookup in `sys_cap_create_thread` is not
-a window either: after `register`, the syscall looks both capabilities up again and requires the
-same objects. A teardown that ran between the first lookup and the registration removed the last
-capability to its object, so the second lookup fails and the create rolls back; a teardown that
-starts after the registration finds the thread in the walk. `sys_thread_start` is not a window: its
-commit refuses a target that is not `Created` under the target's `sched_lock`, and its link refuses
-an `Exited` one (§ ThreadState Transitions), so a thread the walk stopped cannot be revived and
-linked behind the `current`-only phase-2 scan.
+itself is the shared `wait_until_off_cpu`, which bails as phase 2 does. The unlocked cap lookup in
+`sys_cap_create_thread` is not a window either: after `register`, the syscall looks both
+capabilities up again and requires the same objects. A teardown that ran between the first lookup
+and the registration removed the last capability to its object, so the second lookup fails and the
+create rolls back; a teardown that starts after the registration finds the thread in the walk.
+`sys_thread_start` is not a window: its commit refuses a target that is not `Created` under the
+target's `sched_lock`, and its link refuses an `Exited` one (§ ThreadState Transitions), so a thread
+the walk stopped cannot be revived and linked behind the `current`-only phase-2 scan.
 
 **Not a scheduling structure.** The registry is never read on any hot path; it
 adds one lock acquire at thread create/destroy and a walk per `CSpace` or

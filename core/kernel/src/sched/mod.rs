@@ -5541,12 +5541,18 @@ pub enum ExitCommit
 /// to leave `current`; their register save is gated here when each Thread
 /// object is later freed.)
 ///
+/// Returns `false` when the running thread was itself stopped by a teardown on
+/// another CPU before `tcb` left its own: two threads that free each other would
+/// otherwise wait on each other for ever, both with preemption disabled. The
+/// wait is then another thread's to make.
+///
 /// # Safety
 /// `tcb` must be a valid TCB already committed `Exited`, which unlinked it
 /// from every run queue, and must not be the running thread on this CPU. No
 /// scheduler lock and no `sched_lock` may be held.
 #[cfg(not(test))]
-pub unsafe fn wait_until_off_cpu(tcb: *mut ThreadControlBlock)
+#[must_use]
+pub unsafe fn wait_until_off_cpu(tcb: *mut ThreadControlBlock) -> bool
 {
     // UAF gate: a TCB that is `current` on any CPU MUST NOT be
     // reclaimed until every CPU has switched away from it AND
@@ -5599,7 +5605,7 @@ pub unsafe fn wait_until_off_cpu(tcb: *mut ThreadControlBlock)
     // without the lock and confirms a clear read under it, which orders it
     // after that CPU's switch away.
     crate::sched::spin_site_enter(crate::sched::SPIN_SITE_DEALLOC_NOT_CURRENT);
-    loop
+    let left = loop
     {
         if sched.current() != tcb
         {
@@ -5611,22 +5617,32 @@ pub unsafe fn wait_until_off_cpu(tcb: *mut ThreadControlBlock)
             unsafe { sched.lock.unlock_raw(g) };
             if !still_current
             {
-                break;
+                break true;
             }
         }
+        // SAFETY: the running thread stays on this CPU with preemption disabled;
+        // no scheduler lock is held.
+        if unsafe { running_thread_stopped() }
+        {
+            break false;
+        }
         core::hint::spin_loop();
-    }
+    };
 
-    // Step 2: register save published.
-    crate::sched::spin_site_enter(crate::sched::SPIN_SITE_DEALLOC_CONTEXT_SAVED);
-    // SAFETY: tcb is valid (contract); context_saved is atomic.
-    while unsafe {
-        (*tcb)
-            .context_saved
-            .load(core::sync::atomic::Ordering::Acquire)
-    } == 0
+    // Step 2: register save published. The CPU that publishes it is within its
+    // switch and waits for no thread.
+    if left
     {
-        core::hint::spin_loop();
+        crate::sched::spin_site_enter(crate::sched::SPIN_SITE_DEALLOC_CONTEXT_SAVED);
+        // SAFETY: tcb is valid (contract); context_saved is atomic.
+        while unsafe {
+            (*tcb)
+                .context_saved
+                .load(core::sync::atomic::Ordering::Acquire)
+        } == 0
+        {
+            core::hint::spin_loop();
+        }
     }
     crate::sched::spin_site_exit();
 
@@ -5634,6 +5650,7 @@ pub unsafe fn wait_until_off_cpu(tcb: *mut ThreadControlBlock)
     // SAFETY: saved_int from save_and_disable_interrupts above.
     unsafe { crate::arch::current::cpu::restore_interrupts(saved_int) };
     crate::percpu::preempt_enable();
+    left
 }
 
 /// Warn-once timer for the unbounded protocol spins in object teardown

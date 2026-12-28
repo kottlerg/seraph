@@ -31,7 +31,6 @@
 
 use std::sync::mpsc;
 
-use firmware::acpi::{FadtBlock, FixedRegister, ResetRegister, SleepRegister};
 use firmware::acpid::{
     Address, ConfigAccess, ConfigError, ConfigOp, Disagreement, Grants, HostBus, Osc, PageUse,
     PrtMode, Push, Range, Space,
@@ -39,6 +38,7 @@ use firmware::acpid::{
 use firmware::acpid_request::Request;
 use firmware::resource::CarveError;
 use firmware::turn::{ACPI_JOBS, Turn};
+use firmware_tables::fadt::{FadtBlock, FixedRegister, ResetRegister, SleepRegister};
 use ipc::IpcMessage;
 use ipc::devmgr_errors as errors;
 use ipc::devmgr_labels as labels;
@@ -203,17 +203,17 @@ pub struct AcpiService
     /// The FACS, which no grant reaches.
     facs: Option<Range>,
     /// The FADT's `SCI_INT`, `None` when it names no SCI
-    /// (`firmware::acpi::fadt_sci_int`).
+    /// (`firmware_tables::fadt::fadt_sci_int`).
     sci_int: Option<u16>,
     /// Whether devmgr has served acpid the SCI in this boot, so a later
     /// request comes from a restarted acpid.
     sci_served: bool,
     /// The FADT's `SLEEP_CONTROL_REG` and `SLEEP_STATUS_REG`, `None` each
     /// when the FADT is not hardware-reduced or names no usable register
-    /// (`firmware::acpi::fadt_sleep_register`).
+    /// (`firmware_tables::fadt::fadt_sleep_register`).
     sleep: [Option<FixedRegister>; 2],
     /// The FADT's `RESET_REG` and `RESET_VALUE`, `None` when it names no
-    /// usable one (`firmware::acpi::fadt_reset_register`).
+    /// usable one (`firmware_tables::fadt::fadt_reset_register`).
     reset: Option<ResetRegister>,
 }
 
@@ -233,22 +233,23 @@ impl AcpiService
             .map(|span| (span.base, span.end))
             .collect();
         let facs_phys = tables::locate_table_by_sig(firmware, *b"FACP").and_then(|fadt| {
-            tables::with_acpi_table(firmware, fadt, firmware::acpi::fadt_facs_phys)
+            tables::with_acpi_table(firmware, fadt, firmware_tables::fadt::fadt_facs_phys)
         });
-        let sci_int = tables::locate_table_by_sig(firmware, *b"FACP")
-            .and_then(|fadt| tables::with_acpi_table(firmware, fadt, firmware::acpi::fadt_sci_int));
+        let sci_int = tables::locate_table_by_sig(firmware, *b"FACP").and_then(|fadt| {
+            tables::with_acpi_table(firmware, fadt, firmware_tables::fadt::fadt_sci_int)
+        });
         let sleep = [SleepRegister::Control, SleepRegister::Status].map(|register| {
             tables::locate_table_by_sig(firmware, *b"FACP").and_then(|fadt| {
                 tables::with_acpi_table(firmware, fadt, |bytes| {
-                    firmware::acpi::fadt_sleep_register(bytes, register)
+                    firmware_tables::fadt::fadt_sleep_register(bytes, register)
                 })
             })
         });
         let reset = tables::locate_table_by_sig(firmware, *b"FACP").and_then(|fadt| {
-            tables::with_acpi_table(firmware, fadt, firmware::acpi::fadt_reset_register)
+            tables::with_acpi_table(firmware, fadt, firmware_tables::fadt::fadt_reset_register)
         });
         let facs = facs_phys.and_then(|base| {
-            firmware::acpid::grant_range(Space::Memory, base, firmware::acpi::FACS_MIN_LEN)
+            firmware::acpid::grant_range(Space::Memory, base, firmware_tables::fadt::FACS_MIN_LEN)
         });
         match facs_phys
         {

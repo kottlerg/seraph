@@ -1485,7 +1485,7 @@ The procedure passes when all three hold. The core-death write itself, pwrmgr's 
 `SLEEP_CONTROL_REG`, is not run: no route kills a core member on real hardware, since no core
 service carries a hook that could make it die (§ Core death), and the `shutdown` case's death boots
 run on q35. Host tests cover what the write depends on: devmgr's sleep registers read from a
-hardware-reduced FADT (`services/devmgr/firmware`), the value written
+hardware-reduced FADT (`shared/firmware-tables`), the value written
 (`ipc::acpid_labels::sleep_control_value`), acpid's writes (`acpid::power`) and pwrmgr's reading of
 the `QUERY_SLEEP` answer (`pwrmgr::power_off`).
 

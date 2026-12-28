@@ -5,9 +5,8 @@
 
 //! The fuzz target of devmgr's firmware-table decoders
 //! (`services/devmgr/firmware`): its property `firmware_holds` over inputs
-//! read as an RSDP, an SDT header, an XSDT, a FADT, an MCFG, a MADT, a DMAR,
-//! a RIMT, an SPCR, a DSDT or SSDT's AML, a resource template and a
-//! flattened device tree.
+//! read as a MADT, a DMAR, a RIMT, a DSDT or SSDT's AML, a resource template
+//! and a flattened device tree.
 
 #[cfg(fuzzing)]
 fn main()

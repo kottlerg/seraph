@@ -1159,12 +1159,12 @@ is.
 - `devmgr-firmware` (`xtask/fuzz/targets/src/bin/devmgr-firmware.rs`) drives
   `devmgr_firmware::property::firmware_holds` over an input read as each firmware table devmgr's
   `firmware` crate interprets, from the seeds in
-  `services/devmgr/firmware/fuzz/devmgr-firmware/seeds/`: the FADT, the MADT, the DMAR, the RIMT, a
-  DSDT or SSDT's AML with each reported device's resource template, a resource template, and a
-  flattened device tree. `firmware-tables` (`xtask/fuzz/targets/src/bin/firmware-tables.rs`)
+  `services/devmgr/firmware/fuzz/devmgr-firmware/seeds/`: the MADT, the DMAR, the RIMT, a DSDT or
+  SSDT's AML with each reported device's resource template, a resource template, and a flattened
+  device tree. `firmware-tables` (`xtask/fuzz/targets/src/bin/firmware-tables.rs`)
   drives `firmware_tables::property::tables_holds` over the formats both devmgr and the bootloader
   read, from the seeds in `shared/firmware-tables/fuzz/firmware-tables/seeds/`: the RSDP, an SDT
-  header, the XSDT, the MCFG, the MADT, the DMAR, the SPCR, and a flattened device tree.
+  header, the XSDT, the MCFG, the MADT, the FADT, the DMAR, the SPCR, and a flattened device tree.
   `boot-firmware` (`xtask/fuzz/targets/src/bin/boot-firmware.rs`) drives
   `boot_firmware::property::boot_firmware_holds` over the bootloader's readings of them, from the
   seeds in `core/boot/firmware/fuzz/boot-firmware/seeds/`: a memory map with the range a table
@@ -1173,15 +1173,16 @@ is.
   them runs them locally (`cargo xtask fuzz boot-firmware`), `kani-fuzz.yml`'s `fuzz` job runs them
   on each push to `master`, and the campaign for 30 minutes each.
 - The `proofs` modules of `shared/firmware-tables/src/acpi.rs`,
-  `shared/firmware-tables/src/dmar.rs`, `shared/firmware-tables/src/spcr.rs` and
-  `shared/firmware-tables/src/fdt.rs` prove that crate's property ([testing.md](testing.md) §
-  Bounded verification): the RSDP, an SDT header, the XSDT up to two entries, the SPCR and the
-  device tree's header whole on any input up to their bounds; the MCFG, the MADT, the DMAR and the
+  `shared/firmware-tables/src/fadt.rs`, `shared/firmware-tables/src/dmar.rs`,
+  `shared/firmware-tables/src/spcr.rs` and `shared/firmware-tables/src/fdt.rs` prove that crate's
+  property ([testing.md](testing.md) § Bounded verification): the RSDP, an SDT header, the XSDT up
+  to two entries, the FADT, the SPCR and the device tree's header whole on any input up to their
+  bounds; the MCFG, the MADT, the DMAR and the
   device tree by their steps: each table's end, an MCFG entry, a MADT structure, a DMAR remapping
   structure, a device tree token, a `reg` read and the `compatible` match, at any place. Those of
   `services/devmgr/firmware/src/acpi.rs`, `services/devmgr/firmware/src/dmar.rs`,
   `services/devmgr/firmware/src/rimt.rs`, `services/devmgr/firmware/src/aml.rs` and
-  `services/devmgr/firmware/src/dtb.rs` prove devmgr's interpretations: the FADT whole; the MADT's
+  `services/devmgr/firmware/src/dtb.rs` prove devmgr's interpretations: the MADT's
   interrupt-controller window and each structure's interpretations; the DMAR's flags and each device
   scope; the RIMT by its end, each node and ID mapping; the AML by each term, the record of a
   `Name`'s value, the take of a `_CID` value and of each element of a `_CID` `Package`, the take of

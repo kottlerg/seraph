@@ -16,11 +16,11 @@ use alloc::vec::Vec;
 use ipc::devmgr_errors as errors;
 use ipc::devmgr_labels::{self as labels, RegistryOp};
 
-use crate::acpi::SleepRegister;
 use crate::acpid::{
     Address, ConfigOp, PrtMode, Space, Window, WindowKind, pins_from_word, window_from_words,
 };
 use crate::acpid_request::{HotplugEvent, Request, decode};
+use firmware_tables::fadt::SleepRegister;
 
 /// The operations a fuzz input's first byte names by its value: every one of
 /// the registry's, the 8 whose requests [`decode`] reads first.

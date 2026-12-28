@@ -1607,9 +1607,9 @@ preemption by a thread that outranks it, so within one tick, inside the one-slic
 preemption-disabled window leaves it there, as it leaves a thread whose slice expired there (§
 Kernel-Mode Preemption Points).
 
-While the sole-reference table has work, each tick posts its own CPU's `SOLE_REF` return-work
-bit, so the next return to user mode of every CPU a tick reaches makes a drain pass, whichever
-CPU made the mark or left the fired nodes
+While the sole-reference table has work, each tick of a CPU that runs a thread posts its CPU's
+`SOLE_REF` return-work bit, so that CPU's next return to user mode makes a drain pass, whichever CPU
+made the mark or left the fired nodes; an idle CPU's loop drains without the tick (§ Idle Thread)
 ([capability-internals.md](capability-internals.md#sole-reference-observers) § Sole-Reference
 Observers; [scheduling-internals.md](scheduling-internals.md#return-work) § Return Work).
 
@@ -2100,17 +2100,18 @@ A scheduler change keeps these, or changes the run limit's mechanism with them:
 Each CPU has one idle thread (priority 0) that runs when no other thread is ready.
 
 Each iteration of `idle_thread_entry` first runs a sole-reference pass
-(`cap::sole_reference::drain`) with interrupts enabled. While its run queues are empty and
-the sole-reference table still has work, it runs further passes, each bounded by `POST_BUDGET`
+(`cap::sole_reference::drain`) with interrupts enabled. While its run queues are empty and the
+sole-reference table still has work, it runs further passes, each bounded by `POST_BUDGET`
 ([capability-internals.md](capability-internals.md#sole-reference-observers) § Sole-Reference
-Observers). It then masks interrupts and, unless a thread is queued, which a CPU woken for one
-runs at once, does the duties below. It then checks `has_runnable`, which sees a thread that a duty
+Observers). It then masks interrupts and, unless a thread is queued, which a CPU woken for one runs
+at once, does the duties below. It then checks `has_runnable` again, which sees a thread that a duty
 queued. If the run queues hold work, it re-enables interrupts and calls `schedule(Requeue::Always)`,
-then loops. If the sole-reference table has work again, or this CPU has a watchdog dump to carry on,
-it re-enables interrupts and loops. Otherwise it enters the idle-CPU set (§ Load Balancing, "Idle
-push") and waits, with interrupts enabled atomically at the wait, until an interrupt or a waker ends
-the wait, and loops. Masking before the checks means a wake IPI that lands between them and the wait
-stays pending and ends the wait.
+then loops. If the sole-reference table has work again, this CPU has a watchdog dump to carry on, or
+the pass left the duties for a thread that another CPU has taken since, it re-enables interrupts and
+loops, so a halt follows only a pass that did them. Otherwise it enters the idle-CPU set (§ Load
+Balancing, "Idle push") and waits, with interrupts enabled atomically at the wait, until an
+interrupt or a waker ends the wait, and loops. Masking before the checks means a wake IPI that lands
+between them and the wait stays pending and ends the wait.
 
 A duty of the timer tick that a CPU without a running thread owes is done by the loop before each
 wait (`sched::idle_duties`), or needs nothing of an idle CPU. So the tick of an idle CPU does only
@@ -2252,8 +2253,8 @@ warmth of a busy CPU's caches does not outweigh a CPU on which the thread runs a
 of the window that the load and the busy SMT siblings rank alike, one of `resident_cpu`'s NUMA node
 takes the thread (§ NUMA Awareness), which keeps it near the memory it touched there. The
 threshold is the same hysteresis a busy CPU's pull uses to decide an imbalance is real, so soft
-affinity, wake placement, and the busy-CPU pull share one knob while every CPU is busy; an idle CPU
-pulls below it (§ Load Balancing).
+affinity, wake placement, and the busy-CPU pull share one knob while every CPU is busy; a busy CPU
+pushes to an idle one below it (§ Load Balancing, "Idle push").
 
 Hard affinity (`cpu_affinity != AFFINITY_ANY`), save-window pinning (`context_saved == 0`) and a
 synchronous wake whose guard holds (§ Thread Assignment) short-circuit ahead of the soft-affinity

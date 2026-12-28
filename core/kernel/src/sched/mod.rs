@@ -3721,6 +3721,52 @@ unsafe fn idle_duties(cpu: usize)
     }
 }
 
+/// What the idle loop does after its masked check of the run queues ([`idle_next`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IdleNext
+{
+    /// Dispatch the queued thread.
+    Run,
+    /// Make another pass: the CPU has work of its own to do before a halt.
+    Again,
+    /// Halt.
+    Halt,
+}
+
+/// What a pass of the idle loop did with its duties ([`idle_duties`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IdleDuties
+{
+    /// Did them.
+    Done,
+    /// Left them, for a queued thread.
+    Left,
+}
+
+/// The idle loop's step after its duties: its last check of the run queues,
+/// `runnable`, then, with no thread queued, `owed`, whether the CPU has other
+/// work of its own. A halt follows only a pass that did the duties, since
+/// another CPU can take the thread a pass left them for before this check.
+fn idle_next(
+    duties: IdleDuties,
+    runnable: impl FnOnce() -> bool,
+    owed: impl FnOnce() -> bool,
+) -> IdleNext
+{
+    if runnable()
+    {
+        IdleNext::Run
+    }
+    else if duties == IdleDuties::Left || owed()
+    {
+        IdleNext::Again
+    }
+    else
+    {
+        IdleNext::Halt
+    }
+}
+
 /// The duties of the timer tick of a CPU that runs a thread, which an idle CPU's
 /// loop does before each halt instead ([`idle_duties`]): the flush of a CPU
 /// behind the guard epoch, the post of sole-reference work, a jitter sample, one
@@ -3865,12 +3911,17 @@ fn idle_thread_entry(_cpu_id: u64) -> !
             let cpu = crate::arch::current::cpu::current_cpu() as usize;
             // Not when a wake left this CPU a thread: it runs at once, and
             // the tick has the duties while it does.
-            if !idle_sched.has_runnable()
+            let duties = if idle_sched.has_runnable()
+            {
+                IdleDuties::Left
+            }
+            else
             {
                 // SAFETY: the idle thread of this CPU, holding no lock, with
                 // interrupts disabled (step 1).
                 unsafe { idle_duties(cpu) };
-            }
+                IdleDuties::Done
+            };
 
             // With the monitored wait, set the idle wake flag before the
             // check: a waker from here on clears it with the store that ends
@@ -3889,9 +3940,13 @@ fn idle_thread_entry(_cpu_id: u64) -> !
 
             // Step 2: check the run queues. A producer links its thread before
             // it clears the flag or sends the wake IPI.
-            let has_work = idle_sched.has_runnable();
+            let next = idle_next(
+                duties,
+                || idle_sched.has_runnable(),
+                || crate::cap::sole_reference::work_pending() || dump_owed_here(cpu),
+            );
 
-            if has_work
+            if next == IdleNext::Run
             {
                 // Clear the flag before anything else runs, so a waker from
                 // here on sends the IPI a running thread's preemption needs.
@@ -3913,8 +3968,10 @@ fn idle_thread_entry(_cpu_id: u64) -> !
 
             // Work this loop does itself before it halts: a sole-reference
             // mark made since the drain above (an interrupt's release, or
-            // another CPU's), or a watchdog dump this CPU is to carry on.
-            if crate::cap::sole_reference::work_pending() || dump_owed_here(cpu)
+            // another CPU's), a watchdog dump this CPU is to carry on, or the
+            // duties, left for a queued thread that another CPU has taken
+            // since.
+            if next == IdleNext::Again
             {
                 if monitored
                 {
@@ -11931,6 +11988,10 @@ pub unsafe fn timer_tick()
     this_cpu_diag()
         .tick_heartbeat
         .store(heartbeat, core::sync::atomic::Ordering::Relaxed);
+    if cpu != 0
+    {
+        bsp_stall_check(heartbeat);
+    }
     // The duties an idle CPU's loop carries itself, before each halt
     // (idle_duties), are the tick's only while a thread runs here. The
     // interrupt runs on `current`'s stack, so neither pointer changes under it.
@@ -11938,10 +11999,6 @@ pub unsafe fn timer_tick()
     {
         // SAFETY: this CPU's timer_tick, interrupts disabled, no lock held.
         unsafe { running_tick_duties(sched, cpu) };
-    }
-    if cpu != 0
-    {
-        bsp_stall_check(heartbeat);
     }
 
     // VMGENID observability poll, on every CPU, so the first tick after a
@@ -12814,6 +12871,33 @@ mod class_tests
         assert_eq!(quantum_ticks(RT_PRIORITY_MIN), TIME_SLICE_TICKS);
         assert_eq!(quantum_ticks(syscall::PRIORITY_MAX), TIME_SLICE_TICKS);
         assert_eq!(quantum_ticks(0), TIME_SLICE_TICKS);
+    }
+}
+
+#[cfg(test)]
+mod idle_next_tests
+{
+    use super::{IdleDuties, IdleNext, idle_next};
+
+    // The defect caught: a halt on a pass that left the duties for a queued
+    // thread, which another CPU took before the last check; or one with a mark
+    // or a dump left.
+    #[test]
+    fn a_halt_follows_only_a_pass_that_did_the_duties_and_left_no_work()
+    {
+        let next = |duties, owed| idle_next(duties, || false, || owed);
+        assert_eq!(next(IdleDuties::Done, false), IdleNext::Halt);
+        assert_eq!(next(IdleDuties::Left, false), IdleNext::Again);
+        assert_eq!(next(IdleDuties::Done, true), IdleNext::Again);
+    }
+
+    // The defect caught: another pass made while a thread waits to run.
+    #[test]
+    fn a_queued_thread_runs_whatever_the_pass_left()
+    {
+        let next = |duties, owed| idle_next(duties, || true, || owed);
+        assert_eq!(next(IdleDuties::Left, true), IdleNext::Run);
+        assert_eq!(next(IdleDuties::Done, false), IdleNext::Run);
     }
 }
 

@@ -49,7 +49,7 @@ use crate::util::{require_tool, step};
 /// Kernel line proving VGIA discovery reached the entropy subsystem.
 const ARMED_MARKER: &str = "entropy: vmgenid armed";
 
-/// Kernel line the BSP tick poller prints on a generation change.
+/// Kernel line the first tick of any CPU after a generation change prints.
 const CHANGE_MARKER: &str = "entropy: VM generation change detected";
 
 /// Guest terminal READY marker; kept in sync with `services/terminal`.

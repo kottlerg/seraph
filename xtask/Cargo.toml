@@ -26,6 +26,9 @@ sessiond-owners = { path = "../services/sessiond/owners" }
 # The `debug-port` case: the GDB remote serial protocol's framing, shared with the
 # guest fixture it drives.
 gdb-rsp = { path = "../shared/gdb-rsp" }
+# The flattened device tree's reader and tokens: a launch that can sleep adds a
+# node to the riscv64 machine's own tree (src/sleep_launch.rs).
+firmware-tables = { path = "../shared/firmware-tables" }
 # The FAT encodings mkdisk's volume writer shares with the fatfs service: FAT
 # entries, long-name slots and their checksum, and short names' numeric tails.
 fat_parse = { path = "../services/fs/fat/fat-parse", package = "fatfs-parse" }

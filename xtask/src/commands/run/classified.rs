@@ -52,6 +52,7 @@ use crate::qemu::{
 };
 use crate::qmp;
 use crate::regex::Regex;
+use crate::sleep_launch::SleepLaunch;
 use crate::socket_dir::SocketDir;
 use crate::stall_record::{self, Probe, Watch};
 use crate::sysroot::ImageHarness;
@@ -305,6 +306,7 @@ fn run_waves(
             let iommu = args.launch.iommu;
             let debug_port = args.launch.debug_port;
             let test_devices = args.launch.test_devices;
+            let suspend = args.launch.suspend;
             let debug_listen = args.debug_listen;
             let on_hang = if args.hold_on_hang
             {
@@ -398,6 +400,14 @@ fn run_waves(
                 };
                 let mut qemu_args = build_qemu_argv_for(&spec, execution)?;
                 qemu_args.extend(crate::qemu::probe_monitor_args(&probe_socket));
+                // Its device tree is held until the QEMU has exited.
+                let sleep = suspend
+                    .then(|| SleepLaunch::prepare(&spec, execution, None))
+                    .transpose()?;
+                if let Some(sleep) = &sleep
+                {
+                    qemu_args.extend_from_slice(sleep.args());
+                }
 
                 // O_APPEND on the log fds so the kernel writes atomically
                 // at end-of-file. Both the per-slot stdout-forwarder thread

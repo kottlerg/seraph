@@ -13,7 +13,7 @@
 //! A waiting RT thread runs only when the thread ahead of it blocks, yields or
 //! expires; one at a higher level that never blocks holds it there while
 //! another CPU runs a fair thread it would preempt at once. No CPU idles, so
-//! the idle pull does not take it, and one queued thread is below the busy
+//! the idle push does not take it, and one queued thread is below the busy
 //! balancer's imbalance threshold.
 //!
 //! ## How this exercises it
@@ -35,7 +35,7 @@
 //! oversubscription factor ([`crate::scaled_bound`]). It cannot run on CPU 1
 //! while the spinner spins, so the bit means it moved: at 4 CPUs only the push
 //! can move it, to CPU 2 or CPU 3 or to CPU 0 between the harness's waits;
-//! above 4 an idle CPU's pull can take it too.
+//! above 4 the idle push can move it too.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 

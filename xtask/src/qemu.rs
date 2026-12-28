@@ -1001,6 +1001,7 @@ pub enum SecondSlot
 /// A second disk for a QEMU launch: its image, the logical block size its
 /// device presents, whether it shares the first disk's `INTx` line, and its
 /// slot.
+#[derive(Clone, Copy)]
 pub struct SecondDisk<'a>
 {
     pub path: &'a Path,
@@ -1041,6 +1042,7 @@ impl<'a> SecondDisk<'a>
 /// `firmware_code_path` is the read-only pflash (OVMF on x86, `RISCV_VIRT_CODE`
 /// on riscv64), and `firmware_vars_path` the launch's writable variable store
 /// ([`Firmware::launch_vars`]).
+#[derive(Clone, Copy)]
 pub struct QemuLaunchSpec<'a>
 {
     pub arch: Arch,
@@ -1314,7 +1316,8 @@ fn qmp_args(spec: &QemuLaunchSpec) -> Vec<String>
 
 /// The `-qmp` arguments of a second QMP monitor at `socket`, which QEMU does
 /// not wait on: a client that queries the machine while another holds the
-/// launch's own socket (`crate::stall_record`). An idle monitor adds a
+/// launch's own socket (`crate::stall_record`), or that asks a sleeping one
+/// to wake (`crate::sleep_launch`). An idle monitor adds a
 /// listening socket and nothing to the guest's run.
 #[must_use]
 pub fn probe_monitor_args(socket: &Path) -> Vec<String>
@@ -2266,11 +2269,13 @@ fn pad_file_to(path: &Path, target_size: u64) -> Result<()>
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests
+pub(crate) mod tests
 {
     use super::*;
 
-    fn riscv_spec(cpus: u32, mem_mib: u32) -> QemuLaunchSpec<'static>
+    /// A riscv64 launch of `cpus` vCPUs and `mem_mib` MiB with nothing
+    /// optional attached.
+    pub(crate) fn riscv_spec(cpus: u32, mem_mib: u32) -> QemuLaunchSpec<'static>
     {
         QemuLaunchSpec {
             arch: Arch::Riscv64,
@@ -2324,6 +2329,24 @@ mod tests
         spec.riscv_mmu = RiscvMmu::Sv57;
         let argv = build_qemu_argv(&spec).unwrap();
         assert!(cpu_arg(&argv).ends_with(",sv57=on"));
+    }
+
+    // Defect caught: a launch that cannot sleep given what one that can adds
+    // (`crate::sleep_launch`), so an ordinary boot's machine changes.
+    #[test]
+    fn argv_names_no_sleep_option_on_an_ordinary_launch()
+    {
+        for arch in [Arch::X86_64, Arch::Riscv64]
+        {
+            let mut spec = riscv_spec(4, 512);
+            spec.arch = arch;
+            let argv = build_qemu_argv(&spec).unwrap();
+            for option in ["-global", "-dtb", "-qmp"]
+            {
+                assert!(!argv.iter().any(|a| a == option), "{arch:?}: {option}");
+            }
+            assert!(!argv.iter().any(|a| a.contains("dumpdtb")), "{arch:?}");
+        }
     }
 
     #[test]

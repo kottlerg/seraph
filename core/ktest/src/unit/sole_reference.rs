@@ -998,10 +998,10 @@ fn tick_after_poll() -> bool
 
 /// The leftovers of a drain pass reach their queue while the CPU that left
 /// them stays in the kernel and every other CPU the case occupies runs user
-/// code that makes no syscall: every CPU's timer tick posts its own drain bit
-/// while the table has work, so another CPU's interrupt return to user mode
-/// posts them within a tick. The case leaves sixteen bindings past one pass,
-/// as [`leftover_posts_reach_a_busy_cpu`] does, then deletes a large `CSpace`
+/// code that makes no syscall: the timer tick of a CPU that runs a thread posts
+/// its own drain bit while the table has work, so another CPU's interrupt return
+/// to user mode posts them within a tick. The case leaves sixteen bindings past
+/// one pass, as [`leftover_posts_reach_a_busy_cpu`] does, then deletes a large `CSpace`
 /// pool, whose clear keeps its CPU in the kernel; an observer on the next CPU
 /// spins through several ticks and polls the leftover queue while that delete
 /// still runs. A probe delete that no observer watches first measures the rate

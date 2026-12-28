@@ -9,13 +9,14 @@ architecture's test proves.
 ## Implementation Status
 
 Design intent; not yet implemented: every statement about a sleep in this document. No path
-suspends the system today. The statements about what exists already (the driver restart, the IOMMU
-driver restart, the interrupt debt, S5, the power button) describe the code, and each links the
-document that owns it. § Evidence records what QEMU does, as measured with a throwaway EFI program
-that enters the sleep state itself; no Seraph code has slept.
+suspends the system today. The launch of a machine that can sleep exists, `cargo xtask run
+--suspend` ([build-system.md](build-system.md) § QEMU and Firmware). The statements about what
+exists already (the driver restart, the IOMMU driver restart, the interrupt debt, S5, the power
+button) describe the code, and each links the document that owns it. § Evidence records what QEMU
+does, as measured with a throwaway EFI program that enters the sleep state itself; no Seraph code
+has slept.
 
-The work is v0.1.9's: the launch ([#1925](https://github.com/kottlerg/seraph/issues/1925)), the
-kernel ([#1930](https://github.com/kottlerg/seraph/issues/1930) to
+The work is v0.1.9's: the kernel ([#1930](https://github.com/kottlerg/seraph/issues/1930) to
 [#1934](https://github.com/kottlerg/seraph/issues/1934)), devmgr and the drivers
 ([#1935](https://github.com/kottlerg/seraph/issues/1935) to
 [#1939](https://github.com/kottlerg/seraph/issues/1939)), the disk tier
@@ -446,8 +447,8 @@ what QEMU's machines do:
   proves the call, the stop and restart of every hart, the restore of the hart's own state, which
   SUSP does lose, the wake by a device's interrupt through the APLIC and IMSIC, and the order of
   the device phases; it cannot show that a device or the IOMMU was restored, since none lost its
-  state. It needs the device tree node `/chosen/opensbi-config` with `system-suspend-test`, passed
-  with `-dtb`.
+  state. It needs the device tree node `/chosen/opensbi-config` with `system-suspend-test`, which
+  `--suspend` passes with `-dtb` ([build-system.md](build-system.md) § QEMU and Firmware).
 
 **What QEMU leaves untested on riscv64.** These are limits of the test, not of the design:
 

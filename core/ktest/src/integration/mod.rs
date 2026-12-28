@@ -57,6 +57,7 @@ pub mod freed_object_bytes_zeroed;
 pub mod handoff_pair_progress;
 pub mod idle_past_watchdog_threshold;
 pub mod idle_pull_starved_ready;
+pub mod idle_push_backlog;
 pub mod ipc_receiver_order;
 pub mod irq_preserves_user_regs;
 pub mod irq_shared_line;
@@ -295,6 +296,10 @@ pub fn run_all(ctx: &TestContext)
     run_integration_test!(
         "integration::idle_pull_starved_ready",
         idle_pull_starved_ready::run(ctx)
+    );
+    run_integration_test!(
+        "integration::idle_push_backlog",
+        idle_push_backlog::run(ctx)
     );
     run_integration_test!("integration::rt_push_waiting", rt_push_waiting::run(ctx));
     run_integration_test!("integration::smt_siblings", smt_siblings::run(ctx));

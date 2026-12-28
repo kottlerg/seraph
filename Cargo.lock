@@ -1725,6 +1725,7 @@ dependencies = [
  "crypto",
  "elf",
  "fatfs-parse",
+ "firmware-tables",
  "gdb-rsp",
  "init-log-levels",
  "ipc",

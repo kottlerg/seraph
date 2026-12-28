@@ -201,6 +201,28 @@ impl AtomicCpuMask
         }
     }
 
+    /// Iterate the CPU indices in the set in index order from `start`, wrapping:
+    /// those at or above `start`, then those below it. Each word is loaded with
+    /// `order` when the iteration reaches it, the one that holds `start` once in
+    /// each part. A `start` past the mask iterates as from 0.
+    #[inline]
+    pub fn iter_from(&self, start: usize, order: Ordering) -> impl Iterator<Item = usize> + '_
+    {
+        let (word, bit) = word_bit(start);
+        let from_start = AtomicCpuMaskIter {
+            words: self.words(),
+            order,
+            word,
+            // The bits at or above `bit`: `bit` is a power of two.
+            bits: self
+                .words()
+                .get(word)
+                .map_or(0, |w| w.load(order) & bit.wrapping_neg()),
+            loaded: true,
+        };
+        from_start.chain(self.iter(order).take_while(move |&cpu| cpu < start))
+    }
+
     /// Overwrite the set with `source` less `except` (a CPU index, or one past
     /// the mask to except none), storing each word with `order`. Returns
     /// whether the result is non-empty.
@@ -374,6 +396,38 @@ mod tests
                 m.clear_cpu(cpu, R);
                 assert!(!m.test_cpu(cpu, R));
                 assert!(m.is_empty(R));
+            }
+        }
+    }
+
+    // Defect caught: an iteration from a CPU that misses or repeats a member at
+    // the start's word, does not wrap, or reads past the mask for a start there.
+    #[test]
+    fn an_iteration_from_a_cpu_yields_every_member_once_in_wrapped_order()
+    {
+        for cpus in WIDTHS
+        {
+            let m = mask(cpus);
+            let mut set: Vec<usize> = [0, 1, 62, 63, 64, 65, cpus / 2, cpus - 1]
+                .into_iter()
+                .filter(|&c| c < cpus)
+                .collect();
+            set.sort_unstable();
+            set.dedup();
+            for &c in &set
+            {
+                m.set_cpu(c, R);
+            }
+            for start in [0, 1, 63, 64, 65, cpus / 2, cpus - 1, cpus, MAX_CPUS + 64]
+            {
+                let (below, above): (Vec<usize>, Vec<usize>) =
+                    set.iter().partition(|&&c| c < start);
+                let want = [above, below].concat();
+                assert_eq!(
+                    m.iter_from(start, R).collect::<Vec<_>>(),
+                    want,
+                    "{cpus} CPUs from {start}"
+                );
             }
         }
     }

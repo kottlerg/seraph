@@ -91,8 +91,9 @@ loop that is its endpoint's one receiving thread sends it with a receive that do
 any call that receive binds for its next turn, so no RT caller's reply waits behind work. That send
 places the caller's wake as a plain reply does: an RT caller the server outranks goes to another
 CPU, and a fair caller of an RT server is passed onto the server's CPU, and runs when the server
-parks, or on an idle CPU that pulls it within the idle pull's bound of 2 + 2k + 2d + 2r + w idle
-ticks ([scheduler.md](../core/kernel/docs/scheduler.md) § Load Balancing). A thread of a
+parks, or on an idle CPU that the server's CPU's tick pushes it to, within the idle push's bound of
+2 + floor((q + f) / c) + w ticks ([scheduler.md](../core/kernel/docs/scheduler.md) § Load
+Balancing). A thread of a
 multi-threaded server sends it alone, so a waiting call stays queued for the next free thread
 (§ Multi-threaded servers), and so does a loop that waits in a wait set over its endpoint and other
 sources, before each wait, so a waiting call is taken when the set reports the endpoint, in turn

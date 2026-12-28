@@ -28,11 +28,11 @@
 //!     ([`server_cpus`]), so the upper half run no server. A reply passes its
 //!     fair client onto the server's CPU (core/kernel/docs/scheduler.md
 //!     § Service Call Latency), so the clients gather on the server CPUs, and
-//!     the CPUs of the upper half, idle, pull them away; a pulled client's next
+//!     they are pushed to the idle CPUs of the upper half; a pushed client's next
 //!     call is answered from a *different* CPU than its own — the cross-CPU
 //!     reply is what produces the `Ready`-while-`current` window (a same-CPU
 //!     reply cannot run until the client deschedules, missing it). Servers
-//!     spread over every CPU would leave the balancer no backlog to pull from,
+//!     spread over every CPU would leave the balancer no backlog to move,
 //!     each client riding along with its server.
 //!
 //! Synchronous IPC keeps the runnable set bursty, so CPUs idle between
@@ -83,7 +83,7 @@
 //! The steal assertion applies only at `cpus <= PULL_GUARD_MAX_CPUS`: above
 //! that the oversubscription premise (`2 * NUM_PAIRS ≫ cpus`) is inverted — the
 //! threads spread thin, so a backlog seldom forms or lasts long enough for a
-//! pull (the conditions core/kernel/docs/scheduler.md § Load Balancing sets),
+//! move (the conditions core/kernel/docs/scheduler.md § Load Balancing sets),
 //! the steal path legitimately may never arm, and the guard becomes a coin flip.
 //! The kernel guards above remain the regression signal at every CPU count, the
 //! front-segment witness is asserted at every CPU count, and the steal count is
@@ -533,8 +533,8 @@ extern "C" fn server_entry(arg: u64) -> !
 }
 
 /// The CPUs the servers are pinned over, round-robin: the lower half of the
-/// `cpus` CPUs, at least one, so the upper half run no server and pull the
-/// clients that gather on the server CPUs.
+/// `cpus` CPUs, at least one, so the upper half run no server and are pushed
+/// the clients that gather on the server CPUs.
 fn server_cpus(cpus: u64) -> u32
 {
     u32::try_from(cpus / 2).unwrap_or(u32::MAX).max(1)

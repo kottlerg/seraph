@@ -7,7 +7,9 @@
 //! § 5.2.9 and § 4.8.3.7.
 
 use super::{byte, bytes_at, le16, le32, le64, table};
-use crate::fadt::{self, FadtBlock, FixedRegister, IoBlock, ResetRegister, SleepRegister, Space};
+use crate::fadt::{
+    self, FadtBlock, FixedRegister, IoBlock, Pm1Control, ResetRegister, SleepRegister, Space,
+};
 
 /// The FADT's fields, read from the table `input` holds when it is signed
 /// `FACP` (its bytes up to its reported length, bounded by the slice); every
@@ -148,6 +150,22 @@ pub(crate) fn fadt_holds(input: &[u8])
             "a fixed register block judged against its fields"
         );
     }
+    let pm1 = io_block(&fadt, 64, Some(89), None)
+        .filter(|a| a.count >= 2)
+        .and_then(|a| {
+            let b = match fadt.u32(68)?
+            {
+                0 => None,
+                port if port < 0xFFFF => u16::try_from(port).ok(),
+                _ => return None,
+            };
+            Some(Pm1Control { a: a.port, b })
+        });
+    assert_eq!(
+        fadt::fadt_pm1_control(input),
+        pm1,
+        "the PM1 control registers judged against PM1a_CNT_BLK, PM1b_CNT_BLK and PM1_CNT_LEN"
+    );
     for (register, at) in [(SleepRegister::Control, 244), (SleepRegister::Status, 256)]
     {
         let expected = if fadt.hardware_reduced() == Some(true)

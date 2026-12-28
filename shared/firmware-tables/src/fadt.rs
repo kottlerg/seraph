@@ -19,6 +19,11 @@ use crate::bytes::{read_u16, read_u32, read_u64};
 
 /// FADT `PM1a_CNT_BLK` (ACPI 6.x section 5.2.9): a 32-bit I/O port number.
 const FADT_OFF_PM1A_CNT_BLK: usize = 64;
+/// FADT `PM1b_CNT_BLK`: the 32-bit port of the second PM1 control block, or
+/// 0 on a platform with one.
+const FADT_OFF_PM1B_CNT_BLK: usize = 68;
+/// The bytes of a PM1 control register (ACPI 6.5 § 4.8.3.2.1).
+const PM1_CNT_WIDTH: u16 = 2;
 /// FADT `CENTURY` (ACPI 6.x section 5.2.9): the CMOS RAM index of the RTC's
 /// century-of-year register, a byte; 0 means the RTC has none.
 const FADT_OFF_CENTURY: usize = 108;
@@ -233,6 +238,43 @@ pub fn fadt_io_block(fadt_bytes: &[u8], block: FadtBlock) -> Option<IoBlock>
         .checked_sub(1)
         .and_then(|last| port.checked_add(last))?;
     Some(IoBlock { port, count, value })
+}
+
+/// The ports of the PM1 control registers a platform with fixed hardware
+/// enters a sleep state through (ACPI 6.5 § 4.8.3.2.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pm1Control
+{
+    /// `PM1a_CNT_BLK`.
+    pub a: u16,
+    /// `PM1b_CNT_BLK`, on a platform that has one: `SLP_TYPb` and `SLP_EN`
+    /// are written to it as well.
+    pub b: Option<u16>,
+}
+
+/// Read the PM1 control registers the FADT places.
+///
+/// Returns `None` when [`fadt_io_block`] gives no `PM1a_CNT_BLK` or its
+/// length is below the register's 2 ports, and when `PM1b_CNT_BLK` is not
+/// zero but no register: a sleep needs both writes, so a platform whose
+/// second register cannot be named cannot be put to sleep.
+#[must_use]
+pub fn fadt_pm1_control(fadt_bytes: &[u8]) -> Option<Pm1Control>
+{
+    let a = fadt_io_block(fadt_bytes, FadtBlock::Pm1aCnt).filter(|a| a.count >= PM1_CNT_WIDTH)?;
+    // `fadt_io_block` read `PM1_CNT_LEN`, which lies past this field.
+    let b = read_u32(fadt_bytes, FADT_OFF_PM1B_CNT_BLK);
+    let b = if b == 0
+    {
+        None
+    }
+    else
+    {
+        let port = u16::try_from(b).ok()?;
+        port.checked_add(PM1_CNT_WIDTH - 1)?;
+        Some(port)
+    };
+    Some(Pm1Control { a: a.port, b })
 }
 
 /// One of the two registers a hardware-reduced platform enters a sleep state
@@ -568,6 +610,30 @@ mod tests
         assert_eq!(fadt_io_block(&t, FadtBlock::Gpe0), block(0x620, 16, 0));
         assert_eq!(fadt_io_block(&t, FadtBlock::SmiCmd), block(0xB2, 1, 0xF1));
         assert_eq!(fadt_facs_phys(&t), Some(0x7FEB_1000));
+    }
+
+    // Defect caught: a second control register read from the wrong offset, or
+    // one that is malformed read as absent, so a sleep would write one of the
+    // two registers it needs.
+    #[test]
+    fn fadt_gives_its_pm1_control_registers()
+    {
+        let with_b = |b: u32| {
+            let mut t = q35_fadt(0);
+            t[FADT_OFF_PM1B_CNT_BLK..FADT_OFF_PM1B_CNT_BLK + 4].copy_from_slice(&b.to_le_bytes());
+            fadt_pm1_control(&t)
+        };
+        let control = |b| Some(Pm1Control { a: 0x604, b });
+        assert_eq!(with_b(0), control(None));
+        assert_eq!(with_b(0x704), control(Some(0x704)));
+        assert_eq!(with_b(0xFFFE), control(Some(0xFFFE)));
+        assert_eq!(with_b(0xFFFF), None, "it runs past the last port");
+        assert_eq!(with_b(0x1_0000), None, "a port past 0xFFFF");
+        let mut narrow = q35_fadt(0);
+        narrow[FADT_OFF_PM1_CNT_LEN] = 1;
+        assert_eq!(fadt_pm1_control(&narrow), None, "no 2-port register");
+        let reduced = reduced_fadt(GAS_SPACE_IO, 0x404, 0x405);
+        assert_eq!(fadt_pm1_control(&reduced), None, "no fixed hardware");
     }
 
     #[test]

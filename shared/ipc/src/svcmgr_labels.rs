@@ -30,7 +30,6 @@ use crate::stop_labels;
 /// by the encoding, not by a pool: [`NAME_WORDS`] words beside the label
 /// and the round header fit one message with room to spare, and every
 /// holder stores a name at its own length or in one per-entry buffer.
-/// The longest name in use is 15 bytes.
 pub const NAME_MAX: usize = 64;
 
 /// Data words a [`NAME_MAX`]-byte name occupies, packed by

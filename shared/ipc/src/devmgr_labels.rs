@@ -318,23 +318,24 @@ pub const ACPI_SLEEP_STATUS: u64 = 8;
 
 /// Grant acpid part of an operation region it evaluated: a `SystemIO`
 /// range, or the `SystemMemory` page an access reaches, that no device
-/// record, driver or the kernel holds.
+/// record but a resource container's, no driver and not the kernel holds.
 ///
 /// Request: `data[0]` = the space, [`ACPI_SPACE_MEMORY`] or [`ACPI_SPACE_IO`];
 /// `data[1]` = the base; `data[2]` = the length. A memory request lies within
 /// one page, and is granted that page. The badge must carry [`ACPI_AUTHORITY`].
 ///
 /// devmgr refuses, logged, a range that overlaps a resource of any device
-/// record (a PCI BAR, a platform record's `Mmio` or `IoPort`), an
-/// interrupt controller the MADT describes or a legacy port the kernel
-/// drives, the configuration-mechanism ports 0xCF8-0xCFF,
-/// or the FACS, and memory that no `Mmio` aperture devmgr still holds
-/// covers (RAM, ACPI NVS, and the ranges devmgr has carved for itself or a
-/// driver). A memory page granted is kept by devmgr, so it is granted
-/// again to a restarted acpid; devmgr keeps a bounded number of them
-/// (docs/limits.md), and refuses a page it does not yet keep past that bound,
-/// and while its `CSpace` headroom is short. The policy is
-/// services/acpid/README.md § Region grants.
+/// record but a resource container's (a PCI BAR, a platform record's `Mmio`
+/// or `IoPort`), an interrupt controller the MADT describes or a legacy port
+/// the kernel drives, the configuration-mechanism ports 0xCF8-0xCFF, or the
+/// FACS, and memory that no `Mmio` aperture devmgr still holds covers (RAM,
+/// ACPI NVS, and the ranges devmgr has carved for itself or a driver). A
+/// resource container's range (docs/driver-binding.md § Device Records) is
+/// refused only where one of the others overlaps it. A memory page granted is
+/// kept by devmgr, so it is granted again to a restarted acpid; devmgr keeps a
+/// bounded number of them (docs/limits.md), and refuses a page it does not yet
+/// keep past that bound, and while its `CSpace` headroom is short. The policy
+/// is services/acpid/README.md § Region grants.
 ///
 /// Reply ([`super::devmgr_errors::SUCCESS`]): `caps[0]` = an `IoPort` over
 /// exactly the range, or an `Mmio` over the page; `data[0]` = the grant's base
@@ -657,10 +658,13 @@ pub const MAX_CLASS_NAME_BYTES: usize = 32;
 /// still unbound, starts each driver it binds in a settle batch of its own, and
 /// serves the batch once it settles ([`SETTLE_TIMEOUT_MS`]). A
 /// [`QUERY_DEVICE`] whose answer would name no driver waits until that pass and
-/// its settle are done. A pass binds a record at most once a boot, and none
-/// binds it again once its driver is withdrawn, so a device whose driver was
-/// started before (served, failed, or withdrawn) is not bound again, and a
-/// second request over the same directory binds nothing. A driver this pass
+/// its settle are done. A pass binds a record at most once for the function
+/// that holds it, and none binds it again once its driver is withdrawn, so a
+/// device whose driver was started before (served, failed, or withdrawn) is
+/// not bound again. A hotplug arrival at a removed function's address takes its
+/// record over, unbound again, so a later pass may bind that record; a second
+/// request over the same directory, with no arrival since, binds nothing. A
+/// driver this pass
 /// starts is never restarted, since it is not installed in the drivers
 /// directory. devmgr deletes the directory cap once the pass ends. Replies
 /// `INVALID_REQUEST`, deleting the cap, when the path is not a name block that

@@ -12,9 +12,18 @@ use boot_protocol::{
     HART_CAP_ZAWRS, HART_CAP_ZICFISS,
 };
 
+/// The hart-capability readers' bit for Zimop, one of the two extensions whose
+/// encodings every kernel image holds in nearly every function. The bootloader
+/// keeps it ([`protocol_caps`]): no kernel code can run on a hart without the
+/// extension, so only the bootloader can refuse such a machine
+/// ([`unreported_image_ext`]).
+pub const IMAGE_EXT_ZIMOP: u64 = 1 << 63;
+/// The same for Zcmop.
+pub const IMAGE_EXT_ZCMOP: u64 = 1 << 62;
+
 /// ISA-extension names the hart-capability readers recognize, with the
-/// `HART_CAP_*` bit each confirms.
-pub const HART_CAP_NAMES: [(&[u8], u64); 7] = [
+/// `HART_CAP_*` or `IMAGE_EXT_*` bit each confirms.
+pub const HART_CAP_NAMES: [(&[u8], u64); 9] = [
     (b"sstc", HART_CAP_SSTC),
     (b"svpbmt", HART_CAP_SVPBMT),
     (b"svinval", HART_CAP_SVINVAL),
@@ -22,7 +31,31 @@ pub const HART_CAP_NAMES: [(&[u8], u64); 7] = [
     (b"ssaia", HART_CAP_SSAIA),
     (b"zawrs", HART_CAP_ZAWRS),
     (b"zicfiss", HART_CAP_ZICFISS),
+    (b"zimop", IMAGE_EXT_ZIMOP),
+    (b"zcmop", IMAGE_EXT_ZCMOP),
 ];
+
+/// The bits of `caps` the boot protocol defines, for
+/// `KernelMmio::hart_caps`: all but the bootloader's own `IMAGE_EXT_*`.
+#[must_use]
+pub const fn protocol_caps(caps: u64) -> u64
+{
+    caps & !(IMAGE_EXT_ZIMOP | IMAGE_EXT_ZCMOP)
+}
+
+/// The first extension every kernel image needs that `caps`, the bits every
+/// hart's firmware description names, does not confirm; `None` when it
+/// confirms them all. A description that leaves the extension out and a
+/// firmware that gives no description read alike: either says only that the
+/// firmware does not report it.
+#[must_use]
+pub fn unreported_image_ext(caps: u64) -> Option<&'static str>
+{
+    [("Zimop", IMAGE_EXT_ZIMOP), ("Zcmop", IMAGE_EXT_ZCMOP)]
+        .into_iter()
+        .find(|(_, bit)| caps & bit == 0)
+        .map(|(name, _)| name)
+}
 
 /// Whether a RISC-V ISA string (`"rv64imafdc_zicsr_..._sstc_..."`, its bytes up
 /// to a NUL if it has one) names `ext` as one of its underscore-separated
@@ -51,7 +84,7 @@ pub fn isa_string_has_ext(data: &[u8], ext: &[u8]) -> bool
     data.get(start..) == Some(ext)
 }
 
-/// The `HART_CAP_*` bits of every [`HART_CAP_NAMES`] extension `has` confirms.
+/// The bits of every [`HART_CAP_NAMES`] extension `has` confirms.
 pub fn hart_caps(mut has: impl FnMut(&[u8]) -> bool) -> u64
 {
     HART_CAP_NAMES
@@ -115,6 +148,46 @@ mod tests
                 .fold(0, |caps, (_, (_, bit))| caps | bit);
             assert_eq!(hart_caps(named), bits, "subset {subset:#b}");
         }
+    }
+
+    // Defect guarded: a hart whose firmware names one of the two extensions,
+    // or neither, booted into a kernel whose first function traps on it.
+    #[test]
+    fn a_kernel_image_extension_the_firmware_does_not_name_is_reported()
+    {
+        let caps = |isa: &[u8]| hart_caps(|ext| isa_string_has_ext(isa, ext));
+        let both = caps(b"rv64imafdcvh_zcmop_zimop_sstc_svpbmt");
+        assert_eq!(unreported_image_ext(both), None);
+        assert_eq!(
+            unreported_image_ext(caps(b"rv64imafdcvh_zcmop_sstc")),
+            Some("Zimop")
+        );
+        assert_eq!(
+            unreported_image_ext(caps(b"rv64imafdcvh_zimop_sstc")),
+            Some("Zcmop")
+        );
+        // A string that gives a profile alone, and no string at all.
+        assert_eq!(unreported_image_ext(caps(b"rva23s64")), Some("Zimop"));
+        assert_eq!(unreported_image_ext(caps(b"")), Some("Zimop"));
+    }
+
+    // Defect guarded: a bit the bootloader keeps handed to the kernel, whose
+    // boot protocol does not define it, or one that shares a protocol bit.
+    #[test]
+    fn the_image_extension_bits_stay_out_of_the_protocol_caps()
+    {
+        let all = hart_caps(|_| true);
+        assert_eq!(all.count_ones() as usize, HART_CAP_NAMES.len());
+        assert_eq!(
+            protocol_caps(all),
+            HART_CAP_SSTC
+                | HART_CAP_SVPBMT
+                | HART_CAP_SVINVAL
+                | HART_CAP_SVNAPOT
+                | HART_CAP_SSAIA
+                | HART_CAP_ZAWRS
+                | HART_CAP_ZICFISS
+        );
     }
 }
 

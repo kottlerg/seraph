@@ -24,14 +24,16 @@
 use syscall::{cap_create_cspace, cap_create_thread, cap_delete, cap_derive, ioport_bind};
 use syscall_abi::{IOPORT_BINDING_TABLE_PAGES, RIGHTS_ALL, SyscallError};
 
+use crate::unit::locked_windows::on_the_first_list;
 use crate::unit::teardown_windows::Owned;
 use crate::{TestContext, TestResult};
 
 /// Threads of each kind: the visits that act on a thread one batch of the
 /// registry walk makes (`REGISTRY_BATCH_COST`, 64, over `VISIT_ACTED_COST`, 8,
 /// in `core/kernel/src/sched/thread_registry.rs`). The full threads are created
-/// last, so the walk, which starts at the newest thread, rebuilds all of them
-/// in its first batch.
+/// last, on the CPU whose list the walk takes first
+/// ([`on_the_first_list`]), so the walk, which takes a list from its newest
+/// thread, rebuilds all of them in its first batch.
 const THREADS: usize = 8;
 
 /// Most copies the case binds: above the kernel's `MAX_IOPORT_BINDINGS` (252
@@ -134,8 +136,10 @@ fn compare_deletes(ctx: &TestContext, wide: u64, copies: &mut [Owned]) -> TestRe
         cap_create_cspace(ctx.memory_base, FUNDER_PAGES)
             .map_err(|_| "hw::ioport_withdraw_cost: create the funding CSpace failed")?,
     );
-    let empty = threads(ctx, &funder)?;
-    let full = threads(ctx, &funder)?;
+    let (empty, full) = on_the_first_list(ctx, || {
+        let empty = threads(ctx, &funder)?;
+        Ok((empty, threads(ctx, &funder)?))
+    })?;
     let mut bound = 0usize;
     for slot in copies.iter_mut()
     {

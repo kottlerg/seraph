@@ -125,17 +125,17 @@ nothing else runs there, and a window counts that time only if the counter runs 
 Every window in which CPU 0 halted is therefore checked against the kernel's elapsed microseconds
 ([shared/bench/README.md § Window rate check](../../shared/bench/README.md#window-rate-check)), its
 halts read by marks of the line's idle-halt span around it; a window in which CPU 0 did not halt
-counts as read, since its counter ran throughout. A checked window whose cycles fall short of its
-elapsed time, because the counter stopped or the thread was delayed between a clock read and a
-counter read, is left out of the samples and counted in
-`clock_stopped=`, and a line all of whose windows were left out is the benchmark's FAIL line, which
-names `window_us=`. Each line's extras, after its summary: `window_ops=`, the items a sample holds;
-`apart=`, the timed windows at whose end the two threads were last on different CPUs;
-`clock_stopped=`; and `window_us=`, the mean elapsed microseconds of a timed window, over every
-one, which gives the throughput even where every window was left out. The line at one CPU gates
-like every other; the lines at more report. After each result line ubench logs `pipeline placement:
-work=<n> cpus=<k>` with `remote_wakes=`, `idle_wakes=`, `wake_moves=` and `pulls=`: how much the
-two threads' placement counters grew over the timed windows, summed, from the counters
+counts as read, since its counter ran throughout. A second pair of counter reads, outside the
+clock's, judges a checked window, and a window whose outer cycles fall short of its elapsed time,
+because the counter stopped, is left out of the samples and counted in `clock_stopped=`, and a line
+all of whose windows were left out is the benchmark's FAIL line, which names `window_us=`. Each
+line's extras, after its summary: `window_ops=`, the items a sample holds; `apart=`, the timed
+windows at whose end the two threads were last on different CPUs; `clock_stopped=`; and
+`window_us=`, the mean elapsed microseconds of a timed window, over every one, which gives the
+throughput even where every window was left out. The line at one CPU gates like every other; the
+lines at more report. After each result line ubench logs `pipeline placement: work=<n> cpus=<k>`
+with `remote_wakes=`, `idle_wakes=`, `wake_moves=` and `pulls=`: how much the two threads'
+placement counters grew over the timed windows, summed, from the counters
 [core/kernel/docs/scheduler.md § Placement
 Counters](../../core/kernel/docs/scheduler.md#placement-counters) names. They take a line of their
 own so that the result line stays within the bytes the log carries whole (below).

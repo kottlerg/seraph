@@ -356,9 +356,10 @@ fn stalled(taken: usize) -> IpcMessage
 ///
 /// # Errors
 ///
-/// [`Fault::Refused`] for a bare [`serial_errors::BAD_LENGTH`] or
-/// [`REQUEST_REFUSED`], [`Fault::Malformed`] for any other reply, a count past
-/// `len` among them; every capability the reply delivered is deleted first.
+/// [`Fault::Refused`] for a bare [`serial_errors::BAD_LENGTH`] or the request
+/// gate's refusal ([`REQUEST_REFUSED`] with its reason), [`Fault::Malformed`]
+/// for any other reply, a count past `len` among them; every capability the
+/// reply delivered is deleted first.
 pub fn write_reply(reply: &IpcMessage, len: usize) -> Result<usize, Fault>
 {
     write_reply_with(reply, len, |cap| {
@@ -652,10 +653,10 @@ const fn signalable(info: u64) -> bool
 ///
 /// # Errors
 ///
-/// [`Fault::Refused`] for a bare [`REQUEST_REFUSED`], [`Fault::Malformed`]
-/// for any other reply that is not a success with exactly the words its
-/// label's length takes and no capability; every capability the reply
-/// delivered is deleted first.
+/// [`Fault::Refused`] for the request gate's refusal ([`REQUEST_REFUSED`] with
+/// its reason), [`Fault::Malformed`] for any other reply that is not a success
+/// with exactly the words its label's length takes and no capability; every
+/// capability the reply delivered is deleted first.
 pub fn read_reply(reply: &IpcMessage) -> Result<&[u8], Fault>
 {
     read_reply_with(reply, |cap| {
@@ -910,9 +911,12 @@ mod tests
                 Err(Fault::Refused(serial_errors::BAD_LENGTH)),
             ),
             (
-                IpcMessage::new(REQUEST_REFUSED),
+                IpcMessage::builder(REQUEST_REFUSED)
+                    .word(0, Refusal::WordCount.code())
+                    .build(),
                 Err(Fault::Refused(REQUEST_REFUSED)),
             ),
+            (IpcMessage::new(REQUEST_REFUSED), Err(Fault::Malformed)),
         ];
         for (msg, expected) in cases
         {
@@ -971,9 +975,12 @@ mod tests
                 Err(Fault::Malformed),
             ),
             (
-                IpcMessage::new(REQUEST_REFUSED),
+                IpcMessage::builder(REQUEST_REFUSED)
+                    .word(0, Refusal::WordCount.code())
+                    .build(),
                 Err(Fault::Refused(REQUEST_REFUSED)),
             ),
+            (IpcMessage::new(REQUEST_REFUSED), Err(Fault::Malformed)),
         ];
         for (msg, expected) in cases
         {

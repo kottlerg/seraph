@@ -374,7 +374,7 @@ pub struct Cpu<'a>
 
 impl Cpu<'_>
 {
-    /// The `HART_CAP_*` bits of the [`HART_CAP_NAMES`](crate::isa::HART_CAP_NAMES) extensions
+    /// The bits of the [`HART_CAP_NAMES`](crate::isa::HART_CAP_NAMES) extensions
     /// the node's `riscv,isa-extensions` list or legacy `riscv,isa` string
     /// names.
     #[must_use]
@@ -1201,9 +1201,9 @@ impl<'a> Tree<'a>
     }
 
     /// The `time` CSR frequency ([`Self::timebase_frequency`]) and the
-    /// `HART_CAP_*` bits every enabled hart names: each bit only when at
-    /// least one enabled CPU node was read and all of them name it, since the
-    /// kernel relies on each capability on every hart.
+    /// [`HART_CAP_NAMES`](crate::isa::HART_CAP_NAMES) bits every enabled hart
+    /// names: each only when at least one enabled CPU node was read and all of
+    /// them name it, since each is relied on on every hart.
     #[must_use]
     pub fn hart_caps(&self) -> (u64, u64)
     {
@@ -1479,6 +1479,7 @@ mod tests
 
     use super::*;
     use crate::cpus::cpu_id_capacity;
+    use crate::isa::{IMAGE_EXT_ZCMOP, IMAGE_EXT_ZIMOP};
 
     /// The end-of-structure-block token.
     const FDT_END: u32 = 9;
@@ -1870,6 +1871,27 @@ mod tests
             caps,
             HART_CAP_SSTC | HART_CAP_SVPBMT | HART_CAP_SVINVAL | HART_CAP_SVNAPOT
         );
+    }
+
+    // Defect guarded: Zimop or Zcmop, which the pinned QEMU's rva23s64 nodes
+    // name, read from one of the two properties only, or kept when a hart
+    // lacks it, on the two extensions the bootloader refuses a boot for.
+    #[test]
+    fn image_extensions_are_confirmed_only_when_every_hart_names_them()
+    {
+        let list: &[(&[u8], &[u8])] = &[(b"riscv,isa-extensions", b"i\0zcmop\0zimop\0")];
+        let string: &[(&[u8], &[u8])] = &[(b"riscv,isa", b"rv64i_zcmop_zimop\0")];
+        let neither: &[(&[u8], &[u8])] = &[(b"riscv,isa", b"rv64i\0")];
+        let caps = |second: &[(&[u8], &[u8])]| {
+            let blob = tree(None, |b| {
+                cpu_node(b, b"cpu@0", 0, list);
+                cpu_node(b, b"cpu@1", 1, second);
+            });
+            hart_caps(&blob).1
+        };
+        assert_eq!(caps(string), IMAGE_EXT_ZIMOP | IMAGE_EXT_ZCMOP);
+        assert_eq!(caps(neither), 0);
+        assert_eq!(caps(&[]), 0, "a hart with neither property");
     }
 
     #[test]

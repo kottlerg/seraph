@@ -17,17 +17,19 @@
 //!
 //! - `vfsd_session_open_end`: a session whose minting SEND lacks `GRANT`, and
 //!   one whose receive side is a Notification or an endpoint cap without
-//!   `RECEIVE`, are refused `INVALID_ARGUMENT`. The session's record page is
-//!   charged to that node; a root vfsd mints on the session endpoint carries
-//!   `GRANT` and is served; revoking the parent kills the minting SEND and
-//!   every root and anchor root minted from it while vfsd still receives on the
-//!   endpoint, which a SEND svctest derives from the original shows;
-//!   `END_SESSION` then takes the receive side out of vfsd's wait set, which
-//!   the same SEND shows unanswered, and the page leaves the node. A second end
-//!   of the id, and an id never opened, reply `NO_SESSION`. The dead-cap check
-//!   covers the caps vfsd mints on the session endpoint: roots, anchor roots
-//!   and the synthetic nodes reached from them, and the caps a fs driver mints
-//!   on the session's own endpoint to it, which the next phase covers.
+//!   `RECEIVE`, are refused `INVALID_ARGUMENT`, as is one whose charge-only
+//!   handle is a SEND on an endpoint of svctest's own, which memmgr knows no
+//!   node by. The session's record page is charged to that node; a root vfsd
+//!   mints on the session endpoint carries `GRANT` and is served; revoking the
+//!   parent kills the minting SEND and every root and anchor root minted from
+//!   it while vfsd still receives on the endpoint, which a SEND svctest derives
+//!   from the original shows; `END_SESSION` then takes the receive side out of
+//!   vfsd's wait set, which the same SEND shows unanswered, and the page leaves
+//!   the node. A second end of the id, and an id never opened, reply
+//!   `NO_SESSION`. The dead-cap check covers the caps vfsd mints on the session
+//!   endpoint: roots, anchor roots and the synthetic nodes reached from them,
+//!   and the caps a fs driver mints on the session's own endpoint to it, which
+//!   the next phase covers.
 //! - `vfsd_session_driver_caps`: an anchor root in the root filesystem and
 //!   an owner root on the `/data/owners` mount are vfsd's, minted on the
 //!   session's endpoint, and every cap reached through them is the driver's
@@ -561,6 +563,7 @@ fn open_end_phase(caps: &Caps)
     );
     assert!(refused.is_none());
     refused_receive_sides(minter, phase);
+    refused_charge_handle(minter, phase);
     let session = open(minter, phase);
     assert_eq!(
         node_usage(session.node, phase).2,
@@ -674,6 +677,22 @@ fn refused_receive_sides(minter: u64, phase: &str)
     {
         let _ = syscall::cap_delete(cap);
     }
+}
+
+/// `OPEN_SESSION` whose charge-only handle is a SEND on an endpoint that is not
+/// memmgr's, its other caps sound, is refused `INVALID_ARGUMENT`: the caller's
+/// fault, not a shortage it may retry.
+fn refused_charge_handle(minter: u64, phase: &str)
+{
+    let what = "OPEN_SESSION with an endpoint's SEND as its charge-only handle";
+    let original = endpoint(phase);
+    let request = MinterRequest::Open {
+        receive: derive(original, syscall::RIGHTS_EP_RECEIVE, phase),
+        mint: derive(original, syscall::RIGHTS_EP_SEND_GRANT, phase),
+        charge: derive(original, syscall::RIGHTS_EP_SEND, phase),
+    };
+    minter_call(minter, &request, vfsd_errors::INVALID_ARGUMENT, what);
+    let _ = syscall::cap_delete(original);
 }
 
 /// See the module documentation.

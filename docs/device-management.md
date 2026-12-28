@@ -119,8 +119,13 @@ no unit translates runs DMA-unsafe.
 In either mode a block device reaches its driver's own rings and buffers, mapped at setup, and
 each buffer a client registered with the block driver, from the registration's reply to the
 unregistration's reply; no buffer is mapped for the duration of one request (§ DMA
-Authorisation). The unmapping is synchronous, so no deferred-unmap window exists: once the
-unregistration replies, the device reaches no frame of the region.
+Authorisation). The unmapping is synchronous, so no deferred-unmap window exists: once an
+unregistration replies success, the device reaches no frame of the region. When devmgr did not
+withdraw the mapping, the device may still reach the frames: the unregistration replies
+`DEVICE_FAULT`, the retirement of a partition grant with such a region succeeds all the same, and
+devmgr keeps the frames out of memmgr's pool
+([services/drivers/virtio/blk/README.md](../services/drivers/virtio/blk/README.md) § Label 9 and
+§ Label 10).
 
 The kernel is agnostic to DMA mode: it does not read or write IOMMU
 registers, does not track per-device DMA state, and does not return a

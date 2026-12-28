@@ -242,7 +242,7 @@ pub(crate) fn isa_names(isa: &[u8], ext: &[u8]) -> bool
     false
 }
 
-/// The `HART_CAP_*` bits an ISA string names.
+/// The [`HART_CAP_NAMES`] bits an ISA string names.
 fn isa_caps(isa: &[u8]) -> u64
 {
     HART_CAP_NAMES

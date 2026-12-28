@@ -54,7 +54,10 @@ pub const ATTACH: u64 = 1;
 /// mapping, moved to the driver, which keeps it while the range is
 /// installed and deletes it at its [`UNMAP`] or the domain's [`BLOCK`].
 /// The whole cap is installed. Reply: empty body, label `SUCCESS`, or an
-/// error code with the cap deleted.
+/// error code with the cap deleted. Nothing is installed on an error other than
+/// `HARDWARE_TIMEOUT`; after that one the function may reach the range or a part
+/// of it, so devmgr keeps the frames held (docs/device-management.md §
+/// DMA-Safe Teardown).
 pub const MAP: u64 = 2;
 /// Withdraw the range [`MAP`] or [`MAP_HELD`] installed at an IOVA of a
 /// domain.
@@ -98,7 +101,7 @@ pub const TAKE_FAULTS: u64 = 6;
 /// size; no cap, since no Memory cap covers firmware-reserved memory.
 /// The range stays for the domain's life: [`UNMAP`] refuses it, and the
 /// domain's [`BLOCK`] withdraws it. Reply: empty body, label `SUCCESS`,
-/// or an error code.
+/// or an error code, after which the range is installed or not as for [`MAP`].
 pub const MAP_RESERVED: u64 = 7;
 /// Make one interrupt file a message-signalled interrupt targets
 /// reachable by a domain's function at its own address, so the

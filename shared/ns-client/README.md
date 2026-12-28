@@ -17,8 +17,11 @@ returned cap carries at most those rights. Each request waits at most the caller
 `walk_to_dir_within` is `walk_to_dir` for a caller that bounds the whole walk instead, and asks it
 before each request for the time left. Each reply is decoded whole (`PathWalk::take_reply`) before
 any of it is used: a reply the protocol does not allow fails the walk, which deletes every cap it
-took. The sentinel `0xFFFF` requests "everything the caller is allowed", so each component carries
-the rights the server composes from the parent cap and the entry
+took. A refusal ends the walk with the server's error. When the server's request gate refused the
+request, as it would each time, the error is `PermissionDenied` for a cap without `LOOKUP` and
+`NotSupported` for any other reason; it is never `IoError`, the error of a call that failed or was
+not answered in time. The sentinel `0xFFFF` requests "everything the caller is allowed", so each
+component carries the rights the server composes from the parent cap and the entry
 ([shared/namespace-protocol/README.md](../namespace-protocol/README.md) § NS_LOOKUP).
 
 ---

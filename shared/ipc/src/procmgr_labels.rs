@@ -837,10 +837,11 @@ pub const CRASH_REPORTER: u64 = 63;
 ///
 /// Replies `SUCCESS` once the space is held. `INVALID_BADGE` and
 /// `NOT_ATTACHABLE` as for [`ATTACH_PROCESS`]; `INVALID_ARGUMENT` when the
-/// named thread is held at no fault, or `caps[0]` is no Thread cap;
-/// `SPACE_HELD` when a dump holds the process already, or a hold procmgr did
-/// not take does; `OUT_OF_MEMORY` when procmgr's `CSpace` refused the copy of
-/// the space's cap the hold names. The watch of a refused request is deleted.
+/// named thread is held at no fault, a debugger is attached to the process, or
+/// `caps[0]` is no Thread cap; `SPACE_HELD` when a dump holds the process
+/// already, a hold procmgr did not take does, or the hold was interrupted;
+/// `OUT_OF_MEMORY` when procmgr's `CSpace` refused the copy of the space's cap
+/// the hold names. The watch of a refused request is deleted.
 /// Specified in `services/procmgr/docs/ipc-interface.md` § Label 64:
 /// `HOLD_FAULTED`.
 pub const HOLD_FAULTED: u64 = 64;

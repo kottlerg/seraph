@@ -1214,11 +1214,25 @@ pub(crate) fn walk_holds(path: &[u8], replies: &[u64])
     }
 }
 
+/// The error of a reply of the nonzero `label` with `words` and no cap: the
+/// label's; for the request gate's refusal, whose one word is a reason from 1 to
+/// 5 (docs/ipc-design.md § Refusal reply), `PermissionDenied` for the reason 3,
+/// a missing right, and `NotSupported` for another; `IoError` for any other.
+fn refused(label: u64, words: &[u64]) -> NsError
+{
+    match (label, words)
+    {
+        (ipc::gate::REQUEST_REFUSED, [3]) => NsError::PermissionDenied,
+        (ipc::gate::REQUEST_REFUSED, [1 | 2 | 4 | 5]) => NsError::NotSupported,
+        _ => NsError::from_label(label).unwrap_or(NsError::IoError),
+    }
+}
+
 /// [`decode_reply`] on a reply of `label`, `words` and `caps` to a request of
 /// `carried` components (README § `NS_LOOKUP`): a success is its kind, size
 /// hint, consumed count and cap exactly when it carries those three words and
 /// one cap, the kind is one of the four and the count is 1 to `carried`; a
-/// refusal without a cap is its label's error; anything else is `IoError`.
+/// refusal without a cap is its error ([`refused`]); anything else is `IoError`.
 pub(crate) fn lookup_reply_holds(label: u64, words: &[u64], caps: &[u64], carried: u64)
 {
     let expected = match (label, words, caps)
@@ -1237,7 +1251,7 @@ pub(crate) fn lookup_reply_holds(label: u64, words: &[u64], caps: &[u64], carrie
                 consumed,
             })
         }
-        (1.., _, []) => Err(NsError::from_label(label).unwrap_or(NsError::IoError)),
+        (1.., _, []) => Err(refused(label, words)),
         _ => Err(NsError::IoError),
     };
     assert_eq!(
@@ -1295,7 +1309,8 @@ pub(crate) fn readdir_reply_holds(label: u64, data: &[u8], caps: &[u64])
             _ => Err(NsError::IoError),
         },
         (6, []) => Ok(None),
-        (_, []) => Err(NsError::from_label(label).unwrap_or(NsError::IoError)),
+        (_, []) if data.len() == 8 => Err(refused(label, &[word(0)])),
+        (_, []) => Err(refused(label, &[])),
     };
     assert_eq!(
         readdir_reply(label, data, caps),
@@ -1314,7 +1329,7 @@ pub(crate) fn remint_reply_holds(label: u64, words: &[u64], caps: &[u64])
     let expected = match caps
     {
         &[cap] if minted => Ok(cap),
-        [] if label != 0 => Err(NsError::from_label(label).unwrap_or(NsError::IoError)),
+        [] if label != 0 => Err(refused(label, words)),
         _ => Err(NsError::IoError),
     };
     assert_eq!(
@@ -1339,7 +1354,7 @@ pub(crate) fn stat_reply_holds(label: u64, words: &[u64], caps: &[u64])
                 kind,
             })
             .ok_or(NsError::IoError),
-        (1.., _, []) => Err(NsError::from_label(label).unwrap_or(NsError::IoError)),
+        (1.., _, []) => Err(refused(label, words)),
         _ => Err(NsError::IoError),
     };
     assert_eq!(

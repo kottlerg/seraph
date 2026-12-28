@@ -66,11 +66,12 @@ pub struct WalkedFile
 /// # Errors
 /// [`NsError::InvalidName`] for an empty path or a component that fails
 /// [`validate_name`], before any request; the server's error when it refuses
-/// a request; [`NsError::NotADirectory`] for an entry with components after it
-/// that is not a directory; [`NsError::IoError`] when a request is not
-/// answered in time or at all, or its reply is not one the protocol allows;
-/// [`NsError::IsADirectory`] when `path` ends at a directory, and
-/// [`NsError::NotSupported`] at a socket or a FIFO.
+/// a request, which is [`NsError::PermissionDenied`] for a cap without `LOOKUP`
+/// ([`PathWalk::take_reply`]); [`NsError::NotADirectory`] for an entry with
+/// components after it that is not a directory; [`NsError::IoError`] when a
+/// request is not answered in time or at all, or its reply is not one the
+/// protocol allows; [`NsError::IsADirectory`] when `path` ends at a directory,
+/// and [`NsError::NotSupported`] at a socket or a FIFO.
 ///
 /// # Safety
 /// `ipc_buf` must point to the calling thread's 4 KiB-aligned IPC buffer page
@@ -129,11 +130,12 @@ pub unsafe fn walk_to_file(
 /// # Errors
 /// [`NsError::InvalidName`] for an empty path or a component that fails
 /// [`validate_name`], before any request; the server's error when it refuses
-/// a request; [`NsError::NotADirectory`] for an entry with components after it
-/// that is not a directory; [`NsError::IoError`] when a request is not
-/// answered in time or at all, or its reply is not one the protocol allows;
-/// [`NsError::NotADirectory`] when `path` ends at another entry than a
-/// directory too.
+/// a request, which is [`NsError::PermissionDenied`] for a cap without `LOOKUP`
+/// ([`PathWalk::take_reply`]); [`NsError::NotADirectory`] for an entry with
+/// components after it that is not a directory; [`NsError::IoError`] when a
+/// request is not answered in time or at all, or its reply is not one the
+/// protocol allows; [`NsError::NotADirectory`] when `path` ends at another
+/// entry than a directory too.
 ///
 /// # Safety
 /// `ipc_buf` must point to the calling thread's 4 KiB-aligned IPC buffer page

@@ -192,7 +192,9 @@ pub const RESOLVE_APP: u64 = 3;
 /// path that names no entry a launch grants, or a handle memmgr refuses,
 /// `NOT_INIT` before [`INIT`], `NOT_IN_VIEW` for a path the leader's view
 /// does not hold, `LIMIT` past the jobs or the job trees the view service
-/// holds,
+/// holds, when the places its ended jobs left taken leave no whole share
+/// (`PROCESSES_PER_JOB`, docs/limits.md) for one more job, or once the session
+/// has spent its job serials,
 /// `IO_ERROR` when the call for the `/scratch` root's page fails, and
 /// `OUT_OF_MEMORY` when the node gives no page or a cap cannot be made.
 /// Specified in `services/viewd/docs/ipc-interface.md` § `JOB_BADGE`.
@@ -240,8 +242,11 @@ pub const JOB_BADGE: u64 = 4;
 /// rules leave to consent: the launch is referred to the leader
 /// ([`REFERRALS`]), the view is not installed, and [`TICKET`] reads the
 /// referral's end; `REFERRALS_FULL` for such a launch while its job holds the
-/// most tickets, `LIMIT` past the launch views the view service holds or the
-/// observers of ends it awaits, `INSTALL_REFUSED` when procmgr refuses the
+/// most tickets, `LIMIT` when the job holds its `PROCESSES_PER_JOB` places
+/// (docs/limits.md), one for each of its processes and each observer whose end
+/// the view service has not received, which only that job's ends free, when no
+/// view serial is left for it, or when the launched app's groups do not fit
+/// those the session holds, `INSTALL_REFUSED` when procmgr refuses the
 /// install or the observer, `IO_ERROR` and `OUT_OF_MEMORY`. Specified in
 /// `services/viewd/docs/ipc-interface.md` § `LAUNCH_VIEW`.
 pub const LAUNCH_VIEW: u64 = 5;
@@ -357,8 +362,8 @@ pub const ADD_VOLUME: u64 = 10;
 /// badge's view's own app or an agent of a process of it, `STALE_JOB` for a badge whose job or view has
 /// ended, `NOT_ADMITTED` for a launcher handle procmgr does not confirm as
 /// for [`LAUNCH_VIEW`], `CWD_REFUSED` for a working directory under `/self`
-/// and `CWD_ABSENT` and `CWD_BUSY` as for [`LAUNCH_VIEW`], `LIMIT` past the
-/// processes the view service observes or the observers of ends it awaits,
+/// and `CWD_ABSENT` and `CWD_BUSY` as for [`LAUNCH_VIEW`], `LIMIT` when
+/// the job holds its `PROCESSES_PER_JOB` places, as for [`LAUNCH_VIEW`],
 /// `INSTALL_REFUSED`,
 /// `IO_ERROR` and `OUT_OF_MEMORY`.
 /// Specified in `services/viewd/docs/ipc-interface.md` § `INHERIT_VIEW`.

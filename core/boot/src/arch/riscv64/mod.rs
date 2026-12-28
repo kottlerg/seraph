@@ -37,6 +37,7 @@ use crate::uefi::{
     EFI_SUCCESS, EfiBootServices, EfiGuid, EfiHandle, EfiStatus, EfiSystemTable, allocate_pages,
 };
 use boot_firmware::dtb::Tree;
+use boot_firmware::isa::{IMAGE_EXT_ZCMOP, IMAGE_EXT_ZIMOP, protocol_caps, unreported_image_ext};
 use boot_protocol::KernelMmio;
 use elf::EM_RISCV;
 
@@ -155,38 +156,48 @@ pub fn default_direct_map_base() -> u64
 /// stay zero; the kernel's response to each zero field is in
 /// `core/boot/docs/boot-flow.md` § Step 9: Populate `BootInfo`.
 ///
+/// # Errors
+/// [`BootError::ExtensionNotReported`] when neither source names, for every
+/// enabled hart, an extension the kernel image cannot run without
+/// ([`unreported_image_ext`]). The kernel's own functions hold its encodings,
+/// so the kernel could not report it.
+///
 /// # Safety
 /// As [`TableMap::view`] for the tables `tables` bounds.
 pub unsafe fn populate_kernel_mmio(
     firmware: &FirmwareInfo,
     tables: TableMap<'_>,
     km: &mut KernelMmio,
-)
+) -> Result<(), BootError>
 {
+    let mut caps = 0;
     // SAFETY: caller contract.
     if let Some(acpi) = unsafe { Acpi::new(tables, firmware.acpi_rsdp) }
     {
-        acpi_kernel_mmio::parse_kernel_mmio(&acpi, km);
+        caps |= acpi_kernel_mmio::parse_kernel_mmio(&acpi, km);
     }
     // SAFETY: caller contract.
     if let Some(tree) = unsafe { device_tree(tables, firmware.device_tree) }.and_then(Tree::new)
     {
-        dtb_kernel_mmio::parse_kernel_mmio(&tree, km);
+        caps |= dtb_kernel_mmio::parse_kernel_mmio(&tree, km);
         report_limits(&tree);
     }
+    km.hart_caps |= protocol_caps(caps);
 
     // The kernel timer and paging init refuse to boot without these; log
     // what the firmware tables actually provided so a refusal is
     // diagnosable from the boot log.
     crate::bprintln!(
-        "[--------] boot: hart caps: timebase-frequency={} Hz, sstc={}, svpbmt={}, svinval={}, svnapot={}, ssaia={}, zicfiss={}",
+        "[--------] boot: hart caps: timebase-frequency={} Hz, sstc={}, svpbmt={}, svinval={}, svnapot={}, ssaia={}, zicfiss={}, zimop={}, zcmop={}",
         km.timebase_freq,
         km.hart_caps & boot_protocol::HART_CAP_SSTC != 0,
         km.hart_caps & boot_protocol::HART_CAP_SVPBMT != 0,
         km.hart_caps & boot_protocol::HART_CAP_SVINVAL != 0,
         km.hart_caps & boot_protocol::HART_CAP_SVNAPOT != 0,
         km.hart_caps & boot_protocol::HART_CAP_SSAIA != 0,
-        km.hart_caps & boot_protocol::HART_CAP_ZICFISS != 0
+        km.hart_caps & boot_protocol::HART_CAP_ZICFISS != 0,
+        caps & IMAGE_EXT_ZIMOP != 0,
+        caps & IMAGE_EXT_ZCMOP != 0
     );
     for aplic in km.aplics.as_slice()
     {
@@ -216,6 +227,11 @@ pub unsafe fn populate_kernel_mmio(
         km.imsic.group_index_bits,
         km.imsic.group_index_shift
     );
+    match unreported_image_ext(caps)
+    {
+        Some(ext) => Err(BootError::ExtensionNotReported(ext)),
+        None => Ok(()),
+    }
 }
 
 /// Query `EFI_RISCV_BOOT_PROTOCOL` for the boot hart ID.

@@ -39,6 +39,9 @@ pub const INVALID_MEMORY_CAP: u64 = 5;
 /// queued. After a lost request the driver resets the device, so the
 /// region is free of device DMA before the reply, and answers every later
 /// transfer and `BLK_REGISTER_REGION` with this code (fail-stop).
+///
+/// To a `BLK_UNREGISTER_REGION`: the region has ended, but devmgr did not
+/// withdraw its mapping, so the device may still reach its frames.
 pub const DEVICE_FAULT: u64 = 7;
 /// `BLK_REGISTER_REGION` refused for want of room: the caller's partition
 /// already holds `MAX_REGIONS_PER_PARTITION` regions, or

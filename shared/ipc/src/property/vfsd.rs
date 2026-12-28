@@ -104,13 +104,13 @@ pub(crate) fn mount_request_decodes(msg: &IpcMessage, badge: u64)
 /// vfsd's session-minter requests and replies
 /// (`services/vfsd/docs/vfs-ipc-interface.md` § Session minter), on `msg`
 /// badged `badge`: a request [`vfsd_labels::TABLE`] admits is read by
-/// [`vfsd_labels::decode_minter`] as the badge's minter, or refused with one
-/// of its three codes; what it reads, sent again as
-/// [`vfsd_labels::minter_message`] builds it, is read back the same; an
-/// owner id's name is 32 lower-case hexadecimal digits that spell its bytes;
-/// `data[0]` read as an owners notice holds exactly the bits it names; and a
-/// reply [`vfsd_labels::OwnersState::from_reply`] reads is the reply of the
-/// state it reads.
+/// [`vfsd_labels::decode_minter`] as the badge's minter and the fields it
+/// carries, or refused with the code its first fault has; what it reads, sent
+/// again as [`vfsd_labels::minter_message`] builds it, is read back the same;
+/// an owner id is its words' bytes, and its name 32 lower-case hexadecimal
+/// digits that spell them; `data[0]` read as an owners notice holds exactly
+/// the bits it names; and [`vfsd_labels::OwnersState::from_reply`] takes
+/// exactly the replies of the protocol's shape, as the state they carry.
 pub(crate) fn minter_requests_hold(msg: &IpcMessage, badge: u64)
 {
     minter_request_reads_back(msg, badge);
@@ -119,8 +119,8 @@ pub(crate) fn minter_requests_hold(msg: &IpcMessage, badge: u64)
 }
 
 /// [`minter_requests_hold`]'s first part: a request vfsd's table admits
-/// is read as its badge's minter and back as it was built, or refused with
-/// one of the decoder's codes.
+/// is read as it was sent and back as it was built, or refused with the code
+/// its first fault has.
 pub(crate) fn minter_request_reads_back(msg: &IpcMessage, badge: u64)
 {
     use vfsd_labels::minter_message;
@@ -144,8 +144,121 @@ pub(crate) fn minter_request_reads_back(msg: &IpcMessage, badge: u64)
     );
 }
 
+/// The code a session-minter request on `msg` badged `badge`, admitted by
+/// vfsd's table, is refused with, or `None` for one that is read. The first
+/// fault decides: a badge's identity other than 0 and 1; a session id whose
+/// generation, bits 16 to 47, is 0 or that has a bit above them; rights above
+/// bit 31; a path that is empty, longer than 240 bytes or longer than the
+/// words that carry it; and, for the two requests of capabilities, a count
+/// other than the request's.
+fn minter_refusal(msg: &IpcMessage, badge: u64) -> Option<u64>
+{
+    use crate::vfsd_errors::{INVALID_ARGUMENT, NO_SESSION, UNAUTHORIZED};
+    use vfsd_labels::{END_SESSION, OPEN_SESSION, OWNER_ROOT, PATH_ROOT, WATCH_OWNERS};
+    if badge & BADGE_IDENTITY > 1
+    {
+        return Some(UNAUTHORIZED);
+    }
+    let id = word_of(msg, 0);
+    let no_session = id >> 48 != 0 || id >> 16 == 0;
+    let bad_rights = word_of(msg, 1) >> 32 != 0;
+    match msg.label
+    {
+        OPEN_SESSION if msg.caps().len() != 3 => Some(INVALID_ARGUMENT),
+        WATCH_OWNERS if msg.caps().len() != 1 => Some(INVALID_ARGUMENT),
+        END_SESSION | PATH_ROOT | OWNER_ROOT if no_session => Some(NO_SESSION),
+        PATH_ROOT | OWNER_ROOT if bad_rights => Some(INVALID_ARGUMENT),
+        PATH_ROOT if block_at(msg, 2, 240).is_none() => Some(INVALID_ARGUMENT),
+        _ => None,
+    }
+}
+
+/// Whether `request` is the session-minter request `msg` carries: the
+/// operation of its label, with each field as the words and capabilities hold
+/// it (`services/vfsd/docs/vfs-ipc-interface.md` § Session minter).
+fn minter_request_is_as_sent(msg: &IpcMessage, request: &vfsd_labels::MinterRequest) -> bool
+{
+    use vfsd_labels::{MinterRequest, SessionId};
+    let id = word_of(msg, 0);
+    let names = |session: SessionId| {
+        u64::from(session.slot) == id & 0xFFFF && u64::from(session.generation) == id >> 16
+    };
+    let allows = |rights: u32| u64::from(rights) == word_of(msg, 1);
+    match (msg.label, request)
+    {
+        (
+            vfsd_labels::OPEN_SESSION,
+            &MinterRequest::Open {
+                receive,
+                mint,
+                charge,
+            },
+        ) => matches!(msg.caps(), &[a, b, c] if a == receive && b == mint && c == charge),
+        (vfsd_labels::END_SESSION, &MinterRequest::End { session }) => names(session),
+        (
+            vfsd_labels::PATH_ROOT,
+            MinterRequest::PathRoot {
+                session,
+                rights,
+                path,
+            },
+        ) =>
+        {
+            names(*session)
+                && allows(*rights)
+                && block_at(msg, 2, 240).is_some_and(|sent| same_path(path.as_bytes(), sent))
+        }
+        (
+            vfsd_labels::OWNER_ROOT,
+            &MinterRequest::OwnerRoot {
+                session,
+                rights,
+                owner,
+            },
+        ) =>
+        {
+            names(session)
+                && allows(rights)
+                && owner_is_the_words(owner, word_of(msg, 2), word_of(msg, 3))
+        }
+        (vfsd_labels::RESET_SESSIONS, MinterRequest::Reset)
+        | (vfsd_labels::OWNERS_STATE, MinterRequest::OwnersState) => true,
+        (vfsd_labels::WATCH_OWNERS, &MinterRequest::Watch { notification }) =>
+        {
+            matches!(msg.caps(), &[cap] if cap == notification)
+        }
+        (vfsd_labels::UNWATCH_OWNERS, &MinterRequest::Unwatch { watch }) => watch == id,
+        _ => false,
+    }
+}
+
+/// Whether `path` and `sent` hold the same bytes. A bounded proof compares
+/// them at one position, any of the 240 a path has, which is each of them: a
+/// loop over a path's whole length passes the memory a proof is given.
+fn same_path(path: &[u8], sent: &[u8]) -> bool
+{
+    #[cfg(kani)]
+    {
+        let at: usize = kani::any();
+        path.len() == sent.len() && path.get(at) == sent.get(at)
+    }
+    #[cfg(not(kani))]
+    {
+        path == sent
+    }
+}
+
+/// Whether `owner`'s bytes are those of `low` and then `high`, each word's
+/// low byte first.
+fn owner_is_the_words(owner: vfsd_labels::OwnerId, low: u64, high: u64) -> bool
+{
+    u128::from_le_bytes(owner.0) == u128::from(low) | (u128::from(high) << 64)
+}
+
 /// A session-minter request on `msg` badged `badge` that vfsd's table
-/// admits is read as its badge's minter, or refused with one of the decoder's codes: the
+/// admits is read as its badge's minter and as it was sent
+/// ([`minter_request_is_as_sent`]) exactly when it has no fault, and is
+/// otherwise refused with its first fault's code ([`minter_refusal`]): the
 /// read, when there is one.
 pub(crate) fn minter_request_decodes(
     msg: &IpcMessage,
@@ -160,26 +273,36 @@ pub(crate) fn minter_request_decodes(
     {
         return None;
     };
+    let refusal = minter_refusal(&msg, badge);
     match decode_minter(op, &admitted)
     {
         Ok((minter, request)) =>
         {
             assert!(
-                Minter::from_identity(badge & BADGE_IDENTITY) == Some(minter),
+                refusal.is_none(),
+                "a session-minter request was read that is to be refused"
+            );
+            let named = match badge & BADGE_IDENTITY
+            {
+                0 => minter == Minter::Sessiond,
+                1 => minter == Minter::Test,
+                _ => false,
+            };
+            assert!(
+                named,
                 "a session-minter request was read as another minter's"
+            );
+            assert!(
+                minter_request_is_as_sent(&msg, &request),
+                "a session-minter request was not read as it was sent"
             );
             Some((minter, request))
         }
         Err(code) =>
         {
             assert!(
-                matches!(
-                    code,
-                    crate::vfsd_errors::UNAUTHORIZED
-                        | crate::vfsd_errors::INVALID_ARGUMENT
-                        | crate::vfsd_errors::NO_SESSION
-                ),
-                "a session-minter request was refused with another code"
+                refusal == Some(code),
+                "a session-minter request was refused that is to be read, or with another code"
             );
             None
         }
@@ -198,11 +321,16 @@ fn hex_digit(d: u8) -> Option<u8>
 }
 
 /// [`minter_requests_hold`]'s second part: the owner id `data[0]` and
-/// `data[1]` carry round-trips its words, and its name spells its bytes.
+/// `data[1]` carry is their bytes and round-trips them, and its name spells
+/// its bytes.
 pub(crate) fn owner_name_spells_its_bytes(msg: &IpcMessage)
 {
     use vfsd_labels::OwnerId;
     let owner = OwnerId::from_words(msg.word(0), msg.word(1));
+    assert!(
+        owner_is_the_words(owner, word_of(msg, 0), word_of(msg, 1)),
+        "an owner id was not its words' bytes"
+    );
     let [low, high] = owner.words();
     assert!(
         OwnerId::from_words(low, high) == owner,
@@ -222,8 +350,9 @@ pub(crate) fn owner_name_spells_its_bytes(msg: &IpcMessage)
 }
 
 /// [`minter_requests_hold`]'s third part: `data[0]` read as an owners
-/// notice holds exactly the bits it names, and a reply read as an owners
-/// state is the reply of that state.
+/// notice holds exactly the bits it names, and a reply is read as an owners
+/// state exactly when it is `SUCCESS` with two data words, the first 0 or 1,
+/// and no capability: the state's two words, whose reply it is.
 pub(crate) fn owners_wire_reads_what_it_carries(msg: &IpcMessage)
 {
     use vfsd_labels::{OWNERS_LOST, OWNERS_RETURNED, OwnersNotice, OwnersState};
@@ -247,7 +376,19 @@ pub(crate) fn owners_wire_reads_what_it_carries(msg: &IpcMessage)
             );
         }
     }
-    if let Some(state) = OwnersState::from_reply(msg)
+    let expected = match (msg.label, msg.words(), msg.caps())
+    {
+        (0, &[present @ (0 | 1), losses], []) => Some(OwnersState {
+            present: present == 1,
+            losses,
+        }),
+        _ => None,
+    };
+    assert!(
+        OwnersState::from_reply(msg) == expected,
+        "an owners state reply was misjudged"
+    );
+    if let Some(state) = expected
     {
         let reply = state.reply();
         assert!(

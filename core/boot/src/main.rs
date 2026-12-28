@@ -3386,7 +3386,7 @@ unsafe fn step9_populate_boot_info(
     let tables = snapshot.map();
     let mut kernel_mmio = KernelMmio::zero();
     // SAFETY: the tables are identity-mapped and nothing writes them.
-    unsafe { arch::current::populate_kernel_mmio(firm, tables, &mut kernel_mmio) };
+    unsafe { arch::current::populate_kernel_mmio(firm, tables, &mut kernel_mmio) }?;
 
     // mmio_apertures: the windows the firmware tables, the arch defaults and
     // the framebuffer name, clipped by the UEFI map; the map's MMIO

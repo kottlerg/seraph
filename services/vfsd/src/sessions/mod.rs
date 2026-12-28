@@ -329,9 +329,10 @@ fn open(
     // object a wait set takes (a Notification, an EventQueue) would be reported
     // for good, no receive taking what it holds. Every cap of the session is
     // minted from `mint`, and one that carries caps on (a creation's, a
-    // relay's) needs GRANT.
+    // relay's) needs GRANT. memmgr judges which node `charge` names.
     if !endpoint_grants(receive, syscall::RIGHTS_EP_RECEIVE)
         || !endpoint_grants(mint, syscall::RIGHTS_EP_SEND_GRANT)
+        || !endpoint_grants(charge, syscall::RIGHTS_EP_SEND)
     {
         delete_caps(&caps);
         return Err(vfsd_errors::INVALID_ARGUMENT);
@@ -1210,9 +1211,10 @@ fn request_page(handle: u64, ipc_buf: *mut u64) -> Result<(u64, u64), u64>
 
 /// A run of `pages` contiguous pages from memmgr charged to the node of
 /// `handle`, a session's charge-only handle: its Memory cap, which carries
-/// `RETYPE`, and region id. `OUT_OF_MEMORY` when memmgr gives none or
-/// vfsd's `CSpace` has no slot for the handle's copy, `IO_ERROR` when the
-/// call fails or the reply carries no usable run.
+/// `RETYPE`, and region id. `INVALID_ARGUMENT` when `handle` names no live
+/// node, `OUT_OF_MEMORY` when memmgr gives none or vfsd's `CSpace` has no slot
+/// for the handle's copy, `IO_ERROR` when the call fails or the reply carries
+/// no usable run.
 ///
 /// The same request as a filesystem driver's session page
 /// (`services/fs/session/src/charged.rs`, `request_page`).
@@ -1242,6 +1244,9 @@ fn request_pages(handle: u64, pages: u64, ipc_buf: *mut u64) -> Result<(u64, u64
     {
         memmgr_errors::SUCCESS =>
         {}
+        // The count and the flags are vfsd's own, so what memmgr refuses is
+        // the handle.
+        memmgr_errors::INVALID_ARGUMENT => return Err(vfsd_errors::INVALID_ARGUMENT),
         memmgr_errors::LIMIT
         | memmgr_errors::OUT_OF_MEMORY_CONTIGUOUS
         | memmgr_errors::OUT_OF_MEMORY_BEST_EFFORT

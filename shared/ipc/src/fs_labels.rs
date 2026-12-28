@@ -13,9 +13,15 @@
 //! [`decode_endpoint`] here, beside the encoder and the reply
 //! ([`endpoint_message`], [`endpoint_reply`]) that vfsd uses
 //! (`services/fs/docs/fs-driver-protocol.md` § Per-session endpoints). A client
-//! reads the replies of varying shape, those of the two reads, with
-//! [`read_reply`] and [`read_memory_reply`], and every other with
-//! [`crate::reply::take`].
+//! reads the replies of the two reads with [`read_reply`] and
+//! [`read_memory_reply`], and every other but a write's with
+//! [`crate::reply::take`]. The reply to an `FS_WRITE` or an
+//! [`FS_WRITE_MEMORY`] varies in shape too, and `take` would refuse it, deleting
+//! a source cap it returns: an append's success carries a second word, an
+//! `fs_errors::EXTENDED` the file's new length, and every reply of the
+//! driver's to an [`FS_WRITE_MEMORY`] the source cap. A client reads it by
+//! `services/fs/docs/fs-driver-protocol.md` § Label 4: `FS_WRITE` and § Label
+//! 12: `FS_WRITE_MEMORY`.
 
 // Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
 // defines functions, imports the prelude the crate root imports.
@@ -119,8 +125,10 @@ pub const FS_MOUNT: u64 = 10;
 ///
 /// Reply (label `fs_errors::SUCCESS`): `data[0]` = `bytes_written`
 /// (short on `NO_SPACE` or cluster-boundary truncation; callers iterate).
-/// `caps[0]` = the source Memory cap moved back to the caller. Errors per
-/// [`fs_errors`]. With [`WRITE_APPEND`] the bytes go to the end of the file.
+/// Errors per [`fs_errors`], `EXTENDED` with the file's new length in
+/// `data[0]`. In every reply of the driver's, an error included, `caps[0]` =
+/// the source Memory cap moved back to the caller. With [`WRITE_APPEND`] the
+/// bytes go to the end of the file.
 pub const FS_WRITE_MEMORY: u64 = 12;
 /// Create a new file in a directory.
 ///

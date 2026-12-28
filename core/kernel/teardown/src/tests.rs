@@ -167,6 +167,8 @@ fn page(page: usize) -> Page
 
 impl Steps for Fake
 {
+    type Left = Self;
+
     fn next(&mut self) -> Option<Object>
     {
         self.stack.pop().map(|object| Object(address(object)))
@@ -392,6 +394,11 @@ impl Steps for Fake
             }
             self.release_all(self.owner);
         }
+    }
+
+    fn left(&mut self) -> Self
+    {
+        core::mem::replace(self, Self::new(&[], 1))
     }
 }
 

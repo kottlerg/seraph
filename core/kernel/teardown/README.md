@@ -9,8 +9,8 @@ crate knows no kernel type: an object and an arena page are addresses it hands b
 (`core/kernel/src/cap/object/teardown.rs`). It provides:
 
 - **The teardown** (`teardown`): the steps for each kind of object (`Kind`), and the loop that goes
-  on with whatever an object leaves unreferenced, in one future that returns the steps when nothing
-  is left. A poll makes one step.
+  on with whatever an object leaves unreferenced, in one future that returns what the steps leave to
+  its driver when nothing is left. A poll makes one step.
 - **The sort of the pages a dead `CSpace` keeps**, by address and in place, `SORT_BATCH` steps a
   poll.
 

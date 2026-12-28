@@ -440,7 +440,7 @@ fn offset_in(base: u64, page: *mut ArenaPage) -> u64
 /// The page a hosted teardown leaves to its driver: the first of the create-time
 /// slab, which holds the object and the teardown's state.
 #[derive(Clone, Copy)]
-struct LastPage
+pub(super) struct LastPage
 {
     /// The slab's Memory object, whose reference is not released yet.
     memory: NonNull<KernelObjectHeader>,
@@ -611,6 +611,9 @@ impl Kernel
 
 impl Steps for Kernel
 {
+    /// The page that holds a hosted teardown's state.
+    type Left = Option<LastPage>;
+
     fn next(&mut self) -> Option<Object>
     {
         debug_assert!(
@@ -1147,6 +1150,11 @@ impl Steps for Kernel
             unsafe { self.release(memory) };
         }
     }
+
+    fn left(&mut self) -> Option<LastPage>
+    {
+        self.last_page.take()
+    }
 }
 
 /// Poll `future` once: one step of a teardown. The one place where a teardown's
@@ -1302,14 +1310,14 @@ unsafe fn step(node: NonNull<Node>) -> bool
     // SAFETY: `begin` wrote it, and it is dropped once, below.
     let place = unsafe { &mut *future };
     // SAFETY: it never moves.
-    let Poll::Ready(kernel) = poll_step(unsafe { Pin::new_unchecked(place) })
+    let Poll::Ready(last_page) = poll_step(unsafe { Pin::new_unchecked(place) })
     else
     {
         return false;
     };
     // SAFETY: the future is over and is not polled again.
     unsafe { core::ptr::drop_in_place(future) };
-    let Some(page) = kernel.last_page
+    let Some(page) = last_page
     else
     {
         crate::fatal("teardown: a hosted teardown ended without its page");

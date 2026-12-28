@@ -98,6 +98,9 @@ pub enum Stopped
 /// when it returns, and keeps its own place in a walk until the walk is done.
 pub trait Steps
 {
+    /// What a teardown leaves to whoever makes its last step.
+    type Left;
+
     /// Take the object left unreferenced most recently off the stack.
     fn next(&mut self) -> Option<Object>;
     fn kind(&self, object: Object) -> Kind;
@@ -171,6 +174,10 @@ pub trait Steps
     fn free_donations(&mut self) -> Step;
     /// Release the references the group's donations held.
     fn release_donations(&mut self);
+
+    /// Give out what is left to do once every object is torn down. Called once,
+    /// last.
+    fn left(&mut self) -> Self::Left;
 }
 
 /// Steps of the sort of kept pages between two pauses. A step reads one or two
@@ -239,14 +246,14 @@ impl<F: Future> Future for Apart<'_, F>
 }
 
 /// Tear down `first` and every object that leaves unreferenced, one step a
-/// poll, and return the steps.
+/// poll, and return what the steps leave ([`Steps::left`]).
 ///
 /// `steps` stays at one address from the first poll to the end.
 #[expect(
     clippy::manual_async_fn,
     reason = "an async fn's future holds a by-value argument twice"
 )]
-pub fn teardown<S: Steps>(mut steps: S, first: Object) -> impl Future<Output = S>
+pub fn teardown<S: Steps>(mut steps: S, first: Object) -> impl Future<Output = S::Left>
 {
     async move {
         let s = &mut steps;
@@ -299,7 +306,7 @@ pub fn teardown<S: Steps>(mut steps: S, first: Object) -> impl Future<Output = S
             let Some(next) = s.next()
             else
             {
-                return steps;
+                return s.left();
             };
             object = next;
         }

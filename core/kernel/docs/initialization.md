@@ -227,7 +227,7 @@ again from the recorded BootInfo address.
    when it lies above the RAM ceiling; the arch kernel MMIO regions above that ceiling,
    uncacheable (xAPIC and I/O APIC on x86-64; UART, APLIC and IMSIC on RISC-V, where one below
    the ceiling takes its memory type from the platform PMAs); and the AP trampoline page as a
-   4 KiB RWX identity page, retired in Phase 8. BootInfo and boot modules are not mapped: after
+   4 KiB RWX identity page, unmapped in Phase 8. BootInfo and boot modules are not mapped: after
    activation the kernel reaches them through the direct map.
 6. Activate the root again, which drops any translation cached while stage 2 filled
    entries stage 1 left empty, and record the carve frames stage 2 used
@@ -714,8 +714,6 @@ Phase 7.
      list. Init donates every reclaim cap to memmgr's pool at reap,
      and the buddy is sealed after handoff, so no reclaim page returns
      to it.
-   - Ranges flagged `RECLAIM_FLAG_LATE` are skipped here and minted in
-     Phase 8 (see Late-Reclaim below).
    - The ranges keep their contents here: the kernel reads the `BootInfo` page and
      the reclaim array through Phase 9, and Phase 9 zeroes every recorded range
      before init is enqueued (`cap::scrub_reclaim_ranges`).
@@ -771,30 +769,25 @@ The scratch pages and bundle layout are described in
       PerCpuData::current (set_idle, set_current, percpu::init_current_thread)
 3. Emit: "scheduler initialised, N CPUs"
 3a. Record the boot CPU's core key (`topology::record_this_cpu(0)`) before starting the APs
-4. For each AP listed in BootInfo.cpu_ids[1..cpu_count]:
+4. Copy the startup code into the trampoline page (ap_start::init). Then, for each AP listed
+   in BootInfo.cpu_ids[1..cpu_count] (ap_start::start):
    a. Patch per-AP startup parameters into the trampoline page
    b. Send SIPI (x86-64) / SBI HSM hart_start after a data fence (RISC-V)
-   c. Spin on an Acquire load of APS_READY until it reaches this AP's index (the AP
-      increments it with a Release fetch_add once online) before launching the next AP
-      (the Acquire load doubles as the barrier guaranteeing the AP has
-      jumped from the trampoline page to its kernel-VA entry). The spin is bounded by
-      elapsed time, AP_ONLINE_BUDGET_US per AP. Before that increment the AP records its
-      core key (`topology::record_this_cpu(cpu_id)` in `kernel_entry_ap`).
+   c. Spin until the AP is in the online set (`cpu_online::is_online`, an Acquire load of
+      the bit the AP sets with Release) before launching the next AP (the Acquire load
+      doubles as the barrier guaranteeing the AP has jumped from the trampoline page to its
+      kernel-VA entry). The spin is bounded by elapsed time, AP_ONLINE_BUDGET_US per AP.
+      Before it enters the set the AP records its core key
+      (`topology::record_this_cpu(cpu_id)` in `kernel_entry_ap`), and after it the AP
+      flushes its whole TLB (cpu-stop.md § The online set).
 4a. Build the sibling rings (`topology::build_sibling_rings`): halts by name when a CPU's key
    is missing or repeated; emits "topology: N core(s), at most M thread(s) per core"
 5. Run the entropy power-on self-test across all online CPUs: each CPU captured
    a sample from its generator during bringup, and the BSP now checks per-CPU
    independence and basic sanity, printing PASS/FAIL.
 6. Tear down the low-VA identity mapping at the trampoline PA via
-   mm::paging::unmap_identity_page (TLB shootdown to all other CPUs). The
-   page's parameter block carried the AP entry point and idle-stack VAs,
-   which would reveal the layout; Phase 9 zeroes it with every other
-   reclaim range before init runs.
-7. Mint a late-reclaim Memory cap over the trampoline page via
-   cap::mint_late_reclaim_memory_caps; the descriptor lands in
-   cspace_layout so init sees the cap through the standard CSpace
-   handoff in Phase 9.
-8. Check that the direct map leaves out the handoff stack's guard page (when Phase 3 found
+   mm::paging::unmap_identity_page (TLB shootdown to all other CPUs).
+7. Check that the direct map leaves out the handoff stack's guard page (when Phase 3 found
    one), every idle stack's guard page, and on riscv64 every SSE stack's guard page, and emit
    the guard-table reserve's use
    ("stack guards: N of M guard tables left"; [memory-internals.md](memory-internals.md)
@@ -811,71 +804,62 @@ The run-queue structure, idle priority, and idle-thread loop are specified in
 [scheduler.md](scheduler.md) § Run Queue Structure and § Idle Thread; the step-5
 self-test in [entropy.md](entropy.md) § Boot wiring and lifecycle.
 
-The AP SIPI trampoline page is flagged `RECLAIM_FLAG_LATE` in
-`BootInfo.reclaim_ranges` ([boot-flow.md](../../boot/docs/boot-flow.md) § Step 9: Populate
-BootInfo). `cap::mint_reclaim_memory_caps` skips it in Phase 7; this phase mints it
-after SMP bringup completes and `mm::paging::unmap_identity_page` retires the low-VA identity-RWX
-mapping. (Both arches install this identity mapping in Phase 3 — the
+The kernel keeps the trampoline page for the starts after a stop ([cpu-stop.md](cpu-stop.md) § The
+restart), which map it again while they run. Its parameter block carries the AP entry point and the
+idle-stack VAs, which would reveal the layout, so no capability covers it: it is in no
+`BootInfo.reclaim_ranges` entry ([boot-flow.md](../../boot/docs/boot-flow.md) § Step 9: Populate
+BootInfo). (Both arches install the identity mapping in Phase 3 — the
 trampoline must remain executable at its PA while PC walks the
-post-`csrw satp` / post-CR3-write instructions.) The late-mint
-completes before Phase 9 consumes `cspace_layout`, so the descriptor
-still flows through the standard CSpace handoff.
+post-`csrw satp` / post-CR3-write instructions.)
 
 APs depend only on Phase 3–8 state (direct map, per-CPU storage, interrupts, the entropy
 pool, scheduler idle threads); they never touch init's address space or any Phase-9
-state, so SMP bringup completes within Phase 8 and the trampoline page
-is reclaim-safe by the time Phase 9 consumes `cspace_layout`.
+state, so SMP bringup completes within Phase 8.
 
-**Failure mode:** Phase 8 allocates nothing from the buddy: the scheduler slab, the idle TCB
-slab, and the idle stacks come from the Phase 4 per-CPU storage, and a failure to allocate
-them halts in Phase 4. Step 7 retypes the late-reclaim Memory cap's body from `SEED_MEMORY`
-and inserts the cap into the root CSpace; a SEED or CSpace failure there halts through
-`fatal`. Step 8 halts on a mapped guard page ("the handoff stack's guard page is
-mapped", "an idle stack's guard page is mapped"). A rejected `start_ap` (riscv64,
-where SBI reports a hart it cannot start), or a zero `BootInfo.ap_trampoline_page` with more
-than one CPU listed, is fatal: every CPU the boot
-reported is assumed online from Phase 8 on (IPI targets, scheduler placement, affinity), so a
-CPU that cannot be started halts the boot with a descriptive message.
-On x86-64, a kernel root page table above 4 GiB is fatal before the first SIPI: the AP trampoline
-loads CR3 with a 32-bit move. The trampoline also sets `CR4.LA57` with paging off when the BSP
-runs 5-level paging, so every AP walks the kernel root at the BSP's depth.
-A started CPU that does not announce itself within `AP_ONLINE_BUDGET_US` (10 s) halts the
-boot with "FATAL: smp: a listed CPU did not come online", after a line naming the CPU's
-index and hardware id, the last bring-up step the AP recorded (`step=`), and on riscv64 the
-firmware's state of the hart; on x86-64 that wait is the only signal, since SIPI delivery is
-unacknowledged and `start_ap` cannot report a delivery failure. The AP records a step in one word
-(`ap_step`) as each stage of `kernel_entry_ap` completes, and the boot CPU clears the word before
-each start, since APs start one at a time, so a hart that does not come online stopped in the stage
-after the last step it recorded. The steps, in order, each named with the stage that completes it:
-`not-entered` (it never reached `kernel_entry_ap`: it is in the firmware or the trampoline),
-`entered`, `per-cpu` (`gdt::init_ap`, `percpu::init_ap` and its stack floor), `trap-vector`
-(`idt::load`), `memory-types` (`cpu::establish_memory_types`), `interrupt-controller`
-(`interrupts::init_ap`), `user-state` (`cpu::disable_unswitched_user_state`), `perfmon`
-(`perfmon::init_this_cpu`), `mitigations` (`speculation::apply_mitigations_this_cpu`),
+**Failure mode:** Phase 8 allocates nothing from the buddy: the scheduler slab, the idle TCB slab,
+and the idle stacks come from the Phase 4 per-CPU storage, and a failure to allocate them halts in
+Phase 4. Step 7 halts on a mapped guard page ("the handoff stack's guard page is mapped", "an idle
+stack's guard page is mapped"). A rejected `start_ap` (riscv64, where SBI reports a hart it cannot
+start), or a zero `BootInfo.ap_trampoline_page` with more than one CPU listed, is fatal: every CPU
+the boot reported is assumed started from Phase 8 on (affinity, the per-CPU tables, scheduler
+placement), so a CPU that cannot be started halts the boot with a descriptive message. On x86-64, a
+kernel root page table above 4 GiB is fatal before the first SIPI: the AP trampoline loads CR3 with
+a 32-bit move. The trampoline also sets `CR4.LA57` with paging off when the BSP runs 5-level paging,
+so every AP walks the kernel root at the BSP's depth. A started CPU that does not announce itself
+within `AP_ONLINE_BUDGET_US` (10 s) halts the boot with "FATAL: smp: a listed CPU did not come
+online", after a line naming the CPU's index and hardware id, the last bring-up step the AP recorded
+(`step=`), and on riscv64 the firmware's state of the hart; on x86-64 that wait is the only signal,
+since SIPI delivery is unacknowledged and `start_ap` cannot report a delivery failure. The AP
+records a step in one word (`ap_step`) as each stage of `kernel_entry_ap` completes, and the boot
+CPU clears the word before each start, since APs start one at a time, so a hart that does not come
+online stopped in the stage after the last step it recorded. The steps, in order, each named with
+the stage that completes it: `not-entered` (it never reached `kernel_entry_ap`: it is in the
+firmware or the trampoline), `entered`, `per-cpu` (`gdt::init_ap`, `percpu::init_ap` and its stack
+floor), `trap-vector` (`idt::load`), `memory-types` (`cpu::establish_memory_types`),
+`interrupt-controller` (`interrupts::init_ap`), `user-state` (`cpu::disable_unswitched_user_state`),
+`perfmon` (`perfmon::init_this_cpu`), `mitigations` (`speculation::apply_mitigations_this_cpu`),
 `shadow-stack` (`shadow_stack::prepare_ap` and `enable`, which run only when the boot CPU turned
-shadow stacks on), `syscall` (`syscall::init`), `timer` (`timer::init_ap`: its timer runs
-and its interrupts are enabled), `hardlockup` (`perfmon::arm_this_cpu`), `tagged-tlb`
+shadow stacks on), `syscall` (`syscall::init`), `timer` (`timer::init_ap`: its timer runs and its
+interrupts are enabled), `hardlockup` (`perfmon::arm_this_cpu`), `tagged-tlb`
 (`paging::enable_tagged_tlb` and the check of its tag count), `announce` (it is about to print its
 online line), and `entropy` (the online line and `entropy::init_ap`, told apart by whether the line
-printed); after `entropy` only `topology::record_this_cpu` and the `APS_READY` increment remain.
+printed); after `entropy` only `topology::record_this_cpu` and the entry into the online set remain.
 `timer::init_ap` waits on nothing, so a hart that stopped in it was in an interrupt it took as it
 enabled interrupts, or, on riscv64, halted by its `fatal` path (`timer: init_ap before BSP
 timer::init`, a timebase the boot CPU never recorded), which prints its message; and from `timer` on
 a hart can stop in an interrupt taken past its last step; a hart the host stopped running stops at
-whatever step it had reached. Each record is one relaxed store that nothing waits on.
-On riscv64 the line also carries
-`hart_status=`, the SBI HSM status `hart_get_status` returns for the hart (`0x0` started, `0x2`
-start pending: the firmware never handed the hart to S-mode), or `hart_status_err=` with the SBI
-error (`ap_trampoline::firmware_start_status`). An AP that provides fewer
-hardware TLB tags than the BSP configured halts itself with
-"AP provides fewer hardware TLB tags than the BSP configured" before announcing itself, so
-the BSP's wait then expires the same way. An x86-64 AP that lacks the CET shadow stacks the
-BSP turned on halts itself the same way ("AP lacks the CET shadow stacks the BSP enabled",
-from `shadow_stack::prepare_ap` in `kernel_entry_ap`, which otherwise turns them on before
-the AP's timer), and so does a riscv64 hart whose firmware refuses them ("this hart cannot run on
-the shadow stacks the boot hart decided on", from `shadow_stack::enable`). An x86-64 AP that does
-not enumerate a transient-execution MSR control the BSP selected halts itself the same way, before
-it touches the MSR ("CPU lacks the <control> the boot CPU selected", from
+whatever step it had reached. Each record is one relaxed store that nothing waits on. On riscv64 the
+line also carries `hart_status=`, the SBI HSM status `hart_get_status` returns for the hart (`0x0`
+started, `0x2` start pending: the firmware never handed the hart to S-mode), or `hart_status_err=`
+with the SBI error (`ap_trampoline::firmware_start_status`). An AP that provides fewer hardware TLB
+tags than the BSP configured halts itself with "AP provides fewer hardware TLB tags than the BSP
+configured" before announcing itself, so the BSP's wait then expires the same way. An x86-64 AP that
+lacks the CET shadow stacks the BSP turned on halts itself the same way ("AP lacks the CET shadow
+stacks the BSP enabled", from `shadow_stack::prepare_ap` in `kernel_entry_ap`, which otherwise turns
+them on before the AP's timer), and so does a riscv64 hart whose firmware refuses them ("this hart
+cannot run on the shadow stacks the boot hart decided on", from `shadow_stack::enable`). An x86-64
+AP that does not enumerate a transient-execution MSR control the BSP selected halts itself the same
+way, before it touches the MSR ("CPU lacks the <control> the boot CPU selected", from
 `speculation::apply_mitigations_this_cpu` in `kernel_entry_ap`;
 [transient-execution.md](transient-execution.md) § Controls). On riscv64 an AP that cannot be an
 APLIC MSI target (a firmware hart id past the target's hart index, or outside the reported IMSIC
@@ -894,9 +878,8 @@ the boot continues; the marker is matched by the `run --runs` fail regex, which 
 (see [entropy.md](entropy.md) § Testing).
 
 **Completion criterion:** Per-CPU scheduler state and idle threads are
-initialised for all CPUs, every AP has incremented `APS_READY`, the
-trampoline identity mapping is torn down, and its Memory cap is in init's
-CSpace descriptor table.
+initialised for all CPUs, every AP is in the online set, and the
+trampoline identity mapping is torn down.
 
 ---
 
@@ -1105,7 +1088,7 @@ The expiry of the halted CPU's own sleep list and carry queue ends with it, as f
 | 5 | CPU hardware (IDT/GDT/TSS/stvec); shadow stacks where present; seed entropy pool | Halt: hardware initialisation failure |
 | 6 | Platform resource validation | Halt: null entries with non-zero count, or entries slice outside Usable/Loaded memory; malformed or RAM-intersecting entries skipped |
 | 7 | Capability system + root CSpace | Halt: OOM; boot descriptors exceed the InitInfo region ceiling; drained RAM extents or boot capabilities exceed the InitInfo descriptor capacity |
-| 8 | Scheduler + idle threads, SMP bringup, AP trampoline reclaim, entropy self-test | Halt: rejected start_ap (riscv64); kernel root page table above 4 GiB (x86-64); zero ap_trampoline_page with more than one CPU listed; late-reclaim cap mint failure (SEED / CSpace) or boot capabilities exceeding the InitInfo descriptor capacity; a started CPU that does not announce itself within `AP_ONLINE_BUDGET_US`, including an AP that halts itself (too few TLB tags; an x86-64 AP without the CET shadow stacks the BSP enabled; a riscv64 hart id no APLIC MSI can target; a riscv64 `vlenb` other than the boot hart's, no Vector extension, no writable `sstateen0` or `senvcfg`, AIA CSRs kept from S-mode, or no ASID-tagged TLB); a mapped handoff or idle stack guard page; an entropy self-test FAIL is printed and the boot continues |
+| 8 | Scheduler + idle threads, SMP bringup, entropy self-test | Halt: rejected start_ap (riscv64); kernel root page table above 4 GiB (x86-64); zero ap_trampoline_page with more than one CPU listed; a started CPU that does not announce itself within `AP_ONLINE_BUDGET_US`, including an AP that halts itself (too few TLB tags; an x86-64 AP without the CET shadow stacks the BSP enabled; a riscv64 hart id no APLIC MSI can target; a riscv64 `vlenb` other than the boot hart's, no Vector extension, no writable `sstateen0` or `senvcfg`, AIA CSRs kept from S-mode, or no ASID-tagged TLB); a mapped handoff or idle stack guard page; an entropy self-test FAIL is printed and the boot continues |
 | 9 | Init creation, reclaim-range scrub, scheduler entry (user mode) | Halt: invalid InitImage, OOM, init's kernel stack guard page not unmapped, a reclaim_ranges count above MAX_RECLAIM_RANGES, or a malformed BootInfo.boot_device |
 
 ---
@@ -1120,6 +1103,7 @@ The expiry of the halted CPU's own sleep list and carry queue ends with it, as f
 [Memory Map Translation](../../boot/docs/memory-map.md),
 [Page Tables](../../boot/docs/page-tables.md), [core/kernel/README.md](../README.md),
 [Capability Subsystem Internals](capability-internals.md),
+[Stopping and Restarting a CPU](cpu-stop.md),
 [Kernel Cross-Boundary Disclosure Inventory](cross-boundary-disclosure.md),
 [Kernel Entropy Subsystem](entropy.md), [Memory Subsystem Internals](memory-internals.md),
 [SMP Scheduling and Locking Invariants](scheduling-internals.md),

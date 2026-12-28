@@ -1301,9 +1301,8 @@ less-trusted source validate its shape before relying on it.
 
 At boot, the kernel creates init's Thread, AddressSpace, and CSpace and populates
 the CSpace with an initial set of capabilities covering all available resources.
-The kernel mints these during Phases 7–9 of
-[initialization.md](../core/kernel/docs/initialization.md#phase-7-capability-system)
-(Phase 8 mints the late-reclaim cap over the AP trampoline page).
+The kernel mints these during Phases 7 and 9 of
+[initialization.md](../core/kernel/docs/initialization.md#phase-7-capability-system).
 
 - Memory capabilities for all usable physical memory
 - Mmio capabilities (Map | Write), one per `BootInfo.mmio_apertures` entry Phase 6 validates,

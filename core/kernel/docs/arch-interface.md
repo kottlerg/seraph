@@ -455,6 +455,10 @@ pub fn read_stack_pointer() -> u64;
 
 /// Clear the kernel identity-map leaf for `pa` and shoot it down on every CPU.
 pub unsafe fn unmap_identity_page(pa: u64);
+/// Write that leaf again with `flags`, in the leaf table it was cleared from;
+/// whether there is one. No CPU is told: the one that fetches through the
+/// mapping, the one being started, flushes its TLB first.
+pub unsafe fn map_identity_page(pa: u64, flags: PageFlags) -> bool;
 
 /// The kernel's paging entries, as `mm::direct_map` edits them: the holes below
 /// the kernel stacks and the shadow-stack pages of the direct map
@@ -502,7 +506,8 @@ pub unsafe fn flush_kernel_page(virt: u64);
 /// INVPCID's all-context form with tagged TLBs and a CR3 reload without them;
 /// RISC-V `sfence.vma zero, zero`. The kernel-stack guards' flush at a
 /// switch-in and in `sched::enter` before init's first run
-/// (memory-internals.md § Kernel Stack Guards).
+/// (memory-internals.md § Kernel Stack Guards), and that of a CPU that enters or
+/// leaves the online set (memory-internals.md § SMP TLB Shootdown).
 pub unsafe fn flush_all_contexts();
 ```
 
@@ -657,6 +662,9 @@ pub fn are_enabled() -> bool;
 /// APLIC domain implements), indexed by id (`aia::init_route_storage`).
 pub unsafe fn init(allocator: &mut mm::BuddyAllocator);
 pub unsafe fn init_ap();
+/// CPU `cpu`'s device-interrupt slots, empty when it has none: a CPU that starts
+/// after a stop delivers each occupied one once (cpu-stop.md § Interrupts).
+pub fn device_slots(cpu: usize) -> &'static [irq::SlotEntry];
 /// Initialise the BSP's own interrupt-controller state that needs its per-CPU
 /// pointer, once, after `init` and `percpu::init_bsp`: RISC-V's BSP IMSIC file,
 /// whose first AIA CSR access recovers from a trap (`init_ap` does the same for
@@ -843,6 +851,9 @@ discovered timebase, per
 /// period (BSP), or the per-AP equivalent. Call after `interrupts::init`.
 pub unsafe fn init(period_us: u64);
 pub unsafe fn init_ap(period_us: u64);
+/// Stop this CPU's timer, a pending tick included, until `init_ap` starts it
+/// again (cpu-stop.md § The stop). Call with interrupts disabled.
+pub unsafe fn stop_this_cpu();
 
 /// Monotonic system-wide tick counter (units of timer periods), derived from a
 /// globally consistent clock (x86-64 TSC; RISC-V `time` CSR), and its rate.
@@ -1170,6 +1181,11 @@ pub unsafe fn select_mitigations();
 /// AP), through whose code segment that `#GP` is delivered.
 pub unsafe fn apply_mitigations_this_cpu();
 
+/// Flush the branch predictions of the calling CPU, which stops, so that its
+/// next start takes none that user mode trained (x86-64: an IBPB where the CPU
+/// has one; RISC-V: nothing). No thread runs on it before that start.
+pub unsafe fn flush_predictions_for_stop();
+
 /// One word of the mitigation state for `SYS_SYSTEM_INFO(SpeculationControls)`:
 /// the view `view` names (`SPECULATION_VIEW_*`), `InvalidArgument` for an
 /// unknown view, and `NotSupported` for every view on RISC-V.
@@ -1215,9 +1231,12 @@ pub unsafe fn apply_grant(state: &ArchPmu, reader: bool);
 /// `hardlockup::on_overflow`; returns the overflow period in counted cycles, or why the CPU did
 /// not arm (`NotArmed`, which the boot log names). riscv64 takes the overflow through the SBI SSE
 /// local PMU overflow event (`sse`), x86-64 as an NMI from the local APIC's performance-counter
-/// entry (`idt::nmi_handler`). Called once per CPU at its bring-up, by `perfmon::arm_this_cpu`,
+/// entry (`idt::nmi_handler`). Called once at every start of the CPU, by `perfmon::arm_this_cpu`,
 /// after `init`, once the CPU's timer runs, with interrupts disabled.
 pub unsafe fn arm_hardlockup(state: &ArchPmu) -> Result<u64, NotArmed>;
+/// Disarm it, armed or not, so that no overflow comes: the CPU is about to stop.
+/// Call with interrupts disabled.
+pub unsafe fn disarm_hardlockup(state: &ArchPmu);
 
 impl ArchPmu
 {
@@ -1543,7 +1562,7 @@ pub fn platform::mmio_direct_map_regions(
 pub unsafe fn ap_trampoline::setup_trampoline(trampoline_pa: u64);
 /// Start one AP (x86-64 INIT+SIPI; RISC-V SBI HSM `hart_start`). Every AP reads
 /// its parameters from the one block in the trampoline page, so APs start
-/// sequentially: the previous AP must be online (`APS_READY` observed) first.
+/// sequentially: the previous AP must be online (`cpu_online::is_online`) first.
 /// x86-64 returns `true` whenever it returns (SIPI delivery is unacknowledged)
 /// and halts through `fatal` when the kernel root page table lies above 4 GiB;
 /// RISC-V orders its stores of the trampoline and the parameters before the
@@ -1561,6 +1580,12 @@ pub unsafe fn ap_trampoline::start_ap(
 /// `hart_get_status` returns, or `Some(Err(error))` with its SBI error; x86-64
 /// `None`, where nothing records a start.
 pub fn ap_trampoline::firmware_start_status(hw_id: u32) -> Option<Result<u64, i64>>;
+/// The status `firmware_start_status` gives a stopped hart (SBI HSM `STOPPED`).
+pub const ap_trampoline::FIRMWARE_STOPPED: u64;
+/// Halt this CPU until its next `start_ap`, with interrupts disabled: x86-64
+/// `hlt` in a loop, which the start's INIT ends, and never returns; RISC-V SBI HSM
+/// `hart_stop`, which returns only when the firmware refuses.
+pub unsafe fn ap_trampoline::halt_until_start();
 ```
 
 ---

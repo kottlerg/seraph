@@ -96,9 +96,10 @@ controls below as specified.
   (`core/kernel/src/mm/mod.rs`) checks the page range a memory syscall maps, unmaps, protects,
   harvests or reads through the same constructor.
 - No page is writable and executable at once, kernel image included, apart from the AP trampoline
-  page during bring-up ([memory-model.md](memory-model.md) § W^X Enforcement; `map_permissions` in
-  `core/kernel/src/syscall/mem.rs`, `map_kernel_image` and `map_ap_trampoline` in
-  `core/kernel/src/mm/paging.rs`).
+  page while an application processor is started, at boot or after a stop
+  ([memory-model.md](memory-model.md) § W^X Enforcement; `map_permissions` in
+  `core/kernel/src/syscall/mem.rs`, `map_kernel_image`, `map_ap_trampoline` and
+  `map_identity_page` in `core/kernel/src/mm/paging.rs`).
 - The kernel's virtual layout is randomized, and no value the kernel emits carries a kernel virtual
   address; the accepted residual is the descriptor-table registers on an x86-64 CPU without UMIP
   ([Kernel Cross-Boundary Disclosure Inventory](../core/kernel/docs/cross-boundary-disclosure.md);

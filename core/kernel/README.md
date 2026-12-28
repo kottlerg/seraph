@@ -21,10 +21,13 @@ core/kernel/
 │   └── riscv64.ld              # Linker script for RISC-V
 ├── src/
 │   ├── main.rs                 # kernel_entry() — arch-neutral init sequence
+│   ├── ap_start.rs             # Starting an application processor, at boot and after a stop
 │   ├── ap_step.rs              # The bring-up step the AP being started last reached
 │   ├── bounded_wait.rs         # Clock-bounded busy waits with a spin-count fallback
 │   ├── console.rs              # Early console: serial and framebuffer output
 │   ├── cpu_mask.rs             # Sets of logical CPU indices, as wide as the boot's CPU count
+│   ├── cpu_online.rs           # The set of CPUs that run the kernel and answer interrupts
+│   ├── cpu_stop.rs             # Stopping an application processor and starting it again
 │   ├── framebuffer.rs          # Framebuffer text renderer
 │   ├── irq.rs                  # IRQ routing: wired-line table (sized at boot), delivery gates
 │   ├── numa.rs                 # NUMA topology: checked BootInfo.numa copy, node readers
@@ -169,6 +172,7 @@ core/kernel/
 └── docs/
     ├── arch-interface.md       # Architecture abstraction layer and dispatch surface
     ├── initialization.md       # Boot-to-init sequence, phase by phase
+    ├── cpu-stop.md             # Stopping an application processor and starting it again
     ├── syscalls.md             # Syscall ABI and complete syscall table
     ├── hot-path-account.md     # Instructions of each benchmarked path by function; ranked cuts
     ├── hot-path-account-userspace.md # The same account of the ubench and fsbench paths
@@ -261,6 +265,11 @@ parked-receiver tables, from which a call on the receiver's CPU claims it withou
 `endpoint.rs` also ends the receives of an endpoint when a capability with its Receive right that a
 receive was made through leaves its slot or is sent in a call.
 See [`docs/ipc-internals.md`](docs/ipc-internals.md).
+
+### `cpu_stop`, `cpu_online` and `ap_start`
+
+An application processor is started at boot, and can be stopped and started again: the start, the
+set of CPUs that are online, and the stop. See [`docs/cpu-stop.md`](docs/cpu-stop.md).
 
 ### `klog/`
 

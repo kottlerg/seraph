@@ -242,9 +242,13 @@ The queue index of a level (`queue_index`) is monotone in the level, so the high
 is the highest RT level with a ready thread, else the fair queue. The `non_empty` bitmask enables
 O(1) selection of it: `31 - non_empty.leading_zeros()` (`PerCpuScheduler::dequeue_highest`), the
 same expression on both architectures. Enqueue sets the queue's bit; dequeue clears it if the queue
-becomes empty. The load balancer's scan (`find_runnable`) reports the level a thread is linked at,
-for a fair thread the level the fair queue counted it at, so the balancer's unlink resolves to that
-queue and its link on the destination counts the thread at the same quantum.
+becomes empty. Bit 31 (`STOP_QUEUE`), above every queue's, is a stop request
+([cpu-stop.md](cpu-stop.md) § The stop): while it is set, the dispatch takes the idle thread
+whatever is queued, the running thread is outranked whatever its level (§ Wake Preemption), the
+CPU's idle loop finds work and does not wait, and no push or pull moves a thread there. The load
+balancer's scan (`find_runnable`) reports the level a thread is linked at, for a fair thread the
+level the fair queue counted it at, so the balancer's unlink resolves to that queue and its link on
+the destination counts the thread at the same quantum.
 
 The fair queue has three parts, one behind the other, each a FIFO:
 
@@ -2105,14 +2109,16 @@ Each iteration of `idle_thread_entry` first runs a sole-reference pass
 sole-reference table still has work, it runs further passes, each bounded by `POST_BUDGET`
 ([capability-internals.md](capability-internals.md#sole-reference-observers) § Sole-Reference
 Observers). It then masks interrupts and, unless a thread is queued, which a CPU woken for one runs
-at once, does the duties below. It then checks `has_runnable` again, which sees a thread that a duty
-queued. If the run queues hold work, it re-enables interrupts and calls `schedule(Requeue::Always)`,
-then loops. If the sole-reference table has work again, this CPU has a watchdog dump to carry on, or
-the pass left the duties for a thread that another CPU has taken since, it re-enables interrupts and
-loops, so a halt follows only a pass that did them. Otherwise it enters the idle-CPU set (§ Load
-Balancing, "Idle push") and waits, with interrupts enabled atomically at the wait, until an
-interrupt or a waker ends the wait, and loops. Masking before the checks means a wake IPI that lands
-between them and the wait stays pending and ends the wait.
+at once, does the duties below; a CPU asked to stop does them whatever is queued. It then checks
+`has_runnable` again, which sees a thread that a duty queued. If the run queues hold work, it
+re-enables interrupts and calls `schedule(Requeue::Always)`, then loops; a stop request reads as
+work too, and the CPU stops here instead ([cpu-stop.md](cpu-stop.md) § The stop). If the
+sole-reference table has work again, this CPU has a watchdog dump to carry on, or the pass left the
+duties for a thread that another CPU has taken since, it re-enables interrupts and loops, so a halt
+follows only a pass that did them. Otherwise it enters the idle-CPU set (§ Load Balancing, "Idle
+push") and waits, with interrupts enabled atomically at the wait, until an interrupt or a waker ends
+the wait, and loops. Masking before the checks means a wake IPI that lands between them and the wait
+stays pending and ends the wait.
 
 A duty of the timer tick that a CPU without a running thread owes is done by the loop before each
 wait (`sched::idle_duties`), or needs nothing of an idle CPU. So the tick of an idle CPU does only
@@ -2196,6 +2202,12 @@ specified CPU id is not below `CPU_COUNT`, `SYS_THREAD_SET_AFFINITY` fails with
 `InvalidArgument`. `SYS_CAP_CREATE_THREAD` takes no affinity and creates every thread with
 `cpu_affinity = AFFINITY_ANY`.
 
+A stopped CPU ([cpu-stop.md](cpu-stop.md)) is still named by an affinity. A thread pinned to one
+waits in its run queue until it starts again, and so does every thread queued there at the stop.
+That wait is bounded only by the time the CPU stays stopped, which is for whoever stops it to bound;
+the kernel's one such caller is a test entry. Placement for a thread with no hard affinity passes
+over a stopped CPU, as do the RT push and the idle push (`takes_threads`).
+
 Hard affinity is intended for:
 - Interrupt-handling threads that must run on specific CPUs (NUMA, IRQ affinity)
 - Real-time threads that must not suffer migration latency
@@ -2270,7 +2282,7 @@ optimisation.
 ## Summarized By
 
 [core/kernel/README.md](../README.md), [Architecture Abstraction Layer](arch-interface.md),
-[Kernel Initialization Sequence](initialization.md),
+[Stopping and Restarting a CPU](cpu-stop.md), [Kernel Initialization Sequence](initialization.md),
 [IPC Subsystem Internals](ipc-internals.md),
 [SMP Scheduling and Locking Invariants](scheduling-internals.md),
 [Syscall Interface Specification](syscalls.md),

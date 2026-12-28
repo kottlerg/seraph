@@ -2497,6 +2497,8 @@ surface is these files as a whole:
 - `core/kernel/src/percpu.rs` (per-CPU data and its slabs);
 - `core/kernel/src/arch/x86_64/ap_trampoline.rs` and `core/kernel/src/arch/riscv64/ap_trampoline.rs`
   (AP and hart bringup);
+- `core/kernel/src/ap_start.rs`, `core/kernel/src/cpu_stop.rs` and `core/kernel/src/cpu_online.rs`
+  (the start of an AP, its stop and restart, and the set of CPUs that are online);
 - `core/kernel/src/mm/tlb_shootdown.rs` (the TLB-shootdown broadcast);
 - `core/kernel/src/mm/tag_allocator.rs` (the per-CPU address-space tags, whose count it fits to
   the CPU count);
@@ -2607,6 +2609,7 @@ element or allocation is off the surface.
 ```sh
 B=$(git merge-base <head> origin/master)
 git diff --stat "$B" <head> -- core/kernel/src/cpu_mask.rs core/kernel/src/percpu.rs \
+    core/kernel/src/ap_start.rs core/kernel/src/cpu_stop.rs core/kernel/src/cpu_online.rs \
     core/kernel/src/mm/tlb_shootdown.rs core/kernel/src/mm/tag_allocator.rs \
     'core/kernel/src/arch/*/ap_trampoline.rs'
 S='MAX_CPUS|AtomicCpuMask|MaskSource|mask_words|set_boot_cpu_count|alloc_zeroed_slab|slab_pages'

@@ -8,13 +8,14 @@ architecture's test proves.
 
 ## Implementation Status
 
-Design intent; not yet implemented: every statement about a sleep in this document. No path
-suspends the system today. The launch of a machine that can sleep exists, `cargo xtask run
---suspend` ([build-system.md](build-system.md) § QEMU and Firmware). The statements about what
-exists already (the driver restart, the IOMMU driver restart, the interrupt debt, S5, the power
-button) describe the code, and each links the document that owns it. § Evidence records what QEMU
-does, as measured with a throwaway EFI program that enters the sleep state itself; no Seraph code
-has slept.
+Design intent; not yet implemented: every statement about a sleep in this document. No path suspends
+the system today. The kernel can stop an application processor and start it again
+([core/kernel/docs/cpu-stop.md](../core/kernel/docs/cpu-stop.md)), which no sleep uses yet. The
+launch of a machine that can sleep exists, `cargo xtask run --suspend`
+([build-system.md](build-system.md) § QEMU and Firmware). The statements about what exists already
+(the driver restart, the IOMMU driver restart, the interrupt debt, S5, the power button) describe
+the code, and each links the document that owns it. § Evidence records what QEMU does, as measured
+with a throwaway EFI program that enters the sleep state itself; no Seraph code has slept.
 
 The work is v0.1.9's: the kernel ([#1930](https://github.com/kottlerg/seraph/issues/1930) to
 [#1934](https://github.com/kottlerg/seraph/issues/1934)), devmgr and the drivers
@@ -101,8 +102,7 @@ forward, on one architecture only. The resume path is needed whichever way the e
 the call is the smaller part of what a sleep adds to the kernel.
 
 The cost to the trusted base is the call, the handover's fields and their parsing in the
-bootloader, the resume path of each architecture, and the startup page kept for the whole run,
-where it is reclaimed today.
+bootloader, the resume path of each architecture, and the startup page kept for the whole run.
 
 ### Authority
 
@@ -123,7 +123,10 @@ where it is reclaimed today.
 ### What the kernel restores
 
 Every CPU but the boot CPU is stopped before the entry and started again after the wake by the path
-that starts it at boot (HSM on riscv64), so one list of per-CPU state serves both. The kernel
+that starts it at boot (HSM on riscv64), so one list of per-CPU state serves both. The threads
+queued on a stopped CPU stay there and run on after its start, so a CPU that does not start again
+is fatal: they would wait for ever
+([core/kernel/docs/cpu-stop.md](../core/kernel/docs/cpu-stop.md)). The kernel
 restores the boot CPU's state from the same list, and:
 
 - the interrupt controllers. The kernel changes no line's mask or CPU for the sleep (§ An event

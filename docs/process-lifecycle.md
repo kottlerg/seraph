@@ -216,7 +216,7 @@ recipes such as `svctest.svc` and the co-staged
 `crasher.svc`, `crasher-worker.svc`, `crasher-boot.svc` and `crasher-once.svc` restart fixtures),
 init streams
 every reclaimable Memory cap it solely owns (ELF segments, user stack pages, `InitInfo` pages, the
-bootloader/bundle reclaim ranges, the AP-trampoline frame, and the
+bootloader/bundle reclaim ranges, and the
 boot-module ELF sources) in further `REGISTER_INIT_TEARDOWN` rounds, sends
 `INIT_TEARDOWN_DONE`, then
 `sys_thread_exit`s. The usable-RAM prefix init consumed or forwarded at

@@ -51,7 +51,7 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use syscall::{
-    RIGHTS_ALL, cap_copy, cap_create_notification, cap_delete, cap_revoke, event_queue_create,
+    RIGHTS_ALL, cap_copy, cap_create_notification, cap_delete, cap_revoke_all, event_queue_create,
     event_recv_timeout, notification_send, notification_wait_timeout, system_info, thread_exit,
     thread_set_affinity, thread_sleep,
 };
@@ -300,7 +300,7 @@ fn race(
         "stress::timed_wait_source_delete: the waiter never reported ready",
     )?;
     lead_in(cycle, timing)?;
-    cap_revoke(source).map_err(|_| "stress::timed_wait_source_delete: revoke failed")?;
+    cap_revoke_all(source).map_err(|_| "stress::timed_wait_source_delete: revoke failed")?;
     cap_delete(source).map_err(|_| "stress::timed_wait_source_delete: delete failed")?;
 
     await_report(

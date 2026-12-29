@@ -24,7 +24,7 @@
 
 use syscall::{
     RIGHTS_ALL, cap_copy, cap_create_cspace, cap_create_endpoint, cap_create_notification,
-    cap_delete, cap_derive, cap_info, cap_revoke, event_post, event_queue_create, event_recv,
+    cap_delete, cap_derive, cap_info, cap_revoke_all, event_post, event_queue_create, event_recv,
     notification_send, notification_wait, notification_wait_timeout, thread_exit, thread_sleep,
     wait_set_add, wait_set_create, wait_set_remove, wait_set_try_wait, wait_set_wait,
     wait_set_wait_timeout,
@@ -1431,7 +1431,7 @@ fn anchored_run(ctx: &TestContext, frame: u64, caps: &mut [u64; 6]) -> TestResul
     wait_set_add(ws, ntf, 2)
         .map_err(|_| "wait_set::anchored_revoke: wait_set_add(notification) failed")?;
     notification_send(ntf, 1).map_err(|_| "wait_set::anchored_revoke: notification_send failed")?;
-    cap_revoke(anchor).map_err(|_| "wait_set::anchored_revoke: cap_revoke failed")?;
+    cap_revoke_all(anchor).map_err(|_| "wait_set::anchored_revoke: cap_revoke failed")?;
     if !frame_restored(frame, avail0)?
     {
         return Err("wait_set::anchored_revoke: a revoked member outlived the revoke");

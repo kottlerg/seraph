@@ -1702,6 +1702,7 @@ pub fn sys_memory_merge(tf: UserFrame) -> Result<u64, SyscallError>
 {
     use crate::cap::derivation::DERIVATION_LOCK;
     use crate::cap::object::MemoryObject;
+    use crate::cap::owed::{Batch, By};
     use crate::cap::slot::MemRights;
     use crate::syscall::current_tcb;
 
@@ -1813,10 +1814,15 @@ pub fn sys_memory_merge(tf: UserFrame) -> Result<u64, SyscallError>
         .store(false, core::sync::atomic::Ordering::Release);
 
     // SAFETY: caller_cspace is the running thread's own CSpace, live while the
-    // thread runs; DERIVATION_LOCK is held.
-    unsafe { (*caller_cspace).free_slot(tail_index.get()) };
-
-    DERIVATION_LOCK.write_unlock();
+    // thread runs.
+    let cs = unsafe { &*caller_cspace };
+    let mut freed = [None];
+    let mut batch = Batch::new(By::Delete, &mut freed);
+    if let Some(slot) = cs.slot(tail_index.get())
+    {
+        cs.free_slot(tail_index, slot, &mut batch);
+    }
+    let owed = batch.end_hold();
     // Drop both write locks before releasing the tail's reference (the
     // release can free the tail, which takes other locks).
     release_objects();
@@ -1825,10 +1831,8 @@ pub fn sys_memory_merge(tf: UserFrame) -> Result<u64, SyscallError>
     // the tail, so the free happens when that pin drops; owns_memory was
     // cleared above, so the free does not return the merged range to the
     // buddy allocator (the parent now covers it).
-    // SAFETY: tail_obj_nn is the object the freed slot referenced, live
-    // until this release; that reference is released exactly once, here;
-    // syscall context with no lock held.
-    unsafe { crate::cap::object::release_ref(tail_obj_nn) };
+    // SAFETY: syscall context with no lock held; the reference is the batch's.
+    unsafe { owed.release() };
 
     Ok(0)
 }

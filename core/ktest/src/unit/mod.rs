@@ -37,6 +37,7 @@ pub mod notification;
 pub mod pstore;
 pub mod reaper;
 pub mod retype;
+pub mod revoke_calls;
 pub mod sent_children;
 pub mod sent_payer;
 pub mod sole_reference;
@@ -323,8 +324,21 @@ pub fn run_all(ctx: &TestContext)
         retype::aspace_teardown_takes_interrupts(ctx)
     );
     run_test!(
-        "cap_batches::revoke_takes_interrupts",
-        cap_batches::revoke_takes_interrupts(ctx)
+        "revoke_calls::frees_one_batch",
+        revoke_calls::frees_one_batch(ctx)
+    );
+    run_test!("revoke_calls::derives_pay", revoke_calls::derives_pay(ctx));
+    run_test!(
+        "revoke_calls::more_roots_than_listed",
+        revoke_calls::more_roots_than_listed(ctx)
+    );
+    run_test!(
+        "revoke_calls::root_deleted_midway",
+        revoke_calls::root_deleted_midway(ctx)
+    );
+    run_test!(
+        "revoke_calls::rounds",
+        revoke_calls::rounds(ctx, 1).map(drop)
     );
     run_test!(
         "cap_batches::cspace_drain_takes_interrupts",

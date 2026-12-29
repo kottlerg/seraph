@@ -1053,7 +1053,8 @@ impl Drop for BootCpuFull
 {
     fn drop(&mut self)
     {
-        syscall::cap_revoke(self.0).ok();
+        // More targets than one revoke covers.
+        syscall::cap_revoke_all(self.0).ok();
         cap_delete(self.0).ok();
     }
 }

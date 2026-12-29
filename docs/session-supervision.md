@@ -299,8 +299,9 @@ When the session ends, sessiond destroys its services with the leader's tree.
 Every server that mints capabilities a session's processes hold serves the session on an endpoint
 made for that session, so that the session's end revokes every capability minted for it, wherever
 the capability went ([Capability Model](capability-model.md) § Per-session endpoint pattern). The
-creator of a session's endpoint keeps its original for the session's life and revokes it at the
-session's end; no revoke waits on the server the endpoint reaches.
+creator of a session's endpoint keeps its original, or the two capabilities it split the original
+into, for the session's life and revokes it at the session's end; no revoke waits on the server the
+endpoint reaches.
 
 | Server | Endpoint created by | What it mints on it |
 |---|---|---|

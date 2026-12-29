@@ -8,7 +8,7 @@
 //! Derives a chain 8 levels deep from a root notification, verifies each level
 //! can operate, then revokes at the root and verifies cascading invalidation.
 
-use syscall::{cap_create_notification, cap_delete, cap_derive, cap_revoke, notification_send};
+use syscall::{cap_create_notification, cap_delete, cap_derive, cap_revoke_all, notification_send};
 
 use crate::{TestContext, TestResult};
 
@@ -47,7 +47,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         syscall::notification_wait(root).ok();
 
         // Revoke at root — all descendants must become invalid.
-        cap_revoke(root).map_err(|_| "cap_tree_deep: cap_revoke failed")?;
+        cap_revoke_all(root).map_err(|_| "cap_tree_deep: cap_revoke failed")?;
 
         for (i, &cap) in chain.iter().enumerate()
         {

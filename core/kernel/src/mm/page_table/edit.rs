@@ -805,6 +805,11 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
     /// Unmap each page of the span that still maps the matching page of the
     /// physical span from `phys`, and leave every other page as it is. Returns the
     /// number unmapped. Frees no table.
+    ///
+    /// The span's invalidation is owed whatever is unmapped, as
+    /// [`unmap_page`](Edit::unmap_page)'s is: another CPU can have cleared or
+    /// remapped a page and not yet invalidated it, and no CPU may use a frame of
+    /// the physical span through this one once this returns.
     pub fn unmap_if_phys(mut self, phys: u64) -> usize
     {
         let tables = self.lock();
@@ -825,8 +830,35 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
             }
         }
         drop(tables);
+        self.debt.owe(Owed::Leaves);
         self.finish();
         unmapped
+    }
+
+    /// Whether a page of the span maps the matching page of the physical span
+    /// from `phys`, which [`unmap_if_phys`](Self::unmap_if_phys) would unmap.
+    /// Changes no entry.
+    ///
+    /// When none does, the span's invalidation is owed, as `unmap_if_phys` owes
+    /// it: the caller takes the answer for the end of the mapping, and makes no
+    /// other withdrawal of it.
+    pub fn maps_if_phys(mut self, phys: u64) -> bool
+    {
+        let tables = self.lock();
+        let base = self.debt.base;
+        let mapped = super::span_of(base, self.debt.pages)
+            .step_by(PAGE_SIZE)
+            .any(|va| {
+                let frame = phys.wrapping_add(va.wrapping_sub(base));
+                tables.translate(va).is_some_and(|(at, _)| at == frame)
+            });
+        drop(tables);
+        if !mapped
+        {
+            self.debt.owe(Owed::Leaves);
+        }
+        self.finish();
+        mapped
     }
 
     /// Make each 2 MiB window the span meets one large leaf when its 512 leaves
@@ -1318,6 +1350,29 @@ mod tests
         space.at_rest();
         assert_eq!(space.rounds(), [(Flush::Space, Cpus::All); 3]);
         assert!(space.counts.borrow().is_empty());
+    }
+
+    // Defect caught: a withdrawal, or the check that stands for one, that finds a
+    // page cleared or remapped and returns before the CPU that changed it has
+    // invalidated it.
+    #[test]
+    fn a_withdrawal_that_finds_no_page_still_invalidates()
+    {
+        let space = Watched::new(LEVELS[0]);
+        let at = space.base;
+        space.map(at, 2, FRAMES, RW);
+        assert!(space.piece(at, 2).maps_if_phys(FRAMES));
+        assert_eq!(space.rounds(), [], "a mapping found is left in use");
+        // The second page is remapped, the first unmapped.
+        space.map(at + PAGE, 1, FRAMES, RW);
+        space.piece(at, 1).unmap_span(EmptyTables::Keep);
+        space.rounds();
+        let span = [(Flush::Pages { base: at, pages: 2 }, Cpus::All)];
+        assert!(!space.piece(at, 2).maps_if_phys(FRAMES));
+        assert_eq!(space.rounds(), span);
+        assert_eq!(space.piece(at, 2).unmap_if_phys(FRAMES), 0);
+        assert_eq!(space.rounds(), span);
+        space.at_rest();
     }
 
     // Defect caught: an upper-level entry removed with an invalidation that

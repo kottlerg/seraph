@@ -273,9 +273,7 @@ pub fn sys_irq_register(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 /// `Interrupt` cap; `InsufficientRights` when it lacks `RIGHTS_IRQ_MINT`;
 /// `QuotaExceeded` when no CPU a message can reach has a free slot;
 /// `OutOfMemory` when the caller's arena cannot fund the object, which a
-/// refill of its pool cures; `InvalidState` when the authority's slot is
-/// pinned by an in-flight revoke; and the error of a full
-/// `CSpace`.
+/// refill of its pool cures; and the error of a full `CSpace`.
 #[cfg(not(test))]
 pub fn sys_irq_msg_alloc(tf: UserFrame) -> Result<u64, SyscallError>
 {
@@ -530,10 +528,10 @@ pub fn sys_irq_remap(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 /// The `Mmio` object records the mapping, holding a reference on the address
 /// space, before any page is mapped; freeing the object (its capability
 /// deleted, or revoked through an ancestor) unmaps it, with TLB shootdown
-/// (docs/capability-model.md § Mmio). A record past the object's
-/// `MMIO_INLINE_MAPPINGS` inline ones is a spill chunk from the caller's
-/// `CSpace` arena; the map returns `OutOfMemory` when that arena cannot fund
-/// one.
+/// (docs/capability-model.md § Mmio). An object has records for
+/// `MMIO_MAPPINGS` (4) mappings. A map that finds them taken gives up the record
+/// of a mapping that has no page left, and returns `QuotaExceeded` when there is
+/// none.
 ///
 /// Intermediate page-table pages come from the target AS's PT growth pool; the
 /// map fails with `OutOfMemory` when that pool is exhausted, so a caller
@@ -549,6 +547,7 @@ pub fn sys_mmio_map(tf: UserFrame) -> Result<super::Progress, SyscallError>
     use crate::mm::PAGE_SIZE;
     use crate::mm::paging::{LeafGrant, PageFlags};
     use crate::syscall::current_tcb;
+    use core::ptr::NonNull;
 
     const PAGE_BYTES: u64 = PAGE_SIZE as u64;
 
@@ -648,19 +647,15 @@ pub fn sys_mmio_map(tf: UserFrame) -> Result<super::Progress, SyscallError>
     unsafe { (*aso_raw).require_create_donation() }?;
 
     // Record the mapping before mapping a page, so the object's teardown
-    // finds every page this call maps, including after a partial failure.
+    // finds every page this call maps, including after a partial failure. The
+    // record is this call's until it returns.
     // SAFETY: `mmio_slot` pins the Mmio object for the whole call.
     let mmio = unsafe { &*mmio_obj };
-    // A record past the object's inline ones is funded by the caller's CSpace
-    // (core/kernel/docs/capability-internals.md § Mmio Mappings).
-    let new_spill = || {
-        // SAFETY: cspace is the caller's own CSpace, live while it runs.
-        unsafe { crate::cap::object::arena_of(cspace) }?.alloc_mmio_spill()
-    };
-    // SAFETY: `as_slot` pins the address space object aso_raw for the whole
-    // call, and `mmio_slot` pins this object; a spill chunk is a fresh one
-    // from the caller's arena.
-    unsafe { mmio.record_mapping(aso_raw, virt_base, new_spill) }?;
+    let space = NonNull::new(aso_raw).ok_or(SyscallError::InvalidCapability)?;
+    // SAFETY: `as_slot` pins the address space object for the whole call, and
+    // `mmio_slot` pins this object; a syscall keeps its CPU until it returns,
+    // and holds no lock here.
+    let _recorded = unsafe { record_mapping(mmio, page_count, space, virt_base) }?;
 
     // Map the pages from `offset_pages` on, in the 2 MiB pieces of
     // `long_call::in_pieces`, each one `Edit`, so that the leaves a piece
@@ -717,6 +712,46 @@ pub fn sys_mmio_map(tf: UserFrame) -> Result<super::Progress, SyscallError>
     })
 }
 
+/// Record a mapping of the `pages` pages of `mmio` at `va` in the space of `aso`
+/// for as long as the result lives, giving up the record of a mapping with no
+/// page left when all are taken ([`MmioMappings::begin`]).
+///
+/// # Errors
+/// `QuotaExceeded`, as `begin` says.
+///
+/// # Safety
+/// The caller pins `mmio` and the object at `aso`, holds no lock, may open an
+/// interrupt window, and keeps its CPU until it drops the result.
+///
+/// [`MmioMappings::begin`]: crate::cap::mmio_mappings::MmioMappings::begin
+#[cfg(not(test))]
+unsafe fn record_mapping(
+    mmio: &crate::cap::object::MmioObject,
+    pages: usize,
+    aso: core::ptr::NonNull<crate::cap::object::AddressSpaceObject>,
+    va: u64,
+) -> Result<crate::cap::mmio_mappings::InFlight<'_>, SyscallError>
+{
+    use crate::cap::mmio_mappings::Place;
+
+    let maps_page = |old: Place| {
+        // SAFETY: the record under check keeps its reference on the address
+        // space object.
+        let old_aso = unsafe { old.aso.as_ref() };
+        // SAFETY: an `AddressSpaceObject` keeps its address space for its life.
+        let aspace = unsafe { &*old_aso.address_space };
+        // SAFETY: the range is one an earlier call validated for this region;
+        // no lock is held, and an interrupt window may open (contract).
+        unsafe { aspace.maps_region_page(old.va, pages, mmio.base, old_aso) }
+    };
+    let release = |aso: core::ptr::NonNull<crate::cap::object::AddressSpaceObject>| {
+        // SAFETY: the reference the record gave up; no lock is held (contract).
+        unsafe { crate::cap::object::release_ref(aso.cast()) };
+    };
+    // SAFETY: the contract is `begin`'s own.
+    unsafe { mmio.mappings.begin(Place { aso, va }, maps_page, release) }
+}
+
 #[cfg(test)]
 pub fn sys_mmio_map(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 {
@@ -734,7 +769,8 @@ pub fn sys_mmio_map(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 /// 8 KiB IOPB bitmap in page-sized parts, all ports denied, and the record of
 /// each binding) is taken from the pool of the target thread's own `CSpace`,
 /// three pages in all. The bind records the `IoPort` object it is
-/// made through and clears the range's bits (0 = allowed); freeing that object
+/// made through, and the thread in that object, and clears the range's bits
+/// (0 = allowed); freeing the object
 /// withdraws the binding (docs/capability-model.md § `IoPort`). A context
 /// switch into the thread copies the bitmap into the CPU's TSS IOPB region
 /// unless the TSS already holds it at its generation, which every bind that
@@ -745,7 +781,8 @@ pub fn sys_mmio_map(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 ///
 /// On RISC-V: always returns `NotSupported` (no I/O port concept).
 ///
-/// Returns 0 on success; `QuotaExceeded` when the thread already records
+/// Returns 0 on success; `QuotaExceeded` when `MAX_BOUND_THREADS` (4) other
+/// threads are bound through the object, or the thread already records
 /// `MAX_IOPORT_BINDINGS` bindings through other objects.
 #[cfg(not(test))]
 pub fn sys_ioport_bind(tf: UserFrame) -> Result<u64, SyscallError>
@@ -758,7 +795,6 @@ pub fn sys_ioport_bind(tf: UserFrame) -> Result<u64, SyscallError>
 
     {
         use crate::arch::current::gdt;
-        use crate::cap::ioport_bindings::IoPortBindings;
         use crate::cap::object::{IoPortObject, ThreadObject};
         use crate::cap::slot::{IoPortRights, ThreadRights};
         use crate::syscall::current_tcb;
@@ -798,105 +834,15 @@ pub fn sys_ioport_bind(tf: UserFrame) -> Result<u64, SyscallError>
         // teardown, which withdraws the bindings recorded against it, cannot
         // run before the record below is in place.
         let port_slot = unsafe { super::lookup_cap(cspace, ioport_idx, IoPortRights::USE) }?;
-        let (port_object, port_base, port_count) = {
-            let obj = port_slot.object.ok_or(SyscallError::InvalidCapability)?;
-            // SAFETY: tag confirmed IoPort; the object is an IoPortObject built in
-            // place (from SEED at boot, or from an arena by a derivation).
-            let po = unsafe { &*obj.as_ptr().cast::<IoPortObject>() };
-            (obj.as_ptr() as usize, u32::from(po.base), po.port_count())
-        };
+        let ports = port_slot.object.ok_or(SyscallError::InvalidCapability)?;
+        // SAFETY: tag confirmed IoPort; the object is an IoPortObject built in
+        // place (from SEED at boot, or from an arena by a derivation), pinned
+        // by `port_slot`.
+        let ports = unsafe { &*ports.as_ptr().cast::<IoPortObject>() };
 
-        // The per-thread binding table is allocated on the first bind from
-        // the pool of the target thread's own CSpace
-        // (core/kernel/docs/capability-internals.md § IoPort Bindings) and
-        // returned there by the Thread's teardown or by that CSpace's,
-        // whichever comes first. The pointer and the table's bytes are owned by
-        // the target's `sched_lock`
-        // (core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership,
-        // Address-space / capability row), which `schedule()` also holds when
-        // it loads the bitmap into a CPU's TSS. The table is allocated and
-        // installed inside that lock, with the thread not yet
-        // `Exited`: the CSpace's teardown marks its threads `Exited` and then
-        // frees their tables, each under the same lock, so a table installed
-        // here is one that teardown frees, and its pool is live while it is
-        // taken.
-        // SAFETY: target_tcb validated non-null, and `th_slot` pins its
-        // Thread object for the call.
-        let lock = unsafe { &(*target_tcb).sched_lock };
-        // SAFETY: lock_raw pairs with the unlock_raw on each path below;
-        // interrupts stay disabled between.
-        let saved = unsafe { lock.lock_raw() };
-        // SAFETY: target_tcb is live (as above), and its held sched_lock owns
-        // `state`.
-        let exited = unsafe { (*target_tcb).state } == crate::sched::thread::ThreadState::Exited;
-        let bound = if exited || {
-            // SAFETY: target_tcb is live (as above); `cspace` is set at
-            // creation and read-only after it.
-            unsafe { (*target_tcb).cspace }.is_null()
-        }
-        {
-            Err(SyscallError::InvalidCapability)
-        }
-        else
-        {
-            // SAFETY: target_tcb is live (as above), and its held sched_lock
-            // owns `iopb`, which is null or the bitmap of a live table
-            // installed by a bind.
-            let mut table = unsafe { (*target_tcb).iopb }.cast::<IoPortBindings>();
-            if table.is_null()
-            {
-                // SAFETY: target_tcb is live (as above); `cspace` is set at
-                // creation and read-only after it.
-                let target_cspace = unsafe { (*target_tcb).cspace };
-                // SAFETY: target_cspace is the bound CSpace of a thread that
-                // is not Exited (checked above) and whose sched_lock is held,
-                // so it stays live while the reference is used.
-                match unsafe { crate::cap::object::arena_of(target_cspace) }
-                    .and_then(crate::cap::object::alloc_port_binding_table)
-                {
-                    Ok(fresh) =>
-                    {
-                        // SAFETY: target_tcb is live (as above), and its held
-                        // sched_lock owns `iopb`.
-                        unsafe {
-                            (*target_tcb).iopb = fresh.cast::<crate::arch::current::ThreadIopb>();
-                        }
-                        table = fresh;
-                    }
-                    Err(e) =>
-                    {
-                        // SAFETY: target_tcb is live (as above).
-                        let lock = unsafe { &(*target_tcb).sched_lock };
-                        // SAFETY: paired with the lock_raw above.
-                        unsafe { lock.unlock_raw(saved) };
-                        return Err(e);
-                    }
-                }
-            }
-            // SAFETY: table is the live binding table installed in `iopb`,
-            // whose bytes the held sched_lock owns.
-            let r = unsafe { (*table).bind(port_object, port_base, port_count) }
-                .map_err(|_| SyscallError::QuotaExceeded);
-            // Binding the running thread: reload this CPU's TSS IOPB so in/out
-            // instructions work without a context switch.
-            if r.is_ok() && target_tcb == caller_tcb
-            {
-                // SAFETY: table is live, its bytes owned by the held sched_lock.
-                let bitmap = unsafe { &(*table).bitmap };
-                // SAFETY: interrupts are disabled by the held sched_lock;
-                // syscall context, so GS-base names this CPU's PerCpuData with
-                // its TSS; the bitmap's parts are live and no other CPU writes
-                // them while the thread's sched_lock is held.
-                unsafe { gdt::load_iopb(Some(bitmap)) };
-            }
-            r
-        };
-        // SAFETY: target_tcb is live (as above).
-        let lock = unsafe { &(*target_tcb).sched_lock };
-        // SAFETY: paired with the lock_raw above.
-        unsafe { lock.unlock_raw(saved) };
-
-        bound?;
+        // SAFETY: `th_slot` pins the Thread object of target_tcb and `port_slot`
+        // the IoPort object, for the call; no lock is held.
+        unsafe { crate::cap::ioport_bindings::bind(target_tcb, ports) }?;
         // A target running on another CPU loaded its bitmap before this bind:
         // invalidate every TSS so its next port access reloads the grown
         // bitmap (the lazy reload of `gdt::reload_invalidated_iopb`) instead

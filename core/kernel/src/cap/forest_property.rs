@@ -4,9 +4,10 @@
 // core/kernel/src/cap/forest_property.rs
 
 //! Seeded property test of the derivation forest under every edit that changes
-//! it: derive and copy, anchored creation, a Memory split, move, delete, revoke
-//! batches, and the teardown drain of a dying `CSpace`, interleaved in a random
-//! order that each seed fixes.
+//! it: derive and copy, anchored creation, a Memory split, move, delete, the
+//! calls of a revoke, what a derive pays towards the revokes that have not ended,
+//! and the teardown drain of a dying `CSpace`, interleaved in a random order that
+//! each seed fixes.
 //!
 //! The forest has no model or bounded proof; this test is its check. Beside the
 //! real forest (the slots' derivation links, edited by the production
@@ -16,9 +17,10 @@
 //! split's tail is a root; a move gives the destination the source's set and
 //! its place in every other; a delete takes the deleted capability out of every
 //! set; a revoke frees exactly the capabilities that have its root in their
-//! set; a drain takes the dying `CSpace`'s capabilities out of every set
-//! (core/kernel/docs/capability-internals.md § Derivation Tree, § Teardown
-//! Drain).
+//! set, over any number of calls between which its root is as any capability; a
+//! derive's payment buries two of them; a drain takes the dying `CSpace`'s
+//! capabilities out of every set (core/kernel/docs/capability-internals.md §
+//! Derivation Tree, § Teardown Drain).
 //!
 //! After every batch and at intervals between edits the test checks:
 //!
@@ -38,8 +40,11 @@
 //!   split and a merge rely on;
 //! - a revoke batch frees only descendants of its root and returns exactly the
 //!   object of each capability it freed, an anchored capability's distinct
-//!   object among them, and a revoke that reports its subtree cleared leaves no
-//!   descendant.
+//!   object among them, with that of each buried one it freed, and a revoke that
+//!   has ended leaves no descendant, and none buried that was when it found its
+//!   subtree empty;
+//! - a payment takes only descendants of a revoke that has not ended, two of
+//!   them while there are as many.
 //!
 //! A second run also corrupts the forest: it frees a slot without taking it
 //! out, so that its neighbours keep dead links, and later capabilities take its
@@ -57,15 +62,19 @@ use core::ptr::NonNull;
 
 use crate::cap::cspace::CSpace;
 use crate::cap::cspace::tests::dummy_object;
-use crate::cap::derivation::harness::{mk_registered_cspace, parent_of, splice};
+use crate::cap::derivation::harness::{
+    mk_registered_cspace, parent_of, revoke_subtree_batch, splice,
+};
 use crate::cap::derivation::{
-    BatchStatus, DERIVATION_LOCK, MAX_REVOKE_EDITS, link_child, replace, resolve_slot,
-    revoke_subtree_batch, revoke_subtree_batch_with_budget,
+    BatchStatus, DERIVATION_LOCK, MAX_REVOKE_EDITS, link_child, replace, resolve_slot, revoke_batch,
 };
 use crate::cap::drain::drain_batch;
+use crate::cap::freed_ref::FreedRef;
 use crate::cap::object::{KernelObjectHeader, MemoryObject};
+use crate::cap::owed::{Batch, By};
 use crate::cap::registry_epoch;
 use crate::cap::slot::{CSpaceId, CapTag, CapabilitySlot, Rights, SlotId};
+use crate::cap::unfinished::{self, Turn};
 
 /// A slot's identity as a map key: `(cspace_id, epoch, index)`.
 type Key = (CSpaceId, u32, u32);
@@ -154,15 +163,30 @@ struct World
     /// Each live capability's object.
     object: BTreeMap<Key, Object>,
     next_object: usize,
-    /// The root of the revoke in flight, pinned against its own delete, as the
-    /// syscall pins it.
-    revoking: Option<SlotId>,
+    /// The roots of the revokes that have not ended, each with the burials so far
+    /// when a call first found its tree empty.
+    unfinished: Vec<(SlotId, Option<usize>)>,
+    /// The buried capabilities not freed yet, oldest first.
+    buried: Vec<Buried>,
+    burials: usize,
+    mode: Mode,
     /// The `CSpace` being drained, and the drain's cursor.
     draining: Option<(CSpaceId, u32)>,
     /// Live capabilities of the trees a corruption reached, no longer in the
     /// model.
     tainted: Vec<SlotId>,
     seen: Seen,
+}
+
+/// A buried capability.
+struct Buried
+{
+    slot: SlotId,
+    object: Object,
+    /// Its number among the burials.
+    number: usize,
+    /// The drain of its `CSpace` took it off the list, and the teardown frees it.
+    withdrawn: bool,
 }
 
 /// What a run exercised.
@@ -176,6 +200,9 @@ struct Seen
     shared_splits: usize,
     revoke_batches: usize,
     drains: usize,
+    /// Capabilities derives buried, and revokes that ended waiting for one.
+    burials: usize,
+    awaited: usize,
     /// Capabilities a revoke freed with an object other than its root's.
     distinct_freed: usize,
     /// Checks made between two batches of one revoke.
@@ -199,7 +226,7 @@ fn object_ptr(n: usize) -> Object
 
 impl World
 {
-    fn new(base: CSpaceId) -> Self
+    fn new(base: CSpaceId, mode: Mode) -> Self
     {
         let mut w = Self {
             spaces: Vec::new(),
@@ -209,7 +236,10 @@ impl World
             above: BTreeMap::new(),
             object: BTreeMap::new(),
             next_object: 0,
-            revoking: None,
+            unfinished: Vec::new(),
+            buried: Vec::new(),
+            burials: 0,
+            mode,
             draining: None,
             tainted: Vec::new(),
             seen: Seen::default(),
@@ -373,15 +403,12 @@ impl World
         {
             return;
         };
-        if Some(src) == self.revoking
-        {
-            return;
-        }
         let space = self.pick_space(rng);
         let object = self.object[&key(src)];
         let dst = self.occupy(space, self.tag_of(src), object);
         self.replace_and_free(src, dst);
         self.live.retain(|&s| s != src);
+        self.unfinished.retain(|&(s, _)| s != src);
         self.object.remove(&key(src));
         let set = self.above.remove(&key(src)).expect("a live capability");
         self.above.insert(key(dst), set);
@@ -403,7 +430,7 @@ impl World
         unsafe { replace(src, dst) };
         // SAFETY: single-threaded test ownership; DERIVATION_LOCK held for the
         // occupied-to-free transition.
-        unsafe { (*cs).free_slot(src.index.get()) };
+        unsafe { (*cs).free_one(src.index.get()) };
         DERIVATION_LOCK.write_unlock();
     }
 
@@ -416,7 +443,7 @@ impl World
         let sound = unsafe { splice(x) };
         // SAFETY: single-threaded test ownership; DERIVATION_LOCK held for the
         // occupied-to-free transition.
-        unsafe { (*cs).free_slot(x.index.get()) };
+        unsafe { (*cs).free_one(x.index.get()) };
         DERIVATION_LOCK.write_unlock();
         sound
     }
@@ -439,6 +466,80 @@ impl World
         self.above.insert(key(child), set);
     }
 
+    /// Pay as the hold that links a new capability below `parent` does first.
+    /// Returns whether the parent is still there: the link is refused otherwise.
+    fn pay(&mut self, parent: SlotId) -> bool
+    {
+        if self.mode == Mode::Corrupt
+        {
+            return true;
+        }
+        // A revoke that found its tree empty waits for burials alone: what its
+        // own holder derives from it after is for its next call.
+        let owed: BTreeSet<Key> = self
+            .unfinished
+            .iter()
+            .filter(|(_, awaits)| awaits.is_none())
+            .flat_map(|(root, _)| {
+                let below = |set: &BTreeSet<Key>| set.contains(&key(*root));
+                self.above.iter().filter(move |(_, set)| below(set))
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        DERIVATION_LOCK.write_lock();
+        // SAFETY: DERIVATION_LOCK held.
+        let rings = unsafe { unfinished::pay() };
+        DERIVATION_LOCK.write_unlock();
+        let buried = self.gone();
+        assert!(
+            buried.iter().all(|&s| owed.contains(&key(s))),
+            "a payment buries only what an unfinished revoke would free"
+        );
+        // A drained capability is below nothing any more, and the model keeps
+        // it until the drain ends.
+        if self.draining.is_none()
+        {
+            assert_eq!(
+                buried.len(),
+                owed.len().min(unfinished::PAID_BURIALS as usize)
+            );
+        }
+        let empty = self.buried.iter().all(|b| b.withdrawn);
+        assert_eq!(rings, empty && !buried.is_empty(), "the reaper is rung");
+        for &slot in &buried
+        {
+            self.burials += 1;
+            self.buried.push(Buried {
+                slot,
+                object: self.object[&key(slot)],
+                number: self.burials,
+                withdrawn: false,
+            });
+        }
+        self.seen.burials += buried.len();
+        self.forget(&buried.iter().map(|&s| key(s)).collect());
+        // The payment took the entry off a revoke whose tree it found empty.
+        let dying = self.draining.map(|(id, _)| id);
+        let above = self.above.iter().filter(|(k, _)| Some(k.0) != dying);
+        let above: Vec<&BTreeSet<Key>> = above.map(|(_, set)| set).collect();
+        self.unfinished.retain(|(root, _)| {
+            let kept = has_entry(*root);
+            assert!(
+                kept || above.iter().all(|set| !set.contains(&key(*root))),
+                "a revoke with work left loses its entry"
+            );
+            kept
+        });
+        self.live.contains(&parent)
+    }
+
+    /// The capabilities of the model that are freed or buried.
+    fn gone(&self) -> Vec<SlotId>
+    {
+        let live = self.live.iter().copied();
+        live.filter(|&s| !Self::resolves(s)).collect()
+    }
+
     /// Derive (same `CSpace`) or copy (another): the source's object.
     fn derive(&mut self, rng: &mut Rng)
     {
@@ -447,9 +548,8 @@ impl World
         {
             return;
         };
-        if Some(src) == self.revoking
+        if !self.pay(src)
         {
-            // A pinned source: the syscall refuses it with InvalidState.
             return;
         }
         let space = self.pick_space(rng);
@@ -466,12 +566,7 @@ impl World
         {
             return;
         };
-        if Some(anchor) == self.revoking
-        {
-            // A pinned anchor: refused with InvalidState before any link.
-            return;
-        }
-        if self.tag_of(anchor) != CapTag::Endpoint
+        if self.tag_of(anchor) != CapTag::Endpoint || !self.pay(anchor)
         {
             // Only an Endpoint is an anchor.
             return;
@@ -503,10 +598,6 @@ impl World
         {
             return;
         };
-        if Some(x) == self.revoking
-        {
-            return;
-        }
         assert!(self.splice_and_free(x), "the forest has no dead link");
         self.forget(&[key(x)].into_iter().collect());
     }
@@ -515,6 +606,7 @@ impl World
     fn forget(&mut self, gone: &BTreeSet<Key>)
     {
         self.live.retain(|&s| !gone.contains(&key(s)));
+        self.unfinished.retain(|(s, _)| !gone.contains(&key(*s)));
         for k in gone
         {
             self.above.remove(k);
@@ -526,54 +618,77 @@ impl World
         }
     }
 
+    /// Whether `id` names a capability a handle can: occupied and not buried.
     fn resolves(id: SlotId) -> bool
     {
         DERIVATION_LOCK.write_lock();
         // SAFETY: DERIVATION_LOCK held.
-        let r = unsafe { resolve_slot(id) }.is_some();
+        let r = unsafe { resolve_slot(id) }.is_some_and(|slot| !slot.word().closing());
         DERIVATION_LOCK.write_unlock();
         r
     }
 
-    /// One revoke batch, starting a revoke when none is in flight: half of
-    /// them the syscall's full batch, half a budget of 1 to 24, so a
-    /// revoke's batches end between any two of its frees.
+    /// One call of a revoke, one that has not ended or a new one: one in eight
+    /// with the syscall's full batch, the others with one of 1 to 4, so a
+    /// revoke's calls end between any two of its frees.
     fn revoke_step(&mut self, rng: &mut Rng)
     {
-        if self.revoking.is_none()
+        let left: Vec<SlotId> = self.unfinished.iter().map(|(r, _)| *r).collect();
+        let left: Vec<SlotId> = left.into_iter().filter(|&r| !self.dying(r)).collect();
+        let root = if left.is_empty() || rng.below(2) == 0
         {
-            self.revoking = self.pick_live(rng);
+            self.pick_live(rng)
         }
-        let Some(root) = self.revoking
         else
         {
-            return;
+            Some(left[rng.below(left.len())])
         };
-        let budget = if rng.below(2) == 0
+        let budget = if rng.below(8) == 0
         {
             MAX_REVOKE_EDITS
         }
         else
         {
-            1 + rng.below(24)
+            1 + rng.below(4)
         };
+        if let Some(root) = root
+        {
+            self.revoke_call(root, budget);
+        }
+    }
+
+    /// One call of the revoke of `root` with a batch of `budget`.
+    fn revoke_call(&mut self, root: SlotId, budget: usize)
+    {
+        // SAFETY: single-threaded test ownership of the leaked CSpace.
+        let cs = unsafe { &*self.cs_of(root) };
+        let mut entries = [None; MAX_REVOKE_EDITS];
+        let mut batch = Batch::new(By::Revoke, &mut entries[..budget]);
         DERIVATION_LOCK.write_lock();
         // SAFETY: DERIVATION_LOCK held; root is live.
-        let (objects, status) = unsafe { revoke_subtree_batch_with_budget(root, budget) };
-        let mut collected: Vec<Object> = objects
-            .iter()
-            .map(|o| o.expect("a freed slot's object").object())
-            .collect();
+        let slot = unsafe { resolve_slot(root) }.expect("a live root");
+        // SAFETY: as above.
+        let status = unsafe { revoke_batch(root, slot, &mut batch) };
+        let emptied = status == BatchStatus::Cleared;
+        let turn = if self.mode == Mode::Sound
+        {
+            // SAFETY: DERIVATION_LOCK held since the batch.
+            unsafe { unfinished::settle(cs, root.index, slot, status, &mut batch) }
+        }
+        else if emptied
+        {
+            Turn::Last
+        }
+        else
+        {
+            Turn::More
+        };
         DERIVATION_LOCK.write_unlock();
+        let mut collected: Vec<Object> = batch.take().into_iter().map(FreedRef::object).collect();
         self.seen.revoke_batches += 1;
         assert_ne!(status, BatchStatus::DeadLink, "the forest has no dead link");
 
-        let freed: Vec<SlotId> = self
-            .live
-            .iter()
-            .copied()
-            .filter(|&s| !Self::resolves(s))
-            .collect();
+        let freed = self.gone();
         let root_object = self.object[&key(root)];
         let mut expected: Vec<Object> = Vec::new();
         for &s in &freed
@@ -589,6 +704,22 @@ impl World
             }
             expected.push(o);
         }
+        let below = expected.len();
+        // The buried ones it freed, oldest first.
+        let left: Vec<bool> = self.buried.iter().map(|b| !freed_slot(b.slot)).collect();
+        let mut left = left.into_iter();
+        self.buried.retain(|b| {
+            let kept = left.next() == Some(true);
+            if !kept
+            {
+                expected.push(b.object);
+            }
+            kept
+        });
+        assert!(
+            emptied || expected.len() == below,
+            "a buried slot is freed once nothing is left below the root"
+        );
         collected.sort_unstable();
         expected.sort_unstable();
         assert_eq!(
@@ -596,22 +727,42 @@ impl World
             "a batch returns the object of each slot it freed"
         );
         self.forget(&freed.iter().map(|&s| key(s)).collect());
+        self.settled(root, status, turn);
+    }
 
-        if status == BatchStatus::Cleared
+    /// Take the outcome of a call of the revoke of `root` into the model.
+    fn settled(&mut self, root: SlotId, status: BatchStatus, turn: Turn)
+    {
+        let at = self.unfinished.iter().position(|(r, _)| *r == root);
+        let known = at.and_then(|at| self.unfinished.swap_remove(at).1);
+        if status != BatchStatus::Cleared
         {
-            // A dying capability the drain already took out of the forest is
-            // no descendant any more; the teardown frees it.
-            let left: Vec<Key> = self
-                .above
-                .iter()
-                .filter(|(k, set)| set.contains(&key(root)) && !self.dying_key(**k))
-                .map(|(k, _)| *k)
-                .collect();
-            assert!(
-                left.is_empty(),
-                "a cleared revoke leaves descendants {left:?}"
-            );
-            self.revoking = None;
+            assert_eq!(turn, Turn::More);
+            self.unfinished.push((root, None));
+            return;
+        }
+        // A dying capability the drain already took out of the forest is
+        // no descendant any more; the teardown frees it.
+        let left: Vec<Key> = self
+            .above
+            .iter()
+            .filter(|(k, set)| set.contains(&key(root)) && !self.dying_key(**k))
+            .map(|(k, _)| *k)
+            .collect();
+        assert!(
+            left.is_empty(),
+            "an emptied revoke leaves descendants {left:?}"
+        );
+        let until = known.unwrap_or(self.burials);
+        let waits = self
+            .buried
+            .iter()
+            .any(|b| !b.withdrawn && b.number <= until);
+        assert_eq!(turn == Turn::More, waits, "a revoke waits for what it must");
+        if waits
+        {
+            self.seen.awaited += 1;
+            self.unfinished.push((root, Some(until)));
         }
     }
 
@@ -628,11 +779,6 @@ impl World
             }
             let i = rng.below(self.spaces.len());
             let id = self.spaces[i].id;
-            if self.revoking.is_some_and(|r| r.cspace_id == id)
-            {
-                // The revoking thread's CSpace is not torn down under it.
-                return;
-            }
             self.draining = Some((id, 0));
         }
         let (id, mut cursor) = self.draining.expect("set above");
@@ -644,6 +790,12 @@ impl World
         let done = unsafe { drain_batch(cs, id, registry_epoch(id), &mut cursor, budget) };
         DERIVATION_LOCK.write_unlock();
         self.draining = Some((id, cursor));
+        let passed = |s: SlotId| s.cspace_id == id && s.index.get() < cursor;
+        self.unfinished.retain(|(r, _)| !passed(*r));
+        for b in self.buried.iter_mut().filter(|b| passed(b.slot))
+        {
+            b.withdrawn = true;
+        }
         if !done
         {
             return;
@@ -655,18 +807,21 @@ impl World
             .filter(|s| s.cspace_id == id)
             .collect();
         let tainted = self.tainted.iter().filter(|s| s.cspace_id == id);
-        for &s in dying.iter().chain(tainted)
+        let buried = self.buried.iter().map(|b| &b.slot);
+        let buried = buried.filter(|s| s.cspace_id == id);
+        for &s in dying.iter().chain(tainted).chain(buried)
         {
             assert!(isolated(s), "a drained slot is out of the forest");
             // The teardown then clears every slot.
             // SAFETY: single-threaded test ownership of the leaked CSpace.
-            unsafe { (*cs).free_slot(s.index.get()) };
+            unsafe { (*cs).free_one(s.index.get()) };
         }
         self.draining = None;
         crate::cap::unregister_cspace(id);
         self.spaces.retain(|sp| sp.id != id);
         self.forget(&dying.iter().map(|&s| key(s)).collect());
         self.tainted.retain(|s| s.cspace_id != id);
+        self.buried.retain(|b| b.slot.cspace_id != id);
         self.seen.drains += 1;
         self.add_space();
     }
@@ -693,7 +848,7 @@ impl World
             }
         }
         // SAFETY: single-threaded test ownership; DERIVATION_LOCK held.
-        unsafe { (*self.cs_of(x)).free_slot(x.index.get()) };
+        unsafe { (*self.cs_of(x)).free_one(x.index.get()) };
         DERIVATION_LOCK.write_unlock();
         let reached = self
             .live
@@ -702,10 +857,6 @@ impl World
             .filter(|&s| tree.contains(&key(s)) && s != x);
         self.tainted.extend(reached);
         self.forget(&tree);
-        if self.revoking.is_some_and(|r| tree.contains(&key(r)))
-        {
-            self.revoking = None;
-        }
         self.seen.corruptions += 1;
     }
 
@@ -791,7 +942,7 @@ impl World
     fn check(&mut self)
     {
         let dying_id = self.draining.map(|(d, _)| d);
-        if self.revoking.is_some()
+        if !self.unfinished.is_empty()
         {
             self.seen.mid_revoke_checks += 1;
         }
@@ -871,11 +1022,56 @@ impl World
 
     fn finish(self) -> Seen
     {
+        // What the reaper does with what is left.
+        if self.mode == Mode::Sound
+        {
+            assert_eq!(exhume_all(), self.buried.len(), "the grave holds the rest");
+        }
         for sp in &self.spaces
         {
             crate::cap::unregister_cspace(sp.id);
         }
         self.seen
+    }
+}
+
+/// Whether slot `id` is free.
+fn freed_slot(id: SlotId) -> bool
+{
+    DERIVATION_LOCK.write_lock();
+    // SAFETY: DERIVATION_LOCK held.
+    let r = unsafe { resolve_slot(id) }.is_none();
+    DERIVATION_LOCK.write_unlock();
+    r
+}
+
+/// Whether a revoke of `id` is listed as unfinished.
+fn has_entry(id: SlotId) -> bool
+{
+    DERIVATION_LOCK.write_lock();
+    // SAFETY: DERIVATION_LOCK held.
+    let r = unsafe { resolve_slot(id) }.is_some_and(|slot| slot.word().listed());
+    DERIVATION_LOCK.write_unlock();
+    r
+}
+
+/// Free every buried slot, as the reaper does; how many there were.
+fn exhume_all() -> usize
+{
+    let mut freed = 0;
+    loop
+    {
+        let mut entries = [None; 16];
+        let mut batch = Batch::new(By::Revoke, &mut entries);
+        DERIVATION_LOCK.write_lock();
+        // SAFETY: DERIVATION_LOCK held.
+        let done = unsafe { unfinished::exhume(&mut batch, unfinished::all_burials()) };
+        DERIVATION_LOCK.write_unlock();
+        freed += batch.take().len();
+        if done
+        {
+            return freed;
+        }
     }
 }
 
@@ -1021,7 +1217,7 @@ enum Mode
 fn run(base: CSpaceId, seed: u64, mode: Mode) -> Seen
 {
     let mut rng = Rng::new(seed);
-    let mut w = World::new(base);
+    let mut w = World::new(base, mode);
     for step in 0..STEPS
     {
         if mode == Mode::Corrupt
@@ -1055,13 +1251,13 @@ fn run(base: CSpaceId, seed: u64, mode: Mode) -> Seen
         }
     }
     // Finish what is in flight, then check once more.
-    while w.revoking.is_some()
-    {
-        w.revoke_step(&mut rng);
-    }
     while w.draining.is_some()
     {
         w.drain_step(&mut rng);
+    }
+    while let Some(&(root, _)) = w.unfinished.first()
+    {
+        w.revoke_call(root, MAX_REVOKE_EDITS);
     }
     w.check();
     w.finish()
@@ -1079,6 +1275,8 @@ fn run_all(first_id: CSpaceId, mode: Mode) -> Seen
         all.splits += seen.splits;
         all.shared_splits += seen.shared_splits;
         all.revoke_batches += seen.revoke_batches;
+        all.burials += seen.burials;
+        all.awaited += seen.awaited;
         all.drains += seen.drains;
         all.distinct_freed += seen.distinct_freed;
         all.mid_revoke_checks += seen.mid_revoke_checks;
@@ -1108,6 +1306,7 @@ fn exercised(cases: &[(&str, usize, usize)])
 #[test]
 fn every_seeded_interleaving_of_forest_edits_keeps_the_forest_and_its_reach()
 {
+    let _alone = unfinished::tests::alone();
     let seen = run_all(ID_BASE, Mode::Sound);
     exercised(&[
         ("anchored creates", seen.anchored, 1000),
@@ -1115,6 +1314,8 @@ fn every_seeded_interleaving_of_forest_edits_keeps_the_forest_and_its_reach()
         ("splits", seen.splits, 100),
         ("splits of a shared object", seen.shared_splits, 100),
         ("revoke batches", seen.revoke_batches, 500),
+        ("burials", seen.burials, 500),
+        ("revokes that waited for a burial", seen.awaited, 20),
         ("drains", seen.drains, SEEDS.len()),
         (
             "anchored objects freed by a revoke",
@@ -1238,7 +1439,7 @@ fn a_creators_teardown_leaves_its_anchored_objects_copies_in_the_ancestors_revok
         DERIVATION_LOCK.write_lock();
         // SAFETY: DERIVATION_LOCK held; r is live.
         let (batch, status) = unsafe { revoke_subtree_batch(r) };
-        objects.extend(batch.iter().map(|o| o.expect("an object").object()));
+        objects.extend(batch.into_iter().map(FreedRef::object));
         DERIVATION_LOCK.write_unlock();
         assert_ne!(status, BatchStatus::DeadLink);
         if status == BatchStatus::Cleared

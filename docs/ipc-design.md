@@ -136,8 +136,8 @@ A message consists of:
   with the message (the sender loses access), or none does. What the sender
   derived from one moves with it and costs the receiver nothing (see
   [capability-internals.md](../core/kernel/docs/capability-internals.md) § Move).
-  A refused transfer — a source slot gone stale, repeated within the message, or
-  pinned by an in-flight revocation, a capability whose object already holds its
+  A refused transfer — a source slot gone stale or repeated within the
+  message, a capability whose object already holds its
   ceiling of 2^30 references, a sender's or receiver's CSpace already torn down,
   or a receiving CSpace (the server's on a call, the caller's on a reply) that cannot supply the
   destination slots — never delivers a partial set. On the call/receive

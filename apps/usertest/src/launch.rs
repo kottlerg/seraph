@@ -1191,7 +1191,7 @@ fn revoke_during(job: u64, handle: u64, after: Option<Duration>)
         {
             std::thread::yield_now();
         }
-        revoked = syscall::cap_revoke(sent);
+        revoked = syscall::cap_revoke_all(sent);
     }
     let joined = launch.join();
     let _ = syscall::cap_delete(sent);

@@ -39,9 +39,10 @@
 //!   `FS_SESSION` replies there and the open cap `FS_OPEN` replies in that
 //!   session. The session's first reach of a driver charges the run its
 //!   endpoints are made from to the session's node. Revoking the parent kills
-//!   the roots; `END_SESSION` kills the driver's caps, ends the filesystem
-//!   session, whose page leaves the node it was charged to, and gives the run
-//!   back.
+//!   the roots; `END_SESSION` ends the driver's service of its caps, and so the
+//!   filesystem session, whose page leaves the node it was charged to; vfsd's
+//!   reaper then ends the caps, with every cap the session derived from one of
+//!   them, and gives the run back.
 //! - `vfsd_session_receive_revoked`: svctest revokes the receive side it
 //!   handed vfsd and queues a call on the session's endpoint, which the wait
 //!   set vfsd serves the session from still reports. vfsd's receive threads
@@ -121,8 +122,8 @@ use namespace_protocol::{NamespaceRights, NsError, forward_rights_word, rights};
 use super::fs_sessions::{charge_handle, sub_node};
 use super::node_handle::{expect, handle_of, node_usage, notification};
 use super::unmount::{
-    OWNERS, await_sessiond_mount, await_sessiond_unmount, data_drivers, force_unmount_data,
-    mount_data, new_data_driver, set_cwd_to_owners,
+    OWNERS, assert_copies_end, await_sessiond_mount, await_sessiond_unmount, data_drivers,
+    derive_copies, force_unmount_data, mount_data, new_data_driver, set_cwd_to_owners,
 };
 use crate::bootstrap::Caps;
 use crate::ipc_util::fs::{fs_create, fs_open_in, fs_session};
@@ -257,6 +258,12 @@ const VFSD_NAME: &[u8] = b"vfsd";
 /// queued create at a time: `ACTIVE_WORKER_COUNT` of
 /// `services/vfsd/src/worker_pool.rs`.
 const DRIVER_STARTERS: usize = 2;
+
+/// vfsd's other threads that wait on a condition variable while idle: the
+/// reaper's (`services/vfsd/src/endpoint.rs`), which vfsd starts once its
+/// workers have registered (`WorkerPool::new` of
+/// `services/vfsd/src/worker_pool.rs`), so it is listed after them.
+const VFSD_REAPERS: usize = 1;
 
 /// The index in vfsd's thread list (`ATTACH_PROCESS`) past its main thread
 /// and its log sender, which registers before vfsd spawns another thread
@@ -429,7 +436,7 @@ fn grants(cap: u64) -> bool
 /// End `session` as its minter does: revoke the parent, then `END_SESSION`.
 fn end(minter: u64, session: &Session, what: &str)
 {
-    syscall::cap_revoke(session.parent)
+    syscall::cap_revoke_all(session.parent)
         .unwrap_or_else(|e| panic!("{what}: revoking the parent failed ({e})"));
     minter_call(
         minter,
@@ -585,7 +592,7 @@ fn open_end_phase(caps: &Caps)
     let probe = syscall::cap_derive(session.original, syscall::RIGHTS_EP_SEND)
         .unwrap_or_else(|e| panic!("{phase}: deriving a SEND from the original failed ({e})"));
 
-    syscall::cap_revoke(session.parent)
+    syscall::cap_revoke_all(session.parent)
         .unwrap_or_else(|e| panic!("{phase}: revoking the parent failed ({e})"));
     for (root, shown) in [(local, "/data root"), (anchor, "/system anchor root")]
     {
@@ -929,9 +936,10 @@ fn driver_caps_phase(caps: &Caps)
     let _ = syscall::cap_delete(liveness);
     let opened = fs_open_in(file, fs_session_cap, ipc_buf)
         .unwrap_or_else(|e| panic!("{phase}: FS_OPEN replied {e:#x}"));
+    let copies = derive_copies(opened, phase);
     let owner = owner_root(minter, &session, OWNER, vfsd_errors::SUCCESS).unwrap_or(0);
     // vfsd's roots are minted on the session's endpoint, the driver's caps on
-    // the session's endpoint to the driver, which END_SESSION revokes.
+    // the session's endpoint to the driver, which END_SESSION ends.
     let roots = [
         (tests, "the /system/tests anchor root"),
         (owner, "the owner root"),
@@ -955,7 +963,7 @@ fn driver_caps_phase(caps: &Caps)
         "{phase}: a second driver's endpoint charged the session's node again"
     );
 
-    syscall::cap_revoke(session.parent)
+    syscall::cap_revoke_all(session.parent)
         .unwrap_or_else(|e| panic!("{phase}: revoking the parent failed ({e})"));
     for (cap, shown) in roots
     {
@@ -976,9 +984,10 @@ fn driver_caps_phase(caps: &Caps)
     {
         assert!(
             !answered(cap, UNSERVED_BOUND_MS),
-            "{phase}: {shown} outlived END_SESSION"
+            "{phase}: {shown} is served after END_SESSION"
         );
     }
+    assert_copies_end(&copies, phase);
     assert!(
         node_settles_to(fs_node, 0, phase),
         "{phase}: the filesystem session's page outlived the session's endpoint"
@@ -1074,7 +1083,7 @@ fn receive_revoked_phase(caps: &Caps)
     // The thread that watches the drivers, and one for each set of sessions.
     let before = settled_waits(&threads, |waiting| waiting >= 2, phase);
 
-    syscall::cap_revoke(kept)
+    syscall::cap_revoke_all(kept)
         .unwrap_or_else(|e| panic!("{phase}: revoking the receive side failed ({e})"));
     let (publish, published) = std::sync::mpsc::channel();
     let caller = std::thread::spawn(move || {
@@ -1241,12 +1250,14 @@ struct HeldStarts
 
 impl HeldStarts
 {
-    /// Find the threads and suspend them. Idle, they are the threads of vfsd past
-    /// [`VFSD_WORKERS_FROM`] that wait on a condition variable, each parked in
-    /// `SYS_NOTIFICATION_WAIT`; its other threads wait in a receive or on the
-    /// watch set. A thread that waits for a lock parks there too, for as long
-    /// as the lock is held, so the look is made again until it finds
-    /// [`DRIVER_STARTERS`] threads, within [`SETTLE_WAIT`].
+    /// Find the threads and suspend them. Idle, they are the first
+    /// [`DRIVER_STARTERS`] of the threads of vfsd past [`VFSD_WORKERS_FROM`]
+    /// that wait on a condition variable, each parked in
+    /// `SYS_NOTIFICATION_WAIT`: the list is in the order the threads
+    /// registered in, and the [`VFSD_REAPERS`] others register after them. Its
+    /// other threads wait in a receive or on the watch set. A thread that waits for
+    /// a lock parks there too, for as long as the lock is held, so the look is
+    /// made again until it finds those threads alone, within [`SETTLE_WAIT`].
     fn hold(authority: u64, phase: &str) -> Self
     {
         let vfsd = super::crash::badge_named(authority, VFSD_NAME)
@@ -1255,7 +1266,7 @@ impl HeldStarts
         let start = Instant::now();
         let threads = loop
         {
-            let parked: Vec<u64> = listed
+            let mut parked: Vec<u64> = listed
                 .iter()
                 .copied()
                 .skip(VFSD_WORKERS_FROM)
@@ -1264,16 +1275,17 @@ impl HeldStarts
                         .is_some_and(|(nr, _)| nr == syscall_abi::SYS_NOTIFICATION_WAIT)
                 })
                 .collect();
-            if parked.len() == DRIVER_STARTERS
+            if parked.len() == DRIVER_STARTERS + VFSD_REAPERS
             {
+                parked.truncate(DRIVER_STARTERS);
                 break parked;
             }
             assert!(
                 start.elapsed() < SETTLE_WAIT,
-                "{phase}: {} of vfsd's {} threads wait on a condition variable, not \
-                 {DRIVER_STARTERS}",
+                "{phase}: {} of vfsd's {} threads wait on a condition variable, not {}",
                 parked.len(),
-                listed.len()
+                listed.len(),
+                DRIVER_STARTERS + VFSD_REAPERS
             );
             std::thread::sleep(Duration::from_millis(10));
         };

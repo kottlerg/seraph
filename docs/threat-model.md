@@ -694,7 +694,9 @@ service executes as built, since procmgr verified it.
   and the host bridges it records for acpid (`MAX_REGION_PAGES` and `MAX_HOST_BRIDGES` in
   `services/devmgr/firmware/src/acpid.rs`), its PCI records, one per address
   (`services/devmgr/firmware/src/pci_records.rs`), the drivers a session reaches on endpoints of its
-  own in vfsd (`MAX_SESSION_DRIVERS` in `services/vfsd/session/src/drivers.rs`), vfsd's sessions,
+  own in vfsd (`MAX_SESSION_DRIVERS` in `services/vfsd/session/src/drivers.rs`), the capabilities
+  clients derived on such an endpoint or on a mount's, which vfsd ends on such a thread too, one
+  step of each endpoint in turn (`services/vfsd/src/endpoint.rs`), vfsd's sessions,
   the anchors of each and the watches of its owners directory (`MAX_SESSIONS`, `MAX_ANCHORS` and
   `MAX_OWNER_WATCHES` in `shared/ipc/src/vfsd_labels.rs`), its mounts and the nodes of its synthetic
   tree (`MAX_MOUNTS` and `MAX_NODES` in `services/vfsd/root-backend/src/lib.rs`), the watchers of a
@@ -899,8 +901,9 @@ service executes as built, since procmgr verified it.
   holder gains no right, since it could take their calls instead.
 - The reaper is one fair thread for the whole kernel, and takes objects in the order they were left
   to it. It also takes the deletes on that their threads have not finished, a step of one between
-  two steps of an object, so a client whose processes end one after another can take half of it
-  while procmgr's releases wait for a CPU, and an object left to it then takes twice as long. A
+  two steps of an object, and frees up to 16 capabilities that derives have taken out of an
+  unfinished revoke beside each, so a client whose processes end one after another can take half of
+  it while procmgr's releases wait for a CPU, and an object left to it then takes twice as long. A
   client that keeps leaving large objects can take that thread's share of a contended CPU, and
   delays the reclaim of what other processes left behind its own: their memory, and the `NoReceiver`
   of callers on an endpoint. Its backlog is bounded by the memory it paid for, which stays debited
@@ -910,11 +913,22 @@ service executes as built, since procmgr verified it.
   ([scheduling-internals.md](../core/kernel/docs/scheduling-internals.md) § Reaper Thread).
 - A server that deletes the last capability to an `Mmio` or `IoPort` object a client sent it
   withdraws the mappings and bindings the client made through it, in its own thread, because the
-  delete and the revoke of such a capability promise that they are gone. It costs the server time in
-  proportion to the mappings. Only a holder of device authority has such a capability to send, a
-  driver or a service that starts one, so no ordinary client can. Freeing a mapping's record when it
-  is unmapped, so that an object needs a fixed number of them, would bound it
-  ([#2612](https://github.com/kottlerg/seraph/issues/2612)).
+  delete and the revoke of such a capability promise that they are gone. An object holds at most
+  four of either, so what it costs the server is bounded for a binding and grows with the size of
+  the region for a mapping. Only a holder of device authority has such a capability to send, a
+  driver or a service that starts one, so no ordinary client can.
+- A service that revokes its own capability in a thread that serves clients, and repeats the call
+  there until the revoke has ended (`cap_revoke_all`), pays before it serves again for every
+  capability its client derived below it. The kernel bounds one call, at 256 capabilities, so a
+  service can serve between two calls; until its code does, a client that derives many capabilities
+  holds it from its other clients for the time their free takes
+  ([#2749](https://github.com/kottlerg/seraph/issues/2749)).
+- While any program's revoke has not ended, every derive in the system first takes two capabilities
+  out of that revoke's tree, which costs it about 1,500 instructions more. A program can leave a
+  revoke unfinished on purpose. It costs others only as many derives as half the capabilities it
+  had below it, each of which it paid for, and its own derives shorten the tree as theirs do
+  ([capability-internals.md](../core/kernel/docs/capability-internals.md#unfinished-revokes)
+  § Unfinished Revokes).
 - A server that receives through a Receive capability a client sent it pays, when it deletes the
   capability, for the end of every receive waiting on that endpoint, the client's included ([IPC
   Design § Endpoints](ipc-design.md#endpoints)). A server that receives on an endpoint it was sent,
@@ -1597,7 +1611,7 @@ servers of a session's endpoints execute as built.
   readers; `services/logd`, `services/sessiond`). A session holds the whole-system `logd.query`
   only as a test seed, which only a test image's profile can take.
 - Per-session revocation: vfsd, every fs driver, logd and the view service serve a session on an
-  endpoint made for it, whose original sessiond or vfsd revokes at the session's end, and each
+  endpoint made for it, whose capabilities sessiond or vfsd revokes at the session's end, and each
   client of a server session holds a SEND from a parent sessiond revokes at the client's end, as
   built for server sessions ([capability-model.md](capability-model.md) § Per-session endpoint
   pattern; `services/sessiond`, `services/vfsd`, `services/fs/fat`, `services/logd`,

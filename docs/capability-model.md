@@ -368,17 +368,19 @@ name hardware it has not been granted access to.
 
 Every Mmio capability references an object of its own: a derivation of one (`SYS_CAP_DERIVE`)
 references a fresh object over the same range or a page-aligned part of it, and the object records
-each `SYS_MMIO_MAP` mapping made through the capability. When the capability goes — deleted, or
-revoked through an ancestor — its object is freed and every mapping made through it is unmapped,
-with TLB shootdown, before the deleting or revoking call returns, unless a concurrent syscall still
-holds the object (any syscall naming the capability pins it), in which case all of its mappings are
-unmapped when that syscall releases it. A page the address space has since remapped to other memory
-is left alone. The revoked capability itself is preserved (see [Revocation](#revocation)), so
-mappings made through it remain. Each recorded mapping holds a reference on its address space, so an
-address space an Mmio capability's object has mapped into outlives its own last capability until
-that Mmio object is freed. A derivation's object is funded by the `CSpace` that receives it, so a
-range's derivations are bounded only by the memory their holders donate (and the lineage count's
-encoding, 2^31 - 1 live objects, past which a derivation returns `QuotaExceeded`).
+each `SYS_MMIO_MAP` mapping made through the capability, at most four that still have a page: a
+fifth is refused with `QuotaExceeded`, and a holder that needs the region in more places derives the
+capability. When the capability goes — deleted, or revoked through an ancestor — its object is freed
+and every mapping made through it is unmapped, with TLB shootdown, before the delete returns or the
+revoke reports that nothing is left (see [Revocation](#revocation)), unless a syscall on another CPU
+still uses the object just then, in which case that call unmaps them before it ends. A page the
+address space has since remapped to other memory is left alone. The revoked capability itself is
+preserved (see [Revocation](#revocation)), so mappings made through it remain. Each recorded mapping
+holds a reference on its address space, so an address space an Mmio capability's object has mapped
+into outlives its own last capability until that Mmio object is freed. A derivation's object is
+funded by the `CSpace` that receives it, so a range's derivations are bounded only by the memory
+their holders donate (and the lineage count's encoding, 2^31 - 1 live objects, past which a
+derivation returns `QuotaExceeded`).
 
 Any holder of an ancestor capability, in any process, can withdraw a mapping this way, so
 the soundness obligation sits on the mapper: the userspace `mmio_map` wrapper is `unsafe`, and
@@ -456,15 +458,16 @@ grants).
 
 Every IoPort capability references an object of its own, as for [Mmio](#mmio): a derivation
 references a fresh object over the same range or part of it, funded the same way. Each thread
-records its bindings against the objects they were made through. When an IoPort capability
-goes — deleted, or revoked through an ancestor — the kernel withdraws
-every binding made through it from every bound thread, rebuilding each thread's I/O
+records its bindings against the objects they were made through, and an object binds at most four
+threads at a time: a fifth is refused with `QuotaExceeded`, and the holder derives the capability
+for it. When an IoPort capability goes — deleted, or revoked through an ancestor — the kernel
+withdraws every binding made through it from every bound thread, rebuilding each thread's I/O
 permission bitmap from the bindings that remain, so a port another live binding grants stays
-permitted. Before the deleting or revoking call returns, every CPU's TSS bitmap is
-invalidated, so a bound thread running on another CPU reloads its current bitmap at its next
-port access and a withdrawn port faults. As for Mmio, while a concurrent syscall holds the
-object, its bindings are withdrawn when that syscall releases it. The revoked capability
-itself is preserved (see [Revocation](#revocation)), so bindings made through it remain.
+permitted. Before the delete returns or the revoke reports that nothing is left, every CPU's TSS
+bitmap is invalidated, so a bound thread running on another CPU reloads its current bitmap at its
+next port access and a withdrawn port faults. As for Mmio, a syscall on another CPU that still uses
+the object just then withdraws its bindings before it ends. The revoked capability itself is
+preserved (see [Revocation](#revocation)), so bindings made through it remain.
 
 ### SbiControl (RISC-V only)
 
@@ -800,8 +803,8 @@ pattern, whose implementation status it states): sessiond holds the original of 
 server profile's declared endpoints across the profile's sessions, or, for a profile that
 renews them, from one restart to the next, revoking every SEND derived from the one it
 replaces, and of each session's
-vfsd and logd endpoints for the session's life, and vfsd the original of each fs driver's
-endpoint for a session. Every other
+vfsd and logd endpoints for the session's life, and vfsd the receive half and the clients' half
+of each fs driver's endpoint for a session, minting from the second. Every other
 client receives a badged cap whose badge value is chosen by the trusted minter —
 the client cannot subsequently re-badgeize it because of the set-once rule above.
 
@@ -962,6 +965,14 @@ invalidates all capabilities derived from the target, in all processes. The targ
 slot itself is preserved — the revoker keeps its own capability and only withdraws
 delegated authority.
 
+One call of `SYS_CAP_REVOKE` frees a bounded part and answers `Interrupted` while anything is
+left, so no call lasts as long as the holders of derived capabilities made it: the revoker repeats
+the call until it succeeds. Between two calls those holders keep what is left, and can derive from
+it, but each derive then also takes two of the capabilities the revoke is to free out of use, so the
+number of calls is bounded by what was derived when the revoke began, whatever its holders do
+meanwhile (see [capability-internals.md](../core/kernel/docs/capability-internals.md) § Unfinished
+Revokes). Revocation below means the revoke that has succeeded.
+
 After revocation, any process that held a derived capability can no longer use it.
 MMIO mappings and IoPort bindings made through a revoked descendant are withdrawn (see
 [Mmio](#mmio) and [IoPort](#ioport-x86-64-only)); an established Memory mapping outlives
@@ -977,8 +988,8 @@ Per-slot generation handles ensure the recipient's now-stale handle then fails w
 `InvalidCapability` rather than aliasing a recycled slot index — the cross-CSpace stale-slot alias
 that was the #349 hazard. See [capability-internals.md](../core/kernel/docs/capability-internals.md)
 § Capability Transfer in IPC. A syscall already in flight on the object holds a reference on it
-until the syscall stops using it, so the revoke frees the object only after that syscall is done
-with it (see
+until the syscall stops using it, so the object is freed only after that syscall is done
+with it, which can be just after the revoke has succeeded (see
 [capability-internals.md](../core/kernel/docs/capability-internals.md#storage-hybrid-radix-directory)
 § Storage: Hybrid Radix Directory).
 
@@ -1035,7 +1046,12 @@ wherever the capability went:
   holds one, and every capability minted from it in every CSpace (§ Revocation), and tells the
   server, which takes the receive side, outside the parent's subtree and so still live, out of its
   wait set and frees its records of the session. No revoke waits on the server. The creator then
-  deletes the original.
+  deletes the original. How long a revoke takes that reaches the clients' capabilities is their
+  choice, so vfsd, which serves every session, makes none on a thread that serves a request: it
+  splits the original of an endpoint to a filesystem driver into a receive capability and the
+  parent, deletes it, revokes the first once it has told the driver, which stops the driver, and
+  leaves the parent's revoke to a thread of its own
+  ([namespace-composition.md](../services/vfsd/docs/namespace-composition.md) § Revocation).
 - A kernel object the server creates for the session, such as an endpoint it serves the session on
   or a notification of a pipe, is in the same revoke's reach when the server creates it anchored
   under the session's SEND (§ Object Creation), its own wait set holding it or not, since a wait-set
@@ -1047,7 +1063,7 @@ wherever the capability went:
   session that keeps its records (the default), and logd, whose log capabilities name only their
   session's record, which the creator hands the new instance with the receive side. A server whose
   state its restart loses (a filesystem driver) is restarted revoke and re-resolve: the creator
-  revokes the original, so every capability minted for the session fails closed, and makes a fresh
+  ends the endpoint, so every capability minted for the session fails closed, and makes a fresh
   endpoint for the new instance when the session next reaches it ([storage.md](storage.md) § Failure
   and Revocation Invariants).
 
@@ -1124,10 +1140,9 @@ capability. There is no ambient kernel pool from which a process can
 draw kernel-object memory; a process can only create kernel objects
 against Memory caps it holds with `Retype` rights. The exceptions are
 the objects a syscall creates with no Memory cap to name: the fresh objects of Mmio,
-IoPort, and Interrupt derivations and of a SchedControl derivation over part of a band, spilled Mmio
-mapping records, and per-thread port-binding tables. The `CSpace` the call inserts into or
-resolves through, or a bound thread's own `CSpace` for its port-binding
-table, funds them from the pages donated to it, as it funds its slots (see
+IoPort, and Interrupt derivations and of a SchedControl derivation over part of a band, and
+per-thread port-binding tables. The `CSpace` the call inserts into, or a bound thread's own `CSpace`
+for its port-binding table, funds them from the pages donated to it, as it funds its slots (see
 [Address-space and CSpace growth budgets](#address-space-and-cspace-growth-budgets)).
 The kernel's own SEED reserve backs only the objects the boot mints.
 
@@ -1194,8 +1209,9 @@ and threads bound to it can run: such a delete does not stop a thread by the tim
 caller that needs one of these effects waits for it (`CAP_INFO_MEMORY_AVAILABLE`,
 `CAP_INFO_MEMORY_MAPPINGS`, a death observer). An `Mmio`, `IoPort` or `Interrupt` capability is torn
 down by its delete or revoke in every case, so the mappings and bindings made through it are gone
-when the call returns. See [capability-internals.md](../core/kernel/docs/capability-internals.md) §
-Reaper.
+when the call returns; an object that leaves unreferenced, as the notification an `Interrupt` was
+bound to, is torn down as if its capability had been sent. See
+[capability-internals.md](../core/kernel/docs/capability-internals.md) § Reaper.
 
 A holder that needs to learn when every other reference to an object has gone, a server that lent
 a client a derivation, binds a sole-reference observer to the object with
@@ -1222,15 +1238,12 @@ budget reported by `SYS_CAP_INFO` is authoritative. See
 § Page Pools.
 
 A `CSpace`'s budget also funds the kernel objects a syscall inserting into
-or resolving through it creates without a Memory cap (the objects of
-range derivations, spilled mapping records, and the port-binding
-tables of its threads), so such a call returns the refillable `OutOfMemory`
-when the budget is spent; a funder therefore keeps a page of budget beyond
-the slots it funds. A derivation's object can outlive the `CSpace` when its
-capability moves elsewhere: a dead `CSpace` returns its donations at once
-but for the pages such bodies sit on, each of which stays held to its
-Memory cap until its last body goes, the analogue of a retyped object
-pinning its Memory cap (see
+it creates without a Memory cap (the objects of range derivations) and the port-binding tables of
+its threads, so such a call returns the refillable `OutOfMemory` when the budget is spent; a funder
+therefore keeps a page of budget beyond the slots it funds. A derivation's object can outlive the
+`CSpace` when its capability moves elsewhere: a dead `CSpace` returns its donations at once but for
+the pages such bodies sit on, each of which stays held to its Memory cap until its last body goes,
+the analogue of a retyped object pinning its Memory cap (see
 [capability-internals.md](../core/kernel/docs/capability-internals.md)
 § Body Arena).
 

@@ -94,7 +94,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use syscall::{
     RIGHTS_ALL, cap_create_endpoint, cap_create_notification, cap_create_thread, cap_delete,
-    cap_derive, cap_revoke, notification_send, system_info, thread_configure, thread_exit,
+    cap_derive, cap_revoke_all, notification_send, system_info, thread_configure, thread_exit,
     thread_post_upcall, thread_read_regs, thread_set_affinity, thread_set_fault_handler,
     thread_sleep, thread_start,
 };
@@ -457,7 +457,7 @@ fn round(
             if let Some(th) = target
             {
                 // A copy, if derived, goes with the revoke.
-                let _ = cap_revoke(th);
+                let _ = cap_revoke_all(th);
                 let _ = cap_delete(th);
             }
             return Err(e);
@@ -484,13 +484,13 @@ fn round(
     let freed = match free
     {
         Free::Delete => cap_delete(original),
-        Free::RevokeThenDelete => cap_revoke(original).and_then(|()| cap_delete(original)),
+        Free::RevokeThenDelete => cap_revoke_all(original).and_then(|()| cap_delete(original)),
     };
     if freed.is_err()
     {
         // Best effort: the caller is still using the handle, and the phase's
         // teardown deletes the caller next.
-        let _ = cap_revoke(original);
+        let _ = cap_revoke_all(original);
         let _ = cap_delete(original);
         return Err("stress::thread_cap_delete_under_use: freeing the target failed");
     }

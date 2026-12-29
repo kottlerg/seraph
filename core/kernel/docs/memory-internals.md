@@ -134,13 +134,11 @@ objects the boot mints are retyped from the SEED reserve, pinned at the Phase 7 
 the front of the largest extent drained from the buddy allocator
 ([initialization.md](initialization.md) § Phase 7: Capability System). The bodies of
 the `sys_memory_split` tail and of Mmio, IoPort, Interrupt, and narrowed SchedControl
-derivations, and the spilled mapping records of Mmio objects are placed in the body arena of the
-`CSpace` the call inserts into or
-resolves through, and per-thread port-binding tables in pages of the bound thread's `CSpace`, each
-funded from that `CSpace`'s pool ([capability-internals.md](capability-internals.md) § Body Arena);
-every other userspace object comes from the capability a `SYS_CAP_CREATE` or
-`SYS_CAP_CREATE_THREAD` call names.
-Address spaces and CSpaces additionally own a page pool for their page tables and slot pages
+derivations are placed in the body arena of the `CSpace` the call inserts into, and per-thread
+port-binding tables in pages of the bound thread's `CSpace`, each funded from that `CSpace`'s pool
+([capability-internals.md](capability-internals.md) § Body Arena); every other userspace object
+comes from the capability a `SYS_CAP_CREATE` or `SYS_CAP_CREATE_THREAD` call names. Address spaces
+and CSpaces additionally own a page pool for their page tables and slot pages
 ([capability-internals.md](capability-internals.md) § Page Pools).
 
 The retype allocator (`core/kernel/src/cap/retype.rs`) rounds each request to a size class: two
@@ -413,7 +411,8 @@ What an edit owes, each covering the ones before it (`Owed`):
   large leaf.
 - **Leaves elsewhere**, after a Replace rewrite or a one-page unmap: the span's leaves on every
   other CPU. The edit flushes the page on this CPU as it writes it.
-- **Leaves**, after a span unmap or a withdrawal that cleared one: the span's leaves on every CPU.
+- **Leaves**, after a span unmap that cleared one, a withdrawal, or a look for a mapping's pages
+  that found none: the span's leaves on every CPU.
 - **Tables**, after a span unmap that freed one: the span's leaves, and the cached entries that
   named the table, on every CPU.
 - **The space**, after a promotion, or a harvest that split a large leaf: every translation of the
@@ -438,8 +437,11 @@ relies on the wait being over:
   (§ Large Leaves).
 
 The contended `pt_lock` path waits with interrupts enabled, so a CPU that waits for the lock still
-answers the shootdown. A one-page unmap releases the lock first, and so invalidates even when it
-finds the page not mapped: another CPU can have cleared the page and not yet invalidated it.
+answers the shootdown. A one-page unmap and a withdrawal (`Edit::unmap_if_phys`) release the lock
+first, and so invalidate even when they find no page to unmap: another CPU can have cleared or
+remapped a page and not yet invalidated it. The look for a page of an `Mmio` mapping
+(`Edit::maps_if_phys`) does the same when it finds none, since the mapping's record, by which a
+withdrawal would find it, is then given up.
 
 ### Interrupt Windows of the Mapping Syscalls
 
@@ -492,7 +494,7 @@ held from one piece to the next.
   tables when their last child goes, and a large leaf whose window lies wholly in the span is
   cleared whole, its demotion-stack frame freed to the pool (§ Large Leaves). Without it every table
   stays: a large leaf is demoted to its leaf table first, which the clear leaves linked. A piece
-  that cleared no leaf and freed no table invalidates nothing.
+  of an unmap that cleared no leaf and freed no table invalidates nothing.
 - **Promotion.** `SYS_MEM_MAP` and `SYS_MEM_PROTECT` promote the 2 MiB windows a piece completed
   once the piece has ended, with no lock held, in `pt_lock` holds of at most `PROMOTE_BATCH` windows
   each, and take a window between two holds (§ Large Leaves).
@@ -855,19 +857,18 @@ per-CPU elided/performed flush counts are summed by the `CAP_INFO_TLB_*` `cap_in
 
 ### SMP TLB Shootdown
 
-When a mapping is modified in an address space that has active threads on other CPUs,
-stale TLB entries on those CPUs may need invalidation. The leaf PTE is edited under
-the per-address-space `pt_lock`, which is then **released before** any cross-CPU
-work: holding it across the IPI ack-wait would serialize every concurrent map/unmap
-on the address space behind cross-CPU latency. A span unmap and a promotion hold it across the
-shootdown (§ Edits of an Address Space, which states why, what each edit owes and when it settles).
-A piece that writes its leaves one by one (§ Interrupt Windows of the Mapping Syscalls) makes the
-remote shootdowns its Replace rewrites owe as one, at the piece's end.
-The withdrawal of an `SYS_MMIO_MAP` mapping when its Mmio object is freed
-(`unmap_region_if_phys`) clears each 2 MiB piece's leaves under one `pt_lock` hold, skipping a
-page remapped to other memory, and invalidates the piece after releasing it; it frees no page table
-and the device frames are never reallocated, so no reuse waits on it (see
-[capability-internals.md](capability-internals.md) § Mmio Mappings).
+When a mapping is modified in an address space that has active threads on other CPUs, stale TLB
+entries on those CPUs may need invalidation. The leaf PTE is edited under the per-address-space
+`pt_lock`, which is then **released before** any cross-CPU work: holding it across the IPI ack-wait
+would serialize every concurrent map/unmap on the address space behind cross-CPU latency. A span
+unmap and a promotion hold it across the shootdown (§ Edits of an Address Space, which states why,
+what each edit owes and when it settles). A piece that writes its leaves one by one (§ Interrupt
+Windows of the Mapping Syscalls) makes the remote shootdowns its Replace rewrites owe as one, at the
+piece's end. The withdrawal of an `SYS_MMIO_MAP` mapping when its Mmio object is freed
+(`unmap_region_if_phys`) clears each 2 MiB piece's leaves under one `pt_lock` hold, skipping a page
+remapped to other memory, and invalidates the piece after releasing it, also when it cleared no
+leaf; it frees no page table and the device frames are never reallocated, so no reuse waits on it
+(see [capability-internals.md](capability-internals.md) § Mmio Mappings).
 
 The shootdown itself is lock-free — there is no global shootdown lock and no IPI
 payload. Each CPU owns a request slot. The initiator publishes `(root, virt, pages, tag)`

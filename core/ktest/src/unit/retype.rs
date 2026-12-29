@@ -928,7 +928,7 @@ pub fn cspace_dir_page_survives_failed_grow(ctx: &TestContext) -> TestResult
     }
     // The revoke finds and clears every copy by its slot index, those past
     // the directory page included.
-    let revoked = syscall::cap_revoke(probe);
+    let revoked = syscall::cap_revoke_all(probe);
     let left = cap_info(cspace, CAP_INFO_CSPACE_USED);
     cap_delete(probe).ok();
     cap_delete(cspace).ok();

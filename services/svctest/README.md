@@ -581,7 +581,8 @@ device's whole-disk cap; svctest's test recipe alone does, for the `blk_regions`
 
 The svcmgr seed-only phase also reads every seed-only slot and fails when any is zero, as evidence
 that its name is published, the eleven `devmgr.class.*` names, `logd.follow`, `logd.control` and
-`logd.flush` among them. `caps[2]` carries `REGISTRY_QUERY_AUTHORITY` alone, so it drives the devmgr
+`logd.flush` among them. It fails too when a staged recipe provides a seed-only name that is not
+among those it checks. `caps[2]` carries `REGISTRY_QUERY_AUTHORITY` alone, so it drives the devmgr
 deny phases, which require devmgr's request gate to refuse the class labels and `MINT_CLASS_SEND` on
 `caps[2]` and `caps[3]`, neither of whose badges is of the class kind or carries `CLASS_AUTHORITY`,
 and `QUERY_SHUTDOWN_DEVICE` and `BIND_DRIVERS` on `caps[2]`. `caps[3]` carries

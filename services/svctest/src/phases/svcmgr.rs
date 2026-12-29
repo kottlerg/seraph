@@ -1342,6 +1342,10 @@ const SEED_ONLY_NAMES: &[&[u8]] = &[
     ipc::published_names::SWAPD_RESTORE,
     ipc::published_names::PWRMGR_SHUTDOWN_TEST,
     ipc::published_names::TIMED_TEST,
+    ipc::published_names::SESSIOND_OPERATOR,
+    ipc::published_names::SESSIOND_CONSOLE,
+    ipc::published_names::SESSIOND_SHUTDOWN,
+    ipc::published_names::CRASHD_CORE,
     ipc::stopsrc_labels::GRANT_NAME,
     b"devmgr.class.block",
     b"devmgr.class.serial",
@@ -1368,15 +1372,55 @@ const PUBLIC_NAMES: &[&[u8]] = &[
     ipc::published_names::CRASHD_DENY,
 ];
 
+/// The names the staged recipes provide seed-only, read with svcmgr's parser
+/// from the directory svcmgr launches from.
+fn provided_seed_only() -> Vec<String>
+{
+    let phase = "svcmgr_seed_only_names_refused";
+    let dir = svcmgr_defs::SERVICES_DIR;
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{phase}: read_dir {dir}: {e:?}"))
+    {
+        let file = entry
+            .unwrap_or_else(|e| panic!("{phase}: an entry of {dir}: {e:?}"))
+            .file_name();
+        let file = file.to_string_lossy();
+        let Some(stem) = file.strip_suffix(".svc")
+        else
+        {
+            continue;
+        };
+        let path = format!("{dir}/{file}");
+        let body = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{phase}: reading {path}: {e:?}"));
+        let recipe = svcmgr_defs::parse::parse(stem, &body)
+            .unwrap_or_else(|e| panic!("{phase}: svcmgr's parser refuses {path}: {e}"));
+        names.extend(
+            recipe
+                .provides
+                .into_iter()
+                .filter(svcmgr_defs::ProvidedName::seed_only)
+                .map(|p| p.name),
+        );
+    }
+    assert!(
+        !names.is_empty(),
+        "{phase}: no recipe of {dir} provides a seed-only name"
+    );
+    names
+}
+
 /// `QUERY_ENDPOINT` through the per-process SEND refuses every seed-only
 /// name with `UNKNOWN_NAME` and no cap, and resolves the public ones with a
-/// cap. svctest's own non-zero seeds show twenty-nine of the refused names
-/// are published; `devmgr.shutdown`, which only pwrmgr seeds, and `devmgr.acpi`,
+/// cap. The names it refuses hold each seed-only name a staged recipe provides
+/// ([`provided_seed_only`]). svctest's own non-zero seeds show the names they
+/// resolve from are published; `devmgr.shutdown`, which only pwrmgr seeds, and `devmgr.acpi`,
 /// which only acpid seeds, are published by the same loop as
 /// `devmgr.registry` and `devmgr.bind`, `memmgr.hold`, which only crashd
 /// seeds, by the loop that publishes `memmgr.swap`, `acpid.power`,
 /// which only pwrmgr seeds, by the same `provides` loop as `acpid.deny`,
-/// which resolves, and the other
+/// which resolves, `sessiond.console`, which only the terminal seeds, by that
+/// of `sessiond.operator`, and the other
 /// `devmgr.class.*` names by the same class loop as `devmgr.class.serial` and
 /// `devmgr.class.input`, among them `devmgr.class.debug-port`, which only the
 /// `debug-echo` fixture and `gdbstub` seed. A queryable seed-only name would
@@ -1416,9 +1460,20 @@ fn svcmgr_seed_only_names_refused_phase(caps: &Caps)
         (caps.pwrmgr_shutdown_test, "pwrmgr.shutdown.test"),
         (caps.timed_test, "timed.test"),
         (caps.devmgr_sleep, "devmgr.sleep"),
+        (caps.sessiond_operator, "sessiond.operator"),
+        (caps.sessiond_shutdown, "sessiond.shutdown"),
+        (caps.crashd_core, "crashd.core"),
     ]
     {
         assert_ne!(cap, 0, "svcmgr_seed_only_names_refused: no {shown} seed");
+    }
+    for name in provided_seed_only()
+    {
+        assert!(
+            SEED_ONLY_NAMES.contains(&name.as_bytes()),
+            "svcmgr_seed_only_names_refused: a staged recipe provides {name} seed-only, and \
+             SEED_ONLY_NAMES omits it"
+        );
     }
     let (registry_cap, ipc_buf) = registry_cap_and_buf("svcmgr_seed_only_names_refused");
     let query = |name: &[u8]| {

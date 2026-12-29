@@ -82,6 +82,14 @@ name = "byte-size"
 version = "0.1.8"
 
 [[package]]
+name = "cap-reaper"
+version = "0.1.8"
+dependencies = [
+ "syscall",
+ "syscall-abi",
+]
+
+[[package]]
 name = "cat"
 version = "0.1.8"
 dependencies = [
@@ -1641,6 +1649,7 @@ name = "virtio-blk"
 version = "0.1.8"
 dependencies = [
  "byte-size",
+ "cap-reaper",
  "driver-binding",
  "ipc",
  "recv-pool",

@@ -23,18 +23,19 @@
 mod headroom;
 mod io;
 
+use cap_reaper::{End, Reap};
 use ipc::badge::Badge;
 use ipc::blk_labels::Op;
 use ipc::gate::{Admitted, gate};
 use ipc::serve::{Reply, next_request_timeout};
 use ipc::{IpcMessage, blk_labels, devmgr_labels, memmgr_errors, memmgr_labels};
 use std::os::seraph::{ObjectGrant, StartupInfo, reserve_pages, startup_info};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use syscall_abi::PAGE_SIZE;
 use virtio_blk::{
-    End, Geometry, Grants, IoOutcome, OwnOp, Placement, Post, Reap, ReapQueue, Region,
-    RegionAccess, RegionId, RegionRefusal, RequestTiming, Scope, SweepQueues,
+    Geometry, Grants, IoOutcome, OwnOp, Placement, Post, Region, RegionAccess, RegionId,
+    RegionRefusal, RequestTiming, Scope, SweepQueues,
 };
 use virtio_core::bootstrap::{DeliveredDevice, DeviceInterrupt};
 use virtio_core::pci::{ConfigError, PciTransport};
@@ -1142,7 +1143,7 @@ fn make_grant(rt: &mut BlkRuntime, base_lba: u64, length_lba: u64) -> Option<(u6
         return None;
     }
     settle_reaped(rt);
-    if !rt.reaper.lock().promise()
+    if !rt.reaper.promise()
     {
         std::os::seraph::log!(warn: "partition grant not made: no room in the reaper's queue");
         return None;
@@ -1153,7 +1154,7 @@ fn make_grant(rt: &mut BlkRuntime, base_lba: u64, length_lba: u64) -> Option<(u6
         Err(e) =>
         {
             std::os::seraph::log!(warn: "partition grant not made: no endpoint, err={e}");
-            rt.reaper.lock().release();
+            rt.reaper.withdraw();
             return None;
         }
     };
@@ -1172,7 +1173,7 @@ fn make_grant(rt: &mut BlkRuntime, base_lba: u64, length_lba: u64) -> Option<(u6
             {
                 std::os::seraph::object_slab_release(run);
             }
-            rt.reaper.lock().release();
+            rt.reaper.withdraw();
             return None;
         }
     };
@@ -1211,7 +1212,7 @@ fn end_grant(wait_set: u64, reaper: &Reaper, endpoint: GrantEndpoint)
     // joined the set.
     let _ = syscall::wait_set_remove(wait_set, endpoint.cap);
     reaper.hand(Reap::new(
-        Reaped::Grant(endpoint.run),
+        Ending::Grant(endpoint.run),
         [
             (endpoint.cap, End::Revoke),
             (0, End::Delete),
@@ -1270,10 +1271,10 @@ impl RegionCaps
     /// the client's. The revocation of the liveness cap is the fall to one
     /// reference that the binding of a region its client unregistered posts
     /// on.
-    const fn end(&self, id: RegionId) -> Reap<Reaped>
+    const fn end(&self, id: RegionId) -> Reap<Ending, 3>
     {
         Reap::new(
-            Reaped::Region(id),
+            Ending::Region(id),
             [
                 (self.memory, End::Delete),
                 (self.root, End::Revoke),
@@ -1283,8 +1284,8 @@ impl RegionCaps
     }
 }
 
-/// What an end the reaper thread carried out was of.
-enum Reaped
+/// What an end handed to the reaper thread is of.
+enum Ending
 {
     /// The capabilities of the region that was registered under this
     /// identifier.
@@ -1294,98 +1295,48 @@ enum Reaped
     Grant(Option<ObjectGrant>),
 }
 
-/// The queue of ended regions' capabilities and retired grants' endpoints the
-/// reaper thread deletes ([`start_reaper`]).
+/// What the reaper thread reports finished ([`settle_reaped`]).
+enum Reaped
+{
+    /// The end of the region that was registered under this identifier.
+    Region(RegionId),
+    /// The end of a retired grant.
+    Grant,
+}
+
+/// The reaper of ended regions' capabilities and retired grants' endpoints.
 ///
 /// A client derives what it likes from its partition cap, its region cap, its
 /// liveness cap and its Memory cap, so how long a revoke or a delete of them
 /// takes is the client's choice. The service loop therefore ends the device's
 /// reach and the region's or grant's place in the table itself, which every
-/// client waits for, and leaves the capabilities to this thread, which gives
-/// each end one turn after the other ([`ReapQueue`]).
-struct Reaper
-{
-    queue: Mutex<ReapQueue<Reaped>>,
-    /// Signalled when an end is handed over.
-    handed: Condvar,
-}
-
-impl Reaper
-{
-    /// The queue. No holder panics or makes a syscall that a client can
-    /// prolong while it holds the lock.
-    fn lock(&self) -> MutexGuard<'_, ReapQueue<Reaped>>
-    {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Hand over `end`, room for which was promised at its registration.
-    fn hand(&self, end: Reap<Reaped>)
-    {
-        self.lock().hand(end);
-        self.handed.notify_one();
-    }
-
-    /// The reaper thread: give each end handed over its turn, for the
-    /// driver's life.
-    fn run(&self) -> !
-    {
-        loop
-        {
-            let mut queue = self.lock();
-            let end = loop
-            {
-                match queue.take_next()
-                {
-                    Some(end) => break end,
-                    None =>
-                    {
-                        queue = self
-                            .handed
-                            .wait(queue)
-                            .unwrap_or_else(PoisonError::into_inner);
-                    }
-                }
-            };
-            drop(queue);
-            match end.turn(&mut syscall::cap_revoke, &mut syscall::cap_delete)
-            {
-                Ok(Reaped::Grant(run)) =>
-                {
-                    if let Some(run) = run
-                    {
-                        std::os::seraph::object_slab_release(run);
-                    }
-                    self.lock().done(Reaped::Grant(None));
-                }
-                Ok(region) => self.lock().done(region),
-                Err(rest) =>
-                {
-                    self.lock().again(rest);
-                    let _ = syscall::thread_yield();
-                }
-            }
-        }
-    }
-}
+/// client waits for, and leaves the capabilities to this thread.
+type Reaper = cap_reaper::Reaper<Ending, Reaped, 3>;
 
 /// Start the reaper thread. Exits when it cannot be started, since the
 /// capabilities of ended regions and grants would then accumulate.
 fn start_reaper() -> Arc<Reaper>
 {
-    let reaper = Arc::new(Reaper {
-        queue: Mutex::new(ReapQueue::new()),
-        handed: Condvar::new(),
+    let reaper = Reaper::start("blk-reap", |ending| {
+        Some(match ending
+        {
+            Ending::Region(id) => Reaped::Region(id),
+            Ending::Grant(run) =>
+            {
+                if let Some(run) = run
+                {
+                    std::os::seraph::object_slab_release(run);
+                }
+                Reaped::Grant
+            }
+        })
     });
-    let shared = Arc::clone(&reaper);
-    let started = std::thread::Builder::new()
-        .name("blk-reap".into())
-        .spawn(move || shared.run());
-    if started.is_err()
+    let Ok(reaper) = reaper
+    else
     {
         std::os::seraph::log!(error: "region reaper thread not started");
         setup_failed();
-    }
+    };
     reaper
 }
 
@@ -1394,13 +1345,12 @@ fn start_reaper() -> Arc<Reaper>
 /// [`virtio_blk::MAX_GRANTS`] no more.
 fn settle_reaped(rt: &mut BlkRuntime)
 {
-    let mut queue = rt.reaper.lock();
-    while let Some(done) = queue.take_done()
+    while let Some(done) = rt.reaper.take_done()
     {
         match done
         {
             Reaped::Region(id) => rt.grants.reaped(id),
-            Reaped::Grant(_) => rt.grants.grant_reaped(),
+            Reaped::Grant => rt.grants.grant_reaped(),
         }
     }
 }
@@ -1497,14 +1447,14 @@ fn register_region(
             RegionRefusal::NoScope => ipc::blk_errors::OUT_OF_BOUNDS,
             RegionRefusal::Limit => ipc::blk_errors::REGION_LIMIT,
         })?;
-    if !rt.reaper.lock().promise()
+    if !rt.reaper.promise()
     {
         return Err(ipc::blk_errors::REGION_LIMIT);
     }
     let made = make_region(rt, id, mem_cap, (partition, access, len), ipc_buf);
     if made.is_err()
     {
-        rt.reaper.lock().release();
+        rt.reaper.withdraw();
     }
     made
 }

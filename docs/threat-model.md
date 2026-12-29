@@ -678,8 +678,8 @@ service executes as built, since procmgr verified it.
   `services/drivers/virtio/blk/src/lib.rs`), one request served in turn
   with every other holder's and after vfsd's (`next_turn` in
   `services/drivers/virtio/blk/src/main.rs`), and one step of the clean-up of each region or
-  grant it ended in turn with every other's (`ReapQueue` in
-  `services/drivers/virtio/blk/src/lib.rs`), a device's DMA mappings in devmgr
+  grant it ended in turn with every other's (`Reaper` in
+  `shared/cap-reaper/src/reaper.rs`), a device's DMA mappings in devmgr
   (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`),
   the requests that hold one of devmgr's registry workers
   while they wait for its control thread, at most as many of one badge as acpid has threads that

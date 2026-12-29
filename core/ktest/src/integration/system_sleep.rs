@@ -13,8 +13,9 @@
 //!   until its binding acknowledges it, the monotonic clock did not count the sleep,
 //!   and a thread's vector registers survive.
 //! - [`rival_callers`]: two threads that ask for a sleep at once get one attempt each,
-//!   and a caller killed in one keeps no later caller out. Each attempt stops every
-//!   CPU and is refused at the last check, over a line that owes an acknowledgement.
+//!   and a caller whose thread is deleted in one keeps no later caller out. Each
+//!   attempt stops every CPU and is refused at the last check, over a line that owes
+//!   an acknowledgement.
 //!
 //! What a wake proves is bounded by the machine: QEMU's devices and controllers keep
 //! their registers over a riscv64 sleep (docs/power-management.md § What the Tests

@@ -1740,7 +1740,10 @@ return with nothing to decide makes one test
   themselves, and the drain's posts, which can too;
 - the end of every exception taken from user mode that resumes the thread (x86-64
   `exception_handler` and `page_fault_handler`, riscv64 `trap_dispatch`): fault delivery can
-  link a thread on the CPU and absorb a wake IPI in a preemption-disabled window.
+  link a thread on the CPU and absorb a wake IPI in a preemption-disabled window;
+- a user thread's first entry to user mode (`sched::user_thread_trampoline`), after the same
+  delivery point as an interrupt's return: a thread can have been linked on the CPU since the
+  dispatch, or by the delivery.
 
 Where the return is an upcall delivery point, the delivery comes first and the decision after it,
 and a thread the decision preempted passes the delivery point again, then the decision, when it is
@@ -1752,12 +1755,10 @@ passes the interrupt delivery point when it is dispatched again, as a thread an 
 does (`sched::exception_return_work`;
 [fault-handling.md](../../../docs/fault-handling.md#delivery-points) § Delivery points).
 
-One return to user mode makes no decision: a new thread's first entry, which follows the dispatch
-that chose it as its CPU's highest, with interrupts masked until it reaches user mode, where a later
-link's IPI is taken. The decision is skipped during the BSP boot transient, while preemption is
-disabled, and for the idle thread, whose loop takes queued work itself (§ Idle Thread). Syscall
-context stays non-preemptible (§ Kernel-Mode Preemption Points): a wake made or absorbed inside a
-syscall takes effect at its exit.
+The decision is skipped during the BSP boot transient, while preemption is disabled, and for the
+idle thread, whose loop takes queued work itself (§ Idle Thread). Syscall context stays
+non-preemptible (§ Kernel-Mode Preemption Points): a wake made or absorbed inside a syscall takes
+effect at its exit.
 
 `Requeue::Preempted` links the preempted thread at the head of its own queue, keeping its
 remaining slice, in both classes: it has not finished its turn, and at the tail every peer of its

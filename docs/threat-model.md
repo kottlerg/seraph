@@ -1874,10 +1874,11 @@ that outlives it.
   (`irq::lines_admit_sleep`) follows the stop of every other CPU, with interrupts disabled from it
   to the entry ([power-management.md](power-management.md) § An event that arrives before the
   sleep).
-- One sleep runs at a time, and a caller killed in one keeps no later one out. In place
-  (`system_sleep::Operation`). A caller whose address space is held does keep later ones out, until
-  it runs or its thread is freed. Accepted: the hold takes a capability over that space, and the
-  cost is a sleep that does not happen.
+- One sleep runs at a time, and a caller whose Thread object is freed in one keeps no later one out.
+  In place (`system_sleep::Operation`). Two callers do keep later ones out: one whose address space
+  is held, until it runs or its Thread object is freed, and one that has exited, killed included,
+  while a capability keeps its Thread object. Accepted: the first takes a capability over that space
+  and the second one that names the thread, and the cost is a sleep that does not happen.
 
 **Fuzz targets and proof harnesses.** None.
 

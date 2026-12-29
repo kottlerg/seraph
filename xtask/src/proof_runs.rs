@@ -28,8 +28,8 @@
 //! where the reader binds the name itself, by a `let` or as a parameter or a
 //! field; what a `struct`, an `enum` or a `union` of the code under proof
 //! holds, whose size a `kani::any` can take; and, since no macro but one that
-//! declares a harness is expanded, what a macro makes of its arguments: an item
-//! or a rename it defines, or a path it joins from them.
+//! declares a harness is expanded, an item or a rename a macro defines and a path
+//! it joins from its arguments.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
@@ -54,8 +54,8 @@ const INTEGERS: [&str; 12] = [
 /// The path segments that lead to a module or a type of the reader's crate.
 const RELATIVE: [&str; 4] = ["self", "super", "crate", "Self"];
 
-/// The crates outside the tree a path can lead through, beside the integer
-/// types: nothing read through one is part of a harness.
+/// The crates outside the tree a path can begin with. Such a path leads into no
+/// other crate of the tree by itself.
 const OUTSIDE: [&str; 4] = ["core", "std", "alloc", "kani"];
 
 // ── Tokens ────────────────────────────────────────────────────────────────────
@@ -618,8 +618,24 @@ impl Reader
 
     fn push(&mut self, kind: Kind, name: &str, whole: &[Token<'_>], scope: &Scope)
     {
-        let mut reads = reads(whole);
-        reads.retain(|r| r.name != name || r.method || !r.path.is_empty());
+        // The item's own name where it is declared is no read of another's.
+        let declares = |token: &Token<'_>| {
+            let words = [
+                "fn", "const", "static", "mut", "type", "struct", "enum", "union", "trait",
+            ];
+            words.iter().any(|w| token.is(w))
+                || (kind == Kind::Macro && *token == Token::Mark(b'!'))
+        };
+        let own = whole
+            .iter()
+            .zip(whole.iter().skip(1))
+            .position(|(before, token)| token.is(name) && declares(before));
+        let mut read = whole.to_vec();
+        if let Some(token) = own.and_then(|i| read.get_mut(i.saturating_add(1)))
+        {
+            *token = Token::Mark(b'_');
+        }
+        let reads = reads(&read);
         self.take_uses(whole);
         self.items.push(Item {
             kind,
@@ -1166,22 +1182,6 @@ impl Names
         });
         untold || path.iter().any(|segment| self.foreign.contains(segment))
     }
-
-    /// Whether `read` is of a crate outside the tree: its path begins with one
-    /// and names no type, to which a trait of the tree can give a constant, or
-    /// it is a limit of an integer type. A `*` can give a module either name.
-    fn leaves(&self, read: &Read) -> bool
-    {
-        let is_type = |s: &String| {
-            INTEGERS.contains(&s.as_str()) || s.starts_with(|c: char| c.is_ascii_uppercase())
-        };
-        read.path.split_first().is_some_and(|(root, rest)| {
-            let limit = ["MAX", "MIN", "BITS"].contains(&read.name.as_str());
-            let outside = (OUTSIDE.contains(&root.as_str()) && !rest.iter().any(is_type))
-                || (INTEGERS.contains(&root.as_str()) && limit);
-            outside && !self.open && !self.known.contains(root) && !self.foreign.contains(root)
-        })
-    }
 }
 
 /// The items of every crate read, by the names they can be read by.
@@ -1255,10 +1255,6 @@ impl<'a> Index<'a>
     {
         let own = self.crate_of(reader);
         let scope = self.scopes.get(own);
-        if scope.is_some_and(|s| s.leaves(read))
-        {
-            return Vec::new();
-        }
         let foreign = reader.kind == Kind::Macro
             || scope.is_none_or(|s| {
                 s.open || s.foreign.contains(&read.name) || s.leads_out(&read.path)
@@ -2511,6 +2507,15 @@ mod tests
                 ],
             ),
             (
+                "a function a method of its own name calls",
+                proof(
+                    "struct T(u64);\nimpl T { fn holds(&self) { holds(self.0) } }\n\
+                     fn holds(n: u64) { assert!(n < @1); }",
+                    "T(kani::any()).holds();",
+                ),
+                ["", ""],
+            ),
+            (
                 "a method a function of its own name calls",
                 proof(
                     "fn holds(r: abi::Region) { r.holds(1) }",
@@ -2569,6 +2574,27 @@ mod tests
                     proof("", "let _ = core::num::NonZeroU32::LIMIT;")
                 ),
                 ["", ""],
+            ),
+            (
+                "a constant a trait gives a type of the language that is no integer",
+                format!(
+                    "trait Wire {{ const LIMIT: u32; }}\n\
+                     impl Wire for bool {{ const LIMIT: u32 = @1; }}\n{}",
+                    proof("", "let _ = core::primitive::bool::LIMIT;")
+                ),
+                ["", ""],
+            ),
+            (
+                "a module of the crate a macro of another is called in",
+                format!(
+                    "pub mod alloc {{ pub const LIMIT: u64 = @1; }}\n{}",
+                    proof("use abi::run;", "run!();")
+                ),
+                [
+                    "",
+                    "#[cfg(kani)]\n#[macro_export]\n\
+                     macro_rules! run { () => { let _ = alloc::LIMIT; } }\n",
+                ],
             ),
             (
                 "a module a `*` gives under the name of an integer type",

@@ -2589,8 +2589,8 @@ and `type` of any crate read, and, where the name or its path can lead into anot
 such item of the proof code there. A run can therefore be owed for a change to another item of the
 same name. Three things are not read, and a change to one can alter a harness unlisted: what a
 lower-case name means where an item binds that name itself; the fields of a type of the code under
-proof, whose size a `kani::any` can take; and what a macro makes of its arguments (an item or a
-rename it defines, a path it joins from them), save the harnesses it declares. The command prints
+proof, whose size a `kani::any` can take; and an item or a rename a macro defines, save the
+harnesses it declares, and a path it joins from its arguments. The command prints
 `==> local proof runs owed:`, then each harness with its package, its path and what the change did
 to it, and the `run:` line of its command. Without a base it lists none, since a run is owed for a
 change.

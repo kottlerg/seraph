@@ -166,58 +166,7 @@ fn round_trips(ctx: &TestContext) -> TestResult
         return Err("stress::idle_wake_race: child sent wrong readiness bits");
     }
 
-    let overall_start = elapsed_us();
-    let mut worst_us: u64 = 0;
-    let mut outlier_count: u32 = 0;
-    let mut idle_wakes: u32 = 0;
-
-    for trip in 0..ITERATIONS
-    {
-        let waited = trip & 1 == 0;
-        let mut idle_before = 0;
-        if waited
-        {
-            await_parked(child.th)?;
-            idle_before = idle_wake_count(child.th)?;
-        }
-        let t0 = elapsed_us();
-
-        notification_send(p2c, BIT_GO)
-            .map_err(|_| "stress::idle_wake_race: notification_send (go) failed")?;
-
-        let bits = notification_wait(c2p)
-            .map_err(|_| "stress::idle_wake_race: notification_wait (ack) failed")?;
-        if bits != BIT_ACK
-        {
-            return Err("stress::idle_wake_race: worker sent wrong ack bits");
-        }
-
-        let t1 = elapsed_us();
-        if current_cpu() != DRIVER_CPU
-        {
-            return Err("stress::idle_wake_race: the driver left its CPU");
-        }
-        if waited && idle_wake_count(child.th)? != idle_before
-        {
-            idle_wakes = idle_wakes.saturating_add(1);
-        }
-        let dt = t1.saturating_sub(t0);
-        if dt > worst_us
-        {
-            worst_us = dt;
-        }
-        if dt > OUTLIER_US
-        {
-            outlier_count = outlier_count.saturating_add(1);
-        }
-    }
-
-    let overall = elapsed_us().saturating_sub(overall_start);
-    crate::log_u64("stress::idle_wake_race iters=", u64::from(ITERATIONS));
-    crate::log_u64("stress::idle_wake_race worst_us=", worst_us);
-    crate::log_u64("stress::idle_wake_race total_us=", overall);
-    crate::log_u64("stress::idle_wake_race outliers=", u64::from(outlier_count));
-    crate::log_u64("stress::idle_wake_race idle_wakes=", u64::from(idle_wakes));
+    let idle_wakes = trips(child.th, p2c, c2p)?;
 
     // Tell the worker to exit and wait for its final ack before tearing
     // down, so the worker's `thread_exit` happens before we drop the
@@ -258,6 +207,65 @@ fn round_trips(ctx: &TestContext) -> TestResult
     cap_delete(c2p).map_err(|_| "stress::idle_wake_race: cap_delete (c2p) failed")?;
 
     Ok(())
+}
+
+/// Make and check the `ITERATIONS` round trips, log their times, and return
+/// how many of the even trips' sends the kernel counted as idle wakes.
+fn trips(worker: u64, p2c: u64, c2p: u64) -> Result<u32, &'static str>
+{
+    let overall_start = elapsed_us();
+    let mut worst_us: u64 = 0;
+    let mut outlier_count: u32 = 0;
+    let mut idle_wakes: u32 = 0;
+
+    for trip in 0..ITERATIONS
+    {
+        let waited = trip & 1 == 0;
+        let mut idle_before = 0;
+        if waited
+        {
+            await_parked(worker)?;
+            idle_before = idle_wake_count(worker)?;
+        }
+        let t0 = elapsed_us();
+
+        notification_send(p2c, BIT_GO)
+            .map_err(|_| "stress::idle_wake_race: notification_send (go) failed")?;
+
+        let bits = notification_wait(c2p)
+            .map_err(|_| "stress::idle_wake_race: notification_wait (ack) failed")?;
+        if bits != BIT_ACK
+        {
+            return Err("stress::idle_wake_race: worker sent wrong ack bits");
+        }
+
+        let t1 = elapsed_us();
+        if current_cpu() != DRIVER_CPU
+        {
+            return Err("stress::idle_wake_race: the driver left its CPU");
+        }
+        if waited && idle_wake_count(worker)? != idle_before
+        {
+            idle_wakes = idle_wakes.saturating_add(1);
+        }
+        let dt = t1.saturating_sub(t0);
+        if dt > worst_us
+        {
+            worst_us = dt;
+        }
+        if dt > OUTLIER_US
+        {
+            outlier_count = outlier_count.saturating_add(1);
+        }
+    }
+
+    let overall = elapsed_us().saturating_sub(overall_start);
+    crate::log_u64("stress::idle_wake_race iters=", u64::from(ITERATIONS));
+    crate::log_u64("stress::idle_wake_race worst_us=", worst_us);
+    crate::log_u64("stress::idle_wake_race total_us=", overall);
+    crate::log_u64("stress::idle_wake_race outliers=", u64::from(outlier_count));
+    crate::log_u64("stress::idle_wake_race idle_wakes=", u64::from(idle_wakes));
+    Ok(idle_wakes)
 }
 
 fn elapsed_us() -> u64

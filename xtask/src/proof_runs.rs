@@ -21,10 +21,13 @@
 //! depends on by path, directly or through another, among them. A name is not
 //! resolved: which of two items it means takes the scopes and imports of the
 //! language, and a wrong answer would hide a part. It stands for every item it
-//! can name: each so named, or renamed to it by an `as` anywhere, of the
-//! reader's crate, each such constant of any crate read, and, where the name or
-//! its path can lead into another crate, each such item of proof code there. So
-//! a doubt owes a run and hides none.
+//! can name: each so named, or renamed to it by an `as`, of the reader's crate,
+//! each such integer constant and `type` of any crate read, and, where the name
+//! or its path can lead into another crate, each such item of proof code there.
+//! So a doubt owes a run. Two things are no part: what a lower-case name means
+//! where the reader binds the name itself, by a `let` or as a parameter or a
+//! field, and what a `struct`, an `enum` or a `union` of the code under proof
+//! holds, whose size a `kani::any` can take.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
@@ -224,11 +227,14 @@ enum Kind
 {
     /// A proof harness.
     Harness,
-    /// A function in an `impl` or a trait of proof code.
-    Method,
+    /// A function, a constant or a type in an `impl` or a trait of proof code.
+    Member,
+    /// A `macro_rules!` of proof code, whose names are read where it is called.
+    Macro,
     /// Any other item of proof code.
     Proof,
-    /// An integer constant of the code under proof.
+    /// An integer constant or a `type` of the code under proof: what a bound and
+    /// the size of a `kani::any` are named by.
     Bound,
 }
 
@@ -415,10 +421,7 @@ fn reads(tokens: &[Token<'_>]) -> BTreeSet<Read>
         let declared = before(1).is_some_and(|t| t.is("let") || t.is("const"))
             || (before(1).is_some_and(|t| t.is("mut")) && before(2).is_some_and(|t| t.is("let")));
         let constant = word.starts_with(|c: char| c.is_ascii_uppercase());
-        // `<const N: usize>` holds in the whole item.
-        let generic = before(1).is_some_and(|t| t.is("const"))
-            && matches!(before(2), Some(Token::Mark(b'<' | b',')));
-        if (named || declared) && !path && (generic || !constant)
+        if (named || declared) && !path && !constant
         {
             bound.insert(word);
             continue;
@@ -479,6 +482,11 @@ impl Reader
                 continue;
             }
             let whole = tokens.get(start..end).unwrap_or_default();
+            // An `as` in a macro's body or in a call of one renames too.
+            if matches!(item, Head::Macro(_) | Head::Call(_))
+            {
+                self.take_uses(whole);
+            }
             if let Head::Module(name)
             | Head::Macro(name)
             | Head::Function(name)
@@ -511,6 +519,7 @@ impl Reader
                 .zip(open)
                 .and_then(|(s, e)| whole.get(s.saturating_add(1)..e))
         };
+        let plain = inside.kind();
         match item
         {
             Head::Module(name) =>
@@ -556,11 +565,10 @@ impl Reader
                 {
                     self.declaring.insert(name.to_owned());
                 }
-                self.push(Kind::Proof, name, whole, scope);
+                self.push(Kind::Macro, name, whole, scope);
             }
             Head::Call(name) if scope.proof =>
             {
-                self.take_uses(whole);
                 self.calls.push(Call {
                     name: name.to_owned(),
                     source: scope.source,
@@ -574,13 +582,9 @@ impl Reader
                 {
                     Kind::Harness
                 }
-                else if inside == Inside::Type
-                {
-                    Kind::Method
-                }
                 else
                 {
-                    Kind::Proof
+                    plain
                 };
                 self.push(kind, name, whole, scope);
             }
@@ -589,9 +593,14 @@ impl Reader
             {}
             Head::Constant(name) | Head::Type(name) if scope.proof =>
             {
-                self.push(Kind::Proof, name, whole, scope);
+                self.push(plain, name, whole, scope);
             }
             Head::Constant(name) if is_integer(whole) =>
+            {
+                self.push(Kind::Bound, name, whole, scope);
+            }
+            // Another name of a type, `[u8; LEN]` among them.
+            Head::Type(name) if whole.iter().any(|t| t.is("type")) =>
             {
                 self.push(Kind::Bound, name, whole, scope);
             }
@@ -674,6 +683,19 @@ enum Inside
 {
     Module,
     Type,
+}
+
+impl Inside
+{
+    /// What an item of proof code that is no harness and no macro is here.
+    fn kind(self) -> Kind
+    {
+        match self
+        {
+            Self::Type => Kind::Member,
+            Self::Module => Kind::Proof,
+        }
+    }
 }
 
 /// An item's kind and name, as its first words give them.
@@ -1137,24 +1159,23 @@ impl Names
     fn leads_out(&self, path: &[String]) -> bool
     {
         let untold = path.first().is_some_and(|root| {
-            !self.known.contains(root) && !RELATIVE.contains(&root.as_str()) && !is_outside(root)
+            let told = RELATIVE.contains(&root.as_str()) || OUTSIDE.contains(&root.as_str());
+            !told && !self.known.contains(root)
         });
         untold || path.iter().any(|segment| self.foreign.contains(segment))
     }
 
-    /// Whether `path` leads into a crate outside the tree.
-    fn leaves(&self, path: &[String]) -> bool
+    /// Whether `read` is of a crate outside the tree: its path begins with one,
+    /// or it is a limit of an integer type, which no trait's constant replaces.
+    fn leaves(&self, read: &Read) -> bool
     {
-        path.first().is_some_and(|root| {
-            is_outside(root) && !self.known.contains(root) && !self.foreign.contains(root)
+        read.path.first().is_some_and(|root| {
+            let limit = ["MAX", "MIN", "BITS"].contains(&read.name.as_str());
+            let outside = (OUTSIDE.contains(&root.as_str()) && !self.open)
+                || (INTEGERS.contains(&root.as_str()) && limit);
+            outside && !self.known.contains(root) && !self.foreign.contains(root)
         })
     }
-}
-
-/// Whether `root` begins a path into the language's own crates or Kani's.
-fn is_outside(root: &str) -> bool
-{
-    OUTSIDE.contains(&root) || INTEGERS.contains(&root)
 }
 
 /// The items of every crate read, by the names they can be read by.
@@ -1220,29 +1241,36 @@ impl<'a> Index<'a>
     }
 
     /// The items `reader` can mean by `read`: each so named of its own crate,
-    /// each such constant of any, and each such item of another crate's proof
-    /// code when the name, its path or a `*` can lead there.
+    /// each such [`Kind::Bound`] of any, and each such item of another crate's
+    /// proof code when the name, its path or a `*` can lead there. A member read
+    /// by a path is of any crate, since its type can take a trait's, and a macro
+    /// reads its names where it is called, which any crate can do.
     fn meant(&self, reader: &Item, read: &Read) -> Vec<&'a Item>
     {
         let own = self.crate_of(reader);
         let scope = self.scopes.get(own);
-        if scope.is_some_and(|s| s.leaves(&read.path))
+        if scope.is_some_and(|s| s.leaves(read))
         {
             return Vec::new();
         }
-        let foreign = scope.is_none_or(|s| {
-            s.open || read.method || s.foreign.contains(&read.name) || s.leads_out(&read.path)
-        });
+        let foreign = reader.kind == Kind::Macro
+            || scope.is_none_or(|s| {
+                s.open || s.foreign.contains(&read.name) || s.leads_out(&read.path)
+            });
+        let member = read.method || !read.path.is_empty();
         self.names(&read.name)
             .into_iter()
             .filter_map(|name| self.named.get(name))
             .flatten()
             .filter(|i| match i.kind
             {
-                Kind::Method => read.method || !read.path.is_empty(),
-                Kind::Harness | Kind::Proof | Kind::Bound => !read.method,
+                Kind::Member => member || foreign || self.crate_of(i) == own,
+                Kind::Bound => !read.method,
+                Kind::Harness | Kind::Macro | Kind::Proof =>
+                {
+                    !read.method && (foreign || self.crate_of(i) == own)
+                }
             })
-            .filter(|i| foreign || i.kind == Kind::Bound || self.crate_of(i) == own)
             .copied()
             .collect()
     }
@@ -2417,6 +2445,100 @@ mod tests
                 format!(
                     "const LIMIT: u64 = @1;\n{}",
                     proof("use super::LIMIT as CAP;", "let _ = CAP;")
+                ),
+                ["", ""],
+            ),
+        ];
+        assert_eq!(hidden(&cases), NONE);
+    }
+
+    // Defect caught: a name read where the rule sought it in one crate or one
+    // kind of item alone.
+    #[test]
+    fn a_name_is_sought_wherever_it_can_lead()
+    {
+        const HOLDS: &str = "#[cfg(kani)]\npub struct Region;\n\
+             #[cfg(kani)]\nimpl Region { pub fn holds(n: u64) { assert!(n < @1); } }\n";
+        const CHECK: &str = "#[cfg(kani)]\n\
+             pub trait Check { const LIMIT: u64 = @1; fn holds(n: u64) { assert!(n < @1); } }\n";
+        let cases = [
+            (
+                "a constant a trait gives an integer type",
+                format!(
+                    "trait Wire {{ const LIMIT: u32; }}\n\
+                     impl Wire for u32 {{ const LIMIT: u32 = @1; }}\n{}",
+                    proof("", "let _ = u32::LIMIT;")
+                ),
+                ["", ""],
+            ),
+            (
+                "a function of another crate's type under a name of this one's",
+                proof("type Space = abi::Region;", "Space::holds(kani::any());"),
+                ["", HOLDS],
+            ),
+            (
+                "a function another crate's trait gives a type",
+                proof(
+                    "struct Local;\nimpl abi::Check for Local {}",
+                    "Local::holds(kani::any());",
+                ),
+                ["", CHECK],
+            ),
+            (
+                "a constant another crate's trait gives a type",
+                proof(
+                    "struct Local;\nimpl abi::Check for Local {}",
+                    "let _ = Local::LIMIT;",
+                ),
+                ["", CHECK],
+            ),
+            (
+                "a method given to a macro",
+                proof(
+                    "macro_rules! run { ($t:ident, $f:ident) => { $t::$f(kani::any()) } }\n\
+                     struct T;\nimpl T { fn holds(n: u64) { assert!(n < @1); } }",
+                    "run!(T, holds);",
+                ),
+                ["", ""],
+            ),
+            (
+                "a function another crate's macro calls where it is called",
+                proof(
+                    "use abi::run;\nfn step(n: u64) { assert!(n < @1); }",
+                    "run!();",
+                ),
+                [
+                    "",
+                    "#[cfg(kani)]\n#[macro_export]\n\
+                     macro_rules! run { () => { step(kani::any()) } }\n",
+                ],
+            ),
+            (
+                "a module a `*` gives under the name of a crate of the language",
+                proof("use abi::*;", "let _ = alloc::LIMIT;"),
+                ["", "pub mod alloc { pub const LIMIT: u64 = @1; }\n"],
+            ),
+            (
+                "a name renamed in a macro's call",
+                format!(
+                    "names! {{ pub use abi::CEILING as LIMIT; }}\n{}",
+                    proof("use super::*;", "let _ = LIMIT;")
+                ),
+                ["", "pub const CEILING: u64 = @1;\n"],
+            ),
+            (
+                "a constant beside a generic of its name",
+                proof(
+                    "const LIMIT: usize = @1;",
+                    "fn inner<const LIMIT: usize>() {} inner::<4>(); let _ = LIMIT;",
+                ),
+                ["", ""],
+            ),
+            (
+                "the size of a `kani::any` of a named type",
+                format!(
+                    "const LEN: usize = @1;\npub type KeyId = [u8; LEN];\n{}",
+                    proof("use super::*;", "let _: KeyId = kani::any();")
                 ),
                 ["", ""],
             ),

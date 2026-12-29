@@ -1479,6 +1479,7 @@ impl Registry
         {
             return;
         }
+        std::os::seraph::log!(critical: "IOMMU driver failed: withdrawing every confined device");
         loop
         {
             let taken = self.lock().served.take_confined();

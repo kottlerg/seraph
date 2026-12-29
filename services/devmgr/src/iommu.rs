@@ -863,7 +863,7 @@ impl IommuClient
         let first = self.step(Link::fail);
         if first
         {
-            std::os::seraph::log!(critical: "IOMMU driver failed: confined devices withdrawn");
+            std::os::seraph::log!(critical: "IOMMU driver failed: every later call to it is refused");
         }
         first
     }

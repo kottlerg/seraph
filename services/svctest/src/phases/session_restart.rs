@@ -9,7 +9,8 @@
 //! The phase records the keys of the sessions sessiond lists as stop
 //! candidates, then kills sessiond through the debug authority, as
 //! `logd_restart` kills logd, and waits for svcmgr's restart of it
-//! (`restart = on_failure`). The next instance holds none of the older
+//! (`restart = on_failure`), for as long as the restart makes progress
+//! (`super::progress`). The next instance holds none of the older
 //! sessions: their keys are no longer listed among its stop candidates, it
 //! starts the `app-server`, `revoke-server` and `owner-server` sessions
 //! again at boot, though the first instance had closed `app-server`, its

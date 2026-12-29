@@ -1008,7 +1008,7 @@ const KEPT_BY_PROTECT: u64 = MEMORY_TYPE | GRANT_WRITE | GRANT_EXECUTE;
 /// grant stays what the installing capability carried.
 fn protected_leaf(prior: u64, flags: PageFlags) -> Result<u64, PagingError>
 {
-    if !user_leaf_grant(prior).admits(flags)
+    if !user_leaf_grant(prior).admits(LeafGrant::of(flags))
     {
         return Err(PagingError::NotGranted);
     }

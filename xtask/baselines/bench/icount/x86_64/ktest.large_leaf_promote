@@ -1,6 +1,6 @@
 # bench baseline, written by `cargo xtask bench-baseline`
 # Format: xtask/README.md (`cargo xtask bench-check`).
-promote=no cpus=1 unit=cycles p50=5480
-promote=no cpus=4 unit=cycles p50=5480
-promote=yes cpus=1 unit=cycles p50=14192
-promote=yes cpus=4 unit=cycles p50=173102
+promote=no cpus=1 unit=cycles p50=4884
+promote=no cpus=4 unit=cycles p50=4884
+promote=yes cpus=1 unit=cycles p50=13323
+promote=yes cpus=4 unit=cycles p50=175012

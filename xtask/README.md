@@ -2577,16 +2577,17 @@ harnesses it adds and those whose body, bounds, `kani::any` sizes or property it
 the merge base and the working tree. `src/proof_runs.rs` reads a harness as the tokens of its
 attributes and body, with those of all it reaches: the proof code it names, which is what a source
 compiles under `cfg(kani)`, alone or with `test` and `fuzzing` (the helpers of its `proofs` module,
-the property functions, the macro that declares it), and each integer constant that code names, of
-its crate or of one the crate depends on by path, which is a bound. The harness is owed when any of
-these differs, so a change to comments or layout owes none, nor does a harness moved with nothing
-of it changed. A harness a macro declares takes its entry in the macro's call as its body. A change
-to the code a harness verifies owes no run: `kani-fuzz.yml` proves every crate on each push to
-`master` (§ `cargo xtask kani`), and no Kani job is selected here. The sources are read without the
-compiler: a name is taken in the module it is read through, else in the reader's own module, the
-module its file imports it from (re-exports followed), its file, or a module its file names; one
-that none of these settles stands for every item so named, so a run can be owed for a change to
-another item of the same name. The command prints `==> local proof runs owed:`, then each harness
+the property functions, the macro that declares it), and each integer constant that code names,
+which is a bound, all of its crate or of one the crate depends on by path, directly or through
+another. The harness is owed when any of these differs, so a change to comments or layout owes none,
+nor does a harness moved with nothing of it changed. A harness a macro declares takes its entry in
+the macro's call as its body. A change to the code a harness verifies owes no run: `kani-fuzz.yml`
+proves every crate on each push to `master` (§ `cargo xtask kani`), and no Kani job is selected
+here. The sources are read without the compiler: a name read by a path is taken in the module or the
+crate the path leads through, any other in the reader's own module, else the module its file imports
+it from, its file, or a module its file names, with re-exports followed; one that none of these
+settles stands for every item so named that the reader can reach, so a run can be owed for a change
+to another item of the same name. The command prints `==> local proof runs owed:`, then each harness
 with its package, its path and what the change did to it, and the `run:` line of its command.
 Without a base it lists none, since a run is owed for a change.
 

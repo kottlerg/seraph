@@ -17,11 +17,13 @@
 //! verifies is no part of it: a proof that code breaks shows on
 //! `kani-fuzz.yml`'s run of `master` (docs/conventions.md § CI Gating).
 //!
-//! The sources are read without the compiler: a name is resolved by the
-//! module it is called through, then the reader's own module, then the module
-//! its file imports it from, then its file, then the modules its file names.
-//! A name none of those settles takes every item so named, so a doubt owes a
-//! run and hides none.
+//! The sources are read without the compiler, those of the crates a crate
+//! depends on by path, directly or through another, among them. A name read by
+//! a path is resolved in the module or the crate the path leads through, with
+//! re-exports followed; any other by the reader's own module, then the module
+//! its file imports it from, then its file, then the modules its file names. A
+//! name none of those settles takes every item so named that it can reach, so a
+//! doubt owes a run and hides none.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
@@ -43,8 +45,12 @@ const INTEGERS: [&str; 12] = [
     "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
 ];
 
-/// The path segments that name no module of their own.
+/// The path segments that lead to a module or a type of the reader's crate.
 const RELATIVE: [&str; 4] = ["self", "super", "crate", "Self"];
+
+/// The crates outside the tree a path can lead through, beside the integer
+/// types: nothing read through one is part of a harness.
+const OUTSIDE: [&str; 4] = ["core", "std", "alloc", "kani"];
 
 // ── Tokens ────────────────────────────────────────────────────────────────────
 
@@ -233,8 +239,10 @@ enum Kind
 struct Read
 {
     name: String,
+    /// The first segment of its path, when it is read by one.
+    root: Option<String>,
     /// The path segment before it, when it has one that names a module or a
-    /// type.
+    /// type, or `crate`.
     through: Option<String>,
     /// Whether it follows a `.`, so it can only be a method.
     method: bool,
@@ -273,14 +281,27 @@ struct Import
 /// source can import one name from two places.
 type Imports = BTreeMap<String, Vec<Import>>;
 
+/// A crate whose sources are read: the harnesses' own, or one it depends on.
+#[derive(Clone, Debug, Default)]
+struct Crate
+{
+    /// Each source: its path and its text.
+    sources: Vec<(String, String)>,
+    /// The crates its sources can name, itself among them, each by the name
+    /// they use, with its place in the list of crates.
+    externs: BTreeMap<String, usize>,
+}
+
 /// A source of a crate, as its items' names are resolved in it.
 #[derive(Clone, Debug)]
 struct Source
 {
     path: String,
-    /// Whether it is a source of a crate the harnesses' own links.
-    linked: bool,
+    /// Its crate's place in the list of crates; the harnesses' own is first.
+    krate: usize,
     imports: Imports,
+    /// The first segment of each path it imports by `*`.
+    globs: BTreeSet<String>,
     /// Every word of it.
     words: BTreeSet<String>,
 }
@@ -310,6 +331,10 @@ struct Reader
     proof_sources: Vec<String>,
     /// What the source read last imports.
     imports: Imports,
+    /// The first segment of each path the source read last imports by `*`.
+    globs: BTreeSet<String>,
+    /// Every module declared, in line or in a file of its own.
+    modules: BTreeSet<String>,
 }
 
 /// A call of a macro at item level.
@@ -382,17 +407,22 @@ fn reads(tokens: &[Token<'_>]) -> BTreeSet<Read>
         }
         let before = |n: usize| at(index.checked_sub(n));
         let after = |n: usize| at(index.checked_add(n));
-        let through = (before(1) == colon && before(2) == colon)
-            .then(|| match before(3)
-            {
-                Some(Token::Word(segment)) if !RELATIVE.contains(&segment) =>
-                {
-                    Some(segment.to_owned())
-                }
-                _ => None,
-            })
-            .flatten();
         let path = before(1) == colon && before(2) == colon;
+        // The path's segments, last first, back to one that is no word (the
+        // `>` of `<T as Trait>::NAME`), which leaves the root unknown.
+        let mut segments = Vec::new();
+        let mut back = 0usize;
+        while before(back.saturating_add(1)) == colon
+            && before(back.saturating_add(2)) == colon
+            && let Some(Token::Word(segment)) = before(back.saturating_add(3))
+        {
+            segments.push(segment);
+            back = back.saturating_add(3);
+        }
+        let through = segments
+            .first()
+            .filter(|s| **s == "crate" || !RELATIVE.contains(s))
+            .map(|s| (*s).to_owned());
         // `name: ..` is a field, a parameter or a typed binding.
         let named = after(1) == colon && after(2) != colon;
         let declared = before(1).is_some_and(|t| t.is("let") || t.is("const"))
@@ -407,6 +437,7 @@ fn reads(tokens: &[Token<'_>]) -> BTreeSet<Read>
         let called = after(1) == Some(Token::Mark(b'('));
         let read = Read {
             name: word.to_owned(),
+            root: segments.last().map(|s| (*s).to_owned()),
             through,
             method,
         };
@@ -485,6 +516,7 @@ impl Reader
         {
             Head::Module(name) =>
             {
+                self.modules.insert(name.to_owned());
                 let mut module = scope.module.clone();
                 module.push(name.to_owned());
                 if let Some(body) = body()
@@ -519,7 +551,7 @@ impl Reader
                     self.push(Kind::Proof, name, whole, scope, Inside::Module);
                 }
             }
-            Head::Use => imported(whole, &mut self.imports),
+            Head::Use => imported(whole, &mut self.imports, &mut self.globs),
             Head::Macro(name) if scope.proof =>
             {
                 if declares_harness(whole)
@@ -579,7 +611,7 @@ impl Reader
     fn push(&mut self, kind: Kind, name: &str, whole: &[Token<'_>], scope: &Scope, inside: Inside)
     {
         let mut reads = reads(whole);
-        reads.retain(|r| r.name != name || r.through.is_some());
+        reads.retain(|r| r.name != name || r.root.is_some());
         self.items.push(Item {
             kind,
             name: name.to_owned(),
@@ -613,6 +645,7 @@ impl Reader
                         .into_iter()
                         .chain([Read {
                             name: call.name.clone(),
+                            root: None,
                             through: None,
                             method: false,
                         }])
@@ -721,9 +754,9 @@ fn head<'a>(tokens: &[Token<'a>], at: usize) -> (usize, Head<'a>)
 }
 
 /// Add to `imports` what the `use` item `whole` brings in. A path that ends in
-/// `*` names nothing, and one through `self` or `super` leaves its name to the
+/// `*` names nothing and adds its first segment to `globs`, and one through `self` or `super` leaves its name to the
 /// source it is read in.
-fn imported(whole: &[Token<'_>], imports: &mut Imports)
+fn imported(whole: &[Token<'_>], imports: &mut Imports, globs: &mut BTreeSet<String>)
 {
     let from = whole.iter().position(|t| t.is("use"));
     let tree = from.and_then(|at| whole.get(at.saturating_add(1)..));
@@ -777,6 +810,7 @@ fn imported(whole: &[Token<'_>], imports: &mut Imports)
                 }
                 Token::Mark(b'*') =>
                 {
+                    globs.extend(path.first().map(|r| (*r).to_owned()));
                     path.clear();
                     break;
                 }
@@ -853,8 +887,19 @@ fn item_block(whole: &[Token<'_>]) -> Option<usize>
 /// Whether the constant `whole` has an integer type.
 fn is_integer(whole: &[Token<'_>]) -> bool
 {
-    let typed = whole.iter().position(|t| *t == Token::Mark(b':'));
-    typed.is_some_and(|colon| {
+    // Past the attributes and the visibility, which can hold a `::`.
+    let mut at = 0usize;
+    while whole.get(at) == Some(&Token::Mark(b'#'))
+    {
+        at = past_group(whole, at.saturating_add(1));
+    }
+    let typed = whole
+        .iter()
+        .enumerate()
+        .skip(at)
+        .skip_while(|(_, t)| !t.is("const") && !t.is("static"))
+        .find(|(_, t)| **t == Token::Mark(b':'));
+    typed.is_some_and(|(colon, _)| {
         let from = colon.saturating_add(1);
         matches!(
             whole.get(from..from.saturating_add(2)),
@@ -928,28 +973,29 @@ fn children_dir(path: &str) -> String
     }
 }
 
-/// The harnesses of a crate whose own sources are `own`, each a path and its
-/// text, with the integer constants of `linked`, the sources of the crates it
-/// depends on.
-fn harnesses(own: &[(String, String)], linked: &[(String, String)]) -> Vec<Harness>
+/// Read the sources of the crate `crates` holds at `krate`, adding each to
+/// `sources`.
+fn read_crate(crates: &[Crate], krate: usize, sources: &mut Vec<Source>) -> Reader
 {
+    let own = crates.get(krate).map_or(&[][..], |c| &c.sources);
+    let first = sources.len();
     let mut proof = vec![false; own.len()];
     // A source is proof code when the module that names it is; one round for
     // each level of modules, until no source is newly so.
-    let (mut reader, mut sources);
     loop
     {
-        reader = Reader::default();
-        sources = Vec::new();
+        let mut reader = Reader::default();
+        sources.truncate(first);
         let mut found = proof.clone();
         for (index, (path, text)) in own.iter().enumerate()
         {
             let read = tokens(text);
             let scope = Scope {
-                source: index,
+                source: sources.len(),
                 module: module_of(path).map(str::to_owned).into_iter().collect(),
                 proof: proof.get(index).copied().unwrap_or(false),
             };
+            reader.modules.extend(scope.module.iter().cloned());
             let own_module = scope.module.len();
             reader.read(&read, &scope, Inside::Module);
             let dir = children_dir(path);
@@ -965,8 +1011,9 @@ fn harnesses(own: &[(String, String)], linked: &[(String, String)]) -> Vec<Harne
             }
             sources.push(Source {
                 path: path.clone(),
-                linked: false,
+                krate,
                 imports: std::mem::take(&mut reader.imports),
+                globs: std::mem::take(&mut reader.globs),
                 words: read
                     .iter()
                     .filter_map(|t| match t
@@ -979,47 +1026,55 @@ fn harnesses(own: &[(String, String)], linked: &[(String, String)]) -> Vec<Harne
         }
         if found == proof
         {
-            break;
+            return reader;
         }
         proof = found;
     }
-    reader.expand();
-    let mut others = Reader::default();
-    for (path, text) in linked
-    {
-        let scope = Scope {
-            source: sources.len(),
-            module: module_of(path).map(str::to_owned).into_iter().collect(),
-            proof: false,
-        };
-        others.read(&tokens(text), &scope, Inside::Module);
-        sources.push(Source {
-            path: path.clone(),
-            linked: true,
-            imports: Imports::new(),
-            words: BTreeSet::new(),
-        });
-    }
-    others.items.retain(|item| item.kind == Kind::Bound);
-    reader.items.append(&mut others.items);
-    assemble(&reader.items, &sources)
 }
 
-/// Each harness of `items` with the parts it reaches.
-fn assemble(items: &[Item], sources: &[Source]) -> Vec<Harness>
+/// The harnesses of the first of `crates`; the others are those it depends on.
+fn harnesses(crates: &[Crate]) -> Vec<Harness>
+{
+    let mut sources = Vec::new();
+    let mut items = Vec::new();
+    let mut modules = Vec::new();
+    for krate in 0..crates.len()
+    {
+        let mut reader = read_crate(crates, krate, &mut sources);
+        reader.expand();
+        items.append(&mut reader.items);
+        modules.push(reader.modules);
+    }
+    assemble(&items, &sources, crates, &modules)
+}
+
+/// Each harness of the first crate with the parts it reaches among `items`,
+/// those of every crate.
+fn assemble(
+    items: &[Item],
+    sources: &[Source],
+    crates: &[Crate],
+    modules: &[BTreeSet<String>],
+) -> Vec<Harness>
 {
     let mut named: BTreeMap<&str, Vec<&Item>> = BTreeMap::new();
     for item in items.iter().filter(|i| i.kind != Kind::Harness)
     {
         named.entry(&item.name).or_default().push(item);
     }
+    let index = Names {
+        named,
+        sources,
+        crates,
+        modules,
+    };
     let label = |item: &Item| {
         let path = sources.get(item.source).map_or("", |s| s.path.as_str());
         format!("`{}` of {path}", item.name)
     };
     items
         .iter()
-        .filter(|item| item.kind == Kind::Harness)
+        .filter(|item| item.kind == Kind::Harness && index.crate_of(item) == 0)
         .map(|harness| {
             let mut reached: Vec<&Item> = vec![harness];
             let mut next = 0usize;
@@ -1028,7 +1083,7 @@ fn assemble(items: &[Item], sources: &[Source]) -> Vec<Harness>
                 next = next.saturating_add(1);
                 for read in &item.reads
                 {
-                    for part in resolve(item, read, &named, sources)
+                    for part in index.resolve(item, read)
                     {
                         if part.kind != Kind::Other
                             && !reached.iter().any(|r| std::ptr::eq(*r, part))
@@ -1050,162 +1105,358 @@ fn assemble(items: &[Item], sources: &[Source]) -> Vec<Harness>
         .collect()
 }
 
-/// The items by name.
-type Named<'a> = BTreeMap<&'a str, Vec<&'a Item>>;
-
 /// How many re-exports a name is followed through.
-const REEXPORTS: usize = 4;
+const REEXPORTS: usize = 6;
 
-/// The items named `name` in the module `module`, or, when it holds none, in
-/// each one a source of that module imports the name from.
-fn exported<'a>(
-    module: &str,
-    name: &str,
-    named: &Named<'a>,
-    sources: &[Source],
-    depth: usize,
-) -> Vec<&'a Item>
+/// What a name can mean in the crates read.
+struct Names<'a>
 {
-    let found: Vec<&Item> = named
-        .get(name)
-        .into_iter()
-        .flatten()
-        .filter(|i| i.module.last().map_or("crate", String::as_str) == module)
-        .copied()
-        .collect();
-    let Some(depth) = depth.checked_sub(1)
-    else
-    {
-        return found;
-    };
-    if !found.is_empty()
-    {
-        return found;
-    }
-    sources
-        .iter()
-        .filter(|s| !s.linked && module_of(&s.path).unwrap_or("crate") == module)
-        .filter_map(|s| s.imports.get(name))
-        .flatten()
-        .flat_map(|i| exported(&i.parent, &i.name, named, sources, depth))
-        .collect()
+    /// The items but the harnesses, by name.
+    named: BTreeMap<&'a str, Vec<&'a Item>>,
+    sources: &'a [Source],
+    crates: &'a [Crate],
+    /// Each crate's modules.
+    modules: &'a [BTreeSet<String>],
 }
 
-/// The items that `reader` can mean by `read`: those of the module or type it
-/// is read through, else of the reader's module, else of the module its source
-/// imports the name from, else of its source, else of a module its source
-/// names, else all of the name. A name imported from another crate is that
-/// crate's constant or none. A constant of a type is read only through the
-/// type, or in its source, and a constant read through a type is none of a
-/// module's.
-fn resolve<'a>(reader: &Item, read: &Read, named: &Named<'a>, sources: &[Source]) -> Vec<&'a Item>
+/// The items a path gives; `None` when the sources do not settle it.
+type Settled<'a> = Option<Vec<&'a Item>>;
+
+/// What several paths of one name give together: the items any of them gives,
+/// else nothing when each settles that it gives none.
+fn together<'a>(paths: impl Iterator<Item = Settled<'a>>) -> Settled<'a>
 {
-    let source = sources.get(reader.source);
-    let imports = |name: &str| {
-        source
+    let mut all = Vec::new();
+    let (mut some, mut settled) = (false, true);
+    for path in paths
+    {
+        some = true;
+        settled &= path.is_some();
+        all.extend(path.unwrap_or_default());
+    }
+    (!all.is_empty() || (some && settled)).then_some(all)
+}
+
+impl<'a> Names<'a>
+{
+    /// The place of the crate `item` lies in.
+    fn crate_of(&self, item: &Item) -> usize
+    {
+        self.sources.get(item.source).map_or(0, |s| s.krate)
+    }
+
+    /// What the source at `source` imports as `name`.
+    fn imports(&self, source: usize, name: &str) -> &'a [Import]
+    {
+        self.sources
+            .get(source)
             .and_then(|s| s.imports.get(name))
-            .map_or(&[][..], Vec::as_slice)
-    };
-    let fits = |i: &Item| {
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The crates a path of the source at `source` that begins with `segment`
+    /// can lead into, each with whether the segment is the crate's own name;
+    /// none for a crate that is not read.
+    fn led_to(&self, segment: &str, source: usize, depth: usize) -> Vec<(usize, bool)>
+    {
+        let own = self.sources.get(source).map_or(0, |s| s.krate);
+        if RELATIVE.contains(&segment)
+        {
+            return vec![(own, false)];
+        }
+        let mut out = Vec::new();
+        out.extend(
+            self.crates
+                .get(own)
+                .and_then(|c| c.externs.get(segment))
+                .map(|c| (*c, true)),
+        );
+        if self.modules.get(own).is_some_and(|m| m.contains(segment))
+        {
+            out.push((own, false));
+        }
+        if out.is_empty()
+            && let Some(depth) = depth.checked_sub(1)
+        {
+            for import in self.imports(source, segment)
+            {
+                let leads = self.led_to(&import.root, source, depth);
+                out.extend(leads.into_iter().map(|(c, _)| (c, false)));
+            }
+        }
+        // A type of the crate, which the sources need not import.
+        if out.is_empty() && segment.starts_with(|c: char| c.is_ascii_uppercase())
+        {
+            out.push((own, false));
+        }
+        out
+    }
+
+    /// The items named `name` in the module `module` of the crate `krate`, or,
+    /// when it holds none, those a source of that module imports the name from.
+    fn exported(&self, krate: usize, module: &str, name: &str, depth: usize) -> Settled<'a>
+    {
+        let found: Vec<&Item> = self
+            .named
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter(|i| self.crate_of(i) == krate)
+            .filter(|i| i.module.last().map_or("crate", String::as_str) == module)
+            .copied()
+            .collect();
+        if !found.is_empty()
+        {
+            return Some(found);
+        }
+        let depth = depth.checked_sub(1)?;
+        let passed = self
+            .sources
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.krate == krate && module_of(&s.path).unwrap_or("crate") == module)
+            .flat_map(|(at, _)| self.imports(at, name).iter().map(move |i| (at, i)))
+            // A second module of the same name that imports the name from the
+            // first says nothing of where it comes from.
+            .filter(|(_, i)| i.parent != module || i.name != name);
+        together(passed.map(|(at, import)| self.given(import, at, depth)))
+    }
+
+    /// The items `import`, of the source at `source`, brings in.
+    fn given(&self, import: &Import, source: usize, depth: usize) -> Settled<'a>
+    {
+        let leads = self.led_to(&import.root, source, REEXPORTS);
+        if leads.is_empty()
+        {
+            return Some(Vec::new());
+        }
+        together(leads.into_iter().map(|(krate, named)| {
+            let whole = named && import.parent == import.root;
+            let module = if whole { "crate" } else { &import.parent };
+            self.sought(krate, module, &import.name, source, depth)
+        }))
+    }
+
+    /// [`Names::exported`], and for a crate other than the source's, when that
+    /// settles nothing, every item of the crate so named.
+    fn sought(
+        &self,
+        krate: usize,
+        module: &str,
+        name: &str,
+        source: usize,
+        depth: usize,
+    ) -> Settled<'a>
+    {
+        self.exported(krate, module, name, depth).or_else(|| {
+            let own = self.sources.get(source).map_or(0, |s| s.krate);
+            let all: Vec<&Item> = self
+                .named
+                .get(name)
+                .into_iter()
+                .flatten()
+                .filter(|i| krate != own && self.crate_of(i) == krate)
+                .copied()
+                .collect();
+            (!all.is_empty()).then_some(all)
+        })
+    }
+
+    /// The crates whose names the sources of `krate` can read without naming
+    /// the crate: itself, and each it imports from by `*`.
+    fn reachable(&self, krate: usize) -> BTreeSet<usize>
+    {
+        let mut out = BTreeSet::from([krate]);
+        let mut next = vec![krate];
+        while let Some(krate) = next.pop()
+        {
+            for (at, source) in self.sources.iter().enumerate()
+            {
+                if source.krate != krate
+                {
+                    continue;
+                }
+                for glob in &source.globs
+                {
+                    for (led, _) in self.led_to(glob, at, REEXPORTS)
+                    {
+                        if out.insert(led)
+                        {
+                            next.push(led);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether `reader` can mean `item` by `read`, by what the item is. A
+    /// constant of a type is read only through the type, or in its source, and a
+    /// constant read through a type is none of a module's.
+    fn fits(reader: &Item, read: &Read, item: &Item) -> bool
+    {
         let typed = read
             .through
             .as_ref()
             .is_some_and(|t| t.starts_with(|c: char| c.is_ascii_uppercase()));
-        match i.kind
+        match item.kind
         {
-            Kind::Method => read.method || read.through.is_some(),
+            _ if std::ptr::eq(item, reader) => false,
+            Kind::Method => read.method || read.root.is_some(),
             Kind::Bound =>
             {
                 !read.method
-                    && (i.module.last() == read.through.as_ref()
-                        || (!typed && (!i.member || i.source == reader.source)))
+                    && (item.module.last() == read.through.as_ref()
+                        || (!typed && (!item.member || item.source == reader.source)))
             }
             Kind::Harness | Kind::Proof | Kind::Other => !read.method,
         }
-    };
-    let given = |module: &str, name: &str| -> Vec<&'a Item> {
-        let mut found = exported(module, name, named, sources, REEXPORTS);
-        found.retain(|i| fits(i));
-        found
-    };
-    if let Some(through) = &read.through
-    {
-        // A module imported under another name is read through its own.
-        let module = imports(through).first().map_or(through, |i| &i.name);
-        let found = given(module, &read.name);
-        if !found.is_empty()
-        {
-            return found;
-        }
     }
-    let candidates: Vec<&Item> = named
-        .get(read.name.as_str())
-        .into_iter()
-        .flatten()
-        .filter(|i| fits(i))
-        .copied()
-        .collect();
-    let kept = |tier: &dyn Fn(&Item) -> bool| -> Vec<&'a Item> {
-        candidates.iter().filter(|i| tier(i)).copied().collect()
-    };
-    let here = kept(&|i| i.source == reader.source && i.module == reader.module);
-    if !here.is_empty()
-    {
-        return here;
-    }
-    let from = imports(&read.name);
-    if read.through.is_none() && !read.method && !from.is_empty()
-    {
-        let found: Vec<&Item> = from
-            .iter()
-            .flat_map(|i| given(&i.parent, &i.name))
-            .collect();
-        if !found.is_empty()
-        {
-            return found;
-        }
-        let own = |root: &str| {
-            root == "crate"
-                || sources
-                    .iter()
-                    .any(|s| !s.linked && module_of(&s.path) == Some(root))
-        };
-        if from.iter().all(|i| foreign(i, sources, &own))
-        {
-            return kept(&|i| sources.get(i.source).is_some_and(|s| s.linked));
-        }
-    }
-    let same = kept(&|i| i.source == reader.source);
-    if !same.is_empty()
-    {
-        return same;
-    }
-    let near = kept(&|i| {
-        i.module
-            .last()
-            .is_some_and(|m| source.is_some_and(|s| s.words.contains(m)))
-    });
-    if near.is_empty() { candidates } else { near }
-}
 
-/// Whether `import` leads out of the crate: from another crate, or from a
-/// module that itself imports the name from one. A second module of the same
-/// name that imports the name from the first says nothing of where it comes
-/// from. `own` tells the first segment of a path in the crate.
-fn foreign(import: &Import, sources: &[Source], own: &dyn Fn(&str) -> bool) -> bool
-{
-    if !own(&import.root)
+    /// Those of `found` that `reader` can mean by `read`; items of which it can
+    /// mean none settle nothing.
+    fn fitting(reader: &Item, read: &Read, found: Settled<'a>) -> Settled<'a>
     {
-        return true;
+        let mut found = found?;
+        let none = found.is_empty();
+        found.retain(|i| Self::fits(reader, read, i));
+        (none || !found.is_empty()).then_some(found)
     }
-    let mut passed = sources
-        .iter()
-        .filter(|s| !s.linked && module_of(&s.path).unwrap_or("crate") == import.parent)
-        .filter_map(|s| s.imports.get(&import.name))
-        .flatten()
-        .filter(|i| i.parent != import.parent || i.name != import.name)
-        .peekable();
-    passed.peek().is_some() && passed.all(|i| !own(&i.root))
+
+    /// The items of the name `read` has that `reader` can mean and `tier`
+    /// holds of.
+    fn kept(&self, reader: &Item, read: &Read, tier: &dyn Fn(&Item) -> bool) -> Vec<&'a Item>
+    {
+        self.named
+            .get(read.name.as_str())
+            .into_iter()
+            .flatten()
+            .filter(|i| Self::fits(reader, read, i) && tier(i))
+            .copied()
+            .collect()
+    }
+
+    /// Whether `item` lies in a module its source declares in line.
+    fn inline(&self, item: &Item) -> bool
+    {
+        let source = self.sources.get(item.source);
+        let own = source.is_some_and(|s| module_of(&s.path).is_some());
+        item.module.len() > usize::from(own).saturating_add(usize::from(item.member))
+    }
+
+    /// The items `reader`'s source imports by the name `read` has.
+    fn imported(&self, reader: &Item, read: &Read) -> Settled<'a>
+    {
+        let imports = self.imports(reader.source, &read.name).iter();
+        let given = imports.map(|i| self.given(i, reader.source, REEXPORTS));
+        Self::fitting(reader, read, together(given))
+    }
+
+    /// The items that `reader` can mean by `read`. One read by a path is that
+    /// of the module, the type or the crate the path leads through
+    /// ([`Names::along`]). Any other is of the reader's module, else of the
+    /// module its source imports the name from, else of its source, else of a
+    /// module its source names, else every item so named that the reader's
+    /// crate can reach.
+    fn resolve(&self, reader: &Item, read: &Read) -> Vec<&'a Item>
+    {
+        if let Some(root) = read.root.as_deref().filter(|r| *r != "Self")
+        {
+            return self.along(reader, read, root);
+        }
+        let here = self.kept(reader, read, &|i| {
+            i.source == reader.source && i.module == reader.module
+        });
+        if !here.is_empty()
+        {
+            return here;
+        }
+        if !read.method
+            && read.root.is_none()
+            && let Some(found) = self.imported(reader, read)
+        {
+            return found;
+        }
+        let same = self.kept(reader, read, &|i| i.source == reader.source);
+        if !same.is_empty()
+        {
+            return same;
+        }
+        let crates = self.reachable(self.crate_of(reader));
+        let all = self.kept(reader, read, &|i| crates.contains(&self.crate_of(i)));
+        let words = self.sources.get(reader.source).map(|s| &s.words);
+        let near: Vec<&Item> = all
+            .iter()
+            .filter(|i| {
+                i.module
+                    .last()
+                    .is_some_and(|m| words.is_some_and(|w| w.contains(m)))
+            })
+            .copied()
+            .collect();
+        if near.is_empty() { all } else { near }
+    }
+
+    /// The items that `reader` can mean by `read`, whose path begins with
+    /// `root`: those of the module, the type or the crate it leads through, or,
+    /// when the sources do not settle which, every item so named that the
+    /// reader's crate or one the path leads into can reach.
+    fn along(&self, reader: &Item, read: &Read, root: &str) -> Vec<&'a Item>
+    {
+        let leads = self.led_to(root, reader.source, REEXPORTS);
+        if leads.is_empty() && (OUTSIDE.contains(&root) || INTEGERS.contains(&root))
+        {
+            return Vec::new();
+        }
+        let mut crates = self.reachable(self.crate_of(reader));
+        let Some(through) = read.through.as_deref()
+        else
+        {
+            // By `self` or `super`: a module of this source, unless the reader
+            // lies in the source's own, whose parent another source is.
+            let mut found = self.kept(reader, read, &|i| i.source == reader.source);
+            found.extend(self.imported(reader, read).unwrap_or_default());
+            if found.is_empty() || !self.inline(reader)
+            {
+                return self.kept(reader, read, &|i| crates.contains(&self.crate_of(i)));
+            }
+            return found;
+        };
+        // A module or a type imported under another name is read through its own.
+        let renamed = self.imports(reader.source, through);
+        let targets: Vec<(usize, &str)> = if through == root && !renamed.is_empty()
+        {
+            renamed
+                .iter()
+                .flat_map(|i| {
+                    self.led_to(&i.root, reader.source, REEXPORTS)
+                        .into_iter()
+                        .map(|(krate, _)| (krate, i.name.as_str()))
+                })
+                .collect()
+        }
+        else
+        {
+            leads
+                .iter()
+                .map(|(krate, named)| {
+                    let whole = *named && through == root;
+                    (*krate, if whole { "crate" } else { through })
+                })
+                .collect()
+        };
+        let found = together(targets.iter().map(|(krate, module)| {
+            self.sought(*krate, module, &read.name, reader.source, REEXPORTS)
+        }));
+        Self::fitting(reader, read, found).unwrap_or_else(|| {
+            for (krate, _) in &targets
+            {
+                crates.extend(self.reachable(*krate));
+            }
+            self.kept(reader, read, &|i| crates.contains(&self.crate_of(i)))
+        })
+    }
 }
 
 // ── The change ────────────────────────────────────────────────────────────────
@@ -1461,8 +1712,26 @@ struct Packages
 struct Manifest
 {
     name: String,
-    /// The directories of the packages it depends on by path.
-    deps: Vec<String>,
+    /// The name of its library, when it gives one.
+    library: Option<String>,
+    /// The packages it depends on by path.
+    deps: Vec<Dependency>,
+}
+
+/// A dependency of a manifest.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Dependency
+{
+    /// Its key, the name sources use unless its library has another.
+    key: String,
+    /// The directory of its package, when the entry gives a path.
+    dir: Option<String>,
+    /// Whether the key renames the package.
+    renamed: bool,
+    /// Whether the entry is that of the workspace's manifest.
+    inherited: bool,
+    /// Whether it is one of the package's tests alone.
+    dev: bool,
 }
 
 impl Packages
@@ -1474,11 +1743,24 @@ impl Packages
             .iter()
             .filter(|f| f.ends_with("/Cargo.toml"))
             .collect();
+        let top = "Cargo.toml".to_owned();
+        let shared = if files.contains(&top)
+        {
+            tree.texts(root, &[&top])?
+        }
+        else
+        {
+            Vec::new()
+        };
+        let shared: Vec<Dependency> = shared
+            .iter()
+            .flat_map(|(path, text)| dependencies(path, text))
+            .collect();
         let mut manifests = BTreeMap::new();
         for (path, text) in tree.texts(root, &paths)?
         {
             let dir = path.strip_suffix("/Cargo.toml").unwrap_or(&path).to_owned();
-            if let Some(manifest) = manifest(&path, &text)
+            if let Some(manifest) = manifest(&path, &text, &shared)
             {
                 manifests.insert(dir, manifest);
             }
@@ -1519,53 +1801,173 @@ impl Packages
             .collect()
     }
 
+    /// The directories of the package in `dir` and of those it depends on by
+    /// path, directly or through another, itself first. What a dependency needs
+    /// for its own tests is none of them.
+    fn closure(&self, dir: &str) -> Vec<&str>
+    {
+        let mut out: Vec<&str> = Vec::new();
+        out.extend(self.manifests.get_key_value(dir).map(|(d, _)| d.as_str()));
+        let mut next = 0usize;
+        while let Some(manifest) = out.get(next).and_then(|d| self.manifests.get(*d))
+        {
+            for dep in manifest.deps.iter().filter(|d| next == 0 || !d.dev)
+            {
+                if let Some(dir) = &dep.dir
+                    && !out.contains(&dir.as_str())
+                    && self.manifests.contains_key(dir)
+                {
+                    out.push(dir);
+                }
+            }
+            next = next.saturating_add(1);
+        }
+        out
+    }
+
     /// The harnesses of the package in `dir`.
     fn harnesses(&self, root: &Path, tree: Tree<'_>, dir: &str) -> Result<Vec<Harness>>
     {
-        let deps = self.manifests.get(dir).map_or(&[][..], |m| &m.deps);
-        let linked: Vec<&String> = deps.iter().flat_map(|d| self.sources(d)).collect();
-        Ok(harnesses(
-            &tree.texts(root, &self.sources(dir))?,
-            &tree.texts(root, &linked)?,
-        ))
+        let dirs = self.closure(dir);
+        let place = |dir: &str| dirs.iter().position(|d| *d == dir);
+        let mut crates = Vec::new();
+        for dir in &dirs
+        {
+            let mut externs = BTreeMap::new();
+            if let Some(manifest) = self.manifests.get(*dir)
+            {
+                externs.extend(place(dir).map(|at| (manifest.linked_as(), at)));
+                for dep in &manifest.deps
+                {
+                    let Some(dir) = &dep.dir
+                    else
+                    {
+                        continue;
+                    };
+                    let given = self.manifests.get(dir).and_then(|m| m.library.clone());
+                    let name = given
+                        .filter(|_| !dep.renamed)
+                        .unwrap_or_else(|| dep.key.replace('-', "_"));
+                    externs.extend(place(dir).map(|at| (name, at)));
+                }
+            }
+            crates.push(Crate {
+                sources: tree.texts(root, &self.sources(dir))?,
+                externs,
+            });
+        }
+        Ok(harnesses(&crates))
     }
 }
 
-/// The package name and the path dependencies of the manifest `text` at
-/// `path`; `None` for one that names no package.
-fn manifest(path: &str, text: &str) -> Option<Manifest>
+impl Manifest
 {
-    let mut name = None;
-    let mut deps = Vec::new();
+    /// The name the package's own tests and binaries call its library.
+    fn linked_as(&self) -> String
+    {
+        self.library
+            .clone()
+            .unwrap_or_else(|| self.name.replace('-', "_"))
+    }
+}
+
+/// The value of the key `key` in `text`, a line of a table or an inline table.
+fn value<'a>(text: &'a str, key: &str) -> Option<&'a str>
+{
+    text.split(['{', ',', '}']).find_map(|entry| {
+        let (name, value) = entry.split_once('=')?;
+        (name.trim() == key).then(|| value.trim().trim_matches('"'))
+    })
+}
+
+/// The dependencies the manifest `text` at `path` declares, in each table of
+/// them: an inline table, a dotted key, or a table of the dependency's own.
+fn dependencies(path: &str, text: &str) -> Vec<Dependency>
+{
+    let mut out: Vec<Dependency> = Vec::new();
+    let mut take = |key: &str, dev: bool, text: &str| {
+        let key = key.trim().trim_matches('"');
+        let at = out.iter().position(|d| d.key == key && d.dev == dev);
+        let at = at.unwrap_or_else(|| {
+            out.push(Dependency {
+                key: key.to_owned(),
+                dev,
+                ..Dependency::default()
+            });
+            out.len().saturating_sub(1)
+        });
+        if let Some(dep) = out.get_mut(at)
+        {
+            if let Some(dir) = value(text, "path")
+            {
+                dep.dir = crate::embeds::resolve(path, dir);
+            }
+            dep.renamed |= value(text, "package").is_some();
+            dep.inherited |= value(text, "workspace") == Some("true");
+        }
+    };
     let mut table = "";
     for line in text.lines().map(str::trim)
     {
         if line.starts_with('[')
         {
-            table = line;
+            table = line.trim_matches(['[', ']']);
+            continue;
         }
-        else if table == "[package]" && name.is_none()
+        let Some((left, right)) = line.split_once('=').filter(|_| !line.starts_with('#'))
+        else
         {
-            name = line
-                .strip_prefix("name")
-                .map(str::trim_start)
-                .and_then(|rest| rest.strip_prefix('='))
-                .map(|value| value.trim().trim_matches('"').to_owned());
+            continue;
+        };
+        let dev = table.contains("dev-dependencies");
+        if let Some((_, key)) = table.rsplit_once("dependencies.")
+        {
+            take(key, dev, line);
         }
-        if table.contains("dependencies")
-            && !line.starts_with('#')
-            && let Some((before, rest)) = line.split_once("path")
-            && before
-                .chars()
-                .next_back()
-                .is_none_or(|c| !c.is_alphanumeric())
-            && let Some(literal) = rest.split('"').nth(1)
-            && let Some(dir) = crate::embeds::resolve(path, literal)
+        else if table.ends_with("dependencies")
         {
-            deps.push(dir);
+            match left.split_once('.')
+            {
+                Some((key, field)) => take(key, dev, &format!("{field}={right}")),
+                None => take(left, dev, right),
+            }
         }
     }
-    name.map(|name| Manifest { name, deps })
+    out
+}
+
+/// What the manifest `text` at `path` says, with the entries of `shared`, the
+/// workspace's dependencies, for those it inherits; `None` for one that names
+/// no package.
+fn manifest(path: &str, text: &str, shared: &[Dependency]) -> Option<Manifest>
+{
+    let named = |wanted: &str| {
+        let mut table = "";
+        text.lines().map(str::trim).find_map(|line| {
+            if line.starts_with('[')
+            {
+                table = line;
+            }
+            value(line, "name")
+                .filter(|_| table == wanted)
+                .map(str::to_owned)
+        })
+    };
+    let mut deps = dependencies(path, text);
+    for dep in deps.iter_mut().filter(|d| d.inherited)
+    {
+        if let Some(entry) = shared.iter().find(|s| s.key == dep.key)
+        {
+            dep.dir.clone_from(&entry.dir);
+            dep.renamed |= entry.renamed;
+        }
+    }
+    deps.retain(|d| d.dir.is_some());
+    Some(Manifest {
+        name: named("[package]")?,
+        library: named("[lib]"),
+        deps,
+    })
 }
 
 /// The harnesses the change from the commit `base` to `head` owes a local run
@@ -1604,7 +2006,7 @@ pub fn owed(root: &Path, base: &str, head: Tree<'_>) -> Result<Vec<Owed>>
         {
             continue;
         };
-        if !touched.contains(dir) && !package.deps.iter().any(|d| touched.contains(d.as_str()))
+        if !now.closure(dir).iter().any(|d| touched.contains(d))
         {
             continue;
         }
@@ -1690,6 +2092,35 @@ mod tests
             .collect()
     }
 
+    /// The crate `wire` of the sources `own`, then each crate of `linked`'s,
+    /// the first directory of a path its name. Each can name every one.
+    fn crates(own: &[(String, String)], linked: &[(String, String)]) -> Vec<Crate>
+    {
+        let mut by_name: Vec<(String, Vec<(String, String)>)> =
+            vec![("wire".to_owned(), own.to_vec())];
+        for source in linked
+        {
+            let name = source.0.split('/').next().unwrap();
+            match by_name.iter_mut().find(|(n, _)| n == name)
+            {
+                Some((_, sources)) => sources.push(source.clone()),
+                None => by_name.push((name.to_owned(), vec![source.clone()])),
+            }
+        }
+        let externs: BTreeMap<String, usize> = by_name
+            .iter()
+            .enumerate()
+            .map(|(at, (name, _))| (name.clone(), at))
+            .collect();
+        by_name
+            .into_iter()
+            .map(|(_, sources)| Crate {
+                sources,
+                externs: externs.clone(),
+            })
+            .collect()
+    }
+
     /// The names of the harnesses a change of a crate from `base` to `head`
     /// owes, which link `linked`'s sources before and after it.
     fn owes(base: &Sources<'_>, head: &Sources<'_>, linked: [&Sources<'_>; 2]) -> Vec<String>
@@ -1697,8 +2128,8 @@ mod tests
         let [then, now] = linked.map(owned);
         changed(
             "wire",
-            &harnesses(&owned(base), &then),
-            &harnesses(&owned(head), &now),
+            &harnesses(&crates(&owned(base), &then)),
+            &harnesses(&crates(&owned(head), &now)),
         )
         .into_iter()
         .map(|o| o.name)
@@ -1873,6 +2304,85 @@ mod tests
         assert_eq!(owes(&own, &own, [&[(path, &then)], &[(path, &idle)]]), NONE);
     }
 
+    // Defect caught: a constant another crate re-exports taken for one of the
+    // same name and module in a third, or a constant that reads another crate's
+    // of its own name taken for that one.
+    #[test]
+    fn a_constant_is_followed_into_the_crate_that_defines_it()
+    {
+        let own = [
+            (
+                "wire/src/lib.rs",
+                "pub mod key;\npub const MAX: usize = boot::MAX;\n#[cfg(kani)]\nmod proofs {\n\
+                 @proof\nfn every_key() { let _: [u8; crate::key::LEN] = kani::any(); }\n\
+                 @proof\nfn every_count() { let _: [u8; super::MAX] = kani::any(); }\n}\n",
+            ),
+            (
+                "wire/src/key.rs",
+                "use crypto::ml;\npub const LEN: usize = 32 + ml::LEN;\n",
+            ),
+        ];
+        let linked = |rows: &str, kit: &str, max: &str| {
+            [
+                ("crypto/src/lib.rs", "pub mod ml;\n".to_owned()),
+                (
+                    "crypto/src/ml/mod.rs",
+                    "mod params;\npub use params::LEN;\n".to_owned(),
+                ),
+                (
+                    "crypto/src/ml/params.rs",
+                    format!("const ROWS: usize = {rows};\npub const LEN: usize = ROWS * 320;\n"),
+                ),
+                ("kit/src/ml.rs", format!("pub const LEN: usize = {kit};\n")),
+                (
+                    "boot/src/lib.rs",
+                    format!("pub const MAX: usize = {max};\n"),
+                ),
+            ]
+        };
+        let owed = |now: [(&'static str, String); 5]| {
+            let then = linked("6", "1952", "512");
+            owes(
+                &own,
+                &own,
+                [
+                    &then.each_ref().map(|(p, t)| (*p, t.as_str())),
+                    &now.each_ref().map(|(p, t)| (*p, t.as_str())),
+                ],
+            )
+        };
+        assert_eq!(owed(linked("5", "1952", "512")), ["every_key"]);
+        assert_eq!(owed(linked("6", "1953", "512")), NONE);
+        assert_eq!(owed(linked("6", "1952", "513")), ["every_count"]);
+    }
+
+    // Defect caught: a constant whose attribute or visibility holds a `::` not
+    // read as a bound.
+    #[test]
+    fn a_constant_is_a_bound_whatever_stands_before_it()
+    {
+        let source = |head: &str, len: &str| {
+            format!(
+                "{head} const LEN: usize = {len};\n#[cfg(kani)]\nmod proofs {{\n\
+                 @proof\nfn every_word() {{ let _: [u8; super::LEN] = kani::any(); }}\n}}\n"
+            )
+        };
+        for head in [
+            "pub",
+            "#[expect(clippy::cast_possible_truncation, reason = \"a: b\")]\npub",
+            "pub(in crate::wire)",
+        ]
+        {
+            let (then, now) = (source(head, "4"), source(head, "5"));
+            let path = "wire/src/lib.rs";
+            assert_eq!(
+                owes(&[(path, &then)], &[(path, &now)], [&[], &[]]),
+                ["every_word"],
+                "{head}"
+            );
+        }
+    }
+
     // Defect caught: a name a module takes from another crate read as an item
     // of the same name elsewhere in the crate, or a name read through a
     // re-export, or a module imported under another name, not found.
@@ -1921,8 +2431,8 @@ mod tests
             };
             changed(
                 "wire",
-                &harnesses(&of(&then), &[]),
-                &harnesses(&of(&now), &[]),
+                &harnesses(&crates(&of(&then), &[])),
+                &harnesses(&crates(&of(&now), &[])),
             )
             .into_iter()
             .map(|o| o.name)
@@ -2054,6 +2564,59 @@ mod tests
             ]
         );
         assert_eq!(owed(&repo.0, &head, Tree::Work).unwrap(), Vec::new());
+    }
+
+    // Defect caught: a crate the workspace's manifest places, one under
+    // another name than its package's, or one behind another crate, not read,
+    // so that a change to its constant owes no run.
+    #[test]
+    fn a_bound_is_read_from_each_crate_the_manifests_lead_to()
+    {
+        let repo = Repo::new("workspace");
+        repo.write(
+            "Cargo.toml",
+            "[workspace.dependencies]\nboot-protocol = { path = \"abi/boot\" }\n\
+             syscall = { path = \"abi/syscall\", package = \"syscall-abi\" }\n",
+        );
+        repo.write(
+            "abi/boot/Cargo.toml",
+            "[package]\nname = \"boot-protocol\"\n",
+        );
+        repo.write(
+            "abi/syscall/Cargo.toml",
+            "[package]\nname = \"syscall-abi\"\n[lib]\nname = \"syscall_abi\"\n\
+             [dependencies.sizes]\npath = \"../sizes\"\n",
+        );
+        repo.write("abi/sizes/Cargo.toml", "[package]\nname = \"sizes\"\n");
+        repo.write(
+            "kernel/Cargo.toml",
+            "[package]\nname = \"kernel\"\n[dependencies]\n\
+             boot-protocol = { workspace = true }\nsyscall.workspace = true\n",
+        );
+        let boot = |cpus: &str| format!("pub const CPUS: usize = {cpus};\n");
+        let sizes = |page: &str| format!("pub const PAGE: usize = {page};\n");
+        repo.write("abi/boot/src/lib.rs", &boot("512"));
+        repo.write("abi/syscall/src/lib.rs", "pub use sizes::PAGE;\n");
+        repo.write("abi/sizes/src/lib.rs", &sizes("4096"));
+        repo.write(
+            "kernel/src/lib.rs",
+            "#[cfg(kani)]\nmod proofs {\n\
+             @proof\nfn every_cpu() { let _: [u8; boot_protocol::CPUS] = kani::any(); }\n\
+             @proof\nfn every_page() { let _: [u8; syscall::PAGE] = kani::any(); }\n}\n",
+        );
+        let base = repo.commit();
+        let names = |owed: Vec<Owed>| -> Vec<String> { owed.into_iter().map(|o| o.name).collect() };
+        repo.write("abi/boot/src/lib.rs", &boot("513"));
+        assert_eq!(
+            names(owed(&repo.0, &base, Tree::Work).unwrap()),
+            ["every_cpu"]
+        );
+        repo.write("abi/boot/src/lib.rs", &boot("512"));
+        repo.write("abi/sizes/src/lib.rs", &sizes("8192"));
+        assert_eq!(
+            names(owed(&repo.0, &base, Tree::Work).unwrap()),
+            ["every_page"]
+        );
     }
 
     // Defect caught: a harness of the tree the reader does not see, so that a

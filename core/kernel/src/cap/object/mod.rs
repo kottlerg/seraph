@@ -1461,7 +1461,7 @@ impl BatchWindows
 /// (`syscall::create`, `build_event_queue`), a teardown between two of its
 /// steps and the withdrawal of an Mmio object's mappings within one
 /// ([`teardown`], [`LastRef::teardown`]), the end of an endpoint's receives,
-/// before its drain ([`end_receives`](crate::ipc::endpoint::end_receives)), the
+/// before each drain ([`cut_freed`](crate::ipc::endpoint::cut_freed)), the
 /// batches of a large-leaf promotion (`AddressSpace::promote_windows`), and the
 /// syscalls that end their entry between two batches
 /// (`syscall::long_call::stops_after_batch`)
@@ -2960,8 +2960,7 @@ pub unsafe fn release_freed(freed: FreedRef)
 /// Release one reference on `obj` that the caller owns, and free the object
 /// if it was the last ([`LastRef::teardown`]).
 ///
-/// The release half of a syscall's pin ([`crate::syscall::PinnedCap`]), of the
-/// slot reference a memory merge's consumed tail held, of a derive's
+/// The release half of a syscall's pin ([`crate::syscall::PinnedCap`]), of a derive's
 /// unpublished new-slot reference, of the address-space reference an Mmio
 /// mapping record held (`MmioObject::withdraw_mappings`), of the fault-handler
 /// binding a rebind or unbind replaces (`sys_thread_set_fault_handler`, through

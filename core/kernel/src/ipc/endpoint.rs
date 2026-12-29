@@ -1026,7 +1026,7 @@ pub enum RecvMiss
 /// [`RecvMiss::Interrupted`] when another is but `cap`, the one this receive
 /// came through, has left its slot, or a call that carries it is ending its
 /// receives or has ended them ([`NamedCap::receivable`]): the drain that ends
-/// the endpoint's receives ([`end_receives`], [`interrupt_receives`]) may have
+/// the endpoint's receives ([`cut_freed`], [`interrupt_receives`]) may have
 /// passed already.
 ///
 /// A receive that finds no caller queued publishes the server in its CPU's

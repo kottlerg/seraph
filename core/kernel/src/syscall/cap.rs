@@ -981,7 +981,8 @@ fn end_self_delete(
 /// Idempotent: deleting a Null slot returns success. Whoever freed it can still
 /// be releasing its reference, so the call returns only when the releases then
 /// under way are over: no mapping or binding made through a deleted capability is
-/// left, whoever freed the slot.
+/// left, whoever freed the slot, unless a move or a message emptied it, which took
+/// the capability and what was made through it on to its destination.
 ///
 /// The delete of the caller's own last capability to a `CSpace` or an address
 /// space tears the object down, for a time whoever filled it chose, and ends its

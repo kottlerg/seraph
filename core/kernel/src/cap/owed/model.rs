@@ -21,7 +21,8 @@
 //!
 //! The checked properties: when a revoke answers 0, no mapping and no receive made
 //! through a capability below its own is left, and when a delete does, none made
-//! through its capability; what is done while the count is raised is never a wake
+//! through its capability, but for the mapping of one that a move took on to
+//! another slot, which lives on there; what is done while the count is raised is never a wake
 //! or the release of what its freer made itself; no cut and no release of a device
 //! capability is left to do with the count not raised; an endpoint counts the
 //! slots that are open to a receive; and no state but a final one has no step.

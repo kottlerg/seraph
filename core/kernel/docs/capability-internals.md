@@ -1887,6 +1887,9 @@ wait is at most the rest of one batch's counted part on each other CPU.
 
 **What the first invariant leaves out.**
 
+- A delete that finds its slot emptied by a move or a message answers 0, and the capability is not
+  gone: it is at the destination, with the mappings and bindings made through it, where a revoke
+  above it reaches it. The receives made through the old slot have ended.
 - A syscall that holds the object pinned, a map or a bind under way among them, lets it go when it
   ends, and the mappings and bindings go then.
 - A thread whose receive another CPU ended can still be being woken. It returns `Interrupted` or

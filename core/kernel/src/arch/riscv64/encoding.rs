@@ -415,8 +415,11 @@ const KEPT_BY_PROTECT: u64 = PTE_PBMT_MASK | PTE_GRANT_WRITE | PTE_GRANT_EXECUTE
 /// capability carried.
 pub(super) fn protected_leaf(prior: u64, new: u64) -> Result<u64, PagingError>
 {
-    let grant = user_leaf_grant(prior);
-    if (new & PTE_WRITE != 0 && !grant.writable) || (new & PTE_EXECUTE != 0 && !grant.executable)
+    let asked = LeafGrant {
+        writable: new & PTE_WRITE != 0,
+        executable: new & PTE_EXECUTE != 0,
+    };
+    if !user_leaf_grant(prior).admits(asked)
     {
         return Err(PagingError::NotGranted);
     }

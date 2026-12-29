@@ -33,7 +33,7 @@
 //!   The `SeqCst` fence between revoking a victim's tag and reading its
 //!   active-CPU mask is the eviction-side half of the Dekker exclusion with
 //!   `activate`.
-//! - `AddressSpace::shootdown_remote`: a revoked tag the request carries is
+//! - `Edited::invalidate` of `AddressSpace`: a revoked tag the request carries is
 //!   harmless, because eviction needs the space inactive everywhere (proof:
 //!   core/kernel/docs/memory-internals.md § SMP TLB Shootdown).
 //!

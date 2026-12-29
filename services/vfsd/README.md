@@ -38,6 +38,7 @@ vfsd/
 │   │                        # UNMOUNT and GET_SWAP_PARTITION handlers
 │   ├── deadline.rs          # The bound on what one request waits for fs drivers
 │   ├── driver.rs            # Spawning and tearing down fatfs driver instances
+│   ├── endpoint.rs          # The two halves of a driver's endpoint, and the reaper that ends them
 │   ├── fallthrough.rs       # Requests on the synthetic tree the root filesystem answers
 │   ├── grants.rs            # Granting a partition to a mount and cutting a grant off
 │   ├── headroom.rs          # vfsd's own `CSpace` held above a low-water mark of slots
@@ -143,11 +144,12 @@ vfsd/
   structural — `/system/services/fs/fatfs` is unreachable until root mounts,
   so spawning the fatfs that brings the root online cannot be moved
   elsewhere. vfsd supplies each driver with a partition-scoped block
-  device endpoint, the partition cap of a grant whose grant cap vfsd keeps, and the
-  receive side of its own service endpoint (see
+  device endpoint, the partition cap of a grant whose grant cap vfsd keeps, and
+  two caps on its own service endpoint, one to receive on and one to mint
+  on (see
   [`services/fs/docs/fs-driver-protocol.md`](../fs/docs/fs-driver-protocol.md#bootstrap-caps)).
-  Each mount keeps a record of its driver: the service endpoint, the
-  process handle, a death queue the driver's exit or fault posts to,
+  Each mount keeps a record of its driver: the two halves of its service
+  endpoint, the process handle, a death queue the driver's exit or fault posts to,
   and the grant cap of its partition (see
   [`docs/namespace-composition.md`](docs/namespace-composition.md#mount-record)),
   from which an unmount tears the driver down. Each driver's `argv[0]`

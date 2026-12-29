@@ -777,13 +777,18 @@ fn route_word(id: u32) -> Option<(&'static AtomicU64, u64, u32)>
     Some((route_words().get(id as usize)?, base, source))
 }
 
-/// The CPU and identity a new source takes: the next CPU in turn with a free
-/// identity (`irq::next_target_cpu`) and that CPU's lowest free identity, whose
-/// row entry is then set to `slot`. `None` when no CPU has a free identity.
+/// The CPU and identity a new source takes: a CPU with a free identity, the boot
+/// CPU first for a line (`irq::line_target_cpu`) and the next in turn for a
+/// message target (`irq::next_target_cpu`), and that CPU's lowest free identity,
+/// whose row entry is then set to `slot`. `None` when no CPU has a free identity.
 fn take_identity(slot: Slot) -> Option<crate::irq::Target>
 {
     let has_free = |cpu: usize| eid_row(cpu).and_then(lowest_free_eid).is_some();
-    let cpu = crate::irq::next_target_cpu(has_free)?;
+    let cpu = match slot
+    {
+        Slot::Line(_) => crate::irq::line_target_cpu(has_free),
+        Slot::Free | Slot::Unbound | Slot::Bound(_) => crate::irq::next_target_cpu(has_free),
+    }?;
     let row = eid_row(cpu)?;
     let eid = lowest_free_eid(row)?;
     row.get(eid as usize)?.store(slot);
@@ -817,9 +822,9 @@ fn release_identity(target: crate::irq::Target)
 }
 
 /// Route interrupt id `id`, leaving its source disabled: pick its target CPU
-/// (the next in turn with a free identity, `irq::next_target_cpu`), take that
-/// CPU's lowest free identity, and program the source's mode, in the domain
-/// that implements it, from the `SYS_IRQ_REGISTER` word `mode` and its target.
+/// (the boot CPU, or another when that has no free identity,
+/// `irq::line_target_cpu`), take that CPU's lowest free identity, and program
+/// the source's mode, in the domain that implements it, from the `SYS_IRQ_REGISTER` word `mode` and its target.
 /// Unmasking ([`unmask`]) enables it. Returns the CPU and identity.
 ///
 /// # Errors

@@ -14,6 +14,8 @@
 //! - `code_stub.rs` — machine-code stub encoders for `unit::retype`
 //! - `user_controls.rs` — the instructions U-mode is denied, for
 //!   `integration::user_mode_controls`
+//! - `sleep.rs` — the authority over the system sleep and whether the firmware
+//!   offers one, for `unit::system_sleep`
 //! - `varstore.rs` — where the firmware variable store's flash lies and how it
 //!   is programmed, for `integration::varstore_isolation`
 //!
@@ -46,6 +48,7 @@ mod sbi_gating;
 mod sbi_shutdown;
 pub mod serial;
 mod single_step;
+pub mod sleep;
 pub mod user_controls;
 pub mod varstore;
 mod vstart;

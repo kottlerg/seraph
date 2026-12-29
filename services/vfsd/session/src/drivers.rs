@@ -12,7 +12,7 @@
 //! a relay to the root filesystem, an anchor) does so on an endpoint vfsd
 //! makes for that session and that driver instance, the first time the
 //! session reaches it, and hands the driver; the driver mints every cap of the
-//! session on it, so the session's end, which revokes it, ends them all. A
+//! session on it, so the session's end, which ends it, ends them all. A
 //! session's row is taken by [`Drivers::start`] when the session opens and
 //! freed by [`Drivers::end`] when it ends, and nothing else takes it, so no
 //! request served for a session that ended meanwhile reaches the row of the
@@ -22,14 +22,14 @@
 //! makes it *live* or [`Drivers::abandon`] frees it, and live until the
 //! session ends ([`Drivers::end`]) or the driver instance does
 //! ([`Drivers::instance_gone`]). Both of those take every live entry out,
-//! for the caller to revoke, and free every making one, so the finish of an
+//! for the caller to end, and free every making one, so the finish of an
 //! endpoint made across a session's end or a driver's death fails and hands
 //! its caps back: no endpoint of an ended session or a dead instance is ever
 //! served.
 //!
 //! Each row also holds the session's run (`R`): the pages, charged to the
 //! session, that its endpoints are retyped from, taken at its first reach of
-//! a driver and given back at its end.
+//! a driver and given back once the last of them is gone.
 //!
 //! Makings are independent of each other: one caller makes a session's
 //! endpoint to one instance, and one its run, while others make other
@@ -357,7 +357,7 @@ impl<C, R> Drivers<C, R>
     }
 
     /// Driver instance `instance` is gone: every session's live endpoint to
-    /// it taken out and handed to `each`, to revoke, and every making one
+    /// it taken out and handed to `each`, to end, and every making one
     /// freed.
     pub fn instance_gone(&mut self, instance: u64, mut each: impl FnMut(C))
     {
@@ -375,7 +375,8 @@ impl<C, R> Drivers<C, R>
 
     /// Session `session` ended: each of its live endpoints taken out and
     /// handed to `each`, to end, and every making entry freed. Returns its
-    /// run, for the caller to give back once the endpoints are gone.
+    /// run, for the caller to let go of: it is given back once the endpoints
+    /// retyped from it are gone.
     pub fn end(&mut self, session: SessionId, each: impl FnMut(C)) -> Option<R>
     {
         self.end_row(usize::from(session.slot), session, each)

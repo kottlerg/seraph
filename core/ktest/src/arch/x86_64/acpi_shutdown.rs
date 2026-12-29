@@ -36,6 +36,14 @@ const FADT_OFF_X_DSDT: usize = 140;
 /// One past the last FADT byte read: the end of `X_DSDT`.
 const FADT_END: usize = FADT_OFF_X_DSDT + 8;
 
+/// The port of the sleep control register, `PM1a_CNT_BLK`, or `None` when the
+/// FADT is not found or names none.
+pub fn pm1a_control(info: &InitInfo) -> Option<u16>
+{
+    let (port, _) = locate_fadt_fields(info)?;
+    (port != 0).then_some(port)
+}
+
 /// Attempt ACPI S5 shutdown. Does not return on success.
 ///
 /// On failure (missing caps, unparseable tables), logs a warning and returns

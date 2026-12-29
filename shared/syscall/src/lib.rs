@@ -62,7 +62,7 @@ use syscall_abi::{
     SYS_KERNEL_LOG_READ, SYS_MEM_MAP, SYS_MEM_PROTECT, SYS_MEM_UNMAP, SYS_MEMORY_COPY,
     SYS_MEMORY_MERGE, SYS_MEMORY_SPLIT, SYS_MEMORY_WRITE, SYS_MEMORY_ZERO, SYS_MMIO_MAP,
     SYS_NOTIFICATION_SEND, SYS_NOTIFICATION_WAIT, SYS_PMU_BIND, SYS_PMU_CONFIGURE, SYS_POOL_DONATE,
-    SYS_SBI_CALL, SYS_SYSTEM_INFO, SYS_THREAD_EXIT, SYS_THREAD_GET_FAULT_HANDLER,
+    SYS_SBI_CALL, SYS_SYSTEM_INFO, SYS_SYSTEM_SLEEP, SYS_THREAD_EXIT, SYS_THREAD_GET_FAULT_HANDLER,
     SYS_THREAD_LIST_PAGES, SYS_THREAD_POST_UPCALL, SYS_THREAD_READ_MEM, SYS_THREAD_READ_REGS,
     SYS_THREAD_SET_AFFINITY, SYS_THREAD_SET_FAULT_HANDLER, SYS_THREAD_SET_PRIORITY,
     SYS_THREAD_SET_RUN_LIMIT, SYS_THREAD_SLEEP, SYS_THREAD_START, SYS_THREAD_WRITE_MEM,
@@ -91,14 +91,15 @@ pub use syscall_abi::{
     RIGHTS_IOPORT_USE, RIGHTS_IRQ_MINT, RIGHTS_IRQ_NOTIFY, RIGHTS_KLOG_READ, RIGHTS_MEM_EXECUTE,
     RIGHTS_MEM_MAP, RIGHTS_MEM_MAP_RW, RIGHTS_MEM_MAP_RX, RIGHTS_MEM_PHYS, RIGHTS_MEM_RETYPE,
     RIGHTS_MEM_WRITE, RIGHTS_MMIO_MAP, RIGHTS_MMIO_WRITE, RIGHTS_NTF_NOTIFY, RIGHTS_NTF_WAIT,
-    RIGHTS_PMU_CONFIGURE, RIGHTS_SBI_BASE, RIGHTS_SBI_RESET, RIGHTS_THREAD, RIGHTS_THREAD_CONTROL,
-    RIGHTS_THREAD_OBSERVE, RIGHTS_THREAD_UPCALL, RIGHTS_WS_MODIFY, RIGHTS_WS_WAIT, WAIT_TRY_ONCE,
+    RIGHTS_PMU_CONFIGURE, RIGHTS_SBI_BASE, RIGHTS_SBI_RESET, RIGHTS_SBI_SUSPEND, RIGHTS_THREAD,
+    RIGHTS_THREAD_CONTROL, RIGHTS_THREAD_OBSERVE, RIGHTS_THREAD_UPCALL, RIGHTS_WS_MODIFY,
+    RIGHTS_WS_WAIT, WAIT_TRY_ONCE,
 };
 pub use syscall_abi::{
     EXT_REGS_RISCV64_F0_OFFSET, EXT_REGS_RISCV64_FCSR_OFFSET, EXT_REGS_RISCV64_V0_OFFSET,
     EXT_REGS_RISCV64_VCSR_OFFSET, EXT_REGS_RISCV64_VL_OFFSET, EXT_REGS_RISCV64_VSTART_OFFSET,
     EXT_REGS_RISCV64_VTYPE_OFFSET, EXT_REGS_X86_64_XCR0, MAX_PAGE_RUNS, PAGE_RUN_EXECUTE,
-    PAGE_RUN_NO_COPY, PAGE_RUN_READ, PAGE_RUN_WRITE, PageRun, kernel_log_records,
+    PAGE_RUN_NO_COPY, PAGE_RUN_READ, PAGE_RUN_WRITE, PageRun, kernel_log_records, sleep_operand,
 };
 
 // ── Raw syscall entry ─────────────────────────────────────────────────────────
@@ -3885,6 +3886,31 @@ pub fn sbi_call(
     let (ret, word) =
         unsafe { syscall6_ret2(SYS_SBI_CALL, sbi_cap, extension, function, a0, a1, a2) };
     syscall_abi::sbi_call_result(ret, word)
+}
+
+/// Enter the machine's sleep state on the authority of `authority`
+/// (`SYS_SYSTEM_SLEEP`), returning after the wake.
+///
+/// On x86-64 `authority` is an `IoPort` or `Mmio` capability that covers the
+/// sleep control register and `operand` is what [`sleep_operand`] packs; on
+/// RISC-V they are an `SbiControl` capability carrying [`RIGHTS_SBI_SUSPEND`]
+/// and 0. The kernel chooses the address it resumes at.
+///
+/// # Errors
+/// A negative `i64` error code when the machine did not sleep: `-16`
+/// (`Interrupted`) while a binding of an interrupt line owes an
+/// acknowledgement, so the caller lets its driver run and may try again;
+/// `NotSupported` on a platform with no way to sleep, while a bound line is
+/// on another CPU than the boot CPU, and at the entry itself, which has no
+/// resume path yet; and the refusals of the operand and the capability that
+/// `core/kernel/docs/syscalls.md` § `SYS_SYSTEM_SLEEP` lists.
+#[inline]
+pub fn system_sleep(authority: u64, operand: u64) -> Result<(), i64>
+{
+    // SAFETY: syscall6 issues the raw syscall; every argument is a plain u64,
+    // and the kernel reads and writes no user memory.
+    let ret = unsafe { syscall6(SYS_SYSTEM_SLEEP, authority, operand, 0, 0, 0, 0) };
+    if ret < 0 { Err(ret) } else { Ok(()) }
 }
 
 /// Sleep the calling thread for `ms` milliseconds.

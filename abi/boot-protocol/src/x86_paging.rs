@@ -143,11 +143,10 @@ impl PagingDepth
 
 /// Lowest VA bit the entries at translation level `level` index: the 12-bit
 /// page offset plus 9 bits per tier below `level`. Every supported level
-/// gives at most 48; a `level` past any paging depth saturates, and a shift
-/// by the result is then out of range as it would be unsaturated.
+/// gives at most 48, so neither operation wraps.
 const fn level_shift(level: usize) -> usize
 {
-    level.saturating_mul(9).saturating_add(12)
+    level.wrapping_mul(9).wrapping_add(12)
 }
 
 /// Page-table index of `va` at translation level `level`.

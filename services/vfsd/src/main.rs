@@ -25,6 +25,7 @@
 
 mod deadline;
 mod driver;
+mod endpoint;
 mod fallthrough;
 mod grants;
 mod headroom;
@@ -38,8 +39,8 @@ mod worker;
 mod worker_pool;
 
 use std::os::seraph::startup_info;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use ipc::fs_labels::UnmountReply;
 use ipc::gate::{Admitted, gate};
@@ -54,6 +55,7 @@ use root_backend::{Mount, VfsdRootBackend};
 use worker_pool::WorkerPool;
 
 use crate::deadline::{Deadline, FALLTHROUGH_TIMEOUT_MS};
+use crate::endpoint::Halves;
 use crate::partition::{BlockCalls, BlockFault, Unread};
 
 /// Number of threads that recv on the service endpoint. A concurrency knob
@@ -384,6 +386,14 @@ fn main() -> !
     };
     caps.bootstrap_ep = pool.bootstrap_ep();
 
+    // Every driver's end goes to the reaper, so none is started without it.
+    let Ok(reaper) = endpoint::start_reaper()
+    else
+    {
+        std::os::seraph::log!(emergency: "FATAL: reaper thread start failed");
+        setup_failed();
+    };
+
     // Watch the block class before the discovery, so a disk withdrawn after
     // it signals the watch thread (`watch::WatchSet`).
     let Some(watch) = watch::WatchSet::new(caps.block_class, ipc_buf)
@@ -473,6 +483,7 @@ fn main() -> !
         disks: Locked::new(disks),
         watch,
         pool,
+        reaper,
         boot_module_cap: Locked::new(boot_module_cap),
         namespace_ep,
         system_root_cap,
@@ -551,6 +562,9 @@ pub struct VfsdRuntime
     /// The wait set the watch thread waits on (`watch::WatchSet`).
     pub watch: watch::WatchSet,
     pub pool: WorkerPool,
+    /// What ends the endpoints the filesystem drivers serve ([`endpoint`]), on
+    /// a thread of its own.
+    pub reaper: Arc<endpoint::Reaper>,
     /// Boot-module fatfs cap consumed (and zeroed) by the very first MOUNT.
     /// Locked because that MOUNT may land on any handler thread.
     pub boot_module_cap: Locked<u64>,
@@ -1496,7 +1510,7 @@ fn handle_unmount_request(
 const FS_UNMOUNT_TIMEOUT_MS: u32 = 5000;
 
 /// Bound on the wait for a torn-down driver's death to post. A driver that
-/// answered `FS_UNMOUNT` exits at once, and one whose endpoint was revoked
+/// answered `FS_UNMOUNT` exits at once, and one whose receive cap was revoked
 /// exits on its next receive; `DESTROY_PROCESS` follows either way, so the
 /// bound limits only how long the unmount waits to log the exit reason.
 const DRIVER_DEATH_TIMEOUT_MS: u64 = 2000;
@@ -1547,7 +1561,7 @@ fn do_unmount(rt: &VfsdRuntime, ipc_buf: *mut u64, path: &[u8], force: Force) ->
         }
     };
 
-    match driver_unmount(mount.endpoint, force, ipc_buf)
+    match driver_unmount(mount.clients, force, ipc_buf)
     {
         DriverUnmount::Answered(UnmountReply::Busy(open)) if force == Force::No =>
         {
@@ -1596,7 +1610,7 @@ fn do_unmount(rt: &VfsdRuntime, ipc_buf: *mut u64, path: &[u8], force: Force) ->
 fn force_unmount(rt: &VfsdRuntime, node: NodeId, mount: &Mount, ipc_buf: *mut u64)
 {
     if !matches!(
-        driver_unmount(mount.endpoint, Force::Yes, ipc_buf),
+        driver_unmount(mount.clients, Force::Yes, ipc_buf),
         DriverUnmount::Answered(UnmountReply::Done)
     )
     {
@@ -1632,10 +1646,11 @@ enum DriverUnmount
 }
 
 /// Send `FS_UNMOUNT` (with `fs_labels::UNMOUNT_FORCE` on [`Force::Yes`])
-/// to the driver behind `endpoint`, on a SEND derived for the call.
-fn driver_unmount(endpoint: u64, force: Force, ipc_buf: *mut u64) -> DriverUnmount
+/// to the driver whose service endpoint's clients' half is `clients`, on a SEND
+/// derived for the call.
+fn driver_unmount(clients: u64, force: Force, ipc_buf: *mut u64) -> DriverUnmount
 {
-    let Ok(send) = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND)
+    let Ok(send) = syscall::cap_derive(clients, syscall::RIGHTS_EP_SEND)
     else
     {
         std::os::seraph::log!(warn: "unmount: driver SEND cap derive failed");
@@ -1682,8 +1697,8 @@ pub(crate) fn place_of(mount: &Mount) -> grant::Place
 /// Tear down the driver of a mount whose unmount began: cut off its
 /// partition grant ([`grants::end`]), so it reaches the disk no more,
 /// its block regions included, a failed cut-off keeping the partition from
-/// the next mount; revoke its service
-/// endpoint ([`driver::teardown_driver`]), which invalidates every cap a
+/// the next mount; end its service
+/// endpoint ([`driver::teardown_driver`]), and with it every cap a
 /// client holds on the mount, and then end every session's endpoint to it
 /// ([`sessions::instance_gone`]); wait, bounded, for its death to post; then
 /// destroy its process ([`destroy_driver`]), which a driver that did not
@@ -1691,7 +1706,7 @@ pub(crate) fn place_of(mount: &Mount) -> grant::Place
 fn teardown_mount(rt: &VfsdRuntime, mount: &Mount, ipc_buf: *mut u64)
 {
     grants::end(rt, place_of(mount), mount.grant, ipc_buf);
-    driver::teardown_driver(mount.endpoint);
+    driver::teardown_driver(rt, Halves::of(mount));
     sessions::instance_gone(rt, mount.instance);
     match syscall::event_recv_timeout(mount.death_queue, DRIVER_DEATH_TIMEOUT_MS)
     {
@@ -1707,13 +1722,13 @@ fn teardown_mount(rt: &VfsdRuntime, mount: &Mount, ipc_buf: *mut u64)
 }
 
 /// Tear down the driver of a mount whose removal began after its death:
-/// cut off its partition grant, revoke its service endpoint and end every
+/// cut off its partition grant, end its service endpoint and every
 /// session's endpoint to it, as [`teardown_mount`] does, and destroy what
 /// is left of its process; its death has posted, so nothing is waited for.
 fn teardown_dead_mount(rt: &VfsdRuntime, mount: &Mount, ipc_buf: *mut u64)
 {
     grants::end(rt, place_of(mount), mount.grant, ipc_buf);
-    driver::teardown_driver(mount.endpoint);
+    driver::teardown_driver(rt, Halves::of(mount));
     sessions::instance_gone(rt, mount.instance);
     destroy_driver(mount, ipc_buf);
 }
@@ -1991,13 +2006,11 @@ fn do_mount_internal(
     // The root mount's driver is a reserve node: every binary a reserve
     // service's restart reads goes through it (namespace-composition.md).
     let Some(fatfs) = driver::spawn_fatfs_driver(
-        &rt.caps,
-        &rt.pool,
+        rt,
         path,
         driver::Membership::of_mount(path),
         granted.partition,
         module_cap_for_spawn,
-        rt.system_root_cap,
         ipc_buf,
     )
     else
@@ -2016,9 +2029,9 @@ fn do_mount_internal(
     // The MOUNT caller receives a full-rights badged SEND on this
     // mount's root (the mounter holds full authority over the mount it
     // requested); internal/auto callers drop it. Revocation is
-    // destroy-the-fs-driver: `cap_revoke` on the driver's namespace
-    // endpoint cascades through the kernel derivation graph and
-    // invalidates every cap ever derived from it — the namespace-model
+    // destroy-the-fs-driver: the end of the driver's service endpoint
+    // revokes the half every client's cap on it derives from
+    // (`endpoint`) — the namespace-model
     // `kill the server` shape (see `docs/namespace-model.md`
     // § Revocation). Per-cap revocation is not supported by this scheme.
     let root_badge = namespace_protocol::pack(
@@ -2035,7 +2048,7 @@ fn do_mount_internal(
     //     the caller's own rights (`NodeRequest::relay`), so a full-rights
     //     badge here cannot over-grant; `driver_ep` is
     //     not retained, and is deleted once the badged caps exist (they
-    //     stay derived from `fatfs.endpoint`).
+    //     stay derived from `fatfs.endpoint.clients`).
     //   - Terminal mount (`/esp`, `/data/owners`, …): the *unbadged* driver
     //     endpoint itself. Every `NS_LOOKUP` crossing the mount mints a
     //     freshly-attenuated badged SEND from it (the
@@ -2050,7 +2063,7 @@ fn do_mount_internal(
         else
         {
             std::os::seraph::log!(warn: "mount: root fall-through cap derive failed");
-            // Revoking the endpoint also invalidates `caller_root_cap`.
+            // The end of the endpoint also ends `caller_root_cap`.
             discard_driver(rt, &fatfs, place, granted.grant, ipc_buf);
             return Err(ipc::vfsd_errors::IO_ERROR);
         };
@@ -2068,7 +2081,8 @@ fn do_mount_internal(
         let mut backend = rt.root_backend.lock();
         let mount = Mount {
             cap: install_cap,
-            endpoint: fatfs.endpoint,
+            receive: fatfs.endpoint.receive,
+            clients: fatfs.endpoint.clients,
             process: fatfs.process,
             death_queue: fatfs.death_queue,
             grant: granted.grant,
@@ -2103,8 +2117,8 @@ fn do_mount_internal(
         // room for a mount or for this path's nodes since the checks before the
         // spawn, or the tree could not grow, or the watch set refused the death
         // queue. The tree is as it was, and the driver goes with its grant.
-        // Revoking the endpoint invalidates `install_cap` and
-        // `caller_root_cap` (both derive from it).
+        // The end of the endpoint ends `install_cap` and `caller_root_cap`,
+        // which derive from its clients' half.
         std::os::seraph::log!(warn: "mount: synthetic-root install failed");
         discard_driver(rt, &fatfs, place, granted.grant, ipc_buf);
         return Err(ipc::vfsd_errors::TABLE_FULL);
@@ -2116,7 +2130,7 @@ fn do_mount_internal(
         // so the unbadged SEND_GRANT has no further use.
         log_cap_delete("root mount driver_ep", driver_ep);
     }
-    // The mount record now holds `fatfs.endpoint`, the process handle, the
+    // The mount record now holds `fatfs.endpoint`'s halves, the process handle, the
     // death queue and the grant cap for the life of the mount.
 
     // The claims of a disk found removed may have passed this mount before
@@ -2135,8 +2149,8 @@ fn do_mount_internal(
 /// Release what a mount transaction holds once it fails after its driver
 /// started, or a restart whose new driver took no place in the tree: the
 /// partition grant is cut off ([`grants::end`]),
-/// cutting the driver off its partition; the driver's service endpoint is revoked
-/// ([`driver::teardown_driver`]), invalidating every cap minted from it; and
+/// cutting the driver off its partition; the driver's service endpoint is ended
+/// ([`driver::teardown_driver`]), and with it every cap minted on it; and
 /// its process is destroyed ([`driver::end_child`]), since nothing else ends a
 /// driver that does not exit by itself, and its death queue deleted.
 pub(crate) fn discard_driver(
@@ -2148,7 +2162,7 @@ pub(crate) fn discard_driver(
 )
 {
     grants::end(rt, place, grant, ipc_buf);
-    driver::teardown_driver(fatfs.endpoint);
+    driver::teardown_driver(rt, fatfs.endpoint);
     driver::end_child(fatfs.process, ipc_buf);
     log_cap_delete("driver death queue", fatfs.death_queue);
 }

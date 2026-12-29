@@ -66,6 +66,7 @@ core/kernel/
 │   │   │   ├── speculation.rs  # Bound mask (cmp/sbb), opaque identity, enumeration, controls
 │   │   │   ├── mitigation.rs   # Transient-execution controls: selection, MSRs, thunks; host-tested
 │   │   │   ├── shadow_stack.rs # CET supervisor shadow stacks: decision, tokens, pages, enable
+│   │   │   ├── sleep.rs        # Sleep registers, the capability over them, the sleep's entry
 │   │   │   └── vulnerability.rs # Transient-execution table (CPUID, ARCH_CAPABILITIES); host-tested
 │   │   └── riscv64/            # RISC-V implementation
 │   │       ├── mod.rs
@@ -89,6 +90,7 @@ core/kernel/
 │   │       ├── console.rs      # Early serial (ns16550 MMIO UART) output
 │   │       ├── entropy.rs      # Zkr seed CSR hardware RNG; cycle counter for jitter
 │   │       ├── shadow_stack.rs # Zicfiss supervisor shadow stacks: decision, pages, enable
+│   │       ├── sleep.rs        # SBI System Suspend: probe, right, the sleep's entry
 │   │       └── speculation.rs  # Bound mask (sltu/neg), opaque identity, no-op enumeration
 │   ├── mm/                     # Memory management subsystem
 │   │   ├── mod.rs
@@ -96,7 +98,10 @@ core/kernel/
 │   │   ├── direct_map.rs       # Lock-free edits of single direct-map pages; the 2 MiB split
 │   │   ├── frame_map.rs        # Per-frame user-mapping counts (the retype/map boundary)
 │   │   ├── icache.rs           # Instruction-fetch sync for user code written through data paths
-│   │   ├── page_table.rs       # The page-table algorithm, over an entry format
+│   │   ├── page_table/         # The page-table algorithm, over an entry format
+│   │   │   ├── mod.rs          # The walk, the entry format's contract, the tables' operations
+│   │   │   ├── edit.rs         # The one path that changes a live user space's tables
+│   │   │   └── tree.rs         # Host tests' page-table tree
 │   │   ├── paging.rs           # Phase 3 kernel page tables and the direct physical map
 │   │   ├── address_space.rs    # Virtual address space objects and lifecycle
 │   │   ├── init.rs             # Boot memory-map parsing; seeds the buddy allocator
@@ -176,6 +181,7 @@ core/kernel/
 │       ├── mem.rs              # Memory syscall implementations
 │       ├── pmu.rs              # SYS_PMU_CONFIGURE, SYS_PMU_BIND
 │       ├── sbi.rs              # SYS_SBI_CALL (riscv64)
+│       ├── sleep.rs            # SYS_SYSTEM_SLEEP: the order of its checks
 │       ├── sysinfo.rs          # SYS_SYSTEM_INFO
 │       └── thread.rs           # Thread lifecycle and control syscalls
 └── docs/

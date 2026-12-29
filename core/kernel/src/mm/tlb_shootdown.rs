@@ -56,13 +56,6 @@ use core::sync::atomic::{AtomicPtr, AtomicU16, AtomicU64, Ordering};
 
 use crate::cpu_mask::{AtomicCpuMask, MaskSource};
 
-/// Largest span (in 4 KiB pages) invalidated per-page rather than by full
-/// flush. Each per-VA invalidation walks the TLB's tags, while a full flush
-/// costs one refill of the CPU's working set — above a few dozen pages the
-/// refill is cheaper (Linux's x86 `tlb_single_page_flush_ceiling` analogue
-/// is 33). Callers with larger spans use the full-flush sentinel.
-pub const RANGE_FLUSH_CEILING_PAGES: usize = 32;
-
 /// Per-CPU TLB shootdown request slot.
 ///
 /// Written only by its owning CPU (the initiator); other CPUs only clear their
@@ -407,7 +400,8 @@ pub unsafe fn shootdown(root_phys: u64, targets: &MaskSource<'_>, virt: u64, tag
 ///   is ignored on that path.
 /// - `pages` must be at least 1 and small enough that the per-page handler
 ///   loop stays cheap — callers cap ranges at
-///   [`RANGE_FLUSH_CEILING_PAGES`] and use the full-flush sentinel above it.
+///   `RANGE_FLUSH_CEILING_PAGES` (`mm::page_table::edit`) and use the
+///   full-flush sentinel above it.
 /// - `targets` must name only boot CPU indices; the current CPU and those that are
 ///   not online are left out of them here.
 /// - `tag` is the hardware address-space tag (PCID / ASID) to invalidate, or `0`

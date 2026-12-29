@@ -433,7 +433,10 @@ A capability to a wait set (see
 
 A capability to a contiguous range of x86 I/O port numbers. Rights:
 - **Use** — may bind this port range to a thread, allowing that thread to execute
-  `in`/`out` instructions for those ports without a syscall
+  `in`/`out` instructions for those ports without a syscall. A range that covers the sleep control
+  register also authorises a system sleep (`SYS_SYSTEM_SLEEP`), as an Mmio capability with Map and
+  Write does where that register is in memory: its holder can already end the machine by writing
+  the register ([power-management.md](power-management.md) § Authority)
 
 The kernel mints one root IoPort capability over the full 64K port space at boot (x86-64 only);
 IoPort capabilities are not creatable at runtime. Init keeps the root and hands devmgr a full-rights
@@ -476,6 +479,10 @@ own right:
 - **Reset** — forward System Reset (SRST).
 - **Base** — forward the read-only Base extension (version / extension probe).
 
+A further right forwards nothing:
+- **Suspend** — put the machine to sleep with `SYS_SYSTEM_SLEEP`, whose resume address the kernel
+  chooses ([power-management.md](power-management.md) § The Sleep Entry).
+
 `SYS_SBI_CALL` maps the requested extension ID to the right it requires and
 rejects the call with `InsufficientRights` unless the cap carries that right.
 
@@ -512,11 +519,11 @@ and the Debug Console (DBCN), since their arguments name physical addresses: a S
 the address at which the hart resumes in S-mode with translation off, so its caller would choose the
 code the kernel's privilege runs, and the Debug Console's buffer functions name the address the
 firmware reads or writes with S-mode access, so its caller would read or write any memory the kernel
-can. No path suspends the system today; the design is a sleep entry the kernel owns, which saves its
-own state and resumes at its own address, under a `Suspend` right that no forwarded call takes
-(design intent; not yet implemented; [power-management.md](power-management.md) § The Sleep Entry).
-Bits 1, 2, 4 and 5 of the `SbiControl` rights space are reserved, and no right takes them until that
-one does. Admitting a further function adds one row to the kernel's floor (`sbi_floor` in
+can. The `Suspend` right does not change that: it admits no System Suspend here, only the call that
+names no address (`SYS_SYSTEM_SLEEP`, which until a resume path exists refuses at the entry;
+[power-management.md](power-management.md) § Implementation Status). Bits 2, 4 and 5 of the
+`SbiControl` rights space are reserved, and no right takes them. Admitting a further function adds
+one row to the kernel's floor (`sbi_floor` in
 [core/kernel/src/syscall/sbi.rs](../core/kernel/src/syscall/sbi.rs)), reviewed against the contract
 of the kernel's firmware-call wrapper, with its host test and its row in the table above; a function
 of a further extension also adds one `SbiControl` right.
@@ -533,8 +540,10 @@ reap is unforwardable until the next boot: the cap stays in init's CSpace and is
 reap frees that CSpace (see [process-lifecycle.md § Init reap](process-lifecycle.md#init-reap)).
 This, not a kernel wall, is what bounds the live extension set.** init transfers a cap narrowed to
 **Reset** to devmgr, the steady-state holder of platform firmware authority (it sits alongside the
-ACPI / MMIO / IRQ resources devmgr already brokers). The remaining right, **Base**, is needed by no
-current service, is carried into no surviving cap, and is unreachable after init's reap. devmgr
+ACPI / MMIO / IRQ resources devmgr already brokers). The remaining rights are carried into no
+surviving cap and are unreachable after init's reap: **Base** is needed by no current service, and
+**Suspend** by none until pwrmgr asks for a sleep
+([#1941](https://github.com/kottlerg/seraph/issues/1941)). devmgr
 serves pwrmgr a **Reset** derivation of its cap (system reset / reboot), gated on the
 `SHUTDOWN_DEVICE_AUTHORITY` badge bit that only pwrmgr's seed-only `devmgr.shutdown` cap carries.
 See [services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md).
@@ -791,8 +800,8 @@ pattern, whose implementation status it states): sessiond holds the original of 
 server profile's declared endpoints across the profile's sessions, or, for a profile that
 renews them, from one restart to the next, revoking every SEND derived from the one it
 replaces, and of each session's
-vfsd and logd endpoints for the session's life, and vfsd the original of each fs driver's
-endpoint for a session. Every other
+vfsd and logd endpoints for the session's life, and vfsd the receive half and the clients' half
+of each fs driver's endpoint for a session, minting from the second. Every other
 client receives a badged cap whose badge value is chosen by the trusted minter —
 the client cannot subsequently re-badgeize it because of the set-once rule above.
 
@@ -1026,7 +1035,12 @@ wherever the capability went:
   holds one, and every capability minted from it in every CSpace (§ Revocation), and tells the
   server, which takes the receive side, outside the parent's subtree and so still live, out of its
   wait set and frees its records of the session. No revoke waits on the server. The creator then
-  deletes the original.
+  deletes the original. How long a revoke takes that reaches the clients' capabilities is their
+  choice, so vfsd, which serves every session, makes none on a thread that serves a request: it
+  splits the original of an endpoint to a filesystem driver into a receive capability and the
+  parent, deletes it, revokes the first once it has told the driver, which stops the driver, and
+  leaves the parent's revoke to a thread of its own
+  ([namespace-composition.md](../services/vfsd/docs/namespace-composition.md) § Revocation).
 - A kernel object the server creates for the session, such as an endpoint it serves the session on
   or a notification of a pipe, is in the same revoke's reach when the server creates it anchored
   under the session's SEND (§ Object Creation), its own wait set holding it or not, since a wait-set
@@ -1038,7 +1052,7 @@ wherever the capability went:
   session that keeps its records (the default), and logd, whose log capabilities name only their
   session's record, which the creator hands the new instance with the receive side. A server whose
   state its restart loses (a filesystem driver) is restarted revoke and re-resolve: the creator
-  revokes the original, so every capability minted for the session fails closed, and makes a fresh
+  ends the endpoint, so every capability minted for the session fails closed, and makes a fresh
   endpoint for the new instance when the session next reaches it ([storage.md](storage.md) § Failure
   and Revocation Invariants).
 

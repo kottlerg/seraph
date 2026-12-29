@@ -352,8 +352,8 @@ pub fn sys_irq_msg_alloc(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 /// arg1 = the line's mode (`IRQ_MODE_LEVEL`, `IRQ_MODE_ACTIVE_LOW`; 0 is
 ///        edge-triggered, active-high).
 ///
-/// A line not routed is routed in the mode, masked, to the next CPU in turn
-/// with a free delivery slot: on `x86_64` the GSI is given a device IDT vector
+/// A line not routed is routed in the mode, masked, to the boot CPU, or to the
+/// next CPU in turn with a free delivery slot when the boot CPU has none: on `x86_64` the GSI is given a device IDT vector
 /// and its I/O APIC redirection entry is programmed, in the compatibility
 /// format or, with interrupt remapping on (`SYS_IRQ_REMAP`), the remappable
 /// one naming the vector's handle; on RISC-V the APLIC domain's source for the id is given a
@@ -663,7 +663,7 @@ pub fn sys_mmio_map(tf: UserFrame) -> Result<super::Progress, SyscallError>
     unsafe { mmio.record_mapping(aso_raw, virt_base, new_spill) }?;
 
     // Map the pages from `offset_pages` on, in the 2 MiB pieces of
-    // `long_call::in_pieces`, each one `LeafPiece`, so that the leaves a piece
+    // `long_call::in_pieces`, each one `Edit`, so that the leaves a piece
     // replaces cost one remote invalidation; no lock is held between two
     // pages.
     // SAFETY: as_ptr is the AddressSpace of the AddressSpaceObject `as_slot`
@@ -686,8 +686,7 @@ pub fn sys_mmio_map(tf: UserFrame) -> Result<super::Progress, SyscallError>
             // SAFETY: aso wraps aspace, both resolved from the same
             // capability; the piece is page-aligned in the user range
             // (validated above); no lock is held.
-            let mut piece =
-                unsafe { crate::mm::address_space::LeafPiece::begin(aspace, aso, va, pages) };
+            let mut piece = unsafe { crate::mm::page_table::Edit::piece(aspace, aso, va, pages) };
             for i in 0..pages as u64
             {
                 let offset = i.wrapping_mul(PAGE_BYTES);
@@ -695,7 +694,7 @@ pub fn sys_mmio_map(tf: UserFrame) -> Result<super::Progress, SyscallError>
                 // frame is a 4 KiB-aligned frame of a kernel-provisioned Mmio
                 // boot object.
                 unsafe {
-                    piece.map_page(
+                    piece.map(
                         va.wrapping_add(offset),
                         phys_base.wrapping_add(offset),
                         page_flags,

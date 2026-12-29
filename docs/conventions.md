@@ -618,11 +618,12 @@ gives the PR-level linear view.
   runs that section owes, with their `--runs` count and the head they ran at, and the account
   that section requires of each measurement whose verdict is not `ok`.
 - Every PR body whose diff adds a proof harness or changes one's body, bounds or `kani::any`
-  sizes MUST report, in its `## Validation` section, the local sizing run of each such harness
-  that [testing.md](testing.md#bounded-verification) § Bounded verification owes: its
-  verification time, the peak resident memory of the run, its unwind bounds, and the head it
-  ran at. That run is the PR's proof of the harness: no CI run of a pull request proves one
-  (§ CI Gating).
+  sizes, or its property, as `cargo xtask cells` lists them (`==> local proof runs owed`), MUST
+  report, in its `## Validation` section, the local sizing run of each such harness that
+  [testing.md](testing.md#bounded-verification) § Bounded verification owes: its verification
+  time, the peak resident memory of the run, its unwind bounds, and the head it ran at. That
+  run is the PR's proof of the harness: no CI run of a pull request proves one (§ CI Gating).
+  `cargo xtask pr-check` fails when the section does not name such a harness.
 - Every PR body whose change owes local fuzz runs, as `cargo xtask cells` lists them
   (`==> local fuzz runs owed`, [testing.md](testing.md#fuzzing) § Fuzzing), MUST report in its
   `## Validation` section each owed target's run at the default count (`cargo xtask fuzz <target>`),
@@ -714,26 +715,30 @@ the pull request merged into the batch while that run went on, the cell is prove
 fix the batch rule admits. When no such commit is found, or the runs cannot
 be read, every cell is owed.
 
-`host-tests` runs on every change. No pull request's run and no push run of `master` holds a Kani
-or a fuzz job: the bounded proofs and the fuzz tier run in `kani-fuzz.yml`, on every push to
-`master` and on a manual dispatch, and gate no merge, so the length of a proof or a
-fuzz run holds no merge. A newer push to `master` cancels an older
-push's run of it, so at most one runs, of the newest tip, and it proves and fuzzes every merge below
-that tip; a dispatched run is never cancelled. Its jobs run at most four side by
-side, so a run leaves the repository's other runners to the `build-test` runs that gate. No check
-of it enters a pull request's check rollup, and the merge gate reads `build-test`'s run of
-`master`'s tip alone (`cargo xtask pr-check --gate`), so a `kani-fuzz` run that is pending or
-failed at the tip holds no merge. There is no scheduled CI run in the project.
+`host-tests` runs on every change. No pull request's run and no push run of `master` holds a Kani or
+a fuzz job: the bounded proofs and the fuzz tier run in `kani-fuzz.yml`, on every push to `master`
+and on a manual dispatch, and gate no merge, so the length of a proof or a fuzz run holds no merge.
+One run of a push runs at a time and none that started is cancelled, so each ends with a verdict:
+the run of a newer push waits for it, and a still newer push replaces the waiting run, which ends as
+cancelled, without a verdict. The run that starts next is thus of the newest tip, and proves and
+fuzzes every merge below it; a dispatched run neither waits nor is replaced. Its jobs run at most
+four side by side, so a run leaves the repository's other runners to the `build-test` runs that
+gate. No check of it enters a pull request's check rollup, and the merge gate admits a merge by
+`build-test`'s run of `master`'s tip alone (`cargo xtask pr-check --gate`), so a `kani-fuzz` run
+that is pending or failed at the tip holds no merge. The gate prints the newest `kani-fuzz` run of
+`master` that ended with a verdict, with the number of merges since its commit, and warns when it
+failed (`gate-proof-run`), so the defect is seen at the next merge. There is no scheduled CI run in
+the project.
 
 A pull request proves its own harnesses and fuzz targets locally instead: a harness its diff adds or
-changes, or whose property its change changes, by the local run § PR-body checklist discipline
-names, and a fuzz target its change reaches (the target, its seeds, or the code it fuzzes, as
-`cargo xtask cells` lists them) by a local run of that target at the default count
-(`cargo xtask fuzz <target>`), reported in the PR body's `## Validation` section with its outcome
-and head ([testing.md](testing.md#fuzzing) § Fuzzing). A proof or a parser defect a change brings
-in elsewhere shows on `kani-fuzz.yml`'s run of the merge, or of a newer tip. A failure of that run
-is a defect of `master`: it is recorded on the rolling Issue of the scope of the failing crate or
-target, or on an Issue of its own, and fixed before the release (§ Release Production).
+changes, or whose property its change changes, as `cargo xtask cells` lists them, by the local run
+§ PR-body checklist discipline names, and a fuzz target its change reaches (the target, its seeds,
+or the code it fuzzes, as `cargo xtask cells` lists them) by a local run of that target at the
+default count (`cargo xtask fuzz <target>`), reported in the PR body's `## Validation` section with
+its outcome and head ([testing.md](testing.md#fuzzing) § Fuzzing). A proof or a parser defect a
+change brings in elsewhere shows on `kani-fuzz.yml`'s run of the merge, or of a newer tip. A failure
+of that run is a defect of `master`: it is recorded on the rolling Issue of the scope of the failing
+crate or target, or on an Issue of its own, and fixed before the release (§ Release Production).
 
 An input of every proof is what can change a harness's verdict or what is stored as one: Cargo's
 configuration, the toolchain pin, the command that holds the Kani pin, the arguments Kani runs with
@@ -777,8 +782,9 @@ Producing a release for tag `v<X>.<Y>.<Z>`:
      known issue of the release;
    - the release host runs ([testing.md](testing.md#coverage-tiers) § Coverage tiers);
    - the fuzz campaign and the burn-in, dispatches of `fuzz.yml` and `burnin.yml`;
-   - the bounded proofs: the `kani-fuzz.yml` run of `master`'s newest tip, which each push starts
-     and which cancels the run of the push before it.
+   - the bounded proofs: the `kani-fuzz.yml` run of `master`'s newest tip, which each push starts.
+     It begins once an older push's run in progress has ended, so its result can take the time of
+     both.
 
    Each check's command or run, count, outcome and head go into
    `target/xtask/review/release-v<X>.<Y>.<Z>/host-runs.md`.
@@ -797,7 +803,7 @@ Producing a release for tag `v<X>.<Y>.<Z>`:
 4. **Rerun.** A failed check is run again alone, on a `master` commit that contains its fix. Every
    other result stands, across the fixes, the version bump and the release notes, except the
    proofs': the run that counts is that of the newest `master` commit the release PR contains. A
-   release PR whose commit had its run cancelled by a later push syncs with `master`.
+   release PR whose commit's run a later push replaced while it waited syncs with `master`.
 5. **Release PR.** It bumps `[workspace.package] version` in the root `Cargo.toml` to
    `<X>.<Y>.<Z>` and adds `docs/releases/v<X>.<Y>.<Z>.md`, from the draft the release review
    returned, with every known issue. The release review in `audit` mode runs on its head: the

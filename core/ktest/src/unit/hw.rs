@@ -547,31 +547,68 @@ pub fn isolate_irq_id(ctx: &TestContext, id: u32) -> Option<u64>
 
 /// Slots of one CPU's delivery space no architecture exceeds: an x86-64 CPU has
 /// 217 device vectors, a riscv64 hart's IMSIC file at most 2047 identities.
-/// `irq_msg_exhaustion_and_reuse` stops looking for the end past this many
-/// mints per CPU.
+/// [`mint_until_exhausted`] stops looking for the end past this many mints per
+/// CPU.
 const MSG_SLOTS_PER_CPU_MAX: u64 = 2048;
 
-/// Pages `irq_msg_exhaustion_and_reuse` adds to the test's `CSpace` at a time
-/// when a mint finds it full.
+/// Pages [`mint_until_exhausted`] adds to the test's `CSpace` at a time when a
+/// mint finds it full.
 const MSG_AUGMENT_PAGES: u64 = 32;
 
-/// Most mints `irq_msg_exhaustion_and_reuse` makes, and most pages it adds to
-/// the test's `CSpace` for them: a slot (`CSPACE_SLOTS_PER_PAGE` a page) and an
+/// Most mints [`mint_until_exhausted`] makes, and most pages it adds to the
+/// test's `CSpace` for them: a slot (`CSPACE_SLOTS_PER_PAGE` a page) and an
 /// arena body (`CSPACE_BODIES_PER_PAGE` a page) per minted cap, and one
 /// augment's worth besides.
 fn msg_exhaustion_bounds() -> Result<(u64, u64), &'static str>
 {
     let cpus = syscall::system_info(syscall_abi::SystemInfoType::CpuCount as u64)
-        .map_err(|_| "hw::irq_msg_exhaustion_and_reuse: system_info(CpuCount) failed")?;
+        .map_err(|_| "hw::mint_until_exhausted: system_info(CpuCount) failed")?;
     let mints = cpus
         .checked_mul(MSG_SLOTS_PER_CPU_MAX)
-        .ok_or("hw::irq_msg_exhaustion_and_reuse: mint bound out of range")?;
+        .ok_or("hw::mint_until_exhausted: mint bound out of range")?;
     let pages = mints
         .div_ceil(syscall_abi::CSPACE_SLOTS_PER_PAGE)
         .checked_add(mints.div_ceil(syscall_abi::CSPACE_BODIES_PER_PAGE))
         .and_then(|pages| pages.checked_add(MSG_AUGMENT_PAGES))
-        .ok_or("hw::irq_msg_exhaustion_and_reuse: page bound out of range")?;
+        .ok_or("hw::mint_until_exhausted: page bound out of range")?;
     Ok((mints, pages))
+}
+
+/// Mint through `authority` until `QuotaExceeded`: no CPU that takes a target
+/// has a free slot left. The test's own `CSpace` is augmented from its Memory
+/// cap whenever a mint finds it full (`OutOfMemory`), so the targets, not the
+/// `CSpace`, run out first. Returns the last cap minted and how many were; a
+/// revoke of `authority` deletes them all, those of a failed call too.
+pub fn mint_until_exhausted(ctx: &TestContext, authority: u64) -> Result<(u64, u64), &'static str>
+{
+    let (mint_limit, donation_limit) = msg_exhaustion_bounds()?;
+    let mut last = 0;
+    let mut minted = 0;
+    let mut donated = 0;
+    while minted < mint_limit
+    {
+        match irq_msg_alloc(authority)
+        {
+            Ok(cap) =>
+            {
+                last = cap;
+                minted = minted.saturating_add(1);
+            }
+            Err(e) if e == SyscallError::QuotaExceeded as i64 && minted == 0 =>
+            {
+                return Err("hw::mint_until_exhausted: no target could be minted");
+            }
+            Err(e) if e == SyscallError::QuotaExceeded as i64 => return Ok((last, minted)),
+            Err(e) if e == SyscallError::OutOfMemory as i64 && donated < donation_limit =>
+            {
+                syscall::pool_donate(ctx.memory_base, ctx.cspace_cap, MSG_AUGMENT_PAGES)
+                    .map_err(|_| "hw::mint_until_exhausted: CSpace augment failed")?;
+                donated = donated.saturating_add(MSG_AUGMENT_PAGES);
+            }
+            Err(_) => return Err("hw::mint_until_exhausted: unexpected mint error"),
+        }
+    }
+    Err("hw::mint_until_exhausted: targets never ran out")
 }
 
 /// A derived copy of the first cap in the test's `CSpace` that mints a
@@ -835,12 +872,9 @@ fn binding_reference_probe(authority: u64, memory: u64) -> TestResult
 /// out is the CPUs' slots, not the kernel's table: a wired line cannot then be
 /// routed either (`QuotaExceeded`), since no CPU has a slot left for it.
 /// Deleting a minted cap frees its target for the next mint, and revoking the
-/// authority deletes every cap minted through it and frees their targets. The
-/// test's own `CSpace` is augmented from its Memory cap whenever a mint finds it
-/// full (`OutOfMemory`), so the targets, not the `CSpace`, run out first.
+/// authority deletes every cap minted through it and frees their targets.
 pub fn irq_msg_exhaustion_and_reuse(ctx: &TestContext) -> TestResult
 {
-    let (mint_limit, donation_limit) = msg_exhaustion_bounds()?;
     let authority = msg_authority(ctx)?;
     // The line is derived before the mints fill the `CSpace`.
     let line = crate::arch::ROUTABLE_HIGH_IRQ_IDS
@@ -848,36 +882,7 @@ pub fn irq_msg_exhaustion_and_reuse(ctx: &TestContext) -> TestResult
         .and_then(|&id| isolate_irq_id(ctx, id));
     let result = (|| -> TestResult {
         let line = line.ok_or("hw::irq_msg_exhaustion_and_reuse: cannot isolate a line")?;
-        let mut last = 0;
-        let mut minted = 0;
-        let mut donated = 0;
-        loop
-        {
-            if minted == mint_limit
-            {
-                return Err("hw::irq_msg_exhaustion_and_reuse: targets never ran out");
-            }
-            match irq_msg_alloc(authority)
-            {
-                Ok(cap) =>
-                {
-                    last = cap;
-                    minted = minted.saturating_add(1);
-                }
-                Err(e) if e == SyscallError::QuotaExceeded as i64 => break,
-                Err(e) if e == SyscallError::OutOfMemory as i64 && donated < donation_limit =>
-                {
-                    syscall::pool_donate(ctx.memory_base, ctx.cspace_cap, MSG_AUGMENT_PAGES)
-                        .map_err(|_| "hw::irq_msg_exhaustion_and_reuse: CSpace augment failed")?;
-                    donated = donated.saturating_add(MSG_AUGMENT_PAGES);
-                }
-                Err(_) => return Err("hw::irq_msg_exhaustion_and_reuse: unexpected mint error"),
-            }
-        }
-        if minted == 0
-        {
-            return Err("hw::irq_msg_exhaustion_and_reuse: no target could be minted");
-        }
+        let (last, minted) = mint_until_exhausted(ctx, authority)?;
         crate::log_u64("hw::irq_msg_exhaustion_and_reuse targets minted=", minted);
         if irq_route(line, 0) != Err(SyscallError::QuotaExceeded as i64)
         {

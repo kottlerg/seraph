@@ -157,7 +157,7 @@ pub enum PagingError
     /// carve in stage 2 (its size is an upper bound, so this is a defect).
     OutOfFrames,
     /// The target virtual address is not mapped (returned by the protect walk,
-    /// `AddressSpace::protect_page` and `LeafPiece::protect_page`).
+    /// `Edit::protect`).
     NotMapped,
     /// A permission change asked for write or execute that the leaf's
     /// [`LeafGrant`] lacks (returned by the protect walk).
@@ -284,11 +284,13 @@ impl LeafGrant
         }
     }
 
-    /// Whether a leaf with this grant may take the rights `flags`: write only
-    /// when it grants write, execute only when it grants execute.
-    pub fn admits(self, flags: PageFlags) -> bool
+    /// Whether a leaf with this grant may take the write and execute rights
+    /// `asked`: write only when it grants write, execute only when it grants
+    /// execute.
+    #[inline]
+    pub fn admits(self, asked: Self) -> bool
     {
-        (self.writable || !flags.writable) && (self.executable || !flags.executable)
+        (self.writable || !asked.writable) && (self.executable || !asked.executable)
     }
 }
 
@@ -1590,6 +1592,7 @@ mod tests
             executable,
             cache: CacheMode::WriteBack,
         };
+        let asked = |writable, executable| LeafGrant::of(rights(writable, executable));
         let none = LeafGrant::default();
         let write = LeafGrant {
             writable: true,
@@ -1605,15 +1608,15 @@ mod tests
         };
         for grant in [none, write, exec, both]
         {
-            assert!(grant.admits(rights(false, false)), "{grant:?}");
+            assert!(grant.admits(asked(false, false)), "{grant:?}");
         }
-        assert!(!none.admits(rights(true, false)));
-        assert!(!none.admits(rights(false, true)));
-        assert!(write.admits(rights(true, false)));
-        assert!(!write.admits(rights(false, true)));
-        assert!(exec.admits(rights(false, true)));
-        assert!(!exec.admits(rights(true, false)));
-        assert!(both.admits(rights(true, false)) && both.admits(rights(false, true)));
+        assert!(!none.admits(asked(true, false)));
+        assert!(!none.admits(asked(false, true)));
+        assert!(write.admits(asked(true, false)));
+        assert!(!write.admits(asked(false, true)));
+        assert!(exec.admits(asked(false, true)));
+        assert!(!exec.admits(asked(true, false)));
+        assert!(both.admits(asked(true, false)) && both.admits(asked(false, true)));
         assert_eq!(LeafGrant::of(rights(true, false)), write);
         assert_eq!(LeafGrant::of(rights(false, true)), exec);
         assert_eq!(LeafGrant::of(rights(false, false)), none);

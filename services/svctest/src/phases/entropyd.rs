@@ -23,9 +23,10 @@
 //! and it shows that the restart delivered the `EntropyControl` copy again.
 //! Runs before the `logd_restart` phase, which replaces logd's table.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::bootstrap::Caps;
+use crate::phases::progress::Progress;
 use crate::runner::Phase;
 
 /// entropyd's process name, its recipe's `argv`.
@@ -33,12 +34,6 @@ const NAME: &[u8] = b"entropyd";
 
 /// The start of entropyd's line for its first accepted contribution.
 const ACCEPTED_LINE: &[u8] = b"entropy contribution accepted: ";
-
-/// How long the phase waits for the line: entropyd contributes at its start,
-/// which needs svcmgr's restart of it, devmgr's settled `hwrng` driver and one
-/// `READ`, bounded by the driver's 1 s wait, so the bound is slack against a
-/// slow TCG boot.
-const LINE_WAIT: Duration = Duration::from_secs(30);
 
 /// How often the processes and logd's history are read while the phase waits.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -52,7 +47,8 @@ pub fn phases() -> &'static [Phase]
 }
 
 /// End entropyd, and wait for the first-contribution line of the instance
-/// svcmgr restarts, in logd's history.
+/// svcmgr restarts, in logd's history, for as long as the restart makes
+/// progress ([`Progress`]).
 fn contribution_phase(caps: &Caps)
 {
     assert!(
@@ -66,7 +62,7 @@ fn contribution_phase(caps: &Caps)
     let ended = super::crash::badge_named(caps.debug_authority, NAME)
         .expect("entropyd_contribution: LIST_PROCESSES lists no entropyd");
     super::logd_sinks::kill(caps.debug_authority, ended, "entropyd");
-    let start = Instant::now();
+    let mut progress = Progress::new(caps.logd_query);
     loop
     {
         let next = super::crash::badges_named(caps.debug_authority, NAME)
@@ -76,11 +72,14 @@ fn contribution_phase(caps: &Caps)
         {
             return;
         }
-        assert!(
-            start.elapsed() < LINE_WAIT,
-            "entropyd_contribution: no accepted contribution logged by the restarted entropyd \
-             (badge {next:?}) within {LINE_WAIT:?}"
-        );
+        progress.look();
+        if let Some(why) = progress.ended()
+        {
+            panic!(
+                "entropyd_contribution: no accepted contribution logged by the restarted entropyd \
+                 (badge {next:?}): {why}"
+            );
+        }
         std::thread::sleep(POLL_INTERVAL);
     }
 }

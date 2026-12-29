@@ -14,7 +14,7 @@
 //!
 //! The input is read as everything the crate decodes: a memory map with the
 //! range a table claims ([`region`]), every MADT structure, RHCT node, SSDT,
-//! TPM2, SPCR and DMAR the bootloader reads ([`acpi`]), the seeds of any
+//! TPM2, SPCR, DMAR, FADT and FACS the bootloader reads ([`acpi`]), the seeds of any
 //! ACPI table ([`seeds`]), a flattened device tree ([`dtb`]), a list of CPU IDs
 //! ([`cpus`]), and the NUMA topology an SRAT or a SLIT gives ([`numa`]), or a
 //! device tree's memory and distance nodes ([`dtb`]). Each check judges a

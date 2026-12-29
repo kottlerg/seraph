@@ -38,11 +38,12 @@
 //! notification (`SYS_IRQ_REGISTER`), which drops the round's notification's
 //! last reference and frees it while the line is still bound, and then
 //! deletes the copy. Each round's copy is the line's only route holder and
-//! its only binding, so its delete releases the line, and the next round's
-//! route takes the next CPU in turn (core/kernel/docs/arch-interface.md
-//! § `interrupts`). After the delete the controller acknowledges and raises
-//! [`TRAILING_RAISES`] times more, and each raise finds the line masked and
-//! unbound.
+//! its only binding, so its delete releases the line, and the next round
+//! routes it afresh. A line goes to the boot CPU while that has a free slot
+//! (core/kernel/docs/arch-interface.md § `interrupts`), so every delivery
+//! runs on CPU 0, away from the deleter. After the delete the controller
+//! acknowledges and raises [`TRAILING_RAISES`] times more, and each raise finds
+//! the line masked and unbound.
 //!
 //! The binding rounds follow. Each derives two copies of the line, routes
 //! the line through one and binds it to a keeper notification, binds the
@@ -90,13 +91,12 @@
 //!   (`IOAPIC_LOCK`), so in a streamed round the deleter gets the routing lock
 //!   only once each delivery has all but ended, and the change seldom meets
 //!   one. The delay is one the rounds fit to where their changes meet
-//!   deliveries on this platform ([`pace`]): tens of microseconds after the
+//!   deliveries on this platform ([`next_delay`]): tens of microseconds after the
 //!   raise where KVM emulates the I/O APIC in the host kernel, hundreds where
 //!   QEMU emulates it in userspace (the x86-64 launches with the IOMMU
-//!   attached). The CPUs share that delay, so it fits within the first few
-//!   dozen held rounds of a kind at any CPU count. The raise and the delay run
-//!   on one CPU, so no handoff between CPUs stretches the delay, and the
-//!   sleeping controller leaves CPU 0 free to deliver.
+//!   attached). It fits within the first few dozen held rounds of a kind. The
+//!   raise and the delay run on one CPU, so no handoff between CPUs stretches
+//!   the delay, and the sleeping controller leaves CPU 0 free to deliver.
 //!
 //! In three of four held notification rounds, and in every held binding
 //! round, the round is observed ([`Plan::of`]): the deleter keeps the
@@ -110,22 +110,14 @@
 //! race ([`Outcome`]). The other held notification rounds delete the
 //! notification's capability before the change, so the change frees it.
 //!
-//! A held round that delivers on CPU 1 runs its delivery on the deleter as
-//! the raise returns, before the change, so it comes late; the held rounds
-//! that deliver on any other CPU, CPU 0 included, can arm: three in four of
-//! them at 4 CPUs, one in two at 2. The direct and rebound rounds alternate,
-//! so at an even CPU count each kind's rounds deliver on half the CPUs, which
-//! half depending on where the kernel's turn over the CPUs
-//! (`irq::next_target_cpu`) stood when the cell began; at 2 CPUs the direct
-//! rounds may all deliver on CPU 1 and arm none. A rebound round arms
-//! only when the rebind's store lands between a delivery's load of the
-//! notification and its signal, the last steps of a delivery that masks the
-//! line first, and on x86-64, where the mask is the long step, it seldom
-//! does.
+//! A rebound round arms only when the rebind's store lands between a
+//! delivery's load of the notification and its signal, the last steps of a
+//! delivery that masks the line first, and on x86-64, where the mask is the
+//! long step, it seldom does.
 //!
 //! ## What the host must give
 //!
-//! Nothing. A held round arms only when CPU 1 and the CPU that delivers run
+//! Nothing. A held round arms only when CPU 1 and CPU 0, which delivers, run
 //! at once, within microseconds of each other, and a host that runs fewer of
 //! the guest's CPUs at a time than the guest has (a burn-in runner booting
 //! two 4-CPU guests on four cores, or a guest pinned to fewer cores than its
@@ -180,8 +172,6 @@ const TRAILING_RAISES: u32 = 16;
 const PROBE_TIMEOUT_MS: u64 = 1000;
 /// Polls (1 ms each) for the deleter's exit, through [`crate::scaled_polls`].
 const EXIT_POLLS: u32 = 10_000;
-/// CPUs whose standing the deleter keeps apart ([`cpu_slot`]).
-const CPU_SLOTS: usize = 16;
 /// Longest delay, in spins, the deleter waits after a held round's raise
 /// ([`next_delay`]).
 const MAX_DELAY_SPINS: u32 = 1 << 20;
@@ -386,7 +376,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     let line = crate::unit::hw::isolate_irq_id(ctx, UART_IRQ)
         .ok_or("stress::irq_route_delete_race: no Interrupt cap covers the UART line");
     let result = line.and_then(|line| {
-        let raced = race(ctx, line, cpus);
+        let raced = race(ctx, line);
         quiet_tx_interrupt();
         cap_delete(line).ok();
         raced
@@ -399,21 +389,21 @@ pub fn run(ctx: &TestContext) -> TestResult
 }
 
 /// Prove the stand-in delivers, then run [`CYCLES`] notification rounds and
-/// [`BINDING_CYCLES`] binding rounds on a system of `cpus` CPUs, and log how
-/// their changes fell against the deliveries ([`report`]).
-fn race(ctx: &TestContext, line: u64, cpus: u64) -> TestResult
+/// [`BINDING_CYCLES`] binding rounds, and log how their changes fell against the
+/// deliveries ([`report`]).
+fn race(ctx: &TestContext, line: u64) -> TestResult
 {
     probe_delivery(ctx, line)?;
     let done = cap_create_notification(ctx.memory_base)
         .map_err(|_| "stress::irq_route_delete_race: create done notification failed")?;
-    let raced = race_with(ctx, line, cpus, done);
+    let raced = race_with(ctx, line, done);
     cap_delete(done).ok();
     raced
 }
 
 /// [`race`], with `done` the notification the deleter signals at the end of
 /// each held round ([`DONE`]).
-fn race_with(ctx: &TestContext, line: u64, cpus: u64, done: u64) -> TestResult
+fn race_with(ctx: &TestContext, line: u64, done: u64) -> TestResult
 {
     let spare = cap_create_notification(ctx.memory_base)
         .map_err(|_| "stress::irq_route_delete_race: create spare notification failed")?;
@@ -431,20 +421,18 @@ fn race_with(ctx: &TestContext, line: u64, cpus: u64, done: u64) -> TestResult
     let top = unsafe { ChildStack::top(core::ptr::addr_of!(DELETER_STACK)) };
     // SAFETY: `deleter_entry` is an `extern "C" fn(u64) -> !` and
     // `DELETER_STACK` is this deleter's own stack for its lifetime.
-    let started =
-        unsafe { thread_configure(deleter, deleter_entry as *const () as u64, top, cpus) }
-            .and_then(|()| thread_set_affinity(deleter, DELETER_CPU))
-            .map_err(|_| "stress::irq_route_delete_race: configure deleter failed")
-            .and_then(|()| {
-                // The deleter raises the held rounds' interrupts itself.
-                grant_tx_interrupt(deleter)
-                    .then_some(())
-                    .ok_or("stress::irq_route_delete_race: grant the deleter the UART failed")
-            })
-            .and_then(|()| {
-                thread_start(deleter)
-                    .map_err(|_| "stress::irq_route_delete_race: start deleter failed")
-            });
+    let started = unsafe { thread_configure(deleter, deleter_entry as *const () as u64, top, 0) }
+        .and_then(|()| thread_set_affinity(deleter, DELETER_CPU))
+        .map_err(|_| "stress::irq_route_delete_race: configure deleter failed")
+        .and_then(|()| {
+            // The deleter raises the held rounds' interrupts itself.
+            grant_tx_interrupt(deleter)
+                .then_some(())
+                .ok_or("stress::irq_route_delete_race: grant the deleter the UART failed")
+        })
+        .and_then(|()| {
+            thread_start(deleter).map_err(|_| "stress::irq_route_delete_race: start deleter failed")
+        });
     let raced = match started
     {
         Ok(()) => phases(ctx, line, spare),
@@ -471,7 +459,7 @@ fn race_with(ctx: &TestContext, line: u64, cpus: u64, done: u64) -> TestResult
 /// (`stress::irq_route_delete_race: armed_<kind>=<n> of <m> observed (late
 /// <l>, early <e>), overlapped_<kind>=<o>`): how its observed held rounds fell
 /// against their deliveries, and how many of its streamed rounds overlapped
-/// the race. They show how often the host ran CPU 1 and a delivering CPU at
+/// the race. They show how often the host ran CPU 1 and the delivering CPU 0 at
 /// once, and are not required (module doc § What the host must give).
 fn report(tally: &Tally)
 {
@@ -495,8 +483,8 @@ fn report(tally: &Tally)
 fn phases(ctx: &TestContext, line: u64, spare: u64) -> Result<Tally, &'static str>
 {
     let mut tally = Tally::default();
-    // Every round routes the line once, so the rounds' numbers stay in step
-    // with the routes' turn over the CPUs ([`cpu_slot`]).
+    // One sequence of round numbers over both phases: the deleter acts once
+    // per number ([`ROUND`]).
     let mut round = 0;
     let notified = rounds(ctx, line, &mut round, &mut tally);
     cap_delete(spare).ok();
@@ -537,9 +525,9 @@ fn probe_delivery(ctx: &TestContext, line: u64) -> TestResult
 
 /// Whether `round` runs held rather than streamed (module doc § Two
 /// schedules): about half the rounds of each kind, chosen by a bit of a
-/// multiplicative hash of the round. A choice by the round number's low bits
-/// would fall in step with the routes' turn over the CPUs, and hold a kind's
-/// rounds on the same CPUs every time.
+/// multiplicative hash of the round. A choice by the round number's low bit
+/// would fall in step with the notification rounds' two kinds, and hold every
+/// round of one and none of the other.
 fn held(round: u32) -> bool
 {
     round.wrapping_mul(2_654_435_761) & (1 << 16) != 0
@@ -763,7 +751,7 @@ fn binding_round(line: u64, round: u32, plan: Plan, ntfs: [u64; 2]) -> Result<Ra
         .and_then(|doomed| race_binding_delete(round, plan, [kept, doomed], ntfs));
     quiet_tx_interrupt();
     // The kept copy is the line's route holder and last binding: its delete
-    // releases the line, so the next round's route takes the next CPU.
+    // releases the line, so the next round routes it afresh.
     cap_delete(kept).ok();
     result
 }
@@ -884,64 +872,18 @@ fn next_delay(delay: u32, outcome: Outcome) -> u32
     }
 }
 
-/// The delay of a row of held rounds after one that waited `delay` and came
-/// out as `outcome`, delivered on a CPU whose slot has `standing`: the slot's
-/// rounds that met their delivery or came early, less those that came late.
-///
-/// A round that delivers on CPU 1 comes late whatever the delay
-/// (module doc § Two schedules), so a late round shortens the delay only when
-/// its slot stands above zero: one whose rounds have come early or met their
-/// delivery more often than late. Every other round fits the delay. The CPUs
-/// that can arm share one delay, which so fits in a few dozen of the row's
-/// rounds at any CPU count, where a delay per CPU would take as many of each
-/// CPU's.
-fn pace(delay: u32, standing: &mut i32, outcome: Outcome) -> u32
-{
-    let counts = outcome != Outcome::Late || *standing > 0;
-    *standing = if outcome == Outcome::Late
-    {
-        standing.saturating_sub(1)
-    }
-    else
-    {
-        standing.saturating_add(1)
-    };
-    if counts
-    {
-        next_delay(delay, outcome)
-    }
-    else
-    {
-        delay
-    }
-}
-
-/// The standing slot ([`pace`]) of the CPU that delivers `round` at `cpus`
-/// CPUs: the routes take the CPUs in turn, one per round, so the round number
-/// modulo the CPU count stands for the CPU. Past [`CPU_SLOTS`] CPUs, CPUs
-/// share a slot, and CPU 1 shares its with CPUs that can arm.
-fn cpu_slot(round: u32, cpus: u64) -> usize
-{
-    u64::from(round)
-        .checked_rem(cpus.max(1))
-        .and_then(|cpu| cpu.checked_rem(CPU_SLOTS as u64))
-        .and_then(|slot| usize::try_from(slot).ok())
-        .unwrap_or(0)
-}
-
-/// Deleter, for a system of `cpus` CPUs: per published round, wait as the
+/// Deleter: per published round, wait as the
 /// round's schedule says ([`HELD`]), delete the watched notification's
 /// capability when the round asks (before the change, or after it in an
 /// observed round), rebind the round's Interrupt cap to the spare when the
 /// round asks, and delete it; exit on `QUIT`.
-extern "C" fn deleter_entry(cpus: u64) -> !
+extern "C" fn deleter_entry(_arg: u64) -> !
 {
     // One delay for the rounds whose change removes a binding (direct and
     // binding rounds), carried over from the one phase to the other, and one
     // for the rebound rounds, whose rebind meets a delivery at another point
-    // of it; each with the standing of every CPU slot ([`pace`]).
+    // of it ([`next_delay`]).
     let mut delays = [0u32; 2];
-    let mut standings = [[0i32; CPU_SLOTS]; 2];
     let mut seen = 0u32;
     loop
     {
@@ -1035,13 +977,9 @@ extern "C" fn deleter_entry(cpus: u64) -> !
         {
             cap_delete(watched).ok();
         }
-        let standing = standings
-            .get_mut(row)
-            .and_then(|slots| slots.get_mut(cpu_slot(round, cpus)));
-        if let (Some(next), Some(standing), Some(outcome)) =
-            (delays.get_mut(row), standing, outcome)
+        if let (Some(next), Some(outcome)) = (delays.get_mut(row), outcome)
         {
-            *next = pace(delay, standing, outcome);
+            *next = next_delay(delay, outcome);
         }
         OUTCOME.store(Outcome::code(outcome), Ordering::Release);
         DELETED.store(round, Ordering::Release);

@@ -6,8 +6,8 @@
 //! The guarantees on what the protocol was before each fix.
 //!
 //! Every case is a scene that keeps the guarantees under all the rules, and
-//! breaks one without the rule its defects' fix brought. The last cases say how
-//! a fault ends, which no scene of the kernel's code does.
+//! breaks one without the rule its defects' fix brought, or counts on. The last
+//! cases say how a fault ends, which no scene of the kernel's code does.
 
 use super::model::{Broken, Model, Rule};
 use super::stand::{Act, Does, On, Only, Scene, Told};
@@ -18,14 +18,14 @@ const TAKE: Act = Act::Take { for_ticks: 0 };
 const CALL: Act = Act::Call { for_ticks: 0 };
 const RECEIVE: Act = Act::Receive { for_ticks: 0 };
 
-struct Defect
+pub struct Defect
 {
     /// The Issues that report it.
     issues: &'static [u32],
-    without: Rule,
+    pub without: Rule,
     broken: Broken,
-    scene: Scene,
-    preempts: [u8; 3],
+    pub scene: Scene,
+    pub preempts: [u8; 3],
 }
 
 const fn scene(threads: &'static [Does]) -> Scene
@@ -73,6 +73,12 @@ impl Defect
         self
     }
 
+    const fn members(mut self, members: &'static [On]) -> Self
+    {
+        self.scene.members = members;
+        self
+    }
+
     const fn preempted(mut self, cpu: usize) -> Self
     {
         self.preempts[cpu] = 1;
@@ -85,7 +91,7 @@ const fn on(on: usize, acts: &'static [Act]) -> Does
     Does { on, acts }
 }
 
-const DEFECTS: &[Defect] = &[
+pub const DEFECTS: &[Defect] = &[
     defect(
         &[122],
         Rule::PriorityUnderLock,
@@ -188,6 +194,19 @@ const DEFECTS: &[Defect] = &[
             on(2, &[Act::Drop(On::Notification)]),
         ],
     ),
+    // A set's thread, claimed but not yet woken, still names the set. No
+    // defect is known: the canceller's ticket of #501 counts on this rule.
+    defect(
+        &[],
+        Rule::WakeUnderMember,
+        Broken::Freed,
+        &[
+            on(0, &[Act::WaitAny { for_ticks: 0 }]),
+            on(1, &[Act::Send(1)]),
+            on(2, &[Act::Drop(On::WaitSet), Act::Upcall(0)]),
+        ],
+    )
+    .members(&[On::Notification]),
     defect(
         &[513],
         Rule::ClaimBeforeUse,
@@ -276,9 +295,8 @@ fn a_past_defect_breaks_the_guarantee_its_rule_keeps()
     for case in DEFECTS
     {
         let kept = Model {
-            scene: case.scene,
             preempts: case.preempts,
-            without: None,
+            ..Model::of(case.scene)
         };
         if let Err((broken, way)) = kept.explore(MOST)
         {

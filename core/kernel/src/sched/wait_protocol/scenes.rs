@@ -24,10 +24,10 @@ const WHOLE: Runs = Runs::Every(4000);
 const DRAWN: Runs = Runs::Drawn(300);
 
 /// A scene, and sets of what its threads are told that some run ends in.
-struct Case
+pub struct Case
 {
-    name: &'static str,
-    scene: Scene,
+    pub name: &'static str,
+    pub scene: Scene,
     reached: &'static [&'static [&'static [Told]]],
 }
 
@@ -648,24 +648,26 @@ const OBJECT_DEATHS: &[Case] = &[
     },
 ];
 
+/// Every table of cases.
+pub const TABLES: [&[Case]; 9] = [
+    NOTIFICATION,
+    EVENT_QUEUE,
+    WAIT_SET,
+    SLEEP,
+    CALLS,
+    TIMED_CALLS,
+    UPCALLS,
+    THREAD_DEATHS,
+    OBJECT_DEATHS,
+];
+
 #[test]
 fn the_kernel_follows_the_model()
 {
-    let tables = [
-        NOTIFICATION,
-        EVENT_QUEUE,
-        WAIT_SET,
-        SLEEP,
-        CALLS,
-        TIMED_CALLS,
-        UPCALLS,
-        THREAD_DEATHS,
-        OBJECT_DEATHS,
-    ];
     let mut modelled = Kinds::new();
     let mut taken = Kinds::new();
     std::thread::scope(|s| {
-        for table in tables.map(|cases| s.spawn(|| explore(cases)))
+        for table in TABLES.map(|cases| s.spawn(|| explore(cases)))
         {
             let (of_model, of_kernel) = table.join().expect("the scenes hold");
             modelled.extend(of_model);

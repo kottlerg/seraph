@@ -525,12 +525,15 @@ the front, from the back, and from both ends at once, and env carries `SERAPH_TE
 
 ### Waits on a restart
 
-A phase that waits for a restarted service, or for a line of its restart in logd's history, waits
-for as long as the system makes progress ([`progress.rs`](src/phases/progress.rs)), so its verdict
-does not depend on the speed of the host. svctest logs nothing while it waits, so a new entry in the
-history, read through `caps[6]`, is a step of the restart; while no logd serves, a change of the
-logd processes listed is. The wait fails once neither has changed for 30 s, or once 300 s have
-passed whatever the history shows, which ends a wait beside a component that logs without end.
+The `logd_reserve`, `logd_restart`, `sessiond_restart`, `entropyd_contribution` and
+`timed_rtc_restart` phases wait for a restarted service, and other phases for a line of logd's
+history through `logd_restart::await_line_after`, for as long as the system makes progress
+([`progress.rs`](src/phases/progress.rs)), so that a slow host alone fails none of these waits. The
+one exception is the critical window of `logd_reserve`, which has a bound of its own. svctest logs
+nothing while it waits, so a new entry in the history, read through `caps[6]`, is a step of the
+restart; while no logd serves, a change of the logd processes listed is. The wait fails once neither
+has changed for 30 s, or once 300 s have passed whatever the history shows, which ends a wait beside
+a component that logs without end.
 
 ---
 

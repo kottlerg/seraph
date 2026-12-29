@@ -45,6 +45,9 @@
 //!      (`InsufficientRights`), an `UPCALL`-only cap posts at the syscall point
 //!      but not with `UPCALL_ANY_INSTRUCTION`, and an undefined flag bit is
 //!      refused (`InvalidArgument`).
+//!  11. **First entry.** A post to a started thread that has not run yet is
+//!      delivered at its first entry to user mode, before its first
+//!      instruction.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -52,14 +55,14 @@ use ipc::IpcMessage;
 use syscall::{
     cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, cap_derive,
     notification_send, notification_wait, notification_wait_timeout, thread_post_upcall,
-    thread_read_regs, thread_sleep, thread_write_regs, thread_yield,
+    thread_read_regs, thread_set_affinity, thread_sleep, thread_write_regs, thread_yield,
 };
 use syscall_abi::{
     CAP_INFO_THREAD_UPCALL, FAULT_CLASS_UPCALL, FAULT_CLASS_VM, FAULT_KIND_UPCALL, FAULT_KIND_VM,
     FAULT_LABEL, FAULT_REPLY_RESUME, RIGHTS_EP_SEND, RIGHTS_NTF_NOTIFY, RIGHTS_NTF_WAIT,
     RIGHTS_THREAD_CONTROL, RIGHTS_THREAD_OBSERVE, RIGHTS_THREAD_UPCALL, SyscallError,
-    THREAD_UPCALL_IN_CALL, THREAD_UPCALL_PENDING, UPCALL_ANY_INSTRUCTION, UPCALL_POINT_INTERRUPT,
-    UPCALL_POINT_SYSCALL,
+    SystemInfoType, THREAD_UPCALL_IN_CALL, THREAD_UPCALL_PENDING, UPCALL_ANY_INSTRUCTION,
+    UPCALL_POINT_INTERRUPT, UPCALL_POINT_SYSCALL,
 };
 
 use crate::{ChildStack, TestContext, TestResult, spawn};
@@ -93,8 +96,9 @@ const _: () = assert!(BUF as u64 >= crate::arch::TRAP_FRAME_BYTES);
 /// pending syscall-point upcall, 2 spins for the any-instruction delivery,
 /// 3 waits on a notification, 4 sleeps, 5 faults (recursion), 6 is never
 /// started, 7, 8 and 10 call (posted while queued, while awaiting a reply, and
-/// before the call), and 9 spins and then waits (refused park).
-const CHILDREN: usize = 11;
+/// before the call), 9 spins and then waits (refused park), and 11 is posted
+/// before it runs (first entry).
+const CHILDREN: usize = 12;
 
 /// The child index of each calling child, by its arm of phase 8.
 const CALLERS: [usize; 3] = [7, 8, 10];
@@ -230,7 +234,8 @@ fn phases(ctx: &TestContext, parts: &mut Parts) -> TestResult
         .insert(cap_create_endpoint(ctx.memory_base).map_err(fail)?);
     ipc_arms(ctx, parts, ep_up, [ep_queued, ep_held, ep_parked])?;
     refused_park(ctx, parts, ep_up, never)?;
-    rights(ctx, yielder, ep_up)
+    rights(ctx, yielder, ep_up)?;
+    first_entry(ctx, parts, ep_up)
 }
 
 /// Phase 1: no handler bound, or a thread not yet started.
@@ -625,6 +630,72 @@ fn upcall_only_posts(ctx: &TestContext, cap: u64, ep_up: u64) -> TestResult
         .map_err(|_| "integration::thread_upcall: post (upcall-only cap) failed")?;
     expect_upcall(ctx, ep_up, 0x5150_000A, UPCALL_POINT_SYSCALL)?;
     reply_resume(ctx)
+}
+
+/// Children phase 11 starts: one runs before its post when the controller loses
+/// its CPU between the start and the post.
+const FIRST_ENTRIES: u32 = 8;
+
+/// Phase 11: a child started on the controller's own CPU, which the controller
+/// keeps until it waits for the child's upcall, takes the upcall at its first
+/// instruction.
+fn first_entry(ctx: &TestContext, parts: &mut Parts, ep_up: u64) -> TestResult
+{
+    let cpu = syscall::system_info(SystemInfoType::CurrentCpu as u64)
+        .ok()
+        .and_then(|cpu| u32::try_from(cpu).ok())
+        .ok_or("integration::thread_upcall: system_info(CurrentCpu) failed")?;
+    thread_set_affinity(ctx.thread_cap, cpu)
+        .map_err(|_| "integration::thread_upcall: pinning the controller failed")?;
+    let mut result = Ok(false);
+    for _ in 0..FIRST_ENTRIES
+    {
+        result = first_entry_once(ctx, parts, ep_up, cpu);
+        if result != Ok(false)
+        {
+            break;
+        }
+    }
+    thread_set_affinity(ctx.thread_cap, u32::MAX)
+        .map_err(|_| "integration::thread_upcall: unpinning the controller failed")?;
+    if result?
+    {
+        Ok(())
+    }
+    else
+    {
+        Err("integration::thread_upcall: a new thread ran before its pending upcall")
+    }
+}
+
+/// Start one child on `cpu` and post to it: whether the upcall reports the
+/// child's entry point.
+fn first_entry_once(
+    ctx: &TestContext,
+    parts: &mut Parts,
+    ep_up: u64,
+    cpu: u32,
+) -> Result<bool, &'static str>
+{
+    const INDEX: usize = 11;
+    let th = spawn_child(ctx, parts, INDEX, 0)?;
+    bind_upcall(th, ep_up)?;
+    let child = parts
+        .children
+        .get_mut(INDEX)
+        .and_then(Option::as_mut)
+        .ok_or("integration::thread_upcall: no child")?;
+    // SAFETY: as in `start_child`.
+    let stack = unsafe { ChildStack::top_at(core::ptr::addr_of!(STACKS), INDEX) }?;
+    // SAFETY: as in `start_child`; the child of an earlier attempt is deleted.
+    unsafe { spawn::configure_and_start_pinned(child, spin_entry, stack, 0, cpu) }?;
+    thread_post_upcall(th, 0x5150_0040, UPCALL_ANY_INSTRUCTION)
+        .map_err(|_| "integration::thread_upcall: post (first entry) failed")?;
+    let ip = expect_upcall_ip(ctx, ep_up, 0x5150_0040, UPCALL_POINT_INTERRUPT)?;
+    child
+        .delete_thread()
+        .map_err(|_| "integration::thread_upcall: deleting a first-entry child failed")?;
+    Ok(ip == spin_entry as *const () as u64)
 }
 
 /// Spawn child `index`, its IPC buffer page at `ipc_buffer` (0 for none);

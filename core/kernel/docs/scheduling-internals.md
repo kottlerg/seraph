@@ -1316,22 +1316,22 @@ Releasing the lock in Rust on both arches keeps step 3.5 lockless and the deadlo
 
 **First-dispatch trampoline runs interrupts-masked (issue #160).** A newly created thread's initial
 `saved_state` (`arch::*::context::new_state`) is restored by the first `switch()` into it. For a
-**user** thread the restore target is `user_thread_trampoline`, which runs in ring 0 and tail-calls
-`return_to_user`; the user thread becomes interruptible only at the `iretq`/`sret`, which loads the
-user RFLAGS/`sstatus` (IF/SPIE = 1, set by `init_user`) from the `TrapFrame`. The kernel-side
-trampoline itself MUST run with interrupts masked. The invariant: **`new_state` initialises the
-saved interrupt-enable bit to 0 for user threads** (`ThreadKind::User`, the `arch::ThreadKind`
-argument its callers pass: `rflags = 0x002` on x86_64; RISC-V leaves `sstatus` untouched so `SIE`
-stays masked across the swap). If the trampoline runs with IF = 1, a timer can preempt it deep on
-the kstack between the `switch()` `popfq` and the `iretq`; the preempted thread is re-enqueued and
-later resumed through the scheduler, and the convoluted resume corrupts a kernel return address,
-faulting at `RIP = 0` (`#PF`, `cs = 0x8`). **An idle thread takes the other arm**
-(`ThreadKind::Idle`) — it has no trampoline and never `iretq`s to user, so `new_state` keeps IF = 1
-for it (`rflags = 0x200`) so the idle loop can wake from `hlt` or `mwait`; RISC-V idle instead calls
-`interrupts::enable()` in its entry. The reaper (`ThreadKind::Kernel`) has no trampoline either and
-starts masked, as it runs (§ Reaper Thread). This mirrors the #117 invariant (interrupts must not be
-live on a kstack a thread does not exclusively own) but on the *first-run* path rather than the
-steady-state switch.
+**user** thread the restore target is `user_thread_trampoline`, which runs in ring 0, does the work
+an interrupt's return owes (§ Return Work) and calls `return_to_user`; the user thread becomes
+interruptible only at the `iretq`/`sret`, which loads the user RFLAGS/`sstatus` (IF/SPIE = 1, set by
+`init_user`) from the `TrapFrame`. The kernel-side trampoline itself MUST run with interrupts
+masked. The invariant: **`new_state` initialises the saved interrupt-enable bit to 0 for user
+threads** (`ThreadKind::User`, the `arch::ThreadKind` argument its callers pass: `rflags = 0x002` on
+x86_64; RISC-V leaves `sstatus` untouched so `SIE` stays masked across the swap). If the trampoline
+runs with IF = 1, a timer can preempt it deep on the kstack between the `switch()` `popfq` and the
+`iretq`; the preempted thread is re-enqueued and later resumed through the scheduler, and the
+convoluted resume corrupts a kernel return address, faulting at `RIP = 0` (`#PF`, `cs = 0x8`). **An
+idle thread takes the other arm** (`ThreadKind::Idle`) — it has no trampoline and never `iretq`s to
+user, so `new_state` keeps IF = 1 for it (`rflags = 0x200`) so the idle loop can wake from `hlt` or
+`mwait`; RISC-V idle instead calls `interrupts::enable()` in its entry. The reaper
+(`ThreadKind::Kernel`) has no trampoline either and starts masked, as it runs (§ Reaper Thread).
+This mirrors the #117 invariant (interrupts must not be live on a kstack a thread does not
+exclusively own) but on the *first-run* path rather than the steady-state switch.
 
 ---
 
@@ -1420,6 +1420,10 @@ Seven syscalls read the word before their return: `SYS_MEMORY_ZERO`, `SYS_MEMORY
 `SYS_MEMORY_COPY`, whose length the caller chooses, and `SYS_MEM_MAP`, `SYS_MEM_UNMAP`,
 `SYS_MEM_PROTECT` and `SYS_MMIO_MAP`, whose pages it names, make the one-load test between two of
 their batches (for a mapping call, its 2 MiB pieces), after an interrupt window, and end the entry
+- A user thread's first entry to user mode (`sched::user_thread_trampoline`): the interrupt return's
+  bits and checks, with the frame its first registers were written to. A thread can be posted an
+  upcall, or change its priority, between its start and its first dispatch, whose dispatch posts the
+  bit like any other's.
 as a continuation ([syscalls.md](syscalls.md) § Continued Syscalls), when `STOPPED`,
 `UPCALL_SYSCALL`, `UPCALL_ANY`, `RUN_LIMIT` or `LEVEL` is set, or when `PREEMPT` is set and
 `PerCpuScheduler::outranked`, `PerCpuScheduler::owes_displacement` or `PerCpuScheduler::slice_owed`

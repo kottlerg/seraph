@@ -12638,7 +12638,9 @@ pub(crate) fn run_return_work(mut take: impl FnMut() -> u32, mut checks: impl Fn
 /// 3. Updated the kernel trap stack pointer.
 ///
 /// The thread's [`TrapFrame`] was written by `SYS_THREAD_WRITE_REGS`. This
-/// function simply retrieves it and calls `return_to_user`, which restores user
+/// function retrieves it, does what an interrupt's return to user mode owes
+/// ([`interrupt_return_work`]), such as the delivery of an upcall posted since the
+/// thread was started, and calls `return_to_user`, which restores user
 /// registers and executes `iretq` / `sret`. Never returns.
 ///
 /// # Safety
@@ -12658,6 +12660,16 @@ pub(crate) unsafe extern "C" fn user_thread_trampoline() -> !
     };
     // SAFETY: trap_frame was published by a register write (`SYS_THREAD_WRITE_REGS`) and points to
     // a valid, initialized TrapFrame. The initial RSP for this function is set below the TrapFrame
+    let deliver = || {
+        // SAFETY: trap_frame is the running thread's frame on its kernel stack,
+        // which it enters user mode with; no lock is held, and a thread's first
+        // dispatch runs with interrupts disabled (`context::new_state`).
+        unsafe { run_limit::deliver_at_interrupt(trap_frame) };
+        // SAFETY: as for the delivery above.
+        unsafe { crate::ipc::upcall::deliver_at_interrupt(trap_frame) };
+    };
+    // SAFETY: as for the deliveries above; no interrupt is in service.
+    unsafe { interrupt_return_work(deliver) };
     // (see sys_cap_create_thread: trampoline_rsp = kstack_top - tf_size - TRAMPOLINE_FRAME_SIZE) so
     // this C function's stack frame does not overlap the TrapFrame.
     unsafe { crate::arch::current::context::return_to_user(trap_frame) }

@@ -445,7 +445,7 @@ impl Taking<'_>
                     self.then(&[Do::Quit(at), Do::Unpinned(at)]);
                     return Ok(true);
                 }
-                return Ok(!self.th(at).pinned);
+                return Ok(!self.th(at).pinned || !self.model.keeps(Rule::AwaitWake));
             }
             Do::Unexpired(at) => return Ok(self.th(at).expiring == 0),
             Do::Free(at) => self.free_thread(at)?,
@@ -504,6 +504,13 @@ impl Taking<'_>
             }
             Do::Detach(on) =>
             {
+                // It takes the lock of each member.
+                if self
+                    .s
+                    .any_step(|step| matches!(step, Do::Wake(_, Place::UnderMember)))
+                {
+                    return Ok(false);
+                }
                 for (at, object) in self.s.objects.iter_mut().enumerate()
                 {
                     object.member &= on != On::WaitSet && at != on as usize;
@@ -521,7 +528,7 @@ impl Taking<'_>
                 let mut found = false;
                 for &queue in queues
                 {
-                    found |= self.release_one(queue, told, &[Do::Drain(on)])?;
+                    found |= self.release_one(queue, told, Place::Any, &[Do::Drain(on)])?;
                     found |= self.take_off(queue, ALL, |s, _| {
                         s.then(&[Do::Drain(on)]);
                         Ok(())

@@ -139,6 +139,7 @@ scenes are in `defects.rs` beside it).
 | `PollIsNoWait`: a poll never waits | A later post makes a running thread ready | #352 |
 | `CancelTells`: a cancel leaves a result | The thread goes on with none | #363 |
 | `TicketPinsSource`: an event from outside takes its ticket on the object's lock before it lets the thread go, and the object is freed after its last ticket | The event takes the lock of a freed object | #501 |
+| `WakeUnderMember`: an event at a member of a wait set wakes the set's thread before it lets go the member's lock, which the set's end takes | An event from outside takes the lock of a freed set | none filed; the ticket of #501 counts on it |
 | `ClaimBeforeUse`: a reply uses the caller only after it has claimed it | It reads a freed thread | #513 |
 | `FaultPinsEndpoint`: a fault's delivery holds a reference on its handler's endpoint | It uses a freed endpoint | #538 |
 | `UpcallSparesCalls`: an upcall ends no call | A call the server has taken is cut off | #1383 |
@@ -172,7 +173,10 @@ the kernel picks by a policy (which waiter, which CPU, which queued thread), a s
 outcome the protocol allows, so no guarantee rests on a policy. A *scene* is up to three threads on
 up to three CPUs, each with up to three acts, and the ticks of each CPU's timer. The search visits
 every state the scene can reach, checks the guarantees in each, and when nothing can go on, checks
-that no thread waits for what has come.
+that no thread waits for what has come. The timer of a CPU can also take it from the thread it runs,
+but not from one that has yet to wake a thread it claimed, or that is on its way into a wait. The
+kernel switches in none of these places: it takes a CPU from a thread that runs only at the return
+to user mode, and between two batches of a long call.
 
 A change to the protocol is made in the model too. A step added to one and not to the other fails
 the test below.
@@ -236,6 +240,9 @@ A queue can so hold threads whose wait is over. An event that meets one takes it
 
 - One hold takes a fixed number of them off. The event then lets the lock go, takes interrupts, and
   goes on.
+- An event at a member of a wait set takes the member's lock again for each further hold, and reads
+  the member's link to the set again. It holds no reference on the set, and the end of the set takes
+  the link away under that lock. With no link the event is over: the end of the set ends its waits.
 - Before it goes on, the event is at the object: the bits, the entry or the ready member are there
   to take, or the caller or the server is linked and waits. A thread that comes to wait takes that
   and is not linked.
@@ -248,22 +255,44 @@ A queue can so hold threads whose wait is over. An event that meets one takes it
 A held thread whose wait timed out runs no step, so it stays linked until an event at the object or
 the object's end takes it off, or until the release. It costs either of them one place in one hold.
 
-**The waits that remain.** Two steps wait for another CPU, each for one stretch of its kernel code
-with interrupts masked and no switch, so neither a low nor a lent priority draws it out:
+**The pin.** The phase `ended` keeps the thread from being freed. It lasts from the exchange until
+the event has woken the thread, which sets the word to idle as its last touch of it. So the word
+takes the place of `wake_in_flight`, and whoever ends the thread still waits for that touch. Its own
+exchange owes no wake.
+
+**The waits that remain.** Three steps wait for another CPU. Each waits for one stretch of its
+kernel code with no switch in it, so neither a low nor a lent priority draws it out:
 
 | Who waits | For | At most |
 |---|---|---|
 | A caller whose wait an event from outside ended, or who ends that caller | The server that has it in hand | From the server's step that empties its reply slot to its exchange of the caller's word: two holds of the caller's own lock |
 | The end of an object | A thread that is leaving a queue of it | From the thread's mark to its unlink: one turn at the object's lock, which it waits for in the lock's order |
+| Whoever frees a thread | The event that ended the thread's wait | From its exchange to its last touch at the wake. A server that answers and receives in one call first links its receive, and goes past the calls that were over when it came |
+
+The first two stretches are with interrupts masked. The third takes interrupts only between two
+holds that go past waits that are over.
 
 An event that goes on past waits that are over is not switched away from either: a thread behind
-them waits for it.
+them waits for it. This includes a receive or a call from its link on.
 
 The model holds this design too (`Claims::ByWord`, `model/word.rs`). `design.rs` runs every scene
 of the conformance test and of the past defects under both protocols, with scenes in which waits
 that are over stand in the way. Each guarantee holds, and the threads are told the same under both.
-The design needs these rules beside those of § Rules, and each breaks a guarantee when it is taken
-away:
+
+Of the rules of § Rules, five fall away, and their scenes keep every guarantee without them:
+
+| Rule | Why it falls away |
+|---|---|
+| `RebindUnderLock` | A server binds the caller in the hold that takes it off the queue |
+| `TicketPinsSource`, `WaitInTurn`, `CarryInTurn` | No event from outside takes the object's lock to end a wait |
+| `WakeUnderMember` | No event from outside reaches the object of a wait that is over through the thread, but one the thread is still linked to |
+
+Every other rule there stays, and breaks a guarantee under the design too when it is taken away. One
+takes another form. `CancelBeforeExit`: the wait of a dying thread is ended before the thread is
+marked exited. After a timeout the thread can still be linked then, until whoever ends it takes it
+off.
+
+Beside them the design needs these rules, and each breaks a guarantee when it is taken away:
 
 | Rule | Without it |
 |---|---|
@@ -271,7 +300,9 @@ away:
 | `OutsiderQuits`: an event from outside, but a timeout, takes the thread off its queue itself | A thread that was told its result is still linked |
 | `SpareLeaving`: a thread that is about to leave its queue is left to do so, and the object's end waits for it | It takes the lock of a freed object |
 | `AwaitServer`: a caller goes on only once no server has it in hand | The server reaches a freed caller |
-| `StayOn`: a CPU is not taken from a thread that has another in hand, is leaving a queue, or goes past waits that are over | Another CPU waits for a thread that does not run |
+| `AwaitWake`: whoever frees a thread waits for the wake that the event which ended its wait owes it | The event reaches a freed thread |
+| `StayOn`: a CPU is not taken from a thread that has another in hand, is leaving a queue, goes past waits that are over, owes a wake, or is on its way into a wait | Another CPU waits for a thread that does not run |
+| `RereadSet`: an event that goes past waits in a wait set reads the member's link to the set again in each hold | It reaches a freed set |
 | `PastInTurns`: one hold takes a fixed number of threads off | A hold grows with the waits that are over |
 | `OfferFirst`: an event is at the object before it goes past waits that are over | A thread that came meanwhile waits for what is there |
 

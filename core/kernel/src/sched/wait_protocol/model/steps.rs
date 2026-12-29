@@ -157,6 +157,7 @@ impl Taking<'_>
             | Do::Quit(_)
             | Do::LeaveQueue(..)
             | Do::Past(..)
+            | Do::PastInSet(..)
             | Do::PostLate(..)
             | Do::Meet => self.word_step(step),
             Do::Close
@@ -245,7 +246,13 @@ impl Taking<'_>
 
     /// Release each waiter of `queue` in turn, as one outcome each. False when
     /// there is none.
-    pub fn release_one(&mut self, queue: Queue, told: Told, then: &[Do]) -> Result<bool, Broken>
+    pub fn release_one(
+        &mut self,
+        queue: Queue,
+        told: Told,
+        place: Place,
+        then: &[Do],
+    ) -> Result<bool, Broken>
     {
         let waiters = self.waiting(queue);
         for &at in &waiters
@@ -253,7 +260,7 @@ impl Taking<'_>
             let before = self.s;
             self.release(at, told)?;
             self.then(then);
-            self.then(&[Do::Wake(at, Place::Any)]);
+            self.then(&[Do::Wake(at, place)]);
             self.done();
             self.s = before;
         }
@@ -272,9 +279,18 @@ impl Taking<'_>
         {
             if !self.over(Queue::WaitSet, ALL).is_empty()
             {
-                return self.past(Queue::WaitSet, ALL);
+                return self.past_in_set(on, ALL);
             }
-            return Ok(!self.release_one(Queue::WaitSet, Told::Badge(badge), &[])?);
+            // By the word nothing reaches the set through a thread off its queue.
+            let place = if !self.model.by_word() && self.model.keeps(Rule::WakeUnderMember)
+            {
+                Place::UnderMember
+            }
+            else
+            {
+                Place::Any
+            };
+            return Ok(!self.release_one(Queue::WaitSet, Told::Badge(badge), place, &[])?);
         }
         Ok(true)
     }
@@ -591,13 +607,18 @@ impl Taking<'_>
                 if bits != 0
                 {
                     let told = Told::Bits(u16::from(bits));
-                    return Ok(!self.release_one(Queue::Notification, told, &[])?);
+                    return Ok(!self.release_one(Queue::Notification, told, Place::Any, &[])?);
                 }
             }
             Do::Post(entry) =>
             {
                 let past = self.post_past(entry)?;
-                if self.release_one(Queue::Events, Told::Entry(u16::from(entry)), &[])? || past
+                if self.release_one(
+                    Queue::Events,
+                    Told::Entry(u16::from(entry)),
+                    Place::Any,
+                    &[],
+                )? || past
                 {
                     return Ok(false);
                 }

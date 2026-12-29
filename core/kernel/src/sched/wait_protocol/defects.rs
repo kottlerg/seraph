@@ -6,8 +6,8 @@
 //! The guarantees on what the protocol was before each fix.
 //!
 //! Every case is a scene that keeps the guarantees under all the rules, and
-//! breaks one without the rule its defects' fix brought. The last cases say how
-//! a fault ends, which no scene of the kernel's code does.
+//! breaks one without the rule its defects' fix brought, or counts on. The last
+//! cases say how a fault ends, which no scene of the kernel's code does.
 
 use super::model::{Broken, Model, Rule};
 use super::stand::{Act, Does, On, Only, Scene, Told};
@@ -70,6 +70,12 @@ impl Defect
     const fn ticks(mut self, ticks: &'static [usize]) -> Self
     {
         self.scene.ticks = ticks;
+        self
+    }
+
+    const fn members(mut self, members: &'static [On]) -> Self
+    {
+        self.scene.members = members;
         self
     }
 
@@ -188,6 +194,19 @@ pub const DEFECTS: &[Defect] = &[
             on(2, &[Act::Drop(On::Notification)]),
         ],
     ),
+    // A set's thread, claimed but not yet woken, still names the set. No
+    // defect is known: the canceller's ticket of #501 counts on this rule.
+    defect(
+        &[],
+        Rule::WakeUnderMember,
+        Broken::Freed,
+        &[
+            on(0, &[Act::WaitAny { for_ticks: 0 }]),
+            on(1, &[Act::Send(1)]),
+            on(2, &[Act::Drop(On::WaitSet), Act::Upcall(0)]),
+        ],
+    )
+    .members(&[On::Notification]),
     defect(
         &[513],
         Rule::ClaimBeforeUse,

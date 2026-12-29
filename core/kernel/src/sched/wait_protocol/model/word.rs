@@ -181,7 +181,41 @@ impl Taking<'_>
         {
             return self.try_receive(seen);
         }
+        let left = !self.offers(queue.on()).is_empty();
+        let through = self.go_past(queue, seen, |rest| Do::Past(queue, rest))?;
+        if through && left
+        {
+            return self.ring(queue.on());
+        }
+        Ok(through)
+    }
+
+    /// The same for a member of the wait set, which holds no reference on the
+    /// set: the set's end takes the member's name for it away first, under the
+    /// member's lock.
+    pub fn past_in_set(&mut self, member: On, seen: u8) -> Result<bool, Broken>
+    {
+        if !self.s.objects[member as usize].member && self.model.keeps(Rule::RereadSet)
+        {
+            return Ok(true);
+        }
+        self.go_past(Queue::WaitSet, seen, |rest| Do::PastInSet(member, rest))
+    }
+
+    /// One hold of the way past the threads of `queue` and `seen`, and the step
+    /// that goes on. True when nothing is left to do here.
+    fn go_past(
+        &mut self,
+        queue: Queue,
+        seen: u8,
+        on_with: impl Fn(u8) -> Do,
+    ) -> Result<bool, Broken>
+    {
         let on = queue.on();
+        if self.s.objects[on as usize].freed
+        {
+            return Err(Broken::Freed);
+        }
         let offers = self.offers(on);
         if offers.is_empty()
         {
@@ -202,21 +236,10 @@ impl Taking<'_>
             }
         }
         let past = self.take_off(queue, seen, |s, rest| {
-            s.then(&[Do::Past(queue, rest)]);
+            s.then(&[on_with(rest)]);
             Ok(())
         })?;
-        if given || past
-        {
-            return Ok(false);
-        }
-        if queue == Queue::WaitSet
-        {
-            Ok(true)
-        }
-        else
-        {
-            self.ring(on)
-        }
+        Ok(!given && !past)
     }
 
     /// A post that finds a wait that is over leaves its entry, and goes on.
@@ -239,6 +262,10 @@ impl Taking<'_>
 
     fn post_late(&mut self, entry: u8, seen: u8) -> Result<bool, Broken>
     {
+        if self.s.objects[Queue::Events.on() as usize].freed
+        {
+            return Err(Broken::Freed);
+        }
         let past = self.take_off(Queue::Events, seen, |s, rest| {
             s.then(&[Do::PostLate(entry, rest)]);
             Ok(())
@@ -343,6 +370,7 @@ impl Taking<'_>
         match step
         {
             Do::Past(queue, seen) => return self.past(queue, seen),
+            Do::PastInSet(member, seen) => return self.past_in_set(member, seen),
             Do::PostLate(entry, seen) => return self.post_late(entry, seen),
             Do::Meet => return self.meet(),
             Do::Own(caller, taken) => self.own(caller, taken)?,

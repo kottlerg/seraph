@@ -199,20 +199,52 @@ fn a_wait_that_is_over_keeps_no_other_waiting()
             .map(|kinds| kinds.expect("the scene ends alike"))
             .collect()
     });
-    let queues = [
-        Queue::Notification,
-        Queue::Events,
-        Queue::WaitSet,
-        Queue::Send,
-    ];
-    let past = queues.map(|queue| Do::Past(queue, 0));
-    for step in past.iter().chain(&[Do::Meet])
+    let past = [Queue::Notification, Queue::Events, Queue::Send].map(|queue| Do::Past(queue, 0));
+    let others = [Do::PastInSet(On::Notification, 0), Do::Meet];
+    for step in past.iter().chain(&others)
     {
         let kind = step.kind();
         assert!(
             taken.iter().any(|kinds| kinds.contains_key(&kind)),
             "no scene takes {step:?}"
         );
+    }
+}
+
+/// The rules of the kernel's claim that the word leaves nothing to do: they are
+/// about the lock of an object that an event from outside has to find, and
+/// about a caller off its queue that no server has yet.
+const FALL_AWAY: &[Rule] = &[
+    Rule::RebindUnderLock,
+    Rule::TicketPinsSource,
+    Rule::WakeUnderMember,
+    Rule::WaitInTurn,
+    Rule::CarryInTurn,
+];
+
+/// Without any other of these rules, its scene still breaks a guarantee.
+#[test]
+fn a_claim_by_the_word_keeps_the_other_rules_of_the_past_defects()
+{
+    let fixes = |rule: &Rule| DEFECTS.iter().any(|case| case.without == *rule);
+    assert!(FALL_AWAY.iter().all(fixes), "a rule with no scene");
+    for case in DEFECTS
+    {
+        let without = Model {
+            preempts: case.preempts,
+            claims: Claims::ByWord,
+            without: Some(case.without),
+            ..Model::of(case.scene)
+        };
+        let falls_away = FALL_AWAY.contains(&case.without);
+        match without.explore(STATES)
+        {
+            Ok(_) => assert!(falls_away, "{:?} is of no use", case.without),
+            Err((broken, way)) =>
+            {
+                assert!(!falls_away, "{:?}: {broken:?}:\n{way}", case.without);
+            }
+        }
     }
 }
 
@@ -234,6 +266,14 @@ const fn need(rule: Rule, broken: Broken, scene: Scene) -> Need
         scene,
         preempts: [0; CPUS],
     }
+}
+
+/// A scene that breaks when a CPU is taken from a thread another waits for.
+const fn preempted(cpu: usize, scene: Scene) -> Need
+{
+    let mut need = need(Rule::StayOn, Broken::Unbounded, scene);
+    need.preempts[cpu] = 1;
+    need
 }
 
 const NEEDS: &[Need] = &[
@@ -282,21 +322,82 @@ const NEEDS: &[Need] = &[
             ],
         ),
     ),
-    Need {
-        preempts: [1, 0, 0],
-        ..need(
-            Rule::StayOn,
-            Broken::Unbounded,
-            scene(
+    need(
+        Rule::AwaitWake,
+        Broken::Freed,
+        scene(
+            &[],
+            &[
+                on(0, &[Act::Wait { for_ticks: 0 }]),
+                on(1, &[Act::Send(1)]),
+                on(2, &[Act::Kill(0)]),
+            ],
+        ),
+    ),
+    // Before it leaves its queue.
+    preempted(
+        0,
+        scene(
+            &[1],
+            &[
+                on(0, &[Act::Wait { for_ticks: 1 }]),
+                on(0, &[Act::Yield]),
+                on(1, &[Act::Send(1)]),
+            ],
+        ),
+    ),
+    // Between a wait it ended and the wake, for which a kill waits.
+    preempted(
+        1,
+        scene(
+            &[],
+            &[
+                on(0, &[Act::Wait { for_ticks: 0 }]),
+                on(1, &[Act::Send(1), Act::Yield]),
+                on(1, &[Act::Kill(0)]),
+            ],
+        ),
+    ),
+    // At the end of a server, with its caller in hand.
+    preempted(
+        2,
+        scene(
+            &[0, 2],
+            &[
+                on(0, &[Act::Receive { for_ticks: 0 }]),
+                on(1, &[Act::Call { for_ticks: 1 }]),
+                on(2, &[Act::Kill(0)]),
+            ],
+        ),
+    ),
+    // Between a receive's link and the callers it has still to look at.
+    preempted(
+        2,
+        scene(
+            &[1],
+            &[
+                on(0, &[Act::Call { for_ticks: 1 }]),
+                on(1, &[Act::Call { for_ticks: 0 }]),
+                on(2, &[Act::Receive { for_ticks: 0 }]),
+            ],
+        ),
+    ),
+    need(
+        Rule::RereadSet,
+        Broken::Freed,
+        Scene {
+            cpus: 2,
+            members: &[On::Notification],
+            ..scene(
                 &[1],
                 &[
-                    on(0, &[Act::Wait { for_ticks: 1 }]),
-                    on(0, &[Act::Yield]),
+                    on(0, &[Act::WaitAny { for_ticks: 1 }, Act::Drop(On::WaitSet)]),
+                    on(0, &[Act::WaitAny { for_ticks: 1 }, Act::TryWait]),
                     on(1, &[Act::Send(1)]),
                 ],
-            ),
-        )
-    },
+            )
+        },
+    ),
     need(
         Rule::PastInTurns,
         Broken::Unbounded,

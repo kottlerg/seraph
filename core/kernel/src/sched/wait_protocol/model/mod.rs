@@ -139,6 +139,9 @@ pub enum Place
     Any,
     /// Any but the waker's, which stays in the kernel.
     Elsewhere,
+    /// Any, and the waker still holds the lock of the member it woke a thread
+    /// of the wait set for.
+    UnderMember,
 }
 
 /// A switch under way to `next`.
@@ -247,6 +250,9 @@ pub enum Do
     /// Go on past waits that are over, for what an event left at the object or
     /// for a poll: the threads still to look at, a bit for each.
     Past(Queue, u8),
+    /// The same in the wait set of the object, which the event names no other
+    /// way.
+    PastInSet(On, u8),
     /// The same for a post that has still to leave its entry.
     PostLate(u8, u8),
     /// Look on for a partner for this thread, which waits at the endpoint.
@@ -289,12 +295,33 @@ pub type Kind = (Discriminant<Do>, Option<Queue>, Option<Discriminant<Mode>>);
 
 impl Do
 {
-    /// Whether another thread waits for this step, or may be missed until it.
-    const fn is_brief(&self) -> bool
+    /// Whether another thread waits for this step, or an event may be missed
+    /// until it: the claim of a caller in hand, the leave of a queue, the rest
+    /// of the way past waits that are over, what a claimed thread still needs
+    /// until its wake, and the rest of the way into a wait.
+    const fn is_awaited(&self) -> bool
     {
         matches!(
             self,
-            Self::Own(..) | Self::LeaveQueue(..) | Self::Past(..) | Self::PostLate(..) | Self::Meet
+            Self::Own(..)
+                | Self::LeaveQueue(..)
+                | Self::Past(..)
+                | Self::PastInSet(..)
+                | Self::PostLate(..)
+                | Self::Meet
+                | Self::Wake(..)
+                | Self::UnpinEnded(_)
+                | Self::Bind(..)
+                | Self::CommitCall(_)
+                | Self::HandOver(_)
+                | Self::Finish(_)
+                | Self::LinkPassed(_)
+                | Self::Seek(_, Some(_))
+                | Self::ParkReceive(_)
+                | Self::Withdraw(_)
+                | Self::ParkClaimed(_)
+                | Self::ListSleep
+                | Self::WakeCaller(_)
         )
     }
 
@@ -511,8 +538,9 @@ pub enum Broken
     LentOut,
 }
 
-/// A rule of the protocol: each the fix of a past defect, but those from
-/// [`Self::QuitBeforeNext`] on, which a claim by the word needs.
+/// A rule of the protocol: each the fix of a past defect, or what one counts
+/// on, but those from [`Self::QuitBeforeNext`] on, which a claim by the word
+/// needs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Rule
 {
@@ -544,6 +572,9 @@ pub enum Rule
     /// A canceller holds a ticket on the source's lock before it lets the
     /// waiter go, and a source is freed after the last ticket.
     TicketPinsSource,
+    /// An event at a member of a wait set wakes the set's thread before it lets
+    /// go the member's lock, which the set's end takes.
+    WakeUnderMember,
     /// A replier uses its caller only after it claimed it.
     ClaimBeforeUse,
     /// A fault's delivery pins its handler's endpoint.
@@ -572,9 +603,16 @@ pub enum Rule
     SpareLeaving,
     /// A caller goes on only once no server has it in hand.
     AwaitServer,
-    /// A CPU is not taken from a thread that has another in hand, is about to
-    /// leave a queue, or has still to go past waits that are over.
+    /// Who frees a thread waits for the wake that the event which ended its
+    /// wait still owes it.
+    AwaitWake,
+    /// A CPU is not taken from a thread that another waits for: one that has a
+    /// caller in hand, is about to leave a queue, has still to go past waits
+    /// that are over, or owes a wake. Nor from one on its way into a wait.
     StayOn,
+    /// An event that goes on past waits in a wait set reads the set's name again
+    /// from its object in each hold, which alone keeps the set.
+    RereadSet,
     /// One hold takes a bounded number of waits that are over off a queue.
     PastInTurns,
     /// An event is at the object before it goes on past waits that are over.
@@ -862,9 +900,9 @@ impl Model
             return Ok(());
         };
         taking.masked = false;
-        let todo = &s.threads[usize::from(current)].todo;
-        let step = todo.top().expect("a running thread has a step");
-        let stays = self.by_word() && self.keeps(Rule::StayOn) && step.is_brief();
+        let th = &s.threads[usize::from(current)];
+        let step = th.todo.top().expect("a running thread has a step");
+        let stays = self.keeps(Rule::StayOn) && th.todo.has(|step| step.is_awaited());
         if own.preempts > 0 && !stays
         {
             taking.s.cpus[cpu].preempts -= 1;
@@ -924,7 +962,7 @@ impl Model
                 return Err(Broken::StaleLink);
             }
             let runs = s.cpus.iter().any(|cpu| cpu.current == Some(small(at)));
-            if self.by_word() && !runs && th.todo.has(|step| step.is_brief())
+            if !runs && th.todo.has(|step| step.is_awaited())
             {
                 return Err(Broken::Unbounded);
             }

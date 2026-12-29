@@ -18,14 +18,15 @@
 //! the round and waits for the end itself, bounded by [`READER_DEADLINE_MS`],
 //! after which it destroys the reader. One reader runs at a time.
 //!
-//! sessiond reads the buffer only after the reader's observed exit of 0, so
-//! no writer is alive while it decodes: the buffer's writable copy was held by
-//! the reader alone, whose `CSpace` died with it, and sessiond revokes every
-//! copy derived from its own cap before it maps the buffer, read-only, and
-//! copies it out once (`shmem::PeerMemory`). A crash, an exit other than 0,
-//! the deadline or a stop refuses the statement, logged, and decodes nothing
-//! of it. On every outcome sessiond deletes its cap on the buffer, gives the
-//! buffer back to memmgr, and releases the reader's node.
+//! sessiond reads the buffer only after the reader's observed exit of 0, so no
+//! writer is alive while it decodes: the buffer's writable copy was held by the
+//! reader alone, whose `CSpace` died with it, and sessiond revokes every copy
+//! derived from its own cap before it maps the buffer, read-only, and copies it
+//! out once (`shmem::PeerMemory`). A buffer one revoke does not clear of
+//! copies, a crash, an exit other than 0, the deadline or a stop refuses the
+//! statement, logged, and decodes nothing of it. On every outcome sessiond
+//! deletes its cap on the buffer, gives the buffer back to memmgr, and releases
+//! the reader's node.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
@@ -44,6 +45,7 @@ use syscall_abi::SyscallError;
 use sessiond_config::profile::Start;
 use sessiond_table::Restarts;
 
+use crate::ends::Ends;
 use crate::profiles::{Machine, Record};
 use crate::trust::{self, Opened};
 use crate::{Sessiond, calls, machine};
@@ -193,6 +195,8 @@ pub struct Reader
     /// Boxed, so the death set's ring adds nothing to sessiond's state on
     /// the stack of its start.
     rounds: Mutex<Option<Box<Rounds>>>,
+    /// What each run's SEND is made and ended through.
+    ends: Ends,
     /// Set for each run's life. The stop thread destroys the reader under
     /// it, and the run clears it before it deletes the handle, so no destroy
     /// names a deleted slot.
@@ -205,7 +209,7 @@ impl Reader
     /// the mapping's range; a part not made is logged, and every read is then
     /// refused `Unmade`. The runs' stop keys start from `seed`, a random draw
     /// of this instance's.
-    pub fn new(seed: u64) -> Self
+    pub fn new(seed: u64, ends: Ends) -> Self
     {
         let rounds = std::os::seraph::create_endpoint().and_then(|endpoint| {
             let deaths = DeathSet::new(
@@ -240,6 +244,7 @@ impl Reader
             serial: Mutex::new(()),
             seed,
             rounds: Mutex::new(rounds),
+            ends,
             running: Mutex::new(Running::default()),
         }
     }
@@ -309,11 +314,13 @@ impl Reader
         let badge = Badge::new(Kind::CLIENT, Rights::NONE, identity).map(Badge::raw);
         let send = badge
             .and_then(|badge| {
-                syscall::cap_derive_badge(rounds.endpoint, syscall::RIGHTS_EP_SEND, badge).ok()
+                self.ends.make(|| {
+                    syscall::cap_derive_badge(rounds.endpoint, syscall::RIGHTS_EP_SEND, badge).ok()
+                })
             })
             .unwrap_or(0);
         // Observed before it runs, so no end of it goes unposted; procmgr
-        // takes a copy of `send`, which stays here, so its revoke ends the
+        // takes a copy of `send`, which stays here, so its end ends the
         // copy procmgr installed.
         let configured = (send != 0)
             .then_some(())
@@ -351,11 +358,7 @@ impl Reader
         *self.running() = Running::default();
         calls::destroy_process(handle);
         let _ = syscall::cap_delete(handle);
-        if send != 0
-        {
-            let _ = syscall::cap_revoke_all(send);
-            let _ = syscall::cap_delete(send);
-        }
+        self.ends.end(send);
         outcome
     }
 }
@@ -545,11 +548,12 @@ impl Buffer
     }
 
     /// Copy the buffer out, once its writer has exited: revoke every copy
-    /// derived from sessiond's cap, map the buffer read-only at `va`, copy
-    /// it, and unmap it.
+    /// derived from sessiond's cap, map the buffer read-only at `va`, copy it,
+    /// and unmap it. A buffer with more copies than one revoke covers is
+    /// refused: the reader makes none.
     fn copy_out(&self, va: u64) -> Result<Box<[u8; BUFFER_SIZE]>, Refusal>
     {
-        let _ = syscall::cap_revoke_all(self.cap);
+        syscall::cap_revoke(self.cap).map_err(|e| Refusal::Unmade(e.unsigned_abs()))?;
         let mut out = Vec::new();
         out.try_reserve_exact(BUFFER_SIZE)
             .map_err(|_| Refusal::Unmade(0))?;

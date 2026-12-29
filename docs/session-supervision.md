@@ -324,7 +324,9 @@ session's end; no revoke waits on the server the endpoint reaches.
   `clients.<profile>` line, or the `clients` list of the server's own profile, an image profile or a
   statement's machine profile. A client's SEND, and the resolver's, is revoked at the client's end,
   and two servers cannot correlate one client.
-- **At the session's end** sessiond revokes the originals it holds and tells vfsd and logd; vfsd
+- **At the session's end** sessiond revokes the capabilities it holds on the endpoints, in one call
+  each, what a call leaves being ended by a thread of its own
+  ([sessiond](../services/sessiond/README.md) § Ends), and tells vfsd and logd; vfsd
   revokes the fs-driver endpoints it created for the session; logd drains the session's endpoint
   before sessiond destroys it.
 
@@ -403,10 +405,11 @@ own before the header, so the statement is refused rather than taken without tha
 with the counts of both, is written last.
 
 **No writer at decode.** The buffer's writable cap is held only by the reader, whose CSpace dies
-with it. sessiond keeps the allocation cap, revokes every cap derived from it
-(`cap_revoke_all`) once it has observed the reader's exit of 0, maps the buffer read-only only
-then, and copies it once into its own memory before it decodes, so no process can write what
-sessiond reads and a reader that is killed mid-write leaves no header to accept.
+with it. sessiond keeps the allocation cap, revokes every cap derived from it once it has observed
+the reader's exit of 0, with one `SYS_CAP_REVOKE`, and refuses the statement when that does not
+clear the buffer, maps the buffer read-only only then, and copies it once into its own memory before
+it decodes, so no process can write what sessiond reads and a reader that is killed mid-write leaves
+no header to accept.
 
 **Judging and applying.** sessiond decodes the copy under the parser rule
 (`sessiond_config::record::decode`), then judges each profile as an image profile is judged, and by

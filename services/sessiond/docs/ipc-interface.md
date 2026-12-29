@@ -431,7 +431,7 @@ originals are revoked at each end of its session that a restart follows, and fre
 place, so a SEND a client took before the restart is dead and the client resolves again. sessiond
 hands out a copy of the session's resolved parent for the `uses` entry the badge's right names,
 making the parent from the current original, with an identity drawn for the session after the
-server's last restart, when it holds none or the renewal revoked it. The parent is revoked at the
+server's last restart, when it holds none made from that original. The parent is revoked at the
 client's end and at the server's next renewal, and the copy with it.
 
 No data word and no cap.

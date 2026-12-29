@@ -567,14 +567,13 @@ unsafe fn map_range(
     grant: crate::mm::paging::LeafGrant,
 ) -> Result<(), SyscallError>
 {
-    use crate::arch::current::paging::USER_MAP_GROUP_PAGES;
     use crate::mm::PAGE_SIZE;
+    use crate::mm::page_table::GROUP_BYTES;
 
     // SAFETY: the caller's contract.
     let aspace = unsafe { &*aspace };
     // SAFETY: the caller's contract.
     let aso = unsafe { &*aso };
-    let group_bytes = (USER_MAP_GROUP_PAGES as u64).wrapping_mul(PAGE_SIZE as u64);
     // The piece's pages; the range is one piece, at most 512 pages.
     let pages = (virts.end.wrapping_sub(virts.start) / PAGE_BYTES) as usize;
     // A one-page call maps its page with the page's own invalidation: a piece
@@ -602,18 +601,18 @@ unsafe fn map_range(
     while virt < virts.end && frame < phys.end
     {
         // Each lies below its range's end, so neither difference wraps.
-        let group_flags = (group_bytes > PAGE_SIZE as u64
-            && virts.end.wrapping_sub(virt) >= group_bytes
-            && phys.end.wrapping_sub(frame) >= group_bytes
-            && (virt | frame).is_multiple_of(group_bytes))
-        .then(|| flags.for_frames(frame, group_bytes))
+        let group_flags = (GROUP_BYTES > PAGE_SIZE as u64
+            && virts.end.wrapping_sub(virt) >= GROUP_BYTES
+            && phys.end.wrapping_sub(frame) >= GROUP_BYTES
+            && (virt | frame).is_multiple_of(GROUP_BYTES))
+        .then(|| flags.for_frames(frame, GROUP_BYTES))
         .flatten();
         let step = if let Some(group_flags) = group_flags
             // SAFETY: the caller's contract, for each page of the group, which
             // lies in both ranges.
             && unsafe { aspace.map_group_pooled(virt, frame, group_flags, grant, aso) }
         {
-            group_bytes
+            GROUP_BYTES
         }
         else
         {

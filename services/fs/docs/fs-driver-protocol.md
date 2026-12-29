@@ -786,11 +786,11 @@ not run on; the median over five boots of each boot's p50)
 
 | Size (B) | x86_64 inline | x86_64 memory-cap | riscv64 inline | riscv64 memory-cap |
 |---------:|--------------:|------------------:|---------------:|-------------------:|
-| 16       | 6 384         | 45 040            | 11 390         | 68 790             |
-| 1 024    | 32 820        | 45 040            | 57 792         | 68 790             |
-| 4 096    | 131 154       | 45 040            | 231 018        | 68 790             |
-| 16 384   | 535 529       | 180 775           | 937 408        | 275 821            |
-| 65 536   | 2 301 103     | 724 323           | 3 945 302      | 1 104 543          |
+| 16       | 6 420         | 44 810            | 11 426         | 68 827             |
+| 1 024    | 32 964        | 44 810            | 57 936         | 68 827             |
+| 4 096    | 131 730       | 44 810            | 231 594        | 68 827             |
+| 16 384   | 537 866       | 179 855           | 939 777        | 275 987            |
+| 65 536   | 2 310 388     | 720 679           | 3 954 781      | 1 105 293          |
 
 A read that fits one inline call costs less inline by both measures: 0.4× the memory-cap read's
 time, and 0.14× (x86_64) and 0.17× (riscv64) its instructions. From 4 KiB on, the memory-cap path

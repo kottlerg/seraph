@@ -2519,6 +2519,46 @@ impl AddressSpaceObject
     }
 }
 
+#[cfg(not(test))]
+impl crate::mm::page_table::Reach for AddressSpaceObject
+{
+    #[inline]
+    fn virt(phys: u64) -> u64
+    {
+        crate::mm::paging::phys_to_virt(phys)
+    }
+}
+
+/// The growth pool as the source of the address space's table frames.
+#[cfg(not(test))]
+impl crate::mm::page_table::TableFrames for AddressSpaceObject
+{
+    const POOLED: bool = true;
+
+    unsafe fn alloc(&self) -> Option<u64>
+    {
+        self.alloc_pt_page()
+    }
+
+    unsafe fn free(&self, phys: u64)
+    {
+        // SAFETY: the caller's contract.
+        unsafe { self.free_pt_page(phys) };
+    }
+
+    unsafe fn keep_for_demotion(&self, phys: u64)
+    {
+        // SAFETY: the caller's contract.
+        unsafe { self.push_demotion_table(phys) };
+    }
+
+    unsafe fn take_kept(&self) -> Option<u64>
+    {
+        // SAFETY: the caller's contract.
+        unsafe { self.pop_demotion_table() }
+    }
+}
+
 /// The header of a `CSpace` body-arena page, in the page's chunk 0
 /// (`cap::arena`; core/kernel/docs/capability-internals.md § Body Arena).
 ///

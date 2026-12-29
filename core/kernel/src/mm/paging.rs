@@ -210,7 +210,7 @@ pub enum CacheMode
 /// On x86-64, `readable` has no effect (all present pages are readable);
 /// it is included for cross-architecture symmetry with RISC-V which
 /// has an explicit R bit.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageFlags
 {
     /// Page is readable (relevant on RISC-V; has no dedicated bit on x86-64).
@@ -292,7 +292,7 @@ impl LeafGrant
     }
 }
 
-/// What a region unmap (`unmap_user_region_pooled`) does with each page table
+/// What a region unmap (`UserTables::unmap_span`) does with each page table
 /// its clear leaves empty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmptyTables
@@ -1186,7 +1186,7 @@ fn map_ap_trampoline(root_va: u64, trampoline: u64, pool: &mut PoolState)
         executable: true,
         cache: CacheMode::WriteBack,
     };
-    arch_paging::map_page(root_va, trampoline, trampoline, rwx, pool)
+    crate::mm::page_table::map_page(root_va, trampoline, trampoline, rwx, pool)
 }
 
 /// Find the handoff stack's guard page (`handoff_guard_for`), reading the
@@ -1226,7 +1226,7 @@ fn map_direct_chunk(
     let rw = direct_map_page_flags(phys, [], None);
     // The direct map ends below the kernel image
     // (`check_direct_map_below_image`), so the address does not wrap.
-    arch_paging::map_large_page(root_va, dm_base.wrapping_add(phys), phys, rw, pool)
+    crate::mm::page_table::map_large_page(root_va, dm_base.wrapping_add(phys), phys, rw, pool)
 }
 
 /// Map the 2 MiB direct-map chunks `[chunks.0, chunks.1)` ([`map_direct_chunk`]).
@@ -1269,7 +1269,7 @@ fn map_direct_pages(
         {
             // The direct map ends below the kernel image
             // (`check_direct_map_below_image`), so the address does not wrap.
-            crate::arch::current::paging::map_page(
+            crate::mm::page_table::map_page(
                 root_va,
                 dm_base.wrapping_add(page),
                 page,
@@ -1350,7 +1350,7 @@ fn map_kernel_image(root_va: u64, info: &BootInfo, pool: &mut PoolState)
         for virt in (virt_start..virt_end).step_by(PAGE_SIZE)
         {
             let pa = virt.wrapping_sub(kv).wrapping_add(kp);
-            arch_paging::map_page(root_va, virt, pa, flags, pool)?;
+            crate::mm::page_table::map_page(root_va, virt, pa, flags, pool)?;
         }
         Ok(())
     };
@@ -1433,7 +1433,7 @@ fn map_boot_stack(root_va: u64, info: &BootInfo, pool: &mut PoolState) -> Result
     };
     for virt in (lo..hi).step_by(PAGE_SIZE)
     {
-        arch_paging::map_page(root_va, virt, virt, rw, pool)?;
+        crate::mm::page_table::map_page(root_va, virt, virt, rw, pool)?;
     }
 
     Ok(())
@@ -1932,7 +1932,7 @@ mod tests
         let buf = make_test_pool_buf(frames);
         let mut pool = PoolState::new_for_test(aligned_start(&buf), frames);
         let (root_va, _) = pool.alloc_frame().unwrap();
-        let map = crate::arch::current::paging::map_page;
+        let map = crate::mm::page_table::map_page;
         let mut phys = 0;
         while phys < top
         {
@@ -1949,14 +1949,8 @@ mod tests
             else
             {
                 let flags = direct_map_page_flags(phys, [], None);
-                crate::arch::current::paging::map_large_page(
-                    root_va,
-                    dm + phys,
-                    phys,
-                    flags,
-                    &mut pool,
-                )
-                .unwrap();
+                crate::mm::page_table::map_large_page(root_va, dm + phys, phys, flags, &mut pool)
+                    .unwrap();
             }
             phys += LARGE_PAGE_SIZE;
         }

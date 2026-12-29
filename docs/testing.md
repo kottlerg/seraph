@@ -2568,7 +2568,7 @@ or body):
   and `sync_instruction_fetch`, which on riscv64 asks every hart for a `fence.i` through SBI
   RFENCE;
 - the TLB-shootdown broadcast: `shootdown`, `shootdown_range`, `service_shootdowns`,
-  `shootdown_remote`, and `needs_remote_shootdown`.
+  `invalidate` (an edit's, in `address_space.rs`), and `needs_remote_shootdown`.
 
 A changed line that only uses a listed type is not on the surface: an import of it, a signature
 or type annotation that names it, a read or write of one of its fields, or a call of one of its
@@ -2637,7 +2637,7 @@ S="$S|enable_x2apic_this_cpu|X2APIC_ENABLED|x2apic_supported|x2apic_enabled"
 S="$S|x2apic_wrmsr_fence|ICR_IDLE_BUDGET_US|WaitTimer|PassClock|AckLadder|spin_until"
 S="$S|MAX_SPINS_PER_UNIT|ACK_[A-Z_]+_US"
 S="$S|handle_ipi|sync_instruction_fetch"
-S="$S|shootdown(_range|_remote)?|service_shootdowns|needs_remote_shootdown"
+S="$S|shootdown(_range)?|invalidate|service_shootdowns|needs_remote_shootdown"
 git diff -W "$B" <head> -- . ':(exclude)*.md' | grep -E "^\+\+\+ |\b($S)\b"
 ```
 

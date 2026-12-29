@@ -1481,7 +1481,7 @@ unsafe fn map_self_with(
 /// reports the page-table pool exhausted, at most [`PT_FUND_ROUNDS`] times. A
 /// map made again maps the pages an earlier attempt mapped in place: the
 /// kernel replaces a page's leaf with the same one
-/// (`LeafPiece::map_page`). Returns the last map's error otherwise,
+/// (`Edit::map`). Returns the last map's error otherwise,
 /// which can leave the window's first pages mapped.
 ///
 /// # Safety

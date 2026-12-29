@@ -328,8 +328,9 @@ functions map words to words and touch no table but where a group is named:
   joined, written whole, and read for its accessed state. These functions take the leaf table. Their
   defaults make every page a group of its own, which is x86-64's case.
 
-`mm::page_table` flushes no TLB. An edit returns what it changed, and the address space makes the
-invalidation it owes ([memory-internals.md](memory-internals.md) § SMP TLB Shootdown).
+`UserTables` flushes no TLB: its functions return what they changed. `mm::page_table::Edit` calls
+them, and settles the invalidation they owe with the address space's own
+([memory-internals.md](memory-internals.md) § Edits of an Address Space).
 
 ### Paging Features and Memory Types
 
@@ -1502,5 +1503,3 @@ equally clearly.
 [Syscall Interface Specification](syscalls.md),
 [Device Management](../../../docs/device-management.md),
 [Platform Requirements](../../../docs/platform-requirements.md)
-
-

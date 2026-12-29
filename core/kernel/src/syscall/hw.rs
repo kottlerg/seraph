@@ -658,7 +658,7 @@ pub fn sys_mmio_map(tf: UserFrame) -> Result<super::Progress, SyscallError>
     let _recorded = unsafe { record_mapping(mmio, page_count, space, virt_base) }?;
 
     // Map the pages from `offset_pages` on, in the 2 MiB pieces of
-    // `long_call::in_pieces`, each one `LeafPiece`, so that the leaves a piece
+    // `long_call::in_pieces`, each one `Edit`, so that the leaves a piece
     // replaces cost one remote invalidation; no lock is held between two
     // pages.
     // SAFETY: as_ptr is the AddressSpace of the AddressSpaceObject `as_slot`
@@ -681,8 +681,7 @@ pub fn sys_mmio_map(tf: UserFrame) -> Result<super::Progress, SyscallError>
             // SAFETY: aso wraps aspace, both resolved from the same
             // capability; the piece is page-aligned in the user range
             // (validated above); no lock is held.
-            let mut piece =
-                unsafe { crate::mm::address_space::LeafPiece::begin(aspace, aso, va, pages) };
+            let mut piece = unsafe { crate::mm::page_table::Edit::piece(aspace, aso, va, pages) };
             for i in 0..pages as u64
             {
                 let offset = i.wrapping_mul(PAGE_BYTES);
@@ -690,7 +689,7 @@ pub fn sys_mmio_map(tf: UserFrame) -> Result<super::Progress, SyscallError>
                 // frame is a 4 KiB-aligned frame of a kernel-provisioned Mmio
                 // boot object.
                 unsafe {
-                    piece.map_page(
+                    piece.map(
                         va.wrapping_add(offset),
                         phys_base.wrapping_add(offset),
                         page_flags,

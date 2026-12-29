@@ -483,87 +483,6 @@ pub fn mappings_in(phys: u64, len: u64) -> u64
     FRAME_MAP.mappings_in(phys, len)
 }
 
-/// Runs of frames whose leaf mappings a walk has cleared and whose counts are
-/// lowered only once the TLB invalidation covering those leaves is complete
-/// (`core/kernel/docs/memory-internals.md` § Frame Map Table).
-pub struct ReleaseBatch
-{
-    /// `(first frame, frame count)` runs of physically contiguous frames.
-    runs: [(u64, u64); RELEASE_RUNS],
-    len: usize,
-}
-
-impl Default for ReleaseBatch
-{
-    fn default() -> Self
-    {
-        Self::new()
-    }
-}
-
-/// Runs one [`ReleaseBatch`] holds before its owner must invalidate and drain.
-/// A full batch never fails a walk: `AddressSpace::batch_cleared_frame`
-/// invalidates, drains and pushes again, so the size only sets the round count.
-const RELEASE_RUNS: usize = 16;
-
-impl ReleaseBatch
-{
-    /// An empty batch.
-    #[must_use]
-    pub const fn new() -> Self
-    {
-        Self {
-            runs: [(0, 0); RELEASE_RUNS],
-            len: 0,
-        }
-    }
-
-    /// Add `phys`, extending the last run when `phys` follows it. Returns
-    /// `false`, adding nothing, when it would need a new run and the batch is
-    /// full.
-    pub fn push(&mut self, phys: u64) -> bool
-    {
-        let p = PAGE_SIZE as u64;
-        if let Some(last) = self.len.checked_sub(1).and_then(|i| self.runs.get_mut(i))
-            && last
-                .1
-                .checked_mul(p)
-                .and_then(|bytes| last.0.checked_add(bytes))
-                == Some(phys)
-        {
-            // A run counts frames of the address space, far below the
-            // saturation point.
-            last.1 = last.1.saturating_add(1);
-            return true;
-        }
-        let Some(run) = self.runs.get_mut(self.len)
-        else
-        {
-            return false;
-        };
-        *run = (phys, 1);
-        // The slot was below RELEASE_RUNS, so the length stays within it.
-        self.len = self.len.saturating_add(1);
-        true
-    }
-
-    /// Lower every batched frame's count in `map` and empty the batch.
-    pub fn release_into(&mut self, map: &FrameMap)
-    {
-        let p = PAGE_SIZE as u64;
-        for &(first, count) in self.runs.iter().take(self.len)
-        {
-            // `push` extends a run only to a frame whose address it computed
-            // without overflow, so no frame of a run wraps.
-            for i in 0..count
-            {
-                map.lower(first.wrapping_add(i.wrapping_mul(p)));
-            }
-        }
-        self.len = 0;
-    }
-}
-
 #[cfg(test)]
 mod tests
 {
@@ -944,40 +863,6 @@ mod tests
     fn removing_an_unrecorded_mapping_is_an_underflow()
     {
         table_with_gib_one().lower(1 << 30);
-    }
-
-    #[test]
-    fn a_release_batch_coalesces_runs_and_lowers_each_frame()
-    {
-        let map = table_with_gib_one();
-        let base = 1 << 30;
-        let frames = [base, base + P, base + 2 * P, base + 9 * P];
-        let mut batch = ReleaseBatch::new();
-        for &f in &frames
-        {
-            map.raise(f).unwrap();
-            assert!(batch.push(f));
-        }
-        assert_eq!(batch.len, 2, "three contiguous frames form one run");
-        batch.release_into(map);
-        assert!(!map.any_mapped(base, 10 * P));
-        assert_eq!(batch.len, 0);
-    }
-
-    #[test]
-    fn a_full_release_batch_refuses_a_new_run()
-    {
-        let mut batch = ReleaseBatch::new();
-        for i in 0..RELEASE_RUNS as u64
-        {
-            assert!(batch.push((1 << 30) + 2 * i * P));
-        }
-        let last = (1 << 30) + 2 * (RELEASE_RUNS as u64 - 1) * P;
-        assert!(
-            batch.push(last + P),
-            "extending the last run needs no new run"
-        );
-        assert!(!batch.push(last + 3 * P));
     }
 }
 

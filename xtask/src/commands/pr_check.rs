@@ -13,11 +13,13 @@
 //! rule of § Style stays with the reader: it needs no precise definition to
 //! be followed, and a script would need one.
 //! `pr-check` adds the pull request: § PR-body checklist discipline (unticked
-//! boxes, the validated head and its delta), § Milestones, tool output in the
+//! boxes, the validated head and its delta, the local proof runs the change
+//! owes), § Milestones, tool output in the
 //! body (§ Style), the Issues the body closes or references, and, with
 //! `--gate`, the merge gate (check rollup, merge state, `master` included or
 //! its change disjoint from the PR's files, a tip whose batch admits the
-//! merge, and a passing review record for the head).
+//! merge, and a passing review record for the head). The gate also names the
+//! newest verdict of `kani-fuzz.yml` on `master`, which refuses nothing.
 //!
 //! What needs judgment stays with the pre-merge review: whether the body's
 //! claims match the diff, whether an acceptance item is delivered, and which
@@ -35,6 +37,7 @@ use crate::context::Context as BuildContext;
 use crate::diag::{Diag, Strictness, report};
 use crate::gh;
 use crate::markdown::marked_lines;
+use crate::proof_runs::{self, Tree};
 use crate::regex::Regex;
 use crate::tasklist::{TaskItem, task_item};
 use crate::util::{run_cmd_capture, step};
@@ -1485,6 +1488,33 @@ fn check_validated_head(
     )
 }
 
+// ── Local proof runs ──────────────────────────────────────────────────────────
+
+/// Each harness of `owed`, the local proof runs the change owes, that the body's
+/// `## Validation` section does not name (docs/conventions.md § PR-body
+/// checklist discipline). Whether the report of one it names is complete
+/// stays with the audit.
+fn check_proof_runs(owed: &[proof_runs::Owed], body: &str) -> Vec<Diag>
+{
+    let section = section(body, "## Validation").unwrap_or_default();
+    proof_runs::unreported(owed, &section)
+        .into_iter()
+        .map(|proof| {
+            Diag::error(
+                "pr-proof-runs",
+                format!("{} {}", proof.package, proof.path),
+                format!(
+                    "the change owes a local run of this harness ({}), and the `## Validation` \
+                     section names none; run `{}` and report its verification time, the \
+                     run's peak resident memory, its unwind bounds and the head it ran at",
+                    proof.why,
+                    proof.command()
+                ),
+            )
+        })
+        .collect()
+}
+
 // ── Issues and milestones ─────────────────────────────────────────────────────
 
 /// What the checks read of an Issue.
@@ -2736,20 +2766,265 @@ fn read_base_ci(root: &Path, branch: &str, tip: &str) -> (BaseCi, Option<u64>)
             // A re-run in progress keeps its earlier attempt's verdict.
             let earlier = match id
             {
-                Some(id) if rerunning && attempt > 1 =>
-                {
-                    let path = format!(
-                        "repos/{{owner}}/{{repo}}/actions/runs/{id}/attempts/{}",
-                        attempt.saturating_sub(1)
-                    );
-                    gh::json(root, &["api", &path]).ok()
-                }
+                Some(id) if rerunning && attempt > 1 => read_earlier(root, id, attempt),
                 _ => None,
             };
             (base_ci(&runs, earlier.as_ref()), id)
         }
         Err(err) => (BaseCi::Unknown(format!("{err:#}")), None),
     }
+}
+
+/// The attempt before `attempt` of the run `id`; `None` when it could not be read.
+fn read_earlier(root: &Path, id: u64, attempt: u64) -> Option<Value>
+{
+    let path = format!(
+        "repos/{{owner}}/{{repo}}/actions/runs/{id}/attempts/{}",
+        attempt.saturating_sub(1)
+    );
+    gh::json(root, &["api", &path]).ok()
+}
+
+/// The workflow that proves and fuzzes on the base branch, whose newest
+/// verdict the gate prints.
+const PROOF_WORKFLOW: &str = "kani-fuzz.yml";
+
+/// How many of the newest runs of `PROOF_WORKFLOW` the gate looks for a verdict
+/// in: a newer push replaces the run that waits, so a series of merges leaves
+/// many cancelled, without one.
+const PROOF_RUNS_READ: &str = "200";
+
+/// A run of `PROOF_WORKFLOW` on the base branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProofRun
+{
+    id: u64,
+    /// The attempt `ci` is of: the one before a re-run in progress, when that
+    /// one failed.
+    attempt: u64,
+    commit: String,
+    ci: BaseCi,
+}
+
+impl ProofRun
+{
+    /// The API path of the jobs of the run's attempt.
+    fn jobs(&self) -> String
+    {
+        format!(
+            "repos/{{owner}}/{{repo}}/actions/runs/{}/attempts/{}/jobs?per_page=100",
+            self.id, self.attempt
+        )
+    }
+}
+
+/// What the runs of `PROOF_WORKFLOW` on the base branch say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProofRuns
+{
+    /// Those that have not finished, newest first, down to the verdict's: one
+    /// can wait while another runs.
+    unfinished: Vec<ProofRun>,
+    /// The newest one that finished with a verdict: green or red.
+    verdict: Option<ProofRun>,
+}
+
+/// Read `runs` (`gh run list`'s, newest first). A cancelled or skipped run has
+/// no verdict, nor has one that has not finished, but a re-run in progress
+/// keeps that of the attempt before it, which `earlier` gives by the run's id
+/// and its attempt, unless that attempt succeeded.
+fn proof_runs_of(runs: &Value, mut earlier: impl FnMut(u64, u64) -> Option<Value>) -> ProofRuns
+{
+    let mut out = ProofRuns {
+        unfinished: Vec::new(),
+        verdict: None,
+    };
+    let runs = runs.as_array().map_or(&[][..], Vec::as_slice);
+    for run in runs
+    {
+        let id = run["databaseId"].as_u64().unwrap_or(0);
+        let finished = run["status"].as_str() == Some("completed");
+        let attempt = run["attempt"].as_u64().unwrap_or(1);
+        let ci = if finished
+        {
+            concluded(run["conclusion"].as_str(), run["updatedAt"].as_str())
+        }
+        else if attempt > 1
+            && let Some(earlier) = earlier(id, attempt)
+            && let red @ BaseCi::Red { .. } = concluded(
+                earlier.get("conclusion").and_then(Value::as_str),
+                earlier.get("updated_at").and_then(Value::as_str),
+            )
+        {
+            red
+        }
+        else
+        {
+            BaseCi::Pending
+        };
+        let failed_before = !finished && matches!(ci, BaseCi::Red { .. });
+        let run = ProofRun {
+            id,
+            attempt: attempt.saturating_sub(u64::from(failed_before)),
+            commit: run["headSha"].as_str().unwrap_or("").to_owned(),
+            ci,
+        };
+        if !finished
+        {
+            out.unfinished.push(run.clone());
+        }
+        if matches!(run.ci, BaseCi::Green | BaseCi::Red { .. })
+        {
+            out.verdict = Some(run);
+            break;
+        }
+    }
+    out
+}
+
+/// The names of the jobs of `pages` (a run's jobs, as `gh api --paginate
+/// --slurp` gives them) that failed or ran past their timeout.
+fn failed_jobs(pages: &Value) -> Vec<String>
+{
+    pages
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter_map(|page| page.get("jobs").and_then(Value::as_array))
+        .flatten()
+        .filter(|job| {
+            !matches!(
+                job["conclusion"].as_str(),
+                None | Some("success" | "skipped" | "cancelled" | "neutral")
+            )
+        })
+        .filter_map(|job| job["name"].as_str())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// How far the base branch's tip is past a run's commit.
+fn behind(merges: Option<u64>, base: &str) -> String
+{
+    match merges
+    {
+        Some(0) => format!("at {base}'s tip"),
+        Some(merges) =>
+        {
+            format!("{merges} merge(s) of {base} behind its tip, which it does not cover")
+        }
+        None => format!("at a commit whose distance to {base}'s tip could not be read"),
+    }
+}
+
+/// The `proofs:` line of the gate, and its warning when the newest run with a
+/// verdict failed. `merges` counts the merges past that run's commit, and
+/// `jobs` names its failed jobs. The proofs hold no merge
+/// (docs/conventions.md § CI Gating), so nothing here is an error.
+fn describe_proof_runs(
+    runs: &ProofRuns,
+    merges: Option<u64>,
+    jobs: &[String],
+    base: &str,
+) -> (String, Option<Diag>)
+{
+    let waiting: String = runs
+        .unfinished
+        .iter()
+        .map(|run| {
+            format!(
+                "; run {} of {} has not finished",
+                run.id,
+                short(&run.commit)
+            )
+        })
+        .collect::<Vec<String>>()
+        .concat();
+    let Some(run) = &runs.verdict
+    else
+    {
+        return (
+            format!("no run of {PROOF_WORKFLOW} on {base} has a verdict{waiting}"),
+            None,
+        );
+    };
+    let at = behind(merges, base);
+    let line = format!(
+        "the newest verdict of {PROOF_WORKFLOW} on {base} is run {}'s: {}, at {}, {at}{waiting}",
+        run.id,
+        run.ci.state(),
+        short(&run.commit)
+    );
+    let warning = matches!(run.ci, BaseCi::Red { .. }).then(|| {
+        let jobs = if jobs.is_empty()
+        {
+            "its failed jobs could not be read".to_owned()
+        }
+        else
+        {
+            format!("failed: {}", jobs.join(", "))
+        };
+        Diag::warning(
+            "gate-proof-run",
+            format!("run {}", run.id),
+            format!(
+                "{PROOF_WORKFLOW} failed on {base} at {}, {at}; {jobs}. It holds no merge; \
+                 confirm that the defect is recorded, or fixed since \
+                 (docs/conventions.md § CI Gating)",
+                short(&run.commit)
+            ),
+        )
+    });
+    (line, warning)
+}
+
+/// Print the newest verdict of `PROOF_WORKFLOW` on the base branch, whose tip is
+/// `tip`, and give its warning.
+fn read_proof_runs(root: &Path, branch: &str, base: &str, tip: &str) -> Option<Diag>
+{
+    let runs = match gh::json(
+        root,
+        &[
+            "run",
+            "list",
+            "--workflow",
+            PROOF_WORKFLOW,
+            "--branch",
+            branch,
+            "--limit",
+            PROOF_RUNS_READ,
+            "--json",
+            "databaseId,headSha,status,conclusion,updatedAt,attempt",
+        ],
+    )
+    {
+        Ok(runs) => proof_runs_of(&runs, |id, attempt| read_earlier(root, id, attempt)),
+        Err(err) =>
+        {
+            return Some(Diag::warning(
+                "gate-proof-run",
+                base.to_owned(),
+                format!("the runs of {PROOF_WORKFLOW} could not be read: {err:#}"),
+            ));
+        }
+    };
+    let merges = runs.verdict.as_ref().and_then(|run| {
+        let range = format!("{}..{tip}", run.commit);
+        let count = git(root, &["rev-list", "--first-parent", "--count", &range]).ok()?;
+        count.trim().parse().ok()
+    });
+    let jobs = match &runs.verdict
+    {
+        Some(run) if matches!(run.ci, BaseCi::Red { .. }) =>
+        {
+            gh::json(root, &["api", "--paginate", "--slurp", &run.jobs()])
+                .map_or_else(|_| Vec::new(), |pages| failed_jobs(&pages))
+        }
+        _ => Vec::new(),
+    };
+    let (line, warning) = describe_proof_runs(&runs, merges, &jobs, base);
+    println!("    proofs: {line}");
+    warning
 }
 
 /// Read the batch at the base branch's tip `tip`: its first-parent commits
@@ -2903,6 +3178,10 @@ fn gate(
             format!("how the head stands to {base} could not be read: {err:#}"),
         )),
     }
+    if let Ok(tip) = &tip
+    {
+        out.extend(read_proof_runs(&ctx.root, branch, base, tip));
+    }
     let dir = review::record_dir(ctx, number);
     match review::read_records(&dir)
     {
@@ -2954,6 +3233,9 @@ pub fn run_pr_check(ctx: &BuildContext, args: &PrCheckArgs) -> Result<()>
     let mut diags = check_commits(&pat, &commits);
     diags.extend(check_body(&pat, body));
     diags.extend(check_validated_head(&pat, &ctx.root, body, &base, head)?);
+    let merge_base = git(&ctx.root, &["merge-base", &base, head])?;
+    let proofs = proof_runs::owed(&ctx.root, merge_base.trim(), Tree::Commit(head))?;
+    diags.extend(check_proof_runs(&proofs, body));
     if !pr.get("milestone").is_none_or(Value::is_null)
     {
         diags.push(Diag::error(
@@ -2974,6 +3256,7 @@ pub fn run_pr_check(ctx: &BuildContext, args: &PrCheckArgs) -> Result<()>
 mod tests
 {
     use super::*;
+    use crate::diag::Level;
 
     fn pat() -> Patterns
     {
@@ -4847,6 +5130,165 @@ mod tests
             head_selected(&parse(r#"[{"jobs":[{"name":"select","started_at":""}]}]"#)),
             None
         );
+    }
+
+    /// A run of the proofs as `gh run list` gives it.
+    fn proof_run(id: u64, commit: &str, status: &str, conclusion: &str, attempt: u64) -> String
+    {
+        format!(
+            r#"{{"databaseId":{id},"headSha":"{commit}","status":"{status}",
+            "conclusion":"{conclusion}","updatedAt":"2026-12-29T10:00:00Z","attempt":{attempt}}}"#
+        )
+    }
+
+    fn proof_runs_in(runs: &[String], earlier: Option<&str>) -> ProofRuns
+    {
+        let parse = |text: &str| -> Value { json::parse(text).unwrap() };
+        proof_runs_of(&parse(&format!("[{}]", runs.join(","))), |_, _| {
+            earlier.map(parse)
+        })
+    }
+
+    // Defect caught: a failed run of the proofs passed without a warning, a
+    // cancelled or pending one hiding the failure before it, or a green one
+    // read as the tip's although merges followed it.
+    #[test]
+    fn the_newest_proof_verdict_is_named_and_a_failed_one_warned_of()
+    {
+        let (tip, old) = ("a".repeat(40), "b".repeat(40));
+        let failed = proof_run(7, &old, "completed", "failure", 1);
+        let cancelled = proof_run(8, &tip, "completed", "cancelled", 1);
+        let pending = proof_run(9, &tip, "queued", "", 1);
+        let jobs = ["kani / prove (kernel 1/1)".to_owned(), "fuzz".to_owned()];
+
+        let runs = proof_runs_in(&[pending.clone(), cancelled.clone(), failed], None);
+        let (line, warning) = describe_proof_runs(&runs, Some(4), &jobs, "master");
+        assert!(line.contains("run 7's: failure, at bbbb"), "{line}");
+        assert!(
+            line.contains("4 merge(s) of master behind its tip"),
+            "{line}"
+        );
+        assert!(line.contains("run 9 of aaaa"), "{line}");
+        let warning = warning.unwrap();
+        assert_eq!(warning.rule, "gate-proof-run");
+        assert_eq!(warning.level, Level::Warning);
+        for part in ["bbbb", "kani / prove (kernel 1/1), fuzz", "4 merge(s)"]
+        {
+            assert!(
+                warning.message.contains(part),
+                "{part}: {}",
+                warning.message
+            );
+        }
+
+        // A run in progress, the run a newer push replaced while it waited, and
+        // the newest one waiting.
+        let running = proof_run(5, &old, "in_progress", "", 1);
+        let red = proof_run(4, &old, "completed", "failure", 1);
+        let runs = proof_runs_in(&[pending.clone(), cancelled.clone(), running, red], None);
+        let (line, warning) = describe_proof_runs(&runs, Some(9), &jobs, "master");
+        assert!(line.contains("run 4's: failure"), "{line}");
+        assert!(
+            line.ends_with(
+                "; run 9 of aaaaaaaa has not finished; run 5 of bbbbbbbb has not finished"
+            ),
+            "{line}"
+        );
+        assert!(warning.is_some());
+
+        let green = proof_run(6, &old, "completed", "success", 1);
+        let runs = proof_runs_in(&[cancelled.clone(), green], None);
+        let (line, warning) = describe_proof_runs(&runs, Some(2), &[], "master");
+        assert!(
+            line.contains("success") && line.contains("2 merge(s)"),
+            "{line}"
+        );
+        assert_eq!(warning, None);
+
+        for (runs, unfinished) in [
+            (vec![], false),
+            (vec![cancelled], false),
+            (vec![pending], true),
+        ]
+        {
+            let (line, warning) =
+                describe_proof_runs(&proof_runs_in(&runs, None), None, &[], "master");
+            assert!(
+                line.contains("no run of kani-fuzz.yml on master has a verdict"),
+                "{line}"
+            );
+            assert_eq!(line.contains("has not finished"), unfinished, "{line}");
+            assert_eq!(warning, None);
+        }
+    }
+
+    // Defect caught: a re-run in progress hiding the failure it repeats, or its
+    // failed jobs, which the attempt in progress has no conclusion of.
+    #[test]
+    fn a_re_run_of_the_proofs_keeps_the_failure_before_it()
+    {
+        let rerun = [proof_run(7, "c", "in_progress", "", 2)];
+        let failed = r#"{"conclusion":"failure","updated_at":"2026-12-29T09:00:00Z"}"#;
+        let runs = proof_runs_in(&rerun, Some(failed));
+        assert!(matches!(
+            runs.verdict,
+            Some(ProofRun {
+                id: 7,
+                ci: BaseCi::Red { .. },
+                ..
+            })
+        ));
+        assert_eq!(
+            runs.verdict.unwrap().jobs(),
+            "repos/{owner}/{repo}/actions/runs/7/attempts/1/jobs?per_page=100"
+        );
+        assert_eq!(proof_runs_in(&rerun, None).verdict, None);
+        let finished = proof_run(7, "c", "completed", "failure", 2);
+        let runs = proof_runs_in(&[finished], None);
+        assert_eq!(runs.verdict.unwrap().attempt, 2);
+    }
+
+    // Defect caught: a job that passed, was skipped or was cancelled named as
+    // failed, or a failed one of a later page left out.
+    #[test]
+    fn the_failed_jobs_are_those_that_failed_or_timed_out()
+    {
+        let pages = json::parse(
+            r#"[{"jobs":[{"name":"plan","conclusion":"success"},
+                {"name":"prove (elf 1/3)","conclusion":"timed_out"},
+                {"name":"prove (elf 2/3)","conclusion":"cancelled"}]},
+               {"jobs":[{"name":"fuzz","conclusion":"failure"},
+                {"name":"skipped","conclusion":"skipped"},
+                {"name":"running","conclusion":null}]}]"#,
+        )
+        .unwrap();
+        assert_eq!(failed_jobs(&pages), ["prove (elf 1/3)", "fuzz"]);
+    }
+
+    // Defect caught: a body that names an owed proof run nowhere, or outside
+    // its Validation section, passed.
+    #[test]
+    fn an_owed_proof_run_is_named_in_the_validation_section()
+    {
+        let owed = [proof_runs::Owed {
+            package: "driver-binding".to_owned(),
+            path: "decl::proofs::every_builder_finishes".to_owned(),
+            name: "every_builder_finishes".to_owned(),
+            why: "changed in shared/driver-binding/src/decl.rs".to_owned(),
+        }];
+        let named = "## Validation\n\n- `every_builder_finishes`: 41 s\n";
+        assert_eq!(check_proof_runs(&owed, named), Vec::new());
+        for body in [
+            "",
+            "## Validation\n\nNone owed.\n",
+            "## Summary\n\nevery_builder_finishes\n\n## Validation\n\nNone.\n",
+        ]
+        {
+            let diags = check_proof_runs(&owed, body);
+            assert_eq!(rules(&diags), ["pr-proof-runs"], "{body}");
+            assert_eq!(diags[0].level, Level::Error);
+        }
+        assert_eq!(check_proof_runs(&[], ""), Vec::new());
     }
 
     #[test]

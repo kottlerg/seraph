@@ -742,7 +742,7 @@ unsafe fn record_mapping(
         let aspace = unsafe { &*old_aso.address_space };
         // SAFETY: the range is one an earlier call validated for this region;
         // no lock is held, and an interrupt window may open (contract).
-        unsafe { aspace.maps_region_page(old.va, pages, mmio.base) }
+        unsafe { aspace.maps_region_page(old.va, pages, mmio.base, old_aso) }
     };
     let release = |aso: core::ptr::NonNull<crate::cap::object::AddressSpaceObject>| {
         // SAFETY: the reference the record gave up; no lock is held (contract).

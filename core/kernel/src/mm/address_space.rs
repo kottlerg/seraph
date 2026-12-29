@@ -1200,7 +1200,8 @@ impl AddressSpace
     /// the matching page of the physical span from `phys_base`, leaving any
     /// page the user has since unmapped or remapped to other memory in place,
     /// then invalidate the span's TLB entries on every CPU that runs this
-    /// address space. Returns the number of pages unmapped.
+    /// address space, whether or not a page was unmapped. Returns the number of
+    /// pages unmapped.
     ///
     /// Withdraws a `SYS_MMIO_MAP` mapping when its `Mmio` object is freed
     /// (`MmioObject::withdraw_mappings`). Intermediate page tables stay. The
@@ -1254,8 +1255,9 @@ impl AddressSpace
     /// page of the physical span from `phys_base`: whether
     /// [`unmap_region_if_phys`](Self::unmap_region_if_phys) would find a page to
     /// unmap. The walk stops at the first such page, and goes by the same
-    /// pieces, each under one `pt_lock` hold, with an interrupt window between
-    /// two.
+    /// pieces, each one [`Edit`] ([`Edit::maps_if_phys`]), with an interrupt
+    /// window between two. On `false`, no CPU can use a page of the physical
+    /// span through these addresses any more.
     ///
     /// A `SYS_MMIO_MAP` that finds every mapping record of its `Mmio` object
     /// taken asks it of each (`cap::mmio_mappings`).
@@ -1263,8 +1265,13 @@ impl AddressSpace
     /// # Safety
     /// As [`unmap_region_if_phys`](Self::unmap_region_if_phys).
     #[cfg(not(test))]
-    pub unsafe fn maps_region_page(&self, virt_base: u64, page_count: usize, phys_base: u64)
-    -> bool
+    pub unsafe fn maps_region_page(
+        &self,
+        virt_base: u64,
+        page_count: usize,
+        phys_base: u64,
+        aso: &crate::cap::object::AddressSpaceObject,
+    ) -> bool
     {
         // As in `unmap_region_if_phys`.
         if span_pages(phys_base, page_count).is_none()
@@ -1279,15 +1286,9 @@ impl AddressSpace
                 crate::cap::object::interrupt_window();
             }
             let phys = phys_base.wrapping_add(base.wrapping_sub(virt_base));
-            let (Some(virts), Some(physes)) = (span_pages(base, pages), span_pages(phys, pages))
-            else
-            {
-                return false;
-            };
-            let tables = self.lock_tables();
-            virts
-                .zip(physes)
-                .any(|(virt, phys)| tables.translate(virt).is_some_and(|(p, _)| p == phys))
+            // SAFETY: the piece lies in the caller's span, aso wraps this space,
+            // and no lock is held (contract).
+            unsafe { Edit::piece(self, aso, base, pages) }.maps_if_phys(phys)
         })
     }
 
@@ -2214,11 +2215,11 @@ unsafe impl Edited for AddressSpace
             Flush::Pages { base, pages } => (base, pages as u64, 0),
             Flush::Space => (u64::MAX, 1, 0),
         };
-        // SAFETY: root_phys is a valid page table root; remote names only online
-        // CPUs (enforced by the scheduler), and the shootdown leaves this CPU out
-        // of it and returns at once when no other is in it; preemption is
-        // disabled (`Edited`'s contract); an edit's ranges are at most
-        // RANGE_FLUSH_CEILING_PAGES.
+        // SAFETY: root_phys is a valid page table root; remote names only boot CPU
+        // indices, those `mark_active_on_cpu` set, and the shootdown leaves out
+        // this CPU and those not online, and returns at once when no other is
+        // left; preemption is disabled (`Edited`'s contract); an edit's ranges
+        // are at most RANGE_FLUSH_CEILING_PAGES.
         unsafe {
             crate::mm::tlb_shootdown::shootdown_range(self.root_phys, &remote, virt, pages, tag);
         }

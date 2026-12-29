@@ -1359,18 +1359,20 @@ is checked only when its place is wanted. `sys_mmio_map` claims a record before 
 one that names the place already, or a vacant one. When every record names another place, it asks of
 each record that no other map uses whether one page of its mapping is left
 (`AddressSpace::maps_region_page`), and takes the first with none, whose address-space reference it
-releases through `release_ref`. The records are under one spinlock of the object, a leaf, which is
-not held while a mapping is looked through: a record is marked as checked meanwhile, and a map that
-uses it then keeps it. A map holds its record, and its pin on the object, until it has mapped its
-last page, so a record names every page a call maps, a partial map included, and no map runs when
-the object is torn down.
+releases through `release_ref`. As the withdrawal no longer finds that mapping, the look invalidates
+its span on every CPU that runs the space before the record goes. The records are under one spinlock
+of the object, a leaf, which is not held while a mapping is looked through: a record is marked as
+checked meanwhile, and a map that uses it then keeps it. A map holds its record, and its pin on the
+object, until it has mapped its last page, so a record names every page a call maps, a partial map
+included, and no map runs when the object is torn down.
 
 The object's teardown runs `withdraw_mappings`: for each record,
 `AddressSpace::unmap_region_if_phys` walks the span in 2 MiB pieces, and for each clears, under
 `pt_lock`, each leaf that still maps the matching device page (a page the user has since remapped to
 other memory is left alone), then issues one TLB invalidation for the piece on every CPU that runs
-the space, after the lock is released (plus one under the lock each time the piece's cleared frames
-overflow the frame-map release batch; see [memory-internals.md § Frame Map
+the space, after the lock is released and also when it cleared none, since another CPU can have
+cleared a leaf and not yet invalidated it (plus one under the lock each time the piece's cleared
+frames overflow the frame-map release batch; see [memory-internals.md § Frame Map
 Table](memory-internals.md#frame-map-table)); the device frames are never reallocated, so no frame
 reuse waits on the shootdown. The record's address-space reference is then released through
 `release_ref`, so an address space it was the last reference to goes to the reaper ([§

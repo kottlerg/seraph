@@ -1714,9 +1714,11 @@ impl Owner
 
 /// The owner thread's loop: receive each request on `endpoint`, serve it
 /// from the state the thread owns, and send its reply with the next receive.
-/// It waits on no Notification and calls no thread of logd's; the one lock it
-/// takes is the runtime heap's, as it allocates a retained line and frees an
-/// evicted one (`services/logd/docs/ipc-interface.md` § Owner thread).
+/// It waits on no Notification and calls no thread of logd's. It takes two
+/// locks: the runtime heap's, as it allocates a retained line and frees an
+/// evicted one, and the token reaper's queue's, as a session's reader
+/// subscribes and as such a subscription ends
+/// (`services/logd/docs/ipc-interface.md` § Owner thread).
 fn serve_owner(endpoint: u64, logd: &Logd, ipc_buf: *mut u64) -> !
 {
     let mut guard = RecvGuard::new(recv_diag);
@@ -2385,16 +2387,19 @@ fn subscribe(
         Err(Refused::Grow { chunk, len }) => return Err(NotSubscribed::Grow { chunk, len }),
         Err(Refused::Quota | Refused::Full) => return Err(NotSubscribed::Refused(QUERY_FULL)),
     };
-    let reaper = st.token_reaper.as_deref().filter(|_| reader.is_some());
-    if reader.is_some() && !reaper.is_some_and(TokenReaper::promise)
+    let promised = st
+        .token_reaper
+        .as_deref()
+        .filter(|tokens| reader.is_some() && tokens.promise());
+    if reader.is_some() && promised.is_none()
     {
         return Err(NotSubscribed::Refused(QUERY_FULL));
     }
     let held = Subscription::new(signal, reader);
     let token = take_subscription(&mut st.subs, index, token, held).map_err(|code| {
-        if let Some(reaper) = reaper
+        if let Some(tokens) = promised
         {
-            reaper.withdraw();
+            tokens.withdraw();
         }
         NotSubscribed::Refused(code)
     })?;

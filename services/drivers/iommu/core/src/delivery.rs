@@ -41,8 +41,8 @@ impl Units
     }
 
     /// How the backend sets the units up: [`Start::Adopt`] when the driver
-    /// adopts them. A unit to be rebuilt lost its state, so it is set up
-    /// empty, as at boot.
+    /// adopts them. A unit to be rebuilt is set up empty, as at boot, unless
+    /// it stood ([`Self::adopt_standing`]).
     #[must_use]
     pub fn start(&self) -> Start
     {
@@ -50,6 +50,22 @@ impl Units
         {
             UnitStart::Adopt => Start::Adopt,
             UnitStart::Reset | UnitStart::Rebuild => Start::Reset,
+        }
+    }
+
+    /// Adopt units stated to be rebuilt instead, when `stand` says that every
+    /// one of them still stands, translating and remapping as an instance
+    /// before this one left it: setting them up anew would leave each interrupt
+    /// without a route until its entry is set again. Units stated otherwise are
+    /// left as they are, and `stand` is not asked.
+    pub fn adopt_standing(&mut self, stand: impl FnOnce() -> bool)
+    {
+        if self.stated() == UnitStart::Rebuild && stand()
+        {
+            for unit in &mut self.0
+            {
+                unit.start = UnitStart::Adopt;
+            }
         }
     }
 
@@ -379,6 +395,31 @@ mod tests
             );
             assert_eq!(d.units.start(), start);
             assert!(d.units.replays());
+        }
+    }
+
+    /// Defect caught: units set up anew on a machine that did not sleep, whose
+    /// live interrupts then have no route until each entry is set again.
+    #[test]
+    fn units_to_be_rebuilt_that_still_stand_are_adopted()
+    {
+        for (stated, stands, start) in [
+            (UnitStart::Rebuild, true, UnitStart::Adopt),
+            (UnitStart::Rebuild, false, UnitStart::Rebuild),
+            (UnitStart::Adopt, false, UnitStart::Adopt),
+            (UnitStart::Reset, true, UnitStart::Reset),
+        ]
+        {
+            let mut d = Delivery::from_list(&list(&[
+                anchored(80, stated),
+                registers(50, 1),
+                anchored(81, stated),
+                registers(51, 1),
+                end(0),
+            ]))
+            .expect("an IOMMU delivery");
+            d.units.adopt_standing(|| stands);
+            assert!(d.units.0.iter().all(|unit| unit.start == start));
         }
     }
 

@@ -266,7 +266,10 @@ claims.
    each such harness, its verification time, the run's peak resident
    memory, its unwind bounds and the head it ran at, or when the harness's
    body, bounds or `kani::any` sizes differ between that head and the PR
-   head (a change to its comments alone does not count).
+   head (a change to its comments alone does not count). `cargo xtask cells
+   --since origin/master`, run on the PR head, lists these harnesses under
+   `==> local proof runs owed`, with those whose property the change alters,
+   whose runs are owed and reported alike.
 
    Local fuzz runs: when `cargo xtask cells --since origin/master`, run on
    the PR head, lists targets under `==> local fuzz runs owed`,

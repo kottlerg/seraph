@@ -9,8 +9,8 @@
 # stored pass covers, and kani-result, which judges them. This file is an
 # input of every pass's key, since its prove job decides what is stored as a
 # pass, so a change to it proves every crate again. The caller's concurrency
-# group applies, so a newer push to master cancels these jobs with the rest
-# of the older push's run (docs/conventions.md § CI Gating).
+# group applies: these jobs start once an older push's run has ended, and a
+# newer push cancels none that started (docs/conventions.md § CI Gating).
 
 name: kani
 
@@ -173,10 +173,9 @@ jobs:
           exit "$status"
 
       # The harnesses of a job that did not pass whole (a harness failed, or
-      # the run was cancelled, as a newer push cancels it) that passed before
-      # it ended, stored as an artifact named by the job's key, so the job's
-      # next run with the same key proves only the rest. Kept 90 days, as a
-      # pass is.
+      # the job was cancelled) that passed before it ended, stored as an
+      # artifact named by the job's key, so the job's next run with the same
+      # key proves only the rest. Kept 90 days, as a pass is.
       - name: Find the passed harnesses
         id: part
         if: failure() || cancelled()

@@ -899,6 +899,7 @@ fn descriptor(key: u8, body: &[u8], out: &mut Reported) -> bool
             let mask = le16(body, 0).unwrap_or(0);
             let flags = byte(body, 2);
             let shared = flags.is_some_and(|f| f & 0x10 != 0);
+            let wake = flags.is_some_and(|f| f & 0x20 != 0);
             (0..16u32)
                 .filter(|line| (mask >> line) & 1 != 0)
                 .all(|line| {
@@ -907,6 +908,7 @@ fn descriptor(key: u8, body: &[u8], out: &mut Reported) -> bool
                         mode: mode(flags, 0x01, 0x08),
                         shared,
                         isa: true,
+                        wake,
                     })
                 })
         }
@@ -960,6 +962,7 @@ fn descriptor(key: u8, body: &[u8], out: &mut Reported) -> bool
                     mode: mode(Some(flags), 0x02, 0x04),
                     shared: flags & 0x08 != 0,
                     isa: false,
+                    wake: flags & 0x10 != 0,
                 })
             })
         }

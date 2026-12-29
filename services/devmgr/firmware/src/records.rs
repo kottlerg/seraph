@@ -120,6 +120,20 @@ pub struct Identity
     pub boot_framebuffer: bool,
 }
 
+/// The interrupt line a record's driver is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Line
+{
+    /// The IRQ number or GSI, as `isa` says.
+    pub line: u32,
+    /// `IRQ_MODE_*` bits.
+    pub mode: u64,
+    /// Whether `line` is an ISA IRQ number.
+    pub isa: bool,
+    /// Whether the line can wake the machine from a sleep.
+    pub wake: bool,
+}
+
 /// One platform device record.
 #[derive(Clone, Debug)]
 pub struct PlatformRecord
@@ -135,6 +149,44 @@ impl PlatformRecord
     pub fn resources(&self) -> impl Iterator<Item = CrsResource> + '_
     {
         self.resources.iter().filter_map(|r| *r)
+    }
+
+    /// The line the record's driver is given: its first; `None` when the
+    /// record has none.
+    #[must_use]
+    pub fn line(&self) -> Option<Line>
+    {
+        self.resources().find_map(|r| match r
+        {
+            CrsResource::Interrupt {
+                line,
+                mode,
+                isa,
+                wake,
+                ..
+            } => Some(Line {
+                line,
+                mode,
+                isa,
+                wake,
+            }),
+            CrsResource::Mmio { .. } | CrsResource::IoPort { .. } => None,
+        })
+    }
+
+    /// Mark the line the record's driver is given able to wake the machine;
+    /// a record without a line has nothing to mark.
+    pub fn mark_wake(&mut self)
+    {
+        let first = self.resources.iter_mut().flatten().find_map(|r| match r
+        {
+            CrsResource::Interrupt { wake, .. } => Some(wake),
+            CrsResource::Mmio { .. } | CrsResource::IoPort { .. } => None,
+        });
+        if let Some(wake) = first
+        {
+            *wake = true;
+        }
     }
 
     /// The record's device info, if an enumerator attached one.
@@ -347,6 +399,7 @@ mod tests
             mode: 0,
             shared: false,
             isa: true,
+            wake: false,
         }
     }
 
@@ -369,6 +422,30 @@ mod tests
         assert_eq!(set.add(hid("PNP0B00"), [port(0x70)]), Added::New(1));
         let resources: Vec<_> = set.records()[0].resources().collect();
         assert_eq!(resources, [port(0x3F8), irq(4)]);
+    }
+
+    // Defect caught: a mark on another line than the one the driver is given,
+    // whose alarm devmgr would then report as no wake source.
+    #[test]
+    fn the_wake_mark_goes_to_the_line_the_driver_is_given()
+    {
+        let mut set = PlatformRecords::new();
+        set.add(hid("PNP0B00"), [port(0x70), irq(8), irq(9)]);
+        set.add(hid("PNP0B01"), [port(0x80)]);
+        let given = |wake| {
+            Some(Line {
+                line: 8,
+                mode: 0,
+                isa: true,
+                wake,
+            })
+        };
+        assert_eq!(set.records()[0].line(), given(false));
+        set.get_mut(0).unwrap().mark_wake();
+        assert_eq!(set.records()[0].line(), given(true));
+        assert_eq!(set.records()[0].resources().nth(2), Some(irq(9)));
+        set.get_mut(1).unwrap().mark_wake();
+        assert_eq!(set.records()[1].line(), None);
     }
 
     #[test]

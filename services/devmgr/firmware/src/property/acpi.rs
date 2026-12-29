@@ -143,6 +143,12 @@ pub(crate) fn fadt_holds(input: &[u8])
         "CENTURY judged against its byte"
     );
     assert_eq!(
+        acpi::fadt_rtc_wakes(input),
+        fadt.u32(112)
+            .is_some_and(|flags| (flags >> 6) & 1 == 0 && (flags >> 20) & 1 == 0),
+        "the RTC's wake judged against FIX_RTC and HW_REDUCED_ACPI"
+    );
+    assert_eq!(
         acpi::fadt_dsdt_phys(input),
         fadt.address(140, 40),
         "the DSDT's address judged against X_DSDT and DSDT"

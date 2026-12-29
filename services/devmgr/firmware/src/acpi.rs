@@ -57,6 +57,9 @@ const FADT_OFF_PM1_CNT_LEN: usize = 89;
 const FADT_OFF_GPE0_BLK_LEN: usize = 92;
 /// FADT `Flags`: a 32-bit field.
 const FADT_OFF_FLAGS: usize = 112;
+/// FADT `Flags` bit `FIX_RTC`: the RTC's wake status is not in the fixed
+/// registers.
+const FADT_FLAG_FIX_RTC: u32 = 1 << 6;
 /// FADT `Flags` bit `RESET_REG_SUP`: `RESET_REG` is supported.
 const FADT_FLAG_RESET_REG_SUP: u32 = 1 << 10;
 /// FADT `RESET_REG`: a 12-byte Generic Address Structure (space ID, bit
@@ -141,6 +144,27 @@ pub fn fadt_century_index(fadt_bytes: &[u8]) -> Option<u8>
     let total_len = (sdt_length(fadt_bytes)? as usize).min(fadt_bytes.len());
     let index = *fadt_bytes.get(..total_len)?.get(FADT_OFF_CENTURY)?;
     if index == 0 { None } else { Some(index) }
+}
+
+/// Whether the alarm of the CMOS RTC wakes the machine through the fixed RTC
+/// event (ACPI 6.5 § 4.8.2.4): the platform implements the fixed hardware
+/// (`HW_REDUCED_ACPI` clear), and the RTC's wake status is in its registers
+/// (`FIX_RTC` clear).
+///
+/// `false` too if the signature isn't `FACP`, or the table (bounded by its
+/// reported length and the slice) does not reach `Flags`.
+#[must_use]
+pub fn fadt_rtc_wakes(fadt_bytes: &[u8]) -> bool
+{
+    if sdt_signature(fadt_bytes) != *b"FACP"
+    {
+        return false;
+    }
+    let total_len =
+        sdt_length(fadt_bytes).map_or(0, |length| (length as usize).min(fadt_bytes.len()));
+    total_len >= FADT_OFF_FLAGS + 4
+        && read_u32(fadt_bytes, FADT_OFF_FLAGS) & (FADT_FLAG_FIX_RTC | FADT_FLAG_HW_REDUCED_ACPI)
+            == 0
 }
 
 // ── FADT → DSDT ────────────────────────────────────────────────────────
@@ -960,6 +984,29 @@ mod tests
         let mut other = fadt_with_century(244, 0x32);
         other[0..4].copy_from_slice(b"APIC");
         assert_eq!(fadt_century_index(&other), None);
+    }
+
+    // Defect caught: an alarm reported as a wake source on a platform whose
+    // wake logic does not see it, or on a table that does not say.
+    #[test]
+    fn an_rtc_alarm_wakes_only_through_the_fixed_event()
+    {
+        let with_flags = |len, flags: u32| {
+            let mut b = fadt(len, 0x604);
+            if b.len() >= FADT_OFF_FLAGS + 4
+            {
+                b[FADT_OFF_FLAGS..FADT_OFF_FLAGS + 4].copy_from_slice(&flags.to_le_bytes());
+            }
+            b
+        };
+        // Every other flag set changes nothing.
+        assert!(fadt_rtc_wakes(&with_flags(244, !((1 << 6) | (1 << 20)))));
+        assert!(!fadt_rtc_wakes(&with_flags(244, 1 << 6)));
+        assert!(!fadt_rtc_wakes(&with_flags(244, 1 << 20)));
+        assert!(!fadt_rtc_wakes(&with_flags(115, 0)));
+        let mut other = with_flags(244, 0);
+        other[0..4].copy_from_slice(b"APIC");
+        assert!(!fadt_rtc_wakes(&other));
     }
 
     /// A MADT holding `structures` (each a type, then its body), with its

@@ -67,7 +67,7 @@ pub fn enumerate(
             std::os::seraph::log!(warn: "ACPI definition block at {:#x} not read", block);
         }
     }
-    attach_century(caps, &mut records);
+    describe_cmos(caps, &mut records);
     if let Some(spcr) = acpi
         .spcr
         .and_then(|t| tables::with_acpi_table(&caps.firmware, t, spcr))
@@ -91,6 +91,7 @@ pub fn enumerate(
             mode: if i.isa { 0 } else { syscall::IRQ_MODE_LEVEL },
             shared: false,
             isa: i.isa,
+            wake: false,
         });
         add(
             &mut records,
@@ -183,25 +184,32 @@ fn add_namespace_device(device: &aml::AmlDevice<'_>, records: &mut PlatformRecor
     add(records, identity, resources.into_iter().flatten());
 }
 
-/// Attach the FADT's `CENTURY` index as device info to every record that
-/// carries a CMOS RTC identifier: the driver reads the century from that
-/// register. Nothing is attached when the FADT names none.
-fn attach_century(caps: &caps::DevmgrCaps, records: &mut PlatformRecords)
+/// Give every record that carries a CMOS RTC identifier what the FADT says of
+/// the RTC: its `CENTURY` index as device info, the register the driver reads
+/// the century from, and a wake mark on its line when its alarm wakes the
+/// machine through the fixed RTC event, which no `_CRS` says.
+fn describe_cmos(caps: &caps::DevmgrCaps, records: &mut PlatformRecords)
 {
-    let index = tables::locate_table_by_sig(&caps.firmware, *b"FACP").and_then(|fadt| {
-        tables::with_acpi_table(&caps.firmware, fadt, firmware::acpi::fadt_century_index)
-    });
-    let Some(info) = index.and_then(|i| {
+    let Some((index, wakes)) =
+        tables::locate_table_by_sig(&caps.firmware, *b"FACP").and_then(|fadt| {
+            tables::with_acpi_table(&caps.firmware, fadt, |table| {
+                Some((
+                    firmware::acpi::fadt_century_index(table),
+                    firmware::acpi::fadt_rtc_wakes(table),
+                ))
+            })
+        })
+    else
+    {
+        return;
+    };
+    let info = index.and_then(|i| {
         DeviceInfo::new(
             ipc::device_info_kind::RTC_CENTURY,
             ipc::device_info_kind::RTC_CENTURY_VERSION,
             &[i],
         )
-    })
-    else
-    {
-        return;
-    };
+    });
     for i in 0..records.records().len()
     {
         let Some(existing) = records.records().get(i)
@@ -217,7 +225,14 @@ fn attach_century(caps: &caps::DevmgrCaps, records: &mut PlatformRecords)
             .any(|id| CMOS_RTC_IDS.contains(&id.as_bytes()));
         if cmos && let Some(record) = records.get_mut(i)
         {
-            record.set_info(info);
+            if let Some(info) = info
+            {
+                record.set_info(info);
+            }
+            if wakes
+            {
+                record.mark_wake();
+            }
         }
     }
 }
@@ -405,11 +420,12 @@ fn platform_table(table: &PlatformTable, records: &mut PlatformRecords) -> bool
         {
             PlatformResource::Mmio { base, size } => CrsResource::Mmio { base, size },
             PlatformResource::IoPort { base, count } => CrsResource::IoPort { base, count },
-            PlatformResource::Wired { line, mode } => CrsResource::Interrupt {
+            PlatformResource::Wired { line, mode, wake } => CrsResource::Interrupt {
                 line,
                 mode,
                 shared: false,
                 isa: false,
+                wake,
             },
         });
         add(records, identity, resources);
@@ -485,10 +501,20 @@ fn log_record(index: usize, record: &firmware::records::PlatformRecord)
                 std::os::seraph::log!(debug: "  io={:#x}..{:#x}", base, base.saturating_add(count));
             }
             CrsResource::Interrupt {
-                line, mode, isa, ..
+                line,
+                mode,
+                isa,
+                wake,
+                ..
             } =>
             {
-                std::os::seraph::log!(debug: "  irq={} mode={:#x} isa={}", line, mode, isa);
+                std::os::seraph::log!(
+                    debug: "  irq={} mode={:#x} isa={} wake={}",
+                    line,
+                    mode,
+                    isa,
+                    wake
+                );
             }
         }
     }

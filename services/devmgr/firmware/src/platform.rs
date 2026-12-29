@@ -23,7 +23,7 @@
 //! # <comment>
 //! oem_table_id = BXPC
 //! pcie_native_hotplug = yes
-//! device = google,goldfish-rtc mmio 0x101000 0x1000 wired 11 level-high
+//! device = google,goldfish-rtc mmio 0x101000 0x1000 wired 11 level-high wake
 //! ```
 
 extern crate alloc;
@@ -77,6 +77,8 @@ pub enum PlatformResource
         line: u32,
         /// `IRQ_MODE_*` bits.
         mode: u64,
+        /// Whether the line can wake the machine from a sleep.
+        wake: bool,
     },
 }
 
@@ -262,7 +264,7 @@ fn printable(bytes: &[u8]) -> bool
 fn parse_device(value: &str, line: usize) -> Result<PlatformDevice, TableError>
 {
     let bad = |why| TableError::InvalidValue(line, why);
-    let mut tokens = value.split_whitespace();
+    let mut tokens = value.split_whitespace().peekable();
     let key = tokens.next().ok_or_else(|| bad("missing key"))?.as_bytes();
     if key.len() > MAX_PLATFORM_KEY_BYTES || !printable(key)
     {
@@ -326,7 +328,11 @@ fn parse_device(value: &str, line: usize) -> Result<PlatformDevice, TableError>
                     }
                     _ => return Err(bad("bad wired mode")),
                 };
-                PlatformResource::Wired { line: l, mode }
+                PlatformResource::Wired {
+                    line: l,
+                    mode,
+                    wake: tokens.next_if_eq(&"wake").is_some(),
+                }
             }
             _ => return Err(bad("unknown resource group")),
         });
@@ -505,7 +511,7 @@ mod tests
     fn table_example()
     {
         let src = "# comment\n\noem_table_id = BXPC\n\
-                   device = google,goldfish-rtc mmio 0x101000 0x1000 wired 11 level-high\n\
+                   device = google,goldfish-rtc mmio 0x101000 0x1000 wired 11 level-high wake\n\
                    device = uart io 0x3f8 8\n";
         let t = parse_table(src).unwrap();
         assert!(t.is_for(b"BXPC    "));
@@ -525,7 +531,8 @@ mod tests
                 },
                 PlatformResource::Wired {
                     line: 11,
-                    mode: syscall_abi::IRQ_MODE_LEVEL
+                    mode: syscall_abi::IRQ_MODE_LEVEL,
+                    wake: true
                 },
             ]
         );
@@ -582,6 +589,26 @@ mod tests
         );
     }
 
+    // Defect caught: the mark of one line read as another's, or as a resource
+    // group of its own.
+    #[test]
+    fn a_wake_mark_is_its_line_s_alone()
+    {
+        let t = parse_table(
+            "oem_table_id=X\ndevice = k wired 1 edge-high wake wired 2 edge-low mmio 0x10 4\n",
+        )
+        .unwrap();
+        let marks: Vec<Option<bool>> = t.devices()[0]
+            .resources()
+            .map(|r| match r
+            {
+                PlatformResource::Wired { wake, .. } => Some(wake),
+                PlatformResource::Mmio { .. } | PlatformResource::IoPort { .. } => None,
+            })
+            .collect();
+        assert_eq!(marks, vec![Some(true), Some(false), None]);
+    }
+
     #[test]
     fn table_key_errors()
     {
@@ -627,6 +654,9 @@ mod tests
             "device = k bogus 1".to_string(),
             "device = k wired 1 sideways".to_string(),
             "device = k wired 1".to_string(),
+            "device = k wired 1 wake".to_string(),
+            "device = k wired 1 edge-high wake wake".to_string(),
+            "device = k mmio 0x10 4 wake".to_string(),
             "device = k wired 0x100000000 level-high".to_string(),
             format!("device = {long_key}"),
             "device = k wired 1 edge-high wired 2 edge-high wired 3 edge-high wired 4 \

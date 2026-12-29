@@ -25,7 +25,8 @@ use ipc::bootstrap::thread_cap_death;
 use ipc::{IpcMessage, procmgr_labels};
 use syscall_abi::{
     CAP_INFO_THREAD_UPCALL, FAULT_CLASS_UPCALL, FAULT_KIND_UPCALL, FAULT_LABEL, FAULT_REPLY_RESUME,
-    THREAD_REGS_FAULT, THREAD_UPCALL_IN_CALL, THREAD_UPCALL_PENDING, UPCALL_ANY_INSTRUCTION,
+    SyscallError, THREAD_REGS_FAULT, THREAD_UPCALL_IN_CALL, THREAD_UPCALL_PENDING,
+    UPCALL_ANY_INSTRUCTION,
 };
 
 use crate::arch::current::{IP_OFFSET, REGS_SIZE};
@@ -86,6 +87,7 @@ pub fn release_all()
 /// runs on at its registers.
 pub struct Suspender
 {
+    /// 0 once it is released.
     endpoint: u64,
     send: u64,
 }
@@ -104,6 +106,18 @@ impl Suspender
         let send = syscall::cap_derive_badge(endpoint, syscall::RIGHTS_EP_SEND, DEBUGGER_BADGE)
             .unwrap_or_else(|e| panic!("{what}: an upcall SEND ({e})"));
         Self { endpoint, send }
+    }
+
+    /// Delete the endpoint, unless a failure did first ([`release_all`]). The
+    /// upcall of each delivery queued on it is dropped. The endpoint is then
+    /// forgotten: another one can take its capability slot.
+    fn release(&mut self)
+    {
+        let endpoint = std::mem::take(&mut self.endpoint);
+        if endpoint != 0 && replace(endpoint, 0)
+        {
+            let _ = syscall::cap_delete(endpoint);
+        }
     }
 
     /// Bind `thread`'s upcall class to the endpoint. A delivery of an upcall
@@ -195,16 +209,13 @@ impl Drop for Suspender
     fn drop(&mut self)
     {
         let _ = syscall::cap_delete(self.send);
-        // Unless a failure took it first ([`release_all`]).
-        if replace(self.endpoint, 0)
-        {
-            let _ = syscall::cap_delete(self.endpoint);
-        }
+        self.release();
     }
 }
 
-/// Clear `thread`'s upcall binding, which drops an upcall in delivery or
-/// pending, and the thread runs on. A thread that ended since has none.
+/// Clear `thread`'s upcall binding. An upcall in delivery or pending is dropped
+/// when the thread next comes to deliver it, unless it is bound again before
+/// that, and the thread runs on. A thread that ended since has none.
 fn unbind(thread: u64)
 {
     let _ = syscall::thread_set_fault_handler(thread, 0, FAULT_CLASS_UPCALL);
@@ -220,16 +231,20 @@ pub fn set_word(regs: &mut Regs, offset: usize, value: u64, what: &str)
 
 /// Threads that run no instruction until this is dropped, each suspended in an
 /// upcall's delivery that no thread received, so this thread stays free to
-/// receive. A thread that waited in a blocking syscall other than a call
-/// returns from it, `Interrupted`, when it runs on. One in a call stays in it,
-/// its upcall pending, until the call returns, and is suspended there; a call
-/// to a thread that is itself suspended returns only once this is dropped. A
-/// thread that ended, before or after its upcall was posted, counts as one of
-/// them: a service can have threads that come and go.
+/// receive. Dropping it deletes the endpoint before it clears the bindings:
+/// the deletion drops the upcall of each queued delivery, while a cleared
+/// binding cancels a delivery that is made again under the binding the thread
+/// has when it next runs, which can be the next holder's
+/// (`docs/fault-handling.md` § Asynchronous Upcalls). A thread that waited in
+/// a blocking syscall other than a call returns from it, `Interrupted`, when
+/// it runs on. One in a call stays in it, its upcall pending, until the call
+/// returns, and is suspended there; a call to a thread that is itself
+/// suspended returns only once this is dropped. A thread that ended, before or
+/// after its upcall was posted, counts as one of them: a service can have
+/// threads that come and go.
 pub struct Suspended
 {
     threads: Vec<u64>,
-    /// Dropped after the threads run on.
     suspender: Suspender,
 }
 
@@ -247,8 +262,11 @@ impl Suspended
         {
             if let Err(e) = suspended.suspender.try_post(thread)
             {
+                // An upcall an earlier holder posted, which the thread's call
+                // has kept pending since, suspends it as well: it is delivered
+                // through the binding just made.
                 assert!(
-                    thread_cap_death(thread).is_some(),
+                    e == SyscallError::QueueFull as i64 || thread_cap_death(thread).is_some(),
                     "{what}: posting a thread an upcall ({e})"
                 );
             }
@@ -277,6 +295,7 @@ impl Drop for Suspended
 {
     fn drop(&mut self)
     {
+        self.suspender.release();
         for &thread in &self.threads
         {
             unbind(thread);

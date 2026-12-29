@@ -126,7 +126,8 @@ services/svctest/
         │                      #   forged reason
         ├── deadline.rs        # The `deadline` fixture: worker cancelled, call deadlines
         ├── debugger.rs        # The `debugger` fixture: breakpoints, memory, single-step, upcall;
-        │                      #   a thread held in a call to a server that is held too
+        │                      #   a thread held in a call to a server that is held too, and one
+        │                      #   held again before it ran
         ├── threadchurn.rs     # The `threadchurn` fixture: bounded CSpace-slot growth
         ├── threadstack.rs     # The `threadstack` fixture: stack growth, guard, overflow modes
         ├── pipestress.rs      # The `pipestress` fixture: spawn-drain loop, slot-growth bound,

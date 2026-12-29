@@ -12,11 +12,48 @@ use super::super::stand::{On, Told};
 use super::word::ALL;
 use super::{
     Broken, CPUS, Do, Expiry, Flip, Hold, LATE, Mode, Phase, Place, Queue, Rule, Run, State, Step,
-    Switch, T, THREADS, TRIES, Taken, Taking, Todo, Wait, may_expire, small, takes,
+    Switch, T, THREADS, TRIES, Taken, Taking, Thread, Todo, Wait, may_expire, small, takes,
 };
+
+/// The bit an interrupt sends.
+const LINE: u8 = 1 << 7;
 
 impl Taking<'_>
 {
+    /// A device interrupts the CPU, and its line sends a bit. The line has a
+    /// reference to the notification till that is gone.
+    pub fn interrupt(&mut self)
+    {
+        self.s.cpus[self.cpu].lines -= 1;
+        let on = On::Notification;
+        let counts = self.model.drops(on);
+        let object = &mut self.s.objects[on as usize];
+        if object.capability
+        {
+            object.refs += u8::from(counts);
+            self.then(&[Do::Raise(LINE), Do::Announce, Do::Unpin(on)]);
+        }
+        self.done();
+    }
+
+    /// The idle CPU stops, unless a thread or a deadline is still its own.
+    pub fn stop(&mut self)
+    {
+        let cpu = small(self.cpu);
+        let mine = |th: &Thread| th.queued && th.on == cpu || th.listed && th.timer == cpu;
+        let own = &self.s.cpus[self.cpu];
+        if !self.model.stops[self.cpu]
+            || own.carried[0].is_some()
+            || self.s.threads.iter().any(mine)
+        {
+            return;
+        }
+        let own = &mut self.s.cpus[self.cpu];
+        own.stopped = true;
+        (own.ticks, own.lines) = (0, 0);
+        self.done();
+    }
+
     /// A timer interrupt: it finishes the timeouts it owes, and takes those
     /// that are due.
     pub fn tick(&mut self)
@@ -47,7 +84,10 @@ impl Taking<'_>
         match step
         {
             Do::Upcall(to) => self.upcall(to),
-            Do::Cancel(at, mode) if self.model.by_word() => self.cancel_by_word(at, mode)?,
+            Do::Cancel(at, mode) if self.model.by_word() =>
+            {
+                self.cancel_by_word(at, mode)?;
+            }
             Do::Pop if self.model.by_word() => self.pop_by_word()?,
             Do::Cancel(at, mode) => self.cancel(at, mode)?,
             Do::Draw(at, mode, queue, number) =>
@@ -367,6 +407,7 @@ impl Taking<'_>
     {
         match step
         {
+            Do::Kill(at) if self.model.by_word() => self.kill_by_word(at)?,
             Do::Kill(at) =>
             {
                 let th = self.th(at);
@@ -393,33 +434,8 @@ impl Taking<'_>
                     self.then(&[Do::Kill(at)]);
                     return Ok(true);
                 }
-                th.run = Run::Exited;
-                th.queued = false;
-                th.marked = false;
-                let waits_first = self.model.keeps(Rule::BinderFirst);
-                self.then(&[
-                    Do::OffCpu(at),
-                    Do::Unsleep(at),
-                    if waits_first
-                    {
-                        Do::Unpinned(at)
-                    }
-                    else
-                    {
-                        Do::Orphan(at)
-                    },
-                    if waits_first
-                    {
-                        Do::Orphan(at)
-                    }
-                    else
-                    {
-                        Do::Unpinned(at)
-                    },
-                    Do::Unexpired(at),
-                    Do::Free(at),
-                    Do::Say(Told::Done),
-                ]);
+                self.exit(at);
+                self.tear_down(at);
             }
             Do::OffCpu(at) => return Ok(self.off_cpu(at)),
             Do::Orphan(at) =>
@@ -459,6 +475,34 @@ impl Taking<'_>
         Ok(true)
     }
 
+    /// Mark `at` as exited, under its own lock.
+    pub fn exit(&mut self, at: T)
+    {
+        let th = self.th(at);
+        th.run = Run::Exited;
+        th.queued = false;
+        th.marked = false;
+    }
+
+    /// Have the end of the exited thread `at` come next.
+    pub fn tear_down(&mut self, at: T)
+    {
+        let mut waits = [Do::Unpinned(at), Do::Orphan(at)];
+        if !self.model.keeps(Rule::BinderFirst)
+        {
+            waits.reverse();
+        }
+        self.then(&[
+            Do::OffCpu(at),
+            Do::Unsleep(at),
+            waits[0],
+            waits[1],
+            Do::Unexpired(at),
+            Do::Free(at),
+            Do::Say(Told::Done),
+        ]);
+    }
+
     pub fn free_thread(&mut self, at: T) -> Step
     {
         let th = *self.th(at);
@@ -475,7 +519,7 @@ impl Taking<'_>
                         | Do::CommitCall(to) | Do::UndoCall(to) | Do::HandOver(to)
                         | Do::Finish(to) | Do::Schedule(_, Some(to)) | Do::LinkPassed(to)
                         | Do::WakeCaller(to)
-                        | Do::Own(to, _) | Do::Recall(to) | Do::Quit(to) | Do::LeaveQueue(to, _)
+                        | Do::Own(to, ..) | Do::Strike(to, ..) | Do::Recall(to) | Do::Quit(to) | Do::LeaveQueue(to, _)
                         if to == at
                 )
             });
@@ -807,7 +851,13 @@ impl Taking<'_>
                     self.then(&[Do::LinkEvicted(at)]);
                 }
             }
-            Do::LinkEvicted(at) => self.th(at).linked = Some(Queue::Receive),
+            Do::LinkEvicted(at) =>
+            {
+                let by_word = self.model.by_word();
+                let th = self.th(at);
+                th.unmarked = by_word && th.linked.is_none();
+                th.linked = Some(Queue::Receive);
+            }
             Do::PollParked | Do::Unlinked => self.poll_parked(me, step)?,
             _ => unreachable!("a step of the kernel's scenes"),
         }

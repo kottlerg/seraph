@@ -9,8 +9,8 @@
 use super::super::stand::{Act, On, Only, Told};
 use super::word::ALL;
 use super::{
-    Broken, Do, Mode, Phase, Place, Queue, Rule, Run, State, Step, Switch, T, Taken, Taking,
-    Thread, Wait, small,
+    Aim, Broken, Do, Mode, Phase, Place, Queue, Rule, Run, State, Step, Switch, T, Taken, Taking,
+    Thread, Wait, Whose, small,
 };
 
 impl Taking<'_>
@@ -153,13 +153,17 @@ impl Taking<'_>
             | Do::Unexpired(_)
             | Do::Free(_) => self.kill_step(step),
             Do::Own(..)
+            | Do::Strike(..)
             | Do::Recall(_)
             | Do::Quit(_)
             | Do::LeaveQueue(..)
             | Do::Past(..)
             | Do::PastInSet(..)
             | Do::PostLate(..)
+            | Do::PostFull(..)
+            | Do::Unlist
             | Do::Meet => self.word_step(step),
+            Do::GoOn => unreachable!("the CPU's own, and in no thread's steps"),
             Do::Close
             | Do::NoReceivers
             | Do::DropCap(_)
@@ -225,7 +229,9 @@ impl Taking<'_>
     {
         let late = !self.model.keeps(Rule::IdleInHold);
         let last = self.model.keeps(Rule::TouchLast);
+        let marks = self.model.keeps(Rule::KeepMarks);
         let th = self.th(at);
+        th.unmarked = th.linked.is_some() && !marks;
         let ended = th.run == Run::Exited;
         if !(if ended { last } else { late })
         {
@@ -330,9 +336,16 @@ impl Taking<'_>
         {
             return Err(Broken::StaleLink);
         }
+        let by_word = self.model.by_word();
         let timer = small(self.cpu);
         let now = self.s.cpus[self.cpu].now;
         let th = self.th(at);
+        if by_word
+        {
+            th.number = (th.number | 1) + 1;
+            th.unmarked = false;
+            th.wait = Wait::None;
+        }
         th.phase = Phase::Waiting;
         th.timer = timer;
         th.deadline = if for_ticks == 0 { 0 } else { now + for_ticks };
@@ -341,11 +354,19 @@ impl Taking<'_>
 
     /// Mark `me` as waiting, under its own lock. An error when a wake or a
     /// cancel came first, true for the wake; an upcall is no cancel of a call.
+    /// With a claim by the word the wake shows in the phase, and a wait that is
+    /// over before that wake blocks for it. An error of false then says that the
+    /// wait is live, and is for `me` to end.
     pub fn commit(&mut self, me: T, wait: Wait) -> Result<(), bool>
     {
         let is_call = matches!(wait, Wait::At(Queue::Send) | Wait::Reply(_));
         let spares = is_call && self.model.keeps(Rule::UpcallSparesCalls);
+        let by_word = self.model.by_word();
         let th = self.th(me);
+        if by_word && (th.phase == Phase::Idle || th.phase == Phase::Ended && th.run == Run::Exited)
+        {
+            return Err(true);
+        }
         if th.run != Run::Running
         {
             return Err(false);
@@ -355,15 +376,35 @@ impl Taking<'_>
             th.pending = false;
             return Err(true);
         }
-        if th.upcall && !spares
+        if th.upcall && !spares && th.phase == Phase::Waiting
         {
             return Err(false);
         }
         th.run = Run::Blocked;
-        th.wait = wait;
-        th.number = (th.number | 1) + 1;
+        // A call by the word names its server from the bind on, and a server
+        // that ended meanwhile has taken its name off.
+        if !by_word || !matches!(wait, Wait::Reply(_))
+        {
+            th.wait = wait;
+        }
+        if !by_word
+        {
+            th.number = (th.number | 1) + 1;
+        }
         th.saved = false;
         th.listed = th.deadline != 0;
+        Ok(())
+    }
+
+    /// `me` ends its own wait, which its commit refused, and goes to leave its
+    /// queue. A server that has it in hand it waits for before its next wait.
+    pub fn refuse(&mut self, me: T) -> Step
+    {
+        self.claim_unwoken(me)?;
+        self.tell(me, Told::Interrupted)?;
+        self.drop_deadline(me);
+        self.leave_queue(me);
+        self.then(&[Do::Recall(me)]);
         Ok(())
     }
 
@@ -450,9 +491,11 @@ impl Taking<'_>
         Ok(())
     }
 
-    /// The CPU's timer may interrupt the thread, which goes on at `step`.
+    /// The CPU's timer, or a device, may interrupt the thread, which goes on at
+    /// `step`.
     pub fn may_tick(&mut self, step: Do)
     {
+        self.may_interrupt(step);
         let own = &self.s.cpus[self.cpu];
         if own.ticks > 0 || own.carried[0].is_some()
         {
@@ -460,6 +503,20 @@ impl Taking<'_>
             self.then(&[step]);
             self.masked = true;
             self.tick();
+            self.masked = false;
+            self.s = before;
+        }
+    }
+
+    /// The same for a device alone, in a window between two holds of a lock.
+    pub fn may_interrupt(&mut self, step: Do)
+    {
+        if self.s.cpus[self.cpu].lines > 0 && !self.masked
+        {
+            let before = self.s;
+            self.then(&[step]);
+            self.masked = true;
+            self.interrupt();
             self.masked = false;
             self.s = before;
         }
@@ -626,9 +683,14 @@ impl Taking<'_>
             Do::Raise(bits) => self.s.objects[On::Notification as usize].level |= bits,
             Do::Announce =>
             {
+                if self.masked
+                {
+                    self.whose = Whose::Interrupt;
+                }
                 if self.model.by_word() && self.s.is_ready(On::Notification)
                 {
-                    return self.past(Queue::Notification, ALL);
+                    return Ok(!self.strike_later(Queue::Notification, Aim::Announce)
+                        && self.past(Queue::Notification, ALL)?);
                 }
                 let waiters = self.waiting(Queue::Notification);
                 if waiters.is_empty()
@@ -644,6 +706,22 @@ impl Taking<'_>
             }
             Do::Post(entry) =>
             {
+                if self.is_full()
+                {
+                    let goes_past = self.model.by_word() && self.model.keeps(Rule::FullGoesPast);
+                    return if goes_past
+                    {
+                        self.post_full(entry, ALL)
+                    }
+                    else
+                    {
+                        self.refuse_post()
+                    };
+                }
+                if self.strike_later(Queue::Events, Aim::Post(entry))
+                {
+                    return Ok(false);
+                }
                 let past = self.post_past(entry)?;
                 if self.release_one(
                     Queue::Events,
@@ -756,6 +834,7 @@ impl Taking<'_>
     {
         let cpus = self.model.scene.cpus;
         let here = self.cpu;
+        let by_word = self.model.by_word();
         let fault = self.is_fault(at);
         let th = self.th(at);
         let unhandled = matches!(th.told, Some(Told::Unhandled | Told::NoReceiver));
@@ -780,7 +859,8 @@ impl Taking<'_>
         let th = self.th(at);
         match th.run
         {
-            Run::Running => th.pending = true,
+            // By the word its commit reads the phase.
+            Run::Running => th.pending = !by_word,
             Run::Ready | Run::Stopped | Run::Exited | Run::Freed => th.wait = Wait::None,
             Run::Blocked if th.marked =>
             {
@@ -797,6 +877,10 @@ impl Taking<'_>
                 th.queued = true;
                 for cpu in 0..cpus
                 {
+                    if self.s.cpus[cpu].stopped
+                    {
+                        continue;
+                    }
                     if cpu == here && place == Place::Elsewhere && cpus > 1
                     {
                         if self.model.keeps(Rule::WakeElsewhere)
@@ -847,6 +931,10 @@ impl Taking<'_>
                 let th = self.th(me);
                 th.saved = false;
                 th.lent = true;
+                if by_word
+                {
+                    th.wait = Wait::Reply(Some(server));
+                }
                 *(if by_word
                 {
                     &mut th.bound
@@ -864,14 +952,26 @@ impl Taking<'_>
             Do::CommitCall(server) => match self.commit(me, Wait::Reply(Some(server)))
             {
                 Ok(()) => self.then(&[Do::Copy(server), Do::HandOver(server), Do::Take]),
-                Err(_) => self.then(&[
-                    Do::UndoCall(server),
-                    Do::Copy(server),
-                    Do::Wake(server, Place::Any),
-                    Do::Unpin(On::Endpoint),
-                    Do::Schedule(Switch::Park, None),
-                    Do::Take,
-                ]),
+                Err(woken) =>
+                {
+                    self.then(&[
+                        Do::Copy(server),
+                        Do::Wake(server, Place::Any),
+                        Do::Unpin(On::Endpoint),
+                        Do::Schedule(Switch::Park, None),
+                        Do::Take,
+                    ]);
+                    if !self.model.by_word()
+                    {
+                        self.then(&[Do::UndoCall(server)]);
+                        return Ok(true);
+                    }
+                    self.th(me).saved = true;
+                    if !woken
+                    {
+                        self.refuse(me)?;
+                    }
+                }
             },
             Do::UndoCall(server) =>
             {
@@ -930,6 +1030,16 @@ impl Taking<'_>
             self.then(&[Do::Bind(server, for_ticks)]);
             self.done();
             self.s = before;
+            if self.model.by_word()
+            {
+                // The record of a CPU's slot, with no lock.
+                self.either(|s| {
+                    let th = s.th(server);
+                    th.held = true;
+                    let number = th.number;
+                    s.then(&[Do::Strike(server, number, Aim::Slot(for_ticks))]);
+                });
+            }
         }
         if self.call_past(me, for_ticks)? || !servers.is_empty()
         {
@@ -1004,11 +1114,20 @@ impl Taking<'_>
             {
                 Ok(()) => self.receive_parked(answered),
                 // The caller that claimed this thread was as quick as to wake it.
-                Err(true) if self.th(me).linked.is_some() => return Err(Broken::LateWake),
+                Err(true) if !self.model.by_word() && self.th(me).linked.is_some() =>
+                {
+                    return Err(Broken::LateWake);
+                }
                 Err(true) =>
                 {
                     self.th(me).saved = true;
                     self.receive_refused(answered);
+                }
+                Err(false) if self.model.by_word() =>
+                {
+                    self.th(me).saved = true;
+                    self.receive_refused(answered);
+                    self.refuse(me)?;
                 }
                 Err(false) => self.then(&[Do::Withdraw(answered)]),
             },

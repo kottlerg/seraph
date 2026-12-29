@@ -217,6 +217,8 @@ pub enum Told
     NoReceiver,
     /// Nothing was there to take.
     Empty,
+    /// No room was there for the entry.
+    Full,
     /// The object was gone.
     Gone,
     /// The handler of the fault let it go.
@@ -998,12 +1000,17 @@ impl Stand
                 let woken = unsafe {
                     event_queue::event_queue_post(self.queue(), EventEntry { payload, tag: 0 })
                 };
-                woken
-                    .expect("room for the entry")
-                    .into_iter()
-                    .for_each(Self::wake);
+                let told = if woken.is_ok()
+                {
+                    Told::Done
+                }
+                else
+                {
+                    Told::Full
+                };
+                woken.into_iter().flatten().for_each(Self::wake);
                 self.release(On::EventQueue, 1);
-                Told::Done
+                told
             }
             Act::WaitAny { for_ticks } => self.wait_any(tcb, for_ticks),
             Act::Sleep { for_ticks } => Self::sleep(tcb, for_ticks),
@@ -1657,7 +1664,7 @@ impl End<'_>
                     ),
                     Told::Gone => assert!(self.scene_has(|a| matches!(a, Act::Drop(_)))),
                     Told::Unhandled => unreachable!("a fault is an act of the model alone"),
-                    Told::Badge(_) | Told::Done | Told::Empty =>
+                    Told::Badge(_) | Told::Done | Told::Empty | Told::Full =>
                     {}
                 }
             }

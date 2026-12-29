@@ -242,9 +242,10 @@ The one that makes it leaves the result and wakes the thread.
   goes on only then. The turn a caller lent goes back in the step that unbinds the server.
 - **The commit.** A thread that is linked reads the word under its own lock before it blocks. Idle:
   its wait is over and its wake has come, so it runs on. Ended: it blocks, and the wake it is owed
-  makes it ready. Waiting, with an upcall or an exit pending: it makes the exchange itself, leaves
-  the queue, and runs on. A change of its fault handler is a mark it reads there as well. No pending
-  wake is recorded beside the word.
+  makes it ready, unless it has exited: then it does not block, and the event that ended its wait
+  sets the phase to idle as its last touch (`TouchLast`). Waiting, with an upcall or an exit
+  pending: it makes the exchange itself, leaves the queue, and runs on. A change of its fault
+  handler is a mark it reads there as well. No pending wake is recorded beside the word.
 
 **No number of the wait.** The word does not say which of the thread's waits it is about, and no
 claimant can take one for another. A claimant reaches the thread by a name that is gone before the
@@ -276,11 +277,21 @@ A held thread whose wait timed out runs no step, so it stays linked until an eve
 the object's end takes it off, or until the release. It costs either of them one place in one hold.
 
 **The rounds.** An object counts rounds. An event that goes on after its first hold raises the
-count, a thread notes the count when it is linked, and a queue is in the order of arrival, so the
-event stops at the first thread that came in its round. The count may wrap. An event that raises it
-has taken a full hold of threads off the front, or has met there threads that are about to leave, so
-a thread stays linked for no more rounds than there are threads before it. That is far below half
-the range of the count, within which the difference of two rounds tells which is older.
+count, and a thread notes the count when it is linked. A thread is linked at the end of the queue,
+so the event stops at the first one that was linked in its round. The count may wrap. An event that
+raises it has taken a full hold of threads off the front, or has met there threads that are about to
+leave, so a thread stays linked for no more rounds than there are threads before it. That is far
+below half the range of the count, within which the difference of two rounds tells which is older.
+
+**The slots come before the rounds.** A receiver is not linked where it came when an eviction moves
+it from a CPU's slot to the end of the receive queue: it then has the count of the move. So an event
+that has to meet every receiver there is looks at the slots of all CPUs before it raises the count.
+The end of a receive capability's receives does so today. A call that finds no live receiver in its
+first hold links its caller and then looks at the slots, in that hold, and takes a receiver it finds
+there, in transit or not. When it finds none, no slot holds one that waits, and none comes: a
+receiver that enters a slot later reads that a caller is queued, and leaves the slot again. So an
+eviction still never links a receiver beside a queued caller, and each receiver the call has yet to
+meet has an older count.
 
 **A full event queue.** A post that finds no room cannot leave its entry first. It goes past the
 waits that are over without it: a thread it meets that waits takes the oldest entry, and the post
@@ -295,20 +306,32 @@ between them: at the end of an interrupt window, before it runs user code, or in
 - **Listed once.** A mark in the notification says that a CPU has it listed. It is written under the
   notification's lock: set by the hold that lists it, and cleared by the hold that finds nothing
   left to go past. A second interrupt that finds the mark sends its bits, makes its own hold, and
-  raises the round: the CPU that has the notification then goes on to that round, for both. An event
-  of a thread does not look at the mark, and goes past the waits itself.
+  raises the round, which the CPU that has the notification listed finishes too. An event of a
+  thread does not look at the mark, and goes past the waits itself.
+- **One finish at a time.** The windows a finish opens end in no other finish: a CPU is in at most
+  one, wherever it was called from, so neither the stack nor the holds nest.
+- **An end whatever the device does.** One finish of a notification goes on to the round it had when
+  the finish began (`FinishOneRound`). When an interrupt has raised the round since, the
+  notification stays listed and the CPU goes on with its thread. It finishes that round at the next
+  of the points above, at the latest after its next timer tick, or at once when it is idle. Nothing
+  else bounds it: a message-signalled target is never masked, and a wired line opens again as soon
+  as its driver acknowledges, which another CPU can do at once.
 - **The reference.** The list holds one, taken where the interrupt line still has its own. When it
   is the last to go, the object goes to the reaper, so nothing is freed in the interrupt or by the
   thread it came upon.
 - **A CPU that stops or sleeps.** A CPU does not stop with an object on its list. The entry to the
   system's sleep first finishes the list, then masks interrupts, and refuses when an object was
   listed since.
-- **The idle loop** reads the list again after it masks interrupts and before it halts.
+- **The idle loop** reads the list again after it masks interrupts and before it halts. It does not
+  halt with an object listed, since no tick need come to a halted CPU (`HaltClear`): it takes
+  interrupts and finishes again. The sole-reference drain holds an idle CPU in the same way when its
+  budget leaves work.
 - **How long a waiter behind such waits can wait.** Until the CPU has done what the interrupt came
-  upon, and then for the holds before it. The kernel takes interrupts in three places: in the idle
-  loop, in an interrupt window, and while it waits for another CPU, where it may hold a lock. So
-  every call that works in batches has a point between two of them, and a wait for another CPU ends
-  at the next window or at the return to user code.
+  upon, and then for the holds before it. With interrupts that keep coming, up to a tick longer. The
+  kernel takes interrupts in three places: in the idle loop, in an interrupt window, and while it
+  waits for another CPU, where it may hold a lock. So every call that works in batches has a point
+  between two of them, and a wait for another CPU ends at the next window or at the return to user
+  code.
 
 The kernel log signals its reader in the timer's interrupt, and needs no list. Its flag says that a
 signal is owed. It stays set while there is more to go past, and any CPU's next tick, or its idle
@@ -377,8 +400,13 @@ Why this is enough, on both architectures:
   run on, or the thread has ended. An exchange that fails writes no other value. With a mark in the
   word its holder may write at any time, and a store would undo that (`KeepMarks`).
 
-One pair is over two locations: a CPU's slot, and the queue a receiver moves to from it. It keeps
-the sequentially consistent accesses and the model it has (`ipc/recv_park/model.rs`).
+One argument is over several locations. A receiver writes the hint and the stamp of its CPU's slot
+and then reads whether a caller is queued (`send_nonempty`), whether the endpoint has a receive
+capability left (`receivers`), and the header of its own. A call, or the end of such a capability,
+writes one of these and then reads the hints and the slots. These accesses stay sequentially
+consistent, as [ipc-internals.md](ipc-internals.md) § Wait Queues states under "Ordering", with the
+model they have (`ipc/recv_park/model.rs`). A receiver's move from its slot to the receive queue
+needs none of this: it is made under the endpoint's lock.
 
 ### The Model of the Design
 
@@ -422,12 +450,15 @@ Beside them the design needs these rules, and each breaks a guarantee when it is
 | `FinishEvent`: a CPU finishes the event of an interrupt before it runs user code or halts | A thread waits for the bit that is there |
 | `UnlistInHold`: an object leaves the CPU's list in the hold that finds nothing left to go past | An interrupt that comes between the two is lost |
 | `StopClear`: a CPU does not stop with an object on its list | A thread waits for the bit that is there |
+| `FinishOneRound`: a CPU that finishes an event goes no further for an interrupt that came since it began | The finish lasts for as long as interrupts come |
+| `HaltClear`: an idle CPU does not halt with an object on its list | A thread waits for the bit that is there |
 
 The model takes one thread off in a hold, the least a bound can be. It has an interrupt's event
 finished at the latest of the points above, before the CPU runs user code, and not in a window. It
-holds neither the orderings of the word, which are argued above, nor the count of the rounds, the
-flag of the kernel log, the system's sleep, or a change of fault handler before the commit. The
-tests of the kernel's code are to cover those.
+holds neither the orderings of the word, which are argued above, nor the count of the rounds, that a
+finish in a window starts no other, the flag of the kernel log, the system's sleep, or a change of
+fault handler before the commit. The tests of the kernel's code are to cover those, and that a
+finish ends while interrupts keep coming.
 
 ---
 

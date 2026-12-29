@@ -308,14 +308,18 @@ between them: at the end of an interrupt window, before it runs user code, or in
   left to go past. A second interrupt that finds the mark sends its bits, makes its own hold, and
   raises the round, which the CPU that has the notification listed finishes too. An event of a
   thread does not look at the mark, and goes past the waits itself.
-- **One finish at a time.** The windows a finish opens end in no other finish: a CPU is in at most
-  one, wherever it was called from, so neither the stack nor the holds nest.
-- **An end whatever the device does.** One finish of a notification goes on to the round it had when
-  the finish began (`FinishOneRound`). When an interrupt has raised the round since, the
-  notification stays listed and the CPU goes on with its thread. It finishes that round at the next
-  of the points above, at the latest after its next timer tick, or at once when it is idle. Nothing
-  else bounds it: a message-signalled target is never masked, and a wired line opens again as soon
-  as its driver acknowledges, which another CPU can do at once.
+- **One finish at a time.** A finish is one pass over the CPU's list. The windows it opens end in no
+  other finish: a CPU is in at most one, wherever it was called from, so neither the stack nor the
+  holds nest.
+- **An end whatever the devices do.** One finish takes the notifications that were on the list when
+  it began, and goes on with each to the round that one had when its turn came (`FinishOneRound`).
+  A notification that an interrupt lists meanwhile, be it one this finish is through with, goes to
+  the end of the list and waits for the next finish, and one whose round an interrupt has raised
+  since its turn came stays listed for it. So two lines that list their notifications in turn do not
+  hold the CPU either. The CPU goes on with its thread, and the next finish is at the next of the
+  points above, at the latest after its next timer tick, or at once when the CPU is idle. Nothing
+  else bounds a finish: a message-signalled target is never masked, and a wired line opens again as
+  soon as its driver acknowledges, which another CPU can do at once.
 - **The reference.** The list holds one, taken where the interrupt line still has its own. When it
   is the last to go, the object goes to the reaper, so nothing is freed in the interrupt or by the
   thread it came upon.
@@ -447,18 +451,19 @@ Beside them the design needs these rules, and each breaks a guarantee when it is
 | `PastInTurns`: one hold takes a fixed number of threads off | A hold grows with the waits that are over |
 | `OfferFirst`: an event is at the object before it goes past waits that are over | A thread that came meanwhile waits for what is there |
 | `FullGoesPast`: a post that finds no room goes past the waits that are over before it fails | It fails with a thread waiting for an entry |
-| `FinishEvent`: a CPU finishes the event of an interrupt before it runs user code or halts | A thread waits for the bit that is there |
+| `FinishEvent`: a CPU with an object on its list makes a finish before it runs user code or halts | A thread waits for the bit that is there |
 | `UnlistInHold`: an object leaves the CPU's list in the hold that finds nothing left to go past | An interrupt that comes between the two is lost |
 | `StopClear`: a CPU does not stop with an object on its list | A thread waits for the bit that is there |
-| `FinishOneRound`: a CPU that finishes an event goes no further for an interrupt that came since it began | The finish lasts for as long as interrupts come |
+| `FinishOneRound`: a finish goes no further for an interrupt that came since it began | The finish lasts for as long as interrupts come |
 | `HaltClear`: an idle CPU does not halt with an object on its list | A thread waits for the bit that is there |
 
 The model takes one thread off in a hold, the least a bound can be. It has an interrupt's event
 finished at the latest of the points above, before the CPU runs user code, and not in a window. It
-holds neither the orderings of the word, which are argued above, nor the count of the rounds, that a
-finish in a window starts no other, the flag of the kernel log, the system's sleep, or a change of
-fault handler before the commit. The tests of the kernel's code are to cover those, and that a
-finish ends while interrupts keep coming.
+holds one notification, so a CPU's list has at most one object there. It holds neither the orderings
+of the word, which are argued above, nor the count of the rounds, that a finish in a window starts
+no other, the flag of the kernel log, the system's sleep, or a change of fault handler before the
+commit. The tests of the kernel's code are to cover those, and that a finish ends while interrupts
+keep coming, from one line and from several that list their notifications in turn.
 
 ---
 

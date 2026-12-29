@@ -695,13 +695,13 @@ saved clear, and no status register is written.
    bound: the wake cannot be aborted.
 3. **The comparison.** A function that is gone, that another one replaced, that did not answer as
    its record from the first to the last read of its save, or that does not take its BARs back
-   counts as removed, with every function behind it when it is a bridge. It is noted, and its driver
-   is withdrawn in step 4, when a unit can block the device again. A function that was not saved has
-   its bus mastering turned off and is noted.
+   counts as removed, with every function behind it when it is a bridge. Its driver is withdrawn in
+   step 4, when a unit can block the device again. A function that was not saved has its bus
+   mastering turned off and is noted.
 4. **The IOMMU.** Turn on the bus mastering of a RISC-V IOMMU's function and of the bridges above
    it, and start the IOMMU driver. Once it has committed, or there is no IOMMU, or devmgr has failed
-   closed and withdrawn every confined device, the drivers of the functions noted as removed are
-   withdrawn, and then the bridges get their saved bus mastering back.
+   closed and withdrawn every confined device, the drivers of the removed functions are withdrawn,
+   and then the bridges get their saved bus mastering back.
 5. **The kept drivers.** A function gets its saved bus mastering back before its driver is resumed.
    One that was confined before the sleep and is not confined again is refused, under either value
    of `dma-confinement`.

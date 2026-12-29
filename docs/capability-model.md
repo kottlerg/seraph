@@ -791,8 +791,8 @@ pattern, whose implementation status it states): sessiond holds the original of 
 server profile's declared endpoints across the profile's sessions, or, for a profile that
 renews them, from one restart to the next, revoking every SEND derived from the one it
 replaces, and of each session's
-vfsd and logd endpoints for the session's life, and vfsd the original of each fs driver's
-endpoint for a session. Every other
+vfsd and logd endpoints for the session's life, and vfsd the receive half and the clients' half
+of each fs driver's endpoint for a session, minting from the second. Every other
 client receives a badged cap whose badge value is chosen by the trusted minter —
 the client cannot subsequently re-badgeize it because of the set-once rule above.
 

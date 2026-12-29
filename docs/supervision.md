@@ -257,10 +257,10 @@ instance cannot rebuild, and authority from init that svcmgr cannot mint (§ Res
   DMA-Safe Teardown](device-management.md#dma-safe-teardown)). A fresh devmgr would hold none of
   them, and a frame whose hold ended with devmgr could return to the pool while a device can still
   write it.
-- vfsd holds every mount: the root mount, which is not remounted in a running system, and each fs
-  driver's service endpoint original, the grant capability of the partition it registered for the
-  mount, and the mount's restart budget; it mints the mount's capabilities its clients hold from
-  that original.
+- vfsd holds every mount: the root mount, which is not remounted in a running system, and for each
+  fs driver the two halves of its service endpoint, the receive half and the clients' half, the
+  grant capability of the partition it registered for the mount, and the mount's restart budget; it
+  mints the mount's capabilities its clients hold from the clients' half.
 
 The system's availability rests on what reaches a fatal service, not on a restart: an input that
 panics, hangs or exhausts a fatal service is a denial of service of the whole system. The inputs of

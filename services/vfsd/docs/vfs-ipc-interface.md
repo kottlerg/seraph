@@ -426,7 +426,7 @@ the driver's mint on that endpoint and dies with the session
 caps vfsd mints on the session's endpoint (roots, anchor roots, the synthetic nodes reached from
 them). A walk that would reach a ninth driver is answered `OutOfResources`, as is one whose
 driver serves its most per-session endpoints, or one that would make an endpoint while vfsd's
-`CSpace` cannot be topped up.
+`CSpace` cannot be topped up or its reaper has no room for the endpoint's end.
 
 ### Owners notices
 
@@ -492,9 +492,11 @@ call to memmgr fails or its reply carries no usable page, or the receive side do
 End the session `data[0]` names, after the minter revoked the parent: vfsd takes the receive side
 out of its wait set, deletes its caps of the session and the anchors' held caps, ends its
 endpoints to the filesystem drivers the session reached (§ Bounds), and gives the page back, once
-its receive thread has answered a request of the session it is serving. At the reply no request on
-a capability of the session is served. vfsd's reaper may still be ending those the drivers minted,
-and gives back the run their endpoints were made from when they are gone
+its receive thread has answered a request of the session it is serving. From the reply on, neither
+vfsd nor a driver takes a request on a capability of the session. One that vfsd's receive thread
+took before, or that a driver which did not answer `FS_END_SESSION_ENDPOINT` took, may still finish
+after it. vfsd's reaper may still be ending the capabilities the drivers minted, and gives back the
+run their endpoints were made from when they are gone
 ([namespace-composition.md](namespace-composition.md) § Per-session driver endpoints).
 **Reply**: `SUCCESS`; `NO_SESSION` when the id names no open session of the caller.
 
@@ -519,7 +521,8 @@ being restarted, the walk or the narrowing to the rights fails otherwise or goes
 vfsd's bound, or the session's endpoint to its driver cannot be made; `TABLE_FULL` when the session
 holds 16 anchors, or reaches 8 drivers and the path needs another, or the driver serves its most
 per-session endpoints or answers the walk or the narrowing `OutOfResources`, or vfsd's `CSpace`
-cannot be topped up for the anchor; `IO_ERROR` when the mint fails.
+cannot be topped up for the anchor or that endpoint, or its reaper has no room for the endpoint's
+end; `IO_ERROR` when the mint fails.
 
 ---
 

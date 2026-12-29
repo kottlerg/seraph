@@ -521,8 +521,8 @@ which vfsd then deletes, so that neither is in the other's subtree:
 
 To end an endpoint, vfsd revokes the receive half itself, one call that reaches
 the driver's one cap: a receive the driver waits in ends, and it can start no
-other, so from then on no request on the endpoint is served, whatever caps on it
-still stand. It hands both halves to its reaper
+other, so from then on it takes no request on the endpoint, whatever caps on it
+still stand. One it took before may still finish. It hands both halves to its reaper
 ([`shared/cap-reaper`](../../../shared/cap-reaper/README.md)), one thread that
 carries the revoke of each on in turns and deletes it. A call that waits on the
 endpoint fails when the receive half is deleted, and a cap a client holds is
@@ -660,17 +660,19 @@ request served for an ended session reaches no row.
   every reply capability on the endpoint the request came in on, so the rest of each walk is on it
   too. A capability derived from the half and used after the lock is let go is ended by the half's
   revoke, and its handle then fails closed.
-- **Bound.** A session reaches at most 8 driver instances (`MAX_SESSION_DRIVERS`). A walk that
-  would reach a ninth, or whose driver refuses the endpoint at its own bound (`TOO_MANY_OPEN`) or
-  for memory (`OUT_OF_MEMORY`), or for which vfsd's `CSpace` cannot be topped up (§ `CSpace`
-  headroom), is answered `NsError::OutOfResources`, and `PATH_ROOT` and
-  `OWNER_ROOT` `TABLE_FULL`; any other failure to make the endpoint is answered `IoError`.
+- **Bound.** A session reaches at most 8 driver instances (`MAX_SESSION_DRIVERS`). A walk that would
+  reach a ninth, or whose driver refuses the endpoint at its own bound (`TOO_MANY_OPEN`) or for
+  memory (`OUT_OF_MEMORY`), or for which vfsd's `CSpace` cannot be topped up (§ `CSpace` headroom)
+  or its reaper has no room for the endpoint's end (§ Revocation), is answered
+  `NsError::OutOfResources`, and `PATH_ROOT` and `OWNER_ROOT` `TABLE_FULL`; any other failure to
+  make the endpoint is answered `IoError`.
 - **End.** The session's end (`END_SESSION`, `RESET_SESSIONS`) hands each clients' half to
   the reaper, which ends every capability minted for the session wherever it went, then calls each
   driver (`FS_END_SESSION_ENDPOINT`), a request's calls to one driver within one bound together, and
   none again in the request after one failed, then ends the receive half of each endpoint
-  ([vfs-ipc-interface.md](vfs-ipc-interface.md) § Bounds). The reply so says that no driver serves
-  the session any more, not that every capability of it is gone. The end of each half holds the
+  ([vfs-ipc-interface.md](vfs-ipc-interface.md) § Bounds). The reply so says that no driver takes
+  a request of the session any more, not that every capability of it is gone, nor that a driver
+  which did not answer has finished the request it holds. The end of each half holds the
   session's run, and the thread that ends the last of them gives it back, so the run stays charged
   to the session's node until the reaper is done. An endpoint a driver was not told of leaves the
   driver's wait set as it dies, but keeps its slot of the driver's `MAX_SESSION_ENDPOINTS` until

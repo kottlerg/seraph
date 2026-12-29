@@ -23,60 +23,70 @@
 //! Needs 2 CPUs and the `SchedControl` cap (skips otherwise). A fair server
 //! pinned to CPU 0 answers every call with `SYS_IPC_REPLY_RECV`. On the last
 //! CPU, a CPU-bound spinner at fair [`SPINNER_LEVEL`], whose slice is
-//! [`SPINNER_LEVEL`] ticks, counts its steps; the parent first measures the
-//! rate at which it steps alone there. A caller at fair [`CALLER_LEVEL`],
-//! pinned beside the spinner, then calls the server back to back for
-//! [`WINDOW_US`], timing each call, and reads the spinner's steps at the
-//! window's ends.
+//! [`SPINNER_LEVEL`] ticks, counts its steps. A caller at fair
+//! [`CALLER_LEVEL`], pinned beside it, makes [`ROUNDS`] rounds: it computes
+//! for [`WORK_TICKS`] ticks, then calls the server. The server replies once the
+//! spinner has stepped since the call, asleep until then so that it charges
+//! the caller's turn nothing: a reply that found the caller still on its way
+//! off its CPU would have no spinner to pass it over, and how often one does is
+//! the host's choice.
+//!
+//! The host sets how long a call takes and how many a stretch of time holds,
+//! so the test counts neither. It counts rounds, and the ticks of the last
+//! CPU's fair clock (`SYS_SYSTEM_INFO(FairTicks)`), by which the kernel
+//! itself charges a slice and a turn. Two counts come of it:
+//!
+//! - **The wait after a reply**: the ticks the spinner runs between the
+//!   server's mark, made right before its reply, and the caller's return. The
+//!   time the request and the server take is not in it.
+//! - **The turn**: the ticks the caller computes without leaving its CPU to the
+//!   spinner. The spinner steps only while the caller is off that CPU, so a
+//!   step made while the caller computes shows that the caller's turn ended.
 //!
 //! ## Pass criterion
 //!
-//! The caller makes at least [`MIN_CALLS`] calls, and nine in ten of them
-//! return within [`CALL_BOUND_US`] (stretched past 16 CPUs by the width's
-//! oversubscription factor, [`crate::scaled_bound`]), a quarter of the
-//! spinner's slice: a call that waits the spinner's slice fails it. That
-//! criterion tells the defect apart: a kernel that leaves the caller at the
-//! tail makes every call wait.
+//! At most a quarter of the calls are late: wait [`LATE_TICKS`] ticks or more
+//! after the reply, on a turn that had ticks left. A passed caller waits for
+//! the wake IPI and one switch. A kernel that leaves the caller at the tail, or
+//! passes it without displacing the spinner, makes it wait out the spinner's
+//! slice at nearly every call: most of its [`SPINNER_LEVEL`] ticks when the
+//! request is short, and what is left of it, any part alike, when the request
+//! outlasts slices, so most calls are late however slow the host.
 //!
-//! At least one call misses that bound: the caller's turn ran out at least
-//! once in the window and sent it behind the spinner, so the passes run the
-//! caller on its own turn and do not refill it. A pass that started a fresh
-//! turn would never send the caller to the tail, and the caller would take
-//! the spinner's CPU for as long as it called. The caller's turn is
-//! [`CALLER_LEVEL`] ticks, charged with the caller's ticks on its CPU and,
-//! through the turn its call lends, with the server's on CPU 0. The calls run
-//! one after another, so a tick finds the caller or the server running except
-//! in transit between them, and a fraction `f` of the window is charged to
-//! the turn. Each run-out sends the caller to the tail, where it waits out the
-//! rest of the spinner's [`SPINNER_LEVEL`]-tick slice. While the turn lasts,
-//! the spinner runs only while the caller is off the CPU, at most
-//! `CALLER_LEVEL / f` ticks. With `f` above two thirds, the spinner has
-//! more than five ticks of its slice left when the caller's turn ends, and
-//! the 300 ms window holds about `300 / (CALLER_LEVEL / f + SPINNER_LEVEL)`
-//! run-outs, eight or more. Transit time is not charged, and under an
-//! emulator it is set by the host, so `f` is not the test's to fix. The
-//! test therefore asks for one miss and not eight: a single wait beyond the
-//! bound already shows the turn ran out. The criterion is judged at
-//! [`crate::UNSCALED_CPUS`] CPUs or fewer, where the bound is unscaled. The
-//! scaled bound reaches the spinner's slice at 64 CPUs and passes it from 80,
-//! where a wait behind the spinner falls within it, and a wide boot under an
-//! emulator oversubscribes its host's cores, so transit time sets `f`.
+//! A turn is charged with the caller's ticks and with the server's, so it can
+//! end while the server runs, and the reply then links the caller at the tail.
+//! The server reads its own CPU's clock for that: a wait on a turn that the two
+//! counts together show may have run out ([`Turn::may_have_ended`]) is the
+//! turn's end and no late call. A host stall makes a call late only where it
+//! holds the server's CPU between its mark and the wake its reply makes, for
+//! [`LATE_TICKS`] ticks of the spinner's CPU: a window of one system call, which
+//! no more than a stray call meets. A stall anywhere else in the call, or of the
+//! caller's CPU, adds no tick to the wait.
 //!
-//! The spinner's share of its solo rate over the window is logged and not
-//! judged. Under an emulator the guest clock is host time, so the spinner's
-//! steps per guest microsecond drift with the host. A TCG boot at 4 CPUs saw
-//! the spinner step at 72 to 130 per cent of its earlier solo rate. The kernel
-//! gave it 72 to 84 per cent of its CPU, read by the cycle counter. The share
-//! also does not tell the turn defect apart there: under TCG at 4 CPUs, a
-//! kernel whose home pass starts a fresh turn left the spinner 58 to 75 per
-//! cent. The test does not verify the spinner's share to the percent.
+//! At most half of the caller's turns are long: more than [`TURN_MAX`] ticks
+//! computed between two runs of the spinner. The turn is [`CALLER_LEVEL`] ticks
+//! and the marker tick, and a call and a pass start none, so the caller computes
+//! at most that long before it goes to the tail, behind the spinner. A turn that
+//! ends in a call shows as a wait there, unless the spinner has fewer than
+//! [`LATE_TICKS`] ticks of its slice left: it then counts as one with the next.
+//! That takes a tick of the turn in the call and one of the last few remainders
+//! of twenty, so few turns do. A pass that starts a fresh turn never
+//! lets one end, since the caller computes [`WORK_TICKS`] ticks of each: it
+//! computes until the end of its rounds, or until the spinner is due
+//! (core/kernel/docs/scheduler.md § Run Queue Structure), past
+//! [`TURN_MAX`] either way.
+//!
+//! Both criteria hold unscaled at every CPU count. Past 16 CPUs a boot under
+//! an emulator oversubscribes its host, which lengthens the calls and changes
+//! neither count. The host's speed decides only the wait for the rounds,
+//! [`DONE_MS`], whose expiry reports a caller that is stuck.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use ipc::IpcMessage;
 use syscall::{
-    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, notification_send,
-    notification_wait_timeout, system_info, thread_exit, thread_sleep,
+    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, fair_ticks,
+    notification_send, notification_wait_timeout, system_info, thread_exit, thread_sleep,
 };
 use syscall_abi::SystemInfoType;
 
@@ -92,30 +102,32 @@ const SPINNER_LEVEL: u8 = 20;
 /// The CPU the server is pinned to.
 const SERVER_CPU: u32 = 0;
 
-/// How long the caller calls (us), unscaled: the spinner's share is measured
-/// over it.
-const WINDOW_US: u64 = 300_000;
+/// The rounds the caller makes: ten turns of computing or more, each followed
+/// by a slice of the spinner.
+const ROUNDS: u64 = 40;
 
-/// How long the parent measures the spinner alone (ms).
-const SOLO_MS: u64 = 100;
+/// The ticks the caller computes in each round: well below its turn, so that a
+/// turn a pass started afresh never ends.
+const WORK_TICKS: u64 = 3;
 
-/// The bound nine in ten calls meet (us): a quarter of the spinner's
-/// 20-tick slice at the 1 ms tick. Applied through [`crate::scaled_bound`].
-const CALL_BOUND_US: u64 = 5_000;
+/// The wait after a reply (ticks) from which a call is late. A passed caller's
+/// wait holds one tick, or two when a tick falls on each side of the switch.
+const LATE_TICKS: u64 = 3;
 
-/// The calls the caller must make in the window; a caller held a whole
-/// spinner slice per call still makes them, so the latency is what fails it.
-const MIN_CALLS: u64 = 10;
+/// The most ticks one turn of the caller holds: its quantum and the marker tick
+/// its call leaves in its slice.
+const TURN_MAX: u64 = CALLER_LEVEL as u64 + 1;
 
 /// The spinner's work between two increments of its step count.
 const STEP_ITERATIONS: u32 = 1_000;
 
-/// 1 ms polls the parent gives the spinner to start, and the caller to finish
-/// its window (applied through [`crate::scaled_polls`]).
-const START_POLLS: u32 = 2_000;
-const DONE_POLLS: u32 = 10_000;
+/// How long the parent waits for the caller's rounds (ms), which take about
+/// 400 ms, and the 1 ms polls it gives the spinner to stop (applied through
+/// [`crate::scaled_bound`] and [`crate::scaled_polls`]).
+const DONE_MS: u64 = 10_000;
+const EXIT_POLLS: u32 = 2_000;
 
-/// `done` bits: the caller finished its window; the spinner stopped.
+/// `done` bits: the caller finished its rounds; the spinner stopped.
 const CALLER_BIT: u64 = 0x1;
 const SPINNER_BIT: u64 = 0x2;
 
@@ -125,16 +137,30 @@ static STOP: AtomicBool = AtomicBool::new(false);
 /// The spinner's steps so far.
 static STEPS: AtomicU64 = AtomicU64::new(0);
 
-/// The caller's window: its calls, those within the bound, the slowest (us),
-/// its length (us) and the spinner's steps in it.
-static CALLS: AtomicU64 = AtomicU64::new(0);
-static WITHIN: AtomicU64 = AtomicU64::new(0);
-static SLOWEST_US: AtomicU64 = AtomicU64::new(0);
-static WINDOW_TOOK_US: AtomicU64 = AtomicU64::new(0);
-static WINDOW_STEPS: AtomicU64 = AtomicU64::new(0);
+/// The round of the caller's latest call, from 1, and the round the server
+/// last marked as it was about to reply.
+static ROUND: AtomicU64 = AtomicU64::new(0);
+static REPLIED: AtomicU64 = AtomicU64::new(0);
 
-/// The bound the caller times its calls against (us), scaled by the parent.
-static BOUND_US: AtomicU64 = AtomicU64::new(CALL_BOUND_US);
+/// The round of the last call in which the spinner has stepped.
+static STEPPED: AtomicU64 = AtomicU64::new(0);
+
+/// The ticks the spinner has run since the server's mark of this round.
+static WAITED: AtomicU64 = AtomicU64::new(0);
+
+/// The ticks that found a fair thread running on the server's CPU between the
+/// server's last two marks: those of this round's request.
+static SERVED: AtomicU64 = AtomicU64::new(0);
+
+/// The caller's results: its calls, the late ones, the longest wait after a
+/// reply (ticks), its turns, those longer than [`TURN_MAX`], and the longest
+/// (ticks).
+static CALLS: AtomicU64 = AtomicU64::new(0);
+static LATE: AtomicU64 = AtomicU64::new(0);
+static LONGEST_WAIT: AtomicU64 = AtomicU64::new(0);
+static TURNS: AtomicU64 = AtomicU64::new(0);
+static LONG_TURNS: AtomicU64 = AtomicU64::new(0);
+static LONGEST_TURN: AtomicU64 = AtomicU64::new(0);
 
 /// Syscall failures in the children.
 static CHILD_ERRORS: AtomicU32 = AtomicU32::new(0);
@@ -184,11 +210,22 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "pinned_reply_passes: CPU index too wide")?;
     STOP.store(false, Ordering::Release);
     STEPS.store(0, Ordering::Release);
-    for counter in [&CALLS, &WITHIN, &SLOWEST_US, &WINDOW_TOOK_US, &WINDOW_STEPS]
+    for counter in [
+        &ROUND,
+        &REPLIED,
+        &STEPPED,
+        &WAITED,
+        &SERVED,
+        &CALLS,
+        &LATE,
+        &LONGEST_WAIT,
+        &TURNS,
+        &LONG_TURNS,
+        &LONGEST_TURN,
+    ]
     {
         counter.store(0, Ordering::Release);
     }
-    BOUND_US.store(crate::scaled_bound(CALL_BOUND_US), Ordering::Release);
     CHILD_ERRORS.store(0, Ordering::Release);
     let ep = cap_create_endpoint(ctx.memory_base)
         .map_err(|_| "pinned_reply_passes: cap_create_endpoint failed")?;
@@ -204,8 +241,8 @@ pub fn run(ctx: &TestContext) -> TestResult
     // Stop the spinner on every path and give it the drain to post its bit;
     // the server stays parked in its receive. Delete them wherever they are.
     STOP.store(true, Ordering::Release);
-    let mut seen = result.as_ref().map_or(0, |&(bits, _)| bits);
-    for _ in 0..crate::scaled_polls(START_POLLS)
+    let mut seen = 0;
+    for _ in 0..crate::scaled_polls(EXIT_POLLS)
     {
         if seen & SPINNER_BIT != 0
         {
@@ -220,55 +257,34 @@ pub fn run(ctx: &TestContext) -> TestResult
     }
     let _ = cap_delete(done);
     let _ = cap_delete(ep);
-    let (_, solo) = result?;
+    result?;
     if CHILD_ERRORS.load(Ordering::Acquire) != 0
     {
         return Err("pinned_reply_passes: a child syscall failed");
     }
-    judge(solo, cpus)
+    judge()
 }
 
-/// The spinner's solo steps and the time they took (us).
-#[derive(Clone, Copy)]
-struct Solo
-{
-    steps: u64,
-    took_us: u64,
-}
-
-/// Judge the caller's window against the criterion, from the spinner's solo
-/// rate `solo`, on a machine of `cpus` CPUs.
-fn judge(solo: Solo, cpus: u64) -> TestResult
+/// Judge the caller's rounds against the criteria.
+fn judge() -> TestResult
 {
     let calls = CALLS.load(Ordering::Acquire);
-    let within = WITHIN.load(Ordering::Acquire);
-    let took_us = WINDOW_TOOK_US.load(Ordering::Acquire);
-    let steps = WINDOW_STEPS.load(Ordering::Acquire);
-    // The steps the spinner would have made alone over the window.
-    let alone = u128::from(solo.steps)
-        .saturating_mul(u128::from(took_us))
-        .checked_div(u128::from(solo.took_us))
-        .unwrap_or(0);
-    let share_pct = u128::from(steps)
-        .saturating_mul(100)
-        .checked_div(alone)
-        .unwrap_or(0);
+    let late = LATE.load(Ordering::Acquire);
+    let turns = TURNS.load(Ordering::Acquire);
+    let long_turns = LONG_TURNS.load(Ordering::Acquire);
     crate::log_args(format_args!(
-        "pinned_reply_passes calls={calls} within={within} slowest_us={} \
-         window_us={took_us} spinner_share_pct={share_pct}",
-        SLOWEST_US.load(Ordering::Acquire)
+        "pinned_reply_passes calls={calls} late={late} longest_wait_ticks={} \
+         turns={turns} long_turns={long_turns} longest_turn_ticks={}",
+        LONGEST_WAIT.load(Ordering::Acquire),
+        LONGEST_TURN.load(Ordering::Acquire)
     ));
-    if calls < MIN_CALLS
-    {
-        return Err("pinned_reply_passes: the caller made too few calls in its window");
-    }
-    if within.saturating_mul(10) < calls.saturating_mul(9)
+    if late.saturating_mul(4) > calls
     {
         return Err(
             "pinned_reply_passes: a pinned caller waited the fair threads on its CPU after replies",
         );
     }
-    if cpus <= crate::UNSCALED_CPUS && within == calls
+    if long_turns.saturating_mul(2) > turns
     {
         return Err("pinned_reply_passes: the caller's turn never ran out: passes refilled it");
     }
@@ -323,16 +339,15 @@ fn start_child(
         .map_err(|_| "pinned_reply_passes: start child failed")
 }
 
-/// Start the server and the spinner, measure the spinner alone, then start
-/// the caller and wait for its window. Returns the bits the wait took and the
-/// spinner's solo measurement.
+/// Start the server, the spinner and, queued behind it, the caller, and wait
+/// for the caller's rounds.
 fn run_children(
     ctx: &TestContext,
     home: u32,
     ep: u64,
     done: u64,
     children: &mut [spawn::SpawnedChild; 3],
-) -> Result<(u64, Solo), &'static str>
+) -> TestResult
 {
     let [server, spinner, caller] = children;
     start_child(
@@ -353,22 +368,6 @@ fn run_children(
         (0, 0),
         Some(done),
     )?;
-    let mut started = false;
-    for _ in 0..crate::scaled_polls(START_POLLS)
-    {
-        if STEPS.load(Ordering::Acquire) != 0
-        {
-            started = true;
-            break;
-        }
-        let _ = thread_sleep(1);
-    }
-    if !started
-    {
-        return Err("pinned_reply_passes: the spinner never ran");
-    }
-    let solo = solo_rate()?;
-
     start_child(
         ctx,
         caller,
@@ -378,36 +377,15 @@ fn run_children(
         (ep, syscall_abi::RIGHTS_EP_SEND),
         Some(done),
     )?;
-    let mut bits = 0;
-    for _ in 0..crate::scaled_polls(DONE_POLLS)
+    // One wait and no polls: a parent woken on the caller's CPU would take it
+    // from the caller.
+    let bits = notification_wait_timeout(done, crate::scaled_bound(DONE_MS))
+        .map_err(|_| "pinned_reply_passes: notification_wait_timeout failed")?;
+    if bits & CALLER_BIT == 0
     {
-        bits |= notification_wait_timeout(done, 1)
-            .map_err(|_| "pinned_reply_passes: notification_wait_timeout failed")?;
-        if bits & CALLER_BIT != 0
-        {
-            return Ok((bits, solo));
-        }
+        return Err("pinned_reply_passes: the caller never finished its rounds");
     }
-    Err("pinned_reply_passes: the caller never finished its window")
-}
-
-/// The spinner's steps over [`SOLO_MS`] alone on its CPU.
-fn solo_rate() -> Result<Solo, &'static str>
-{
-    let elapsed = || {
-        system_info(SystemInfoType::ElapsedUs as u64)
-            .map_err(|_| "pinned_reply_passes: system_info(ElapsedUs) failed")
-    };
-    let started_at = elapsed()?;
-    let steps_at = STEPS.load(Ordering::Acquire);
-    let _ = thread_sleep(SOLO_MS);
-    let steps = STEPS.load(Ordering::Acquire).wrapping_sub(steps_at);
-    let took_us = elapsed()?.wrapping_sub(started_at);
-    if steps == 0
-    {
-        return Err("pinned_reply_passes: the spinner made no step alone");
-    }
-    Ok(Solo { steps, took_us })
+    Ok(())
 }
 
 /// IPC page `slot`, the IPC buffer this thread was created with.
@@ -423,7 +401,8 @@ fn fail()
     CHILD_ERRORS.fetch_add(1, Ordering::AcqRel);
 }
 
-/// The server: receive once, then answer every request with a
+/// The server: receive once, then, for every request, sleep until the spinner
+/// has stepped in its round, mark the round in [`REPLIED`] and answer with a
 /// reply-and-receive, whose receive parks. Runs until a receive fails; the
 /// test deletes it, parked.
 extern "C" fn server_entry(arg: u64) -> !
@@ -442,19 +421,43 @@ extern "C" fn server_entry(arg: u64) -> !
         thread_exit()
     }
     let reply = IpcMessage::new(0);
-    // SAFETY: as for the receive.
-    while unsafe { ipc::ipc_reply_recv(ep, &reply, buf, 0) }.is_ok()
-    {}
-    thread_exit()
+    // The first read marks this CPU and answers nothing.
+    let _ = fair_ticks();
+    loop
+    {
+        let round = ROUND.load(Ordering::Acquire);
+        while STEPPED.load(Ordering::Acquire) != round
+        {
+            if thread_sleep(1).is_err()
+            {
+                fail();
+                thread_exit()
+            }
+        }
+        SERVED.store(fair_ticks().unwrap_or(0), Ordering::Release);
+        REPLIED.store(round, Ordering::Release);
+        // SAFETY: as for the receive.
+        if unsafe { ipc::ipc_reply_recv(ep, &reply, buf, 0) }.is_err()
+        {
+            thread_exit()
+        }
+    }
 }
 
-/// The spinner: step until [`STOP`], counting each step, then post
-/// [`SPINNER_BIT`].
+/// The spinner: step until [`STOP`], counting each step, and count to
+/// [`WAITED`] the ticks of each step that ends after the server marked the round
+/// the caller waits in; then post [`SPINNER_BIT`].
+///
+/// The first read of the fair clock in a round also holds the ticks the caller
+/// computed since the spinner's last one. It counts nothing: the server marks a
+/// round only after [`STEPPED`] names it.
 extern "C" fn spinner_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry `start_child` published for the spinner.
     let ChildArgs { done, .. } = unsafe { spawn::child_args(arg) };
     let mut x = 1u64;
+    // The first read marks this CPU and answers nothing.
+    let _ = fair_ticks();
     while !STOP.load(Ordering::Acquire)
     {
         for _ in 0..STEP_ITERATIONS
@@ -462,51 +465,133 @@ extern "C" fn spinner_entry(arg: u64) -> !
             x = core::hint::black_box(x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1));
         }
         STEPS.fetch_add(1, Ordering::AcqRel);
+        let round = ROUND.load(Ordering::Acquire);
+        let Ok(ticks) = fair_ticks()
+        else
+        {
+            fail();
+            break;
+        };
+        // A round the caller has begun since was read across its computing.
+        if REPLIED.load(Ordering::Acquire) == round && ROUND.load(Ordering::Acquire) == round
+        {
+            WAITED.fetch_add(ticks, Ordering::AcqRel);
+        }
+        STEPPED.store(round, Ordering::Release);
     }
     let _ = notification_send(done, SPINNER_BIT);
     thread_exit()
 }
 
-/// The caller: call back to back for [`WINDOW_US`], timing each call
-/// against [`BOUND_US`] and reading the spinner's steps at the window's
-/// ends, then post [`CALLER_BIT`].
+/// The ticks charged to the caller's turn since it last left its CPU to the
+/// spinner.
+#[derive(Default)]
+struct Turn
+{
+    /// Those it computed.
+    computed: u64,
+    /// Those of the server's CPU while its requests were served.
+    served: u64,
+}
+
+impl Turn
+{
+    /// Count `ticks` more computed, and the turn itself where it begins and
+    /// where it grows longer than [`TURN_MAX`].
+    fn compute(&mut self, ticks: u64)
+    {
+        let before = self.computed;
+        self.computed = before.saturating_add(ticks);
+        if before == 0 && self.computed != 0
+        {
+            TURNS.fetch_add(1, Ordering::AcqRel);
+        }
+        if before <= TURN_MAX && self.computed > TURN_MAX
+        {
+            LONG_TURNS.fetch_add(1, Ordering::AcqRel);
+        }
+        LONGEST_TURN.fetch_max(self.computed, Ordering::AcqRel);
+    }
+
+    /// Whether the turn can have run out: it holds [`CALLER_LEVEL`] ticks, of
+    /// which two can have found the caller in the entry or the return of a
+    /// call, where neither count sees them.
+    fn may_have_ended(&self) -> bool
+    {
+        let counted = self.computed.saturating_add(self.served);
+        counted.saturating_add(2) >= u64::from(CALLER_LEVEL)
+    }
+}
+
+/// The caller: make [`ROUNDS`] rounds of [`WORK_TICKS`] ticks of computing and
+/// a call, then post [`CALLER_BIT`].
 extern "C" fn caller_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry `start_child` published for the caller.
     let ChildArgs { done, ep, slot } = unsafe { spawn::child_args(arg) };
-    let elapsed = || system_info(SystemInfoType::ElapsedUs as u64).ok();
-    let window = (|| {
+    let rounds = (|| {
         let buf = ipc_buffer(slot)?;
-        let bound_us = BOUND_US.load(Ordering::Acquire);
         let request = IpcMessage::new(1);
-        let started_at = elapsed()?;
-        let steps_at = STEPS.load(Ordering::Acquire);
-        let mut now = started_at;
-        while now.wrapping_sub(started_at) < WINDOW_US
+        let mut turn = Turn::default();
+        for round in 1..=ROUNDS
         {
+            compute(&mut turn)?;
+            // The round first: the spinner counts nothing in a round the server
+            // has not marked, should it run between the two.
+            ROUND.store(round, Ordering::Release);
+            WAITED.store(0, Ordering::Release);
             // SAFETY: buf is this thread's IPC buffer.
             unsafe { ipc::ipc_call(ep, &request, buf) }.ok()?;
-            let after = elapsed()?;
-            let took = after.wrapping_sub(now);
+            let waited = WAITED.load(Ordering::Acquire);
             CALLS.fetch_add(1, Ordering::AcqRel);
-            if took <= bound_us
+            LONGEST_WAIT.fetch_max(waited, Ordering::AcqRel);
+            turn.served = turn.served.saturating_add(SERVED.load(Ordering::Acquire));
+            if waited >= LATE_TICKS
             {
-                WITHIN.fetch_add(1, Ordering::AcqRel);
+                if !turn.may_have_ended()
+                {
+                    LATE.fetch_add(1, Ordering::AcqRel);
+                }
+                turn = Turn::default();
             }
-            SLOWEST_US.fetch_max(took, Ordering::AcqRel);
-            now = after;
         }
-        WINDOW_STEPS.store(
-            STEPS.load(Ordering::Acquire).wrapping_sub(steps_at),
-            Ordering::Release,
-        );
-        WINDOW_TOOK_US.store(now.wrapping_sub(started_at), Ordering::Release);
         Some(())
     })();
-    if window.is_none()
+    if rounds.is_none()
     {
         fail();
     }
     let _ = notification_send(done, CALLER_BIT);
     thread_exit()
+}
+
+/// Compute until this CPU's fair clock has counted [`WORK_TICKS`] ticks with no
+/// step of the spinner among them, and count them to `turn`, which starts again
+/// where the spinner ran. `None` when the clock cannot be read.
+fn compute(turn: &mut Turn) -> Option<()>
+{
+    // Mark the clock: the ticks of the call before are not computing. The
+    // caller's first read answers nothing.
+    let _ = fair_ticks();
+    let mut steps = STEPS.load(Ordering::Acquire);
+    let mut worked = 0;
+    while worked < WORK_TICKS
+    {
+        let ticks = fair_ticks().ok()?;
+        if STEPS.load(Ordering::Acquire) == steps
+        {
+            worked = worked.saturating_add(ticks);
+            turn.compute(ticks);
+        }
+        else
+        {
+            // The spinner ran, before the read of the clock or after it: mark
+            // the clock again, so that no tick of its slice counts.
+            *turn = Turn::default();
+            worked = 0;
+            let _ = fair_ticks();
+            steps = STEPS.load(Ordering::Acquire);
+        }
+    }
+    Some(())
 }

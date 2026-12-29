@@ -589,7 +589,7 @@ recorded handle and domain ID, `MAP_RESERVED` for each reserved range, `MAP_MSI`
 file it reaches (riscv64), and `MAP_HELD` for each mapping it may reach, standing or with its unmap
 in flight, which names the mapping by the physical base and length devmgr recorded when it held the
 frames, with no cap, since the driver that lent the frames may have revoked its cap, which withdraws
-no mapping; the instance takes it only between its adoption of the units and its commit. On VT-d,
+no mapping; an instance takes it only in such a replay, until its commit. On VT-d,
 `REMAP_SETUP` on the kept table, then `REMAP_SET` for each entry set. `COMMIT` then copies each
 staged root entry into the anchor, one aligned 64-bit store per entry wherever the old entry matches
 devmgr's records, so a function sees either its old or its new context, both of which translate as
@@ -625,9 +625,20 @@ restarted instance does, `MAP_HELD` until its `COMMIT` included. A list in which
 rebuilt and another not is refused. The first attempt is charged to no budget, each later one to the
 driver's. An attempt whose instance fails its own setup leaves translation off. One that fails once
 its instance was ready, in the replay or at the `COMMIT`, leaves the units translating through that
-instance's tables, so its hold is kept, as a restart's is, until a later instance commits. When no
-attempt succeeds devmgr fails the driver closed, and gives no function that was confined its bus
-mastering back.
+instance's tables, so its hold is kept, as a restart's is, until a later instance commits.
+
+devmgr resumes no kept driver and starts no other before this instance has committed, so no driver
+masters the bus or acknowledges a wired interrupt line until then. The driver of a device whose
+domain was not rebuilt is withdrawn before the first is resumed. When no attempt succeeds, devmgr
+gives no function that was confined its bus mastering back. It fails the driver closed, as above,
+or, where interrupt remapping is on, withdraws nothing and answers the phase's step with
+`NO_INTERRUPT_ROUTE`, since no interrupt has a route any more. What decides is
+`firmware::iommu_restart::after_sleep`.
+
+devmgr takes these steps itself when the phase's owner goes away once every function is quiet, on a
+machine that may not have slept. There the rebuild turns interrupt remapping off and on while the
+interrupt controller's entries are live, so an interrupt of a wired line raised between the two can
+be lost. After a sleep the kernel has those entries masked.
 
 devmgr deletes a dead instance's endpoint and event queue once a later instance has committed,
 which ends the thread that answered the endpoint; a thread still holding the endpoint fails its

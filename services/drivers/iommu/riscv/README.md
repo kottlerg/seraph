@@ -61,6 +61,14 @@ directory entry and translation, ordering the device accesses before it. The fau
 instance had not read are dropped with its fault queue. A boot instance builds directly beneath the
 anchor.
 
+Rebuild. After a system sleep the IOMMUs have lost their registers, and devmgr starts a driver that
+sets each up again as a boot instance does (`FLAG_REBUILD`): one found translating goes Off first,
+its queues are reprogrammed, and `ddtp` selects the emptied anchor. The replay builds the devices
+directly beneath it. No device is resumed until that instance has answered `COMMIT`, and when a
+setup fails for good, which returns every IOMMU to Bare, no device that was confined runs unconfined
+([docs/device-management.md](../../../../docs/device-management.md#iommu-driver-restart) § IOMMU
+Driver Restart).
+
 The IOMMU reads its directory, tables, and queues coherently with the processor caches, as the
 platform's PCI host declares (`dma-coherent`) and QEMU's `riscv-iommu-pci` does; the specification
 states no coherence rule, and a platform whose IOMMU reads past the caches would need each table

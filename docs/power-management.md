@@ -267,7 +267,8 @@ The order is fixed, and the later steps depend on the earlier ones:
    unit translates for it.
 2. **The IOMMU.** devmgr starts a new IOMMU driver instance from the image copy it keeps and
    replays its records into it, as [device-management.md](device-management.md) § IOMMU Driver
-   Restart describes, except that the instance adopts no unit. Where the unit is itself a PCI
+   Restart describes, except that the instance adopts no unit; it takes the replay until its
+   `COMMIT` all the same. Where the unit is itself a PCI
    function, on riscv64, devmgr first turns on its bus mastering and that of the bridges above it.
    The instance turns a unit's translation off if it finds it on, builds, and turns translation and
    interrupt remapping on. Every other function's bus mastering is off throughout, which is what

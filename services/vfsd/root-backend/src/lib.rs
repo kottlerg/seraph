@@ -146,9 +146,12 @@ pub struct Mount
     /// handed out directly. For `/`, the *badged* SEND on the root fs that
     /// unmatched lookups on the synthetic root forward to.
     pub cap: u64,
-    /// The driver's service endpoint as vfsd created it, from which every
-    /// cap on that endpoint derives.
-    pub endpoint: u64,
+    /// The `RECEIVE` half of the driver's service endpoint, from which the
+    /// cap the driver receives on derives.
+    pub receive: u64,
+    /// The clients' half of the driver's service endpoint, its unbadged
+    /// `SEND|GRANT|IDENTIFY`, from which every other cap on it derives.
+    pub clients: u64,
     /// procmgr's process handle for the driver.
     pub process: u64,
     /// `RECV` on the event queue the driver's deaths post to.
@@ -279,7 +282,7 @@ struct TreeNode
 }
 
 // The bytes `docs/limits.md` gives a node, its name aside.
-const _: () = assert!(size_of::<TreeNode>() == 176);
+const _: () = assert!(size_of::<TreeNode>() == 184);
 
 impl TreeNode
 {
@@ -1502,7 +1505,7 @@ impl VfsdRootBackend
 ///   its own root;
 /// - a lookup that crosses a mount mints on the session's own endpoint to
 ///   the mount's driver instance, which `endpoint_to` names, never on the
-///   mount's record, so the session's end, which revokes that endpoint,
+///   mount's record, so the session's end, which ends that endpoint,
 ///   ends the cap. When the session holds none, the lookup is answered
 ///   `NsError::IoError` and the mount's node kept ([`Self::wanted`]), for
 ///   the caller to make the endpoint and serve the request again.
@@ -1653,7 +1656,8 @@ mod tests
     {
         Mount {
             cap,
-            endpoint: cap + 100,
+            receive: cap + 50,
+            clients: cap + 100,
             process: cap + 200,
             death_queue: cap + 300,
             grant: cap + 400,

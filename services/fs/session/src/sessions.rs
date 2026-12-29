@@ -484,8 +484,9 @@ impl<I: PageSource> Sessions<I>
     }
 
     /// End every session started on the endpoint `endpoint` names, as the
-    /// end of that endpoint does: every cap minted on it is revoked by then,
-    /// so no request can reach the sessions again. Returns how many ended.
+    /// end of that endpoint does. The caller has taken the endpoint's receive
+    /// side out of service first, so no request can reach the sessions again,
+    /// though caps minted on it may still be live. Returns how many ended.
     /// Takes no memory, so none is missed.
     pub fn end_sessions_on(&mut self, endpoint: u64) -> usize
     {

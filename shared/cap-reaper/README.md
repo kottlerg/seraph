@@ -61,6 +61,7 @@ shared/cap-reaper/
 | Consumer | Ends |
 |---|---|
 | [`services/drivers/virtio/blk`](../../services/drivers/virtio/blk/README.md) | The capabilities of ended regions and the endpoints of retired partition grants |
+| [`services/vfsd`](../../services/vfsd/README.md) | The two halves of each endpoint made for a filesystem driver: its service endpoint and each session's |
 
 ---
 

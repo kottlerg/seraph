@@ -107,12 +107,12 @@ endpoint is used as both:
 - the un-badged **namespace endpoint** routed through
   `namespace_protocol::dispatch_request` for `NS_*` dispatch.
 
-vfsd delivers the endpoint cap (all rights: receive and badge
-derivation) in the driver's bootstrap round; see
+vfsd delivers two caps on the endpoint in the driver's bootstrap round, one
+to receive on and an un-badged SEND to mint on; see
 [Bootstrap caps](#bootstrap-caps). The driver mints every cap a request
 returns (a node, open or session cap, by `cap_derive_badge`) on the
-endpoint the request came in on: on the service endpoint for a request
-there, and from vfsd's SEND on a per-session endpoint for a request there.
+endpoint the request came in on, from the SEND vfsd handed it for that
+endpoint.
 
 Numeric label values live in `ipc::fs_labels` (this document) and
 `ipc::ns_labels` (namespace-protocol document).
@@ -241,7 +241,7 @@ request in flight and before any later one. After the reply the driver
 receives nothing: a client that calls through a node cap or an open cap
 afterwards finds no receiver until vfsd tears the endpoint down. vfsd does
 that after any answer but `BUSY` to an unforced request, and after no
-answer in its timeout: it retires the partition grant and revokes the service
+answer in its timeout: it retires the partition grant and ends the service
 endpoint, waits a bounded time for the driver's death, and destroys the
 process, so a driver that does not exit is killed
 ([services/vfsd/docs/namespace-composition.md](../../vfsd/docs/namespace-composition.md#unmount)
@@ -261,22 +261,26 @@ vfsd serves each of its sessions on an endpoint of the session's own, and
 reaches each driver a session's walks reach on another endpoint of that
 session's own ([namespace-composition.md](../../vfsd/docs/namespace-composition.md)
 § Per-session driver endpoints): at the session's first
-reach of a driver, vfsd makes an endpoint, keeps its original and a
-`SEND|GRANT|IDENTIFY` parent, and hands the driver the receive side and an
-un-badged `SEND|GRANT|IDENTIFY` derived from that parent
+reach of a driver, vfsd makes an endpoint, keeps a `RECEIVE` cap and an
+un-badged `SEND|GRANT|IDENTIFY` cap on it, its two halves, and hands the
+driver a cap derived from each
 ([`FS_ADD_SESSION_ENDPOINT`](#label-25-fs_add_session_endpoint)). The
 driver serves requests on it as on the service endpoint, apart from the
 service-level ones, and mints every cap a request there returns from that
 SEND, so every node, open and session cap of the session's walks descends
-from vfsd's parent: vfsd's revoke of the parent at the session's end kills
-them all at once. A filesystem session started on the endpoint
+from vfsd's half, whose revoke at the session's end kills them all. A
+filesystem session started on the endpoint
 ([`FS_SESSION`](#label-23-fs_session)) is the endpoint's, and ends with it.
 
-vfsd ends the endpoint after the revoke
+vfsd ends the endpoint once it has handed that half to its reaper, whose
+revoke may still run
 ([`FS_END_SESSION_ENDPOINT`](#label-26-fs_end_session_endpoint)): the
 driver takes its receive side out of the wait set it is in, deletes both
 caps, and ends every filesystem session started on it, closing its opens
-and giving back its pages. vfsd then revokes and deletes the original.
+and giving back its pages. vfsd then ends the receive half, after which
+the driver receives on the endpoint no more, whether it answered or not
+([namespace-composition.md](../../vfsd/docs/namespace-composition.md)
+§ Revocation).
 
 The driver keeps each per-session endpoint in a slot of a fixed table under
 a fixed total, and the slots' receive sides join wait sets of a fixed size,
@@ -325,7 +329,8 @@ wait set or its receive thread could not be made.
 ## Label 26: `FS_END_SESSION_ENDPOINT`
 
 Stop serving a per-session endpoint. Sent by vfsd on the un-badged service
-endpoint, after it revoked the parent of the SEND it handed the driver.
+endpoint when the session ends. The SEND the driver was handed, and any
+cap minted from it, may be dead already.
 
 **Request**
 
@@ -1360,15 +1365,16 @@ at this index" by reply label.
 A filesystem driver obtains its service-specific caps in a single
 `ipc::bootstrap` round: at startup it calls
 `ipc::bootstrap::request_round` on its `creator_endpoint`, and vfsd
-replies with one round marked done, carrying two caps and zero data
+replies with one round marked done, carrying three caps and zero data
 words:
 
 | Slot | Cap |
 |---|---|
 | `caps[0]` | Block device endpoint (`SEND_GRANT`, partition-scoped badge on virtio-blk; GRANT because registering a region lends the driver a Memory cap) |
-| `caps[1]` | Driver service endpoint (all rights: receive and badge derivation) |
+| `caps[1]` | Driver service endpoint, `RECEIVE` alone: what the driver receives on |
+| `caps[2]` | The same endpoint, an un-badged `SEND\|GRANT\|IDENTIFY`: what the driver mints every cap on it from |
 
-A round with fewer than two caps, or not marked done, is a bootstrap
+A round with fewer than three caps, or not marked done, is a bootstrap
 failure and the driver exits. The log and procmgr endpoints are not
 part of this round; the driver takes them from `ProcessInfo` (read
 through `std::os::seraph::startup_info()`), per

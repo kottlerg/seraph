@@ -243,9 +243,11 @@ The one that makes it leaves the result and wakes the thread.
 - **The commit.** A thread that is linked reads the word under its own lock before it blocks. Idle:
   its wait is over and its wake has come, so it runs on. Ended: it blocks, and the wake it is owed
   makes it ready, unless it has exited: then it does not block, and the event that ended its wait
-  sets the phase to idle as its last touch (`TouchLast`). Waiting, with an upcall or an exit
-  pending: it makes the exchange itself, leaves the queue, and runs on. A change of its fault
-  handler is a mark it reads there as well. No pending wake is recorded beside the word.
+  sets the phase to idle as its last touch (`TouchLast`). Waiting, with an exit pending or an upcall
+  that may end this wait: it makes the exchange itself, leaves the queue, and runs on. An upcall
+  ends no call and no delivery (`UpcallSparesCalls`), so these block with it pending. A change of
+  the thread's fault handler is a mark it reads there as well. No pending wake is recorded beside
+  the word.
 
 **No number of the wait.** The word does not say which of the thread's waits it is about, and no
 claimant can take one for another. A claimant reaches the thread by a name that is gone before the

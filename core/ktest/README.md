@@ -199,7 +199,10 @@ core/kernel/docs/capability-internals.md).
 `src/arch/riscv64/fp_refusal.rs` checks that an F/D instruction the hart refuses while the
 thread's F/D and V units are on (`fadd.d` with a reserved rounding mode) kills the thread with the
 illegal-instruction cause, rather than being taken as the first-use trap and re-executed
-for ever.
+for ever. `src/arch/riscv64/vstart.rs` checks, with `vstart` at the last byte of `v0`-`v7`, that
+a blocked thread's register image holds every byte of its vector registers and its `vstart`, that
+the thread resumes with both, and that the next thread on the CPU is given its own registers whole,
+after a switch that saved the first thread's vector state and after one that did not.
 
 ### Tier 2 — `src/integration/`
 

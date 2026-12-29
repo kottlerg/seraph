@@ -215,6 +215,8 @@ pub mod iommu_errors;
 
 pub mod blk_labels;
 
+pub mod blk_region;
+
 pub mod serial_labels;
 
 pub mod serial_errors;

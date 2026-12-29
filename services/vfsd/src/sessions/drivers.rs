@@ -12,19 +12,22 @@
 //! fall-through), and an anchor's walk and relays. Each goes on an endpoint
 //! vfsd makes for that session and that driver instance at the session's
 //! first reach of it ([`reach`]): retyped from the session's run, pages
-//! charged to the session's node, and handed to the driver
-//! (`FS_ADD_SESSION_ENDPOINT`) as a receive-only copy and a SEND derived from
-//! the parent vfsd keeps. Every cap vfsd mints for the session on the driver's
-//! side is minted on the parent ([`mint`]), so the driver, which mints every
-//! reply cap on the endpoint the request came in on, mints every cap of the
-//! session on it.
+//! charged to the session's node. vfsd keeps its two halves
+//! (`crate::endpoint::Halves`) and hands the driver a cap derived from each
+//! (`FS_ADD_SESSION_ENDPOINT`): the receive side, and a SEND from the clients'
+//! half. Every cap vfsd mints for the session on the driver's side is minted on
+//! the clients' half ([`mint`]), so the driver, which mints every reply cap on
+//! the endpoint the request came in on, mints every cap of the session on it.
 //!
-//! The session's end revokes each parent, which ends every such cap wherever
-//! it went, tells each driver (`FS_END_SESSION_ENDPOINT`), within one bound for
-//! each, and revokes and deletes each original ([`end`]). A driver's teardown
-//! revokes and deletes the original of every session's endpoint to it and tells
-//! nobody ([`instance_gone`]); the session's next reach makes a fresh one
-//! with the driver that replaced it.
+//! The session's end hands each clients' half to the reaper, whose revoke ends
+//! every such cap wherever it went, tells each driver
+//! (`FS_END_SESSION_ENDPOINT`), within one bound for each, and ends each receive
+//! half ([`end`]): from then on no driver takes a call of the session, however
+//! many of its caps the reaper has yet to end. A driver's teardown ends both
+//! halves of every session's endpoint to it and tells nobody
+//! ([`instance_gone`]); the session's next reach makes a fresh one with the
+//! driver that replaced it. The reaper gives the run back once the last endpoint
+//! retyped from it is gone ([`let_go`]).
 //!
 //! The records are `session::drivers::Drivers`, under `Sessions::state`
 //! with the table, taken for a session when it opens and freed when it ends.
@@ -32,13 +35,13 @@
 //! the entry a request takes to make an endpoint, or the run, marks it as under
 //! way, and another request of the same session that needs it waits for that
 //! alone ([`Settled`]), within its own deadline. A driver that does not answer
-//! so delays only the requests that need an endpoint to it. A parent is used
-//! only under `Sessions::state`, so no end deletes it under a use; a cap
-//! derived from it and used after the lock is let go is ended by the parent's
-//! revoke, and its handle then fails closed.
+//! so delays only the requests that need an endpoint to it. A half is used only
+//! under `Sessions::state`, while its endpoint is in the record, so no end
+//! deletes it under a use; a cap derived from it and used after the lock is let
+//! go is ended by the half's revoke, and its handle then fails closed.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ipc::fs_errors;
@@ -52,6 +55,7 @@ use syscall_abi::SyscallError;
 use super::{release_page, request_pages};
 use crate::VfsdRuntime;
 use crate::deadline::{Deadline, FALLTHROUGH_TIMEOUT_MS};
+use crate::endpoint::{self, Halves, Lent};
 
 /// What vfsd holds of one session's endpoint to one driver instance.
 pub(super) struct Endpoint
@@ -60,29 +64,45 @@ pub(super) struct Endpoint
     instance: u64,
     /// The key the driver knows it by.
     key: u64,
-    /// The endpoint, with every right; the receive-only copy the driver
-    /// holds and `parent` derive from it.
-    original: u64,
-    /// The unbadged `SEND|GRANT|IDENTIFY` from which the driver's SEND and
-    /// every cap vfsd mints for the session on the endpoint derive.
-    parent: u64,
+    /// The endpoint: the driver's receive side derives from the one half, and
+    /// its SEND and every cap vfsd mints for the session from the other.
+    halves: Halves,
     /// An unbadged `SEND|GRANT` on the driver's service endpoint, for
     /// `FS_END_SESSION_ENDPOINT`.
     service: u64,
+    /// The run the endpoint is retyped from.
+    run: Arc<Run>,
 }
 
 impl Endpoint
 {
-    /// The parent, which a crossing mints on.
-    pub(super) const fn parent(&self) -> u64
+    /// The clients' half, which a crossing mints on.
+    pub(super) const fn clients(&self) -> u64
     {
-        self.parent
+        self.halves.clients
+    }
+
+    /// End every cap minted for the session on the endpoint, on the reaper's
+    /// thread.
+    fn end_clients(&self, rt: &VfsdRuntime)
+    {
+        self.halves
+            .end_clients(&rt.reaper, Some(Arc::clone(&self.run)));
+    }
+
+    /// End the driver's service of the endpoint, and delete the SEND on the
+    /// driver.
+    fn end_service(self, rt: &VfsdRuntime)
+    {
+        self.halves.end_service(&rt.reaper, Some(self.run));
+        let _ = syscall::cap_delete(self.service);
     }
 }
 
 /// A session's run: the pages, charged to its node, that its endpoints are
-/// retyped from.
-pub(super) struct Run
+/// retyped from. It goes back once the session's record and every endpoint
+/// retyped from it have let go of it ([`let_go`]).
+pub struct Run
 {
     /// The run's Memory cap, with `RETYPE`.
     cap: u64,
@@ -108,7 +128,7 @@ impl Driver
     /// it is not mistaken for an absent mount.
     pub(super) fn of(mount: &Mount) -> Option<Self>
     {
-        let service = syscall::cap_derive(mount.endpoint, syscall::RIGHTS_EP_SEND_GRANT)
+        let service = syscall::cap_derive(mount.clients, syscall::RIGHTS_EP_SEND_GRANT)
             .inspect_err(|&e| {
                 std::os::seraph::log!(
                     warn: "session: driver SEND not derived, instance={} err={e}",
@@ -141,7 +161,8 @@ pub(super) enum Unreached
 {
     /// A bound: the session reaches `MAX_SESSION_DRIVERS` drivers already,
     /// or the driver holds as many endpoints as it serves, or has no room
-    /// for one more, or vfsd's `CSpace` has none (`crate::headroom::hold`).
+    /// for one more, or vfsd's `CSpace` (`crate::headroom::hold`) or its
+    /// reaper (`crate::endpoint::promise`) has none.
     Limit,
     /// The session ended, the endpoint was not made or not taken, or the
     /// mount's endpoint yielded no SEND to the driver or no badge to reach it
@@ -307,10 +328,11 @@ fn take_run(
         sessions.lock().drivers.abandon_run(taking);
         return Err(Unreached::Failed);
     };
-    let stored = sessions.lock().drivers.set_run(taking, Run { cap, region });
+    let run = Arc::new(Run { cap, region });
+    let stored = sessions.lock().drivers.set_run(taking, run);
     stored.map_err(|run| {
         // The session ended meanwhile.
-        give_back(&run, ipc_buf);
+        let_go(run, ipc_buf);
         Unreached::Failed
     })
 }
@@ -332,48 +354,44 @@ fn make_for(
 ) -> Result<(), Unreached>
 {
     let sessions = &rt.sessions;
-    // The endpoint's caps are kept until the session ends.
-    if !crate::headroom::hold()
+    // The endpoint's caps are kept until the session ends, and room for their
+    // end comes before them.
+    if !crate::headroom::hold() || !endpoint::promise(&rt.reaper)
     {
         sessions.lock().drivers.abandon(making);
         driver.drop_unreached();
         return Err(Unreached::Limit);
     }
-    let Some(made) = make(rt, id)
+    let Some((halves, lent, run)) = make(rt, id)
     else
     {
+        endpoint::withdraw(&rt.reaper);
         sessions.lock().drivers.abandon(making);
         driver.drop_unreached();
         return Err(Unreached::Failed);
     };
     let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
-    let added = add(
-        driver.service,
-        key,
-        made.receive,
-        made.send,
-        deadline,
-        ipc_buf,
-    );
+    let added = add(driver.service, key, &lent, deadline, ipc_buf);
     let endpoint = Endpoint {
         instance: driver.instance,
         key,
-        original: made.original,
-        parent: made.parent,
+        halves,
         service: driver.service,
+        run,
     };
     if let Err(unreached) = added
     {
         sessions.lock().drivers.abandon(making);
-        forget(&endpoint);
+        endpoint.end_clients(rt);
+        endpoint.end_service(rt);
         return Err(unreached);
     }
     let finished = sessions.lock().drivers.finish(making, endpoint);
     finished.map_err(|endpoint| {
         // The session ended, or the driver went, meanwhile.
-        let _ = syscall::cap_revoke_all(endpoint.parent);
+        endpoint.end_clients(rt);
         let _ = tell_end(&endpoint, deadline, ipc_buf);
-        forget(&endpoint);
+        endpoint.end_service(rt);
         Unreached::Failed
     })
 }
@@ -385,41 +403,25 @@ fn run_size() -> Option<u64>
     Some(run_pages(syscall_abi::retype_class_bytes(debit)))
 }
 
-/// A made endpoint's caps: the original, the parent, and the two the
-/// driver is handed.
-struct Made
+/// Retype an endpoint from session `id`'s run: its halves, the caps to hand
+/// the driver, and the run, held so that it outlives the endpoint. `None`, every
+/// cap made deleted and the run let go of, when the session ended or a step
+/// fails.
+fn make(rt: &VfsdRuntime, id: SessionId) -> Option<(Halves, Lent, Arc<Run>)>
 {
-    original: u64,
-    parent: u64,
-    receive: u64,
-    send: u64,
-}
-
-/// Retype an endpoint from session `id`'s run and derive its caps, under
-/// the lock, so no end gives the run back under the retype. `None`, every
-/// cap made deleted, when the session ended or a step fails.
-fn make(rt: &VfsdRuntime, id: SessionId) -> Option<Made>
-{
-    let state = rt.sessions.lock();
-    let run = state.drivers.run(id)?.cap;
-    let original = syscall::cap_create_endpoint(run).ok()?;
-    drop(state);
-    let rights = syscall::RIGHTS_EP_SEND_GRANT | syscall::RIGHTS_EP_IDENTIFY;
-    let parent = syscall::cap_derive(original, rights).ok();
-    let receive = syscall::cap_derive(original, syscall::RIGHTS_EP_RECEIVE).ok();
-    let send = parent.and_then(|parent| syscall::cap_derive(parent, rights).ok());
-    if let (Some(parent), Some(receive), Some(send)) = (parent, receive, send)
+    let run = Arc::clone(rt.sessions.lock().drivers.run(id)?);
+    let halves = syscall::cap_create_endpoint(run.cap)
+        .ok()
+        .and_then(Halves::split);
+    if let Some(halves) = halves
     {
-        return Some(Made {
-            original,
-            parent,
-            receive,
-            send,
-        });
+        if let Some(lent) = halves.lend()
+        {
+            return Some((halves, lent, run));
+        }
+        halves.discard();
     }
-    // The revoke reaches every cap derived from the original.
-    let _ = syscall::cap_revoke_all(original);
-    let _ = syscall::cap_delete(original);
+    let_go(run, std::os::seraph::current_ipc_buf());
     None
 }
 
@@ -428,18 +430,20 @@ fn make(rt: &VfsdRuntime, id: SessionId) -> Option<Made>
 fn add(
     service: u64,
     key: u64,
-    receive: u64,
-    send: u64,
+    lent: &Lent,
     deadline: Deadline,
     ipc_buf: *mut u64,
 ) -> Result<(), Unreached>
 {
-    let msg = fs_labels::endpoint_message(&EndpointRequest::Add { key, receive, send });
+    let msg = fs_labels::endpoint_message(&EndpointRequest::Add {
+        key,
+        receive: lent.receive,
+        send: lent.mint,
+    });
     let reply = deadline.call(service, &msg, ipc_buf);
     // A transfer the call made left these handles naming nothing, so their
     // deletes fail; a refused or unsent one left them vfsd's.
-    let _ = syscall::cap_delete(receive);
-    let _ = syscall::cap_delete(send);
+    super::delete_caps(&[lent.receive, lent.mint]);
     let reply = reply.map_err(|code| {
         if code == SyscallError::WouldBlock as i64
         {
@@ -467,39 +471,35 @@ fn add(
 }
 
 /// A SEND of session `id` on its endpoint to driver `instance`, carrying
-/// `badge`, derived from the parent under the lock; `None` when the session
+/// `badge`, derived from the clients' half under the lock; `None` when the session
 /// holds no endpoint to it or the derivation fails.
 pub(super) fn mint(rt: &VfsdRuntime, id: SessionId, instance: u64, badge: u64) -> Option<u64>
 {
     let state = rt.sessions.lock();
-    let parent = state.drivers.live(id, instance)?.parent;
-    let cap = syscall::cap_derive_badge(parent, syscall::RIGHTS_EP_SEND_GRANT, badge).ok();
+    let clients = state.drivers.live(id, instance)?.clients();
+    let cap = syscall::cap_derive_badge(clients, syscall::RIGHTS_EP_SEND_GRANT, badge).ok();
     drop(state);
     cap
 }
 
-/// End the endpoints of an ended session, and give its run back once they
-/// are gone. `waits` holds what this operation still waits for each driver.
-pub(super) fn end(endpoints: &[Endpoint], run: Option<Run>, waits: &mut Waits, ipc_buf: *mut u64)
+/// End the endpoints of an ended session, and let go of its run: the clients'
+/// halves first, so the reaper ends the session's caps while the drivers are
+/// told; then tell each driver, within the time `waits` has left for it, unless
+/// a call to it failed in this operation; then end the drivers' service of each,
+/// which reaches the receive side of a driver that did not answer.
+pub(super) fn end(
+    rt: &VfsdRuntime,
+    endpoints: Vec<Endpoint>,
+    run: Option<Arc<Run>>,
+    waits: &mut Waits,
+    ipc_buf: *mut u64,
+)
 {
-    end_endpoints(endpoints, waits, ipc_buf);
-    if let Some(run) = run
+    for endpoint in &endpoints
     {
-        give_back(&run, ipc_buf);
+        endpoint.end_clients(rt);
     }
-}
-
-/// Revoke every parent, so every cap minted for the session dies at once; tell
-/// each driver, within the time `waits` has left for it, unless a call to it
-/// failed in this operation; then revoke and delete each original, which reaches the
-/// receive side the driver holds.
-fn end_endpoints(endpoints: &[Endpoint], waits: &mut Waits, ipc_buf: *mut u64)
-{
-    for endpoint in endpoints
-    {
-        let _ = syscall::cap_revoke_all(endpoint.parent);
-    }
-    for endpoint in endpoints
+    for endpoint in &endpoints
     {
         waits.call(endpoint.instance, |left| {
             let deadline = Deadline::within(left);
@@ -508,7 +508,11 @@ fn end_endpoints(endpoints: &[Endpoint], waits: &mut Waits, ipc_buf: *mut u64)
     }
     for endpoint in endpoints
     {
-        forget(endpoint);
+        endpoint.end_service(rt);
+    }
+    if let Some(run) = run
+    {
+        let_go(run, ipc_buf);
     }
 }
 
@@ -531,32 +535,26 @@ fn tell_end(endpoint: &Endpoint, deadline: Deadline, ipc_buf: *mut u64) -> bool
     ended
 }
 
-/// Revoke and delete `endpoint`'s original, which ends every cap derived
-/// from it, and delete its SEND on the driver.
-fn forget(endpoint: &Endpoint)
+/// Let go of a session's run: the last holder gives it back to memmgr, its cap
+/// deleted first. Every endpoint retyped from it is gone by then, since the
+/// reaper holds the run until it has ended both halves of one, and the caps the
+/// driver was handed go with them.
+pub(crate) fn let_go(run: Arc<Run>, ipc_buf: *mut u64)
 {
-    let _ = syscall::cap_revoke_all(endpoint.original);
-    let _ = syscall::cap_delete(endpoint.original);
-    let _ = syscall::cap_delete(endpoint.parent);
-    let _ = syscall::cap_delete(endpoint.service);
+    if let Some(run) = Arc::into_inner(run)
+    {
+        let _ = syscall::cap_delete(run.cap);
+        release_page(run.region, ipc_buf);
+    }
 }
 
-/// Give a run back to memmgr, its cap deleted first. memmgr holds back a
-/// region an endpoint retyped from it still lives in until the endpoint
-/// dies.
-fn give_back(run: &Run, ipc_buf: *mut u64)
-{
-    let _ = syscall::cap_delete(run.cap);
-    release_page(run.region, ipc_buf);
-}
-
-/// Driver instance `instance` is gone: the original of every session's
-/// endpoint to it revoked and deleted, the driver told nothing.
+/// Driver instance `instance` is gone: both halves of every session's
+/// endpoint to it ended, the driver told nothing.
 ///
-/// Called once the driver's service endpoint is revoked: an endpoint being
-/// made for it then fails its hand-over, or, handed over before, fails its
-/// finish here, since this frees its making entry, so no endpoint to a gone
-/// instance is kept.
+/// Called once the driver's service of its service endpoint is ended
+/// (`driver::teardown_driver`): an endpoint being made for it then fails its
+/// hand-over, or, handed over before, fails its finish here, since this frees
+/// its making entry, so no endpoint to a gone instance is kept.
 pub(crate) fn instance_gone(rt: &VfsdRuntime, instance: u64)
 {
     let mut gone = Vec::new();
@@ -566,8 +564,9 @@ pub(crate) fn instance_gone(rt: &VfsdRuntime, instance: u64)
         .instance_gone(instance, |endpoint| gone.push(endpoint));
     // A making it freed ended there, whatever its maker still does.
     rt.sessions.settled.note();
-    for endpoint in &gone
+    for endpoint in gone
     {
-        forget(endpoint);
+        endpoint.end_clients(rt);
+        endpoint.end_service(rt);
     }
 }

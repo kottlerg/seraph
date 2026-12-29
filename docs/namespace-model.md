@@ -87,7 +87,8 @@ server holds to mint caps across a mount (see
 [Cross-server entries](#cross-server-entries)). A server that serves
 per-session endpoints (§ Revocation) also issues node
 capabilities on each of them, and each per-session endpoint is a
-derivation root of its own, whose original the endpoint's creator holds.
+derivation root of its own, whose original, or the two capabilities it
+split the original into, the endpoint's creator holds.
 The namespace tree therefore lives in server state, not in the kernel's
 derivation graph.
 
@@ -98,7 +99,13 @@ node capability that server has issued on it, and revoking a
 per-session endpoint's original revokes every capability issued on that
 endpoint; tearing a server down revokes its namespace endpoint and the
 original of each of its per-session endpoints. This is the
-"kill the server" hammer.
+"kill the server" hammer. A creator that serves other clients too keeps in
+the original's place a receive capability and the SEND every issued
+capability derives from, neither derived from the other: revoking the first
+stops the server at once, whatever clients derived from what they hold, and
+the second is revoked on a thread that serves no client
+([namespace-composition.md](../services/vfsd/docs/namespace-composition.md#revocation)
+§ Revocation).
 
 `cap_revoke` on a single derived node capability invalidates only that
 capability's derivation descendants; the target capability itself is
@@ -110,9 +117,9 @@ A system namespace server (vfsd, every filesystem driver, and a
 session's view service) MUST serve each session on an endpoint made for
 that session, and MUST mint every capability it issues for the session
 (node, open and filesystem-session capabilities) on that endpoint. The
-endpoint's creator keeps its original for the session's life and
-revokes it at the session's end, which revokes every capability minted
-for the session, wherever it went
+endpoint's creator keeps its original, or the two capabilities in its
+place, for the session's life and revokes it at the session's end, which
+revokes every capability minted for the session, wherever it went
 ([capability-model.md](capability-model.md) § Per-session endpoint
 pattern; [session-supervision.md](session-supervision.md) § Per-session
 endpoints). Implementation status: vfsd serves sessions on such endpoints

@@ -10,7 +10,7 @@
 //! mount's restart budget has room (`watch::driver_died`): the tree holds
 //! the mount restarting, visible but crossed by no lookup
 //! (`VfsdRootBackend::begin_restart`). [`restart_mount`] then tears the dead
-//! instance down on the watch thread, revoking its service endpoint, so every
+//! instance down on the watch thread, ending its service endpoint, so every
 //! cap a client held through the mount fails closed, and starts the new
 //! driver on a thread of its own ([`respawn`]): the new driver is created
 //! from the installed `/system/services/fs/fatfs` through vfsd's own walk, which
@@ -34,6 +34,7 @@
 use namespace_protocol::NodeId;
 use root_backend::Mount;
 
+use crate::endpoint::Halves;
 use crate::{VfsdRuntime, driver, grants};
 
 /// Monotonic time since the first call, in nanoseconds, for the mounts'
@@ -51,8 +52,8 @@ pub fn now_ns() -> u64
 /// On the watch thread: cut off the dead driver's partition grant
 /// (`grants::end`: retire it, which ends its partition cap and the block
 /// regions registered through it, and delete the grant cap);
-/// revoke and delete its service endpoint, which invalidates every cap
-/// derived from it, the caps clients hold through the mount among them;
+/// end its service endpoint (`driver::teardown_driver`), so the reaper ends
+/// every cap on it, the caps clients hold through the mount among them;
 /// end every session's endpoint to it (`sessions::instance_gone`), so a
 /// session's next walk there makes a fresh one with the new driver;
 /// destroy what is left of its process; then start [`respawn`] on a thread
@@ -63,7 +64,7 @@ pub fn now_ns() -> u64
 pub fn restart_mount(rt: &'static VfsdRuntime, node: NodeId, dead: &Mount, ipc_buf: *mut u64)
 {
     grants::end(rt, crate::place_of(dead), dead.grant, ipc_buf);
-    driver::teardown_driver(dead.endpoint);
+    driver::teardown_driver(rt, Halves::of(dead));
     crate::sessions::instance_gone(rt, dead.instance);
     crate::destroy_driver(dead, ipc_buf);
 
@@ -140,13 +141,11 @@ fn start_driver(
     // `spawn_fatfs_driver` owns the partition cap from here.
     // A restart is never of the root mount, whose driver is a reserve node.
     let Some(fatfs) = driver::spawn_fatfs_driver(
-        &rt.caps,
-        &rt.pool,
+        rt,
         &path,
         driver::Membership::Outside,
         granted.partition,
         0,
-        rt.system_root_cap,
         ipc_buf,
     )
     else
@@ -183,7 +182,8 @@ fn land(
     // installs it (`do_mount_internal`).
     let mount = Mount {
         cap: fatfs.send,
-        endpoint: fatfs.endpoint,
+        receive: fatfs.endpoint.receive,
+        clients: fatfs.endpoint.clients,
         process: fatfs.process,
         death_queue: fatfs.death_queue,
         grant,
@@ -203,7 +203,7 @@ fn land(
     };
     if !landed
     {
-        // Revoking the new endpoint invalidates `fatfs.send`.
+        // The end of the new endpoint ends `fatfs.send` with it.
         std::os::seraph::log!(
             critical: "restart of {shown}: the new driver is not observed"
         );

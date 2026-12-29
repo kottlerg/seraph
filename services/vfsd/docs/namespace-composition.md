@@ -167,7 +167,8 @@ the mount's driver and to tear it down:
 | Field | Holds |
 |---|---|
 | `cap` | The cap the tree resolves the mount through: below `/`, the *unbadged* SEND on the driver's namespace endpoint (§ Mount-crossing mint); for `/`, the badged SEND on the root fs, on which every name that falls through is reached |
-| `endpoint` | The driver's service endpoint as vfsd created it, from which every cap on it derives (§ Revocation) |
+| `receive` | The receive half of the driver's service endpoint: `RECEIVE` alone, from which the cap the driver receives on derives (§ Revocation) |
+| `clients` | The clients' half of the driver's service endpoint: an unbadged `SEND\|GRANT\|IDENTIFY`, from which the cap the driver mints on and every other cap on the endpoint derive (§ Revocation) |
 | `process` | procmgr's process handle for the driver, from the create reply |
 | `instance` | The driver's instance number, one per driver vfsd starts, a restart's included; each session's endpoint to the driver is kept under it (§ Per-session driver endpoints) |
 | `death_queue` | `RECV` on the driver's death queue (below) |
@@ -224,13 +225,12 @@ driver's death once its mount's restart budget is spent, and a disk's loss
 restart that cannot start its driver ends as a removal too (§ Driver
 restart).
 
-A `MOUNT` that fails after its driver started releases what its record
-would have held: it cuts off the partition grant (§ Revocation), revokes and
-deletes the driver's service endpoint, which ends every cap derived from it,
-ends the driver with `DESTROY_PROCESS`, since a driver that does not receive
-never sees its endpoint go, and deletes the process handle and the death
-queue. A restart whose new driver took no place in the tree releases it the
-same way (§ Driver restart).
+A `MOUNT` that fails after its driver started releases what its record would
+have held: it cuts off the partition grant and ends the driver's service
+endpoint, every cap on it with it (§ Revocation), ends the driver with
+`DESTROY_PROCESS`, since a driver that does not receive never sees its endpoint
+go, and deletes the process handle and the death queue. A restart whose new
+driver took no place in the tree releases it the same way (§ Driver restart).
 
 ### Unmount
 
@@ -240,7 +240,7 @@ the mount at a path in this order:
 1. `find` the path's node and `begin_unmount` it, so no lookup crosses the mount from here on,
    taking its death queue out of the watch set in the same hold (§ Driver death and device loss).
    A node with no mount, or one whose removal or restart is under way, is refused, as is `/`.
-2. Send the driver `FS_UNMOUNT` on a SEND derived from the record's `endpoint`, bounded by a
+2. Send the driver `FS_UNMOUNT` on a SEND derived from the record's `clients`, bounded by a
    timeout, with `UNMOUNT_FORCE` when the request carries it. A `BUSY` answer to an unforced
    request ends the unmount: `restore_mount` puts the record back, and its death queue back in
    the watch set, and vfsd replies `BUSY`. When the mount's disk was lost meanwhile, vfsd then
@@ -248,8 +248,8 @@ the mount at a path in this order:
 3. Otherwise, whether the driver answered `SUCCESS` (it has released every open and exits), anything
    else, or nothing in time, tear the driver down without relying on it: retire the grant that the
    record's `grant` cap names, its block regions with it (§ Revocation), so the driver reaches the
-   disk no more; revoke and delete its `endpoint`, which invalidates every cap derived from it (§
-   Revocation) and stops a driver still receiving; wait, bounded, for the death on the record's
+   disk no more; end its service endpoint (§ Revocation), which stops a driver still receiving at
+   once and has the reaper end every cap on it; wait, bounded, for the death on the record's
    `death_queue`; then send `DESTROY_PROCESS` on the record's `process`, which a driver that exited
    takes as a no-op, and delete the process handle and the death queue.
 4. `remove_mount` the record and reply `SUCCESS`. When a mount below it remains, the node is
@@ -280,7 +280,7 @@ remover claimed the mount, or one for a node a later mount reuses, finds nothing
 
 - **A driver's death.** The watch thread claims the mount: it begins its restart (§ Driver restart),
   or, when the mount's restart budget is spent, its removal, and tears it down without the driver,
-  which no longer answers: it cuts off the partition grant and revokes the driver's service
+  which no longer answers: it cuts off the partition grant and ends the driver's service
   endpoint, as an unmount does (§ Unmount), destroys what is left of the process, and removes the
   record. The path then falls through to the root filesystem, or, for `/data/owners`, stays an
   empty directory (§ Sealed nodes). Either way every cap a client held
@@ -338,12 +338,12 @@ restarted: its driver's death ends vfsd (§ Driver death and device loss).
   it is answered `NO_MOUNT` and a `MOUNT` at its path `TABLE_FULL`, as during a removal, and a
   disk's loss passes it. The watch thread then tears the dead instance down: it retires the grant
   that the record's `grant` cap names, the block regions registered through it with it (§
-  Revocation); revokes and deletes the driver's service endpoint, which invalidates every cap
-  derived from it, every cap a client holds through the mount among them, so each fails closed; and
-  destroys what is left of the process and deletes its handle and death queue, and ends every
-  session's endpoint to the dead instance (§ Per-session driver endpoints). It starts the new driver
-  on a thread of its own, since that start reads the root filesystem and can block, while the watch
-  thread must stay free to see the root's death and a disk's loss.
+  Revocation); ends the driver's service endpoint, and with it every cap a client holds through the
+  mount, so each fails closed (§ Revocation); and destroys what is left of the process and deletes
+  its handle and death queue, and ends every session's endpoint to the dead instance (§ Per-session
+  driver endpoints). It starts the new driver on a thread of its own, since that start reads the
+  root filesystem and can block, while the watch thread must stay free to see the root's death and a
+  disk's loss.
 - **Start.** The restart thread checks that the disk is not removed, cuts off the dead driver's
   grant when the watch thread's cut-off of it failed (§ Revocation), registers the partition's range
   (`first_lba`, `length_lba`) again through the disk's whole-disk cap, a new grant, and starts a
@@ -499,17 +499,40 @@ cap is minted from it.
 ### Revocation
 
 The supported revocation primitive for a mount is **destroy the fs
-driver**: `cap_revoke` on the driver's namespace endpoint cascades
-through the kernel derivation graph and invalidates every cap ever
-derived from it — the mount record's `cap`, every per-lookup reply cap,
-and the `MOUNT` caller's copy. This is the `kill the server` shape
-documented in
+driver**: ending the driver's endpoint (a driver's service and namespace
+endpoint are one) invalidates every cap ever issued on it: the mount
+record's `cap`, every per-lookup reply cap, and the `MOUNT` caller's
+copy. This is the `kill the server` shape documented in
 [`docs/namespace-model.md`](../../../docs/namespace-model.md#revocation).
-That authority is the driver's original endpoint (a driver's service and
-namespace endpoint are one), which vfsd keeps in the mount record
-(`endpoint`, § Mount record): the record's `cap`, the root mount's
-badged cap, and the driver's own receive copy all derive
-from it. The driver's block-device authority is one grant of virtio-blk's,
+
+A client derives what it likes from a cap it was given, so how long a revoke
+that reaches the clients' caps takes is their choice, and no thread of vfsd
+that serves a request, watches the drivers or restarts one makes such a revoke.
+vfsd therefore holds each endpoint it makes for a driver, its service endpoint
+and each session's (§ Per-session driver endpoints), as two halves
+(`src/endpoint.rs`), both derived from the cap the endpoint was created with,
+which vfsd then deletes, so that neither is in the other's subtree:
+
+- the **receive half**, `RECEIVE` alone. The cap the driver receives on
+  derives from it, and no client holds one that does.
+- the **clients' half**, an unbadged `SEND|GRANT|IDENTIFY`. The cap the driver
+  mints on derives from it, and so does every cap on the endpoint vfsd or the
+  driver issues.
+
+To end an endpoint, vfsd revokes the receive half itself, one call that reaches
+the driver's one cap: a receive the driver waits in ends, and it can start no
+other, so from then on no request on the endpoint is served, whatever caps on it
+still stand. It hands both halves to its reaper
+([`shared/cap-reaper`](../../../shared/cap-reaper/README.md)), one thread that
+carries the revoke of each on in turns and deletes it. A call that waits on the
+endpoint fails when the receive half is deleted, and a cap a client holds is
+gone when the revoke of the clients' half has reached it. A client that derived
+a large tree so delays the other ends by one turn each time, and no request. The
+room for the end of both halves is promised before the endpoint is made, so an
+endpoint that exists can always be ended; a mount or a session's reach for which
+the heap has no such room fails.
+
+The driver's block-device authority is one grant of virtio-blk's,
 which vfsd ends through the record's `grant`: it retires the grant
 (`BLK_RETIRE_PARTITION` on `grant`), after which virtio-blk ends the
 grant's regions and its endpoint, revoking the driver's partition cap and
@@ -532,12 +555,10 @@ off first, and is refused (`IO_ERROR`), or becomes a removal
 (§ Driver restart), when the retire fails again; the loss of the disk drops
 the cap, its grant gone with the block driver. The sequence and the ledger
 are the host-tested `vfsd-grant` crate.
-Revoking a cap the backend retains reaches only that cap's descendants,
-not the driver's receive copy, so it does not stop the server.
 Per-cap revocation — invalidating one issued node cap without affecting
 its siblings — is not supported by this scheme. A session's capabilities on
-a driver are revoked together, by vfsd's revoke of the parent of the
-session's endpoint to it (§ Per-session driver endpoints).
+a driver are revoked together, by the end of the session's endpoint to it
+(§ Per-session driver endpoints).
 
 ---
 
@@ -625,36 +646,38 @@ request served for an ended session reaches no row.
   first reach of any driver requests its run through the charge-only handle of its `OPEN_SESSION`
   (`REQUEST_MEMORY_CAPS` with `REQUEST_CHARGE_NODE`), charged to the session's node: `ceil(8 × the
   kernel's endpoint debit class / 4096)` contiguous pages, one page while the class is 512 bytes or
-  less, from which each of the session's endpoints is retyped. vfsd keeps the original and a
-  `SEND|GRANT|IDENTIFY` parent derived from it, and hands the driver a receive-only copy and a SEND
-  derived from the parent (`FS_ADD_SESSION_ENDPOINT`), within the request's deadline (§ Session
+  less, from which each of the session's endpoints is retyped. vfsd keeps the endpoint's two halves
+  (§ Revocation) and hands the driver a cap derived from each, a `RECEIVE` and an unbadged
+  `SEND|GRANT|IDENTIFY` (`FS_ADD_SESSION_ENDPOINT`), within the request's deadline (§ Session
   endpoints). No lock is held meanwhile: the record holds the session's entry for the instance as
   *being made*, and the run as *being taken*. Another request of the session that needs that
   endpoint, or the run, waits for the making to end, within its own deadline, and looks at the
   record again; every other request goes on. So a driver that does not answer delays the requests
   that need an endpoint to it, of whichever session, and no request that needs none.
-- **Mint.** vfsd mints every capability of the session on the driver's side on the parent, under
-  `Sessions::state`: a mount crossing (`SessionTree`'s external target is the parent), and the
+- **Mint.** vfsd mints every capability of the session on the driver's side on the clients' half,
+  under `Sessions::state`: a mount crossing (`SessionTree`'s external target is that half), and the
   filesystem's root, where a request that falls through and an anchor's walk start; the driver mints
   every reply capability on the endpoint the request came in on, so the rest of each walk is on it
-  too. A capability derived from the parent and used after the lock is let go is ended by the
-  parent's revoke, and its handle then fails closed.
+  too. A capability derived from the half and used after the lock is let go is ended by the half's
+  revoke, and its handle then fails closed.
 - **Bound.** A session reaches at most 8 driver instances (`MAX_SESSION_DRIVERS`). A walk that
   would reach a ninth, or whose driver refuses the endpoint at its own bound (`TOO_MANY_OPEN`) or
   for memory (`OUT_OF_MEMORY`), or for which vfsd's `CSpace` cannot be topped up (§ `CSpace`
   headroom), is answered `NsError::OutOfResources`, and `PATH_ROOT` and
   `OWNER_ROOT` `TABLE_FULL`; any other failure to make the endpoint is answered `IoError`.
-- **End.** The session's end (`END_SESSION`, `RESET_SESSIONS`) revokes each parent, which ends
-  every capability minted for the session wherever it went, then calls each driver
-  (`FS_END_SESSION_ENDPOINT`), a request's calls to one driver within one bound together, and none
-  again in the request after one failed, then revokes and deletes each original and gives the run
-  back ([vfs-ipc-interface.md](vfs-ipc-interface.md) § Bounds). An endpoint a driver was not told of
-  dies with its original and leaves the driver's wait set, but keeps its slot of the driver's
-  `MAX_SESSION_ENDPOINTS` until that driver dies.
+- **End.** The session's end (`END_SESSION`, `RESET_SESSIONS`) hands each clients' half to
+  the reaper, which ends every capability minted for the session wherever it went, then calls each
+  driver (`FS_END_SESSION_ENDPOINT`), a request's calls to one driver within one bound together, and
+  none again in the request after one failed, then ends the receive half of each endpoint
+  ([vfs-ipc-interface.md](vfs-ipc-interface.md) § Bounds). The reply so says that no driver serves
+  the session any more, not that every capability of it is gone. The end of each half holds the
+  session's run, and the thread that ends the last of them gives it back, so the run stays charged
+  to the session's node until the reaper is done. An endpoint a driver was not told of leaves the
+  driver's wait set as it dies, but keeps its slot of the driver's `MAX_SESSION_ENDPOINTS` until
+  that driver dies.
 - **Teardown.** A driver's teardown (an unmount, a death, a restart) ends every session's endpoint
-  to its instance after the driver's service endpoint is revoked: vfsd revokes and deletes each
-  original, which ends the driver's receive side and every capability minted on the endpoint, and
-  frees its record, telling no one. An endpoint being made for the instance meanwhile fails its
+  to its instance after the driver's service endpoint: vfsd frees its record and ends both its
+  halves (§ Revocation), telling no one. An endpoint being made for the instance meanwhile fails its
   hand-over, or finds its record freed, and is not kept. A session's next reach makes a fresh
   endpoint with the driver that replaced it, retyped from the same run, since an endpoint's debit is
   credited back when it dies.
@@ -662,9 +685,9 @@ request served for an ended session reaches no row.
 ## `CSpace` headroom
 
 vfsd runs on the `CSpace` its creator seeds, and keeps capabilities for each session it serves:
-the session's receive side, the SEND it mints on, its charge-only handle and its record page; the
-run of each session that reaches a driver; the original, the parent and the driver's service SEND
-of each per-session endpoint; and the driver cap of each anchor. So its slots grow with the
+the session's receive side, the SEND it mints on, its charge-only handle and its record page;
+the run of each session that reaches a driver; the two halves and the driver's service SEND of
+each per-session endpoint; and the driver cap of each anchor. So its slots grow with the
 sessions, past what the seeded `CSpace` holds. vfsd holds its headroom above a low-water mark
 through `std::os::seraph::CSpaceHeadroom`, whose rule
 [runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § CSpace slot headroom states:

@@ -39,9 +39,10 @@
 //!   `FS_SESSION` replies there and the open cap `FS_OPEN` replies in that
 //!   session. The session's first reach of a driver charges the run its
 //!   endpoints are made from to the session's node. Revoking the parent kills
-//!   the roots; `END_SESSION` kills the driver's caps, ends the filesystem
-//!   session, whose page leaves the node it was charged to, and gives the run
-//!   back.
+//!   the roots; `END_SESSION` ends the driver's service of its caps, and so the
+//!   filesystem session, whose page leaves the node it was charged to; vfsd's
+//!   reaper then ends the caps, with every cap the session derived from one of
+//!   them, and gives the run back.
 //! - `vfsd_session_receive_revoked`: svctest revokes the receive side it
 //!   handed vfsd and queues a call on the session's endpoint, which the wait
 //!   set vfsd serves the session from still reports. vfsd's receive threads
@@ -121,8 +122,8 @@ use namespace_protocol::{NamespaceRights, NsError, forward_rights_word, rights};
 use super::fs_sessions::{charge_handle, sub_node};
 use super::node_handle::{expect, handle_of, node_usage, notification};
 use super::unmount::{
-    OWNERS, await_sessiond_mount, await_sessiond_unmount, data_drivers, force_unmount_data,
-    mount_data, new_data_driver, set_cwd_to_owners,
+    OWNERS, assert_copies_end, await_sessiond_mount, await_sessiond_unmount, data_drivers,
+    derive_copies, force_unmount_data, mount_data, new_data_driver, set_cwd_to_owners,
 };
 use crate::bootstrap::Caps;
 use crate::ipc_util::fs::{fs_create, fs_open_in, fs_session};
@@ -929,9 +930,10 @@ fn driver_caps_phase(caps: &Caps)
     let _ = syscall::cap_delete(liveness);
     let opened = fs_open_in(file, fs_session_cap, ipc_buf)
         .unwrap_or_else(|e| panic!("{phase}: FS_OPEN replied {e:#x}"));
+    let copies = derive_copies(opened, phase);
     let owner = owner_root(minter, &session, OWNER, vfsd_errors::SUCCESS).unwrap_or(0);
     // vfsd's roots are minted on the session's endpoint, the driver's caps on
-    // the session's endpoint to the driver, which END_SESSION revokes.
+    // the session's endpoint to the driver, which END_SESSION ends.
     let roots = [
         (tests, "the /system/tests anchor root"),
         (owner, "the owner root"),
@@ -976,9 +978,10 @@ fn driver_caps_phase(caps: &Caps)
     {
         assert!(
             !answered(cap, UNSERVED_BOUND_MS),
-            "{phase}: {shown} outlived END_SESSION"
+            "{phase}: {shown} is served after END_SESSION"
         );
     }
+    assert_copies_end(&copies, phase);
     assert!(
         node_settles_to(fs_node, 0, phase),
         "{phase}: the filesystem session's page outlived the session's endpoint"

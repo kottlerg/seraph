@@ -429,10 +429,10 @@ neither restarts (§ Fatal Services).
 devmgr holds the per-device capabilities it delegates to each driver and the release token of each
 driver's DMA hold, the IOMMU driver's included
 ([Device Management § DMA-Safe Teardown](device-management.md#dma-safe-teardown)).
-vfsd keeps each fs driver's service endpoint original, from which it mints the mount's caps, the
-grant cap of the partition it registered for the instance, which cuts the instance off, and the
-mount's restart budget; it starts each restarted driver from its installed path on the root
-filesystem, through vfsd's own system-root cap (vfsd
+vfsd keeps the two halves of each fs driver's service endpoint, from one of which it mints the
+mount's caps, the grant cap of the partition it registered for the instance, which cuts the
+instance off, and the mount's restart budget; it starts each restarted driver from its installed
+path on the root filesystem, through vfsd's own system-root cap (vfsd
 [namespace composition § Driver restart](../services/vfsd/docs/namespace-composition.md#driver-restart)).
 
 ---

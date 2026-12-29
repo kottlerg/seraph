@@ -694,7 +694,9 @@ service executes as built, since procmgr verified it.
   and the host bridges it records for acpid (`MAX_REGION_PAGES` and `MAX_HOST_BRIDGES` in
   `services/devmgr/firmware/src/acpid.rs`), its PCI records, one per address
   (`services/devmgr/firmware/src/pci_records.rs`), the drivers a session reaches on endpoints of its
-  own in vfsd (`MAX_SESSION_DRIVERS` in `services/vfsd/session/src/drivers.rs`), vfsd's sessions,
+  own in vfsd (`MAX_SESSION_DRIVERS` in `services/vfsd/session/src/drivers.rs`), the capabilities
+  clients derived on such an endpoint or on a mount's, which vfsd ends on such a thread too, one
+  step of each endpoint in turn (`services/vfsd/src/endpoint.rs`), vfsd's sessions,
   the anchors of each and the watches of its owners directory (`MAX_SESSIONS`, `MAX_ANCHORS` and
   `MAX_OWNER_WATCHES` in `shared/ipc/src/vfsd_labels.rs`), its mounts and the nodes of its synthetic
   tree (`MAX_MOUNTS` and `MAX_NODES` in `services/vfsd/root-backend/src/lib.rs`), the watchers of a
@@ -1596,7 +1598,7 @@ servers of a session's endpoints execute as built.
   readers; `services/logd`, `services/sessiond`). A session holds the whole-system `logd.query`
   only as a test seed, which only a test image's profile can take.
 - Per-session revocation: vfsd, every fs driver, logd and the view service serve a session on an
-  endpoint made for it, whose original sessiond or vfsd revokes at the session's end, and each
+  endpoint made for it, whose capabilities sessiond or vfsd revokes at the session's end, and each
   client of a server session holds a SEND from a parent sessiond revokes at the client's end, as
   built for server sessions ([capability-model.md](capability-model.md) § Per-session endpoint
   pattern; `services/sessiond`, `services/vfsd`, `services/fs/fat`, `services/logd`,

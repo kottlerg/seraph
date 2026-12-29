@@ -163,7 +163,7 @@ fails after the spawn (the `FS_MOUNT` probe, an install a concurrent
 `MAX_MOUNTS` or one that cannot allocate its tree nodes, or a disk removed
 during the mount) retires the partition grant vfsd made
 (`BLK_RETIRE_PARTITION`), which removes the partition from virtio-blk's
-table and ends the driver's partition cap and block regions of it. It then revokes the new
+table and ends the driver's partition cap and block regions of it. It then ends the new
 driver's service endpoint, which stops a driver that receives on it, ends
 the driver's process (`DESTROY_PROCESS`), whatever it does, and deletes the
 process handle and the death queue. A grant whose retire fails is cut off
@@ -242,7 +242,7 @@ and vfsd replies `BUSY` with the driver's count of live opens, unless the mount'
 meanwhile, when vfsd unmounts the mount as the loss does and replies `NO_MOUNT`. Only opens
 count: a client whose cwd is under the mount, or that holds a node cap there, is not asked.
 Otherwise, whether the driver answered `SUCCESS`, anything else or nothing in time, vfsd tears
-the driver down: it retires the partition grant, revokes and deletes the driver's service endpoint,
+the driver down: it retires the partition grant, ends the driver's service endpoint,
 waits a bounded time for the driver's death, destroys its process, and removes the mount's record
 ([`namespace-composition.md`](namespace-composition.md#unmount) § Unmount). The path then falls
 through to the root filesystem: lookups and listings serve its directory of the same name, or
@@ -250,8 +250,10 @@ find the name absent when it has none. `/data/owners` alone does not: it is seal
 empty directory ([`namespace-composition.md`](namespace-composition.md#sealed-nodes) § Sealed
 nodes).
 
-Every cap a client holds on the mount (an open file, a node cap, a cwd) dies with the endpoint;
-a call on one fails, which std reports as `ErrorKind::StaleNetworkFileHandle`
+Every cap a client holds on the mount (an open file, a node cap, a cwd) dies with the endpoint,
+some of them after the reply, on vfsd's reaper
+([`namespace-composition.md`](namespace-composition.md#revocation) § Revocation);
+a call on one fails either way, which std reports as `ErrorKind::StaleNetworkFileHandle`
 ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md#namespace-capabilities)
 § Namespace capabilities). A page a driver lent a client stays mapped, holding the bytes it was
 lent with, until the client unmaps it
@@ -489,9 +491,12 @@ call to memmgr fails or its reply carries no usable page, or the receive side do
 
 End the session `data[0]` names, after the minter revoked the parent: vfsd takes the receive side
 out of its wait set, deletes its caps of the session and the anchors' held caps, ends its
-endpoints to the filesystem drivers the session reached (§ Bounds), and gives the page and the run
-its endpoints were made from back, once its receive thread has answered a request of the session
-it is serving. **Reply**: `SUCCESS`; `NO_SESSION` when the id names no open session of the caller.
+endpoints to the filesystem drivers the session reached (§ Bounds), and gives the page back, once
+its receive thread has answered a request of the session it is serving. At the reply no request on
+a capability of the session is served. vfsd's reaper may still be ending those the drivers minted,
+and gives back the run their endpoints were made from when they are gone
+([namespace-composition.md](namespace-composition.md) § Per-session driver endpoints).
+**Reply**: `SUCCESS`; `NO_SESSION` when the id names no open session of the caller.
 
 ---
 

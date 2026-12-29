@@ -45,7 +45,7 @@ const ROUND_BOUND: Duration = Duration::from_millis(ipc::bootstrap::ROUNDS_BOUND
 /// `bootstrap::reply_round` when its REQUEST arrives on the worker-owned
 /// bootstrap endpoint.
 ///
-/// Handing an order to the pool hands over its two caps: from then on the
+/// Handing an order to the pool hands over its caps: from then on the
 /// pool either delivers them to the child (the bootstrap round moves them
 /// out of vfsd's `CSpace`) or deletes them — [`submit_bootstrap`] when its
 /// list cannot grow, the bootstrap worker when a round fails, and
@@ -54,11 +54,15 @@ pub struct BootstrapOrder
 {
     /// Badge the child carries on its REQUEST; identifies which order to fill.
     pub badge: u64,
-    /// Partition-scoped (badged) SEND cap on virtio-blk's service endpoint.
-    pub blk: u64,
-    /// Service-endpoint cap with `RIGHTS_ALL` for the new fatfs instance.
-    pub service: u64,
+    /// The caps of the round, in its order
+    /// (`services/fs/docs/fs-driver-protocol.md` § Bootstrap caps): the
+    /// partition-scoped (badged) `SEND` on virtio-blk's service endpoint, and
+    /// the new fatfs instance's receive and mint caps on its own.
+    pub caps: BootstrapCaps,
 }
+
+/// The caps of one fatfs child's bootstrap round.
+pub type BootstrapCaps = [u64; 3];
 
 /// Spawn a process from a caller-resolved file cap via procmgr, issuing
 /// `procmgr_labels::CREATE_FROM_FILE` and `START_PROCESS` from a worker
@@ -201,8 +205,7 @@ impl WorkHandle<bool>
 pub struct PendingBootstrap
 {
     pub badge: u64,
-    pub blk: u64,
-    pub service: u64,
+    pub caps: BootstrapCaps,
     pub channel: Channel<bool>,
 }
 
@@ -329,7 +332,7 @@ impl WorkerPool
             drop(q);
             let _ = syscall::cap_delete(order.file_cap);
             let _ = syscall::cap_delete(order.badged_creator);
-            delete_bootstrap_caps(order.bootstrap.blk, order.bootstrap.service);
+            delete_bootstrap_caps(order.bootstrap.caps);
             return None;
         }
         q.push_back(ActiveJob {
@@ -378,11 +381,7 @@ impl WorkerPool
 /// memory), after deleting the order's caps.
 pub fn submit_bootstrap(
     state: &Mutex<BootstrapState>,
-    BootstrapOrder {
-        badge,
-        blk,
-        service,
-    }: BootstrapOrder,
+    BootstrapOrder { badge, caps }: BootstrapOrder,
 ) -> Option<WorkHandle<bool>>
 {
     let channel = new_channel();
@@ -390,13 +389,12 @@ pub fn submit_bootstrap(
     if st.pending.try_reserve(1).is_err()
     {
         drop(st);
-        delete_bootstrap_caps(blk, service);
+        delete_bootstrap_caps(caps);
         return None;
     }
     st.pending.push(PendingBootstrap {
         badge,
-        blk,
-        service,
+        caps,
         channel: channel.clone(),
     });
     drop(st);
@@ -454,7 +452,7 @@ pub fn abandon_bootstrap(state: &Mutex<BootstrapState>, badge: u64, handle: Work
 {
     if let Some(pending) = take_pending_by_badge(state, badge)
     {
-        delete_bootstrap_caps(pending.blk, pending.service);
+        delete_bootstrap_caps(pending.caps);
         return;
     }
     let _ = handle.wait();
@@ -469,9 +467,11 @@ pub fn take_pending_by_badge(state: &Mutex<BootstrapState>, badge: u64)
     Some(st.pending.swap_remove(i))
 }
 
-/// Delete the two caps of a bootstrap order that never reached its child.
-pub fn delete_bootstrap_caps(blk: u64, service: u64)
+/// Delete the caps of a bootstrap order that never reached its child.
+pub fn delete_bootstrap_caps(caps: BootstrapCaps)
 {
-    let _ = syscall::cap_delete(blk);
-    let _ = syscall::cap_delete(service);
+    for cap in caps
+    {
+        let _ = syscall::cap_delete(cap);
+    }
 }

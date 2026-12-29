@@ -1026,7 +1026,12 @@ wherever the capability went:
   holds one, and every capability minted from it in every CSpace (§ Revocation), and tells the
   server, which takes the receive side, outside the parent's subtree and so still live, out of its
   wait set and frees its records of the session. No revoke waits on the server. The creator then
-  deletes the original.
+  deletes the original. How long a revoke takes that reaches the clients' capabilities is their
+  choice, so vfsd, which serves every session, makes none on a thread that serves a request: it
+  splits the original of an endpoint to a filesystem driver into a receive capability and the
+  parent, deletes it, revokes the first once it has told the driver, which stops the driver, and
+  leaves the parent's revoke to a thread of its own
+  ([namespace-composition.md](../services/vfsd/docs/namespace-composition.md) § Revocation).
 - A kernel object the server creates for the session, such as an endpoint it serves the session on
   or a notification of a pipe, is in the same revoke's reach when the server creates it anchored
   under the session's SEND (§ Object Creation), its own wait set holding it or not, since a wait-set
@@ -1038,7 +1043,7 @@ wherever the capability went:
   session that keeps its records (the default), and logd, whose log capabilities name only their
   session's record, which the creator hands the new instance with the receive side. A server whose
   state its restart loses (a filesystem driver) is restarted revoke and re-resolve: the creator
-  revokes the original, so every capability minted for the session fails closed, and makes a fresh
+  ends the endpoint, so every capability minted for the session fails closed, and makes a fresh
   endpoint for the new instance when the session next reaches it ([storage.md](storage.md) § Failure
   and Revocation Invariants).
 

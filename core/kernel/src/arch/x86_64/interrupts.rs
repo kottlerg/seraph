@@ -590,6 +590,10 @@ pub unsafe fn send_tlb_shootdown_ipi(target_apic_id: u32)
     }
 }
 
+// The host tests' machine stands in for it.
+#[cfg(test)]
+pub use crate::host::arch::send_wakeup_ipi;
+
 /// Send a wakeup IPI to a target CPU.
 ///
 /// Used to break an idle CPU out of `hlt` when work is enqueued on its run queue.
@@ -897,6 +901,7 @@ pub fn disable() -> bool
 ///
 /// # Safety
 /// IDT must be loaded before calling this function.
+#[cfg(not(test))]
 pub unsafe fn enable()
 {
     // SAFETY: `sti` sets RFLAGS.IF, which lies outside the set
@@ -908,6 +913,9 @@ pub unsafe fn enable()
         core::arch::asm!("sti", options(nostack, preserves_flags));
     }
 }
+
+#[cfg(test)]
+pub use crate::host::arch::enable;
 
 /// Return `true` if the interrupt flag (IF) is set in RFLAGS.
 pub fn are_enabled() -> bool

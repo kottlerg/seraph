@@ -251,10 +251,7 @@ pub fn current_tick() -> u64
 
 /// Test stub — host tests have no `time` CSR.
 #[cfg(test)]
-pub fn current_tick() -> u64
-{
-    0
-}
+pub use crate::host::arch::current_tick;
 
 /// The clock [`current_tick`] counts, read raw: the monotonic clock in
 /// timebase ticks. A stamp taken on a hot path, which a reader converts with
@@ -313,6 +310,10 @@ pub fn ticks_per_second() -> u64
 {
     TICKS_PER_SEC.load(Ordering::Relaxed)
 }
+
+// The host tests' machine stands in for it.
+#[cfg(test)]
+pub use crate::host::arch::elapsed_us;
 
 /// Return microseconds elapsed since timer initialisation, or `None` if
 /// `init()` has not yet been called (pre-Phase 5).

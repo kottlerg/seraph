@@ -74,7 +74,6 @@ impl CpuPmu
 }
 
 /// The offset of [`CpuPmu::armed`] in `PerCpuData`.
-#[cfg(not(test))]
 const ARMED_OFFSET: usize =
     core::mem::offset_of!(crate::percpu::PerCpuData, pmu) + core::mem::offset_of!(CpuPmu, armed);
 
@@ -83,7 +82,6 @@ const ARMED_OFFSET: usize =
 ///
 /// # Safety
 /// This CPU's per-CPU pointer is installed and interrupts are disabled.
-#[cfg(not(test))]
 #[inline]
 pub unsafe fn armed() -> bool
 {
@@ -235,6 +233,13 @@ unsafe fn write_grant(pmu: &CpuPmu)
         unsafe { crate::arch::current::pmu::apply_grant(&pmu.arch, pmu.reader) };
     }
 }
+
+/// The host tests' CPUs are never [`armed`].
+///
+/// # Safety
+/// None: it does nothing.
+#[cfg(test)]
+pub unsafe fn switch_in(_tcb: *const crate::sched::thread::ThreadControlBlock) {}
 
 /// Apply the reader flag of `tcb`, the thread this CPU dispatches, when it is
 /// a user thread, under its held `sched_lock`, which orders the read after

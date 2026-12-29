@@ -1249,7 +1249,7 @@ pub struct PerCpuScheduler
     /// for CPU 0 without `lock` (its boot dispatch of init, before CPU 0 first
     /// schedules), then only by this CPU, under `lock`; read by any CPU, under
     /// `lock` or as a lock-free snapshot that a later check re-decides.
-    current: AtomicPtr<ThreadControlBlock>,
+    current: crate::sync::atomic::AtomicPtr<ThreadControlBlock>,
 
     /// Idle TCB for this CPU (non-null after `init`); written once by `init`
     /// before the CPU schedules.
@@ -1499,7 +1499,7 @@ impl PerCpuScheduler
         Self {
             queues: UnsafeCell::new(EMPTY_QUEUES),
             non_empty: AtomicU32::new(0),
-            current: AtomicPtr::new(core::ptr::null_mut()),
+            current: crate::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             idle: AtomicPtr::new(core::ptr::null_mut()),
             current_level: AtomicU8::new(IDLE_PRIORITY),
             current_ran: AtomicU8::new(0),
@@ -3367,7 +3367,6 @@ impl PerCpuScheduler
 
     /// Where the placement of this CPU's next wake starts its scan (see the
     /// `wake_cursor` field).
-    #[cfg(not(test))]
     pub fn wake_cursor(&self) -> usize
     {
         self.wake_cursor.load(Ordering::Relaxed)
@@ -3376,7 +3375,6 @@ impl PerCpuScheduler
     /// Record `cpu` as where the placement of this CPU's next wake starts its
     /// scan. Called only by `sched::init` and the placements of wakes this
     /// CPU makes.
-    #[cfg(not(test))]
     pub fn set_wake_cursor(&self, cpu: usize)
     {
         self.wake_cursor.store(cpu, Ordering::Relaxed);

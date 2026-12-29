@@ -347,7 +347,6 @@ impl CSpaceIdentity
     /// `tcb` must be a valid TCB for the duration of the call: the running
     /// thread, or one the caller pins (a held queue lock, a won reply claim,
     /// or a `wake_in_flight` pin). Both fields are read-only after creation.
-    #[cfg(not(test))]
     pub unsafe fn of_thread(tcb: *const crate::sched::thread::ThreadControlBlock) -> Self
     {
         // SAFETY: tcb is valid (caller contract); cspace_id is read-only

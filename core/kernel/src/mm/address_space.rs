@@ -2658,6 +2658,31 @@ impl AddressSpace
         unsafe { self.load_tagged(tag) };
     }
 
+    /// The host tests load no translation root.
+    ///
+    /// # Safety
+    /// None: it does nothing.
+    #[cfg(test)]
+    #[expect(
+        clippy::unused_self,
+        reason = "the stub keeps the signature of the non-test method, which reads `self`"
+    )]
+    pub unsafe fn activate(&self) {}
+
+    /// The host tests load no translation root.
+    ///
+    /// # Safety
+    /// None: it does nothing.
+    #[cfg(test)]
+    #[expect(
+        clippy::unused_self,
+        reason = "the stub keeps the signature of the non-test method, which reads `self`"
+    )]
+    pub unsafe fn activate_if_tagged(&self) -> bool
+    {
+        true
+    }
+
     /// Activate this address space on the current CPU as
     /// [`activate`](Self::activate) does, unless that would claim a tag:
     /// returns `false`, with nothing loaded, when the space's tag reads 0,

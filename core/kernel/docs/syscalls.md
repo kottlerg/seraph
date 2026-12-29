@@ -1446,7 +1446,7 @@ it drops it (see [capability-internals.md](capability-internals.md#storage-hybri
 Storage: Hybrid Radix Directory), and a thread's teardown reaches the IPC source it was parked on
 only through a binding that proves the source live (see
 [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol) §
-`dealloc_object(Thread)` Drain Protocol, step 11); a waker that claimed the thread holds the source
+`dealloc_object(Thread)` Drain Protocol, step 10); a waker that claimed the thread holds the source
 live until its wake completes (device IRQ delivery through the reference its binding holds on the
 Notification, fault delivery through its pin on the endpoint, the death post through the observer
 binding's reference; see

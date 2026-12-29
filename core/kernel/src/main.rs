@@ -114,6 +114,8 @@ mod console;
 mod cpu_mask;
 mod entropy;
 mod framebuffer;
+#[cfg(test)]
+mod host;
 mod ipc;
 pub mod irq;
 mod klog;

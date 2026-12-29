@@ -735,6 +735,10 @@ impl EntryFormat for Entries
 
 // ── Hardware operations ───────────────────────────────────────────────────────
 
+// The host tests' machine stands in for it.
+#[cfg(test)]
+pub use crate::host::arch::write_satp_no_fence;
+
 /// Write `satp` to point at `root_phys` without executing `sfence.vma`.
 ///
 /// Used when transitioning to idle where stale user TLB entries are harmless

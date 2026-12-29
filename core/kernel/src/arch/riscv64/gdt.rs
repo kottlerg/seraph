@@ -57,6 +57,10 @@ pub unsafe fn load_boot_segments() {}
 #[cfg(not(test))]
 pub unsafe fn init_ap(_cpu_id: u32, _rsp0: u64, _ist1_top: u64, _ist2_top: u64) {}
 
+// The host tests' machine stands in for it.
+#[cfg(test)]
+pub use crate::host::arch::load_iopb;
+
 /// Load the per-thread IOPB into the TSS — no-op on RISC-V.
 ///
 /// RISC-V has no TSS or I/O permission bitmap (no I/O port space). Present so

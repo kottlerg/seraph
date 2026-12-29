@@ -440,6 +440,13 @@ pub use live::{
     remaining_frames, seed, seeded_frames, shadow_on_boot_cpu,
 };
 
+/// The host tests have no TLB to flush.
+///
+/// # Safety
+/// None: it does nothing.
+#[cfg(test)]
+pub unsafe fn flush_before_run(_stamp: u64) {}
+
 #[cfg(test)]
 mod tests
 {

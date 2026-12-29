@@ -260,6 +260,23 @@ pub enum IpcThreadState
 
 impl IpcThreadState
 {
+    /// Whether a thread in this state waits on a source, an object whose state
+    /// starts with a [`SourceHeader`](crate::ipc::source::SourceHeader) and
+    /// which `blocked_on_object` names. A thread that waits for a reply names
+    /// the server's TCB there, and one that only sleeps nothing.
+    pub const fn waits_on_source(self) -> bool
+    {
+        match self
+        {
+            Self::BlockedOnSend
+            | Self::BlockedOnRecv
+            | Self::BlockedOnNotification
+            | Self::BlockedOnEventQueue
+            | Self::BlockedOnWaitSet => true,
+            Self::None | Self::BlockedOnReply | Self::BlockedOnFault => false,
+        }
+    }
+
     /// This state's code in a carry word (`sched::sleep_home::CarrySnap`).
     pub const fn carry_code(self) -> u8
     {
@@ -372,7 +389,8 @@ pub struct PlacementCounts
     pub idle_wakes: core::sync::atomic::AtomicU32,
     /// Wakes that linked the thread on a CPU other than its `resident_cpu`.
     pub wake_moves: core::sync::atomic::AtomicU32,
-    /// Load-balancer pulls and RT pushes that moved the thread to another CPU.
+    /// Load-balancer pulls, idle pushes and RT pushes that moved the thread to
+    /// another CPU.
     pub pulls: core::sync::atomic::AtomicU32,
     /// Wakes with the synchronous hint that the pass placed on the waker's
     /// CPU, or whose placement reached the synchronous wake rule: the thread
@@ -1081,7 +1099,7 @@ pub struct ThreadControlBlock
     /// its sleep list's lock or the source lock rather than `sched_lock`; every
     /// write holds `sched_lock`. A wrapping `u32` suffices: a snapshot is compared
     /// within one lock-bracketed window, far shorter than 2^32 parks.
-    pub park_seq: core::sync::atomic::AtomicU32,
+    pub park_seq: crate::sync::atomic::AtomicU32,
 
     /// Start generation: advanced under [`sched_lock`](Self::sched_lock) by
     /// the `Ready` commit of the thread's start (`commit_start`) and by that of
@@ -1138,14 +1156,14 @@ pub struct ThreadControlBlock
     /// claims. `AtomicPtr` because those claims mutate it from outside
     /// `ep.lock`; see core/kernel/docs/scheduling-internals.md § Cross-CPU TCB
     /// Ownership.
-    pub reply_tcb: core::sync::atomic::AtomicPtr<ThreadControlBlock>,
+    pub reply_tcb: crate::sync::atomic::AtomicPtr<ThreadControlBlock>,
 
     /// What the current park episode's wake deposited — one of the
     /// `PARK_DISPOSITION_*` values. The episode protocol (reset before the thread
     /// becomes claimable, which claims stamp, and the fail-closed call resume
     /// versus the fail-open non-call resume) is specified in
     /// core/kernel/docs/ipc-internals.md § Park Dispositions and Episodes.
-    pub park_disposition: core::sync::atomic::AtomicU8,
+    pub park_disposition: crate::sync::atomic::AtomicU8,
 
     /// Park-episode counter for the reply protocol's spurious-resume tripwire:
     /// incremented by `sys_ipc_call` / `fault_dispatch` at episode start. A
@@ -1529,7 +1547,7 @@ pub struct ThreadControlBlock
     /// CPU that dequeues this thread spins on this flag (Acquire) before
     /// loading its `SavedState`, ensuring the save is globally visible
     /// on RISC-V RVWMO.
-    pub context_saved: core::sync::atomic::AtomicU32,
+    pub context_saved: crate::sync::atomic::AtomicU32,
 
     /// The owed-wake pin: 1 while some path holds a claim on this thread's
     /// park whose `enqueue_and_wake` has not yet run.
@@ -1556,7 +1574,7 @@ pub struct ThreadControlBlock
     /// wake-side analogue of `context_saved`). The release of a held space
     /// starts no thread whose wake is owed (`residence::ready_to_link`). See
     /// core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership.
-    pub wake_in_flight: core::sync::atomic::AtomicU32,
+    pub wake_in_flight: crate::sync::atomic::AtomicU32,
 
     // === Death notification ===
     /// Observers to notify when this thread exits or faults: a chain of
@@ -1615,7 +1633,7 @@ pub struct ThreadControlBlock
     /// and meaningful only while `sleep_deadline` is non-zero or the entry is
     /// linked. See
     /// core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants.
-    pub sleep_cpu: core::sync::atomic::AtomicU32,
+    pub sleep_cpu: crate::sync::atomic::AtomicU32,
     /// Tick deadline of this thread's pending sleep-list entry (a plain
     /// `SYS_THREAD_SLEEP` or a timed IPC wait); 0 = none. Set by the parker
     /// before its `sleep_list_add`; cleared under the lock of the sleep list
@@ -1624,7 +1642,7 @@ pub struct ThreadControlBlock
     /// it never listed. Atomic because waker prechecks read it under a source
     /// lock, not that lock.
     /// See core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants.
-    pub sleep_deadline: core::sync::atomic::AtomicU64,
+    pub sleep_deadline: crate::sync::atomic::AtomicU64,
     /// This thread's node in its CPU's sleep list, a deadline heap
     /// (`sched::deadline_heap`); linked exactly while the thread has a
     /// sleep-list entry. Owned by the lock of the list `sleep_cpu` names:
@@ -1641,7 +1659,7 @@ pub struct ThreadControlBlock
     /// free. A count, not a flag: the expiry of a carried park and that of a
     /// later park, on the same CPU or two, can both hold one. See
     /// core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants.
-    pub expiry_pins: core::sync::atomic::AtomicU32,
+    pub expiry_pins: crate::sync::atomic::AtomicU32,
     /// The sleep-list timer's carried expiry of this thread: the carry word
     /// (the snapshot of a popped timed IPC park whose source stayed busy for
     /// the timer's bounded tries, and whether a CPU's carry queue holds the

@@ -528,12 +528,14 @@ the front, from the back, and from both ends at once, and env carries `SERAPH_TE
 The `logd_reserve`, `logd_restart`, `sessiond_restart`, `entropyd_contribution` and
 `timed_rtc_restart` phases wait for a restarted service, and other phases for a line of logd's
 history through `logd_restart::await_line_after`, for as long as the system makes progress
-([`progress.rs`](src/phases/progress.rs)), so that a slow host alone fails none of these waits. The
-one exception is the critical window of `logd_reserve`, which has a bound of its own. svctest logs
-nothing while it waits, so a new entry in the history, read through `caps[6]`, is a step of the
-restart; while no logd serves, a change of the logd processes listed is. The wait fails once neither
-has changed for 30 s, or once 300 s have passed whatever the history shows, which ends a wait beside
-a component that logs without end.
+([`progress.rs`](src/phases/progress.rs)), so that a slow host fails one only when it keeps the
+whole system silent for the bound below. The one exception is the critical window of `logd_reserve`,
+which has a bound of its own. svctest logs nothing while it waits, so a new entry in the history,
+read through `caps[6]`, is a step of the restart; while no logd serves, a change of the logd
+processes listed is. The wait fails once neither has changed for 30 s, or once 300 s have passed
+whatever the history shows, which ends a wait beside a component that logs without end. The wait of
+`timed_rtc_restart` for the restarted timed is one call that timed answers once it serves, so a
+timed that stays down fails it after the 300 s.
 
 ---
 
@@ -684,8 +686,8 @@ which timed must serve. The `timed_rtc_restart` phase kills the RTC driver (`cmo
 `goldfish-rtc` on riscv64) through `caps[35]` and waits for devmgr's restart of it, then kills timed
 (its recipe's `argv = timed` names it), and requires `SystemTime::now()` to give a time between 2024
 and 2100 again: the restarted timed resolves the RTC past the withdrawn ordinal
-([services/timed/README.md](../timed/README.md)). Both waits end when the system stops making
-progress ([Waits on a restart](#waits-on-a-restart)), which they read through `caps[6]`.
+([services/timed/README.md](../timed/README.md)). Both waits are bounded as
+[Waits on a restart](#waits-on-a-restart) says.
 
 The `logd_handover` phase ([`logd_handover.rs`](src/phases/logd_handover.rs)) runs first of the
 phases after the fixture check, while logd's history still holds the boot's start, and skips when

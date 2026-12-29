@@ -10,10 +10,14 @@
 //! logd's history shows the progress. svctest logs nothing while it waits, and
 //! a service that restarts, or opens its sessions, logs its steps, so a new
 //! entry is a step made and silence for [`STALL_BOUND`] is a restart that has
-//! stopped. One that fails again and again ends in silence too: svcmgr and
-//! sessiond each restart what fails a bounded number of times. A component
-//! that logs without end would hide a stopped one, so [`WAIT_BOUND`] ends
-//! every wait.
+//! stopped. A restart that fails again and again, or a component that logs
+//! without end, keeps the history growing, so [`WAIT_BOUND`] ends the wait
+//! whatever it shows.
+//!
+//! Both bounds are read only between a wait's calls ([`Progress::ended`]), so
+//! each call the wait makes must end by itself: a query of logd has its own
+//! bound, and a call to a service that may stay down takes
+//! [`Progress::deadline`].
 
 use std::fmt::Write;
 use std::time::{Duration, Instant};
@@ -57,6 +61,13 @@ impl Progress
             newest: None,
             failed: None,
         }
+    }
+
+    /// When [`WAIT_BOUND`] ends the wait: the deadline of a call it makes to a
+    /// service that may never answer (`std::os::seraph::with_call_deadline`).
+    pub(super) fn deadline(&self) -> Instant
+    {
+        self.began.checked_add(WAIT_BOUND).unwrap_or(self.began)
     }
 
     /// Give each entry of logd's history to `each`, and take a newest entry

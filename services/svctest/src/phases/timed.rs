@@ -865,12 +865,14 @@ pub fn timed_rtc_restart_phase(caps: &Caps)
     super::logd_sinks::kill(authority, timed, "timed");
     super::logd_sinks::await_gone(authority, timed, TIMED_NAME, "timed");
 
-    // The calls queue on timed's endpoint, which svcmgr keeps across the
-    // restart, until the new instance receives on it.
+    // A call queues on timed's endpoint, which svcmgr keeps across the
+    // restart, until the new instance receives on it, which it may do only
+    // once it has waited for its clock, logging nothing. A timed that stays
+    // down answers none, so each call ends with the wait.
     let mut progress = Progress::new(caps.logd_query);
     let secs = loop
     {
-        let secs = SystemTime::now()
+        let secs = std::os::seraph::with_call_deadline(progress.deadline(), SystemTime::now)
             .duration_since(UNIX_EPOCH)
             .expect("SystemTime::now must be at or after UNIX_EPOCH")
             .as_secs();

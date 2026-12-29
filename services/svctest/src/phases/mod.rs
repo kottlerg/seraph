@@ -206,6 +206,7 @@ pub mod process_kill;
 pub mod process_tree;
 pub mod procmgr;
 pub mod procmgr_trust;
+mod progress;
 pub mod pstore_writer;
 pub mod pwrmgr;
 pub mod random;

@@ -33,9 +33,9 @@
 //!   chunks still raw and on the one in flight mapping their frames back, and
 //!   the `SWAP_DONE` of the cancelled write freeing its slot;
 //! * with the hog holding the level at `LOW` until chunks are raw again and
-//!   then at `CRITICAL`, swapd writing at least [`WRITTEN_CHUNKS`] chunks of
-//!   the main region to its partition, which procmgr's `QUERY_RESIDENCY`
-//!   counts; once the level is back at `NORMAL` and every other range is
+//!   then at `CRITICAL`, taking again what comes free, swapd writing at least
+//!   [`WRITTEN_CHUNKS`] chunks of the main region to its partition, which
+//!   procmgr's `QUERY_RESIDENCY` counts; once the level is back at `NORMAL` and every other range is
 //!   resident, at least those chunks of the main region on disk, every page on
 //!   disk one of them and every page swapped one on disk, and the fixture
 //!   reading every page of its main region, each chunk on disk faulted,
@@ -277,6 +277,9 @@ fn written_by_swapd(
             pool().on_disk
         );
         std::thread::sleep(HOG_TICK);
+        // swapd writes at `CRITICAL` alone: take what came free, such as what
+        // oomd's stops freed, so that the level reads it until the bound.
+        let _ = hog.fill_to_floor();
     }
     hog.release_from_critical();
     hog.release_all();

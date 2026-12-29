@@ -49,6 +49,7 @@
 //! another cap, under it.
 
 use std::os::seraph::{ObjectGrant, mem_map_funded, reserve_pages, startup_info};
+use std::sync::Arc;
 use std::time::Duration;
 
 use ipc::gate::{Admitted, gate};
@@ -82,8 +83,8 @@ use crate::{OWNERS_PATH, VfsdRuntime, delete_caps};
 
 mod drivers;
 
-pub(crate) use drivers::instance_gone;
-use drivers::{Driver, Endpoint, Run, Settled, Unreached};
+use drivers::{Driver, Endpoint, Settled, Unreached};
+pub(crate) use drivers::{Run, instance_gone, let_go};
 
 const _: () = assert!(
     root_backend::MAX_NODE_ID < session::ANCHOR_BASE,
@@ -123,7 +124,7 @@ struct State
     /// held.
     serving: Serving<(Open, [u64; MAX_ANCHORS])>,
     /// Each open session's endpoints to the drivers it reaches, and its run.
-    drivers: Drivers<Endpoint, Run>,
+    drivers: Drivers<Endpoint, Arc<Run>>,
     /// Each session wait set, [`MAX_SETS`] of them, made at its first session,
     /// with the grant that gives its memory back.
     sets: Vec<WaitSet<Option<ObjectGrant>>>,
@@ -423,7 +424,7 @@ fn open(
             let mut left = Vec::new();
             let run = state.drivers.start(id, |endpoint| left.push(endpoint));
             drop(held);
-            drivers::end(&left, run, &mut Waits::new(FALLTHROUGH_TIMEOUT), ipc_buf);
+            drivers::end(rt, left, run, &mut Waits::new(FALLTHROUGH_TIMEOUT), ipc_buf);
             Ok(IpcMessage::builder(vfsd_errors::SUCCESS)
                 .word(0, id.word())
                 .build())
@@ -589,7 +590,7 @@ fn renew_set(rt: &VfsdRuntime, set: usize) -> bool
 struct Ended
 {
     endpoints: Vec<Endpoint>,
-    run: Option<Run>,
+    run: Option<Arc<Run>>,
 }
 
 /// What [`close`] leaves its caller.
@@ -686,7 +687,7 @@ fn end(
 {
     let (closed, ended) = close(rt, minter, id).ok_or(vfsd_errors::NO_SESSION)?;
     let mut waits = Waits::new(FALLTHROUGH_TIMEOUT);
-    drivers::end(&ended.endpoints, ended.run, &mut waits, ipc_buf);
+    drivers::end(rt, ended.endpoints, ended.run, &mut waits, ipc_buf);
     if let Closed::Now(record, caps) = closed
     {
         drop_session(&record, caps, ipc_buf);
@@ -711,7 +712,7 @@ fn reset(rt: &VfsdRuntime, minter: Minter, ipc_buf: *mut u64) -> IpcMessage
         };
         if let Some((closed, held)) = close(rt, minter, id)
         {
-            drivers::end(&held.endpoints, held.run, &mut waits, ipc_buf);
+            drivers::end(rt, held.endpoints, held.run, &mut waits, ipc_buf);
             if let Closed::Now(record, caps) = closed
             {
                 drop_session(&record, caps, ipc_buf);
@@ -1524,7 +1525,7 @@ fn tree_answer(
 {
     let mut backend = rt.root_backend.lock();
     let state = rt.sessions.lock();
-    let endpoint_to = |instance| state.drivers.live(id, instance).map(Endpoint::parent);
+    let endpoint_to = |instance| state.drivers.live(id, instance).map(Endpoint::clients);
     let mut tree = SessionTree::new(&mut backend, &endpoint_to);
     let answer = namespace_protocol::request_reply(&mut tree, request, mint);
     let wanted = tree.wanted();

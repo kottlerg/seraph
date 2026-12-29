@@ -1553,6 +1553,7 @@ name = "vfsd"
 version = "0.1.8"
 dependencies = [
  "boot-protocol",
+ "cap-reaper",
  "ipc",
  "namespace-protocol",
  "ns-client",

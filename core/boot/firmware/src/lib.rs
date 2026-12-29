@@ -10,13 +10,14 @@
 //! memory map ([`region`]), and only then makes the slice these functions
 //! read; no function here reads outside the slice it is given, whatever a
 //! length or offset field inside it says. The table formats both firmware
-//! readers share (the SDT header, the MADT walk, MCFG, DMAR and SPCR, the
+//! readers share (the SDT header, the MADT walk, MCFG, the FADT, DMAR and SPCR, the
 //! flattened device tree's token stream) are `firmware_tables`'; this crate
 //! holds what the bootloader takes from them:
 //!
 //! - [`region`]: whether a table lies in memory the map gives firmware data.
 //! - [`acpi`]: the MADT's CPUs and AIA controllers, the RHCT, the VMGENID
-//!   SSDT, the TPM2 table, the DMAR's register windows, the SPCR's UART.
+//!   SSDT, the FADT's sleep registers and the FACS, the TPM2 table, the
+//!   DMAR's register windows, the SPCR's UART.
 //! - [`dtb`]: the device tree's CPUs, ISA extensions, paging modes, AIA
 //!   controllers, UART, `rng-seed`, and NUMA nodes and distances.
 //! - [`seeds`]: the MMIO aperture seeds the tables name.
@@ -127,6 +128,25 @@ mod tests
                 .is_some_and(|t| t.memory_ranges(&mut []).is_some_and(|n| n > 1))),
             "a tree's memory nodes"
         );
+    }
+
+    // Defect caught: seeds that no longer reach a sleep record of either kind
+    // or a FACS, so the fuzz target starts from refusals alone for them.
+    #[test]
+    fn the_seeds_reach_the_sleep_records()
+    {
+        let seeds = fuzz_inputs(&["seeds"]);
+        for kind in [
+            boot_protocol::SLEEP_KIND_FIXED,
+            boot_protocol::SLEEP_KIND_REDUCED,
+        ]
+        {
+            assert!(
+                seeds.iter().any(|s| acpi::sleep_registers(s).kind == kind),
+                "a FADT's sleep registers of kind {kind}"
+            );
+        }
+        assert!(seeds.iter().any(|s| acpi::is_facs(s)), "a FACS");
     }
 
     // Defect caught: seeds that no longer reach a decoder's acceptance, so

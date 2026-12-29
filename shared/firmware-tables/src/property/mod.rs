@@ -7,13 +7,13 @@
 //! input, [`tables_holds`], which the fuzz target `firmware-tables`
 //! (`xtask/fuzz/targets`) drives and the replay test of the checked-in
 //! inputs under `fuzz/firmware-tables/` runs on every `cargo xtask test`;
-//! the `proofs` modules of `acpi.rs`, `dmar.rs`, `spcr.rs` and `fdt.rs`
-//! prove its checks of each step of the decode on every input up to their
+//! the `proofs` modules of `acpi.rs`, `fadt.rs`, `dmar.rs`, `spcr.rs` and
+//! `fdt.rs` prove its checks of each step of the decode on every input up to their
 //! bounds (docs/testing.md § Fuzzing, § Bounded verification).
 //!
 //! The input is read as every table the crate decodes: an RSDP, an SDT
-//! header, an XSDT, an MCFG, a MADT, a DMAR, an SPCR, and a flattened device
-//! tree. Each ACPI decoder judges the signature and the tree's the magic, so
+//! header, an XSDT, an MCFG, a MADT, a FADT, a DMAR, an SPCR, and a flattened
+//! device tree. Each ACPI decoder judges the signature and the tree's the magic, so
 //! one input drives the decoder it names and the refusal of every other.
 //! Each check judges a decoder against a reading of the table's layout
 //! written apart from the decoder's, from the specifications its module
@@ -24,6 +24,7 @@
 
 pub(crate) mod acpi;
 pub(crate) mod dmar;
+pub(crate) mod fadt;
 pub(crate) mod fdt;
 pub(crate) mod spcr;
 
@@ -35,6 +36,7 @@ pub(crate) mod spcr;
 pub fn tables_holds(input: &[u8])
 {
     acpi::acpi_holds(input);
+    fadt::fadt_holds(input);
     dmar::dmar_holds(input);
     spcr::spcr_holds(input);
     fdt::fdt_holds(input);

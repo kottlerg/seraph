@@ -5,21 +5,28 @@
 
 //! The bootloader's reading of the ACPI tables it consumes: the MADT's CPU
 //! entries and RISC-V AIA structures, the RHCT's ISA strings, QEMU's VMGENID
-//! SSDT, the TPM2 table, the SPCR's UART base, and the register windows the
-//! MADT, MCFG, DMAR and TPM2 name for aperture seeding (`crate::seeds`).
+//! SSDT, the FADT's sleep registers with the FACS, the TPM2 table, the SPCR's
+//! UART base, and the register windows the MADT, MCFG, DMAR and TPM2 name for
+//! aperture seeding (`crate::seeds`).
 //!
 //! Every function reads a byte slice the caller bounded: the bootloader makes
 //! a table's slice only after its header's length passed the memory-map check
 //! of [`crate::region`]. The table formats (SDT header, MADT structure walk,
-//! MCFG entries, DMAR structures, SPCR) are `firmware_tables`'; this module
+//! MCFG entries, the FADT, DMAR structures, SPCR) are `firmware_tables`'; this module
 //! holds what the bootloader takes from them. Layouts are the ACPI
 //! Specification 6.5's (§ 5.2.12 MADT, § 5.2.12.18 to 5.2.12.20 the RISC-V
 //! structures), the RHCT's (ACPI 6.6 § 5.2.37), the TCG ACPI Specification's
 //! (TPM2) and QEMU's (VMGENID).
 
-use boot_protocol::{AplicDomain, AplicDomains, ImsicLayout};
+use boot_protocol::{
+    AplicDomain, AplicDomains, FACS_BYTES, ImsicLayout, SLEEP_KIND_FIXED, SLEEP_KIND_REDUCED,
+    SleepRegisters,
+};
 use firmware_tables::acpi::{SDT_HDR_LEN, madt_structures, sdt_oem_table_id};
 use firmware_tables::bytes::{read_u8, read_u16, read_u32, read_u64};
+use firmware_tables::fadt::{
+    FixedRegister, SleepRegister, Space, fadt_facs_phys, fadt_pm1_control, fadt_sleep_register,
+};
 
 use crate::isa::{hart_caps, isa_string_has_ext};
 
@@ -507,6 +514,65 @@ pub fn pick_vmgenid(readings: impl IntoIterator<Item = Option<(u64, bool)>>) -> 
     fallback.unwrap_or(0)
 }
 
+// ── FADT and FACS: the system sleep ──────────────────────────────────────────
+
+/// How the machine enters a system sleep, from the FADT `fadt`: its PM1
+/// control registers on fixed hardware, its `SLEEP_CONTROL_REG` and
+/// `SLEEP_STATUS_REG` on a hardware-reduced platform, and the FACS's address.
+///
+/// The record is whole or [`SleepRegisters::NONE`]: a table that is not a
+/// FADT, a register the kind needs that is absent or malformed
+/// (`firmware_tables::fadt`), or no FACS, leaves no way to sleep. The caller
+/// checks that the FACS is one ([`is_facs`]).
+#[must_use]
+pub fn sleep_registers(fadt: &[u8]) -> SleepRegisters
+{
+    let place = |register: FixedRegister| match register.space
+    {
+        Space::Io => boot_protocol::SleepRegister::io(register.address),
+        Space::Memory => boot_protocol::SleepRegister::memory(register.address),
+    };
+    let record = || {
+        let facs = fadt_facs_phys(fadt)?;
+        if let Some(pm1) = fadt_pm1_control(fadt)
+        {
+            let port = |port: u16| boot_protocol::SleepRegister::io(u64::from(port));
+            return Some(SleepRegisters {
+                kind: SLEEP_KIND_FIXED,
+                control: port(pm1.a),
+                control_b: pm1.b.map_or(boot_protocol::SleepRegister::NONE, port),
+                facs,
+                ..SleepRegisters::NONE
+            });
+        }
+        Some(SleepRegisters {
+            kind: SLEEP_KIND_REDUCED,
+            control: place(fadt_sleep_register(fadt, SleepRegister::Control)?),
+            status: place(fadt_sleep_register(fadt, SleepRegister::Status)?),
+            facs,
+            ..SleepRegisters::NONE
+        })
+    };
+    record().unwrap_or(SleepRegisters::NONE)
+}
+
+/// The bytes of a FACS the bootloader views to judge it ([`is_facs`]):
+/// `boot_protocol::FACS_BYTES`.
+pub const FACS_LEN: usize = 64;
+const _: () = assert!(FACS_LEN as u64 == FACS_BYTES);
+
+/// Whether `bytes`, read at the address the FADT gives for it, are a FACS
+/// (ACPI 6.5 § 5.2.10): its signature, and a length that holds its fields.
+/// The FACS has no checksum, and the kernel writes the address the firmware
+/// resumes at into it.
+#[must_use]
+pub fn is_facs(bytes: &[u8]) -> bool
+{
+    bytes.get(..4) == Some(b"FACS")
+        && bytes.len() >= 8
+        && u64::from(read_u32(bytes, 4)) >= FACS_BYTES
+}
+
 // ── TPM2 ─────────────────────────────────────────────────────────────────────
 
 // TPM2 (TCG ACPI Specification, the TPM 2.0 table), after the SDT header:
@@ -620,6 +686,107 @@ mod tests
     {
         let dmar = sdt(*b"DMAR", &[&[0u8; 12][..], entry].concat());
         dmar_register_windows(&dmar).collect()
+    }
+
+    /// The checked-in FADT `name` of the `boot-firmware` fuzz target: QEMU's.
+    fn fadt_seed(name: &str) -> Vec<u8>
+    {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/boot-firmware/seeds");
+        std::fs::read(root.join(name)).unwrap()
+    }
+
+    // Defect caught: a sleep register handed to the kernel from the wrong
+    // field, or without the second register the platform has.
+    #[test]
+    fn a_fixed_hardware_fadt_gives_its_pm1_registers_and_facs()
+    {
+        let q35 = fadt_seed("fadt-q35");
+        let expected = SleepRegisters {
+            kind: SLEEP_KIND_FIXED,
+            control: boot_protocol::SleepRegister::io(0x604),
+            facs: 0x7FFE_0000,
+            ..SleepRegisters::NONE
+        };
+        assert_eq!(sleep_registers(&q35), expected);
+        let mut two = q35;
+        two[68..72].copy_from_slice(&0x704u32.to_le_bytes());
+        assert_eq!(
+            sleep_registers(&two),
+            SleepRegisters {
+                control_b: boot_protocol::SleepRegister::io(0x704),
+                ..expected
+            }
+        );
+    }
+
+    #[test]
+    fn a_hardware_reduced_fadt_gives_its_sleep_registers_and_facs()
+    {
+        let mut t = fadt_seed("fadt-hardware-reduced");
+        // The seed names no FACS, so it gives no record.
+        assert_eq!(sleep_registers(&t), SleepRegisters::NONE);
+        t[132..140].copy_from_slice(&0x7FFE_0000u64.to_le_bytes());
+        let record = sleep_registers(&t);
+        let place = |register| match fadt_sleep_register(&t, register).unwrap()
+        {
+            FixedRegister {
+                space: Space::Io,
+                address,
+            } => boot_protocol::SleepRegister::io(address),
+            FixedRegister { address, .. } => boot_protocol::SleepRegister::memory(address),
+        };
+        assert_eq!(
+            record,
+            SleepRegisters {
+                kind: SLEEP_KIND_REDUCED,
+                control: place(SleepRegister::Control),
+                status: place(SleepRegister::Status),
+                facs: 0x7FFE_0000,
+                ..SleepRegisters::NONE
+            }
+        );
+    }
+
+    // Defect caught: a record that lacks a register or the FACS, which the
+    // kernel would enter a sleep through that it cannot leave.
+    #[test]
+    fn a_fadt_that_lacks_a_register_or_the_facs_gives_no_record()
+    {
+        let q35 = fadt_seed("fadt-q35");
+        let none = |t: &[u8]| assert_eq!(sleep_registers(t), SleepRegisters::NONE);
+        let mut t = q35.clone();
+        t[36..40].fill(0);
+        t[132..140].fill(0);
+        none(&t);
+        let mut t = q35.clone();
+        t[64..68].fill(0);
+        none(&t);
+        let mut t = q35.clone();
+        t[68..72].copy_from_slice(&0x1_0000u32.to_le_bytes());
+        none(&t);
+        none(&q35[..40]);
+        none(b"FACP");
+        none(&[]);
+        let mut t = fadt_seed("fadt-hardware-reduced");
+        t[132..140].copy_from_slice(&0x7FFE_0000u64.to_le_bytes());
+        assert!(sleep_registers(&t).is_present());
+        t[256..268].fill(0);
+        none(&t);
+    }
+
+    #[test]
+    fn a_facs_is_known_by_its_signature_and_length()
+    {
+        let mut facs = [0u8; 64];
+        facs[..4].copy_from_slice(b"FACS");
+        facs[4..8].copy_from_slice(&64u32.to_le_bytes());
+        assert!(is_facs(&facs));
+        assert!(!is_facs(&facs[..7]));
+        facs[4] = 63;
+        assert!(!is_facs(&facs));
+        facs[..8].copy_from_slice(b"FACP\x40\0\0\0");
+        assert!(!is_facs(&facs));
     }
 
     #[test]
@@ -1314,6 +1481,20 @@ mod proofs
         kani::assume(len <= bytes.len());
         let platform = kani::any::<bool>().then(|| (kani::any(), kani::any()));
         property::tpm2_holds(&bytes[..len], platform);
+    }
+
+    /// Every FADT of at most 272 bytes gives its sleep record, and every such
+    /// table is judged as a FACS: 268 bytes hold the table through
+    /// `SLEEP_STATUS_REG`, the last field the record takes. The loop is the
+    /// signature's compare.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_fadt_gives_its_sleep_record()
+    {
+        let bytes: [u8; 272] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        property::sleep_holds(&bytes[..len]);
     }
 
     /// Every SPCR of at most 88 bytes gives its MMIO base: 80 bytes hold the

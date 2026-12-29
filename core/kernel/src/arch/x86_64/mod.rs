@@ -23,6 +23,7 @@ pub mod platform;
 pub mod pmu;
 pub mod remap;
 pub mod shadow_stack;
+pub mod sleep;
 pub mod speculation;
 pub mod syscall;
 pub mod timer;

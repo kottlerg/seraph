@@ -1646,9 +1646,11 @@ mod proofs
 
     /// Every builder the walk can end on holds the finish's contract, its class
     /// none, each kept one, or one that is not kept. The loops walk the kept
-    /// classes and compare a name of at most 5 bytes, each at most 6 steps.
+    /// classes, compare a class with one of them, and compare the finished
+    /// declaration with the builder's: its match slots, 16, and each of its
+    /// texts by its whole buffer, 32 bytes, the most steps of any.
     #[kani::proof]
-    #[kani::unwind(7)]
+    #[kani::unwind(33)]
     fn every_builder_finishes_as_its_state_says()
     {
         const CLASSES: [Option<ClassName>; 5] = [

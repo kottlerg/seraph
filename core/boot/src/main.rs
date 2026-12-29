@@ -52,7 +52,7 @@ use crate::uefi::{
     exit_boot_services, file_read, file_size, free_pages, get_loaded_image, get_memory_map,
     open_esp_volume, open_file, query_gop,
 };
-use boot_firmware::acpi::vmgenid_guid;
+use boot_firmware::acpi::{FACS_LEN, is_facs, sleep_registers, vmgenid_guid};
 use boot_firmware::cpus::{cpu_id_capacity, place_cpu_ids};
 use boot_firmware::dtb::Tree;
 use boot_firmware::numa::{Built, Refusal};
@@ -61,7 +61,8 @@ use boot_protocol::{
     BOOT_MODULE_NAME_LEN, BOOT_PROTOCOL_VERSION, BootDevice, BootInfo, BootModule, FramebufferInfo,
     InitImage, KernelMmio, MAX_CPUS, MAX_NUMA_NODES, MAX_NUMA_RANGES, MAX_RECLAIM_RANGES,
     MemoryMapEntry, MemoryMapSlice, MmioAperture, MmioApertureSlice, ModuleSlice, NumaInfo,
-    NumaRange, PstoreRegion, ReclaimRange, ReclaimSlice, TRUST_STORE_MODULE, bundle,
+    NumaRange, PstoreRegion, ReclaimRange, ReclaimSlice, SleepRegisters, TRUST_STORE_MODULE,
+    bundle,
 };
 use objsig::Role;
 use objsig::index::{Index, Names};
@@ -3380,8 +3381,8 @@ unsafe fn step9_populate_boot_info(
     // state whether a zero field falls back to a kernel compiled-in constant
     // or is fatal at the consuming subsystem's initialization.
     // The entry map bounds these reads as it bounded the count pass ahead of
-    // step 6, so both passes see the same tables; its last reader is the
-    // VMGENID scan below, ahead of its retirement.
+    // step 6, so both passes see the same tables; its last reader is the read
+    // of the sleep registers below, ahead of its retirement.
     let tables = snapshot.map();
     let mut kernel_mmio = KernelMmio::zero();
     // SAFETY: the tables are identity-mapped and nothing writes them.
@@ -3507,10 +3508,13 @@ unsafe fn step9_populate_boot_info(
     // VMGENID GUID address: QEMU-specific SSDT scan (no AML evaluation: the
     // bootloader runs before acpid, the userspace service that evaluates AML).
     // Zero when absent; the kernel then has no snapshot-detection channel.
-    // The entry map's last reader.
     // SAFETY: the tables are identity-mapped and nothing writes them.
-    let vmgenid_paddr = unsafe { Acpi::new(tables, firm.acpi_rsdp) }
+    let acpi = unsafe { Acpi::new(tables, firm.acpi_rsdp) };
+    let vmgenid_paddr = acpi
+        .as_ref()
         .map_or(0, |acpi| vmgenid_guid(acpi.tables(&[*b"SSDT"])));
+    // SAFETY: as above. The entry map's last reader.
+    let sleep = unsafe { read_sleep_registers(tables, acpi.as_ref()) };
     // The entry map is dead: zeroed, so the firmware's map does not reach the
     // memory the kernel hands out, and recorded for reclaim below.
     // SAFETY: before the handoff its buffer is still identity-mapped and
@@ -3766,6 +3770,7 @@ unsafe fn step9_populate_boot_info(
                 boot_device: *boot_device,
                 pstore,
                 numa: cpus.numa,
+                sleep,
             },
         );
     }
@@ -3806,6 +3811,43 @@ fn framebuffer_aperture(framebuffer: &FramebufferInfo) -> Option<MmioAperture>
         phys_base: base_aligned,
         size: end_aligned.checked_sub(base_aligned)?,
     })
+}
+
+/// How the machine enters a system sleep, from the FADT among `acpi`'s
+/// tables: a record only when the FADT names every register it needs and the
+/// FACS it names is one, in memory the map gives to firmware data. One line
+/// says which.
+///
+/// # Safety
+/// As [`TableMap::view`].
+unsafe fn read_sleep_registers(tables: TableMap<'_>, acpi: Option<&Acpi<'_, '_>>)
+-> SleepRegisters
+{
+    let record = acpi
+        .and_then(|acpi| acpi.table(*b"FACP"))
+        .map_or(SleepRegisters::NONE, sleep_registers);
+    if !record.is_present()
+    {
+        bprintln!("[--------] boot: sleep registers: none named by the firmware");
+        return SleepRegisters::NONE;
+    }
+    // SAFETY: caller contract.
+    let facs = unsafe { tables.view(&"FACS", record.facs, FACS_LEN) };
+    if !facs.is_some_and(is_facs)
+    {
+        bprintln!(
+            "[--------] boot: sleep registers: dropped, no FACS at {:#x}",
+            record.facs
+        );
+        return SleepRegisters::NONE;
+    }
+    bprintln!(
+        "[--------] boot: sleep registers: kind={} control={:#x} facs={:#x}",
+        record.kind,
+        record.control.address,
+        record.facs
+    );
+    record
 }
 
 /// Append `range` to `ranges[..*len]`, skipping an empty range.

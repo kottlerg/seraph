@@ -2410,10 +2410,10 @@ fn populate_cspace(
     // The cap's backing region covers the page (aligned base, 4 KiB size),
     // but the descriptor's `aux0` carries the exact RSDP physical address
     // so userspace knows where inside the page to start reading.
-    let acpi_rsdp_memory_slot: u32 = if info.acpi_rsdp != 0
+    let acpi_rsdp_memory_slot: u32 = if let Some((page_base, page_size)) =
+        crate::platform::rsdp_page(info.acpi_rsdp)
     {
-        let page_base = info.acpi_rsdp & !0xFFF;
-        let ptr = mint_phase7_body(unowned_memory(page_base, 0x1000));
+        let ptr = mint_phase7_body(unowned_memory(page_base, page_size));
         let slot = insert_or_fatal(
             cspace,
             MemRights::MAP,
@@ -2521,8 +2521,8 @@ fn populate_cspace(
         );
     }
 
-    // RISC-V: one SbiControl capability — the root forwarding authority. It
-    // carries every sanctioned SBI right; init attenuates per-consumer copies
+    // RISC-V: one SbiControl capability — the root authority over forwarded SBI
+    // calls and over the system sleep. It carries every sanctioned SBI right; init attenuates per-consumer copies
     // (devmgr serves pwrmgr a `SBI_RESET`-only derivative).
     let sbi_control_slot = if crate::arch::current::HAS_SBI
     {
@@ -2531,7 +2531,7 @@ fn populate_cspace(
         });
         let slot = insert_or_fatal(
             cspace,
-            SbiRights::RESET | SbiRights::BASE,
+            SbiRights::RESET | SbiRights::SUSPEND | SbiRights::BASE,
             ptr,
             "cannot allocate SbiControl capability",
         );

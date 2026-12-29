@@ -9,8 +9,8 @@
 //!
 //! Operates on byte-slice views of ACPI tables; the caller maps the tables
 //! into its address space first. No alloc. What a table's fields mean to a
-//! consumer (the FADT, the interrupt routing the MADT's structures give) is
-//! the consumer's.
+//! consumer (the interrupt routing the MADT's structures give) is the
+//! consumer's. The FADT's fields are [`crate::fadt`]'s.
 
 use crate::EcamLocation;
 use crate::bytes::{read_u8, read_u16, read_u32, read_u64};

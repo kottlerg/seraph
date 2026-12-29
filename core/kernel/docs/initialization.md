@@ -568,7 +568,8 @@ and the syscall entry mechanism is installed.
 ## Phase 6: Platform Resource Validation
 
 Validates `mmio_apertures` before Phase 7 mints capabilities from it
-(`kernel_mmio` was captured into the kernel-local cache in Phase 2).
+(`kernel_mmio` was captured into the kernel-local cache in Phase 2), and decides whether the machine
+can sleep.
 
 ```
 1. If mmio_apertures.count == 0: skip aperture validation, proceed with empty set.
@@ -588,6 +589,15 @@ Validates `mmio_apertures` before Phase 7 mints capabilities from it
    - Every other entry is accepted. Nothing is copied: Phase 7 mints from the BootInfo
      list through the same filter (platform::ValidatedApertures), so no aperture count is
      bounded.
+5. arch::current::sleep::init, from BootInfo.sleep:
+   - x86-64: keep the record when SleepRegisters::check passes it, else drop it whole with a
+     warning that names the defect; an absent record logs one line. The check asks for a known
+     kind; for each register the kind needs, aligned to its width and inside its space, and a
+     memory one outside RAM; and for a FACS aligned to 64 bytes, below the highest RAM address,
+     and outside every range Phase 7 mints a capability over (the map's RAM and ACPI regions,
+     the apertures, the RSDP's page and the device tree), since the kernel is to write the
+     address the machine resumes at there.
+   - RISC-V: probe the firmware for SBI System Suspend; the record is not read.
 ```
 
 **Failure mode:** Null `entries` when `count > 0` halts with
@@ -597,7 +607,7 @@ wholly inside Usable/Loaded memory halts with
 entries (malformed, or intersecting RAM): emit a warning and skip; each counts as skipped.
 
 **Completion criterion:** The validated aperture view is available to
-Phase 7.
+Phase 7, and `SYS_SYSTEM_SLEEP` has its platform answer.
 
 ---
 

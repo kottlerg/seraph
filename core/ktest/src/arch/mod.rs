@@ -18,6 +18,8 @@
 //! - `io_port_cap`: an `IoPort` capability to bind, where the architecture has
 //!   ports.
 //! - `core_key`: the core the running CPU reports, for `integration::smt_siblings`.
+//! - `sleep`: the authority over the system sleep and whether the machine has
+//!   one, for `unit::system_sleep`.
 //! - `varstore`: where the firmware variable store's flash lies and how it is
 //!   programmed, for `integration::varstore_isolation`.
 //! - `run_unit`, `run_integration`, `run_icount`: architecture-only Tier 1, Tier 2
@@ -39,6 +41,6 @@ pub use current::{
     TRAP_FRAME_BYTES, UNASSIGNED_ACCESS_FAULTS, UNROUTABLE_IRQ_IDS, breakpoint_reported_ip,
     callee_saved, code_stub, core_key, entry_stack_pointer, fpu, fresh_range_root,
     illegal_instruction, init_io_ports, io_port_cap, msi_message_plausible, run_icount,
-    run_integration, run_unit, serial, shutdown, software_breakpoint, user_controls, varstore,
-    yield_reporting_ip,
+    run_integration, run_unit, serial, shutdown, sleep, software_breakpoint, user_controls,
+    varstore, yield_reporting_ip,
 };

@@ -589,7 +589,7 @@ recorded handle and domain ID, `MAP_RESERVED` for each reserved range, `MAP_MSI`
 file it reaches (riscv64), and `MAP_HELD` for each mapping it may reach, standing or with its unmap
 in flight, which names the mapping by the physical base and length devmgr recorded when it held the
 frames, with no cap, since the driver that lent the frames may have revoked its cap, which withdraws
-no mapping; the instance takes it only between its adoption of the units and its commit. On VT-d,
+no mapping; an instance takes it only in such a replay, until its commit. On VT-d,
 `REMAP_SETUP` on the kept table, then `REMAP_SET` for each entry set. `COMMIT` then copies each
 staged root entry into the anchor, one aligned 64-bit store per entry wherever the old entry matches
 devmgr's records, so a function sees either its old or its new context, both of which translate as
@@ -623,11 +623,26 @@ unit flagged to be rebuilt (`FLAG_REBUILD`): the instance clears the kept anchor
 translation the firmware left on, sets the unit up as at boot, and takes devmgr's records as a
 restarted instance does, `MAP_HELD` until its `COMMIT` included. A list in which one unit is to be
 rebuilt and another not is refused. The first attempt is charged to no budget, each later one to the
-driver's. An attempt whose instance fails its own setup leaves translation off. One that fails once
-its instance was ready, in the replay or at the `COMMIT`, leaves the units translating through that
-instance's tables, so its hold is kept, as a restart's is, until a later instance commits. When no
-attempt succeeds devmgr fails the driver closed, and gives no function that was confined its bus
-mastering back.
+driver's. An attempt whose instance fails to set the units up anew leaves translation off. One that
+fails once its instance was ready, in the replay or at the `COMMIT`, leaves the units translating
+through that instance's tables, so its hold is kept, as a restart's is, until a later instance
+commits.
+
+The steps after the wake also run on a machine that did not sleep: devmgr takes them itself when the
+phase's owner goes away once every function is quiet. Setting a unit up anew there would take the
+route of every interrupt away until its remapping entry is set again, and an edge-triggered one
+raised meanwhile would be lost. So the VT-d driver reads its units first, and when every one still
+translates from its anchor and remaps interrupts, it adopts them as a restarted instance does, and
+no entry in use changes. The RISC-V driver has no such check: that IOMMU does not remap interrupts,
+so setting it up anew takes the route of no wired line.
+
+devmgr resumes no kept driver and starts no other before this instance has committed, so no driver
+masters the bus or acknowledges a wired interrupt line until then. The driver of a device whose
+domain was not rebuilt is withdrawn before the first is resumed. When no attempt succeeds, devmgr
+gives no function that was confined its bus mastering back. It fails the driver closed, as above,
+or, where interrupt remapping is on, withdraws nothing and answers the phase's step with
+`NO_INTERRUPT_ROUTE`, since no interrupt has a route any more. What decides is
+`firmware::iommu_restart::after_sleep`.
 
 devmgr deletes a dead instance's endpoint and event queue once a later instance has committed,
 which ends the thread that answered the endpoint; a thread still holding the endpoint fails its
@@ -807,15 +822,18 @@ a hang. The same read keeps a driver working on a line that delivers nothing at 
 reports a run of `UNDELIVERED_WARN` interrupts it found with no delivery between them through its
 driver, which logs it at WARN (services/drivers/virtio/core/README.md). A device whose driver asks
 for message-signaled vectors gets them in place of its wired line (below); a vector is its device's
-alone, so none of this applies to it. The kernel delivers each routed line to one CPU, chosen when
-the line is routed by taking the CPUs that are online in turn, so the interrupts of several devices
-spread over the CPUs. On x86-64 with interrupt remapping off only CPUs whose APIC id an I/O APIC can
-name (below `0xFF`, the broadcast id) take part; with it on (`SYS_IRQ_REMAP`) only CPUs whose index
-is below 302, and under `IRQ_REMAP_ON` whose APIC id is below `0xFF`. Each x86-64 CPU has its own
-217 device vectors, shared by the routed lines and the message targets on that CPU, and a route or
-mint fails only when no eligible CPU has a free vector; on riscv64 a hart's IMSIC identities, but
-the one the kernel keeps for its IPIs, are shared the same way by routed APLIC sources and message
-targets. The mechanism is specified in
+alone, so none of this applies to it.
+The kernel delivers each routed line to one CPU, chosen when the line is routed: the boot CPU, which
+alone runs when the machine goes to sleep ([power-management.md](power-management.md) § An event
+that arrives before the sleep), or the next online CPU in turn when that cannot take the line. The
+message targets take the CPUs that are online in turn, so the interrupts of devices that use
+messages spread over the CPUs. On x86-64 with interrupt remapping off only CPUs whose APIC id an I/O
+APIC can name (below `0xFF`, the broadcast id) take part; with it on (`SYS_IRQ_REMAP`) only CPUs
+whose index is below 302, and under `IRQ_REMAP_ON` whose APIC id is below `0xFF`. Each x86-64 CPU
+has its own 217 device vectors, shared by the routed lines and the message targets on that CPU, and
+a route or mint fails only when no eligible CPU has a free vector; on riscv64 a hart's IMSIC
+identities, but the one the kernel keeps for its IPIs, are shared the same way by routed APLIC
+sources and message targets. The mechanism is specified in
 [core/kernel/docs/arch-interface.md](../core/kernel/docs/arch-interface.md) § `interrupts`.
 
 ### Message-Signaled Interrupts

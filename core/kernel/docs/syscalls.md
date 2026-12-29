@@ -286,12 +286,12 @@ reclaimed for a new one, but a number in active use is never reassigned.
 36  SYS_CAP_INFO                    82  SYS_PMU_BIND
 37  SYS_THREAD_SET_PRIORITY         83  SYS_MEMORY_WRITE
 38  SYS_THREAD_SET_AFFINITY         84  SYS_MEMORY_COPY
-39  SYS_THREAD_READ_REGS
+39  SYS_THREAD_READ_REGS            85  SYS_SYSTEM_SLEEP
 ```
 
-**Implementation status.** Each of the 65 numbers above has a handler. The vacant numbers below
+**Implementation status.** Each of the 66 numbers above has a handler. The vacant numbers below
 the bound (9, 11, 12, 13, 20, 23, 24, 41, 42, 45, 48, 49, 51, 52, 53, 57, 59, 68, 70 and 80) and
-every number at or past `SYSCALL_NR_BOUND` (85) return `UnknownSyscall`.
+every number at or past `SYSCALL_NR_BOUND` (86) return `UnknownSyscall`.
 
 The set holds one call per mechanism. Calls are one when they share their checks and their kernel
 path, and apart when one number would only move a branch into the kernel, or when the difference is
@@ -3268,16 +3268,16 @@ Route a wired interrupt line at its controller, and hold the route through the c
 
 **Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
 
-A line not routed is routed in `mode`, masked, to one CPU, the next in turn that the kernel's
-current formats can name and that has a free slot ([arch-interface.md](arch-interface.md)
-§ `interrupts`). On x86-64 the line's GSI is given a device IDT vector of that CPU and its I/O
-APIC redirection entry is programmed: with interrupt remapping off (§ `SYS_IRQ_REMAP`) in the
-compatibility format, naming the CPU's APIC id; with it on in the remappable format, naming the
-handle of the vector's remapping entry (`CAP_INFO_IRQ_REMAP_ENTRY`; handle bits 14:0 in entry
-bits 63:49, the format bit 48, handle bit 15 in bit 11, and the vector kept in bits 7:0, which an
-I/O APIC matches against an EOI). On RISC-V the interrupt id's APLIC source is given a target
-hart and an interrupt identity in that hart's supervisor-level IMSIC file. `irq_cap`'s own object
-becomes the route's holder.
+A line not routed is routed in `mode`, masked, to one CPU: the boot CPU, or, when the kernel's
+current formats cannot name it or it has no free slot, the next CPU in turn that takes the line
+([arch-interface.md](arch-interface.md) § `interrupts`). On x86-64 the line's GSI is given a device
+IDT vector of that CPU and its I/O APIC redirection entry is programmed: with interrupt remapping
+off (§ `SYS_IRQ_REMAP`) in the compatibility format, naming the CPU's APIC id; with it on in the
+remappable format, naming the handle of the vector's remapping entry (`CAP_INFO_IRQ_REMAP_ENTRY`;
+handle bits 14:0 in entry bits 63:49, the format bit 48, handle bit 15 in bit 11, and the vector
+kept in bits 7:0, which an I/O APIC matches against an EOI). On RISC-V the interrupt id's APLIC
+source is given a target hart and an interrupt identity in that hart's supervisor-level IMSIC file.
+`irq_cap`'s own object becomes the route's holder.
 
 A line already routed in `mode` gains the object as a further holder; through an object that holds
 the route already the call changes nothing. The route, and so the line's CPU, slot and mode, lasts
@@ -3888,6 +3888,60 @@ call's extension.
 
 ---
 
+### `SYS_SYSTEM_SLEEP` (85)
+
+Put the machine to sleep, ACPI S3 on x86-64 and SBI System Suspend on riscv64
+([power-management.md](../../../docs/power-management.md) § The Sleep Entry).
+
+**Implementation status.** The call makes every check below and then returns `NotSupported` in place
+of the sleep: neither architecture has a resume path yet
+([#1934](https://github.com/kottlerg/seraph/issues/1934) on x86-64,
+[#1933](https://github.com/kottlerg/seraph/issues/1933) on riscv64).
+
+**Arguments:**
+
+| # | Name | Description |
+|---|---|---|
+| 0 | `authority` | x86-64: an `IoPort` capability with `Use`, or an `Mmio` capability with `Map` and `Write`, whose range covers the whole sleep control register. riscv64: an `SbiControl` capability with `Suspend` |
+| 1 | `operand` | x86-64: `SLP_TYPa` in bits 0 to 2 and `SLP_TYPb` in bits 8 to 10, the values of the state's `\_Sx_` object, every other bit 0 (`sleep_operand` and `sleep_types` in `abi/syscall`). riscv64: 0 |
+| 2 to 5 | | 0 |
+
+**Return:** `rax`/`a0`: 0 after a wake; `SyscallError` when the machine did not sleep.
+
+The sleep control register is `PM1a_CNT_BLK`, two ports, on ACPI fixed hardware, and
+`SLEEP_CONTROL_REG`, one port or one byte of memory, on hardware-reduced ACPI. The kernel takes its
+address, and those of the registers written or read beside it, from `BootInfo.sleep`
+([initialization.md](initialization.md) § Phase 6). No capability over `PM1b_CNT_BLK` is asked for:
+a sleep needs both writes, and the caller names the second only by its type. On riscv64 the kernel
+names SUSP's one standard sleep type itself.
+
+No argument names an address or a register, so no caller chooses where the machine resumes.
+
+The checks are made in this order, and the first that fails gives the error:
+
+1. The operand is well formed and arguments 2 to 5 are 0, else `InvalidArgument`.
+2. `authority` names a capability of an accepted type (else `InvalidCapability`) with the type's
+   rights (else `InsufficientRights`). A caller this refuses learns nothing of the platform. On
+   x86-64 the capability's range is not judged here, so the holder of one over other ports or
+   another aperture learns from check 3 whether the platform can sleep, and nothing past check 4.
+3. The platform can sleep, else `NotSupported`: on x86-64 the kernel accepted the handover's sleep
+   registers, on riscv64 the firmware offered SUSP when probed at boot.
+4. On x86-64 the capability's range covers the whole sleep control register, in its space, else
+   `InsufficientRights`.
+5. Every wired line with a binding is delivered to the boot CPU, else `NotSupported`. A line is
+   placed on another only when the boot CPU cannot take it (§ `SYS_IRQ_ROUTE`).
+6. Last, both conditions of the lines in one hold of the routing lock: check 5 again, and no
+   binding of a line owes an acknowledgement, else `Interrupted`. A binding owes one from its
+   creation and from each delivery until its `SYS_IRQ_ACK`. A message-signaled target owes
+   nothing.
+
+**Capability requirement:** as argument 0.
+
+**Errors:** `InvalidArgument`, `InvalidCapability`, `InsufficientRights`, `NotSupported`,
+`Interrupted`, each as the list above gives it.
+
+---
+
 ### `SYS_GETRANDOM` (55)
 
 Fill a user buffer with CSPRNG-quality random bytes drawn from the kernel
@@ -4245,7 +4299,7 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
 | `KLOG_READ_MAX` | 16384 | Most bytes one `SYS_KERNEL_LOG_READ` writes |
 | `KLOG_STALL_MS` | 1000 | Milliseconds an attached kernel log reader may leave a record unread, measured from its append or from the reader's last read of a new record when that came later, before the kernel writes its lines directly |
 | `PMU_CONFIGURE_MAX` | 8 | Most events one `SYS_PMU_CONFIGURE` takes |
-| `BOOT_PROTOCOL_VERSION` | 32 | Expected version in `BootInfo.version` |
+| `BOOT_PROTOCOL_VERSION` | 34 | Expected version in `BootInfo.version` |
 
 The values are those of the [`abi/syscall`](../../../abi/syscall/src/lib.rs) and
 [`abi/boot-protocol`](../../../abi/boot-protocol/src/lib.rs) crates, which are the

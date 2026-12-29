@@ -770,7 +770,9 @@ pub unsafe fn check_ap_vlenb() {}
 ///
 /// A whole-register store ignores `vl` and `vtype` but starts at the byte
 /// `vstart` names (V specification 1.0, sections 3.7 and 7.9), so `vstart` is
-/// cleared before the first.
+/// cleared before the first. It is written back after the last: the registers
+/// stay this thread's (`fpu_owner`), and a switch-in that keeps them loads
+/// nothing.
 ///
 /// # Safety
 /// Must execute in supervisor mode. `sstatus.VS` must be non-Off. `area`
@@ -784,8 +786,8 @@ unsafe fn save_v_to(area: *mut u8)
         core::arch::asm!(
             ".option push",
             ".option arch, +v",
-            "csrrw {tmp}, vstart, zero",
-            "sd {tmp}, {vstart}({a})",
+            "csrrw {start}, vstart, zero",
+            "sd {start}, {vstart}({a})",
             "csrr {tmp}, vl",
             "sd {tmp}, {vl}({a})",
             "csrr {tmp}, vtype",
@@ -802,6 +804,7 @@ unsafe fn save_v_to(area: *mut u8)
             "vs8r.v v16, ({p})",
             "add {p}, {p}, {stride}",
             "vs8r.v v24, ({p})",
+            "csrw vstart, {start}",
             ".option pop",
             a = in(reg) area,
             off = const V_REGS_OFFSET,
@@ -809,6 +812,7 @@ unsafe fn save_v_to(area: *mut u8)
             vl = const syscall::EXT_REGS_RISCV64_VL_OFFSET,
             vtype = const syscall::EXT_REGS_RISCV64_VTYPE_OFFSET,
             vcsr = const syscall::EXT_REGS_RISCV64_VCSR_OFFSET,
+            start = out(reg) _,
             tmp = out(reg) _,
             p = out(reg) _,
             stride = out(reg) _,

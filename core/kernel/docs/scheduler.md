@@ -678,7 +678,7 @@ kernel threads included, touches those registers; a build whose target enables t
 - On switch-out of a user thread, the arch `fpu::switch_out_save` saves the live registers
   into its area: on x86-64 with `XSAVE` when this CPU's `fpu_owner` names the thread, on
   RISC-V the F/D and V files whose `sstatus.FS`/`VS` is Dirty. `fpu_owner` keeps naming the
-  thread.
+  thread, so the save leaves the registers as it found them.
 - On switch-in, after the Acquire of the thread's `context_saved`, the arch
   `fpu::switch_in_restore` loads the thread's area unless this CPU's `fpu_owner` names the
   thread and the thread's `fpu_cpu` names this CPU: the two then still name each other, and the
@@ -696,7 +696,7 @@ kernel threads included, touches those registers; a build whose target enables t
   ([transient-execution.md](transient-execution.md) § Excluded classes).
 - On RISC-V the whole-register vector stores and loads start at the byte `vstart` names, which
   user code can write and which stays in the hart across a switch. The save and the load each
-  clear it before their first transfer.
+  clear it before their first transfer, and leave it at the thread's own value.
 
 Kernel threads and idle have no area: their switches save and load nothing and leave
 `fpu_owner` as it is.

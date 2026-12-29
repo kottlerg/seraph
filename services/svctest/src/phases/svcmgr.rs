@@ -1372,8 +1372,9 @@ const PUBLIC_NAMES: &[&[u8]] = &[
     ipc::published_names::CRASHD_DENY,
 ];
 
-/// The names the staged recipes provide seed-only, read with svcmgr's parser
-/// from the directory svcmgr launches from.
+/// The names the staged recipes provide seed-only, each recipe's body, its
+/// signature trailer aside, read with svcmgr's parser from the directory svcmgr
+/// launches from.
 fn provided_seed_only() -> Vec<String>
 {
     let phase = "svcmgr_seed_only_names_refused";
@@ -1391,9 +1392,14 @@ fn provided_seed_only() -> Vec<String>
             continue;
         };
         let path = format!("{dir}/{file}");
-        let body = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{phase}: reading {path}: {e:?}"));
-        let recipe = svcmgr_defs::parse::parse(stem, &body)
+        let signed =
+            std::fs::read(&path).unwrap_or_else(|e| panic!("{phase}: reading {path}: {e:?}"));
+        let body = objsig::split(&signed)
+            .unwrap_or_else(|e| panic!("{phase}: {path} has no signature trailer: {e:?}"))
+            .body();
+        let body = std::str::from_utf8(body)
+            .unwrap_or_else(|e| panic!("{phase}: {path} is not UTF-8: {e}"));
+        let recipe = svcmgr_defs::parse::parse(stem, body)
             .unwrap_or_else(|e| panic!("{phase}: svcmgr's parser refuses {path}: {e}"));
         names.extend(
             recipe

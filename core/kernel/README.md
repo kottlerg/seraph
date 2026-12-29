@@ -92,6 +92,7 @@ core/kernel/
 │   │   ├── direct_map.rs       # Lock-free edits of single direct-map pages; the 2 MiB split
 │   │   ├── frame_map.rs        # Per-frame user-mapping counts (the retype/map boundary)
 │   │   ├── icache.rs           # Instruction-fetch sync for user code written through data paths
+│   │   ├── page_table.rs       # The page-table algorithm, over an entry format
 │   │   ├── paging.rs           # Phase 3 kernel page tables and the direct physical map
 │   │   ├── address_space.rs    # Virtual address space objects and lifecycle
 │   │   ├── init.rs             # Boot memory-map parsing; seeds the buddy allocator

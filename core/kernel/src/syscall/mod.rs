@@ -486,7 +486,8 @@ unsafe fn deliver_copy_fault(tf: UserFrame, fault: UserCopyFault) -> SyscallExit
         UserAccess::Load
     }
     .fault_access_bit();
-    // SAFETY: kernel mode in the faulting thread's context, its tables active.
+    // SAFETY: kernel mode in the faulting thread's context, its tables active
+    // and interrupts off, as syscall entry left them.
     if unsafe { crate::arch::current::paging::copy_fault_present(fault.va) }
     {
         access |= syscall::FAULT_ACCESS_PRESENT;

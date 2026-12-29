@@ -269,9 +269,9 @@ pub enum Do
     // ── The switch ──
     Schedule(Switch, Option<T>),
     LinkPassed(T),
-    /// Release the pin of a thread that ended before its wake, as the last
-    /// touch, after its lock.
-    UnpinEnded(T),
+    /// Let the lock of a thread go that ended before its wake, and then set its
+    /// phase to idle.
+    LastTouch(T),
     Dispatch(Flip),
     SwitchIn(T),
     Publish(T),
@@ -320,7 +320,7 @@ impl Do
                 | Self::PostLate(..)
                 | Self::Meet
                 | Self::Wake(..)
-                | Self::UnpinEnded(_)
+                | Self::LastTouch(_)
                 | Self::Bind(..)
                 | Self::CommitCall(_)
                 | Self::HandOver(_)
@@ -418,6 +418,18 @@ impl core::fmt::Debug for Todo
     }
 }
 
+/// Where the wait of a thread stands: with a claim by the word, a part of the
+/// word.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Phase
+{
+    /// It has none, or its last is over and nobody owes it a wake.
+    Idle,
+    Waiting,
+    /// One event has ended it, and still owes the thread its wake.
+    Ended,
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "marks of the protocol that change apart from each other"
@@ -442,14 +454,14 @@ pub struct Thread
     /// A wake found it running.
     pub pending: bool,
     pub upcall: bool,
-    /// A claimant has still to wake it: it is not freed.
-    pub pinned: bool,
+    /// A server has it in hand, or on its reply link: it is not freed (a claim
+    /// by the queue).
+    pinned: bool,
     /// Timers have still to finish with it: it is not freed.
     expiring: u8,
     /// The caller that waits for its reply.
     pub owes: Option<T>,
-    /// Its wait has ended, by an event that no other shares.
-    claimed: bool,
+    phase: Phase,
     told: Option<Told>,
     /// The label of the call it received last.
     answer: Option<u16>,
@@ -619,6 +631,14 @@ pub enum Rule
     /// Who frees a thread waits for the wake that the event which ended its
     /// wait still owes it.
     AwaitWake,
+    /// An event sets the phase of a thread that can run on to idle in the hold
+    /// that lets it, and not after that.
+    IdleInHold,
+    /// A thread passed to a switch keeps its phase until the switch, or the
+    /// link in its place.
+    PinToSwitch,
+    /// The phase of a thread that has ended goes as the last touch of it.
+    TouchLast,
     /// A CPU is taken from a thread only between two of its calls, or once it
     /// has committed a wait and owes no other thread a step.
     StayOn,
@@ -764,6 +784,13 @@ struct Taking<'a>
 
 impl Thread
 {
+    /// Whether an event, or the server that has it in hand, still touches it:
+    /// it is not freed.
+    pub fn is_pinned(&self) -> bool
+    {
+        self.phase == Phase::Ended || self.pinned
+    }
+
     /// How many acts have ended, and how the last one did.
     pub fn told_last(&self) -> (u8, Option<Told>)
     {
@@ -821,7 +848,7 @@ impl Model
                     pinned: false,
                     expiring: 0,
                     owes: None,
-                    claimed: false,
+                    phase: Phase::Idle,
                     told: None,
                     answer: None,
                     hold: Hold::Free,
@@ -969,7 +996,7 @@ impl Model
             if let Some(queue) = th.linked
                 && !(th.run == Run::Blocked && th.wait == Wait::At(queue)
                     || parks
-                    || self.by_word() && th.claimed && !quits)
+                    || self.by_word() && th.phase != Phase::Waiting && !quits)
             {
                 return Err(Broken::StaleLink);
             }
@@ -999,7 +1026,7 @@ impl Model
         let linked = |queue| {
             s.threads
                 .iter()
-                .any(|th| th.linked == Some(queue) && !th.claimed)
+                .any(|th| th.linked == Some(queue) && th.phase == Phase::Waiting)
         };
         for (at, th) in s.threads.iter().enumerate()
         {
@@ -1028,15 +1055,10 @@ impl Model
             {
                 return Err(Broken::Missed);
             }
-            let (kept, free) = if self.by_word()
-            {
-                (th.bound, th.pinned)
-            }
-            else
-            {
-                (th.pinned, th.bound)
-            };
-            if th.expiring != 0 || free || kept != matches!(th.wait, Wait::Reply(_))
+            let held = if self.by_word() { th.bound } else { th.pinned };
+            if th.expiring != 0
+                || th.phase != Phase::Waiting
+                || held != matches!(th.wait, Wait::Reply(_))
             {
                 return Err(Broken::Stuck);
             }
@@ -1148,7 +1170,7 @@ impl State
                 On::Endpoint => self
                     .threads
                     .iter()
-                    .any(|th| th.linked == Some(Queue::Send) && !th.claimed),
+                    .any(|th| th.linked == Some(Queue::Send) && th.phase == Phase::Waiting),
             }
     }
 

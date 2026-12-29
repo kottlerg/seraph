@@ -256,20 +256,17 @@ A queue can so hold threads whose wait is over. An event that meets one takes it
 A held thread whose wait timed out runs no step, so it stays linked until an event at the object or
 the object's end takes it off, or until the release. It costs either of them one place in one hold.
 
-**The pin.** The phase `ended` keeps the thread from being freed, from the exchange until something
-else does. So the word takes the place of `wake_in_flight`, and whoever frees the thread still waits
-for the phase to go. The event sets it to idle, and leaves the state of the link as it is. When it
-does so depends on the thread:
+**The pin.** The phase `ended` takes the place of `wake_in_flight`: it keeps the thread from being
+freed (`AwaitWake`), so the event that ended the wait sets it to idle once something else does.
 
 - A thread that has not ended: in the hold of the thread's lock that links it in a run queue, makes
-  it the running thread, or finds it running or stopped. After that hold the thread can be in its
-  next wait, and a store would take that wait's phase away. At a direct switch the hold that makes
-  the thread ready is not yet this one: until the switch, or the link in its place, the thread is in
-  no run queue, and the phase alone keeps it.
-- A thread that has ended: after the hold, as the event's last touch of the thread. No wait can
-  follow, and the thread can be freed at once.
+  it the running thread, or finds it running or stopped (`IdleInHold`). At a direct switch this is
+  the hold of the switch, or of the link in its place, not the one before that reserves the thread
+  (`PinToSwitch`).
+- A thread that has ended: after that hold, as the last touch of it (`TouchLast`).
 
-The exchange of whoever ends the thread owes no wake.
+The event leaves the state of the link as it is. The exchange of whoever ends the thread owes no
+wake, and sets the phase to idle at once.
 
 **The waits that remain.** Three steps wait for another CPU. Each waits for one stretch of its
 kernel code with no switch in it, so neither a low nor a lent priority draws it out:
@@ -312,6 +309,9 @@ Beside them the design needs these rules, and each breaks a guarantee when it is
 | `SpareLeaving`: a thread that is about to leave its queue is left to do so, and the object's end waits for it | It takes the lock of a freed object |
 | `AwaitServer`: a caller goes on only once no server has it in hand | The server reaches a freed caller |
 | `AwaitWake`: whoever frees a thread waits for the wake that the event which ended its wait owes it | The event reaches a freed thread |
+| `IdleInHold`: an event sets the phase of a thread that has not ended to idle in the hold that lets it run on, not later | It sets the word to idle in the thread's next wait, which no event then ends |
+| `PinToSwitch`: a thread reserved for a direct switch keeps its phase until the switch, or the link in its place | The switch goes to a freed thread |
+| `TouchLast`: an event sets the phase of a thread that has ended to idle after it let the thread's lock go | It lets go the lock of a freed thread |
 | `StayOn`: a CPU is taken from a thread only between two of its calls, or at the switch of a wait it has committed, when it owes no other thread a step | Another CPU waits for a thread that does not run |
 | `RereadSet`: an event that goes past waits in a wait set reads the member's link to the set again in each hold | It reaches a freed set |
 | `PastInTurns`: one hold takes a fixed number of threads off | A hold grows with the waits that are over |

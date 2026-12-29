@@ -9,8 +9,8 @@
 use super::super::stand::{Act, On, Only, Told};
 use super::word::ALL;
 use super::{
-    Broken, Do, Mode, Place, Queue, Rule, Run, State, Step, Switch, T, Taken, Taking, Thread, Wait,
-    small,
+    Broken, Do, Mode, Phase, Place, Queue, Rule, Run, State, Step, Switch, T, Taken, Taking,
+    Thread, Wait, small,
 };
 
 impl Taking<'_>
@@ -168,7 +168,7 @@ impl Taking<'_>
             | Do::FreeObject(_) => self.drop_step(step),
             Do::Schedule(..)
             | Do::LinkPassed(_)
-            | Do::UnpinEnded(_)
+            | Do::LastTouch(_)
             | Do::Dispatch(..)
             | Do::SwitchIn(_)
             | Do::Publish(_) => self.switch(step),
@@ -200,12 +200,41 @@ impl Taking<'_>
         {
             return Err(Broken::Freed);
         }
-        if th.claimed
+        if th.phase != Phase::Waiting
         {
             return Err(Broken::TwoEnds);
         }
-        th.claimed = true;
+        th.phase = Phase::Ended;
+        th.pinned = false;
         Ok(())
+    }
+
+    /// The same by the thread itself, or by who ends it: no wake is owed.
+    pub fn claim_unwoken(&mut self, at: T) -> Step
+    {
+        self.claim(at)?;
+        self.th(at).phase = Phase::Idle;
+        Ok(())
+    }
+
+    /// Under the lock of `at`, in the hold that makes it the running thread,
+    /// links it, or finds it running or stopped: its event is done with it. An
+    /// ended thread can be freed at once, so its event has to let the lock go
+    /// first.
+    pub fn settle(&mut self, at: T)
+    {
+        let late = !self.model.keeps(Rule::IdleInHold);
+        let last = self.model.keeps(Rule::TouchLast);
+        let th = self.th(at);
+        let ended = th.run == Run::Exited;
+        if !(if ended { last } else { late })
+        {
+            th.phase = Phase::Idle;
+        }
+        if ended || late
+        {
+            self.then(&[Do::LastTouch(at)]);
+        }
     }
 
     /// The event that ended the wait of `at` leaves its result.
@@ -216,7 +245,7 @@ impl Taking<'_>
         {
             return Err(Broken::Freed);
         }
-        if !th.claimed || th.told.is_some()
+        if th.phase == Phase::Waiting || th.told.is_some()
         {
             return Err(Broken::ForeignResult);
         }
@@ -238,9 +267,7 @@ impl Taking<'_>
         self.claim(at)?;
         self.tell(at, told)?;
         self.drop_deadline(at);
-        let th = self.th(at);
-        th.linked = None;
-        th.pinned = true;
+        self.th(at).linked = None;
         Ok(())
     }
 
@@ -295,14 +322,21 @@ impl Taking<'_>
         Ok(true)
     }
 
-    /// Set the deadline `for_ticks` ticks from now, on this CPU's timer.
-    pub fn arm(&mut self, at: T, for_ticks: u8)
+    /// A wait of `at` begins, in no queue yet, with its deadline `for_ticks`
+    /// ticks from now on this CPU's timer.
+    pub fn arm(&mut self, at: T, for_ticks: u8) -> Step
     {
+        if self.th(at).linked.is_some()
+        {
+            return Err(Broken::StaleLink);
+        }
         let timer = small(self.cpu);
         let now = self.s.cpus[self.cpu].now;
         let th = self.th(at);
+        th.phase = Phase::Waiting;
         th.timer = timer;
         th.deadline = if for_ticks == 0 { 0 } else { now + for_ticks };
+        Ok(())
     }
 
     /// Mark `me` as waiting, under its own lock. An error when a wake or a
@@ -336,7 +370,7 @@ impl Taking<'_>
     /// Link `me` in `queue` and mark it as waiting, under the source's lock.
     pub fn park(&mut self, me: T, queue: Queue, for_ticks: u8) -> Result<bool, Broken>
     {
-        self.arm(me, for_ticks);
+        self.arm(me, for_ticks)?;
         if self.commit(me, Wait::At(queue)).is_ok()
         {
             self.th(me).linked = Some(queue);
@@ -345,7 +379,7 @@ impl Taking<'_>
         else
         {
             self.th(me).deadline = 0;
-            self.claim(me)?;
+            self.claim_unwoken(me)?;
             self.tell(me, Told::Interrupted)?;
             Ok(false)
         }
@@ -450,7 +484,6 @@ impl Taking<'_>
         }
         let th = self.th(me);
         th.told = None;
-        th.claimed = false;
         th.seen = 0;
         let said = Do::Say(Told::Done);
         match act
@@ -557,7 +590,6 @@ impl Taking<'_>
         let fault = self.is_fault(me);
         let th = self.th(me);
         let told = th.told.take().ok_or(Broken::NoResult)?;
-        th.claimed = false;
         if told == Told::Interrupted && fault
         {
             if !redelivers
@@ -700,7 +732,7 @@ impl Taking<'_>
     pub fn sleep(&mut self, for_ticks: u8) -> Step
     {
         let me = self.me();
-        self.arm(me, for_ticks);
+        self.arm(me, for_ticks)?;
         match self.commit(me, Wait::None)
         {
             Ok(()) =>
@@ -711,7 +743,7 @@ impl Taking<'_>
             Err(woken) =>
             {
                 self.th(me).deadline = 0;
-                self.claim(me)?;
+                self.claim_unwoken(me)?;
                 self.tell(me, if woken { Told::Done } else { Told::Interrupted })?;
                 self.then(&[Do::Schedule(Switch::Park, None), Do::Take]);
             }
@@ -732,7 +764,7 @@ impl Taking<'_>
             th.marked = false;
             th.exits = true;
         }
-        if th.run != Run::Exited && !th.claimed
+        if th.run != Run::Exited && th.phase != Phase::Ended
         {
             return Err(Broken::LateWake);
         }
@@ -740,17 +772,16 @@ impl Taking<'_>
         {
             return Err(Broken::LentOut);
         }
-        th.pinned = th.run == Run::Exited;
+        if th.run == Run::Freed
+        {
+            return Err(Broken::Freed);
+        }
+        self.settle(at);
+        let th = self.th(at);
         match th.run
         {
-            Run::Freed => return Err(Broken::Freed),
             Run::Running => th.pending = true,
-            Run::Ready | Run::Stopped => th.wait = Wait::None,
-            Run::Exited =>
-            {
-                th.wait = Wait::None;
-                self.then(&[Do::UnpinEnded(at)]);
-            }
+            Run::Ready | Run::Stopped | Run::Exited | Run::Freed => th.wait = Wait::None,
             Run::Blocked if th.marked =>
             {
                 th.run = Run::Stopped;
@@ -812,7 +843,7 @@ impl Taking<'_>
             {
                 let by_word = self.model.by_word();
                 self.drop_deadline(server);
-                self.arm(me, for_ticks);
+                self.arm(me, for_ticks)?;
                 let th = self.th(me);
                 th.saved = false;
                 th.lent = true;
@@ -847,11 +878,10 @@ impl Taking<'_>
                 if self.th(server).owes == Some(me)
                 {
                     self.th(server).owes = None;
-                    self.claim(me)?;
+                    self.claim_unwoken(me)?;
                     self.tell(me, Told::Interrupted)?;
                     self.drop_deadline(me);
                     let th = self.th(me);
-                    th.pinned = false;
                     th.bound = false;
                     th.lent = false;
                 }
@@ -896,9 +926,7 @@ impl Taking<'_>
         {
             let before = self.s;
             self.claim(server)?;
-            let th = self.th(server);
-            th.linked = None;
-            th.pinned = true;
+            self.th(server).linked = None;
             self.then(&[Do::Bind(server, for_ticks)]);
             self.done();
             self.s = before;
@@ -920,8 +948,13 @@ impl Taking<'_>
             return;
         }
         let here = small(self.cpu);
+        let pins = self.model.keeps(Rule::PinToSwitch);
         self.either(|s| {
             let th = s.th(to);
+            if !pins
+            {
+                th.phase = Phase::Idle;
+            }
             th.run = Run::Ready;
             th.wait = Wait::None;
             th.pending = false;
@@ -984,7 +1017,7 @@ impl Taking<'_>
                 if self.th(me).linked.take().is_some()
                 {
                     self.drop_deadline(me);
-                    self.claim(me)?;
+                    self.claim_unwoken(me)?;
                     self.tell(me, Told::Interrupted)?;
                     self.th(me).saved = true;
                     self.receive_refused(answered);
@@ -1127,17 +1160,18 @@ impl Taking<'_>
         {
             return Ok(false);
         }
-        self.link_receiver(me, for_ticks, answered);
+        self.link_receiver(me, for_ticks, answered)?;
         Ok(true)
     }
 
-    pub fn link_receiver(&mut self, me: T, for_ticks: u8, answered: Option<T>)
+    pub fn link_receiver(&mut self, me: T, for_ticks: u8, answered: Option<T>) -> Step
     {
-        self.arm(me, for_ticks);
+        self.arm(me, for_ticks)?;
         let th = self.th(me);
         th.saved = false;
         th.linked = Some(Queue::Receive);
         self.then(&[Do::ParkReceive(answered)]);
+        Ok(())
     }
 
     /// Take each queued caller off the queue, as one outcome each. False when
@@ -1174,9 +1208,8 @@ impl Taking<'_>
         let th = self.th(caller);
         if checks && th.run != Run::Blocked
         {
-            th.pinned = false;
             th.wait = Wait::None;
-            self.claim(caller)?;
+            self.claim_unwoken(caller)?;
             self.tell(caller, Told::Interrupted)?;
             self.drop_deadline(caller);
             self.then(&[seek.map_or(Do::TryReceive, |(n, answered)| Do::Seek(n, answered))]);

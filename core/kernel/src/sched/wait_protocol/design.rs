@@ -334,6 +334,45 @@ const NEEDS: &[Need] = &[
             ],
         ),
     ),
+    // The word is set to idle in the thread's next wait, which the second send
+    // then takes for one that is over.
+    need(
+        Rule::IdleInHold,
+        Broken::Missed,
+        scene(
+            &[],
+            &[
+                on(0, &[Act::Wait { for_ticks: 0 }, Act::Wait { for_ticks: 0 }]),
+                on(1, &[Act::Send(1), Act::Send(2)]),
+            ],
+        ),
+    ),
+    // A server is freed between its reservation and the switch to it.
+    need(
+        Rule::PinToSwitch,
+        Broken::Freed,
+        scene(
+            &[],
+            &[
+                on(0, &[Act::Receive { for_ticks: 0 }]),
+                on(1, &[Act::Call { for_ticks: 0 }]),
+                on(2, &[Act::Kill(0)]),
+            ],
+        ),
+    ),
+    // A thread killed before its wake is freed while the wake has its lock.
+    need(
+        Rule::TouchLast,
+        Broken::Freed,
+        scene(
+            &[],
+            &[
+                on(0, &[Act::Wait { for_ticks: 0 }]),
+                on(1, &[Act::Send(1)]),
+                on(2, &[Act::Kill(0)]),
+            ],
+        ),
+    ),
     // Before it leaves its queue.
     preempted(
         0,

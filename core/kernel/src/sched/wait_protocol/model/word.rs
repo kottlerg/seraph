@@ -18,7 +18,8 @@
 
 use super::super::stand::{On, Told};
 use super::{
-    Broken, Do, Mode, Place, Queue, Rule, Run, Step, Switch, T, THREADS, Taken, Taking, Wait, small,
+    Broken, Do, Mode, Phase, Place, Queue, Rule, Run, Step, Switch, T, THREADS, Taken, Taking,
+    Wait, small,
 };
 
 /// The most waits that are over one hold takes off a queue: the least, for the
@@ -41,7 +42,7 @@ impl Taking<'_>
         let mut waiters = self.s.linked(queue);
         if self.model.by_word()
         {
-            waiters.retain(|&at| !self.s.threads[usize::from(at)].claimed);
+            waiters.retain(|&at| self.s.threads[usize::from(at)].phase == Phase::Waiting);
         }
         waiters
     }
@@ -141,7 +142,8 @@ impl Taking<'_>
         let mut over = self.s.linked(queue);
         over.retain(|&at| {
             let th = &self.s.threads[usize::from(at)];
-            self.model.by_word() && seen & bit(at) != 0 && th.claimed && !(th.leaving && spares)
+            let is_over = self.model.by_word() && th.phase != Phase::Waiting;
+            is_over && seen & bit(at) != 0 && !(th.leaving && spares)
         });
         over
     }
@@ -302,7 +304,7 @@ impl Taking<'_>
     pub fn seek_past(&mut self, me: T, for_ticks: u8, answered: Option<T>) -> Result<bool, Broken>
     {
         self.take_off(Queue::Send, ALL, |s, rest| {
-            s.link_receiver(me, for_ticks, answered);
+            s.link_receiver(me, for_ticks, answered)?;
             s.th(me).seen = rest;
             Ok(())
         })
@@ -315,7 +317,7 @@ impl Taking<'_>
     {
         let me = self.me();
         let th = *self.th(me);
-        let Some(queue) = th.linked.filter(|_| !th.claimed)
+        let Some(queue) = th.linked.filter(|_| th.phase == Phase::Waiting)
         else
         {
             return Ok(true);
@@ -413,10 +415,9 @@ impl Taking<'_>
         }
         th.bound = false;
         th.lent = false;
-        if !th.claimed
+        if th.phase == Phase::Waiting
         {
             self.claim(caller)?;
-            self.th(caller).pinned = true;
             self.end_call(caller, taken);
         }
         else if let Taken::Answered(_, receives) = taken
@@ -470,13 +471,12 @@ impl Taking<'_>
                 Told::TimedOut
             };
             self.drop_deadline(at);
-            if self.th(at).claimed
+            if self.th(at).phase != Phase::Waiting
             {
                 continue;
             }
             self.claim(at)?;
             self.tell(at, told)?;
-            self.th(at).pinned = true;
             self.then(&[Do::Recall(at), Do::Wake(at, Place::Any)]);
         }
         Ok(())
@@ -493,7 +493,9 @@ impl Taking<'_>
         }
         let call = matches!(th.wait, Wait::At(Queue::Send) | Wait::Reply(_));
         let upcall = mode == Mode::Upcall;
-        if th.run != Run::Blocked || th.claimed || upcall && (!th.upcall || spares && call)
+        if th.run != Run::Blocked
+            || th.phase != Phase::Waiting
+            || upcall && (!th.upcall || spares && call)
         {
             return Ok(());
         }
@@ -501,14 +503,20 @@ impl Taking<'_>
         {
             return Err(Broken::CutCall);
         }
-        self.claim(at)?;
+        let goes_on = mode != Mode::Kill;
+        if goes_on
+        {
+            self.claim(at)?;
+        }
+        else
+        {
+            self.claim_unwoken(at)?;
+        }
         if self.model.keeps(Rule::CancelTells)
         {
             self.tell(at, Told::Interrupted)?;
         }
         self.drop_deadline(at);
-        let goes_on = mode != Mode::Kill;
-        self.th(at).pinned = goes_on;
         if goes_on
         {
             self.then(&[Do::Wake(at, Place::Any)]);

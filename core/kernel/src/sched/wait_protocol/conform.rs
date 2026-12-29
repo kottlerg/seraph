@@ -101,7 +101,7 @@ impl View
                     owes: th.owes,
                     pending: th.pending,
                     upcall: th.upcall,
-                    pinned: th.pinned && th.run != Run::Running,
+                    pinned: th.is_pinned() && th.run != Run::Running,
                     told: th.told_last(),
                 }
             }),

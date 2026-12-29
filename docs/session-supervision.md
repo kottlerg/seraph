@@ -313,10 +313,11 @@ session's end; no revoke waits on the server the endpoint reaches.
 - **Server sessions.** sessiond holds a declared endpoint's original for the server's profile,
   across the profile's sessions, and hands each session's leader the receive side at its start, so a
   restarted server keeps its endpoints and its clients' SENDs reach the next session. A profile that
-  sets `endpoint_restart = revoke` has its originals revoked at each end of its session, so every
-  client's SEND fails closed at once, and fresh ones made for the next session; each client session
-  holds a resolver for such an endpoint in place of a SEND, on which it asks sessiond for a SEND on
-  the current original, with an identity drawn afresh after each restart (`RESOLVE_ENDPOINT`,
+  sets `endpoint_restart = revoke` has its originals replaced by fresh ones at each end of its
+  session and the old ones ended, and with them every client's SEND, at once or as sessiond's reaper
+  reaches it ([sessiond](../services/sessiond/README.md) § Ends); each client session holds a
+  resolver for such an endpoint in place of a SEND, on which it asks sessiond for a SEND on the
+  current original, with an identity drawn afresh after each restart (`RESOLVE_ENDPOINT`,
   [services/sessiond/docs/ipc-interface.md](../services/sessiond/docs/ipc-interface.md)). The
   originals are revoked when the profile's restart limit is spent or sessiond is told to stop the
   profile. By default an endpoint serves only sessions of its server's owner; a client of another

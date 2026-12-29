@@ -1045,14 +1045,15 @@ wherever the capability went:
 A server session's declared endpoint serves many client sessions, so its creator holds the original
 for the server's profile, across the profile's sessions, and splits it the other way: each server
 session's leader is handed a receive-only copy from a parent of that session, revoked at its end,
-and each client session a SEND badged for that client and that endpoint, from a `SEND|GRANT`
-parent of the client session, revoked at the client's end. The original is revoked when the
-profile's restart limit is spent, which ends every client's SEND at once. A profile that renews its
-endpoints at each restart (`endpoint_restart = revoke`) has its originals replaced at each end of
-its session, the old ones revoked with every SEND derived from them; each of its client sessions
-holds, in place of a SEND, a resolver on sessiond's resolve endpoint, badged for that client and
-that `uses` entry, on which `RESOLVE_ENDPOINT` returns a SEND on the current original, revoked at
-the client's end and at the server's next restart.
+and each client session a SEND badged for that client and that endpoint, from a `SEND|GRANT` parent
+of the client session, revoked at the client's end. The original is revoked when the profile's
+restart limit is spent, which ends every client's SEND, those past what one `SYS_CAP_REVOKE` covers
+once sessiond's reaper reaches them ([sessiond](../services/sessiond/README.md) § Ends). A profile
+that renews its endpoints at each restart (`endpoint_restart = revoke`) has its originals replaced
+at each end of its session, the old ones revoked with every SEND derived from them; each of its
+client sessions holds, in place of a SEND, a resolver on sessiond's resolve endpoint, badged for
+that client and that `uses` entry, on which `RESOLVE_ENDPOINT` returns a SEND on the current
+original, revoked at the client's end and at the server's next restart.
 
 sessiond is the creator for the session's vfsd, logd and view service endpoints and for the
 endpoints a server session declares, and vfsd for each fs driver a session's walks reach

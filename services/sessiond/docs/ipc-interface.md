@@ -427,12 +427,16 @@ while the service thread holds the pending reply. Without the argument every req
 
 A client session's request, on a resolver its leader holds (§ Endpoints, the resolve endpoint), for
 a SEND on the endpoint of a server whose profile sets `endpoint_restart = revoke`. Such a server's
-originals are revoked at each end of its session that a restart follows, and fresh ones take their
-place, so a SEND a client took before the restart is dead and the client resolves again. sessiond
-hands out a copy of the session's resolved parent for the `uses` entry the badge's right names,
-making the parent from the current original, with an identity drawn for the session after the
-server's last restart, when it holds none made from that original. The parent is revoked at the
-client's end and at the server's next renewal, and the copy with it.
+originals are ended at each end of its session that a restart follows, and fresh ones take their
+place, so a SEND a client took before the restart dies and the client resolves again. It dies when
+the end reaches it, before the server's next session starts unless more was derived from the
+original than one `SYS_CAP_REVOKE` covers ([README](../README.md) § Ends), and a call on it before
+that waits for a receiver the endpoint no longer has, until the end reaches it. A client that must
+not wait bounds its calls, and resolves again when one fails or passes its bound. sessiond hands out
+a copy of the session's resolved parent for the `uses` entry the badge's right names, making the
+parent from the current original, with an identity drawn for the session after the server's last
+restart, when it holds none made from that original. The parent is revoked at the client's end and
+at the server's next renewal, and the copy with it.
 
 No data word and no cap.
 

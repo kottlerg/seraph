@@ -362,10 +362,10 @@ every holder of one name shares one count, and the holders of two names never do
   `END_SESSIONS` and `RESUME_SESSIONS` come on the shutdown endpoint, on which no operator SEND
   exists, and the shutdown thread, its one receiver, serves them. From its receive to its reply that
   thread waits on nothing a service thread holds across a call to another process: it takes the
-  tables' lock and the log sender's queue lock alone, which no thread holds across a call, and never
-  the owners' lock, which a service thread holds across `OWNERS_STATE` to vfsd, nor the death set's
-  or the configuration reader's. It calls only procmgr and memmgr, which never call sessiond, and
-  waits for the sessions' ends only up to their grace, and for the log sender only
+  tables' lock, the reaper's and the log sender's queue lock alone, which no thread holds across a
+  call, and never the owners' lock, which a service thread holds across `OWNERS_STATE` to vfsd, nor
+  the death set's or the configuration reader's. It calls only procmgr and memmgr, which never call
+  sessiond, and waits for the sessions' ends only up to their grace, and for the log sender only
   `SHUTDOWN_LOG_MS`. When every service thread is held, none takes the ends of the sessions'
   leaders; the step then waits its whole grace and ends each session itself. `RESUME_SESSIONS` waits
   for an `END_SESSIONS` in hand, which pwrmgr sends first and gives up after
@@ -441,9 +441,10 @@ no name a system service registered.
 
 At a session's end, on whichever thread ends it, sessiond ends the parent, and with it every
 process's capability on the endpoint (§ Ends), and posts the original to its end queue, with no call
-and no lock. The log end thread receives it, sends `END_SESSION` on the original under the minter's
-end badge, which logd answers after every line queued before it, and deletes the original. sessiond
-keeps each session it opened on logd, ending ones included, until logd answers its end.
+and no lock but the reaper's, held across no syscall and no heap allocation. The log end thread
+receives it, sends `END_SESSION` on the original under the minter's end badge, which logd answers
+after every line queued before it, and deletes the original. sessiond keeps each session it opened
+on logd, ending ones included, until logd answers its end.
 
 logd's end does not end the sessions' endpoints, which sessiond holds. logd's first
 `RESET_SESSIONS`, at sessiond's start, replies a receive copy of logd's end queue, to which
@@ -504,10 +505,10 @@ without it.
 A server's restart keeps the originals, so its clients' SENDs reach its next session, when its
 profile's `endpoint_restart` is `keep`, the default. When it is `revoke`, each end of the server's
 session that a restart follows renews the profile's endpoints: sessiond replaces each original by
-its spare, an endpoint it made while it made the profile's session, then ends the old one, so every
-SEND a client held fails closed and the stop thread, which may run the renewal, creates nothing, and
-the next session receives its receive sides from the new originals. A client session of such an
-endpoint holds no SEND on it at its open: the leader's granted table carries, under
+its spare, an endpoint it made while it made the profile's session, then ends the old one (§ Ends),
+so every SEND a client held fails closed and the stop thread, which may run the renewal, creates
+nothing, and the next session receives its receive sides from the new originals. A client session of
+such an endpoint holds no SEND on it at its open: the leader's granted table carries, under
 `<profile>:<endpoint>`, a resolver, a SEND on sessiond's resolve endpoint badged with the session's
 bootstrap identity and the `uses` entry's index, on which `RESOLVE_ENDPOINT` hands it a SEND on the
 current original, with an identity drawn for the session after the server's last restart, made anew

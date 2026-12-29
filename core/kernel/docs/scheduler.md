@@ -694,6 +694,9 @@ kernel threads included, touches those registers; a build whose target enables t
   switch-in of a thread that has not used them clears the registers when they hold a thread's
   state, so no thread's values are present while it runs
   ([transient-execution.md](transient-execution.md) § Excluded classes).
+- On RISC-V the whole-register vector stores and loads start at the byte `vstart` names, which
+  user code can write and which stays in the hart across a switch. The save and the load each
+  clear it before their first transfer.
 
 Kernel threads and idle have no area: their switches save and load nothing and leave
 `fpu_owner` as it is.

@@ -21,20 +21,40 @@
 //! A test with no world sees none of this: the locks and atomics are plain, and
 //! the per-CPU statics are the process's own.
 //!
+//! A bounded proof has no world at all: Kani builds the crate in the test
+//! configuration, and cannot compile a host thread that waits for its turn.
+//! `proof` takes the place of the exploration there, and the tests that explore
+//! are left out of that build.
+//!
 //! What the exploration does not cover: accesses that are neither a lock nor a
 //! watched atomic run together with the step before them, and memory is
 //! sequentially consistent (the store-buffer cases have models of their own:
 //! `ipc/recv_park/model.rs`, `sched/idle_wake.rs`).
 
 pub mod arch;
+#[cfg(not(kani))]
 pub mod atomic;
+#[cfg(not(kani))]
 mod explore;
+#[cfg(kani)]
+mod proof;
+#[cfg(not(kani))]
 mod world;
 
+#[cfg(kani)]
+use proof as world;
+#[cfg(kani)]
+pub use proof::{
+    atomic, before_lock, before_look, before_release, before_serving, before_ticket, before_try,
+    one_cpu, own, spin_loop,
+};
+
+#[cfg(not(kani))]
 pub use explore::{
     Runs, before_lock, before_look, before_release, before_serving, before_ticket, before_try,
     choose, explore, idle, spin_loop,
 };
+#[cfg(not(kani))]
 pub use world::{Actor, World, one_cpu, own};
 
 /// The `count` entries of a per-CPU slab of a world, each as `each` makes it:

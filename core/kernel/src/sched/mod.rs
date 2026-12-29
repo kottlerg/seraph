@@ -41,7 +41,9 @@ pub mod thread;
 pub mod thread_registry;
 pub mod thread_slot;
 pub mod turn;
+// Left out of a proof's build, which has no world to explore (`crate::host`).
 #[cfg(test)]
+#[cfg(not(kani))]
 mod wait_protocol;
 
 #[cfg(not(test))]

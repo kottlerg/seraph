@@ -36,8 +36,9 @@
 //! `FS_UNMOUNT`). A driver whose receive cap on its service endpoint is
 //! revoked, as vfsd ends one it cannot use, exits at its next receive
 //! (`ipc::recv_guard::EXIT_RECV_WEDGE`), though caps to call it on are left.
-//! A device that refuses the driver's region registrations at its region bound fails the mount with `LIMIT`
-//! (§ Label 10: `FS_MOUNT`). A driver whose own memory memmgr refuses
+//! A device that refuses the driver's region registrations at its region
+//! bound fails the mount with `LIMIT` (§ Label 10: `FS_MOUNT`). A driver
+//! whose own memory memmgr refuses
 //! answers an `FS_SESSION` whose session index cannot have its first page
 //! `TOO_MANY_OPEN`, keeps serving, and serves the same request once its
 //! memory is given back (`own_memory`; `ipc::fs_errors::TOO_MANY_OPEN`).

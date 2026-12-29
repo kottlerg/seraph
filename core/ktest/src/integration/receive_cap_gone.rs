@@ -36,7 +36,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use ipc::IpcMessage;
 use syscall::{
     MsgRegs, cap_create_endpoint, cap_create_notification, cap_create_thread, cap_delete,
-    cap_derive, cap_move, cap_revoke, notification_send, notification_wait_timeout,
+    cap_derive, cap_move, cap_revoke_all, notification_send, notification_wait_timeout,
     raw_ipc_call_timeout, raw_ipc_recv, raw_ipc_reply, thread_exit, thread_yield,
 };
 use syscall_abi::{RIGHTS_EP_GRANT, RIGHTS_EP_RECEIVE, RIGHTS_EP_SEND, SYS_IPC_RECV, SyscallError};
@@ -185,7 +185,7 @@ fn taken_out(ctx: &TestContext, way: Way, pin: Option<u32>) -> TestResult
     {
         return Err("integration::receive_cap_gone: a call reached a receive with no capability");
     }
-    cap_revoke(parent)
+    cap_revoke_all(parent)
         .and(cap_delete(parent))
         .map_err(|_| "integration::receive_cap_gone: teardown of the derived caps failed")?;
     // The receivers go before the endpoint: none may see `NoReceiver`.
@@ -204,7 +204,7 @@ fn take_out(ctx: &TestContext, way: Way, parent: u64, gone: u64) -> TestResult
         }
         Way::Revoke =>
         {
-            cap_revoke(parent).map_err(|_| "integration::receive_cap_gone: cap_revoke failed")
+            cap_revoke_all(parent).map_err(|_| "integration::receive_cap_gone: cap_revoke failed")
         }
         Way::Move => cap_move(gone, ctx.cspace_cap)
             .map(drop)

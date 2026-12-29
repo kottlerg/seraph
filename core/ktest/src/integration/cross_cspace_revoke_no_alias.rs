@@ -41,7 +41,7 @@
 
 use ipc::IpcMessage;
 use syscall::{
-    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, cap_derive, cap_revoke,
+    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, cap_derive, cap_revoke_all,
     notification_send, notification_wait, notification_wait_timeout, thread_exit,
 };
 use syscall_abi::{RIGHTS_EP_SEND_GRANT, SyscallError, cap_handle_gen, cap_handle_index};
@@ -161,7 +161,8 @@ pub fn run(ctx: &TestContext) -> TestResult
 
     // Revoke `target`'s subtree. The cross-CSpace edge is intact, so this walks
     // into the child and frees the slot holding `c1` (bumping its generation).
-    cap_revoke(target).map_err(|_| "cross_cspace_revoke_no_alias: cap_revoke (target) failed")?;
+    cap_revoke_all(target)
+        .map_err(|_| "cross_cspace_revoke_no_alias: cap_revoke (target) failed")?;
 
     // Recycle the just-freed child slot: `cap_copy` into `child.cs` pops the
     // slot freed last, reclaiming `c1`'s old index for an unrelated live notification.

@@ -140,7 +140,7 @@ pub fn derive_range(ctx: &TestContext) -> TestResult
     let whole = cap_derive(outer, RIGHTS_ALL);
     let memory = cap_derive_range(ctx.memory_base, RIGHTS_ALL, 0, 1);
     // The revoke reaches both children.
-    let revoked = syscall::cap_revoke(outer);
+    let revoked = syscall::cap_revoke_all(outer);
     let reached = inner.is_ok_and(|cap| cap_info(cap, CAP_INFO_TAG_RIGHTS).is_err())
         && whole.is_ok_and(|cap| cap_info(cap, CAP_INFO_TAG_RIGHTS).is_err());
     syscall::cap_delete(outer).ok();

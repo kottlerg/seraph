@@ -68,7 +68,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use syscall::{
     RIGHTS_ALL, cap_copy, cap_create_endpoint, cap_create_notification, cap_create_thread,
-    cap_delete, cap_derive, cap_derive_badge, cap_revoke, notification_send, system_info,
+    cap_delete, cap_derive, cap_derive_badge, cap_revoke_all, notification_send, system_info,
     thread_configure, thread_exit, thread_set_affinity, thread_sleep, thread_start,
 };
 use syscall_abi::{EXIT_VOLUNTARY, SyscallError, SystemInfoType};
@@ -351,13 +351,13 @@ fn round(ctx: &TestContext, free: Free, cycle: u32, done: u64, landed: &mut [u32
     let freed = match free
     {
         Free::Delete => cap_delete(original),
-        Free::RevokeThenDelete => cap_revoke(original).and_then(|()| cap_delete(original)),
+        Free::RevokeThenDelete => cap_revoke_all(original).and_then(|()| cap_delete(original)),
     };
     if freed.is_err()
     {
         // Best effort: the caller is still using the handle, and the phase's
         // teardown deletes the caller next.
-        let _ = cap_revoke(original);
+        let _ = cap_revoke_all(original);
         let _ = cap_delete(original);
         return Err("stress::copy_source_delete: freeing the source failed");
     }

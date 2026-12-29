@@ -7,34 +7,26 @@
 //! more for the width of the bindings the thread keeps.
 //!
 //! The withdrawal rebuilds each bound thread's I/O permission bitmap from the
-//! bindings it keeps, in one visit of the registry walk, under the walk's lock
-//! and the thread's `sched_lock`, with interrupts masked; the walk charges
-//! every such visit alike, so [`THREADS`] of them share one masked batch
-//! (core/kernel/docs/capability-internals.md § `IoPort` Bindings). The case
+//! bindings it keeps, under the thread's `sched_lock` and with interrupts
+//! masked (core/kernel/docs/capability-internals.md § `IoPort` Bindings). The case
 //! binds [`THREADS`] threads through as many copies of ktest's wide `IoPort`
 //! cap as a thread's table records, each copy an object of its own over the
 //! wide cap's whole range (docs/capability-model.md § `IoPort`), and times
 //! the delete of one copy, after which each thread keeps every other binding,
 //! against the delete of a copy bound to [`THREADS`] threads that keep none.
-//! Both deletes walk the same registry and make the same number of rebuilds,
-//! so the first must cost at most [`COST_FACTOR`] times the second: a rebuild
-//! whose work grows with the ports of the kept bindings, up to 65,536 each,
-//! holds interrupts masked for milliseconds.
+//! Both deletes make the same number of rebuilds, so the first must cost at most [`COST_FACTOR`]
+//! times the second: a rebuild whose work grows with the ports of the kept bindings, up to 65,536
+//! each, holds interrupts masked for milliseconds.
 
 use syscall::{cap_create_cspace, cap_create_thread, cap_delete, cap_derive, ioport_bind};
 use syscall_abi::{IOPORT_BINDING_TABLE_PAGES, RIGHTS_ALL, SyscallError};
 
-use crate::unit::locked_windows::on_the_first_list;
 use crate::unit::teardown_windows::Owned;
 use crate::{TestContext, TestResult};
 
-/// Threads of each kind: the visits that act on a thread one batch of the
-/// registry walk makes (`REGISTRY_BATCH_COST`, 64, over `VISIT_ACTED_COST`, 8,
-/// in `core/kernel/src/sched/thread_registry.rs`). The full threads are created
-/// last, on the CPU whose list the walk takes first
-/// ([`on_the_first_list`]), so the walk, which takes a list from its newest
-/// thread, rebuilds all of them in its first batch.
-const THREADS: usize = 8;
+/// Threads of each kind: as many as one `IoPort` object binds, the kernel's
+/// `MAX_BOUND_THREADS`.
+const THREADS: usize = 4;
 
 /// Most copies the case binds: above the kernel's `MAX_IOPORT_BINDINGS` (252
 /// on x86-64), past which a bind returns `QuotaExceeded`.
@@ -136,10 +128,8 @@ fn compare_deletes(ctx: &TestContext, wide: u64, copies: &mut [Owned]) -> TestRe
         cap_create_cspace(ctx.memory_base, FUNDER_PAGES)
             .map_err(|_| "hw::ioport_withdraw_cost: create the funding CSpace failed")?,
     );
-    let (empty, full) = on_the_first_list(ctx, || {
-        let empty = threads(ctx, &funder)?;
-        Ok((empty, threads(ctx, &funder)?))
-    })?;
+    let empty = threads(ctx, &funder)?;
+    let full = threads(ctx, &funder)?;
     let mut bound = 0usize;
     for slot in copies.iter_mut()
     {

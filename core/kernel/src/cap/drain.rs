@@ -8,7 +8,7 @@
 //! Before a `CSpace` torn down at refcount zero unregisters, its teardown
 //! takes every one of its slots out of the derivation forest, as a delete
 //! does: the slot's children take its place on the list it was on
-//! ([`splice_out`]). Once every slot is out, each capability
+//! ([`splice_out`](super::derivation::splice_out)). Once every slot is out, each capability
 //! derived through a dying one is below the nearest ancestor
 //! outside the dying `CSpace`, so it stays inside every revoke above it; it
 //! becomes a derivation root only when no such ancestor exists. The drain runs
@@ -26,9 +26,11 @@
 use core::num::NonZeroU32;
 
 use super::cspace::{CSpace, L2_SIZE};
-use super::derivation::{DERIVATION_LOCK, splice_out};
+use super::derivation::DERIVATION_LOCK;
 use super::freed_ref::FreedRef;
-use super::slot::{CSpaceId, CapTag, CapabilitySlot, SlotId};
+use super::owed::{Batch, By, Owed};
+use super::slot::{CSpaceId, CapTag, SlotId};
+use super::unfinished::withdraw;
 
 /// Maximum slots per `DERIVATION_LOCK` hold while draining a dying
 /// `CSpace` (mirrors `MAX_REVOKE_EDITS`), so the teardown of an arbitrarily
@@ -62,14 +64,11 @@ fn slot_count(cs: &CSpace) -> u32
     u32::try_from(cs.leaf_count().saturating_mul(L2_SIZE)).unwrap_or(u32::MAX)
 }
 
-/// Whether `slot` holds a capability whose object records mappings or
-/// bindings made through it.
-fn names_device(slot: &CapabilitySlot) -> bool
+/// Whether a capability of type `tag` is a device capability, whose object records
+/// the mappings or bindings made through it and goes with it.
+pub(super) fn names_device(tag: CapTag) -> bool
 {
-    matches!(
-        slot.tag(),
-        CapTag::Mmio | CapTag::IoPort | CapTag::Interrupt
-    )
+    matches!(tag, CapTag::Mmio | CapTag::IoPort | CapTag::Interrupt)
 }
 
 /// What a batch of the scan for device capabilities found
@@ -107,7 +106,7 @@ pub fn next_device_slot(cs: &CSpace, cursor: &mut u32, leaves: usize) -> DeviceS
         let left = cs.leaf_slots(page).get(first..).unwrap_or_default();
         // A leaf is far shorter than a `u32` counts.
         let passed = |slots: usize| cursor.saturating_add(slots as u32);
-        let Some(at) = left.iter().position(names_device)
+        let Some(at) = left.iter().position(|slot| names_device(slot.tag()))
         else
         {
             *cursor = passed(L2_SIZE.saturating_sub(first));
@@ -124,8 +123,8 @@ pub fn next_device_slot(cs: &CSpace, cursor: &mut u32, leaves: usize) -> DeviceS
 }
 
 /// Free slot `index` of a dying `CSpace`, as a delete does: its children take
-/// its place in the forest, and the reference it held is the caller's to
-/// release. `None` when a revoke freed it first.
+/// its place in the forest, and what it owes is the caller's to settle, on this
+/// CPU. A revoke can have freed it first: nothing is owed then.
 ///
 /// # Safety
 /// `cs_ptr` is a valid `CSpace` closed by [`close_dying_cspace`], whose
@@ -136,23 +135,21 @@ pub unsafe fn free_device_slot(
     dying_id: CSpaceId,
     dying_epoch: u32,
     index: NonZeroU32,
-) -> Option<FreedRef>
+    freed: &mut [Option<FreedRef>; 1],
+) -> Owed<'_>
 {
     // SAFETY: cs_ptr is valid (contract).
     let cs = unsafe { &*cs_ptr };
+    let mut batch = Batch::new(By::Delete, freed);
     DERIVATION_LOCK.write_lock();
-    let freed = cs
-        .slot(index.get())
-        .filter(|slot| names_device(slot))
-        .and_then(|slot| {
-            let node = SlotId::with_epoch(dying_id, dying_epoch, index);
-            // SAFETY: DERIVATION_LOCK held; slot is the occupied slot node
-            // names.
-            let _ = unsafe { splice_out(node, slot) };
-            cs.free_found(index, slot)
-        });
-    DERIVATION_LOCK.write_unlock();
-    freed
+    if let Some(slot) = cs.slot(index.get()).filter(|slot| names_device(slot.tag()))
+    {
+        let node = SlotId::with_epoch(dying_id, dying_epoch, index);
+        // SAFETY: DERIVATION_LOCK held; slot is the occupied slot node names.
+        unsafe { withdraw(node, cs, slot) };
+        cs.free_slot(index, slot, &mut batch);
+    }
+    batch.end_hold()
 }
 
 /// Drain one batch of a dying `CSpace`'s derivation state: the next
@@ -215,18 +212,19 @@ pub(super) unsafe fn drain_batch(
     // Most slots of a small CSpace are empty.
     let linked = |index: NonZeroU32| {
         let slot = cs.slot(index.get())?;
-        (!slot.is_null() && !slot.unlinked()).then_some((index, slot))
+        let word = slot.word();
+        // A buried or listed slot can carry no link of its own.
+        let elsewhere = word.closing() || word.listed();
+        (!slot.is_null() && (elsewhere || !slot.unlinked())).then_some((index, slot))
     };
     for (index, slot) in (*cursor..end)
         .filter_map(NonZeroU32::new)
         .filter_map(linked)
     {
         let node = SlotId::with_epoch(dying_id, dying_epoch, index);
-        // A child list with a dead end is dropped and logged, and the drain
-        // goes on.
         // SAFETY: DERIVATION_LOCK held (caller contract); slot is the occupied
         // slot node names.
-        let _ = unsafe { splice_out(node, slot) };
+        unsafe { withdraw(node, cs, slot) };
     }
     *cursor = end;
     end >= slot_count
@@ -239,10 +237,9 @@ mod tests
 {
     use super::*;
     use crate::cap::derivation::harness::*;
-    use crate::cap::derivation::{
-        BatchStatus, DERIVATION_LOCK, link_child, resolve_slot, revoke_subtree_batch,
-    };
+    use crate::cap::derivation::{BatchStatus, DERIVATION_LOCK, link_child, resolve_slot};
     use crate::cap::registry_epoch;
+    use crate::cap::slot::CapabilitySlot;
     use crate::cap::slot::Rights;
 
     /// More drain calls than any test needs: a drain that has not finished by
@@ -660,14 +657,15 @@ mod tests
         assert!(dying.is_draining());
 
         let mut cursor = 0;
+        let mut entry = [None];
         let found = next_device_slot(dying, &mut cursor, 1);
         assert_eq!(found, DeviceScan::Found(first.index));
         // SAFETY: closed above; the index came from the scan.
-        let freed = unsafe { free_device_slot(d_cs, ID_D, epoch, first.index) };
-        assert!(freed.is_some(), "the scan's slot is freed once");
+        let freed = unsafe { free_device_slot(d_cs, ID_D, epoch, first.index, &mut entry) };
+        assert_eq!(freed.references(), 1, "the scan's slot is freed once");
         // SAFETY: as above.
-        let again = unsafe { free_device_slot(d_cs, ID_D, epoch, first.index) };
-        assert_eq!(again, None, "a freed slot has nothing to release");
+        let again = unsafe { free_device_slot(d_cs, ID_D, epoch, first.index, &mut entry) };
+        assert_eq!(again.references(), 0, "a freed slot has nothing to release");
         assert!(!live(first));
         assert_eq!(
             parent(child),
@@ -691,8 +689,8 @@ mod tests
         });
         assert_eq!((count, status), (3, BatchStatus::Cleared));
         // SAFETY: as above.
-        let late = unsafe { free_device_slot(d_cs, ID_D, epoch, second.index) };
-        assert_eq!(late, None, "the revoke's free is not repeated");
+        let late = unsafe { free_device_slot(d_cs, ID_D, epoch, second.index, &mut entry) };
+        assert_eq!(late.references(), 0, "the revoke's free is not repeated");
         assert_eq!(
             next_device_slot(dying, &mut cursor, usize::MAX),
             DeviceScan::End

@@ -25,7 +25,7 @@
 use ipc::IpcMessage;
 use syscall::{
     cap_copy, cap_create_cspace, cap_create_endpoint, cap_create_notification, cap_create_thread,
-    cap_delete, cap_derive, cap_revoke, notification_send, notification_wait, thread_configure,
+    cap_delete, cap_derive, cap_revoke_all, notification_send, notification_wait, thread_configure,
     thread_exit, thread_sleep, thread_start,
 };
 use syscall_abi::{RIGHTS_EP_SEND_GRANT, RIGHTS_NTF_NOTIFY, RIGHTS_NTF_WAIT};
@@ -165,7 +165,7 @@ fn run_round(ctx: &TestContext, round: usize, order: Order) -> TestResult
     }
     // Clears the child's remaining children and the grandchild
     // across the CSpace boundary.
-    cap_revoke(recv_sig).map_err(|_| "integration::cap_transfer_large: cap_revoke failed")?;
+    cap_revoke_all(recv_sig).map_err(|_| "integration::cap_transfer_large: cap_revoke failed")?;
     notification_send(go_sig, 0x1)
         .map_err(|_| "integration::cap_transfer_large: notification_send go failed")?;
 

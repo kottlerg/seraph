@@ -24,7 +24,7 @@
 //! level2 must fail with `InsufficientRights`.
 
 use syscall::{
-    cap_create_notification, cap_delete, cap_derive, cap_revoke, notification_send,
+    cap_create_notification, cap_delete, cap_derive, cap_revoke_all, notification_send,
     notification_wait,
 };
 use syscall_abi::SyscallError;
@@ -91,7 +91,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     // (docs/capability-model.md § Revocation), so root stays valid; delete it
     // explicitly after verifying the cascade.
     crate::log("cap_delegation_chain: revoking root");
-    cap_revoke(root).map_err(|_| "cap_delegation_chain: cap_revoke root failed")?;
+    cap_revoke_all(root).map_err(|_| "cap_delegation_chain: cap_revoke root failed")?;
 
     // Both derived caps must now be unusable.
     let post_revoke_l1 = notification_send(level1, 0x1);

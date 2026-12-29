@@ -62,7 +62,7 @@
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use super::cspace::CSpace;
-use super::freed_ref::FreedRef;
+use super::owed::Batch;
 use super::slot::{CapabilitySlot, SlotId, SlotLink};
 
 const WRITE_LOCKED: u32 = u32::MAX;
@@ -239,26 +239,6 @@ impl DerivationLock
         self.state.store(0, Ordering::Release);
     }
 
-    /// Release the write lock between two batches of a loop whose batch count
-    /// a caller sizes, then take the interrupts pending on this CPU
-    /// ([`interrupt_window`](crate::cap::object::interrupt_window)) before
-    /// the next batch takes the lock again, so that the loop masks interrupts
-    /// for one batch at a time. Every such loop releases the lock this way
-    /// between its batches, and with [`write_unlock`](Self::write_unlock)
-    /// after its last (core/kernel/docs/capability-internals.md § Global
-    /// Derivation Lock).
-    ///
-    /// The caller holds no other lock and runs where an interrupt window may
-    /// open: syscall context, or the reaper's (`cap::reaper`), which may resume
-    /// on another CPU. What other CPUs change meanwhile is what they could
-    /// change at any release, which the next batch revalidates.
-    pub fn write_unlock_between_batches(&self)
-    {
-        self.write_unlock();
-        #[cfg(not(test))]
-        crate::cap::object::interrupt_window();
-    }
-
     /// Snapshot the lock for the softlockup watchdog dump.
     pub fn debug_snapshot(&self) -> DerivationLockSnapshot
     {
@@ -297,7 +277,7 @@ pub(crate) unsafe fn resolve_slot(id: SlotId) -> Option<&'static CapabilitySlot>
 /// # Safety
 ///
 /// As for [`resolve_slot`].
-unsafe fn resolve_in(id: SlotId) -> Option<(&'static CSpace, &'static CapabilitySlot)>
+pub(super) unsafe fn resolve_in(id: SlotId) -> Option<(&'static CSpace, &'static CapabilitySlot)>
 {
     let cs_ptr = crate::cap::lookup_cspace(id.cspace_id, id.epoch)?;
     // SAFETY: cspace registry lookup validated; CSpace pointer lives as long as the registry entry.
@@ -562,33 +542,21 @@ pub unsafe fn replace(old: SlotId, new: SlotId)
     }
 }
 
-/// Maximum number of slots a single [`revoke_subtree_batch`] call frees, each
-/// with one splice: the revoke batch size.
+/// The most slots one call of `SYS_CAP_REVOKE` frees, each with one splice, in one
+/// hold of `DERIVATION_LOCK`.
 ///
-/// It also bounds the BSS dealloc-output
-/// buffer (`MAX_REVOKE_EDITS` entries × 8 bytes = 2 KiB). The caller copies
-/// the output buffer to an array of the same bound in its CPU's syscall
-/// scratch buffer (`syscall::scratch`, so the DERIVATION write lock can be
-/// released before the dealloc loop), which is sized for it. Subtrees larger
-/// than one batch are handled by calling [`revoke_subtree_batch`] repeatedly
-/// until it reports no more work; the batch size bounds lock hold time and
-/// the snapshot's size, not the revocable subtree size.
+/// It bounds the hold, the call's work, and the CPU's scratch buffer the freed
+/// references wait in until the lock is released (`syscall::scratch`). A larger
+/// tree takes further calls.
 pub const MAX_REVOKE_EDITS: usize = 256;
 
-/// Output buffer for [`revoke_subtree_batch`]. `static mut` because the
-/// surrounding `DERIVATION_LOCK` write lock guarantees a single in-flight
-/// caller across all CPUs.
-static mut REVOKE_OBJECTS: [Option<FreedRef>; MAX_REVOKE_EDITS] = [None; MAX_REVOKE_EDITS];
-
-/// How a [`revoke_subtree_batch`] call ended.
+/// How a [`revoke_batch`] ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchStatus
 {
     /// The root has no children left; the subtree is fully cleared.
     Cleared,
-    /// The edit budget ran out with work remaining; call again after
-    /// releasing the lock, deallocating the collected objects, and
-    /// revalidating the root.
+    /// The batch is full with capabilities left below the root.
     MoreWork,
     /// A derivation link failed to resolve, which only corruption produces
     /// (core/kernel/docs/capability-internals.md § Revocation Algorithm). The
@@ -597,139 +565,84 @@ pub enum BatchStatus
     DeadLink,
 }
 
-/// Free at most [`MAX_REVOKE_EDITS`] descendants of `root`, returning the
-/// references the freed slots held, for the caller to release outside the
-/// lock, and how the batch ended.
-///
-/// The root slot itself is NOT touched. On [`BatchStatus::MoreWork`] the
-/// caller must call again, re-acquiring the lock and revalidating the root
-/// in between. The edit algorithm, its O(N) termination bound, and why the
-/// syscall pins the root across batches (`CapabilitySlot::pinned`) are
-/// defined in core/kernel/docs/capability-internals.md § Revocation
+/// Free descendants of `root`, whose slot is `root_slot`, into `batch` while it has
+/// room. The root itself is not touched. The algorithm, and why it needs no
+/// stack, are in core/kernel/docs/capability-internals.md § Revocation
 /// Algorithm.
 ///
-/// The returned slice borrows from [`REVOKE_OBJECTS`]; the caller must
-/// finish consuming it before any other call. The `DERIVATION_LOCK` held
-/// across this call enforces that exclusivity.
-///
 /// # Safety
 ///
-/// Caller must hold `DERIVATION_LOCK` write lock. Derivation links
-/// reachable from a live slot resolve, save for corruption
-/// (core/kernel/docs/capability-internals.md § Revocation Algorithm); a link
-/// that fails to resolve is contained: the walk truncates the chain hanging
-/// from it, logs it, and reports [`BatchStatus::DeadLink`].
-pub unsafe fn revoke_subtree_batch(root: SlotId) -> (&'static [Option<FreedRef>], BatchStatus)
-{
-    // SAFETY: the caller's contract is this function's.
-    unsafe { revoke_batch(root, MAX_REVOKE_EDITS) }
-}
-
-/// [`revoke_subtree_batch`] with an edit budget of `budget` (clamped to
-/// 1..=[`MAX_REVOKE_EDITS`]), so a host test can end a revoke's batches
-/// between any two frees.
-///
-/// # Safety
-///
-/// As [`revoke_subtree_batch`].
-#[cfg(test)]
-pub(crate) unsafe fn revoke_subtree_batch_with_budget(
+/// Caller must hold `DERIVATION_LOCK` write lock, and `root_slot` is the live slot
+/// `root` names. Derivation links reachable from a live slot resolve, save for
+/// corruption (core/kernel/docs/capability-internals.md § Revocation
+/// Algorithm); a link that fails to resolve is contained: the walk truncates
+/// the chain hanging from it, logs it, and reports [`BatchStatus::DeadLink`].
+pub unsafe fn revoke_batch(
     root: SlotId,
-    budget: usize,
-) -> (&'static [Option<FreedRef>], BatchStatus)
+    root_slot: &CapabilitySlot,
+    batch: &mut Batch<'_>,
+) -> BatchStatus
 {
-    // SAFETY: the caller's contract is this function's.
-    unsafe { revoke_batch(root, budget.clamp(1, MAX_REVOKE_EDITS)) }
-}
-
-/// The body of [`revoke_subtree_batch`]: at most `max_edits` frees, which is
-/// at most [`MAX_REVOKE_EDITS`], the output buffer's length.
-///
-/// # Safety
-///
-/// As [`revoke_subtree_batch`].
-unsafe fn revoke_batch(root: SlotId, max_edits: usize)
--> (&'static [Option<FreedRef>], BatchStatus)
-{
-    // SAFETY: DERIVATION_LOCK held → single-threaded access to the static
-    // output buffer. Entries are written before `out_count` advances and
-    // callers read only `..out_count`, so stale entries beyond the returned
-    // length are never observed.
-    let out = unsafe { &mut *core::ptr::addr_of_mut!(REVOKE_OBJECTS) };
-    let mut out_count: usize = 0;
-    // Slots freed this batch. Distinct from `out_count`: an objectless slot
-    // produces no dealloc entry.
-    let mut steps: usize = 0;
-
-    // The lock is held across the batch, so the root stays where it is.
-    // SAFETY: DERIVATION_LOCK held; ensures exclusive access to the tree.
-    let Some(root_slot) = (unsafe { resolve_slot(root) })
-    else
-    {
-        // The caller's per-batch revalidation is what tells a vanished root
-        // apart from a cleared subtree.
-        return (collected(out, out_count), BatchStatus::Cleared);
-    };
-
     loop
     {
-        // Either end tells that children are left: after corruption the list
-        // can have lost one.
-        let first = root_slot.deriv_first_child.get();
-        let Some(head) = first.or(root_slot.deriv_last_child.get())
-        else
+        // SAFETY: DERIVATION_LOCK held; root_slot is root's (caller contract).
+        let (head, cs, slot) = match unsafe { first_child(root, root_slot) }
         {
-            return (collected(out, out_count), BatchStatus::Cleared);
+            Ok(Some(child)) => child,
+            Ok(None) => return BatchStatus::Cleared,
+            Err(DeadChild(head)) =>
+            {
+                truncate_dead_link(root_slot, head);
+                return BatchStatus::DeadLink;
+            }
         };
-
-        // The first child names root back. A slot that does not is not its
-        // child but whatever has taken the index since, and is not freed.
-        // SAFETY: DERIVATION_LOCK held; ensures exclusive access to the tree.
-        let named_back =
-            unsafe { resolve_in(head) }.filter(|(_, slot)| slot.deriv_prev.get() == Some(root));
-        let Some((cs, slot)) = named_back
-        else
+        if !batch.has_room()
         {
-            // SAFETY: DERIVATION_LOCK held (see Safety: corruption path).
-            unsafe { truncate_dead_link(root, head) };
-            return (collected(out, out_count), BatchStatus::DeadLink);
-        };
-
+            return BatchStatus::MoreWork;
+        }
         // The head's children take its place on root's list, and it is freed,
         // so every step frees a slot and the walk needs no stack.
         // SAFETY: DERIVATION_LOCK held; slot is the live slot head names.
         let sound = unsafe { splice_out(head, slot) };
-        let freed = cs.free_found(head.index, slot);
-        // At most one object per step, and the batch ends after `max_edits` (at
-        // most `MAX_REVOKE_EDITS`) steps, so the buffer always has the entry.
-        // Were it full, the object would keep the reference its slot
-        // held: leaked, never freed while referenced.
-        if let Some(object) = freed
-            && let Some(entry) = out.get_mut(out_count)
-        {
-            *entry = Some(object);
-            out_count = out_count.saturating_add(1);
-        }
+        cs.free_slot(head.index, slot, batch);
         if !sound
         {
-            return (collected(out, out_count), BatchStatus::DeadLink);
-        }
-
-        // Below `max_edits`, checked below: does not saturate.
-        steps = steps.saturating_add(1);
-        if steps >= max_edits
-        {
-            return (collected(out, out_count), BatchStatus::MoreWork);
+            return BatchStatus::DeadLink;
         }
     }
 }
 
-/// The first `count` entries of the revoke output buffer, the objects one
-/// [`revoke_subtree_batch`] call collected. `count` counts the entries
-/// written, so it never passes the buffer's end.
-fn collected(out: &'static [Option<FreedRef>], count: usize) -> &'static [Option<FreedRef>]
+/// The first link of a child list that leads to no child of the list's owner,
+/// which only corruption produces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeadChild(SlotId);
+
+/// A child of a slot: its identity, its `CSpace` and its slot.
+type Child = (SlotId, &'static CSpace, &'static CapabilitySlot);
+
+/// The first child of `parent`, whose slot is `slot`, or `None` when it has none.
+///
+/// # Errors
+/// [`DeadChild`] when the list has a child that does not resolve, or does not name
+/// `parent` back: not its child but whatever has taken the index since.
+///
+/// # Safety
+/// Caller must hold `DERIVATION_LOCK` write lock.
+pub unsafe fn first_child(parent: SlotId, slot: &CapabilitySlot)
+-> Result<Option<Child>, DeadChild>
 {
-    out.get(..count).unwrap_or_default()
+    // Either end tells that children are left: after corruption the list can
+    // have lost one.
+    let Some(head) = slot.deriv_first_child.get().or(slot.deriv_last_child.get())
+    else
+    {
+        return Ok(None);
+    };
+    // SAFETY: DERIVATION_LOCK held (caller contract).
+    unsafe { resolve_in(head) }
+        .filter(|(_, child)| child.deriv_prev.get() == Some(parent))
+        .map(|(cs, child)| Some((head, cs, child)))
+        .ok_or(DeadChild(head))
 }
 
 /// Containment for a dead derivation link: log it and empty `owner`'s child
@@ -752,18 +665,12 @@ fn collected(out: &'static [Option<FreedRef>], count: usize) -> &'static [Option
 /// back ([`Place::take`]), so the abandoned node's own later delete or move
 /// cannot edit the aliased slot's lists.
 ///
-/// # Safety
-///
 /// Caller must hold `DERIVATION_LOCK` write lock.
-unsafe fn truncate_dead_link(owner: SlotId, dead: SlotId)
+fn truncate_dead_link(owner: &CapabilitySlot, dead: SlotId)
 {
     log_dead_link(dead, "revoke");
-    // SAFETY: DERIVATION_LOCK held (caller contract).
-    if let Some(owner_slot) = unsafe { resolve_slot(owner) }
-    {
-        owner_slot.deriv_first_child.set(None);
-        owner_slot.deriv_last_child.set(None);
-    }
+    owner.deriv_first_child.set(None);
+    owner.deriv_last_child.set(None);
 }
 
 /// Log a derivation link that does not lead to a live neighbour.
@@ -801,8 +708,39 @@ fn log_dead_link(dead: SlotId, context: &str)
 pub(crate) mod harness
 {
     use super::*;
+    use crate::cap::freed_ref::FreedRef;
+    use crate::cap::owed::By;
     use crate::cap::slot::CapTag;
     use core::num::NonZeroU32;
+
+    /// One batch of at most `budget` edits of a revoke of `root`: the references it
+    /// freed, and how it ended.
+    ///
+    /// # Safety
+    /// The caller holds `DERIVATION_LOCK`; `root` is live.
+    pub(crate) unsafe fn revoke_subtree_batch_with_budget(
+        root: SlotId,
+        budget: usize,
+    ) -> (Vec<FreedRef>, BatchStatus)
+    {
+        let mut freed = [None; MAX_REVOKE_EDITS];
+        let mut batch = Batch::new(By::Revoke, &mut freed[..budget]);
+        // SAFETY: contract.
+        let slot = unsafe { resolve_slot(root) }.expect("a live root");
+        // SAFETY: contract.
+        let status = unsafe { revoke_batch(root, slot, &mut batch) };
+        (batch.take(), status)
+    }
+
+    /// [`revoke_subtree_batch_with_budget`] of the syscall's batch.
+    ///
+    /// # Safety
+    /// As for it.
+    pub(crate) unsafe fn revoke_subtree_batch(root: SlotId) -> (Vec<FreedRef>, BatchStatus)
+    {
+        // SAFETY: contract.
+        unsafe { revoke_subtree_batch_with_budget(root, MAX_REVOKE_EDITS) }
+    }
 
     pub(crate) fn mk_registered_cspace(id: crate::cap::slot::CSpaceId) -> *mut CSpace
     {
@@ -1019,19 +957,6 @@ mod tests
     }
 
     // The host stub stamps cpu 1 (`cpu_stamp() == 1`); the site is this test.
-    #[test]
-    fn write_unlock_between_batches_releases_the_lock()
-    {
-        let lock = DerivationLock::new();
-        lock.write_lock();
-        lock.write_unlock_between_batches();
-        let snap = lock.debug_snapshot();
-        assert_eq!(snap.state, 0, "the lock is free after the release");
-        assert_eq!(snap.holder, 0, "no holder is recorded after the release");
-        lock.write_lock();
-        lock.write_unlock();
-    }
-
     #[test]
     fn write_lock_stamps_holder_and_unlock_clears_it()
     {
@@ -1483,7 +1408,7 @@ mod tests
         }
         // The middle child freed without a splice, and its index taken.
         // SAFETY: single-threaded test ownership.
-        unsafe { (*cs).free_slot(kids[1].index.get()) };
+        unsafe { (*cs).free_one(kids[1].index.get()) };
         DERIVATION_LOCK.write_unlock();
         let other = occupy(cs, ID);
 
@@ -1530,7 +1455,7 @@ mod tests
         // Simulate the corruption the free-path invariant forbids: the
         // child is freed without being unlinked first.
         // SAFETY: single-threaded test ownership.
-        unsafe { (*cs).free_slot(child.index.get()) };
+        unsafe { (*cs).free_one(child.index.get()) };
         // SAFETY: DERIVATION_LOCK held.
         let (objects, status) = unsafe { revoke_subtree_batch(root) };
         let collected = objects.len();

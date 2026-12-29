@@ -1641,7 +1641,7 @@ impl RevokedLoan
             )
         }
         .unwrap_or_else(|e| panic!("{phase}: DMA_MAP of the lent page failed ({e:?})"));
-        syscall::cap_revoke(page)
+        syscall::cap_revoke_all(page)
             .unwrap_or_else(|e| panic!("{phase}: revoking the lent page failed ({e})"));
         Self {
             send,

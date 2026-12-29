@@ -35,8 +35,8 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use syscall::{
-    MsgRegs, cap_create_endpoint, cap_create_thread, cap_delete, cap_derive, cap_move, cap_revoke,
-    raw_ipc_call_timeout, raw_ipc_recv, raw_ipc_reply, system_info, thread_exit,
+    MsgRegs, cap_create_endpoint, cap_create_thread, cap_delete, cap_derive, cap_move,
+    cap_revoke_all, raw_ipc_call_timeout, raw_ipc_recv, raw_ipc_reply, system_info, thread_exit,
     thread_set_affinity, thread_yield,
 };
 use syscall_abi::{RIGHTS_EP_RECEIVE, SYS_IPC_RECV, SyscallError, SystemInfoType};
@@ -251,7 +251,7 @@ fn one(
     match way
     {
         Way::Delete => cap_delete(gone),
-        Way::Revoke => cap_revoke(parent),
+        Way::Revoke => cap_revoke_all(parent),
         Way::Move => cap_move(gone, ctx.cspace_cap).map(drop),
     }
     .map_err(|_| "stress::receive_cap_race: the removal of the capability failed")?;
@@ -282,7 +282,7 @@ fn one(
             "stress::receive_cap_race: a receive was not ended once by the capability's removal",
         );
     }
-    cap_revoke(parent)
+    cap_revoke_all(parent)
         .and(cap_delete(parent))
         .map_err(|_| "stress::receive_cap_race: teardown of the derived caps failed")?;
     Ok(interrupted == 1)

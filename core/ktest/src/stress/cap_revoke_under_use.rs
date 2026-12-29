@@ -11,13 +11,11 @@
 //! use-after-free occurs.
 //!
 //! `BALLAST_CHILDREN` extra derived caps pad the subtree past one revoke
-//! batch (`MAX_REVOKE_EDITS` in the kernel), so the revoke runs multi-batch
-//! with the root pinned (`CapabilitySlot::pinned`) while the sender
-//! threads are live. The cleanup `cap_delete(root)` doubles as the check
-//! that the pin was released when the revoke completed.
+//! batch (`MAX_REVOKE_EDITS` in the kernel), so the revoke takes more than one
+//! call while the sender threads are live.
 
 use syscall::{
-    cap_copy, cap_create_notification, cap_delete, cap_derive, cap_revoke, notification_send,
+    cap_copy, cap_create_notification, cap_delete, cap_derive, cap_revoke_all, notification_send,
     notification_wait, thread_exit,
 };
 
@@ -67,8 +65,8 @@ pub fn run(ctx: &TestContext) -> TestResult
             cap_derive(root, RIGHTS_NOTIFY).map_err(|_| "cap_revoke_under_use: derive failed")?;
     }
 
-    // Ballast: pad the subtree past one revoke batch so the revoke below is
-    // multi-batch while the sender threads are running.
+    // Ballast: pad the subtree past one revoke batch, so the revoke below takes
+    // more than one call while the sender threads are running.
     let mut ballast_probe = 0u64;
     for _ in 0..BALLAST_CHILDREN
     {
@@ -106,7 +104,7 @@ pub fn run(ctx: &TestContext) -> TestResult
                 "cap_revoke_under_use: a child never started sending",
             )
         })
-        .and_then(|()| cap_revoke(root).map_err(|_| "cap_revoke_under_use: cap_revoke failed"));
+        .and_then(|()| cap_revoke_all(root).map_err(|_| "cap_revoke_under_use: cap_revoke failed"));
     if let Err(e) = revoked
     {
         // Senders whose caps were not revoked loop forever; delete them so
@@ -142,7 +140,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         child.delete_thread().ok();
         child.delete_cspace().ok();
     }
-    cap_delete(root).map_err(|_| "cap_revoke_under_use: root delete failed (marker leak?)")?;
+    cap_delete(root).map_err(|_| "cap_revoke_under_use: root delete failed")?;
     cap_delete(done).ok();
     cap_delete(sending).ok();
     Ok(())

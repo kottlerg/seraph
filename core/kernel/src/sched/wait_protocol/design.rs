@@ -667,6 +667,100 @@ const ONE_OVER: Scene = scene(
     &[on(0, &[Act::Wait { for_ticks: 1 }]), on(1, &[WAIT])],
 );
 
+/// The second CPU is stopped, whatever it queues, and starts again.
+const fn halted(ticks: &'static [usize], threads: &'static [Does]) -> Model
+{
+    Model {
+        stops: [false, true, false],
+        ..Model::of(Scene {
+            cpus: 2,
+            ..scene(ticks, threads)
+        })
+    }
+}
+
+const TIMED: Act = Act::Wait { for_ticks: 1 };
+
+/// A stop of a CPU, by what comes meanwhile.
+const STOPS: &[(&str, Model)] = &[
+    (
+        "a send",
+        halted(
+            &[0, 1],
+            &[on(1, &[TIMED]), on(1, &[WAIT]), on(0, &[Act::Send(1)])],
+        ),
+    ),
+    (
+        "the object's end",
+        halted(
+            &[0, 1],
+            &[
+                on(1, &[TIMED, Act::TryWait]),
+                on(1, &[WAIT]),
+                on(0, &[Act::Drop(On::Notification)]),
+            ],
+        ),
+    ),
+    (
+        "a thread's end",
+        halted(
+            &[0, 1],
+            &[
+                on(1, &[TIMED, WAIT]),
+                on(1, &[Act::Yield]),
+                on(0, &[Act::Kill(0)]),
+            ],
+        ),
+    ),
+    (
+        "a call",
+        halted(
+            &[0, 1],
+            &[
+                on(1, &[Act::Receive { for_ticks: 1 }, Act::Reply]),
+                on(1, &[Act::Yield]),
+                on(0, &[CALL]),
+            ],
+        ),
+    ),
+    (
+        "a reply",
+        halted(
+            &[0, 1],
+            &[
+                on(1, &[Act::Call { for_ticks: 1 }, WAIT]),
+                on(1, &[Act::Yield]),
+                on(0, &[RECEIVE, Act::Reply]),
+            ],
+        ),
+    ),
+];
+
+/// A CPU stops with threads in its queue and deadlines on its timer
+/// (`core/kernel/docs/cpu-stop.md`): those wait until it starts again, and
+/// nothing else does.
+#[test]
+fn a_stopped_cpu_keeps_its_threads_and_no_other_waits_for_it()
+{
+    std::thread::scope(|s| {
+        for &(name, model) in STOPS
+        {
+            s.spawn(move || {
+                compare(name, model);
+                let by_word = Model {
+                    claims: Claims::ByWord,
+                    ..model
+                };
+                let explored = by_word.explore(STATES).expect("it was just explored");
+                assert!(
+                    explored.kept,
+                    "{name}: the CPU stops with nothing of its own"
+                );
+            });
+        }
+    });
+}
+
 /// Each claimant that finds a thread, and the rule that keeps it from the
 /// thread's next wait: a scene in which another event ends the wait it found,
 /// and the thread waits again at the same object, and one in which it does at

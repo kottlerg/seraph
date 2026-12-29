@@ -541,7 +541,10 @@ pub struct Cpu
     preempts: u8,
     /// The interrupts of a device it has still to take: each sends its bit.
     lines: u8,
-    pub stopped: bool,
+    /// Its stop may still be asked for.
+    stops: bool,
+    /// It has stopped, and starts again at some point.
+    stopped: bool,
     carried: [Option<(T, Expiry)>; 2],
     /// The steps of an interrupt or a switch, before those of its thread.
     todo: Todo,
@@ -760,6 +763,9 @@ pub enum Claims
 pub struct Explored
 {
     pub kinds: Kinds,
+    /// A CPU stopped with a thread in its queue, and one with a deadline on its
+    /// timer.
+    pub kept: bool,
     /// What the threads were told, for each way the scene ends.
     pub ends: HashSet<[[Option<Told>; ACTS]; THREADS]>,
 }
@@ -773,7 +779,7 @@ pub struct Model
     pub preempts: [u8; CPUS],
     /// The interrupts of a device each CPU takes, each of which sends a bit.
     pub lines: [u8; CPUS],
-    /// The CPUs that may stop once idle.
+    /// The CPUs that may be stopped once, whatever they queue.
     pub stops: [bool; CPUS],
     /// The entries the event queue has room for.
     pub room: u32,
@@ -987,6 +993,7 @@ impl Model
                 ticks: small(scene.ticks.get(cpu).copied().unwrap_or(0)),
                 preempts: self.preempts[cpu],
                 lines: self.lines[cpu],
+                stops: self.stops[cpu],
                 stopped: false,
                 carried: [None; 2],
                 todo: Todo::NONE,
@@ -1043,6 +1050,7 @@ impl Model
         };
         if own.stopped
         {
+            taking.start();
             return Ok(());
         }
         if let Some(step) = own.todo.top()
@@ -1103,9 +1111,11 @@ impl Model
         let th = &s.threads[usize::from(current)];
         let step = th.todo.top().expect("a running thread has a step");
         let gap = step.is_gap() && !th.todo.has(|step| step.is_awaited());
-        if own.preempts > 0 && (gap || !self.keeps(Rule::StayOn))
+        // Who asks for the CPU's stop takes the thread off it too.
+        if own.stops && gap || own.preempts > 0 && (gap || !self.keeps(Rule::StayOn))
         {
-            taking.s.cpus[cpu].preempts -= 1;
+            let left = &mut taking.s.cpus[cpu].preempts;
+            *left = left.saturating_sub(1);
             taking.then(&[Do::Schedule(Switch::Yield, None)]);
             taking.done();
             taking.s = *s;
@@ -1174,7 +1184,9 @@ impl Model
         Ok(())
     }
 
-    /// The guarantees of a state in which no CPU has a step to take.
+    /// The guarantees of a state in which no CPU has a step to take, but a
+    /// stopped one, which may start: only the threads it queues and the
+    /// deadlines of its timer wait for that.
     fn check_end(&self, s: &State) -> Step
     {
         let stuck = |cpu: &Cpu| {
@@ -1201,6 +1213,10 @@ impl Model
         {
             if th.run == Run::Ready
             {
+                if th.queued && s.cpus[usize::from(th.on)].stopped
+                {
+                    continue;
+                }
                 return Err(Broken::Missed);
             }
             if th.run != Run::Blocked
@@ -1246,6 +1262,7 @@ impl Model
         seen.insert(key_of(&start), (0, 0));
         let mut kinds = Kinds::new();
         let mut ends = HashSet::new();
+        let mut kept = false;
         let mut out = Vec::new();
         while let Some(state) = next.pop_front()
         {
@@ -1253,7 +1270,9 @@ impl Model
             let fail = |broken, last: &State, seen: &HashMap<u64, (u64, u8)>| {
                 Err((broken, self.way_to(from, last, seen)))
             };
-            let mut ended = true;
+            kept |= (0..self.scene.cpus).any(|cpu| state.is_kept(cpu));
+            // No CPU has a step, but a stopped one: and not even such a one.
+            let (mut rests, mut ended) = (true, true);
             let own = (0..self.scene.cpus).find(|&cpu| self.is_own(&state, cpu));
             let cpus = own.map_or(0..self.scene.cpus, |cpu| cpu..cpu + 1);
             for cpu in cpus
@@ -1263,6 +1282,7 @@ impl Model
                 {
                     return fail(broken, &state, &seen);
                 }
+                rests &= out.is_empty() || state.cpus[cpu].stopped;
                 ended &= out.is_empty();
                 if !out.is_empty()
                     && let Some(step) = state.next_of(cpu)
@@ -1284,17 +1304,17 @@ impl Model
                     next.push_back(to);
                 }
             }
+            if rests && let Err(broken) = self.check_end(&state)
+            {
+                return fail(broken, &state, &seen);
+            }
             if ended
             {
-                if let Err(broken) = self.check_end(&state)
-                {
-                    return fail(broken, &state, &seen);
-                }
                 ends.insert(state.threads.map(|th| th.said));
             }
             assert!(seen.len() <= most, "more than {most} states");
         }
-        Ok(Explored { kinds, ends })
+        Ok(Explored { kinds, kept, ends })
     }
 
     /// The steps that led to the state of this hash, and the state `last`.
@@ -1355,6 +1375,16 @@ impl State
             own.current
                 .and_then(|at| self.threads[usize::from(at)].todo.top())
         })
+    }
+
+    /// Whether `cpu` has stopped with a thread in its queue, and one with a
+    /// deadline on its timer.
+    fn is_kept(&self, cpu: usize) -> bool
+    {
+        let mine = |of: u8| usize::from(of) == cpu;
+        self.cpus[cpu].stopped
+            && self.threads.iter().any(|th| th.queued && mine(th.on))
+            && self.threads.iter().any(|th| th.listed && mine(th.timer))
     }
 
     /// Whether `cpu` owes an interrupt's event the rest, and is idle or about to

@@ -36,21 +36,26 @@ impl Taking<'_>
         self.done();
     }
 
-    /// The idle CPU stops, unless a thread or a deadline is still its own.
+    /// The idle CPU stops, if it is asked to. It keeps the threads it queues and
+    /// the deadlines of its timer.
     pub fn stop(&mut self)
     {
-        let cpu = small(self.cpu);
-        let mine = |th: &Thread| th.queued && th.on == cpu || th.listed && th.timer == cpu;
-        let own = &self.s.cpus[self.cpu];
-        if !self.model.stops[self.cpu]
-            || own.carried[0].is_some()
-            || self.s.threads.iter().any(mine)
+        let own = &mut self.s.cpus[self.cpu];
+        if !own.stops || own.carried[0].is_some()
         {
             return;
         }
+        (own.stops, own.stopped) = (false, true);
+        self.done();
+    }
+
+    /// The stopped CPU starts again. What its line raised meanwhile it cannot
+    /// tell, and takes for one interrupt.
+    pub fn start(&mut self)
+    {
+        let lines = u8::from(self.model.lines[self.cpu] != 0);
         let own = &mut self.s.cpus[self.cpu];
-        own.stopped = true;
-        (own.ticks, own.lines) = (0, 0);
+        (own.stopped, own.lines) = (false, lines);
         self.done();
     }
 
@@ -696,7 +701,8 @@ impl Taking<'_>
             }
             self.either(|s| s.switch_to(from, next, passed));
         }
-        if queued.is_empty()
+        // The stop of the CPU goes before every thread.
+        if queued.is_empty() || self.s.cpus[self.cpu].stops
         {
             self.s.cpus[self.cpu].current = None;
             if let Some(from) = from
@@ -704,6 +710,8 @@ impl Taking<'_>
                 self.th(from).saved = false;
                 self.s.cpus[self.cpu].todo.then(&[Do::Publish(from)]);
             }
+            let left = passed.map(Do::LinkPassed);
+            self.s.cpus[self.cpu].todo.then(left.as_slice());
             self.done();
         }
         Ok(())

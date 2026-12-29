@@ -877,10 +877,6 @@ impl Taking<'_>
                 th.queued = true;
                 for cpu in 0..cpus
                 {
-                    if self.s.cpus[cpu].stopped
-                    {
-                        continue;
-                    }
                     if cpu == here && place == Place::Elsewhere && cpus > 1
                     {
                         if self.model.keeps(Rule::WakeElsewhere)

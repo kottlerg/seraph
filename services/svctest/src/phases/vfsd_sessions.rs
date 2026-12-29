@@ -260,8 +260,9 @@ const VFSD_NAME: &[u8] = b"vfsd";
 const DRIVER_STARTERS: usize = 2;
 
 /// vfsd's other threads that wait on a condition variable while idle: the
-/// reaper's (`services/vfsd/src/endpoint.rs`), which vfsd starts after its
-/// workers (`services/vfsd/src/main.rs`).
+/// reaper's (`services/vfsd/src/endpoint.rs`), which vfsd starts once its
+/// workers have registered (`WorkerPool::new` of
+/// `services/vfsd/src/worker_pool.rs`), so it is listed after them.
 const VFSD_REAPERS: usize = 1;
 
 /// The index in vfsd's thread list (`ATTACH_PROCESS`) past its main thread
@@ -1252,8 +1253,9 @@ impl HeldStarts
     /// Find the threads and suspend them. Idle, they are the first
     /// [`DRIVER_STARTERS`] of the threads of vfsd past [`VFSD_WORKERS_FROM`]
     /// that wait on a condition variable, each parked in
-    /// `SYS_NOTIFICATION_WAIT`, its [`VFSD_REAPERS`] after them; its other
-    /// threads wait in a receive or on the watch set. A thread that waits for
+    /// `SYS_NOTIFICATION_WAIT`: the list is in the order the threads
+    /// registered in, and the [`VFSD_REAPERS`] others register after them. Its
+    /// other threads wait in a receive or on the watch set. A thread that waits for
     /// a lock parks there too, for as long as the lock is held, so the look is
     /// made again until it finds those threads alone, within [`SETTLE_WAIT`].
     fn hold(authority: u64, phase: &str) -> Self

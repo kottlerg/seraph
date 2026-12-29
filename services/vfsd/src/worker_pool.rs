@@ -24,6 +24,7 @@
 
 use std::collections::VecDeque;
 use std::os::seraph::process::ArgvEnvCap;
+use std::os::seraph::thread::BuilderExt as _;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,11 @@ use crate::worker;
 /// Number of active worker threads. A concurrency knob that bounds no
 /// capacity: a queued job waits for the next free worker.
 pub const ACTIVE_WORKER_COUNT: usize = 2;
+
+/// Stack an active worker touches at its start (`BuilderExt::spawn_backed`):
+/// one page, since the spawn is made that way for its wait
+/// ([`WorkerPool::new`]) and not for the stack.
+const WORKER_STACK_TOUCH_BYTES: usize = 4096;
 
 /// How often a wait for a child's bootstrap round looks at the child's death
 /// queue and the clock ([`WorkHandle::wait_for_round`]): how long the wait
@@ -269,6 +275,12 @@ impl WorkerPool
     /// Create the bootstrap endpoint, spawn the bootstrap worker and the
     /// active worker pool, and return the pool. Returns `None` if endpoint
     /// allocation or any thread spawn fails.
+    ///
+    /// Every active worker has registered with procmgr when this returns
+    /// (runtime/ruststd/README.md § Backed thread stacks), so `ATTACH_PROCESS`
+    /// lists the active workers before any thread vfsd spawns later. svctest
+    /// finds them by that order
+    /// (`services/svctest/src/phases/vfsd_sessions.rs`).
     pub fn new() -> Option<Self>
     {
         let bootstrap_ep = std::os::seraph::create_endpoint()?;
@@ -287,7 +299,9 @@ impl WorkerPool
             let aw_bootstrap = bootstrap_state.clone();
             std::thread::Builder::new()
                 .name("vfsd-worker-active".into())
-                .spawn(move || worker::active_loop(&aw_active, &aw_bootstrap))
+                .spawn_backed::<WORKER_STACK_TOUCH_BYTES, _, _>(move || {
+                    worker::active_loop(&aw_active, &aw_bootstrap);
+                })
                 .ok()?;
         }
 

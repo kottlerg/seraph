@@ -614,13 +614,13 @@ fn group(handle: u64, regs: &mut [u8; REGS_BUF]) -> bool
             thread_set_fault_handler(handle, ep, FAULT_CLASS_ALL).map(|()| 0)
         })
         .is_err()
-        || !(if AIM.load(Ordering::Acquire) != WRITE_REGS
+        || !(if AIM.load(Ordering::Acquire) == WRITE_REGS
         {
-            post_and_read(handle, regs)
+            write_first_frame(handle)
         }
         else
         {
-            write_first_frame(handle)
+            post_and_read(handle, regs)
         })
     {
         return false;

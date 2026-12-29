@@ -2834,24 +2834,24 @@ fn log_self_teardown(tcb: *mut crate::sched::thread::ThreadControlBlock, what: &
     );
 }
 
-/// Release the reference a freed capability slot held on its object, after
-/// what the slot's endpoint is owed ([`FreedRef::receives`]), and tear the
+/// Release the reference a freed capability slot held on its object, after the
+/// waiters of an endpoint whose last Receive capability it was
+/// ([`end_receives`](crate::ipc::endpoint::end_receives)), and tear the
 /// object down if that was its last reference: here, when the capability was
 /// the freeing side's own, and as [`LastRef::teardown`] does, whose work a
 /// client cannot size, when it had been sent ([`Origin::Sent`]).
 ///
-/// The one release of every free of a slot by a syscall: a delete, each slot
-/// of a revoke, and the source slot of a move, whose reference is a sent one's
-/// ([`FreedRef::as_sent`]). What a thread made itself it tears down itself;
-/// what it was sent, the reaper does ([`crate::cap::reaper`]). A device
-/// capability's reference is a sent one's in every free
-/// ([`release_counted`](crate::cap::unfinished::release_counted)). A dying
+/// The one release of a slot a syscall or the reaper freed, called as the last act
+/// of what the free owes ([`Owed`](crate::cap::owed::Owed)), whose batch says
+/// which references are a sent one's whatever the capability's origin
+/// ([`By`](crate::cap::owed::By)). What a thread made itself it tears down
+/// itself; what it was sent, the reaper does ([`crate::cap::reaper`]). A dying
 /// `CSpace`'s other slots follow the same rule in its own teardown.
 ///
 /// # Safety
 ///
 /// - `freed` carries an outstanding reference the caller owns, which this call
-///   consumes.
+///   consumes. It owes no receive its end any more ([`FreedRef::woken`]).
 /// - The remaining preconditions are [`release_ref`]'s, no `DERIVATION_LOCK`,
 ///   IPC source, per-TCB `sched_lock`, per-CPU scheduler, or sleep-list lock
 ///   held among them.
@@ -2862,7 +2862,7 @@ pub unsafe fn release_freed(freed: FreedRef)
     // the endpoint outlives the drain whatever another CPU does with a moved
     // capability.
     // SAFETY: the slot's reference is still held, and no lock is (contract).
-    if freed.ends_receives() && unsafe { crate::ipc::endpoint::end_receives(freed) }
+    if freed.receives().last && unsafe { crate::ipc::endpoint::end_receives(freed) }
     {
         // The reaper has the reference.
         return;

@@ -609,7 +609,7 @@ thread's death posts, the windows between the 2 MiB pieces of `SYS_MEM_MAP`, `SY
 retype's free clear (`FreedClear` in `cap/retype.rs`), the windows between the batches of an
 event-queue creation's ring and observer pool (`zero_event_queue_ring`), and the windows between the
 teardown drain's derivation-lock holds and those of a revoke that waits for other CPUs' releases
-(`Releases::wait` in `cap/unfinished.rs`; all are `interrupt_window` of `cap/object/mod.rs`) — runs
+(`Releases::wait` in `cap/owed/mod.rs`; all are `interrupt_window` of `cap/object/mod.rs`) — runs
 preempt-disabled and returns to the saved interrupt state through `restore_interrupts`, which writes
 that state whatever the current one; the contract is stated in
 [arch-interface.md](arch-interface.md). A window that left interrupts enabled behind it would make

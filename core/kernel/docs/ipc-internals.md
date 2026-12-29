@@ -250,15 +250,17 @@ loads one hint and one slot per CPU of the boot, and runs only when no receiver 
 with no record for the endpoint leaves the call to the queue and the other CPUs' tables: no call is
 refused for want of a slot.
 
-**What the free of a Receive capability owes.** The free of a slot returns its object's reference as
-a `FreedRef` (`cap/freed_ref.rs`), whose pointer's low bits say whether a receive may wait that came
-through the capability, whether the slot was the endpoint's last with the Receive right, and whether
-the capability had been sent, so a freed capability that owes nothing costs one test of the bits,
-and the endpoint is not read. When it owes something, `release_freed` runs `end_receives` once
-`DERIVATION_LOCK` is dropped and before the reference is released, which keeps the endpoint to the
-drain's end; a dying CSpace's release of its slots calls it for the last capability alone. An
-interrupt window precedes each drain, so a syscall that runs many masks interrupts for one batch of
-one drain at a time. One free takes the count to zero, and it is the one that releases every waiter:
+**What the free of a Receive capability owes.** The free of a slot hands on its object's reference
+as a `FreedRef` (`cap/freed_ref.rs`), whose pointer's low bits say whether a receive may wait that
+came through the capability, whether the slot was the endpoint's last with the Receive right, and
+whether the capability had been sent, so a freed capability that owes nothing costs one test of the
+bits, and the endpoint is not read. What it owes is paid once `DERIVATION_LOCK` is dropped and
+before the reference is released, which keeps the endpoint to the drain's end: the end of the
+receives by the two parts of the interrupt drain (below), of which a revoke on another CPU waits for
+the first, and then the release of every waiter by `end_receives`, which `release_freed` calls. A
+dying CSpace's release of its slots owes the second alone, for the last capability. An interrupt
+window precedes each drain, so a syscall that runs many masks interrupts for one batch of one drain
+at a time. One free takes the count to zero, and it is the one that releases every waiter:
 
 - when the capability was the `CSpace`'s own, in place (below);
 - when it had been sent, by the reaper: the free ends the receives that came through it, if any, and
@@ -284,10 +286,10 @@ CPU still reaches.
 
 **Interrupt drain.** A capability that a receive came through and that leaves its slot by a delete,
 a revoke or a move ends every receive that waits on the endpoint
-([docs/ipc-design.md](../../../docs/ipc-design.md) § Endpoints), by `interrupt_receives`: once for a
-run of such capabilities on one endpoint that one batch of a revoke freed, whatever other
-capabilities lie between them (`DrainRun`). An IPC call that carries such a capability runs the
-drain in its caller's thread before it sends, while the capability is barred and still in its slot
+([docs/ipc-design.md](../../../docs/ipc-design.md) § Endpoints), by this drain: once for a run of
+such capabilities on one endpoint that one batch of a revoke freed, whatever other capabilities lie
+between them (`DrainRun`). An IPC call that carries such a capability runs the drain in its caller's
+thread before it sends, while the capability is barred and still in its slot
 (`end_carried_receives`), so the transfer of its message frees one that owes none. A dying CSpace
 runs none: every thread bound to it is stopped before its slots are released, so no receive through
 one of its capabilities is left.
@@ -313,8 +315,9 @@ endpoint is left, as a receive that begins then fails:
 Between the two the ended receivers are the front of the queue. A call that comes then takes the
 newest queued receiver, unless that one's receive has ended too, so it finds one that may take it,
 or that there is none, in one step. A cancel, an expiry or a stop removes an ended receiver as any
-other. A revoke and the reaper hold another revoke back only for their cuts, and wake after
-([capability-internals.md](capability-internals.md#unfinished-revokes) § Unfinished Revokes).
+other. A path that frees such a capability holds a revoke back only for its cuts, and wakes after
+([capability-internals.md](capability-internals.md#what-a-leaving-capability-owes) § What a Leaving
+Capability Owes).
 
 Two drains of one endpoint interleave freely, each wake stopping at its own round; what one takes
 the other need not. The drain leaves the send queue alone and waits for no transit, since nothing is
@@ -704,7 +707,7 @@ same `(*tcb).sched_lock`, which carries it to the refusing parker (see
 | `wait_set_drop` (`dealloc_object(WaitSet)`) wake of every waiter | removal from the waiter queue under `ws.lock` | INTERRUPTED |
 | the endpoint's send-queue drain (`release_waiters`, run by `end_receives` when the last capability with the Receive right left its slot, by the reaper when that capability had been sent, and by `dealloc_object(Endpoint)`) | dequeue under `ep.lock`, one batch per hold | episode + NO_RECEIVER (faulter: episode, `fault_outcome` = `FAULT_OUTCOME_NO_RECEIVER` (8)) |
 | the endpoint's recv-queue drain (`release_waiters`) | dequeue under `ep.lock`, one batch per hold | NO_RECEIVER |
-| the endpoint's interrupt drain (`interrupt_receives`, run by `end_receives` when a capability that a receive came through left its slot, and by `end_carried_receives` before a call sends one) | the slot record's claim, or the dequeue, under `ep.lock`, one batch per hold | INTERRUPTED |
+| the endpoint's interrupt drain (`cut_receives` and `wake_ended`, run when a capability that a receive came through left its slot, and by `end_carried_receives` before a call sends one) | the slot record's claim, or the dequeue, under `ep.lock`, one batch per hold | INTERRUPTED |
 | park-helper refused-commit rollbacks (`notification_wait`, `event_queue_recv`, `waitset_wait`, `endpoint_recv`'s recv-queue park) | source lock held continuously from publish to rollback — no waker ever saw the queued entry | INTERRUPTED on `ParkCommit::RefusedCancel` only; a `RefusedWake` rollback must leave the coalesced deposit deliverable |
 | `endpoint_recv`'s slot-park refused-commit rollback (`park_in_slot`, whose record is published without a lock) | the won withdrawal of its slot record; a lost withdrawal leaves the episode with the claimant: after a `RefusedCancel` the server commits again through `commit_blocked_claimed` for the claimant's wake, and after a `RefusedWake` the claimant's wake has already coalesced and the resume reads its deposit | INTERRUPTED on `ParkCommit::RefusedCancel` only, and only after a won withdrawal; a `RefusedWake` rollback must leave the coalesced deposit deliverable |
 

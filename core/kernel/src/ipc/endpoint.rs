@@ -1674,43 +1674,27 @@ pub unsafe fn endpoint_reply(server: *mut ThreadControlBlock) -> Option<*mut Thr
 
 // ── The end of the receives when a Receive capability goes ───────────────────
 
-/// Pay what the free of a Receive capability leaves its endpoint owed, `freed`
-/// being the reference its slot held ([`FreedRef::receives`]): the end of the
-/// receives, when one may wait that came through the capability, and the
-/// release of every waiter, when it was the last with the Receive right.
-/// Returns whether the reference went to the reaper with the endpoint; the
-/// caller still owns it otherwise.
-///
-/// A capability that no receive came through ends none, so a server that was
-/// sent one and never received through it pays nothing to pass it on or delete
-/// it, however many threads its sender keeps waiting on the endpoint.
+/// Release every waiter of the endpoint that `freed`, the reference of the
+/// endpoint's last slot with the Receive right ([`FreedRef::receives`]), is on:
+/// each returns `NoReceiver` ([`release_waiters`]). Returns whether the
+/// reference went to the reaper with the endpoint; the caller still owns it
+/// otherwise.
 ///
 /// Called before the release of the reference, once the caller holds no lock,
-/// by `cap::object::release_freed` and by a dying `CSpace`'s release of its
-/// slots, which owes no end: every thread bound to it was stopped first, so no
-/// receive through one of its capabilities is left. With another Receive
-/// capability left, every receive that waits on the endpoint returns
-/// `Interrupted` ([`interrupt_receives`]), whichever capability it came
-/// through, and a receiver that still holds one receives again; with none left,
-/// every waiter returns `NoReceiver` ([`release_waiters`]). A receive that
-/// resolved the capability before the free and has not parked ends the same way
-/// ([`endpoint_recv`]), so once the syscall that freed the slot returns, no
-/// receive made through that capability takes a call. A call that carries the
-/// capability ends its receives before it sends
-/// (`syscall::ipc::end_carried_receives`), so the transfer of its message,
-/// which can run in the receiving server's thread, never owes this.
+/// by `cap::object::release_freed`, after the end of the receives that came
+/// through the capability ([`cut_freed`]), and by a dying `CSpace`'s release of
+/// its slots, which owes no such end: every thread bound to it was stopped first,
+/// so no receive through one of its capabilities is left.
 ///
 /// The waiters of a sent capability's endpoint are its sender's to choose, so
 /// the thread that frees the last Receive capability does not release them: it
-/// ends only the receives that came through the capability, and gives an
-/// endpoint that still has a waiter to the reaper ([`crate::cap::reaper`]),
-/// with the reference that keeps it live, which releases the others.
+/// gives an endpoint that still has a waiter to the reaper
+/// ([`crate::cap::reaper`]), with the reference that keeps it live, which
+/// releases them.
 ///
-/// The free whose decrement made `receivers` zero is one free, and reads zero
-/// here, after its own decrement, so it releases the waiters. A free that reads
-/// another receiver left while a second one makes the count zero ends the
-/// receives alongside that second one's drain; each waiter is claimed once, by
-/// either.
+/// The free whose decrement made `receivers` zero is one free, so one caller
+/// releases the waiters. Another free's end of receives can run beside it; each
+/// waiter is claimed once, by either.
 ///
 /// # Safety
 /// `freed` must carry a reference the caller owns and keeps until this
@@ -1721,7 +1705,10 @@ pub unsafe fn endpoint_reply(server: *mut ThreadControlBlock) -> Option<*mut Thr
 pub unsafe fn end_receives(freed: FreedRef) -> bool
 {
     let owed = freed.receives();
-    debug_assert!(freed.ends_receives(), "end_receives: no end is owed");
+    debug_assert!(
+        owed.last && !owed.used,
+        "end_receives: of the last Receive capability, whose receives have ended"
+    );
     let obj = freed.object();
     // SAFETY: the caller's reference keeps the endpoint live (contract).
     let Some(state) = (unsafe { endpoint_of(freed) })
@@ -1734,21 +1721,15 @@ pub unsafe fn end_receives(freed: FreedRef) -> bool
     // each is preceded by one: interrupts are masked for one batch at a time.
     crate::cap::object::interrupt_window();
     let sent = freed.origin() == crate::cap::slot_header::Origin::Sent;
-    // SAFETY: a non-null state is the endpoint's, live with it.
-    if !sent && !unsafe { (*state).has_receiver() }
+    if !sent
     {
         // SAFETY: state is live (above); the lock preconditions are the
         // caller's.
         unsafe { release_waiters(state) };
         return false;
     }
-    if owed.used
-    {
-        // SAFETY: as above.
-        unsafe { interrupt_receives(state) };
-    }
-    // SAFETY: as above.
-    if !owed.last || !unsafe { has_waiter(state) }
+    // SAFETY: a non-null state is the endpoint's, live with it.
+    if !unsafe { has_waiter(state) }
     {
         return false;
     }
@@ -1777,8 +1758,24 @@ unsafe fn endpoint_of(freed: FreedRef) -> Option<*mut EndpointState>
     (!state.is_null()).then_some(state)
 }
 
-/// End the receives that the free of a Receive capability owes an end, as
-/// [`cut_receives`] does, `freed` being the reference its slot held.
+/// End the receives that the free of a Receive capability owes an end
+/// ([`FreedRef::receives`]), as [`cut_receives`] does, `freed` being the
+/// reference its slot held. The caller calls [`wake_freed`] next.
+///
+/// Every receive that waits on the endpoint ends, whichever capability it came
+/// through: with `Interrupted` while another Receive capability is left, and a
+/// receiver that still holds one receives again; with `NoReceiver` when none is.
+/// A receive that resolved the capability before the free and has not parked
+/// ends the same way ([`endpoint_recv`]), so once this returns, no receive made
+/// through that capability takes a call. A revoke on another CPU waits for that
+/// (`cap::owed`).
+///
+/// A capability that no receive came through ends none, so a server that was
+/// sent one and never received through it pays nothing to pass it on or delete
+/// it, however many threads its sender keeps waiting on the endpoint. A call that
+/// carries a capability ends its receives before it sends
+/// (`syscall::ipc::end_carried_receives`), so the transfer of its message, which
+/// can run in the receiving server's thread, never owes this.
 ///
 /// # Safety
 /// The reference is the caller's, which keeps it. Call as for

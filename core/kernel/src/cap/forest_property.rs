@@ -66,12 +66,12 @@ use crate::cap::derivation::harness::{
     mk_registered_cspace, parent_of, revoke_subtree_batch, splice,
 };
 use crate::cap::derivation::{
-    Batch, BatchStatus, DERIVATION_LOCK, MAX_REVOKE_EDITS, link_child, replace, resolve_slot,
-    revoke_batch,
+    BatchStatus, DERIVATION_LOCK, MAX_REVOKE_EDITS, link_child, replace, resolve_slot, revoke_batch,
 };
 use crate::cap::drain::drain_batch;
 use crate::cap::freed_ref::FreedRef;
 use crate::cap::object::{KernelObjectHeader, MemoryObject};
+use crate::cap::owed::{Batch, By};
 use crate::cap::registry_epoch;
 use crate::cap::slot::{CSpaceId, CapTag, CapabilitySlot, Rights, SlotId};
 use crate::cap::unfinished::{self, Turn};
@@ -430,7 +430,7 @@ impl World
         unsafe { replace(src, dst) };
         // SAFETY: single-threaded test ownership; DERIVATION_LOCK held for the
         // occupied-to-free transition.
-        unsafe { (*cs).free_slot(src.index.get()) };
+        unsafe { (*cs).free_one(src.index.get()) };
         DERIVATION_LOCK.write_unlock();
     }
 
@@ -443,7 +443,7 @@ impl World
         let sound = unsafe { splice(x) };
         // SAFETY: single-threaded test ownership; DERIVATION_LOCK held for the
         // occupied-to-free transition.
-        unsafe { (*cs).free_slot(x.index.get()) };
+        unsafe { (*cs).free_one(x.index.get()) };
         DERIVATION_LOCK.write_unlock();
         sound
     }
@@ -663,7 +663,7 @@ impl World
         // SAFETY: single-threaded test ownership of the leaked CSpace.
         let cs = unsafe { &*self.cs_of(root) };
         let mut entries = [None; MAX_REVOKE_EDITS];
-        let mut batch = Batch::new(&mut entries[..budget]);
+        let mut batch = Batch::new(By::Revoke, &mut entries[..budget]);
         DERIVATION_LOCK.write_lock();
         // SAFETY: DERIVATION_LOCK held; root is live.
         let slot = unsafe { resolve_slot(root) }.expect("a live root");
@@ -684,7 +684,7 @@ impl World
             Turn::More
         };
         DERIVATION_LOCK.write_unlock();
-        let mut collected: Vec<Object> = batch.freed().map(FreedRef::object).collect();
+        let mut collected: Vec<Object> = batch.take().into_iter().map(FreedRef::object).collect();
         self.seen.revoke_batches += 1;
         assert_ne!(status, BatchStatus::DeadLink, "the forest has no dead link");
 
@@ -814,7 +814,7 @@ impl World
             assert!(isolated(s), "a drained slot is out of the forest");
             // The teardown then clears every slot.
             // SAFETY: single-threaded test ownership of the leaked CSpace.
-            unsafe { (*cs).free_slot(s.index.get()) };
+            unsafe { (*cs).free_one(s.index.get()) };
         }
         self.draining = None;
         crate::cap::unregister_cspace(id);
@@ -848,7 +848,7 @@ impl World
             }
         }
         // SAFETY: single-threaded test ownership; DERIVATION_LOCK held.
-        unsafe { (*self.cs_of(x)).free_slot(x.index.get()) };
+        unsafe { (*self.cs_of(x)).free_one(x.index.get()) };
         DERIVATION_LOCK.write_unlock();
         let reached = self
             .live
@@ -1062,12 +1062,12 @@ fn exhume_all() -> usize
     loop
     {
         let mut entries = [None; 16];
-        let mut batch = Batch::new(&mut entries);
+        let mut batch = Batch::new(By::Revoke, &mut entries);
         DERIVATION_LOCK.write_lock();
         // SAFETY: DERIVATION_LOCK held.
         let done = unsafe { unfinished::exhume(&mut batch, unfinished::all_burials()) };
         DERIVATION_LOCK.write_unlock();
-        freed += batch.freed().count();
+        freed += batch.take().len();
         if done
         {
             return freed;

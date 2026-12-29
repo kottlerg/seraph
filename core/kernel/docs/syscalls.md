@@ -1378,9 +1378,9 @@ the revokes of one `CSpace` this holds for at a time, 16).
 
 When the call returns 0, the mappings established through a revoked Mmio descendant are unmapped,
 with TLB shootdown, and the IoPort bindings made through a revoked IoPort descendant withdrawn,
-whichever call or thread ended the descendant; while a concurrent syscall holds the descendant's
-object (any syscall naming it, which pins it, or a move of it), all of that object's
-mappings and bindings are withdrawn when that syscall releases it instead; mappings established
+whichever call or thread ended the descendant; while a concurrent syscall that names the descendant
+holds its object, all of that object's mappings and bindings are withdrawn when that syscall
+releases it instead; mappings established
 through a revoked Memory descendant are not withdrawn; a server verifies their withdrawal
 with `SYS_CAP_INFO`'s `CAP_INFO_MEMORY_MAPPINGS` (see
 [capability-model.md](../../../docs/capability-model.md) § Memory).
@@ -1501,11 +1501,12 @@ stay revocable from above, at a cost that does not depend on their number (see
 [capability-internals.md](capability-internals.md) § Structure). A concurrent delete or move of the
 same slot that frees it first makes this call return 0 while the slot is still empty, and
 `InvalidCapability` once another capability has taken it, the handle's generation then being stale.
-Neither releases anything, and the first returns once the releases of revokes, of the reaper's
-buried slots and of device capabilities that were then under way are over. A capability that a
+Neither releases anything, and the first returns once the releases then under way of capabilities
+that others freed are over. A capability that a
 derive took out for a revoke above it (§ `SYS_CAP_REVOKE`) names nothing any more, but what was made
 through it can be there still: its delete returns 0 with that gone, as any other
-([capability-internals.md](capability-internals.md#unfinished-revokes) § Unfinished Revokes).
+([capability-internals.md](capability-internals.md#what-a-leaving-capability-owes) § What a Leaving
+Capability Owes).
 
 **Errors:** `InvalidCapability` (a stale handle included, per above); `InvalidState` (per above).
 

@@ -19,20 +19,9 @@ use syscall::SyscallError;
 
 use super::cspace::{CSpace, SlotPermit};
 use super::derivation::replace;
-use super::freed_ref::FreedRef;
+use super::owed::{Batch, By};
 use super::slot::{CapTag, EpRights, SlotId};
 use super::slot_header::Origin;
-
-/// A completed move.
-#[derive(Debug)]
-pub struct Moved
-{
-    /// The destination handle (generation + index), minted at insert.
-    pub handle: u64,
-    /// The object reference the freed source slot held, which the caller
-    /// releases with `cap::object::release_freed` after releasing every lock.
-    pub release: Option<FreedRef>,
-}
 
 /// The operation a move belongs to: how its destination takes the object
 /// reference, where its capability comes from, and who ends the receives made
@@ -57,6 +46,19 @@ pub enum MoveKind
     /// the receives before it sent, and [`bar_receives`] barred the source's
     /// Receive capabilities under this lock hold, so the move owes no end.
     Call,
+}
+
+impl MoveKind
+{
+    /// How the source slots a move frees are released (`cap::owed`).
+    pub fn by(self) -> By
+    {
+        match self
+        {
+            Self::Holder | Self::Reply => By::Move,
+            Self::Call => By::Call,
+        }
+    }
 }
 
 /// Bar every Receive capability among a call's transfer handles to receives
@@ -147,7 +149,9 @@ pub unsafe fn check_transfer_ref_limits(cs: &CSpace, handles: &[u64]) -> Result<
 
 /// Move a capability: take the destination's object reference (as `kind`
 /// says), insert the destination, give it the source's place in the
-/// derivation tree, and free the source.
+/// derivation tree, and free the source into `batch`, whose references the
+/// caller releases after the hold. Returns the destination's handle (generation
+/// and index).
 ///
 /// `src_handle` carries the caller's generation and is validated here,
 /// under the lock, against the slot it names (#349). `permit` is the
@@ -168,12 +172,14 @@ pub unsafe fn check_transfer_ref_limits(cs: &CSpace, handles: &[u64]) -> Result<
 /// The caller holds `DERIVATION_LOCK` for writing. `src_cspace` is a valid,
 /// live `CSpace` pointer, and it and the permit's `CSpace` are registered. With
 /// [`MoveKind::Call`], [`bar_receives`] passed for the handle under this hold.
+/// `batch` is this hold's, of [`MoveKind::by`].
 pub unsafe fn move_cap(
     src_cspace: *mut CSpace,
     src_handle: u64,
     permit: SlotPermit<'_>,
     kind: MoveKind,
-) -> Result<Moved, SyscallError>
+    batch: &mut Batch<'_>,
+) -> Result<u64, SyscallError>
 {
     // SAFETY: caller contract.
     let src_cs = unsafe { &*src_cspace };
@@ -217,18 +223,11 @@ pub unsafe fn move_cap(
             SlotId::current(dst_cs.id(), dst.index),
         );
     }
-    // The source slot's object may be bound to the running thread, and an IPC
-    // transfer can run in the receiver's: neither tears it down
-    // (capability-internals.md § Move).
-    let release = match kind
-    {
-        MoveKind::Holder | MoveKind::Reply => src_cs.free_found(src_idx, src),
-        MoveKind::Call => src_cs.free_barred(src_idx, src),
-    };
-    Ok(Moved {
-        handle: dst.handle(),
-        release: release.map(FreedRef::as_sent),
-    })
+    // The reference is released as a sent one's: the source slot's object may be
+    // bound to the running thread, and an IPC transfer can run in the
+    // receiver's, and neither tears it down (capability-internals.md § Move).
+    src_cs.free_slot(src_idx, src, batch);
+    Ok(dst.handle())
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -242,6 +241,7 @@ mod tests
     use super::*;
     use crate::cap::derivation::harness::*;
     use crate::cap::derivation::{DERIVATION_LOCK, link_child, resolve_slot};
+    use crate::cap::freed_ref::FreedRef;
     use crate::cap::object::{KernelObjectHeader, ObjectType, release_freed};
     use crate::cap::slot::CSpaceId;
     use crate::cap::slot_header::SlotHeader;
@@ -372,6 +372,15 @@ mod tests
         move_with(src_cs, src_handle, permit, MoveKind::Reply)
     }
 
+    /// A move that a test made: the destination's handle, and the reference of the
+    /// source's slot.
+    #[derive(Debug)]
+    struct Moved
+    {
+        handle: u64,
+        release: FreedRef,
+    }
+
     /// Run `move_cap` under the lock.
     fn move_with(
         src_cs: *mut CSpace,
@@ -380,11 +389,17 @@ mod tests
         kind: MoveKind,
     ) -> Result<Moved, SyscallError>
     {
+        let mut freed = [None];
+        let mut batch = Batch::new(kind.by(), &mut freed);
         DERIVATION_LOCK.write_lock();
         // SAFETY: DERIVATION_LOCK held; test CSpaces are live and unshared.
-        let r = unsafe { move_cap(src_cs, src_handle, permit, kind) };
+        let moved = unsafe { move_cap(src_cs, src_handle, permit, kind, &mut batch) };
         DERIVATION_LOCK.write_unlock();
-        r
+        let release = batch.take().pop();
+        moved.map(|handle| Moved {
+            handle,
+            release: release.expect("source reference"),
+        })
     }
 
     /// Assert the completed shape: `dst` sits where `src` was under `root`
@@ -435,8 +450,8 @@ mod tests
 
             let Moved { handle, release } = move_general(a, handle, b).expect("move");
             assert_eq!(
-                release.map(FreedRef::object),
-                Some(obj),
+                release.object(),
+                obj,
                 "the freed source's reference is handed back"
             );
             assert_eq!(
@@ -445,7 +460,7 @@ mod tests
                 "destination reference taken, source's outstanding"
             );
             // SAFETY: the reference handed back above.
-            unsafe { release_freed(release.expect("source reference")) };
+            unsafe { release_freed(release) };
             assert_eq!(refcount(obj), 1);
 
             assert_moved(root, src, sib, &kids, dst_of(id_b, handle), obj);
@@ -542,7 +557,7 @@ mod tests
         );
         let Moved { handle, release } = move_ipc(a, handle, b).expect("transfer");
         // SAFETY: the reference handed back by the completed move.
-        unsafe { release_freed(release.expect("source reference")) };
+        unsafe { release_freed(release) };
         let dst = dst_of(ID_B, handle);
         // SAFETY: single-threaded test ownership of the leaked CSpace.
         let held = unsafe {
@@ -619,10 +634,10 @@ mod tests
         let permit = unsafe { (*b).transfer_permits(1) }.unwrap().next().unwrap();
         let Moved { release, .. } =
             move_with(a, full_handle, permit, MoveKind::Reply).expect("move");
-        assert_eq!(release.map(FreedRef::object), Some(full_obj));
+        assert_eq!(release.object(), full_obj);
         assert_eq!(refcount(full_obj), REF_COUNT_LIMIT + 1);
         // SAFETY: the reference handed back above.
-        unsafe { release_freed(release.expect("source reference")) };
+        unsafe { release_freed(release) };
         assert_eq!(refcount(full_obj), REF_COUNT_LIMIT);
         crate::cap::unregister_cspace(ID_A);
         crate::cap::unregister_cspace(ID_B);
@@ -748,9 +763,9 @@ mod tests
         // SAFETY: test CSpaces are live and unshared.
         let permit = unsafe { (*b).transfer_permits(1) }.unwrap().next().unwrap();
         let moved = move_with(a, second, permit, MoveKind::Call).expect("move");
-        let freed = moved.release.expect("source reference");
+        let freed = moved.release;
         assert_eq!(freed.object(), second_obj);
-        assert!(!freed.ends_receives());
+        assert!(!freed.receives().used);
         // SAFETY: the test's own CSpace, live and unshared.
         let sent = unsafe { &*b }.live_slot(moved.handle).unwrap().1.word();
         assert!(!sent.owes_end(), "the destination starts unused");
@@ -777,10 +792,10 @@ mod tests
         let own = move_general(a, handle, b).expect("move").handle;
         assert_eq!(origin(b, own), Origin::Own);
         let moved = move_ipc(b, own, a).expect("transfer");
-        assert_eq!(moved.release.map(FreedRef::origin), Some(Origin::Sent));
+        assert_eq!(moved.release.origin(), Origin::Sent);
         assert_eq!(origin(a, moved.handle), Origin::Sent);
         let moved = move_general(a, moved.handle, b).expect("move");
-        assert_eq!(moved.release.map(FreedRef::origin), Some(Origin::Sent));
+        assert_eq!(moved.release.origin(), Origin::Sent);
         assert_eq!(origin(b, moved.handle), Origin::Sent);
         crate::cap::unregister_cspace(ID_A);
         crate::cap::unregister_cspace(ID_B);

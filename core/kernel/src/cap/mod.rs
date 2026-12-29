@@ -59,6 +59,7 @@ pub mod ioport_bindings;
 mod lookup_model;
 pub mod mmio_mappings;
 pub mod object;
+pub mod owed;
 pub mod reaper;
 pub mod registry;
 pub mod retype;

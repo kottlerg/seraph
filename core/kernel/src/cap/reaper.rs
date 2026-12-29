@@ -262,27 +262,21 @@ const BURIED_STEP: usize = 16;
 #[cfg(not(test))]
 unsafe fn free_buried() -> bool
 {
-    use super::unfinished::{self, RELEASES};
+    use super::owed::{Batch, By};
+    use super::unfinished;
 
     if !unfinished::any_buried()
     {
         return false;
     }
     let mut freed = [None; BURIED_STEP];
-    let mut batch = super::derivation::Batch::new(&mut freed);
-    // A revoke that waits for this release waits for a CPU that works on it.
-    crate::percpu::preempt_disable();
+    let mut batch = Batch::new(By::Revoke, &mut freed);
     super::DERIVATION_LOCK.write_lock();
     // SAFETY: the lock is held.
     let _ = unsafe { unfinished::exhume(&mut batch, unfinished::all_burials()) };
-    let own = RELEASES.begin();
-    super::DERIVATION_LOCK.write_unlock();
-    // SAFETY: the freed slots' references; no lock is held.
-    unsafe { unfinished::release_batch(&batch, &own) };
-    drop(own);
-    crate::percpu::preempt_enable();
-    // SAFETY: as above, the batch as it was, its count gone.
-    unsafe { unfinished::wake_batch(&batch) };
+    let owed = batch.end_hold();
+    // SAFETY: no lock is held; the freed slots' references are the batch's.
+    unsafe { owed.release() };
     true
 }
 

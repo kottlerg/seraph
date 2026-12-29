@@ -966,35 +966,6 @@ fn end_self_delete(
     Err(SyscallError::InvalidState)
 }
 
-/// Delete a device capability: take `target`'s slot out of the derivation tree
-/// and free it, drop `DERIVATION_LOCK`, and release the reference, which
-/// withdraws the mappings and bindings made through the capability. The release
-/// is counted: a revoke that ends meanwhile, or another delete of the handle,
-/// waits until they are gone.
-///
-/// # Safety
-/// The caller is a syscall that holds `DERIVATION_LOCK` and no other lock;
-/// `target` is a slot of `cs` found occupied in this hold, whose capability is an
-/// `Mmio`, `IoPort` or `Interrupt` one.
-#[cfg(not(test))]
-#[inline(never)]
-unsafe fn delete_device(cs: &crate::cap::cspace::CSpace, target: &DeleteTarget<'_>)
-{
-    let node = crate::cap::slot::SlotId::current(cs.id(), target.index);
-    // SAFETY: DERIVATION_LOCK held; target.slot is the occupied slot node names
-    // (contract).
-    unsafe { crate::cap::unfinished::withdraw(node, cs, target.slot) };
-    let releasing = crate::cap::unfinished::RELEASES.begin();
-    let freed = cs.free_found(target.index, target.slot);
-    crate::cap::DERIVATION_LOCK.write_unlock();
-    if let Some(freed) = freed
-    {
-        // SAFETY: the freed slot's reference, which nothing else can release;
-        // the lock was dropped above.
-        unsafe { crate::cap::unfinished::release_counted(&releasing, freed) };
-    }
-}
-
 /// `SYS_CAP_DELETE` (31): delete a capability slot.
 ///
 /// arg0 = capability handle in the caller's `CSpace` (generation-checked).
@@ -1025,7 +996,7 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<super::Progress, SyscallError>
     use super::Progress;
     use crate::cap::object::ObjectType;
     use crate::cap::object::teardown::Deleted;
-    use crate::cap::unfinished::RELEASES;
+    use crate::cap::owed::{Batch, By, RELEASES};
     let slot_handle = tf.arg(0);
     let slot_idx = syscall::cap_handle_index(slot_handle);
 
@@ -1105,43 +1076,32 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<super::Progress, SyscallError>
     {
         return end_self_delete(&target, tcb, slot_idx);
     }
-    if matches!(
-        obj_type,
-        ObjectType::Mmio | ObjectType::Interrupt | ObjectType::IoPort
-    )
-    {
-        // SAFETY: DERIVATION_LOCK is held and no other lock is; the slot was
-        // found occupied in this hold, its object of such a type.
-        unsafe { delete_device(cs, &target) };
-        return Ok(Progress::Done);
-    }
 
     let node = crate::cap::slot::SlotId::current(cs.id(), target.index);
     // SAFETY: DERIVATION_LOCK held; target.slot is the occupied slot node names.
     unsafe { crate::cap::unfinished::withdraw(node, cs, target.slot) };
 
     // DERIVATION_LOCK is held, and the slot was found occupied under this hold.
-    let freed = cs.free_found(target.index, target.slot);
+    let mut freed = [None];
+    let mut batch = Batch::new(By::Delete, &mut freed);
+    cs.free_slot(target.index, target.slot, &mut batch);
+    let owed = batch.end_hold();
 
-    crate::cap::DERIVATION_LOCK.write_unlock();
-    let Some(freed) = freed
-    else
-    {
-        // No slot without an object passes resolve_delete_target.
-        return Ok(Progress::Done);
+    let mut deleted = Deleted::Done;
+    let release = |freed| {
+        // SAFETY: the running thread's syscall with no lock held; the freed slot's
+        // reference is the batch's.
+        deleted = unsafe {
+            crate::cap::object::release_deleted(
+                freed,
+                tcb,
+                slot_handle,
+                super::long_call::stops_after_batch,
+            )
+        };
     };
-
-    // Outside the lock: the release may take others.
-    // SAFETY: the freed slot's reference, which nothing else can release; the
-    // running thread's syscall with no lock held.
-    let deleted = unsafe {
-        crate::cap::object::release_deleted(
-            freed,
-            tcb,
-            slot_handle,
-            super::long_call::stops_after_batch,
-        )
-    };
+    // SAFETY: as above.
+    unsafe { owed.release_with(release) };
     Ok(match deleted
     {
         Deleted::Done => Progress::Done,
@@ -1163,7 +1123,8 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<super::Progress, SyscallError>
 /// revokes, and the derives that paid towards them, took from below it is
 /// released, whichever CPU released it, and that of every device capability a
 /// delete or a teardown took, so that no mapping or binding made through one of
-/// those is left. An object that a syscall on another CPU still uses goes when
+/// those is left; and once no call is given to a receive made through what any of
+/// them, a delete or a move took. An object that a syscall on another CPU still uses goes when
 /// that is done with it, which can be just after.
 ///
 /// # Errors
@@ -1177,8 +1138,9 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<super::Progress, SyscallError>
 #[cfg(not(test))]
 pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
 {
-    use crate::cap::derivation::{Batch, revoke_batch};
-    use crate::cap::unfinished::{self, RELEASES, Turn};
+    use crate::cap::derivation::revoke_batch;
+    use crate::cap::owed::{Batch, By, RELEASES};
+    use crate::cap::unfinished::{self, Turn};
 
     let slot_handle = tf.arg(0);
 
@@ -1205,7 +1167,7 @@ pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
     // with preemption disabled at most, no interrupt handler touches the
     // buffer, and a revoke that ends its own thread is switched away from by
     // the syscall epilogue, after this returns.
-    let mut batch = Batch::new(unsafe { super::scratch::revoked() });
+    let mut batch = Batch::new(By::Revoke, unsafe { super::scratch::revoked() });
 
     crate::cap::DERIVATION_LOCK.write_lock();
     let Some((index, slot)) = cs.live_slot(slot_handle)
@@ -1220,19 +1182,11 @@ pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
     // SAFETY: DERIVATION_LOCK held since the batch.
     let turn = unsafe { unfinished::settle(cs, index, slot, status, &mut batch) };
     let others = RELEASES.others();
-    let own = RELEASES.begin();
-    crate::cap::DERIVATION_LOCK.write_unlock();
+    let owed = batch.end_hold();
 
-    // As a sent capability's: how long a last release takes is the choice of
-    // whoever filled the object, so an object of such a size is the reaper's.
-    // SAFETY: the freed slots' references, which the batch collected; syscall
-    // context with no lock held.
-    unsafe { unfinished::release_batch(&batch, &own) };
-    drop(own);
-    // How many threads wait on an endpoint is its holders' choice, which no
-    // revoke or delete on another CPU waits for.
-    // SAFETY: as above, the batch as it was, its count gone.
-    unsafe { unfinished::wake_batch(&batch) };
+    // SAFETY: the freed slots' references are the batch's; syscall context with no
+    // lock held.
+    unsafe { owed.release() };
 
     match turn
     {
@@ -1260,6 +1214,7 @@ pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
 #[cfg(not(test))]
 pub fn sys_cap_move(tf: UserFrame) -> Result<u64, SyscallError>
 {
+    use crate::cap::owed::Batch;
     use crate::cap::transfer::{MoveKind, move_cap};
 
     let src_handle = tf.arg(0);
@@ -1289,21 +1244,19 @@ pub fn sys_cap_move(tf: UserFrame) -> Result<u64, SyscallError>
     // CSpace.
     // SAFETY: `receiver` pins the destination CSpace.
     let permit = unsafe { &*dest_cs_ptr }.general_permit()?;
+    let kind = MoveKind::Holder;
+    let mut freed = [None];
+    let mut batch = Batch::new(kind.by(), &mut freed);
     crate::cap::DERIVATION_LOCK.write_lock();
     // SAFETY: caller_cspace is live (as above); DERIVATION_LOCK is held. Both
     // CSpaces are registered: a thread is bound to one, and `receiver` pins the
     // other.
-    let moved = unsafe { move_cap(caller_cspace, src_handle, permit, MoveKind::Holder) };
-    crate::cap::DERIVATION_LOCK.write_unlock();
-
-    let moved = moved?;
-    if let Some(freed) = moved.release
-    {
-        // SAFETY: the freed source slot's reference; syscall context
-        // with no lock held (`DERIVATION_LOCK` was released above).
-        unsafe { crate::cap::object::release_freed(freed) };
-    }
-    Ok(moved.handle)
+    let moved = unsafe { move_cap(caller_cspace, src_handle, permit, kind, &mut batch) };
+    let owed = batch.end_hold();
+    // SAFETY: the freed source slot's reference, if the capability moved, is the
+    // batch's; syscall context with no lock held.
+    unsafe { owed.release() };
+    moved
 }
 
 /// One past the highest `syscall::CAP_INFO_*` selector `sys_cap_info`

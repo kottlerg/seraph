@@ -710,7 +710,7 @@ impl Steps for Kernel
     // capability end before the capability leaves the reach of a revoke for
     // good, as a delete ends them: each such slot is freed by itself and its
     // object torn down in the same step, which runs with preemption disabled and is
-    // counted (`cap::unfinished`), so a revoke that finds it gone waits for it. Until
+    // counted (`cap::owed`), so a revoke that finds it gone waits for it. Until
     // its turn the slot stays in the forest, so a revoke of an ancestor reaches
     // it however long this `CSpace` waits for its next step.
     fn free_device_slot(&mut self, cspace: Object) -> Step
@@ -739,18 +739,17 @@ impl Steps for Kernel
             }
             DeviceScan::Found(index) =>
             {
+                let mut entry = [None];
                 let id = cs.id();
                 let epoch = crate::cap::registry_epoch(id);
                 // SAFETY: closed above and still registered; `index` is the
                 // scan's; no lock is held.
-                let freed = unsafe { crate::cap::drain::free_device_slot(dying, id, epoch, index) };
-                if let Some((freed, releasing)) = freed
-                {
-                    // As a sent one's: what the object's own teardown leaves
-                    // unreferenced is not torn down in this step.
-                    // SAFETY: the freed slot's reference; no lock is held.
-                    unsafe { crate::cap::unfinished::release_counted(&releasing, freed) };
-                }
+                let owed = unsafe {
+                    crate::cap::drain::free_device_slot(dying, id, epoch, index, &mut entry)
+                };
+                // SAFETY: the freed slot's reference is the batch's; no lock is
+                // held.
+                unsafe { owed.release() };
             }
         }
         Step::More

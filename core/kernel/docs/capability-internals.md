@@ -224,8 +224,8 @@ free; no path writes an occupied slot's fields in place.
   lowered count ([ipc-internals.md](ipc-internals.md) § Wait Queues, Ordering), waits until the
   reader count reads zero (Acquire), writes the `Null` slot, and publishes the `Null` word of the
   next generation, every other bit clear. The slot is then the freeing CPU's, which gives it
-  back to the free slots. Its caller releases the slot's reference on the object only after
-  `free_slot` returns.
+  back to the free slots. The slot's reference on the object goes into the hold's `Batch`, which
+  releases it after the hold ([§ What a Leaving Capability Owes](#what-a-leaving-capability-owes)).
 - A burial ([§ Unfinished Revokes](#unfinished-revokes)), under the derivation write lock, begins as
   a free does: it uncounts the slot, sets the closing bit and waits until the reader count reads
   zero. It then writes the burial's number, and whether the slot was its endpoint's last with the
@@ -692,17 +692,18 @@ their last reference is not to pay for (`cap/reaper.rs`; the thread itself is
 choice of whoever filled the object, and a server that deletes what a client sent it did not choose.
 
 **Who tears an object down.** The free of a slot releases the slot's reference through one function,
-`cap::object::release_freed`, for each slot of a revoke and the source of a move, and for a delete
-(`release_deleted`) of all but a `CSpace` or an `AddressSpace`; every other release of a reference
+`cap::object::release_freed`, as the last act of what the hold's capabilities owe ([§ What a Leaving
+Capability Owes](#what-a-leaving-capability-owes)), except that a delete goes on itself with a
+`CSpace` or an `AddressSpace` whose last reference it holds; every other release of a reference
 goes through `release_ref`. When the reference was the last one:
 
 | Last reference dropped by | Teardown |
 |---|---|
-| a delete of a capability of the `CSpace`'s own ([§ Origin of a Capability](#origin-of-a-capability)) | here: a `CSpace` or an `AddressSpace` with pauses ([§ Unfinished Deletes](#unfinished-deletes)), any other object to the end (`dealloc_object`), but for a device capability's |
-| the free of a device capability (`Mmio`, `IoPort`, `Interrupt`) by a delete or a teardown | `LastRef::teardown`, as each release that a revoke waits for ([§ Unfinished Revokes](#unfinished-revokes)) |
+| a delete of a capability of the `CSpace`'s own, or a merge of the tail it consumes ([§ Origin of a Capability](#origin-of-a-capability)) | here: a `CSpace` or an `AddressSpace` with pauses ([§ Unfinished Deletes](#unfinished-deletes)), any other object to the end (`dealloc_object`), but for a device capability's |
+| the free of a device capability (`Mmio`, `IoPort`, `Interrupt`) by a delete or a teardown | `LastRef::teardown`, as each release that a revoke waits for ([§ What a Leaving Capability Owes](#what-a-leaving-capability-owes)) |
 | the free of any capability by a revoke, or of a buried one ([§ Unfinished Revokes](#unfinished-revokes)) by the reaper | `LastRef::teardown`: a revoke frees what others derived, whose size its caller did not choose |
 | the free of a capability that came in a message, or the source of a move | `LastRef::teardown` |
-| `release_ref`: a syscall's or a fault delivery's pin, a merge's consumed tail, a mapping record's address space, a replaced binding | `LastRef::teardown` |
+| `release_ref`: a syscall's or a fault delivery's pin, a mapping record's address space, a replaced binding | `LastRef::teardown` |
 | a dying `CSpace`'s slots | in that `CSpace`'s teardown, by whoever runs it, or, for a buried slot, by the revoke or the reaper that frees it first; an object of the types below whose capability had been sent to that `CSpace` goes to the reaper |
 | a thread bound to the `CSpace` or `AddressSpace` it frees, or stopped meanwhile by another teardown | the reaper goes on with it from the list ([§ Unfinished Deletes](#unfinished-deletes)); a `Thread` object goes to the queue, freed by its own thread (`defer_self_teardown`) or by one that was stopped while it waited for the thread to leave its CPU |
 
@@ -1096,7 +1097,7 @@ slot with the Receive right to `receivers`). A slot without the Receive right an
 binding are not counted, and a wait-set membership is no reference at all. Where a release leaves
 the count at zero, the endpoint's queued callers and parked receivers are released before the
 reference goes, by `end_receives` or, for a capability that had been sent, by the reaper ([§
-Reaper](#reaper)). `CSpace::free_slot` returns the slot's reference as a `FreedRef`
+Reaper](#reaper)). `CSpace::free_slot` puts the slot's reference into its batch as a `FreedRef`
 (`cap/freed_ref.rs`), which carries the capability's origin and what the free owes the endpoint: the
 end of the receives, when one may wait that came through the capability, and the release of every
 waiter, when it was the last with the Receive right. Any other freed capability costs one test ([§
@@ -1227,13 +1228,12 @@ The principal kernel-internal owners:
 the handle's generation and not closing; and every path that frees an occupied slot, under the
 derivation lock, closes the slot, waits until its read section is empty, and clears the slot before
 it releases the reference the slot held (no path writes an occupied slot's tag, rights, generation,
-badge or object in place): `SYS_CAP_DELETE`, the frees of a revoke's batch and of the buried slots
-(`derivation::Batch::free`), the `SYS_MEMORY_MERGE` tail, a move's freed source (`free_source`), and
-a dying `CSpace`'s device capabilities (`drain::free_device_slot`). A slot observed occupied inside
-the section therefore still holds its reference, and the increment lands before any release can
-reach zero. The one release that clears no slot, a dying CSpace's release of its slots' references
-in its teardown, runs only after every thread bound to the CSpace is stopped and off every CPU and
-the CSpace is unregistered, so no `pin_slot` can be reading it.
+badge or object in place): every such path frees it with `CSpace::free_slot` ([§ What a Leaving
+Capability Owes](#what-a-leaving-capability-owes)). A slot observed occupied inside the section
+therefore still holds its reference, and the increment lands before any release can reach zero. The
+one release that clears no slot, a dying CSpace's release of its slots' references in its teardown,
+runs only after every thread bound to the CSpace is stopped and off every CPU and the CSpace is
+unregistered, so no `pin_slot` can be reading it.
 
 
 ### Sole-Reference Observers
@@ -1650,7 +1650,7 @@ between their batches themselves ([§ Teardown](#teardown)).
 of the derivation tree write lock and at most `MAX_REVOKE_EDITS` (256) edits (`revoke_batch`). It
 repeatedly takes the first child `H` of the root out of the tree, which puts `H`'s children in its
 place at the front of the root's list, frees `H`'s slot in its owning `CSpace`, and keeps the
-reference the slot held (`derivation::Batch`). A free of a device capability counts for
+reference the slot held (`owed::Batch`). A free of a device capability counts for
 `DEVICE_EDITS` (16) edits, since the release of its reference withdraws the mappings or bindings
 made through it. The call releases the references after the hold and returns: `Interrupted` while
 the revoke has more to do, and the caller makes the call again.
@@ -1661,12 +1661,12 @@ revoke(root_handle):                       // one call
     resolve the root (occupied, not closing, handle generation current)
     status = revoke_batch(root)            // ≤ MAX_REVOKE_EDITS edits
     settle the root's entry (§ Unfinished Revokes) → More, Last or Broken
-    note the releases under way on other CPUs, and count this call's as one
+    note the batches under way on other CPUs, and count this call's as one
     release derivation tree write lock
-    release the reference of each freed slot   // outside the lock
+    settle what the freed slots owe            // § What a Leaving Capability Owes
     More   → return Interrupted
     Broken → return InvalidState
-    Last   → wait for the releases noted; return success
+    Last   → wait for the batches noted; return success
 
 revoke_batch(root):
     loop:
@@ -1695,11 +1695,9 @@ wants the subtree gone therefore repeats the revoke until it succeeds before it 
 capability, as `cap_revoke_all` of `shared/syscall` does.
 
 **The answer.** A revoke that succeeds found nothing below its root in the hold of its last batch,
-and by the time it returns, the references of the slots that revokes and derives took from below the
-root are released, on whichever CPU, so no mapping or binding made through one of those capabilities
-is left. What a holder of one does in a syscall that has not ended is not covered: a delete or a
-move that freed the slot itself, or a call that holds a pin on the object, ends on its own CPU, and
-the object goes with it.
+and by the time it returns no mapping or binding made through a device capability that was below the
+root is left, and no receive made through a Receive one, whichever call, thread or CPU took it ([§
+What a Leaving Capability Owes](#what-a-leaving-capability-owes), which says what that leaves out).
 
 A `CSpace` reaching refcount zero first stops every thread bound to it
 (`sched::stop_bound_batch`, one batch a step, see
@@ -1763,9 +1761,9 @@ was childless in its last hold.
 **Release outside the lock:** The derivation tree lock and the source IPC locks are separate outer
 roots of the lock hierarchy (see [scheduling-internals.md](scheduling-internals.md) § Lock
 Hierarchy). `SYS_CAP_REVOKE` acquires no IPC object lock while it holds the derivation tree write
-lock. It releases the references its batch kept once it has given the lock up (`release_freed`),
-each as a sent capability's: an object whose teardown is as long as its owner made it goes to the
-reaper, and a device object is withdrawn here ([§ Reaper](#reaper)).
+lock. It releases the references its batch kept once it has given the lock up, each as a sent
+capability's: an object whose teardown is as long as its owner made it goes to the reaper, and a
+device object is withdrawn here ([§ Reaper](#reaper)).
 
 ### Unfinished Revokes
 
@@ -1819,28 +1817,85 @@ decides how many revokes it leaves unfinished. A revoker that never finishes one
 in the system two burials, and only until its tree is empty, which its own derives and everyone's
 bring about.
 
-**What the answer waits for.** A burial or another revoke can have taken a capability from below the
-root whose mapping is still being withdrawn. The revoke therefore ends only once every slot buried
-before its tree was empty is exhumed, which its waiting entry records, so that later burials do not
-hold it back, and once every release under way in its last hold is over (`Releases`). A delete that
-finds its slot empty waits for the releases then under way too, since one can be that of its
-capability. The releases of revokes, of the reaper's exhumations, and of the device capabilities
-that a delete or the teardown of a `CSpace` frees are counted in two counts in turn. One that begins
-counts in the count of the present phase, and the phase advances only when the other count is zero,
-so two advances after an instant every release that was under way at it is over, however many have
-begun since. The wait is outside the lock, with interrupt windows, in which the CPU answers the TLB
-shootdowns those releases can wait for. Each release is one batch's at most, gives the reaper every
-object whose size its maker chose (`release_counted`), and keeps its CPU (interrupts masked, or
-preemption disabled in the reaper), so the wait is at most the rest of one batch's release on each
-other CPU.
+A waiting entry's number is what lets later burials not hold its revoke back. Apart from the
+exhumed slots the answer waits for what the freed ones owe (next section).
 
-How many threads wait to receive on an endpoint is its holders' choice too, so the count covers only
-the cut of their receives ([ipc-internals.md](ipc-internals.md) § Wait Queues, Interrupt drain),
-after which no call is given to one of them. The batch's other references are released in the count
-as well (`release_batch`); the wakes of the receivers, and the release of the references to those
-endpoints, follow once it is lowered (`wake_batch`). So when a revoke or a delete answers 0, no
-receive made through a capability it answers for takes a call, but another CPU can still be waking
-the threads that made one, which then return `Interrupted` or `NoReceiver`.
+### What a Leaving Capability Owes
+
+A capability leaves its slot by eight paths, and the reference the slot held is released after the
+hold of the derivation lock that took it: the release takes other locks, and withdraws the mappings
+and bindings made through a device capability or ends the receives made through a Receive one. In
+between no revoke finds the capability, so a revoke on another CPU must not answer yet. One
+mechanism (`cap/owed`) does this for every path.
+
+**States.** A capability that leaves its slot is in one of these, in this order:
+
+| State | Holds | Ended by |
+|---|---|---|
+| linked | its slot, in the tree, open to lookups | a burial or a free |
+| buried | its closed slot, on the grave with a number; uncounted at its object | a free: an exhumation, or a delete by its handle |
+| taken | its reference, in the `Batch` of the hold that freed the slot | the end of that hold (`Batch::end_hold`) |
+| owed | its reference, in that hold's `Owed`, and, when it owes what an answer waits for, the *count* | the counted part of `Owed::settle`, which ends with the count |
+| settled | nothing made through it that takes effect; its threads' wakes, or a release that no answer waits for, can be left | the rest of `Owed::settle` |
+
+**Paths.**
+
+| Path | Takes a capability from | `By` | Counted |
+|---|---|---|---|
+| a call of a revoke | linked or buried to owed | `Revoke` | always |
+| the reaper's exhumation | buried to owed | `Revoke` | always |
+| the payment of a derive | linked to buried | none, since it frees nothing | no |
+| a delete, or a merge of the linked tail it consumes | linked or buried to owed | `Delete` | a device capability, or one that a receive may wait through |
+| `SYS_CAP_MOVE`, a reply's message | linked to owed, the destination linked in the same hold | `Move` | as a delete |
+| a call's message | as a move | `Call`: the call has ended the receives before it sent | a device capability |
+| the teardown of a `CSpace`, its device capabilities | linked or buried to owed, one a hold | `Delete` | always |
+| the teardown of a `CSpace`, the others | linked or buried out of the forest, and then released | none: its threads are stopped, so no receive is left | no |
+
+**Invariants (MUST).**
+
+1. An answer of 0 means that no mapping or binding made through a device capability it answers for
+   is left, and no receive made through a Receive one: a revoke answers for every capability that
+   was below its own, a delete for its own. What this leaves out is below.
+2. What is done while the count is raised takes a time that no client sets.
+3. The count is raised in the hold that frees the slot, and lowered before the first act whose
+   length a client can choose.
+
+**One way through.** `CSpace::free_slot` is the only free of a slot in the forest, and hands the
+reference to nothing but the `Batch` it is given. `Batch::end_hold` raises the count, if one of the
+freed capabilities needs it, and gives the lock up; nothing else makes an `Owed`, and nothing but
+`Owed::settle` gives its references out. A debug build asserts that neither value is dropped with a
+reference in it. `settle` does, in this order:
+
+1. While the count is raised: the cut of the receives on each endpoint a freed capability owes one
+   ([ipc-internals.md](ipc-internals.md) § Wait Queues, Interrupt drain), and the release of each
+   reference that is a sent capability's, which leaves to the reaper every object whose size its
+   maker chose ([§ Reaper](#reaper)). A revoke's, a move's and a device capability's references are
+   all released so, whatever their origin.
+2. The end of the count.
+3. The wakes of the receivers whose receives ended, as many as the endpoint's holders made wait,
+   with the release of the references to those endpoints, and the release of the references a delete
+   took from the `CSpace`'s own capabilities, whose objects its caller made as large as it chose.
+
+**The count.** `Releases` counts the batches under way in two counts in turn. One that begins counts
+in the count of the present phase, and the phase advances only when the other count is zero, so two
+advances after an instant every batch that was under way at it is over, however many have begun
+since. A revoke that finds its tree empty and every earlier burial exhumed waits for the batches
+then under way, and so does a delete that finds its slot empty, since one of them can be that of its
+capability. The wait is outside the lock, with interrupt windows, in which the CPU answers the TLB
+shootdowns those batches can wait for. Preemption is disabled while a CPU's batch is counted, so the
+wait is at most the rest of one batch's counted part on each other CPU.
+
+**What the first invariant leaves out.**
+
+- A syscall that holds the object pinned, a map or a bind under way among them, lets it go when it
+  ends, and the mappings and bindings go then.
+- A thread whose receive another CPU ended can still be being woken. It returns `Interrupted` or
+  `NoReceiver`, and no call is given to it.
+- A delete of the destination's capability by a guessed handle, before the move that puts it there
+  has returned: the mover's reference can be the object's last, and goes with the move.
+
+`owed/model.rs` checks the invariants at every interleaving of the paths, over the kernel's own
+count, rule and order, and that each wrong form of them that a review found breaks one.
 
 ### Teardown Drain
 
@@ -1872,9 +1927,9 @@ The device capabilities go first (`next_device_slot`, `free_device_slot`), each 
 takes no lock and freed under one hold, because their teardown ends mappings and bindings that a
 revoke above the slot promises are gone when it returns. Until such a slot's hold the capability is
 in the forest, where a revoke reaches and frees it; from the hold on its object is torn down with no
-other thread able to run on the CPU between, and the release is counted as a delete's is ([§
-Unfinished Revokes](#unfinished-revokes)), so a revoke that no longer finds the slot waits until it
-is over. A `CSpace` that waits for the reaper has every slot in the forest still.
+other thread able to run on the CPU between, and what it owes is counted ([§ What a Leaving
+Capability Owes](#what-a-leaving-capability-owes)), so a revoke that no longer finds the slot waits
+until it is over. A `CSpace` that waits for the reaper has every slot in the forest still.
 
 Every splice leaves the forest consistent, so the drain releases the derivation lock between holds,
 taking the interrupts pending on its CPU there or pausing ([§ Global Derivation
@@ -1916,8 +1971,8 @@ move(src, dst):
             unless an IPC transfer checked the whole message first)
         fill dst with the permit
         dst takes src's links; every slot that names src names dst
-        free src
-    after the hold: dec_ref the object for the freed src slot
+        free src into the hold's batch
+    after the hold: settle what the freed src slot owes
 ```
 
 IPC transfer resolves both `CSpace`s through the registry under the derivation lock, from the
@@ -1927,7 +1982,10 @@ unregistered and freed, whereas a `CSpace` that resolves stays allocated for the
 unregistration happens under the same lock and the storage is released only after it. The freed
 source slot's reference can be the object's last, when another thread freed the destination
 meanwhile. It is then released as a sent capability's is, whatever its origin ([§ Reaper](#reaper)):
-a transfer runs inside IPC delivery, in a thread that asked for no teardown.
+a transfer runs inside IPC delivery, in a thread that asked for no teardown. Of a device capability
+that release withdraws the mappings and bindings made through it, so it is counted as a delete's is
+([§ What a Leaving Capability Owes](#what-a-leaving-capability-owes)): a revoke that freed the
+destination waits for it.
 
 ### Safe Delegation: the "Derive Twice" Pattern
 

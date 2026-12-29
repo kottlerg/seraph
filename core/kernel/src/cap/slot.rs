@@ -129,7 +129,7 @@ impl SlotId
 /// relevant object creation path (`CSpace::insert_cap` in
 /// core/kernel/src/cap/cspace.rs stores any tag unchanged).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CapTag
 {
     /// Empty slot — no capability present.

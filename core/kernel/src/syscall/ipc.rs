@@ -385,21 +385,10 @@ unsafe fn end_carried_receives(cspace: *mut CSpace, handles: &[u64]) -> Result<(
     Ok(())
 }
 
-/// The references of the source slots one message's transfer freed, which the
-/// caller releases once `DERIVATION_LOCK` is released.
+/// Room for the references of the source slots that one message's transfer frees,
+/// until it has released them.
 #[cfg(not(test))]
 type SourceRefs = [Option<crate::cap::freed_ref::FreedRef>; MSG_CAP_SLOTS_MAX];
-
-/// What [`transfer_in_one_hold`] did.
-#[cfg(not(test))]
-enum HoldOutcome
-{
-    /// Every cap has moved.
-    Moved,
-    /// The receiver's `CSpace` has too few free slots, and nothing moved: it is
-    /// pinned for a grow outside the hold.
-    Short(ReceiverPin),
-}
 
 /// A receiver's `CSpace`, kept live by a reference on its wrapper while a
 /// transfer grows it with no lock held. Dropped with no lock held, in syscall
@@ -454,6 +443,8 @@ impl Drop for ReceiverPin
 /// One `DERIVATION_LOCK` hold of [`transfer_caps`]: resolve both `CSpace`s,
 /// validate every source slot, and move every cap, into the slots of
 /// `permits` or, when that is `None`, of permits taken here without a grow.
+/// The freed source slots go into `batch`. Returns the receiver's `CSpace` when it
+/// has too few free slots and nothing moved, pinned for a grow outside the hold.
 /// `kind` says whose message it is ([`MoveKind::Call`] or
 /// [`MoveKind::Reply`]). A call's Receive capabilities are barred last, once
 /// nothing else can refuse the message or put its move off, so a hold that
@@ -468,65 +459,60 @@ impl Drop for ReceiverPin
 /// As for [`transfer_caps`]; nothing has moved, and `permits` are given back.
 ///
 /// # Safety
-/// As for [`transfer_caps`]. `permits` are for `src_handles.len()` slots of the
+/// As for [`transfer_caps`], but for `DERIVATION_LOCK`, which the caller holds
+/// for writing, and whose hold `batch` is for, of [`MoveKind::by`]. `permits` are for `src_handles.len()` slots of the
 /// `CSpace` that `dst` names, which the caller pins.
 #[cfg(not(test))]
-unsafe fn transfer_in_one_hold(
+unsafe fn transfer_in_hold(
     kind: MoveKind,
     src: crate::cap::CSpaceIdentity,
     src_handles: &[u64],
     dst: crate::cap::CSpaceIdentity,
     permits: Option<crate::cap::cspace::SlotPermits<'_>>,
     dst_handles_out: &mut [u64; MSG_CAP_SLOTS_MAX],
-    releases: &mut SourceRefs,
-) -> Result<HoldOutcome, SyscallError>
+    batch: &mut crate::cap::owed::Batch<'_>,
+) -> Result<Option<ReceiverPin>, SyscallError>
 {
     use crate::cap::transfer::{bar_receives, check_transfer_ref_limits, move_cap};
 
-    crate::cap::DERIVATION_LOCK.write_lock();
-    let settled = (|| {
-        let src_cspace = src.lookup().ok_or(SyscallError::InvalidCapability)?;
-        let dst_cspace = dst.lookup().ok_or(SyscallError::InvalidCapability)?;
-        // SAFETY: registry-resolved under DERIVATION_LOCK, so live.
-        let src_ref = unsafe { &*src_cspace };
-        prevalidate_transfer_slots(src_ref, src_handles)?;
-        // SAFETY: DERIVATION_LOCK is held.
-        unsafe { check_transfer_ref_limits(src_ref, src_handles) }?;
-        // SAFETY: as for the source.
-        let dst_ref = unsafe { &*dst_cspace };
-        let Some(permits) = permits.or_else(|| dst_ref.try_transfer_permits(src_handles.len()))
-        else
-        {
-            // SAFETY: registry-resolved under the DERIVATION_LOCK held.
-            return unsafe { ReceiverPin::new(dst_cspace) }
-                .map(HoldOutcome::Short)
-                .ok_or(SyscallError::InvalidCapability);
-        };
+    let src_cspace = src.lookup().ok_or(SyscallError::InvalidCapability)?;
+    let dst_cspace = dst.lookup().ok_or(SyscallError::InvalidCapability)?;
+    // SAFETY: registry-resolved under DERIVATION_LOCK, so live.
+    let src_ref = unsafe { &*src_cspace };
+    prevalidate_transfer_slots(src_ref, src_handles)?;
+    // SAFETY: DERIVATION_LOCK is held.
+    unsafe { check_transfer_ref_limits(src_ref, src_handles) }?;
+    // SAFETY: as for the source.
+    let dst_ref = unsafe { &*dst_cspace };
+    let Some(permits) = permits.or_else(|| dst_ref.try_transfer_permits(src_handles.len()))
+    else
+    {
+        // SAFETY: registry-resolved under the DERIVATION_LOCK held.
+        return unsafe { ReceiverPin::new(dst_cspace) }
+            .map(Some)
+            .ok_or(SyscallError::InvalidCapability);
+    };
 
-        if kind == MoveKind::Call
-        {
-            // SAFETY: DERIVATION_LOCK is held, and every handle moves below.
-            unsafe { bar_receives(src_ref, src_handles) }?;
-        }
+    if kind == MoveKind::Call
+    {
+        // SAFETY: DERIVATION_LOCK is held, and every handle moves below.
+        unsafe { bar_receives(src_ref, src_handles) }?;
+    }
 
-        // `src_handles` holds at most MSG_CAP_SLOTS_MAX handles, so each has
-        // its entry in the two per-cap arrays, and its permit.
-        let per_cap = dst_handles_out.iter_mut().zip(releases.iter_mut());
-        for ((&src_handle, permit), (out, release)) in src_handles.iter().zip(permits).zip(per_cap)
-        {
-            // SAFETY: DERIVATION_LOCK is held; both CSpaces were resolved
-            // through the registry under it; a call's were barred above.
-            let moved = unsafe { move_cap(src_cspace, src_handle, permit, kind) };
-            // The validation above passed and every destination slot is held,
-            // so no move fails in correct operation.
-            debug_assert!(moved.is_ok(), "a move failed after its validation");
-            *out = moved.as_ref().map_or(0, |moved| moved.handle);
-            *release = moved.ok().and_then(|moved| moved.release);
-        }
-        Ok(HoldOutcome::Moved)
-    })();
-    crate::cap::DERIVATION_LOCK.write_unlock();
-    settled
+    // `src_handles` holds at most MSG_CAP_SLOTS_MAX handles, so each has
+    // its entry in the handles and in the batch, and its permit.
+    let slots = src_handles.iter().zip(permits).zip(dst_handles_out);
+    for ((&src_handle, permit), out) in slots
+    {
+        // SAFETY: DERIVATION_LOCK is held; both CSpaces were resolved
+        // through the registry under it; a call's were barred above.
+        let moved = unsafe { move_cap(src_cspace, src_handle, permit, kind, batch) };
+        // The validation above passed and every destination slot is held,
+        // so no move fails in correct operation.
+        debug_assert!(moved.is_ok(), "a move failed after its validation");
+        *out = moved.unwrap_or(0);
+    }
+    Ok(None)
 }
 
 /// Move the caps named by `src_handles[..cap_count]` from the `CSpace` that
@@ -543,7 +529,7 @@ unsafe fn transfer_in_one_hold(
 /// Validation and every move run under one
 /// `DERIVATION_LOCK` hold with both `CSpace`s resolved through the registry from
 /// the identities the caller copied out of each thread while it was live
-/// ([`transfer_in_one_hold`]). That hold takes the destination's slot permits when
+/// ([`transfer_in_hold`]). That hold takes the destination's slot permits when
 /// so many slots are free. When they are not, the receiver's `CSpace` is
 /// pinned, the permits are taken outside the hold, growing it, and one more
 /// hold moves with them: it cannot fall short again. A move costs the same
@@ -562,7 +548,7 @@ unsafe fn transfer_in_one_hold(
 /// # Safety
 /// Syscall context with interrupts disabled and no lock held: the lock is
 /// taken here, and each freed source slot's reference is dropped
-/// through `cap::object::release_freed`, whose contract excludes every lock it
+/// as `cap::object::release_freed` drops it, whose contract excludes every lock it
 /// names.
 #[cfg(not(test))]
 unsafe fn transfer_caps(
@@ -573,6 +559,9 @@ unsafe fn transfer_caps(
     dst_handles_out: &mut [u64; MSG_CAP_SLOTS_MAX],
 ) -> Result<usize, SyscallError>
 {
+    use crate::cap::DERIVATION_LOCK;
+    use crate::cap::owed::Batch;
+
     let src_handles = leading(src_handles, MSG_CAP_SLOTS_MAX);
     let cap_count = src_handles.len();
     if cap_count == 0
@@ -580,48 +569,53 @@ unsafe fn transfer_caps(
         return Ok(0);
     }
 
-    let mut releases: SourceRefs = [None; MSG_CAP_SLOTS_MAX];
-    // SAFETY: this function's contract; no permits are passed.
-    let first = unsafe {
-        transfer_in_one_hold(
+    let mut freed: SourceRefs = [None; MSG_CAP_SLOTS_MAX];
+    let mut batch = Batch::new(kind.by(), &mut freed);
+    // Pinned until the second hold is over.
+    let receiver;
+    DERIVATION_LOCK.write_lock();
+    // SAFETY: this function's contract, in the hold; no permits are passed.
+    let mut short = unsafe {
+        transfer_in_hold(
             kind,
             src,
             src_handles,
             dst,
             None,
             dst_handles_out,
-            &mut releases,
+            &mut batch,
         )
-    }?;
-    if let HoldOutcome::Short(receiver) = first
+    };
+    if let Ok(Some(pinned)) = short
     {
+        DERIVATION_LOCK.write_unlock();
+        receiver = pinned;
         let permits = Some(receiver.cspace().transfer_permits(cap_count)?);
-        // SAFETY: this function's contract; the permits are for the CSpace
-        // `receiver` pins, which `dst` named in the first hold.
-        let second = unsafe {
-            transfer_in_one_hold(
+        DERIVATION_LOCK.write_lock();
+        // SAFETY: as above; the permits are for the CSpace `receiver` pins,
+        // which `dst` named in the first hold.
+        short = unsafe {
+            transfer_in_hold(
                 kind,
                 src,
                 src_handles,
                 dst,
                 permits,
                 dst_handles_out,
-                &mut releases,
+                &mut batch,
             )
-        }?;
-        debug_assert!(
-            matches!(second, HoldOutcome::Moved),
-            "transfer_caps: short of slots with every permit held"
-        );
+        };
     }
-
-    for freed in releases.iter().flatten()
-    {
-        // SAFETY: each is a freed source slot's reference; syscall context
-        // with no lock held (`DERIVATION_LOCK` was released above; the caller
-        // holds none, per this function's contract).
-        unsafe { crate::cap::object::release_freed(*freed) };
-    }
+    // What the freed source slots owe, or nothing when the message was refused.
+    // SAFETY: syscall context with no lock held once the hold ends here (the
+    // caller holds none, per this function's contract); the freed slots'
+    // references are the batch's.
+    unsafe { batch.end_hold().release() };
+    debug_assert!(
+        !matches!(short, Ok(Some(_))),
+        "transfer_caps: short of slots with every permit held"
+    );
+    short?;
 
     Ok(cap_count)
 }

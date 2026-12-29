@@ -62,7 +62,7 @@
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use super::cspace::CSpace;
-use super::freed_ref::FreedRef;
+use super::owed::Batch;
 use super::slot::{CapabilitySlot, SlotId, SlotLink};
 
 const WRITE_LOCKED: u32 = u32::MAX;
@@ -550,74 +550,6 @@ pub unsafe fn replace(old: SlotId, new: SlotId)
 /// tree takes further calls.
 pub const MAX_REVOKE_EDITS: usize = 256;
 
-/// The edits of a batch that the free of a device capability counts for: its
-/// release withdraws every mapping or binding made through it.
-pub const DEVICE_EDITS: u32 = 16;
-
-/// The slots a caller frees in one hold of `DERIVATION_LOCK`: the references they
-/// held, which it releases after the hold, and what is left of the edits it may
-/// make.
-pub struct Batch<'a>
-{
-    freed: &'a mut [Option<FreedRef>],
-    /// The entries of `freed` written.
-    count: usize,
-    edits: u32,
-}
-
-impl<'a> Batch<'a>
-{
-    /// An empty batch of at most `freed`'s length of edits.
-    pub fn new(freed: &'a mut [Option<FreedRef>]) -> Self
-    {
-        let edits = u32::try_from(freed.len()).unwrap_or(u32::MAX);
-        Self {
-            freed,
-            count: 0,
-            edits,
-        }
-    }
-
-    /// Whether the batch may free another slot.
-    pub fn has_room(&self) -> bool
-    {
-        self.edits != 0
-    }
-
-    /// Free `slot`, the occupied slot at `index` of `cs`, which is out of the tree,
-    /// and keep the reference it held.
-    pub fn free(&mut self, cs: &CSpace, index: core::num::NonZeroU32, slot: &CapabilitySlot)
-    {
-        let cost = if super::drain::names_device(slot)
-        {
-            DEVICE_EDITS
-        }
-        else
-        {
-            1
-        };
-        self.edits = self.edits.saturating_sub(cost);
-        // A free costs an edit at least and the batch began with one an entry,
-        // so an entry is left. Were none, the object would keep the reference:
-        // leaked, never freed while referenced.
-        if let Some(freed) = cs.free_found(index, slot)
-            && let Some(entry) = self.freed.get_mut(self.count)
-        {
-            *entry = Some(freed);
-            self.count = self.count.saturating_add(1);
-        }
-    }
-
-    /// The references the freed slots held.
-    pub fn freed(&self) -> impl Iterator<Item = FreedRef>
-    {
-        self.freed
-            .iter()
-            .take(self.count)
-            .filter_map(|freed| *freed)
-    }
-}
-
 /// How a [`revoke_batch`] ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchStatus
@@ -672,7 +604,7 @@ pub unsafe fn revoke_batch(
         // so every step frees a slot and the walk needs no stack.
         // SAFETY: DERIVATION_LOCK held; slot is the live slot head names.
         let sound = unsafe { splice_out(head, slot) };
-        batch.free(cs, head.index, slot);
+        cs.free_slot(head.index, slot, batch);
         if !sound
         {
             return BatchStatus::DeadLink;
@@ -776,6 +708,8 @@ fn log_dead_link(dead: SlotId, context: &str)
 pub(crate) mod harness
 {
     use super::*;
+    use crate::cap::freed_ref::FreedRef;
+    use crate::cap::owed::By;
     use crate::cap::slot::CapTag;
     use core::num::NonZeroU32;
 
@@ -790,12 +724,12 @@ pub(crate) mod harness
     ) -> (Vec<FreedRef>, BatchStatus)
     {
         let mut freed = [None; MAX_REVOKE_EDITS];
-        let mut batch = Batch::new(&mut freed[..budget]);
+        let mut batch = Batch::new(By::Revoke, &mut freed[..budget]);
         // SAFETY: contract.
         let slot = unsafe { resolve_slot(root) }.expect("a live root");
         // SAFETY: contract.
         let status = unsafe { revoke_batch(root, slot, &mut batch) };
-        (batch.freed().collect(), status)
+        (batch.take(), status)
     }
 
     /// [`revoke_subtree_batch_with_budget`] of the syscall's batch.
@@ -1474,7 +1408,7 @@ mod tests
         }
         // The middle child freed without a splice, and its index taken.
         // SAFETY: single-threaded test ownership.
-        unsafe { (*cs).free_slot(kids[1].index.get()) };
+        unsafe { (*cs).free_one(kids[1].index.get()) };
         DERIVATION_LOCK.write_unlock();
         let other = occupy(cs, ID);
 
@@ -1521,7 +1455,7 @@ mod tests
         // Simulate the corruption the free-path invariant forbids: the
         // child is freed without being unlinked first.
         // SAFETY: single-threaded test ownership.
-        unsafe { (*cs).free_slot(child.index.get()) };
+        unsafe { (*cs).free_one(child.index.get()) };
         // SAFETY: DERIVATION_LOCK held.
         let (objects, status) = unsafe { revoke_subtree_batch(root) };
         let collected = objects.len();

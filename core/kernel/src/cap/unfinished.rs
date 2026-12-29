@@ -29,7 +29,7 @@
 //! A revoke promises that the mappings and bindings made below its capability
 //! are gone when it answers that it has ended. So it ends only once every slot
 //! buried before its tree was empty has been exhumed, by whichever CPU, and once
-//! every release that was under way then is over ([`Releases`]). A delete that
+//! every release that was under way then is over (`cap::owed`). A delete that
 //! finds its capability gone waits for those too, since it promises the same of
 //! that capability.
 //!
@@ -41,14 +41,14 @@
 //! its header ([`HeaderWord::listed`](super::slot_header::HeaderWord::listed)), so
 //! its free, its move and its burial take the entry off with it.
 //!
-//! Everything here is read and written under `DERIVATION_LOCK`, but for the end of a
-//! release, which only lowers a count.
+//! Everything here is read and written under `DERIVATION_LOCK`.
 
 use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use super::cspace::CSpace;
-use super::derivation::{Batch, BatchStatus, first_child, resolve_in, splice_out};
+use super::derivation::{BatchStatus, first_child, resolve_in, splice_out};
+use super::owed::Batch;
 use super::slot::{CapabilitySlot, SlotId, SlotLink};
 
 /// The unfinished revokes of one `CSpace` that derives pay towards. A revoke past
@@ -399,7 +399,7 @@ pub unsafe fn exhume(batch: &mut Batch<'_>, until: u64) -> bool
         }
         // SAFETY: contract; `slot` is on the list.
         unsafe { unbury(slot) };
-        batch.free(cs, id.index, slot);
+        cs.free_slot(id.index, slot, batch);
     }
 }
 
@@ -476,204 +476,6 @@ pub unsafe fn settle(
     Turn::More
 }
 
-/// The batches of freed references whose release is under way: those of revokes
-/// and of the reaper's exhumations, and a device capability's that a delete or the
-/// teardown of its `CSpace` freed.
-///
-/// The reference of a slot is released after the lock's hold that freed it, so
-/// a revoke that finds its tree empty waits for the releases then under way:
-/// one can be withdrawing a mapping made below its capability. They are
-/// counted in two counts in turn. A release that begins is counted in the count
-/// of the present phase, and the phase advances only when the other count is
-/// zero, so two advances after an instant every release that was under way at it
-/// is over, whatever has begun since.
-pub struct Releases
-{
-    phase: AtomicU64,
-    under_way: [AtomicU32; 2],
-}
-
-/// The kernel's releases.
-pub static RELEASES: Releases = Releases::new();
-
-/// A batch counted as under way, from [`Releases::begin`] until it is dropped, when
-/// every mapping, binding and receive made through the batch's capabilities has
-/// ended.
-#[must_use = "a release is counted until this is dropped"]
-pub struct UnderWay<'a>(&'a AtomicU32);
-
-/// Release the reference of a freed slot that `_counted` counts, as a sent
-/// capability's whatever its origin: the object of a device capability is torn
-/// down here, and an unreferenced object whose size its maker chose is the
-/// reaper's. That bounds [`Releases::wait`].
-///
-/// # Safety
-/// As for [`super::object::release_freed`].
-#[cfg(not(test))]
-pub unsafe fn release_counted(_counted: &UnderWay<'_>, freed: super::freed_ref::FreedRef)
-{
-    // SAFETY: contract.
-    unsafe { super::object::release_freed(freed.as_sent()) };
-}
-
-/// Release the references of `batch` that `count` counts, as [`release_counted`]
-/// does, but for each Receive capability that a receive came through, which
-/// owes its endpoint's waiting receives their end: those are ended here
-/// ([`cut_freed`](crate::ipc::endpoint::cut_freed)), once for a run of
-/// such capabilities on one endpoint, and [`wake_batch`] does the rest, as long
-/// as the endpoint's holders made it, once the count is gone.
-///
-/// # Safety
-/// The references are the caller's, which calls [`wake_batch`] with the same
-/// batch next. Otherwise as for [`super::object::release_freed`].
-#[cfg(not(test))]
-pub unsafe fn release_batch(batch: &Batch<'_>, count: &UnderWay<'_>)
-{
-    let mut run = super::freed_ref::DrainRun::default();
-    for freed in batch.freed()
-    {
-        let freed = run.owed(freed);
-        if freed.receives().used
-        {
-            // SAFETY: the slot's reference keeps the endpoint live; the rest is
-            // the contract.
-            unsafe { crate::ipc::endpoint::cut_freed(freed) };
-        }
-        else
-        {
-            // SAFETY: contract.
-            unsafe { release_counted(count, freed) };
-        }
-    }
-}
-
-/// Wake the receivers whose receives [`release_batch`] ended, and release the
-/// references it left.
-///
-/// # Safety
-/// `batch` is the one [`release_batch`] had, unchanged, and is not used again;
-/// no release is counted for it any more. Otherwise as there.
-#[cfg(not(test))]
-pub unsafe fn wake_batch(batch: &Batch<'_>)
-{
-    let mut run = super::freed_ref::DrainRun::default();
-    for freed in batch.freed()
-    {
-        let freed = run.owed(freed);
-        if freed.receives().used
-        {
-            // SAFETY: the slot's reference, still held, keeps the endpoint live;
-            // the rest is the contract.
-            unsafe { crate::ipc::endpoint::wake_freed(freed) };
-            // SAFETY: contract.
-            unsafe { super::object::release_freed(freed.as_sent().woken()) };
-        }
-    }
-}
-
-impl Drop for UnderWay<'_>
-{
-    fn drop(&mut self)
-    {
-        self.0.fetch_sub(1, Ordering::Release);
-    }
-}
-
-/// What [`Releases::wait`] waits for.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Others(Option<u64>);
-
-impl Releases
-{
-    const fn new() -> Self
-    {
-        Self {
-            phase: AtomicU64::new(0),
-            under_way: [const { AtomicU32::new(0) }; 2],
-        }
-    }
-
-    /// The count of phase `phase`.
-    fn count(&self, phase: u64) -> &AtomicU32
-    {
-        let [even, odd] = &self.under_way;
-        if phase & 1 == 0 { even } else { odd }
-    }
-
-    /// The releases under way now. Under `DERIVATION_LOCK`, before the caller's own
-    /// begins.
-    pub fn others(&self) -> Others
-    {
-        let idle = self
-            .under_way
-            .iter()
-            // Acquire: with the end's Release, what an ended release did
-            // happens before the answer that it has.
-            .all(|count| count.load(Ordering::Acquire) == 0);
-        Others((!idle).then(|| self.phase.load(Ordering::Relaxed)))
-    }
-
-    /// Count the release of what the caller freed in this hold of
-    /// `DERIVATION_LOCK`. The caller stays on its CPU until it ends it, so that a
-    /// waiter waits for work that runs.
-    pub fn begin(&self) -> UnderWay<'_>
-    {
-        let count = self.count(self.phase.load(Ordering::Relaxed));
-        // One a CPU at most.
-        count.fetch_add(1, Ordering::Relaxed);
-        UnderWay(count)
-    }
-
-    /// Advance the phase if it can be, and return whether every one of `others`
-    /// is over. Under `DERIVATION_LOCK`.
-    pub fn over(&self, others: Others) -> bool
-    {
-        let Some(then) = others.0
-        else
-        {
-            return true;
-        };
-        let now = self.phase.load(Ordering::Relaxed);
-        if now.wrapping_sub(then) >= 2
-        {
-            return true;
-        }
-        let next = now.wrapping_add(1);
-        // Acquire: as in `others`.
-        if self.count(next).load(Ordering::Acquire) == 0
-        {
-            self.phase.store(next, Ordering::Relaxed);
-        }
-        false
-    }
-
-    /// Wait until every one of `others` is over: at most one batch's release on
-    /// each other CPU, none of which gives up its CPU.
-    ///
-    /// The caller holds no lock and has no release under way, and runs where an
-    /// interrupt window may open, in which it answers the TLB shootdowns those
-    /// releases can wait for.
-    #[cfg(not(test))]
-    pub fn wait(&self, others: Others)
-    {
-        if others.0.is_none()
-        {
-            return;
-        }
-        loop
-        {
-            super::DERIVATION_LOCK.write_lock();
-            let over = self.over(others);
-            super::DERIVATION_LOCK.write_unlock();
-            if over
-            {
-                return;
-            }
-            super::object::interrupt_window();
-        }
-    }
-}
-
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -686,6 +488,7 @@ pub(super) mod tests
     use crate::cap::derivation::{
         DERIVATION_LOCK, MAX_REVOKE_EDITS, link_child, resolve_slot, revoke_batch,
     };
+    use crate::cap::owed::By;
     use crate::cap::slot::CSpaceId;
 
     /// The payees and the grave are the kernel's one of each, so the tests that
@@ -712,7 +515,7 @@ pub(super) mod tests
         // SAFETY: a leaked, registered test CSpace.
         let cs = unsafe { &*cs };
         let mut entries = [None; MAX_REVOKE_EDITS];
-        let mut batch = Batch::new(&mut entries[..budget]);
+        let mut batch = Batch::new(By::Revoke, &mut entries[..budget]);
         let turn = held(|| {
             // SAFETY: DERIVATION_LOCK held; root is live.
             let slot = unsafe { resolve_slot(root) }.expect("root");
@@ -721,7 +524,7 @@ pub(super) mod tests
             // SAFETY: as above.
             unsafe { settle(cs, root.index, slot, status, &mut batch) }
         });
-        (batch.freed().count(), turn)
+        (batch.take().len(), turn)
     }
 
     // Defect guarded: a buried slot that its object still counts, so that a receive
@@ -783,15 +586,15 @@ pub(super) mod tests
         assert!(alone_named(), "one handle names the Memory object");
 
         let mut entries = [None; MAX_REVOKE_EDITS];
-        let mut batch = Batch::new(&mut entries);
+        let mut batch = Batch::new(By::Revoke, &mut entries);
         // SAFETY: DERIVATION_LOCK held.
         assert!(held(|| unsafe { exhume(&mut batch, all_burials()) }));
         let last = Receives {
             used: false,
             last: true,
         };
-        let freed: Vec<FreedRef> = batch.freed().collect();
-        let released = |object, receives| FreedRef::new(object, receives, Origin::Own);
+        let freed = batch.take();
+        let released = |object, receives| FreedRef::new(object, receives, Origin::Sent);
         assert_eq!(freed.len(), 2);
         assert!(freed.contains(&released(endpoint, last)));
         assert!(freed.contains(&released(memory, Receives::default())));
@@ -971,7 +774,7 @@ pub(super) mod tests
             held(|| {
                 // SAFETY: DERIVATION_LOCK held; root is live.
                 assert!(unsafe { splice(root) });
-                let _ = space.free_slot(root.index.get());
+                let _ = space.free_one(root.index.get());
             });
         }
         assert!(space.unfinished().is_empty());
@@ -1035,45 +838,5 @@ pub(super) mod tests
         let child = occupy(cs, id);
         // SAFETY: DERIVATION_LOCK held; both slots are live.
         held(|| unsafe { link_child(parent, child) })
-    }
-
-    // Defect guarded: a wait that ends with a release still under way that had
-    // begun before it, or one that releases begun since can keep from ending.
-    #[test]
-    fn a_wait_is_over_with_the_releases_that_were_under_way()
-    {
-        let releases = Releases::new();
-        assert!(releases.over(releases.others()), "nothing is under way");
-        // In either phase, with a release begun in each of the two counts.
-        for _ in 0..3
-        {
-            let first = releases.begin();
-            let probe = releases.others();
-            assert!(!releases.over(probe), "the phase advances");
-            let second = releases.begin();
-            let waits = releases.others();
-            for _ in 0..4
-            {
-                assert!(!releases.over(waits), "both are under way");
-            }
-            drop(first);
-            let mut later = Vec::new();
-            for _ in 0..4
-            {
-                later.push(releases.begin());
-                assert!(!releases.over(waits), "one is under way");
-            }
-            drop(second);
-            drop(later);
-            let mut asked = 0;
-            while !releases.over(waits)
-            {
-                // Another begins before the last has ended.
-                let _next = releases.begin();
-                asked += 1;
-                assert!(asked < 4, "later releases keep it waiting");
-            }
-        }
-        assert!(releases.over(releases.others()));
     }
 }

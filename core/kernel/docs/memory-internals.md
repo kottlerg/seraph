@@ -829,7 +829,7 @@ load-bearing barrier (paired with fences in the unmap and eviction paths) that c
 switch-away races. Where tagging is unavailable — no hardware tags, or a tag field too
 narrow to provide more usable tags than CPUs — `activate` uses the full-flush path
 `arch::current::paging::activate(root_phys)` (CR3 write with `CR4.PCIDE` clear / `satp`
-ASID 0 + `sfence.vma`) on every switch.
+ASID 0 + `sfence.vma`) on every switch, after the same fence.
 
 A CPU's bit in a space's `active_cpus` is set whenever its satp/CR3 can hold the space's root,
 which lets an `AddressSpace` teardown free the root page table once the set is empty
@@ -875,8 +875,9 @@ into its own slot, sets the pending bit of each target CPU, then sends the IPI:
 
 ```
 1. Edit the leaf PTE under pt_lock; release pt_lock.
-2. Bump the space's tlb_gen and fence (so a switched-away CPU flushes on
-   reactivation); read active_cpus; exclude the current CPU.
+2. Bump the space's tlb_gen (with tagging enabled) and fence (always), so a CPU
+   that activates the space later flushes and walks the edited entry; read
+   active_cpus; exclude the current CPU.
 3. Publish (root, virt, pages, tag) into this CPU's request slot and set each
    target's pending bit (the bit doubles as the per-target liveness/ack badge), then
    fence and clear the bits of targets that are not online.
@@ -924,8 +925,11 @@ is reached not by the IPI but by the per-CPU generation check on its next reacti
 2 bumped the space's `tlb_gen` before snapshotting `active_cpus`, and a `SeqCst` fence on
 each side guarantees that for every CPU either the initiator sees it active (and IPIs it) or
 it observes the bumped `tlb_gen` on reactivation (and flushes the tag). Never neither. On
-the full-flush fallback (no tagging) the request carries `tag == 0` and the switch already
-flushed the outgoing space's entries, so a switched-away CPU has nothing stale.
+the full-flush fallback (no tagging) there is no `tlb_gen` bump, the request carries
+`tag == 0`, and the switch already flushed the outgoing space's entries, so a switched-away
+CPU has nothing stale. The same two fences cover a CPU that switches in: either the
+initiator sees it active, or the flush of its root load and every walk after it follow the
+edit of step 1.
 
 The initiator (`Edited::invalidate` of `AddressSpace`) reads the space's `tag` after step 2's
 `SeqCst` fence and active-CPU snapshot, without the tag-pool lock, so an eviction can race

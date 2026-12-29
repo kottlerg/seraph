@@ -1731,6 +1731,16 @@ impl AddressSpace
         use crate::arch::current::paging::activate;
         use crate::mm::tag_allocator;
 
+        // The scheduler published this CPU's active bit (Release) before calling.
+        // This fence orders that store before the walks that follow the load of
+        // the root and before the tag/generation reads below, forming the
+        // activate side of the unmap and eviction Dekker exclusions (paired with
+        // the SeqCst fences in `invalidate` and in `tag_allocator::claim`'s
+        // eviction; see core/kernel/docs/memory-internals.md § SMP TLB
+        // Shootdown). Without it a CPU could miss an unmap that did not IPI it
+        // and later run a stale translation, tagged or not.
+        core::sync::atomic::fence(Ordering::SeqCst);
+
         if !tag_allocator::tagging_enabled()
         {
             // SAFETY: caller's contract; root_phys is a valid page table root.
@@ -1739,16 +1749,6 @@ impl AddressSpace
             }
             return;
         }
-
-        // The scheduler published this CPU's active bit (Release) before calling.
-        // This fence orders that store before the tag/generation reads below,
-        // forming the activate side of the unmap and eviction Dekker exclusions
-        // (paired with the SeqCst fences in `invalidate` and in
-        // `tag_allocator::claim`'s eviction; see
-        // core/kernel/docs/memory-internals.md § SMP TLB Shootdown). Without it a
-        // CPU could miss an unmap that did not IPI it and later run a stale
-        // tagged translation.
-        core::sync::atomic::fence(Ordering::SeqCst);
 
         let mut tag = self.tag.load(Ordering::Acquire);
         if tag == 0
@@ -1813,14 +1813,15 @@ impl AddressSpace
     #[cfg(not(test))]
     pub unsafe fn activate_if_tagged(&self) -> bool
     {
+        // As in `activate`: orders the active bit's store before the walks and
+        // the reads.
+        core::sync::atomic::fence(Ordering::SeqCst);
         if !crate::mm::tag_allocator::tagging_enabled()
         {
             // SAFETY: caller's contract; root_phys is a valid page table root.
             unsafe { crate::arch::current::paging::activate(self.root_phys) };
             return true;
         }
-        // As in `activate`: orders the active bit's store before the reads.
-        core::sync::atomic::fence(Ordering::SeqCst);
         let tag = self.tag.load(Ordering::Acquire);
         if tag == 0
         {
@@ -2039,7 +2040,8 @@ impl Drop for LockedTables<'_>
 // `invalidate` returns once this CPU has flushed and each other CPU that runs the
 // space has acknowledged its shootdown; one that does not run it finds the
 // bumped tlb_gen when it next loads the space's tag, or, with no tags, flushes
-// on that load (core/kernel/docs/memory-internals.md § SMP TLB Shootdown).
+// on that load and walks the edited entries
+// (core/kernel/docs/memory-internals.md § SMP TLB Shootdown).
 #[cfg(not(test))]
 unsafe impl Edited for AddressSpace
 {
@@ -2145,13 +2147,14 @@ unsafe impl Edited for AddressSpace
     {
         if crate::mm::tag_allocator::tagging_enabled()
         {
-            // Bump the per-space TLB generation, then fence before the active-CPU
-            // snapshot: the initiator side of the tlb_gen / active_cpus Dekker
-            // exclusion with the fence in `activate`. The fence also orders the
-            // edit's PTE stores before the tag read below.
             self.tlb_gen.fetch_add(1, Ordering::Release);
-            core::sync::atomic::fence(Ordering::SeqCst);
         }
+        // Orders the edit's PTE stores and the generation bump before the
+        // active-CPU snapshot and the tag read below: the initiator side of the
+        // Dekker exclusion with the fence in `activate`. With no tags the bump
+        // is absent and the stores alone need it: a CPU this snapshot misses
+        // must walk the edited entries after its flush on load.
+        core::sync::atomic::fence(Ordering::SeqCst);
         if cpus == Cpus::All
         {
             self.flush_if_active(flush);

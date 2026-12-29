@@ -34,6 +34,12 @@ use crate::arch::current::{IP_OFFSET, REGS_SIZE};
 /// How long svctest waits, at most, for a posted upcall's delivery.
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a thread reads as held at a fault with its upcall still pending
+/// before [`Suspended::new`] takes it for one held behind an earlier upcall.
+/// Most faults of a thread's own resolve sooner; one that does not costs
+/// another try.
+const BEHIND_FOR: Duration = Duration::from_millis(100);
+
 /// The badge svctest's upcall bindings carry: procmgr's debugger binding kind
 /// over identity 2, as procmgr requires of a debugger's binding.
 const DEBUGGER_BADGE: u64 = ipc::badge::Badge::with_identity_bits(
@@ -252,7 +258,30 @@ impl Suspended
 {
     /// Suspend `threads`, whose caps the caller keeps. `what` names the phase
     /// and the process in a failure.
+    ///
+    /// The bind and the post are two steps. An upcall an earlier holder posted
+    /// that is delivered between them, or was in delivery before them, holds
+    /// the thread with the new upcall pending behind it. Every thread is then
+    /// let go, which drops that delivery, and held again.
     pub fn new(threads: &[u64], what: &str) -> Self
+    {
+        let start = Instant::now();
+        loop
+        {
+            let suspended = Self::posted(threads, what);
+            if threads.iter().all(|&thread| await_suspended(thread, what))
+            {
+                return suspended;
+            }
+            assert!(
+                start.elapsed() < DELIVERY_TIMEOUT,
+                "{what}: a thread stayed at a fault, its upcall pending, for {DELIVERY_TIMEOUT:?}"
+            );
+        }
+    }
+
+    /// `threads`, each posted the upcall that suspends it.
+    fn posted(threads: &[u64], what: &str) -> Self
     {
         let suspended = Self {
             threads: threads.to_vec(),
@@ -271,10 +300,6 @@ impl Suspended
                 );
             }
         }
-        for &thread in threads
-        {
-            await_held(thread, what, is_suspended);
-        }
         suspended
     }
 
@@ -286,7 +311,15 @@ impl Suspended
     {
         for &thread in &self.threads
         {
-            await_held(thread, what, is_delivered);
+            let start = Instant::now();
+            while !is_delivered(thread)
+            {
+                assert!(
+                    start.elapsed() < DELIVERY_TIMEOUT,
+                    "{what}: a thread's upcall was not delivered within {DELIVERY_TIMEOUT:?}"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 }
@@ -326,16 +359,38 @@ fn is_suspended(thread: u64) -> bool
         || thread_cap_death(thread).is_some()
 }
 
-/// Wait until `held` holds of `thread`.
-fn await_held(thread: u64, what: &str, held: fn(u64) -> bool)
+/// Whether `thread` is held at a fault with its upcall pending: at a fault of
+/// its own, after which it runs on, or in the delivery of an earlier upcall.
+fn is_behind(thread: u64) -> bool
+{
+    let mut word = [0u8; 8];
+    syscall::cap_info(thread, CAP_INFO_THREAD_UPCALL)
+        .is_ok_and(|flags| flags & THREAD_UPCALL_PENDING != 0)
+        && syscall::thread_read_regs(thread, 0, &mut word)
+            .is_ok_and(|read| read.held == THREAD_REGS_FAULT)
+}
+
+/// Wait until `thread` is suspended: `true`, or `false` once it has read as
+/// [`is_behind`] for [`BEHIND_FOR`].
+fn await_suspended(thread: u64, what: &str) -> bool
 {
     let start = Instant::now();
-    while !held(thread)
+    let mut behind = None;
+    while !is_suspended(thread)
     {
+        if !is_behind(thread)
+        {
+            behind = None;
+        }
+        else if behind.get_or_insert_with(Instant::now).elapsed() >= BEHIND_FOR
+        {
+            return false;
+        }
         assert!(
             start.elapsed() < DELIVERY_TIMEOUT,
             "{what}: a thread was not suspended within {DELIVERY_TIMEOUT:?}"
         );
         std::thread::sleep(Duration::from_millis(1));
     }
+    true
 }

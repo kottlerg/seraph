@@ -16,7 +16,7 @@
 //! client whose call it left unanswered. It also holds one that has ended.
 //!
 //! `suspended_again` holds a thread again and again, each time before it has
-//! run since it was let go.
+//! run since it was let go, and `suspended_twice` one that is held already.
 
 use std::io::Read;
 use std::os::seraph::process::CommandExt;
@@ -46,6 +46,10 @@ pub fn phases() -> &'static [Phase]
         Phase {
             name: "suspended_again",
             run: suspended_again_phase,
+        },
+        Phase {
+            name: "suspended_twice",
+            run: suspended_twice_phase,
         },
     ]
 }
@@ -236,6 +240,37 @@ fn suspended_again_phase(_: &Caps)
     let _ = syscall::cap_delete(send);
     let _ = syscall::cap_delete(endpoint);
     std::os::seraph::log!("suspended_again: held a thread {AGAIN} times more before it ran");
+}
+
+/// A thread held already is held by a second holder too: the first holder's
+/// upcall, in delivery when the second binds its endpoint, is delivered again
+/// there with the second's pending behind it, and the second holds the thread
+/// all the same. A holder whose thread returns from a call between its bind and
+/// its post meets the same state. The thread runs on at the end.
+fn suspended_twice_phase(_: &Caps)
+{
+    let what = "suspended_twice";
+    let endpoint = std::os::seraph::create_endpoint().expect("suspended_twice: an endpoint");
+    let send = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND)
+        .expect("suspended_twice: a SEND on it");
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel();
+        scope.spawn(move || {
+            let _ = tx.send(std::os::seraph::thread::current_thread_cap());
+            serve_until_last(endpoint);
+        });
+        let server = rx.recv().expect("suspended_twice: the server's cap");
+        let first = Suspended::new(&[server], what);
+        first.await_delivered(what);
+        let second = Suspended::new(&[server], what);
+        second.await_delivered(what);
+        drop(first);
+        drop(second);
+        call_until(send, &AtomicBool::new(true), &AtomicU64::new(0));
+    });
+    let _ = syscall::cap_delete(send);
+    let _ = syscall::cap_delete(endpoint);
+    std::os::seraph::log!("suspended_twice: held a thread that was held already");
 }
 
 /// Answer each request on `endpoint`, up to the one labelled [`LAST`].

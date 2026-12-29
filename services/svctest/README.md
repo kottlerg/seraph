@@ -127,7 +127,7 @@ services/svctest/
         ├── deadline.rs        # The `deadline` fixture: worker cancelled, call deadlines
         ├── debugger.rs        # The `debugger` fixture: breakpoints, memory, single-step, upcall;
         │                      #   a thread held in a call to a server that is held too, and one
-        │                      #   held again before it ran
+        │                      #   held again before it ran or while it is held
         ├── threadchurn.rs     # The `threadchurn` fixture: bounded CSpace-slot growth
         ├── threadstack.rs     # The `threadstack` fixture: stack growth, guard, overflow modes
         ├── pipestress.rs      # The `pipestress` fixture: spawn-drain loop, slot-growth bound,

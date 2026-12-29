@@ -437,7 +437,8 @@ extern "C" fn caller_entry(arg: u64) -> !
     ran(&args);
 }
 
-/// Make attempts until killed.
+/// Make attempts until killed. The pause between two is where the thread that kills this
+/// one runs, whichever CPU it is on, since each attempt stops every CPU.
 extern "C" fn endless_entry(arg: u64) -> !
 {
     // SAFETY: as in ticker_entry.
@@ -446,6 +447,7 @@ extern "C" fn endless_entry(arg: u64) -> !
     loop
     {
         attempt(args.other);
+        thread_sleep(1).ok();
     }
 }
 

@@ -2799,11 +2799,6 @@ fn mint_module_memory_caps(cspace: &mut CSpace, boot_info: &BootInfo, layout: &m
 /// `dealloc_object` → `free_range` path is a tripwire for a leaked cap, not a
 /// routine reclaim.
 ///
-/// Entries marked [`boot_protocol::RECLAIM_FLAG_LATE`] are skipped here
-/// and minted later by [`mint_late_reclaim_memory_caps`] after SMP
-/// bringup completes (the AP SIPI trampoline is the only such entry
-/// today).
-///
 /// Symmetric to [`mint_module_memory_caps`]; runs immediately after it.
 /// The minted pages keep their contents until [`scrub_reclaim_ranges`]
 /// zeroes every recorded range in Phase 9, before init can run; the kernel
@@ -2817,101 +2812,13 @@ fn mint_module_memory_caps(cspace: &mut CSpace, boot_info: &BootInfo, layout: &m
 /// ([`init_protocol::InitModuleName`]),
 /// reclaim caps are a homogeneous pool and userspace inspects each
 /// `CapDescriptor.aux0`/`aux1` to learn the underlying physical range.
-fn mint_reclaim_memory_caps(cspace: &mut CSpace, boot_info: &BootInfo, layout: &mut CSpaceLayout)
-{
-    mint_reclaim_pass(cspace, boot_info, layout, ReclaimPass::Phase7);
-}
-
-/// Mint reclaimable `Memory` capabilities for entries flagged
-/// [`boot_protocol::RECLAIM_FLAG_LATE`] in `boot_info.reclaim_ranges`.
-///
-/// Caller MUST have already (a) completed SMP bringup so no AP is
-/// executing inside any late-flagged page, and (b) torn down any kernel
-/// identity mapping that aliases the page (see
-/// [`crate::mm::paging::unmap_identity_page`]). The mint itself is
-/// identical to [`mint_reclaim_memory_caps`] — same `MemoryObject`
-/// shape, same `register_owned_range` ledger entry, same descriptor
-/// push — so init discovers the cap through the standard descriptor
-/// walk.
-///
-/// Must run before Phase 9 consumes [`descriptors`] so the new entry
-/// reaches init via the same `CSpace` handoff.
-#[cfg(not(test))]
-pub(crate) fn mint_late_reclaim_memory_caps(
-    cspace: &mut CSpace,
-    boot_info: &BootInfo,
-    layout: &mut CSpaceLayout,
-)
-{
-    mint_reclaim_pass(cspace, boot_info, layout, ReclaimPass::Late);
-}
-
-/// One of the two reclaim passes, which mint disjoint subsets of
-/// `boot_info.reclaim_ranges`.
-#[derive(Clone, Copy)]
-enum ReclaimPass
-{
-    /// Phase 7: every range without [`boot_protocol::RECLAIM_FLAG_LATE`].
-    Phase7,
-    /// Phase 8, after SMP bringup: only the ranges with
-    /// [`boot_protocol::RECLAIM_FLAG_LATE`].
-    Late,
-}
-
-impl ReclaimPass
-{
-    /// Whether the pass mints a range whose flags are `flags`.
-    const fn takes(self, flags: u32) -> bool
-    {
-        let late = flags & boot_protocol::RECLAIM_FLAG_LATE != 0;
-        match self
-        {
-            Self::Phase7 => !late,
-            Self::Late => late,
-        }
-    }
-
-    /// The prefix of the pass's boot-log line, which tells the two passes
-    /// apart.
-    const fn label(self) -> &'static str
-    {
-        match self
-        {
-            Self::Phase7 => "reclaim",
-            Self::Late => "late reclaim",
-        }
-    }
-
-    /// The halt message when the root `CSpace` has no slot for a range's cap.
-    const fn no_slot_message(self) -> &'static str
-    {
-        match self
-        {
-            Self::Phase7 => "cannot allocate Memory capability for reclaimed boot scratch",
-            Self::Late => "cannot allocate Memory capability for late-reclaimed boot scratch",
-        }
-    }
-}
-
-/// Shared implementation backing both reclaim passes: mints the ranges
-/// `pass` takes ([`ReclaimPass::takes`]) and logs a line under its label.
-///
-/// The pass mints over the ranges as the bootloader left them; the kernel
-/// still reads the `BootInfo` page and the reclaim array through Phase 9, so
-/// the contents are cleared later, by [`scrub_reclaim_ranges`] right before
-/// init is enqueued, not here.
 #[expect(
     clippy::too_many_lines,
-    reason = "Linear sequence, run once in Phase 7 and once (the late pass) in Phase 8: per-range \
-              overlap check, owned-range registration, MemoryObject mint, descriptor push. The \
-              debug-only overlap assertion adds ~25 lines without a natural extraction point"
+    reason = "Linear sequence, run once in Phase 7: per-range overlap check, owned-range \
+              registration, MemoryObject mint, descriptor push. The debug-only overlap assertion \
+              adds ~25 lines without a natural extraction point"
 )]
-fn mint_reclaim_pass(
-    cspace: &mut CSpace,
-    boot_info: &BootInfo,
-    layout: &mut CSpaceLayout,
-    pass: ReclaimPass,
-)
+fn mint_reclaim_memory_caps(cspace: &mut CSpace, boot_info: &BootInfo, layout: &mut CSpaceLayout)
 {
     use init_protocol::CapType;
 
@@ -2969,10 +2876,6 @@ fn mint_reclaim_pass(
         {
             continue;
         }
-        if !pass.takes(range.flags)
-        {
-            continue;
-        }
         let phys_base = range.phys_base & !0xFFF;
         // A `u32` page count's bytes fit a `u64`; the sum is a diagnostic
         // count of pages the bootloader handed over, which no RAM saturates.
@@ -3014,9 +2917,7 @@ fn mint_reclaim_pass(
         #[cfg(not(test))]
         // SAFETY: range pages were not added via `add_region`
         // (bootloader-typed `Loaded`, filtered by
-        // `mm::init::collect_usable_ranges`); single-threaded Phase 7, or for
-        // the late pass the BSP's Phase 8 boot path, before `sched::enter`,
-        // with the APs idle.
+        // `mm::init::collect_usable_ranges`); single-threaded Phase 7.
         unsafe {
             crate::mm::with_frame_allocator(|alloc| {
                 alloc.register_owned_range(phys_base, size_bytes);
@@ -3037,7 +2938,12 @@ fn mint_reclaim_pass(
             lock: core::sync::atomic::AtomicU32::new(0),
             slot_count: core::sync::atomic::AtomicU32::new(0),
         });
-        let slot = insert_or_fatal(cspace, MemRights::BOOT_RAM, ptr, pass.no_slot_message());
+        let slot = insert_or_fatal(
+            cspace,
+            MemRights::BOOT_RAM,
+            ptr,
+            "cannot allocate Memory capability for reclaimed boot scratch",
+        );
         push_descriptor(
             &mut layout.descriptor_count,
             CapDescriptor {
@@ -3060,9 +2966,8 @@ fn mint_reclaim_pass(
     {
         let total_after = crate::mm::with_frame_allocator(|alloc| alloc.total_page_count());
         crate::kprintln!(
-            "{}: Memory caps minted, caps={} scratch_pages={} accounted_before={} \
+            "reclaim: Memory caps minted, caps={} scratch_pages={} accounted_before={} \
              accounted_after={}",
-            pass.label(),
             count,
             pages_total,
             total_before,
@@ -3082,11 +2987,11 @@ const RECLAIM_ARRAY_MAX_SPAN_PAGES: usize = (boot_protocol::MAX_RECLAIM_RANGES
 .div_ceil(crate::mm::PAGE_SIZE)
     + 1;
 
-/// Zero every range `BootInfo.reclaim_ranges` records, late-flagged entries
-/// included, through the direct map, so no page the bootloader wrote (its
-/// transient page tables, which encode the slid kernel layout, the `BootInfo`
-/// page, the descriptor arrays, the CPU-id pages, the bundle's non-module
-/// pages, and the AP trampoline page) reaches userspace with its contents intact
+/// Zero every range `BootInfo.reclaim_ranges` records, through the direct map,
+/// so no page the bootloader wrote (its transient page tables, which encode the
+/// slid kernel layout, the `BootInfo` page, the descriptor arrays, the CPU-id
+/// pages, and the bundle's non-module pages) reaches userspace with its contents
+/// intact
 /// (`core/kernel/docs/cross-boundary-disclosure.md` § Kernel state in donated
 /// memory).
 ///
@@ -3428,31 +3333,6 @@ mod tests
             assert_eq!(tag, Some(slot::CapTag::Memory), "slot {slot}");
         }
         assert_eq!(init_protocol::find_module_slot(names, b"procmgr"), None);
-    }
-
-    // ── reclaim passes ────────────────────────────────────────────────────────
-
-    #[test]
-    fn reclaim_passes_split_ranges_by_the_late_flag_alone()
-    {
-        let late = boot_protocol::RECLAIM_FLAG_LATE;
-        // Reserved bits set beside the flag change neither pass's choice.
-        let reserved = !late;
-        for flags in [0, late, reserved, late | reserved]
-        {
-            let is_late = flags & late != 0;
-            assert_eq!(
-                ReclaimPass::Late.takes(flags),
-                is_late,
-                "the late pass takes exactly the flagged ranges ({flags:#x})"
-            );
-            assert_eq!(
-                ReclaimPass::Phase7.takes(flags),
-                !is_late,
-                "Phase 7 takes exactly the unflagged ranges ({flags:#x})"
-            );
-        }
-        assert_ne!(ReclaimPass::Phase7.label(), ReclaimPass::Late.label());
     }
 
     // ── published slot runs ───────────────────────────────────────────────────

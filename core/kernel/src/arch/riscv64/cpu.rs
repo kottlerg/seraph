@@ -278,7 +278,7 @@ pub fn sync_instruction_fetch()
 /// Order this hart's instruction fetch after its earlier stores (`fence.i`,
 /// Zifencei).
 #[cfg(not(test))]
-fn fence_i()
+pub(super) fn fence_i()
 {
     // fence.i: invalidates this hart's instruction-fetch view so later fetches
     // observe every store this hart made, or observed, before it. No operands,

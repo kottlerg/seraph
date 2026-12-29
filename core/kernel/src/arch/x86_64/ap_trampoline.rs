@@ -30,7 +30,8 @@
 //! 0x0EF  Padding
 //! 0x0F8  LM64 far-jmp target (6 B): [u32: AP_PAGE+0x100, u16: 0x10] — BSP-patched
 //! 0x0FE  Padding
-//! 0x100  LM64 relay stub (28 bytes): load RSP/args from params, jump to entry_fn
+//! 0x100  LM64 relay stub (43 bytes): load RSP/args from params, go to entry_fn by the
+//!        retpoline sequence
 //! ```
 //!
 //! ## BSP patching
@@ -164,8 +165,8 @@ pub fn init_ap_ist_storage(cpu_count: usize, allocator: &mut crate::mm::BuddyAll
 /// by [`setup_trampoline`] / [`setup_ap_params`] at runtime.
 ///
 /// See module-level layout table for byte-offset annotations.
-const TRAMPOLINE_TEMPLATE: [u8; 0x11C] = {
-    let mut t = [0u8; 0x11C];
+const TRAMPOLINE_TEMPLATE: [u8; 0x12B] = {
+    let mut t = [0u8; 0x12B];
 
     // ── Real-mode code (0x00–0x17) ────────────────────────────────────────────
     // FA                 cli
@@ -217,7 +218,7 @@ const TRAMPOLINE_TEMPLATE: [u8; 0x11C] = {
     // 8E D0                mov ss, ax
     // BC 00 00 00 00        mov esp, <AP_PAGE+0x200>  ; imm32 at +0x9F, BSP-patched
     //                                                 ; Must leave ESP-4..ESP-1 clear of
-    //                                                 ; the trampoline bytes (0x00–0x11B):
+    //                                                 ; the trampoline bytes (0x00–0x12A):
     //                                                 ; the `call +0` push writes there.
     // [0xA3–0xB4: 18 NOPs — padding that keeps the following PM32 bytes at fixed offsets]
     // E8 00 00 00 00        call +0                   ; push EIP of next instr
@@ -277,10 +278,14 @@ const TRAMPOLINE_TEMPLATE: [u8; 0x11C] = {
     t[0xFC] = 0x10;
     t[0xFD] = 0x00;
 
-    // ── LM64 relay stub (0x100–0x11B) ────────────────────────────────────────
+    // ── LM64 relay stub (0x100–0x12A) ────────────────────────────────────────
     //
     // Entered at VA=AP_PAGE+0x100 (identity-mapped). Loads stack and args from
-    // the params area (RIP-relative), then jumps to entry_fn in high VA space.
+    // the params area (RIP-relative), then goes to entry_fn in high VA space by
+    // the retpoline sequence, whatever the selection: a CPU that starts again
+    // after a stop has none of its controls set yet, and user mode ran on it
+    // (core/kernel/docs/transient-execution.md § Branch target injection). Its
+    // push lands in the 8 bytes below stack_top, and its ret takes them back.
     //
     // 48 8D 1D 61 FF FF FF  lea rbx, [rip-0x9F]   ; rbx = AP_PAGE+0x68 (params)
     //                                              ; RIP_next = AP_PAGE+0x107
@@ -290,15 +295,25 @@ const TRAMPOLINE_TEMPLATE: [u8; 0x11C] = {
     // 48 8B 73 18           mov rsi, [rbx+24]      ; ist1_top (PARAM_IST1=24)
     // 48 8B 53 20           mov rdx, [rbx+32]      ; ist2_top (PARAM_IST2=32)
     // 48 8B 43 10           mov rax, [rbx+16]      ; entry_fn (PARAM_ENTRY_FN=16)
-    // FF E0                 jmp rax
-    let lm64: [u8; 28] = [
+    // E8 07 00 00 00        call 2f
+    // F3 90                 1: pause               ; where the ret is predicted to go
+    // 0F AE E8              lfence
+    // EB F9                 jmp 1b
+    // 48 89 04 24           2: mov [rsp], rax
+    // C3                    ret
+    let lm64: [u8; 43] = [
         0x48, 0x8D, 0x1D, 0x61, 0xFF, 0xFF, 0xFF, // lea rbx, [rip-0x9F]
         0x48, 0x8B, 0x63, 0x08, // mov rsp, [rbx+8]
         0x8B, 0x7B, 0x04, // mov edi, [rbx+4]
         0x48, 0x8B, 0x73, 0x18, // mov rsi, [rbx+24]
         0x48, 0x8B, 0x53, 0x20, // mov rdx, [rbx+32]
         0x48, 0x8B, 0x43, 0x10, // mov rax, [rbx+16]
-        0xFF, 0xE0, // jmp rax
+        0xE8, 0x07, 0x00, 0x00, 0x00, // call 2f
+        0xF3, 0x90, // 1: pause
+        0x0F, 0xAE, 0xE8, // lfence
+        0xEB, 0xF9, // jmp 1b
+        0x48, 0x89, 0x04, 0x24, // 2: mov [rsp], rax
+        0xC3, // ret
     ];
     place(&mut t, 0x100, &lm64);
 
@@ -417,7 +432,7 @@ pub unsafe fn setup_trampoline(ap_trampoline_phys: u64)
 
     // Copy the fixed template.
     // SAFETY: virt is within the direct map (Phase 3 active);
-    // TRAMPOLINE_TEMPLATE.len() (0x11C) < 4096 bytes.
+    // TRAMPOLINE_TEMPLATE.len() (0x12B) < 4096 bytes.
     unsafe {
         core::ptr::copy_nonoverlapping(
             TRAMPOLINE_TEMPLATE.as_ptr(),
@@ -476,7 +491,7 @@ pub unsafe fn setup_trampoline(ap_trampoline_phys: u64)
     }
 
     // Patch: PM32 temporary stack address at 0x9F → AP_PAGE+0x200.
-    // Must be above all trampoline code (which ends at 0x11B) to avoid the
+    // Must be above all trampoline code (which ends at 0x12A) to avoid the
     // `call +0` push clobbering code bytes. 0x200 is well within the 4 KiB page.
     #[expect(
         clippy::cast_possible_truncation,
@@ -559,7 +574,7 @@ pub unsafe fn setup_ap_params(
 /// Start one AP: carve its IST stacks from the per-CPU slab, write params, send INIT+SIPI.
 ///
 /// Returns `true` whenever it returns — SIPI delivery success is detected via
-/// `APS_READY` after this call. Halts the boot through `fatal`, before any
+/// `cpu_online::is_online` after this call. Halts the boot through `fatal`, before any
 /// SIPI, when the kernel root page table lies above 4 GiB
 /// (`kernel_root_table_pa()` does not fit the PM32 stub's 32-bit
 /// `mov cr3, eax`), which a bootloader honouring `BootInfo.kernel_physical_base`
@@ -631,6 +646,26 @@ pub unsafe fn start_ap(
         super::interrupts::start_ap(apic_id, trampoline_pa);
     }
     true
+}
+
+/// The state [`firmware_start_status`] gives a stopped CPU, which it never does
+/// on x86-64; the value is the riscv64 counterpart's.
+#[cfg(not(test))]
+pub const FIRMWARE_STOPPED: u64 = 1;
+
+/// Halt this CPU until its next start, whose INIT resets it: it stays halted,
+/// with interrupts disabled. The riscv64 counterpart returns when the firmware
+/// refuses, so this has its signature.
+///
+/// # Safety
+/// Ring 0 with interrupts disabled, on a CPU that nothing waits for
+/// (`cpu_stop`).
+#[cfg(not(test))]
+pub unsafe fn halt_until_start()
+{
+    // The halt hands this thread's buffers to the SMT sibling, as an idle one does.
+    super::mitigation::verw_before_idle();
+    super::cpu::halt_loop();
 }
 
 /// The firmware's state of an AP the boot CPU started, for its report of an AP
@@ -754,5 +789,31 @@ mod tests
 
         // The params block ends before the PM32 entry the RM far jmp targets.
         const { assert!(TRAMP_PARAMS + PARAM_IST2 + 8 <= 0x90) };
+    }
+
+    // Defect guarded: a relay whose branch to the entry is a plain indirect jump,
+    // which user mode's predictions steer on a CPU that starts again; or a
+    // displacement of the sequence off by a byte.
+    #[test]
+    fn relay_leaves_by_the_retpoline_sequence()
+    {
+        // The call's return address is the trap; the call's target stores RAX over
+        // it and returns.
+        let call = 0x11A;
+        assert_eq!(TRAMPOLINE_TEMPLATE[call], 0xE8);
+        let trap = call + 5;
+        let target = trap + usize::try_from(u32_at(call + 1)).unwrap();
+        assert_eq!(
+            TRAMPOLINE_TEMPLATE[trap..trap + 5],
+            [0xF3, 0x90, 0x0F, 0xAE, 0xE8]
+        );
+        // The short jump back to the trap ends where the call's target begins.
+        assert_eq!(TRAMPOLINE_TEMPLATE[target - 2], 0xEB);
+        let back = i8::from_le_bytes([TRAMPOLINE_TEMPLATE[target - 1]]);
+        assert_eq!(target.wrapping_add_signed(isize::from(back)), trap);
+        assert_eq!(
+            TRAMPOLINE_TEMPLATE[target..],
+            [0x48, 0x89, 0x04, 0x24, 0xC3]
+        );
     }
 }

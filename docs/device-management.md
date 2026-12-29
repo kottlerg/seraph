@@ -748,7 +748,11 @@ derivation it revokes when it withdraws the driver (devmgr's
   completes at the controller, and then signals every bound notification; an assertion the
   controller forwarded before the mask took effect is delivered too, so a receiver can be
   signalled again before it acknowledges. A receiver whose device did not assert reads its
-  device's interrupt status and finds nothing. Every receiver on a line
+  device's interrupt status and finds nothing. A CPU that starts again after a stop signals the
+  receivers of every source it serves once, message targets included, since an interrupt raised for
+  it meanwhile was lost ([core/kernel/docs/cpu-stop.md](../core/kernel/docs/cpu-stop.md)
+  § Interrupts). So every receiver MUST take a signal as a reason to look at its device, never as
+  proof that the device raised one. Every receiver on a line
   devmgr may share MUST acknowledge each delivery promptly, whether or not it has a request in
   flight: the line stays masked until every binding has acknowledged, so a receiver that
   acknowledges only while it serves a request of its own holds the line masked for the others on
@@ -780,20 +784,20 @@ derivation it revokes when it withdraws the driver (devmgr's
   ([services/drivers/docs/driver-model.md](../services/drivers/docs/driver-model.md#withdrawal)
   § Withdrawal).
 
-The contract is specified in [core/kernel/docs/syscalls.md](../core/kernel/docs/syscalls.md)
-§ `SYS_IRQ_ROUTE`, § `SYS_IRQ_REGISTER` and § `SYS_IRQ_ACK`. On riscv64 the line's APLIC source
-mode is programmed with the mode's trigger and polarity, and the unmask of a level-sensitive
-source pends it again while it is asserted, so an assertion still held at the unmask is delivered
+The contract is specified in [core/kernel/docs/syscalls.md](../core/kernel/docs/syscalls.md) §
+`SYS_IRQ_ROUTE`, § `SYS_IRQ_REGISTER` and § `SYS_IRQ_ACK`. On riscv64 the line's APLIC source mode
+is programmed with the mode's trigger and polarity, and the unmask of a level-sensitive source pends
+it again while it is asserted, so an assertion still held at the unmask is delivered
 (core/kernel/src/arch/riscv64/aia.rs). On x86-64 the line's I/O APIC entry is programmed with the
 mode's trigger and polarity (core/kernel/src/arch/x86_64/ioapic.rs), and a level-triggered entry
 likewise delivers at the unmask an assertion still held. A level-triggered entry left with its
 Remote IRR set and no EOI to come, which would forward nothing more, is found by a check each CPU
 runs on its own lines about every 100 ms and has its pin EOI'd, with a WARN line
 (core/kernel/src/arch/x86_64/ioapic.rs § Stuck entries). devmgr gives each PCI driver the mode of
-its `INTx` line, which every driver on the line then passes: on x86-64 the trigger and polarity
-of the MADT Interrupt Source Override that names the line's GSI, field by field, with the PCI
-default (level-triggered, active-low) for a field the override leaves conforming to its bus and
-for a line no override names; on riscv64 level-triggered, active-high
+its `INTx` line, which every driver on the line then passes: on x86-64 the trigger and polarity of
+the MADT Interrupt Source Override that names the line's GSI, field by field, with the PCI default
+(level-triggered, active-low) for a field the override leaves conforming to its bus and for a line
+no override names; on riscv64 level-triggered, active-high
 ([services/devmgr/docs/pci-enumeration.md](../services/devmgr/docs/pci-enumeration.md) step 4). On a
 line programmed edge-triggered and shared, an assertion while the line is masked or another device
 holds it high raises no new edge, and the device stays asserted until its interrupt status is read,
@@ -803,17 +807,16 @@ a hang. The same read keeps a driver working on a line that delivers nothing at 
 reports a run of `UNDELIVERED_WARN` interrupts it found with no delivery between them through its
 driver, which logs it at WARN (services/drivers/virtio/core/README.md). A device whose driver asks
 for message-signaled vectors gets them in place of its wired line (below); a vector is its device's
-alone, so none of this applies to it.
-The kernel delivers each routed line to one CPU, chosen when the line is routed by taking the
-CPUs in turn, so the interrupts of several devices spread over the CPUs. On x86-64 with interrupt
-remapping off only CPUs whose APIC id an I/O APIC can name (below `0xFF`, the broadcast id) take
-part; with it on (`SYS_IRQ_REMAP`) only CPUs whose index is below 302, and under `IRQ_REMAP_ON`
-whose APIC id is below `0xFF`. Each x86-64 CPU has its own 217 device vectors, shared by the
-routed lines and the message targets on that CPU, and a route or mint fails only when no
-eligible CPU has a free vector; on riscv64 a hart's IMSIC identities, but the one
-the kernel keeps for its IPIs, are shared the same way by routed APLIC sources and message targets.
-The mechanism is specified
-in [core/kernel/docs/arch-interface.md](../core/kernel/docs/arch-interface.md) § `interrupts`.
+alone, so none of this applies to it. The kernel delivers each routed line to one CPU, chosen when
+the line is routed by taking the CPUs that are online in turn, so the interrupts of several devices
+spread over the CPUs. On x86-64 with interrupt remapping off only CPUs whose APIC id an I/O APIC can
+name (below `0xFF`, the broadcast id) take part; with it on (`SYS_IRQ_REMAP`) only CPUs whose index
+is below 302, and under `IRQ_REMAP_ON` whose APIC id is below `0xFF`. Each x86-64 CPU has its own
+217 device vectors, shared by the routed lines and the message targets on that CPU, and a route or
+mint fails only when no eligible CPU has a free vector; on riscv64 a hart's IMSIC identities, but
+the one the kernel keeps for its IPIs, are shared the same way by routed APLIC sources and message
+targets. The mechanism is specified in
+[core/kernel/docs/arch-interface.md](../core/kernel/docs/arch-interface.md) § `interrupts`.
 
 ### Message-Signaled Interrupts
 

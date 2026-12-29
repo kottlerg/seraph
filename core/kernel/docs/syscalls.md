@@ -3587,23 +3587,30 @@ Query a scalar system value. Returns a single `u64` in `rax`/`a0` — no buffer 
 | # | Name | Description |
 |---|---|---|
 | 0 | `info_type` | Which value to query (see `SystemInfoType` below) |
-| 1 | `class`, `view`, `cpu`, `from` or `word` | `StackHighWater`: the stack class (`STACK_CLASS_IDLE` 0, `STACK_CLASS_THREAD` 1, `STACK_CLASS_HANDOFF` 2). `SpeculationControls`: the view (`SPECULATION_VIEW_INPUTS` 0, `SPECULATION_VIEW_SELECTED` 1, `SPECULATION_VIEW_IN_EFFECT` 2). `SmtSibling`: the CPU index. `CpuNode`: the CPU index. `NodeDistance`: the node to measure from. `SchedStages`: the word (`SCHED_STAGE_LOCK` 0 to `SCHED_STAGE_SWITCH` 8, `SCHED_STAGES_SWITCHES` 9, `SCHED_STAGES_RESUMES` 10, `SCHED_STAGES_ARM` 11). `LateTicks`: the word (`LATE_TICKS_NEXT` 0, `LATE_TICKS_SPAN` 1, `LATE_TICKS_LOST` 2). Ignored by every other `info_type`, for which the `shared/syscall` wrapper passes 0 |
-| 2 | `to` | `NodeDistance`: the node to measure to. Ignored by every other `info_type` |
+| 1 | `class`, `view`, `cpu`, `from` or `word` | `StackHighWater`: the stack class (`STACK_CLASS_IDLE` 0, `STACK_CLASS_THREAD` 1, `STACK_CLASS_HANDOFF` 2). `SpeculationControls`: the view (`SPECULATION_VIEW_INPUTS` 0, `SPECULATION_VIEW_SELECTED` 1, `SPECULATION_VIEW_IN_EFFECT` 2). `SmtSibling`: the CPU index. `CpuNode`: the CPU index. `NodeDistance`: the node to measure from. `SchedStages`: the word (`SCHED_STAGE_LOCK` 0 to `SCHED_STAGE_SWITCH` 8, `SCHED_STAGES_SWITCHES` 9, `SCHED_STAGES_RESUMES` 10, `SCHED_STAGES_ARM` 11). `LateTicks`: the word (`LATE_TICKS_NEXT` 0, `LATE_TICKS_SPAN` 1, `LATE_TICKS_LOST` 2). `CpuStop`: the word (`CPU_STOP_STOP` 1, `CPU_STOP_START` 2). Ignored by every other `info_type`, for which the `shared/syscall` wrapper passes 0 |
+| 2 | `to` or `cpu` | `NodeDistance`: the node to measure to. `CpuStop`: the CPU index. Ignored by every other `info_type` |
+| 3 | `sched_cap` | `CpuStop`: a `SchedControl` capability. Ignored by every other `info_type` |
 
 **Return:** `rax`/`a0`: the queried value on success; negative `SyscallError` on failure.
 
-**Capability requirement:** None.
+**Capability requirement:** None, except for `CpuStop`, which needs a `SchedControl` capability
+whose band covers every settable level, `PRIORITY_MIN` to `PRIORITY_MAX`
+([cpu-stop.md](cpu-stop.md) § The test entry).
 
-**Errors:** `InvalidArgument` (unknown `info_type`, unknown `class` for `StackHighWater`,
-unknown `view` for `SpeculationControls`, a `SmtSibling` index at or past `CpuCount`, an unknown
-`word` for `SchedStages` or `LateTicks`, a `CpuNode` index at or past `CpuCount`, a
-`NodeDistance` node at or past `NodeCount`, or `SchedStages` from a kernel built without its
-`sched-stages` feature);
-`NotSupported` (`StackHighWater` handoff class, when the kernel could not locate the handoff
-stack; `SpeculationControls` on riscv64); `InvalidState` (`IdleHalts`, `FairTicks` or `LateTicks`,
-when the calling thread has made no call of that query, or made its previous one on another CPU;
-`LATE_TICKS_SPAN`, when the last `LATE_TICKS_NEXT` returned no record or the ring has overwritten
-it since).
+**Errors:** `InvalidArgument` (unknown `info_type`, unknown `class` for `StackHighWater`, unknown
+`view` for `SpeculationControls`, a `SmtSibling` index at or past `CpuCount`, an unknown `word` for
+`SchedStages` or `LateTicks`, a `CpuNode` index at or past `CpuCount`, a `NodeDistance` node at or
+past `NodeCount`, `SchedStages` from a kernel built without its `sched-stages` feature, an unknown
+`word`, the boot CPU, or an index at or past `CpuCount` for `CpuStop`, or `CpuStop` from a kernel
+built without debug assertions); `InvalidCapability` and `InsufficientRights` (`CpuStop`, when
+`sched_cap` names no `SchedControl` capability, or one with a narrower band); `WouldBlock`
+(`CpuStop`, when another stop or start is under way, or the CPU did not stop in time and runs on);
+`NotSupported` (`StackHighWater` handoff class, when the kernel could not locate the handoff stack;
+`SpeculationControls` on riscv64; `CpuStop`, when the firmware refused the stop and the CPU runs
+on); `InvalidState` (`CpuStop` of the caller's own CPU, a stop of a stopped CPU, or a start of one
+that is not; `IdleHalts`, `FairTicks` or `LateTicks`, when the calling thread has made no call of
+that query, or made its previous one on another CPU; `LATE_TICKS_SPAN`, when the last
+`LATE_TICKS_NEXT` returned no record or the ring has overwritten it since).
 
 ### `SystemInfoType`
 
@@ -3823,6 +3830,17 @@ pub enum SystemInfoType
     /// with no capability, with which a test pinned to a CPU tells a host hold
     /// of that vCPU from a delay the guest caused.
     LateTicks           = 22,
+
+    /// Stop the application processor arg2 names, or start it again, as the
+    /// word in arg1 says (CPU_STOP_STOP 1, CPU_STOP_START 2), for a caller
+    /// whose SchedControl capability in arg3 covers every settable level:
+    /// the threads queued on a stopped CPU, those pinned to it, and those whose
+    /// deadline is on its sleep list wait for its start whatever their level.
+    /// Returns 0 once the CPU has halted, or once it is online again. A CPU
+    /// that does not start again halts the system. A test entry (cpu-stop.md
+    /// § The test entry): only a kernel built with debug assertions answers it,
+    /// and every other one answers InvalidArgument.
+    CpuStop             = 23,
 }
 ```
 

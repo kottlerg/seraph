@@ -1941,9 +1941,8 @@ tree write lock is sufficient to prevent concurrent modification.
 
 ## Initial CSpace Population
 
-Phases 7, 8, and 9 of initialization, per [initialization.md](initialization.md)
-([§ Phase 7](initialization.md#phase-7-capability-system),
-[§ Phase 8](initialization.md#phase-8-scheduler-and-smp-bringup),
+Phases 7 and 9 of initialization, per [initialization.md](initialization.md)
+([§ Phase 7](initialization.md#phase-7-capability-system) and
 [§ Phase 9](initialization.md#phase-9-init-creation-and-scheduler-entry)), populate the
 root CSpace, which becomes init's CSpace. Slots are assigned sequentially from slot 1 in
 the order below; the counts in each group depend on the platform, so init must not assume
@@ -1964,19 +1963,18 @@ specific slot numbers.
 | 8 | 7 | One KernelLog capability carrying Read |
 | 9 | 7 | One PmuControl capability carrying Configure |
 | 10 | 7 | Memory capabilities for boot module images (raw ELF for procmgr, devmgr, etc.) |
-| 11 | 7 | Reclaimable Memory capabilities for bootloader scratch pages (`BootInfo`, descriptor arrays, MMIO aperture array, reclaim-array page, CPU-id pages, NUMA pages, transient page-table frames) and the bundle's non-module pages (header + entry table + pad, init ELF source body, inter-module and trailing slack — module bodies are excluded, covered by the boot-module Memory caps above) — one cap per `BootInfo.reclaim_ranges` entry not flagged `RECLAIM_FLAG_LATE` |
-| 12 | 8 | Late-reclaim Memory capabilities (one per `BootInfo.reclaim_ranges` entry flagged `RECLAIM_FLAG_LATE`: the AP trampoline page) |
-| 13 | 9 | Init's own address space capability |
-| 14 | 9 | Reclaimable Memory capabilities for init's ELF segments |
-| 15 | 9 | Reclaimable Memory capabilities for the `InitInfo` pages |
-| 16 | 9 | Reclaimable Memory capabilities for init's stack pages |
-| 17 | 9 | Init's own thread capability |
-| 18 | 9 | Init's own CSpace capability |
+| 11 | 7 | Reclaimable Memory capabilities for bootloader scratch pages (`BootInfo`, descriptor arrays, MMIO aperture array, reclaim-array page, CPU-id pages, NUMA pages, transient page-table frames) and the bundle's non-module pages (header + entry table + pad, init ELF source body, inter-module and trailing slack — module bodies are excluded, covered by the boot-module Memory caps above) — one cap per `BootInfo.reclaim_ranges` entry |
+| 12 | 9 | Init's own address space capability |
+| 13 | 9 | Reclaimable Memory capabilities for init's ELF segments |
+| 14 | 9 | Reclaimable Memory capabilities for the `InitInfo` pages |
+| 15 | 9 | Reclaimable Memory capabilities for init's stack pages |
+| 16 | 9 | Init's own thread capability |
+| 17 | 9 | Init's own CSpace capability |
 
 The kernel passes the slot numbers to init in the `InitInfo` block it maps into
 init's address space (its VA is init's first argument; see
 [abi/init-protocol/README.md](../../../abi/init-protocol/README.md)). The `CapDescriptor` array
-lists each Phase 7 and Phase 8 slot with its type; header fields name the single
+lists each Phase 7 slot with its type; header fields name the single
 caps and the base and count of several groups, including every Phase 9 group.
 
 The root CSpace is created with one reference, the kernel's hold on it while Phases 7 to 9

@@ -302,6 +302,15 @@ fn eid_row(cpu: usize) -> Option<&'static [SlotEntry]>
     Some(unsafe { core::slice::from_raw_parts(row, row_len) })
 }
 
+/// CPU `cpu`'s device-identity slots, empty when it has none.
+#[cfg(not(test))]
+pub fn slots_of(cpu: usize) -> &'static [SlotEntry]
+{
+    eid_row(cpu)
+        .and_then(|row| row.get(FIRST_DEVICE_EID as usize..))
+        .unwrap_or(&[])
+}
+
 /// Halt the boot unless the hart with hart id `hart` can be an APLIC MSI target:
 /// its id fits the `target` register's hart index, and its supervisor-level
 /// file lies where the reported IMSIC layout places it. Every file the layout

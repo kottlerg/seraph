@@ -508,7 +508,8 @@ const _: () = assert!(
 );
 
 /// Allocate the per-CPU [`PerCpuData`], APIC-ID and TLB-shootdown request
-/// slabs, each sized to `cpu_count`, and publish their base pointers. Called from
+/// slabs and the online set, each sized to `cpu_count`, and publish their base
+/// pointers. Called from
 /// `sched::init_per_cpu_storage` (Phase 4), before [`init_bsp`] /
 /// [`init_apic_ids`] and before any SMP startup, with `schedulers` and
 /// `diags` the published bases of the `cpu_count`-entry scheduler and
@@ -545,6 +546,7 @@ pub fn init_storage(
     CPU_APIC_IDS_PTR.store(id_ptr, Ordering::Release);
 
     crate::mm::tlb_shootdown::init_storage(cpu_count, allocator);
+    crate::cpu_online::init_storage(allocator);
 }
 
 /// Initialise the `cpu_count` entries at `entries` in place, each linked to
@@ -669,13 +671,16 @@ pub unsafe fn init_bsp()
 /// Initialise per-CPU state for an AP (logical CPU `cpu_id`) and install the
 /// architecture-specific access register.
 ///
-/// Called from `kernel_entry_ap` during SMP startup.
+/// Called from `kernel_entry_ap` at every start of the AP. The entry keeps what
+/// it held at the CPU's stop (`cpu_stop`) but for the owner of its FPU and
+/// vector registers, whose contents the stop lost: the thread it named was
+/// saved at its switch-out and loads its area again wherever it runs next.
 ///
 /// # Safety
 /// Must execute at ring 0 / S-mode on the AP being initialised.
 /// `cpu_id` must be < `CPU_COUNT` (the slab holds `CPU_COUNT` entries and the
 /// body does not check the bound), and `per_cpu_ptr(cpu_id)`'s entry
-/// must not yet be in use.
+/// must not yet be in use by the CPU.
 #[cfg(not(test))]
 pub unsafe fn init_ap(cpu_id: u32)
 {
@@ -687,6 +692,8 @@ pub unsafe fn init_ap(cpu_id: u32)
     }
     // SAFETY: as for `cpu_id`.
     unsafe { (*ptr).recv_parked.bind(cpu_id) };
+    // SAFETY: as for `cpu_id`; another CPU only reads the word.
+    unsafe { &(*ptr).fpu_owner }.store(core::ptr::null_mut(), Ordering::Relaxed);
     // SAFETY: ptr is valid; arch init sets GS-base / tp to this address.
     unsafe {
         crate::arch::current::cpu::install_percpu(ptr as u64);

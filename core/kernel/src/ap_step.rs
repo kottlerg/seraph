@@ -14,8 +14,8 @@
 //! the bring-up. The boot CPU reads the word ([`last`]) only once its wait
 //! for the AP has expired, seconds after the AP's last store; coherence alone
 //! orders the stores: the clear precedes the start request, which the AP's
-//! records follow, and the previous AP's records precede its `APS_READY`
-//! increment, which the boot CPU observed before the clear.
+//! records follow, and the previous AP's records precede its entry into the
+//! online set, which the boot CPU observed before the clear.
 
 #[cfg(not(test))]
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -69,7 +69,7 @@ pub enum Step
     /// It is about to announce itself online.
     Announce = 14,
     /// Its online line is printed and its entropy self-test sample captured
-    /// (`entropy::init_ap`); its core key and the `APS_READY` increment
+    /// (`entropy::init_ap`); its core key and its entry into the online set
     /// follow.
     Entropy = 15,
 }

@@ -63,11 +63,10 @@ pub use layout::{direct_map_ceiling, max_ram_address, mmio_direct_map_regions};
 ///     inside `populate_cspace` so the pages reach userspace through
 ///     the same `CapDescriptor` path as boot modules.
 ///     Renamed `ReclaimRange.reserved` to `ReclaimRange.flags` (no
-///     on-wire layout change); bit 0 ([`RECLAIM_FLAG_LATE`]) marks an
-///     entry as deferred to the kernel's post-SMP-bringup late-reclaim
-///     pass (the AP SIPI trampoline page is the only such entry
-///     today). All other bits remain reserved (producers MUST write
-///     zero).
+///     on-wire layout change); bit 0 (`RECLAIM_FLAG_LATE`, removed in v33)
+///     marks an entry as deferred to the kernel's post-SMP-bringup
+///     late-reclaim pass (the AP SIPI trampoline page is the only such
+///     entry). All other bits remain reserved (producers MUST write zero).
 /// v8: Removed `command_line` / `command_line_len` from `BootInfo` —
 ///     boot-time configuration moves to GPT type-GUID partition discovery
 ///     (vfsd-side) and compile-time defaults (ktest options). Added a
@@ -216,7 +215,11 @@ pub use layout::{direct_map_ceiling, max_ram_address, mmio_direct_map_regions};
 ///     room for, covers the UART, the APLIC domains and the IMSIC files that lie
 ///     above RAM ([`layout::riscv_mmio_windows`]), as it covers the x86-64
 ///     interrupt controllers. No layout change.
-pub const BOOT_PROTOCOL_VERSION: u32 = 32;
+/// v33: `reclaim_ranges` no longer records the `ap_trampoline_page`, which the
+///     kernel keeps for restarting an application processor. Removed
+///     `RECLAIM_FLAG_LATE`; every bit of [`ReclaimRange::flags`] is reserved. No
+///     layout change.
+pub const BOOT_PROTOCOL_VERSION: u32 = 33;
 
 // ── Memory map ───────────────────────────────────────────────────────────────
 
@@ -1047,10 +1050,9 @@ unsafe impl Sync for MmioApertureSlice {}
 /// `cap::mint_reclaim_memory_caps`, which `init_capability_system` calls after
 /// `populate_cspace` (Phase 7), mints one reclaimable `MemoryObject` cap per
 /// range, and inserts each into the root `CSpace` so the cap reaches
-/// userspace through the standard `CapDescriptor` path; entries flagged
-/// [`RECLAIM_FLAG_LATE`] are minted by `mint_late_reclaim_memory_caps` at the
-/// end of Phase 8. The kernel MUST NOT dereference a recorded range once the
-/// cap minted over it can reach userspace (Phase 9).
+/// userspace through the standard `CapDescriptor` path. The kernel MUST NOT
+/// dereference a recorded range once the cap minted over it can reach
+/// userspace (Phase 9).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ReclaimRange
@@ -1062,19 +1064,9 @@ pub struct ReclaimRange
     /// The `u32` width keeps the entry at 16 bytes and still spans 16 TiB,
     /// far beyond any bootloader scratch range.
     pub page_count: u32,
-    /// Per-entry flags. See [`RECLAIM_FLAG_LATE`]. All other bits are
-    /// reserved; producers MUST write zero for them.
+    /// Reserved; producers MUST write zero.
     pub flags: u32,
 }
-
-/// `ReclaimRange.flags` bit: defer minting to a kernel-side "late reclaim"
-/// pass that runs after SMP bringup and any required identity-mapping
-/// teardown. Used today for the AP SIPI trampoline page: both supported
-/// arches (x86-64 and RISC-V) install a low-VA identity-RWX mapping over
-/// the trampoline page so the AP can continue fetching instructions at
-/// its PA after enabling paging, and the kernel must retire that mapping
-/// via TLB shootdown before handing the page to userspace as a Memory cap.
-pub const RECLAIM_FLAG_LATE: u32 = 1;
 
 /// Maximum number of [`ReclaimRange`] entries one 4 KiB reclaim-array page
 /// can hold. The bootloader allocates a dedicated 4 KiB page for the array
@@ -1535,13 +1527,16 @@ pub struct BootInfo
     ///   physical address for the entry point, so no placement constraint
     ///   applies beyond page alignment.
     ///
+    /// The kernel keeps the page, to start a stopped CPU again, so
+    /// `reclaim_ranges` does not record it.
+    ///
     /// Zero if the bootloader could not reserve a trampoline page; the
     /// kernel's response is in `core/kernel/docs/initialization.md` § Phase 8.
     pub ap_trampoline_page: u64,
 
     // ── Reclaimable scratch (added in protocol version 7) ─────────────────────
     /// Bootloader scratch ranges the kernel reclaims into the cap surface
-    /// (see [`ReclaimRange`] for when each is minted). The slice's backing
+    /// (see [`ReclaimRange`] for when they are minted). The slice's backing
     /// array lives in its own dedicated 4 KiB scratch page; that page is
     /// itself one of the recorded entries, so the kernel reclaims it last.
     /// The kernel MUST NOT read or write a recorded range once the cap

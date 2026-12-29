@@ -177,8 +177,7 @@ pub fn handle_query(reply: &mut Reply)
 /// `aspace`/`cspace`/`main_thread`/`logd_thread` are the procmgr-side
 /// slots holding the moved-in caps; `donate_caps` is the list of
 /// reclaimable Memory caps (ELF segments, user stack pages, `InitInfo`
-/// pages, bootloader/bundle reclaim ranges, the AP-trampoline memory cap,
-/// and boot-module ELF sources).
+/// pages, bootloader/bundle reclaim ranges, and boot-module ELF sources).
 pub struct InitReapState
 {
     aspace: u64,

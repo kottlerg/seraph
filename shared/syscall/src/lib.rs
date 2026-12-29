@@ -2095,6 +2095,35 @@ pub fn late_ticks(word: u64) -> Result<u64, i64>
     if ret < 0 { Err(ret) } else { Ok(ret as u64) }
 }
 
+/// Stop or start again the application processor `cpu`
+/// (`SystemInfoType::CpuStop`), as `word` says (`syscall_abi::CPU_STOP_*`), with
+/// the `SchedControl` capability `sched_cap`: a test entry only a kernel built with
+/// debug assertions answers.
+///
+/// # Errors
+/// Returns a negative `i64` error code: `InvalidArgument` for an unknown word, the
+/// boot CPU, or a CPU at or past the CPU count, and from a release kernel;
+/// `InvalidCapability` or `InsufficientRights` for a `sched_cap` that does not
+/// cover every settable level; `InvalidState` for the caller's own CPU or one that
+/// is in the state asked for; `WouldBlock` when another stop or start is under way
+/// or the CPU did not stop in time; `NotSupported` when the firmware refused.
+#[inline]
+pub fn cpu_stop(word: u64, cpu: u64, sched_cap: u64) -> Result<(), i64>
+{
+    // SAFETY: syscall4 issues raw syscall instruction; arg0 is the CpuStop
+    // discriminant, and the kernel validates the word, the CPU and the cap.
+    let ret = unsafe {
+        syscall4(
+            SYS_SYSTEM_INFO,
+            syscall_abi::SystemInfoType::CpuStop as u64,
+            word,
+            cpu,
+            sched_cap,
+        )
+    };
+    if ret < 0 { Err(ret) } else { Ok(()) }
+}
+
 /// One word of the `schedule()` stage breakdown of a kernel built with its
 /// `sched-stages` feature (`SystemInfoType::SchedStages`): the word `word`
 /// names (`syscall_abi::SCHED_STAGE_*`, `SCHED_STAGES_*`). `SCHED_STAGES_ARM`

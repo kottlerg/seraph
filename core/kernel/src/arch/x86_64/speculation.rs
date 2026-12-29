@@ -83,6 +83,19 @@ pub unsafe fn apply_mitigations_this_cpu()
 #[cfg(test)]
 pub unsafe fn apply_mitigations_this_cpu() {}
 
+/// Flush the branch predictions the calling CPU holds, which stops: its next
+/// start runs before [`apply_mitigations_this_cpu`] and must take none that user
+/// mode trained (`super::mitigation::ibpb_for_stop`).
+///
+/// # Safety
+/// Ring 0, on a CPU that runs no thread again before its next start.
+#[cfg(not(test))]
+pub unsafe fn flush_predictions_for_stop()
+{
+    // SAFETY: the caller's contract is `ibpb_for_stop`'s.
+    unsafe { super::mitigation::ibpb_for_stop() };
+}
+
 /// One word of the mitigation state for `SYS_SYSTEM_INFO`
 /// (`SystemInfoType::SpeculationControls`): the view `view` names
 /// (`syscall::SPECULATION_VIEW_*`), or `InvalidArgument` for an unknown view.

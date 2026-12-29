@@ -33,10 +33,10 @@
 //! that walks the directory, never an absent name or the end of a listing.
 //! `FS_UNMOUNT` is refused `BUSY` while an open is live, and with
 //! `UNMOUNT_FORCE` releases the opens and ends the driver (§ Label 19:
-//! `FS_UNMOUNT`). A driver whose service endpoint is revoked and deleted, as
-//! vfsd ends one it cannot use, exits at its next receive
-//! (`ipc::recv_guard::EXIT_RECV_WEDGE`). A device that refuses the driver's
-//! region registrations at its region bound fails the mount with `LIMIT`
+//! `FS_UNMOUNT`). A driver whose receive cap on its service endpoint is
+//! revoked, as vfsd ends one it cannot use, exits at its next receive
+//! (`ipc::recv_guard::EXIT_RECV_WEDGE`), though caps to call it on are left.
+//! A device that refuses the driver's region registrations at its region bound fails the mount with `LIMIT`
 //! (§ Label 10: `FS_MOUNT`). A driver whose own memory memmgr refuses
 //! answers an `FS_SESSION` whose session index cannot have its first page
 //! `TOO_MANY_OPEN`, keeps serving, and serves the same request once its
@@ -368,21 +368,21 @@ fn revoked_block_cap_ends_driver(fs: &mut OwnFatfs, disk: &SharedDisk)
     let _ = syscall::cap_delete(dir);
 }
 
-/// The service endpoint goes away, as vfsd tears down a driver it cannot
-/// use (services/vfsd/src/driver.rs, `teardown_driver`): every capability
-/// derived from it, the driver's among them, is revoked, and the endpoint's
-/// last capability is deleted. The driver's dispatch loop, parked in its
-/// receive, finds its endpoint gone, and the driver exits with
-/// `ipc::recv_guard::EXIT_RECV_WEDGE` with no request to answer.
+/// The driver's service of its endpoint is ended, as vfsd tears down a driver
+/// it cannot use (services/vfsd/src/driver.rs, `teardown_driver`): the
+/// receive cap the driver holds is revoked, the caps to call it on still
+/// live. The driver's dispatch loop, parked in its receive, finds its cap
+/// gone, and the driver exits with `ipc::recv_guard::EXIT_RECV_WEDGE` with no
+/// request to answer.
 fn revoked_service_ends_driver()
 {
     let disk = RamDisk::formatted();
     let fs = OwnFatfs::start(&disk);
     fs.expect_serving("R1: before the revocation");
-    fs.revoke_service();
+    fs.end_service();
     fs.expect_exit(
         ipc::recv_guard::EXIT_RECV_WEDGE,
-        "R1: the driver after its service endpoint was revoked",
+        "R1: the driver after its receive cap was revoked",
     );
     fs.stop();
 }
@@ -1250,7 +1250,11 @@ struct OwnFatfs
 {
     /// procmgr process handle.
     process: u64,
-    /// The driver's service endpoint; every node cap derives from it.
+    /// The receive half of the driver's service endpoint, from which the
+    /// driver's own receive cap derives.
+    receive: u64,
+    /// The clients' half of the driver's service endpoint; the driver's cap to
+    /// mint on and every node cap derive from it.
     service: u64,
     /// Full-rights cap on the volume's root directory.
     root: u64,
@@ -1302,9 +1306,17 @@ impl OwnFatfs
             .spawn(move || ramdisk::serve(block_ep, &server_disk))
             .expect("fs_block_faults: block server thread spawn failed");
 
-        let service = new_endpoint();
-        let child_service = syscall::cap_derive(service, syscall::RIGHTS_ALL)
-            .expect("fs_block_faults: service endpoint derive failed");
+        let derive = |cap, rights| {
+            syscall::cap_derive(cap, rights)
+                .expect("fs_block_faults: service endpoint derive failed")
+        };
+        let clients_rights = syscall::RIGHTS_EP_SEND_GRANT | syscall::RIGHTS_EP_IDENTIFY;
+        let original = new_endpoint();
+        let receive = derive(original, syscall::RIGHTS_EP_RECEIVE);
+        let service = derive(original, clients_rights);
+        let _ = syscall::cap_delete(original);
+        let child_receive = derive(receive, syscall::RIGHTS_EP_RECEIVE);
+        let child_mint = derive(service, clients_rights);
         let creator_ep = new_endpoint();
         let creator = syscall::cap_derive_badge(creator_ep, syscall::RIGHTS_EP_SEND, CREATOR_BADGE)
             .expect("fs_block_faults: creator SEND derive failed");
@@ -1321,7 +1333,7 @@ impl OwnFatfs
                 CREATOR_BADGE,
                 ipc_buf,
                 true,
-                &[block_client, child_service],
+                &[block_client, child_receive, child_mint],
                 &[],
                 ipc::bootstrap::WATCH_POLL_MS,
                 || {
@@ -1349,6 +1361,7 @@ impl OwnFatfs
         (
             Self {
                 process,
+                receive,
                 service,
                 root,
                 deaths,
@@ -1399,16 +1412,12 @@ impl OwnFatfs
             .expect("fs_block_faults: block server thread panicked");
     }
 
-    /// Take the service endpoint away: revoke every capability derived from
-    /// it, the driver's and the root cap among them, and delete the last.
-    /// [`Self::stop`]'s revoke and deletes of the two handles are then refused
-    /// as stale.
-    fn revoke_service(&self)
+    /// End the driver's service of its endpoint: revoke the receive cap it
+    /// holds, the caps to call it on still live.
+    fn end_service(&self)
     {
-        syscall::cap_revoke_all(self.service)
-            .expect("fs_block_faults: revoking the service endpoint failed");
-        syscall::cap_delete(self.service)
-            .expect("fs_block_faults: deleting the service endpoint failed");
+        syscall::cap_revoke_all(self.receive)
+            .expect("fs_block_faults: revoking the driver's receive cap failed");
     }
 
     /// The driver's main thread has not exited.
@@ -1461,9 +1470,9 @@ impl OwnFatfs
 
     /// Destroy the driver, whether or not it has exited, then stop and join
     /// the block server unless the device was removed, and take the service
-    /// endpoint away as vfsd's teardown does ([`Self::revoke_service`]): every
-    /// session cap the driver derived from it, the ones std keeps for the
-    /// process's life among them, then names no live endpoint, so std's next
+    /// endpoint away as vfsd's teardown does, both halves: every session cap the
+    /// driver derived from it, the ones std keeps for the process's life among
+    /// them, then names no live endpoint, so std's next
     /// session lookup ends those sessions and releases their sub-nodes.
     fn stop(self)
     {
@@ -1493,6 +1502,7 @@ impl OwnFatfs
         for cap in [
             self.process,
             self.root,
+            self.receive,
             self.service,
             self.deaths,
             self.node,

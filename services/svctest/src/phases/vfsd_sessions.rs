@@ -259,6 +259,11 @@ const VFSD_NAME: &[u8] = b"vfsd";
 /// `services/vfsd/src/worker_pool.rs`.
 const DRIVER_STARTERS: usize = 2;
 
+/// vfsd's other threads that wait on a condition variable while idle: the
+/// reaper's (`services/vfsd/src/endpoint.rs`), which vfsd starts after its
+/// workers (`services/vfsd/src/main.rs`).
+const VFSD_REAPERS: usize = 1;
+
 /// The index in vfsd's thread list (`ATTACH_PROCESS`) past its main thread
 /// and its log sender, which registers before vfsd spawns another thread
 /// (runtime/ruststd/README.md § Runtime threads).
@@ -1244,12 +1249,13 @@ struct HeldStarts
 
 impl HeldStarts
 {
-    /// Find the threads and suspend them. Idle, they are the threads of vfsd past
-    /// [`VFSD_WORKERS_FROM`] that wait on a condition variable, each parked in
-    /// `SYS_NOTIFICATION_WAIT`; its other threads wait in a receive or on the
-    /// watch set. A thread that waits for a lock parks there too, for as long
-    /// as the lock is held, so the look is made again until it finds
-    /// [`DRIVER_STARTERS`] threads, within [`SETTLE_WAIT`].
+    /// Find the threads and suspend them. Idle, they are the first
+    /// [`DRIVER_STARTERS`] of the threads of vfsd past [`VFSD_WORKERS_FROM`]
+    /// that wait on a condition variable, each parked in
+    /// `SYS_NOTIFICATION_WAIT`, its [`VFSD_REAPERS`] after them; its other
+    /// threads wait in a receive or on the watch set. A thread that waits for
+    /// a lock parks there too, for as long as the lock is held, so the look is
+    /// made again until it finds those threads alone, within [`SETTLE_WAIT`].
     fn hold(authority: u64, phase: &str) -> Self
     {
         let vfsd = super::crash::badge_named(authority, VFSD_NAME)
@@ -1258,7 +1264,7 @@ impl HeldStarts
         let start = Instant::now();
         let threads = loop
         {
-            let parked: Vec<u64> = listed
+            let mut parked: Vec<u64> = listed
                 .iter()
                 .copied()
                 .skip(VFSD_WORKERS_FROM)
@@ -1267,16 +1273,17 @@ impl HeldStarts
                         .is_some_and(|(nr, _)| nr == syscall_abi::SYS_NOTIFICATION_WAIT)
                 })
                 .collect();
-            if parked.len() == DRIVER_STARTERS
+            if parked.len() == DRIVER_STARTERS + VFSD_REAPERS
             {
+                parked.truncate(DRIVER_STARTERS);
                 break parked;
             }
             assert!(
                 start.elapsed() < SETTLE_WAIT,
-                "{phase}: {} of vfsd's {} threads wait on a condition variable, not \
-                 {DRIVER_STARTERS}",
+                "{phase}: {} of vfsd's {} threads wait on a condition variable, not {}",
                 parked.len(),
-                listed.len()
+                listed.len(),
+                DRIVER_STARTERS + VFSD_REAPERS
             );
             std::thread::sleep(Duration::from_millis(10));
         };

@@ -942,6 +942,59 @@ fn resolve_delete_target(
     })
 }
 
+/// Drop `DERIVATION_LOCK`, which the caller holds, and answer the delete of a
+/// capability to the running thread `tcb` itself, whose slot stays as it is: a
+/// refusal, or success when the slot is buried, since that capability is gone and
+/// its free is left to the reaper, which can tear this thread down.
+#[cfg(not(test))]
+#[cold]
+#[inline(never)]
+fn end_self_delete(
+    target: &DeleteTarget<'_>,
+    tcb: *mut crate::sched::thread::ThreadControlBlock,
+    slot_idx: u32,
+) -> Result<super::Progress, SyscallError>
+{
+    let buried = target.slot.word().closing();
+    crate::cap::DERIVATION_LOCK.write_unlock();
+    if buried
+    {
+        return Ok(super::Progress::Done);
+    }
+    // After the hold: the console's lock is a queue.
+    log_self_cap_delete_refused(tcb, slot_idx);
+    Err(SyscallError::InvalidState)
+}
+
+/// Delete a device capability: take `target`'s slot out of the derivation tree
+/// and free it, drop `DERIVATION_LOCK`, and release the reference, which
+/// withdraws the mappings and bindings made through the capability. The release
+/// is counted: a revoke that ends meanwhile, or another delete of the handle,
+/// waits until they are gone.
+///
+/// # Safety
+/// The caller is a syscall that holds `DERIVATION_LOCK` and no other lock;
+/// `target` is a slot of `cs` found occupied in this hold, whose capability is an
+/// `Mmio`, `IoPort` or `Interrupt` one.
+#[cfg(not(test))]
+#[inline(never)]
+unsafe fn delete_device(cs: &crate::cap::cspace::CSpace, target: &DeleteTarget<'_>)
+{
+    let node = crate::cap::slot::SlotId::current(cs.id(), target.index);
+    // SAFETY: DERIVATION_LOCK held; target.slot is the occupied slot node names
+    // (contract).
+    unsafe { crate::cap::unfinished::withdraw(node, cs, target.slot) };
+    let releasing = crate::cap::unfinished::RELEASES.begin();
+    let freed = cs.free_found(target.index, target.slot);
+    crate::cap::DERIVATION_LOCK.write_unlock();
+    if let Some(freed) = freed
+    {
+        // SAFETY: the freed slot's reference, which nothing else can release;
+        // the lock was dropped above.
+        unsafe { crate::cap::unfinished::release_counted(&releasing, freed) };
+    }
+}
+
 /// `SYS_CAP_DELETE` (31): delete a capability slot.
 ///
 /// arg0 = capability handle in the caller's `CSpace` (generation-checked).
@@ -970,6 +1023,7 @@ fn resolve_delete_target(
 pub fn sys_cap_delete(tf: UserFrame) -> Result<super::Progress, SyscallError>
 {
     use super::Progress;
+    use crate::cap::object::ObjectType;
     use crate::cap::object::teardown::Deleted;
     use crate::cap::unfinished::RELEASES;
     let slot_handle = tf.arg(0);
@@ -1042,33 +1096,30 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<super::Progress, SyscallError>
     // thread later releases it. Logged once so the userspace site is symbolisable.
     // SAFETY: obj_ptr is a live KernelObjectHeader (slot confirmed live above).
     let obj_type = unsafe { (*obj_ptr.as_ptr()).obj_type };
-    if obj_type == crate::cap::object::ObjectType::Thread && {
+    if obj_type == ObjectType::Thread && {
         // SAFETY: obj_ptr is live (as above) and its type is Thread, so it
         // heads a ThreadObject.
         let obj_tcb = unsafe { (*obj_ptr.as_ptr().cast::<crate::cap::object::ThreadObject>()).tcb };
         core::ptr::eq(obj_tcb, tcb)
     }
     {
-        let buried = target.slot.word().closing();
-        crate::cap::DERIVATION_LOCK.write_unlock();
-        if buried
-        {
-            // The capability is gone, and its free is left to the reaper, which
-            // can tear this thread down.
-            return Ok(Progress::Done);
-        }
-        // After the hold: the console's lock is a queue.
-        log_self_cap_delete_refused(tcb, slot_idx);
-        return Err(SyscallError::InvalidState);
+        return end_self_delete(&target, tcb, slot_idx);
+    }
+    if matches!(
+        obj_type,
+        ObjectType::Mmio | ObjectType::Interrupt | ObjectType::IoPort
+    )
+    {
+        // SAFETY: DERIVATION_LOCK is held and no other lock is; the slot was
+        // found occupied in this hold, its object of such a type.
+        unsafe { delete_device(cs, &target) };
+        return Ok(Progress::Done);
     }
 
     let node = crate::cap::slot::SlotId::current(cs.id(), target.index);
     // SAFETY: DERIVATION_LOCK held; target.slot is the occupied slot node names.
     unsafe { crate::cap::unfinished::withdraw(node, cs, target.slot) };
 
-    // A revoke that ends meanwhile, or another delete of the handle, waits until
-    // the mappings and bindings made through the capability are gone.
-    let releasing = crate::cap::drain::names_device(target.slot).then(|| RELEASES.begin());
     // DERIVATION_LOCK is held, and the slot was found occupied under this hold.
     let freed = cs.free_found(target.index, target.slot);
 
@@ -1081,13 +1132,6 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<super::Progress, SyscallError>
     };
 
     // Outside the lock: the release may take others.
-    if let Some(releasing) = releasing
-    {
-        // SAFETY: the freed slot's reference, which nothing else can release;
-        // the running thread's syscall with no lock held.
-        unsafe { crate::cap::unfinished::release_counted(&releasing, freed) };
-        return Ok(Progress::Done);
-    }
     // SAFETY: the freed slot's reference, which nothing else can release; the
     // running thread's syscall with no lock held.
     let deleted = unsafe {

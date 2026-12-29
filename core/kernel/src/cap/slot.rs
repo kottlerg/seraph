@@ -901,7 +901,17 @@ impl CapabilitySlot
     {
         // Before the close, as every free (core/kernel/src/ipc/recv_park/mod.rs
         // § Ordering).
-        let last = if self.uncount() { BURIED_LAST } else { 0 };
+        let last = if self.object().is_some_and(|object| {
+            // SAFETY: read here, under the lock, of a slot not buried before.
+            unsafe { self.uncount(self.word(), object) }
+        })
+        {
+            BURIED_LAST
+        }
+        else
+        {
+            0
+        };
         self.header.close();
         self.header.wait_drained();
         self.badge.store(number | last, Ordering::Relaxed);
@@ -918,19 +928,25 @@ impl CapabilitySlot
     /// was the last with the Receive right on an endpoint
     /// ([`note_slot_released`](super::object::note_slot_released)). A buried
     /// slot's burial took it off: the answer is the one it got.
-    pub(super) fn uncount(&self) -> bool
+    ///
+    /// # Safety
+    /// `word` and `object` are the slot's, which the caller keeps as they are
+    /// (`DERIVATION_LOCK`, or a dying `CSpace`'s own release of its slots), and
+    /// no other call uncounts the slot.
+    #[inline]
+    pub(super) unsafe fn uncount(
+        &self,
+        word: HeaderWord,
+        object: NonNull<KernelObjectHeader>,
+    ) -> bool
     {
-        let word = self.word();
         if word.closing()
         {
             return self.badge() & BURIED_LAST != 0;
         }
-        self.object().is_some_and(|object| {
-            // SAFETY: an occupied slot holds a reference on its object, so the
-            // object it names is live, of the type its tag names, and its fill
-            // counted it.
-            unsafe { super::object::note_slot_released(word.tag(), word.rights(), object) }
-        })
+        // SAFETY: an occupied slot holds a reference on its object, so the object
+        // it names is live, of the type its tag names, and its fill counted it.
+        unsafe { super::object::note_slot_released(word.tag(), word.rights(), object) }
     }
 
     // ── Free and the recycled stack's link ────────────────────────────────────

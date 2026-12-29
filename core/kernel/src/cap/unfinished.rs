@@ -268,21 +268,40 @@ unsafe fn unbury(slot: &CapabilitySlot)
     slot.deriv_next.set(None);
 }
 
+/// Take `slot`, which is listed or buried, off the unfinished revokes or out of
+/// the grave. Returns whether it is still in the derivation tree, as a buried
+/// slot is not.
+///
+/// # Safety
+/// As for [`withdraw`].
+#[cold]
+#[inline(never)]
+unsafe fn settle_marks(node: SlotId, cs: &CSpace, slot: &CapabilitySlot) -> bool
+{
+    if slot.word().closing()
+    {
+        // SAFETY: contract; under the lock a closed slot is a buried one.
+        unsafe { unbury(slot) };
+        return false;
+    }
+    unlist(cs, node.index, slot);
+    true
+}
+
 /// Take `slot`, the occupied slot `node` names in `cs`, off every list a slot can
 /// be on, for its delete or the teardown of its `CSpace`: the derivation tree,
 /// its children taking its place, or the grave, and the unfinished revokes.
 ///
 /// # Safety
 /// The caller holds `DERIVATION_LOCK`.
+#[inline]
 pub unsafe fn withdraw(node: SlotId, cs: &CSpace, slot: &CapabilitySlot)
 {
-    if slot.word().closing()
+    // SAFETY: contract.
+    if slot.word().listed_or_closing() && !unsafe { settle_marks(node, cs, slot) }
     {
-        // SAFETY: contract; under the lock a closed slot is a buried one.
-        unsafe { unbury(slot) };
         return;
     }
-    unlist(cs, node.index, slot);
     // A child list with a dead end is dropped and logged, and the caller goes on.
     // SAFETY: contract.
     let _ = unsafe { splice_out(node, slot) };

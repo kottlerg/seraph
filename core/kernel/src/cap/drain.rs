@@ -65,7 +65,7 @@ fn slot_count(cs: &CSpace) -> u32
 
 /// Whether `slot` holds a capability whose object records mappings or
 /// bindings made through it.
-pub(crate) fn names_device(slot: &CapabilitySlot) -> bool
+pub(super) fn names_device(slot: &CapabilitySlot) -> bool
 {
     matches!(
         slot.tag(),

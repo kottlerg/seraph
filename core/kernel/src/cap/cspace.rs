@@ -1290,12 +1290,19 @@ impl CSpace
         }
         // Uncounted before the slot closes: a receive reads the two in the
         // other order (core/kernel/src/ipc/recv_park/mod.rs § Ordering).
-        let released = slot.object().map(|object| (object, slot.uncount()));
-        // Its revoke goes with it.
-        if word.listed()
-        {
-            super::unfinished::unlist(self, index, slot);
-        }
+        let released = slot.object().map(|object| {
+            let last = if word.listed_or_closing()
+            {
+                self.uncount_marked(index, slot, object)
+            }
+            else
+            {
+                // SAFETY: read above, under `DERIVATION_LOCK`; the slot is freed
+                // below, in the same hold.
+                unsafe { slot.uncount(word, object) }
+            };
+            (object, last)
+        });
         // The free bumps the per-slot generation: every outstanding handle to
         // the prior occupant now carries a stale generation and fails
         // lookup_cap (#349).
@@ -1308,6 +1315,22 @@ impl CSpace
             };
             FreedRef::new(object, receives, closed.origin())
         })
+    }
+
+    /// [`CapabilitySlot::uncount`] for [`Self::free_as`], of a slot whose
+    /// capability an unfinished revoke marked: its own revoke goes with it.
+    #[cold]
+    #[inline(never)]
+    fn uncount_marked(
+        &self,
+        index: NonZeroU32,
+        slot: &CapabilitySlot,
+        object: NonNull<KernelObjectHeader>,
+    ) -> bool
+    {
+        super::unfinished::unlist(self, index, slot);
+        // SAFETY: `free_as` holds `DERIVATION_LOCK`, and frees the slot next.
+        unsafe { slot.uncount(slot.word(), object) }
     }
 
     /// Enter the read section of `slot`, a slot of this `CSpace`, for a lookup

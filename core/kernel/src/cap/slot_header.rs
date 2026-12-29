@@ -288,6 +288,13 @@ impl HeaderWord
         self.0 & CLOSING != 0
     }
 
+    /// Whether the slot is listed ([`Self::listed`]) or closed
+    /// ([`Self::closing`]), in one test: an unfinished revoke's either way.
+    pub const fn listed_or_closing(self) -> bool
+    {
+        self.0 & (LISTED | CLOSING) != 0
+    }
+
     /// The lookups inside the slot's read section.
     pub const fn readers(self) -> u32
     {

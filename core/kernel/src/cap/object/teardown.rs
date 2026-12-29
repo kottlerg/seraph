@@ -569,7 +569,9 @@ impl Kernel
         let object = slot.object()?;
         // The slot stops naming its object here, as a freed slot does in
         // `CSpace::free_slot`.
-        let last = slot.uncount();
+        // SAFETY: read above; the teardown releases each slot once, and nothing
+        // else reaches a slot of this `CSpace` any more.
+        let last = unsafe { slot.uncount(word, object) };
         if last
         {
             if word.origin() == Origin::Own

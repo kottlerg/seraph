@@ -520,8 +520,8 @@ the address at which the hart resumes in S-mode with translation off, so its cal
 code the kernel's privilege runs, and the Debug Console's buffer functions name the address the
 firmware reads or writes with S-mode access, so its caller would read or write any memory the kernel
 can. The `Suspend` right does not change that: it admits no System Suspend here, only the call that
-names no address (`SYS_SYSTEM_SLEEP`, which until a resume path exists refuses at the entry;
-[power-management.md](power-management.md) § Implementation Status). Bits 2, 4 and 5 of the
+names no address (`SYS_SYSTEM_SLEEP`; [power-management.md](power-management.md) § The Sleep
+Entry). Bits 2, 4 and 5 of the
 `SbiControl` rights space are reserved, and no right takes them. Admitting a further function adds
 one row to the kernel's floor (`sbi_floor` in
 [core/kernel/src/syscall/sbi.rs](../core/kernel/src/syscall/sbi.rs)), reviewed against the contract

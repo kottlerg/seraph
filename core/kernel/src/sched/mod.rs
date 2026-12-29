@@ -4789,13 +4789,15 @@ pub unsafe fn init(_cpu_count: u32) -> u32
 
 // ── AP entry and helpers ──────────────────────────────────────────────────────
 
-/// Ask CPU `cpu` to stop at its idle loop (`cpu_stop`): its running thread
-/// leaves it at its next return to user mode, and the threads it queues wait for
-/// its next start or the request's end ([`end_stop_request`]).
+/// Ask CPU `cpu` to stop at its idle loop (`cpu_stop`), or, the boot CPU, to put the
+/// machine to sleep there (`system_sleep`): its running thread leaves it at its next
+/// return to user mode, and the threads it queues wait for its next start or the
+/// request's end ([`end_stop_request`]). A caller that asks its own CPU reaches the
+/// idle loop by its next [`schedule`]: the request outranks every queued thread, and
+/// no interrupt is sent.
 ///
 /// # Safety
-/// `cpu` is an online CPU below `CPU_COUNT` other than this one, and no
-/// scheduler lock is held.
+/// `cpu` is an online CPU below `CPU_COUNT`, and no scheduler lock is held.
 #[cfg(not(test))]
 pub(crate) unsafe fn request_stop(cpu: usize)
 {
@@ -12658,8 +12660,6 @@ pub(crate) unsafe extern "C" fn user_thread_trampoline() -> !
             .trap_frame
             .load(core::sync::atomic::Ordering::Relaxed)
     };
-    // SAFETY: trap_frame was published by a register write (`SYS_THREAD_WRITE_REGS`) and points to
-    // a valid, initialized TrapFrame. The initial RSP for this function is set below the TrapFrame
     let deliver = || {
         // SAFETY: trap_frame is the running thread's frame on its kernel stack,
         // which it enters user mode with; no lock is held, and a thread's first
@@ -12670,6 +12670,8 @@ pub(crate) unsafe extern "C" fn user_thread_trampoline() -> !
     };
     // SAFETY: as for the deliveries above; no interrupt is in service.
     unsafe { interrupt_return_work(deliver) };
+    // SAFETY: trap_frame was published by a register write (`SYS_THREAD_WRITE_REGS`) and points to
+    // a valid, initialized TrapFrame. The initial RSP for this function is set below the TrapFrame
     // (see sys_cap_create_thread: trampoline_rsp = kstack_top - tf_size - TRAMPOLINE_FRAME_SIZE) so
     // this C function's stack frame does not overlap the TrapFrame.
     unsafe { crate::arch::current::context::return_to_user(trap_frame) }

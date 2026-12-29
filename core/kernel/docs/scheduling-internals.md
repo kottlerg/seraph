@@ -570,6 +570,11 @@ record with it.
 alone: a hand-over takes it with no other lock held, for one push, and signals the reaper's bell, a
 notification with its own `sig.lock`, after it has released it; the reaper takes it for one pop.
 
+**Sleep operation lock.** The lock of the one sleep under way (`system_sleep`'s `OPERATION`, a
+`crate::sync::Locked`), is a leaf taken alone: a caller of `SYS_SYSTEM_SLEEP`, the boot CPU's idle
+loop and a thread's teardown each hold it for one step of the operation's state, with no other lock
+held.
+
 **Bare spin locks (MUST).** The derivation tree lock (`cap::derivation::DERIVATION_LOCK`), the
 per-`MemoryObject` reader-writer lock, the per-`MemoryObject` retype-allocator lock, the `CSpace`
 and `AddressSpace` wrapper pool locks (`cap::object::PagePool::lock`), the `CSpace` body-arena page
@@ -1415,15 +1420,15 @@ The return points and the bits they handle:
 - The return from an exception taken in user mode (`sched::exception_return_work`): `PMU_GRANT`,
   `LEVEL` and `PREEMPT` (`AT_EXCEPTION`): the counter-read grant, the running thread's changed
   priority and the preemption decision, and the interrupt return's work after a reschedule.
+- A user thread's first entry to user mode (`sched::user_thread_trampoline`): the interrupt return's
+  bits and checks, with the frame its first registers were written to. A thread can be posted an
+  upcall, or change its priority, between its start and its first dispatch, whose dispatch posts the
+  bit like any other's.
 
 Seven syscalls read the word before their return: `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and
 `SYS_MEMORY_COPY`, whose length the caller chooses, and `SYS_MEM_MAP`, `SYS_MEM_UNMAP`,
 `SYS_MEM_PROTECT` and `SYS_MMIO_MAP`, whose pages it names, make the one-load test between two of
 their batches (for a mapping call, its 2 MiB pieces), after an interrupt window, and end the entry
-- A user thread's first entry to user mode (`sched::user_thread_trampoline`): the interrupt return's
-  bits and checks, with the frame its first registers were written to. A thread can be posted an
-  upcall, or change its priority, between its start and its first dispatch, whose dispatch posts the
-  bit like any other's.
 as a continuation ([syscalls.md](syscalls.md) § Continued Syscalls), when `STOPPED`,
 `UPCALL_SYSCALL`, `UPCALL_ANY`, `RUN_LIMIT` or `LEVEL` is set, or when `PREEMPT` is set and
 `PerCpuScheduler::outranked`, `PerCpuScheduler::owes_displacement` or `PerCpuScheduler::slice_owed`
@@ -1895,7 +1900,8 @@ Consumer side (`idle_thread_entry`, `core/kernel/src/sched/mod.rs`):
 3. if has_work {
        if monitored: idle_wake.end_poll()          // swap(0, AcqRel)
        if duties_done && stop_requested()
-             && !holds_against_stop() { stop_this_cpu() }  // returns only if the halt is refused
+             && !holds_against_stop() { stop_this_cpu() }  // returns only if the halt is refused;
+                                                 // on the boot CPU it makes the asked sleep
        enable interrupts;
        schedule(Requeue::Always);                  // pick up the work
        continue;

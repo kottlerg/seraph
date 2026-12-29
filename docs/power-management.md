@@ -8,17 +8,14 @@ architecture's test proves.
 
 ## Implementation Status
 
-No path suspends the system today. Three parts of one exist:
+No service asks for a sleep today. Two parts of the path exist:
 
-- The call, `SYS_SYSTEM_SLEEP` ([syscalls.md](../core/kernel/docs/syscalls.md)
-  § `SYS_SYSTEM_SLEEP`), with its authority, the order of its checks, the handover of the sleep
-  registers and the delivery of every wired line to the boot CPU. It makes every check of § The
-  Sleep Entry and § An event that arrives before the sleep that needs no other CPU stopped, and then
-  refuses with `NotSupported` where the machine would go to sleep, on both architectures, until the
-  architecture's resume path exists ([#1933](https://github.com/kottlerg/seraph/issues/1933) on
-  riscv64, [#1934](https://github.com/kottlerg/seraph/issues/1934) on x86-64).
-- The stop of an application processor and its start again
-  ([cpu-stop.md](../core/kernel/docs/cpu-stop.md)), which no sleep uses yet.
+- The kernel's: the call, `SYS_SYSTEM_SLEEP` ([syscalls.md](../core/kernel/docs/syscalls.md)
+  § `SYS_SYSTEM_SLEEP`), with everything § The Sleep Entry, § The Monotonic Clock and § An event
+  that arrives before the sleep say the kernel does. On riscv64 the machine sleeps and wakes. On
+  x86-64 the call makes every check, stops the other CPUs for the last one, then refuses with
+  `NotSupported` where the machine would go to sleep and starts the CPUs again, until its resume
+  path exists ([#1934](https://github.com/kottlerg/seraph/issues/1934)). ktest is its one caller.
 - devmgr's device phase, § Before the sleep and § After the wake. devmgr takes it on request, and
   nothing but svctest requests it; the kept drivers refuse their `SUSPEND` until each has hooks of
   its own, so every phase ends in an abort.
@@ -28,10 +25,10 @@ of a machine that can sleep exists, `cargo xtask run --suspend` ([build-system.m
 § QEMU and Firmware). The statements about what exists already (the driver restart, the IOMMU driver
 restart, the interrupt debt, S5, the power button) describe the code, and each links the document
 that owns it. § Evidence records what QEMU does, as measured with a throwaway EFI program that
-enters the sleep state itself; no Seraph code has slept.
+enters the sleep state itself.
 
-The work is v0.1.9's: the kernel ([#1930](https://github.com/kottlerg/seraph/issues/1930) to
-[#1934](https://github.com/kottlerg/seraph/issues/1934)), devmgr and the drivers
+The work left is v0.1.9's: the kernel's resume on x86-64
+([#1934](https://github.com/kottlerg/seraph/issues/1934)), devmgr and the drivers
 ([#1935](https://github.com/kottlerg/seraph/issues/1935) to
 [#1939](https://github.com/kottlerg/seraph/issues/1939)), the disk tier
 ([#1940](https://github.com/kottlerg/seraph/issues/1940)), acpid and pwrmgr
@@ -105,6 +102,16 @@ address itself, its own startup page, into the FACS just before the entry, or pa
 and clears it from the FACS on the wake and on a refusal. No capability is ever minted over the
 FACS or the startup page.
 
+**The wake status** exists on x86-64 alone, and is cleared by whoever holds its register. On
+hardware-reduced ACPI it is a bit of `SLEEP_STATUS_REG`, which the handover names, and the kernel
+clears it just before the entry. On fixed hardware it is a bit of the PM1 event block, which the
+handover does not name: acpid clears it with the other status bits before it arms the wake events
+(§ An event that arrives before the sleep), and again after the wake (§ Wake Sources).
+
+The authority is judged at the call and not held through the sleep, since a caller that waits
+holding an object could not be killed. A revoke that returns while the operation is under way does
+not cancel it.
+
 ### Why a call of its own
 
 Neither existing path can carry a sleep. A userspace write of the sleep register, which is how
@@ -143,22 +150,29 @@ Every CPU but the boot CPU is stopped before the entry and started again after t
 that starts it at boot (HSM on riscv64), so one list of per-CPU state serves both. The threads
 queued on a stopped CPU stay there and run on after its start, so a CPU that does not start again
 is fatal: they would wait for ever
-([core/kernel/docs/cpu-stop.md](../core/kernel/docs/cpu-stop.md)). The kernel
-restores the boot CPU's state from the same list, and:
+([core/kernel/docs/cpu-stop.md](../core/kernel/docs/cpu-stop.md)). The boot CPU
+sleeps from its idle loop and wakes through the same path, so the kernel saves nothing of its
+registers and restores its state from the same list, and:
 
 - the interrupt controllers. The kernel changes no line's mask or CPU for the sleep (§ An event
   that arrives before the sleep), so a line its holder left acknowledged is enabled through it and
   can wake the machine; the timer's interrupt is turned off, so nothing in the kernel does. After
   the wake each wired line is routed as before but masked, with every binding owing an
-  acknowledgement, the state a new binding starts in ([device-management.md](device-management.md)
-  § Interrupt Delivery). A line is unmasked by its holders' `SYS_IRQ_ACK` as after any delivery, so
-  the sleep adds no call for it. On x86-64 a line's entry names an interrupt remapping entry, which
-  means nothing until the IOMMU driver has turned remapping on again; no holder acknowledges a line
-  before that (§ After the wake);
+  acknowledgement, and each receiver is signalled once: the state a delivery leaves
+  ([device-management.md](device-management.md) § Interrupt Delivery). A line is unmasked by its
+  holders' `SYS_IRQ_ACK` as after any delivery, so the sleep adds no call for it, and a holder that
+  knows nothing of the sleep gets its line back by its ordinary loop, where one that was not
+  signalled would wait on a masked line for ever. A message target's receiver is signalled too,
+  since a message the sleep lost leaves no trace. The signal says nothing of the device: a kept
+  driver, and acpid, neither act on it nor acknowledge before their `RESUME` or pwrmgr's word. On
+  x86-64 a line's entry names an interrupt remapping entry, which means nothing until the IOMMU
+  driver has turned remapping on again; no holder acknowledges a line before that (§ After the
+  wake);
 - each CPU's record of which thread owns its vector registers, which is cleared, since the
   registers are lost; every thread's state is saved to memory before the CPU stops;
 - the serial console. The kernel's framebuffer console is turned off at the first wake and stays
-  off, since its BAR and its display mode are lost (§ The display).
+  off, on both architectures, since its BAR and its display mode are lost (§ The display) and the
+  kernel cannot tell a machine that kept them.
 
 ---
 
@@ -172,8 +186,8 @@ until a consumer needs one.
   offset so that the clock continues from that value. The offset is applied where the clock is read
   and where a deadline is written to the timer, and nowhere else. It reads the counter afresh and
   assumes nothing about it, since the counter restarts on some machines and runs on across the
-  sleep on others (§ Evidence). The kernel has the offset and the function that sets it
-  ([arch-interface.md](../core/kernel/docs/arch-interface.md) § `timer`); nothing calls it yet.
+  sleep on others (§ Evidence). The boot CPU sets it as the first step of its wake
+  ([arch-interface.md](../core/kernel/docs/arch-interface.md) § `timer`).
 - **Why.** Every bound in userspace is an interval on this clock. If suspended time counted, every
   one of them would expire at the first instruction after a wake, before the devices they wait on
   are back. The consumers are the threads' sleep deadlines and the kernel's own heartbeats; the
@@ -483,15 +497,30 @@ kernel refuses a sleep, with `NotSupported`, while such a line has a binding. Th
 boot CPU takes every wired interrupt. Those are the slow ones, since a PCI device uses messages
 where it can, and messages go on being spread.
 
-What remains is the time between that check and the entry, a few instructions with interrupts off.
-ACPI hardware covers it by waking at once, and SUSP by returning at once, since the interrupt is
-still pending when the hart waits. On QEMU's x86-64 machine an event in that interval is lost.
+What remains is the time between that check and the entry, with interrupts off. ACPI hardware covers
+it by waking at once, and SUSP by returning at once, since the interrupt is still pending when the
+hart waits. On QEMU's x86-64 machine an event in that interval is lost. The kernel therefore looks
+once more on x86-64, as the last step before the write that enters the sleep: it refuses, with
+`Interrupted`, while the local APIC holds an accepted device interrupt that was not served (its
+IRR). That leaves a few instructions uncovered. riscv64 needs no such look. Design intent; not yet
+implemented: the look at the IRR, part of [#1934](https://github.com/kottlerg/seraph/issues/1934).
 
 ---
 
 ## What the Tests Prove
 
-The suspend case is one case on both architectures: it asks for a sleep with a delay, the RTC's
+**The kernel alone.** ktest sleeps on riscv64, with no driver, no devmgr and no pwrmgr: the caller
+arms the goldfish RTC's alarm on a line of its own and calls from the last CPU and from the boot
+CPU. It checks that every CPU runs threads and takes ticks after the wake, that the vector registers
+and the clock went on, and that a wired line comes back masked, signalled once, and delivers again
+only after its acknowledgement
+([core/ktest/README.md](../core/ktest/README.md)). It proves the kernel's path as the riscv64 item
+below says, and no more. On x86-64 it checks that a refused entry leaves every CPU running. Its
+launch passes `--suspend`; without it the machine offers no SUSP and the case skips.
+
+**The system.** Design intent; not yet implemented,
+[#1942](https://github.com/kottlerg/seraph/issues/1942). The suspend case is one case on both
+architectures: it asks for a sleep with a delay, the RTC's
 alarm wakes the machine, and every service answers. The abort case refuses a sleep after the device
 phase and checks that every driver serves again. What the suspend case proves differs, because of
 what QEMU's machines do:

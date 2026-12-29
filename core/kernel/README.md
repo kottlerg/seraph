@@ -37,6 +37,7 @@ core/kernel/
 │   ├── platform.rs             # kernel_mmio cache (Phase 2), Phase 6 MMIO-aperture validation
 │   ├── stack_depth.rs          # Kernel stack paint and deepest-use report (StackHighWater)
 │   ├── sync.rs                 # Kernel synchronisation primitives
+│   ├── system_sleep.rs         # One sleep of the machine: the request, the attempt, the wake
 │   ├── topology.rs             # SMT sibling topology: per-CPU core keys and sibling rings
 │   ├── uaccess.rs              # Fault-recoverable user-memory copies
 │   ├── validate.rs             # Phase 0 boot-info validation
@@ -285,10 +286,11 @@ parked-receiver tables, from which a call on the receiver's CPU claims it withou
 receive was made through leaves its slot or is sent in a call.
 See [`docs/ipc-internals.md`](docs/ipc-internals.md).
 
-### `cpu_stop`, `cpu_online` and `ap_start`
+### `cpu_stop`, `cpu_online`, `ap_start` and `system_sleep`
 
 An application processor is started at boot, and can be stopped and started again: the start, the
-set of CPUs that are online, and the stop. See [`docs/cpu-stop.md`](docs/cpu-stop.md).
+set of CPUs that are online, and the stop. A sleep of the machine stops every one of them, and the
+boot CPU wakes through the same start. See [`docs/cpu-stop.md`](docs/cpu-stop.md).
 
 ### `klog/`
 

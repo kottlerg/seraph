@@ -3899,10 +3899,12 @@ pub fn sbi_call(
 /// # Errors
 /// A negative `i64` error code when the machine did not sleep: `-16`
 /// (`Interrupted`) while a binding of an interrupt line owes an
-/// acknowledgement, so the caller lets its driver run and may try again;
-/// `NotSupported` on a platform with no way to sleep, while a bound line is
-/// on another CPU than the boot CPU, and at the entry itself, which has no
-/// resume path yet; and the refusals of the operand and the capability that
+/// acknowledgement, or when a CPU did not stop in time, so the caller lets its
+/// driver run and may try again; `InvalidState` while another caller's sleep is
+/// under way or its result unread, which calls for no retry; `NotSupported` on a
+/// platform with no way to sleep, while a bound line is on another CPU than the
+/// boot CPU, and where the platform refuses the entry, as x86-64 does until it has
+/// a resume path; and the refusals of the operand and the capability that
 /// `core/kernel/docs/syscalls.md` § `SYS_SYSTEM_SLEEP` lists.
 #[inline]
 pub fn system_sleep(authority: u64, operand: u64) -> Result<(), i64>

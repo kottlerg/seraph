@@ -766,14 +766,14 @@ derivation it revokes when it withdraws the driver (devmgr's
   device's interrupt status and finds nothing. A CPU that starts again after a stop signals the
   receivers of every source it serves once, message targets included, since an interrupt raised for
   it meanwhile was lost ([core/kernel/docs/cpu-stop.md](../core/kernel/docs/cpu-stop.md)
-  § Interrupts). So every receiver MUST take a signal as a reason to look at its device, never as
-  proof that the device raised one. Every receiver on a line
-  devmgr may share MUST acknowledge each delivery promptly, whether or not it has a request in
-  flight: the line stays masked until every binding has acknowledged, so a receiver that
-  acknowledges only while it serves a request of its own holds the line masked for the others on
-  it while it is idle, and their devices' interrupts are lost (on a line programmed edge-triggered)
-  or delayed (on a level-triggered one) until it next does. The VirtIO drivers therefore run an
-  interrupt-service thread that acknowledges every delivery
+  § Interrupts); every CPU does at the wake from a system sleep. So every receiver MUST take a
+  signal as a reason to look at its device, never as proof that the device raised one. Every
+  receiver on a line devmgr may share MUST acknowledge each delivery promptly, whether or not it has
+  a request in flight: the line stays masked until every binding has acknowledged, so a receiver
+  that acknowledges only while it serves a request of its own holds the line masked for the others
+  on it while it is idle, and their devices' interrupts are lost (on a line programmed
+  edge-triggered) or delayed (on a level-triggered one) until it next does. The VirtIO drivers
+  therefore run an interrupt-service thread that acknowledges every delivery
   ([services/drivers/docs/driver-model.md](../services/drivers/docs/driver-model.md)
   rule 5) and also reads its device's interrupt status on a bounded timeout, which recovers an
   edge-triggered line's lost edge (below). A driver that does not acknowledge promptly needs its

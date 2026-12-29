@@ -53,8 +53,8 @@ const OWN_VA: u64 = 0x1_5A00_0000;
 const OTHER_AS_VA: u64 = 0x1_5B00_0000;
 
 /// Pages mapped by the span phase: one more than the kernel's frame-map
-/// release batch holds runs (`mm::frame_map::ReleaseBatch`, 16), each its own
-/// run, so the span unmap must drain a full batch mid-walk.
+/// release batch holds runs (`mm::page_table::edit::RELEASE_RUNS`, 16), each
+/// its own run, so the span unmap must drain a full batch mid-walk.
 const SPAN_PAGES: u64 = 17;
 
 /// Pages of the span phase's grant: the span maps every other page of it.

@@ -29,6 +29,7 @@
 # longer than the grace and the cooldown together, so a fault held from the
 # level's rise resumes when one of oomd's first two stops frees memory.
 binary          = /system/services/oomd
+argv            = oomd
 priority        = 20
 restart         = on_failure
 critical        = no

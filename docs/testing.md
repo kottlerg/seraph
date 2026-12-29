@@ -2316,7 +2316,7 @@ to the tiers below.
 |---|---|---|---|
 | Canonical | `build-test.yml` | every push / PR: the cells its change owes ([conventions.md § CI Gating](conventions.md#ci-gating)) | full arch × profile × harness at the fixed defaults, and the `bench` cell (Cells below) |
 | Burn-in | `burnin.yml` | manual dispatch on any ref, one on `master` for each release | each canonical arch × profile × harness `run --runs` boot × 20 iterations, 2-way parallel (no `crasher` co-staging, `memhog`, `reserve-creator` and `stopsrc` co-staged in the svctest cell, the svctest boots headless in both profiles, no `cargo xtask test` case or cell boots) |
-| Proofs and fuzz | `kani-fuzz.yml` | every push to `master` (a newer push cancels an older push's run), manual dispatch; no schedule; gates no merge ([conventions.md § CI Gating](conventions.md#ci-gating)) | every bounded proof whose pass no run of the repository stored at the same inputs (the `kani` jobs, [Bounded verification](#bounded-verification)), and every fuzz target ([Fuzzing](#fuzzing)) |
+| Proofs and fuzz | `kani-fuzz.yml` | every push to `master` (one run at a time; a newer push replaces a waiting run, never one that started), manual dispatch; no schedule; gates no merge ([conventions.md § CI Gating](conventions.md#ci-gating)) | every bounded proof whose pass no run of the repository stored at the same inputs (the `kani` jobs, [Bounded verification](#bounded-verification)), and every fuzz target ([Fuzzing](#fuzzing)) |
 | Local host runs | developer host, commands below | REQUIRED for a PR whose own diff changes the CPU-count surface, the memory surface, or a device surface, or that states a concurrency-fix purpose as Repeat count defines it and makes a non-inert change (see Boundary surface, Memory surface, Device surfaces, and Repeat count below; a stated concurrency-fix purpose owes the boundary set on its own), once per PR (see When the runs are owed below) | CPU-count and memory variations CI runners cannot reach, and the device cells CI does not boot |
 | Release host runs | local host, commands below | once for each release, on `master` | every boundary below (riscv64 16 and 128 harts; x86_64 16 and 128 vCPUs) in the debug and the release profile, the userspace boundary boots, the memory variation, the large-memory cell, the one-CPU cell, and every device cell, whatever the release's PRs touched (see Release host runs below) |
 
@@ -2574,7 +2574,7 @@ or body):
   and `sync_instruction_fetch`, which on riscv64 asks every hart for a `fence.i` through SBI
   RFENCE;
 - the TLB-shootdown broadcast: `shootdown`, `shootdown_range`, `service_shootdowns`,
-  `shootdown_remote`, and `needs_remote_shootdown`.
+  `invalidate` (an edit's, in `address_space.rs`), and `needs_remote_shootdown`.
 
 A changed line that only uses a listed type is not on the surface: an import of it, a signature
 or type annotation that names it, a read or write of one of its fields, or a call of one of its
@@ -2643,7 +2643,7 @@ S="$S|enable_x2apic_this_cpu|X2APIC_ENABLED|x2apic_supported|x2apic_enabled"
 S="$S|x2apic_wrmsr_fence|ICR_IDLE_BUDGET_US|WaitTimer|PassClock|AckLadder|spin_until"
 S="$S|MAX_SPINS_PER_UNIT|ACK_[A-Z_]+_US"
 S="$S|handle_ipi|sync_instruction_fetch"
-S="$S|shootdown(_range|_remote)?|service_shootdowns|needs_remote_shootdown"
+S="$S|shootdown(_range)?|invalidate|service_shootdowns|needs_remote_shootdown"
 git diff -W "$B" <head> -- . ':(exclude)*.md' | grep -E "^\+\+\+ |\b($S)\b"
 ```
 
@@ -3421,7 +3421,7 @@ fails as the search did, on any host. The run exits non-zero.
 
 | Tier | Where | When | Runs |
 |---|---|---|---|
-| Master | CI, the `fuzz` job of `kani-fuzz.yml` | every push to `master` (a newer push cancels an older push's run) and manual dispatch; it gates no merge, and a failure is a defect of `master`, recorded and fixed before the release ([conventions.md § CI Gating](conventions.md#ci-gating)) | `cargo xtask fuzz --self-test`, then every target side by side, as many as the runner has CPUs, each for the default 200,000 executions from seed 0, from the checked-in inputs alone, under a wall-clock cap of 16 minutes |
+| Master | CI, the `fuzz` job of `kani-fuzz.yml` | every push to `master` (one run at a time; a newer push replaces a waiting run, never one that started) and manual dispatch; it gates no merge, and a failure is a defect of `master`, recorded and fixed before the release ([conventions.md § CI Gating](conventions.md#ci-gating)) | `cargo xtask fuzz --self-test`, then every target side by side, as many as the runner has CPUs, each for the default 200,000 executions from seed 0, from the checked-in inputs alone, under a wall-clock cap of 16 minutes |
 | Pull request | developer host | a pull request whose change reaches a target: the target, its checked-in inputs, or the code of a crate it fuzzes, the engine, the targets' crate or the fuzz driver, as `cargo xtask cells` lists them (`==> local fuzz runs owed`), which leaves out a file the change alters in comment and blank lines alone (§ Coverage tiers, Documentation-only and comment-only changes) | `cargo xtask fuzz <target>` for each, at the default count, reported with its outcome and head in the PR body's `## Validation` section; no CI run of a pull request fuzzes |
 | Campaign | CI, `fuzz.yml` | a manual dispatch, one on `master` for each release | every target for 30 minutes, one job per target side by side, from a seed that changes each run, over the checked-in inputs and the target's working corpus of an earlier run when the Actions cache still holds one; failing inputs upload as an artifact |
 | Local | developer host | at will | `cargo xtask fuzz <target>` with `--runs` or `--time` |
@@ -3483,27 +3483,29 @@ and it closes with every harness's verdict and verification time, then the ten s
 calls on every push to `master` and each manual dispatch
 ([build-system.md](build-system.md#continuous-integration) § Continuous Integration). No pull
 request's run and no push run of `build-test.yml` holds a proof job: the proofs gate no merge, a
-newer push to `master` cancels an older push's run, and a failure is a defect of `master`, recorded
-and fixed before the release ([conventions.md](conventions.md#ci-gating) § CI Gating). A `plan` job
-selects the jobs (`cargo xtask kani --plan`): every crate that holds a harness, each one job or one
-job a shard (below), less each job whose pass a run of this repository stored at the same inputs
-(Stored passes below), at most four `prove` jobs side by side. An input of every proof is Cargo's
-configuration, the toolchain pin, the command's own source, which holds the Kani pin, the arguments
-and the judge, and `kani.yml`, whose `prove` job runs the command and stores its pass. The workspace
-manifest and lock file count by each crate's share of them (a lock entry its build resolves, or a
-line of the manifest other than its member lists), and a crate a source of whose closure reads the
-file (`include!`, `include_str!`, `include_bytes!` or `#[path]`) takes it whole. `cargo xtask kani
---since <commit>` selects, of the crates that hold a harness, those the change since the commit can
-affect: a crate whose own package, a workspace package in its dependency closure (Markdown aside),
-or a file those read, the change touches, every crate when it touches an input of every proof, and,
-for a change to `kani-fuzz.yml`, which calls the jobs, the crate with the fewest harnesses. A run
-of `kani-fuzz.yml` passes no `--since`, so a change to it proves nothing again: its call is
-exercised by the next run that owes a `prove` job, or at once by a dispatch with `kani-prove-all`. A
-run that owes no job runs no `prove` job and says so in a notice. The `kani-result` job judges the
-jobs: it fails when the plan failed, or a `prove` job failed, ran past its timeout or was cancelled.
-A pull request proves locally each harness it adds or changes, and each whose property its change
-changes (Local sizing, below). A release needs a passing run of `master`'s newest tip
-([conventions.md](conventions.md#release-production) § Release Production, step 2).
+newer push to `master` waits for the run in progress and cancels none that started, and a failure is
+a defect of `master`, recorded and fixed before the release
+([conventions.md](conventions.md#ci-gating) § CI Gating). A `plan` job selects the jobs (`cargo
+xtask kani --plan`): every crate that holds a harness, each one job or one job a shard (below), less
+each job whose pass a run of this repository stored at the same inputs (Stored passes below), at
+most four `prove` jobs side by side. An input of every proof is Cargo's configuration, the toolchain
+pin, the command's own source, which holds the Kani pin, the arguments and the judge, and
+`kani.yml`, whose `prove` job runs the command and stores its pass. The workspace manifest and lock
+file count by each crate's share of them (a lock entry its build resolves, or a line of the manifest
+other than its member lists), and a crate a source of whose closure reads the file (`include!`,
+`include_str!`, `include_bytes!` or `#[path]`) takes it whole. `cargo xtask kani --since <commit>`
+selects, of the crates that hold a harness, those the change since the commit can affect: a crate
+whose own package, a workspace package in its dependency closure (Markdown aside), or a file those
+read, the change touches, every crate when it touches an input of every proof, and, for a change to
+`kani-fuzz.yml`, which calls the jobs, the crate with the fewest harnesses. A run of `kani-fuzz.yml`
+passes no `--since`, so a change to it proves nothing again: its call is exercised by the next run
+that owes a `prove` job, or at once by a dispatch with `kani-prove-all`. A run that owes no job runs
+no `prove` job and says so in a notice. The `kani-result` job judges the jobs: it fails when the
+plan failed, or a `prove` job failed, ran past its timeout or was cancelled. A pull request proves
+locally each harness it adds or changes, and each whose property its change changes, as `cargo xtask
+cells` lists them (`==> local proof runs owed`; Local sizing, below). A release needs a passing run
+of `master`'s newest tip ([conventions.md](conventions.md#release-production) § Release Production,
+step 2).
 
 **Shards.** A crate whose harnesses' verification times sum to more than about 10 minutes on CI's
 runner is proved in several jobs, its shards: the fewest that keep each shard's sum under 450 s by
@@ -3570,15 +3572,14 @@ A pass is kept 90 days, the longest GitHub keeps an artifact of a public reposit
 uses it does not store it again: each job in use is proved again once a quarter, when its pass
 expires. Expiry is the only way a pass is lost, and it costs a run, never a verdict.
 
-**Stored parts.** A `prove` job that failed or was cancelled, as a newer push to `master` cancels
-the older push's run, stores the harnesses that passed before it ended, as the artifact
-`kani-part-<key>` of its key: a harness is written once its outcome is final, so a proof stopped
-mid-way or one a timeout overturns is never stored. A later job with the same key (`--reuse-parts`,
-when the plan runs with `--skip-passed`) reads the newest five such parts, under the same trust rule
-as a pass, and proves only the harnesses of its shard that none holds; its pass, stored once every
-harness is covered, names each reused harness with the run that proved it, and its summary gives the
-counts of harnesses reused and proved. A part a job writes carries the harnesses it reused, so the
-newest part holds every harness of the key known to pass.
+**Stored parts.** A `prove` job that failed or was cancelled stores the harnesses that passed before
+it ended, as the artifact `kani-part-<key>` of its key: a harness is written once its outcome is
+final, so a proof stopped mid-way or one a timeout overturns is never stored. A later job with the
+same key (`--reuse-parts`, when the plan runs with `--skip-passed`) reads the newest five such
+parts, under the same trust rule as a pass, and proves only the harnesses of its shard that none
+holds; its pass, stored once every harness is covered, names each reused harness with the run that
+proved it, and its summary gives the counts of harnesses reused and proved. A part a job writes
+carries the harnesses it reused, so the newest part holds every harness of the key known to pass.
 
 **Trust boundary of a pass.** A stored pass is a claim by a workflow run of this repository, on any
 of its branches: anyone who can push a branch to the repository can store one, the trust that

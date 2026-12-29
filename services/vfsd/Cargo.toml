@@ -13,6 +13,8 @@ test = false
 # Seraph-minted GPT partition type GUIDs (per-arch root and EFI ESP);
 # vfsd compares GPT entries against these to identify the rootfs.
 boot-protocol = { path = "../../abi/boot-protocol" }
+# The thread that ends the endpoints the filesystem drivers serve.
+cap-reaper = { path = "../../shared/cap-reaper" }
 # Pure GPT-format parser; vfsd wraps it with block-device I/O in partition.rs.
 # Package is `vfsd-gpt`, which names whose parser it is; the `gpt` dependency
 # key keeps the in-crate path short.

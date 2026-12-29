@@ -7,7 +7,8 @@
 //! the data partition: its refusals, `BUSY` with a file open and success with
 //! `FORCE` (the driver's unmount line, logged under its lock, reaching logd
 //! before it exits), the `StaleNetworkFileHandle` std reports on every cap
-//! the unmount killed, the fall-through to the root filesystem while unmounted, a remount,
+//! the unmount killed, the end of what a client derived from one of them, the
+//! fall-through to the root filesystem while unmounted, a remount,
 //! and what a client that mapped a lent page reads across a forced unmount;
 //! then vfsd's restart of the mount's fs driver when it dies, and the
 //! teardown of the mount once its restart budget is spent
@@ -235,6 +236,45 @@ const UNMOUNTED_LINE: &[u8] = b"unmounted, ";
 /// that reply, then exits.
 const UNMOUNT_LINE_BOUND: Duration = Duration::from_secs(5);
 
+/// How many caps a phase derives from one cap on an endpoint vfsd ends: past
+/// the 256 descendants the kernel frees in one batch of a revoke
+/// (`MAX_REVOKE_EDITS`), so vfsd's reaper takes several.
+const COPIES: usize = 600;
+
+/// How long the reaper may take to end them. A test wait bound.
+const COPIES_WAIT: Duration = Duration::from_secs(30);
+
+/// Derive [`COPIES`] caps from `cap`, a client's cap on an endpoint vfsd
+/// ends, as a client may.
+pub(super) fn derive_copies(cap: u64, phase: &str) -> Vec<u64>
+{
+    (0..COPIES)
+        .map(|n| {
+            syscall::cap_derive(cap, syscall::RIGHTS_EP_SEND)
+                .unwrap_or_else(|e| panic!("{phase}: copy {n} of a client's cap ({e})"))
+        })
+        .collect()
+}
+
+/// Wait until every cap of `copies` has ended with its endpoint, which vfsd's
+/// reaper may still be at after vfsd's reply.
+pub(super) fn assert_copies_end(copies: &[u64], phase: &str)
+{
+    let start = Instant::now();
+    for (n, &copy) in copies.iter().enumerate()
+    {
+        while syscall::cap_info(copy, syscall::CAP_INFO_TAG_RIGHTS)
+            != Err(syscall_abi::SyscallError::InvalidCapability as i64)
+        {
+            assert!(
+                start.elapsed() < COPIES_WAIT,
+                "{phase}: copy {n} of a client's cap outlived its endpoint"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
 /// Assert that fatfs's unmount line reaches logd after [`UNMOUNT_MARK`]: the
 /// driver exits holding its lock, and sends the lines it held under it
 /// first (services/fs/fat/README.md § Dispatch).
@@ -387,6 +427,10 @@ fn unmount_busy_then_forced_phase(caps: &Caps)
     let mut small = std::fs::File::open(DATA_FILE).expect("open the data file");
     let mut large = std::fs::File::open(DATA_FILE).expect("open the data file again");
     let mut listing = std::fs::read_dir(OWNERS).expect("read_dir of the mount");
+    let copies = derive_copies(
+        std::os::seraph::current_dir_cap(),
+        "vfsd_unmount_busy_then_forced",
+    );
 
     let reply = unmount(caps.vfsd_mount, OWNERS, UNFORCED);
     assert_eq!(
@@ -444,6 +488,7 @@ fn unmount_busy_then_forced_phase(caps: &Caps)
         std::fs::File::create("svctest-unmount-create"),
         "a create relative to the cwd",
     );
+    assert_copies_end(&copies, "vfsd_unmount_busy_then_forced");
     drop(small);
     drop(large);
     drop(listing);

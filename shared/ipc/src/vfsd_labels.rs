@@ -196,7 +196,8 @@ pub const END_SESSION: u64 = 21;
 /// most drivers a session may and the path needs another, the driver serves its
 /// most per-session endpoints or answers the walk or the narrowing
 /// `OutOfResources`, or vfsd's `CSpace` cannot be topped up for the
-/// anchor; `IO_ERROR` when the mint fails.
+/// anchor or that endpoint, or its reaper has no room for the endpoint's end;
+/// `IO_ERROR` when the mint fails.
 pub const PATH_ROOT: u64 = 22;
 
 /// Mint the owner directory of session `data[0]` at the namespace rights

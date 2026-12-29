@@ -30,9 +30,10 @@
 //! * a page of the main region that reads `InvalidAddress` reads its pattern
 //!   after procmgr's `MAKE_RESIDENT` of its chunk, and the hole stays not
 //!   present across the same request on its chunk;
-//! * with the phase's grants taking every page memmgr grants, at `CRITICAL`,
-//!   growth stops with at least a chunk free above the reserve: the restore
-//!   headroom memmgr keeps while pages are swapped;
+//! * with oomd suspended while the level reads `CRITICAL`, so that no stop of
+//!   its frees pages into the restores, and the phase's grants taking every
+//!   page memmgr grants, growth stops with at least a chunk free above the
+//!   reserve: the restore headroom memmgr keeps while pages are swapped;
 //! * chunks of the main region restored by `MAKE_RESIDENT` from that headroom
 //!   read their pattern, and once the free pages fall short of the reserve and
 //!   a chunk, where they admit no restore, another chunk reads its pattern
@@ -118,6 +119,8 @@ const PHASE: &str = "memmgr_swap";
 const FIXTURE_ROLE: &str = "swap-fixture";
 /// The process name `LIST_PROCESSES` lists logd under.
 const LOGD_NAME: &[u8] = b"logd";
+/// The process name `LIST_PROCESSES` lists oomd under.
+const OOMD_NAME: &[u8] = b"oomd";
 
 /// Bytes of a page, as an array length.
 const PAGE_LEN: usize = 4096;
@@ -1795,9 +1798,16 @@ fn restore_chunk(authority: u64, process: u64, thread: u64, ready: &Ready, evict
 /// direct reclaim made the room by evicting idle chunks in its turn. Each
 /// restored page reads its pattern. The hog then gives grants back until the
 /// level leaves `CRITICAL`. Returns the chunks restored from the headroom.
+///
+/// Every process that ends in the loop frees pages the restores then draw on,
+/// and the main region holds only so many swapped chunks. oomd is therefore
+/// suspended from before the level reads `CRITICAL` until it no longer does
+/// ([`OomdHeld`]): its stops free thousands of pages once the level has read
+/// `CRITICAL` for its grace, which a slow host's restores outlast.
 fn critical_restore(hog: &mut Hog, authority: u64, process: u64, thread: u64, ready: &Ready)
 -> u64
 {
+    let oomd = OomdHeld::new(authority);
     let status = hog.fill_to_floor();
     let reserve = status.reserve_pages();
     let headroom = status.headroom_pages();
@@ -1857,7 +1867,48 @@ fn critical_restore(hog: &mut Hog, authority: u64, process: u64, thread: u64, re
         " with the pool short of the reserve and a chunk",
     );
     hog.release_from_critical();
+    oomd.release();
     restored
+}
+
+/// oomd with every thread suspended, so it stops nothing while the phase holds
+/// the level at `CRITICAL`, however long that takes. Nothing waits on oomd: it
+/// serves no endpoint, and a wait of its own that the suspension interrupts it
+/// makes again, reading the level first (`services/oomd/docs/operation.md`
+/// § Ladder). A run that fails lets it run on
+/// ([`release_all`](crate::suspend::release_all)).
+struct OomdHeld
+{
+    authority: u64,
+    process: u64,
+    threads: Vec<u64>,
+    suspended: Suspended,
+}
+
+impl OomdHeld
+{
+    /// Suspend oomd, which the staged set must run (`super::fixtures`).
+    fn new(authority: u64) -> Self
+    {
+        let what = "memmgr_swap: oomd";
+        let process = super::crash::badge_named(authority, OOMD_NAME)
+            .unwrap_or_else(|| panic!("{PHASE}: LIST_PROCESSES lists no oomd"));
+        let threads = attach(authority, process, what);
+        let suspended = Suspended::new(&threads, what);
+        Self {
+            authority,
+            process,
+            threads,
+            suspended,
+        }
+    }
+
+    /// Let oomd run on, with the level no longer at `CRITICAL`.
+    fn release(self)
+    {
+        drop(self.suspended);
+        detach(self.authority, self.process, &self.threads, "oomd");
+    }
 }
 
 /// Require every page of the no-evict region to read its pattern.

@@ -24,9 +24,9 @@
 //! validate, build and bench matrices from `--github-output`.
 //!
 //! The report also names the fuzz targets the change reaches by more than
-//! comments, each a local run a pull request owes (docs/testing.md
-//! § Fuzzing). No `build-test` run
-//! holds a Kani or a fuzz job: `kani-fuzz.yml` runs them on `master`
+//! comments (docs/testing.md § Fuzzing) and the proof harnesses it adds or
+//! changes (`crate::proof_runs`, docs/testing.md § Bounded verification),
+//! each a local run a pull request owes. No `build-test` run holds a Kani or a fuzz job: `kani-fuzz.yml` runs them on `master`
 //! (docs/conventions.md § CI Gating).
 
 use std::fmt::Write as _;
@@ -39,6 +39,7 @@ use crate::context::Context as BuildContext;
 use crate::error::{Context as _, Result, bail};
 use crate::fuzz_targets;
 use crate::layers::{self, Class, Layer, Placed, Presence};
+use crate::proof_runs::{self, Tree};
 
 /// The architectures every validate and bench cell runs on.
 const ARCHES: [&str; 2] = ["x86_64", "riscv64"];
@@ -146,6 +147,9 @@ pub struct Selection
     pub owed: Owed,
     /// The fuzz targets the change owes a local run of ([`fuzz_owed`]).
     pub fuzz: FuzzOwed,
+    /// The proof harnesses the change owes a local run of; none without a
+    /// base, since each is owed for what a change does to it.
+    pub proofs: Vec<proof_runs::Owed>,
 }
 
 /// The fuzz targets' package: its binaries, one per target, and its
@@ -458,6 +462,7 @@ fn select(root: &Path, base: Option<(String, String)>) -> Result<Selection>
             placed: Vec::new(),
             owed: EVERY_CELL,
             fuzz: FuzzOwed::every("no base"),
+            proofs: Vec::new(),
         });
     };
     let changed = affected::changed_files(root, &commit)?;
@@ -467,6 +472,7 @@ fn select(root: &Path, base: Option<(String, String)>) -> Result<Selection>
         &fuzz_targets(root, &workspace)?,
         &fuzz_changed(root, &commit, &changed)?,
     )?;
+    let proofs = proof_runs::owed(root, &affected::merge_base(root, &commit)?, Tree::Work)?;
     let (placed, owed) = place_change(&workspace, changed, |file| {
         if root.join(file).exists()
         {
@@ -482,6 +488,7 @@ fn select(root: &Path, base: Option<(String, String)>) -> Result<Selection>
         placed,
         owed,
         fuzz,
+        proofs,
     })
 }
 
@@ -779,6 +786,28 @@ fn report(selection: &Selection) -> String
     {
         let _ = writeln!(out, "  run: cargo xtask fuzz {}", fuzz.args());
     }
+    let proofs = &selection.proofs;
+    let _ = writeln!(
+        out,
+        "==> local proof runs owed: {}",
+        match (&selection.base, proofs.len())
+        {
+            (None, _) => "none (no base, so no change to a harness)".to_owned(),
+            (Some(_), 0) => "none".to_owned(),
+            (Some(_), owed) => owed.to_string(),
+        }
+    );
+    for proof in proofs
+    {
+        let _ = writeln!(
+            out,
+            "  {} {}: {}\n    run: {}",
+            proof.package,
+            proof.path,
+            proof.why,
+            proof.command()
+        );
+    }
     out
 }
 
@@ -904,6 +933,7 @@ mod tests
             placed: Vec::new(),
             owed,
             fuzz: fuzz.map_or_else(FuzzOwed::default, FuzzOwed::every),
+            proofs: Vec::new(),
         })
     }
 
@@ -1339,10 +1369,7 @@ mod tests
         assert!(!deep.contains("schedule"), "{on}");
         assert!(!deep.contains("pull_request"), "{on}");
         assert!(
-            deep.contains(
-                "  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == \
-                 'refs/heads/master' }}\n"
-            ),
+            deep.contains("&& 'master' || github.run_id }}\n  cancel-in-progress: false\n"),
             "{deep}"
         );
         assert!(
@@ -1693,11 +1720,41 @@ mod tests
                 every: None,
                 targets: vec![("elf".to_owned(), String::new())],
             },
+            proofs: Vec::new(),
         };
         assert!(
             report(&some)
                 .contains("==> local fuzz runs owed: 1\n  elf: \n  run: cargo xtask fuzz elf\n")
         );
+    }
+
+    // Defect caught: the report leaving out an owed proof run or its command,
+    // or listing none where no base was given as if none were owed.
+    #[test]
+    fn the_report_names_the_local_proof_runs_owed()
+    {
+        let owing = |base: Option<&str>, proofs: Vec<proof_runs::Owed>| {
+            report(&Selection {
+                base: base.map(|c| ("--since".to_owned(), c.to_owned())),
+                placed: Vec::new(),
+                owed: NO_CELL,
+                fuzz: FuzzOwed::default(),
+                proofs,
+            })
+        };
+        let proof = proof_runs::Owed {
+            package: "ipc".to_owned(),
+            path: "reply::proofs::every_reply".to_owned(),
+            name: "every_reply".to_owned(),
+            why: "changed in shared/ipc/src/reply.rs".to_owned(),
+        };
+        assert!(owing(Some("abc"), vec![proof]).contains(
+            "==> local proof runs owed: 1\n  ipc reply::proofs::every_reply: changed in \
+             shared/ipc/src/reply.rs\n    run: cargo xtask kani --component ipc --harness \
+             reply::proofs::every_reply\n"
+        ));
+        assert!(owing(Some("abc"), Vec::new()).contains("==> local proof runs owed: none\n"));
+        assert!(owing(None, Vec::new()).contains("proof runs owed: none (no base"));
     }
 
     // Defect caught: a selection with no base owing less than every cell.

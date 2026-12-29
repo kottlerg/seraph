@@ -2583,14 +2583,17 @@ another. The harness is owed when any of these differs, so a change to comments 
 nor does a harness moved with nothing of it changed. A harness a macro declares takes its entry in
 the macro's call as its body. A change to the code a harness verifies owes no run: `kani-fuzz.yml`
 proves every crate on each push to `master` (§ `cargo xtask kani`), and no Kani job is selected
-here. The sources are read without the compiler, so a name is not resolved: it stands for every item
-so named, or renamed to it by an `as`, of the harness's own crate, for each such integer constant
-and `type` of any crate read, and, where the name or its path can lead into another crate, for each
-such item of the proof code there. A run can therefore be owed for a change to another item of the
-same name. Three things are not read, and a change to one can alter a harness unlisted: what a
-lower-case name means where an item binds that name itself; the fields of a type of the code under
-proof, whose size a `kani::any` can take; and an item or a rename a macro defines, save the
-harnesses it declares, and a path it joins from its arguments. The command prints
+here. The sources are read without the compiler, so a name is not resolved, but matched: it stands
+for each item so named, or renamed to it by an `as`, of the harness's own crate; for each such
+integer constant and `type` of any crate read; for each such member of proof code of any crate, when
+it is read as a method or by a path; and, where the name or its path can lead into another crate,
+for each such item of the proof code there. The list is what this rule finds. It can hold a harness
+the change leaves alone, for another item of the same name, and it is not complete:
+`kani-fuzz.yml`'s run of `master` proves a harness it leaves out, and the merge gate prints that
+run's failure (§ `cargo xtask pr-check`). The rule does not follow what a lower-case name means
+where an item binds that name itself; the fields of a type of the code under proof, whose size a
+`kani::any` can take; an item or a rename a macro defines, save the harnesses it declares; or what a
+macro joins from its arguments, a method given to it by its bare name among them. The command prints
 `==> local proof runs owed:`, then each harness with its package, its path and what the change did
 to it, and the `run:` line of its command. Without a base it lists none, since a run is owed for a
 change.

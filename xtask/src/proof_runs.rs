@@ -19,17 +19,22 @@
 //!
 //! The sources are read without the compiler, those of the crates a crate
 //! depends on by path, directly or through another, among them. A name is not
-//! resolved: which of two items it means takes the scopes and imports of the
-//! language, and a wrong answer would hide a part. It stands for every item it
-//! can name: each so named, or renamed to it by an `as`, of the reader's crate,
-//! each such integer constant and `type` of any crate read, and, where the name
-//! or its path can lead into another crate, each such item of proof code there.
-//! So a doubt owes a run. Three things are no part: what a lower-case name means
-//! where the reader binds the name itself, by a `let` or as a parameter or a
-//! field; what a `struct`, an `enum` or a `union` of the code under proof
-//! holds, whose size a `kani::any` can take; and, since no macro but one that
-//! declares a harness is expanded, an item or a rename a macro defines and a path
-//! it joins from its arguments.
+//! resolved, but matched. It stands for each item so named, or renamed to it by
+//! an `as`, of the reader's crate; for each such integer constant and `type` of
+//! any crate read; for each such member of proof code of any crate, when it is
+//! read as a method or by a path; and, where the name or its path can lead into
+//! another crate, for each such item of proof code there. The list is what this
+//! rule finds. It can hold a harness the change leaves alone, and it is not
+//! complete: `kani-fuzz.yml`'s run of `master` proves a harness it leaves out,
+//! and the merge gate prints that run's failure. The rule does not follow
+//!
+//! - what a lower-case name means where the reader binds the name itself, by a
+//!   `let` or as a parameter or a field;
+//! - what a `struct`, an `enum` or a `union` of the code under proof holds,
+//!   whose size a `kani::any` can take;
+//! - an item or a rename a macro defines, save the harnesses it declares, or
+//!   what a macro joins from its arguments, a method given to it by its bare
+//!   name among them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
@@ -1248,9 +1253,10 @@ impl<'a> Index<'a>
 
     /// The items `reader` can mean by `read`: each so named of its own crate,
     /// each such [`Kind::Bound`] of any, and each such item of another crate's
-    /// proof code when the name, its path or a `*` can lead there. A member read
-    /// by a path is of any crate, since its type can take a trait's, and a macro
-    /// reads its names where it is called, which any crate can do.
+    /// proof code when the name, its path or a `*` can lead there. A member is
+    /// read as a method or by a path alone, and is of any crate, since its type
+    /// can take a trait's. A macro reads its names where it is called, which any
+    /// crate can do.
     fn meant(&self, reader: &Item, read: &Read) -> Vec<&'a Item>
     {
         let own = self.crate_of(reader);
@@ -1266,7 +1272,7 @@ impl<'a> Index<'a>
             .flatten()
             .filter(|i| match i.kind
             {
-                Kind::Member => member || foreign || self.crate_of(i) == own,
+                Kind::Member => member,
                 Kind::Bound => !read.method,
                 Kind::Harness | Kind::Macro | Kind::Proof =>
                 {
@@ -2486,15 +2492,6 @@ mod tests
                 ["", CHECK],
             ),
             (
-                "a method given to a macro",
-                proof(
-                    "macro_rules! run { ($t:ident, $f:ident) => { $t::$f(kani::any()) } }\n\
-                     struct T;\nimpl T { fn holds(n: u64) { assert!(n < @1); } }",
-                    "run!(T, holds);",
-                ),
-                ["", ""],
-            ),
-            (
                 "a function another crate's macro calls where it is called",
                 proof(
                     "use abi::run;\nfn step(n: u64) { assert!(n < @1); }",
@@ -2549,6 +2546,32 @@ mod tests
             ),
         ];
         assert_eq!(hidden(&cases), NONE);
+    }
+
+    // Defect caught: each harness that names an integer type, or a variable, owed
+    // a run for a change to a method of that name.
+    #[test]
+    fn a_bare_name_is_no_method()
+    {
+        let bytes = "struct Bytes;\nimpl Bytes { fn u8(&self) -> u8 { @1 } }";
+        let cases = [
+            (
+                "the type",
+                proof(bytes, "let _: u8 = kani::any();"),
+                ["", ""],
+            ),
+            (
+                "a variable",
+                proof(
+                    "struct Bytes;\nimpl Bytes { fn at(&self) -> u8 { @1 } }",
+                    "for at in 0..4 { assert!(at < 4); }",
+                ),
+                ["", ""],
+            ),
+            ("the method", proof(bytes, "Bytes.u8();"), ["", ""]),
+            ("a path to it", proof(bytes, "Bytes::u8(&Bytes);"), ["", ""]),
+        ];
+        assert_eq!(hidden(&cases), ["the type", "a variable"]);
     }
 
     // Defect caught: a path that begins as one of the language's own names does,

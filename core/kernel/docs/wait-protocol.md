@@ -174,9 +174,10 @@ outcome the protocol allows, so no guarantee rests on a policy. A *scene* is up 
 up to three CPUs, each with up to three acts, and the ticks of each CPU's timer. The search visits
 every state the scene can reach, checks the guarantees in each, and when nothing can go on, checks
 that no thread waits for what has come. The timer of a CPU can also take it from the thread it runs,
-but not from one that has yet to wake a thread it claimed, or that is on its way into a wait. The
-kernel switches in none of these places: it takes a CPU from a thread that runs only at the return
-to user mode, and between two batches of a long call.
+but only between two calls of the thread, or at the switch of a wait it has committed, when it owes
+no other thread a step. The kernel takes a CPU from a thread only at the return to user mode, to
+which a long call goes back between two of its batches. The second place is what `LeaveBlocked`
+needs to be tested.
 
 A change to the protocol is made in the model too. A step added to one and not to the other fails
 the test below.
@@ -256,9 +257,16 @@ A held thread whose wait timed out runs no step, so it stays linked until an eve
 the object's end takes it off, or until the release. It costs either of them one place in one hold.
 
 **The pin.** The phase `ended` keeps the thread from being freed. It lasts from the exchange until
-the event has woken the thread, which sets the word to idle as its last touch of it. So the word
-takes the place of `wake_in_flight`, and whoever ends the thread still waits for that touch. Its own
-exchange owes no wake.
+the event wakes the thread, so the word takes the place of `wake_in_flight`, and whoever frees the
+thread still waits for the phase to go. When it goes depends on the thread:
+
+- A thread that can run on: the event sets the phase to idle under the thread's lock, in the hold
+  that wakes it, and leaves the state of the link as it is. It must not do so after that hold: the
+  thread can be in its next wait by then, and the late store would take that wait's phase away.
+- A thread that has ended: the event sets it after the hold, as its last touch of the thread. No
+  wait can follow, and the thread can be freed at once.
+
+The exchange of whoever ends the thread owes no wake.
 
 **The waits that remain.** Three steps wait for another CPU. Each waits for one stretch of its
 kernel code with no switch in it, so neither a low nor a lent priority draws it out:
@@ -301,7 +309,7 @@ Beside them the design needs these rules, and each breaks a guarantee when it is
 | `SpareLeaving`: a thread that is about to leave its queue is left to do so, and the object's end waits for it | It takes the lock of a freed object |
 | `AwaitServer`: a caller goes on only once no server has it in hand | The server reaches a freed caller |
 | `AwaitWake`: whoever frees a thread waits for the wake that the event which ended its wait owes it | The event reaches a freed thread |
-| `StayOn`: a CPU is not taken from a thread that has another in hand, is leaving a queue, goes past waits that are over, owes a wake, or is on its way into a wait | Another CPU waits for a thread that does not run |
+| `StayOn`: a CPU is taken from a thread only between two of its calls, or at the switch of a wait it has committed, when it owes no other thread a step | Another CPU waits for a thread that does not run |
 | `RereadSet`: an event that goes past waits in a wait set reads the member's link to the set again in each hold | It reaches a freed set |
 | `PastInTurns`: one hold takes a fixed number of threads off | A hold grows with the waits that are over |
 | `OfferFirst`: an event is at the object before it goes past waits that are over | A thread that came meanwhile waits for what is there |

@@ -358,6 +358,17 @@ const NEEDS: &[Need] = &[
             ],
         ),
     ),
+    // Between a call's bind and the switch that passes its CPU to the server.
+    preempted(
+        1,
+        scene(
+            &[],
+            &[
+                on(0, &[Act::Receive { for_ticks: 0 }]),
+                on(1, &[Act::Call { for_ticks: 0 }]),
+            ],
+        ),
+    ),
     // At the end of a server, with its caller in hand.
     preempted(
         2,

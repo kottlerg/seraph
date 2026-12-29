@@ -295,10 +295,20 @@ pub type Kind = (Discriminant<Do>, Option<Queue>, Option<Discriminant<Mode>>);
 
 impl Do
 {
+    /// Whether a thread whose next step this is can lose its CPU: between two
+    /// calls, and at the switch of a wait it has committed. The kernel has the
+    /// first alone. A switch at the second has to leave the wait as it is
+    /// (`LeaveBlocked`).
+    const fn is_gap(&self) -> bool
+    {
+        matches!(self, Self::User | Self::Schedule(Switch::Park, None))
+    }
+
     /// Whether another thread waits for this step, or an event may be missed
     /// until it: the claim of a caller in hand, the leave of a queue, the rest
     /// of the way past waits that are over, what a claimed thread still needs
-    /// until its wake, and the rest of the way into a wait.
+    /// until its wake, the hold of an object's lock that its end waits for, and
+    /// the rest of the way into a wait.
     const fn is_awaited(&self) -> bool
     {
         matches!(
@@ -315,7 +325,10 @@ impl Do
                 | Self::CommitCall(_)
                 | Self::HandOver(_)
                 | Self::Finish(_)
+                | Self::Schedule(_, Some(_))
                 | Self::LinkPassed(_)
+                | Self::Rebind(..)
+                | Self::AtSource(.., 0)
                 | Self::Seek(_, Some(_))
                 | Self::ParkReceive(_)
                 | Self::Withdraw(_)
@@ -606,9 +619,8 @@ pub enum Rule
     /// Who frees a thread waits for the wake that the event which ended its
     /// wait still owes it.
     AwaitWake,
-    /// A CPU is not taken from a thread that another waits for: one that has a
-    /// caller in hand, is about to leave a queue, has still to go past waits
-    /// that are over, or owes a wake. Nor from one on its way into a wait.
+    /// A CPU is taken from a thread only between two of its calls, or once it
+    /// has committed a wait and owes no other thread a step.
     StayOn,
     /// An event that goes on past waits in a wait set reads the set's name again
     /// from its object in each hold, which alone keeps the set.
@@ -902,8 +914,8 @@ impl Model
         taking.masked = false;
         let th = &s.threads[usize::from(current)];
         let step = th.todo.top().expect("a running thread has a step");
-        let stays = self.keeps(Rule::StayOn) && th.todo.has(|step| step.is_awaited());
-        if own.preempts > 0 && !stays
+        let gap = step.is_gap() && !th.todo.has(|step| step.is_awaited());
+        if own.preempts > 0 && (gap || !self.keeps(Rule::StayOn))
         {
             taking.s.cpus[cpu].preempts -= 1;
             taking.then(&[Do::Schedule(Switch::Yield, None)]);

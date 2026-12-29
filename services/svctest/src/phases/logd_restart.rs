@@ -86,18 +86,24 @@
 //! window ends only then (`super::oom::critical_window`): `stopsrc`'s gate
 //! holds every act of oomd's off the fixture until svctest withdraws it,
 //! however long the restart takes, since svcmgr's stop thread lists `stopsrc`
-//! to oomd whatever its main thread does, and svctest stops the fixture itself
-//! when no oomd stops it. The restart thus comes before the stop within
-//! [`SERVE_BOUND`] of the kill, however long crashd's report of the fault
-//! takes, which logd's death reaches svcmgr only after (its `FAULT_BOUND`, 2 s,
+//! to oomd whatever its main thread does, and `stopsrc` answers oomd for the
+//! gate while no logd receives (the `stopsrc_log_sink_stopped` phase,
+//! `super::svcmgr_log`). svctest stops the fixture itself when no oomd stops
+//! it. The restart thus comes before the stop when the next instance is
+//! created within [`SERVE_BOUND`] of the kill and serves within as long again
+//! of its creation, however long crashd's report of the fault takes, which
+//! logd's death reaches svcmgr only after (its `FAULT_BOUND`, 2 s,
 //! `services/crashd/docs/operation.md` § Bounds). oomd's own stop, its grace
 //! after the level reads `CRITICAL`, would race that report: a stop svcmgr
 //! served first would let the level fall before the restart. A wait that ends
 //! without the instance serving ends the window too, and the phase fails once
-//! the level has fallen. The bound leaves the log sink's memory wait, which
+//! the level has fallen. Each bound leaves the log sink's memory wait, which
 //! counts its retries at `CRITICAL` too and leaves logd down once they are
 //! spent (`svcmgr_defs::memory_wait::LOG_SINK_RETRY_LIMIT`),
-//! [`RETRIES_IN_HAND`] retries for a restart once the level has fallen.
+//! [`RETRIES_IN_HAND`] retries for a restart once the level has fallen: a wait
+//! begins no earlier than the kill, and one that begins once the next instance
+//! is created, for the restart after that instance's death, no earlier than
+//! that.
 //!
 //! The phase checks that order inside the window: as soon as procmgr lists the
 //! next instance ([`created_within`]), the instance of the fixture that filled
@@ -195,11 +201,13 @@ const MEMHOG_STOP_LINE: &[u8] = b"stop memhog: stopped for a stop-authority hold
 /// wait can still restart logd once the level has fallen. A test wait bound.
 const RETRIES_IN_HAND: u32 = 2;
 
-/// How long after the kill the `logd_reserve` phase waits, inside its window,
-/// for logd's next instance to serve ([`serves_within`]): the log sink's
-/// memory wait begins no earlier than the kill and spends a retry every
-/// `svcmgr_defs::memory_wait::MEMORY_RETRY_MS`, so a wait that began when this
-/// bound began has [`RETRIES_IN_HAND`] retries left when it ends (8 s).
+/// How long the `logd_reserve` phase waits, inside its window, for logd's next
+/// instance to be created after the kill ([`created_within`]), and then to
+/// serve after it was listed ([`serves_within`]): the log sink's memory wait
+/// spends a retry every `svcmgr_defs::memory_wait::MEMORY_RETRY_MS`, and it
+/// begins no earlier than the kill, or, once the next instance is created, than
+/// that creation, which ended any wait before it. So a wait that began when
+/// either bound began has [`RETRIES_IN_HAND`] retries left when it ends (8 s).
 const SERVE_BOUND: Duration = Duration::from_millis(svcmgr_defs::memory_wait::MEMORY_RETRY_MS)
     .saturating_mul(svcmgr_defs::memory_wait::LOG_SINK_RETRY_LIMIT.saturating_sub(RETRIES_IN_HAND));
 
@@ -275,6 +283,7 @@ pub fn logd_reserve_phase(caps: &Caps)
     let suspender = Suspender::new(phase);
     let memhog = super::oom::Hog::find(phase);
     let mut killed_us = 0;
+    let mut listed_us = None;
     let mut held = false;
     let mut served = false;
     super::oom::critical_window(caps, up, phase, || {
@@ -283,8 +292,9 @@ pub fn logd_reserve_phase(caps: &Caps)
         killed_us = super::oom::elapsed_us();
         fault_main(&suspender, &threads, phase);
         creates.fault_worker(ms_left(killed_us));
-        held = created_within(authority, killed, killed_us) && memhog.holds(ms_left(killed_us));
-        served = serves_within(caps.logd_query, killed_us);
+        listed_us = created_within(authority, killed, killed_us);
+        held = listed_us.is_some_and(|us| memhog.holds(ms_left(us)));
+        served = serves_within(caps.logd_query, killed_us, listed_us.unwrap_or(killed_us));
     });
     drop(memhog);
     // The level has fallen, so memhog has been stopped by now.
@@ -297,8 +307,9 @@ pub fn logd_reserve_phase(caps: &Caps)
     reject_waited_restart(caps.logd_query, killed_us, phase);
     assert!(
         served,
-        "{phase}: logd's next instance did not serve within {} ms of the kill while memhog held \
-         memory critical (the level read fallen by {fallen_us} us)",
+        "{phase}: logd's next instance was not listed within {0} ms of the kill, at {killed_us} \
+         us, or did not serve within {0} ms of that, while memhog held memory critical (listed at \
+         {listed_us:?} us, the level read fallen by {fallen_us} us)",
         SERVE_BOUND.as_millis()
     );
     let created_us = await_open_line(caps.logd_query, killed_us, phase);
@@ -915,38 +926,40 @@ fn fault_main(suspender: &Suspender, threads: &[u64], what: &str)
     suspender.fault(main, what);
 }
 
-/// The uptime, in microseconds, at which the `logd_reserve` phase's window
-/// ends at the latest: [`SERVE_BOUND`] after the kill at `killed_us`.
-fn serve_deadline_us(killed_us: u64) -> u64
+/// The uptime, in microseconds, at which a wait of the `logd_reserve` phase's
+/// window ends at the latest: [`SERVE_BOUND`] after `from_us`, the kill, or
+/// when the next instance was listed.
+fn serve_deadline_us(from_us: u64) -> u64
 {
-    killed_us.saturating_add(u64::try_from(SERVE_BOUND.as_micros()).unwrap_or(u64::MAX))
+    from_us.saturating_add(u64::try_from(SERVE_BOUND.as_micros()).unwrap_or(u64::MAX))
 }
 
-/// The milliseconds left until [`serve_deadline_us`], at least 1, so a call
-/// bounded by it is bounded (a bound of 0 waits without one) and a step that
-/// begins past the deadline still makes its call once.
-fn ms_left(killed_us: u64) -> u32
+/// The milliseconds left until [`serve_deadline_us`] of `from_us`, at least 1,
+/// so a call bounded by it is bounded (a bound of 0 waits without one) and a
+/// step that begins past the deadline still makes its call once.
+fn ms_left(from_us: u64) -> u32
 {
-    let left_ms = serve_deadline_us(killed_us).saturating_sub(super::oom::elapsed_us()) / 1000;
+    let left_ms = serve_deadline_us(from_us).saturating_sub(super::oom::elapsed_us()) / 1000;
     u32::try_from(left_ms.max(1)).unwrap_or(u32::MAX)
 }
 
-/// Whether procmgr, asked through `authority` every [`POLL_INTERVAL`] until
-/// [`SERVE_BOUND`] after `killed_us`, comes to list a logd other than `killed`:
-/// the next instance, which a create lists before it replies. It asks at least
+/// When procmgr, asked through `authority` every [`POLL_INTERVAL`] until
+/// [`SERVE_BOUND`] after `killed_us`, was first seen to list a logd other than
+/// `killed`, in microseconds since boot, or `None` when it was not: the next
+/// instance, which a create lists before it replies. It asks at least
 /// once, and an ask not answered within the time left is one that lists none.
 /// Allocates nothing and writes no log line, as [`serves_within`].
-fn created_within(authority: u64, killed: u64, killed_us: u64) -> bool
+fn created_within(authority: u64, killed: u64, killed_us: u64) -> Option<u64>
 {
     loop
     {
         if lists_next(authority, killed, killed_us)
         {
-            return true;
+            return Some(super::oom::elapsed_us());
         }
         if super::oom::elapsed_us() >= serve_deadline_us(killed_us)
         {
-            return false;
+            return None;
         }
         std::thread::sleep(POLL_INTERVAL);
     }
@@ -998,7 +1011,7 @@ fn lists_next(authority: u64, killed: u64, killed_us: u64) -> bool
 }
 
 /// Whether logd's history, read through `query` every [`POLL_INTERVAL`]
-/// until [`SERVE_BOUND`] after `killed_us`, comes to hold every line of
+/// until [`SERVE_BOUND`] after `from_us`, comes to hold every line of
 /// [`SVCMGR_LINES`] stamped at or after `killed_us` by the instance that
 /// retained it (`ipc::log_query::ORIGIN_LIVE`): svcmgr writes them only once it
 /// has restarted logd and read the new instance's gate bit, so they show that
@@ -1008,11 +1021,11 @@ fn lists_next(authority: u64, killed: u64, killed_us: u64) -> bool
 /// 1 ms at least), is read again until the deadline. Allocates nothing and writes no log line, so the `logd_reserve`
 /// phase waits with it inside its critical window
 /// (`super::oom::critical_window`).
-fn serves_within(query: u64, killed_us: u64) -> bool
+fn serves_within(query: u64, killed_us: u64, from_us: u64) -> bool
 {
     loop
     {
-        let bound_ms = ms_left(killed_us).min(super::procmgr::logd_call_bound_ms());
+        let bound_ms = ms_left(from_us).min(super::procmgr::logd_call_bound_ms());
         let mut held = [false; SVCMGR_LINES.len()];
         let read = super::procmgr::logd_history_quiet(query, bound_ms, |entry| {
             if entry.us >= killed_us && entry.origin == ipc::log_query::ORIGIN_LIVE
@@ -1028,7 +1041,7 @@ fn serves_within(query: u64, killed_us: u64) -> bool
         {
             return true;
         }
-        if super::oom::elapsed_us() >= serve_deadline_us(killed_us)
+        if super::oom::elapsed_us() >= serve_deadline_us(from_us)
         {
             return false;
         }

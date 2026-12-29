@@ -24,6 +24,7 @@ mod headroom;
 mod io;
 
 use cap_reaper::{End, Reap};
+use driver_power::{Control, Gate, Refuses};
 use ipc::badge::Badge;
 use ipc::blk_labels::Op;
 use ipc::gate::{Admitted, gate};
@@ -83,6 +84,7 @@ driver_binding::driver_declaration!(driver_binding::decl::Declaration {
         device_config: DEVICE_CONFIG
     },
     tier: driver_binding::decl::Tier::Boot,
+    kept: true,
 });
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -128,6 +130,8 @@ struct DriverCaps
     /// through which every buffer the device reaches is mapped.
     dma_ep: u64,
     self_aspace: u64,
+    /// RECV on the endpoint devmgr suspends and resumes the driver through.
+    control_ep: u64,
 }
 
 fn bootstrap_caps(info: &StartupInfo, ipc_buf: *mut u64) -> Option<DriverCaps>
@@ -159,6 +163,7 @@ fn bootstrap_caps(info: &StartupInfo, ipc_buf: *mut u64) -> Option<DriverCaps>
         devmgr_ep: device.devmgr_query,
         dma_ep: device.dma,
         self_aspace: info.self_aspace,
+        control_ep: device.control,
         bars: device,
     })
 }
@@ -843,8 +848,9 @@ fn next_turn(
 }
 
 /// Handle incoming IPC requests on the service endpoint and on the partition
-/// grants' ([`next_turn`]).
-fn service_loop(ipc_buf: *mut u64, rt: &mut BlkRuntime) -> !
+/// grants' ([`next_turn`]). Every admitted one passes `disk`, so none is served
+/// while the system sleeps.
+fn service_loop(ipc_buf: *mut u64, rt: &mut BlkRuntime, disk: &Gate<()>) -> !
 {
     std::os::seraph::log!("ready");
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
@@ -871,7 +877,10 @@ fn service_loop(ipc_buf: *mut u64, rt: &mut BlkRuntime) -> !
             {
                 Ok(admitted) => match admitted.op()
                 {
-                    OwnOp::Sweep => handle_sweep(&admitted, ipc_buf, rt, &mut reply),
+                    OwnOp::Sweep =>
+                    {
+                        disk.pass(|()| handle_sweep(&admitted, ipc_buf, rt, &mut reply));
+                    }
                 },
                 Err(refused) => reply.set(refused.reply()),
             }
@@ -879,7 +888,7 @@ fn service_loop(ipc_buf: *mut u64, rt: &mut BlkRuntime) -> !
         }
         match gate(&blk_labels::TABLE, &msg)
         {
-            Ok(admitted) => serve(&admitted, ipc_buf, rt, &mut reply),
+            Ok(admitted) => disk.pass(|()| serve(&admitted, ipc_buf, rt, &mut reply)),
             Err(refused) => reply.set(refused.reply()),
         }
     }
@@ -2173,6 +2182,15 @@ fn main() -> !
         geometry,
         device_faulted: false,
     };
+    // The runtime state stays with the service loop's thread: the gate holds the
+    // order alone.
+    let disk = Arc::new(Gate::new(()));
+    let control = Control::new(Arc::clone(&disk), Refuses);
+    if let Err(e) = driver_power::start(caps.control_ep, control)
+    {
+        std::os::seraph::log!(error: "power thread not started, {e}");
+        setup_failed();
+    }
     report_ready(caps.devmgr_ep, ipc_buf);
-    service_loop(ipc_buf, &mut rt);
+    service_loop(ipc_buf, &mut rt, &disk);
 }

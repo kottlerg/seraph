@@ -55,6 +55,12 @@ page-table growth budget the map needs. It then reports
 service loop, and exits when devmgr refuses it: devmgr serves the driver's
 endpoint only after the report, and withdraws it when the driver dies.
 
+The driver is kept through a system sleep
+([docs/power-management.md](../../../docs/power-management.md#devices) § Devices): its declaration
+says so, the end round also carries the RECV of its control endpoint, and each request passes the
+gate of [`driver-power`](../power/README.md). It refuses devmgr's `SUSPEND`, which aborts the sleep,
+since it has no code that suspends its device (`driver_power::Refuses`).
+
 ---
 
 ## IPC Interface

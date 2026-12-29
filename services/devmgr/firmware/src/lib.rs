@@ -86,6 +86,7 @@ pub mod iommu_restart;
 pub mod lines;
 pub mod pci;
 pub mod pci_records;
+pub mod phase;
 pub mod platform;
 #[cfg(any(test, kani, fuzzing))]
 pub mod property;

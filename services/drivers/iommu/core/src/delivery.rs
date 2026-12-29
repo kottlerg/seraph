@@ -10,8 +10,7 @@
 //! The IOMMU record's list is one group per remapping unit, in unit-index
 //! order: the unit's `IOMMU_UNIT` round (its anchor, the root page devmgr
 //! keeps for it; its PCI segment; whether it translates every function of
-//! its segment no other unit names; whether the driver is a restarted
-//! instance that adopts the unit translating from its anchor; and its
+//! its segment no other unit names; how the driver sets the unit up; and its
 //! scope), then the unit's register `Mmio` range and, when devmgr gives it
 //! one, its fault interrupt; then the end round, with the driver's service
 //! endpoint and its devmgr query cap. devmgr parses the firmware's
@@ -22,7 +21,7 @@
 use alloc::vec::Vec;
 
 use driver_binding::resources::{
-    IommuUnit, MAX_IOMMU_UNITS, MAX_UNIT_REGISTER_PAGES, Resource, ResourceList,
+    IommuUnit, MAX_IOMMU_UNITS, MAX_UNIT_REGISTER_PAGES, Resource, ResourceList, UnitStart,
 };
 use syscall_abi::PAGE_SIZE;
 
@@ -34,28 +33,32 @@ pub struct Units(pub Vec<IommuUnit>);
 
 impl Units
 {
-    /// Whether the driver is a restarted instance that adopts its units
-    /// translating from their anchors ([`IommuUnit::adopt`]); the delivery
-    /// refuses a list whose units disagree.
-    #[must_use]
-    pub fn adopting(&self) -> bool
+    /// The start every unit states; the delivery refuses a list whose units
+    /// disagree.
+    fn stated(&self) -> UnitStart
     {
-        self.0.iter().any(|u| u.adopt)
+        self.0.first().map_or(UnitStart::Reset, |unit| unit.start)
     }
 
     /// How the backend sets the units up: [`Start::Adopt`] when the driver
-    /// adopts them ([`Self::adopting`]).
+    /// adopts them. A unit to be rebuilt lost its state, so it is set up
+    /// empty, as at boot.
     #[must_use]
     pub fn start(&self) -> Start
     {
-        if self.adopting()
+        match self.stated()
         {
-            Start::Adopt
+            UnitStart::Adopt => Start::Adopt,
+            UnitStart::Reset | UnitStart::Rebuild => Start::Reset,
         }
-        else
-        {
-            Start::Reset
-        }
+    }
+
+    /// Whether the driver takes devmgr's replay until its commit
+    /// ([`UnitStart::replays`]): its units are adopted or rebuilt.
+    #[must_use]
+    pub fn replays(&self) -> bool
+    {
+        self.stated().replays()
     }
 
     /// The index of the unit that translates function `bdf` of `segment`:
@@ -120,7 +123,7 @@ pub enum DeliveryError
     /// [`MAX_IOMMU_UNITS`]; a resource comes before the first unit; a
     /// unit's group is not one register `Mmio` range of 1 to
     /// [`MAX_UNIT_REGISTER_PAGES`] whole pages and at most one interrupt;
-    /// or some units are to be adopted and others not.
+    /// or the units state different starts.
     Malformed,
     /// The unit tables could not be allocated.
     OutOfMemory,
@@ -170,7 +173,10 @@ impl Delivery
             || endpoints.dma != 0
             || !list.ungrouped().is_empty()
             || !(1..=MAX_IOMMU_UNITS).contains(&count)
-            || list.iommu_units().any(|(u, _)| u.adopt) && list.iommu_units().any(|(u, _)| !u.adopt)
+            || list
+                .iommu_units()
+                .zip(list.iommu_units().skip(1))
+                .any(|((a, _), (b, _))| a.start != b.start)
         {
             return Err(DeliveryError::Malformed);
         }
@@ -243,7 +249,7 @@ mod tests
 
     /// A unit of `segment`, translating every function no other unit names
     /// when `include_pci_all`, and the functions `scopes` names, with the
-    /// anchor cap 60 and not to be adopted.
+    /// anchor cap 60, not a restart's.
     #[expect(
         clippy::fn_params_excessive_bools,
         reason = "`include_pci_all` is the unit's field of that name"
@@ -255,7 +261,7 @@ mod tests
             include_pci_all,
             scopes: scopes.to_vec(),
             anchor: 60,
-            adopt: false,
+            start: UnitStart::Reset,
         }
     }
 
@@ -274,16 +280,12 @@ mod tests
     }
 
     /// The round of a unit of segment 0 that translates every function,
-    /// with the anchor cap `anchor`, adopted when `adopt`.
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "`adopt` is the unit's field of that name"
-    )]
-    fn anchored(anchor: u64, adopt: bool) -> Round
+    /// with the anchor cap `anchor`, set up as `start` says.
+    fn anchored(anchor: u64, start: UnitStart) -> Round
     {
         Round::iommu_unit(&IommuUnit {
             anchor,
-            adopt,
+            start,
             ..iommu_unit(0, true, &[])
         })
         .expect("no scopes fit")
@@ -295,6 +297,7 @@ mod tests
             service: 70,
             devmgr_query: 71,
             dma,
+            control: 0,
         })
     }
 
@@ -348,38 +351,55 @@ mod tests
         assert_eq!(d.units.0[0].scopes, scopes);
         assert!(d.units.0[1].include_pci_all);
         assert_eq!((d.service_ep, d.devmgr_query), (70, 71));
-        assert!(!d.units.adopting());
+        assert_eq!(d.units.start(), Start::Reset);
+        assert!(!d.units.replays());
     }
 
     #[test]
     fn each_units_anchor_and_a_restart_are_taken()
     {
-        let d = Delivery::from_list(&list(&[
-            anchored(80, true),
-            registers(50, 1),
-            anchored(81, true),
-            registers(51, 1),
-            end(0),
-        ]))
-        .expect("an IOMMU delivery");
-        assert_eq!(
-            d.units.0.iter().map(|u| u.anchor).collect::<Vec<_>>(),
-            [80, 81]
-        );
-        assert!(d.units.adopting());
+        // A unit to be rebuilt is set up as at boot, and replayed as an adopted
+        // one is.
+        for (stated, start) in [
+            (UnitStart::Adopt, Start::Adopt),
+            (UnitStart::Rebuild, Start::Reset),
+        ]
+        {
+            let d = Delivery::from_list(&list(&[
+                anchored(80, stated),
+                registers(50, 1),
+                anchored(81, stated),
+                registers(51, 1),
+                end(0),
+            ]))
+            .expect("an IOMMU delivery");
+            assert_eq!(
+                d.units.0.iter().map(|u| u.anchor).collect::<Vec<_>>(),
+                [80, 81]
+            );
+            assert_eq!(d.units.start(), start);
+            assert!(d.units.replays());
+        }
     }
 
     #[test]
     fn units_that_disagree_on_a_restart_are_refused()
     {
-        let l = list(&[
-            anchored(80, true),
-            registers(50, 1),
-            anchored(81, false),
-            registers(51, 1),
-            end(0),
-        ]);
-        assert_eq!(Delivery::from_list(&l), Err(DeliveryError::Malformed));
+        for (one, other) in [
+            (UnitStart::Adopt, UnitStart::Reset),
+            (UnitStart::Adopt, UnitStart::Rebuild),
+            (UnitStart::Rebuild, UnitStart::Reset),
+        ]
+        {
+            let l = list(&[
+                anchored(80, one),
+                registers(50, 1),
+                anchored(81, other),
+                registers(51, 1),
+                end(0),
+            ]);
+            assert_eq!(Delivery::from_list(&l), Err(DeliveryError::Malformed));
+        }
     }
 
     #[test]
@@ -422,6 +442,7 @@ mod tests
             service: 0,
             devmgr_query: 71,
             dma: 0,
+            control: 0,
         });
         let l = list(&[catch_all(), registers(50, 1), no_service]);
         assert_eq!(Delivery::from_list(&l), malformed);

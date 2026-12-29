@@ -25,16 +25,17 @@ it depends on `shared/ipc`, `shared/syscall`, `abi/process-abi`, and `abi/syscal
   `SYS_IRQ_REGISTER` mode). The IOMMU record's list also carries an `IommuUnit` round, carrying one
   `Memory` cap (the unit's anchor, a zeroed page devmgr keeps for the boot as the unit's root
   structure), before each remapping unit's resources: the unit's PCI segment, whether it translates
-  every function of its segment no other unit names (`FLAG_INCLUDE_PCI_ALL`), whether the instance
-  is a restart that adopts the unit (`FLAG_ADOPT`), and its scope (`Scope`, at most
-  `MAX_UNIT_SCOPES`), opening the group of resources that are that unit's, at most `MAX_IOMMU_UNITS`
-  units. The terminal end round carries the endpoint slots `SLOT_SERVICE`, `SLOT_DEVMGR_QUERY`, and
-  `SLOT_DMA`, packed by `ipc::bootstrap::pack_slots`. devmgr builds each round with `Round` (`mmio`,
-  `mmio_at`, `io_port`, `interrupts`, `iommu_unit`, `iommu_unit_carrying`, `end`); a driver
-  receives the list with `receive`, which decodes each round into a `ResourceList` on its heap
-  (`absorb`) and deletes every delivered cap of a list it refuses or has no room for.
-  `iommu_units` yields each unit with its group, and `holds_units` tells a driver bound to any
-  other record to refuse the list.
+  every function of its segment no other unit names (`FLAG_INCLUDE_PCI_ALL`), how the instance
+  starts it (`UnitStart`: anew, adopting the unit at a restart, `FLAG_ADOPT`, or rebuilding it after
+  a system sleep, `FLAG_REBUILD`, never both and the same for every unit), and its scope (`Scope`,
+  at most `MAX_UNIT_SCOPES`), opening the group of resources that are that unit's, at most
+  `MAX_IOMMU_UNITS` units. The terminal end round carries the endpoint slots `SLOT_SERVICE`,
+  `SLOT_DEVMGR_QUERY`, `SLOT_DMA`, and `SLOT_CONTROL` (a kept driver's control endpoint), packed by
+  `ipc::bootstrap::pack_slots`. devmgr builds each round with `Round` (`mmio`, `mmio_at`, `io_port`,
+  `interrupts`, `iommu_unit`, `iommu_unit_carrying`, `end`); a driver receives the list with
+  `receive`, which decodes each round into a `ResourceList` on its heap (`absorb`) and deletes every
+  delivered cap of a list it refuses or has no room for. `iommu_units` yields each unit with its
+  group, and `holds_units` tells a driver bound to any other record to refuse the list.
   `PlatformDelivery::from_list` reads the list a platform record's bind delivers: one register
   resource (`Mmio` or `IoPort`), an optional wired line, and the endpoints.
 

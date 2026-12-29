@@ -34,12 +34,13 @@
 //! | `0x24` | Withdrawal reset | 1 `VirtIO` status of a device type with device-specific configuration, 2 PCI Express Function Level Reset, 3 `VirtIO` status of a device type with none |
 //! | `0x25` | Priority tier | 0 auxiliary, 1 boot |
 //! | `0x26` | DMA address width | one byte, [`MIN_DMA_WIDTH_BITS`] to [`MAX_DMA_WIDTH_BITS`]; only beside DMA |
+//! | `0x27` | Kept through a system sleep | none; only beside a class of [`KEPT_CLASSES`] |
 //!
 //! Name is required, and at least one and at most [`MAX_MATCHES`] match
 //! fields; every other field appears at most once, and an absent one takes
 //! its default (no class, no instance limit, no interrupt, no DMA, no DMA
 //! address width of the device's own, no physical access, no reset, the
-//! auxiliary tier). Key bytes are printable
+//! auxiliary tier, not kept). Key bytes are printable
 //! ASCII without a space; a class name is lowercase ASCII letters, digits,
 //! `-`, and `_`. A descriptor that breaks any of this is rejected whole
 //! ([`DeclError`]).
@@ -67,6 +68,10 @@ pub const MAX_MSI_VECTORS: u8 = 64;
 pub const MIN_DMA_WIDTH_BITS: u8 = 12;
 /// Widest DMA address width a declaration states.
 pub const MAX_DMA_WIDTH_BITS: u8 = 64;
+/// The device classes a kept driver may serve ([`Declaration::kept`]): the
+/// drivers whose state no restart brings back while their devices are off
+/// (docs/power-management.md § Devices).
+pub const KEPT_CLASSES: [&str; 3] = ["block", "hwrng", "rtc"];
 
 /// Bytes of the descriptor header: version and reserved word.
 const HEADER_BYTES: usize = 4;
@@ -91,6 +96,7 @@ mod kind
     pub const RESET: u8 = 0x24;
     pub const TIER: u8 = 0x25;
     pub const DMA_WIDTH: u8 = 0x26;
+    pub const KEPT: u8 = 0x27;
 }
 
 // ── Bounded text ────────────────────────────────────────────────────────────
@@ -257,6 +263,37 @@ const fn valid_class(bytes: &[u8], max: usize) -> bool
         rest = tail;
     }
     true
+}
+
+/// Whether `class` is one of [`KEPT_CLASSES`].
+const fn is_kept_class(class: &[u8]) -> bool
+{
+    let mut names: &[&str] = &KEPT_CLASSES;
+    while let [name, rest @ ..] = names
+    {
+        if same_bytes(name.as_bytes(), class)
+        {
+            return true;
+        }
+        names = rest;
+    }
+    false
+}
+
+/// Whether `a` and `b` are the same bytes, for a constant.
+const fn same_bytes(a: &[u8], b: &[u8]) -> bool
+{
+    let (mut a, mut b) = (a, b);
+    while let ([x, a_rest @ ..], [y, b_rest @ ..]) = (a, b)
+    {
+        if *x != *y
+        {
+            return false;
+        }
+        a = a_rest;
+        b = b_rest;
+    }
+    a.is_empty() && b.is_empty()
 }
 
 // ── Field values ────────────────────────────────────────────────────────────
@@ -427,6 +464,11 @@ pub struct Declaration<'a>
     pub phys_access: bool,
     pub reset: Reset,
     pub tier: Tier,
+    /// Whether the driver runs on through a system sleep, in which devmgr has
+    /// it suspend and resume its device over a control endpoint
+    /// (`ipc::driver_power_labels`); devmgr withdraws any other driver and
+    /// starts it again after the wake. Only for a class of [`KEPT_CLASSES`].
+    pub kept: bool,
 }
 
 // ── Decoded form ────────────────────────────────────────────────────────────
@@ -470,6 +512,9 @@ pub struct DriverDecl
     pub phys_access: bool,
     pub reset: Reset,
     pub tier: Tier,
+    /// Whether the driver runs on through a system sleep. `true` only for a
+    /// class of [`KEPT_CLASSES`].
+    pub kept: bool,
 }
 
 impl DriverDecl
@@ -616,6 +661,7 @@ impl Builder
                 phys_access: false,
                 reset: Reset::None,
                 tier: Tier::Auxiliary,
+                kept: false,
             },
             name_seen: false,
             seen: 0,
@@ -699,6 +745,7 @@ impl Builder
             }
             (kind::TIER, &[0]) => d.tier = Tier::Auxiliary,
             (kind::TIER, &[1]) => d.tier = Tier::Boot,
+            (kind::KEPT, []) => d.kept = true,
             _ => return Err(bad),
         }
         Ok(())
@@ -719,6 +766,14 @@ impl Builder
         {
             return Err(DeclError::BadField(kind::DMA_WIDTH));
         }
+        if self.decl.kept
+            && !self
+                .decl
+                .class
+                .is_some_and(|class| is_kept_class(class.as_bytes()))
+        {
+            return Err(DeclError::BadField(kind::KEPT));
+        }
         Ok(self.decl)
     }
 }
@@ -738,6 +793,7 @@ pub(crate) fn singleton_bit(kind: u8) -> Option<u32>
         kind::RESET => 6,
         kind::TIER => 7,
         kind::DMA_WIDTH => 8,
+        kind::KEPT => 9,
         _ => return None,
     };
     Some(1 << index)
@@ -837,8 +893,8 @@ impl EncodedDesc
 /// When `decl` breaks a bound of the format (the module documentation): an
 /// invalid name, class, or key, no or too many match entries, an instance
 /// limit of 0, a vector count past [`MAX_MSI_VECTORS`] or with no interrupt
-/// need, a DMA address width outside its bound or without DMA, or more than
-/// [`MAX_DESC_BYTES`] encoded. In a `const` context the
+/// need, a DMA address width outside its bound or without DMA, a kept driver
+/// of no class of [`KEPT_CLASSES`], or more than [`MAX_DESC_BYTES`] encoded. In a `const` context the
 /// panic is a compile error.
 #[must_use]
 pub const fn encode(decl: &Declaration<'_>) -> EncodedDesc
@@ -932,6 +988,14 @@ pub const fn encode(decl: &Declaration<'_>) -> EncodedDesc
     if let Tier::Boot = decl.tier
     {
         w.field(kind::TIER, &[1]);
+    }
+    if decl.kept
+    {
+        assert!(
+            matches!(decl.class, Some(class) if is_kept_class(class.as_bytes())),
+            "driver declaration: kept, of no class of KEPT_CLASSES"
+        );
+        w.field(kind::KEPT, &[]);
     }
     w.out
 }
@@ -1055,6 +1119,7 @@ mod tests
         phys_access: true,
         reset: Reset::PcieFlr,
         tier: Tier::Boot,
+        kept: true,
     };
 
     const MINIMAL: Declaration<'static> = Declaration {
@@ -1068,6 +1133,7 @@ mod tests
         phys_access: false,
         reset: Reset::None,
         tier: Tier::Auxiliary,
+        kept: false,
     };
 
     /// The descriptor `FULL` encodes to, built in a `const` as the macro
@@ -1143,6 +1209,7 @@ mod tests
         assert_eq!(d.dma_width, Some(28));
         assert_eq!(d.reset, Reset::PcieFlr);
         assert_eq!(d.tier, Tier::Boot);
+        assert!(d.kept);
     }
 
     #[test]
@@ -1158,6 +1225,7 @@ mod tests
         assert_eq!(d.dma_width, None);
         assert_eq!(d.reset, Reset::None);
         assert_eq!(d.tier, Tier::Auxiliary);
+        assert!(!d.kept);
     }
 
     #[test]
@@ -1246,6 +1314,7 @@ mod tests
             (kind::DMA_WIDTH, &[MIN_DMA_WIDTH_BITS - 1]),
             (kind::DMA_WIDTH, &[MAX_DMA_WIDTH_BITS + 1]),
             (kind::DMA_WIDTH, &[32, 0]),
+            (kind::KEPT, &[1]),
             (kind::PCI_ID, &[1, 2, 3]),
             (kind::PCI_CLASS, &[1, 2, 3, 4, 5]),
             (kind::ACPI_HID, b"PNP 0501"),
@@ -1290,6 +1359,49 @@ mod tests
             ])),
             Err(DeclError::Duplicate(kind::DMA_WIDTH))
         );
+    }
+
+    // Defect caught: a driver kept through a sleep, which devmgr then waits for,
+    // from a class the sleep has no use for.
+    #[test]
+    fn only_a_kept_class_is_kept()
+    {
+        for class in KEPT_CLASSES
+        {
+            let d = decode(&named(&[
+                (kind::CLASS, class.as_bytes()),
+                (kind::KEPT, &[]),
+            ]))
+            .expect("a kept class decodes");
+            assert!(d.kept);
+            // A declaration written before the field was.
+            let d = decode(&named(&[(kind::CLASS, class.as_bytes())])).expect("decodes");
+            assert!(!d.kept);
+        }
+        for fields in [
+            &[(kind::KEPT, &[][..])][..],
+            &[(kind::KEPT, &[]), (kind::CLASS, b"input")],
+            &[(kind::KEPT, &[]), (kind::CLASS, b"blocks")],
+            &[(kind::KEPT, &[]), (kind::CLASS, b"bloc")],
+        ]
+        {
+            assert_eq!(
+                decode(&named(fields)),
+                Err(DeclError::BadField(kind::KEPT)),
+                "{fields:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "kept")]
+    fn the_encoder_refuses_a_kept_driver_of_another_class()
+    {
+        let _ = encode(&Declaration {
+            class: Some("input"),
+            kept: true,
+            ..MINIMAL
+        });
     }
 
     #[test]
@@ -1464,19 +1576,19 @@ mod tests
 #[cfg(kani)]
 mod proofs
 {
-    use super::{Builder, MAX_DESC_BYTES, MAX_MATCHES};
+    use super::{Builder, ClassName, MAX_DESC_BYTES, MAX_MATCHES};
     use crate::property;
 
     /// A builder of any state its invariant admits: any set of the fields
     /// that appear at most once seen, the name among them exactly when it
     /// was seen, up to [`MAX_MATCHES`] match keys, and any instance limit,
-    /// DMA, DMA address width and physical access. A step writes one match
+    /// DMA, DMA address width, physical access and kept flag. A step writes one match
     /// slot or one field and carries the rest, so the values of the others
     /// stand for any.
     fn any_builder() -> Builder
     {
         let mut builder = Builder::new();
-        builder.seen = kani::any::<u32>() & 0x1ff;
+        builder.seen = kani::any::<u32>() & 0x3ff;
         builder.name_seen = builder.seen & 1 != 0;
         let count: usize = kani::any();
         kani::assume(count <= MAX_MATCHES);
@@ -1485,6 +1597,7 @@ mod proofs
         builder.decl.dma = kani::any();
         builder.decl.dma_width = kani::any();
         builder.decl.phys_access = kani::any();
+        builder.decl.kept = kani::any();
         builder
     }
 
@@ -1531,12 +1644,25 @@ mod proofs
         let _ = property::field_holds(&mut builder, kani::any(), &payload[..len]);
     }
 
-    /// Every builder the walk can end on holds the finish's contract.
+    /// Every builder the walk can end on holds the finish's contract, its class
+    /// none, each kept one, or one that is not kept. The loops walk the kept
+    /// classes and compare a name of at most 5 bytes, each at most 6 steps.
     #[kani::proof]
+    #[kani::unwind(7)]
     fn every_builder_finishes_as_its_state_says()
     {
+        const CLASSES: [Option<ClassName>; 5] = [
+            None,
+            Some(ClassName::literal_class("block")),
+            Some(ClassName::literal_class("hwrng")),
+            Some(ClassName::literal_class("rtc")),
+            Some(ClassName::literal_class("input")),
+        ];
         let mut builder = any_builder();
         builder.name_seen = kani::any();
+        let class: usize = kani::any();
+        kani::assume(class < CLASSES.len());
+        builder.decl.class = CLASSES[class];
         let _ = property::finish_holds(builder);
     }
 

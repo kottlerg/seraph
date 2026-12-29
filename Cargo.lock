@@ -119,6 +119,7 @@ name = "cmos-rtc"
 version = "0.1.8"
 dependencies = [
  "driver-binding",
+ "driver-power",
  "ipc",
  "recv-pool",
  "syscall",
@@ -307,6 +308,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "driver-power"
+version = "0.1.8"
+dependencies = [
+ "ipc",
+ "recv-pool",
+]
+
+[[package]]
 name = "echo"
 version = "0.1.8"
 dependencies = [
@@ -477,6 +486,7 @@ name = "goldfish-rtc"
 version = "0.1.8"
 dependencies = [
  "driver-binding",
+ "driver-power",
  "ipc",
  "recv-pool",
  "syscall",
@@ -1486,6 +1496,7 @@ version = "0.1.8"
 dependencies = [
  "byte-size",
  "driver-binding",
+ "driver-power",
  "hwrng-protocol",
  "ipc",
  "mmio",
@@ -1651,6 +1662,7 @@ dependencies = [
  "byte-size",
  "cap-reaper",
  "driver-binding",
+ "driver-power",
  "ipc",
  "recv-pool",
  "syscall",

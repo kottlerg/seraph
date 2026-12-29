@@ -7,6 +7,7 @@
 
 mod conform;
 mod defects;
+mod design;
 mod model;
 mod scenes;
 mod stand;

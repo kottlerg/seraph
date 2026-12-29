@@ -768,6 +768,12 @@ pub unsafe fn check_ap_vlenb() {}
 /// - 288..296: vcsr
 /// - 304..304+32*vlenb: v0..v31 contiguously (`vs8r.v` stores 8 regs each)
 ///
+/// A whole-register store ignores `vl` and `vtype` but starts at the byte
+/// `vstart` names (V specification 1.0, sections 3.7 and 7.9), so `vstart` is
+/// cleared before the first. It is written back after the last: the registers
+/// stay this thread's (`fpu_owner`), and a switch-in that keeps them loads
+/// nothing.
+///
 /// # Safety
 /// Must execute in supervisor mode. `sstatus.VS` must be non-Off. `area`
 /// must be the per-thread save area (`thread_slot::extended_area_bytes`).
@@ -780,8 +786,8 @@ unsafe fn save_v_to(area: *mut u8)
         core::arch::asm!(
             ".option push",
             ".option arch, +v",
-            "csrr {tmp}, vstart",
-            "sd {tmp}, {vstart}({a})",
+            "csrrw {start}, vstart, zero",
+            "sd {start}, {vstart}({a})",
             "csrr {tmp}, vl",
             "sd {tmp}, {vl}({a})",
             "csrr {tmp}, vtype",
@@ -798,6 +804,7 @@ unsafe fn save_v_to(area: *mut u8)
             "vs8r.v v16, ({p})",
             "add {p}, {p}, {stride}",
             "vs8r.v v24, ({p})",
+            "csrw vstart, {start}",
             ".option pop",
             a = in(reg) area,
             off = const V_REGS_OFFSET,
@@ -805,6 +812,7 @@ unsafe fn save_v_to(area: *mut u8)
             vl = const syscall::EXT_REGS_RISCV64_VL_OFFSET,
             vtype = const syscall::EXT_REGS_RISCV64_VTYPE_OFFSET,
             vcsr = const syscall::EXT_REGS_RISCV64_VCSR_OFFSET,
+            start = out(reg) _,
             tmp = out(reg) _,
             p = out(reg) _,
             stride = out(reg) _,
@@ -814,7 +822,10 @@ unsafe fn save_v_to(area: *mut u8)
 }
 
 /// Restore V state from `area`. Whole-register loads (`vl8re8.v`) ignore
-/// `vl`/`vtype`/`vstart`, so the data registers are restored first. `vl`
+/// `vl` and `vtype`, so the data registers are restored first. They start at
+/// the byte `vstart` names, and the hart's `vstart` is the previous thread's,
+/// which its user code can set, so it is cleared before the first load: a load
+/// that skipped bytes would leave the previous thread's in `v0`..`v7`. `vl`
 /// and `vtype` are then restored exactly via `vsetvl` (AVL = saved `vl`),
 /// after which `vcsr` and `vstart` are written back (`vsetvl` clears
 /// `vstart`).
@@ -845,6 +856,7 @@ unsafe fn restore_v_from(area: *const u8)
             "addi {p}, {a}, {off}",
             "csrr {stride}, vlenb",
             "slli {stride}, {stride}, 3",
+            "csrw vstart, zero",
             "vl8re8.v v0, ({p})",
             "add {p}, {p}, {stride}",
             "vl8re8.v v8, ({p})",

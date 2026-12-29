@@ -469,7 +469,7 @@ fn bind_deny_phase(caps: &Caps)
 
 /// `QUERY_DEVICE` on the class SEND `class` at `ordinal`: the driver SEND, or
 /// devmgr's refusal label.
-fn query_class(class: u64, ordinal: u64, what: &str) -> Result<u64, u64>
+pub(crate) fn query_class(class: u64, ordinal: u64, what: &str) -> Result<u64, u64>
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
@@ -502,7 +502,7 @@ fn locate_class(
 /// The first live driver of the class SEND `class`, waited for on a
 /// `WATCH_CLASS` watch for at most [`DEVICE_WAIT_MS`] while devmgr serves
 /// none (`ipc::await_device`): the driver SEND, or devmgr's refusal label.
-fn await_class(class: u64, what: &str) -> Result<u64, u64>
+pub(crate) fn await_class(class: u64, what: &str) -> Result<u64, u64>
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: ipc_buf is the kernel-registered IPC buffer page.

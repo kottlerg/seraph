@@ -57,6 +57,7 @@ driver_binding::driver_declaration!(Declaration {
     phys_access: false,
     reset: Reset::None,
     tier: Tier::Auxiliary,
+    kept: false,
 });
 
 /// A round request whose label is not `bootstrap::REQUEST`, so the request

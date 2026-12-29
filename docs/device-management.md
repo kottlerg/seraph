@@ -189,7 +189,8 @@ its own or devmgr withdrew it:
    copy of its Interrupt capabilities, and runs the reset the driver's declaration names (the VirtIO
    status reset, a PCI Express Function Level Reset, or none), waiting for a VirtIO reset to be
    confirmed for at most `RESET_TIMEOUT` (5 s) and for a Function Level Reset `FLR_COMPLETION_MS`
-   (100 ms). A device whose declaration names no reset is never confirmed quiet.
+   (100 ms). A device whose declaration names no reset, or one the device does not offer, is never
+   confirmed quiet.
 3. **Memory freed.** procmgr holds back the `PROCESS_DIED` of a driver devmgr created with
    `CREATE_DMA_HOLD`, however the driver died, so memmgr keeps its frames on the driver's record,
    out of the pool. devmgr releases the hold (`RELEASE_HOLD`) only when the IOMMU blocked the
@@ -615,6 +616,19 @@ no longer holds what a restart needs, or the death was an exit of the driver's o
 closed: it logs once, refuses every later `DMA_MAP` of every confined device, and withdraws the
 driver of every confined device.
 
+**After a sleep.** A system sleep takes the units' registers with the power, so nothing translates
+after the wake and there is nothing to adopt ([power-management.md](power-management.md) § After the
+wake). devmgr destroys the instance that served and starts another from its image copy, with each
+unit flagged to be rebuilt (`FLAG_REBUILD`): the instance clears the kept anchors, turns off a
+translation the firmware left on, sets the unit up as at boot, and takes devmgr's records as a
+restarted instance does, `MAP_HELD` until its `COMMIT` included. A list in which one unit is to be
+rebuilt and another not is refused. The first attempt is charged to no budget, each later one to the
+driver's. An attempt whose instance fails its own setup leaves translation off. One that fails once
+its instance was ready, in the replay or at the `COMMIT`, leaves the units translating through that
+instance's tables, so its hold is kept, as a restart's is, until a later instance commits. When no
+attempt succeeds devmgr fails the driver closed, and gives no function that was confined its bus
+mastering back.
+
 devmgr deletes a dead instance's endpoint and event queue once a later instance has committed,
 which ends the thread that answered the endpoint; a thread still holding the endpoint fails its
 call, since a deleted cap's handle is refused even once its slot is reused
@@ -650,8 +664,9 @@ A system sleep clears every PCI function's configuration, and no IOMMU translate
 until its driver has committed. [power-management.md](power-management.md#devices) § Devices owns
 the order of the whole device phase; this section states what devmgr saves and restores of each
 function, and in which order. The logic is `firmware::sleep` (`Configuration`), which refuses a step
-taken out of this order. Design intent, not yet implemented: the device phase that runs it, so no
-path of devmgr calls it today.
+taken out of this order. devmgr's device phase (`services/devmgr/src/sleep.rs`) runs it. The steps
+after the wake have not run on a machine: every kept driver refuses its `SUSPEND` today, so each
+phase ends in an abort.
 
 **What is saved.** For each PCI record not removed: the header's BARs, expansion ROM, cache line and
 interrupt line, and for a bridge its bus numbers, windows and Bridge Control; the Device, Link, Slot
@@ -679,17 +694,21 @@ saved clear, and no status register is written.
    unless step 1 would let it through it counts as removed, or, when it was not saved, is never
    bound: the wake cannot be aborted.
 3. **The comparison.** A function that is gone, that another one replaced, that did not answer as
-   its record from the first to the last read of its save, or that does not take its BARs back is
-   removed, with every function behind it when it is a bridge, and its driver withdrawn before the
-   next step. A function that was not saved has its bus mastering turned off and is noted.
+   its record from the first to the last read of its save, or that does not take its BARs back
+   counts as removed, with every function behind it when it is a bridge. Its driver is withdrawn in
+   step 4, when a unit can block the device again. A function that was not saved has its bus
+   mastering turned off and is noted.
 4. **The IOMMU.** Turn on the bus mastering of a RISC-V IOMMU's function and of the bridges above
    it, and start the IOMMU driver. Once it has committed, or there is no IOMMU, or devmgr has failed
-   closed and withdrawn every confined device, the bridges get their saved bus mastering back.
+   closed and withdrawn every confined device, the drivers of the removed functions are withdrawn,
+   and then the bridges get their saved bus mastering back.
 5. **The kept drivers.** A function gets its saved bus mastering back before its driver is resumed.
    One that was confined before the sleep and is not confined again is refused, under either value
    of `dma-confinement`.
-6. **After the answer.** Once devmgr has answered pwrmgr that the devices are back, the functions
-   noted in step 3 are handed out to be bound.
+6. **After the answer.** Once devmgr has answered pwrmgr that the devices are back, a function noted
+   in step 3 that stands behind a hotplug slot is added by its slot, as one plugged in
+   ([power-management.md](power-management.md#devices) § Devices). Any other is logged and not used
+   until the next boot: its BARs have no address.
 
 ---
 

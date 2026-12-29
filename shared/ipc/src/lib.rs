@@ -207,6 +207,8 @@ mod devmgr_dma_client;
 
 pub use devmgr_dma_client::{DmaError, DmaFaults, dma_faults, dma_map, dma_unmap};
 
+pub mod driver_power_labels;
+
 pub mod iommu_labels;
 
 pub mod iommu_errors;

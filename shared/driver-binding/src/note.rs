@@ -116,6 +116,7 @@ mod tests
                 device_config: VirtioDeviceConfig::Absent,
             },
             tier: Tier::Boot,
+            kept: false,
         });
 
         pub fn note_bytes() -> &'static [u8]
@@ -175,6 +176,7 @@ mod tests
             phys_access: false,
             reset: Reset::None,
             tier: Tier::Auxiliary,
+            kept: false,
         });
         let _ = super::DriverNote::<4>::new(&desc);
     }

@@ -119,6 +119,17 @@ happened before devmgr controlled the slot, which may include the slot's power-o
 read from them: a card replaced by one of the same identity is not told apart from it and is held
 as the recorded one, and an attention-button press while the grant waited is lost.
 
+A system sleep keeps the poller off the slots from the step that saves the configuration space to
+the device phase's last answer, since it saves and restores their registers
+([docs/power-management.md](../../../docs/power-management.md#devices) § Devices). The poller holds
+the pause flag's lock for each pass over the slots, and the control thread takes it only to change
+the flag, holding no other lock, so the save begins once the pass under way ends. A job the poller
+posted before that waits for the phase's end. The sleep clears the event latches. Before the poller
+goes on, the control thread compares the functions recorded behind each managed slot with what
+answers there (`firmware::hotplug::same_function`) and tells the poller each slot whose card is
+another one, which it then holds as replaced (`firmware::hotplug::after_sleep`). A card that left or
+arrived it finds by the slot's status.
+
 Every `HOTPLUG_POLL_MS` (1000) it reads each slot's Slot Status, clears the event latches it
 holds (Attention Button Pressed, Power Fault Detected, MRL Sensor Changed, Presence Detect
 Changed, Data Link Layer State Changed; all RW1C, so a poll loses no event), and acts

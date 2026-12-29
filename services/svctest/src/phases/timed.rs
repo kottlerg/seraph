@@ -880,12 +880,19 @@ pub fn timed_rtc_restart_phase(caps: &Caps)
         {
             break secs;
         }
+        let what = if Instant::now() < progress.deadline()
+        {
+            "has no wall clock (SystemTime::now gives UNIX_EPOCH)"
+        }
+        else
+        {
+            "did not answer SystemTime::now before the wait ended"
+        };
         progress.look();
         if let Some(why) = progress.ended()
         {
             panic!(
-                "timed_rtc_restart: the timed started after the RTC driver's restart has no wall \
-                 clock (SystemTime::now gives UNIX_EPOCH): {why}"
+                "timed_rtc_restart: timed, killed after the RTC driver's restart, {what}: {why}"
             );
         }
         std::thread::sleep(POLL_INTERVAL);

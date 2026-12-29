@@ -121,7 +121,7 @@ impl Progress
         }
         else if self.began.elapsed() >= WAIT_BOUND
         {
-            format!("{WAIT_BOUND:?} passed, though logd's history still grew")
+            format!("{WAIT_BOUND:?} passed since the wait began")
         }
         else
         {

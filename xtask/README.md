@@ -58,6 +58,8 @@ xtask/
 │   ├── path_account.rs         # The per-path instruction account: the images a boot placed,
 │   │                           #   attribution, the result file, the documents' blocks
 │   ├── path_record.rs          # The path-account plugin's record: reads, windows, rows
+│   ├── proof_runs.rs           # The proof harnesses a change adds or changes: what `cells` lists
+│   │                           #   as owed a local run, and `pr-check` looks for in the PR body
 │   ├── qemu.rs                 # Shared QEMU argv construction
 │   ├── qmp.rs                  # Minimal QMP client for the QMP-driven tests, capture-acpi and wake
 │   ├── qemu_gdb.rs             # GDB remote client: QEMU's gdbstub and the GDB stub service
@@ -2510,7 +2512,7 @@ host fails at once naming it, or with `--wait-host` waits for it, printing what 
 
 Print the CI cells a change owes ([docs/conventions.md](../docs/conventions.md#ci-gating) § CI
 Gating), which `build-test.yml`'s `select` job runs to build its `validate` and `bench`
-matrices, and the local fuzz runs a pull request's change owes.
+matrices, and the local fuzz and proof runs a pull request's change owes.
 
 ```
 cargo xtask cells [--since <COMMIT> | --since-green <REV> | --since-covered <REV>]
@@ -2568,8 +2570,24 @@ Markdown, to an input of the build of the engine or of the wrapper shim, or to
 and without a base. Otherwise each target is owed an input of whose crates' builds, theirs or a
 crate's they depend on, the change changes, and no target for any other change. The command prints
 `==> local fuzz runs owed:` with each target and the file that owes it, then the `run:` line of the
-command. No Kani job is selected here: `kani-fuzz.yml` proves every crate on each push to `master`
-(§ `cargo xtask kani`).
+command.
+
+The local proof runs a change owes (docs/testing.md § Bounded verification, Local sizing) are the
+harnesses it adds and those whose body, bounds, `kani::any` sizes or property it changes, between
+the merge base and the working tree. `src/proof_runs.rs` reads a harness as the tokens of its
+attributes and body, with those of all it reaches: the proof code it names, which is what a source
+compiles under `cfg(kani)`, alone or with `test` and `fuzzing` (the helpers of its `proofs` module,
+the property functions, the macro that declares it), and each integer constant that code names, of
+its crate or of one the crate depends on by path, which is a bound. The harness is owed when any of
+these differs, so a change to comments or layout owes none, nor does a harness moved with nothing
+of it changed. A harness a macro declares takes its entry in the macro's call as its body. A change
+to the code a harness verifies owes no run: `kani-fuzz.yml` proves every crate on each push to
+`master` (§ `cargo xtask kani`), and no Kani job is selected here. The sources are read without the
+compiler, a name taken in the module it is read through, else the reader's own module, its file, or
+a module its file names; one that none of these settles stands for every item so named, so a run
+can be owed for a change to another item of the same name. The command prints `==> local proof runs
+owed:`, then each harness with its package, its path and what the change did to it, and the `run:`
+line of its command. Without a base it lists none, since a run is owed for a change.
 
 ---
 
@@ -3214,6 +3232,7 @@ It runs every `commit-check` rule on the PR's commits (`origin/<base>..<head>`),
 | `pr-validation` | error | The body has a `## Validation` section that names a validated head: the first word of that section that is a commit hash in the clone, the words of a quoted `compare-images` verdict line or report path aside, since they name the base commit before the head (docs/conventions.md § PR-body checklist discipline). |
 | `pr-validated-head` | error | The validated head is the PR head; or it is a commit of the branch (one the head holds and the base branch does not), the section says the delta since it is documentation or comments only (a phrase that pairs `only` with comments, Markdown, or documentation, such as `comment-only`, `Markdown only`, or `only in comments`, not after a `not` within three words and outside a template placeholder `<…>`; whether the phrase is about the delta stays with the auditor), and `git diff <validated> <head>` alters, Markdown (`*.md` in any letter case) aside, only comment lines and no file a build embeds (a path a tracked Rust source at the head names as the literal argument of an `include_str!` or `include_bytes!` call outside comments and literals, resolved against that source's directory; [docs/testing.md](../docs/testing.md) § Coverage tiers). A binary change, a mode change, and any non-blank line of a file type whose comment syntax the command does not know (it knows Rust, TOML, YAML, and shell) count as changes. When a merge of the base branch lies between the two heads, the command compares the PR's own change at each, `git diff <merge base> <validated>` and `git diff <merge base> <head>`, as multisets of changed lines per file, whitespace included, instead of the delta: they must differ only in comment or Markdown lines and in no file a build embeds, two binary changes agree only when their `index` lines match (the same blobs before and after, and the same mode), a change to a final newline alone is a change, as is a different mode for a file the PR adds or deletes at both heads (an added or deleted file is otherwise judged by its lines, so a file of comments alone stays comment-only), each difference is reported with the head it stands at; a line the PR reordered or moved within its own files since the validated head, which the multisets cannot see, is read from `git diff <validated> <head>` over those files less the sync's incoming diff, and a code line of it in a file whose own change compares equal is reported as moved or reordered; and the section must say the delta is documentation or comments only when the two differ at all. |
 | `pr-validated-sync` | warning | No merge of the base branch lies between a validated head that passes `pr-validated-head` and the PR head. After one the body states that the incoming diff touches none of the PR's files, or that its change to them is comment-only (§ Syncing with `master`, which judges the incoming diff restricted to the PR's files); a reader decides the overlap and the kind of that restricted diff, the command cannot. |
+| `pr-proof-runs` | error | The `## Validation` section names each harness whose local run the change from the merge base to the PR head owes, as `cargo xtask cells` lists them (§ `cargo xtask cells`; docs/conventions.md § PR-body checklist discipline): its name as a whole word, on a line that also gives its module, or its package when the module is shared too, when two owed harnesses share the name. Whether the report gives the time, the memory, the bounds and the head stays with the auditor. |
 | `pr-milestone` | error | The pull request carries no milestone (§ Milestones). |
 | `pr-closes-rolling` | error | The PR closes no rolling follow-up Issue (§ Follow-up Issues). |
 | `pr-refs-rolling` | error | Every rolling follow-up Issue the body references with `Refs` is open and carries the current milestone: it is the rolling Issue of its scope in that milestone, not a rolling Issue of an earlier milestone with the same title, which step 7 of § Release Production closed after moving its open items on. |
@@ -3242,6 +3261,7 @@ fails the gate.
 | `gate-includes-master` | error | The base branch's tip is an ancestor of the PR head; or the two have one merge base, the base branch's change since it (`git diff --name-only --no-renames`, a rename naming both its paths) names no file the PR's own change from it names, apart from Markdown files that no build embeds at either side (an `include_str!` or `include_bytes!` of a tracked Rust source), and GitHub reports the PR `MERGEABLE` (docs/conventions.md § Syncing with `master`); `UNKNOWN`, before GitHub has computed it, asks for the gate to be run again. When the two share such Markdown, the base branch must have changed it only since its previous release tag (the newest `v<version>` tag the tip contains, from which the composition check reads), and a trial merge of the head into the tip (`git merge-tree --write-tree`, which touches neither the work tree nor the index) must be clean. Since the base branch's change is read up to its tip, it holds every merge of the batch (`gate-base-green`) that the head does not contain. The command prints which case held on a `master:` line: `contains`, `disjoint` with the number of commits the head lacks, `markdown overlap` with the shared Markdown files and a clean trial merge, `overlap` naming the shared files other than such Markdown, `markdown before <tag>` naming the Markdown changed before the release tag, `markdown conflict` naming the conflicting Markdown, or the number of merge bases. |
 | `gate-base-green` | error | The base branch's tip admits the merge (docs/conventions.md § CI Gating). A commit's run is the newest `build-test.yml` run on the push of that commit (`gh run list --commit`), and the batch is the base branch's first-parent commits from the tip back to the newest one whose run finished green, of which the command reads at most four. An empty batch, a tip whose run finished green, admits the merge. While the tip's run is pending or has not started, the batch admits it, for a head that contains the tip as for a disjoint one, when it holds fewer than four commits, no run of one of them finished red or without a verdict (cancelled, skipped), and each run could be read; the error otherwise names the run to wait for, the tip's when a run of the batch failed and the oldest commit's when the batch is full. When the tip's run failed or ended without a verdict, only a head that contains the tip passes, when the newest `select` job of the head's newest `build-test.yml` run on the pull request, of any attempt (the one whose cells a re-run of the failed jobs alone keeps), started after the tip's run ended (its `started_at` against the tip run's `updatedAt`), so it proved the tip's change too. A state that cannot be read is an error. The command prints the batch on a `batch:` line: its case (`closed`, `open`, `full`, `red` or `unread`), then each commit with its pull request and its run's state. |
 | `gate-base-fresh` | error | The clone's `origin/<base>` is the base branch's tip on GitHub (`gh api`), since the two rules above read that ref: a stale one is refused with the advice to `git fetch origin`. |
+| `gate-proof-run` | warning | The newest run of `kani-fuzz.yml` on the base branch that has a verdict passed; the warning names the run, its commit and its failed jobs, and refuses no merge, since the proofs and the fuzz tier hold none (docs/conventions.md § CI Gating). A cancelled or skipped run has no verdict, nor has one that has not finished, but a re-run in progress keeps the failure of the attempt before it. The 200 newest runs are read, those of a dispatch on the base branch among them. The command prints the verdict on a `proofs:` line, passed or failed: the run, its commit, how many merges of the base branch follow that commit, which the run does not cover, and the newest run when it has not finished; or that no run has a verdict. Runs that cannot be read are a warning too. |
 | `gate-audit-not-run` | error | The last run record for the PR head is not a run of the reviewer alone (`audit_verdict` `NOT RUN`): the audit is still owed at that head, as an `audit` record with a greater `stats.run`. |
 | `record-run-kind` | error | The last run record for the PR head, when it is a `full` or `delta` record of the defect form, has no audit section of another run kind (§ `cargo xtask review-ledger`). |
 | `gate-review-record` | error | The last run record for the PR head in `target/xtask/review/pr<N>/` is well-formed and has `AUDIT PASS`, no failed agent, and the reviewer verdict `READY TO MERGE` (or, in a record of the earlier form, `NON-BLOCKING ISSUES ONLY`). The last run at a head is the record there with the greatest `stats.run`; an earlier passing run does not count. When that record is an `audit` record that completes a run of the reviewer alone (the latest `NOT RUN` record at the head with only `audit` records after it), that run must have no failed agent and a passing verdict too. Every record at the head must be well-formed, since a malformed one cannot be placed, and two with one `stats.run` are refused. A record is at the head when its name states the head's first digits; one whose `stats.head` names another commit is refused. |
@@ -3251,8 +3271,8 @@ fails the gate.
 | `gate-defects-recorded` | warning | No defect-form record of the PR lists a defect off the surface (`recorded`). The reader confirms that each one it counts is recorded on its Issue before the merge (§ Findings); the command cannot. |
 
 The command does not judge what needs a reader: whether the body's claims match the diff, whether
-an acceptance item is delivered, and which local host runs the change owes. Those stay with the
-pre-merge review's audit.
+an acceptance item is delivered, and which local host runs the change owes, save the proof runs
+`pr-proof-runs` reads. Those stay with the pre-merge review's audit.
 
 ### `cargo xtask review-ledger`
 

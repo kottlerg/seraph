@@ -3496,7 +3496,8 @@ exercised by the next run that owes a `prove` job, or at once by a dispatch with
 run that owes no job runs no `prove` job and says so in a notice. The `kani-result` job judges the
 jobs: it fails when the plan failed, or a `prove` job failed, ran past its timeout or was cancelled.
 A pull request proves locally each harness it adds or changes, and each whose property its change
-changes (Local sizing, below). A release needs a passing run of `master`'s newest tip
+changes, as `cargo xtask cells` lists them (`==> local proof runs owed`; Local sizing, below). A
+release needs a passing run of `master`'s newest tip
 ([conventions.md](conventions.md#release-production) § Release Production, step 2).
 
 **Shards.** A crate whose harnesses' verification times sum to more than about 10 minutes on CI's

@@ -618,11 +618,12 @@ gives the PR-level linear view.
   runs that section owes, with their `--runs` count and the head they ran at, and the account
   that section requires of each measurement whose verdict is not `ok`.
 - Every PR body whose diff adds a proof harness or changes one's body, bounds or `kani::any`
-  sizes MUST report, in its `## Validation` section, the local sizing run of each such harness
-  that [testing.md](testing.md#bounded-verification) § Bounded verification owes: its
-  verification time, the peak resident memory of the run, its unwind bounds, and the head it
-  ran at. That run is the PR's proof of the harness: no CI run of a pull request proves one
-  (§ CI Gating).
+  sizes, or its property, as `cargo xtask cells` lists them (`==> local proof runs owed`), MUST
+  report, in its `## Validation` section, the local sizing run of each such harness that
+  [testing.md](testing.md#bounded-verification) § Bounded verification owes: its verification
+  time, the peak resident memory of the run, its unwind bounds, and the head it ran at. That
+  run is the PR's proof of the harness: no CI run of a pull request proves one (§ CI Gating).
+  `cargo xtask pr-check` fails when the section does not name such a harness.
 - Every PR body whose change owes local fuzz runs, as `cargo xtask cells` lists them
   (`==> local fuzz runs owed`, [testing.md](testing.md#fuzzing) § Fuzzing), MUST report in its
   `## Validation` section each owed target's run at the default count (`cargo xtask fuzz <target>`),
@@ -721,19 +722,22 @@ fuzz run holds no merge. A newer push to `master` cancels an older
 push's run of it, so at most one runs, of the newest tip, and it proves and fuzzes every merge below
 that tip; a dispatched run is never cancelled. Its jobs run at most four side by
 side, so a run leaves the repository's other runners to the `build-test` runs that gate. No check
-of it enters a pull request's check rollup, and the merge gate reads `build-test`'s run of
-`master`'s tip alone (`cargo xtask pr-check --gate`), so a `kani-fuzz` run that is pending or
-failed at the tip holds no merge. There is no scheduled CI run in the project.
+of it enters a pull request's check rollup, and the merge gate admits a merge by `build-test`'s run
+of `master`'s tip alone (`cargo xtask pr-check --gate`), so a `kani-fuzz` run that is pending or
+failed at the tip holds no merge. The gate prints the newest `kani-fuzz` run of `master` that ended
+with a verdict, with the number of merges since its commit, and warns when it failed
+(`gate-proof-run`), so the defect is seen at the next merge. There is no scheduled CI run in the
+project.
 
 A pull request proves its own harnesses and fuzz targets locally instead: a harness its diff adds or
-changes, or whose property its change changes, by the local run § PR-body checklist discipline
-names, and a fuzz target its change reaches (the target, its seeds, or the code it fuzzes, as
-`cargo xtask cells` lists them) by a local run of that target at the default count
-(`cargo xtask fuzz <target>`), reported in the PR body's `## Validation` section with its outcome
-and head ([testing.md](testing.md#fuzzing) § Fuzzing). A proof or a parser defect a change brings
-in elsewhere shows on `kani-fuzz.yml`'s run of the merge, or of a newer tip. A failure of that run
-is a defect of `master`: it is recorded on the rolling Issue of the scope of the failing crate or
-target, or on an Issue of its own, and fixed before the release (§ Release Production).
+changes, or whose property its change changes, as `cargo xtask cells` lists them, by the local run
+§ PR-body checklist discipline names, and a fuzz target its change reaches (the target, its seeds,
+or the code it fuzzes, as `cargo xtask cells` lists them) by a local run of that target at the
+default count (`cargo xtask fuzz <target>`), reported in the PR body's `## Validation` section with
+its outcome and head ([testing.md](testing.md#fuzzing) § Fuzzing). A proof or a parser defect a
+change brings in elsewhere shows on `kani-fuzz.yml`'s run of the merge, or of a newer tip. A failure
+of that run is a defect of `master`: it is recorded on the rolling Issue of the scope of the failing
+crate or target, or on an Issue of its own, and fixed before the release (§ Release Production).
 
 An input of every proof is what can change a harness's verdict or what is stored as one: Cargo's
 configuration, the toolchain pin, the command that holds the Kani pin, the arguments Kani runs with

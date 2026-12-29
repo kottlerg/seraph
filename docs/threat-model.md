@@ -63,8 +63,8 @@ every syscall argument, the contents of its IPC buffer page and of every page it
 timing of its calls on any number of threads and CPUs.
 
 **Assets.** The kernel's memory and control flow; every kernel object the process holds no
-capability to, and every right a capability it holds does not carry; the randomized kernel layout;
-the kernel's random state.
+capability to, and every right a capability it holds does not carry; the register contents of every
+thread it holds no capability to; the randomized kernel layout; the kernel's random state.
 
 **Assumptions.** The CPU enforces privilege levels, page permissions and the supervisor access
 controls below as specified.
@@ -95,6 +95,11 @@ controls below as specified.
   `SYS_CAP_CREATE_THREAD` records it (`core/kernel/src/syscall/cap.rs`). `mm::user_page_range`
   (`core/kernel/src/mm/mod.rs`) checks the page range a memory syscall maps, unmaps, protects,
   harvests or reads through the same constructor.
+- A thread runs in user mode with its own floating-point, SIMD and vector state, whatever the thread
+  before it on the CPU left in the registers and their control words
+  ([core/kernel/docs/scheduler.md](../core/kernel/docs/scheduler.md) § What Gets Saved and Restored;
+  `core/kernel/src/sched/fpu_switch.rs`, `core/kernel/src/arch/x86_64/fpu.rs`,
+  `core/kernel/src/arch/riscv64/fpu.rs`).
 - No page is writable and executable at once, kernel image included, apart from the AP trampoline
   page during bring-up ([memory-model.md](memory-model.md) § W^X Enforcement; `map_permissions` in
   `core/kernel/src/syscall/mem.rs`, `map_kernel_image` and `map_ap_trampoline` in

@@ -702,6 +702,10 @@ unsafe fn iopb_offset_of<'a>(tss: *mut TssWithIopb) -> &'a core::sync::atomic::A
     unsafe { &*field.cast::<core::sync::atomic::AtomicU16>() }
 }
 
+// The host tests' machine stands in for it.
+#[cfg(test)]
+pub use crate::host::arch::load_iopb;
+
 /// Make the current CPU's TSS run a thread with I/O permission bitmap `iopb`.
 ///
 /// `None`, a thread without port bindings, stores [`IOPB_OFFSET_INVALID`],

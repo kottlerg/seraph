@@ -183,6 +183,10 @@ pub fn new_state(entry: u64, stack_top: u64, arg: u64, kind: ThreadKind) -> Save
 
 // ── switch ────────────────────────────────────────────────────────────────────
 
+// The host tests' machine stands in for it.
+#[cfg(test)]
+pub use crate::host::arch::switch;
+
 /// Save the current thread's kernel registers to `*current` and restore
 /// the next thread's registers from `*next`, then jump to `next.rip`.
 ///

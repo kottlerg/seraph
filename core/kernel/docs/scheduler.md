@@ -1624,11 +1624,13 @@ Observers; [scheduling-internals.md](scheduling-internals.md#return-work) § Ret
 
 ### Late Ticks
 
-Each CPU's timer interrupt, on entry and before `timer_tick`, reads the clock once, compares it
-with the deadline the previous tick armed, and arms the next (`sched::late_tick::on_tick`: on
-x86-64 the TSC against the TSC-deadline value, or the previous entry plus a period in periodic
-mode; on riscv64 `time` against `stimecmp`). A tick that entered a whole tick period or more past
-its deadline is recorded in a ring of 32 records in the CPU's `CpuDiag`
+Each CPU's timer interrupt, on entry and before `timer_tick`, reads the monotonic clock once,
+compares it with the deadline the previous tick armed, and arms the next
+(`sched::late_tick::on_tick`). The deadline is the previous tick's entry plus a period, a value of
+that clock and not of the counter: the TSC deadline or `stimecmp` holds the counter value it
+converts to, and x86-64's periodic mode, which re-arms in hardware, holds none
+([arch-interface.md](arch-interface.md) § `timer`). A tick that entered a whole tick period or more
+past its deadline is recorded in a ring of 32 records in the CPU's `CpuDiag`
 (`LATE_TICK_RING`): the deadline in microseconds on the `ElapsedUs` clock, the tick's lateness,
 and the host part of it, the part the kernel can prove the guest did not cause. The rest of the
 lateness is the guest's. The lateness and the host part are in microseconds, each saturating at
@@ -1949,7 +1951,8 @@ preemption and the requeue of a displacement (`sched::preempt_if_outranked`); a 
 reads the debt at its next test between two batches and ends its entry there as a continuation
 (`syscall::long_call`): `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY`, and
 `SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` and `SYS_MMIO_MAP`, whose batches are 2 MiB
-pieces; the thread makes the rest of the call when it runs again ([syscalls.md](syscalls.md) §
+pieces, and `SYS_CAP_DELETE` of a `CSpace` or an `AddressSpace`, whose batches are the steps of its
+teardown; the thread makes the rest of the call when it runs again ([syscalls.md](syscalls.md) §
 Continued Syscalls). A thread of the running thread's queue queued at the expiry therefore runs when
 the running thread next returns to user mode, inside a caller-sized syscall at most one batch after
 the expiry; one linked just after an expiry waits for the next expiry. A selection of another thread
@@ -1961,7 +1964,11 @@ first later tick with preemption enabled, or at the return of a caller-sized sys
 mark between two batches. Kernel-mode preemption therefore happens only at a slice-expiry or
 marked-thread tick with preemption enabled, and in the reaper, a kernel thread that has no return to
 user mode and makes that return's decision at each interrupt window of a teardown
-([scheduling-internals.md](scheduling-internals.md) § Reaper Thread). The model, the spinlock
+([scheduling-internals.md](scheduling-internals.md) § Reaper Thread). So a thread
+that outranks the running one waits for one batch of a caller-sized syscall at most. For the release
+of a `CSpace` that is one step of its teardown, whose length does not grow with the capabilities the
+`CSpace` held ([capability-internals.md](capability-internals.md#teardown) § Teardown lists the
+steps, and the two whose length is not a constant). The model, the spinlock
 hold-time bound, and lock ordering are specified in [scheduling-internals.md § Lock
 Hierarchy](scheduling-internals.md#lock-hierarchy) (its numbered ordering rules and the "Lock
 primitive" and "Bare spin locks" paragraphs).

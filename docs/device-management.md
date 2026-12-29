@@ -644,6 +644,55 @@ address).
 
 ---
 
+## PCI Configuration Across a Sleep
+
+A system sleep clears every PCI function's configuration, and no IOMMU translates from the wake
+until its driver has committed. [power-management.md](power-management.md#devices) § Devices owns
+the order of the whole device phase; this section states what devmgr saves and restores of each
+function, and in which order. The logic is `firmware::sleep` (`Configuration`), which refuses a step
+taken out of this order. Design intent, not yet implemented: the device phase that runs it, so no
+path of devmgr calls it today.
+
+**What is saved.** For each PCI record not removed: the header's BARs, expansion ROM, cache line and
+interrupt line, and for a bridge its bus numbers, windows and Bridge Control; the Device, Link, Slot
+and Root Control registers of the PCI Express capability; the MSI capability and the MSI-X Message
+Control; the Resizable BAR controls; the Access Control Services control with its egress vector; the
+Command register; and whether the IOMMU confined the function. The MSI-X table lies in a memory BAR
+and is saved through devmgr's own cap on its pages (§ Message-Signaled Interrupts), for a function
+whose driver is kept. MSI-X with no table saved comes back disabled. A register bit that starts an
+action when it is written (Initiate Function Level Reset, Retrain Link, Secondary Bus Reset) is
+saved clear, and no status register is written.
+
+**The order.**
+
+1. **Before the sleep.** Save every function, then turn Bus Master Enable off on each, those behind
+   a bridge before the bridge, and read each back. A RISC-V IOMMU's own function and the bridges
+   above it keep it. A function whose bit reads back on fails the step, and the sleep is aborted,
+   which gives every function its bus mastering back. The one exception is a function of the
+   chipset's own whose bit is hard-wired on (the host bridge, an LPC bridge), which is let through
+   and logged: one of base class 06 with a type-0 header, on a root bus, with no bridge above it,
+   that has no driver bound and is not confined by the IOMMU.
+2. **After the wake.** Turn Bus Master Enable off on every function, whatever the firmware left
+   there. Then restore each function without it, in bus order, so a bridge routes to the functions
+   behind it before they are reached; a slot whose power the restore turns on again is waited for.
+   A function is written only when it reads as its record. One whose bit stays on is logged, and
+   unless step 1 would let it through it counts as removed, or, when it was not saved, is never
+   bound: the wake cannot be aborted.
+3. **The comparison.** A function that is gone, that another one replaced, that did not answer as
+   its record from the first to the last read of its save, or that does not take its BARs back is
+   removed, with every function behind it when it is a bridge, and its driver withdrawn before the
+   next step. A function that was not saved has its bus mastering turned off and is noted.
+4. **The IOMMU.** Turn on the bus mastering of a RISC-V IOMMU's function and of the bridges above
+   it, and start the IOMMU driver. Once it has committed, or there is no IOMMU, or devmgr has failed
+   closed and withdrawn every confined device, the bridges get their saved bus mastering back.
+5. **The kept drivers.** A function gets its saved bus mastering back before its driver is resumed.
+   One that was confined before the sleep and is not confined again is refused, under either value
+   of `dma-confinement`.
+6. **After the answer.** Once devmgr has answered pwrmgr that the devices are back, the functions
+   noted in step 3 are handed out to be bound.
+
+---
+
 ## Interrupt Delivery
 
 Implementation status: the kernel's binding mechanism below, its trigger and polarity mode,

@@ -53,6 +53,7 @@ mod sleep_shootdown;
 mod stack_depth;
 mod thread_cap_delete_under_use;
 mod thread_churn;
+mod thread_mutual_delete;
 mod timed_expiry_contended;
 mod timed_wait_reuse;
 mod timed_wait_source_delete;
@@ -246,6 +247,10 @@ pub fn run_all(ctx: &TestContext)
     run_integration_test!(
         "stress::thread_cap_delete_under_use",
         thread_cap_delete_under_use::run(ctx)
+    );
+    run_integration_test!(
+        "stress::thread_mutual_delete",
+        thread_mutual_delete::run(ctx)
     );
     run_integration_test!("stress::lifecycle_storm", lifecycle_storm::run(ctx));
     run_integration_test!("stress::sleep_shootdown", sleep_shootdown::run(ctx));

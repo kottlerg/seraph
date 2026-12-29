@@ -27,9 +27,9 @@ const NAMESPACE_SLOTS: u64 = 4;
 /// the end queue and its memory grant.
 const OBSERVER_SLOTS: u64 = 9;
 
-/// Slots the persistent endpoints take: the provider and the stop endpoint,
-/// each with its memory grant and its RECV.
-const ENDPOINT_SLOTS: u64 = 6;
+/// Slots the persistent endpoints take: the service, the shutdown and the
+/// stop endpoint, each with its memory grant and its RECV.
+const ENDPOINT_SLOTS: u64 = 9;
 
 /// Slots the bootstrap rounds take beside the recipe's seeds: the log sink's
 /// nine caps, the most any service's are.
@@ -48,7 +48,7 @@ const STOP_SLOTS: u64 = ipc::svcmgr_labels::LIST_STOP_SOURCES_PAGE as u64;
 /// General-allocation headroom of svcmgr's `CSpace` below which it tops the
 /// pool up: the slots one launch takes, apart from the recipe's names, which
 /// [`hold_for`] adds, and the stop thread's. A request takes fewer than a
-/// launch. 49 slots.
+/// launch. 52 slots.
 const CSPACE_LOW_WATER: u64 = CREATE_SLOTS
     + NAMESPACE_SLOTS
     + OBSERVER_SLOTS
@@ -91,7 +91,7 @@ pub fn hold_and_report(waiters: Waiters)
     }
 }
 
-/// [`hold`], for a launch, a restart or a seed cycle's endpoint, with a slot
+/// [`hold`], for a launch, a restart or a seed cycle's endpoints, with a slot
 /// beyond the mark for each of `names`, the names it seeds and provides.
 ///
 /// Returns `false` when a top-up was refused and the slots free do not cover

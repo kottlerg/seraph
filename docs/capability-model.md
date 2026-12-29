@@ -875,7 +875,8 @@ number of rights it defines:
 | memmgr | client (5: phys class, swap, pool status, process authority, hold); node handle (8: its 7 node labels and registering a process under the node, a charge-only handle holding a subset); object handle (0) | 3 | 8 |
 | svcmgr service endpoint | client (2: publish, handover) | 1 | 2 |
 | svcmgr stop endpoint | client (0); stop (0) | 2 | 0 |
-| sessiond service endpoint | client (4: operator, shutdown, console, remote) | 1 | 4 |
+| sessiond service endpoint | client (3: operator, console, remote) | 1 | 3 |
+| sessiond shutdown endpoint | client (1: shutdown) | 1 | 1 |
 | sessiond stop endpoint (a stop source) | client (0); stop (0) | 2 | 0 |
 | a server session's declared endpoint | client (up to 12: those its server's profile declares, `endpoints`) | 1 | 12 |
 | sessiond resolve endpoint | client (up to 8: the one set names the client session's `uses` entry by its index) | 1 | 8 |
@@ -1355,7 +1356,7 @@ is done with it (see
 [capability-internals.md](../core/kernel/docs/capability-internals.md#storage-hybrid-radix-directory)
 § Storage: Hybrid Radix Directory and
 [thread-lifecycle-and-sleep.md](../core/kernel/docs/thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol)
-§ `dealloc_object(Thread)` Drain Protocol, step 11).
+§ `dealloc_object(Thread)` Drain Protocol, step 10).
 
 Beyond that stop, the kernel's role in death is *notification*. An `AddressSpace` carries a
 death-observer set (mirroring the per-thread death observers). A fault of a thread's own access is

@@ -210,7 +210,7 @@ pub enum CacheMode
 /// On x86-64, `readable` has no effect (all present pages are readable);
 /// it is included for cross-architecture symmetry with RISC-V which
 /// has an explicit R bit.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageFlags
 {
     /// Page is readable (relevant on RISC-V; has no dedicated bit on x86-64).
@@ -292,7 +292,7 @@ impl LeafGrant
     }
 }
 
-/// What a region unmap (`unmap_user_region_pooled`) does with each page table
+/// What a region unmap (`UserTables::unmap_span`) does with each page table
 /// its clear leaves empty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmptyTables
@@ -1179,7 +1179,7 @@ fn map_ap_trampoline(root_va: u64, trampoline: u64, pool: &mut PoolState)
     {
         return Ok(());
     }
-    arch_paging::map_page(root_va, trampoline, trampoline, TRAMPOLINE_FLAGS, pool)
+    crate::mm::page_table::map_page(root_va, trampoline, trampoline, TRAMPOLINE_FLAGS, pool)
 }
 
 /// Flags of the AP trampoline page's identity mapping: the page holds startup
@@ -1229,7 +1229,7 @@ fn map_direct_chunk(
     let rw = direct_map_page_flags(phys, [], None);
     // The direct map ends below the kernel image
     // (`check_direct_map_below_image`), so the address does not wrap.
-    arch_paging::map_large_page(root_va, dm_base.wrapping_add(phys), phys, rw, pool)
+    crate::mm::page_table::map_large_page(root_va, dm_base.wrapping_add(phys), phys, rw, pool)
 }
 
 /// Map the 2 MiB direct-map chunks `[chunks.0, chunks.1)` ([`map_direct_chunk`]).
@@ -1272,7 +1272,7 @@ fn map_direct_pages(
         {
             // The direct map ends below the kernel image
             // (`check_direct_map_below_image`), so the address does not wrap.
-            crate::arch::current::paging::map_page(
+            crate::mm::page_table::map_page(
                 root_va,
                 dm_base.wrapping_add(page),
                 page,
@@ -1301,13 +1301,45 @@ fn framebuffer_above(info: &BootInfo, max_phys_rounded: u64) -> Option<(u64, u64
     })
 }
 
+/// The kernel root's level 0 entry of the identity page at `pa` (VA = PA).
+/// `None` before Phase 3, and when an entry on the path names no table.
+///
+/// # Safety
+/// The caller serialises every writer of the entry.
+#[cfg(not(test))]
+unsafe fn identity_slot(pa: u64) -> Option<&'static core::sync::atomic::AtomicU64>
+{
+    use crate::mm::page_table::{Root, find_table};
+
+    let root_pa = kernel_root_table_pa();
+    if root_pa == 0
+    {
+        return None;
+    }
+    // SAFETY: the kernel root installed in Phase 3 is never freed, and the
+    // direct map reaches it.
+    let root = unsafe { Root::at(phys_to_virt(root_pa)) };
+    // SAFETY: as above, for the tables under it. Relaxed: no CPU edits a
+    // directory entry of this part of the tree after Phase 3.
+    let table = unsafe {
+        find_table(
+            root,
+            pa,
+            0,
+            core::sync::atomic::Ordering::Relaxed,
+            phys_to_virt,
+        )
+    };
+    table.map(|table| table.slot(0, pa))
+}
+
 /// Tear down a 4 KiB identity mapping (VA == PA) in the kernel root page
 /// table, flush the local TLB, and broadcast a shootdown to all other
-/// online CPUs.
+/// online CPUs. Does nothing where the root holds no level 0 entry for `pa`.
 ///
 /// Used to retire the AP trampoline page's identity mapping once every CPU it
-/// started is online: after SMP bringup, and after each later start. The walk
-/// only clears the leaf PTE; intermediate tables are left in place because they
+/// started is online: after SMP bringup, and after each later start. Only the
+/// leaf entry is cleared; the tables above it are left in place because they
 /// host other live low-VA mappings (the boot-stack identity mapping installed
 /// by `init_kernel_page_tables`) and the leaf of the next start.
 ///
@@ -1315,18 +1347,33 @@ fn framebuffer_above(info: &BootInfo, max_phys_rounded: u64) -> Option<(u64, u64
 /// `pa` must be 4 KiB-aligned. No CPU may execute code on the page, or
 /// reference its data through the identity mapping, after this returns. The
 /// caller serialises every [`map_identity_page`] and `unmap_identity_page` of
-/// `pa`, and must not migrate between CPUs during the call (each implementation
-/// flushes the local TLB and reads the current CPU to exclude it from the
-/// shootdown before disabling preemption).
+/// `pa`, and must not migrate between CPUs during the call (the local flush
+/// comes before preemption is disabled for the shootdown).
 #[cfg(not(test))]
 pub unsafe fn unmap_identity_page(pa: u64)
 {
-    // SAFETY: arch implementation handles the walk, local invalidate, and
-    // cross-CPU shootdown; caller's pa-aligned + no-live-reference contract
-    // is forwarded.
-    unsafe {
-        arch_paging::unmap_identity_page(pa);
-    }
+    use core::sync::atomic::Ordering;
+
+    // SAFETY: the caller serialises the entry's writers.
+    let Some(slot) = (unsafe { identity_slot(pa) })
+    else
+    {
+        return;
+    };
+    slot.store(0, Ordering::Relaxed);
+
+    // SAFETY: supervisor mode; a flush of any address is sound.
+    unsafe { arch_paging::flush_page(pa) };
+
+    let cpu_count = crate::sched::CPU_COUNT.load(Ordering::Relaxed) as usize;
+    let remote = crate::cpu_mask::MaskSource::Below(cpu_count);
+    crate::percpu::preempt_disable();
+    // SAFETY: the kernel root is a live root; remote names every CPU (the
+    // shootdown leaves this one and those not online out, and returns at once
+    // when no other is left); preemption disabled around the shootdown. Tag 0:
+    // this is a kernel identity mapping, not a tagged user space.
+    unsafe { crate::mm::tlb_shootdown::shootdown(kernel_root_table_pa(), &remote, pa, 0) };
+    crate::percpu::preempt_enable();
 }
 
 /// Test stub.
@@ -1338,6 +1385,11 @@ pub unsafe fn unmap_identity_page(_pa: u64) {}
 /// place. Returns whether there was one, which there is once Phase 3 mapped
 /// `pa`.
 ///
+/// No CPU is told. A CPU may cache the absent entry this replaces where
+/// `arch_paging::CACHES_NOT_PRESENT_ENTRIES` says so, but the one CPU that
+/// fetches through the mapping, the one being started, flushes its whole TLB
+/// before it does (`ap_trampoline`).
+///
 /// # Safety
 /// `pa` must be the AP trampoline page, and the caller serialises every
 /// `map_identity_page` and [`unmap_identity_page`] of it.
@@ -1345,8 +1397,19 @@ pub unsafe fn unmap_identity_page(_pa: u64) {}
 #[must_use]
 pub unsafe fn map_identity_page(pa: u64) -> bool
 {
-    // SAFETY: forwards the caller's contract.
-    unsafe { arch_paging::map_identity_page(pa, TRAMPOLINE_FLAGS) }
+    use crate::mm::page_table::EntryFormat;
+
+    // SAFETY: the caller serialises the entry's writers.
+    let Some(slot) = (unsafe { identity_slot(pa) })
+    else
+    {
+        return false;
+    };
+    slot.store(
+        arch_paging::Entries::page(pa, TRAMPOLINE_FLAGS),
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    true
 }
 
 /// Map kernel image sections with W^X permissions using 4 KiB pages.
@@ -1370,7 +1433,7 @@ fn map_kernel_image(root_va: u64, info: &BootInfo, pool: &mut PoolState)
         for virt in (virt_start..virt_end).step_by(PAGE_SIZE)
         {
             let pa = virt.wrapping_sub(kv).wrapping_add(kp);
-            arch_paging::map_page(root_va, virt, pa, flags, pool)?;
+            crate::mm::page_table::map_page(root_va, virt, pa, flags, pool)?;
         }
         Ok(())
     };
@@ -1453,7 +1516,7 @@ fn map_boot_stack(root_va: u64, info: &BootInfo, pool: &mut PoolState) -> Result
     };
     for virt in (lo..hi).step_by(PAGE_SIZE)
     {
-        arch_paging::map_page(root_va, virt, virt, rw, pool)?;
+        crate::mm::page_table::map_page(root_va, virt, virt, rw, pool)?;
     }
 
     Ok(())
@@ -1952,7 +2015,7 @@ mod tests
         let buf = make_test_pool_buf(frames);
         let mut pool = PoolState::new_for_test(aligned_start(&buf), frames);
         let (root_va, _) = pool.alloc_frame().unwrap();
-        let map = crate::arch::current::paging::map_page;
+        let map = crate::mm::page_table::map_page;
         let mut phys = 0;
         while phys < top
         {
@@ -1969,14 +2032,8 @@ mod tests
             else
             {
                 let flags = direct_map_page_flags(phys, [], None);
-                crate::arch::current::paging::map_large_page(
-                    root_va,
-                    dm + phys,
-                    phys,
-                    flags,
-                    &mut pool,
-                )
-                .unwrap();
+                crate::mm::page_table::map_large_page(root_va, dm + phys, phys, flags, &mut pool)
+                    .unwrap();
             }
             phys += LARGE_PAGE_SIZE;
         }

@@ -26,7 +26,7 @@
 #     barrier before every power-off and reset, so the lines logged before it
 #     reach the serial console (services/logd/docs/ipc-interface.md § Flush
 #     barrier). acpid's and crashd's recipes seed it too.
-#   * sessiond.shutdown — the SEND on sessiond's service endpoint carrying
+#   * sessiond.shutdown — the SEND on sessiond's shutdown endpoint carrying
 #     SHUTDOWN_AUTHORITY; before a requested power-off or reset pwrmgr calls
 #     END_SESSIONS through it, so every operator session ends, within
 #     SHUTDOWN_GRACE_CEILING_MS, before logd's flush (docs/session-supervision.md
@@ -37,7 +37,7 @@
 #     ahead of sessiond's launch (services/svcmgr/docs/service-definitions.md
 #     § Reconciliation). An image
 #     without sessiond leaves the slot absent, and pwrmgr skips the step.
-#     pwrmgr is the only recipe seeding it.
+#     No other recipe but svctest's seeds it.
 # Each architecture deletes the one of devmgr.shutdown and acpid.power it does
 # not use. devmgr is the hardware
 # authority and acpid holds the ACPI registers; on x86-64 pwrmgr also holds a

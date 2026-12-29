@@ -26,7 +26,7 @@ svcmgr starts sessiond from `rootfs/system/config/svcmgr/services/sessiond.svc`:
 | `seed` | `vfsd.sessions logd.sessions timed` | The session-minter capabilities of vfsd and logd, seed-only names svcmgr publishes, each with `GRANT`; sessiond opens every session's vfsd endpoint on the first and its log endpoint on the second (§ Session log endpoints); and timed's endpoint, which sessiond gives each session's leader and view service by name, for every process the view service installs |
 | `provides` | `sessiond.operator:client+operator+remote:grant` | The operator authority of an interface that is not the local console, a `SEND\|GRANT` seeded only to the interfaces whose recipes name it: it opens the profiles image policy binds to `remote` |
 | | `sessiond.console:client+operator+console:grant` | The operator authority of the local console, the terminal's seed: it opens the profiles image policy binds to `console`, and its opens may take the slots reserved for local-console logins |
-| | `sessiond.shutdown:client+shutdown` | The shutdown step, `END_SESSIONS`, and `RESUME_SESSIONS` after an act that did not take effect, seeded only to pwrmgr |
+| | `sessiond.shutdown:client+shutdown` | The shutdown step, `END_SESSIONS`, and `RESUME_SESSIONS` after an act that did not take effect, seeded to pwrmgr. svcmgr makes its SEND on sessiond's shutdown endpoint, which it creates beside the service endpoint the other entries are on (§ Service threads) |
 | `stop_source` | `program` | svcmgr lists sessiond to oomd as the source of the program class, and creates it contained |
 | `stop_endpoint` | `yes` | svcmgr creates sessiond a stop endpoint apart from its service endpoint, and hands a stop-authority holder its SEND on that one |
 | `reserve` | `yes` | sessiond lists and stops while the pool outside the system reserve is spent |
@@ -73,12 +73,13 @@ The test recipe `rootfs/system/config/svcmgr/tests/sessiond.svc`, which `mkdisk 
 `mkdisk --ubench` stage over this one with the services layer's profiles and image policy from
 `rootfs/system/config/sessiond/tests/` (xtask/src/svctest_stage.rs), gives `argv[1]` `hold`, the
 test hooks: sessiond holds a `REGISTER_INTERFACE` under `sessiond_labels::HOLD_NONCE` until the end
-queue it carries is posted, so svctest can show the stop endpoint answering while a request is held;
-every leader's granted table carries a Notification and an `EventQueue` of sessiond's, under
-`HOLD_NOTIFICATION_NAME` and `HOLD_QUEUE_NAME`; and `HOLD_ROOTS` gives svctest copies of a session's
-vfsd roots, its view's root and its resolver, so it can show them dead once the session has ended. A
-profile of the services layer is led by the hidden entry `leader` of the test app
-`test.seraph.leader` of the services layer's fixtures set, whose executable is the leader fixture
+queue it carries is posted, so svctest can show the stop endpoint answering while a request is held,
+and the shutdown endpoint while every service thread is; every leader's granted table carries a
+Notification and an `EventQueue` of sessiond's, under `HOLD_NOTIFICATION_NAME` and
+`HOLD_QUEUE_NAME`; and `HOLD_ROOTS` gives svctest copies of a session's vfsd roots, its view's root
+and its resolver, so it can show them dead once the session has ended. A profile of the services
+layer is led by the hidden entry `leader` of the test app `test.seraph.leader` of the services
+layer's fixtures set, whose executable is the leader fixture
 ([services/fixtures/leader/README.md](../fixtures/leader/README.md)), but for these: the `machine-*`
 image profiles name `test.seraph.machine leader`, the same executable in an app of the machine
 statement's trust; `job-leader` and `job-leader-sealed` name `test.seraph.hidden secret`;
@@ -294,7 +295,7 @@ session while memmgr's pressure level reads `CRITICAL`: a session opened then wo
 candidate oomd stops before any service, so an interface that reopened its stopped session would
 undo the stop.
 
-Five service threads (§ Service threads) wait on one wait set over the service endpoint, the death
+Four service threads (§ Service threads) wait on one wait set over the service endpoint, the death
 queues, the owners Notification and each interface's end queue, each bounded by the earliest armed
 hangup deadline, and each sends its reply before it waits again. The end thread receives on the
 queue of sessions whose vfsd end is owed, which holds one entry for each session vfsd holds open at
@@ -303,21 +304,22 @@ owed, of `log_labels::LOG_SESSIONS_MAX` entries, and the log restart thread on l
 Session log endpoints). The view round thread is the view round endpoint's one receiver, and answers
 each view service's round at once from the rounds the opening threads owe. The resolve thread is the
 resolve endpoint's one receiver, and answers each client's `RESOLVE_ENDPOINT` (§ Server endpoints).
-The main thread is the stop thread, the stop endpoint's one receiver. A boot thread starts the boot
-profiles and then their restarts as each falls due, and each start that waits for a profile it
-requires once that profile's session has started. The session table grows on demand, by storage made
-outside its lock, with at most `SESSIONS_PER_BADGE` sessions an operator badge, `CONSOLE_RESERVE`
-slots kept for the local console and one slot kept for each restarting profile without a live
-session; the interface table holds `INTERFACE_MAX`, at most `INTERFACES_PER_BADGE` of a badge's,
-with `CONSOLE_INTERFACES` kept for the local console (docs/limits.md). No thread holds the tables'
-lock across a call, and the stop thread takes no other lock but the configuration reader's, which
-the read holds only to set or clear the running reader, and calls only procmgr and memmgr, so a
-request on the service endpoint, however slow, delays a stop by at most one section under either
-lock. Each session's entry keeps its capabilities for the session's life, so sessiond holds its
-CSpace above a low-water mark of free slots (`src/headroom.rs`, docs/limits.md) and makes no
-session, and no resolved parent of one, whose top-up memmgr refuses. The list and stop paths
-allocate nothing, and the stack they use is touched at start, so sessiond answers oomd while memory
-is critical. `src/main.rs` states these rules in full.
+The main thread is the stop thread, the stop endpoint's one receiver, and the shutdown thread is the
+shutdown endpoint's one receiver (§ Service threads). A boot thread starts the boot profiles and
+then their restarts as each falls due, and each start that waits for a profile it requires once that
+profile's session has started. The session table grows on demand, by storage made outside its lock,
+with at most `SESSIONS_PER_BADGE` sessions an operator badge, `CONSOLE_RESERVE` slots kept for the
+local console and one slot kept for each restarting profile without a live session; the interface
+table holds `INTERFACE_MAX`, at most `INTERFACES_PER_BADGE` of a badge's, with `CONSOLE_INTERFACES`
+kept for the local console (docs/limits.md). No thread holds the tables' lock across a call, and the
+stop thread takes no other lock but the configuration reader's, which the read holds only to set or
+clear the running reader, and calls only procmgr and memmgr, so a request on the service endpoint,
+however slow, delays a stop by at most one section under either lock. Each session's entry keeps its
+capabilities for the session's life, so sessiond holds its CSpace above a low-water mark of free
+slots (`src/headroom.rs`, docs/limits.md) and makes no session, and no resolved parent of one, whose
+top-up memmgr refuses. The list and stop paths allocate nothing, and the stack they use is touched
+at start, so sessiond answers oomd while memory is critical. `src/main.rs` states these rules in
+full.
 
 Each profile sessiond takes is given its owner, derived from the pin of the root that verified the
 profile's file and the profile's name
@@ -349,17 +351,23 @@ every holder of one name shares one count, and the holders of two names never do
   (`ipc::procmgr_busy::call`).
 - **The rest.** `REGISTER_INTERFACE` and `HOLD_ROOTS` call no other process, so they are not
   counted. Under `HOLD_ARG` a registration under `HOLD_NONCE` holds its thread, a hook no other
-  image has. `END_SESSIONS` and `RESUME_SESSIONS` are pwrmgr's.
-- **What is left.** Counted requests hold two of the five service threads at most, however many are
-  sent. Of the other three, one may serve `END_SESSIONS`, one may sit in the power-off call of a
-  profile whose `on_exit` is `shutdown`, and one takes the deaths and ends both wait for. A
-  request queued ahead of `END_SESSIONS` on the service endpoint is either refused at once or calls
-  no one, so `END_SESSIONS` waits only for such answers, in the order the requests came.
-- **What is not bounded.** That wait is one answer for each thread that waits on the service
-  endpoint ahead of it, and nothing bounds the threads a holder of an operator SEND calls from.
-  `SHUTDOWN_DESTROY_MARGIN_MS` allows for the ends of the sessions, not for this wait, so a holder
-  with enough threads can keep `END_SESSIONS` waiting past `SHUTDOWN_GRACE_CEILING_MS`. pwrmgr then
-  goes on, and the power-off or reset ends the sessions without their grace.
+  image has.
+- **What is left.** Counted requests hold two of the four service threads at most, however many are
+  sent. Of the other two, one may sit in the power-off call of a profile whose `on_exit` is
+  `shutdown`, and one takes the deaths and ends.
+- **The shutdown.** Nothing bounds the threads a holder of an operator SEND calls from, and a
+  request on the service endpoint waits for one answer for each that called before it. So
+  `END_SESSIONS` and `RESUME_SESSIONS` come on the shutdown endpoint, on which no operator SEND
+  exists, and the shutdown thread, its one receiver, serves them. From its receive to its reply that
+  thread waits on nothing a service thread holds across a call to another process: it takes the
+  tables' lock and the log sender's queue lock alone, which no thread holds across a call, and never
+  the owners' lock, which a service thread holds across `OWNERS_STATE` to vfsd, nor the death set's
+  or the configuration reader's. It calls only procmgr and memmgr, which never call sessiond, and
+  waits for the sessions' ends only up to their grace, and for the log sender only
+  `SHUTDOWN_LOG_MS`. When every service thread is held, none takes the ends of the sessions'
+  leaders; the step then waits its whole grace and ends each session itself. `RESUME_SESSIONS` waits
+  for an `END_SESSIONS` in hand, which pwrmgr sends first and gives up after
+  `SHUTDOWN_GRACE_CEILING_MS`.
 - **A revoked end queue.** An interface can revoke the end queue it registered, which the kernel
   then leaves in the wait set, ready while the interface posts to it. A service thread it wakes
   finds no interface for it, or a later interface of the slot whose queue is empty, and replaces the

@@ -510,7 +510,7 @@ impl<W: PhysWindow> BuddyAllocator<W>
     {
         debug_assert!(base.is_multiple_of(PAGE_SIZE as u64));
         debug_assert!(size_bytes.is_multiple_of(PAGE_SIZE as u64));
-        // The sole runtime caller is `dealloc_object_one`'s Memory arm, reached
+        // The sole runtime caller is `cap::object::free_object`'s Memory arm, reached
         // only for an `owns_memory` cap at its last reference. Post-seal this path
         // is unreachable on a correct system (docs/userspace-memory-model.md
         // § Ownership Boundaries); a trip here is a leak into the sealed buddy.

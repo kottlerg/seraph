@@ -13,6 +13,7 @@
 
 mod crasher;
 mod fault;
+mod hang;
 mod initflood;
 mod memhog;
 mod stopsrc;
@@ -28,6 +29,7 @@ fn main()
     {
         Some("crasher") => crasher::main(),
         Some("fault") => fault::main(),
+        Some("hang") => hang::main(),
         Some("initflood") => initflood::main(),
         Some("memhog") => memhog::main(),
         Some("stopsrc") => stopsrc::main(),

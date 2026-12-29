@@ -17,11 +17,19 @@
 //! either is missing: Sstc is RVA23-mandated and classified Required by
 //! [platform-requirements.md](../../../../../docs/platform-requirements.md),
 //! and there is no compiled-in timebase fallback.
+//!
+//! The monotonic clock is the `time` CSR plus one offset ([`crate::clock`]), so
+//! it continues where it was across a system sleep, whether the CSR restarted or
+//! ran on. Every stamp the kernel keeps and every deadline is a clock value;
+//! `stimecmp` takes the `time` value a deadline falls due at. [`delay_us`] and a
+//! hart's first deadline read the CSR itself.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::encoding::{ticks_for_period, ticks_to_us};
 use super::interrupts;
+#[cfg(not(test))]
+use crate::clock::{self, MonotonicClock};
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -42,9 +50,10 @@ static TIMER_PERIOD_TICKS: AtomicU64 = AtomicU64::new(0);
 
 // ── High-resolution time state ────────────────────────────────────────────────
 
-/// `time` CSR value recorded at the end of `init()` ("boot time = 0").
-/// Zero means not yet initialised.
-static BOOT_TIME_TICKS: AtomicU64 = AtomicU64::new(0);
+/// The monotonic clock over the `time` CSR, started when [`init`] arms the
+/// timer ("boot time = 0").
+#[cfg(not(test))]
+static CLOCK: MonotonicClock = MonotonicClock::new();
 
 /// Discovered `time` CSR frequency in Hz. Written once by [`init`] (which
 /// validates it as non-zero and ≤ `u32::MAX`); zero before that.
@@ -141,9 +150,8 @@ pub unsafe fn init(period_us: u64)
     let now = read_time();
     write_stimecmp(now.wrapping_add(period_ticks));
 
-    // Record the high-resolution boot reference: the `time` CSR value at the
-    // moment the timer is armed. Used by elapsed_us() for timestamps.
-    BOOT_TIME_TICKS.store(now, Ordering::Relaxed);
+    // The clock starts at the moment the timer is armed.
+    CLOCK.set(0, now);
 
     crate::kprintln!("timer: Sstc stimecmp, timebase {} Hz", freq);
 
@@ -207,7 +215,7 @@ pub unsafe fn stop_this_cpu()
 ///
 /// Called from `trap_dispatch` on scause = 5 (supervisor timer interrupt),
 /// with the interrupted `sepc` when the tick interrupted U-mode (`user_pc`),
-/// `None` otherwise. Reads the `time` CSR once and rearms the timer a period
+/// `None` otherwise. Reads the clock once and rearms the timer a period
 /// from it, records the tick's lateness against the deadline the previous tick
 /// armed (`sched::late_tick::on_tick`), then calls the scheduler tick which
 /// may preempt the current thread. The monotonic tick counter is derived from the `time`
@@ -227,9 +235,9 @@ pub fn handle_tick(user_pc: Option<u64>)
             !super::interrupts::software_interrupt_pending(),
             "riscv64: a supervisor software interrupt is pending; the kernel sends none"
         );
-        let now = read_time();
+        let now = clock_now();
         let next = now.wrapping_add(period);
-        write_stimecmp(next);
+        write_stimecmp(CLOCK.counter_at(next));
         crate::sched::late_tick::on_tick(now, next, period, user_pc);
     }
     #[cfg(test)]
@@ -254,19 +262,33 @@ pub fn current_tick() -> u64
 
 /// Test stub — host tests have no `time` CSR.
 #[cfg(test)]
-pub fn current_tick() -> u64
-{
-    0
-}
+pub use crate::host::arch::current_tick;
 
-/// The clock [`current_tick`] counts, read raw: the `time` CSR. A stamp
-/// taken on a hot path, which a reader converts with [`tick_at`] when it
-/// needs the tick, pays a CSR read and none of `current_tick`'s divisions.
+/// The clock [`current_tick`] counts, read raw: the monotonic clock in
+/// timebase ticks. A stamp taken on a hot path, which a reader converts with
+/// [`tick_at`] when it needs the tick, pays a CSR read and none of
+/// `current_tick`'s divisions.
 #[cfg(not(test))]
 #[inline]
 pub fn clock_now() -> u64
 {
-    read_time()
+    CLOCK.at(read_time())
+}
+
+/// Make the clock continue from `held`, the value [`clock_now`] returned just
+/// before a system sleep, whatever the `time` CSR reads after it
+/// (docs/power-management.md § The Monotonic Clock).
+///
+/// The wake calls it on the boot hart before anything reads the clock, with
+/// interrupts off and before it starts another hart.
+#[cfg(not(test))]
+#[expect(
+    dead_code,
+    reason = "the resume path of a system sleep, its one caller, does not exist yet (#1933)"
+)]
+pub fn continue_clock(held: u64)
+{
+    CLOCK.set(held, read_time());
 }
 
 /// Test stub — host tests have no `time` CSR.
@@ -282,17 +304,9 @@ pub fn clock_now() -> u64
 #[cfg(not(test))]
 pub fn tick_at(clock: u64) -> u64
 {
-    let Some(us) = us_at(clock)
-    else
-    {
-        return 0;
-    };
-    let tps = TICKS_PER_SEC.load(Ordering::Relaxed);
-    if tps == 0
-    {
-        return 0;
-    }
-    us.saturating_mul(tps) / 1_000_000
+    us_at(clock).map_or(0, |us| {
+        clock::tick_of(us, TICKS_PER_SEC.load(Ordering::Relaxed))
+    })
 }
 
 /// Test stub — host tests have no `time` CSR.
@@ -308,6 +322,10 @@ pub fn ticks_per_second() -> u64
     TICKS_PER_SEC.load(Ordering::Relaxed)
 }
 
+// The host tests' machine stands in for it.
+#[cfg(test)]
+pub use crate::host::arch::elapsed_us;
+
 /// Return microseconds elapsed since timer initialisation, or `None` if
 /// `init()` has not yet been called (pre-Phase 5).
 ///
@@ -316,23 +334,37 @@ pub fn ticks_per_second() -> u64
 #[cfg(not(test))]
 pub fn elapsed_us() -> Option<u64>
 {
-    us_at(read_time())
+    us_at(clock_now())
 }
 
-/// Microseconds from `init()` to the `time` CSR value `time`, or `None`
-/// before `init()`: [`elapsed_us`]'s conversion, which the late-tick record
+/// Microseconds from `init()` to the clock value `clock`, or `None` before
+/// `init()`: [`elapsed_us`]'s conversion, which the late-tick record
 /// (`sched::late_tick`) applies to the clock values it stamps.
 #[cfg(not(test))]
-pub fn us_at(time: u64) -> Option<u64>
+pub fn us_at(clock: u64) -> Option<u64>
 {
-    let boot = BOOT_TIME_TICKS.load(Ordering::Relaxed);
-    if boot == 0
-    {
-        return None;
-    }
-    let freq = TIMEBASE_FREQ_HZ.load(Ordering::Relaxed);
-    Some(ticks_to_us(time.saturating_sub(boot), freq))
+    us_of(
+        clock::since_start(clock),
+        TIMEBASE_FREQ_HZ.load(Ordering::Relaxed),
+    )
 }
+
+/// `ticks` timebase ticks in microseconds at `rate` ticks a second
+/// ([`TIMEBASE_FREQ_HZ`]); `None` while the rate is 0, before [`init`].
+#[inline]
+pub fn us_of(ticks: u64, rate: u64) -> Option<u64>
+{
+    (rate != 0).then(|| ticks_to_us(ticks, rate))
+}
+
+/// The rate the clock's host tests run at, in [`us_of`]'s unit: a 10 MHz
+/// timebase.
+#[cfg(test)]
+pub const TEST_RATE: u64 = 10_000_000;
+
+/// Counter ticks in a microsecond at [`TEST_RATE`].
+#[cfg(test)]
+pub const TEST_COUNTS_PER_US: u64 = 10;
 
 /// Busy-wait for approximately `us` microseconds using the `time` CSR.
 ///

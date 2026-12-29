@@ -168,6 +168,6 @@ stopped while others run. ktest is its one user (`core/ktest/src/integration/cpu
 [core/kernel/README.md](../README.md), [Kernel Initialization Sequence](initialization.md), [Memory
 Subsystem Internals](memory-internals.md), [Kernel Performance Counters](perfmon.md), [Scheduler
 Internals](scheduler.md), [SMP Scheduling and Locking Invariants](scheduling-internals.md), [Syscall
-Interface Specification](syscalls.md), [Transient Execution](transient-execution.md), [Device
-Management](../../../docs/device-management.md), [Memory Model](../../../docs/memory-model.md),
-[Power Management](../../../docs/power-management.md)
+Interface Specification](syscalls.md), [Transient Execution](transient-execution.md), [Wait
+Protocol](wait-protocol.md), [Device Management](../../../docs/device-management.md), [Memory
+Model](../../../docs/memory-model.md), [Power Management](../../../docs/power-management.md)

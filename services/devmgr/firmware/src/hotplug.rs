@@ -30,13 +30,13 @@ use crate::scan::{ConfigSpace, MAX_BARS, PCI_REVISION_CLASS, PCI_SUBSYSTEM, PciD
 
 /// Offset of the PCI Express Capabilities register in the capability: bits
 /// 7:4 the device/port type, bit 8 Slot Implemented.
-const PCIE_CAPABILITIES: u16 = 0x02;
+pub(crate) const PCIE_CAPABILITIES: u16 = 0x02;
 /// Device/port type of a Root Port of a Root Complex.
-const PORT_ROOT: u16 = 0x4;
+pub(crate) const PORT_ROOT: u16 = 0x4;
 /// Device/port type of a switch's Downstream Port.
 const PORT_DOWNSTREAM: u16 = 0x6;
 /// PCI Express Capabilities: the port is connected to a slot.
-const SLOT_IMPLEMENTED: u16 = 1 << 8;
+pub(crate) const SLOT_IMPLEMENTED: u16 = 1 << 8;
 /// Offset of Link Capabilities.
 const LINK_CAPABILITIES: u16 = 0x0C;
 /// Link Capabilities: Data Link Layer Link Active Reporting Capable.
@@ -73,7 +73,7 @@ const SLOTCTL_POWER_INDICATOR_BLINK: u16 = 0x2 << 8;
 /// Power Indicator Control: off.
 const SLOTCTL_POWER_INDICATOR_OFF: u16 = 0x3 << 8;
 /// Slot Control: Power Controller Control; set, the slot's power is off.
-const SLOTCTL_POWER_OFF: u16 = 1 << 10;
+pub(crate) const SLOTCTL_POWER_OFF: u16 = 1 << 10;
 /// Offset of Slot Status.
 pub const SLOT_STATUS: u16 = 0x1A;
 /// Slot Status: Attention Button Pressed (RW1C).

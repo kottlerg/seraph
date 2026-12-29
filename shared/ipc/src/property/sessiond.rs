@@ -21,6 +21,7 @@ pub(super) fn holds(input: &Input<'_>)
             .unwrap_or(data),
     );
     input.gate_holds(&sessiond_labels::SERVICE_TABLE);
+    input.gate_holds(&sessiond_labels::SHUTDOWN_TABLE);
     input.gate_holds(&sessiond_labels::STOP_TABLE);
     input.gate_holds(&sessiond_labels::RESOLVE_TABLE);
 }

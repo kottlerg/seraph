@@ -3,22 +3,15 @@
 
 // core/kernel/src/arch/riscv64/paging.rs
 
-//! RISC-V page table operations, parameterized over the active paging mode.
-//!
-//! Mirrors the x86-64 interface. [`map_page`] and [`map_large_page`] (kernel
-//! page-table construction) draw intermediate frames from the [`PoolState`]
-//! the caller supplies: the BSS-resident seed, then the Phase 3 carve of RAM,
-//! each resolved by `PoolState::phys_to_virt`. The user-mapping functions draw them
-//! from `crate::mm::kernel_pt_pool` ([`map_user_page`]) or the address space's
-//! growth pool ([`map_user_page_pooled`]).
+//! RISC-V page-table entries, activation and invalidation, parameterized over
+//! the active paging mode. `crate::mm::page_table` walks and edits the tables
+//! through [`Entries`].
 //!
 //! # Index layout
 //! The mode negotiated at boot ([`PagingMode`]: Sv39, Sv48, or Sv57) fixes
 //! the level count (3, 4, or 5). Every level indexes 512 entries with 9 VA
 //! bits above the 12-bit page offset; level 0 is the 4 KiB leaf tier and the
-//! root sits at `levels - 1`. Walkers load the mode once per entry point and
-//! loop from the root down ([`boot_protocol::riscv_paging::vpn_index`] is the
-//! per-level index).
+//! root sits at `levels - 1` ([`Entries`]' `root_level`).
 //!
 //! # PTE layout (identical in every mode)
 //! Bits \[53:10\]: PPN (physical page number, 44 bits).
@@ -38,11 +31,10 @@
 
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-pub use boot_protocol::riscv_paging::PagingMode;
-use boot_protocol::riscv_paging::{next_level_boundary, vpn_index};
+pub use boot_protocol::riscv_paging::{PagingMode, next_level_boundary, vpn_index as table_index};
 
-use crate::mm::direct_map::{Directory, EntryFormat};
-use crate::mm::paging::{EmptyTables, LeafGrant, PageFlags, PagingError, PoolState, UserAccess};
+use crate::mm::page_table::{Directory, EntryFormat, Root, Table, find_table};
+use crate::mm::paging::{LARGE_PAGE_SIZE, LeafGrant, PageFlags, PagingError, UserAccess};
 
 // ── Active paging mode ────────────────────────────────────────────────────────
 
@@ -153,7 +145,7 @@ const EXECUTE: u64 = super::encoding::PTE_EXECUTE;
 /// bit in hardware (Svadu, with `menvcfg.ADUE` set) or raises a page fault
 /// when an access observes A=0 (Svade, the baseline the kernel requires).
 /// Pre-setting it spares a new leaf that fault; a user leaf loses it only to
-/// `SYS_ASPACE_HARVEST` ([`clear_user_accessed`]), and the fault path sets it
+/// `SYS_ASPACE_HARVEST`, and the fault path sets it
 /// again ([`user_fault_is_spurious`]).
 const ACCESSED: u64 = 1 << 6;
 /// Dirty — pre-set in writable leaf PTEs (as ACCESSED; the fault path sets it
@@ -165,7 +157,7 @@ const PPN_MASK: u64 = 0x003F_FFFF_FFFF_FC00;
 const LEAF_BITS: u64 = READ | WRITE | EXECUTE;
 /// Software bit (RSW, reserved for supervisor software and ignored by
 /// hardware) set in a table-pointer entry whose table frame came from the
-/// address space's own page-table pool (`rv_walk_or_alloc_pooled`). A
+/// address space's own page-table pool ([`EntryFormat::POOLED`]). A
 /// reclaiming unmap frees an empty table to that pool only when its parent
 /// entry carries this bit; tables from `kernel_pt_pool` (the kernel-direct
 /// `map_page` path) do not. On a leaf, the same bit is the grant's write
@@ -265,12 +257,6 @@ impl PageTableEntry
         // Combined: (bits & PPN_MASK) >> 10 << 12 = (bits & PPN_MASK) << 2.
         (self.0 & PPN_MASK) << 2
     }
-
-    /// Return `true` if the Valid bit is set.
-    pub fn is_present(self) -> bool
-    {
-        self.0 & VALID != 0
-    }
 }
 
 // ── NAPOT contiguity (Svnapot) ────────────────────────────────────────────────
@@ -291,21 +277,6 @@ const NAPOT_64K_PPN: u64 = 0b1000 << 10;
 /// every alias ([`user_fault_is_spurious`]). Every other bit of a member is
 /// the group's.
 const MEMBER_OWN: u64 = ACCESSED | DIRTY;
-
-/// Physical address this leaf maps for `virt`, NAPOT-aware: a NAPOT member
-/// repurposes `ppn[3:0]` as the size encoding, so PA bits \[15:12\] come
-/// from the VA instead.
-fn leaf_phys(pte: PageTableEntry, virt: u64) -> u64
-{
-    if pte.0 & NAPOT != 0
-    {
-        (pte.phys_addr() & !0xF000) | (virt & 0xF000)
-    }
-    else
-    {
-        pte.phys_addr()
-    }
-}
 
 /// The bits, outside [`MEMBER_OWN`], that every member of a NAPOT group
 /// holds when the 16 leaf words `group` may be promoted: each a valid leaf
@@ -349,36 +320,32 @@ fn napot_congruent(virt: u64, phys: u64) -> bool
 ///
 /// Runs under `pt_lock` and needs no TLB flush, per
 /// [memory-internals.md](../../../docs/memory-internals.md) § NAPOT Contiguity (RISC-V).
-fn try_promote_napot_64k(l0: &mut [PageTableEntry; 512], virt: u64)
+fn try_promote_napot_64k(table: &Table, virt: u64)
 {
-    // Every map and protect of a user page comes here, and most groups are
-    // not eligible: reject on the group's first and last slots before
-    // reading all 16 (a group filled in VA order completes at its last slot).
-    let first = vpn_index(0, virt) & !(NAPOT_64K_PAGES - 1);
-    let end_eligible = |i: usize, l0: &mut [PageTableEntry; 512]| {
-        l0.get_mut(i)
-            .is_some_and(|slot| leaf_word(slot).load(Ordering::Relaxed) & (VALID | NAPOT) == VALID)
-    };
-    if !end_eligible(first, l0) || !end_eligible(first | (NAPOT_64K_PAGES - 1), l0)
-    {
-        return;
-    }
-    let Some(group) = napot_group(l0, virt)
+    let Some(group) = napot_group(table, virt)
     else
     {
         return;
     };
-    let words: [u64; NAPOT_64K_PAGES] = group
-        .each_mut()
-        .map(|slot| leaf_word(slot).load(Ordering::Relaxed));
+    // Every map and protect of a user page comes here, and most groups are
+    // not eligible: reject on the group's first and last slots before
+    // reading all 16 (a group filled in VA order completes at its last slot).
+    let [first, .., last] = group;
+    if [first, last]
+        .iter()
+        .any(|slot| slot.load(Ordering::Relaxed) & (VALID | NAPOT) != VALID)
+    {
+        return;
+    }
+    let words = group.each_ref().map(|slot| slot.load(Ordering::Relaxed));
     let Some(template) = napot_template(&words)
     else
     {
         return;
     };
-    for slot in group.iter_mut()
+    for slot in group
     {
-        let _ = leaf_word(slot).try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        let _ = slot.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
             Some((cur & MEMBER_OWN) | template)
         });
     }
@@ -398,35 +365,35 @@ fn try_promote_napot_64k(l0: &mut [PageTableEntry; 512], virt: u64)
 ///
 /// Runs under `pt_lock`; the slots were empty, so no TLB holds a translation
 /// the write could make stale.
-fn install_napot_group(l0: &mut [PageTableEntry; 512], virt: u64, first_leaf: u64) -> bool
+fn install_napot_group(table: &Table, virt: u64, first_leaf: u64) -> bool
 {
     debug_assert!(
         PageTableEntry(first_leaf)
             .phys_addr()
             .is_multiple_of(NAPOT_64K_BYTES)
     );
-    let Some(group) = napot_group(l0, virt)
+    let Some(group) = napot_group(table, virt)
     else
     {
         return false;
     };
     if group
-        .iter_mut()
-        .any(|slot| leaf_word(slot).load(Ordering::Relaxed) & VALID != 0)
+        .iter()
+        .any(|slot| slot.load(Ordering::Relaxed) & VALID != 0)
     {
         return false;
     }
     // Page `i` of the group: `ppn[3:0]` of the aligned first frame is zero,
     // so adding `i` there sets it to `i`.
-    for (i, slot) in (0u64..).zip(group.iter_mut())
+    for (i, slot) in (0u64..).zip(group)
     {
-        leaf_word(slot).store(first_leaf | i.wrapping_shl(10), Ordering::Relaxed);
+        slot.store(first_leaf | i.wrapping_shl(10), Ordering::Relaxed);
     }
     core::sync::atomic::fence(Ordering::Release);
-    for (i, slot) in (0u64..).zip(group.iter_mut())
+    for (i, slot) in (0u64..).zip(group)
     {
         // `ppn[3:0]` from `i` to the size encoding, and N set.
-        leaf_word(slot).fetch_xor(
+        slot.fetch_xor(
             NAPOT | (i.wrapping_shl(10) ^ NAPOT_64K_PPN),
             Ordering::Relaxed,
         );
@@ -446,29 +413,25 @@ fn install_napot_group(l0: &mut [PageTableEntry; 512], virt: u64, first_leaf: u6
 /// writer must demote before a slot of the group diverges; both invariants
 /// are in [memory-internals.md](../../../docs/memory-internals.md) § NAPOT
 /// Contiguity (RISC-V).
-fn demote_napot_64k(l0: &mut [PageTableEntry; 512], virt: u64)
+fn demote_napot_64k(table: &Table, virt: u64)
 {
-    let Some(group) = napot_group(l0, virt)
+    let Some(group) = napot_group(table, virt)
     else
     {
         return;
     };
-    let Some(first) = group.first_mut()
-    else
-    {
-        return;
-    };
-    let member = leaf_word(first).load(Ordering::Relaxed);
+    let [first, ..] = group;
+    let member = first.load(Ordering::Relaxed);
     if member & NAPOT == 0
     {
         return;
     }
     let attrs = member & !PPN_MASK & !NAPOT & !MEMBER_OWN;
     let base_pa = PageTableEntry(member).phys_addr() & !0xF000;
-    for (slot, pa) in group.iter_mut().zip((base_pa..).step_by(4096))
+    for (slot, pa) in group.iter().zip((base_pa..).step_by(4096))
     {
         let page = attrs | ((pa >> 2) & PPN_MASK);
-        let _ = leaf_word(slot).try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        let _ = slot.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
             Some((cur & MEMBER_OWN) | page)
         });
     }
@@ -476,24 +439,28 @@ fn demote_napot_64k(l0: &mut [PageTableEntry; 512], virt: u64)
     // another alias any more (a Svadu update of a word that changed walks
     // again); under `pt_lock` only A and D change meanwhile, so OR-ing them
     // in keeps every other bit.
-    let group_bits = group.iter_mut().fold(0, |bits, slot| {
-        bits | (leaf_word(slot).load(Ordering::Relaxed) & MEMBER_OWN)
+    let group_bits = group.iter().fold(0, |bits, slot| {
+        bits | (slot.load(Ordering::Relaxed) & MEMBER_OWN)
     });
-    for slot in group.iter_mut()
+    for slot in group
     {
-        leaf_word(slot).fetch_or(group_bits, Ordering::Relaxed);
+        slot.fetch_or(group_bits, Ordering::Relaxed);
     }
 }
 
 /// Whether any member of the NAPOT group holding `virt`'s leaf has its A
 /// bit set: the accessed state of each page of the group, since a hart may
 /// set A on any alias of the page it accessed.
-fn napot_group_accessed(l0: &mut [PageTableEntry; 512], virt: u64) -> bool
+fn napot_group_accessed(table: &Table, virt: u64) -> bool
 {
-    napot_group(l0, virt).is_some_and(|group| {
+    // Every member is read whatever the others hold: a group no member of which
+    // was accessed, the one a harvest walks most, then costs no branch a member.
+    napot_group(table, virt).is_some_and(|group| {
         group
-            .iter_mut()
-            .any(|slot| leaf_word(slot).load(Ordering::Relaxed) & ACCESSED != 0)
+            .iter()
+            .fold(0, |bits, slot| bits | slot.load(Ordering::Relaxed))
+            & ACCESSED
+            != 0
     })
 }
 
@@ -502,17 +469,17 @@ fn napot_group_accessed(l0: &mut [PageTableEntry; 512], virt: u64) -> bool
 /// loop that skips a slot no longer an alias of the group (its word differs
 /// from `member` outside [`MEMBER_OWN`], since a writer under `pt_lock`
 /// demoted or replaced it meanwhile) and a slot that already holds `bits`.
-fn napot_set_bits(l0: &mut [PageTableEntry; 512], virt: u64, member: u64, bits: u64)
+fn napot_set_bits(table: &Table, virt: u64, member: u64, bits: u64)
 {
-    let Some(group) = napot_group(l0, virt)
+    let Some(group) = napot_group(table, virt)
     else
     {
         return;
     };
     let alias = member & !MEMBER_OWN;
-    for slot in group.iter_mut()
+    for slot in group
     {
-        let _ = leaf_word(slot).try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        let _ = slot.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
             (cur & !MEMBER_OWN == alias && cur & bits != bits).then_some(cur | bits)
         });
     }
@@ -521,38 +488,14 @@ fn napot_set_bits(l0: &mut [PageTableEntry; 512], virt: u64, member: u64, bits: 
 /// Bytes a NAPOT group maps.
 const NAPOT_64K_BYTES: u64 = (NAPOT_64K_PAGES as u64) * 4096;
 
-/// Whether a harvest of `[virt_base, virt_end)` may clear the members of the
-/// 64 KiB group holding page `va`: the group lies wholly in the span, and
-/// `reported` names every page of it. A hart may record an access to one page
-/// of a group on another alias, so a group is cleared whole or not at all.
-fn napot_group_clearable(
-    va: u64,
-    virt_base: u64,
-    virt_end: u64,
-    reported: &impl Fn(u64) -> bool,
-) -> bool
+/// The aligned 16-slot NAPOT group of the leaf table `table` that holds
+/// `virt`'s leaf. A table is 32 whole groups and a leaf index is below 512, so
+/// this is never `None`.
+#[inline]
+fn napot_group(table: &Table, virt: u64) -> Option<&[AtomicU64; NAPOT_64K_PAGES]>
 {
-    let start = va & !(NAPOT_64K_BYTES - 1);
-    let end = start.saturating_add(NAPOT_64K_BYTES);
-    start >= virt_base && end <= virt_end && (start..end).step_by(4096).all(reported)
-}
-
-/// The aligned 16-slot NAPOT group of `l0` that holds `virt`'s leaf. A table is
-/// 32 whole groups and a leaf index is below 512, so the `None` arm is never
-/// taken.
-fn napot_group(
-    l0: &mut [PageTableEntry; 512],
-    virt: u64,
-) -> Option<&mut [PageTableEntry; NAPOT_64K_PAGES]>
-{
-    let (groups, _) = l0.as_chunks_mut::<NAPOT_64K_PAGES>();
-    groups.get_mut(vpn_index(0, virt) / NAPOT_64K_PAGES)
-}
-
-/// Whether `virt`'s leaf in `l0` is a member of a NAPOT group.
-fn is_napot(l0: &[PageTableEntry; 512], virt: u64) -> bool
-{
-    entry(l0, 0, virt).is_some_and(|e| e.0 & NAPOT != 0)
+    let (groups, _) = table.slots().as_chunks::<NAPOT_64K_PAGES>();
+    groups.get(table_index(0, virt) / NAPOT_64K_PAGES)
 }
 
 // ── Large user leaves ─────────────────────────────────────────────────────────
@@ -562,296 +505,239 @@ fn is_napot(l0: &[PageTableEntry; 512], virt: u64) -> bool
 // leaves. Promotion, demotion and their invariants are in
 // core/kernel/docs/memory-internals.md § Large Leaves.
 
-/// Pages one megapage maps: a whole leaf table's worth.
-const LARGE_LEAF_PAGES: usize = 512;
-/// Bytes one megapage maps.
-const LARGE_LEAF_BYTES: u64 = 0x20_0000;
-/// The NAPOT size field, `ppn[3:0]`, in PTE bit position.
-const NAPOT_PPN_FIELD: u64 = 0xF << 10;
+// ── Entry format ──────────────────────────────────────────────────────────────
 
-/// Whether `e`, a level-1 entry, is a user megapage: valid, with U and one
-/// of R, W and X set. The user mapping path makes no other leaf above level 0.
-fn is_user_large_leaf(e: PageTableEntry) -> bool
+/// The RISC-V entry format (core/kernel/docs/arch-interface.md § `paging`). The
+/// groups are the 64 KiB NAPOT groups above.
+pub struct Entries;
+
+/// The PPN field that names `phys`.
+#[inline]
+const fn ppn(phys: u64) -> u64
 {
-    e.0 & (VALID | USER) == VALID | USER && e.0 & LEAF_BITS != 0
+    (phys >> 2) & PPN_MASK
 }
 
-/// The user megapage that stands for the 512 4 KiB leaf words of a window,
-/// `word(i)` being slot `i`'s, or `None` when they are not one translation:
-/// each a valid user leaf of the PMA memory type (PBMT clear, write-back),
-/// with the same bits outside the PPN, [`MEMBER_OWN`] and N, a NAPOT member
-/// carrying the 64 KiB size encoding, and frames ([`leaf_phys`]) contiguous
-/// from a 2 MiB-aligned base. The leaf holds the A and D any word holds.
-fn large_leaf_of(mut word: impl FnMut(usize) -> u64) -> Option<u64>
+/// The word of a member of the 64 KiB NAPOT group that holds the frame `phys`,
+/// with the bits `attrs`: the same word for every page of the group.
+#[inline]
+const fn napot_member(attrs: u64, phys: u64) -> u64
 {
-    let first = word(0);
-    if first & (VALID | USER) != VALID | USER || first & LEAF_BITS == 0 || first & PBMT_MASK != 0
-    {
-        return None;
-    }
-    let base = leaf_phys(PageTableEntry(first), 0);
-    if base & (LARGE_LEAF_BYTES - 1) != 0
-    {
-        return None;
-    }
-    let attrs = first & !PPN_MASK & !MEMBER_OWN & !NAPOT;
-    let mut own = 0;
-    let pages = (0u64..).step_by(4096).zip((base..).step_by(4096));
-    for (i, (offset, pa)) in (0..LARGE_LEAF_PAGES).zip(pages)
-    {
-        let e = word(i);
-        let encoded = e & NAPOT == 0 || e & NAPOT_PPN_FIELD == NAPOT_64K_PPN;
-        if e & !PPN_MASK & !MEMBER_OWN & !NAPOT != attrs
-            || !encoded
-            || leaf_phys(PageTableEntry(e), offset) != pa
-        {
-            return None;
-        }
-        own |= e;
-    }
-    Some(attrs | (own & MEMBER_OWN) | ((base >> 2) & PPN_MASK))
+    attrs | NAPOT | ppn(phys & !(NAPOT_64K_BYTES - 1)) | NAPOT_64K_PPN
 }
 
-/// The frame the megapage `leaf` maps at `va`, an address of its window.
-fn large_leaf_frame(leaf: u64, va: u64) -> u64
+impl EntryFormat for Entries
 {
-    PageTableEntry(leaf).phys_addr() | (va & (LARGE_LEAF_BYTES - 1) & !0xFFF)
-}
+    const ACCESSED: u64 = ACCESSED;
+    const OWN: u64 = MEMBER_OWN;
+    const POOLED: u64 = POOLED_TABLE;
+    const GROUP_PAGES: usize = NAPOT_64K_PAGES;
 
-/// The 4 KiB leaf the user megapage `leaf` stands for at `va`, an address of
-/// its window: the leaf's bits at [`large_leaf_frame`]. Every reader that
-/// reports a page of a megapage reports this word, so it sees the leaf the
-/// page would have without the promotion.
-fn large_leaf_member(leaf: u64, va: u64) -> u64
-{
-    (leaf & !PPN_MASK) | ((large_leaf_frame(leaf, va) >> 2) & PPN_MASK)
-}
-
-/// The NAPOT member a demotion of the user megapage `leaf` writes at `va`,
-/// an address of its window: the 64 KiB group holding the page, as
-/// [`install_napot_group`] makes one, with the leaf's A and D. Every group of
-/// a megapage is eligible for NAPOT ([`napot_template`]), so the demoted
-/// table holds what the map path would have left.
-fn large_leaf_napot_member(leaf: u64, va: u64) -> u64
-{
-    let group = large_leaf_frame(leaf, va) & !(NAPOT_64K_BYTES - 1);
-    (leaf & !PPN_MASK) | NAPOT | ((group >> 2) & PPN_MASK) | NAPOT_64K_PPN
-}
-
-// ── Table frame access ────────────────────────────────────────────────────────
-
-/// Reinterpret a 4 KiB pool frame as an array of 512 PTEs.
-///
-/// # Safety
-/// `frame_va` must be the virtual address of a valid, writable, 4 KiB-aligned
-/// pool frame. No other mutable reference to the same frame may exist.
-unsafe fn table_at(frame_va: u64) -> &'static mut [PageTableEntry; 512]
-{
-    // SAFETY: frame_va is a valid direct-map VA; caller guarantees page table frame
-    // is allocated, writable, 4 KiB-aligned, and exclusively owned.
-    unsafe { &mut *(frame_va as *mut [PageTableEntry; 512]) }
-}
-
-/// The entry of `table` that `va` selects at `level`. `vpn_index` keeps nine
-/// VA bits, so every index it returns names one of the 512 entries and the
-/// `None` arm, which each caller sends down its own error or early return, is
-/// never taken.
-fn entry_mut(
-    table: &mut [PageTableEntry; 512],
-    level: usize,
-    va: u64,
-) -> Option<&mut PageTableEntry>
-{
-    table.get_mut(vpn_index(level, va))
-}
-
-/// The value of the entry of `table` that `va` selects at `level`
-/// ([`entry_mut`]).
-fn entry(table: &[PageTableEntry; 512], level: usize, va: u64) -> Option<PageTableEntry>
-{
-    table.get(vpn_index(level, va)).copied()
-}
-
-/// Read entry `index` of the 512-entry table at `table_va` without forming a
-/// reference to the table.
-///
-/// # Safety
-/// `table_va` must address a readable, 8-byte-aligned 512-entry table and
-/// `index` must be below 512.
-unsafe fn read_entry(table_va: u64, index: usize) -> PageTableEntry
-{
-    debug_assert!(index < 512);
-    // SAFETY: index is below 512, so the entry lies inside the table (caller contract).
-    let entry = unsafe { (table_va as *const PageTableEntry).add(index) };
-    // SAFETY: per the caller contract the table is readable and aligned.
-    unsafe { entry.read() }
-}
-
-// ── Level descent ─────────────────────────────────────────────────────────────
-
-/// Level of the root table under the active mode: 4 (Sv57), 3 (Sv48) or 2 (Sv39).
-pub fn root_level() -> usize
-{
     // A mode has three to five levels, so the subtraction never saturates.
-    paging_mode().levels().saturating_sub(1)
-}
-
-/// The levels of `(stop, top]`, from `top` down: the tables a descent from a
-/// table at level `top` to the table at level `stop` reads an entry of.
-fn levels_above(stop: usize, top: usize) -> impl Iterator<Item = usize>
-{
-    (stop..=top).rev().take_while(move |&level| level > stop)
-}
-
-/// Descend from the table at `root_va` to the table at level `stop`,
-/// resolving-or-allocating a child at each level in `(stop, top]` via
-/// `ensure`. `ensure` returns the child table's *virtual* address, so each
-/// caller supplies its own PA→VA translation alongside its allocator.
-///
-/// # Errors
-/// The first error `ensure` returns, and [`PagingError::OutOfFrames`] for an
-/// entry [`entry_mut`] does not find.
-///
-/// # Safety
-/// `root_va` must be the VA of a valid, exclusively-owned table frame at
-/// level `top`, and `ensure` must return the VA of a valid, exclusively-owned
-/// table frame for every entry it is handed.
-#[expect(
-    clippy::inline_always,
-    reason = "each walk instance has one caller, which the per-page map and protect inline at \
-              both their callers; out of line, every map pays a call for the walk"
-)]
-#[inline(always)]
-unsafe fn descend_alloc(
-    root_va: u64,
-    virt: u64,
-    top: usize,
-    stop: usize,
-    mut ensure: impl FnMut(&mut PageTableEntry) -> Result<u64, PagingError>,
-) -> Result<&'static mut [PageTableEntry; 512], PagingError>
-{
-    // SAFETY: root_va is a valid exclusively-owned table frame (caller contract).
-    let mut table = unsafe { table_at(root_va) };
-    for level in levels_above(stop, top)
+    #[inline]
+    fn root_level() -> usize
     {
-        let child_va = ensure(entry_mut(table, level, virt).ok_or(PagingError::OutOfFrames)?)?;
-        // SAFETY: ensure returned the VA of a valid exclusively-owned table frame.
-        table = unsafe { table_at(child_va) };
+        paging_mode().levels().saturating_sub(1)
     }
-    Ok(table)
-}
 
-/// Walk existing tables from `root_va` down to level `stop`, translating
-/// child physical addresses through `to_virt`. Returns `None` when any entry
-/// on the path is absent or is a large leaf (R/W/X set above `stop`) — a
-/// leaf's PPN points at data, not a child table, and must not be descended.
-///
-/// # Safety
-/// `root_va` must be the VA of a valid table frame at level `top` whose
-/// reachable child frames are all live; `to_virt` must map their physical
-/// addresses to valid VAs.
-#[cfg(not(test))]
-unsafe fn descend_existing(
-    root_va: u64,
-    virt: u64,
-    top: usize,
-    stop: usize,
-    to_virt: impl Fn(u64) -> u64,
-) -> Option<&'static mut [PageTableEntry; 512]>
-{
-    // SAFETY: root_va is a valid table frame (caller contract).
-    let mut table = unsafe { table_at(root_va) };
-    for level in levels_above(stop, top)
+    fn user_half_end() -> u64
     {
-        let e = entry(table, level, virt)?;
-        if !e.is_present() || e.0 & LEAF_BITS != 0
+        user_va_top()
+    }
+
+    #[inline]
+    fn is_present(word: u64) -> bool
+    {
+        word & VALID != 0
+    }
+
+    // An entry above level 0 with R, W and X clear names a table.
+    #[inline]
+    fn directory(word: u64, _level: usize) -> Directory
+    {
+        if word & VALID == 0
         {
-            return None;
+            Directory::Absent
         }
-        // SAFETY: present non-leaf entry points at a live child table frame.
-        table = unsafe { table_at(to_virt(e.phys_addr())) };
-    }
-    Some(table)
-}
-
-// ── Mapping functions ─────────────────────────────────────────────────────────
-
-/// Map VA `virt` → PA `phys` as a 4 KiB page with `flags`.
-///
-/// # Errors
-/// `PagingError::OutOfFrames` if the pool cannot supply an intermediate frame.
-pub fn map_page(
-    root_va: u64,
-    virt: u64,
-    phys: u64,
-    flags: PageFlags,
-    pool: &mut PoolState,
-) -> Result<(), PagingError>
-{
-    // SAFETY: root_va is the VA of a valid root frame allocated from pool;
-    // walk_or_alloc yields pool frames whose VAs pool.phys_to_virt resolves.
-    let l0 = unsafe {
-        descend_alloc(root_va, virt, root_level(), 0, |e| {
-            walk_or_alloc(e, pool).map(|pa| pool.phys_to_virt(pa))
-        })?
-    };
-    *entry_mut(l0, 0, virt).ok_or(PagingError::OutOfFrames)? =
-        PageTableEntry::new_page(phys, flags);
-    Ok(())
-}
-
-/// Map VA `virt` → PA `phys` as a 2 MiB megapage with `flags`.
-///
-/// Installs a leaf entry at level 1; no leaf-level table is allocated.
-///
-/// # Errors
-/// `PagingError::OutOfFrames` if the pool cannot supply an intermediate frame.
-pub fn map_large_page(
-    root_va: u64,
-    virt: u64,
-    phys: u64,
-    flags: PageFlags,
-    pool: &mut PoolState,
-) -> Result<(), PagingError>
-{
-    // SAFETY: root_va is the VA of a valid root frame allocated from pool;
-    // walk_or_alloc yields pool frames whose VAs pool.phys_to_virt resolves.
-    let l1 = unsafe {
-        descend_alloc(root_va, virt, root_level(), 1, |e| {
-            walk_or_alloc(e, pool).map(|pa| pool.phys_to_virt(pa))
-        })?
-    };
-    *entry_mut(l1, 1, virt).ok_or(PagingError::OutOfFrames)? =
-        PageTableEntry::new_large_page(phys, flags);
-    Ok(())
-}
-
-/// Return the child table physical address from `entry`, allocating and
-/// zeroing a new pool frame when the entry is not present.
-#[expect(
-    clippy::similar_names,
-    reason = "frame_va and frame_pa are a VA/PA pair — the similarity is intentional"
-)]
-fn walk_or_alloc(entry: &mut PageTableEntry, pool: &mut PoolState) -> Result<u64, PagingError>
-{
-    if entry.is_present()
-    {
-        Ok(entry.phys_addr())
-    }
-    else
-    {
-        let (frame_va, frame_pa) = pool.alloc_frame()?;
-        // SAFETY: frame_va is a freshly allocated, exclusively-owned pool frame;
-        // write_bytes zeroes exactly one 4 KiB page.
-        unsafe {
-            core::ptr::write_bytes(frame_va as *mut u8, 0, 4096);
+        else if word & LEAF_BITS == 0
+        {
+            Directory::Table(Self::phys(word))
         }
-        *entry = PageTableEntry::new_table(frame_pa);
-        Ok(frame_pa)
+        else
+        {
+            Directory::Leaf
+        }
+    }
+
+    #[inline]
+    fn phys(word: u64) -> u64
+    {
+        PageTableEntry(word).phys_addr()
+    }
+
+    fn table(phys: u64) -> u64
+    {
+        PageTableEntry::new_table(phys).0
+    }
+
+    // A, D and U are reserved in a non-leaf entry, so it carries none.
+    fn user_table(phys: u64) -> u64
+    {
+        Self::table(phys)
+    }
+
+    fn page(phys: u64, flags: PageFlags) -> u64
+    {
+        PageTableEntry::new_page(phys, flags).0
+    }
+
+    fn large_page(phys: u64, flags: PageFlags) -> u64
+    {
+        PageTableEntry::new_large_page(phys, flags).0
+    }
+
+    #[inline]
+    fn user_page(phys: u64, flags: PageFlags, grant: LeafGrant) -> u64
+    {
+        PageTableEntry::new_page(phys, flags).0 | USER | super::encoding::grant_bits(grant)
+    }
+
+    #[inline]
+    fn protected(prior: u64, flags: PageFlags) -> Result<u64, PagingError>
+    {
+        let new = PageTableEntry::new_page(Self::phys(prior), flags).0 | USER;
+        super::encoding::protected_leaf(prior, new)
+    }
+
+    // Each access class checks its own bit: R (load), W (store), X (fetch).
+    #[inline]
+    fn allows_all_of(new: u64, prior: u64) -> bool
+    {
+        prior & LEAF_BITS & !new == 0
+    }
+
+    // A valid user leaf of the PMA memory type (PBMT clear, write-back).
+    fn window_attrs(first: u64) -> Option<u64>
+    {
+        (first & (VALID | USER | PBMT_MASK) == VALID | USER && first & LEAF_BITS != 0)
+            .then_some(first & !PPN_MASK & !MEMBER_OWN & !NAPOT)
+    }
+
+    // A NAPOT member stands for its own page of the 64 KiB group that holds
+    // `phys`; one of another size stands for no page here.
+    #[inline]
+    fn maps_alike(word: u64, attrs: u64, phys: u64) -> bool
+    {
+        let leaf = if word & NAPOT == 0
+        {
+            attrs | ppn(phys)
+        }
+        else
+        {
+            napot_member(attrs, phys)
+        };
+        word & !MEMBER_OWN == leaf
+    }
+
+    fn large_leaf(attrs: u64, phys: u64) -> u64
+    {
+        attrs | ppn(phys)
+    }
+
+    #[inline]
+    fn own_bits(_leaf: u64, bits: u64) -> u64
+    {
+        bits & MEMBER_OWN
+    }
+
+    #[inline]
+    fn is_user_large_leaf(word: u64) -> bool
+    {
+        word & (VALID | USER) == VALID | USER && word & LEAF_BITS != 0
+    }
+
+    #[inline]
+    fn large_leaf_frame(leaf: u64, va: u64) -> u64
+    {
+        Self::phys(leaf) | (va & (LARGE_PAGE_SIZE - 1) & !0xFFF)
+    }
+
+    #[inline]
+    fn large_leaf_member(leaf: u64, va: u64) -> u64
+    {
+        (leaf & !PPN_MASK) | ppn(Self::large_leaf_frame(leaf, va))
+    }
+
+    // Every group of a megapage is eligible for NAPOT ([`napot_template`]), so
+    // the demoted table holds what the map path would have left.
+    #[inline]
+    fn demoted_member(leaf: u64, va: u64) -> u64
+    {
+        napot_member(leaf & !PPN_MASK, Self::large_leaf_frame(leaf, va))
+    }
+
+    // A member repurposes `ppn[3:0]` as the size encoding, so PA bits \[15:12\]
+    // come from the VA instead.
+    #[inline]
+    fn frame(word: u64, va: u64) -> u64
+    {
+        let phys = Self::phys(word);
+        if word & NAPOT == 0
+        {
+            phys
+        }
+        else
+        {
+            (phys & !0xF000) | (va & 0xF000)
+        }
+    }
+
+    #[inline]
+    fn is_grouped(word: u64) -> bool
+    {
+        word & NAPOT != 0
+    }
+
+    fn part_group(table: &Table, va: u64)
+    {
+        demote_napot_64k(table, va);
+    }
+
+    #[inline]
+    fn join_group(table: &Table, va: u64, phys: u64)
+    {
+        if napot_congruent(va, phys)
+        {
+            try_promote_napot_64k(table, va);
+        }
+    }
+
+    fn install_group(table: &Table, va: u64, first: u64) -> bool
+    {
+        install_napot_group(table, va, first)
+    }
+
+    #[inline]
+    fn is_accessed(table: &Table, va: u64, word: u64) -> bool
+    {
+        // One test decides a present leaf that is not a NAPOT member.
+        match word & (VALID | ACCESSED | NAPOT)
+        {
+            w if w == VALID | ACCESSED => true,
+            w if w & (VALID | NAPOT) == VALID | NAPOT =>
+            {
+                w & ACCESSED != 0 || napot_group_accessed(table, va)
+            }
+            _ => false,
+        }
     }
 }
 
 // ── Hardware operations ───────────────────────────────────────────────────────
+
+// The host tests' machine stands in for it.
+#[cfg(test)]
+pub use crate::host::arch::write_satp_no_fence;
 
 /// Write `satp` to point at `root_phys` without executing `sfence.vma`.
 ///
@@ -1074,408 +960,6 @@ pub unsafe fn read_root_phys() -> u64
     (satp & 0x0000_0FFF_FFFF_FFFF) << 12
 }
 
-/// Map a single 4 KiB user page `virt` → `phys` in the page table rooted at
-/// `root_virt`, allocating missing intermediate frames from the kernel PT
-/// pool.
-///
-/// Sets U (user) bit so userspace can access the mapping, and records `grant`
-/// in the leaf's RSW bits.
-///
-/// # Errors
-/// Returns `Err(())` if the pool is exhausted.
-///
-/// # Safety
-/// `root_virt` must be the direct-map virtual address of a valid 4 KiB user
-/// root frame. `virt` must be in the lower (user) half. `phys` must be 4 KiB-aligned.
-#[cfg(not(test))]
-pub unsafe fn map_user_page(
-    root_virt: u64,
-    virt: u64,
-    phys: u64,
-    flags: crate::mm::paging::PageFlags,
-    grant: LeafGrant,
-) -> Result<crate::mm::paging::MapOutcome, ()>
-{
-    use crate::mm::paging::phys_to_virt;
-
-    let top = root_level();
-    // The user_va_top gate in the syscall layer keeps user VAs out of the
-    // kernel half; a root index >= 256 here would clobber shared kernel-half
-    // entries.
-    debug_assert!(vpn_index(top, virt) < 256);
-    // SAFETY: root_virt is the direct-map VA of a valid user root PT (caller
-    // contract); rv_walk_or_alloc yields live PT frames resolvable via
-    // phys_to_virt.
-    let l0 = unsafe {
-        descend_alloc(root_virt, virt, top, 0, |e| {
-            rv_walk_or_alloc(e).map(phys_to_virt)
-        })
-    }
-    .map_err(drop)?;
-    install_user_leaf(l0, virt, phys, flags, grant).ok_or(())
-}
-
-/// Shared leaf-install tail of [`map_user_page`] / [`map_user_page_pooled`]:
-/// demote any NAPOT group the slot belongs to (so the prior PTE read for
-/// classification is always a plain per-page leaf), install the new leaf
-/// with the U bit and the RSW bits of `grant`, classify the rewrite, and
-/// promote the containing group when its 16 leaves are eligible
-/// ([`try_promote_napot_64k`]), whatever their memory type. `None`,
-/// installing nothing, when [`entry_mut`] finds no slot.
-#[cfg(not(test))]
-fn install_user_leaf(
-    l0: &mut [PageTableEntry; 512],
-    virt: u64,
-    phys: u64,
-    flags: crate::mm::paging::PageFlags,
-    grant: LeafGrant,
-) -> Option<crate::mm::paging::MapOutcome>
-{
-    if is_napot(l0, virt)
-    {
-        demote_napot_64k(l0, virt);
-    }
-    let mut pte = PageTableEntry::new_page(phys, flags);
-    pte.0 |= USER | super::encoding::grant_bits(grant);
-    let slot = entry_mut(l0, 0, virt)?;
-    let prior = slot.0;
-    *slot = pte;
-    let outcome = classify_user_map(prior, pte.0);
-    if napot_congruent(virt, phys)
-    {
-        try_promote_napot_64k(l0, virt);
-    }
-    Some(outcome)
-}
-
-/// Walk an existing page table entry or allocate a new child frame
-/// from the kernel PT pool (`crate::mm::kernel_pt_pool`). A megapage is
-/// refused with [`PagingError::OutOfFrames`]: only a window whose leaf table
-/// came from the space's own pool is promoted, and this path has no pool to
-/// demote from.
-#[cfg(not(test))]
-fn rv_walk_or_alloc(entry: &mut PageTableEntry) -> Result<u64, PagingError>
-{
-    if entry.is_present()
-    {
-        if entry.0 & LEAF_BITS != 0
-        {
-            return Err(PagingError::OutOfFrames);
-        }
-        return Ok(entry.phys_addr());
-    }
-
-    // Pool returns zero-filled pages; no further write_bytes needed.
-    let frame_pa = crate::mm::kernel_pt_pool::alloc_pt_page().ok_or(PagingError::OutOfFrames)?;
-
-    *entry = PageTableEntry::new_table(frame_pa);
-    Ok(frame_pa)
-}
-
-/// Map a single 4 KiB user page, drawing intermediate page-table frames from
-/// an `AddressSpaceObject`'s growth pool instead of the kernel page-table
-/// pool. The leaf records `grant` in its RSW bits. A megapage that maps
-/// `virt` is demoted first ([`demote_large_leaf`]), so the rewrite and its
-/// classification see the 4 KiB leaf the page has.
-///
-/// # Safety
-/// Same contract as [`map_user_page`], with the address space's `pt_lock`
-/// held. `aso` must be the wrapper paired with the page table at
-/// `root_virt`.
-#[cfg(not(test))]
-// Inlined into both its callers, a one-page SYS_MEM_MAP's map and each page of
-// a longer one's piece: out of line, every map pays a call and its flags, grant
-// and outcome through memory.
-#[inline(always)]
-pub unsafe fn map_user_page_pooled(
-    root_virt: u64,
-    virt: u64,
-    phys: u64,
-    flags: crate::mm::paging::PageFlags,
-    grant: LeafGrant,
-    aso: &crate::cap::object::AddressSpaceObject,
-) -> Result<crate::mm::paging::MapOutcome, ()>
-{
-    use crate::mm::paging::phys_to_virt;
-
-    let top = root_level();
-    // Same kernel-half guard as map_user_page.
-    debug_assert!(vpn_index(top, virt) < 256);
-    // SAFETY: root_virt is the direct-map VA of a valid user root PT (caller
-    // contract); rv_walk_or_alloc_pooled yields live PT frames resolvable via
-    // phys_to_virt.
-    let l0 = unsafe {
-        descend_alloc(root_virt, virt, top, 0, |e| {
-            rv_walk_or_alloc_pooled(e, aso).map(phys_to_virt)
-        })
-    }
-    .map_err(drop)?;
-
-    install_user_leaf(l0, virt, phys, flags, grant).ok_or(())
-}
-
-/// Pages one [`map_user_group_pooled`] call maps: one 64 KiB Svnapot group.
-pub const USER_MAP_GROUP_PAGES: usize = NAPOT_64K_PAGES;
-
-/// Map the [`USER_MAP_GROUP_PAGES`] pages from the 64 KiB-aligned `virt` to
-/// the contiguous frames from the 64 KiB-aligned `phys`, all with `flags`,
-/// as one NAPOT group, in one descent that draws intermediate page-table
-/// frames from `aso`'s pool: `true` once mapped, `false`, with no leaf
-/// written, when a page of the window is already mapped or no page-table
-/// frame is left ([`install_napot_group`]). The leaves record `grant`.
-///
-/// # Safety
-/// As [`map_user_page_pooled`], with `pt_lock` held; `virt` and `phys`
-/// are 64 KiB-aligned.
-#[cfg(not(test))]
-pub unsafe fn map_user_group_pooled(
-    root_virt: u64,
-    virt: u64,
-    phys: u64,
-    flags: crate::mm::paging::PageFlags,
-    grant: LeafGrant,
-    aso: &crate::cap::object::AddressSpaceObject,
-) -> bool
-{
-    use crate::mm::paging::phys_to_virt;
-
-    debug_assert!((virt | phys).is_multiple_of(NAPOT_64K_BYTES));
-    let top = root_level();
-    // Same kernel-half guard as map_user_page.
-    debug_assert!(vpn_index(top, virt) < 256);
-    // SAFETY: as in map_user_page_pooled.
-    let Ok(l0) = (unsafe {
-        descend_alloc(root_virt, virt, top, 0, |e| {
-            rv_walk_or_alloc_pooled(e, aso).map(phys_to_virt)
-        })
-    })
-    else
-    {
-        return false;
-    };
-    let mut leaf = PageTableEntry::new_page(phys, flags);
-    leaf.0 |= USER | super::encoding::grant_bits(grant);
-    install_napot_group(l0, virt, leaf.0)
-}
-
-/// Pooled equivalent of [`rv_walk_or_alloc`]: pulls a freshly-zeroed PT
-/// frame from the AS's growth pool when an entry is absent, and demotes a
-/// user megapage to the table of its 4 KiB leaves ([`demote_large_leaf`]),
-/// the only leaf above level 0 the user path makes. Runs under `pt_lock`
-/// ([`map_user_page_pooled`]'s contract).
-#[cfg(not(test))]
-fn rv_walk_or_alloc_pooled(
-    entry: &mut PageTableEntry,
-    aso: &crate::cap::object::AddressSpaceObject,
-) -> Result<u64, PagingError>
-{
-    if entry.is_present()
-    {
-        if entry.0 & LEAF_BITS == 0
-        {
-            return Ok(entry.phys_addr());
-        }
-        // SAFETY: pt_lock is held (map_user_page_pooled's contract); the entry
-        // is a level-1 entry of aso's table holding a user megapage.
-        return unsafe { demote_large_leaf(entry, aso) }.ok_or(PagingError::OutOfFrames);
-    }
-
-    let frame_pa = aso.alloc_pt_page().ok_or(PagingError::OutOfFrames)?;
-    let mut table_pte = PageTableEntry::new_table(frame_pa);
-    table_pte.0 |= POOLED_TABLE;
-    *entry = table_pte;
-    Ok(frame_pa)
-}
-
-/// Replace the user megapage in the level-1 entry `slot` with a table of the
-/// 512 4 KiB leaves it stands for, as 32 NAPOT groups
-/// ([`large_leaf_napot_member`]), and return that table's physical address;
-/// `None`, changing nothing, when no frame is to be had.
-///
-/// The table is built in a frame of `aso`'s demotion stack, which holds one
-/// for each megapage, so a demotion does not allocate; an empty stack, which
-/// that invariant excludes, falls back to the growth pool. The entries are
-/// written before the one swap that links them, so every page of the window
-/// stays mapped throughout. The swap returns the leaf with the A and D a hart
-/// or the fault path set since it was read, and those are added to every
-/// entry. No fence: a hart may still cache the megapage, which maps each page
-/// as its entry now does, and the change that follows the demotion fences its
-/// own page, which drops any cached translation of that page, the megapage's
-/// included (RISC-V Privileged Spec § 10.2.1, `SFENCE.VMA` with `rs1` set).
-///
-/// # Safety
-/// The caller holds the address space's `pt_lock`; `slot` is a level-1
-/// entry of the page table `aso` wraps and holds a user megapage
-/// ([`is_user_large_leaf`]).
-#[cfg(not(test))]
-unsafe fn demote_large_leaf(
-    slot: &mut PageTableEntry,
-    aso: &crate::cap::object::AddressSpaceObject,
-) -> Option<u64>
-{
-    use crate::mm::paging::phys_to_virt;
-
-    debug_assert!(is_user_large_leaf(*slot));
-    // SAFETY: pt_lock is held (caller's contract).
-    let popped = unsafe { aso.pop_demotion_table() };
-    debug_assert!(popped.is_some(), "a megapage without its demotion frame");
-    let table_pa = popped.or_else(|| aso.alloc_pt_page())?;
-    // SAFETY: the frame is this space's, off every list, and no entry names
-    // it, so this is its only reference; the direct map reaches it.
-    let table = unsafe { table_at(phys_to_virt(table_pa)) };
-    let word = leaf_word(slot);
-    let leaf = word.load(Ordering::Relaxed);
-    for (offset, e) in (0u64..).step_by(4096).zip(table.iter_mut())
-    {
-        *e = PageTableEntry(large_leaf_napot_member(leaf, offset));
-    }
-    // The entries are written before the level-1 entry names the table, so
-    // a walk through the new entry finds them.
-    core::sync::atomic::fence(Ordering::Release);
-    let mut link = PageTableEntry::new_table(table_pa);
-    link.0 |= POOLED_TABLE;
-    let last = word.swap(link.0, Ordering::Relaxed);
-    let late = last & !leaf & MEMBER_OWN;
-    if late != 0
-    {
-        for e in table.iter_mut()
-        {
-            leaf_word(e).fetch_or(late, Ordering::Relaxed);
-        }
-    }
-    Some(table_pa)
-}
-
-/// The level-0 table that holds `virt`'s 4 KiB leaf in the user page table
-/// at `root_virt`, demoting the megapage that maps `virt` first
-/// ([`demote_large_leaf`]); `None` when no table or megapage covers `virt`,
-/// or the demotion finds no frame.
-///
-/// # Safety
-/// `root_virt` must be the direct-map VA of a valid user root frame, `aso`
-/// must wrap that page table, and the caller must hold its `pt_lock`.
-#[cfg(not(test))]
-unsafe fn user_leaf_table(
-    root_virt: u64,
-    virt: u64,
-    aso: &crate::cap::object::AddressSpaceObject,
-) -> Option<&'static mut [PageTableEntry; 512]>
-{
-    use crate::mm::paging::phys_to_virt;
-
-    // SAFETY: root_virt is a valid user root whose reachable child frames are
-    // live PT frames (caller's contract).
-    let l1 = unsafe { descend_existing(root_virt, virt, root_level(), 1, phys_to_virt) }?;
-    let slot = entry_mut(l1, 1, virt)?;
-    let table_pa = if is_user_large_leaf(*slot)
-    {
-        // SAFETY: pt_lock is held and aso wraps this table (caller's
-        // contract); the slot holds a user megapage.
-        unsafe { demote_large_leaf(slot, aso) }?
-    }
-    else if slot.is_present() && slot.0 & LEAF_BITS == 0
-    {
-        slot.phys_addr()
-    }
-    else
-    {
-        return None;
-    };
-    // SAFETY: the entry names a live leaf table, reached through the direct
-    // map.
-    Some(unsafe { table_at(phys_to_virt(table_pa)) })
-}
-
-/// Make the 2 MiB window at `window` of the user page table at `root_virt`
-/// one megapage when its 512 leaves are one translation ([`large_leaf_of`])
-/// and its leaf table came from the space's own pool ([`POOLED_TABLE`]),
-/// returning the replaced table's physical address; `None`, changing
-/// nothing, otherwise. A window filled in VA order, or in reverse, completes at
-/// its last or first slot, so those two are read before the rest.
-///
-/// One store replaces the table pointer with a leaf that maps every page as
-/// the table's entry does, so the window stays mapped throughout. The caller
-/// then fences the space's translations on every hart that runs it with
-/// `rs1 = x0`, which drops the cached non-leaf entries too, and only then
-/// calls [`finish_user_promotion`], all under the same `pt_lock` hold.
-///
-/// # Safety
-/// `root_virt` must be the direct-map VA of a valid user root frame, the
-/// caller must hold the address space's `pt_lock` with preemption disabled,
-/// and `window` must be a 2 MiB-aligned address of the user half.
-#[cfg(not(test))]
-pub unsafe fn promote_user_window(root_virt: u64, window: u64) -> Option<u64>
-{
-    use crate::mm::paging::phys_to_virt;
-
-    debug_assert_eq!(window & (LARGE_LEAF_BYTES - 1), 0);
-    // SAFETY: root_virt is a valid user root whose reachable child frames are
-    // live PT frames (caller's contract).
-    let l1 = unsafe { descend_existing(root_virt, window, root_level(), 1, phys_to_virt) }?;
-    let slot = entry_mut(l1, 1, window)?;
-    let pointer = *slot;
-    if !pointer.is_present() || pointer.0 & LEAF_BITS != 0 || pointer.0 & POOLED_TABLE == 0
-    {
-        return None;
-    }
-    // SAFETY: a present table entry names a live leaf table.
-    let table = unsafe { table_at(phys_to_virt(pointer.phys_addr())) };
-    let ends_valid = [0, LARGE_LEAF_PAGES - 1]
-        .iter()
-        .all(|&i| table.get(i).is_some_and(|e| e.is_present()));
-    if !ends_valid
-    {
-        return None;
-    }
-    let leaf = large_leaf_of(|i| {
-        table
-            .get_mut(i)
-            .map_or(0, |e| leaf_word(e).load(Ordering::Relaxed))
-    })?;
-    leaf_word(slot).store(leaf, Ordering::Relaxed);
-    Some(pointer.phys_addr())
-}
-
-/// Close the promotion of the window at `window` that
-/// [`promote_user_window`] began, once every hart that runs the space has
-/// fenced its translations: add to the megapage the A and D a hart or the
-/// fault path set in the replaced table `old_table` before that fence, then
-/// push `old_table` onto `aso`'s demotion stack. No hart walks the table
-/// after the fence (a lock-free fault-path walk holds off the fence's
-/// acknowledgement until it ends), so its bits are final and its first word
-/// may take the stack's link.
-///
-/// # Safety
-/// As [`promote_user_window`], under the same `pt_lock` hold, after the
-/// fence; `old_table` is what it returned for `window`, and `aso` wraps the
-/// page table.
-#[cfg(not(test))]
-pub unsafe fn finish_user_promotion(
-    root_virt: u64,
-    window: u64,
-    old_table: u64,
-    aso: &crate::cap::object::AddressSpaceObject,
-)
-{
-    use crate::mm::paging::phys_to_virt;
-
-    // SAFETY: the replaced table is a live frame no entry names any more.
-    let table = unsafe { table_at(phys_to_virt(old_table)) };
-    let bits = table
-        .iter_mut()
-        .fold(0, |bits, e| bits | leaf_word(e).load(Ordering::Relaxed));
-    // SAFETY: as for promote_user_window (caller's contract).
-    let l1 = unsafe { descend_existing(root_virt, window, root_level(), 1, phys_to_virt) };
-    if let Some(slot) = l1.and_then(|l1| entry_mut(l1, 1, window))
-        && is_user_large_leaf(*slot)
-    {
-        leaf_word(slot).fetch_or(bits & MEMBER_OWN, Ordering::Relaxed);
-    }
-    // SAFETY: pt_lock is held; the frame came from aso's pool and no hart
-    // walks it any more (caller's contract).
-    unsafe { aso.push_demotion_table(old_table) };
-}
-
 /// Whether a per-VA invalidation ([`flush_page`], [`inval_page`]) also drops the
 /// cached non-leaf entries that name a freed intermediate table. False on
 /// RISC-V: an `sfence.vma`/`sinval.vma` with `rs1 != x0` is only required to
@@ -1630,943 +1114,6 @@ pub unsafe fn inval_batch_end()
     }
 }
 
-/// Remove a single user-space mapping at `virt` from the page table rooted
-/// at `root_virt`.
-///
-/// Walks from the root to the leaf level, demoting a megapage that maps
-/// `virt` first ([`demote_large_leaf`]). If any intermediate level is not
-/// present, returns immediately (nothing to unmap). On reaching the leaf,
-/// zeros the PTE and calls `flush_page`.
-///
-/// # Safety
-/// `root_virt` must be the direct-map virtual address of a valid 4 KiB user
-/// root frame, `aso` must wrap that page table, and the caller must hold its
-/// `pt_lock`. Does not allocate: a demotion takes its frame from `aso`'s
-/// demotion stack.
-#[cfg(not(test))]
-pub unsafe fn unmap_user_page(
-    root_virt: u64,
-    virt: u64,
-    aso: &crate::cap::object::AddressSpaceObject,
-)
-{
-    // SAFETY: the caller's contract.
-    let Some(l0) = (unsafe { user_leaf_table(root_virt, virt, aso) })
-    else
-    {
-        return;
-    };
-    // Demote-first (core/kernel/docs/memory-internals.md § NAPOT Contiguity (RISC-V)).
-    if is_napot(l0, virt)
-    {
-        demote_napot_64k(l0, virt);
-    }
-    if let Some(slot) = entry_mut(l0, 0, virt)
-    {
-        *slot = PageTableEntry(0);
-    }
-
-    // SAFETY: virt may now be unmapped; flush_page is safe for any VA (and
-    // kills any cached 64 KiB entry covering it).
-    unsafe { flush_page(virt) };
-}
-
-/// `true` if no entry in `table` is present (all 512 slots clear).
-#[cfg(not(test))]
-fn table_is_empty(table: &[PageTableEntry; 512]) -> bool
-{
-    table.iter().all(|e| !e.is_present())
-}
-
-/// Unmap every 4 KiB leaf in `[virt_base, virt_base + page_count*4 KiB)` and,
-/// with [`EmptyTables::Reclaim`], reclaim each intermediate table the cleared span leaves
-/// empty back to `aso`'s page-table growth pool. Returns the number of
-/// non-root table frames freed.
-/// Passes the frame of each present leaf it clears to `on_leaf`, in VA order,
-/// after the clear.
-///
-/// Walks from the root to the leaf level over the span, clearing in-range
-/// leaf PTEs and passing over an absent table at any level whole, so an
-/// unmapped stretch costs one entry read per table it would have held. With
-/// [`EmptyTables::Keep`] (`SYS_MEM_UNMAP` with flags 0) every table stays. With
-/// `Reclaim`, a table is freed only when it is fully empty afterwards **and**
-/// its parent entry carries [`POOLED_TABLE`] (the frame came from `aso`'s
-/// pool) — emptiness, not span-containment, is the gate, so a boundary table
-/// shared with a live neighbour (or the guard-page table whose first slot
-/// sits just outside the span) is reclaimed exactly when its last live entry
-/// clears.
-/// With `Reclaim`, a user megapage whose window lies wholly in the span is
-/// cleared whole: its 512 frames go to `on_leaf`, and the demotion-stack frame
-/// it holds is freed to the pool, as the emptied leaf table of the 4 KiB path
-/// would be. One the span cuts, and every one under `Keep`, is demoted first
-/// ([`demote_large_leaf`]), so its leaf table stays linked under `Keep`
-/// ([`EmptyTables::clears_large_leaf_whole`]). The root frame is never freed.
-///
-/// Issues no TLB flush: the caller (`AddressSpace::unmap_piece`, for one
-/// 2 MiB piece of a `SYS_MEM_UNMAP` span) performs one invalidation for the span
-/// it passes, plus one span invalidation
-/// each time the cleared frames overflow the frame-map release batch (its
-/// leaf callback's drain), and holds `pt_lock` across them, so a freed frame
-/// cannot be popped and reused before the closing invalidation completes.
-/// When this returns a non-zero count, that closing invalidation must be a
-/// full `rs1 = x0` fence on every hart (`flush_tlb_all` locally, the
-/// full-flush shootdown remotely): a per-VA `sfence.vma` or `sinval.vma`
-/// invalidates only leaf translations for that VA, so cached non-leaf entries
-/// pointing at a freed table survive it. The batched per-page window (up to
-/// `RANGE_FLUSH_CEILING_PAGES`) suffices only for a span that freed no table.
-///
-/// # Safety
-/// `root_virt` must be the direct-map VA of a valid 4 KiB root frame, `aso`
-/// must wrap that page table, and the caller must hold the address space's
-/// `pt_lock`. `[virt_base, virt_base + page_count*4 KiB)` must lie in the user
-/// half.
-#[cfg(not(test))]
-pub unsafe fn unmap_user_region_pooled(
-    root_virt: u64,
-    virt_base: u64,
-    page_count: usize,
-    aso: &crate::cap::object::AddressSpaceObject,
-    tables: EmptyTables,
-    on_leaf: &mut impl FnMut(u64),
-) -> usize
-{
-    use crate::mm::PAGE_SIZE;
-
-    let top = root_level();
-    // The caller's span lies in the user half, so neither operation saturates.
-    let virt_end = virt_base.saturating_add((page_count as u64).saturating_mul(PAGE_SIZE as u64));
-    let mut freed = 0usize;
-
-    // SAFETY: root_virt is the direct-map VA of a valid root (caller's
-    // contract); unmap_span's contract is met by the same guarantees.
-    let root = unsafe { table_at(root_virt) };
-    // SAFETY: root is a live table at the root level; aso wraps this page
-    // table and the caller holds its pt_lock (caller's contract).
-    unsafe {
-        unmap_span(
-            root,
-            top,
-            virt_base..virt_end,
-            aso,
-            tables,
-            &mut freed,
-            on_leaf,
-        );
-    };
-    freed
-}
-
-/// Clear every in-range leaf PTE of `[lo, hi)` under `table` (a table at
-/// `level`), then, with [`EmptyTables::Reclaim`], free each child table the clear left
-/// empty — gated on emptiness and the parent entry's [`POOLED_TABLE`] bit as
-/// documented on [`unmap_user_region_pooled`]. The frame holding `table` itself is left to
-/// the caller (the root call's frame is never freed). Bounded recursion:
-/// `level <= 4`.
-///
-/// # Safety
-/// `table` must be a live table at `level` whose reachable child frames are
-/// live; `aso` must wrap the containing page table; the caller must hold its
-/// `pt_lock`.
-#[cfg(not(test))]
-unsafe fn unmap_span(
-    table: &mut [PageTableEntry; 512],
-    level: usize,
-    span: core::ops::Range<u64>,
-    aso: &crate::cap::object::AddressSpaceObject,
-    tables: EmptyTables,
-    freed: &mut usize,
-    on_leaf: &mut impl FnMut(u64),
-)
-{
-    use crate::mm::PAGE_SIZE;
-    use crate::mm::paging::phys_to_virt;
-
-    let core::ops::Range { start: lo, end: hi } = span;
-
-    let Some(child_level) = level.checked_sub(1)
-    else
-    {
-        // Level 0: clear the span's leaves.
-        for va in (lo..hi).step_by(PAGE_SIZE)
-        {
-            let Some(leaf) = entry(table, 0, va)
-            else
-            {
-                continue;
-            };
-            // Demote-first: a span edge can cut through a NAPOT group
-            // (core/kernel/docs/memory-internals.md § NAPOT Contiguity (RISC-V)).
-            if leaf.0 & NAPOT != 0
-            {
-                demote_napot_64k(table, va);
-            }
-            if let Some(slot) = entry_mut(table, 0, va)
-            {
-                *slot = PageTableEntry(0);
-            }
-            if leaf.is_present()
-            {
-                on_leaf(leaf_phys(leaf, va));
-            }
-        }
-        return;
-    };
-
-    let mut va = lo;
-    while va < hi
-    {
-        let entry_end = hi.min(next_level_boundary(level, va));
-        if let Some(slot) = entry_mut(table, level, va)
-            && level == 1
-            && is_user_large_leaf(*slot)
-        {
-            if tables.clears_large_leaf_whole(va, entry_end, LARGE_LEAF_BYTES)
-            {
-                // SAFETY: pt_lock is held (this call's contract).
-                unsafe { unmap_large_leaf(slot, va, aso, freed, on_leaf) };
-                va = entry_end;
-                continue;
-            }
-            // SAFETY: pt_lock is held and aso wraps this table (this call's
-            // contract); the slot holds a user megapage. A failure, which the
-            // demotion stack excludes, leaves the window mapped and is passed
-            // over below as a leaf.
-            let _ = unsafe { demote_large_leaf(slot, aso) };
-        }
-        if let Some(slot) = entry_mut(table, level, va)
-            && slot.is_present()
-            && slot.0 & LEAF_BITS == 0
-        {
-            let e = *slot;
-            let child_pa = e.phys_addr();
-            // SAFETY: present non-leaf entry points at a live child table.
-            let child = unsafe { table_at(phys_to_virt(child_pa)) };
-            // SAFETY: child is a live table at child_level; same aso/pt_lock
-            // guarantees as this call.
-            unsafe {
-                unmap_span(
-                    child,
-                    child_level,
-                    va..entry_end,
-                    aso,
-                    tables,
-                    freed,
-                    on_leaf,
-                );
-            };
-            if tables == EmptyTables::Reclaim && table_is_empty(child) && e.0 & POOLED_TABLE != 0
-            {
-                *slot = PageTableEntry(0);
-                // SAFETY: child is empty and unlinked above; frame came from
-                // this aso's pool (POOLED_TABLE).
-                unsafe { aso.free_pt_page(child_pa) };
-                // Bounded by the table frames of the address space.
-                *freed = freed.saturating_add(1);
-            }
-        }
-        va = entry_end;
-    }
-}
-
-/// Clear the user megapage in the level-1 entry `slot`, the leaf of the window
-/// at `window`, pass its 512 frames to `on_leaf` in VA order, and free the
-/// frame the demotion stack holds for it to the pool, counting it in `freed`:
-/// the leaf table a 4 KiB unmap of the whole window would have emptied and
-/// freed.
-///
-/// # Safety
-/// The caller holds the address space's `pt_lock`; `slot` is a level-1 entry
-/// of the page table `aso` wraps and holds a user megapage.
-#[cfg(not(test))]
-unsafe fn unmap_large_leaf(
-    slot: &mut PageTableEntry,
-    window: u64,
-    aso: &crate::cap::object::AddressSpaceObject,
-    freed: &mut usize,
-    on_leaf: &mut impl FnMut(u64),
-)
-{
-    use crate::mm::PAGE_SIZE;
-
-    let leaf = leaf_word(slot).swap(0, Ordering::Relaxed);
-    for page in (window..window.wrapping_add(LARGE_LEAF_BYTES)).step_by(PAGE_SIZE)
-    {
-        on_leaf(large_leaf_frame(leaf, page));
-    }
-    // SAFETY: pt_lock is held (caller's contract).
-    let held = unsafe { aso.pop_demotion_table() };
-    debug_assert!(held.is_some(), "a megapage without its demotion frame");
-    if let Some(frame) = held
-    {
-        // SAFETY: the frame came from aso's pool and is on no list and in no
-        // table; pt_lock is held, so it is reused only after the caller's
-        // closing fence.
-        unsafe { aso.free_pt_page(frame) };
-        // Bounded by the table frames of the address space.
-        *freed = freed.saturating_add(1);
-    }
-}
-
-/// Pass the frame of every present 4 KiB leaf below `user_va_top()` in the
-/// page table rooted at `root_virt` to `on_leaf`, changing nothing. A user
-/// megapage passes its 512 frames, after an `on_table` call of its own, as
-/// the leaf table it stands for would. A NAPOT member reports its own page's
-/// frame.
-///
-/// Drives the frame-map release of an address space's teardown
-/// (`AddressSpace::release_mapped_frames`). `on_table` runs before each
-/// table's entries are read, the root's included, so the caller counts the
-/// walk's work in tables and may open an interrupt window there.
-///
-/// # Safety
-/// `root_virt` must be the direct-map VA of a valid 4 KiB root frame whose
-/// tables no other hart modifies during the walk.
-#[cfg(not(test))]
-pub unsafe fn for_each_user_leaf(
-    root_virt: u64,
-    on_table: &mut impl FnMut(),
-    on_leaf: &mut impl FnMut(u64),
-)
-{
-    // SAFETY: root_virt is the direct-map VA of a valid root (caller's contract).
-    let root = unsafe { table_at(root_virt) };
-    // SAFETY: root is a live table at the root level, unmodified meanwhile.
-    unsafe {
-        walk_leaves(
-            root,
-            root_level(),
-            0,
-            crate::mm::user_va_top(),
-            on_table,
-            on_leaf,
-        );
-    };
-}
-
-/// Pass the frame of every present leaf of `[lo, hi)` under `table` (a table
-/// at `level`) to `on_leaf`, running `on_table` before each table's entries
-/// are read, `table`'s first. Bounded recursion: `level <= 4`.
-///
-/// # Safety
-/// `table` must be a live table at `level` whose reachable child frames are
-/// live and unmodified during the walk.
-#[cfg(not(test))]
-unsafe fn walk_leaves(
-    table: &[PageTableEntry; 512],
-    level: usize,
-    lo: u64,
-    hi: u64,
-    on_table: &mut impl FnMut(),
-    on_leaf: &mut impl FnMut(u64),
-)
-{
-    use crate::mm::PAGE_SIZE;
-    use crate::mm::paging::phys_to_virt;
-
-    on_table();
-    let Some(child_level) = level.checked_sub(1)
-    else
-    {
-        // Level 0: report the span's present leaves.
-        for va in (lo..hi).step_by(PAGE_SIZE)
-        {
-            if let Some(e) = entry(table, 0, va)
-                && e.is_present()
-            {
-                on_leaf(leaf_phys(e, va));
-            }
-        }
-        return;
-    };
-
-    let mut va = lo;
-    while va < hi
-    {
-        let entry_end = hi.min(next_level_boundary(level, va));
-        if let Some(e) = entry(table, level, va)
-            && e.is_present()
-        {
-            if e.0 & LEAF_BITS == 0
-            {
-                // SAFETY: a present non-leaf entry points at a live child table.
-                let child = unsafe { table_at(phys_to_virt(e.phys_addr())) };
-                // SAFETY: child is a live table at child_level (this call's contract).
-                unsafe { walk_leaves(child, child_level, va, entry_end, on_table, on_leaf) };
-            }
-            else if level == 1 && is_user_large_leaf(e)
-            {
-                on_table();
-                for page in (va..entry_end).step_by(PAGE_SIZE)
-                {
-                    on_leaf(large_leaf_frame(e.0, page));
-                }
-            }
-        }
-        va = entry_end;
-    }
-}
-
-// ── Accessed-bit harvest ──────────────────────────────────────────────────────
-
-/// The leaf `slot` as an atomic word. The A and D bits of a user leaf change
-/// under three writers that do not share a lock: the hart itself (under
-/// Svadu), the lock-free fault path ([`user_fault_is_spurious`]), and a
-/// harvest under `pt_lock`, so each of them updates the word atomically and
-/// none loses another's bit.
-fn leaf_word(slot: &mut PageTableEntry) -> &AtomicU64
-{
-    // SAFETY: `PageTableEntry` is `repr(transparent)` over `u64`, so `slot` is
-    // a valid, 8-byte-aligned `u64` for the borrow's lifetime, and every
-    // concurrent access to a leaf's A and D bits is atomic (see above).
-    unsafe { AtomicU64::from_ptr(core::ptr::from_mut(slot).cast::<u64>()) }
-}
-
-/// Pass the VA of each present 4 KiB leaf of
-/// `[virt_base, virt_base + page_count * 4 KiB)`, in the page table rooted at
-/// `root_virt`, whose accessed bit (A) is set to `on_accessed`, in VA order.
-/// A member of a NAPOT group reads accessed when any member of its group has
-/// A set ([`napot_group_accessed`]): a hart may set A on whichever alias it
-/// read, so a page's own slot does not say whether that page was accessed.
-/// A page of a megapage reads the megapage's A, for the same reason.
-/// Changes no leaf.
-///
-/// # Safety
-/// `root_virt` must be the direct-map VA of a valid 4 KiB user root frame, the
-/// caller must hold the address space's `pt_lock`, and the span must lie in
-/// the user half.
-#[cfg(not(test))]
-pub unsafe fn read_user_accessed(
-    root_virt: u64,
-    virt_base: u64,
-    page_count: usize,
-    on_accessed: &mut impl FnMut(u64),
-)
-{
-    use crate::mm::PAGE_SIZE;
-
-    // SAFETY: root_virt is the direct-map VA of a valid root, and pt_lock is
-    // held (caller's contract).
-    unsafe {
-        for_each_leaf_slot(
-            root_virt,
-            virt_base,
-            page_count,
-            on_accessed,
-            &mut (
-                |on_accessed: &mut _, l0, va| {
-                    let Some(slot) = entry_mut(l0, 0, va)
-                    else
-                    {
-                        return;
-                    };
-                    let word = leaf_word(slot).load(Ordering::Relaxed);
-                    // One test decides a present leaf that is not a NAPOT member.
-                    let accessed = match word & (VALID | ACCESSED | NAPOT)
-                    {
-                        w if w == VALID | ACCESSED => true,
-                        w if w & (VALID | NAPOT) == VALID | NAPOT => napot_group_accessed(l0, va),
-                        _ => false,
-                    };
-                    if accessed
-                    {
-                        on_accessed(va);
-                    }
-                },
-                |on_accessed: &mut _, slot, lo, hi| {
-                    if leaf_word(slot).load(Ordering::Relaxed) & ACCESSED != 0
-                    {
-                        for va in (lo..hi).step_by(PAGE_SIZE)
-                        {
-                            on_accessed(va);
-                        }
-                    }
-                    false
-                },
-            ),
-        );
-    }
-}
-
-/// Clear the accessed bit (A) of each present 4 KiB leaf of
-/// `[virt_base, virt_base + page_count * 4 KiB)` whose VA `reported` names
-/// (the pages a [`read_user_accessed`] found accessed). A page unmapped since
-/// is skipped. Returns whether a megapage was split.
-///
-/// A NAPOT member is cleared in place, without demoting its group: A is a
-/// member's own bit ([`MEMBER_OWN`]). A group is cleared only when the span
-/// covers it whole and `reported` names every page of it
-/// ([`napot_group_clearable`]): a hart may have recorded an access to a page
-/// outside the span, or to one the read did not report (a group promoted
-/// since), on an alias that would be cleared, so the group keeps reading
-/// accessed instead, an over-report and never an under-report
-/// ([memory-internals.md](../../../docs/memory-internals.md) § Accessed Bits).
-/// A megapage follows the same rule over its whole window. With `split`, the
-/// address space's object, a megapage with A set and a reported page in the
-/// span is demoted instead ([`demote_large_leaf`]), each of its leaves
-/// holding the megapage's A, and the reported pages are cleared as the NAPOT
-/// members they now are; the caller then fences the space's translations on
-/// every hart that runs it, so that no hart completes an access through the
-/// megapage without setting A in the page's own leaf.
-///
-/// Flushes no TLB otherwise: a hart that still caches the leaf with A set
-/// completes accesses without setting it again, so the next harvest
-/// under-reports that page (the same section).
-///
-/// # Safety
-/// As [`read_user_accessed`]; `split`, when given, wraps the page table.
-#[cfg(not(test))]
-pub unsafe fn clear_user_accessed(
-    root_virt: u64,
-    virt_base: u64,
-    page_count: usize,
-    reported: &impl Fn(u64) -> bool,
-    split: Option<&crate::cap::object::AddressSpaceObject>,
-) -> bool
-{
-    use crate::mm::PAGE_SIZE;
-
-    let virt_end = virt_base.saturating_add((page_count as u64).saturating_mul(PAGE_SIZE as u64));
-    // The last group judged, by its first VA, and whether it may be cleared.
-    let mut judged: Option<(u64, bool)> = None;
-    let mut demoted = false;
-    let mut visit = (
-        |(): &mut (), l0: &mut [PageTableEntry; 512], va: u64| {
-            let Some(slot) = entry_mut(l0, 0, va)
-            else
-            {
-                return;
-            };
-            let word = leaf_word(slot).load(Ordering::Relaxed);
-            if word & VALID == 0 || !reported(va)
-            {
-                return;
-            }
-            if word & NAPOT != 0
-            {
-                // A NAPOT member: its group is cleared whole or not at all.
-                let start = va & !(NAPOT_64K_BYTES - 1);
-                let clearable = match judged
-                {
-                    Some((group, clearable)) if group == start => clearable,
-                    _ => napot_group_clearable(va, virt_base, virt_end, reported),
-                };
-                judged = Some((start, clearable));
-                if !clearable
-                {
-                    return;
-                }
-            }
-            leaf_word(slot).fetch_and(!ACCESSED, Ordering::Relaxed);
-        },
-        |(): &mut (), slot: &mut PageTableEntry, lo: u64, hi: u64| {
-            let warm = leaf_word(slot).load(Ordering::Relaxed) & ACCESSED != 0;
-            if let Some(aso) = split
-                && warm
-                && (lo..hi).step_by(PAGE_SIZE).any(reported)
-            {
-                // SAFETY: pt_lock is held and aso wraps this table (caller's
-                // contract); the slot holds a user megapage.
-                let split = unsafe { demote_large_leaf(slot, aso) }.is_some();
-                demoted |= split;
-                return split;
-            }
-            let whole = lo & (LARGE_LEAF_BYTES - 1) == 0 && hi.wrapping_sub(lo) == LARGE_LEAF_BYTES;
-            if whole && (lo..hi).step_by(PAGE_SIZE).all(reported)
-            {
-                leaf_word(slot).fetch_and(!ACCESSED, Ordering::Relaxed);
-            }
-            false
-        },
-    );
-    // SAFETY: as for read_user_accessed (caller's contract).
-    unsafe { for_each_leaf_slot(root_virt, virt_base, page_count, &mut (), &mut visit) };
-    demoted
-}
-
-/// Pass each place of `[virt_base, virt_base + page_count * 4 KiB)` a harvest
-/// visits to `visit`, with `state`, in VA order, as [`walk_leaf_tables`]
-/// does.
-///
-/// # Safety
-/// As [`read_user_accessed`].
-#[cfg(not(test))]
-unsafe fn for_each_leaf_slot<S>(
-    root_virt: u64,
-    virt_base: u64,
-    page_count: usize,
-    state: &mut S,
-    visit: &mut (
-        impl FnMut(&mut S, &mut [PageTableEntry; 512], u64),
-        impl FnMut(&mut S, &mut PageTableEntry, u64, u64) -> bool,
-    ),
-)
-{
-    use crate::mm::PAGE_SIZE;
-
-    // The caller's span lies in the user half, so neither operation saturates.
-    let virt_end = virt_base.saturating_add((page_count as u64).saturating_mul(PAGE_SIZE as u64));
-    // SAFETY: root_virt is the direct-map VA of a valid root (caller's contract).
-    let root = unsafe { table_at(root_virt) };
-    // SAFETY: root is a live table at the root level; pt_lock is held.
-    unsafe {
-        walk_leaf_tables(root, root_level(), virt_base, virt_end, state, visit);
-    }
-}
-
-/// Pass each place of `[lo, hi)` under `table` (a table at `level`) that a
-/// harvest visits to `visit`, with `state`, the value its two visitors share:
-/// each page VA a present leaf table covers, with that table, to `visit.0`,
-/// and each user megapage, as its level-1 entry and the part of `[lo, hi)` it
-/// maps, to `visit.1`. When `visit.1` returns `true`, it has demoted the
-/// megapage, and the walk goes on through the new leaf table. The page visitor
-/// is a closure of its own, as on a walk with no megapages, so that the
-/// per-page step, the one a harvest repeats, carries no megapage case. Bounded
-/// recursion: `level <= 4`.
-///
-/// # Safety
-/// `table` must be a live table at `level` whose reachable child frames are
-/// live; the caller must hold the address space's `pt_lock`.
-#[cfg(not(test))]
-unsafe fn walk_leaf_tables<S>(
-    table: &mut [PageTableEntry; 512],
-    level: usize,
-    lo: u64,
-    hi: u64,
-    state: &mut S,
-    visit: &mut (
-        impl FnMut(&mut S, &mut [PageTableEntry; 512], u64),
-        impl FnMut(&mut S, &mut PageTableEntry, u64, u64) -> bool,
-    ),
-)
-{
-    use crate::mm::PAGE_SIZE;
-    use crate::mm::paging::phys_to_virt;
-
-    let Some(child_level) = level.checked_sub(1)
-    else
-    {
-        for va in (lo..hi).step_by(PAGE_SIZE)
-        {
-            (visit.0)(state, table, va);
-        }
-        return;
-    };
-
-    let mut va = lo;
-    while va < hi
-    {
-        let entry_end = hi.min(next_level_boundary(level, va));
-        if let Some(mut e) = entry(table, level, va)
-        {
-            if level == 1
-                && is_user_large_leaf(e)
-                && let Some(slot) = entry_mut(table, level, va)
-                && (visit.1)(state, slot, va, entry_end)
-            {
-                // Demoted: the entry now names the megapage's new leaf table.
-                e = *slot;
-            }
-            if e.is_present() && e.0 & LEAF_BITS == 0
-            {
-                // SAFETY: a present non-leaf entry points at a live child table.
-                let child = unsafe { table_at(phys_to_virt(e.phys_addr())) };
-                // SAFETY: child is a live table at child_level (this call's
-                // contract).
-                unsafe {
-                    walk_leaf_tables(child, child_level, va, entry_end, state, visit);
-                }
-            }
-        }
-        va = entry_end;
-    }
-}
-
-// ── Page enumeration ──────────────────────────────────────────────────────────
-
-/// Pass each present 4 KiB user leaf of `[start, hi)`, in the page table
-/// rooted at `root_virt`, to `on_leaf` in VA order, as its VA, its frame and
-/// its raw bits, examining at most `budget` table entries at any level.
-/// `on_leaf` returns whether it took the leaf, and the scan stops at the first
-/// it does not take. A page of a user megapage is passed as the 4 KiB leaf it
-/// stands for ([`large_leaf_member`]) and counts as one entry, as that leaf
-/// would. A NAPOT member reports its own page's frame ([`leaf_phys`]).
-///
-/// Returns the first VA the scan did not finish: the VA of the leaf `on_leaf`
-/// did not take, the start of the span of the entry the budget stopped
-/// before (the page, for a page of a megapage), or `hi` once the whole span
-/// is scanned.
-///
-/// # Safety
-/// `root_virt` must be the direct-map VA of a valid 4 KiB user root frame, the
-/// caller must hold the address space's `pt_lock`, `start` must be
-/// page-aligned, and `[start, hi)` must lie in the user half.
-#[cfg(not(test))]
-pub unsafe fn scan_user_leaves(
-    root_virt: u64,
-    start: u64,
-    hi: u64,
-    budget: usize,
-    on_leaf: &mut impl FnMut(u64, u64, u64) -> bool,
-) -> u64
-{
-    let mut scan = LeafScan {
-        budget,
-        to_virt: crate::mm::paging::phys_to_virt,
-        on_leaf,
-    };
-    // SAFETY: root_virt is the direct-map VA of a valid root at the root
-    // level, whose tables pt_lock keeps unchanged and every one of which the
-    // direct map reaches at phys_to_virt of its frame (caller's contract).
-    unsafe { scan.table(root_virt, root_level(), start, hi) }.unwrap_or(hi)
-}
-
-/// The state of one [`scan_user_leaves`]: the entries it may still examine,
-/// the translation that reaches a table from its frame, and the leaf sink.
-struct LeafScan<'a, F, V>
-{
-    budget: usize,
-    to_virt: V,
-    on_leaf: &'a mut F,
-}
-
-impl<F: FnMut(u64, u64, u64) -> bool, V: Fn(u64) -> u64> LeafScan<'_, F, V>
-{
-    /// Scan `[lo, hi)` under the table at `table_va`, a table at `level`;
-    /// `Some` of the VA the scan stopped at, or `None` once the span is
-    /// scanned. Bounded recursion: `level <= 4`.
-    ///
-    /// # Safety
-    /// `table_va` must address a readable 512-entry table at `level`, and
-    /// `to_virt` must map the frame of every table a present non-leaf entry
-    /// under it names to a readable address of that table, none of which
-    /// changes during the scan.
-    unsafe fn table(&mut self, table_va: u64, level: usize, lo: u64, hi: u64) -> Option<u64>
-    {
-        let mut va = lo;
-        while va < hi
-        {
-            let Some(left) = self.budget.checked_sub(1)
-            else
-            {
-                return Some(va);
-            };
-            self.budget = left;
-            // The span's last entry at the top level ends at 2^64, which the
-            // boundary wraps to 0; the user half never reaches it.
-            let boundary = next_level_boundary(level, va);
-            let end = if boundary == 0 { hi } else { hi.min(boundary) };
-            // SAFETY: table_va is a readable table (this call's contract); the
-            // index is below 512.
-            let e = unsafe { read_entry(table_va, vpn_index(level, va)) };
-            if level == 1 && is_user_large_leaf(e)
-            {
-                for page in (va..end).step_by(4096)
-                {
-                    // Each page costs one entry, as the 4 KiB leaf it stands
-                    // for would, so the budget bounds the pages passed.
-                    let Some(left) = self.budget.checked_sub(1)
-                    else
-                    {
-                        return Some(page);
-                    };
-                    self.budget = left;
-                    let member = large_leaf_member(e.0, page);
-                    if !(self.on_leaf)(page, PageTableEntry(member).phys_addr(), member)
-                    {
-                        return Some(page);
-                    }
-                }
-            }
-            else if let Some(child_level) = level.checked_sub(1)
-            {
-                if e.is_present() && e.0 & LEAF_BITS == 0
-                {
-                    let child = (self.to_virt)(e.phys_addr());
-                    // SAFETY: a present non-leaf entry names a table at
-                    // child_level, readable at `child` (this call's contract).
-                    if let Some(stop) = unsafe { self.table(child, child_level, va, end) }
-                    {
-                        return Some(stop);
-                    }
-                }
-            }
-            else if e.is_present() && !(self.on_leaf)(va, leaf_phys(e, va), e.0)
-            {
-                return Some(va);
-            }
-            va = end;
-        }
-        None
-    }
-}
-
-/// The kernel root's leaf entry of the identity page at `pa` (VA = PA): the walk
-/// from `phys_to_virt(kernel_root_table_pa())` down to the leaf table. `None`
-/// before Phase 3, and when an intermediate level is absent or is a large leaf.
-///
-/// # Safety
-/// After Phase 3; the caller is the only one that reads or writes the entry
-/// while the reference lives.
-#[cfg(not(test))]
-unsafe fn identity_leaf(pa: u64) -> Option<&'static mut PageTableEntry>
-{
-    use crate::mm::paging::{kernel_root_table_pa, phys_to_virt};
-
-    let root_pa = kernel_root_table_pa();
-    if root_pa == 0
-    {
-        return None;
-    }
-    // SAFETY: the root is the kernel root installed in Phase 3, reached through
-    // the direct map, and the walk only reads.
-    let l0 = unsafe { descend_existing(phys_to_virt(root_pa), pa, root_level(), 0, phys_to_virt) };
-    l0.and_then(|l0| entry_mut(l0, 0, pa))
-}
-
-/// RISC-V implementation of [`crate::mm::paging::map_identity_page`]: write the
-/// leaf entry ([`identity_leaf`]). A hart may cache the invalid entry this
-/// replaces; the one hart that fetches through the mapping, the one being
-/// started, flushes its whole TLB before it turns paging on
-/// (`ap_trampoline` § Trampoline code).
-#[cfg(not(test))]
-#[must_use]
-pub unsafe fn map_identity_page(pa: u64, flags: PageFlags) -> bool
-{
-    // SAFETY: the caller serialises the entry's writers.
-    let Some(leaf) = (unsafe { identity_leaf(pa) })
-    else
-    {
-        return false;
-    };
-    *leaf = PageTableEntry::new_page(pa, flags);
-    true
-}
-
-/// RISC-V implementation of [`crate::mm::paging::unmap_identity_page`].
-///
-/// Clears the leaf entry ([`identity_leaf`]), and bails silently when there is
-/// none. Issues a local `sfence.vma pa, x0`, then broadcasts a TLB shootdown to
-/// every other online hart.
-///
-/// The tables above the leaf are not freed: they host other low-VA mappings
-/// (the boot-stack identity mapping installed by
-/// `crate::mm::paging::map_boot_stack`), and [`map_identity_page`] writes the same
-/// leaf again.
-#[cfg(not(test))]
-pub unsafe fn unmap_identity_page(pa: u64)
-{
-    let virt = pa; // identity: VA == PA
-
-    // SAFETY: the caller serialises the entry's writers.
-    let Some(leaf) = (unsafe { identity_leaf(pa) })
-    else
-    {
-        return;
-    };
-    *leaf = PageTableEntry(0);
-
-    // Local invalidate, then broadcast to every other online hart. The
-    // shootdown routine requires preemption disabled and handles the
-    // interrupt window for mutual shootdown itself.
-    // SAFETY: sfence.vma is a per-hart architectural primitive; shootdown
-    // contract met by acquiring preemption around the broadcast.
-    unsafe { flush_page(virt) };
-
-    let cpu_count = crate::sched::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
-    let remote = crate::cpu_mask::MaskSource::Below(cpu_count);
-    crate::percpu::preempt_disable();
-    // SAFETY: the kernel root is a live root; remote names every hart (the
-    // shootdown leaves this one and those not online out, and returns at once
-    // when no other is left); preemption disabled around the shootdown. Tag 0:
-    // this is a kernel identity mapping, not a tagged user space.
-    unsafe {
-        crate::mm::tlb_shootdown::shootdown(
-            crate::mm::paging::kernel_root_table_pa(),
-            &remote,
-            virt,
-            0,
-        );
-    };
-    crate::percpu::preempt_enable();
-}
-
-// ── Direct-map holes ──────────────────────────────────────────────────────────
-// A guard page below a kernel stack (`crate::mm::stack_guard`) is a hole in
-// the direct map: one 4 KiB entry left invalid. The 2 MiB megapage that maps
-// a guard's chunk is first split into a leaf table of the same translation.
-// `mm::direct_map` makes the edits; a hole's stale translations are
-// dropped by a local flush at boot or the guard epoch at a later switch-in,
-// and a fill's by its local flush and the guard epoch or the spurious-fault
-// retry (core/kernel/docs/memory-internals.md § Kernel Stack Guards).
-
-/// Direct-map flags of a RAM page: read-write, never executable, PMA memory
-/// type (`mm::paging::init_kernel_page_tables` maps RAM so).
-const DIRECT_RAM: PageFlags = PageFlags {
-    readable: true,
-    writable: true,
-    executable: false,
-    cache: crate::mm::paging::CacheMode::WriteBack,
-};
-
-/// The kernel's paging entries, for the edits of single direct-map pages
-/// (`mm::direct_map`).
-pub struct KernelEntries;
-
-impl EntryFormat for KernelEntries
-{
-    fn index(level: usize, virt: u64) -> usize
-    {
-        vpn_index(level, virt)
-    }
-
-    fn directory(word: u64, _level: usize) -> Directory
-    {
-        let e = PageTableEntry(word);
-        if !e.is_present()
-        {
-            Directory::Absent
-        }
-        else if e.0 & LEAF_BITS == 0
-        {
-            Directory::Table(e.phys_addr())
-        }
-        else
-        {
-            Directory::Leaf
-        }
-    }
-
-    fn table(phys: u64) -> u64
-    {
-        PageTableEntry::new_table(phys).0
-    }
-
-    fn ram(phys: u64) -> u64
-    {
-        PageTableEntry::new_page(phys, DIRECT_RAM).0
-    }
-
-    fn is_present(word: u64) -> bool
-    {
-        PageTableEntry(word).is_present()
-    }
-
-    fn table_virt(phys: u64) -> u64
-    {
-        crate::mm::paging::phys_to_virt(phys)
-    }
-}
-
-#[cfg(test)]
-impl KernelEntries
-{
-    /// The 2 MiB leaf the direct map maps the RAM chunk at `phys` with.
-    pub fn large_ram(phys: u64) -> u64
-    {
-        PageTableEntry::new_large_page(phys, DIRECT_RAM).0
-    }
-}
-
 pub use super::encoding::KernelAccess;
 
 /// Whether an S-mode load or store fault at the kernel address `va` can be
@@ -2621,213 +1168,6 @@ pub unsafe fn flush_kernel_page(virt: u64)
     unsafe { flush_page(virt) };
 }
 
-/// Change the permission flags on an existing user-space leaf PTE at `virt`.
-///
-/// Returns `Err(PagingError::NotMapped)` if any level is not present, and
-/// `Err(PagingError::NotGranted)`, leaving the leaf's rights as they were, if
-/// `flags` asks for W or X the leaf's grant lacks. On success, rewrites the leaf PTE with the
-/// rights of `flags` (preserving the physical address, the USER bit, the
-/// grant, and the leaf's memory type (PBMT), whatever `flags.cache`
-/// says; `encoding::protected_leaf`), calls `flush_page`, and returns the
-/// [`MapOutcome`](crate::mm::paging::MapOutcome) classifying the rights change
-/// (a same-frame rewrite, so never `Fresh`).
-///
-/// A page of a user megapage whose rights `flags` leaves as they are only
-/// sets the megapage's A (and D on a writable one), as the rewrite of a 4 KiB
-/// leaf does, so a protect of a whole window to the rights it has keeps the
-/// megapage. Any other protect of such a page demotes the megapage first
-/// ([`demote_large_leaf`]); [`PagingError::OutOfFrames`] when the demotion
-/// finds no frame, which the demotion stack excludes.
-///
-/// The `bool` beside the outcome says whether the page's window may now be
-/// one translation, so worth [`promote_user_window`]: the page is a 4 KiB
-/// leaf of a pooled leaf table whose first and last entries are valid, and
-/// its frame is congruent with `virt` modulo 2 MiB. `false` rules the window
-/// out, since every page of a megapage has both.
-///
-/// # Safety
-/// `root_virt` must be the direct-map virtual address of a valid 4 KiB
-/// root frame, `aso` must wrap that page table, and the caller must hold its
-/// `pt_lock`. Caller must have validated W^X and rights before calling.
-#[cfg(not(test))]
-// Inlined into both its callers, a one-page SYS_MEM_PROTECT's protect and each
-// page of a longer one's piece: out of line, every protect pays a call and its
-// flags and outcome through memory.
-#[inline(always)]
-pub unsafe fn protect_user_page(
-    root_virt: u64,
-    virt: u64,
-    flags: crate::mm::paging::PageFlags,
-    aso: &crate::cap::object::AddressSpaceObject,
-) -> Result<(crate::mm::paging::MapOutcome, bool), crate::mm::paging::PagingError>
-{
-    use crate::mm::paging::{PagingError, phys_to_virt};
-    // USER (U) is set below to preserve user accessibility.
-
-    // SAFETY: root_virt is direct-map VA of a valid user root PT (caller
-    // contract); its reachable child frames are live PT-pool frames.
-    let l1 = unsafe { descend_existing(root_virt, virt, root_level(), 1, phys_to_virt) }
-        .ok_or(PagingError::NotMapped)?;
-    let slot = entry_mut(l1, 1, virt).ok_or(PagingError::NotMapped)?;
-    let table_pa = if is_user_large_leaf(*slot)
-    {
-        let member = large_leaf_member(slot.0, virt);
-        let phys = PageTableEntry(member).phys_addr();
-        let protected = super::encoding::protected_leaf(
-            member,
-            PageTableEntry::new_page(phys, flags).0 | USER,
-        )?;
-        if protected & !MEMBER_OWN == member & !MEMBER_OWN
-        {
-            // The megapage reads accessed after a protect, as a rewritten
-            // 4 KiB leaf does (memory-internals.md § Accessed Bits); D only
-            // where the leaf is writable, as `protected` has it.
-            leaf_word(slot).fetch_or(protected & MEMBER_OWN, Ordering::Relaxed);
-            return Ok((classify_user_map(member, member), false));
-        }
-        // SAFETY: pt_lock is held and aso wraps this table (caller's
-        // contract); the slot holds a user megapage.
-        unsafe { demote_large_leaf(slot, aso) }.ok_or(PagingError::OutOfFrames)?
-    }
-    else if slot.is_present() && slot.0 & LEAF_BITS == 0
-    {
-        slot.phys_addr()
-    }
-    else
-    {
-        return Err(PagingError::NotMapped);
-    };
-    let pooled = slot.0 & POOLED_TABLE != 0;
-    // SAFETY: the entry names a live leaf table, reached through the direct map.
-    let l0 = unsafe { table_at(phys_to_virt(table_pa)) };
-    // Demote-first (core/kernel/docs/memory-internals.md § NAPOT Contiguity
-    // (RISC-V)). The demoted per-page PTE carries the same rights and PA, so
-    // the classification below is unaffected.
-    if is_napot(l0, virt)
-    {
-        demote_napot_64k(l0, virt);
-    }
-    let leaf = entry_mut(l0, 0, virt).ok_or(PagingError::NotMapped)?;
-    if !leaf.is_present()
-    {
-        return Err(PagingError::NotMapped);
-    }
-
-    let prior = leaf.0;
-    let phys = leaf.phys_addr();
-    let new_pte = PageTableEntry(super::encoding::protected_leaf(
-        prior,
-        PageTableEntry::new_page(phys, flags).0 | USER,
-    )?);
-    *leaf = new_pte;
-    // A group whose 16 leaves the protect leaves alike again is promoted
-    // again, as a map promotes one.
-    if napot_congruent(virt, phys)
-    {
-        try_promote_napot_64k(l0, virt);
-    }
-
-    // SAFETY: virt is mapped; flush_page is safe for any VA (and kills any
-    // cached 64 KiB entry covering it).
-    unsafe { flush_page(virt) };
-    let may_promote = pooled
-        && (virt ^ phys) & (LARGE_LEAF_BYTES - 1) == 0
-        && [0, LARGE_LEAF_PAGES - 1]
-            .iter()
-            .all(|&i| l0.get(i).is_some_and(|e| e.is_present()));
-    Ok((classify_user_map(prior, new_pte.0), may_promote))
-}
-
-/// Translate a user virtual address to its mapped physical address and raw PTE.
-///
-/// Walks from the root to the leaf level without modifying any entry or
-/// flushing the TLB. Returns `Some((phys_addr, raw_pte_bits))` if the page is
-/// present at every level, or `None` if any level is not present.
-///
-/// A page of a user megapage translates to its frame in the window, with the
-/// bits of the 4 KiB leaf the megapage stands for ([`large_leaf_member`]), so
-/// every caller reads the leaf the page would have without the promotion. Any
-/// other leaf above level 0 yields `None`. NAPOT members are still level-0 leaves: the returned physical address is decoded per page
-/// ([`leaf_phys`]); the raw PTE bits carry N and the size encoding.
-///
-/// # Safety
-/// `root_virt` must be the direct-map virtual address of a valid 4 KiB user
-/// root page table frame.
-#[cfg(not(test))]
-pub unsafe fn translate_user_page(root_virt: u64, virt: u64) -> Option<(u64, u64)>
-{
-    use crate::mm::paging::phys_to_virt;
-
-    // SAFETY: root_virt is direct-map VA of a valid user root PT (caller
-    // contract); its reachable child frames are live PT-pool frames.
-    let l1 = unsafe { descend_existing(root_virt, virt, root_level(), 1, phys_to_virt) }?;
-    let parent = entry(l1, 1, virt)?;
-    if is_user_large_leaf(parent)
-    {
-        let member = large_leaf_member(parent.0, virt);
-        return Some((PageTableEntry(member).phys_addr(), member));
-    }
-    if !parent.is_present() || parent.0 & LEAF_BITS != 0
-    {
-        return None;
-    }
-    // SAFETY: a present non-leaf entry names a live leaf table.
-    let l0 = unsafe { table_at(phys_to_virt(parent.phys_addr())) };
-    let leaf = entry(l0, 0, virt)?;
-    if !leaf.is_present()
-    {
-        return None;
-    }
-
-    Some((leaf_phys(leaf, virt), leaf.0))
-}
-
-// ── Shootdown-elision classification ──────────────────────────────────────────
-
-/// Classify a leaf-PTE rewrite (`prior` → `new`) into a
-/// [`MapOutcome`](crate::mm::paging::MapOutcome) for shootdown elision.
-///
-/// `prior`/`new` are raw leaf PTE bits (`new` is presumed valid). A not-
-/// valid `prior` is a fresh map; a same-frame rights *widening* needs only the
-/// spurious-fault retry; any frame change or rights *narrowing* strands a
-/// dangerous stale entry and must shoot down. See
-/// [`MapOutcome`](crate::mm::paging::MapOutcome) and
-/// [memory-internals.md](../../../docs/memory-internals.md) § SMP TLB Shootdown
-/// for the full argument.
-fn classify_user_map(prior: u64, new: u64) -> crate::mm::paging::MapOutcome
-{
-    use crate::mm::paging::MapOutcome;
-
-    // Writers demote a NAPOT group before rewriting any member, so the
-    // prior PTE is always a plain per-page leaf whose PPN is the true PA.
-    debug_assert!(prior & NAPOT == 0, "classify_user_map on a NAPOT member");
-
-    if prior & VALID == 0
-    {
-        return MapOutcome::Fresh;
-    }
-    if PageTableEntry(prior).phys_addr() == PageTableEntry(new).phys_addr()
-        && map_rights_superset(new, prior)
-    {
-        MapOutcome::Widen
-    }
-    else
-    {
-        MapOutcome::Replace
-    }
-}
-
-/// Whether `new` grants every user access `prior` granted (leaf R/W/X bits).
-///
-/// Each access class checks its own bit: R (load), W (store), X (fetch).
-fn map_rights_superset(new: u64, prior: u64) -> bool
-{
-    let r_ok = prior & READ == 0 || new & READ != 0;
-    let w_ok = prior & WRITE == 0 || new & WRITE != 0;
-    let x_ok = prior & EXECUTE == 0 || new & EXECUTE != 0;
-    r_ok && w_ok && x_ok
-}
-
 // ── Spurious-fault classification ─────────────────────────────────────────────
 
 /// Whether a leaf PTE grants a user-mode `access`.
@@ -2850,7 +1190,7 @@ fn pte_permits_user_access(pte: u64, access: UserAccess) -> bool
     pte & VALID != 0 && pte & USER != 0 && pte & grant != 0
 }
 
-/// The access a user leaf PTE (from [`translate_user_page`]) grants, or
+/// The access a user leaf PTE (from `UserTables::translate`) grants, or
 /// `None` when it is not valid or not user-accessible: R, W and X as they are,
 /// and `cache` the memory type its PBMT selects (the decoder is
 /// `encoding::user_leaf_flags`).
@@ -2859,7 +1199,7 @@ pub fn user_leaf_flags(pte: u64) -> Option<PageFlags>
     super::encoding::user_leaf_flags(pte)
 }
 
-/// The [`LeafGrant`] a user leaf PTE (from [`translate_user_page`]) records
+/// The [`LeafGrant`] a user leaf PTE (from `UserTables::translate`) records
 /// in its RSW bits (the decoder is `encoding::user_leaf_grant`).
 pub fn user_leaf_grant(pte: u64) -> LeafGrant
 {
@@ -2916,7 +1256,8 @@ fn access_bits(access: UserAccess) -> u64
 /// reads A and D there for every page of the window. A promotion or demotion
 /// that replaces the word meanwhile fails the swap, and the retry walks
 /// again; a promotion's fence waits for this hart, so the bits a swap sets in
-/// the replaced table are folded into the megapage (`finish_user_promotion`).
+/// the replaced table are folded into the megapage
+/// (`UserTables::finish_promotion`).
 ///
 /// # Safety
 /// Must run in S-mode in the faulting thread's context, i.e. before `satp` has
@@ -2927,75 +1268,59 @@ pub unsafe fn user_fault_is_spurious(va: u64, access: UserAccess) -> bool
     use crate::mm::paging::phys_to_virt;
 
     // SAFETY: S-mode; reads satp to recover the active page-table root.
-    let root_virt = phys_to_virt(unsafe { read_root_phys() });
-    // SAFETY: root_virt is the direct-map VA of the active root; its tables
-    // stay allocated while this hart, with SIE clear, runs the space (above).
-    let Some(l1) = (unsafe { descend_existing(root_virt, va, root_level(), 1, phys_to_virt) })
+    let root = unsafe { read_root_phys() };
+    // SAFETY: the active root is a live table, reached through the direct map.
+    let root = unsafe { Root::at(phys_to_virt(root)) };
+    // SAFETY: the active root's tables stay allocated while this hart, with SIE
+    // clear, runs the space (above). Acquire: no lock is held, and a table a
+    // writer linked meanwhile is read after its entries.
+    let Some(directory) = (unsafe { find_table(root, va, 1, Ordering::Acquire, phys_to_virt) })
     else
     {
         return false;
     };
-    let Some(parent) = entry_mut(l1, 1, va)
-    else
+    let parent = directory.slot(1, va);
+    let parent_word = parent.load(Ordering::Acquire);
+    let phys = match Entries::directory(parent_word, 1)
     {
-        return false;
+        Directory::Table(phys) => phys,
+        Directory::Leaf if Entries::is_user_large_leaf(parent_word) =>
+        {
+            return set_leaf_bits(parent, parent_word, access);
+        }
+        Directory::Leaf | Directory::Absent => return false,
     };
-    // Acquire: a table a demotion linked meanwhile is read after its entries.
-    let parent_word = leaf_word(parent).load(Ordering::Acquire);
-    if is_user_large_leaf(PageTableEntry(parent_word))
-    {
-        if !pte_permits_user_access(parent_word, access)
-        {
-            return false;
-        }
-        if let Some(updated) = svade_update(parent_word, access)
-        {
-            // A failure means the entry changed; the retry re-evaluates it.
-            let _ = leaf_word(parent).compare_exchange(
-                parent_word,
-                updated,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
-        }
-        return true;
-    }
-    if parent_word & VALID == 0 || parent_word & LEAF_BITS != 0
-    {
-        return false;
-    }
     // SAFETY: a present non-leaf entry names a live leaf table, which stays
     // allocated while this hart, with SIE clear, runs the space (above).
-    let l0 = unsafe { table_at(phys_to_virt(PageTableEntry(parent_word).phys_addr())) };
-    let Some(slot) = entry_mut(l0, 0, va)
-    else
-    {
-        return false;
-    };
-    let word = leaf_word(slot);
-    let pte = word.load(Ordering::Relaxed);
-    if !pte_permits_user_access(pte, access)
-    {
-        return false;
-    }
-    if pte & NAPOT != 0
+    let table = unsafe { Table::at(phys_to_virt(phys)) };
+    let slot = table.slot(0, va);
+    let word = slot.load(Ordering::Relaxed);
+    if word & NAPOT != 0 && pte_permits_user_access(word, access)
     {
         // The hart may have read any alias of the group for this page, so the
         // faulting slot's own A and D do not show whether the alias it read
         // lacked them: set the bits on every alias that lacks them.
-        napot_set_bits(l0, va, pte, access_bits(access));
+        napot_set_bits(table, va, word, access_bits(access));
         return true;
     }
-    match svade_update(pte, access)
+    set_leaf_bits(slot, word, access)
+}
+
+/// Set the A and D bits `access` needs in `slot`, which held the leaf `word`,
+/// where it lacks them: whether the leaf permits the access. A failed swap
+/// means the entry changed, and the retried access evaluates it again.
+#[cfg(not(test))]
+fn set_leaf_bits(slot: &AtomicU64, word: u64, access: UserAccess) -> bool
+{
+    if !pte_permits_user_access(word, access)
     {
-        None => true,
-        Some(updated) =>
-        {
-            // A failure means the leaf changed; the retry re-evaluates it.
-            let _ = word.compare_exchange(pte, updated, Ordering::Relaxed, Ordering::Relaxed);
-            true
-        }
+        return false;
     }
+    if let Some(updated) = svade_update(word, access)
+    {
+        let _ = slot.compare_exchange(word, updated, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    true
 }
 
 /// The `FAULT_ACCESS_PRESENT` bit a fault message carries for a fault at the
@@ -3037,6 +1362,7 @@ pub unsafe fn flush_tlb_all()
 mod tests
 {
     use super::*;
+    use crate::mm::page_table::large_leaf_of;
 
     // ── PTE construction ──────────────────────────────────────────────────────
 
@@ -3044,7 +1370,7 @@ mod tests
     fn new_table_sets_valid_clears_rwx()
     {
         let pte = PageTableEntry::new_table(0x1000);
-        assert!(pte.is_present());
+        assert!(Entries::is_present(pte.0));
         assert_eq!(pte.0 & READ, 0);
         assert_eq!(pte.0 & WRITE, 0);
         assert_eq!(pte.0 & EXECUTE, 0);
@@ -3060,7 +1386,7 @@ mod tests
             cache: crate::mm::paging::CacheMode::WriteBack,
         };
         let pte = PageTableEntry::new_page(0x2000, flags);
-        assert!(pte.is_present());
+        assert!(Entries::is_present(pte.0));
         assert!(pte.0 & READ != 0);
         assert!(pte.0 & WRITE != 0);
         assert_eq!(pte.0 & EXECUTE, 0);
@@ -3072,7 +1398,7 @@ mod tests
     fn a_shadow_stack_page_is_writable_alone()
     {
         let pte = PageTableEntry::new_shadow_stack_page(0x5000);
-        assert!(pte.is_present());
+        assert!(Entries::is_present(pte.0));
         assert_eq!(pte.0 & (LEAF_BITS | USER | PBMT_MASK), WRITE);
         assert_eq!(pte.0 & (ACCESSED | DIRTY), ACCESSED | DIRTY);
         assert_eq!(pte.phys_addr(), 0x5000);
@@ -3163,6 +1489,18 @@ mod tests
         t
     }
 
+    /// Run `op` on a table that holds `words`, and write back what it leaves.
+    fn on<R>(words: &mut [PageTableEntry; 512], op: impl FnOnce(&Table) -> R) -> R
+    {
+        let table = Table::of(&words.map(|e| e.0));
+        let result = op(&table);
+        for (entry, word) in words.iter_mut().zip(table.words())
+        {
+            *entry = PageTableEntry(word);
+        }
+        result
+    }
+
     /// VA whose `vpn[0]` is `idx` (level-0 index ↔ VA bits [20:12]).
     fn va_at(idx: usize) -> u64
     {
@@ -3176,16 +1514,16 @@ mod tests
     fn napot_group_install_matches_per_page_promotion()
     {
         let mut promoted = table_with_run(16, 16, 0x1_0000, RAM_FLAGS);
-        try_promote_napot_64k(&mut promoted, va_at(16));
+        on(&mut promoted, |t| try_promote_napot_64k(t, va_at(16)));
         let mut t = [PageTableEntry(0); 512];
         let first = PageTableEntry::new_page(0x1_0000, RAM_FLAGS).0;
-        assert!(install_napot_group(&mut t, va_at(20), first));
+        assert!(on(&mut t, |t| install_napot_group(t, va_at(20), first)));
         assert!(t.iter().zip(&promoted).all(|(a, b)| a.0 == b.0));
 
         let mut busy = [PageTableEntry(0); 512];
         busy[25] = PageTableEntry::new_page(0x9000, RAM_FLAGS);
         let before = busy;
-        assert!(!install_napot_group(&mut busy, va_at(16), first));
+        assert!(!on(&mut busy, |t| install_napot_group(t, va_at(16), first)));
         assert!(busy.iter().zip(&before).all(|(a, b)| a.0 == b.0));
     }
 
@@ -3193,7 +1531,7 @@ mod tests
     fn napot_promotion_encodes_group()
     {
         let mut t = table_with_run(16, 16, 0x1_0000, MMIO_FLAGS);
-        try_promote_napot_64k(&mut t, va_at(20));
+        on(&mut t, |t| try_promote_napot_64k(t, va_at(20)));
         let first = t[16];
         assert_ne!(first.0 & NAPOT, 0);
         // ppn[3:0] must carry the 64 KiB size encoding.
@@ -3212,10 +1550,13 @@ mod tests
     fn napot_leaf_phys_reconstructs_all_offsets()
     {
         let mut t = table_with_run(0, 16, 0x1_0000, MMIO_FLAGS);
-        try_promote_napot_64k(&mut t, va_at(0));
+        on(&mut t, |t| try_promote_napot_64k(t, va_at(0)));
         for (i, entry) in t.iter().enumerate().take(16)
         {
-            assert_eq!(leaf_phys(*entry, va_at(i)), 0x1_0000 + i as u64 * 4096);
+            assert_eq!(
+                Entries::frame(entry.0, va_at(i)),
+                0x1_0000 + i as u64 * 4096
+            );
         }
     }
 
@@ -3224,9 +1565,9 @@ mod tests
     {
         let original = table_with_run(48, 16, 0x3_0000, MMIO_FLAGS);
         let mut t = original;
-        try_promote_napot_64k(&mut t, va_at(48));
+        on(&mut t, |t| try_promote_napot_64k(t, va_at(48)));
         assert_ne!(t[48].0 & NAPOT, 0);
-        demote_napot_64k(&mut t, va_at(50));
+        on(&mut t, |t| demote_napot_64k(t, va_at(50)));
         for i in 0..512
         {
             assert_eq!(t[i].0, original[i].0);
@@ -3245,18 +1586,18 @@ mod tests
     {
         let original = table_with_run(16, 16, 0x1_0000, RAM_FLAGS);
         let mut t = original;
-        try_promote_napot_64k(&mut t, va_at(16));
+        on(&mut t, |t| try_promote_napot_64k(t, va_at(16)));
         assert_ne!(t[16].0 & NAPOT, 0);
         assert_eq!(t[16].0 & PBMT_MASK, 0);
         for (i, entry) in t.iter().enumerate().skip(16).take(16)
         {
             assert_eq!(entry.0, t[16].0);
             assert_eq!(
-                leaf_phys(*entry, va_at(i)),
+                Entries::frame(entry.0, va_at(i)),
                 0x1_0000 + (i as u64 - 16) * 4096
             );
         }
-        demote_napot_64k(&mut t, va_at(30));
+        on(&mut t, |t| demote_napot_64k(t, va_at(30)));
         assert!(t.iter().zip(&original).all(|(a, b)| a.0 == b.0));
     }
 
@@ -3276,7 +1617,7 @@ mod tests
     {
         let mut t = table_with_run(16, 16, 0x1_0000, RAM_FLAGS);
         t[25] = PageTableEntry::new_page(0x1_0000 + 9 * 4096, MMIO_FLAGS);
-        try_promote_napot_64k(&mut t, va_at(16));
+        on(&mut t, |t| try_promote_napot_64k(t, va_at(16)));
         assert_eq!(t[16].0 & NAPOT, 0);
     }
 
@@ -3290,14 +1631,14 @@ mod tests
         original[19].0 &= !ACCESSED;
         original[23].0 &= !(ACCESSED | DIRTY);
         let mut t = original;
-        try_promote_napot_64k(&mut t, va_at(16));
+        on(&mut t, |t| try_promote_napot_64k(t, va_at(16)));
         assert_ne!(t[16].0 & NAPOT, 0);
         for i in 16..32
         {
             assert_eq!(t[i].0 & MEMBER_OWN, original[i].0 & MEMBER_OWN);
             assert_eq!(t[i].0 & !MEMBER_OWN, t[16].0 & !MEMBER_OWN);
         }
-        demote_napot_64k(&mut t, va_at(16));
+        on(&mut t, |t| demote_napot_64k(t, va_at(16)));
         let group_bits = original[16..32]
             .iter()
             .fold(0, |bits, e| bits | (e.0 & MEMBER_OWN));
@@ -3315,51 +1656,18 @@ mod tests
     fn napot_demotion_gives_every_page_the_groups_accessed_and_dirty()
     {
         let mut t = table_with_run(16, 16, 0x1_0000, RAM_FLAGS);
-        try_promote_napot_64k(&mut t, va_at(16));
+        on(&mut t, |t| try_promote_napot_64k(t, va_at(16)));
         for entry in &mut t[16..32]
         {
             entry.0 &= !(ACCESSED | DIRTY);
         }
         t[25].0 |= ACCESSED | DIRTY;
-        demote_napot_64k(&mut t, va_at(16));
+        on(&mut t, |t| demote_napot_64k(t, va_at(16)));
         for entry in &t[16..32]
         {
             assert_eq!(entry.0 & NAPOT, 0);
             assert_eq!(entry.0 & MEMBER_OWN, ACCESSED | DIRTY);
         }
-    }
-
-    // Defect caught: a harvest clearing members of a group its span cuts, or
-    // of a group the read did not report whole, which may hold the only
-    // record of an access to a page outside the span or not reported.
-    #[test]
-    fn napot_group_clearable_only_when_covered_and_reported_whole()
-    {
-        let base = 0x40_0000;
-        let group = 16 * 4096;
-        let all = |_: u64| true;
-        let page = base + 3 * 4096;
-        assert!(napot_group_clearable(page, base, base + group, &all));
-        assert!(napot_group_clearable(
-            page,
-            base - 4096,
-            base + 2 * group,
-            &all
-        ));
-        assert!(!napot_group_clearable(
-            page,
-            base,
-            base + group - 4096,
-            &all
-        ));
-        assert!(!napot_group_clearable(
-            page,
-            base + 4096,
-            base + group,
-            &all
-        ));
-        let but_one = |va: u64| va != base + 9 * 4096;
-        assert!(!napot_group_clearable(page, base, base + group, &but_one));
     }
 
     // Defect caught: a member read as not accessed because the hart set A on
@@ -3368,14 +1676,14 @@ mod tests
     fn napot_group_reads_accessed_when_any_member_has_accessed()
     {
         let mut t = table_with_run(16, 16, 0x1_0000, RAM_FLAGS);
-        try_promote_napot_64k(&mut t, va_at(16));
+        on(&mut t, |t| try_promote_napot_64k(t, va_at(16)));
         for entry in &mut t[16..32]
         {
             entry.0 &= !ACCESSED;
         }
-        assert!(!napot_group_accessed(&mut t, va_at(18)));
+        assert!(!on(&mut t, |t| napot_group_accessed(t, va_at(18))));
         t[29].0 |= ACCESSED;
-        assert!(napot_group_accessed(&mut t, va_at(18)));
+        assert!(on(&mut t, |t| napot_group_accessed(t, va_at(18))));
     }
 
     // Defect caught: the fault path set A on the faulting slot alone, so a
@@ -3384,13 +1692,15 @@ mod tests
     fn napot_set_bits_sets_every_alias()
     {
         let mut t = table_with_run(16, 16, 0x1_0000, RAM_FLAGS);
-        try_promote_napot_64k(&mut t, va_at(16));
+        on(&mut t, |t| try_promote_napot_64k(t, va_at(16)));
         for entry in &mut t[16..32]
         {
             entry.0 &= !(ACCESSED | DIRTY);
         }
         let member = t[20].0;
-        napot_set_bits(&mut t, va_at(20), member, ACCESSED | DIRTY);
+        on(&mut t, |t| {
+            napot_set_bits(t, va_at(20), member, ACCESSED | DIRTY);
+        });
         for entry in &t[16..32]
         {
             assert_eq!(entry.0, member | ACCESSED | DIRTY);
@@ -3403,7 +1713,7 @@ mod tests
     fn napot_set_bits_skips_a_slot_no_longer_an_alias()
     {
         let mut t = table_with_run(16, 16, 0x1_0000, RAM_FLAGS);
-        try_promote_napot_64k(&mut t, va_at(16));
+        on(&mut t, |t| try_promote_napot_64k(t, va_at(16)));
         for entry in &mut t[16..32]
         {
             entry.0 &= !ACCESSED;
@@ -3411,7 +1721,7 @@ mod tests
         let member = t[16].0;
         let replaced = PageTableEntry::new_page(0x9_0000, RAM_FLAGS).0 & !ACCESSED;
         t[21] = PageTableEntry(replaced);
-        napot_set_bits(&mut t, va_at(16), member, ACCESSED);
+        on(&mut t, |t| napot_set_bits(t, va_at(16), member, ACCESSED));
         assert_eq!(t[21].0, replaced);
         for i in (16..32).filter(|&i| i != 21)
         {
@@ -3425,7 +1735,7 @@ mod tests
         let mut t = table_with_run(16, 16, 0x1_0000, MMIO_FLAGS);
         t[20] = PageTableEntry::new_page(0x9_0000, MMIO_FLAGS);
         let before = t[16].0;
-        try_promote_napot_64k(&mut t, va_at(16));
+        on(&mut t, |t| try_promote_napot_64k(t, va_at(16)));
         assert_eq!(t[16].0, before);
         assert_eq!(t[16].0 & NAPOT, 0);
     }
@@ -3434,7 +1744,7 @@ mod tests
     fn napot_promotion_refused_for_partial_group()
     {
         let mut t = table_with_run(16, 15, 0x1_0000, MMIO_FLAGS);
-        try_promote_napot_64k(&mut t, va_at(16));
+        on(&mut t, |t| try_promote_napot_64k(t, va_at(16)));
         assert_eq!(t[16].0 & NAPOT, 0);
     }
 
@@ -3443,7 +1753,7 @@ mod tests
     {
         // Contiguous but starting at a non-64 KiB-aligned PA.
         let mut t = table_with_run(16, 16, 0x1_1000, MMIO_FLAGS);
-        try_promote_napot_64k(&mut t, va_at(16));
+        on(&mut t, |t| try_promote_napot_64k(t, va_at(16)));
         assert_eq!(t[16].0 & NAPOT, 0);
     }
 
@@ -3458,7 +1768,7 @@ mod tests
                 ..MMIO_FLAGS
             },
         );
-        try_promote_napot_64k(&mut t, va_at(16));
+        on(&mut t, |t| try_promote_napot_64k(t, va_at(16)));
         assert_eq!(t[16].0 & NAPOT, 0);
     }
 
@@ -3468,12 +1778,6 @@ mod tests
         let pa: u64 = 0x8020_0000;
         let pte = PageTableEntry::new_table(pa);
         assert_eq!(pte.phys_addr(), pa);
-    }
-
-    #[test]
-    fn is_present_false_for_zero_entry()
-    {
-        assert!(!PageTableEntry(0).is_present());
     }
 
     // ── VA index extraction ───────────────────────────────────────────────────
@@ -3486,15 +1790,15 @@ mod tests
         for mode in ALL_MODES
         {
             let top = mode.levels() - 1;
-            assert_eq!(vpn_index(top, mode.kernel_va_base()), 256);
+            assert_eq!(table_index(top, mode.kernel_va_base()), 256);
             for level in 0..top
             {
-                assert_eq!(vpn_index(level, mode.kernel_va_base()), 0);
+                assert_eq!(table_index(level, mode.kernel_va_base()), 0);
             }
         }
         // The direct map sits at the active mode's kernel-half base
         // (host-test default: Sv48).
-        assert_eq!(vpn_index(3, crate::mm::paging::direct_map_base()), 256);
+        assert_eq!(table_index(3, crate::mm::paging::direct_map_base()), 256);
     }
 
     #[test]
@@ -3502,10 +1806,10 @@ mod tests
     {
         // The kernel links at the top-2-GiB VA, canonical in every mode.
         let kv: u64 = 0xFFFF_FFFF_8000_0000;
-        assert_eq!(vpn_index(PagingMode::Sv39.levels() - 1, kv), 510);
-        assert_eq!(vpn_index(PagingMode::Sv48.levels() - 1, kv), 511);
-        assert_eq!(vpn_index(PagingMode::Sv57.levels() - 1, kv), 511);
-        assert_eq!(vpn_index(1, kv), 0);
+        assert_eq!(table_index(PagingMode::Sv39.levels() - 1, kv), 510);
+        assert_eq!(table_index(PagingMode::Sv48.levels() - 1, kv), 511);
+        assert_eq!(table_index(PagingMode::Sv57.levels() - 1, kv), 511);
+        assert_eq!(table_index(1, kv), 0);
     }
 
     #[test]
@@ -3584,324 +1888,10 @@ mod tests
         assert_eq!(svade_update(rw | ACCESSED | DIRTY, UserAccess::Store), None);
     }
 
-    // ── Shootdown-elision classification ───────────────────────────────────────
-
-    use crate::mm::paging::MapOutcome;
-
-    const FRAME_A: u64 = 0x10_000;
-    const FRAME_B: u64 = 0x20_000;
-
-    /// The rights of a test leaf, as the classification cases need them.
-    #[derive(Clone, Copy)]
-    enum Rights
-    {
-        ReadOnly,
-        Writable,
-        Executable,
-    }
-
-    /// Raw leaf PTE bits: valid user page on `frame` with `rights`.
-    fn leaf(frame: u64, rights: Rights) -> u64
-    {
-        let pte = VALID | USER | ((frame >> 12) << 10) | READ;
-        match rights
-        {
-            Rights::ReadOnly => pte,
-            Rights::Writable => pte | WRITE,
-            Rights::Executable => pte | EXECUTE,
-        }
-    }
-
-    #[test]
-    fn classify_fresh_when_prior_invalid()
-    {
-        assert_eq!(
-            classify_user_map(0, leaf(FRAME_A, Rights::Writable)),
-            MapOutcome::Fresh
-        );
-    }
-
-    #[test]
-    fn classify_widen_when_adding_write_same_frame()
-    {
-        let prior = leaf(FRAME_A, Rights::ReadOnly); // R--
-        let new = leaf(FRAME_A, Rights::Writable); // RW-
-        assert_eq!(classify_user_map(prior, new), MapOutcome::Widen);
-    }
-
-    #[test]
-    fn classify_widen_when_adding_exec_same_frame()
-    {
-        let prior = leaf(FRAME_A, Rights::ReadOnly); // R--
-        let new = leaf(FRAME_A, Rights::Executable); // R-X
-        assert_eq!(classify_user_map(prior, new), MapOutcome::Widen);
-    }
-
-    #[test]
-    fn classify_widen_when_identical()
-    {
-        let pte = leaf(FRAME_A, Rights::Writable);
-        assert_eq!(classify_user_map(pte, pte), MapOutcome::Widen);
-    }
-
-    #[test]
-    fn classify_replace_when_narrowing_write()
-    {
-        let prior = leaf(FRAME_A, Rights::Writable); // RW-
-        let new = leaf(FRAME_A, Rights::ReadOnly); // R--
-        assert_eq!(classify_user_map(prior, new), MapOutcome::Replace);
-    }
-
-    #[test]
-    fn classify_replace_when_narrowing_exec()
-    {
-        let prior = leaf(FRAME_A, Rights::Executable); // R-X
-        let new = leaf(FRAME_A, Rights::ReadOnly); // R--
-        assert_eq!(classify_user_map(prior, new), MapOutcome::Replace);
-    }
-
-    #[test]
-    fn classify_replace_when_frame_changes()
-    {
-        let prior = leaf(FRAME_A, Rights::Writable);
-        let new = leaf(FRAME_B, Rights::Writable);
-        assert_eq!(classify_user_map(prior, new), MapOutcome::Replace);
-    }
-
-    // ── Leaf scan ─────────────────────────────────────────────────────────────
-
-    /// A page-table frame on the host heap; its host address stands for its
-    /// physical address (host addresses lie below bit 56, so `PPN_MASK` keeps
-    /// them), and the scan reaches it through an identity translation.
-    #[repr(C, align(4096))]
-    struct Table([PageTableEntry; 512]);
-
-    /// A user space under a mode, built on host frames: the path from the root
-    /// to one level-1 table over the 1 GiB-aligned `base`, whose entry 0 and
-    /// entry 2 name leaf tables, whose entry 1 is a user megapage, and whose
-    /// entry 3 is a supervisor megapage over the bait, every entry of which is
-    /// a valid user "leaf", so a scan that read a megapage's frame as a table
-    /// would report them. Entry 2's table holds a NAPOT group in slots 16..32.
-    /// `leaves` lists each leaf in VA order, the user megapage's 512 pages
-    /// among them.
-    struct Space
-    {
-        _boxes: Vec<Box<Table>>,
-        root: u64,
-        top: usize,
-        base: u64,
-        leaves: Vec<(u64, u64, u64)>,
-    }
-
-    impl Space
-    {
-        /// The end of the level-1 table's span: every leaf lies below it.
-        fn hi(&self) -> u64
-        {
-            self.base + (1 << 30)
-        }
-
-        /// Scan `[start, hi)` with `budget`, taking every leaf until
-        /// `refuse` names one; the leaves taken and where the scan stopped.
-        fn scan(
-            &self,
-            start: u64,
-            budget: usize,
-            refuse: Option<u64>,
-        ) -> (Vec<(u64, u64, u64)>, u64)
-        {
-            let mut got = Vec::new();
-            let mut on_leaf = |va, pa, bits| {
-                if refuse == Some(va)
-                {
-                    return false;
-                }
-                got.push((va, pa, bits));
-                true
-            };
-            let mut scan = LeafScan {
-                budget,
-                to_virt: |pa| pa,
-                on_leaf: &mut on_leaf,
-            };
-            // SAFETY: every table of the space is a live host frame reached
-            // through its address (identity translation); the boxes are not
-            // touched while the scan reads.
-            let stop = unsafe { scan.table(self.root, self.top, start, self.hi()) };
-            (got, stop.unwrap_or(self.hi()))
-        }
-    }
-
-    fn base_for(mode: PagingMode) -> u64
-    {
-        match mode
-        {
-            PagingMode::Sv39 => 0x20_4000_0000,
-            PagingMode::Sv48 => 0x7F_4000_0000,
-            PagingMode::Sv57 => 0x00F0_7F40_4000_0000,
-        }
-    }
-
-    /// The frame of the user megapage of [`space`]: 2 MiB-aligned.
-    const LARGE_BASE: u64 = 0xC000_0000;
-
-    fn space(mode: PagingMode) -> Space
-    {
-        let base = base_for(mode);
-        let top = mode.levels() - 1;
-        // The path's tables (root to level 1), two leaf tables, the bait.
-        let mut boxes: Vec<Box<Table>> = (0..top + 3)
-            .map(|_| Box::new(Table([PageTableEntry(0); 512])))
-            .collect();
-        let addr = |t: &Table| core::ptr::from_ref(t) as u64;
-        let addrs: Vec<u64> = boxes.iter().map(|t| addr(t)).collect();
-        let (l1, pt_a, pt_b, bait) = (top - 1, top, top + 1, top + 2);
-        for (i, level) in (2..=top).rev().enumerate()
-        {
-            boxes[i].0[vpn_index(level, base)] = PageTableEntry::new_table(addrs[i + 1]);
-        }
-        let ppn = |pa: u64| (pa >> 2) & PPN_MASK;
-        boxes[bait].0 = [PageTableEntry(VALID | READ | USER | ppn(addrs[bait])); 512];
-        boxes[l1].0[0] = PageTableEntry::new_table(addrs[pt_a]);
-        let large = VALID | READ | WRITE | USER | ACCESSED | DIRTY | ppn(LARGE_BASE);
-        boxes[l1].0[1] = PageTableEntry(large);
-        boxes[l1].0[2] = PageTableEntry::new_table(addrs[pt_b]);
-        boxes[l1].0[3] = PageTableEntry(VALID | READ | ppn(addrs[bait]));
-        let mut leaves = Vec::new();
-        for (pt, l1_index, slot, write) in [
-            (pt_a, 0u64, 0usize, WRITE),
-            (pt_a, 0, 1, WRITE),
-            (pt_a, 0, 2, EXECUTE),
-            (pt_a, 0, 511, 0),
-            (pt_b, 2, 0, WRITE),
-        ]
-        {
-            let va = base + (l1_index << 21) + ((slot as u64) << 12);
-            let frame = 0x8000_0000 + ((slot as u64) << 12) + (l1_index << 24);
-            let bits = VALID | READ | USER | write | ppn(frame);
-            boxes[pt].0[slot] = PageTableEntry(bits);
-            leaves.push((va, frame, bits));
-            if l1_index == 0 && slot == 511
-            {
-                for page in 0..512u64
-                {
-                    let frame = LARGE_BASE + (page << 12);
-                    leaves.push((
-                        base + (1 << 21) + (page << 12),
-                        frame,
-                        (large & !PPN_MASK) | ppn(frame),
-                    ));
-                }
-            }
-        }
-        // A 64 KiB NAPOT group over a 64 KiB-aligned base: each member carries
-        // the base's PPN with the size encoding in ppn[3:0].
-        let napot_base = 0x9000_0000u64;
-        let member = VALID | READ | USER | PBMT_IO | NAPOT | ppn(napot_base) | NAPOT_64K_PPN;
-        for (slot, entry) in boxes[pt_b].0.iter_mut().enumerate().skip(16).take(16)
-        {
-            *entry = PageTableEntry(member);
-            let va = base + (2 << 21) + ((slot as u64) << 12);
-            leaves.push((va, napot_base + ((slot as u64 - 16) << 12), member));
-        }
-        Space {
-            _boxes: boxes,
-            root: addrs[0],
-            top,
-            base,
-            leaves,
-        }
-    }
-
-    // The defects caught: a scan that misses a leaf, reports one out of VA
-    // order or with another frame or bits, reports a NAPOT member's group
-    // base instead of its own frame, or reads a megapage's frame as a table.
-    #[test]
-    fn a_leaf_scan_reports_every_valid_leaf_in_va_order()
-    {
-        for mode in ALL_MODES
-        {
-            let s = space(mode);
-            let (got, stop) = s.scan(s.base, usize::MAX, None);
-            assert_eq!(got, s.leaves, "{mode:?}");
-            assert_eq!(stop, s.hi(), "{mode:?}");
-            let (got, _) = s.scan(s.leaves[2].0, usize::MAX, None);
-            assert_eq!(got, s.leaves[2..], "{mode:?}: a scan from a leaf's VA");
-        }
-    }
-
-    // The defects caught: a budget that is not honoured, a resume VA that
-    // skips a leaf or repeats one, or a resumed scan that makes no progress.
-    #[test]
-    fn a_budgeted_leaf_scan_resumes_where_it_stopped()
-    {
-        for mode in ALL_MODES
-        {
-            let s = space(mode);
-            for budget in [s.top + 1, s.top + 2, s.top + 5, 64, 600]
-            {
-                let mut all = Vec::new();
-                let mut start = s.base;
-                while start < s.hi()
-                {
-                    let (got, stop) = s.scan(start, budget, None);
-                    assert!(
-                        stop > start,
-                        "{mode:?} budget {budget}: no progress at {start:#x}"
-                    );
-                    all.extend(got);
-                    start = stop;
-                }
-                assert_eq!(all, s.leaves, "{mode:?} budget {budget}");
-            }
-        }
-    }
-
-    // The defect caught: a refused leaf that is skipped instead of reported as
-    // the place to resume, a page of a megapage included, and a scan resumed
-    // inside a megapage's window that does not start at the page it names.
-    #[test]
-    fn a_refused_leaf_stops_the_scan_at_its_va()
-    {
-        for mode in ALL_MODES
-        {
-            let s = space(mode);
-            for refused in [4, 100, 515, 517, 520]
-            {
-                let (got, stop) = s.scan(s.base, usize::MAX, Some(s.leaves[refused].0));
-                assert_eq!(got, s.leaves[..refused], "{mode:?} {refused}");
-                assert_eq!(stop, s.leaves[refused].0, "{mode:?} {refused}");
-                let (rest, _) = s.scan(stop, usize::MAX, None);
-                assert_eq!(rest, s.leaves[refused..], "{mode:?} {refused}");
-            }
-        }
-    }
-
-    // The defect caught: a large leaf whose pages are not each charged to the
-    // budget, so that one entry of it passes 512 pages and the scan holds
-    // pt_lock past the budget's bound; and a scan stopped inside the window
-    // that does not name the first page it did not pass.
-    #[test]
-    fn each_page_of_a_large_leaf_costs_one_budget_entry()
-    {
-        for mode in ALL_MODES
-        {
-            let s = space(mode);
-            let window = s.base + (1 << 21);
-            // leaves[4] is the large leaf's first page, after pt_a's four.
-            assert_eq!(s.leaves[4].0, window, "{mode:?}");
-            for pages in [1usize, 2, 17, 511]
-            {
-                // One entry at each level from the root to the large leaf's.
-                let (got, stop) = s.scan(window, s.top + pages, None);
-                assert_eq!(got, s.leaves[4..4 + pages], "{mode:?} {pages}");
-                assert_eq!(stop, window + ((pages as u64) << 12), "{mode:?} {pages}");
-            }
-        }
-    }
-
     // ── Megapages ─────────────────────────────────────────────────────────────
 
+    /// The NAPOT size field, `ppn[3:0]`, in PTE bit position.
+    const NAPOT_PPN_FIELD: u64 = 0xF << 10;
     /// A 2 MiB-aligned frame for the windows below.
     const WINDOW_BASE: u64 = 0x1_4000_0000;
     /// A writable data leaf's bits outside the frame, as `new_page` makes
@@ -3942,7 +1932,7 @@ mod tests
 
     fn promote(words: &[u64]) -> Option<u64>
     {
-        large_leaf_of(|i| words[i])
+        large_leaf_of(&Table::of(words))
     }
 
     fn megapage(attrs: u64) -> u64
@@ -4029,10 +2019,10 @@ mod tests
     {
         let leaf = megapage(DATA);
         let plain: Vec<u64> = (0..512u64)
-            .map(|i| large_leaf_member(leaf, i << 12))
+            .map(|i| Entries::large_leaf_member(leaf, i << 12))
             .collect();
         let grouped: Vec<u64> = (0..512u64)
-            .map(|i| large_leaf_napot_member(leaf, i << 12))
+            .map(|i| Entries::demoted_member(leaf, i << 12))
             .collect();
         assert_eq!(plain, window(WINDOW_BASE, DATA));
         assert_eq!(grouped, napot_window(WINDOW_BASE, DATA));
@@ -4040,12 +2030,12 @@ mod tests
         {
             let va = 0x7f_0020_0000 + (i << 12);
             assert_eq!(
-                large_leaf_frame(leaf, va + 0x123),
+                Entries::large_leaf_frame(leaf, va + 0x123),
                 WINDOW_BASE + (i << 12),
                 "page {i}"
             );
             assert_eq!(
-                leaf_phys(PageTableEntry(g), va),
+                Entries::frame(g, va),
                 PageTableEntry(p).phys_addr(),
                 "page {i}"
             );
@@ -4063,9 +2053,11 @@ mod tests
         }
         assert_eq!(promote(&plain), Some(leaf));
         assert_eq!(promote(&grouped), Some(leaf));
-        assert!(is_user_large_leaf(PageTableEntry(leaf)));
-        assert!(!is_user_large_leaf(PageTableEntry(leaf & !USER)));
-        assert!(!is_user_large_leaf(PageTableEntry(leaf & !VALID)));
-        assert!(!is_user_large_leaf(PageTableEntry::new_table(WINDOW_BASE)));
+        assert!(Entries::is_user_large_leaf(leaf));
+        assert!(!Entries::is_user_large_leaf(leaf & !USER));
+        assert!(!Entries::is_user_large_leaf(leaf & !VALID));
+        assert!(!Entries::is_user_large_leaf(
+            PageTableEntry::new_table(WINDOW_BASE).0
+        ));
     }
 }

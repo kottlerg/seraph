@@ -30,6 +30,8 @@ pub mod child_stack_guard;
 pub mod cpu_stop_restart;
 pub mod cross_cspace_revoke_no_alias;
 pub mod cspace_nested_teardown;
+pub mod cspace_release_continued;
+pub mod cspace_waiters_teardown;
 pub mod death_notification_late_bind;
 pub mod death_observer_outlives_queue_caps;
 pub mod destroyed_source_interrupts;
@@ -195,6 +197,26 @@ pub fn run_all(ctx: &TestContext)
     run_integration_test!(
         "integration::cspace_nested_teardown",
         cspace_nested_teardown::run(ctx)
+    );
+    run_integration_test!(
+        "integration::cspace_waiters_teardown",
+        cspace_waiters_teardown::run(ctx)
+    );
+    run_integration_test!(
+        "integration::cspace_release_continued::gives_way",
+        cspace_release_continued::gives_way(ctx)
+    );
+    run_integration_test!(
+        "integration::cspace_release_continued::thread_ends",
+        cspace_release_continued::thread_ends(ctx)
+    );
+    run_integration_test!(
+        "integration::cspace_release_continued::another_delete",
+        cspace_release_continued::another_delete(ctx)
+    );
+    run_integration_test!(
+        "integration::cspace_release_continued::woken_at_its_steps",
+        cspace_release_continued::woken_at_its_steps(ctx)
     );
     run_integration_test!(
         "integration::mem_map_retyped_refused",

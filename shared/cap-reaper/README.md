@@ -1,0 +1,78 @@
+# shared/cap-reaper
+
+A thread that ends the capabilities a server's clients can derive from, for `std` services.
+
+---
+
+## Overview
+
+A client derives what it likes from a capability a server gave it. The server's revoke of that
+capability frees what one `SYS_CAP_REVOKE` covers and returns `Interrupted` while descendants are
+left ([Syscalls](../../core/kernel/docs/syscalls.md) § `SYS_CAP_REVOKE`), so how long the capability
+takes to end is the client's choice. A server's thread that serves other clients therefore makes
+no such revoke itself. It withdraws the client's authority in its own tables, which takes a bounded
+time, and hands the capabilities to a `Reaper`.
+
+`Reaper::start` starts the reaper's one thread, for the process's life, with a function `finish` of
+the server's. The server's threads share the `Reaper`:
+
+| Call | When |
+|---|---|
+| `promise` | Before the server makes the capability. Reserves room for its end, and is refused when the heap cannot grow, so what is made can always be ended. |
+| `withdraw` | The capability was not made after all, or the server deleted it itself. |
+| `hand` | The capability is to end. Neither fails nor allocates. |
+| `take_done` | The server asks what has ended since. |
+
+A `Reap` is the end of up to `N` capabilities in their order, each deleted (`End::Delete`: what the
+client derived from its own copy stays the client's) or revoked and then deleted (`End::Revoke`).
+The thread carries it on until its capabilities are gone or a call returns `Interrupted`, and an
+unfinished end goes behind the others. A client that derived a large tree so puts one turn ahead of
+another client's end, not the tree. Any number of ends are under way at once.
+
+`finish` runs on the reaper's thread when the last capability of an end is gone. It does what must
+follow the end, such as giving an object's memory back, and returns a report for `take_done`, or
+`None`. An end counts against the promised room until `finish` returned `None` for it or its report
+is taken, so a server that bounds what it promises one client bounds what the reaper owes that
+client. Every other end waits while `finish` runs, so it waits for no client. No lock is held across
+a capability syscall or `finish`.
+
+The order of the calls, the queue's room and turns, and the thread itself are host-tested, with
+functions in place of the capability syscalls.
+
+---
+
+## Source Layout
+
+```
+shared/cap-reaper/
+├── Cargo.toml
+├── README.md
+└── src/
+    ├── lib.rs                  # Crate root: the modules and their exports
+    ├── reap.rs                 # Reap and End: the end of a few capabilities, over several turns
+    ├── queue.rs                # ReapQueue: the promised room, the turns, the reports
+    └── reaper.rs               # Reaper: the thread, and what a server calls
+```
+
+---
+
+## Consumers
+
+| Consumer | Ends |
+|---|---|
+| [`services/drivers/virtio/blk`](../../services/drivers/virtio/blk/README.md) | The capabilities of ended regions and the endpoints of retired partition grants |
+
+---
+
+## Relevant Design Documents
+
+| Document | Content |
+|---|---|
+| [docs/threat-model.md](../../docs/threat-model.md) | § IPC Handlers: what one client can take of a service's time |
+| [docs/capability-model.md](../../docs/capability-model.md) | Derivation and revocation |
+
+---
+
+## Summarized By
+
+None

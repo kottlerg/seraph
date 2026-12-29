@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// shared/cap-reaper/src/reap.rs
+
+//! The end of a few capabilities, carried on over several turns ([`Reap`]).
+
+use syscall_abi::SyscallError;
+
+/// How one capability of a [`Reap`] goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End
+{
+    /// Delete it: what a client derived from its own copy is the client's.
+    Delete,
+    /// Revoke everything derived from it, then delete it.
+    Revoke,
+}
+
+/// Up to `N` capabilities that end together, in their order, and what they
+/// were of (`what`), which the reaper's thread hands to the server's `finish`
+/// when the last is gone ([`Reaper::start`]).
+///
+/// [`Reaper::start`]: crate::Reaper::start
+#[derive(Debug, PartialEq, Eq)]
+pub struct Reap<D, const N: usize>
+{
+    what: D,
+    /// Each capability and how it goes; an entry of slot 0 names none.
+    caps: [(u64, End); N],
+    /// The first of `caps` still to go.
+    at: usize,
+}
+
+impl<D, const N: usize> Reap<D, N>
+{
+    /// The end of `caps` in their order, an entry of slot 0 naming none.
+    #[must_use]
+    pub const fn new(what: D, caps: [(u64, End); N]) -> Self
+    {
+        Self { what, caps, at: 0 }
+    }
+
+    /// Carry the end on with `revoke` and `delete` until every capability is
+    /// gone, `Ok` with what they were of, or until a call returns
+    /// `Interrupted` with its work unfinished, `Err` with the rest, for a later
+    /// turn. Any other error is passed over: the slot names nothing the server
+    /// still holds.
+    pub(crate) fn turn(
+        mut self,
+        revoke: &mut impl FnMut(u64) -> Result<(), i64>,
+        delete: &mut impl FnMut(u64) -> Result<(), i64>,
+    ) -> Result<D, Self>
+    {
+        let interrupted = Err(SyscallError::Interrupted as i64);
+        while let Some(&(cap, end)) = self.caps.get(self.at)
+        {
+            if cap != 0
+                && ((end == End::Revoke && revoke(cap) == interrupted)
+                    || delete(cap) == interrupted)
+            {
+                return Err(self);
+            }
+            self.at = self.at.saturating_add(1);
+        }
+        Ok(self.what)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests
+{
+    use super::*;
+
+    /// A kernel whose revokes each cover `batch` of a slot's descendants.
+    pub(crate) struct Trees
+    {
+        /// `(slot, descendants)` of each live slot.
+        pub(crate) slots: Vec<(u64, u32)>,
+        pub(crate) batch: u32,
+        pub(crate) log: Vec<(&'static str, u64)>,
+    }
+
+    impl Trees
+    {
+        pub(crate) fn new(batch: u32, slots: &[(u64, u32)]) -> Self
+        {
+            Self {
+                slots: slots.to_vec(),
+                batch,
+                log: Vec::new(),
+            }
+        }
+
+        pub(crate) fn revoke(&mut self, slot: u64) -> Result<(), i64>
+        {
+            self.log.push(("revoke", slot));
+            let (_, left) = self.slots.iter_mut().find(|(s, _)| *s == slot).unwrap();
+            *left = left.saturating_sub(self.batch);
+            if *left == 0
+            {
+                Ok(())
+            }
+            else
+            {
+                Err(SyscallError::Interrupted as i64)
+            }
+        }
+
+        pub(crate) fn delete(&mut self, slot: u64)
+        {
+            self.log.push(("delete", slot));
+            self.slots.retain(|(s, _)| *s != slot);
+        }
+
+        /// One turn of `end` on this kernel.
+        pub(crate) fn turn<D, const N: usize>(&mut self, end: Reap<D, N>) -> Result<D, Reap<D, N>>
+        {
+            let trees = std::cell::RefCell::new(self);
+            end.turn(&mut |s| trees.borrow_mut().revoke(s), &mut |s| {
+                trees.borrow_mut().delete(s);
+                Ok(())
+            })
+        }
+    }
+
+    // Defect caught: an interrupted end begun again from its first capability,
+    // a capability deleted while its descendants stand, a client's own copies
+    // of a capability it lent revoked, or a call made on slot 0.
+    #[test]
+    fn an_end_goes_on_where_it_stopped_and_revokes_what_it_must()
+    {
+        let mut trees = Trees::new(10, &[(1, 5), (2, 15), (3, 0)]);
+        let end = Reap::new(
+            7,
+            [
+                (1, End::Delete),
+                (0, End::Revoke),
+                (2, End::Revoke),
+                (3, End::Revoke),
+            ],
+        );
+        let rest = trees.turn(end).unwrap_err();
+        assert_eq!(trees.turn(rest), Ok(7));
+        assert_eq!(
+            trees.log,
+            [
+                ("delete", 1),
+                ("revoke", 2),
+                ("revoke", 2),
+                ("delete", 2),
+                ("revoke", 3),
+                ("delete", 3),
+            ]
+        );
+    }
+
+    // Defect caught: an end that stops for good, or never, at a slot that
+    // names nothing any more.
+    #[test]
+    fn an_error_other_than_interrupted_is_passed_over()
+    {
+        let refused = Err(SyscallError::InvalidCapability as i64);
+        let mut deleted = Vec::new();
+        let end = Reap::new((), [(4, End::Revoke), (5, End::Delete)]);
+        let done = end.turn(&mut |_| refused, &mut |slot| {
+            deleted.push(slot);
+            refused
+        });
+        assert_eq!(done, Ok(()));
+        assert_eq!(deleted, [4, 5]);
+    }
+}

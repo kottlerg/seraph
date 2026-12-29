@@ -57,14 +57,12 @@ unsafe fn resolve_src_cap(
 
 /// Revalidate `handle`'s slot under `DERIVATION_LOCK` before its object is
 /// touched or the tree is edited around it: same tag-bearing occupancy, same
-/// generation, same `object`, no pin in flight
+/// generation, same `object`, not buried by a derive that paid for a revoke
 /// (`core/kernel/docs/capability-internals.md` § Global Derivation Lock).
 ///
 /// # Errors
 ///
-/// `InvalidCapability` when the slot no longer holds the resolved cap;
-/// `InvalidState` when the slot is pinned by a revoke in flight on it
-/// (transient: retry after the revoke completes).
+/// `InvalidCapability` when the slot no longer holds the resolved cap.
 ///
 /// # Safety
 ///
@@ -80,17 +78,14 @@ pub(super) unsafe fn revalidate_src_under_lock(
     // SAFETY: caller contract.
     let slot = unsafe { (*cspace).slot(syscall::cap_handle_index(handle)) }
         .ok_or(SyscallError::InvalidCapability)?;
-    if slot.tag() == crate::cap::slot::CapTag::Null
-        || slot.generation() != syscall::cap_handle_gen(handle)
-        || slot.object() != Some(object)
+    if slot.word().resolves(syscall::cap_handle_gen(handle)) && slot.object() == Some(object)
     {
-        return Err(SyscallError::InvalidCapability);
+        Ok(())
     }
-    if slot.pinned()
+    else
     {
-        return Err(SyscallError::InvalidState);
+        Err(SyscallError::InvalidCapability)
     }
-    Ok(())
 }
 
 /// The capability a new one is linked beneath: its handle in `cspace`, and the
@@ -150,6 +145,10 @@ pub(super) struct NewCap
 /// once the parent revalidates. The new slot is fresh and childless, so the
 /// link cannot close a cycle.
 ///
+/// This is the one way a capability is added below another, so the hold first
+/// pays towards the revokes that have not ended (`cap::unfinished::pay`), and the
+/// parent can be among what that takes out of the tree.
+///
 /// On an error nothing was inserted, and the caller still owns the reference
 /// `new.object` carries.
 ///
@@ -179,6 +178,8 @@ pub(super) unsafe fn insert_beneath(
     let permit = dest.general_permit()?;
 
     crate::cap::DERIVATION_LOCK.write_lock();
+    // SAFETY: DERIVATION_LOCK is held.
+    let first_burial = unsafe { crate::cap::unfinished::pay() };
     // SAFETY: parent.cspace is live (contract); DERIVATION_LOCK is held.
     let parent_holds =
         unsafe { revalidate_src_under_lock(parent.cspace, parent.handle, parent.object) };
@@ -197,6 +198,12 @@ pub(super) unsafe fn insert_beneath(
         debug_assert!(linked, "derivation link dropped under DERIVATION_LOCK");
     }
     crate::cap::DERIVATION_LOCK.write_unlock();
+    if first_burial
+    {
+        // SAFETY: no lock is held, in a syscall, which runs with interrupts
+        // disabled.
+        unsafe { crate::cap::reaper::ring() };
+    }
     inserted.map(crate::cap::cspace::FilledSlot::handle)
 }
 
@@ -894,7 +901,9 @@ struct DeleteTarget<'a>
 
 /// Resolve `SYS_CAP_DELETE`'s target under `DERIVATION_LOCK`: the slot and
 /// its object, or the syscall's early result, `Ok(0)` for
-/// an idempotent Null slot, else the rejecting error.
+/// an idempotent Null slot, else the rejecting error. The slot can be one a
+/// derive buried for a revoke (`cap::unfinished`): its capability is gone, but
+/// what was made through it is there until the slot is freed.
 ///
 /// The caller holds the `DERIVATION_LOCK` write lock, under which the slot
 /// stays as it was found.
@@ -904,7 +913,7 @@ fn resolve_delete_target(
     slot_handle: u64,
 ) -> Result<DeleteTarget<'_>, Result<u64, SyscallError>>
 {
-    let Some((index, slot)) = cs.live_slot(slot_handle)
+    let Some((index, slot)) = cs.occupied_slot(slot_handle)
     else
     {
         // A Null slot, empty on entry or cleared by a concurrent delete or
@@ -926,18 +935,35 @@ fn resolve_delete_target(
         );
     };
     let object = slot.object().ok_or(Err(SyscallError::InvalidCapability))?;
-    // A revoke is in flight on this slot
-    // (`CapabilitySlot::pinned`; `core/kernel/docs/capability-internals.md`
-    // § Revocation Algorithm). Transient: retry after it completes.
-    if slot.pinned()
-    {
-        return Err(Err(SyscallError::InvalidState));
-    }
     Ok(DeleteTarget {
         index,
         slot,
         object,
     })
+}
+
+/// Drop `DERIVATION_LOCK`, which the caller holds, and answer the delete of a
+/// capability to the running thread `tcb` itself, whose slot stays as it is: a
+/// refusal, or success when the slot is buried, since that capability is gone and
+/// its free is left to the reaper, which can tear this thread down.
+#[cfg(not(test))]
+#[cold]
+#[inline(never)]
+fn end_self_delete(
+    target: &DeleteTarget<'_>,
+    tcb: *mut crate::sched::thread::ThreadControlBlock,
+    slot_idx: u32,
+) -> Result<super::Progress, SyscallError>
+{
+    let buried = target.slot.word().closing();
+    crate::cap::DERIVATION_LOCK.write_unlock();
+    if buried
+    {
+        return Ok(super::Progress::Done);
+    }
+    // After the hold: the console's lock is a queue.
+    log_self_cap_delete_refused(tcb, slot_idx);
+    Err(SyscallError::InvalidState)
 }
 
 /// `SYS_CAP_DELETE` (31): delete a capability slot.
@@ -952,7 +978,11 @@ fn resolve_delete_target(
 /// derived from the capability; the concurrency contract and the refusals are
 /// specified in `core/kernel/docs/syscalls.md` § `SYS_CAP_DELETE`.
 ///
-/// Idempotent: deleting a Null slot returns success.
+/// Idempotent: deleting a Null slot returns success. Whoever freed it can still
+/// be releasing its reference, so the call returns only when the releases then
+/// under way are over: no mapping or binding made through a deleted capability is
+/// left, whoever freed the slot, unless a move or a message emptied it, which took
+/// the capability and what was made through it on to its destination.
 ///
 /// The delete of the caller's own last capability to a `CSpace` or an address
 /// space tears the object down, for a time whoever filled it chose, and ends its
@@ -965,7 +995,9 @@ fn resolve_delete_target(
 pub fn sys_cap_delete(tf: UserFrame) -> Result<super::Progress, SyscallError>
 {
     use super::Progress;
+    use crate::cap::object::ObjectType;
     use crate::cap::object::teardown::Deleted;
+    use crate::cap::owed::{Batch, By, RELEASES};
     let slot_handle = tf.arg(0);
     let slot_idx = syscall::cap_handle_index(slot_handle);
 
@@ -991,7 +1023,7 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<super::Progress, SyscallError>
     }
 
     // Resolve the slot, unlink, and clear under DERIVATION_LOCK so a concurrent
-    // revoke_subtree_batch on a parent cap cannot race-clear this slot between the
+    // revoke_batch on a parent cap cannot race-clear this slot between the
     // tag-check and the dec_ref. Both paths must dec_ref the object exactly
     // once between them.
     crate::cap::DERIVATION_LOCK.write_lock();
@@ -1001,11 +1033,14 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<super::Progress, SyscallError>
         Ok(target) => target,
         Err(early) =>
         {
+            let others = RELEASES.others();
             crate::cap::DERIVATION_LOCK.write_unlock();
             // SAFETY: tcb is the running thread's.
             if !unsafe { &(*tcb).owed_delete }.owes(slot_handle)
             {
-                return early.map(|_| Progress::Done);
+                early?;
+                RELEASES.wait(others);
+                return Ok(Progress::Done);
             }
             // The freed slot's handle: an entry of this call before this one
             // freed it.
@@ -1033,47 +1068,41 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<super::Progress, SyscallError>
     // thread later releases it. Logged once so the userspace site is symbolisable.
     // SAFETY: obj_ptr is a live KernelObjectHeader (slot confirmed live above).
     let obj_type = unsafe { (*obj_ptr.as_ptr()).obj_type };
-    if obj_type == crate::cap::object::ObjectType::Thread && {
+    if obj_type == ObjectType::Thread && {
         // SAFETY: obj_ptr is live (as above) and its type is Thread, so it
         // heads a ThreadObject.
         let obj_tcb = unsafe { (*obj_ptr.as_ptr().cast::<crate::cap::object::ThreadObject>()).tcb };
         core::ptr::eq(obj_tcb, tcb)
     }
     {
-        crate::cap::DERIVATION_LOCK.write_unlock();
-        // After the hold: the console's lock is a queue.
-        log_self_cap_delete_refused(tcb, slot_idx);
-        return Err(SyscallError::InvalidState);
+        return end_self_delete(&target, tcb, slot_idx);
     }
 
     let node = crate::cap::slot::SlotId::current(cs.id(), target.index);
-    // A child list with a dead end (corruption) is dropped and logged; the
-    // delete goes on.
-    // SAFETY: DERIVATION_LOCK held; target.slot is the live slot node names.
-    let _ = unsafe { crate::cap::derivation::splice_out(node, target.slot) };
+    // SAFETY: DERIVATION_LOCK held; target.slot is the occupied slot node names.
+    unsafe { crate::cap::unfinished::withdraw(node, cs, target.slot) };
 
-    // DERIVATION_LOCK is held, and the slot was found live under this hold.
-    let freed = cs.free_found(target.index, target.slot);
+    // DERIVATION_LOCK is held, and the slot was found occupied under this hold.
+    let mut freed = [None];
+    let mut batch = Batch::new(By::Delete, &mut freed);
+    cs.free_slot(target.index, target.slot, &mut batch);
+    let owed = batch.end_hold();
 
-    crate::cap::DERIVATION_LOCK.write_unlock();
-    let Some(freed) = freed
-    else
-    {
-        // No slot without an object passes resolve_delete_target.
-        return Ok(Progress::Done);
+    let mut deleted = Deleted::Done;
+    let release = |freed| {
+        // SAFETY: the running thread's syscall with no lock held; the freed slot's
+        // reference is the batch's.
+        deleted = unsafe {
+            crate::cap::object::release_deleted(
+                freed,
+                tcb,
+                slot_handle,
+                super::long_call::stops_after_batch,
+            )
+        };
     };
-
-    // Outside the lock: the release may take others.
-    // SAFETY: the freed slot's reference, which nothing else can release; the
-    // running thread's syscall with no lock held.
-    let deleted = unsafe {
-        crate::cap::object::release_deleted(
-            freed,
-            tcb,
-            slot_handle,
-            super::long_call::stops_after_batch,
-        )
-    };
+    // SAFETY: as above.
+    unsafe { owed.release_with(release) };
     Ok(match deleted
     {
         Deleted::Done => Progress::Done,
@@ -1085,24 +1114,35 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<super::Progress, SyscallError>
 ///
 /// arg0 = capability handle in the caller's `CSpace` (generation-checked).
 ///
-/// Walks and clears the entire descendant subtree of the target slot. The
-/// target slot itself is preserved. For each revoked capability, the kernel
-/// object's refcount is decremented; objects with zero refcount are freed.
+/// Frees one batch of the capabilities below the target, which itself stays, in
+/// one hold of the derivation lock, and releases their references. Ends with
+/// `Interrupted` while the revoke has more to do: the caller makes the call
+/// again, and until it has, every derive in the system pays towards the revoke
+/// (`cap::unfinished`), so it ends whatever the holders of the rest do.
+///
+/// Answers 0 once nothing is left below the target and every reference that
+/// revokes, and the derives that paid towards them, took from below it is
+/// released, whichever CPU released it, and that of every device capability a
+/// delete or a teardown took, so that no mapping or binding made through one of
+/// those is left; and once no call is given to a receive made through what any of
+/// them, a delete or a move took. An object that a syscall on another CPU still uses goes when
+/// that is done with it, which can be just after.
 ///
 /// # Errors
 ///
 /// - `InvalidCapability` — the handle names no live slot, or its generation
 ///   is stale.
-/// - `InvalidState` — another revoke is
-///   already in flight on this slot; or a corrupted derivation link was found
-///   (the dangling chain was truncated and the revoke is incomplete).
-/// - `Interrupted` — the liveness backstop tripped after `MAX_REVOKE_BATCHES`
-///   batches: the subtree was larger than they cover, or concurrent
-///   derivation kept extending it. Everything revoked so far stays revoked;
-///   retry to continue.
+/// - `InvalidState` — a corrupted derivation link was found (the dangling
+///   chain was truncated and the revoke is incomplete).
+/// - `Interrupted` — the revoke has more to do. What the call freed stays
+///   freed.
 #[cfg(not(test))]
 pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
 {
+    use crate::cap::derivation::revoke_batch;
+    use crate::cap::owed::{Batch, By, RELEASES};
+    use crate::cap::unfinished::{self, Turn};
+
     let slot_handle = tf.arg(0);
 
     // SAFETY: syscall entry ensures current_tcb() returns active thread's TCB.
@@ -1121,153 +1161,43 @@ pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
     // thread's bound CSpace, live for the call.
     let cs = unsafe { &*caller_cspace };
 
-    // Revoke the subtree in batches of up to MAX_REVOKE_EDITS freed
-    // slots, each spliced out in constant time
-    // (`core/kernel/docs/capability-internals.md` § Revocation Algorithm). Per batch:
-    // revalidate the root and run one batch under the lock, then snapshot the dealloc
-    // list to this CPU's syscall scratch buffer (`syscall::scratch`) so the lock is
-    // released before calling `dealloc_object` (which may acquire the frame allocator and
-    // other inner locks — see the safety doc on `dealloc_object`).
-    //
-    // The root is pinned (`CapabilitySlot::pinned`) for the whole multi-batch
-    // operation and unpinned under the lock on every exit path
-    // (`core/kernel/docs/capability-internals.md` § Revocation Algorithm).
-    // SAFETY: a syscall handler, which holds `snapshot` only until it returns
-    // and neither parks nor yields meanwhile: the window between batches and
-    // `dealloc_object` open interrupt windows with preemption disabled at
-    // most, no interrupt handler touches the scratch buffer, and a revoke that
-    // ends its own thread is switched away from by the syscall epilogue,
-    // after this returns.
-    let snapshot = unsafe { super::scratch::revoke_snapshot() };
-    let mut first_batch = true;
-    let mut batches: u32 = 0;
-    loop
+    // The references wait in this CPU's scratch buffer: releasing one may take
+    // the frame allocator's lock and others, which no hold does.
+    // SAFETY: a syscall handler, which holds the buffer only until it returns
+    // and neither parks nor yields meanwhile: a release opens interrupt windows
+    // with preemption disabled at most, no interrupt handler touches the
+    // buffer, and a revoke that ends its own thread is switched away from by
+    // the syscall epilogue, after this returns.
+    let mut batch = Batch::new(By::Revoke, unsafe { super::scratch::revoked() });
+
+    crate::cap::DERIVATION_LOCK.write_lock();
+    let Some((index, slot)) = cs.live_slot(slot_handle)
+    else
     {
-        crate::cap::DERIVATION_LOCK.write_lock();
+        crate::cap::DERIVATION_LOCK.write_unlock();
+        return Err(SyscallError::InvalidCapability);
+    };
+    let root = crate::cap::slot::SlotId::current(cs.id(), index);
+    // SAFETY: DERIVATION_LOCK held; slot is the live slot root names.
+    let status = unsafe { revoke_batch(root, slot, &mut batch) };
+    // SAFETY: DERIVATION_LOCK held since the batch.
+    let turn = unsafe { unfinished::settle(cs, index, slot, status, &mut batch) };
+    let others = RELEASES.others();
+    let owed = batch.end_hold();
 
-        // Validate the root slot is non-null and the handle's generation is
-        // current — on entry (stale handles to recycled slots, #349), and
-        // again before every later batch: the root may be deleted or its
-        // slot recycled while the lock is dropped between batches, in which
-        // case the remaining subtree has gone where the concurrent operation
-        // put it, and this revoke must stop.
-        // Free paths (delete/revoke) run under DERIVATION_LOCK, so a freed root
-        // is observed stably here; re-population of a recycled index takes no
-        // lock and can race this read, but the generation bump on free makes a
-        // raced read fail closed (the handle's generation no longer matches).
-        let Some((index, slot)) = cs.live_slot(slot_handle)
-        else
-        {
-            crate::cap::DERIVATION_LOCK.write_unlock();
-            return if first_batch
-            {
-                Err(SyscallError::InvalidCapability)
-            }
-            else
-            {
-                Ok(0)
-            };
-        };
+    // SAFETY: the freed slots' references are the batch's; syscall context with no
+    // lock held.
+    unsafe { owed.release() };
 
-        if first_batch
-        {
-            // A pin already set means another thread's revoke is in flight on
-            // this slot; refuse rather
-            // than interleave two pin lifetimes on one slot.
-            if slot.pinned()
-            {
-                crate::cap::DERIVATION_LOCK.write_unlock();
-                return Err(SyscallError::InvalidState);
-            }
-            slot.pin();
-        }
-
-        let root = crate::cap::slot::SlotId::current(cs.id(), index);
-        // SAFETY: DERIVATION_LOCK held; root is a valid SlotId.
-        let (objects, status) = unsafe { crate::cap::derivation::revoke_subtree_batch(root) };
-        // `objects` is a prefix of derivation's MAX_REVOKE_EDITS-entry output
-        // buffer, so it fits the snapshot whole.
-        debug_assert!(objects.len() <= crate::cap::derivation::MAX_REVOKE_EDITS);
-        for (dst, &obj) in snapshot.iter_mut().zip(objects)
-        {
-            *dst = obj;
-        }
-        let snapshot_count = objects.len().min(snapshot.len());
-
-        // Liveness backstop: MoreWork batches beyond this bound mean a
-        // concurrent deriver is extending the subtree at least as fast as
-        // revocation reclaims it. Give the CPU back instead of looping
-        // in-kernel forever; everything revoked so far stays revoked and a
-        // retry continues from the surviving subtree.
-        // At most MAX_REVOKE_BATCHES: the backstop returns on reaching it.
-        batches = batches.saturating_add(1);
-        let backstop = batches >= MAX_REVOKE_BATCHES
-            && status == crate::cap::derivation::BatchStatus::MoreWork;
-
-        if status != crate::cap::derivation::BatchStatus::MoreWork || backstop
-        {
-            // Final batch (or backstop): release the root before dropping
-            // the lock.
-            slot.unpin();
-            crate::cap::DERIVATION_LOCK.write_unlock();
-        }
-        else
-        {
-            // Another batch follows: take this CPU's pending interrupts
-            // between the two, with the root still pinned.
-            crate::cap::DERIVATION_LOCK.write_unlock_between_batches();
-        }
-
-        dealloc_revoked(snapshot.get(..snapshot_count).unwrap_or(&[]));
-
-        if backstop
-        {
-            return Err(SyscallError::Interrupted);
-        }
-        match status
-        {
-            crate::cap::derivation::BatchStatus::Cleared => return Ok(0),
-            crate::cap::derivation::BatchStatus::DeadLink =>
-            {
-                return Err(SyscallError::InvalidState);
-            }
-            crate::cap::derivation::BatchStatus::MoreWork =>
-            {}
-        }
-        first_batch = false;
-    }
-}
-
-/// Liveness backstop for `sys_cap_revoke`: the maximum number of batches one
-/// syscall runs before returning `Interrupted`. At `MAX_REVOKE_EDITS` revoked
-/// nodes per batch this covers about 10^6 nodes, about 0.2 s at an assumed
-/// 200 ns a node, so a caller under a run limit
-/// (core/kernel/docs/scheduler.md § Run Limit), whose count this syscall does
-/// not reset, gets back to user space to yield long before a limit of seconds.
-/// A subtree can exceed the bound, which loses no work: every node a batch
-/// revokes stays revoked, so a caller that retries after `Interrupted` resumes
-/// on the remaining subtree, and a fixed subtree of any size is revoked by
-/// finitely many retries. Only sustained concurrent re-derivation can keep a
-/// retry from finishing.
-#[cfg(not(test))]
-const MAX_REVOKE_BATCHES: u32 = 1 << 12;
-
-/// Release each reference a revoke's batch collected, as a delete does
-/// (`cap::object::release_freed`), ending the receives on an endpoint a used
-/// Receive capability of which was revoked once for a run of such capabilities
-/// on one endpoint, whatever other capabilities lie between them
-/// ([`DrainRun`](crate::cap::freed_ref::DrainRun)). Must run outside
-/// `DERIVATION_LOCK`: the release may take the frame allocator's lock and
-/// other inner locks, and the endpoint drain takes `ep.lock`.
-#[cfg(not(test))]
-fn dealloc_revoked(snapshot: &[Option<crate::cap::freed_ref::FreedRef>])
-{
-    let mut drains = crate::cap::freed_ref::DrainRun::default();
-    for freed in snapshot.iter().flatten()
+    match turn
     {
-        // SAFETY: the freed slot's reference, collected by
-        // revoke_subtree_batch; syscall context with no lock held.
-        unsafe { crate::cap::object::release_freed(drains.owed(*freed)) };
+        Turn::Broken => Err(SyscallError::InvalidState),
+        Turn::More => Err(SyscallError::Interrupted),
+        Turn::Last =>
+        {
+            RELEASES.wait(others);
+            Ok(0)
+        }
     }
 }
 
@@ -1285,6 +1215,7 @@ fn dealloc_revoked(snapshot: &[Option<crate::cap::freed_ref::FreedRef>])
 #[cfg(not(test))]
 pub fn sys_cap_move(tf: UserFrame) -> Result<u64, SyscallError>
 {
+    use crate::cap::owed::Batch;
     use crate::cap::transfer::{MoveKind, move_cap};
 
     let src_handle = tf.arg(0);
@@ -1314,21 +1245,19 @@ pub fn sys_cap_move(tf: UserFrame) -> Result<u64, SyscallError>
     // CSpace.
     // SAFETY: `receiver` pins the destination CSpace.
     let permit = unsafe { &*dest_cs_ptr }.general_permit()?;
+    let kind = MoveKind::Holder;
+    let mut freed = [None];
+    let mut batch = Batch::new(kind.by(), &mut freed);
     crate::cap::DERIVATION_LOCK.write_lock();
     // SAFETY: caller_cspace is live (as above); DERIVATION_LOCK is held. Both
     // CSpaces are registered: a thread is bound to one, and `receiver` pins the
     // other.
-    let moved = unsafe { move_cap(caller_cspace, src_handle, permit, MoveKind::Holder) };
-    crate::cap::DERIVATION_LOCK.write_unlock();
-
-    let moved = moved?;
-    if let Some(freed) = moved.release
-    {
-        // SAFETY: the freed source slot's reference; syscall context
-        // with no lock held (`DERIVATION_LOCK` was released above).
-        unsafe { crate::cap::object::release_freed(freed) };
-    }
-    Ok(moved.handle)
+    let moved = unsafe { move_cap(caller_cspace, src_handle, permit, kind, &mut batch) };
+    let owed = batch.end_hold();
+    // SAFETY: the freed source slot's reference, if the capability moved, is the
+    // batch's; syscall context with no lock held.
+    unsafe { owed.release() };
+    moved
 }
 
 /// One past the highest `syscall::CAP_INFO_*` selector `sys_cap_info`

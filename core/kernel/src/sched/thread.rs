@@ -1207,9 +1207,9 @@ pub struct ThreadControlBlock
     /// longer names this thread.
     pub recv_park_slot: *const crate::ipc::recv_park::RecvParkSlot,
 
-    /// The round of the endpoint (`EndpointState::recv_round`) at which this
-    /// thread last joined its receive queue, by which a drain that ends the
-    /// endpoint's receives tells those it must end from later ones. Read and
+    /// The round of the endpoint (`EndpointState::recv_round`) at which this thread
+    /// last joined its receive queue: a cut of the endpoint's receives raises
+    /// the round, which tells the queued receives it ended from later ones. Read and
     /// written only under the lock of the endpoint it is queued on (the
     /// bare-field exception of docs/coding-standards.md § Concurrency).
     pub recv_round: u32,

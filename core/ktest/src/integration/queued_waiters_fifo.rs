@@ -24,7 +24,7 @@
 //! parked. Runs on a single CPU (the children are timer-preempted peers).
 
 use syscall::{
-    RIGHTS_ALL, cap_copy, cap_create_notification, cap_delete, cap_revoke, event_post,
+    RIGHTS_ALL, cap_copy, cap_create_notification, cap_delete, cap_revoke_all, event_post,
     event_queue_create, event_recv, event_recv_timeout, notification_send, notification_wait,
     notification_wait_timeout, system_info, thread_exit, thread_sleep,
 };
@@ -430,7 +430,7 @@ impl Phase
         // Revoke deletes the children's copies (derivation children of
         // `obj_cap`); the delete then frees the object, interrupting any
         // child still parked on it.
-        cap_revoke(self.obj_cap)
+        cap_revoke_all(self.obj_cap)
             .map_err(|_| "integration::queued_waiters_fifo: revoke object failed")?;
         cap_delete(self.obj_cap)
             .map_err(|_| "integration::queued_waiters_fifo: del object failed")?;

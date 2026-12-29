@@ -1065,7 +1065,7 @@ fn receive_revoked_phase(caps: &Caps)
     .session;
     assert_ne!(session, 0, "{phase}: the slot has no session reference");
 
-    syscall::cap_revoke(kept)
+    syscall::cap_revoke_all(kept)
         .unwrap_or_else(|e| panic!("{phase}: revoking the receive side failed ({e})"));
     let queued =
         std::thread::spawn(move || try_call(sender, &stream(STREAM_BYTES, LINE), CALL_BOUND_MS));

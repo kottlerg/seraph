@@ -12,7 +12,7 @@
 
 mod affinity_park_handoff;
 mod affinity_swap_handoff;
-mod anchored_create_pinned;
+mod anchored_create_revoked;
 mod aspace_harvest_race;
 mod cancel_contended_source;
 mod cap_delete_reply_wake;
@@ -48,6 +48,7 @@ mod recv_thread_delete_call;
 mod reply_caller_delete;
 mod reply_pair_delete;
 mod retype_concurrent;
+mod revoke_against_derivers;
 mod sleep_list_wide;
 mod sleep_shootdown;
 mod stack_depth;
@@ -195,8 +196,8 @@ pub fn run_all(ctx: &TestContext)
     run_integration_test!("stress::copy_source_delete", copy_source_delete::run(ctx));
     run_integration_test!("stress::merge_tail_create", merge_tail_create::run(ctx));
     run_integration_test!(
-        "stress::anchored_create_pinned",
-        anchored_create_pinned::run(ctx)
+        "stress::anchored_create_revoked",
+        anchored_create_revoked::run(ctx)
     );
     run_integration_test!("stress::failed_create_kill", failed_create_kill::run(ctx));
     run_integration_test!(
@@ -299,6 +300,10 @@ pub fn run_all(ctx: &TestContext)
     run_integration_test!(
         "stress::cap_revoke_under_use",
         cap_revoke_under_use::run(ctx)
+    );
+    run_integration_test!(
+        "stress::revoke_against_derivers",
+        revoke_against_derivers::run(ctx)
     );
     run_integration_test!(
         "stress::concurrent_map_unmap",

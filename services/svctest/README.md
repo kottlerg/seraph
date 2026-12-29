@@ -542,17 +542,17 @@ an unresolved name leaves. With no creator endpoint, every slot stays zero.
 | `caps[3]` | `devmgr.bind`     | devmgr class-deny, `devmgr_registry_gate`, and on-demand-bind phases: the `SEND\|GRANT` registry cap `BIND_DRIVERS` needs |
 | `caps[4]` | `vfsd.mount`      | `vfsd_gate` phase: the request gate's refusals on a mount-authority badge; vfsd `MOUNT` rejection phases; vfsd unmount phases: `UNMOUNT`, the remounts, and the fs-driver death phase's remount; `vfsd_namespace_stray_caps` phase: its `UNMOUNT` and both its `MOUNT`s |
 | `caps[5]` | `vfsd.deny`       | `vfsd_gate` phase: each client label refused for its right; `UNMOUNT` deny case |
-| `caps[6]` | `logd.query` (`SEND\|GRANT`) | `logd_handover`, `logd_death_forward`, `logd_concurrent`, `svcmgr_log_sink_stopped`, `svcmgr_log_sink_stopped_death`, `procmgr_log_sink_stopped`, `logd_reserve`, `logd_restart`, `logd_sinks`, `entropyd_contribution`, `devmgr_on_demand_bind`, `devmgr_iommu_restart`, `rtc_create_retry`, `svcmgr_boot_death`, `oom_policy`, `oomd_stop_in_restart`, `memmgr_swap_commit`, `memmgr_commit_lend`, `vfsd_driver_death`, `procmgr_snapshot`, `sessiond_profiles`, `sessiond_operator` phases: read logd's slots and history; `logd_restart` phase: `QUERY_ORIGIN` and `QUERY_SLOT_IDENTITY` of its session leader's slot; `logd_gate` phase: logd's request gate must refuse each request on it the gate's table does not admit; `logd_follow` phase: `LOG_SUBSCRIBE` from the interactive pool, the signalled lines read oldest first with and without the severity filter, and `QUERY_STALE` on another epoch; `logd_control` phase: the lines logged while a sink is off, and the slots of a previous boot; `crash_report_badges` phase: the crash-report slots of svctest and of an operator session's leader, and the origin of the latter; `crash_origin` phase: the crash-report and job slots of an operator session's jobs, their origin, and their history |
+| `caps[6]` | `logd.query` (`SEND\|GRANT`) | `logd_handover`, `logd_death_forward`, `logd_concurrent`, `svcmgr_log_sink_stopped`, `svcmgr_log_sink_stopped_death`, `procmgr_log_sink_stopped`, `logd_reserve`, `logd_restart`, `logd_sinks`, `entropyd_contribution`, `devmgr_on_demand_bind`, `devmgr_iommu_restart`, `rtc_create_retry`, `svcmgr_boot_death`, `oom_policy`, `oomd_stop_in_restart`, `memmgr_swap_commit`, `memmgr_commit_lend`, `vfsd_driver_death`, `procmgr_snapshot`, `sessiond_profiles`, `sessiond_operator`, `devmgr_sleep_refused` phases: read logd's slots and history; `logd_restart` phase: `QUERY_ORIGIN` and `QUERY_SLOT_IDENTITY` of its session leader's slot; `logd_gate` phase: logd's request gate must refuse each request on it the gate's table does not admit; `logd_follow` phase: `LOG_SUBSCRIBE` from the interactive pool, the signalled lines read oldest first with and without the severity filter, and `QUERY_STALE` on another epoch; `logd_control` phase: the lines logged while a sink is off, and the slots of a previous boot; `crash_report_badges` phase: the crash-report slots of svctest and of an operator session's leader, and the origin of the latter; `crash_origin` phase: the crash-report and job slots of an operator session's jobs, their origin, and their history |
 | `caps[7]` | `devmgr.class.serial` | device-location, drivers request-gate and rx-notify flood phases, and the `serial_transmit` phase: the `serial` class SEND; `devmgr_sleep_refused` phase: the serial driver withdrawn and served again |
 | `caps[8]` | `devmgr.class.input` | input-ordinal, device-location, and drivers request-gate phases: the `input` class SEND; `devmgr_sleep_refused` phase: the input driver withdrawn and served again |
 | `caps[9]` | `devmgr.class.test-dma` | DMA confinement, DMA gate, DMA mapping bound, IOMMU driver restart and no-answer, and MSI delivery, forge, churn, and release phases: the `test-dma` class SEND |
 | `caps[10]` | `devmgr.class.test-fault` | on-demand-bind phase: the `test-fault` class SEND |
 | `caps[11]` | `devmgr.class.serial-deny` | drivers deny phase: a `serial` class SEND without the driver's rights |
 | `caps[12]` | `devmgr.class.input-deny` | drivers deny phase: an `input` class SEND without the driver's rights |
-| `caps[13]` | `devmgr.class.framebuffer-deny` | drivers deny phase: a `framebuffer` class SEND without the driver's rights; `logd_sinks` phase: the class it waits on for the killed framebuffer driver's withdrawal and queries for the restarted instance at ordinal 1; drivers request-gate phase: its framebuffer case |
+| `caps[13]` | `devmgr.class.framebuffer-deny` | drivers deny phase: a `framebuffer` class SEND without the driver's rights; `logd_sinks` phase: the class it waits on for the killed framebuffer driver's withdrawal and queries for the restarted instance at ordinal 1; drivers request-gate phase: its framebuffer case; `devmgr_sleep_refused` phase: the framebuffer driver, when one runs, withdrawn and served again |
 | `caps[14]` | `vfsd.swap`      | `vfsd_gate` phase: `GET_SWAP_PARTITION` refused for a data word it does not take, swapd holding the partition; `vfsd_session_minter` phase: every other client label refused for its right |
 | `caps[15]` | `sessiond.operator` (`SEND\|GRANT`) | `sessiond_operator` phase: `OPEN_SESSION`, `REGISTER_INTERFACE`; `sessiond_share` phase: the same labels from many threads and under many nonces; `oom_policy` phase: opens the operator session whose leader runs the large job; `logd_restart` phase: opens the operator session whose leader logs a line to each logd instance; `crash_report_badges` phase: opens the operator session whose leader's crash report it checks; `crash_origin` phase: opens the operator session whose jobs fault, and the job-leader session whose app it interrupts |
-| `caps[16]` | `devmgr.class.hwrng` | drivers hwrng read, hwrng restart, and request-gate phases: the `hwrng` class SEND |
+| `caps[16]` | `devmgr.class.hwrng` | drivers hwrng read, hwrng restart, and request-gate phases: the `hwrng` class SEND; `devmgr_sleep_refused` phase: the hwrng driver withdrawn and served again, or kept when it is the TPM's |
 | `caps[17]` | `devmgr.class.hwrng-deny` | drivers deny phase: an `hwrng` class SEND without the driver's rights |
 | `caps[18]` | `memmgr.swap` (`SEND\|GRANT`) | `memmgr_swap_client`, `memmgr_swap_raw` and `swapd` phases: memmgr's swap labels, as a second swap client beside swapd, registering nothing, over a RAM slot store |
 | `caps[19]` | `devmgr.class.rtc` | `rtc_create_retry` phase: the `rtc` class SEND, on which it waits for devmgr to serve the RTC driver its create retry started; drivers request-gate phase: its RTC case; `devmgr_sleep_refused` phase: the RTC driver from before the phase still serves |
@@ -1470,6 +1470,7 @@ unmatched token falls through to the normal run.
 | `swap-fixture`              | `swap`         | `memmgr_swap`, `memmgr_swap_client`, `memmgr_swap_raw`, `memmgr_superpage`, `swapd` (evicted regions, threads) |
 | `swap-commit-writer`        | `swap_commit`  | `memmgr_swap_commit`, `memmgr_commit_lend` (writes past the draw room) |
 | `blk-region-child`          | `blk_regions`  | `blk_regions` (registers a region, killed)  |
+| `device-sleep`              | `devmgr_sleep` | the `device-sleep` recipe, which the `tpm` case stages (device phase of a sleep, aborted) |
 | `fair-load-flood`           | `fair_load`    | `fair_load` (seven threads calling logd)    |
 | `fair-load-mixed`           | `fair_load`    | `fair_load` (seven threads calling logd, beside svctest's own spinners) |
 | `pipestress-spawner`        | `pipestress`   | `pipestress` (spawn-drain loop, doorbell trial) |
@@ -1804,12 +1805,19 @@ The sleep phase (`devmgr_sleep_refused`), which runs once the `test-dma` fixture
 `BIND_DRIVERS` bound are gone, takes the device phase of a system sleep up to a kept driver
 ([docs/power-management.md](../../docs/power-management.md#devices) § Devices). It checks that
 devmgr takes the steps on the `devmgr.sleep` seed alone and none out of order, and then sends
-`SLEEP_STEP` until the first kept driver refuses, since none of them suspends its device. By then
-devmgr must have withdrawn at least the serial and the input driver. After `ABORT_STEP` each of
-those must be served again at a later ordinal of its class. It does so once more than a restart
-budget admits in its window, so a start that was charged fails it, and the block and RTC
-capabilities from before must still reach drivers that serve. The serial driver is away meanwhile,
-so what the phase logs reaches the console once it is back.
+`SLEEP_STEP`, with a delay after which the machine is to wake, until the block driver refuses, since
+it suspends no device yet. By then devmgr must have withdrawn the serial, input and hwrng drivers,
+and the framebuffer one where one runs (a headless boot logs a skip), and the RTC driver must have
+suspended. After `ABORT_STEP` each withdrawn driver must be served again at a later ordinal of its
+class. It does so once more than a restart budget admits in its window, so a start that was charged
+fails it, and the block and RTC capabilities from before must still reach drivers that serve. The
+RTC driver's lines, read from logd's history, must say each time that it set its alarm, and at the
+abort what became of it: a delay of an hour has not passed, and one of a second, which the phase
+waits out, has passed with its interrupt delivered. The serial driver is away meanwhile, so what the
+phase logs reaches the console once it is back.
+
+On a machine whose `hwrng` driver is the TPM's, the `device-sleep` role takes the same phase and
+abort, and then reads the driver ([docs/testing.md](../../docs/testing.md#tpm-tpm-case) § TPM).
 
 ---
 

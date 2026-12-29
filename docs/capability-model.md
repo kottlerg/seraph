@@ -445,9 +445,9 @@ caller whose badge carries `SHUTDOWN_DEVICE_AUTHORITY`: the seed-only `devmgr.sh
 pwrmgr alone seeds and svcmgr's `QUERY_ENDPOINT` refuses. The `ACPI_AUTHORITY` badge bit, carried
 only by the seed-only `devmgr.acpi` cap that acpid's recipe alone seeds, gates the labels acpid
 calls. The `SLEEP_AUTHORITY` badge bit, carried only by the seed-only `devmgr.sleep` cap that
-svctest's recipe alone seeds, gates the steps of a system sleep's device phase, with which a holder
-stops every device of the machine. acpid's `IoPort` and `Mmio` region grants, and on x86-64 its
-`Interrupt` cap on the SCI's line, are derivations devmgr makes of caps it holds
+svctest's test recipes alone seed, gates the steps of a system sleep's device phase, with which a
+holder stops every device of the machine. acpid's `IoPort` and `Mmio` region grants, and on x86-64
+its `Interrupt` cap on the SCI's line, are derivations devmgr makes of caps it holds
 ([services/acpid/docs/devmgr.md](../services/acpid/docs/devmgr.md) § Capabilities and § Region
 grants).
 

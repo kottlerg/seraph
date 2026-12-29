@@ -40,7 +40,7 @@ mod irq_route_delete_race;
 mod lifecycle_storm;
 mod load_balance_handoff_steal;
 mod merge_tail_create;
-mod msg_inject_delete_race;
+pub(crate) mod msg_inject_delete_race;
 mod mutual_hold;
 mod priority_dealloc_race;
 mod receive_cap_race;

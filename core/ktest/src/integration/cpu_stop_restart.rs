@@ -51,7 +51,7 @@ use crate::unit::klog;
 use crate::{ChildStack, TestContext, TestResult, cpu_sample};
 
 /// `SYS_THREAD_SET_AFFINITY`'s value clearing a hard affinity.
-const AFFINITY_ANY: u32 = u32::MAX;
+pub(super) const AFFINITY_ANY: u32 = u32::MAX;
 
 /// Bound on each wait for a child's report (ms). Applied through
 /// [`crate::scaled_bound`].
@@ -59,25 +59,26 @@ const REPORT_MS: u64 = 2_000;
 
 /// 1 ms polls a child has to exit after its last report. Applied through
 /// [`crate::scaled_polls`].
-const EXIT_POLLS: u32 = 2_000;
+pub(super) const EXIT_POLLS: u32 = 2_000;
 
 /// Most children alive at once.
 const MAX_CHILDREN: usize = 8;
 
 static mut STACKS: [ChildStack; MAX_CHILDREN] = [ChildStack::ZERO; MAX_CHILDREN];
 
-/// A child's argument: its copies of up to three notifications, and its index.
+/// A child's argument: its copies of two notifications and of a third capability,
+/// and its index.
 #[derive(Clone, Copy)]
-struct ChildArgs
+pub(super) struct ChildArgs
 {
     /// Where it reports.
-    done: u64,
+    pub done: u64,
     /// What it waits on.
-    wait: u64,
+    pub wait: u64,
     /// A third, as its entry says.
-    other: u64,
+    pub other: u64,
     /// Its index among the cell's children.
-    index: usize,
+    pub index: usize,
 }
 
 static ARGS: ArgBlock<ChildArgs, MAX_CHILDREN> = ArgBlock::new(ChildArgs {
@@ -105,7 +106,7 @@ fn cpus_to_stop() -> Result<Option<(u32, u32)>, &'static str>
 }
 
 /// The CPU the caller runs on.
-fn current_cpu() -> u32
+pub(super) fn current_cpu() -> u32
 {
     system_info(SystemInfoType::CurrentCpu as u64)
         .ok()
@@ -191,11 +192,11 @@ impl Drop for Stopped
 }
 
 /// A notification this test made, deleted when this drops.
-struct Notification(u64);
+pub(super) struct Notification(pub u64);
 
 impl Notification
 {
-    fn new(ctx: &TestContext) -> Result<Self, &'static str>
+    pub fn new(ctx: &TestContext) -> Result<Self, &'static str>
     {
         cap_create_notification(ctx.memory_base)
             .map(Self)
@@ -203,7 +204,7 @@ impl Notification
     }
 
     /// Wait until every bit of `bits` was sent, taking what is sent.
-    fn collect(&self, bits: u64) -> bool
+    pub fn collect(&self, bits: u64) -> bool
     {
         let mut seen = 0;
         while seen & bits != bits
@@ -227,33 +228,33 @@ impl Drop for Notification
 }
 
 /// What a child is given.
-struct ChildPlan<'a>
+pub(super) struct ChildPlan<'a>
 {
-    entry: extern "C" fn(u64) -> !,
+    pub entry: extern "C" fn(u64) -> !,
     /// Its level; 0 for the floor.
-    priority: u8,
+    pub priority: u8,
     /// Its CPU, or [`AFFINITY_ANY`].
-    cpu: u32,
-    done: &'a Notification,
-    wait: &'a Notification,
-    other: &'a Notification,
+    pub cpu: u32,
+    pub done: &'a Notification,
+    pub wait: &'a Notification,
+    /// A capability of any type.
+    pub other: u64,
 }
 
 /// Start child `index`, on stack and argument `index`, which no live child uses.
-fn start(
+pub(super) fn start(
     ctx: &TestContext,
     index: usize,
     plan: &ChildPlan<'_>,
 ) -> Result<SpawnedChild, &'static str>
 {
     let child = crate::spawn::new_child_at(ctx, ctx.sched_control_cap, plan.priority, 0)?;
-    let copy = |notification: &Notification| {
-        cap_copy(notification.0, child.cs, RIGHTS_ALL)
-            .map_err(|_| "cpu_stop_restart: cap_copy failed")
+    let copy = |cap: u64| {
+        cap_copy(cap, child.cs, RIGHTS_ALL).map_err(|_| "cpu_stop_restart: cap_copy failed")
     };
     let args = ChildArgs {
-        done: copy(plan.done)?,
-        wait: copy(plan.wait)?,
+        done: copy(plan.done.0)?,
+        wait: copy(plan.wait.0)?,
         other: copy(plan.other)?,
         index,
     };
@@ -276,7 +277,7 @@ fn start(
 }
 
 /// Wait for `child` to exit and delete it, so its stack can be used again.
-fn reap(mut child: SpawnedChild) -> TestResult
+pub(super) fn reap(mut child: SpawnedChild) -> TestResult
 {
     crate::spawn::wait_until_exited(child.th, crate::scaled_polls(EXIT_POLLS))?;
     child
@@ -382,7 +383,7 @@ const SPINNER_LEVEL: u8 = 26;
 /// Level of the RT thread woken to the stopped CPU, above the spinner's.
 const WOKEN_RT_LEVEL: u8 = 28;
 /// Level of the fair threads.
-const FAIR_LEVEL: u8 = 10;
+pub(super) const FAIR_LEVEL: u8 = 10;
 
 /// `done` bit of the spinner when it spins.
 const SPINNING: u64 = 1 << 0;
@@ -396,7 +397,7 @@ const WAITERS: usize = 4;
 const ALL_RAN: u64 = ((1 << WAITERS) - 1) << RAN_SHIFT;
 
 /// The `done` bit of child `index`.
-const fn ran_bit(index: usize) -> u64
+pub(super) const fn ran_bit(index: usize) -> u64
 {
     1 << RAN_SHIFT << index
 }
@@ -424,12 +425,12 @@ static NEXT_PLACE: AtomicU32 = AtomicU32::new(0);
 /// Each child's place.
 static PLACE: [AtomicU32; WAITERS] = [const { AtomicU32::new(0) }; WAITERS];
 /// The CPU each child ran on after the restart.
-static RAN_ON: [AtomicU32; MAX_CHILDREN] = [const { AtomicU32::new(0) }; MAX_CHILDREN];
+pub(super) static RAN_ON: [AtomicU32; MAX_CHILDREN] = [const { AtomicU32::new(0) }; MAX_CHILDREN];
 /// Registers of the vector child that did not hold their value.
-static MISMATCHES: AtomicU64 = AtomicU64::new(0);
+pub(super) static MISMATCHES: AtomicU64 = AtomicU64::new(0);
 
 /// Record that the child of `args` runs, report it, and exit.
-fn ran(args: &ChildArgs) -> !
+pub(super) fn ran(args: &ChildArgs) -> !
 {
     if let Some(place) = PLACE.get(args.index)
     {
@@ -444,7 +445,7 @@ fn ran(args: &ChildArgs) -> !
 }
 
 /// Fill the vector registers, report on `other`, wait on `wait`, and compare them.
-extern "C" fn vector_entry(arg: u64) -> !
+pub(super) extern "C" fn vector_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the address [`start`] published.
     let args = unsafe { child_args::<ChildArgs>(arg) };
@@ -536,7 +537,7 @@ fn waiters_round(ctx: &TestContext, cpu: u32) -> TestResult
         cpu,
         done: &done,
         wait,
-        other: &loaded,
+        other: loaded.0,
     };
 
     let vector = start(ctx, VECTOR, &plan(vector_entry, FAIR_LEVEL, &resume_vector))?;
@@ -618,7 +619,7 @@ const STOPPED_MS: u64 = 9_500;
 const LANDER_US: u64 = 20_000;
 
 /// Most CPUs [`others_run_on`] mints an interrupt target for.
-const MAX_TARGETS: usize = 16;
+pub(super) const MAX_TARGETS: usize = 16;
 
 /// What the reader last read at [`TEST_VA`].
 static READ: AtomicU64 = AtomicU64::new(0);
@@ -665,7 +666,7 @@ fn start_reader(
             cpu,
             done,
             wait: done,
-            other: done,
+            other: done.0,
         },
     )
 }
@@ -695,16 +696,16 @@ fn mapped(ctx: &TestContext, value: u64) -> Result<FrameGuard, &'static str>
 }
 
 /// Message targets minted from one authority, deleted when this drops.
-struct Targets
+pub(super) struct Targets
 {
     authority: u64,
-    caps: [u64; MAX_TARGETS],
+    pub caps: [u64; MAX_TARGETS],
 }
 
 impl Targets
 {
     /// Mint `count` targets, each bound to `notification`.
-    fn mint(
+    pub fn mint(
         ctx: &TestContext,
         count: usize,
         notification: &Notification,
@@ -725,7 +726,7 @@ impl Targets
     }
 
     /// How many message addresses the targets have. An address names one CPU.
-    fn addresses(&self) -> Result<usize, &'static str>
+    pub fn addresses(&self) -> Result<usize, &'static str>
     {
         let mut seen = [0u64; MAX_TARGETS];
         let mut count = 0;
@@ -836,7 +837,7 @@ fn land_elsewhere(ctx: &TestContext, stopped: u32) -> TestResult
                 cpu: AFFINITY_ANY,
                 done: &done,
                 wait: &done,
-                other: &done,
+                other: done.0,
             },
         )?;
     }
@@ -887,7 +888,7 @@ pub fn keeps_threads(ctx: &TestContext) -> TestResult
                 cpu,
                 done: &done,
                 wait: &done,
-                other: &done,
+                other: done.0,
             },
         )?;
         // Clearing the pin of a queued thread leaves it where it is.
@@ -1185,7 +1186,7 @@ pub fn cycles_under_wakes(ctx: &TestContext) -> TestResult
                 cpu: AFFINITY_ANY,
                 done: wait,
                 wait,
-                other,
+                other: other.0,
             },
         )?;
     }

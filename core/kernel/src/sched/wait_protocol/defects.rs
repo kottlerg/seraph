@@ -358,7 +358,7 @@ fn a_fault_ends_its_thread_unless_it_is_answered()
         assert!(ends.iter().any(|said| said[1][0] == Some(told)), "{ends:?}");
         // An act follows a fault that was answered and no other, and a fault
         // that was delivered has an end.
-        let wrong = ends.iter().find(|[handler, [fault, next, _], _]| {
+        let wrong = ends.iter().find(|[handler, [fault, next, _], ..]| {
             let goes_on = matches!(fault, Some(Told::Reply(_))).then_some(Told::Done);
             let delivered = matches!(handler[0], Some(Told::Call(_)));
             *next != goes_on || delivered && fault.is_none()

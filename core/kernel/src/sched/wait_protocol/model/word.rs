@@ -18,8 +18,8 @@
 
 use super::super::stand::{On, Told};
 use super::{
-    Broken, Do, Mode, Phase, Place, Queue, Rule, Run, Step, Switch, T, THREADS, Taken, Taking,
-    Wait, small,
+    Aim, Broken, Do, Mode, Phase, Place, Queue, Rule, Run, Step, Switch, T, THREADS, Taken, Taking,
+    Thread, Wait, Whose, small,
 };
 
 /// The most waits that are over one hold takes off a queue: the least, for the
@@ -42,7 +42,10 @@ impl Taking<'_>
         let mut waiters = self.s.linked(queue);
         if self.model.by_word()
         {
-            waiters.retain(|&at| self.s.threads[usize::from(at)].phase == Phase::Waiting);
+            waiters.retain(|&at| {
+                let th = &self.s.threads[usize::from(at)];
+                th.phase == Phase::Waiting && !th.held
+            });
         }
         waiters
     }
@@ -65,7 +68,7 @@ impl Taking<'_>
             self.end_call(caller, taken);
             return Ok(());
         }
-        let own = Do::Own(caller, taken);
+        let own = Do::Own(caller, self.th(caller).number, taken);
         if taken == Taken::Orphaned
         {
             // The caller's name for the server goes while the server has it.
@@ -143,7 +146,7 @@ impl Taking<'_>
         over.retain(|&at| {
             let th = &self.s.threads[usize::from(at)];
             let is_over = self.model.by_word() && th.phase != Phase::Waiting;
-            is_over && seen & bit(at) != 0 && !(th.leaving && spares)
+            is_over && seen & bit(at) != 0 && !th.held && !(th.leaving && spares)
         });
         over
     }
@@ -238,10 +241,60 @@ impl Taking<'_>
             }
         }
         let past = self.take_off(queue, seen, |s, rest| {
-            s.then(&[on_with(rest)]);
+            s.go_on_with(on_with(rest));
             Ok(())
         })?;
         Ok(!given && !past)
+    }
+
+    /// The event goes on with `step` after this hold. That of an interrupt is
+    /// left to the CPU, on whose list the object is once: when another CPU has
+    /// it there, that one starts again for both events.
+    fn go_on_with(&mut self, step: Do)
+    {
+        if self.whose == Whose::Thread
+        {
+            self.then(&[step]);
+            return;
+        }
+        if self.s.listed_late && self.whose == Whose::Interrupt
+        {
+            return;
+        }
+        self.s.listed_late = false;
+        let all = Do::Past(Queue::Notification, ALL);
+        self.s.owed = Some(
+            if let Some((on, _)) = self.s.owed
+            {
+                (on, all)
+            }
+            else
+            {
+                let on = On::Notification;
+                self.s.objects[on as usize].refs += u8::from(self.model.drops(on));
+                (small(self.cpu), step)
+            },
+        );
+    }
+
+    /// One hold of the event this CPU owes. The object leaves the list, with the
+    /// list's reference, and is on it again in the same hold if the event is not
+    /// over.
+    pub fn go_on(&mut self) -> Step
+    {
+        let (_, step) = self.s.owed.take().expect("an event is owed");
+        self.whose = Whose::Owed;
+        self.then(&[Do::Unpin(On::Notification)]);
+        if !self.model.keeps(Rule::UnlistInHold)
+        {
+            self.s.listed_late = true;
+            self.then(&[Do::Unlist]);
+        }
+        if self.word_step(step)?
+        {
+            self.done();
+        }
+        Ok(())
     }
 
     /// A post that finds a wait that is over leaves its entry, and goes on.
@@ -279,6 +332,171 @@ impl Taking<'_>
             return self.ring(on);
         }
         Ok(false)
+    }
+
+    /// Whether the event queue has no room for an entry.
+    pub fn is_full(&self) -> bool
+    {
+        let level = self.s.objects[Queue::Events.on() as usize].level;
+        level.count_ones() >= self.model.room
+    }
+
+    /// The same for a post that found no room, so that its entry cannot be at
+    /// the queue first. A thread that waits takes one that is there and makes
+    /// room, and with none left the queue is full.
+    pub fn post_full(&mut self, entry: u8, seen: u8) -> Result<bool, Broken>
+    {
+        let (queue, on) = (Queue::Events, Queue::Events.on() as usize);
+        if self.s.objects[on].freed
+        {
+            return Err(Broken::Freed);
+        }
+        if !self.is_full()
+        {
+            self.s.objects[on].level |= bit(entry);
+            self.then(&[Do::Past(queue, seen)]);
+            return Ok(true);
+        }
+        let mut given = false;
+        for at in self.waiting(queue)
+        {
+            for (left, told) in self.offers(queue.on())
+            {
+                if seen & bit(at) == 0
+                {
+                    continue;
+                }
+                let before = self.s;
+                self.s.objects[on].level = left | bit(entry);
+                self.release(at, told)?;
+                self.then(&[Do::Wake(at, Place::Any), Do::Past(queue, seen & !bit(at))]);
+                self.done();
+                self.s = before;
+                given = true;
+            }
+        }
+        let past = self.take_off(queue, seen, |s, rest| {
+            s.then(&[Do::PostFull(entry, rest)]);
+            Ok(())
+        })?;
+        if given || past
+        {
+            return Ok(false);
+        }
+        self.refuse_post()
+    }
+
+    /// The post ends without its entry: no thread waits for one.
+    pub fn refuse_post(&mut self) -> Result<bool, Broken>
+    {
+        if !self.waiting(Queue::Events).is_empty()
+        {
+            return Err(Broken::Missed);
+        }
+        let me = self.me();
+        // In the place of its last two steps, which say that it is done.
+        self.th(me).todo.pop();
+        self.th(me).todo.pop();
+        self.then(&[Do::Unpin(On::EventQueue), Do::Say(Told::Full)]);
+        Ok(true)
+    }
+
+    // ── An exchange a step after its thread was found ────────────────────────
+
+    /// Without `ClaimInHold`: find each thread of `queue` that waits, as one
+    /// outcome each, for a claim in another hold. False when it is kept, or
+    /// there is none.
+    pub fn strike_later(&mut self, queue: Queue, aim: Aim) -> bool
+    {
+        if !self.model.by_word() || self.model.keeps(Rule::ClaimInHold)
+        {
+            return false;
+        }
+        let waiters = self.waiting(queue);
+        for &at in &waiters
+        {
+            self.either(|s| {
+                let number = s.th(at).number;
+                s.then(&[Do::Strike(at, number, aim)]);
+            });
+        }
+        !waiters.is_empty()
+    }
+
+    /// End the wait of `at`, found a step before in the wait `number`. With the
+    /// wait over, the claimant looks again, or has nothing to do.
+    fn strike(&mut self, at: T, number: u8, aim: Aim) -> Step
+    {
+        let live = self.is_live(at, number)?;
+        match aim
+        {
+            Aim::Slot(for_ticks) =>
+            {
+                let th = self.th(at);
+                th.held = false;
+                if live
+                {
+                    th.linked = None;
+                    self.claim(at)?;
+                    self.then(&[Do::Bind(at, for_ticks)]);
+                    return Ok(());
+                }
+                // Who is about to take it off finds it there.
+                if !th.leaving
+                {
+                    th.linked = None;
+                }
+                self.then(&[Do::Call(for_ticks)]);
+            }
+            Aim::Announce if live =>
+            {
+                let bits = core::mem::take(&mut self.s.objects[On::Notification as usize].level);
+                if bits != 0
+                {
+                    self.release(at, Told::Bits(u16::from(bits)))?;
+                    self.then(&[Do::Wake(at, Place::Any)]);
+                }
+            }
+            Aim::Announce => self.then(&[Do::Announce]),
+            Aim::Post(entry) if live =>
+            {
+                self.release(at, Told::Entry(u16::from(entry)))?;
+                self.then(&[Do::Wake(at, Place::Any)]);
+            }
+            Aim::Post(entry) => self.then(&[Do::Post(entry)]),
+            Aim::Time if live => self.time_out(at)?,
+            Aim::Outside(mode) =>
+            {
+                if live
+                {
+                    self.end_outside(at, mode)?;
+                }
+                if mode == Mode::Kill
+                {
+                    self.exit(at);
+                }
+            }
+            Aim::Time =>
+            {}
+        }
+        Ok(())
+    }
+
+    /// Whether the exchange on the word of `at` ends its wait, which has to be
+    /// the one the claimant came for: `number`.
+    fn is_live(&mut self, at: T, number: u8) -> Result<bool, Broken>
+    {
+        let th = self.th(at);
+        if th.run == Run::Freed
+        {
+            return Err(Broken::Freed);
+        }
+        let live = th.phase == Phase::Waiting;
+        if live && th.number | 1 != number | 1
+        {
+            return Err(Broken::WrongWait);
+        }
+        Ok(live)
     }
 
     /// A call that finds a receive that is over queues its caller, and goes on.
@@ -369,25 +587,34 @@ impl Taking<'_>
     )]
     pub fn word_step(&mut self, step: Do) -> Result<bool, Broken>
     {
+        if step.is_window()
+        {
+            self.may_interrupt(step);
+        }
         match step
         {
             Do::Past(queue, seen) => return self.past(queue, seen),
             Do::PastInSet(member, seen) => return self.past_in_set(member, seen),
             Do::PostLate(entry, seen) => return self.post_late(entry, seen),
+            Do::PostFull(entry, seen) => return self.post_full(entry, seen),
+            Do::Unlist => self.s.listed_late = false,
             Do::Meet => return self.meet(),
-            Do::Own(caller, taken) => self.own(caller, taken)?,
+            Do::Own(caller, number, taken) => self.own(caller, number, taken)?,
+            Do::Strike(at, number, aim) => self.strike(at, number, aim)?,
             Do::Recall(at) => self.recall(at)?,
             Do::Quit(at) =>
             {
                 let awaits = self.model.keeps(Rule::AwaitServer);
                 let th = self.th(at);
-                if let Some(queue) = th.linked
+                if th.leaving
                 {
-                    th.leaving = true;
-                    self.then(&[Do::LeaveQueue(at, queue)]);
-                    return Ok(true);
+                    return Ok(false);
                 }
-                return Ok(!(th.bound && awaits));
+                let bound = th.bound;
+                if !self.leave_queue(at)
+                {
+                    return Ok(!(bound && awaits));
+                }
             }
             Do::LeaveQueue(at, queue) =>
             {
@@ -395,7 +622,12 @@ impl Taking<'_>
                 {
                     return Err(Broken::Freed);
                 }
+                let awaits = self.model.keeps(Rule::AwaitRecord);
                 let th = self.th(at);
+                if th.held && awaits
+                {
+                    return Ok(false);
+                }
                 th.linked = None;
                 th.leaving = false;
             }
@@ -406,16 +638,13 @@ impl Taking<'_>
 
     /// End the wait of a caller this server has in hand, or let it go when
     /// another event ended it. Either is the last touch of one that lost.
-    fn own(&mut self, caller: T, taken: Taken) -> Step
+    fn own(&mut self, caller: T, number: u8, taken: Taken) -> Step
     {
+        let live = self.is_live(caller, number)?;
         let th = self.th(caller);
-        if th.run == Run::Freed
-        {
-            return Err(Broken::Freed);
-        }
         th.bound = false;
         th.lent = false;
-        if th.phase == Phase::Waiting
+        if live
         {
             self.claim(caller)?;
             self.end_call(caller, taken);
@@ -425,6 +654,21 @@ impl Taking<'_>
             self.no_caller(receives);
         }
         Ok(())
+    }
+
+    /// Mark that `at`, whose wait is over, goes to leave its queue: it does so
+    /// next, or who ended its wait does it for it. False when it is in none.
+    pub fn leave_queue(&mut self, at: T) -> bool
+    {
+        let th = self.th(at);
+        let Some(queue) = th.linked
+        else
+        {
+            return false;
+        };
+        th.leaving = true;
+        self.then(&[Do::LeaveQueue(at, queue)]);
+        true
     }
 
     /// Under the claimed caller's lock: take its turn back, and take it off
@@ -462,28 +706,56 @@ impl Taking<'_>
             {
                 continue;
             }
-            let told = if th.wait == Wait::None
-            {
-                Told::Done
-            }
-            else
-            {
-                Told::TimedOut
-            };
             self.drop_deadline(at);
-            if self.th(at).phase != Phase::Waiting
+            let Thread { phase, number, .. } = *self.th(at);
+            if phase != Phase::Waiting
             {
                 continue;
             }
-            self.claim(at)?;
-            self.tell(at, told)?;
-            self.then(&[Do::Recall(at), Do::Wake(at, Place::Any)]);
+            if self.model.keeps(Rule::ClaimInHold)
+            {
+                self.time_out(at)?;
+            }
+            else
+            {
+                self.then(&[Do::Strike(at, number, Aim::Time)]);
+            }
         }
         Ok(())
     }
 
-    /// End the wait of `at` under its own lock, unless an event has.
-    pub fn cancel_by_word(&mut self, at: T, mode: Mode) -> Step
+    /// The timer ends the wait of `at`.
+    fn time_out(&mut self, at: T) -> Step
+    {
+        let told = if self.th(at).wait == Wait::None
+        {
+            Told::Done
+        }
+        else
+        {
+            Told::TimedOut
+        };
+        self.claim(at)?;
+        self.tell(at, told)?;
+        self.then(&[Do::Recall(at), Do::Wake(at, Place::Any)]);
+        Ok(())
+    }
+
+    /// The end of `at`: its wait ends and it is marked as exited in one hold of
+    /// its lock.
+    pub fn kill_by_word(&mut self, at: T) -> Step
+    {
+        self.tear_down(at);
+        if !self.model.keeps(Rule::CancelBeforeExit) || !self.cancel_by_word(at, Mode::Kill)?
+        {
+            self.exit(at);
+        }
+        Ok(())
+    }
+
+    /// End the wait of `at` under its own lock, unless an event has. Whether
+    /// the claim is left to another step.
+    pub fn cancel_by_word(&mut self, at: T, mode: Mode) -> Result<bool, Broken>
     {
         let spares = self.model.keeps(Rule::UpcallSparesCalls);
         let th = self.th(at);
@@ -497,12 +769,25 @@ impl Taking<'_>
             || th.phase != Phase::Waiting
             || upcall && (!th.upcall || spares && call)
         {
-            return Ok(());
+            return Ok(false);
         }
         if upcall && call
         {
             return Err(Broken::CutCall);
         }
+        let number = th.number;
+        if !self.model.keeps(Rule::ClaimInHold)
+        {
+            self.then(&[Do::Strike(at, number, Aim::Outside(mode))]);
+            return Ok(true);
+        }
+        self.end_outside(at, mode)?;
+        Ok(false)
+    }
+
+    /// End the wait of `at`, and go to take the thread off what it waits at.
+    fn end_outside(&mut self, at: T, mode: Mode) -> Step
+    {
         let goes_on = mode != Mode::Kill;
         if goes_on
         {
@@ -523,19 +808,21 @@ impl Taking<'_>
         }
         if self.model.keeps(Rule::OutsiderQuits)
         {
+            // For a server that has it in hand.
             self.then(&[Do::Quit(at)]);
+            self.leave_queue(at);
         }
         self.then(&[Do::Recall(at)]);
         Ok(())
     }
 
     /// Whether a thread is about to leave one of these `queues` of an object
-    /// that ends.
+    /// that ends, or a call has yet to let its record there go.
     pub fn leaves(&self, queues: &[Queue]) -> bool
     {
         self.s
             .threads
             .iter()
-            .any(|th| th.leaving && th.linked.is_some_and(|queue| queues.contains(&queue)))
+            .any(|th| (th.leaving || th.held) && th.linked.is_some_and(|q| queues.contains(&q)))
     }
 }

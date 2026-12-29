@@ -381,7 +381,7 @@ pub fn platform_tables(firmware: &Firmware) -> PlatformTables
             Some(b"FACP") =>
             {
                 if let Some(dsdt) =
-                    with_acpi_table(firmware, tbl_phys, firmware::acpi::fadt_dsdt_phys)
+                    with_acpi_table(firmware, tbl_phys, firmware_tables::fadt::fadt_dsdt_phys)
                     && out.definition_blocks.try_reserve(1).is_ok()
                 {
                     out.definition_blocks.insert(0, dsdt);
@@ -418,7 +418,7 @@ pub fn locate_acpi_table(firmware: &Firmware, query: TableQuery) -> Option<(Acpi
         TableQuery::Dsdt =>
         {
             let fadt = locate_table_by_sig(firmware, *b"FACP")?;
-            with_acpi_table(firmware, fadt, firmware::acpi::fadt_dsdt_phys)?
+            with_acpi_table(firmware, fadt, firmware_tables::fadt::fadt_dsdt_phys)?
         }
         TableQuery::Listed { signature, index } =>
         {

@@ -16,12 +16,12 @@ use alloc::vec::Vec;
 use ipc::devmgr_labels::{self as labels, RegistryOp};
 use syscall_abi::{RIGHTS_MEM_MAP, RIGHTS_MEM_WRITE};
 
-use crate::acpi::FadtBlock;
 use crate::acpid_request;
 use crate::dma::MapError;
 use crate::worker_request::{
     TableQuery, fixed_block, instance_ordinal, map_access, table_query, unmap_address,
 };
+use firmware_tables::fadt::FadtBlock;
 
 /// The signature word that names the DSDT: `DSDT`, its first letter lowest.
 const DSDT: u64 = 0x5444_5344;

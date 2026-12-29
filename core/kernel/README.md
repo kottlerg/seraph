@@ -66,6 +66,7 @@ core/kernel/
 │   │   │   ├── speculation.rs  # Bound mask (cmp/sbb), opaque identity, enumeration, controls
 │   │   │   ├── mitigation.rs   # Transient-execution controls: selection, MSRs, thunks; host-tested
 │   │   │   ├── shadow_stack.rs # CET supervisor shadow stacks: decision, tokens, pages, enable
+│   │   │   ├── sleep.rs        # Sleep registers, the capability over them, the sleep's entry
 │   │   │   └── vulnerability.rs # Transient-execution table (CPUID, ARCH_CAPABILITIES); host-tested
 │   │   └── riscv64/            # RISC-V implementation
 │   │       ├── mod.rs
@@ -89,6 +90,7 @@ core/kernel/
 │   │       ├── console.rs      # Early serial (ns16550 MMIO UART) output
 │   │       ├── entropy.rs      # Zkr seed CSR hardware RNG; cycle counter for jitter
 │   │       ├── shadow_stack.rs # Zicfiss supervisor shadow stacks: decision, pages, enable
+│   │       ├── sleep.rs        # SBI System Suspend: probe, right, the sleep's entry
 │   │       └── speculation.rs  # Bound mask (sltu/neg), opaque identity, no-op enumeration
 │   ├── mm/                     # Memory management subsystem
 │   │   ├── mod.rs
@@ -176,6 +178,7 @@ core/kernel/
 │       ├── mem.rs              # Memory syscall implementations
 │       ├── pmu.rs              # SYS_PMU_CONFIGURE, SYS_PMU_BIND
 │       ├── sbi.rs              # SYS_SBI_CALL (riscv64)
+│       ├── sleep.rs            # SYS_SYSTEM_SLEEP: the order of its checks
 │       ├── sysinfo.rs          # SYS_SYSTEM_INFO
 │       └── thread.rs           # Thread lifecycle and control syscalls
 └── docs/

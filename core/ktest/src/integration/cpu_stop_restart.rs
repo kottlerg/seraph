@@ -19,8 +19,10 @@
 //!   interrupt source it serves is delivered once.
 //! - [`keeps_threads`]: unpinned threads queued on a stopped CPU, enough that a
 //!   busy CPU would pull them, stay there and run after its restart.
-//! - [`level_line`]: a level-triggered line that asserts while its CPU is stopped
-//!   is delivered at the restart, and again at its next assertion.
+//! - [`level_line`]: with every application processor stopped, a level-triggered
+//!   line is delivered, by the boot CPU; one that the boot CPU has no room for and
+//!   that asserts while its CPU is stopped is delivered at the restart, and again
+//!   at its next assertion.
 //! - [`cycles_under_wakes`]: stops and restarts among threads that wake each
 //!   other on every CPU lose no thread.
 //!
@@ -918,8 +920,7 @@ const ARRIVAL_MS: u64 = 100;
 /// for an EOI no CPU owes (x86-64, `arch::x86_64::ioapic` § Stuck entries).
 const STUCK: &str = "ioapic: stuck entry recovered";
 
-/// The UART's line, routed level-triggered, bound to a notification and
-/// unmasked; quiet and released when this drops.
+/// The UART's line; quiet and released when this drops.
 struct UartLine
 {
     cap: u64,
@@ -928,18 +929,24 @@ struct UartLine
 
 impl UartLine
 {
-    fn route(ctx: &TestContext) -> Result<Self, &'static str>
+    /// The line, not yet routed.
+    fn new(ctx: &TestContext) -> Result<Self, &'static str>
     {
-        let line = Self {
+        Ok(Self {
             asserted: Notification::new(ctx)?,
             cap: crate::unit::hw::isolate_irq_id(ctx, UART_IRQ)
                 .ok_or("cpu_stop_restart: no Interrupt cap covers the UART line")?,
-        };
-        irq_route(line.cap, IRQ_MODE_LEVEL)
-            .and_then(|()| irq_register(line.cap, line.asserted.0, IRQ_MODE_LEVEL))
+        })
+    }
+
+    /// Route the line level-triggered, bind it to its notification and unmask
+    /// it.
+    fn route(&self) -> TestResult
+    {
+        irq_route(self.cap, IRQ_MODE_LEVEL)
+            .and_then(|()| irq_register(self.cap, self.asserted.0, IRQ_MODE_LEVEL))
             .map_err(|_| "cpu_stop_restart: routing the UART line failed")?;
-        line.acknowledge()?;
-        Ok(line)
+        self.acknowledge()
     }
 
     /// Lower the line, and unmask it.
@@ -996,11 +1003,67 @@ impl Drop for UartLine
     }
 }
 
-/// Assert a level-triggered line while the CPU it is routed to is stopped
-/// ([`UartLine::lost_on`]). No call names that CPU, so each application processor
-/// is stopped in turn until the interrupt reaches no other. Routes take the CPUs
-/// in turn, so of two routes one is to an application processor. Skipped on a
-/// wide boot, where the search would be long.
+/// Every application processor, stopped; each starts again when this drops.
+struct AllStopped([Option<Stopped>; MAX_TARGETS]);
+
+impl AllStopped
+{
+    /// Stop every CPU but the boot CPU, of the `cpus`, at most
+    /// [`MAX_TARGETS`].
+    fn stop(ctx: &TestContext, cpus: u32) -> Result<Self, &'static str>
+    {
+        let mut all = Self([const { None }; MAX_TARGETS]);
+        for (stopped, cpu) in all.0.iter_mut().zip(1..cpus)
+        {
+            *stopped = Some(Stopped::stop(ctx, cpu)?);
+        }
+        Ok(all)
+    }
+
+    /// Start them all again.
+    fn restart(mut self) -> TestResult
+    {
+        self.0
+            .iter_mut()
+            .filter_map(Option::take)
+            .try_for_each(Stopped::restart)
+    }
+}
+
+/// Message targets that take every free slot of the boot CPU, deleted when this
+/// drops.
+struct BootCpuFull(u64);
+
+impl BootCpuFull
+{
+    /// Mint them while every other CPU is stopped, since a mint takes the CPUs
+    /// that are online.
+    fn fill(ctx: &TestContext, cpus: u32) -> Result<Self, &'static str>
+    {
+        let full = Self(crate::unit::hw::msg_authority(ctx)?);
+        let stopped = AllStopped::stop(ctx, cpus)?;
+        crate::unit::hw::mint_until_exhausted(ctx, full.0)?;
+        stopped.restart()?;
+        Ok(full)
+    }
+}
+
+impl Drop for BootCpuFull
+{
+    fn drop(&mut self)
+    {
+        syscall::cap_revoke(self.0).ok();
+        cap_delete(self.0).ok();
+    }
+}
+
+/// A level-triggered line and the stops of CPUs. A line goes to the boot CPU
+/// while that has room, so with every other CPU stopped, as before a sleep, its
+/// assertion arrives. With the boot CPU's slots taken ([`BootCpuFull`]) the line
+/// goes to an application processor, and one that asserts while that CPU is
+/// stopped is delivered at its restart ([`UartLine::lost_on`]). No call names
+/// the CPU, so each is stopped in turn until the interrupt reaches no other.
+/// Skipped on a wide boot, where the search would be long.
 pub fn level_line(ctx: &TestContext) -> TestResult
 {
     let Some((cpus, _)) = cpus_to_stop()?
@@ -1018,15 +1081,28 @@ pub fn level_line(ctx: &TestContext) -> TestResult
         return Err("cpu_stop_restart: UART not initialised");
     }
     let _boot = OnBootCpu::pin(ctx)?;
-    for _ in 0..2
+
+    let line = UartLine::new(ctx)?;
+    line.route()?;
+    let stopped = AllStopped::stop(ctx, cpus)?;
+    raise_tx_interrupt();
+    if !line.asserted.collect(1)
     {
-        let line = UartLine::route(ctx)?;
-        for cpu in 1..cpus
+        return Err("cpu_stop_restart: the boot CPU did not deliver a line routed with room there");
+    }
+    line.acknowledge()?;
+    stopped.restart()?;
+    drop(line);
+
+    // Made before the mints, which can fill the `CSpace`.
+    let line = UartLine::new(ctx)?;
+    let _full = BootCpuFull::fill(ctx, cpus)?;
+    line.route()?;
+    for cpu in 1..cpus
+    {
+        if line.lost_on(ctx, cpu)?
         {
-            if line.lost_on(ctx, cpu)?
-            {
-                return Ok(());
-            }
+            return Ok(());
         }
     }
     Err("cpu_stop_restart: the line reached another CPU at every stop")

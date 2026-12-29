@@ -16,10 +16,10 @@
 use syscall::{cap_create_endpoint, memory_copy, raw_syscall3, raw_syscall4};
 use syscall_abi::{
     KERNEL_VERSION, SYS_EVENT_POST, SYS_EVENT_RECV, SYS_IPC_CALL, SYS_IPC_RECV, SYS_IPC_REPLY_RECV,
-    SYS_IRQ_ACK, SYS_KERNEL_LOG_BIND, SYS_MEMORY_COPY, SYS_MEMORY_WRITE, SYS_NOTIFICATION_SEND,
-    SYS_NOTIFICATION_WAIT, SYS_SYSTEM_INFO, SYS_THREAD_SET_RUN_LIMIT, SYS_THREAD_START,
-    SYS_THREAD_YIELD, SYS_WAIT_SET_REMOVE, SYS_WAIT_SET_WAIT, SYSCALL_NR_BOUND, SyscallError,
-    SystemInfoType, USER_VA_FLOOR,
+    SYS_IRQ_ACK, SYS_KERNEL_LOG_BIND, SYS_MEMORY_WRITE, SYS_NOTIFICATION_SEND,
+    SYS_NOTIFICATION_WAIT, SYS_SYSTEM_INFO, SYS_SYSTEM_SLEEP, SYS_THREAD_SET_RUN_LIMIT,
+    SYS_THREAD_START, SYS_THREAD_YIELD, SYS_WAIT_SET_REMOVE, SYS_WAIT_SET_WAIT, SYSCALL_NR_BOUND,
+    SyscallError, SystemInfoType, USER_VA_FLOOR,
 };
 
 use crate::{TestContext, TestResult};
@@ -48,17 +48,18 @@ fn call(nr: u64, a0: u64, a1: u64, a2: u64) -> i64
 /// `SYS_CAP_CREATE` is asked for an endpoint, whose arguments it checks before
 /// its slot lookup. `SYS_MEMORY_WRITE`
 /// is given one page and a source in the user range, which it checks before
-/// its slot lookup and reads only after it. The last number,
-/// `SYS_MEMORY_COPY`, is given one page and two slots no `CSpace` holds.
+/// its slot lookup and reads only after it. `SYS_MEMORY_COPY` is given one page
+/// and two slots no `CSpace` holds. The last number, `SYS_SYSTEM_SLEEP`, is
+/// given an operand of 0, which it checks before its slot lookup.
 /// `SYS_IPC_REPLY` is left out because a reply with a bound caller completes
 /// that caller's call; `SYS_THREAD_YIELD` returns 0 and `SYS_SYSTEM_INFO` has
 /// its own test.
 pub fn hot_and_neighbouring_cold_numbers_reach_their_handlers(_ctx: &TestContext) -> TestResult
 {
     let invalid = SyscallError::InvalidCapability as i64;
-    if SYS_MEMORY_COPY + 1 != SYSCALL_NR_BOUND
+    if SYS_SYSTEM_SLEEP + 1 != SYSCALL_NR_BOUND
     {
-        return Err("SYS_MEMORY_COPY is no longer the last syscall: update this test");
+        return Err("SYS_SYSTEM_SLEEP is no longer the last syscall: update this test");
     }
     for (nr, a0, a1) in [
         // Hot.
@@ -76,6 +77,7 @@ pub fn hot_and_neighbouring_cold_numbers_reach_their_handlers(_ctx: &TestContext
         (SYS_IRQ_ACK, NO_SLOT, 0),
         (SYS_KERNEL_LOG_BIND, NO_SLOT, 0),
         (SYS_THREAD_SET_RUN_LIMIT, NO_SLOT, NO_SLOT),
+        (SYS_SYSTEM_SLEEP, NO_SLOT, 0),
     ]
     {
         if call(nr, a0, a1, 0) != invalid

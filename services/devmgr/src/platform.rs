@@ -189,7 +189,11 @@ fn add_namespace_device(device: &aml::AmlDevice<'_>, records: &mut PlatformRecor
 fn attach_century(caps: &caps::DevmgrCaps, records: &mut PlatformRecords)
 {
     let index = tables::locate_table_by_sig(&caps.firmware, *b"FACP").and_then(|fadt| {
-        tables::with_acpi_table(&caps.firmware, fadt, firmware::acpi::fadt_century_index)
+        tables::with_acpi_table(
+            &caps.firmware,
+            fadt,
+            firmware_tables::fadt::fadt_century_index,
+        )
     });
     let Some(info) = index.and_then(|i| {
         DeviceInfo::new(

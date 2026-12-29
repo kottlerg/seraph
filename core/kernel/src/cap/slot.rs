@@ -547,8 +547,9 @@ define_typed_rights! {
 define_typed_rights! {
     /// Rights-space marker for `SbiControl` capabilities.
     ///
-    /// One right per SBI extension the kernel floor admits (RISC-V only).
-    /// `sys_sbi_call` requires the right of the extension of each call
+    /// RISC-V only. `SUSPEND` authorises `sys_system_sleep` and no forwarded
+    /// call. Each other right is that of an SBI extension the kernel floor
+    /// admits: `sys_sbi_call` requires the right of the extension of each call
     /// `syscall::sbi::sbi_floor` admits; a call outside the floor, including
     /// every call of an extension without a right here, is never forwarded. The
     /// kernel floor and the distribution policy are defined in
@@ -558,6 +559,8 @@ define_typed_rights! {
         /// May forward the SBI System Reset (SRST) calls the kernel floor admits
         /// to firmware.
         RESET = syscall::RIGHTS_SBI_RESET;
+        /// May put the machine to sleep with `SYS_SYSTEM_SLEEP`.
+        SUSPEND = syscall::RIGHTS_SBI_SUSPEND;
         /// May forward the read-only SBI Base calls the kernel floor admits
         /// (version, IDs, extension probe).
         BASE = syscall::RIGHTS_SBI_BASE;

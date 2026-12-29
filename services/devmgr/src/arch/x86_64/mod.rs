@@ -193,12 +193,12 @@ pub fn kernel_ports() -> Vec<firmware::acpid::Range>
 /// places no such block in the I/O space, or the carve fails.
 pub fn acpi_io_block(
     firmware: &Firmware,
-    block: firmware::acpi::FadtBlock,
-) -> Option<(u64, firmware::acpi::IoBlock)>
+    block: firmware_tables::fadt::FadtBlock,
+) -> Option<(u64, firmware_tables::fadt::IoBlock)>
 {
     let io = locate_table_by_sig(firmware, *b"FACP").and_then(|fadt| {
         with_acpi_table(firmware, fadt, |bytes| {
-            firmware::acpi::fadt_io_block(bytes, block)
+            firmware_tables::fadt::fadt_io_block(bytes, block)
         })
     })?;
     let cap = ioport_carve(firmware.arch.ioport_cap, io.port, io.count)?;

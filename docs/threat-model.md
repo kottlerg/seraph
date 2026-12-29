@@ -63,8 +63,8 @@ every syscall argument, the contents of its IPC buffer page and of every page it
 timing of its calls on any number of threads and CPUs.
 
 **Assets.** The kernel's memory and control flow; every kernel object the process holds no
-capability to, and every right a capability it holds does not carry; the randomized kernel layout;
-the kernel's random state.
+capability to, and every right a capability it holds does not carry; the register contents of every
+thread it holds no capability to; the randomized kernel layout; the kernel's random state.
 
 **Assumptions.** The CPU enforces privilege levels, page permissions and the supervisor access
 controls below as specified.
@@ -95,10 +95,16 @@ controls below as specified.
   `SYS_CAP_CREATE_THREAD` records it (`core/kernel/src/syscall/cap.rs`). `mm::user_page_range`
   (`core/kernel/src/mm/mod.rs`) checks the page range a memory syscall maps, unmaps, protects,
   harvests or reads through the same constructor.
+- A thread runs in user mode with its own floating-point, SIMD and vector state, whatever the thread
+  before it on the CPU left in the registers and their control words
+  ([core/kernel/docs/scheduler.md](../core/kernel/docs/scheduler.md) § What Gets Saved and Restored;
+  `core/kernel/src/sched/fpu_switch.rs`, `core/kernel/src/arch/x86_64/fpu.rs`,
+  `core/kernel/src/arch/riscv64/fpu.rs`).
 - No page is writable and executable at once, kernel image included, apart from the AP trampoline
-  page during bring-up ([memory-model.md](memory-model.md) § W^X Enforcement; `map_permissions` in
-  `core/kernel/src/syscall/mem.rs`, `map_kernel_image` and `map_ap_trampoline` in
-  `core/kernel/src/mm/paging.rs`).
+  page while an application processor is started, at boot or after a stop
+  ([memory-model.md](memory-model.md) § W^X Enforcement; `map_permissions` in
+  `core/kernel/src/syscall/mem.rs`, `map_kernel_image`, `map_ap_trampoline` and
+  `map_identity_page` in `core/kernel/src/mm/paging.rs`).
 - The kernel's virtual layout is randomized, and no value the kernel emits carries a kernel virtual
   address; the accepted residual is the descriptor-table registers on an x86-64 CPU without UMIP
   ([Kernel Cross-Boundary Disclosure Inventory](../core/kernel/docs/cross-boundary-disclosure.md);
@@ -188,11 +194,12 @@ service executes as built, since procmgr verified it.
   (`resolve_lba` in `services/drivers/virtio/blk/src/main.rs`).
 - sessiond checks every request against its endpoint's constant table before any handler runs,
   through the request gate (`ipc::gate`, `shared/ipc/src/gate.rs`; `sessiond_labels::SERVICE_TABLE`
-  on its service endpoint, `STOP_TABLE` on its stop endpoint, `RESOLVE_TABLE` on its resolve
-  endpoint; `services/sessiond/src`, `services/sessiond/table/src`): a request whose label, badge
-  kind, rights, word count or capability count no row admits is refused with one reply, and its
-  capabilities deleted, so a label of one endpoint sent on the other is refused as one it does not
-  serve ([ipc-design.md](ipc-design.md) § Request Contract).
+  on its service endpoint, `SHUTDOWN_TABLE` on its shutdown endpoint, `STOP_TABLE` on its stop
+  endpoint, `RESOLVE_TABLE` on its resolve endpoint; `services/sessiond/src`,
+  `services/sessiond/table/src`): a request whose label, badge kind, rights, word count or
+  capability count no row admits is refused with one reply, and its capabilities deleted, so a label
+  of one endpoint sent on another is refused as one it does not serve
+  ([ipc-design.md](ipc-design.md) § Request Contract).
 - A creator that serves its child's bootstrap rounds checks each request on the round endpoint
   through the same gate against `ipc::bootstrap::TABLE`, which admits the one request of the
   protocol alone. A request on any badge but its child's is answered with no round and costs the
@@ -452,18 +459,22 @@ service executes as built, since procmgr verified it.
   but that of sessiond's tables, which no thread holds across a call, and that of its configuration
   reader, which the read holds only to set or clear the running reader, and calls only procmgr and
   memmgr, and whose log lines sessiond's log sender sends, so no client of its service endpoint can
-  delay a stop. sessiond counts what an operator SEND's holder takes against the badge of its
-  requests, which every holder of one published name shares, whatever nonces it registers: at most
-  `INTERFACES_PER_BADGE` interfaces, `SESSIONS_PER_BADGE` sessions, and one request at a time that
-  waits on another process, `IN_FLIGHT` of them in all. Of the interface slots, the session slots
-  and those requests, a part is kept for badges that carry the console right, so no other interface
-  can take every one from the console; and `IN_FLIGHT` leaves three service threads whatever such
-  requests wait for, so none keeps `END_SESSIONS`, a leader's death or an interface's end from being
-  served. A nonce names an interface only on the badge that registered it. An end queue its
-  interface revoked is dropped from the wait set, so it neither wakes sessiond without end nor takes
-  room from another's ([services/sessiond/README.md](../services/sessiond/README.md) § Service
-  threads). A session ranks above every job (`stop_labels::rank_session`), so oomd stops no session
-  while a job is listed ([session-supervision.md](session-supervision.md) § Stop Sources;
+  delay a stop. It answers pwrmgr's `END_SESSIONS` and `RESUME_SESSIONS` on a shutdown endpoint, on
+  which the only SENDs are those of the recipes that seed `sessiond.shutdown`, pwrmgr's alone in the
+  default image, received by one thread that waits on no lock a thread holds across a call, so no
+  holder of an operator SEND, from however many threads it calls, can keep the sessions from being
+  ended before a power-off or reset. sessiond counts what an operator SEND's holder takes against
+  the badge of its requests, which every holder of one published name shares, whatever nonces it
+  registers: at most `INTERFACES_PER_BADGE` interfaces, `SESSIONS_PER_BADGE` sessions, and one
+  request at a time that waits on another process, `IN_FLIGHT` of them in all. Of the interface
+  slots, the session slots and those requests, a part is kept for badges that carry the console
+  right, so no other interface can take every one from the console; and `IN_FLIGHT` leaves two
+  service threads whatever such requests wait for, so none keeps a leader's death or an interface's
+  end from being served. A nonce names an interface only on the badge that registered it. An end
+  queue its interface revoked is dropped from the wait set, so it neither wakes sessiond without end
+  nor takes room from another's ([services/sessiond/README.md](../services/sessiond/README.md) §
+  Service threads). A session ranks above every job (`stop_labels::rank_session`), so oomd stops no
+  session while a job is listed ([session-supervision.md](session-supervision.md) § Stop Sources;
   `services/sessiond/src/stop.rs`, `services/sessiond/table/src`, `shared/ipc/src/stop_labels.rs`).
 - A server session's declared endpoint is served by the server's leader, which receives its requests
   with badges sessiond alone mints: each client session's SEND carries the client kind, the rights
@@ -673,8 +684,8 @@ service executes as built, since procmgr verified it.
   `services/drivers/virtio/blk/src/lib.rs`), one request served in turn
   with every other holder's and after vfsd's (`next_turn` in
   `services/drivers/virtio/blk/src/main.rs`), and one step of the clean-up of each region or
-  grant it ended in turn with every other's (`ReapQueue` in
-  `services/drivers/virtio/blk/src/lib.rs`), a device's DMA mappings in devmgr
+  grant it ended in turn with every other's (`Reaper` in
+  `shared/cap-reaper/src/reaper.rs`), a device's DMA mappings in devmgr
   (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`),
   the requests that hold one of devmgr's registry workers
   while they wait for its control thread, at most as many of one badge as acpid has threads that
@@ -864,10 +875,12 @@ service executes as built, since procmgr verified it.
   it, but it delays the end posts, and the return of the memory, of the processes torn down after
   it: those of its own tree, all of them in turn, and one of each other tree of its class for each
   teardown it makes. The part that grows runs in the fair class, below the services' levels, and
-  lasts longer while they are busy. It gives way to them between its syscalls only, and the release
-  of the process's `CSpace` is one syscall, which the kernel does not preempt: a service thread
-  woken on that CPU waits for the rest of it, that tenth of a second for a million capabilities, and
-  on a machine of one CPU every service does. So two sessions that end such processes can keep a
+  lasts longer while they are busy. It gives way to them between its syscalls and between two steps
+  of the deletes that free the process's `CSpace` and address space, none of which grows with the
+  capabilities the process held but the step that ends the mappings of an `Mmio` object, which the
+  process needs a device capability for
+  ([capability-internals.md](../core/kernel/docs/capability-internals.md#teardown) § Teardown). So
+  two sessions that end such processes can keep a
   third session's processes waiting for their teardown, one teardown of each session between two of
   its own, and a service that ends them can do so to another service, whose restart then waits, by
   svcmgr's retries, for the memory of its last instance
@@ -885,12 +898,15 @@ service executes as built, since procmgr verified it.
   Endpoints](ipc-design.md#endpoints)). Each receives again, so the cost is their CPU time; the
   holder gains no right, since it could take their calls instead.
 - The reaper is one fair thread for the whole kernel, and takes objects in the order they were left
-  to it. A client that keeps leaving large objects can take that thread's share of a contended CPU,
-  and delays the reclaim of what other processes left behind its own: their memory, and the
-  `NoReceiver` of callers on an endpoint. Its backlog is bounded by the memory it paid for, which
-  stays debited until the reaper has freed it, so it runs out of its own memory and takes none of
-  another's. A holder of real-time priority on every CPU, which no client has by default, can hold
-  the reaper back for as long as it runs
+  to it. It also takes the deletes on that their threads have not finished, a step of one between
+  two steps of an object, so a client whose processes end one after another can take half of it
+  while procmgr's releases wait for a CPU, and an object left to it then takes twice as long. A
+  client that keeps leaving large objects can take that thread's share of a contended CPU, and
+  delays the reclaim of what other processes left behind its own: their memory, and the `NoReceiver`
+  of callers on an endpoint. Its backlog is bounded by the memory it paid for, which stays debited
+  until the reaper has freed it, so it runs out of its own memory and takes none of another's. A
+  holder of real-time priority on every CPU, which no client has by default, can hold the reaper
+  back for as long as it runs
   ([scheduling-internals.md](../core/kernel/docs/scheduling-internals.md) § Reaper Thread).
 - A server that deletes the last capability to an `Mmio` or `IoPort` object a client sent it
   withdraws the mappings and bindings the client made through it, in its own thread, because the
@@ -1803,8 +1819,9 @@ path exists (`core/kernel/src/syscall/sleep.rs`). [power-management.md](power-ma
 authoritative for this boundary; this section summarizes what it defends. The work left is Issues
 [#1933](https://github.com/kottlerg/seraph/issues/1933) and
 [#1934](https://github.com/kottlerg/seraph/issues/1934) (the resume paths),
-[#1935](https://github.com/kottlerg/seraph/issues/1935) and
-[#1937](https://github.com/kottlerg/seraph/issues/1937) (the PCI configuration and the IOMMU) and
+[#1937](https://github.com/kottlerg/seraph/issues/1937) (the IOMMU),
+[#1938](https://github.com/kottlerg/seraph/issues/1938) and
+[#1939](https://github.com/kottlerg/seraph/issues/1939) (the drivers devmgr keeps) and
 [#1941](https://github.com/kottlerg/seraph/issues/1941) (the request).
 
 **Attacker.** A process that holds the authority to sleep, or that asks for a sleep without it; and
@@ -1823,29 +1840,36 @@ that outlives it.
 
 - Only the kernel chooses where it resumes. In place: `SYS_SYSTEM_SLEEP` takes no address and
   refuses a word it does not define, `SYS_SBI_CALL` rejects System Suspend whatever rights its
-  capability carries, and the kernel drops the handover's sleep record when the FACS lies in memory
-  or an aperture it mints a boot capability over, the RSDP's page and the device tree among them
-  (`SleepRegisters::check`, `platform::init_sleep`). Planned: the write of the resume address, and a
-  startup page kept for the whole run and never minted ([power-management.md](power-management.md)
-  § The Sleep Entry).
+  capability carries, and no capability covers the startup page, which the kernel keeps for the
+  whole run ([cpu-stop.md](../core/kernel/docs/cpu-stop.md) § The restart). The kernel also drops
+  the handover's sleep record when the FACS lies in memory or an aperture it mints a boot capability
+  over, the RSDP's page and the device tree among them (`SleepRegisters::check`,
+  `platform::init_sleep`). Planned: the write of the resume address
+  ([power-management.md](power-management.md) § The Sleep Entry).
 - A sleep needs a capability. In place: the kernel refuses a caller without one before it reads the
   state of any interrupt line. On x86-64 it is the capability over the sleep control register, which
   acpid and pwrmgr hold and which already lets its holder power the machine off; devmgr keeps the
   wider capability each is derived from. There, a holder of a capability over other ports or another
   aperture is refused too, but learns whether the platform can sleep
   ([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_SYSTEM_SLEEP`). On riscv64 it is
-  the `SbiControl` `Suspend` right, which no process holds after init's reap. Planned: devmgr keeps
-  that right, pwrmgr holds a derivation, and a client asks pwrmgr, under a badge right of its own.
-  What a misuse costs is availability until something wakes the machine.
-- Planned: bus mastering is off on every function and bridge from before the sleep until the IOMMU
-  translates again, or until devmgr has failed closed and withdrawn every confined device. A RISC-V
-  IOMMU's own function and the bridges above it are excepted. A function that was confined before
+  the `SbiControl` `Suspend` right, which no process holds after init's reap. In place too: devmgr
+  takes the drivers and the devices down on a badge right of their own, `SLEEP_AUTHORITY`, on a name
+  svcmgr gives to no caller and that no product recipe seeds. Planned: devmgr keeps the `Suspend`
+  right, pwrmgr holds a derivation, and a client asks pwrmgr, under a badge right of its own. What a
+  misuse costs is availability until something wakes the machine.
+- Bus mastering is off on every function and bridge from before the sleep until the IOMMU translates
+  again, or until devmgr has failed closed and withdrawn every confined device. In place in devmgr's
+  device phase, which no sleep uses yet. A RISC-V IOMMU's own function and the bridges above it are
+  excepted, and so is a function of the chipset's own whose bit is hard-wired on: one of base class
+  06 with a type-0 header, on a root bus, that has no driver bound and is not confined
+  ([power-management.md](power-management.md) § Before the sleep). A device cannot claim the
+  exception by the class it states. A function that was confined before
   the sleep is confined again or refused, under either value of `dma-confinement`
   ([power-management.md](power-management.md) § DMA until the IOMMU is back).
 - A wake event that arrives as the machine goes to sleep refuses the entry, and the kernel checks
   for one last. In place: every wired line goes to the boot CPU, and the check
-  (`irq::lines_admit_sleep`). Planned: the stop of the other CPUs before it
-  ([power-management.md](power-management.md) § An event that arrives before the sleep).
+  (`irq::lines_admit_sleep`). Planned: the stop of the other CPUs before it, by the stop that
+  exists ([power-management.md](power-management.md) § An event that arrives before the sleep).
 
 **Fuzz targets and proof harnesses.** None.
 
@@ -1855,7 +1879,9 @@ that outlives it.
   machine runs, and for as long as the sleep lasts (§ Attackers Out of Scope).
 - From the wake until the IOMMU driver commits its tables no unit translates. A device that masters
   the bus with Bus Master Enable clear, and DMA the firmware starts, reach any memory in that time,
-  as they do at boot before the first commit.
+  as they do at boot before the first commit. So does a chipset function let through with its bit
+  hard-wired on: a unit that translates it blocked its DMA before the sleep, since devmgr never
+  attached it, and until the commit nothing does.
 - No person is asked to prove who they are after a wake: a session open before the sleep is open
   after it. Identity enters with v0.5.0 (§ Attackers Out of Scope).
 - Firmware whose memory map omits memory it writes at a wake corrupts that memory unseen. One build

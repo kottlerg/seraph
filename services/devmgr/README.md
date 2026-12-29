@@ -29,7 +29,8 @@ devmgr/
 │                                   #   acpid's side (request decode, region policy,
 │                                   #   configuration access, per-bridge results), PCI
 │                                   #   Express hotplug (slots, control grant, poller
-│                                   #   decisions, BAR placement), the decode of the
+│                                   #   decisions, BAR placement), each function's
+│                                   #   configuration across a sleep, the decode of the
 │                                   #   requests a worker answers itself, the driver restart
 │                                   #   policy, the fuzz properties of the firmware-table,
 │                                   #   PCI scan and request decoders
@@ -61,6 +62,8 @@ devmgr/
 │   ├── phys.rs                     # Physical-address credential (a memmgr page with `Phys`)
 │   ├── platform.rs                 # Platform enumerators: boot framebuffer, ACPI namespace, SPCR,
 │   │                               #   platform description table
+│   ├── sleep.rs                    # The device phase of a system sleep: steps, kept drivers,
+│   │                               #   configuration, IOMMU rebuild
 │   ├── settle.rs                   # Driver death watch and job notification; batch settle:
 │   │                               #   ready, deaths, bound
 │   ├── spawn.rs                    # Driver-process spawn helpers (bound, IOMMU)

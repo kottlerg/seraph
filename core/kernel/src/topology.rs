@@ -99,8 +99,8 @@ pub fn init_storage(cpu_count: u32, allocator: &mut BuddyAllocator)
 /// # Safety
 /// Runs on CPU `cpu`, which is below `CPU_COUNT`, once, after
 /// [`init_storage`] and before the boot CPU's [`build_sibling_rings`]: on an
-/// AP, before its `APS_READY` increment, whose Release the boot CPU's Acquire
-/// wait pairs with.
+/// AP, before its first `cpu_online::enter`, whose Release the boot CPU's
+/// Acquire wait pairs with.
 #[cfg(not(test))]
 pub unsafe fn record_this_cpu(cpu: u32)
 {
@@ -128,7 +128,7 @@ pub unsafe fn record_this_cpu(cpu: u32)
 /// # Safety
 /// The boot CPU, once, with `cpu_count` equal to `CPU_COUNT`, after every
 /// CPU's [`record_this_cpu`] is ordered before this call (its own by program
-/// order, each AP's through the Acquire wait on `APS_READY`), and with no
+/// order, each AP's through the Acquire wait for it to be online), and with no
 /// CPU recording after it.
 #[cfg(not(test))]
 pub unsafe fn build_sibling_rings(cpu_count: usize) -> RingSummary

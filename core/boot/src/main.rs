@@ -61,8 +61,8 @@ use boot_protocol::{
     BOOT_MODULE_NAME_LEN, BOOT_PROTOCOL_VERSION, BootDevice, BootInfo, BootModule, FramebufferInfo,
     InitImage, KernelMmio, MAX_CPUS, MAX_NUMA_NODES, MAX_NUMA_RANGES, MAX_RECLAIM_RANGES,
     MemoryMapEntry, MemoryMapSlice, MmioAperture, MmioApertureSlice, ModuleSlice, NumaInfo,
-    NumaRange, PstoreRegion, RECLAIM_FLAG_LATE, ReclaimRange, ReclaimSlice, SleepRegisters,
-    TRUST_STORE_MODULE, bundle,
+    NumaRange, PstoreRegion, ReclaimRange, ReclaimSlice, SleepRegisters, TRUST_STORE_MODULE,
+    bundle,
 };
 use objsig::Role;
 use objsig::index::{Index, Names};
@@ -206,10 +206,10 @@ const MAX_IDENTITY_REGIONS: usize = 64;
 /// Most entries step 9 records in `BootInfo.reclaim_ranges`: the `BootInfo`,
 /// module, memory-map entry, aperture, named-seed, heuristic-seed, CPU-id,
 /// NUMA and reclaim-array pages, the raw map buffer, the entry map's buffer,
-/// the page-table pool, the x86-64 LA57 toggle page and the AP trampoline page
-/// (fourteen), and one bundle gap before, between and after the at most
-/// [`MAX_BUNDLE_MODULES`] module bodies.
-const MAX_RECLAIM_ENTRIES: usize = 14 + MAX_BUNDLE_MODULES + 1;
+/// the page-table pool and the x86-64 LA57 toggle page (thirteen), and one
+/// bundle gap before, between and after the at most [`MAX_BUNDLE_MODULES`]
+/// module bodies.
+const MAX_RECLAIM_ENTRIES: usize = 13 + MAX_BUNDLE_MODULES + 1;
 
 // The reclaim array's page holds every entry step 9 can record, so the
 // overflow halt in step 9 is unreachable.
@@ -3531,8 +3531,8 @@ unsafe fn step9_populate_boot_info(
 
     // Build `BootInfo.reclaim_ranges` in the dedicated 4 KiB page at
     // `allocs.reclaim_array_phys`: the scratch pages core/boot/docs/boot-flow.md
-    // § Step 9 lists for `reclaim_ranges` (the AP trampoline entry flagged
-    // `RECLAIM_FLAG_LATE`), with the reclaim-array page itself recorded last.
+    // § Step 9 lists for `reclaim_ranges`, with the reclaim-array page itself
+    // recorded last. The kernel keeps the AP trampoline page, so it is not listed.
     // SAFETY: reclaim_array_phys is a valid 4 KiB allocation; we treat it as
     // a fixed-size array of MAX_RECLAIM_RANGES entries (256 × 16 B = 4 KiB).
     let reclaim_ranges: &mut [ReclaimRange; MAX_RECLAIM_RANGES] =
@@ -3543,26 +3543,26 @@ unsafe fn step9_populate_boot_info(
         flags: 0,
     }; MAX_RECLAIM_RANGES];
     let mut reclaim_len: usize = 0;
-    let mut push_reclaim = |phys_base: u64, page_count: u32, flags: u32| {
+    let mut push_reclaim = |phys_base: u64, page_count: u32| {
         push_reclaim_range(
             reclaim_ranges,
             &mut reclaim_len,
             ReclaimRange {
                 phys_base,
                 page_count,
-                flags,
+                flags: 0,
             },
         )
     };
-    push_reclaim(allocs.boot_info_phys, 1, 0)?;
+    push_reclaim(allocs.boot_info_phys, 1)?;
     #[expect(
         clippy::cast_possible_truncation,
         reason = "the module array is at most six pages (MAX_BOOT_MODULES entries), and the entry \
                   array a few pages per thousand descriptors, far below u32::MAX pages"
     )]
     {
-        push_reclaim(allocs.modules_phys, allocs.modules_pages as u32, 0)?;
-        push_reclaim(allocs.mem_entries_phys, allocs.mem_entries_pages as u32, 0)?;
+        push_reclaim(allocs.modules_phys, allocs.modules_pages as u32)?;
+        push_reclaim(allocs.mem_entries_phys, allocs.mem_entries_pages as u32)?;
     }
     #[expect(
         clippy::cast_possible_truncation,
@@ -3570,23 +3570,19 @@ unsafe fn step9_populate_boot_info(
                   u32::MAX pages"
     )]
     {
-        push_reclaim(allocs.apertures_phys, allocs.apertures_pages as u32, 0)?;
-        push_reclaim(allocs.seeds_phys, allocs.seeds_pages as u32, 0)?;
-        push_reclaim(allocs.heuristic_phys, allocs.heuristic_pages as u32, 0)?;
+        push_reclaim(allocs.apertures_phys, allocs.apertures_pages as u32)?;
+        push_reclaim(allocs.seeds_phys, allocs.seeds_pages as u32)?;
+        push_reclaim(allocs.heuristic_phys, allocs.heuristic_pages as u32)?;
     }
     #[expect(
         clippy::cast_possible_truncation,
         reason = "the map buffers are whole-page allocations far below u32::MAX pages"
     )]
     {
-        push_reclaim(
-            uefi_map.buffer_phys,
-            (uefi_map.buffer_size / 4096) as u32,
-            0,
-        )?;
+        push_reclaim(uefi_map.buffer_phys, (uefi_map.buffer_size / 4096) as u32)?;
         if let Some((base, pages)) = entry_map
         {
-            push_reclaim(base, pages as u32, 0)?;
+            push_reclaim(base, pages as u32)?;
         }
     }
     for &(base, pages) in page_table.reclaim_spans()
@@ -3597,7 +3593,7 @@ unsafe fn step9_populate_boot_info(
                       pages, and the LA57 toggle span is one page"
         )]
         {
-            push_reclaim(base, pages as u32, 0)?;
+            push_reclaim(base, pages as u32)?;
         }
     }
     // Bundle blob: emit reclaim ranges over every bundle page NOT
@@ -3646,7 +3642,7 @@ unsafe fn step9_populate_boot_info(
                           reaches u32::MAX pages (16 TiB), so the cast is exact"
             )]
             let gap_pages = (module_base.saturating_sub(bundle_cursor) / 4096) as u32;
-            push_reclaim(bundle_cursor, gap_pages, 0)?;
+            push_reclaim(bundle_cursor, gap_pages)?;
         }
         bundle_cursor = module_end;
     }
@@ -3658,7 +3654,7 @@ unsafe fn step9_populate_boot_info(
                       u32::MAX pages (16 TiB), so the cast is exact"
         )]
         let tail_pages = (bundle_end.saturating_sub(bundle_cursor) / 4096) as u32;
-        push_reclaim(bundle_cursor, tail_pages, 0)?;
+        push_reclaim(bundle_cursor, tail_pages)?;
     }
     // CPU-id pages: the kernel reads them through Phase 8 (SMP bringup), before
     // init, the first user of a reclaimed page, runs.
@@ -3667,7 +3663,7 @@ unsafe fn step9_populate_boot_info(
         reason = "the array is a few pages at most (`MAX_CPUS` u32s), far below u32::MAX"
     )]
     {
-        push_reclaim(cpus.ids_phys, cpus.ids_pages as u32, 0)?;
+        push_reclaim(cpus.ids_phys, cpus.ids_pages as u32)?;
     }
     // NUMA pages: the kernel copies them at Phase 4, before init runs.
     #[expect(
@@ -3676,18 +3672,11 @@ unsafe fn step9_populate_boot_info(
                   dozen pages at most, far below u32::MAX"
     )]
     {
-        push_reclaim(cpus.numa_phys, cpus.numa_pages as u32, 0)?;
-    }
-    // AP trampoline page: flagged `RECLAIM_FLAG_LATE`; the kernel mints it after
-    // SMP bringup (core/kernel/docs/initialization.md § Phase 8: Scheduler and
-    // SMP Bringup).
-    if allocs.ap_trampoline_phys != 0
-    {
-        push_reclaim(allocs.ap_trampoline_phys, 1, RECLAIM_FLAG_LATE)?;
+        push_reclaim(cpus.numa_phys, cpus.numa_pages as u32)?;
     }
     // The reclaim-array page itself is reclaim-safe once the kernel has
     // walked it — record it last so the kernel processes it in order.
-    push_reclaim(allocs.reclaim_array_phys, 1, 0)?;
+    push_reclaim(allocs.reclaim_array_phys, 1)?;
     bprintln!("[--------] boot: reclaim_ranges: {reclaim_len} entries recorded");
 
     if vmgenid_paddr != 0

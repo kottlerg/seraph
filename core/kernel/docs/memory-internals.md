@@ -217,13 +217,12 @@ code's comments refer here rather than restate it:
   cleared frames in a bounded batch and lower them after the piece's invalidation; a full batch is
   drained first behind an invalidation of the piece on every CPU running the space.
 - **Teardown.** An address space's teardown lowers the count of every frame its user half still
-  maps (`AddressSpace::release_mapped_frames`, a read-only walk of its page tables). It runs only
+  maps (`AddressSpace::release_frames_step`, a read-only walk of its page tables). It runs only
   after every bound thread is stopped and `wait_until_aspace_inactive` confirms no CPU has the
   space loaded; the space's stale TLB entries are then unusable, since a reissued PCID/ASID is
-  flushed before the space that claims it runs. The tables are as many as the owner mapped, so the
-  walk takes the interrupts pending on its CPU before every table but the root
-  (`cap::object::interrupt_window`, with no lock held; capability-internals.md § Teardown): one
-  table's 512 entries at most between two windows.
+  flushed before the space that claims it runs. The tables are as many as the owner mapped, so
+  each step of the teardown takes one leaf table, 512 frames at most, and the pending interrupts
+  are taken between two steps (capability-internals.md § Teardown).
 
 The count belongs to the frame, not to a Memory object, so it follows the frame through
 derivation, split, merge, and the free of the object that mapped it.
@@ -370,17 +369,15 @@ the retained reason under it (`AddressSpace::retained_end`).
    scheduler calls `AddressSpace::activate` to switch the hardware page table (see
    Context Switch TLB Handling below).
 
-3. **Modification** (`SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT`): acquire
-   `pt_lock`, call `arch::current::paging::map_user_page_pooled` / `unmap_user_page`
-   (`unmap_user_region_pooled` for a `MEM_UNMAP_RECLAIM_PTS` unmap) /
-   `protect_user_page`, then perform TLB management (see TLB Management section
-   below). Each takes this CPU's pending interrupts between its 2 MiB pieces
-   (§ Interrupt Windows of the Mapping Syscalls).
+3. **Modification** (`SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT`): acquire `pt_lock`, edit
+   the tables through `mm::page_table::UserTables` (`map`, `unmap_span`, `protect`), then perform
+   TLB management (see TLB Management section below). Each takes this CPU's pending interrupts
+   between its 2 MiB pieces (§ Interrupt Windows of the Mapping Syscalls).
 
 4. **Destruction**: when the address space's reference count reaches zero (see
    [capability-internals.md](capability-internals.md) § Kernel Object Reference
    Counting), the frame-map count of every frame its user half still maps is lowered
-   (`release_mapped_frames`; see Frame Map Table above), then every
+   (`release_frames_step`; see Frame Map Table above), then every
    donation to its page-table pool — the create-time slab included, with the root
    table and the `AddressSpace` itself — is returned to its source Memory cap
    wholesale (see Page Table Node Ownership below and
@@ -512,23 +509,23 @@ Leaves).
 
 1. `AddressSpace::read_accessed` walks the range's leaf tables under `pt_lock`, with preemption
    disabled, and records each present leaf whose A is set
-   (`arch::current::paging::read_user_accessed`). It changes no leaf.
+   (`UserTables::read_accessed`). It changes no leaf.
 2. The bitmap is copied to the caller. The copy is restartable, and a fault on it finds nothing
    changed.
 3. `AddressSpace::clear_accessed` walks again under `pt_lock` and clears A on the reported pages
-   that are still mapped (`clear_user_accessed`).
+   that are still mapped (`UserTables::clear_accessed`).
 
 **NAPOT groups.** On RISC-V a member of a 64 KiB group reads accessed when any member of its group
 has A set (`napot_group_accessed`): a hart may set A on whichever alias it read, so a page's own
 slot does not say whether that page was accessed. A harvest therefore reports every page of a group
-when any was accessed, and the pager learns accessed state per 64 KiB group, the granule memmgr ages
-demand chunks at. The clear changes each reported member's A in place and does not demote the
+when any was accessed, and the pager learns accessed state per 64 KiB group, the granule memmgr
+ages demand chunks at. The clear changes each reported member's A in place and does not demote the
 group, and clears a group only when the range covers it whole and the read reported every page of
-it (`napot_group_clearable`): a hart may have recorded an access to a page outside the range, or to
-one the read did not report (a group promoted between the read and the clear), on a member that
-would be cleared, so the group keeps reading accessed until such a harvest, an over-report and never
-an under-report. A demotion gives every page of the group
-the A and D any member holds (§ NAPOT Contiguity (RISC-V)), for the same reason.
+it: a hart may have recorded an access to a page outside the range, or to one the read did not
+report (a group promoted between the read and the clear), on a member that would be cleared, so the
+group keeps reading accessed until such a harvest, an over-report and never an under-report. A
+demotion gives every page of the group the A and D any member holds (§ NAPOT Contiguity (RISC-V)),
+for the same reason.
 
 Each update of a leaf's A or D bit is an atomic read-modify-write of the leaf word (`leaf_word`),
 because the other writers of those bits do not take `pt_lock`: the hardware page walker, and on
@@ -616,16 +613,16 @@ Placement), which makes such a grant mapped there eligible too.
 A `SYS_MEM_MAP` call writes a group it covers whole without that rewrite: each window of its range
 whose VA and frame are both 64 KiB-aligned and whose 16 frames take one memory type
 (`PageFlags::for_frames`) goes to `AddressSpace::map_group_pooled`, which raises the 16 frames'
-mapping counts and, in one `pt_lock` hold and one descent (`map_user_group_pooled`), checks that
+mapping counts and, in one `pt_lock` hold and one descent (`UserTables::map_group`), checks that
 all 16 slots are invalid before it writes any (`install_napot_group`). It stores the 16 per-page
 leaves, then, after a store-store fence, turns each slot into its member of the group by one atomic
 XOR of the N bit and `ppn[3:0]` that keeps the slot's A and D, so that no slot is a member while
-another slot of its group is still invalid, and a hart sees each slot as its per-page leaf or as its
-member, which translate its VA alike. A window with a slot in use, a saturated mapping count, or no
-page-table frame left is written by neither and mapped page by page, so the call leaves what
+another slot of its group is still invalid, and a hart sees each slot as its per-page leaf or as
+its member, which translate its VA alike. A window with a slot in use, a saturated mapping count,
+or no page-table frame left is written by neither and mapped page by page, so the call leaves what
 mapping page by page leaves. A group completed across calls, or around a page already mapped, still
-forms by the rewrite when its last leaf is installed. The window costs one lock hold and one descent
-in place of 16 installs, each of which ran the promotion check.
+forms by the rewrite when its last leaf is installed. The window costs one lock hold and one
+descent in place of 16 installs, each of which ran the promotion check.
 
 A and D are each member's own (`MEMBER_OWN`): a hart may set them on whichever alias it read, so
 promotion and demotion rewrite each slot with one compare-and-swap loop that keeps the slot's
@@ -671,12 +668,12 @@ holds the alias word the walk read, outside A and D (`napot_set_bits`). Against 
 - *Promotion.* The fault path sets bits on all aliases only after it read a member word; before
   promotion it updates the one slot, and promotion's swap keeps that slot's A and D.
 
-Readers decode both shapes: `translate_user_page` reconstructs a NAPOT member's PA bits
-\[15:12\] from the VA; the teardown walks are N-agnostic (a NAPOT member carries the same V/U/R/W/X
-bits, and leaf-vs-table discrimination is by R/W/X), and the fault classifier sets the missing bits
-on every alias of a NAPOT member (`napot_set_bits`, § Accessed Bits). The frame map counts each
-member as one leaf of its own frame, so promotion and demotion change no count, and a teardown
-releases each member's frame (§ Frame Map Table).
+Readers decode both shapes: `EntryFormat::frame` reconstructs a NAPOT member's PA bits \[15:12\]
+from the VA; the teardown walks are N-agnostic (a NAPOT member carries the same V/U/R/W/X bits, and
+leaf-vs-table discrimination is by R/W/X), and the fault classifier sets the missing bits on every
+alias of a NAPOT member (`napot_set_bits`, § Accessed Bits). The frame map counts each member as
+one leaf of its own frame, so promotion and demotion change no count, and a teardown releases each
+member's frame (§ Frame Map Table).
 
 
 ### Large Leaves
@@ -688,19 +685,18 @@ still works page by page, and the kernel makes the window 512 leaves again befor
 that would make its pages differ. The API keeps 4 KiB granularity, and no capability names a
 large page.
 
-**Eligibility** (`large_leaf_of`, one pure function per architecture, host-tested). Every entry
-of the window is a present user leaf. The frames are contiguous from a 2 MiB-aligned frame. The
-entries agree in every bit outside the frame and the A and D bits (`LEAF_OWN`), the leaf grant
-included (§ Leaf Grant); on RISC-V a NAPOT member counts as the leaf it stands for. The memory
-type is write-back (on x86-64 PWT, PCD and the 4 KiB PAT bit clear, on RISC-V a PBMT of 0), which
-keeps the rules for mixing page sizes over other memory types (MTRRs, PMAs) out of the question.
-On x86-64 the window is not executable (NX set), so no instruction-fetch translation ever
-changes size, the case the iTLB multihit erratum (CVE-2018-12207) makes a machine check. The
-x86-64 baseline ([docs/platform-requirements.md](../../../docs/platform-requirements.md))
-excludes AMD family 10h, whose erratum 383 makes a mix of 2 MiB and 4 KiB translations of one
-range unsafe, so no exclusion is kept per model. The leaf table came from the space's pool
-(`POOLED_TABLE` on its parent entry, § Page Table Node Ownership), so init's kernel-direct
-tables never promote.
+**Eligibility** (`mm::page_table::large_leaf_of`, over each architecture's `EntryFormat`). Every
+entry of the window is a present user leaf. The frames are contiguous from a 2 MiB-aligned frame.
+The entries agree in every bit outside the frame and the A and D bits (`EntryFormat::OWN`), the
+leaf grant included (§ Leaf Grant); on RISC-V a NAPOT member counts as the leaf it stands for. The
+memory type is write-back (on x86-64 PWT, PCD and the 4 KiB PAT bit clear, on RISC-V a PBMT of 0),
+which keeps the rules for mixing page sizes over other memory types (MTRRs, PMAs) out of the
+question. On x86-64 the window is not executable (NX set), so no instruction-fetch translation ever
+changes size, the case the iTLB multihit erratum (CVE-2018-12207) makes a machine check. The x86-64
+baseline ([docs/platform-requirements.md](../../../docs/platform-requirements.md)) excludes AMD
+family 10h, whose erratum 383 makes a mix of 2 MiB and 4 KiB translations of one range unsafe, so
+no exclusion is kept per model. The leaf table came from the space's pool (`POOLED_TABLE` on its
+parent entry, § Page Table Node Ownership), so init's kernel-direct tables never promote.
 
 **Trigger.** `SYS_MEM_MAP` runs `AddressSpace::promote_windows` over its range once it has mapped
 every page, with no lock held, the Memory object's read lock released before the mapping loop (§
@@ -715,7 +711,7 @@ ascending or descending order completes at one of them: a window not yet filled 
 at most two entry reads, and a full one that is not one translation is read up to its first entry
 that differs.
 
-**Promotion** (`promote_user_window`, `finish_user_promotion`) runs under `pt_lock` with
+**Promotion** (`UserTables::promote`, `UserTables::finish_promotion`) runs under `pt_lock` with
 preemption disabled, for at most `PROMOTE_BATCH` (16) windows per hold. The caller chooses the
 range, so the CPU takes its pending interrupts between two holds (`cap::object::interrupt_window`).
 Each hold runs:
@@ -746,20 +742,20 @@ Each hold runs:
 `pt_lock` is held from the store to the push, so no demotion pops a table while a CPU may still
 walk it.
 
-**Demotion** (`demote_large_leaf`, under `pt_lock`) pops a frame off the demotion stack, writes
+**Demotion** (`UserTables::demote`, under `pt_lock`) pops a frame off the demotion stack, writes
 the 512 leaves the large leaf stands for (on RISC-V as the 32 NAPOT groups the map path would
 install), and, after a release fence, swaps the table pointer in by one atomic exchange; the A and
 D the hardware set on the large leaf before the exchange then go to every new leaf. The stack holds
 one frame for each large leaf of the space, so a demotion never fails for want of a frame; with
-none it falls back to the pool, which debug builds assert against. It needs no flush: a cached
-2 MiB entry translates every page as the new leaves do, and the change that follows invalidates
-its own page, which drops any cached entry covering it (`invlpg` of an address inside a 2 MiB
-page, `sfence.vma` of an address inside a megapage). A window is demoted first by a partial
-unmap (`unmap_span`, `unmap_user_page`, a withdrawal through `unmap_region_if_phys`), a protect
-that changes its rights (a protect to the rights the leaf holds leaves it whole and sets its A,
-as the rewrite of a 4 KiB leaf would), a map over one of
-its pages (the pooled walk), and a split harvest (§ Accessed Bits). A protect or a map that leaves
-the window one translation again promotes it again.
+none it falls back to the pool, which debug builds assert against. It needs no flush: a cached 2
+MiB entry translates every page as the new leaves do, and the change that follows invalidates its
+own page, which drops any cached entry covering it (`invlpg` of an address inside a 2 MiB page,
+`sfence.vma` of an address inside a megapage). A window is demoted first by a partial unmap
+(`UserTables::unmap_span`, `UserTables::unmap`, a withdrawal through `unmap_region_if_phys`), a
+protect that changes its rights (a protect to the rights the leaf holds leaves it whole and sets
+its A, as the rewrite of a 4 KiB leaf would), a map over one of its pages (the pooled walk), and a
+split harvest (§ Accessed Bits). A protect or a map that leaves the window one translation again
+promotes it again.
 
 **Unmap and accounting.** An unmap with `MEM_UNMAP_RECLAIM_PTS` that covers a window whole clears
 the large leaf, passes its 512 frames to the frame-map release in VA order, and frees the leaf's
@@ -769,11 +765,11 @@ and demotion change no frame-map count and no pool debit; an unmap or a teardown
 lowers 512 counts (§ Frame Map Table), and the stack's frames go back with the pool's donations when
 the space is destroyed (§ Page Table Node Ownership).
 
-**Readers.** `translate_user_page` adds the page's offset in the window to
-the leaf's frame. The teardown walk (`for_each_user_leaf`) and the page-run scan
-(`SYS_THREAD_LIST_PAGES`) report each of the 512 pages. The x86-64 spurious-fault check reads
-the large leaf as the page's leaf, and on RISC-V the Svade path sets a missing A or D on a
-megapage with one compare-and-swap, as on a 4 KiB leaf.
+**Readers.** `UserTables::translate` adds the page's offset in the window to the leaf's frame. The
+teardown walk (`UserTables::next_leaves`) and the page-run scan (`SYS_THREAD_LIST_PAGES`) report
+each of the 512 pages. The x86-64 spurious-fault check reads the large leaf as the page's leaf, and
+on RISC-V the Svade path sets a missing A or D on a megapage with one compare-and-swap, as on a 4
+KiB leaf.
 
 ### Context Switch TLB Handling
 
@@ -848,7 +844,8 @@ into its own slot, sets the pending bit of each target CPU, then sends the IPI:
 2. Bump the space's tlb_gen and fence (so a switched-away CPU flushes on
    reactivation); read active_cpus; exclude the current CPU.
 3. Publish (root, virt, pages, tag) into this CPU's request slot and set each
-   target's pending bit (the bit doubles as the per-target liveness/ack badge).
+   target's pending bit (the bit doubles as the per-target liveness/ack badge), then
+   fence and clear the bits of targets that are not online.
 4. Send the shootdown IPI to the targets and wait for every pending bit to clear.
 ```
 
@@ -866,6 +863,15 @@ single-page slot serviced after the window opens executes its `sfence.vma`-famil
 inside the open window — architecturally legal (the closing fence still completes the queued
 `sinval.vma`s), just not part of the batch. Preemption stays disabled across the whole
 edit-then-shootdown sequence.
+
+A stopped CPU ([cpu-stop.md](cpu-stop.md) § The online set) neither answers a request nor misses
+one. The initiator publishes its request, fences (`SeqCst`), and takes the CPUs that are not online
+out of it (`cpu_online::release_offline`). A CPU that stops leaves the online set, fences, and
+answers every request that names it with a flush of its whole TLB (`answer_at_stop`); it reads
+nothing of a request but its own bit, since an initiator that released it can be writing the next
+request into the slot. So the initiator sees that the CPU left, or the CPU sees the request. A CPU
+that starts enters the set, fences, and flushes its whole TLB, global entries included: the
+initiator sees it online and waits for it, or its flush follows the entry's edit.
 
 The shootdown is **not** issued unconditionally. Each rewrite is classified as it
 commits (`MapOutcome`):
@@ -1327,6 +1333,7 @@ donation-record mechanism.
 [Page Tables](../../boot/docs/page-tables.md), [core/kernel/README.md](../README.md),
 [Architecture Abstraction Layer](arch-interface.md),
 [Capability Subsystem Internals](capability-internals.md),
+[Stopping and Restarting a CPU](cpu-stop.md),
 [Kernel Cross-Boundary Disclosure Inventory](cross-boundary-disclosure.md),
 [Kernel Initialization Sequence](initialization.md), [IPC Subsystem Internals](ipc-internals.md),
 [Return-Address Integrity](return-address-integrity.md), [Scheduler Internals](scheduler.md),

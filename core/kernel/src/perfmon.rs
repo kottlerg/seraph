@@ -74,7 +74,6 @@ impl CpuPmu
 }
 
 /// The offset of [`CpuPmu::armed`] in `PerCpuData`.
-#[cfg(not(test))]
 const ARMED_OFFSET: usize =
     core::mem::offset_of!(crate::percpu::PerCpuData, pmu) + core::mem::offset_of!(CpuPmu, armed);
 
@@ -83,7 +82,6 @@ const ARMED_OFFSET: usize =
 ///
 /// # Safety
 /// This CPU's per-CPU pointer is installed and interrupts are disabled.
-#[cfg(not(test))]
 #[inline]
 pub unsafe fn armed() -> bool
 {
@@ -112,11 +110,12 @@ unsafe fn this_cpu_pmu<'a>() -> &'a mut CpuPmu
 }
 
 /// Describe this CPU's counters and leave its user counters stopped at zero,
-/// with no grant in effect. The boot CPU logs the description.
+/// with no user configuration and no grant in effect: a configuration does not
+/// survive the CPU's stop (`cpu_stop`). The boot CPU logs the description.
 ///
 /// # Safety
 /// Ring 0 or S-mode on the CPU being initialised, with interrupts disabled,
-/// once, after its per-CPU pointer is installed and before it enters user
+/// once in each start, after its per-CPU pointer is installed and before it enters user
 /// mode; on x86-64 after `cpu::enable_smep_smap` cleared `CR4.PCE`, on
 /// riscv64 after `interrupts` wrote `scounteren`.
 #[cfg(not(test))]
@@ -129,6 +128,7 @@ pub unsafe fn init_this_cpu(boot: bool)
     // SAFETY: the per-CPU pointer is installed and interrupts are disabled
     // (contract).
     let pmu = unsafe { this_cpu_pmu() };
+    *pmu = CpuPmu::new();
     // SAFETY: ring 0 or S-mode on this CPU with interrupts disabled
     // (contract); the state is this CPU's.
     let info = unsafe { crate::arch::current::pmu::init(&mut pmu.arch) };
@@ -158,7 +158,7 @@ pub unsafe fn init_this_cpu(boot: bool)
 /// x86-64 period is set at the TSC rate the boot CPU's `timer::init` takes.
 ///
 /// # Safety
-/// Ring 0 or S-mode on this CPU, once, after [`init_this_cpu`], after
+/// Ring 0 or S-mode on this CPU, once in each start, after [`init_this_cpu`], after
 /// Phase 4 allocated the per-CPU storage and after the CPU's timer started
 /// (`timer::init` on the boot CPU, `timer::init_ap` on an AP), before it
 /// enters user mode.
@@ -184,6 +184,23 @@ pub unsafe fn arm_this_cpu(boot: bool)
     // SAFETY: `saved` is this CPU's, from the save above.
     unsafe { crate::arch::current::cpu::restore_interrupts(saved) };
     crate::sched::hardlockup::log_arming(boot, crate::arch::current::cpu::current_cpu(), armed);
+}
+
+/// Disarm this CPU's hardlockup detector, armed or not, as the CPU stops
+/// (`cpu_stop`): its counter counts on in a halt and would report the stop.
+/// [`arm_this_cpu`] arms it again.
+///
+/// # Safety
+/// Ring 0 or S-mode on this CPU with interrupts disabled, after
+/// [`arm_this_cpu`].
+#[cfg(not(test))]
+pub unsafe fn disarm_this_cpu()
+{
+    // SAFETY: the per-CPU pointer is installed and interrupts are disabled
+    // (contract).
+    let pmu = unsafe { this_cpu_pmu() };
+    // SAFETY: the caller's contract is the callee's.
+    unsafe { crate::arch::current::pmu::disarm_hardlockup(&pmu.arch) };
 }
 
 /// This CPU's counters, [`Info::NONE`] for none.
@@ -235,6 +252,13 @@ unsafe fn write_grant(pmu: &CpuPmu)
         unsafe { crate::arch::current::pmu::apply_grant(&pmu.arch, pmu.reader) };
     }
 }
+
+/// The host tests' CPUs are never [`armed`].
+///
+/// # Safety
+/// None: it does nothing.
+#[cfg(test)]
+pub unsafe fn switch_in(_tcb: *const crate::sched::thread::ThreadControlBlock) {}
 
 /// Apply the reader flag of `tcb`, the thread this CPU dispatches, when it is
 /// a user thread, under its held `sched_lock`, which orders the read after

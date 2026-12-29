@@ -8,20 +8,27 @@ architecture's test proves.
 
 ## Implementation Status
 
-No path suspends the system today. The call that will exists, `SYS_SYSTEM_SLEEP`
-([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_SYSTEM_SLEEP`), with its authority, the
-order of its checks, the handover of the sleep registers and the delivery of every wired line to the
-boot CPU. It makes every check of § The Sleep Entry and § An event that arrives before the sleep
-that needs no other CPU stopped, and then refuses with `NotSupported` where the machine would go to
-sleep, on both architectures, until the architecture's resume path exists
-([#1933](https://github.com/kottlerg/seraph/issues/1933) on riscv64,
-[#1934](https://github.com/kottlerg/seraph/issues/1934) on x86-64). Design intent; not yet
-implemented: every other statement about a sleep in this document. The launch of a machine that can
-sleep exists, `cargo xtask run --suspend` ([build-system.md](build-system.md) § QEMU and Firmware).
-The statements about what exists already (the driver restart, the IOMMU driver restart, the
-interrupt debt, S5, the power button) describe the code, and each links the document that owns it.
-§ Evidence records what QEMU does, as measured with a throwaway EFI program that enters the sleep
-state itself; no Seraph code has slept.
+No path suspends the system today. Three parts of one exist:
+
+- The call, `SYS_SYSTEM_SLEEP` ([syscalls.md](../core/kernel/docs/syscalls.md)
+  § `SYS_SYSTEM_SLEEP`), with its authority, the order of its checks, the handover of the sleep
+  registers and the delivery of every wired line to the boot CPU. It makes every check of § The
+  Sleep Entry and § An event that arrives before the sleep that needs no other CPU stopped, and then
+  refuses with `NotSupported` where the machine would go to sleep, on both architectures, until the
+  architecture's resume path exists ([#1933](https://github.com/kottlerg/seraph/issues/1933) on
+  riscv64, [#1934](https://github.com/kottlerg/seraph/issues/1934) on x86-64).
+- The stop of an application processor and its start again
+  ([cpu-stop.md](../core/kernel/docs/cpu-stop.md)), which no sleep uses yet.
+- devmgr's device phase, § Before the sleep and § After the wake. devmgr takes it on request, and
+  nothing but svctest requests it; the kept drivers refuse their `SUSPEND` until each has hooks of
+  its own, so every phase ends in an abort.
+
+Design intent; not yet implemented: every other statement about a sleep in this document. The launch
+of a machine that can sleep exists, `cargo xtask run --suspend` ([build-system.md](build-system.md)
+§ QEMU and Firmware). The statements about what exists already (the driver restart, the IOMMU driver
+restart, the interrupt debt, S5, the power button) describe the code, and each links the document
+that owns it. § Evidence records what QEMU does, as measured with a throwaway EFI program that
+enters the sleep state itself; no Seraph code has slept.
 
 The work is v0.1.9's: the kernel ([#1930](https://github.com/kottlerg/seraph/issues/1930) to
 [#1934](https://github.com/kottlerg/seraph/issues/1934)), devmgr and the drivers
@@ -112,8 +119,7 @@ forward, on one architecture only. The resume path is needed whichever way the e
 the call is the smaller part of what a sleep adds to the kernel.
 
 The cost to the trusted base is the call, the handover's fields and their parsing in the
-bootloader, the resume path of each architecture, and the startup page kept for the whole run,
-where it is reclaimed today.
+bootloader, the resume path of each architecture, and the startup page kept for the whole run.
 
 ### Authority
 
@@ -134,7 +140,10 @@ where it is reclaimed today.
 ### What the kernel restores
 
 Every CPU but the boot CPU is stopped before the entry and started again after the wake by the path
-that starts it at boot (HSM on riscv64), so one list of per-CPU state serves both. The kernel
+that starts it at boot (HSM on riscv64), so one list of per-CPU state serves both. The threads
+queued on a stopped CPU stay there and run on after its start, so a CPU that does not start again
+is fatal: they would wait for ever
+([core/kernel/docs/cpu-stop.md](../core/kernel/docs/cpu-stop.md)). The kernel
 restores the boot CPU's state from the same list, and:
 
 - the interrupt controllers. The kernel changes no line's mask or CPU for the sleep (§ An event
@@ -189,17 +198,21 @@ starting it does. A sleep therefore uses the withdrawal and the restart devmgr a
 driver that died
 ([services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md) § Driver
 Restart): devmgr withdraws the driver before the sleep and starts it again on the same record after
-it. Such a driver needs no code for a sleep, and the restart is charged to no budget. Three kinds
-of driver cannot be restarted so, and are **kept**, by a field of their declaration:
+it. Such a driver needs no code for a sleep, and its first start after the sleep is charged to no
+budget. Three kinds of driver cannot be restarted so, and are **kept**, by a field of their
+declaration:
 
 - a `block` driver, because vfsd takes its loss as the disk's removal and tears down every mount on
   it, swapd as the loss of the swap partition, and the root disk's as fatal
   ([storage.md](storage.md) § Failure and Revocation Invariants). Every other driver's file is also
   read through it;
-- the `tpm` driver, because the TPM must be told of the sleep (`TPM2_Shutdown(STATE)`) for its PCRs
-  to outlive it;
+- the `tpm` driver, which serves the `hwrng` class, because the TPM must be told of the sleep
+  (`TPM2_Shutdown(STATE)`) for its PCRs to outlive it;
 - an `rtc` driver, because the alarm that wakes the machine is its device's, and its interrupt line
   has to be bound and enabled across the sleep.
+
+The declaration of any other class that asks to be kept is refused
+([driver-binding.md](driver-binding.md) § Declaration Bounds).
 
 A kept driver answers two verbs of devmgr's, `SUSPEND` and `RESUME`, on a control endpoint of its
 own, to which devmgr alone holds a sender. A thread that does nothing else receives on it at all
@@ -216,6 +229,19 @@ serves one at a time, and gives one up only after 50 s.
 
 ### Before the sleep
 
+The service that drives the sleep asks devmgr for the device phase one step at a time (§ Failure
+after the wake says why), with `SLEEP_STEP`, `WAKE_STEP` and `ABORT_STEP` on devmgr's registry
+endpoint (`shared/ipc/src/devmgr_labels.rs`), a step being one driver withdrawn, suspended or
+resumed, the configuration, or one attempt at the IOMMU. Only a badge with `SLEEP_AUTHORITY` may,
+and the badge that took the first step owns the phase: devmgr refuses the steps of any other, and
+every step out of order. From the first step to the last answer devmgr starts no driver and runs no
+hotplug job. It stops polling the slots before it saves the configuration, and finds what happened
+to them once the phase is over.
+
+The first step is refused, with nothing changed, on a machine devmgr could not bring back: a driver
+that is not kept and that devmgr could not start again from the drivers directory, a configuration
+window it cannot map whole, or an IOMMU that routes the interrupts and whose driver has failed.
+
 devmgr works in this order:
 
 1. Every driver that is not kept is withdrawn, its class's watchers signalled as at a death.
@@ -225,14 +251,25 @@ devmgr works in this order:
    driver sets the alarm that long from then. An alarm that passes before the entry refuses it (§
    An event that arrives before the sleep).
 3. devmgr saves each PCI function's configuration and turns bus mastering off on every function and
-   bridge, reading each back. The one exception is a RISC-V IOMMU that is itself a PCI function,
-   with the bridges above it: it reads its tables by DMA.
+   bridge, reading each back. A RISC-V IOMMU that is itself a PCI function keeps it, with the
+   bridges above it: it reads its tables by DMA. Any other function that reads back on aborts the
+   sleep, but for one of the chipset's own whose bit is hard-wired on (the host bridge, an LPC
+   bridge), which devmgr lets through and logs. A device states its own class, so the class alone
+   does not decide: the function has base class 06 and a type-0 header, is on a root bus, with no
+   bridge above it, has no driver bound, and is not confined by the IOMMU.
 
-The IOMMU driver is sent nothing. Its units go on translating until the sleep takes them.
+The IOMMU driver is sent nothing. Its units go on translating until the sleep takes them. The answer
+to the last step says whether an `rtc` driver set an alarm whose line can wake the machine.
 
-devmgr waits at most 15 s for a kept driver's reply to `SUSPEND`. A refusal or a missed bound
-aborts the sleep. No kept driver is ever withdrawn for it, so the root and the swap disk need no
-exception.
+devmgr waits at most 15 s for a kept driver's reply to `SUSPEND`. A refusal or a missed bound aborts
+the sleep. No kept driver is ever withdrawn for it, so the root and the swap disk need no exception.
+
+An owner that goes away cannot leave the machine without its drivers. devmgr waits at most 60 s for
+the next step, and then ends the phase itself: with the abort while a function may still master the
+bus, and with the steps after the wake once none may, since the machine may have slept. Those steps
+are as safe on a machine that did not: every function's bus mastering is off, and the new IOMMU
+instance turns off a translation it finds on. The clock stands during the sleep, so the time asleep
+does not count.
 
 ### After the wake
 
@@ -240,10 +277,12 @@ The order is fixed, and the later steps depend on the earlier ones:
 
 1. **Configuration.** devmgr turns bus mastering off on every function and bridge, whatever the
    firmware left there, then restores each function's saved configuration except Bus Master Enable,
-   its message-signaled interrupts included, and compares the bus with what it saved. A device that
-   is gone is withdrawn as a removed one. One that is new is only noted: its driver is bound with
-   the starts of step 4, since its file is on a disk that does not serve yet and no unit translates
-   for it.
+   its message-signaled interrupts included, and compares the bus with what it saved. The rule of
+   § Before the sleep step 3 decides again on a function whose bit stays on: one it does not let
+   through is withdrawn, or never bound. A device that is gone is only noted, and its driver
+   withdrawn as a removed one's at the end of step 2, when a unit can block it again. A device that
+   is new is noted too, for step 4: its driver's file is on a disk that does not serve yet, and no
+   unit translates for it.
 2. **The IOMMU.** devmgr starts a new IOMMU driver instance from the image copy it keeps and
    replays its records into it, as [device-management.md](device-management.md) § IOMMU Driver
    Restart describes, except that the instance adopts no unit. Where the unit is itself a PCI
@@ -261,11 +300,14 @@ The order is fixed, and the later steps depend on the earlier ones:
    answers that the phase failed, and pwrmgr powers the machine off itself, with an abrupt end.
 3. **The kept drivers.** For each `block` driver, then `tpm` and `rtc`, devmgr turns on the
    function's bus mastering and sends `RESUME`.
-4. **The rest.** devmgr answers pwrmgr that the devices are back, and then starts drivers as it
-   does at boot, from their files, which the disks now serve: the withdrawn ones, those of new
-   devices, and any kept driver that failed its `RESUME` and may be restarted. pwrmgr waits for
-   none of them, since reading a file takes as long as the disk needs, and their clients wait for
-   them as after a crash. Each start turns bus mastering on at the point a bind does.
+4. **The rest.** devmgr answers pwrmgr that the devices are back, and then starts drivers as it does
+   at boot, from their files, which the disks now serve: the withdrawn ones and any kept driver that
+   failed its `RESUME` and may be restarted. pwrmgr waits for none of them, since reading a file
+   takes as long as the disk needs, and their clients wait for them as after a crash. Each start
+   turns bus mastering on at the point a bind does. A new device behind a hotplug slot is added as a
+   card pushed in at any other time is, when devmgr compares each slot's port with what it drove
+   before the sleep. One elsewhere is logged and not used until the next boot: its registers need an
+   address, and only a slot has room of its own to give one from.
 
 pwrmgr tells acpid once devmgr has answered, and acpid acknowledges its event line only then; until
 then the line is masked, and an event waits at its source (§ Wake Sources says what becomes of a
@@ -279,7 +321,8 @@ before the sleep, and on every bridge: the reset clears it, step 1 clears it aga
 it back only at the end of step 2, after the commit or once devmgr has failed closed, and a
 function only in steps 3 and 4. The RISC-V IOMMU's own function, and the bridges above it, have it
 from the start of step 2, since the unit needs it to translate; what else sits below those bridges
-is held by its own bit. This order holds under both values of `dma-confinement`:
+is held by its own bit. A function of the chipset's own that § Before the sleep lets through has it
+throughout, as it had before the sleep. This order holds under both values of `dma-confinement`:
 
 - A function that was confined before the sleep is confined again before its bus mastering is on,
   or it is refused. It is never given unconfined DMA because its unit failed to come back, under
@@ -302,9 +345,10 @@ time, except that a restart waits for step 4.
 
 - **The root disk.** Its driver is not restarted, since its loss is fatal. vfsd logs `FATAL: root
   filesystem lost` and exits, and svcmgr shuts the system down through pwrmgr as after any failure
-  of a critical service. devmgr starts none of the withdrawn drivers. What was in memory and not
-  yet written is lost, as at a power failure. A retry was rejected: the driver's state is unknown,
-  and vfsd, the file servers and swapd hold capabilities on that one instance.
+  of a critical service. devmgr answers the step that the root disk is lost, and no step follows it:
+  it resumes the kept drivers left itself, and starts none of the withdrawn ones. What was in memory
+  and not yet written is lost, as at a power failure. A retry was rejected: the driver's state is
+  unknown, and vfsd, the file servers and swapd hold capabilities on that one instance.
 - **The swap disk.** swapd marks the partition lost, and a process that touches a page held there
   is killed ([services/swapd/docs/operation.md](../services/swapd/docs/operation.md) § Disk
   Failure). When the swap partition is on the root disk, the case above applies.
@@ -322,8 +366,7 @@ to flush it in its `SUSPEND`.
 The shutdown must not depend on the disk that failed. The processes on this path (procmgr, memmgr,
 svcmgr, vfsd, devmgr, the IOMMU and `block` drivers, pwrmgr) hold no page that can be swapped out,
 and acpid's recipe takes `reserve = yes` to join them. pwrmgr is also the last resort. It asks
-devmgr for the device phase one step at a time, a step being one driver withdrawn, suspended or
-resumed, the configuration, or one attempt to start the IOMMU driver, and devmgr answers each with
+devmgr for the device phase one step at a time (§ Before the sleep), and devmgr answers each with
 whether another follows. No driver but the IOMMU's is started in a step, and that one from the copy
 devmgr keeps in memory. A step waits for one driver at most, for no longer than the 60 s of a
 `RESUME`, and reads no file, so the number of drivers does not enter pwrmgr's bound: it waits at
@@ -375,8 +418,8 @@ source is armed when its line is enabled at the interrupt controller, and enable
 sleeps, as the machine enters SUSP. ACPI's wake-capable mark on an interrupt descriptor is the
 firmware's statement that its suspend state honours it, and a line without the mark counts as no
 wake source, the RTC's included. A device no firmware table describes, as the RTC of QEMU's `virt`,
-comes from the machine's platform description table ([driver-binding.md](driver-binding.md) §
-Platform Description Tables), whose interrupt entry gains the same mark. A machine that describes
+comes from the machine's platform description table ([driver-binding.md](driver-binding.md)
+§ Platform Description Tables), whose interrupt entry gains the same mark. A machine that describes
 its devices by a device tree alone states it with the `wakeup-source` property; Seraph takes no
 device but the PCI host bridge from a device tree today, so its wake sources come with its devices,
 whenever those are read, and by the same rule.
@@ -530,7 +573,6 @@ is what is wrong.
 
 ## Summarized By
 
-[README.md](../README.md),
-[Architecture Abstraction Layer](../core/kernel/docs/arch-interface.md),
-[Capability Model](capability-model.md), [Threat Model](threat-model.md),
-[services/pwrmgr/README.md](../services/pwrmgr/README.md)
+[README.md](../README.md), [Architecture Abstraction Layer](../core/kernel/docs/arch-interface.md),
+[Capability Model](capability-model.md), [Device Management](device-management.md),
+[Threat Model](threat-model.md), [services/pwrmgr/README.md](../services/pwrmgr/README.md)

@@ -124,6 +124,15 @@ impl AtomicCpuMask
         Self { words, len }
     }
 
+    /// A view over the `len` words at `words`, which keep the set they hold.
+    ///
+    /// # Safety
+    /// As for [`attach`](Self::attach), of words that already hold a set.
+    pub const unsafe fn over(words: *const AtomicU64, len: usize) -> Self
+    {
+        Self { words, len }
+    }
+
     /// The mask's words.
     #[inline]
     fn words(&self) -> &[AtomicU64]
@@ -236,6 +245,22 @@ impl AtomicCpuMask
             word.store(v, order);
         }
         any
+    }
+
+    /// Take every CPU that is not in `keep` out of the set, a mask of the same
+    /// width. One Relaxed load of each mask per word, and a write only of a
+    /// word that holds a CPU `keep` does not, so a set whose CPUs are all kept
+    /// is not written. A caller that needs the loads ordered fences before.
+    pub fn retain(&self, keep: &Self)
+    {
+        for (word, kept) in self.words().iter().zip(keep.words())
+        {
+            let gone = word.load(Ordering::Relaxed) & !kept.load(Ordering::Relaxed);
+            if gone != 0
+            {
+                word.fetch_and(!gone, Ordering::Release);
+            }
+        }
     }
 
     /// Whether [`fill_from`](Self::fill_from) with these arguments would leave
@@ -477,6 +502,49 @@ mod tests
             only.set_cpu(cpus - 1, R);
             assert!(!dst.fill_from(&MaskSource::Mask(&only, R), cpus - 1, R));
             assert!(dst.is_empty(R));
+        }
+    }
+
+    // Defect caught: a CPU the kept set does not name left in a request, which
+    // its initiator would wait for without end, a kept CPU dropped, whose stale
+    // translation would then outlive the request, or a word past the first
+    // skipped.
+    #[test]
+    fn retaining_drops_exactly_the_cpus_the_kept_set_lacks()
+    {
+        for cpus in WIDTHS
+        {
+            let m = mask(cpus);
+            let keep = mask(cpus);
+            m.fill_from(&MaskSource::Below(cpus), cpus, R);
+            for cpu in (0..cpus).filter(|c| c % 3 != 1)
+            {
+                keep.set_cpu(cpu, R);
+            }
+            m.retain(&keep);
+            assert_eq!(
+                m.iter(R).collect::<Vec<_>>(),
+                keep.iter(R).collect::<Vec<_>>()
+            );
+            // A kept CPU that is no member stays out.
+            m.clear_cpu(0, R);
+            m.retain(&keep);
+            assert!(!m.test_cpu(0, R));
+        }
+    }
+
+    // Defect caught: a view over a live set that empties it, as `attach` does.
+    #[test]
+    fn a_view_over_a_set_keeps_its_members()
+    {
+        for cpus in WIDTHS
+        {
+            let m = mask(cpus);
+            m.set_cpu(cpus - 1, R);
+            // SAFETY: the words of `m`, leaked by `mask`, reached only through
+            // these two views.
+            let view = unsafe { AtomicCpuMask::over(m.words, m.len) };
+            assert_eq!(view.iter(R).collect::<Vec<_>>(), [cpus - 1]);
         }
     }
 

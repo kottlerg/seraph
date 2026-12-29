@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "core/kernel",
+    "core/kernel/teardown",
     "core/boot",
     "core/boot/firmware",
     "core/ktest",
@@ -60,6 +61,7 @@ members = [
     "services/drivers/iommu/riscv",
     "services/drivers/iommu/store",
     "services/drivers/iommu/vtd",
+    "services/drivers/power",
     "services/drivers/serial",
     "services/drivers/test-dma",
     "services/drivers/test-fault",
@@ -84,6 +86,7 @@ members = [
     "shared/bench",
     "shared/boot-policy",
     "shared/byte-size",
+    "shared/cap-reaper",
     "shared/console-prefix",
     "shared/crash-report",
     "shared/crypto",

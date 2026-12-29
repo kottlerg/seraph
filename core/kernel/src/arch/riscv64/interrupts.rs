@@ -1629,6 +1629,13 @@ pub unsafe fn init_bsp_local()
 #[cfg(test)]
 pub unsafe fn init_bsp_local() {}
 
+/// CPU `cpu`'s device-interrupt slots, for `irq::redeliver`.
+#[cfg(not(test))]
+pub fn device_slots(cpu: usize) -> &'static [crate::irq::SlotEntry]
+{
+    super::aia::slots_of(cpu)
+}
+
 /// Initialise supervisor trap infrastructure for an AP hart.
 ///
 /// Called from `kernel_entry_ap` on each secondary hart. Mirrors the
@@ -1696,6 +1703,10 @@ pub unsafe fn init_ap()
     // SAFETY: this hart in S-mode with SIE clear (above); the EID rows were
     // allocated in Phase 4, before any AP started.
     unsafe { super::aia::init_hart(current_hart()) };
+
+    // A stopped hart takes no remote `fence.i`, so its next start drops what it
+    // fetched before.
+    super::cpu::fence_i();
 }
 
 /// No-op stub for host tests.
@@ -1732,6 +1743,7 @@ pub fn disable() -> bool
 ///
 /// # Safety
 /// Trap vector must be installed before calling.
+#[cfg(not(test))]
 pub unsafe fn enable()
 {
     // SAFETY: csrsi sstatus is a privileged S-mode instruction that sets bit 1
@@ -1743,6 +1755,9 @@ pub unsafe fn enable()
         core::arch::asm!("csrsi sstatus, 0x2", options(nostack, preserves_flags));
     }
 }
+
+#[cfg(test)]
+pub use crate::host::arch::enable;
 
 /// Return `true` if supervisor interrupts are currently enabled.
 pub fn are_enabled() -> bool
@@ -1767,6 +1782,12 @@ pub fn are_enabled() -> bool
 /// pended again at its unmask ([`unmask`]), once its receivers have acknowledged.
 pub fn acknowledge(_irq: u32) {}
 
+/// End a delivery of interrupt id `irq` that the hart lost over a stop: a no-op,
+/// for the reasons [`acknowledge`] is one. The APLIC keeps nothing of a delivery it
+/// forwarded, and pends a level-sensitive source again at its unmask.
+#[cfg(not(test))]
+pub fn acknowledge_lost(_irq: u32) {}
+
 // ── IPI infrastructure ────────────────────────────────────────────────────────
 
 /// Send a TLB shootdown IPI to a target hart ([`super::aia::send_ipi`]).
@@ -1784,6 +1805,10 @@ pub unsafe fn send_tlb_shootdown_ipi(target_hart_id: u32)
 {
     super::aia::send_ipi(target_hart_id);
 }
+
+// The host tests' machine stands in for it.
+#[cfg(test)]
+pub use crate::host::arch::send_wakeup_ipi;
 
 /// Send a wakeup IPI to a target hart ([`super::aia::send_ipi`]).
 ///

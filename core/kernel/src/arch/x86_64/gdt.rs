@@ -597,40 +597,29 @@ pub unsafe fn init_ap(cpu_id: u32, rsp0: u64, ist1_top: u64, ist2_top: u64)
     let tss_addr = tss_ptr_mut as u64;
     // Packed-struct field writes via raw-pointer offsets — packed structs
     // forbid `&mut` to fields that aren't naturally aligned, but raw
-    // pointer writes are sound.
+    // pointer writes are sound. The fields not written here stay zero from the
+    // slab's zero-fill.
     #[expect(
         clippy::multiple_unsafe_ops_per_block,
         reason = "every access is to a field of this AP's own TSS slot `tss_ptr_mut`"
     )]
-    // SAFETY: tss_ptr_mut is unaliased; field writes stay within the struct.
+    // SAFETY: only this AP writes these fields of its slot; the writes stay
+    // within the struct.
     unsafe {
         let tss_inner = core::ptr::addr_of_mut!((*tss_ptr_mut).tss);
-        core::ptr::write(
-            tss_inner,
-            Tss {
-                _reserved0: 0,
-                rsp0,
-                _rsp1: 0,
-                _rsp2: 0,
-                _reserved1: 0,
-                ist1: ist1_top,
-                ist2: ist2_top,
-                _ist3: 0,
-                _ist4: 0,
-                _ist5: 0,
-                _ist6: 0,
-                _ist7: 0,
-                _reserved2: 0,
-                _reserved3: 0,
-                iopb_offset: IOPB_OFFSET_VALID,
-            },
-        );
-        // The IOPB and terminator are pre-filled with 0xFF by
-        // `init_ap_storage`. Re-deny on every init in case a prior
-        // owner had granted ports — caller invariant says cpu_id is
-        // exclusively owned, but explicit reset keeps the contract local.
+        core::ptr::addr_of_mut!((*tss_inner).rsp0).write_unaligned(rsp0);
+        core::ptr::addr_of_mut!((*tss_inner).ist1).write_unaligned(ist1_top);
+        core::ptr::addr_of_mut!((*tss_inner).ist2).write_unaligned(ist2_top);
+        // Deny every port, and hold no thread's bitmap, so the next bound
+        // thread loads its own: at a restart the slot still holds what the
+        // CPU ran before its stop.
         let iopb = core::ptr::addr_of_mut!((*tss_ptr_mut).iopb);
         core::ptr::write_bytes(iopb.cast::<u8>(), 0xFF, IOPB_SIZE);
+        core::ptr::addr_of_mut!((*tss_ptr_mut).held_generation).write(0);
+        // Release: the denying bitmap precedes the offset that makes it
+        // live. Another CPU can store the field meanwhile
+        // (`invalidate_all_iopbs`); either value denies every port.
+        iopb_offset_of(tss_ptr_mut).store(IOPB_OFFSET_VALID, core::sync::atomic::Ordering::Release);
     }
 
     // Configure this AP's GDT slot in the dynamic per-CPU slab.
@@ -712,6 +701,10 @@ unsafe fn iopb_offset_of<'a>(tss: *mut TssWithIopb) -> &'a core::sync::atomic::A
     // (above), and every access to it after boot goes through this atomic view.
     unsafe { &*field.cast::<core::sync::atomic::AtomicU16>() }
 }
+
+// The host tests' machine stands in for it.
+#[cfg(test)]
+pub use crate::host::arch::load_iopb;
 
 /// Make the current CPU's TSS run a thread with I/O permission bitmap `iopb`.
 ///

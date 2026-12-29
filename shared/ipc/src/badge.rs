@@ -21,9 +21,10 @@
 use core::prelude::rust_2024::*;
 
 use crate::{
-    acpid_labels, blk_labels, crashd_labels, devmgr_labels, fb_labels, input_labels, log_labels,
-    memmgr_labels, procmgr_labels, pwrmgr_labels, rtc_labels, serial_labels, sessiond_labels,
-    stop_labels, svcmgr_labels, swapd_labels, vfsd_labels, viewd_labels,
+    acpid_labels, blk_labels, crashd_labels, devmgr_labels, driver_power_labels, fb_labels,
+    input_labels, log_labels, memmgr_labels, procmgr_labels, pwrmgr_labels, rtc_labels,
+    serial_labels, sessiond_labels, stop_labels, svcmgr_labels, swapd_labels, vfsd_labels,
+    viewd_labels,
 };
 
 /// Width of a badge's identity field, in bits: bits 0..=47.
@@ -440,11 +441,16 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
             rights: Rights::NONE,
         },
     ],
-    // sessiond's service endpoint: the client, with its operator, shutdown,
-    // console and remote rights.
+    // sessiond's service endpoint: the client, with its operator, console and
+    // remote rights.
     &[KindRights {
         kind: Kind::CLIENT,
         rights: sessiond_labels::CLIENT_RIGHTS,
+    }],
+    // sessiond's shutdown endpoint: the client, with its one right.
+    &[KindRights {
+        kind: Kind::CLIENT,
+        rights: sessiond_labels::SHUTDOWN_AUTHORITY,
     }],
     // sessiond's stop endpoint, a stop source: the client and the stop kind.
     &[
@@ -572,6 +578,12 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
             rights: Rights::NONE,
         },
     ],
+    // A kept driver's control endpoint: the client, with its suspend and
+    // resume rights.
+    &[KindRights {
+        kind: Kind::CLIENT,
+        rights: driver_power_labels::CLIENT_RIGHTS,
+    }],
     // virtio-blk's service and grant endpoints, and svctest's ramdisk: the
     // client (a partition or the whole disk), the region, the driver's own
     // threads and the grant.

@@ -128,7 +128,10 @@ pub fn decode(op: RegistryOp, words: &[u64]) -> Result<Request, u64>
         | RegistryOp::Device
         | RegistryOp::WatchClass
         | RegistryOp::DeclineRestart
-        | RegistryOp::DeviceLocation => None,
+        | RegistryOp::DeviceLocation
+        | RegistryOp::SleepStep
+        | RegistryOp::WakeStep
+        | RegistryOp::AbortStep => None,
     }
     .ok_or(errors::INVALID_REQUEST)
 }

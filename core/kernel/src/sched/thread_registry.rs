@@ -15,7 +15,7 @@
 //! is a `Blocked` thread referenced only by the IPC object it parked on, invisible
 //! to a `current`-only dump. Object teardown walks them ([`for_each`]) to find
 //! and stop every thread bound to a dying `CSpace` or `AddressSpace`
-//! (`sched::stop_threads_bound_to`), and to withdraw a dying `IoPort`'s
+//! (`sched::stop_bound_batch`), and to withdraw a dying `IoPort`'s
 //! bindings and free a dying `CSpace`'s port-binding tables
 //! (`cap::ioport_bindings`). The address-space hold and release walk them
 //! ([`for_each`]) to find every thread of the held space.
@@ -47,7 +47,7 @@
 #![cfg(not(test))]
 
 use super::PerCpuSlab;
-use super::registry_list::{RegistryLinks, RegistryNode};
+use super::registry_list::{BatchEnd, RegistryLinks, RegistryNode};
 use super::split_registry::{CpuList, SplitNode, SplitRegistry};
 use super::thread::ThreadControlBlock;
 
@@ -59,6 +59,10 @@ pub use super::split_registry::TryBatch;
 /// masks interrupts for one batch per call, whatever the number of live
 /// threads.
 pub type TryWalk = super::split_registry::TryWalk<ThreadControlBlock>;
+
+/// The place of a teardown's walk, which resumes at its next batch
+/// ([`walk_batch`]).
+pub type Walk = super::split_registry::Walk<ThreadControlBlock>;
 
 /// The registry slab: one list per CPU.
 const THREAD_LISTS_SLAB: PerCpuSlab = PerCpuSlab::of::<CpuList<ThreadControlBlock>>("THREAD_LISTS");
@@ -228,44 +232,59 @@ pub unsafe fn try_walk_batch(
     unsafe { registry().try_walk_batch(walk, REGISTRY_BATCH_COST, |tcb| f(tcb).cost()) }
 }
 
-/// Walk the live-thread registry, invoking `f` on every registered TCB
-/// pointer — the walk of an object teardown and of an address-space hold or
-/// release.
+/// Take `walk` on by one batch of [`REGISTRY_BATCH_COST`], invoking `f` on the
+/// registered TCB pointers it reaches, and return whether it has ended: the
+/// walk of an object teardown, whose batches several threads may make in turn.
 ///
 /// Blocks on each list's lock (teardown must not skip a thread the way the
 /// watchdog may) and visits every thread registered for the walk's whole span:
 /// a list corrupted into a cycle is a fatal invariant break, because a
 /// thread this walk cannot reach could still be running on the object being
 /// freed. A thread registered after the walk began may be missed, and one
-/// unregistered before the walk reached it is not visited. A lock is held
-/// for one batch of [`REGISTRY_BATCH_COST`] at most; between batches it is
-/// released and an `interrupt_window` opens, so the walk masks interrupts for
-/// one batch at a time whatever the number of live threads. While `f` runs
+/// unregistered before the walk reached it is not visited. While `f` runs
 /// its TCB cannot be unregistered — and so cannot be freed, since every free
 /// is preceded by [`unregister`] — but `f` must not wait for another CPU: a
 /// CPU spinning on the list's lock inside [`register`] cannot deschedule, so a
-/// wait for it here deadlocks.
+/// wait for it here deadlocks. No lock is held between two batches.
 ///
 /// # Safety
-/// No lock is held, and the caller may take interrupts (an
-/// `interrupt_window` opens between batches). `f` must not register or
-/// unregister any thread, nor keep a TCB pointer past its return; it returns
-/// what its visit cost. It may take IPC-source, sleep-list,
-/// `sched_lock`, and run-queue locks (all ordered after the list locks) but
-/// must not block or spin on another CPU's progress.
+/// No lock is held. `f` must not register or unregister any thread, nor keep a
+/// TCB pointer past its return; it returns what its visit cost. It may take
+/// IPC-source, sleep-list, `sched_lock`, and run-queue locks (all ordered
+/// after the list locks) but must not block or spin on another CPU's progress.
+/// `walk` is valid, stays in place until it has ended, and is taken on by one
+/// call at a time.
+pub unsafe fn walk_batch(
+    walk: *mut Walk,
+    mut f: impl FnMut(*mut ThreadControlBlock) -> Visit,
+) -> bool
+{
+    // SAFETY: no lock is held and `f` and `walk` are as the contract says.
+    match unsafe { registry().walk_batch(walk, REGISTRY_BATCH_COST, |tcb| f(tcb).cost()) }
+    {
+        BatchEnd::More => false,
+        BatchEnd::End => true,
+        BatchEnd::Cycle =>
+        {
+            crate::fatal("thread registry: cycle detected during object teardown walk")
+        }
+    }
+}
+
+/// Walk the live-thread registry ([`walk_batch`]) to its end, with an
+/// `interrupt_window` between two batches, so the walk masks interrupts for
+/// one batch at a time whatever the number of live threads: the walk of an
+/// address-space hold or release and of an `IoPort` withdrawal.
+///
+/// # Safety
+/// As for [`walk_batch`], and the caller may take interrupts.
 pub unsafe fn for_each(mut f: impl FnMut(*mut ThreadControlBlock) -> Visit)
 {
-    // SAFETY: no lock is held and `f` is as the contract says; the window
-    // opens with none held.
-    let whole = unsafe {
-        registry().for_each(
-            REGISTRY_BATCH_COST,
-            |tcb| f(tcb).cost(),
-            crate::cap::object::interrupt_window,
-        )
-    };
-    if !whole
+    let mut walk = Walk::new();
+    let walk: *mut Walk = &raw mut walk;
+    // SAFETY: caller contract; the walk stays on this frame until it has ended.
+    while !unsafe { walk_batch(walk, &mut f) }
     {
-        crate::fatal("thread registry: cycle detected during object teardown walk");
+        crate::cap::object::interrupt_window();
     }
 }

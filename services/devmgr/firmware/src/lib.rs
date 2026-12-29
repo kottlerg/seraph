@@ -47,7 +47,9 @@
 //! and admits a hot-added function's BARs and record (`hotplug`), and names the
 //! requests refused while devmgr's `CSpace` is short of its headroom
 //! (`headroom`), and finds the capability registers acpid may not write
-//! (`config_guard`), and bounds the registry requests that hold a worker while
+//! (`config_guard`), and saves each PCI function's configuration before a
+//! system sleep and restores it after, bus mastering off until the IOMMU is
+//! back (`sleep`), and bounds the registry requests that hold a worker while
 //! they wait (`waits`) and the jobs the control thread takes in one turn
 //! (`turn`). The contract of the interpretations, the MADT, the
 //! DMAR's device scopes, the AML walk with its resource templates and the
@@ -83,6 +85,7 @@ pub mod iommu_restart;
 pub mod lines;
 pub mod pci;
 pub mod pci_records;
+pub mod phase;
 pub mod platform;
 #[cfg(any(test, kani, fuzzing))]
 pub mod property;
@@ -94,6 +97,7 @@ pub mod root_routes;
 pub mod roster;
 pub mod scan;
 pub mod served;
+pub mod sleep;
 pub mod turn;
 pub mod waits;
 pub mod watchers;

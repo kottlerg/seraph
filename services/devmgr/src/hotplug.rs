@@ -12,7 +12,7 @@
 //! `firmware::hotplug`; this module maps the configuration pages and runs
 //! them.
 
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use firmware::acpid::{Address, Bridges, Osc, address};
 use firmware::acpid_request::HotplugEvent;
@@ -127,6 +127,16 @@ struct Polled
     state: SlotState,
 }
 
+/// What the control thread tells the poller of a slot.
+enum Handed
+{
+    /// A slot to manage, taken over ([`take_over`]).
+    Slot(Polled),
+    /// After a system sleep, a recorded function behind the slot of this index
+    /// no longer reads as its record.
+    Replaced(usize),
+}
+
 /// devmgr's hotplug slots and the channels between the control thread and
 /// the poller.
 pub struct Hotplug
@@ -154,8 +164,12 @@ pub struct Hotplug
 /// The control thread's ends of the poller's channels.
 struct Poller
 {
-    /// The slots to manage.
-    slots: mpsc::Sender<Polled>,
+    /// The slots to manage, and those a sleep changed.
+    slots: mpsc::Sender<Handed>,
+    /// Whether the poller leaves the slots alone, for a system sleep. The
+    /// poller holds it for each pass over the slots, and the control thread
+    /// only to change it, holding no other lock.
+    paused: Arc<Mutex<bool>>,
     /// The index of each slot whose removal job completed, which the poller
     /// then powers off.
     removed: mpsc::Sender<usize>,
@@ -451,7 +465,10 @@ impl Hotplug
         {
             take_over(&mut polled, self.aspace);
         }
-        let sent = self.poller.as_ref().map(|poller| poller.slots.send(polled));
+        let sent = self
+            .poller
+            .as_ref()
+            .map(|poller| poller.slots.send(Handed::Slot(polled)));
         if !matches!(sent, Some(Ok(())))
         {
             let _ = syscall::cap_delete(page);
@@ -478,6 +495,68 @@ impl Hotplug
             by
         );
         Grant::Managed
+    }
+
+    /// Keep the poller off the slots until [`Self::resume`], once its pass
+    /// under way ends: a system sleep saves and restores their registers.
+    pub fn pause(&self)
+    {
+        self.set_paused(true);
+    }
+
+    /// Let the poller read the slots again.
+    pub fn resume(&self)
+    {
+        self.set_paused(false);
+    }
+
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "`paused` is the value of the flag of that name"
+    )]
+    fn set_paused(&self, paused: bool)
+    {
+        if let Some(poller) = &self.poller
+        {
+            *poller.paused.lock().unwrap_or_else(PoisonError::into_inner) = paused;
+        }
+    }
+
+    /// Whether the function at `at` lies behind a slot devmgr manages.
+    pub fn manages(&self, at: Address) -> bool
+    {
+        self.candidates
+            .iter()
+            .any(|candidate| candidate.grant == Grant::Managed && candidate.slot.holds(at))
+    }
+
+    /// Whether the function at `at` lies behind any hotplug slot.
+    pub fn holds(&self, at: Address) -> bool
+    {
+        self.candidates
+            .iter()
+            .any(|candidate| candidate.slot.holds(at))
+    }
+
+    /// Once a system sleep is over, before [`Self::resume`]: tell the poller
+    /// each managed slot behind which a recorded function no longer reads as
+    /// its record ([`behind`]). The sleep cleared the latches that would tell
+    /// it, and what they do not tell the poller reads by itself.
+    pub fn recheck(&self, records: &bind::Records, caps: &mut caps::DevmgrCaps)
+    {
+        let Some(poller) = &self.poller
+        else
+        {
+            return;
+        };
+        for (index, candidate) in self.candidates.iter().enumerate()
+        {
+            if candidate.grant == Grant::Managed
+                && behind(&candidate.slot, records, caps) == hp::Behind::Replaced
+            {
+                let _ = poller.slots.send(Handed::Replaced(index));
+            }
+        }
     }
 
     /// Run the jobs the poller and acpid posted, at most [`HOTPLUG_JOBS`], in
@@ -757,12 +836,14 @@ fn firmware(slot: Slot, osc: Osc, records: &bind::Records, caps: &mut caps::Devm
 /// channels, or `None`, logged, when the thread cannot be started.
 fn start_poller(posted: mpsc::Sender<Job>, job_note: u64, aspace: u64) -> Option<Poller>
 {
-    let (sender, slots) = mpsc::channel::<Polled>();
+    let (sender, slots) = mpsc::channel::<Handed>();
     let (removed, completions) = mpsc::channel::<usize>();
+    let paused = Arc::new(Mutex::new(false));
+    let pause = Arc::clone(&paused);
     let started = std::thread::Builder::new()
         .name("hotplug".into())
         .spawn_at_priority(ipc::sched_policy::DEVMGR_PRIORITY, move || {
-            poll_loop(&slots, &completions, &posted, job_note, aspace);
+            poll_loop(&slots, &completions, &pause, &posted, job_note, aspace);
         });
     if started.is_err()
     {
@@ -771,6 +852,7 @@ fn start_poller(posted: mpsc::Sender<Job>, job_note: u64, aspace: u64) -> Option
     }
     Some(Poller {
         slots: sender,
+        paused,
         removed,
     })
 }
@@ -778,10 +860,12 @@ fn start_poller(posted: mpsc::Sender<Job>, job_note: u64, aspace: u64) -> Option
 /// The poller: add each slot as it arrives, taken over already
 /// ([`take_over`]), power off each slot whose removal job completed
 /// ([`power_off`]), then every [`hp::HOTPLUG_POLL_MS`] read and act on each
-/// managed slot's Slot Status. With no slot yet it waits for the first.
+/// managed slot's Slot Status, unless it is `paused`. With no slot yet it
+/// waits for the first.
 fn poll_loop(
-    slots: &mpsc::Receiver<Polled>,
+    slots: &mpsc::Receiver<Handed>,
     completions: &mpsc::Receiver<usize>,
+    paused: &Mutex<bool>,
     posted: &mpsc::Sender<Job>,
     job_note: u64,
     aspace: u64,
@@ -794,26 +878,48 @@ fn poll_loop(
         // first slot on the way, so it waits for that slot rather than a
         // period.
         if managed.is_empty()
-            && let Ok(slot) = slots.recv()
+            && let Ok(handed) = slots.recv()
         {
-            add_polled(&mut managed, slot);
+            take_handed(&mut managed, handed);
         }
-        while let Ok(index) = completions.try_recv()
+        let paused = paused.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*paused
+        {
+            while let Ok(index) = completions.try_recv()
+            {
+                if let Some(slot) = managed.iter_mut().find(|s| s.index == index)
+                {
+                    power_off(slot, aspace);
+                }
+            }
+            while let Ok(handed) = slots.try_recv()
+            {
+                take_handed(&mut managed, handed);
+            }
+            for slot in &mut managed
+            {
+                poll(slot, aspace, posted, job_note);
+            }
+        }
+        drop(paused);
+        let _ = syscall::thread_sleep(hp::HOTPLUG_POLL_MS);
+    }
+}
+
+/// Take what the control thread handed over: a slot to poll, or word that a
+/// sleep changed the card in one, whose first poll then removes it.
+fn take_handed(managed: &mut Vec<Polled>, handed: Handed)
+{
+    match handed
+    {
+        Handed::Slot(slot) => add_polled(managed, slot),
+        Handed::Replaced(index) =>
         {
             if let Some(slot) = managed.iter_mut().find(|s| s.index == index)
             {
-                power_off(slot, aspace);
+                slot.state = hp::after_sleep(slot.state, hp::Behind::Replaced);
             }
         }
-        while let Ok(slot) = slots.try_recv()
-        {
-            add_polled(&mut managed, slot);
-        }
-        for slot in &mut managed
-        {
-            poll(slot, aspace, posted, job_note);
-        }
-        let _ = syscall::thread_sleep(hp::HOTPLUG_POLL_MS);
     }
 }
 
@@ -1506,7 +1612,7 @@ fn remove(
 /// What lies behind `slot` as it is managed: nothing when no live record
 /// does; replaced, logged, when a recorded function no longer reads as its
 /// record ([`hp::same_function`]), its card removed or replaced while the
-/// slot's grant waited; else recorded. A function whose configuration page
+/// slot's grant waited or the machine slept; else recorded. A function whose configuration page
 /// cannot be read is taken as recorded.
 fn behind(slot: &Slot, records: &bind::Records, caps: &mut caps::DevmgrCaps) -> hp::Behind
 {

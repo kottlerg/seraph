@@ -590,6 +590,10 @@ pub unsafe fn send_tlb_shootdown_ipi(target_apic_id: u32)
     }
 }
 
+// The host tests' machine stands in for it.
+#[cfg(test)]
+pub use crate::host::arch::send_wakeup_ipi;
+
 /// Send a wakeup IPI to a target CPU.
 ///
 /// Used to break an idle CPU out of `hlt` when work is enqueued on its run queue.
@@ -791,6 +795,13 @@ pub unsafe fn start_ap(target_apic_id: u32, trampoline_phys: u64)
     }
 }
 
+/// CPU `cpu`'s device-interrupt slots, for `irq::redeliver`.
+#[cfg(not(test))]
+pub fn device_slots(cpu: usize) -> &'static [crate::irq::SlotEntry]
+{
+    super::ioapic::slots_of(cpu)
+}
+
 /// Initialise the local APIC for an AP.
 ///
 /// Software-enables the LAPIC and masks all LVT entries.
@@ -897,6 +908,7 @@ pub fn disable() -> bool
 ///
 /// # Safety
 /// IDT must be loaded before calling this function.
+#[cfg(not(test))]
 pub unsafe fn enable()
 {
     // SAFETY: `sti` sets RFLAGS.IF, which lies outside the set
@@ -908,6 +920,9 @@ pub unsafe fn enable()
         core::arch::asm!("sti", options(nostack, preserves_flags));
     }
 }
+
+#[cfg(test)]
+pub use crate::host::arch::enable;
 
 /// Return `true` if the interrupt flag (IF) is set in RFLAGS.
 pub fn are_enabled() -> bool
@@ -952,8 +967,9 @@ pub fn eoi() {}
 /// and a write of the whole entry, outside the lock its register writes take, so an
 /// entry write landing between the two is lost or restores the Remote IRR the
 /// broadcast cleared. The EOI is a trapping write, done when the broadcast is, and
-/// every entry write ([`super::ioapic::route`], [`mask`], [`unmask`], the
-/// stuck-entry check's pin EOI) holds the same lock, so none overlaps it.
+/// every entry write ([`super::ioapic::route`], [`mask`], [`unmask`], a pin EOI of
+/// [`acknowledge_lost`] or the stuck-entry check) holds the same lock, so none
+/// overlaps it.
 ///
 /// Must be called from within an interrupt handler before returning.
 /// `_irq` is ignored (the local-APIC EOI register is level-independent).
@@ -966,6 +982,18 @@ pub fn acknowledge(_irq: u32)
 /// No-op test stub.
 #[cfg(test)]
 pub fn acknowledge(_irq: u32) {}
+
+/// End a delivery of line `irq` that the executing CPU accepted and lost to the
+/// INIT that started it again, at the line's I/O APIC
+/// ([`super::ioapic::release_lost`]). The INIT cleared the vector from the local
+/// APIC, whose EOI would find nothing in service and broadcast nothing. A message
+/// target has no entry, and needs none. The line is masked, and the CPU serves no
+/// interrupt.
+#[cfg(not(test))]
+pub fn acknowledge_lost(irq: u32)
+{
+    super::ioapic::release_lost(irq);
+}
 
 /// The offset from the ISR or IRR base of the bank holding `vector`'s bit, and the bit
 /// within that bank.

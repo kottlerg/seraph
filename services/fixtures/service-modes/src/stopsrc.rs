@@ -14,7 +14,11 @@
 //! destroys the child through the process handle the fixture holds as its
 //! creator. On request it also lists a gate after the job, at
 //! `stopsrc_labels::RANK_GATE`, whose stop it refuses, so that svctest
-//! decides when oomd's ladder passes on to the service class. It serves
+//! decides when oomd's ladder passes on to the service class. It lists the
+//! gate and refuses its stop with no log line, so it answers oomd while logd is
+//! down: a log call to a logd that does not receive waits longer than oomd
+//! waits for a source (`services/oomd/docs/operation.md` § Bounds), and oomd
+//! would pass the gate by. oomd's own line names each refusal. It serves
 //! `ipc::stopsrc_labels` on any client badge on the endpoint of the name its
 //! recipe provides, which svcmgr delivers in bootstrap slot 0, and the stop
 //! labels there as well on a badge of the stop kind
@@ -340,12 +344,12 @@ fn list(job: &mut Job, cursor: u64) -> IpcMessage
 }
 
 /// `STOP_CANDIDATE` of `key`: destroy the job when `key` names it and it
-/// runs; refuse the gate's stop `UNAVAILABLE` while it is set.
+/// runs; refuse the gate's stop `UNAVAILABLE` while it is set, which logs
+/// nothing (the module documentation).
 fn stop_job(job: &mut Job, key: u64) -> IpcMessage
 {
     if job.gate && key == job.gate_key
     {
-        std::os::seraph::log!("stop of the gate refused: svctest holds it");
         return IpcMessage::new(stop::UNAVAILABLE);
     }
     if key != job.key || !running(job)

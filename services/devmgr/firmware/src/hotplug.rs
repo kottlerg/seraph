@@ -30,13 +30,13 @@ use crate::scan::{ConfigSpace, MAX_BARS, PCI_REVISION_CLASS, PCI_SUBSYSTEM, PciD
 
 /// Offset of the PCI Express Capabilities register in the capability: bits
 /// 7:4 the device/port type, bit 8 Slot Implemented.
-const PCIE_CAPABILITIES: u16 = 0x02;
+pub(crate) const PCIE_CAPABILITIES: u16 = 0x02;
 /// Device/port type of a Root Port of a Root Complex.
-const PORT_ROOT: u16 = 0x4;
+pub(crate) const PORT_ROOT: u16 = 0x4;
 /// Device/port type of a switch's Downstream Port.
 const PORT_DOWNSTREAM: u16 = 0x6;
 /// PCI Express Capabilities: the port is connected to a slot.
-const SLOT_IMPLEMENTED: u16 = 1 << 8;
+pub(crate) const SLOT_IMPLEMENTED: u16 = 1 << 8;
 /// Offset of Link Capabilities.
 const LINK_CAPABILITIES: u16 = 0x0C;
 /// Link Capabilities: Data Link Layer Link Active Reporting Capable.
@@ -73,7 +73,7 @@ const SLOTCTL_POWER_INDICATOR_BLINK: u16 = 0x2 << 8;
 /// Power Indicator Control: off.
 const SLOTCTL_POWER_INDICATOR_OFF: u16 = 0x3 << 8;
 /// Slot Control: Power Controller Control; set, the slot's power is off.
-const SLOTCTL_POWER_OFF: u16 = 1 << 10;
+pub(crate) const SLOTCTL_POWER_OFF: u16 = 1 << 10;
 /// Offset of Slot Status.
 pub const SLOT_STATUS: u16 = 0x1A;
 /// Slot Status: Attention Button Pressed (RW1C).
@@ -1004,7 +1004,7 @@ pub const fn removal_cause(state: SlotState, status: u16, link_down: bool) -> &'
 {
     if matches!(state, SlotState::Replaced)
     {
-        "its card was removed or replaced while the slot's grant waited"
+        "its card was removed or replaced while the slot was not polled"
     }
     else if matches!(state, SlotState::Pressed { .. })
         && status & SLOTSTA_PRESENT != 0
@@ -1098,6 +1098,20 @@ pub const fn initial(behind: Behind) -> SlotState
         Behind::Nothing => SlotState::Empty,
         Behind::Recorded => SlotState::Occupied,
         Behind::Replaced => SlotState::Replaced,
+    }
+}
+
+/// The state a slot held in `current` goes on in after a system sleep, which
+/// clears the latches that would tell of another card: replaced when a
+/// function no longer reads as recorded. A card that left, or that arrived in
+/// an empty slot, is seen on the next poll without a latch.
+#[must_use]
+pub const fn after_sleep(current: SlotState, behind: Behind) -> SlotState
+{
+    match (current, behind)
+    {
+        (SlotState::Occupied | SlotState::Pressed { .. }, Behind::Replaced) => SlotState::Replaced,
+        _ => current,
     }
 }
 
@@ -2391,7 +2405,7 @@ mod tests
         );
         assert_eq!(
             removal_cause(replaced, SLOTSTA_PRESENT, false),
-            "its card was removed or replaced while the slot's grant waited"
+            "its card was removed or replaced while the slot was not polled"
         );
         let after = completed(removing, SLOTSTA_PRESENT);
         assert_eq!(after, SlotState::Empty);
@@ -2405,6 +2419,28 @@ mod tests
         );
         // A port that does not answer changes nothing.
         assert_eq!(next(replaced, u16::MAX, false), (replaced, Action::None));
+    }
+
+    // Defect caught: a card swapped while the machine slept kept, or a slot
+    // whose removal runs, or that holds none, removed again.
+    #[test]
+    fn a_card_replaced_in_a_sleep_is_removed_and_nothing_else_moves()
+    {
+        for held in [SlotState::Occupied, SlotState::Pressed { polls_left: 1 }]
+        {
+            assert_eq!(after_sleep(held, Behind::Replaced), SlotState::Replaced);
+        }
+        for (state, behind) in [
+            (SlotState::Occupied, Behind::Recorded),
+            (SlotState::Occupied, Behind::Nothing),
+            (SlotState::Empty, Behind::Replaced),
+            (SlotState::Off, Behind::Replaced),
+            (SlotState::Failed, Behind::Replaced),
+            (SlotState::Removing { asked: true }, Behind::Replaced),
+        ]
+        {
+            assert_eq!(after_sleep(state, behind), state);
+        }
     }
 
     #[test]

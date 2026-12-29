@@ -517,6 +517,7 @@ mod tests
                 phys_access: phys,
                 reset: Reset::None,
                 tier,
+                kept: false,
             })
             .as_bytes(),
         )
@@ -1021,6 +1022,7 @@ mod tests
                     phys_access: false,
                     reset: Reset::None,
                     tier: Tier::Boot,
+                    kept: false,
                 })
                 .as_bytes(),
             )

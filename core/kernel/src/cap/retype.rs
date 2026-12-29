@@ -70,8 +70,9 @@
 //! A free returns a dead object's bytes to the region, and a later rollback
 //! or drain reset can leave them at or above the bump cursor, where
 //! `sys_mem_map` lets the cap's holder map them. [`retype_free`] and
-//! [`retype_free_runs`] therefore zero every byte they free before it rejoins
-//! the allocator ([`FreedClear`]), so no dead object's state (a kernel stack,
+//! the callers of [`retype_free_runs`] and [`retype_free_cleared`], which
+//! clear a caller-sized span a batch at a time ([`clear_freed`]), therefore zero
+//! every byte before it rejoins the allocator ([`FreedClear`]), so no dead object's state (a kernel stack,
 //! a TCB, slot or page-table pointers) is ever readable through the cap
 //! (`core/kernel/docs/cross-boundary-disclosure.md` § Kernel state in donated
 //! memory). The only bytes the allocator writes after the clear are its own
@@ -124,6 +125,10 @@ pub struct RetypeAllocator
     /// adjacent blocks merged ([`PageCursor::insert`]), so it holds at most one
     /// node per free run and a walk visits at most `size / PAGE_SIZE` nodes.
     page_free_head: AtomicU64,
+    /// Changes of the page free list, by which a free that goes on where an
+    /// earlier one ended ([`FreePlace`]) sees that nobody touched the list
+    /// between them.
+    page_list_changes: AtomicU64,
 }
 
 impl RetypeAllocator
@@ -136,7 +141,15 @@ impl RetypeAllocator
             bump_offset: AtomicU64::new(0),
             subpage_free_lists: [AtomicU64::new(FREE_LIST_END), AtomicU64::new(FREE_LIST_END)],
             page_free_head: AtomicU64::new(FREE_LIST_END),
+            page_list_changes: AtomicU64::new(0),
         }
+    }
+
+    /// Count a change of the page free list. The allocator lock is held.
+    fn note_page_list_change(&self)
+    {
+        // One a change, from 0, so it never wraps.
+        self.page_list_changes.fetch_add(1, Ordering::Relaxed);
     }
 
     /// An allocator whose first `bytes` bytes are taken, for the host tests.
@@ -349,8 +362,8 @@ const CLEAR_BATCH_BYTES: u64 = CLEAR_BATCH_PAGES as u64 * PAGE_BYTES;
 /// the interrupts pending on this CPU (`cap::object::interrupt_window`) each
 /// time it has zeroed [`CLEAR_BATCH_BYTES`] since the last window and has more
 /// to zero, so a free of any size keeps interrupts masked for one batch of
-/// stores at a time: a donation group of a dead pool, or a failed create's
-/// `init_pages` slab, is as long as its caller makes it. A free smaller than
+/// stores at a time: a failed create's `init_pages` slab is as long as its
+/// caller makes it. A free smaller than
 /// one batch opens no window.
 struct FreedClear<'a>
 {
@@ -673,6 +686,7 @@ unsafe fn try_alloc_page_block(
             // SAFETY: lock held; prev is the head or a node validated by this
             // walk.
             unsafe { set_page_link(alloc, memory, &prev, replacement) };
+            alloc.note_page_list_change();
             return Some(cur);
         }
 
@@ -690,7 +704,8 @@ unsafe fn try_alloc_page_block(
 /// insertion leaves the cursor just past the block it placed, so blocks freed
 /// in ascending order through one cursor cost one walk of the list in all.
 ///
-/// Used under the allocator lock, for the whole life of the cursor.
+/// Used under the allocator lock, for the whole life of the cursor; a
+/// [`FreePlace`] carries its position to a later hold.
 struct PageCursor
 {
     prev: PagePrev,
@@ -702,8 +717,77 @@ struct PageCursor
     corrupt: bool,
 }
 
+/// Where on a page free list the runs of an earlier [`retype_free_runs`] ended,
+/// for a later call that frees runs above them: while nobody else changed the
+/// list, the later call goes on from there, not from the list's head.
+#[derive(Clone, Copy)]
+pub struct FreePlace
+{
+    /// [`RetypeAllocator::page_list_changes`] when the earlier call ended.
+    changes: u64,
+    /// The node the earlier call ended on; `FREE_LIST_END` when there is none.
+    node: u64,
+}
+
+impl FreePlace
+{
+    /// No place: the next call starts at the list's head.
+    pub const fn new() -> Self
+    {
+        Self {
+            changes: 0,
+            node: FREE_LIST_END,
+        }
+    }
+}
+
 impl PageCursor
 {
+    /// A cursor on the node `place` names, or at the head of the list when it
+    /// names none or the list has changed since.
+    ///
+    /// # Safety
+    /// The allocator lock is held; `place` came from a cursor on this
+    /// allocator's list, and `memory` is its object.
+    unsafe fn at(alloc: &RetypeAllocator, memory: &MemoryObject, place: FreePlace) -> Self
+    {
+        let node = place.node;
+        if node >= memory.size || alloc.page_list_changes.load(Ordering::Relaxed) != place.changes
+        {
+            return Self::new(alloc);
+        }
+        // SAFETY: the list is as the earlier cursor left it, so `node` is one
+        // of its nodes, inside the region; the size word is at offset 0.
+        let pages = unsafe { read_u64_at(memory.base, node) };
+        let Some(end) = page_node_ok(node, pages, 0, memory.size)
+        else
+        {
+            // The walk from the head reports it.
+            return Self::new(alloc);
+        };
+        Self {
+            prev: PagePrev::InCap(node),
+            prev_pages: pages,
+            prev_end: end,
+            // SAFETY: as above; next is at offset node+8.
+            cur: unsafe { read_u64_at(memory.base, node_next_word(node)) },
+            corrupt: false,
+        }
+    }
+
+    /// The place of this cursor, for [`Self::at`].
+    fn place(&self, alloc: &RetypeAllocator) -> FreePlace
+    {
+        FreePlace {
+            changes: alloc.page_list_changes.load(Ordering::Relaxed),
+            node: match self.prev
+            {
+                PagePrev::InCap(node) if !self.corrupt => node,
+                PagePrev::InCap(_) | PagePrev::Head => FREE_LIST_END,
+            },
+        }
+    }
+
     /// A cursor at the head of `alloc`'s page free list.
     fn new(alloc: &RetypeAllocator) -> Self
     {
@@ -745,6 +829,7 @@ impl PageCursor
         let mut cur_pages = 0;
         let mut cur_end = 0;
         let mut cur_next = FREE_LIST_END;
+        alloc.note_page_list_change();
 
         // Advance to the first node above `offset`; `prev` is the node below it.
         while !self.corrupt && self.cur != FREE_LIST_END
@@ -1168,7 +1253,58 @@ pub unsafe fn retype_free(memory: &MemoryObject, offset: u64, bytes: u64)
     // SAFETY: the slot lies inside the region, holds no live object, and is
     // not yet the allocator's; no lock is held (contract).
     unsafe { FreedClear::new(memory).clear(offset, need) };
+    // SAFETY: the slot is cleared, and the rest is this function's contract.
+    unsafe { return_cleared(memory, offset, need) };
+}
 
+/// [`retype_free`] of a slot whose bytes past its first page the caller has
+/// cleared, a batch at a time ([`clear_freed`]): the storage of an object as
+/// large as its owner made it, which the object's teardown clears between its
+/// pauses.
+///
+/// # Safety
+///
+/// As for [`retype_free`], and every byte of the slot from its second page to
+/// the end of its size class ([`round_to_class`]) is zero.
+#[cfg(not(test))]
+#[track_caller]
+pub unsafe fn retype_free_cleared(memory: &MemoryObject, offset: u64, bytes: u64)
+{
+    let need = round_to_class(bytes);
+    // SAFETY: the slot's first page, as in retype_free.
+    unsafe { clear_freed(memory, offset, need.min(PAGE_BYTES)) };
+    // SAFETY: the slot is cleared, and the rest is this function's contract.
+    unsafe { return_cleared(memory, offset, need) };
+}
+
+/// Zero `bytes` bytes at `offset` of `memory`'s region (§ Freed bytes in the
+/// module documentation), at most [`CLEAR_BATCH_PAGES`] pages: one batch of a
+/// clear whose caller pauses between two.
+///
+/// # Safety
+///
+/// The range lies inside the region and is the caller's alone: no live object,
+/// not on a free list, not reachable by any other CPU.
+pub unsafe fn clear_freed(memory: &MemoryObject, offset: u64, bytes: u64)
+{
+    debug_assert!(
+        bytes <= CLEAR_BATCH_BYTES && offset.saturating_add(bytes) <= memory.size,
+        "clear_freed: 0x{offset:x}+0x{bytes:x} is more than a batch or out of range"
+    );
+    // SAFETY: the range is the caller's alone (contract).
+    unsafe { zero_at(memory.base, offset, bytes) };
+}
+
+/// Put the cleared slot of `need` bytes at `offset` back into `memory`'s
+/// allocator, for [`retype_free`].
+///
+/// # Safety
+///
+/// As for [`retype_free`], with `need` a size class and every byte of the slot
+/// zero.
+#[track_caller]
+unsafe fn return_cleared(memory: &MemoryObject, offset: u64, need: u64)
+{
     // Read-lock the cap for the duration: the drain-reset below compares
     // `prev_avail + need` against `memory.size`, and a concurrent
     // `sys_memory_split`/`sys_memory_merge` mutates `memory.size` under the cap
@@ -1211,13 +1347,17 @@ pub unsafe fn retype_free(memory: &MemoryObject, offset: u64, bytes: u64)
 }
 
 /// Return the parts of page-class allocations a caller frees to `memory` as
-/// ascending runs of whole pages: `produce` hands each run to the callback it
-/// receives as `(offset, bytes)`, lowest first, and the runs go back through
-/// one walk of the page free list for them all. A dead pool returns each
-/// group of its donations that share a Memory object this way, a `CSpace`'s
-/// cut around the arena pages it keeps (`cap::object::free_donation_group`),
-/// so `k` runs cost one pass over the Memory object's page free list and `k`
-/// insertions, not `k` walks from the list's head.
+/// ascending runs of whole, cleared pages: `produce` hands each run to the
+/// callback it receives as `(offset, bytes)`, lowest first, and the runs go back
+/// through one walk of the page free list for them all, in one hold of the
+/// allocator's lock. A dead pool returns each group of its donations that
+/// share a Memory object this way, a `CSpace`'s cut around the arena pages it
+/// keeps, a bounded number of runs a call (`cap::object`'s teardown), so `k`
+/// runs cost one pass over the Memory object's page free list and `k`
+/// insertions, not `k` walks from the list's head. `place` carries the pass
+/// from one call to the next, whose runs lie above the earlier ones'; it starts
+/// as [`FreePlace::new`]. A list that another thread changed between two calls
+/// is walked from its head again.
 ///
 /// The runs end as [`retype_free`] of each, from the highest down, would leave
 /// them: the contiguous runs that end at the bump frontier roll it back to
@@ -1225,38 +1365,31 @@ pub unsafe fn retype_free(memory: &MemoryObject, offset: u64, bytes: u64)
 /// [`retype_free`], the rollback stops at the first page the runs do not
 /// cover, so a block freed before the call stays on the free list.
 ///
-/// `produce` is called twice and hands the same runs both times: first with
-/// no lock held, to zero them (§ Freed bytes in the module documentation),
-/// then under `memory`'s allocator lock and read guard, to free them. It has
-/// no side effect, takes no lock, and calls no retype function.
+/// `produce` runs under `memory`'s allocator lock and read guard: it takes no
+/// lock and calls no retype function.
 ///
 /// # Safety
 ///
 /// Each run meets [`retype_free`]'s contract: a page-aligned run of whole
 /// pages within one page-class allocation of `memory`, each page freed
-/// exactly once and holding no live kernel object. The runs ascend and do not
-/// overlap. The caller holds no lock.
+/// exactly once and holding no live kernel object. The caller has zeroed them
+/// all ([`clear_freed`]; § Freed bytes in the module documentation). The runs
+/// ascend and do not overlap, and lie above those of every earlier call with
+/// `place`, which was made for `memory`. The caller holds no lock.
 #[track_caller]
-pub unsafe fn retype_free_runs(memory: &MemoryObject, produce: impl Fn(&mut dyn FnMut(u64, u64)))
+pub unsafe fn retype_free_runs(
+    memory: &MemoryObject,
+    place: &mut FreePlace,
+    produce: impl FnOnce(&mut dyn FnMut(u64, u64)),
+)
 {
-    let mut clear = FreedClear::new(memory);
-    produce(&mut |offset, bytes| {
-        // The full check of each run is the freeing pass's, below; this one
-        // keeps the clear inside the region.
-        debug_assert!(
-            offset.saturating_add(bytes) <= memory.size,
-            "retype_free_runs: run 0x{offset:x}+0x{bytes:x} is out of range"
-        );
-        // SAFETY: each run lies inside the region, holds no live object, and
-        // is not yet the allocator's; no lock is held (contract).
-        unsafe { clear.clear(offset, bytes) };
-    });
     let p = PAGE_BYTES;
     // Read-locked as in retype_free, for the drain reset's size comparison.
     let _memory_guard = crate::cap::object::MemoryReadGuard::acquire(memory);
     let alloc = &memory.allocator;
     alloc.lock();
-    let mut cursor = PageCursor::new(alloc);
+    // SAFETY: lock held; `place` is this allocator's (contract).
+    let mut cursor = unsafe { PageCursor::at(alloc, memory, *place) };
     let mut freed: u64 = 0;
     let mut last_end = 0;
     // The span `[start, end)` of the contiguous runs since the last gap, held
@@ -1306,6 +1439,8 @@ pub unsafe fn retype_free_runs(memory: &MemoryObject, produce: impl Fn(&mut dyn 
             unsafe { cursor.insert(alloc, memory, start, span_pages(start, end)) };
         }
     }
+    // Before the credit: its drain reset empties the list.
+    *place = cursor.place(alloc);
     credit_freed(memory, freed);
     alloc.unlock();
 }
@@ -1342,6 +1477,7 @@ fn credit_freed(memory: &MemoryObject, need: u64)
             head.store(FREE_LIST_END, Ordering::Release);
         }
         alloc.page_free_head.store(FREE_LIST_END, Ordering::Release);
+        alloc.note_page_list_change();
     }
 }
 
@@ -1360,9 +1496,8 @@ fn credit_freed(memory: &MemoryObject, need: u64)
 /// `header.obj_type` dispatch.
 ///
 /// Called only through `cap::mint_phase7_body`, which serves
-/// `cap::populate_cspace`, `mint_module_memory_caps`, and the reclaim mints
-/// (`mint_reclaim_memory_caps` at Phase 7, `mint_late_reclaim_memory_caps` at
-/// the end of Phase 8), and `kernel_entry_post_rebase` in
+/// `cap::populate_cspace`, `mint_module_memory_caps` and
+/// `mint_reclaim_memory_caps` at Phase 7, and `kernel_entry_post_rebase` in
 /// `core/kernel/src/main.rs` (Phase 9, init segment Memory caps).
 ///
 /// Calls [`crate::fatal`] on any `retype_allocate` error — a boot-time mint
@@ -1459,7 +1594,7 @@ pub const fn wait_set_raw_bytes(capacity: u64) -> u64
 /// Byte cost and allocation mode of a `WaitSet` of `capacity` members:
 /// sub-page in place while it fits the 512 B bin, page-aligned split beyond.
 /// The construction in `build_wait_set` and the reclaim in
-/// `dealloc_object_one`'s `WaitSet` arm use the same formula, the ABI's
+/// `cap::object::source_bytes` use the same formula, the ABI's
 /// `wait_set_retype_bytes` (pinned below).
 pub const fn wait_set_dispatch(capacity: u64) -> DispatchEntry
 {
@@ -1508,7 +1643,7 @@ pub const fn event_queue_observer_offset(capacity: u64) -> u64
 /// `observers` observer nodes: sub-page in place while it fits the
 /// 512 B bin, page-aligned split beyond. The construction layout in
 /// `build_event_queue` and the reclaim arithmetic in
-/// `dealloc_object_one`'s `EventQueue` arm use the same formula, the ABI's
+/// `cap::object::source_bytes` use the same formula, the ABI's
 /// `event_queue_retype_bytes` (pinned below).
 pub const fn event_queue_dispatch(capacity: u64, observers: u64) -> DispatchEntry
 {
@@ -1566,8 +1701,8 @@ pub fn dispatch_for(object_type: ObjectType, size_arg: u64) -> Option<DispatchEn
         // (kstack_top = base + (N+1)*PAGE_SIZE); page N+1 holds wrapper +
         // TCB; pages N+2.. are the save area (XSAVE on x86-64; F/D and V on
         // RISC-V), then one shadow-stack page when the kernel runs on shadow
-        // stacks. `sys_cap_create_thread` and the reclaim arm in
-        // `dealloc_object_one` read the same size.
+        // stacks. `sys_cap_create_thread` and
+        // `cap::object::free_thread` read the same size.
         ObjectType::Thread => Some(DispatchEntry {
             raw_bytes: crate::sched::thread_slot::thread_slot_bytes(),
             split: true,
@@ -1607,8 +1742,8 @@ pub fn dispatch_for(object_type: ObjectType, size_arg: u64) -> Option<DispatchEn
 }
 
 // Pins the ABI retype-cost constants `dispatch_for` debits (and the reclaim
-// path in cap/object.rs credits back) to the kernel's real object sizes. The
-// ABI EventQueue formula is checked against the kernel's layout formula at
+// path in cap/object/mod.rs credits back) to the kernel's real object sizes.
+// The ABI EventQueue formula is checked against the kernel's layout formula at
 // capacities 0, 1 and `EVENT_QUEUE_MAX_CAPACITY`, with and without observer
 // nodes (both bodies are affine in each size, so two points per axis and the
 // largest pin them).
@@ -1652,11 +1787,19 @@ mod tests
         unsafe { retype_free(memory, offset, bytes) };
     }
 
-    /// [`retype_free_runs`] of runs of an allocation a test made.
+    /// [`retype_free_runs`] of runs of an allocation a test made, cleared a
+    /// page at a time first.
     fn free_runs(memory: &MemoryObject, produce: impl Fn(&mut dyn FnMut(u64, u64)))
     {
+        produce(&mut |offset, bytes| {
+            for at in (offset..offset + bytes).step_by(PAGE_SIZE)
+            {
+                // SAFETY: as for `free`.
+                unsafe { clear_freed(memory, at, PAGE_BYTES) };
+            }
+        });
         // SAFETY: as for `free`; the tests hand ascending, disjoint runs.
-        unsafe { retype_free_runs(memory, produce) };
+        unsafe { retype_free_runs(memory, &mut FreePlace::new(), produce) };
     }
 
     #[test]
@@ -2410,6 +2553,65 @@ mod tests
             "the early block and the first run merged on the free list"
         );
         assert_eq!(memory.available_bytes.load(Ordering::Acquire), 4 * p);
+    }
+
+    // Defect guarded: a pass over the page free list that goes on across two
+    // calls uses a node another thread has merged away or handed out between
+    // them, and so links a run behind memory that is in use; or it starts from
+    // the head each time, so that a span cut into many runs walks the list once
+    // a call.
+    #[test]
+    fn a_pass_goes_on_from_its_place_until_the_list_changes()
+    {
+        let p = PAGE_SIZE as u64;
+        for changed in [false, true]
+        {
+            let (_buf, memory) = host_region(16);
+            let low = retype_allocate(&memory, p).unwrap();
+            let gap = retype_allocate(&memory, p).unwrap();
+            let span = retype_allocate(&memory, 8 * p).unwrap();
+            let _guard = retype_allocate(&memory, p).unwrap();
+            free(&memory, low, p);
+            let mut place = FreePlace::new();
+            let mut part = |first: u64| {
+                for at in [first, first + 1]
+                {
+                    // SAFETY: as for `free`.
+                    unsafe { clear_freed(&memory, span + 2 * at * p, p) };
+                }
+                // SAFETY: as for `free`; the runs ascend within and across
+                // the calls.
+                unsafe {
+                    retype_free_runs(&memory, &mut place, |run| {
+                        run(span + 2 * first * p, p);
+                        run(span + 2 * (first + 1) * p, p);
+                    });
+                }
+                place
+            };
+            let place = part(0);
+            assert_eq!(place.node, span + 2 * p, "the pass ended on its last run");
+            // SAFETY: the test's own region; one thread.
+            let resumed = unsafe { PageCursor::at(&memory.allocator, &memory, place) };
+            assert!(matches!(resumed.prev, PagePrev::InCap(node) if node == span + 2 * p));
+            if changed
+            {
+                // Merges the run the pass ended on away, with the kept page
+                // between the two.
+                free(&memory, span + p, p);
+                // SAFETY: as above.
+                let restarted = unsafe { PageCursor::at(&memory.allocator, &memory, place) };
+                assert!(matches!(restarted.prev, PagePrev::Head));
+            }
+            let _ = part(2);
+            // Every page of the span back in one block, the gap below it too.
+            for kept in (if changed { 3..8 } else { 1..8 }).step_by(2)
+            {
+                free(&memory, span + kept * p, p);
+            }
+            free(&memory, gap, p);
+            assert_eq!(retype_allocate(&memory, 10 * p), Ok(low));
+        }
     }
 
     // Defect guarded: runs freed through a cursor that meets a malformed node

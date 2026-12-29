@@ -170,6 +170,12 @@ pub struct DevmgrCaps
     /// configuration page (`firmware::pci::function_config_phys`).
     pub ecam_windows: Vec<firmware_tables::EcamLocation>,
 
+    /// A derivation of the cap of each of `ecam_windows`, whole, by its
+    /// index, through which a system sleep reaches every function's
+    /// configuration (`crate::sleep`); 0 for one that could not be derived,
+    /// which refuses every sleep.
+    pub ecam_caps: Vec<u64>,
+
     /// The `(base, size)` of every extent of RAM memmgr pools, from init's
     /// [`kind::RAM_EXTENT`] rounds, against which a device's firmware-reserved
     /// ranges are checked; `None` once an extent could not be recorded, so the
@@ -230,6 +236,7 @@ impl DevmgrCaps
             config_space: SpanTable::new(),
             config_pages: Vec::new(),
             ecam_windows: Vec::new(),
+            ecam_caps: Vec::new(),
             pooled: Some(Vec::new()),
             procmgr_ep: info.procmgr_endpoint,
             registry_ep: 0,

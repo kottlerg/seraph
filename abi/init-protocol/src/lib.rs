@@ -236,7 +236,7 @@ pub struct InitInfo
     /// Byte offset from the start of this struct to the first [`CapDescriptor`].
     ///
     /// The descriptor array contains `cap_descriptor_count` entries, one per
-    /// Phase 7 and Phase 8 capability in init's `CSpace` (see
+    /// Phase 7 capability in init's `CSpace` (see
     /// `core/kernel/docs/capability-internals.md`). Init uses these to
     /// identify what each capability slot represents without probing.
     pub cap_descriptors_offset: u32,

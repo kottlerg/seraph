@@ -23,7 +23,9 @@ in `SYS_PMU_CONFIGURE`. No lock guards it.
 The description is taken on each CPU, by that CPU, at its bring-up (`perfmon::init_this_cpu`:
 the boot CPU in Phase 5, each AP in its entry; [initialization.md](initialization.md)), because a
 hybrid part's core types differ in what they count. Bring-up leaves every user counter stopped
-at zero and no grant in effect. A riscv64 hart on which `sie.LCOFIE` reads back zero describes
+at zero, no user configuration and no grant in effect. A CPU that starts after a stop
+([cpu-stop.md](cpu-stop.md) § The restart) is brought up in the same way, so a configuration does
+not survive the stop. A riscv64 hart on which `sie.LCOFIE` reads back zero describes
 no counters (below). The boot CPU logs the description,
 `pmu: counters=<n> width=<bits> events=<mask>`, or `pmu: no counters`.
 

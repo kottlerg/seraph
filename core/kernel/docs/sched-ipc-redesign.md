@@ -188,9 +188,9 @@ under the source lock before any waker can claim them. The reply wake takes no s
 § Lock Hierarchy rule 5). `endpoint_reply` reaches the binding only after the caller's
 `Blocked` commit under `ep.lock`, and so does the dying-server reply-bound wake in
 `dealloc_object(Thread)`, which takes no `ep.lock`: its claim follows the dying thread's
-park-cancelling `Exited` commit and off-CPU gates, which order it after the caller's commit
+park-cancelling `Exited` commit and its gates, which order it after the caller's commit
 ([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § `dealloc_object(Thread)`
-Drain Protocol, step 10). No current waker reaches the `Running` arm; a waker that did would
+Drain Protocol, step 13). No current waker reaches the `Running` arm; a waker that did would
 set `wake_pending`, the caller's commit would return `RefusedWake`, and `endpoint_call`
 would roll the call back.
 
@@ -397,14 +397,13 @@ each change; the binding statement of the resulting invariants is
 
 These race fixes are independent of the lock and landed in the same migration
 (each a verified-reachable race):
-- **Dealloc double-wakes:** the IPC dealloc arms claim each waiter (set
+- **Dealloc double-wakes:** the IPC teardowns claim each waiter (set
   `wake_in_flight`) under the source lock before `enqueue_and_wake` — the
   discipline `notification_send`/`event_queue_post` already use. With multi-waiter
-  queues, the Notification dealloc arm in `core/kernel/src/cap/object.rs`,
-  `event_queue_drop`, and `wait_set_drop` drain every waiter through
-  `interrupt_all_waiters`, which claims each, stamps its park `Interrupted`, and wakes it
-  while still holding the source lock (`sig`/`eq`/`ws`). (`event_queue_drop`'s old "under
-  eq.lock" comment was a lie — no lock was held; it now takes `eq.lock`.) The endpoint
+  queues, `notification_drop`, `event_queue_drop`, and `wait_set_drop` drain every waiter through
+  `interrupt_waiters_batch`, a batch at a time, which claims each, stamps its park `Interrupted`,
+  and wakes it while still holding the source lock (`sig`/`eq`/`ws`). (`event_queue_drop`'s old
+  "under eq.lock" comment was a lie — no lock was held; it now takes `eq.lock`.) The endpoint
   dealloc drain likewise holds `ep.lock` across its per-waiter `enqueue_and_wake` walk.
   Both are sound because `source lock → sched_lock → run-queue` is the canonical order;
   [scheduling-internals.md](scheduling-internals.md) § Lock Hierarchy rule 5.
@@ -420,7 +419,7 @@ These race fixes are independent of the lock and landed in the same migration
   possibly-freed TCB to choose its arm (correct by construction, not by timing;
   [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Sleep List Invariants).
   The IPC arms' pop-time TCB pointer also needs a lifetime gate: the TCB's expiry
-  pin (`expiry_pins_wait`), which the Thread dealloc arm waits out before freeing
+  pin (`expiry_pins_wait`), which the teardown of a `Thread` waits out before freeing
   (Sleep List Invariant 9).
 - **Stop vs shootdown:** the thread-stop syscall's cross-CPU drain spin ran at IF=0 and could
   deadlock against an in-flight TLB shootdown; the wait of the address-space hold

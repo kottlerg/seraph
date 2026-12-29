@@ -97,7 +97,8 @@ Init runs three stages between `_start` and `sys_thread_exit`:
    the reap path once both threads have exited — purely death-driven, with no force-stop; a handover
    that never completes leaves init-logd serving and init's memory caps held until shutdown (a
    benign hold, not a wedge). svcmgr publishes the well-known names it now owns (`rootfs.root`,
-   `svcmgr`, `devmgr.registry`, `devmgr.shutdown`, `devmgr.bind`, `vfsd.mount`, `vfsd.deny`,
+   `svcmgr`, `devmgr.registry`, `devmgr.shutdown`, `devmgr.bind`, `devmgr.acpi`, `devmgr.sleep`,
+   `vfsd.mount`, `vfsd.deny`,
    `vfsd.swap`, `memmgr.swap`, `memmgr.hold`, `logd.query`, `logd.follow`,
    `logd.control`, `logd.flush`), configures devmgr's device classes and publishes each as
    `devmgr.class.<stem>` (the class file's name without `.class`), and installs devmgr's

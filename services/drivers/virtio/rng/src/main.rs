@@ -69,6 +69,7 @@ driver_binding::driver_declaration!(driver_binding::decl::Declaration {
         device_config: DEVICE_CONFIG
     },
     tier: driver_binding::decl::Tier::Auxiliary,
+    kept: false,
 });
 
 // ── Constants ──────────────────────────────────────────────────────────────

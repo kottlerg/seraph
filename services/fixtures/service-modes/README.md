@@ -18,6 +18,7 @@ first argument.
 | [`crasher`](#crasher) | `crasher-worker.svc` | `service-modes crasher worker-fault state` |
 | [`crasher`](#crasher) | `crasher-once.svc` | `service-modes crasher worker-fault` |
 | [`fault`](#fault) | a service-role recipe whose process must die before it serves | `service-modes fault` |
+| [`hang`](#hang) | none; sessiond creates it in its configuration reader's place | `service-modes hang` |
 | [`initflood`](#initflood) | `initflood.svc` | `service-modes initflood` |
 | [`memhog`](#memhog) | `memhog.svc` | `service-modes memhog` |
 | [`stopsrc`](#stopsrc) | `stopsrc.svc` | `service-modes stopsrc`; its job `/system/tests/fixtures/service-modes stopsrc job <pages>` |
@@ -143,6 +144,16 @@ svctest's `READ_FAULT` read. It takes no further argument. Source: `src/fault.rs
 
 ---
 
+## hang
+
+Test-tier fixture for a service that does not end: it registers the log name `hang`, logs
+`waiting to be destroyed`, and sleeps until its process is destroyed. It asks for no bootstrap round
+and serves nothing. It stands in for sessiond's configuration reader in svctest's `READ_HANG` read,
+so that a service thread of sessiond's waits on another process. It takes no further argument.
+Source: `src/hang.rs`.
+
+---
+
 ## initflood
 
 A log sender that floods init-logd while logd takes the log service over ([logd handover
@@ -265,7 +276,7 @@ and, on a stop-kind badge alone, the shared stop labels
 
 | Label | Reply |
 |---|---|
-| `STOP_CANDIDATE` (5) | `SUCCESS` once the job the key names is destroyed through the process handle the fixture holds as its creator; `NO_CANDIDATE` for any other key, or with no job running; `UNAVAILABLE` when procmgr does not destroy it, and for the gate's key while the gate is set, logging `stop of the gate refused: svctest holds it` |
+| `STOP_CANDIDATE` (5) | `SUCCESS` once the job the key names is destroyed through the process handle the fixture holds as its creator; `NO_CANDIDATE` for any other key, or with no job running; `UNAVAILABLE` when procmgr does not destroy it, and, with no line logged, for the gate's key while the gate is set |
 | `LIST_CANDIDATES` (6) | `SUCCESS`, at cursor 0, with an entry while a job runs: its key, `RANK_JOB`, the pages the fixture's subtree holds beyond its own node (memmgr's `QUERY_MEMORY_USAGE`), and the name `stopsrc-job`; and, after it, while the gate is set, the gate's entry: the instance's nonce minus 1 as its key, `RANK_GATE` (`stop_labels::RANK_ABOVE_SESSIONS`, 2^33), 0 pages, and the name `stopsrc-gate`; no entry otherwise |
 
 Any other request is refused `REQUEST_REFUSED`: an unknown label, a word or cap count no row
@@ -274,10 +285,12 @@ the stop-kind SEND. A job's key is new for each job of an instance, counted up
 from the instance's nonce, so a key an earlier instance handed out names a later one's job only by
 chance. The gate ranks after every job and session of the program class and before every service,
 so oomd stops it after them; while it is set oomd's stop of it fails, and oomd stops nothing past
-it. The job is the fixture's own binary run as
-`/system/tests/fixtures/service-modes stopsrc job <pages>`, so
-procmgr lists it under `/system/tests/fixtures/service-modes`: it touches that many pages
-of heap and sleeps until it is destroyed.
+it. The fixture logs nothing as it lists the gate or refuses its stop, so it answers oomd while logd
+is down: a log call would wait on logd for up to 5 s, and oomd, which waits 2 s for a source's
+answer, would pass the gate by and stop a service. oomd logs each refusal. The job is the fixture's
+own binary run as `/system/tests/fixtures/service-modes stopsrc job <pages>`, so procmgr lists it
+under `/system/tests/fixtures/service-modes`: it touches that many pages of heap and sleeps until it
+is destroyed.
 
 svctest's `svcmgr_stop_service` phase reads that svcmgr lists the fixture as a source of the program
 class, that the stop labels answer on the SEND svcmgr hands out and the fixture's own labels are
@@ -292,8 +305,9 @@ restart of the RTC driver has settled, so oomd stops memhog only after devmgr's 
 while memory was critical, and its `logd_reserve` phase sets it the same way and withdraws it once
 svcmgr's restart of logd serves, so oomd stops memhog only after that restart. Its
 `oomd_stop_in_restart` phase has it set while svcmgr's main thread is held in a restart, and finds
-in oomd's line for it that oomd read the sources. A fixture that lacks its endpoint or nonce logs an
-error and exits.
+in oomd's line for it that oomd read the sources. Its `stopsrc_log_sink_stopped` phase checks that
+the fixture lists the gate and refuses its stop while logd is stopped. A fixture that lacks its
+endpoint or nonce logs an error and exits.
 
 Source: `src/stopsrc.rs`.
 

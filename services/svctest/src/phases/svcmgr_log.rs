@@ -3,9 +3,10 @@
 
 // services/svctest/src/phases/svcmgr_log.rs
 
-//! svcmgr and procmgr serve requests while logd answers nothing
-//! (`services/svcmgr/README.md` § Log sender, `services/procmgr/README.md`
-//! § Log sender).
+//! svcmgr, procmgr and the `stopsrc` fixture serve requests while logd answers
+//! nothing (`services/svcmgr/README.md` § Log sender,
+//! `services/procmgr/README.md` § Log sender,
+//! `services/fixtures/service-modes/README.md` § stopsrc).
 //!
 //! Each phase stops every thread of logd's through the debug authority.
 //!
@@ -27,10 +28,15 @@
 //! timers and logs no line for a client's request, route the death of a
 //! fixture, which it logs before and after the restart, and then requires it to
 //! answer a client.
+//!
+//! The fourth makes the calls oomd's acts make of the `stopsrc` fixture while
+//! its gate is set. A phase that holds memory critical across a restart of logd
+//! relies on their answers (`super::oom::critical_window`): a source that does
+//! not answer is passed over, and oomd stops the `memhog` fixture past it.
 
 use std::time::{Duration, Instant};
 
-use ipc::procmgr_labels;
+use ipc::{procmgr_labels, stopsrc_labels as src};
 use svctest_fixtures::Fixture;
 
 use super::fixtures;
@@ -53,6 +59,10 @@ pub fn phases() -> &'static [Phase]
         Phase {
             name: PROCMGR.phase,
             run: |caps| log_sink_stopped(caps, &PROCMGR),
+        },
+        Phase {
+            name: GATE_PHASE,
+            run: gate_with_log_sink_stopped,
         },
     ]
 }
@@ -301,6 +311,116 @@ fn death_with_log_sink_stopped(caps: &Caps)
         "{phase}: svcmgr's main thread restarted {DEATH_FIXTURE} and answered with logd stopped, \
          took={} ms",
         took.as_millis()
+    );
+}
+
+/// The phase of the `stopsrc` fixture's gate.
+const GATE_PHASE: &str = "stopsrc_log_sink_stopped";
+
+/// How many acts of oomd's the phase makes the calls of: a log call that waited
+/// would hold the first, and the second shows that the fixture goes on.
+const ACTS: usize = 2;
+
+/// What the fixture answered to the two calls of one act, a list of its
+/// candidates and a stop of the gate, and how long each took.
+struct Act
+{
+    listed: bool,
+    list_took: Duration,
+    label: u64,
+    stop_took: Duration,
+}
+
+/// With logd stopped and the `stopsrc` fixture's gate set, make the calls of
+/// [`ACTS`] acts of oomd's: each list must name the gate and each stop of it be
+/// refused, each within [`ANSWER_BOUND`], as long as oomd waits for a source
+/// (`services/oomd/src/source.rs` `CALL_TIMEOUT_MS`).
+fn gate_with_log_sink_stopped(caps: &Caps)
+{
+    let phase = GATE_PHASE;
+    if !fixtures::staged(Fixture::Stopsrc)
+    {
+        fixtures::skip(phase, Fixture::Stopsrc);
+        return;
+    }
+    let authority = caps.debug_authority;
+    assert_ne!(authority, 0, "{phase}: no debug authority");
+    assert_ne!(caps.stop_authority, 0, "{phase}: no stop authority");
+    let logd = super::crash::badge_named(authority, b"logd")
+        .unwrap_or_else(|| panic!("{phase}: LIST_PROCESSES lists no logd"));
+    let mut source = 0;
+    for (name, _, cap) in super::svcmgr::list_stop_sources(caps.stop_authority, phase)
+    {
+        if name == "stopsrc"
+        {
+            source = cap;
+        }
+        else
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+    }
+    assert_ne!(source, 0, "{phase}: LIST_STOP_SOURCES lists no stopsrc");
+    let gate_key = || {
+        super::svcmgr::list_candidates(source, phase)
+            .iter()
+            .find(|c| c.name.as_bytes() == src::GATE_NAME)
+            .map(|c| c.key)
+    };
+    // The fixture logs the gate it sets to a running logd, so its next log call
+    // would have the whole bound to wait: calls after an unanswered one are cut
+    // short.
+    let fixture = super::svcmgr::provided_endpoint(src::NAME, phase);
+    let _ = super::oom::src_call(fixture, src::GATE, &[1], phase, "stopsrc GATE set");
+    let key = gate_key().unwrap_or_else(|| panic!("{phase}: stopsrc lists no gate"));
+
+    let (threads, _) = super::logd_restart::attach(authority, logd, phase);
+    // As in `log_sink_stopped`.
+    let suspended = Suspended::new(&threads, phase);
+    let acts = [(); ACTS].map(|()| {
+        let asked = Instant::now();
+        let listed = gate_key() == Some(key);
+        let list_took = asked.elapsed();
+        let asked = Instant::now();
+        let label = super::svcmgr::stop_candidate(source, key);
+        Act {
+            listed,
+            list_took,
+            label,
+            stop_took: asked.elapsed(),
+        }
+    });
+    drop(suspended);
+    super::logd_restart::detach(authority, logd, threads, phase);
+    let _ = super::oom::src_call(fixture, src::GATE, &[0], phase, "stopsrc GATE withdrawn");
+    let _ = syscall::cap_delete(fixture);
+    let _ = syscall::cap_delete(source);
+
+    for (n, act) in acts.iter().enumerate()
+    {
+        assert!(
+            act.listed && act.label == ipc::stop_labels::UNAVAILABLE,
+            "{phase}: with logd stopped, act {n} found the gate listed={}, and its stop replied \
+             {:#x}",
+            act.listed,
+            act.label
+        );
+        assert!(
+            act.list_took < ANSWER_BOUND && act.stop_took < ANSWER_BOUND,
+            "{phase}: with logd stopped, stopsrc answered act {n}'s list after {} ms and its stop \
+             of the gate after {} ms, not each within {} ms: oomd would pass the gate by",
+            act.list_took.as_millis(),
+            act.stop_took.as_millis(),
+            ANSWER_BOUND.as_millis()
+        );
+    }
+    let longest = acts
+        .iter()
+        .map(|act| act.list_took.max(act.stop_took).as_millis())
+        .max();
+    std::os::seraph::log!(
+        "{phase}: stopsrc held its gate through {ACTS} acts with logd stopped, longest={} ms",
+        longest.unwrap_or(0)
     );
 }
 

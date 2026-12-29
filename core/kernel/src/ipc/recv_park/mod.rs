@@ -89,7 +89,7 @@
 //! claims a live record; the owner alone puts one in transit, and only holders
 //! of the lock of the endpoint it names take one in transit.
 
-use core::sync::atomic::{
+use crate::sync::atomic::{
     AtomicPtr, AtomicU8, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
 };
@@ -264,6 +264,24 @@ impl RecvParkSlot
         self.queue.store(queue, Relaxed);
         self.receiver.store(receiver, Relaxed);
         self.stamp.store(stamp | PARK_TENTATIVE, SeqCst);
+    }
+
+    /// Whether the slot holds `receiver` for a call to find: in a live record,
+    /// or one in transit that no lock holder took. A call that won the record
+    /// has the receiver once it pinned it. For the host tests, between the
+    /// CPUs' steps; a proof's build has none (`crate::host`).
+    #[cfg(test)]
+    #[cfg(not(kani))]
+    pub fn holds(&self, receiver: &ThreadControlBlock) -> bool
+    {
+        let stamp = self.stamp.peek();
+        core::ptr::eq(self.receiver.peek(), receiver)
+            && match stamp & PARK_FLAGS
+            {
+                PARK_TRANSIT => true,
+                PARK_PINNING => receiver.wake_in_flight.peek() == 0,
+                _ => live(stamp),
+            }
     }
 
     /// Settle the tentative record `stamp` as `how` says. A plain store, since
@@ -828,7 +846,7 @@ impl RecvQueue
             }
             else if rec.pinning()
             {
-                core::hint::spin_loop();
+                crate::sync::spin_loop();
             }
             else
             {
@@ -1088,7 +1106,7 @@ impl RecvQueue
             {
                 while slot.transit() == Some(count)
                 {
-                    core::hint::spin_loop();
+                    crate::sync::spin_loop();
                 }
             }
         }
@@ -1127,7 +1145,7 @@ fn claim_in(slot: &RecvParkSlot, queue: *const RecvQueue) -> *mut ThreadControlB
         }
         else if rec.tentative()
         {
-            core::hint::spin_loop();
+            crate::sync::spin_loop();
         }
         else
         {
@@ -1298,7 +1316,7 @@ mod proofs
 #[cfg(test)]
 mod tests
 {
-    use core::sync::atomic::AtomicU8;
+    use crate::sync::atomic::AtomicU8;
 
     use super::{
         InterruptDrain, ParkChoice, RecvParkTable, RecvQueue, Refusal, Settle, WaitQueue,

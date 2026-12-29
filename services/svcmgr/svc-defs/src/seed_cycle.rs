@@ -4,17 +4,17 @@
 // services/svcmgr/svc-defs/src/seed_cycle.rs
 
 //! The providers a seed cycle seeds before they launch, and the registry steps svcmgr takes for
-//! the endpoint it creates for each of them before the reconciliation launches any recipe
+//! the endpoints it creates for each of them before the reconciliation launches any recipe
 //! (`services/svcmgr/docs/service-definitions.md` § Reconciliation).
 //!
 //! [`crate::launch_order`] places each provider after every provider whose name it seeds, except
 //! in a seed cycle, whose first member in name order is placed before the providers of the cycle
-//! it seeds ([`seeded_ahead`]). svcmgr creates the endpoint of each provider seeded so and
-//! reserves its provided names seed-only ([`reserve`]): a seed of one resolves, at a launch and
-//! at a restart, and a call made through it waits in the endpoint's queue, svcmgr holding the
+//! it seeds ([`seeded_ahead`]). svcmgr creates the endpoints of each provider seeded so, the
+//! service endpoint and the shutdown endpoint when it has one, and reserves its provided names seed-only ([`reserve`]): a seed of one resolves, at a launch and
+//! at a restart, and a call made through it waits in its endpoint's queue, svcmgr holding the
 //! endpoint's source, until the provider launches and receives. `QUERY_ENDPOINT` finds a public
 //! name only from its provider's launch ([`publish_reserved`]). When the provider's first launch
-//! is given up, its names are removed and its endpoint deleted ([`release`]), so every call made
+//! is given up, its names are removed and its endpoints deleted ([`release`]), so every call made
 //! through a seed of it fails with `NoReceiver`.
 //!
 //! The capability operations are svcmgr's, passed in as `derive` and `delete`; the state of the
@@ -22,6 +22,7 @@
 
 use registry::{Registry, Resolver};
 
+use crate::provides::Endpoints;
 use crate::{Definition, ProvidedName};
 
 /// Each pair `(seeder, provider)` of indices into `defs`, a recipe set in launch order
@@ -42,8 +43,8 @@ pub fn seeded_ahead(defs: &[Definition]) -> impl Iterator<Item = (usize, usize)>
 }
 
 /// Reserve each of `provides`, the names of a provider that has not launched, in `registry`: a
-/// SEND `derive` makes for the name on the provider's endpoint, published at the name's reserved
-/// visibility ([`ProvidedName::reserved_visibility`]), so svcmgr's own resolution
+/// SEND `derive` makes for the name on its endpoint of the provider's, published at the name's
+/// reserved visibility ([`ProvidedName::reserved_visibility`]), so svcmgr's own resolution
 /// ([`Resolver::Seed`]) finds it and `QUERY_ENDPOINT` does not.
 ///
 /// # Errors
@@ -115,19 +116,26 @@ pub fn publish_reserved(
 }
 
 /// Undo [`reserve`] for a provider whose first launch is given up: remove each of `provides`'
-/// reservations still in `registry`, passing its cap to `delete`, then pass `endpoint`, the
-/// source of the provider's endpoint, to `delete`. With the source gone the endpoint has no
+/// reservations still in `registry`, passing its cap to `delete`, then pass `endpoints`, the
+/// sources of the provider's endpoints, to `delete`. With its source gone an endpoint has no
 /// Receive right left, so the calls waiting in its queue and every later call through a SEND on it
 /// fail with `NoReceiver` (`docs/ipc-design.md` § Endpoints).
 pub fn release(
     registry: &mut Registry,
     provides: &[ProvidedName],
-    endpoint: u64,
+    endpoints: Endpoints,
     mut delete: impl FnMut(u64),
 )
 {
     unreserve(registry, provides, &mut delete);
-    delete(endpoint);
+    let Endpoints { service, shutdown } = endpoints;
+    for source in [service, shutdown]
+    {
+        if source != 0
+        {
+            delete(source);
+        }
+    }
 }
 
 /// Remove each of `provides`' reservations still in `registry`, passing its cap to `delete`.
@@ -315,17 +323,21 @@ mod tests
     }
 
     // Defect caught: a provider whose first launch is given up keeps a name
-    // that resolves, or svcmgr keeps the endpoint's source, so the calls made
+    // that resolves, or svcmgr keeps an endpoint's source, so the calls made
     // through its seeds wait for good instead of failing.
     #[test]
-    fn a_given_up_provider_loses_its_names_and_its_endpoint()
+    fn a_given_up_provider_loses_its_names_and_its_endpoints()
     {
         let provides = provided(THREE);
         let mut registry = Registry::new();
         reserved(&mut registry, &provides);
         let mut deleted = Vec::new();
-        release(&mut registry, &provides, 50, |cap| deleted.push(cap));
-        assert_eq!(deleted, [100, 101, 102, 50]);
+        let endpoints = Endpoints {
+            service: 50,
+            shutdown: 51,
+        };
+        release(&mut registry, &provides, endpoints, |cap| deleted.push(cap));
+        assert_eq!(deleted, [100, 101, 102, 50, 51]);
         for name in ["sessiond.pub", "sessiond.ctl", "sessiond.op"]
         {
             assert_eq!(found(&registry, name, Resolver::Seed), None, "{name}");
@@ -354,7 +366,12 @@ mod tests
         );
         assert_eq!(failed, ["sessiond.pub"]);
         let mut deleted = Vec::new();
-        release(&mut registry, &provides, 50, |cap| deleted.push(cap));
+        // A provider without a shutdown endpoint has no source of one.
+        let endpoints = Endpoints {
+            service: 50,
+            shutdown: 0,
+        };
+        release(&mut registry, &provides, endpoints, |cap| deleted.push(cap));
         assert_eq!(deleted, [101, 102, 50]);
         assert_eq!(
             found(&registry, "sessiond.pub", Resolver::Query),

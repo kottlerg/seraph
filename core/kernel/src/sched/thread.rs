@@ -39,7 +39,7 @@ use crate::arch::current::context::SavedState;
 /// retype slot, on a free list under its lock
 /// (`ipc::event_queue::event_queue_take_observer`). A bind takes one and links
 /// it into the thread's or address space's chain; the owner's teardown (the
-/// `dealloc_object` Thread and `AddressSpace` arms) returns it. A linked node
+/// teardown of a `Thread` or an `AddressSpace`) returns it. A linked node
 /// owns one reference on its `EventQueueObject`, taken at bind and released by
 /// that teardown, so the queue, and the node inside it, outlive every post
 /// through the binding however the queue's capabilities are deleted
@@ -260,6 +260,23 @@ pub enum IpcThreadState
 
 impl IpcThreadState
 {
+    /// Whether a thread in this state waits on a source, an object whose state
+    /// starts with a [`SourceHeader`](crate::ipc::source::SourceHeader) and
+    /// which `blocked_on_object` names. A thread that waits for a reply names
+    /// the server's TCB there, and one that only sleeps nothing.
+    pub const fn waits_on_source(self) -> bool
+    {
+        match self
+        {
+            Self::BlockedOnSend
+            | Self::BlockedOnRecv
+            | Self::BlockedOnNotification
+            | Self::BlockedOnEventQueue
+            | Self::BlockedOnWaitSet => true,
+            Self::None | Self::BlockedOnReply | Self::BlockedOnFault => false,
+        }
+    }
+
     /// This state's code in a carry word (`sched::sleep_home::CarrySnap`).
     pub const fn carry_code(self) -> u8
     {
@@ -372,7 +389,8 @@ pub struct PlacementCounts
     pub idle_wakes: core::sync::atomic::AtomicU32,
     /// Wakes that linked the thread on a CPU other than its `resident_cpu`.
     pub wake_moves: core::sync::atomic::AtomicU32,
-    /// Load-balancer pulls and RT pushes that moved the thread to another CPU.
+    /// Load-balancer pulls, idle pushes and RT pushes that moved the thread to
+    /// another CPU.
     pub pulls: core::sync::atomic::AtomicU32,
     /// Wakes with the synchronous hint that the pass placed on the waker's
     /// CPU, or whose placement reached the synchronous wake rule: the thread
@@ -1081,7 +1099,7 @@ pub struct ThreadControlBlock
     /// its sleep list's lock or the source lock rather than `sched_lock`; every
     /// write holds `sched_lock`. A wrapping `u32` suffices: a snapshot is compared
     /// within one lock-bracketed window, far shorter than 2^32 parks.
-    pub park_seq: core::sync::atomic::AtomicU32,
+    pub park_seq: crate::sync::atomic::AtomicU32,
 
     /// Start generation: advanced under [`sched_lock`](Self::sched_lock) by
     /// the `Ready` commit of the thread's start (`commit_start`) and by that of
@@ -1138,14 +1156,14 @@ pub struct ThreadControlBlock
     /// claims. `AtomicPtr` because those claims mutate it from outside
     /// `ep.lock`; see core/kernel/docs/scheduling-internals.md § Cross-CPU TCB
     /// Ownership.
-    pub reply_tcb: core::sync::atomic::AtomicPtr<ThreadControlBlock>,
+    pub reply_tcb: crate::sync::atomic::AtomicPtr<ThreadControlBlock>,
 
     /// What the current park episode's wake deposited — one of the
     /// `PARK_DISPOSITION_*` values. The episode protocol (reset before the thread
     /// becomes claimable, which claims stamp, and the fail-closed call resume
     /// versus the fail-open non-call resume) is specified in
     /// core/kernel/docs/ipc-internals.md § Park Dispositions and Episodes.
-    pub park_disposition: core::sync::atomic::AtomicU8,
+    pub park_disposition: crate::sync::atomic::AtomicU8,
 
     /// Park-episode counter for the reply protocol's spurious-resume tripwire:
     /// incremented by `sys_ipc_call` / `fault_dispatch` at episode start. A
@@ -1274,6 +1292,12 @@ pub struct ThreadControlBlock
     /// destroyed before it ran again. A delivery is in flight only after its
     /// pass took the field, so a reply claiming one finds it null.
     pub fault_redirect: core::sync::atomic::AtomicPtr<crate::cap::object::EndpointObject>,
+
+    /// The delete (`SYS_CAP_DELETE`) this thread left between two steps of a
+    /// `CSpace`'s or an address space's teardown, and goes on with when the call
+    /// is made again. `dealloc_object(Thread)` cuts it from the teardown
+    /// (`cap::hosted::List::forget`).
+    pub owed_delete: crate::cap::hosted::OwedDelete,
 
     /// True while this thread is delivering / blocked on a fault. Written only
     /// by this thread, outside any park and under its `sched_lock`:
@@ -1457,7 +1481,7 @@ pub struct ThreadControlBlock
     /// on the waiter's behalf, an event-queue payload, a wait-set member badge
     /// from `waitset_notify` or `waitset_add`'s ready-at-add wake, or `0` from
     /// the sleep-list timer claim and from a source's or wait set's dealloc
-    /// drain, `interrupt_all_waiters`). The resuming syscall reads and then clears
+    /// drain, `interrupt_waiters_batch`). The resuming syscall reads and then clears
     /// it with no lock, before the thread can park again (the bare-field
     /// exception of docs/coding-standards.md § Concurrency).
     pub wakeup_value: u64,
@@ -1489,7 +1513,7 @@ pub struct ThreadControlBlock
     /// a TSS, under that lock; `dealloc_object(Thread)` detaches and frees it
     /// under that lock once the thread is off every CPU, unless the thread's
     /// `CSpace` died first, whose teardown frees it under the same lock
-    /// (`ioport_bindings::free_tables_bound_to`)
+    /// (`ioport_bindings::free_tables_batch`)
     /// (core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership, the
     /// Address-space / capability row).
     pub iopb: *mut crate::arch::current::ThreadIopb,
@@ -1523,7 +1547,7 @@ pub struct ThreadControlBlock
     /// CPU that dequeues this thread spins on this flag (Acquire) before
     /// loading its `SavedState`, ensuring the save is globally visible
     /// on RISC-V RVWMO.
-    pub context_saved: core::sync::atomic::AtomicU32,
+    pub context_saved: crate::sync::atomic::AtomicU32,
 
     /// The owed-wake pin: 1 while some path holds a claim on this thread's
     /// park whose `enqueue_and_wake` has not yet run.
@@ -1550,7 +1574,7 @@ pub struct ThreadControlBlock
     /// wake-side analogue of `context_saved`). The release of a held space
     /// starts no thread whose wake is owed (`residence::ready_to_link`). See
     /// core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership.
-    pub wake_in_flight: core::sync::atomic::AtomicU32,
+    pub wake_in_flight: crate::sync::atomic::AtomicU32,
 
     // === Death notification ===
     /// Observers to notify when this thread exits or faults: a chain of
@@ -1609,7 +1633,7 @@ pub struct ThreadControlBlock
     /// and meaningful only while `sleep_deadline` is non-zero or the entry is
     /// linked. See
     /// core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants.
-    pub sleep_cpu: core::sync::atomic::AtomicU32,
+    pub sleep_cpu: crate::sync::atomic::AtomicU32,
     /// Tick deadline of this thread's pending sleep-list entry (a plain
     /// `SYS_THREAD_SLEEP` or a timed IPC wait); 0 = none. Set by the parker
     /// before its `sleep_list_add`; cleared under the lock of the sleep list
@@ -1618,7 +1642,7 @@ pub struct ThreadControlBlock
     /// it never listed. Atomic because waker prechecks read it under a source
     /// lock, not that lock.
     /// See core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants.
-    pub sleep_deadline: core::sync::atomic::AtomicU64,
+    pub sleep_deadline: crate::sync::atomic::AtomicU64,
     /// This thread's node in its CPU's sleep list, a deadline heap
     /// (`sched::deadline_heap`); linked exactly while the thread has a
     /// sleep-list entry. Owned by the lock of the list `sleep_cpu` names:
@@ -1635,7 +1659,7 @@ pub struct ThreadControlBlock
     /// free. A count, not a flag: the expiry of a carried park and that of a
     /// later park, on the same CPU or two, can both hold one. See
     /// core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants.
-    pub expiry_pins: core::sync::atomic::AtomicU32,
+    pub expiry_pins: crate::sync::atomic::AtomicU32,
     /// The sleep-list timer's carried expiry of this thread: the carry word
     /// (the snapshot of a popped timed IPC park whose source stayed busy for
     /// the timer's bounded tries, and whether a CPU's carry queue holds the
@@ -1664,7 +1688,7 @@ pub struct ThreadControlBlock
     /// registry. Spliced in at construction and removed at dealloc, both under
     /// the list's lock. Read by the softlockup watchdog, to enumerate
     /// `Blocked` waiters the per-CPU `current` dump cannot reach (#351), by
-    /// object teardown (`stop_threads_bound_to`), to find every thread bound to a
+    /// object teardown (`stop_bound_batch`), to find every thread bound to a
     /// dying `CSpace` or `AddressSpace`, by the `IoPort` binding walks, and by
     /// the address-space hold and release, to find every thread of the held
     /// space. Never read on any scheduling hot path.

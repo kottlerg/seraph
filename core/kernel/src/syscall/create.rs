@@ -18,9 +18,9 @@
 //! # Adding a creatable type
 //! 1. Add a [`NewObject`] variant and its arm in `from_args`, `raw_bytes`,
 //!    `creation_cap` and `build`.
-//! 2. Write its constructor beside the others here, and its teardown arm in
-//!    `cap::object::dealloc_object_one`, which also undoes a create whose
-//!    insert fails.
+//! 2. Write its constructor beside the others here, and its teardown in
+//!    `cap::object` (`free_object`, or steps of `cap::object::teardown`), which
+//!    also undoes a create whose insert fails.
 //! 3. Add its row to core/kernel/docs/syscalls.md § `SYS_CAP_CREATE`.
 
 #[cfg(not(test))]
@@ -458,7 +458,7 @@ pub fn sys_cap_create(tf: UserFrame) -> Result<u64, SyscallError>
     {
         // The creator's reference, which no slot took over. It is dropped
         // before the teardown, since an object the teardown leaves to the
-        // reaper must have none (`dealloc_object`).
+        // reaper must have none (`undo_create`).
         // SAFETY: the object built above, live by that reference.
         let left = unsafe { object.as_ref() }.dec_ref();
         debug_assert_eq!(left, 0, "a failed create's object is referenced");
@@ -467,7 +467,7 @@ pub fn sys_cap_create(tf: UserFrame) -> Result<u64, SyscallError>
         // in the region.
         // SAFETY: a complete object with no reference left; syscall context
         // with interrupts disabled and no lock held.
-        unsafe { crate::cap::object::dealloc_object(object) };
+        unsafe { crate::cap::object::undo_create(object) };
     }
     inserted
 }

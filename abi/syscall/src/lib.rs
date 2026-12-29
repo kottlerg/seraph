@@ -2598,7 +2598,22 @@ pub enum SystemInfoType
     /// (core/kernel/docs/syscalls.md § `SYS_SYSTEM_INFO`). `InvalidArgument`
     /// for an unknown word.
     LateTicks = 22,
+    /// Stop (`CPU_STOP_STOP`) or start again (`CPU_STOP_START`), as arg1 says, the
+    /// application processor arg2 names, for a caller whose `SchedControl`
+    /// capability arg3 covers `[PRIORITY_MIN, PRIORITY_MAX]`; returns 0 once the
+    /// CPU has halted, or is online again. A test entry, which only a kernel
+    /// built with debug assertions answers: a release kernel returns
+    /// `InvalidArgument` whatever the arguments. It is the only way to leave one
+    /// CPU stopped while others run, and the threads that CPU queues, that are
+    /// pinned to it, or whose deadline is on its sleep list wait until it starts
+    /// again (core/kernel/docs/syscalls.md § `SYS_SYSTEM_INFO`).
+    CpuStop = 23,
 }
+
+/// `SystemInfoType::CpuStop` word: stop the CPU.
+pub const CPU_STOP_STOP: u64 = 1;
+/// `SystemInfoType::CpuStop` word: start the stopped CPU again.
+pub const CPU_STOP_START: u64 = 2;
 
 /// `SystemInfoType::LateTicks` word: move the calling thread's cursor to the
 /// next record and return its deadline, in microseconds on the `ElapsedUs`
@@ -2733,8 +2748,7 @@ pub const SPECULATION_CONTROL_VERW_EXIT: u64 = 1 << 5;
 pub const SPECULATION_CONTROL_VERW_IDLE: u64 = 1 << 6;
 /// Control: the return stack buffer is filled on every context switch.
 pub const SPECULATION_CONTROL_RSB_FILL_SWITCH: u64 = 1 << 7;
-/// Control: the return stack buffer is filled after every IBPB the kernel
-/// issues.
+/// Control: the return stack buffer is filled after every IBPB on entry.
 pub const SPECULATION_CONTROL_RSB_FILL_IBPB: u64 = 1 << 8;
 /// Control: `IA32_UARCH_MISC_CTL.DOITM` set on every CPU.
 pub const SPECULATION_CONTROL_DOITM: u64 = 1 << 9;

@@ -8,8 +8,8 @@
 //!
 //! ## The hazard
 //!
-//! `dealloc_object(Thread)` (core/kernel/src/cap/object.rs) unlinks a parked
-//! thread from its source by claiming the park under the source's lock
+//! `dealloc_object(Thread)` (core/kernel/src/cap/object/mod.rs) unlinks a
+//! parked thread from its source by claiming the park under the source's lock
 //! (core/kernel/docs/thread-lifecycle-and-sleep.md § `dealloc_object(Thread)`
 //! Drain Protocol). A sender may have claimed the park first: it dequeued the
 //! thread and set `wake_in_flight`, and its wake has not yet landed. The

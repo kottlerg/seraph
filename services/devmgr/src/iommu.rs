@@ -82,6 +82,7 @@ use boot_policy::DmaConfinement;
 use driver_binding::decl::DriverDecl;
 use driver_binding::resources::{
     IommuUnit, MAX_IOMMU_UNITS, MAX_UNIT_REGISTER_PAGES, MAX_UNIT_SCOPES, Resource, Scope,
+    UnitStart,
 };
 use firmware::binding::{Choice, MatchTable, RecordKeys, Source};
 use firmware::dma::{
@@ -104,7 +105,7 @@ use syscall_abi::{PAGE_SIZE, SyscallError};
 
 use crate::decls::Binary;
 use crate::spawn::HeldChild;
-use crate::{DeviceCatalog, Registry, ServedDriver, Serves, SpawnedDriver};
+use crate::{DeviceCatalog, DriverEndpoints, Registry, ServedDriver, Serves, SpawnedDriver};
 use crate::{arch, caps, pci, settle, spawn};
 
 /// The IOMMU family an architecture's platforms carry, which decides the
@@ -321,10 +322,12 @@ impl IommuClient
         self.link().serving()
     }
 
-    /// The instance serving, waiting while a restart is due or runs; `None`
-    /// when none serves, the driver having failed.
+    /// The instance serving, waiting while a restart is due or runs or a sleep
+    /// holds the units; `None` when none serves, the driver having failed.
     ///
-    /// The wait has no bound of its own. A restart always ends, in an instance
+    /// The wait has no bound of its own. The control thread ends a sleep's
+    /// device phase, by itself when its caller is gone, unless no interrupt has
+    /// a route after the wake; and a restart always ends, in an instance
     /// that serves ([`Self::serve`]) or in a failed driver ([`Self::fail`]),
     /// since the control thread, which runs it, waits for no call of the DMA
     /// thread's: each file read it makes, which a driver blocked in a
@@ -334,7 +337,7 @@ impl IommuClient
     pub fn await_serving(&self) -> Option<Called>
     {
         self.link_moved
-            .wait_while(self.link(), |link| link.restarting())
+            .wait_while(self.link(), |link| link.waits())
             .unwrap_or_else(PoisonError::into_inner)
             .serving()
     }
@@ -825,6 +828,26 @@ impl IommuClient
         self.step(|link| link.begin_restart(badge))
     }
 
+    /// A sleep takes the units: no call reaches the instance from now on
+    /// ([`Link::rest`]).
+    pub fn rest(&self)
+    {
+        self.step(Link::rest);
+    }
+
+    /// The sleep was aborted: the instance is called again ([`Link::resume`]).
+    pub fn resume(&self)
+    {
+        self.step(Link::resume);
+    }
+
+    /// The units lost what the instance set up: another is due in its place.
+    /// Its device badge ([`Link::begin_rebuild`]).
+    fn begin_rebuild(&self) -> Option<u64>
+    {
+        self.step(Link::begin_rebuild)
+    }
+
     /// Whether `badge` is the device badge of the instance devmgr serves or
     /// last served.
     pub fn is_instance(&self, badge: u64) -> bool
@@ -1124,7 +1147,8 @@ struct Kit
     /// ([`copy_image`]); `None` when it could not be made, which refuses
     /// every restart.
     image: Option<Binary>,
-    /// The units, each marked to be adopted ([`IommuUnit::adopt`]).
+    /// The units, each marked to be adopted, but while a wake brings the
+    /// driver back ([`UnitStart`]).
     handed: Handed,
     budget: RestartBudget,
     /// The serving instance.
@@ -1679,12 +1703,12 @@ impl Handed
         }
     }
 
-    /// Mark every unit to be adopted by the next instance, a restart.
-    fn adopt(&mut self)
+    /// How the next instance sets every unit up.
+    fn start_as(&mut self, start: UnitStart)
     {
         for (_, unit) in &mut self.units
         {
-            unit.adopt = true;
+            unit.start = start;
         }
     }
 }
@@ -1781,7 +1805,7 @@ fn vtd_units(
                 include_pci_all: unit.include_pci_all,
                 scopes,
                 anchor,
-                adopt: false,
+                start: UnitStart::Reset,
             };
             unit_index.push(Some(handed.push(registers, handed_unit)));
         }
@@ -1939,7 +1963,7 @@ fn riscv_unit(
         include_pci_all: false,
         scopes,
         anchor,
-        adopt: false,
+        start: UnitStart::Reset,
     };
     Some((registers, unit))
 }
@@ -2220,7 +2244,7 @@ fn launch(
         units as u64,
         arch::current::IOMMU_FAMILY.units()
     );
-    found.handed.adopt();
+    found.handed.start_as(UnitStart::Adopt);
     Some(Iommu {
         client,
         topology: found.topology,
@@ -2582,6 +2606,7 @@ fn spawn_and_settle(
         phys_access: grants.phys_access,
         reserve: grants.reserve,
         service_ep,
+        control_ep: 0,
         query_ep: batch.driver_ep(),
         watch,
         watch_eq: Some(death_eq),
@@ -2630,9 +2655,9 @@ fn spawn_and_settle(
         serves: Serves::Iommu,
         badge: device_badge,
         driver: ServedDriver {
-            // The endpoint stays the client's: no withdrawal of the driver
-            // deletes it.
-            ep: 0,
+            // The service endpoint stays the client's: no withdrawal of the
+            // driver deletes it.
+            endpoints: DriverEndpoints::NONE,
             dev_caps: None,
             platform_caps: None,
             process_handle: child.process_handle,
@@ -2728,6 +2753,70 @@ impl Iommu
                 return Ok(replayed);
             }
         }
+    }
+
+    /// One attempt to bring the driver back after a sleep, which the units
+    /// lost their registers in (docs/power-management.md § After the wake): an
+    /// instance started as a restart starts one, but over units it sets up anew
+    /// on the kept anchors ([`UnitStart::Rebuild`]). The `first` attempt
+    /// destroys the instance that served, whatever its state, and is not
+    /// charged to the driver's budget; each later one is. `None`, logged, when
+    /// the attempt failed.
+    ///
+    /// # Errors
+    /// The [`Refusal`] that ends the attempts; the caller fails the driver
+    /// closed.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the kit stays locked across the attempt, which spawns from it and keeps holds \
+                  in it"
+    )]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "`first` is where the attempt stands in the phase, which its caller holds"
+    )]
+    pub(crate) fn rebuild(
+        &self,
+        first: bool,
+        caps: &mut caps::DevmgrCaps,
+        watch: &mut settle::DriverWatch,
+        catalog: &mut DeviceCatalog,
+        registry: &Registry,
+        ipc_buf: *mut u64,
+    ) -> Result<Option<Replayed>, Refusal>
+    {
+        let mut kit = self.kit.lock().unwrap_or_else(PoisonError::into_inner);
+        if first
+        {
+            // Its end is no death to handle.
+            if let Some(badge) = self.client.begin_rebuild()
+            {
+                registry.forget_iommu_instance(badge);
+            }
+            if let Some(last) = kit.serving.take()
+            {
+                if let Some(hold) = &last.hold
+                {
+                    spawn::send_destroy(hold.process_handle, ipc_buf);
+                }
+                kit.retire(last, ipc_buf);
+            }
+        }
+        let kept = kit.image.is_some();
+        iommu_restart::attempt(kept, || first || kit.budget.try_charge(crate::now_ns()))?;
+        kit.handed.start_as(UnitStart::Rebuild);
+        let replayed = self.attempt(&mut kit, caps, watch, catalog, registry, ipc_buf);
+        // An instance restarted later adopts what this one set up.
+        kit.handed.start_as(UnitStart::Adopt);
+        Ok(replayed)
+    }
+
+    /// Run `read` on the PCI function (segment, bus, device, function) of each
+    /// unit that is one.
+    pub(crate) fn with_units<R>(&self, read: impl FnOnce(&[(u16, u8, u8, u8)]) -> R) -> R
+    {
+        let kit = self.kit.lock().unwrap_or_else(PoisonError::into_inner);
+        read(&kit.handed.functions)
     }
 
     /// Start a restart attempt's instance ([`Self::attempt`]) from devmgr's

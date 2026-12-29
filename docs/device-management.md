@@ -189,7 +189,8 @@ its own or devmgr withdrew it:
    copy of its Interrupt capabilities, and runs the reset the driver's declaration names (the VirtIO
    status reset, a PCI Express Function Level Reset, or none), waiting for a VirtIO reset to be
    confirmed for at most `RESET_TIMEOUT` (5 s) and for a Function Level Reset `FLR_COMPLETION_MS`
-   (100 ms). A device whose declaration names no reset is never confirmed quiet.
+   (100 ms). A device whose declaration names no reset, or one the device does not offer, is never
+   confirmed quiet.
 3. **Memory freed.** procmgr holds back the `PROCESS_DIED` of a driver devmgr created with
    `CREATE_DMA_HOLD`, however the driver died, so memmgr keeps its frames on the driver's record,
    out of the pool. devmgr releases the hold (`RELEASE_HOLD`) only when the IOMMU blocked the
@@ -615,6 +616,19 @@ no longer holds what a restart needs, or the death was an exit of the driver's o
 closed: it logs once, refuses every later `DMA_MAP` of every confined device, and withdraws the
 driver of every confined device.
 
+**After a sleep.** A system sleep takes the units' registers with the power, so nothing translates
+after the wake and there is nothing to adopt ([power-management.md](power-management.md) § After the
+wake). devmgr destroys the instance that served and starts another from its image copy, with each
+unit flagged to be rebuilt (`FLAG_REBUILD`): the instance clears the kept anchors, turns off a
+translation the firmware left on, sets the unit up as at boot, and takes devmgr's records as a
+restarted instance does, `MAP_HELD` until its `COMMIT` included. A list in which one unit is to be
+rebuilt and another not is refused. The first attempt is charged to no budget, each later one to the
+driver's. An attempt whose instance fails its own setup leaves translation off. One that fails once
+its instance was ready, in the replay or at the `COMMIT`, leaves the units translating through that
+instance's tables, so its hold is kept, as a restart's is, until a later instance commits. When no
+attempt succeeds devmgr fails the driver closed, and gives no function that was confined its bus
+mastering back.
+
 devmgr deletes a dead instance's endpoint and event queue once a later instance has committed,
 which ends the thread that answered the endpoint; a thread still holding the endpoint fails its
 call, since a deleted cap's handle is refused even once its slot is reused
@@ -641,6 +655,60 @@ cap of their own as the credential `SYS_CAP_INFO`'s `CAP_INFO_MEMORY_PHYS_BASE` 
 [`core/kernel/docs/cross-boundary-disclosure.md`](../core/kernel/docs/cross-boundary-disclosure.md)
 § Physical-address surfaces, which classifies every surface that still carries a physical
 address).
+
+---
+
+## PCI Configuration Across a Sleep
+
+A system sleep clears every PCI function's configuration, and no IOMMU translates from the wake
+until its driver has committed. [power-management.md](power-management.md#devices) § Devices owns
+the order of the whole device phase; this section states what devmgr saves and restores of each
+function, and in which order. The logic is `firmware::sleep` (`Configuration`), which refuses a step
+taken out of this order. devmgr's device phase (`services/devmgr/src/sleep.rs`) runs it. The steps
+after the wake have not run on a machine: every kept driver refuses its `SUSPEND` today, so each
+phase ends in an abort.
+
+**What is saved.** For each PCI record not removed: the header's BARs, expansion ROM, cache line and
+interrupt line, and for a bridge its bus numbers, windows and Bridge Control; the Device, Link, Slot
+and Root Control registers of the PCI Express capability; the MSI capability and the MSI-X Message
+Control; the Resizable BAR controls; the Access Control Services control with its egress vector; the
+Command register; and whether the IOMMU confined the function. The MSI-X table lies in a memory BAR
+and is saved through devmgr's own cap on its pages (§ Message-Signaled Interrupts), for a function
+whose driver is kept. MSI-X with no table saved comes back disabled. A register bit that starts an
+action when it is written (Initiate Function Level Reset, Retrain Link, Secondary Bus Reset) is
+saved clear, and no status register is written.
+
+**The order.**
+
+1. **Before the sleep.** Save every function, then turn Bus Master Enable off on each, those behind
+   a bridge before the bridge, and read each back. A RISC-V IOMMU's own function and the bridges
+   above it keep it. A function whose bit reads back on fails the step, and the sleep is aborted,
+   which gives every function its bus mastering back. The one exception is a function of the
+   chipset's own whose bit is hard-wired on (the host bridge, an LPC bridge), which is let through
+   and logged: one of base class 06 with a type-0 header, on a root bus, with no bridge above it,
+   that has no driver bound and is not confined by the IOMMU.
+2. **After the wake.** Turn Bus Master Enable off on every function, whatever the firmware left
+   there. Then restore each function without it, in bus order, so a bridge routes to the functions
+   behind it before they are reached; a slot whose power the restore turns on again is waited for.
+   A function is written only when it reads as its record. One whose bit stays on is logged, and
+   unless step 1 would let it through it counts as removed, or, when it was not saved, is never
+   bound: the wake cannot be aborted.
+3. **The comparison.** A function that is gone, that another one replaced, that did not answer as
+   its record from the first to the last read of its save, or that does not take its BARs back
+   counts as removed, with every function behind it when it is a bridge. Its driver is withdrawn in
+   step 4, when a unit can block the device again. A function that was not saved has its bus
+   mastering turned off and is noted.
+4. **The IOMMU.** Turn on the bus mastering of a RISC-V IOMMU's function and of the bridges above
+   it, and start the IOMMU driver. Once it has committed, or there is no IOMMU, or devmgr has failed
+   closed and withdrawn every confined device, the drivers of the removed functions are withdrawn,
+   and then the bridges get their saved bus mastering back.
+5. **The kept drivers.** A function gets its saved bus mastering back before its driver is resumed.
+   One that was confined before the sleep and is not confined again is refused, under either value
+   of `dma-confinement`.
+6. **After the answer.** Once devmgr has answered pwrmgr that the devices are back, a function noted
+   in step 3 that stands behind a hotplug slot is added by its slot, as one plugged in
+   ([power-management.md](power-management.md#devices) § Devices). Any other is logged and not used
+   until the next boot: its BARs have no address.
 
 ---
 
@@ -680,7 +748,11 @@ derivation it revokes when it withdraws the driver (devmgr's
   completes at the controller, and then signals every bound notification; an assertion the
   controller forwarded before the mask took effect is delivered too, so a receiver can be
   signalled again before it acknowledges. A receiver whose device did not assert reads its
-  device's interrupt status and finds nothing. Every receiver on a line
+  device's interrupt status and finds nothing. A CPU that starts again after a stop signals the
+  receivers of every source it serves once, message targets included, since an interrupt raised for
+  it meanwhile was lost ([core/kernel/docs/cpu-stop.md](../core/kernel/docs/cpu-stop.md)
+  § Interrupts). So every receiver MUST take a signal as a reason to look at its device, never as
+  proof that the device raised one. Every receiver on a line
   devmgr may share MUST acknowledge each delivery promptly, whether or not it has a request in
   flight: the line stays masked until every binding has acknowledged, so a receiver that
   acknowledges only while it serves a request of its own holds the line masked for the others on
@@ -712,20 +784,20 @@ derivation it revokes when it withdraws the driver (devmgr's
   ([services/drivers/docs/driver-model.md](../services/drivers/docs/driver-model.md#withdrawal)
   § Withdrawal).
 
-The contract is specified in [core/kernel/docs/syscalls.md](../core/kernel/docs/syscalls.md)
-§ `SYS_IRQ_ROUTE`, § `SYS_IRQ_REGISTER` and § `SYS_IRQ_ACK`. On riscv64 the line's APLIC source
-mode is programmed with the mode's trigger and polarity, and the unmask of a level-sensitive
-source pends it again while it is asserted, so an assertion still held at the unmask is delivered
+The contract is specified in [core/kernel/docs/syscalls.md](../core/kernel/docs/syscalls.md) §
+`SYS_IRQ_ROUTE`, § `SYS_IRQ_REGISTER` and § `SYS_IRQ_ACK`. On riscv64 the line's APLIC source mode
+is programmed with the mode's trigger and polarity, and the unmask of a level-sensitive source pends
+it again while it is asserted, so an assertion still held at the unmask is delivered
 (core/kernel/src/arch/riscv64/aia.rs). On x86-64 the line's I/O APIC entry is programmed with the
 mode's trigger and polarity (core/kernel/src/arch/x86_64/ioapic.rs), and a level-triggered entry
 likewise delivers at the unmask an assertion still held. A level-triggered entry left with its
 Remote IRR set and no EOI to come, which would forward nothing more, is found by a check each CPU
 runs on its own lines about every 100 ms and has its pin EOI'd, with a WARN line
 (core/kernel/src/arch/x86_64/ioapic.rs § Stuck entries). devmgr gives each PCI driver the mode of
-its `INTx` line, which every driver on the line then passes: on x86-64 the trigger and polarity
-of the MADT Interrupt Source Override that names the line's GSI, field by field, with the PCI
-default (level-triggered, active-low) for a field the override leaves conforming to its bus and
-for a line no override names; on riscv64 level-triggered, active-high
+its `INTx` line, which every driver on the line then passes: on x86-64 the trigger and polarity of
+the MADT Interrupt Source Override that names the line's GSI, field by field, with the PCI default
+(level-triggered, active-low) for a field the override leaves conforming to its bus and for a line
+no override names; on riscv64 level-triggered, active-high
 ([services/devmgr/docs/pci-enumeration.md](../services/devmgr/docs/pci-enumeration.md) step 4). On a
 line programmed edge-triggered and shared, an assertion while the line is masked or another device
 holds it high raises no new edge, and the device stays asserted until its interrupt status is read,
@@ -738,15 +810,15 @@ for message-signaled vectors gets them in place of its wired line (below); a vec
 alone, so none of this applies to it.
 The kernel delivers each routed line to one CPU, chosen when the line is routed: the boot CPU, which
 alone runs when the machine goes to sleep ([power-management.md](power-management.md) § An event
-that arrives before the sleep), or the next CPU in turn when that cannot take the line. The
-message targets take the CPUs in turn, so the interrupts of devices that use messages spread over
-the CPUs. On x86-64 with interrupt remapping off only CPUs whose APIC id an I/O APIC can name
-(below `0xFF`, the broadcast id) take part; with it on (`SYS_IRQ_REMAP`) only CPUs whose index is
-below 302, and under `IRQ_REMAP_ON` whose APIC id is below `0xFF`. Each x86-64 CPU has its own 217
-device vectors, shared by the routed lines and the message targets on that CPU, and a route or mint
-fails only when no eligible CPU has a free vector; on riscv64 a hart's IMSIC identities, but the one
-the kernel keeps for its IPIs, are shared the same way by routed APLIC sources and message targets.
-The mechanism is specified in
+that arrives before the sleep), or the next online CPU in turn when that cannot take the line. The
+message targets take the CPUs that are online in turn, so the interrupts of devices that use
+messages spread over the CPUs. On x86-64 with interrupt remapping off only CPUs whose APIC id an I/O
+APIC can name (below `0xFF`, the broadcast id) take part; with it on (`SYS_IRQ_REMAP`) only CPUs
+whose index is below 302, and under `IRQ_REMAP_ON` whose APIC id is below `0xFF`. Each x86-64 CPU
+has its own 217 device vectors, shared by the routed lines and the message targets on that CPU, and
+a route or mint fails only when no eligible CPU has a free vector; on riscv64 a hart's IMSIC
+identities, but the one the kernel keeps for its IPIs, are shared the same way by routed APLIC
+sources and message targets. The mechanism is specified in
 [core/kernel/docs/arch-interface.md](../core/kernel/docs/arch-interface.md) § `interrupts`.
 
 ### Message-Signaled Interrupts

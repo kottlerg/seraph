@@ -223,8 +223,12 @@ stored.
 | `SYS_MEMORY_WRITE` | `offset_pages` (1), `page_count` (2), `src_va` (3) |
 | `SYS_MEMORY_COPY` | `dst_offset` (1), `page_count` (2), `src_offset` (4) |
 
+`SYS_CAP_DELETE` is continued too, between two steps of the teardown of a `CSpace` or an
+`AddressSpace` it freed. It advances no argument: the next entry, made with the same handle, goes on
+with the teardown (§ `SYS_CAP_DELETE` (31)).
+
 Every other register keeps what the thread entered with, the syscall number's among them (`rax`
-on x86-64, `a7` on RISC-V). The argument registers of these seven calls are therefore not
+on x86-64, `a7` on RISC-V). The argument registers of the seven calls in the table are therefore not
 preserved, and a caller declares them all clobbered, as `shared/syscall`'s wrappers do. No lock and
 no pin is held from one entry to the next: another thread of the address space may map, unmap or
 protect pages of the span in between, as between two calls.
@@ -1409,12 +1413,12 @@ Delete a single capability from the caller's CSpace. Does not affect derived cap
 **Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
 
 If this is the last reference to the underlying object, the object is freed: before the call returns
-when the capability was the `CSpace`'s own, and, for an object whose size its maker chose (a
-`Thread`, `CSpace`, `AddressSpace`, event queue or wait set, or a notification or endpoint with
-waiters) whose capability came in a message, or was derived from one that did and names the same
-object, by the kernel's reaper, soon after. No handle names the object once the call has returned.
-Its memory comes back, its waiters are released and the threads bound to it are stopped when the
-reaper has done it, so such a thread can run until then
+when the capability was the `CSpace`'s own (one exception below), and, for an object whose size its
+maker chose (a `Thread`, `CSpace`, `AddressSpace`, event queue or wait set, or a notification or
+endpoint with waiters) whose capability came in a message, or was derived from one that did and
+names the same object, by the kernel's reaper, soon after. No handle names the object once the call
+has returned. Its memory comes back, its waiters are released and the threads bound to it are
+stopped when the reaper has done it, so such a thread can run until then
 ([capability-internals.md](capability-internals.md#reaper) § Reaper;
 [capability-model.md](../../../docs/capability-model.md) § Auto-reclaim). Every `Mmio` and `IoPort`
 capability references an object of its own, so deleting one frees it, which unmaps the mappings and
@@ -1442,12 +1446,34 @@ it drops it (see [capability-internals.md](capability-internals.md#storage-hybri
 Storage: Hybrid Radix Directory), and a thread's teardown reaches the IPC source it was parked on
 only through a binding that proves the source live (see
 [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol) §
-`dealloc_object(Thread)` Drain Protocol, step 11); a waker that claimed the thread holds the source
+`dealloc_object(Thread)` Drain Protocol, step 10); a waker that claimed the thread holds the source
 live until its wake completes (device IRQ delivery through the reference its binding holds on the
 Notification, fault delivery through its pin on the endpoint, the death post through the observer
 binding's reference; see
 [capability-internals.md](capability-internals.md#kernel-object-reference-counting) § Kernel Object
 Reference Counting). The caller's own `Thread` object is treated differently, as below.
+
+How long the free of a `CSpace` or an `AddressSpace` takes is the choice of whoever filled it, so
+when the capability was the `CSpace`'s own the delete makes it in steps, each of a length that does
+not grow with what the object held but for the object of a device capability a `CSpace` holds, which
+goes in one step with every mapping or binding made through it
+([capability-internals.md](capability-internals.md#teardown) § Teardown). Between two steps the call
+gives its CPU up as § Continued Syscalls describes, with these points of its own:
+
+- The slot is freed by the first entry, and the handle names nothing from then on, for every thread.
+  A later entry with the same handle by the same thread goes on with the free.
+- The kernel goes on with the free while the thread does not run, and to the end when it never makes
+  the call again: a thread that is killed, held or sent elsewhere by a handler in the middle of a
+  delete leaves nothing behind.
+- To its caller the call returns once, 0, with the object's memory back in the Memory object it was
+  retyped from.
+- No other object is freed in steps: a delete that frees an event queue, a wait set or a `Thread` of
+  the caller's own takes the interrupts pending on its CPU between two steps, and gives the CPU to
+  no thread until it returns.
+- The exception: a thread that makes a delete of another such object before the first has returned
+  (in an upcall handler, at a run-limit fault, or because a debugger wrote its registers) has the
+  second freed without it when that one must give up the CPU. The second call then returns 0 at
+  once, and its object is freed soon after, as one the reaper has; the first is unaffected.
 
 Deleting a capability with the Receive right on an endpoint that a receive was made through ends
 every receive waiting on that endpoint, whichever capability it was made through, before the call
@@ -3561,23 +3587,30 @@ Query a scalar system value. Returns a single `u64` in `rax`/`a0` — no buffer 
 | # | Name | Description |
 |---|---|---|
 | 0 | `info_type` | Which value to query (see `SystemInfoType` below) |
-| 1 | `class`, `view`, `cpu`, `from` or `word` | `StackHighWater`: the stack class (`STACK_CLASS_IDLE` 0, `STACK_CLASS_THREAD` 1, `STACK_CLASS_HANDOFF` 2). `SpeculationControls`: the view (`SPECULATION_VIEW_INPUTS` 0, `SPECULATION_VIEW_SELECTED` 1, `SPECULATION_VIEW_IN_EFFECT` 2). `SmtSibling`: the CPU index. `CpuNode`: the CPU index. `NodeDistance`: the node to measure from. `SchedStages`: the word (`SCHED_STAGE_LOCK` 0 to `SCHED_STAGE_SWITCH` 8, `SCHED_STAGES_SWITCHES` 9, `SCHED_STAGES_RESUMES` 10, `SCHED_STAGES_ARM` 11). `LateTicks`: the word (`LATE_TICKS_NEXT` 0, `LATE_TICKS_SPAN` 1, `LATE_TICKS_LOST` 2). Ignored by every other `info_type`, for which the `shared/syscall` wrapper passes 0 |
-| 2 | `to` | `NodeDistance`: the node to measure to. Ignored by every other `info_type` |
+| 1 | `class`, `view`, `cpu`, `from` or `word` | `StackHighWater`: the stack class (`STACK_CLASS_IDLE` 0, `STACK_CLASS_THREAD` 1, `STACK_CLASS_HANDOFF` 2). `SpeculationControls`: the view (`SPECULATION_VIEW_INPUTS` 0, `SPECULATION_VIEW_SELECTED` 1, `SPECULATION_VIEW_IN_EFFECT` 2). `SmtSibling`: the CPU index. `CpuNode`: the CPU index. `NodeDistance`: the node to measure from. `SchedStages`: the word (`SCHED_STAGE_LOCK` 0 to `SCHED_STAGE_SWITCH` 8, `SCHED_STAGES_SWITCHES` 9, `SCHED_STAGES_RESUMES` 10, `SCHED_STAGES_ARM` 11). `LateTicks`: the word (`LATE_TICKS_NEXT` 0, `LATE_TICKS_SPAN` 1, `LATE_TICKS_LOST` 2). `CpuStop`: the word (`CPU_STOP_STOP` 1, `CPU_STOP_START` 2). Ignored by every other `info_type`, for which the `shared/syscall` wrapper passes 0 |
+| 2 | `to` or `cpu` | `NodeDistance`: the node to measure to. `CpuStop`: the CPU index. Ignored by every other `info_type` |
+| 3 | `sched_cap` | `CpuStop`: a `SchedControl` capability. Ignored by every other `info_type` |
 
 **Return:** `rax`/`a0`: the queried value on success; negative `SyscallError` on failure.
 
-**Capability requirement:** None.
+**Capability requirement:** None, except for `CpuStop`, which needs a `SchedControl` capability
+whose band covers every settable level, `PRIORITY_MIN` to `PRIORITY_MAX`
+([cpu-stop.md](cpu-stop.md) § The test entry).
 
-**Errors:** `InvalidArgument` (unknown `info_type`, unknown `class` for `StackHighWater`,
-unknown `view` for `SpeculationControls`, a `SmtSibling` index at or past `CpuCount`, an unknown
-`word` for `SchedStages` or `LateTicks`, a `CpuNode` index at or past `CpuCount`, a
-`NodeDistance` node at or past `NodeCount`, or `SchedStages` from a kernel built without its
-`sched-stages` feature);
-`NotSupported` (`StackHighWater` handoff class, when the kernel could not locate the handoff
-stack; `SpeculationControls` on riscv64); `InvalidState` (`IdleHalts`, `FairTicks` or `LateTicks`,
-when the calling thread has made no call of that query, or made its previous one on another CPU;
-`LATE_TICKS_SPAN`, when the last `LATE_TICKS_NEXT` returned no record or the ring has overwritten
-it since).
+**Errors:** `InvalidArgument` (unknown `info_type`, unknown `class` for `StackHighWater`, unknown
+`view` for `SpeculationControls`, a `SmtSibling` index at or past `CpuCount`, an unknown `word` for
+`SchedStages` or `LateTicks`, a `CpuNode` index at or past `CpuCount`, a `NodeDistance` node at or
+past `NodeCount`, `SchedStages` from a kernel built without its `sched-stages` feature, an unknown
+`word`, the boot CPU, or an index at or past `CpuCount` for `CpuStop`, or `CpuStop` from a kernel
+built without debug assertions); `InvalidCapability` and `InsufficientRights` (`CpuStop`, when
+`sched_cap` names no `SchedControl` capability, or one with a narrower band); `WouldBlock`
+(`CpuStop`, when another stop or start is under way, or the CPU did not stop in time and runs on);
+`NotSupported` (`StackHighWater` handoff class, when the kernel could not locate the handoff stack;
+`SpeculationControls` on riscv64; `CpuStop`, when the firmware refused the stop and the CPU runs
+on); `InvalidState` (`CpuStop` of the caller's own CPU, a stop of a stopped CPU, or a start of one
+that is not; `IdleHalts`, `FairTicks` or `LateTicks`, when the calling thread has made no call of
+that query, or made its previous one on another CPU; `LATE_TICKS_SPAN`, when the last
+`LATE_TICKS_NEXT` returned no record or the ring has overwritten it since).
 
 ### `SystemInfoType`
 
@@ -3797,6 +3830,17 @@ pub enum SystemInfoType
     /// with no capability, with which a test pinned to a CPU tells a host hold
     /// of that vCPU from a delay the guest caused.
     LateTicks           = 22,
+
+    /// Stop the application processor arg2 names, or start it again, as the
+    /// word in arg1 says (CPU_STOP_STOP 1, CPU_STOP_START 2), for a caller
+    /// whose SchedControl capability in arg3 covers every settable level:
+    /// the threads queued on a stopped CPU, those pinned to it, and those whose
+    /// deadline is on its sleep list wait for its start whatever their level.
+    /// Returns 0 once the CPU has halted, or once it is online again. A CPU
+    /// that does not start again halts the system. A test entry (cpu-stop.md
+    /// § The test entry): only a kernel built with debug assertions answers it,
+    /// and every other one answers InvalidArgument.
+    CpuStop             = 23,
 }
 ```
 
@@ -4255,7 +4299,7 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
 | `KLOG_READ_MAX` | 16384 | Most bytes one `SYS_KERNEL_LOG_READ` writes |
 | `KLOG_STALL_MS` | 1000 | Milliseconds an attached kernel log reader may leave a record unread, measured from its append or from the reader's last read of a new record when that came later, before the kernel writes its lines directly |
 | `PMU_CONFIGURE_MAX` | 8 | Most events one `SYS_PMU_CONFIGURE` takes |
-| `BOOT_PROTOCOL_VERSION` | 33 | Expected version in `BootInfo.version` |
+| `BOOT_PROTOCOL_VERSION` | 34 | Expected version in `BootInfo.version` |
 
 The values are those of the [`abi/syscall`](../../../abi/syscall/src/lib.rs) and
 [`abi/boot-protocol`](../../../abi/boot-protocol/src/lib.rs) crates, which are the

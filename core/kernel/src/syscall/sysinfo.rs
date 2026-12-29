@@ -18,8 +18,9 @@ use syscall::SyscallError;
 /// One past the highest `SystemInfoType` discriminant `sys_system_info`
 /// answers. A discriminant at or past it is refused before the match;
 /// `SchedStages`, below it, is answered only by a kernel built with the
-/// `sched-stages` feature.
-const SYSTEM_INFO_BOUND: u64 = syscall::SystemInfoType::LateTicks as u64 + 1;
+/// `sched-stages` feature, and `CpuStop` only by one built with debug
+/// assertions.
+const SYSTEM_INFO_BOUND: u64 = syscall::SystemInfoType::CpuStop as u64 + 1;
 
 /// `SYS_SYSTEM_INFO` (43): query kernel/system information.
 ///
@@ -28,8 +29,10 @@ const SYSTEM_INFO_BOUND: u64 = syscall::SystemInfoType::LateTicks as u64 + 1;
 /// view for `SpeculationControls` (`syscall::SPECULATION_VIEW_*`), the CPU
 /// index for `SmtSibling` and `CpuNode`, the word for `SchedStages`
 /// (`syscall::SCHED_STAGE_*`, `SCHED_STAGES_*`) and for `LateTicks`
-/// (`syscall::LATE_TICKS_*`), or the from-node for `NodeDistance`; arg2 = the to-node for `NodeDistance`; ignored by every
-/// other discriminant.
+/// (`syscall::LATE_TICKS_*`), the word for `CpuStop` (`syscall::CPU_STOP_*`),
+/// or the from-node for `NodeDistance`; arg2 = the to-node for `NodeDistance`,
+/// the CPU index for `CpuStop`; arg3 = the `SchedControl` capability for
+/// `CpuStop`; ignored by every other discriminant.
 ///
 /// Returns the queried value as a scalar `u64`. No buffer is required.
 /// Returns `InvalidArgument` for an unknown discriminant, an unknown
@@ -37,7 +40,8 @@ const SYSTEM_INFO_BOUND: u64 = syscall::SystemInfoType::LateTicks as u64 + 1;
 /// `SmtSibling` or `CpuNode` CPU index at or past the CPU count, a
 /// `NodeDistance` node at or past the node count, an unknown `SchedStages`
 /// or `LateTicks` word, `SchedStages` from a kernel built without the
-/// `sched-stages` feature, and
+/// `sched-stages` feature, `CpuStop` from a kernel built without debug
+/// assertions, and
 /// `NotSupported` for the handoff class when the kernel could not locate the
 /// handoff stack and for `SpeculationControls` on riscv64, and `InvalidState`
 /// for `IdleHalts`, `FairTicks` and `LateTicks` when the caller has no mark or
@@ -211,8 +215,84 @@ pub fn sys_system_info(tf: UserFrame) -> Result<u64, SyscallError>
         {
             crate::sched::late_tick::query(tf.arg(1))
         }
+        // CpuStop — stops or starts the CPU arg2 names, for the ktests of
+        // `cpu_stop` (`cpu_stop_query`).
+        #[cfg(debug_assertions)]
+        23 => cpu_stop_query(tf.arg(1), tf.arg(2), tf.arg(3)),
         _ => Err(SyscallError::InvalidArgument),
     }
+}
+
+/// The `CpuStop` arm of [`sys_system_info`]: `word` (`syscall::CPU_STOP_*`) on the
+/// CPU `cpu`, for a caller whose `SchedControl` capability `sched_idx` covers
+/// every settable level, since the threads a stopped CPU queues wait whatever
+/// their level. The only path that leaves one CPU stopped while others run.
+///
+/// # Errors
+/// - `InvalidArgument`: an unknown word, the boot CPU, or a CPU at or past the CPU
+///   count.
+/// - `InvalidCapability`, `InsufficientRights`: `sched_idx` names no
+///   `SchedControl` capability, or one with a narrower band.
+/// - `InvalidState`: the caller's own CPU, a stop of a stopped CPU, or a start of
+///   one that is not.
+/// - `WouldBlock`: another stop or start is under way, or the CPU did not reach
+///   its idle loop in time; it runs on.
+/// - `NotSupported`: the firmware refused the stop; the CPU runs on.
+#[cfg(all(not(test), debug_assertions))]
+fn cpu_stop_query(word: u64, cpu: u64, sched_idx: u64) -> Result<u64, SyscallError>
+{
+    use crate::cap::object::SchedControlObject;
+    use crate::cap::slot::SchedRights;
+    use crate::cpu_stop::StopError;
+    use syscall::{CPU_STOP_START, CPU_STOP_STOP, PRIORITY_MAX, PRIORITY_MIN};
+
+    // SAFETY: current_tcb() returns the current thread; syscall context.
+    let caller = unsafe { crate::syscall::current_tcb() };
+    if caller.is_null()
+    {
+        return Err(SyscallError::InvalidCapability);
+    }
+    // SAFETY: caller validated non-null; cspace set at thread creation.
+    let cspace = unsafe { (*caller).cspace };
+    // SAFETY: the caller's cspace; lookup_cap checks the tag.
+    let slot = unsafe { super::lookup_cap(cspace, sched_idx, SchedRights::NONE) }?;
+    let object = slot.object.ok_or(SyscallError::InvalidCapability)?;
+    // SAFETY: tag confirmed SchedControl; pointer is a valid SchedControlObject.
+    let band = unsafe { &*(object.as_ptr().cast::<SchedControlObject>()) };
+    if band.min > PRIORITY_MIN || band.max < PRIORITY_MAX
+    {
+        return Err(SyscallError::InsufficientRights);
+    }
+
+    let count = u64::from(crate::sched::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed));
+    if cpu >= count
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
+    // Clamped as data past the bound check, as every index a caller names.
+    let cpu = usize::try_from(crate::arch::nospec::mask_index_u64(cpu, count))
+        .map_err(|_| SyscallError::InvalidArgument)?;
+    let done = match word
+    {
+        CPU_STOP_STOP =>
+        {
+            // SAFETY: syscall context, with no lock held.
+            unsafe { crate::cpu_stop::stop(cpu) }
+        }
+        CPU_STOP_START =>
+        {
+            // SAFETY: as above.
+            unsafe { crate::cpu_stop::restart(cpu) }
+        }
+        _ => return Err(SyscallError::InvalidArgument),
+    };
+    done.map(|()| 0).map_err(|error| match error
+    {
+        StopError::NotAnAp => SyscallError::InvalidArgument,
+        StopError::OwnCpu | StopError::WrongState => SyscallError::InvalidState,
+        StopError::Busy | StopError::TimedOut => SyscallError::WouldBlock,
+        StopError::Refused => SyscallError::NotSupported,
+    })
 }
 
 /// The NUMA arms of [`sys_system_info`]: `NodeCount` (18), `CpuNode` (19)
@@ -270,6 +350,7 @@ mod tests
             SystemInfoType::NodeDistance,
             SystemInfoType::FairTicks,
             SystemInfoType::LateTicks,
+            SystemInfoType::CpuStop,
         ];
         if cfg!(feature = "sched-stages")
         {

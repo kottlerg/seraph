@@ -856,7 +856,9 @@ fn is_test_twin(name: &str) -> bool
 }
 
 /// The published names, besides the negative-test twins, only a test recipe
-/// may seed: the test session minters of vfsd and logd, whose sessions a test
+/// may seed: devmgr's sleep authority, which stops the machine's drivers and
+/// which no shipped service asks for (`ipc::published_names::DEVMGR_SLEEP`); the
+/// test session minters of vfsd and logd, whose sessions a test
 /// opens, ends and resets beside sessiond's
 /// (`ipc::vfsd_labels::SESSION_MINTER_TEST_BADGE`,
 /// `ipc::published_names::LOGD_SESSIONS_TEST`), and the `GRANT` twins of
@@ -865,6 +867,7 @@ fn is_test_twin(name: &str) -> bool
 /// (`ipc::published_names::ACPID_POWER_TEST`).
 const TEST_ONLY_SEEDS: &[&[u8]] = &[
     ipc::published_names::ACPID_POWER_TEST,
+    ipc::published_names::DEVMGR_SLEEP,
     ipc::published_names::LOGD_SESSIONS_TEST,
     ipc::published_names::PWRMGR_SHUTDOWN_TEST,
     ipc::published_names::TIMED_TEST,

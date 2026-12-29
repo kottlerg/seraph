@@ -487,7 +487,8 @@ unsafe fn deliver_copy_fault(tf: UserFrame, fault: UserCopyFault) -> SyscallExit
         UserAccess::Load
     }
     .fault_access_bit();
-    // SAFETY: kernel mode in the faulting thread's context, its tables active.
+    // SAFETY: kernel mode in the faulting thread's context, its tables active
+    // and interrupts off, as syscall entry left them.
     if unsafe { crate::arch::current::paging::copy_fault_present(fault.va) }
     {
         access |= syscall::FAULT_ACCESS_PRESENT;
@@ -808,7 +809,7 @@ syscall_handlers! {
         SYS_POOL_DONATE => plain create::sys_pool_donate,
         SYS_CAP_CREATE_THREAD => plain cap::sys_cap_create_thread,
         SYS_CAP_DERIVE => plain cap::sys_cap_derive,
-        SYS_CAP_DELETE => plain cap::sys_cap_delete,
+        SYS_CAP_DELETE => continuing cap::sys_cap_delete,
         SYS_CAP_REVOKE => plain cap::sys_cap_revoke,
         SYS_CAP_MOVE => plain cap::sys_cap_move,
         SYS_MEM_MAP => continuing mem::sys_mem_map,
@@ -1567,7 +1568,7 @@ pub(crate) fn running_cspace() -> Result<*mut crate::cap::cspace::CSpace, Syscal
 /// the read locks of the `MemoryObject`s its zero, write or copy batch touches,
 /// which come before the `CSpace` lock (core/kernel/docs/scheduling-internals.md
 /// § Lock Hierarchy). A bound `CSpace` outlives the call, because its refcount-0 teardown first stops every bound
-/// thread and waits until it is off every CPU (`sched::stop_threads_bound_to`).
+/// thread and waits until it is off every CPU (`sched::stop_bound_batch`).
 #[cfg(not(test))]
 pub(crate) unsafe fn pin_slot(
     cspace: *mut crate::cap::cspace::CSpace,

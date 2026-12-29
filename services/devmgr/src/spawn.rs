@@ -357,6 +357,10 @@ pub struct BoundSpawnConfig<'a>
     /// because devmgr's own budget node is a reserve node.
     pub reserve: bool,
     pub service_ep: u64,
+    /// The endpoint a kept driver takes devmgr's power requests on
+    /// (`driver_binding::resources::SLOT_CONTROL`), of which it is given a
+    /// copy; 0 for a driver whose declaration is not `kept`.
+    pub control_ep: u64,
     /// Endpoint the driver's devmgr query cap is a `device_badge`-badged
     /// SEND on: the private driver endpoint of the driver's settle batch
     /// ([`crate::settle::SettleBatch::driver_ep`]).
@@ -558,7 +562,7 @@ fn serve_list_round(
 )]
 #[expect(
     clippy::large_stack_frames,
-    reason = "the `derived` cap array (75 `u64`s, 600 B), the `create_msg`, `reply` and \
+    reason = "the `derived` cap array (76 `u64`s, 608 B), the `create_msg`, `reply` and \
               `start_msg` `IpcMessage`s (568 B each) and the create builder's copy, and the \
               resource-list rounds (`Round`, 568 B \
               each, each built just before it is served) and their messages (568 B each); on the \
@@ -786,6 +790,25 @@ pub fn spawn_bound_driver(config: &BoundSpawnConfig, ipc_buf: *mut u64) -> Drive
     {
         *slot = dma_copy;
     }
+    let control_copy = match config.control_ep
+    {
+        0 => 0,
+        control =>
+        {
+            let Ok(copy) = syscall::cap_derive(control, syscall::RIGHTS_EP_RECEIVE)
+            else
+            {
+                std::os::seraph::log!(warn: "driver control endpoint derivation failed");
+                delete_all(&derived);
+                return DriverSpawn::Failed;
+            };
+            copy
+        }
+    };
+    if let Some(slot) = derived.get_mut(count.saturating_add(3))
+    {
+        *slot = control_copy;
+    }
 
     let start_msg = IpcMessage::new(procmgr_labels::START_PROCESS);
     // SAFETY: ipc_buf is the registered IPC buffer.
@@ -844,6 +867,7 @@ pub fn spawn_bound_driver(config: &BoundSpawnConfig, ipc_buf: *mut u64) -> Drive
             service: service_copy,
             devmgr_query: query_copy,
             dma: dma_copy,
+            control: control_copy,
         })))
     };
     if !served

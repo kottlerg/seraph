@@ -10,7 +10,8 @@
 //! source is a service whose recipe sets `stop_source`, which serves it on
 //! the endpoint its recipe provides or, when the recipe sets `stop_endpoint =
 //! yes`, on the stop endpoint svcmgr creates for it, whose RECV it receives in
-//! its last bootstrap slot. svcmgr hands the holder of its stop authority a
+//! a bootstrap slot of its own (services/svcmgr/docs/service-definitions.md
+//! § `stop_endpoint`). svcmgr hands the holder of its stop authority a
 //! SEND on that endpoint badged [`STOP_BADGE`], of the stop kind
 //! [`STOP_AUTHORITY`] (`svcmgr_labels::LIST_STOP_SOURCES`).
 //!

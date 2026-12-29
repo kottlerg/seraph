@@ -979,10 +979,11 @@ trait Controls
     /// [`DeliveryGate::wait_out`]).
     fn wait_out(&self, cpu: u32);
 
-    /// Acknowledge a delivery of source `irq` at the interrupt controller (the
-    /// x86-64 local APIC's EOI; nothing on RISC-V), once per delivery
-    /// ([`dispatch`]).
-    fn acknowledge(&self, irq: u32);
+    /// Acknowledge a delivery at the interrupt controller (the x86-64 local
+    /// APIC's EOI; nothing on RISC-V), once per delivery ([`dispatch`]): of
+    /// line `line`, which is masked, or, with `None`, of a message target, a free
+    /// slot or a CPU with no gate.
+    fn acknowledge(&self, line: Option<u32>);
 }
 
 /// The kernel's [`Controls`]: the discovered controllers and the CPUs' gates.
@@ -997,9 +998,10 @@ impl Controls for Hardware
         crate::arch::current::interrupts::mask(irq);
     }
 
-    fn acknowledge(&self, irq: u32)
+    fn acknowledge(&self, line: Option<u32>)
     {
-        crate::arch::current::interrupts::acknowledge(irq);
+        // The controllers' acknowledgement ignores the id.
+        crate::arch::current::interrupts::acknowledge(line.unwrap_or(0));
     }
 
     fn unmask(&self, irq: u32)
@@ -1844,17 +1846,20 @@ fn first_eligible_cpu(
 }
 
 /// The CPU a message target being minted is delivered to, and a line the boot CPU
-/// has no room for ([`line_target_cpu`]): the CPUs in turn (round-robin over the
-/// logical indices), skipping those `eligible` refuses, so message interrupts
-/// spread over the CPUs rather than all landing on one. Called by the
-/// controllers' `alloc_message_target`, under the routing lock.
-/// Returns `None` when `eligible` accepts no CPU.
+/// has no room for ([`line_target_cpu`]): the boot's CPUs in turn (round-robin over
+/// the logical indices), skipping those that are stopped (`cpu_stop`) or that
+/// `eligible` refuses, so message interrupts spread over the CPUs rather than all
+/// landing on one. Called by the controllers' `alloc_message_target`, under the
+/// routing lock. Returns `None` when `eligible` accepts no online CPU.
 #[cfg(not(test))]
 pub fn next_target_cpu(eligible: impl Fn(usize) -> bool) -> Option<usize>
 {
     let cpu_count = crate::sched::CPU_COUNT.load(Ordering::Relaxed) as usize;
     let start = NEXT_TARGET_CPU.load(Ordering::Relaxed) as usize;
-    let cpu = first_eligible_cpu(start, cpu_count.max(1), eligible)?;
+    // A stopped CPU would lose the source's interrupts until it starts again.
+    let cpu = first_eligible_cpu(start, cpu_count.max(1), |cpu| {
+        crate::cpu_online::is_online(cpu) && eligible(cpu)
+    })?;
     #[expect(
         clippy::cast_possible_truncation,
         reason = "the successor is below the CPU count, which fits u32"
@@ -2009,6 +2014,79 @@ pub unsafe fn dispatch_device_irq(entry: &SlotEntry)
     unsafe { dispatch(&Hardware, gate(cpu), entry, route_of, &signal_one) };
 }
 
+/// The controls of a delivery the CPU makes for an interrupt it lost
+/// ([`redeliver`]): [`Hardware`]'s, but for the acknowledgement. The CPU has no
+/// interrupt in service, so an acknowledgement through it would reach no
+/// controller, and the line's own is given to its controller instead.
+#[cfg(not(test))]
+struct LostDelivery;
+
+#[cfg(not(test))]
+impl Controls for LostDelivery
+{
+    fn mask(&self, irq: u32)
+    {
+        Hardware.mask(irq);
+    }
+
+    fn acknowledge(&self, line: Option<u32>)
+    {
+        // A message target has no controller entry that keeps its delivery.
+        if let Some(irq) = line
+        {
+            crate::arch::current::interrupts::acknowledge_lost(irq);
+        }
+    }
+
+    fn unmask(&self, irq: u32)
+    {
+        Hardware.unmask(irq);
+    }
+
+    unsafe fn unroute(&self, irq: u32, target: Target)
+    {
+        // SAFETY: the caller's contract is the callee's.
+        unsafe { Hardware.unroute(irq, target) };
+    }
+
+    fn wait_out(&self, cpu: u32)
+    {
+        Hardware.wait_out(cpu);
+    }
+}
+
+/// Deliver once, through each occupied slot of `row`, what its interrupt would
+/// have: called by a CPU that starts after a stop (`cpu_stop`), whose controller
+/// lost every interrupt raised for it since it halted. A line is masked until its
+/// receivers acknowledge it, as at any delivery, and a delivery of it that the
+/// CPU accepted and never served is ended at the line's controller
+/// ([`LostDelivery`]), which would otherwise forward nothing more of the line.
+/// A receiver can be signalled with nothing raised, which the interrupt contract
+/// allows (docs/device-management.md § Interrupt Delivery).
+///
+/// # Safety
+/// `row` holds the executing CPU's slots; the CPU serves no interrupt, holds no
+/// lock and cannot migrate.
+#[cfg(not(test))]
+pub unsafe fn redeliver(row: &[SlotEntry])
+{
+    let gate = gate(crate::arch::current::cpu::current_cpu() as usize);
+    // SAFETY: as for dispatch_device_irq's.
+    let signal_one = |notification| unsafe { signal(notification) };
+    for entry in row.iter().filter(|entry| !entry.is_free())
+    {
+        // SAFETY: ring 0 / S-mode; restored below. One section for each slot, so
+        // a full row does not hold the tick off.
+        let saved = unsafe { crate::arch::current::cpu::save_and_disable_interrupts() };
+        // SAFETY: interrupts are disabled; this is the executing CPU's gate and
+        // `entry` a slot of its row (contract), and `route_of` is
+        // dispatch_device_irq's.
+        unsafe { dispatch(&LostDelivery, gate, entry, route_of, &signal_one) };
+        // SAFETY: `saved` is this CPU's, from the save above.
+        unsafe { crate::arch::current::cpu::restore_interrupts(saved) };
+    }
+}
+
 /// One delivery through `entry` under `gate` ([`deliver`]), acknowledged at the
 /// controller through `controls`:
 /// 1. A wired line, whose entry `route_of` returns ([`deliver_line`]): mark
@@ -2055,7 +2133,7 @@ unsafe fn dispatch<'r>(
         let on_line = |irq| {
             let mut mask_and_acknowledge = || {
                 controls.mask(irq);
-                controls.acknowledge(irq);
+                controls.acknowledge(Some(irq));
                 acknowledged = true;
             };
             match route_of(irq)
@@ -2076,9 +2154,7 @@ unsafe fn dispatch<'r>(
     }
     if !acknowledged
     {
-        // A message target or a free slot names no line; the controllers'
-        // acknowledgement ignores the id.
-        controls.acknowledge(0);
+        controls.acknowledge(None);
     }
 }
 
@@ -2792,7 +2868,7 @@ mod tests
             self.masked.store(true, Ordering::SeqCst);
         }
 
-        fn acknowledge(&self, _irq: u32)
+        fn acknowledge(&self, _line: Option<u32>)
         {
             unreachable!("the tests on a stand deliver without a dispatch");
         }
@@ -2832,7 +2908,8 @@ mod tests
     enum Step
     {
         Mask,
-        Acknowledge,
+        /// The acknowledgement, of the line it names.
+        Acknowledge(Option<u32>),
         /// The signal of [`note`]`(n)`.
         Signal(usize),
     }
@@ -2891,9 +2968,9 @@ mod tests
             unreachable!("a dispatch never waits out a delivery");
         }
 
-        fn acknowledge(&self, _irq: u32)
+        fn acknowledge(&self, line: Option<u32>)
         {
-            self.push(Step::Acknowledge);
+            self.push(Step::Acknowledge(line));
         }
     }
 
@@ -2951,7 +3028,7 @@ mod tests
             steps,
             [
                 Step::Mask,
-                Step::Acknowledge,
+                Step::Acknowledge(Some(LINE)),
                 Step::Signal(2),
                 Step::Signal(1)
             ]
@@ -2967,20 +3044,22 @@ mod tests
             Some(&empty),
             Some(&DeliveryGate::new()),
         );
-        assert_eq!(steps, [Step::Mask, Step::Acknowledge]);
+        assert_eq!(steps, [Step::Mask, Step::Acknowledge(Some(LINE))]);
         let steps = dispatch_through(
             &Recorder::new(),
             Slot::Line(LINE),
             None,
             Some(&DeliveryGate::new()),
         );
-        assert_eq!(steps, [Step::Mask, Step::Acknowledge]);
+        assert_eq!(steps, [Step::Mask, Step::Acknowledge(Some(LINE))]);
     }
 
     // Defect caught: a delivery that names no line (a bound message target, a
     // free or unbound slot, or a CPU with no gate) left unacknowledged, which
     // keeps the x86-64 local APIC's vector in service, or acknowledged twice;
-    // or a message target acknowledged before its signal.
+    // a message target acknowledged before its signal; or an acknowledgement
+    // that names a line, which a CPU that delivers what it lost over a stop
+    // would release at the line's I/O APIC pin.
     #[test]
     fn a_delivery_with_no_line_is_acknowledged_once_after_its_signal()
     {
@@ -2989,15 +3068,15 @@ mod tests
         bind_message(&entry, &binding, note(3));
         let bound = entry.load();
         let steps = dispatch_through(&Recorder::new(), bound, None, Some(&DeliveryGate::new()));
-        assert_eq!(steps, [Step::Signal(3), Step::Acknowledge]);
+        assert_eq!(steps, [Step::Signal(3), Step::Acknowledge(None)]);
 
         for slot in [Slot::Free, Slot::Unbound]
         {
             let steps = dispatch_through(&Recorder::new(), slot, None, Some(&DeliveryGate::new()));
-            assert_eq!(steps, [Step::Acknowledge]);
+            assert_eq!(steps, [Step::Acknowledge(None)]);
         }
         let steps = dispatch_through(&Recorder::new(), Slot::Line(LINE), None, None);
-        assert_eq!(steps, [Step::Acknowledge]);
+        assert_eq!(steps, [Step::Acknowledge(None)]);
     }
 
     // Defect caught: an unbind returning while a delivery on the line's CPU

@@ -1105,9 +1105,16 @@ pub fn current_cpu() -> u32
     }
     #[cfg(test)]
     {
-        0
+        crate::host::arch::current_cpu()
     }
 }
+
+// The host tests' machine stands in for these.
+#[cfg(test)]
+pub use crate::host::arch::{
+    read_percpu_ptr, read_percpu_u32, restore_interrupts, save_and_disable_interrupts,
+    set_kernel_trap_stack,
+};
 
 /// Read the 32-bit word at byte `OFFSET` of this CPU's `PerCpuData` with
 /// one GS-relative load. Not `pure`: each call loads again, since other CPUs

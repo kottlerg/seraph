@@ -20,7 +20,7 @@
 //! (`ThreadIopb`, `IOPB_PARTS` page-sized parts), all taken from the pool of
 //! the bound thread's own `CSpace` ([`TABLE_PAGES`]). The table never outlives
 //! that pool: the thread's dealloc returns it, and if the `CSpace` dies first
-//! its teardown does ([`free_tables_bound_to`]), each under the thread's
+//! its teardown does ([`free_tables_batch`]), each under the thread's
 //! `sched_lock`. The bitmap sits at offset 0,
 //! so the TCB's `iopb` pointer is the bitmap the context switch loads. Every
 //! change of the bitmap's bytes gives it a new generation ([`next_generation`]),
@@ -292,8 +292,8 @@ impl IoPortBindings
 /// `object` from every live thread, then make every CPU reload its I/O
 /// permission bitmap before its next port access.
 ///
-/// Called from the `IoPort` arm of `dealloc_object` before the object's bytes
-/// are freed. A bind through the object holds a syscall pin on it, so no bind
+/// Called by the teardown of an `IoPort` object before the object's bytes are
+/// freed. A bind through the object holds a syscall pin on it, so no bind
 /// can record it once this runs.
 ///
 /// The registry walk holds its lock for one batch at a time and opens an
@@ -356,29 +356,36 @@ pub unsafe fn withdraw_everywhere(object: usize)
 /// whose threads hold no table costs one read of its count
 /// (`CSpaceKernelObject::holds_port_tables`), and no walk. Each table
 /// is detached and freed under its thread's `sched_lock`, the lock a bind
-/// installs it and the Thread arm of `dealloc_object` frees it under, so no
+/// installs it and the teardown of a `Thread` frees it under, so no
 /// table of these threads is freed into the pool after this returns.
 ///
-/// The registry walk holds its lock for one batch at a time and opens an
-/// interrupt window between batches (`sched::thread_registry::for_each`). A
+/// A call takes the registry walk on by one batch
+/// (`sched::thread_registry::walk_batch`) and returns whether it has ended. A
 /// thread registered after the walk began, which it may miss, is bound to
 /// another `CSpace`: a thread is registered only while its creation pins
 /// the `CSpace` it binds, and this one's last reference is gone.
 ///
 /// # Safety
 /// `funder` is the wrapper of a dying `CSpace`, not yet dropped, whose bound
-/// threads are all stopped (`Exited`), so none binds again; no lock is held,
-/// and interrupts may be taken.
+/// threads are all stopped (`Exited`), so none binds again; no lock is held.
+/// `walk` is as `sched::thread_registry::walk_batch` requires, and is not used
+/// for anything else until this has returned `true`.
 #[cfg(not(test))]
-pub unsafe fn free_tables_bound_to(funder: &crate::cap::object::CSpaceKernelObject)
+pub unsafe fn free_tables_batch(
+    funder: &crate::cap::object::CSpaceKernelObject,
+    walk: *mut crate::sched::thread_registry::Walk,
+) -> bool
 {
-    if !crate::arch::current::HAS_IO_PORTS || !funder.holds_port_tables()
+    // A walk under way goes on to its end, which detaches it.
+    // SAFETY: the walk is the caller's (contract).
+    let begun = unsafe { (*walk).has_begun() };
+    if !begun && (!crate::arch::current::HAS_IO_PORTS || !funder.holds_port_tables())
     {
-        return;
+        return true;
     }
     let cspace = funder.cspace;
     let free_bound_table = |tcb: *mut crate::sched::thread::ThreadControlBlock| {
-        // SAFETY: `for_each` passes a registered TCB, which cannot be freed
+        // SAFETY: `walk_batch` passes a registered TCB, which cannot be freed
         // while the visit runs.
         if !core::ptr::eq(unsafe { (*tcb).cspace }, cspace)
         {
@@ -391,7 +398,7 @@ pub unsafe fn free_tables_bound_to(funder: &crate::cap::object::CSpaceKernelObje
         // SAFETY: `tcb` is live; its sched_lock, held, owns `iopb`.
         let table = unsafe { (*tcb).iopb.cast::<IoPortBindings>() };
         // SAFETY: as above; the table is detached under the lock a bind
-        // installs it and the Thread arm of dealloc_object frees it under.
+        // installs it and the teardown of a Thread frees it under.
         unsafe { (*tcb).iopb = core::ptr::null_mut() };
         if !table.is_null()
         {
@@ -407,11 +414,12 @@ pub unsafe fn free_tables_bound_to(funder: &crate::cap::object::CSpaceKernelObje
     };
     // SAFETY: the closure takes only each thread's sched_lock, ordered after
     // the registry lock, and the pool lock inside it; it waits on no other CPU.
-    unsafe { crate::sched::thread_registry::for_each(free_bound_table) };
+    let ended = unsafe { crate::sched::thread_registry::walk_batch(walk, free_bound_table) };
     debug_assert!(
-        !funder.holds_port_tables(),
-        "free_tables_bound_to: a table is out of the pool with no bound thread holding it"
+        !ended || !funder.holds_port_tables(),
+        "free_tables_batch: a table is out of the pool with no bound thread holding it"
     );
+    ended
 }
 
 #[cfg(test)]

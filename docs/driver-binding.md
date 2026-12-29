@@ -227,6 +227,7 @@ describes, and a signature over the binary would cover its declaration with it.
 | Physical access | Whether the driver programs hardware with physical addresses: it is then created `CREATE_PHYS_ACCESS` ([device-management.md](device-management.md#physical-addresses) § Physical Addresses). Accepted only for an IOMMU record (§ Declaration Bounds) |
 | Withdrawal reset | How devmgr stops the device when it withdraws the driver: the VirtIO `device_status` reset, a PCI Express Function Level Reset, or none, beside the interrupt disable every PCI function gets (§ Binding). The VirtIO reset also makes the driver one of the VirtIO register layout and states whether its device type has a device-specific configuration region, which the layout then includes ([services/devmgr/docs/pci-enumeration.md](../services/devmgr/docs/pci-enumeration.md) § Per-Device Capability Creation) |
 | Reserve | Not a field: a declaration of the `block` device class has its driver created `CREATE_RESERVE`, inside memmgr's system reserve, since it is the storage path swapd calls to end a pressure episode; so is the IOMMU driver. procmgr honours the flag because devmgr's own node is a reserve node. The grant follows the declared class, from either source (§ Declaration Bounds) |
+| Kept | Whether the driver is kept through a system sleep, answering `SUSPEND` and `RESUME` on a control endpoint, where devmgr withdraws any other driver and starts it again ([power-management.md](power-management.md) § Devices). Absent means it is not kept. Accepted only for the classes `block`, `rtc` and `hwrng` (§ Declaration Bounds) |
 | Priority tier | Boot (`sched_policy::BOOT_DRIVER_PRIORITY`) or auxiliary (`AUX_DRIVER_PRIORITY`) |
 
 A declaration names standards only: the withdrawal reset and the interrupt kind are methods
@@ -318,6 +319,10 @@ device and the system's policy give it, whoever signed it:
   A width without DMA, outside 12 to 64 bits, or repeated rejects the declaration whole. A
   confined device's IOVA space starts at 1 MiB, so devmgr refuses to confine, and so to bind,
   a device whose width leaves it no IOVA there (20 bits or fewer).
+- **Kept.** A kept driver is not withdrawn for a sleep, so it can refuse the sleep and holds its
+  device through it. Only the drivers that cannot be started again may be: those of the `block`,
+  `rtc` and `hwrng` classes (`driver_binding::decl::KEPT_CLASSES`). A declaration of another class,
+  or of none, that asks for it is rejected whole.
 - **Form.** Every field has a fixed bound (the match entries, the name's length, the vector
   count). A declaration that exceeds one, carries an unknown field kind, or fails to decode is
   rejected whole and logged. devmgr's reads of a candidate binary are bounded too, and lie
@@ -359,13 +364,13 @@ driver's death among them, returns nothing: the record stays, and no pass binds 
 same function once its driver is withdrawn.
 
 The IOMMU driver is matched by its family key against the IOMMU record (the declaration's
-`IommuFamily` match against `dmar` on x86-64 or `rimt` on riscv64), so one driver process
-serves every unit of its family. Its resource list is one group per unit (§ Binding): the
-unit's round, carrying its PCI segment, its scope, its anchor (one `Memory` cap) and whether
-the instance adopts the unit (a restart), then the unit's register `Mmio` range,
-and its fault interrupt when devmgr gives it one. Its binding keeps what
-[device-management.md](device-management.md#iommu-discovery-and-programming) § IOMMU Discovery
-and Programming specifies:
+`IommuFamily` match against `dmar` on x86-64 or `rimt` on riscv64), so one driver process serves
+every unit of its family. Its resource list is one group per unit (§ Binding): the unit's round,
+carrying its PCI segment, its scope, its anchor (one `Memory` cap) and how the instance starts the
+unit (at boot, adopting it at a restart, or rebuilding it after a sleep), then the unit's register
+`Mmio` range, and its fault interrupt when devmgr gives it one. Its binding keeps what
+[device-management.md](device-management.md#iommu-discovery-and-programming) § IOMMU Discovery and
+Programming specifies:
 
 - it is bound in a pass and settle batch of its own, before the boot pass over every other
   boot-module driver;
@@ -414,13 +419,12 @@ at `BIND_DRIVERS`, and for a hot-added device:
    verified when devmgr read its declaration, which procmgr verifies again. Only the IOMMU pass
    and the boot pass start a driver from a boot module ([boot-media.md](boot-media.md)
    § Bootstrap-Only Boot Copies).
-5. Deliver the capabilities over the bootstrap protocol as a self-describing resource list:
-   each capability with its resource kind and its fields, then the service endpoint, the
-   devmgr query capability, and the DMA capability. One delivery shape serves every driver.
-   The IOMMU record's list also carries one unit round before each unit's resources, carrying
-   the unit's segment, scope, anchor and adopt flag; a driver bound to any other record refuses a
-   list that
-   carries one (`driver_binding::resources`).
+5. Deliver the capabilities over the bootstrap protocol as a self-describing resource list: each
+   capability with its resource kind and its fields, then the service endpoint, the devmgr query
+   capability, the DMA capability, and, for a kept driver, the receive side of its control endpoint.
+   One delivery shape serves every driver. The IOMMU record's list also carries one unit round
+   before each unit's resources, carrying the unit's segment, scope, anchor and how to start it; a
+   driver bound to any other record refuses a list that carries one (`driver_binding::resources`).
 6. Record the driver in the pass's settle batch; the settle, the serving of ready drivers, and
    the withdrawal of the rest are unchanged
    ([responsibilities.md](../services/devmgr/docs/responsibilities.md#responsibilities)

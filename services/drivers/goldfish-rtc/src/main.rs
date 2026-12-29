@@ -16,10 +16,12 @@
 //! ([`rtc_labels::RTC_GET_EPOCH_TIME`]).
 
 use driver_binding::resources::{self, PlatformDelivery, Resource};
+use driver_power::{Control, Gate, Refuses};
 use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, rtc_errors, rtc_labels};
 use std::os::seraph::{reserve_pages, startup_info};
+use std::sync::Arc;
 use syscall_abi::PAGE_SIZE;
 
 // ── Register offsets (Goldfish RTC) ────────────────────────────────────────
@@ -42,6 +44,7 @@ driver_binding::driver_declaration!(driver_binding::decl::Declaration {
     phys_access: false,
     reset: driver_binding::decl::Reset::None,
     tier: driver_binding::decl::Tier::Auxiliary,
+    kept: true,
 });
 
 // ── Bootstrap ──────────────────────────────────────────────────────────────
@@ -101,7 +104,9 @@ fn epoch_reply(base_va: u64) -> IpcMessage
         .build()
 }
 
-fn service_loop(service_ep: u64, ipc_buf: *mut u64, base_va: u64) -> !
+/// Serve the class. A read passes `clock`, the gate of the register page, so
+/// none reaches the device while the system sleeps.
+fn service_loop(service_ep: u64, ipc_buf: *mut u64, clock: &Gate<u64>) -> !
 {
     std::os::seraph::log!("ready");
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
@@ -123,7 +128,7 @@ fn service_loop(service_ep: u64, ipc_buf: *mut u64, base_va: u64) -> !
         {
             Ok(admitted) => match admitted.op()
             {
-                rtc_labels::Op::GetEpochTime => epoch_reply(base_va),
+                rtc_labels::Op::GetEpochTime => clock.pass(|&mut base_va| epoch_reply(base_va)),
             },
             Err(refused) => refused.reply(),
         });
@@ -176,11 +181,19 @@ fn main() -> !
         syscall::thread_exit();
     }
 
+    let clock = Arc::new(Gate::new(base_va));
+    let control = Control::new(Arc::clone(&clock), Refuses);
+    if let Err(e) = driver_power::start(device.endpoints.control, control)
+    {
+        std::os::seraph::log!(error: "power thread not started, {e}");
+        syscall::thread_exit();
+    }
+
     // SAFETY: ipc_buf is the registered IPC buffer page.
     if let Err(e) = unsafe { ipc::report_driver_ready(device.endpoints.devmgr_query, ipc_buf) }
     {
         std::os::seraph::log!(error: "DRIVER_READY failed, {e}");
         syscall::thread_exit();
     }
-    service_loop(device.endpoints.service, ipc_buf, base_va);
+    service_loop(device.endpoints.service, ipc_buf, &clock);
 }

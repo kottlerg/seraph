@@ -5,7 +5,7 @@
 
 //! Kernel-internal intermediate page-table frame pool.
 //!
-//! Backs the kernel-direct `map_user_page` PT-growth path
+//! Backs the page-table growth of the kernel's own user maps
 //! ([`crate::mm::address_space::AddressSpace::map_page`]). Only the Phase-9
 //! bootstrap maps of init's or ktest's boot address space draw from this
 //! pool (no map syscall does); see `core/kernel/docs/memory-internals.md`
@@ -31,6 +31,7 @@
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::mm::PAGE_SIZE;
+use crate::mm::page_table::{Reach, TableFrames};
 use crate::mm::paging::phys_to_virt;
 
 /// Head of the free list, or 0 when empty.
@@ -87,7 +88,7 @@ fn release()
 ///
 /// MUST run during Phase 7, from `drain_and_install_seed` before the user-cap
 /// drain (so the frames come from the pristine buddy) and before any
-/// `map_user_page` consumer fires (the first is Phase 9's init segment
+/// consumer draws from it (the first is Phase 9's init segment
 /// mapping). Fewer pages than requested may be installed if the buddy
 /// is genuinely exhausted; the caller diagnoses via `remaining_pages()`.
 ///
@@ -121,7 +122,7 @@ pub(crate) unsafe fn init(seed_pages: usize)
 /// Pop one 4 KiB frame from the pool and return its zero-filled PA.
 ///
 /// Returns `None` if the pool is exhausted. Callers should propagate
-/// upward (`map_user_page` returns `Err(())`, surfacing as
+/// upward (`AddressSpace::map_page` returns `Err(())`, surfacing as
 /// `SyscallError::OutOfMemory` or `fatal()` in the boot bootstrap path).
 #[cfg(not(test))]
 #[track_caller]
@@ -190,4 +191,43 @@ pub(crate) fn alloc_pt_page() -> Option<u64>
 pub(crate) fn remaining_pages() -> usize
 {
     0
+}
+
+/// The pool as the source of a user tree's table frames. A table it funds
+/// carries no pooled mark, so none is freed, no window under one is promoted,
+/// and nothing is kept for a demotion.
+pub(crate) struct KernelPtPool;
+
+impl Reach for KernelPtPool
+{
+    #[inline]
+    fn virt(phys: u64) -> u64
+    {
+        phys_to_virt(phys)
+    }
+}
+
+impl TableFrames for KernelPtPool
+{
+    const POOLED: bool = false;
+
+    unsafe fn alloc(&self) -> Option<u64>
+    {
+        alloc_pt_page()
+    }
+
+    unsafe fn free(&self, _phys: u64)
+    {
+        debug_assert!(false, "the kernel pool takes no frame back");
+    }
+
+    unsafe fn keep_for_demotion(&self, _phys: u64)
+    {
+        debug_assert!(false, "a table of the kernel pool is never promoted");
+    }
+
+    unsafe fn take_kept(&self) -> Option<u64>
+    {
+        None
+    }
 }

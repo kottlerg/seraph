@@ -204,16 +204,16 @@ profile to the authority its processes receive, stay in sessiond and out of ever
     two interfaces seeded one name share one quota;
   - several threads receive on a wait set, and an interface's requests that wait on another process
     are served one at a time a badge and two in all, one of them kept for the console, the others
-    refused `BUSY` and sent again, so a thread is always free for `END_SESSIONS`, for deaths and
-    for interfaces' ends
+    refused `BUSY` and sent again, so a thread is always free for deaths and for interfaces' ends
     ([services/sessiond/README.md](../services/sessiond/README.md) § Service threads); the view
-    services' rounds are answered at once by a
-    thread of their own, never by one that blocks on the view service it serves; a client's
-    resolve of a server's endpoint is answered by a thread of its own too, so it delays no open
-    and no stop;
+    services' rounds are answered at once by a thread of their own, never by one that blocks on the
+    view service it serves; a client's resolve of a server's endpoint is answered by a thread of its
+    own too, so it delays no open and no stop;
   - oomd's list and stop arrive on a stop endpoint apart from sessiond's service endpoint, received
-    by one thread that waits on nothing but sessiond's own tables, so a slow request never delays
-    an oomd stop; sessiond forwards no request and parses nothing on that path;
+    by one thread that waits on nothing but sessiond's own tables, so a slow request never delays an
+    oomd stop; sessiond forwards no request and parses nothing on that path; pwrmgr's `END_SESSIONS`
+    and `RESUME_SESSIONS` likewise arrive on a shutdown endpoint, received by one thread, so no
+    number of waiting requests delays a shutdown;
   - it decodes its image inputs (profiles, image policy, image grants) under the parser rule, and
     no machine input: a provisioning statement reaches it only as the configuration reader's
     fixed-form records (§ The configuration reader).
@@ -448,11 +448,11 @@ which ends on the reader's observed end, refuses the statement.
 
 **The services-layer hook.** Under the services-layer hold, `READ_STATEMENT` on sessiond's service
 endpoint makes one read on request, and only then: sessiond refuses it `INVALID_ARGUMENT` in any
-other image. Its mode word chooses a plain read, one with sessiond's crash fixture in the reader's
-place, or one judged as image policy admitting no statement; the reply carries the `sequence`, the
-profiles taken and refused and whether the read applied, or the cause of the refusal. sessiond runs
-the read on a thread of its own, since the read receives on its rounds endpoint and the service
-thread holds the hook's pending reply.
+other image. Its mode word chooses a plain read, one with sessiond's crash fixture or a fixture that
+hangs in the reader's place, or one judged as image policy admitting no statement; the reply carries
+the `sequence`, the profiles taken and refused and whether the read applied, or the cause of the
+refusal. sessiond runs the read on a thread of its own, since the read receives on its rounds
+endpoint and the service thread holds the hook's pending reply.
 
 The statement's machine grants, files `grants/<profile>.grants`, are not the reader's: the view
 service of each session that opens the statement reads its profile's through the verified-index
@@ -501,8 +501,9 @@ it wants one; the terminal does.
   when vfsd refuses an owner's root for want of the mount ([Filesystem Layout](filesystem-layout.md)
   § Owners).
 - **Shutdown.** Before logd's flush on pwrmgr's shutdown, reboot and power button, pwrmgr asks
-  sessiond to end every session (`END_SESSIONS`, through the `sessiond.shutdown` seed, which only
-  pwrmgr's recipe names) and waits for the answer at most `SHUTDOWN_GRACE_CEILING_MS`
+  sessiond to end every session (`END_SESSIONS`, through the `sessiond.shutdown` seed, which of the
+  default image's recipes only pwrmgr's names, on an endpoint of its own, so no operator request is
+  ahead of it) and waits for the answer at most `SHUTDOWN_GRACE_CEILING_MS`
   ([services/pwrmgr/README.md](../services/pwrmgr/README.md)). From then on sessiond opens no
   session, until pwrmgr finds that the power-off or reset returned and the machine runs on and asks
   it to open sessions again (`RESUME_SESSIONS`). It posts the terminate code to every session and

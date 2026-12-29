@@ -41,6 +41,8 @@ pub mod thread;
 pub mod thread_registry;
 pub mod thread_slot;
 pub mod turn;
+#[cfg(test)]
+mod wait_protocol;
 
 #[cfg(not(test))]
 use core::mem::MaybeUninit;
@@ -52,6 +54,7 @@ use crate::arch::current::context::new_state;
 use crate::arch::current::cpu::halt_until_interrupt;
 use crate::mm::paging::phys_to_virt;
 use crate::mm::{BuddyAllocator, PAGE_SIZE};
+use crate::sync::{Booted, booted};
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -165,9 +168,8 @@ pub const INIT_PRIORITY: u8 = 30;
 /// Every CPU reaches each `PerCpuScheduler` through a shared reference
 /// ([`scheduler_for`]); its run queues are serialised by the scheduler's
 /// `lock`, and its other fields are atomic.
-#[cfg(not(test))]
-static SCHEDULERS_PTR: core::sync::atomic::AtomicPtr<PerCpuScheduler> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static SCHEDULERS_PTR: Booted<core::sync::atomic::AtomicPtr<PerCpuScheduler>> =
+    booted(core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()));
 
 /// Base pointer for the `[MaybeUninit<ThreadControlBlock>; cpu_count]`
 /// array allocated in [`init_per_cpu_storage`]. Slot `cpu_id` is the idle
@@ -192,7 +194,6 @@ static IDLE_STACK_TOPS_PTR: core::sync::atomic::AtomicPtr<u64> =
 /// # Safety
 /// `cpu < CPU_COUNT`, and [`init_per_cpu_storage`] has run (the allocation it
 /// publishes covers `CPU_COUNT` slots).
-#[cfg(not(test))]
 #[inline]
 unsafe fn scheduler_ptr(cpu: usize) -> *mut PerCpuScheduler
 {
@@ -212,9 +213,8 @@ unsafe fn scheduler_ptr(cpu: usize) -> *mut PerCpuScheduler
 /// of its own, one cache line per CPU, keeps each word alone in its line and
 /// leaves `PerCpuScheduler`'s size, the stride of every `scheduler_for`, as it
 /// is.
-#[cfg(not(test))]
-static IDLE_WAKES_PTR: core::sync::atomic::AtomicPtr<idle_wake::IdleWake> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static IDLE_WAKES_PTR: Booted<core::sync::atomic::AtomicPtr<idle_wake::IdleWake>> =
+    booted(core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()));
 
 /// The idle-CPU set (`idle_cpus`): the [`idle_cpus::IdleCpus`] view, then, from
 /// [`IDLE_CPU_WORDS_OFFSET`], its words, one bit per CPU of this boot, so the
@@ -252,7 +252,6 @@ fn idle_cpu_set() -> &'static idle_cpus::IdleCpus
 /// # Safety
 /// As [`scheduler_ptr`]: `cpu < CPU_COUNT`, and [`init_per_cpu_storage`] has
 /// run.
-#[cfg(not(test))]
 #[inline]
 unsafe fn idle_wake_for(cpu: usize) -> &'static idle_wake::IdleWake
 {
@@ -401,7 +400,12 @@ pub unsafe fn cpu_shadow_pages(cpu: usize) -> u64
 
 /// Number of CPUs, published once during boot by `init_storage` (Phase 4) and read lock-free
 /// by the scheduler, the IPI paths, and `SYS_SYSTEM_INFO(CpuCount)`.
-pub static CPU_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub static CPU_COUNT: Booted<core::sync::atomic::AtomicU32> =
+    booted(core::sync::atomic::AtomicU32::new(0));
+
+/// The period of every CPU's scheduler tick, in microseconds.
+#[cfg(not(test))]
+pub const TICK_PERIOD_US: u64 = 1_000;
 
 // ── Softlockup watchdog ──────────────────────────────────────────────────────
 //
@@ -617,7 +621,6 @@ const OWED_WAKE_MAX: usize = 8;
 
 /// `schedule()` context-saved spin: single-shot warning threshold (µs). A
 /// diagnostic threshold; it bounds no capacity.
-#[cfg(not(test))]
 const CS_SPIN_WARN_US: u64 = 100_000;
 
 /// One-shot latch for the `wake_pending` clear tripwires in `schedule()`. The
@@ -625,7 +628,6 @@ const CS_SPIN_WARN_US: u64 = 100_000;
 /// is `commit_blocked_under_local_lock`; a live coalesced wake destroyed at
 /// either site is the #375 lost-wake signature, and the tripwire names it
 /// once.
-#[cfg(not(test))]
 static WAKE_PENDING_CLEAR_TRIPPED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
@@ -738,7 +740,7 @@ pub(crate) struct CpuDiag
     /// shows the gate here, turning an opaque `current = Exited` dump into a
     /// named site (#351). The reporting sites are the three
     /// `dealloc_object(Thread)` gates (the first of which
-    /// `stop_threads_bound_to`'s phase-2 spin shares), the
+    /// `stop_bound_batch`'s phase-2 spin shares), the
     /// `dealloc_object(AddressSpace)` root-free gate, the Thread dealloc's
     /// expiry-pin wait ([`expiry_pins_wait`]), the IRQ route drain
     /// (`irq::register`, `irq::unregister`, `irq::free_message`), the
@@ -837,7 +839,7 @@ fn cpu_diag(cpu: usize) -> Option<&'static CpuDiag>
 /// Spin-site code: this CPU is not in any bounded protocol-spin.
 pub const SPIN_SITE_NONE: u32 = 0;
 /// `dealloc_object(Thread)` UAF gate, step 1: spinning until the dying TCB is
-/// no longer `current` on any CPU. Also `stop_threads_bound_to`'s phase-2
+/// no longer `current` on any CPU. Also `stop_bound_batch`'s phase-2
 /// spin, which waits for the same condition over every bound thread.
 pub const SPIN_SITE_DEALLOC_NOT_CURRENT: u32 = 1;
 /// `dealloc_object(Thread)` UAF gate, step 2: spinning until the dying TCB's
@@ -874,6 +876,9 @@ pub const SPIN_SITE_HOLD_SETTLE: u32 = 10;
 /// Address-space release (`sched::hold::release_walk`): spinning between
 /// passes until every thread the hold stopped is settled enough to start.
 pub const SPIN_SITE_RELEASE_SETTLE: u32 = 11;
+/// A continued delete (`cap::object::teardown::resume_delete`): spinning until
+/// the reaper's step of its teardown ends.
+pub const SPIN_SITE_DELETE_RECLAIM: u32 = 12;
 
 /// Record that the current CPU has entered bounded protocol-spin `site`. The
 /// gates that call this run preempt-disabled, so the CPU index is stable across
@@ -912,6 +917,7 @@ fn spin_site_name(site: u32) -> &'static str
         SPIN_SITE_FAULT_REBIND => "fault:rebind",
         SPIN_SITE_HOLD_SETTLE => "hold:settle",
         SPIN_SITE_RELEASE_SETTLE => "release:settle",
+        SPIN_SITE_DELETE_RECLAIM => "delete:reclaim",
         _ => "none",
     }
 }
@@ -1426,8 +1432,10 @@ fn all_idle_tick(
     sweep.stale && now.saturating_sub(*last_idle) >= threshold
 }
 
-/// Whether CPU `cpu` has no work: it runs its idle thread and queues no other
-/// thread ([`run_queue::PerCpuScheduler::has_no_work`]). Lock-free: it reads
+/// Whether CPU `cpu` owes no thread a dispatch: it runs its idle thread and
+/// queues no other thread ([`run_queue::PerCpuScheduler::has_no_work`]), or it is
+/// asked to stop or stopped (`cpu_stop`), when the threads it queues wait for its
+/// start. Lock-free: it reads
 /// the scheduler's atomics with no lock and dereferences no TCB, so a wedged
 /// lock holder cannot stall the BSP tick.
 ///
@@ -1443,7 +1451,8 @@ unsafe fn cpu_has_no_work(cpu: usize) -> bool
     // it, and only its atomics are read.
     let sched_ptr = unsafe { scheduler_ptr(cpu) };
     // SAFETY: as above.
-    unsafe { (*sched_ptr).has_no_work() }
+    let sched = unsafe { &*sched_ptr };
+    sched.has_no_work() || sched.stop_requested()
 }
 
 /// BSP-only: tick the global counter and run the wedge detectors — the
@@ -2717,7 +2726,7 @@ unsafe fn watchdog_read_source(
         {
             let eq = blocked_on.cast::<crate::ipc::event_queue::EventQueueState>();
             // SAFETY: the event queue is live and locked (caller contract).
-            let waiters = unsafe { &(*eq).waiters };
+            let waiters = unsafe { &(*eq).header.waiters };
             // SAFETY: t is a valid TCB and the source lock is held.
             let queued = unsafe { waiters.contains(t) };
             // SAFETY: as for waiters; count is atomic.
@@ -2734,7 +2743,7 @@ unsafe fn watchdog_read_source(
         {
             let sig = blocked_on.cast::<crate::ipc::notification::NotificationState>();
             // SAFETY: the notification is live and locked (caller contract).
-            let waiters = unsafe { &(*sig).waiters };
+            let waiters = unsafe { &(*sig).header.waiters };
             // SAFETY: t is a valid TCB and the source lock is held.
             let queued = unsafe { waiters.contains(t) };
             // SAFETY: as for waiters; bits is atomic.
@@ -2753,7 +2762,7 @@ unsafe fn watchdog_read_source(
             // SAFETY: the endpoint is live and locked (caller contract).
             let state = unsafe { &*ep };
             // SAFETY: as for state; its lock serialises the queues.
-            let send_head = head_tid(unsafe { state.send.head() });
+            let send_head = head_tid(unsafe { state.header.waiters.head() });
             // SAFETY: as for send_head.
             let recv_head = head_tid(unsafe { state.recv.head() });
             SourceSnapshot::Endpoint {
@@ -2765,7 +2774,7 @@ unsafe fn watchdog_read_source(
         {
             let ws = blocked_on.cast::<crate::ipc::wait_set::WaitSetState>();
             // SAFETY: the wait set is live and locked (caller contract).
-            let waiters = unsafe { &(*ws).waiters };
+            let waiters = unsafe { &(*ws).header.waiters };
             // SAFETY: t is a valid TCB and the source lock is held.
             let queued = unsafe { waiters.contains(t) };
             SourceSnapshot::WaitSet { queued }
@@ -2797,7 +2806,6 @@ pub static BOOT_TRANSIENT_ACTIVE: core::sync::atomic::AtomicBool =
 /// this list's lock (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep
 /// List Invariants). One cache-line-aligned element of the [`SLEEP_LISTS_SLAB`]
 /// per CPU.
-#[cfg(not(test))]
 #[repr(align(64))]
 pub(crate) struct SleepList
 {
@@ -2838,10 +2846,8 @@ pub(crate) struct SleepList
 
 // SAFETY: `heap` is reached only under `lock`; `batch` and `carry` only by
 // the owning CPU's non-reentrant timer path; the other fields are atomic.
-#[cfg(not(test))]
 unsafe impl Sync for SleepList {}
 
-#[cfg(not(test))]
 impl SleepList
 {
     /// An empty list.
@@ -2892,16 +2898,14 @@ const _: () = assert!(
 
 /// Base pointer for the `[SleepList; cpu_count]` array allocated in
 /// [`init_per_cpu_storage`].
-#[cfg(not(test))]
-static SLEEP_LISTS_PTR: core::sync::atomic::AtomicPtr<SleepList> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static SLEEP_LISTS_PTR: Booted<core::sync::atomic::AtomicPtr<SleepList>> =
+    booted(core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()));
 
 /// CPU `cpu`'s sleep list.
 ///
 /// # Safety
 /// As [`scheduler_ptr`]: `cpu < CPU_COUNT`, and [`init_per_cpu_storage`] has
 /// run.
-#[cfg(not(test))]
 #[inline]
 unsafe fn sleep_list_for(cpu: usize) -> &'static SleepList
 {
@@ -2930,7 +2934,6 @@ unsafe fn sleep_list_for(cpu: usize) -> &'static SleepList
 /// `tcb` is live, has armed a park, and its current park's `sleep_cpu` store is
 /// visible to the caller (the parker itself, or a caller ordered after the
 /// park's commit or publish, as every claimer of the park is).
-#[cfg(not(test))]
 unsafe fn home_list(tcb: *mut ThreadControlBlock) -> &'static SleepList
 {
     // SAFETY: tcb is live (contract); sleep_cpu is atomic.
@@ -2948,7 +2951,6 @@ unsafe fn home_list(tcb: *mut ThreadControlBlock) -> &'static SleepList
 ///
 /// # Safety
 /// `node` must be the `sleep_node` field of a live TCB.
-#[cfg(not(test))]
 unsafe fn tcb_of_sleep_node(node: *mut deadline_heap::DeadlineNode) -> *mut ThreadControlBlock
 {
     // SAFETY: node is the sleep_node field of a TCB (contract), so stepping
@@ -2968,7 +2970,6 @@ unsafe fn tcb_of_sleep_node(node: *mut deadline_heap::DeadlineNode) -> *mut Thre
 /// many are carried. Entries past the batch stay listed, due, and leave at the
 /// next ticks, so a due wake waits one tick per batch ahead of it in deadline
 /// order; carried expiries take no part of the batch.
-#[cfg(not(test))]
 const SLEEP_WAKE_BATCH: usize = 64;
 
 /// Most try-locks of a timed park's source the timer's expiry of that park
@@ -2979,13 +2980,12 @@ const SLEEP_WAKE_BATCH: usize = 64;
 /// and retried at a later tick, and each tick waits in the ticket queue for
 /// one carried expiry only, the one carried longest ([`retry_carried`];
 /// core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants).
-#[cfg(not(test))]
-pub(crate) const TIMER_SOURCE_TRIES: u32 = 8;
+/// Two in the host tests, whose exploration runs every number of them.
+pub(crate) const TIMER_SOURCE_TRIES: u32 = if cfg!(test) { 2 } else { 8 };
 
 /// One popped sleep-list entry, as the timer pop snapshotted it under its
 /// list's lock. The expiry dispatches off this snapshot, never the
 /// thread's live binding, which may have changed since the pop.
-#[cfg(not(test))]
 #[derive(Clone, Copy)]
 struct SleepExpiry
 {
@@ -3000,7 +3000,6 @@ struct SleepExpiry
     park_seq: u32,
 }
 
-#[cfg(not(test))]
 impl SleepExpiry
 {
     /// No expiry; fills the unused slots of `SleepList::batch`.
@@ -3012,7 +3011,6 @@ impl SleepExpiry
 }
 
 /// Most carried expiries one CPU's tick retries (`SleepList::carry`).
-#[cfg(not(test))]
 const CARRY_RETRIES_PER_TICK: usize = SLEEP_WAKE_BATCH;
 
 /// A thread in a CPU's carry queue, linked through its
@@ -3020,11 +3018,9 @@ const CARRY_RETRIES_PER_TICK: usize = SLEEP_WAKE_BATCH;
 /// thread: a CPU links the thread only after it has claimed the link
 /// ([`sleep_home::CarryJoin::Link`]), and unlinks it before it releases the
 /// claim ([`retry_carried`]).
-#[cfg(not(test))]
 #[derive(Clone, Copy, PartialEq)]
 struct CarriedTcb(*mut ThreadControlBlock);
 
-#[cfg(not(test))]
 impl expiry_carry::CarryLink for CarriedTcb
 {
     const NULL: Self = Self(core::ptr::null_mut());
@@ -3074,7 +3070,6 @@ pub fn sleep_deadline_after_ms(ms: u64) -> u64
 /// # Safety
 /// `tcb` is this CPU's running thread, with no sleep-list entry, before its
 /// park can be claimed.
-#[cfg(not(test))]
 pub unsafe fn arm_sleep_deadline(tcb: *mut ThreadControlBlock, deadline: u64)
 {
     let cpu = crate::arch::current::cpu::current_cpu();
@@ -3105,7 +3100,6 @@ pub unsafe fn arm_sleep_deadline(tcb: *mut ThreadControlBlock, deadline: u64)
 ///
 /// # Safety
 /// `tcb` must point to a live TCB: the running parker's own.
-#[cfg(not(test))]
 pub unsafe fn sleep_list_add(tcb: *mut ThreadControlBlock) -> Result<(), SleepAddError>
 {
     // SAFETY: tcb is the running parker (contract), which stored its
@@ -3172,7 +3166,6 @@ pub unsafe fn sleep_list_add(tcb: *mut ThreadControlBlock) -> Result<(), SleepAd
 /// # Safety
 /// `tcb` must point to a live TCB (kept alive by the caller's lock or claim),
 /// and the caller is ordered after its current park's commit or publish.
-#[cfg(not(test))]
 pub unsafe fn sleep_list_remove(tcb: *mut ThreadControlBlock) -> bool
 {
     // The caller is ordered after the thread's last arm, so this read finds
@@ -3229,7 +3222,6 @@ pub unsafe fn sleep_list_remove(tcb: *mut ThreadControlBlock) -> bool
 /// # Safety
 /// `tcb` must be a valid TCB whose sleep-list entry the caller has removed
 /// (or that has none), and that no path can park again.
-#[cfg(not(test))]
 pub unsafe fn expiry_pins_wait(tcb: *mut ThreadControlBlock)
 {
     // SAFETY: tcb is valid (contract); expiry_pins is atomic.
@@ -3252,7 +3244,7 @@ pub unsafe fn expiry_pins_wait(tcb: *mut ThreadControlBlock)
     spin_site_enter(SPIN_SITE_DEALLOC_EXPIRY_PINS);
     while pins.load(core::sync::atomic::Ordering::Acquire) != 0
     {
-        core::hint::spin_loop();
+        crate::sync::spin_loop();
     }
     spin_site_exit();
     // SAFETY: saved_int from save_and_disable_interrupts above.
@@ -3289,7 +3281,6 @@ pub unsafe fn expiry_pins_wait(tcb: *mut ThreadControlBlock)
 /// park removes its entry under this list's lock, so no other binding can be
 /// popped (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
 /// Invariants).
-#[cfg(not(test))]
 pub fn sleep_check_wakeups(cpu: usize)
 {
     // SAFETY: cpu is the calling CPU, so < CPU_COUNT, and a timer tick runs
@@ -3453,7 +3444,6 @@ pub fn sleep_check_wakeups(cpu: usize)
 /// Runs before the tick's pop, while the tick holds no lock and no claim of a
 /// plain sleeper (`wake_in_flight`), so the waited retry holds nothing another
 /// CPU's holder of that source lock can wait for.
-#[cfg(not(test))]
 fn retry_carried(carry: &mut expiry_carry::CarryQueue<CarriedTcb>)
 {
     let retry = |back: &mut expiry_carry::CarryQueue<CarriedTcb>,
@@ -3525,7 +3515,6 @@ fn retry_carried(carry: &mut expiry_carry::CarryQueue<CarriedTcb>)
 /// is in one park at a time), so its retry could only lose, and the queue
 /// that holds the thread retries the later one
 /// (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants).
-#[cfg(not(test))]
 fn carry_expiry(carry: &mut expiry_carry::CarryQueue<CarriedTcb>, expiry: SleepExpiry)
 {
     let tcb = expiry.tcb;
@@ -3584,7 +3573,6 @@ fn carry_expiry(carry: &mut expiry_carry::CarryQueue<CarriedTcb>, expiry: SleepE
 /// `ExpiryLock::Tries` this returns true, keeping the pin, when it stayed busy for
 /// [`TIMER_SOURCE_TRIES`]; the caller then carries the expiry
 /// ([`carry_expiry`]).
-#[cfg(not(test))]
 fn resolve_expiry(
     SleepExpiry {
         tcb,
@@ -3665,6 +3653,26 @@ fn resolve_expiry(
         }
     }
     false
+}
+
+/// Whether CPU `cpu`'s timer owes an expiry it could not finish, which its next
+/// tick tries again.
+#[cfg(test)]
+pub fn owes_expiry(cpu: usize) -> bool
+{
+    // SAFETY: a host test's world has a list for each of its CPUs.
+    let list = unsafe { sleep_list_for(cpu) };
+    // SAFETY: the host threads of a world take turns, and no tick is inside
+    // the queue while another looks.
+    !unsafe { &*list.carry.get() }.is_empty()
+}
+
+/// Whether no CPU holds the lock of CPU `cpu`'s sleep list.
+#[cfg(test)]
+pub fn sleep_list_is_free(cpu: usize) -> bool
+{
+    // SAFETY: a host test's world has a list for each of its CPUs.
+    unsafe { sleep_list_for(cpu) }.lock.is_free()
 }
 
 /// Allocate a thread ID.
@@ -3911,8 +3919,9 @@ fn idle_thread_entry(_cpu_id: u64) -> !
 
             let cpu = crate::arch::current::cpu::current_cpu() as usize;
             // Not when a wake left this CPU a thread: it runs at once, and
-            // the tick has the duties while it does.
-            let duties = if idle_sched.has_runnable()
+            // the tick has the duties while it does. A CPU asked to stop runs
+            // none, so its passes do them.
+            let duties = if idle_sched.dispatches_thread()
             {
                 IdleDuties::Left
             }
@@ -3954,6 +3963,18 @@ fn idle_thread_entry(_cpu_id: u64) -> !
                 if monitored
                 {
                     wake.end_poll();
+                }
+                // A stop request reads as work, so a loop with none tests for
+                // it at no cost. The CPU stops here, where it holds nothing
+                // another CPU waits for and has done its duties, or on a later
+                // pass.
+                if duties == IdleDuties::Done
+                    && idle_sched.stop_requested()
+                    && !holds_against_stop(cpu)
+                {
+                    // SAFETY: the idle thread, holding no lock, interrupts
+                    // disabled (step 1), with nothing held against the stop.
+                    unsafe { crate::cpu_stop::stop_this_cpu(cpu) };
                 }
                 // SAFETY: paired with the `disable_interrupts` above.
                 unsafe {
@@ -4099,6 +4120,7 @@ fn idle_tcb(cpu: usize, stack_top: u64) -> ThreadControlBlock
             crate::ipc::fault::FAULT_CLASSES],
         fault_outcome: core::sync::atomic::AtomicU8::new(0),
         fault_redirect: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+        owed_delete: crate::cap::hosted::OwedDelete::new(),
         in_fault_delivery: false,
         fault_delivery_class: 0,
         fault_rebound: false,
@@ -4257,6 +4279,28 @@ pub unsafe fn init_storage(cpu_count: u32, allocator: &mut BuddyAllocator)
     crate::cpu_mask::set_boot_cpu_count(cpu_count as usize);
     BOOT_TRANSIENT_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
     init_per_cpu_storage(cpu_count, allocator);
+}
+
+/// The per-CPU storage of a host test's machine of `cpu_count` CPUs: what
+/// [`init_storage`] leaves behind of the parts the wait code reads.
+#[cfg(test)]
+pub fn init_host(cpu_count: u32)
+{
+    use crate::host::slab;
+    use core::sync::atomic::Ordering::{Acquire, Release};
+    CPU_COUNT.store(cpu_count, Release);
+    let count = cpu_count as usize;
+    let schedulers = slab(SCHEDULERS_PTR.load(Acquire), count, PerCpuScheduler::new);
+    SCHEDULERS_PTR.store(schedulers, Release);
+    let wakes = slab(
+        IDLE_WAKES_PTR.load(Acquire),
+        count,
+        idle_wake::IdleWake::new,
+    );
+    IDLE_WAKES_PTR.store(wakes, Release);
+    let lists = slab(SLEEP_LISTS_PTR.load(Acquire), count, SleepList::new);
+    SLEEP_LISTS_PTR.store(lists, Release);
+    crate::percpu::init_host(cpu_count, schedulers);
 }
 
 /// Test stub for `init_storage`.
@@ -4745,16 +4789,107 @@ pub unsafe fn init(_cpu_count: u32) -> u32
 
 // ── AP entry and helpers ──────────────────────────────────────────────────────
 
+/// Ask CPU `cpu` to stop at its idle loop (`cpu_stop`): its running thread
+/// leaves it at its next return to user mode, and the threads it queues wait for
+/// its next start or the request's end ([`end_stop_request`]).
+///
+/// # Safety
+/// `cpu` is an online CPU below `CPU_COUNT` other than this one, and no
+/// scheduler lock is held.
+#[cfg(not(test))]
+pub(crate) unsafe fn request_stop(cpu: usize)
+{
+    // SAFETY: cpu is below CPU_COUNT (contract).
+    let sched = unsafe { scheduler_for(cpu) };
+    // SAFETY: no scheduler lock is held (contract); paired with the unlock.
+    let saved = unsafe { sched.lock.lock_raw() };
+    // SAFETY: the lock is held.
+    unsafe { sched.request_stop() };
+    // SAFETY: paired with the lock_raw above.
+    unsafe { sched.lock.unlock_raw(saved) };
+    // SAFETY: cpu is online (contract).
+    unsafe { wake_idle_cpu(cpu) };
+}
+
+/// End CPU `cpu`'s stop request ([`request_stop`]), before it starts again or
+/// when it did not stop. An idle CPU needs no wake for it: with the request, its
+/// loop does not halt.
+///
+/// # Safety
+/// `cpu` is below `CPU_COUNT`, and no scheduler lock is held.
+#[cfg(not(test))]
+pub(crate) unsafe fn end_stop_request(cpu: usize)
+{
+    // SAFETY: cpu is below CPU_COUNT (contract).
+    let sched = unsafe { scheduler_for(cpu) };
+    // SAFETY: no scheduler lock is held (contract); paired with the unlock.
+    let saved = unsafe { sched.lock.lock_raw() };
+    // SAFETY: the lock is held.
+    unsafe { sched.end_stop_request() };
+    // SAFETY: paired with the lock_raw above.
+    unsafe { sched.lock.unlock_raw(saved) };
+}
+
+/// Whether this CPU, `cpu`, holds something only it gives back: a timer expiry
+/// it carries, whose thread's teardown waits for it and its next ticks end, or a
+/// watchdog dump it is to continue, whose print turn others wait for and the idle
+/// loop's passes end ([`idle_duties`]).
+///
+/// Called by the idle loop with interrupts disabled, which keeps the tick, the
+/// carry queue's one user, out.
+#[cfg(not(test))]
+fn holds_against_stop(cpu: usize) -> bool
+{
+    // SAFETY: cpu is this CPU, below CPU_COUNT, whose idle loop runs after
+    // init_per_cpu_storage.
+    let list = unsafe { sleep_list_for(cpu) };
+    // SAFETY: only this CPU's tick reaches the queue, and interrupts are
+    // disabled (above).
+    let carry = unsafe { &*list.carry.get() };
+    !carry.is_empty() || dump_owed_here(cpu)
+}
+
+/// Take this CPU, `cpu`, which is about to stop, out of what other CPUs and its
+/// own later ticks read of it: no heartbeat to go silent (0 is a CPU that has
+/// not ticked yet), no tick due, and no place in the idle-CPU set.
+///
+/// # Safety
+/// The idle thread of `cpu`, with interrupts disabled and its timer stopped.
+#[cfg(not(test))]
+pub(crate) unsafe fn quiesce_for_stop(cpu: usize)
+{
+    this_cpu_diag()
+        .tick_heartbeat
+        .store(0, core::sync::atomic::Ordering::Relaxed);
+    late_tick::forget_due();
+    // SAFETY: this CPU's per-CPU pointer is installed (its idle thread runs).
+    let sched = unsafe { crate::percpu::current_scheduler() };
+    if sched.leaves_idle_set()
+    {
+        idle_cpu_set().leave(cpu);
+    }
+}
+
+/// Record that this CPU makes progress, for the all-idle softlockup detector: a
+/// caller that keeps it for seconds without a dispatch while every other CPU is
+/// stopped or idle (`cpu_stop`, `ap_start`).
+#[cfg(not(test))]
+pub(crate) fn note_progress()
+{
+    watchdog_mark_non_idle(crate::arch::current::cpu::current_cpu() as usize);
+}
+
 /// Enter the idle loop for an AP (Application Processor).
 ///
 /// Called from `kernel_entry_ap` after per-CPU hardware initialisation is
-/// complete. The AP has an empty run queue at this point; it idles until
+/// complete. At the first start the AP's run queue is empty; after a stop it can
+/// hold threads, which the loop dispatches. It idles until
 /// `enqueue_and_wake` places work on this CPU and wakes it (`wake_idle_cpu`).
 ///
 /// This function never returns.
 ///
 /// # Safety
-/// Must be called exactly once per AP, from the AP being initialised and on
+/// Must be called exactly once in each start, from the AP being started and on
 /// that AP's idle kernel stack, with `cpu_id` its logical index, after
 /// per-CPU GDT, IDT, LAPIC, and SYSCALL have been set up: the idle loop runs
 /// as the idle TCB `sched::init` built for `cpu_id`.
@@ -4799,7 +4934,6 @@ pub unsafe fn idle_stack_top_for(cpu_id: usize) -> u64
 /// # Safety
 /// The caller must ensure `id < CPU_COUNT` (an out-of-range `id` panics) and that `init` has
 /// been called for this CPU.
-#[cfg(not(test))]
 pub unsafe fn scheduler_for(id: usize) -> &'static PerCpuScheduler
 {
     let cpu_count = CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
@@ -4834,7 +4968,6 @@ pub unsafe fn scheduler_for(id: usize) -> &'static PerCpuScheduler
 /// # Safety
 /// `tcb` must be a valid TCB pointer, and the caller must hold no scheduler
 /// lock and not `tcb`'s `sched_lock`.
-#[cfg(not(test))]
 pub unsafe fn commit_exited(tcb: *mut ThreadControlBlock) -> ExitCommit
 {
     // SAFETY: caller contract.
@@ -4877,7 +5010,6 @@ pub enum StartCommit
 /// # Safety
 /// `tcb` must be a valid TCB the caller pins, and the caller must hold no
 /// lock.
-#[cfg(not(test))]
 pub unsafe fn commit_start(tcb: *mut ThreadControlBlock) -> StartCommit
 {
     // SAFETY: tcb valid per contract.
@@ -4951,7 +5083,6 @@ pub unsafe fn commit_start(tcb: *mut ThreadControlBlock) -> StartCommit
 /// syscall before any park, at a syscall's return, or in a trap taken in
 /// user mode. The caller must hold no
 /// `sched_lock` and no scheduler lock.
-#[cfg(not(test))]
 pub unsafe fn exit_current(tcb: *mut ThreadControlBlock, exit_reason: u64) -> ExitCommit
 {
     // The thread stays on this CPU from here to the commit, so the debug check
@@ -5008,7 +5139,6 @@ pub unsafe fn exit_current(tcb: *mut ThreadControlBlock, exit_reason: u64) -> Ex
 /// `tcb` must be a valid TCB pointer the caller keeps allocated. The caller
 /// holds no lock (`cancel_ipc_block`'s contract, and none across the
 /// window), in syscall or dealloc context, where an interrupt window may open.
-#[cfg(not(test))]
 pub unsafe fn commit_cancelling_park(
     tcb: *mut ThreadControlBlock,
     exit_reason: Option<u64>,
@@ -5031,7 +5161,7 @@ pub unsafe fn commit_cancelling_park(
 /// One pass of [`commit_cancelling_park`]: `None` when its commit was
 /// refused because the thread parked again after the pass's snapshot, which
 /// leaves that park for another pass. The object-teardown walk
-/// ([`mark_bound_threads`]) makes its passes this way, under
+/// ([`mark_bound_batch`]) makes its passes this way, under
 /// a registry list lock, where no interrupt window may open, and passes a
 /// thread so refused again on a later walk, once the lock is released.
 ///
@@ -5039,7 +5169,6 @@ pub unsafe fn commit_cancelling_park(
 /// `tcb` must be a valid TCB pointer. The caller MUST NOT hold the target's
 /// `sched_lock`, any per-CPU scheduler lock, or any IPC source lock
 /// (`cancel_ipc_block`'s contract); it MAY hold a registry list lock.
-#[cfg(not(test))]
 pub unsafe fn commit_cancelling_park_once(
     tcb: *mut ThreadControlBlock,
     exit_reason: Option<u64>,
@@ -5364,7 +5493,7 @@ pub unsafe fn with_held_frame<R>(
             unsafe { crate::arch::current::interrupts::enable() };
             spin_site_enter(SPIN_SITE_REGS_SETTLE);
         }
-        core::hint::spin_loop();
+        crate::sync::spin_loop();
     };
     if let Some(saved_int) = waiting
     {
@@ -5382,7 +5511,7 @@ pub unsafe fn with_held_frame<R>(
 /// space's last reference is gone.
 ///
 /// A thread holds no reference on its address space: the space's teardown
-/// marks every bound thread `Exited` (`stop_threads_bound_to`), under its
+/// marks every bound thread `Exited` (`stop_bound_batch`), under its
 /// `sched_lock`, before it frees anything. So under that lock a thread not
 /// yet `Exited` names an object whose storage is live, and
 /// [`KernelObjectHeader::inc_ref_if_live`](crate::cap::object::KernelObjectHeader::inc_ref_if_live)
@@ -5448,7 +5577,6 @@ pub unsafe fn pin_thread_aspace(
 /// # Safety
 /// `tcb` must be valid, and the caller must hold the scheduler lock of each
 /// of the `cpu_count` CPUs.
-#[cfg(not(test))]
 unsafe fn drain_from_every_queue(tcb: *mut ThreadControlBlock, priority: u8, cpu_count: usize)
 {
     for cpu in 0..cpu_count
@@ -5469,7 +5597,6 @@ unsafe fn drain_from_every_queue(tcb: *mut ThreadControlBlock, priority: u8, cpu
 /// `tcb` must be valid and not `Exited`, and the caller must hold its
 /// `sched_lock`: a thread not `Exited` under its `sched_lock` keeps its
 /// space's wrapper page live (as in [`pin_thread_aspace`]).
-#[cfg(not(test))]
 unsafe fn space_hold_state(tcb: *mut ThreadControlBlock) -> hold::HoldState
 {
     // SAFETY: tcb valid (contract); address_space is read-only after creation.
@@ -5487,7 +5614,6 @@ unsafe fn space_hold_state(tcb: *mut ThreadControlBlock) -> hold::HoldState
 /// # Safety
 /// The caller holds every CPU's `scheduler.lock`, under which `current` is
 /// written, so the answer holds until it releases them.
-#[cfg(not(test))]
 unsafe fn cpu_running(tcb: *mut ThreadControlBlock, cpu_count: usize) -> Option<usize>
 {
     (0..cpu_count).find(|&cpu| {
@@ -5524,7 +5650,6 @@ fn cpus_current_on(
 /// # Safety
 /// The caller holds every CPU's `scheduler.lock`, and `cpu_count` is the
 /// number of CPUs whose per-CPU storage is initialised.
-#[cfg(not(test))]
 pub(crate) unsafe fn post_stopped(tcb: *mut ThreadControlBlock, cpu_count: usize)
 {
     let current_of = |cpu| {
@@ -5587,7 +5712,6 @@ fn post_stopped_to(
 /// # Safety
 /// `tcb` must be a valid TCB pointer, and the caller must hold no scheduler
 /// lock and not `tcb`'s `sched_lock`.
-#[cfg(not(test))]
 unsafe fn commit_resident(
     tcb: *mut ThreadControlBlock,
     exit_reason: Option<u64>,
@@ -5701,7 +5825,6 @@ unsafe fn commit_resident(
 ///
 /// # Safety
 /// As for [`commit_resident`].
-#[cfg(not(test))]
 unsafe fn commit_all_locks(
     tcb: *mut ThreadControlBlock,
     exit_reason: Option<u64>,
@@ -5777,7 +5900,6 @@ unsafe fn commit_all_locks(
 ///
 /// # Safety
 /// `tcb` must be a valid TCB with its `sched_lock` held.
-#[cfg(not(test))]
 unsafe fn park_changed(tcb: *mut ThreadControlBlock, expected: Option<u32>) -> bool
 {
     expected.is_some_and(|seq| {
@@ -5794,7 +5916,6 @@ unsafe fn park_changed(tcb: *mut ThreadControlBlock, expected: Option<u32>) -> b
 /// `tcb` must be a valid TCB that is not `Exited`, with its `sched_lock` held
 /// and the CPU lock or locks of its commit, under which the readers that hold
 /// no `sched_lock` read these fields.
-#[cfg(not(test))]
 unsafe fn write_exit(tcb: *mut ThreadControlBlock, exit_reason: Option<u64>)
 {
     #[expect(
@@ -5828,16 +5949,21 @@ pub enum ExitCommit
 
 /// Wait until `tcb` has left every CPU and its in-flight register save has
 /// published — `dealloc_object(Thread)`'s UAF gate. (The object-teardown
-/// stop path, [`stop_threads_bound_to`], waits only for its bound threads
+/// stop path, [`stop_bound_batch`], waits only for its bound threads
 /// to leave `current`; their register save is gated here when each Thread
 /// object is later freed.)
+///
+/// Returns `false` when the running thread was itself stopped by a teardown on
+/// another CPU before `tcb` left its own: two threads that free each other would
+/// otherwise wait on each other for ever, both with preemption disabled. The
+/// wait is then another thread's to make.
 ///
 /// # Safety
 /// `tcb` must be a valid TCB already committed `Exited`, which unlinked it
 /// from every run queue, and must not be the running thread on this CPU. No
 /// scheduler lock and no `sched_lock` may be held.
-#[cfg(not(test))]
-pub unsafe fn wait_until_off_cpu(tcb: *mut ThreadControlBlock)
+#[must_use]
+pub unsafe fn wait_until_off_cpu(tcb: *mut ThreadControlBlock) -> bool
 {
     // UAF gate: a TCB that is `current` on any CPU MUST NOT be
     // reclaimed until every CPU has switched away from it AND
@@ -5890,7 +6016,7 @@ pub unsafe fn wait_until_off_cpu(tcb: *mut ThreadControlBlock)
     // without the lock and confirms a clear read under it, which orders it
     // after that CPU's switch away.
     crate::sched::spin_site_enter(crate::sched::SPIN_SITE_DEALLOC_NOT_CURRENT);
-    loop
+    let left = loop
     {
         if sched.current() != tcb
         {
@@ -5902,22 +6028,32 @@ pub unsafe fn wait_until_off_cpu(tcb: *mut ThreadControlBlock)
             unsafe { sched.lock.unlock_raw(g) };
             if !still_current
             {
-                break;
+                break true;
             }
         }
-        core::hint::spin_loop();
-    }
+        // SAFETY: the running thread stays on this CPU with preemption disabled;
+        // no scheduler lock is held.
+        if unsafe { running_thread_stopped() }
+        {
+            break false;
+        }
+        crate::sync::spin_loop();
+    };
 
-    // Step 2: register save published.
-    crate::sched::spin_site_enter(crate::sched::SPIN_SITE_DEALLOC_CONTEXT_SAVED);
-    // SAFETY: tcb is valid (contract); context_saved is atomic.
-    while unsafe {
-        (*tcb)
-            .context_saved
-            .load(core::sync::atomic::Ordering::Acquire)
-    } == 0
+    // Step 2: register save published. The CPU that publishes it is within its
+    // switch and waits for no thread.
+    if left
     {
-        core::hint::spin_loop();
+        crate::sched::spin_site_enter(crate::sched::SPIN_SITE_DEALLOC_CONTEXT_SAVED);
+        // SAFETY: tcb is valid (contract); context_saved is atomic.
+        while unsafe {
+            (*tcb)
+                .context_saved
+                .load(core::sync::atomic::Ordering::Acquire)
+        } == 0
+        {
+            crate::sync::spin_loop();
+        }
     }
     crate::sched::spin_site_exit();
 
@@ -5925,10 +6061,11 @@ pub unsafe fn wait_until_off_cpu(tcb: *mut ThreadControlBlock)
     // SAFETY: saved_int from save_and_disable_interrupts above.
     unsafe { crate::arch::current::cpu::restore_interrupts(saved_int) };
     crate::percpu::preempt_enable();
+    left
 }
 
 /// Warn-once timer for the unbounded protocol spins in object teardown
-/// ([`stop_threads_bound_to`], [`wait_until_aspace_inactive`]). The first
+/// ([`stop_bound_batch`], [`wait_until_aspace_inactive`]). The first
 /// `due` call more than 100 ms after construction returns `true` so the
 /// caller prints one diagnostic line; the spin itself continues — giving up
 /// would free storage under a thread still using it.
@@ -5988,7 +6125,6 @@ impl SpinWarnOnce
 /// The caller must be the thread running on this CPU, with interrupts or
 /// preemption disabled so it cannot migrate, and must hold no scheduler
 /// lock and no `sched_lock`.
-#[cfg(not(test))]
 pub(crate) unsafe fn running_thread_stopped() -> bool
 {
     // SAFETY: kernel context on a CPU whose per-CPU pointer is installed,
@@ -6022,36 +6158,60 @@ pub(crate) unsafe fn running_thread_stopped() -> bool
     stopped
 }
 
-/// What one phase-1 walk of [`stop_threads_bound_to`] found.
+/// The place of the stop of an object's bound threads ([`stop_bound_batch`]).
 #[cfg(not(test))]
-#[derive(Clone, Copy, Default)]
-struct BoundMark
+pub struct StopWalk
 {
-    /// The running thread on this CPU was among the bound threads.
-    self_bound: bool,
-    /// A bound thread's commit was refused: it parked again inside the walk's
-    /// pass on it, and is still to be stopped.
+    registry: thread_registry::Walk,
+    /// A bound thread's commit was refused on this walk: it parked again inside
+    /// the walk's pass on it, and is still to be stopped.
     refused: bool,
 }
 
-/// Phase 1 of [`stop_threads_bound_to`]: walk the registry
-/// ([`thread_registry::for_each`], under its lock a batch at a time), stop
-/// every bound thread not already `Exited` with one pass of the park-cancelling
-/// commit each ([`commit_cancelling_park_once`]), and prod each CPU found
-/// running one as the walk finds it.
+#[cfg(not(test))]
+impl StopWalk
+{
+    pub const fn new() -> Self
+    {
+        Self {
+            registry: thread_registry::Walk::new(),
+            refused: false,
+        }
+    }
+
+    /// The walk's registry walk, for another walk of the registry between two
+    /// stops.
+    ///
+    /// # Safety
+    /// `walk` is valid.
+    pub unsafe fn registry(walk: *mut Self) -> *mut thread_registry::Walk
+    {
+        // SAFETY: a projection within `walk` (contract).
+        unsafe { &raw mut (*walk).registry }
+    }
+}
+
+/// Phase 1 of [`stop_bound_batch`]: take the registry walk on by one batch
+/// ([`thread_registry::walk_batch`]), stop every bound thread it reaches that
+/// is not already `Exited` with one pass of the park-cancelling commit each
+/// ([`commit_cancelling_park_once`]), and prod each CPU found running one as
+/// the walk finds it. Returns whether the walk has ended.
 ///
 /// # Safety
-/// As for [`stop_threads_bound_to`].
+/// As for [`stop_bound_batch`].
 #[cfg(not(test))]
-unsafe fn mark_bound_threads(bound: &impl Fn(*mut ThreadControlBlock) -> bool) -> BoundMark
+unsafe fn mark_bound_batch(
+    bound: &impl Fn(*mut ThreadControlBlock) -> bool,
+    walk: *mut StopWalk,
+) -> bool
 {
     let cpu_count = CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
-    let mut found = BoundMark::default();
+    let mut refused = false;
     // The walk body takes only locks ordered after the registry lock and
     // never waits on another CPU. Each `tcb` it is given stays registered,
     // and so valid, while it runs.
     let mark = |tcb: *mut ThreadControlBlock| {
-        // `state` is read without `sched_lock` here and below: `Exited`
+        // `state` is read without `sched_lock` here: `Exited`
         // is terminal, so a positive read is final, and a negative read
         // is re-decided under the commit's locks by
         // `commit_cancelling_park_once`, which refuses an exited thread
@@ -6075,7 +6235,7 @@ unsafe fn mark_bound_threads(bound: &impl Fn(*mut ThreadControlBlock) -> bool) -
         // reason. Not posted: kernel-initiated teardown is silent, as for
         // a thread reaped through its own capability. A pass refused
         // because the thread parked again inside it is left for the next
-        // walk, which stop_threads_bound_to makes once this one has released
+        // walk, made once this one has released
         // the lock; the thread is not `Exited`, so that walk passes it again.
         // SAFETY: tcb is a valid registered TCB; only its list's registry lock
         // is held (the caller holds no scheduler, IPC-source or sched_lock),
@@ -6084,26 +6244,20 @@ unsafe fn mark_bound_threads(bound: &impl Fn(*mut ThreadControlBlock) -> bool) -
         let Some(committed) = committed
         else
         {
-            found.refused = true;
+            refused = true;
             return thread_registry::Visit::Acted;
         };
-        if is_self
-        {
-            found.self_bound = true;
-        }
-        else if let ExitCommit::Committed(Some(cpu)) = committed
+        if !is_self
+            && let ExitCommit::Committed(Some(cpu)) = committed
             && cpu != crate::arch::current::cpu::current_cpu() as usize
         {
             // Prodded here, inside the walk: the prod sends an IPI and
             // waits on no other CPU, which the registry walk allows, so
             // no set of CPUs to prod is held. A CPU running several bound
             // threads is prodded once per thread; the prod is idempotent.
-            // This CPU's number is read for each thread: the walk opens an
-            // interrupt window between its batches, where the reaper may be
-            // switched out and resume on another CPU.
             debug_assert!(
                 cpu < cpu_count,
-                "mark_bound_threads: a thread runs past cpu_count"
+                "mark_bound_batch: a thread runs past cpu_count"
             );
             // SAFETY: cpu < cpu_count: a thread is current only on a
             // started CPU.
@@ -6111,44 +6265,19 @@ unsafe fn mark_bound_threads(bound: &impl Fn(*mut ThreadControlBlock) -> bool) -
         }
         thread_registry::Visit::Acted
     };
+    // SAFETY: `walk` is the caller's, and its registry walk is reached by this
+    // call and by removals alone.
+    let registry_walk = unsafe { &raw mut (*walk).registry };
     // SAFETY: caller contract (no conflicting locks held); `mark` registers
     // and unregisters no thread, takes only locks ordered after the registry
     // lock, and never waits on another CPU.
-    unsafe { thread_registry::for_each(mark) };
-    found
+    let ended = unsafe { thread_registry::walk_batch(registry_walk, mark) };
+    // SAFETY: as above; this field is this call's alone.
+    unsafe { (*walk).refused |= refused };
+    ended
 }
 
-/// Phase 1 of [`stop_threads_bound_to`], repeated while a walk left a bound
-/// thread whose commit a new park refused, with an interrupt window between
-/// walks. Each walk finds the threads again through the registry, so none is
-/// held across the release of its lock: a thread a later walk reaches is
-/// registered, and so valid, for its visit, and one freed meanwhile was
-/// unregistered first, after its own `dealloc_object(Thread)` committed it
-/// `Exited`. Returns whether the running thread was among the bound threads. A
-/// walk that finds it among them ends the phase at once, with no window, a
-/// refused thread left or not: the caller then gives the object to the reaper
-/// ([`crate::cap::reaper`]), which runs the whole teardown again, this phase
-/// included, and is bound to nothing.
-///
-/// # Safety
-/// As for [`stop_threads_bound_to`].
-#[cfg(not(test))]
-unsafe fn mark_all_bound_threads(bound: &impl Fn(*mut ThreadControlBlock) -> bool) -> bool
-{
-    loop
-    {
-        // SAFETY: caller contract.
-        let found = unsafe { mark_bound_threads(bound) };
-        if found.self_bound || !found.refused
-        {
-            return found.self_bound;
-        }
-        // No lock is held between walks (caller contract).
-        crate::cap::object::interrupt_window();
-    }
-}
-
-/// Result of one phase-2 pass of [`stop_threads_bound_to`] over every other
+/// Result of one phase-2 pass of [`stop_bound_batch`] over every other
 /// CPU's `current`.
 #[cfg(not(test))]
 enum BoundScan
@@ -6237,10 +6366,13 @@ unsafe fn scan_bound_current(
     }
 }
 
-/// Stop every live thread bound to an object under teardown, identified by
-/// `bound`, before the object's storage is reclaimed.
+/// Take one batch of stopping every live thread bound to an object under
+/// teardown, identified by `bound`, before the object's storage is reclaimed;
+/// returns whether every one is stopped and off its CPU. The batches of one
+/// `walk` may be made by several threads in turn, with anything between two of
+/// them; a call after it has returned `true` begins again.
 ///
-/// Phase 1 ([`mark_bound_threads`]) walks the thread registry, under its
+/// Phase 1 ([`mark_bound_batch`]) walks the thread registry, under its
 /// lock a batch at a time: each bound thread not already `Exited` has any park cancelled and
 /// is marked `Exited` under its `sched_lock` and its resident CPU's lock with
 /// `EXIT_KILLED` recorded as its retained exit reason in the same hold, in one
@@ -6248,53 +6380,60 @@ unsafe fn scan_bound_current(
 /// unlinks it), and the CPU found running one is prodded at
 /// once, inside the walk (the prod waits on no CPU). A thread that parked
 /// again inside its pass is refused the commit and left for another walk,
-/// made after this one has released the registry lock, with an interrupt
-/// window between the two ([`mark_all_bound_threads`]). Phase 2, with the
+/// which finds the threads again through the registry, so none is held across
+/// a release of its lock. The batch that ends a walk with no thread refused
+/// goes on to phase 2: with the
 /// registry released — a CPU spinning on the registry lock inside `register`
-/// cannot deschedule, so it must not be waited for while the lock is held —
+/// cannot deschedule, so it must not be waited for while the lock is held — it
 /// spins until no CPU other than this one has a bound thread as `current`.
 /// A bound thread that appears as `current` without being `Exited` (bound
 /// after the walk, through a cap lookup that raced the object's last delete)
-/// sends the loop back to phase 1. Threads stopped here are dead but not
+/// begins another walk. Threads stopped here are dead but not
 /// freed: each object lives until its own last capability goes, and
 /// `dealloc_object(Thread)` then runs its full drain on an already-Exited,
 /// off-CPU thread. A stopped server's reply-bound client is released by
 /// that later drain.
 ///
-/// Returns `true` if the running thread has itself been stopped — it was
-/// bound to this object, or a concurrent teardown on another CPU stopped it
-/// while this one waited (two teardowns each bound to the other's object
-/// would otherwise wait on each other forever, both preempt-disabled). In
-/// that case no wait is performed and the caller MUST NOT free the object:
-/// it gives it to the reaper ([`crate::cap::reaper`]) and returns, the syscall
-/// epilogue schedules this thread away, and the reaper, bound to no object,
-/// runs the teardown again.
+/// When the running thread has itself been stopped — it was
+/// bound to this object, or a concurrent teardown on another CPU stopped it —
+/// phase 2 does not wait (two teardowns each bound to the other's object
+/// would otherwise wait on each other forever, both preempt-disabled): the
+/// call returns `false`, the caller's own mark ends its syscall
+/// (`syscall::long_call::stops_after_batch`), and the reaper
+/// ([`crate::cap::reaper`]), bound to no object, begins another walk.
 ///
-/// Phase 1 holds the registry lock, with interrupts disabled on this CPU, for
-/// one batch at a time ([`thread_registry::REGISTRY_BATCH_COST`]: 64 threads
+/// A batch of phase 1 holds the registry lock, with interrupts disabled on
+/// this CPU, for [`thread_registry::REGISTRY_BATCH_COST`]: 64 threads
 /// passed, or 8 stopped, each stop one pass: a park's cancel, whose wait for
 /// the park's source lock is that lock's ticket queue
 /// (`ipc::lock_bound_source`), and a commit under the stopped thread's
-/// resident CPU's lock), and
-/// opens an interrupt window between batches, so its stretches with
-/// interrupts masked do not grow with the number of live threads. The phase-2
+/// resident CPU's lock. The phase-2
 /// spin has no bound; it warns once after 100 ms.
 ///
 /// # Safety
-/// The caller must hold no scheduler, IPC-source, or registry lock. `bound`
-/// must only read through the TCB pointer it is given.
+/// The caller holds no scheduler, IPC-source, or registry lock, and stays on
+/// its CPU. `bound` must only read through the TCB pointer it is given.
+/// `walk` is valid, stays in place until this has returned `true`, and is
+/// used by one call at a time.
 #[cfg(not(test))]
-pub unsafe fn stop_threads_bound_to(bound: impl Fn(*mut ThreadControlBlock) -> bool) -> bool
+pub unsafe fn stop_bound_batch(
+    bound: impl Fn(*mut ThreadControlBlock) -> bool,
+    walk: *mut StopWalk,
+) -> bool
 {
     // SAFETY: caller contract.
-    if unsafe { mark_all_bound_threads(&bound) }
+    if !unsafe { mark_bound_batch(&bound, walk) }
     {
-        return true;
+        return false;
+    }
+    // SAFETY: `walk` is this call's (contract).
+    if core::mem::take(unsafe { &mut (*walk).refused })
+    {
+        return false;
     }
 
     // Phase 2: wait with interrupts enabled and preemption disabled, as the
-    // dealloc UAF gate does (see `wait_until_off_cpu`). The CPU is this
-    // thread's from here on; phase 1's windows can move the reaper.
+    // dealloc UAF gate does (see `wait_until_off_cpu`).
     crate::percpu::preempt_disable();
     let this_cpu = crate::arch::current::cpu::current_cpu() as usize;
     // SAFETY: ring 0; restored below.
@@ -6303,57 +6442,47 @@ pub unsafe fn stop_threads_bound_to(bound: impl Fn(*mut ThreadControlBlock) -> b
     unsafe { crate::arch::current::interrupts::enable() };
     spin_site_enter(SPIN_SITE_DEALLOC_NOT_CURRENT);
     let mut warn = SpinWarnOnce::new();
-    let mut stopped = false;
-    loop
+    let done = loop
     {
         // SAFETY: we are the running thread on this_cpu with preemption
         // disabled; no scheduler lock held.
         if unsafe { running_thread_stopped() }
         {
-            stopped = true;
-            break;
+            break false;
         }
         if warn.due()
         {
             crate::kprintln!(
-                warn: "sched: spin over 100 ms, site=stop_threads_bound_to cpu={this_cpu}"
+                warn: "sched: spin over 100 ms, site=stop_bound_batch cpu={this_cpu}"
             );
         }
         // SAFETY: preempt disabled; no scheduler lock held.
         match unsafe { scan_bound_current(&bound, this_cpu) }
         {
-            BoundScan::Clear => break,
-            BoundScan::Unmarked =>
-            {
-                // SAFETY: caller contract.
-                if unsafe { mark_all_bound_threads(&bound) }
-                {
-                    stopped = true;
-                    break;
-                }
-            }
-            BoundScan::Waiting => core::hint::spin_loop(),
+            BoundScan::Clear => break true,
+            BoundScan::Unmarked => break false,
+            BoundScan::Waiting => crate::sync::spin_loop(),
         }
-    }
+    };
     spin_site_exit();
     // SAFETY: saved_int from save_and_disable_interrupts above.
     unsafe { crate::arch::current::cpu::restore_interrupts(saved_int) };
     crate::percpu::preempt_enable();
-    stopped
+    done
 }
 
 /// Wait until no CPU has `aspace` loaded in satp/CR3 — the gate before an
 /// `AddressSpace`'s root page table is freed.
 ///
-/// [`stop_threads_bound_to`] returns once no other CPU has a bound thread as
+/// The last [`stop_bound_batch`] returns once no other CPU has a bound thread as
 /// `current`, but a CPU switching away from one loads another root, and only
 /// then clears its `active_cpus` bit, after that `current` hand-off, outside
 /// the locks (`schedule()`'s address-space switch). An empty set therefore
 /// means no CPU can still walk the space's tables. Nothing can set a bit anew:
 /// every bound thread is `Exited` and off every run queue, and the dispatch
 /// flip aborts on an `Exited` candidate before the switch. Returns `false`
-/// if the running thread was stopped by a concurrent teardown while waiting
-/// (the caller defers, as for a `true` from `stop_threads_bound_to`).
+/// if the running thread was stopped by a concurrent teardown while waiting;
+/// the caller's step is then made again by a thread that is not.
 ///
 /// # Safety
 /// `aspace` must be a valid `AddressSpace` that no thread other than
@@ -6388,27 +6517,13 @@ pub unsafe fn wait_until_aspace_inactive(
                 warn: "sched: spin over 100 ms, site=wait_until_aspace_inactive cpu={this_cpu}"
             );
         }
-        core::hint::spin_loop();
+        crate::sync::spin_loop();
     }
     spin_site_exit();
     // SAFETY: saved_int from save_and_disable_interrupts above.
     unsafe { crate::arch::current::cpu::restore_interrupts(saved_int) };
     crate::percpu::preempt_enable();
     completed
-}
-
-/// Test stub.
-#[cfg(test)]
-pub unsafe fn commit_start(_tcb: *mut ThreadControlBlock) -> StartCommit
-{
-    StartCommit::Committed(0)
-}
-
-/// Test stub.
-#[cfg(test)]
-pub unsafe fn commit_exited(_tcb: *mut ThreadControlBlock) -> ExitCommit
-{
-    ExitCommit::Committed(None)
 }
 
 /// Outcome of [`commit_blocked_under_local_lock`].
@@ -6476,7 +6591,6 @@ pub enum ParkCommit
 ///
 /// # Safety
 /// `tcb` must point to the current CPU's running thread.
-#[cfg(not(test))]
 pub unsafe fn commit_blocked_under_local_lock(
     tcb: *mut ThreadControlBlock,
     ipc: thread::IpcThreadState,
@@ -6499,7 +6613,6 @@ pub unsafe fn commit_blocked_under_local_lock(
 ///
 /// # Safety
 /// `tcb` must point to the current CPU's running thread.
-#[cfg(not(test))]
 pub unsafe fn commit_blocked_claimed(
     tcb: *mut ThreadControlBlock,
     ipc: thread::IpcThreadState,
@@ -6511,7 +6624,6 @@ pub unsafe fn commit_blocked_claimed(
 }
 
 /// Whether a pending upcall refuses a park's commit.
-#[cfg(not(test))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UpcallTest
 {
@@ -6526,7 +6638,6 @@ enum UpcallTest
 ///
 /// # Safety
 /// `tcb` must point to the current CPU's running thread.
-#[cfg(not(test))]
 unsafe fn commit_blocked(
     tcb: *mut ThreadControlBlock,
     ipc: thread::IpcThreadState,
@@ -6639,17 +6750,6 @@ unsafe fn commit_blocked(
     committed
 }
 
-/// Test stub.
-#[cfg(test)]
-pub unsafe fn commit_blocked_under_local_lock(
-    _tcb: *mut ThreadControlBlock,
-    _ipc: thread::IpcThreadState,
-    _blocked_on: *mut u8,
-) -> ParkCommit
-{
-    ParkCommit::Committed
-}
-
 /// Commit a `BlockedOnSend → BlockedOnReply`/`BlockedOnFault` reply rebind for a
 /// thread that is *already* `Blocked` (dequeued from an endpoint send queue by
 /// [`crate::ipc::endpoint::endpoint_recv`]), under the TCB's `sched_lock`.
@@ -6695,7 +6795,6 @@ pub unsafe fn commit_blocked_under_local_lock(
 /// `tcb` must be a valid, send-queue-dequeued `Blocked` TCB whose
 /// `wake_in_flight` the caller set; `server` must be the replying server's
 /// valid TCB, the running thread.
-#[cfg(not(test))]
 pub unsafe fn commit_reply_rebind_under_local_lock(
     tcb: *mut ThreadControlBlock,
     ipc: thread::IpcThreadState,
@@ -6807,28 +6906,13 @@ pub unsafe fn commit_reply_rebind_under_local_lock(
     committed
 }
 
-/// Test stub.
-#[cfg(test)]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "the stub keeps the signature of the non-test item, which can fail"
-)]
-pub unsafe fn commit_reply_rebind_under_local_lock(
-    _tcb: *mut ThreadControlBlock,
-    _ipc: thread::IpcThreadState,
-    _server: *mut ThreadControlBlock,
-) -> Option<*mut ThreadControlBlock>
-{
-    Some(core::ptr::null_mut())
-}
-
 /// Wake `target_cpu` (`wake_idle_cpu`) without enqueueing anything: the
 /// wakeup IPI, or, for a CPU waiting idle on its monitored wake word, the
 /// clear of its idle wake flag, which ends the wait with no trap. A CPU
 /// running a thread has its flag clear, so it always takes the IPI's trap.
 ///
 /// Used wherever a path needs a remote CPU running a thread to take a trap: the
-/// object-teardown stop (`stop_threads_bound_to`) on a CPU running a target it
+/// object-teardown stop (`stop_bound_batch`) on a CPU running a target it
 /// marked `Exited`, `sys_thread_set_affinity` on a CPU running a
 /// target whose affinity it changed, and [`set_priority`] on a CPU whose
 /// running thread's priority it changed, whose return from the trap applies
@@ -6850,16 +6934,11 @@ pub unsafe fn commit_reply_rebind_under_local_lock(
 /// # Safety
 /// `target_cpu` must be a valid online CPU index (< `CPU_COUNT`). Self-IPI
 /// is a no-op.
-#[cfg(not(test))]
 pub unsafe fn prod_remote_cpu(target_cpu: usize)
 {
     // SAFETY: target_cpu validated by caller.
     unsafe { wake_idle_cpu(target_cpu) };
 }
-
-/// Test stub.
-#[cfg(test)]
-pub unsafe fn prod_remote_cpu(_target_cpu: usize) {}
 
 /// Set the priority of `tcb` to `level` (`SYS_THREAD_SET_PRIORITY`): the one
 /// write of a thread's priority after its creation
@@ -6877,7 +6956,6 @@ pub unsafe fn prod_remote_cpu(_target_cpu: usize) {}
 /// # Safety
 /// `tcb` is a valid TCB the caller pins, `level` a settable level
 /// (`[PRIORITY_MIN, PRIORITY_MAX]`); no lock is held.
-#[cfg(not(test))]
 pub unsafe fn set_priority(tcb: *mut ThreadControlBlock, level: u8)
 {
     // SAFETY: tcb valid (contract).
@@ -6925,7 +7003,6 @@ pub unsafe fn set_priority(tcb: *mut ThreadControlBlock, level: u8)
 /// # Safety
 /// As for [`fair::change_level`], `cpu` being the thread's `resident_cpu`, whose
 /// lock the caller does not hold.
-#[cfg(not(test))]
 unsafe fn set_priority_on(tcb: *mut ThreadControlBlock, level: u8, cpu: usize) -> bool
 {
     // SAFETY: resident_cpu names a started CPU; the scheduler slab is
@@ -7496,10 +7573,10 @@ enum PullOutcome
 /// Whether a thread may be placed on, or pushed to, `cpu` in a boot of
 /// `cpu_count` CPUs: the one test every such choice asks, a wake's placement
 /// ([`place_wake`]), the RT push ([`rt_push_target`]) and the idle push
-/// ([`try_push_to_idle`]).
-const fn takes_threads(cpu: usize, cpu_count: usize) -> bool
+/// ([`try_push_to_idle`]). A stopped CPU (`cpu_stop`) takes none.
+fn takes_threads(cpu: usize, cpu_count: usize) -> bool
 {
-    cpu < cpu_count
+    cpu < cpu_count && crate::cpu_online::is_online(cpu)
 }
 
 /// The CPU after `cpu` in index order, wrapping to 0 after the last of
@@ -7601,6 +7678,22 @@ fn heaviest_in_window(
     heaviest
 }
 
+/// The load the busy pull weighs `cpu` by as a victim: its queued `load`, or 0
+/// for a stopped CPU, which keeps the threads queued on it until it starts again
+/// (`cpu_stop`; [`pull_under_cpu_locks`] refuses one that is being stopped). A
+/// load no pull would act on does not read the online set.
+fn victim_load(cpu: usize, load: u32) -> u32
+{
+    if exceeds_imbalance(load, 0) && !crate::cpu_online::is_online(cpu)
+    {
+        0
+    }
+    else
+    {
+        load
+    }
+}
+
 /// Per-tick load-balance step of a CPU running a thread other than its idle
 /// thread, run from that CPU's `timer_tick`; an idle CPU pulls nothing, a busy
 /// one pushing to it ([`try_push_to_idle`]). It picks a victim by its own load
@@ -7646,7 +7739,7 @@ unsafe fn try_pull_balance(this_cpu: usize)
             let their_sched = unsafe { scheduler_ptr(cpu) };
             // SAFETY: the slot holds CPU `cpu`'s initialised scheduler, reached
             // through shared references only; the load is atomic.
-            unsafe { (*their_sched).current_load() }
+            victim_load(cpu, unsafe { (*their_sched).current_load() })
         };
         match empty_queue_victim(window, load, |cpu| on_other_node(this_cpu, cpu))
         {
@@ -7677,7 +7770,7 @@ unsafe fn try_pull_balance(this_cpu: usize)
         let their_sched = unsafe { scheduler_ptr(v) };
         // SAFETY: the slot holds CPU `v`'s initialised scheduler, reached
         // through shared references only; the load is atomic.
-        let their_load = unsafe { (*their_sched).current_load() };
+        let their_load = victim_load(v, unsafe { (*their_sched).current_load() });
         if !exceeds_imbalance(their_load, my_load)
         {
             return;
@@ -7805,6 +7898,13 @@ unsafe fn pull_under_cpu_locks(src_cpu: usize, dst_cpu: usize, rule: PullRule) -
     let dst_ptr = unsafe { scheduler_ptr(dst_cpu) };
     // SAFETY: as for src.
     let dst = unsafe { &*dst_ptr };
+    // Exact under both locks, where a request is made: a CPU asked to stop
+    // keeps the threads queued on it until it starts again, and would keep one
+    // moved to it as long.
+    if src.stop_requested() || dst.stop_requested()
+    {
+        return PullOutcome::Deferred;
+    }
     // A destination with no work runs the thread it takes at once, so it may
     // take a passed thread, after every other (run_queue::FrontSegment::Last);
     // read under the destination's lock, held.
@@ -8170,7 +8270,6 @@ unsafe fn pull_unpinned_ready(_src_cpu: usize, _dst_cpu: usize, _rule: PullRule)
 /// # Safety
 /// - `tcb` must be a valid [`ThreadControlBlock`] pointer
 /// - `target_cpu` must be < [`CPU_COUNT`] and initialized by `sched::init`
-#[cfg(not(test))]
 pub unsafe fn enqueue_and_wake(tcb: *mut ThreadControlBlock, target_cpu: usize)
 {
     // SAFETY: the caller's contract is wake_linking's.
@@ -8183,7 +8282,6 @@ pub unsafe fn enqueue_and_wake(tcb: *mut ThreadControlBlock, target_cpu: usize)
 /// # Safety
 /// `tcb` is a valid TCB, pinned by the wake that calls this, whose last use
 /// of the pin this is.
-#[cfg(not(test))]
 unsafe fn release_wake_pin(tcb: *mut ThreadControlBlock)
 {
     // SAFETY: tcb valid (contract); wake_in_flight is atomic.
@@ -8203,7 +8301,6 @@ unsafe fn release_wake_pin(tcb: *mut ThreadControlBlock)
 ///
 /// # Safety
 /// As for [`enqueue_and_wake`], with `target.cpu` as `target_cpu`.
-#[cfg(not(test))]
 pub unsafe fn enqueue_and_wake_at(tcb: *mut ThreadControlBlock, target: WakeTarget)
 {
     match target.link
@@ -8228,18 +8325,14 @@ pub unsafe fn enqueue_and_wake_at(tcb: *mut ThreadControlBlock, target: WakeTarg
 
 /// The code of a [`WakeLink::Tail`] link in the per-link copies of the wake
 /// ([`wake_linking`], [`link_woken`]).
-#[cfg(not(test))]
 const LINK_TAIL: u8 = 0;
 /// The code of a [`WakeLink::Front`] link, as for [`LINK_TAIL`].
-#[cfg(not(test))]
 const LINK_FRONT: u8 = 1;
 /// The code of a [`WakeLink::Home`] link, as for [`LINK_TAIL`].
-#[cfg(not(test))]
 const LINK_HOME: u8 = 2;
 
 /// The link a per-link copy of the wake makes for its code `link`
 /// ([`LINK_TAIL`], [`LINK_FRONT`], [`LINK_HOME`]).
-#[cfg(not(test))]
 const fn wake_link_of(link: u8) -> WakeLink
 {
     match link
@@ -8257,7 +8350,6 @@ const fn wake_link_of(link: u8) -> WakeLink
 /// linked, or [`link_passed_now`] once it is linked
 /// (core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants, "The
 /// direct switch").
-#[cfg(not(test))]
 #[must_use = "a reserved thread is on no run queue until schedule_passing or link_passed_now \
               settles it"]
 pub struct PassedThread
@@ -8271,7 +8363,6 @@ pub struct PassedThread
     level: u8,
 }
 
-#[cfg(not(test))]
 impl PassedThread
 {
     /// The reserved thread, taken by the [`schedule_passing`] or the
@@ -8317,7 +8408,6 @@ const fn links_front_here(link_cpu: usize, cpu: usize, level: u8) -> bool
 /// mode, with no other `schedule()` between, and opens no interrupt window
 /// until then: it passes it to [`schedule_passing`], or to [`link_passed_now`]
 /// and then yields by [`schedule`].
-#[cfg(not(test))]
 pub unsafe fn wake_passing(tcb: *mut ThreadControlBlock, target: WakeTarget)
 -> Option<PassedThread>
 {
@@ -8387,7 +8477,6 @@ pub unsafe fn wake_passing(tcb: *mut ThreadControlBlock, target: WakeTarget)
 ///
 /// # Safety
 /// As for [`enqueue_and_wake`].
-#[cfg(not(test))]
 unsafe fn wake_linking<const LINK: u8>(tcb: *mut ThreadControlBlock, target_cpu: usize)
 {
     if target_cpu >= MAX_CPUS
@@ -8422,7 +8511,6 @@ unsafe fn wake_linking<const LINK: u8>(tcb: *mut ThreadControlBlock, target_cpu:
 ///
 /// # Safety
 /// As for [`enqueue_and_wake`].
-#[cfg(not(test))]
 #[expect(
     clippy::inline_always,
     reason = "the first half of every wake; out of line, each wake pays a frame and the \
@@ -8567,7 +8655,6 @@ unsafe fn lock_for_wake(tcb: *mut ThreadControlBlock) -> Option<u64>
 ///
 /// # Safety
 /// `tcb` must be a valid TCB, its `sched_lock` held.
-#[cfg(not(test))]
 unsafe fn park_end_of(tcb: *mut ThreadControlBlock) -> hold::ParkEnd
 {
     // SAFETY: tcb valid (contract); in_fault_delivery is written under the
@@ -8594,7 +8681,6 @@ unsafe fn park_end_of(tcb: *mut ThreadControlBlock) -> hold::ParkEnd
 /// As for [`enqueue_and_wake`]; the caller holds `tcb`'s `sched_lock`, taken
 /// by [`lock_for_wake`], whose saved flags `sched_saved` are, and `link_cpu`
 /// is [`locked_link_cpu`]'s answer for `target_cpu` under that hold.
-#[cfg(not(test))]
 #[expect(
     clippy::inline_always,
     reason = "the second half of every wake that links; out of line, each such wake pays a \
@@ -8639,7 +8725,6 @@ unsafe fn link_woken<const LINK: u8>(
 /// # Safety
 /// As for [`link_woken`], with `priority` the thread's level read under its
 /// held `sched_lock`, a fair level.
-#[cfg(not(test))]
 #[inline(never)]
 unsafe fn link_woken_fair_tail(
     tcb: *mut ThreadControlBlock,
@@ -8666,7 +8751,6 @@ unsafe fn link_woken_fair_tail(
 /// held `sched_lock`; when `FAIR_TAIL`, `link` is [`WakeLink::Tail`] and
 /// `priority` a fair level, and otherwise the link is none at the fair queue's
 /// tail.
-#[cfg(not(test))]
 #[expect(
     clippy::inline_always,
     reason = "the locked section of `link_woken`, inlined into it and into \
@@ -8776,14 +8860,6 @@ unsafe fn link_woken_at<const LINK: u8, const FAIR_TAIL: bool>(
     }
 }
 
-/// Test stub for `enqueue_and_wake` (no-op in test mode).
-#[cfg(test)]
-pub unsafe fn enqueue_and_wake(_tcb: *mut ThreadControlBlock, _target_cpu: usize) {}
-
-/// Test stub for `enqueue_and_wake_at` (no-op in test mode).
-#[cfg(test)]
-pub unsafe fn enqueue_and_wake_at(_tcb: *mut ThreadControlBlock, _target: WakeTarget) {}
-
 /// Count in `tcb`'s placement counters the rest of a wake that has just
 /// linked it on another CPU, whose scheduler is `target`, past its move
 /// ([`count_wake_move`]; core/kernel/docs/scheduler.md § Placement Counters):
@@ -8792,7 +8868,6 @@ pub unsafe fn enqueue_and_wake_at(_tcb: *mut ThreadControlBlock, _target: WakeTa
 /// # Safety
 /// `tcb` is a valid TCB whose `sched_lock` the caller holds, and the caller
 /// holds `target.lock`; `target` is not this CPU's scheduler.
-#[cfg(not(test))]
 unsafe fn count_remote_wake(tcb: *mut ThreadControlBlock, target: &PerCpuScheduler)
 {
     // SAFETY: tcb is valid (the caller's contract); the counters are atomics.
@@ -8815,7 +8890,6 @@ unsafe fn count_remote_wake(tcb: *mut ThreadControlBlock, target: &PerCpuSchedul
 ///
 /// # Safety
 /// `tcb` is a valid TCB whose `sched_lock` the caller holds.
-#[cfg(not(test))]
 #[inline]
 unsafe fn count_wake_move(tcb: *mut ThreadControlBlock, target_cpu: usize)
 {
@@ -9050,7 +9124,6 @@ fn link_cpu(affinity: u32, target_cpu: usize, cpu_count: usize) -> usize
 /// # Safety
 /// `tcb` must be a valid [`ThreadControlBlock`] whose `sched_lock` the caller
 /// holds, which serialises its `cpu_affinity`.
-#[cfg(not(test))]
 unsafe fn locked_link_cpu(tcb: *mut ThreadControlBlock, target_cpu: usize) -> usize
 {
     let cpu_count = CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
@@ -9160,7 +9233,6 @@ impl WakeTarget
 ///
 /// # Safety
 /// `tcb` must be a valid pointer to an initialized [`ThreadControlBlock`].
-#[cfg(not(test))]
 pub unsafe fn select_target_cpu(tcb: *mut ThreadControlBlock) -> usize
 {
     // SAFETY: caller guarantees tcb is valid.
@@ -9179,7 +9251,6 @@ pub unsafe fn select_target_cpu(tcb: *mut ThreadControlBlock) -> usize
 ///
 /// # Safety
 /// As for [`select_target_cpu`].
-#[cfg(not(test))]
 pub unsafe fn select_target_cpu_excluding(
     tcb: *mut ThreadControlBlock,
     exclude: Option<usize>,
@@ -9200,7 +9271,6 @@ pub unsafe fn select_target_cpu_excluding(
 /// with its park committed and its `schedule()` to follow before any return
 /// to user mode; with [`WakeHint::WakerRuns`], the waker, running on this
 /// CPU.
-#[cfg(not(test))]
 #[inline]
 pub unsafe fn select_wake_target(
     tcb: *mut ThreadControlBlock,
@@ -9220,7 +9290,6 @@ pub unsafe fn select_wake_target(
 ///
 /// # Safety
 /// As for [`select_wake_target`].
-#[cfg(not(test))]
 #[inline]
 pub unsafe fn select_reply_target(
     tcb: *mut ThreadControlBlock,
@@ -9682,7 +9751,6 @@ fn place_rt_wake(
 /// The kernel's [`WakeView`]: the woken thread `tcb`, read without its
 /// `sched_lock` as placement hints (core/kernel/docs/scheduling-internals.md
 /// § Cross-CPU TCB Ownership), and the CPUs' schedulers, read lock-free.
-#[cfg(not(test))]
 struct KernelWake
 {
     /// The woken thread, valid and initialized (`select_target_cpu`'s
@@ -9690,7 +9758,6 @@ struct KernelWake
     tcb: *mut ThreadControlBlock,
 }
 
-#[cfg(not(test))]
 impl KernelWake
 {
     /// `cpu`'s scheduler; `cpu` is below `CPU_COUNT`, since every caller
@@ -9706,7 +9773,6 @@ impl KernelWake
     }
 }
 
-#[cfg(not(test))]
 impl WakeView for KernelWake
 {
     fn affinity(&self) -> u32
@@ -9956,18 +10022,10 @@ fn least_loaded_cpu<L: Ord + Copy>(
     best.map(|held| (held.cpu, held.load))
 }
 
-/// Test stub for `select_target_cpu` (always returns CPU 0).
-#[cfg(test)]
-pub unsafe fn select_target_cpu(_tcb: *mut ThreadControlBlock) -> usize
-{
-    0
-}
-
 /// Whether `cpu` lies on another NUMA node than `home`, the node term of
 /// placement and the pulls, which ranks below every other term
 /// (core/kernel/docs/scheduler.md § NUMA Awareness): false on a machine of one
 /// node, which reads no CPU's node, and for a CPU index past the CPU count.
-#[cfg(not(test))]
 fn on_other_node(home: usize, cpu: usize) -> bool
 {
     if crate::numa::node_count() <= 1
@@ -9990,7 +10048,6 @@ fn on_other_node(home: usize, cpu: usize) -> bool
 ///
 /// # Safety
 /// `target_cpu` must be a valid online CPU index (< `CPU_COUNT`).
-#[cfg(not(test))]
 unsafe fn wake_idle_cpu(target_cpu: usize)
 {
     let current = crate::arch::current::cpu::current_cpu() as usize;
@@ -10025,17 +10082,12 @@ unsafe fn wake_idle_cpu(target_cpu: usize)
     }
 }
 
-/// Test stub for `wake_idle_cpu` (no-op in test mode).
-#[cfg(test)]
-unsafe fn wake_idle_cpu(_target_cpu: usize) {}
-
 // ── schedule ──────────────────────────────────────────────────────────────────
 
 /// Whether `current`, the thread this CPU's `schedule()` switches from, may
 /// wait for the incoming thread's register save to publish: only an idle or
 /// absent outgoing thread may (step 3.5 of the `context_saved` protocol in
 /// core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership).
-#[cfg(not(test))]
 fn outgoing_may_wait(sched: &PerCpuScheduler, current: *mut ThreadControlBlock) -> bool
 {
     current.is_null() || core::ptr::eq(current, sched.idle())
@@ -10062,7 +10114,6 @@ fn outgoing_may_wait(sched: &PerCpuScheduler, current: *mut ThreadControlBlock) 
 /// current thread by its selection; `current` is the outgoing thread; `sched`
 /// is CPU `cpu`'s scheduler and `cpu` this CPU, its per-CPU pointer
 /// installed; interrupts are disabled and no lock is held.
-#[cfg(not(test))]
 unsafe fn flip_passed(
     sched: &PerCpuScheduler,
     passed: *mut ThreadControlBlock,
@@ -10180,7 +10231,6 @@ unsafe fn flip_passed(
 
 /// What [`link_passed_held`] leaves owed once `passed`'s `sched_lock` is
 /// released.
-#[cfg(not(test))]
 #[derive(Clone, Copy)]
 enum AfterPassedLink
 {
@@ -10205,7 +10255,6 @@ enum AfterPassedLink
 /// `passed` is the reserved thread, still pinned and linked nowhere; the
 /// caller holds its `sched_lock` and no CPU lock; `cpu` is this CPU;
 /// interrupts are disabled.
-#[cfg(not(test))]
 unsafe fn link_passed_held(passed: *mut ThreadControlBlock, cpu: usize) -> AfterPassedLink
 {
     // SAFETY: passed valid; state is written under its sched_lock, held here.
@@ -10270,7 +10319,6 @@ unsafe fn link_passed_held(passed: *mut ThreadControlBlock, cpu: usize) -> After
 /// # Safety
 /// `after` is the return of a `link_passed_held` of `passed`, whose
 /// `sched_lock` the caller has since released; no lock is held.
-#[cfg(not(test))]
 unsafe fn finish_passed_link(passed: *mut ThreadControlBlock, after: AfterPassedLink)
 {
     match after
@@ -10297,7 +10345,6 @@ unsafe fn finish_passed_link(passed: *mut ThreadControlBlock, after: AfterPassed
 /// # Safety
 /// `passed` is the reserved thread, still pinned, linked nowhere and current
 /// on no CPU; no lock is held; `cpu` is this CPU; interrupts are disabled.
-#[cfg(not(test))]
 unsafe fn link_passed(passed: *mut ThreadControlBlock, cpu: usize)
 {
     // SAFETY: passed is valid, pinned (contract).
@@ -10322,7 +10369,6 @@ unsafe fn link_passed(passed: *mut ThreadControlBlock, cpu: usize)
 /// `passed` comes from a [`wake_passing`] of the running thread in this
 /// syscall, with interrupts disabled and no `schedule()` since; no lock is
 /// held.
-#[cfg(not(test))]
 pub unsafe fn link_passed_now(passed: PassedThread)
 {
     let cpu = crate::arch::current::cpu::current_cpu() as usize;
@@ -10485,7 +10531,6 @@ impl Outgoing
 /// `sched` is this CPU's scheduler, whose lock the caller holds (except in
 /// [`enter`], before any thread runs here, when no request can name one), its
 /// per-CPU pointer is installed, and interrupts are disabled.
-#[cfg(not(test))]
 #[inline]
 unsafe fn set_running(sched: &PerCpuScheduler, tcb: *mut ThreadControlBlock)
 {
@@ -10521,7 +10566,6 @@ unsafe fn set_running(sched: &PerCpuScheduler, tcb: *mut ThreadControlBlock)
 /// `tcb` is a valid TCB whose `sched_lock` the caller holds; `sched` is CPU
 /// `cpu`'s scheduler, `cpu` is this CPU, its per-CPU pointer is installed,
 /// and interrupts are disabled.
-#[cfg(not(test))]
 unsafe fn mark_dispatched(
     sched: &PerCpuScheduler,
     tcb: *mut ThreadControlBlock,
@@ -10616,7 +10660,6 @@ unsafe fn mark_dispatched(
 /// `current`) and restored by `restore_interrupts_from` with that lock's saved
 /// flags after `switch()` returns; `release_lock_only` between them advances the
 /// lock tickets without touching interrupt state.
-#[cfg(not(test))]
 pub unsafe fn schedule(requeue: Requeue)
 {
     // SAFETY: the caller's contract is schedule_dispatch's without a pass.
@@ -10638,7 +10681,6 @@ pub unsafe fn schedule(requeue: Requeue)
 /// As for [`schedule`]. `passed` comes from a [`wake_passing`] of the running
 /// thread in this syscall, after its park committed, with interrupts disabled,
 /// no interrupt window opened, and no `schedule()` since.
-#[cfg(not(test))]
 pub unsafe fn schedule_passing(passed: PassedThread)
 {
     let (tcb, level) = passed.into_parts();
@@ -10661,7 +10703,6 @@ pub unsafe fn schedule_passing(passed: PassedThread)
 // Inlined into each of schedule and schedule_passing, its one caller each,
 // so neither pays a frame and the spills of a call across the switch.
 #[inline(always)]
-#[cfg(not(test))]
 unsafe fn schedule_dispatch<const PASS: bool>(
     requeue: Requeue,
     passed: *mut ThreadControlBlock,
@@ -11072,7 +11113,7 @@ unsafe fn schedule_dispatch<const PASS: bool>(
         // SAFETY: current is a valid TCB; saved_state field is always valid.
         unsafe { core::ptr::addr_of_mut!((*current).saved_state) }
     };
-    let save_flag: *const core::sync::atomic::AtomicU32 = if current.is_null()
+    let save_flag: *const crate::sync::atomic::AtomicU32 = if current.is_null()
     {
         core::ptr::null()
     }
@@ -11459,7 +11500,7 @@ unsafe fn schedule_dispatch<const PASS: bool>(
                 .load(core::sync::atomic::Ordering::Acquire)
         } == 0
         {
-            core::hint::spin_loop();
+            crate::sync::spin_loop();
             // Only its multiples of 1024 matter, which wrapping keeps.
             spins = spins.wrapping_add(1);
             // Single-shot diagnostic when the publication barrier stalls;
@@ -11614,7 +11655,7 @@ pub(crate) unsafe fn post_one_death_event(
 /// observer; one not yet `Exited` posts to it at its death.
 ///
 /// Returns `Ok(None)` when `node` was linked, holding a reference on `eq` that
-/// the thread's teardown releases (`dealloc_object`, Thread arm);
+/// the thread's teardown releases (the teardown of the `Thread`);
 /// `Ok(Some(reason))` when the thread has exited (the caller posts `reason` to
 /// `eq` and returns `node` to its pool; no reference is taken);
 /// `Err(OutOfMemory)` when `node` is null and the thread has not exited; and
@@ -13645,6 +13686,54 @@ mod rt_push_tests
             }
         }
         None
+    }
+
+    // Defect caught: a push to a stopped CPU, which strands the thread there.
+    #[test]
+    fn an_rt_push_and_every_placement_skip_a_stopped_cpu()
+    {
+        crate::cpu_online::host::stop(&[2]);
+        assert!(super::takes_threads(1, 4));
+        assert!(!super::takes_threads(2, 4));
+        assert!(!super::takes_threads(4, 4));
+        let level = syscall::PRIORITY_MAX;
+        let target = |stopped_load: u32| {
+            rt_push_target(
+                0,
+                4,
+                1,
+                level,
+                |_| 0,
+                |cpu| if cpu == 2 { stopped_load } else { 1 },
+                |_| 0,
+                |_| false,
+            )
+            .target
+        };
+        assert!(
+            matches!(target(0), Some(1 | 3)),
+            "the least loaded is stopped"
+        );
+    }
+
+    // Defect caught: a busy CPU that pulls the threads a stopped CPU keeps, or
+    // that finds no other victim while the stopped one is the heaviest.
+    #[test]
+    fn a_stopped_cpu_is_no_victim()
+    {
+        crate::cpu_online::host::stop(&[2]);
+        let loads = [0, 5, 9, 4];
+        let window = ScanWindow::new(4, 0, Some(0));
+        let pick = |loads: [u32; 4]| {
+            empty_queue_victim(window, |cpu| victim_load(cpu, loads[cpu]), |_| false)
+        };
+        assert_eq!(pick(loads), Ok(1), "the heaviest is stopped");
+        assert_eq!(
+            pick([0, 1, 9, 1]),
+            Err(None),
+            "only the stopped CPU is past it"
+        );
+        assert_eq!(victim_load(1, 9), 9);
     }
 
     // Defect caught: a scan that reads more than CPU_SCAN_WINDOW CPUs, so a

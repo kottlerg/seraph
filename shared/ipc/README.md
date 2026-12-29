@@ -161,7 +161,7 @@ has deleted and whose `reply` the loop sends: `REQUEST_REFUSED` with the reason,
 from `stop_labels::rows`. The requests served this way are:
 
 - sessiond's, a table for each kind of its endpoints (`sessiond_labels::SERVICE_TABLE`,
-  `STOP_TABLE`, `RESOLVE_TABLE`);
+  `SHUTDOWN_TABLE`, `STOP_TABLE`, `RESOLVE_TABLE`);
 - a creator's on the endpoint it serves its child's bootstrap rounds on (`bootstrap::TABLE`);
 - svcmgr's on its service endpoint and on its stop endpoint (`svcmgr_labels::TABLE`,
   `STOP_TABLE`), pwrmgr's (`pwrmgr_labels::TABLE`) and
@@ -195,7 +195,9 @@ from `stop_labels::rows`. The requests served this way are:
   (`rtc_labels::TABLE`), the virtio-rng and TPM drivers' (`hwrng_protocol::TABLE`), virtio-blk's
   (`blk_labels::TABLE`, on its grant endpoints too, and `virtio_blk::SWEEP_TABLE` for the call its
   own sweep thread makes), and the `test-fault` and `test-dma` fixtures'
-  (`test_fault_labels::TABLE`, `test_dma_labels::TABLE`).
+  (`test_fault_labels::TABLE`, `test_dma_labels::TABLE`);
+- the four kept drivers', virtio-blk's, the TPM's and the RTCs', on the control endpoint devmgr
+  takes them through a sleep with (`driver_power_labels::TABLE`).
 
 A receive that serves no protocol has no table. devmgr answers every call queued on a dead IOMMU
 driver's endpoint with one status, and reads none of them (`drain` in

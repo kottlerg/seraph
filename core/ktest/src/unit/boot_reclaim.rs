@@ -7,8 +7,8 @@
 //!
 //! ktest is loaded as init, so it holds the reclaimable Memory caps the
 //! kernel mints over `BootInfo.reclaim_ranges` (the bootloader's transient
-//! page tables, the `BootInfo` page, the descriptor arrays, the bundle's
-//! non-module pages, and the AP trampoline page). The kernel zeroes every
+//! page tables, the `BootInfo` page, the descriptor arrays, and the bundle's
+//! non-module pages). The kernel zeroes every
 //! such range before init runs (`core/kernel/docs/initialization.md` § Phase 9);
 //! reading each through its cap proves no bootloader-written byte, the
 //! page-table entries that encode the slid kernel layout among them, reaches
@@ -33,7 +33,7 @@ const PAGE_SIZE: u64 = 0x1000;
 /// cap, a firmware-table cap (RSDP, DTB, ACPI region), the persistent-store
 /// cap, or a boot-module cap.
 /// The descriptor array's other Memory caps are the reclaim caps
-/// (`core/kernel/docs/initialization.md` § Phase 7 and § Phase 8); the RAM
+/// (`core/kernel/docs/initialization.md` § Phase 7); the RAM
 /// caps are checked separately, through the frame pool, and the firmware,
 /// persistent-store and module caps carry content by design.
 fn is_named_memory_cap(info: &InitInfo, slot: u64) -> bool

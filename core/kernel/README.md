@@ -21,11 +21,14 @@ core/kernel/
 │   └── riscv64.ld              # Linker script for RISC-V
 ├── src/
 │   ├── main.rs                 # kernel_entry() — arch-neutral init sequence
+│   ├── ap_start.rs             # Starting an application processor, at boot and after a stop
 │   ├── ap_step.rs              # The bring-up step the AP being started last reached
 │   ├── bounded_wait.rs         # Clock-bounded busy waits with a spin-count fallback
 │   ├── clock.rs                # Monotonic clock: a counter plus an offset; host-tested
 │   ├── console.rs              # Early console: serial and framebuffer output
 │   ├── cpu_mask.rs             # Sets of logical CPU indices, as wide as the boot's CPU count
+│   ├── cpu_online.rs           # The set of CPUs that run the kernel and answer interrupts
+│   ├── cpu_stop.rs             # Stopping an application processor and starting it again
 │   ├── framebuffer.rs          # Framebuffer text renderer
 │   ├── irq.rs                  # IRQ routing: wired-line table (sized at boot), delivery gates
 │   ├── numa.rs                 # NUMA topology: checked BootInfo.numa copy, node readers
@@ -37,6 +40,7 @@ core/kernel/
 │   ├── topology.rs             # SMT sibling topology: per-CPU core keys and sibling rings
 │   ├── uaccess.rs              # Fault-recoverable user-memory copies
 │   ├── validate.rs             # Phase 0 boot-info validation
+│   ├── host/                   # Host tests: the arch layer's stand-ins, CPU-step explorer
 │   ├── arch/                   # Architecture-specific implementations
 │   │   ├── mod.rs              # Re-exports the active arch module; declares `nospec`
 │   │   ├── nospec.rs           # Arch-neutral speculation-safe bounds (masks, pointer select)
@@ -94,6 +98,7 @@ core/kernel/
 │   │   ├── direct_map.rs       # Lock-free edits of single direct-map pages; the 2 MiB split
 │   │   ├── frame_map.rs        # Per-frame user-mapping counts (the retype/map boundary)
 │   │   ├── icache.rs           # Instruction-fetch sync for user code written through data paths
+│   │   ├── page_table.rs       # The page-table algorithm, over an entry format
 │   │   ├── paging.rs           # Phase 3 kernel page tables and the direct physical map
 │   │   ├── address_space.rs    # Virtual address space objects and lifecycle
 │   │   ├── init.rs             # Boot memory-map parsing; seeds the buddy allocator
@@ -114,7 +119,11 @@ core/kernel/
 │   │   ├── derivation.rs       # Derivation tree, revocation algorithm
 │   │   ├── drain.rs            # CSpace teardown drain: splices dying slots out of the tree
 │   │   ├── ioport_bindings.rs  # Per-thread I/O-port binding table and its withdrawal
-│   │   ├── object.rs           # Kernel object headers and wrappers, page pools, teardown
+│   │   ├── hosted.rs           # Teardowns a delete left in the middle: their list and owners
+│   │   ├── object/             # Kernel objects
+│   │   │   ├── mod.rs          # Object headers and wrappers, page pools, releases
+│   │   │   └── teardown.rs     # The steps of a teardown, who polls it, where its state lies
+│   │   ├── reaper.rs           # Queue and loop of the thread that tears down what is left to it
 │   │   ├── registry.rs         # RAM-sized CSpaceId registry arena (id → CSpace, epoch, free list)
 │   │   ├── retype.rs           # Memory-cap retype allocator (object carving)
 │   │   ├── sole_reference.rs   # Sole-reference observers: the flagged count's table and drain
@@ -138,6 +147,7 @@ core/kernel/
 │   │   ├── fault.rs            # Fault redirection to a thread's fault handler
 │   │   ├── message.rs          # IPC message type: label, data words, cap slots
 │   │   ├── recv_park/          # Endpoint receive queue, per-CPU parked-receiver table, its model
+│   │   ├── source.rs           # The header of every object a thread waits at: lock, waiters, set
 │   │   ├── upcall.rs           # Asynchronous upcalls: post, mask, delivery points
 │   │   └── wait_set.rs         # Wait set: multi-source aggregation
 │   ├── klog/                   # Kernel log
@@ -154,6 +164,7 @@ core/kernel/
 │   │   ├── thread_registry.rs  # Live-thread registry: teardown stops, watchdog walks
 │   │   ├── thread_slot.rs      # Thread retype slot size, from the boot CPU's save area
 │   │   ├── stages.rs           # Stage breakdown of schedule(), the sched-stages feature
+│   │   ├── wait_protocol/      # The wait protocol as one model, and its host tests
 │   │   └── run_queue.rs        # Per-CPU run queues and priority levels
 │   └── syscall/                # Syscall dispatch
 │       ├── mod.rs              # Dispatch; yield/exit/sleep, death-notification binding
@@ -173,6 +184,7 @@ core/kernel/
 └── docs/
     ├── arch-interface.md       # Architecture abstraction layer and dispatch surface
     ├── initialization.md       # Boot-to-init sequence, phase by phase
+    ├── cpu-stop.md             # Stopping an application processor and starting it again
     ├── syscalls.md             # Syscall ABI and complete syscall table
     ├── hot-path-account.md     # Instructions of each benchmarked path by function; ranked cuts
     ├── hot-path-account-userspace.md # The same account of the ubench and fsbench paths
@@ -188,7 +200,8 @@ core/kernel/
     ├── scheduler.md            # Scheduler internals and algorithms
     ├── scheduling-internals.md # SMP locking, wake protocol, IPI taxonomy, BSP boot transient
     ├── sched-ipc-redesign.md   # Design rationale: per-TCB sched_lock SMP hotpath redesign (#292)
-    └── thread-lifecycle-and-sleep.md # Lifecycle syscalls, sleep list, dealloc drain protocol
+    ├── thread-lifecycle-and-sleep.md # Lifecycle syscalls, sleep list, dealloc drain protocol
+    └── wait-protocol.md        # How a wait begins and ends: states, events, guarantees, model
 ```
 
 ---
@@ -231,16 +244,19 @@ the global derivation tree used for revocation. `drain.rs` is the teardown drain
 `CSpace`'s slots out of the derivation tree (see
 [`docs/capability-internals.md`](docs/capability-internals.md) § Teardown Drain).
 `sole_reference.rs` finds the observers bound to an object whose count falls to one reference and
-posts them (§ Sole-Reference Observers of the same document). `object.rs` defines the kernel object
-headers and wrappers, the page pools that back address-space page tables and CSpace slot pages, the
-CSpace body arena that funds the objects a memory split or a range derive creates (its pure logic in
-`arena.rs`), and their allocation and teardown, including the withdrawal of the MMIO mappings an
-Mmio object records; `ioport_bindings.rs` records each thread's I/O-port bindings and withdraws
-those made through a freed IoPort object; `registry.rs` is the RAM-sized arena that maps each
-`CSpaceId` to its live CSpace and epoch; `retype.rs` is the allocator that carves kernel objects out
-of Memory-cap backing; `sub_range.rs` is the part of a range capability `SYS_CAP_DERIVE` gives the
-child; `transfer.rs` moves a capability, with its derived children, to another slot — the mechanism
-behind `SYS_CAP_MOVE` and IPC capability transfer. See
+posts them (§ Sole-Reference Observers of the same document). `object/mod.rs` defines the kernel
+object headers and wrappers, the page pools that back address-space page tables and CSpace slot
+pages, the CSpace body arena that funds the objects a memory split or a range derive creates (its
+pure logic in `arena.rs`), and their allocation and release, including the withdrawal of the MMIO
+mappings an Mmio object records; `object/teardown.rs` implements the steps of a teardown, whose
+order is the crate `kernel-teardown`'s ([`core/kernel/teardown`](teardown/README.md)); `hosted.rs`
+holds the teardowns a delete left in the middle, for its thread or the reaper to go on with, and
+`reaper.rs` is that thread's queue and loop; `ioport_bindings.rs` records each thread's I/O-port
+bindings and withdraws those made through a freed IoPort object; `registry.rs` is the RAM-sized
+arena that maps each `CSpaceId` to its live CSpace and epoch; `retype.rs` is the allocator that
+carves kernel objects out of Memory-cap backing; `sub_range.rs` is the part of a range capability
+`SYS_CAP_DERIVE` gives the child; `transfer.rs` moves a capability, with its derived children, to
+another slot — the mechanism behind `SYS_CAP_MOVE` and IPC capability transfer. See
 [`docs/capability-internals.md`](docs/capability-internals.md).
 
 ### `entropy/`
@@ -266,6 +282,11 @@ parked-receiver tables, from which a call on the receiver's CPU claims it withou
 receive was made through leaves its slot or is sent in a call.
 See [`docs/ipc-internals.md`](docs/ipc-internals.md).
 
+### `cpu_stop`, `cpu_online` and `ap_start`
+
+An application processor is started at boot, and can be stopped and started again: the start, the
+set of CPUs that are online, and the stop. See [`docs/cpu-stop.md`](docs/cpu-stop.md).
+
 ### `klog/`
 
 The kernel log appends the kernel's address-free lines as records while a userspace reader
@@ -287,6 +308,8 @@ control blocks, and context switch coordination live here. See
 [`docs/scheduler.md`](docs/scheduler.md) for the scheduling algorithm,
 [`docs/scheduling-internals.md`](docs/scheduling-internals.md) for the SMP
 locking invariants, wake protocol, IPI taxonomy, and BSP boot transient,
+[`docs/wait-protocol.md`](docs/wait-protocol.md) for how a thread's wait begins and
+ends (one event ends it, and leaves one result) and the model the wait code is held to,
 [`docs/sched-ipc-redesign.md`](docs/sched-ipc-redesign.md) for the rationale
 behind the per-TCB scheduler lock on the SMP hot path,
 and [`docs/thread-lifecycle-and-sleep.md`](docs/thread-lifecycle-and-sleep.md)

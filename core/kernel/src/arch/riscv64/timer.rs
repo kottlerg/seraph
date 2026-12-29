@@ -200,6 +200,17 @@ pub unsafe fn init_ap(period_us: u64)
 #[cfg(test)]
 pub unsafe fn init_ap(_period_us: u64) {}
 
+/// Stop this hart's preemption timer: a deadline `time` never reaches, which
+/// clears a pending tick too. [`init_ap`] starts it again.
+///
+/// # Safety
+/// S-mode on a hart that [`init_ap`] ran on, with interrupts disabled.
+#[cfg(not(test))]
+pub unsafe fn stop_this_cpu()
+{
+    write_stimecmp(u64::MAX);
+}
+
 /// Handle a supervisor timer interrupt.
 ///
 /// Called from `trap_dispatch` on scause = 5 (supervisor timer interrupt),
@@ -251,10 +262,7 @@ pub fn current_tick() -> u64
 
 /// Test stub — host tests have no `time` CSR.
 #[cfg(test)]
-pub fn current_tick() -> u64
-{
-    0
-}
+pub use crate::host::arch::current_tick;
 
 /// The clock [`current_tick`] counts, read raw: the monotonic clock in
 /// timebase ticks. A stamp taken on a hot path, which a reader converts with
@@ -313,6 +321,10 @@ pub fn ticks_per_second() -> u64
 {
     TICKS_PER_SEC.load(Ordering::Relaxed)
 }
+
+// The host tests' machine stands in for it.
+#[cfg(test)]
+pub use crate::host::arch::elapsed_us;
 
 /// Return microseconds elapsed since timer initialisation, or `None` if
 /// `init()` has not yet been called (pre-Phase 5).

@@ -11,17 +11,24 @@ reply codes and their documentation are `shared/ipc/src/sessiond_labels.rs`; the
 
 ## Endpoints
 
-sessiond serves four endpoints, and a fifth when it holds its identity key, each with a gate table
+sessiond serves five endpoints, and a sixth when it holds its identity key, each with a gate table
 of its own:
 
-- **The service endpoint**, the one its recipe provides, served by sessiond's service threads.
-  svcmgr publishes three SENDs on it, each of the client kind, and seeds each only to the recipes
-  that name it: `sessiond.operator`, badged `OPERATOR_AUTHORITY` (right 0) with `SEND|GRANT` (the
-  recipe's `:grant` entry) and `REMOTE_AUTHORITY` (right 3), an interface that is not the local
-  console; `sessiond.console`, badged `OPERATOR_AUTHORITY` and `CONSOLE_AUTHORITY` (right 2) with
-  `SEND|GRANT`, the local console's, the terminal's seed; and
-  `sessiond.shutdown`, badged `SHUTDOWN_AUTHORITY` (right 1), pwrmgr's seed. sessiond's test
-  recipe also provides the public `sessiond.deny`, a client-kind SEND carrying no right.
+- **The service endpoint**, the one its recipe's operator and console entries are on, served by
+  sessiond's service threads. svcmgr publishes two SENDs on it, each of the client kind, and seeds
+  each only to the recipes that name it: `sessiond.operator`, badged `OPERATOR_AUTHORITY` (right 0)
+  with `SEND|GRANT` (the recipe's `:grant` entry) and `REMOTE_AUTHORITY` (right 3), an interface
+  that is not the local console; `sessiond.console`, badged `OPERATOR_AUTHORITY` and
+  `CONSOLE_AUTHORITY` (right 2) with `SEND|GRANT`, the local console's, the terminal's seed.
+  sessiond's test recipe also provides the public `sessiond.deny`, a client-kind SEND carrying no
+  right.
+- **The shutdown endpoint**, which svcmgr creates for the recipe's `sessiond.shutdown` entry and
+  holds the original of for sessiond's life, as it does the service endpoint's, and serves sessiond
+  its RECV in the last bootstrap slot; the shutdown thread is its one receiver. Its one published
+  SEND is `sessiond.shutdown`, of the client kind, badged `SHUTDOWN_AUTHORITY` (right 1), pwrmgr's
+  seed, so no holder of an operator SEND can queue a request on it, and however many wait on the
+  service endpoint, none is ahead of a shutdown ([README.md](../README.md) § Service threads).
+  In a services-layer image svctest's recipe seeds the SEND too.
 - **The stop endpoint**, which svcmgr creates for sessiond's `stop_endpoint = yes` and holds the
   original of for sessiond's life, and serves sessiond its RECV after the seeds; the stop thread is
   its one receiver. svcmgr publishes no name on it: its only SENDs are those of the stop kind
@@ -64,18 +71,19 @@ On the service endpoint, the `GRANT` lets an
 interface move its end queue, relay and stdio caps to sessiond, and so lets it send any cap:
 sessiond checks the type and rights of each cap a request carries (`cap_info`) before it keeps or
 forwards one, replies `INVALID_ARGUMENT` to a cap that fails, and deletes every cap it does not
-keep. Both endpoints persist across sessiond's restarts, so a SEND that is held reaches the next
-instance.
+keep. The service, shutdown and stop endpoints persist across sessiond's restarts, so a SEND that is
+held reaches the next instance.
 
 sessiond checks every request against its endpoint's gate table, `sessiond_labels::SERVICE_TABLE` on
-the service endpoint, `STOP_TABLE` on the stop endpoint, `ipc::bootstrap::TABLE` on the view round
-and reader round endpoints and `RESOLVE_TABLE` on the resolve endpoint, before any handler runs,
-through the request gate of `shared/ipc` ([IPC Design](../../../docs/ipc-design.md) § Request
-Contract). Each row admits one label on one badge kind with the data words and caps below; the gate
-refuses any other request with `REQUEST_REFUSED` and its reason in `data[0]`, deletes its caps, and
-changes nothing, so a gate refusal at any step of § Opening a session leaves the session as it was.
-A label of one endpoint sent on the other is refused as a label that endpoint does not serve. The
-reply codes of each label below answer the refusals sessiond makes on a request's content.
+the service endpoint, `SHUTDOWN_TABLE` on the shutdown endpoint, `STOP_TABLE` on the stop endpoint,
+`ipc::bootstrap::TABLE` on the view round and reader round endpoints and `RESOLVE_TABLE` on the
+resolve endpoint, before any handler runs, through the request gate of `shared/ipc` ([IPC
+Design](../../../docs/ipc-design.md) § Request Contract). Each row admits one label on one badge
+kind with the data words and caps below; the gate refuses any other request with `REQUEST_REFUSED`
+and its reason in `data[0]`, deletes its caps, and changes nothing, so a gate refusal at any step of
+§ Opening a session leaves the session as it was. A label of one endpoint sent on another is refused
+as a label that endpoint does not serve. The reply codes of each label below answer the refusals
+sessiond makes on a request's content.
 
 | Endpoint | Label | Badge | Data words | Caps |
 |---|---|---|---|---|
@@ -83,8 +91,8 @@ reply codes of each label below answer the refusals sessiond makes on a request'
 | Service | `OPEN_SESSION` (2) | Client kind with `OPERATOR_AUTHORITY` | 3 to `OPEN_WORDS_MAX` (10) | 1 |
 | Service | `SESSION_STDIO` (3) | Client kind with `OPERATOR_AUTHORITY` | 4 | 0 to 3 |
 | Service | `START_SESSION` (4) | Client kind with `OPERATOR_AUTHORITY` | 2 | 0 |
-| Service | `END_SESSIONS` (7) | Client kind with `SHUTDOWN_AUTHORITY` (right 1) | 0 | 0 |
-| Service | `RESUME_SESSIONS` (8) | Client kind with `SHUTDOWN_AUTHORITY` | 0 | 0 |
+| Shutdown | `END_SESSIONS` (7) | Client kind with `SHUTDOWN_AUTHORITY` (right 1) | 0 | 0 |
+| Shutdown | `RESUME_SESSIONS` (8) | Client kind with `SHUTDOWN_AUTHORITY` | 0 | 0 |
 | Service | `HOLD_ROOTS` (9) | Client kind with `OPERATOR_AUTHORITY` | 2 | 0 |
 | Service | `READ_STATEMENT` (10) | Client kind with `OPERATOR_AUTHORITY` | 1 | 0 |
 | Stop | `STOP_CANDIDATE` (5) | The stop kind (`stop_labels::STOP_AUTHORITY`) | 1 | 0 |
@@ -131,8 +139,8 @@ so sessiond serves `IN_FLIGHT` (2) of them at once: one a badge, and one of the 
 that carries `CONSOLE_AUTHORITY`. One that finds no place is answered `BUSY` before anything is done
 for it, and the reply carries back every capability the request delivered, in the request's order.
 The interface sends it again with them after a pause, through `ipc::procmgr_busy::call`: the value
-and the shape are those of procmgr's `BUSY`. The other labels wait on no other process and are never
-answered `BUSY`.
+and the shape are those of procmgr's `BUSY`. The other labels of the service endpoint wait on no
+other process, and no other label is answered `BUSY`.
 
 ---
 
@@ -192,8 +200,8 @@ interface with no id, every open of which is refused `PROFILE_REFUSED`.
 In a services-layer image, whose recipe gives sessiond the argument `hold`
 (`sessiond_labels::HOLD_ARG`), a registration under `sessiond_labels::HOLD_NONCE` holds the
 service thread that took it, holding no lock, until one entry arrives on the queue it carries,
-then goes on as any other; svctest shows the stop endpoint answering while it is held. Without the
-argument the nonce is an ordinary one.
+then goes on as any other; svctest shows the stop endpoint answering while one is held, and the
+shutdown endpoint while every service thread is. Without the argument the nonce is an ordinary one.
 
 | Reply | When |
 |---|---|
@@ -331,7 +339,7 @@ not answer.
 
 ## Label 7: `END_SESSIONS`
 
-No data word and no cap, on the service endpoint, from the holder of `sessiond.shutdown` (pwrmgr),
+No data word and no cap, on the shutdown endpoint, from the holder of `sessiond.shutdown` (pwrmgr),
 before logd's flush on a power-off or reset. sessiond stops opening sessions, so every later
 `OPEN_SESSION` is refused `SHUTTING_DOWN` and no session is restarted, then ends every session it
 holds. A session not started is ended at once. To each started session's leader it posts
@@ -357,10 +365,11 @@ answer ([services/pwrmgr/README.md](../../pwrmgr/README.md)).
 
 ## Label 8: `RESUME_SESSIONS`
 
-No data word and no cap, on the service endpoint, from the holder of `sessiond.shutdown` (pwrmgr),
+No data word and no cap, on the shutdown endpoint, from the holder of `sessiond.shutdown` (pwrmgr),
 when the power-off or reset that `END_SESSIONS` came before returned and the platform runs on.
 sessiond admits `OPEN_SESSION` again, so the interfaces open their logins anew; the sessions
-`END_SESSIONS` ended stay ended. pwrmgr waits for the reply at most `SHUTDOWN_GRACE_CEILING_MS`.
+`END_SESSIONS` ended stay ended. The shutdown thread takes it once it has answered an `END_SESSIONS`
+still in hand. pwrmgr waits for the reply at most `SHUTDOWN_GRACE_CEILING_MS`.
 
 | Reply | When |
 |---|---|
@@ -403,7 +412,7 @@ while the service thread holds the pending reply. Without the argument every req
 
 | Field | Value |
 |---|---|
-| `data[0]` | The mode: `READ_PLAIN` (0), a read as the boot read makes it; `READ_FAULT` (1), the crash fixture `/system/tests/fixtures/service-modes fault`, a service that faults at once with a NULL write, created in the reader's place with the reader's node, rounds and deadline, which dies of a fault before it writes a record; `READ_AS_REFUSE` (2), the statement judged as image policy admitting no statement judges it |
+| `data[0]` | The mode: `READ_PLAIN` (0), a read as the boot read makes it; `READ_FAULT` (1), the crash fixture `/system/tests/fixtures/service-modes fault`, a service that faults at once with a NULL write, created in the reader's place with the reader's node, rounds and deadline, which dies of a fault before it writes a record; `READ_AS_REFUSE` (2), the statement judged as image policy admitting no statement judges it; `READ_HANG` (3), the hang fixture `/system/tests/fixtures/service-modes hang` created in the reader's place, which writes no record and never exits, so the read holds its service thread until the reader is stopped or its deadline passes |
 
 | Reply | When |
 |---|---|

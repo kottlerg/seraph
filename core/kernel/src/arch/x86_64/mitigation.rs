@@ -546,8 +546,8 @@ static SERAPH_SPEC_CTRL_USER: AtomicU64 = AtomicU64::new(0);
 #[unsafe(no_mangle)]
 static SERAPH_IBPB_ENTRY: AtomicBool = AtomicBool::new(false);
 
-/// Set when [`SPECULATION_CONTROL_RSB_FILL_IBPB`] is selected: every IBPB the
-/// kernel issues is followed by the return stack buffer fill. A byte
+/// Set when [`SPECULATION_CONTROL_RSB_FILL_IBPB`] is selected: every IBPB on
+/// entry is followed by the return stack buffer fill. A byte
 /// [`ibpb_asm`] reads by its link name.
 #[unsafe(no_mangle)]
 static SERAPH_RSB_FILL_IBPB: AtomicBool = AtomicBool::new(false);
@@ -1056,6 +1056,28 @@ pub fn verw_before_idle()
                 options(nostack, readonly),
             );
         }
+    }
+}
+
+/// An IBPB on the calling CPU, which stops: no prediction user mode trained on
+/// it steers its next start, which runs before the CPU's own controls are set
+/// ([`apply_this_cpu`]). Issued where the CPU has one, whatever is selected; a
+/// CPU of this system has it when the boot CPU does.
+///
+/// No fill follows it: the kernel's code from here to the halt returns only from
+/// calls it made after the last entry from user mode, and the start begins with
+/// no caller.
+///
+/// # Safety
+/// Ring 0, on a CPU that runs no thread again before its next start.
+#[cfg(not(test))]
+pub unsafe fn ibpb_for_stop()
+{
+    if INPUTS.load(Ordering::Relaxed) & SPECULATION_INPUT_IBPB != 0
+    {
+        // SAFETY: ring 0 (contract); CPUID enumerates the command MSR
+        // (SPECULATION_INPUT_IBPB), and bit 0 is its one effect, a barrier.
+        unsafe { super::cpu::write_msr(super::vulnerability::IA32_PRED_CMD, 1) };
     }
 }
 

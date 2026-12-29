@@ -3,7 +3,8 @@
 This document covers the implementation of the IPC subsystem. IPC semantics —
 the call/reply model, notifications, event queues, wait sets, and capability transfer —
 are specified in [docs/ipc-design.md](../../../docs/ipc-design.md). This document
-describes how those semantics are implemented in the kernel.
+describes how those semantics are implemented in the kernel. How a wait at any of these objects
+begins and ends, and what MUST hold of it, is specified in [wait-protocol.md](wait-protocol.md).
 
 The IPC subsystem comprises four kernel object types:
 
@@ -22,15 +23,13 @@ The IPC subsystem comprises four kernel object types:
 #[repr(C)]
 pub struct EndpointState
 {
-    /// Serialises every non-atomic field that changes after construction:
-    /// the two queues, the call/recv rendezvous, and the wait-set
-    /// back-pointer pair.
-    lock: Spinlock,
+    /// The lock, which serialises every non-atomic field that changes after
+    /// construction (the two queues, the call/recv rendezvous, and the
+    /// wait-set link), and in `waiters` the send queue: the threads waiting
+    /// to send (callers blocked in SYS_IPC_CALL), FIFO.
+    header: SourceHeader,
 
-    /// Threads waiting to send (callers blocked in SYS_IPC_CALL), FIFO.
-    send: WaitQueue,
-
-    /// 1 iff `send` is non-empty: the atomic shadow the wait-set readiness
+    /// 1 iff the send queue is non-empty: the atomic shadow the wait-set readiness
     /// check reads without the lock.
     send_nonempty: AtomicU32,
 
@@ -44,10 +43,9 @@ pub struct EndpointState
     /// CPUs' parked-receiver tables (§ Wait Queues).
     recv: RecvQueue,
 
-    /// Wait-set back-pointer (null if not in any wait set) and this
+    /// Registration with a wait set, if any: the back-pointer and this
     /// endpoint's member index in that set.
-    wait_set: *mut u8,
-    wait_set_member_idx: u16,
+    link: WaitSetLink,
 
     /// The round of the interrupt drains, raised by each under `lock`; a
     /// receiver joining `recv` is recorded with the round it finds.
@@ -60,9 +58,9 @@ the endpoint's slot hints, two bits for each CPU of the boot (§ Wait Queues), s
 80 bytes and a byte for every four CPUs (`ipc::endpoint::retype_bytes`), fixed for a boot and
 reported by `SYS_SYSTEM_INFO` as `EndpointRetypeBytes`: the 128-byte bin up to 192 CPUs, the
 512-byte bin up to 1728, and whole pages above. `repr(C)` fixes the state's order, which
-`ipc/endpoint.rs` asserts: the fields a call or a receive touches (`lock`, `send`, `send_nonempty`,
+`ipc/endpoint.rs` asserts: the fields a call or a receive touches (the header, `send_nonempty`,
 `receivers`, and the receive queue) take bytes 32 to 63 of the slot's first 64-byte cache line, and
-the wait-set pair, which a call reads only when it queues, and `recv_round`, which a receive reads
+the wait-set link, which a call reads only when it queues, and `recv_round`, which a receive reads
 only when it queues, end the state at byte 79. Every CPU's hint is at byte 80 or later, outside that
 line. `SYS_CAP_CREATE` zeroes the hints.
 
@@ -84,10 +82,10 @@ used only while the thread is blocked on an IPC object (a blocked thread waits o
 one set of links suffices). No separate allocation. Threads are served in arrival order, except an
 endpoint's receivers (below).
 
-- Every IPC source keeps `ipc::WaitQueue`s (an endpoint two, `send` and `recv`; a notification,
-  event queue, or wait set one): a circular doubly linked list through `tcb.ipc_wait_next` and
-  `tcb.ipc_wait_prev` storing only its tail (the head is the tail's successor), so it is
-  pointer-sized. Each queued TCB's `ipc_wait_queue` tag names the
+- Every IPC source keeps `ipc::WaitQueue`s (an endpoint two, its header's `waiters`, the send queue,
+  and `recv`; a notification, event queue, or wait set one, `header.waiters`): a circular doubly
+  linked list through `tcb.ipc_wait_next` and `tcb.ipc_wait_prev` storing only its tail (the head is
+  the tail's successor), so it is pointer-sized. Each queued TCB's `ipc_wait_queue` tag names the
   queue, so push, pop, removal of any waiter, and the membership test are O(1) and touch only the
   TCBs they link or unlink.
 - An endpoint's `recv` queue is a `RecvQueue` (`ipc/recv_park/mod.rs`): a `WaitQueue` of the
@@ -672,7 +670,7 @@ same `(*tcb).sched_lock`, which carries it to the refusing parker (see
 | `ipc::fault::claim_fault_park` (a fault-handler binding change, `redeliver_in_flight`), received arm | `reply_tcb` CAS under the faulter's `sched_lock` behind a `blocked_on_object` re-read | episode only (`fault_outcome` carries REDELIVER) |
 | `ipc::fault::claim_fault_park`, queued arm | send-queue unlink of the snapshotted park (`park_seq` equal to the binder's snapshot) under `ep.lock` | episode only (`fault_outcome` carries REDELIVER) |
 | `cancel_ipc_block` BlockedOnSend arm | send-queue unlink of the snapshotted park (`park_seq` equal to the cancel's snapshot) under `ep.lock` (a lost unlink hands the episode to the racing rebind chain, to the endpoint's drain, or to a concurrent cancel that already claimed it; or the thread's own `dealloc_object(Thread)` unlinked it, unstamped, as it dies) | episode + INTERRUPTED (faulter: episode + REDELIVER) |
-| `dealloc_object(Thread)` reply-bound wake | `reply_tcb` CAS after the off-CPU gates, under no lock | episode + INTERRUPTED (faulter: episode + KILL) |
+| `dealloc_object(Thread)` reply-bound wake | `reply_tcb` CAS after the off-CPU and wake-in-flight gates, under no lock | episode + INTERRUPTED (faulter: episode + KILL) |
 | `endpoint_call` rendezvous commit-fail teardown | teardown `reply_tcb` CAS win | episode + INTERRUPTED / REDELIVER |
 | `endpoint_call` send-queue commit-fail teardown | `ep.lock` held continuously from link to unlink | episode + INTERRUPTED / REDELIVER |
 | `bind_next_sender` refused-rebind teardown (`endpoint_recv`, `endpoint_try_recv`) | the send-queue dequeue under `ep.lock`; the refused rebind published nothing (stamped before the wake-in-flight release — a dying caller's dealloc may free the TCB after it) | episode + INTERRUPTED / REDELIVER |
@@ -681,7 +679,7 @@ same `(*tcb).sched_lock`, which carries it to the refusing parker (see
 | `cancel_ipc_block` BlockedOnNotification / EventQueue / WaitSet arms | removal of the snapshotted park (`park_seq` equal to the cancel's snapshot) from the source's waiter queue under the source lock (every genuine waker claims under the same lock) | INTERRUPTED |
 | `cancel_ipc_block` plain-sleep cleanup | `sleep_list_remove` returning `true` under the target's `sched_lock` (the deadline was still pending; the timer pop clears it under the same sleep-list lock, its `sleep_cpu`'s, and a commit→add window cancel makes the later add refuse) | INTERRUPTED |
 | `cancel_for_upcall` (a posted upcall, `ipc::upcall::post`): the `cancel_ipc_block` arms but BlockedOnFault, BlockedOnSend and BlockedOnReply (a fault sender's or a call's park), which its snapshot refuses, as does a delivering thread | the claim of the same arm; the BlockedOnReply arm also refuses an upcall's claim in its own hold | episode + INTERRUPTED, with `wake_in_flight = 1` set in the claim's hold for the poster's own `enqueue_and_wake`; the woken syscall returns `Interrupted` ([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Upcall Cancel-and-Wake Protocol) |
-| `dealloc_object(Notification)` wake of every waiter (`interrupt_all_waiters`) | removal from the waiter queue under `sig.lock` | INTERRUPTED |
+| `dealloc_object(Notification)` wake of every waiter (`interrupt_waiters_batch`) | removal from the waiter queue under `sig.lock` | INTERRUPTED |
 | `event_queue_drop` (`dealloc_object(EventQueue)`) wake of every waiter | removal from the waiter queue under `eq.lock` | INTERRUPTED |
 | `wait_set_drop` (`dealloc_object(WaitSet)`) wake of every waiter | removal from the waiter queue under `ws.lock` | INTERRUPTED |
 | the endpoint's send-queue drain (`release_waiters`, run by `end_receives` when the last capability with the Receive right left its slot, by the reaper when that capability had been sent, and by `dealloc_object(Endpoint)`) | dequeue under `ep.lock`, one batch per hold | episode + NO_RECEIVER (faulter: episode, `fault_outcome` = `FAULT_OUTCOME_NO_RECEIVER` (8)) |
@@ -771,30 +769,27 @@ parks the caller through `schedule`; the reply path returns to the server.
 ### Object Structure
 
 ```rust
+#[repr(C)]
 pub struct NotificationState
 {
+    /// The lock and the waiter queue. `header.lock` serialises every non-atomic
+    /// field that changes after construction: the waiter queue, the slow-path
+    /// send/wait, and the wait-set link. `header.waiters` holds the threads
+    /// waiting in SYS_NOTIFICATION_WAIT, in arrival order (a WaitQueue: a
+    /// circular FIFO through each TCB's ipc_wait_next and ipc_wait_prev storing
+    /// only its tail; see § Wait Queues; scheduling-internals.md
+    /// § Lock Hierarchy).
+    pub header: SourceHeader,
+
     /// Atomic bitmask: set bits represent pending events.
     pub bits: AtomicU64,
 
-    /// Threads waiting in SYS_NOTIFICATION_WAIT, in arrival order (a
-    /// WaitQueue: a circular FIFO through each TCB's ipc_wait_next and
-    /// ipc_wait_prev storing only its tail; see § Wait Queues).
-    /// Protected by `lock` (see scheduling-internals.md § Lock Hierarchy).
-    pub waiters: WaitQueue,
-
-    /// Optional wait-set back-pointer (null if not in any wait set).
-    pub wait_set: *mut u8,
-    pub wait_set_member_idx: u16,
-
-    /// Lock-free fast-path flag: non-zero iff a waiter or wait-set is registered.
-    /// Read with a SeqCst fence in the notification_send fast path; the Dekker pair
-    /// is documented in scheduling-internals.md § Atomic Ordering Invariants.
-    pub has_observer: AtomicU8,
-
-    /// Spinlock serialising every non-atomic field that changes after
-    /// construction: the waiter queue, the slow-path send/wait, and the
-    /// wait-set back-pointer pair.
-    pub lock: Spinlock,
+    /// Registration with a wait set, if any. Its `observed` byte is the
+    /// lock-free fast-path flag: non-zero iff a waiter or wait set is
+    /// registered. Read with a SeqCst fence in the notification_send fast path;
+    /// the Dekker pair is documented in scheduling-internals.md § Atomic
+    /// Ordering Invariants.
+    pub link: WaitSetLink,
 }
 ```
 
@@ -805,7 +800,7 @@ pub struct NotificationState
 ```
 1. bits.fetch_or(bits_arg, Ordering::Relaxed)
 2. SeqCst fence (Dekker pair with notification_wait)
-3. if has_observer == 0: return None      // lock-free fast path
+3. if link.observed == 0: return None     // lock-free fast path
 4. Acquire sig.lock
 5. if waiters is non-empty:
    a. delivered = bits.swap(0, Ordering::Relaxed)
@@ -817,17 +812,17 @@ pub struct NotificationState
        wakeup_value=0 — a spurious wake, since 0-bit sends are rejected
        before step 1)
    c. tcb = waiters.pop() (the longest-waiting thread);
-      has_observer = (waiters non-empty || wait_set != null)
+      link.observed = (waiters non-empty || link names a wait set)
    d. claim_waiter(tcb, delivered): wake_in_flight = 1,
       tcb.wakeup_value = delivered, and if tcb.sleep_deadline != 0
       sleep_list_remove(tcb) (clears the deadline with the entry)
    e. Release sig.lock
    f. enqueue_and_wake(tcb, target_cpu)        // outside the lock
-6. else if wait_set is Some(ws): waitset_notify(ws); release; return None
+6. else if link names a wait set ws: waitset_notify(ws); release; return None
 7. else: release; return None                  // observer disappeared
 ```
 
-Steps 1-3 (the OR, the SeqCst fence, and the `has_observer` load) are the only
+Steps 1-3 (the OR, the SeqCst fence, and the `link.observed` load) are the only
 operations on the hot path when no waiter or wait set is registered.
 Setting an already-set bit is idempotent — this is the defined coalescing
 behaviour (per [docs/ipc-design.md § Notifications](../../../docs/ipc-design.md#notifications)).
@@ -841,7 +836,7 @@ notification. A bound binding holds a reference on its notification's object, ta
 `SYS_IRQ_REGISTER` and given up only by the change that takes the notification from the binding (a
 rebind to another notification, or the binding's removal when its Interrupt object is freed). A
 notification a binding names is therefore never freed, and the Notification teardown
-(`dealloc_object`, Notification arm) makes no IRQ change: deleting a notification's capabilities
+(`notification_drop`) makes no IRQ change: deleting a notification's capabilities
 leaves its bindings in place until their Interrupt objects rebind or are freed.
 
 Every delivery runs under its CPU's delivery gate (`irq::DeliveryGate`, one per CPU): a count the
@@ -872,12 +867,12 @@ interrupts disabled, so it is in no delivery itself, and a delivery takes no rou
 
 ```
 1. Open the park episode; acquire sig.lock; context_saved = 0
-2. waiters.push(current_tcb) (the tail); has_observer = 1
+2. waiters.push(current_tcb) (the tail); link.observed = 1
 3. SeqCst fence (Dekker pair with notification_send)
 4. acquired = bits.swap(0, Ordering::Relaxed)
 5. if acquired != 0:
    // Bits were set; undo the registration and return without blocking
-   waiters.remove(current_tcb); recompute has_observer; context_saved = 1
+   waiters.remove(current_tcb); recompute link.observed; context_saved = 1
    Release sig.lock;
    tf.set_ipc_return(primary = 0, secondary = acquired); return Ok(0)
 6. commit_blocked_under_local_lock(tcb, BlockedOnNotification, sig)
@@ -921,8 +916,16 @@ pub struct EventEntry
     pub tag: u64,
 }
 
+#[repr(C)]
 pub struct EventQueueState
 {
+    /// The lock and the waiter queue. `header.lock` serialises every
+    /// non-atomic field that changes after construction: the ring contents,
+    /// `write_idx`, `read_idx`, the waiters, the wait-set link, and the
+    /// observer free list. `header.waiters` holds the receivers blocked in
+    /// SYS_EVENT_RECV, in arrival order.
+    pub header: SourceHeader,
+
     /// Ring body, inline after this struct in the retype slot (set at
     /// construction).
     pub ring: *mut EventEntry,
@@ -940,23 +943,14 @@ pub struct EventQueueState
     /// Read index (consumer position, modulo capacity + 1).
     pub read_idx: u32,
 
-    /// Receivers blocked in SYS_EVENT_RECV, in arrival order.
-    pub waiters: WaitQueue,
-
-    /// Wait-set back-pointer (null if not in any wait set) and this queue's
-    /// member index in that set.
-    pub wait_set: *mut u8,
-    pub wait_set_member_idx: u16,
-
     /// Free observer nodes (the pool inline after the ring) and the
     /// pool's size, fixed at creation.
     pub observer_free: *mut DeathObserver,
     pub observer_count: u32,
 
-    /// Serialises every non-atomic field that changes after construction:
-    /// the ring contents, `write_idx`, `read_idx`, `waiters`, the
-    /// wait-set back-pointer pair, and the observer free list.
-    pub lock: Spinlock,
+    /// Registration with a wait set, if any: the back-pointer and this queue's
+    /// member index in that set.
+    pub link: WaitSetLink,
 }
 ```
 
@@ -1079,12 +1073,16 @@ path — sequential, not nested, so no cycle.
 /// Largest member capacity a wait set may be created with (the ABI's).
 pub const WAIT_SET_MAX_MEMBERS: usize = 1024;
 
+#[repr(C)]
 pub struct WaitSetState
 {
-    /// Serialises every field that changes after construction: the members,
-    /// `member_count`, the ready ring, `ready_head`, `ready_tail`, and
-    /// `waiters`. Inner to every source's lock (see § Lock Ordering).
-    lock: Spinlock,
+    /// The lock, which serialises every field that changes after construction
+    /// (the members, `member_count`, the ready ring, `ready_head`,
+    /// `ready_tail`, and the waiters) and is inner to every source's lock
+    /// (see § Lock Ordering); and in `waiters` the threads blocked in
+    /// SYS_WAIT_SET_WAIT, in arrival order. A WaitQueue, so its claims share
+    /// the source code.
+    header: SourceHeader,
 
     /// Registered members, `capacity` slots inline after this struct. A slot
     /// whose `source_ptr` is null is vacant. SYS_WAIT_SET_ADD returns
@@ -1102,20 +1100,17 @@ pub struct WaitSetState
 
     ready_head: u16,
     ready_tail: u16,
-
-    /// Threads blocked in SYS_WAIT_SET_WAIT, in arrival order. A WaitQueue,
-    /// so its claims share the source code.
-    waiters: WaitQueue,
 }
 
 struct WaitSetMember
 {
-    /// The source's state struct (`EndpointState` / `NotificationState` /
-    /// `EventQueueState`), interpreted per `source_tag`. Null when vacant.
-    source_ptr: *mut u8,
+    /// The source's header, which its state struct (`EndpointState` /
+    /// `NotificationState` / `EventQueueState`) starts with. Null when vacant.
+    source_ptr: *mut SourceHeader,
 
-    /// Kind of source; meaningful only when `source_ptr` is non-null.
-    source_tag: WaitSetSourceTag,
+    /// Where the source's link and level lie; meaningful only when
+    /// `source_ptr` is non-null.
+    shape: SourceShape,
 
     /// Whether `ready_ring` holds an entry for this member (at most one).
     queued: bool,
@@ -1124,17 +1119,41 @@ struct WaitSetMember
     badge: u64,
 }
 
-#[repr(u8)]
-enum WaitSetSourceTag
+/// The first field of every object a thread waits on.
+#[repr(C)]
+pub struct SourceHeader
 {
-    Endpoint = 0,
-    Notification = 1,
-    EventQueue = 2,
+    pub lock: Spinlock,
+    pub waiters: WaitQueue,
+}
+
+/// A source's registration with the wait set it is a member of, if any.
+#[repr(C, packed(4))]
+pub struct WaitSetLink
+{
+    set: *mut WaitSetState,     // null when in no wait set
+    member: u16,
+    pub observed: AtomicU8,     // a waiter or a wait set is registered
+}
+
+/// Offsets of a type's WaitSetLink and level from its header, and the level's
+/// width (AtomicU32 or AtomicU64).
+pub struct SourceShape
+{
+    link: u8,
+    level: u8,
+    width: LevelWidth,
 }
 ```
 
+`SourceHeader`, `WaitSetLink`, and `SourceShape` are defined in `ipc/source.rs`. The three source
+types each have a `level`, a counter or bitmask that is non-zero while the object is ready (the
+endpoint's `send_nonempty`, the notification's `bits`, the event queue's `count`); each type's
+`WaitSource` implementation names its shape. Every `WaitSetLink` has an `observed` byte, and only
+`notification_send` reads it.
+
 Folding vacancy into a null `source_ptr`, and placing `queued` in the padding after
-`source_tag`, keeps each `WaitSetMember` at 24 B, the per-member debit of
+`shape`, keeps each `WaitSetMember` at 24 B, the per-member debit of
 `wait_set_retype_bytes`; `wait_set.rs` asserts the member and state
 sizes at compile time, and `cap/retype.rs` pins the layout to the ABI formula.
 
@@ -1150,8 +1169,8 @@ refuses `SYS_WAIT_SET_ADD` with `InvalidArgument`, per
 
 ### Readiness Notification
 
-Each IPC object type is extended with a "wait set registration" — a pointer back to
-the `WaitSetState` and the member index. On every arrival of work on the object (a call
+Each of the three source types holds a `WaitSetLink`, its registration with a wait set: a pointer
+back to the `WaitSetState` and the member index. On every arrival of work on the object (a call
 queued on an endpoint, a send to a notification that wakes no direct waiter, an entry rung
 on an event queue), not only on the one that makes it ready, it calls into the wait set, so
 that each arrival queues the member and wakes one of the threads waiting on the set:
@@ -1188,11 +1207,11 @@ rules keep.
 2. while ready_ring is non-empty:
    a. member_idx = ready_ring.pop()
    b. if members[member_idx] is vacant, or its source is not
-      source_is_ready right now: members[member_idx].queued = false; skip it
+      ready (Source::is_ready) right now: members[member_idx].queued = false; skip it
    c. ready_ring.push(member_idx) (queued stays set: the member is queued
       again behind the others); Release lock; return members[member_idx].badge
 3. Level-readiness self-heal (the ring is now empty): for each member, if
-   source_is_ready(source) right now, queue it (ready_ring.push, queued =
+   Source::is_ready(source) right now, queue it (ready_ring.push, queued =
    true), Release lock, and return its badge.
 4. else, still under the lock (a try-once instead releases the lock and
    returns WouldBlock):
@@ -1276,36 +1295,37 @@ the SeqCst Dekker fence pair orders against `notification_wait`, so their
 `Acquire` load of `bits` has no `Release` partner (`bits` carries no dependent
 payload). The readiness signals are: `NotificationState::bits`
 (`AtomicU64`), `EventQueueState::count` (`AtomicU32`), and
-`EndpointState::send_nonempty` (`AtomicU32`, a shadow of `send` being non-empty,
+`EndpointState::send_nonempty` (`AtomicU32`, a shadow of the send queue being non-empty,
 republished under `ep.lock` at every send-queue mutation); their pairings are tabulated in
 [scheduling-internals.md](scheduling-internals.md#atomic-ordering-invariants) § Atomic Ordering
 Invariants.
 
 ### Wait Set Add/Remove
 
-`SYS_WAIT_SET_ADD` holds the source object's lock across the whole registration.
-Under it, `waitset_add` takes the wait set lock (inner) and fills the first vacant
-`WaitSetMember` slot. The handler then registers the wait set back-pointer on the
-source object. A member holds no reference on its source, and the back-pointer none on
-the set (§ Member Lifetime below). Holding the source lock makes the
-registration atomic from the source's side for every path that raises the level under
-that lock. A notification's bits rise outside it (§ Send Path step 1), so the Notification
-arm also stores `has_observer = 1` and runs a SeqCst fence before `waitset_add` reads the
-bits, and recomputes `has_observer` if the add fails. That fence pairs with the send's
-(§ Send Path step 2): a send that overlaps the add either has its bits seen by the add's
-readiness check, or reads `has_observer == 1`, waits on the lock until the
-registration is complete, and reaches `waitset_notify`. No readiness notification is
-therefore lost. If the source is already ready at add time, `waitset_add` queues the
-member and wakes the longest-waiting thread, if any, immediately.
+`SYS_WAIT_SET_ADD` and `SYS_WAIT_SET_REMOVE` only resolve the set and source capabilities (the
+source through `wait_set_source`) and call `waitset_add` and `waitset_remove`, which are the same
+for all three source types and take the source object's lock themselves.
 
-`SYS_WAIT_SET_REMOVE` acquires both the wait set lock and the source object lock,
-removes the member and its ring entry, if it has one (so a member later added at the
-same index starts with none), and clears the back-pointer. The lock pairing
-prevents a concurrent notification from referencing a removed member. Both handlers
-resolve the source and the set capabilities through `syscall::pin_slot` and
-`lookup_cap`, which pin both objects for the call (see
+`waitset_add` holds the source's lock across the whole registration. Under it, it refuses a source
+already in a wait set; stores `link.observed = 1` and runs a SeqCst fence; takes the wait set lock
+(inner) and fills the first vacant `WaitSetMember` slot; and sets the link on the source, or, when
+the set is full, recomputes `observed` from the source's waiters. A member holds no reference on its
+source, and the back-pointer none on the set (§ Member Lifetime below). Holding the source lock
+makes the registration atomic from the source's side for every path that raises the level under that
+lock. A notification's bits rise outside it (§ Send Path step 1), so the fence pairs with the send's
+(§ Send Path step 2): a send that overlaps the add either has its bits seen by the add's readiness
+check, or reads `link.observed == 1`, waits on the lock until the registration is complete, and
+reaches `waitset_notify`. No readiness notification is therefore lost. If the source is already
+ready at add time, `waitset_add` queues the member and wakes the longest-waiting thread, if any,
+immediately.
+
+`waitset_remove` takes both the source object lock and, inside it, the wait set lock, removes the
+member and its ring entry, if it has one (so a member later added at the same index starts with
+none), and clears the back-pointer. The lock pairing prevents a concurrent notification from
+referencing a removed member. Both handlers resolve the source and the set capabilities through
+`syscall::pin_slot` and `lookup_cap`, which pin both objects for the call (see
 [capability-internals.md § Storage: Hybrid Radix Directory](capability-internals.md#storage-hybrid-radix-directory)),
-so neither teardown runs while a handler holds the locks.
+so neither teardown runs while the locks are held.
 
 #### Member Lifetime
 
@@ -1318,7 +1338,7 @@ member, under the source's lock and then the set's, the canonical order:
   source's free and in the first hold of the source's lock that its waiter drain takes, takes the
   set's lock under it when the back-pointer names a set, removes the member with its ring entry, and
   clears the back-pointer. A free takes the source's lock no extra time for the detach. The member's
-  slot takes a new add. The Notification arm does so after `klog::forget_notification`.
+  slot takes a new add. `notification_drop` does so after `klog::forget_notification`.
 - **The set first.** `wait_set_drop` walks the members under the set's lock. For each occupied
   member it takes a ticket on the source's lock (`Spinlock::take_ticket`, which never waits). A
   ticket served at once holds both locks, and the member is removed and the back-pointer cleared.
@@ -1375,9 +1395,9 @@ kernel-synthesized fault messages also go through. An event queue's count rises 
 `event_queue_post`. Both raise the level under the source's lock. A notification's bits
 rise only in `notification_send`, by a lock-free `fetch_or` before it takes the lock, and
 it notifies the set on every send that no direct waiter takes. A send skips the lock, and
-the notify, only when it reads `has_observer` as 0 after its SeqCst fence. The Notification
-arm of `SYS_WAIT_SET_ADD` stores `has_observer = 1` and runs a SeqCst fence before
-`waitset_add` reads `bits`, the add half of that Dekker pair (§ Wait Set Add/Remove). A
+the notify, only when it reads `link.observed` as 0 after its SeqCst fence.
+`waitset_add` stores `link.observed = 1` and runs a SeqCst fence before it reads `bits`, the add
+half of that Dekker pair (§ Wait Set Add/Remove). A
 send that overlaps the add is therefore either seen by the add's readiness check or takes
 the slow path, which waits on the lock until the registration is complete.
 A post or call handed straight to a blocked receiver, and bits a direct waiter takes,
@@ -1479,16 +1499,17 @@ Invariants](scheduling-internals.md#wake-protocol-invariants). The wake-one prim
 ready-at-add wake release `ws.lock` but wake while the notifying or registering source's lock is
 still held. The multi-waiter drains — the endpoint drains (`release_waiters` and
 `interrupt_receives`) and the Notification, EventQueue, and WaitSet destroy wakes
-(`interrupt_all_waiters`) — hold the source lock for one batch of `DRAIN_BATCH_WAITERS` (16) waiters
-at a time and open an interrupt window between batches (`ipc::drain_in_batches`). All are per rule 5
+(`interrupt_waiters_batch`) — hold the source lock for one batch of `DRAIN_BATCH_WAITERS` (16)
+waiters at a time, and the CPU takes its pending interrupts between batches: in an interrupt window
+within an endpoint drain, and between two steps of a teardown. All are per rule 5
 of [scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy).
 
 ### Lock-Free Notification Fast Path
 
 Notification delivery (OR bits) avoids acquiring `lock` when no observer is
 registered. `notification_send` performs a `Relaxed` `fetch_or`, the SeqCst Dekker
-fence, and a `Relaxed` load of `has_observer`. It takes `lock` only when
-`has_observer` is non-zero (a waiter or a wait set is registered). The no-observer
+fence, and a `Relaxed` load of `link.observed`. It takes `lock` only when
+`link.observed` is non-zero (a waiter or a wait set is registered). The no-observer
 send path is therefore one atomic read-modify-write, one fence, and one load
 (§ Send Path steps 1-3).
 

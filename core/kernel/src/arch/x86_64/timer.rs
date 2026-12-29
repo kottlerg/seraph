@@ -663,6 +663,31 @@ pub unsafe fn init_ap(period_us: u64)
 #[cfg(test)]
 pub unsafe fn init_ap(_period_us: u64) {}
 
+/// Stop this CPU's preemption timer, whichever mode it runs in: mask its
+/// vector, then disarm the deadline or the count. [`init_ap`] starts it again.
+///
+/// # Safety
+/// Ring 0 on an AP that [`init_ap`] ran on, with interrupts disabled.
+#[cfg(not(test))]
+pub unsafe fn stop_this_cpu()
+{
+    /// The mask bit of a local vector table entry.
+    const LVT_MASKED: u32 = 1 << 16;
+    // SAFETY: this CPU's APIC registers are valid (contract).
+    unsafe { apic_write(APIC_LVT_TIMER, LVT_MASKED | TIMER_VECTOR as u32) };
+    if TSC_DEADLINE_MODE.load(Ordering::Relaxed)
+    {
+        mfence();
+        // SAFETY: ring 0; the MSR exists in this mode, and 0 disarms it.
+        unsafe { cpu::write_msr(IA32_TSC_DEADLINE, 0) };
+    }
+    else
+    {
+        // SAFETY: as for the LVT write; a zero count stops the timer.
+        unsafe { apic_write(APIC_TIMER_INITIAL, 0) };
+    }
+}
+
 /// Busy-wait for approximately `us` microseconds using the TSC.
 ///
 /// Uses the TSC frequency calibrated during [`init`] (stored in [`TSC_PER_US`]).
@@ -748,12 +773,9 @@ pub fn current_tick() -> u64
     tick_at(clock_now())
 }
 
-/// Test stub — host tests have no TSC calibration.
+// The host tests' machine keeps the tick.
 #[cfg(test)]
-pub fn current_tick() -> u64
-{
-    0
-}
+pub use crate::host::arch::current_tick;
 
 /// The clock [`current_tick`] counts, read raw: the monotonic clock in TSC
 /// ticks. A stamp taken on a hot path, which a reader converts with
@@ -821,6 +843,10 @@ pub fn tsc_hz() -> u64
 {
     TSC_PER_US.load(Ordering::Relaxed).saturating_mul(1_000_000)
 }
+
+// The host tests' machine stands in for it.
+#[cfg(test)]
+pub use crate::host::arch::elapsed_us;
 
 /// Return microseconds elapsed since timer calibration, or `None` if the
 /// timer has not yet been calibrated (pre-Phase 5).

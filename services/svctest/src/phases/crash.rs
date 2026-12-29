@@ -503,7 +503,9 @@ impl ChildFault
                 return false;
             }
             let what = "crash_endpoint: the child's main thread";
-            suspended = Some(Suspended::new(&[child_thread], what));
+            let held = Suspended::new(&[child_thread], what);
+            held.await_delivered(what);
+            suspended = Some(held);
         }
         let same = reply.caps().first().is_some_and(|&thread| {
             let regs = held_regs(thread);

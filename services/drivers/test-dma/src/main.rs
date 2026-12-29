@@ -77,6 +77,7 @@ driver_binding::driver_declaration!(Declaration {
     phys_access: false,
     reset: Reset::None,
     tier: Tier::Auxiliary,
+    kept: false,
 });
 
 /// The identification register and the value an `edu` device reads there

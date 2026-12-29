@@ -22,7 +22,7 @@
 //!   endpoint (the `logd.flush` seed), through which pwrmgr waits for the
 //!   log to be written before it powers off or resets
 //!   (`services/logd/docs/ipc-interface.md` § Flush barrier).
-//! * `caps[4]` = `SHUTDOWN_AUTHORITY`-badged SEND on sessiond's service
+//! * `caps[4]` = `SHUTDOWN_AUTHORITY`-badged SEND on sessiond's shutdown
 //!   endpoint (the `sessiond.shutdown` seed), through which pwrmgr ends every
 //!   operator session before a requested power-off or reset
 //!   (`ipc::sessiond_labels::END_SESSIONS`).

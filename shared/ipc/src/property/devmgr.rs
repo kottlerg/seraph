@@ -93,7 +93,10 @@ pub(crate) fn registry_requests_hold_on(table: &Table<RegistryOp, BadgeLayout>, 
         | RegistryOp::BridgeWindows
         | RegistryOp::PrtTable
         | RegistryOp::HostBridge
-        | RegistryOp::Hotplug =>
+        | RegistryOp::Hotplug
+        | RegistryOp::SleepStep
+        | RegistryOp::WakeStep
+        | RegistryOp::AbortStep =>
         {}
     }
 }

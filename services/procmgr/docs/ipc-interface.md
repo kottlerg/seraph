@@ -910,9 +910,9 @@ same way. At the reply, on a handle that names one process:
 - Every process below it is marked, and none of them starts or creates another. They are stopped
   soon after the reply. A process waits for the stops of its own tree marked before it, and for one
   stop of each other tree that has any, each at most one hold of a process and the end of one change
-  of its holds in flight. It is queued behind no teardown, but a stop can wait for one syscall of a
-  teardown's release that holds the CPU ([README.md](../README.md) § Process Ends, What a stop waits
-  for). `QUERY_PROCESS` can answer `ALIVE` for one meanwhile.
+  of its holds in flight. It is queued behind no teardown, but a stop can wait for one syscall, or
+  one batch of a long one, of a teardown's release that holds the CPU ([README.md](../README.md) §
+  Process Ends, What a stop waits for). `QUERY_PROCESS` can answer `ALIVE` for one meanwhile.
 - What the subtree held may not be back: its memory, its capabilities, and a receive one of its
   threads was parked in, which stays on its endpoint and can take a message that no one then
   answers, until the process's teardown. The named process's end is posted once memmgr has reclaimed

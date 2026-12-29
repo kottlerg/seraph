@@ -400,6 +400,7 @@ pub fn parse(name: &str, contents: &str) -> Result<Definition, ParseError>
                             name: owned(entry_name)?,
                             badge: read.badge,
                             grant: read.grant,
+                            endpoint: read.endpoint,
                         },
                     )?;
                 }
@@ -920,9 +921,12 @@ fn check_shutdown_actuator(
     provides: &[ProvidedName],
 ) -> Result<ProvidedName, ParseError>
 {
-    let Some(entry) = provides
-        .iter()
-        .find(|p| p.name == name && !p.grant && provides::actuates(p.badge))
+    let Some(entry) = provides.iter().find(|p| {
+        p.name == name
+            && !p.grant
+            && p.endpoint == provides::Endpoint::Service
+            && provides::actuates(p.badge)
+    })
     else
     {
         return Err(ParseError::InvalidValue(
@@ -941,6 +945,7 @@ fn check_shutdown_actuator(
         name: owned(&entry.name)?,
         badge: entry.badge,
         grant: entry.grant,
+        endpoint: entry.endpoint,
     })
 }
 

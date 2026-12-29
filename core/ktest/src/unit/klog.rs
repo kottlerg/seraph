@@ -60,7 +60,7 @@ static mut READ_BUF: [u8; 2048] = [0; 2048];
 
 /// ktest's `KernelLog` cap. Phase 7 mints it into init on both architectures,
 /// so its absence is a failure, not a skip.
-fn klog_cap(ctx: &TestContext) -> Result<u64, &'static str>
+pub fn klog_cap(ctx: &TestContext) -> Result<u64, &'static str>
 {
     match ctx.kernel_log_cap
     {
@@ -146,7 +146,7 @@ fn scan(cap: u64, from: u64, each: &mut dyn FnMut(&[u8]) -> bool) -> Result<bool
 }
 
 /// Whether a record from sequence number `from` on holds `needle`.
-fn recorded(cap: u64, from: u64, needle: &str) -> Result<bool, &'static str>
+pub fn recorded(cap: u64, from: u64, needle: &str) -> Result<bool, &'static str>
 {
     scan(cap, from, &mut |text| {
         text.windows(needle.len()).any(|w| w == needle.as_bytes())
@@ -179,7 +179,7 @@ fn reattach_records(cap: u64, from: u64) -> Result<(u32, u64), &'static str>
 
 /// The sequence number after the last record ktest has written, all the log
 /// holds written first.
-fn next_seq() -> u64
+pub fn next_seq() -> u64
 {
     crate::klog::drain();
     crate::klog::written().saturating_add(1)

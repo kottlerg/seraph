@@ -476,6 +476,17 @@ pub fn end_halt()
         .store(0, Relaxed);
 }
 
+/// Forget the deadline and the halt this CPU's next tick is measured against:
+/// called as the CPU stops (`cpu_stop`), since no tick is due until its timer
+/// starts again.
+#[cfg(not(test))]
+pub fn forget_due()
+{
+    let state = &super::this_cpu_diag().late_ticks;
+    state.armed.store(0, Relaxed);
+    state.halt_stamp.store(0, Relaxed);
+}
+
 /// `SYS_SYSTEM_INFO(LateTicks)`: the answer to the word arg1 names ([`step`])
 /// from this CPU's ring through the calling thread's cursor: `InvalidArgument`
 /// for a value that names no word, `InvalidState` where [`step`] answers none.

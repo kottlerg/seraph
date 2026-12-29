@@ -396,9 +396,10 @@ fn publish_well_known(registry: &mut registry::Registry, caps: &service::SvcmgrC
         Visibility::SeedOnlyGrant,
     );
 
-    // devmgr.registry / devmgr.shutdown / devmgr.bind / devmgr.acpi — badged SENDs minted
-    // from the endowed badge-0 `SEND|GRANT` source. The badge bits ride
-    // through `registry_lookup_derived`'s plain `cap_derive` to consumers.
+    // devmgr.registry / devmgr.shutdown / devmgr.bind / devmgr.acpi /
+    // devmgr.sleep — badged SENDs minted from the endowed badge-0
+    // `SEND|GRANT` source. The badge bits ride through
+    // `registry_lookup_derived`'s plain `cap_derive` to consumers.
     // Each is a client badge carrying registry rights
     // (`ipc::devmgr_labels::authority_badge`), so each is seed-only:
     // `QUERY_ENDPOINT` refuses it, and only the recipes that seed the name
@@ -425,6 +426,11 @@ fn publish_well_known(registry: &mut registry::Registry, caps: &service::SvcmgrC
         (
             ipc::published_names::DEVMGR_ACPI,
             query.union(ipc::devmgr_labels::ACPI_AUTHORITY),
+            Visibility::SeedOnly,
+        ),
+        (
+            ipc::published_names::DEVMGR_SLEEP,
+            ipc::devmgr_labels::SLEEP_AUTHORITY,
             Visibility::SeedOnly,
         ),
     ]

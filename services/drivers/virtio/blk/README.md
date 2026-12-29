@@ -19,8 +19,8 @@ virtio/blk/
 └── src/
     ├── lib.rs                 # Geometry, transfer-length bound, grant table, region table
     │                          #   (fresh identifiers, badges, correlators, region bound),
-    │                          #   reaper queue, sweep queues, outcome-to-reply mapping,
-    │                          #   request timing (host-tested)
+    │                          #   sweep queues, outcome-to-reply mapping, request timing
+    │                          #   (host-tested)
     ├── main.rs                # Driver entry, IPC service loop, region handlers, sweeper and
     │                          #   reaper threads, interrupt-service thread, fail-stop
     ├── headroom.rs            # The driver's own CSpace held above its low-water mark
@@ -53,6 +53,12 @@ Responsibilities](../../../devmgr/docs/responsibilities.md#responsibilities)). v
 obtains a whole-disk `SEND_GRANT` cap through devmgr's `QUERY_DEVICE` on the `block` class SEND,
 carrying `MOUNT_AUTHORITY`. The delegation chain is owned by
 [docs/storage.md](../../../../docs/storage.md) § Capability Delegation Chain.
+
+The driver is kept through a system sleep
+([docs/power-management.md](../../../../docs/power-management.md#devices) § Devices): its
+declaration says so, the end round also carries the RECV of its control endpoint, and each request
+passes the gate of [`driver-power`](../../power/README.md). It refuses devmgr's `SUSPEND`, which
+aborts the sleep, since it has no code that suspends its device (`driver_power::Refuses`).
 
 The driver serves two kinds of endpoint. The **service endpoint** is the one devmgr made. Each
 partition grant has a **grant endpoint** of its own, which the driver makes at the registration as
@@ -423,8 +429,9 @@ queued on it, and gives its memory back. One turn of the reaper covers one regio
 until its caps are gone or the kernel ends a revoke at the descendants one call covers
 (`Interrupted`), and an unfinished one goes behind the others, so a client
 that derived a large tree puts one turn ahead of another client's region, not
-the tree. Room in the reaper's queue is promised at the registration of a region
-or a grant (`virtio_blk::ReapQueue`), so neither end fails for want of it.
+the tree. The thread and its queue are the shared
+[`cap-reaper`](../../../../shared/cap-reaper/README.md) crate's; room in the queue is
+promised at the registration of a region or a grant, so neither end fails for want of it.
 
 An ended region stays charged to the badge it was registered through until
 its post is applied and the reaper has finished with it, so a client that

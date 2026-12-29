@@ -309,7 +309,7 @@ pub fn sys_irq_msg_alloc(tf: UserFrame) -> Result<u64, SyscallError>
         }
     };
     // From here the object owns the target: its release frees it (the
-    // Interrupt arm of `dealloc_object`).
+    // teardown of an Interrupt object).
 
     // SAFETY: caller_cspace is the running thread's bound CSpace; the object is
     // this call's, with the reference its slot takes; no lock is held.
@@ -422,7 +422,7 @@ pub fn sys_irq_route(tf: UserFrame) -> Result<u64, SyscallError>
     }
 
     // SAFETY: syscall context, no IPC source, scheduler, or sleep-list lock
-    // held; `io` is live, its line is `io.start`, and its dealloc arm calls
+    // held; `io` is live, its line is `io.start`, and its teardown calls
     // `irq::drop_route_holder` when the flag is set.
     unsafe { crate::irq::route(io.start, &io.route_held, mode) }.map_err(|e| match e
     {
@@ -810,13 +810,13 @@ pub fn sys_ioport_bind(tf: UserFrame) -> Result<u64, SyscallError>
         // The per-thread binding table is allocated on the first bind from
         // the pool of the target thread's own CSpace
         // (core/kernel/docs/capability-internals.md § IoPort Bindings) and
-        // returned there on thread dealloc via the Thread arm of
-        // `dealloc_object`, or by that CSpace's teardown, whichever comes
-        // first. The pointer and the table's bytes are owned by the target's
-        // `sched_lock` (core/kernel/docs/scheduling-internals.md § Cross-CPU
-        // TCB Ownership, Address-space / capability row), which `schedule()`
-        // also holds when it loads the bitmap into a CPU's TSS. The table is
-        // allocated and installed inside that lock, with the thread not yet
+        // returned there by the Thread's teardown or by that CSpace's,
+        // whichever comes first. The pointer and the table's bytes are owned by
+        // the target's `sched_lock`
+        // (core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership,
+        // Address-space / capability row), which `schedule()` also holds when
+        // it loads the bitmap into a CPU's TSS. The table is allocated and
+        // installed inside that lock, with the thread not yet
         // `Exited`: the CSpace's teardown marks its threads `Exited` and then
         // frees their tables, each under the same lock, so a table installed
         // here is one that teardown frees, and its pool is live while it is

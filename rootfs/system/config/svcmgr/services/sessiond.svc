@@ -32,7 +32,11 @@
 #     image policy binds to `console`, and its opens may take the slots
 #     sessiond reserves for local console logins.
 #   * sessiond.shutdown — the shutdown right, for END_SESSIONS, which ends
-#     every session before a power-off or reset (seeded by pwrmgr only).
+#     every session before a power-off or reset, and RESUME_SESSIONS (seeded
+#     by pwrmgr, and by svctest's recipe). svcmgr makes its SEND on a
+#     shutdown endpoint, apart from the service endpoint the other two are
+#     on, and serves sessiond its RECV in the last bootstrap slot, so no
+#     operator request is ever ahead of a shutdown.
 #
 # The seeds are vfsd's and logd's session minters (`vfsd.sessions`,
 # `logd.sessions`), on which sessiond opens each session's namespace and log

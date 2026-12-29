@@ -454,7 +454,7 @@ Beside them the design needs these rules, and each breaks a guarantee when it is
 | `FinishEvent`: a CPU with an object on its list makes a finish before it runs user code or halts | A thread waits for the bit that is there |
 | `UnlistInHold`: an object leaves the CPU's list in the hold that finds nothing left to go past | An interrupt that comes between the two is lost |
 | `StopClear`: a CPU does not stop with an object on its list | A thread waits for the bit that is there |
-| `FinishOneRound`: a finish goes no further for an interrupt that came since it began | The finish lasts for as long as interrupts come |
+| `FinishOneRound`: a finish goes no further with an object for an interrupt that came since that object's turn | The finish lasts for as long as interrupts come |
 | `HaltClear`: an idle CPU does not halt with an object on its list | A thread waits for the bit that is there |
 
 The model takes one thread off in a hold, the least a bound can be. It has an interrupt's event

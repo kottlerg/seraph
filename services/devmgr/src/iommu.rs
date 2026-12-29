@@ -2794,11 +2794,6 @@ impl Iommu
     /// restart starts one, but over units it sets up anew on the kept anchors,
     /// unless it finds that every one kept its state ([`UnitStart::Rebuild`]).
     /// `None`, logged, when the attempt failed.
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the kit stays locked across the attempt, which spawns from it and keeps holds \
-                  in it"
-    )]
     pub(crate) fn rebuild(
         &self,
         caps: &mut caps::DevmgrCaps,

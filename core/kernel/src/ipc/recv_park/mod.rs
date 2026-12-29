@@ -269,8 +269,9 @@ impl RecvParkSlot
     /// Whether the slot holds `receiver` for a call to find: in a live record,
     /// or one in transit that no lock holder took. A call that won the record
     /// has the receiver once it pinned it. For the host tests, between the
-    /// CPUs' steps.
+    /// CPUs' steps; a proof's build has none (`crate::host`).
     #[cfg(test)]
+    #[cfg(not(kani))]
     pub fn holds(&self, receiver: &ThreadControlBlock) -> bool
     {
         let stamp = self.stamp.peek();

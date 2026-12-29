@@ -200,6 +200,17 @@ pub unsafe fn init_ap(period_us: u64)
 #[cfg(test)]
 pub unsafe fn init_ap(_period_us: u64) {}
 
+/// Stop this hart's preemption timer: a deadline `time` never reaches, which
+/// clears a pending tick too. [`init_ap`] starts it again.
+///
+/// # Safety
+/// S-mode on a hart that [`init_ap`] ran on, with interrupts disabled.
+#[cfg(not(test))]
+pub unsafe fn stop_this_cpu()
+{
+    write_stimecmp(u64::MAX);
+}
+
 /// Handle a supervisor timer interrupt.
 ///
 /// Called from `trap_dispatch` on scause = 5 (supervisor timer interrupt),

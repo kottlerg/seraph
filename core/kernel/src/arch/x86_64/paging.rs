@@ -25,7 +25,7 @@ use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 pub use boot_protocol::x86_paging::{PagingDepth, next_level_boundary, table_index};
 
-use crate::mm::page_table::{Directory, EntryFormat, Root, find_table};
+use crate::mm::page_table::{Directory, EntryFormat, Root};
 use crate::mm::paging::{
     CacheMode, LARGE_PAGE_SIZE, LeafGrant, PageFlags, PagingError, UserAccess,
 };
@@ -873,60 +873,6 @@ pub unsafe fn inval_page_tagged(virt: u64, tag: u16)
 /// Must execute at ring 0, paired with a preceding [`inval_batch_begin`].
 #[cfg(not(test))]
 pub unsafe fn inval_batch_end() {}
-
-/// x86-64 implementation of [`crate::mm::paging::unmap_identity_page`].
-///
-/// Walks the kernel root from `phys_to_virt(kernel_root_table_pa())` down to
-/// the leaf PT covering `pa` and clears the leaf entry. Bails silently if any
-/// intermediate level is absent (the mapping was already torn down or
-/// never installed) or is a large-page leaf (clearing a 4 KiB region inside
-/// one would corrupt the leaf's physical range). Issues a local `invlpg`, then broadcasts a TLB
-/// shootdown to every other online CPU.
-///
-/// Intermediate tables are NOT freed — they may host other low-VA mappings
-/// (additional trampoline pages, future low-PA identity entries).
-#[cfg(not(test))]
-pub unsafe fn unmap_identity_page(pa: u64)
-{
-    use crate::mm::paging::{kernel_root_table_pa, phys_to_virt};
-
-    let root_pa = kernel_root_table_pa();
-    if root_pa == 0
-    {
-        return;
-    }
-    let virt = pa; // identity: VA == PA
-
-    // SAFETY: the kernel root installed in Phase 3 is never freed, and the
-    // direct map reaches it.
-    let root = unsafe { Root::at(phys_to_virt(root_pa)) };
-    // SAFETY: as above, for the tables under it. Relaxed: only the boot CPU
-    // edits this part of the tree.
-    let table = unsafe { find_table(root, virt, 0, Ordering::Relaxed, phys_to_virt) };
-    let Some(table) = table
-    else
-    {
-        return;
-    };
-    table.slot(0, virt).store(0, Ordering::Relaxed);
-
-    // Local invalidate, then broadcast to every other online CPU. The
-    // shootdown routine requires preemption disabled and handles the
-    // interrupt window for mutual shootdown itself.
-    // SAFETY: invlpg is a per-CPU architectural primitive; shootdown
-    // contract met by acquiring preemption around the broadcast.
-    unsafe { flush_page(virt) };
-
-    let cpu_count = crate::sched::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
-    let remote = crate::cpu_mask::MaskSource::Below(cpu_count);
-    crate::percpu::preempt_disable();
-    // SAFETY: root_pa is the active kernel root; remote names only online CPUs
-    // (the shootdown leaves this one out, and returns at once when it is the
-    // only one); preemption disabled around the shootdown. Tag 0: this is a
-    // kernel identity mapping torn down at boot, not a tagged user space.
-    unsafe { crate::mm::tlb_shootdown::shootdown(root_pa, &remote, virt, 0) };
-    crate::percpu::preempt_enable();
-}
 
 /// Whether a ring-0 page fault at the kernel address `va`, its error code
 /// `error_code`, is stale and resolves on retry after a local flush: an

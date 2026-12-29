@@ -80,6 +80,7 @@ is in [core/kernel/docs/syscalls.md](syscalls.md).
 | `SYS_SYSTEM_INFO(LateTicks)` → one word of the late-tick record of the CPU the call runs on, read through the calling thread's cursor on that CPU: `LATE_TICKS_NEXT` the deadline of the next record, in µs on the `ElapsedUs` clock (0 when none follows); `LATE_TICKS_SPAN` that record's lateness and the host's part of it, in µs, each saturating at `i32::MAX`; `LATE_TICKS_LOST` a count of the records the ring of 32 overwrote before the cursor reached them. A record is a tick of that CPU's timer that entered 1 ms or more past its deadline, and holds those three values alone: no address, kernel or user, no object, capability, badge or identifier, and no random value; the PC the tick interrupted and the PC this CPU's last return to user mode resumed at are compared in the tick and reach the record only as which of three ways the host part was taken (all of the lateness, none, or the part after the idle loop halted) ([scheduler.md](scheduler.md) § Late Ticks). The caller's one argument, the word, is matched by value and indexes nothing; the slot comes from the kernel's own cursor masked to the ring. The first call of a thread on a CPU, and a call after its cursor was set on another CPU, return `InvalidState` and only set the cursor at that CPU's next record, so no record reaches back before the thread's first call there and no history since boot is readable; it answers for no other CPU, but a thread pinned to any online CPU learns, over the stretch after its first call there: (1) that a tick of that CPU came 1 ms or more late, when, and by how many µs, including ticks that fell while other threads held the CPU, which its own clock cannot see; (2) the host's share of that lateness, the host's scheduling of the vCPU or, on bare metal, firmware time, which is the platform's and no boundary's asset; (3) the guest's share, that kernel work on that CPU kept interrupts masked for 1 ms or more and for how long, a span the kernel's masked-span discipline excludes and whose length can depend on the size of work another process asked for, never on its content or on who asked; (4) for a tick the host held while another process ran, one bit about that process: whether it was in user mode having retired an instruction since its last return to user mode, or not, sampled at moments the host chooses and the caller does not, so a sparse, unaimed sample of another process's user or kernel mode, coarser than the co-resident microarchitectural channels the system accepts until cross-domain isolation (#1086) and beside `FairTicks`, which already tells at every tick whether a fair or a strict-priority thread held the CPU; (5) when the CPU went idle inside a late tick's window, to the µs, which `IdleHalts` gives at the halt's grain. Readable by any process with no capability. Its values have `ElapsedUs`'s resolution and time events of other threads on the CPU, so it is a timing source: the timer gating of cross-domain isolation (#1086) must gate or coarsen this kind together with `ElapsedUs` | `sysinfo::sys_system_info`, `sched::late_tick::query` | d |
 | `SYS_SYSTEM_INFO(EndpointRetypeBytes)` → the bytes one Endpoint retype debits: the wrapper, the endpoint state, and two bits of slot hints for each CPU of the boot, so a function of the CPU count `CpuCount` already answers; a count that names no kernel address, readable by any process with no capability | `sysinfo::sys_system_info`, `ipc::endpoint::retype_bytes` | d |
 | `SYS_SYSTEM_INFO(SchedStages)` → in a kernel built with the `sched-stages` feature alone, a word of the `schedule()` stage breakdown: a stage's cycles summed over the context switches the collecting CPU made since the last reset, every process's switches included, or the count of those switches; or the reset, which zeroes them and makes the calling CPU the collecting one. Cycle sums and counts that name no address or kernel value, readable by any process with no capability; a timing aid of a measurement build, which no other build answers ([scheduler.md](scheduler.md#stage-breakdown) § Stage Breakdown) | `sysinfo::sys_system_info`, `sched::stages::query` | d |
+| `SYS_SYSTEM_INFO(CpuStop)` → 0 once the named CPU has stopped or is online again, or an error that says whether it is stopped or another stop or start is under way; a result that names no address, in a debug kernel alone, to a holder of a `SchedControl` capability over every settable level | `sysinfo::sys_system_info`, `cpu_stop::stop`, `cpu_stop::restart` | d |
 | `SYS_ASPACE_HARVEST` → a bitmap of the user pages of a range whose leaf has its accessed bit set, and their count, to a holder of `AsRights::MAP`; one bit per page, no address, frame, or other page-table field | `mem::sys_aspace_harvest`, `AddressSpace::read_accessed` | d |
 | `SYS_MEMORY_ZERO` → 0 once the call has zeroed the whole range of the caller's Memory region, or an error from an entry that zeroed nothing; a result that names no address, to a holder of Map and Write on the region, which the call writes only with zeros and only at or above its retype cursor | `mem::sys_memory_zero` | d |
 | `SYS_MEMORY_WRITE` → 0 once the call has written the whole range of the caller's Memory region, or an error from an entry that wrote nothing, as at a source page that faulted or is not normal memory; a result that names no address, to a holder of Map and Write on the region, which the call writes only with bytes of pages its own address space maps readable and only at or above its retype cursor | `mem::sys_memory_write` | d |
@@ -92,6 +93,7 @@ is in [core/kernel/docs/syscalls.md](syscalls.md).
 | `SYS_ENDPOINT_BADGE` → the badge of an Endpoint cap the caller holds, to a caller that holds `RECEIVE` on the same endpoint (a derivation badge the endpoint's server or a minter it trusts chose); no capability or kernel address | `cap::sys_endpoint_badge` | c |
 | `SYS_ENDPOINT_IDENTIFY` → whether a cap the caller holds names the endpoint of a cap it holds with `IDENTIFY` (`0` or `1`), a cap of another type answering as one on another endpoint does; no badge, rights word, capability, or kernel address | `cap::sys_endpoint_identify` | d |
 | `SYS_SBI_CALL` → a status (`SBI_CALL_DONE` or `SBI_CALL_FIRMWARE_ERROR`) and the firmware's `sbiret.value` on success or `sbiret.error` on a firmware error (RISC-V; args caller-supplied) | `sbi::sys_sbi_call` | d |
+| `SYS_SYSTEM_SLEEP` → 0 or an error; to a holder of the authority the error says whether the platform can sleep, whether a bound line is on another CPU, and whether any line's binding owes an acknowledgement (one bit for the system, no line or holder named); on x86-64, to a holder of an `IoPort` capability with `Use` or an `Mmio` capability with `Map` and `Write` that does not cover the sleep control register, whether the platform can sleep; to any other caller only that its operand or capability was refused | `sleep::sys_system_sleep` | c |
 | Memory split and merge, create, and derive handlers → opaque cap handles | `mem::sys_memory_split`, `mem::sys_memory_merge`, `create::sys_cap_create`, `cap::sys_cap_create_thread`, `cap::sys_cap_derive` | c |
 | IPC `Message` label / badge / data[] / cap_slots[] | `ipc::message::Message`, `ipc::{read_ipc_buf, write_ipc_buf, read_data_words, deliver_data_words, write_cap_results}` | b/c |
 | Fault message `kind` / `d1` / `d2` / `ip` (user VA or hardware code) + label / badge, and, on a forwarded fault, data word 4 (the forwarding handler's reason word) | `ipc::fault::FaultInfo`, `ipc::fault::deliver_once`, `redirect_user_page_fault`, `redirect_user_exception`, `fault_info_for`, `syscall::deliver_copy_fault` | b/d |
@@ -349,9 +351,10 @@ stack the bootloader ran on, `EfiBootServicesData` holding the slid kernel image
 addresses and the KASLR locals at handoff. Phase 9 zeroes every `reclaim_ranges`
 entry right before init is enqueued (`cap::scrub_reclaim_ranges`). That covers the
 transient page-table frames, whose populated entry indices encode the slid kernel
-VA; the `BootInfo` page, the descriptor arrays, the CPU-id pages, and the NUMA pages; the bundle's
-non-module pages; and the AP trampoline page, whose parameter block carried the AP
-entry point and idle-stack VAs ([initialization.md](initialization.md) § Phase 7 and § Phase 9).
+VA; the `BootInfo` page, the descriptor arrays, the CPU-id pages, and the NUMA pages; and the
+bundle's non-module pages ([initialization.md](initialization.md) § Phase 7 and § Phase 9). The AP
+trampoline page, whose parameter block carries the AP entry point and idle-stack VAs, stays the
+kernel's for the whole run, and no capability covers it ([cpu-stop.md](cpu-stop.md) § The restart).
 Two earlier scrubs remain as defence in depth: Phase 5 clears the seed and the
 two KASLR bases from the `BootInfo` page once consumed, and the bootloader
 clears its own copies of the entropy words. Init's segment allocations are
@@ -411,28 +414,27 @@ contents), so it does not reach the next owner.
 ## Kernel console diagnostics
 
 The kernel's print macros (`core/kernel/src/console.rs`) and the register-dump, watchdog, and
-`KERNEL EXCEPTION` paths format values that can be kernel pointers or physical addresses
-(`{:p}`, `{:#x}`). Two of the outputs these lines reach are userspace-readable: the framebuffer,
-which a `kprintln!` or `kprintln_direct!` line written to the console mirrors to and whose memory
-userspace can read back, and the kernel log, whose records a holder of a `KernelLog` capability
-reads as data with `SYS_KERNEL_LOG_READ` ([kernel-log.md](kernel-log.md)). In a normally-composed
-boot that holder is init-logd and then logd, which keeps each record in the kernel's slot of its
-history, so every holder of `logd.query` or `logd.follow` reads the records as well, and a
-session's `logd.read` whose read scope shows the system's origin
-([services/logd/README.md](../../../services/logd/README.md)). Only the serial-only
-class ([docs/console-model.md](../../../docs/console-model.md) § Ownership across the boot
-lifecycle) is not userspace-readable. A line becomes a record only through `kprintln!` and
-`kprintln_fault!` ([kernel-log.md](kernel-log.md) § Print classes); the serial-only sinks never
-make one. The `USERSPACE FAULT` dumps (`kprintln_fault!`), which reach the kernel log's reader
-while one is attached and otherwise the serial port only, print the faulting thread's *own* user
-registers, not kernel addresses, and on x86-64 an error code whose present bit is cleared for a
+`KERNEL EXCEPTION` paths format values that can be kernel pointers or physical addresses (`{:p}`,
+`{:#x}`). Two of the outputs these lines reach are userspace-readable: the framebuffer, which a
+`kprintln!` or `kprintln_direct!` line written to the console mirrors to and whose memory userspace
+can read back, and the kernel log, whose records a holder of a `KernelLog` capability reads as data
+with `SYS_KERNEL_LOG_READ` ([kernel-log.md](kernel-log.md)). In a normally-composed boot that holder
+is init-logd and then logd, which keeps each record in the kernel's slot of its history, so every
+holder of `logd.query` or `logd.follow` reads the records as well, and a session's `logd.read` whose
+read scope shows the system's origin ([services/logd/README.md](../../../services/logd/README.md)).
+Only the serial-only class ([docs/console-model.md](../../../docs/console-model.md) § Ownership
+across the boot lifecycle) is not userspace-readable. A line becomes a record only through
+`kprintln!` and `kprintln_fault!` ([kernel-log.md](kernel-log.md) § Print classes); the serial-only
+sinks never make one. The `USERSPACE FAULT` dumps (`kprintln_fault!`), which reach the kernel log's
+reader while one is attached and otherwise the serial port only, print the faulting thread's *own*
+user registers, not kernel addresses, and on x86-64 an error code whose present bit is cleared for a
 page fault at or above the user half's top, as the fault message's is (§ Surface inventory, the
-fault message); the raw error code of such a fault is on no line they print. The
-`fault unhandled` line ahead of one prints only the thread id and the fault handler's own
-decline-reason word, or the kernel's own cause. Every kernel VA outside the low-VA identity
-mappings (the boot-stack mapping and, until Phase 8, the AP trampoline page, whose VAs equal their
-physical addresses) lies in one of the two regions KASLR randomizes (the image or the direct map;
-see [docs/memory-model.md](../../../docs/memory-model.md) § Virtual Address Space Layout), so
+fault message); the raw error code of such a fault is on no line they print. The `fault unhandled`
+line ahead of one prints only the thread id and the fault handler's own decline-reason word, or the
+kernel's own cause. Every kernel VA outside the low-VA identity mappings (the boot-stack mapping
+and, while an application processor starts, the AP trampoline page, whose VAs equal their physical
+addresses) lies in one of the two regions KASLR randomizes (the image or the direct map; see
+[docs/memory-model.md](../../../docs/memory-model.md) § Virtual Address Space Layout), so
 kernel-pointer console output is governed by the serial-only rule below; it must not be routed to
 any userspace-reachable IPC or log channel.
 

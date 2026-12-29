@@ -45,7 +45,7 @@ the free path.
 Beyond the bootstrap pool, memmgr also receives RAM at init's reap
 (`DONATE_MEMORY_CAPS`: RAM caps beyond the bootstrap round, init's
 `MemoryAlloc` leftovers, init's ELF segments, InitInfo, stack, boot-module ELF
-sources, reclaim scratch, AP trampoline; see
+sources, reclaim scratch; see
 [`services/init/docs/bootstrap.md`](../../init/docs/bootstrap.md#handover)
 §"Handover"). Both entry points feed the same free
 pool, so every pool frame is uniform anonymous RAM: a consumer may map any of

@@ -7,11 +7,10 @@
 //! bookkeeping, and driver-settle bookkeeping for devmgr.
 //!
 //! The tables' formats (the ACPI RSDP, system description table header, XSDT,
-//! MCFG and MADT structures, the DMAR's remapping structures, the SPCR, and the
-//! flattened device tree) are decoded by `firmware_tables`
-//! (`shared/firmware-tables`); this crate interprets what they hold. It reads
-//! the FADT's fields (`PM1a_CNT_BLK` for the shutdown broker's check among
-//! them) and finds the PCI ECAM windows of a flattened device tree, computes
+//! MCFG and MADT structures, the FADT, the DMAR's remapping structures, the
+//! SPCR, and the flattened device tree) are decoded by `firmware_tables`
+//! (`shared/firmware-tables`); this crate interprets what they hold. It
+//! finds the PCI ECAM windows of a flattened device tree, computes
 //! ECAM register offsets, a function's configuration-space page, BAR sizes, the
 //! Command register values devmgr writes, the capability-list walk with the MSI
 //! and MSI-X capability fields, and the Function Level Reset fields, runs that
@@ -52,7 +51,7 @@
 //! system sleep and restores it after, bus mastering off until the IOMMU is
 //! back (`sleep`), and bounds the registry requests that hold a worker while
 //! they wait (`waits`) and the jobs the control thread takes in one turn
-//! (`turn`). The contract of the interpretations, the FADT and the MADT, the
+//! (`turn`). The contract of the interpretations, the MADT, the
 //! DMAR's device scopes, the AML walk with its resource templates and the
 //! device tree's ECAM windows, is one property, that of the configuration-space
 //! walk another, that of the acpid requests a third and that of the requests a
@@ -114,7 +113,7 @@ mod tests
 
     use crate::dmar::Scopes;
     use crate::dtb::PciEcams;
-    use crate::{acpi, acpid, aml, dmar, property, rimt};
+    use crate::{acpi, aml, dmar, property, rimt};
 
     /// The checked-in inputs of the fuzz target `target` of the kinds given
     /// (`seeds`, `regressions`).
@@ -157,39 +156,6 @@ mod tests
     {
         let seeds = fuzz_inputs("devmgr-firmware", &["seeds"]);
         let any = |accepts: &dyn Fn(&[u8]) -> bool| seeds.iter().any(|s| accepts(s));
-        assert!(
-            any(&|s| acpi::fadt_rtc_registers(s).is_some()),
-            "the RTC's registers"
-        );
-        assert!(any(&|s| acpi::fadt_dsdt_phys(s).is_some()), "the DSDT");
-        assert!(any(&|s| acpi::fadt_facs_phys(s).is_some()), "the FACS");
-        assert!(any(&|s| acpi::fadt_sci_int(s).is_some()), "SCI_INT");
-        for block in [
-            acpi::FadtBlock::Pm1aEvt,
-            acpi::FadtBlock::Pm1aCnt,
-            acpi::FadtBlock::Gpe0,
-            acpi::FadtBlock::SmiCmd,
-        ]
-        {
-            assert!(
-                any(&|s| acpi::fadt_io_block(s, block).is_some()),
-                "{block:?}"
-            );
-        }
-        for register in [acpi::SleepRegister::Control, acpi::SleepRegister::Status]
-        {
-            assert!(
-                any(&|s| acpi::fadt_sleep_register(s, register).is_some()),
-                "{register:?}"
-            );
-        }
-        for space in [acpid::Space::Io, acpid::Space::Memory]
-        {
-            assert!(
-                any(&|s| acpi::fadt_reset_register(s).is_some_and(|r| r.register.space == space)),
-                "RESET_REG in {space:?}"
-            );
-        }
         assert!(
             any(&|s| acpi::madt_well_formed(s)
                 && acpi::madt_source_overrides(s).is_some_and(|mut o| o.next().is_some())
@@ -287,12 +253,9 @@ mod tests
         use firmware_tables::spcr::{Spcr, SpcrBase, SpcrInterrupt, spcr};
 
         use crate::acpi::{
-            FadtBlock, FixedRegister, IoApic, IoBlock, ResetRegister, SleepRegister,
-            SourceOverride, fadt_dsdt_phys, fadt_facs_phys, fadt_io_block, fadt_reset_register,
-            fadt_rtc_registers, fadt_sci_int, fadt_sleep_register, madt_interrupt_controllers,
-            madt_io_apics, madt_source_overrides, madt_well_formed, sci_gsi,
+            IoApic, SourceOverride, madt_interrupt_controllers, madt_io_apics,
+            madt_source_overrides, madt_well_formed,
         };
-        use crate::acpid::Space;
         use crate::dmar::{PciScope, Scopes};
         use crate::dtb::PciEcams;
 
@@ -338,8 +301,6 @@ mod tests
             let qemu = Some(*b"BXPC    ");
             for (name, length, signature, oem) in [
                 ("xsdt", 68, b"XSDT", qemu),
-                ("fadt-q35", 276, b"FACP", qemu),
-                ("fadt-hardware-reduced", 268, b"FACP", qemu),
                 ("mcfg", 60, b"MCFG", qemu),
                 ("mcfg-segments", 92, b"MCFG", qemu),
                 ("madt-x86", 126, b"APIC", qemu),
@@ -418,116 +379,6 @@ mod tests
             assert_eq!(
                 madt_interrupt_controllers(&riscv).map(Iterator::collect::<Vec<_>>),
                 Some(vec![(0x2800_0000, 0x1000), (0xC00_0000, 0x8000)])
-            );
-        }
-
-        pub(super) fn fadts()
-        {
-            let q35 = seed("fadt-q35");
-            assert_eq!(fadt_rtc_registers(&q35), Some([0, 0, 0x32]));
-            assert_eq!(fadt_dsdt_phys(&q35), Some(0x7FFE_0040));
-            assert_eq!(fadt_facs_phys(&q35), Some(0x7FFE_0000));
-            assert_eq!(fadt_sci_int(&q35), Some(9));
-            let block = |block| fadt_io_block(&q35, block);
-            assert_eq!(
-                block(FadtBlock::Pm1aEvt),
-                Some(IoBlock {
-                    port: 0x600,
-                    count: 4,
-                    value: 0
-                })
-            );
-            assert_eq!(
-                block(FadtBlock::Pm1aCnt),
-                Some(IoBlock {
-                    port: 0x604,
-                    count: 2,
-                    value: 0
-                })
-            );
-            assert_eq!(
-                block(FadtBlock::Gpe0),
-                Some(IoBlock {
-                    port: 0x620,
-                    count: 16,
-                    value: 0
-                })
-            );
-            assert_eq!(
-                block(FadtBlock::SmiCmd),
-                Some(IoBlock {
-                    port: 0xB2,
-                    count: 1,
-                    value: 0xF1
-                })
-            );
-            assert_eq!(fadt_sleep_register(&q35, SleepRegister::Control), None);
-            assert_eq!(fadt_sleep_register(&q35, SleepRegister::Status), None);
-            assert_eq!(
-                fadt_reset_register(&q35),
-                Some(ResetRegister {
-                    register: FixedRegister {
-                        space: Space::Io,
-                        address: 0xCF9
-                    },
-                    value: 0xF,
-                })
-            );
-            let overrides = madt_source_overrides(&seed("madt-x86"))
-                .unwrap()
-                .collect::<Vec<_>>();
-            assert_eq!(
-                fadt_sci_int(&q35).map(|sci| sci_gsi(overrides.iter().copied(), sci)),
-                Some(9)
-            );
-        }
-
-        pub(super) fn hardware_reduced_fadt()
-        {
-            let reduced = seed("fadt-hardware-reduced");
-            assert_eq!(fadt_rtc_registers(&reduced), None);
-            assert_eq!(fadt_dsdt_phys(&reduced), Some(0x8000_1000));
-            assert_eq!(fadt_facs_phys(&reduced), None);
-            assert_eq!(fadt_sci_int(&reduced), None);
-            for block in [
-                FadtBlock::Pm1aEvt,
-                FadtBlock::Pm1aCnt,
-                FadtBlock::Gpe0,
-                FadtBlock::SmiCmd,
-            ]
-            {
-                assert_eq!(fadt_io_block(&reduced, block), None, "{block:?}");
-            }
-            assert_eq!(
-                fadt_sleep_register(&reduced, SleepRegister::Control),
-                Some(FixedRegister {
-                    space: Space::Memory,
-                    address: 0x10_0004
-                })
-            );
-            assert_eq!(
-                fadt_sleep_register(&reduced, SleepRegister::Status),
-                Some(FixedRegister {
-                    space: Space::Io,
-                    address: 0x3000
-                })
-            );
-            assert_eq!(
-                fadt_reset_register(&reduced),
-                Some(ResetRegister {
-                    register: FixedRegister {
-                        space: Space::Memory,
-                        address: 0x10_0000
-                    },
-                    value: 0x55,
-                })
-            );
-            let overrides = madt_source_overrides(&seed("madt-x86"))
-                .unwrap()
-                .collect::<Vec<_>>();
-            assert_eq!(
-                fadt_sci_int(&reduced).map(|sci| sci_gsi(overrides.iter().copied(), sci)),
-                None
             );
         }
 
@@ -613,8 +464,6 @@ mod tests
         qemu_seeds::headers();
         qemu_seeds::mcfgs();
         qemu_seeds::madts();
-        qemu_seeds::fadts();
-        qemu_seeds::hardware_reduced_fadt();
         qemu_seeds::dmar();
         qemu_seeds::spcr_and_device_trees();
     }

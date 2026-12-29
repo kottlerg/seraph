@@ -47,7 +47,7 @@ core/kernel/src/arch/
 │   ├── syscall.rs  ├── cpu.rs      ├── console.rs    ├── trap_frame.rs
 │   ├── gdt.rs      ├── idt.rs      ├── ioapic.rs     ├── fpu.rs
 │   ├── platform.rs ├── ap_trampoline.rs ├── entropy.rs ├── speculation.rs
-│   ├── pmu.rs      └── shadow_stack.rs
+│   ├── pmu.rs      ├── shadow_stack.rs └── sleep.rs
 └── riscv64/
     ├── mod.rs      ├── aia.rs      # APLIC (MSI mode) and IMSIC
     ├── aia_encoding.rs # AIA register-map arithmetic; no arch-module deps
@@ -55,7 +55,8 @@ core/kernel/src/arch/
     ├── syscall.rs  ├── cpu.rs      ├── console.rs    ├── trap_frame.rs
     ├── gdt.rs      ├── idt.rs      ├── sbi.rs        ├── fpu.rs
     ├── platform.rs ├── ap_trampoline.rs ├── entropy.rs ├── speculation.rs
-    ├── shadow_stack.rs ├── pmu.rs     ├── sse.rs        # SBI SSE: hardlockup delivery
+    ├── shadow_stack.rs ├── pmu.rs     ├── sleep.rs
+    ├── sse.rs      # SBI SSE: hardlockup delivery
     └── encoding.rs # F/D/V, page/tick math, PTE permissions; no arch-module deps
 ```
 
@@ -269,9 +270,6 @@ pub unsafe fn enable_nx();
 /// Read the current stack pointer (`rsp` / `sp`) before page-table activation.
 pub fn read_stack_pointer() -> u64;
 
-/// Clear the kernel identity-map leaf for `pa` and shoot it down on every CPU.
-pub unsafe fn unmap_identity_page(pa: u64);
-
 /// Whether a CPU may cache a not-present entry, so that a page made present
 /// again can fault on a CPU that kept it until that CPU flushes: `false` on
 /// x86-64, `true` on RISC-V (no Svvptc requirement).
@@ -305,7 +303,8 @@ pub unsafe fn flush_kernel_page(virt: u64);
 /// INVPCID's all-context form with tagged TLBs and a CR3 reload without them;
 /// RISC-V `sfence.vma zero, zero`. The kernel-stack guards' flush at a
 /// switch-in and in `sched::enter` before init's first run
-/// (memory-internals.md § Kernel Stack Guards).
+/// (memory-internals.md § Kernel Stack Guards), and that of a CPU that enters or
+/// leaves the online set (memory-internals.md § SMP TLB Shootdown).
 pub unsafe fn flush_all_contexts();
 ```
 
@@ -486,6 +485,9 @@ pub fn are_enabled() -> bool;
 /// APLIC domain implements), indexed by id (`aia::init_route_storage`).
 pub unsafe fn init(allocator: &mut mm::BuddyAllocator);
 pub unsafe fn init_ap();
+/// CPU `cpu`'s device-interrupt slots, empty when it has none: a CPU that starts
+/// after a stop delivers each occupied one once (cpu-stop.md § Interrupts).
+pub fn device_slots(cpu: usize) -> &'static [irq::SlotEntry];
 /// Initialise the BSP's own interrupt-controller state that needs its per-CPU
 /// pointer, once, after `init` and `percpu::init_bsp`: RISC-V's BSP IMSIC file,
 /// whose first AIA CSR access recovers from a trap (`init_ap` does the same for
@@ -515,6 +517,11 @@ pub unsafe fn init_bsp_local();
 /// `mask` and `unmask` both hold `IOAPIC_LOCK`, and each writes the line's kept
 /// low dword with no read of the entry.
 pub fn acknowledge(irq: u32);
+/// End a delivery of `irq` that this CPU accepted and lost over a stop, with the
+/// line masked and no interrupt in service: on x86-64 an EOI of the line's I/O
+/// APIC pin when its entry still waits for one (cpu-stop.md § Interrupts);
+/// nothing on RISC-V, whose APLIC keeps nothing of a delivery it forwarded.
+pub fn acknowledge_lost(irq: u32);
 pub fn mask(irq: u32);
 pub fn unmask(irq: u32);
 
@@ -616,9 +623,12 @@ returns for the claimed identity of the hart's IMSIC row, which `dispatch_extern
 identity the IPIs hold in every file is claimed first and has no entry a source can take).
 
 **Delivery destination.** Each routed line is delivered to one CPU, chosen when the line is
-routed: the boot CPUs in turn, by logical index (`irq::next_target_cpu`), so device
-interrupts spread over the CPUs rather than all landing on the boot CPU. A message-signaled
-target takes its CPU the same way at its mint. On x86-64 the turn skips CPUs with no free device
+routed: the boot CPU, the one that stays up when the machine goes to sleep
+([power-management.md](../../../docs/power-management.md) § An event that arrives before the
+sleep), or, when that cannot take the line, the next CPU in turn (`irq::line_target_cpu`). A
+message-signaled target takes the CPUs in turn at its mint, by logical index
+(`irq::next_target_cpu`), so messages, which a PCI device uses where it can, spread over the CPUs.
+What a CPU can take is one rule for both. On x86-64 the turn skips CPUs with no free device
 vector, and, with interrupt remapping off, CPUs whose APIC id is `0xFF` or above: an I/O APIC
 redirection entry cannot name a wider id in physical destination mode, and `0xFF` is the
 broadcast id, which delivers to every CPU; a compatibility-format message address has the same
@@ -628,7 +638,7 @@ above; `IRQ_REMAP_ON_EXTENDED` places a source on any APIC id. On RISC-V the tur
 skips CPUs whose IMSIC file has no free identity, and the line's APLIC source targets an
 identity in the chosen hart's supervisor-level IMSIC file, so exactly one hart takes and
 claims it. The line's route chooses the CPU, and the line keeps it until it is released, once
-neither a route holder nor a binding remains; the next route takes the next CPU in turn.
+neither a route holder nor a binding remains; the next route chooses afresh.
 
 Per-CPU table allocation that exists on one architecture only (on x86-64 the GDT/TSS, AP IST
 stacks, NMI-backtrace storage, and the device-vector rows; on RISC-V each CPU's IMSIC identity
@@ -688,6 +698,9 @@ discovered timebase, per
 /// period (BSP), or the per-AP equivalent. Call after `interrupts::init`.
 pub unsafe fn init(period_us: u64);
 pub unsafe fn init_ap(period_us: u64);
+/// Stop this CPU's timer, a pending tick included, until `init_ap` starts it
+/// again (cpu-stop.md § The stop). Call with interrupts disabled.
+pub unsafe fn stop_this_cpu();
 
 /// Monotonic system-wide tick counter (units of timer periods), derived from the
 /// monotonic clock (over the x86-64 TSC or the RISC-V `time` CSR), and its rate.
@@ -1019,6 +1032,11 @@ pub unsafe fn select_mitigations();
 /// AP), through whose code segment that `#GP` is delivered.
 pub unsafe fn apply_mitigations_this_cpu();
 
+/// Flush the branch predictions of the calling CPU, which stops, so that its
+/// next start takes none that user mode trained (x86-64: an IBPB where the CPU
+/// has one; RISC-V: nothing). No thread runs on it before that start.
+pub unsafe fn flush_predictions_for_stop();
+
 /// One word of the mitigation state for `SYS_SYSTEM_INFO(SpeculationControls)`:
 /// the view `view` names (`SPECULATION_VIEW_*`), `InvalidArgument` for an
 /// unknown view, and `NotSupported` for every view on RISC-V.
@@ -1064,9 +1082,12 @@ pub unsafe fn apply_grant(state: &ArchPmu, reader: bool);
 /// `hardlockup::on_overflow`; returns the overflow period in counted cycles, or why the CPU did
 /// not arm (`NotArmed`, which the boot log names). riscv64 takes the overflow through the SBI SSE
 /// local PMU overflow event (`sse`), x86-64 as an NMI from the local APIC's performance-counter
-/// entry (`idt::nmi_handler`). Called once per CPU at its bring-up, by `perfmon::arm_this_cpu`,
+/// entry (`idt::nmi_handler`). Called once at every start of the CPU, by `perfmon::arm_this_cpu`,
 /// after `init`, once the CPU's timer runs, with interrupts disabled.
 pub unsafe fn arm_hardlockup(state: &ArchPmu) -> Result<u64, NotArmed>;
+/// Disarm it, armed or not, so that no overflow comes: the CPU is about to stop.
+/// Call with interrupts disabled.
+pub unsafe fn disarm_hardlockup(state: &ArchPmu);
 
 impl ArchPmu
 {
@@ -1246,6 +1267,46 @@ impl TrapFrame {
 
 ---
 
+## `sleep` — `arch::current::sleep`
+
+What `SYS_SYSTEM_SLEEP` ([syscalls.md](syscalls.md) § `SYS_SYSTEM_SLEEP`) asks of the architecture.
+The order of the checks is neutral (`syscall::sleep`).
+
+```rust
+/// Phase 6: decide whether the platform can sleep. x86-64 accepts the handover's sleep
+/// registers, or drops them with one line naming the defect (`SleepRegisters::check`, against
+/// the memory map and the apertures Phase 7 mints from); RISC-V reads none of them and probes
+/// the firmware for SUSP.
+pub unsafe fn init(
+    record: &SleepRegisters,
+    map: &[MemoryMapEntry],
+    apertures: impl Iterator<Item = (u64, u64)>,
+);
+
+/// The operand word decoded, or `None` when a bit it does not define is set. x86-64: the two
+/// `SLP_TYP` values. RISC-V: empty, from 0.
+pub struct Operand;
+pub fn operand(word: u64) -> Option<Operand>;
+
+/// The capability that authorises a sleep, resolved and held for the call. x86-64: `IoPort`
+/// with Use, or `Mmio` with Map and Write. RISC-V: `SbiControl` with Suspend.
+pub struct Authority;
+pub unsafe fn authority(cspace: *mut CSpace, handle: u64) -> Result<Authority, SyscallError>;
+
+/// Whether `init` found a way to sleep.
+pub fn can_sleep() -> bool;
+
+/// Whether the authority covers the whole sleep control register; always on RISC-V, which has
+/// none.
+pub fn covers(authority: &Authority) -> bool;
+
+/// Enter the sleep. Returns `NotSupported`, having written nothing and called no firmware,
+/// until the architecture has a resume path.
+pub fn enter(operand: Operand) -> Result<u64, SyscallError>;
+```
+
+---
+
 ## Module-level constants and free functions — `arch::current::*`
 
 Cross-architecture items that live directly on the arch module rather than in a per-concern
@@ -1392,7 +1453,7 @@ pub fn platform::mmio_direct_map_regions(
 pub unsafe fn ap_trampoline::setup_trampoline(trampoline_pa: u64);
 /// Start one AP (x86-64 INIT+SIPI; RISC-V SBI HSM `hart_start`). Every AP reads
 /// its parameters from the one block in the trampoline page, so APs start
-/// sequentially: the previous AP must be online (`APS_READY` observed) first.
+/// sequentially: the previous AP must be online (`cpu_online::is_online`) first.
 /// x86-64 returns `true` whenever it returns (SIPI delivery is unacknowledged)
 /// and halts through `fatal` when the kernel root page table lies above 4 GiB;
 /// RISC-V orders its stores of the trampoline and the parameters before the
@@ -1410,6 +1471,12 @@ pub unsafe fn ap_trampoline::start_ap(
 /// `hart_get_status` returns, or `Some(Err(error))` with its SBI error; x86-64
 /// `None`, where nothing records a start.
 pub fn ap_trampoline::firmware_start_status(hw_id: u32) -> Option<Result<u64, i64>>;
+/// The status `firmware_start_status` gives a stopped hart (SBI HSM `STOPPED`).
+pub const ap_trampoline::FIRMWARE_STOPPED: u64;
+/// Halt this CPU until its next `start_ap`, with interrupts disabled: x86-64
+/// `hlt` in a loop, which the start's INIT ends, and never returns; RISC-V SBI HSM
+/// `hart_stop`, which returns only when the firmware refuses.
+pub unsafe fn ap_trampoline::halt_until_start();
 ```
 
 ---

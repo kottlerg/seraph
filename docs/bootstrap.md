@@ -80,13 +80,10 @@ and per-phase failure behavior are in
 is the capability-minting phase: the kernel mints the initial capability
 set from `BootInfo.memory_map` (via the drained buddy), `mmio_apertures`,
 `kernel_mmio` (the RISC-V console UART), `acpi_rsdp`, `device_tree`, `pstore`,
-`modules`, and the `reclaim_ranges` entries without `RECLAIM_FLAG_LATE`,
-and populates the root CSpace that Phase 9 hands to init (see
+`modules`, and `reclaim_ranges`, and populates the root CSpace that Phase 9 hands to init (see
 [initialization.md § Phase 7](../core/kernel/docs/initialization.md#phase-7-capability-system);
 the full initial set is enumerated in
 [capability-model.md § Initial Capability Distribution](capability-model.md#initial-capability-distribution)).
-Late reclaim ranges are minted into that CSpace in
-[Phase 8](../core/kernel/docs/initialization.md#phase-8-scheduler-and-smp-bringup).
 Downstream documents
 ([`device-management.md`](device-management.md),
 [`userspace-memory-model.md`](userspace-memory-model.md)) anchor their

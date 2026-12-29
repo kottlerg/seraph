@@ -296,7 +296,9 @@ mod live
     /// Point this CPU's shadow-stack registers at `pl0_ssp`, a supervisor
     /// token `setssbsy` takes, and at the interrupt SSP table of the pages at
     /// `cpu_pages`, and set `CR4.CET`. Shadow stacks stay off until
-    /// [`enable`].
+    /// [`enable`]: `IA32_S_CET` is cleared first, since it survives the INIT
+    /// that restarts a CPU, which clears `CR4.CET`, and would otherwise turn
+    /// them on here with no stack.
     ///
     /// # Safety
     /// Ring 0, interrupts disabled, `CET_SS` present; both addresses name pages
@@ -306,6 +308,8 @@ mod live
         // SAFETY: ring 0 and `CET_SS` present (caller contract), so the MSRs
         // exist and CR4.CET may be set; CR0.WP is set (`verify_baseline`, the
         // AP trampoline), which CR4.CET requires.
+        unsafe { cpu::write_msr(IA32_S_CET, 0) };
+        // SAFETY: as above.
         unsafe { cpu::write_msr(IA32_PL0_SSP, pl0_ssp) };
         // SAFETY: as above.
         unsafe { cpu::write_msr(IA32_INTERRUPT_SSP_TABLE_ADDR, cpu_layout(cpu_pages).table) };
@@ -408,8 +412,9 @@ mod live
 
     /// Turn shadow stacks on for this CPU: set `IA32_S_CET.SH_STK_EN` and run
     /// `setssbsy`, which takes the supervisor token `IA32_PL0_SSP` names and
-    /// starts an empty shadow stack below it. The argument, that token's
-    /// address, goes unread: the MSR holds it (riscv64 takes it from here).
+    /// starts an empty shadow stack below it. The argument is that token's
+    /// address: `clrssbsy` first frees the token, which a restarted CPU left busy
+    /// when it stopped; on a free one it only sets the carry flag.
     ///
     /// Returns with a `jmp` to its return address, not a `ret`, since the new
     /// shadow stack holds no copy of it. No frame that was live before the call
@@ -420,7 +425,7 @@ mod live
     /// After `prepare_boot_cpu` or `prepare_ap` on this CPU, with interrupts
     /// disabled, from a function that never returns.
     #[unsafe(naked)]
-    pub unsafe extern "C" fn enable(_token: u64)
+    pub unsafe extern "C" fn enable(token: u64)
     {
         core::arch::naked_asm!(
             "pop r11",          // the return address, kept off the shadow stack
@@ -428,6 +433,7 @@ mod live
             "mov eax, {sh_stk_en}",
             "xor edx, edx",
             "wrmsr",
+            "clrssbsy [rdi]",   // a token a stop left busy is free again
             "setssbsy",         // SSP := IA32_PL0_SSP, the token marked busy
             "jmp r11",
             s_cet = const IA32_S_CET,

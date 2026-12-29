@@ -943,8 +943,9 @@ impl Configuration
         }
     }
 
-    /// The next function the wake found gone, whose driver the caller
-    /// withdraws at once; each is named once.
+    /// The next function the wake found gone, whose driver the caller withdraws
+    /// once the IOMMU is settled, before [`Self::settle`], since only then can a
+    /// unit block the device; each is named once.
     pub fn next_removed(&mut self) -> Option<Address>
     {
         let saved = self

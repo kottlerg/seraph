@@ -186,16 +186,16 @@ fn add_namespace_device(device: &aml::AmlDevice<'_>, records: &mut PlatformRecor
 
 /// Give every record that carries a CMOS RTC identifier what the FADT says of
 /// the RTC: the indices of its alarm date and century registers as device info,
-/// and a wake mark on its line when its alarm wakes the
-/// machine through the fixed RTC event, which no `_CRS` says.
+/// and a wake mark on its line when its alarm wakes the machine through the
+/// fixed RTC event, which no `_CRS` says.
 fn describe_cmos(caps: &caps::DevmgrCaps, records: &mut PlatformRecords)
 {
     let Some((registers, wakes)) =
         tables::locate_table_by_sig(&caps.firmware, *b"FACP").and_then(|fadt| {
             tables::with_acpi_table(&caps.firmware, fadt, |table| {
                 Some((
-                    firmware::acpi::fadt_rtc_registers(table),
-                    firmware::acpi::fadt_rtc_wakes(table),
+                    firmware_tables::fadt::fadt_rtc_registers(table),
+                    firmware_tables::fadt::fadt_rtc_wakes(table),
                 ))
             })
         })

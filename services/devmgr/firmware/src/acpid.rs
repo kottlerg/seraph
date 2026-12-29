@@ -18,6 +18,8 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 use firmware_tables::EcamLocation;
+/// The address spaces devmgr grants acpid regions of.
+pub use firmware_tables::fadt::Space;
 use ipc::devmgr_labels::{PRT_NO_ROUTE, WINDOW_BUS, WINDOW_IO, WINDOW_MEMORY};
 
 use crate::aml::CrsResource;
@@ -52,16 +54,6 @@ pub const MAX_REGION_PAGES: usize = 1024;
 pub const MAX_HOST_BRIDGES: usize = 256;
 
 // ── Ranges and region grants ──────────────────────────────────────────
-
-/// An ACPI address space devmgr grants regions of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Space
-{
-    /// `SystemMemory`.
-    Memory,
-    /// `SystemIO`.
-    Io,
-}
 
 /// A half-open range `[base, end)` of one space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

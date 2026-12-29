@@ -1486,7 +1486,7 @@ The procedure passes when all three hold. The core-death write itself, pwrmgr's 
 `SLEEP_CONTROL_REG`, is not run: no route kills a core member on real hardware, since no core
 service carries a hook that could make it die (§ Core death), and the `shutdown` case's death boots
 run on q35. Host tests cover what the write depends on: devmgr's sleep registers read from a
-hardware-reduced FADT (`services/devmgr/firmware`), the value written
+hardware-reduced FADT (`shared/firmware-tables`), the value written
 (`ipc::acpid_labels::sleep_control_value`), acpid's writes (`acpid::power`) and pwrmgr's reading of
 the `QUERY_SLEEP` answer (`pwrmgr::power_off`).
 
@@ -2504,6 +2504,8 @@ surface is these files as a whole:
 - `core/kernel/src/percpu.rs` (per-CPU data and its slabs);
 - `core/kernel/src/arch/x86_64/ap_trampoline.rs` and `core/kernel/src/arch/riscv64/ap_trampoline.rs`
   (AP and hart bringup);
+- `core/kernel/src/ap_start.rs`, `core/kernel/src/cpu_stop.rs` and `core/kernel/src/cpu_online.rs`
+  (the start of an AP, its stop and restart, and the set of CPUs that are online);
 - `core/kernel/src/mm/tlb_shootdown.rs` (the TLB-shootdown broadcast);
 - `core/kernel/src/mm/tag_allocator.rs` (the per-CPU address-space tags, whose count it fits to
   the CPU count);
@@ -2614,6 +2616,7 @@ element or allocation is off the surface.
 ```sh
 B=$(git merge-base <head> origin/master)
 git diff --stat "$B" <head> -- core/kernel/src/cpu_mask.rs core/kernel/src/percpu.rs \
+    core/kernel/src/ap_start.rs core/kernel/src/cpu_stop.rs core/kernel/src/cpu_online.rs \
     core/kernel/src/mm/tlb_shootdown.rs core/kernel/src/mm/tag_allocator.rs \
     'core/kernel/src/arch/*/ap_trampoline.rs'
 S='MAX_CPUS|AtomicCpuMask|MaskSource|mask_words|set_boot_cpu_count|alloc_zeroed_slab|slab_pages'

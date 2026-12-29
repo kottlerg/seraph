@@ -209,11 +209,13 @@ leaf unless the caller asks it to split the leaf, as memmgr's eviction clock doe
 
 ### W^X Enforcement
 
-No page is simultaneously writable and executable, with one boot-time exception: the AP
-trampoline page is identity-mapped read/write/execute from Phase 3 until SMP bringup
-retires it in Phase 8. This is enforced at the page table level using the NX bit (x86-64)
-and the equivalent execute permission control on RISC-V. The kernel image itself follows
-W^X: text is executable but not writable; data is writable but not executable.
+No page is simultaneously writable and executable, with one exception: the startup page of the
+application processors is identity-mapped read/write/execute while one of them is started, from
+Phase 3 until the last is online in Phase 8, and during each later start of a stopped CPU
+([core/kernel/docs/cpu-stop.md](../core/kernel/docs/cpu-stop.md) § The restart). No capability
+covers the page. This is enforced at the page table level using the NX bit (x86-64) and the
+equivalent execute permission control on RISC-V. The kernel image itself follows W^X: text is
+executable but not writable; data is writable but not executable.
 
 On x86-64, kernel-side W^X additionally depends on `CR0.WP` (supervisor write-protect);
 without it a ring-0 write would bypass a read-only page permission. `CR0.WP` is required by
@@ -332,15 +334,12 @@ the free memory that leaves once its own page tables map all RAM, at Phase 3; se
 ### Bootloader Scratch Reclamation
 
 Pages the bootloader allocated for its own scratch use, its stack aside, are recorded in
-`BootInfo.reclaim_ranges` and minted as reclaimable Memory caps into
-init's CSpace by the kernel-initialisation reclaim-minting steps. See
-[`core/kernel/docs/initialization.md`](../core/kernel/docs/initialization.md)
-Phase 7 (standard reclaim mint) and Phase 8 (`RECLAIM_FLAG_LATE`
-late-mint for the AP trampoline page) for the authoritative
-mechanism. Neither bootloader scratch nor firmware leftovers reach userspace
-with their contents intact: Phase 9 zeroes every recorded range before init
-runs, and Phase 7 zeroes every page of free RAM it drains into Memory caps,
-the bootloader's own stack among them.
+`BootInfo.reclaim_ranges` and minted as reclaimable Memory caps into init's CSpace in Phase 7
+([`core/kernel/docs/initialization.md`](../core/kernel/docs/initialization.md) § Phase 7). The AP
+trampoline page is not among them: the kernel keeps it. Neither bootloader scratch nor firmware
+leftovers reach userspace with their contents intact: Phase 9 zeroes every recorded range before
+init runs, and Phase 7 zeroes every page of free RAM it drains into Memory caps, the bootloader's
+own stack among them.
 
 ### Buddy Allocator
 

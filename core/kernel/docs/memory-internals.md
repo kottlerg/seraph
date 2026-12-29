@@ -844,7 +844,8 @@ into its own slot, sets the pending bit of each target CPU, then sends the IPI:
 2. Bump the space's tlb_gen and fence (so a switched-away CPU flushes on
    reactivation); read active_cpus; exclude the current CPU.
 3. Publish (root, virt, pages, tag) into this CPU's request slot and set each
-   target's pending bit (the bit doubles as the per-target liveness/ack badge).
+   target's pending bit (the bit doubles as the per-target liveness/ack badge), then
+   fence and clear the bits of targets that are not online.
 4. Send the shootdown IPI to the targets and wait for every pending bit to clear.
 ```
 
@@ -862,6 +863,15 @@ single-page slot serviced after the window opens executes its `sfence.vma`-famil
 inside the open window — architecturally legal (the closing fence still completes the queued
 `sinval.vma`s), just not part of the batch. Preemption stays disabled across the whole
 edit-then-shootdown sequence.
+
+A stopped CPU ([cpu-stop.md](cpu-stop.md) § The online set) neither answers a request nor misses
+one. The initiator publishes its request, fences (`SeqCst`), and takes the CPUs that are not online
+out of it (`cpu_online::release_offline`). A CPU that stops leaves the online set, fences, and
+answers every request that names it with a flush of its whole TLB (`answer_at_stop`); it reads
+nothing of a request but its own bit, since an initiator that released it can be writing the next
+request into the slot. So the initiator sees that the CPU left, or the CPU sees the request. A CPU
+that starts enters the set, fences, and flushes its whole TLB, global entries included: the
+initiator sees it online and waits for it, or its flush follows the entry's edit.
 
 The shootdown is **not** issued unconditionally. Each rewrite is classified as it
 commits (`MapOutcome`):
@@ -1323,6 +1333,7 @@ donation-record mechanism.
 [Page Tables](../../boot/docs/page-tables.md), [core/kernel/README.md](../README.md),
 [Architecture Abstraction Layer](arch-interface.md),
 [Capability Subsystem Internals](capability-internals.md),
+[Stopping and Restarting a CPU](cpu-stop.md),
 [Kernel Cross-Boundary Disclosure Inventory](cross-boundary-disclosure.md),
 [Kernel Initialization Sequence](initialization.md), [IPC Subsystem Internals](ipc-internals.md),
 [Return-Address Integrity](return-address-integrity.md), [Scheduler Internals](scheduler.md),

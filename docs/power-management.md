@@ -8,16 +8,27 @@ architecture's test proves.
 
 ## Implementation Status
 
-Design intent; not yet implemented: every statement about a sleep in this document but those of §
-Before the sleep and § After the wake about devmgr's device phase. No path suspends the system
-today. devmgr takes the device phase on request, and nothing but svctest requests it; the `tpm` and
-`rtc` drivers suspend and resume, and the `block` driver refuses its `SUSPEND` until it has hooks of
-its own, so every phase ends in an abort. The launch of a machine that can sleep exists,
-`cargo xtask run --suspend` ([build-system.md](build-system.md) § QEMU and Firmware). The statements
-about what exists already (the driver restart, the IOMMU driver restart, the interrupt debt, S5, the
-power button) describe the code, and each links the document that owns it. § Evidence records what
-QEMU does, as measured with a throwaway EFI program that enters the sleep state itself; no Seraph
-code has slept.
+No path suspends the system today. Three parts of one exist:
+
+- The call, `SYS_SYSTEM_SLEEP` ([syscalls.md](../core/kernel/docs/syscalls.md)
+  § `SYS_SYSTEM_SLEEP`), with its authority, the order of its checks, the handover of the sleep
+  registers and the delivery of every wired line to the boot CPU. It makes every check of § The
+  Sleep Entry and § An event that arrives before the sleep that needs no other CPU stopped, and then
+  refuses with `NotSupported` where the machine would go to sleep, on both architectures, until the
+  architecture's resume path exists ([#1933](https://github.com/kottlerg/seraph/issues/1933) on
+  riscv64, [#1934](https://github.com/kottlerg/seraph/issues/1934) on x86-64).
+- The stop of an application processor and its start again
+  ([cpu-stop.md](../core/kernel/docs/cpu-stop.md)), which no sleep uses yet.
+- devmgr's device phase, § Before the sleep and § After the wake. devmgr takes it on request, and
+  nothing but svctest requests it; the `tpm` and `rtc` drivers suspend and resume, and the `block`
+  driver refuses its `SUSPEND` until it has hooks of its own, so every phase ends in an abort.
+
+Design intent; not yet implemented: every other statement about a sleep in this document. The launch
+of a machine that can sleep exists, `cargo xtask run --suspend` ([build-system.md](build-system.md)
+§ QEMU and Firmware). The statements about what exists already (the driver restart, the IOMMU driver
+restart, the interrupt debt, S5, the power button) describe the code, and each links the document
+that owns it. § Evidence records what QEMU does, as measured with a throwaway EFI program that
+enters the sleep state itself; no Seraph code has slept.
 
 The work is v0.1.9's: the kernel ([#1930](https://github.com/kottlerg/seraph/issues/1930) to
 [#1934](https://github.com/kottlerg/seraph/issues/1934)), devmgr and the drivers
@@ -85,7 +96,11 @@ arguments are:
 No argument is an address, a register or a register's value apart from those. The kernel takes the
 addresses of the sleep registers (`PM1a_CNT_BLK` and `PM1b_CNT_BLK`, or `SLEEP_CONTROL_REG` and
 `SLEEP_STATUS_REG`) and of the Firmware ACPI Control Structure (FACS) from the boot handover, where
-the bootloader puts them from the FADT, so the kernel parses no ACPI table. It writes the resume
+the bootloader puts them from the FADT (`BootInfo.sleep`), so the kernel parses no ACPI table; it
+takes the record whole or drops it, and then the machine has no sleep
+([initialization.md](../core/kernel/docs/initialization.md) § Phase 6). The PM1 registers are those
+of the FADT's 32-bit fields, which devmgr's capabilities cover and acpid writes for S5, so firmware
+that fills only the `X_` fields has neither S5 nor S3 through PM1. It writes the resume
 address itself, its own startup page, into the FACS just before the entry, or passes it to SUSP,
 and clears it from the FACS on the wake and on a refusal. No capability is ever minted over the
 FACS or the startup page.
@@ -104,8 +119,7 @@ forward, on one architecture only. The resume path is needed whichever way the e
 the call is the smaller part of what a sleep adds to the kernel.
 
 The cost to the trusted base is the call, the handover's fields and their parsing in the
-bootloader, the resume path of each architecture, and the startup page kept for the whole run,
-where it is reclaimed today.
+bootloader, the resume path of each architecture, and the startup page kept for the whole run.
 
 ### Authority
 
@@ -126,7 +140,10 @@ where it is reclaimed today.
 ### What the kernel restores
 
 Every CPU but the boot CPU is stopped before the entry and started again after the wake by the path
-that starts it at boot (HSM on riscv64), so one list of per-CPU state serves both. The kernel
+that starts it at boot (HSM on riscv64), so one list of per-CPU state serves both. The threads
+queued on a stopped CPU stay there and run on after its start, so a CPU that does not start again
+is fatal: they would wait for ever
+([core/kernel/docs/cpu-stop.md](../core/kernel/docs/cpu-stop.md)). The kernel
 restores the boot CPU's state from the same list, and:
 
 - the interrupt controllers. The kernel changes no line's mask or CPU for the sleep (§ An event
@@ -251,8 +268,9 @@ An owner that goes away cannot leave the machine without its drivers. devmgr wai
 the next step, and then ends the phase itself: with the abort while a function may still master the
 bus, and with the steps after the wake once none may, since the machine may have slept. Those steps
 are as safe on a machine that did not: every function's bus mastering is off, and the new IOMMU
-instance turns off a translation it finds on. The clock stands during the sleep, so the time asleep
-does not count.
+instance adopts units that still translate and remap interrupts, so no interrupt loses its route,
+and turns off any other translation it finds on. The clock stands during the sleep, so the time
+asleep does not count.
 
 ### After the wake
 
@@ -268,19 +286,20 @@ The order is fixed, and the later steps depend on the earlier ones:
    unit translates for it.
 2. **The IOMMU.** devmgr starts a new IOMMU driver instance from the image copy it keeps and
    replays its records into it, as [device-management.md](device-management.md) § IOMMU Driver
-   Restart describes, except that the instance adopts no unit. Where the unit is itself a PCI
-   function, on riscv64, devmgr first turns on its bus mastering and that of the bridges above it.
-   The instance turns a unit's translation off if it finds it on, builds, and turns translation and
-   interrupt remapping on. Every other function's bus mastering is off throughout, which is what
-   makes that safe. After the commit devmgr turns the bridges' bus mastering back on as it was
-   saved, which a driver's bind never does, and the old instance is destroyed and its hold
-   released. Without an IOMMU, only the bridges are left to do. When devmgr has to fail closed
-   instead (§ DMA until the IOMMU is back), it restores the bridges once it has withdrawn every
-   confined device, since no commit will come and a function that ran unconfined needs them. The
-   exception is a machine that ran with interrupt remapping on, as x86-64 does where the firmware
-   offers it. Every line and message there names a remapping entry, so without its IOMMU driver no
-   interrupt has a valid route, the root disk's included, and the machine cannot go on: devmgr
-   answers that the phase failed, and pwrmgr powers the machine off itself, with an abrupt end.
+   Restart describes, except that the instance adopts no unit that lost its registers; it takes the
+   replay until its `COMMIT` all the same. Where the unit is itself a PCI function, on riscv64,
+   devmgr first turns on its bus mastering and that of the bridges above it. The instance turns a
+   unit's translation off if it finds it on, builds, and turns translation and interrupt remapping
+   on. Every other function's bus mastering is off throughout, which is what makes that safe. After
+   the commit devmgr turns the bridges' bus mastering back on as it was saved, which a driver's bind
+   never does, and the old instance is destroyed and its hold released. Without an IOMMU, only the
+   bridges are left to do. When devmgr has to fail closed instead (§ DMA until the IOMMU is back),
+   it restores the bridges once it has withdrawn every confined device, since no commit will come
+   and a function that ran unconfined needs them. The exception is a machine that ran with interrupt
+   remapping on, as x86-64 does where the firmware offers it. Every line and message there names a
+   remapping entry, so without its IOMMU driver no interrupt has a valid route, the root disk's
+   included, and the machine cannot go on: devmgr answers that the phase failed, and pwrmgr powers
+   the machine off itself, with an abrupt end.
 3. **The kept drivers.** For each `block` driver, then `tpm` and `rtc`, devmgr turns on the
    function's bus mastering and sends `RESUME`.
 4. **The rest.** devmgr answers pwrmgr that the devices are back, and then starts drivers as it does
@@ -457,8 +476,8 @@ parts:
    wake source that is an interrupt, on both architectures. A masked line could not report a wake
    in any case.
 
-**Every wired line is delivered to the boot CPU**, from the moment it is routed, where today it
-takes the next CPU in turn as a message does. The last check sees only what reaches the CPU that
+**Every wired line is delivered to the boot CPU**, from the moment it is routed, where a message
+takes the next CPU in turn. The last check sees only what reaches the CPU that
 stays, and on riscv64 only an interrupt that reaches the sleeping hart wakes it. A line cannot be
 moved at the sleep instead: with interrupt remapping on, its entry names a handle computed from its
 CPU, whose remapping entry only devmgr has written (`core/kernel/src/irq.rs` § Routes), so a moved

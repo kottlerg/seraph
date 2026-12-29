@@ -9,13 +9,51 @@
 //! code takes.
 
 use super::super::stand::{On, Told};
+use super::word::ALL;
 use super::{
-    Broken, CPUS, Do, Expiry, Flip, Hold, LATE, Mode, Place, Queue, Rule, Run, State, Step, Switch,
-    T, THREADS, TRIES, Taking, Todo, Wait, may_expire, small, takes,
+    Broken, CPUS, Do, Expiry, Flip, Hold, LATE, Mode, Phase, Place, Queue, Rule, Run, State, Step,
+    Switch, T, THREADS, TRIES, Taken, Taking, Thread, Todo, Wait, may_expire, small, takes,
 };
+
+/// The bit an interrupt sends.
+const LINE: u8 = 1 << 7;
 
 impl Taking<'_>
 {
+    /// A device interrupts the CPU, and its line sends a bit. The line has a
+    /// reference to the notification till that is gone.
+    pub fn interrupt(&mut self)
+    {
+        self.s.cpus[self.cpu].lines -= 1;
+        let on = On::Notification;
+        let counts = self.model.drops(on);
+        let object = &mut self.s.objects[on as usize];
+        if object.capability
+        {
+            object.refs += u8::from(counts);
+            self.then(&[Do::Raise(LINE), Do::Announce, Do::Unpin(on)]);
+        }
+        self.done();
+    }
+
+    /// The idle CPU stops, unless a thread or a deadline is still its own.
+    pub fn stop(&mut self)
+    {
+        let cpu = small(self.cpu);
+        let mine = |th: &Thread| th.queued && th.on == cpu || th.listed && th.timer == cpu;
+        let own = &self.s.cpus[self.cpu];
+        if !self.model.stops[self.cpu]
+            || own.carried[0].is_some()
+            || self.s.threads.iter().any(mine)
+        {
+            return;
+        }
+        let own = &mut self.s.cpus[self.cpu];
+        own.stopped = true;
+        (own.ticks, own.lines) = (0, 0);
+        self.done();
+    }
+
     /// A timer interrupt: it finishes the timeouts it owes, and takes those
     /// that are due.
     pub fn tick(&mut self)
@@ -46,6 +84,11 @@ impl Taking<'_>
         match step
         {
             Do::Upcall(to) => self.upcall(to),
+            Do::Cancel(at, mode) if self.model.by_word() =>
+            {
+                self.cancel_by_word(at, mode)?;
+            }
+            Do::Pop if self.model.by_word() => self.pop_by_word()?,
             Do::Cancel(at, mode) => self.cancel(at, mode)?,
             Do::Draw(at, mode, queue, number) =>
             {
@@ -107,7 +150,6 @@ impl Taking<'_>
             th.listed = false;
             if th.wait == Wait::None
             {
-                th.pinned = true;
                 self.claim(at)?;
                 self.tell(at, Told::Done)?;
                 self.then(&[Do::Wake(at, Place::Any)]);
@@ -154,7 +196,14 @@ impl Taking<'_>
         {
             return Err(Broken::CutCall);
         }
-        self.claim(at)?;
+        if mode == Mode::Kill
+        {
+            self.claim_unwoken(at)?;
+        }
+        else
+        {
+            self.claim(at)?;
+        }
         if self.model.keeps(Rule::CancelTells)
         {
             self.tell(at, told)?;
@@ -163,7 +212,6 @@ impl Taking<'_>
         let th = self.th(at);
         th.linked = None;
         th.wait = Wait::None;
-        th.pinned = mode != Mode::Kill;
         match mode
         {
             Mode::Timeout(_) => self.then(&[Do::Wake(at, Place::Any), Do::Unexpire(at)]),
@@ -333,6 +381,7 @@ impl Taking<'_>
             if self.th(server).owes == Some(at)
             {
                 self.th(server).owes = None;
+                self.th(at).lent = false;
                 return self.won(at, mode);
             }
         }
@@ -358,6 +407,7 @@ impl Taking<'_>
     {
         match step
         {
+            Do::Kill(at) if self.model.by_word() => self.kill_by_word(at)?,
             Do::Kill(at) =>
             {
                 let th = self.th(at);
@@ -384,63 +434,73 @@ impl Taking<'_>
                     self.then(&[Do::Kill(at)]);
                     return Ok(true);
                 }
-                th.run = Run::Exited;
-                th.queued = false;
-                th.marked = false;
-                let waits_first = self.model.keeps(Rule::BinderFirst);
-                self.then(&[
-                    Do::OffCpu(at),
-                    Do::Unsleep(at),
-                    if waits_first
-                    {
-                        Do::Unpinned(at)
-                    }
-                    else
-                    {
-                        Do::Orphan(at)
-                    },
-                    if waits_first
-                    {
-                        Do::Orphan(at)
-                    }
-                    else
-                    {
-                        Do::Unpinned(at)
-                    },
-                    Do::Unexpired(at),
-                    Do::Free(at),
-                    Do::Say(Told::Done),
-                ]);
+                self.exit(at);
+                self.tear_down(at);
             }
             Do::OffCpu(at) => return Ok(self.off_cpu(at)),
             Do::Orphan(at) =>
             {
                 if let Some(caller) = self.th(at).owes.take()
                 {
-                    self.claim(caller)?;
-                    self.then(&[
-                        Do::Ended(caller, self.unanswered(caller)),
-                        Do::Unbind(caller, at),
-                        Do::Wake(caller, Place::Elsewhere),
-                    ]);
+                    self.off_link(caller, Taken::Orphaned)?;
                 }
             }
             Do::Unbind(caller, server) =>
             {
                 let unbinds = self.model.keeps(Rule::UnbindServer);
+                let by_word = self.model.by_word();
                 let th = self.th(caller);
+                // A caller that no longer finds the server cannot take its turn
+                // back from it.
+                th.lent &= !by_word;
                 if unbinds && th.wait == Wait::Reply(Some(server))
                 {
                     th.wait = Wait::Reply(None);
                 }
             }
             Do::Unsleep(at) => self.drop_deadline(at),
-            Do::Unpinned(at) => return Ok(!self.th(at).pinned),
+            Do::Unpinned(at) =>
+            {
+                if self.must_quit(at)
+                {
+                    self.then(&[Do::Quit(at), Do::Unpinned(at)]);
+                    return Ok(true);
+                }
+                return Ok(!self.th(at).is_pinned() || !self.model.keeps(Rule::AwaitWake));
+            }
             Do::Unexpired(at) => return Ok(self.th(at).expiring == 0),
             Do::Free(at) => self.free_thread(at)?,
             _ => unreachable!("no step of a thread's end"),
         }
         Ok(true)
+    }
+
+    /// Mark `at` as exited, under its own lock.
+    pub fn exit(&mut self, at: T)
+    {
+        let th = self.th(at);
+        th.run = Run::Exited;
+        th.queued = false;
+        th.marked = false;
+    }
+
+    /// Have the end of the exited thread `at` come next.
+    pub fn tear_down(&mut self, at: T)
+    {
+        let mut waits = [Do::Unpinned(at), Do::Orphan(at)];
+        if !self.model.keeps(Rule::BinderFirst)
+        {
+            waits.reverse();
+        }
+        self.then(&[
+            Do::OffCpu(at),
+            Do::Unsleep(at),
+            waits[0],
+            waits[1],
+            Do::Unexpired(at),
+            Do::Free(at),
+            Do::Say(Told::Done),
+        ]);
     }
 
     pub fn free_thread(&mut self, at: T) -> Step
@@ -453,13 +513,17 @@ impl Taking<'_>
             || self.s.any_step(|step| {
                 matches!(
                     step,
-                    Do::Wake(to, _) | Do::UnpinEnded(to) | Do::Cancel(to, _) | Do::Unexpire(to) | Do::Ended(to, _)
+                    Do::Wake(to, _) | Do::LastTouch(to) | Do::Cancel(to, _) | Do::Unexpire(to) | Do::Ended(to, _)
                         | Do::Draw(to, ..) | Do::AtSource(to, ..) | Do::Unbind(to, _)
                         | Do::Copy(to) | Do::Rebind(to, _) | Do::Bind(to, _)
+                        | Do::CommitCall(to) | Do::UndoCall(to) | Do::HandOver(to)
+                        | Do::Finish(to) | Do::Schedule(_, Some(to)) | Do::LinkPassed(to)
+                        | Do::WakeCaller(to)
+                        | Do::Own(to, ..) | Do::Strike(to, ..) | Do::Recall(to) | Do::Quit(to) | Do::LeaveQueue(to, _)
                         if to == at
                 )
             });
-        if named || th.queued || th.listed || th.linked.is_some() || th.owes.is_some()
+        if named || th.queued || th.listed || th.linked.is_some() || th.owes.is_some() || th.bound
         {
             return Err(Broken::Freed);
         }
@@ -492,6 +556,13 @@ impl Taking<'_>
             }
             Do::Detach(on) =>
             {
+                // It takes the lock of each member.
+                if self
+                    .s
+                    .any_step(|step| matches!(step, Do::Wake(_, Place::UnderMember)))
+                {
+                    return Ok(false);
+                }
                 for (at, object) in self.s.objects.iter_mut().enumerate()
                 {
                     object.member &= on != On::WaitSet && at != on as usize;
@@ -509,9 +580,13 @@ impl Taking<'_>
                 let mut found = false;
                 for &queue in queues
                 {
-                    found |= self.release_one(queue, told, &[Do::Drain(on)])?;
+                    found |= self.release_one(queue, told, Place::Any, &[Do::Drain(on)])?;
+                    found |= self.take_off(queue, ALL, |s, _| {
+                        s.then(&[Do::Drain(on)]);
+                        Ok(())
+                    })?;
                 }
-                return Ok(!found);
+                return Ok(!found && !self.leaves(queues));
             }
             Do::FreeObject(on) =>
             {
@@ -525,7 +600,7 @@ impl Taking<'_>
                 if self.s.threads.iter().any(|th| {
                     th.linked.is_some_and(names)
                         || matches!(th.wait, Wait::At(queue)
-                            if names(queue) && th.run == Run::Blocked && !th.claimed)
+                            if names(queue) && th.run == Run::Blocked && th.phase == Phase::Waiting)
                 })
                 {
                     return Err(Broken::Freed);
@@ -553,7 +628,7 @@ impl Taking<'_>
                 return Ok(false);
             }
             Do::LinkPassed(to) => self.link_passed(to),
-            Do::UnpinEnded(of) => self.th(of).pinned = false,
+            Do::LastTouch(of) => self.th(of).phase = Phase::Idle,
             Do::Dispatch(flip) => self.dispatch(flip),
             Do::SwitchIn(next) =>
             {
@@ -672,16 +747,9 @@ impl Taking<'_>
         let cpu = small(self.cpu);
         let defers = self.model.keeps(Rule::DeferUnsaved);
         let th = self.th(next);
-        if was_passed
-        {
-            th.pinned = th.run == Run::Exited;
-        }
         if th.run != Run::Ready
         {
-            let left = th.pinned.then_some(Do::UnpinEnded(next));
-            let own = &mut self.s.cpus[self.cpu];
-            own.current = None;
-            own.todo.then(left.as_slice());
+            self.s.cpus[self.cpu].current = None;
         }
         else if defers && !from_idle && !th.saved
         {
@@ -696,22 +764,22 @@ impl Taking<'_>
             th.on = cpu;
             self.s.cpus[self.cpu].todo.then(&[Do::SwitchIn(next)]);
         }
+        if was_passed
+        {
+            self.settle(next);
+        }
     }
 
     pub fn link_passed(&mut self, to: T)
     {
         let cpu = small(self.cpu);
         let th = self.th(to);
-        th.pinned = th.run == Run::Exited;
         if th.run == Run::Ready
         {
             th.queued = true;
             th.on = cpu;
         }
-        if th.pinned
-        {
-            self.then(&[Do::UnpinEnded(to)]);
-        }
+        self.settle(to);
     }
 
     // ── Steps no scene of the kernel's code takes ────────────────────────────
@@ -783,7 +851,13 @@ impl Taking<'_>
                     self.then(&[Do::LinkEvicted(at)]);
                 }
             }
-            Do::LinkEvicted(at) => self.th(at).linked = Some(Queue::Receive),
+            Do::LinkEvicted(at) =>
+            {
+                let by_word = self.model.by_word();
+                let th = self.th(at);
+                th.unmarked = by_word && th.linked.is_none();
+                th.linked = Some(Queue::Receive);
+            }
             Do::PollParked | Do::Unlinked => self.poll_parked(me, step)?,
             _ => unreachable!("a step of the kernel's scenes"),
         }
@@ -803,7 +877,7 @@ impl Taking<'_>
         }
         if th.run == Run::Stopped
         {
-            if !settled || th.pinned
+            if !settled || th.is_pinned()
             {
                 return false;
             }
@@ -835,6 +909,7 @@ impl Taking<'_>
         {
             th.run = Run::Running;
             th.wait = Wait::None;
+            self.claim_unwoken(me)?;
             self.then(&[Do::Say(Told::Empty)]);
         }
         else

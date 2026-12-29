@@ -36,8 +36,6 @@
 
 #[cfg(not(test))]
 use core::panic::PanicInfo;
-#[cfg(not(test))]
-use core::sync::atomic::{AtomicU32, Ordering};
 
 // ── Linker script ─────────────────────────────────────────────────────────────
 
@@ -49,24 +47,6 @@ use core::sync::atomic::{AtomicU32, Ordering};
 const _: &[u8] = include_bytes!("../linker/x86_64.ld");
 #[cfg(all(target_os = "none", target_arch = "riscv64"))]
 const _: &[u8] = include_bytes!("../linker/riscv64.ld");
-
-// ── AP ready counter ──────────────────────────────────────────────────────────
-
-/// Number of APs that have completed SMP startup and are online.
-///
-/// Incremented by each AP in `kernel_entry_ap` just before entering the idle
-/// loop. The BSP spins on this counter after sending SIPIs to wait for all APs
-/// to come online before entering the scheduler.
-#[cfg(not(test))]
-static APS_READY: AtomicU32 = AtomicU32::new(0);
-
-/// Time one AP may take, from its start request to its `APS_READY` increment,
-/// before the BSP halts the boot naming it. A healthy AP answers in
-/// milliseconds; the budget covers a host that runs the guest's vCPUs at 32x
-/// oversubscription (a 512-vCPU guest on a 16-core host), where every step of
-/// the AP's bringup waits for a host core. It bounds no capacity.
-#[cfg(not(test))]
-const AP_ONLINE_BUDGET_US: u64 = 10_000_000;
 
 /// [`mm::PAGE_SIZE`] as a `u64`, for physical and virtual address arithmetic.
 #[cfg(not(test))]
@@ -105,6 +85,8 @@ compile_error!("the kernel must be built soft-float: its target enables SSE or A
 ))]
 compile_error!("the kernel must be built soft-float: its target enables F, D or V");
 
+#[cfg(not(test))]
+mod ap_start;
 mod ap_step;
 mod arch;
 mod bounded_wait;
@@ -112,6 +94,8 @@ mod cap;
 mod clock;
 mod console;
 mod cpu_mask;
+mod cpu_online;
+mod cpu_stop;
 mod entropy;
 mod framebuffer;
 #[cfg(test)]
@@ -819,7 +803,7 @@ unsafe fn kernel_entry_post_rebase(
     // SAFETY: IDT/GDT/interrupts initialized above; percpu initialized;
     // called once during boot with all prerequisites met.
     unsafe {
-        arch::current::timer::init(1_000);
+        arch::current::timer::init(sched::TICK_PERIOD_US);
     }
     // Arm the BSP's hardlockup detector now that its timer runs: the x86-64
     // overflow period is set at the TSC rate `timer::init` took.
@@ -888,15 +872,15 @@ unsafe fn kernel_entry_post_rebase(
     // read it.)
     // SAFETY: single-threaded boot Phase 6; first and only call.
     let mmio_apertures = unsafe { platform::validate_mmio_apertures(boot_info_phys) };
+    // SAFETY: single-threaded boot Phase 6, before any syscall; the one call.
+    unsafe { platform::init_sleep(boot_info_phys, mmio_apertures) };
 
     // ── Phase 7: capability system ─────────────────────────────────────────────
     // Initialises the root CSpace and mints initial capabilities for all
-    // boot-provided hardware resources. `cspace_layout` is held `mut` so
-    // the late-reclaim pass at the end of Phase 8 can append the AP
-    // trampoline cap to its descriptor table before Phase 9 consumes it.
+    // boot-provided hardware resources.
     // The persistent-store region's header, before its capability exists.
     mm::pstore::init_header();
-    let mut cspace_layout = cap::init_capability_system(mmio_apertures, boot_info_phys);
+    let cspace_layout = cap::init_capability_system(mmio_apertures, boot_info_phys);
     kprintln!(
         "capability system initialised, {} slots populated",
         cspace_layout.total_populated
@@ -928,7 +912,7 @@ unsafe fn kernel_entry_post_rebase(
 
     // SMP startup brings every AP online on the idle threads `sched::init` just
     // initialised, through `ap_trampoline::setup_trampoline` / `start_ap` behind
-    // the `arch::current` facade; the APS_READY dependency and barrier rules are
+    // the `arch::current` facade; the online-set wait and its barrier rules are
     // in core/kernel/docs/initialization.md § Phase 8.
     #[cfg(not(test))]
     {
@@ -954,15 +938,15 @@ unsafe fn kernel_entry_post_rebase(
                 bsp_hw_id
             );
 
-            // Copy/patch the trampoline code into the physical page.
+            // Copy the startup code into the page the bootloader allocated for it.
             // SAFETY: direct physical map active (Phase 3); trampoline_pa
             // from BootInfo points to the bootloader-allocated trampoline page
-            // (below 1 MiB on x86-64; any 4 KiB frame on RISC-V).
+            // (below 1 MiB on x86-64; any 4 KiB frame on RISC-V), which no
+            // capability covers.
             unsafe {
-                arch::current::ap_trampoline::setup_trampoline(trampoline_pa);
+                ap_start::init(trampoline_pa);
             }
 
-            let entry_fn = kernel_entry_ap as *const () as u64;
             // SAFETY: the BootInfo page and the CPU-id pages are intact
             // until Phase 9's reclaim scrub, and nothing writes the ids.
             let hw_ids = unsafe { boot_cpu_ids(boot_info_phys, boot_cpu_count) };
@@ -976,58 +960,18 @@ unsafe fn kernel_entry_post_rebase(
                 {
                     fatal("smp: a listed CPU has no hardware id; it cannot be brought online");
                 };
-                // SAFETY: the idle stacks and their tops slab come from
-                // Phase 4 storage (sched::init_storage), and the idle TCBs
-                // were initialised in Phase 8 (sched::init);
-                // cpu_idx < boot_cpu_count by the loop bound.
-                let stack_top = unsafe { sched::idle_stack_top_for(cpu_idx) };
-
-                // The previous AP's records precede its APS_READY increment,
-                // which the wait below observed (ap_step module doc).
-                ap_step::clear();
-
-                // Arch-specific: write params + send SIPI / SBI hart_start.
-                // SAFETY: trampoline setup complete above; all boot phases
-                // (2-8) initialized; AP will use shared kernel state.
-                let ok = unsafe {
-                    arch::current::ap_trampoline::start_ap(
-                        trampoline_pa,
-                        cpu_idx as u32,
-                        hw_id,
-                        entry_fn,
-                        stack_top,
-                    )
-                };
-                // A listed CPU that cannot be started is fatal
-                // (core/kernel/docs/initialization.md § Phase 8); on x86-64
-                // SIPI delivery is unacknowledged, so `start_ap` cannot
-                // report one, and a CPU that never answers is caught by the
-                // bounded wait below.
-                if !ok
-                {
-                    fatal("smp: start_ap failed; a listed CPU cannot be brought online");
-                }
-
-                // Bounded in time, not spins: an AP that never answers
-                // (an unacknowledged SIPI, a hart the SBI started into a
-                // fault) halts the boot naming it instead of hanging it.
-                let online = bounded_wait::spin_until(
-                    || APS_READY.load(Ordering::Acquire) >= cpu_idx as u32,
-                    arch::current::timer::elapsed_us,
-                    AP_ONLINE_BUDGET_US,
-                );
-                if !online
-                {
-                    report_ap_not_online(cpu_idx, hw_id);
-                    fatal("smp: a listed CPU did not come online");
-                }
+                // SAFETY: the boot CPU, one AP at a time, after `ap_start::init`
+                // above, with Phase 3's identity mapping of the page still in
+                // place; Phases 2 to 8 are complete, and cpu_idx is below
+                // boot_cpu_count by the loop bound.
+                unsafe { ap_start::start(cpu_idx, hw_id) };
             }
 
             kprintln!("smp: {} APs online", ap_count);
         }
 
-        // Every CPU has recorded its core key: each AP before the APS_READY
-        // increment the wait above observed with Acquire. Link and publish
+        // Every CPU has recorded its core key: each AP before the online bit
+        // the wait above observed with Acquire. Link and publish
         // the sibling rings the scheduler's placement reads.
         // SAFETY: the boot CPU, once, with the count init_storage sized the
         // slabs for; every AP's record is ordered before this by the wait.
@@ -1045,34 +989,18 @@ unsafe fn kernel_entry_post_rebase(
     #[cfg(not(test))]
     entropy::selftest::run(cpu_count as usize);
 
-    // With every AP executing at kernel virtual addresses, retire the low-VA
-    // identity mapping at `trampoline_pa` (TLB shootdown) and mint its
-    // late-reclaim Memory cap (core/kernel/docs/initialization.md § Phase 8). Its
-    // parameter block, which carried kernel VAs, is zeroed with every other
-    // reclaim range by `cap::scrub_reclaim_ranges` in Phase 9.
+    // With every AP executing at kernel virtual addresses, retire the identity
+    // mapping of the startup page (TLB shootdown). The kernel keeps the page for
+    // the starts after boot, which map it again while they run (`ap_start`).
     #[cfg(not(test))]
     if trampoline_pa != 0
     {
-        // SAFETY: the Acquire wait above observed `APS_READY` reach the AP
-        // count, so no AP is still inside the trampoline page; this boot
-        // path runs on the BSP before `sched::enter`, so it cannot migrate between
-        // harts during the call (the riscv64 implementation's precondition).
+        // SAFETY: the waits above observed every AP online, so none is still
+        // inside the page; this boot path runs on the BSP before
+        // `sched::enter`, so it cannot migrate between harts during the call,
+        // and nothing else maps or unmaps the page yet.
         unsafe {
             mm::paging::unmap_identity_page(trampoline_pa);
-        }
-        // Re-resolve `BootInfo` through the direct physical map; Phase 3 left
-        // no identity mapping of it. (Phase 7's `cap::init_capability_system`
-        // does the same translation from `boot_info_phys`.)
-        // SAFETY: direct map covers all RAM since Phase 3 but the kernel-stack
-        // guard pages, and the `BootInfo` page is none of them; boot_info
-        // physical address validated in Phase 0.
-        let info_dm = unsafe { &*(mm::paging::phys_to_virt(boot_info_phys) as *const BootInfo) };
-        // SAFETY: ROOT_CSPACE installed in Phase 7; trampoline page no
-        // longer mapped at its PA; single-threaded boot.
-        unsafe {
-            let cs = cap::root_cspace_mut()
-                .unwrap_or_else(|| fatal("late reclaim: ROOT_CSPACE missing"));
-            cap::mint_late_reclaim_memory_caps(cs, info_dm, &mut cspace_layout);
         }
     }
 
@@ -2053,8 +1981,10 @@ unsafe fn kernel_entry_post_rebase(
 ///   top and `a0` = `cpu_id`; `ist1_top` and `ist2_top` carry no value and the
 ///   RISC-V `gdt::init_ap` ignores them.
 ///
-/// Initialises per-CPU hardware state, announces the AP as ready, then enters
-/// the idle loop via [`sched::ap_enter`].
+/// Initialises per-CPU hardware state, enters the online set, then enters the
+/// idle loop via [`sched::ap_enter`]. It runs at boot and again at every start
+/// after a stop (`cpu_stop`), so each step assumes nothing about the state it
+/// finds; what an AP does only once is under [`ap_start::is_restart`].
 ///
 /// # Preconditions
 /// Runs on a fresh kernel stack. All Phase 3–8 globals (direct map, per-CPU
@@ -2196,7 +2126,7 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     // SAFETY: local APIC/interrupt delivery initialized above; timer IRQ
     // handler registered (Phase 5, BSP); per-CPU timer configuration.
     unsafe {
-        arch::current::timer::init_ap(1_000);
+        arch::current::timer::init_ap(sched::TICK_PERIOD_US);
     }
     ap_step::record(ap_step::Step::Timer);
 
@@ -2229,67 +2159,50 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     // slab was filled in Phase 4 and is read-only after it.
     let hw_id = unsafe { percpu::apic_id_for(cpu_id as usize) };
     ap_step::record(ap_step::Step::Announce);
-    kprintln!("smp: AP {} (hardware id {:#x}) online", cpu_id, hw_id);
+    // What an AP does once, at boot: a restart keeps the generator and the core
+    // key of the first start, and says nothing on the console.
+    if !ap_start::is_restart()
+    {
+        kprintln!("smp: AP {} (hardware id {:#x}) online", cpu_id, hw_id);
 
-    // Capture this AP's entropy self-test sample. The AP's generator seeds
-    // lazily from the pool (already seeded in Phase 5) on this first draw.
-    entropy::init_ap();
-    ap_step::record(ap_step::Step::Entropy);
+        // Capture this AP's entropy self-test sample. The AP's generator seeds
+        // lazily from the pool (already seeded in Phase 5) on this first draw.
+        entropy::init_ap();
+        ap_step::record(ap_step::Step::Entropy);
 
-    // Record this AP's core key for the sibling rings the BSP links once every
-    // AP is online.
-    // SAFETY: on this AP, cpu_id below CPU_COUNT, once, after Phase 4's
-    // topology::init_storage and before the APS_READY increment below, which
-    // the BSP's Acquire wait pairs with before it links the rings.
-    unsafe {
-        topology::record_this_cpu(cpu_id);
+        // Record this AP's core key for the sibling rings the BSP links once
+        // every AP is online.
+        // SAFETY: on this AP, cpu_id below CPU_COUNT, once, after Phase 4's
+        // topology::init_storage and before the online bit below, which
+        // the BSP's Acquire wait pairs with before it links the rings.
+        unsafe {
+            topology::record_this_cpu(cpu_id);
+        }
     }
 
-    // 7. Notify the BSP that this AP is ready.
-    APS_READY.fetch_add(1, Ordering::Release);
+    // 7. Enter the online set, which the CPU that started this one waits for,
+    //    then drop every translation cached before: no shootdown until now
+    //    waited for this CPU (`cpu_online`).
+    cpu_online::enter(cpu_id as usize);
+    // SAFETY: ring 0 / S-mode on this AP, after its tags were enabled above.
+    unsafe { arch::current::paging::flush_all_contexts() };
+
+    // An interrupt raised for this CPU while it was stopped is lost, so each of
+    // its sources is delivered once more.
+    if ap_start::is_restart()
+    {
+        // SAFETY: this AP's own slots, on its idle stack with no lock held, its
+        // interrupt controller initialised above.
+        unsafe {
+            irq::redeliver(arch::current::interrupts::device_slots(cpu_id as usize));
+        }
+    }
 
     // 8. Enter idle loop (never returns).
     // SAFETY: once, on this AP and its idle stack (installed by the trampoline),
     // with its logical index cpu_id, after steps 1-6 set up its GDT/TSS, IDT,
     // interrupt controller, and syscall entry.
     unsafe { sched::ap_enter(cpu_id) }
-}
-
-/// Report an AP that did not come online within `AP_ONLINE_BUDGET_US`: its
-/// index and hardware id, the last bring-up step it recorded (`ap_step`), and,
-/// where the firmware records a start (riscv64 SBI HSM), its state of the
-/// hart (core/kernel/docs/initialization.md § Phase 8).
-#[cfg(not(test))]
-fn report_ap_not_online(cpu_idx: usize, hw_id: u32)
-{
-    let step = ap_step::last().map_or("unknown", ap_step::Step::name);
-    let waited_ms = AP_ONLINE_BUDGET_US / 1_000;
-    match arch::current::ap_trampoline::firmware_start_status(hw_id)
-    {
-        Some(Ok(status)) => kprintln!(
-            emergency: "smp: CPU did not come online, cpu={} hardware_id={:#x} waited={} ms step={} hart_status={:#x}",
-            cpu_idx,
-            hw_id,
-            waited_ms,
-            step,
-            status
-        ),
-        Some(Err(error)) => kprintln!(
-            emergency: "smp: CPU did not come online, cpu={} hardware_id={:#x} waited={} ms step={} hart_status_err={}",
-            cpu_idx,
-            hw_id,
-            waited_ms,
-            step,
-            error
-        ),
-        None => kprintln!(
-            emergency: "smp: CPU did not come online, cpu={} hardware_id={:#x} waited={} ms step={}",
-            cpu_idx,
-            hw_id,
-            waited_ms,
-            step
-        ),
-    }
 }
 
 /// Emit a fatal error message and halt.

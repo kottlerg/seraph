@@ -41,6 +41,7 @@ pub mod sent_children;
 pub mod sent_payer;
 pub mod sole_reference;
 pub mod sysinfo;
+pub mod system_sleep;
 pub mod teardown_windows;
 pub mod thread;
 pub mod wait_set;
@@ -1164,6 +1165,14 @@ pub fn run_all(ctx: &TestContext)
         hw::irq_route_holds_the_line(ctx)
     );
     run_test!("hw::irq_remap_refusals", hw::irq_remap_refusals(ctx));
+    run_test!(
+        "system_sleep::refuses_without_the_authority",
+        system_sleep::refuses_without_the_authority(ctx)
+    );
+    run_test!(
+        "system_sleep::refuses_while_a_line_owes",
+        system_sleep::refuses_while_a_line_owes(ctx)
+    );
     run_test!("hw::irq_msg_alloc_mints", hw::irq_msg_alloc_mints(ctx));
     run_test!(
         "hw::irq_msg_alloc_refusals",

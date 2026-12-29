@@ -5,8 +5,12 @@
 
 //! The wait protocol under test: `core/kernel/docs/wait-protocol.md`.
 
+// A proof's build has no world to explore (`crate::host`).
+#![cfg(not(kani))]
+
 mod conform;
 mod defects;
+mod design;
 mod model;
 mod scenes;
 mod stand;

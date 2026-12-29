@@ -63,8 +63,8 @@ every syscall argument, the contents of its IPC buffer page and of every page it
 timing of its calls on any number of threads and CPUs.
 
 **Assets.** The kernel's memory and control flow; every kernel object the process holds no
-capability to, and every right a capability it holds does not carry; the randomized kernel layout;
-the kernel's random state.
+capability to, and every right a capability it holds does not carry; the register contents of every
+thread it holds no capability to; the randomized kernel layout; the kernel's random state.
 
 **Assumptions.** The CPU enforces privilege levels, page permissions and the supervisor access
 controls below as specified.
@@ -95,10 +95,16 @@ controls below as specified.
   `SYS_CAP_CREATE_THREAD` records it (`core/kernel/src/syscall/cap.rs`). `mm::user_page_range`
   (`core/kernel/src/mm/mod.rs`) checks the page range a memory syscall maps, unmaps, protects,
   harvests or reads through the same constructor.
+- A thread runs in user mode with its own floating-point, SIMD and vector state, whatever the thread
+  before it on the CPU left in the registers and their control words
+  ([core/kernel/docs/scheduler.md](../core/kernel/docs/scheduler.md) § What Gets Saved and Restored;
+  `core/kernel/src/sched/fpu_switch.rs`, `core/kernel/src/arch/x86_64/fpu.rs`,
+  `core/kernel/src/arch/riscv64/fpu.rs`).
 - No page is writable and executable at once, kernel image included, apart from the AP trampoline
-  page during bring-up ([memory-model.md](memory-model.md) § W^X Enforcement; `map_permissions` in
-  `core/kernel/src/syscall/mem.rs`, `map_kernel_image` and `map_ap_trampoline` in
-  `core/kernel/src/mm/paging.rs`).
+  page while an application processor is started, at boot or after a stop
+  ([memory-model.md](memory-model.md) § W^X Enforcement; `map_permissions` in
+  `core/kernel/src/syscall/mem.rs`, `map_kernel_image`, `map_ap_trampoline` and
+  `map_identity_page` in `core/kernel/src/mm/paging.rs`).
 - The kernel's virtual layout is randomized, and no value the kernel emits carries a kernel virtual
   address; the accepted residual is the descriptor-table registers on an x86-64 CPU without UMIP
   ([Kernel Cross-Boundary Disclosure Inventory](../core/kernel/docs/cross-boundary-disclosure.md);
@@ -678,8 +684,8 @@ service executes as built, since procmgr verified it.
   `services/drivers/virtio/blk/src/lib.rs`), one request served in turn
   with every other holder's and after vfsd's (`next_turn` in
   `services/drivers/virtio/blk/src/main.rs`), and one step of the clean-up of each region or
-  grant it ended in turn with every other's (`ReapQueue` in
-  `services/drivers/virtio/blk/src/lib.rs`), a device's DMA mappings in devmgr
+  grant it ended in turn with every other's (`Reaper` in
+  `shared/cap-reaper/src/reaper.rs`), a device's DMA mappings in devmgr
   (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`),
   the requests that hold one of devmgr's registry workers
   while they wait for its control thread, at most as many of one badge as acpid has threads that
@@ -1169,29 +1175,30 @@ is.
 - `devmgr-firmware` (`xtask/fuzz/targets/src/bin/devmgr-firmware.rs`) drives
   `devmgr_firmware::property::firmware_holds` over an input read as each firmware table devmgr's
   `firmware` crate interprets, from the seeds in
-  `services/devmgr/firmware/fuzz/devmgr-firmware/seeds/`: the FADT, the MADT, the DMAR, the RIMT, a
-  DSDT or SSDT's AML with each reported device's resource template, a resource template, and a
-  flattened device tree. `firmware-tables` (`xtask/fuzz/targets/src/bin/firmware-tables.rs`)
+  `services/devmgr/firmware/fuzz/devmgr-firmware/seeds/`: the MADT, the DMAR, the RIMT, a DSDT or
+  SSDT's AML with each reported device's resource template, a resource template, and a flattened
+  device tree. `firmware-tables` (`xtask/fuzz/targets/src/bin/firmware-tables.rs`)
   drives `firmware_tables::property::tables_holds` over the formats both devmgr and the bootloader
   read, from the seeds in `shared/firmware-tables/fuzz/firmware-tables/seeds/`: the RSDP, an SDT
-  header, the XSDT, the MCFG, the MADT, the DMAR, the SPCR, and a flattened device tree.
+  header, the XSDT, the MCFG, the MADT, the FADT, the DMAR, the SPCR, and a flattened device tree.
   `boot-firmware` (`xtask/fuzz/targets/src/bin/boot-firmware.rs`) drives
   `boot_firmware::property::boot_firmware_holds` over the bootloader's readings of them, from the
   seeds in `core/boot/firmware/fuzz/boot-firmware/seeds/`: a memory map with the range a table
-  claims, the MADT, RHCT, SSDT, TPM2, SPCR and DMAR the bootloader reads, the aperture seeds of any
-  ACPI table, a flattened device tree, and a list of CPU IDs. A pull request whose change can affect
-  them runs them locally (`cargo xtask fuzz boot-firmware`), `kani-fuzz.yml`'s `fuzz` job runs them
-  on each push to `master`, and the campaign for 30 minutes each.
+  claims, the MADT, RHCT, SSDT, TPM2, SPCR, DMAR, FADT and FACS the bootloader reads, the aperture
+  seeds of any ACPI table, a flattened device tree, and a list of CPU IDs. A pull request whose
+  change can affect them runs them locally (`cargo xtask fuzz boot-firmware`), `kani-fuzz.yml`'s
+  `fuzz` job runs them on each push to `master`, and the campaign for 30 minutes each.
 - The `proofs` modules of `shared/firmware-tables/src/acpi.rs`,
-  `shared/firmware-tables/src/dmar.rs`, `shared/firmware-tables/src/spcr.rs` and
-  `shared/firmware-tables/src/fdt.rs` prove that crate's property ([testing.md](testing.md) §
-  Bounded verification): the RSDP, an SDT header, the XSDT up to two entries, the SPCR and the
-  device tree's header whole on any input up to their bounds; the MCFG, the MADT, the DMAR and the
+  `shared/firmware-tables/src/fadt.rs`, `shared/firmware-tables/src/dmar.rs`,
+  `shared/firmware-tables/src/spcr.rs` and `shared/firmware-tables/src/fdt.rs` prove that crate's
+  property ([testing.md](testing.md) § Bounded verification): the RSDP, an SDT header, the XSDT up
+  to two entries, the FADT, the SPCR and the device tree's header whole on any input up to their
+  bounds; the MCFG, the MADT, the DMAR and the
   device tree by their steps: each table's end, an MCFG entry, a MADT structure, a DMAR remapping
   structure, a device tree token, a `reg` read and the `compatible` match, at any place. Those of
   `services/devmgr/firmware/src/acpi.rs`, `services/devmgr/firmware/src/dmar.rs`,
   `services/devmgr/firmware/src/rimt.rs`, `services/devmgr/firmware/src/aml.rs` and
-  `services/devmgr/firmware/src/dtb.rs` prove devmgr's interpretations: the FADT whole; the MADT's
+  `services/devmgr/firmware/src/dtb.rs` prove devmgr's interpretations: the MADT's
   interrupt-controller window and each structure's interpretations; the DMAR's flags and each device
   scope; the RIMT by its end, each node and ID mapping; the AML by each term, the record of a
   `Name`'s value, the take of a `_CID` value and of each element of a `_CID` `Package`, the take of
@@ -1806,13 +1813,14 @@ configuration role ([signing.md](signing.md)).
 
 ## System Sleep
 
-Implementation status: design intent, not yet implemented. No path suspends the system today, and
-the kernel's firmware-call floor rejects SBI System Suspend (`core/kernel/src/syscall/sbi.rs`).
-[power-management.md](power-management.md) is authoritative for this boundary; this section
-summarizes what it defends. The work is Issues
-[#1932](https://github.com/kottlerg/seraph/issues/1932) (the kernel's entry),
-[#1935](https://github.com/kottlerg/seraph/issues/1935) and
-[#1937](https://github.com/kottlerg/seraph/issues/1937) (the PCI configuration and the IOMMU) and
+Implementation status: in part. No path suspends the system today. The kernel's entry exists with
+its checks, and refuses with `NotSupported` where the machine would go to sleep, since no resume
+path exists (`core/kernel/src/syscall/sleep.rs`). [power-management.md](power-management.md) is
+authoritative for this boundary; this section summarizes what it defends. The work left is Issues
+[#1933](https://github.com/kottlerg/seraph/issues/1933) and
+[#1934](https://github.com/kottlerg/seraph/issues/1934) (the resume paths),
+[#1938](https://github.com/kottlerg/seraph/issues/1938) (the `block` driver, the one driver devmgr
+keeps that does not suspend yet) and
 [#1941](https://github.com/kottlerg/seraph/issues/1941) (the request).
 
 **Attacker.** A process that holds the authority to sleep, or that asks for a sleep without it; and
@@ -1827,29 +1835,40 @@ nothing verifies memory afterwards. The kernel trusts firmware to jump to the ad
 gave it, to leave alone the memory its own map gives to the system, and to start no DMA of its own
 that outlives it.
 
-**Mitigations.** All planned, with the Issues above.
+**Mitigations.** Each says whether it is in place; a planned one comes with the Issues above.
 
-- Only the kernel chooses where it resumes. The sleep call takes no address, no capability is
-  minted over the startup page or the FACS, and `SYS_SBI_CALL` goes on rejecting System Suspend
+- Only the kernel chooses where it resumes. In place: `SYS_SYSTEM_SLEEP` takes no address and
+  refuses a word it does not define, `SYS_SBI_CALL` rejects System Suspend whatever rights its
+  capability carries, and no capability covers the startup page, which the kernel keeps for the
+  whole run ([cpu-stop.md](../core/kernel/docs/cpu-stop.md) § The restart). The kernel also drops
+  the handover's sleep record when the FACS lies in memory or an aperture it mints a boot capability
+  over, the RSDP's page and the device tree among them (`SleepRegisters::check`,
+  `platform::init_sleep`). Planned: the write of the resume address
   ([power-management.md](power-management.md) § The Sleep Entry).
-- The authority is held by three processes. On x86-64 it is the capability over the sleep register,
-  which acpid and pwrmgr hold and which already lets its holder power the machine off; on riscv64 it
-  is an `SbiControl` right that pwrmgr holds. devmgr keeps the wider capability each is derived
-  from, on both. A client asks pwrmgr, under a badge right of its own. devmgr takes the drivers and
-  the devices down on a badge right of their own, `SLEEP_AUTHORITY`, on a name svcmgr gives to no
-  caller and that no product recipe seeds. What a misuse costs is availability until something wakes
-  the machine.
+- A sleep needs a capability. In place: the kernel refuses a caller without one before it reads the
+  state of any interrupt line. On x86-64 it is the capability over the sleep control register, which
+  acpid and pwrmgr hold and which already lets its holder power the machine off; devmgr keeps the
+  wider capability each is derived from. There, a holder of a capability over other ports or another
+  aperture is refused too, but learns whether the platform can sleep
+  ([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_SYSTEM_SLEEP`). On riscv64 it is
+  the `SbiControl` `Suspend` right, which no process holds after init's reap. In place too: devmgr
+  takes the drivers and the devices down on a badge right of their own, `SLEEP_AUTHORITY`, on a name
+  svcmgr gives to no caller and that no product recipe seeds. Planned: devmgr keeps the `Suspend`
+  right, pwrmgr holds a derivation, and a client asks pwrmgr, under a badge right of its own. What a
+  misuse costs is availability until something wakes the machine.
 - Bus mastering is off on every function and bridge from before the sleep until the IOMMU translates
-  again, or until devmgr has failed closed and withdrawn every confined device. A RISC-V IOMMU's own
-  function and the bridges above it are excepted, and so is a function of the chipset's own whose
-  bit is hard-wired on: one of base class 06 with a type-0 header, on a root bus, that has no
-  driver bound and is not confined ([power-management.md](power-management.md) § Before the sleep).
-  A device cannot claim the exception by the class it states. A function that was confined before
+  again, or until devmgr has failed closed and withdrawn every confined device. In place in devmgr's
+  device phase, which no sleep uses yet. A RISC-V IOMMU's own function and the bridges above it are
+  excepted, and so is a function of the chipset's own whose bit is hard-wired on: one of base class
+  06 with a type-0 header, on a root bus, that has no driver bound and is not confined
+  ([power-management.md](power-management.md) § Before the sleep). A device cannot claim the
+  exception by the class it states. A function that was confined before
   the sleep is confined again or refused, under either value of `dma-confinement`
   ([power-management.md](power-management.md) § DMA until the IOMMU is back).
 - A wake event that arrives as the machine goes to sleep refuses the entry, and the kernel checks
-  for one last ([power-management.md](power-management.md) § An event that arrives before the
-  sleep).
+  for one last. In place: every wired line goes to the boot CPU, and the check
+  (`irq::lines_admit_sleep`). Planned: the stop of the other CPUs before it, by the stop that
+  exists ([power-management.md](power-management.md) § An event that arrives before the sleep).
 
 **Fuzz targets and proof harnesses.** None.
 

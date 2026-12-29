@@ -24,10 +24,12 @@
 //! can name: each so named, or renamed to it by an `as`, of the reader's crate,
 //! each such integer constant and `type` of any crate read, and, where the name
 //! or its path can lead into another crate, each such item of proof code there.
-//! So a doubt owes a run. Two things are no part: what a lower-case name means
+//! So a doubt owes a run. Three things are no part: what a lower-case name means
 //! where the reader binds the name itself, by a `let` or as a parameter or a
-//! field, and what a `struct`, an `enum` or a `union` of the code under proof
-//! holds, whose size a `kani::any` can take.
+//! field; what a `struct`, an `enum` or a `union` of the code under proof
+//! holds, whose size a `kani::any` can take; and, since no macro but one that
+//! declares a harness is expanded, what a macro makes of its arguments: an item
+//! or a rename it defines, or a path it joins from them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
@@ -482,7 +484,7 @@ impl Reader
                 continue;
             }
             let whole = tokens.get(start..end).unwrap_or_default();
-            // An `as` in a macro's body or in a call of one renames too.
+            // A `use` in a macro's body or in a call of one renames too.
             if matches!(item, Head::Macro(_) | Head::Call(_))
             {
                 self.take_uses(whole);
@@ -617,7 +619,7 @@ impl Reader
     fn push(&mut self, kind: Kind, name: &str, whole: &[Token<'_>], scope: &Scope)
     {
         let mut reads = reads(whole);
-        reads.retain(|r| r.name != name || !r.path.is_empty());
+        reads.retain(|r| r.name != name || r.method || !r.path.is_empty());
         self.take_uses(whole);
         self.items.push(Item {
             kind,
@@ -1165,15 +1167,19 @@ impl Names
         untold || path.iter().any(|segment| self.foreign.contains(segment))
     }
 
-    /// Whether `read` is of a crate outside the tree: its path begins with one,
-    /// or it is a limit of an integer type, which no trait's constant replaces.
+    /// Whether `read` is of a crate outside the tree: its path begins with one
+    /// and names no type, to which a trait of the tree can give a constant, or
+    /// it is a limit of an integer type. A `*` can give a module either name.
     fn leaves(&self, read: &Read) -> bool
     {
-        read.path.first().is_some_and(|root| {
+        let is_type = |s: &String| {
+            INTEGERS.contains(&s.as_str()) || s.starts_with(|c: char| c.is_ascii_uppercase())
+        };
+        read.path.split_first().is_some_and(|(root, rest)| {
             let limit = ["MAX", "MIN", "BITS"].contains(&read.name.as_str());
-            let outside = (OUTSIDE.contains(&root.as_str()) && !self.open)
+            let outside = (OUTSIDE.contains(&root.as_str()) && !rest.iter().any(is_type))
                 || (INTEGERS.contains(&root.as_str()) && limit);
-            outside && !self.known.contains(root) && !self.foreign.contains(root)
+            outside && !self.open && !self.known.contains(root) && !self.foreign.contains(root)
         })
     }
 }
@@ -2463,15 +2469,6 @@ mod tests
              pub trait Check { const LIMIT: u64 = @1; fn holds(n: u64) { assert!(n < @1); } }\n";
         let cases = [
             (
-                "a constant a trait gives an integer type",
-                format!(
-                    "trait Wire {{ const LIMIT: u32; }}\n\
-                     impl Wire for u32 {{ const LIMIT: u32 = @1; }}\n{}",
-                    proof("", "let _ = u32::LIMIT;")
-                ),
-                ["", ""],
-            ),
-            (
                 "a function of another crate's type under a name of this one's",
                 proof("type Space = abi::Region;", "Space::holds(kani::any());"),
                 ["", HOLDS],
@@ -2514,9 +2511,12 @@ mod tests
                 ],
             ),
             (
-                "a module a `*` gives under the name of a crate of the language",
-                proof("use abi::*;", "let _ = alloc::LIMIT;"),
-                ["", "pub mod alloc { pub const LIMIT: u64 = @1; }\n"],
+                "a method a function of its own name calls",
+                proof(
+                    "fn holds(r: abi::Region) { r.holds(1) }",
+                    "holds(kani::any());",
+                ),
+                ["", HOLDS],
             ),
             (
                 "a name renamed in a macro's call",
@@ -2541,6 +2541,44 @@ mod tests
                     proof("use super::*;", "let _: KeyId = kani::any();")
                 ),
                 ["", ""],
+            ),
+        ];
+        assert_eq!(hidden(&cases), NONE);
+    }
+
+    // Defect caught: a path that begins as one of the language's own names does,
+    // taken to lead out of the tree where the tree gives it a meaning.
+    #[test]
+    fn a_name_of_the_language_can_lead_into_the_tree()
+    {
+        let cases = [
+            (
+                "a constant a trait gives an integer type",
+                format!(
+                    "trait Wire {{ const LIMIT: u32; }}\n\
+                     impl Wire for u32 {{ const LIMIT: u32 = @1; }}\n{}",
+                    proof("", "let _ = u32::LIMIT;")
+                ),
+                ["", ""],
+            ),
+            (
+                "a constant a trait gives a type of the language's crates",
+                format!(
+                    "trait Wire {{ const LIMIT: u32; }}\n\
+                     impl Wire for core::num::NonZeroU32 {{ const LIMIT: u32 = @1; }}\n{}",
+                    proof("", "let _ = core::num::NonZeroU32::LIMIT;")
+                ),
+                ["", ""],
+            ),
+            (
+                "a module a `*` gives under the name of an integer type",
+                proof("use abi::*;", "let _ = u32::MAX;"),
+                ["", "pub mod u32 { pub const MAX: u32 = @1; }\n"],
+            ),
+            (
+                "a module a `*` gives under the name of a crate of the language",
+                proof("use abi::*;", "let _ = alloc::LIMIT;"),
+                ["", "pub mod alloc { pub const LIMIT: u64 = @1; }\n"],
             ),
         ];
         assert_eq!(hidden(&cases), NONE);

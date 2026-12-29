@@ -705,15 +705,16 @@ vfsd holds two un-badged endpoints:
   `DESTROY_PROCESS`) never calls the service endpoint, and neither does the discovery of new disks a
   `MOUNT` and each `GET_SWAP_PARTITION` run before their role lookup: devmgr's `QUERY_DEVICE` and
   `QUERY_DEVICE_LOCATION`, the GPT reads of each new disk on its block driver (through a scratch
-  page registered as a region for the disk), and the forced unmount of a mount on a new disk found
-  withdrawn, which blocks as an `UNMOUNT` does. A `GET_SWAP_PARTITION` also waits for the discovery
-  lock, held across one discovery, and for the swap lock, which its holder keeps across a hand-out:
-  one `BLK_RETIRE_PARTITION` and one `REGISTER_PARTITION` call to the block driver and one
-  discovery, each call, and each disk's GPT read, within `BLK_ANSWER_TIMEOUT_MS`. A `PATH_ROOT`
-  waits for filesystem drivers for `FALLTHROUGH_TIMEOUT_MS` in all, the wait for another request
-  that is making the same session's endpoint included (§ Per-session driver endpoints); an
-  `OWNER_ROOT`, which makes directories, for that long at each of its steps; and an `END_SESSION` or
-  a `RESET_SESSIONS` for that long at each driver its sessions reached
+  page registered as a region for the disk, whose mapping is waited for within a bound), and the
+  forced unmount of a mount on a new disk found withdrawn, which blocks as an `UNMOUNT` does. A
+  `GET_SWAP_PARTITION` also waits for the discovery lock, held across one discovery, and for the
+  swap lock, which its holder keeps across a hand-out: one `BLK_RETIRE_PARTITION` and one
+  `REGISTER_PARTITION` call to the block driver and one discovery, each call, and each disk's GPT
+  read, within `BLK_ANSWER_TIMEOUT_MS`, beside a wait of `REGION_WAIT` (5 s) for a new disk's region
+  to be mapped. A `PATH_ROOT` waits for filesystem drivers for `FALLTHROUGH_TIMEOUT_MS` in all, the
+  wait for another request that is making the same session's endpoint included (§ Per-session driver
+  endpoints); an `OWNER_ROOT`, which makes directories, for that long at each of its steps; and an
+  `END_SESSION` or a `RESET_SESSIONS` for that long at each driver its sessions reached
   ([vfs-ipc-interface.md](vfs-ipc-interface.md) § Bounds). None of devmgr, memmgr, the block drivers
   and the filesystem drivers calls vfsd's service endpoint. A request past the last free handler
   waits in the endpoint queue.

@@ -2280,8 +2280,9 @@ fn take_ready(client: &IommuClient, to: Called, badge: u64, dead: &AtomicBool, u
 /// and keeps for the boot ([`kept_pages`]): the image every restart starts the
 /// driver from. devmgr cannot keep the module's own cap, a derivation of
 /// init's donated pool run, which a retained derivation pins unsplittable
-/// (`spawn::ModuleCapGuard`), nor read the binary from the drivers directory
-/// at a restart, which needs a `DMA_MAP` the IOMMU driver serves. The copy
+/// (`spawn::ModuleCapGuard`), nor count on reading the binary from the drivers
+/// directory at a restart: the root filesystem's mount waits for the
+/// `DMA_MAP`s of its regions, which the IOMMU driver serves. The copy
 /// carries the module's name and size, under which procmgr verifies its
 /// signature. `None`, logged, when the pages cannot be had or written: the
 /// driver is then not restarted.

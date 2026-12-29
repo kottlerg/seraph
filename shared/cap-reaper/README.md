@@ -10,8 +10,8 @@ A client derives what it likes from a capability a server gave it. The server's 
 capability frees what one `SYS_CAP_REVOKE` covers and returns `Interrupted` while descendants are
 left ([Syscalls](../../core/kernel/docs/syscalls.md) § `SYS_CAP_REVOKE`), so how long the capability
 takes to end is the client's choice. A server's thread that serves other clients therefore makes
-no such revoke itself. It withdraws the client's authority in its own tables, which takes a bounded
-time, and hands the capabilities to a `Reaper`.
+no such revoke to its end itself. It withdraws the client's authority in its own tables, which takes
+a bounded time, and hands the capabilities to a `Reaper`.
 
 `Reaper::start` starts the reaper's one thread, for the process's life, with a function `finish` of
 the server's. The server's threads share the `Reaper`:
@@ -21,6 +21,7 @@ the server's. The server's threads share the `Reaper`:
 | `promise` | Before the server makes the capability. Reserves room for its end, and is refused when the heap cannot grow, so what is made can always be ended. |
 | `withdraw` | The capability was not made after all, or the server deleted it itself. |
 | `hand` | The capability is to end. Neither fails nor allocates. |
+| `begin` | The capability is to end, and a client rarely derived much from it. Gives the end its first turn on the calling thread, and hands over what that turn left. |
 | `take_done` | The server asks what has ended since. |
 
 A `Reap` is the end of up to `N` capabilities in their order, each deleted (`End::Delete`: what the
@@ -34,7 +35,8 @@ follow the end, such as giving an object's memory back, and returns a report for
 `None`. An end counts against the promised room until `finish` returned `None` for it or its report
 is taken, so a server that bounds what it promises one client bounds what the reaper owes that
 client. Every other end waits while `finish` runs, so it waits for no client. No lock is held across
-a capability syscall or `finish`.
+a capability syscall, a heap allocation or `finish`, so a thread that must go on while memory is
+short may hand over an end.
 
 The order of the calls, the queue's room and turns, and the thread itself are host-tested, with
 functions in place of the capability syscalls.
@@ -61,6 +63,7 @@ shared/cap-reaper/
 | Consumer | Ends |
 |---|---|
 | [`services/drivers/virtio/blk`](../../services/drivers/virtio/blk/README.md) | The capabilities of ended regions and the endpoints of retired partition grants |
+| [`services/sessiond`](../../services/sessiond/README.md) | The parents of a session's capabilities, its view service's endpoints, and the endpoints of server profiles, each begun by the thread that ends it |
 
 ---
 

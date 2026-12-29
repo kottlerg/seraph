@@ -53,9 +53,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use super::free_slots::FreeSlots;
-#[cfg(test)]
-use super::freed_ref::FreedRef;
-use super::freed_ref::Receives;
+use super::freed_ref::{FreedRef, Receives};
 use super::object::{CSpaceKernelObject, KernelObjectHeader};
 use super::owed::Batch;
 #[cfg(test)]
@@ -381,6 +379,15 @@ impl Unallocated for DirLevel3
     {
         sentinel_dir3()
     }
+}
+
+/// Warn that a caller frees the free slot `index`.
+#[cfg(not(test))]
+#[cold]
+#[inline(never)]
+fn warn_freed_twice(index: NonZeroU32)
+{
+    crate::kprintln!(warn: "cspace: slot freed twice, index={}", index);
 }
 
 /// Load entry `i` of the root region or directory page `entries` with
@@ -1247,6 +1254,12 @@ impl CSpace
     ///
     /// A Null slot is on the recycled stack, never used, or a sibling's about to
     /// be filled, and is refused with a warning.
+    #[expect(
+        clippy::inline_always,
+        reason = "out of line, every delete pays a frame, the callee-saved spills of this body \
+                  and a batch in memory, whose path and room its constants fold away"
+    )]
+    #[inline(always)]
     pub fn free_slot(&self, index: NonZeroU32, slot: &CapabilitySlot, batch: &mut Batch<'_>)
     {
         debug_assert!(
@@ -1255,40 +1268,36 @@ impl CSpace
             "cspace: freed slot is not the index's"
         );
         let word = slot.word();
-        if word.tag() == CapTag::Null
+        let Some(object) = slot.object().filter(|_| word.tag() != CapTag::Null)
+        else
         {
             #[cfg(not(test))]
-            crate::kprintln!(warn: "cspace: slot freed twice, index={}", index);
+            warn_freed_twice(index);
             return;
-        }
+        };
         // Uncounted before the slot closes: a receive reads the two in the
         // other order (core/kernel/src/ipc/recv_park/mod.rs § Ordering).
-        let released = slot.object().map(|object| {
-            let last = if word.listed_or_closing()
-            {
-                self.uncount_marked(index, slot, object)
-            }
-            else
-            {
-                // SAFETY: read above, under `DERIVATION_LOCK`; the slot is freed
-                // below, in the same hold.
-                unsafe { slot.uncount(word, object) }
-            };
-            (object, last)
-        });
+        let last = if word.listed_or_closing()
+        {
+            self.uncount_marked(index, slot, object)
+        }
+        else
+        {
+            // SAFETY: read above, under `DERIVATION_LOCK`; the slot is freed
+            // below, in the same hold.
+            unsafe { slot.uncount(word, object) }
+        };
         // The free bumps the per-slot generation: every outstanding handle to
         // the prior occupant now carries a stale generation and fails
         // lookup_cap (#349).
         let closed = slot.free();
         self.free.push(index, |next| slot.set_next_free(next));
-        if let Some((object, last)) = released
-        {
-            let receives = Receives {
-                used: closed.owes_end(),
-                last,
-            };
-            batch.put(object, closed.tag(), receives, closed.origin());
-        }
+        let receives = Receives {
+            used: closed.owes_end(),
+            last,
+        };
+        let freed = FreedRef::new(object, receives, closed.origin());
+        batch.put(freed, word.tag());
     }
 
     /// [`Self::free_slot`] of the slot `index` by a delete, for a test that settles

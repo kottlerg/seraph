@@ -27,13 +27,13 @@
 //! exceptions are in core/kernel/docs/capability-internals.md § What a Leaving
 //! Capability Owes; `model` checks them at every interleaving of the paths.
 
-use core::ptr::NonNull;
+#[cfg(test)]
+use core::cell::Cell;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use super::derivation::DERIVATION_LOCK;
 use super::drain::names_device;
-use super::freed_ref::{DrainRun, FreedRef, Receives};
-use super::object::KernelObjectHeader;
+use super::freed_ref::{DrainRun, FreedRef};
 use super::slot::CapTag;
 use super::slot_header::Origin;
 
@@ -106,26 +106,25 @@ impl<'a> Batch<'a>
         self.edits != 0
     }
 
-    /// Take the reference on `object` of a slot freed in this hold, which held a
-    /// capability of type `tag` and `origin` and owes the endpoint's `receives`.
+    /// Take `freed`, the reference of a slot freed in this hold, which held a
+    /// capability of type `tag`, with what this path owes for it.
     ///
     /// A device capability's object is torn down with it, which withdraws what
     /// was made through it: that is counted, and what it leaves unreferenced is
     /// not the freeing thread's.
     #[inline]
-    pub(super) fn put(
-        &mut self,
-        object: NonNull<KernelObjectHeader>,
-        tag: CapTag,
-        mut receives: Receives,
-        origin: Origin,
-    )
+    pub(super) fn put(&mut self, mut freed: FreedRef, tag: CapTag)
     {
         let device = names_device(tag);
-        receives.used &= self.by != By::Call;
-        self.counted |= receives.used | device;
-        let own = self.by == By::Delete && !device;
-        let freed = FreedRef::new(object, receives, if own { origin } else { Origin::Sent });
+        if self.by == By::Call
+        {
+            freed = freed.owing_no_end();
+        }
+        if self.by != By::Delete || device
+        {
+            freed = freed.as_sent();
+        }
+        self.counted |= freed.receives().used | device;
         self.edits = self
             .edits
             .saturating_sub(if device { DEVICE_EDITS } else { 1 });
@@ -197,28 +196,29 @@ pub struct Owed<'a>
     count: Option<UnderWay<'a>>,
 }
 
-/// One act of [`Owed::settle`].
+/// One act of [`Owed::settle`] for a batch that is counted, in its order.
 pub enum Act<'a>
 {
     /// End the receives on the endpoint the reference names, so that no call is
     /// given to one of them ([`cut_freed`](crate::ipc::endpoint::cut_freed)). The
     /// caller keeps the reference.
     Cut(FreedRef),
+    /// Release the reference of a sent capability
+    /// ([`release_freed`](super::object::release_freed)).
+    Release(FreedRef),
     /// Everything a revoke's answer waits for is done: drop the count.
     Settled(UnderWay<'a>),
     /// Wake the receivers whose receives a cut ended
     /// ([`wake_freed`](crate::ipc::endpoint::wake_freed)), as many as the
     /// endpoint's holders made wait. The caller keeps the reference.
     Wake(FreedRef),
-    /// Release the reference, whose endpoint is owed no end of receives any more
-    /// ([`release_freed`](super::object::release_freed)).
-    Release(FreedRef),
 }
 
 impl<'a> Owed<'a>
 {
-    /// Do what the freed capabilities owe, one `act` at a time, each reference
-    /// released once.
+    /// Do what the freed capabilities owe: one `act` at a time what a counted
+    /// batch owes, and then `release` for each reference left. Each is released
+    /// once, by either.
     ///
     /// Within the count: the cut of the receives each owes an end, once for a run
     /// of capabilities on one endpoint ([`DrainRun`]), and the release of each
@@ -226,20 +226,21 @@ impl<'a> Owed<'a>
     /// work no client can size. After it: the wakes, and the release of what the
     /// caller made itself, which it can have made as long as it likes.
     #[inline]
-    pub fn settle(mut self, mut act: impl FnMut(Act<'a>))
+    pub fn settle(mut self, act: impl FnMut(Act<'a>), mut release: impl FnMut(FreedRef))
     {
         let freed = core::mem::take(&mut self.freed);
         if let Some(count) = self.count.take()
         {
-            settle_counted(freed, count, &mut act);
+            settle_counted(freed, count, act);
         }
-        for freed in freed.iter_mut().filter_map(Option::take)
+        for &freed in freed.iter().flatten()
         {
-            act(Act::Release(freed));
+            release(freed);
         }
     }
 
-    /// [`Self::settle`] by the kernel, with `release` for the references.
+    /// [`Self::settle`] by the kernel, with `release` for the references that no
+    /// revoke waits for.
     ///
     /// # Safety
     /// As for [`release_freed`](super::object::release_freed), of each reference of
@@ -247,24 +248,12 @@ impl<'a> Owed<'a>
     /// itself.
     #[cfg(not(test))]
     #[inline]
-    pub unsafe fn release_with(self, mut release: impl FnMut(FreedRef))
+    pub unsafe fn release_with(self, release: impl FnMut(FreedRef))
     {
-        self.settle(|act| match act
-        {
-            Act::Cut(freed) =>
-            {
-                // SAFETY: the reference is the batch's, still held; the rest is
-                // the contract.
-                unsafe { crate::ipc::endpoint::cut_freed(freed) }
-            }
-            Act::Settled(count) => drop(count),
-            Act::Wake(freed) =>
-            {
-                // SAFETY: as for the cut.
-                unsafe { crate::ipc::endpoint::wake_freed(freed) }
-            }
-            Act::Release(freed) => release(freed),
-        });
+        // SAFETY: the references are the batch's, each held until its release; the
+        // rest is the contract.
+        let act = unsafe { kernel_acts() };
+        self.settle(act, release);
     }
 
     /// [`Self::release_with`] of [`release_freed`](super::object::release_freed).
@@ -283,6 +272,35 @@ impl<'a> Owed<'a>
     }
 }
 
+/// The kernel's [`Act`]s.
+///
+/// # Safety
+/// As for [`release_freed`](super::object::release_freed) at each act, of a
+/// reference that the caller owns, and gives up with its release.
+#[cfg(not(test))]
+unsafe fn kernel_acts<'a>() -> impl FnMut(Act<'a>)
+{
+    |act| match act
+    {
+        Act::Cut(freed) =>
+        {
+            // SAFETY: contract.
+            unsafe { crate::ipc::endpoint::cut_freed(freed) }
+        }
+        Act::Release(freed) =>
+        {
+            // SAFETY: contract.
+            unsafe { super::object::release_freed(freed) }
+        }
+        Act::Settled(count) => drop(count),
+        Act::Wake(freed) =>
+        {
+            // SAFETY: contract.
+            unsafe { crate::ipc::endpoint::wake_freed(freed) }
+        }
+    }
+}
+
 /// The counted part of [`Owed::settle`] of the references `freed`, and the wakes
 /// it leaves. What is left in `freed` owes its release alone.
 #[cold]
@@ -290,7 +308,7 @@ impl<'a> Owed<'a>
 fn settle_counted<'a>(
     freed: &mut [Option<FreedRef>],
     count: UnderWay<'a>,
-    act: &mut impl FnMut(Act<'a>),
+    mut act: impl FnMut(Act<'a>),
 )
 {
     let mut run = DrainRun::default();
@@ -313,12 +331,12 @@ fn settle_counted<'a>(
         *entry = Some(freed);
     }
     act(Act::Settled(count));
-    for entry in freed
+    for freed in freed.iter_mut().flatten()
     {
-        if let Some(freed) = entry.take_if(|freed| freed.receives().used)
+        if freed.receives().used
         {
-            act(Act::Wake(freed));
-            act(Act::Release(freed.woken()));
+            act(Act::Wake(*freed));
+            *freed = freed.owing_no_end();
         }
     }
 }
@@ -329,9 +347,18 @@ impl Owed<'_>
     /// Settle this, and return how many references there were.
     pub fn references(self) -> usize
     {
-        let mut released = 0;
-        self.settle(|act| released += usize::from(matches!(act, Act::Release(_))));
-        released
+        let released = Cell::new(0);
+        let count = |_| released.set(released.get() + 1);
+        self.settle(
+            |act| {
+                if let Act::Release(freed) = act
+                {
+                    count(freed);
+                }
+            },
+            count,
+        );
+        released.get()
     }
 }
 
@@ -483,7 +510,12 @@ impl Releases
 #[cfg(test)]
 mod tests
 {
+    use core::cell::RefCell;
+    use core::ptr::NonNull;
+
     use super::*;
+    use crate::cap::freed_ref::Receives;
+    use crate::cap::object::KernelObjectHeader;
 
     // Defect guarded: a path whose capability a revoke does not wait for, or one
     // whose release within the count is as long as a client made it.
@@ -510,7 +542,7 @@ mod tests
                 let ends = receives.used && by != By::Call;
                 let mut freed = [None; 32];
                 let mut batch = Batch::new(by, &mut freed);
-                batch.put(object, tag, receives, Origin::Own);
+                batch.put(FreedRef::new(object, receives, Origin::Own), tag);
                 assert_eq!(
                     batch.edits,
                     32 - if device { DEVICE_EDITS } else { 1 },
@@ -523,20 +555,25 @@ mod tests
                     device || ends || by == By::Revoke,
                     "{by:?} {tag:?}"
                 );
-                let mut counted = owed.count.is_some();
-                let mut acts = Vec::new();
-                owed.settle(|act| match act
-                {
-                    Act::Cut(_) => acts.push(("cut", counted)),
-                    Act::Settled(_) => counted = false,
-                    Act::Wake(_) => acts.push(("wake", counted)),
-                    Act::Release(freed) =>
+                let counted = Cell::new(owed.count.is_some());
+                let acts = RefCell::new(Vec::new());
+                let log = |what| acts.borrow_mut().push((what, counted.get()));
+                let release = |freed: FreedRef| {
+                    let own = freed.origin() == Origin::Own;
+                    assert_eq!(own, by == By::Delete && !device, "{by:?} {tag:?}");
+                    assert!(!freed.receives().used, "{by:?} {tag:?}");
+                    log("release");
+                };
+                owed.settle(
+                    |act| match act
                     {
-                        let own = freed.origin() == Origin::Own;
-                        assert_eq!(own, by == By::Delete && !device, "{by:?} {tag:?}");
-                        acts.push(("release", counted));
-                    }
-                });
+                        Act::Cut(_) => log("cut"),
+                        Act::Release(freed) => release(freed),
+                        Act::Settled(_) => counted.set(false),
+                        Act::Wake(_) => log("wake"),
+                    },
+                    release,
+                );
                 let in_count = device || by == By::Revoke;
                 let expected = if ends
                 {
@@ -546,7 +583,7 @@ mod tests
                 {
                     vec![("release", in_count)]
                 };
-                assert_eq!(acts, expected, "{by:?} {tag:?}");
+                assert_eq!(acts.into_inner(), expected, "{by:?} {tag:?}");
             }
         }
     }

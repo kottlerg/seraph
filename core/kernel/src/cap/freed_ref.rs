@@ -102,11 +102,17 @@ impl FreedRef
         }
     }
 
-    /// The same reference once the receives its free ended are woken: what the
+    /// The same reference once no receive is owed an end by its free: what the
     /// endpoint is still owed is the release of every waiter, if any.
-    pub fn woken(self) -> Self
+    pub fn owing_no_end(self) -> Self
     {
         self.without(USED)
+    }
+
+    /// The same reference, released as a sent capability's.
+    pub fn as_sent(self) -> Self
+    {
+        Self(self.0.map_addr(|addr| addr | SENT))
     }
 
     /// Whether the reference carries one of `marks`.

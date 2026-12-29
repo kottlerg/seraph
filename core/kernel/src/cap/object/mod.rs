@@ -2851,7 +2851,7 @@ fn log_self_teardown(tcb: *mut crate::sched::thread::ThreadControlBlock, what: &
 /// # Safety
 ///
 /// - `freed` carries an outstanding reference the caller owns, which this call
-///   consumes. It owes no receive its end any more ([`FreedRef::woken`]).
+///   consumes. It owes no receive its end any more ([`FreedRef::owing_no_end`]).
 /// - The remaining preconditions are [`release_ref`]'s, no `DERIVATION_LOCK`,
 ///   IPC source, per-TCB `sched_lock`, per-CPU scheduler, or sleep-list lock
 ///   held among them.

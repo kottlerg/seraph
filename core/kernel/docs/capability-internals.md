@@ -1872,9 +1872,9 @@ reference in it. `settle` does, in this order:
    maker chose ([§ Reaper](#reaper)). A revoke's, a move's and a device capability's references are
    all released so, whatever their origin.
 2. The end of the count.
-3. The wakes of the receivers whose receives ended, as many as the endpoint's holders made wait,
-   with the release of the references to those endpoints, and the release of the references a delete
-   took from the `CSpace`'s own capabilities, whose objects its caller made as large as it chose.
+3. The wakes of the receivers whose receives ended, as many as the endpoint's holders made wait, and
+   then the release of the references left: those to such endpoints, and those a delete took from
+   the `CSpace`'s own capabilities, whose objects its caller made as large as it chose.
 
 **The count.** `Releases` counts the batches under way in two counts in turn. One that begins counts
 in the count of the present phase, and the phase advances only when the other count is zero, so two

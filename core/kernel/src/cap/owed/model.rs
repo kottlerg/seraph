@@ -27,6 +27,7 @@
 //! capability is left to do with the count not raised; an endpoint counts the
 //! slots that are open to a receive; and no state but a final one has no step.
 
+use core::cell::RefCell;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 use core::sync::atomic::Ordering::Relaxed;
@@ -34,7 +35,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use super::{Act, Batch, By, Others, Releases, UnderWay};
 use crate::cap::drain::names_device;
-use crate::cap::freed_ref::Receives;
+use crate::cap::freed_ref::{FreedRef, Receives};
 use crate::cap::object::KernelObjectHeader;
 use crate::cap::slot::CapTag::{self, Endpoint, Mmio};
 use crate::cap::slot_header::Origin;
@@ -279,19 +280,26 @@ impl State
             used: slot.receive,
             last: last && tag == Endpoint,
         };
-        batch.put(fake(slot.object), tag, receives, Origin::Own);
+        batch.put(FreedRef::new(fake(slot.object), receives, Origin::Own), tag);
     }
 
     /// What the hold that filled `batch` leaves to do.
     fn end_hold(&mut self, p: Protocol, by: By, batch: Batch<'_>) -> Vec<Do>
     {
         let object = |at: NonNull<KernelObjectHeader>| u8::try_from(at.addr().get() / 64 - 1);
-        let mut todo = Vec::new();
+        let todo = RefCell::new(Vec::new());
+        let release = |freed: FreedRef| {
+            todo.borrow_mut().push(Do::Release {
+                object: object(freed.object()).unwrap(),
+                own: freed.origin() == Origin::Own,
+            });
+        };
         self.real(|releases| {
-            batch.close(releases).settle(|act| {
-                todo.push(match act
+            let act = |act: Act<'_>| {
+                let next = match act
                 {
                     Act::Cut(freed) => Do::Cut(object(freed.object()).unwrap()),
+                    Act::Release(freed) => return release(freed),
                     Act::Settled(count) =>
                     {
                         let count = ManuallyDrop::new(count);
@@ -299,13 +307,12 @@ impl State
                         Do::Uncount(u8::from(odd))
                     }
                     Act::Wake(_) => Do::Wake,
-                    Act::Release(freed) => Do::Release {
-                        object: object(freed.object()).unwrap(),
-                        own: freed.origin() == Origin::Own,
-                    },
-                });
-            });
+                };
+                todo.borrow_mut().push(next);
+            };
+            batch.close(releases).settle(act, release);
         });
+        let mut todo = todo.into_inner();
         self.weaken(p, by, &mut todo);
         todo
     }

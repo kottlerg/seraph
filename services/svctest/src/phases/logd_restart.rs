@@ -29,7 +29,7 @@
 //! of the child's name, so the instance it reads holds a fresh table, not the
 //! one the earlier run of the check left a retired slot in.
 //!
-//! sessiond opens its sessions again on the new instance: within the restart bound, the
+//! sessiond opens its sessions again on the new instance: before its wait ends ([`Progress`]), the
 //! history must hold sessiond's line `logd ended: <opened> of <held> sessions opened again on the
 //! next logd` with the two counts equal, so every session sessiond held at logd's end, apart from
 //! one whose `END_SESSION` was in flight, has its endpoint served by the next instance
@@ -39,7 +39,7 @@
 //! was written to in a slot of the session's origin, with the operator profile and the leader's app
 //! identity (`QUERY_SLOT_IDENTITY`, [`session_line`]).
 //!
-//! The new instance reads the wall clock again: within the restart bound, its
+//! The new instance reads the wall clock again: before that wait ends, its
 //! history must hold its notice
 //! `wall clock <RFC 3339 UTC to the second> at uptime <sec.usfrac>`
 //! (`services/logd/docs/sinks.md` § Wall time), whose wall time is the one
@@ -151,6 +151,7 @@ use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use svcmgr_defs::memory_wait::CreateFailure;
 
 use crate::bootstrap::Caps;
+use crate::phases::progress::Progress;
 use crate::phases::session_servers::ServersUp;
 use crate::runner::Phase;
 use crate::suspend::Suspender;
@@ -177,10 +178,6 @@ pub fn phases() -> &'static [Phase]
 
 /// logd's process name: the first word of its recipe's `argv`.
 const LOGD_NAME: &[u8] = b"logd";
-
-/// How long the phase waits, at most, for svcmgr to restart logd and write
-/// its lines about it.
-const RESTART_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The interval at which the phase looks for the restart.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -322,14 +319,11 @@ pub fn logd_reserve_phase(caps: &Caps)
     );
     let created_us = await_open_line(caps.logd_query, killed_us, phase);
     let stopped_us =
-        line_after(caps.logd_query, MEMHOG_STOP_LINE, killed_us).unwrap_or_else(|last| {
+        line_after(caps.logd_query, MEMHOG_STOP_LINE, killed_us).unwrap_or_else(|why| {
             panic!(
                 "{phase}: logd's next instance, created at {created_us} us, holds no {:?} line \
-                 stamped after {killed_us} us within {} s (the level read fallen by {fallen_us} \
-                 us){}",
-                String::from_utf8_lossy(MEMHOG_STOP_LINE),
-                RESTART_TIMEOUT.as_secs(),
-                last_failure(last.as_deref())
+                 stamped after {killed_us} us (the level read fallen by {fallen_us} us): {why}",
+                String::from_utf8_lossy(MEMHOG_STOP_LINE)
             )
         });
     assert!(
@@ -439,8 +433,8 @@ const SESSION_LINES: [&str; 2] = [
 ];
 
 /// Have `session`'s leader log `line` (the leader fixture's `log`) and
-/// require logd's history, read through `query`, to hold it within
-/// [`RESTART_TIMEOUT`] in a slot of a session's origin whose profile is the
+/// require logd's history, read through `query`, to hold it before
+/// [`Progress`] ends the wait, in a slot of a session's origin whose profile is the
 /// session's, the operator profile, and whose app identity, once logd has
 /// asked procmgr, is the leader fixture's app and entry
 /// (`services/logd/docs/sinks.md` § Session origin, § Sender identity).
@@ -450,26 +444,24 @@ fn session_line(query: u64, session: &mut super::sessiond::Session, line: &str, 
 {
     session.send(&format!("log {line}"), phase);
     session.expect("log: sent", phase);
-    let start = Instant::now();
+    let mut progress = Progress::new(query);
     let serial = loop
     {
         let mut found = None;
-        let read = super::procmgr::try_logd_history_of(query, None, |entry| {
+        progress.read(|entry| {
             if entry.origin == ipc::log_query::ORIGIN_LIVE && contains(entry.bytes, line.as_bytes())
             {
                 found = Some(entry.serial);
             }
-            true
         });
         if let Some(serial) = found
         {
             break serial;
         }
-        assert!(
-            start.elapsed() < RESTART_TIMEOUT,
-            "{phase}: logd's history holds no session line {line:?}{}",
-            last_failure(read.err().as_deref())
-        );
+        if let Some(why) = progress.ended()
+        {
+            panic!("{phase}: logd's history holds no session line {line:?}: {why}");
+        }
         std::thread::sleep(POLL_INTERVAL);
     };
     let slot = super::logd_sessions::slots(query, phase)
@@ -497,19 +489,20 @@ fn session_line(query: u64, session: &mut super::sessiond::Session, line: &str, 
 }
 
 /// Require `QUERY_SLOT_IDENTITY` of the slot `serial`, through `query`, to
-/// answer the leader fixture's app and entry within [`RESTART_TIMEOUT`],
-/// pending until logd's asker has had procmgr's answer.
+/// answer the leader fixture's app and entry before [`Progress`] ends the
+/// wait, pending until logd's asker has had procmgr's answer.
 fn check_leader_identity(query: u64, serial: u64, phase: &str)
 {
     use ipc::log_query::{SlotIdentity, slot_identity_request};
     use svctest_fixtures::apps::{LEADER_APP, LEADER_ENTRY};
-    let start = Instant::now();
+    let mut progress = Progress::new(query);
     loop
     {
         let reply = super::procmgr::logd_query_call(query, &slot_identity_request(serial));
+        progress.look();
         match SlotIdentity::decode(&reply)
         {
-            Some(SlotIdentity::Pending) if start.elapsed() < RESTART_TIMEOUT =>
+            Some(SlotIdentity::Pending) if progress.ended().is_none() =>
             {
                 std::thread::sleep(POLL_INTERVAL);
             }
@@ -554,31 +547,24 @@ fn reopened_counts(bytes: &[u8]) -> Option<(u64, u64)>
     Some((opened, held))
 }
 
-/// Wait, within [`RESTART_TIMEOUT`], until the history of logd's instance
-/// after the kill at `killed_us`, read through `query`, holds sessiond's
+/// Wait, until [`Progress`] ends the wait, for the history of logd's instance
+/// after the kill at `killed_us`, read through `query`, to hold sessiond's
 /// line that it opened its sessions again on the next logd, and assert that
 /// it opened every session it held. `phase` names the phase in a failure.
 fn await_sessions_reopened(query: u64, killed_us: u64, phase: &str)
 {
-    let start = Instant::now();
-    let mut last = None;
+    let mut progress = Progress::new(query);
     loop
     {
         let mut counts = Vec::new();
-        match super::procmgr::try_logd_history_of(query, None, |entry| {
+        progress.read(|entry| {
             if entry.us >= killed_us
                 && entry.origin == ipc::log_query::ORIGIN_LIVE
                 && let Some(found) = reopened_counts(entry.bytes)
             {
                 counts.push(found);
             }
-            true
-        })
-        {
-            Ok(()) =>
-            {}
-            Err(e) => last = Some(e),
-        }
+        });
         if !counts.is_empty()
         {
             for (opened, held) in counts
@@ -591,12 +577,13 @@ fn await_sessions_reopened(query: u64, killed_us: u64, phase: &str)
             }
             return;
         }
-        assert!(
-            start.elapsed() < RESTART_TIMEOUT,
-            "{phase}: logd's history holds no sessiond line \"logd ended: \" stamped after \
-             {killed_us} us{}",
-            last_failure(last.as_deref())
-        );
+        if let Some(why) = progress.ended()
+        {
+            panic!(
+                "{phase}: logd's history holds no sessiond line \"logd ended: \" stamped after \
+                 {killed_us} us: {why}"
+            );
+        }
         std::thread::sleep(POLL_INTERVAL);
     }
 }
@@ -611,13 +598,13 @@ const WALL_CLOCK_PREFIX: &[u8] = b"wall clock ";
 /// minute and more by this phase.
 const WALL_CLOCK_SLACK_US: u64 = 2_000_000;
 
-/// Wait, within [`RESTART_TIMEOUT`], until the new instance's history,
-/// read through `query`, holds its wall clock notice, and check the notice
+/// Wait, until [`Progress`] ends the wait, for the new instance's history,
+/// read through `query`, to hold its wall clock notice, and check the notice
 /// against the wall time `SystemTime::now()` gives for the uptime it names
 /// (see the module documentation).
 fn check_wall_clock_notice(query: u64)
 {
-    let start = Instant::now();
+    let mut progress = Progress::new(query);
     let mut last = None;
     let notice = loop
     {
@@ -637,12 +624,14 @@ fn check_wall_clock_notice(query: u64)
             {}
             (Err(e), _) => last = Some(e),
         }
-        assert!(
-            start.elapsed() < RESTART_TIMEOUT,
-            "logd_restart: the new instance logged no wall clock notice within {} s{}",
-            RESTART_TIMEOUT.as_secs(),
-            last_failure(last.as_deref())
-        );
+        progress.look();
+        if let Some(why) = progress.ended()
+        {
+            panic!(
+                "logd_restart: the new instance logged no wall clock notice: {why}{}",
+                last_failure(last.as_deref())
+            );
+        }
         std::thread::sleep(POLL_INTERVAL);
     };
     let uptime = notice
@@ -1086,46 +1075,45 @@ fn serves_within(authority: u64, query: u64, (killed, killed_us): (u64, u64), ne
 /// Wait until the history of logd's instance after `killed` holds every line
 /// of [`SVCMGR_LINES`], which svcmgr writes once it has restarted logd. A
 /// read that fails, one logd does not answer within its bound included
-/// (`super::procmgr::LOGD_CALL_BOUND`), is taken as a logd not yet serving. At
-/// [`RESTART_TIMEOUT`] it fails naming what `LIST_PROCESSES` showed and the last
-/// failed read. `phase` names the phase in a failure.
+/// (`super::procmgr::LOGD_CALL_BOUND`), is taken as a logd not yet serving. While
+/// no logd serves, a change of the logd processes listed is the progress the
+/// wait sees. Once [`Progress`] ends it, it fails naming what `LIST_PROCESSES`
+/// showed and the last failed read. `phase` names the phase in a failure.
 fn await_restart(query: u64, authority: u64, killed: u64, phase: &str)
 {
-    let start = Instant::now();
-    let mut last = None;
+    let mut progress = Progress::new(query);
+    let mut listed = vec![killed];
     loop
     {
-        let next = super::crash::badge_named(authority, LOGD_NAME).filter(|&b| b != killed);
+        let now = super::crash::badges_named(authority, LOGD_NAME);
+        if now != listed
+        {
+            listed = now;
+            progress.step();
+        }
+        let next = listed.iter().copied().find(|&badge| badge != killed);
         if next.is_some()
         {
             let mut held = [false; SVCMGR_LINES.len()];
-            match super::procmgr::try_logd_history_of(query, None, |entry| {
+            let read = progress.read(|entry| {
                 for (seen, line) in held.iter_mut().zip(SVCMGR_LINES)
                 {
                     *seen |= contains(entry.bytes, line);
                 }
-                true
-            })
+            });
+            if read && held.iter().all(|&seen| seen)
             {
-                Ok(()) if held.iter().all(|&seen| seen) => return,
-                Ok(()) =>
-                {}
-                Err(e) => last = Some(e),
+                return;
             }
         }
-        if start.elapsed() >= RESTART_TIMEOUT
+        if let Some(why) = progress.ended()
         {
             match next
             {
-                None => panic!(
-                    "{phase}: LIST_PROCESSES lists no next logd instance within {} s",
-                    RESTART_TIMEOUT.as_secs()
-                ),
+                None => panic!("{phase}: LIST_PROCESSES lists no next logd instance: {why}"),
                 Some(badge) => panic!(
                     "{phase}: the next logd instance, process {badge:#x}, holds no svcmgr restart \
-                     lines within {} s{}",
-                    RESTART_TIMEOUT.as_secs(),
-                    last_failure(last.as_deref())
+                     lines: {why}"
                 ),
             }
         }
@@ -1147,7 +1135,7 @@ fn last_failure(last: Option<&str>) -> String
 /// made (`svcmgr_defs::memory_wait::WaitedLine`) with it: svcmgr writes that
 /// line before its `service restarted` line, so a history [`await_restart`]
 /// has seen hold that one holds it too. A failed read is read again every
-/// [`POLL_INTERVAL`], for up to [`RESTART_TIMEOUT`]. `phase` names the phase in
+/// [`POLL_INTERVAL`] until [`Progress`] ends the wait. `phase` names the phase in
 /// a failure.
 pub(super) fn oldest_after<T>(
     query: u64,
@@ -1156,31 +1144,27 @@ pub(super) fn oldest_after<T>(
     mut matches: impl FnMut(&[u8]) -> Option<T>,
 ) -> Option<(u64, T)>
 {
-    let start = Instant::now();
+    let mut progress = Progress::new(query);
     loop
     {
         // The history is in receipt order, not stamp order (a queued line
         // is stamped when it was emitted), so the least stamp is kept.
         let mut oldest: Option<(u64, T)> = None;
-        let read = super::procmgr::try_logd_history_of(query, None, |entry| {
+        let read = progress.read(|entry| {
             if entry.us >= after_us
                 && oldest.as_ref().is_none_or(|&(us, _)| entry.us <= us)
                 && let Some(value) = matches(entry.bytes)
             {
                 oldest = Some((entry.us, value));
             }
-            true
         });
-        match read
+        if read
         {
-            Ok(()) => return oldest,
-            Err(e) if start.elapsed() >= RESTART_TIMEOUT => panic!(
-                "{phase}: logd's history was not read within {} s{}",
-                RESTART_TIMEOUT.as_secs(),
-                last_failure(Some(&e))
-            ),
-            Err(_) =>
-            {}
+            return oldest;
+        }
+        if let Some(why) = progress.ended()
+        {
+            panic!("{phase}: logd's history was not read: {why}");
         }
         std::thread::sleep(POLL_INTERVAL);
     }
@@ -1217,15 +1201,14 @@ fn await_open_line(query: u64, killed_us: u64, phase: &str) -> u64
 
 /// The stamp of the oldest entry of logd's history, through `query`, that is
 /// stamped at or after `after_us` and holds `line`, read every
-/// [`POLL_INTERVAL`] until one is there, for up to [`RESTART_TIMEOUT`].
-/// `phase` names the phase in a failure.
+/// [`POLL_INTERVAL`] until one is there or [`Progress`] ends the wait. `phase`
+/// names the phase in a failure.
 pub(super) fn await_line_after(query: u64, line: &[u8], after_us: u64, phase: &str) -> u64
 {
-    line_after(query, line, after_us).unwrap_or_else(|last| {
+    line_after(query, line, after_us).unwrap_or_else(|why| {
         panic!(
-            "{phase}: logd's history holds no {:?} line stamped after {after_us} us{}",
-            String::from_utf8_lossy(line),
-            last_failure(last.as_deref())
+            "{phase}: logd's history holds no {:?} line stamped after {after_us} us: {why}",
+            String::from_utf8_lossy(line)
         )
     })
 }
@@ -1235,39 +1218,31 @@ pub(super) fn await_line_after(query: u64, line: &[u8], after_us: u64, phase: &s
 /// [`POLL_INTERVAL`] until one is there. Only an entry the instance retained
 /// itself counts (`ipc::log_query::ORIGIN_LIVE`): a previous boot's entry is
 /// stamped on that boot's clock. A failed read, one logd does not
-/// answer within its bound included, is read again. `Err` when none is there
-/// within [`RESTART_TIMEOUT`], with the last failed read, if any.
-fn line_after(query: u64, line: &[u8], after_us: u64) -> Result<u64, Option<String>>
+/// answer within its bound included, is read again. `Err` with the reason when
+/// [`Progress`] ends the wait with none there.
+fn line_after(query: u64, line: &[u8], after_us: u64) -> Result<u64, String>
 {
-    let start = Instant::now();
-    let mut last = None;
+    let mut progress = Progress::new(query);
     loop
     {
         // The history is in receipt order, not stamp order (a queued line
         // is stamped when it was emitted), so the least stamp is kept.
         let mut oldest: Option<u64> = None;
-        match super::procmgr::try_logd_history_of(query, None, |entry| {
+        let read = progress.read(|entry| {
             if entry.us >= after_us
                 && entry.origin == ipc::log_query::ORIGIN_LIVE
                 && contains(entry.bytes, line)
             {
                 oldest = Some(oldest.map_or(entry.us, |us| us.min(entry.us)));
             }
-            true
-        })
+        });
+        if let Some(us) = oldest.filter(|_| read)
         {
-            Ok(()) =>
-            {
-                if let Some(us) = oldest
-                {
-                    return Ok(us);
-                }
-            }
-            Err(e) => last = Some(e),
+            return Ok(us);
         }
-        if start.elapsed() >= RESTART_TIMEOUT
+        if let Some(why) = progress.ended()
         {
-            return Err(last);
+            return Err(why);
         }
         std::thread::sleep(POLL_INTERVAL);
     }

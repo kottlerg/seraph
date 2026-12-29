@@ -2584,12 +2584,13 @@ nor does a harness moved with nothing of it changed. A harness a macro declares 
 the macro's call as its body. A change to the code a harness verifies owes no run: `kani-fuzz.yml`
 proves every crate on each push to `master` (§ `cargo xtask kani`), and no Kani job is selected
 here. The sources are read without the compiler: a name read by a path is taken in the module or the
-crate the path leads through, any other in the reader's own module, else the module its file imports
-it from, its file, or a module its file names, with re-exports followed; one that none of these
-settles stands for every item so named that the reader can reach, so a run can be owed for a change
-to another item of the same name. The command prints `==> local proof runs owed:`, then each harness
-with its package, its path and what the change did to it, and the `run:` line of its command.
-Without a base it lists none, since a run is owed for a change.
+crate the path leads through, any other in the module the reader's own body imports it from, else
+the reader's module, the module its file imports it from, its file, or a module its file names, with
+re-exports followed; one that none of these settles stands for every item so named, of another crate
+each constant, so a run can be owed for a change to another item of the same name. The command
+prints `==> local proof runs owed:`, then each harness with its package, its path and what the
+change did to it, and the `run:` line of its command. Without a base it lists none, since a run is
+owed for a change.
 
 ---
 

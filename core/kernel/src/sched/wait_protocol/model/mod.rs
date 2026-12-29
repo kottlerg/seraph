@@ -558,6 +558,22 @@ pub struct Object
     member: bool,
 }
 
+/// The rest of an interrupt's event.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Owed
+{
+    /// The CPU whose list holds the notification.
+    cpu: u8,
+    /// What goes on with it.
+    step: Do,
+    /// An interrupt came while it was on the list. The model takes each such
+    /// interrupt as one that came after the finish began.
+    again: bool,
+    /// The CPU finished it as far as it was when it began, and may run user code
+    /// before it goes on.
+    later: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct State
 {
@@ -567,9 +583,8 @@ pub struct State
     /// The endpoint's receive capability is closed, and counts no more.
     closed: bool,
     receivers: bool,
-    /// The CPU whose list holds the notification, for the rest of an interrupt's
-    /// event, and the step that goes on with it.
-    pub owed: Option<(u8, Do)>,
+    /// The rest of an interrupt's event, which a CPU has on its list.
+    owed: Option<Owed>,
     /// The notification is marked as listed, and is on no list.
     listed_late: bool,
 }
@@ -722,6 +737,12 @@ pub enum Rule
     UnlistInHold,
     /// A CPU does not stop while it owes an event the rest.
     StopClear,
+    /// A CPU that finishes an event goes no further for an interrupt that came
+    /// since it began: it runs on, and finishes that one's later.
+    FinishOneRound,
+    /// An idle CPU does not halt while it owes an event the rest: no tick comes
+    /// to it.
+    HaltClear,
 }
 
 /// What ends a wait.
@@ -1041,13 +1062,25 @@ impl Model
                 taking.stop();
                 taking.s = *s;
             }
-            return taking.go_on();
+            let later = s.owed.is_some_and(|owed| owed.later);
+            if !later || own.current.is_some() || self.keeps(Rule::HaltClear)
+            {
+                taking.go_on()?;
+            }
+            if !later
+            {
+                return Ok(());
+            }
+            taking.s = *s;
         }
         let Some(current) = own.current
         else
         {
-            taking.stop();
-            taking.s = *s;
+            if !owes
+            {
+                taking.stop();
+                taking.s = *s;
+            }
             if own.lines > 0
             {
                 taking.interrupt();
@@ -1332,7 +1365,7 @@ impl State
             let next = self.threads[usize::from(at)].todo.top();
             matches!(next, Some(Do::User | Do::Spin | Do::Hog))
         };
-        self.owed.is_some_and(|(on, _)| usize::from(on) == cpu)
+        self.owed.is_some_and(|owed| usize::from(owed.cpu) == cpu)
             && self.cpus[cpu].current.is_none_or(returns)
     }
 

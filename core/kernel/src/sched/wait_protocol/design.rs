@@ -623,6 +623,18 @@ const NEEDS: &[Need] = &[
             })
         },
     },
+    // An interrupt comes while its CPU has yet to finish the last one's event.
+    Need {
+        rule: Rule::FinishOneRound,
+        broken: Broken::Unbounded,
+        model: TWICE,
+    },
+    // That CPU is idle, and has finished the first.
+    Need {
+        rule: Rule::HaltClear,
+        broken: Broken::Missed,
+        model: TWICE,
+    },
     Need {
         rule: Rule::StopClear,
         broken: Broken::Missed,
@@ -632,6 +644,22 @@ const NEEDS: &[Need] = &[
         },
     },
 ];
+
+/// Two interrupts of a CPU whose thread waits behind two waits that are over.
+const TWICE: Model = Model {
+    lines: [0, 2, 0],
+    ..Model::of(Scene {
+        cpus: 2,
+        ..scene(
+            &[1],
+            &[
+                on(0, &[Act::Wait { for_ticks: 1 }]),
+                on(0, &[Act::Wait { for_ticks: 1 }]),
+                on(1, &[WAIT]),
+            ],
+        )
+    })
+};
 
 /// Two waits of which one is over.
 const ONE_OVER: Scene = scene(

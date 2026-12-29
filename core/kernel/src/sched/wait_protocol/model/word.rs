@@ -18,8 +18,8 @@
 
 use super::super::stand::{On, Told};
 use super::{
-    Aim, Broken, Do, Mode, Phase, Place, Queue, Rule, Run, Step, Switch, T, THREADS, Taken, Taking,
-    Thread, Wait, Whose, small,
+    Aim, Broken, Do, Mode, Owed, Phase, Place, Queue, Rule, Run, Step, Switch, T, THREADS, Taken,
+    Taking, Thread, Wait, Whose, small,
 };
 
 /// The most waits that are over one hold takes off a queue: the least, for the
@@ -240,51 +240,71 @@ impl Taking<'_>
                 given = true;
             }
         }
-        let past = self.take_off(queue, seen, |s, rest| {
-            s.go_on_with(on_with(rest));
-            Ok(())
-        })?;
+        let past = self.take_off(queue, seen, |s, rest| s.go_on_with(on_with(rest)))?;
         Ok(!given && !past)
     }
 
     /// The event goes on with `step` after this hold. That of an interrupt is
-    /// left to the CPU, on whose list the object is once: when another CPU has
-    /// it there, that one starts again for both events.
-    fn go_on_with(&mut self, step: Do)
+    /// left to the CPU, on whose list the object is once: a CPU that has it there
+    /// starts again for a further interrupt once it is through.
+    fn go_on_with(&mut self, step: Do) -> Step
     {
         if self.whose == Whose::Thread
         {
             self.then(&[step]);
-            return;
+            return Ok(());
         }
-        if self.s.listed_late && self.whose == Whose::Interrupt
+        let interrupt = self.whose == Whose::Interrupt;
+        if self.s.listed_late && interrupt
         {
-            return;
+            return Ok(());
         }
         self.s.listed_late = false;
-        let all = Do::Past(Queue::Notification, ALL);
-        self.s.owed = Some(
-            if let Some((on, _)) = self.s.owed
+        if let Some(owed) = &mut self.s.owed
+        {
+            if interrupt && !self.model.keeps(Rule::FinishOneRound)
             {
-                (on, all)
+                return Err(Broken::Unbounded);
             }
-            else
+            owed.again = true;
+            if !interrupt
             {
-                let on = On::Notification;
-                self.s.objects[on as usize].refs += u8::from(self.model.drops(on));
-                (small(self.cpu), step)
-            },
-        );
+                (owed.step, owed.later) = (step, false);
+            }
+            return Ok(());
+        }
+        let on = On::Notification;
+        self.s.objects[on as usize].refs += u8::from(self.model.drops(on));
+        self.s.owed = Some(Owed {
+            cpu: small(self.cpu),
+            step,
+            again: false,
+            later: false,
+        });
+        Ok(())
     }
 
     /// One hold of the event this CPU owes. The object leaves the list, with the
     /// list's reference, and is on it again in the same hold if the event is not
-    /// over.
+    /// over. It stays there for an interrupt that came since.
     pub fn go_on(&mut self) -> Step
     {
-        let (_, step) = self.s.owed.take().expect("an event is owed");
+        let owed = self.s.owed.take().expect("an event is owed");
+        let step = owed.step;
         self.whose = Whose::Owed;
-        self.then(&[Do::Unpin(On::Notification)]);
+        if owed.again
+        {
+            self.s.owed = Some(Owed {
+                step: Do::Past(Queue::Notification, ALL),
+                again: false,
+                later: true,
+                ..owed
+            });
+        }
+        else
+        {
+            self.then(&[Do::Unpin(On::Notification)]);
+        }
         if !self.model.keeps(Rule::UnlistInHold)
         {
             self.s.listed_late = true;

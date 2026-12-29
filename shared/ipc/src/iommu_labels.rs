@@ -192,7 +192,8 @@ pub const REMAP_CLEAR: u64 = 11;
 /// A driver whose units lost their state in a system sleep
 /// (`driver_binding::resources::FLAG_REBUILD`) sets each up empty, as at
 /// boot, and builds the replayed domains in place, so its `COMMIT` writes
-/// nothing.
+/// nothing. One that finds every unit kept its state adopts them, and
+/// commits as a restarted driver does.
 ///
 /// Request: no words. Reply: empty body, label `SUCCESS`, or an
 /// error code: `INVALID_REQUEST` from a driver that takes no replay or

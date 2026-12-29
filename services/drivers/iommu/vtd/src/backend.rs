@@ -187,6 +187,24 @@ impl Unit
         }
     }
 
+    /// `GSTS`, `RTADDR` and `FSTS`.
+    fn state(&self) -> (u32, u64, u32)
+    {
+        (
+            self.read32(regs::GSTS),
+            self.read64(regs::RTADDR),
+            self.read32(regs::FSTS),
+        )
+    }
+
+    /// Whether the unit still translates and remaps as the instance before
+    /// left it ([`regs::stands`]).
+    pub fn stands(&self) -> bool
+    {
+        let (gsts, rtaddr, fsts) = self.state();
+        regs::stands(gsts, rtaddr, fsts, self.anchor)
+    }
+
     /// Poll until `done` holds, at most [`INVALIDATION_TIMEOUT`].
     fn wait(&self, mut done: impl FnMut(&Self) -> bool) -> Result<(), BackendError>
     {
@@ -590,12 +608,8 @@ impl Vtd
     {
         let staging = self.store.alloc().ok_or(BackendError::OutOfMemory)?;
         let u = self.unit(unit)?;
-        let on = regs::G_TE | regs::G_QIE;
-        // The root pointer's translation-table mode (bits 10..12) is legacy
-        // (0) when it equals the page-aligned anchor.
-        if u.read32(regs::GSTS) & on != on
-            || u.read64(regs::RTADDR) != u.anchor
-            || u.read32(regs::FSTS) & (regs::FSTS_IQE | regs::FSTS_ITE) != 0
+        let (gsts, rtaddr, fsts) = u.state();
+        if !regs::translates_from(gsts, rtaddr, fsts, u.anchor)
         {
             return Err(BackendError::Invalid);
         }

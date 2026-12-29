@@ -250,8 +250,9 @@ An owner that goes away cannot leave the machine without its drivers. devmgr wai
 the next step, and then ends the phase itself: with the abort while a function may still master the
 bus, and with the steps after the wake once none may, since the machine may have slept. Those steps
 are as safe on a machine that did not: every function's bus mastering is off, and the new IOMMU
-instance turns off a translation it finds on. The clock stands during the sleep, so the time asleep
-does not count.
+instance adopts units that still translate and remap interrupts, so no interrupt loses its route,
+and turns off any other translation it finds on. The clock stands during the sleep, so the time
+asleep does not count.
 
 ### After the wake
 
@@ -267,20 +268,20 @@ The order is fixed, and the later steps depend on the earlier ones:
    unit translates for it.
 2. **The IOMMU.** devmgr starts a new IOMMU driver instance from the image copy it keeps and
    replays its records into it, as [device-management.md](device-management.md) § IOMMU Driver
-   Restart describes, except that the instance adopts no unit; it takes the replay until its
-   `COMMIT` all the same. Where the unit is itself a PCI
-   function, on riscv64, devmgr first turns on its bus mastering and that of the bridges above it.
-   The instance turns a unit's translation off if it finds it on, builds, and turns translation and
-   interrupt remapping on. Every other function's bus mastering is off throughout, which is what
-   makes that safe. After the commit devmgr turns the bridges' bus mastering back on as it was
-   saved, which a driver's bind never does, and the old instance is destroyed and its hold
-   released. Without an IOMMU, only the bridges are left to do. When devmgr has to fail closed
-   instead (§ DMA until the IOMMU is back), it restores the bridges once it has withdrawn every
-   confined device, since no commit will come and a function that ran unconfined needs them. The
-   exception is a machine that ran with interrupt remapping on, as x86-64 does where the firmware
-   offers it. Every line and message there names a remapping entry, so without its IOMMU driver no
-   interrupt has a valid route, the root disk's included, and the machine cannot go on: devmgr
-   answers that the phase failed, and pwrmgr powers the machine off itself, with an abrupt end.
+   Restart describes, except that the instance adopts no unit that lost its registers; it takes the
+   replay until its `COMMIT` all the same. Where the unit is itself a PCI function, on riscv64,
+   devmgr first turns on its bus mastering and that of the bridges above it. The instance turns a
+   unit's translation off if it finds it on, builds, and turns translation and interrupt remapping
+   on. Every other function's bus mastering is off throughout, which is what makes that safe. After
+   the commit devmgr turns the bridges' bus mastering back on as it was saved, which a driver's bind
+   never does, and the old instance is destroyed and its hold released. Without an IOMMU, only the
+   bridges are left to do. When devmgr has to fail closed instead (§ DMA until the IOMMU is back),
+   it restores the bridges once it has withdrawn every confined device, since no commit will come
+   and a function that ran unconfined needs them. The exception is a machine that ran with interrupt
+   remapping on, as x86-64 does where the firmware offers it. Every line and message there names a
+   remapping entry, so without its IOMMU driver no interrupt has a valid route, the root disk's
+   included, and the machine cannot go on: devmgr answers that the phase failed, and pwrmgr powers
+   the machine off itself, with an abrupt end.
 3. **The kept drivers.** For each `block` driver, then `tpm` and `rtc`, devmgr turns on the
    function's bus mastering and sends `RESUME`.
 4. **The rest.** devmgr answers pwrmgr that the devices are back, and then starts drivers as it does

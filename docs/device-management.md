@@ -623,9 +623,18 @@ unit flagged to be rebuilt (`FLAG_REBUILD`): the instance clears the kept anchor
 translation the firmware left on, sets the unit up as at boot, and takes devmgr's records as a
 restarted instance does, `MAP_HELD` until its `COMMIT` included. A list in which one unit is to be
 rebuilt and another not is refused. The first attempt is charged to no budget, each later one to the
-driver's. An attempt whose instance fails its own setup leaves translation off. One that fails once
-its instance was ready, in the replay or at the `COMMIT`, leaves the units translating through that
-instance's tables, so its hold is kept, as a restart's is, until a later instance commits.
+driver's. An attempt whose instance fails to set the units up anew leaves translation off. One that
+fails once its instance was ready, in the replay or at the `COMMIT`, leaves the units translating
+through that instance's tables, so its hold is kept, as a restart's is, until a later instance
+commits.
+
+The steps after the wake also run on a machine that did not sleep: devmgr takes them itself when the
+phase's owner goes away once every function is quiet. Setting a unit up anew there would take the
+route of every interrupt away until its remapping entry is set again, and an edge-triggered one
+raised meanwhile would be lost. So the VT-d driver reads its units first, and when every one still
+translates from its anchor and remaps interrupts, it adopts them as a restarted instance does, and
+no entry in use changes. The RISC-V driver has no such check: that IOMMU does not remap interrupts,
+so setting it up anew takes the route of no wired line.
 
 devmgr resumes no kept driver and starts no other before this instance has committed, so no driver
 masters the bus or acknowledges a wired interrupt line until then. The driver of a device whose
@@ -634,11 +643,6 @@ gives no function that was confined its bus mastering back. It fails the driver 
 or, where interrupt remapping is on, withdraws nothing and answers the phase's step with
 `NO_INTERRUPT_ROUTE`, since no interrupt has a route any more. What decides is
 `firmware::iommu_restart::after_sleep`.
-
-devmgr takes these steps itself when the phase's owner goes away once every function is quiet, on a
-machine that may not have slept. There the rebuild turns interrupt remapping off and on while the
-interrupt controller's entries are live, so an interrupt of a wired line raised between the two can
-be lost. After a sleep the kernel has those entries masked.
 
 devmgr deletes a dead instance's endpoint and event queue once a later instance has committed,
 which ends the thread that answered the endpoint; a thread still holding the endpoint fails its

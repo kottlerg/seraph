@@ -121,8 +121,8 @@ pub trait Rebuild
     fn kept(&self) -> bool;
     /// Charge a restart to the driver's budget; whether it had room.
     fn charge(&mut self) -> bool;
-    /// Start an instance that sets the units up anew, replay devmgr's records
-    /// into it and have it commit: the badge and domain handle of each device
+    /// Start an instance to rebuild the units, replay devmgr's records into it
+    /// and have it commit: the badge and domain handle of each device
     /// whose domain it did not rebuild, or `None` when it did not commit.
     fn start(&mut self) -> Option<Vec<(u64, u64)>>;
     /// Withdraw, without a restart, the driver of the device `badge`.

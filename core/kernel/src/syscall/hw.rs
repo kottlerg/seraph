@@ -350,8 +350,8 @@ pub fn sys_irq_msg_alloc(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 /// arg1 = the line's mode (`IRQ_MODE_LEVEL`, `IRQ_MODE_ACTIVE_LOW`; 0 is
 ///        edge-triggered, active-high).
 ///
-/// A line not routed is routed in the mode, masked, to the next CPU in turn
-/// with a free delivery slot: on `x86_64` the GSI is given a device IDT vector
+/// A line not routed is routed in the mode, masked, to the boot CPU, or to the
+/// next CPU in turn with a free delivery slot when the boot CPU has none: on `x86_64` the GSI is given a device IDT vector
 /// and its I/O APIC redirection entry is programmed, in the compatibility
 /// format or, with interrupt remapping on (`SYS_IRQ_REMAP`), the remappable
 /// one naming the vector's handle; on RISC-V the APLIC domain's source for the id is given a

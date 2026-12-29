@@ -859,11 +859,18 @@ pub const SYS_MEMORY_WRITE: u64 = 83;
 /// `core/kernel/docs/syscalls.md` § `SYS_MEMORY_COPY` (84) and § Continued
 /// Syscalls.
 pub const SYS_MEMORY_COPY: u64 = 84;
+/// System: enter the machine's sleep state, returning 0 after the wake. The
+/// caller names the authority and one operand and no address: on x86-64 an
+/// `IoPort` or `Mmio` capability that covers the sleep control register and
+/// the operand [`sleep_operand`] packs, on RISC-V an `SbiControl` capability
+/// carrying [`RIGHTS_SBI_SUSPEND`] and the operand 0. See
+/// `core/kernel/docs/syscalls.md` § `SYS_SYSTEM_SLEEP` (85).
+pub const SYS_SYSTEM_SLEEP: u64 = 85;
 
 /// One past the highest syscall number. The kernel bounds its dispatch table by
 /// it, so a syscall numbered at or above it raises it. A number below it that
 /// no constant here names is vacant and answers `UnknownSyscall`.
-pub const SYSCALL_NR_BOUND: u64 = SYS_MEMORY_COPY + 1;
+pub const SYSCALL_NR_BOUND: u64 = SYS_SYSTEM_SLEEP + 1;
 
 // ── Performance counters ─────────────────────────────────────────────────────
 //
@@ -1720,9 +1727,14 @@ pub const RIGHTS_IOPORT_USE: u64 = 1 << 0;
 /// admits (RISC-V only).
 pub const RIGHTS_SBI_RESET: u64 = 1 << 0;
 
-// Bits 1 and 2 are reserved: `SYS_SBI_CALL` never forwards the SBI System Suspend
-// (SUSP) or CPPC extension, and no other extension's right takes either bit
-// (docs/capability-model.md § `SbiControl`).
+/// `SbiControl`: may put the machine to sleep with [`SYS_SYSTEM_SLEEP`] (RISC-V
+/// only). It forwards no call: `SYS_SBI_CALL` never forwards the SBI System
+/// Suspend (SUSP) extension, whatever rights the capability carries.
+pub const RIGHTS_SBI_SUSPEND: u64 = 1 << 1;
+
+// Bit 2 is reserved: `SYS_SBI_CALL` never forwards the CPPC extension, and no
+// other extension's right takes the bit (docs/capability-model.md
+// § `SbiControl`).
 
 /// `SbiControl`: may forward the read-only SBI Base calls the kernel floor admits
 /// (RISC-V only).
@@ -1731,6 +1743,43 @@ pub const RIGHTS_SBI_BASE: u64 = 1 << 3;
 // Bits 4 and 5 are reserved: `SYS_SBI_CALL` never forwards the SBI Debug Console
 // (DBCN) or Performance Monitoring Unit (PMU) extension, and no other extension's
 // right takes either bit (docs/capability-model.md § `SbiControl`).
+
+// SYS_SYSTEM_SLEEP operand (x86-64) ──
+
+/// The largest `SLP_TYP` value: the field is three bits wide (ACPI 6.5
+/// § 4.8.3.2.1 and § 4.8.3.7).
+const SLEEP_TYPE_MAX: u8 = 7;
+
+/// Bit of a [`SYS_SYSTEM_SLEEP`] operand at which `SLP_TYPb` starts;
+/// `SLP_TYPa` starts at bit 0.
+const SLEEP_TYPE_B_SHIFT: u32 = 8;
+
+/// The x86-64 [`SYS_SYSTEM_SLEEP`] operand: `type_a` (`SLP_TYPa`) in bits 0
+/// to 2 and `type_b` (`SLP_TYPb`) in bits 8 to 10, the two values of the
+/// firmware's `\_Sx` package, or `None` when one is above 7. [`sleep_types`]
+/// reads them back.
+#[must_use]
+pub const fn sleep_operand(type_a: u8, type_b: u8) -> Option<u64>
+{
+    if type_a > SLEEP_TYPE_MAX || type_b > SLEEP_TYPE_MAX
+    {
+        return None;
+    }
+    Some(type_a as u64 | ((type_b as u64) << SLEEP_TYPE_B_SHIFT))
+}
+
+/// The `(SLP_TYPa, SLP_TYPb)` an x86-64 [`SYS_SYSTEM_SLEEP`] operand holds, or
+/// `None` when a bit outside the two is set.
+#[must_use]
+pub const fn sleep_types(operand: u64) -> Option<(u8, u8)>
+{
+    let [type_a, type_b, rest @ ..] = operand.to_le_bytes();
+    if type_a > SLEEP_TYPE_MAX || type_b > SLEEP_TYPE_MAX || !matches!(rest, [0, 0, 0, 0, 0, 0])
+    {
+        return None;
+    }
+    Some((type_a, type_b))
+}
 
 // SYS_SBI_CALL return registers ──
 
@@ -2546,7 +2595,22 @@ pub enum SystemInfoType
     /// (core/kernel/docs/syscalls.md § `SYS_SYSTEM_INFO`). `InvalidArgument`
     /// for an unknown word.
     LateTicks = 22,
+    /// Stop (`CPU_STOP_STOP`) or start again (`CPU_STOP_START`), as arg1 says, the
+    /// application processor arg2 names, for a caller whose `SchedControl`
+    /// capability arg3 covers `[PRIORITY_MIN, PRIORITY_MAX]`; returns 0 once the
+    /// CPU has halted, or is online again. A test entry, which only a kernel
+    /// built with debug assertions answers: a release kernel returns
+    /// `InvalidArgument` whatever the arguments. It is the only way to leave one
+    /// CPU stopped while others run, and the threads that CPU queues, that are
+    /// pinned to it, or whose deadline is on its sleep list wait until it starts
+    /// again (core/kernel/docs/syscalls.md § `SYS_SYSTEM_INFO`).
+    CpuStop = 23,
 }
+
+/// `SystemInfoType::CpuStop` word: stop the CPU.
+pub const CPU_STOP_STOP: u64 = 1;
+/// `SystemInfoType::CpuStop` word: start the stopped CPU again.
+pub const CPU_STOP_START: u64 = 2;
 
 /// `SystemInfoType::LateTicks` word: move the calling thread's cursor to the
 /// next record and return its deadline, in microseconds on the `ElapsedUs`
@@ -2681,8 +2745,7 @@ pub const SPECULATION_CONTROL_VERW_EXIT: u64 = 1 << 5;
 pub const SPECULATION_CONTROL_VERW_IDLE: u64 = 1 << 6;
 /// Control: the return stack buffer is filled on every context switch.
 pub const SPECULATION_CONTROL_RSB_FILL_SWITCH: u64 = 1 << 7;
-/// Control: the return stack buffer is filled after every IBPB the kernel
-/// issues.
+/// Control: the return stack buffer is filled after every IBPB on entry.
 pub const SPECULATION_CONTROL_RSB_FILL_IBPB: u64 = 1 << 8;
 /// Control: `IA32_UARCH_MISC_CTL.DOITM` set on every CPU.
 pub const SPECULATION_CONTROL_DOITM: u64 = 1 << 9;
@@ -2975,7 +3038,7 @@ mod tests
             // IoPort
             &[RIGHTS_IOPORT_USE],
             // SbiControl
-            &[RIGHTS_SBI_RESET, RIGHTS_SBI_BASE],
+            &[RIGHTS_SBI_RESET, RIGHTS_SBI_SUSPEND, RIGHTS_SBI_BASE],
             // EntropyControl
             &[RIGHTS_ENTROPY_CONTRIBUTE],
             // KernelLog
@@ -3038,6 +3101,29 @@ mod tests
         let mut bad = buf;
         bad[16..24].copy_from_slice(&(((KLOG_LINE_MAX as u64) + 1) << 16).to_le_bytes());
         assert_eq!(kernel_log_records(&bad[..off]).count(), 0);
+    }
+
+    // Defect guarded: the two sleep types swapped or cut between the caller and
+    // the kernel, or an operand bit neither has taken without a refusal.
+    #[test]
+    fn a_sleep_operand_round_trips_and_refuses_every_other_bit()
+    {
+        for type_a in 0..=7
+        {
+            for type_b in 0..=7
+            {
+                let operand = sleep_operand(type_a, type_b).unwrap();
+                assert_eq!(sleep_types(operand), Some((type_a, type_b)));
+            }
+        }
+        assert_eq!(sleep_operand(5, 0), Some(5));
+        assert_eq!(sleep_operand(0, 1), Some(0x100));
+        assert_eq!(sleep_operand(8, 0), None);
+        assert_eq!(sleep_operand(0, 8), None);
+        for bit in (3..8).chain(11..64)
+        {
+            assert_eq!(sleep_types(1 << bit), None, "bit {bit}");
+        }
     }
 
     // Defect guarded: a firmware value with its most significant bit set (a

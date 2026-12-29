@@ -19,7 +19,7 @@
 //! derivation, not the published name nor any consumer.
 //!
 //! A name whose cap carries authority is seed-only: `rootfs.root`, the
-//! five `devmgr.*` names, [`published_names::VFSD_MOUNT`](crate::published_names::VFSD_MOUNT),
+//! six `devmgr.*` names, [`published_names::VFSD_MOUNT`](crate::published_names::VFSD_MOUNT),
 //! [`published_names::VFSD_SWAP`](crate::published_names::VFSD_SWAP),
 //! [`published_names::MEMMGR_SWAP`](crate::published_names::MEMMGR_SWAP),
 //! [`published_names::MEMMGR_HOLD`](crate::published_names::MEMMGR_HOLD),
@@ -154,6 +154,15 @@ pub const DEVMGR_BIND: &[u8] = b"devmgr.bind";
 /// a slot's add or removal job (`devmgr_labels::ACPI_AUTHORITY`).
 /// Seed-only and seeded only by acpid.
 pub const DEVMGR_ACPI: &[u8] = b"devmgr.acpi";
+
+/// SEND on devmgr's registry endpoint with a client badge carrying
+/// `devmgr_labels::SLEEP_AUTHORITY` alone: the steps of a system sleep's
+/// device phase, which withdraw, suspend and resume the machine's drivers
+/// (`devmgr_labels::SLEEP_STEP`, docs/power-management.md § Devices).
+/// Seed-only and seeded only by svctest, whose `devmgr_sleep_refused` phase
+/// opens a phase that a driver refuses; no shipped recipe holds it
+/// (xtask/src/layers.rs).
+pub const DEVMGR_SLEEP: &[u8] = b"devmgr.sleep";
 
 /// SEND on acpid's service endpoint with a client badge carrying
 /// `acpid_labels::POWER_AUTHORITY`: `acpid_labels::SLEEP`, `acpid_labels::QUERY_SLEEP`,

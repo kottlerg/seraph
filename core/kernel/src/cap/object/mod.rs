@@ -696,7 +696,7 @@ impl MemoryObject
                     core::ptr::from_ref(&self.lock).expose_provenance(),
                 );
             }
-            core::hint::spin_loop();
+            crate::sync::spin_loop();
         }
         if waiting
         {
@@ -738,7 +738,7 @@ impl MemoryObject
                     core::ptr::from_ref(&self.lock).expose_provenance(),
                 );
             }
-            core::hint::spin_loop();
+            crate::sync::spin_loop();
         }
         if waiting
         {
@@ -1450,6 +1450,10 @@ impl BatchWindows
     }
 }
 
+// The host tests' machine stands in for it.
+#[cfg(test)]
+pub(crate) use crate::host::arch::interrupt_window;
+
 /// Let this CPU take the interrupts pending on it, then return to the
 /// caller's interrupt state, with preemption disabled throughout so that an
 /// interrupt taken here cannot switch the thread out. A syscall whose work a
@@ -1492,7 +1496,7 @@ pub(crate) fn interrupt_window()
     unsafe { crate::arch::current::interrupts::enable() };
     // x86-64 defers interrupt recognition past the instruction after `sti`,
     // so one instruction separates the enable from the restore.
-    core::hint::spin_loop();
+    crate::sync::spin_loop();
     // SAFETY: `saved` came from save_and_disable_interrupts above.
     unsafe { crate::arch::current::cpu::restore_interrupts(saved) };
     crate::percpu::preempt_enable();
@@ -2050,7 +2054,7 @@ fn pool_lock(lock: &AtomicU64)
             .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            core::hint::spin_loop();
+            crate::sync::spin_loop();
         }
         crate::sched::lock_wait_exit();
     }
@@ -2275,6 +2279,46 @@ impl AddressSpaceObject
                 &self.pt_growth_budget_bytes,
             )
         }
+    }
+}
+
+#[cfg(not(test))]
+impl crate::mm::page_table::Reach for AddressSpaceObject
+{
+    #[inline]
+    fn virt(phys: u64) -> u64
+    {
+        crate::mm::paging::phys_to_virt(phys)
+    }
+}
+
+/// The growth pool as the source of the address space's table frames.
+#[cfg(not(test))]
+impl crate::mm::page_table::TableFrames for AddressSpaceObject
+{
+    const POOLED: bool = true;
+
+    unsafe fn alloc(&self) -> Option<u64>
+    {
+        self.alloc_pt_page()
+    }
+
+    unsafe fn free(&self, phys: u64)
+    {
+        // SAFETY: the caller's contract.
+        unsafe { self.free_pt_page(phys) };
+    }
+
+    unsafe fn keep_for_demotion(&self, phys: u64)
+    {
+        // SAFETY: the caller's contract.
+        unsafe { self.push_demotion_table(phys) };
+    }
+
+    unsafe fn take_kept(&self) -> Option<u64>
+    {
+        // SAFETY: the caller's contract.
+        unsafe { self.pop_demotion_table() }
     }
 }
 
@@ -3260,94 +3304,6 @@ unsafe fn defer_self_teardown(
     unsafe { crate::cap::reaper::hand_over(ptr) };
 }
 
-/// Unlink a dying thread from the source queue its park binding names, under
-/// the source lock `ipc::lock_bound_source` took (step 11 of
-/// core/kernel/docs/thread-lifecycle-and-sleep.md § `dealloc_object(Thread)`
-/// Drain Protocol). A thread a waker already claimed is not on the queue, and
-/// the unlink is a no-op.
-///
-/// # Safety
-/// `tcb` is the dying, valid TCB; `blocked_on` is the source state its
-/// binding names under `bound_state` (a source-blocking state), whose lock the
-/// caller holds together with `tcb`'s `sched_lock`.
-#[expect(
-    clippy::cast_ptr_alignment,
-    reason = "blocked_on_object stores a type-erased pointer to the source state bound_state \
-              names, whose allocation guarantees its alignment"
-)]
-#[cfg(not(test))]
-unsafe fn unlink_dying_waiter(
-    tcb: *mut crate::sched::thread::ThreadControlBlock,
-    bound_state: crate::sched::thread::IpcThreadState,
-    blocked_on: *mut u8,
-)
-{
-    use crate::sched::thread::IpcThreadState;
-
-    // blocked_on is the live source of the named type, and its lock is held
-    // (contract), which serialises every queue edit below.
-    match bound_state
-    {
-        IpcThreadState::BlockedOnNotification =>
-        {
-            let sig = blocked_on.cast::<crate::ipc::notification::NotificationState>();
-            // SAFETY: blocked_on is the live NotificationState bound_state names, its
-            // lock held (contract), which serialises every edit of its wait queue.
-            let waiters = unsafe { &mut (*sig).waiters };
-            // SAFETY: tcb is a valid TCB (contract); the source lock is held.
-            if unsafe { waiters.remove(tcb) }
-            {
-                // SAFETY: as for `waiters`.
-                unsafe { (*sig).refresh_observer() };
-            }
-        }
-        IpcThreadState::BlockedOnSend =>
-        {
-            // SAFETY: blocked_on is the live EndpointState bound_state names, its
-            // lock held (contract).
-            let ep = unsafe { &mut *blocked_on.cast::<crate::ipc::endpoint::EndpointState>() };
-            // SAFETY: tcb is a valid TCB (contract); ep.lock, which serialises
-            // every edit of the send queue, is held.
-            unsafe { ep.send.remove(tcb) };
-            // Republish send-queue level (#285-adjacent): this unlink can
-            // empty the queue, and the wait-set self-heal reads the shadow
-            // locklessly.
-            // SAFETY: ep.lock is held (contract).
-            unsafe { ep.refresh_send_ready() };
-        }
-        IpcThreadState::BlockedOnRecv =>
-        {
-            // SAFETY: blocked_on is the live EndpointState bound_state names, its
-            // lock held (contract).
-            let ep = unsafe { &mut *blocked_on.cast::<crate::ipc::endpoint::EndpointState>() };
-            // SAFETY: tcb is a valid TCB (contract); ep.lock, which serialises
-            // every edit of the recv queue, is held.
-            unsafe { ep.recv.remove(tcb) };
-        }
-        IpcThreadState::BlockedOnEventQueue =>
-        {
-            let eq = blocked_on.cast::<crate::ipc::event_queue::EventQueueState>();
-            // SAFETY: blocked_on is the live EventQueueState bound_state names, its
-            // lock held (contract), which serialises every edit of its wait queue.
-            let waiters = unsafe { &mut (*eq).waiters };
-            // SAFETY: tcb is a valid TCB (contract); the source lock is held.
-            unsafe { waiters.remove(tcb) };
-        }
-        IpcThreadState::BlockedOnWaitSet =>
-        {
-            let ws = blocked_on.cast::<crate::ipc::wait_set::WaitSetState>();
-            // SAFETY: blocked_on is the live WaitSetState bound_state names, its
-            // lock held (contract), which serialises every edit of its wait queue.
-            let waiters = unsafe { &mut (*ws).waiters };
-            // SAFETY: tcb is a valid TCB (contract); the source lock is held.
-            unsafe { waiters.remove(tcb) };
-        }
-        // Not a source-blocking state: no wait queue holds the thread.
-        IpcThreadState::None | IpcThreadState::BlockedOnReply | IpcThreadState::BlockedOnFault =>
-        {}
-    }
-}
-
 // ── Dealloc cascade stack ─────────────────────────────────────────────────────
 
 /// Width of the cascade link a queued header holds: the 32 bits of
@@ -4107,6 +4063,30 @@ const _: () = assert!(
     "an IPC source needs a drop its teardown does not make"
 );
 
+/// What the objects of the IPC sources and wait sets start with: the header,
+/// then the pointer to the state, which starts with a
+/// [`SourceHeader`](crate::ipc::source::SourceHeader) whatever its type.
+#[cfg(not(test))]
+#[repr(C)]
+struct SourceObject
+{
+    header: KernelObjectHeader,
+    state: *mut crate::ipc::source::SourceHeader,
+}
+
+#[cfg(not(test))]
+const _: () = {
+    use core::mem::offset_of;
+    let state = offset_of!(SourceObject, state);
+    assert!(
+        offset_of!(EndpointObject, state) == state
+            && offset_of!(NotificationObject, state) == state
+            && offset_of!(EventQueueObject, state) == state
+            && offset_of!(WaitSetObject, state) == state,
+        "an IPC source's object keeps its state pointer elsewhere"
+    );
+};
+
 /// The state of an object that threads wait on, by its type.
 #[cfg(not(test))]
 enum Source
@@ -4163,37 +4143,6 @@ impl Source
             | ObjectType::EntropyControl
             | ObjectType::KernelLog
             | ObjectType::PmuControl => crate::fatal("Source::of: nothing waits on the object"),
-        }
-    }
-
-    /// The lock of the state.
-    ///
-    /// # Safety
-    /// The object is live for `'a`.
-    unsafe fn lock<'a>(&self) -> &'a crate::sync::Spinlock
-    {
-        match *self
-        {
-            Self::Endpoint(state) =>
-            {
-                // SAFETY: contract.
-                unsafe { &(*state).lock }
-            }
-            Self::Notification(state) =>
-            {
-                // SAFETY: contract.
-                unsafe { &(*state).lock }
-            }
-            Self::EventQueue(state) =>
-            {
-                // SAFETY: contract.
-                unsafe { &(*state).lock }
-            }
-            Self::WaitSet(state) =>
-            {
-                // SAFETY: contract.
-                unsafe { &(*state).lock }
-            }
         }
     }
 }
@@ -4290,10 +4239,12 @@ unsafe fn source_bytes(source: NonNull<KernelObjectHeader>) -> u64
 #[cfg(not(test))]
 unsafe fn wait_out_source(source: NonNull<KernelObjectHeader>)
 {
-    // SAFETY: contract.
-    let state = unsafe { Source::of(source) };
-    // SAFETY: live until the object's free.
-    let lock = unsafe { state.lock() };
+    // SAFETY: the header starts the object of an IPC source or a wait set
+    // (contract), each a SourceObject up to its state pointer.
+    let state = unsafe { (*source.as_ptr().cast::<SourceObject>()).state };
+    // SAFETY: the state is live until the object's free, and starts with a
+    // SourceHeader.
+    let lock = unsafe { &(*state).lock };
     // SAFETY: the source is drained, so no binding names it; no lock is held.
     unsafe { crate::ipc::wait_out_bound_tickets(lock) };
     debug_assert!(
@@ -4556,6 +4507,480 @@ unsafe fn free_object(ptr: NonNull<KernelObjectHeader>, stack: &mut CascadeStack
     }
 }
 
+/// End every wait `tcb` is still part of, for its dealloc: steps 1 to 13 of the
+/// drain. On return the thread is `Exited` and off every CPU, no wait queue,
+/// run queue, sleep list or reply slot names it, no waker that claimed it holds
+/// it, the client bound to its reply slot has been woken, and it is bound to no
+/// wait object. A timer expiry that popped it before may still hold its pointer:
+/// [`crate::sched::expiry_pins_wait`] waits that out before the free.
+///
+/// Returns `false`, with only the commit done (steps 1 to 7), when the running
+/// thread was itself stopped while it waited for `tcb` to leave its CPU: the
+/// dealloc then goes to the reaper ([`crate::sched::wait_until_off_cpu`]).
+///
+/// # Safety
+/// `tcb` is a live TCB whose object is unreferenced, owned by this dealloc, and
+/// not the running thread. No lock is held, and an interrupt window may open.
+pub unsafe fn end_dying_waits(tcb: *mut crate::sched::thread::ThreadControlBlock) -> bool
+{
+    // Drain protocol per core/kernel/docs/thread-lifecycle-and-sleep.md §
+    // `dealloc_object(Thread)` Drain Protocol. Steps 1-7: commit Exited through the
+    // park-cancelling commit, as the object-teardown kill does. It takes the thread off the
+    // wait queue of any park first, under that source's lock, and commits only if no park was
+    // made since, so the Exited thread is on no wait queue and no waker can dequeue it after
+    // the mark. Under the thread's sched_lock and its resident CPU's lock the commit also
+    // removes its run-queue link, clears the hold mark and posts the stopped check. A refusal
+    // means the thread is already Exited (its own exit, a kill, or the self arm's mark), and
+    // that commit did the same. SAFETY: tcb validated non-null and live, owned by this dealloc;
+    // dealloc_object holds no lock and runs where an interrupt window may open (its
+    // preconditions), as the commit's windows between passes need.
+    let _ = unsafe { crate::sched::commit_cancelling_park(tcb, None) };
+
+    // UAF gate (steps 8-9): a TCB that is `current` on any CPU MUST NOT
+    // be reclaimed until every CPU has switched away from it AND the
+    // in-flight register save has published; see `wait_until_off_cpu`.
+    // SAFETY: tcb is Exited and unlinked from every run queue (the commit
+    // above); not the running thread here.
+    if !unsafe { crate::sched::wait_until_off_cpu(tcb) }
+    {
+        return false;
+    }
+
+    // No fpu_owner sweep is needed: a CPU's owner slot may still name
+    // this TCB, but it is only ever compared, never dereferenced, and a
+    // TCB later built at this address starts with `fpu_cpu` = `NO_CPU`,
+    // so no CPU takes its registers for that thread's state
+    // (`sched::fpu_switch`).
+
+    // SAFETY: tcb is live, Exited, off every CPU, and owned by this dealloc,
+    // which holds no lock.
+    unsafe { retire_dying_binding(tcb) };
+    // The wakers that claimed tcb, before its client: a call may claim tcb's
+    // receive in its own CPU's slot under no lock, which the cancel above only
+    // finds claimed, and it binds its caller to tcb after that.
+    // SAFETY: tcb is live and off every wait queue, and no lock is held.
+    unsafe { await_wake_in_flight(tcb) };
+    // SAFETY: as above; no waker holds tcb and it runs nowhere, so nothing binds
+    // a caller to it any more.
+    unsafe { release_bound_client(tcb) };
+    true
+}
+
+/// Take `tcb` off the sleep list and retire what is left of its own IPC binding
+/// (steps 10 and 11 of the drain).
+///
+/// # Safety
+/// `tcb` is a live TCB, `Exited` and off every CPU, owned by this dealloc. No
+/// lock is held.
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "in the reply and fault arms `blocked_obj` names the server's ThreadControlBlock, \
+              which its creator placed at an 8-aligned offset of its Thread retype slot"
+)]
+unsafe fn retire_dying_binding(tcb: *mut crate::sched::thread::ThreadControlBlock)
+{
+    // Drop any sleep-list entry before the IPC unlink, so a timer pop
+    // that wins the race still sees the full binding. Outside the
+    // commit's lock hold (no sched.lock → sleep-list lock edge). See
+    // core/kernel/docs/thread-lifecycle-and-sleep.md
+    // § `dealloc_object(Thread)` Drain Protocol, step 10.
+    // SAFETY: tcb is valid (not yet freed).
+    unsafe { crate::sched::sleep_list_remove(tcb) };
+
+    // Retire any IPC binding left on this thread. The Exited commit
+    // above cancelled every park it could claim, so the thread is on no
+    // wait queue; what can remain is the binding of a park a waker
+    // claimed before the commit and has not yet woken (the wake aborts
+    // on Exited). The source
+    // arms' unlink is then a no-op, and still runs under the source's
+    // lock, so no source keeps a waiter pointer to the freed TCB.
+    // The binding pair is read and cleared under tcb's sched_lock:
+    // the abort arm of a wake that claimed tcb before its Exited
+    // mark writes the same pair under that lock (see
+    // core/kernel/docs/scheduling-internals.md § Cross-CPU TCB
+    // Ownership). A source is reached only through
+    // `ipc::lock_bound_source`, which re-reads the binding under
+    // tcb's sched_lock and takes its turn on the source lock from
+    // there: a binding still observed there names a source not yet
+    // freed, and the source's free waits out the turn, so a
+    // concurrent last-capability delete of the source cannot free it
+    // under this unlink. The wait is the source lock's ticket queue,
+    // in one pass.
+    // tcb is valid (not yet freed); blocked_on_object and ipc_state
+    // are always valid on an initialized TCB.
+    {
+        use crate::sched::thread::IpcThreadState;
+        // SAFETY: tcb is valid (not yet freed); only the lock field is
+        // borrowed, and it is a lock.
+        let sched_lock = unsafe { &(*tcb).sched_lock };
+        // SAFETY: the flags `lock_raw` returns are passed to the
+        // `unlock_raw` below.
+        let sched_saved = unsafe { sched_lock.lock_raw() };
+        // SAFETY: tcb is valid (not yet freed); sched_lock held.
+        let blocked_obj = unsafe { (*tcb).blocked_on_object };
+        // SAFETY: tcb is valid (not yet freed); sched_lock held.
+        let bound_state = unsafe { (*tcb).ipc_state };
+        // SAFETY: `sched_saved` is the value `lock_raw` returned for this
+        // lock above.
+        unsafe { sched_lock.unlock_raw(sched_saved) };
+        if !blocked_obj.is_null()
+        {
+            match bound_state
+            {
+                IpcThreadState::BlockedOnNotification
+                | IpcThreadState::BlockedOnSend
+                | IpcThreadState::BlockedOnRecv
+                | IpcThreadState::BlockedOnEventQueue
+                | IpcThreadState::BlockedOnWaitSet =>
+                {
+                    // SAFETY: tcb is a valid TCB; no IPC source lock, sched_lock,
+                    // per-CPU scheduler lock, or sleep-list lock is held here;
+                    // bound_state is a source-blocking state.
+                    let bound_source = unsafe {
+                        crate::ipc::lock_bound_source(tcb, bound_state, blocked_obj, None)
+                    };
+                    if let Some(held) = bound_source
+                    {
+                        // SAFETY: `held` holds the live source's
+                        // lock and tcb's sched_lock.
+                        unsafe { crate::ipc::unlink_waiter(tcb, bound_state, blocked_obj) };
+                        // Retire the binding inside the hold, so
+                        // no later reader passes its re-read once
+                        // the source no longer queues tcb.
+                        // SAFETY: tcb is valid; `held` holds its sched_lock.
+                        unsafe { (*tcb).blocked_on_object = core::ptr::null_mut() };
+                        // SAFETY: `held` came from lock_bound_source and both its
+                        // locks are still held.
+                        unsafe { held.unlock() };
+                    }
+                }
+                IpcThreadState::BlockedOnReply =>
+                {
+                    // blocked_obj is the server TCB. CAS-clear the
+                    // server's reply slot iff this dying client is still
+                    // bound. Same #317 hazard as cancel_ipc_block: a
+                    // concurrent dealloc(server) could free the server
+                    // under this deref. Guard it with THIS dying client's
+                    // sched_lock + a `blocked_on == server` re-read — the
+                    // CLOSURE LEMMA pins the server alive across the CAS
+                    // (dealloc(server) nulls a claimed client's
+                    // blocked_on under the same client sched_lock before
+                    // retype_free). Only this client's sched_lock is held;
+                    // the reply_tcb CAS on the server is wait-free.
+                    use core::sync::atomic::Ordering;
+                    let server = blocked_obj.cast::<crate::sched::thread::ThreadControlBlock>();
+                    // SAFETY: tcb is valid (not yet freed); only the lock field is
+                    // borrowed, again, after the source unlink above.
+                    let sched_lock = unsafe { &(*tcb).sched_lock };
+                    // SAFETY: the flags `lock_raw` returns are passed to the
+                    // `unlock_raw` below.
+                    let saved = unsafe { sched_lock.lock_raw() };
+                    // SAFETY: tcb is valid (not yet freed); sched_lock held.
+                    let still_bound = unsafe { (*tcb).blocked_on_object };
+                    if core::ptr::eq(still_bound, blocked_obj)
+                    {
+                        // The server keeps no turn of a dying client, which
+                        // takes it back and then claims the binding, its
+                        // last access to the server.
+                        // Win ⇒ we cancelled the reply wake; clear
+                        // wake_in_flight so the #160 gate below does not
+                        // wait for a wake that will never fire. Lose ⇒ a
+                        // reply is in flight and its enqueue_and_wake
+                        // clears the flag; the gate waits for it.
+                        // SAFETY: the binding of tcb to server is re-read
+                        // above under tcb's held sched_lock.
+                        let cancelled = unsafe { crate::sched::turn::claim_as_caller(server, tcb) };
+                        if cancelled
+                        {
+                            // SAFETY: tcb is valid (not yet freed).
+                            unsafe {
+                                (*tcb).wake_in_flight.store(0, Ordering::Release);
+                            }
+                        }
+                    }
+                    // SAFETY: `saved` is the value `lock_raw` returned for this
+                    // lock above.
+                    unsafe { sched_lock.unlock_raw(saved) };
+                }
+                IpcThreadState::BlockedOnFault =>
+                {
+                    // A dying fault-blocked thread: `blocked_obj` is its
+                    // handler (server) TCB. CAS-clear the handler's reply
+                    // slot so a later reply does not target this freed
+                    // faulter. Mirrors the BlockedOnReply arm including
+                    // the #317 client-sched_lock guard; the faulter never
+                    // resumes, so no disposition is recorded.
+                    use core::sync::atomic::Ordering;
+                    let server = blocked_obj.cast::<crate::sched::thread::ThreadControlBlock>();
+                    // SAFETY: tcb is valid (not yet freed); only the lock field is
+                    // borrowed, again, after the source unlink above.
+                    let sched_lock = unsafe { &(*tcb).sched_lock };
+                    // SAFETY: the flags `lock_raw` returns are passed to the
+                    // `unlock_raw` below.
+                    let saved = unsafe { sched_lock.lock_raw() };
+                    // SAFETY: tcb is valid (not yet freed); sched_lock held.
+                    let still_bound = unsafe { (*tcb).blocked_on_object };
+                    if core::ptr::eq(still_bound, blocked_obj)
+                    {
+                        // As in the BlockedOnReply arm above.
+                        // SAFETY: the binding of tcb to server is re-read
+                        // above under tcb's held sched_lock.
+                        let cancelled = unsafe { crate::sched::turn::claim_as_caller(server, tcb) };
+                        if cancelled
+                        {
+                            // SAFETY: tcb is valid (not yet freed).
+                            unsafe {
+                                (*tcb).wake_in_flight.store(0, Ordering::Release);
+                            }
+                        }
+                    }
+                    // SAFETY: `saved` is the value `lock_raw` returned for this
+                    // lock above.
+                    unsafe { sched_lock.unlock_raw(saved) };
+                }
+                IpcThreadState::None =>
+                {}
+            }
+            // SAFETY: tcb is valid (not yet freed); only the lock field is
+            // borrowed, again, after the source unlink above.
+            let sched_lock = unsafe { &(*tcb).sched_lock };
+            // SAFETY: the flags `lock_raw` returns are passed to the
+            // `unlock_raw` below.
+            let sched_saved = unsafe { sched_lock.lock_raw() };
+            // SAFETY: tcb is valid (not yet freed); sched_lock held.
+            unsafe { (*tcb).blocked_on_object = core::ptr::null_mut() };
+            // SAFETY: `sched_saved` is the value `lock_raw` returned for this
+            // lock above.
+            unsafe { sched_lock.unlock_raw(sched_saved) };
+        }
+    }
+}
+
+/// Release the client bound to the reply slot of `tcb`, a dying server (step 13
+/// of the drain): it is woken with `Interrupted`, or, for a fault, killed.
+///
+/// # Safety
+/// `tcb` is a live TCB, `Exited` and off every CPU, owned by this dealloc, and
+/// no waker holds it ([`await_wake_in_flight`]). No lock is held.
+unsafe fn release_bound_client(tcb: *mut crate::sched::thread::ThreadControlBlock)
+{
+    // A dying server orphans any reply-bound client: claim the reply slot
+    // (CAS), deposit only the resume disposition, and leave the client
+    // Blocked for the gated enqueue_and_wake below. No binding can be
+    // published on tcb any more, and each one published before is visible
+    // here: a call that claimed tcb's receive publishes reply_tcb before the
+    // wake that clears the wake_in_flight the gate Acquire-loaded, and tcb's
+    // own receive publishes it before the register save the off-CPU gate
+    // Acquire-loaded.
+    let server_reply_wake = {
+        use core::sync::atomic::Ordering;
+        // SAFETY: tcb is live (contract); reply_tcb is an atomic.
+        let bound = unsafe { (*tcb).reply_tcb.load(Ordering::Acquire) };
+        if bound.is_null()
+        {
+            None
+        }
+        else
+        {
+            // SAFETY: tcb is live (contract); reply_tcb is an atomic.
+            let claimed = unsafe {
+                (*tcb)
+                    .reply_tcb
+                    .compare_exchange(
+                        bound,
+                        core::ptr::null_mut(),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+            };
+            if claimed
+            {
+                // The unanswered client gets its
+                // turn back.
+                // SAFETY: the won CAS claimed tcb's binding of bound.
+                unsafe { crate::sched::turn::reclaim_turn(tcb, bound) };
+                // Keep the client TCB alive against a concurrent
+                // dealloc(client) until the deferred enqueue_and_wake
+                // clears it (#160 wake-in-flight gate). A BlockedOnReply
+                // client already carries wake_in_flight = 1 from
+                // endpoint_call/recv; refresh it unconditionally so the
+                // gate also covers the BlockedOnFault entry path.
+                // SAFETY: bound is the client claimed by the reply_tcb CAS
+                // above, which keeps it valid.
+                unsafe { (*bound).wake_in_flight.store(1, Ordering::Release) };
+                // Deposit the resume disposition (read on resume per the
+                // DEPOSIT model). A fault-blocked client cancels to Kill
+                // (the fault helper terminates it on resume); a syscall
+                // caller returns Interrupted. Reading ipc_state here is a
+                // read of a value stable until our own wake (we hold the
+                // sole claim via the reply_tcb CAS).
+                // SAFETY: bound is valid, as above.
+                let bound_ipc_state = unsafe { (*bound).ipc_state };
+                let was_fault =
+                    bound_ipc_state == crate::sched::thread::IpcThreadState::BlockedOnFault;
+                if was_fault
+                {
+                    // SAFETY: bound is valid, as above.
+                    unsafe {
+                        (*bound)
+                            .fault_outcome
+                            .store(crate::ipc::fault::FAULT_OUTCOME_KILL, Ordering::Release);
+                    }
+                    // CAS win = episode claim; fault disposition is
+                    // the KILL above.
+                    // SAFETY: the reply_tcb CAS win gives this exclusive claim
+                    // on bound's park episode; exactly one stamp.
+                    unsafe { crate::sched::thread::stamp_deposit_episode(bound) };
+                }
+                else
+                {
+                    // The reply_tcb CAS win is the episode claim:
+                    // the orphaned caller's resume returns
+                    // Interrupted via the disposition. Only
+                    // sys_ipc_call parks are reply-bound, so the
+                    // disposition is the whole mechanism.
+                    // SAFETY: the reply_tcb CAS win gives this exclusive claim
+                    // on bound's park episode; exactly one stamp.
+                    unsafe {
+                        crate::sched::thread::stamp_park_deposit(
+                            bound,
+                            crate::sched::thread::PARK_DISPOSITION_INTERRUPTED,
+                        );
+                    }
+                }
+                Some(bound)
+            }
+            else
+            {
+                // Concurrent cancel beat us.
+                None
+            }
+        }
+    };
+
+    // Wake the captured reply-bound client, holding no lock.
+    // The client is still Blocked (we deposited its
+    // disposition above but did NOT pre-set Ready), so the gated
+    // enqueue_and_wake links it under the client's own sched_lock —
+    // and if a concurrent dealloc(client) already won the reap, the
+    // gate observes Exited and aborts the link instead of resurrecting
+    // a freed TCB. wake_in_flight (set above) kept the client alive
+    // until here and is cleared on every enqueue_and_wake exit path.
+    if let Some(bound) = server_reply_wake
+    {
+        // Null the claimed client's `blocked_on_object` (still naming
+        // this dying server) under the client's sched_lock, before
+        // enqueue_and_wake and while wake_in_flight still pins `bound`:
+        // the CLOSURE LEMMA of core/kernel/docs/scheduling-internals.md
+        // § Cross-CPU TCB Ownership. Only the client's sched_lock is
+        // taken (no lock of the server's is held here), so there is no
+        // two-TCB-sched_lock nesting.
+        // The reply_tcb CAS above ended a timed call's
+        // episode; its sleep-list entry goes first, so no pop
+        // finds the binding this nulls.
+        // SAFETY: bound kept valid by wake_in_flight = 1 above; its park
+        // episode was claimed by the reply_tcb CAS and it is not yet woken.
+        unsafe { crate::ipc::cancel_timed_entry(bound) };
+        // SAFETY: bound kept valid by wake_in_flight = 1 above; only the
+        // lock field is borrowed.
+        let bound_lock = unsafe { &(*bound).sched_lock };
+        // SAFETY: the flags `lock_raw` returns are passed to the `unlock_raw`
+        // below.
+        let bs = unsafe { bound_lock.lock_raw() };
+        // SAFETY: bound kept valid by wake_in_flight = 1 above; its sched_lock
+        // is held.
+        let bound_blocked_on = unsafe { (*bound).blocked_on_object };
+        if core::ptr::eq(bound_blocked_on, tcb.cast::<u8>())
+        {
+            // SAFETY: bound kept valid by wake_in_flight = 1 above; its
+            // sched_lock is held.
+            unsafe { (*bound).blocked_on_object = core::ptr::null_mut() };
+        }
+        // SAFETY: `bs` is the value `lock_raw` returned for this lock above.
+        unsafe { bound_lock.unlock_raw(bs) };
+        // Compute the wake target HERE (post-gates), under the
+        // client's current state, EXCLUDING this dealloc CPU. This
+        // CPU stays inside this teardown through the expiry gate and the
+        // drain's end, not in schedule(), so it cannot dispatch a
+        // client linked onto it — the save-window pin would strand a
+        // `context_saved==0` client here (#351; step 13 of
+        // core/kernel/docs/thread-lifecycle-and-sleep.md
+        // § `dealloc_object(Thread)` Drain Protocol). A peer
+        // dispatches it safely via the schedule()
+        // publication-barrier spin. Recomputing at wake time (rather
+        // than snapshotting under the commit's locks above) also
+        // closes the double-enqueue straddle: the target reflects
+        // the state at link time, not two unbounded spins earlier
+        // (#289).
+        let this_cpu = crate::arch::current::cpu::current_cpu() as usize;
+        // SAFETY: bound kept valid by wake_in_flight = 1 above;
+        // select_target_cpu_excluding is lock-free.
+        let bcpu = unsafe { crate::sched::select_target_cpu_excluding(bound, Some(this_cpu)) };
+        // The reply-wake is never self-pinned to the wedged
+        // dealloc CPU unless hard affinity names it or it is the only
+        // CPU.
+        debug_assert!(
+            bcpu != this_cpu
+                || crate::sched::CPU_COUNT
+                    .load(core::sync::atomic::Ordering::Relaxed)
+                    == 1
+                // SAFETY: bound valid (pinned by wake_in_flight).
+                || unsafe { (*bound).cpu_affinity } != crate::sched::AFFINITY_ANY,
+            "dealloc reply-wake self-pinned to dealloc cpu {this_cpu}",
+        );
+        // SAFETY: bound kept valid by wake_in_flight = 1 above.
+        unsafe { crate::sched::enqueue_and_wake(bound, bcpu) };
+    }
+}
+
+/// Wait until no waker that claimed `tcb` before its drain still holds it (step
+/// 12 of the drain).
+///
+/// # Safety
+/// `tcb` is a live TCB, `Exited` and on no wait queue. No lock is held, and an
+/// interrupt window may open.
+unsafe fn await_wake_in_flight(tcb: *mut crate::sched::thread::ThreadControlBlock)
+{
+    // Wake-in-flight gate (#160): a waker that popped this thread
+    // from a wait object (notification/endpoint/event_queue/wait_set)
+    // under that object's lock sets `wake_in_flight = 1` before
+    // releasing the lock and clears it in `enqueue_and_wake`. The
+    // unlink above acquired the same wait-object lock after any
+    // such waker released it, so this load cannot miss the set.
+    // A server whose receive dequeued this thread and found its
+    // rebind refused set the flag under `ep.lock` and retired the
+    // binding under this thread's `sched_lock`, so the unlink found
+    // no binding and skipped `ep.lock`; the binding re-read under
+    // that `sched_lock` orders this load after the set instead.
+    // Spin until the in-flight wake commits, so the free (`free_thread`)
+    // cannot free the TCB out from under the waker's pending
+    // `enqueue_and_wake` (the residual #117/#160 use-after-free).
+    // Interrupts enabled + preemption disabled, mirroring the
+    // `context_saved` gate above, so the spin does not block
+    // incoming IPIs (FPU flush / TLB shootdown).
+    crate::percpu::preempt_disable();
+    // SAFETY: ring 0; restored below.
+    let wake_saved_int = unsafe { crate::arch::current::cpu::save_and_disable_interrupts() };
+    // SAFETY: ring 0; IDT loaded; preempt disabled.
+    unsafe { crate::arch::current::interrupts::enable() };
+    crate::sched::spin_site_enter(crate::sched::SPIN_SITE_DEALLOC_WAKE_IN_FLIGHT);
+    // SAFETY: tcb is valid (not yet freed); wake_in_flight is always
+    // valid on an initialized TCB.
+    while unsafe {
+        (*tcb)
+            .wake_in_flight
+            .load(core::sync::atomic::Ordering::Acquire)
+    } != 0
+    {
+        crate::sync::spin_loop();
+    }
+    crate::sched::spin_site_exit();
+    // SAFETY: wake_saved_int from save_and_disable_interrupts above.
+    unsafe { crate::arch::current::cpu::restore_interrupts(wake_saved_int) };
+    crate::percpu::preempt_enable();
+}
+
 /// Stop the `Thread` object `ptr`, whose last reference is gone, and take it out
 /// of every wait and binding, pushing every object that leaves unreferenced onto
 /// `stack`. Returns its death observers, which are the caller's to release
@@ -4566,16 +4991,6 @@ unsafe fn free_object(ptr: NonNull<KernelObjectHeader>, stack: &mut CascadeStack
 /// # Safety
 ///
 /// Same contract as [`dealloc_object`]; `ptr` names a `ThreadObject`.
-#[expect(
-    clippy::cast_ptr_alignment,
-    reason = "in the reply and fault arms `blocked_obj` names the server's ThreadControlBlock, \
-              which its creator placed at an 8-aligned offset of its Thread retype slot"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one Thread teardown in the order its locks fix: the self-teardown guard, the drain \
-              gate and the cancel of each IPC block state"
-)]
 #[cfg(not(test))]
 unsafe fn stop_thread(
     ptr: NonNull<KernelObjectHeader>,
@@ -4628,25 +5043,10 @@ unsafe fn stop_thread(
 
     if !tcb.is_null()
     {
-        // Drain protocol per core/kernel/docs/thread-lifecycle-and-sleep.md §
-        // `dealloc_object(Thread)` Drain Protocol. Steps 1-7: commit Exited through the
-        // park-cancelling commit, as the object-teardown kill does. It takes the thread off the
-        // wait queue of any park first, under that source's lock, and commits only if no park was
-        // made since, so the Exited thread is on no wait queue and no waker can dequeue it after
-        // the mark. Under the thread's sched_lock and its resident CPU's lock the commit also
-        // removes its run-queue link, clears the hold mark and posts the stopped check. A refusal
-        // means the thread is already Exited (its own exit, a kill, or the self arm's mark), and
-        // that commit did the same. SAFETY: tcb validated non-null and live, owned by this dealloc;
-        // dealloc_object holds no lock and runs where an interrupt window may open (its
-        // preconditions), as the commit's windows between passes need.
-        let _ = unsafe { crate::sched::commit_cancelling_park(tcb, None) };
-
-        // UAF gate (steps 8-9): a TCB that is `current` on any CPU MUST NOT
-        // be reclaimed until every CPU has switched away from it AND the
-        // in-flight register save has published; see `wait_until_off_cpu`.
-        // SAFETY: tcb is Exited and unlinked from every run queue (the commit
-        // above); not the running thread here.
-        if !unsafe { crate::sched::wait_until_off_cpu(tcb) }
+        // SAFETY: tcb validated non-null and live, owned by this dealloc and not the
+        // running thread (the guard above); dealloc_object holds no lock and runs
+        // where an interrupt window may open (its preconditions).
+        if !unsafe { end_dying_waits(tcb) }
         {
             // Another teardown stopped the running thread, and may be waiting for
             // it in turn. Nothing but the commit is done, and the reaper, which
@@ -4655,361 +5055,6 @@ unsafe fn stop_thread(
             // the caller runs with preemption or interrupts disabled.
             unsafe { crate::cap::reaper::hand_over(ptr) };
             return None;
-        }
-
-        // No fpu_owner sweep is needed: a CPU's owner slot may still name
-        // this TCB, but it is only ever compared, never dereferenced, and a
-        // TCB later built at this address starts with `fpu_cpu` = `NO_CPU`,
-        // so no CPU takes its registers for that thread's state
-        // (`sched::fpu_switch`).
-
-        // A dying server orphans any reply-bound client: claim the reply slot
-        // (CAS), deposit only the resume disposition, and leave the client
-        // Blocked for the gated enqueue_and_wake below (step 10). The claim
-        // follows the gate, where no binding can be published on tcb any more:
-        // it is on no receive queue and runs nowhere. Every binding published
-        // before is visible here: a caller's take publishes reply_tcb under the
-        // source lock and before its wake, and the commit above took either
-        // that lock after the take or tcb's sched_lock after the wake; tcb's
-        // own receive publishes it before the register save the gate
-        // Acquire-loads.
-        let server_reply_wake = {
-            use core::sync::atomic::Ordering;
-            // SAFETY: tcb validated non-null and live; reply_tcb is an atomic.
-            let bound = unsafe { (*tcb).reply_tcb.load(Ordering::Acquire) };
-            if bound.is_null()
-            {
-                None
-            }
-            else
-            {
-                // SAFETY: tcb validated non-null and live; reply_tcb is an atomic.
-                let claimed = unsafe {
-                    (*tcb)
-                        .reply_tcb
-                        .compare_exchange(
-                            bound,
-                            core::ptr::null_mut(),
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
-                        .is_ok()
-                };
-                if claimed
-                {
-                    // The unanswered client gets its
-                    // turn back.
-                    // SAFETY: the won CAS claimed tcb's binding of bound.
-                    unsafe { crate::sched::turn::reclaim_turn(tcb, bound) };
-                    // Keep the client TCB alive against a concurrent
-                    // dealloc(client) until the deferred enqueue_and_wake
-                    // clears it (#160 wake-in-flight gate). A BlockedOnReply
-                    // client already carries wake_in_flight = 1 from
-                    // endpoint_call/recv; refresh it unconditionally so the
-                    // gate also covers the BlockedOnFault entry path.
-                    // SAFETY: bound is the client claimed by the reply_tcb CAS
-                    // above, which keeps it valid.
-                    unsafe { (*bound).wake_in_flight.store(1, Ordering::Release) };
-                    // Deposit the resume disposition (read on resume per the
-                    // DEPOSIT model). A fault-blocked client cancels to Kill
-                    // (the fault helper terminates it on resume); a syscall
-                    // caller returns Interrupted. Reading ipc_state here is a
-                    // read of a value stable until our own wake (we hold the
-                    // sole claim via the reply_tcb CAS).
-                    // SAFETY: bound is valid, as above.
-                    let bound_ipc_state = unsafe { (*bound).ipc_state };
-                    let was_fault =
-                        bound_ipc_state == crate::sched::thread::IpcThreadState::BlockedOnFault;
-                    if was_fault
-                    {
-                        // SAFETY: bound is valid, as above.
-                        unsafe {
-                            (*bound)
-                                .fault_outcome
-                                .store(crate::ipc::fault::FAULT_OUTCOME_KILL, Ordering::Release);
-                        }
-                        // CAS win = episode claim; fault disposition is
-                        // the KILL above.
-                        // SAFETY: the reply_tcb CAS win gives this exclusive claim
-                        // on bound's park episode; exactly one stamp.
-                        unsafe { crate::sched::thread::stamp_deposit_episode(bound) };
-                    }
-                    else
-                    {
-                        // The reply_tcb CAS win is the episode claim:
-                        // the orphaned caller's resume returns
-                        // Interrupted via the disposition. Only
-                        // sys_ipc_call parks are reply-bound, so the
-                        // disposition is the whole mechanism.
-                        // SAFETY: the reply_tcb CAS win gives this exclusive claim
-                        // on bound's park episode; exactly one stamp.
-                        unsafe {
-                            crate::sched::thread::stamp_park_deposit(
-                                bound,
-                                crate::sched::thread::PARK_DISPOSITION_INTERRUPTED,
-                            );
-                        }
-                    }
-                    Some(bound)
-                }
-                else
-                {
-                    // Concurrent cancel beat us.
-                    None
-                }
-            }
-        };
-
-        // Wake the captured reply-bound client, holding no lock (step 10).
-        // The client is still Blocked (we deposited its
-        // disposition above but did NOT pre-set Ready), so the gated
-        // enqueue_and_wake links it under the client's own sched_lock —
-        // and if a concurrent dealloc(client) already won the reap, the
-        // gate observes Exited and aborts the link instead of resurrecting
-        // a freed TCB. wake_in_flight (set above) kept the client alive
-        // until here and is cleared on every enqueue_and_wake exit path.
-        if let Some(bound) = server_reply_wake
-        {
-            // Null the claimed client's `blocked_on_object` (still naming
-            // this dying server) under the client's sched_lock, before
-            // enqueue_and_wake and while wake_in_flight still pins `bound`:
-            // the CLOSURE LEMMA of core/kernel/docs/scheduling-internals.md
-            // § Cross-CPU TCB Ownership. Only the client's sched_lock is
-            // taken (no lock of the server's is held here), so there is no
-            // two-TCB-sched_lock nesting.
-            // The reply_tcb CAS above ended a timed call's
-            // episode; its sleep-list entry goes first, so no pop
-            // finds the binding this nulls.
-            // SAFETY: bound kept valid by wake_in_flight = 1 above; its park
-            // episode was claimed by the reply_tcb CAS and it is not yet woken.
-            unsafe { crate::ipc::cancel_timed_entry(bound) };
-            // SAFETY: bound kept valid by wake_in_flight = 1 above; only the
-            // lock field is borrowed.
-            let bound_lock = unsafe { &(*bound).sched_lock };
-            // SAFETY: the flags `lock_raw` returns are passed to the `unlock_raw`
-            // below.
-            let bs = unsafe { bound_lock.lock_raw() };
-            // SAFETY: bound kept valid by wake_in_flight = 1 above; its sched_lock
-            // is held.
-            let bound_blocked_on = unsafe { (*bound).blocked_on_object };
-            if core::ptr::eq(bound_blocked_on, tcb.cast::<u8>())
-            {
-                // SAFETY: bound kept valid by wake_in_flight = 1 above; its
-                // sched_lock is held.
-                unsafe { (*bound).blocked_on_object = core::ptr::null_mut() };
-            }
-            // SAFETY: `bs` is the value `lock_raw` returned for this lock above.
-            unsafe { bound_lock.unlock_raw(bs) };
-            // Recompute the wake target HERE (post-gates), under the
-            // client's current state, EXCLUDING this dealloc CPU. This
-            // CPU stays inside this teardown through the wake-in-flight
-            // gate below, not in schedule(), so it cannot dispatch a
-            // client linked onto it — the save-window pin would strand a
-            // `context_saved==0` client here (#351; step 10 of
-            // core/kernel/docs/thread-lifecycle-and-sleep.md
-            // § `dealloc_object(Thread)` Drain Protocol). A peer
-            // dispatches it safely via the schedule()
-            // publication-barrier spin. Recomputing at wake time (rather
-            // than snapshotting under the commit's locks above) also
-            // closes the double-enqueue straddle: the target reflects
-            // the state at link time, not two unbounded spins earlier
-            // (#289).
-            let this_cpu = crate::arch::current::cpu::current_cpu() as usize;
-            // SAFETY: bound kept valid by wake_in_flight = 1 above;
-            // select_target_cpu_excluding is lock-free.
-            let bcpu = unsafe { crate::sched::select_target_cpu_excluding(bound, Some(this_cpu)) };
-            // The reply-wake is never self-pinned to the wedged
-            // dealloc CPU unless hard affinity names it or it is the only
-            // CPU.
-            debug_assert!(
-                bcpu != this_cpu
-                    || crate::sched::CPU_COUNT
-                        .load(core::sync::atomic::Ordering::Relaxed)
-                        == 1
-                    // SAFETY: bound valid (pinned by wake_in_flight).
-                    || unsafe { (*bound).cpu_affinity } != crate::sched::AFFINITY_ANY,
-                "dealloc reply-wake self-pinned to dealloc cpu {this_cpu}",
-            );
-            // SAFETY: bound kept valid by wake_in_flight = 1 above.
-            unsafe { crate::sched::enqueue_and_wake(bound, bcpu) };
-        }
-
-        // Drop any sleep-list entry before the IPC unlink, so a timer pop
-        // that wins the race still sees the full binding. Outside the
-        // commit's lock hold (no sched.lock → sleep-list lock edge). See
-        // core/kernel/docs/thread-lifecycle-and-sleep.md
-        // § `dealloc_object(Thread)` Drain Protocol, step 11.
-        // SAFETY: tcb is valid (not yet freed).
-        unsafe { crate::sched::sleep_list_remove(tcb) };
-
-        // Retire any IPC binding left on this thread. The Exited commit
-        // above cancelled every park it could claim, so the thread is on no
-        // wait queue; what can remain is the binding of a park a waker
-        // claimed before the commit and has not yet woken (the wake aborts
-        // on Exited). The source
-        // arms' unlink is then a no-op, and still runs under the source's
-        // lock, so no source keeps a waiter pointer to the freed TCB.
-        // The binding pair is read and cleared under tcb's sched_lock:
-        // the abort arm of a wake that claimed tcb before its Exited
-        // mark writes the same pair under that lock (see
-        // core/kernel/docs/scheduling-internals.md § Cross-CPU TCB
-        // Ownership). A source is reached only through
-        // `ipc::lock_bound_source`, which re-reads the binding under
-        // tcb's sched_lock and takes its turn on the source lock from
-        // there: a binding still observed there names a source not yet
-        // freed, and the source's free waits out the turn, so a
-        // concurrent last-capability delete of the source cannot free it
-        // under this unlink. The wait is the source lock's ticket queue,
-        // in one pass.
-        // tcb is valid (not yet freed); blocked_on_object and ipc_state
-        // are always valid on an initialized TCB.
-        {
-            use crate::sched::thread::IpcThreadState;
-            // SAFETY: tcb is valid (not yet freed); only the lock field is
-            // borrowed, and it is a lock.
-            let sched_lock = unsafe { &(*tcb).sched_lock };
-            // SAFETY: the flags `lock_raw` returns are passed to the
-            // `unlock_raw` below.
-            let sched_saved = unsafe { sched_lock.lock_raw() };
-            // SAFETY: tcb is valid (not yet freed); sched_lock held.
-            let blocked_obj = unsafe { (*tcb).blocked_on_object };
-            // SAFETY: tcb is valid (not yet freed); sched_lock held.
-            let bound_state = unsafe { (*tcb).ipc_state };
-            // SAFETY: `sched_saved` is the value `lock_raw` returned for this
-            // lock above.
-            unsafe { sched_lock.unlock_raw(sched_saved) };
-            if !blocked_obj.is_null()
-            {
-                match bound_state
-                {
-                    IpcThreadState::BlockedOnNotification
-                    | IpcThreadState::BlockedOnSend
-                    | IpcThreadState::BlockedOnRecv
-                    | IpcThreadState::BlockedOnEventQueue
-                    | IpcThreadState::BlockedOnWaitSet =>
-                    {
-                        // SAFETY: tcb is a valid TCB; no IPC source lock, sched_lock,
-                        // per-CPU scheduler lock, or sleep-list lock is held here;
-                        // bound_state is a source-blocking state.
-                        let bound_source = unsafe {
-                            crate::ipc::lock_bound_source(tcb, bound_state, blocked_obj, None)
-                        };
-                        if let Some(held) = bound_source
-                        {
-                            // SAFETY: `held` holds the live source's
-                            // lock and tcb's sched_lock.
-                            unsafe { unlink_dying_waiter(tcb, bound_state, blocked_obj) };
-                            // Retire the binding inside the hold, so
-                            // no later reader passes its re-read once
-                            // the source no longer queues tcb.
-                            // SAFETY: tcb is valid; `held` holds its sched_lock.
-                            unsafe { (*tcb).blocked_on_object = core::ptr::null_mut() };
-                            // SAFETY: `held` came from lock_bound_source and both its
-                            // locks are still held.
-                            unsafe { held.unlock() };
-                        }
-                    }
-                    IpcThreadState::BlockedOnReply =>
-                    {
-                        // blocked_obj is the server TCB. CAS-clear the
-                        // server's reply slot iff this dying client is still
-                        // bound. Same #317 hazard as cancel_ipc_block: a
-                        // concurrent dealloc(server) could free the server
-                        // under this deref. Guard it with THIS dying client's
-                        // sched_lock + a `blocked_on == server` re-read — the
-                        // CLOSURE LEMMA pins the server alive across the CAS
-                        // (dealloc(server) nulls a claimed client's
-                        // blocked_on under the same client sched_lock before
-                        // retype_free). Only this client's sched_lock is held;
-                        // the reply_tcb CAS on the server is wait-free.
-                        use core::sync::atomic::Ordering;
-                        let server = blocked_obj.cast::<crate::sched::thread::ThreadControlBlock>();
-                        // SAFETY: tcb is valid (not yet freed); only the lock field is
-                        // borrowed, again, after the source unlink above.
-                        let sched_lock = unsafe { &(*tcb).sched_lock };
-                        // SAFETY: the flags `lock_raw` returns are passed to the
-                        // `unlock_raw` below.
-                        let saved = unsafe { sched_lock.lock_raw() };
-                        // SAFETY: tcb is valid (not yet freed); sched_lock held.
-                        let still_bound = unsafe { (*tcb).blocked_on_object };
-                        if core::ptr::eq(still_bound, blocked_obj)
-                        {
-                            // The server keeps no turn of a dying client, which
-                            // takes it back and then claims the binding, its
-                            // last access to the server.
-                            // Win ⇒ we cancelled the reply wake; clear
-                            // wake_in_flight so the #160 gate below does not
-                            // wait for a wake that will never fire. Lose ⇒ a
-                            // reply is in flight and its enqueue_and_wake
-                            // clears the flag; the gate waits for it.
-                            // SAFETY: the binding of tcb to server is re-read
-                            // above under tcb's held sched_lock.
-                            let cancelled =
-                                unsafe { crate::sched::turn::claim_as_caller(server, tcb) };
-                            if cancelled
-                            {
-                                // SAFETY: tcb is valid (not yet freed).
-                                unsafe {
-                                    (*tcb).wake_in_flight.store(0, Ordering::Release);
-                                }
-                            }
-                        }
-                        // SAFETY: `saved` is the value `lock_raw` returned for this
-                        // lock above.
-                        unsafe { sched_lock.unlock_raw(saved) };
-                    }
-                    IpcThreadState::BlockedOnFault =>
-                    {
-                        // A dying fault-blocked thread: `blocked_obj` is its
-                        // handler (server) TCB. CAS-clear the handler's reply
-                        // slot so a later reply does not target this freed
-                        // faulter. Mirrors the BlockedOnReply arm including
-                        // the #317 client-sched_lock guard; the faulter never
-                        // resumes, so no disposition is recorded.
-                        use core::sync::atomic::Ordering;
-                        let server = blocked_obj.cast::<crate::sched::thread::ThreadControlBlock>();
-                        // SAFETY: tcb is valid (not yet freed); only the lock field is
-                        // borrowed, again, after the source unlink above.
-                        let sched_lock = unsafe { &(*tcb).sched_lock };
-                        // SAFETY: the flags `lock_raw` returns are passed to the
-                        // `unlock_raw` below.
-                        let saved = unsafe { sched_lock.lock_raw() };
-                        // SAFETY: tcb is valid (not yet freed); sched_lock held.
-                        let still_bound = unsafe { (*tcb).blocked_on_object };
-                        if core::ptr::eq(still_bound, blocked_obj)
-                        {
-                            // As in the BlockedOnReply arm above.
-                            // SAFETY: the binding of tcb to server is re-read
-                            // above under tcb's held sched_lock.
-                            let cancelled =
-                                unsafe { crate::sched::turn::claim_as_caller(server, tcb) };
-                            if cancelled
-                            {
-                                // SAFETY: tcb is valid (not yet freed).
-                                unsafe {
-                                    (*tcb).wake_in_flight.store(0, Ordering::Release);
-                                }
-                            }
-                        }
-                        // SAFETY: `saved` is the value `lock_raw` returned for this
-                        // lock above.
-                        unsafe { sched_lock.unlock_raw(saved) };
-                    }
-                    IpcThreadState::None =>
-                    {}
-                }
-                // SAFETY: tcb is valid (not yet freed); only the lock field is
-                // borrowed, again, after the source unlink above.
-                let sched_lock = unsafe { &(*tcb).sched_lock };
-                // SAFETY: the flags `lock_raw` returns are passed to the
-                // `unlock_raw` below.
-                let sched_saved = unsafe { sched_lock.lock_raw() };
-                // SAFETY: tcb is valid (not yet freed); sched_lock held.
-                unsafe { (*tcb).blocked_on_object = core::ptr::null_mut() };
-                // SAFETY: `sched_saved` is the value `lock_raw` returned for this
-                // lock above.
-                unsafe { sched_lock.unlock_raw(sched_saved) };
-            }
         }
 
         // Release this thread's fault-handler bindings, one per class.
@@ -5064,47 +5109,9 @@ unsafe fn free_thread(ptr: NonNull<KernelObjectHeader>, stack: &mut CascadeStack
 
     if !tcb.is_null()
     {
-        // Wake-in-flight gate (#160): a waker that popped this thread
-        // from a wait object (notification/endpoint/event_queue/wait_set)
-        // under that object's lock sets `wake_in_flight = 1` before
-        // releasing the lock and clears it in `enqueue_and_wake`. The
-        // unlink (`stop_thread`) acquired the same wait-object lock after any
-        // such waker released it, so this load cannot miss the set.
-        // A server whose receive dequeued this thread and found its
-        // rebind refused set the flag under `ep.lock` and retired the
-        // binding under this thread's `sched_lock`, so the unlink found
-        // no binding and skipped `ep.lock`; the binding re-read under
-        // that `sched_lock` orders this load after the set instead.
-        // Spin until the in-flight wake commits, so `retype_free` below
-        // cannot free the TCB out from under the waker's pending
-        // `enqueue_and_wake` (the residual #117/#160 use-after-free).
-        // Interrupts enabled + preemption disabled, mirroring the
-        // `context_saved` gate above, so the spin does not block
-        // incoming IPIs (FPU flush / TLB shootdown).
-        crate::percpu::preempt_disable();
-        // SAFETY: ring 0; restored below.
-        let wake_saved_int = unsafe { crate::arch::current::cpu::save_and_disable_interrupts() };
-        // SAFETY: ring 0; IDT loaded; preempt disabled.
-        unsafe { crate::arch::current::interrupts::enable() };
-        crate::sched::spin_site_enter(crate::sched::SPIN_SITE_DEALLOC_WAKE_IN_FLIGHT);
-        // SAFETY: tcb is valid (not yet freed); wake_in_flight is always
-        // valid on an initialized TCB.
-        while unsafe {
-            (*tcb)
-                .wake_in_flight
-                .load(core::sync::atomic::Ordering::Acquire)
-        } != 0
-        {
-            core::hint::spin_loop();
-        }
-        crate::sched::spin_site_exit();
-        // SAFETY: wake_saved_int from save_and_disable_interrupts above.
-        unsafe { crate::arch::current::cpu::restore_interrupts(wake_saved_int) };
-        crate::percpu::preempt_enable();
-
         // Release the endpoint a redirecting fault reply left for a pass
         // this thread never ran (ThreadControlBlock::fault_redirect). After
-        // the gate above, because such a reply stores it before the wake
+        // the drain's wake-in-flight gate, because such a reply stores it before the wake
         // that clears wake_in_flight; an orphaned endpoint goes on the
         // cascade stack, as a binding's does.
         // SAFETY: tcb valid (not yet freed); the field is atomic.

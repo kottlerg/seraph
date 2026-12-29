@@ -73,6 +73,7 @@ use crate::sched::CpuDiag;
 use crate::sched::MAX_CPUS;
 use crate::sched::run_queue::PerCpuScheduler;
 use crate::sched::thread::ThreadControlBlock;
+use crate::sync::{Booted, booted};
 
 // ── APIC ID mapping ───────────────────────────────────────────────────────────
 
@@ -86,8 +87,7 @@ use crate::sched::thread::ThreadControlBlock;
 ///
 /// # Safety
 /// Written once during single-threaded boot, then read-only during SMP.
-#[cfg(not(test))]
-static CPU_APIC_IDS_PTR: AtomicPtr<u32> = AtomicPtr::new(core::ptr::null_mut());
+static CPU_APIC_IDS_PTR: Booted<AtomicPtr<u32>> = booted(AtomicPtr::new(core::ptr::null_mut()));
 
 /// Initialize the CPU-to-APIC-ID mapping from `BootInfo::cpu_ids`.
 ///
@@ -122,7 +122,6 @@ pub unsafe fn init_apic_ids(cpu_ids: &[u32])
 /// # Safety
 /// `cpu` must be < `CPU_COUNT` (the slab holds `CPU_COUNT` entries and the
 /// body does not check the bound), and [`init_apic_ids`] must have been called.
-#[cfg(not(test))]
 pub unsafe fn apic_id_for(cpu: usize) -> u32
 {
     let base = CPU_APIC_IDS_PTR.load(Ordering::Acquire);
@@ -224,33 +223,12 @@ pub const PERCPU_KERNEL_STACK_FLOOR_OFFSET: usize =
     core::mem::offset_of!(PerCpuData, kernel_stack_floor);
 /// Byte offset of `PerCpuData::scheduler`, GS- or `tp`-relative: the
 /// [`current_scheduler`] inline asm takes it as a `const` operand.
-#[cfg_attr(
-    test,
-    expect(
-        dead_code,
-        reason = "read only by `current_scheduler`, which the host test build does not compile"
-    )
-)]
 pub const PERCPU_SCHEDULER_OFFSET: usize = core::mem::offset_of!(PerCpuData, scheduler);
 /// Byte offset of `PerCpuData::this`, GS- or `tp`-relative: the [`this_cpu`]
 /// inline asm takes it as a `const` operand.
-#[cfg_attr(
-    test,
-    expect(
-        dead_code,
-        reason = "read only by `this_cpu`, which the host test build does not compile"
-    )
-)]
 pub const PERCPU_THIS_OFFSET: usize = core::mem::offset_of!(PerCpuData, this);
 /// Byte offset of `PerCpuData::current`, GS- or `tp`-relative: the
 /// [`current_thread`] inline asm takes it as a `const` operand.
-#[cfg_attr(
-    test,
-    expect(
-        dead_code,
-        reason = "read only by `current_thread`, which the host test build does not compile"
-    )
-)]
 pub const PERCPU_CURRENT_OFFSET: usize = core::mem::offset_of!(PerCpuData, current);
 /// Byte offset of `PerCpuData::diag`, GS- or `tp`-relative: the
 /// `sched::this_cpu_diag` inline asm takes it as a `const` operand.
@@ -511,8 +489,7 @@ impl PerCpuData
 /// read exclusively by that CPU during runtime. No concurrent mutable
 /// access occurs after the entry is published (sequenced by the AP
 /// synchronization barrier in SMP startup).
-#[cfg(not(test))]
-static PER_CPU_PTR: AtomicPtr<PerCpuData> = AtomicPtr::new(core::ptr::null_mut());
+static PER_CPU_PTR: Booted<AtomicPtr<PerCpuData>> = booted(AtomicPtr::new(core::ptr::null_mut()));
 
 /// The per-CPU data slab: one [`PerCpuData`] per CPU.
 const PER_CPU_SLAB: crate::sched::PerCpuSlab =
@@ -531,7 +508,8 @@ const _: () = assert!(
 );
 
 /// Allocate the per-CPU [`PerCpuData`], APIC-ID and TLB-shootdown request
-/// slabs, each sized to `cpu_count`, and publish their base pointers. Called from
+/// slabs and the online set, each sized to `cpu_count`, and publish their base
+/// pointers. Called from
 /// `sched::init_per_cpu_storage` (Phase 4), before [`init_bsp`] /
 /// [`init_apic_ids`] and before any SMP startup, with `schedulers` and
 /// `diags` the published bases of the `cpu_count`-entry scheduler and
@@ -558,14 +536,40 @@ pub fn init_storage(
     );
 
     let pc_ptr = crate::sched::alloc_per_cpu_slab::<PerCpuData>(PER_CPU_SLAB, cpu_count, allocator);
-    // Initialise each entry in place. PerCpuData::new() is all-zero (matching
-    // the slab's zero-fill); the explicit write documents the contract and
-    // mirrors the scheduler slab.
+    // SAFETY: the slab covers cpu_count entries, and nothing else reaches it
+    // before PER_CPU_PTR publishes it below; the scheduler slab covers
+    // cpu_count initialised entries, and neither is ever freed.
+    unsafe { init_entries(pc_ptr, cpu_count, schedulers, diags) };
+    PER_CPU_PTR.store(pc_ptr, Ordering::Release);
+
+    let id_ptr = crate::sched::alloc_per_cpu_slab::<u32>(CPU_APIC_IDS_SLAB, cpu_count, allocator);
+    CPU_APIC_IDS_PTR.store(id_ptr, Ordering::Release);
+
+    crate::mm::tlb_shootdown::init_storage(cpu_count, allocator);
+    crate::cpu_online::init_storage(allocator);
+}
+
+/// Initialise the `cpu_count` entries at `entries` in place, each linked to
+/// entry `cpu` of `schedulers` and `diags`.
+///
+/// `PerCpuData::new()` is all-zero, as the slab's fill is; the explicit write
+/// states the contract.
+///
+/// # Safety
+/// `entries` covers `cpu_count` entries that nothing else reaches yet;
+/// `schedulers` covers as many initialised schedulers. Neither is ever freed.
+unsafe fn init_entries(
+    entries: *mut PerCpuData,
+    cpu_count: usize,
+    schedulers: *const PerCpuScheduler,
+    diags: *const CpuDiag,
+)
+{
     for cpu in 0..cpu_count
     {
         // SAFETY: cpu < cpu_count and the slab covers cpu_count PerCpuData
         // entries, so the offset stays inside it.
-        let slot = unsafe { pc_ptr.add(cpu) };
+        let slot = unsafe { entries.add(cpu) };
         let mut entry = PerCpuData::new();
         // The addresses of scheduler and diagnostic entry `cpu`; wrapping_add
         // computes them without a dereference, and each slab covers cpu_count
@@ -574,7 +578,7 @@ pub fn init_storage(
         entry.diag = diags.wrapping_add(cpu);
         entry.this = slot;
         // SAFETY: `slot` is an entry of the slab, which nothing else reaches
-        // before PER_CPU_PTR publishes it below.
+        // yet (contract).
         unsafe { core::ptr::write(slot, entry) };
         // SAFETY: `slot` was written above, and the slab is never freed.
         let word: &'static AtomicU32 = unsafe { &(*slot).return_work };
@@ -583,18 +587,46 @@ pub fn init_storage(
         let sched = unsafe { &*schedulers.wrapping_add(cpu) };
         sched.set_return_work(word);
     }
-    PER_CPU_PTR.store(pc_ptr, Ordering::Release);
+}
 
-    let id_ptr = crate::sched::alloc_per_cpu_slab::<u32>(CPU_APIC_IDS_SLAB, cpu_count, allocator);
-    CPU_APIC_IDS_PTR.store(id_ptr, Ordering::Release);
-
-    crate::mm::tlb_shootdown::init_storage(cpu_count, allocator);
+/// The per-CPU data of a host test's machine of `cpu_count` CPUs: what
+/// [`init_storage`], [`init_bsp`] and [`init_ap`] leave behind.
+#[cfg(test)]
+pub fn init_host(cpu_count: u32, schedulers: *const PerCpuScheduler)
+{
+    use crate::host::slab;
+    let count = cpu_count as usize;
+    let old = PER_CPU_PTR.load(Ordering::Acquire);
+    // SAFETY: `old` is null or the entries of the world's last run.
+    let diags = unsafe { old.as_ref() }.map_or(core::ptr::null(), |entry| entry.diag);
+    // SAFETY: every field of a CpuDiag is an atomic, of which zero is a value.
+    let diags = slab(diags.cast_mut(), count, || unsafe {
+        core::mem::zeroed::<CpuDiag>()
+    });
+    let entries = slab(old, count, PerCpuData::new);
+    // SAFETY: the entries were just made, and the caller's slabs are leaked.
+    unsafe { init_entries(entries, count, schedulers, diags) };
+    PER_CPU_PTR.store(entries, Ordering::Release);
+    let mut ids = 0..cpu_count;
+    CPU_APIC_IDS_PTR.store(
+        slab(CPU_APIC_IDS_PTR.load(Ordering::Acquire), count, || {
+            ids.next().unwrap_or_default()
+        }),
+        Ordering::Release,
+    );
+    for cpu in 0..cpu_count
+    {
+        let entry = per_cpu_ptr(cpu as usize);
+        // SAFETY: the entry is this world's, and no CPU of it runs yet.
+        unsafe { (*entry).cpu_id = cpu };
+        // SAFETY: as above.
+        unsafe { (*entry).recv_parked.bind(cpu) };
+    }
 }
 
 /// Pointer to CPU `cpu`'s [`PerCpuData`]. Caller guarantees `cpu < CPU_COUNT`
 /// and that [`init_storage`] has run. Used internally and by AP GDT setup,
 /// which must write `tss_ptr` before GS-base is reinstalled.
-#[cfg(not(test))]
 #[inline]
 pub fn per_cpu_ptr(cpu: usize) -> *mut PerCpuData
 {
@@ -639,13 +671,16 @@ pub unsafe fn init_bsp()
 /// Initialise per-CPU state for an AP (logical CPU `cpu_id`) and install the
 /// architecture-specific access register.
 ///
-/// Called from `kernel_entry_ap` during SMP startup.
+/// Called from `kernel_entry_ap` at every start of the AP. The entry keeps what
+/// it held at the CPU's stop (`cpu_stop`) but for the owner of its FPU and
+/// vector registers, whose contents the stop lost: the thread it named was
+/// saved at its switch-out and loads its area again wherever it runs next.
 ///
 /// # Safety
 /// Must execute at ring 0 / S-mode on the AP being initialised.
 /// `cpu_id` must be < `CPU_COUNT` (the slab holds `CPU_COUNT` entries and the
 /// body does not check the bound), and `per_cpu_ptr(cpu_id)`'s entry
-/// must not yet be in use.
+/// must not yet be in use by the CPU.
 #[cfg(not(test))]
 pub unsafe fn init_ap(cpu_id: u32)
 {
@@ -657,6 +692,8 @@ pub unsafe fn init_ap(cpu_id: u32)
     }
     // SAFETY: as for `cpu_id`.
     unsafe { (*ptr).recv_parked.bind(cpu_id) };
+    // SAFETY: as for `cpu_id`; another CPU only reads the word.
+    unsafe { &(*ptr).fpu_owner }.store(core::ptr::null_mut(), Ordering::Relaxed);
     // SAFETY: ptr is valid; arch init sets GS-base / tp to this address.
     unsafe {
         crate::arch::current::cpu::install_percpu(ptr as u64);
@@ -721,7 +758,6 @@ pub unsafe fn set_guard_epoch_flushed(epoch: u64)
 /// preventing context switches. Must be balanced with [`preempt_enable`].
 ///
 /// Safe to call with interrupts disabled (the common case — syscall context).
-#[cfg(not(test))]
 #[inline]
 pub fn preempt_disable()
 {
@@ -743,7 +779,6 @@ pub fn preempt_disable()
 /// Decrement the preemption-disable depth on the current CPU.
 ///
 /// Must be paired with a prior [`preempt_disable`] call.
-#[cfg(not(test))]
 #[inline]
 pub fn preempt_enable()
 {
@@ -774,7 +809,6 @@ pub fn preempt_enable()
 /// which follows [`init_storage`]'s write of the field. The entry stays this
 /// CPU's only while the caller cannot migrate (interrupts or preemption
 /// disabled, or the idle thread).
-#[cfg(not(test))]
 #[inline]
 pub unsafe fn this_cpu() -> *mut PerCpuData
 {
@@ -791,7 +825,6 @@ pub unsafe fn this_cpu() -> *mut PerCpuData
 ///
 /// # Safety
 /// As [`this_cpu`].
-#[cfg(not(test))]
 #[inline]
 pub unsafe fn current_thread() -> *mut ThreadControlBlock
 {
@@ -809,7 +842,6 @@ pub unsafe fn current_thread() -> *mut ThreadControlBlock
 ///
 /// # Safety
 /// As [`this_cpu`], with interrupts disabled.
-#[cfg(not(test))]
 #[inline]
 pub unsafe fn set_current_thread(tcb: *mut ThreadControlBlock)
 {
@@ -832,7 +864,6 @@ pub unsafe fn set_current_thread(tcb: *mut ThreadControlBlock)
 /// # Safety
 /// `cpu < CPU_COUNT`, [`init_storage`] has run, and `tcb` is the thread
 /// CPU `cpu` runs until its first dispatch, its idle thread.
-#[cfg(not(test))]
 pub unsafe fn init_current_thread(cpu: usize, tcb: *mut ThreadControlBlock)
 {
     let entry = per_cpu_ptr(cpu);
@@ -848,7 +879,6 @@ pub unsafe fn init_current_thread(cpu: usize, tcb: *mut ThreadControlBlock)
 /// # Safety
 /// This CPU's per-CPU pointer is installed ([`init_bsp`] or [`init_ap`]),
 /// which follows [`init_storage`]'s write of the field.
-#[cfg(not(test))]
 #[inline]
 pub unsafe fn current_scheduler() -> &'static PerCpuScheduler
 {
@@ -870,7 +900,6 @@ pub unsafe fn current_scheduler() -> &'static PerCpuScheduler
 ///
 /// # Safety
 /// As [`this_cpu`].
-#[cfg(not(test))]
 #[inline]
 pub unsafe fn return_work_pending() -> u32
 {
@@ -886,7 +915,6 @@ pub unsafe fn return_work_pending() -> u32
 ///
 /// # Safety
 /// As [`this_cpu`], at a return to user mode with interrupts disabled.
-#[cfg(not(test))]
 #[inline]
 pub unsafe fn take_return_work(mask: u32) -> u32
 {
@@ -904,7 +932,6 @@ pub unsafe fn take_return_work(mask: u32) -> u32
 ///
 /// # Safety
 /// As [`this_cpu`].
-#[cfg(not(test))]
 #[inline]
 pub unsafe fn post_return_work(bits: u32)
 {
@@ -914,17 +941,12 @@ pub unsafe fn post_return_work(bits: u32)
     unsafe { (*this).return_work.fetch_or(bits, Ordering::Release) };
 }
 
-/// Test stub: the host build has no per-CPU entry.
-#[cfg(test)]
-pub unsafe fn post_return_work(_bits: u32) {}
-
 /// Set `bits` in CPU `cpu`'s [`PerCpuData::return_work`], after the caller
 /// made the work they announce visible: a producer that knows the CPU whose
 /// return owes the work, which may be another CPU.
 ///
 /// # Safety
 /// `cpu < CPU_COUNT` and [`init_storage`] has run.
-#[cfg(not(test))]
 pub unsafe fn post_return_work_to(cpu: usize, bits: u32)
 {
     // SAFETY: as for this function (contract).
@@ -936,7 +958,6 @@ pub unsafe fn post_return_work_to(cpu: usize, bits: u32)
 ///
 /// # Safety
 /// `cpu < CPU_COUNT` and [`init_storage`] has run.
-#[cfg(not(test))]
 pub unsafe fn return_work_of(cpu: usize) -> &'static AtomicU32
 {
     let entry = per_cpu_ptr(cpu);
@@ -950,7 +971,6 @@ pub unsafe fn return_work_of(cpu: usize) -> &'static AtomicU32
 /// # Safety
 /// As [`this_cpu`]; the table stays this CPU's only while the caller cannot
 /// migrate, as an endpoint's lock held with interrupts off ensures.
-#[cfg(not(test))]
 pub unsafe fn this_cpu_recv_parked() -> &'static crate::ipc::recv_park::RecvParkTable
 {
     // SAFETY: the per-CPU pointer is installed (caller contract).
@@ -965,7 +985,6 @@ pub unsafe fn this_cpu_recv_parked() -> &'static crate::ipc::recv_park::RecvPark
 ///
 /// # Safety
 /// `cpu < CPU_COUNT` and [`init_storage`] has run.
-#[cfg(not(test))]
 pub unsafe fn recv_parked_of(cpu: usize) -> &'static crate::ipc::recv_park::RecvParkTable
 {
     let entry = per_cpu_ptr(cpu);
@@ -976,7 +995,6 @@ pub unsafe fn recv_parked_of(cpu: usize) -> &'static crate::ipc::recv_park::Recv
 }
 
 /// Returns `true` if preemption is disabled on the current CPU.
-#[cfg(not(test))]
 #[inline]
 pub fn preemption_disabled() -> bool
 {

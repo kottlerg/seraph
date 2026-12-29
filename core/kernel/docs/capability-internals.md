@@ -312,7 +312,7 @@ input is the index or span, whose value the branch does not fix.
 | `syscall::pin_checked` (`pin_slot`, `lookup_cap`, `lookup_receiver`) | handle | the handler's typed accesses of a slot's object | occupancy, generation, type, and the rights the lookup requires are computed as values from a copy of the header word the lookup entered on, hidden ahead of the read-section entry's own branch, and folded into the object through `mask_if` ahead of the branches that refuse them: on a path past a failed check, the object is null |
 | `prevalidate_sender_caps` | the handle of a capability to send | the object's reference count | occupancy and generation are computed as a value from the header word the read-section entry hid and returned, and folded into the object (`CapabilitySlot::object_for`); past a failed check, the object is null |
 | the lookups under `DERIVATION_LOCK` that work on the slot itself: `check_transfer_ref_limits`, `move_cap`, `sys_cap_delete`, `sys_cap_revoke`, and the tail of `sys_memory_merge` | the handle of a capability to move, delete, revoke or merge | the slot's object, again when the path frees the slot, and the objects of the slot's descendants, freed by a revoke | in the hold (each hold of a revoke), occupancy and generation are computed as a value ahead of the branch that refuses the handle, and folded into the slot's index and its address (`CSpace::live_slot`), by which alone the rest of the path names the slot; past a failed check they are index 0 and an empty slot, which hold no object and no child |
-| `sys_cap_info`, `wait_set_source`, the `sys_wait_set_add` and `sys_wait_set_remove` source dispatch, `object_for_new_slot` | the slot's tag | a cast to the wrong object or state type | each tag arm casts the pointer selected by its own tag against the hidden tag (`PinnedCap::object_of`, `PinnedCap::tag_mask`, or `object_for_new_slot`'s `hidden_tag`) |
+| `sys_cap_info`, `wait_set_source`, `object_for_new_slot` | the slot's tag | a cast to the wrong object or state type | each tag arm casts the pointer selected by its own tag against the hidden tag (`PinnedCap::object_of`, `PinnedCap::tag_mask`, or `object_for_new_slot`'s `hidden_tag`) |
 | `sys_wait_set_add` member right | the source's rights | the source's state, locked and written | the member right's mask (`PinnedCap::rights_mask`) selects the source pointer; past a failed test it is null |
 | `sys_mem_map` and `sys_mem_protect` Write and Execute | the protection requested against the Memory cap's rights | the page-table walk of the map or protect loop | the requested rights' mask (`PinnedCap::rights_mask`) selects the address-space object the loop walks; past a failed test it is null |
 | `sys_cap_info`, `CAP_INFO_MEMORY_PHYS_BASE` | the queried cap's rights, or the credential handle | the Memory object's `base`, read from a cap held without `PHYS` | the queried cap's `PHYS` mask (`PinnedCap::rights_mask`), or the credential's resolution, whose lookup folds `PHYS` into its object, selects the queried object; past a failed test it is null |
@@ -321,7 +321,7 @@ input is the index or span, whose value the branch does not fix.
 | every copy of user memory (`uaccess`, `copy_caller_memory`, `copy_user_bytes`, `pin_source_frames`) | buffer address and length | the copy's loads and stores of kernel-half addresses, or its software walk into the kernel half of the root | the copy takes a `UserSpan`, which `UserSpan::new` clamps to `user_va_top` as `mask_span_u64` does, and a part of a span is clamped to the span the same way; a failed bound gives the empty span at 0, so the copy reaches no kernel-half address |
 | `sys_aspace_harvest` | virtual range and page count | the page-table walk of the harvest's read and clear into the kernel half of the root, and the bitmap stores past the 512-byte kernel-stack bitmap | `mm::user_page_range` clamps the range as for `sys_mem_map`, and the walk takes its page count from the clamped range, masked below `MAX_HARVEST_PAGES + 1` through `mask_index`; a failed bound walks the empty range |
 | `sys_memory_write` source | virtual range | the source walk's translations of kernel-half addresses through the caller's page tables, and the direct-map loads of the frames they name | `mm::user_page_range` clamps the range as for `sys_mem_map`, and each batch walks a part of the clamped range (`UserSpan::part`), clamped to it the same way; a failed bound walks nothing |
-| `sys_thread_list_pages` | start address and run count | the software walk of `scan_user_leaves` into the kernel half of the target's root, and the run stores past the scratch buffer | the span from the start to `user_va_top` is clamped through `mask_span_u64`, and the run count is masked below `MAX_PAGE_RUNS + 1` through `mask_index_u64` before the runs are staged; a failed bound walks the empty span at 0 |
+| `sys_thread_list_pages` | start address and run count | the software walk of `UserTables::scan` into the kernel half of the target's root, and the run stores past the scratch buffer | the span from the start to `user_va_top` is clamped through `mask_span_u64`, and the run count is masked below `MAX_PAGE_RUNS + 1` through `mask_index_u64` before the runs are staged; a failed bound walks the empty span at 0 |
 | `sys_thread_read_regs` | image offset and length | the save-area loads past the area, and the copy's stores past the scratch buffer | the length is masked below `MAX_THREAD_MEM_COPY + 1` through `mask_index`, and `image_window` clamps each part of the span to the frame and the area through `mask_span_u64`; a failed bound gives the empty copy |
 | `sys_entropy_contribute` | copy length | the copy's stores of caller-chosen bytes past the 256-byte kernel-stack stage | the length is masked below `MAX_ENTROPY_CONTRIBUTE_LEN + 1` through `mask_index` before its span is made; a failed bound gives the empty copy |
 | `sys_thread_set_affinity` | CPU index | the per-CPU scheduler entries `migrate_ready_thread` locks and links on | `set_affinity_locked` masks the CPU against `CPU_COUNT` through `mask_index`; a failed bound selects CPU 0 |
@@ -1026,7 +1026,7 @@ CSpace        INSERT=0 DELETE=1 DERIVE=2 REVOKE=3
 WaitSet       MODIFY=0 WAIT=1
 IoPort        USE=0
 SchedControl  (no rights bits: presence + [min, max] band is the authority)
-SbiControl    RESET=0 BASE=3 (bits 1, 2, 4 and 5 reserved)
+SbiControl    RESET=0 SUSPEND=1 BASE=3 (bits 2, 4 and 5 reserved)
 EntropyControl CONTRIBUTE=0
 KernelLog     READ=0
 PmuControl    CONFIGURE=0
@@ -1716,7 +1716,7 @@ the stops' cancellations, like a dying thread's own drain, reach the IPC source 
 parked on only through its binding, re-read under the thread's `sched_lock`, which proves the source
 not yet freed (see
 [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol) §
-`dealloc_object(Thread)` Drain Protocol, step 11). A waker that claimed the thread holds the source
+`dealloc_object(Thread)` Drain Protocol, step 10). A waker that claimed the thread holds the source
 live until its wake nulls the binding: device IRQ delivery through the reference its binding holds
 on the Notification, which a change gives up only after waiting out the CPU's delivery gate
 (`irq::DeliveryGate`), fault delivery through the reference it pins on the handler endpoint, and the
@@ -2069,9 +2069,8 @@ tree write lock is sufficient to prevent concurrent modification.
 
 ## Initial CSpace Population
 
-Phases 7, 8, and 9 of initialization, per [initialization.md](initialization.md)
-([§ Phase 7](initialization.md#phase-7-capability-system),
-[§ Phase 8](initialization.md#phase-8-scheduler-and-smp-bringup),
+Phases 7 and 9 of initialization, per [initialization.md](initialization.md)
+([§ Phase 7](initialization.md#phase-7-capability-system) and
 [§ Phase 9](initialization.md#phase-9-init-creation-and-scheduler-entry)), populate the
 root CSpace, which becomes init's CSpace. Slots are assigned sequentially from slot 1 in
 the order below; the counts in each group depend on the platform, so init must not assume
@@ -2092,19 +2091,18 @@ specific slot numbers.
 | 8 | 7 | One KernelLog capability carrying Read |
 | 9 | 7 | One PmuControl capability carrying Configure |
 | 10 | 7 | Memory capabilities for boot module images (raw ELF for procmgr, devmgr, etc.) |
-| 11 | 7 | Reclaimable Memory capabilities for bootloader scratch pages (`BootInfo`, descriptor arrays, MMIO aperture array, reclaim-array page, CPU-id pages, NUMA pages, transient page-table frames) and the bundle's non-module pages (header + entry table + pad, init ELF source body, inter-module and trailing slack — module bodies are excluded, covered by the boot-module Memory caps above) — one cap per `BootInfo.reclaim_ranges` entry not flagged `RECLAIM_FLAG_LATE` |
-| 12 | 8 | Late-reclaim Memory capabilities (one per `BootInfo.reclaim_ranges` entry flagged `RECLAIM_FLAG_LATE`: the AP trampoline page) |
-| 13 | 9 | Init's own address space capability |
-| 14 | 9 | Reclaimable Memory capabilities for init's ELF segments |
-| 15 | 9 | Reclaimable Memory capabilities for the `InitInfo` pages |
-| 16 | 9 | Reclaimable Memory capabilities for init's stack pages |
-| 17 | 9 | Init's own thread capability |
-| 18 | 9 | Init's own CSpace capability |
+| 11 | 7 | Reclaimable Memory capabilities for bootloader scratch pages (`BootInfo`, descriptor arrays, MMIO aperture array, reclaim-array page, CPU-id pages, NUMA pages, transient page-table frames) and the bundle's non-module pages (header + entry table + pad, init ELF source body, inter-module and trailing slack — module bodies are excluded, covered by the boot-module Memory caps above) — one cap per `BootInfo.reclaim_ranges` entry |
+| 12 | 9 | Init's own address space capability |
+| 13 | 9 | Reclaimable Memory capabilities for init's ELF segments |
+| 14 | 9 | Reclaimable Memory capabilities for the `InitInfo` pages |
+| 15 | 9 | Reclaimable Memory capabilities for init's stack pages |
+| 16 | 9 | Init's own thread capability |
+| 17 | 9 | Init's own CSpace capability |
 
 The kernel passes the slot numbers to init in the `InitInfo` block it maps into
 init's address space (its VA is init's first argument; see
 [abi/init-protocol/README.md](../../../abi/init-protocol/README.md)). The `CapDescriptor` array
-lists each Phase 7 and Phase 8 slot with its type; header fields name the single
+lists each Phase 7 slot with its type; header fields name the single
 caps and the base and count of several groups, including every Phase 9 group.
 
 The root CSpace is created with one reference, the kernel's hold on it while Phases 7 to 9

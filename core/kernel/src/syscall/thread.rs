@@ -110,7 +110,6 @@ pub fn sys_thread_start(tf: UserFrame) -> Result<u64, SyscallError>
 ///
 /// # Safety
 /// `tcb` must be a valid TCB whose `sched_lock` the caller holds.
-#[cfg(not(test))]
 unsafe fn clear_park_binding(tcb: *mut crate::sched::thread::ThreadControlBlock)
 {
     #[expect(
@@ -164,7 +163,6 @@ unsafe fn clear_park_binding(tcb: *mut crate::sched::thread::ThreadControlBlock)
 /// hold any IPC source lock or sleep-list lock either. The caller MAY hold
 /// a registry list lock (ordered before every lock taken here; the
 /// object-teardown walk does), which keeps `tcb` from being freed meanwhile.
-#[cfg(not(test))]
 pub(crate) unsafe fn cancel_ipc_block(tcb: *mut crate::sched::thread::ThreadControlBlock)
 {
     // SAFETY: this fn's contract is cancel_park's.
@@ -186,7 +184,6 @@ pub(crate) unsafe fn cancel_ipc_block(tcb: *mut crate::sched::thread::ThreadCont
 ///
 /// # Safety
 /// As for [`cancel_ipc_block`].
-#[cfg(not(test))]
 pub(crate) unsafe fn cancel_for_upcall(tcb: *mut crate::sched::thread::ThreadControlBlock) -> bool
 {
     // SAFETY: this fn's contract is cancel_park's.
@@ -225,7 +222,6 @@ pub(crate) unsafe fn cancel_for_upcall(tcb: *mut crate::sched::thread::ThreadCon
 /// # Safety
 /// As for [`cancel_ipc_block`]; `tcb` is kept allocated by the expiry pin
 /// the timer's pop took on it (`ThreadControlBlock::expiry_pins`).
-#[cfg(not(test))]
 pub(crate) unsafe fn cancel_for_timeout(
     tcb: *mut crate::sched::thread::ThreadControlBlock,
     popped: crate::sched::thread::IpcThreadState,
@@ -269,7 +265,6 @@ pub(crate) unsafe fn cancel_for_timeout(
 ///
 /// # Safety
 /// `tcb` must be a valid TCB whose `sched_lock` the caller holds.
-#[cfg(not(test))]
 unsafe fn timeout_may_cancel(
     tcb: *mut crate::sched::thread::ThreadControlBlock,
     (live, live_seq): (crate::sched::thread::IpcThreadState, u32),
@@ -288,7 +283,6 @@ unsafe fn timeout_may_cancel(
 
 /// How the timer's expiry of a timed park reaches the park's source lock
 /// ([`cancel_for_timeout`]).
-#[cfg(not(test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExpiryLock
 {
@@ -305,7 +299,6 @@ pub(crate) enum ExpiryLock
 }
 
 /// How a cancel through [`cancel_park`] ended.
-#[cfg(not(test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CancelOutcome
 {
@@ -322,7 +315,6 @@ pub(crate) enum CancelOutcome
 }
 
 /// Who cancels a park through [`cancel_park`].
-#[cfg(not(test))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CancelMode
 {
@@ -347,7 +339,6 @@ enum CancelMode
     },
 }
 
-#[cfg(not(test))]
 impl CancelMode
 {
     /// The disposition a won claim stamps on a non-fault park.
@@ -375,7 +366,6 @@ impl CancelMode
 ///
 /// # Safety
 /// `tcb` must be a valid TCB whose `sched_lock` the caller holds.
-#[cfg(not(test))]
 pub(crate) unsafe fn upcall_may_cancel(
     tcb: *mut crate::sched::thread::ThreadControlBlock,
     ipc: crate::sched::thread::IpcThreadState,
@@ -414,7 +404,6 @@ pub(crate) unsafe fn upcall_may_cancel(
 /// # Safety
 /// `tcb` must be a valid TCB whose `sched_lock` the caller holds, inside the
 /// hold of a claim it just won.
-#[cfg(not(test))]
 unsafe fn keep_wake(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: CancelMode) -> bool
 {
     let keep = mode != CancelMode::Exit;
@@ -443,16 +432,11 @@ unsafe fn keep_wake(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: Ca
     reason = "flat dispatch over every `IpcThreadState` variant; splitting adds no clarity (each \
               arm is independent and short)"
 )]
-#[cfg(not(test))]
 unsafe fn cancel_park(
     tcb: *mut crate::sched::thread::ThreadControlBlock,
     mode: CancelMode,
 ) -> CancelOutcome
 {
-    use crate::ipc::endpoint::EndpointState;
-    use crate::ipc::event_queue::EventQueueState;
-    use crate::ipc::notification::NotificationState;
-    use crate::ipc::wait_set::WaitSetState;
     use crate::sched::thread::IpcThreadState;
 
     // Snapshot (state, ipc_state, blocked_on_object, park_seq) under the
@@ -579,7 +563,11 @@ unsafe fn cancel_park(
     // can pass its re-read once the source no longer queues the thread.
     match ipc_state
     {
-        IpcThreadState::BlockedOnSend =>
+        IpcThreadState::BlockedOnSend
+        | IpcThreadState::BlockedOnRecv
+        | IpcThreadState::BlockedOnNotification
+        | IpcThreadState::BlockedOnEventQueue
+        | IpcThreadState::BlockedOnWaitSet =>
         {
             // SAFETY: tcb is valid and no lock is held (contract).
             let held = unsafe {
@@ -587,46 +575,35 @@ unsafe fn cancel_park(
             };
             if let Some(held) = held
             {
-                #[expect(
-                    clippy::cast_ptr_alignment,
-                    reason = "blocked_on_object stores type-erased pointer; original allocation \
-                              guarantees alignment"
-                )]
-                let ep = blocked_on.cast::<EndpointState>();
-                // SAFETY: `held` holds ep.lock on the live endpoint the binding
-                // names, which serialises its send queue.
-                let send = unsafe { &mut (*ep).send };
-                // SAFETY: `held` holds ep.lock, the queue's owning lock; tcb
-                // is valid.
-                let unlinked = unsafe { send.remove(tcb) };
-                // Republish send-queue level after the unlink (#285-adjacent).
-                // SAFETY: the endpoint the binding names is live while `held`
-                // holds its lock.
-                let endpoint = unsafe { &*ep };
-                // SAFETY: `held` holds ep.lock.
-                unsafe { endpoint.refresh_send_ready() };
-                // Claim = the send-queue unlink under ep.lock (recv
-                // dequeues under the same lock, so winning it makes this
-                // the episode's sole depositor). A fault sender (queued
-                // for delivery) whose fault this cancel claimed takes the
-                // redeliver outcome, which closes the episode: only a teardown
-                // cancels a fault park (none is timed, and an upcall cancels
-                // none), and a torn-down thread never reads the outcome.
-                // `in_fault_delivery` is read only behind
-                // the won unlink, the claim that orders it after the
-                // faulter's own write. A lost unlink hands the
-                // episode to a racing receive's rebind chain (a
-                // handler reply, or its teardown, which owns the
-                // disposition; a REDELIVER stored here would overwrite a
-                // handler's RESUME), the endpoint's dealloc drain, or a
-                // concurrent cancel that already claimed it, or the
-                // thread's own dealloc_object(Thread) unlinked it as it
-                // dies; the retry pass cancels a rebound park.
+                // Claim = the unlink under the source's lock, under which
+                // every waker claims too (a call that takes a receiver from a
+                // parked-receiver slot claims the slot's record, as this
+                // unlink does), so winning it makes this the episode's sole
+                // depositor. A lost one means a waker's deposit stands and the
+                // resume delivers it (fail-open), or the source's dealloc
+                // drain or a concurrent cancel already claimed the park and
+                // stamped it, or the thread's own dealloc_object(Thread)
+                // unlinked it as it dies. A send park's loser may also have
+                // lost to a receive that bound the caller: the episode is then
+                // its reply's, and the retry pass cancels the rebound park.
+                // SAFETY: tcb is valid, and `held` holds the lock of the
+                // live source the binding names.
+                let unlinked = unsafe { crate::ipc::unlink_waiter(tcb, ipc_state, blocked_on) };
                 if unlinked
                 {
+                    // A fault sender (queued for delivery) whose fault this
+                    // cancel claimed takes the redeliver outcome, which closes
+                    // the episode: only a teardown cancels a fault park (none
+                    // is timed, and an upcall cancels none), and a torn-down
+                    // thread never reads the outcome. `in_fault_delivery` is
+                    // read only behind the won unlink, the claim that orders
+                    // it after the faulter's own write: a REDELIVER stored by
+                    // a cancel that lost would overwrite a handler's RESUME.
                     // SAFETY: tcb is valid, and the won unlink is the claim
                     // that orders this read after the faulter's write.
-                    if unsafe { (*tcb).in_fault_delivery }
+                    let faulting = ipc_state == IpcThreadState::BlockedOnSend
+                        && unsafe { (*tcb).in_fault_delivery };
+                    if faulting
                     {
                         // SAFETY: tcb is valid; fault_outcome is atomic, and
                         // the won unlink makes this the episode's sole
@@ -637,75 +614,24 @@ unsafe fn cancel_park(
                                 core::sync::atomic::Ordering::Release,
                             );
                         }
-                        // SAFETY: tcb is valid, and the won unlink under
-                        // ep.lock is this cancel's exclusive claim.
+                        // SAFETY: tcb is valid, and the won unlink is this
+                        // cancel's exclusive claim.
                         unsafe { crate::sched::thread::stamp_deposit_episode(tcb) };
                     }
                     else
                     {
-                        // A timed call's entry ends with its episode.
+                        // A timed wait's entry goes with the waiter, under the
+                        // source's lock, as at every waiter claim.
                         // SAFETY: tcb is valid, its park was just claimed by
-                        // the unlink under ep.lock and not yet woken; no
-                        // sleep-list lock is held.
+                        // the unlink and not yet woken; a sleep-list lock is a
+                        // leaf under both held locks and is not held.
                         unsafe { crate::ipc::cancel_timed_entry(tcb) };
-                        // SAFETY: tcb is valid, and the won unlink under
-                        // ep.lock is this cancel's exclusive claim.
+                        // SAFETY: tcb is valid, and the won unlink is this
+                        // cancel's exclusive claim.
                         unsafe {
                             crate::sched::thread::stamp_park_deposit(tcb, mode.disposition());
                         }
                     }
-                    // SAFETY: tcb is valid and `held` holds its sched_lock.
-                    unsafe { clear_park_binding(tcb) };
-                    // SAFETY: tcb is valid and `held` holds its sched_lock,
-                    // inside the hold of the claim just won.
-                    claimed = unsafe { keep_wake(tcb, mode) };
-                }
-                // SAFETY: `held` came from lock_bound_source and both its
-                // locks are still held.
-                unsafe { held.unlock() };
-            }
-        }
-
-        IpcThreadState::BlockedOnRecv =>
-        {
-            // SAFETY: tcb is valid and no lock is held (contract).
-            let held = unsafe {
-                lock_park_source(tcb, (ipc_state, blocked_on, park_seq), mode, &mut contended)
-            };
-            if let Some(held) = held
-            {
-                #[expect(
-                    clippy::cast_ptr_alignment,
-                    reason = "blocked_on_object stores type-erased pointer; original allocation \
-                              guarantees alignment"
-                )]
-                let ep = blocked_on.cast::<EndpointState>();
-                // SAFETY: `held` holds ep.lock on the live endpoint the binding
-                // names, which serialises its recv queue.
-                let recv = unsafe { &mut (*ep).recv };
-                // Claim = the receive's removal under ep.lock: the recv-queue
-                // unlink, or the claim of its parked-receiver slot's record,
-                // which every claimant of the receive (a call, with or without
-                // the lock) also makes, so winning it makes this the episode's
-                // sole depositor. A lost claim means a caller already claimed
-                // the receive, whose delivery stands and the resume publishes
-                // (fail-open), or the endpoint's
-                // dealloc drain or a concurrent cancel already claimed the
-                // park, or the thread's own dealloc_object(Thread) unlinked
-                // it as it dies.
-                // SAFETY: `held` holds ep.lock, the queue's owning lock; tcb
-                // is valid.
-                let unlinked = unsafe { recv.remove(tcb) };
-                if unlinked
-                {
-                    // A timed receive's entry goes with the waiter.
-                    // SAFETY: tcb is valid, its park was just claimed by the
-                    // unlink under ep.lock and not yet woken; no sleep-list
-                    // lock is held.
-                    unsafe { crate::ipc::cancel_timed_entry(tcb) };
-                    // SAFETY: tcb is valid, and the won unlink under ep.lock is
-                    // this cancel's exclusive claim.
-                    unsafe { crate::sched::thread::stamp_park_deposit(tcb, mode.disposition()) };
                     // SAFETY: tcb is valid and `held` holds its sched_lock.
                     unsafe { clear_park_binding(tcb) };
                     // SAFETY: tcb is valid and `held` holds its sched_lock,
@@ -887,158 +813,6 @@ unsafe fn cancel_park(
             }
         }
 
-        IpcThreadState::BlockedOnNotification =>
-        {
-            // SAFETY: tcb is valid and no lock is held (contract).
-            let held = unsafe {
-                lock_park_source(tcb, (ipc_state, blocked_on, park_seq), mode, &mut contended)
-            };
-            if let Some(held) = held
-            {
-                #[expect(
-                    clippy::cast_ptr_alignment,
-                    reason = "blocked_on_object stores type-erased pointer; original allocation \
-                              guarantees alignment"
-                )]
-                let sig = blocked_on.cast::<NotificationState>();
-                // SAFETY: `held` holds sig.lock on the live notification the
-                // binding names, which serialises its waiter queue.
-                let waiters = unsafe { &mut (*sig).waiters };
-                // Claim = the removal from the waiter queue under sig.lock
-                // (every genuine waker claims under the same lock). A lost
-                // race means the waker's deposit stands and the resume
-                // delivers it (fail-open), or a concurrent cancel already
-                // claimed and stamped it, or the thread's own
-                // dealloc_object(Thread) unlinked it as it dies.
-                // SAFETY: tcb is valid and `held` holds sig.lock, the queue's
-                // owning lock.
-                let removed = unsafe { waiters.remove(tcb) };
-                if removed
-                {
-                    // Re-derive the observer flag like every other
-                    // waiter-removal site; leaving it set would pin all
-                    // future sends onto the slow path.
-                    // SAFETY: `held` holds sig.lock on the live notification.
-                    unsafe { (*sig).refresh_observer() };
-                    // A timed wait's entry goes with the waiter, under
-                    // sig.lock, as at every waiter claim.
-                    // SAFETY: tcb is valid, its park was just claimed by the
-                    // removal under sig.lock and not yet woken;
-                    // a sleep-list lock is a leaf under both held locks and is
-                    // not held.
-                    unsafe { crate::ipc::cancel_timed_entry(tcb) };
-                    // SAFETY: tcb is valid, and the won removal under
-                    // sig.lock is this cancel's exclusive claim.
-                    unsafe { crate::sched::thread::stamp_park_deposit(tcb, mode.disposition()) };
-                    // SAFETY: tcb is valid and `held` holds its sched_lock.
-                    unsafe { clear_park_binding(tcb) };
-                    // SAFETY: tcb is valid and `held` holds its sched_lock,
-                    // inside the hold of the claim just won.
-                    claimed = unsafe { keep_wake(tcb, mode) };
-                }
-                // SAFETY: `held` came from lock_bound_source and both its
-                // locks are still held.
-                unsafe { held.unlock() };
-            }
-        }
-
-        IpcThreadState::BlockedOnEventQueue =>
-        {
-            // SAFETY: tcb is valid and no lock is held (contract).
-            let held = unsafe {
-                lock_park_source(tcb, (ipc_state, blocked_on, park_seq), mode, &mut contended)
-            };
-            if let Some(held) = held
-            {
-                #[expect(
-                    clippy::cast_ptr_alignment,
-                    reason = "blocked_on_object stores type-erased pointer; original allocation \
-                              guarantees alignment"
-                )]
-                let eq = blocked_on.cast::<EventQueueState>();
-                // SAFETY: `held` holds eq.lock on the live event queue the
-                // binding names, which serialises its waiter queue.
-                let waiters = unsafe { &mut (*eq).waiters };
-                // Claim = the removal from the waiter queue under eq.lock; a
-                // lost race means a genuine wake's deposit stands
-                // (fail-open), or a concurrent cancel already claimed and
-                // stamped it, or the thread's own dealloc_object(Thread)
-                // unlinked it as it dies.
-                // SAFETY: tcb is valid and `held` holds eq.lock, the queue's
-                // owning lock.
-                let removed = unsafe { waiters.remove(tcb) };
-                if removed
-                {
-                    // A timed wait's entry goes with the waiter, under
-                    // eq.lock, as at every waiter claim.
-                    // SAFETY: tcb is valid, its park was just claimed by the
-                    // removal under eq.lock and not yet woken;
-                    // a sleep-list lock is a leaf under both held locks and is
-                    // not held.
-                    unsafe { crate::ipc::cancel_timed_entry(tcb) };
-                    // SAFETY: tcb is valid, and the won removal under eq.lock
-                    // is this cancel's exclusive claim.
-                    unsafe { crate::sched::thread::stamp_park_deposit(tcb, mode.disposition()) };
-                    // SAFETY: tcb is valid and `held` holds its sched_lock.
-                    unsafe { clear_park_binding(tcb) };
-                    // SAFETY: tcb is valid and `held` holds its sched_lock,
-                    // inside the hold of the claim just won.
-                    claimed = unsafe { keep_wake(tcb, mode) };
-                }
-                // SAFETY: `held` came from lock_bound_source and both its
-                // locks are still held.
-                unsafe { held.unlock() };
-            }
-        }
-
-        IpcThreadState::BlockedOnWaitSet =>
-        {
-            // SAFETY: tcb is valid and no lock is held (contract).
-            let held = unsafe {
-                lock_park_source(tcb, (ipc_state, blocked_on, park_seq), mode, &mut contended)
-            };
-            if let Some(held) = held
-            {
-                #[expect(
-                    clippy::cast_ptr_alignment,
-                    reason = "blocked_on_object stores type-erased pointer; original allocation \
-                              guarantees alignment"
-                )]
-                let ws = blocked_on.cast::<WaitSetState>();
-                // SAFETY: `held` holds ws.lock on the live wait set the
-                // binding names, which serialises its waiter queue.
-                let waiters = unsafe { &mut (*ws).waiters };
-                // Claim = the removal from the waiter queue under ws.lock;
-                // a lost race means a genuine wake's deposit stands
-                // (fail-open), or a concurrent cancel already claimed and
-                // stamped it, or the thread's own dealloc_object(Thread)
-                // unlinked it as it dies.
-                // SAFETY: tcb is valid and `held` holds ws.lock, the queue's
-                // owning lock.
-                let removed = unsafe { waiters.remove(tcb) };
-                if removed
-                {
-                    // A timed wait's entry goes with the waiter, under
-                    // ws.lock, as at every waiter claim.
-                    // SAFETY: tcb is valid, its park was just claimed by the
-                    // removal under ws.lock and not yet woken; no sleep-list
-                    // lock is held.
-                    unsafe { crate::ipc::cancel_timed_entry(tcb) };
-                    // SAFETY: tcb is valid, and the won removal under ws.lock
-                    // is this cancel's exclusive claim.
-                    unsafe { crate::sched::thread::stamp_park_deposit(tcb, mode.disposition()) };
-                    // SAFETY: tcb is valid and `held` holds its sched_lock.
-                    unsafe { clear_park_binding(tcb) };
-                    // SAFETY: tcb is valid and `held` holds its sched_lock,
-                    // inside the hold of the claim just won.
-                    claimed = unsafe { keep_wake(tcb, mode) };
-                }
-                // SAFETY: `held` came from lock_bound_source and both its
-                // locks are still held.
-                unsafe { held.unlock() };
-            }
-        }
-
         // A plain sleeper, cancelled (or found claimed) under sched_lock above.
         IpcThreadState::None =>
         {}
@@ -1068,7 +842,6 @@ unsafe fn cancel_park(
 ///
 /// # Safety
 /// As for `ipc::lock_bound_source`.
-#[cfg(not(test))]
 unsafe fn lock_park_source(
     tcb: *mut crate::sched::thread::ThreadControlBlock,
     (ipc_state, blocked_on, park_seq): (crate::sched::thread::IpcThreadState, *mut u8, u32),

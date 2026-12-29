@@ -30,8 +30,10 @@
 //! # Device interrupts
 //! The controller is AIA, whose mechanism [`super::aia`] holds: each routed APLIC
 //! source is forwarded as a message to one hart's IMSIC file, its target, chosen at
-//! route time ([`route_device_irq`], through `irq::next_target_cpu`): the harts in
-//! turn, so device interrupts spread over the harts. The hart that takes the
+//! route time ([`route_device_irq`], through `irq::line_target_cpu`): the boot hart,
+//! which enters and leaves a system sleep, while it has a free identity. A message
+//! target takes the harts in turn ([`alloc_message_target`], through
+//! `irq::next_target_cpu`), so message interrupts spread over them. The hart that takes the
 //! external-interrupt trap claims the identity and dispatches the source its entry
 //! names; masking and unmasking are APLIC register writes any hart can make.
 //!
@@ -1222,8 +1224,8 @@ pub fn unmask(irq: u32)
 
 /// Route device IRQ `irq` (an APLIC domain's source, `aia::route`), leaving it masked
 /// at the controller: pick
-/// its target hart (the next in turn with a free IMSIC identity,
-/// `irq::next_target_cpu`), take an identity in that hart's file, and program the
+/// its target hart (the boot hart, or another when that has no free IMSIC identity,
+/// `irq::line_target_cpu`), take an identity in that hart's file, and program the
 /// source's trigger and polarity from `mode` (the `SYS_IRQ_ROUTE` word, which
 /// `irq::route` validated and recorded) and its target (`aia::route`). The driver
 /// unmasks via `SYS_IRQ_ACK` once it has registered a handler. Returns the hart and
@@ -1627,6 +1629,13 @@ pub unsafe fn init_bsp_local()
 #[cfg(test)]
 pub unsafe fn init_bsp_local() {}
 
+/// CPU `cpu`'s device-interrupt slots, for `irq::redeliver`.
+#[cfg(not(test))]
+pub fn device_slots(cpu: usize) -> &'static [crate::irq::SlotEntry]
+{
+    super::aia::slots_of(cpu)
+}
+
 /// Initialise supervisor trap infrastructure for an AP hart.
 ///
 /// Called from `kernel_entry_ap` on each secondary hart. Mirrors the
@@ -1694,6 +1703,10 @@ pub unsafe fn init_ap()
     // SAFETY: this hart in S-mode with SIE clear (above); the EID rows were
     // allocated in Phase 4, before any AP started.
     unsafe { super::aia::init_hart(current_hart()) };
+
+    // A stopped hart takes no remote `fence.i`, so its next start drops what it
+    // fetched before.
+    super::cpu::fence_i();
 }
 
 /// No-op stub for host tests.
@@ -1730,6 +1743,7 @@ pub fn disable() -> bool
 ///
 /// # Safety
 /// Trap vector must be installed before calling.
+#[cfg(not(test))]
 pub unsafe fn enable()
 {
     // SAFETY: csrsi sstatus is a privileged S-mode instruction that sets bit 1
@@ -1741,6 +1755,9 @@ pub unsafe fn enable()
         core::arch::asm!("csrsi sstatus, 0x2", options(nostack, preserves_flags));
     }
 }
+
+#[cfg(test)]
+pub use crate::host::arch::enable;
 
 /// Return `true` if supervisor interrupts are currently enabled.
 pub fn are_enabled() -> bool
@@ -1765,6 +1782,12 @@ pub fn are_enabled() -> bool
 /// pended again at its unmask ([`unmask`]), once its receivers have acknowledged.
 pub fn acknowledge(_irq: u32) {}
 
+/// End a delivery of interrupt id `irq` that the hart lost over a stop: a no-op,
+/// for the reasons [`acknowledge`] is one. The APLIC keeps nothing of a delivery it
+/// forwarded, and pends a level-sensitive source again at its unmask.
+#[cfg(not(test))]
+pub fn acknowledge_lost(_irq: u32) {}
+
 // ── IPI infrastructure ────────────────────────────────────────────────────────
 
 /// Send a TLB shootdown IPI to a target hart ([`super::aia::send_ipi`]).
@@ -1782,6 +1805,10 @@ pub unsafe fn send_tlb_shootdown_ipi(target_hart_id: u32)
 {
     super::aia::send_ipi(target_hart_id);
 }
+
+// The host tests' machine stands in for it.
+#[cfg(test)]
+pub use crate::host::arch::send_wakeup_ipi;
 
 /// Send a wakeup IPI to a target hart ([`super::aia::send_ipi`]).
 ///

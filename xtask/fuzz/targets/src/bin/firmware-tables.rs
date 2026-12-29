@@ -5,8 +5,8 @@
 
 //! The fuzz target of the firmware-table format decoders
 //! (`shared/firmware-tables`): its property `tables_holds` over inputs read
-//! as an RSDP, an SDT header, an XSDT, an MCFG, a MADT, a DMAR, an SPCR and
-//! a flattened device tree.
+//! as an RSDP, an SDT header, an XSDT, an MCFG, a MADT, a FADT, a DMAR, an
+//! SPCR and a flattened device tree.
 
 #[cfg(fuzzing)]
 fn main()

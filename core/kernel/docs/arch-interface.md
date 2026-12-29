@@ -47,7 +47,7 @@ core/kernel/src/arch/
 │   ├── syscall.rs  ├── cpu.rs      ├── console.rs    ├── trap_frame.rs
 │   ├── gdt.rs      ├── idt.rs      ├── ioapic.rs     ├── fpu.rs
 │   ├── platform.rs ├── ap_trampoline.rs ├── entropy.rs ├── speculation.rs
-│   ├── pmu.rs      └── shadow_stack.rs
+│   ├── pmu.rs      ├── shadow_stack.rs └── sleep.rs
 └── riscv64/
     ├── mod.rs      ├── aia.rs      # APLIC (MSI mode) and IMSIC
     ├── aia_encoding.rs # AIA register-map arithmetic; no arch-module deps
@@ -55,7 +55,8 @@ core/kernel/src/arch/
     ├── syscall.rs  ├── cpu.rs      ├── console.rs    ├── trap_frame.rs
     ├── gdt.rs      ├── idt.rs      ├── sbi.rs        ├── fpu.rs
     ├── platform.rs ├── ap_trampoline.rs ├── entropy.rs ├── speculation.rs
-    ├── shadow_stack.rs ├── pmu.rs     ├── sse.rs        # SBI SSE: hardlockup delivery
+    ├── shadow_stack.rs ├── pmu.rs     ├── sleep.rs
+    ├── sse.rs      # SBI SSE: hardlockup delivery
     └── encoding.rs # F/D/V, page/tick math, PTE permissions; no arch-module deps
 ```
 
@@ -95,14 +96,13 @@ from hardware bits.
 
 ## `paging` — `arch::current::paging`
 
-Manages hardware page tables. A page table is referenced by its physical root frame
-(`root_phys`) and a direct-map virtual alias (`root_virt`) — not an owned table object;
-intermediate frames come from the kernel page-table pool on the kernel-direct path and
-from the address-space object's own pool on the pooled path, and only the latter takes
-them back, through a reclaiming unmap ([memory-internals.md](memory-internals.md) § Page Table
-Node Ownership). The direct-map placement and kernel-half floor the functions below publish
-are specified in [memory-model.md](../../../docs/memory-model.md) § Virtual Address Space
-Layout.
+Encodes page-table entries, and activates and invalidates page tables. A page table is referenced
+by its physical root frame (`root_phys`) and a direct-map virtual alias (`root_virt`) — not an
+owned table object; intermediate frames come from the kernel page-table pool on the kernel-direct
+path and from the address-space object's own pool on the pooled path, and only the latter takes
+them back, through a reclaiming unmap ([memory-internals.md](memory-internals.md) § Page Table Node
+Ownership). The direct-map placement and kernel-half floor the functions below publish are
+specified in [memory-model.md](../../../docs/memory-model.md) § Virtual Address Space Layout.
 
 ```rust
 /// Install `root_phys` as the active page table for the current CPU with a full
@@ -157,184 +157,17 @@ pub fn direct_map_base() -> u64;
 /// single kernel-wide user-VA gate.
 pub fn user_va_top() -> u64;
 
-/// Map `phys` at `virt` in the user region of the address space rooted at
-/// `root_virt`, recording `grant` in two software bits of the leaf
-/// (memory-internals.md § Leaf Grant). Returns how the rewrite changed any
-/// prior mapping (`MapOutcome`), which the caller uses to decide whether a
-/// remote TLB shootdown is required. The caller must invalidate the local TLB
-/// for `virt`.
-pub unsafe fn map_user_page(
-    root_virt: u64,
-    virt: u64,
-    phys: u64,
-    flags: PageFlags,
-    grant: LeafGrant,
-) -> Result<MapOutcome, ()>;
+/// Index of the entry `virt` selects in a table at `level`, 0 being the leaf
+/// tables.
+pub fn table_index(level: usize, virt: u64) -> usize;
 
-/// As `map_user_page`, but draws intermediate page-table frames from the
-/// address-space object's own pool rather than the kernel page-table pool. A
-/// map over a page of a large leaf demotes the large leaf first
-/// (memory-internals.md § Large Leaves).
-pub unsafe fn map_user_page_pooled(
-    root_virt: u64,
-    virt: u64,
-    phys: u64,
-    flags: PageFlags,
-    grant: LeafGrant,
-    aso: &AddressSpaceObject,
-) -> Result<MapOutcome, ()>;
+/// First address past what the entry of `virt` at `level` maps.
+pub fn next_level_boundary(level: usize, virt: u64) -> u64;
 
-/// Pages one `map_user_group_pooled` call maps: 16 on RISC-V, one Svnapot
-/// 64 KiB group; 1 on x86-64, which has no group and never takes that path.
-pub const USER_MAP_GROUP_PAGES: usize;
-
-/// As `map_user_page_pooled` for the `USER_MAP_GROUP_PAGES` pages from
-/// `virt` to the contiguous frames from `phys`, both aligned to the group,
-/// written as one group under the `pt_lock` the caller holds: `true` once
-/// every page is mapped, `false` with no leaf written when a page of the
-/// window is already mapped or no page-table frame is left
-/// (memory-internals.md § NAPOT Contiguity (RISC-V)). x86-64 returns `false`.
-pub unsafe fn map_user_group_pooled(
-    root_virt: u64,
-    virt: u64,
-    phys: u64,
-    flags: PageFlags,
-    grant: LeafGrant,
-    aso: &AddressSpaceObject,
-) -> bool;
-
-/// Change permissions on an existing user mapping without changing the frame,
-/// the mapping's memory type, or its grant; `PagingError::NotGranted`, with
-/// the leaf unchanged, when `flags` asks for write or execute the grant lacks.
-/// A protect of a page of a large leaf to the rights it holds sets the leaf's
-/// A and keeps it whole; any other demotes it first, from `aso`'s demotion
-/// stack (memory-internals.md § Large Leaves). The `bool` beside the outcome
-/// is `true` only for a 4 KiB leaf of a pooled leaf table whose first and last
-/// entries are present and whose frame is congruent with `virt` modulo 2 MiB,
-/// the windows `SYS_MEM_PROTECT` then checks for promotion; `false` for a page
-/// of a large leaf.
-pub unsafe fn protect_user_page(
-    root_virt: u64,
-    virt: u64,
-    flags: PageFlags,
-    aso: &AddressSpaceObject,
-) -> Result<(MapOutcome, bool), PagingError>;
-
-/// Remove the user mapping for `virt`, demoting a large leaf that maps it
-/// first, and invalidate the local-CPU TLB entry for it (`flush_page`); the
-/// caller performs any remote shootdown.
-pub unsafe fn unmap_user_page(root_virt: u64, virt: u64, aso: &AddressSpaceObject);
-
-/// Make the 2 MiB window at `window` one large leaf when its 512 leaves are
-/// one translation and its leaf table came from the space's pool, returning
-/// the replaced table's frame; `None`, changing nothing, otherwise. One store
-/// replaces the table pointer, so every page stays mapped. The caller holds
-/// `pt_lock` with preemption disabled, then invalidates the space on every
-/// CPU that runs it and calls `finish_user_promotion` under the same hold
-/// (memory-internals.md § Large Leaves).
-pub unsafe fn promote_user_window(root_virt: u64, window: u64) -> Option<u64>;
-
-/// Close a promotion after that invalidation: fold the A and D the processor
-/// set in the replaced table into the large leaf, and push the table onto
-/// `aso`'s demotion stack.
-pub unsafe fn finish_user_promotion(
-    root_virt: u64,
-    window: u64,
-    old_table: u64,
-    aso: &AddressSpaceObject,
-);
-
-/// Clear every leaf in `[virt_base, virt_base + page_count * 4 KiB)` and,
-/// with `EmptyTables::Reclaim`, free each intermediate table the span leaves
-/// empty back to `aso`'s pool — only a table whose parent entry carries the
-/// pooled-table bit the pooled map path set when it installed the table
-/// (core/kernel/docs/memory-internals.md § Page Table Node Ownership); with
-/// `EmptyTables::Keep` every table stays. Returns the number of tables freed,
-/// and passes the frame of each present leaf it clears to `on_leaf`, in VA
-/// order. With `EmptyTables::Reclaim`, a large leaf the span covers whole
-/// passes its 512 frames and frees its demotion-stack frame to the pool; one
-/// the span cuts, and every one under `EmptyTables::Keep`, is demoted first,
-/// so under `Keep` its leaf table stays.
-/// The caller holds the address space's `pt_lock` and performs the shootdown.
-pub unsafe fn unmap_user_region_pooled(
-    root_virt: u64,
-    virt_base: u64,
-    page_count: usize,
-    aso: &AddressSpaceObject,
-    tables: EmptyTables,
-    on_leaf: &mut impl FnMut(u64),
-) -> usize;
-
-/// Pass the frames of the first leaf table at or above `from` in the user half
-/// of the page table rooted at `root_virt` to `on_leaf`, one for every present
-/// 4 KiB leaf, changing nothing, and return where the next call goes on;
-/// `None` once the half has no more. A large user leaf passes its 512 frames,
-/// as the leaf table it stands for would. A call reads at most one table of each
-/// level and passes at most 512 frames. Drives the frame-map release of an
-/// address space's teardown, one call a step
-/// (core/kernel/docs/memory-internals.md § Frame Map Table).
-pub unsafe fn next_user_leaves(
-    root_virt: u64,
-    from: u64,
-    on_leaf: impl FnMut(u64),
-) -> Option<u64>;
-
-/// Pass the VA of each present 4 KiB leaf in `[virt_base, virt_base +
-/// page_count * 4 KiB)` whose accessed bit is set to `on_accessed`, in VA
-/// order, changing nothing; the read half of `SYS_ASPACE_HARVEST`
-/// (core/kernel/docs/memory-internals.md § Accessed Bits). On RISC-V a NAPOT
-/// member reads accessed when any member of its group has A set, and on both
-/// each page of a large leaf when the large leaf has A set. The caller holds
-/// the address space's `pt_lock`.
-pub unsafe fn read_user_accessed(
-    root_virt: u64,
-    virt_base: u64,
-    page_count: usize,
-    on_accessed: &mut impl FnMut(u64),
-);
-
-/// Clear the accessed bit of each present 4 KiB leaf in the span whose VA
-/// `reported` names, with an atomic update of the leaf word, and flush no TLB
-/// entry. RISC-V clears a NAPOT member in place, without demoting its group.
-/// A large leaf is cleared only when the span covers its window and
-/// `reported` names every page of it; with `split`, one with A set and a
-/// reported page is demoted instead and its reported pages cleared, and the
-/// function returns `true`, so the caller invalidates the space on every CPU
-/// that runs it. The caller holds `pt_lock`.
-pub unsafe fn clear_user_accessed(
-    root_virt: u64,
-    virt_base: u64,
-    page_count: usize,
-    reported: &impl Fn(u64) -> bool,
-    split: Option<&AddressSpaceObject>,
-) -> bool;
-
-/// Pass each present 4 KiB user leaf of `[start, hi)` (on RISC-V, each Svnapot
-/// group member, and each page of a large leaf, as its own page) to `on_leaf`
-/// in VA order, as its VA, its frame and its raw bits, examining at most
-/// `budget` table entries at any level, each page of a large leaf counting as
-/// one entry, as the 4 KiB leaf it stands for would, and stop at the first
-/// leaf `on_leaf` does not take. Returns the first VA not finished: that
-/// leaf's, the start of the span of the entry the budget stopped before (the
-/// page, for a page of a large leaf), or `hi`. Drives `SYS_THREAD_LIST_PAGES`
-/// (`AddressSpace::list_pages`). The caller holds the address space's
-/// `pt_lock`.
-pub unsafe fn scan_user_leaves(
-    root_virt: u64,
-    start: u64,
-    hi: u64,
-    budget: usize,
-    on_leaf: &mut impl FnMut(u64, u64, u64) -> bool,
-) -> u64;
-
-/// Walk the user tables and return `(phys, flags_word)` mapped at `virt`, or
-/// None if unmapped. A page of a user large leaf translates to its frame in the
-/// window, with the bits of the 4 KiB leaf the large leaf stands for; both
-/// architectures return None at any other leaf above the last level rather than
-/// read its frame as a table. RISC-V decodes Svnapot 64 KiB group members
-/// internally, so `phys` is always the exact per-page frame; the raw flags word
-/// may carry the N bit.
-pub unsafe fn translate_user_page(root_virt: u64, virt: u64) -> Option<(u64, u64)>;
+/// The encoding of a page-table entry, which `mm::page_table` walks and edits
+/// every table through (§ Entry Format below).
+pub struct Entries;
+impl EntryFormat for Entries { /* ... */ }
 
 /// Invalidate the local-CPU TLB entry for a single virtual address
 /// (x86-64 `invlpg`; RISC-V `sfence.vma virt`).
@@ -430,23 +263,6 @@ pub unsafe fn copy_fault_present(va: u64) -> bool;
 /// the host-test build stubs it out.
 pub unsafe fn rebase_boot_stack(direct_map_base: u64);
 
-/// Map a 4 KiB page / a large page in a table rooted at `root_va`, drawing
-/// intermediate frames from `pool` (boot page-table construction).
-pub fn map_page(
-    root_va: u64,
-    virt: u64,
-    phys: u64,
-    flags: PageFlags,
-    pool: &mut PoolState,
-) -> Result<(), PagingError>;
-pub fn map_large_page(
-    root_va: u64,
-    virt: u64,
-    phys: u64,
-    flags: PageFlags,
-    pool: &mut PoolState,
-) -> Result<(), PagingError>;
-
 /// Enable no-execute (x86-64 sets `IA32_EFER.NXE`; no-op on RISC-V, where the
 /// PTE X bit always applies).
 pub unsafe fn enable_nx();
@@ -454,28 +270,12 @@ pub unsafe fn enable_nx();
 /// Read the current stack pointer (`rsp` / `sp`) before page-table activation.
 pub fn read_stack_pointer() -> u64;
 
-/// Clear the kernel identity-map leaf for `pa` and shoot it down on every CPU.
-pub unsafe fn unmap_identity_page(pa: u64);
-
-/// The kernel's paging entries, as `mm::direct_map` edits them: the holes below
-/// the kernel stacks and the shadow-stack pages of the direct map
-/// (memory-internals.md § Kernel Stack Guards). The trait gives the index an
-/// address selects at a level, what an entry above the lowest level is
-/// (absent, a large leaf, or a table), the entry that names a table, the
-/// 4 KiB leaf the direct map maps a RAM page with, and the address a table
-/// frame is reached at.
-pub struct KernelEntries;
-impl EntryFormat for KernelEntries { /* ... */ }
-
-/// Level of the root table, 0 being the leaf tables.
-pub fn root_level() -> usize;
-
 /// Whether a CPU may cache a not-present entry, so that a page made present
 /// again can fault on a CPU that kept it until that CPU flushes: `false` on
 /// x86-64, `true` on RISC-V (no Svvptc requirement).
 pub const CACHES_NOT_PRESENT_ENTRIES: bool;
 
-/// The access a user leaf PTE (from `translate_user_page`) grants, as
+/// The access a user leaf PTE (from `UserTables::translate`) grants, as
 /// `PageFlags`, or `None` when it is not present or not user-accessible.
 /// `readable` is always set on x86-64; `cache` is the leaf's memory type
 /// (`memory_type_of`): on x86-64 PWT alone is `WriteThrough` and PCD, with or
@@ -485,7 +285,7 @@ pub const CACHES_NOT_PRESENT_ENTRIES: bool;
 /// listing (`AddressSpace::list_pages`) reports that refusal.
 pub fn user_leaf_flags(pte: u64) -> Option<PageFlags>;
 
-/// The grant a user leaf PTE (from `translate_user_page`) records: the Write
+/// The grant a user leaf PTE (from `UserTables::translate`) records: the Write
 /// and Execute rights of the capability that installed it (memory-internals.md
 /// § Leaf Grant). The text-write check of `AddressSpace::copy_user_bytes`
 /// reads it.
@@ -503,9 +303,36 @@ pub unsafe fn flush_kernel_page(virt: u64);
 /// INVPCID's all-context form with tagged TLBs and a CR3 reload without them;
 /// RISC-V `sfence.vma zero, zero`. The kernel-stack guards' flush at a
 /// switch-in and in `sched::enter` before init's first run
-/// (memory-internals.md § Kernel Stack Guards).
+/// (memory-internals.md § Kernel Stack Guards), and that of a CPU that enters or
+/// leaves the online set (memory-internals.md § SMP TLB Shootdown).
 pub unsafe fn flush_all_contexts();
 ```
+
+### Entry Format
+
+The page-table algorithm is one module for both architectures, `mm::page_table`: the walks, the
+kernel's own mappings (`map_page`, `map_large_page`), and every read and edit of a user address
+space's tables (`UserTables`: map, map a group, protect, unmap, promote, harvest, scan, translate).
+An architecture supplies `Entries`, its implementation of `mm::page_table::EntryFormat`, whose
+functions map words to words and touch no table but where a group is named:
+
+- what an entry is: present or not, and, above level 0, absent, a leaf, or the table at a frame;
+- the entries the kernel writes: a table's, a supervisor page's or large page's, a user page's with
+  its grant ([memory-internals.md](memory-internals.md) § Leaf Grant), and the leaf a permission
+  change makes of another;
+- the bits: accessed, those a leaf holds as its own, and the mark of a table the address space's
+  pool funded ([memory-internals.md](memory-internals.md) § Page Table Node Ownership);
+- the large leaf: which leaves one may stand for, and the leaf it stands for at a page
+  ([memory-internals.md](memory-internals.md) § Large Leaves);
+- the groups of level 0 entries that stand for one larger translation, RISC-V's 64 KiB NAPOT groups
+  ([memory-internals.md](memory-internals.md) § NAPOT Contiguity (RISC-V)): how one is parted,
+  joined, written whole, and read for its accessed state. These functions take the leaf table. Their
+  defaults make every page a group of its own, which is x86-64's case.
+
+`mm::page_table` flushes no TLB. An edit returns what it changed, and the address space makes the
+invalidation it owes ([memory-internals.md](memory-internals.md) § SMP TLB Shootdown).
+
+### Paging Features and Memory Types
 
 Which paging and TLB features each architecture requires, and which it uses opportunistically,
 is specified in [platform-requirements.md](../../../docs/platform-requirements.md) § x86-64
@@ -658,6 +485,9 @@ pub fn are_enabled() -> bool;
 /// APLIC domain implements), indexed by id (`aia::init_route_storage`).
 pub unsafe fn init(allocator: &mut mm::BuddyAllocator);
 pub unsafe fn init_ap();
+/// CPU `cpu`'s device-interrupt slots, empty when it has none: a CPU that starts
+/// after a stop delivers each occupied one once (cpu-stop.md § Interrupts).
+pub fn device_slots(cpu: usize) -> &'static [irq::SlotEntry];
 /// Initialise the BSP's own interrupt-controller state that needs its per-CPU
 /// pointer, once, after `init` and `percpu::init_bsp`: RISC-V's BSP IMSIC file,
 /// whose first AIA CSR access recovers from a trap (`init_ap` does the same for
@@ -687,6 +517,11 @@ pub unsafe fn init_bsp_local();
 /// `mask` and `unmask` both hold `IOAPIC_LOCK`, and each writes the line's kept
 /// low dword with no read of the entry.
 pub fn acknowledge(irq: u32);
+/// End a delivery of `irq` that this CPU accepted and lost over a stop, with the
+/// line masked and no interrupt in service: on x86-64 an EOI of the line's I/O
+/// APIC pin when its entry still waits for one (cpu-stop.md § Interrupts);
+/// nothing on RISC-V, whose APLIC keeps nothing of a delivery it forwarded.
+pub fn acknowledge_lost(irq: u32);
 pub fn mask(irq: u32);
 pub fn unmask(irq: u32);
 
@@ -788,9 +623,12 @@ returns for the claimed identity of the hart's IMSIC row, which `dispatch_extern
 identity the IPIs hold in every file is claimed first and has no entry a source can take).
 
 **Delivery destination.** Each routed line is delivered to one CPU, chosen when the line is
-routed: the boot CPUs in turn, by logical index (`irq::next_target_cpu`), so device
-interrupts spread over the CPUs rather than all landing on the boot CPU. A message-signaled
-target takes its CPU the same way at its mint. On x86-64 the turn skips CPUs with no free device
+routed: the boot CPU, the one that stays up when the machine goes to sleep
+([power-management.md](../../../docs/power-management.md) § An event that arrives before the
+sleep), or, when that cannot take the line, the next CPU in turn (`irq::line_target_cpu`). A
+message-signaled target takes the CPUs in turn at its mint, by logical index
+(`irq::next_target_cpu`), so messages, which a PCI device uses where it can, spread over the CPUs.
+What a CPU can take is one rule for both. On x86-64 the turn skips CPUs with no free device
 vector, and, with interrupt remapping off, CPUs whose APIC id is `0xFF` or above: an I/O APIC
 redirection entry cannot name a wider id in physical destination mode, and `0xFF` is the
 broadcast id, which delivers to every CPU; a compatibility-format message address has the same
@@ -800,7 +638,7 @@ above; `IRQ_REMAP_ON_EXTENDED` places a source on any APIC id. On RISC-V the tur
 skips CPUs whose IMSIC file has no free identity, and the line's APLIC source targets an
 identity in the chosen hart's supervisor-level IMSIC file, so exactly one hart takes and
 claims it. The line's route chooses the CPU, and the line keeps it until it is released, once
-neither a route holder nor a binding remains; the next route takes the next CPU in turn.
+neither a route holder nor a binding remains; the next route chooses afresh.
 
 Per-CPU table allocation that exists on one architecture only (on x86-64 the GDT/TSS, AP IST
 stacks, NMI-backtrace storage, and the device-vector rows; on RISC-V each CPU's IMSIC identity
@@ -860,6 +698,9 @@ discovered timebase, per
 /// period (BSP), or the per-AP equivalent. Call after `interrupts::init`.
 pub unsafe fn init(period_us: u64);
 pub unsafe fn init_ap(period_us: u64);
+/// Stop this CPU's timer, a pending tick included, until `init_ap` starts it
+/// again (cpu-stop.md § The stop). Call with interrupts disabled.
+pub unsafe fn stop_this_cpu();
 
 /// Monotonic system-wide tick counter (units of timer periods), derived from the
 /// monotonic clock (over the x86-64 TSC or the RISC-V `time` CSR), and its rate.
@@ -1191,6 +1032,11 @@ pub unsafe fn select_mitigations();
 /// AP), through whose code segment that `#GP` is delivered.
 pub unsafe fn apply_mitigations_this_cpu();
 
+/// Flush the branch predictions of the calling CPU, which stops, so that its
+/// next start takes none that user mode trained (x86-64: an IBPB where the CPU
+/// has one; RISC-V: nothing). No thread runs on it before that start.
+pub unsafe fn flush_predictions_for_stop();
+
 /// One word of the mitigation state for `SYS_SYSTEM_INFO(SpeculationControls)`:
 /// the view `view` names (`SPECULATION_VIEW_*`), `InvalidArgument` for an
 /// unknown view, and `NotSupported` for every view on RISC-V.
@@ -1236,9 +1082,12 @@ pub unsafe fn apply_grant(state: &ArchPmu, reader: bool);
 /// `hardlockup::on_overflow`; returns the overflow period in counted cycles, or why the CPU did
 /// not arm (`NotArmed`, which the boot log names). riscv64 takes the overflow through the SBI SSE
 /// local PMU overflow event (`sse`), x86-64 as an NMI from the local APIC's performance-counter
-/// entry (`idt::nmi_handler`). Called once per CPU at its bring-up, by `perfmon::arm_this_cpu`,
+/// entry (`idt::nmi_handler`). Called once at every start of the CPU, by `perfmon::arm_this_cpu`,
 /// after `init`, once the CPU's timer runs, with interrupts disabled.
 pub unsafe fn arm_hardlockup(state: &ArchPmu) -> Result<u64, NotArmed>;
+/// Disarm it, armed or not, so that no overflow comes: the CPU is about to stop.
+/// Call with interrupts disabled.
+pub unsafe fn disarm_hardlockup(state: &ArchPmu);
 
 impl ArchPmu
 {
@@ -1418,6 +1267,46 @@ impl TrapFrame {
 
 ---
 
+## `sleep` — `arch::current::sleep`
+
+What `SYS_SYSTEM_SLEEP` ([syscalls.md](syscalls.md) § `SYS_SYSTEM_SLEEP`) asks of the architecture.
+The order of the checks is neutral (`syscall::sleep`).
+
+```rust
+/// Phase 6: decide whether the platform can sleep. x86-64 accepts the handover's sleep
+/// registers, or drops them with one line naming the defect (`SleepRegisters::check`, against
+/// the memory map and the apertures Phase 7 mints from); RISC-V reads none of them and probes
+/// the firmware for SUSP.
+pub unsafe fn init(
+    record: &SleepRegisters,
+    map: &[MemoryMapEntry],
+    apertures: impl Iterator<Item = (u64, u64)>,
+);
+
+/// The operand word decoded, or `None` when a bit it does not define is set. x86-64: the two
+/// `SLP_TYP` values. RISC-V: empty, from 0.
+pub struct Operand;
+pub fn operand(word: u64) -> Option<Operand>;
+
+/// The capability that authorises a sleep, resolved and held for the call. x86-64: `IoPort`
+/// with Use, or `Mmio` with Map and Write. RISC-V: `SbiControl` with Suspend.
+pub struct Authority;
+pub unsafe fn authority(cspace: *mut CSpace, handle: u64) -> Result<Authority, SyscallError>;
+
+/// Whether `init` found a way to sleep.
+pub fn can_sleep() -> bool;
+
+/// Whether the authority covers the whole sleep control register; always on RISC-V, which has
+/// none.
+pub fn covers(authority: &Authority) -> bool;
+
+/// Enter the sleep. Returns `NotSupported`, having written nothing and called no firmware,
+/// until the architecture has a resume path.
+pub fn enter(operand: Operand) -> Result<u64, SyscallError>;
+```
+
+---
+
 ## Module-level constants and free functions — `arch::current::*`
 
 Cross-architecture items that live directly on the arch module rather than in a per-concern
@@ -1564,7 +1453,7 @@ pub fn platform::mmio_direct_map_regions(
 pub unsafe fn ap_trampoline::setup_trampoline(trampoline_pa: u64);
 /// Start one AP (x86-64 INIT+SIPI; RISC-V SBI HSM `hart_start`). Every AP reads
 /// its parameters from the one block in the trampoline page, so APs start
-/// sequentially: the previous AP must be online (`APS_READY` observed) first.
+/// sequentially: the previous AP must be online (`cpu_online::is_online`) first.
 /// x86-64 returns `true` whenever it returns (SIPI delivery is unacknowledged)
 /// and halts through `fatal` when the kernel root page table lies above 4 GiB;
 /// RISC-V orders its stores of the trampoline and the parameters before the
@@ -1582,6 +1471,12 @@ pub unsafe fn ap_trampoline::start_ap(
 /// `hart_get_status` returns, or `Some(Err(error))` with its SBI error; x86-64
 /// `None`, where nothing records a start.
 pub fn ap_trampoline::firmware_start_status(hw_id: u32) -> Option<Result<u64, i64>>;
+/// The status `firmware_start_status` gives a stopped hart (SBI HSM `STOPPED`).
+pub const ap_trampoline::FIRMWARE_STOPPED: u64;
+/// Halt this CPU until its next `start_ap`, with interrupts disabled: x86-64
+/// `hlt` in a loop, which the start's INIT ends, and never returns; RISC-V SBI HSM
+/// `hart_stop`, which returns only when the firmware refuses.
+pub unsafe fn ap_trampoline::halt_until_start();
 ```
 
 ---

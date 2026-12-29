@@ -435,20 +435,24 @@ A capability to a wait set (see
 
 A capability to a contiguous range of x86 I/O port numbers. Rights:
 - **Use** — may bind this port range to a thread, allowing that thread to execute
-  `in`/`out` instructions for those ports without a syscall
+  `in`/`out` instructions for those ports without a syscall. A range that covers the sleep control
+  register also authorises a system sleep (`SYS_SYSTEM_SLEEP`), as an Mmio capability with Map and
+  Write does where that register is in memory: its holder can already end the machine by writing
+  the register ([power-management.md](power-management.md) § Authority)
 
 The kernel mints one root IoPort capability over the full 64K port space at boot (x86-64 only);
 IoPort capabilities are not creatable at runtime. Init keeps the root and hands devmgr a full-rights
-derivation, and devmgr derives from it for each driver only its assigned
-port range (see
+derivation, and devmgr derives from it for each driver only its assigned port range (see
 [services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md)). devmgr's
 `QUERY_SHUTDOWN_DEVICE` serves a Reset-only `SbiControl` derivation on RISC-V (it replies
-`NO_DEVICE` on x86-64, where pwrmgr reaches the sleep and reset registers through acpid), only to
-a caller whose badge carries `SHUTDOWN_DEVICE_AUTHORITY`: the seed-only `devmgr.shutdown` cap,
-which pwrmgr alone seeds and svcmgr's `QUERY_ENDPOINT` refuses. The
-`ACPI_AUTHORITY` badge bit, carried only by the seed-only `devmgr.acpi` cap that acpid's recipe
-alone seeds, gates the labels acpid calls. acpid's `IoPort` and `Mmio` region grants, and on
-x86-64 its `Interrupt` cap on the SCI's line, are derivations devmgr makes of caps it holds
+`NO_DEVICE` on x86-64, where pwrmgr reaches the sleep and reset registers through acpid), only to a
+caller whose badge carries `SHUTDOWN_DEVICE_AUTHORITY`: the seed-only `devmgr.shutdown` cap, which
+pwrmgr alone seeds and svcmgr's `QUERY_ENDPOINT` refuses. The `ACPI_AUTHORITY` badge bit, carried
+only by the seed-only `devmgr.acpi` cap that acpid's recipe alone seeds, gates the labels acpid
+calls. The `SLEEP_AUTHORITY` badge bit, carried only by the seed-only `devmgr.sleep` cap that
+svctest's recipe alone seeds, gates the steps of a system sleep's device phase, with which a holder
+stops every device of the machine. acpid's `IoPort` and `Mmio` region grants, and on x86-64 its
+`Interrupt` cap on the SCI's line, are derivations devmgr makes of caps it holds
 ([services/acpid/docs/devmgr.md](../services/acpid/docs/devmgr.md) § Capabilities and § Region
 grants).
 
@@ -477,6 +481,10 @@ range-authority family and has no range to narrow. Each extension the floor admi
 own right:
 - **Reset** — forward System Reset (SRST).
 - **Base** — forward the read-only Base extension (version / extension probe).
+
+A further right forwards nothing:
+- **Suspend** — put the machine to sleep with `SYS_SYSTEM_SLEEP`, whose resume address the kernel
+  chooses ([power-management.md](power-management.md) § The Sleep Entry).
 
 `SYS_SBI_CALL` maps the requested extension ID to the right it requires and
 rejects the call with `InsufficientRights` unless the cap carries that right.
@@ -514,11 +522,11 @@ and the Debug Console (DBCN), since their arguments name physical addresses: a S
 the address at which the hart resumes in S-mode with translation off, so its caller would choose the
 code the kernel's privilege runs, and the Debug Console's buffer functions name the address the
 firmware reads or writes with S-mode access, so its caller would read or write any memory the kernel
-can. No path suspends the system today; the design is a sleep entry the kernel owns, which saves its
-own state and resumes at its own address, under a `Suspend` right that no forwarded call takes
-(design intent; not yet implemented; [power-management.md](power-management.md) § The Sleep Entry).
-Bits 1, 2, 4 and 5 of the `SbiControl` rights space are reserved, and no right takes them until that
-one does. Admitting a further function adds one row to the kernel's floor (`sbi_floor` in
+can. The `Suspend` right does not change that: it admits no System Suspend here, only the call that
+names no address (`SYS_SYSTEM_SLEEP`, which until a resume path exists refuses at the entry;
+[power-management.md](power-management.md) § Implementation Status). Bits 2, 4 and 5 of the
+`SbiControl` rights space are reserved, and no right takes them. Admitting a further function adds
+one row to the kernel's floor (`sbi_floor` in
 [core/kernel/src/syscall/sbi.rs](../core/kernel/src/syscall/sbi.rs)), reviewed against the contract
 of the kernel's firmware-call wrapper, with its host test and its row in the table above; a function
 of a further extension also adds one `SbiControl` right.
@@ -535,8 +543,10 @@ reap is unforwardable until the next boot: the cap stays in init's CSpace and is
 reap frees that CSpace (see [process-lifecycle.md § Init reap](process-lifecycle.md#init-reap)).
 This, not a kernel wall, is what bounds the live extension set.** init transfers a cap narrowed to
 **Reset** to devmgr, the steady-state holder of platform firmware authority (it sits alongside the
-ACPI / MMIO / IRQ resources devmgr already brokers). The remaining right, **Base**, is needed by no
-current service, is carried into no surviving cap, and is unreachable after init's reap. devmgr
+ACPI / MMIO / IRQ resources devmgr already brokers). The remaining rights are carried into no
+surviving cap and are unreachable after init's reap: **Base** is needed by no current service, and
+**Suspend** by none until pwrmgr asks for a sleep
+([#1941](https://github.com/kottlerg/seraph/issues/1941)). devmgr
 serves pwrmgr a **Reset** derivation of its cap (system reset / reboot), gated on the
 `SHUTDOWN_DEVICE_AUTHORITY` badge bit that only pwrmgr's seed-only `devmgr.shutdown` cap carries.
 See [services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md).
@@ -888,7 +898,8 @@ number of rights it defines:
 | a session's log endpoint (logd) | client (0); session minter (0); session service (0); session reader (0); crash report (0) | 5 | 0 |
 | vfsd | client (3: mount, seed, swap); session minter (0) | 2 | 3 |
 | viewd request | client (0); sessiond (0); leader resolver (1: start jobs); job (2: launch, leader); volume placer (1: add a volume) | 5 | 2 |
-| devmgr registry | client (6: registry query, drivers directory, shutdown device, bind, class, ACPI); class (2: the rights its class grants on the driver endpoint); device (0) | 3 | 6 |
+| devmgr registry | client (7: registry query, drivers directory, shutdown device, bind, class, ACPI, sleep); class (2: the rights its class grants on the driver endpoint); device (0) | 3 | 6 |
+| a kept driver's control endpoint | client (2: suspend, resume) | 1 | 2 |
 | virtio-blk's service and grant endpoints, and svctest's ramdisk | client, a partition or the whole disk (1: mount); region (0); the driver's own threads (0); grant (0) | 4 | 1 |
 | swapd | client (0); redirect (0) | 2 | 0 |
 | pwrmgr, acpid, crashd, framebuffer, input, rtc, hwrng | client (1) | 1 | 1 |
@@ -1310,9 +1321,8 @@ less-trusted source validate its shape before relying on it.
 
 At boot, the kernel creates init's Thread, AddressSpace, and CSpace and populates
 the CSpace with an initial set of capabilities covering all available resources.
-The kernel mints these during Phases 7–9 of
-[initialization.md](../core/kernel/docs/initialization.md#phase-7-capability-system)
-(Phase 8 mints the late-reclaim cap over the AP trampoline page).
+The kernel mints these during Phases 7 and 9 of
+[initialization.md](../core/kernel/docs/initialization.md#phase-7-capability-system).
 
 - Memory capabilities for all usable physical memory
 - Mmio capabilities (Map | Write), one per `BootInfo.mmio_apertures` entry Phase 6 validates,
@@ -1365,7 +1375,7 @@ is done with it (see
 [capability-internals.md](../core/kernel/docs/capability-internals.md#storage-hybrid-radix-directory)
 § Storage: Hybrid Radix Directory and
 [thread-lifecycle-and-sleep.md](../core/kernel/docs/thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol)
-§ `dealloc_object(Thread)` Drain Protocol, step 11).
+§ `dealloc_object(Thread)` Drain Protocol, step 10).
 
 Beyond that stop, the kernel's role in death is *notification*. An `AddressSpace` carries a
 death-observer set (mirroring the per-thread death observers). A fault of a thread's own access is

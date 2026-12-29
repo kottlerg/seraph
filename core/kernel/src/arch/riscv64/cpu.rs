@@ -278,7 +278,7 @@ pub fn sync_instruction_fetch()
 /// Order this hart's instruction fetch after its earlier stores (`fence.i`,
 /// Zifencei).
 #[cfg(not(test))]
-fn fence_i()
+pub(super) fn fence_i()
 {
     // fence.i: invalidates this hart's instruction-fetch view so later fetches
     // observe every store this hart made, or observed, before it. No operands,
@@ -646,9 +646,16 @@ pub fn current_cpu() -> u32
     }
     #[cfg(test)]
     {
-        0
+        crate::host::arch::current_cpu()
     }
 }
+
+// The host tests' machine stands in for these.
+#[cfg(test)]
+pub use crate::host::arch::{
+    read_percpu_ptr, read_percpu_u32, restore_interrupts, save_and_disable_interrupts,
+    set_kernel_trap_stack,
+};
 
 /// Read the 32-bit word at byte `OFFSET` of this CPU's `PerCpuData` with
 /// one `tp`-relative load. Not `pure`: each call loads again, since other

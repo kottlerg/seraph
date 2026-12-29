@@ -23,6 +23,53 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
+#[cfg(test)]
+pub use crate::host::atomic;
+/// The atomics through which the CPUs see how a thread waits: `core`'s own. In
+/// the host tests each access is a step of the exploration (`crate::host`).
+#[cfg(not(test))]
+pub use core::sync::atomic;
+
+#[cfg(test)]
+pub use crate::host::spin_loop;
+/// The turn of a busy-wait on [`atomic`]s or locks: `core`'s own. In the host
+/// tests it waits for another CPU's write.
+#[cfg(not(test))]
+pub use core::hint::spin_loop;
+
+// ── Boot-written statics ──────────────────────────────────────────────────────
+
+/// A static the boot writes once, before any other CPU reads it: the value
+/// itself. In the host tests each world has its own (`crate::host`), so that
+/// tests running side by side share none.
+#[cfg(not(test))]
+pub type Booted<A> = A;
+#[cfg(test)]
+pub struct Booted<A>(A);
+
+/// The initial value of a [`Booted`] static.
+#[cfg(not(test))]
+pub const fn booted<A>(initial: A) -> Booted<A>
+{
+    initial
+}
+#[cfg(test)]
+pub const fn booted<A>(initial: A) -> Booted<A>
+{
+    Booted(initial)
+}
+
+#[cfg(test)]
+impl<A: 'static> core::ops::Deref for Booted<A>
+{
+    type Target = A;
+
+    fn deref(&self) -> &A
+    {
+        crate::host::own(&self.0)
+    }
+}
+
 // ── Spinlock ──────────────────────────────────────────────────────────────────
 
 /// A ticket spinlock that disables interrupts while held.
@@ -69,12 +116,12 @@ impl Spinlock
     /// release the lock will deadlock the CPU.
     pub unsafe fn lock_raw(&self) -> u64
     {
+        #[cfg(test)]
+        crate::host::before_lock(self);
         // SAFETY: the ticket is waited for at once, below.
-        let ticket = unsafe { self.take_ticket() };
-        // SAFETY: the ticket came from take_ticket on this lock, with
-        // interrupts disabled since; the flags go to the caller, whose
-        // contract is unlock_raw's.
-        unsafe { self.wait_ticket(ticket) }
+        let ticket = unsafe { self.draw_ticket() };
+        self.wait_served(&ticket);
+        ticket.saved
     }
 
     /// Take the next ticket for the lock without waiting for it, disabling
@@ -97,6 +144,18 @@ impl Spinlock
     /// from here to that release.
     pub unsafe fn take_ticket(&self) -> Ticket
     {
+        #[cfg(test)]
+        crate::host::before_ticket(self);
+        // SAFETY: the caller's contract is draw_ticket's.
+        unsafe { self.draw_ticket() }
+    }
+
+    /// The draw of [`take_ticket`][Self::take_ticket].
+    ///
+    /// # Safety
+    /// As for `take_ticket`.
+    unsafe fn draw_ticket(&self) -> Ticket
+    {
         let saved = save_and_disable_interrupts();
         Ticket {
             number: self.next_ticket.fetch_add(1, Ordering::Relaxed),
@@ -109,7 +168,24 @@ impl Spinlock
     /// it. A snapshot; never waits.
     pub fn no_ticket_outstanding(&self) -> bool
     {
+        #[cfg(test)]
+        crate::host::before_look(self);
         self.next_ticket.load(Ordering::Acquire) == self.now_serving.load(Ordering::Acquire)
+    }
+
+    /// Whether the lock is free: for the exploration, which asks between the
+    /// CPUs' steps.
+    #[cfg(test)]
+    pub fn is_free(&self) -> bool
+    {
+        self.serves(self.next_ticket.load(Ordering::Relaxed))
+    }
+
+    /// Whether the lock serves the ticket of this number.
+    #[cfg(test)]
+    pub fn serves(&self, number: u32) -> bool
+    {
+        self.now_serving.load(Ordering::Relaxed) == number
     }
 
     /// The number of tickets ever taken on the lock, modulo 2^32.
@@ -123,6 +199,8 @@ impl Spinlock
     /// lock. Never waits.
     pub fn ticket_served(&self, ticket: &Ticket) -> bool
     {
+        #[cfg(test)]
+        crate::host::before_look(self);
         self.now_serving.load(Ordering::Acquire) == ticket.number
     }
 
@@ -143,12 +221,20 @@ impl Spinlock
     )]
     pub unsafe fn wait_ticket(&self, ticket: Ticket) -> u64
     {
-        let Ticket { number, saved } = ticket;
-        while self.now_serving.load(Ordering::Acquire) != number
+        #[cfg(test)]
+        crate::host::before_serving(self, ticket.number);
+        self.wait_served(&ticket);
+        ticket.saved
+    }
+
+    /// Spin until `ticket`, taken on this lock, is served.
+    #[inline]
+    fn wait_served(&self, ticket: &Ticket)
+    {
+        while self.now_serving.load(Ordering::Acquire) != ticket.number
         {
             core::hint::spin_loop();
         }
-        saved
     }
 
     /// Wait until every ticket taken on the lock before this call has been
@@ -177,6 +263,8 @@ impl Spinlock
     /// `saved_flags` must be the value returned by the corresponding `lock_raw`.
     pub unsafe fn unlock_raw(&self, saved_flags: u64)
     {
+        #[cfg(test)]
+        crate::host::before_release(self);
         self.now_serving.fetch_add(1, Ordering::Release);
         restore_interrupts(saved_flags);
     }
@@ -193,6 +281,8 @@ impl Spinlock
     /// the value returned by the original `lock_raw`.
     pub unsafe fn release_lock_only(&self)
     {
+        #[cfg(test)]
+        crate::host::before_release(self);
         self.now_serving.fetch_add(1, Ordering::Release);
     }
 
@@ -212,6 +302,8 @@ impl Spinlock
     /// On `Some`, the returned `u64` must be passed verbatim to `unlock_raw`.
     pub unsafe fn try_lock_raw(&self) -> Option<u64>
     {
+        #[cfg(test)]
+        crate::host::before_try(self);
         let saved = save_and_disable_interrupts();
         // The lock is free iff no ticket is outstanding (next_ticket ==
         // now_serving). Claim it by bumping next_ticket from that value; the CAS
@@ -254,7 +346,6 @@ pub struct Ticket
 ///
 /// # Safety
 /// `saved_flags` must be the value returned by a prior `lock_raw` call.
-#[cfg(not(test))]
 pub unsafe fn restore_interrupts_from(saved_flags: u64)
 {
     restore_interrupts(saved_flags);
@@ -266,7 +357,6 @@ pub unsafe fn restore_interrupts_from(saved_flags: u64)
 /// Returns an opaque value to pass to [`restore_interrupts`].
 ///
 /// Delegates to the arch-specific implementation in `cpu`.
-#[cfg(not(test))]
 fn save_and_disable_interrupts() -> u64
 {
     // SAFETY: called only in kernel context (ring 0 / S-mode).
@@ -274,7 +364,6 @@ fn save_and_disable_interrupts() -> u64
 }
 
 /// Restore interrupt state saved by [`save_and_disable_interrupts`].
-#[cfg(not(test))]
 fn restore_interrupts(saved: u64)
 {
     // SAFETY: `saved` came from a matching `save_and_disable_interrupts` call;
@@ -283,17 +372,6 @@ fn restore_interrupts(saved: u64)
         crate::arch::current::cpu::restore_interrupts(saved);
     }
 }
-
-// In test builds, interrupts are not a concern; no-op stubs allow the rest of
-// the module to compile and run on the host.
-#[cfg(test)]
-fn save_and_disable_interrupts() -> u64
-{
-    0
-}
-
-#[cfg(test)]
-fn restore_interrupts(_saved: u64) {}
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 

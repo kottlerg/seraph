@@ -14,6 +14,8 @@
 //! - `code_stub.rs` — machine-code stub encoders for `unit::retype`
 //! - `user_controls.rs` — the instructions U-mode is denied, for
 //!   `integration::user_mode_controls`
+//! - `sleep.rs` — the authority over the system sleep and whether the firmware
+//!   offers one, for `unit::system_sleep`
 //! - `varstore.rs` — where the firmware variable store's flash lies and how it
 //!   is programmed, for `integration::varstore_isolation`
 //!
@@ -23,6 +25,8 @@
 //! - `sbi_call.rs` — `SYS_SBI_CALL` reaches the SBI firmware
 //! - `fp_refusal.rs` — an F/D instruction the hart refuses with the thread's
 //!   units on is the thread's illegal-instruction fault, not the first-use trap
+//! - `vstart.rs` — a thread's vector state survives a switch with `vstart` set,
+//!   and reaches no other thread
 //!
 //! Tier 2 scenarios:
 //! - `sbi_gating.rs` — `SYS_SBI_CALL` refuses the extensions, functions and
@@ -44,8 +48,10 @@ mod sbi_gating;
 mod sbi_shutdown;
 pub mod serial;
 mod single_step;
+pub mod sleep;
 pub mod user_controls;
 pub mod varstore;
+mod vstart;
 
 use init_protocol::InitInfo;
 
@@ -305,6 +311,8 @@ pub fn run_unit(ctx: &TestContext)
         "hw::fp_refused_instruction_faults",
         fp_refusal::refused_instruction_faults(ctx)
     );
+    crate::run_test!("fpu::vstart_saved_whole", vstart::saved_whole(ctx));
+    crate::run_test!("fpu::vstart_not_inherited", vstart::not_inherited(ctx));
 }
 
 /// Run every RISC-V-specific Tier I case: the exact count of a user-mode instruction counter

@@ -35,6 +35,7 @@ pub mod pmu;
 pub mod sbi;
 #[cfg(not(test))]
 pub mod scratch;
+pub mod sleep;
 pub mod sysinfo;
 pub mod thread;
 
@@ -57,7 +58,7 @@ use syscall::{
     SYS_KERNEL_LOG_READ, SYS_MEM_MAP, SYS_MEM_PROTECT, SYS_MEM_UNMAP, SYS_MEMORY_COPY,
     SYS_MEMORY_MERGE, SYS_MEMORY_SPLIT, SYS_MEMORY_WRITE, SYS_MEMORY_ZERO, SYS_MMIO_MAP,
     SYS_NOTIFICATION_SEND, SYS_NOTIFICATION_WAIT, SYS_PMU_BIND, SYS_PMU_CONFIGURE, SYS_POOL_DONATE,
-    SYS_SBI_CALL, SYS_SYSTEM_INFO, SYS_THREAD_EXIT, SYS_THREAD_GET_FAULT_HANDLER,
+    SYS_SBI_CALL, SYS_SYSTEM_INFO, SYS_SYSTEM_SLEEP, SYS_THREAD_EXIT, SYS_THREAD_GET_FAULT_HANDLER,
     SYS_THREAD_LIST_PAGES, SYS_THREAD_POST_UPCALL, SYS_THREAD_READ_MEM, SYS_THREAD_READ_REGS,
     SYS_THREAD_SET_AFFINITY, SYS_THREAD_SET_FAULT_HANDLER, SYS_THREAD_SET_PRIORITY,
     SYS_THREAD_SET_RUN_LIMIT, SYS_THREAD_SLEEP, SYS_THREAD_START, SYS_THREAD_WRITE_MEM,
@@ -486,7 +487,8 @@ unsafe fn deliver_copy_fault(tf: UserFrame, fault: UserCopyFault) -> SyscallExit
         UserAccess::Load
     }
     .fault_access_bit();
-    // SAFETY: kernel mode in the faulting thread's context, its tables active.
+    // SAFETY: kernel mode in the faulting thread's context, its tables active
+    // and interrupts off, as syscall entry left them.
     if unsafe { crate::arch::current::paging::copy_fault_present(fault.va) }
     {
         access |= syscall::FAULT_ACCESS_PRESENT;
@@ -857,6 +859,7 @@ syscall_handlers! {
         SYS_PMU_BIND => plain pmu::sys_pmu_bind,
         SYS_MEMORY_WRITE => restartable_continuing mem::sys_memory_write,
         SYS_MEMORY_COPY => continuing mem::sys_memory_copy,
+        SYS_SYSTEM_SLEEP => plain sleep::sys_system_sleep,
     }
     vacant { 9, 11, 12, 13, 20, 23, 24, 41, 42, 45, 48, 49, 51, 52, 53, 57, 59, 68, 70, 80, }
 }
@@ -2027,6 +2030,7 @@ mod resets_run_count_tests
         assert!(!resets_run_count(syscall::SYS_MEMORY_ZERO));
         assert!(!resets_run_count(syscall::SYS_MEMORY_WRITE));
         assert!(!resets_run_count(syscall::SYS_MEMORY_COPY));
+        assert!(!resets_run_count(syscall::SYS_SYSTEM_SLEEP));
         assert!(!resets_run_count(syscall::SYSCALL_NR_BOUND));
     }
 }

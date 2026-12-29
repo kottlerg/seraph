@@ -11,6 +11,7 @@ Utility crates shared across components, none of them a kernel/userspace ABI;
 | [`bench/`](bench/README.md) | Benchmark counters, the hardware event counters (feature `pmu`), sample statistics, and the one result line every benchmark reports, with its parser; `no_std`, no allocation |
 | [`boot-policy/`](boot-policy/README.md) | Parser of the boot-time policy, `/system/config/boot/policy.conf`, shared by devmgr and xtask, `no_std`, no allocation |
 | [`byte-size/`](byte-size/README.md) | A byte count in the form a size takes in a log message, the largest binary unit that gives a whole number, for every log line that prints a size, `no_std`, no dependencies |
+| [`cap-reaper/`](cap-reaper/README.md) | A thread that ends the capabilities a server's clients can derive from, each in turn, so no serving thread waits for a client's derived capabilities (virtio-blk) |
 | [`console-prefix/`](console-prefix/README.md) | The prefix of a console line in the system log's shape, `[sec.usfrac] LEVEL  [name] `, for its every writer and reader, `no_std`, no dependencies |
 | [`crash-report/`](crash-report/README.md) | Crash-report block emitter and parser, shared by crashd and xtask |
 | [`crypto/`](crypto/README.md) | In-OS crypto primitives — SHA-512 hashing, Ed25519 and ML-DSA-65 signature verification, Ed25519 and ML-DSA-65 key generation and signing for the host signer, and ChaCha20-Poly1305 AEAD, `no_std`, zero-dependency |
@@ -18,7 +19,7 @@ Utility crates shared across components, none of them a kernel/userspace ABI;
 | [`device-tracker/`](device-tracker/README.md) | A device class's current driver, followed across a driver restart, for `std` clients (terminal, gdbstub, debug-echo) |
 | [`driver-binding/`](driver-binding/README.md) | Driver declarations in the ELF note `.note.seraph.driver` (`driver_declaration!`) and the resource list devmgr delivers a bound driver |
 | [`elf/`](elf/README.md) | ELF64 parser — header validation, segment enumeration |
-| [`firmware-tables/`](firmware-tables/README.md) | Decoders of the firmware tables' formats — ACPI RSDP, XSDT, MCFG and MADT structures, DMAR remapping structures, SPCR, and the flattened device tree — shared by devmgr and the bootloader, `no_std`, no allocation |
+| [`firmware-tables/`](firmware-tables/README.md) | Decoders of the firmware tables' formats — ACPI RSDP, XSDT, MCFG and MADT structures, the FADT, DMAR remapping structures, SPCR, and the flattened device tree — shared by devmgr and the bootloader, `no_std`, no allocation |
 | [`font/`](font/README.md) | Embedded 9×20 bitmap font shared by every framebuffer console |
 | [`gdb-rsp/`](gdb-rsp/README.md) | GDB remote serial protocol — packet framing, packet parse and encode, and the target descriptions a stub serves |
 | [`hwrng-protocol/`](hwrng-protocol/README.md) | Wire protocol of the `hwrng` device class: the `READ(n)` label, its reply bound, and the `READ_AUTHORITY` right |

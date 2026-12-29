@@ -16,6 +16,8 @@
 //! - `code_stub.rs` — machine-code stub encoders for `unit::retype`
 //! - `user_controls.rs` — the instructions ring 3 is denied and the checks of
 //!   the controls it is granted, for `integration::user_mode_controls`
+//! - `sleep.rs` — the authority over the system sleep and the refusals of a
+//!   range that misses the sleep control register, for `unit::system_sleep`
 //! - `varstore.rs` — where the firmware variable store's flash lies and how it
 //!   is programmed, for `integration::varstore_isolation`
 //!
@@ -65,6 +67,7 @@ mod page_fault_present_bit;
 mod sbi_call;
 pub mod serial;
 mod single_step;
+pub mod sleep;
 mod speculation_controls;
 mod syscall_rflags_hardening;
 mod trap_redelivery;

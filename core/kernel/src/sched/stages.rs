@@ -306,22 +306,22 @@ pub fn query(word: u64) -> Option<u64>
 }
 
 /// Begin a switch: nothing without the `sched-stages` feature.
-#[cfg(all(not(test), not(feature = "sched-stages")))]
+#[cfg(any(test, not(feature = "sched-stages")))]
 #[inline]
 pub fn start(_cpu: usize) {}
 
 /// End a stage: nothing without the `sched-stages` feature.
-#[cfg(all(not(test), not(feature = "sched-stages")))]
+#[cfg(any(test, not(feature = "sched-stages")))]
 #[inline]
 pub fn lap(_cpu: usize, _stage: Stage) {}
 
 /// Commit a switch: nothing without the `sched-stages` feature.
-#[cfg(all(not(test), not(feature = "sched-stages")))]
+#[cfg(any(test, not(feature = "sched-stages")))]
 #[inline]
 pub fn before_switch(_cpu: usize) {}
 
 /// End a register switch: nothing without the `sched-stages` feature.
-#[cfg(all(not(test), not(feature = "sched-stages")))]
+#[cfg(any(test, not(feature = "sched-stages")))]
 #[inline]
 pub fn after_switch() {}
 

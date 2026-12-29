@@ -56,6 +56,7 @@ driver_binding::driver_declaration!(driver_binding::decl::Declaration {
     phys_access: true,
     reset: driver_binding::decl::Reset::None,
     tier: driver_binding::decl::Tier::Boot,
+    kept: false,
 });
 
 /// The driver's one [`Service`], shared by the service loop and the fault
@@ -172,7 +173,7 @@ fn main() -> !
             syscall::thread_exit();
         }
     };
-    let boot = match Delivery::from_list(&list)
+    let mut boot = match Delivery::from_list(&list)
     {
         Ok(boot) => boot,
         Err(e) =>
@@ -205,6 +206,7 @@ fn main() -> !
         // product does not saturate.
         units.push(Unit::new(va, r.pages.saturating_mul(PAGE_SIZE), anchor));
     }
+    boot.units.adopt_standing(|| units.iter().all(Unit::stands));
     let start = boot.units.start();
     // SAFETY: ipc_buf is this thread's registered IPC buffer.
     let Some(caps) = (unsafe { KernelCaps::new(info.memmgr_endpoint, ipc_buf, headroom::hold) })

@@ -286,12 +286,12 @@ reclaimed for a new one, but a number in active use is never reassigned.
 36  SYS_CAP_INFO                    82  SYS_PMU_BIND
 37  SYS_THREAD_SET_PRIORITY         83  SYS_MEMORY_WRITE
 38  SYS_THREAD_SET_AFFINITY         84  SYS_MEMORY_COPY
-39  SYS_THREAD_READ_REGS
+39  SYS_THREAD_READ_REGS            85  SYS_SYSTEM_SLEEP
 ```
 
-**Implementation status.** Each of the 65 numbers above has a handler. The vacant numbers below
+**Implementation status.** Each of the 66 numbers above has a handler. The vacant numbers below
 the bound (9, 11, 12, 13, 20, 23, 24, 41, 42, 45, 48, 49, 51, 52, 53, 57, 59, 68, 70 and 80) and
-every number at or past `SYSCALL_NR_BOUND` (85) return `UnknownSyscall`.
+every number at or past `SYSCALL_NR_BOUND` (86) return `UnknownSyscall`.
 
 The set holds one call per mechanism. Calls are one when they share their checks and their kernel
 path, and apart when one number would only move a branch into the kernel, or when the difference is
@@ -1453,7 +1453,7 @@ it drops it (see [capability-internals.md](capability-internals.md#storage-hybri
 Storage: Hybrid Radix Directory), and a thread's teardown reaches the IPC source it was parked on
 only through a binding that proves the source live (see
 [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol) §
-`dealloc_object(Thread)` Drain Protocol, step 11); a waker that claimed the thread holds the source
+`dealloc_object(Thread)` Drain Protocol, step 10); a waker that claimed the thread holds the source
 live until its wake completes (device IRQ delivery through the reference its binding holds on the
 Notification, fault delivery through its pin on the endpoint, the death post through the observer
 binding's reference; see
@@ -3275,16 +3275,16 @@ Route a wired interrupt line at its controller, and hold the route through the c
 
 **Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
 
-A line not routed is routed in `mode`, masked, to one CPU, the next in turn that the kernel's
-current formats can name and that has a free slot ([arch-interface.md](arch-interface.md)
-§ `interrupts`). On x86-64 the line's GSI is given a device IDT vector of that CPU and its I/O
-APIC redirection entry is programmed: with interrupt remapping off (§ `SYS_IRQ_REMAP`) in the
-compatibility format, naming the CPU's APIC id; with it on in the remappable format, naming the
-handle of the vector's remapping entry (`CAP_INFO_IRQ_REMAP_ENTRY`; handle bits 14:0 in entry
-bits 63:49, the format bit 48, handle bit 15 in bit 11, and the vector kept in bits 7:0, which an
-I/O APIC matches against an EOI). On RISC-V the interrupt id's APLIC source is given a target
-hart and an interrupt identity in that hart's supervisor-level IMSIC file. `irq_cap`'s own object
-becomes the route's holder.
+A line not routed is routed in `mode`, masked, to one CPU: the boot CPU, or, when the kernel's
+current formats cannot name it or it has no free slot, the next CPU in turn that takes the line
+([arch-interface.md](arch-interface.md) § `interrupts`). On x86-64 the line's GSI is given a device
+IDT vector of that CPU and its I/O APIC redirection entry is programmed: with interrupt remapping
+off (§ `SYS_IRQ_REMAP`) in the compatibility format, naming the CPU's APIC id; with it on in the
+remappable format, naming the handle of the vector's remapping entry (`CAP_INFO_IRQ_REMAP_ENTRY`;
+handle bits 14:0 in entry bits 63:49, the format bit 48, handle bit 15 in bit 11, and the vector
+kept in bits 7:0, which an I/O APIC matches against an EOI). On RISC-V the interrupt id's APLIC
+source is given a target hart and an interrupt identity in that hart's supervisor-level IMSIC file.
+`irq_cap`'s own object becomes the route's holder.
 
 A line already routed in `mode` gains the object as a further holder; through an object that holds
 the route already the call changes nothing. The route, and so the line's CPU, slot and mode, lasts
@@ -3594,23 +3594,30 @@ Query a scalar system value. Returns a single `u64` in `rax`/`a0` — no buffer 
 | # | Name | Description |
 |---|---|---|
 | 0 | `info_type` | Which value to query (see `SystemInfoType` below) |
-| 1 | `class`, `view`, `cpu`, `from` or `word` | `StackHighWater`: the stack class (`STACK_CLASS_IDLE` 0, `STACK_CLASS_THREAD` 1, `STACK_CLASS_HANDOFF` 2). `SpeculationControls`: the view (`SPECULATION_VIEW_INPUTS` 0, `SPECULATION_VIEW_SELECTED` 1, `SPECULATION_VIEW_IN_EFFECT` 2). `SmtSibling`: the CPU index. `CpuNode`: the CPU index. `NodeDistance`: the node to measure from. `SchedStages`: the word (`SCHED_STAGE_LOCK` 0 to `SCHED_STAGE_SWITCH` 8, `SCHED_STAGES_SWITCHES` 9, `SCHED_STAGES_RESUMES` 10, `SCHED_STAGES_ARM` 11). `LateTicks`: the word (`LATE_TICKS_NEXT` 0, `LATE_TICKS_SPAN` 1, `LATE_TICKS_LOST` 2). Ignored by every other `info_type`, for which the `shared/syscall` wrapper passes 0 |
-| 2 | `to` | `NodeDistance`: the node to measure to. Ignored by every other `info_type` |
+| 1 | `class`, `view`, `cpu`, `from` or `word` | `StackHighWater`: the stack class (`STACK_CLASS_IDLE` 0, `STACK_CLASS_THREAD` 1, `STACK_CLASS_HANDOFF` 2). `SpeculationControls`: the view (`SPECULATION_VIEW_INPUTS` 0, `SPECULATION_VIEW_SELECTED` 1, `SPECULATION_VIEW_IN_EFFECT` 2). `SmtSibling`: the CPU index. `CpuNode`: the CPU index. `NodeDistance`: the node to measure from. `SchedStages`: the word (`SCHED_STAGE_LOCK` 0 to `SCHED_STAGE_SWITCH` 8, `SCHED_STAGES_SWITCHES` 9, `SCHED_STAGES_RESUMES` 10, `SCHED_STAGES_ARM` 11). `LateTicks`: the word (`LATE_TICKS_NEXT` 0, `LATE_TICKS_SPAN` 1, `LATE_TICKS_LOST` 2). `CpuStop`: the word (`CPU_STOP_STOP` 1, `CPU_STOP_START` 2). Ignored by every other `info_type`, for which the `shared/syscall` wrapper passes 0 |
+| 2 | `to` or `cpu` | `NodeDistance`: the node to measure to. `CpuStop`: the CPU index. Ignored by every other `info_type` |
+| 3 | `sched_cap` | `CpuStop`: a `SchedControl` capability. Ignored by every other `info_type` |
 
 **Return:** `rax`/`a0`: the queried value on success; negative `SyscallError` on failure.
 
-**Capability requirement:** None.
+**Capability requirement:** None, except for `CpuStop`, which needs a `SchedControl` capability
+whose band covers every settable level, `PRIORITY_MIN` to `PRIORITY_MAX`
+([cpu-stop.md](cpu-stop.md) § The test entry).
 
-**Errors:** `InvalidArgument` (unknown `info_type`, unknown `class` for `StackHighWater`,
-unknown `view` for `SpeculationControls`, a `SmtSibling` index at or past `CpuCount`, an unknown
-`word` for `SchedStages` or `LateTicks`, a `CpuNode` index at or past `CpuCount`, a
-`NodeDistance` node at or past `NodeCount`, or `SchedStages` from a kernel built without its
-`sched-stages` feature);
-`NotSupported` (`StackHighWater` handoff class, when the kernel could not locate the handoff
-stack; `SpeculationControls` on riscv64); `InvalidState` (`IdleHalts`, `FairTicks` or `LateTicks`,
-when the calling thread has made no call of that query, or made its previous one on another CPU;
-`LATE_TICKS_SPAN`, when the last `LATE_TICKS_NEXT` returned no record or the ring has overwritten
-it since).
+**Errors:** `InvalidArgument` (unknown `info_type`, unknown `class` for `StackHighWater`, unknown
+`view` for `SpeculationControls`, a `SmtSibling` index at or past `CpuCount`, an unknown `word` for
+`SchedStages` or `LateTicks`, a `CpuNode` index at or past `CpuCount`, a `NodeDistance` node at or
+past `NodeCount`, `SchedStages` from a kernel built without its `sched-stages` feature, an unknown
+`word`, the boot CPU, or an index at or past `CpuCount` for `CpuStop`, or `CpuStop` from a kernel
+built without debug assertions); `InvalidCapability` and `InsufficientRights` (`CpuStop`, when
+`sched_cap` names no `SchedControl` capability, or one with a narrower band); `WouldBlock`
+(`CpuStop`, when another stop or start is under way, or the CPU did not stop in time and runs on);
+`NotSupported` (`StackHighWater` handoff class, when the kernel could not locate the handoff stack;
+`SpeculationControls` on riscv64; `CpuStop`, when the firmware refused the stop and the CPU runs
+on); `InvalidState` (`CpuStop` of the caller's own CPU, a stop of a stopped CPU, or a start of one
+that is not; `IdleHalts`, `FairTicks` or `LateTicks`, when the calling thread has made no call of
+that query, or made its previous one on another CPU; `LATE_TICKS_SPAN`, when the last
+`LATE_TICKS_NEXT` returned no record or the ring has overwritten it since).
 
 ### `SystemInfoType`
 
@@ -3830,6 +3837,17 @@ pub enum SystemInfoType
     /// with no capability, with which a test pinned to a CPU tells a host hold
     /// of that vCPU from a delay the guest caused.
     LateTicks           = 22,
+
+    /// Stop the application processor arg2 names, or start it again, as the
+    /// word in arg1 says (CPU_STOP_STOP 1, CPU_STOP_START 2), for a caller
+    /// whose SchedControl capability in arg3 covers every settable level:
+    /// the threads queued on a stopped CPU, those pinned to it, and those whose
+    /// deadline is on its sleep list wait for its start whatever their level.
+    /// Returns 0 once the CPU has halted, or once it is online again. A CPU
+    /// that does not start again halts the system. A test entry (cpu-stop.md
+    /// § The test entry): only a kernel built with debug assertions answers it,
+    /// and every other one answers InvalidArgument.
+    CpuStop             = 23,
 }
 ```
 
@@ -3874,6 +3892,60 @@ call's extension.
 (extension, function or argument value outside the kernel floor), `InvalidCapability`,
 `InsufficientRights`
 (`SbiControl` cap lacks the extension's required right).
+
+---
+
+### `SYS_SYSTEM_SLEEP` (85)
+
+Put the machine to sleep, ACPI S3 on x86-64 and SBI System Suspend on riscv64
+([power-management.md](../../../docs/power-management.md) § The Sleep Entry).
+
+**Implementation status.** The call makes every check below and then returns `NotSupported` in place
+of the sleep: neither architecture has a resume path yet
+([#1934](https://github.com/kottlerg/seraph/issues/1934) on x86-64,
+[#1933](https://github.com/kottlerg/seraph/issues/1933) on riscv64).
+
+**Arguments:**
+
+| # | Name | Description |
+|---|---|---|
+| 0 | `authority` | x86-64: an `IoPort` capability with `Use`, or an `Mmio` capability with `Map` and `Write`, whose range covers the whole sleep control register. riscv64: an `SbiControl` capability with `Suspend` |
+| 1 | `operand` | x86-64: `SLP_TYPa` in bits 0 to 2 and `SLP_TYPb` in bits 8 to 10, the values of the state's `\_Sx_` object, every other bit 0 (`sleep_operand` and `sleep_types` in `abi/syscall`). riscv64: 0 |
+| 2 to 5 | | 0 |
+
+**Return:** `rax`/`a0`: 0 after a wake; `SyscallError` when the machine did not sleep.
+
+The sleep control register is `PM1a_CNT_BLK`, two ports, on ACPI fixed hardware, and
+`SLEEP_CONTROL_REG`, one port or one byte of memory, on hardware-reduced ACPI. The kernel takes its
+address, and those of the registers written or read beside it, from `BootInfo.sleep`
+([initialization.md](initialization.md) § Phase 6). No capability over `PM1b_CNT_BLK` is asked for:
+a sleep needs both writes, and the caller names the second only by its type. On riscv64 the kernel
+names SUSP's one standard sleep type itself.
+
+No argument names an address or a register, so no caller chooses where the machine resumes.
+
+The checks are made in this order, and the first that fails gives the error:
+
+1. The operand is well formed and arguments 2 to 5 are 0, else `InvalidArgument`.
+2. `authority` names a capability of an accepted type (else `InvalidCapability`) with the type's
+   rights (else `InsufficientRights`). A caller this refuses learns nothing of the platform. On
+   x86-64 the capability's range is not judged here, so the holder of one over other ports or
+   another aperture learns from check 3 whether the platform can sleep, and nothing past check 4.
+3. The platform can sleep, else `NotSupported`: on x86-64 the kernel accepted the handover's sleep
+   registers, on riscv64 the firmware offered SUSP when probed at boot.
+4. On x86-64 the capability's range covers the whole sleep control register, in its space, else
+   `InsufficientRights`.
+5. Every wired line with a binding is delivered to the boot CPU, else `NotSupported`. A line is
+   placed on another only when the boot CPU cannot take it (§ `SYS_IRQ_ROUTE`).
+6. Last, both conditions of the lines in one hold of the routing lock: check 5 again, and no
+   binding of a line owes an acknowledgement, else `Interrupted`. A binding owes one from its
+   creation and from each delivery until its `SYS_IRQ_ACK`. A message-signaled target owes
+   nothing.
+
+**Capability requirement:** as argument 0.
+
+**Errors:** `InvalidArgument`, `InvalidCapability`, `InsufficientRights`, `NotSupported`,
+`Interrupted`, each as the list above gives it.
 
 ---
 
@@ -4234,7 +4306,7 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
 | `KLOG_READ_MAX` | 16384 | Most bytes one `SYS_KERNEL_LOG_READ` writes |
 | `KLOG_STALL_MS` | 1000 | Milliseconds an attached kernel log reader may leave a record unread, measured from its append or from the reader's last read of a new record when that came later, before the kernel writes its lines directly |
 | `PMU_CONFIGURE_MAX` | 8 | Most events one `SYS_PMU_CONFIGURE` takes |
-| `BOOT_PROTOCOL_VERSION` | 32 | Expected version in `BootInfo.version` |
+| `BOOT_PROTOCOL_VERSION` | 34 | Expected version in `BootInfo.version` |
 
 The values are those of the [`abi/syscall`](../../../abi/syscall/src/lib.rs) and
 [`abi/boot-protocol`](../../../abi/boot-protocol/src/lib.rs) crates, which are the

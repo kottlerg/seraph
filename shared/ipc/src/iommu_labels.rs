@@ -172,7 +172,8 @@ pub const REMAP_SET: u64 = 10;
 ///
 /// Request: `data[0]` = the entry's handle. Reply: as [`REMAP_SET`].
 pub const REMAP_CLEAR: u64 = 11;
-/// Make a restarted driver's tables the ones the units translate through.
+/// End devmgr's replay to a restarted driver, whose tables are from then on
+/// the ones the units translate through.
 ///
 /// A driver devmgr restarts after its predecessor died finds every unit
 /// translating from the root page devmgr keeps for it (its anchor,
@@ -188,8 +189,14 @@ pub const REMAP_CLEAR: u64 = 11;
 /// no [`REMAP_SETUP`] was made since. From the reply on no unit reaches a
 /// page of the dead instance's.
 ///
+/// A driver whose units lost their state in a system sleep
+/// (`driver_binding::resources::FLAG_REBUILD`) sets each up empty, as at
+/// boot, and builds the replayed domains in place, so its `COMMIT` writes
+/// nothing. One that finds every unit kept its state adopts them, and
+/// commits as a restarted driver does.
+///
 /// Request: no words. Reply: empty body, label `SUCCESS`, or an
-/// error code: `INVALID_REQUEST` from a driver not started to adopt or
+/// error code: `INVALID_REQUEST` from a driver that takes no replay or
 /// one that has taken a `COMMIT` already, `HARDWARE_TIMEOUT` when a unit
 /// does not complete a command, after which the driver refuses every later
 /// request that would change a table.
@@ -204,8 +211,8 @@ pub const COMMIT: u64 = 12;
 /// mapping, while devmgr's hold space keeps the frames from any other owner
 /// for as long as the mapping stands
 /// (`docs/device-management.md` § DMA-Safe Teardown). So the request
-/// carries no cap. A driver takes it only between its start as the
-/// successor of a dead instance and its [`COMMIT`].
+/// carries no cap. A driver takes it only between its start with
+/// `FLAG_ADOPT` or `FLAG_REBUILD` and its [`COMMIT`].
 ///
 /// Request: `data[0]` = domain, `data[1]` = the IOVA of the first byte,
 /// page-aligned, `data[2]` = access (`devmgr_dma_labels::ACCESS_*`),
@@ -213,8 +220,7 @@ pub const COMMIT: u64 = 12;
 /// `data[4]` = the length, a nonzero multiple of the page size. [`UNMAP`]
 /// and [`BLOCK`] withdraw the range as one [`MAP`] installed, with no cap
 /// to delete. Reply: empty body, label `SUCCESS`, or an error code;
-/// `INVALID_REQUEST` from a driver that did not adopt its units or has
-/// committed.
+/// `INVALID_REQUEST` from a driver that takes no replay or has committed.
 pub const MAP_HELD: u64 = 13;
 
 /// Entries one remapping table holds at most ([`REMAP_SETUP`]): a

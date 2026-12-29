@@ -336,9 +336,9 @@ them (§ Forced return mitigations).
 | `BHI_DIS_S` | `bhi_dis_s` | `bhi` is `Kernel` and the CPU enumerates `BHI_CTRL` | `IA32_SPEC_CTRL.BHI_DIS_S` (bit 10) set on every CPU |
 | Branch history clearing | `bhb_clear` | `bhi` is `Kernel`, without `BHI_CTRL` | Every entry from user mode |
 | `VERW` on exit | `verw_exit` | `mds`, `tsx_async_abort`, `mmio_stale_data`, `reg_file_data_sampling` or `tsa` is `Kernel` | Every return to user mode |
-| `VERW` before idle | `verw_idle` | `mds` or `tsa` is `Kernel` | Before the idle loop's `hlt` or `mwait` |
+| `VERW` before idle | `verw_idle` | `mds` or `tsa` is `Kernel` | Before the idle loop's `hlt` or `mwait`, and before the `hlt` of a CPU that stops |
 | RSB fill on switch | `rsb_fill_switch` | Retpoline is selected and the CPU has `rsb_alternate` | Every context switch |
-| RSB fill after IBPB | `rsb_fill_ibpb` | The CPU has `ibpb_leaves_rsb` | After every IBPB the kernel issues |
+| RSB fill after IBPB | `rsb_fill_ibpb` | The CPU has `ibpb_leaves_rsb` | After every IBPB on entry |
 | `DOITM` | `doitm` | The CPU enumerates `DOITM` | `IA32_UARCH_MISC_CTL.DOITM` (MSR 1B01H, bit 0) set on every CPU |
 | IBPB on entry | `ibpb_entry` | `retbleed` is `Kernel` without `rsb_alternate` (branch type confusion), or `spec_rstack_overflow` is `Kernel`; and the CPU enumerates IBPB and has no `ibpb_leaves_brtype` | `IA32_PRED_CMD.IBPB` (MSR 49H, bit 0) written on every entry from user mode |
 | STIBP | `stibp` | IBPB on entry is selected and the CPU enumerates STIBP | `IA32_SPEC_CTRL.STIBP` (bit 1) set on every CPU |
@@ -359,19 +359,26 @@ place of its earlier `lfence`/`jmp` sequence (AMD-SB-1036).
 
 The kernel is built with every indirect branch through a thunk: `cargo xtask build` passes
 `-Zretpoline-external-thunk` to the x86-64 kernel and its `-Z build-std` crates
-([docs/build-system.md](../../../docs/build-system.md) § Custom Targets), which sends each
-indirect call and jump the compiler emits to `__x86_indirect_thunk_r11` and lowers no `match` to
-a jump table. The kernel's thunk tests a flag that `install` sets. With retpoline selected it
-runs the sequence: a `call` whose return the RSB predicts into a `pause; lfence` loop, and a
-`ret` to the target. Otherwise it runs `lfence; jmp r11`, where the `lfence` keeps a
-mispredicted test of the flag from reaching the plain jump on a part that needs the sequence. The
-assembly stubs have three indirect branches of their own. `switch`'s resume without shadow
-stacks goes through the thunk. `shadow_stack::enable` ends in a plain `jmp r11` to its caller,
-outside the thunk: it runs only where shadow stacks turn on, which `shadow_stack::decide` allows
-only when retpoline is not selected (below), so the jump never needs the sequence. The AP
-trampoline's long-mode relay (`ap_trampoline.rs`) ends in a plain `jmp rax` to the AP's entry
-function, outside the thunk: it runs once per AP, in Phase 8, before any thread has entered user
-mode on any CPU, so no prediction user mode trained can steer it.
+([docs/build-system.md](../../../docs/build-system.md) § Custom Targets), which sends each indirect
+call and jump the compiler emits to `__x86_indirect_thunk_r11` and lowers no `match` to a jump
+table. The kernel's thunk tests a flag that `install` sets. With retpoline selected it runs the
+sequence: a `call` whose return the RSB predicts into a `pause; lfence` loop, and a `ret` to the
+target. Otherwise it runs `lfence; jmp r11`, where the `lfence` keeps a mispredicted test of the
+flag from reaching the plain jump on a part that needs the sequence. The assembly stubs have two
+indirect branches of their own, and the AP trampoline one. `switch`'s resume without shadow stacks
+goes through the thunk. `shadow_stack::enable` ends in a plain `jmp r11` to its caller, outside the
+thunk: it runs only where shadow stacks turn on, which `shadow_stack::decide` allows only when
+retpoline is not selected (below), so the jump never needs the sequence. The AP trampoline's
+long-mode relay (`ap_trampoline.rs`) takes the retpoline sequence to the AP's entry function,
+whatever is selected: it cannot reach the thunk, and shadow stacks are off there.
+
+An application processor that starts again after a stop ([cpu-stop.md](cpu-stop.md)) ran user mode
+before it, and it runs the kernel's entry before it sets its own controls
+(`mitigation::apply_this_cpu`), so for that time no IBRS covers its indirect branches. As it stops,
+after its last thread, it issues an IBPB where the CPU has one (`mitigation::ibpb_for_stop`), which
+flushes what user mode trained. An SMT sibling that runs user mode during the start can train the
+predictions both threads share. A system sleep leaves none: every CPU that could run a thread is
+stopped, and the boot CPU runs the sleep path. The test entry, which debug kernels alone have, can.
 
 The cost of the thunk where retpoline is not selected (a call, a compare and an `lfence` per
 indirect branch) is not measured.
@@ -557,7 +564,8 @@ and loads nothing but the frame the CPU pushed, so it runs none. The operand is 
 segment selector, a writable one as Intel's MDS guidance asks.
 
 Where `mds` or `tsa` is `Kernel`, the idle loop also runs `VERW` before `hlt` or `mwait`
-(`cpu::halt_until_interrupt`, `cpu::wait_on_word`): the halted thread's buffers are repartitioned to
+(`cpu::halt_until_interrupt`, `cpu::wait_on_word`), and so does a CPU that stops before its last
+`hlt` (`ap_trampoline::halt_until_start`): the halted thread's buffers are repartitioned to
 the SMT sibling (Intel's MDS guidance; TSA-TG). `report` logs a warning when `VERW` is selected on a
 CPU that enumerates none of `MD_CLEAR` (`CPUID.(EAX=07H,ECX=0):EDX[10]`), `RFDS_CLEAR` or
 `VERW_CLEAR` (`CPUID Fn8000_0021 EAX[5]`): its microcode clears nothing.
@@ -576,9 +584,11 @@ taking a prediction user mode trained (§ Return predictions), so the switch fil
 beside it.
 
 Where an IBPB does not clear the RSB (`ibpb_leaves_rsb`), the fill after an IBPB is selected.
-The kernel issues an IBPB only on entry from user mode, where the IBPB on entry is selected, and
+The kernel issues an IBPB on entry from user mode, where the IBPB on entry is selected, and
 the fill follows it there (§ IBPB on entry); with the IBPB on entry not selected, the control is in
-effect but nothing runs it.
+effect but nothing runs it. The IBPB of a CPU that stops (§ Branch target injection) takes no fill:
+each return from there to the halt pairs with a call made since the entry from user mode, and the
+start begins with no caller.
 
 The user-to-kernel boundary needs no other fill, since SMEP is enabled (§ Predictor behaviours).
 SMEP is required: `cpu::verify_baseline` refuses a CPU without it, and `cpu::enable_smep_smap`
@@ -728,7 +738,7 @@ Intel pages are under
 ## Summarized By
 
 [core/kernel/README.md](../README.md), [Architecture Abstraction Layer](arch-interface.md),
-[Kernel Initialization Sequence](initialization.md),
+[Stopping and Restarting a CPU](cpu-stop.md), [Kernel Initialization Sequence](initialization.md),
 [Capability Model](../../../docs/capability-model.md),
 [Platform Requirements](../../../docs/platform-requirements.md),
 [Threat Model](../../../docs/threat-model.md),

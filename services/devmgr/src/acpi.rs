@@ -31,7 +31,6 @@
 
 use std::sync::mpsc;
 
-use firmware::acpi::{FadtBlock, FixedRegister, ResetRegister, SleepRegister};
 use firmware::acpid::{
     Address, ConfigAccess, ConfigError, ConfigOp, Disagreement, Grants, HostBus, Osc, PageUse,
     PrtMode, Push, Range, Space,
@@ -39,12 +38,14 @@ use firmware::acpid::{
 use firmware::acpid_request::Request;
 use firmware::resource::CarveError;
 use firmware::turn::{ACPI_JOBS, Turn};
+use firmware_tables::fadt::{FadtBlock, FixedRegister, ResetRegister, SleepRegister};
 use ipc::IpcMessage;
 use ipc::devmgr_errors as errors;
 use ipc::devmgr_labels as labels;
 
 use crate::caps::{DevmgrCaps, Firmware};
 use crate::hotplug::Hotplug;
+use crate::sleep::Devices;
 use crate::{IrqRangeAllocator, arch, bind, tables};
 
 /// The data words of the longest reply, `QUERY_HOST_BRIDGE`'s.
@@ -94,25 +95,25 @@ impl Reply
 }
 
 /// A request posted to the control thread and the channel its reply goes
-/// back on.
-pub struct Job
+/// back on: one of acpid's, or a step of the device phase ([`crate::sleep`]).
+pub struct Job<R = Request>
 {
-    request: Request,
-    reply: mpsc::SyncSender<Reply>,
+    pub(crate) request: R,
+    pub(crate) reply: mpsc::SyncSender<Reply>,
 }
 
 /// The worker's end of the control thread's job channel.
-pub type Jobs = mpsc::Sender<Job>;
+pub type Jobs<R = Request> = mpsc::Sender<Job<R>>;
 
 /// Post `request` to the control thread through `jobs`, wake it with `signal`,
 /// wait for its reply, and leave that in `reply`: the caller holds a place
 /// among the requests that wait ([`firmware::waits::Waits`]). A reply that is
 /// not delivered deletes the cap it carried, a copy of what devmgr keeps.
 /// Replies `INVALID_REQUEST` when the control thread cannot take the job.
-pub fn run_on_control(
-    jobs: &Jobs,
+pub fn run_on_control<R>(
+    jobs: &Jobs<R>,
     signal: impl FnOnce(),
-    request: Request,
+    request: R,
     reply: &mut ipc::serve::Reply,
 )
 {
@@ -203,17 +204,17 @@ pub struct AcpiService
     /// The FACS, which no grant reaches.
     facs: Option<Range>,
     /// The FADT's `SCI_INT`, `None` when it names no SCI
-    /// (`firmware::acpi::fadt_sci_int`).
+    /// (`firmware_tables::fadt::fadt_sci_int`).
     sci_int: Option<u16>,
     /// Whether devmgr has served acpid the SCI in this boot, so a later
     /// request comes from a restarted acpid.
     sci_served: bool,
     /// The FADT's `SLEEP_CONTROL_REG` and `SLEEP_STATUS_REG`, `None` each
     /// when the FADT is not hardware-reduced or names no usable register
-    /// (`firmware::acpi::fadt_sleep_register`).
+    /// (`firmware_tables::fadt::fadt_sleep_register`).
     sleep: [Option<FixedRegister>; 2],
     /// The FADT's `RESET_REG` and `RESET_VALUE`, `None` when it names no
-    /// usable one (`firmware::acpi::fadt_reset_register`).
+    /// usable one (`firmware_tables::fadt::fadt_reset_register`).
     reset: Option<ResetRegister>,
 }
 
@@ -233,22 +234,23 @@ impl AcpiService
             .map(|span| (span.base, span.end))
             .collect();
         let facs_phys = tables::locate_table_by_sig(firmware, *b"FACP").and_then(|fadt| {
-            tables::with_acpi_table(firmware, fadt, firmware::acpi::fadt_facs_phys)
+            tables::with_acpi_table(firmware, fadt, firmware_tables::fadt::fadt_facs_phys)
         });
-        let sci_int = tables::locate_table_by_sig(firmware, *b"FACP")
-            .and_then(|fadt| tables::with_acpi_table(firmware, fadt, firmware::acpi::fadt_sci_int));
+        let sci_int = tables::locate_table_by_sig(firmware, *b"FACP").and_then(|fadt| {
+            tables::with_acpi_table(firmware, fadt, firmware_tables::fadt::fadt_sci_int)
+        });
         let sleep = [SleepRegister::Control, SleepRegister::Status].map(|register| {
             tables::locate_table_by_sig(firmware, *b"FACP").and_then(|fadt| {
                 tables::with_acpi_table(firmware, fadt, |bytes| {
-                    firmware::acpi::fadt_sleep_register(bytes, register)
+                    firmware_tables::fadt::fadt_sleep_register(bytes, register)
                 })
             })
         });
         let reset = tables::locate_table_by_sig(firmware, *b"FACP").and_then(|fadt| {
-            tables::with_acpi_table(firmware, fadt, firmware::acpi::fadt_reset_register)
+            tables::with_acpi_table(firmware, fadt, firmware_tables::fadt::fadt_reset_register)
         });
         let facs = facs_phys.and_then(|base| {
-            firmware::acpid::grant_range(Space::Memory, base, firmware::acpi::FACS_MIN_LEN)
+            firmware::acpid::grant_range(Space::Memory, base, firmware_tables::fadt::FACS_MIN_LEN)
         });
         match facs_phys
         {
@@ -299,17 +301,29 @@ impl AcpiService
     /// deleted. An `ACPI_HOTPLUG` job is posted to `hotplug` instead, whose
     /// job replies ([`Hotplug::post_acpi`]). Returns whether more can be
     /// posted, so the control loop goes round without waiting.
+    ///
+    /// During a system sleep's device phase, which `devices` says, a request
+    /// it does not allow is refused `BUSY`: a slot's job, which binds or
+    /// withdraws, throughout; and the SCI, whose remapping entry the IOMMU
+    /// driver writes, while no unit may be called.
     pub fn run(
         &mut self,
         records: &bind::Records,
         caps: &mut DevmgrCaps,
         irq_range: &mut IrqRangeAllocator,
         hotplug: &Hotplug,
+        devices: Devices,
     ) -> bool
     {
         let mut turn = Turn::new(ACPI_JOBS);
         while let Some(Job { request, reply }) = turn.next(|| self.jobs.try_recv().ok())
         {
+            if (devices != Devices::Running && matches!(request, Request::Hotplug { .. }))
+                || (devices == Devices::Asleep && matches!(request, Request::Sci))
+            {
+                let _ = reply.send(Reply::status(errors::BUSY));
+                continue;
+            }
             if let Request::Hotplug { event, port } = request
             {
                 hotplug.post_acpi(event, port, reply);

@@ -22,11 +22,11 @@ use alloc::vec::Vec;
 use ipc::devmgr_errors as errors;
 use ipc::devmgr_labels::{self as labels, RegistryOp};
 
-use crate::acpi::SleepRegister;
 use crate::acpid::{
     Address, ConfigOp, Osc, PRT_DEVICES, PrtMode, PrtTable, Space, Window, prt_from_words,
     windows_from_words,
 };
+use firmware_tables::fadt::SleepRegister;
 
 /// A hotplug event acpid posts for a slot the firmware drives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,7 +128,10 @@ pub fn decode(op: RegistryOp, words: &[u64]) -> Result<Request, u64>
         | RegistryOp::Device
         | RegistryOp::WatchClass
         | RegistryOp::DeclineRestart
-        | RegistryOp::DeviceLocation => None,
+        | RegistryOp::DeviceLocation
+        | RegistryOp::SleepStep
+        | RegistryOp::WakeStep
+        | RegistryOp::AbortStep => None,
     }
     .ok_or(errors::INVALID_REQUEST)
 }

@@ -13,8 +13,8 @@
 //! | [`kind::MMIO`] | 1 `Mmio` cap | PCI BAR index or [`NO_BAR`], physical base, bytes (non-zero), offset in the BAR (0 with [`NO_BAR`]) | no |
 //! | [`kind::IO_PORT`] | 1 `IoPort` cap | base port, port count (non-zero) | no |
 //! | [`kind::INTERRUPT`] | 1 to `MSG_CAP_SLOTS_MAX` `Interrupt` caps, one per vector | [`InterruptKind`], first vector, `SYS_IRQ_REGISTER` mode | no |
-//! | [`kind::END`] | the present endpoint slots | presence word of the slots ([`SLOT_SERVICE`], [`SLOT_DEVMGR_QUERY`], [`SLOT_DMA`]), packed by `ipc::bootstrap::pack_slots` | yes |
-//! | [`kind::IOMMU_UNIT`] | 1 `Memory` cap, the unit's anchor | PCI segment, flags ([`FLAG_INCLUDE_PCI_ALL`], [`FLAG_ADOPT`]), then one [`Scope`] word per function or bus range the unit names, at most [`MAX_UNIT_SCOPES`] | no |
+//! | [`kind::END`] | the present endpoint slots | presence word of the slots ([`SLOT_SERVICE`], [`SLOT_DEVMGR_QUERY`], [`SLOT_DMA`], [`SLOT_CONTROL`]), packed by `ipc::bootstrap::pack_slots` | yes |
+//! | [`kind::IOMMU_UNIT`] | 1 `Memory` cap, the unit's anchor | PCI segment, flags ([`FLAG_INCLUDE_PCI_ALL`], [`FLAG_ADOPT`], [`FLAG_REBUILD`]), then one [`Scope`] word per function or bus range the unit names, at most [`MAX_UNIT_SCOPES`] | no |
 //!
 //! Resource rounds come first, in the device record's order, then the one
 //! terminal end round. A wired interrupt is one cap, vector 0; a
@@ -80,8 +80,12 @@ pub const SLOT_DEVMGR_QUERY: usize = 1;
 /// present only for a DMA declaration bound to a device with a `Dma`
 /// resource.
 pub const SLOT_DMA: usize = 2;
+/// End-round slot of a kept driver's control endpoint: the receive side of the
+/// endpoint devmgr calls `ipc::driver_power_labels` on, whose sending side
+/// devmgr alone holds. Present only for a declaration that is kept.
+pub const SLOT_CONTROL: usize = 3;
 /// Slots the end round carries.
-pub const END_SLOTS: usize = 3;
+pub const END_SLOTS: usize = 4;
 
 const _: () = assert!(END_SLOTS <= MSG_CAP_SLOTS_MAX);
 
@@ -98,8 +102,14 @@ pub const MAX_IOMMU_UNITS: usize = 16;
 pub const FLAG_INCLUDE_PCI_ALL: u64 = 1 << 0;
 /// `IOMMU_UNIT` flag: the driver is a restarted instance, and the unit is
 /// translating from its anchor; the driver adopts it in place rather than
-/// resetting it.
+/// resetting it, and takes devmgr's replay until its commit.
 pub const FLAG_ADOPT: u64 = 1 << 1;
+/// `IOMMU_UNIT` flag: the driver is a restarted instance whose units lost
+/// their state in a system sleep; the driver sets the unit up empty, as at
+/// boot, or adopts it when it finds that every unit kept its state, and takes
+/// devmgr's replay until its commit. A round with [`FLAG_ADOPT`] too is
+/// refused.
+pub const FLAG_REBUILD: u64 = 1 << 2;
 /// Data words of an `IOMMU_UNIT` round before its scope words: the kind, the
 /// segment, and the flags.
 const UNIT_HEADER_WORDS: usize = 3;
@@ -200,9 +210,60 @@ pub struct IommuUnit
     /// unit's root structure (the VT-d root table, the RISC-V device
     /// directory's root).
     pub anchor: u64,
-    /// Whether the driver adopts the unit translating from its anchor
+    /// How the driver sets the unit up.
+    pub start: UnitStart,
+}
+
+/// How an IOMMU driver sets a unit up, from its `IOMMU_UNIT` round's flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnitStart
+{
+    /// Program the unit empty, its anchor the root, whatever an earlier
+    /// owner (the firmware) left on. No flag.
+    Reset,
+    /// Adopt the unit translating from its anchor through a dead instance's
+    /// tables, staging this instance's tables until its commit
     /// ([`FLAG_ADOPT`]).
-    pub adopt: bool,
+    Adopt,
+    /// Program the unit as [`Self::Reset`] does, then take the replay an
+    /// adopting instance takes until its commit: the unit lost its state in a
+    /// system sleep, and no other function reaches memory meanwhile. A
+    /// driver that finds every unit kept its state adopts them instead
+    /// ([`FLAG_REBUILD`]).
+    Rebuild,
+}
+
+impl UnitStart
+{
+    /// The round's flag for it.
+    const fn flag(self) -> u64
+    {
+        match self
+        {
+            Self::Reset => 0,
+            Self::Adopt => FLAG_ADOPT,
+            Self::Rebuild => FLAG_REBUILD,
+        }
+    }
+
+    /// The start `flags` states; `None` when it states two.
+    const fn of(flags: u64) -> Option<Self>
+    {
+        match flags & (FLAG_ADOPT | FLAG_REBUILD)
+        {
+            0 => Some(Self::Reset),
+            FLAG_ADOPT => Some(Self::Adopt),
+            FLAG_REBUILD => Some(Self::Rebuild),
+            _ => None,
+        }
+    }
+
+    /// Whether the driver takes devmgr's replay (`MAP_HELD`) and its commit.
+    #[must_use]
+    pub const fn replays(self) -> bool
+    {
+        !matches!(self, Self::Reset)
+    }
 }
 
 /// An interrupt resource's kind.
@@ -284,6 +345,8 @@ pub struct Endpoints
     pub devmgr_query: u64,
     /// `0` for a driver given no DMA capability.
     pub dma: u64,
+    /// `0` for a driver that is not kept.
+    pub control: u64,
 }
 
 // ── Encoder (devmgr) ────────────────────────────────────────────────────────
@@ -396,14 +459,10 @@ impl Round
         {
             return None;
         }
-        let mut flags = 0;
+        let mut flags = unit.start.flag();
         if unit.include_pci_all
         {
             flags |= FLAG_INCLUDE_PCI_ALL;
-        }
-        if unit.adopt
-        {
-            flags |= FLAG_ADOPT;
         }
         let mut round = Self::new(
             &[anchor],
@@ -430,6 +489,7 @@ impl Round
         slots[SLOT_SERVICE] = endpoints.service;
         slots[SLOT_DEVMGR_QUERY] = endpoints.devmgr_query;
         slots[SLOT_DMA] = endpoints.dma;
+        slots[SLOT_CONTROL] = endpoints.control;
         let packed = ipc::bootstrap::pack_slots(&slots);
         Self::new(packed.caps(), &[kind::END, packed.presence()], true)
     }
@@ -573,6 +633,7 @@ impl ResourceList
                     service: slots[SLOT_SERVICE],
                     devmgr_query: slots[SLOT_DEVMGR_QUERY],
                     dma: slots[SLOT_DMA],
+                    control: slots[SLOT_CONTROL],
                 });
                 Ok(true)
             }
@@ -665,7 +726,9 @@ impl ResourceList
     ) -> Result<bool, ListError>
     {
         let segment = u16::try_from(segment).map_err(|_| bad)?;
-        if flags & !(FLAG_INCLUDE_PCI_ALL | FLAG_ADOPT) != 0 || words.len() > MAX_UNIT_SCOPES
+        let start = UnitStart::of(flags).ok_or(bad)?;
+        if flags & !(FLAG_INCLUDE_PCI_ALL | FLAG_ADOPT | FLAG_REBUILD) != 0
+            || words.len() > MAX_UNIT_SCOPES
         {
             return Err(bad);
         }
@@ -690,7 +753,7 @@ impl ResourceList
                 include_pci_all: flags & FLAG_INCLUDE_PCI_ALL != 0,
                 scopes,
                 anchor,
-                adopt: flags & FLAG_ADOPT != 0,
+                start,
             },
             first: self.resources.len(),
         });
@@ -753,7 +816,7 @@ impl ResourceList
             .iter()
             .map(Resource::cap)
             .chain(self.units.iter().map(|g| g.unit.anchor))
-            .chain([eps.service, eps.devmgr_query, eps.dma])
+            .chain([eps.service, eps.devmgr_query, eps.dma, eps.control])
             .filter(|&cap| cap != 0)
     }
 }
@@ -994,6 +1057,7 @@ mod tests
                 service: 20,
                 devmgr_query: 21,
                 dma: 22,
+                control: 23,
             }),
         ];
         let list = decoded(&rounds).expect("well-formed list");
@@ -1039,12 +1103,13 @@ mod tests
             Some(Endpoints {
                 service: 20,
                 devmgr_query: 21,
-                dma: 22
+                dma: 22,
+                control: 23,
             })
         );
         assert_eq!(
             list.caps().collect::<Vec<_>>(),
-            [10, 11, 12, 13, 14, 20, 21, 22]
+            [10, 11, 12, 13, 14, 20, 21, 22, 23]
         );
     }
 
@@ -1055,10 +1120,12 @@ mod tests
             service: 20,
             devmgr_query: 21,
             dma: 0,
+            control: 0,
         })])
         .expect("end round alone");
         assert_eq!(list.resources(), []);
         assert_eq!(list.endpoints().map(|e| e.dma), Some(0));
+        assert_eq!(list.endpoints().map(|e| e.control), Some(0));
         assert_eq!(list.caps().collect::<Vec<_>>(), [20, 21]);
     }
 
@@ -1151,7 +1218,7 @@ mod tests
             // past END_SLOTS, a word short.
             (false, &[1], &[e, 0b1], ListError::Malformed(e)),
             (true, &[1], &[e, 0b11], ListError::Malformed(e)),
-            (true, &[1], &[e, 0b1000], ListError::Malformed(e)),
+            (true, &[1], &[e, 0b10000], ListError::Malformed(e)),
             (true, &[], &[e], ListError::Malformed(e)),
         ];
         for &(done, caps, data, err) in cases
@@ -1198,6 +1265,7 @@ mod tests
             service,
             devmgr_query,
             dma: 0,
+            control: 0,
         })
     }
 
@@ -1270,7 +1338,7 @@ mod tests
             include_pci_all: false,
             scopes: scopes.to_vec(),
             anchor: 40 + u64::from(segment),
-            adopt: false,
+            start: UnitStart::Reset,
         }
     }
 
@@ -1282,6 +1350,29 @@ mod tests
             include_pci_all: true,
             ..unit(segment, &[])
         }
+    }
+
+    #[test]
+    fn a_unit_round_carries_the_units_start_and_two_starts_are_refused()
+    {
+        for start in [UnitStart::Reset, UnitStart::Adopt, UnitStart::Rebuild]
+        {
+            let unit = IommuUnit {
+                start,
+                ..catch_all(0)
+            };
+            let mut list = ResourceList::new();
+            let round = Round::iommu_unit(&unit).unwrap();
+            assert_eq!(list.absorb(&received(&round)), Ok(false));
+            let starts: Vec<_> = list.iommu_units().map(|(u, _)| u.start).collect();
+            assert_eq!(starts, [start]);
+        }
+        let mut round = Round::iommu_unit(&catch_all(0)).unwrap();
+        round.data[2] = FLAG_ADOPT | FLAG_REBUILD;
+        assert_eq!(
+            ResourceList::new().absorb(&received(&round)),
+            Err(ListError::Malformed(kind::IOMMU_UNIT))
+        );
     }
 
     #[test]
@@ -1400,7 +1491,7 @@ mod tests
             (true, &[1], &[u, 0, 0]),
             (false, &[1], &[u, 0]),
             (false, &[1], &[u, 1 << 16, 0]),
-            (false, &[1], &[u, 0, 4]),
+            (false, &[1], &[u, 0, 8]),
             (false, &[1], &[u, 0, 0, bad_scope]),
         ];
         for &(done, caps, data) in cases

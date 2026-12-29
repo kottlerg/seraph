@@ -11,17 +11,17 @@ pages of [`iommu-store`](../store/README.md). The split, and devmgr's side of it
 § IOMMU Discovery and Programming.
 
 - **Delivery.** The driver receives the resource list of `driver_binding::resources`
-  ([docs/driver-binding.md](../../../../docs/driver-binding.md#matching) § Matching): one group
-  per remapping unit, in unit-index order, each the unit's round (its PCI segment, whether it
-  translates every function of its segment no other unit names, whether the instance is a restart
-  that adopts the unit (`FLAG_ADOPT`), its anchor, one Memory cap, and its scope, each function or
-  bridged bus range devmgr resolved from the firmware's description of it), then the unit's
-  register `Mmio` range and, when devmgr gives it one, its fault interrupt; then the end round
-  with the driver's service endpoint and its devmgr query cap. `Delivery::from_list` refuses any
-  other shape: no unit or more than `MAX_IOMMU_UNITS`, a resource before the first unit, a unit
-  without exactly one register range of 1 to `MAX_UNIT_REGISTER_PAGES` whole pages, an `IoPort`,
-  more than one interrupt per unit, a missing endpoint, or a DMA capability. The driver reads no
-  firmware table.
+  ([docs/driver-binding.md](../../../../docs/driver-binding.md#matching) § Matching): one group per
+  remapping unit, in unit-index order, each the unit's round (its PCI segment, whether it translates
+  every function of its segment no other unit names, how a restarted instance finds the unit
+  (`FLAG_ADOPT`, `FLAG_REBUILD`), its anchor, one Memory cap, and its scope, each function or
+  bridged bus range devmgr resolved from the firmware's description of it), then the unit's register
+  `Mmio` range and, when devmgr gives it one, its fault interrupt; then the end round with the
+  driver's service endpoint and its devmgr query cap. `Delivery::from_list` refuses any other shape:
+  no unit or more than `MAX_IOMMU_UNITS`, a resource before the first unit, a unit without exactly
+  one register range of 1 to `MAX_UNIT_REGISTER_PAGES` whole pages, an `IoPort`, more than one
+  interrupt per unit, units that state different starts, a missing endpoint, or a DMA capability.
+  The driver reads no firmware table.
 - **Service.** The receive loop checks every request against `iommu_labels::TABLE`, the request
   gate's table ([docs/ipc-design.md § Request
   Contract](../../../../docs/ipc-design.md#request-contract)), and refuses one it does not admit,
@@ -32,18 +32,17 @@ pages of [`iommu-store`](../store/README.md). The split, and devmgr's side of it
   the domain's other ranges, and the bounds on domains and ranges
   ([docs/limits.md](../../../../docs/limits.md)). It keeps a mapped cap while its range is installed
   and deletes it at `UNMAP`, at `BLOCK`, or at once on a refusal. A `MAP_HELD` range, one devmgr
-  recorded and holds the frames of, comes with its physical address and no cap, is taken only
-  between an adoption and its `COMMIT` with the checks of a `MAP`, and is withdrawn like one by
-  `UNMAP` and `BLOCK`. A `MAP_RESERVED` range, a
-  firmware-reserved range devmgr names by its physical address, is installed at that address,
-  read-write, with no cap; `UNMAP` refuses it and `BLOCK` withdraws it. A `MAP_MSI` page, an
-  interrupt file devmgr names by its physical address, is installed the same way by the family's
-  backend, under a bound of its own; VT-d's backend refuses it. A function attached twice keeps its
-  first domain; domain ID 0 is never given. An `ATTACH` names the handle (`data[2]`) and the domain
-  ID (`data[3]`) to take, 0 for either to have the driver pick the handle or the lowest free ID, and
-  replies the handle and the domain ID (`data[1]`); a handle or an ID another domain holds, or one
-  the unit does not have, is refused. A unit whose backend times out is treated as failed and
-  refuses every later request.
+  recorded and holds the frames of, comes with its physical address and no cap, is taken only by a
+  driver that takes a replay, until its `COMMIT`, with the checks of a `MAP`, and is withdrawn like
+  one by `UNMAP` and `BLOCK`. A `MAP_RESERVED` range, a firmware-reserved range devmgr names by its
+  physical address, is installed at that address, read-write, with no cap; `UNMAP` refuses it and
+  `BLOCK` withdraws it. A `MAP_MSI` page, an interrupt file devmgr names by its physical address, is
+  installed the same way by the family's backend, under a bound of its own; VT-d's backend refuses
+  it. A function attached twice keeps its first domain; domain ID 0 is never given. An `ATTACH`
+  names the handle (`data[2]`) and the domain ID (`data[3]`) to take, 0 for either to have the
+  driver pick the handle or the lowest free ID, and replies the handle and the domain ID
+  (`data[1]`); a handle or an ID another domain holds, or one the unit does not have, is refused. A
+  unit whose backend times out is treated as failed and refuses every later request.
 - **Interrupt remapping.** `REMAP_SETUP` sets up one remapping table for every unit, of a power of
   two of entries up to `MAX_REMAP_ENTRIES`, once (0 entries turns it off again), in the zeroed,
   physically contiguous memory of the Memory cap devmgr gives in `caps[0]` (at least 16 bytes an
@@ -77,27 +76,37 @@ pages of [`iommu-store`](../store/README.md). The split, and devmgr's side of it
   cleared, a RISC-V IOMMU returned to Bare), so a driver whose setup fails leaves no device
   blocked. A driver that dies after a unit's translation is on leaves the unit translating through
   its tables, which devmgr's restarted instance adopts (Restart below).
+- **Rebuild.** After a system sleep the units have lost their state. devmgr starts the driver with
+  `FLAG_REBUILD` on its units: the backend programs them as at boot (`Start::Reset`), and the
+  service takes devmgr's replay (`Units::replays`), which builds each domain and the remapping table
+  in place. `COMMIT` ends the replay without a call to the backend. A driver whose units all still
+  translate and remap interrupts adopts them instead (`Units::adopt_standing`; Restart below). No
+  function has its bus mastering on meanwhile. A set-up anew that fails before the driver reports
+  ready turns every unit's translation off, as a failed setup does; one that fails later leaves the
+  units translating through the driver's tables, whose pages devmgr keeps. When no attempt succeeds
+  devmgr fails the IOMMU and leaves the bus mastering of the devices it confined off
+  ([docs/power-management.md](../../../../docs/power-management.md#devices) § Devices).
 - **Restart.** A driver devmgr restarts starts with `FLAG_ADOPT` on its units (`Start::Adopt`,
-  `Units::adopting`), and each unit must be translating from its anchor, or the backend refuses it
-  and the driver does not report ready. The backend leaves translation, and on VT-d interrupt
-  remapping, on, replaces only the unit's queues, and builds every attach under a staging root of
-  its own, so the unit keeps translating through the dead instance's tables. devmgr replays its
-  records in: each `ATTACH` names the handle and domain ID the function held, a `REMAP_SETUP` gives
-  the table the units already remap from, which the backend adopts as it stands, and a `REMAP_SET`
-  is recorded. A `REMAP_SETUP` after the commit gives a new table (`Start::adopts_table`). `COMMIT`
-  (`Backend::commit`), accepted once from a driver that adopted its units, copies each staged root
-  entry into the unit's anchor by the write rule of `anchor.rs`, then invalidates each unit's
-  translation caches, draining the device accesses in flight; on VT-d it then makes not present each
-  remapping entry not set since the adoption, or turns interrupt remapping off when no `REMAP_SETUP`
-  was made since. The rule orders each entry's stores so a unit reads the old or the new entry, both
-  holding the same ranges under the same domain ID: a differing word alone is one aligned 64-bit
-  store, a valid entry made not valid stores its valid word alone and keeps the others, a new one
-  stores its valid word last, and an entry that differs in several words is made not valid and
-  invalidated first. An entry not valid is filled with no invalidation before it, so an adoption
-  first invalidates what the dead instance may have cleared and not invalidated (the RISC-V
-  directory's entries, VT-d's remapping entries; a VT-d root entry is one word, which no unit reads
-  in part), and a commit that fails refuses every later change. From the reply on no unit reaches a
-  page of the dead instance's. A boot instance builds directly beneath the anchor.
+  `Units::start`), and each unit must be translating from its anchor, or the backend refuses it and
+  the driver does not report ready. The backend leaves translation, and on VT-d interrupt remapping,
+  on, replaces only the unit's queues, and builds every attach under a staging root of its own, so
+  the unit keeps translating through the dead instance's tables. devmgr replays its records in: each
+  `ATTACH` names the handle and domain ID the function held, a `REMAP_SETUP` gives the table the
+  units already remap from, which the backend adopts as it stands, and a `REMAP_SET` is recorded. A
+  `REMAP_SETUP` after the commit gives a new table (`Start::adopts_table`). `COMMIT`
+  (`Backend::commit`), accepted once, copies each staged root entry into the unit's anchor by the
+  write rule of `anchor.rs`, then invalidates each unit's translation caches, draining the device
+  accesses in flight; on VT-d it then makes not present each remapping entry not set since the
+  adoption, or turns interrupt remapping off when no `REMAP_SETUP` was made since. The rule orders
+  each entry's stores so a unit reads the old or the new entry, both holding the same ranges under
+  the same domain ID: a differing word alone is one aligned 64-bit store, a valid entry made not
+  valid stores its valid word alone and keeps the others, a new one stores its valid word last, and
+  an entry that differs in several words is made not valid and invalidated first. An entry not valid
+  is filled with no invalidation before it, so an adoption first invalidates what the dead instance
+  may have cleared and not invalidated (the RISC-V directory's entries, VT-d's remapping entries; a
+  VT-d root entry is one word, which no unit reads in part), and a commit that fails refuses every
+  later change. From the reply on no unit reaches a page of the dead instance's. A boot instance
+  builds directly beneath the anchor.
 
 The receive loop and the poll loop reach the one service through a lock the driver supplies, held
 for one request or one poll. Under it a request that needs table pages the store lacks takes them

@@ -49,6 +49,8 @@ const FID_DISABLE: u64 = 5;
 const FID_COMPLETE: u64 = 6;
 /// `sbi_sse_hart_unmask`.
 const FID_HART_UNMASK: u64 = 8;
+/// `sbi_sse_hart_mask`.
+const FID_HART_MASK: u64 = 9;
 /// The local PMU overflow event.
 const EVENT_LOCAL_PMU_OVERFLOW: u64 = 0x0001_0000;
 
@@ -416,13 +418,18 @@ pub fn restart() -> bool
     ret.error == 0 || ret.error == ALREADY_STARTED
 }
 
-/// Disable the event and unregister it, the order the SSE state machine
-/// takes an enabled event back to unused in (an enabled event refuses
-/// unregistering); a step the event's state makes moot, disabling an event
-/// never enabled, is refused and changes nothing.
+/// Mask the hart, disable the event and unregister it, the order the SSE state
+/// machine takes an enabled event back to unused in (an enabled event refuses
+/// unregistering); a step the state makes moot, disabling an event never
+/// enabled, is refused and changes nothing. The mask undoes [`arm`]'s unmask,
+/// which the firmware refuses on an unmasked hart, and which `OpenSBI` keeps over
+/// the hart's stop and start: without it a hart that starts again could not arm.
 fn release_event()
 {
     use super::sbi::sbi_call;
+    // SAFETY: SSE hart_mask takes no argument and names no address; the one event
+    // this kernel registers is released below.
+    let _ = unsafe { sbi_call(EXT_SSE, FID_HART_MASK, 0, 0, 0) };
     // SAFETY: SSE disable takes an event ID, names no address, and stops the
     // delivery of the event this module registered.
     let _ = unsafe { sbi_call(EXT_SSE, FID_DISABLE, EVENT_LOCAL_PMU_OVERFLOW, 0, 0) };

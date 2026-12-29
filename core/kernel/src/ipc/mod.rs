@@ -224,7 +224,6 @@ impl WaitQueue
 /// # Safety
 /// The caller holds the source lock and has just removed `tcb`, a valid
 /// parked TCB, from the source's queue.
-#[cfg(not(test))]
 pub(crate) unsafe fn claim_waiter(tcb: *mut ThreadControlBlock, value: u64)
 {
     // SAFETY: tcb is valid and claimed per the caller contract.
@@ -252,7 +251,6 @@ pub(crate) unsafe fn claim_waiter(tcb: *mut ThreadControlBlock, value: u64)
 /// removal from a source queue under the source lock, by a claim of a parked
 /// receiver's slot record, or by a claim of the server's `reply_tcb`), and
 /// has not yet woken; no sleep-list lock is held.
-#[cfg(not(test))]
 pub(crate) unsafe fn cancel_timed_entry(tcb: *mut ThreadControlBlock)
 {
     // Acquire: a 0 the timer pop stored (Release) orders its snapshot of the
@@ -281,7 +279,6 @@ pub(crate) unsafe fn cancel_timed_entry(tcb: *mut ThreadControlBlock)
 /// # Safety
 /// `tcb` is the running caller, committed `Blocked` on a source whose lock the
 /// caller holds; no scheduler or sleep-list lock is held.
-#[cfg(not(test))]
 pub(crate) unsafe fn arm_timed_park(tcb: *mut ThreadControlBlock, deadline: u64, wait: &str)
 {
     // SAFETY: tcb is the running caller per the contract, not yet claimable
@@ -332,7 +329,6 @@ pub(crate) const DRAIN_BATCH_WAITERS: u32 = 16;
 /// stays live until the drain returns, and `has_waiter` turns false whatever
 /// joins its queues meanwhile. `has_waiter` and `release_next` run under the
 /// lock, and `release_next` runs only after `has_waiter` held in the same hold.
-#[cfg(not(test))]
 pub(crate) unsafe fn drain_in_batches(
     lock: &crate::sync::Spinlock,
     saved: &mut u64,
@@ -386,7 +382,6 @@ fn run_batches(
 /// # Safety
 /// The caller holds the source lock that owns `queue`, and no other lock; the
 /// source is dying, so no thread parks on it again.
-#[cfg(not(test))]
 pub(crate) unsafe fn interrupt_waiters_batch(queue: *mut WaitQueue) -> bool
 {
     // SAFETY: the queue is live and its lock held (contract).
@@ -423,7 +418,6 @@ pub(crate) unsafe fn interrupt_waiters_batch(queue: *mut WaitQueue) -> bool
 /// A parked thread's source lock held together with that thread's
 /// `sched_lock`, as [`lock_bound_source`] returns them. [`Self::unlock`]
 /// releases both.
-#[cfg(not(test))]
 pub(crate) struct BoundSource
 {
     source_lock: *const crate::sync::Spinlock,
@@ -432,7 +426,6 @@ pub(crate) struct BoundSource
     sched_saved: u64,
 }
 
-#[cfg(not(test))]
 impl BoundSource
 {
     /// Release the source lock, then the thread's `sched_lock`. The source
@@ -524,7 +517,6 @@ impl BoundSource
 /// `tcb` must be a valid TCB. The caller must hold no IPC source lock, no
 /// `sched_lock`, no per-CPU scheduler lock, and no sleep-list lock; it MAY
 /// hold a registry list lock, which orders before all of them.
-#[cfg(not(test))]
 pub(crate) unsafe fn lock_bound_source(
     tcb: *mut ThreadControlBlock,
     ipc_state: crate::sched::thread::IpcThreadState,
@@ -615,7 +607,6 @@ pub(crate) unsafe fn lock_bound_source(
 ///
 /// # Safety
 /// `tcb` must be a valid TCB whose `sched_lock` the caller holds.
-#[cfg(not(test))]
 unsafe fn bound_source_lock(
     tcb: *mut ThreadControlBlock,
     ipc_state: crate::sched::thread::IpcThreadState,
@@ -662,7 +653,6 @@ unsafe fn bound_source_lock(
 /// # Safety
 /// `lock` is the lock of a source whose teardown has drained it, so no
 /// binding names it; the caller holds no lock ordered after it.
-#[cfg(not(test))]
 pub(crate) unsafe fn wait_out_bound_tickets(lock: &crate::sync::Spinlock)
 {
     // SAFETY: the caller holds no lock ordered after this one (contract).
@@ -670,7 +660,6 @@ pub(crate) unsafe fn wait_out_bound_tickets(lock: &crate::sync::Spinlock)
 }
 
 /// What [`lock_bound_source_bounded`] found.
-#[cfg(not(test))]
 pub(crate) enum BoundLock
 {
     /// The binding still names the park, and both locks are held.
@@ -697,7 +686,6 @@ pub(crate) enum BoundLock
 ///
 /// # Safety
 /// As for [`lock_bound_source`].
-#[cfg(not(test))]
 pub(crate) unsafe fn lock_bound_source_bounded(
     tcb: *mut ThreadControlBlock,
     ipc_state: crate::sched::thread::IpcThreadState,
@@ -748,6 +736,7 @@ pub(crate) unsafe fn lock_bound_source_bounded(
         {
             break;
         }
+        // A pause, not a wait for another CPU.
         for _ in 0..64
         {
             core::hint::spin_loop();
@@ -756,62 +745,108 @@ pub(crate) unsafe fn lock_bound_source_bounded(
     BoundLock::Contended
 }
 
-/// The lock of the source state `blocked_on` points at, typed by the
-/// source-blocking `ipc_state`; `None` for any other state.
+/// The lock of the source `blocked_on` points at, for the source-blocking
+/// `ipc_state` that recorded it; `None` for any other state, whose binding
+/// names no source.
 ///
 /// # Safety
-/// `blocked_on` must point at a live source state of the type `ipc_state`
-/// names. Only the lock field's address is computed; nothing is read.
+/// For a source-blocking `ipc_state`, `blocked_on` points at a live source's
+/// state. Only the lock field's address is computed; nothing is read.
 #[expect(
     clippy::cast_ptr_alignment,
-    reason = "blocked_on_object stores a type-erased pointer to the source state ipc_state names, \
-              whose allocation guarantees its alignment"
+    reason = "blocked_on_object stores a type-erased pointer to a source state, whose allocation \
+              guarantees its alignment"
 )]
-#[cfg(not(test))]
 pub(crate) unsafe fn source_lock_of(
     ipc_state: crate::sched::thread::IpcThreadState,
     blocked_on: *mut u8,
 ) -> Option<*const crate::sync::Spinlock>
 {
+    ipc_state.waits_on_source().then(|| {
+        // SAFETY: every source's state starts with its header, and blocked_on
+        // points at a live one (contract).
+        unsafe { &raw const (*blocked_on.cast::<source::SourceHeader>()).lock }
+    })
+}
+
+/// Remove `tcb` from the queue of the source it is parked on, and republish
+/// what the source derives from that queue. Returns whether it was there: for a
+/// canceller the claim of the wait, and `false` when a waker or another
+/// canceller claimed it first.
+///
+/// # Safety
+/// `tcb` is a valid TCB. For a source-blocking `ipc_state`, `blocked_on` is
+/// the live source that state names, and the caller holds its lock.
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "blocked_on_object stores a type-erased pointer to the source state ipc_state names, \
+              whose allocation guarantees its alignment"
+)]
+pub(crate) unsafe fn unlink_waiter(
+    tcb: *mut crate::sched::thread::ThreadControlBlock,
+    ipc_state: crate::sched::thread::IpcThreadState,
+    blocked_on: *mut u8,
+) -> bool
+{
     use crate::sched::thread::IpcThreadState;
 
-    #[expect(
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "every operation projects to the lock field of the state blocked_on points at, \
-                  whose type ipc_state names by the contract"
-    )]
-    // SAFETY: blocked_on points at a live state of the named type (contract),
-    // so each field projection stays in bounds of that allocation.
-    unsafe {
-        match ipc_state
+    match ipc_state
+    {
+        IpcThreadState::BlockedOnSend =>
         {
-            IpcThreadState::BlockedOnSend | IpcThreadState::BlockedOnRecv => Some(
-                core::ptr::addr_of!((*blocked_on.cast::<endpoint::EndpointState>()).lock),
-            ),
-            IpcThreadState::BlockedOnNotification => Some(core::ptr::addr_of!(
-                (*blocked_on.cast::<notification::NotificationState>()).lock
-            )),
-            IpcThreadState::BlockedOnEventQueue => Some(core::ptr::addr_of!(
-                (*blocked_on.cast::<event_queue::EventQueueState>()).lock
-            )),
-            IpcThreadState::BlockedOnWaitSet => Some(core::ptr::addr_of!(
-                (*blocked_on.cast::<wait_set::WaitSetState>()).lock
-            )),
-            IpcThreadState::None
-            | IpcThreadState::BlockedOnReply
-            | IpcThreadState::BlockedOnFault => None,
+            // SAFETY: blocked_on is a live endpoint, its lock held (contract).
+            let ep = unsafe { &mut *blocked_on.cast::<endpoint::EndpointState>() };
+            // SAFETY: tcb is valid, and the held lock owns the queue.
+            let unlinked = unsafe { ep.header.waiters.remove(tcb) };
+            // SAFETY: ep.lock is held.
+            unsafe { ep.refresh_send_ready() };
+            unlinked
+        }
+        IpcThreadState::BlockedOnRecv =>
+        {
+            // SAFETY: as for BlockedOnSend.
+            let recv = unsafe { &mut (*blocked_on.cast::<endpoint::EndpointState>()).recv };
+            // The queue, or the parked-receiver slot, holds the receive.
+            // SAFETY: tcb is valid, and the held lock owns the queue.
+            unsafe { recv.remove(tcb) }
+        }
+        IpcThreadState::BlockedOnNotification =>
+        {
+            // SAFETY: blocked_on is a live notification, its lock held
+            // (contract).
+            let sig = unsafe { &mut *blocked_on.cast::<notification::NotificationState>() };
+            // SAFETY: tcb is valid, and the held lock owns the queue.
+            let unlinked = unsafe { sig.header.waiters.remove(tcb) };
+            if unlinked
+            {
+                // Left set, the observer would keep every later send on the
+                // slow path.
+                sig.refresh_observer();
+            }
+            unlinked
+        }
+        IpcThreadState::BlockedOnEventQueue | IpcThreadState::BlockedOnWaitSet =>
+        {
+            // SAFETY: blocked_on is a live source, whose state starts with its
+            // header, and its lock is held (contract).
+            let waiters = unsafe { &mut (*blocked_on.cast::<source::SourceHeader>()).waiters };
+            // SAFETY: tcb is valid, and the held lock owns the queue.
+            unsafe { waiters.remove(tcb) }
+        }
+        IpcThreadState::None | IpcThreadState::BlockedOnReply | IpcThreadState::BlockedOnFault =>
+        {
+            false
         }
     }
 }
 
-#[cfg(test)]
-mod bound_source_model;
 pub mod endpoint;
 pub mod event_queue;
 pub mod fault;
 pub mod message;
 pub mod notification;
 pub mod recv_park;
+pub mod source;
 pub mod upcall;
 pub mod wait_set;
 #[cfg(test)]

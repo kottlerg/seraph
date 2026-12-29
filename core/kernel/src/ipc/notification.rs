@@ -18,11 +18,13 @@
 //!
 //! # Thread safety
 //! `lock` serialises the waiter queue and the slow send/wait paths; `bits` and
-//! `has_observer` follow the lock-free Dekker protocol described on
-//! `has_observer`.
+//! `link.observed` follow the lock-free Dekker protocol described on
+//! `link.observed`.
 
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use crate::sync::atomic::AtomicU64;
+use core::sync::atomic::Ordering;
 
+use super::source::{LevelWidth, SourceHeader, SourceShape, WaitSetLink, WaitSource};
 use crate::sched::thread::{IpcThreadState, ThreadControlBlock};
 
 // ── NotificationState ────────────────────────────────────────────────────────────────
@@ -34,33 +36,25 @@ use crate::sched::thread::{IpcThreadState, ThreadControlBlock};
 /// wraps this struct. `lock` serialises every non-atomic field that changes
 /// after construction (the bare-field exception of docs/coding-standards.md
 /// § Concurrency).
+#[repr(C)]
 pub struct NotificationState
 {
+    /// The lock, which serialises wakeup coordination between
+    /// `notification_send` and `notification_wait`, and the threads blocked
+    /// waiting for a non-zero bitmask. The lock is only needed when a waiter
+    /// or wait set is present (the slow path). The common no-observer path is
+    /// lock-free: an atomic OR into `bits` followed by a `SeqCst` fence and
+    /// the `link.observed` check.
+    pub header: SourceHeader,
     /// Pending notification bits. Senders OR into this; the waiter read-and-clears.
     /// The 64-bit width is the ABI's signal-bit count.
     pub bits: AtomicU64,
-    /// Threads blocked waiting for a non-zero bitmask, in arrival order.
-    /// Protected by `lock`.
-    pub waiters: crate::ipc::WaitQueue,
-    /// Opaque pointer to the `WaitSetState` this notification is registered with,
-    /// or null if not in any wait set. Cast back to `*mut WaitSetState` only in
-    /// `crate::ipc::wait_set::waitset_notify`.
-    pub wait_set: *mut u8,
-    /// Index of this notification's entry in `WaitSetState::members`.
-    pub wait_set_member_idx: u16,
-    /// Non-zero when a waiter or wait set is registered.
-    ///
-    /// `notification_send` uses this as a lock-free fast-path check: when zero,
-    /// the sender can OR bits without acquiring the lock (no one to wake).
-    /// Maintained under `lock`; read outside the lock with a `SeqCst` fence
-    /// (Dekker pattern) to prevent lost wakeups on RVWMO.
-    pub has_observer: AtomicU8,
-    /// Serialises wakeup coordination between `notification_send` and `notification_wait`.
-    ///
-    /// The lock is only needed when a waiter or wait set is present (the slow
-    /// path). The common no-observer path is lock-free: an atomic OR into
-    /// `bits` followed by a `SeqCst` fence + `has_observer` check.
-    pub lock: crate::sync::Spinlock,
+    /// The notification's registration with a wait set. Its `observed` byte is
+    /// the sender's lock-free fast-path check: when zero, `notification_send`
+    /// can OR bits without acquiring the lock (no one to wake). Maintained
+    /// under the lock; read outside it with a `SeqCst` fence (Dekker pattern)
+    /// to prevent lost wakeups on RVWMO.
+    pub link: WaitSetLink,
 }
 
 #[expect(
@@ -69,8 +63,8 @@ pub struct NotificationState
               are read and written only under the notification's `lock`"
 )]
 // SAFETY: the waiter queue and the wait-set back-pointer fields are read and
-// written only under `lock`; `bits` and `has_observer` are atomics used under
-// the Dekker protocol documented on `has_observer`. Moving the state between
+// written only under `lock`; `bits` and `link.observed` are atomics used under
+// the Dekker protocol documented on `link.observed`. Moving the state between
 // CPUs therefore exposes no unsynchronised write.
 unsafe impl Send for NotificationState {}
 // SAFETY: as for Send: shared access touches the non-atomic fields only under
@@ -86,29 +80,34 @@ const _: () = {
     assert!(crate::cap::retype::NOTIFICATION_RAW_BYTES <= 128);
 };
 
+// SAFETY: NotificationState is repr(C), starts with its header, and the
+// shape's offsets are those of its link and of `bits`, an AtomicU64.
+unsafe impl WaitSource for NotificationState
+{
+    const SHAPE: SourceShape = SourceShape::new(
+        core::mem::offset_of!(NotificationState, link),
+        core::mem::offset_of!(NotificationState, bits),
+        LevelWidth::U64,
+    );
+}
+
 impl NotificationState
 {
     /// Create a new, empty notification with no pending bits and no waiter.
     pub const fn new() -> Self
     {
         Self {
+            header: SourceHeader::new(),
             bits: AtomicU64::new(0),
-            waiters: crate::ipc::WaitQueue::new(),
-            wait_set: core::ptr::null_mut(),
-            wait_set_member_idx: 0,
-            has_observer: AtomicU8::new(0),
-            lock: crate::sync::Spinlock::new(),
+            link: WaitSetLink::new(),
         }
     }
 
-    /// Republish `has_observer` after a change to the waiters or the wait-set
+    /// Republish `link.observed` after a change to the waiters or the wait-set
     /// registration. Called with `lock` held.
     pub fn refresh_observer(&self)
     {
-        self.has_observer.store(
-            u8::from(!self.waiters.is_empty() || !self.wait_set.is_null()),
-            Ordering::Relaxed,
-        );
+        self.link.refresh_observed(!self.header.waiters.is_empty());
     }
 }
 
@@ -123,13 +122,12 @@ impl NotificationState
 /// Returns `Some(*mut TCB)` if a thread was woken (caller must enqueue it).
 ///
 /// # Lock-free fast path
-/// When `has_observer` is zero the bits are OR'd and the function returns
+/// When `link.observed` is zero the bits are OR'd and the function returns
 /// without the lock; the fence pairing is specified in
 /// `core/kernel/docs/scheduling-internals.md` § Atomic Ordering Invariants.
 ///
 /// # Safety
 /// `sig` must be a valid pointer to a live `NotificationState`.
-#[cfg(not(test))]
 pub unsafe fn notification_send(
     sig: *mut NotificationState,
     bits: u64,
@@ -147,16 +145,16 @@ pub unsafe fn notification_send(
     core::sync::atomic::fence(Ordering::SeqCst);
 
     // Fast path: no one is watching — nothing to wake or notify.
-    if sig.has_observer.load(Ordering::Relaxed) == 0
+    if sig.link.observed.load(Ordering::Relaxed) == 0
     {
         return None;
     }
 
     // Slow path: a waiter or wait set is (or was recently) registered.
     // SAFETY: lock serialises wakeup; paired with unlock_raw below.
-    let saved = unsafe { sig.lock.lock_raw() };
+    let saved = unsafe { sig.header.lock.lock_raw() };
 
-    let result = if !sig.waiters.is_empty()
+    let result = if !sig.header.waiters.is_empty()
     {
         // Swap all pending bits (including ours) to zero and deliver them.
         let delivered = sig.bits.swap(0, Ordering::Relaxed);
@@ -173,7 +171,7 @@ pub unsafe fn notification_send(
         else
         {
             // SAFETY: sig.lock held.
-            let waiter = unsafe { sig.waiters.pop() };
+            let waiter = unsafe { sig.header.waiters.pop() };
             // Claim the head waiter for wake before releasing sig.lock: a
             // concurrent dealloc_object(Thread) takes sig.lock in its unlink
             // path and then spins on wake_in_flight, so it cannot free `waiter`
@@ -196,12 +194,12 @@ pub unsafe fn notification_send(
             Some(waiter)
         }
     }
-    else if !sig.wait_set.is_null()
+    else if let Some((set, member)) = sig.link.get()
     {
         // No blocked waiter, but a wait set needs notification.
         // SAFETY: wait_set is a valid *mut WaitSetState registered by sys_wait_set_add
         // and cleared on removal or wait_set_drop; lock is held.
-        unsafe { crate::ipc::wait_set::waitset_notify(sig.wait_set, sig.wait_set_member_idx) };
+        unsafe { crate::ipc::wait_set::waitset_notify(set, member) };
         None
     }
     else
@@ -212,7 +210,7 @@ pub unsafe fn notification_send(
     };
 
     // SAFETY: paired with lock_raw above.
-    unsafe { sig.lock.unlock_raw(saved) };
+    unsafe { sig.header.lock.unlock_raw(saved) };
     result
 }
 
@@ -229,7 +227,6 @@ pub unsafe fn notification_send(
 /// # Safety
 /// `sig` must be a valid pointer to a live `NotificationState` whose last
 /// reference is gone. No lock is held.
-#[cfg(not(test))]
 pub unsafe fn notification_drop(sig: *mut NotificationState) -> bool
 {
     // The kernel log's binding holds no reference: it is cleared
@@ -248,19 +245,16 @@ pub unsafe fn notification_drop(sig: *mut NotificationState) -> bool
     // enqueue_and_wake commits. No reference is left to park on
     // the notification through, so no waiter joins meanwhile.
     // SAFETY: sig is live (contract).
-    let lock = unsafe { &(*sig).lock };
+    let lock = unsafe { &(*sig).header.lock };
     // SAFETY: the returned flags are passed to the unlock_raw below.
     let saved = unsafe { lock.lock_raw() };
     // SAFETY: sig is live until the caller's free, its last reference gone;
     // sig.lock is held, and no other lock. A later batch finds no set left.
     unsafe {
-        crate::ipc::wait_set::detach_dying_source(
-            sig.cast::<u8>(),
-            crate::ipc::wait_set::WaitSetSourceTag::Notification,
-        );
+        crate::ipc::wait_set::detach_dying_source(crate::ipc::source::Source::of(sig));
     }
     // SAFETY: sig is live (contract).
-    let waiters = unsafe { &raw mut (*sig).waiters };
+    let waiters = unsafe { &raw mut (*sig).header.waiters };
     // SAFETY: sig.lock is held, and no other lock; sig is live until the
     // caller's free.
     let left = unsafe { crate::ipc::interrupt_waiters_batch(waiters) };
@@ -284,10 +278,10 @@ pub unsafe fn notification_has_waiter(sig: *mut NotificationState) -> bool
     // SAFETY: caller guarantees sig is valid.
     let sig = unsafe { &*sig };
     // SAFETY: paired with unlock_raw below.
-    let saved = unsafe { sig.lock.lock_raw() };
-    let waits = !sig.waiters.is_empty();
+    let saved = unsafe { sig.header.lock.lock_raw() };
+    let waits = !sig.header.waiters.is_empty();
     // SAFETY: paired with lock_raw above.
-    unsafe { sig.lock.unlock_raw(saved) };
+    unsafe { sig.header.lock.unlock_raw(saved) };
     waits
 }
 
@@ -301,13 +295,12 @@ pub unsafe fn notification_has_waiter(sig: *mut NotificationState) -> bool
 /// `deadline`) is armed on the sleep list in the same critical section.
 ///
 /// # Dekker ordering
-/// The waiter is registered and `has_observer` set before the bits swap; the
+/// The waiter is registered and `link.observed` set before the bits swap; the
 /// fence pairing with `notification_send` is specified in
 /// `core/kernel/docs/scheduling-internals.md` § Atomic Ordering Invariants.
 ///
 /// # Safety
 /// `sig` and `caller` must be valid pointers.
-#[cfg(not(test))]
 pub unsafe fn notification_wait(
     sig: *mut NotificationState,
     caller: *mut ThreadControlBlock,
@@ -318,7 +311,7 @@ pub unsafe fn notification_wait(
     let sig = unsafe { &mut *sig };
 
     // SAFETY: lock serialises send/wait; paired with unlock_raw below.
-    let saved = unsafe { sig.lock.lock_raw() };
+    let saved = unsafe { sig.header.lock.lock_raw() };
 
     // Pre-clear context_saved before queueing the waiter; see
     // core/kernel/docs/scheduling-internals.md § Atomic Ordering Invariants
@@ -330,12 +323,12 @@ pub unsafe fn notification_wait(
             .store(0, core::sync::atomic::Ordering::Relaxed);
     }
 
-    // Register the waiter and set has_observer before the bits swap (Dekker
+    // Register the waiter and set link.observed before the bits swap (Dekker
     // wait half); see core/kernel/docs/scheduling-internals.md § Atomic Ordering
     // Invariants.
     // SAFETY: caller is a valid TCB on no queue; sig.lock held.
-    unsafe { sig.waiters.push(caller) };
-    sig.has_observer.store(1, Ordering::Relaxed);
+    unsafe { sig.header.waiters.push(caller) };
+    sig.link.observed.store(1, Ordering::Relaxed);
 
     // Dekker fence: pairs with the SeqCst fence in notification_send.
     core::sync::atomic::fence(Ordering::SeqCst);
@@ -347,7 +340,7 @@ pub unsafe fn notification_wait(
         // Bits were available — undo the waiter registration and restore
         // context_saved (thread never actually blocked).
         // SAFETY: caller was pushed above; sig.lock held throughout.
-        unsafe { sig.waiters.remove(caller) };
+        unsafe { sig.header.waiters.remove(caller) };
         sig.refresh_observer();
         // SAFETY: caller TCB is valid; context_saved is AtomicU32.
         unsafe {
@@ -356,7 +349,7 @@ pub unsafe fn notification_wait(
                 .store(1, core::sync::atomic::Ordering::Relaxed);
         }
         // SAFETY: paired with lock_raw above.
-        unsafe { sig.lock.unlock_raw(saved) };
+        unsafe { sig.header.lock.unlock_raw(saved) };
         return Ok(bits);
     }
 
@@ -375,7 +368,7 @@ pub unsafe fn notification_wait(
         // Stamping per core/kernel/docs/ipc-internals.md § Park Dispositions and
         // Episodes (refused-commit rollbacks).
         // SAFETY: caller was pushed above; sig.lock held throughout.
-        unsafe { sig.waiters.remove(caller) };
+        unsafe { sig.header.waiters.remove(caller) };
         sig.refresh_observer();
         if committed == crate::sched::ParkCommit::RefusedCancel
         {
@@ -401,7 +394,7 @@ pub unsafe fn notification_wait(
     }
 
     // SAFETY: paired with lock_raw above.
-    unsafe { sig.lock.unlock_raw(saved) };
+    unsafe { sig.header.lock.unlock_raw(saved) };
     Err(())
 }
 
@@ -412,16 +405,15 @@ pub unsafe fn notification_wait(
 ///
 /// # Safety
 /// `sig` must be a valid pointer to a live `NotificationState`.
-#[cfg(not(test))]
 pub unsafe fn notification_try_wait(sig: *mut NotificationState) -> u64
 {
     // SAFETY: caller guarantees sig is valid.
     let sig = unsafe { &*sig };
     // SAFETY: lock serialises the harvest with the send slow path; paired
     // with unlock_raw below.
-    let saved = unsafe { sig.lock.lock_raw() };
+    let saved = unsafe { sig.header.lock.lock_raw() };
     let bits = sig.bits.swap(0, Ordering::Relaxed);
     // SAFETY: paired with lock_raw above.
-    unsafe { sig.lock.unlock_raw(saved) };
+    unsafe { sig.header.lock.unlock_raw(saved) };
     bits
 }

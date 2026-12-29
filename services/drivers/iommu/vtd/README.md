@@ -61,6 +61,18 @@ since the adoption, or, when devmgr made no `REMAP_SETUP` since, turns interrupt
 dead instance can have turned it on in a `REMAP_SETUP` it did not answer. A boot instance builds
 directly beneath the anchor.
 
+Rebuild. After a system sleep the units have lost their registers, and devmgr starts a driver that
+sets each up again as a boot instance does (`FLAG_REBUILD`). When every unit still translates from
+its anchor and remaps interrupts (`regs::stands`), the machine did not sleep or an earlier attempt
+has set the units up since, and the driver adopts them as a restarted one does, so no interrupt
+loses its route. Otherwise translation, interrupt remapping and queued invalidation found on are
+turned off, the anchor is emptied, and translation is turned on. The replay builds the domains
+directly beneath the anchor. Its `REMAP_SETUP` empties devmgr's remapping table, points every unit
+at it and turns interrupt remapping on, and each `REMAP_SET` writes its entry at once. No device is
+resumed until that instance has answered `COMMIT`
+([docs/device-management.md](../../../../docs/device-management.md#iommu-driver-restart) § IOMMU
+Driver Restart).
+
 The translation structures live in pages the driver takes from memmgr in physically contiguous
 chunks (`REQUIRE_CONTIGUOUS`) and maps into itself, through the page store it shares with the
 RISC-V IOMMU driver ([`iommu-store`](../store/README.md)), which writes each table store back from

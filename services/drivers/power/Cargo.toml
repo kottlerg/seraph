@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+# std: what a driver that is kept through a system sleep does with devmgr's
+# SUSPEND and RESUME, shared by those drivers. The gate and the requests'
+# answers are host-tested; the thread that receives them makes the syscalls and
+# compiles only for seraph.
+[package]
+name = "driver-power"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "driver_power"
+doctest = false
+
+[dependencies]
+# The control endpoint's labels and gate table, and the IPC message.
+ipc = { path = "../../../shared/ipc" }
+
+[target.'cfg(target_os = "seraph")'.dependencies]
+# The default `RecvGuard` diagnostic hook (`log_recv_failure`).
+recv-pool = { path = "../../../shared/recv-pool" }
+
+[lints]
+workspace = true

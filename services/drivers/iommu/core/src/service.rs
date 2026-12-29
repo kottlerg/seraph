@@ -26,7 +26,8 @@
 //! destination, vector, and source ID against the table it set up, and a
 //! timeout fails the remapping as a whole.
 //!
-//! A driver devmgr restarts adopts its units ([`Units::adopting`]): devmgr
+//! A driver devmgr restarts adopts its units, or rebuilds them after a system
+//! sleep ([`Units::start`]): devmgr
 //! replays every domain it holds, naming in each `ATTACH` the handle and
 //! domain ID the function held before ([`Service::handle`] takes exactly
 //! those) and in each `MAP_HELD` a range it reached, taken only until the
@@ -59,7 +60,7 @@ use syscall_abi::{PAGE_SIZE, RIGHTS_MEM_MAP, RIGHTS_MEM_WRITE};
 
 use crate::delivery::Units;
 use crate::faults::{Fault, FaultQueue};
-use crate::{Access, Backend, BackendError, RemapEntry};
+use crate::{Access, Backend, BackendError, RemapEntry, Start};
 
 /// Domains one driver holds at once, over all its units: one per PCI
 /// function devmgr attaches, which it does once per function per boot.
@@ -295,8 +296,8 @@ pub struct Service<B: Backend, C: CapOps>
     /// `HARDWARE_TIMEOUT`.
     remap_failed: bool,
     faults: FaultQueue,
-    /// The driver adopts its units and has not yet been asked to commit its
-    /// tables (`COMMIT`).
+    /// The driver takes a replay ([`Units::replays`]) and has not yet been
+    /// asked to commit its tables (`COMMIT`).
     uncommitted: bool,
 }
 
@@ -339,7 +340,7 @@ impl<B: Backend, C: CapOps> Service<B, C>
         let mut failed = Vec::new();
         failed.try_reserve_exact(units.0.len()).ok()?;
         failed.resize(units.0.len(), false);
-        let uncommitted = units.adopting();
+        let uncommitted = units.replays();
         Some(Self {
             backend,
             caps,
@@ -623,7 +624,7 @@ impl<B: Backend, C: CapOps> Service<B, C>
 
     /// Install again a range devmgr holds (`MAP_HELD`), `[domain, IOVA,
     /// access, physical address, length]`, with no cap: only while the driver
-    /// adopts its units and has not committed.
+    /// takes a replay ([`Units::replays`]) and has not committed.
     fn map_held(&mut self, words: [u64; 5]) -> Result<(), u64>
     {
         let invalid = iommu_errors::INVALID_REQUEST;
@@ -897,9 +898,10 @@ impl<B: Backend, C: CapOps> Service<B, C>
         Ok(Some((entries, table)))
     }
 
-    /// Commit a restarted driver's tables (`COMMIT`, [`Backend::commit`]),
-    /// once: refused from a driver that did not adopt its units or has been
-    /// asked to commit already. A commit that fails, which devmgr answers by
+    /// End a restarted driver's replay (`COMMIT`), once: refused from a driver
+    /// that takes no replay or has been asked to commit already. An adopting
+    /// driver's tables are committed ([`Backend::commit`]); a rebuilding one
+    /// built them in place, so nothing is written. A commit that fails, which devmgr answers by
     /// ending the instance, may have changed entries no unit invalidated its
     /// copy of, so every unit and the remapping are failed with it and nothing
     /// is written over those entries.
@@ -910,6 +912,10 @@ impl<B: Backend, C: CapOps> Service<B, C>
             return Err(iommu_errors::INVALID_REQUEST);
         }
         self.uncommitted = false;
+        if self.units.start() != Start::Adopt
+        {
+            return Ok(());
+        }
         self.backend.commit().map_err(|e| {
             self.failed.fill(true);
             self.remap_failed = true;
@@ -1066,8 +1072,9 @@ where
 mod tests
 {
     use super::*;
-    use crate::{Start, UnitInfo};
+    use crate::UnitInfo;
     use core::cell::RefCell;
+    use driver_binding::resources::UnitStart;
     use driver_binding::resources::{IommuUnit, Scope};
     use ipc::devmgr_dma_labels::ACCESS_DEVICE_READ;
 
@@ -1301,38 +1308,37 @@ mod tests
     const TABLE: u64 = 21;
 
     /// A unit of `segment`, translating every function no other unit names
-    /// when `include_pci_all`, and the functions `scopes` names; adopted when
-    /// `adopt`.
+    /// when `include_pci_all`, and the functions `scopes` names; set up as
+    /// `start` says.
     #[expect(
         clippy::fn_params_excessive_bools,
-        reason = "`include_pci_all` and `adopt` are the unit's fields of those names"
+        reason = "`include_pci_all` is the unit's field of that name"
     )]
-    fn unit(segment: u16, include_pci_all: bool, scopes: &[Scope], adopt: bool) -> IommuUnit
+    fn unit(segment: u16, include_pci_all: bool, scopes: &[Scope], start: UnitStart) -> IommuUnit
     {
         IommuUnit {
             segment,
             include_pci_all,
             scopes: scopes.to_vec(),
             anchor: 30 + u64::from(segment),
-            adopt,
+            start,
         }
     }
 
     /// A service over a catch-all unit and a unit naming 00:04.0, set up as
     /// `start` says.
-    fn service_starting(start: Start) -> Service<Fake, FakeCaps>
+    fn service_starting(start: UnitStart) -> Service<Fake, FakeCaps>
     {
-        let adopt = start == Start::Adopt;
         let units = Units(vec![
-            unit(0, true, &[], adopt),
-            unit(0, false, &[Scope::Function(0x0020)], adopt),
+            unit(0, true, &[], start),
+            unit(0, false, &[Scope::Function(0x0020)], start),
         ]);
         Service::new(Fake::default(), FakeCaps::default(), units).unwrap()
     }
 
     fn service() -> Service<Fake, FakeCaps>
     {
-        service_starting(Start::Reset)
+        service_starting(UnitStart::Reset)
     }
 
     fn req(label: u64, words: &[u64], caps: &[u64]) -> IpcMessage
@@ -1473,13 +1479,32 @@ mod tests
     }
 
     #[test]
-    fn an_adopting_driver_commits_once()
+    fn a_driver_that_takes_a_replay_commits_once()
     {
-        let mut s = service_starting(Start::Adopt);
-        let commit = req(iommu_labels::COMMIT, &[], &[]);
-        assert_eq!(ask(&mut s, &commit).label, iommu_errors::SUCCESS);
-        assert_eq!(ask(&mut s, &commit).label, iommu_errors::INVALID_REQUEST);
-        assert_eq!(s.backend.commits, 1);
+        for start in [UnitStart::Adopt, UnitStart::Rebuild]
+        {
+            let mut s = service_starting(start);
+            let commit = req(iommu_labels::COMMIT, &[], &[]);
+            assert_eq!(ask(&mut s, &commit).label, iommu_errors::SUCCESS);
+            assert_eq!(ask(&mut s, &commit).label, iommu_errors::INVALID_REQUEST);
+            // A rebuilt unit's tables were built in place.
+            assert_eq!(
+                s.backend.commits,
+                usize::from(start == UnitStart::Adopt),
+                "{start:?}"
+            );
+        }
+    }
+
+    // Defect caught: a driver whose rebuild failed leaving units on, which
+    // block or translate for devices devmgr no longer has a driver for.
+    #[test]
+    fn a_rebuild_that_fails_turns_every_unit_off()
+    {
+        let mut s = service_starting(UnitStart::Rebuild);
+        s.backend.fail_unit = Some((1, BackendError::Timeout));
+        assert_eq!(s.init(), Err((1, BackendError::Timeout)));
+        assert_eq!(s.backend.enabled, []);
     }
 
     // Defect caught: a second commit, or a later attach or remapping entry,
@@ -1488,7 +1513,7 @@ mod tests
     #[test]
     fn a_failed_commit_refuses_every_later_change()
     {
-        let mut s = service_starting(Start::Adopt);
+        let mut s = service_starting(UnitStart::Adopt);
         remap_setup(&mut s, 1024, 0);
         s.backend.fail_next = Some(BackendError::Timeout);
         let commit = req(iommu_labels::COMMIT, &[], &[]);
@@ -1583,7 +1608,7 @@ mod tests
     // Defect caught: a range with no cap taken outside a restart's replay,
     // where nothing but devmgr's word names its frames.
     #[test]
-    fn a_held_range_is_taken_only_while_the_driver_adopts()
+    fn a_held_range_is_taken_only_until_a_replays_commit()
     {
         let commit = req(iommu_labels::COMMIT, &[], &[]);
         let mut s = service();
@@ -1591,23 +1616,26 @@ mod tests
         let held = [d, 0x10_0000, ACCESS_DEVICE_READ, PHYS, 2 * PAGE_SIZE];
         assert_eq!(map_held(&mut s, held), iommu_errors::INVALID_REQUEST);
 
-        let mut s = service_starting(Start::Adopt);
-        assert_eq!(domain(&mut s), d);
-        assert_eq!(map_held(&mut s, held), iommu_errors::SUCCESS);
-        assert_eq!(
-            s.domains[0].domain.ranges,
-            [(0x10_0000, PHYS, 2 * PAGE_SIZE, Access::Read)]
-        );
-        assert_eq!(ask(&mut s, &commit).label, iommu_errors::SUCCESS);
-        let next = [d, 0x20_0000, RW, PHYS, PAGE_SIZE];
-        assert_eq!(map_held(&mut s, next), iommu_errors::INVALID_REQUEST);
-        assert_eq!(s.domains[0].ranges.len(), 1);
+        for start in [UnitStart::Adopt, UnitStart::Rebuild]
+        {
+            let mut s = service_starting(start);
+            assert_eq!(domain(&mut s), d);
+            assert_eq!(map_held(&mut s, held), iommu_errors::SUCCESS);
+            assert_eq!(
+                s.domains[0].domain.ranges,
+                [(0x10_0000, PHYS, 2 * PAGE_SIZE, Access::Read)]
+            );
+            assert_eq!(ask(&mut s, &commit).label, iommu_errors::SUCCESS);
+            let next = [d, 0x20_0000, RW, PHYS, PAGE_SIZE];
+            assert_eq!(map_held(&mut s, next), iommu_errors::INVALID_REQUEST);
+            assert_eq!(s.domains[0].ranges.len(), 1);
+        }
     }
 
     #[test]
     fn a_held_range_goes_at_its_unmap_or_its_domains_block_and_deletes_no_cap()
     {
-        let mut s = service_starting(Start::Adopt);
+        let mut s = service_starting(UnitStart::Adopt);
         let d = domain(&mut s);
         for iova in [0x10_0000, 0x20_0000]
         {
@@ -1629,7 +1657,7 @@ mod tests
     #[test]
     fn a_misused_held_range_is_refused_before_the_backend()
     {
-        let mut s = service_starting(Start::Adopt);
+        let mut s = service_starting(UnitStart::Adopt);
         let d = domain(&mut s);
         let good = [d, 0x10_0000, RW, PHYS, PAGE_SIZE];
         for (word, value) in [
@@ -2226,7 +2254,10 @@ mod tests
     #[test]
     fn units_on_two_segments_refuse_the_setup()
     {
-        let units = Units(vec![unit(0, true, &[], false), unit(1, true, &[], false)]);
+        let units = Units(vec![
+            unit(0, true, &[], UnitStart::Reset),
+            unit(1, true, &[], UnitStart::Reset),
+        ]);
         let mut s = Service::new(Fake::default(), FakeCaps::default(), units).unwrap();
         assert_eq!(
             remap_setup(&mut s, 1024, 0).label,

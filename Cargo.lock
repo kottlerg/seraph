@@ -82,6 +82,14 @@ name = "byte-size"
 version = "0.1.8"
 
 [[package]]
+name = "cap-reaper"
+version = "0.1.8"
+dependencies = [
+ "syscall",
+ "syscall-abi",
+]
+
+[[package]]
 name = "cat"
 version = "0.1.8"
 dependencies = [
@@ -111,6 +119,7 @@ name = "cmos-rtc"
 version = "0.1.8"
 dependencies = [
  "driver-binding",
+ "driver-power",
  "ipc",
  "recv-pool",
  "syscall",
@@ -299,6 +308,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "driver-power"
+version = "0.1.8"
+dependencies = [
+ "ipc",
+ "recv-pool",
+]
+
+[[package]]
 name = "echo"
 version = "0.1.8"
 dependencies = [
@@ -469,6 +486,7 @@ name = "goldfish-rtc"
 version = "0.1.8"
 dependencies = [
  "driver-binding",
+ "driver-power",
  "ipc",
  "recv-pool",
  "syscall",
@@ -1478,6 +1496,7 @@ version = "0.1.8"
 dependencies = [
  "byte-size",
  "driver-binding",
+ "driver-power",
  "hwrng-protocol",
  "ipc",
  "mmio",
@@ -1641,7 +1660,9 @@ name = "virtio-blk"
 version = "0.1.8"
 dependencies = [
  "byte-size",
+ "cap-reaper",
  "driver-binding",
+ "driver-power",
  "ipc",
  "recv-pool",
  "syscall",

@@ -86,9 +86,10 @@
 //! dispatch on its own CPU, inside that CPU's delivery gate (`irq::DeliveryGate`).
 //!
 //! # Destination
-//! Each route names one destination CPU, chosen at route time by `irq::next_target_cpu`
-//! among the CPUs whose APIC id the 8-bit physical destination field of a redirection
-//! entry can name: below [`BROADCAST_APIC_ID`] (`0xFF`, which delivers to every CPU;
+//! Each route names one destination CPU, chosen at route time by `irq::line_target_cpu`
+//! (the boot CPU, or another when that cannot take the line) among the CPUs whose APIC id
+//! the 8-bit physical destination field of a redirection entry can name: below
+//! [`BROADCAST_APIC_ID`] (`0xFF`, which delivers to every CPU;
 //! `interrupts::route_device_irq`). An I/O APIC cannot name a CPU with a wider x2APIC id
 //! without interrupt remapping (`SYS_IRQ_REMAP`, `super::remap`); with it on, an entry names
 //! a handle, and the CPU's index must be below `super::remap::REMAP_CPU_LIMIT`.
@@ -109,7 +110,10 @@
 //! IRR set until its EOI. The release's mask clears the bit where the I/O APIC lists it
 //! read/write (§ Kept entries); where it is read-only, the bit stays set when the line is
 //! routed again, on another vector, before that delivery's EOI, and [`route`] EOIs the
-//! pin before it programs the entry again ([`pin_eoi`]).
+//! pin before it programs the entry again ([`pin_eoi`]). A delivery that a CPU accepted and
+//! lost to the INIT that starts it after a stop (`cpu_stop`) is EOI'd the same way as the CPU
+//! delivers its lines again (`irq::redeliver`, [`release_lost`]): the INIT cleared the vector
+//! from its local APIC, whose EOI would broadcast nothing.
 //!
 //! A pin is EOI'd by its I/O APIC's version, as Linux's `__eoi_ioapic_pin` does. Version
 //! 0x20 and later (Intel ICH5 onward and the PCH, AMD's FCH at 0x21, QEMU's userspace
@@ -437,6 +441,13 @@ pub fn slot_of(cpu: usize, vector: u8) -> Option<&'static SlotEntry>
     vector_row(cpu)?.slots.get(index_of(vector)?)
 }
 
+/// CPU `cpu`'s device-vector slots, empty when it has none.
+#[cfg(not(test))]
+pub fn slots_of(cpu: usize) -> &'static [SlotEntry]
+{
+    vector_row(cpu).map_or(&[], |row| &row.slots)
+}
+
 /// The slot entry of device vector `vector` on the executing CPU, or `None` for a vector
 /// outside the device range. Read in interrupt context (`idt::irq_dispatch`), which passes
 /// it to `irq::dispatch_device_irq`: an interrupt latched before its vector was released
@@ -686,8 +697,8 @@ static mut IOAPICS: [IoApicState; MAX_IOAPICS] = [EMPTY_STATE; MAX_IOAPICS];
 static mut IOAPIC_COUNT: usize = 0;
 
 /// Serialises the `IOREGSEL`/`IOWIN` access sequences and the EOI-register writes of
-/// [`route`], [`mask`], [`unmask`] and the stuck-entry check across CPUs, their
-/// accesses to the kept entries, and the device-interrupt EOI against them
+/// [`route`], [`mask`], [`unmask`], [`release_lost`] and the stuck-entry check across
+/// CPUs, their accesses to the kept entries, and the device-interrupt EOI against them
 /// ([`serialized`]; module doc § Locking). A leaf lock: nothing is acquired while it is
 /// held.
 static IOAPIC_LOCK: crate::sync::Spinlock = crate::sync::Spinlock::new();
@@ -1162,6 +1173,36 @@ unsafe fn eoi_pin(entry: &Entry, low_reg: u32, current: u32) -> PinEoi
     eoi
 }
 
+/// End the delivery that `gsi`'s entry, masked, still waits an EOI for, when it
+/// does: one its CPU accepted while it was stopped, or just before, and lost to
+/// the INIT that started it again (module doc § Trigger and polarity). A GSI no
+/// discovered I/O APIC owns, or one past the kept table, is left alone.
+#[cfg(not(test))]
+pub fn release_lost(gsi: u32)
+{
+    let Some(entry) = entry_of(gsi)
+    else
+    {
+        return;
+    };
+    let (low_reg, _) = redirection_regs(entry.pin);
+    // SAFETY: the flags go to the unlock_raw below.
+    let saved = unsafe { IOAPIC_LOCK.lock_raw() };
+    // SAFETY: init() has completed (a line is routed); IOAPIC_LOCK, held, covers
+    // the select/window pair.
+    let current = unsafe { ioapic_read(entry.base, low_reg) };
+    if current & REDIR_REMOTE_IRR != 0
+        // SAFETY: IOAPIC_LOCK is held after init().
+        && let PinEoi::Toggle(_) = unsafe { eoi_pin(&entry, low_reg, current) }
+    {
+        let kept = entry.kept.low.load(Ordering::Relaxed);
+        // SAFETY: IOAPIC_LOCK is held after init().
+        unsafe { ioapic_write(entry.base, low_reg, kept_write(kept, Masking::Masked)) };
+    }
+    // SAFETY: paired with the lock_raw above.
+    unsafe { IOAPIC_LOCK.unlock_raw(saved) };
+}
+
 /// Check the level-triggered lines routed to the executing CPU for a stuck entry, when
 /// its countdown has run out (module doc § Stuck entries). Called from
 /// `timer::timer_isr` on every tick, with interrupts disabled; a CPU with no level line
@@ -1274,8 +1315,8 @@ unsafe fn write_kept(gsi: u32, masking: Masking) -> Option<u32>
 
 /// Run `f`, an EOI of a device interrupt (`interrupts::acknowledge`), under
 /// `IOAPIC_LOCK`, so the EOI's broadcast to the I/O APICs overlaps no entry write of
-/// [`route`], [`mask`], [`unmask`] or the stuck-entry check's pin EOI
-/// ([`check_stuck_entries`]; module doc § Locking). `f` takes no lock.
+/// [`route`], [`mask`], [`unmask`] or a pin EOI ([`release_lost`],
+/// [`check_stuck_entries`]; module doc § Locking). `f` takes no lock.
 #[cfg(not(test))]
 pub fn serialized(f: impl FnOnce())
 {

@@ -19,6 +19,8 @@
 //! # Thread safety
 //! All operations serialise internally on `eq.lock`; callers must not hold it.
 
+use super::source::Source;
+use super::source::{LevelWidth, SourceHeader, SourceShape, WaitSetLink, WaitSource};
 use crate::sched::thread::{IpcThreadState, ThreadControlBlock};
 
 // ── EventEntry ────────────────────────────────────────────────────────────────
@@ -90,8 +92,12 @@ unsafe impl Sync for ObserverNode {}
 /// of the slot via `retype_free` against the source `Memory` cap. `lock`
 /// serialises every non-atomic field that changes after construction (the
 /// bare-field exception of docs/coding-standards.md § Concurrency).
+#[repr(C)]
 pub struct EventQueueState
 {
+    /// The lock, which serialises post and receive across CPUs, and the
+    /// threads blocked waiting for an entry.
+    pub header: SourceHeader,
     /// Raw pointer to the inline ring buffer of `capacity + 1`
     /// [`EventEntry`] slots. Owned by the surrounding retype slot, not by this struct;
     /// no separate free is required at drop.
@@ -102,22 +108,14 @@ pub struct EventQueueState
     /// refuses a capacity above `EVENT_QUEUE_MAX_CAPACITY`.
     pub capacity: u32,
     /// Current number of entries in the ring: the lockless readiness signal that
-    /// `wait_set::source_is_ready` reads, mutated only under `lock` with Release
+    /// `Source::is_ready` reads, mutated only under `lock` with Release
     /// ordering (core/kernel/docs/ipc-internals.md § Wait Path). Mirrors
     /// `NotificationState::bits`.
-    pub count: core::sync::atomic::AtomicU32,
+    pub count: crate::sync::atomic::AtomicU32,
     /// Write index into `ring` (next slot to write).
     pub write_idx: u32,
     /// Read index into `ring` (next slot to read).
     pub read_idx: u32,
-    /// Threads blocked waiting for an entry, in arrival order. Protected by
-    /// `lock`.
-    pub waiters: crate::ipc::WaitQueue,
-    /// Opaque pointer to the `WaitSetState` this queue is registered with,
-    /// or null. Type-erased to avoid a circular import; cast only in `wait_set.rs`.
-    pub wait_set: *mut u8,
-    /// Index of this queue's entry in `WaitSetState::members`.
-    pub wait_set_member_idx: u16,
     /// Free observer nodes ([`ObserverNode`]), linked through their
     /// `DeathObserver` prefix's `next`; null when every node is bound or the
     /// queue has none. Protected by `lock`.
@@ -125,8 +123,8 @@ pub struct EventQueueState
     /// Number of observer nodes the queue was created with, inline after
     /// the ring. Fixed at construction; the reclaim path sizes the slot by it.
     pub observer_count: u32,
-    /// Serialises post/recv across CPUs (see notification.rs for rationale).
-    pub lock: crate::sync::Spinlock,
+    /// The queue's registration with a wait set.
+    pub link: WaitSetLink,
 }
 
 #[expect(
@@ -134,7 +132,7 @@ pub struct EventQueueState
     reason = "the fields that are not `Send` are read and written only under the queue's `lock`"
 )]
 // SAFETY: every field except `count` is read and written only under `eq.lock`;
-// `count` is additionally Acquire-read locklessly by `wait_set::source_is_ready`
+// `count` is additionally Acquire-read locklessly by `Source::is_ready`
 // against the Release stores below (see the `count` field doc).
 unsafe impl Send for EventQueueState {}
 // SAFETY: same `eq.lock` / atomic-`count` discipline as `Send`; no unsynchronised
@@ -151,6 +149,17 @@ const _: () = {
             == crate::cap::retype::EVENT_QUEUE_STATE_BYTES
     );
 };
+
+// SAFETY: EventQueueState is repr(C), starts with its header, and the shape's
+// offsets are those of its link and of `count`, an AtomicU32.
+unsafe impl WaitSource for EventQueueState
+{
+    const SHAPE: SourceShape = SourceShape::new(
+        core::mem::offset_of!(EventQueueState, link),
+        core::mem::offset_of!(EventQueueState, count),
+        LevelWidth::U32,
+    );
+}
 
 impl EventQueueState
 {
@@ -169,17 +178,15 @@ impl EventQueueState
     pub unsafe fn new(capacity: u32, ring: *mut EventEntry) -> Self
     {
         Self {
+            header: SourceHeader::new(),
             observer_free: core::ptr::null_mut(),
             observer_count: 0,
             ring,
             capacity,
-            count: core::sync::atomic::AtomicU32::new(0),
+            count: crate::sync::atomic::AtomicU32::new(0),
             write_idx: 0,
             read_idx: 0,
-            waiters: crate::ipc::WaitQueue::new(),
-            wait_set: core::ptr::null_mut(),
-            wait_set_member_idx: 0,
-            lock: crate::sync::Spinlock::new(),
+            link: WaitSetLink::new(),
         }
     }
 
@@ -251,13 +258,13 @@ pub unsafe fn event_queue_take_observer(
     // SAFETY: caller guarantees eq is live.
     let eq = unsafe { &mut *eq };
     // SAFETY: lock serialises the free list; paired with unlock_raw below.
-    let saved = unsafe { eq.lock.lock_raw() };
+    let saved = unsafe { eq.header.lock.lock_raw() };
     let node = eq.observer_free;
     if !node.is_null()
     {
         #[expect(
             clippy::multiple_unsafe_ops_per_block,
-            reason = "every access is to the free-list link of node, which the held eq.lock \
+            reason = "every access is to the free-list link of node, which the held eq.header.lock \
                       serialises"
         )]
         // SAFETY: a free-list node is valid and owned by the list under eq.lock.
@@ -267,7 +274,7 @@ pub unsafe fn event_queue_take_observer(
         }
     }
     // SAFETY: paired with lock_raw above.
-    unsafe { eq.lock.unlock_raw(saved) };
+    unsafe { eq.header.lock.unlock_raw(saved) };
     node
 }
 
@@ -289,11 +296,11 @@ pub unsafe fn event_queue_return_observer(
     // SAFETY: caller guarantees eq is live.
     let eq = unsafe { &mut *eq };
     // SAFETY: lock serialises the free list; paired with unlock_raw below.
-    let saved = unsafe { eq.lock.lock_raw() };
+    let saved = unsafe { eq.header.lock.lock_raw() };
     #[expect(
         clippy::multiple_unsafe_ops_per_block,
         reason = "every access is to a field of node, a free node of this queue's pool, which \
-                  the held eq.lock serialises"
+                  the held eq.header.lock serialises"
     )]
     // SAFETY: node is this queue's and unlinked (contract).
     unsafe {
@@ -302,7 +309,7 @@ pub unsafe fn event_queue_return_observer(
     }
     eq.observer_free = node;
     // SAFETY: paired with lock_raw above.
-    unsafe { eq.lock.unlock_raw(saved) };
+    unsafe { eq.header.lock.unlock_raw(saved) };
 }
 
 // ── Operations ────────────────────────────────────────────────────────────────
@@ -332,7 +339,6 @@ fn ring_step(at: u32, last: u32) -> u32
 /// # Safety
 /// `eq` must be a valid pointer; acquires `eq.lock` internally — the caller
 /// must not hold it.
-#[cfg(not(test))]
 pub unsafe fn event_queue_post(
     eq: *mut EventQueueState,
     entry: EventEntry,
@@ -342,14 +348,14 @@ pub unsafe fn event_queue_post(
     let eq = unsafe { &mut *eq };
 
     // SAFETY: lock serialises post/recv; paired with unlock_raw below.
-    let saved = unsafe { eq.lock.lock_raw() };
+    let saved = unsafe { eq.header.lock.lock_raw() };
 
     // If receivers are blocked, deliver directly to the head without touching
     // the ring.
-    if !eq.waiters.is_empty()
+    if !eq.header.waiters.is_empty()
     {
         // SAFETY: eq.lock held.
-        let waiter = unsafe { eq.waiters.pop() };
+        let waiter = unsafe { eq.header.waiters.pop() };
         // Claim for wake under eq.lock: dealloc's BlockedOnEventQueue unlink
         // takes eq.lock and spins on wake_in_flight (#160); a timed waiter's
         // sleep-list entry goes with it
@@ -364,7 +370,7 @@ pub unsafe fn event_queue_post(
         // writer of its wakeup_tag.
         unsafe { (*waiter).wakeup_tag = entry.tag };
         // SAFETY: paired with lock_raw above.
-        unsafe { eq.lock.unlock_raw(saved) };
+        unsafe { eq.header.lock.unlock_raw(saved) };
         return Ok(Some(waiter));
     }
 
@@ -372,7 +378,7 @@ pub unsafe fn event_queue_post(
     if eq.count.load(core::sync::atomic::Ordering::Relaxed) >= eq.capacity
     {
         // SAFETY: paired with lock_raw above.
-        unsafe { eq.lock.unlock_raw(saved) };
+        unsafe { eq.header.lock.unlock_raw(saved) };
         return Err(());
     }
 
@@ -385,25 +391,24 @@ pub unsafe fn event_queue_post(
         *slot = entry;
     }
     eq.write_idx = ring_step(eq.write_idx, eq.capacity);
-    // Release: publishes the new level to the lockless `source_is_ready` reader.
+    // Release: publishes the new level to the lockless `Source::is_ready` reader.
     eq.count.fetch_add(1, core::sync::atomic::Ordering::Release);
 
     // Notify a registered wait set of every entry rung, not only the one that
     // made the queue non-empty: each arrival wakes one of the threads waiting
     // on the set (core/kernel/docs/ipc-internals.md § Readiness Notification).
-    if !eq.wait_set.is_null()
+    if let Some((set, member)) = eq.link.get()
     {
-        // SAFETY: wait_set is a valid *mut WaitSetState.
-        unsafe { crate::ipc::wait_set::waitset_notify(eq.wait_set, eq.wait_set_member_idx) };
+        // SAFETY: a link read under the held eq.lock names a live set.
+        unsafe { crate::ipc::wait_set::waitset_notify(set, member) };
     }
 
     // SAFETY: paired with lock_raw above.
-    unsafe { eq.lock.unlock_raw(saved) };
+    unsafe { eq.header.lock.unlock_raw(saved) };
     Ok(None)
 }
 
 /// Pop the ring head, or `None` if empty. Caller MUST hold `eq.lock`.
-#[cfg(not(test))]
 fn pop_entry_locked(eq: &mut EventQueueState) -> Option<EventEntry>
 {
     // Relaxed suffices for the occupancy read: `eq.lock` orders it.
@@ -420,7 +425,7 @@ fn pop_entry_locked(eq: &mut EventQueueState) -> Option<EventEntry>
 
     eq.read_idx = ring_step(eq.read_idx, eq.capacity);
     // Release: publishes the drained level (possibly →0) to the lockless
-    // `source_is_ready` reader so it cannot see a stale non-empty.
+    // `Source::is_ready` reader so it cannot see a stale non-empty.
     eq.count.fetch_sub(1, core::sync::atomic::Ordering::Release);
     Some(entry)
 }
@@ -436,16 +441,15 @@ fn pop_entry_locked(eq: &mut EventQueueState) -> Option<EventEntry>
 /// # Safety
 /// `eq` must be a valid pointer; acquires `eq.lock` internally — the caller
 /// must not hold it.
-#[cfg(not(test))]
 pub unsafe fn event_queue_try_recv(eq: *mut EventQueueState) -> Option<EventEntry>
 {
     // SAFETY: caller guarantees eq is valid.
     let eq = unsafe { &mut *eq };
     // SAFETY: lock serialises post/recv; paired with unlock_raw below.
-    let saved = unsafe { eq.lock.lock_raw() };
+    let saved = unsafe { eq.header.lock.lock_raw() };
     let res = pop_entry_locked(eq);
     // SAFETY: paired with lock_raw above.
-    unsafe { eq.lock.unlock_raw(saved) };
+    unsafe { eq.header.lock.unlock_raw(saved) };
     res
 }
 
@@ -460,7 +464,6 @@ pub unsafe fn event_queue_try_recv(eq: *mut EventQueueState) -> Option<EventEntr
 /// # Safety
 /// `eq` and `caller` must be valid pointers; acquires `eq.lock` internally —
 /// the caller must not hold it.
-#[cfg(not(test))]
 pub unsafe fn event_queue_recv(
     eq: *mut EventQueueState,
     caller: *mut ThreadControlBlock,
@@ -471,12 +474,12 @@ pub unsafe fn event_queue_recv(
     let eq = unsafe { &mut *eq };
 
     // SAFETY: lock serialises post/recv; paired with unlock_raw below.
-    let saved = unsafe { eq.lock.lock_raw() };
+    let saved = unsafe { eq.header.lock.lock_raw() };
 
     if let Some(entry) = pop_entry_locked(eq)
     {
         // SAFETY: paired with lock_raw above.
-        unsafe { eq.lock.unlock_raw(saved) };
+        unsafe { eq.header.lock.unlock_raw(saved) };
         return Ok(entry);
     }
 
@@ -491,7 +494,7 @@ pub unsafe fn event_queue_recv(
             .store(0, core::sync::atomic::Ordering::Relaxed);
     }
     // SAFETY: caller is a valid TCB on no queue; eq.lock held.
-    unsafe { eq.waiters.push(caller) };
+    unsafe { eq.header.waiters.push(caller) };
     let blocked_on = core::ptr::addr_of_mut!(*eq).cast::<u8>();
     // SAFETY: caller is the current CPU's running thread (sys_event_recv passes
     // the current TCB); eq.lock excludes other waiter writes.
@@ -509,7 +512,7 @@ pub unsafe fn event_queue_recv(
         // A teardown or upcall refusal stamps INTERRUPTED; a coalesced-wake
         // refusal leaves the deposit for the resume to deliver.
         // SAFETY: caller was pushed above; eq.lock held throughout.
-        unsafe { eq.waiters.remove(caller) };
+        unsafe { eq.header.waiters.remove(caller) };
         if committed == crate::sched::ParkCommit::RefusedCancel
         {
             // SAFETY: caller is a valid TCB; episode owned per the above.
@@ -533,7 +536,7 @@ pub unsafe fn event_queue_recv(
         unsafe { crate::ipc::arm_timed_park(caller, deadline, "event_recv") };
     }
     // SAFETY: paired with lock_raw above.
-    unsafe { eq.lock.unlock_raw(saved) };
+    unsafe { eq.header.lock.unlock_raw(saved) };
     Err(())
 }
 
@@ -556,7 +559,6 @@ pub unsafe fn event_queue_recv(
 /// reference is gone. Acquires `eq.lock`
 /// internally to claim the waiters; the caller MUST NOT hold it, or any other
 /// lock.
-#[cfg(not(test))]
 pub unsafe fn event_queue_drop(eq: *mut EventQueueState) -> bool
 {
     // Claim every waiter under eq.lock, as event_queue_post claims (#160),
@@ -567,19 +569,16 @@ pub unsafe fn event_queue_drop(eq: *mut EventQueueState) -> bool
     // enqueue_and_wake commits. No reference is left to receive on the queue
     // through, so no waiter joins meanwhile.
     // SAFETY: eq is a valid pointer (contract).
-    let lock = unsafe { &(*eq).lock };
+    let lock = unsafe { &(*eq).header.lock };
     // SAFETY: the returned flags are passed to the unlock_raw below.
     let saved = unsafe { lock.lock_raw() };
     // SAFETY: eq is live until the caller's free, its last reference gone;
     // eq.lock is held, and no other lock. A later batch finds no set left.
     unsafe {
-        crate::ipc::wait_set::detach_dying_source(
-            eq.cast::<u8>(),
-            crate::ipc::wait_set::WaitSetSourceTag::EventQueue,
-        );
+        crate::ipc::wait_set::detach_dying_source(Source::of(eq));
     }
     // SAFETY: eq is valid (contract).
-    let waiters = unsafe { &raw mut (*eq).waiters };
+    let waiters = unsafe { &raw mut (*eq).header.waiters };
     // SAFETY: eq.lock is held, and no other lock; eq is live until the
     // caller's free.
     let left = unsafe { crate::ipc::interrupt_waiters_batch(waiters) };

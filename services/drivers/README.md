@@ -64,6 +64,11 @@ services/drivers/
 │           ├── main.rs
 │           ├── backend.rs          # The VT-d Backend
 │           └── arch/               # Cache-line flushing (x86_64)
+├── power/                          # A kept driver's side of a system sleep (library)
+│   ├── Cargo.toml
+│   ├── README.md
+│   └── src/
+│       └── lib.rs                  # Request gate, SUSPEND and RESUME answers (host-tested)
 ├── serial/                         # Serial (UART) device driver (binary)
 │   ├── Cargo.toml
 │   ├── README.md                   # Serial-driver IPC interface (SERIAL_WRITE_BYTES)
@@ -211,6 +216,7 @@ The full driver lifecycle is specified in
 | [`iommu/riscv/`](iommu/riscv/README.md) | Binary + library | RISC-V IOMMU driver (riscv64) — devmgr-spawned at boot; programs each IOMMU's queues, device directory, and first-stage tables and confines each DMA-capable device to its own domain |
 | [`iommu/store/`](iommu/store/README.md) | Library | The table-page store both IOMMU drivers build their translation structures in: zeroed pages from memmgr, mapped, with their physical addresses |
 | [`iommu/vtd/`](iommu/vtd/README.md) | Binary + library | VT-d IOMMU driver (x86-64) — devmgr-spawned at boot; programs the remapping units' tables and confines each DMA-capable device to its own domain |
+| [`power/`](power/README.md) | Library | A kept driver's side of a system sleep: the gate that holds its requests back and the answers to devmgr's `SUSPEND` and `RESUME` |
 | [`test-dma/`](test-dma/README.md) | Binary | Test-only driver for QEMU's `edu` device — svctest checks a mapped DMA copy arrives and one to an unmapped IOVA is stopped |
 | [`test-fault/`](test-fault/README.md) | Binary | Test-only fault-injection driver, installed in `/system/tests/drivers/` and bound through `BIND_DRIVERS` — serves and dies on request, never reports ready, or fails its bootstrap, so svctest exercises devmgr's settle bound, orphan teardown, and driver withdrawal |
 

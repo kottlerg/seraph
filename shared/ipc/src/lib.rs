@@ -927,10 +927,12 @@ pub unsafe fn ipc_call_timeout(
 }
 
 /// The `SYS_IPC_CALL` timeout of a call made with `left` of its caller's
-/// deadline to run: none when the caller has no deadline, the time left in
-/// milliseconds, rounded up so the call never ends before the deadline,
-/// otherwise. A time left past `u32::MAX` milliseconds (about 49 days) is
-/// bounded at that.
+/// deadline to run: none when the caller has no deadline, the time left
+/// rounded up to a whole millisecond otherwise. The kernel rounds the timeout
+/// down to whole ticks and counts them from the tick under way, so the call
+/// can end before the deadline, by less than two tick periods: a caller that
+/// must know whether the deadline has passed reads the clock. A time left past
+/// `u32::MAX` milliseconds (about 49 days) is bounded at that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallTimeout
 {

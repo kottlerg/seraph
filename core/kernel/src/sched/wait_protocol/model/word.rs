@@ -69,21 +69,12 @@ impl Taking<'_>
             return Ok(());
         }
         let own = Do::Own(caller, self.th(caller).number, taken);
-        if taken == Taken::Orphaned
-        {
-            // The caller's name for the server goes while the server has it.
-            let server = self.dying(caller);
-            self.then(&[Do::Unbind(caller, server), own]);
-        }
-        else
-        {
-            self.then(&[own]);
-        }
+        self.then(&[own]);
         Ok(())
     }
 
     /// The server that `caller` waits for.
-    fn dying(&self, caller: T) -> T
+    fn server_of(&self, caller: T) -> T
     {
         match self.s.threads[usize::from(caller)].wait
         {
@@ -118,7 +109,7 @@ impl Taking<'_>
                 }
                 else
                 {
-                    let server = self.dying(caller);
+                    let server = self.server_of(caller);
                     self.then(&[dropped, Do::Unbind(caller, server), wake]);
                 }
             }
@@ -657,10 +648,19 @@ impl Taking<'_>
     }
 
     /// End the wait of a caller this server has in hand, or let it go when
-    /// another event ended it. Either is the last touch of one that lost.
+    /// another event ended it. Then the caller's name for the server goes first,
+    /// under the caller's lock, since the one that ended the wait goes by that
+    /// name to take the caller back. Letting it go is the last touch of it.
     fn own(&mut self, caller: T, number: u8, taken: Taken) -> Step
     {
         let live = self.is_live(caller, number)?;
+        let named = matches!(self.th(caller).wait, Wait::Reply(Some(_)));
+        if !live && named && self.model.keeps(Rule::UnbindServer)
+        {
+            let server = self.server_of(caller);
+            self.then(&[Do::Unbind(caller, server), Do::Own(caller, number, taken)]);
+            return Ok(());
+        }
         let th = self.th(caller);
         th.bound = false;
         th.lent = false;

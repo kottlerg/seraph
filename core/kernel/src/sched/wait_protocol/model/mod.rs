@@ -653,7 +653,8 @@ pub enum Rule
     LeaveBlocked,
     /// A schedule requeues no thread another CPU has.
     LeaveOwned,
-    /// A dying server's name is taken off its caller before it is freed.
+    /// A dying server's name is taken off its caller before it is freed. With the
+    /// claim by the word, any server does so that finds its caller's wait over.
     UnbindServer,
     /// A release is refused until the hold has seen the thread leave its CPU.
     ReleaseAfterHold,

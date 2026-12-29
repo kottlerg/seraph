@@ -239,9 +239,11 @@ The one that makes it leaves the result and wakes the thread.
   marks the link as leaving in the same exchange, then takes the thread off the queue with no other
   lock held. After a timeout the thread does so itself, before it takes its result, or whoever ends
   the thread does it. The thread's death ends the wait and marks the thread exited in one hold.
-- **A reply.** An event from outside takes the caller off its server's reply slot. When the server
-  has the caller in hand already, it finds the word changed and lets the caller go, and the caller
-  goes on only then. The turn a caller lent goes back in the step that unbinds the server.
+- **A reply.** An event from outside takes the caller off its server's reply slot, under the
+  caller's lock, and finds the server by the name the caller has for it. When the server has the
+  caller in hand already, it finds the word changed. It takes its name off the caller under that
+  lock and then lets the caller go, and the caller goes on only then. The turn a caller lent goes
+  back in the step that unbinds the server.
 - **The commit.** A thread that is linked reads the word under its own lock before it blocks. Idle:
   its wait is over and its wake has come, so it runs on. Ended: it blocks, and the wake it is owed
   makes it ready, unless it has exited: then it does not block, and the event that ended its wait
@@ -363,7 +365,7 @@ kernel code with no switch in it, so neither a low nor a lent priority draws it 
 
 | Who waits | For | At most |
 |---|---|---|
-| A caller whose wait an event from outside ended, or who ends that caller | The server that has it in hand | From the server's step that empties its reply slot to its exchange of the caller's word: two holds of the caller's own lock |
+| A caller whose wait an event from outside ended, or who ends that caller | The server that has it in hand | From the server's step that empties its reply slot to its last touch of the caller's word: two holds of the caller's own lock |
 | Who takes a receiver out of a CPU's slot | The call that has its record in hand | From the call's mark in the record to the step after its exchange of the receiver's word |
 | The end of an object | A thread that is leaving a queue of it | From the thread's mark to its unlink: one turn at the object's lock, which it waits for in the lock's order |
 | Whoever frees a thread | The event that ended the thread's wait | From its exchange to its last touch at the wake. A server that answers and receives in one call first links its receive, and goes past the calls that were over when it came |
@@ -380,7 +382,7 @@ them waits for it. This includes a receive or a call from its link on.
 |---|---|---|
 | The thread begins a wait, before anything names it | Store, Relaxed | The release that publishes the name: of the object's lock, the sleep list's lock, the thread's own lock, or the exchange that fills a CPU's slot |
 | An event ends the wait | Compare-and-exchange, AcqRel | The other exchanges of the word |
-| A server lets its caller go, and ends its wait if it is live | Read-modify-write, AcqRel | The Acquire load of the caller, or of whoever ends it, that waits for the server |
+| A server lets go a caller whose wait is over, or an event takes the caller back from it | Read-modify-write, Release | The Acquire load of the caller, or of whoever ends it, that waits for the server |
 | A thread is marked as leaving | Compare-and-exchange, AcqRel, from linked | The exchange that would unlink it |
 | A thread whose wait is over is unlinked | Compare-and-exchange, Release, after the last write to its links | The Acquire load of the thread before its next wait, or of whoever frees it |
 | An event sets the phase to idle, with a mark in the word | Read-modify-write, Release | The Acquire load of whoever frees the thread |
@@ -430,10 +432,14 @@ Of the rules of § Rules, five fall away, and their scenes keep every guarantee 
 | `TicketPinsSource`, `WaitInTurn`, `CarryInTurn` | No event from outside takes the object's lock to end a wait |
 | `WakeUnderMember` | No event from outside reaches the object of a wait that is over through the thread, but one the thread is still linked to |
 
-Every other rule there stays, and breaks a guarantee under the design too when it is taken away. One
-takes another form. `CancelBeforeExit`: the wait of a dying thread is ended in the hold that marks
-the thread exited. After a timeout the thread can still be linked then, until whoever ends it takes
-it off.
+Every other rule there stays, and breaks a guarantee under the design too when it is taken away. Two
+take another form:
+
+- `CancelBeforeExit`: the wait of a dying thread is ended in the hold that marks the thread exited.
+  After a timeout the thread can still be linked then, until whoever ends it takes it off.
+- `UnbindServer`: any server that finds its caller's wait over, and not only a dying one, takes its
+  name off the caller before it lets the caller go. It can be freed before the event that ended the
+  wait looks for it.
 
 Beside them the design needs these rules, and each breaks a guarantee when it is taken away:
 

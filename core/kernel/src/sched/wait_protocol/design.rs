@@ -429,6 +429,20 @@ const NEEDS: &[Need] = &[
             ],
         ),
     ),
+    // The server answers a call the timer has ended, and is freed before the
+    // timer goes to take the caller back from it.
+    need(
+        Rule::UnbindServer,
+        Broken::Freed,
+        scene(
+            &[0, 1],
+            &[
+                on(0, &[Act::Receive { for_ticks: 0 }, Act::Reply]),
+                on(1, &[Act::Call { for_ticks: 1 }]),
+                on(2, &[Act::Kill(0)]),
+            ],
+        ),
+    ),
     need(
         Rule::AwaitWake,
         Broken::Freed,

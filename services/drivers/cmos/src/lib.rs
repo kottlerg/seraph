@@ -9,12 +9,19 @@
 //! registers through a [`CmosRegs`] accessor, waiting out the
 //! update-in-progress window with bounded polls, [`full_year`] joins
 //! the two-digit year to the century register the firmware names, and
-//! [`decode`] and [`epoch_us`] turn the snapshot into an epoch time. The
-//! driver binary (`main.rs`) implements the accessor over the bound CMOS
+//! [`decode`] and [`epoch_us`] turn the snapshot into an epoch time.
+//! [`quiet`] and [`arm`] drive the alarm that wakes the machine from a sleep.
+//! The driver binary (`main.rs`) implements the accessor over the bound CMOS
 //! I/O ports.
 
 /// Seconds register.
 pub const REG_SECONDS: u8 = 0x00;
+/// Seconds register of the alarm.
+pub const REG_ALARM_SECONDS: u8 = 0x01;
+/// Minutes register of the alarm.
+pub const REG_ALARM_MINUTES: u8 = 0x03;
+/// Hours register of the alarm.
+pub const REG_ALARM_HOURS: u8 = 0x05;
 /// Minutes register.
 pub const REG_MINUTES: u8 = 0x02;
 /// Hours register.
@@ -27,8 +34,12 @@ pub const REG_MONTH: u8 = 0x08;
 pub const REG_YEAR: u8 = 0x09;
 /// Status A register; bit 7 is update-in-progress.
 pub const REG_STATUS_A: u8 = 0x0A;
-/// Status B register: BCD/binary and 12/24-hour mode bits.
+/// Status B register: BCD/binary and 12/24-hour mode bits, and the interrupt
+/// enables.
 pub const REG_STATUS_B: u8 = 0x0B;
+/// Status C register: the interrupts the clock holds. A read clears them all,
+/// and with them the interrupt line.
+pub const REG_STATUS_C: u8 = 0x0C;
 /// The century register an `ipc::device_info_kind::RTC_CENTURY` device-info
 /// payload names, from the reply's payload length `byte_len` and its first
 /// payload word `first_word`: the payload is one byte, the FADT `CENTURY`
@@ -86,6 +97,13 @@ pub trait CmosRegs
 {
     /// Read CMOS register `reg`.
     fn read(&mut self, reg: u8) -> u8;
+}
+
+/// Register write access to the CMOS RTC.
+pub trait CmosWrite: CmosRegs
+{
+    /// Write `value` to CMOS register `reg`.
+    fn write(&mut self, reg: u8, value: u8);
 }
 
 /// Raw time-register values from one pass over the CMOS, in the clock's
@@ -338,10 +356,325 @@ pub fn epoch_us(c: Calendar) -> Option<u64>
     secs.checked_mul(1_000_000)
 }
 
+// ── Alarm ──────────────────────────────────────────────────────────────────
+
+/// Status B bit: the alarm raises the interrupt.
+pub const STATUS_B_ALARM: u8 = 0x20;
+/// Status B bits of every interrupt: the periodic one, the alarm's, and the
+/// one at each update.
+pub const STATUS_B_INTERRUPTS: u8 = 0x70;
+/// Status C bit: the time matched the alarm.
+pub const STATUS_C_ALARM: u8 = 0x20;
+
+/// Seconds of a day, the period of the alarm: it holds a time of day.
+const DAY_SECS: u32 = 86_400;
+
+/// The BCD byte of `v`, at most 99.
+const fn bin_to_bcd(v: u8) -> u8
+{
+    // At most 9 << 4 | 9: no saturation.
+    ((v / 10) << 4) | (v % 10)
+}
+
+/// The alarm registers' hour, minute and second for second `second` of a day,
+/// below [`DAY_SECS`], in the encoding Status B value `status_b` names;
+/// `None` past the day.
+fn encode(second: u32, status_b: u8) -> Option<[u8; 3]>
+{
+    let field = |v: u32| u8::try_from(v).ok();
+    let (hour, min, sec) = (
+        field(second / 3600).filter(|&hour| hour < 24)?,
+        field(second / 60 % 60)?,
+        field(second % 60)?,
+    );
+    let conv = |v: u8| {
+        if status_b & STATUS_B_BINARY != 0
+        {
+            v
+        }
+        else
+        {
+            bin_to_bcd(v)
+        }
+    };
+    let hour = if status_b & STATUS_B_24H != 0
+    {
+        conv(hour)
+    }
+    else
+    {
+        let pm = if hour >= 12 { HOUR_PM_BIT } else { 0 };
+        conv(match hour % 12
+        {
+            0 => 12,
+            hour => hour,
+        }) | pm
+    };
+    Some([hour, conv(min), conv(sec)])
+}
+
+/// The clock's second of the day and its Status B value; `None` when it cannot
+/// be read or reads no time of day.
+fn second_of_day(regs: &mut impl CmosRegs) -> Option<(u32, u8)>
+{
+    let (fields, status_b) = snapshot(regs, None)?;
+    let time = decode(fields, status_b);
+    if time.hour >= 24 || time.min >= 60 || time.sec >= 60
+    {
+        return None;
+    }
+    let second = time
+        .hour
+        .checked_mul(3600)?
+        .checked_add(time.min.checked_mul(60)?)?
+        .checked_add(time.sec)?;
+    Some((second, status_b))
+}
+
+/// Turn off every interrupt of the clock and clear those it holds. Returns
+/// whether it held the alarm's.
+pub fn quiet(regs: &mut impl CmosWrite) -> bool
+{
+    let status_b = regs.read(REG_STATUS_B);
+    regs.write(REG_STATUS_B, status_b & !STATUS_B_INTERRUPTS);
+    regs.read(REG_STATUS_C) & STATUS_C_ALARM != 0
+}
+
+/// Set the alarm of a [`quiet`] clock `delay_ms` milliseconds from now, or up
+/// to 2 s later, and let it raise the interrupt. The clock counts whole
+/// seconds, so the alarm is the delay rounded up and the rest of the second
+/// under way.
+///
+/// Returns whether the alarm is set. It is not when the clock cannot be read,
+/// when the delay does not fit the day the alarm can tell apart (from 23 h 59
+/// min 58 s up), or when the time passed before it was set. The interrupt may
+/// then be on: [`quiet`] turns it off.
+pub fn arm(regs: &mut impl CmosWrite, delay_ms: u64) -> bool
+{
+    try_arm(regs, delay_ms).is_some()
+}
+
+/// [`arm`]; `None` when the alarm is not set.
+fn try_arm(regs: &mut impl CmosWrite, delay_ms: u64) -> Option<()>
+{
+    let (now, status_b) = second_of_day(regs)?;
+    let ahead = u32::try_from(delay_ms.div_ceil(1000))
+        .ok()?
+        .checked_add(1)
+        .filter(|&ahead| ahead < DAY_SECS)?;
+    let [hour, min, sec] = encode(now.checked_add(ahead)? % DAY_SECS, status_b)?;
+    regs.write(REG_ALARM_HOURS, hour);
+    regs.write(REG_ALARM_MINUTES, min);
+    regs.write(REG_ALARM_SECONDS, sec);
+    // A match with a half-written alarm.
+    regs.read(REG_STATUS_C);
+    regs.write(
+        REG_STATUS_B,
+        (status_b & !STATUS_B_INTERRUPTS) | STATUS_B_ALARM,
+    );
+    // A thread held up here can find its alarm a day away.
+    let (then, _) = second_of_day(regs)?;
+    let passed = then.checked_add(DAY_SECS)?.checked_sub(now)? % DAY_SECS;
+    (passed < ahead).then_some(())
+}
+
 #[cfg(test)]
 mod tests
 {
     use super::*;
+
+    /// A clock that keeps its registers, whose time moves by `step` seconds
+    /// after each write of Status B, and that matches the alarm as it moves.
+    struct AlarmCmos
+    {
+        regs: [u8; 0x10],
+        step: u32,
+    }
+
+    impl AlarmCmos
+    {
+        fn new(second: u32, status_b: u8, step: u32) -> Self
+        {
+            let mut cmos = Self {
+                regs: [0; 0x10],
+                step,
+            };
+            cmos.regs[usize::from(REG_STATUS_B)] = status_b;
+            cmos.set(second);
+            cmos
+        }
+
+        fn set(&mut self, second: u32)
+        {
+            let status_b = self.regs[usize::from(REG_STATUS_B)];
+            let [hour, min, sec] = encode(second, status_b).unwrap();
+            for (reg, v) in [(REG_HOURS, hour), (REG_MINUTES, min), (REG_SECONDS, sec)]
+            {
+                self.regs[usize::from(reg)] = v;
+            }
+        }
+
+        fn second(&mut self) -> u32
+        {
+            second_of_day(self).unwrap().0
+        }
+
+        /// Move the clock on second by second; the seconds after which the
+        /// line is first raised, within `secs`.
+        fn run(&mut self, secs: u32) -> Option<u32>
+        {
+            for passed in 1..=secs
+            {
+                let next = (self.second() + 1) % DAY_SECS;
+                self.set(next);
+                let at = |reg: u8| self.regs[usize::from(reg)];
+                if at(REG_ALARM_HOURS) == at(REG_HOURS)
+                    && at(REG_ALARM_MINUTES) == at(REG_MINUTES)
+                    && at(REG_ALARM_SECONDS) == at(REG_SECONDS)
+                {
+                    self.regs[usize::from(REG_STATUS_C)] |= STATUS_C_ALARM;
+                    if self.regs[usize::from(REG_STATUS_B)] & STATUS_B_ALARM != 0
+                    {
+                        return Some(passed);
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    impl CmosRegs for AlarmCmos
+    {
+        fn read(&mut self, reg: u8) -> u8
+        {
+            let value = self.regs[usize::from(reg)];
+            if reg == REG_STATUS_C
+            {
+                self.regs[usize::from(reg)] = 0;
+            }
+            value
+        }
+    }
+
+    impl CmosWrite for AlarmCmos
+    {
+        fn write(&mut self, reg: u8, value: u8)
+        {
+            self.regs[usize::from(reg)] = value;
+            if reg == REG_STATUS_B
+            {
+                self.run(self.step);
+            }
+        }
+    }
+
+    const MODES: [u8; 4] = [
+        0,
+        STATUS_B_BINARY,
+        STATUS_B_24H,
+        STATUS_B_BINARY | STATUS_B_24H,
+    ];
+
+    // Defect caught: an alarm encoded in another mode than the clock's (noon
+    // and midnight of the 12-hour one among them), or one that rings early.
+    #[test]
+    fn an_alarm_rings_after_its_delay_in_every_mode()
+    {
+        let day = |hour: u32, min: u32, sec: u32| hour * 3600 + min * 60 + sec;
+        for status_b in MODES
+        {
+            for now in [
+                day(0, 0, 0),
+                day(9, 59, 58),
+                day(11, 59, 58),
+                day(12, 0, 0),
+                day(12, 59, 59),
+                day(23, 59, 58),
+            ]
+            {
+                for (delay_ms, rings) in [(1, 2), (1000, 2), (1001, 3), (3_600_000, 3601)]
+                {
+                    let mut cmos = AlarmCmos::new(now, status_b, 0);
+                    assert!(arm(&mut cmos, delay_ms));
+                    assert_eq!(
+                        cmos.run(4000),
+                        Some(rings),
+                        "status_b={status_b:#x} now={now} delay_ms={delay_ms}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_alarm_s_hour_is_encoded_as_the_clock_s()
+    {
+        assert_eq!(encode(0, 0), Some([0x12, 0, 0]));
+        assert_eq!(encode(12 * 3600, 0), Some([HOUR_PM_BIT | 0x12, 0, 0]));
+        assert_eq!(
+            encode(DAY_SECS - 1, 0),
+            Some([HOUR_PM_BIT | 0x11, 0x59, 0x59])
+        );
+        assert_eq!(
+            encode(DAY_SECS - 1, STATUS_B_BINARY | STATUS_B_24H),
+            Some([23, 59, 59])
+        );
+        assert_eq!(encode(DAY_SECS, STATUS_B_24H), None);
+    }
+
+    // Defect caught: a delay of a day or more set as one of its remainder.
+    #[test]
+    fn a_delay_the_alarm_cannot_tell_from_a_shorter_one_is_refused()
+    {
+        let longest = u64::from(DAY_SECS - 2) * 1000;
+        for (delay_ms, set) in [
+            (longest, true),
+            (longest + 1, false),
+            (u64::from(DAY_SECS) * 1000, false),
+            (u64::MAX, false),
+        ]
+        {
+            let mut cmos = AlarmCmos::new(100, STATUS_B_24H, 0);
+            assert_eq!(arm(&mut cmos, delay_ms), set, "{delay_ms}");
+        }
+    }
+
+    // Defect caught: an alarm whose time passed while it was being set, which
+    // would ring a day late.
+    #[test]
+    fn an_alarm_already_passed_is_not_set()
+    {
+        for (step, set) in [(0, true), (1, true), (2, false), (60, false)]
+        {
+            let mut cmos = AlarmCmos::new(DAY_SECS - 1, STATUS_B_24H, step);
+            assert_eq!(arm(&mut cmos, 1000), set, "{step}");
+        }
+    }
+
+    #[test]
+    fn a_clock_that_reads_no_time_of_day_sets_no_alarm()
+    {
+        let mut cmos = AlarmCmos::new(0, STATUS_B_24H, 0);
+        cmos.regs[usize::from(REG_MINUTES)] = 0x60;
+        assert!(!arm(&mut cmos, 1000));
+        assert_eq!(cmos.regs[usize::from(REG_STATUS_B)], STATUS_B_24H);
+    }
+
+    // Defect caught: an interrupt the firmware left on, or one still held,
+    // that keeps the line raised; or a mode bit lost.
+    #[test]
+    fn quiet_turns_every_interrupt_off_and_keeps_the_mode()
+    {
+        for status_b in MODES
+        {
+            let mut cmos = AlarmCmos::new(5, status_b | STATUS_B_INTERRUPTS, 0);
+            cmos.regs[usize::from(REG_STATUS_C)] = 0xF0;
+            assert!(quiet(&mut cmos));
+            assert_eq!(cmos.regs[usize::from(REG_STATUS_B)], status_b);
+            assert_eq!(cmos.regs[usize::from(REG_STATUS_C)], 0);
+            assert!(!quiet(&mut cmos));
+        }
+    }
 
     fn calendar(year: u32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> Calendar
     {

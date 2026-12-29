@@ -44,8 +44,9 @@ pub const BUSY: u64 = 1;
 /// The device could not be suspended or resumed.
 pub const FAILED: u64 = 2;
 
-/// Reply word of [`SUSPEND`]: the driver has set its alarm, and the alarm's
-/// interrupt line can wake the machine.
+/// Reply word of [`SUSPEND`]: the driver has set its alarm. Whether the alarm's
+/// interrupt line can wake the machine is devmgr's to say, from the device's
+/// record.
 pub const ALARM_SET: u64 = 1;
 
 /// Right 0 of a client badge: [`SUSPEND`].

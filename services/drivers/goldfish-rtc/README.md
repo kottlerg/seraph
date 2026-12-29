@@ -34,7 +34,8 @@ goldfish-rtc/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    └── main.rs            # Driver entry, IPC service loop, MMIO read sequence
+    ├── lib.rs             # Register sequences of the clock and its alarm; host-tested
+    └── main.rs            # Driver entry, IPC service loop, register page, sleep hooks
 ```
 
 ---
@@ -43,10 +44,9 @@ goldfish-rtc/
 
 devmgr delivers the record's resource list, decoded with
 `driver_binding::resources::PlatformDelivery`: the `Mmio` resource covering one page at
-`0x101000`, and in the end round the service-endpoint RECV and the driver's devmgr query cap, a
-SEND badged with its device badge on the private endpoint of its devmgr spawn batch. The record
-also names the RTC's line (APLIC source 11), but the declaration asks for no interrupt,
-so devmgr delivers none.
+`0x101000`, the `Interrupt` resource of its line (APLIC source 11), which the declaration takes as
+optional, and in the end round the service-endpoint RECV and the driver's devmgr query cap, a
+SEND badged with its device badge on the private endpoint of its devmgr spawn batch.
 
 The driver reserves one page of VA via `reserve_pages` and maps the `Mmio`
 cap into it via `std::os::seraph::mmio_map_funded`, which funds the AS's
@@ -58,8 +58,8 @@ endpoint only after the report, and withdraws it when the driver dies.
 The driver is kept through a system sleep
 ([docs/power-management.md](../../../docs/power-management.md#devices) § Devices): its declaration
 says so, the end round also carries the RECV of its control endpoint, and each request passes the
-gate of [`driver-power`](../power/README.md). It refuses devmgr's `SUSPEND`, which aborts the sleep,
-since it has no code that suspends its device (`driver_power::Refuses`).
+gate of [`driver-power`](../power/README.md). It answers `SUSPEND` and `RESUME` as § System
+Sleep says.
 
 ---
 
@@ -79,6 +79,29 @@ caps; the gate deletes them.
 
 ---
 
+## System Sleep
+
+The clock's alarm is what ends a sleep with a timed wake. The driver sets it with
+[`driver_power::alarm`](../power/README.md):
+
+* **At its start** it binds its interrupt line to a notification, which leaves the line masked.
+  Without a line it logs `wake alarm: no interrupt line`, serves the clock, and sets no alarm.
+* **`SUSPEND`** turns off the alarm and its interrupt, takes what the line delivered and
+  acknowledges it, and only then sets the alarm, if the request carries a delay. From there to the
+  `RESUME` it acknowledges nothing, so an alarm that passes before the machine sleeps leaves the
+  line owing an acknowledgement.
+* **The alarm** is the clock's time plus the delay, to the nanosecond. A time past what the clock
+  counts to, a signed 64-bit count, sets none. The answer says whether it was set; whether its line
+  can wake the machine is devmgr's to add, from the mark of the platform description table's entry
+  ([docs/power-management.md](../../../docs/power-management.md#wake-sources) § Wake Sources).
+* **`RESUME`** turns the alarm and its interrupt off, and logs whether the alarm had passed and the
+  line had delivered an interrupt.
+
+A line that cannot be acknowledged refuses the sleep. A sleep that asked for a timed wake and got
+no alarm is refused by the one who asked, not by the driver.
+
+---
+
 ## Hardware Notes
 
 Register layout, offsets from the MMIO base:
@@ -87,6 +110,12 @@ Register layout, offsets from the MMIO base:
 |--------|--------------|--------------------------------------------------|
 | `0x00` | `TIME_LOW`   | Read: low 32 bits of nanoseconds since epoch     |
 | `0x04` | `TIME_HIGH`  | Read: high 32 bits, latched at the prior `TIME_LOW` read |
+| `0x08` | `ALARM_LOW`  | Write: low 32 bits of the alarm's time; sets the alarm |
+| `0x0C` | `ALARM_HIGH` | Write: high 32 bits, which the `ALARM_LOW` write takes |
+| `0x10` | `IRQ_ENABLED` | Write: bit 0 lets a passed alarm raise the line     |
+| `0x14` | `CLEAR_ALARM` | Write: turns the alarm off                          |
+| `0x18` | `ALARM_STATUS` | Read: non-zero while an alarm is set and has not passed |
+| `0x1C` | `CLEAR_INTERRUPT` | Write: clears the interrupt a passed alarm left |
 
 Read order is `TIME_LOW` first, then `TIME_HIGH`. Reading
 `TIME_LOW` snapshots the full 64-bit value into a latch from which

@@ -29,16 +29,18 @@ on:
         required: false
         default: false
 
-# A newer push to master cancels an older push's run, so at most one run of a
-# push exists, of the newest tip, whose proofs and fuzz runs cover every merge
-# below it; a release needs that tip's run to pass (docs/conventions.md
-# § Release Production, step 2). A dispatched run takes a group of its own,
-# so it is neither cancelled nor replaced.
+# One run of a push runs at a time, and it is never cancelled, so it ends with
+# a verdict however soon the next merge follows. The run of a newer push waits
+# for it, and a still newer push replaces the waiting run, which ends as
+# cancelled and has no verdict: the next run is of the newest tip, whose proofs
+# and fuzz runs cover every merge below it. A release needs that tip's run to
+# pass (docs/conventions.md § Release Production, step 2). A dispatched run
+# takes a group of its own, so it neither waits nor is replaced.
 concurrency:
   group: >-
     kani-fuzz-${{ github.event_name == 'push' && github.ref == 'refs/heads/master'
     && 'master' || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read

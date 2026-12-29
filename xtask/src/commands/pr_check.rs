@@ -2790,8 +2790,8 @@ fn read_earlier(root: &Path, id: u64, attempt: u64) -> Option<Value>
 const PROOF_WORKFLOW: &str = "kani-fuzz.yml";
 
 /// How many of the newest runs of `PROOF_WORKFLOW` the gate looks for a verdict
-/// in: a newer push cancels a run, so a series of merges leaves many without
-/// one.
+/// in: a newer push replaces the run that waits, so a series of merges leaves
+/// many cancelled, without one.
 const PROOF_RUNS_READ: &str = "200";
 
 /// A run of `PROOF_WORKFLOW` on the base branch.
@@ -2799,16 +2799,32 @@ const PROOF_RUNS_READ: &str = "200";
 struct ProofRun
 {
     id: u64,
+    /// The attempt `ci` is of: the one before a re-run in progress, when that
+    /// one failed.
+    attempt: u64,
     commit: String,
     ci: BaseCi,
+}
+
+impl ProofRun
+{
+    /// The API path of the jobs of the run's attempt.
+    fn jobs(&self) -> String
+    {
+        format!(
+            "repos/{{owner}}/{{repo}}/actions/runs/{}/attempts/{}/jobs?per_page=100",
+            self.id, self.attempt
+        )
+    }
 }
 
 /// What the runs of `PROOF_WORKFLOW` on the base branch say.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ProofRuns
 {
-    /// The newest one, when it has not finished.
-    unfinished: Option<ProofRun>,
+    /// Those that have not finished, newest first, down to the verdict's: one
+    /// can wait while another runs.
+    unfinished: Vec<ProofRun>,
     /// The newest one that finished with a verdict: green or red.
     verdict: Option<ProofRun>,
 }
@@ -2820,11 +2836,11 @@ struct ProofRuns
 fn proof_runs_of(runs: &Value, mut earlier: impl FnMut(u64, u64) -> Option<Value>) -> ProofRuns
 {
     let mut out = ProofRuns {
-        unfinished: None,
+        unfinished: Vec::new(),
         verdict: None,
     };
     let runs = runs.as_array().map_or(&[][..], Vec::as_slice);
-    for (index, run) in runs.iter().enumerate()
+    for run in runs
     {
         let id = run["databaseId"].as_u64().unwrap_or(0);
         let finished = run["status"].as_str() == Some("completed");
@@ -2846,14 +2862,16 @@ fn proof_runs_of(runs: &Value, mut earlier: impl FnMut(u64, u64) -> Option<Value
         {
             BaseCi::Pending
         };
+        let failed_before = !finished && matches!(ci, BaseCi::Red { .. });
         let run = ProofRun {
             id,
+            attempt: attempt.saturating_sub(u64::from(failed_before)),
             commit: run["headSha"].as_str().unwrap_or("").to_owned(),
             ci,
         };
-        if index == 0 && !finished
+        if !finished
         {
-            out.unfinished = Some(run.clone());
+            out.unfinished.push(run.clone());
         }
         if matches!(run.ci, BaseCi::Green | BaseCi::Red { .. })
         {
@@ -2910,13 +2928,18 @@ fn describe_proof_runs(
     base: &str,
 ) -> (String, Option<Diag>)
 {
-    let waiting = runs.unfinished.as_ref().map_or_else(String::new, |run| {
-        format!(
-            "; run {} of {} has not finished",
-            run.id,
-            short(&run.commit)
-        )
-    });
+    let waiting: String = runs
+        .unfinished
+        .iter()
+        .map(|run| {
+            format!(
+                "; run {} of {} has not finished",
+                run.id,
+                short(&run.commit)
+            )
+        })
+        .collect::<Vec<String>>()
+        .concat();
     let Some(run) = &runs.verdict
     else
     {
@@ -2994,11 +3017,7 @@ fn read_proof_runs(root: &Path, branch: &str, base: &str, tip: &str) -> Option<D
     {
         Some(run) if matches!(run.ci, BaseCi::Red { .. }) =>
         {
-            let path = format!(
-                "repos/{{owner}}/{{repo}}/actions/runs/{}/jobs?filter=latest&per_page=100",
-                run.id
-            );
-            gh::json(root, &["api", "--paginate", "--slurp", &path])
+            gh::json(root, &["api", "--paginate", "--slurp", &run.jobs()])
                 .map_or_else(|_| Vec::new(), |pages| failed_jobs(&pages))
         }
         _ => Vec::new(),
@@ -5162,6 +5181,21 @@ mod tests
             );
         }
 
+        // A run in progress, the run a newer push replaced while it waited, and
+        // the newest one waiting.
+        let running = proof_run(5, &old, "in_progress", "", 1);
+        let red = proof_run(4, &old, "completed", "failure", 1);
+        let runs = proof_runs_in(&[pending.clone(), cancelled.clone(), running, red], None);
+        let (line, warning) = describe_proof_runs(&runs, Some(9), &jobs, "master");
+        assert!(line.contains("run 4's: failure"), "{line}");
+        assert!(
+            line.ends_with(
+                "; run 9 of aaaaaaaa has not finished; run 5 of bbbbbbbb has not finished"
+            ),
+            "{line}"
+        );
+        assert!(warning.is_some());
+
         let green = proof_run(6, &old, "completed", "success", 1);
         let runs = proof_runs_in(&[cancelled.clone(), green], None);
         let (line, warning) = describe_proof_runs(&runs, Some(2), &[], "master");
@@ -5188,7 +5222,8 @@ mod tests
         }
     }
 
-    // Defect caught: a re-run in progress hiding the failure it repeats.
+    // Defect caught: a re-run in progress hiding the failure it repeats, or its
+    // failed jobs, which the attempt in progress has no conclusion of.
     #[test]
     fn a_re_run_of_the_proofs_keeps_the_failure_before_it()
     {
@@ -5203,7 +5238,14 @@ mod tests
                 ..
             })
         ));
+        assert_eq!(
+            runs.verdict.unwrap().jobs(),
+            "repos/{owner}/{repo}/actions/runs/7/attempts/1/jobs?per_page=100"
+        );
         assert_eq!(proof_runs_in(&rerun, None).verdict, None);
+        let finished = proof_run(7, "c", "completed", "failure", 2);
+        let runs = proof_runs_in(&[finished], None);
+        assert_eq!(runs.verdict.unwrap().attempt, 2);
     }
 
     // Defect caught: a job that passed, was skipped or was cancelled named as

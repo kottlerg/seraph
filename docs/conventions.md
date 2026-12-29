@@ -715,19 +715,20 @@ the pull request merged into the batch while that run went on, the cell is prove
 fix the batch rule admits. When no such commit is found, or the runs cannot
 be read, every cell is owed.
 
-`host-tests` runs on every change. No pull request's run and no push run of `master` holds a Kani
-or a fuzz job: the bounded proofs and the fuzz tier run in `kani-fuzz.yml`, on every push to
-`master` and on a manual dispatch, and gate no merge, so the length of a proof or a
-fuzz run holds no merge. A newer push to `master` cancels an older
-push's run of it, so at most one runs, of the newest tip, and it proves and fuzzes every merge below
-that tip; a dispatched run is never cancelled. Its jobs run at most four side by
-side, so a run leaves the repository's other runners to the `build-test` runs that gate. No check
-of it enters a pull request's check rollup, and the merge gate admits a merge by `build-test`'s run
-of `master`'s tip alone (`cargo xtask pr-check --gate`), so a `kani-fuzz` run that is pending or
-failed at the tip holds no merge. The gate prints the newest `kani-fuzz` run of `master` that ended
-with a verdict, with the number of merges since its commit, and warns when it failed
-(`gate-proof-run`), so the defect is seen at the next merge. There is no scheduled CI run in the
-project.
+`host-tests` runs on every change. No pull request's run and no push run of `master` holds a Kani or
+a fuzz job: the bounded proofs and the fuzz tier run in `kani-fuzz.yml`, on every push to `master`
+and on a manual dispatch, and gate no merge, so the length of a proof or a fuzz run holds no merge.
+One run of a push runs at a time and none that started is cancelled, so each ends with a verdict:
+the run of a newer push waits for it, and a still newer push replaces the waiting run, which ends as
+cancelled, without a verdict. The run that starts next is thus of the newest tip, and proves and
+fuzzes every merge below it; a dispatched run neither waits nor is replaced. Its jobs run at most
+four side by side, so a run leaves the repository's other runners to the `build-test` runs that
+gate. No check of it enters a pull request's check rollup, and the merge gate admits a merge by
+`build-test`'s run of `master`'s tip alone (`cargo xtask pr-check --gate`), so a `kani-fuzz` run
+that is pending or failed at the tip holds no merge. The gate prints the newest `kani-fuzz` run of
+`master` that ended with a verdict, with the number of merges since its commit, and warns when it
+failed (`gate-proof-run`), so the defect is seen at the next merge. There is no scheduled CI run in
+the project.
 
 A pull request proves its own harnesses and fuzz targets locally instead: a harness its diff adds or
 changes, or whose property its change changes, as `cargo xtask cells` lists them, by the local run
@@ -781,8 +782,9 @@ Producing a release for tag `v<X>.<Y>.<Z>`:
      known issue of the release;
    - the release host runs ([testing.md](testing.md#coverage-tiers) § Coverage tiers);
    - the fuzz campaign and the burn-in, dispatches of `fuzz.yml` and `burnin.yml`;
-   - the bounded proofs: the `kani-fuzz.yml` run of `master`'s newest tip, which each push starts
-     and which cancels the run of the push before it.
+   - the bounded proofs: the `kani-fuzz.yml` run of `master`'s newest tip, which each push starts.
+     It begins once an older push's run in progress has ended, so its result can take the time of
+     both.
 
    Each check's command or run, count, outcome and head go into
    `target/xtask/review/release-v<X>.<Y>.<Z>/host-runs.md`.
@@ -801,7 +803,7 @@ Producing a release for tag `v<X>.<Y>.<Z>`:
 4. **Rerun.** A failed check is run again alone, on a `master` commit that contains its fix. Every
    other result stands, across the fixes, the version bump and the release notes, except the
    proofs': the run that counts is that of the newest `master` commit the release PR contains. A
-   release PR whose commit had its run cancelled by a later push syncs with `master`.
+   release PR whose commit's run a later push replaced while it waited syncs with `master`.
 5. **Release PR.** It bumps `[workspace.package] version` in the root `Cargo.toml` to
    `<X>.<Y>.<Z>` and adds `docs/releases/v<X>.<Y>.<Z>.md`, from the draft the release review
    returned, with every known issue. The release review in `audit` mode runs on its head: the

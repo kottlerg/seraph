@@ -1369,10 +1369,7 @@ mod tests
         assert!(!deep.contains("schedule"), "{on}");
         assert!(!deep.contains("pull_request"), "{on}");
         assert!(
-            deep.contains(
-                "  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == \
-                 'refs/heads/master' }}\n"
-            ),
+            deep.contains("&& 'master' || github.run_id }}\n  cancel-in-progress: false\n"),
             "{deep}"
         );
         assert!(

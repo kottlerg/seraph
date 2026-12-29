@@ -764,8 +764,10 @@ deletes its token, or dies and its capabilities go, the token falls to logd's
 one reference: the kernel posts on the deleting CPU's next drain, at the latest
 after its next timer tick, and logd's main thread wakes, ends the subscription,
 deletes its signal and frees the index, whose token the next subscription there
-takes. Until then the subscription counts against its pool and its session's quota, so a
-subscription asked for at once may be refused `QUERY_FULL`; a subscriber that kept its own
+takes; the index of an ended session's reader is free once logd's revoke of the
+token's copies has ended too (§ Session readers). Until then the subscription
+counts against its pool and its session's quota, so a subscription asked for at
+once may be refused `QUERY_FULL`; a subscriber that kept its own
 capability to the signal sees the end when that capability is the Notification's one reference
 (`SYS_CAP_INFO`'s `CAP_INFO_SOLE_REFERENCE`). A subscriber ends its subscription by deleting its
 token, and a reply that does not reach it deletes the copy and ends the subscription the same way.
@@ -974,9 +976,10 @@ The session thread hands each admitted reader request to the owner by a call wit
   set, § Wait-set), lends the owner in `internal::GROWN`, and calls again, so the owner makes no
   object. A chunk that cannot be made refuses the request `QUERY_FULL`.
 - A session's end ends its readers' subscriptions: after `END_SESSION`, and after
-  `RESET_SESSIONS`, the owner revokes the subscriber's copies of each token an ended session's
-  reader holds, so the token falls to logd's reference and its binding's post ends the
-  subscription and frees its index (§ Subscriptions). The subscriber's own binding on the token
+  `RESET_SESSIONS`, the token reaper (§ Owner thread) revokes the subscriber's copies of each token
+  an ended session's reader holds, so the token falls to logd's reference and its binding's post
+  ends the subscription (§ Subscriptions). Its index is free once the revoke has ended too. The
+  reply to either request does not wait for that. The subscriber's own binding on the token
   posts too, as when logd ends a subscription ([sinks.md](sinks.md) § Subscriptions), and its
   reader, which the session's end revoked, is dead.
 
@@ -1057,8 +1060,9 @@ label has no row in. The owner receives on its own IPC buffer page and keeps
 - **Why one owner.** A server thread that waits mid-request on a lock of its own process is woken
   at the tail of a CPU's fair queue, outside the bound a call to a service keeps
   ([core/kernel/docs/scheduler.md](../../../core/kernel/docs/scheduler.md) § Service Call
-  Latency). The owner waits on nothing but its receive, the runtime heap's lock and the heap's
-  memmgr calls (No call out, below), so a call to logd blocks only in IPC but for those. A
+  Latency). The owner waits on nothing but its receive, the token reaper's queue's lock, the
+  runtime heap's lock and the heap's memmgr calls (No call out, below), so a call to logd blocks
+  only in IPC but for those. A
   pool of receive workers that share one state lock does not: measured with four such workers
   under the mixed load of svctest's `fair_load` phase (seven threads spinning and seven calling
   logd, 4 vCPUs, x86_64, three boots), the lock was taken 560k to 750k times a second, almost all
@@ -1081,19 +1085,23 @@ label has no row in. The owner receives on its own IPC buffer page and keeps
   copies.
 - **No call out.** The owner's IPC on its endpoint is the receive and the reply. Everything else it
   does is a non-blocking syscall (a notification send, a non-blocking receive on the death and
-  subscriptions queues, a kernel log read, the derive, bind and delete of a subscription, the revoke
-  of an ended session's tokens) or the runtime heap's work. It calls no thread of logd's and waits
-  on no notification. The one lock it takes is the heap's, as it allocates a retained line's bytes
-  and frees an evicted entry's, and the heap's growth and its return of pages call memmgr under that
-  lock ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md)). memmgr logs nothing and
-  calls no logd thread, so every chain of calls among logd's threads ends at the owner or at memmgr,
-  and none can deadlock. logd's other threads take the heap lock only to start, in a death-queue
+  subscriptions queues, a kernel log read, the derive, bind and delete of a subscription) or the
+  runtime heap's work. It calls no thread of logd's and waits on no notification. It takes two
+  locks. One is the token reaper's queue's, as a session's reader subscribes and as such a
+  subscription ends, which the reaper holds across no capability syscall
+  ([shared/cap-reaper/README.md](../../../shared/cap-reaper/README.md)). The other is the heap's, as
+  it allocates a retained line's bytes and frees an evicted entry's, and the heap's growth and its
+  return of pages call memmgr under that lock
+  ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md)). memmgr logs nothing and calls
+  no logd thread, so every chain of calls among logd's threads ends at the owner or at memmgr, and
+  none can deadlock. logd's other threads take the heap lock only to start, in a death-queue
   resync (its helper thread, the helper's list of live processes and the channel that returns it, §
   Death-queue resync), and on the session thread while it makes a chunk of the session readers'
   subscription pool or deletes one it could not complete (§ Session readers), or makes the session
   wait set again (§ Session endpoints), when it takes the object slab's lock too, so outside those
   the owner is its only taker. A resync's holder, or the session thread, that waits for a CPU while
-  it holds the lock is the one wait of the request path on another thread. A debug build asserts
+  it holds the heap's lock, and the token reaper while it holds its queue's, are the request path's
+  only waits on another thread. A debug build asserts
   that the owner makes none of the calls of logd's own threads.
 - **Start.** logd spawns the owner and the sinks' writers before the handover pull, while
   init-logd still serves the endpoint. The main thread owns the state until
@@ -1111,6 +1119,15 @@ label has no row in. The owner receives on its own IPC buffer page and keeps
   buffer of its own, and waits on nothing else of logd's. It makes that set, and each chunk of the
   session readers' subscription pool on the reader request that finds the pool full (§ Session
   readers), with the runtime's object slab, whose growth calls memmgr.
+- **The token reaper** revokes the copies of an ended session's subscription tokens
+  (`Reaper`, [shared/cap-reaper/README.md](../../../shared/cap-reaper/README.md)). A subscriber
+  derives as many copies of its token as its capability space holds, so the revoke's time is its
+  choice, and the owner, which every sender waits on, makes no revoke itself. The owner promises
+  room for the revoke when a session's reader subscribes, refusing the subscription `QUERY_FULL`
+  when the heap cannot grow; hands the token over at the session's end; and takes the reports,
+  each of which frees an index for the next subscription, when a session's reader next subscribes.
+  The reaper calls no thread of logd's. logd starts it beside the session thread, before the
+  handover pull; when it cannot be started, no session's reader can subscribe.
 - **The asker thread** asks procmgr each sender slot's app identity ([sinks.md](sinks.md)
   § Sender identity). The owner queues an ask as it makes a slot, at most `IDENTITY_ASKS` (64),
   and signals the asker's notification, a non-blocking syscall. On the signal the asker calls the
@@ -1467,8 +1484,9 @@ owner receives. An owner's call to procmgr at the same moment would leave each
 blocked on the other. The main thread, which
 runs the resync, calls only the owner and devmgr, whose log calls the owner
 serves meanwhile. The owner calls no thread of logd's and no service but memmgr,
-and waits on another thread of logd's only for the runtime heap's lock, whose
-holder calls only memmgr (§ Owner thread, No call out). The walk therefore runs
+and waits on another thread of logd's only for the runtime heap's lock and the
+lock of the token reaper's queue, whose holders call only memmgr (§ Owner thread,
+No call out). The walk therefore runs
 on the helper thread, and the owner keeps receiving procmgr's log calls throughout;
 procmgr answers the walk whether or not it logs meanwhile. The one call the main
 thread makes, `REGISTER_DEATH_EQ`, and the

@@ -31,7 +31,8 @@
 //!   sessiond's order (revoke the parent, then `END_SESSION`, answered
 //!   `SESSION_OK`), after which a reader minted before is dead, and a
 //!   subscription A's reader held across the end has ended: logd revoked the
-//!   subscriber's copy of its token and deleted its signal.
+//!   subscriber's copy of its token, with every copy the subscriber derived
+//!   from it, and deleted its signal.
 
 use std::time::{Duration, Instant};
 
@@ -84,6 +85,11 @@ const POLL: Duration = Duration::from_millis(10);
 /// The most subscriptions one session's readers hold
 /// (`SESSION_SUBSCRIBERS_QUOTA` in logd).
 const SUBSCRIPTIONS_PER_SESSION: usize = 2;
+
+/// The copies the subscriber derives from its token before its session ends:
+/// past the 256 descendants the kernel frees in one batch of a revoke
+/// (`MAX_REVOKE_EDITS`), so logd's revoke takes several.
+const TOKEN_COPIES: usize = 600;
 
 /// The owners of the three sessions.
 /// A's owner.
@@ -532,8 +538,8 @@ fn check_quota(members: &[Member; 3], phase: &str)
 }
 
 /// Step 8: end each session in sessiond's order, after which its reader is
-/// dead, and a subscription its reader held has ended, and delete what the
-/// phase holds.
+/// dead, and a subscription its reader held has ended with the copies made of
+/// its token, and delete what the phase holds.
 fn end_members(members: &[Member; 3], phase: &str)
 {
     let [a, _, _] = members;
@@ -542,6 +548,12 @@ fn end_members(members: &[Member; 3], phase: &str)
         "step 8: a subscription held across END_SESSION",
         phase,
     );
+    let copies: Vec<u64> = (0..TOKEN_COPIES)
+        .map(|n| {
+            syscall::cap_derive(kept.token, 0)
+                .unwrap_or_else(|e| panic!("{phase}: step 8: copy {n} of the token ({e})"))
+        })
+        .collect();
     for (n, member) in members.iter().enumerate()
     {
         syscall::cap_revoke_all(member.fresh.parent)
@@ -558,7 +570,7 @@ fn end_members(members: &[Member; 3], phase: &str)
         );
         if n == 0
         {
-            check_ended_with_session(&kept, phase);
+            check_ended_with_session(&kept, &copies, phase);
         }
     }
     kept.end();
@@ -573,9 +585,10 @@ fn end_members(members: &[Member; 3], phase: &str)
 }
 
 /// Step 8: the subscription `kept` of session A's reader ends with A: logd
-/// revokes the subscriber's copy of the token, so the token falls to logd's
-/// reference, and on its binding's post deletes its copy of the signal.
-fn check_ended_with_session(kept: &Subscriber, phase: &str)
+/// revokes the subscriber's copy of the token and the `copies` derived from
+/// it, so the token falls to logd's reference, and on its binding's post
+/// deletes its copy of the signal.
+fn check_ended_with_session(kept: &Subscriber, copies: &[u64], phase: &str)
 {
     let deadline = Instant::now()
         .checked_add(ENDED_WAIT)
@@ -589,10 +602,13 @@ fn check_ended_with_session(kept: &Subscriber, phase: &str)
         );
         std::thread::sleep(POLL);
     }
-    assert!(
-        syscall::cap_info(kept.token, syscall::CAP_INFO_SOLE_REFERENCE).is_err(),
-        "{phase}: step 8: the subscriber's copy of the token outlived A's END_SESSION"
-    );
+    for &copy in core::iter::once(&kept.token).chain(copies)
+    {
+        assert!(
+            syscall::cap_info(copy, syscall::CAP_INFO_SOLE_REFERENCE).is_err(),
+            "{phase}: step 8: a copy of the token outlived the subscription A's END_SESSION ended"
+        );
+    }
 }
 
 /// Whether a `QUERY_SLOTS` on `reader` goes unanswered.

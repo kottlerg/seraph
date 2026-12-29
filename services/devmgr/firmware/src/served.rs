@@ -150,6 +150,15 @@ impl<T> Served<T>
             .and_then(|s| s.driver.as_ref())
     }
 
+    /// The drivers served, not withdrawn, each with its badge, in ordinal
+    /// order.
+    pub fn iter(&self) -> impl Iterator<Item = (u64, &T)>
+    {
+        self.slots
+            .iter()
+            .filter_map(|s| s.driver.as_ref().map(|driver| (s.badge, driver)))
+    }
+
     /// The served driver at the lowest ordinal that is not withdrawn, if
     /// any.
     #[must_use]
@@ -229,6 +238,16 @@ mod tests
         assert_eq!(s.withdraw(2), Some(2));
         assert_eq!(s.withdraw(3), Some(3));
         assert_eq!(s.first_live(), None);
+    }
+
+    // Defect caught: a sleep that asks a withdrawn driver, or takes the drivers
+    // after a withdrawn one for others.
+    #[test]
+    fn iter_yields_each_live_driver_with_its_badge()
+    {
+        let mut s = serving(&[7, 3, 9]);
+        assert_eq!(s.withdraw(3), Some(3));
+        assert_eq!(s.iter().collect::<Vec<_>>(), [(7, &7), (9, &9)]);
     }
 
     #[test]

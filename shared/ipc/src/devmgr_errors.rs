@@ -60,9 +60,10 @@ pub const WATCHERS_FULL: u64 = 6;
 /// range, a `QUERY_ACPI_RESOURCES` block, an `ACPI_PCI_CONFIG` write, an
 /// `OSC_RESULT`, `PRT_TABLE` or `BRIDGE_WINDOWS` push that fails devmgr's
 /// check, an `ACPI_HOTPLUG` event of a slot whose hotplug is not the
-/// firmware's, or a `DECLINE_RESTART` once `SET_DRIVERS_DIR` has arrived. The
-/// refusal is logged, except of `DECLINE_RESTART`: devmgr logs nothing of a
-/// request on a class SEND, since logd holds one.
+/// firmware's, a `SLEEP_STEP` on a machine devmgr could not bring back, or a
+/// `DECLINE_RESTART` once `SET_DRIVERS_DIR` has arrived. The refusal is
+/// logged, except of `DECLINE_RESTART`: devmgr logs nothing of a request on a
+/// class SEND, since logd holds one.
 pub const REFUSED: u64 = 7;
 /// devmgr could not hold what the request would keep: its own `CSpace` is
 /// short of its slot headroom and a top-up from memmgr was refused
@@ -84,3 +85,24 @@ pub const NO_LOCATION: u64 = 9;
 /// devmgr did not act on it: the caller sends it again after a pause, as
 /// [`super::devmgr_busy::call`] does.
 pub const BUSY: u64 = 10;
+/// A step of the device phase (`SLEEP_STEP`, `WAKE_STEP`, `ABORT_STEP`) on
+/// another badge than the one that opened the phase.
+pub const NOT_OWNER: u64 = 11;
+/// A step of the device phase that does not follow the last one, such as an
+/// `ABORT_STEP` with no phase open. devmgr did nothing.
+pub const OUT_OF_ORDER: u64 = 12;
+/// A kept driver refused to suspend (`SLEEP_STEP`).
+pub const DRIVER_REFUSED: u64 = 13;
+/// A kept driver did not answer `SUSPEND` within its bound (`SLEEP_STEP`).
+pub const DRIVER_MISSED: u64 = 14;
+/// A PCI function's bus mastering reads back on after it was turned off
+/// (`SLEEP_STEP`).
+pub const STILL_MASTER: u64 = 15;
+/// The IOMMU did not come back, and the machine's interrupts need it
+/// (`WAKE_STEP`). The devices stay without bus mastering, and no step
+/// follows.
+pub const NO_INTERRUPT_ROUTE: u64 = 16;
+/// The driver of the root disk did not resume and is not started again, which
+/// ends the system (`WAKE_STEP`, `ABORT_STEP`). No step follows: devmgr
+/// resumes the other kept drivers itself.
+pub const ROOT_DISK_LOST: u64 = 17;

@@ -37,6 +37,10 @@ enum Phase
     Starting,
     /// Serving: devmgr calls it.
     Ready,
+    /// The machine is about to sleep, sleeps, or woke from it: the units lose
+    /// what the instance set up, so no call is made until an abort says that
+    /// they did not, or another instance has set them up again.
+    Resting,
     /// The serving instance died and devmgr is restarting the driver: the
     /// units go on translating through the dead instance's tables.
     Restarting,
@@ -127,6 +131,14 @@ impl Link
         self.phase == Phase::Restarting
     }
 
+    /// Whether a call is to wait: an instance serves again, or the driver
+    /// fails, once the restart or the sleep that is under way ends.
+    #[must_use]
+    pub fn waits(&self) -> bool
+    {
+        matches!(self.phase, Phase::Restarting | Phase::Resting)
+    }
+
     /// Whether the driver has failed: every call is refused from then on.
     #[must_use]
     pub fn failed(&self) -> bool
@@ -189,10 +201,55 @@ impl Link
     pub fn died(&mut self, ep: u64) -> Step<()>
     {
         self.step(|link| {
-            if link.serving().is_some_and(|to| to.ep == ep)
+            let served = matches!(link.phase, Phase::Ready | Phase::Resting);
+            if served && link.instance.is_some_and(|(to, _)| to.ep == ep)
             {
                 link.phase = Phase::Restarting;
             }
+        })
+    }
+
+    /// A sleep takes the units: the serving instance is called no more until
+    /// [`Self::resume`] or another one serves.
+    pub fn rest(&mut self) -> Step<()>
+    {
+        self.step(|link| {
+            if link.phase == Phase::Ready
+            {
+                link.phase = Phase::Resting;
+            }
+        })
+    }
+
+    /// The sleep was aborted before the units lost anything: the instance
+    /// serves on, unless it died meanwhile.
+    pub fn resume(&mut self) -> Step<()>
+    {
+        self.step(|link| {
+            if link.phase == Phase::Resting
+            {
+                link.phase = Phase::Ready;
+            }
+        })
+    }
+
+    /// The machine woke, so the units lost what the instance set up: another
+    /// is due in its place, whether it lives or not. Its device badge, whose
+    /// end the caller handles from here; `None` when there is none to
+    /// replace, or the driver has failed.
+    pub fn begin_rebuild(&mut self) -> Step<Option<u64>>
+    {
+        self.step(|link| {
+            if !matches!(
+                link.phase,
+                Phase::Ready | Phase::Resting | Phase::Restarting
+            )
+            {
+                return None;
+            }
+            link.phase = Phase::Restarting;
+            link.stopped = None;
+            link.instance.map(|(_, badge)| badge)
         })
     }
 
@@ -203,8 +260,11 @@ impl Link
     pub fn begin_restart(&mut self, badge: u64) -> Step<bool>
     {
         self.step(|link| {
-            let due =
-                link.is_instance(badge) && matches!(link.phase, Phase::Ready | Phase::Restarting);
+            let due = link.is_instance(badge)
+                && matches!(
+                    link.phase,
+                    Phase::Ready | Phase::Resting | Phase::Restarting
+                );
             if due
             {
                 link.phase = Phase::Restarting;
@@ -221,12 +281,15 @@ impl Link
             let current = link.instance.filter(|(at, _)| *at == to);
             match (link.phase, current)
             {
-                (Phase::Ready, Some((_, badge))) =>
+                (Phase::Ready | Phase::Resting, Some((_, badge))) =>
                 {
                     link.phase = Phase::Restarting;
                     Stopped::Serving(badge)
                 }
-                (Phase::Ready, None) | (Phase::Restarting, Some(_)) => Stopped::Gone,
+                (Phase::Ready | Phase::Resting, None) | (Phase::Restarting, Some(_)) =>
+                {
+                    Stopped::Gone
+                }
                 (Phase::Starting | Phase::Failed, _) | (Phase::Restarting, None) =>
                 {
                     Stopped::Candidate
@@ -381,6 +444,63 @@ mod tests
         link.record_stopped(BOOT_BADGE);
         assert_eq!(link.take_stopped(), Some(BOOT_BADGE));
         assert_eq!(link.take_stopped(), None);
+    }
+
+    // Defect caught: a DMA call made while the machine is going to sleep
+    // reaches units the sleep takes, or is refused for good, or an aborted
+    // sleep leaves every call waiting.
+    #[test]
+    fn a_resting_link_makes_calls_wait_until_the_sleep_is_aborted()
+    {
+        let mut link = serving();
+        assert_eq!(link.rest(), moved(()));
+        assert_eq!(link.rest(), still(()));
+        assert_eq!(link.serving(), None);
+        assert!(link.waits() && !link.restarting() && !link.failed());
+        assert_eq!(link.resume(), moved(()));
+        assert_eq!(link.resume(), still(()));
+        assert!(link.serves(BOOT) && !link.waits());
+    }
+
+    // Defect caught: an instance that died while the machine was going to
+    // sleep serves again after an abort.
+    #[test]
+    fn an_instance_that_ends_while_it_rests_is_restarted()
+    {
+        type End = fn(&mut Link) -> bool;
+        let ends: [End; 3] = [
+            |l| l.died(BOOT.ep).moved,
+            |l| l.begin_restart(BOOT_BADGE).moved,
+            |l| l.stop(BOOT).moved,
+        ];
+        for end in ends
+        {
+            let mut link = serving();
+            assert_eq!(link.rest(), moved(()));
+            assert!(end(&mut link));
+            assert_eq!(link.resume(), still(()));
+            assert!(link.restarting());
+            assert_eq!(link.begin_rebuild(), still(Some(BOOT_BADGE)));
+        }
+    }
+
+    // Defect caught: after a wake devmgr calls the instance whose units lost
+    // their tables, or restarts the driver a second time on the end of the
+    // instance it replaced.
+    #[test]
+    fn a_wake_replaces_the_instance_that_served()
+    {
+        let mut link = serving();
+        link.record_stopped(BOOT_BADGE);
+        assert_eq!(link.rest(), moved(()));
+        assert_eq!(link.begin_rebuild(), moved(Some(BOOT_BADGE)));
+        assert_eq!(link.take_stopped(), None);
+        assert_eq!(link.resume(), still(()));
+        assert_eq!(link.serving(), None);
+        assert_eq!(link.serve(NEXT, NEXT_BADGE, false), moved(()));
+        assert!(link.serves(NEXT));
+        assert_eq!(link.fail(), moved(true));
+        assert_eq!(link.begin_rebuild(), still(None));
     }
 
     #[test]

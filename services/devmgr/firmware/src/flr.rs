@@ -91,14 +91,10 @@ fn read_bars(regs: &impl Registers) -> [u32; BARS]
     core::array::from_fn(|index| regs.read32(bar_at(index)))
 }
 
-/// Initiate a Function Level Reset of the function `regs` reaches: find its
-/// PCI Express capability, check Device Capabilities for the reset
-/// ([`pci::flr_capable`]), and set Initiate Function Level Reset in Device
-/// Control. Returns what [`complete`] restores; `None`, with nothing written,
-/// when the function does not support the reset, or its header is not type 0
-/// (a function that has the reset is an endpoint, § 6.6.2). The caller waits
-/// [`pci::FLR_COMPLETION_MS`] before it touches the function again.
-pub fn initiate(regs: &impl Registers) -> Option<Kept>
+/// The offset of the PCI Express capability of a function that offers the
+/// reset: Device Capabilities names it ([`pci::flr_capable`]) and the header is
+/// type 0 (a function that has the reset is an endpoint, § 6.6.2).
+fn offering(regs: &impl Registers) -> Option<u16>
 {
     let express = pci::find_capability(regs.read16(pci::STATUS), pci::CAP_ID_PCI_EXPRESS, |at| {
         regs.read8(at)
@@ -109,7 +105,24 @@ pub fn initiate(regs: &impl Registers) -> Option<Kept>
     {
         return None;
     }
-    let control_at = express.checked_add(pci::PCIE_DEVICE_CONTROL)?;
+    Some(express)
+}
+
+/// Whether the function `regs` reaches offers a Function Level Reset, which
+/// [`initiate`] then begins. Writes nothing.
+pub fn offered(regs: &impl Registers) -> bool
+{
+    offering(regs).is_some()
+}
+
+/// Initiate a Function Level Reset of the function `regs` reaches: set
+/// Initiate Function Level Reset in Device Control. Returns what [`complete`]
+/// restores; `None`, with nothing written, when the function does not offer
+/// the reset ([`offered`]). The caller waits
+/// [`pci::FLR_COMPLETION_MS`] before it touches the function again.
+pub fn initiate(regs: &impl Registers) -> Option<Kept>
+{
+    let control_at = offering(regs)?.checked_add(pci::PCIE_DEVICE_CONTROL)?;
     let control = regs.read16(control_at);
     let kept = Kept {
         bars: read_bars(regs),
@@ -341,6 +354,7 @@ mod tests
         bridge.put(HEADER_TYPE, &[1]);
         for function in [without, no_list, bridge]
         {
+            assert!(!offered(&function));
             assert_eq!(initiate(&function), None);
             assert_eq!(function.resets.get(), 0);
             assert_eq!(read_bars(&function), PLACED);
@@ -348,6 +362,8 @@ mod tests
         // The multi-function bit is no header type.
         let multi = Function::new();
         multi.put(HEADER_TYPE, &[0x80]);
+        assert!(offered(&multi));
+        assert_eq!(multi.resets.get(), 0, "the look resets nothing");
         assert!(initiate(&multi).is_some());
     }
 }

@@ -12,7 +12,7 @@
 //! Registry Workers).
 //!
 //! devmgr admits [`devmgr_labels::ACPI_CALLERS`](crate::devmgr_labels::ACPI_CALLERS)
-//! such requests of one badge at a time and one fewer in all than it has
+//! such requests of one badge at a time and two fewer in all than it has
 //! workers, and refuses the rest `devmgr_errors::BUSY` before it acts on them.
 //! None of them carries a capability, so [`call`] sends the same message again
 //! after a pause, until devmgr answers otherwise or the caller's deadline

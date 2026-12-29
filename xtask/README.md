@@ -2583,15 +2583,13 @@ another. The harness is owed when any of these differs, so a change to comments 
 nor does a harness moved with nothing of it changed. A harness a macro declares takes its entry in
 the macro's call as its body. A change to the code a harness verifies owes no run: `kani-fuzz.yml`
 proves every crate on each push to `master` (§ `cargo xtask kani`), and no Kani job is selected
-here. The sources are read without the compiler: a name read by a path is taken in the module or the
-crate the path leads through, any other by the imports of the block it stands in, else in the
-reader's module, in what its file imports and holds, or in a module its file names, with re-exports
-followed. An import hides no other meaning of the name outside its block. A name that none of these
-settles stands for every item so named, or renamed to it, of the crates its path can lead to, and
-for each such constant of any other, so a run can be owed for a change to another item of the same
-name. The command prints `==> local proof runs owed:`, then each harness with its package, its path
-and what the change did to it, and the `run:` line of its command. Without a base it lists none,
-since a run is owed for a change.
+here. The sources are read without the compiler, so a name is not resolved: it stands for every item
+so named, or renamed to it by an `as`, of the harness's own crate, for each such constant of any
+crate read, and, where the name or its path can lead into another crate, for each such item of the
+proof code there. A run can therefore be owed for a change to another item of the same name. The
+command prints `==> local proof runs owed:`, then each harness with its package, its path and what
+the change did to it, and the `run:` line of its command. Without a base it lists none, since a run
+is owed for a change.
 
 ---
 

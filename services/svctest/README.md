@@ -884,13 +884,15 @@ until 8 s after `LIST_PROCESSES` first names the next instance, which it must wi
 kill, and allocates nothing: the log sink's memory wait, which a failed create of the next instance
 enters, counts its retries (one a second) at `CRITICAL` too and leaves logd down after 10 ([Restart
 Protocol](../svcmgr/docs/restart-protocol.md) § Decision tree). A wait begins no earlier than the
-kill, and none that began before the next instance was created outlasts its creation, so the window
-ends with two of the retries left for a restart once the level has fallen. Only then does the window
-end: the phase withdraws the gate and oomd's next act stops memhog, or svctest stops it through
-`caps[36]` when no oomd stops it. The phase, not the timing, thus orders the restart before the
-stop. oomd's own stop, its grace after the level reads `CRITICAL`, would race logd's death, which
-reaches svcmgr only once crashd, which every svctest set but `crash-endpoint` stages, has reported
-the fault, within its `FAULT_BOUND` (2 s): a stop svcmgr served first would let the level fall
+kill and spends a retry only while no instance runs, so two are left when the next instance is
+listed, or is not listed in time. When that instance ends without serving, the window ends within a
+second, one retry's time, with one left at least for a restart once the level has fallen. Only then
+does the window end: the phase withdraws the gate and oomd's next act stops memhog, or svctest stops
+it through `caps[36]` when no oomd stops it. The phase, not the timing, thus orders the restart
+before the stop. oomd's own stop, its grace after the level reads `CRITICAL`, would race logd's
+death, which reaches svcmgr only once crashd, which every svctest set but `crash-endpoint` stages,
+has reported the fault, within its `FAULT_BOUND` (2 s): a stop svcmgr served first would let the
+level fall
 before the restart. svcmgr's stop thread lists stopsrc to oomd whatever its main thread does, and
 stopsrc answers oomd while no logd receives (`stopsrc_log_sink_stopped`), so no restart, however
 slow, has oomd miss the gate. A wait that ends without the instance serving ends the window too,

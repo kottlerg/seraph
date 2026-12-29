@@ -4,7 +4,8 @@
 // shared/ipc/src/property/drivers.rs
 
 //! The device drivers' protocols: the request gates of the block, framebuffer,
-//! input, RTC and serial drivers and of the two driver fixtures, the reads of a
+//! input, RTC and serial drivers, of the two driver fixtures and of a kept
+//! driver's control endpoint, the reads of a
 //! byte write and of the framebuffer's colours, a serial client's reads of a
 //! byte write's and of a byte read's reply, and an input client's reads of a
 //! read's reply and of an event word ([`unpack_event`]).
@@ -13,8 +14,8 @@ use super::{Deleted, Input, carries_no_result, same, word_of};
 use crate::gate::{REQUEST_REFUSED, gate_with};
 use crate::keysym::{INPUT_MAX_EVENTS_PER_READ, pack_event, unpack_event};
 use crate::{
-    IpcMessage, blk_labels, fb_errors, fb_labels, input_errors, input_labels, rtc_labels,
-    serial_errors, serial_labels, test_dma_labels, test_fault_labels,
+    IpcMessage, blk_labels, driver_power_labels, fb_errors, fb_labels, input_errors, input_labels,
+    rtc_labels, serial_errors, serial_labels, test_dma_labels, test_fault_labels,
 };
 
 /// The checks of the device drivers' protocols on `input`, each data word read
@@ -29,6 +30,7 @@ pub(super) fn holds(input: &Input<'_>)
     input.gate_holds(&serial_labels::RECEIVE_TABLE);
     input.gate_holds(&test_dma_labels::TABLE);
     input.gate_holds(&test_fault_labels::TABLE);
+    input.gate_holds(&driver_power_labels::TABLE);
     let badged = IpcMessage {
         badge: input.badge(),
         ..*input.message()
@@ -261,6 +263,7 @@ mod tests
         assert!(reach(&serial_labels::RECEIVE_TABLE));
         assert!(reach(&test_dma_labels::TABLE));
         assert!(reach(&test_fault_labels::TABLE));
+        assert!(reach(&driver_power_labels::TABLE));
     }
 
     // Defect caught: no seed that is a read's reply with bytes, or none that

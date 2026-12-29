@@ -45,6 +45,7 @@ use ipc::devmgr_labels as labels;
 
 use crate::caps::{DevmgrCaps, Firmware};
 use crate::hotplug::Hotplug;
+use crate::sleep::Devices;
 use crate::{IrqRangeAllocator, arch, bind, tables};
 
 /// The data words of the longest reply, `QUERY_HOST_BRIDGE`'s.
@@ -94,25 +95,25 @@ impl Reply
 }
 
 /// A request posted to the control thread and the channel its reply goes
-/// back on.
-pub struct Job
+/// back on: one of acpid's, or a step of the device phase ([`crate::sleep`]).
+pub struct Job<R = Request>
 {
-    request: Request,
-    reply: mpsc::SyncSender<Reply>,
+    pub(crate) request: R,
+    pub(crate) reply: mpsc::SyncSender<Reply>,
 }
 
 /// The worker's end of the control thread's job channel.
-pub type Jobs = mpsc::Sender<Job>;
+pub type Jobs<R = Request> = mpsc::Sender<Job<R>>;
 
 /// Post `request` to the control thread through `jobs`, wake it with `signal`,
 /// wait for its reply, and leave that in `reply`: the caller holds a place
 /// among the requests that wait ([`firmware::waits::Waits`]). A reply that is
 /// not delivered deletes the cap it carried, a copy of what devmgr keeps.
 /// Replies `INVALID_REQUEST` when the control thread cannot take the job.
-pub fn run_on_control(
-    jobs: &Jobs,
+pub fn run_on_control<R>(
+    jobs: &Jobs<R>,
     signal: impl FnOnce(),
-    request: Request,
+    request: R,
     reply: &mut ipc::serve::Reply,
 )
 {
@@ -299,17 +300,29 @@ impl AcpiService
     /// deleted. An `ACPI_HOTPLUG` job is posted to `hotplug` instead, whose
     /// job replies ([`Hotplug::post_acpi`]). Returns whether more can be
     /// posted, so the control loop goes round without waiting.
+    ///
+    /// During a system sleep's device phase, which `devices` says, a request
+    /// it does not allow is refused `BUSY`: a slot's job, which binds or
+    /// withdraws, throughout; and the SCI, whose remapping entry the IOMMU
+    /// driver writes, while no unit may be called.
     pub fn run(
         &mut self,
         records: &bind::Records,
         caps: &mut DevmgrCaps,
         irq_range: &mut IrqRangeAllocator,
         hotplug: &Hotplug,
+        devices: Devices,
     ) -> bool
     {
         let mut turn = Turn::new(ACPI_JOBS);
         while let Some(Job { request, reply }) = turn.next(|| self.jobs.try_recv().ok())
         {
+            if (devices != Devices::Running && matches!(request, Request::Hotplug { .. }))
+                || (devices == Devices::Asleep && matches!(request, Request::Sci))
+            {
+                let _ = reply.send(Reply::status(errors::BUSY));
+                continue;
+            }
             if let Request::Hotplug { event, port } = request
             {
                 hotplug.post_acpi(event, port, reply);

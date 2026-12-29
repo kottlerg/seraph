@@ -39,6 +39,12 @@ impl Ecam
         }
     }
 
+    /// Whether the window holds the configuration space of `bus`.
+    pub fn decodes(self, bus: u8) -> bool
+    {
+        (self.start_bus..=self.end_bus).contains(&bus)
+    }
+
     /// Virtual address of a BDF + register, or `None` when `bus` lies
     /// outside `start_bus..=end_bus` or a field is out of range
     /// ([`firmware::pci::config_offset`]).

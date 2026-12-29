@@ -12,6 +12,9 @@ test = false
 [dependencies]
 # The binary's declaration note (`driver_declaration!`).
 driver-binding = { path = "../../../shared/driver-binding" }
+# The gate of the service loop, and the answers to devmgr's SUSPEND and
+# RESUME.
+driver-power = { path = "../power" }
 ipc = { path = "../../../shared/ipc" }
 # The default `RecvGuard` diagnostic hook (`log_recv_failure`).
 recv-pool = { path = "../../../shared/recv-pool" }

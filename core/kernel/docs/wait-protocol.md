@@ -197,6 +197,9 @@ no run of the kernel took.
   store-buffer cases have models of their own (`ipc/recv_park/model.rs`, `sched/idle_wake.rs`).
 - **The register switch.** Its assembly is a stand-in. A thread's residence on a CPU has a model of
   its own (`sched/residence.rs`).
+- **A stopped CPU.** No scene stops one. A stop ends no wait: the threads queued on the CPU and the
+  deadlines its timer would find stay until it starts again ([cpu-stop.md](cpu-stop.md) § The
+  threads of a stopped CPU).
 - **What only the model runs.** Faults, a change of their handler, holds and releases, priority
   changes, the move of a receiver out of a CPU's slot, polls and a CPU that keeps a lock busy are
   steps of the model that no scene takes in the kernel's code.
@@ -205,9 +208,6 @@ no run of the kernel took.
 - **Lent turns, the ready ring, the carry queue and the hold of several threads.** They have models
   of their own (`sched/turn.rs`, `ipc/wait_set_member_model.rs`, `sched/expiry_carry.rs`,
   `sched/hold.rs`).
-- **A stopped CPU.** No scene stops one. A stop ends no wait: the threads queued on the CPU and the
-  deadlines its timer would find stay until it starts again ([cpu-stop.md](cpu-stop.md) § The
-  threads of a stopped CPU).
 - **Larger scenes.** A defect that needs a fourth thread or CPU is outside the search.
 
 ---

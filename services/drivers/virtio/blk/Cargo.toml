@@ -28,6 +28,9 @@ syscall-abi = { path = "../../../../abi/syscall" }
 byte-size = { path = "../../../../shared/byte-size" }
 # The binary's declaration note (`driver_declaration!`).
 driver-binding = { path = "../../../../shared/driver-binding" }
+# The gate of the service loop, and the answers to devmgr's SUSPEND and
+# RESUME.
+driver-power = { path = "../../power" }
 virtio-core = { path = "../core" }
 
 [lints]

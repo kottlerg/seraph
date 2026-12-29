@@ -1836,8 +1836,10 @@ that outlives it.
 - The authority is held by three processes. On x86-64 it is the capability over the sleep register,
   which acpid and pwrmgr hold and which already lets its holder power the machine off; on riscv64 it
   is an `SbiControl` right that pwrmgr holds. devmgr keeps the wider capability each is derived
-  from, on both. A client asks pwrmgr, under a badge right of its own. What a misuse costs is
-  availability until something wakes the machine.
+  from, on both. A client asks pwrmgr, under a badge right of its own. devmgr takes the drivers and
+  the devices down on a badge right of their own, `SLEEP_AUTHORITY`, on a name svcmgr gives to no
+  caller and that no product recipe seeds. What a misuse costs is availability until something wakes
+  the machine.
 - Bus mastering is off on every function and bridge from before the sleep until the IOMMU translates
   again, or until devmgr has failed closed and withdrawn every confined device. A RISC-V IOMMU's own
   function and the bridges above it are excepted, and so is a function of the chipset's own whose

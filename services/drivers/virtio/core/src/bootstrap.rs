@@ -18,7 +18,7 @@
 //! the device's interrupt when it has one: its wired line with the mode the
 //! driver passes to `SYS_IRQ_REGISTER`, or MSI-X vector 0, whose table entry
 //! devmgr has programmed; then the end round's service endpoint, devmgr
-//! query cap, and DMA capability. [`DeliveredDevice`] reads that list into
+//! query cap, DMA capability, and, for a kept driver, control endpoint. [`DeliveredDevice`] reads that list into
 //! the shape the transport maps, and refuses any other.
 
 use driver_binding::resources::{self, InterruptKind, Resource, ResourceList};
@@ -102,6 +102,9 @@ pub struct DeliveredDevice
     /// (`ipc::devmgr_dma_labels`). It lives as long as the driver serves the
     /// device; devmgr revokes it when it withdraws the driver.
     pub dma: u64,
+    /// The receive side of the control endpoint on which devmgr suspends and
+    /// resumes a kept driver (`ipc::driver_power_labels`).
+    pub control: u64,
 }
 
 impl DeliveredDevice
@@ -127,6 +130,7 @@ impl DeliveredDevice
             service: endpoints.service,
             devmgr_query: endpoints.devmgr_query,
             dma: endpoints.dma,
+            control: endpoints.control,
         };
         for resource in list.resources()
         {
@@ -218,7 +222,7 @@ mod tests
 {
     use super::*;
 
-    use driver_binding::resources::{Endpoints, IommuUnit, Round};
+    use driver_binding::resources::{Endpoints, IommuUnit, Round, UnitStart};
     use ipc::bootstrap::BootstrapRound;
     use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX};
 
@@ -247,6 +251,7 @@ mod tests
             service,
             devmgr_query: 21,
             dma: 22,
+            control: 23,
         })
     }
 
@@ -289,8 +294,13 @@ mod tests
             Some((13, mode))
         );
         assert_eq!(
-            (device.service, device.devmgr_query, device.dma),
-            (20, 21, 22)
+            (
+                device.service,
+                device.devmgr_query,
+                device.dma,
+                device.control
+            ),
+            (20, 21, 22, 23)
         );
     }
 
@@ -358,7 +368,7 @@ mod tests
             include_pci_all: true,
             scopes: Vec::new(),
             anchor: 40,
-            adopt: false,
+            start: UnitStart::Reset,
         })
         .expect("no scopes");
         assert!(DeliveredDevice::from_list(&list(&[unit, bar(), end(20)])).is_none());

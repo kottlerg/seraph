@@ -1004,7 +1004,7 @@ pub const fn removal_cause(state: SlotState, status: u16, link_down: bool) -> &'
 {
     if matches!(state, SlotState::Replaced)
     {
-        "its card was removed or replaced while the slot's grant waited"
+        "its card was removed or replaced while the slot was not polled"
     }
     else if matches!(state, SlotState::Pressed { .. })
         && status & SLOTSTA_PRESENT != 0
@@ -1098,6 +1098,20 @@ pub const fn initial(behind: Behind) -> SlotState
         Behind::Nothing => SlotState::Empty,
         Behind::Recorded => SlotState::Occupied,
         Behind::Replaced => SlotState::Replaced,
+    }
+}
+
+/// The state a slot held in `current` goes on in after a system sleep, which
+/// clears the latches that would tell of another card: replaced when a
+/// function no longer reads as recorded. A card that left, or that arrived in
+/// an empty slot, is seen on the next poll without a latch.
+#[must_use]
+pub const fn after_sleep(current: SlotState, behind: Behind) -> SlotState
+{
+    match (current, behind)
+    {
+        (SlotState::Occupied | SlotState::Pressed { .. }, Behind::Replaced) => SlotState::Replaced,
+        _ => current,
     }
 }
 
@@ -2391,7 +2405,7 @@ mod tests
         );
         assert_eq!(
             removal_cause(replaced, SLOTSTA_PRESENT, false),
-            "its card was removed or replaced while the slot's grant waited"
+            "its card was removed or replaced while the slot was not polled"
         );
         let after = completed(removing, SLOTSTA_PRESENT);
         assert_eq!(after, SlotState::Empty);
@@ -2405,6 +2419,28 @@ mod tests
         );
         // A port that does not answer changes nothing.
         assert_eq!(next(replaced, u16::MAX, false), (replaced, Action::None));
+    }
+
+    // Defect caught: a card swapped while the machine slept kept, or a slot
+    // whose removal runs, or that holds none, removed again.
+    #[test]
+    fn a_card_replaced_in_a_sleep_is_removed_and_nothing_else_moves()
+    {
+        for held in [SlotState::Occupied, SlotState::Pressed { polls_left: 1 }]
+        {
+            assert_eq!(after_sleep(held, Behind::Replaced), SlotState::Replaced);
+        }
+        for (state, behind) in [
+            (SlotState::Occupied, Behind::Recorded),
+            (SlotState::Occupied, Behind::Nothing),
+            (SlotState::Empty, Behind::Replaced),
+            (SlotState::Off, Behind::Replaced),
+            (SlotState::Failed, Behind::Replaced),
+            (SlotState::Removing { asked: true }, Behind::Replaced),
+        ]
+        {
+            assert_eq!(after_sleep(state, behind), state);
+        }
     }
 
     #[test]

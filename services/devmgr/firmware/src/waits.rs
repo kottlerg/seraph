@@ -6,23 +6,31 @@
 //! The admission of the registry requests that hold a worker while they wait
 //! (`services/devmgr/docs/responsibilities.md` § Registry Workers): an acpid
 //! request, for the control thread's answer, and a query whose answer a job
-//! can still change, for that job.
+//! can still change, for that job; and a step of a system sleep's device phase,
+//! for the control thread to take it.
 //!
 //! A caller stays bound to the worker that received its request until that
 //! worker replies, so a waiting request holds one. [`Waits`] counts them, in
 //! all and per badge, and a request past either bound is refused with
 //! `ipc::devmgr_errors::BUSY`, which its client retries: one worker is always
 //! left for the requests that are answered at once.
+//!
+//! A query of a driver withdrawn for a sleep waits until the phase is over, and
+//! the phase needs the workers to get there: a step has a place of its own, and
+//! the queries leave one to acpid, whose requests the way into the sleep makes.
 
 use ipc::devmgr_labels::ACPI_CALLERS;
 
 /// The registry's worker count: a concurrency setting, which bounds no
 /// capacity (callers beyond it queue on the registry endpoint).
-pub const REGISTRY_WORKERS: usize = 4;
+pub const REGISTRY_WORKERS: usize = 5;
 
-/// The most requests that may hold a worker while they wait, in all: every
-/// worker but one.
-pub const MAX_WAITS: usize = REGISTRY_WORKERS - 1;
+/// The most requests that may hold a worker while they wait, beside a step of
+/// the device phase: every worker but that step's and one.
+pub const MAX_WAITS: usize = REGISTRY_WORKERS - 2;
+
+/// The most of them that may be queries.
+pub const MAX_QUERY_WAITS: usize = MAX_WAITS - 1;
 
 /// The most requests of one badge that may hold a worker while they wait: as
 /// many as an honest acpid has threads that call devmgr.
@@ -32,10 +40,22 @@ pub const MAX_WAITS_PER_BADGE: usize = ACPI_CALLERS;
 // beside it.
 const _: () = assert!(MAX_WAITS_PER_BADGE < MAX_WAITS);
 
+/// A request that waits, by what it waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind
+{
+    /// The control thread's answer to acpid.
+    Acpi,
+    /// The jobs that can change a query's answer.
+    Query,
+}
+
 /// The requests that hold a worker while they wait, each by its badge.
 pub struct Waits
 {
-    held: [Option<u64>; MAX_WAITS],
+    held: [Option<(u64, Kind)>; MAX_WAITS],
+    /// A step of the device phase waits.
+    step: bool,
     /// The places the workers that run leave: [`MAX_WAITS`] with all of them.
     places: usize,
 }
@@ -56,28 +76,33 @@ impl Waits
     {
         Self {
             held: [None; MAX_WAITS],
+            step: false,
             places: MAX_WAITS,
         }
     }
 
     /// Bound the waiting requests to those `running` workers can hold with
-    /// one worker left, at least one: with a single worker a request that
-    /// waits holds it, since refusing every such request would leave acpid
-    /// unserved for the boot.
+    /// one worker left beside a step's, at least one: with a single worker a
+    /// request that waits holds it, since refusing every such request would
+    /// leave acpid unserved for the boot.
     pub fn set_workers(&mut self, running: usize)
     {
-        self.places = running.saturating_sub(1).clamp(1, MAX_WAITS);
+        self.places = running.saturating_sub(2).clamp(1, MAX_WAITS);
     }
 
-    /// Take a place for a request of `badge`, which [`Self::leave`] gives
-    /// back. Returns `false`, and takes none, when [`MAX_WAITS_PER_BADGE`]
-    /// requests of `badge` hold one or no place is free.
+    /// Take a place for a request of `badge` that waits for `kind`, which
+    /// [`Self::leave`] gives back. Returns `false`, and takes none, when
+    /// [`MAX_WAITS_PER_BADGE`] requests of `badge` hold one, no place is free,
+    /// or a query would take the last that queries leave
+    /// ([`MAX_QUERY_WAITS`]).
     #[must_use]
-    pub fn enter(&mut self, badge: u64) -> bool
+    pub fn enter(&mut self, badge: u64, kind: Kind) -> bool
     {
         let held = self.held.iter().flatten();
+        let queries = held.clone().filter(|&&(_, k)| k == Kind::Query).count();
         if held.clone().count() >= self.places
-            || held.filter(|&&b| b == badge).count() >= MAX_WAITS_PER_BADGE
+            || held.filter(|&&(b, _)| b == badge).count() >= MAX_WAITS_PER_BADGE
+            || kind == Kind::Query && queries >= self.query_places()
         {
             return false;
         }
@@ -86,17 +111,39 @@ impl Waits
         {
             return false;
         };
-        *place = Some(badge);
+        *place = Some((badge, kind));
         true
     }
 
-    /// Give back a place [`Self::enter`] took for a request of `badge`.
-    pub fn leave(&mut self, badge: u64)
+    /// How many places queries may hold: all but one, and the only one.
+    fn query_places(&self) -> usize
     {
-        if let Some(place) = self.held.iter_mut().find(|place| **place == Some(badge))
+        self.places.saturating_sub(1).max(1)
+    }
+
+    /// Give back a place [`Self::enter`] took for a request of `badge` that
+    /// waited for `kind`.
+    pub fn leave(&mut self, badge: u64, kind: Kind)
+    {
+        let held = Some((badge, kind));
+        if let Some(place) = self.held.iter_mut().find(|place| **place == held)
         {
             *place = None;
         }
+    }
+
+    /// Take the one place of a step of the device phase, which
+    /// [`Self::leave_step`] gives back; `false` while another step holds it.
+    #[must_use]
+    pub fn enter_step(&mut self) -> bool
+    {
+        !core::mem::replace(&mut self.step, true)
+    }
+
+    /// Give the step's place back.
+    pub fn leave_step(&mut self)
+    {
+        self.step = false;
     }
 }
 
@@ -105,51 +152,88 @@ mod tests
 {
     use super::*;
 
+    /// How many of 64 badges' requests that wait for `kind` are admitted.
+    fn admitted(waits: &mut Waits, kind: Kind) -> usize
+    {
+        (0..64u64).filter(|&badge| waits.enter(badge, kind)).count()
+    }
+
     #[test]
     fn one_badge_takes_its_share_and_leaves_a_place_for_another()
     {
         let mut waits = Waits::new();
         for _ in 0..MAX_WAITS_PER_BADGE
         {
-            assert!(waits.enter(7));
+            assert!(waits.enter(7, Kind::Acpi));
         }
-        assert!(!waits.enter(7), "past the badge's share");
-        assert!(waits.enter(8), "another badge still waits");
+        assert!(!waits.enter(7, Kind::Acpi), "past the badge's share");
+        assert!(waits.enter(8, Kind::Query), "another badge still waits");
     }
 
+    // Defect caught: a step of the phase with no worker to receive it, or none
+    // left for the requests answered at once.
     #[test]
-    fn every_badge_together_leaves_one_worker()
+    fn every_request_that_waits_and_a_step_leave_one_worker()
     {
         let mut waits = Waits::new();
-        let admitted = (0..64u64).filter(|&badge| waits.enter(badge)).count();
-        assert_eq!(admitted, REGISTRY_WORKERS - 1);
-        waits.leave(0);
-        assert!(waits.enter(99), "a place given back is taken again");
-        assert!(!waits.enter(100));
+        let taken = admitted(&mut waits, Kind::Acpi);
+        assert!(waits.enter_step());
+        assert!(!waits.enter_step(), "one step at a time");
+        assert_eq!(taken + 1, REGISTRY_WORKERS - 1);
+        waits.leave_step();
+        assert!(waits.enter_step());
+        waits.leave(0, Kind::Acpi);
+        assert!(waits.enter(99, Kind::Acpi), "a place given back is taken");
+        assert!(!waits.enter(100, Kind::Acpi));
+    }
+
+    // Defect caught: the queries of withdrawn drivers, which wait until the
+    // phase is over, holding every place acpid needs to take the machine down.
+    #[test]
+    fn queries_leave_a_place_to_acpid()
+    {
+        let mut waits = Waits::new();
+        assert_eq!(admitted(&mut waits, Kind::Query), MAX_QUERY_WAITS);
+        assert!(waits.enter(99, Kind::Acpi));
+        assert!(!waits.enter(100, Kind::Acpi));
     }
 
     #[test]
     fn a_refused_request_and_an_unknown_badge_change_no_count()
     {
         let mut waits = Waits::new();
-        assert!(waits.enter(1));
-        assert!(waits.enter(1));
-        assert!(!waits.enter(1));
-        waits.leave(2);
-        assert!(!waits.enter(1), "another badge's leave frees nothing");
-        waits.leave(1);
-        assert!(waits.enter(1));
+        assert!(waits.enter(1, Kind::Acpi));
+        assert!(waits.enter(1, Kind::Query));
+        assert!(!waits.enter(1, Kind::Acpi));
+        waits.leave(2, Kind::Acpi);
+        assert!(!waits.enter(1, Kind::Acpi), "another badge's leave");
+        waits.leave(1, Kind::Acpi);
+        assert!(waits.enter(1, Kind::Acpi));
     }
 
     #[test]
     fn fewer_workers_leave_fewer_places_but_never_none()
     {
-        for (running, places) in [(4, 3), (3, 2), (2, 1), (1, 1), (0, 1), (usize::MAX, 3)]
+        for (running, places, queries) in [
+            (5, 3, 2),
+            (4, 2, 1),
+            (3, 1, 1),
+            (2, 1, 1),
+            (1, 1, 1),
+            (0, 1, 1),
+            (usize::MAX, 3, 2),
+        ]
         {
-            let mut waits = Waits::new();
-            waits.set_workers(running);
-            let admitted = (0..64u64).filter(|&badge| waits.enter(badge)).count();
-            assert_eq!(admitted, places, "{running} workers");
+            for (kind, most) in [(Kind::Acpi, places), (Kind::Query, queries)]
+            {
+                let mut waits = Waits::new();
+                waits.set_workers(running);
+                assert_eq!(
+                    admitted(&mut waits, kind),
+                    most,
+                    "{kind:?}, {running} workers"
+                );
+            }
         }
     }
 }

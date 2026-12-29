@@ -94,8 +94,8 @@ fn le24(payload: &[u8], at: usize) -> u32
 }
 
 /// The kinds of the fields that appear at most once: name, class, then
-/// `0x20` to `0x26`.
-const SINGLETONS: [u8; 9] = [0x01, 0x02, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26];
+/// `0x20` to `0x27`.
+const SINGLETONS: [u8; 10] = [0x01, 0x02, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27];
 
 /// [`decl::singleton_bit`] gives each field that appears at most once a bit
 /// of its own, and every other kind none.
@@ -220,6 +220,7 @@ enum Effect
     PhysAccess,
     Reset(Reset),
     Tier(Tier),
+    Kept,
 }
 
 /// The match key of match field `kind` (`0x10` to `0x17`) in `payload`.
@@ -290,6 +291,7 @@ fn singleton_reading(kind: u8, payload: &[u8]) -> Result<Effect, DeclError>
         (0x25, &[0]) => Ok(Effect::Tier(Tier::Auxiliary)),
         (0x25, &[1]) => Ok(Effect::Tier(Tier::Boot)),
         (0x26, &[bits @ 12..=64]) => Ok(Effect::DmaWidth(bits)),
+        (0x27, []) => Ok(Effect::Kept),
         _ => bad,
     }
 }
@@ -352,6 +354,7 @@ fn applied(before: &Builder, kind: u8, effect: Effect) -> Builder
         Effect::PhysAccess => decl.phys_access = true,
         Effect::Reset(reset) => decl.reset = reset,
         Effect::Tier(tier) => decl.tier = tier,
+        Effect::Kept => decl.kept = true,
         Effect::Match(_) =>
         {}
     }
@@ -387,8 +390,9 @@ pub(crate) fn field_holds(builder: &mut Builder, kind: u8, payload: &[u8])
 }
 
 /// [`Builder::finish`] refuses a declaration without a name, then one
-/// without a match field, then a DMA address width without DMA, and gives
-/// any other as it stands.
+/// without a match field, then a DMA address width without DMA, then a kept
+/// driver whose class is not `block`, `hwrng` or `rtc`, and gives any other as
+/// it stands.
 #[expect(
     clippy::panic_in_result_fn,
     reason = "a check panics on a defect of the parser by design; its Result is the reading it hands the walk's next step"
@@ -406,6 +410,14 @@ pub(crate) fn finish_holds(builder: Builder) -> Result<DriverDecl, DeclError>
     else if builder.decl.dma_width.is_some() && !builder.decl.dma
     {
         Some(DeclError::BadField(0x26))
+    }
+    else if builder.decl.kept
+        && !matches!(
+            builder.decl.class.as_ref().map(ClassName::as_bytes),
+            Some(b"block" | b"hwrng" | b"rtc")
+        )
+    {
+        Some(DeclError::BadField(0x27))
     }
     else
     {
@@ -483,6 +495,7 @@ fn round_trip_holds(decoded: &DriverDecl)
         phys_access: decoded.phys_access,
         reset: decoded.reset,
         tier: decoded.tier,
+        kept: decoded.kept,
     };
     let encoded = decl::encode(&source);
     assert_eq!(

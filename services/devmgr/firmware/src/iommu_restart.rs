@@ -22,7 +22,9 @@
 //! blocked again, or answered under another name), which ends the attempt, is
 //! decided here over the calls devmgr's control thread makes on the new
 //! instance ([`ReplayCalls`]), and an absent domain is forgotten only once the
-//! attempt commits ([`Outcome`]).
+//! attempt commits ([`Outcome`]). After a sleep the driver is brought back by
+//! attempts of another kind, and what each comes to for the drivers above it is
+//! decided by [`after_sleep`].
 
 extern crate alloc;
 
@@ -33,6 +35,7 @@ use driver_binding::resources::MAX_IOMMU_UNITS;
 use ipc::reply::Fault;
 use syscall_abi::EXIT_FAULT_BASE;
 
+use crate::phase::Iommu;
 use crate::restart::Death;
 
 /// Why the IOMMU driver is not restarted.
@@ -99,6 +102,87 @@ pub fn attempt(kept: bool, charge: impl FnOnce() -> bool) -> Result<(), Refusal>
         return Err(Refusal::BudgetSpent);
     }
     Ok(())
+}
+
+/// What devmgr's control thread does for one attempt to bring the IOMMU driver
+/// back after a sleep ([`after_sleep`]).
+pub trait Rebuild
+{
+    /// The driver has failed closed, before the sleep or in it.
+    fn failed(&self) -> bool;
+    /// Every interrupt names an entry of a table the driver serves.
+    fn remaps(&self) -> bool;
+    /// No attempt was made since the sleep.
+    fn first(&self) -> bool;
+    /// End the instance that served before the sleep, whatever its state, and
+    /// take a restart posted for it.
+    fn end_serving(&mut self);
+    /// devmgr holds what an instance is started from.
+    fn kept(&self) -> bool;
+    /// Charge a restart to the driver's budget; whether it had room.
+    fn charge(&mut self) -> bool;
+    /// Start an instance that sets the units up anew, replay devmgr's records
+    /// into it and have it commit: the badge and domain handle of each device
+    /// whose domain it did not rebuild, or `None` when it did not commit.
+    fn start(&mut self) -> Option<Vec<(u64, u64)>>;
+    /// Withdraw, without a restart, the driver of the device `badge`.
+    fn withdraw(&mut self, badge: u64);
+    /// Refuse every later call of the driver, for `why`, and withdraw every
+    /// confined device's driver.
+    fn fail_closed(&mut self, why: Refusal);
+    /// Refuse every later call of the driver, for `why`, and withdraw nothing.
+    fn fail(&mut self, why: Refusal);
+}
+
+/// One attempt to bring the IOMMU driver back after a sleep
+/// (`docs/power-management.md` § After the wake), and what follows from it.
+/// The first is charged to no budget, each later one to the driver's. The
+/// driver of each device whose domain is not rebuilt is withdrawn before the
+/// answer. When no attempt may follow a failed one, every confined device's
+/// is; and where interrupts are remapped none is, since no interrupt has a
+/// route any more.
+pub fn after_sleep(devmgr: &mut impl Rebuild) -> Iommu
+{
+    let lost = if devmgr.remaps()
+    {
+        Iommu::NoInterruptRoute
+    }
+    else
+    {
+        Iommu::Settled
+    };
+    if devmgr.failed()
+    {
+        return lost;
+    }
+    let first = devmgr.first();
+    if first
+    {
+        devmgr.end_serving();
+    }
+    let kept = devmgr.kept();
+    if let Err(why) = attempt(kept, || first || devmgr.charge())
+    {
+        if lost == Iommu::NoInterruptRoute
+        {
+            devmgr.fail(why);
+        }
+        else
+        {
+            devmgr.fail_closed(why);
+        }
+        return lost;
+    }
+    let Some(not_rebuilt) = devmgr.start()
+    else
+    {
+        return Iommu::Again;
+    };
+    for (badge, _) in not_rebuilt
+    {
+        devmgr.withdraw(badge);
+    }
+    Iommu::Settled
 }
 
 /// Each unit's IOVA width, by the unit's index in the driver, as an instance
@@ -569,6 +653,7 @@ impl<T> Holds<T>
 mod tests
 {
     use super::*;
+    use crate::phase::{self, Answer, Kept, Machine, NotQuiet, Phase, Suspended};
 
     /// A fake restarted instance: the replies it gives and the calls it saw.
     struct Fake
@@ -955,5 +1040,290 @@ mod tests
         assert!(holds.is_empty());
         holds.keep(3).unwrap();
         assert_eq!(holds.committed(), [3]);
+    }
+
+    /// A machine that has slept, its IOMMU's attempts scripted. Device 3 is the
+    /// root disk, 5 another confined device that is kept, 9 an unconfined one.
+    struct Woken
+    {
+        did: Vec<Did>,
+        remaps: bool,
+        failed: bool,
+        kept: bool,
+        /// Attempts the budget has room for, the first not counted.
+        budget: usize,
+        attempts: usize,
+        /// Attempts that fail before one commits.
+        fails: usize,
+        /// Devices the instance that commits does not rebuild.
+        not_rebuilt: Vec<u64>,
+        served: Vec<u64>,
+    }
+
+    const CONFINED: [u64; 2] = [3, 5];
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Did
+    {
+        EndServing,
+        Charge,
+        Start,
+        Commit,
+        Withdraw(u64),
+        FailClosed(Refusal),
+        Fail(Refusal),
+        Resume(u64),
+    }
+
+    impl Woken
+    {
+        fn new(fails: usize) -> Self
+        {
+            Self {
+                did: Vec::new(),
+                remaps: false,
+                failed: false,
+                kept: true,
+                budget: 2,
+                attempts: 0,
+                fails,
+                not_rebuilt: Vec::new(),
+                served: vec![3, 5, 9],
+            }
+        }
+    }
+
+    impl Rebuild for Woken
+    {
+        fn failed(&self) -> bool
+        {
+            self.failed
+        }
+
+        fn remaps(&self) -> bool
+        {
+            self.remaps
+        }
+
+        fn first(&self) -> bool
+        {
+            self.attempts == 0
+        }
+
+        fn end_serving(&mut self)
+        {
+            self.did.push(Did::EndServing);
+        }
+
+        fn kept(&self) -> bool
+        {
+            self.kept
+        }
+
+        fn charge(&mut self) -> bool
+        {
+            self.did.push(Did::Charge);
+            let room = self.budget > 0;
+            self.budget = self.budget.saturating_sub(1);
+            room
+        }
+
+        fn start(&mut self) -> Option<Vec<(u64, u64)>>
+        {
+            self.did.push(Did::Start);
+            self.attempts += 1;
+            if self.attempts <= self.fails
+            {
+                return None;
+            }
+            self.did.push(Did::Commit);
+            Some(self.not_rebuilt.iter().map(|&badge| (badge, 1)).collect())
+        }
+
+        fn withdraw(&mut self, badge: u64)
+        {
+            self.did.push(Did::Withdraw(badge));
+            self.served.retain(|&served| served != badge);
+        }
+
+        fn fail_closed(&mut self, why: Refusal)
+        {
+            self.did.push(Did::FailClosed(why));
+            self.failed = true;
+            self.served.retain(|served| !CONFINED.contains(served));
+        }
+
+        fn fail(&mut self, why: Refusal)
+        {
+            self.did.push(Did::Fail(why));
+            self.failed = true;
+        }
+    }
+
+    impl Machine for Woken
+    {
+        type Id = u64;
+
+        fn withdraw(&mut self, _id: u64) {}
+
+        fn suspend(&mut self, _id: u64) -> Suspended
+        {
+            Suspended::Quiet { alarm: false }
+        }
+
+        fn quiet(&mut self) -> Result<(), NotQuiet>
+        {
+            Ok(())
+        }
+
+        fn undo(&mut self) {}
+
+        fn restore(&mut self) {}
+
+        fn iommu(&mut self) -> Iommu
+        {
+            after_sleep(self)
+        }
+
+        fn resume(&mut self, id: u64) -> bool
+        {
+            let serves = self.served.contains(&id);
+            if serves
+            {
+                self.did.push(Did::Resume(id));
+            }
+            serves
+        }
+
+        fn died(&mut self, id: u64) -> bool
+        {
+            id == 3
+        }
+    }
+
+    /// Take the phase over `woken` through its steps to the wake's last answer.
+    fn wake(woken: &mut Woken) -> Result<Answer, phase::Refusal>
+    {
+        const OWNER: u64 = 1;
+        let drivers = [
+            (3, Some(Kept::Block)),
+            (5, Some(Kept::Tpm)),
+            (9, Some(Kept::Rtc)),
+        ];
+        let mut phase = Phase::new(OWNER, drivers.into_iter()).unwrap();
+        while phase.sleep_step(OWNER, woken).unwrap() == Answer::More
+        {}
+        loop
+        {
+            match phase.wake_step(OWNER, woken)
+            {
+                Ok(Answer::More) =>
+                {}
+                end => return end,
+            }
+        }
+    }
+
+    const AWAKE: Result<Answer, phase::Refusal> = Ok(Answer::Done { alarm: false });
+
+    // Defect caught: a driver resumed on a unit whose tables are not committed,
+    // or a wake that gives up, or charges the budget, where an attempt is free.
+    #[test]
+    fn no_driver_is_resumed_before_an_attempt_after_the_sleep_commits()
+    {
+        for remaps in [false, true]
+        {
+            let mut woken = Woken::new(2);
+            woken.remaps = remaps;
+            assert_eq!(wake(&mut woken), AWAKE);
+            assert_eq!(
+                woken.did,
+                [
+                    Did::EndServing,
+                    Did::Start,
+                    Did::Charge,
+                    Did::Start,
+                    Did::Charge,
+                    Did::Start,
+                    Did::Commit,
+                    Did::Resume(3),
+                    Did::Resume(5),
+                    Did::Resume(9),
+                ]
+            );
+        }
+    }
+
+    // Defect caught: a device the new tables block resumed.
+    #[test]
+    fn a_device_not_rebuilt_after_the_sleep_is_withdrawn_before_any_resume()
+    {
+        let mut woken = Woken::new(0);
+        woken.remaps = true;
+        woken.not_rebuilt = vec![5];
+        assert_eq!(wake(&mut woken), AWAKE);
+        assert_eq!(
+            woken.did,
+            [
+                Did::EndServing,
+                Did::Start,
+                Did::Commit,
+                Did::Withdraw(5),
+                Did::Resume(3),
+                Did::Resume(9),
+            ]
+        );
+    }
+
+    // Defect caught: a confined device given its bus back with no unit behind
+    // it, or a machine that goes on without the disk it lost.
+    #[test]
+    fn a_driver_that_cannot_be_started_after_the_sleep_fails_closed()
+    {
+        let mut woken = Woken::new(usize::MAX);
+        assert_eq!(wake(&mut woken), Ok(Answer::RootLost));
+        assert_eq!(woken.attempts, 3, "the free attempt and the budget's two");
+        assert_eq!(
+            woken.did.last(),
+            Some(&Did::FailClosed(Refusal::BudgetSpent))
+        );
+
+        let mut woken = Woken::new(0);
+        woken.kept = false;
+        assert_eq!(wake(&mut woken), Ok(Answer::RootLost));
+        assert_eq!(
+            woken.did,
+            [Did::EndServing, Did::FailClosed(Refusal::NotKept)]
+        );
+    }
+
+    // Defect caught: a machine whose interrupts have no route taken for a woken
+    // one, whose drivers then wait on interrupts that do not come.
+    #[test]
+    fn a_driver_that_cannot_be_started_where_interrupts_are_remapped_ends_the_wake()
+    {
+        let mut woken = Woken::new(usize::MAX);
+        woken.remaps = true;
+        assert_eq!(wake(&mut woken), Err(phase::Refusal::NoInterruptRoute));
+        assert_eq!(woken.did.last(), Some(&Did::Fail(Refusal::BudgetSpent)));
+        assert_eq!(woken.served, [3, 5, 9], "nothing is withdrawn");
+    }
+
+    // Defect caught: a driver that decided to stop serving started again.
+    #[test]
+    fn a_driver_failed_before_the_sleep_is_not_started_after_it()
+    {
+        for (remaps, end) in [
+            (false, AWAKE),
+            (true, Err(phase::Refusal::NoInterruptRoute)),
+        ]
+        {
+            let mut woken = Woken::new(0);
+            woken.remaps = remaps;
+            woken.failed = true;
+            assert_eq!(wake(&mut woken), end);
+            assert_eq!(woken.attempts, 0);
+            assert!(!woken.did.contains(&Did::EndServing));
+        }
     }
 }

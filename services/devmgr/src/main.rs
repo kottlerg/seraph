@@ -697,13 +697,9 @@ fn restart_iommu(
     }
 }
 
-/// One attempt to bring the IOMMU driver back after a sleep
-/// ([`iommu::Iommu::rebuild`]), the `first` one or a later; the driver of each
-/// device whose domain it did not rebuild is withdrawn, as after a restart.
-/// When none may follow a failed one the driver is failed closed and no
-/// confined device gets its bus mastering back; and
-/// with interrupt remapping on nothing is withdrawn, since no interrupt has a
-/// route any more.
+/// One attempt to bring the IOMMU driver back after a sleep, the `first` one or
+/// a later ([`firmware::iommu_restart::after_sleep`]). With no IOMMU there is
+/// none to make.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "`first` is where the attempt stands in the phase, which its caller holds"
@@ -716,53 +712,102 @@ fn rebuild_iommu(
     ipc_buf: *mut u64,
 ) -> firmware::phase::Iommu
 {
-    use firmware::phase::Iommu;
     let Some(iommu) = tables.caps.iommu.clone()
     else
     {
-        return Iommu::Settled;
+        return firmware::phase::Iommu::Settled;
     };
-    let lost = if tables.irq_range.remap.is_some()
+    firmware::iommu_restart::after_sleep(&mut Woken {
+        first,
+        iommu,
+        registry,
+        remaps: tables.irq_range.remap.is_some(),
+        caps: tables.caps,
+        catalog: tables.catalog,
+        watch,
+        ipc_buf,
+    })
+}
+
+/// The control thread's side of an attempt after a sleep ([`rebuild_iommu`]).
+struct Woken<'a>
+{
+    first: bool,
+    iommu: Arc<iommu::Iommu>,
+    registry: &'a Registry,
+    remaps: bool,
+    caps: &'a mut caps::DevmgrCaps,
+    catalog: &'a mut DeviceCatalog,
+    watch: &'a mut settle::DriverWatch,
+    ipc_buf: *mut u64,
+}
+
+impl firmware::iommu_restart::Rebuild for Woken<'_>
+{
+    fn failed(&self) -> bool
     {
-        Iommu::NoInterruptRoute
+        self.iommu.client().failed()
     }
-    else
+
+    fn remaps(&self) -> bool
     {
-        Iommu::Settled
-    };
-    if iommu.client().failed()
-    {
-        return lost;
+        self.remaps
     }
-    // A restart posted before the sleep is this one's.
-    if first && core::mem::take(&mut registry.lock().jobs.iommu)
+
+    fn first(&self) -> bool
     {
-        registry.finish_job(|_| ());
+        self.first
     }
-    match iommu.rebuild(first, tables.caps, watch, tables.catalog, registry, ipc_buf)
+
+    fn end_serving(&mut self)
     {
-        Ok(None) => Iommu::Again,
-        Ok(Some(replayed)) =>
+        if core::mem::take(&mut self.registry.lock().jobs.iommu)
         {
-            for (badge, _) in replayed.failed
-            {
-                registry.withdraw_unconfined(badge, &mut tables.caps.slot_bars, ipc_buf);
-            }
-            Iommu::Settled
+            self.registry.finish_job(|_| ());
         }
-        Err(why) =>
-        {
-            std::os::seraph::log!(critical: "IOMMU driver not back after the sleep: {}", why);
-            if lost == Iommu::Settled
-            {
-                registry.fail_iommu(&mut tables.caps.slot_bars, ipc_buf);
-            }
-            else
-            {
-                iommu.client().fail();
-            }
-            lost
-        }
+        self.iommu.end_serving(self.registry, self.ipc_buf);
+    }
+
+    fn kept(&self) -> bool
+    {
+        self.iommu.kept()
+    }
+
+    fn charge(&mut self) -> bool
+    {
+        self.iommu.charge()
+    }
+
+    fn start(&mut self) -> Option<Vec<(u64, u64)>>
+    {
+        self.iommu
+            .rebuild(
+                self.caps,
+                self.watch,
+                self.catalog,
+                self.registry,
+                self.ipc_buf,
+            )
+            .map(|replayed| replayed.failed)
+    }
+
+    fn withdraw(&mut self, badge: u64)
+    {
+        self.registry
+            .withdraw_unconfined(badge, &mut self.caps.slot_bars, self.ipc_buf);
+    }
+
+    fn fail_closed(&mut self, why: firmware::iommu_restart::Refusal)
+    {
+        std::os::seraph::log!(critical: "IOMMU driver not back after the sleep: {}", why);
+        self.registry
+            .fail_iommu(&mut self.caps.slot_bars, self.ipc_buf);
+    }
+
+    fn fail(&mut self, why: firmware::iommu_restart::Refusal)
+    {
+        std::os::seraph::log!(critical: "IOMMU driver not back after the sleep: {}", why);
+        self.iommu.client().fail();
     }
 }
 

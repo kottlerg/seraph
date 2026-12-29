@@ -230,8 +230,9 @@ services/svctest/
         │                      #   a child that replaced a page of its text among them
         ├── swap.rs            # memmgr evicts a child's cold chunks into its store under a
         │                      #   held `LOW` level and restores them: debugger reads and
-        │                      #   `MAKE_RESIDENT`; at `CRITICAL`, restores from the restore
-        │                      #   headroom and by direct reclaim; a no-evict region, logd's
+        │                      #   `MAKE_RESIDENT`; at `CRITICAL`, with oomd suspended, restores
+        │                      #   from the restore headroom and by direct reclaim; a no-evict
+        │                      #   region, logd's
         │                      #   reserve stack; all-RAM-accounted identity; each swap phase
         │                      #   ends with no run stranded, no page in no account past its start
         │                      #   and the charge below svctest's node back to its start, not

@@ -157,7 +157,10 @@ mod tests
     {
         let seeds = fuzz_inputs("devmgr-firmware", &["seeds"]);
         let any = |accepts: &dyn Fn(&[u8]) -> bool| seeds.iter().any(|s| accepts(s));
-        assert!(any(&|s| acpi::fadt_century_index(s).is_some()), "CENTURY");
+        assert!(
+            any(&|s| acpi::fadt_rtc_registers(s).is_some()),
+            "the RTC's registers"
+        );
         assert!(any(&|s| acpi::fadt_dsdt_phys(s).is_some()), "the DSDT");
         assert!(any(&|s| acpi::fadt_facs_phys(s).is_some()), "the FACS");
         assert!(any(&|s| acpi::fadt_sci_int(s).is_some()), "SCI_INT");
@@ -285,8 +288,8 @@ mod tests
 
         use crate::acpi::{
             FadtBlock, FixedRegister, IoApic, IoBlock, ResetRegister, SleepRegister,
-            SourceOverride, fadt_century_index, fadt_dsdt_phys, fadt_facs_phys, fadt_io_block,
-            fadt_reset_register, fadt_sci_int, fadt_sleep_register, madt_interrupt_controllers,
+            SourceOverride, fadt_dsdt_phys, fadt_facs_phys, fadt_io_block, fadt_reset_register,
+            fadt_rtc_registers, fadt_sci_int, fadt_sleep_register, madt_interrupt_controllers,
             madt_io_apics, madt_source_overrides, madt_well_formed, sci_gsi,
         };
         use crate::acpid::Space;
@@ -421,7 +424,7 @@ mod tests
         pub(super) fn fadts()
         {
             let q35 = seed("fadt-q35");
-            assert_eq!(fadt_century_index(&q35), Some(0x32));
+            assert_eq!(fadt_rtc_registers(&q35), Some([0, 0, 0x32]));
             assert_eq!(fadt_dsdt_phys(&q35), Some(0x7FFE_0040));
             assert_eq!(fadt_facs_phys(&q35), Some(0x7FFE_0000));
             assert_eq!(fadt_sci_int(&q35), Some(9));
@@ -482,7 +485,7 @@ mod tests
         pub(super) fn hardware_reduced_fadt()
         {
             let reduced = seed("fadt-hardware-reduced");
-            assert_eq!(fadt_century_index(&reduced), None);
+            assert_eq!(fadt_rtc_registers(&reduced), None);
             assert_eq!(fadt_dsdt_phys(&reduced), Some(0x8000_1000));
             assert_eq!(fadt_facs_phys(&reduced), None);
             assert_eq!(fadt_sci_int(&reduced), None);

@@ -404,7 +404,8 @@ wake source, the RTC's included. A device no firmware table describes, as the RT
 comes from the machine's platform description table ([driver-binding.md](driver-binding.md) §
 Platform Description Tables), whose interrupt entry carries the same mark. On fixed hardware the
 RTC's alarm reaches the wake logic without its line, so the mark is the FADT's: its flags say
-whether the alarm is the fixed RTC event and whether that event wakes the machine from S3. A machine
+whether the machine has the fixed hardware (`HW_REDUCED_ACPI` clear) and whether the alarm is its
+fixed RTC event (`FIX_RTC` clear), which by the specification wakes the machine from S3. A machine
 that describes its devices by a device tree alone states it with the `wakeup-source` property;
 Seraph takes no device but the PCI host bridge from a device tree today, so its wake sources come
 with its devices, whenever those are read, and by the same rule.

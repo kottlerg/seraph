@@ -61,11 +61,11 @@ responsibilities are:
   framebuffer driver the `boot-framebuffer` key, `cmos-rtc` `_HID` or `_CID`
   `PNP0B00`, `PNP0B01` or `PNP0B02`, `tpm` `_HID` `MSFT0101`,
   and `goldfish-rtc` the platform key `google,goldfish-rtc`. devmgr attaches
-  the FADT's `CENTURY` index to the record carrying `PNP0B00`, `PNP0B01`, or
-  `PNP0B02` as device info (`ipc::device_info_kind::RTC_CENTURY`, a one-byte
-  payload), which `cmos-rtc` reads with `QUERY_DEVICE_INFO`; with none it
-  takes the century 20. devmgr marks that record's line as one that wakes the
-  machine when the FADT's flags say that the RTC's alarm does
+  the FADT's `DAY_ALRM`, `MON_ALRM` and `CENTURY` indices to the record
+  carrying `PNP0B00`, `PNP0B01`, or `PNP0B02` as device info
+  (`ipc::device_info_kind::RTC_REGISTERS`, a three-byte payload), which
+  `cmos-rtc` reads with `QUERY_DEVICE_INFO` and judges. devmgr marks that
+  record's line as one that wakes the machine when the FADT's flags say that the RTC's alarm does
   ([docs/power-management.md](../../../docs/power-management.md#wake-sources)
   § Wake Sources). The IOMMU driver, matched against the IOMMU family
   record (below), takes the same resource list, with one unit round opening
@@ -243,7 +243,7 @@ responsibilities are:
   register layout (any that declares no VirtIO status reset), name catalog
   entries that carry no startup info;
   a platform record's badge names an entry too, the framebuffer's carrying its
-  geometry and the CMOS RTC's its century index. Once a driver's bootstrap is
+  geometry and the CMOS RTC's its register indices. Once a driver's bootstrap is
   served,
   devmgr binds two death observers on the driver to its driver death queues
   (§ Relationship to drivers): a counted death set (`shared/death-set`)

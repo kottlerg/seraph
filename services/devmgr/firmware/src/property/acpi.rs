@@ -138,9 +138,13 @@ pub(crate) fn fadt_holds(input: &[u8])
 {
     let fadt = Fadt(table(input, *b"FACP"));
     assert_eq!(
-        acpi::fadt_century_index(input),
-        fadt.u8(108).filter(|&index| index != 0),
-        "CENTURY judged against its byte"
+        acpi::fadt_rtc_registers(input),
+        fadt.u8(106)
+            .zip(fadt.u8(107))
+            .zip(fadt.u8(108))
+            .map(|((day, month), century)| [day, month, century])
+            .filter(|indices| indices.iter().any(|&index| index != 0)),
+        "the RTC's registers judged against their bytes"
     );
     assert_eq!(
         acpi::fadt_rtc_wakes(input),

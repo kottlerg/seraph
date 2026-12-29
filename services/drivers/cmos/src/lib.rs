@@ -40,19 +40,84 @@ pub const REG_STATUS_B: u8 = 0x0B;
 /// Status C register: the interrupts the clock holds. A read clears them all,
 /// and with them the interrupt line.
 pub const REG_STATUS_C: u8 = 0x0C;
-/// The century register an `ipc::device_info_kind::RTC_CENTURY` device-info
-/// payload names, from the reply's payload length `byte_len` and its first
-/// payload word `first_word`: the payload is one byte, the FADT `CENTURY`
-/// index, read through [`century_register`]. `None` for a payload of any
-/// other length.
-#[must_use]
-pub fn century_from_payload(byte_len: u64, first_word: u64) -> Option<u8>
+
+/// The registers of the clock that the platform names, by CMOS RAM index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Named
 {
-    if byte_len != 1
+    /// The century register, when there is one.
+    pub century: Option<u8>,
+    /// The alarm's date registers.
+    pub alarm_date: AlarmDate,
+}
+
+/// The registers that make a clock's alarm match a date beside a time of day.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlarmDate
+{
+    /// None: the alarm matches every day.
+    None,
+    /// One for the day of the month, and one for the month when there is one.
+    Of
     {
-        return None;
+        day: u8, month: Option<u8>
+    },
+    /// The clock may have one that the driver cannot write, so no alarm is
+    /// known to match.
+    Unreachable,
+}
+
+impl Named
+{
+    /// The registers of a clock of which the platform names none.
+    pub const NONE: Self = Self {
+        century: None,
+        alarm_date: AlarmDate::None,
+    };
+
+    /// The registers of a clock the platform's answer does not describe.
+    pub const UNKNOWN: Self = Self {
+        century: None,
+        alarm_date: AlarmDate::Unreachable,
+    };
+
+    /// The registers an `ipc::device_info_kind::RTC_REGISTERS` payload names,
+    /// from the reply's payload length `byte_len` and its first payload word
+    /// `first_word`: the FADT's `DAY_ALRM`, `MON_ALRM` and `CENTURY`
+    /// bytes. [`Named::UNKNOWN`] for a payload of any other length.
+    #[must_use]
+    pub fn from_payload(byte_len: u64, first_word: u64) -> Self
+    {
+        if byte_len != 3
+        {
+            return Self::UNKNOWN;
+        }
+        let [day, month, century, ..] = first_word.to_le_bytes();
+        Self {
+            century: century_register(u64::from(century)),
+            alarm_date: alarm_date(day, month, century),
+        }
     }
-    century_register(first_word & 0xFF)
+}
+
+/// The date registers of the alarm from the FADT's bytes: `DAY_ALRM`, 0 for
+/// none; `MON_ALRM`, which means something only beside it; and `CENTURY`. A
+/// register is written only when no other name is its index and it lies past
+/// the clock's own in the standard bank ([`century_register`]): from 0x0D,
+/// Status D, whose low six bits hold the alarm's day on PC chipsets, to 0x7F.
+fn alarm_date(day: u8, month: u8, century: u8) -> AlarmDate
+{
+    let written = |index: u8| (0x0D..=0x7F).contains(&index) && index != century;
+    match (day, month)
+    {
+        (0, _) => AlarmDate::None,
+        (_, 0) if written(day) => AlarmDate::Of { day, month: None },
+        (_, 1..) if written(day) && written(month) && day != month => AlarmDate::Of {
+            day,
+            month: Some(month),
+        },
+        _ => AlarmDate::Unreachable,
+    }
 }
 
 /// The CMOS RAM index of a century register the platform names in `index`
@@ -319,12 +384,24 @@ fn days_from_civil(y: u32, m: u32, d: u32) -> Option<u64>
 }
 
 /// Per-month max day count. Index 0 is unused; index 2 (February) is
-/// the non-leap value — leap years bump it before the check.
+/// the non-leap value.
 const DAYS_IN_MONTH: [u8; 13] = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
 fn is_leap(year: u32) -> bool
 {
     (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+/// The last day of month `month` of `year`; `None` for a month of 0 or past
+/// 12.
+fn last_day(year: u32, month: u32) -> Option<u32>
+{
+    if month == 2 && is_leap(year)
+    {
+        return Some(29);
+    }
+    let last = u32::from(*DAYS_IN_MONTH.get(usize::try_from(month).ok()?)?);
+    (last != 0).then_some(last)
 }
 
 /// Microseconds from the Unix epoch to calendar time `c`. `None` when a
@@ -334,15 +411,11 @@ fn is_leap(year: u32) -> bool
 #[must_use]
 pub fn epoch_us(c: Calendar) -> Option<u64>
 {
-    if c.month == 0 || c.month > 12 || c.day == 0 || c.year < 1970
+    if c.day == 0 || c.year < 1970
     {
         return None;
     }
-    let mut max_day = u32::from(*DAYS_IN_MONTH.get(usize::try_from(c.month).ok()?)?);
-    if c.month == 2 && is_leap(c.year)
-    {
-        max_day = 29;
-    }
+    let max_day = last_day(c.year, c.month)?;
     if c.day > max_day || c.hour >= 24 || c.min >= 60 || c.sec >= 60
     {
         return None;
@@ -366,7 +439,7 @@ pub const STATUS_B_INTERRUPTS: u8 = 0x70;
 /// Status C bit: the time matched the alarm.
 pub const STATUS_C_ALARM: u8 = 0x20;
 
-/// Seconds of a day, the period of the alarm: it holds a time of day.
+/// Seconds of a day.
 const DAY_SECS: u32 = 86_400;
 
 /// The BCD byte of `v`, at most 99.
@@ -376,27 +449,32 @@ const fn bin_to_bcd(v: u8) -> u8
     ((v / 10) << 4) | (v % 10)
 }
 
+/// The register value of `v`, at most 99, in the encoding Status B value
+/// `status_b` names.
+const fn field(v: u8, status_b: u8) -> u8
+{
+    if status_b & STATUS_B_BINARY != 0
+    {
+        v
+    }
+    else
+    {
+        bin_to_bcd(v)
+    }
+}
+
 /// The alarm registers' hour, minute and second for second `second` of a day,
 /// below [`DAY_SECS`], in the encoding Status B value `status_b` names;
 /// `None` past the day.
 fn encode(second: u32, status_b: u8) -> Option<[u8; 3]>
 {
-    let field = |v: u32| u8::try_from(v).ok();
+    let byte = |v: u32| u8::try_from(v).ok();
     let (hour, min, sec) = (
-        field(second / 3600).filter(|&hour| hour < 24)?,
-        field(second / 60 % 60)?,
-        field(second % 60)?,
+        byte(second / 3600).filter(|&hour| hour < 24)?,
+        byte(second / 60 % 60)?,
+        byte(second % 60)?,
     );
-    let conv = |v: u8| {
-        if status_b & STATUS_B_BINARY != 0
-        {
-            v
-        }
-        else
-        {
-            bin_to_bcd(v)
-        }
-    };
+    let conv = |v: u8| field(v, status_b);
     let hour = if status_b & STATUS_B_24H != 0
     {
         conv(hour)
@@ -413,22 +491,64 @@ fn encode(second: u32, status_b: u8) -> Option<[u8; 3]>
     Some([hour, conv(min), conv(sec)])
 }
 
-/// The clock's second of the day and its Status B value; `None` when it cannot
-/// be read or reads no time of day.
-fn second_of_day(regs: &mut impl CmosRegs) -> Option<(u32, u8)>
+/// The clock's time and its Status B value; `None` when it cannot be read. Its
+/// year is of [`FALLBACK_CENTURY`], whose leap years are the clock's own.
+fn now(regs: &mut impl CmosRegs) -> Option<(Calendar, u8)>
 {
     let (fields, status_b) = snapshot(regs, None)?;
-    let time = decode(fields, status_b);
+    Some((decode(fields, status_b), status_b))
+}
+
+/// The second of the day of `time`; `None` when it reads no time of day.
+fn second_of_day(time: &Calendar) -> Option<u32>
+{
     if time.hour >= 24 || time.min >= 60 || time.sec >= 60
     {
         return None;
     }
-    let second = time
-        .hour
+    time.hour
         .checked_mul(3600)?
         .checked_add(time.min.checked_mul(60)?)?
-        .checked_add(time.sec)?;
-    Some((second, status_b))
+        .checked_add(time.sec)
+}
+
+/// The day and month `days` days, at most a year, after `time`; `None` when
+/// it reads no date.
+fn date_after(time: &Calendar, days: u32) -> Option<(u8, u8)>
+{
+    let (mut year, mut month, mut day) = (time.year, time.month, time.day);
+    if day == 0 || day > last_day(year, month)?
+    {
+        return None;
+    }
+    for _ in 0..days
+    {
+        day = day.checked_add(1)?;
+        if day > last_day(year, month)?
+        {
+            day = 1;
+            month = month.checked_add(1)?;
+        }
+        if month > 12
+        {
+            month = 1;
+            year = year.checked_add(1)?;
+        }
+    }
+    Some((u8::try_from(day).ok()?, u8::try_from(month).ok()?))
+}
+
+/// Seconds from `start` to `then`, two readings of the clock: by their dates
+/// for an alarm that has one, else within a day.
+fn elapsed(alarm_date: AlarmDate, start: &Calendar, then: &Calendar) -> Option<u32>
+{
+    if let AlarmDate::Of { .. } = alarm_date
+    {
+        let us = epoch_us(*then)?.checked_sub(epoch_us(*start)?)?;
+        return u32::try_from(us / 1_000_000).ok();
+    }
+    let ahead = second_of_day(then)?.checked_add(DAY_SECS)?;
+    Some(ahead.checked_sub(second_of_day(start)?)? % DAY_SECS)
 }
 
 /// Turn off every interrupt of the clock and clear those it holds. Returns
@@ -440,29 +560,57 @@ pub fn quiet(regs: &mut impl CmosWrite) -> bool
     regs.read(REG_STATUS_C) & STATUS_C_ALARM != 0
 }
 
+/// Seconds within which each match of the alarm is the only one: a day, or with
+/// a day of the month the shortest month, or with a month too the shortest
+/// year. `None` for an alarm that is not known to match.
+const fn reach(alarm_date: AlarmDate) -> Option<u32>
+{
+    match alarm_date
+    {
+        AlarmDate::None => Some(DAY_SECS),
+        AlarmDate::Of { month: None, .. } => Some(28 * DAY_SECS),
+        AlarmDate::Of { month: Some(_), .. } => Some(365 * DAY_SECS),
+        AlarmDate::Unreachable => None,
+    }
+}
+
 /// Set the alarm of a [`quiet`] clock `delay_ms` milliseconds from now, or up
 /// to 2 s later, and let it raise the interrupt. The clock counts whole
 /// seconds, so the alarm is the delay rounded up and the rest of the second
-/// under way.
+/// under way. Each register `alarm_date` names gets the date the delay ends on,
+/// so a date something else left there does not hold the alarm back.
 ///
 /// Returns whether the alarm is set. It is not when the clock cannot be read,
-/// when the delay does not fit the day the alarm can tell apart (from 23 h 59
-/// min 58 s up), or when the time passed before it was set. The interrupt may
-/// then be on: [`quiet`] turns it off.
-pub fn arm(regs: &mut impl CmosWrite, delay_ms: u64) -> bool
+/// or reads no date for an alarm that has one; when the alarm may have a date
+/// the driver cannot write; when the delay is not at least 2 s short of the
+/// [`reach`]; or when the time passed before it was set. The interrupt may then
+/// be on: [`quiet`] turns it off.
+pub fn arm(regs: &mut impl CmosWrite, alarm_date: AlarmDate, delay_ms: u64) -> bool
 {
-    try_arm(regs, delay_ms).is_some()
+    try_arm(regs, alarm_date, delay_ms).is_some()
 }
 
 /// [`arm`]; `None` when the alarm is not set.
-fn try_arm(regs: &mut impl CmosWrite, delay_ms: u64) -> Option<()>
+fn try_arm(regs: &mut impl CmosWrite, alarm_date: AlarmDate, delay_ms: u64) -> Option<()>
 {
-    let (now, status_b) = second_of_day(regs)?;
+    let reach = reach(alarm_date)?;
+    let (start, status_b) = now(regs)?;
     let ahead = u32::try_from(delay_ms.div_ceil(1000))
         .ok()?
         .checked_add(1)
-        .filter(|&ahead| ahead < DAY_SECS)?;
-    let [hour, min, sec] = encode(now.checked_add(ahead)? % DAY_SECS, status_b)?;
+        .filter(|&ahead| ahead < reach)?;
+    let end = second_of_day(&start)?.checked_add(ahead)?;
+    let [hour, min, sec] = encode(end % DAY_SECS, status_b)?;
+    if let AlarmDate::Of { day, month } = alarm_date
+    {
+        let (on_day, in_month) = date_after(&start, end / DAY_SECS)?;
+        // Of Status D only the date's bits are written; the others are fixed.
+        regs.write(day, field(on_day, status_b));
+        if let Some(month) = month
+        {
+            regs.write(month, field(in_month, status_b));
+        }
+    }
     regs.write(REG_ALARM_HOURS, hour);
     regs.write(REG_ALARM_MINUTES, min);
     regs.write(REG_ALARM_SECONDS, sec);
@@ -472,9 +620,8 @@ fn try_arm(regs: &mut impl CmosWrite, delay_ms: u64) -> Option<()>
         REG_STATUS_B,
         (status_b & !STATUS_B_INTERRUPTS) | STATUS_B_ALARM,
     );
-    // A thread held up here can find its alarm a day away.
-    let (then, _) = second_of_day(regs)?;
-    let passed = then.checked_add(DAY_SECS)?.checked_sub(now)? % DAY_SECS;
+    // A thread held up here can find its alarm passed.
+    let passed = elapsed(alarm_date, &start, &now(regs)?.0)?;
     (passed < ahead).then_some(())
 }
 
@@ -487,7 +634,7 @@ mod tests
     /// after each write of Status B, and that matches the alarm as it moves.
     struct AlarmCmos
     {
-        regs: [u8; 0x10],
+        regs: [u8; 0x80],
         step: u32,
     }
 
@@ -496,7 +643,7 @@ mod tests
         fn new(second: u32, status_b: u8, step: u32) -> Self
         {
             let mut cmos = Self {
-                regs: [0; 0x10],
+                regs: [0; 0x80],
                 step,
             };
             cmos.regs[usize::from(REG_STATUS_B)] = status_b;
@@ -516,7 +663,7 @@ mod tests
 
         fn second(&mut self) -> u32
         {
-            second_of_day(self).unwrap().0
+            second_of_day(&now(self).unwrap().0).unwrap()
         }
 
         /// Move the clock on second by second; the seconds after which the
@@ -595,7 +742,7 @@ mod tests
                 for (delay_ms, rings) in [(1, 2), (1000, 2), (1001, 3), (3_600_000, 3601)]
                 {
                     let mut cmos = AlarmCmos::new(now, status_b, 0);
-                    assert!(arm(&mut cmos, delay_ms));
+                    assert!(arm(&mut cmos, AlarmDate::None, delay_ms));
                     assert_eq!(
                         cmos.run(4000),
                         Some(rings),
@@ -604,6 +751,101 @@ mod tests
                 }
             }
         }
+    }
+
+    const DAY_MONTH: AlarmDate = AlarmDate::Of {
+        day: 0x0D,
+        month: Some(0x7E),
+    };
+
+    /// A clock at `second` of the date `(year, month, day)`, whose alarm
+    /// holds the 39th of month 39.
+    fn dated(date: (u8, u8, u8), second: u32, status_b: u8, step: u32) -> AlarmCmos
+    {
+        let mut cmos = AlarmCmos::new(second, status_b, step);
+        for (reg, v) in [
+            (REG_YEAR, date.0),
+            (REG_MONTH, date.1),
+            (REG_DAY, date.2),
+            (0x0D, 39),
+            (0x7E, 39),
+        ]
+        {
+            cmos.regs[usize::from(reg)] = field(v, status_b);
+        }
+        cmos
+    }
+
+    // Defect caught: a date the firmware left in the alarm, which then rings on
+    // another day than the one the delay ends on.
+    #[test]
+    fn an_alarm_s_date_is_the_one_its_delay_ends_on()
+    {
+        const LAST: u32 = DAY_SECS - 1;
+        const DAY_MS: u64 = 86_400_000;
+        for status_b in MODES
+        {
+            for (from, second, delay_ms, want) in [
+                ((26, 6, 14), 0, 1000, (14, 6)),
+                ((26, 6, 14), LAST, 1000, (15, 6)),
+                ((26, 6, 30), LAST, 1000, (1, 7)),
+                ((26, 12, 31), LAST, 1000, (1, 1)),
+                ((27, 2, 28), LAST, 1000, (1, 3)),
+                ((28, 2, 28), LAST, 1000, (29, 2)),
+                ((26, 12, 1), 0, 40 * DAY_MS, (10, 1)),
+                ((26, 6, 14), 0, 364 * DAY_MS, (13, 6)),
+            ]
+            {
+                let mut cmos = dated(from, second, status_b, 0);
+                assert!(arm(&mut cmos, DAY_MONTH, delay_ms));
+                assert_eq!(
+                    (cmos.read(0x0D), cmos.read(0x7E)),
+                    (field(want.0, status_b), field(want.1, status_b)),
+                    "status_b={status_b:#x} {from:?} {second} {delay_ms}"
+                );
+            }
+        }
+    }
+
+    // Defect caught: a delay whose end the named registers cannot tell from an
+    // earlier match.
+    #[test]
+    fn a_delay_past_the_alarm_s_reach_is_refused()
+    {
+        let day = AlarmDate::Of {
+            day: 0x0D,
+            month: None,
+        };
+        for (alarm_date, days) in [(AlarmDate::None, 1), (day, 28), (DAY_MONTH, 365)]
+        {
+            let last = (days * u64::from(DAY_SECS) - 2) * 1000;
+            for (delay_ms, set) in [(last, true), (last + 1, false), (u64::MAX, false)]
+            {
+                let mut cmos = dated((26, 6, 14), 5, STATUS_B_24H, 0);
+                assert_eq!(
+                    arm(&mut cmos, alarm_date, delay_ms),
+                    set,
+                    "{days} {delay_ms}"
+                );
+            }
+        }
+    }
+
+    // Defect caught: an alarm reported as set whose date is not known to come.
+    #[test]
+    fn an_alarm_whose_date_cannot_be_set_is_refused()
+    {
+        let mut cmos = AlarmCmos::new(0, STATUS_B_24H, 0);
+        assert!(!arm(&mut cmos, AlarmDate::Unreachable, 1000));
+        // The clock reads day 0 of month 0, which only a date needs.
+        assert!(!arm(&mut cmos, DAY_MONTH, 1000));
+        assert!(arm(&mut cmos, AlarmDate::None, 1000));
+        // The time passes while the alarm is set.
+        assert!(!arm(
+            &mut dated((26, 6, 14), 0, STATUS_B_24H, 5),
+            DAY_MONTH,
+            1000
+        ));
     }
 
     #[test]
@@ -635,7 +877,7 @@ mod tests
         ]
         {
             let mut cmos = AlarmCmos::new(100, STATUS_B_24H, 0);
-            assert_eq!(arm(&mut cmos, delay_ms), set, "{delay_ms}");
+            assert_eq!(arm(&mut cmos, AlarmDate::None, delay_ms), set, "{delay_ms}");
         }
     }
 
@@ -647,7 +889,7 @@ mod tests
         for (step, set) in [(0, true), (1, true), (2, false), (60, false)]
         {
             let mut cmos = AlarmCmos::new(DAY_SECS - 1, STATUS_B_24H, step);
-            assert_eq!(arm(&mut cmos, 1000), set, "{step}");
+            assert_eq!(arm(&mut cmos, AlarmDate::None, 1000), set, "{step}");
         }
     }
 
@@ -656,7 +898,7 @@ mod tests
     {
         let mut cmos = AlarmCmos::new(0, STATUS_B_24H, 0);
         cmos.regs[usize::from(REG_MINUTES)] = 0x60;
-        assert!(!arm(&mut cmos, 1000));
+        assert!(!arm(&mut cmos, AlarmDate::None, 1000));
         assert_eq!(cmos.regs[usize::from(REG_STATUS_B)], STATUS_B_24H);
     }
 
@@ -765,18 +1007,43 @@ mod tests
         }
     }
 
+    // Defect caught: an alarm's date written over the clock's registers or the
+    // century, or one the driver cannot write taken for none.
     #[test]
-    fn century_payload_is_one_byte_read_through_the_register_bounds()
+    fn a_payload_names_registers_within_their_bounds()
     {
-        // The payload byte is the low byte of the first payload word.
-        assert_eq!(century_from_payload(1, 0x32), Some(0x32));
-        assert_eq!(century_from_payload(1, 0xFFFF_FF32), Some(0x32));
-        // A register the driver cannot read, or none.
-        assert_eq!(century_from_payload(1, 0x80), None);
-        assert_eq!(century_from_payload(1, 0), None);
-        // A payload of any other length.
-        assert_eq!(century_from_payload(0, 0x32), None);
-        assert_eq!(century_from_payload(2, 0x32), None);
+        let of = |day, month, century| Named {
+            century,
+            alarm_date: AlarmDate::Of { day, month },
+        };
+        // The bytes in the payload's order, from the low one.
+        for (word, want) in [
+            (0xFFFF_FFFF_FF32_7E0D, of(0x0D, Some(0x7E), Some(0x32))),
+            (0x00_000D, of(0x0D, None, None)),
+            // A century the driver cannot read is none.
+            (0x80_007F, of(0x7F, None, None)),
+            (0, Named::NONE),
+            // A month without a day names nothing.
+            (0x00_7E00, Named::NONE),
+        ]
+        {
+            assert_eq!(Named::from_payload(3, word), want, "{word:#x}");
+        }
+        // The clock's registers, past the bank, and one index named twice.
+        for word in [
+            0x01, 0x0C, 0x80, 0xFF, 0x0C0D, 0x800D, 0x0D0D, 0x32_0032, 0x32_320D,
+        ]
+        {
+            assert_eq!(
+                Named::from_payload(3, word).alarm_date,
+                AlarmDate::Unreachable,
+                "{word:#x}"
+            );
+        }
+        for byte_len in [0, 1, 2, 4]
+        {
+            assert_eq!(Named::from_payload(byte_len, 0x32_7E0D), Named::UNKNOWN);
+        }
     }
 
     #[test]

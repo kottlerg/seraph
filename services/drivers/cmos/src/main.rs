@@ -9,9 +9,9 @@
 //! `PNP0B00`, `PNP0B01` or `PNP0B02`, it receives the resource list
 //! (`driver_binding::resources`): an `IoPort` cap on the range the device's `_CRS` names, which holds the CMOS
 //! index/data ports `0x70`–`0x71`, a RECV cap on the driver's service
-//! endpoint, and its devmgr query cap. It reads the century register's
-//! index, which devmgr attaches to the record from the FADT `CENTURY` field,
-//! with `QUERY_DEVICE_INFO`. Once its ports are bound it reports ready
+//! endpoint, and its devmgr query cap. It reads the indices of
+//! the century register and the alarm's date registers, which devmgr attaches
+//! to the record from the FADT, with `QUERY_DEVICE_INFO`. Once its ports are bound it reports ready
 //! (`devmgr_labels::DRIVER_READY`) on the query cap, immediately before its
 //! service loop: devmgr serves the driver's endpoint only after that report.
 //! Implements the one-label RTC driver contract
@@ -21,7 +21,7 @@
 //! It is kept through a system sleep. At devmgr's `SUSPEND` it leaves the clock
 //! raising no interrupt but the alarm it sets for a timed wake.
 
-use cmos_rtc::{Calendar, CmosRegs, CmosWrite, epoch_us};
+use cmos_rtc::{Calendar, CmosRegs, CmosWrite, Named, epoch_us};
 use driver_binding::resources::{self, PlatformDelivery, Resource};
 use driver_power::alarm::{Alarm, AlarmClock, WakeLine};
 use driver_power::{Control, Failed, Gate, Power};
@@ -44,7 +44,7 @@ const CMOS_DATA: u16 = 0x71;
 // What devmgr binds this driver to and how it starts it
 // (docs/driver-binding.md § Driver Declarations): every ACPI identifier of a
 // CMOS-compatible RTC, as `_HID` or `_CID`, the set devmgr attaches the
-// FADT's century index to.
+// FADT's register indices to.
 driver_binding::driver_declaration!(driver_binding::decl::Declaration {
     name: "cmos-rtc",
     class: Some("rtc"),
@@ -90,28 +90,33 @@ fn bootstrap(creator_endpoint: u64, ipc_buf: *mut u64) -> Option<(u64, PlatformD
     covers.then_some((cap, device))
 }
 
-/// The CMOS RAM index of the century register, from the FADT `CENTURY`
-/// field devmgr attaches to the RTC's record as device info
-/// (`QUERY_DEVICE_INFO`, `ipc::device_info_kind::RTC_CENTURY`); `None` when
-/// the record carries none, or names a register the driver cannot read
-/// ([`cmos_rtc::century_from_payload`]).
-fn query_century(devmgr_ep: u64, ipc_buf: *mut u64) -> Option<u8>
+/// The clock's registers that the FADT names, which devmgr attaches to the
+/// RTC's record as device info (`QUERY_DEVICE_INFO`,
+/// `ipc::device_info_kind::RTC_REGISTERS`): none when the record carries no
+/// info, and [`Named::UNKNOWN`] when the answer cannot be read.
+fn query_registers(devmgr_ep: u64, ipc_buf: *mut u64) -> Named
 {
     let request = IpcMessage::new(devmgr_labels::QUERY_DEVICE_INFO);
     // SAFETY: ipc_buf is the registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call(devmgr_ep, &request, ipc_buf) }.ok()?;
+    let Ok(reply) = (unsafe { ipc::ipc_call(devmgr_ep, &request, ipc_buf) })
+    else
+    {
+        return Named::UNKNOWN;
+    };
     if reply.label != 0
     {
-        return None;
+        return Named::NONE;
     }
-    let words = reply.words();
-    let (&[kind, version, byte_len, first], _) = words.split_first_chunk::<4>()?;
-    if kind != u64::from(ipc::device_info_kind::RTC_CENTURY)
-        || version != u64::from(ipc::device_info_kind::RTC_CENTURY_VERSION)
+    match reply.words().split_first_chunk::<4>()
     {
-        return None;
+        Some((&[kind, version, byte_len, first], _))
+            if kind == u64::from(ipc::device_info_kind::RTC_REGISTERS)
+                && version == u64::from(ipc::device_info_kind::RTC_REGISTERS_VERSION) =>
+        {
+            Named::from_payload(byte_len, first)
+        }
+        _ => Named::UNKNOWN,
     }
-    cmos_rtc::century_from_payload(byte_len, first)
 }
 
 // ── Port I/O ───────────────────────────────────────────────────────────────
@@ -149,8 +154,8 @@ unsafe fn inb(port: u16) -> u8
 /// in `main`, the control thread in [`Sleep`].
 struct Clock
 {
-    /// The century register's index, when the platform names one.
-    century: Option<u8>,
+    /// The registers the platform names.
+    named: Named,
 }
 
 impl CmosRegs for Clock
@@ -184,7 +189,7 @@ impl AlarmClock for Clock
 
     fn arm(&mut self, delay_ms: u64) -> bool
     {
-        cmos_rtc::arm(self, delay_ms)
+        cmos_rtc::arm(self, self.named.alarm_date, delay_ms)
     }
 }
 
@@ -268,7 +273,7 @@ impl Power<Clock> for Sleep
 /// update-in-progress bit included); the caller replies `READ_FAILED`.
 fn snapshot_cmos(clock: &mut Clock) -> Option<Calendar>
 {
-    let century_reg = clock.century;
+    let century_reg = clock.named.century;
     let (fields, status_b) = cmos_rtc::snapshot(clock, century_reg)?;
     Some(cmos_rtc::decode(fields, status_b))
 }
@@ -342,8 +347,8 @@ fn main() -> !
         syscall::thread_exit();
     }
 
-    let century = query_century(device.endpoints.devmgr_query, ipc_buf);
-    let clock = Arc::new(Gate::new(Clock { century }));
+    let named = query_registers(device.endpoints.devmgr_query, ipc_buf);
+    let clock = Arc::new(Gate::new(Clock { named }));
     let sleep = Sleep {
         alarm: Alarm::new(WakeLine::bind(device.wired)),
         unbound: Some(ioport_cap),

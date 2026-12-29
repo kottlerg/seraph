@@ -43,11 +43,17 @@ index/data ports (the ACPI `_CRS` of `PNP0B00`, `0x70` for 8 ports on QEMU q35),
 round the service-endpoint RECV and the driver's devmgr query cap, a SEND badged with its device
 badge on the private endpoint of its devmgr spawn batch.
 
-The CMOS RAM index of the century register comes from the FADT's `CENTURY` field, which devmgr
-attaches to the record as device info (`ipc::device_info_kind::RTC_CENTURY`, a one-byte
-payload). The driver reads it with `QUERY_DEVICE_INFO` on the query cap, and with none takes
-the century 20. It uses only an index from `0x0E` to `0x7F`: lower ones are the clock and
-status registers, and higher ones lie past the bank its ports reach.
+The CMOS RAM indices of three registers come from the FADT: `DAY_ALRM` and `MON_ALRM`, the alarm's
+day of the month and month, and `CENTURY`. devmgr attaches the three bytes, each 0 for none, to the
+record as device info (`ipc::device_info_kind::RTC_REGISTERS`), which the driver reads with
+`QUERY_DEVICE_INFO` on the query cap.
+
+* **`CENTURY`** is used from `0x0E` to `0x7F`: lower ones are the clock and status registers, and
+  higher ones lie past the bank its ports reach. With none the driver takes the century 20.
+* **`DAY_ALRM` and `MON_ALRM`** are written from `0x0D`, Status D, whose low six bits hold the
+  alarm's day on PC chipsets, to `0x7F`, and only when no two of the three are equal. A month
+  without a day means nothing and is ignored. When the FADT names one the driver may not write, or
+  the answer cannot be read, the alarm may wait for a date nobody set, so the driver sets none.
 
 The driver binds the `IoPort` cap to its main thread via
 `syscall::ioport_bind` and uses `in`/`out` to drive the CMOS access
@@ -98,10 +104,12 @@ itself when it starts:
   request carries a delay. From there to the `RESUME` it acknowledges nothing, so an alarm that
   passes before the machine sleeps leaves the line owing an acknowledgement.
 * **The alarm** is the time of day at the delay, rounded up to a second, and one second for the
-  second under way: it passes up to 2 s late and never early. It holds a time of day and no date,
-  so a delay of more than 23 h 59 min 58 s sets none, and neither does a clock that cannot be
-  read. The answer says whether it was set; whether its line can wake the machine is devmgr's to
-  add, from the record's mark
+  second under way: it passes up to 2 s late and never early. A clock with date registers (§
+  Endpoint) gets the date the delay ends on too, so a date the firmware left there does not hold the
+  alarm back. A delay reaches to 2 s short of a day, of 28 days with a day of the month, and of 365
+  days with a month too, past which an earlier match could come first; a longer one sets no alarm,
+  and neither does a clock that cannot be read. The answer says whether it was set; whether its line
+  can wake the machine is devmgr's to add, from the record's mark
   ([docs/power-management.md](../../../docs/power-management.md#wake-sources) § Wake Sources).
 * **`RESUME`** turns the alarm off, clears what the clock holds, and logs whether the alarm had
   passed and the line had delivered an interrupt. The time needs nothing: the clock's battery keeps

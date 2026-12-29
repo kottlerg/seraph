@@ -36,8 +36,8 @@ use crate::{bind, caps, decls, tables};
 /// for the boot when the table is never read.
 const TABLE_READINGS: u32 = 3;
 
-/// The ACPI identifiers of the CMOS-compatible RTC, whose century register's
-/// CMOS RAM index the FADT's `CENTURY` field names (ACPI 6.x section 5.2.9).
+/// The ACPI identifiers of the CMOS-compatible RTC, some of whose registers the
+/// FADT names by CMOS RAM index (ACPI 6.x section 5.2.9).
 const CMOS_RTC_IDS: [&[u8]; 3] = [b"PNP0B00", b"PNP0B01", b"PNP0B02"];
 
 /// Enumerate the platform device records. `tables_found` are the platform
@@ -185,16 +185,16 @@ fn add_namespace_device(device: &aml::AmlDevice<'_>, records: &mut PlatformRecor
 }
 
 /// Give every record that carries a CMOS RTC identifier what the FADT says of
-/// the RTC: its `CENTURY` index as device info, the register the driver reads
-/// the century from, and a wake mark on its line when its alarm wakes the
+/// the RTC: the indices of its alarm date and century registers as device info,
+/// and a wake mark on its line when its alarm wakes the
 /// machine through the fixed RTC event, which no `_CRS` says.
 fn describe_cmos(caps: &caps::DevmgrCaps, records: &mut PlatformRecords)
 {
-    let Some((index, wakes)) =
+    let Some((registers, wakes)) =
         tables::locate_table_by_sig(&caps.firmware, *b"FACP").and_then(|fadt| {
             tables::with_acpi_table(&caps.firmware, fadt, |table| {
                 Some((
-                    firmware::acpi::fadt_century_index(table),
+                    firmware::acpi::fadt_rtc_registers(table),
                     firmware::acpi::fadt_rtc_wakes(table),
                 ))
             })
@@ -203,11 +203,11 @@ fn describe_cmos(caps: &caps::DevmgrCaps, records: &mut PlatformRecords)
     {
         return;
     };
-    let info = index.and_then(|i| {
+    let info = registers.and_then(|indices| {
         DeviceInfo::new(
-            ipc::device_info_kind::RTC_CENTURY,
-            ipc::device_info_kind::RTC_CENTURY_VERSION,
-            &[i],
+            ipc::device_info_kind::RTC_REGISTERS,
+            ipc::device_info_kind::RTC_REGISTERS_VERSION,
+            &indices,
         )
     });
     for i in 0..records.records().len()

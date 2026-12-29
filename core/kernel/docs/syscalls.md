@@ -1395,7 +1395,9 @@ and split as before. A delete or a move of it leaves what is still below it aliv
 wants the subtree gone repeats the revoke until it returns 0 before it deletes the target.
 
 Revoking a capability with the Receive right on an endpoint that a receive was made through ends the
-receives waiting on that endpoint, as `SYS_CAP_DELETE` describes, before the call returns.
+receives waiting on that endpoint, as `SYS_CAP_DELETE` describes, before the call returns. When the
+call returns 0, that holds of every descendant, whichever call or thread ended it: no receive made
+through one takes a call. A thread whose receive another CPU ended can return just after.
 
 **Errors:** `InvalidCapability` (also: the target was deleted, moved or revoked through an ancestor
 between two calls); `InvalidState` (a corrupted derivation link was found — the revoke is incomplete

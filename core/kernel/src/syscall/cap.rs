@@ -1181,16 +1181,14 @@ pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
 
     // As a sent capability's: how long a last release takes is the choice of
     // whoever filled the object, so an object of such a size is the reaper's.
-    // The receives on an endpoint are ended once for a run of capabilities on
-    // it.
-    let mut drains = crate::cap::freed_ref::DrainRun::default();
-    for freed in batch.freed()
-    {
-        // SAFETY: the freed slot's reference, which the batch collected;
-        // syscall context with no lock held.
-        unsafe { unfinished::release_counted(&own, drains.owed(freed)) };
-    }
+    // SAFETY: the freed slots' references, which the batch collected; syscall
+    // context with no lock held.
+    unsafe { unfinished::release_batch(&batch, &own) };
     drop(own);
+    // How many threads wait on an endpoint is its holders' choice, which no
+    // revoke or delete on another CPU waits for.
+    // SAFETY: as above, the batch as it was, its count gone.
+    unsafe { unfinished::wake_batch(&batch) };
 
     match turn
     {

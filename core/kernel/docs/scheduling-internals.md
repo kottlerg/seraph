@@ -171,9 +171,9 @@ skipping levels, risks deadlock.
    TCBs' `sched_lock`s at once — `schedule()`'s outgoing-then-incoming flip releases
    `current.sched_lock` before acquiring `next.sched_lock`.
 
-5. **`enqueue_and_wake` / `enqueue_ready_thread` acquire `(*tcb).sched_lock` then the target
-   CPU's scheduler.lock.** They MAY be called WITH the source IPC lock still held OR after releasing
-   it, because `source → (*tcb).sched_lock → run-queue lock` is exactly the hierarchy — there is no
+5. **`enqueue_and_wake` / `enqueue_ready_thread` acquire `(*tcb).sched_lock` then the target CPU's
+   scheduler.lock.** They MAY be called WITH the source IPC lock still held OR after releasing it,
+   because `source → (*tcb).sched_lock → run-queue lock` is exactly the hierarchy — there is no
    `source.lock → scheduler.lock` edge to violate. The wake-one wakers (`notification_send`,
    `event_queue_post`, `waitset_notify`, and `endpoint_call`'s server-wake branch) dequeue the head
    waiter, deposit the payload and set `wake_in_flight` under the source lock, RELEASE the source
@@ -220,19 +220,19 @@ skipping levels, risks deadlock.
    reference to park through, and an endpoint with no Receive-right capability left refuses a call
    or a receive under `ep.lock`), so the queues only shrink and the drain ends, at the source's
    destruction or its last receiver's release. The interrupt drain, which runs while receivers can
-   still join, visits each CPU's slot once and stops at the first queued receiver of its own round
-   or a later one ([ipc-internals.md](ipc-internals.md) § Wait Queues), so what joins meanwhile does
-   not prolong it. `enqueue_and_wake` dispatches its wakeup IPI only after BOTH the run-queue lock
-   and `(*tcb).sched_lock` are released (never IPI under `sched_lock`). `pull_unpinned_ready` and
-   the softlockup watchdog's per-CPU snapshot (`watchdog_snapshot_cpu`) are the two sites that take
-   `(*tcb).sched_lock` via `try_lock_raw` while already holding a run-queue lock — the inverse of
-   the canonical order; the `try` backs off on contention (a canonical holder makes it fail), so
-   both are deadlock-free. For the pull, the source CPU's run-queue lock pins the candidate so the
-   pointer cannot be freed under it; for the snapshot, the CPU's lock pins its `current` (§
-   Cross-CPU TCB Ownership, step 8). The pull's two run-queue locks are themselves `try_lock_raw`
-   (ascending order retained): a pull or a push runs from a CPU's tick with interrupts disabled, and
-   blocking there lets several CPUs queue on one CPU's lock — the FIFO ticket convoy that
-   livelocked the guest system-wide under vCPU oversubscription (#375).
+   still join, visits each CPU's slot once and then stops at the first queued receiver of the round
+   it read after that or a later one ([ipc-internals.md](ipc-internals.md) § Wait Queues), so what
+   joins meanwhile does not prolong it. `enqueue_and_wake` dispatches its wakeup IPI only after BOTH
+   the run-queue lock and `(*tcb).sched_lock` are released (never IPI under `sched_lock`).
+   `pull_unpinned_ready` and the softlockup watchdog's per-CPU snapshot (`watchdog_snapshot_cpu`)
+   are the two sites that take `(*tcb).sched_lock` via `try_lock_raw` while already holding a
+   run-queue lock — the inverse of the canonical order; the `try` backs off on contention (a
+   canonical holder makes it fail), so both are deadlock-free. For the pull, the source CPU's
+   run-queue lock pins the candidate so the pointer cannot be freed under it; for the snapshot, the
+   CPU's lock pins its `current` (§ Cross-CPU TCB Ownership, step 8). The pull's two run-queue locks
+   are themselves `try_lock_raw` (ascending order retained): a pull or a push runs from a CPU's tick
+   with interrupts disabled, and blocking there lets several CPUs queue on one CPU's lock — the FIFO
+   ticket convoy that livelocked the guest system-wide under vCPU oversubscription (#375).
 
 6. **Derivation tree lock is ordered after IPC object locks.** `SYS_CAP_REVOKE` MUST NOT acquire IPC
    object locks while holding the derivation tree write lock — see

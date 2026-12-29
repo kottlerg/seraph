@@ -50,7 +50,8 @@ pub struct EndpointState
     wait_set_member_idx: u16,
 
     /// The round of the interrupt drains, raised by each under `lock`; a
-    /// receiver joining `recv` is recorded with the round it finds.
+    /// receiver joining `recv` is recorded with the round it finds, and the
+    /// receive of a queued receiver of an earlier round has ended.
     recv_round: u32,
 }
 ```
@@ -62,9 +63,9 @@ reported by `SYS_SYSTEM_INFO` as `EndpointRetypeBytes`: the 128-byte bin up to 1
 512-byte bin up to 1728, and whole pages above. `repr(C)` fixes the state's order, which
 `ipc/endpoint.rs` asserts: the fields a call or a receive touches (`lock`, `send`, `send_nonempty`,
 `receivers`, and the receive queue) take bytes 32 to 63 of the slot's first 64-byte cache line, and
-the wait-set pair, which a call reads only when it queues, and `recv_round`, which a receive reads
-only when it queues, end the state at byte 79. Every CPU's hint is at byte 80 or later, outside that
-line. `SYS_CAP_CREATE` zeroes the hints.
+the wait-set pair, which a call reads only when it queues, and `recv_round`, which a call reads only
+when a receiver is queued and a receive only when it queues, end the state at byte 79. Every CPU's
+hint is at byte 80 or later, outside that line. `SYS_CAP_CREATE` zeroes the hints.
 
 `receivers` is raised when a slot with the Receive right on the endpoint is filled and lowered when
 one is freed or buried or its dying CSpace releases it (`note_receiver_filled` and
@@ -98,17 +99,17 @@ endpoint's receivers (below).
 **Receiver order.** Callers on an endpoint's send queue are bound in arrival order. A call from a
 CPU that queues no thread but its idle thread first claims the receiver its own CPU's table holds
 for the endpoint, without the endpoint's lock. Any other call, and one that finds no such receiver,
-takes the lock, then the longest-waiting queued receiver, else a receiver published in a CPU's
-table, scanning the CPUs in index order; on a machine of more than one NUMA node the CPUs of the
-caller's node are scanned first, in index order, then every other CPU, so a call goes to a receiver
-on its own node whenever one is published there (`RecvQueue::claim_parked_near`). Each CPU is
-scanned once either way, and on one node the locked path adds only the test of the node count. A
-call that finds no receiver queues as a sender, and the receiver that binds it is whichever comes
-to the endpoint first, of any node. A CPU's table holds at most one receiver of an endpoint,
-the first to park on it from that CPU; a later receiver of the endpoint parking from the same CPU
-joins the queue. The occupancy condition is the one under which the synchronous wake rule runs an
-RT receiver on the caller's CPU, a fair one being passed there whatever the CPU queues
-(scheduling-internals.md
+takes the lock, then the longest-waiting queued receiver (the newest, while the front of the queue
+holds receivers whose receives an interrupt drain has ended, below), else a receiver published in a
+CPU's table, scanning the CPUs in index order; on a machine of more than one NUMA node the CPUs of
+the caller's node are scanned first, in index order, then every other CPU, so a call goes to a
+receiver on its own node whenever one is published there (`RecvQueue::claim_parked_near`). Each CPU
+is scanned once either way, and on one node the locked path adds only the test of the node count. A
+call that finds no receiver queues as a sender, and the receiver that binds it is whichever comes to
+the endpoint first, of any node. A CPU's table holds at most one receiver of an endpoint, the first
+to park on it from that CPU; a later receiver of the endpoint parking from the same CPU joins the
+queue. The occupancy condition is the one under which the synchronous wake rule runs an RT receiver
+on the caller's CPU, a fair one being passed there whatever the CPU queues (scheduling-internals.md
 [§ Target CPU selection](scheduling-internals.md#target-cpu-selection-select_target_cpu)), so a
 receiver parked on the caller's CPU, or one hard-pinned there, is woken there with no wake IPI. A
 fault delivery takes its handler through the same call path, and a receive binds callers in arrival
@@ -291,20 +292,33 @@ drain in its caller's thread before it sends, while the capability is barred and
 runs none: every thread bound to it is stopped before its slots are released, so no receive through
 one of its capabilities is left.
 
-The drain (`RecvQueue::next_interrupted`) runs in batches as `release_waiters` does, and stamps each
-receiver `PARK_DISPOSITION_INTERRUPTED`, or `PARK_DISPOSITION_NO_RECEIVER` when no Receive
-capability on the endpoint is left, as a receive that begins then fails. It visits each CPU's slot
-once, claiming a live record or one in an untaken transit, then raises the endpoint's `recv_round`,
-then takes the receivers at the queue's head whose recorded round (`recv_round` in the TCB, written
-by each push onto the queue) is older than the round it raised. That order is what makes it
-complete: an eviction moves a receiver from a slot to the queue's tail with the round it finds, and
-one that did so before the drain visited its slot has an older round, since the round rises only
-after the last visit. Rounds never fall along the queue, so the first receiver of the drain's own
-round or a later one ends the drain: a receiver that receives again meanwhile joins behind it and is
-not ended twice, and receivers that keep joining do not prolong the drain. Two drains of one
-endpoint interleave freely, each stopping at its own round; what one takes the other need not. The
-drain leaves the send queue alone and waits for no transit, since nothing is freed after it: the
-endpoint's dealloc waits for them.
+The drain has two parts, each in batches as `release_waiters` runs, and stamps each receiver
+`PARK_DISPOSITION_INTERRUPTED`, or `PARK_DISPOSITION_NO_RECEIVER` when no Receive capability on the
+endpoint is left, as a receive that begins then fails:
+
+1. The **cut** (`cut_receives`, `RecvQueue::next_cut`) ends the receives. It visits each CPU's slot
+   once, claims a live record or one in an untaken transit and wakes its receiver, then raises the
+   endpoint's `recv_round`. That ends every queued receive at once: each push onto the queue writes
+   the round it finds in the TCB, rounds never fall along the queue, and a call takes no receiver of
+   an earlier round than the endpoint's. The order is what makes the cut complete: an eviction moves
+   a receiver from a slot to the queue's tail with the round it finds, and one that did so before
+   the cut visited its slot has an older round, since the round rises only after the last visit. The
+   cut takes a time that grows with the CPUs and not with the receivers.
+2. The **wake** (`wake_ended`, `RecvQueue::next_ended`) takes the receivers at the queue's head
+   whose round is older than the one it read when it began, however many the endpoint's holders have
+   waiting. The first receiver of that round or a later one ends it: a receiver that receives again
+   meanwhile joins behind it and is not ended twice, and receivers that keep joining do not prolong
+   it.
+
+Between the two the ended receivers are the front of the queue. A call that comes then takes the
+newest queued receiver, unless that one's receive has ended too, so it finds one that may take it,
+or that there is none, in one step. A cancel, an expiry or a stop removes an ended receiver as any
+other. A revoke and the reaper hold another revoke back only for their cuts, and wake after
+([capability-internals.md](capability-internals.md#unfinished-revokes) § Unfinished Revokes).
+
+Two drains of one endpoint interleave freely, each wake stopping at its own round; what one takes
+the other need not. The drain leaves the send queue alone and waits for no transit, since nothing is
+freed after it: the endpoint's dealloc waits for them.
 
 ### Call Path (Sender)
 

@@ -478,7 +478,8 @@ pub struct Releases
 pub static RELEASES: Releases = Releases::new();
 
 /// A batch counted as under way, from [`Releases::begin`] until it is dropped, when
-/// every reference of the batch is released.
+/// every mapping, binding and receive made through the batch's capabilities has
+/// ended.
 #[must_use = "a release is counted until this is dropped"]
 pub struct UnderWay<'a>(&'a AtomicU32);
 
@@ -494,6 +495,61 @@ pub unsafe fn release_counted(_counted: &UnderWay<'_>, freed: super::freed_ref::
 {
     // SAFETY: contract.
     unsafe { super::object::release_freed(freed.as_sent()) };
+}
+
+/// Release the references of `batch` that `count` counts, as [`release_counted`]
+/// does, but for each Receive capability that a receive came through, which
+/// owes its endpoint's waiting receives their end: those are ended here
+/// ([`cut_freed`](crate::ipc::endpoint::cut_freed)), once for a run of
+/// such capabilities on one endpoint, and [`wake_batch`] does the rest, as long
+/// as the endpoint's holders made it, once the count is gone.
+///
+/// # Safety
+/// The references are the caller's, which calls [`wake_batch`] with the same
+/// batch next. Otherwise as for [`super::object::release_freed`].
+#[cfg(not(test))]
+pub unsafe fn release_batch(batch: &Batch<'_>, count: &UnderWay<'_>)
+{
+    let mut run = super::freed_ref::DrainRun::default();
+    for freed in batch.freed()
+    {
+        let freed = run.owed(freed);
+        if freed.receives().used
+        {
+            // SAFETY: the slot's reference keeps the endpoint live; the rest is
+            // the contract.
+            unsafe { crate::ipc::endpoint::cut_freed(freed) };
+        }
+        else
+        {
+            // SAFETY: contract.
+            unsafe { release_counted(count, freed) };
+        }
+    }
+}
+
+/// Wake the receivers whose receives [`release_batch`] ended, and release the
+/// references it left.
+///
+/// # Safety
+/// `batch` is the one [`release_batch`] had, unchanged, and is not used again;
+/// no release is counted for it any more. Otherwise as there.
+#[cfg(not(test))]
+pub unsafe fn wake_batch(batch: &Batch<'_>)
+{
+    let mut run = super::freed_ref::DrainRun::default();
+    for freed in batch.freed()
+    {
+        let freed = run.owed(freed);
+        if freed.receives().used
+        {
+            // SAFETY: the slot's reference, still held, keeps the endpoint live;
+            // the rest is the contract.
+            unsafe { crate::ipc::endpoint::wake_freed(freed) };
+            // SAFETY: contract.
+            unsafe { super::object::release_freed(freed.as_sent().woken()) };
+        }
+    }
 }
 
 impl Drop for UnderWay<'_>

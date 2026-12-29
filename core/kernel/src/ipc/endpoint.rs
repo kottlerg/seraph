@@ -47,7 +47,7 @@
 
 use super::WaitQueue;
 #[cfg(not(test))]
-use super::recv_park::{InterruptDrain, Refusal};
+use super::recv_park::{Cut, Refusal};
 use super::recv_park::{ParkChoice, RecvQueue, Settle, recv_park_hint_bytes};
 #[cfg(not(test))]
 use crate::cap::cspace::NamedCap;
@@ -108,10 +108,11 @@ pub struct EndpointState
     pub wait_set: *mut u8,
     /// Index of this endpoint's entry in `WaitSetState::members`.
     pub wait_set_member_idx: u16,
-    /// The number of drains that have ended this endpoint's receives
-    /// ([`end_receives`]), modulo 2^32: each receiver that joins the receive
-    /// queue records it, so a drain leaves those that joined after it raised
-    /// the count ([`RecvQueue::next_interrupted`]). Guarded by `lock`.
+    /// The number of cuts that have ended this endpoint's receives
+    /// ([`cut_receives`]), modulo 2^32: each receiver that joins the receive
+    /// queue records it, so a queued receiver of an earlier round is one whose
+    /// receive has ended, which no call takes and [`wake_ended`] wakes. Guarded
+    /// by `lock`.
     pub recv_round: u32,
 }
 
@@ -645,7 +646,7 @@ pub unsafe fn endpoint_call(
     // published in any CPU's slot, this CPU's node's first
     // (core/kernel/docs/ipc-internals.md § Wait Queues).
     // SAFETY: ep.lock is held.
-    let mut server = unsafe { ep.recv.pop() };
+    let mut server = unsafe { ep.recv.pop(&ep.recv_round) };
     if server.is_null()
     {
         // SAFETY: ep.lock is held, with interrupts off, and hints are the
@@ -1722,13 +1723,12 @@ pub unsafe fn end_receives(freed: FreedRef) -> bool
     let owed = freed.receives();
     debug_assert!(freed.ends_receives(), "end_receives: no end is owed");
     let obj = freed.object();
-    // SAFETY: a reference that ends receives is an endpoint's, whose header is
-    // at offset 0 of its EndpointObject, live by the caller's reference.
-    let state = unsafe { (*obj.as_ptr().cast::<crate::cap::object::EndpointObject>()).state };
-    if state.is_null()
+    // SAFETY: the caller's reference keeps the endpoint live (contract).
+    let Some(state) = (unsafe { endpoint_of(freed) })
+    else
     {
         return false;
-    }
+    };
     // A drain opens no window before its first full batch, and one syscall can
     // run many (a revoke whose batch holds capabilities on many endpoints), so
     // each is preceded by one: interrupts are masked for one batch at a time.
@@ -1759,21 +1759,88 @@ pub unsafe fn end_receives(freed: FreedRef) -> bool
     true
 }
 
+/// The state of the endpoint that `freed`, a reference that ends receives, is
+/// on, or `None` when it has none.
+///
+/// # Safety
+/// The reference is held.
+#[cfg(not(test))]
+unsafe fn endpoint_of(freed: FreedRef) -> Option<*mut EndpointState>
+{
+    let wrapper = freed
+        .object()
+        .as_ptr()
+        .cast::<crate::cap::object::EndpointObject>();
+    // SAFETY: a reference that ends receives is an endpoint's, whose header is
+    // at offset 0 of its EndpointObject, live by the reference (contract).
+    let state = unsafe { (*wrapper).state };
+    (!state.is_null()).then_some(state)
+}
+
+/// End the receives that the free of a Receive capability owes an end, as
+/// [`cut_receives`] does, `freed` being the reference its slot held.
+///
+/// # Safety
+/// The reference is the caller's, which keeps it. Call as for
+/// [`end_receives`].
+#[cfg(not(test))]
+pub unsafe fn cut_freed(freed: FreedRef)
+{
+    // As in end_receives, before each of a batch.
+    crate::cap::object::interrupt_window();
+    // SAFETY: the reference is held (contract).
+    if let Some(state) = unsafe { endpoint_of(freed) }
+    {
+        // SAFETY: the reference keeps the endpoint live.
+        unsafe { cut_receives(state) };
+    }
+}
+
+/// Wake the receivers whose receives [`cut_freed`] ended, as [`wake_ended`]
+/// does.
+///
+/// # Safety
+/// As for [`cut_freed`].
+#[cfg(not(test))]
+pub unsafe fn wake_freed(freed: FreedRef)
+{
+    // As in end_receives, before each of a batch.
+    crate::cap::object::interrupt_window();
+    // SAFETY: the reference is held (contract).
+    if let Some(state) = unsafe { endpoint_of(freed) }
+    {
+        // SAFETY: the reference keeps the endpoint live.
+        unsafe { wake_ended(state) };
+    }
+}
+
 /// End every receive that waited on `ep` before the caller freed a Receive
 /// capability on it, or barred one it is about to send
-/// ([`SlotHeader::bar`](crate::cap::slot_header::SlotHeader::bar)): each
-/// receiver parked in a CPU's slot or queued is claimed, its park stamped
-/// `INTERRUPTED`, or `NO_RECEIVER` once no Receive capability on `ep` is left,
-/// as a receive that begins then fails, a timed park's sleep-list entry
-/// removed, and the receiver woken ([`RecvQueue::next_interrupted`], which says
-/// which receives that is, and why the drain ends). Queued callers stay queued. A receive through
-/// another capability that begins meanwhile may be ended too, once, and
-/// receives again.
+/// ([`SlotHeader::bar`](crate::cap::slot_header::SlotHeader::bar)), and wake
+/// each receiver: [`cut_receives`], then [`wake_ended`].
 ///
-/// The drain holds the lock for [`super::DRAIN_BATCH_WAITERS`] receivers at a
-/// time ([`super::drain_in_batches`]), and pins and wakes each as
-/// [`release_waiters`] does. It waits for no transit, since nothing is freed
-/// after it: the endpoint's dealloc does ([`release_waiters`]).
+/// # Safety
+/// As for [`cut_receives`].
+#[cfg(not(test))]
+#[cold]
+#[inline(never)]
+pub unsafe fn interrupt_receives(ep: *mut EndpointState)
+{
+    // SAFETY: contract.
+    unsafe { cut_receives(ep) };
+    // SAFETY: contract.
+    unsafe { wake_ended(ep) };
+}
+
+/// End every receive that waited on `ep` before the caller freed a Receive
+/// capability on it, or barred one it is about to send: once this returns, no
+/// call is given to one of them. The receivers parked in the CPUs' slots, at
+/// most one a CPU, are claimed and woken; the queued ones are ended all at
+/// once, by the round, and are [`wake_ended`]'s to wake
+/// ([`RecvQueue::next_cut`], which says which receives that is). So this takes
+/// a time that no holder of the endpoint chooses, and the caller calls
+/// [`wake_ended`] next. Queued callers stay queued. A receive through another
+/// capability that begins meanwhile may be ended too, once, and receives again.
 ///
 /// # Safety
 /// `ep` must be a live endpoint's `EndpointObject::state` pointer, whose
@@ -1782,34 +1849,80 @@ pub unsafe fn end_receives(freed: FreedRef) -> bool
 /// [`end_receives`].
 #[cfg(not(test))]
 #[cold]
-#[inline(never)]
-pub unsafe fn interrupt_receives(ep: *mut EndpointState)
+unsafe fn cut_receives(ep: *mut EndpointState)
 {
     // The free's or the bar's change of the slot's header, a read-modify-write
-    // that came before, is ordered by this fence before the drain's reads of
-    // the hints and the slots: a receiver those miss reads the change after its
+    // that came before, is ordered by this fence before the cut's reads of the
+    // hints and the slots: a receiver those miss reads the change after its
     // publish and withdraws (recv_park § Ordering).
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    // SAFETY: ep is live (contract).
-    let lock = unsafe { &(*ep).lock };
     // SAFETY: ep names the live endpoint with provenance over its slot
     // (contract).
     let hints = unsafe { hints(ep) };
-    let mut drain = InterruptDrain::new();
-    let ended = core::cell::Cell::new(false);
-    let release_next = || {
-        // SAFETY: ep is live; ep.lock is held while the drain calls this.
-        let state = unsafe { &mut *ep };
-        // SAFETY: as above; hints and recv_round are the endpoint's.
-        let tcb = unsafe {
-            state.recv.next_interrupted(
-                &mut drain,
+    let mut cut = Cut::new();
+    let claim = |state: &mut EndpointState| {
+        // SAFETY: wake_claimed calls this under ep.lock; hints and recv_round
+        // are the endpoint's.
+        unsafe {
+            state.recv.next_cut(
+                &mut cut,
                 &mut state.recv_round,
                 hints,
                 boot_cpu_count(),
                 recv_parked_of,
             )
-        };
+        }
+    };
+    // SAFETY: contract; a claimed receiver's episode is the claimant's.
+    unsafe { wake_claimed(ep, claim) };
+}
+
+/// Wake every receiver whose receive a cut ended before this began
+/// ([`cut_receives`]), and that no other thread has woken: as many as the
+/// endpoint's holders made wait.
+///
+/// # Safety
+/// As for [`cut_receives`].
+#[cfg(not(test))]
+#[cold]
+unsafe fn wake_ended(ep: *mut EndpointState)
+{
+    let mut before = None;
+    let claim = |state: &mut EndpointState| {
+        let before = *before.get_or_insert(state.recv_round);
+        // SAFETY: wake_claimed calls this under ep.lock.
+        unsafe { state.recv.next_ended(before) }
+    };
+    // SAFETY: contract; a claimed receiver's episode is the claimant's.
+    unsafe { wake_claimed(ep, claim) };
+}
+
+/// Wake each receiver `claim` claims under `ep.lock`, until it claims none: its
+/// park is stamped `INTERRUPTED`, or `NO_RECEIVER` once no Receive capability on
+/// `ep` is left, as a receive that begins then fails, and a timed park's
+/// sleep-list entry goes with it.
+///
+/// The lock is held for [`super::DRAIN_BATCH_WAITERS`] receivers at a time
+/// ([`super::drain_in_batches`]), and each is pinned and woken as
+/// [`release_waiters`] does. No transit is waited for, since nothing is freed
+/// after it: the endpoint's dealloc does ([`release_waiters`]).
+///
+/// # Safety
+/// As for [`cut_receives`]; `claim` returns a receiver whose park episode it
+/// claimed under the lock, or null once it has no more.
+#[cfg(not(test))]
+unsafe fn wake_claimed(
+    ep: *mut EndpointState,
+    mut claim: impl FnMut(&mut EndpointState) -> *mut ThreadControlBlock,
+)
+{
+    // SAFETY: ep is live (contract).
+    let lock = unsafe { &(*ep).lock };
+    let ended = core::cell::Cell::new(false);
+    let release_next = || {
+        // SAFETY: ep is live; ep.lock is held while the drain calls this.
+        let state = unsafe { &mut *ep };
+        let tcb = claim(state);
         if tcb.is_null()
         {
             ended.set(true);
@@ -1823,8 +1936,8 @@ pub unsafe fn interrupt_receives(ep: *mut EndpointState)
         {
             crate::sched::thread::PARK_DISPOSITION_NO_RECEIVER
         };
-        // SAFETY: tcb is a valid TCB whose park episode this drain has just
-        // claimed under ep.lock; this is its one stamp.
+        // SAFETY: tcb is a valid TCB whose park episode the claim just took
+        // under ep.lock (contract); this is its one stamp.
         unsafe { crate::sched::thread::stamp_park_deposit(tcb, disposition) };
         // SAFETY: as above, its deposit stamped; ep.lock is held.
         unsafe { wake_drained(tcb) };
@@ -1833,7 +1946,7 @@ pub unsafe fn interrupt_receives(ep: *mut EndpointState)
     let mut saved = unsafe { lock.lock_raw() };
     // SAFETY: ep.lock is held with flags `saved` and no other lock;
     // interrupts may be taken (contract); receivers that join while the lock
-    // is dropped do not prolong the drain (next_interrupted).
+    // is dropped do not prolong the drain (next_cut, next_ended).
     unsafe { super::drain_in_batches(lock, &mut saved, || !ended.get(), release_next) };
     // SAFETY: `saved` is the flags of the drain's last hold of this lock.
     unsafe { lock.unlock_raw(saved) };
@@ -2047,7 +2160,7 @@ unsafe fn release_waiter(
         if tcb.is_null()
         {
             // SAFETY: as above.
-            tcb = unsafe { state.recv.pop() };
+            tcb = unsafe { state.recv.pop_any() };
         }
         if tcb.is_null()
         {

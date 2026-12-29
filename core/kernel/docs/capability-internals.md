@@ -1834,6 +1834,14 @@ object whose size its maker chose (`release_counted`), and keeps its CPU (interr
 preemption disabled in the reaper), so the wait is at most the rest of one batch's release on each
 other CPU.
 
+How many threads wait to receive on an endpoint is its holders' choice too, so the count covers only
+the cut of their receives ([ipc-internals.md](ipc-internals.md) § Wait Queues, Interrupt drain),
+after which no call is given to one of them. The batch's other references are released in the count
+as well (`release_batch`); the wakes of the receivers, and the release of the references to those
+endpoints, follow once it is lowered (`wake_batch`). So when a revoke or a delete answers 0, no
+receive made through a capability it answers for takes a call, but another CPU can still be waking
+the threads that made one, which then return `Interrupted` or `NoReceiver`.
+
 ### Teardown Drain
 
 A `CSpace` reaching refcount zero takes every one of its slots out of the derivation forest before

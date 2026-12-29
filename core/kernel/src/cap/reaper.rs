@@ -277,14 +277,12 @@ unsafe fn free_buried() -> bool
     let _ = unsafe { unfinished::exhume(&mut batch, unfinished::all_burials()) };
     let own = RELEASES.begin();
     super::DERIVATION_LOCK.write_unlock();
-    let mut drains = super::freed_ref::DrainRun::default();
-    for freed in batch.freed()
-    {
-        // SAFETY: the freed slot's reference; no lock is held.
-        unsafe { unfinished::release_counted(&own, drains.owed(freed)) };
-    }
+    // SAFETY: the freed slots' references; no lock is held.
+    unsafe { unfinished::release_batch(&batch, &own) };
     drop(own);
     crate::percpu::preempt_enable();
+    // SAFETY: as above, the batch as it was, its count gone.
+    unsafe { unfinished::wake_batch(&batch) };
     true
 }
 

@@ -117,6 +117,13 @@ impl FreedRef
         Self(self.0.map_addr(|addr| addr | SENT))
     }
 
+    /// The same reference once the receives its free ended are woken: what the
+    /// endpoint is still owed is the release of every waiter, if any.
+    pub fn woken(self) -> Self
+    {
+        self.without(USED)
+    }
+
     /// Whether the reference carries one of `marks`.
     fn marked(self, marks: usize) -> bool
     {

@@ -37,8 +37,9 @@
 //! that loses a receiver to a lock-free claim returns only once the claimant
 //! has pinned it; once a free of a Receive capability and its drain are over,
 //! no call has a receive made through that capability, none waits, and no
-//! receive that waited before a free that drained still does; the same holds
-//! of a call's transfer that moved the capability; no receive whose capability
+//! receive that waited before a free that drained still does; the first holds
+//! once the drain's cut is made, before it has woken the queued receivers; the
+//! same holds of a call's transfer that moved the capability; no receive whose capability
 //! was the endpoint's last is refused as if another were left; no step touches
 //! a freed endpoint; no agent waits on a slot
 //! in transit while it holds an endpoint lock; and no state but a final one
@@ -111,6 +112,9 @@ struct Protocol
     /// The free's drain raises the endpoint's round once it has visited every
     /// CPU's slot; when false, before it visits the first.
     raise_after_slots: bool,
+    /// A call takes no queued receiver of a round before the endpoint's, whose
+    /// receive a cut has ended; when false it takes the first queued.
+    skip_ended: bool,
     /// A receive on the locked path reads its own capability's header before
     /// the receivers count; when false, after it.
     cap_before_count: bool,
@@ -150,6 +154,7 @@ impl Protocol
         tentative: true,
         recheck_cap_locked: true,
         raise_after_slots: true,
+        skip_ended: true,
         cap_before_count: true,
         release_close: true,
         mark_used: true,
@@ -688,6 +693,10 @@ struct State
     /// Whether the free of each capability that left another on its endpoint
     /// is over, its drain included, by a delete or by a call's transfer.
     ended: [bool; CAPS],
+    /// Whether the cut that follows the free of each such capability is made:
+    /// no call takes a receive made through it from then on, although the
+    /// drain has yet to wake its receiver.
+    cut: [bool; CAPS],
     /// The first property broken.
     bad: Option<&'static str>,
 }
@@ -740,6 +749,7 @@ impl State
             }; CAPS],
             deriv: None,
             ended: [false; CAPS],
+            cut: [false; CAPS],
             bad: None,
         }
     }
@@ -763,6 +773,20 @@ impl State
     {
         self.threads[t].upcall = true;
         self
+    }
+
+    /// The place in `ep`'s queue of the receiver a call takes: the head, or the
+    /// newest when the head's receive has ended, and none when that one's has
+    /// too, when `p` skips them.
+    fn next_queued(&self, p: Protocol, ep: usize) -> Option<usize>
+    {
+        let fifo = &self.eps[ep].fifo;
+        let ended = |&t: &usize| super::round_before(self.threads[t].round, self.eps[ep].round);
+        if !p.skip_ended || !fifo.first().is_some_and(ended)
+        {
+            return (!fifo.is_empty()).then_some(0);
+        }
+        (!fifo.last().is_some_and(ended)).then(|| fifo.len() - 1)
     }
 
     /// Record thread `t` as parked in slot `idx` of `cpu` before any agent
@@ -1018,7 +1042,7 @@ impl State
             self.fail("a claim of a receiver parked on another endpoint");
         }
         let call = matches!(self.agents[a].role, Role::Slow { .. } | Role::Local { .. });
-        if call && self.ended[th.cap]
+        if call && (self.ended[th.cap] || self.cut[th.cap])
         {
             self.fail(STALE_TOOK_CALL);
         }
@@ -1601,18 +1625,18 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
                 {
                     Pc::Unlock { ep }
                 }
-                else if ns.eps[ep].fifo.is_empty()
+                else if let Some(at) = ns.next_queued(p, ep)
+                {
+                    let t = ns.eps[ep].fifo.remove(at);
+                    ns.claim_thread(a, t, ep, Claim::Locked);
+                    Pc::Unlock { ep }
+                }
+                else
                 {
                     Pc::SHint {
                         k: 0,
                         queued: false,
                     }
-                }
-                else
-                {
-                    let t = ns.eps[ep].fifo.remove(0);
-                    ns.claim_thread(a, t, ep, Claim::Locked);
-                    Pc::Unlock { ep }
                 }
             }
             Pc::SHint { k, queued } if k == CPUS =>
@@ -2095,7 +2119,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             Pc::INext { at }
         }
         (
-            Role::Interrupt { ep, .. } | Role::Send { ep, .. },
+            role @ (Role::Interrupt { ep, .. } | Role::Send { ep, .. }),
             Pc::INext {
                 at: At::Slots { k, own },
             },
@@ -2107,15 +2131,22 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
                     ns.eps[ep].round += 1;
                     ns.eps[ep].round
                 });
-                Pc::INext {
-                    at: if k == CPUS
+                if k == CPUS
+                {
+                    if let Role::Interrupt { cap, .. } = role
                     {
-                        At::Queue { own }
+                        ns.cut[cap] = true;
                     }
-                    else
-                    {
-                        At::Slots { k, own: Some(own) }
-                    },
+                    // The cut is made; its receivers are woken in later holds.
+                    Pc::IUnlock {
+                        at: At::Queue { own },
+                    }
+                }
+                else
+                {
+                    Pc::INext {
+                        at: At::Slots { k, own: Some(own) },
+                    }
                 }
             }
             else
@@ -3038,6 +3069,37 @@ fn a_free_beside_a_call_that_ends_the_receives_waits_for_none_and_leaves_none()
         let why = explore(p, send_against(other)).map(|(why, _)| why);
         assert_eq!(why, Some(STALE_WAITS));
     }
+}
+
+/// 6j: thread 0 waits through capability 0 on E0's queue; the free of the
+/// capability from CPU 1, against a call from CPU 2.
+fn free_of_a_queued_receive_against_a_call() -> State
+{
+    let mut s = State::new(
+        &[(0, E0)],
+        &[
+            (Role::Interrupt { ep: E0, cap: 0 }, C1, Start::Now),
+            (Role::Slow { ep: E0 }, C2, Start::Now),
+        ],
+    )
+    .used(0);
+    s.eps[E0].fifo.push(0);
+    s.threads[0].loc = Loc::Fifo;
+    s
+}
+
+#[test]
+fn a_call_takes_no_receive_that_a_cut_ended_before_its_receiver_is_woken()
+{
+    holds(Protocol::KERNEL, free_of_a_queued_receive_against_a_call());
+    breaks(
+        Protocol {
+            skip_ended: false,
+            ..Protocol::KERNEL
+        },
+        free_of_a_queued_receive_against_a_call(),
+        STALE_TOOK_CALL,
+    );
 }
 
 #[test]

@@ -2792,7 +2792,8 @@ impl Iommu
     /// Bring the driver back after a sleep, which the units lost their registers
     /// in (docs/power-management.md § After the wake): an instance started as a
     /// restart starts one, but over units it sets up anew on the kept anchors,
-    /// unless it finds that every one kept its state ([`UnitStart::Rebuild`]). `None`, logged, when the attempt failed.
+    /// unless it finds that every one kept its state ([`UnitStart::Rebuild`]).
+    /// `None`, logged, when the attempt failed.
     #[expect(
         clippy::significant_drop_tightening,
         reason = "the kit stays locked across the attempt, which spawns from it and keeps holds \

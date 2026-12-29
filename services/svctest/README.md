@@ -474,17 +474,18 @@ reads, before the pass marker, as a FAIL, and ends the boot at its fail grace wi
 ([xtask/README.md § `cargo xtask run`](../../xtask/README.md#cargo-xtask-run)). The `ns` phase
 (`caps[0]`) logs the skip and returns when its cap is zero; the devmgr class-deny phase (`caps[2]`
 and `caps[3]`), the bind-deny phase (`caps[2]`), the registry gate phase (`caps[3]` and `caps[7]`),
-the sleep phase (`caps[2]`, `caps[7]`, `caps[8]`, `caps[19]`, `caps[25]` and `caps[34]`), the acpid
-gate phase (`caps[28]`), the pwrmgr gate phase (the queried `pwrmgr.deny` cap and `caps[30]`), the
-timed gate phase (`caps[31]`), the crashd gate phase (`caps[21]`), the svcmgr gate phase (`caps[20]`
-and `caps[36]`), the stopsrc gate phase (`caps[32]`, with `stopsrc` staged), the input-ordinal phase
-(`caps[8]`), the device-location phase (`caps[7]` and `caps[8]`), the on-demand-bind phase
-(`caps[3]`, `caps[8]`, and `caps[10]`), the DMA confinement and the DMA endpoint's gate, MSI
-delivery, forge, churn, and release phases (`caps[9]`), the drivers request-gate phase (`caps[7]`,
-`caps[8]`, `caps[13]`, `caps[16]`, and `caps[19]`), the drivers rx-notify flood phase (`caps[7]`),
-the drivers hwrng read phase (`caps[16]`), the drivers hwrng restart phase (`caps[16]` and
-`caps[35]`), the drivers deny phase (`caps[11]` to `caps[13]` and `caps[17]`), the `logd_sinks`
-phase's framebuffer-killed and framebuffer-restarted cases (`caps[13]`), the svcmgr seed-only phase
+the sleep phase (`caps[2]`, `caps[6]` to `caps[8]`, `caps[13]`, `caps[16]`, `caps[19]`, `caps[25]`
+and `caps[34]`), the acpid gate phase (`caps[28]`), the pwrmgr gate phase (the queried `pwrmgr.deny`
+cap and `caps[30]`), the timed gate phase (`caps[31]`), the crashd gate phase (`caps[21]`), the
+svcmgr gate phase (`caps[20]` and `caps[36]`), the stopsrc gate phase (`caps[32]`, with `stopsrc`
+staged), the input-ordinal phase (`caps[8]`), the device-location phase (`caps[7]` and `caps[8]`),
+the on-demand-bind phase (`caps[3]`, `caps[8]`, and `caps[10]`), the DMA confinement and the DMA
+endpoint's gate, MSI delivery, forge, churn, and release phases (`caps[9]`), the drivers
+request-gate phase (`caps[7]`, `caps[8]`, `caps[13]`, `caps[16]`, and `caps[19]`), the drivers
+rx-notify flood phase (`caps[7]`), the drivers hwrng read phase (`caps[16]`), the drivers hwrng
+restart phase (`caps[16]` and `caps[35]`), the drivers deny phase (`caps[11]` to `caps[13]` and
+`caps[17]`), the `logd_sinks` phase's framebuffer-killed and framebuffer-restarted cases
+(`caps[13]`), the svcmgr seed-only phase
 (every seed-only seed, plus the public `svcmgr`, `pwrmgr.deny`, `acpid.deny`, `sessiond.deny` and
 `crashd.deny` names it resolves), the svcmgr second-seed-round phase (`caps[4]` and `caps[5]`), the
 svcmgr stray-cap phase (`caps[20]`), the vfsd and vfsd unmount phases (`caps[4]`, `caps[5]`), the

@@ -1141,6 +1141,151 @@ fn read_first_block(cap: u64, what: &str) -> u64
     call(cap, &read, what).label
 }
 
+/// What the driver of a held disk answered, `None` for a call that failed.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct HeldAnswers
+{
+    geometry: Option<u64>,
+    registered: Option<u64>,
+    retired: Option<u64>,
+    read: Option<u64>,
+    state: Option<u64>,
+    /// Whether the read left the region's memory as it was.
+    untouched: bool,
+}
+
+impl HeldAnswers
+{
+    /// Every request is answered: the geometry, a partition's registration and
+    /// its retirement as ever, and a read, with the region's state, that the
+    /// region serves nothing yet, so that vfsd does not take the driver for a
+    /// failed one.
+    pub(super) fn assert(&self)
+    {
+        let (served, pending) = (Some(blk_errors::SUCCESS), Some(blk_errors::REGION_PENDING));
+        assert_eq!(
+            *self,
+            Self {
+                geometry: served,
+                registered: served,
+                retired: served,
+                read: pending,
+                state: pending,
+                untouched: true,
+            },
+            "blk_regions: what a held disk's driver answered"
+        );
+    }
+}
+
+/// A disk that a system sleep is to hold: a pattern on its scratch range, and a
+/// region of its whole-disk cap to read it back through.
+pub(super) struct HeldDisk
+{
+    region: Region,
+    lba: u64,
+    count: u64,
+    /// What the scratch blocks held.
+    saved: Vec<u8>,
+}
+
+impl HeldDisk
+{
+    /// The byte the pattern on the scratch blocks counts up from.
+    const SEED: u8 = 0x5C;
+
+    /// Write the pattern to one page of the scratch range of `disk`, a whole-disk
+    /// cap.
+    pub(super) fn new(disk: u64) -> Self
+    {
+        let (block, _) = geometry(disk, "a disk to hold");
+        let in_blocks = |bytes: u64| bytes.checked_div(block).expect("a block size of zero");
+        let region = Region::register(
+            disk,
+            blk_labels::REGION_DEVICE_READS_WRITES,
+            "a held disk's region",
+        )
+        .unwrap_or_else(|label| panic!("blk_regions: a held disk's region refused ({label:#x})"));
+        let mut held = Self {
+            region,
+            lba: in_blocks(SCRATCH_BASE),
+            count: in_blocks(syscall_abi::PAGE_SIZE),
+            saved: Vec::new(),
+        };
+        held.transfer_ok(blk_labels::BLK_READ_REGION, "saving a held disk's blocks");
+        held.saved = held.region.get(0, page());
+        held.region.put(0, &pattern(Self::SEED));
+        held.transfer_ok(blk_labels::BLK_WRITE_REGION, "writing a disk to hold");
+        held.region.put(0, &vec![0; page()]);
+        held
+    }
+
+    fn transfer_ok(&self, label: u64, what: &str)
+    {
+        self.region
+            .transfer_ok(label, self.lba, self.count, 0, what);
+    }
+
+    /// Ask the held disk's driver, through its whole-disk cap `disk`, for each
+    /// thing vfsd asks of it. It asserts nothing: a failure while the serial driver
+    /// is away too would not reach the console ([`HeldAnswers::assert`]).
+    pub(super) fn ask(&self, disk: u64) -> HeldAnswers
+    {
+        let run = [self.lba, self.count, 0];
+        let registered = Self::answer(disk, blk_labels::REGISTER_PARTITION, &run[..2]);
+        let retired = registered.and_then(|(_, grant)| grant).and_then(|grant| {
+            let retired = Self::answer(grant, blk_labels::BLK_RETIRE_PARTITION, &[]);
+            let _ = syscall::cap_delete(grant);
+            retired
+        });
+        let label = |answer: Option<(u64, Option<u64>)>| answer.map(|(label, _)| label);
+        HeldAnswers {
+            geometry: label(Self::answer(disk, blk_labels::BLK_GET_GEOMETRY, &[])),
+            registered: label(registered),
+            retired: label(retired),
+            read: label(Self::answer(
+                self.region.cap,
+                blk_labels::BLK_READ_REGION,
+                &run,
+            )),
+            state: state(self.region.cap),
+            untouched: self.region.get(0, page()) == vec![0; page()],
+        }
+    }
+
+    /// The status of the request `label` of `words` on `cap`, and the second
+    /// capability of its reply; `None` when the call failed.
+    fn answer(cap: u64, label: u64, words: &[u64]) -> Option<(u64, Option<u64>)>
+    {
+        let mut msg = IpcMessage::builder(label);
+        for (at, &word) in words.iter().enumerate()
+        {
+            msg = msg.word(at, word);
+        }
+        // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+        let reply = unsafe { ipc::ipc_call(cap, &msg.build(), current_ipc_buf()) }.ok()?;
+        Some((reply.label, reply.caps().get(1).copied()))
+    }
+
+    /// Once the disk serves again, the region reads what was written before, and
+    /// the scratch blocks get back what they held.
+    pub(super) fn assert_kept(self)
+    {
+        self.transfer_ok(blk_labels::BLK_READ_REGION, "reading a disk that was held");
+        assert_eq!(
+            self.region.get(0, page()),
+            pattern(Self::SEED),
+            "blk_regions: what a disk held through its suspend"
+        );
+        self.region.put(0, &self.saved);
+        self.transfer_ok(
+            blk_labels::BLK_WRITE_REGION,
+            "restoring a held disk's blocks",
+        );
+        self.region.unregister("a held disk's region");
+    }
+}
+
 /// No client of the driver waits for devmgr behind another's region: with
 /// devmgr's threads suspended, so that it answers no `DMA_MAP` and no
 /// `DMA_UNMAP`, as when its IOMMU driver hangs or restarts, a transfer, the

@@ -159,7 +159,7 @@ pub const DEVMGR_ACPI: &[u8] = b"devmgr.acpi";
 /// `devmgr_labels::SLEEP_AUTHORITY` alone: the steps of a system sleep's
 /// device phase, which withdraw, suspend and resume the machine's drivers
 /// (`devmgr_labels::SLEEP_STEP`, docs/power-management.md § Devices).
-/// Seed-only and seeded only by svctest's recipe, whose `devmgr_sleep_refused`
+/// Seed-only and seeded only by svctest's recipe, whose `devmgr_sleep`
 /// phase opens a phase that a driver refuses, and by that of its
 /// `device-sleep` role; no shipped recipe holds it (xtask/src/layers.rs).
 pub const DEVMGR_SLEEP: &[u8] = b"devmgr.sleep";

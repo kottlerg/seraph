@@ -59,6 +59,7 @@ use ipc::{fb_labels, input_labels, rtc_labels, serial_errors, serial_labels};
 
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
+use crate::phases::progress::Progress;
 use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
@@ -544,10 +545,6 @@ fn hwrng_read_phase(caps: &Caps)
 /// it with as its `argv[0]`.
 const HWRNG_NAME: &[u8] = b"/system/services/drivers/virtio-rng";
 
-/// How long the restart phase waits, at most, for the killed driver to be
-/// gone and its ordinal withdrawn.
-const RESTART_DEATH_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// Kill the entropy driver and require devmgr to restart it (see the module
 /// documentation).
 fn hwrng_restart_phase(caps: &Caps)
@@ -570,25 +567,23 @@ fn hwrng_restart_phase(caps: &Caps)
 
     super::logd_sinks::kill(caps.debug_authority, process, "virtio-rng");
     super::logd_sinks::await_gone(caps.debug_authority, process, HWRNG_NAME, "virtio-rng");
-    let start_at = Instant::now();
-    loop
-    {
-        // SAFETY: as above.
-        match unsafe { ipc::query_device(caps.hwrng_class, ordinal, ipc_buf) }
-        {
-            Ok(copy) =>
+    Progress::start()
+        .until(Duration::from_millis(10), |_| {
+            // SAFETY: as above.
+            match unsafe { ipc::query_device(caps.hwrng_class, ordinal, ipc_buf) }
             {
-                let _ = syscall::cap_delete(copy);
+                Ok(copy) =>
+                {
+                    let _ = syscall::cap_delete(copy);
+                    None
+                }
+                Err(ipc::ClassCallError::Refused(ipc::devmgr_errors::WITHDRAWN)) => Some(()),
+                Err(e) => panic!("drivers hwrng restart: querying ordinal {ordinal} ({e:?})"),
             }
-            Err(ipc::ClassCallError::Refused(ipc::devmgr_errors::WITHDRAWN)) => break,
-            Err(e) => panic!("drivers hwrng restart: querying ordinal {ordinal} ({e:?})"),
-        }
-        assert!(
-            start_at.elapsed() < RESTART_DEATH_TIMEOUT,
-            "drivers hwrng restart: devmgr has not withdrawn the killed driver"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        })
+        .unwrap_or_else(|why| {
+            panic!("drivers hwrng restart: devmgr has not withdrawn the killed driver: {why}")
+        });
 
     // devmgr posts the restart in the hold that withdraws the dead driver, so
     // this query waits for the restart's settle.

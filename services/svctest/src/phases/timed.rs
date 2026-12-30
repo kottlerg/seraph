@@ -515,10 +515,11 @@ pub fn system_time_phase(_: &Caps)
 pub(super) const DEVMGR_NAME: &[u8] = b"devmgr";
 
 /// How long the RTC create-retry phase waits for each of devmgr's lines and
-/// for the retried driver: past devmgr's whole retry schedule (63 s,
-/// `CREATE_RETRY_LIMIT` in services/devmgr/firmware/src/restart.rs) and a
+/// for the retried driver with nothing logged: past the longest pause between
+/// devmgr's retries (32 s, `retry_delay_ms` in
+/// services/devmgr/firmware/src/restart.rs), its whole schedule (63 s) and a
 /// settle bound. A test wait bound.
-const RETRY_TIMEOUT: Duration = Duration::from_secs(90);
+const RETRY_STALL: Duration = Duration::from_secs(90);
 
 /// Have devmgr's restart of the RTC driver refused while memory is critical,
 /// and require devmgr to retry its create until the driver starts (see the
@@ -590,8 +591,8 @@ pub fn rtc_create_retry_phase(caps: &Caps)
         ),
         Settle::Failed(e) => panic!("{phase}: querying the RTC class in the window ({e:?})"),
         Settle::TimedOut => panic!(
-            "{phase}: devmgr did not withdraw the RTC driver at ordinal {ordinal} within \
-             {RETRY_TIMEOUT:?}"
+            "{phase}: devmgr did not withdraw the RTC driver at ordinal {ordinal} \
+             before the wait's bound"
         ),
     }
 
@@ -619,10 +620,6 @@ pub fn rtc_create_retry_phase(caps: &Caps)
     );
 }
 
-/// How long the RTC create-retry phase waits for the killed driver's memory to
-/// be back. A test wait bound.
-const RECLAIM_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// Wait until procmgr has torn down the killed process `badge` and memmgr has
 /// reclaimed it: until logd, asked through `query`, lists the process's slot
 /// or its crash report's as evicted by a death. procmgr posts the death to logd
@@ -634,20 +631,21 @@ const RECLAIM_TIMEOUT: Duration = Duration::from_secs(30);
 fn await_reclaimed(query: u64, badge: u64, phase: &str)
 {
     let report = ipc::log_labels::crash_report_badge(badge);
-    let start = Instant::now();
-    while !super::procmgr::logd_slots(query)
-        .iter()
-        .any(|&(slot, state, ..)| {
-            (slot == badge || slot == report) && state == ipc::log_query::SLOT_EVICTED_DEATH
+    Progress::new(query)
+        .until(Duration::from_millis(10), |_| {
+            super::procmgr::logd_slots(query)
+                .iter()
+                .any(|&(slot, state, ..)| {
+                    (slot == badge || slot == report) && state == ipc::log_query::SLOT_EVICTED_DEATH
+                })
+                .then_some(())
         })
-    {
-        assert!(
-            start.elapsed() < RECLAIM_TIMEOUT,
-            "{phase}: logd has not evicted the killed RTC driver's slot {RECLAIM_TIMEOUT:?} after \
-             the kill, so its memory may not be back"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        .unwrap_or_else(|why| {
+            panic!(
+                "{phase}: logd has not evicted the killed RTC driver's slot, so its memory may \
+                 not be back: {why}"
+            )
+        });
 }
 
 /// What the `rtc` class answered at the end of devmgr's restart of the RTC
@@ -665,15 +663,15 @@ enum Settle
     TransferFailed,
     /// A query failed or was refused otherwise.
     Failed(ipc::ClassCallError),
-    /// The dead driver's ordinal did not read `WITHDRAWN` within
-    /// [`RETRY_TIMEOUT`].
+    /// The dead driver's ordinal did not read `WITHDRAWN` before
+    /// [`Progress`] ended the wait.
     TimedOut,
 }
 
 /// Wait, through `class`, the `rtc` class's SEND, for devmgr's restart of
 /// the driver it served at `dead` to settle: until `dead` answers
-/// `WITHDRAWN`, read back to back, yielding between the reads, for up to
-/// [`RETRY_TIMEOUT`], then once at the next ordinal. Back to back, a read
+/// `WITHDRAWN`, read back to back, yielding between the reads, then once at
+/// the next ordinal. Back to back, a read
 /// that names the dead driver is likely, not certain, to be in flight when
 /// devmgr's withdrawal revokes the driver's endpoint; such a reply that
 /// arrives without its cap is [`Settle::TransferFailed`]. The count beside
@@ -688,7 +686,7 @@ enum Settle
 fn await_settle(class: u64, dead: u64) -> (Settle, u32)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    let start_at = Instant::now();
+    let mut progress = Progress::start().stalled_after(RETRY_STALL);
     let mut live = 0u32;
     loop
     {
@@ -707,7 +705,8 @@ fn await_settle(class: u64, dead: u64) -> (Settle, u32)
             }
             Err(e) => return (Settle::Failed(e), live),
         }
-        if start_at.elapsed() >= RETRY_TIMEOUT
+        progress.look();
+        if progress.over()
         {
             return (Settle::TimedOut, live);
         }
@@ -728,35 +727,33 @@ fn await_settle(class: u64, dead: u64) -> (Settle, u32)
 }
 
 /// Wait until devmgr serves a driver at the `rtc` class's ordinal `next`,
-/// through `class`, the class's SEND, for up to [`RETRY_TIMEOUT`]: the
-/// retried driver, which the next phase kills at once, and whose death devmgr
-/// restarts only once its batch has settled and served it
-/// (services/devmgr/docs/responsibilities.md § When a driver restarts). A
-/// listed driver can still be in its batch. The query waits while a retry's
-/// settle runs and answers `NO_DEVICE` between the retries.
+/// through `class`, the class's SEND: the retried driver, which the next
+/// phase kills at once, and whose death devmgr restarts only once its batch
+/// has settled and served it (services/devmgr/docs/responsibilities.md § When
+/// a driver restarts). A listed driver can still be in its batch. The query
+/// waits while a retry's settle runs and answers `NO_DEVICE` between the
+/// retries.
 fn await_served(class: u64, next: u64, phase: &str)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    let start_at = Instant::now();
-    loop
-    {
-        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-        match unsafe { ipc::query_device(class, next, ipc_buf) }
-        {
-            Ok(served) =>
+    let served = Progress::start()
+        .stalled_after(RETRY_STALL)
+        .until(POLL_INTERVAL, |_| {
+            // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+            match unsafe { ipc::query_device(class, next, ipc_buf) }
             {
-                let _ = syscall::cap_delete(served);
-                return;
+                Ok(served) =>
+                {
+                    let _ = syscall::cap_delete(served);
+                    Some(())
+                }
+                Err(ipc::ClassCallError::Refused(ipc::devmgr_errors::NO_DEVICE)) => None,
+                Err(e) => panic!("{phase}: querying the RTC class at ordinal {next} ({e:?})"),
             }
-            Err(ipc::ClassCallError::Refused(ipc::devmgr_errors::NO_DEVICE)) =>
-            {}
-            Err(e) => panic!("{phase}: querying the RTC class at ordinal {next} ({e:?})"),
-        }
-        assert!(
-            start_at.elapsed() < RETRY_TIMEOUT,
-            "{phase}: devmgr's retries did not serve the RTC driver at ordinal {next}"
-        );
-        std::thread::sleep(POLL_INTERVAL);
+        });
+    if let Err(why) = served
+    {
+        panic!("{phase}: devmgr's retries did not serve the RTC driver at ordinal {next}: {why}");
     }
 }
 
@@ -806,7 +803,7 @@ pub(super) fn detach(authority: u64, process: u64, threads: Vec<u64>, phase: &st
 
 /// The stamp of the oldest entry of logd's history, through `query`, that is
 /// stamped at or after `after_us` and holds every one of `parts`, read every
-/// [`POLL_INTERVAL`] until one is there, for up to [`RETRY_TIMEOUT`].
+/// [`POLL_INTERVAL`] until one is there. A failed read is read again.
 fn await_line(query: u64, parts: &[&[u8]], after_us: u64, phase: &str) -> u64
 {
     let holds = |bytes: &[u8]| {
@@ -814,28 +811,27 @@ fn await_line(query: u64, parts: &[&[u8]], after_us: u64, phase: &str) -> u64
             .iter()
             .all(|part| bytes.windows(part.len()).any(|w| w == *part))
     };
-    let start = Instant::now();
-    loop
-    {
-        // The history is in receipt order, not stamp order (a queued line
-        // is stamped when it was emitted), so the least stamp is taken.
-        let oldest = super::procmgr::logd_history_with(query, None, |entry| {
-            (entry.us >= after_us && holds(entry.bytes)).then_some(entry.us)
+    Progress::new(query)
+        .stalled_after(RETRY_STALL)
+        .until(POLL_INTERVAL, |progress| {
+            // The history is in receipt order, not stamp order (a queued line
+            // is stamped when it was emitted), so the least stamp is taken.
+            let mut oldest: Option<u64> = None;
+            let read = progress.read(|entry| {
+                if entry.us >= after_us && holds(entry.bytes)
+                {
+                    oldest = Some(oldest.map_or(entry.us, |us| us.min(entry.us)));
+                }
+            });
+            oldest.filter(|_| read)
         })
-        .into_iter()
-        .flatten()
-        .min();
-        if let Some(us) = oldest
-        {
-            return us;
-        }
-        let shown: Vec<_> = parts.iter().map(|p| String::from_utf8_lossy(p)).collect();
-        assert!(
-            start.elapsed() < RETRY_TIMEOUT,
-            "{phase}: logd's history holds no line with {shown:?} stamped after {after_us} us"
-        );
-        std::thread::sleep(POLL_INTERVAL);
-    }
+        .unwrap_or_else(|why| {
+            let shown: Vec<_> = parts.iter().map(|p| String::from_utf8_lossy(p)).collect();
+            panic!(
+                "{phase}: logd's history holds no line with {shown:?} stamped after {after_us} \
+                 us: {why}"
+            )
+        })
 }
 
 /// Kill the RTC driver, then timed, and require the restarted timed to serve

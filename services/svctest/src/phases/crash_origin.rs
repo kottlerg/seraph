@@ -58,6 +58,7 @@ use super::crash_reports::{assert_crash_slot, origin_of};
 use super::job_leader::{Host, JobLeader};
 use super::logd_sessions::slots;
 use super::procmgr::logd_history_with;
+use super::progress::Progress;
 use super::sessiond::{OPERATOR_PROFILE, PROMPT, Session, crashme_path};
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
@@ -74,10 +75,6 @@ const PHASE: &str = "crash_origin";
 
 /// The id of the block step 2's job writes.
 const FORGED_ID: u64 = 0x5eed_f0f6_ed00_0001;
-
-/// How long a step waits for a fault's core to appear: a test wait bound,
-/// long against the dump of a small fixture.
-const CORE_WAIT: Duration = Duration::from_secs(20);
 
 /// The pause between polls of the directory.
 const POLL: Duration = Duration::from_millis(20);
@@ -508,32 +505,28 @@ fn fault(session: &mut Session)
     session.expect(PROMPT, PHASE);
 }
 
-/// The one core in [`listing`] that `before` does not hold, waited for
-/// up to [`CORE_WAIT`]; `after` is the listing to search first.
+/// The one core in [`listing`] that `before` does not hold, waited for until
+/// [`Progress`] ends the wait; `after` is the listing to search first.
 fn new_core(before: &[Core], after: &[Core]) -> Core
 {
     let old = names(before);
-    let deadline = Instant::now()
-        .checked_add(CORE_WAIT)
-        .expect("crash_origin: deadline overflowed");
     let mut seen = after.to_vec();
-    loop
-    {
-        let new: Vec<&Core> = seen
-            .iter()
-            .filter(|core| !old.contains(&core.name))
-            .collect();
-        match new[..]
-        {
-            [core] => return core.clone(),
-            [] if Instant::now() < deadline => std::thread::sleep(POLL),
-            _ => panic!(
-                "{PHASE}: the fault left {} new cores, not one, within {CORE_WAIT:?}",
-                new.len()
-            ),
-        }
-        seen = listing();
-    }
+    Progress::start()
+        .until(POLL, |_| {
+            let new: Vec<&Core> = seen
+                .iter()
+                .filter(|core| !old.contains(&core.name))
+                .collect();
+            let found = match new[..]
+            {
+                [core] => Some(core.clone()),
+                [] => None,
+                _ => panic!("{PHASE}: the fault left {} new cores, not one", new.len()),
+            };
+            seen = listing();
+            found
+        })
+        .unwrap_or_else(|why| panic!("{PHASE}: the fault left no new core: {why}"))
 }
 
 /// The complete cores of the directory, as eviction reads them: each

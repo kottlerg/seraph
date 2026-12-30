@@ -109,8 +109,8 @@ services/svctest/
         │                      # the per-sender and per-tree bounds' `BUSY`
         │                      # refusals, another tree admitted beside them, and
         │                      # the fatal services' place (`procmgr_concurrent_spawn`)
-        ├── progress.rs        # The bound of a wait on a restart: the system's progress, read from
-        │                      #   logd's history, not a time it must fit in
+        ├── progress.rs        # The bound of a wait on the system: its progress, read from logd's
+        │                      #   history, not a time the work must fit in
         ├── process_faults.rs  # Stack-guard and RELRO-seal faults
         ├── process_tree.rs    # procmgr's process tree: subtree destroy, re-parenting,
         │                      #   destroy after an end, containment, child list and
@@ -527,19 +527,22 @@ The startup phases assert the recipe's launch surface: argv is exactly `svctest 
 the front, from the back, and from both ends at once, and env carries `SERAPH_TEST=1` and
 `SERAPH_MODE=boot`.
 
-### Waits on a restart
+### Waits on the system
 
-The `logd_reserve`, `logd_restart`, `sessiond_restart`, `entropyd_contribution` and
-`timed_rtc_restart` phases wait for a restarted service, and other phases for a line of logd's
-history through `logd_restart::await_line_after`, for as long as the system makes progress
-([`progress.rs`](src/phases/progress.rs)), so that a slow host fails one only when it keeps the
-whole system silent for the bound below. The one exception is the critical window of `logd_reserve`,
-which has a bound of its own. svctest logs nothing while it waits, so a new entry in the history,
-read through `caps[6]`, is a step of the restart; while no logd serves, a change of the logd
-processes listed is. The wait fails once neither has changed for 30 s, or once 300 s have passed
-whatever the history shows, which ends a wait beside a component that logs without end. The wait of
-`timed_rtc_restart` for the restarted timed is one call that timed answers once it serves, so a
-timed that stays down fails it after the 300 s.
+A wait whose work is many steps of other processes lasts for as long as the system makes progress
+([`progress.rs`](src/phases/progress.rs)): a wait for a service, a driver or a session to start,
+restart or end, for a level of memory that oomd's stops change, or for a line another component
+logs. So a slow host fails one only when it keeps the whole system silent for the bound below.
+svctest logs nothing while it waits, so a new entry in the history, read through `caps[6]`, is a
+step; while no logd serves, a change of the logd processes listed is, and for the stream of
+`devmgr_iommu_restart` a round that arrives. The wait fails once none has come for 30 s, or once
+300 s have passed whatever the history shows, which ends a wait beside a component that logs without
+end. Work that may log nothing for longer has a longer silence: 60 s for oomd's stops and the boot
+servers' starts, and for logdisk's writes and restart, and 90 s for devmgr's retries of a driver's
+create. A wait that is one call to a service, such as that of `timed_rtc_restart` for the restarted
+timed, ends only at the 300 s when the service stays down. The critical window of `logd_reserve` has
+a bound of its own, and so has a wait on one step of a child, a time a phase judges, and each wait
+this document gives a time for.
 
 ---
 
@@ -676,7 +679,7 @@ refused, and a driver served there fails the phase. The phase then withdraws the
 next act stops memhog, or svctest stops it through `caps[36]` when no oomd stops it. It requires
 devmgr's line for the refusal and its first retry in logd's history through `caps[6]`, stamped after
 the kill; once the window has ended, devmgr serving the retried driver at the `rtc` class's next
-ordinal on `caps[19]` within 90 s, before the next phase kills it, since devmgr restarts no driver
+ordinal on `caps[19]`, before the next phase kills it, since devmgr restarts no driver
 that dies before its batch settles and serves it, and that driver a new process; and devmgr's line
 for a retry of its create ([devmgr
 responsibilities](../devmgr/docs/responsibilities.md#create-retry)). The `timed_rtc_answer` phase
@@ -691,7 +694,7 @@ which timed must serve. The `timed_rtc_restart` phase kills the RTC driver (`cmo
 (its recipe's `argv = timed` names it), and requires `SystemTime::now()` to give a time between 2024
 and 2100 again: the restarted timed resolves the RTC past the withdrawn ordinal
 ([services/timed/README.md](../timed/README.md)). Both waits are bounded as
-[Waits on a restart](#waits-on-a-restart) says.
+[Waits on the system](#waits-on-the-system) says.
 
 The `logd_handover` phase ([`logd_handover.rs`](src/phases/logd_handover.rs)) runs first of the
 phases after the fixture check, while logd's history still holds the boot's start, and skips when
@@ -761,13 +764,13 @@ path; then, on `caps[4]`, `BUSY` with svctest's open files counted, a forced unm
 services/vfsd/docs/vfs-ipc-interface.md § Label 11 owns the wire shape. Once the forced unmount, and
 the teardown after the fs-driver death phase's spent restart budget, have removed the mount at
 `/data/owners`, sessiond must answer an `OPEN_SESSION` of the `operator` profile, which uses owner
-storage, within 10 s with a session of the services layer's recovery console, `scratch`
+storage, with a session of the services layer's recovery console, `scratch`
 (`recovery.remote`), its reply carrying `OPENED_RECOVERY`, whose leader echoes and writes and reads
 back a file of its in-memory `/files`, and so must a second open beside it and an open of
 `needs-server`, whose required server uses owner storage too; every other open of a named profile
 must reply `OPENED_ASKED`; a session of the operator profile opened before the forced unmount must
 be hung up, its relay giving an end its leader's `exit` did not; and once the data partition is
-mounted there again it must open one, whose leader echoes, within 10 s
+mounted there again it must open one, whose leader echoes
 ([sessiond](../sessiond/README.md)). `caps[14]` is a SEND on the same endpoint badged
 `SWAP_AUTHORITY`; the `vfsd_gate` phase requires the gate to refuse `GET_SWAP_PARTITION` on
 `caps[4]` and `caps[5]` for the right, and on `caps[14]` for a data word it does not take; no
@@ -855,7 +858,7 @@ takes, to crashd when the boot stages it, else to procmgr's decliner, and svcmgr
 writes no log line until it finds, through `caps[6]`, svcmgr's `service died: logd` and `service
 restarted: logd` lines in the new instance's history, which svcmgr writes once the instance's gate
 is open, and fails when the restart stops making progress first
-([Waits on a restart](#waits-on-a-restart)). It then requires svcmgr's open line of the
+([Waits on the system](#waits-on-the-system)). It then requires svcmgr's open line of the
 new instance, `log sink open: logd`, stamped after the kill: svcmgr logs it once it reads the
 instance's gate bit, so the bit reached svcmgr and ended its watch of the instance's gate (Restart
 Protocol, [§ Log sink start and emergency
@@ -881,10 +884,11 @@ Every logd query svctest makes through `caps[6]`, and every stream send of the
 not answered within it fails, and a child whose send is not answered within it exits with a code of
 its own, which the phase names. The `logd_reserve` and `logd_restart` phases' waits for the new
 instance take a failed read as a logd not yet serving and read again until the wait's bound
-([Waits on a restart](#waits-on-a-restart)), then fail naming whether `LIST_PROCESSES` lists a next
-instance, and the last failed read, so svctest reaches its failure line and its shutdown request
-whatever logd does. The `logd_call_bound` phase, before both, requires an unanswered query to fail
-within the bound: it queries an endpoint svctest holds the receive side of and never receives on.
+([Waits on the system](#waits-on-the-system)), then fail naming whether `LIST_PROCESSES` lists a
+next instance, and the last failed read, so svctest reaches its failure line and its shutdown
+request whatever logd does. The `logd_call_bound` phase, before both, requires an unanswered query
+to fail within the bound: it queries an endpoint svctest holds the receive side of and never
+receives on.
 
 The `logd_reserve` phase, just before it, skips when the staged fixture set does not declare
 `memhog`, or, when oomd stops memhog, does not declare
@@ -1031,9 +1035,9 @@ served its round, a `REQUEST` of the child not awaited being answered `NO_CHILD`
 child's first round, between its rounds, and after its last.
 
 The `svcmgr_worker_fault_restart` phase skips when the staged fixture set does not declare
-`crasher-worker`; declared, it fails if `crasher.worker` is not published within 10 s. It reads the
+`crasher-worker`; declared, it fails if `crasher.worker` is never published. It reads the
 instance's nonce with `PROBE_INSTANCE`, sends `PROBE_FAULT_WORKER` so a worker thread of the fixture
-faults, and requires a different nonce from the instance svcmgr restarts, within 30 s
+faults, and requires a different nonce from the instance svcmgr restarts
 ([crasher](../fixtures/service-modes/README.md#crasher)). Before the fault it sends svcmgr a request
 through `svcmgr.grant` that expires unreceived, while two threads at svcmgr's level spin on every
 CPU, so a woken svcmgr waits out a whole time slice of one of them, past the call's 1 ms. The
@@ -1042,7 +1046,7 @@ svcmgr's next receive so finds nothing queued and must return to the wait set th
 death.
 
 The `svcmgr_boot_death` phase skips when the staged fixture set does not declare `crasher-boot`;
-declared, it fails if `crasher.boot` is not published within 10 s. It checks that svcmgr routes the
+declared, it fails if `crasher.boot` is never published. It checks that svcmgr routes the
 death of a service that dies before its bootstrap request ([Restart Protocol § Death
 detection](../svcmgr/docs/restart-protocol.md#death-detection)). The fixture's instance that finds
 the token `/data/machine/state/crasher-boot/die-early` removes it and faults before its request, and
@@ -1058,7 +1062,7 @@ bootstrap` line of this boot. It writes the token again at its end, so a later b
 image repeats the first-launch case.
 
 The `svcmgr_one_shot_death` phase, which runs right after it, skips when the staged fixture set does
-not declare `crasher-once`; declared, it fails if `crasher.once` is not published within 10 s. It
+not declare `crasher-once`; declared, it fails if `crasher.once` is never published. It
 reads the instance's nonce with `PROBE_INSTANCE`, checks that the fixture's request gate refuses a
 label it does not serve and a word too many, sends `PROBE_FAULT_WORKER` so a worker thread of the
 fixture faults, and requires svcmgr's `service died: crasher-once` line and its `not restarted by
@@ -1081,7 +1085,7 @@ must refuse its own labels for the badge's kind. With `stopsrc` declared, the ph
 svcmgr creates the source contained: through `caps[35]`, `LIST_PROCESSES` must list one new process
 named `/system/tests/fixtures/service-modes`, the job's first argv word, after `START_JOB`; once the
 fixture has exited (`EXIT`, which leaves the job running) and its next instance answers `PROBE` with
-a new nonce, the job's badge must leave the list within 2 s. With `crasher-worker` declared,
+a new nonce, the job's badge must leave the list. With `crasher-worker` declared,
 `STOP_CANDIDATE` of its listed key must reply `SUCCESS`, the fixture must then answer
 `PROBE_INSTANCE` with a new instance's nonce, the restart its `on_failure` policy makes of the
 `EXIT_KILLED` death, and the same key must then reply `NO_CANDIDATE`; without it, the phase logs the
@@ -1181,7 +1185,7 @@ and `crashd_hold_share`. `swapd` waits again before each of its two write-outs, 
 before its second and third fills, and `crashd_hold_share` before each attempt. oomd stops both in a
 phase that holds memory critical for its grace, and sessiond starts each again 10 s later once the
 level is below critical; a leader whose start met the next fill would find no page for its heap and
-log a `FATAL:` line, which fails the boot. The wait lasts, for at most 60 s, until sessiond lists a
+log a `FATAL:` line, which fails the boot. The wait lasts until sessiond lists a
 session of each through its stop SEND (`caps[36]`) and no leader is still making its heap: each
 process listed without a name, as the leaders and a few services are, refuses the attach through
 `caps[35]`, or has its main thread in a wait other than an IPC call. It logs `<phase>: boot servers
@@ -1212,7 +1216,7 @@ registry (`svctest_fixtures::statements::REGISTRY_RECORDS`, four records and one
 logged `owner registry read, records=4 damaged=1`; in any other, none, logged absent. In both,
 sessiond must have logged the owner of `operator` that svctest derives from the pin of the root that
 verified `operator`'s profile and the profile's name ([sessiond](../sessiond/README.md)). It then
-reads the log again, waiting up to 30 s from its start for the boot sessions of the services layer's
+reads the log again, waiting for the boot sessions of the services layer's
 `echo-server`, `required`, `dependent`, `server`, `app-server`, `revoke-server` and `owner-server`
 profiles, for the three lines of `other-hidden`'s refused start, and for `required`'s and
 `app-server`'s image grants taken, and fails unless sessiond started the boot session of `required`
@@ -1262,13 +1266,13 @@ operator profile's view with its leader app's storage; `files` on it is the owne
 `data`, which the session does not hold, is not found; a namespace request on the copy of the
 resolver it gives fourth, and `RESOLVE_COMMAND` on the view's root, are each refused
 `REQUEST_REFUSED` with `Refusal::WrongKind`. Once the leader's exit has ended the session, none of
-the four copies nor the node reached through the first answers `NS_STAT` within 5 s, the 600
+the four copies nor the node reached through the first answers `NS_STAT`, the 600
 capabilities svctest derived from the copy of the view root, more than one `SYS_CAP_REVOKE` covers,
 are gone within 30 s, and `HOLD_ROOTS` of the ended key replies `NO_SESSION`. A session of the
 `composed` profile, whose sets are the image set and both of the services layer's test sets, has the
 view service log the clash of the command name `identity`, which the fixtures set's identity app and
 the composition set's twin both export, and the composition set's row of the identity app under
-another root refused, read through `caps[6]` within 5 s: as a second root when the test statement is
+another root refused, read through `caps[6]`: as a second root when the test statement is
 staged, since the row's pin is then the machine test root's, which the session's tree trusts, and as
 of a root the session does not trust otherwise; its `/commands` lists
 `test.seraph.identity:identity` and `test.seraph.composition.twin:identity` and not `identity`, and
@@ -1308,7 +1312,7 @@ storage is its view's, in memory ([viewd](../viewd/docs/tmpfs.md); `src/phases/s
 A session of `keep-client`, whose profile uses the endpoint `echo` of `app-server` (an app-led
 server, `leader = app test.seraph.server server`, which admits it by its own `clients`, restarted
 once, its endpoint originals kept), calls it; a stop of `app-server`'s session, found by its rank
-`rank_session(10)`, is followed within 5 s by a session under a new key, and the same client's call
+`rank_session(10)`, is followed by a session under a new key, and the same client's call
 is answered with the same identity; before it, the `app-server` leader, asked by the client, finds
 that its root lists no `files` and that `/files` is not found, an ask its image grants leave out,
 and that `/temp`, one they grant, is found, and resolves its own app on a job badge it mints, which
@@ -1335,8 +1339,8 @@ profile sets no `administration` and whose grants name both, the job holds `logd
 The `sessiond_share` phase (`phases/session_share.rs`, right after `sessiond_operator`) shows what
 the holder of one operator SEND can take of sessiond ([sessiond](../sessiond/README.md) § Service
 threads). It registers 20 interfaces one after another (`REVOKED_ROUNDS`, more than sessiond's wait
-set reserves room for), revokes each one's end queue and posts to it, and sessiond must end each
-within 5 s; an interface whose queue is revoked and never posted to must end once the revoked queue
+set reserves room for), revokes each one's end queue and posts to it, and sessiond must end each;
+an interface whose queue is revoked and never posted to must end once the revoked queue
 of another is dropped. It registers interfaces until one is refused `TABLE_FULL`, at most 8
 (`INTERFACES_PER_BADGE`), and, once they ended, as many again. Then 64 threads (`FLOOD_THREADS`)
 send `OPEN_SESSION` without a pause while the phase opens and closes three sessions of its own: at
@@ -1352,8 +1356,8 @@ The `vfsd_unmount_busy_then_forced` and `vfsd_unmount_remount` phases show the r
 `owner-server`, a boot server that keeps its owner's storage and restarts 10 s after an end, held
 while `/data/owners` is unmounted and not charged: a stop of its session just before the forced
 unmount is charged, sessiond logging the restarts left, its session ended by the unmount is held
-with the same restarts left, and after the remount its session is listed (`rank_session(12)`) within
-20 s, which covers the backoff of a restart still due when the mount returns. The
+with the same restarts left, and after the remount its session is listed (`rank_session(12)`),
+after the backoff of a restart still due when the mount returns. The
 `vfsd_owners_watch` phase before them, whose forced unmount ends that session first, waits the same
 way after its remount, so `vfsd_unmount_busy_then_forced` finds the server started.
 
@@ -1361,7 +1365,7 @@ The `sessiond_restart` phase (`phases/session_restart.rs`, after the unmount and
 records the keys of the sessions sessiond lists, kills sessiond through `caps[35]`, and waits for
 svcmgr's restart and for sessiond's `started at boot` lines of `app-server`, `revoke-server` and
 `owner-server`, `app-server` among them though the first instance had closed it, for as long as the
-restart makes progress ([Waits on a restart](#waits-on-a-restart)); no older key is
+restart makes progress ([Waits on the system](#waits-on-the-system)); no older key is
 listed, and a new `keep-client` session's call is answered with another identity than the one the
 `sessiond_operator` phase recorded.
 
@@ -1388,10 +1392,10 @@ names another. An open of `unbound` (bound to no interface), `server` (started a
 `bound-boot` (refused at load) and `absent` (no such file) replies `PROFILE_REFUSED`, and sessiond
 logs the refused open of `unbound`; an open with no profile name is refused by the gate
 (`Refusal::WordCount`). A stop of the `server` profile's boot session, found among the candidates by
-its rank `rank_session(7)`, is followed within 5 s by a session of it under a new key, and a stop of
+its rank `rank_session(7)`, is followed by a session of it under a new key, and a stop of
 that one, its one restart spent, by none a second later. A stop of the `required` profile's boot
 session (`rank_session(6)`, a 2 s backoff), then of the `dependent` one's (`rank_session(8)`, a 100
-ms backoff), which requires it, is followed within 10 s by sessiond's log of the wait of
+ms backoff), which requires it, is followed by sessiond's log of the wait of
 `dependent`'s restart, then of `required`'s start and of `dependent`'s, after which each has a
 session. A job of a `no-opt-out` session, the crashme fixture's `declare` mode, is refused
 `DECLARE_NO_DEBUG` and `DECLARE_NO_CORE` `UNAUTHORIZED`, and one of an operator session is answered

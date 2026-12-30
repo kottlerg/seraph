@@ -126,6 +126,7 @@ use logd_slot_table::{HISTORY_BYTES_MAX, HISTORY_BYTES_MIN, HOLD_WINDOW, PER_SLO
 use syscall_abi::FAULT_CLASS_EXCEPTION;
 
 use crate::bootstrap::Caps;
+use crate::phases::progress::Progress;
 use crate::runner::Phase;
 use crate::suspend::{Suspended, Suspender};
 
@@ -185,9 +186,9 @@ const STALL_BOUND: Duration = Duration::from_millis(SINK_STALL_MS as u64);
 /// stopped sink driver would wait for the stall bound.
 const ANSWERED: Duration = Duration::from_millis(SINK_STALL_MS as u64 / 2);
 
-/// How long the phase waits, at most, for the killed driver to be gone, for
-/// its restart, and for a notice of logd's.
-const DEATH_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the phase waits, at most, for a flush that ends once the serial
+/// driver runs: one made before its first case, and one made to restore it.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// logd's answer to one line ([`send_line`]).
 enum Answer
@@ -210,9 +211,9 @@ pub fn logd_sinks_phase(caps: &Caps)
 
     // Each case starts with logd's serial sink holding senders and holding
     // none of svctest's lines; see the module documentation.
-    flush_while_running(caps, "logd_sinks", DEATH_TIMEOUT).unwrap_or_else(|e| panic!("{e}"));
+    flush_while_running(caps, "logd_sinks", FLUSH_TIMEOUT).unwrap_or_else(|e| panic!("{e}"));
     framebuffer_cases(caps);
-    flush_while_running(caps, "logd_sinks", DEATH_TIMEOUT).unwrap_or_else(|e| panic!("{e}"));
+    flush_while_running(caps, "logd_sinks", FLUSH_TIMEOUT).unwrap_or_else(|e| panic!("{e}"));
 
     let serial = super::crash::badge_named(authority, SERIAL_NAME)
         .expect("logd_sinks: LIST_PROCESSES lists no serial driver");
@@ -229,7 +230,7 @@ pub fn logd_sinks_phase(caps: &Caps)
     });
     // The sink is stalled until its write in flight returns; a failure's
     // marker reaches serial only once it holds senders again.
-    let restored = flush_while_running(caps, "logd_sinks", DEATH_TIMEOUT);
+    let restored = flush_while_running(caps, "logd_sinks", FLUSH_TIMEOUT);
     let (taken, hint) = checked.unwrap_or_else(|e| panic!("{e}"));
     restored.unwrap_or_else(|e| panic!("{e}"));
     std::os::seraph::log!(
@@ -487,32 +488,27 @@ fn fb_notices(query: u64) -> Vec<(u64, u64)>
 }
 
 /// Wait until logd's history holds a notice counting lines its framebuffer
-/// sink dropped that is not among `before` ([`fb_notices`] before the case),
-/// within [`DEATH_TIMEOUT`]: a new notice, or one logd updated in place with
+/// sink dropped that is not among `before` ([`fb_notices`] before the case):
+/// a new notice, or one logd updated in place with
 /// a new count, since logd adds the sink's drops to its notice while the
 /// sink has not written it (`services/logd/docs/sinks.md` § Drops). `what`
 /// names the event that lets the sink's writer go on. The count it names.
 fn await_fb_notice(query: u64, before: &[(u64, u64)], what: &str) -> u64
 {
-    let start_at = Instant::now();
-    loop
-    {
-        let mut count = None;
-        super::procmgr::logd_history_each(query, Some(LOG_BADGE_LOGD), |entry| {
-            count = fb_drop_count(entry.bytes).filter(|&n| !before.contains(&(entry.seq, n)));
-            count.is_none()
-        });
-        if let Some(count) = count
-        {
-            return count;
-        }
-        assert!(
-            start_at.elapsed() < DEATH_TIMEOUT,
-            "logd_sinks: logd retained no notice of the framebuffer's drops within {} s of {what}",
-            DEATH_TIMEOUT.as_secs()
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    Progress::new(query)
+        .until(Duration::from_millis(10), |_| {
+            let mut count = None;
+            super::procmgr::logd_history_each(query, Some(LOG_BADGE_LOGD), |entry| {
+                count = fb_drop_count(entry.bytes).filter(|&n| !before.contains(&(entry.seq, n)));
+                count.is_none()
+            });
+            count
+        })
+        .unwrap_or_else(|why| {
+            panic!(
+                "logd_sinks: logd retained no notice of the framebuffer's drops after {what}: {why}"
+            )
+        })
 }
 
 /// The count of a notice `framebuffer: <n> lines dropped`, with or without
@@ -557,7 +553,7 @@ pub fn logd_flush_phase(caps: &Caps)
     detach(authority, serial, threads, "serial");
     // As after the serial case of `logd_sinks`: the next phase's failure
     // marker reaches serial only once the sink holds senders again.
-    let restored = flush_while_running(caps, "logd_flush", DEATH_TIMEOUT);
+    let restored = flush_while_running(caps, "logd_flush", FLUSH_TIMEOUT);
     let (hint, took) = answered.unwrap_or_else(|e| panic!("{e}"));
     restored.unwrap_or_else(|e| panic!("{e}"));
     std::os::seraph::log!(
@@ -803,41 +799,35 @@ fn await_withdrawn(class: u64)
         "logd_sinks: no devmgr.class.framebuffer-deny seed"
     );
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    let start_at = Instant::now();
-    loop
-    {
-        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-        match unsafe { ipc::query_device(class, 0, ipc_buf) }
-        {
-            Ok(copy) =>
+    Progress::start()
+        .until(Duration::from_millis(10), |_| {
+            // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+            match unsafe { ipc::query_device(class, 0, ipc_buf) }
             {
-                let _ = syscall::cap_delete(copy);
+                Ok(copy) =>
+                {
+                    let _ = syscall::cap_delete(copy);
+                    None
+                }
+                Err(ipc::ClassCallError::Refused(ipc::devmgr_errors::WITHDRAWN)) => Some(()),
+                Err(e) => panic!("logd_sinks: querying the framebuffer class ({e:?})"),
             }
-            Err(ipc::ClassCallError::Refused(ipc::devmgr_errors::WITHDRAWN)) => return,
-            Err(e) => panic!("logd_sinks: querying the framebuffer class ({e:?})"),
-        }
-        assert!(
-            start_at.elapsed() < DEATH_TIMEOUT,
-            "logd_sinks: devmgr has not withdrawn the killed framebuffer driver"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        })
+        .unwrap_or_else(|why| {
+            panic!("logd_sinks: devmgr has not withdrawn the killed framebuffer driver: {why}")
+        });
 }
 
 /// Wait until `LIST_PROCESSES` no longer lists `process`, the driver named
 /// `what` whose process name is `name`.
 pub(super) fn await_gone(authority: u64, process: u64, name: &[u8], what: &str)
 {
-    let start_at = Instant::now();
-    while super::crash::find_listed(authority, |badge, listed| {
-        badge == process && listed == name
-    })
-    .is_some()
-    {
-        assert!(
-            start_at.elapsed() < DEATH_TIMEOUT,
-            "logd_sinks: the killed {what} driver is still listed"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    Progress::start()
+        .until(Duration::from_millis(10), |_| {
+            let listed = super::crash::find_listed(authority, |badge, listed| {
+                badge == process && listed == name
+            });
+            listed.is_none().then_some(())
+        })
+        .unwrap_or_else(|why| panic!("logd_sinks: the killed {what} is still listed: {why}"));
 }

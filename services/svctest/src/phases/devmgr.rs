@@ -157,6 +157,7 @@ use ipc::gate::{BadgeLayout, Table};
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
 use crate::phases::drivers::DEVICE_WAIT_MS;
+use crate::phases::progress::Progress;
 use crate::runner::Phase;
 use crate::suspend::Suspended;
 
@@ -857,37 +858,29 @@ fn on_demand_bind_phase(caps: &Caps)
 const DIED_IN_BOOTSTRAP: &str = "driver died in bootstrap";
 
 /// A line that holds `text` is in logd's history, read through `query`
-/// (`logd.query`); `missing` says what its absence means. Polled for at most
-/// [`DEVICE_WAIT_MS`], since a line reaches logd's history after its writer
-/// sends it.
+/// (`logd.query`); `missing` says what its absence means. Polled until
+/// [`Progress`] ends the wait, since a line reaches logd's history after its
+/// writer sends it.
 fn assert_logged(query: u64, text: &str, missing: &str)
 {
     assert!(
         query != 0,
         "devmgr_on_demand_bind: no logd.query cap seeded"
     );
-    let start = Instant::now();
-    let wait = Duration::from_millis(DEVICE_WAIT_MS);
-    loop
-    {
-        let logged = super::procmgr::logd_history_with(query, None, |entry| {
-            entry
-                .bytes
-                .windows(text.len())
-                .any(|w| w == text.as_bytes())
+    Progress::new(query)
+        .until(Duration::from_millis(10), |progress| {
+            let mut logged = false;
+            progress.read(|entry| {
+                logged |= entry
+                    .bytes
+                    .windows(text.len())
+                    .any(|w| w == text.as_bytes());
+            });
+            logged.then_some(())
         })
-        .into_iter()
-        .any(|hit| hit);
-        if logged
-        {
-            return;
-        }
-        assert!(
-            start.elapsed() < wait,
-            "devmgr_on_demand_bind: no line \"{text}\" within {wait:?}: {missing}"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        .unwrap_or_else(|why| {
+            panic!("devmgr_on_demand_bind: no line \"{text}\": {missing}: {why}")
+        });
 }
 /// The `test-fault` class's (`fault`) `ordinal`, whose fixture died, replies
 /// `WITHDRAWN` to `QUERY_DEVICE` and to `QUERY_DEVICE_LOCATION`.
@@ -981,33 +974,24 @@ fn assert_worker_fault_withdraws(fault: u64, fixture: u64, note: u64)
 /// it.
 fn assert_holds_returned(memmgr: u64, free_before: u64)
 {
-    // A test wait bound: it limits only how long the phase polls for the
-    // fixtures' pages to return before it fails.
-    const RECLAIM_POLLS: u32 = 300;
-
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let margin = (ipc::test_fault_labels::HOLD_BYTES / 2) as u64;
-    let mut free_after = free_bytes(memmgr, ipc_buf);
-    for _ in 0..RECLAIM_POLLS
-    {
-        if free_after
-            .checked_add(margin)
-            .expect("devmgr_on_demand_bind: free_after + margin overflowed")
-            >= free_before
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    let mut free_after = 0;
+    let returned = Progress::start().until(Duration::from_millis(10), |_| {
         free_after = free_bytes(memmgr, ipc_buf);
-    }
-    assert!(
-        free_after
+        let enough = free_after
             .checked_add(margin)
-            .expect("devmgr_on_demand_bind: free_after + margin overflowed")
-            >= free_before,
-        "devmgr_on_demand_bind: the never-ready or the refusing fixture's pages did not \
-         return (free_before={free_before} free_after={free_after}); it was not destroyed"
-    );
+            .expect("devmgr_on_demand_bind: free_after + margin overflowed");
+        (enough >= free_before).then_some(())
+    });
+    if let Err(why) = returned
+    {
+        panic!(
+            "devmgr_on_demand_bind: the never-ready or the refusing fixture's pages did not \
+             return (free_before={free_before} free_after={free_after}); it was not destroyed: \
+             {why}"
+        );
+    }
 }
 
 /// A pass binds a record at most once for the function that holds it: with no
@@ -1544,36 +1528,36 @@ fn stream_words(caps: &Caps, label: u64, phase: &str) -> [u64; 4]
     [reply.word(0), reply.word(1), reply.word(2), reply.word(3)]
 }
 
-/// Poll `DMA_STREAM_COUNT` until `rounds` rounds arrived, for at most
-/// `bound`, asserting that none failed.
-fn await_stream_rounds(caps: &Caps, rounds: u64, bound: Duration, phase: &str)
+/// Poll `DMA_STREAM_COUNT` until `rounds` rounds arrived, asserting that none
+/// failed. A round that arrives is a step of the wait's ([`Progress`]).
+fn await_stream_rounds(caps: &Caps, rounds: u64, phase: &str)
 {
-    let begun = Instant::now();
-    loop
-    {
+    let mut seen = 0;
+    let arrived = Progress::new(caps.logd_query).until(Duration::from_millis(10), |progress| {
         let [arrived, failed, ..] =
             stream_words(caps, ipc::test_dma_labels::DMA_STREAM_COUNT, phase);
         assert_eq!(
             failed, 0,
             "{phase}: {failed} stream rounds failed before the IOMMU driver was killed"
         );
-        if arrived >= rounds
+        if arrived != seen
         {
-            return;
+            seen = arrived;
+            progress.step();
         }
-        assert!(
-            begun.elapsed() < bound,
-            "{phase}: only {arrived} stream rounds arrived within {bound:?}"
-        );
-        std::thread::sleep(Duration::from_millis(10));
+        (arrived >= rounds).then_some(())
+    });
+    if let Err(why) = arrived
+    {
+        panic!("{phase}: only {seen} stream rounds arrived: {why}");
     }
 }
 
-/// Kill the IOMMU driver through `authority` and wait, for at most `bound`,
-/// for a live process of its name other than the killed one and for devmgr's
-/// [`IOMMU_RESTARTED`] line in logd's history (`logd.query`): the line's
-/// counts, domains attached again, mappings installed again, holds released.
-fn kill_and_await_restart(caps: &Caps, bound: Duration, phase: &str) -> (u64, u64, u64)
+/// Kill the IOMMU driver through `authority` and wait for a live process of
+/// its name other than the killed one and for devmgr's [`IOMMU_RESTARTED`]
+/// line in logd's history (`logd.query`): the line's counts, domains attached
+/// again, mappings installed again, holds released.
+fn kill_and_await_restart(caps: &Caps, phase: &str) -> (u64, u64, u64)
 {
     let authority = caps.debug_authority;
     let name = super::process_kill::IOMMU_NAME.as_bytes();
@@ -1581,32 +1565,31 @@ fn kill_and_await_restart(caps: &Caps, bound: Duration, phase: &str) -> (u64, u6
         .unwrap_or_else(|| panic!("{phase}: LIST_PROCESSES lists no IOMMU driver"));
     super::process_kill::kill(authority, killed, "the IOMMU driver", phase);
 
-    let begun = Instant::now();
-    loop
-    {
-        let new_instance = super::crash::badges_named(authority, name)
+    let mut new_instance = false;
+    let restarted = Progress::new(caps.logd_query).until(Duration::from_millis(50), |progress| {
+        new_instance = super::crash::badges_named(authority, name)
             .into_iter()
             .any(|badge| badge != killed);
-        if new_instance
+        if !new_instance
         {
-            let line = super::procmgr::logd_history_with(caps.logd_query, None, |entry| {
-                parse_restarted(entry.bytes)
-            })
-            .into_iter()
-            .flatten()
-            .next();
-            if let Some(counts) = line
-            {
-                return counts;
-            }
+            return None;
         }
-        assert!(
-            begun.elapsed() < bound,
+        // Newest first, so the first match is the newest.
+        let mut counts = None;
+        progress.read(|entry| {
+            if counts.is_none()
+            {
+                counts = parse_restarted(entry.bytes);
+            }
+        });
+        counts
+    });
+    restarted.unwrap_or_else(|why| {
+        panic!(
             "{phase}: no new IOMMU driver instance with a '{IOMMU_RESTARTED}' line from devmgr \
-             within {bound:?} (new instance listed: {new_instance})"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+             (new instance listed: {new_instance}): {why}"
+        )
+    })
 }
 
 /// A page svctest lent the `test-dma` fixture's device (`DMA_MAP`) and then
@@ -1699,11 +1682,6 @@ fn iommu_restart_phase(caps: &Caps)
 {
     use ipc::test_dma_labels::{DMA_STREAM_COUNT, DMA_STREAM_START, DMA_STREAM_STOP};
 
-    // A test wait bound: how long the stream may take to arrive at its first
-    // rounds.
-    const STREAM_BOUND: Duration = Duration::from_secs(5);
-    // A test wait bound: how long the restart may take.
-    const RESTART_BOUND: Duration = Duration::from_secs(30);
     // Rounds the stream must have made before the kill.
     const ROUNDS_BEFORE: u64 = 8;
     const PHASE: &str = "devmgr_iommu_restart";
@@ -1733,9 +1711,9 @@ fn iommu_restart_phase(caps: &Caps)
         );
         return;
     }
-    await_stream_rounds(caps, ROUNDS_BEFORE, STREAM_BOUND, PHASE);
+    await_stream_rounds(caps, ROUNDS_BEFORE, PHASE);
     let loan = RevokedLoan::new(caps, PHASE);
-    let (domains, mappings, holds) = kill_and_await_restart(caps, RESTART_BOUND, PHASE);
+    let (domains, mappings, holds) = kill_and_await_restart(caps, PHASE);
     assert!(
         holds >= 1,
         "{PHASE}: devmgr released {holds} holds after the restart, expected at least one"
@@ -1839,9 +1817,7 @@ fn iommu_no_answer_phase(caps: &Caps)
 /// last phase that uses the fixture: none serves the class afterwards.
 fn msi_release_phase(caps: &Caps)
 {
-    // A test wait bound: it limits only how long the phase polls for the
-    // withdrawal, and then for the revocation, before it fails.
-    const WITHDRAW_POLLS: u32 = 300;
+    const WITHDRAW_POLL: Duration = Duration::from_millis(10);
 
     let copied = call_test_dma(
         caps,
@@ -1869,40 +1845,28 @@ fn msi_release_phase(caps: &Caps)
         ipc::devmgr_errors::SUCCESS,
         "devmgr_msi_release: FIXTURE_EXIT status"
     );
-    let mut query = query_class(caps.test_dma_class, 0, "test-dma");
-    for _ in 1..WITHDRAW_POLLS
-    {
-        if query == Err(ipc::devmgr_errors::WITHDRAWN)
-        {
-            break;
-        }
+    let mut query = Ok(0);
+    let withdrawn = Progress::new(caps.logd_query).until(WITHDRAW_POLL, |_| {
+        query = query_class(caps.test_dma_class, 0, "test-dma");
         if let Ok(cap) = query
         {
             let _ = syscall::cap_delete(cap);
         }
-        std::thread::sleep(Duration::from_millis(10));
-        query = query_class(caps.test_dma_class, 0, "test-dma");
-    }
-    if let Ok(cap) = query
+        (query == Err(ipc::devmgr_errors::WITHDRAWN)).then_some(())
+    });
+    if let Err(why) = withdrawn
     {
-        let _ = syscall::cap_delete(cap);
+        panic!(
+            "devmgr_msi_release: the exited fixture was not withdrawn (last query {query:?}): {why}"
+        );
     }
-    assert_eq!(
-        query,
-        Err(ipc::devmgr_errors::WITHDRAWN),
-        "devmgr_msi_release: the exited fixture was not withdrawn"
-    );
-    for _ in 0..WITHDRAW_POLLS
-    {
-        if !alive(interrupt)
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        !alive(interrupt),
-        "devmgr_msi_release: a copy of the withdrawn fixture's Interrupt cap outlived it"
-    );
+    Progress::new(caps.logd_query)
+        .until(WITHDRAW_POLL, |_| (!alive(interrupt)).then_some(()))
+        .unwrap_or_else(|why| {
+            panic!(
+                "devmgr_msi_release: a copy of the withdrawn fixture's Interrupt cap outlived it: \
+                 {why}"
+            )
+        });
     crate::phases::memmgr::ram_accounted_identity_phase(caps);
 }

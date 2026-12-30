@@ -68,13 +68,14 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::seraph::{reserve_pages, unreserve_pages};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio, exit};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 use syscall_abi::PAGE_SIZE;
 
 use crate::bootstrap::Caps;
 use crate::phases::heap_commit::commit_fitting;
+use crate::phases::progress::Progress;
 use crate::phases::session_servers::ServersUp;
 use crate::runner::Phase;
 
@@ -110,10 +111,8 @@ const MIN_ALLOWANCE_PAGES: u64 = 4 * PAST_MARGIN_PAGES;
 
 /// Bytes of svctest's stack the window may use, touched before it.
 const STACK_TOUCH_BYTES: usize = 16 * 1024;
-/// How long the phase waits for crashd's lines after the child's exit: crashd
-/// logs a resume after its reply. A test wait bound.
-const LOG_WAIT: Duration = Duration::from_secs(10);
-/// How often the phase reads logd's history while it waits.
+/// How often the phase reads logd's history while it waits for crashd's lines
+/// after the child's exit: crashd logs a resume after its reply.
 const LOG_POLL: Duration = Duration::from_millis(50);
 
 /// crashd's line for a hold of a commit overrun.
@@ -548,16 +547,17 @@ fn write_past_draw_room(up: ServersUp, query: u64, phase: &'static str, first: u
         "{phase}: the writer exited {status:?} after its read-back ({WRITER_CORRUPT}=a page read \
          back other than written, {WRITER_BAD_LINE}=a line from svctest was not the one expected)"
     );
-    let waited = Instant::now();
-    loop
-    {
-        lines.read(query);
-        if lines.resumed >= lines.held || waited.elapsed() > LOG_WAIT
-        {
-            break;
-        }
-        std::thread::sleep(LOG_POLL);
-    }
+    Progress::new(query)
+        .until(LOG_POLL, |_| {
+            lines.read(query);
+            (lines.resumed >= lines.held).then_some(())
+        })
+        .unwrap_or_else(|why| {
+            panic!(
+                "{phase}: crashd logged {} holds of the writer and {} resumes: {why}",
+                lines.held, lines.resumed
+            )
+        });
     assert_eq!(
         (lines.timed_out, lines.not_held, lines.crashes),
         (0, 0, 0),

@@ -30,10 +30,10 @@ pub mod child_stack_guard;
 pub mod cpu_stop_restart;
 pub mod cross_cspace_revoke_no_alias;
 pub mod cspace_nested_teardown;
-pub mod cspace_release_continued;
 pub mod cspace_waiters_teardown;
 pub mod death_notification_late_bind;
 pub mod death_observer_outlives_queue_caps;
+pub mod delete_continued;
 pub mod destroyed_source_interrupts;
 pub mod device_buffer;
 pub mod direct_switch_order;
@@ -204,20 +204,44 @@ pub fn run_all(ctx: &TestContext)
         cspace_waiters_teardown::run(ctx)
     );
     run_integration_test!(
-        "integration::cspace_release_continued::gives_way",
-        cspace_release_continued::gives_way(ctx)
+        "integration::delete_continued::gives_way_cspace",
+        delete_continued::gives_way(ctx, delete_continued::CSPACE)
     );
     run_integration_test!(
-        "integration::cspace_release_continued::thread_ends",
-        cspace_release_continued::thread_ends(ctx)
+        "integration::delete_continued::gives_way_thread",
+        delete_continued::gives_way(ctx, delete_continued::THREAD)
     );
     run_integration_test!(
-        "integration::cspace_release_continued::another_delete",
-        cspace_release_continued::another_delete(ctx)
+        "integration::delete_continued::thread_ends_cspace",
+        delete_continued::thread_ends(ctx, delete_continued::CSPACE)
     );
     run_integration_test!(
-        "integration::cspace_release_continued::woken_at_its_steps",
-        cspace_release_continued::woken_at_its_steps(ctx)
+        "integration::delete_continued::thread_ends_thread",
+        delete_continued::thread_ends(ctx, delete_continued::THREAD)
+    );
+    run_integration_test!(
+        "integration::delete_continued::another_delete_cspace",
+        delete_continued::another_delete(ctx, delete_continued::CSPACE, delete_continued::THREAD)
+    );
+    run_integration_test!(
+        "integration::delete_continued::another_delete_thread",
+        delete_continued::another_delete(ctx, delete_continued::THREAD, delete_continued::THREAD)
+    );
+    run_integration_test!(
+        "integration::delete_continued::another_delete_mixed",
+        delete_continued::another_delete(ctx, delete_continued::THREAD, delete_continued::CSPACE)
+    );
+    run_integration_test!(
+        "integration::delete_continued::woken_at_its_steps_cspace",
+        delete_continued::woken_at_its_steps(ctx, delete_continued::CSPACE)
+    );
+    run_integration_test!(
+        "integration::delete_continued::woken_at_its_steps_thread",
+        delete_continued::woken_at_its_steps(ctx, delete_continued::THREAD)
+    );
+    run_integration_test!(
+        "integration::delete_continued::callers_end",
+        delete_continued::callers_end(ctx)
     );
     run_integration_test!(
         "integration::mem_map_retyped_refused",

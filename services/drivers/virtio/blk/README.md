@@ -22,8 +22,12 @@ virtio/blk/
     │                          #   bound), sweep queues, outcome-to-reply mapping, request timing
     │                          #   (host-tested)
     ├── jobs.rs                # The queue of the devmgr thread's work (host-tested)
-    ├── main.rs                # Driver entry, IPC service loop, region handlers, sweeper and
-    │                          #   reaper threads, interrupt-service thread, fail-stop
+    ├── sleep.rs               # The hold of a system sleep, and the control thread's side of it
+    │                          #   (host-tested)
+    ├── main.rs                # Driver entry, IPC service loop, region handlers, sweeper, reaper
+    │                          #   and control threads, interrupt-service thread, fail-stop
+    ├── device.rs              # The device's bring-up, at the start and after a sleep, and how it
+    │                          #   is taken down for one
     ├── dma.rs                 # The devmgr thread: DMA_MAP and DMA_UNMAP of the regions
     ├── headroom.rs            # The driver's own CSpace held above its low-water mark
     └── io.rs                  # IoLayout (header + status DMA), descriptor chain submission
@@ -58,9 +62,8 @@ carrying `MOUNT_AUTHORITY`. The delegation chain is owned by
 
 The driver is kept through a system sleep
 ([docs/power-management.md](../../../../docs/power-management.md#devices) § Devices): its
-declaration says so, the end round also carries the RECV of its control endpoint, and each request
-passes the gate of [`driver-power`](../../power/README.md). It refuses devmgr's `SUSPEND`, which
-aborts the sleep, since it has no code that suspends its device (`driver_power::Refuses`).
+declaration says so, the end round also carries the RECV of its control endpoint, and § System Sleep
+says how it takes devmgr's `SUSPEND` and `RESUME`.
 
 The driver serves two kinds of endpoint. The **service endpoint** is the one devmgr made. Each
 partition grant has a **grant endpoint** of its own, which the driver makes at the registration as
@@ -90,8 +93,8 @@ a partition cap shares the partition badge, so the partition badge alone names
 no region. The badges of the kinds never collide. Each registration takes a fresh
 identity from a counter that only grows, so a region cap of an ended
 registration names nothing. The badges of a fourth kind (`blk_labels::DRIVER`, kind 2) are held
-only by two threads of the driver's own, the sweeper and the devmgr thread (§ DMA
-Discipline).
+only by three threads of the driver's own, the sweeper and the devmgr thread (§ DMA
+Discipline) and the control thread (§ System Sleep).
 
 ### Service order
 
@@ -102,12 +105,12 @@ ready behind the others
 ([ipc-internals.md](../../../../core/kernel/docs/ipc-internals.md) § Wait Set), so:
 
 - A request on the service endpoint waits for the request in service and for those ahead of it on
-  that endpoint, and for no grant's backlog. The endpoint's senders are the holder of the
-  whole-disk cap and of the grant caps (vfsd, whose threads each wait for the answer), and two
-  threads of the driver's, each with one request there at a time: the sweeper, which sends one for
-  each region whose liveness cap its client dropped, and the devmgr thread, which sends one for
-  each region devmgr answered for. A region's registration was itself served before, so a holder
-  makes neither send faster than its own turns let it register.
+  that endpoint, and for no grant's backlog. The endpoint's senders are the holder of the whole-disk
+  cap and of the grant caps (vfsd, whose threads each wait for the answer), and three threads of the
+  driver's, each with one request there at a time: the sweeper, which sends one for each region
+  whose liveness cap its client dropped, the devmgr thread, which sends one for each region devmgr
+  answered for, and the control thread, which passes on devmgr's verbs. A region's registration was
+  itself served before, so a holder makes neither send faster than its own turns let it register.
 - A request on a grant endpoint waits, besides, for at most one request of every other grant that
   has one waiting, and for those ahead of it on its own endpoint. A holder that keeps many
   requests queued delays itself.
@@ -125,17 +128,15 @@ unmapped.
 The two waits give `blk_labels::BLK_ANSWER_TIMEOUT_MS` (60 s) its meaning. It is past the first,
 since the longest request in service is a transfer, which ends within 50 s, with a reset within 5 s
 after a lost one. No answer on the service endpoint by the bound therefore says that the driver has
-failed, unless a system sleep holds it, and an answer `REGION_PENDING` within it that the driver
-waits. The bound does not cover the second wait, so silence on a partition or region cap says
-nothing of the driver, and the filesystem drivers and swapd wait for its answer without a bound.
+failed, and an answer `REGION_PENDING` within it that the driver waits, for devmgr or for the end of
+a system sleep. The bound does not cover the second wait, so silence on a partition or region cap
+says nothing of the driver, and the filesystem drivers and swapd wait for its answer without a
+bound.
 
-The sleep is the exception on both. The gate of [`driver-power`](../../power/README.md) holds every
-request from devmgr's `SUSPEND`, refused or not, to its `RESUME`. The hold lasts through devmgr's
-steps for the other kept drivers and, when the owner of the device phase is lost, for the 60 s
-devmgr waits for its next step
-([docs/power-management.md](../../../../docs/power-management.md#devices) § Devices), so it has no
-fixed bound and can outlast this one while the driver is healthy. vfsd gives up a driver so held as
-it does a failed one ([#1938](https://github.com/kottlerg/seraph/issues/1938)).
+A system sleep changes neither. While it holds the device the service endpoint is answered, and the
+requests on the partition and region caps of a grant wait for its end, which no fixed bound covers:
+the hold lasts through devmgr's steps for the other kept drivers and, when the owner of the device
+phase is lost, for the 60 s devmgr waits for its next step (§ System Sleep).
 
 ---
 
@@ -333,7 +334,7 @@ cap.
 | 5 | `INVALID_MEMORY_CAP` | The offset is not a block multiple, the run passes the region's end, the count is 0 or past the u32 descriptor length, or the region is one the device only reads |
 | 7 | `DEVICE_FAULT` | No usable completion: the request could not be queued, the device wrote a status outside `VirtIO`'s set, or the device lost the request; after a lost request, every later request (see DMA Discipline); or devmgr refused the region for a reason other than its bounds. The region stays registered |
 | 8 | `REGION_LIMIT` | devmgr refused the region at one of its bounds |
-| 9 | `REGION_PENDING` | devmgr has not answered for the region yet: the driver waits, and has not failed |
+| 9 | `REGION_PENDING` | The region serves no transfer yet: devmgr has not answered for it, or a system sleep holds the device (§ System Sleep). The driver has not failed, and nothing was transferred |
 
 ### Label 8: `BLK_WRITE_REGION`
 
@@ -399,10 +400,11 @@ is the same too: the device is lost to it for good, whichever of the two it was
 
 Ask how the region stands. Sent on its region cap, with no data word. The call reaches neither
 devmgr nor the device, and is served after the driver has failed stop too. Reply: label 0 for a
-mapped region; `REGION_PENDING` (9) for one that waits for devmgr; `REGION_LIMIT` (8) or
-`DEVICE_FAULT` (7) for a refused one; or `OUT_OF_BOUNDS` (3) for a cap naming no live region.
+mapped region; `REGION_PENDING` (9) for one that waits for devmgr, and for a mapped one while a
+system sleep holds the device (§ System Sleep); `REGION_LIMIT` (8) or `DEVICE_FAULT` (7) for a
+refused one; or `OUT_OF_BOUNDS` (3) for a cap naming no live region.
 
-### Internal labels: `SWEEP` and `MAPPED`
+### Internal labels: `SWEEP`, `MAPPED`, `SUSPEND` and `RESUME`
 
 `virtio_blk::SWEEP` (`0x100`) is the sweeper thread's request to the service
 loop, `data[0]` the correlator of a sole-reference post and `data[1]` the
@@ -411,10 +413,12 @@ sweep queue it came from (§ DMA Discipline).
 `data[1]` and `data[2]` are what devmgr answered for it, the state and the device address. The
 service loop records it and signals the client, and answers `OUT_OF_BOUNDS` for a region that has
 ended meanwhile, whose mapping the thread then withdraws.
+`virtio_blk::SUSPEND` (`0x102`) and `virtio_blk::RESUME` (`0x103`) are the control thread's, with no
+data word: devmgr's verb of the name, answered with a `driver_power_labels` code (§ System Sleep).
 
 The service loop checks a request whose badge is of the `blk_labels::DRIVER` kind, which only the
-two threads' `SWEEPER_BADGE` and `DMA_BADGE` are, against `virtio_blk::OWN_TABLE`, whose two rows
-these are; on any other badge the labels are ones the driver does not define.
+three threads' `SWEEPER_BADGE`, `DMA_BADGE` and `POWER_BADGE` are, against `virtio_blk::OWN_TABLE`,
+whose four rows these are; on any other badge the labels are ones the driver does not define.
 
 ---
 
@@ -568,6 +572,50 @@ Teardown).
 The notify-after-avail-update memory-ordering pair (release fence on the
 producer, the device's implicit load-acquire on the doorbell MMIO)
 matches the VirtIO 1.2 §2.9.3 driver-notification contract.
+
+---
+
+## System Sleep
+
+devmgr takes the driver into a sleep with `SUSPEND` and back with `RESUME`
+([docs/power-management.md](../../../../docs/power-management.md#devices) § Devices). A control
+thread (`driver_power::start`) alone receives them, passes each to the service loop as a request on
+the service endpoint, and answers devmgr with what the loop answered. The loop alone touches the
+device and the queue, so it takes them down and sets them up itself, between two requests.
+
+**`SUSPEND`.** The loop tries the service endpoint before every other, so it takes the verb once the
+request in service has ended: a transfer in flight completes and is answered first. The control
+thread waits `driver_power::DRAIN_BOUND` for the loop. Past it the kernel withdraws the verb, devmgr
+is answered `BUSY`, which aborts the sleep, and the loop goes on serving. In the loop the driver
+
+1. resets the device and waits for the reset to be acknowledged, after which the device reaches no
+   memory and raises no interrupt;
+2. has the interrupt-service thread acknowledge what was delivered so far and stop.
+
+A device that does not acknowledge the reset is answered `FAILED`, and serves nothing until a
+`RESUME`.
+
+**While the device is down** the loop receives on the service endpoint alone. A partition's holder,
+a filesystem driver or swapd, has its requests queued on the grant's own endpoint, where they wait.
+On the service endpoint everything that needs no device is served: the geometry, a partition's
+registration and its retirement, a region's registration, unregistration and state, and what the
+sweeper and the devmgr thread send. A transfer, which there is vfsd's read of a partition table, is
+answered `REGION_PENDING`, and so is the state of a region that serves otherwise. The devmgr thread
+runs on: a `DMA_MAP` or `DMA_UNMAP` that devmgr holds back until its IOMMU driver serves again keeps
+neither verb waiting.
+
+**`RESUME`.** The driver sets the device up as at its start: reset, features, geometry, the vectors,
+and the queue over the rings it has, which it zeroes once the reset is acknowledged. The rings' and
+the regions' device addresses stand, since devmgr keeps the mappings. A device that accepts other
+features, or reports another geometry or a smaller queue, is not the one the clients hold, and the
+answer is `FAILED`, as for one that does not come back. The interrupt-service thread starts again
+last. A `RESUME` to a loop whose device serves changes nothing and succeeds. The control thread
+passes every one on, because the loop can have taken a `SUSPEND` just as its bound passed: it is
+then down although devmgr was answered `BUSY`, and the `RESUME` that follows every refusal brings it
+back.
+
+A driver that lost a request before the sleep (§ DMA Discipline) resets the device again and stays
+failed: its clients go on being answered `DEVICE_FAULT`, and both verbs succeed.
 
 ---
 

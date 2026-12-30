@@ -411,7 +411,7 @@ fn copy_of(disk: &[u8], size: usize, lba: u64) -> Result<Vec<GptEntry>, GptFault
 fn read_holds(disk: &[u8], size: usize)
 {
     let blocks = u64::try_from(disk.len().checked_div(size).unwrap_or(0)).unwrap_or(u64::MAX);
-    let result = read_gpt(size, blocks, room(), |lba, buf| {
+    let result = read_gpt(size, blocks, &mut room(), |lba, buf| {
         block_at(disk, lba, buf.len())
             .map(|block| buf.copy_from_slice(block))
             .is_some()

@@ -2149,7 +2149,7 @@ TPM emulator, and a TPM in every boot would make `swtpm` a requirement of every 
 `virt` machine does not decode) boots the default boot set twice, each time with a TPM 2.0 backed by
 an `swtpm` emulator the command starts on a fresh state directory, with the `device-sleep` recipe
 staged. Its fixture, a role of svctest, waits for the `hwrng` driver, takes the device phase of a
-system sleep up to the block driver's refusal, and aborts it
+system sleep to its last step before the sleep, and aborts it
 ([power-management.md](power-management.md#devices) § Devices):
 
 1. Boot with QEMU's `tpm-tis` device, the FIFO interface, and wait for the TPM driver's

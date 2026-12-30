@@ -1577,6 +1577,9 @@ dependencies = [
 [[package]]
 name = "vfsd-gpt"
 version = "0.1.8"
+dependencies = [
+ "ipc",
+]
 
 [[package]]
 name = "vfsd-grant"

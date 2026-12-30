@@ -1,10 +1,15 @@
 # power
 
-What a kept driver does in a system sleep (`driver-power`): the gate that keeps its requests off the
-device, and the answers to devmgr's `SUSPEND` and `RESUME` on its control endpoint
-([docs/power-management.md](../../../docs/power-management.md#devices) § Devices). The kept drivers
-use it: [`virtio/blk`](../virtio/blk/README.md), [`cmos`](../cmos/README.md),
-[`goldfish-rtc`](../goldfish-rtc/README.md) and [`tpm`](../tpm/README.md).
+What a kept driver does in a system sleep (`driver-power`): the answers to devmgr's `SUSPEND` and
+`RESUME` on its control endpoint, and a gate that keeps requests off the device
+([docs/power-management.md](../../../docs/power-management.md#devices) § Devices). Every kept driver
+answers through it. [`cmos`](../cmos/README.md), [`goldfish-rtc`](../goldfish-rtc/README.md) and
+[`tpm`](../tpm/README.md) use the gate; [`virtio/blk`](../virtio/blk/README.md) does not.
+
+- **`Kept`.** How a driver takes the two verbs. `Control`, below, implements it over a `Gate` and
+  suits a driver whose clients can wait for its answer. While the gate is closed the service loop
+  answers nobody, so a driver whose clients bound their wait, as vfsd does for a block driver, gives
+  a `Kept` of its own, which hands the verbs to a loop that goes on answering.
 
 - **Gate.** The driver keeps its device in a `Gate`, and its service loop runs each request through
   `Gate::pass`, which hands the device to one request at a time and holds a request back while the
@@ -21,8 +26,8 @@ use it: [`virtio/blk`](../virtio/blk/README.md), [`cmos`](../cmos/README.md),
   list) on a thread that does nothing else, so a `SUSPEND` is taken while the service loop is busy.
   Each request passes the gate table `driver_power_labels::TABLE`. A driver that was given no
   control endpoint, or whose thread does not start, fails its setup.
-- **`Power::begin`.** The control thread calls it once, before it takes a request, for what only
-  that thread can hold: `cmos` binds its I/O ports to it.
+- **`Kept::begin`, `Power::begin`.** The control thread calls it once, before it takes a request,
+  for what only that thread can hold: `cmos` binds its I/O ports to it.
 - **Alarm.** `alarm::Alarm` is the hooks of a clock's driver, over the clock's registers
   (`AlarmClock`) and its interrupt line (`Line`; `WakeLine` on Seraph). `SUSPEND` turns the clock's
   interrupts off, acknowledges the line, and sets the alarm last, so an alarm that passes from then
@@ -32,8 +37,6 @@ use it: [`virtio/blk`](../virtio/blk/README.md), [`cmos`](../cmos/README.md),
   stopped a CPU for it: a CPU that starts again signals its receivers whatever their devices did
   ([docs/device-management.md](../../../docs/device-management.md) § Interrupt Delivery), so after a
   wake it is always there. A clock without a line suspends without an alarm.
-- **`Refuses`.** The hooks of a driver that cannot suspend its device: every `SUSPEND` is refused,
-  which aborts the sleep, and the device serves on.
 
 The gate, the answers and the alarm's order are host-tested. The thread makes the syscalls and
 compiles only for the Seraph targets.

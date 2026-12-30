@@ -344,7 +344,8 @@ cap minted from it, may be dead already.
 **Reply (success)**: `label = 0`, empty body, no cap. The receive side is
 out of its wait set, both caps are deleted, and every filesystem session
 started on the endpoint has ended, its opens closed and its pages given
-back.
+back, a lent page's once every capability derived from it has ended, which
+can be after the reply ([§ Label 23](#label-23-fs_session), Session end).
 
 **Reply (error)**: `label = ipc::fs_errors::*`: `INVALID_ARGUMENT` for a
 zero key, `NOT_FOUND` when no endpoint has the key.
@@ -589,8 +590,8 @@ then releasing the session's node (`NODE_RELEASE`), which signals the driver; a
 session whose liveness cap is deleted and whose node lives on ends at the next
 sweep, or at the close of its last open. A client that deletes its liveness cap
 before it closes the session's last open has the session ended by that close,
-its charge returned before the reply. A session started on a per-session
-endpoint also ends when that endpoint ends ([§ Label
+its charge returned before the reply, but for such a lent page's. A session
+started on a per-session endpoint also ends when that endpoint ends ([§ Label
 26](#label-26-fs_end_session_endpoint)). Until the session ends its pages stay
 charged to its node, after the node's release too, and a page it needs then is
 refused with `INVALID_ARGUMENT`. When the driver dies, memmgr returns every page
@@ -865,8 +866,9 @@ memmgr, its charge with it, when its last record goes
 other opens. A close that leaves a session with no open, when its client
 holds no copy of the session's liveness cap any more, ends the session as a
 sweep would before the driver replies, so its whole charge is back on its
-node when the reply arrives ([§ Label 23](#label-23-fs_session), Session
-end).
+node when the reply arrives, but for a lent page whose client derived more
+from it than the driver's calls covered ([§ Label 23](#label-23-fs_session),
+Session end).
 
 **Request**
 

@@ -20,6 +20,7 @@ use crate::acpid::{
     Address, ConfigOp, PrtMode, Space, Window, WindowKind, pins_from_word, window_from_words,
 };
 use crate::acpid_request::{HotplugEvent, Request, decode};
+use crate::event_lines::Interrupt;
 use firmware_tables::fadt::SleepRegister;
 
 /// The operations a fuzz input's first byte names by its value: every one of
@@ -147,7 +148,12 @@ fn acceptable(op: RegistryOp, words: &[u64]) -> bool
                 && carried == labels::PRT_TABLE_WORDS
         }
         RegistryOp::HostBridge => carried == 1,
-        RegistryOp::AcpiResources => under(0, 9) && word(0).is_some_and(|w| w > 4) && carried == 1,
+        RegistryOp::AcpiResources =>
+        {
+            let register = under(0, 9) && word(0).is_some_and(|w| w > 4) && carried == 1;
+            let line = word(0) == Some(9) && under(1, 1 << 32) && under(2, 2) && carried == 3;
+            register || line
+        }
         RegistryOp::Hotplug => under(0, 2) && under(1, 1 << 32) && carried == 2,
         RegistryOp::AcpiTable
         | RegistryOp::SetDriversDir
@@ -262,10 +268,9 @@ fn reads_as(request: &Request, op: RegistryOp, words: &[u64]) -> bool
                     .all(|(&pins, &word)| lanes(pins) == word)
         }
         Request::HostBridge { ordinal } => op == RegistryOp::HostBridge && holds(0, *ordinal),
-        Request::Sci | Request::Reset | Request::Sleep(_) =>
+        Request::Sci | Request::Reset | Request::Sleep(_) | Request::EventLine(_) =>
         {
-            op == RegistryOp::AcpiResources
-                && words.first().and_then(|&w| claim(w)).as_ref() == Some(request)
+            op == RegistryOp::AcpiResources && claim(words).as_ref() == Some(request)
         }
         Request::Hotplug { event, port } =>
         {
@@ -279,15 +284,19 @@ fn reads_as(request: &Request, op: RegistryOp, words: &[u64]) -> bool
     }
 }
 
-/// The claim of the register record `word` of `QUERY_ACPI_RESOURCES` names.
-fn claim(word: u64) -> Option<Request>
+/// The claim of the resource the `words` of a `QUERY_ACPI_RESOURCES` name.
+fn claim(words: &[u64]) -> Option<Request>
 {
-    match word
+    match words
     {
-        labels::ACPI_SCI => Some(Request::Sci),
-        labels::ACPI_RESET => Some(Request::Reset),
-        labels::ACPI_SLEEP_CONTROL => Some(Request::Sleep(SleepRegister::Control)),
-        labels::ACPI_SLEEP_STATUS => Some(Request::Sleep(SleepRegister::Status)),
+        [labels::ACPI_SCI] => Some(Request::Sci),
+        [labels::ACPI_RESET] => Some(Request::Reset),
+        [labels::ACPI_SLEEP_CONTROL] => Some(Request::Sleep(SleepRegister::Control)),
+        [labels::ACPI_SLEEP_STATUS] => Some(Request::Sleep(SleepRegister::Status)),
+        &[labels::ACPI_EVENT_LINE, number, descriptor] => Some(Request::EventLine(Interrupt {
+            number: u32::try_from(number).ok()?,
+            isa: descriptor == labels::ACPI_EVENT_LINE_ISA,
+        })),
         _ => None,
     }
 }

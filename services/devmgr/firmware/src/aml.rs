@@ -645,7 +645,7 @@ impl<F: FnMut(CrsResource)> Emit<F>
     reason = "`level` and `active_low` are the descriptor's trigger and polarity flags, encoded \
               into the `IRQ_MODE_*` bits"
 )]
-const fn irq_mode(level: bool, active_low: bool) -> u64
+pub(crate) const fn irq_mode(level: bool, active_low: bool) -> u64
 {
     let mut mode = 0;
     if level

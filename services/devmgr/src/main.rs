@@ -1624,8 +1624,8 @@ impl Registry
             RegistryOp::AcpiResources => match worker_request::fixed_block(req.words())
             {
                 Some(block) => acpi::query_block(&self.firmware, block, reply),
-                // The SCI, `RESET_REG` and the sleep registers go to the
-                // control thread, which owns the interrupt lines and the kept
+                // The SCI, an event device's line, `RESET_REG` and the sleep
+                // registers go to the control thread, which owns the interrupt lines and the kept
                 // memory grants, and any other word is refused there.
                 None => self.acpi_request(req, reply),
             },
@@ -2445,7 +2445,8 @@ const LINE_OUT_OF_RANGE: i64 = syscall_abi::SyscallError::InvalidArgument as i64
 /// devmgr's interrupt lines: single-line `Interrupt` caps carved out of its
 /// Interrupt range cap, in any order (every line not yet carved stays in the
 /// range table, so a device whose GSI lies below one already carved still
-/// gets its line). A PCI device's line is held for the boot once carved
+/// gets its line). A PCI device's line, the SCI and an ACPI event device's line
+/// are held for the boot once carved
 /// ([`firmware::lines::HeldLines`], [`line_cap`](Self::line_cap)), and every
 /// device on it, the first included, gets a derivation of the held cap, so
 /// devices that share an `INTx` line each bind their own receiver on it
@@ -2582,9 +2583,11 @@ impl IrqRangeAllocator
 
     /// A device's own single-line cap on line `id`: a derivation of the
     /// line's held cap, the line carved off the range the first time any
-    /// device asks for it. The held cap routes the line in its mode
-    /// ([`line_mode`](Self::line_mode)) and holds the route
+    /// device asks for it. The held cap routes the line in `mode`, a PCI
+    /// line's or the SCI's by [`line_mode`](Self::line_mode) and an ACPI event
+    /// device's by its descriptor, and holds the route
     /// ([`route`](Self::route)), so the line keeps its target for the boot.
+    /// The kernel refuses the route of a held line in a second mode.
     /// The caller owns the derivation and releases it with its device; the
     /// held cap stays with devmgr.
     ///
@@ -2595,9 +2598,8 @@ impl IrqRangeAllocator
     /// or [`HoldError::NoMemory`]; [`LineError::Derive`] with the
     /// [`route`](Self::route) or `SYS_CAP_DERIVE` error, the line staying
     /// held.
-    fn line_cap(&mut self, id: u32) -> Result<u64, LineError<i64>>
+    fn line_cap(&mut self, id: u32, mode: u64) -> Result<u64, LineError<i64>>
     {
-        let mode = self.line_mode(id);
         let remap = self.remap.as_deref();
         let ranges = &mut self.ranges;
         self.held.derive(

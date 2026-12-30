@@ -269,6 +269,12 @@ service executes as built, since procmgr verified it.
   `acpid_request` (`services/devmgr/firmware/src/acpid_request.rs`), each held to its layout under
   the parser rule, and the words of the other requests devmgr answers without its control thread by
   `worker_request` (`services/devmgr/firmware/src/worker_request.rs`), held to theirs the same way.
+- devmgr gives acpid an interrupt line only as its own reading of the firmware's tables describes
+  it: the SCI by the FADT, and an interrupt that the `_CRS` of a Generic Event Device names in the
+  DSDT or an SSDT, with that reading's trigger and polarity. What acpid asks for selects from that
+  list and adds nothing to it, so neither a compromised acpid nor the AML it runs gets another
+  device's line (`EventLines::resolve` in `services/devmgr/firmware/src/event_lines.rs`;
+  [services/acpid/docs/devmgr.md](../services/acpid/docs/devmgr.md) § Event lines).
 - logd checks every request on the master log endpoint against `log_labels::TABLE`
   (`services/logd/src/main.rs`) and every request on a session's log endpoint against
   `log_labels::SESSION_TABLE` (`services/logd/src/sessions.rs`), through the same gate before any
@@ -936,6 +942,13 @@ service executes as built, since procmgr verified it.
   had below it, each of which it paid for, and its own derives shorten the tree as theirs do
   ([capability-internals.md](../core/kernel/docs/capability-internals.md#unfinished-revokes)
   § Unfinished Revokes).
+- A compromised acpid can hold masked each interrupt line devmgr gives it, by not acknowledging it.
+  A device the firmware put on the same line then signals no interrupt, and while the line owes its
+  acknowledgement the kernel refuses every system sleep (§ System Sleep).
+- The firmware's AML can power the machine off: a `Notify` of a control-method power button with the
+  value 0x80, by any method acpid runs, is a press, whether or not a person made one. Firmware is
+  trusted (§ Scope), so this counts as its fault and no attack, but a method that notifies without a
+  look at its device ends the run at the first signal of its line.
 - A server that receives through a Receive capability a client sent it pays, when it deletes the
   capability, for the end of every receive waiting on that endpoint, the client's included ([IPC
   Design § Endpoints](ipc-design.md#endpoints)). A server that receives on an endpoint it was sent,

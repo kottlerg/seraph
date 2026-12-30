@@ -6,8 +6,9 @@
 //! IPC labels for acpid's power surface, which pwrmgr calls.
 //!
 //! acpid runs the firmware's AML and holds the FADT's fixed register blocks
-//! and the SCI (`services/acpid/README.md`), so the ACPI sleep and reset
-//! sequences run in it and the fixed events reach the OS through it: pwrmgr,
+//! and the interrupts the firmware's events come on
+//! (`services/acpid/README.md`), so the ACPI sleep and reset sequences run in
+//! it and the power button reaches the OS through it: pwrmgr,
 //! the power policy, reaches them through a SEND badged
 //! [`acpid_labels::POWER_AUTHORITY`](crate::acpid_labels::POWER_AUTHORITY) (`acpid.power`). acpid checks
 //! every request against [`TABLE`] and then the words the operation carries.
@@ -62,14 +63,19 @@ pub const RESET: u64 = 2;
 /// ([`super::acpid_errors::SUCCESS`]): `data[0]` = the events, a mask of
 /// [`EVENT_POWER_BUTTON`]. An event is consumed by the reply that
 /// delivers it; one whose reply cannot be delivered (the caller died) is
-/// kept for the next `WAIT_EVENT`, and one acpid had not delivered when
-/// it died stays latched in the hardware and is delivered by the restarted
-/// acpid, unless a `SLEEP` that returned cleared its status first. One caller waits at a time: a `WAIT_EVENT` that arrives while
+/// kept for the next `WAIT_EVENT`. A press of the fixed button that acpid had
+/// not delivered when it died stays latched in the hardware and is delivered
+/// by the restarted acpid, unless a `SLEEP` that returned cleared its status
+/// first; a press of a control-method button is lost with the acpid whose
+/// method reported it, and one signalled by an edge while no acpid runs can be
+/// lost too.
+/// One caller waits at a time: a `WAIT_EVENT` that arrives while
 /// another waits takes its place, and the earlier one is replied
 /// [`super::acpid_errors::SUPERSEDED`]. Replies
 /// [`super::acpid_errors::NO_DEVICE`] when acpid has no event to wait
-/// for: devmgr served it no SCI or no `PM1a` event block, or the FADT
-/// declares no fixed power button (always on RISC-V).
+/// for: no fixed power button that the FADT declares and whose SCI and `PM1a`
+/// event block devmgr served, and no control-method button (`PNP0C0C`) that a
+/// Generic Event Device's line acpid took, or a GPE it handles, can report.
 pub const WAIT_EVENT: u64 = 3;
 
 /// Hand the caller what it needs to enter a sleep state itself, with no
@@ -175,8 +181,8 @@ pub const fn sleep_control_value(slp_typ: u16) -> u8
     typed | SLEEP_CONTROL_SLP_EN
 }
 
-/// [`WAIT_EVENT`]'s event bit: the fixed power button was pressed
-/// (`PWRBTN_STS`).
+/// [`WAIT_EVENT`]'s event bit: the power button was pressed, the fixed one
+/// (`PWRBTN_STS`) or a control-method one (`Notify` value 0x80).
 pub const EVENT_POWER_BUTTON: u64 = 1;
 
 /// Right of a client badge on acpid's service endpoint, right 0 of kind 0

@@ -130,9 +130,11 @@ fn block_holds(words: &[u64])
         "a fixed block read as another word"
     );
     let control = acpid_request::decode(RegistryOp::AcpiResources, words).is_ok();
+    let line = matches!(words, &[labels::ACPI_EVENT_LINE, number, descriptor]
+        if number < 1 << 32 && descriptor < 2);
     assert_eq!(
         block.is_some() ^ control,
-        one.is_some_and(|w| (1..9).contains(&w)),
+        one.is_some_and(|w| (1..9).contains(&w)) || line,
         "a resource of both threads, or of neither"
     );
 }

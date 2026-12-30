@@ -11,8 +11,10 @@
 //! as the bytes last written to it, 0 at first, and the global lock is
 //! refused, as acpid refuses it.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::rc::Rc;
 
 use aml::encoding::Seg;
 use aml::host::{Host, HostError, PciAddress, Span, Width};
@@ -25,6 +27,12 @@ pub struct Sim
     io: BTreeMap<u64, u8>,
     mem: BTreeMap<u64, u8>,
     pci: BTreeMap<(u16, u8, u8, u8, u64), u8>,
+    /// Every `Notify` the evaluated code made: the object's path and the
+    /// value.
+    pub notified: Vec<(Vec<Seg>, u64)>,
+    /// Where each `Notify` adds "notify", for a test of its order among
+    /// other steps.
+    pub steps: Option<Rc<RefCell<Vec<&'static str>>>>,
 }
 
 impl Sim
@@ -110,8 +118,13 @@ impl Host for Sim
         Ok(())
     }
 
-    fn notify(&mut self, _: &[Seg], _: u64) -> Result<(), HostError>
+    fn notify(&mut self, path: &[Seg], value: u64) -> Result<(), HostError>
     {
+        self.notified.push((path.to_vec(), value));
+        if let Some(steps) = &self.steps
+        {
+            steps.borrow_mut().push("notify");
+        }
         Ok(())
     }
 
@@ -224,8 +237,14 @@ pub fn device(name: &[u8], body: &[u8]) -> Vec<u8>
 /// `Method (name, 0) { body }`.
 pub fn method(name: &[u8], body: &[u8]) -> Vec<u8>
 {
+    method_of(name, 0, body)
+}
+
+/// `Method (name, args) { body }`.
+pub fn method_of(name: &[u8], args: u8, body: &[u8]) -> Vec<u8>
+{
     let mut out = vec![0x14];
-    out.extend(pkg(&[name, &[0], body].concat()));
+    out.extend(pkg(&[name, &[args], body].concat()));
     out
 }
 

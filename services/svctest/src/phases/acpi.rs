@@ -235,8 +235,9 @@ fn acpid_check(send: u64) -> GateCheck<'static, acpid_labels::Op, BadgeLayout>
 /// label, each label with a word or a cap too many, and each label that takes
 /// words with one too few. No request here is one acpid acts on. acpid serves
 /// its endpoint once its start-up is done, which the host-bridge phase before
-/// this one waits for; on x86-64 pwrmgr's `WAIT_EVENT` holds one of acpid's
-/// two receivers meanwhile, so these replies come from the other.
+/// this one waits for; on a machine with a power button, as QEMU's x86-64
+/// one is, pwrmgr's `WAIT_EVENT` holds one of acpid's two receivers meanwhile,
+/// so these replies come from the other.
 fn acpid_gate_phase(caps: &Caps)
 {
     let deny = std::os::seraph::registry::lookup(ipc::published_names::ACPID_DENY)

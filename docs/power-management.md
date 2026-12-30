@@ -22,6 +22,12 @@ No path suspends the system today. Three parts of one exist:
 - devmgr's device phase, § Before the sleep and § After the wake. devmgr takes it on request, and
   nothing but svctest requests it; the `tpm` and `rtc` drivers suspend and resume, and the `block`
   driver refuses its `SUSPEND` until it has hooks of its own, so every phase ends in an abort.
+- acpid's event devices, § Wake Sources: a press of the control-method button powers the machine off
+  as the fixed button's does, on both architectures
+  ([services/acpid/README.md](../services/acpid/README.md) § Event devices). acpid's library also
+  gives which of these sources can wake the machine and the last take of § An event that arrives
+  before the sleep, which nothing calls until
+  [#1941](https://github.com/kottlerg/seraph/issues/1941).
 
 Design intent; not yet implemented: every other statement about a sleep in this document. The launch
 of a machine that can sleep exists, `cargo xtask run --suspend` ([build-system.md](build-system.md)
@@ -433,6 +439,11 @@ that describes its devices by a device tree alone states it with the `wakeup-sou
 Seraph takes no device but the PCI host bridge from a device tree today, so its wake sources come
 with its devices, whenever those are read, and by the same rule.
 
+**An event device acpid cannot serve.** devmgr gives acpid only the interrupts it reads from the
+tables itself, and evaluates no AML. A Generic Event Device whose `_HID`, `_CID` or `_CRS` is a
+control method therefore gives no interrupt: acpid logs a warning that names it, and its button and
+its device events neither reach pwrmgr nor wake the machine.
+
 **When the firmware offers less.** acpid and the RTC's driver each answer with what they armed.
 pwrmgr refuses a request that asks for a delay when no alarm was set, and a request without one
 when neither a button nor a device event was armed, on both architectures: a machine that nothing
@@ -518,11 +529,12 @@ what QEMU's machines do:
 
 - **The power button.** QEMU's `virt` machine for riscv64 has none: it handles no
   `system_powerdown`, its ACPI tables describe no button and no Generic Event Device, and it has no
-  GPIO controller to hang a key on. The power-button case is x86-64's alone for that reason.
-  Closing the gap takes a change to QEMU that gives the machine what its Arm `virt` counterpart
-  has, a Generic Event Device or a GPIO key that `system_powerdown` drives. No other riscv64
-  machine model was examined. Until then acpid's handling of the control-method button is held by
-  host tests over tables that describe one.
+  GPIO controller to hang a key on. The power-button case is x86-64's alone for that reason. Closing
+  the gap takes a change to QEMU that gives the machine what its Arm `virt` counterpart has, a
+  Generic Event Device or a GPIO key that `system_powerdown` drives. No other riscv64 machine model
+  was examined. Until then acpid's handling of the control-method button is held by host tests over
+  tables that describe one, and a boot shows only that pwrmgr's watch starts and that acpid answers
+  it with no event to wait for.
 - **The loss of device state.** It takes an OpenSBI suspend device that resets the machine's
   devices, which `virt` has no hardware for.
 

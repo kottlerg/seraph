@@ -2948,14 +2948,15 @@ fn msix_table(
 /// already holds gets one too. `None`, logged, when no cap can be had for it.
 fn acquire_single_irq_cap(gsi: u32, irq_range: &mut IrqRangeAllocator) -> Option<u64>
 {
-    match irq_range.line_cap(gsi)
+    let mode = irq_range.line_mode(gsi);
+    match irq_range.line_cap(gsi, mode)
     {
         Ok(cap) =>
         {
             std::os::seraph::log!(
                 debug: "IRQ cap for GSI {}, mode={:#x}",
                 u64::from(gsi),
-                irq_range.line_mode(gsi)
+                mode
             );
             Some(cap)
         }

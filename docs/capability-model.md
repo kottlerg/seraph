@@ -451,10 +451,11 @@ pwrmgr alone seeds and svcmgr's `QUERY_ENDPOINT` refuses. The `ACPI_AUTHORITY` b
 only by the seed-only `devmgr.acpi` cap that acpid's recipe alone seeds, gates the labels acpid
 calls. The `SLEEP_AUTHORITY` badge bit, carried only by the seed-only `devmgr.sleep` cap that
 svctest's test recipes alone seed, gates the steps of a system sleep's device phase, with which a
-holder stops every device of the machine. acpid's `IoPort` and `Mmio` region grants, and on x86-64
-its `Interrupt` cap on the SCI's line, are derivations devmgr makes of caps it holds
-([services/acpid/docs/devmgr.md](../services/acpid/docs/devmgr.md) § Capabilities and § Region
-grants).
+holder stops every device of the machine. acpid's `IoPort` and `Mmio` region grants, its `Interrupt`
+caps on the lines of a Generic Event Device, and on x86-64 the one on the SCI's line, are
+derivations devmgr makes of caps it holds
+([services/acpid/docs/devmgr.md](../services/acpid/docs/devmgr.md) § Capabilities, § Event lines and
+§ Region grants).
 
 Every IoPort capability references an object of its own, as for [Mmio](#mmio): a derivation
 references a fresh object over the same range or part of it, funded the same way. Each thread

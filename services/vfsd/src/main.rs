@@ -94,7 +94,8 @@ use crate::partition::{BlockCalls, BlockFault, Unread};
 ///
 /// A request that waits for a filesystem driver waits out a sleep that holds
 /// the driver's disk only while another thread is free ([`hold::Hold`]), so of
-/// these threads at most three do.
+/// these threads at most three do, and at most three have asked a driver to
+/// unmount, which is waited for whatever the others do.
 const SERVICE_THREAD_COUNT: usize = 4;
 
 /// Number of threads that recv on the namespace endpoint. Two may wait on the
@@ -1687,9 +1688,9 @@ enum DriverUnmount
 /// How an `UNMOUNT` leaves its mount.
 enum Unmounted
 {
-    /// Kept: `open` files are open on it, or, with none counted, a sleep holds
-    /// its disk and vfsd has no thread to wait it out with
-    /// ([`Deadline::refused`]).
+    /// Kept: `open` files are open on it, or, with none counted, its driver was
+    /// not asked, since vfsd has no thread to wait for it with
+    /// ([`Deadline::keep`]).
     Kept
     {
         open: u64
@@ -1703,11 +1704,17 @@ enum Unmounted
 /// Ask the driver of `mount` to unmount, for an `UNMOUNT`, within
 /// [`FS_UNMOUNT_TIMEOUT`]. A sleep that holds its disk is waited out and the
 /// driver asked again: one that carried the first request out has exited by
-/// then, since it exits however its answer ends.
+/// then, since it exits however its answer ends. Once the driver was asked, its
+/// answer, its exit or its bound ends the unmount, and nothing else: a mount
+/// restored under a driver that then exits would be taken for one that died.
 fn unmount_by_driver(rt: &VfsdRuntime, mount: &Mount, force: Force, ipc_buf: *mut u64)
 -> Unmounted
 {
     let deadline = Deadline::within(&rt.hold, FS_UNMOUNT_TIMEOUT);
+    if !deadline.keep()
+    {
+        return Unmounted::Kept { open: 0 };
+    }
     let mut exited = false;
     let answer = deadline.again(
         |answer| matches!(answer, DriverUnmount::Unanswered),
@@ -1728,7 +1735,6 @@ fn unmount_by_driver(rt: &VfsdRuntime, mount: &Mount, force: Force, ipc_buf: *mu
             std::os::seraph::log!(debug: "unmount: the driver unmounted and exited");
             Unmounted::Exited
         }
-        _ if deadline.refused() => Unmounted::Kept { open: 0 },
         Some(DriverUnmount::Answered(UnmountReply::Busy(open))) if force == Force::No =>
         {
             Unmounted::Kept { open }

@@ -211,6 +211,9 @@ pub struct Places
 {
     threads: usize,
     taken: usize,
+    /// Of those taken, the ones whose request cannot be given up. Always fewer
+    /// than `threads`, so with every thread taken there is one to give up.
+    kept: usize,
 }
 
 impl Places
@@ -219,20 +222,52 @@ impl Places
     #[must_use]
     pub const fn new(threads: usize) -> Self
     {
-        Self { threads, taken: 0 }
+        Self {
+            threads,
+            taken: 0,
+            kept: 0,
+        }
     }
 
-    /// The calling thread's request waits for a driver from here on. Whether it
-    /// may while a phase is open: a thread is left for the others.
+    /// Take a place for the calling thread's request, which waits for a driver
+    /// from here on, when that leaves a thread for the others. `false`, nothing
+    /// taken, for one that would be the last: it is refused in an open phase, and
+    /// otherwise takes its place all the same ([`Places::take`]). It counts for
+    /// nobody until then, so it makes no request that waits give up.
     pub fn enter(&mut self) -> bool
     {
-        self.taken = self.taken.saturating_add(1);
-        self.free()
+        let spare = self.taken.saturating_add(1) < self.threads;
+        if spare
+        {
+            self.take();
+        }
+        spare
     }
 
-    /// Whether a request that entered may wait an open phase out. One that would
-    /// leave the endpoint no free thread leaves its place in the same step, so of
-    /// several that ask at once only as many are given up as it takes.
+    /// Take a place, the last one or not, with no phase open.
+    pub fn take(&mut self)
+    {
+        self.taken = self.taken.saturating_add(1);
+    }
+
+    /// Keep the place of a request that entered, which cannot be given up from
+    /// here on and waits a phase out whatever the others do. `false`, nothing
+    /// kept, for one that would leave no request to give up.
+    pub fn keep(&mut self) -> bool
+    {
+        let kept = self.kept.saturating_add(1);
+        let spare = kept < self.threads;
+        if spare
+        {
+            self.kept = kept;
+        }
+        spare
+    }
+
+    /// Whether a request that entered, and keeps no place, may wait an open phase
+    /// out. One that would leave the endpoint no free thread leaves its place in
+    /// the same step, so of several that ask at once only as many are given up as
+    /// it takes.
     pub fn stay(&mut self) -> bool
     {
         let free = self.free();
@@ -243,10 +278,17 @@ impl Places
         free
     }
 
-    /// The request that entered is over.
+    /// A request that entered, and kept no place, is over.
     pub fn leave(&mut self)
     {
         self.taken = self.taken.saturating_sub(1);
+    }
+
+    /// A request that kept its place is over.
+    pub fn leave_kept(&mut self)
+    {
+        self.kept = self.kept.saturating_sub(1);
+        self.leave();
     }
 
     /// Whether a thread of the endpoint is in no such request.
@@ -511,6 +553,8 @@ mod tests
         assert!(places.enter());
         assert!(places.enter());
         assert!(!places.enter());
+        // No phase is open, so it takes the last one.
+        places.take();
         assert!(!places.free());
         // Of the three, one is given up and two wait.
         assert!(!places.stay());
@@ -519,6 +563,38 @@ mod tests
         places.leave();
         places.leave();
         assert!(places.enter());
+    }
+
+    // Defect caught: a request that is refused itself, and makes one that waits
+    // give up beside it while it asks whether a phase is open.
+    #[test]
+    fn a_request_that_is_refused_a_place_displaces_no_other()
+    {
+        let mut places = Places::new(3);
+        assert!(places.enter() && places.enter());
+        assert!(!places.enter());
+        assert!(places.stay() && places.stay());
+        assert!(!places.enter());
+        assert!(places.free());
+    }
+
+    // Defect caught: a request that cannot be given up holding the last thread of
+    // its endpoint through a phase, with nobody to give up in its place, or its
+    // hold outliving it.
+    #[test]
+    fn one_request_can_always_be_given_up()
+    {
+        let mut places = Places::new(3);
+        assert!(places.enter() && places.keep());
+        assert!(places.enter() && places.keep());
+        places.take();
+        assert!(!places.keep());
+        assert!(!places.stay());
+        assert!(places.free());
+        places.leave_kept();
+        assert!(places.enter() && places.keep());
+        places.take();
+        assert!(!places.keep());
     }
 
     /// A filesystem driver that carries a verb out and may not get its answer

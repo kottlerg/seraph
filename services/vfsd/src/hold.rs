@@ -104,11 +104,26 @@ impl Hold
         Some(places.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// A request on `server`'s thread waits for drivers from here to its
-    /// [`Hold::leave`]. Whether another thread of the endpoint is free.
+    /// As `Places::enter`: a request on `server`'s thread waits for drivers from
+    /// here to its [`Hold::leave`], unless this is `false`.
     pub fn enter(&self, server: Server) -> bool
     {
         self.places(server).is_none_or(|mut places| places.enter())
+    }
+
+    /// As `Places::take`.
+    pub fn take(&self, server: Server)
+    {
+        if let Some(mut places) = self.places(server)
+        {
+            places.take();
+        }
+    }
+
+    /// As `Places::keep`, for a request that entered.
+    pub fn keep(&self, server: Server) -> bool
+    {
+        self.places(server).is_none_or(|mut places| places.keep())
     }
 
     /// As `Places::stay`: after `false` the request holds no place.
@@ -117,12 +132,21 @@ impl Hold
         self.places(server).is_none_or(|mut places| places.stay())
     }
 
-    /// The end of a request that entered.
+    /// As `Places::leave`.
     pub fn leave(&self, server: Server)
     {
         if let Some(mut places) = self.places(server)
         {
             places.leave();
+        }
+    }
+
+    /// As `Places::leave_kept`.
+    pub fn leave_kept(&self, server: Server)
+    {
+        if let Some(mut places) = self.places(server)
+        {
+            places.leave_kept();
         }
     }
 

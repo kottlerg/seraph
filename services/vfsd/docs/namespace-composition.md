@@ -722,9 +722,8 @@ of `SLEEP_AUTHORITY` opens another one.
 have taken it, so its second sending must do no harm after a first that was carried out and whose
 reply was lost:
 
-- `FS_MOUNT`, `FS_SESSION`, and the walks and listings change nothing in the driver but the
-  capabilities they answer with, and those of a lost reply end with the driver's endpoint or the
-  session.
+- `FS_MOUNT`, and the walks and listings change nothing in the driver but the capabilities they
+  answer with, and those of a lost reply end with the driver's endpoint or the session.
 - `FS_UNMOUNT` that was carried out ends the driver's process, which the mount's death queue says; a
   `BUSY` one changed nothing.
 - `FS_ADD_SESSION_ENDPOINT` answered `EXISTS` the second time, for a key vfsd never uses twice, was
@@ -732,12 +731,12 @@ reply was lost:
 - `OWNER_ROOT`'s `FS_MKDIR` answered `EXISTS` walks to the directory, as for one that was there
   before.
 
-A request on an anchor that carries caps or changes a directory (`FS_CREATE`, `FS_MKDIR`,
-`FS_REMOVE`, `FS_RENAME` and the other labels that are neither a walk, an `NS_STAT` nor an
-`NS_READDIR`) is sent once. vfsd asks devmgr before it sends one, and waits an open phase out first.
-One the driver had already taken when a phase began, and whose reply that phase keeps back past the
-bound, is answered `IoError` or `IO_ERROR`, and whether it was carried out is not known, as for any
-driver that does not answer in time.
+A request on an anchor that carries caps or changes a directory (`FS_SESSION`, `FS_CREATE`,
+`FS_MKDIR`, `FS_REMOVE`, `FS_RENAME` and the other labels that are neither a walk, an `NS_STAT` nor
+an `NS_READDIR`) is sent once. vfsd asks devmgr before it sends one, and waits an open phase out
+first. One the driver had already taken when a phase began, and whose reply that phase keeps back
+past the bound, is answered `IoError` or `IO_ERROR`, and whether it was carried out is not known, as
+for any driver that does not answer in time.
 
 A `MOUNT` waits an open phase out before it starts, since the driver's binary is read from the root
 filesystem, and its probe follows the rule.
@@ -750,10 +749,16 @@ namespace endpoint into a wait for a phase is refused instead.
 | Request | Refused as |
 |---|---|
 | `NS_LOOKUP`, `NS_FORWARD`, `NS_READDIR` on the namespace endpoint | `NsError::Busy`; std sends a walk again |
-| `UNMOUNT` | `BUSY` with 0 open files, the mount kept |
+| `UNMOUNT` | `BUSY` with 0 open files, the mount kept, its driver not asked |
 | `MOUNT` | `BUSY`, nothing mounted |
 | `PATH_ROOT`; `OWNER_ROOT` | `NOT_FOUND`; `IO_ERROR` |
 | `END_SESSION`, `RESET_SESSIONS` | not refused; the driver is not told, as one that does not answer |
+
+An `UNMOUNT` whose driver was asked is not refused any more: a mount restored under a driver that
+then exits would be taken for one that died. It keeps its place until the driver answers, exits or
+is given up, and vfsd asks a driver only while at most two others of the service endpoint's four
+threads keep theirs (`Places::keep`), so with every thread taken there is always a request to give
+up. An `UNMOUNT` past that is answered as in the table, phase or not.
 
 Requests that are still within their bound when a phase opens can hold every thread until the first
 bound passes, as behind any driver that does not answer. The receive thread of a session wait set

@@ -65,6 +65,8 @@ pub struct Deadline<'a>
     bound: Duration,
     /// It holds a place.
     placed: Cell<bool>,
+    /// It is not given up for the others' sake ([`Deadline::keep`]).
+    kept: Cell<bool>,
     refused: Cell<bool>,
 }
 
@@ -86,6 +88,7 @@ impl<'a> Deadline<'a>
             began: Cell::new(hold.now()),
             bound,
             placed: Cell::new(false),
+            kept: Cell::new(false),
             refused: Cell::new(false),
         }
     }
@@ -123,18 +126,44 @@ impl<'a> Deadline<'a>
     /// into an open phase.
     pub fn enter(&self) -> bool
     {
-        if self.refused()
+        if self.refused() || self.placed.get()
         {
-            return false;
+            return !self.refused();
         }
-        if !self.placed.replace(true)
-            && !self.hold.enter(self.server)
-            && self.hold.phase(self.hold.now()) == Phase::Open
+        if !self.hold.enter(self.server)
+        {
+            if self.hold.phase(self.hold.now()) == Phase::Open
+            {
+                self.refused.set(true);
+                return false;
+            }
+            self.hold.take(self.server);
+        }
+        self.placed.set(true);
+        true
+    }
+
+    /// Take the request's place for good, before a sending that leaves something
+    /// to end: from here on it waits every phase out and is never
+    /// [`Deadline::refused`]. `false`, the request refused with nothing sent, when
+    /// it may not enter, or when as many others of the endpoint keep theirs as
+    /// leave one thread.
+    pub fn keep(&self) -> bool
+    {
+        if self.kept.get() || !self.enter()
+        {
+            return self.kept.get();
+        }
+        if self.hold.keep(self.server)
+        {
+            self.kept.set(true);
+        }
+        else
         {
             self.refused.set(true);
             self.leave();
         }
-        !self.refused()
+        self.kept.get()
     }
 
     /// Leave the place, if it holds one.
@@ -142,7 +171,14 @@ impl<'a> Deadline<'a>
     {
         if self.placed.replace(false)
         {
-            self.hold.leave(self.server);
+            if self.kept.replace(false)
+            {
+                self.hold.leave_kept(self.server);
+            }
+            else
+            {
+                self.hold.leave(self.server);
+            }
         }
     }
 
@@ -301,7 +337,7 @@ impl session::hold::Waiter for Deadline<'_>
 
     fn may_stay(&self) -> bool
     {
-        let stays = self.hold.stay(self.server);
+        let stays = self.kept.get() || self.hold.stay(self.server);
         if !stays
         {
             self.placed.set(false);

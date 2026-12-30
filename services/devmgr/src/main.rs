@@ -430,6 +430,12 @@ fn now_ns() -> u64
     u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
+/// [`now_ns`] in milliseconds.
+fn now_ms() -> u64
+{
+    now_ns() / 1_000_000
+}
+
 /// Start the registry's workers and let them receive: the
 /// [`REGISTRY_WORKERS`] threads of a [`recv_pool::RecvPool`] on the registry
 /// endpoint, each serving the requests the request gate admits
@@ -919,6 +925,8 @@ struct RegistryState
     /// retry is due ([`bind::Retry`]); the control thread runs each once due
     /// (`run_jobs`) and waits no longer than the earliest is due.
     retries: firmware::restart::Retries<bind::Retry>,
+    /// The device phases of system sleeps, for `QUERY_DEVICE_PHASE`.
+    phase: firmware::phase::Record,
 }
 
 // A class name a `MINT_CLASS_SEND` request can carry is one a declaration
@@ -1049,6 +1057,7 @@ impl Registry
                 bind_dir_path: DirPath::EMPTY,
                 restarts: Vec::new(),
                 retries: firmware::restart::Retries::new(),
+                phase: firmware::phase::Record::default(),
             }),
             settled: Condvar::new(),
             job_note,
@@ -1647,6 +1656,7 @@ impl Registry
             RegistryOp::WatchClass => self.watch_class(req, reply),
             RegistryOp::DeclineRestart => self.decline_restart(req, reply),
             RegistryOp::DeviceLocation => self.query_device_location(req, reply),
+            RegistryOp::DevicePhase => self.query_device_phase(req, reply),
         }
     }
 
@@ -1941,6 +1951,54 @@ impl Registry
             }
             Err(code) => reply.set_status(code),
         }
+    }
+
+    /// `QUERY_DEVICE_PHASE`: reply whether a system sleep's device phase is
+    /// open, or when the last one ended, from the record the control thread
+    /// keeps, so no answer waits for a step of the phase. Refused on a class
+    /// SEND of another class than `block`, whose holders alone wait for a
+    /// disk. Logs nothing, as `QUERY_DEVICE` does not.
+    fn query_device_phase(&self, req: &Admitted<'_, RegistryOp>, reply: &mut Reply)
+    {
+        let ClassBadge { slot, .. } = match self.class_of(req)
+        {
+            Ok(class) => class,
+            Err(code) => return reply.set_status(code),
+        };
+        let phase = {
+            let state = self.lock();
+            state
+                .served
+                .classes
+                .name(slot)
+                .filter(|name| name.as_str() == ipc::devmgr_labels::PHASE_CLASS)
+                .map(|_| state.phase.answer(now_ms()))
+        };
+        let Some(phase) = phase
+        else
+        {
+            reply.set_status(ipc::devmgr_errors::INVALID_REQUEST);
+            return;
+        };
+        let [state, ago_ms] = phase.words();
+        reply.set(
+            IpcMessage::builder(ipc::devmgr_errors::SUCCESS)
+                .word(0, state)
+                .word(1, ago_ms)
+                .build(),
+        );
+    }
+
+    /// Note that a device phase opens, before its first step touches a driver.
+    fn phase_opened(&self)
+    {
+        self.lock().phase.opened();
+    }
+
+    /// Note that the device phase is over, or that nothing can follow it.
+    fn phase_ended(&self)
+    {
+        self.lock().phase.ended(now_ms());
     }
 
     /// `BIND_DRIVERS`: keep the directory cap it carries and the directory's

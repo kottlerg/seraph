@@ -41,7 +41,8 @@ devmgr/
 ├── src/
 │   ├── main.rs                     # Bootstrap, the registry's workers and control thread,
 │   │                               #   class SEND handlers (QUERY_DEVICE, WATCH_CLASS,
-│   │                               #   DECLINE_RESTART, QUERY_DEVICE_LOCATION), device catalog
+│   │                               #   DECLINE_RESTART, QUERY_DEVICE_LOCATION,
+│   │                               #   QUERY_DEVICE_PHASE), device catalog
 │   ├── acpi.rs                     # acpid's requests: region grants, configuration access, pushes
 │   ├── arch/                       # Arch dispatch: ECAM/INTx defaults, port carves, shutdown
 │   │   ├── mod.rs                  # `arch::current` re-export (the only cfg(target_arch) site)

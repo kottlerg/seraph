@@ -259,11 +259,12 @@ pub(crate) fn registry_check<'a>(
 }
 
 /// The labels devmgr serves on a class SEND.
-const CLASS_LABELS: [u64; 4] = [
+const CLASS_LABELS: [u64; 5] = [
     ipc::devmgr_labels::QUERY_DEVICE,
     ipc::devmgr_labels::WATCH_CLASS,
     ipc::devmgr_labels::DECLINE_RESTART,
     ipc::devmgr_labels::QUERY_DEVICE_LOCATION,
+    ipc::devmgr_labels::QUERY_DEVICE_PHASE,
 ];
 
 /// The class labels on `devmgr.registry` and on `devmgr.bind`, client badges,

@@ -12,10 +12,11 @@ pub const SUCCESS: u64 = 0;
 /// (`QUERY_DEVICE_INFO`), a `DRIVER_READY` badge names no live driver of
 /// the batch, or a label-specific argument was rejected (see
 /// `SET_DRIVERS_DIR`, `MINT_CLASS_SEND`, `QUERY_ACPI_TABLE`, and
-/// `QUERY_SHUTDOWN_DEVICE`).
+/// `QUERY_SHUTDOWN_DEVICE`), or the class SEND of a `QUERY_DEVICE_PHASE` is of
+/// another class than `block`.
 pub const INVALID_REQUEST: u64 = 1;
-/// The class badge of a `QUERY_DEVICE`, `WATCH_CLASS`, `DECLINE_RESTART` or
-/// `QUERY_DEVICE_LOCATION` names no interned class
+/// The class badge of a `QUERY_DEVICE`, `WATCH_CLASS`, `DECLINE_RESTART`,
+/// `QUERY_DEVICE_LOCATION` or `QUERY_DEVICE_PHASE` names no interned class
 /// (`devmgr_labels::class_badge`).
 pub const UNAUTHORIZED: u64 = 2;
 /// Requested device or table is unavailable. Returned by `QUERY_DEVICE`

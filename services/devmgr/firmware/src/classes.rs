@@ -140,6 +140,13 @@ impl<T> Classes<T>
         self.find(name).map(|e| &e.served)
     }
 
+    /// The name of the class at `slot`; `None` past the table.
+    #[must_use]
+    pub fn name(&self, slot: usize) -> Option<&ClassName>
+    {
+        self.entries.get(slot).map(|e| &e.name)
+    }
+
     /// The served list of the class at `slot`; `None` past the table.
     #[must_use]
     pub fn get_slot(&self, slot: usize) -> Option<&Served<T>>
@@ -237,6 +244,8 @@ mod tests
         assert_eq!(served.get(0), Lookup::Live(&"disk0"));
         assert_eq!(served.get(1), Lookup::Live(&"disk1"));
         assert!(classes.get("input").is_none());
+        assert_eq!(classes.name(0), Some(&class("block")));
+        assert!(classes.name(1).is_none());
         assert_eq!(classes.iter_mut().count(), 1);
     }
 

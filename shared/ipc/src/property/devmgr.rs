@@ -14,13 +14,13 @@ use super::{Input, block_at, word_of};
 use crate::badge::Rights;
 use crate::devmgr_client::{
     ClassCallError, ClassSend, ClassWatch, ReadyError, class_call_cap, class_call_location,
-    decline_reply, mint_reply, ready_reply, watch_reply,
+    class_call_phase, decline_reply, mint_reply, ready_reply, watch_reply,
 };
 use crate::devmgr_dma_client::{DmaError, DmaFaults, faults_reply, map_reply, unmap_reply};
 use crate::devmgr_labels::{
-    CLASS_RIGHTS, CLIENT_RIGHTS, DRIVERS_DIR_PATH_MAX, DRIVERS_DIR_PATH_WORD, MAX_CLASS_NAME_BYTES,
-    MintRequest, PciLocation, REGISTRY_TABLE, RegistryOp, authority_badge, decode_dir_path,
-    decode_mint, mint_message,
+    CLASS_RIGHTS, CLIENT_RIGHTS, DRIVERS_DIR_PATH_MAX, DRIVERS_DIR_PATH_WORD, DevicePhase,
+    MAX_CLASS_NAME_BYTES, MintRequest, PciLocation, REGISTRY_TABLE, RegistryOp, authority_badge,
+    decode_dir_path, decode_mint, mint_message,
 };
 use crate::gate::{BadgeLayout, Table, gate_with};
 use crate::{IpcMessage, devmgr_dma_labels, devmgr_errors, devmgr_labels};
@@ -84,6 +84,7 @@ pub(crate) fn registry_requests_hold_on(table: &Table<RegistryOp, BadgeLayout>, 
         | RegistryOp::WatchClass
         | RegistryOp::DeclineRestart
         | RegistryOp::DeviceLocation
+        | RegistryOp::DevicePhase
         | RegistryOp::AcpiTable
         | RegistryOp::ShutdownDevice
         | RegistryOp::AcpiResources
@@ -184,7 +185,8 @@ pub(crate) fn pci_location_holds(word: u64)
 /// The replies of devmgr's driver-facing calls: each reads its label
 /// against `SUCCESS` (0), refusing with the label otherwise; a class call
 /// needs a first cap that is not `0`; a watch takes the ordinals in
-/// `data[0]`, a location the PCI word in `data[0]`.
+/// `data[0]`, a location the PCI word in `data[0]`, and a phase the state in
+/// `data[0]` (0 none, 1 open, 2 ended) with the time since in `data[1]`.
 pub(crate) fn devmgr_replies_hold(reply: &IpcMessage)
 {
     let ok = reply.label == 0;
@@ -258,6 +260,26 @@ pub(crate) fn devmgr_replies_hold(reply: &IpcMessage)
     assert!(
         class_call_location(reply) == location,
         "a location reply was misread"
+    );
+    let phase = if ok
+    {
+        match word_of(reply, 0)
+        {
+            0 => Ok(DevicePhase::Never),
+            1 => Ok(DevicePhase::Open),
+            2 => Ok(DevicePhase::Ended {
+                ago_ms: word_of(reply, 1),
+            }),
+            _ => Err(ClassCallError::Refused(devmgr_errors::INVALID_REQUEST)),
+        }
+    }
+    else
+    {
+        Err(ClassCallError::Refused(refusal))
+    };
+    assert!(
+        class_call_phase(reply) == phase,
+        "a phase reply was misread"
     );
 }
 

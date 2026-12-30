@@ -20,8 +20,8 @@ No path suspends the system today. Three parts of one exist:
 - The stop of an application processor and its start again
   ([cpu-stop.md](../core/kernel/docs/cpu-stop.md)), which no sleep uses yet.
 - devmgr's device phase, § Before the sleep and § After the wake. devmgr takes it on request, and
-  nothing but svctest requests it; the `tpm` and `rtc` drivers suspend and resume, and the `block`
-  driver refuses its `SUSPEND` until it has hooks of its own, so every phase ends in an abort.
+  nothing but svctest requests it. Every kept driver suspends and resumes. The steps after the wake
+  have run only on machines that did not sleep.
 
 Design intent; not yet implemented: every other statement about a sleep in this document. The launch
 of a machine that can sleep exists, `cargo xtask run --suspend` ([build-system.md](build-system.md)
@@ -219,13 +219,17 @@ own, to which devmgr alone holds a sender. A thread that does nothing else recei
 times, so the driver takes `SUSPEND` while its service loop is busy with a request: `virtio-blk`
 serves one at a time, and gives one up only after 50 s.
 
-- **`SUSPEND`** closes a gate that the service loop passes before it touches the device, waits at
-  most 10 s for the request in flight, leaves the device quiet and every interrupt line
-  acknowledged, and replies; past the 10 s it refuses. From then on the driver acknowledges no
-  line. A client's call waits, in the service endpoint's queue or at the gate.
-- **`RESUME`** sets the device up from nothing and opens the gate. After a `SUSPEND` that was
-  refused it only opens the gate, and without a `SUSPEND` before it, it does nothing and succeeds,
-  so devmgr can send it whatever became of the `SUSPEND`.
+- **`SUSPEND`** lets no further request reach the device, waits at most 10 s for the one in flight,
+  leaves the device quiet and every interrupt line acknowledged, and replies; past the 10 s it
+  refuses. From then on the driver acknowledges no line. A client's request for the device waits.
+  The `tpm` and `rtc` drivers hold it at a gate that their service loop passes before it touches the
+  device. `virtio-blk` passes the verb to its service loop, which takes the device down between two
+  requests, leaves its filesystem and swap clients' requests in their queues, and goes on answering
+  its service endpoint, on which vfsd bounds its wait ([its
+  README](../services/drivers/virtio/blk/README.md) § System Sleep).
+- **`RESUME`** sets the device up from nothing and serves again. After a `SUSPEND` that was refused
+  it only serves, and without a `SUSPEND` before it, it does nothing and succeeds, so devmgr can
+  send it whatever became of the `SUSPEND`.
 
 ### Before the sleep
 

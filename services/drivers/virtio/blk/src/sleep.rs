@@ -39,19 +39,21 @@ impl Hold
         matches!(self, Hold::Held)
     }
 
-    /// Take a [`SUSPEND`]: have `down` take the device down. Returns how the loop stands after it, and the
-    /// `driver_power_labels` code to reply. A device `down` could not quiet
-    /// serves nothing either until it is set up from nothing. A second one
-    /// without a [`RESUME`] fails and changes nothing.
+    /// Take a [`SUSPEND`]: have `down` take the device down. Returns how the
+    /// loop stands after it, and the `driver_power_labels` code to reply. A
+    /// device `down` could not quiet serves nothing either until it is set up
+    /// from nothing. A second one without a [`RESUME`] fails and changes
+    /// nothing.
     pub fn suspend(self, down: impl FnOnce() -> Result<(), Failed>) -> (Self, u64)
     {
         let quiet = if self.held() { Err(Failed) } else { down() };
         (Hold::Held, answer(quiet))
     }
 
-    /// Take a [`RESUME`]: have `up` set a device that is down up again. One that serves already is left alone, which is
-    /// what a `SUSPEND` withdrawn before the loop took it leaves. Returns as
-    /// [`Hold::suspend`]; the device stays down when it does not come back.
+    /// Take a [`RESUME`]: have `up` set a device that is down up again. One
+    /// that serves already is left alone, which is what a `SUSPEND` withdrawn
+    /// before the loop took it leaves. Returns as [`Hold::suspend`]; the device
+    /// stays down when it does not come back.
     pub fn resume(self, up: impl FnOnce() -> Result<(), Failed>) -> (Self, u64)
     {
         let serves = if self.held() { up() } else { Ok(()) };

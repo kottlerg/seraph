@@ -160,8 +160,8 @@ pub const DEVMGR_ACPI: &[u8] = b"devmgr.acpi";
 /// device phase, which withdraw, suspend and resume the machine's drivers
 /// (`devmgr_labels::SLEEP_STEP`, docs/power-management.md § Devices).
 /// Seed-only and seeded only by svctest's recipe, whose `devmgr_sleep`
-/// phase opens a phase that a driver refuses, and by that of its
-/// `device-sleep` role; no shipped recipe holds it (xtask/src/layers.rs).
+/// phase takes the whole device phase, and by that of its `device-sleep`
+/// role; no shipped recipe holds it (xtask/src/layers.rs).
 pub const DEVMGR_SLEEP: &[u8] = b"devmgr.sleep";
 
 /// SEND on acpid's service endpoint with a client badge carrying

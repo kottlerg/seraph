@@ -190,10 +190,10 @@ pub const BLK_UNREGISTER_REGION: u64 = 9;
 pub const BLK_RETIRE_PARTITION: u64 = 10;
 /// Ask how the region the region cap names stands, sent on it with no data word
 /// and no capability. The reply has no data word: `SUCCESS` for a region that is
-/// mapped for the device, `REGION_PENDING` for one that waits for devmgr,
-/// `REGION_LIMIT` or `DEVICE_FAULT` for one the driver refused, and
-/// `OUT_OF_BOUNDS` for one that has ended. The call reaches neither devmgr nor the
-/// device. A client that waits for a signal sends it between two waits
+/// mapped for the device, `REGION_PENDING` for one that waits for devmgr and for
+/// a mapped one while a system sleep holds the device, `REGION_LIMIT` or
+/// `DEVICE_FAULT` for one the driver refused, and `OUT_OF_BOUNDS` for one that
+/// has ended. The call reaches neither devmgr nor the device. A client that waits for a signal sends it between two waits
 /// ([`crate::blk_region`]): it fails once the driver has died. Specified in
 /// `services/drivers/virtio/blk/README.md` § Label 11: `BLK_REGION_STATE`.
 pub const BLK_REGION_STATE: u64 = 11;

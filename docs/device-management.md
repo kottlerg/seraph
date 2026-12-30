@@ -681,8 +681,8 @@ until its driver has committed. [power-management.md](power-management.md#device
 the order of the whole device phase; this section states what devmgr saves and restores of each
 function, and in which order. The logic is `firmware::sleep` (`Configuration`), which refuses a step
 taken out of this order. devmgr's device phase (`services/devmgr/src/sleep.rs`) runs it. The steps
-after the wake have not run on a machine: the `tpm` and `rtc` drivers suspend, and the `block`
-driver refuses its `SUSPEND` today, so each phase ends in an abort, which resumes them.
+after the wake have run only on machines that did not sleep, in svctest's `devmgr_sleep` phase, so
+no configuration that a sleep cleared has been restored yet.
 
 **What is saved.** For each PCI record not removed: the header's BARs, expansion ROM, cache line and
 interrupt line, and for a bridge its bus numbers, windows and Bridge Control; the Device, Link, Slot

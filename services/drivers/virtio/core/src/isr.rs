@@ -264,12 +264,11 @@ pub fn serve_interrupts(
 ///
 /// For the wired line: wait on `irq_notification` for at most
 /// [`ISR_POLL_MS`], read the ISR (which clears this device's assertion), then
-/// act on [`LineWatch::delivered`] or [`LineWatch::timed_out`]: acknowledge the line's cap, call `report` and
-/// call `signal`. For
-/// an MSI-X vector, which signals only this device, is never masked, and
-/// owes no acknowledgement, and under which the device sets no ISR bit
-/// (`VirtIO` 1.2 § 4.1.4.5): wait with no bound and call `signal` per
-/// delivery.
+/// act on [`LineWatch::delivered`] or [`LineWatch::timed_out`]: acknowledge
+/// the line's cap, call `report` and call `signal`. For an MSI-X vector,
+/// which signals only this device, is never masked, and owes no
+/// acknowledgement, and under which the device sets no ISR bit (`VirtIO` 1.2
+/// § 4.1.4.5): wait with no bound and call `signal` per delivery.
 ///
 /// On [`PAUSE`] it returns, having acknowledged and signalled each delivery
 /// that came before it. One that comes later stays pending on the notification,

@@ -712,7 +712,7 @@ mod tests
         {
             let (mut phase, mut fake) = (phase(), Fake::default());
             fake.suspended = Some((3, answer));
-            assert!(to_sleep(&mut phase, &mut fake).is_err());
+            to_sleep(&mut phase, &mut fake).unwrap_err();
             fake.did.clear();
             phase.finish_alone(&mut fake);
             assert_eq!(fake.did, [Did::Resume(3), Did::Resume(6), Did::Resume(5)]);

@@ -25,11 +25,14 @@
 //! else, leaves its block incomplete, and so does a marker torn within its own
 //! bytes.
 //!
-//! One block may be incomplete: one that svctest's own log line says it did not
-//! check (`crash_report::UNCHECKED_TAG`), since logd's restart took so long that
-//! crashd's bounds passed (services/svctest/README.md). The phase that wrote the
-//! line had measured the times, and the block then holds what crashd sent until
-//! it gave up. The run's report names each such block ([`Summary::note`]).
+//! A block may be incomplete when svctest's own log line says that it did not
+//! check it (`crash_report::UNCHECKED_TAG`), since logd's restart took so long
+//! that crashd's bounds passed (services/svctest/README.md). The phase that wrote
+//! the line had measured the times, and the block then holds what crashd sent
+//! until it gave up. Two phases write the line ([`UNCHECKED_PHASES`]), each once
+//! at the most, and a log with another of them fails. Such a block is excused
+//! what is absent and nothing else, and the run's report names each
+//! ([`Summary::note`]).
 //!
 //! With [`CrashReportExpect::Reports`], the log must also hold, for the
 //! `crashme` fixture the svctest boot runs, one `vm` and one `exception`
@@ -42,7 +45,7 @@
 //! the process's death names. With [`CrashReportExpect::None`], the log must
 //! hold no block: the boot of an image that does not stage crashd.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::error::{Context as _, Result, bail};
 use crash_report::{BEGIN_TAG, Block, Defect, END_TAG, FIELD_TAG, UNCHECKED_TAG, VERSION};
@@ -56,6 +59,10 @@ const FIXTURE: &str = "crashme";
 
 /// The log name of the service test, whose line names a block it did not check.
 const SVCTEST: &str = "svctest";
+
+/// The svctest phases that write that line, each about the one report it reads
+/// (`services/svctest/src/phases/crash_block.rs`).
+const UNCHECKED_PHASES: [&str; 2] = ["logd_restart", "logd_crash_block"];
 
 /// The kernel's decline line, up to its reason
 /// (`report_user_kill` in `core/kernel/src/ipc/fault.rs`).
@@ -73,17 +80,36 @@ const FIXTURE_BLOCKS: [(&str, &str); 3] = [
     ("exception", "spawned"),
 ];
 
-/// The ids of the blocks svctest's lines in `log` say it did not check.
-fn unchecked_ids(log: &str) -> BTreeSet<u64>
+/// The report each phase's line in `log` says it did not check, by phase: its
+/// block's id, `None` where the line gives none.
+///
+/// # Errors
+/// A line of another phase than [`UNCHECKED_PHASES`], or a phase's second.
+fn unchecked_reports(log: &str) -> Result<BTreeMap<&'static str, Option<u64>>>
 {
-    log.lines()
-        .filter_map(console_line)
-        .filter(|&(name, _)| name == SVCTEST)
-        .filter_map(|(_, text)| {
-            let (_, after) = text.split_once(UNCHECKED_TAG)?;
-            u64::from_str_radix(after.get(..16)?, 16).ok()
-        })
-        .collect()
+    let mut reports = BTreeMap::new();
+    for (name, text) in log.lines().filter_map(console_line)
+    {
+        let Some((before, after)) = text.split_once(UNCHECKED_TAG).filter(|_| name == SVCTEST)
+        else
+        {
+            continue;
+        };
+        let phase = before.split_once(": ").map_or(before, |(phase, _)| phase);
+        let Some(phase) = UNCHECKED_PHASES.into_iter().find(|own| *own == phase)
+        else
+        {
+            bail!("svctest's line of a report not checked is of the phase {phase:?}");
+        };
+        let id = after
+            .get(..16)
+            .and_then(|id| u64::from_str_radix(id, 16).ok());
+        if reports.insert(phase, id).is_some()
+        {
+            bail!("the svctest phase {phase} says of two reports that it did not check them");
+        }
+    }
+    Ok(reports)
 }
 
 /// The tid of each of the kernel's `fault unhandled` decline lines, by the
@@ -282,9 +308,9 @@ pub(crate) struct Summary
 {
     /// The report blocks, every one checked but for those of `unchecked`.
     pub(crate) blocks: usize,
-    /// The reports svctest says it did not check, by id, whether the log holds
-    /// lines of them or none.
-    unchecked: BTreeSet<u64>,
+    /// The reports svctest says it did not check ([`unchecked_reports`]), whether
+    /// the log holds lines of them or none.
+    unchecked: BTreeMap<&'static str, Option<u64>>,
     /// The blocks with field lines taken as torn, by id, and how many each.
     torn: Vec<(u64, usize)>,
 }
@@ -298,7 +324,10 @@ impl Summary
         let unchecked: Vec<String> = self
             .unchecked
             .iter()
-            .map(|id| format!("{id:016x}"))
+            .map(|(phase, id)| {
+                let id = id.map_or_else(|| "unknown".to_string(), |id| format!("{id:016x}"));
+                format!("{id} ({phase})")
+            })
             .collect();
         let unchecked = (!unchecked.is_empty()).then(|| {
             format!(
@@ -576,14 +605,14 @@ fn read_blocks(log: &str) -> (Vec<Block>, Vec<(u64, usize)>)
 pub(crate) fn check_log(log: &str, expect: CrashReportExpect) -> Result<Summary>
 {
     let (blocks, torn) = read_blocks(log);
-    let unchecked = unchecked_ids(log);
+    let unchecked = unchecked_reports(log)?;
     let mut whole: Vec<&Block> = Vec::new();
     for block in &blocks
     {
         match block.check()
         {
             Ok(()) => whole.push(block),
-            Err(Defect::Incomplete) if unchecked.contains(&block.id) =>
+            Err(Defect::Incomplete) if unchecked.values().any(|&id| id == Some(block.id)) =>
             {}
             Err(defect) => bail!("block {:016x}: {defect:?}", block.id),
         }
@@ -799,7 +828,7 @@ mod tests
             check_log(&fixture_reports(&regs), CrashReportExpect::Reports).unwrap(),
             Summary {
                 blocks: 3,
-                unchecked: BTreeSet::new(),
+                unchecked: BTreeMap::new(),
                 torn: Vec::new()
             }
         );
@@ -825,14 +854,72 @@ mod tests
         log
     }
 
-    /// svctest's line of the block `id`, under the sender's name `name`.
-    fn unchecked_line(name: &str, id: u64) -> String
+    /// The line of `phase` that it did not check the block `id`, under the
+    /// sender's name `name`.
+    fn unchecked_line_of(name: &str, phase: &str, id: &str) -> String
     {
         format!(
-            "[   13.500000] INFO   [{name}] logd_restart: the report of logd's fault is \
-             {UNCHECKED_TAG}{id:016x}: logd's next instance first answered 9000 ms after the \
+            "[   13.500000] INFO   [{name}] {phase}: the report of logd's fault is \
+             {UNCHECKED_TAG}{id}: logd's next instance first answered 9000 ms after the \
              fault, and crashd gave the report up at 11000 ms, its bound past\r\n"
         )
+    }
+
+    fn unchecked_line(name: &str, id: u64) -> String
+    {
+        unchecked_line_of(name, "logd_restart", &format!("{id:016x}"))
+    }
+
+    // One report a phase at the most is not checked, so a crashd that cuts every
+    // report cannot pass by as many lines.
+    #[test]
+    fn a_phase_names_one_unchecked_report_and_no_other_phase_does()
+    {
+        let of = |phase, id| unchecked_line_of("svctest", phase, id);
+        let (dd, de) = ("00000000000000dd", "00000000000000de");
+        let one_each = of("logd_restart", dd) + &of("logd_crash_block", de);
+        let summary = check_log(&log_cut_after(12, &one_each), CrashReportExpect::Reports);
+        let note = summary.unwrap().note().unwrap();
+        assert!(note.contains("00000000000000dd (logd_restart)"), "{note}");
+        for said in [
+            one_each.clone() + &of("logd_restart", de),
+            of("logd_restart", dd) + &of("logd_restart", dd),
+            of("crashd_faults", dd),
+        ]
+        {
+            let log = log_cut_after(12, &said);
+            check_log(&log, CrashReportExpect::Reports).unwrap_err();
+        }
+    }
+
+    // A line that gives no id excuses no block, and is noted.
+    #[test]
+    fn an_unchecked_report_of_unknown_id_excuses_no_block()
+    {
+        let said = unchecked_line_of("svctest", "logd_restart", "unknown");
+        check_log(&log_cut_after(12, &said), CrashReportExpect::Reports).unwrap_err();
+        let summary = check_log(&log_cut_after(0, &said), CrashReportExpect::Reports).unwrap();
+        assert!(summary.note().unwrap().contains("unknown (logd_restart)"));
+    }
+
+    // Only what is absent is excused: a block that is wrong fails, named or not.
+    #[test]
+    fn an_unchecked_block_that_differs_or_is_malformed_fails()
+    {
+        let said = unchecked_line("svctest", 0xdd);
+        let differs = log_cut_after(
+            12,
+            &format!(
+                "[    2.600000] NOTICE [crashd] {FIELD_TAG} id=00000000000000dd badge=43\r\n{said}"
+            ),
+        );
+        let malformed = log_cut_after(usize::MAX, &said)
+            .replace("id=00000000000000dd text=0x", "id=00000000000000dd text=0y");
+        for (log, defect) in [(differs, "Differs"), (malformed, "Malformed")]
+        {
+            let err = check_log(&log, CrashReportExpect::Reports).unwrap_err();
+            assert!(format!("{err:#}").contains(defect), "{err:#}");
+        }
     }
 
     // Defect caught: a report crashd gave up partway within a slow restart of

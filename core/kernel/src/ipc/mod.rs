@@ -803,8 +803,9 @@ mod wait_set_member_model;
 #[cfg(test)]
 mod tests
 {
-    use super::WaitQueue;
+    use super::{DRAIN_BATCH_WAITERS, PAST_PER_HOLD, Pass, Past, WaitQueue};
     use crate::sched::thread::ThreadControlBlock;
+    use crate::sched::wait_word::{Ender, Named};
 
     /// The TCBs and wait queues of one test, used only on the test's thread.
     /// Each TCB is a heap allocation whose pointer is taken once, from
@@ -859,6 +860,31 @@ mod tests
             // SAFETY: tcb is a live TCB of the fixture, on no queue (asserted
             // above).
             unsafe { self.queues[q].push(tcb, 0) };
+        }
+
+        /// Have the first `over` TCBs of the fixture begin a wait on queue `q`
+        /// and the timer end it, and then every other TCB begin one that lasts.
+        fn wait_behind(&mut self, q: usize, over: usize)
+        {
+            for t in 0..self.tcbs.len()
+            {
+                // SAFETY: a live TCB of the fixture; the word is atomic.
+                let word = unsafe { &(*self.tcb(t)).wait };
+                word.arm(Named::InQueue);
+                if t < over
+                {
+                    assert_eq!(word.end(Ender::Timer), Some(Named::InQueue));
+                }
+                self.push(q, t);
+            }
+        }
+
+        /// How many of the fixture's TCBs queue `q` links.
+        fn queued(&self, q: usize) -> usize
+        {
+            (0..self.tcbs.len())
+                .filter(|&t| self.contains(q, t))
+                .count()
         }
 
         fn pop(&mut self, q: usize) -> Option<usize>
@@ -1034,6 +1060,61 @@ mod tests
         assert_eq!(f.pop(0), Some(1));
         // SAFETY: as above.
         assert_eq!(f.index_of(unsafe { f.queues[0].head() }), Some(0));
+    }
+
+    // Defect guarded: an event that takes every thread whose wait is over off in
+    // one hold, so that whoever queues many of them chooses how long the hold is
+    // and interrupts are masked.
+    #[test]
+    fn one_hold_of_an_event_takes_off_a_fixed_number_of_waits_that_are_over()
+    {
+        let bound = usize::try_from(PAST_PER_HOLD).unwrap();
+        let over = 3 * bound;
+        let mut f = Fixture::new(over + 1, 1);
+        f.wait_behind(0, over);
+        let (mut pass, mut round) = (Pass::new(), 0);
+        for hold in 1..=3
+        {
+            // SAFETY: the fixture's queue, under no other thread.
+            let found = unsafe { f.queues[0].end_next_wait(&mut pass, &mut round) };
+            assert_eq!(found, Past::More);
+            assert_eq!(f.queued(0), over + 1 - hold * bound);
+        }
+        // SAFETY: as above.
+        let found = unsafe { f.queues[0].end_next_wait(&mut pass, &mut round) };
+        assert_eq!(found, Past::Ended(f.tcb(over)));
+        assert!(f.is_empty(0));
+    }
+
+    // Defect guarded: the same of the end of the object.
+    #[test]
+    fn one_batch_of_an_objects_end_takes_off_a_fixed_number_of_waits_that_are_over()
+    {
+        let batch = usize::try_from(DRAIN_BATCH_WAITERS).unwrap();
+        let mut f = Fixture::new(2 * batch + 1, 1);
+        f.wait_behind(0, 2 * batch);
+        let last = f.tcb(2 * batch);
+        for left in [batch + 1, 1]
+        {
+            // SAFETY: the fixture's queue, under no other thread.
+            let met = unsafe {
+                f.queues[0].end_waits(
+                    DRAIN_BATCH_WAITERS,
+                    |_| true,
+                    |_| {
+                        panic!("a wait that is over was released");
+                    },
+                )
+            };
+            assert_eq!(met, DRAIN_BATCH_WAITERS);
+            assert_eq!(f.queued(0), left);
+        }
+        let mut released = Vec::new();
+        // SAFETY: as above.
+        let met =
+            unsafe { f.queues[0].end_waits(DRAIN_BATCH_WAITERS, |_| true, |t| released.push(t)) };
+        assert_eq!((met, released), (1, vec![last]));
+        assert!(f.is_empty(0));
     }
 
     // Defect guarded: a drain that drops its source lock between batches

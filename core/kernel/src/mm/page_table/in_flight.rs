@@ -10,6 +10,7 @@
 //! nothing asks, under the lock, whether its own span meets one of them
 //! (core/kernel/docs/memory-internals.md § Edits of an Address Space).
 
+use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::{PAGE, span_of};
@@ -21,9 +22,12 @@ const SPANS: usize = 32;
 
 /// One edit in the count of those without a slot, which [`SpansInFlight::held`] keeps
 /// above the slots' bits.
-const NO_SLOT: u64 = 1 << SPANS;
+const NO_SLOT: NonZeroU64 = NonZeroU64::new(1 << SPANS).expect("a bit");
 
 /// The spans of one space whose invalidation is still to come.
+///
+/// In this order, the word lies beside the slot most edits take.
+#[repr(C)]
 pub struct SpansInFlight
 {
     /// Bit `i` is set while `spans[i]` is in use; the bits from [`NO_SLOT`] up
@@ -34,8 +38,38 @@ pub struct SpansInFlight
     spans: [AtomicU64; SPANS],
 }
 
-/// What one edit added to [`SpansInFlight::held`].
-pub(super) struct Recorded(u64);
+/// The word of a slot that holds the `pages` pages from `base`, fewer than
+/// [`PAGE_SIZE`].
+#[inline]
+fn word_of(base: u64, pages: usize) -> u64
+{
+    // The bits below a page's address are free, so the sum has no carry.
+    base.wrapping_add(pages as u64)
+}
+
+/// What an edit recorded, which [`SpansInFlight::done`] takes back.
+pub(super) enum Recorded
+{
+    /// The first slot, which an edit takes when it finds no other span.
+    First,
+    /// What an edit that found another span added to [`SpansInFlight::held`]: the
+    /// bit of its slot, or [`NO_SLOT`].
+    Beside(NonZeroU64),
+}
+
+impl Recorded
+{
+    /// What the edit added to [`SpansInFlight::held`].
+    #[inline]
+    fn added(self) -> u64
+    {
+        match self
+        {
+            Self::First => 1,
+            Self::Beside(added) => added.get(),
+        }
+    }
+}
 
 impl SpansInFlight
 {
@@ -54,48 +88,71 @@ impl SpansInFlight
     #[inline]
     pub(super) fn record(&self, base: u64, pages: usize) -> Recorded
     {
+        let [first, ..] = &self.spans;
+        if self.held.load(Ordering::Relaxed) == 0 && pages < PAGE_SIZE
+        {
+            first.store(word_of(base, pages), Ordering::Relaxed);
+            self.held.fetch_add(1, Ordering::Relaxed);
+            Recorded::First
+        }
+        else
+        {
+            Recorded::Beside(self.take_slot(base, pages))
+        }
+    }
+
+    /// Put the span in the first slot not in use, if any and if it fits one, and
+    /// return what it adds to `held` for it. Out of line, since an edit seldom
+    /// finds another's span here.
+    #[inline(never)]
+    fn take_slot(&self, base: u64, pages: usize) -> NonZeroU64
+    {
         // Only a holder of the lock takes a slot, so one free here stays free.
         let slot = self.held.load(Ordering::Relaxed).trailing_ones();
-        let added = match self.spans.get(slot as usize)
+        let added = match (
+            self.spans.get(slot as usize),
+            NonZeroU64::new(1u64.rotate_left(slot)),
+        )
         {
-            Some(span) if pages < PAGE_SIZE =>
+            (Some(span), Some(bit)) if pages < PAGE_SIZE =>
             {
-                span.store(base | pages as u64, Ordering::Relaxed);
-                1u64.rotate_left(slot)
+                span.store(word_of(base, pages), Ordering::Relaxed);
+                bit
             }
             _ => NO_SLOT,
         };
-        self.held.fetch_add(added, Ordering::Relaxed);
-        Recorded(added)
+        self.held.fetch_add(added.get(), Ordering::Relaxed);
+        added
     }
 
     /// Take what an edit recorded back, its invalidation having returned. Needs no lock.
-    // Release pairs with the load in `meets`: a holder of the lock that finds the
-    // span gone comes after its invalidation.
+    // Release pairs with the loads in `is_empty` and `meets`: a holder of the lock
+    // that finds the span gone comes after its invalidation.
     #[inline]
-    pub(super) fn done(&self, Recorded(added): Recorded)
+    pub(super) fn done(&self, recorded: Recorded)
     {
-        self.held.fetch_sub(added, Ordering::Release);
+        self.held.fetch_sub(recorded.added(), Ordering::Release);
+    }
+
+    /// Whether no span is recorded, so that [`meets`](Self::meets) is `false` for
+    /// every one. The caller holds the space's lock.
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool
+    {
+        self.held.load(Ordering::Acquire) == 0
     }
 
     /// Whether the `pages` pages from `base` meet a recorded span, or may meet
     /// that of an edit without a slot. The caller holds the space's lock; on
     /// `false` the invalidation of every change an earlier holder made to the pages
-    /// is complete.
-    #[inline]
+    /// is complete. Out of line, since [`is_empty`](Self::is_empty) spares most
+    /// edits the call.
+    #[inline(never)]
     pub(super) fn meets(&self, base: u64, pages: usize) -> bool
     {
-        let held = self.held.load(Ordering::Acquire);
-        held != 0 && self.any_meets(held, base, pages)
-    }
-
-    /// [`meets`](Self::meets) for the spans `held` names. Out of line, since an
-    /// edit seldom gets here.
-    #[inline(never)]
-    fn any_meets(&self, held: u64, base: u64, pages: usize) -> bool
-    {
         let asked = span_of(base, pages);
-        if held >= NO_SLOT
+        let held = self.held.load(Ordering::Acquire);
+        if held >= NO_SLOT.get()
         {
             return true;
         }

@@ -250,6 +250,15 @@ fn invalidate_unrecorded<S: Edited>(space: &S, owed: Owed, base: u64, pages: usi
     invalidate(space, owed, base, pages);
 }
 
+/// [`invalidate`] for an edit that recorded its span as `recorded` while another
+/// span was in flight. Out of line, since a one-page edit seldom gets here.
+#[inline(never)]
+fn invalidate_beside<S: Edited>(space: &S, owed: Owed, base: u64, pages: usize, recorded: Recorded)
+{
+    invalidate(space, owed, base, pages);
+    space.in_flight().done(recorded);
+}
+
 /// The invalidation an edit of the `pages` pages from `base` owes.
 struct Debt<'a, S>
 {
@@ -283,8 +292,15 @@ impl<S: Edited> Debt<'_, S>
         // edit that changed a page, the common one, is straight code.
         if let Some(recorded) = self.recorded.take()
         {
-            invalidate(self.space, self.owed, self.base, self.pages);
-            self.space.in_flight().done(recorded);
+            if matches!(recorded, Recorded::First)
+            {
+                invalidate(self.space, self.owed, self.base, self.pages);
+                self.space.in_flight().done(Recorded::First);
+            }
+            else
+            {
+                invalidate_beside(self.space, self.owed, self.base, self.pages, recorded);
+            }
             self.owed = Owed::Nothing;
         }
         else if self.owed != Owed::Nothing
@@ -637,7 +653,10 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
                 self.debt.recorded = Some(space.in_flight().record(base, pages));
             }
         }
-        else if space.in_flight().meets(self.debt.base, self.debt.pages)
+        // The span is read after the test, so that a map beside no unmap never
+        // loads it.
+        else if !space.in_flight().is_empty()
+            && space.in_flight().meets(self.debt.base, self.debt.pages)
         {
             self.debt.owe(found);
         }
@@ -1642,6 +1661,36 @@ mod tests
                 space.at_rest();
             }
         }
+    }
+
+    // Defect caught: an edit that recorded its span beside another's, which it
+    // settles on a path of its own, and takes it back before its invalidation has
+    // returned.
+    #[test]
+    fn a_span_recorded_beside_another_stays_until_its_invalidation_has_returned()
+    {
+        let space = Watched::new(LEVELS[0]);
+        let other = space.base + 8 * PAGE;
+        space.map(space.base, 1, FRAMES, RW);
+        space.map(other, 1, FRAMES + 2 * PAGE, RW);
+        space.rounds();
+        space
+            .meanwhile
+            .set(Some((Moment::Invalidating, 0..1, |space| {
+                space
+                    .meanwhile
+                    .set(Some((Moment::Invalidating, 0..1, unmap_first)));
+                unmap_first(space);
+            })));
+        space.piece(other, 1).unmap_span(EmptyTables::Keep);
+        assert!(space.meanwhile.take().is_none());
+        assert_eq!(
+            space.rounds().len(),
+            3,
+            "the edit that finds, and both others"
+        );
+        assert_eq!(space.most_in_flight.get(), 2);
+        space.at_rest();
     }
 
     // Defect caught: an edit that drains a full batch, clears more, and releases

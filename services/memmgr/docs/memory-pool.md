@@ -1952,7 +1952,8 @@ memmgr's and init's own) and of init's children (devmgr, vfsd and svcmgr) are re
 is the node of a process created with procmgr's reserve creation flag (`CREATE_RESERVE`), which
 procmgr honours only from a reserve creator, as it does `CREATE_PHYS_ACCESS`. A process a reserve
 creator creates without the flag is outside the reserve, so svcmgr's services are outside it unless
-the recipe's `reserve = yes` has svcmgr pass the flag, as oomd's, sessiond's, crashd's and logd's do
+the recipe's `reserve = yes` has svcmgr pass the flag, as oomd's, sessiond's, crashd's, logd's,
+swapd's and pwrmgr's do
 ([services/svcmgr/docs/service-definitions.md](../../svcmgr/docs/service-definitions.md) §
 `reserve`). The servers a reserve service's restart reads its binary through are reserve nodes
 too: devmgr creates the block drivers in the reserve, and vfsd creates the root mount's filesystem
@@ -2979,6 +2980,24 @@ swap service takes the words with `SWAP_WANTED` ([Eviction](#eviction), Debugger
 data and swap partitions of a disk, so a restore's read waits behind the request in flight (a
 slot's write-out, or a filesystem request), and restores are served one after another.
 
+**A system sleep.** The tier pauses while the swap disk's driver is suspended, with no request to
+memmgr or the swap service: from its `SUSPEND` to its `RESUME` the driver leaves what it receives in
+its queue ([docs/power-management.md](../../../docs/power-management.md) § What a client sees), so
+the swap service's transfers wait there. No byte reaches a slot or leaves one. One chunk at most is
+writing meanwhile, its slot taken and its runs kept, and no `SWAP_TAKE` follows it; a fault on it is
+served from those runs. A fault on a chunk on disk waits at the swap service until the read after
+the wake. memmgr waits on neither, so it serves every request, and compression, direct reclaim and
+oomd go on freeing memory; only the write-out does not.
+
+No process a wake runs through may wait on such a fault, or be refused memory while the pool stands
+at the growth floor and nothing can leave for disk. Each is therefore a reserve node, whose chunks
+are never evicted: devmgr, svcmgr, vfsd, the root mount's filesystem driver, the `block` drivers,
+the IOMMU driver, whose next instance the wake starts, swapd and pwrmgr. memmgr and procmgr are
+reserve nodes too, and have no pager. acpid is not one yet
+([#1941](https://github.com/kottlerg/seraph/issues/1941)). The `tpm` and `rtc` drivers are kept
+through a sleep outside the reserve: devmgr suspends them before the disks and resumes them after,
+so neither has work to do while a disk is held.
+
 **Accounting.** A writing chunk's store runs stay in `store`, and a raw chunk's runs with its
 record, until the write ends; an on-disk or lost chunk holds no page of `pool_total`. The swapped
 pages count every evicted chunk, a raw one once it is written, and the budget node stays charged for
@@ -3043,6 +3062,7 @@ terminal fault tears down the whole process (see
 [Device Management](../../../docs/device-management.md),
 [Fault Handling](../../../docs/fault-handling.md),
 [Memory Model](../../../docs/memory-model.md),
+[Power Management](../../../docs/power-management.md),
 [Process Lifecycle](../../../docs/process-lifecycle.md),
 [Userspace Memory Model](../../../docs/userspace-memory-model.md),
 [runtime/ruststd/README.md](../../../runtime/ruststd/README.md),

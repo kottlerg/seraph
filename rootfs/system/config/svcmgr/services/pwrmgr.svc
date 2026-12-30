@@ -55,14 +55,21 @@
 # pwrmgr as cap[5] the RECV-only derivation of the core-death queue, on
 # which pwrmgr observes the death of svcmgr, memmgr and procmgr and powers
 # the platform off. svcmgr creates pwrmgr pinned (CREATE_PINNED) for this role.
+# `argv = pwrmgr` names its process, by which a debugger finds it in procmgr's
+# list. It takes no argument.
+# `reserve = yes`, which the key above needs: pwrmgr takes the machine through
+# a sleep, and ends it when a wake fails, with the swap disk held and memory
+# as short as it may be then. No stop-authority holder may stop it either way.
 # `critical = no`: a permanently-dead pwrmgr cannot power the system off,
 # so a graceful shutdown on its death is impossible; the honest terminal
 # state is logged-and-continue, matching timed.
 binary            = /system/services/pwrmgr
+argv              = pwrmgr
 priority          = 16
 restart           = on_failure
 critical          = no
 namespace         = none
 provides          = pwrmgr.shutdown:client+shutdown
 seed              = devmgr.shutdown acpid.power logd.flush sessiond.shutdown
+reserve           = yes
 shutdown_actuator = pwrmgr.shutdown

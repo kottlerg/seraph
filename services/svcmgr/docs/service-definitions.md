@@ -70,7 +70,7 @@ seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount v
 | `seed` | no | Space-separated discovery-registry names, resolved positionally (cap[i] = i-th name; cap[i+1] for a `provides` service). Any number of names; slots past one bootstrap round's `MSG_CAP_SLOTS_MAX` (4) caps ride in further rounds; see [`seed`](#seed). |
 | `provides` | no | Space-separated entries, each a name alone or `name:<kind>[+<right>]...[:grant]`. svcmgr creates this service's endpoint, serves its RECV as bootstrap `cap[0]`, and publishes one badged SEND per entry into the discovery registry; an entry whose right the provider serves on its shutdown endpoint (sessiond's `shutdown`) has svcmgr create that endpoint too and serve its RECV in the last bootstrap slot. See [`provides`](#provides). |
 | `log_sink` | no | `yes` or `no` (default `no`). Marks the service as the system log sink (real-logd); svcmgr mints its bootstrap round from the reserved log-sink sources init endows. Mutually exclusive with `seed` and `provides`. See [`log_sink`](#log_sink). |
-| `shutdown_actuator` | no | One name of this recipe's `provides` list, of the client kind carrying a right (not `:grant`). Declares the service the system's shutdown actuator: svcmgr calls the shutdown request through that name when a `critical = yes` service is permanently down, and serves it a receive-only derivation of the core-death queue in the bootstrap slot after its `seed` caps and its authority slots. Needs `restart` other than `never`. See [`shutdown_actuator`](#shutdown_actuator). |
+| `shutdown_actuator` | no | One name of this recipe's `provides` list, of the client kind carrying a right (not `:grant`). Declares the service the system's shutdown actuator: svcmgr calls the shutdown request through that name when a `critical = yes` service is permanently down, and serves it a receive-only derivation of the core-death queue in the bootstrap slot after its `seed` caps and its authority slots. Needs `restart` other than `never`, and `reserve = yes`. See [`shutdown_actuator`](#shutdown_actuator). |
 | `debug_authority` | no | `yes` or `no` (default `no`). Endows the service with procmgr's debug authority, a `DEBUG_AUTHORITY` `SEND\|GRANT` on procmgr, in the bootstrap slot after its `seed` caps. Mutually exclusive with `log_sink`. See [`debug_authority`](#debug_authority). |
 | `stop_authority` | no | `yes` or `no` (default `no`). Endows the service with svcmgr's stop authority, a stop-kind SEND (`stop_labels::STOP_BADGE`) on svcmgr's stop endpoint, in the bootstrap slot after its `seed` caps and its debug-authority slot. Mutually exclusive with `log_sink`. See [`stop_authority`](#stop_authority). |
 | `entropy_authority` | no | `yes` or `no` (default `no`). Endows the service with the kernel's entropy-contribution authority, an `EntropyControl` capability carrying `Contribute`, in the bootstrap slot after its `seed` caps and its debug- and stop-authority slots. One service holds it: the first recipe in launch order that sets it. Mutually exclusive with `log_sink`. A core role. See [`entropy_authority`](#entropy_authority). |
@@ -466,13 +466,15 @@ name's first publisher: the registry's entry for `<name>` may be another service
 when the recipe also lists `<name>:client` first, the SEND that carries no right. svcmgr knows the
 actuator only by this key; its code names no service.
 
-The actuator is restarted: the parser rejects the key on a `restart = never` recipe, a name that is
-not one of the recipe's `provides` entries, an entry not of the client kind or carrying no right, a
-`:grant` entry, a value of more than one name, and a repeated key. Only the first recipe that
-declares the key, in reconciliation's launch order, is the actuator; svcmgr logs each later one
-(`second shutdown_actuator ignored: <service>`) and launches it as an ordinary service. An actuator
-whose entry holds no service endpoint (one init spawned, which svcmgr only binds) is not recorded,
-and svcmgr logs `shutdown actuator <service> has no supervised endpoint` at error.
+The actuator is restarted, and it is a reserve service, since a wake from a system sleep runs
+through it ([`reserve`](#reserve)): the parser rejects the key on a `restart = never` recipe, on one
+without `reserve = yes`, a name that is not one of the recipe's `provides` entries, an entry not of
+the client kind or carrying no right, a `:grant` entry, a value of more than one name, and a
+repeated key. Only the first recipe that declares the key, in reconciliation's launch order, is the
+actuator; svcmgr logs each later one (`second shutdown_actuator ignored: <service>`) and launches it
+as an ordinary service. An actuator whose entry holds no service endpoint (one init spawned, which
+svcmgr only binds) is not recorded, and svcmgr logs `shutdown actuator <service> has no supervised
+endpoint` at error.
 
 svcmgr calls the actuator only while it runs: its entry is active and the kernel reports its
 thread not exited. The actuator's service endpoint outlives it, so a call to a dead actuator would
@@ -504,6 +506,7 @@ critical          = no
 namespace         = none
 provides          = pwrmgr.shutdown:client+shutdown
 seed              = devmgr.shutdown acpid.power
+reserve           = yes
 shutdown_actuator = pwrmgr.shutdown
 ```
 
@@ -760,20 +763,31 @@ memory wait); a reserve
 service's create procmgr refuses for want of memory leaves it permanently down, and a
 `critical = yes` one shuts the system down, except the log sink's, whose restart waits on any
 failure of its create until `LOG_SINK_RETRY_LIMIT` timed retries leave it down (the same section,
-the log sink's wait). Five recipes of the default image set the key. oomd's lists and stops services
+the log sink's wait). Six recipes of the default image set the key. oomd's lists and stops services
 ([services/oomd/docs/operation.md](../../oomd/docs/operation.md)), sessiond's lists and stops
 sessions and jobs ([docs/session-supervision.md](../../../docs/session-supervision.md)), crashd's
 reports, holds and dumps a fault memmgr declined for want of memory
 ([services/crashd/docs/operation.md](../../crashd/docs/operation.md) § Hold), and logd's receives
 the lines each of the three writes with a synchronous call
 ([services/logd/README.md](../../logd/README.md)), and swapd's writes chunks out at `CRITICAL` and
-restores them ([services/swapd/README.md](../../swapd/README.md)). With logd in the reserve, every
-`critical = yes` service is a reserve node. The rule reaches past svcmgr's recipes: the servers a
-reserve service's restart reads its binary through are reserve nodes too, devmgr creating the block
-drivers in the reserve and vfsd the root mount's filesystem driver, so the restart takes no memory
-outside the reserve; the walk to the binary of a restart, warm since the first start walked it, is
-refused for want of memory only for a path that start did not reach, and the restart then waits as
-any service's does ([memmgr Memory Pool § Distribution
+restores them ([services/swapd/README.md](../../swapd/README.md)).
+
+A service on the path of a wake from a system sleep is a reserve service too: from the start of the
+device phase until the swap disk's driver has resumed, no page can come back from disk or leave for
+it, so the machine must come back whatever its memory
+([memmgr Memory Pool § Disk tier](../../memmgr/docs/memory-pool.md#disk-tier), **A system sleep**).
+That is why the sixth recipe, pwrmgr's, sets the key and an actuator's must. pwrmgr's pages are
+never evicted without it, since svcmgr creates it pinned, but outside the reserve memmgr refuses its
+growth at the growth floor, which ends it, and its restart waits for memory as above. The cost is a
+reserve service's: with the whole reserve spent, the create of pwrmgr's next instance is refused and
+it stays down for good, where outside the reserve its restart would have waited.
+
+With logd in the reserve, every `critical = yes` service is a reserve node. The rule reaches past
+svcmgr's recipes: the servers a reserve service's restart reads its binary through are reserve nodes
+too, devmgr creating the block drivers in the reserve and vfsd the root mount's filesystem driver,
+so the restart takes no memory outside the reserve; the walk to the binary of a restart, warm since
+the first start walked it, is refused for want of memory only for a path that start did not reach,
+and the restart then waits as any service's does ([memmgr Memory Pool § Distribution
 policy](../../memmgr/docs/memory-pool.md#distribution-policy), **System reserve**; [Restart Protocol
 § Decision tree](restart-protocol.md#decision-tree)).
 

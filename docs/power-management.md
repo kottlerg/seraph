@@ -8,7 +8,7 @@ architecture's test proves.
 
 ## Implementation Status
 
-No service asks for a sleep today. Three parts of the path exist:
+No service asks for a sleep today. These parts of the path exist:
 
 - The kernel's: the call, `SYS_SYSTEM_SLEEP` ([syscalls.md](../core/kernel/docs/syscalls.md)
   § `SYS_SYSTEM_SLEEP`), with everything § The Sleep Entry, § The Monotonic Clock and § An event
@@ -23,6 +23,10 @@ No service asks for a sleep today. Three parts of the path exist:
   gives which of these sources can wake the machine and the last take of § An event that arrives
   before the sleep, which nothing calls until
   [#1941](https://github.com/kottlerg/seraph/issues/1941).
+- The disk tier's pause, § What a client sees: swapd's requests wait in the suspended driver's
+  queue, and every process a wake runs through but acpid is a node of memmgr's system reserve
+  ([memmgr Memory Pool](../services/memmgr/docs/memory-pool.md#disk-tier) § Disk tier, **A system
+  sleep**).
 
 Design intent; not yet implemented: every other statement about a sleep in this document. The launch
 of a machine that can sleep exists, `cargo xtask run --suspend` ([build-system.md](build-system.md)
@@ -31,8 +35,7 @@ restart, the interrupt debt, S5, the power button) describe the code, and each l
 that owns it. § Evidence records what QEMU does, as measured with a throwaway EFI program that
 enters the sleep state itself.
 
-The work left is v0.1.9's: the disk tier
-([#1940](https://github.com/kottlerg/seraph/issues/1940)), acpid and pwrmgr
+The work left is v0.1.9's: acpid and pwrmgr
 ([#1941](https://github.com/kottlerg/seraph/issues/1941)), the test cases
 ([#1942](https://github.com/kottlerg/seraph/issues/1942)) and the wall clock
 ([#72](https://github.com/kottlerg/seraph/issues/72)).
@@ -403,11 +406,11 @@ bound of that `RESUME` is treated as in § Failure after the wake.
 ### What a client sees
 
 - **A kept driver's client** sees nothing but a delay: its call waits until the driver serves again.
-  swapd is one, so a process that touches a swapped page during the device phase waits, and the page
-  is read after the wake. vfsd bounds its own calls to a `block` driver (`BLK_ANSWER_TIMEOUT_MS`, 60
-  s), and `virtio-blk` answers them throughout the phase, so the bound tells a failed driver from a
-  held one: a partition is registered and retired as ever, and a read of a partition table is
-  answered that the disk serves no transfer yet.
+  swapd is one, so a process that touches a page on disk during the device phase waits, and the page
+  is read after the wake, and no page is written to disk meanwhile. vfsd bounds its own calls to a
+  `block` driver (`BLK_ANSWER_TIMEOUT_MS`, 60 s), and `virtio-blk` answers them throughout the
+  phase, so the bound tells a failed driver from a held one: a partition is registered and retired
+  as ever, and a read of a partition table is answered that the disk serves no transfer yet.
 - **A mount of a held disk that was not read yet** is the one exception. vfsd trusts a `block`
   driver less than itself, and a driver can say without end that it is held, so vfsd waits 5 s
   (`REGION_WAIT`), sets the disk aside unread and goes on. A `MOUNT` or a `GET_SWAP_PARTITION` that
@@ -633,4 +636,7 @@ tables offer no S3, and xtask refuses `--suspend` on the Secure Boot firmware
 
 [README.md](../README.md), [Architecture Abstraction Layer](../core/kernel/docs/arch-interface.md),
 [Capability Model](capability-model.md), [Device Management](device-management.md),
-[Threat Model](threat-model.md), [services/pwrmgr/README.md](../services/pwrmgr/README.md)
+[Threat Model](threat-model.md),
+[memmgr Memory Pool](../services/memmgr/docs/memory-pool.md),
+[services/pwrmgr/README.md](../services/pwrmgr/README.md),
+[swapd Operation](../services/swapd/docs/operation.md)

@@ -5,4 +5,5 @@ critical          = no
 namespace         = none
 provides          = pwrmgr.shutdown:client+shutdown
 seed              = devmgr.shutdown acpid.power logd.flush
+reserve           = yes
 shutdown_actuator = pwrmgr.shutdown

@@ -221,7 +221,8 @@ TLB are set by the same function in both.
 ([syscalls.md](syscalls.md) § `SYS_SYSTEM_INFO` (43)). Only a kernel built with debug assertions
 answers it, for a caller whose `SchedControl` capability covers every settable level, since the
 threads a stopped CPU queues wait whatever their level. It is the only path that leaves one CPU
-stopped while threads run on others. ktest is its one user
+stopped while threads run on others. A start it makes while the boot CPU stops the others for a
+sleep ends that sleep with `Interrupted` (§ The Boot CPU's Wake). ktest is its one user
 (`core/ktest/src/integration/cpu_stop_restart.rs`).
 
 ---

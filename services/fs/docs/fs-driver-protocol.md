@@ -227,10 +227,10 @@ open left is live. Without `UNMOUNT_FORCE`, a live open makes the driver reply
 no open does not count. Otherwise it releases every open as
 [`FS_CLOSE`](#label-3-fs_close) does, which ends the open's outstanding pages.
 It ends every session left, with the copies of the session's liveness cap, and
-gives its pages back to memmgr; what an end did not finish when the driver exits
-ends with the driver. It then writes the volume's `FSInfo` hints (FAT32),
-replies success, and exits with `fs_labels::EXIT_UNMOUNTED` ([§ Driver
-exit](#driver-exit)).
+gives its pages back to memmgr; [§ Driver exit](#driver-exit) says what becomes
+of a copy it has not ended when it exits. It then writes the volume's `FSInfo`
+hints (FAT32), replies success, and exits with `fs_labels::EXIT_UNMOUNTED` ([§
+Driver exit](#driver-exit)).
 
 Only opens make the driver busy. A node cap, such as a client's working
 directory, is not counted, since the driver cannot count the holders of a
@@ -553,14 +553,15 @@ client that dies takes its copy with its `CSpace`. Ending the session ends every
 copy of the liveness cap still in the subtree of the driver's capability and
 frees the object once no copy is left. A driver bounds the calls it makes for
 that in the thread that serves its other clients, and a copy past them lives
-until its reaper has ended it
-([services/fs/session/README.md](../session/README.md#ends) § Ends); it names no
-session meanwhile. The client's own copy stays in that subtree wherever an IPC
-transfer or `SYS_CAP_MOVE` takes it, so it dies exactly when the session does. A
-copy derived from another copy, the client's or any later holder's, stays in the
-subtree wherever its derivation path runs, since deleting a capability and
-tearing down the `CSpace` holding it both hand its derivations to the nearest
-ancestor outside that `CSpace`, as
+until its reaper has ended it, or, when the driver exits first, until its holder
+drops it ([§ Driver exit](#driver-exit)), as
+[services/fs/session/README.md](../session/README.md#ends) § Ends states; it
+names no session meanwhile. The client's own copy stays in that subtree wherever
+an IPC transfer or `SYS_CAP_MOVE` takes it, so it dies exactly when the session
+does. A copy derived from another copy, the client's or any later holder's,
+stays in the subtree wherever its derivation path runs, since deleting a
+capability and tearing down the `CSpace` holding it both hand its derivations to
+the nearest ancestor outside that `CSpace`, as
 [core/kernel/docs/capability-internals.md](../../../core/kernel/docs/capability-internals.md#teardown-drain)
 § Teardown Drain states. A revoke at the driver's capability therefore reaches
 every copy, including one derived through a dead `CSpace`.
@@ -1449,7 +1450,12 @@ constants).
 A driver's death in any way returns its sessions' pages, and their charge,
 to the nodes they were charged to: memmgr releases a dead process's grants
 ([services/memmgr/docs/memory-pool.md](../../memmgr/docs/memory-pool.md#distribution-policy)
-§ Distribution policy, **Charged grants**).
+§ Distribution policy, **Charged grants**). memmgr also revokes every copy of a
+lent page. A copy of a liveness cap that the driver had not ended stays valid
+until its holder deletes it: it names no session, carries no right, and keeps
+the memory of the dead driver's Notification from being used again. An
+`FS_UNMOUNT` does not wait for its reaper, so it can leave such copies, as a
+driver's crash does.
 
 An `FS_UNMOUNT` whose `FSInfo` write is the request that finds the
 capability revoked still replies success and exits with `EXIT_UNMOUNTED`:

@@ -396,10 +396,11 @@ the thread that frees a job, with its views, or one view makes at most
 `fs_session::ends::FIRST_CALLS` calls for that
 ([services/fs/session/README.md](../../fs/session/README.md#ends) § Ends), and the view service's
 reaper ends the rest; a copy it has not reached names no job and no view, whose serials are never
-reused, so a request on one is refused `STALE_JOB`. The reaper's room is promised before the badge
-is made, and a `JOB_BADGE`, `LAUNCH_VIEW`, `INHERIT_VIEW` or `ADOPT_LEADER` it has none for is
-refused `OUT_OF_MEMORY`. The jobs and views sit under one lock, held for a lookup or a change, never
-across a call, and never with the volumes' lock ([view.md](view.md) § Threads).
+reused, so a request on one is refused `STALE_JOB`. The reaper's room is promised before an original
+is made, and a `JOB_BADGE` or `LAUNCH_VIEW` it has none for is refused `OUT_OF_MEMORY`; an
+`INHERIT_VIEW` makes a copy of an original already promised for. The jobs and views sit under one
+lock, held for a lookup or a change, never across a call, and never with the volumes' lock
+([view.md](view.md) § Threads).
 
 ---
 

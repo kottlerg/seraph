@@ -107,6 +107,9 @@ once its capability is gone.
 - **Room.** Each end's place in the reaper's queue is promised before the capability it is for is
   handed out, so handing over neither fails nor allocates. A request the queue has no room for is
   refused `OUT_OF_MEMORY` and leaves every other session as it was.
+- **The driver's exit** ends the reaper with what it had left. memmgr then revokes the copies of a
+  lent page; a copy of a liveness cap stays until its holder deletes it
+  ([fs-driver-protocol.md](../docs/fs-driver-protocol.md#driver-exit) § Driver exit).
 - **A page that will not unmap** is not handed over: it gets the one call and stays mapped, and
   charged, until the driver exits.
 

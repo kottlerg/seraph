@@ -621,7 +621,7 @@ Reply `SUCCESS` with no word and no cap: the view is installed, and the child ma
 | `LIMIT` | The job holds its `PROCESSES_PER_JOB` (96) places, as for `LAUNCH_VIEW` |
 | `INSTALL_REFUSED` | procmgr refused a round of the install or the observer; the install is aborted |
 | `IO_ERROR` | A call to procmgr failed, or the walk to the working directory failed |
-| `OUT_OF_MEMORY` | A badge, a node cap or a copy could not be made, the reaper has no room for the badge's end, or the event queue was not made |
+| `OUT_OF_MEMORY` | A badge, a node cap or a copy could not be made, or the event queue was not made |
 
 ---
 

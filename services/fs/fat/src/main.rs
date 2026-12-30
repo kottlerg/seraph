@@ -1684,9 +1684,9 @@ fn open_in_session(
 /// of live opens, unless none is left or
 /// the request carries `UNMOUNT_FORCE`; a session with no open does not
 /// count. Otherwise release every open as `FS_CLOSE` would and end every
-/// session, which revokes the client's liveness and page caps and gives the
-/// session pages back, write the `FSInfo` hints of a mounted
-/// volume, reply, and return `true`, after which the caller ends its turn
+/// session, which gives the session pages back and ends the client's liveness
+/// and page caps as far as `fs_session::ends` gets before the exit, write the
+/// `FSInfo` hints of a mounted volume, reply, and return `true`, after which the caller ends its turn
 /// and exits the process; a refused unmount leaves its refusal in `reply`,
 /// for the loop's next receive, and returns `false`. The
 /// dispatching thread runs this between requests, so no request of this driver

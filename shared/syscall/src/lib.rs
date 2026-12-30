@@ -3890,9 +3890,9 @@ pub fn sbi_call(
 /// driver run and may try again; `InvalidState` while another caller's sleep is
 /// under way or its result unread, which calls for no retry; `NotSupported` on a
 /// platform with no way to sleep, while a bound line is on another CPU than the
-/// boot CPU, and where the platform refuses the entry, as x86-64 does until it has
-/// a resume path; and the refusals of the operand and the capability that
-/// `core/kernel/docs/syscalls.md` § `SYS_SYSTEM_SLEEP` lists.
+/// boot CPU, and where the platform does not take the entry; and the refusals of
+/// the operand and the capability that `core/kernel/docs/syscalls.md`
+/// § `SYS_SYSTEM_SLEEP` lists.
 #[inline]
 pub fn system_sleep(authority: u64, operand: u64) -> Result<(), i64>
 {

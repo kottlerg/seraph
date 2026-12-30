@@ -1848,11 +1848,10 @@ configuration role ([signing.md](signing.md)).
 
 ## System Sleep
 
-Implementation status: in part. No service asks for a sleep today. The kernel's entry is complete on
-riscv64. On x86-64 it refuses with `NotSupported` where the machine would go to sleep, since no
-resume path exists (`core/kernel/src/system_sleep.rs`). [power-management.md](power-management.md)
-is authoritative for this boundary; this section summarizes what it defends. The work left is Issues
-[#1934](https://github.com/kottlerg/seraph/issues/1934) (the resume path of x86-64) and
+Implementation status: in part. No service asks for a sleep today. The kernel's entry and its resume
+path are complete on both architectures (`core/kernel/src/system_sleep.rs`).
+[power-management.md](power-management.md) is authoritative for this boundary; this section
+summarizes what it defends. The work left is Issue
 [#1941](https://github.com/kottlerg/seraph/issues/1941) (the request).
 
 **Attacker.** A process that holds the authority to sleep, or that asks for a sleep without it; and
@@ -1867,7 +1866,7 @@ nothing verifies memory afterwards. The kernel trusts firmware to jump to the ad
 gave it, to leave alone the memory its own map gives to the system, and to start no DMA of its own
 that outlives it.
 
-**Mitigations.** Each says whether it is in place; a planned one comes with the Issues above.
+**Mitigations.** Each says whether it is in place; a planned one comes with the Issue above.
 
 - Only the kernel chooses where it resumes. In place: `SYS_SYSTEM_SLEEP` takes no address and
   refuses a word it does not define, `SYS_SBI_CALL` rejects System Suspend whatever rights its
@@ -1875,10 +1874,10 @@ that outlives it.
   whole run ([cpu-stop.md](../core/kernel/docs/cpu-stop.md) § The restart). The kernel also drops
   the handover's sleep record when the FACS lies in memory or an aperture it mints a boot capability
   over, the RSDP's page and the device tree among them (`SleepRegisters::check`,
-  `platform::init_sleep`). In place on riscv64, planned on x86-64: the kernel gives the firmware the
-  startup page as the resume address ([power-management.md](power-management.md) § The Sleep Entry).
-  The page is mapped, writable and executable, only from just before the entry to the wake or the
-  refusal, while no other CPU runs.
+  `platform::init_sleep`). In place too: the kernel gives the firmware the startup page as the
+  resume address, on x86-64 through the FACS waking vector and on riscv64 as SUSP's argument
+  ([power-management.md](power-management.md) § The Sleep Entry). The page is mapped, writable and
+  executable, only from just before the entry to the wake or the refusal, while no other CPU runs.
 - A sleep needs a capability. In place: the kernel refuses a caller without one before it reads the
   state of any interrupt line. On x86-64 it is the capability over the sleep control register, which
   acpid and pwrmgr hold and which already lets its holder power the machine off; devmgr keeps the

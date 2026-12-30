@@ -133,6 +133,18 @@ pub(super) const IST_STACK_SIZE: usize = crate::sched::KERNEL_STACK_PAGES * crat
 #[cfg(not(test))]
 static mut BSP_IST_STACKS: [u8; IST_STACK_SIZE * 2] = [0u8; IST_STACK_SIZE * 2];
 
+/// The tops of the boot CPU's IST stacks, IST1's and IST2's: for [`init`], and for its
+/// wake from a sleep (`ap_trampoline::prepare_start`).
+#[cfg(not(test))]
+pub(super) fn boot_ist_tops() -> (u64, u64)
+{
+    let base = core::ptr::addr_of!(BSP_IST_STACKS) as u64;
+    (
+        base.wrapping_add(IST_STACK_SIZE as u64),
+        base.wrapping_add((IST_STACK_SIZE * 2) as u64),
+    )
+}
+
 // ── x2APIC mode ───────────────────────────────────────────────────────────────
 
 /// `IA32_APIC_BASE` MSR: bit 10 (EXTD) selects x2APIC mode, bit 11 (EN) is the
@@ -283,9 +295,7 @@ pub unsafe fn init(allocator: &mut crate::mm::BuddyAllocator)
     }
 
     // 2. Carve the BSP IST stacks out of [`BSP_IST_STACKS`] (BSS).
-    let ist_base = core::ptr::addr_of_mut!(BSP_IST_STACKS) as u64;
-    let ist1_top = ist_base.wrapping_add(IST_STACK_SIZE as u64);
-    let ist2_top = ist_base.wrapping_add((IST_STACK_SIZE * 2) as u64);
+    let (ist1_top, ist2_top) = boot_ist_tops();
 
     // Derive the current kernel stack top from RSP for the initial TSS RSP0.
     // This is updated on each context switch in later phases.
@@ -1038,6 +1048,37 @@ pub fn vector_held(vector: u8) -> bool
     held & (1u32 << bit) != 0
 }
 
+/// The device vectors of bank `bank` of the IRR, which holds vectors `32 * bank` to
+/// `32 * bank + 31`.
+const fn device_vectors_in(bank: u32) -> u32
+{
+    let mut bits = 0;
+    let mut bit = 0;
+    while bit < 32
+    {
+        let vector = bank.wrapping_mul(32).wrapping_add(bit);
+        if vector >= super::ioapic::DEVICE_VECTOR_BASE as u32
+            && vector <= super::ioapic::DEVICE_VECTOR_LAST as u32
+        {
+            bits |= 1 << bit;
+        }
+        bit = bit.wrapping_add(1);
+    }
+    bits
+}
+
+/// Whether the executing CPU's local APIC accepted a device interrupt it has not
+/// taken, with interrupts disabled: the last check before a sleep
+/// (`sleep::enter`), which would lose it.
+#[cfg(not(test))]
+pub fn device_interrupt_pending() -> bool
+{
+    (0u32..8).any(|bank| {
+        let irr = apic_read(APIC_IRR.wrapping_add((bank as usize) << 4));
+        irr & device_vectors_in(bank) != 0
+    })
+}
+
 /// Mask (disable delivery of) GSI `irq` at the I/O APIC; a no-op for a GSI no
 /// discovered I/O APIC owns, including every GSI before Phase 5 init.
 #[cfg(not(test))]
@@ -1236,21 +1277,9 @@ pub unsafe fn route_device_irq(
         cpu,
         slot: u32::from(vector),
     };
-    let entry_destination = if remap() == crate::irq::Remap::Off
-    {
-        // SAFETY: `destination` is below CPU_COUNT (`line_target_cpu`).
-        let apic_id = unsafe { crate::percpu::apic_id_for(destination) };
-        u8::try_from(apic_id)
-            .ok()
-            .map(super::ioapic::Destination::Physical)
-    }
-    else
-    {
-        handle_of(target).map(super::ioapic::Destination::Remapped)
-    };
     // `nameable` admitted the CPU, so its id fits eight bits and its vectors have
     // handles; the check keeps a failure from programming a wrong entry.
-    let Some(entry_destination) = entry_destination
+    let Some(entry_destination) = entry_destination(target)
     else
     {
         release_slot(target);
@@ -1264,27 +1293,56 @@ pub unsafe fn route_device_irq(
     Ok(target)
 }
 
-/// Program the I/O APIC entry of routed line `_irq` again, masked, on the wake from a
-/// sleep. Not reached: the entry of a sleep refuses on x86-64 (`sleep::enter`), so no
-/// CPU wakes (#1934).
-///
-/// # Safety
-/// The line is routed in `_mode` to `_target`; called under `irq`'s routing lock.
+/// What the redirection entry of a line routed to `target` names in the current format:
+/// the CPU's APIC id, or the vector's handle with remapping on. `None` for a CPU the
+/// format cannot name ([`nameable`]).
 #[cfg(not(test))]
-pub unsafe fn restore_route(_irq: u32, _target: crate::irq::Target, _mode: u32)
+fn entry_destination(target: crate::irq::Target) -> Option<super::ioapic::Destination>
 {
-    crate::fatal("sleep: x86-64 has no resume path");
+    if remap() != crate::irq::Remap::Off
+    {
+        return handle_of(target).map(super::ioapic::Destination::Remapped);
+    }
+    // SAFETY: a target's CPU is below CPU_COUNT (`route_device_irq` chose it); the APIC
+    // id slab is read-only after boot.
+    let apic_id = unsafe { crate::percpu::apic_id_for(target.cpu as usize) };
+    u8::try_from(apic_id)
+        .ok()
+        .map(super::ioapic::Destination::Physical)
 }
 
-/// Bring the 8259 pair and the I/O APICs up again on the wake from a sleep. Not
-/// reached, as [`restore_route`].
+/// Program the I/O APIC entry of routed line `irq` again as [`route_device_irq`] did,
+/// masked, on the wake from a sleep: the CPU, the vector and the mode are the route's.
+/// Halts for a route no entry can name, which none is: the format changes only while no
+/// line is routed ([`set_remap`]).
+///
+/// # Safety
+/// The line is routed in `mode` to `target`; called under `irq`'s routing lock, after
+/// [`resume_controllers`].
+#[cfg(not(test))]
+pub unsafe fn restore_route(irq: u32, target: crate::irq::Target, mode: u32)
+{
+    let (Ok(vector), Some(destination)) = (u8::try_from(target.slot), entry_destination(target))
+    else
+    {
+        crate::fatal("sleep: a routed line that no I/O APIC entry can name");
+    };
+    // SAFETY: the I/O APICs were brought up again, under the routing lock (contract).
+    unsafe { super::ioapic::restore(irq, vector, destination, mode) };
+}
+
+/// Bring the I/O APICs up again on the wake from a sleep, every entry masked
+/// ([`super::ioapic::resume`]). The 8259 pair needs nothing, whatever state it woke in:
+/// no local APIC and no I/O APIC entry takes its output (the LVT entries and every
+/// redirection entry are masked).
 ///
 /// # Safety
 /// Ring 0 with interrupts disabled and every other CPU stopped, after the boot.
 #[cfg(not(test))]
 pub unsafe fn resume_controllers()
 {
-    crate::fatal("sleep: x86-64 has no resume path");
+    // SAFETY: the I/O APICs were found at boot, and no other CPU runs (contract).
+    unsafe { super::ioapic::resume() };
 }
 
 /// Test stub: routes every line to vector 0 of CPU 0.
@@ -1454,7 +1512,7 @@ pub fn irq_line_count() -> u32
 #[cfg(test)]
 mod tests
 {
-    use super::{LVT_MASK, LVT_PERF_NMI, nameable, vector_bank};
+    use super::{LVT_MASK, LVT_PERF_NMI, device_vectors_in, nameable, vector_bank};
     use crate::irq::Remap;
 
     // Defect caught: a vector's IRR or ISR bit read from the wrong bank or bit, so the
@@ -1466,6 +1524,19 @@ mod tests
         assert_eq!(vector_bank(33), (0x10, 1));
         assert_eq!(vector_bank(249), (0x70, 25));
         assert_eq!(vector_bank(255), (0x70, 31));
+    }
+
+    // Defect caught: a pending device interrupt the last check before a sleep passes
+    // over, or the timer's vector (32) or an IPI's (250 on) taken for one.
+    #[test]
+    fn the_irr_check_covers_the_device_vectors_and_no_other()
+    {
+        for vector in 0..=255u8
+        {
+            let (bank, bit) = vector_bank(vector);
+            let named = device_vectors_in(u32::try_from(bank >> 4).unwrap()) & (1 << bit) != 0;
+            assert_eq!(named, (33..=249).contains(&vector), "{vector}");
+        }
     }
 
     // Defect caught: the overflow interrupt delivered as a fixed vector, which

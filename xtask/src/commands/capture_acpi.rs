@@ -31,7 +31,7 @@ use crate::context::Context;
 use crate::guest::Guest;
 use crate::qemu::{
     Firmware, GdbMode, InterruptRemapping, Iommu, QemuDisplay, QemuLaunchSpec, RiscvMmu,
-    RiscvZicfiss, RiscvZkr, X86Paging, X86ShadowStack, build_qemu_argv,
+    RiscvZicfiss, RiscvZkr, X86_S3_OFFERED, X86Paging, X86ShadowStack, build_qemu_argv,
 };
 use crate::qmp;
 use crate::socket_dir::SocketDir;
@@ -105,6 +105,22 @@ const fn config_args(config: AcpiConfig) -> &'static [&'static str]
         ],
         AcpiConfig::Riscv64Rootport => &["-device", "pcie-root-port,id=rp0,chassis=1"],
     }
+}
+
+/// The arguments added to the tree's launch: the configuration's own, and on x86_64
+/// the offer of S3, so that the DSDT captured holds every sleep state QEMU describes,
+/// `\_S3_` among them, for its readers to be tested on.
+fn added_args(config: AcpiConfig) -> Vec<String>
+{
+    let mut added: Vec<String> = config_args(config)
+        .iter()
+        .map(|&arg| arg.to_owned())
+        .collect();
+    if config_arch(config) == Arch::X86_64
+    {
+        added.extend(["-global".to_owned(), X86_S3_OFFERED.to_owned()]);
+    }
+    added
 }
 
 /// The NUMA nodes and RAM of the configuration's launch: the tree's default
@@ -209,7 +225,7 @@ pub fn run(ctx: &Context, args: &CaptureAcpiArgs) -> Result<()>
         hotplug_port: None,
     };
     let mut qemu_args = build_qemu_argv(&spec)?;
-    qemu_args.extend(config_args(args.config).iter().map(|a| (*a).to_owned()));
+    qemu_args.extend(added_args(args.config));
 
     let base = ram_base(arch);
     // Held until the command returns, after its QEMU has exited.

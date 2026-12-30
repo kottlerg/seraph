@@ -359,9 +359,10 @@ column holds because every CPU is held to `cpu::PAT_LAYOUT`, the power-on layout
 `PageFlags::for_frame` gives `WriteThrough` inside the persistent-store region and `WriteBack`
 elsewhere (`mm::pstore::cache_mode`), for the direct map and for every user mapping, since one
 frame mapped under two types is undefined on x86-64. Phase 3 maps the kernel's own x86-64 MMIO
-pages (the xAPIC and I/O APIC registers) `Uncacheable` in the direct map: a 2 MiB direct-map chunk
-holding one is mapped as 4 KiB pages, the MMIO pages strong UC and the rest write-back, so
-their memory type does not depend on the firmware's MTRRs. A riscv64 APLIC, IMSIC or UART
+pages (the xAPIC and I/O APIC registers, and the sleep registers that lie in memory)
+`Uncacheable` in the direct map: a 2 MiB direct-map chunk holding one is mapped as 4 KiB pages,
+the MMIO pages strong UC and the rest write-back, so their memory type does not depend on the
+firmware's MTRRs. A riscv64 APLIC, IMSIC or UART
 window below the RAM ceiling stays in the large-page direct map and takes its device memory type
 from the platform PMAs (PBMT=PMA); one above it is mapped in 4 KiB `Uncacheable` pages.
 W^X is enforced at the memory syscall layer
@@ -528,14 +529,14 @@ pub fn unmask(irq: u32);
 
 /// On the boot CPU at the wake from a sleep, after its `init_ap`: bring the interrupt
 /// controllers all CPUs share up again, every line masked, with what `init` found
-/// and allocated kept (RISC-V: each usable APLIC domain, its sources inactive).
+/// and allocated kept (x86-64: each I/O APIC, its entries masked; the 8259 pair needs
+/// nothing, since no entry and no local APIC takes its output. RISC-V: each usable APLIC
+/// domain, its sources inactive).
 /// Called with no other CPU running, before `irq::restore_routes`.
 pub unsafe fn resume_controllers();
 /// Program routed line `irq` again as `route_device_irq` did, masked, from the
 /// target and the mode its route keeps. Called by `irq::restore_routes` for each
-/// routed line, under its routing lock. On x86-64 neither function is reached or does
-/// anything until it has a resume path
-/// ([#1934](https://github.com/kottlerg/seraph/issues/1934)).
+/// routed line, under its routing lock.
 pub unsafe fn restore_route(irq: u32, target: irq::Target, mode: u32);
 
 /// Route a device IRQ to a destination CPU in `mode` (the `SYS_IRQ_ROUTE`
@@ -1291,8 +1292,8 @@ The order of the checks is neutral (`syscall::sleep`).
 ```rust
 /// Phase 6: decide whether the platform can sleep. x86-64 accepts the handover's sleep
 /// registers, or drops them with one line naming the defect (`SleepRegisters::check`, against
-/// the memory map and the apertures Phase 7 mints from); RISC-V reads none of them and probes
-/// the firmware for SUSP.
+/// the memory map and the apertures Phase 7 mints from, or a register in memory past the direct
+/// map); RISC-V reads none of them and probes the firmware for SUSP.
 pub unsafe fn init(
     record: &SleepRegisters,
     map: &[MemoryMapEntry],
@@ -1320,8 +1321,23 @@ pub fn covers(authority: &Authority) -> bool;
 /// (`system_sleep`). `page` is the physical address of the startup page, which holds the boot
 /// CPU's start parameters and is where the machine resumes. Returns only when the machine did
 /// not sleep. RISC-V: SBI `system_suspend`, `NotSupported` when the firmware refuses. x86-64:
-/// `NotSupported`, having written nothing, until it has a resume path.
+/// writes the waking vector to the FACS, writes the caches back, and writes the type and
+/// `SLP_EN`; `Interrupted`, with no `SLP_EN` written, while the local APIC holds a device
+/// interrupt, and `NotSupported` when the machine still runs a second after the write. Either
+/// leaves the registers and the waking vector as they were.
 pub unsafe fn enter(operand: Operand, page: u64) -> SyscallError;
+
+/// On the boot CPU at the wake, once the console works. x86-64: clear the waking vector.
+/// RISC-V: nothing.
+pub unsafe fn woke();
+
+/// Phase 3: the sleep registers of the handover's record that lie in memory, as the
+/// `(base, size)` regions mapped uncacheable in the direct map beside those of
+/// `platform::mmio_direct_map_regions`. x86-64: those of hardware-reduced ACPI, from a record
+/// that `init` will accept. RISC-V: none.
+pub fn register_regions(
+    record: &SleepRegisters, map: &[MemoryMapEntry], dm_base: u64,
+) -> impl Iterator<Item = (u64, u64)> + Clone;
 ```
 
 ---

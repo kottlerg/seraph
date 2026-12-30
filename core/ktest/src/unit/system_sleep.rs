@@ -7,12 +7,12 @@
 //! (core/kernel/docs/syscalls.md § `SYS_SYSTEM_SLEEP`).
 //!
 //! No case here puts the machine to sleep (`integration::system_sleep` does): a call
-//! that passes every check is made only where the entry refuses it
-//! (`sleep::ENTRY_REFUSES`). What the capability is, and whether the machine can
+//! that passes the check of its capability is made only while a line owes an
+//! acknowledgement, which refuses it. What the capability is, and whether the machine can
 //! sleep, are the architecture's (`crate::arch::sleep`).
 
 use syscall::{
-    cap_create_notification, cap_delete, cap_derive, irq_ack, irq_register, irq_route, system_info,
+    cap_create_notification, cap_delete, cap_derive, irq_register, irq_route, system_info,
     thread_set_affinity, thread_sleep, thread_yield,
 };
 use syscall_abi::{RIGHTS_ALL, SYS_SYSTEM_SLEEP, SyscallError, SystemInfoType};
@@ -94,19 +94,19 @@ pub fn refuses_without_the_authority(ctx: &TestContext) -> TestResult
 /// its first moment: the line is on the boot CPU, where every line goes while that
 /// has room, and the check follows the stop of every other CPU. The caller is on
 /// the boot CPU, then on the last, and every CPU runs a thread again after each
-/// call. Where the entry refuses (`sleep::ENTRY_REFUSES`), it does so with
-/// `NotSupported` once the binding has acknowledged. On a machine that cannot sleep,
-/// `NotSupported` comes before the lines are looked at.
+/// call. The capability reaches the call and nothing else, so the refusal also shows
+/// that it is enough. Where the kernel has no way to sleep, `NotSupported` comes before
+/// the lines are looked at.
 pub fn refuses_while_a_line_owes(ctx: &TestContext) -> TestResult
 {
     // What an entry over an owed acknowledgement returns.
-    let expected = if sleep::can_sleep(ctx)
+    let expected = if sleep::looks_at_lines(ctx)
     {
         SyscallError::Interrupted
     }
     else
     {
-        crate::log("system_sleep: the machine offers no sleep state, so no line is looked at");
+        crate::log("system_sleep: the kernel has no way to sleep, so no line is looked at");
         SyscallError::NotSupported
     };
     let id = *crate::arch::ROUTABLE_HIGH_IRQ_IDS
@@ -126,33 +126,24 @@ pub fn refuses_while_a_line_owes(ctx: &TestContext) -> TestResult
 }
 
 /// The checks of [`refuses_while_a_line_owes`] on `line`, an Interrupt cap over
-/// one unrouted line, bound to `ntf`: `expected` while the line owes, and
-/// `NotSupported` after where the entry refuses.
+/// one unrouted line, bound to `ntf`: `expected` while the line owes.
 fn line_debt(ctx: &TestContext, line: u64, ntf: u64, expected: SyscallError) -> TestResult
 {
-    let authority = sleep::authority(ctx).ok_or("system_sleep: ktest holds no authority")?;
+    let narrowest = sleep::narrowest_authority(ctx);
+    let authority = narrowest
+        .or_else(|| sleep::authority(ctx))
+        .ok_or("system_sleep: ktest holds no authority")?;
     let bound =
         cap_derive(line, RIGHTS_ALL).map_err(|_| "system_sleep: cap_derive of the line failed")?;
     let checked = irq_route(bound, 0)
         .and_then(|()| irq_register(bound, ntf, 0))
         .map_err(|_| "system_sleep: routing or binding the line failed")
-        .and_then(|()| refused_from_each_end(ctx, authority, expected))
-        .and_then(|()| {
-            if !sleep::ENTRY_REFUSES
-            {
-                return Ok(());
-            }
-            irq_ack(bound).map_err(|_| "system_sleep: irq_ack failed")?;
-            if syscall::system_sleep(authority, OPERAND) == refused(SyscallError::NotSupported)
-            {
-                every_cpu_runs(ctx)
-            }
-            else
-            {
-                Err("system_sleep: the entry did not refuse with NotSupported")
-            }
-        });
+        .and_then(|()| refused_from_each_end(ctx, authority, expected));
     cap_delete(bound).ok();
+    if let Some(narrowest) = narrowest
+    {
+        cap_delete(narrowest).ok();
+    }
     checked
 }
 

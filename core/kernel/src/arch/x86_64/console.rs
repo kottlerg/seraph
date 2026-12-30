@@ -95,7 +95,7 @@ pub unsafe fn serial_write_byte(byte: u8)
 /// # Safety
 /// Caller must ensure the port is valid and accessible at the current privilege
 /// level (ring 0 or with appropriate IOPL/IOPB).
-unsafe fn outb(port: u16, val: u8)
+pub(super) unsafe fn outb(port: u16, val: u8)
 {
     // SAFETY: x86 I/O port instruction; caller meets the precondition.
     unsafe {
@@ -112,7 +112,7 @@ unsafe fn outb(port: u16, val: u8)
 ///
 /// # Safety
 /// Same as [`outb`].
-unsafe fn inb(port: u16) -> u8
+pub(super) unsafe fn inb(port: u16) -> u8
 {
     let val: u8;
     // SAFETY: x86 I/O port instruction; caller meets the precondition.

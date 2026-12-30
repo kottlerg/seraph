@@ -974,6 +974,32 @@ pub fn init_kernel_page_tables(_info: &BootInfo) -> Result<(), BootTableError>
     Ok(())
 }
 
+/// The kernel's own MMIO, as the `(base, size)` regions of the direct map at `dm_base`
+/// that are mapped page by page: the xAPIC and I/O APIC pages and the sleep registers
+/// that lie in memory on x86-64, and on RISC-V the UART, APLIC and IMSIC windows above
+/// the RAM ceiling `max_phys` (one below it stays in the large-page direct map and
+/// takes its device memory type from the platform PMAs). The iterator reads nothing of
+/// `info`, so it outlives the switch to the kernel's tables.
+#[cfg(not(test))]
+fn kernel_mmio_regions(
+    info: &BootInfo,
+    max_phys: u64,
+    dm_base: u64,
+) -> impl Iterator<Item = (u64, u64)> + Clone + use<>
+{
+    // SAFETY: Phase 0 validated the memory map; identity-mapped at this point
+    // (pre-activate).
+    let entries = unsafe {
+        core::slice::from_raw_parts(info.memory_map.entries, info.memory_map.count as usize)
+    };
+    crate::arch::current::sleep::register_regions(&info.sleep, entries, dm_base).chain(
+        crate::arch::current::platform::mmio_direct_map_regions(
+            crate::platform::kernel_mmio(),
+            max_phys,
+        ),
+    )
+}
+
 #[cfg(not(test))]
 #[expect(
     clippy::similar_names,
@@ -1007,15 +1033,7 @@ pub fn init_kernel_page_tables(info: &BootInfo) -> Result<(), BootTableError>
     let dm_base = direct_map_base();
     check_direct_map_below_image(info, dm_base);
 
-    // Kernel-internal MMIO regions: the xAPIC and I/O APIC pages on x86-64, and
-    // on RISC-V the UART, APLIC and IMSIC windows above the RAM ceiling (one
-    // below it stays in the large-page direct map and takes its device memory
-    // type from the platform PMAs). They come from the kernel's own copy of
-    // `BootInfo.kernel_mmio`, which outlives the switch below.
-    let mmio_regions = crate::arch::current::platform::mmio_direct_map_regions(
-        crate::platform::kernel_mmio(),
-        max_phys_rounded,
-    );
+    let mmio_regions = kernel_mmio_regions(info, max_phys_rounded, dm_base);
     // The handoff stack's guard, left out of the direct map.
     let hole = find_handoff_guard();
     // The persistent-store region Phase 1 accepted, mapped write-through.

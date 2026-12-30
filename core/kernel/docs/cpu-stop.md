@@ -12,10 +12,8 @@ is `core/kernel/src/cpu_stop.rs` (the protocol),
 ## Implementation Status
 
 The stop and the restart are implemented. Their callers are the sleep entry (§ The Boot CPU's Wake)
-and the test entry of a kernel built with debug assertions (§ The test entry). The sleep is complete
-on riscv64. On x86-64 it runs to the write that would enter the sleep, which is refused in its
-place, and everything before it is undone. Design intent; not yet implemented: that write and the
-boot CPU's wake on x86-64, [#1934](https://github.com/kottlerg/seraph/issues/1934).
+and the test entry of a kernel built with debug assertions (§ The test entry). The sleep and the
+boot CPU's wake are implemented on both architectures.
 
 ---
 
@@ -163,7 +161,11 @@ The boot CPU is the last to stop and the first to start in a sleep. `SYS_SYSTEM_
 whichever CPU its caller runs on, and the boot CPU makes the sleep from its idle loop, where an
 application processor would commit its stop (`system_sleep::attempt`):
 
-1. It stops each application processor (§ The stop), then its own timer and hardlockup detector.
+1. It stops each application processor (§ The stop). Each stop is an operation of its own, and
+   between two of them a debug kernel's test entry (§ The test entry), called on a processor not yet
+   stopped, can start one that is. The boot CPU therefore looks at the online set after the last
+   stop, and gives the sleep up with `Interrupted` when a processor is in it. With none in it no
+   thread is left that could start one. Then it stops its own timer and hardlockup detector.
 2. It takes every interrupt that is pending, then checks that no bound line owes an acknowledgement
    and that no bound line is routed to another CPU
    ([docs/power-management.md](../../../docs/power-management.md) § An event that arrives before the
@@ -196,7 +198,8 @@ same but for these:
 
 | The boot CPU at boot | At its wake | Difference |
 |---|---|---|
-| Phases 1 and 5 fill the static GDT and TSS (`gdt::load_boot_segments`, `gdt::init`), with the interrupt stacks of the kernel image | `gdt::init_ap`, which fills the per-CPU slab's entry | x86-64 only. `invalidate_all_iopbs` takes the boot CPU's TSS to be the static one, so the wake has to keep to it: part of [#1934](https://github.com/kottlerg/seraph/issues/1934) |
+| Phases 1 and 5 fill the static GDT and TSS (`gdt::load_boot_segments`, `gdt::init`), with the interrupt stacks of the kernel image | `gdt::init_ap`, which for the boot CPU fills the same static GDT and TSS with the same interrupt stacks | x86-64 only. `invalidate_all_iopbs` takes the boot CPU's TSS to be the static one |
+| The bits the kernel sets and clears in the `CR4` the firmware left | The startup page loads `CR4` with the paging bits alone, then the same bits are set | x86-64 only. At a wake the firmware's `CR4` is its own again, its paging depth included, so the page takes nothing from it |
 | `verify_baseline` sets `CR0.WP` and checks the CPU's features; `enable_nx` sets `EFER.NXE` | The startup page sets both bits | x86-64 only. The features are the boot's |
 | `select_mitigations`, then `apply_mitigations_this_cpu` | `apply_mitigations_this_cpu` | The selection is kept |
 | The handoff stack, its floor and, with shadow stacks on, its shadow stack (`prepare_boot_cpu`) | The idle stack, its floor and its shadow stack (`prepare_ap`) | The boot CPU runs its idle thread at a sleep, so the stack's content is dead, as an application processor's is |
@@ -218,7 +221,8 @@ TLB are set by the same function in both.
 ([syscalls.md](syscalls.md) § `SYS_SYSTEM_INFO` (43)). Only a kernel built with debug assertions
 answers it, for a caller whose `SchedControl` capability covers every settable level, since the
 threads a stopped CPU queues wait whatever their level. It is the only path that leaves one CPU
-stopped while threads run on others. ktest is its one user
+stopped while threads run on others. A start it makes while the boot CPU stops the others for a
+sleep ends that sleep with `Interrupted` (§ The Boot CPU's Wake). ktest is its one user
 (`core/ktest/src/integration/cpu_stop_restart.rs`).
 
 ---

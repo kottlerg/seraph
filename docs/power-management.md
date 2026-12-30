@@ -8,14 +8,12 @@ architecture's test proves.
 
 ## Implementation Status
 
-No service asks for a sleep today. Two parts of the path exist:
+No service asks for a sleep today. Three parts of the path exist:
 
 - The kernel's: the call, `SYS_SYSTEM_SLEEP` ([syscalls.md](../core/kernel/docs/syscalls.md)
   § `SYS_SYSTEM_SLEEP`), with everything § The Sleep Entry, § The Monotonic Clock and § An event
-  that arrives before the sleep say the kernel does. On riscv64 the machine sleeps and wakes. On
-  x86-64 the call makes every check, stops the other CPUs for the last one, then refuses with
-  `NotSupported` where the machine would go to sleep and starts the CPUs again, until its resume
-  path exists ([#1934](https://github.com/kottlerg/seraph/issues/1934)). ktest is its one caller.
+  that arrives before the sleep say the kernel does. The machine sleeps and wakes on both
+  architectures. ktest is its one caller.
 - devmgr's device phase, § Before the sleep and § After the wake. devmgr takes it on request, and
   nothing but svctest requests it. Every kept driver suspends and resumes. The steps after the wake
   have run only on machines that did not sleep.
@@ -33,11 +31,9 @@ restart, the interrupt debt, S5, the power button) describe the code, and each l
 that owns it. § Evidence records what QEMU does, as measured with a throwaway EFI program that
 enters the sleep state itself.
 
-The work left is v0.1.9's: the kernel's resume on x86-64
-([#1934](https://github.com/kottlerg/seraph/issues/1934)), the disk tier
+The work left is v0.1.9's: the disk tier
 ([#1940](https://github.com/kottlerg/seraph/issues/1940)), acpid and pwrmgr
-([#1941](https://github.com/kottlerg/seraph/issues/1941) and
-[#2605](https://github.com/kottlerg/seraph/issues/2605)), the test cases
+([#1941](https://github.com/kottlerg/seraph/issues/1941)), the test cases
 ([#1942](https://github.com/kottlerg/seraph/issues/1942)) and the wall clock
 ([#72](https://github.com/kottlerg/seraph/issues/72)).
 
@@ -529,21 +525,20 @@ it by waking at once, and SUSP by returning at once, since the interrupt is stil
 hart waits. On QEMU's x86-64 machine an event in that interval is lost. The kernel therefore looks
 once more on x86-64, as the last step before the write that enters the sleep: it refuses, with
 `Interrupted`, while the local APIC holds an accepted device interrupt that was not served (its
-IRR). That leaves a few instructions uncovered. riscv64 needs no such look. Design intent; not yet
-implemented: the look at the IRR, part of [#1934](https://github.com/kottlerg/seraph/issues/1934).
+IRR). That leaves a few instructions uncovered. riscv64 needs no such look.
 
 ---
 
 ## What the Tests Prove
 
-**The kernel alone.** ktest sleeps on riscv64, with no driver, no devmgr and no pwrmgr: the caller
-arms the goldfish RTC's alarm on a line of its own and calls from the last CPU and from the boot
+**The kernel alone.** ktest sleeps on both architectures, with no driver, no devmgr and no pwrmgr:
+the caller arms the RTC's alarm on a line of its own and calls from the last CPU and from the boot
 CPU. It checks that every CPU runs threads and takes ticks after the wake, that the vector registers
 and the clock went on, and that a wired line comes back masked, signalled once, and delivers again
-only after its acknowledgement
-([core/ktest/README.md](../core/ktest/README.md)). It proves the kernel's path as the riscv64 item
-below says, and no more. On x86-64 it checks that a refused entry leaves every CPU running. Its
-launch passes `--suspend`; without it the machine offers no SUSP and the case skips.
+only after its acknowledgement ([core/ktest/README.md](../core/ktest/README.md)). On x86-64 it also
+asks for a sleep type that QEMU ignores, and checks that the call is refused with every CPU running.
+It proves the kernel's part of the two items below, and no more. Its launch passes `--suspend`;
+without it the machine offers no `\_S3_` and no SUSP, and the case skips.
 
 **The system.** Design intent; not yet implemented,
 [#1942](https://github.com/kottlerg/seraph/issues/1942). The suspend case is one case on both
@@ -583,14 +578,16 @@ what QEMU's machines do:
 Measured in December 2026 on QEMU 9.0.2, 10.2.1 and 11.1.3, and where a failure had to be placed
 also on 9.2.1 and 10.1.0, with a throwaway EFI program that enters the sleep state, resumes at its
 own page and reports. x86-64 runs had 2 CPUs, q35, `intel-iommu`, standard VGA and OVMF (edk2
-202608); riscv64 runs had 2 harts under TCG, EDK2 on OpenSBI v1.4 and v1.8.
+202608); riscv64 runs had 2 harts under TCG, EDK2 on OpenSBI v1.4 and v1.8. A row that names ktest
+was read from ktest's boot on the QEMU it names.
 
 ### x86-64
 
 | Question | Result |
 |---|---|
 | Does S3 complete? | Under KVM, on 9.0.2, 10.2.1 and 11.1.3. Under TCG, on 9.2.1, 10.1.0, 10.2.1 and 11.1.3. Under TCG on 9.0.2 it fails, with a general protection fault inside the firmware's return to the waking vector |
-| The default of `ICH9-LPC.disable_s3` | 0, S3 offered, on every version |
+| The default of `ICH9-LPC.disable_s3` | 0, S3 offered, on every version. With 1 the DSDT holds no `\_S3_` object (ktest's scan of it, on 11.2.0) |
+| A sleep type with no state behind it | The write of type 4 with `SLP_EN` is ignored and the machine runs on (ktest under KVM, on 11.2.0) |
 | Does the wake reset the CPUs and devices? | Yes. Command and the BARs of all 7 PCI functions read 0, and the PM1 enable and control registers read 0, so ACPI mode is lost |
 | The IOMMU | Reset, in the same runs: translation and interrupt remapping were on before the sleep and off after it, and both table pointers read 0 |
 | The time-stamp counter | Restarts near 0 under KVM; runs on under TCG. A restarted CPU's counter agrees with the boot CPU's |
@@ -603,8 +600,10 @@ own page and reports. x86-64 runs had 2 CPUs, q35, `intel-iommu`, standard VGA a
 | An RTC alarm that passes during the sleep | Wakes the machine |
 | The Secure Boot (SMM) OVMF | Wakes, but **changes one page of usable memory**, 0x80b000: the firmware writes it on every reset, and this build's memory map gives it to the system, where the default build reserves it |
 
-A `secureboot` launch is therefore no sleep host. The guest cannot detect it, since the memory map
-is what is wrong.
+A `secureboot` launch is therefore no sleep host. The guest cannot see that from the memory map,
+which is what is wrong, so the launch tells it: every x86-64 launch without `--suspend` has the
+tables offer no S3, and xtask refuses `--suspend` on the Secure Boot firmware
+([build-system.md](build-system.md) § QEMU and Firmware).
 
 ### riscv64
 

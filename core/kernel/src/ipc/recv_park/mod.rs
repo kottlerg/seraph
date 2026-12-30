@@ -898,12 +898,31 @@ impl RecvQueue
     ///
     /// # Safety
     /// The endpoint's lock is held, and no sleep-list lock.
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "read only when a receiver is queued: the round is on another cache line"
+    )]
+    #[inline]
     pub(super) unsafe fn end_wait(&mut self, pass: &mut Pass, cut: &u32, round: &mut u32) -> Past
+    {
+        if self.waiting.is_empty()
+        {
+            return Past::Nobody;
+        }
+        // SAFETY: the contract is this callee's.
+        unsafe { self.end_queued_wait(pass, *cut, round) }
+    }
+
+    /// [`Self::end_wait`] when a receiver is queued.
+    ///
+    /// # Safety
+    /// As for [`Self::end_wait`], and a receiver is queued.
+    unsafe fn end_queued_wait(&mut self, pass: &mut Pass, cut: u32, round: &mut u32) -> Past
     {
         // SAFETY: the lock is held (contract).
         let head = unsafe { self.waiting.head() };
         // SAFETY: a queued receiver is a live TCB, and the lock is held.
-        if head.is_null() || !round_before(unsafe { (*head).recv_round }, *cut)
+        if !round_before(unsafe { (*head).recv_round }, cut)
         {
             // SAFETY: forwarded caller contract.
             return unsafe { self.waiting.end_next_wait(pass, round) };
@@ -913,7 +932,7 @@ impl RecvQueue
         // Rounds never fall along the queue: all before an ended one are ended.
         // SAFETY: as for head; the walk ends at an ended receiver, which the head
         // is.
-        while !at.is_null() && !round_before(unsafe { (*at).recv_round }, *cut)
+        while !at.is_null() && !round_before(unsafe { (*at).recv_round }, cut)
         {
             // SAFETY: at is on this queue; the lock is held.
             let before = unsafe { self.waiting.before(at) };
@@ -1324,6 +1343,30 @@ unsafe fn end_in_transit(slot: &RecvParkSlot, rec: &ParkRecord) -> *mut ThreadCo
 /// The caller holds the lock of the endpoint `queue` belongs to.
 #[inline]
 unsafe fn claim_in(slot: &RecvParkSlot, queue: *const RecvQueue) -> *mut ThreadControlBlock
+{
+    let rec = slot.scan();
+    // An empty slot goes on naming the queue of the last receiver it held.
+    if rec.stamp == 0 || !rec.names(queue)
+    {
+        return core::ptr::null_mut();
+    }
+    if slot.claim_pinning(rec.stamp)
+    {
+        // SAFETY: this won the pinning claim of the record it read.
+        return unsafe { slot.end_pinned(rec.stamp, rec.receiver) };
+    }
+    // SAFETY: the contract is this callee's.
+    unsafe { claim_unsettled(slot, queue) }
+}
+
+/// [`claim_in`] from a new read of `slot` on, after one that named `queue` and
+/// whose record it did not claim: one in transit, tentative or in another
+/// claimant's hand, or changed since the read.
+///
+/// # Safety
+/// As for [`claim_in`].
+#[cold]
+unsafe fn claim_unsettled(slot: &RecvParkSlot, queue: *const RecvQueue) -> *mut ThreadControlBlock
 {
     loop
     {

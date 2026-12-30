@@ -550,6 +550,7 @@ impl SetPass
     /// # Safety
     /// The source's lock is held, and `link` is what its link says. No lock ordered
     /// after it is held.
+    #[inline]
     pub(super) unsafe fn hold(&mut self, link: Option<(*mut WaitSetState, u16)>) -> bool
     {
         let Some((set, member)) = link
@@ -557,6 +558,17 @@ impl SetPass
         {
             return false;
         };
+        // SAFETY: the contract is this callee's.
+        unsafe { self.tell(set, member) }
+    }
+
+    /// [`Self::hold`] at a source that is member `member` of `set`.
+    ///
+    /// # Safety
+    /// As for [`Self::hold`].
+    #[inline(never)]
+    unsafe fn tell(&mut self, set: *mut WaitSetState, member: u16) -> bool
+    {
         if *self.set.get_or_insert((set, member)) != (set, member)
         {
             return false;

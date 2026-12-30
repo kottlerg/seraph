@@ -2831,6 +2831,7 @@ pub unsafe fn sleep_list_add(tcb: *mut ThreadControlBlock) -> Result<(), SleepAd
 /// # Safety
 /// `tcb` must point to a live TCB (kept alive by the caller's lock or claim),
 /// and the caller is ordered after its current park's commit or publish.
+#[inline(never)]
 pub unsafe fn sleep_list_remove(tcb: *mut ThreadControlBlock) -> bool
 {
     // The caller is ordered after the thread's last arm, so this read finds
@@ -5928,15 +5929,66 @@ pub unsafe fn commit_named(tcb: *mut ThreadControlBlock) -> WaitCommit
 unsafe fn commit_under_lock(tcb: *mut ThreadControlBlock, ipc: thread::IpcThreadState)
 -> WaitCommit
 {
-    // SAFETY: tcb is valid (contract).
-    let wait = unsafe { &(*tcb).wait };
-    let runs = matches!(
-        // SAFETY: tcb is valid; state is read under its held sched_lock.
+    // SAFETY: tcb is valid, and its sched_lock is held (contract).
+    let runs = unsafe { may_run_on(tcb) };
+    #[expect(
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "two marks of one valid TCB, which its held sched_lock serialises"
+    )]
+    // SAFETY: tcb is valid and its sched_lock is held.
+    let marked = unsafe {
+        (*tcb)
+            .upcall_pending
+            .load(core::sync::atomic::Ordering::Relaxed)
+            || (*tcb).fault_rebound
+    };
+    if !runs || marked
+    {
+        // SAFETY: the contract is this callee's.
+        unsafe { end_own_wait(tcb, ipc) };
+    }
+
+    // SAFETY: tcb is valid (contract); the word is atomic.
+    if runs && unsafe { (*tcb).wait.is_awaited() }
+    {
+        // SAFETY: tcb is the running thread, and its sched_lock is held.
+        unsafe { block_current(tcb) };
+        WaitCommit::Blocked
+    }
+    else
+    {
+        WaitCommit::RunsOn
+    }
+}
+
+/// Whether the running thread `tcb` has not been marked `Exited`.
+///
+/// # Safety
+/// `tcb` is a valid TCB, whose `sched_lock` the caller holds.
+#[inline]
+unsafe fn may_run_on(tcb: *const ThreadControlBlock) -> bool
+{
+    matches!(
+        // SAFETY: tcb is valid; state is read under its held sched_lock (contract).
         unsafe { (*tcb).state },
         thread::ThreadState::Running | thread::ThreadState::Ready
-    );
+    )
+}
+
+/// End the wait `ipc` of the running thread `tcb`, which found a mark while it
+/// committed the wait, when the mark is one that ends this wait ([`commit_wait`]).
+///
+/// # Safety
+/// As for [`commit_under_lock`].
+#[cold]
+#[inline(never)]
+unsafe fn end_own_wait(tcb: *mut ThreadControlBlock, ipc: thread::IpcThreadState)
+{
+    // SAFETY: tcb is valid (contract).
+    let wait = unsafe { &(*tcb).wait };
     // SAFETY: tcb is valid and its sched_lock is held.
-    let ends_it = !runs
+    let ends_it = !unsafe { may_run_on(tcb) }
+        // SAFETY: as above.
         || unsafe { crate::syscall::thread::upcall_may_cancel(tcb, ipc) }
         // SAFETY: as above.
         || unsafe { crate::ipc::fault::delivery_rebound(tcb) };
@@ -5953,17 +6005,6 @@ unsafe fn commit_under_lock(tcb: *mut ThreadControlBlock, ipc: thread::IpcThread
         }
         // SAFETY: the caller is the thread itself, whose wait this call ended.
         unsafe { thread::leave_abandoned(tcb) };
-    }
-
-    if runs && wait.is_awaited()
-    {
-        // SAFETY: tcb is the running thread, and its sched_lock is held.
-        unsafe { block_current(tcb) };
-        WaitCommit::Blocked
-    }
-    else
-    {
-        WaitCommit::RunsOn
     }
 }
 

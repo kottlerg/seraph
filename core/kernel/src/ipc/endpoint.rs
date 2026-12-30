@@ -865,12 +865,25 @@ unsafe fn release_unreplied_caller(server: *mut ThreadControlBlock)
     };
     if !caller.is_null()
     {
-        // The unanswered caller gets its turn back.
-        // SAFETY: server is the running thread; the swap claimed caller.
-        unsafe { crate::sched::turn::reclaim_turn(server, caller) };
-        // SAFETY: caller is the binding the swap claimed; no lock held.
-        unsafe { release_displaced_caller(server, caller) };
+        // SAFETY: server is the running thread; the swap claimed caller; no lock held.
+        unsafe { release_unanswered(server, caller) };
     }
+}
+
+/// [`release_unreplied_caller`] when `server` had a caller.
+///
+/// # Safety
+/// `server` is the running thread, which has just taken `caller` out of its
+/// `reply_tcb`; no lock is held.
+#[cold]
+#[inline(never)]
+unsafe fn release_unanswered(server: *mut ThreadControlBlock, caller: *mut ThreadControlBlock)
+{
+    // The unanswered caller gets its turn back.
+    // SAFETY: server is the running thread, and took caller (contract).
+    unsafe { crate::sched::turn::reclaim_turn(server, caller) };
+    // SAFETY: as above; no lock held.
+    unsafe { release_displaced_caller(server, caller) };
 }
 
 /// Release `caller`, which a swap of `server`'s `reply_tcb` just took off (at

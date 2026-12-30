@@ -434,6 +434,16 @@ impl WaitResult
         {
             0 => Self::Delivered,
             1 => Self::Reply,
+            _ => Self::of_failure(value),
+        }
+    }
+
+    /// [`Self::of`] for a wait that ended without what it was for.
+    #[cold]
+    const fn of_failure(value: u8) -> Self
+    {
+        match value
+        {
             3 => Self::TimedOut,
             4 => Self::NoReceiver,
             _ => Self::Interrupted,

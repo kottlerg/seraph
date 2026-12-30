@@ -321,14 +321,14 @@ pub unsafe fn event_queue_return_observer(
 /// `0..=last`: after `last` comes 0.
 fn ring_step(at: u32, by: u32, last: u32) -> u32
 {
-    let to_last = last.saturating_sub(at);
+    let to_last = last.wrapping_sub(at);
     if by <= to_last
     {
-        at.saturating_add(by)
+        at.wrapping_add(by)
     }
     else
     {
-        by.saturating_sub(to_last).saturating_sub(1)
+        by.wrapping_sub(to_last).wrapping_sub(1)
     }
 }
 
@@ -386,7 +386,8 @@ impl Post
             let own = self.entry.take();
             if let (Some(_), Some(own)) = (oldest, own)
             {
-                ring_entry_locked(eq, own);
+                let rung = ring_entry_locked(eq, own);
+                debug_assert!(rung, "event queue: a taken entry left no room");
             }
             if let Some(entry) = oldest.or(own)
             {
@@ -403,12 +404,7 @@ impl Post
             }
             return past;
         }
-        if eq.count.load(core::sync::atomic::Ordering::Relaxed) < eq.capacity
-            && let Some(entry) = self.entry.take()
-        {
-            ring_entry_locked(eq, entry);
-        }
-        if past == Past::More || self.entry.is_some()
+        if !self.ring(eq) || past == Past::More
         {
             return past;
         }
@@ -425,6 +421,23 @@ impl Post
         {
             Past::Nobody
         }
+    }
+
+    /// Put the entry in the ring, unless that is full or the post has done so.
+    /// Returns whether it has none left to put there. `eq.lock` is held.
+    fn ring(&mut self, eq: &mut EventQueueState) -> bool
+    {
+        let Some(entry) = self.entry
+        else
+        {
+            return true;
+        };
+        let rung = ring_entry_locked(eq, entry);
+        if rung
+        {
+            self.entry = None;
+        }
+        rung
     }
 }
 
@@ -456,9 +469,34 @@ pub unsafe fn event_queue_post(
 {
     // SAFETY: caller guarantees eq is valid.
     let eq = unsafe { &mut *eq };
-    let mut post = Post::new(entry);
     // SAFETY: lock serialises post/recv; paired with unlock_raw below.
-    let mut saved = unsafe { eq.header.lock.lock_raw() };
+    let saved = unsafe { eq.header.lock.lock_raw() };
+    if !eq.header.waiters.is_empty() || eq.link.get().is_some()
+    {
+        // SAFETY: the lock is held with flags `saved`; the rest is the contract.
+        return unsafe { post_to_waiters(eq, entry, saved) };
+    }
+    // Nobody waits for the entry, here or at a set.
+    let rung = ring_entry_locked(eq, entry);
+    // SAFETY: `saved` is this hold's flags.
+    unsafe { eq.header.lock.unlock_raw(saved) };
+    if rung { Ok(None) } else { Err(()) }
+}
+
+/// [`event_queue_post`] of `entry` to a queue with threads waiting at it or at the
+/// set it is a member of, from the hold that found so on.
+///
+/// # Safety
+/// As for [`event_queue_post`], but `eq.lock` is held, with the flags `saved`, and
+/// this releases it.
+#[inline(never)]
+unsafe fn post_to_waiters(
+    eq: &mut EventQueueState,
+    entry: EventEntry,
+    mut saved: u64,
+) -> Result<Option<*mut ThreadControlBlock>, ()>
+{
+    let mut post = Post::new(entry);
     loop
     {
         // SAFETY: eq.lock is held, and no other lock.
@@ -481,12 +519,16 @@ pub unsafe fn event_queue_post(
     }
 }
 
-/// Append `entry` to the ring, which has room. Caller MUST hold `eq.lock`.
-fn ring_entry_locked(eq: &mut EventQueueState, entry: EventEntry)
+/// Append `entry` to the ring, and return whether it had room. Caller MUST hold
+/// `eq.lock`.
+fn ring_entry_locked(eq: &mut EventQueueState, entry: EventEntry) -> bool
 {
     // Relaxed: `eq.lock` orders it.
     let count = eq.count.load(core::sync::atomic::Ordering::Relaxed);
-    debug_assert!(count < eq.capacity, "event queue: an entry finds no room");
+    if count >= eq.capacity
+    {
+        return false;
+    }
     let write_idx = ring_step(eq.read_idx, count, eq.capacity);
     // SAFETY: write_idx is a ring slot, `0..=capacity` (`ring_step`); ring is the
     // retype slot's ring of `capacity + 1` entry slots.
@@ -497,6 +539,7 @@ fn ring_entry_locked(eq: &mut EventQueueState, entry: EventEntry)
     }
     // Release: publishes the new level to the lockless `Source::is_ready` reader.
     eq.count.fetch_add(1, core::sync::atomic::Ordering::Release);
+    true
 }
 
 /// Pop the ring head, or `None` if empty. Caller MUST hold `eq.lock`.

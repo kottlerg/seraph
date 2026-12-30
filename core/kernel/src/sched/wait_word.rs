@@ -137,13 +137,37 @@ impl WaitWord
     /// thread, which may run, goes on only then.
     pub fn meet(&self) -> Met
     {
-        match self
-            .0
-            .compare_exchange(LIVE | OWED | LINKED, OWED, AcqRel, Relaxed)
+        if self.end_linked()
         {
-            Ok(_) => Met::Waiting,
-            Err(_) if self.leave() => Met::Over,
-            Err(_) => Met::Leaving,
+            Met::Waiting
+        }
+        else
+        {
+            self.meet_over()
+        }
+    }
+
+    /// End the wait of a linked thread, as [`Self::meet`] does. When the wait is over
+    /// it returns false and changes nothing.
+    pub fn end_linked(&self) -> bool
+    {
+        self.0
+            .compare_exchange(LIVE | OWED | LINKED, OWED, AcqRel, Relaxed)
+            .is_ok()
+    }
+
+    /// [`Self::meet`] for a wait that is over.
+    #[cold]
+    #[inline(never)]
+    fn meet_over(&self) -> Met
+    {
+        if self.leave()
+        {
+            Met::Over
+        }
+        else
+        {
+            Met::Leaving
         }
     }
 

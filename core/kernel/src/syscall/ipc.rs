@@ -719,14 +719,13 @@ fn answer_of_call(result: WaitResult) -> Result<(), SyscallError>
         result != WaitResult::Delivered,
         "sys_ipc_call: a call ended with no result"
     );
-    match result
+    if result == WaitResult::Reply
     {
-        WaitResult::Reply => Ok(()),
-        WaitResult::Delivered => Err(SyscallError::Interrupted),
-        WaitResult::Interrupted | WaitResult::TimedOut | WaitResult::NoReceiver =>
-        {
-            answer_of_wait(result)
-        }
+        Ok(())
+    }
+    else
+    {
+        Err(failure_of(result))
     }
 }
 
@@ -735,12 +734,29 @@ fn answer_of_call(result: WaitResult) -> Result<(), SyscallError>
 #[cfg(not(test))]
 fn answer_of_wait(result: WaitResult) -> Result<(), SyscallError>
 {
+    if matches!(result, WaitResult::Delivered | WaitResult::Reply)
+    {
+        Ok(())
+    }
+    else
+    {
+        Err(failure_of(result))
+    }
+}
+
+/// The error of a wait that ended with `result` and without what it was for.
+#[cfg(not(test))]
+#[cold]
+fn failure_of(result: WaitResult) -> SyscallError
+{
     match result
     {
-        WaitResult::Delivered | WaitResult::Reply => Ok(()),
-        WaitResult::Interrupted => Err(SyscallError::Interrupted),
-        WaitResult::TimedOut => Err(SyscallError::WouldBlock),
-        WaitResult::NoReceiver => Err(SyscallError::NoReceiver),
+        WaitResult::Delivered | WaitResult::Reply | WaitResult::Interrupted =>
+        {
+            SyscallError::Interrupted
+        }
+        WaitResult::TimedOut => SyscallError::WouldBlock,
+        WaitResult::NoReceiver => SyscallError::NoReceiver,
     }
 }
 

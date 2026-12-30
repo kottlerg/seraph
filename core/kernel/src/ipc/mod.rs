@@ -25,7 +25,7 @@
 //! every waiter of a source ([`drain_in_batches`]).
 
 use crate::sched::thread::{IpcThreadState, ThreadControlBlock, WaitResult};
-use crate::sched::wait_word::{Met, Named};
+use crate::sched::wait_word::Named;
 use pass::{PAST_PER_HOLD, Pass, Past};
 
 /// FIFO of the threads parked on an endpoint (its send queue, and the list
@@ -183,7 +183,47 @@ impl WaitQueue
     ///
     /// # Safety
     /// The source lock is held, and no sleep-list lock.
+    #[inline]
     pub(crate) unsafe fn end_next_wait(&mut self, pass: &mut Pass, round: &mut u32) -> Past
+    {
+        if self.is_empty()
+        {
+            return Past::Nobody;
+        }
+        // SAFETY: the contract is this callee's.
+        unsafe { self.end_first_wait(pass, round) }
+    }
+
+    /// [`Self::end_next_wait`] on a queue that is not empty.
+    ///
+    /// # Safety
+    /// As for [`Self::end_next_wait`], and a thread is on this queue.
+    unsafe fn end_first_wait(&mut self, pass: &mut Pass, round: &mut u32) -> Past
+    {
+        // SAFETY: the source lock is held (contract).
+        let head = unsafe { self.head() };
+        // SAFETY: a queue links only live TCBs, and its lock is held.
+        if pass.leaves(unsafe { (*head).wait_round }, *round)
+        {
+            return Past::Nobody;
+        }
+        // SAFETY: head is on this queue, whose lock is held, and no sleep-list lock is
+        // (contract).
+        if unsafe { self.end_live_wait(head) }
+        {
+            return Past::Ended(head);
+        }
+        // SAFETY: the contract is this callee's.
+        unsafe { self.end_wait_past(pass, round) }
+    }
+
+    /// [`Self::end_next_wait`] on a queue whose first thread's wait is over.
+    ///
+    /// # Safety
+    /// As for [`Self::end_next_wait`].
+    #[cold]
+    #[inline(never)]
+    unsafe fn end_wait_past(&mut self, pass: &mut Pass, round: &mut u32) -> Past
     {
         let mut met = 0;
         // SAFETY: the source lock is held (contract).
@@ -219,30 +259,38 @@ impl WaitQueue
     ///
     /// # Safety
     /// `tcb` is on this queue; the source lock is held, and no sleep-list lock.
+    #[inline]
     pub(crate) unsafe fn end_wait_of(&mut self, tcb: *mut ThreadControlBlock) -> bool
     {
-        // SAFETY: a queue links only live TCBs; the word is atomic.
-        let wait = unsafe { &(*tcb).wait };
-        match wait.meet()
+        // SAFETY: the contract is this callee's.
+        let ended = unsafe { self.end_live_wait(tcb) };
+        if !ended
         {
-            Met::Waiting =>
-            {
-                // SAFETY: tcb is on this queue, whose lock is held.
-                unsafe { self.unlink(tcb) };
-                // SAFETY: this ended the wait of tcb, not woken yet; no sleep-list
-                // lock is held (contract).
-                unsafe { cancel_timed_entry(tcb) };
-                true
-            }
-            Met::Over =>
-            {
-                // SAFETY: as for a live wait.
-                unsafe { self.unlink(tcb) };
-                wait.unlinked();
-                false
-            }
-            Met::Leaving => false,
+            // SAFETY: tcb is on this queue, whose lock is held, and its wait is over.
+            unsafe { self.pass_over(tcb) };
         }
+        ended
+    }
+
+    /// End the wait of `tcb`, take it off, and remove its deadline. When its wait is
+    /// over, return false and leave it where it is.
+    ///
+    /// # Safety
+    /// As for [`Self::end_wait_of`].
+    #[inline]
+    unsafe fn end_live_wait(&mut self, tcb: *mut ThreadControlBlock) -> bool
+    {
+        // SAFETY: a queue links only live TCBs; the word is atomic.
+        if !unsafe { (*tcb).wait.end_linked() }
+        {
+            return false;
+        }
+        // SAFETY: tcb is on this queue, whose lock is held.
+        unsafe { self.unlink(tcb) };
+        // SAFETY: this ended the wait of tcb, not woken yet; no sleep-list lock is
+        // held (contract).
+        unsafe { cancel_timed_entry(tcb) };
+        true
     }
 
     /// Look at the threads that have been on this queue longest, at most `most` of
@@ -285,6 +333,7 @@ impl WaitQueue
     ///
     /// # Safety
     /// `tcb` is on this queue, and the source lock is held.
+    #[cold]
     pub(crate) unsafe fn pass_over(&mut self, tcb: *mut ThreadControlBlock)
     {
         // SAFETY: a queue links only live TCBs; the word is atomic.
@@ -402,6 +451,7 @@ impl WaitQueue
 /// # Safety
 /// `tcb` is a valid TCB whose wait the caller has ended by the exchange of its
 /// word, and has not yet woken; no sleep-list lock is held.
+#[inline]
 pub(crate) unsafe fn cancel_timed_entry(tcb: *mut ThreadControlBlock)
 {
     // SAFETY: tcb is valid per the caller contract.
@@ -530,6 +580,10 @@ pub(crate) unsafe fn interrupt_waiters_batch(queue: *mut WaitQueue) -> bool
 {
     // SAFETY: the queue is live and its lock held (contract).
     let waiters = unsafe { &mut *queue };
+    if waiters.is_empty()
+    {
+        return false;
+    }
     let interrupt = |tcb| {
         // SAFETY: the queue gave tcb with its wait ended, and it is not woken yet.
         unsafe { crate::sched::thread::leave_result(tcb, WaitResult::Interrupted) };

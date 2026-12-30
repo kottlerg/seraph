@@ -3221,15 +3221,15 @@ disk variations, the no-IOMMU variant, the framebuffer cell, the debug-port cell
 the CET cell, and the TPM cell). The no-IOMMU variant, the
 no-iommu device cell, boots svctest once on each architecture with the machine's IOMMU detached, so
 devmgr's unconfined path still serves every driver (svctest staged as `build-test.yml` stages it, on
-a debug-profile sysroot). Its budget, 840 s, is the larger of three times its riscv64 boot on the
-reference host (278 s) and that boot plus 100 s, rounded up to a minute, the rule the disk
-variations' budget follows; a change to that boot's time re-derives it. A run whose outcome is not
-a pass, as When the runs are owed classifies outcomes, blocks the release until its cause is fixed
-and that run alone has passed again.
+a debug-profile sysroot). Its budget, 2400 s, is the larger of three times its riscv64 boot on the
+reference host (786 s, run with `--alone` and the host's clock source at `acpi_pm`) and that boot
+plus 100 s, rounded up to a minute, the rule the disk variations' budget follows; a change to that
+boot's time re-derives it. A run whose outcome is not a pass, as When the runs are owed classifies
+outcomes, blocks the release until its cause is fixed and that run alone has passed again.
 
 ```sh
 # No-IOMMU variant, each architecture (svctest staged, debug profile):
-cargo xtask run --arch <arch> --iommu absent --runs 1 --timeout 840 \
+cargo xtask run --arch <arch> --iommu absent --runs 1 --timeout 2400 \
     --test-devices
 ```
 

@@ -11,15 +11,16 @@
 //!   After each wake every CPU runs threads and ends their timed sleeps, each takes
 //!   an interrupt where a user-mode write can raise one, the alarm's line is masked
 //!   until its binding acknowledges it, the monotonic clock did not count the sleep,
-//!   and a thread's vector registers survive.
+//!   and a thread's vector registers survive. Before them, where the machine has an
+//!   operand it ignores, a sleep with that ends with `NotSupported`.
 //! - [`rival_callers`]: two threads that ask for a sleep at once get one attempt each,
 //!   and a caller whose thread is deleted in one keeps no later caller out. Each
 //!   attempt stops every CPU and is refused at the last check, over a line that owes
 //!   an acknowledgement.
 //!
 //! What a wake proves is bounded by the machine: QEMU's devices and controllers keep
-//! their registers over a riscv64 sleep (docs/power-management.md § What the Tests
-//! Prove).
+//! their registers over a riscv64 sleep, and are reset by an x86-64 one
+//! (docs/power-management.md § What the Tests Prove).
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -38,22 +39,17 @@ use crate::spawn::child_args;
 use crate::stress::msg_inject_delete_race::{Mapped, inject, map_file, unmap_file};
 use crate::{TestContext, TestResult, cpu_sample};
 
-/// The first alarm's distance (ms). It doubles while the alarm comes before the
-/// machine sleeps, which refuses the sleep.
-const LEAD_MS: u64 = 2_000;
-
-/// Attempts at a sleep: the last alarm is over a minute away.
+/// Attempts at a sleep. The first alarm's distance, `Alarm::LEAD_MS`, doubles while the
+/// alarm comes before the machine sleeps, which refuses the sleep, or so soon after
+/// that the sleep is no longer than [`ASLEEP_MS`]; the last is over a minute away.
 const ATTEMPTS: u32 = 6;
 
-/// The least time (ms) a sleep lasts here: the bundled `OpenSBI` waits 5 s before it
-/// waits for an interrupt.
-const ASLEEP_MS: u64 = 1_000;
+/// The least time (ms) a sleep lasts that shows whether the monotonic clock counted
+/// it: over a second, which is the resolution of the x86-64 alarm's clock.
+const ASLEEP_MS: u64 = 1_500;
 
 /// How long a masked line is watched for a signal (ms).
 const MASKED_MS: u64 = 50;
-
-/// The distance of the alarm after the wake (ms).
-const NEXT_LEAD_MS: u64 = 20;
 
 /// The operand of a sleep that no firmware sees: the last check refuses first.
 const OPERAND: u64 = 0;
@@ -159,12 +155,28 @@ pub fn wakes(ctx: &TestContext) -> TestResult
         return Ok(());
     }
     let cpus = cpu_count()?;
+    if let Some(operand) = sleep::ignored_operand(ctx)
+    {
+        stays_awake(ctx, cpus, operand)?;
+    }
     let last = cpus.saturating_sub(1);
     if last != 0
     {
         wake_once(ctx, last, cpus)?;
     }
     wake_once(ctx, 0, cpus)
+}
+
+/// A sleep with `operand`, which the machine ignores, ends with `NotSupported` and
+/// every CPU running.
+fn stays_awake(ctx: &TestContext, cpus: u32, operand: u64) -> TestResult
+{
+    let authority = sleep::authority(ctx).ok_or("system_sleep: ktest holds no authority")?;
+    if syscall::system_sleep(authority, operand) != Err(SyscallError::NotSupported as i64)
+    {
+        return Err("system_sleep: a sleep the machine ignored did not end with NotSupported");
+    }
+    every_cpu_runs(ctx, cpus, &Notification::new(ctx)?)
 }
 
 /// One sleep, called on `caller`, and the checks after it.
@@ -211,13 +223,7 @@ fn wake_once(ctx: &TestContext, caller: u32, cpus: u32) -> TestResult
         return Err("system_sleep: the vector child did not start");
     }
 
-    let held = sleep_until_alarm(&alarm, &line, authority, operand)?;
-    if held < ASLEEP_MS
-    {
-        crate::log_u64("system_sleep: ms the clock held=", held);
-        return Err("system_sleep: the monotonic clock counted the sleep");
-    }
-
+    sleep_until_alarm(&alarm, &line, authority, operand)?;
     line_after_wake(&alarm, &line)?;
     every_cpu_runs(ctx, cpus, &done)?;
     every_target_arrives(ctx, &targets, &messages)?;
@@ -240,21 +246,18 @@ const fn last_of(cpus: u32) -> u32
     cpus.saturating_sub(1)
 }
 
-/// Arm the alarm and sleep; the time (ms) the alarm's clock counted and the
-/// monotonic one did not. The alarm still asserts its line at the return.
-fn sleep_until_alarm(
-    alarm: &sleep::Alarm,
-    line: &Line,
-    authority: u64,
-    operand: u64,
-) -> Result<u64, &'static str>
+/// Arm the alarm and sleep, until a sleep lasted [`ASLEEP_MS`] by the alarm's clock
+/// that the monotonic one did not count.
+fn sleep_until_alarm(alarm: &sleep::Alarm, line: &Line, authority: u64, operand: u64)
+-> TestResult
 {
-    let mut lead = LEAD_MS;
+    let mut held = None;
+    let mut lead = sleep::Alarm::LEAD_MS;
     for _ in 0..ATTEMPTS
     {
         let clock = clock_ms()?;
         let wall = alarm.now_ms();
-        alarm.set(lead);
+        alarm.wake_in(lead);
         match syscall::system_sleep(authority, operand)
         {
             Ok(()) =>
@@ -262,55 +265,63 @@ fn sleep_until_alarm(
                 let counted = clock_ms()?
                     .checked_sub(clock)
                     .ok_or("system_sleep: the monotonic clock went back over the sleep")?;
-                return Ok(alarm.now_ms().saturating_sub(wall).saturating_sub(counted));
+                let uncounted = alarm.ms_since(wall).saturating_sub(counted);
+                if uncounted >= ASLEEP_MS
+                {
+                    return Ok(());
+                }
+                held = Some(uncounted);
             }
+            // The alarm came first.
             Err(error) if error == SyscallError::Interrupted as i64 =>
-            {
-                // The alarm came first.
-                alarm.quiet();
-                notification_try_wait(line.raised.0).ok();
-                line.acknowledge()?;
-            }
+            {}
             Err(error) =>
             {
                 crate::log_args(format_args!("system_sleep: the sleep was refused: {error}"));
                 return Err("system_sleep: the machine did not sleep");
             }
         }
+        alarm.quiet();
+        notification_try_wait(line.raised.0).ok();
+        line.acknowledge()?;
         lead = lead.saturating_mul(2);
     }
-    Err("system_sleep: the alarm came before the machine slept each time")
+    let Some(held) = held
+    else
+    {
+        return Err("system_sleep: the alarm came before the machine slept each time");
+    };
+    crate::log_u64("system_sleep: ms the clock held=", held);
+    Err("system_sleep: the monotonic clock counted the sleep")
 }
 
-/// The alarm's line after the wake it caused, which it still asserts: its receiver is
-/// signalled once and no more, until the acknowledgement unmasks the line; then the
-/// line is delivered, now and at the next alarm.
+/// The alarm's line after the wake: its receiver is signalled once and no more, though
+/// the line is asserted, until the acknowledgement unmasks it; then the line is
+/// delivered, now and when it is raised again.
 fn line_after_wake(alarm: &sleep::Alarm, line: &Line) -> TestResult
 {
     if !line.raised.collect(1)
     {
         return Err("system_sleep: the line's receiver was not signalled after the wake");
     }
+    alarm.raise();
     if notification_wait_timeout(line.raised.0, MASKED_MS).is_ok_and(|bits| bits != 0)
     {
         return Err("system_sleep: the line was delivered before its acknowledgement");
     }
-    if sleep::Alarm::ASSERTS
+    line.acknowledge()?;
+    if !line.raised.collect(1)
     {
-        line.acknowledge()?;
-        if !line.raised.collect(1)
-        {
-            return Err("system_sleep: an asserted line was not delivered once unmasked");
-        }
+        return Err("system_sleep: an asserted line was not delivered once unmasked");
     }
     alarm.quiet();
     line.acknowledge()?;
-    alarm.set(NEXT_LEAD_MS);
+    alarm.raise();
     let arrived = line.raised.collect(1);
     alarm.quiet();
     if !arrived
     {
-        return Err("system_sleep: the line was not delivered at the next alarm");
+        return Err("system_sleep: the line was not delivered when raised again");
     }
     line.acknowledge()
 }
@@ -455,9 +466,9 @@ extern "C" fn endless_entry(arg: u64) -> !
 /// attempt; after each, an attempt of the harness thread is made and refused.
 pub fn rival_callers(ctx: &TestContext) -> TestResult
 {
-    if !sleep::can_sleep(ctx)
+    if !sleep::looks_at_lines(ctx)
     {
-        crate::log("system_sleep_rival_callers SKIP (the machine offers no sleep)");
+        crate::log("system_sleep_rival_callers SKIP (the kernel has no way to sleep)");
         return Ok(());
     }
     let authority = sleep::authority(ctx).ok_or("system_sleep: ktest holds no authority")?;

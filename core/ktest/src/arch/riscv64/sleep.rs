@@ -10,8 +10,8 @@
 
 use init_protocol::CapType;
 use syscall::{
-    RIGHTS_ALL, RIGHTS_SBI_BASE, RIGHTS_SBI_RESET, cap_delete, cap_derive_range, mem_unmap,
-    sbi_call,
+    RIGHTS_ALL, RIGHTS_SBI_BASE, RIGHTS_SBI_RESET, RIGHTS_SBI_SUSPEND, cap_delete, cap_derive,
+    cap_derive_range, mem_unmap, sbi_call,
 };
 use syscall_abi::IRQ_MODE_LEVEL;
 
@@ -26,9 +26,6 @@ const SBI_EXT_SUSP: u64 = 0x5355_5350;
 
 /// Operands with a bit set: the call takes none.
 pub const MALFORMED_OPERANDS: &[u64] = &[1, 1 << 63];
-
-/// Whether the kernel's entry refuses every sleep (#1934): not here.
-pub const ENTRY_REFUSES: bool = false;
 
 /// Every `SbiControl` right but `Suspend`.
 pub const RIGHTS_WITHOUT_SLEEP: u64 = RIGHTS_SBI_RESET | RIGHTS_SBI_BASE;
@@ -52,6 +49,25 @@ pub fn can_sleep(ctx: &TestContext) -> bool
         0,
     );
     matches!(probe, Ok(Ok(offered)) if offered != 0)
+}
+
+/// Whether the kernel has a way to sleep, and so looks at the lines: exactly where the
+/// machine can sleep.
+pub fn looks_at_lines(ctx: &TestContext) -> bool
+{
+    can_sleep(ctx)
+}
+
+/// A capability with the `Suspend` right alone.
+pub fn narrowest_authority(ctx: &TestContext) -> Option<u64>
+{
+    cap_derive(authority(ctx)?, RIGHTS_SBI_SUSPEND).ok()
+}
+
+/// An operand on which the machine stays awake: none, since the call takes one operand.
+pub fn ignored_operand(_ctx: &TestContext) -> Option<u64>
+{
+    None
 }
 
 /// No refusal of its own: the capability covers no range.
@@ -118,8 +134,8 @@ impl Alarm
     pub const LINE: u32 = 11;
     /// The mode of its line.
     pub const MODE: u64 = IRQ_MODE_LEVEL;
-    /// Whether the line stays asserted from the alarm until [`quiet`](Self::quiet).
-    pub const ASSERTS: bool = true;
+    /// The first alarm's distance (ms).
+    pub const LEAD_MS: u64 = 2_000;
 
     /// Map the RTC, with no alarm armed.
     pub fn new(ctx: &TestContext) -> Result<Self, &'static str>
@@ -174,8 +190,21 @@ impl Alarm
         self.now_ns() / NS_PER_MS
     }
 
-    /// Assert the line in `lead_ms` from now.
-    pub fn set(&self, lead_ms: u64)
+    /// The time since `start_ms`, a time of [`now_ms`](Self::now_ms).
+    pub fn ms_since(&self, start_ms: u64) -> u64
+    {
+        self.now_ms().saturating_sub(start_ms)
+    }
+
+    /// Assert the line within milliseconds, and hold it until
+    /// [`quiet`](Self::quiet).
+    pub fn raise(&self)
+    {
+        self.wake_in(1);
+    }
+
+    /// Assert the line, and wake the machine, in `lead_ms` from now.
+    pub fn wake_in(&self, lead_ms: u64)
     {
         let at = self
             .now_ns()

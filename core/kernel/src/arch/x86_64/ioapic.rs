@@ -852,14 +852,20 @@ fn gsi_limit_of(states: &[IoApicState], ceiling: u32) -> u32
 #[must_use]
 pub fn gsi_limit() -> u32
 {
+    gsi_limit_of(discovered(), super::ROOT_IRQ_COUNT)
+}
+
+/// The I/O APICs [`init`] found; empty before it.
+#[cfg(not(test))]
+fn discovered() -> &'static [IoApicState]
+{
     // SAFETY: IOAPIC_COUNT is written exactly once during init, before any reader.
     let count = unsafe { IOAPIC_COUNT };
     // SAFETY: IOAPICS is written exactly once during init, before any reader;
     // entries [0..count) are initialized.
-    let states = unsafe {
+    unsafe {
         core::slice::from_raw_parts(core::ptr::addr_of!(IOAPICS).cast::<IoApicState>(), count)
-    };
-    gsi_limit_of(states, super::ROOT_IRQ_COUNT)
+    }
 }
 
 /// Whether a discovered I/O APIC implements `gsi`.
@@ -1003,26 +1009,56 @@ pub unsafe fn init()
             );
         }
 
-        // Mask all entries on this IOAPIC (bit 16 = interrupt mask = 1).
-        for pin in 0..pin_count
-        {
-            let (low_reg, high_reg) = redirection_regs(pin);
-            // SAFETY: single-threaded init phase; programming redirection
-            // entries to masked state; no concurrent access or IRQ delivery.
-            unsafe {
-                ioapic_write(entry.phys_base, low_reg, REDIR_MASK);
-            }
-            // SAFETY: as for the low dword; the entry is masked now.
-            unsafe {
-                ioapic_write(entry.phys_base, high_reg, 0);
-            }
-        }
+        // SAFETY: single-threaded init phase: no concurrent access.
+        unsafe { mask_every_entry(state) };
     }
 
     // SAFETY: single-threaded init phase; pre-SMP write.
     unsafe {
         IOAPIC_COUNT = count;
     }
+}
+
+/// Mask every redirection entry of the I/O APIC `state` describes, each naming no
+/// vector and no destination.
+///
+/// # Safety
+/// `state` is a discovered I/O APIC, the direct map is active, and nothing else accesses
+/// its registers: at boot, single-threaded, or with `IOAPIC_LOCK` held.
+#[cfg(not(test))]
+unsafe fn mask_every_entry(state: &IoApicState)
+{
+    for pin in 0..state.pin_count
+    {
+        let (low_reg, high_reg) = redirection_regs(pin);
+        // SAFETY: the caller's contract; the entry is masked by this write.
+        unsafe {
+            ioapic_write(state.phys_base, low_reg, REDIR_MASK);
+        }
+        // SAFETY: as for the low dword; the entry is masked now.
+        unsafe {
+            ioapic_write(state.phys_base, high_reg, 0);
+        }
+    }
+}
+
+/// Mask every entry of every I/O APIC on the wake from a sleep, over which each may have
+/// lost its registers or kept them. The routed lines follow ([`restore`]).
+///
+/// # Safety
+/// After [`init`].
+#[cfg(not(test))]
+pub unsafe fn resume()
+{
+    // SAFETY: the flags go to the unlock_raw below.
+    let saved = unsafe { IOAPIC_LOCK.lock_raw() };
+    for state in discovered()
+    {
+        // SAFETY: a discovered I/O APIC, after Phase 3; IOAPIC_LOCK is held.
+        unsafe { mask_every_entry(state) };
+    }
+    // SAFETY: paired with the lock_raw above.
+    unsafe { IOAPIC_LOCK.unlock_raw(saved) };
 }
 
 /// Where a redirection entry delivers.
@@ -1055,26 +1091,59 @@ const fn redirection_entry(vector: u8, mode: u32, destination: Destination) -> (
 /// Program a redirection entry for `gsi` to deliver `vector` to `destination`, a
 /// device vector of CPU `cpu`.
 ///
-/// The entry is programmed masked, and its low dword kept for [`mask`] and
-/// [`unmask`] (module doc § Kept entries); call [`unmask`] when ready to receive.
-/// Uses fixed delivery, with the trigger mode and polarity `mode` names
-/// ([`redirection_entry`]). An entry whose Remote IRR a stale level delivery
-/// left set has its pin EOI'd first ([`pin_eoi`]). A level-triggered line counts
-/// among `cpu`'s level lines until [`unroute`], and starts unsuspected by the
-/// stuck-entry check (module doc § Stuck entries). A GSI no discovered I/O APIC owns,
-/// or one past the kept table, is left alone (`interrupts::route_device_irq` checks
-/// [`owns`] first).
+/// The entry is programmed masked ([`program`]); call [`unmask`] when ready to
+/// receive. A level-triggered line counts among `cpu`'s level lines until
+/// [`unroute`]. A GSI no discovered I/O APIC owns, or one past the kept table, is left
+/// alone (`interrupts::route_device_irq` checks [`owns`] first).
 ///
 /// # Safety
 /// Must only be called after [`init`], under `irq`'s routing lock.
 #[cfg(not(test))]
 pub unsafe fn route(gsi: u32, cpu: usize, vector: u8, destination: Destination, mode: u32)
 {
-    let Some(entry) = entry_of(gsi)
+    // SAFETY: the caller's contract is the callee's.
+    let Some(low) = (unsafe { program(gsi, vector, destination, mode) })
     else
     {
         return;
     };
+    if let Some(row) = vector_row(cpu)
+    {
+        let count = row.level_lines.load(Ordering::Relaxed);
+        row.level_lines.store(
+            level_lines_after(count, low, RouteChange::Routed),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// Program the entry of `gsi`, a line [`route`] routed, again as that did, masked, after
+/// [`resume`] masked it over a sleep. The line stays counted among its CPU's level lines.
+///
+/// # Safety
+/// As for [`route`].
+#[cfg(not(test))]
+pub unsafe fn restore(gsi: u32, vector: u8, destination: Destination, mode: u32)
+{
+    // SAFETY: the caller's contract is the callee's.
+    unsafe { program(gsi, vector, destination, mode) };
+}
+
+/// Program `gsi`'s entry, masked, to deliver `vector` to `destination`, and return its
+/// low dword, which it keeps for [`mask`] and [`unmask`] (module doc § Kept entries);
+/// `None`, with nothing written, for a GSI without an entry ([`entry_of`]).
+///
+/// Uses fixed delivery, with the trigger mode and polarity `mode` names
+/// ([`redirection_entry`]). An entry whose Remote IRR a stale level delivery
+/// left set has its pin EOI'd first ([`pin_eoi`]). The line starts unsuspected by the
+/// stuck-entry check (module doc § Stuck entries).
+///
+/// # Safety
+/// As for [`route`].
+#[cfg(not(test))]
+unsafe fn program(gsi: u32, vector: u8, destination: Destination, mode: u32) -> Option<u32>
+{
+    let entry = entry_of(gsi)?;
     let (low, high) = redirection_entry(vector, mode, destination);
     let (low_reg, high_reg) = redirection_regs(entry.pin);
 
@@ -1108,14 +1177,7 @@ pub unsafe fn route(gsi: u32, cpu: usize, vector: u8, destination: Destination, 
         .store(marks_after(marks, Verdict::Clear), Ordering::Relaxed);
     // SAFETY: paired with the lock_raw above.
     unsafe { IOAPIC_LOCK.unlock_raw(saved) };
-    if let Some(row) = vector_row(cpu)
-    {
-        let count = row.level_lines.load(Ordering::Relaxed);
-        row.level_lines.store(
-            level_lines_after(count, low, RouteChange::Routed),
-            Ordering::Relaxed,
-        );
-    }
+    Some(low)
 }
 
 /// Release `gsi`'s route to CPU `cpu`: mask its entry ([`mask`]), and take a

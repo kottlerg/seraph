@@ -166,15 +166,11 @@ jobs:
           if [ "${{ matrix.tester }}" = "svctest" ]; then
             test_devices=--test-devices
           fi
-          # The ktest boots fail on a SKIP line, as the validate job's ktest
-          # boot does (docs/testing.md § Gating).
+          # The ktest boots offer a sleep and fail on a SKIP line, as the
+          # validate job's ktest boot does (docs/testing.md § Gating).
           checks=()
           if [ "${{ matrix.tester }}" = "ktest" ]; then
-            checks=(--fail-also ' SKIP ')
-            # As in build-test.yml, a riscv64 machine offers ktest a sleep.
-            if [ "${{ matrix.arch }}" = riscv64 ]; then
-              checks+=(--suspend)
-            fi
+            checks=(--fail-also ' SKIP ' --suspend)
           fi
           cargo xtask run \
             --arch ${{ matrix.arch }} \

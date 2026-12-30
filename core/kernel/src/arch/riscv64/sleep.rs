@@ -36,6 +36,17 @@ const SBI_EXT_SUSP: u64 = 0x5355_5350;
 #[cfg(not(test))]
 static SUSPENDS: AtomicBool = AtomicBool::new(false);
 
+/// The sleep registers in memory that Phase 3 maps: none, since the SBI sleeps.
+#[cfg(not(test))]
+pub fn register_regions(
+    _record: &SleepRegisters,
+    _map: &[MemoryMapEntry],
+    _dm_base: u64,
+) -> impl Iterator<Item = (u64, u64)> + Clone + use<>
+{
+    core::iter::empty()
+}
+
 /// Phase 6: probe the firmware for SUSP. The arguments are the x86-64 half's,
 /// and unused.
 ///
@@ -150,6 +161,14 @@ pub unsafe fn enter(_operand: Operand, page: u64) -> SyscallError
     crate::kprintln!(warn: "sleep: SBI system_suspend refused, error {}", refusal.error);
     SyscallError::NotSupported
 }
+
+/// The machine woke: nothing to undo, since SUSP took its resume address as an
+/// argument.
+///
+/// # Safety
+/// None; `unsafe` only for signature parity with the x86-64 half.
+#[cfg(not(test))]
+pub unsafe fn woke() {}
 
 #[cfg(test)]
 mod tests

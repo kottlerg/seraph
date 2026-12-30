@@ -8,7 +8,10 @@
 //! [`crate::qemu`] so that its guest can enter S3 on `x86_64` and SBI System
 //! Suspend on riscv64.
 //!
-//! On `x86_64` q35 offers S3, and the launch pins the property that says so.
+//! On `x86_64` q35 has a property that says whether its firmware tables offer
+//! S3. Every launch of [`crate::qemu`] turns it off, so a machine offers a sleep
+//! exactly when it was launched to, on both architectures, and this one turns it
+//! on.
 //! On riscv64 the bundled `OpenSBI` offers System Suspend only when the machine's
 //! device tree holds `/chosen/opensbi-config` with `system-suspend-test`,
 //! which QEMU's own tree does not. The launch therefore has QEMU write the
@@ -25,13 +28,10 @@ use firmware_tables::fdt::{self, Fdt, FdtEvent};
 use crate::arch::Arch;
 use crate::error::{Context as _, Result, bail};
 use crate::qemu::{
-    Execution, GdbMode, Iommu, QemuDisplay, QemuLaunchSpec, build_qemu_argv_for, probe_monitor_args,
+    Execution, GdbMode, Iommu, QemuDisplay, QemuLaunchSpec, X86_S3_OFFERED, build_qemu_argv_for,
+    probe_monitor_args,
 };
 use crate::util::require_tool;
-
-/// The `x86_64` property that has q35's firmware tables offer S3, pinned so
-/// that a QEMU built or configured with another default does not decide it.
-const X86_S3_OFFERED: &str = "ICH9-LPC.disable_s3=0";
 
 /// The node `OpenSBI` reads its options from, a child of `/chosen`.
 const OPENSBI_NODE: &str = "opensbi-config";
@@ -440,7 +440,7 @@ mod tests
         out
     }
 
-    // Defect caught: an `x86_64` launch that leaves S3 to QEMU's default or
+    // Defect caught: an `x86_64` launch that leaves S3 off or
     // serves no wake request, and a riscv64 one without its device tree or
     // with a wake request the machine refuses.
     #[test]

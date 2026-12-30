@@ -978,8 +978,7 @@ source page, or any capability to it, past its reply: once the reply
 arrives the caller may write the page again and lend it for its next
 write, or return it to memmgr's pool, which another process can then be
 granted. `std::fs::File` revokes what a driver kept, with one
-`SYS_CAP_REVOKE` a request; a driver that kept more than that ends is lent no
-other page for that `File`
+`SYS_CAP_REVOKE` a request
 ([ruststd README](../../../runtime/ruststd/README.md#file-write-frames) § File
 write frames).
 

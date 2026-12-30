@@ -1464,8 +1464,13 @@ const EXTENDED_REPLIES: usize = 3;
 const CAPPED_WRITES: usize = 2;
 
 /// The capabilities the fake fs of [`std_frame_write_held_phase`] derives below
-/// the page the first write lent: more than one `SYS_CAP_REVOKE` ends (256).
-const HELD_DERIVES: u64 = 600;
+/// the page the first chunk lent: more than four `SYS_CAP_REVOKE`s end (256
+/// each).
+const HELD_DERIVES: u64 = 1200;
+
+/// The writes of two chunks the `held-write-child` makes: more chunks than the
+/// revokes that end [`HELD_DERIVES`] capabilities.
+const HELD_WRITES: usize = 4;
 
 /// What the fake fs of [`fake_write_fs_serve`] saw of its child's writes.
 #[derive(Default)]
@@ -1487,6 +1492,9 @@ struct FakeWriteReport
     walks: usize,
     /// `FS_TRUNCATE`s the opens received.
     truncates: usize,
+    /// How many of the capabilities [`hold_lent_page`] kept still resolved as
+    /// each later `FS_WRITE_MEMORY` came, in order.
+    held_left: Vec<usize>,
 }
 
 /// The byte the `write-child`'s `index`-th write (from 0) fills its chunk
@@ -1640,15 +1648,15 @@ fn run_write_child(
     (status, report)
 }
 
-/// A `File` whose driver keeps more below its write frame than one
-/// `SYS_CAP_REVOKE` ends stops there, and takes no other frame. The fake fs
-/// derives [`HELD_DERIVES`] capabilities below the page the first write of the
-/// `held-write-child` lends, then answers as if it had given the page back
-/// (services/fs/docs/fs-driver-protocol.md § Label 12 forbids both). The child
-/// checks that its write of two chunks ends short after the first, that later
-/// ones fail, that all of them make one write-frame memmgr call and the drop
-/// none, and that an inline write goes on ([`held_write_child_main`]). So the
-/// driver chooses neither how long a write takes nor how many pages it costs.
+/// A driver that keeps more below a `File`'s write frame than one
+/// `SYS_CAP_REVOKE` ends does not choose how long a write takes, and the `File`
+/// goes on. The fake fs derives [`HELD_DERIVES`] capabilities below the page the
+/// first chunk of the `held-write-child` lends, then answers as if it had given
+/// the page back (services/fs/docs/fs-driver-protocol.md § Label 12 forbids
+/// both). When the second chunk comes, most of them must still be there: the
+/// first ended with one call. When the last comes, none must be: each chunk's
+/// call goes on where the one before stopped. The child checks that its writes
+/// all succeed on one frame ([`held_write_child_main`]).
 pub fn std_frame_write_held_phase(_: &Caps)
 {
     assert!(
@@ -1671,22 +1679,35 @@ pub fn std_frame_write_held_phase(_: &Caps)
     });
     assert!(
         status.success(),
-        "std_frame_write_held: held-write-child exited {status}; 2 = the open failed, 3 = the \
-         write of two chunks did not end after the first, 4/6 = a write-frame memmgr call count \
-         after it, or after the later writes and the drop, was not 1, 5 = a later frame write \
-         was not refused, 7 = the inline write failed"
+        "std_frame_write_held: held-write-child exited {status}; 2 = the open failed, 3 = a write \
+         was not taken whole, 4 = the writes did not make one write-frame memmgr call, 5 = the \
+         drop did not make one more"
     );
     assert_eq!(
         report.write_caps,
-        [1],
-        "a File whose driver kept its frame must lend it no other"
+        [1; HELD_WRITES * 2],
+        "each chunk must lend its page"
+    );
+    let half = usize::try_from(HELD_DERIVES / 2).unwrap_or(usize::MAX);
+    assert!(
+        report.held_left.first().is_some_and(|&left| left > half),
+        "a chunk must end what its driver kept with one revoke call, not to the last: {:?} left \
+         of {HELD_DERIVES}",
+        report.held_left
+    );
+    assert_eq!(
+        report.held_left.last(),
+        Some(&0),
+        "the later chunks' revokes must end what the first left: {:?}",
+        report.held_left
     );
 }
 
-/// The fake fs's `FS_WRITE_MEMORY` in [`std_frame_write_held_phase`]: keep the
-/// page's capability and derive [`HELD_DERIVES`] from it, all into `held`, and
-/// answer that the chunk is written, with a zero-rights copy of `ep` in the
-/// place of the page.
+/// The fake fs's `FS_WRITE_MEMORY` in [`std_frame_write_held_phase`]. The first
+/// time, keep the page's capability and derive [`HELD_DERIVES`] from it, all
+/// into `held`, and answer that the chunk is written, with a zero-rights copy of
+/// `ep` in the place of the page. Later, count what is left of `held` and answer
+/// with the page, as a driver that keeps to the protocol does.
 fn hold_lent_page(
     ep: u64,
     msg: &ipc::IpcMessage,
@@ -1694,35 +1715,43 @@ fn hold_lent_page(
     held: &mut Vec<u64>,
 ) -> ipc::IpcMessage
 {
+    let first = report.write_caps.is_empty();
     report.write_caps.push(msg.caps().len());
-    held.extend_from_slice(msg.caps());
-    if let Some(&page) = msg.caps().first()
+    let taken = ipc::IpcMessage::builder(ipc::fs_errors::SUCCESS).word(0, msg.word(1));
+    let Some(&page) = msg.caps().first()
+    else
     {
-        for _ in 0..HELD_DERIVES
-        {
-            held.push(
-                syscall::cap_derive(page, syscall_abi::RIGHTS_MEM_MAP)
-                    .expect("fake fs: derive below the lent page failed"),
-            );
-        }
+        return taken.build();
+    };
+    if !first
+    {
+        let left = held
+            .iter()
+            .filter(|&&cap| syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS).is_ok())
+            .count();
+        report.held_left.push(left);
+        return taken.cap(page).build();
+    }
+    held.push(page);
+    for _ in 0..HELD_DERIVES
+    {
+        held.push(
+            syscall::cap_derive(page, syscall_abi::RIGHTS_MEM_MAP)
+                .expect("fake fs: derive below the lent page failed"),
+        );
     }
     let back = syscall::cap_derive(ep, 0).expect("fake fs: reply cap derive failed");
-    ipc::IpcMessage::builder(ipc::fs_errors::SUCCESS)
-        .word(0, msg.word(1))
-        .cap(back)
-        .build()
+    taken.cap(back).build()
 }
 
 /// `held-write-child`: open `/a` for writing from the fake fs root its spawner
-/// delivered, and write two chunks through the frame path, of which the fake
-/// takes the first and holds its frame. Exit codes: 0 as expected, 2 the open
-/// failed, 3 the write did not return the first chunk's bytes, 4 it did not
-/// make one write-frame memmgr call, 5 one of [`FRAME_WRITES`] later writes did
-/// not fail with `Other`, 6 these and the drop made a write-frame memmgr call,
-/// 7 an inline write failed.
+/// delivered, and make [`HELD_WRITES`] writes of two chunks through the frame
+/// path, the first of which the fake holds. Exit codes: 0 as expected, 2 the
+/// open failed, 3 a write did not return both chunks' bytes, 4 the writes did
+/// not make one write-frame memmgr call, 5 the drop did not make one more.
 fn held_write_child_main() -> !
 {
-    use std::io::{Seek, SeekFrom, Write};
+    use std::io::Write;
 
     let calls = std::os::seraph::fs::write_frame_memmgr_calls;
     let mut f = std::fs::OpenOptions::new()
@@ -1732,30 +1761,21 @@ fn held_write_child_main() -> !
     let start = calls();
     let page = usize::try_from(syscall_abi::PAGE_SIZE).unwrap_or(0);
     let chunks = vec![0x5Au8; page.saturating_mul(2)];
-    if !matches!(f.write(&chunks), Ok(n) if n == page)
+    for _ in 0..HELD_WRITES
     {
-        std::process::exit(3);
+        if !matches!(f.write(&chunks), Ok(n) if n == chunks.len())
+        {
+            std::process::exit(3);
+        }
     }
     if calls().wrapping_sub(start) != 1
     {
         std::process::exit(4);
     }
-    for _ in 0..FRAME_WRITES
-    {
-        if !matches!(f.write(&chunks), Err(e) if e.kind() == std::io::ErrorKind::Other)
-        {
-            std::process::exit(5);
-        }
-    }
-    if f.seek(SeekFrom::Start(FAR_WRITE_AT)).is_err()
-        || !matches!(f.write(FAR_WRITE), Ok(n) if n == FAR_WRITE.len())
-    {
-        std::process::exit(7);
-    }
     drop(f);
-    if calls().wrapping_sub(start) != 1
+    if calls().wrapping_sub(start) != 2
     {
-        std::process::exit(6);
+        std::process::exit(5);
     }
     std::process::exit(0);
 }
@@ -1975,8 +1995,8 @@ fn success_with_a_cap(ep: u64) -> ipc::IpcMessage
 /// Serve the fake fs of [`run_write_child`]'s phases on `ep` until the
 /// spawner's stop message: `/a`'s lookup, session and open as
 /// [`fake_fs_serve`] answers them, each `FS_WRITE_MEMORY` on its open with what
-/// `write_memory` returns, or not at all for `None`, each `FS_WRITE` as [`fake_inline_write`] says,
-/// its first `FS_TRUNCATE` by its label alone, and a later one and its
+/// `write_memory` returns, or not at all for `None`, each `FS_WRITE` as
+/// [`fake_inline_write`] says, its first `FS_TRUNCATE` by its label alone, and a later one and its
 /// `FS_CLOSE` with a capability neither may carry, both counted. `/e` is served
 /// as `/a` is, but its walk gives it no bytes. An unanswered write's caller is
 /// released by the next receive. Anything else is refused.

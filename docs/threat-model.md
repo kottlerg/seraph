@@ -944,9 +944,9 @@ service executes as built, since procmgr verified it.
   clients still repeats the call to its end
   ([#2749](https://github.com/kottlerg/seraph/issues/2749)): vfsd's, when a filesystem driver did
   not answer a request that carried a capability. A program that writes a file makes one call for
-  each page it lends the filesystem driver. Where the driver derived more than that call ends, the
-  write ends there, the page stays charged to the program, and its later writes to that open file
-  fail once they are longer than an IPC message carries ([ruststd
+  each page it lends the filesystem driver, and where the driver derived more than that call ends,
+  the calls of its later writes end the rest. When the program closes the file first, the page stays
+  charged to it until the driver has dropped it ([ruststd
   README](../runtime/ruststd/README.md#file-write-frames) § File write frames). What waits for the
   end is what the client had: its memory and its place in the service's tables. Where it was a
   driver, it is its device too, which devmgr neither gives to a driver nor resets before, and with

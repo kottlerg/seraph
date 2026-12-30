@@ -32,10 +32,8 @@
 //!   which is revoked once the reply settles the chunk. The page's run goes
 //!   back to memmgr when the `File` drops (see `release_write_frame`). A
 //!   chunk the driver may still be copying from when its call ends
-//!   ([`FrameState::Copying`]) leaves the frame mapped and charged to the
-//!   process until it exits, and the next write takes a fresh frame. One whose
-//!   capabilities the driver kept too many of ([`FrameState::Held`]) leaves it so
-//!   too, and the `File` takes no other.
+//!   ([`ChunkError::Call`]) leaves the frame mapped and charged to the process
+//!   until it exits, and the next write takes a fresh frame.
 //!
 //! ## Directory mutation
 //! `FS_CREATE`, `FS_REMOVE`, `FS_MKDIR`, `FS_RENAME` operate against
@@ -1093,7 +1091,7 @@ fn write_inline(
 
 /// A `File`'s write source frame: a page from memmgr, mapped writable at a
 /// reserved VA from the `File`'s first memory-cap write until it drops.
-/// One write at a time holds it ([`FrameSlot`]).
+/// One write at a time holds it ([`File::write_frame`]).
 struct WriteFrame
 {
     cap: u64,
@@ -1107,21 +1105,6 @@ impl WriteFrame
     {
         self.range.va_start()
     }
-}
-
-/// The write frame a `File` keeps between its memory-cap writes.
-enum FrameSlot
-{
-    /// None: before the first such write, while one holds the frame, and after
-    /// one left its frame to a driver that may still copy from it
-    /// ([`FrameState::Copying`]).
-    Empty,
-    /// The frame, idle: nothing is derived from its cap.
-    Kept(Box<WriteFrame>),
-    /// The driver kept more of a frame than one revoke ends
-    /// ([`FrameState::Held`]), so this `File` takes no other: a driver that
-    /// does so costs one page for each `File`, not one for each chunk.
-    Refused,
 }
 
 // The memmgr calls the calling thread has made for write frames
@@ -1201,15 +1184,16 @@ fn acquire_write_frame(aspace: u64, memmgr_ep: u64) -> io::Result<WriteFrame>
     Ok(WriteFrame { cap, region_id, range })
 }
 
-/// Tear an idle write frame down and return its run to memmgr: unmap it, delete
-/// the cap, from which nothing is derived, and release the run by its region
-/// id. The release relies on the driver holding no mapping of the frame past
-/// the copy, which services/fs/docs/fs-driver-protocol.md § Label 12 requires
-/// of it: the revoke that ended a chunk withdrew a derivation the driver kept
-/// but not a mapping it made. A frame whose unmap fails stays mapped, reserved,
-/// and accounted to this process until it exits. Called when the `File` that
-/// holds the frame drops, and for a frame whose write found the slot refilled
-/// by a concurrent write of the same `File`, or refused after one.
+/// Tear a write frame down and return its run to memmgr: unmap it, delete the
+/// cap, and release the run by its region id. A driver that kept a mapping of
+/// the frame, or more capabilities to it than the chunks' revokes ended, breaks
+/// services/fs/docs/fs-driver-protocol.md § Label 12: memmgr then grants the
+/// page to nobody and leaves it charged to this process's node until the driver
+/// has dropped them (services/memmgr/docs/memory-pool.md § Reclamation). A
+/// frame whose unmap fails stays mapped, reserved, and accounted to this
+/// process until it exits. Called when the `File` that holds
+/// the frame drops, and for a frame a concurrent write of the same `File` found
+/// the slot already refilled for.
 fn release_write_frame(frame: WriteFrame, aspace: u64)
 {
     // SAFETY: the frame owns its reserved page, which holds no Rust object;
@@ -1228,24 +1212,15 @@ fn release_write_frame(frame: WriteFrame, aspace: u64)
 /// carries: the source page, moved back.
 const LENT_BACK: usize = 1;
 
-/// The error of a memory-cap write of a `File` whose driver kept a write frame
-/// ([`FrameSlot::Refused`]).
-const FRAME_HELD: io::Error =
-    io::const_error!(io::ErrorKind::Other, "seraph fs: the driver kept a write frame");
-
-/// What one `FS_WRITE_MEMORY` chunk leaves of its frame.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FrameState
+/// How one `FS_WRITE_MEMORY` chunk failed.
+enum ChunkError
 {
-    /// Nothing is derived from its cap: the driver never received the frame,
-    /// or it replied and the revoke ended what it kept.
-    Idle,
     /// The call was interrupted, or its deadline ended it, after the driver
     /// received it, so the driver may still copy from the frame.
-    Copying,
-    /// The driver replied, and has more derived from the frame's cap than one
-    /// `SYS_CAP_REVOKE` ends, which § Label 12 does not allow it.
-    Held,
+    Call(io::Error),
+    /// The driver never received the frame, or it replied: the frame is
+    /// idle.
+    Settled(io::Error),
 }
 
 /// Bulk write via `FS_WRITE_MEMORY`: loop chunks of at most `PAGE_SIZE`
@@ -1253,20 +1228,15 @@ enum FrameState
 /// takes the frame out of `slot`, or acquires one from memmgr when the slot is
 /// empty (the `File`'s first memory-cap write, or one beside another of the
 /// same `File`), and puts it back once the write ends with the frame idle;
-/// a frame that finds the slot refilled by a concurrent write, or refused, is
-/// released with [`release_write_frame`]. After a call interrupted, or ended by
-/// the thread's call deadline, once the driver received it
-/// ([`FrameState::Copying`]) the driver may still be copying from the frame,
+/// a frame that finds the slot refilled by a concurrent write is released
+/// with [`release_write_frame`]. After a call interrupted, or ended by the
+/// thread's call deadline, once the driver received it
+/// ([`ChunkError::Call`]) the driver may still be copying from the frame,
 /// so it is left mapped and accounted to this process until it exits instead,
 /// and the next write takes a fresh one. A call that ended before the driver
 /// received it, or was not sent under a deadline already passed, or that the
-/// driver answered, leaves the frame idle, unless the driver has derived more
-/// from it than one revoke ends ([`FrameState::Held`]). How long the end of
-/// those takes is the driver's choice, so the write ends there, short, the frame
-/// is left as one that may still be copied from is, and the slot refuses every
-/// later memory-cap write of the `File`, with an error. A write already under
-/// way beside it can lose its own frame so too, and no write after it. A chunk
-/// the driver answers by extending the file toward it is sent again.
+/// driver answered, leaves the frame idle. A chunk the driver answers by
+/// extending the file toward it is sent again.
 ///
 /// Returns the bytes written and the position after them. An error after some
 /// chunks reached the file returns those instead, as a short write, so the
@@ -1276,7 +1246,7 @@ enum FrameState
 fn write_memory_chunks(
     file_cap: u64,
     size: &AtomicU64,
-    slot: &Mutex<FrameSlot>,
+    slot: &Mutex<Option<Box<WriteFrame>>>,
     aspace: u64,
     memmgr_ep: u64,
     base: WriteAt,
@@ -1284,19 +1254,7 @@ fn write_memory_chunks(
     ipc_buf: *mut u64,
 ) -> io::Result<(usize, u64)>
 {
-    let kept = {
-        let mut held = slot.lock().unwrap_or_else(PoisonError::into_inner);
-        match crate::mem::replace(&mut *held, FrameSlot::Empty)
-        {
-            FrameSlot::Kept(frame) => Some(frame),
-            FrameSlot::Empty => None,
-            FrameSlot::Refused =>
-            {
-                *held = FrameSlot::Refused;
-                return Err(FRAME_HELD);
-            }
-        }
-    };
+    let kept = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
     let frame = match kept
     {
         Some(frame) => frame,
@@ -1305,8 +1263,8 @@ fn write_memory_chunks(
     let mut total: usize = 0;
     let mut end = 0;
     let mut error = None;
-    let mut state = FrameState::Idle;
-    while total < payload.len() && state == FrameState::Idle
+    let mut frame_idle = true;
+    while total < payload.len()
     {
         let chunk = &payload[total..(payload.len().min(total + PAGE_SIZE_USIZE))];
         let chunk_at = match base
@@ -1314,9 +1272,7 @@ fn write_memory_chunks(
             WriteAt::Offset(offset) => WriteAt::Offset(offset.saturating_add(total as u64)),
             WriteAt::End => WriteAt::End,
         };
-        let sent;
-        (state, sent) = write_frame_chunk(file_cap, size, &frame, chunk_at, chunk, ipc_buf);
-        match sent
+        match write_frame_chunk(file_cap, size, &frame, chunk_at, chunk, ipc_buf)
         {
             Ok(None) =>
             {}
@@ -1330,42 +1286,35 @@ fn write_memory_chunks(
                     break;
                 }
             }
-            Err(e) =>
+            Err(ChunkError::Settled(e)) =>
             {
+                error = Some(e);
+                break;
+            }
+            Err(ChunkError::Call(e)) =>
+            {
+                frame_idle = false;
                 error = Some(e);
                 break;
             }
         }
     }
-    let spare = {
-        let mut held = slot.lock().unwrap_or_else(PoisonError::into_inner);
-        match (state, &*held)
-        {
-            (FrameState::Idle, FrameSlot::Empty) =>
-            {
-                *held = FrameSlot::Kept(frame);
-                None
-            }
-            (FrameState::Idle, _) => Some(frame),
-            // The frame stays mapped and accounted to this process.
-            (FrameState::Copying, _) => None,
-            (FrameState::Held, _) => match crate::mem::replace(&mut *held, FrameSlot::Refused)
-            {
-                // A concurrent write's, idle.
-                FrameSlot::Kept(other) => Some(other),
-                FrameSlot::Empty | FrameSlot::Refused => None,
-            },
-        }
-    };
-    if let Some(spare) = spare
+    if frame_idle
     {
-        release_write_frame(*spare, aspace);
+        let mut held = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.is_none()
+        {
+            *held = Some(frame);
+        }
+        else
+        {
+            drop(held);
+            release_write_frame(*frame, aspace);
+        }
     }
     match error
     {
         Some(e) if total == 0 => Err(e),
-        // The chunk that took no byte had the file extended toward it.
-        None if total == 0 && state == FrameState::Held => Err(FRAME_HELD),
         _ => Ok((total, end)),
     }
 }
@@ -1380,11 +1329,9 @@ fn write_memory_chunks(
 /// its slot empty and succeeds doing nothing, while one the kernel left here
 /// is freed.
 ///
-/// Returns what is left of the frame, and the bytes written and the position
-/// after them ([`take_written`]), or `None` when the driver extended the file
-/// toward the offset instead ([`take_extended`]) and the chunk is to be sent
-/// again. One `SYS_CAP_REVOKE` ends what the driver kept of the derivation, so
-/// the driver does not choose how long a chunk takes after its reply.
+/// Returns the bytes written and the position after them ([`take_written`]), or
+/// `None` when the driver extended the file toward the offset instead
+/// ([`take_extended`]) and the chunk is to be sent again.
 fn write_frame_chunk(
     file_cap: u64,
     size: &AtomicU64,
@@ -1392,7 +1339,7 @@ fn write_frame_chunk(
     at: WriteAt,
     chunk: &[u8],
     ipc_buf: *mut u64,
-) -> (FrameState, io::Result<Option<(usize, u64)>>)
+) -> Result<Option<(usize, u64)>, ChunkError>
 {
     // SAFETY: the frame is mapped writable for one page at `frame.va()` and
     // used by this write alone; `chunk.len() <= PAGE_SIZE`.
@@ -1405,18 +1352,14 @@ fn write_frame_chunk(
     // the derivation is made. A deadline that passes after this check is
     // settled by the delete of the derivation below.
     if crate::os::seraph::call_time_left().is_some_and(|left| left.is_zero()) {
-        let late = io::const_error!(
+        return Err(ChunkError::Settled(io::const_error!(
             io::ErrorKind::TimedOut,
             "seraph fs: FS_WRITE_MEMORY past the call deadline",
-        );
-        return (FrameState::Idle, Err(late));
+        )));
     }
-    let Ok(lent) = syscall::cap_derive(frame.cap, syscall_abi::RIGHTS_MEM_MAP)
-    else
-    {
-        let failed = io::Error::other("seraph fs: cap_derive of write frame failed");
-        return (FrameState::Idle, Err(failed));
-    };
+    let lent = syscall::cap_derive(frame.cap, syscall_abi::RIGHTS_MEM_MAP).map_err(|_| {
+        ChunkError::Settled(io::Error::other("seraph fs: cap_derive of write frame failed"))
+    })?;
     let (append, offset) = write_place(at);
     let msg = IpcMessage::builder(fs_labels::FS_WRITE_MEMORY | append)
         .word(0, offset)
@@ -1436,56 +1379,51 @@ fn write_frame_chunk(
     // the slot the move emptied succeeds as well.
     let lent_kept = syscall::cap_info(lent, syscall_abi::CAP_INFO_TAG_RIGHTS).is_ok();
     let _ = syscall::cap_delete(lent);
-    let reply = match reply
+    // The frame outlives this chunk, so what the driver received and kept in
+    // breach of § Label 12 is withdrawn once the reply settles the chunk: the
+    // next chunk lends a fresh derivation. One call, since the driver chooses
+    // how many capabilities there are and this thread can have others to serve.
+    // The next chunks' calls end what this one leaves. Until then its holders
+    // can read the frame, which holds only bytes of this `File`'s writes, and
+    // cannot write it. The answer decides nothing: `Interrupted` does not say
+    // that something is left, since the call also answers so while slots others
+    // buried wait to be freed. A reply that settled nothing
+    // (`ChunkError::Call`) abandons the frame, and its derivation is left.
+    let lent_away = !lent_kept && reply.is_ok();
+    if lent_away
     {
-        Ok(reply) => reply,
-        // `Interrupted` and `WouldBlock` (the thread's call deadline passed) are
-        // the errors a call can return after the driver received the message;
-        // every other one ends the call before the driver received it: a refusal
-        // before the call blocked, or `NoReceiver`, which also releases a queued
-        // call (`ipc::ipc_call` and `ipc::ipc_call_timeout` # Errors). Either of
-        // the two leaves the frame idle when the derivation never left (a call
-        // ended while queued, or not sent under a deadline already passed).
-        // Otherwise the driver may still copy from the frame, and the derivation
-        // is left with it.
-        Err(e) =>
+        let _ = syscall::cap_revoke(frame.cap);
+    }
+    // `Interrupted` and `WouldBlock` (the thread's call deadline passed) are
+    // the errors a call can return after the driver received the message;
+    // every other one ends the call before the driver received it: a refusal
+    // before the call blocked, or `NoReceiver`, which also releases a queued
+    // call (`ipc::ipc_call` and `ipc::ipc_call_timeout` # Errors). Either of
+    // the two leaves the frame idle when the derivation never left (a call
+    // ended while queued, or not sent under a deadline already passed).
+    let reply = reply.map_err(|e| {
+        let err = call_error(file_cap, e, "seraph fs: FS_WRITE_MEMORY ipc_call failed");
+        if !lent_kept
+            && (e == syscall_abi::SyscallError::Interrupted as i64
+                || e == syscall_abi::SyscallError::WouldBlock as i64)
         {
-            let received = !lent_kept
-                && (e == syscall_abi::SyscallError::Interrupted as i64
-                    || e == syscall_abi::SyscallError::WouldBlock as i64);
-            let state = if received { FrameState::Copying } else { FrameState::Idle };
-            let err = call_error(file_cap, e, "seraph fs: FS_WRITE_MEMORY ipc_call failed");
-            return (state, Err(err));
+            ChunkError::Call(err)
         }
-    };
-    // The frame outlives this chunk, so a derivation the driver received and
-    // kept in breach of § Label 12 is withdrawn once the reply settles the
-    // chunk: the next chunk lends a fresh one.
-    let held = !lent_kept
-        && syscall::cap_revoke(frame.cap) == Err(syscall_abi::SyscallError::Interrupted as i64);
-    let state = if held { FrameState::Held } else { FrameState::Idle };
-    (state, take_chunk_reply(&reply, at, size, chunk.len()))
-}
-
-/// Read `reply`, the driver's answer to one `FS_WRITE_MEMORY` of `sent` bytes
-/// at `at`, as [`write_frame_chunk`] returns it.
-fn take_chunk_reply(
-    reply: &IpcMessage,
-    at: WriteAt,
-    size: &AtomicU64,
-    sent: usize,
-) -> io::Result<Option<(usize, u64)>>
-{
+        else
+        {
+            ChunkError::Settled(err)
+        }
+    })?;
     if reply.label == fs_errors::EXTENDED
     {
-        take_extended(reply, at, size, LENT_BACK)?;
+        take_extended(&reply, at, size, LENT_BACK).map_err(ChunkError::Settled)?;
         return Ok(None);
     }
     if reply.label != fs_errors::SUCCESS
     {
-        return Err(map_fs_error(reply));
+        return Err(ChunkError::Settled(map_fs_error(&reply)));
     }
-    take_written(reply, at, sent, LENT_BACK).map(Some)
+    take_written(&reply, at, chunk.len(), LENT_BACK).map(Some).map_err(ChunkError::Settled)
 }
 
 /// Send `FS_CLOSE` on the open cap of every `File` not yet dropped, and of
@@ -1981,10 +1919,12 @@ struct NodeFile
     /// memmgr endpoint cap captured at open; used by the write-frame
     /// path to acquire single-page DMA source frames.
     memmgr_ep: u64,
-    /// The write source frame this `File` keeps between memory-cap writes
-    /// ([`write_memory_chunks`]). Returned to memmgr in `Drop`. The lock is held
-    /// only to take or put the frame, never across a call.
-    write_frame: Mutex<FrameSlot>,
+    /// The write source frame this `File` keeps between memory-cap writes,
+    /// `None` before its first one, while a write holds it, and after a
+    /// write abandoned it ([`write_memory_chunks`]). Returned to memmgr in
+    /// `Drop`. The lock is held only to take or put the frame, never across
+    /// a call.
+    write_frame: Mutex<Option<Box<WriteFrame>>>,
     /// Current read/write offset; advanced by every successful op.
     pos: AtomicU64,
     /// The file's length as this `File` last saw it: at the open, and in each
@@ -2076,7 +2016,7 @@ impl NodeFile
             file_cap,
             aspace: info.self_aspace,
             memmgr_ep: info.memmgr_endpoint,
-            write_frame: Mutex::new(FrameSlot::Empty),
+            write_frame: Mutex::new(None),
             pos: AtomicU64::new(initial_pos),
             size: AtomicU64::new(size),
             writable,
@@ -2501,8 +2441,8 @@ impl Drop for NodeFile
         close_open(self.file_cap, crate::os::seraph::current_ipc_buf());
 
         // The kept write frame, idle: every write that held it has ended.
-        let slot = self.write_frame.get_mut().unwrap_or_else(PoisonError::into_inner);
-        if let FrameSlot::Kept(frame) = crate::mem::replace(slot, FrameSlot::Empty)
+        if let Some(frame) =
+            self.write_frame.get_mut().unwrap_or_else(PoisonError::into_inner).take()
         {
             release_write_frame(*frame, self.aspace);
         }

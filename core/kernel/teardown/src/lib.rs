@@ -134,7 +134,9 @@ pub trait Objects
     /// last.
     fn release_reference(&mut self, endpoint: Object) -> bool;
     /// Release the teardown's reference on `endpoint`, whose capability had been
-    /// sent. When it was the last, the endpoint and what it leaves unreferenced
+    /// sent and whose ended receivers are woken. When no thread can receive on it
+    /// again, its other waiters are the kernel's to release first. When the
+    /// reference was the last, the endpoint and what it leaves unreferenced
     /// are the kernel's to tear down, for a thread that did not make them.
     fn release_sent(&mut self, endpoint: Object);
     /// Whether `source` has storage that is cleared before its free.

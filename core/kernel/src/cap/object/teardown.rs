@@ -734,7 +734,13 @@ impl Objects for CascadeStack
 
     fn release_sent(&mut self, endpoint: Object)
     {
-        // SAFETY: as above.
+        // SAFETY: an endpoint, by the teardown's reference, which goes with it; no
+        // lock is held, where a window may open.
+        if unsafe { crate::ipc::endpoint::leave_unreceived(header_of(endpoint)) }
+        {
+            return;
+        }
+        // SAFETY: the reference that came with the endpoint is the teardown's.
         if let Some(last) = unsafe { LastRef::release(header_of(endpoint)) }
         {
             // SAFETY: no lock is held, where a window may open.
@@ -1616,16 +1622,9 @@ pub unsafe fn release_deleted(
     let object = object_of(freed.object());
     let owed = freed.receives();
     let own = freed.origin() == Origin::Own;
-    let first = if owed.last
+    let first = if own && owed.last
     {
-        // SAFETY: the reference is held, and no lock is (contract).
-        if !own && unsafe { crate::ipc::endpoint::end_receives(freed) }
-        {
-            // The reaper has the reference.
-            return Deleted::Done;
-        }
-        own.then_some(Kind::Unreceived)
-            .and_then(|kind| Place::first(object, kind))
+        Place::first(object, Kind::Unreceived)
     }
     else if owed.used
     {
@@ -1635,11 +1634,18 @@ pub unsafe fn release_deleted(
         }
         else
         {
+            // Its last step leaves the other waiters of the last one to the reaper.
             Some(Place::sent_receivers(object))
         }
     }
     else
     {
+        // SAFETY: the reference is held, and no lock is (contract).
+        if owed.last && unsafe { crate::ipc::endpoint::end_receives(freed) }
+        {
+            // The reaper has the reference.
+            return Deleted::Done;
+        }
         None
     };
     let place = if let Some(place) = first

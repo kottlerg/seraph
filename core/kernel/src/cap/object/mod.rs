@@ -2881,11 +2881,11 @@ fn log_self_teardown(tcb: *mut crate::sched::thread::ThreadControlBlock, what: &
 
 /// Release the reference a freed capability slot held on its object, after what
 /// its endpoint is still owed: the wakes of the receivers whose receives a cut
-/// ended ([`wake_freed`](crate::ipc::endpoint::wake_freed)), or, when it was the
-/// last Receive capability, the release of every waiter, which the reaper makes
-/// ([`end_receives`](crate::ipc::endpoint::end_receives)). The object is torn
-/// down if that was its last reference, as [`LastRef::teardown`] does, whose work
-/// a client cannot size.
+/// ended ([`wake_freed`](crate::ipc::endpoint::wake_freed)), and then, when it was
+/// the last Receive capability, the release of every other waiter, which the
+/// reaper makes ([`end_receives`](crate::ipc::endpoint::end_receives)). The object
+/// is torn down if that was its last reference, as [`LastRef::teardown`] does,
+/// whose work a client cannot size.
 ///
 /// The release of a slot that a thread did not make itself, or not for itself: what
 /// a revoke, a move or a call freed, what the reaper did, and what had been sent.
@@ -2911,19 +2911,16 @@ pub unsafe fn release_freed(freed: FreedRef)
     // the endpoint outlives the wakes whatever another CPU does with a moved
     // capability.
     let owed = freed.receives();
-    if owed.last
+    if owed.used
     {
         // SAFETY: the slot's reference is still held, and no lock is (contract).
-        if unsafe { crate::ipc::endpoint::end_receives(freed) }
-        {
-            // The reaper has the reference.
-            return;
-        }
-    }
-    else if owed.used
-    {
-        // SAFETY: as above.
         unsafe { crate::ipc::endpoint::wake_freed(freed) };
+    }
+    // SAFETY: as above.
+    if owed.last && unsafe { crate::ipc::endpoint::end_receives(freed) }
+    {
+        // The reaper has the reference.
+        return;
     }
     // SAFETY: the caller owns the reference (contract), and its preconditions are
     // this function's.

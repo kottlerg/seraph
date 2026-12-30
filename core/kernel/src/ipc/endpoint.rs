@@ -1666,10 +1666,11 @@ pub unsafe fn endpoint_reply(server: *mut ThreadControlBlock) -> Option<*mut Thr
 /// (`kernel_teardown`).
 ///
 /// Called before the release of the reference, once the caller holds no lock,
-/// by `cap::object::release_freed` and by the delete, after the cut of the
-/// receives that came through the capability ([`cut_freed`]), whose receivers
-/// are among the waiters; and by a dying `CSpace`'s release of its slots, which
-/// owes no such cut: every thread bound to it was stopped first, so no receive
+/// by `cap::object::release_freed`, after the wakes of the receivers whose
+/// receives came through the capability ([`wake_freed`]); by the delete of a
+/// capability that no receive came through (after those wakes, a delete goes to
+/// [`leave_unreceived`]); and by a dying `CSpace`'s release of its slots, which
+/// owes no such wakes: every thread bound to it was stopped first, so no receive
 /// through one of its capabilities is left.
 ///
 /// The free whose decrement made `receivers` zero is one free, so one caller has
@@ -1688,41 +1689,64 @@ pub unsafe fn end_receives(freed: FreedRef) -> bool
         freed.receives().last,
         "end_receives: of the last Receive capability"
     );
+    // One syscall can come here for many endpoints (a revoke's batch), each after
+    // a cut of the endpoint's receives, so a window precedes each.
+    crate::cap::object::interrupt_window();
+    // SAFETY: a reference that ends receives is an endpoint's; the rest is the
+    // contract.
+    unsafe { leave_unreceived(freed.object()) }
+}
+
+/// Give the endpoint `endpoint` to the reaper, with the caller's reference, when
+/// no Receive capability on it is left and it has a waiter; returns whether it
+/// did.
+///
+/// It asks the endpoint, and not what a free owed: a delete that woke the ended
+/// receivers first, with pauses in between, comes here after them. Two threads
+/// can then find the same endpoint without a receiver, and both give it up, which
+/// [`hand_over`](crate::cap::reaper::hand_over) allows.
+///
+/// # Safety
+/// `endpoint` is the header of a live endpoint, on which the caller owns a
+/// reference that it gives up when this returns `true`. The rest is as for
+/// [`end_receives`].
+#[cfg(not(test))]
+pub unsafe fn leave_unreceived(
+    endpoint: core::ptr::NonNull<crate::cap::object::KernelObjectHeader>,
+) -> bool
+{
     // SAFETY: the caller's reference keeps the endpoint live (contract).
-    let Some(state) = (unsafe { endpoint_of(freed) })
+    let Some(state) = (unsafe { endpoint_of(endpoint) })
     else
     {
         return false;
     };
-    // One syscall can come here for many endpoints (a revoke's batch), each after
-    // a cut of the endpoint's receives, so a window precedes each.
-    crate::cap::object::interrupt_window();
     // SAFETY: a non-null state is the endpoint's, live with it.
-    if !unsafe { has_waiter(state) }
+    if unsafe { (*state).has_receiver() } || !unsafe { has_waiter(state) }
     {
         return false;
     }
     // SAFETY: the reference is the caller's, which gives it up with `true`; no
     // lock is held (contract), and no Receive capability on the endpoint is
     // left.
-    unsafe { crate::cap::reaper::hand_over(freed.object()) };
+    unsafe { crate::cap::reaper::hand_over(endpoint) };
     true
 }
 
-/// The state of the endpoint that `freed`, a reference that ends receives, is
-/// on, or `None` when it has none.
+/// The state of `endpoint`, or `None` when it has none.
 ///
 /// # Safety
-/// The reference is held.
+/// `endpoint` is an endpoint's header, on which a reference is held.
 #[cfg(not(test))]
-unsafe fn endpoint_of(freed: FreedRef) -> Option<*mut EndpointState>
+unsafe fn endpoint_of(
+    endpoint: core::ptr::NonNull<crate::cap::object::KernelObjectHeader>,
+) -> Option<*mut EndpointState>
 {
-    let wrapper = freed
-        .object()
+    let wrapper = endpoint
         .as_ptr()
         .cast::<crate::cap::object::EndpointObject>();
-    // SAFETY: a reference that ends receives is an endpoint's, whose header is
-    // at offset 0 of its EndpointObject, live by the reference (contract).
+    // SAFETY: the header is at offset 0 of its EndpointObject, live by the
+    // reference (contract).
     let state = unsafe { (*wrapper).state };
     (!state.is_null()).then_some(state)
 }
@@ -1758,7 +1782,7 @@ pub unsafe fn cut_freed(freed: FreedRef)
     // preceded by one: interrupts are masked for one batch at a time.
     crate::cap::object::interrupt_window();
     // SAFETY: the reference is held (contract).
-    if let Some(state) = unsafe { endpoint_of(freed) }
+    if let Some(state) = unsafe { endpoint_of(freed.object()) }
     {
         // SAFETY: the reference keeps the endpoint live.
         unsafe { cut_receives(state) };
@@ -1776,7 +1800,7 @@ pub unsafe fn wake_freed(freed: FreedRef)
     // As in `cut_freed`.
     crate::cap::object::interrupt_window();
     // SAFETY: the reference is held (contract).
-    if let Some(state) = unsafe { endpoint_of(freed) }
+    if let Some(state) = unsafe { endpoint_of(freed.object()) }
     {
         // SAFETY: the reference keeps the endpoint live.
         unsafe { wake_ended(state) };

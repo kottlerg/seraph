@@ -11,10 +11,11 @@
 //! leader fixture, serves it; `echo-client` uses it with right 0, and image
 //! policy admits it as a client (`rootfs/system/config/sessiond/tests/`).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ipc::stop_labels;
 
+use super::progress::Progress;
 use super::sessiond::{Session, Unstarted};
 
 /// `echo-server`'s rank in the services layer's image policy, by which its
@@ -29,10 +30,6 @@ const USED: &str = "echo-server:echo";
 
 /// The name the server's receive side arrives under.
 const SERVED: &str = ":echo";
-
-/// How long sessiond may take to revoke a capability once the session or
-/// profile it was derived for has ended.
-const END_WAIT: Duration = Duration::from_secs(5);
 
 /// - Two sessions of `echo-client` each call `echo`, which the server's
 ///   leader answers with the caller's badge: the client kind, right 0 alone
@@ -140,16 +137,10 @@ fn held_kind(session: &mut Session, phase: &str) -> String
     line.split(' ').next().unwrap_or_default().to_owned()
 }
 
-/// Wait up to [`END_WAIT`] for `done`, failing `phase` on `what`.
+/// Wait for `done`, failing `phase` on `what` once [`Progress`] ends the wait.
 fn wait_for(phase: &str, what: &str, mut done: impl FnMut() -> bool)
 {
-    let started = Instant::now();
-    while !done()
-    {
-        assert!(
-            started.elapsed() < END_WAIT,
-            "{phase}: waited {END_WAIT:?} for {what}"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    Progress::start()
+        .until(Duration::from_millis(20), |_| done().then_some(()))
+        .unwrap_or_else(|why| panic!("{phase}: waited for {what}: {why}"));
 }

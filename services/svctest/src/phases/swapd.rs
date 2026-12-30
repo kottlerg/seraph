@@ -78,6 +78,7 @@ use ipc::{memmgr_errors, procmgr_errors};
 use syscall_abi::PAGE_SIZE;
 
 use super::process_kill::{IOMMU_NAME, kill};
+use super::progress::Progress;
 use super::session_servers::ServersUp;
 use super::swap::{
     CHUNK_LEN, CHUNK_PAGES, Fill, HOG_TICK, Hog, Ready, StackPages, attach, await_swapped,
@@ -129,8 +130,6 @@ const WRITE_BOUND: Duration = Duration::from_secs(60);
 /// How long part B waits for swapd's want thread to restore the chunk
 /// `MAKE_RESIDENT` posted. A test wait bound.
 const WANT_BOUND: Duration = Duration::from_secs(10);
-/// How long the phase waits for svcmgr to restart swapd. A test wait bound.
-const RESTART_BOUND: Duration = Duration::from_secs(30);
 
 /// The `[start, start + CHUNK_LEN)` chunk bases of the main region, the hole's
 /// chunk excluded.
@@ -405,23 +404,16 @@ fn part_b(
     let killed = super::crash::badge_named(authority, SWAPD_NAME)
         .unwrap_or_else(|| panic!("{PHASE}: LIST_PROCESSES lists no swapd"));
     kill(authority, killed, "swapd", PHASE);
-    let start = Instant::now();
-    while super::crash::badge_named(authority, SWAPD_NAME).is_none_or(|badge| badge == killed)
-    {
-        assert!(
-            start.elapsed() < RESTART_BOUND,
-            "{PHASE}: no next swapd instance in {RESTART_BOUND:?}"
-        );
-        std::thread::sleep(HOG_TICK);
-    }
-    while pool().free_slots == 0
-    {
-        assert!(
-            start.elapsed() < RESTART_BOUND,
-            "{PHASE}: no slot free after swapd's restart in {RESTART_BOUND:?}"
-        );
-        std::thread::sleep(HOG_TICK);
-    }
+    Progress::start()
+        .until(HOG_TICK, |_| {
+            super::crash::badge_named(authority, SWAPD_NAME)
+                .is_some_and(|badge| badge != killed)
+                .then_some(())
+        })
+        .unwrap_or_else(|why| panic!("{PHASE}: no next swapd instance: {why}"));
+    Progress::start()
+        .until(HOG_TICK, |_| (pool().free_slots != 0).then_some(()))
+        .unwrap_or_else(|why| panic!("{PHASE}: no slot free after swapd's restart: {why}"));
     assert_eq!(
         pool().on_disk,
         on_disk,

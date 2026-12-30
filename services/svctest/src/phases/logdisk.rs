@@ -39,11 +39,12 @@
 //! deleted it, while a line the phase sends after the restart reaches the
 //! files.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ipc::stream_labels::LEVEL_DEBUG;
 
 use crate::bootstrap::Caps;
+use crate::phases::progress::Progress;
 use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
@@ -76,9 +77,9 @@ const LAYOUT_LINE: &str = "# logdisk layout 2\n";
 const LAYOUT: &str = "# logdisk layout ";
 /// The end of the message of logdisk's drop line, `disk: <n> lines dropped`.
 const DROPPED: &str = " lines dropped";
-/// How long the phase waits, at most, for a line to reach the files, and for
-/// logdisk's restart.
-const WAIT: Duration = Duration::from_secs(60);
+/// How long the phase waits for a line to reach the files, and for logdisk's
+/// restart, with nothing logged. A test wait bound.
+const STALL: Duration = Duration::from_secs(60);
 /// The pause between looks.
 const POLL: Duration = Duration::from_millis(10);
 
@@ -135,23 +136,18 @@ fn files() -> Vec<(u64, String)>
 /// Wait until `text` is in one of the two newest files.
 fn await_text(text: &str, what: &str)
 {
-    let start_at = Instant::now();
-    loop
-    {
-        let held = numbers();
-        if held
-            .iter()
+    let mut held = Vec::new();
+    let found = Progress::start().stalled_after(STALL).until(POLL, |_| {
+        held = numbers();
+        held.iter()
             .rev()
             .take(2)
             .any(|&n| read(n).is_some_and(|t| t.contains(text)))
-        {
-            return;
-        }
-        assert!(
-            start_at.elapsed() < WAIT,
-            "logdisk: {what} not in {DIR}'s files within {WAIT:?} (files {held:?})"
-        );
-        std::thread::sleep(POLL);
+            .then_some(())
+    });
+    if let Err(why) = found
+    {
+        panic!("logdisk: {what} not in {DIR}'s files (files {held:?}): {why}");
     }
 }
 
@@ -369,35 +365,29 @@ pub fn logdisk_phase(caps: &Caps)
         .expect("logdisk: LIST_PROCESSES lists no logdisk");
     super::logd_sinks::kill(authority, killed, "logdisk");
     super::logd_sinks::await_gone(authority, killed, NAME, "logdisk");
-    let start_at = Instant::now();
-    while super::crash::badge_named(authority, NAME).is_none_or(|b| b == killed)
-    {
-        assert!(
-            start_at.elapsed() < WAIT,
-            "logdisk: svcmgr did not restart logdisk within {WAIT:?}"
-        );
-        std::thread::sleep(POLL);
-    }
+    Progress::start()
+        .stalled_after(STALL)
+        .until(POLL, |_| {
+            super::crash::badge_named(authority, NAME)
+                .is_some_and(|b| b != killed)
+                .then_some(())
+        })
+        .unwrap_or_else(|why| panic!("logdisk: svcmgr did not restart logdisk: {why}"));
 
-    let start_at = Instant::now();
-    let (opened, newest) = loop
-    {
-        let held = numbers();
-        let opened = held
-            .iter()
-            .copied()
-            .filter(|&n| n > started)
-            .find(|&n| read(n).is_some_and(|t| opens_with_start(&t)));
-        if let (Some(opened), Some(&newest)) = (opened, held.last())
-        {
-            break (opened, newest);
-        }
-        assert!(
-            start_at.elapsed() < WAIT,
-            "logdisk: the restarted logdisk opened no file past {started}.log within {WAIT:?}"
-        );
-        std::thread::sleep(POLL);
-    };
+    let (opened, newest) = Progress::start()
+        .stalled_after(STALL)
+        .until(POLL, |_| {
+            let held = numbers();
+            let opened = held
+                .iter()
+                .copied()
+                .filter(|&n| n > started)
+                .find(|&n| read(n).is_some_and(|t| opens_with_start(&t)));
+            opened.zip(held.last().copied())
+        })
+        .unwrap_or_else(|why| {
+            panic!("logdisk: the restarted logdisk opened no file past {started}.log: {why}")
+        });
     let left = opened
         .checked_sub(1)
         .expect("logdisk: the restarted logdisk's file numbered 0");

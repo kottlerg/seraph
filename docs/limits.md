@@ -1367,10 +1367,10 @@ production value is raised.
 | `SYSTEM_TIME_BEFORE_2100_SECS` | `services/svctest/src/phases/timed.rs` | 4 102 444 800 | mirror of the cmos century fallback | none | correct as is | None |
 | mem-fill `MAX_BLOCKS`, `TOP_UP_ROUNDS`, `COMMIT_MIN_PAGES`, `BALLAST_BYTES` | `shared/mem-fill/src/lib.rs` | 256 heap commitments, each failure halving the next; 64 attempts per top-up; 16 pages, below which it takes one-page grants; a 2 MiB ballast | test fixture (memhog and crashme's `oom-fill`) | 2 MiB ballast and a 256-entry block list per fill | correct as is | None |
 | mem-fill `SETTLE_MS`, `TIMEOUT_MS`, `TICK_MS` | `shared/mem-fill/src/lib.rs` | 500 ms / 30 s / 10 ms | test fixture | none | correct as is | None |
-| `NORMAL_WAIT`, `LOG_WAIT`, `CHILD_WAIT`, `NO_STOP_MARGIN_MS` | `services/svctest/src/phases/oom.rs` | 60 s / 10 s / 30 s / 2000 ms | test fixture | none | correct as is | None |
+| `LEVEL_STALL`, `CHILD_WAIT`, `NO_STOP_MARGIN_MS` | `services/svctest/src/phases/oom.rs` | 60 s / 30 s / 2000 ms | test fixture | none | correct as is | None |
 | `JOB_PAGES` | `services/svctest/src/phases/oom.rs` | 64 pages of `stopsrc`'s job | test fixture | none | correct as is | None |
 | `UNLISTED_SLOTS` | `services/svctest/src/phases/svcmgr.rs` | 32 svcmgr table slots whose unlisted keys the stop phase tries | test fixture | none | correct as is | None |
-| `CONTAIN_JOB_PAGES`, `CONTAIN_WAIT_MS` | `services/svctest/src/phases/svcmgr.rs` | 1 page of the job the stop phase has `stopsrc` start; 2000 ms for that job to leave procmgr's list once its source has restarted | test fixture; test wait bound | none | correct as is | None |
+| `CONTAIN_JOB_PAGES` | `services/svctest/src/phases/svcmgr.rs` | 1 page of the job the stop phase has `stopsrc` start | test fixture | none | correct as is | None |
 | `BLANK_THREADS`, `ESCAPE_THREADS`, `FLOOD_MS` | `services/fixtures/service-modes/src/initflood.rs` | 12 threads of blank lines and 4 of control characters, for at most 60 s | test fixture | none | correct as is | None |
 | `JOB_READY_MS`, `JOB_POLL_MS`, `STACK_TOUCH_BYTES` | `services/fixtures/service-modes/src/stopsrc.rs` | 10 s for a job to hold its pages, read every 20 ms; 16 KiB of stack touched at start (`touch_stack`) | test fixture | 16 KiB of stack | correct as is | None |
 | svctest poll counts | `services/svctest/src/phases/*.rs` | 256 to 5000 | test fixture | none | correct as is | None |

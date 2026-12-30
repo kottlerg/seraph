@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use ipc::{IpcMessage, sessiond_labels as sl};
 
+use super::progress::Progress;
 use super::sessiond::{PROMPT, Session, call, fresh_nonce, open_words, operator};
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
@@ -29,9 +30,6 @@ const INTERFACES_PER_BADGE: usize = 8;
 /// more than the 17 members sessiond's wait set reserves room for, so one
 /// left behind by each round would leave no room for the last.
 const REVOKED_ROUNDS: u64 = 20;
-
-/// How long a step waits for sessiond to end an interface: a test wait bound.
-const END_WAIT: Duration = Duration::from_secs(5);
 
 /// The threads that send requests at once in the flood step.
 const FLOOD_THREADS: usize = 64;
@@ -154,15 +152,11 @@ impl Registered
     /// Wait until sessiond has ended the interface, and delete its queue.
     fn ended(self, operator: u64, what: &str)
     {
-        let started = Instant::now();
-        while self.known(operator)
-        {
-            assert!(
-                started.elapsed() < END_WAIT,
-                "{PHASE}: {what}: the interface did not end in {END_WAIT:?}"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        Progress::start()
+            .until(Duration::from_millis(1), |_| {
+                (!self.known(operator)).then_some(())
+            })
+            .unwrap_or_else(|why| panic!("{PHASE}: {what}: the interface did not end: {why}"));
         let _ = syscall::cap_delete(self.queue);
     }
 }

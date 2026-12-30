@@ -29,7 +29,7 @@
 //! job as a member. A program-role `CREATE_PROCESS` relayed through the
 //! leader is refused ([`program_create_refused`]).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ipc::{IpcMessage, fs_errors, fs_labels, procmgr_errors, procmgr_labels};
 use objsig::app::Set;
@@ -38,6 +38,7 @@ use svctest_fixtures::apps::{IDENTITY_APP, IDENTITY_ENTRY};
 
 use super::app_create::{Creator, Launch, Reply, create_app_at, created};
 use super::app_read::{DIRECTORY_RIGHTS, fixtures_set, row};
+use super::progress::Progress;
 use super::sessiond::Session;
 use crate::bootstrap::Caps;
 
@@ -65,8 +66,7 @@ const RELAY_EXIT: u64 = 0x1_0002;
 /// handle it carries (`INHERIT_VIEW`).
 const RELAY_INHERIT: u64 = 0x1_0004;
 
-/// How long svctest waits for the leader to bind its socket, and for the
-/// host's ready call.
+/// How long svctest waits for the host's ready call.
 const WAIT: Duration = Duration::from_secs(10);
 
 /// An open session of the `job-leader` profile, the root of its view, and
@@ -86,8 +86,8 @@ impl JobLeader
     ///
     /// # Panics
     ///
-    /// When sessiond refuses the session, or the leader binds no socket
-    /// within [`WAIT`].
+    /// When sessiond refuses the session, or the leader binds no socket before
+    /// [`Progress`] ends the wait.
     pub(super) fn open(caps: &Caps, phase: &str) -> Self
     {
         Self::open_profile(caps, PROFILE, phase)
@@ -355,26 +355,26 @@ pub(super) fn program_create_refused(leader: &JobLeader, phase: &str)
     );
 }
 
-/// Connect to the leader's socket from the view root `root`, waiting up to
-/// [`WAIT`] for the leader to bind it: the SEND `FS_CONNECT` gives.
+/// Connect to the leader's socket from the view root `root`, waiting for the
+/// leader to bind it: the SEND `FS_CONNECT` gives.
 fn connect(root: u64, phase: &str) -> u64
 {
-    let start = Instant::now();
-    let node = loop
-    {
-        match namespace_lookup_file(root, SOCKET)
-        {
-            Ok((node, _)) => break node,
-            Err(e) =>
+    let mut last = None;
+    let node = Progress::start()
+        .until(Duration::from_millis(10), |_| {
+            match namespace_lookup_file(root, SOCKET)
             {
-                assert!(
-                    start.elapsed() < WAIT,
-                    "{phase}: the job leader bound no /{SOCKET} ({e})"
-                );
-                std::thread::sleep(Duration::from_millis(10));
+                Ok((node, _)) => Some(node),
+                Err(e) =>
+                {
+                    last = Some(e);
+                    None
+                }
             }
-        }
-    };
+        })
+        .unwrap_or_else(|why| {
+            panic!("{phase}: the job leader bound no /{SOCKET} (last lookup {last:?}): {why}")
+        });
     let reply = call(
         node,
         &IpcMessage::new(fs_labels::FS_CONNECT),

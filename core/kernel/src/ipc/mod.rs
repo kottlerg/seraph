@@ -171,6 +171,27 @@ impl WaitQueue
         unsafe { (*tcb).ipc_wait_prev }
     }
 
+    /// End the wait of the first thread on this queue, take it off, and remove its
+    /// deadline: what [`Self::end_next_wait`] comes to in the first hold of an event
+    /// that finds that thread waiting. With `None` the queue is empty or that thread's
+    /// wait is over, and nothing has changed.
+    ///
+    /// # Safety
+    /// As for [`Self::end_next_wait`].
+    #[inline]
+    pub(crate) unsafe fn end_head_wait(&mut self) -> Option<*mut ThreadControlBlock>
+    {
+        if self.is_empty()
+        {
+            return None;
+        }
+        // SAFETY: the source lock is held (contract).
+        let head = unsafe { self.head() };
+        // SAFETY: head is on this queue, whose lock is held, and no sleep-list lock is
+        // (contract).
+        unsafe { self.end_live_wait(head) }.then_some(head)
+    }
+
     /// End the wait of the first thread on this queue that waits and was there when
     /// the event of `pass` came, take it off, and remove its deadline. The threads
     /// before it whose waits are over are taken off too, at most [`PAST_PER_HOLD`] in

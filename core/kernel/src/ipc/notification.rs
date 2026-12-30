@@ -173,15 +173,8 @@ impl Delivery
             {
                 Past::Ended(waiter) =>
                 {
-                    // SAFETY: the wake that this owes the waiter keeps its TCB valid.
-                    let magic = unsafe { (*waiter).magic };
-                    debug_assert!(
-                        magic == crate::sched::thread::TCB_MAGIC,
-                        "notification send: waiter TCB magic corrupt — use-after-free?"
-                    );
-                    // SAFETY: this ended the wait of waiter, so it alone writes the
-                    // deposit.
-                    unsafe { (*waiter).wakeup_value = sig.bits.swap(0, Ordering::Relaxed) };
+                    // SAFETY: this ended the wait of waiter; sig.lock is held.
+                    unsafe { deposit(sig, waiter) };
                     return past;
                 }
                 Past::More => return past,
@@ -200,6 +193,45 @@ impl Delivery
             Past::Nobody
         }
     }
+}
+
+/// Leave `waiter` every pending bit of `sig`.
+///
+/// # Safety
+/// The caller has ended the wait of `waiter` and not woken it yet, so it alone writes
+/// the deposit. `sig.lock` is held.
+unsafe fn deposit(sig: &NotificationState, waiter: *mut ThreadControlBlock)
+{
+    // SAFETY: the wake that the caller owes the waiter keeps its TCB valid.
+    let magic = unsafe { (*waiter).magic };
+    debug_assert!(
+        magic == crate::sched::thread::TCB_MAGIC,
+        "notification send: waiter TCB magic corrupt — use-after-free?"
+    );
+    // SAFETY: as above; nobody else writes the deposit (contract).
+    unsafe { (*waiter).wakeup_value = sig.bits.swap(0, Ordering::Relaxed) };
+}
+
+/// The first hold of a send whose bits are in `sig`, when the first thread of the
+/// queue waits, as it does unless its wait has just ended otherwise: end that wait with
+/// every pending bit. With `None` it has changed nothing, and the holds of a
+/// [`Delivery`] follow, from the first on.
+///
+/// # Safety
+/// `sig.lock` is held, and no lock ordered after it.
+#[inline]
+unsafe fn deliver_to_first(sig: &mut NotificationState) -> Option<*mut ThreadControlBlock>
+{
+    if sig.bits.load(Ordering::Relaxed) == 0
+    {
+        return None;
+    }
+    // SAFETY: sig.lock is held, and no sleep-list lock.
+    let waiter = unsafe { sig.header.waiters.end_head_wait() }?;
+    sig.refresh_observer();
+    // SAFETY: this ended the wait of waiter; sig.lock is held.
+    unsafe { deposit(sig, waiter) };
+    Some(waiter)
 }
 
 /// OR `bits` into `sig`, and return whether a thread or a wait set may wait for
@@ -254,7 +286,26 @@ pub unsafe fn notification_send(
 ///
 /// # Safety
 /// As for [`pause`], with `sig.lock`.
-unsafe fn deliver(
+#[inline]
+unsafe fn deliver(sig: &mut NotificationState, saved: u64)
+-> (Option<*mut ThreadControlBlock>, u64)
+{
+    // SAFETY: sig.lock is held, and no other lock.
+    let waiter = unsafe { deliver_to_first(sig) };
+    if waiter.is_some()
+    {
+        return (waiter, saved);
+    }
+    // SAFETY: the contract is this callee's.
+    unsafe { deliver_past(sig, saved) }
+}
+
+/// [`deliver`], when the first thread of the queue does not wait, or none is there.
+///
+/// # Safety
+/// As for [`deliver`].
+#[inline(never)]
+unsafe fn deliver_past(
     sig: &mut NotificationState,
     mut saved: u64,
 ) -> (Option<*mut ThreadControlBlock>, u64)
@@ -301,16 +352,21 @@ pub unsafe fn notification_send_once(
     // SAFETY: paired with the unlock_raw below.
     let saved = unsafe { sig.header.lock.lock_raw() };
     // SAFETY: sig.lock is held, and no lock ordered after it (contract).
-    let woken = match unsafe { Delivery::new().hold(sig) }
+    let mut woken = unsafe { deliver_to_first(sig) };
+    if woken.is_none()
     {
-        Past::Ended(waiter) => Some(waiter),
-        Past::Nobody => None,
-        Past::More =>
+        // SAFETY: as above.
+        woken = match unsafe { Delivery::new().hold(sig) }
         {
-            left(sig);
-            None
-        }
-    };
+            Past::Ended(waiter) => Some(waiter),
+            Past::Nobody => None,
+            Past::More =>
+            {
+                left(sig);
+                None
+            }
+        };
+    }
     // SAFETY: `saved` is this hold's flags.
     unsafe { sig.header.lock.unlock_raw(saved) };
     woken

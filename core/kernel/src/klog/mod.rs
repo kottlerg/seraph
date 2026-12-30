@@ -389,6 +389,7 @@ pub fn complete_read(ack_seq: u64, returned_last: u64)
 /// # Safety
 /// Interrupts are disabled, and the caller holds no lock.
 #[cfg(not(test))]
+#[inline]
 pub unsafe fn signal_pending()
 {
     if signal_owed()
@@ -477,6 +478,8 @@ pub fn check_stall()
 /// # Safety
 /// Interrupts are disabled, and the caller holds no lock.
 #[cfg(not(test))]
+#[cold]
+#[inline(never)]
 unsafe fn signal_reader(owed: u8)
 {
     // SAFETY: released below. The send takes, under it, the

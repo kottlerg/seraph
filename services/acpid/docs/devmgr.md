@@ -223,10 +223,13 @@ is no hotplug slot of its boot scan, and `REFUSED` to a slot it does not leave t
 it manages, one whose grant has not come, and one it could not hold. It replies `OUT_OF_RESOURCES`
 to an add while its `CSpace` headroom is short, or past the slot's budget of adds
 ([services/devmgr/docs/hotplug.md](../../devmgr/docs/hotplug.md#acpi-hotplug) § ACPI Hotplug), which
-records nothing; acpid gives the slot's `_OST` a failure for it. A removal's reply comes once
-the drivers are withdrawn and the records removed, so the `_EJ0` acpid runs on it lets go of a card
-that nothing uses ([services/devmgr/docs/hotplug.md](../../devmgr/docs/hotplug.md#acpi-hotplug) §
-ACPI Hotplug).
+records nothing. It replies `WITHDRAWING` to an add while a driver behind the slot is still being
+withdrawn, which records nothing, and to a removal whose drivers are still being withdrawn 10 s
+after it began, which goes on without acpid. acpid gives the slot's `_OST` a failure for either
+answer, and runs no `_EJ0` for such a removal: the firmware notifies the eject request again on its
+next GPE. A removal's other reply comes once the drivers are withdrawn and the records removed, so
+the `_EJ0` acpid runs on it lets go of a card that nothing uses
+([services/devmgr/docs/hotplug.md](../../devmgr/docs/hotplug.md#acpi-hotplug) § ACPI Hotplug).
 
 ---
 

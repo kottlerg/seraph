@@ -262,6 +262,7 @@ dependencies = [
  "boot-policy",
  "boot-protocol",
  "byte-size",
+ "cap-reaper",
  "death-set",
  "devmgr-firmware",
  "driver-binding",

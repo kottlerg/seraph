@@ -9,8 +9,8 @@ use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use crate::Reap;
 use crate::queue::{ReapQueue, Room};
+use crate::{Incomplete, Reap};
 
 /// A server's reaper: the ends its threads hand over, and the thread that
 /// carries them out.
@@ -35,24 +35,49 @@ where
     /// Start the reaper's thread, named `name`, for the process's life.
     ///
     /// `finish` runs on that thread each time the last capability of an end has
-    /// ended, with what the end was of. What it returns is kept for
-    /// [`Reaper::take_done`]; `None` reports nothing. Every other end waits for
-    /// it, so it must not wait for a client.
+    /// ended, with what the end was of and whether every call succeeded: when one
+    /// failed, what was derived from its capability may be left.
+    /// What `finish` returns is kept for [`Reaper::take_done`]; `None` reports
+    /// nothing. Every other end waits for it, so it must not wait for a client.
     ///
     /// # Errors
     /// The thread cannot be started; nothing of the reaper is left.
     pub fn start(
         name: &str,
-        finish: impl FnMut(D) -> Option<R> + Send + 'static,
+        finish: impl FnMut(D, Result<(), Incomplete>) -> Option<R> + Send + 'static,
     ) -> io::Result<Arc<Self>>
     {
-        Self::start_with(name, finish, syscall::cap_revoke, syscall::cap_delete)
+        Self::start_signalled(name, finish, || ())
+    }
+
+    /// [`Reaper::start`], `reported` run on the reaper's thread after each
+    /// report is there for [`Reaper::take_done`]: for a server whose thread
+    /// sleeps until there is one, which a signal sent by `finish` could wake too
+    /// early. It must not wait for a client either.
+    ///
+    /// # Errors
+    /// As [`Reaper::start`].
+    pub fn start_signalled(
+        name: &str,
+        finish: impl FnMut(D, Result<(), Incomplete>) -> Option<R> + Send + 'static,
+        reported: impl FnMut() + Send + 'static,
+    ) -> io::Result<Arc<Self>>
+    {
+        Self::start_with(
+            name,
+            (finish, reported),
+            syscall::cap_revoke,
+            syscall::cap_delete,
+        )
     }
 
     /// [`Reaper::start`] with the capability syscalls to make.
     fn start_with(
         name: &str,
-        mut finish: impl FnMut(D) -> Option<R> + Send + 'static,
+        (mut finish, mut reported): (
+            impl FnMut(D, Result<(), Incomplete>) -> Option<R> + Send + 'static,
+            impl FnMut() + Send + 'static,
+        ),
         mut revoke: impl FnMut(u64) -> Result<(), i64> + Send + 'static,
         mut delete: impl FnMut(u64) -> Result<(), i64> + Send + 'static,
     ) -> io::Result<Arc<Self>>
@@ -64,14 +89,17 @@ where
         let shared = Arc::clone(&reaper);
         thread::Builder::new()
             .name(name.into())
-            .spawn(move || shared.run(&mut finish, &mut revoke, &mut delete))?;
+            .spawn(move || shared.run((&mut finish, &mut reported), &mut revoke, &mut delete))?;
         Ok(reaper)
     }
 
     /// The reaper's thread: give each end handed over its turn.
     fn run(
         &self,
-        finish: &mut impl FnMut(D) -> Option<R>,
+        (finish, reported): (
+            &mut impl FnMut(D, Result<(), Incomplete>) -> Option<R>,
+            &mut impl FnMut(),
+        ),
         revoke: &mut impl FnMut(u64) -> Result<(), i64>,
         delete: &mut impl FnMut(u64) -> Result<(), i64>,
     ) -> !
@@ -80,10 +108,15 @@ where
         {
             match self.next().turn(revoke, delete)
             {
-                Ok(what) =>
+                Ok((what, result)) =>
                 {
-                    let report = finish(what);
+                    let report = finish(what, result);
+                    let told = report.is_some();
                     self.lock().finished(report);
+                    if told
+                    {
+                        reported();
+                    }
                 }
                 Err(rest) =>
                 {
@@ -154,11 +187,11 @@ where
     }
 
     /// Give `end`, room for which was promised, its first turn on the calling
-    /// thread: what it was of when that finished it, `finish` not run and the
-    /// promise taken back, or `None` when a call was cut short, the rest handed
-    /// over. For an end whose capabilities a client rarely derived much from,
+    /// thread: what `finish` would be given when that finished it, `finish` not
+    /// run and the promise taken back, or `None` when a call was cut short, the
+    /// rest handed over. For an end whose capabilities a client rarely derived much from,
     /// it ends them before the caller goes on, for one bounded call.
-    pub fn begin(&self, end: Reap<D, N>) -> Option<D>
+    pub fn begin(&self, end: Reap<D, N>) -> Option<(D, Result<(), Incomplete>)>
     {
         self.begin_with(end, &mut syscall::cap_revoke, &mut syscall::cap_delete)
     }
@@ -169,14 +202,14 @@ where
         end: Reap<D, N>,
         revoke: &mut impl FnMut(u64) -> Result<(), i64>,
         delete: &mut impl FnMut(u64) -> Result<(), i64>,
-    ) -> Option<D>
+    ) -> Option<(D, Result<(), Incomplete>)>
     {
         match end.turn(revoke, delete)
         {
-            Ok(what) =>
+            Ok(done) =>
             {
                 self.withdraw();
-                Some(what)
+                Some(done)
             }
             Err(rest) =>
             {
@@ -202,30 +235,35 @@ mod tests
     use crate::End;
     use crate::reap::tests::Trees;
     use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     // Defect caught: a hand-over that wakes nobody, an unfinished end left
     // behind when the queue is otherwise empty, a `finish` run before the last
-    // capability is gone, or a report given for an end that has none.
+    // capability is gone, a report given for an end that has none, or a signal
+    // sent before its report can be taken, which leaves its server asleep.
     #[test]
     fn the_thread_carries_every_end_on_until_it_is_finished()
     {
         let trees = Arc::new(Mutex::new(Trees::new(3, &[(1, 100), (2, 10), (3, 0)])));
         let (told, finished) = mpsc::channel();
+        let (signal, signalled) = mpsc::channel();
         let (at_finish, at_revoke, at_delete) =
             (Arc::clone(&trees), Arc::clone(&trees), Arc::clone(&trees));
         let reaper = Reaper::start_with(
             "reap-test",
-            move |slot: u64| {
-                let gone = at_finish
-                    .lock()
-                    .unwrap()
-                    .slots
-                    .iter()
-                    .all(|(s, _)| *s != slot);
-                told.send((slot, gone)).unwrap();
-                (slot != 2).then_some(slot)
-            },
+            (
+                move |slot: u64, _| {
+                    let gone = at_finish
+                        .lock()
+                        .unwrap()
+                        .slots
+                        .iter()
+                        .all(|(s, _)| *s != slot);
+                    told.send((slot, gone)).unwrap();
+                    (slot != 2).then_some(slot)
+                },
+                move || signal.send(()).unwrap(),
+            ),
             move |slot| at_revoke.lock().unwrap().revoke(slot),
             move |slot| {
                 at_delete.lock().unwrap().delete(slot);
@@ -243,17 +281,13 @@ mod tests
             .collect();
         ended.sort_unstable();
         assert_eq!(ended, [(1, true), (2, true), (3, true)]);
-        let mut reports = Vec::new();
-        let deadline = Instant::now() + Duration::from_mins(1);
-        while reports.len() < 2
-        {
-            assert!(Instant::now() < deadline, "reported only {reports:?}");
-            match reaper.take_done()
-            {
-                Some(slot) => reports.push(slot),
-                None => thread::yield_now(),
-            }
-        }
+        // Each signal finds its report.
+        let mut reports: Vec<_> = (0..2)
+            .map(|_| {
+                signalled.recv_timeout(Duration::from_mins(1)).unwrap();
+                reaper.take_done().unwrap()
+            })
+            .collect();
         reports.sort_unstable();
         assert_eq!(reports, [1, 3]);
         assert_eq!(reaper.take_done(), None);
@@ -281,7 +315,7 @@ mod tests
                 },
             )
         };
-        assert_eq!(begin(1), Some(1));
+        assert_eq!(begin(1), Some((1, Ok(()))));
         assert_eq!(reaper.lock().promised(), 0);
         assert_eq!(begin(2), None);
         assert_eq!(reaper.lock().promised(), 1);

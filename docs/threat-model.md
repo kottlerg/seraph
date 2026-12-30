@@ -931,12 +931,24 @@ service executes as built, since procmgr verified it.
   four of either, so what it costs the server is bounded for a binding and grows with the size of
   the region for a mapping. Only a holder of device authority has such a capability to send, a
   driver or a service that starts one, so no ordinary client can.
-- A service that revokes its own capability in a thread that serves clients, and repeats the call
-  there until the revoke has ended (`cap_revoke_all`), pays before it serves again for every
-  capability its client derived below it. The kernel bounds one call, at 256 capabilities, so a
-  service can serve between two calls; until its code does, a client that derives many capabilities
-  holds it from its other clients for the time their free takes
-  ([#2749](https://github.com/kottlerg/seraph/issues/2749)).
+- A client that derives many capabilities below the one a service gave it delays the end of its own
+  use of the service, and one bounded part of the service's work for others. The kernel bounds one
+  call of the revoke, at 256 capabilities, and a reaper thread of the service's carries on what it
+  leaves ([shared/cap-reaper](../shared/cap-reaper/README.md)), one call for one client's capability
+  between two of another's. In four places a thread that serves clients still repeats the call to
+  its end ([#2749](https://github.com/kottlerg/seraph/issues/2749)). procmgr's does so below the
+  capability of a thread a debugger attached to, holding its process table when it drops an exited
+  thread or a process declares itself undebuggable, and without the table when it takes back a
+  process whose create it refused. vfsd's does so when a filesystem driver did not answer a request
+  that carried a capability, and any service's that writes a file does so below the page it lent the
+  filesystem driver. What waits for the end is what the client had: its memory and its place in the
+  service's tables. Where it was a driver, it is its device too, which devmgr neither gives to a
+  driver nor resets before, and with it, for at most 10 s each, a system sleep and the eject of that
+  device's card, which devmgr then refuses ([devmgr's
+  responsibilities.md](../services/devmgr/docs/responsibilities.md#withdrawal) § Withdrawal). A
+  client that asks for a driver of the class meanwhile, and would find none, is answered late, by at
+  most the same 10 s, and the reaper's CPU time is the service's. Such a driver can make a sleep
+  fail for as long as the end of its copies takes.
 - While any program's revoke has not ended, every derive in the system first takes two capabilities
   out of that revoke's tree, which costs it about 1,500 instructions more. A program can leave a
   revoke unfinished on purpose. It costs others only as many derives as half the capabilities it
@@ -1289,8 +1301,8 @@ describes the remapping units truly.
 - When a DMA-capable driver dies or is withdrawn, its frames return to the pool only after the
   device is blocked in the IOMMU, or its bus mastering is off, its BARs revoked and its reset
   confirmed; otherwise they stay quarantined for the boot
-  ([device-management.md](device-management.md) § DMA-Safe Teardown; `withdraw_device` in
-  `services/devmgr/src/bind.rs`).
+  ([device-management.md](device-management.md) § DMA-Safe Teardown; `firmware::withdrawal` in
+  `services/devmgr/firmware/src/withdrawal.rs`).
 - devmgr holds the frames of every standing DMA mapping by a read-only mapping in an address space
   of its own that no thread runs in, which a lender's revoke does not withdraw: memmgr keeps the
   frames out of its pool, and the kernel refuses a retype over them, until the device can no longer

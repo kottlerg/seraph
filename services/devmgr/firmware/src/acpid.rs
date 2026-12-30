@@ -387,10 +387,10 @@ pub fn config_access(
     }
     match (op, state)
     {
-        (ConfigOp::Read, Some(RecordState::Unbound | RecordState::Bound)) =>
-        {
-            Ok(ConfigAccess::Access)
-        }
+        (
+            ConfigOp::Read,
+            Some(RecordState::Unbound | RecordState::Bound | RecordState::Leaving),
+        ) => Ok(ConfigAccess::Access),
         (ConfigOp::Read, None | Some(RecordState::Removed)) => Ok(ConfigAccess::AllOnes),
         (ConfigOp::Write, Some(RecordState::Unbound)) if offset >= CONFIG_WRITE_FLOOR =>
         {
@@ -1476,8 +1476,10 @@ mod tests
         use ConfigAccess::{Access, AllOnes};
         use ConfigError::{Invalid, Refused};
         use ConfigOp::{Read, Write};
-        use RecordState::{Bound, Removed, Unbound};
+        use RecordState::{Bound, Leaving, Removed, Unbound};
         assert_eq!(config_access(Read, 0, 4, Some(Bound)), Ok(Access));
+        assert_eq!(config_access(Read, 0, 4, Some(Leaving)), Ok(Access));
+        assert_eq!(config_access(Write, 0x40, 4, Some(Leaving)), Err(Refused));
         assert_eq!(config_access(Read, 0x3E, 2, Some(Unbound)), Ok(Access));
         assert_eq!(config_access(Read, 0, 2, None), Ok(AllOnes));
         assert_eq!(config_access(Read, 0, 1, Some(Removed)), Ok(AllOnes));

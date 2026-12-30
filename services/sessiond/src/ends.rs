@@ -31,7 +31,7 @@ impl Ends
     /// The thread cannot be started.
     pub fn start() -> io::Result<Self>
     {
-        Reaper::start("reaper", |()| None).map(Self)
+        Reaper::start("reaper", |(), _| None).map(Self)
     }
 
     /// The capability `create` makes, others being to derive from it, once room

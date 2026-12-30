@@ -43,7 +43,7 @@ const CLIENTS_RIGHTS: u64 = syscall::RIGHTS_EP_SEND_GRANT | syscall::RIGHTS_EP_I
 /// The thread cannot be started.
 pub fn start_reaper() -> io::Result<Arc<Reaper>>
 {
-    Reaper::start("vfsd-reaper", |keeps: Keeps| {
+    Reaper::start("vfsd-reaper", |keeps: Keeps, _| {
         if let Some(run) = keeps
         {
             sessions::let_go(run, std::os::seraph::current_ipc_buf());

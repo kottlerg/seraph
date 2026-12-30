@@ -17,6 +17,8 @@ byte-size = { path = "../../shared/byte-size" }
 boot-policy = { path = "../../shared/boot-policy" }
 # The driver death queues and the control thread's wait set (`DeathSet`).
 death-set = { path = "../../shared/death-set" }
+# The thread that ends the capabilities drivers derive from.
+cap-reaper = { path = "../../shared/cap-reaper" }
 # Driver declarations, decoded from each candidate driver's note, and the
 # resource list a bound driver is delivered.
 driver-binding = { path = "../../shared/driver-binding" }

@@ -3900,10 +3900,6 @@ call's extension.
 Put the machine to sleep, ACPI S3 on x86-64 and SBI System Suspend on riscv64
 ([power-management.md](../../../docs/power-management.md) § The Sleep Entry).
 
-**Implementation status.** Complete on riscv64. On x86-64 the call makes every check below, stops
-the other CPUs for the last one, and then returns `NotSupported` in place of the sleep: it has no
-resume path yet ([#1934](https://github.com/kottlerg/seraph/issues/1934)).
-
 **Arguments:**
 
 | # | Name | Description |
@@ -3943,7 +3939,11 @@ The checks are made in this order, and the first that fails gives the error:
    hold of the routing lock: check 5 again, and no binding of a line owes an acknowledgement, else
    `Interrupted`. A binding owes one from its creation and from each delivery until its
    `SYS_IRQ_ACK`. A message-signaled target owes nothing.
-9. The platform takes the entry, else `NotSupported`.
+9. On x86-64 the boot CPU's local APIC holds no device interrupt it accepted and did not serve,
+   else `Interrupted`.
+10. The platform takes the entry, else `NotSupported`. On x86-64 that is a machine still running one
+    second after the write, as for a sleep type that names no state it can enter. The type is the
+    caller's to get right: one that names S5 powers the machine off.
 
 A call that any of these refuses leaves the machine as it was: every CPU runs, and no line changed.
 `Interrupted` means that something wants the machine awake, or that a CPU was too busy to stop, so

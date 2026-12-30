@@ -167,6 +167,7 @@ Tracked by [#636](https://github.com/kottlerg/seraph/issues/636).
 | `backtrace_scan` `MAX_HITS` | `core/kernel/src/main.rs` | 24 | diagnostic output cap | none | correct as is | None |
 | `AP_ONLINE_BUDGET_US` | `core/kernel/src/ap_start.rs` | 10 s per start of an AP, then fatal naming the CPU | tuning (bounds no capacity) | none | correct as is | None |
 | `STOP_BUDGET_US` | `core/kernel/src/cpu_stop.rs` | 10 s for a CPU to reach its idle loop after a stop request, then the request is withdrawn; 10 s more for one that committed to halt, then fatal naming the CPU | tuning (bounds no capacity) | none | correct as is | None |
+| `ENTRY_BUDGET_US` | `core/kernel/src/arch/x86_64/sleep.rs` | 1 s for the machine to go to sleep after the write of `SLP_EN`, every CPU stopped or waiting meanwhile, then the sleep is refused with `NotSupported` | tuning (bounds no capacity; an estimate, not a measurement) | none | correct as is | None |
 | `timer::init(1_000)` tick period | `core/kernel/src/main.rs` | 1000 us | tuning (bounds no capacity) | none | correct as is | None |
 | `FramebufferWriter` geometry fields | `core/kernel/src/framebuffer.rs` | `u32` | ABI width (boot-protocol `FramebufferInfo`) | embedded | correct as is | None |
 | `platform::ValidatedApertures` | `core/kernel/src/platform.rs` | none: a filtered view of `BootInfo`'s aperture list | provable unreachability (nothing is copied) | none | correct as is | None |

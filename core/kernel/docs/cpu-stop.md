@@ -12,10 +12,8 @@ is `core/kernel/src/cpu_stop.rs` (the protocol),
 ## Implementation Status
 
 The stop and the restart are implemented. Their callers are the sleep entry (§ The Boot CPU's Wake)
-and the test entry of a kernel built with debug assertions (§ The test entry). The sleep is complete
-on riscv64. On x86-64 it runs to the write that would enter the sleep, which is refused in its
-place, and everything before it is undone. Design intent; not yet implemented: that write and the
-boot CPU's wake on x86-64, [#1934](https://github.com/kottlerg/seraph/issues/1934).
+and the test entry of a kernel built with debug assertions (§ The test entry). The sleep and the
+boot CPU's wake are implemented on both architectures.
 
 ---
 
@@ -196,7 +194,8 @@ same but for these:
 
 | The boot CPU at boot | At its wake | Difference |
 |---|---|---|
-| Phases 1 and 5 fill the static GDT and TSS (`gdt::load_boot_segments`, `gdt::init`), with the interrupt stacks of the kernel image | `gdt::init_ap`, which fills the per-CPU slab's entry | x86-64 only. `invalidate_all_iopbs` takes the boot CPU's TSS to be the static one, so the wake has to keep to it: part of [#1934](https://github.com/kottlerg/seraph/issues/1934) |
+| Phases 1 and 5 fill the static GDT and TSS (`gdt::load_boot_segments`, `gdt::init`), with the interrupt stacks of the kernel image | `gdt::init_ap`, which for the boot CPU fills the same static GDT and TSS with the same interrupt stacks | x86-64 only. `invalidate_all_iopbs` takes the boot CPU's TSS to be the static one |
+| The bits the kernel sets and clears in the `CR4` the firmware left | The startup page loads `CR4` with the paging bits alone, then the same bits are set | x86-64 only. At a wake the firmware's `CR4` is its own again, its paging depth included, so the page takes nothing from it |
 | `verify_baseline` sets `CR0.WP` and checks the CPU's features; `enable_nx` sets `EFER.NXE` | The startup page sets both bits | x86-64 only. The features are the boot's |
 | `select_mitigations`, then `apply_mitigations_this_cpu` | `apply_mitigations_this_cpu` | The selection is kept |
 | The handoff stack, its floor and, with shadow stacks on, its shadow stack (`prepare_boot_cpu`) | The idle stack, its floor and its shadow stack (`prepare_ap`) | The boot CPU runs its idle thread at a sleep, so the stack's content is dead, as an application processor's is |

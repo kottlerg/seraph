@@ -1851,11 +1851,10 @@ configuration role ([signing.md](signing.md)).
 
 ## System Sleep
 
-Implementation status: in part. No service asks for a sleep today. The kernel's entry is complete on
-riscv64. On x86-64 it refuses with `NotSupported` where the machine would go to sleep, since no
-resume path exists (`core/kernel/src/system_sleep.rs`). [power-management.md](power-management.md)
-is authoritative for this boundary; this section summarizes what it defends. The work left is Issues
-[#1934](https://github.com/kottlerg/seraph/issues/1934) (the resume path of x86-64),
+Implementation status: in part. No service asks for a sleep today. The kernel's entry and its resume
+path are complete on both architectures (`core/kernel/src/system_sleep.rs`).
+[power-management.md](power-management.md) is authoritative for this boundary; this section
+summarizes what it defends. The work left is Issues
 [#1938](https://github.com/kottlerg/seraph/issues/1938) (the `block` driver, the one driver devmgr
 keeps that does not suspend yet) and
 [#1941](https://github.com/kottlerg/seraph/issues/1941) (the request).

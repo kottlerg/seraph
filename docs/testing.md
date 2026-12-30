@@ -653,13 +653,13 @@ for the x86_64 debug `ktest` cell's boot of its idle-wait selection
 CI's ktest boots, the `ktest` cells' own boot and the burn-in's ktest boots, run at the fixed 4
 CPUs on the fixed device set ([Coverage tiers](#coverage-tiers)), where no test's skip condition
 holds: every CPU minimum in ktest is 4 or less, and the launch hands ktest every device and
-capability a test gates on. On riscv64 they pass `--suspend`, since a machine there offers a sleep
-only when launched so, and `integration::system_sleep_wakes` sleeps. Each carries
-`--fail-also ' SKIP '`, so a test that logs its SKIP line
-([core/ktest/README.md](../core/ktest/README.md)) fails the boot, as does a test whose CPU minimum
-is above 4. The `bench` cell's boots carry no such check: its one-CPU boots skip what needs more
-CPUs, a functional ktest boot runs every benchmark at 4 CPUs, and `bench-check` judges the cell's
-counts ([Benchmarks](#benchmarks-bench-cell)). A local boot at fewer CPUs keeps its skips.
+capability a test gates on. They pass `--suspend`, since a machine offers a sleep only when launched
+so, and `integration::system_sleep_wakes` sleeps. Each carries `--fail-also ' SKIP '`, so a test
+that logs its SKIP line ([core/ktest/README.md](../core/ktest/README.md)) fails the boot, as does a
+test whose CPU minimum is above 4. The `bench` cell's boots carry no such check: its one-CPU boots
+skip what needs more CPUs, a functional ktest boot runs every benchmark at 4 CPUs, and
+`bench-check` judges the cell's counts ([Benchmarks](#benchmarks-bench-cell)). A local boot at
+fewer CPUs keeps its skips.
 
 ### Interactive input (`terminal` case)
 
@@ -2335,7 +2335,7 @@ registry runs it on (its `md-test-cells` rule).
 |---|---|---|---|---|---|
 | `svctest` | Canonical | x86_64, riscv64; debug, release | the main set with the test devices (`--test-devices`); svctest staged with its fixtures (`crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `initflood`, `memhog`, `reserve-creator`, `stopsrc`), crashd's test recipe, oomd's test recipe and logdisk's test recipe; in release, QEMU std VGA with no window (`--display framebuffer`), failing on `framebuffer case skipped` | none | the services harness: the main set's drivers and the test devices, in release the framebuffer driver and the framebuffer cases of svctest's drivers and `logd_sinks` phases (Framebuffer cell below), in debug the boot with no display, DMA confinement and MSI delivery, the filesystem, the restart, out-of-memory, and stop-source paths its fixtures drive, the crash reports of its boot ([Crash reports](#crash-reports)), and the console's whole lines ([Console whole lines](#console-whole-lines)) |
 | `usertest` | Canonical | x86_64, riscv64; debug, release | the main set; usertest staged; vfsd at debug (`mkdisk --log-levels`) | `terminal`, `pstore-logd`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `vmgenid` (x86_64), `storage-roles`, `blk-stall`, `launch-stall`, `shutdown` | the programs surface, a boot with no crash report ([Crash reports](#crash-reports)), the delivery of log levels ([Log levels](#log-levels-usertest-cell)), and what each case covers (Gating) |
-| `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob; on riscv64 with `--suspend`, and debug with `--idle-wait on`; and on x86_64 debug a second boot of the same image under KVM and a third, of a focused ktest with `--idle-wait on` | `kaslr`, `pstore`, `varstore`, `zicfiss` (riscv64) | the kernel tests, on riscv64 on the kernel's shadow stacks and, in the case, a changed return address and the kernel without them ([Zicfiss shadow stacks](#zicfiss-shadow-stacks-zicfiss-case)), the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, the persistent-store region across a warm reset ([Persistent store](#persistent-store-pstore-case)), the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)), and on x86_64 debug the kernel on the runner's own CPU ([KVM boot](#kvm-boot-ktest-cell)) |
+| `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob, with `--suspend`; on riscv64 debug with `--idle-wait on`; and on x86_64 debug a second boot of the same image under KVM and a third, of a focused ktest with `--idle-wait on` | `kaslr`, `pstore`, `varstore`, `zicfiss` (riscv64) | the kernel tests, on riscv64 on the kernel's shadow stacks and, in the case, a changed return address and the kernel without them ([Zicfiss shadow stacks](#zicfiss-shadow-stacks-zicfiss-case)), the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, the persistent-store region across a warm reset ([Persistent store](#persistent-store-pstore-case)), the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)), and on x86_64 debug the kernel on the runner's own CPU ([KVM boot](#kvm-boot-ktest-cell)) |
 | `bench` | Canonical | x86_64, riscv64; release | the bench-only ktest bundle, then the init image with ubench staged and a framebuffer, each under icount (`--icount`), at 1 CPU (three runs) and 4 CPUs (one) | none | each kernel and userspace benchmark's instruction count against its baseline ([Benchmarks](#benchmarks-bench-cell)), and ktest's Tier I counts, judged at 1 CPU ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--srcicountrs)) |
 | boundary | Local and release host runs | x86_64, riscv64; debug, and release at release runs | the ktest bundle at 16 and at 128 CPUs | none | the CPU-count surface in the crates the ktest bundle builds (Boundary surface below) |
 | userspace-boundary | Local and release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, with the test devices, usertest staged as Gating stages it, or the launch of the cell that runs the changed code, each at riscv64 16 harts and at x86_64 16 and 128 vCPUs on the architectures its cell boots (the TPM cell's on x86_64 alone) | none | the CPU-count surface in the code the userspace images run (Userspace boundary boots below) |
@@ -2689,16 +2689,16 @@ cargo xtask run --arch riscv64 --cpus 128 --suspend --runs 1 --timeout 1020
 cargo xtask clean
 cargo xtask build
 cargo xtask mkdisk --harness ktest
-cargo xtask run --arch x86_64 --cpus 16 --runs 1 --timeout 180 \
+cargo xtask run --arch x86_64 --cpus 16 --suspend --runs 1 --timeout 180 \
     --save-logs $T
-cargo xtask run --arch x86_64 --cpus 128 --runs 1 --timeout 600 \
+cargo xtask run --arch x86_64 --cpus 128 --suspend --runs 1 --timeout 600 \
     --save-logs $T
 
 # Release-profile boundary boots, x86_64 (release host runs only, as above):
 cargo xtask build --release
 cargo xtask mkdisk --harness ktest
-cargo xtask run --arch x86_64 --cpus 16 --runs 1 --timeout 180
-cargo xtask run --arch x86_64 --cpus 128 --runs 1 --timeout 600
+cargo xtask run --arch x86_64 --cpus 16 --suspend --runs 1 --timeout 180
+cargo xtask run --arch x86_64 --cpus 128 --suspend --runs 1 --timeout 600
 
 # Timing report (report only; see below):
 B=xtask/baselines/ktest-timing

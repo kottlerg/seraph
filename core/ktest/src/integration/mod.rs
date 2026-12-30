@@ -454,10 +454,7 @@ pub fn run_all(ctx: &TestContext)
         cpu_stop_restart::refusals(ctx)
     );
     // Before the cells below, which then run on a machine that slept.
-    if !crate::arch::sleep::ENTRY_REFUSES
-    {
-        run_integration_test!("integration::system_sleep_wakes", system_sleep::wakes(ctx));
-    }
+    run_integration_test!("integration::system_sleep_wakes", system_sleep::wakes(ctx));
     run_integration_test!(
         "integration::system_sleep_rival_callers",
         system_sleep::rival_callers(ctx)

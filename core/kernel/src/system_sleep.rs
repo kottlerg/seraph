@@ -391,7 +391,8 @@ mod live
 
     /// The first step of a wake, before anything reads the clock: the clock goes on
     /// from its value before the sleep, and the serial console works again, so that
-    /// a failure from here on can print. The framebuffer console is off for good.
+    /// a failure from here on can print. The framebuffer console is off for good, and
+    /// the firmware has no address to resume at any more.
     ///
     /// # Safety
     /// The boot CPU, in `kernel_entry_ap` once its per-CPU pointer is installed, with
@@ -402,6 +403,8 @@ mod live
         // SAFETY: the console was initialised at boot, no other CPU runs, and the
         // boot CPU slept from its idle loop, where it writes no line.
         unsafe { crate::console::resume() };
+        // SAFETY: the boot CPU, back from the sleep `enter` entered.
+        unsafe { arch::sleep::woke() };
     }
 
     /// The interrupt controllers, before the timer's start enables interrupts: as
@@ -435,6 +438,7 @@ mod live
         {
             restart_ap(cpu);
         }
+        crate::kprintln!(info: "sleep: the machine woke, cpus={count}");
         finish(Ok(()));
     }
 }

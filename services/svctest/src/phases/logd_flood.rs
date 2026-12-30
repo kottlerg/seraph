@@ -282,6 +282,10 @@ impl Window
         {
             Ok(FlushAnswer::Flushed { token }) => Ok((token, None)),
             Ok(FlushAnswer::Pending { token, retry_ms }) => Ok((token, Some(retry_ms))),
+            Ok(FlushAnswer::Gone) =>
+            {
+                Err("logd_flood: logd ended while the phase ran: its token is gone".to_string())
+            }
             Err(fault) => Err(format!("logd_flood: LOG_FLUSH: {fault}")),
         }
     }

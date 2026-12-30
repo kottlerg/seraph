@@ -11,7 +11,9 @@
 //! back with [`parse`], which yields one [`Block`] per begin marker, and
 //! [`Block::check`] tells whether a block holds every field its kind requires.
 //! [`BlockLines`] is how crashd sends a block within its report's bound,
-//! keeping the lines the log did not take to send after it.
+//! keeping its lines to send after it those the log did not take, or every
+//! line when the log instance that took them has ended, which
+//! [`deliver::deliver`] tells and does.
 //! [`walk::scan`] is the stack walk crashd runs for the block's frames.
 //!
 //! `no_std` with `alloc`: the parser builds owned blocks, and [`BlockLines`]
@@ -21,6 +23,7 @@
 
 extern crate alloc;
 
+pub mod deliver;
 mod parse;
 pub mod walk;
 
@@ -55,8 +58,8 @@ pub const MAX_FRAMES: usize = 32;
 /// report carries (`badge`, `arch`, `thread`, `status`), the most a fault
 /// carries (`vm`'s four), `ip`, the image's two, one register line per
 /// word of the larger register file, `code`, `walk` and [`MAX_FRAMES`]
-/// frames. logd keeps this many entries of a crash report's slot whatever its
-/// per-slot bound, so a block is read whole from its history
+/// frames. logd's per-slot bound is this many entries or more, so a block is
+/// read whole from its history
 /// (services/logd/docs/ipc-interface.md § History).
 pub const MAX_LINES: usize = 2 + 4 + 4 + 1 + 2 + MAX_REGISTERS + 1 + 1 + MAX_FRAMES;
 
@@ -69,6 +72,52 @@ else
 {
     RISCV64_REGISTERS.len()
 };
+
+/// Whether `key` is a field's and `value` has the form the format gives it: a
+/// decimal, a name, a range, bytes or, for every other key, a hexadecimal word,
+/// each as [`Report::emit`] writes it. A name of the right form may be one the
+/// reader does not know.
+#[must_use]
+pub fn is_field(key: &str, value: &str) -> bool
+{
+    let hexadecimal = |text: &str| text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let word = |text: &str| {
+        text.strip_prefix("0x")
+            .is_some_and(|digits| digits.len() == 16 && hexadecimal(digits))
+    };
+    match key
+    {
+        "badge" => value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<u64>().is_ok(),
+        "arch" | "thread" | "status" | "kind" | "access" | "exception" | "walk" =>
+        {
+            !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'_' | b'-'))
+        }
+        "text" => value
+            .split_once('-')
+            .is_some_and(|(start, end)| word(start) && word(end)),
+        "code" => !value.is_empty() && value.len().is_multiple_of(2) && hexadecimal(value),
+        _ => is_word_key(key) && word(value),
+    }
+}
+
+/// Whether `key` is the key of a field whose value is a hexadecimal word.
+fn is_word_key(key: &str) -> bool
+{
+    if let Some(name) = key.strip_prefix("reg.")
+    {
+        return [Arch::X86_64, Arch::Riscv64]
+            .iter()
+            .any(|arch| arch.register_names().contains(&name));
+    }
+    if let Some(index) = key.strip_prefix("frame.")
+    {
+        return (0..MAX_FRAMES).any(|n| n.to_string() == index);
+    }
+    matches!(key, "addr" | "pager_reason" | "aux" | "ip" | "load_bias")
+}
 
 /// The architecture of the faulting process, which names its registers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -526,6 +575,21 @@ impl BlockLines
         let taken_now = owed.iter().take_while(|line| send(line)).count();
         self.taken = self.taken.saturating_add(taken_now);
         self.owed().is_empty()
+    }
+
+    /// Owe every line again, from the begin marker on: the log that took
+    /// some may have lost them. A reader joins the copies ([`parse`]).
+    pub fn restart(&mut self)
+    {
+        self.taken = 0;
+    }
+
+    /// How many lines the log has taken since the block, or the last
+    /// [`Self::restart`], began.
+    #[must_use]
+    pub fn taken(&self) -> usize
+    {
+        self.taken
     }
 
     /// The lines the log has not taken, in order: from the first line it

@@ -17,7 +17,7 @@ journal the sinks write from, the serial and framebuffer outputs as two sinks wi
 writer thread each, the hold window and its `WINDOW_FULL` refusal, the serial sink's `hold` pace
 (its writes of an entry as plain chunks and then a zero-length `SERIAL_WRITE_SENT` barrier, its
 cursor moving once the entry is sent) and the framebuffer's `skip` pace, the drop lines,
-`LOG_FLUSH` over the `hold` sinks' cursors, whose token is the next `seq`, the record's slot
+`LOG_FLUSH` over the `hold` sinks' cursors, whose token names the instance, the record's slot
 serial, name generation and `live` and `relayed` origins, the reads, subscriptions and sink
 control of § Queries, follow and control, and the `logd.query`, `logd.follow` and `logd.control`
 names ([ipc-interface.md](ipc-interface.md) § Levels, § Output sinks, § Hold window, § Flush
@@ -201,22 +201,22 @@ each in its format, and writes it to its output.
 - A `hold` sink is stalled while it is unserved (no driver resolved), or while its writer's current
   write is older than `SINK_STALL_MS`; a stalled sink counts toward no window, so a stopped driver
   holds no sender.
-- Past the history's byte bound ([ipc-interface.md](ipc-interface.md) § History), the history
-  evicts an entry a `hold` sink shows and has not written only when no other is left. The per-slot
-  bound drops a slot's own oldest entry no `hold` sink shows and has not written, else its oldest,
-  so a sender's lines below every `hold` sink's level, which no window paces, do not push out its
-  own lines a sink has still to write; the kernel's slot and logd's own, which no window paces at
-  all, keep the entries a `hold` sink shows and has not written. A crash report's slot keeps at
-  least `crash_report::MAX_LINES` entries, so the crash block in it is held whole
+- Past the history's byte bound ([ipc-interface.md](ipc-interface.md) § History), the history evicts
+  an entry a `hold` sink shows and has not written only when no other is left. The per-slot bound
+  drops a slot's own oldest entry no `hold` sink shows and has not written, else its oldest, so a
+  sender's lines below every `hold` sink's level, which no window paces, do not push out its own
+  lines a sink has still to write; the kernel's slot and logd's own, which no window paces at all,
+  keep the entries a `hold` sink shows and has not written. The per-slot bound is at least
+  `crash_report::MAX_LINES` entries, so a crash block is held whole in any slot
   ([ipc-interface.md](ipc-interface.md) § History). A full set of retired slots drops one with its
   entries, those a `hold` sink still owes counted as dropped; it takes a slot with none owed first,
-  among the slots of the owner that holds the most of them
-  ([ipc-interface.md](ipc-interface.md) § Retired slots).
+  among the slots of the owner that holds the most of them ([ipc-interface.md](ipc-interface.md) §
+  Retired slots).
 - A `skip` sink holds no sender and keeps no entry: what the history evicts before it is read is
   counted as dropped.
-- A crash-report block reaches the history whole and in order, except a line crashd sends after
-  the decline that logd does not take within that call's bound: crashd's log library counts one
-  logd refused, and not one whose call logd left unanswered, which may have reached the history
+- A crash-report block reaches the history of a logd instance whole and in order, except a line that
+  instance does not take within crashd's bounds, which crashd counts on a line of its own; when the
+  instance ends before the block's delivery does, crashd sends the whole block again to the next
   ([crashd block format](../../crashd/docs/block-format.md#delivery) § Delivery). A `hold` sink that
   shows notice writes every line of the block the history took unless it stalls, and a `skip` sink
   writes the lines the history still holds when its cursor reaches them; each counts a line it lost

@@ -315,8 +315,11 @@ unsafe fn prevalidate_sender_caps(cs: *mut CSpace, handles: &[u64]) -> Result<bo
 /// End, in the caller's thread, the receives made through the Receive
 /// capabilities among the `handles` its call is about to send
 /// ([`interrupt_receives`](crate::ipc::endpoint::interrupt_receives)), so that
-/// their transfer, which the receiving server's thread may run, ends none:
-/// the client pays for the threads it kept waiting, and the server for none.
+/// their transfer, which the receiving server's thread may run, ends none: the
+/// server pays for none of the threads the client kept waiting. No call is given
+/// to one of those receives once this returns. It wakes one batch of their
+/// threads, whatever the number of capabilities, and leaves the rest to the
+/// reaper.
 ///
 /// Every capability is barred before the first drain, so a call refused here
 /// has interrupted no thread. The bar stays for the whole drain: a sibling's
@@ -366,19 +369,26 @@ unsafe fn end_carried_receives(cspace: *mut CSpace, handles: &[u64]) -> Result<(
             }
         }
     }
-    for (&handle, pin) in handles.iter().zip(&barred)
+    let mut wakes = crate::ipc::DRAIN_BATCH_WAITERS;
+    for (&handle, pin) in handles.iter().zip(&mut barred)
     {
-        let Some(obj) = pin.as_ref().and_then(|pin| pin.object)
+        let Some(pin) = pin
         else
         {
             continue;
         };
-        // SAFETY: the pin keeps the endpoint live, whose wrapper holds its
-        // header first; its state is set at creation and never changes.
-        let ep = unsafe { (*obj.as_ptr().cast::<crate::cap::object::EndpointObject>()).state };
-        // SAFETY: ep is the pinned endpoint's state; syscall context with no
-        // lock held (contract).
-        unsafe { crate::ipc::endpoint::interrupt_receives(ep) };
+        let Some(endpoint) = pin.object
+        else
+        {
+            continue;
+        };
+        // SAFETY: the pin holds a reference on the endpoint; syscall context with
+        // no lock held (contract).
+        if unsafe { crate::ipc::endpoint::interrupt_receives(endpoint, &mut wakes) }
+        {
+            // The reaper has the pin's reference.
+            pin.object = None;
+        }
         cs.with_header(handle, SlotHeader::end_use);
     }
     Ok(())

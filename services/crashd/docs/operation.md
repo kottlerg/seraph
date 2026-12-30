@@ -68,11 +68,13 @@ Authority). crashd:
    report's `SEND` on the process's log source
    ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md) § Label 63: `CRASH_REPORTER`),
    under the report's bound;
-4. logs the block ([block-format.md](block-format.md)) on that `SEND`, so logd keeps it in the crash
-   report's slot under the process's origin, stopping at the first line logd does not take within
-   the report's bound ([Bounds](#bounds)), which includes a line logd refuses because the process
-   has ended meanwhile, by another thread's exit; the lines from that one on follow the decline
-   (step 9). Without the `SEND` the lines go on crashd's own log cap;
+4. takes a token of logd's flush barrier, a mark of the logd instance that serves
+   (`ipc::log_flush::mark`), then logs the block ([block-format.md](block-format.md)) on that
+   `SEND`, so logd keeps it in the crash report's slot under the process's origin, stopping at the
+   first line logd does not take within the report's bound ([Bounds](#bounds)), which includes a
+   line logd refuses because the process has ended meanwhile, by another thread's exit; the lines
+   from that one on follow the decline (step 9). Without the `SEND` the lines go on crashd's own log
+   cap;
 5. when its policy names the process ([Core Dump](#core-dump)), asks logd for the owner of the
    crash report's origin on the `SEND` (`CRASH_ORIGIN`), which names the core
    ([core-format.md](core-format.md) § Directory), writes the core, and logs the dump's line;
@@ -88,26 +90,29 @@ Authority). crashd:
    asked every 2 ms, `TEARDOWN_POLL`), for at most 1 s (`TEARDOWN_BOUND`), before it logs anything
    more. procmgr unlists a process only once it has stopped its threads, so once the process is
    unlisted none of them runs;
-9. logs the lines of the block logd did not take in step 4, from the first on, on its own log cap,
-   under `[crashd]`, so the block reaches the log whole, short of the lines logd does not take
-   within the 5 s all of them have (`OWED_BOUND`, [Bounds](#bounds);
-   [block-format.md](block-format.md#delivery) § Delivery), then deletes the `SEND`. The process has
-   died by then, and logd retires the crash report's slot at the death, after which it refuses a
-   line on the `SEND` (`CRASH_REPORT_ENDED`) ([logd IPC interface](../../logd/docs/ipc-interface.md)
-   § Crash reports), so these lines are kept outside the flagged slot.
+9. finishes the block, on its own log cap, under `[crashd]`: it sends the lines logd did not take in
+   step 4, from the first on, or the whole block again when the token of step 4 is gone or was not
+   got, since the logd instance that took its lines has ended, and waits on the flush barrier until
+   they are written ([block-format.md](block-format.md#delivery) § Delivery), within 5 s, or 10 s
+   for a block sent again (`OWED_BOUND`, `AGAIN_BOUND`, [Bounds](#bounds)). It then deletes the
+   `SEND`. The process has died by then, and logd retires the crash report's slot at the death,
+   after which it refuses a line on the `SEND` (`CRASH_REPORT_ENDED`) ([logd IPC
+   interface](../../logd/docs/ipc-interface.md) § Crash reports), so these lines are kept outside
+   the flagged slot.
 
 The block's lines logd takes in step 4 and the dump's line are logged before the decline, so the
 kernel's diagnostic of the kill does not land among them on the serial console; the lines of step 9
 follow it. logd answers a log call once it holds the line and writes it later, and the lines it
-holds unwritten die with it; the wait of step 6 is what lets the block of a fault of logd's own,
-which the decline ends, reach the serial console. The decline ends only the faulting thread: after a
-fault of another thread of logd's, its owner thread goes on answering until procmgr tears the
-process down, and after a fault of the owner no thread answers, so the block's calls end at their
-bound (step 6). The wait of step 8 keeps crashd's next lines, the next fault's block and the rest of
-a block step 4 did not log, from that dying instance. A log call made while no instance receives
-waits on the endpoint, which svcmgr's master-log source keeps a Receive right on, until logd's next
-instance takes it, within the caller's bound: the next fault's own 2 s, or the 5 s the rest of a
-block has (`OWED_BOUND`), so a block across a logd restart within them reaches the log whole.
+holds unwritten die with it; the wait of step 6 lets the block of a fault of logd's own, which the
+decline ends, reach the serial console even when no logd follows, and step 9 sends the block again
+to the one that does. The decline ends only the faulting thread: after a fault of another thread of
+logd's, its owner thread goes on answering until procmgr tears the process down, and after a fault
+of the owner no thread answers, so the block's calls end at their bound (step 6). The wait of step 8
+keeps crashd's next lines, the next fault's block and the lines of step 9, from that dying instance.
+A log call made while no instance receives waits on the endpoint, which svcmgr's master-log source
+keeps a Receive right on, until logd's next instance takes it, within the caller's bound: the next
+fault's own 2 s, or the 10 s of a block sent again (`AGAIN_BOUND`), so a block across a logd restart
+within them reaches the log whole.
 
 A fault of a restartable syscall's user copy never reaches crashd: its pager's forward is a decline
 ([docs/fault-handling.md](../../../docs/fault-handling.md) § Reply), so the syscall fails and the
@@ -468,31 +473,31 @@ request can wait on procmgr, and procmgr can be waiting on the faulting process 
 serving a `CREATE_FROM_FILE` read); a log write is refused while a sink that holds the log has not
 written enough of crashd's earlier lines, and is sent again after logd's retry hint ([logd IPC
 interface](../../logd/docs/ipc-interface.md#hold-window) § Hold window) when the hint ends before
-the deadline, and otherwise handed back to crashd, uncounted (`std::os::seraph::log::emit_line`),
-as is at once a line refused because the process has ended (`CRASH_REPORT_ENDED`),
-which stops the block's logging there with the deadline not yet passed; the wait for the log lasts
-until the sink holding the log has written the block, or that sink stalls (`SINK_STALL_MS`). A fault
-of logd's owner thread leaves logd unable to answer the wait: it ends at
-the deadline, the fault is declined, and the block's lines logd had not written are lost with logd.
-Every call of the step carries the time left as its `SYS_IPC_CALL` timeout, so the kernel ends the
-one waiting at the deadline (`WouldBlock`): crashd's own requests, the attach and the stack walk's
-resident requests (`ipc::ipc_call_within`, `ipc::ResidentBound`), and the runtime's, the log writes
-among them. None is sent once the deadline has passed. The deadline bounds only calls: a page fault
-of crashd's own, a page fault on its pager included, is not cut, so the bound cannot end crashd.
-When the deadline passes, crashd declines the fault at once, with no dump, marking the block
-`status=timeout` when an attach was the call it ended. Either way the lines of the block from the
-first logd did not take on follow the decline and the wait for the teardown (step 9), when nothing
-waits on the faulting thread any more; a report whose logging stopped before the deadline passed
-still writes its core, and the dump's line goes before them. The deadline ends with the step, so
-nothing of one fault's bound reaches the next fault's handling. The teardown wait (step 8 of [Per
-Fault](#per-fault)) runs under a call deadline of its own, 1 s (`TEARDOWN_BOUND`), so a procmgr that
-does not reap holds crashd for at most that; its calls carry the time left as the report's do. The
-stack scan reads at most 8 KiB (`STACK_SCAN_BYTES`); a stack page it asks procmgr to make resident
-waits on the swap service for at most `ipc::PENDING_TRIES` pauses, about a second, over the whole
-scan, and none is asked for once the deadline has passed. The log lines crashd writes about the
-holds of one turn of its loop ([Hold](#hold)) run under one deadline of the same 2 s, after the
-replies of that turn, so a write that waits on a stuck driver, or on a service whose own fault
-crashd holds, does not stop crashd serving faults and ending holds.
+the deadline, and otherwise handed back to crashd, uncounted (`std::os::seraph::log::emit_line`), as
+is at once a line refused because the process has ended (`CRASH_REPORT_ENDED`), which stops the
+block's logging there with the deadline not yet passed; the wait for the log lasts until the sink
+holding the log has written the block, or that sink stalls (`SINK_STALL_MS`). A fault of logd's
+owner thread leaves logd unable to answer the wait: it ends at the deadline, the fault is declined,
+and the block goes whole to logd's next instance (step 9). Every call of the step carries the time
+left as its `SYS_IPC_CALL` timeout, so the kernel ends the one waiting at the deadline
+(`WouldBlock`): crashd's own requests, the attach and the stack walk's resident requests
+(`ipc::ipc_call_within`, `ipc::ResidentBound`), and the runtime's, the log writes among them. None
+is sent once the deadline has passed. The deadline bounds only calls: a page fault of crashd's own,
+a page fault on its pager included, is not cut, so the bound cannot end crashd. When the deadline
+passes, crashd declines the fault at once, with no dump, marking the block `status=timeout` when an
+attach was the call it ended. Either way the lines of the block from the first logd did not take on,
+or the whole block when logd has ended, follow the decline and the wait for the teardown (step 9),
+when nothing waits on the faulting thread any more; a report whose logging stopped before the
+deadline passed still writes its core, and the dump's line goes before them. The deadline ends with
+the step, so nothing of one fault's bound reaches the next fault's handling. The teardown wait (step
+8 of [Per Fault](#per-fault)) runs under a call deadline of its own, 1 s (`TEARDOWN_BOUND`), so a
+procmgr that does not reap holds crashd for at most that; its calls carry the time left as the
+report's do. The stack scan reads at most 8 KiB (`STACK_SCAN_BYTES`); a stack page it asks procmgr
+to make resident waits on the swap service for at most `ipc::PENDING_TRIES` pauses, about a second,
+over the whole scan, and none is asked for once the deadline has passed. The log lines crashd writes
+about the holds of one turn of its loop ([Hold](#hold)) run under one deadline of the same 2 s,
+after the replies of that turn, so a write that waits on a stuck driver, or on a service whose own
+fault crashd holds, does not stop crashd serving faults and ending holds.
 
 **While a fault is held.** The held fault can be a thread's of a service crashd calls itself,
 procmgr or logd, whose answer then waits for that hold's end, which crashd makes. So every call
@@ -502,33 +507,38 @@ holds a fault of memmgr's and memmgr waits on no thread it serves. The calls of 
 
 - the lines about its holds, to logd: 2 s for the turn's;
 - one fault's report, to procmgr and logd: 2 s for the report, with the wait for the log, 1
-  s for the teardown wait, 5 s for the lines that follow, and 2 s for the count of those left, as
-  below;
+  s for the teardown wait, 5 s to finish the block, or 10 s when it is sent again, and 2 s for the
+  count of what is left, as below;
 - the dump's part of that report, when `CORE_DUMP` names processes: 2 s to read the process's name
   from procmgr (`FAULT_BOUND`; no core is written while a fault is held, [Hold](#hold), so none of a
   dump's other calls is made), and 2 s for the dump's line;
 - one live-core request, refused with no call made ([Live Core](#live-core)).
 
-A hold's deadline is therefore passed by at most 16 s. A fault that memmgr redirects while crashd
-writes a core or a live core waits on the hold endpoint until that ends, at most the dump's bound,
-60 s, and for a live core the release's 10 s, before its hold begins, since the choice to write was
-made with nothing held.
+A hold's deadline is therefore passed by at most 16 s, or 21 s when a logd instance ends with the
+report's lines. A fault that memmgr redirects while crashd writes a core or a live core waits on the
+hold endpoint until that ends, at most the dump's bound, 60 s, and for a live core the release's 10
+s, before its hold begins, since the choice to write was made with nothing held.
 
-The lines that follow the decline have one call deadline for all of them, 5 s (`OWED_BOUND`), as
-long as the log library waits for one message to be taken (`LOG_CALL_TIMEOUT_MS`,
-[shared/log](../../../shared/log/README.md)). A line logd refuses there past crashd's window is sent
-again after the retry hint, which logd clamps to `SINK_STALL_MS`, 1 s, while the deadline has room,
-and a line whose call failed is sent again every 20 ms (`OWED_POLL`), each until the deadline. A
-sink that holds crashd stops holding it once its current write is older than `SINK_STALL_MS` ([logd
-IPC interface](../../logd/docs/ipc-interface.md#hold-window) § Hold window), so with logd answering,
-every line is taken unless the sink holding crashd writes the lines slower than that. The lines left
-at the deadline are not sent: crashd counts them on a line of its own, `report id=<id> cut: <n>
-lines not logged`, under a deadline of 2 s, and serves the next fault. The block then reads
-incomplete ([block-format.md](block-format.md#delivery) § Delivery).
+Finishing the block after the decline has one deadline for all its calls. It is 5 s (`OWED_BOUND`),
+as long as the log library waits for one message to be taken (`LOG_CALL_TIMEOUT_MS`,
+[shared/log](../../../shared/log/README.md)), while the logd instance that took the block's first
+lines serves, and 10 s (`AGAIN_BOUND`), from the same start, while no answer shows that it does and
+once the block is sent again: logd's restart comes out of it first. A line logd refuses there past
+crashd's window is sent again after the retry hint, which logd clamps to `SINK_STALL_MS`, 1 s, while
+the deadline has room, and a line whose call failed is sent again every 20 ms (`OWED_POLL`), each
+until the deadline. A sink that holds crashd stops holding it once its current write is older than
+`SINK_STALL_MS` ([logd IPC interface](../../logd/docs/ipc-interface.md#hold-window) § Hold window),
+so with logd answering, every line is taken unless the sink holding crashd writes the lines slower
+than that. With every line taken, crashd waits until logd answers a flush `FLUSHED`. What is left at
+the deadline is not sent or waited for: crashd counts it on a line of its own, `report id=<id> cut:
+<n> lines not logged, <m> not known to be written`, under a deadline of 2 s, and serves the next
+fault. The block then reads incomplete, unless logd still writes the `<m>` lines it holds
+([block-format.md](block-format.md#delivery) § Delivery).
 
 So one fault, without a core, holds crashd from the next for at most 10 s of calls: 2 s for its
-report, 1 s for the teardown wait, 5 s for the lines that follow, and 2 s for the count of those
-left.
+report, 1 s for the teardown wait, 5 s to finish the block, and 2 s for the count of what is left;
+and for at most 15 s when a logd instance ended with the report's lines. The next faults wait on
+crashd's endpoints meanwhile, each with its thread held at it, and none is lost.
 
 A dump runs under a call deadline of its own, 60 s (`DUMP_BOUND`), after the report's and outside
 it, and so does a live core ([Live Core](#live-core)), which delays the faults that arrive meanwhile

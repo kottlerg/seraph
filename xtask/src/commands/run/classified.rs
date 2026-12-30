@@ -1077,18 +1077,21 @@ impl PassChecks
         (status, matched)
     }
 
-    /// The notes a passing run's report carries from its `--whole-lines`
-    /// windows: one for each window that held the kernel's report of a
-    /// stalled log reader, naming it and the torn lines accepted after it.
+    /// The notes a passing run's report carries: one for the crash-report
+    /// lines its `--crash-reports` check accepted as torn, and one for each
+    /// `--whole-lines` window that held the kernel's report of a stalled log
+    /// reader, naming it and the torn lines accepted after it.
     fn notes(&self, log: &str) -> Vec<String>
     {
-        self.whole_lines
-            .iter()
-            .filter_map(|tag| {
-                let note = crate::whole_lines::check_log(log, tag).ok()?.note()?;
-                Some(format!("--whole-lines {tag}: {note}"))
-            })
-            .collect()
+        let reports = self.crash_reports.and_then(|expect| {
+            let note = crate::crash_check::check_log(log, expect).ok()?.note()?;
+            Some(format!("--crash-reports: {note}"))
+        });
+        let windows = self.whole_lines.iter().filter_map(|tag| {
+            let note = crate::whole_lines::check_log(log, tag).ok()?.note()?;
+            Some(format!("--whole-lines {tag}: {note}"))
+        });
+        reports.into_iter().chain(windows).collect()
     }
 }
 

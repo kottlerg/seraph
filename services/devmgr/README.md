@@ -33,8 +33,9 @@ devmgr/
 │                                   #   decisions, BAR placement), each function's
 │                                   #   configuration across a sleep, the decode of the
 │                                   #   requests a worker answers itself, the driver restart
-│                                   #   policy, the fuzz properties of the firmware-table,
-│                                   #   PCI scan and request decoders
+│                                   #   policy, the order of a driver's withdrawal, the fuzz
+│                                   #   properties of the firmware-table, PCI scan and request
+│                                   #   decoders
 │                                   #   (`src/property/`) and their checked-in inputs
 │                                   #   (`fuzz/<target>/`)
 ├── platform/                       # Platform description tables, one `<machine>.platform` each
@@ -49,12 +50,13 @@ devmgr/
 │   │   ├── x86_64/mod.rs           # IoPort carves (platform records, FADT blocks); no ECAM default
 │   │   └── riscv64/mod.rs          # QEMU virt ECAM default; SbiControl
 │   ├── bind.rs                     # Binding PCI and platform records to matching driver
-│   │                               #   declarations; withdrawal of a bound driver
+│   │                               #   declarations; quieting a bound driver's device
 │   ├── caps.rs                     # Bootstrap-round capability absorbers, DevmgrCaps, and the
 │   │                               #   firmware-table caps the registry's workers share
 │   ├── decls.rs                    # Driver declarations read from boot modules and the drivers
 │   │                               #   directory, through the directory's signed index
 │   ├── dma.rs                      # DMA endpoint and its thread: per-device DMA caps, map/unmap
+│   ├── ends.rs                     # devmgr's reaper: the ends of what drivers derive from
 │   ├── headroom.rs                 # devmgr's own CSpace held above its low-water mark
 │   ├── hotplug.rs                  # PCI Express hotplug: managed slots, poller, acpid's jobs,
 │   │                               #   add and removal jobs
@@ -69,10 +71,11 @@ devmgr/
 │   ├── settle.rs                   # Driver death watch and job notification; batch settle:
 │   │                               #   ready, deaths, bound
 │   ├── spawn.rs                    # Driver-process spawn helpers (bound, IOMMU)
-│   └── tables.rs                   # Firmware-table mapping: ECAM discovery, ACPI table lookup
+│   ├── tables.rs                   # Firmware-table mapping: ECAM discovery, ACPI table lookup
+│   └── withdrawal.rs               # A driver's withdrawal, over as many turns as its copies take
 └── docs/
     ├── responsibilities.md         # Responsibilities, bootstrap capabilities, CSpace headroom,
-    │                               #   log sender, driver authority
+    │                               #   log sender, driver authority, withdrawal, restart
     ├── pci-enumeration.md          # PCI enumeration via ECAM MMIO
     └── hotplug.md                  # Hotplug event sources, native and ACPI slots, add, removal
 ```

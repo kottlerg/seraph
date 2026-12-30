@@ -1956,11 +1956,11 @@ preemption and the requeue of a displacement (`sched::preempt_if_outranked`); a 
 reads the debt at its next test between two batches and ends its entry there as a continuation
 (`syscall::long_call`): `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY`, and
 `SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` and `SYS_MMIO_MAP`, whose batches are 2 MiB
-pieces, and `SYS_CAP_DELETE` of a `CSpace` or an `AddressSpace`, whose batches are the steps of its
-teardown; the thread makes the rest of the call when it runs again ([syscalls.md](syscalls.md) §
-Continued Syscalls). A thread of the running thread's queue queued at the expiry therefore runs when
-the running thread next returns to user mode, inside a caller-sized syscall at most one batch after
-the expiry; one linked just after an expiry waits for the next expiry. A selection of another thread
+pieces, and `SYS_CAP_DELETE`, whose batches are the steps of the teardown and the wakes it owes; the
+thread makes the rest of the call when it runs again ([syscalls.md](syscalls.md) § Continued
+Syscalls). A thread of the running thread's queue queued at the expiry therefore runs when the
+running thread next returns to user mode, inside a caller-sized syscall at most one batch after the
+expiry; one linked just after an expiry waits for the next expiry. A selection of another thread
 clears the debt, as one of the same thread does from a link that paid it (§ Wake Preemption), and
 taking it clears it too, so it names the running thread or none. A queued thread that outranks the
 running one is decided at its next return to user mode (§ Wake Preemption), and only there. A tick

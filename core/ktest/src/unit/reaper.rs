@@ -29,7 +29,7 @@ use crate::{ChildStack, TestContext, TestResult};
 const BACKLOG_OBJECTS: u32 = 8192;
 /// The most CPUs the hogs take: with the case's own, every CPU of a boot of
 /// four.
-const HOGS: usize = 3;
+pub(crate) const HOGS: usize = 3;
 /// The hogs' level: the lowest strict-priority one (the kernel's
 /// `sched::RT_PRIORITY_MIN`), above every fair thread.
 const HOG_PRIORITY: u8 = 21;
@@ -115,12 +115,12 @@ impl LetGo
 
 /// Strict-priority threads that never block, one on each CPU but the case's, up
 /// to [`HOGS`]; stopped on drop.
-struct Hogs([SpawnedChild; HOGS]);
+pub(crate) struct Hogs([SpawnedChild; HOGS]);
 
 impl Hogs
 {
     /// Create the hogs of a boot of `cpus` CPUs, not yet started.
-    fn new(ctx: &TestContext, cpus: u32) -> Result<Self, &'static str>
+    pub(crate) fn new(ctx: &TestContext, cpus: u32) -> Result<Self, &'static str>
     {
         HOGS_RUNNING.store(0, Ordering::Relaxed);
         let mut hogs = Self([const { SpawnedChild::EMPTY }; HOGS]);
@@ -140,7 +140,7 @@ impl Hogs
     }
 
     /// Start every hog.
-    fn start(&self) -> TestResult
+    pub(crate) fn start(&self) -> TestResult
     {
         for hog in self.0.iter().filter(|hog| hog.th != 0)
         {
@@ -150,7 +150,7 @@ impl Hogs
     }
 
     /// Wait until every hog has its CPU.
-    fn await_running(&self) -> TestResult
+    pub(crate) fn await_running(&self) -> TestResult
     {
         let hogs = self.0.iter().filter(|hog| hog.th != 0).count();
         for _ in 0..crate::scaled_polls(RECLAIM_MS)

@@ -147,6 +147,16 @@ impl<T> Classes<T>
         self.entries.get(slot).map(|e| &e.name)
     }
 
+    /// The served list of class `name`, for the caller to change; `None` when
+    /// it is not in the table.
+    pub fn get_mut(&mut self, name: &ClassName) -> Option<&mut Served<T>>
+    {
+        self.entries
+            .iter_mut()
+            .find(|e| e.name == *name)
+            .map(|e| &mut e.served)
+    }
+
     /// The served list of the class at `slot`; `None` past the table.
     #[must_use]
     pub fn get_slot(&self, slot: usize) -> Option<&Served<T>>

@@ -5,10 +5,12 @@
 # whose `hwrng` driver is the TPM's. svctest's `device-sleep` role takes the
 # device phase of a system sleep through devmgr.sleep, the SLEEP_AUTHORITY SEND,
 # aborts it, and reads the `hwrng` driver; the host test reads the TPM driver's
-# line that it resumed. No machine sleeps. See xtask/README.md § The `tpm` case.
+# line that it resumed. No machine sleeps. logd.query lets the role see the
+# system's progress as it waits for the driver to start. See xtask/README.md
+# § The `tpm` case.
 binary    = /system/tests/svctest
 argv      = svctest device-sleep
 restart   = never
 critical  = no
 namespace = none
-seed      = devmgr.sleep devmgr.class.hwrng
+seed      = devmgr.sleep devmgr.class.hwrng logd.query

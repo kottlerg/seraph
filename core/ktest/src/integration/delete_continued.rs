@@ -1,20 +1,30 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// core/ktest/src/integration/cspace_release_continued.rs
+// core/ktest/src/integration/delete_continued.rs
 
-//! Integration: the delete of the last capability to a large `CSpace` gives up
-//! its CPU between two steps of the teardown, and the teardown ends whatever its
-//! thread does meanwhile (core/kernel/docs/capability-internals.md § Teardown;
-//! core/kernel/docs/syscalls.md § Continued Syscalls, § `SYS_CAP_DELETE` (31);
-//! core/kernel/docs/scheduler.md § Kernel-Mode Preemption Points).
+//! Integration: the delete of the last capability to an object whose teardown is
+//! long gives up its CPU between two steps of the teardown, and the teardown ends
+//! whatever its thread does meanwhile (core/kernel/docs/capability-internals.md
+//! § Teardown; core/kernel/docs/syscalls.md § Continued Syscalls,
+//! § `SYS_CAP_DELETE` (31); core/kernel/docs/scheduler.md § Kernel-Mode Preemption
+//! Points).
 //!
-//! Each attempt fills a `CSpace`, retyped from a Memory piece of its own, with a
-//! copy of one notification, then many copies of another. The release of the
-//! slots visits them in order, so the first notification becomes sole
-//! (`CAP_INFO_SOLE_REFERENCE`) at its first step, and the piece's available bytes
-//! are whole again at the teardown's last ([`Filled`]). A deleter thread, whose
-//! own `CSpace` holds the capability, deletes it.
+//! The object is of one of two kinds ([`Kind`]), since the state of a teardown
+//! lies in the page of a dying space, and of every other object in the deleting
+//! thread. Each attempt makes one from a Memory piece of its own ([`Large`]), with
+//! a `first` object that becomes sole (`CAP_INFO_SOLE_REFERENCE`) at the
+//! teardown's first step, and the piece's available bytes are whole again at its
+//! last:
+//!
+//! - [`CSPACE`]: a `CSpace` filled with a copy of one notification, then many
+//!   copies of another. The release of the slots visits them in order.
+//! - [`THREAD`]: a thread with many death observers of one event queue, then one
+//!   of another, which the release visits newest first. The bindings hold the
+//!   first queue's last references, so its storage, of up to 40 MiB, is cleared by
+//!   the same teardown.
+//!
+//! A deleter thread, whose own `CSpace` holds the capability, deletes it.
 //!
 //! 1. **The bound** ([`gives_way`]). The deleter, a fair thread at
 //!    [`DELETER_PRIORITY`], shares CPU [`CPU`] with a peer at [`PEER_PRIORITY`],
@@ -23,7 +33,7 @@
 //!    each sleep (`SYS_SYSTEM_INFO(FairTicks)`). An attempt whose delete took at
 //!    least [`CONCLUSIVE`] times the bound tells whether the peer waited for it:
 //!    it passes when no sleep under way during the delete took more than
-//!    [`PEER_BOUND_TICKS`]. A shorter one is made again with twice the copies.
+//!    [`PEER_BOUND_TICKS`]. A shorter one is made again with twice the size.
 //!    A CPU the host keeps off takes one tick each time the host runs it again,
 //!    so the count holds what the deleter ran and not what the host took, which
 //!    the logged times include. A step that spins on a lock whose holder's CPU
@@ -33,51 +43,58 @@
 //!    judges those.
 //! 2. **The thread ends in the middle** ([`thread_ends`]). The deleter runs under
 //!    a run limit of [`LIMIT_TICKS`] ticks, whose faults the harness receives. It
-//!    resumes the deleter until a fault finds the release under way, and then
+//!    resumes the deleter until a fault finds the teardown under way, and then
 //!    deletes the thread: the piece must become whole all the same.
 //! 3. **Another delete in between** ([`another_delete`]). The harness instead
-//!    writes the handle of a second full `CSpace` into the held thread's
+//!    writes the handle of a second large object into the held thread's
 //!    argument register, as an upcall handler that makes a delete of its own
 //!    would, so the thread deletes that one while it owes the first. Both calls
-//!    must return `Ok`, the first `CSpace`'s memory must be whole once its own
+//!    must return `Ok`, the first object's memory must be whole once its own
 //!    delete, made again, returns, and the second's soon after.
 //! 4. **To and fro** ([`woken_at_its_steps`]). A third thread, on another CPU,
 //!    keeps waking the peer, now a waiter, on the deleter's CPU, so the deleter
 //!    stops after few steps each time and the reaper takes the teardown on
 //!    meanwhile, elsewhere where it can. In each of [`CYCLES`] rounds the
 //!    memory must be whole when the delete returns, whoever made the last step.
+//! 5. **Callers released on the way** ([`callers_end`]). As the fourth, of an
+//!    endpoint whose last capability that can receive the deleter deletes while
+//!    [`CALLERS`] threads wait in a call on it, more than a step releases. Every
+//!    call must return `NoReceiver`.
 //!
 //! Defects caught: a kernel that runs the teardown to its end within the call
 //! makes the peer wait for all of it, so every conclusive attempt passes the
 //! bound; one that keeps the teardown on the thread that began it loses the
-//! `CSpace`'s memory with the thread; one whose thread has room for one owed
+//! object's memory with the thread; one whose thread has room for one owed
 //! delete, and does not say so to a second, goes on with the wrong teardown or
 //! returns before the memory is back; one that returns from a continued delete
-//! before the end leaves the piece short at the deleter's report; and one that
-//! lets the deleter and the reaper take the same teardown, or frees its
-//! page under either, faults, hangs or loses memory in the last case.
+//! before the end leaves the piece short at the deleter's report; one that
+//! lets the deleter and the reaper take the same teardown, or frees what holds
+//! its state under either, faults, hangs or loses memory in the fourth case; and
+//! one that forgets how far the release of the callers came leaves one waiting.
 //!
 //! Needs the `SchedControl` cap (skips otherwise), and one CPU, two for the last
-//! case.
+//! two cases.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ipc::IpcMessage;
 use syscall::{
-    cap_copy, cap_create_cspace, cap_create_endpoint, cap_create_notification, cap_delete,
-    cap_info, cap_move, notification_send, notification_try_wait, notification_wait,
-    notification_wait_timeout, system_info, thread_exit, thread_read_regs, thread_set_run_limit,
-    thread_sleep, thread_write_regs,
+    MsgRegs, cap_bind_death, cap_copy, cap_create_cspace, cap_create_endpoint,
+    cap_create_notification, cap_create_thread, cap_delete, cap_info, cap_move,
+    event_queue_create_observed, notification_send, notification_try_wait, notification_wait,
+    notification_wait_timeout, raw_ipc_call, system_info, thread_exit, thread_read_regs,
+    thread_set_run_limit, thread_sleep, thread_write_regs,
 };
 use syscall_abi::{
-    CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_SOLE_REFERENCE, CSPACE_IPC_RECV_RESERVE, FAULT_CLASS_ALL,
-    FAULT_EXC_RUN_LIMIT, FAULT_KIND_EXCEPTION, FAULT_LABEL, FAULT_REPLY_RESUME, RIGHTS_ALL,
-    RIGHTS_NTF_NOTIFY, RIGHTS_NTF_WAIT, SyscallError, SystemInfoType,
+    CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_SOLE_REFERENCE, CSPACE_IPC_RECV_RESERVE,
+    EVENT_QUEUE_MAX_CAPACITY, FAULT_CLASS_ALL, FAULT_EXC_RUN_LIMIT, FAULT_KIND_EXCEPTION,
+    FAULT_LABEL, FAULT_REPLY_RESUME, PAGE_SIZE, RIGHTS_ALL, RIGHTS_EP_SEND, RIGHTS_NTF_NOTIFY,
+    RIGHTS_NTF_WAIT, SYS_IPC_CALL, SyscallError, SystemInfoType, event_queue_retype_bytes,
 };
 
 use crate::alias_span::{ARG0_OFFSET, ip_at_syscall};
 use crate::unit::teardown_windows::{Owned, Piece};
-use crate::{ChildStack, TestContext, TestResult, spawn};
+use crate::{ChildStack, GuardedStack, TestContext, TestResult, spawn};
 
 /// Level of the deleter: the highest fair one, at which procmgr releases a
 /// process.
@@ -95,10 +112,38 @@ const PEER_BOUND_TICKS: u64 = 5;
 const CONCLUSIVE: u64 = 2;
 /// The conclusive attempts of [`gives_way`].
 const ATTEMPTS: u32 = 5;
-/// Copies in the `CSpace` of the first attempt.
-const FIRST_COPIES: u64 = 32_768;
-/// The most copies a later attempt makes (37 MiB of slots).
-const MOST_COPIES: u64 = 16 * FIRST_COPIES;
+
+/// A kind of object whose teardown is long.
+#[derive(Clone, Copy)]
+pub struct Kind
+{
+    name: &'static str,
+    /// The size of the object of the first attempt.
+    first: u64,
+    /// The largest size a later attempt takes.
+    most: u64,
+    /// The size of the object of each round of [`woken_at_its_steps`].
+    cycle: u64,
+    make: for<'a> fn(&'a TestContext, u64) -> Result<Large<'a>, &'static str>,
+}
+
+/// A `CSpace`, by its copies: at most 37 MiB of slots.
+pub const CSPACE: Kind = Kind {
+    name: "cspace",
+    first: 32_768,
+    most: 16 * 32_768,
+    cycle: 4096,
+    make: large_cspace,
+};
+/// A thread, by its death observers: at most as many as one queue has nodes.
+pub const THREAD: Kind = Kind {
+    name: "thread",
+    first: 131_072,
+    most: EVENT_QUEUE_MAX_CAPACITY as u64,
+    cycle: 16_384,
+    make: large_thread,
+};
+
 /// Run limit of a deleter the harness holds, in ticks (1 ms each).
 const LIMIT_TICKS: u32 = 1;
 /// Badge bound with the harness as fault handler.
@@ -111,13 +156,17 @@ const FAULT_POLL_MS: u64 = 20;
 const REPORT_DEADLINE_MS: u64 = 60_000;
 /// 5 s windows the harness waits, at most, for a report.
 const REPORT_WINDOWS: u32 = 12;
-/// 1 ms polls the memory of a `CSpace` left to the reaper takes at most.
+/// 1 ms polls the memory of an object left to the reaper takes at most.
 const RECLAIM_POLLS: u32 = 20_000;
 
 /// Rounds of [`woken_at_its_steps`].
 const CYCLES: u32 = 32;
-/// Copies in each round's `CSpace`.
-const CYCLE_COPIES: u64 = 4096;
+/// The callers of [`callers_end`]: the kernel releases 16 in a step.
+const CALLERS: usize = 48;
+/// Rounds of [`callers_end`].
+const CALLER_ROUNDS: u32 = 8;
+/// 1 ms polls a caller takes at most to wait in its call, and to exit after it.
+const CALLER_POLLS: u32 = 5000;
 /// The waker's pause between two wakes, in microseconds, at the start of a round.
 /// It grows by one with every [`WAKES_PER_US`] wakes, so that the deleter gets
 /// its CPU however slow the machine is.
@@ -145,7 +194,7 @@ static OVER: AtomicBool = AtomicBool::new(false);
 static CALL_US: AtomicU64 = AtomicU64::new(0);
 /// The deleter's calls that failed.
 static FAILED: AtomicU64 = AtomicU64::new(0);
-/// Whether the first `CSpace`'s memory was whole when the deleter's last call
+/// Whether the first object's memory was whole when the deleter's last call
 /// returned: the piece's available bytes.
 static LEFT_AT_RETURN: AtomicU64 = AtomicU64::new(0);
 /// The longest sleep of the peer that ended while the delete ran, in
@@ -164,7 +213,7 @@ struct Args
 {
     /// The capability the deleter deletes, in its own `CSpace`.
     target: u64,
-    /// The piece the target's `CSpace` was retyped from, there too.
+    /// The piece the target was retyped from, there too; 0 for none.
     piece: u64,
     /// How often the deleter makes its call.
     calls: u32,
@@ -192,6 +241,12 @@ const WAKER: usize = 2;
 
 static ARGS: spawn::ArgBlock<Args, 3> = spawn::ArgBlock::new(NO_ARGS);
 static mut STACKS: [ChildStack; 3] = [const { ChildStack::ZERO }; 3];
+
+/// A caller's stack: it makes one call.
+type CallerStack = GuardedStack<1>;
+static mut CALLER_STACKS: [CallerStack; CALLERS] = [const { CallerStack::ZERO }; CALLERS];
+/// The callers whose call returned `NoReceiver`.
+static RELEASED: AtomicU64 = AtomicU64::new(0);
 
 /// Deleter: make the call as often as asked, record what it found, and report.
 extern "C" fn deleter(arg: u64) -> !
@@ -289,63 +344,42 @@ extern "C" fn waker(arg: u64) -> !
     thread_exit();
 }
 
-/// A `CSpace` retyped from a Memory piece of its own, full of copies.
-struct Filled<'a>
+/// Caller of [`callers_end`]: call `ep` once.
+extern "C" fn caller(ep: u64) -> !
 {
-    /// The capability to the `CSpace`, until the deleter gets it. Declared
-    /// before the piece, which merges back only once the `CSpace` is gone.
-    space: Owned,
-    /// The notification a copy of which is in the first slot: sole once the
-    /// release of the slots has begun.
+    let ended = raw_ipc_call(ep, 0, 0, 0, &MsgRegs::default());
+    if matches!(ended, Err(e) if e == SyscallError::NoReceiver as i64)
+    {
+        RELEASED.fetch_add(1, Ordering::Relaxed);
+    }
+    thread_exit();
+}
+
+/// An object whose teardown is long, retyped from a Memory piece of its own.
+struct Large<'a>
+{
+    /// The capability to the object, until the deleter gets it. Declared before
+    /// the piece, which merges back only once the object is gone.
+    object: Owned,
+    /// What the teardown releases first: sole once it has begun.
     first: Owned,
-    bulk: Owned,
     piece: Piece<'a>,
-    /// The piece's available bytes without the `CSpace`.
+    /// The piece's available bytes without the object.
     whole: u64,
 }
 
-impl<'a> Filled<'a>
+impl Large<'_>
 {
-    fn new(ctx: &'a TestContext, copies: u64) -> Result<Self, &'static str>
-    {
-        // The copies, the one of `first`, and the slots a general insert leaves
-        // free; page 0 of the donation is the wrapper.
-        let slots = copies
-            .saturating_add(1)
-            .saturating_add(CSPACE_IPC_RECV_RESERVE);
-        let pages = crate::cspace_geometry::pages_to_cover(slots).saturating_add(1);
-        let piece = Piece::split(ctx, pages)?;
-        let whole = available(piece.cap)?;
-        let filled = Self {
-            space: Owned(
-                cap_create_cspace(piece.cap, pages)
-                    .map_err(|_| "cspace_release: create the CSpace failed")?,
-            ),
-            first: notification(ctx)?,
-            bulk: notification(ctx)?,
-            piece,
-            whole,
-        };
-        cap_copy(filled.first.0, filled.space.0, RIGHTS_ALL)
-            .map_err(|_| "cspace_release: copy the first capability failed")?;
-        for _ in 0..copies
-        {
-            cap_copy(filled.bulk.0, filled.space.0, RIGHTS_ALL)
-                .map_err(|_| "cspace_release: copy a capability failed")?;
-        }
-        Ok(filled)
-    }
-
-    /// Whether the release of the slots has begun and the teardown is not over.
+    /// Whether the teardown has begun and is not over.
     fn under_way(&self) -> Result<bool, &'static str>
     {
         let begun = cap_info(self.first.0, CAP_INFO_SOLE_REFERENCE)
-            .map_err(|_| "cspace_release: cap_info(SOLE_REFERENCE) failed")?
+            .map_err(|_| "delete_continued: cap_info(SOLE_REFERENCE) failed")?
             == 1;
         Ok(begun && available(self.piece.cap)? != self.whole)
     }
 
-    /// Wait until the `CSpace`'s memory is back.
+    /// Wait until the object's memory is back.
     fn wait_whole(&self) -> TestResult
     {
         spawn::wait_memory_baseline(
@@ -353,32 +387,115 @@ impl<'a> Filled<'a>
             self.whole,
             crate::scaled_polls(RECLAIM_POLLS),
         )
-        .map_err(|_| "cspace_release: the CSpace's memory did not come back")
+        .map_err(|_| "delete_continued: the object's memory did not come back")
     }
+}
+
+/// A `CSpace` with `copies` copies, and one of `first` before them.
+fn large_cspace(ctx: &TestContext, copies: u64) -> Result<Large<'_>, &'static str>
+{
+    // The copies, the one of `first`, and the slots a general insert leaves
+    // free; page 0 of the donation is the wrapper.
+    let slots = copies
+        .saturating_add(1)
+        .saturating_add(CSPACE_IPC_RECV_RESERVE);
+    let pages = crate::cspace_geometry::pages_to_cover(slots).saturating_add(1);
+    let piece = Piece::split(ctx, pages)?;
+    let whole = available(piece.cap)?;
+    let large = Large {
+        object: Owned(
+            cap_create_cspace(piece.cap, pages)
+                .map_err(|_| "delete_continued: create the CSpace failed")?,
+        ),
+        first: notification(ctx)?,
+        piece,
+        whole,
+    };
+    cap_copy(large.first.0, large.object.0, RIGHTS_ALL)
+        .map_err(|_| "delete_continued: copy the first capability failed")?;
+    let bulk = notification(ctx)?;
+    for _ in 0..copies
+    {
+        cap_copy(bulk.0, large.object.0, RIGHTS_ALL)
+            .map_err(|_| "delete_continued: copy a capability failed")?;
+    }
+    Ok(large)
+}
+
+/// A thread, never started, with `observers` death observers of a queue in the
+/// piece that only they hold, and then one of `first`.
+fn large_thread(ctx: &TestContext, observers: u64) -> Result<Large<'_>, &'static str>
+{
+    let nodes =
+        u32::try_from(observers).map_err(|_| "delete_continued: observer count out of range")?;
+    let thread_bytes = system_info(SystemInfoType::ThreadRetypeBytes as u64)
+        .map_err(|_| "delete_continued: system_info(ThreadRetypeBytes) failed")?;
+    let pages = event_queue_retype_bytes(1, observers)
+        .div_ceil(PAGE_SIZE)
+        .saturating_add(thread_bytes.div_ceil(PAGE_SIZE));
+    let piece = Piece::split(ctx, pages)?;
+    let whole = available(piece.cap)?;
+    let queue = |memory, nodes| {
+        event_queue_create_observed(memory, 1, nodes)
+            .map(Owned)
+            .map_err(|_| "delete_continued: create a queue failed")
+    };
+    // Declared after the piece, so dropped before it on a failure below.
+    let bulk = queue(piece.cap, nodes)?;
+    let object = cap_create_thread(piece.cap, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0)
+        .map(Owned)
+        .map_err(|_| "delete_continued: create the thread failed")?;
+    let bind = |queue: &Owned, correlator| {
+        cap_bind_death(object.0, queue.0, correlator)
+            .map_err(|_| "delete_continued: bind an observer failed")
+    };
+    for correlator in 0..observers
+    {
+        bind(&bulk, correlator)?;
+    }
+    let first = queue(ctx.memory_base, 1)?;
+    bind(&first, 0)?;
+    Ok(Large {
+        object,
+        first,
+        piece,
+        whole,
+    })
 }
 
 fn available(memory: u64) -> Result<u64, &'static str>
 {
     cap_info(memory, CAP_INFO_MEMORY_AVAILABLE)
-        .map_err(|_| "cspace_release: cap_info(MEMORY_AVAILABLE) failed")
+        .map_err(|_| "delete_continued: cap_info(MEMORY_AVAILABLE) failed")
 }
 
-/// Create the deleter, not started, and move the capability to `filled`'s
-/// `CSpace` into its own; the child and its arguments.
+/// Create the deleter, not started, and move the capability to `large`'s object
+/// into its `CSpace`; the child and its arguments.
 fn new_deleter(
     ctx: &TestContext,
-    filled: &mut Filled<'_>,
+    large: &mut Large<'_>,
+    (calls, done): (u32, u64),
+) -> Result<(spawn::SpawnedChild, Args), &'static str>
+{
+    let (child, args) = new_deleter_of(ctx, &mut large.object, (calls, done))?;
+    let piece = cap_copy(large.piece.cap, child.cs, RIGHTS_ALL)
+        .map_err(|_| "delete_continued: copy the piece failed")?;
+    Ok((child, Args { piece, ..args }))
+}
+
+/// [`new_deleter`], of the capability `target`, with no piece to read.
+fn new_deleter_of(
+    ctx: &TestContext,
+    target: &mut Owned,
     (calls, done): (u32, u64),
 ) -> Result<(spawn::SpawnedChild, Args), &'static str>
 {
     let child = spawn::new_child_at(ctx, ctx.sched_control_cap, DELETER_PRIORITY, 0)?;
     let args = Args {
-        target: give(&mut filled.space, &child)?,
-        piece: cap_copy(filled.piece.cap, child.cs, RIGHTS_ALL)
-            .map_err(|_| "cspace_release: copy the piece failed")?,
+        target: give(target, &child)?,
         calls,
         done: cap_copy(done, child.cs, RIGHTS_NTF_NOTIFY)
-            .map_err(|_| "cspace_release: copy done failed")?,
+            .map_err(|_| "delete_continued: copy done failed")?,
         ..NO_ARGS
     };
     Ok((child, args))
@@ -388,7 +505,7 @@ fn new_deleter(
 fn give(cap: &mut Owned, child: &spawn::SpawnedChild) -> Result<u64, &'static str>
 {
     let handle = cap_move(cap.0, child.cs)
-        .map_err(|_| "cspace_release: move the CSpace to the deleter failed")?;
+        .map_err(|_| "delete_continued: move the capability to the deleter failed")?;
     cap.take();
     Ok(handle)
 }
@@ -444,21 +561,21 @@ fn await_bits(done: u64, bits: u64) -> TestResult
             return Ok(());
         }
     }
-    crate::log_u64("cspace_release: bits=", seen);
-    Err("cspace_release: the children did not report")
+    crate::log_u64("delete_continued: bits=", seen);
+    Err("delete_continued: the children did not report")
 }
 
-/// Fail unless the deleter's calls returned `Ok` with the memory of `filled`
+/// Fail unless the deleter's calls returned `Ok` with the memory of `large`
 /// back.
-fn check_deleted(filled: &Filled<'_>) -> TestResult
+fn check_deleted(large: &Large<'_>) -> TestResult
 {
     if FAILED.load(Ordering::Relaxed) != 0
     {
-        return Err("cspace_release: the delete failed");
+        return Err("delete_continued: the delete failed");
     }
-    if LEFT_AT_RETURN.load(Ordering::Relaxed) != filled.whole
+    if LEFT_AT_RETURN.load(Ordering::Relaxed) != large.whole
     {
-        return Err("cspace_release: the delete returned before the CSpace's memory was back");
+        return Err("delete_continued: the delete returned before the object's memory was back");
     }
     Ok(())
 }
@@ -468,45 +585,45 @@ fn can_run(ctx: &TestContext) -> bool
 {
     if ctx.sched_control_cap == 0
     {
-        crate::log("cspace_release_continued SKIP (no SchedControl cap in initial cap set)");
+        crate::log("delete_continued SKIP (no SchedControl cap in initial cap set)");
         return false;
     }
     true
 }
 
-/// Twice the copies, up to [`MOST_COPIES`].
-fn grown(copies: u64) -> Result<u64, &'static str>
+/// Twice the size, up to the largest of `kind`.
+fn grown(kind: &Kind, size: u64) -> Result<u64, &'static str>
 {
-    copies
-        .checked_mul(2)
-        .filter(|&grown| grown <= MOST_COPIES)
-        .ok_or("cspace_release: no attempt up to the largest CSpace was conclusive")
+    size.checked_mul(2)
+        .filter(|&grown| grown <= kind.most)
+        .ok_or("delete_continued: no attempt up to the largest object was conclusive")
 }
 
 /// The bound: a thread that outranks the deleter runs while the delete does.
-pub fn gives_way(ctx: &TestContext) -> TestResult
+pub fn gives_way(ctx: &TestContext, kind: Kind) -> TestResult
 {
     if !can_run(ctx)
     {
         return Ok(());
     }
-    let mut copies = FIRST_COPIES;
+    let mut size = kind.first;
     let mut left = ATTEMPTS;
     while left != 0
     {
-        release_beside_a_peer(ctx, copies)?;
+        release_beside_a_peer(ctx, &kind, size)?;
         let call = TICKS.load(Ordering::Relaxed);
         let longest = MOST_TICKS.load(Ordering::Relaxed);
         crate::log_args(format_args!(
-            "cspace_release: copies={copies} call_ticks={call} longest_sleep_ticks={longest} \
+            "delete_continued: {} size={size} call_ticks={call} longest_sleep_ticks={longest} \
              sleeps={} call_us={} longest_sleep_us={}",
+            kind.name,
             SLEEPS.load(Ordering::Relaxed),
             CALL_US.load(Ordering::Relaxed),
             LONGEST_US.load(Ordering::Relaxed)
         ));
         if call < PEER_BOUND_TICKS.saturating_mul(CONCLUSIVE)
         {
-            copies = grown(copies)?;
+            size = grown(&kind, size)?;
             continue;
         }
         if longest <= PEER_BOUND_TICKS
@@ -515,19 +632,19 @@ pub fn gives_way(ctx: &TestContext) -> TestResult
         }
         left = left.saturating_sub(1);
     }
-    Err("cspace_release: a thread that outranks the deleter waited past the bound")
+    Err("delete_continued: a thread that outranks the deleter waited past the bound")
 }
 
 /// One attempt of [`gives_way`].
-fn release_beside_a_peer(ctx: &TestContext, copies: u64) -> TestResult
+fn release_beside_a_peer(ctx: &TestContext, kind: &Kind, size: u64) -> TestResult
 {
     reset();
-    let mut filled = Filled::new(ctx, copies)?;
+    let mut large = (kind.make)(ctx, size)?;
     let done = notification(ctx)?;
-    let (deleter_child, args) = new_deleter(ctx, &mut filled, (1, done.0))?;
+    let (deleter_child, args) = new_deleter(ctx, &mut large, (1, done.0))?;
     let peer_child = spawn::new_child_at(ctx, ctx.sched_control_cap, PEER_PRIORITY, 0)?;
     let peer_done = cap_copy(done.0, peer_child.cs, RIGHTS_NTF_NOTIFY)
-        .map_err(|_| "cspace_release: copy done failed")?;
+        .map_err(|_| "delete_continued: copy done failed")?;
     start(
         &peer_child,
         PEER,
@@ -540,26 +657,25 @@ fn release_beside_a_peer(ctx: &TestContext, copies: u64) -> TestResult
     )?;
     start(&deleter_child, DELETER, deleter, args, CPU)?;
     await_bits(done.0, DELETER_DONE | PEER_DONE)?;
-    check_deleted(&filled)
+    check_deleted(&large)
 }
 
 /// What a deleter under a run limit came to.
-enum Held
+enum Limited
 {
-    /// It is held in a fault with the release of its `CSpace` under way.
-    UnderWay,
+    /// It is held in a fault.
+    Held,
     /// Its calls returned first.
     Over,
 }
 
-/// Receive and resume the run-limit faults of the deleter until one finds the
-/// release of `filled` under way, which leaves the deleter held, or the deleter
-/// reports on `done`.
-fn hold_under_way(
+/// Receive and resume the run-limit faults of the deleter until `holds` says so
+/// of one, which leaves the deleter held, or the deleter reports on `done`.
+fn resume_until(
     ctx: &TestContext,
-    filled: &Filled<'_>,
     (ep, done): (u64, u64),
-) -> Result<Held, &'static str>
+    holds: impl Fn() -> Result<bool, &'static str>,
+) -> Result<Limited, &'static str>
 {
     let deadline = crate::elapsed_us()
         .saturating_add(crate::scaled_bound(REPORT_DEADLINE_MS).saturating_mul(1000));
@@ -575,11 +691,11 @@ fn hold_under_way(
                     || msg.word(0) != FAULT_KIND_EXCEPTION
                     || msg.word(1) != FAULT_EXC_RUN_LIMIT
                 {
-                    return Err("cspace_release: the fault is not FAULT_EXC_RUN_LIMIT");
+                    return Err("delete_continued: the fault is not FAULT_EXC_RUN_LIMIT");
                 }
-                if filled.under_way()?
+                if holds()?
                 {
-                    return Ok(Held::UnderWay);
+                    return Ok(Limited::Held);
                 }
                 resume(ctx)?;
             }
@@ -587,13 +703,13 @@ fn hold_under_way(
             {
                 if notification_try_wait(done).unwrap_or(0) & DELETER_DONE != 0
                 {
-                    return Ok(Held::Over);
+                    return Ok(Limited::Over);
                 }
             }
-            Err(_) => return Err("cspace_release: ipc_recv of a fault failed"),
+            Err(_) => return Err("delete_continued: ipc_recv of a fault failed"),
         }
     }
-    Err("cspace_release: the deleter did not finish in time")
+    Err("delete_continued: the deleter did not finish in time")
 }
 
 /// Resume the thread the harness holds in a fault.
@@ -601,50 +717,50 @@ fn resume(ctx: &TestContext) -> TestResult
 {
     // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_RESUME), ctx.ipc_buf) }
-        .map_err(|_| "cspace_release: the resume reply failed")
+        .map_err(|_| "delete_continued: the resume reply failed")
 }
 
 /// Start a deleter under a run limit whose faults come to `ep`.
 fn start_limited(
     ctx: &TestContext,
-    filled: &mut Filled<'_>,
+    large: &mut Large<'_>,
     (calls, done): (u32, u64),
     ep: u64,
 ) -> Result<(spawn::SpawnedChild, Args), &'static str>
 {
-    let (child, args) = new_deleter(ctx, filled, (calls, done))?;
+    let (child, args) = new_deleter(ctx, large, (calls, done))?;
     crate::bind_fault_handler_classes(child.th, ep, HANDLER_BADGE, FAULT_CLASS_ALL)
-        .map_err(|_| "cspace_release: binding the handler failed")?;
+        .map_err(|_| "delete_continued: binding the handler failed")?;
     thread_set_run_limit(child.th, ctx.sched_control_cap, LIMIT_TICKS)
-        .map_err(|_| "cspace_release: thread_set_run_limit failed")?;
+        .map_err(|_| "delete_continued: thread_set_run_limit failed")?;
     Ok((child, args))
 }
 
 /// The deleter's thread is deleted in the middle of its call.
-pub fn thread_ends(ctx: &TestContext) -> TestResult
+pub fn thread_ends(ctx: &TestContext, kind: Kind) -> TestResult
 {
     if !can_run(ctx)
     {
         return Ok(());
     }
-    let mut copies = FIRST_COPIES;
+    let mut size = kind.first;
     loop
     {
         reset();
-        let mut filled = Filled::new(ctx, copies)?;
+        let mut large = (kind.make)(ctx, size)?;
         let (ep, done) = fault_caps(ctx)?;
-        let (mut child, args) = start_limited(ctx, &mut filled, (1, done.0), ep.0)?;
+        let (mut child, args) = start_limited(ctx, &mut large, (1, done.0), ep.0)?;
         start(&child, DELETER, deleter, args, CPU)?;
-        let held = hold_under_way(ctx, &filled, (ep.0, done.0))?;
+        let held = resume_until(ctx, (ep.0, done.0), || large.under_way())?;
         child
             .delete_thread()
-            .map_err(|_| "cspace_release: delete the deleter failed")?;
-        filled.wait_whole()?;
-        if let Held::UnderWay = held
+            .map_err(|_| "delete_continued: delete the deleter failed")?;
+        large.wait_whole()?;
+        if let Limited::Held = held
         {
             return Ok(());
         }
-        copies = grown(copies)?;
+        size = grown(&kind, size)?;
     }
 }
 
@@ -652,91 +768,112 @@ pub fn thread_ends(ctx: &TestContext) -> TestResult
 fn fault_caps(ctx: &TestContext) -> Result<(Owned, Owned), &'static str>
 {
     let ep = cap_create_endpoint(ctx.memory_base)
-        .map_err(|_| "cspace_release: create the fault endpoint failed")?;
+        .map_err(|_| "delete_continued: create the fault endpoint failed")?;
     let ep = Owned(ep);
     Ok((ep, notification(ctx)?))
 }
 
-/// The deleter makes a delete of another `CSpace` between two entries of its
-/// first.
-pub fn another_delete(ctx: &TestContext) -> TestResult
+/// The deleter makes a delete of a second object, of kind `second`, between two
+/// entries of its first.
+pub fn another_delete(ctx: &TestContext, kind: Kind, second: Kind) -> TestResult
 {
     if !can_run(ctx)
     {
         return Ok(());
     }
-    let mut copies = FIRST_COPIES;
+    let mut size = kind.first;
     loop
     {
         reset();
-        let mut filled = Filled::new(ctx, copies)?;
-        let mut second = Filled::new(ctx, copies)?;
+        let mut large = (kind.make)(ctx, size)?;
+        let mut other = (second.make)(ctx, second.first)?;
         let (ep, done) = fault_caps(ctx)?;
         // The second call is the first one, made again.
-        let (child, args) = start_limited(ctx, &mut filled, (2, done.0), ep.0)?;
-        let other = give(&mut second.space, &child)?;
+        let (child, args) = start_limited(ctx, &mut large, (2, done.0), ep.0)?;
+        let handle = give(&mut other.object, &child)?;
         start(&child, DELETER, deleter, args, CPU)?;
-        let held = hold_under_way(ctx, &filled, (ep.0, done.0))?;
-        if let Held::UnderWay = held
+        let held = resume_until(ctx, (ep.0, done.0), || large.under_way())?;
+        if let Limited::Held = held
         {
-            retarget(child.th, args.target, other)?;
-            thread_set_run_limit(child.th, ctx.sched_control_cap, 0)
-                .map_err(|_| "cspace_release: clearing the run limit failed")?;
+            retarget(child.th, args.target, handle)?;
             resume(ctx)?;
-            await_bits(done.0, DELETER_DONE)?;
-            check_deleted(&filled)?;
+            // The limit goes on, so the second delete stops at a step too, and
+            // finds the thread's room taken by the first.
+            resume_until(ctx, (ep.0, done.0), || Ok(false))?;
+            check_deleted(&large)?;
         }
         // The child's CSpace holds the second one until the retargeted call.
         drop(child);
-        filled.wait_whole()?;
-        second.wait_whole()?;
-        if let Held::UnderWay = held
+        large.wait_whole()?;
+        other.wait_whole()?;
+        if let Limited::Held = held
         {
             return Ok(());
         }
-        copies = grown(copies)?;
+        size = grown(&kind, size)?;
     }
 }
 
-/// The deleter is stopped at many of its steps, and the reaper goes on.
-pub fn woken_at_its_steps(ctx: &TestContext) -> TestResult
+/// Whether a case that wakes the peer from a second CPU can run; logs a skip
+/// otherwise.
+fn can_wake(ctx: &TestContext, case: &str) -> Result<bool, &'static str>
 {
     if !can_run(ctx)
     {
-        return Ok(());
+        return Ok(false);
     }
     let cpus = system_info(SystemInfoType::CpuCount as u64)
-        .map_err(|_| "cspace_release: system_info(CpuCount) failed")?;
+        .map_err(|_| "delete_continued: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("cspace_release_continued::woken_at_its_steps SKIP (need 2+ CPUs)");
+        crate::log_args(format_args!("delete_continued::{case} SKIP (need 2+ CPUs)"));
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// The deleter is stopped at many of its steps, and the reaper goes on.
+pub fn woken_at_its_steps(ctx: &TestContext, kind: Kind) -> TestResult
+{
+    if !can_wake(ctx, "woken_at_its_steps")?
+    {
         return Ok(());
     }
     let mut wakes = 0u64;
     for _ in 0..CYCLES
     {
-        release_woken(ctx)?;
+        reset();
+        let mut large = (kind.make)(ctx, kind.cycle)?;
+        let done = notification(ctx)?;
+        let deleter = new_deleter(ctx, &mut large, (1, done.0))?;
+        delete_woken(ctx, deleter, done.0)?;
+        check_deleted(&large)?;
         wakes = wakes.saturating_add(SLEEPS.load(Ordering::Relaxed));
     }
-    crate::log_u64("cspace_release: wakes during the deletes=", wakes);
+    crate::log_args(format_args!(
+        "delete_continued: {} wakes during the deletes={wakes}",
+        kind.name
+    ));
     Ok(())
 }
 
-/// One round of [`woken_at_its_steps`].
-fn release_woken(ctx: &TestContext) -> TestResult
+/// Run the deleter `child`, which reports on `done`, while the waker keeps the
+/// peer waking on its CPU, until all three are done.
+fn delete_woken(
+    ctx: &TestContext,
+    (deleter_child, args): (spawn::SpawnedChild, Args),
+    done: u64,
+) -> TestResult
 {
-    reset();
-    let mut filled = Filled::new(ctx, CYCLE_COPIES)?;
-    let (ping, done) = (notification(ctx)?, notification(ctx)?);
-    let (deleter_child, args) = new_deleter(ctx, &mut filled, (1, done.0))?;
+    let ping = notification(ctx)?;
     let peer = |priority, rights| {
         let child = spawn::new_child_at(ctx, ctx.sched_control_cap, priority, 0)?;
         let copy = |cap, rights| {
             cap_copy(cap, child.cs, rights)
-                .map_err(|_| "cspace_release: copy a notification failed")
+                .map_err(|_| "delete_continued: copy a notification failed")
         };
         let args = Args {
-            done: copy(done.0, RIGHTS_NTF_NOTIFY)?,
+            done: copy(done, RIGHTS_NTF_NOTIFY)?,
             ping: copy(ping.0, rights)?,
             ..NO_ARGS
         };
@@ -747,8 +884,64 @@ fn release_woken(ctx: &TestContext) -> TestResult
     start(&waiter_child, PEER, waiter, waiter_args, CPU)?;
     start(&waker_child, WAKER, waker, waker_args, WAKER_CPU)?;
     start(&deleter_child, DELETER, deleter, args, CPU)?;
-    await_bits(done.0, DELETER_DONE | PEER_DONE | WAKER_DONE)?;
-    check_deleted(&filled)
+    await_bits(done, DELETER_DONE | PEER_DONE | WAKER_DONE)
+}
+
+/// The delete of an endpoint's last capability that can receive releases every
+/// caller, whoever makes its steps.
+pub fn callers_end(ctx: &TestContext) -> TestResult
+{
+    if !can_wake(ctx, "callers_end")?
+    {
+        return Ok(());
+    }
+    for _ in 0..CALLER_ROUNDS
+    {
+        callers_end_once(ctx)?;
+    }
+    Ok(())
+}
+
+/// One round of [`callers_end`].
+fn callers_end_once(ctx: &TestContext) -> TestResult
+{
+    reset();
+    RELEASED.store(0, Ordering::Relaxed);
+    let mut ep = Owned(
+        cap_create_endpoint(ctx.memory_base)
+            .map_err(|_| "delete_continued: create the endpoint failed")?,
+    );
+    let mut callers = [const { spawn::SpawnedChild::EMPTY }; CALLERS];
+    for (index, child) in callers.iter_mut().enumerate()
+    {
+        *child = spawn::new_child(ctx)?;
+        let send = cap_copy(ep.0, child.cs, RIGHTS_EP_SEND)
+            .map_err(|_| "delete_continued: copy the endpoint failed")?;
+        // SAFETY: `CALLER_STACKS` is a static array of stacks, reached only
+        // through `addr_of!`.
+        let stack = unsafe { CallerStack::top_at(core::ptr::addr_of!(CALLER_STACKS), index) }?;
+        // SAFETY: the stack is this child's own, on which no other live thread
+        // runs: the round before reaped its children.
+        unsafe { spawn::configure_and_start(child, caller, stack, send) }?;
+        spawn::wait_until_in_syscall(child.th, SYS_IPC_CALL, crate::scaled_polls(CALLER_POLLS))?;
+    }
+    let done = notification(ctx)?;
+    let deleter = new_deleter_of(ctx, &mut ep, (1, done.0))?;
+    delete_woken(ctx, deleter, done.0)?;
+    if FAILED.load(Ordering::Relaxed) != 0
+    {
+        return Err("delete_continued: the delete failed");
+    }
+    for child in &callers
+    {
+        spawn::wait_until_exited(child.th, crate::scaled_polls(CALLER_POLLS))
+            .map_err(|_| "delete_continued: a caller still waits")?;
+    }
+    if RELEASED.load(Ordering::Relaxed) != CALLERS as u64
+    {
+        return Err("delete_continued: a call did not return NoReceiver");
+    }
+    Ok(())
 }
 
 /// A notification of the harness's.
@@ -756,21 +949,22 @@ fn notification(ctx: &TestContext) -> Result<Owned, &'static str>
 {
     cap_create_notification(ctx.memory_base)
         .map(Owned)
-        .map_err(|_| "cspace_release: create a notification failed")
+        .map_err(|_| "delete_continued: create a notification failed")
 }
 
 /// Make the held thread `th`, at a delete of `from`, delete `to`.
 fn retarget(th: u64, from: u64, to: u64) -> TestResult
 {
     let mut regs = [0u8; BUF];
-    thread_read_regs(th, 0, &mut regs).map_err(|_| "cspace_release: thread_read_regs failed")?;
+    thread_read_regs(th, 0, &mut regs).map_err(|_| "delete_continued: thread_read_regs failed")?;
     if !ip_at_syscall(&regs) || spawn::reg_word(&regs, ARG0_OFFSET)? != from
     {
-        return Err("cspace_release: the deleter is not held at its delete");
+        return Err("delete_continued: the deleter is not held at its delete");
     }
     spawn::set_reg_word(&mut regs, ARG0_OFFSET, to)?;
     // SAFETY: the file was read from the thread and is changed only in the
     // argument of the call the thread makes next, which touches no memory of
     // ktest's.
-    unsafe { thread_write_regs(th, &regs) }.map_err(|_| "cspace_release: thread_write_regs failed")
+    unsafe { thread_write_regs(th, &regs) }
+        .map_err(|_| "delete_continued: thread_write_regs failed")
 }

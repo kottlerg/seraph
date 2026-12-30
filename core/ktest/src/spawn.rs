@@ -471,24 +471,37 @@ pub fn wait_until_exited(thread: u64, max_polls: u32) -> Result<u64, &'static st
 /// - `thread` was not blocked in the syscall after `max_polls` polls.
 pub fn wait_until_in_syscall(thread: u64, nr: u64, max_polls: u32) -> crate::TestResult
 {
-    let mut word = [0u8; 8];
     for _ in 0..max_polls
     {
-        match syscall::thread_read_regs(thread, crate::arch::SYSCALL_NR_OFFSET as u64, &mut word)
+        if is_in_syscall(thread, nr)?
         {
-            Ok(read)
-                if read.held == syscall_abi::THREAD_REGS_SYSCALL
-                    && u64::from_le_bytes(word) == nr =>
-            {
-                return Ok(());
-            }
-            Ok(_) => (),
-            Err(e) if e == syscall_abi::SyscallError::InvalidState as i64 => (),
-            Err(_) => return Err("spawn::wait_until_in_syscall: the registers cannot be read"),
+            return Ok(());
         }
         syscall::thread_sleep(1).ok();
     }
     Err("spawn::wait_until_in_syscall: thread never blocked in the syscall")
+}
+
+/// Whether `thread`'s registers read as those of a thread blocked in the syscall
+/// numbered `nr`. A thread that was woken is not blocked, whether or not it has
+/// run since.
+///
+/// # Errors
+///
+/// The registers cannot be read for another reason than that `thread` is not
+/// blocked.
+pub fn is_in_syscall(thread: u64, nr: u64) -> Result<bool, &'static str>
+{
+    let mut word = [0u8; 8];
+    match syscall::thread_read_regs(thread, crate::arch::SYSCALL_NR_OFFSET as u64, &mut word)
+    {
+        Ok(read) =>
+        {
+            Ok(read.held == syscall_abi::THREAD_REGS_SYSCALL && u64::from_le_bytes(word) == nr)
+        }
+        Err(e) if e == syscall_abi::SyscallError::InvalidState as i64 => Ok(false),
+        Err(_) => Err("spawn::is_in_syscall: the registers cannot be read"),
+    }
 }
 
 /// Poll `memory`'s `MEMORY_AVAILABLE` at 1 ms intervals until it returns to

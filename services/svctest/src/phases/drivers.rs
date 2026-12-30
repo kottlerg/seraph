@@ -606,8 +606,8 @@ fn hwrng_restart_phase(caps: &Caps)
             panic!("drivers hwrng restart: devmgr has not withdrawn the killed driver: {why}")
         });
 
-    // devmgr posts the restart in the hold that withdraws the dead driver, so
-    // this query waits for the restart's settle.
+    // devmgr posts the restart in the hold that ends its count of the dead
+    // driver's withdrawal, so this query waits for the restart's settle.
     let next = ordinal.saturating_add(1);
     // SAFETY: as above.
     let driver =

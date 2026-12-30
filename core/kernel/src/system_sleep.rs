@@ -153,6 +153,8 @@ trait Machine
     fn cpu_count(&self) -> usize;
     /// Stop AP `cpu`.
     fn stop(&self, cpu: usize) -> Result<(), StopError>;
+    /// Whether AP `cpu` is online.
+    fn online(&self, cpu: usize) -> bool;
     /// Start AP `cpu`, which [`stop`](Self::stop) stopped.
     fn restart(&self, cpu: usize);
     /// Stop the boot CPU's timer and detector and take what is pending.
@@ -177,8 +179,13 @@ fn restart_below(machine: &impl Machine, end: usize)
 }
 
 /// Put `machine` to sleep. Returns only when it did not sleep, with every CPU as it
-/// was: `Interrupted` when an AP did not stop or a binding owes an acknowledgement,
-/// `NotSupported` for a line on another CPU, or what the entry gives.
+/// was: `Interrupted` when an AP did not stop, was started again since, or a binding
+/// owes an acknowledgement, `NotSupported` for a line on another CPU, or what the entry
+/// gives.
+///
+/// Each stop is an operation of its own, so a debug kernel's `CpuStop` query, made on an
+/// AP not yet stopped, can start one that is. With every AP offline after the last stop
+/// no thread is left to make it, so none comes online before the entry.
 ///
 /// The check of the lines comes after the last interrupt taken, and nothing after it
 /// is taken before the entry, so an interrupt either is seen by the check or is still
@@ -194,6 +201,11 @@ fn attempt(machine: &impl Machine) -> SyscallError
             restart_below(machine, cpu);
             return SyscallError::Interrupted;
         }
+    }
+    if (1..count).any(|cpu| machine.online(cpu))
+    {
+        restart_below(machine, count);
+        return SyscallError::Interrupted;
     }
     machine.silence();
     let error = match machine.last_check()
@@ -292,6 +304,11 @@ mod live
             unsafe { cpu_stop::stop(cpu) }
         }
 
+        fn online(&self, cpu: usize) -> bool
+        {
+            crate::cpu_online::is_online(cpu)
+        }
+
         fn restart(&self, cpu: usize)
         {
             restart_ap(cpu);
@@ -319,8 +336,8 @@ mod live
 
         fn enter(&self) -> SyscallError
         {
-            // SAFETY: the boot CPU's idle thread, every AP stopped, so no start is
-            // under way.
+            // SAFETY: the boot CPU's idle thread, every AP offline since the last stop
+            // (`attempt`), so no start is under way.
             let page = unsafe { crate::ap_start::prepare_wake() };
             // SAFETY: this CPU, silenced, with interrupts disabled from before the
             // last check to the entry or the rejoin below.
@@ -391,7 +408,8 @@ mod live
 
     /// The first step of a wake, before anything reads the clock: the clock goes on
     /// from its value before the sleep, and the serial console works again, so that
-    /// a failure from here on can print. The framebuffer console is off for good.
+    /// a failure from here on can print. The framebuffer console is off for good, and
+    /// the firmware has no address to resume at any more.
     ///
     /// # Safety
     /// The boot CPU, in `kernel_entry_ap` once its per-CPU pointer is installed, with
@@ -402,6 +420,8 @@ mod live
         // SAFETY: the console was initialised at boot, no other CPU runs, and the
         // boot CPU slept from its idle loop, where it writes no line.
         unsafe { crate::console::resume() };
+        // SAFETY: the boot CPU, back from the sleep `enter` entered.
+        unsafe { arch::sleep::woke() };
     }
 
     /// The interrupt controllers, before the timer's start enables interrupts: as
@@ -435,6 +455,7 @@ mod live
         {
             restart_ap(cpu);
         }
+        crate::kprintln!(info: "sleep: the machine woke, cpus={count}");
         finish(Ok(()));
     }
 }
@@ -524,6 +545,8 @@ mod tests
         cpus: usize,
         /// The AP that does not stop.
         runs_on: Option<usize>,
+        /// The AP that another CPU starts again after its stop.
+        started: Option<usize>,
         block: Option<SleepBlock>,
         steps: RefCell<Vec<Step>>,
     }
@@ -535,6 +558,7 @@ mod tests
             Self {
                 cpus,
                 runs_on: None,
+                started: None,
                 block: None,
                 steps: RefCell::default(),
             }
@@ -564,6 +588,11 @@ mod tests
             {
                 Ok(())
             }
+        }
+
+        fn online(&self, cpu: usize) -> bool
+        {
+            self.started == Some(cpu)
         }
 
         fn restart(&self, cpu: usize)
@@ -644,6 +673,27 @@ mod tests
                 Step::Stop(1),
                 Step::Stop(2),
                 Step::Stop(3),
+                Step::Restart(1),
+                Step::Restart(2),
+            ]
+        );
+    }
+
+    // Defect guarded: an entry with an AP running that the `CpuStop` query started
+    // between two stops, which finds the startup page writable and executable.
+    #[test]
+    fn a_cpu_started_again_after_its_stop_ends_the_attempt()
+    {
+        let machine = Fake {
+            started: Some(1),
+            ..Fake::new(3)
+        };
+        assert_eq!(attempt(&machine), SyscallError::Interrupted);
+        assert_eq!(
+            *machine.steps.borrow(),
+            [
+                Step::Stop(1),
+                Step::Stop(2),
                 Step::Restart(1),
                 Step::Restart(2),
             ]

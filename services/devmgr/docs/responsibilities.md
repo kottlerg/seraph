@@ -260,170 +260,8 @@ responsibilities are:
   death queues, until the settle bound at most, serving those two labels on the private endpoint
   and taking deaths from the queue, until every driver of the batch has
   reported ready or died or the settle bound elapses, and then takes every
-  death still queued. It then revokes the private endpoint, serves each driver
-  that reported ready, and withdraws the rest.
-
-  Withdrawing a driver devmgr bound to a PCI device, live or dead, takes the device from it in this
-  order, so a live driver ends before it loses a register, and the driver's memory returns to memmgr
-  only once the device's DMA is confirmed stopped or blocked
-  ([docs/device-management.md](../../../docs/device-management.md#dma-safe-teardown) § DMA-Safe
-  Teardown):
-
-  1. devmgr sends `DESTROY_PROCESS` on the driver's process handle, which it
-     keeps while the driver is served. procmgr replies once no thread of the
-     driver runs or will run again
-     ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md#label-8-destroy_process)
-     § Label 8), so a live driver ends without a fault, and without a crash
-     report, instead of at its first access to a register the steps below take
-     from it; for a dead one, reaped or not, the destroy changes nothing. A
-     destroy whose call fails is logged, and the steps below run all the same.
-  2. devmgr withdraws the device's DMA capability: it revokes every copy of
-     it, the driver's included, drops the device's mappings, and blocks a
-     confined device in the IOMMU (`iommu_labels::BLOCK`, which withdraws every
-     range of its domain), so no holder of a copy maps anything more and a confined
-     device reaches nothing. It keeps the Memory caps it kept for the mappings
-     and the read-only mappings that hold their frames in its hold space, which
-     keep the frames out of memmgr's pool, and unmaps the holds and deletes the
-     caps only after steps 3 to 6 have run, when the block is in place or
-     steps 3, 4, and 6 all confirm; a device that meets neither leaves them
-     held for the rest of the boot. A driver with no DMA capability skips
-     this step.
-  3. devmgr clears the function's Bus Master Enable through the `Mmio` cap of
-     the function's configuration page, which it carves at the bind and
-     delegates to no driver ([`docs/pci-enumeration.md`](pci-enumeration.md)
-     § Per-Device Capability Creation), and reads the Command register back.
-     While the bit is clear the function issues no memory request of its own,
-     so it performs no DMA; a driver is given only BAR caps, so nothing it
-     passed on can set the bit again.
-  4. devmgr revokes every cap derived from the BAR caps it keeps, a copy the
-     driver sent to another process included, which removes every mapping made
-     through them before the revocation returns.
-  5. devmgr clears the function's MSI Enable and MSI-X Enable bits and sets its Interrupt Disable
-     bit through the same page and reads the latter back, so the function no longer signals a
-     message or asserts its wired line, whoever else shares it; a bit that does not read back set is
-     logged, and does not decide whether the device is quiet, which concerns its DMA alone. devmgr
-     then revokes every copy of the function's Interrupt caps, one the driver sent to another
-     process included, so no copy keeps a line the function shares masked or its message-signaled
-     targets from being freed; a revoke that fails is logged.
-  6. devmgr runs the reset the driver's declaration names. The VirtIO status reset maps the BAR cap
-     holding the common configuration region, writes 0 to `device_status`, and waits, bounded by
-     `RESET_TIMEOUT` (`virtio_core::pci::RESET_TIMEOUT`, 5 s), for the status to read 0, which
-     completes the reset: the device has then dropped its pending interrupt. A PCI Express Function
-     Level Reset finds the function's PCI Express capability, checks that Device Capabilities offers
-     the reset, sets Initiate Function Level Reset in Device Control, sleeps `FLR_COMPLETION_MS`
-     (`devmgr_firmware::pci`, 100 ms), and, once the Vendor ID answers, writes back the BARs and
-     Device Control as they read before the reset, which clears them, with the function's decode off
-     (`devmgr_firmware::flr`). It confirms the reset when the BARs read back as written: the next
-     bind's caps cover the addresses they hold. A declaration of no reset, of a VirtIO reset for a
-     device whose status byte no delivered BAR holds, or of a Function Level Reset the function does
-     not offer, both of which the bind finds, is never confirmed.
-  7. devmgr settles the driver's memory. Every driver of a DMA
-     declaration is created `CREATE_DMA_HOLD`, so procmgr holds the driver's
-     memory on its memmgr record, out of the free pool, whether the driver
-     died on its own or was destroyed at step 1. Only when the IOMMU blocked the device
-     at step 2, or Bus Master Enable read back clear, every BAR copy was
-     revoked, and the reset confirmed, does devmgr send `RELEASE_HOLD` on the
-     driver's release
-     token, the third cap of the driver's create reply, which devmgr keeps
-     with the device's caps and hands to no one; procmgr then sends memmgr
-     `PROCESS_DIED`, and the memory returns to the pool
-     ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md#label-3-release_hold)
-     § Label 3). Otherwise the device may still be writing that memory:
-     devmgr logs the device, deletes the token, and never releases the hold,
-     so the memory stays quarantined on the dead driver's memmgr record,
-     counted and never handed out again, for the rest of the boot. The frames
-     a client registers with a virtio-blk driver as a region are on the
-     client's memmgr record, which no hold covers; devmgr's read-only mapping
-     of them in its hold space keeps them out of the pool, whatever the client
-     revokes or releases and if it dies, since a revoke withdraws no mapping
-     ([services/memmgr/docs/memory-pool.md](../../memmgr/docs/memory-pool.md#reclamation)
-     § Reclamation;
-     [docs/device-management.md](../../../docs/device-management.md#dma-safe-teardown)
-     § DMA-Safe Teardown). The device reaches such a frame only through a
-     standing mapping, which devmgr unmaps, with the hold mapping, only as
-     step 2 says, so such a frame too returns only once the device is
-     confirmed stopped or blocked. A status byte past the span its
-     BAR cap was carved to is not written, and a BAR copy whose revocation
-     fails leaves its mapping; either counts as an unconfirmed
-     reset.
-
-  Each withdrawal resets once, and the wait for the confirmation holds devmgr's control thread (the
-  settle, or a death's withdrawal) per withdrawn device for up to the bound of its reset:
-  `RESET_TIMEOUT` for the VirtIO status reset, all of it for a device whose status does not read 0
-  within the bound, and `FLR_COMPLETION_MS` for a Function Level Reset. A driver still running (one
-  pending, one devmgr has no memory to serve, one devmgr's batch cannot record at its spawn, or one
-  whose bootstrap failed after its start) is withdrawn the same way, destroyed before anything
-  is taken from it. A driver that dies on its own is withdrawn when devmgr takes its
-  death from the death queues; procmgr may reap it first, and holds its memory until devmgr's
-  release. A driver that dies after its start and before one of its bootstrap requests sends none,
-  and its death observers are bound only after its rounds, so devmgr does not wait for a request
-  without bound: each wait is a receive bounded at `ipc::bootstrap::WATCH_POLL_MS` (50 ms), after
-  each expiry of which devmgr reads the driver's main thread through the thread cap of its create
-  reply and the clock (`ipc::bootstrap::serve_round_until`). Every driver keeps its SEND on the one
-  endpoint devmgr serves rounds on, so a wait can take another driver's request: devmgr answers it
-  `NO_CHILD`, reads the thread and the clock as after an expiry, and waits on. A driver that is
-  dead, or whose rounds have not ended `ipc::bootstrap::ROUNDS_BOUND_MS` (12 s) after its start,
-  ends them as a failed bootstrap does: devmgr logs it, destroys the process, withdraws the device,
-  leaves it without a driver, and goes on with the bind's next device. devmgr binds no driver to a
-  PCI device whose configuration page it cannot carve or map, since it could not clear that
-  function's Bus Master Enable. Then the driver's service endpoint is revoked and deleted and its
-  BAR, DMA, configuration-page, and IRQ caps released, every copy of an IRQ cap revoked again before
-  the cap is deleted, which frees the line's binding or the message target: each BAR cap (an `Mmio`
-  resource's, and the MSI-X table's) goes back to devmgr's held BAR pages over the range it covers,
-  from which a later bind carves it again, and is deleted, logged, only when a copy of it cannot be
-  revoked or the table cannot record it ([`docs/hotplug.md`](hotplug.md#removal) § Removal). A
-  withdrawn driver of a platform record is destroyed first too, through its process handle, which
-  devmgr keeps while the driver is served, and then every copy of the record's caps is revoked, the
-  `Mmio`, `IoPort`, and wired-line caps devmgr carved and keeps; none of them drives a DMA-capable
-  device, and none is created `CREATE_DMA_HOLD`.
-
-  procmgr's reply to the destroy covers the driver alone: processes the driver created are marked by
-  it, and stopped soon after ([procmgr IPC
-  Interface](../../procmgr/docs/ipc-interface.md#label-8-destroy_process) § Label 8). No driver of
-  the tree creates a process or sends a copy of its register, line or DMA caps to one. One that did
-  gains its child nothing: the revocations above reach every copy, whoever holds it, so the
-  withdrawal does not rest on the child having stopped, and a child still running that touches a
-  register mapping it has lost faults, and is reported, on its own account.
-
-  Every svctest boot runs this order on PCI functions without DMA: its
-  `devmgr_on_demand_bind` phase has devmgr withdraw four `test-fault` fixtures bound to QEMU
-  `pci-testdev` functions, one on its death after `FAULT_EXIT`, one still pending at its settle's
-  bound, one whose bootstrap fails, and one that dies before its next bootstrap request, so the Bus
-  Master Enable and Interrupt Disable writes, the endpoint revocation, and the BAR and
-  configuration-page releases run; the fixture declares no reset and no DMA, so neither a reset nor
-  a DMA release runs there. Every `--test-devices` boot runs it on one DMA-capable PCI-bound driver:
-  svctest's `devmgr_msi_release` phase has the `test-dma`
-  fixture, bound to QEMU's `edu` device and declaring no reset, exit
-  (`ipc::test_dma_labels::FIXTURE_EXIT`), and devmgr withdraws it on its
-  death, so step 2 and the hold of step 7 run: behind an IOMMU the block lets
-  `RELEASE_HOLD` return the fixture's memory, and without one its reset is
-  never confirmed, so the memory stays quarantined. Every svctest boot runs it on live
-  drivers too: its `devmgr_sleep` phase has devmgr withdraw the serial, virtio-input and
-  virtio-rng drivers for a sleep, the last two DMA-capable, and the framebuffer driver where one
-  runs, while a client keeps the serial driver at its registers, and fails on a crash report of any
-  of them. No svctest boot withdraws a live virtio-blk driver, since a sleep keeps it: the
-  oversize-block boot withdraws one that ended in its setup, on the disk it refuses. The `hotplug`
-  case withdraws one, idle, when it removes a disk
-  ([docs/testing.md](../../../docs/testing.md#pci-express-hotplug-hotplug-case) § PCI Express
-  hotplug). No boot can place a late device
-  write after a free, since the emulated devices complete a request on their
-  own event loop, with nothing a guest can hold in flight. What every boot does
-  run is the carve of each bound function's configuration page, the bind's
-  Command register write through it, and the mapping helper
-  (`with_mmio_mapped`), through which the ECAM scan maps each window. The
-  Command register arithmetic, the Interrupt Disable read-back, and the
-  Function Level Reset with the restoring of the BARs are host-tested
-  in the devmgr firmware crate, and
-  the held reclaim the order rests on in procmgr's process table
-  (`process_table::dma_holds`): a started held child's reclaim is parked at
-  its teardown until the release on its token. No boot measures the held
-  pages against memmgr's pool, since only a fatal service may hold a child
-  and svctest is none. The order in which devmgr deletes its mapping caps at a withdrawal has
-  no boot, for the same reasons. Nor has the deletion of a lent cap in a
-  virtio-blk reply that fails: it needs the driver's client to die, or run out
-  of slots, mid-request, and no test process can call the driver, since only
-  vfsd and fatfs hold a SEND on it (svctest's devmgr phase checks that
-  `QUERY_DEVICE` on a registry SEND of the client kind is refused for its kind).
+  death still queued. It then ends the private endpoint, serves each driver
+  that reported ready, and withdraws the rest (§ Withdrawal).
 
   The catalog entry of a withdrawn driver, or of one that failed to spawn,
   stays, so a badge is never reused. No `QUERY_DEVICE` reply hands out the endpoint
@@ -491,7 +329,7 @@ responsibilities are:
   fault of any of its threads; § Relationship to drivers): its control thread
   waits on the death queues and its job notification together, and a settle
   hands the deaths of drivers outside its batch back to it. A served driver
-  that dies is withdrawn as above, so callers queued on its endpoint return
+  that dies is withdrawn (§ Withdrawal), so callers queued on its endpoint return
   (the endpoint's teardown wakes them), and a tombstone holds its ordinal:
   its query replies `devmgr_errors::WITHDRAWN` for the rest of the boot, and
   the ordinals after it keep their drivers, so vfsd's probe of block
@@ -506,18 +344,21 @@ responsibilities are:
   then. A request that leaves work for the control thread (`SET_DRIVERS_DIR`'s drivers-directory
   pass and on-disk settle, and `BIND_DRIVERS`'s pass and settle) posts it as a job and replies; the
   control thread runs it. A query whose answer names no driver (an ordinal past the class's last
-  served driver, so `NO_DEVICE`) waits while a posted job is not done, and is answered once it is,
-  so a query received after `SET_DRIVERS_DIR`'s reply sees the on-disk batch's drivers, at most the
-  settle bound plus the bound of each withdrawn device's reset (above) after its pass. A query whose
-  answer names a driver, live or withdrawn, is answered at once, during a settle too: a class's
-  ordinals only grow, so that answer is final. The requests that wait are bounded, so they never
-  hold every worker (§ Registry Workers). The workers and the control thread share the served
-  drivers under one lock, under which no thread makes an IPC call or logs; a reply carrying a SEND
-  derived from a driver's endpoint is sent while the lock is held, so a withdrawal, which takes the
-  driver out under the lock and revokes its endpoint after, cannot delete that SEND before the
-  reply. Such a reply would otherwise reach its caller as `IPC_REPLY_TRANSFER_FAILED` with no cap.
-  The hold then spans one `SYS_IPC_REPLY` from the pooled worker, which never blocks, so it adds no
-  unbounded wait to the lock.
+  served driver, so `NO_DEVICE`) waits while a posted job is not done, and, for at most
+  `WITHDRAWAL_WAIT` in all, while a withdrawal of its own class's driver that a restart may follow
+  is not over (§ Driver Restart). It is then answered, `NO_DEVICE` when the class still has no
+  driver there, and a later start signals the class's watchers. So a query received after
+  `SET_DRIVERS_DIR`'s reply sees the on-disk batch's drivers, at most the settle bound plus the
+  bound of each withdrawn device's reset (§ Withdrawal) after its pass, with no such withdrawal
+  under way. A query whose answer names a driver, live or withdrawn, is answered at once, during a
+  settle too: a class's ordinals only grow, so that answer is final. The requests that wait are
+  bounded, so they never hold every worker (§ Registry Workers). The workers and the control thread
+  share the served drivers under one lock, under which no thread makes an IPC call or logs; a reply
+  carrying a SEND derived from a driver's endpoint is sent while the lock is held, so a withdrawal,
+  which takes the driver out under the lock and ends its endpoint after, cannot delete that SEND
+  before the reply. Such a reply would otherwise reach its caller as `IPC_REPLY_TRANSFER_FAILED`
+  with no cap. The hold then spans one `SYS_IPC_REPLY` from the pooled worker, which never blocks,
+  so it adds no unbounded wait to the lock.
 
   The settle does not deadlock against the log path as long as the drivers' synchronous log calls
   reach a receiver that does not wait on devmgr. During the boot settle, before handover, that
@@ -789,9 +630,10 @@ control thread meanwhile: a step of a system sleep's device phase (`SLEEP_STEP`,
 `BRIDGE_WINDOWS`, `PRT_TABLE`, `ACPI_HOTPLUG`, `QUERY_ACPI_RESOURCES` for the SCI, an event device's
 interrupt, the reset and the sleep registers) with `QUERY_HOST_BRIDGE`, and a `QUERY_DEVICE` or
 `QUERY_DEVICE_LOCATION` whose answer a posted job can still change, that of a driver withdrawn for a
-sleep among them, until the phase is over. devmgr bounds them, so neither a compromised acpid nor
-the holders of a class SEND can hold every worker (`firmware::waits::Waits`, under the registry's
-lock):
+sleep among them, until the phase is over, or the end of a withdrawal under way of its class's
+driver, for a bounded time (§ Driver Restart). devmgr bounds them, so neither a compromised acpid
+nor the holders of a class SEND can hold every worker (`firmware::waits::Waits`, under the
+registry's lock):
 
 - one step holds a worker at a time, in a place of its own, and a second is refused, so the phase
   goes on whatever else waits;
@@ -922,6 +764,199 @@ independently of devmgr. See [`drivers/README.md`](../../drivers/README.md) for 
 
 ---
 
+## Withdrawal
+
+Withdrawing a driver devmgr bound to a PCI device, live or dead, takes the device from it in the
+order below, so a live driver ends before it loses a register, the driver's memory returns to memmgr
+only once the device's DMA is confirmed stopped or blocked
+([docs/device-management.md](../../../docs/device-management.md#dma-safe-teardown) § DMA-Safe
+Teardown), and the device is used again only once no copy of a capability on it is left. The order
+is `firmware::withdrawal`'s (`services/devmgr/firmware/src/withdrawal.rs`), host-tested there;
+`services/devmgr/src/withdrawal.rs` does what it says to the driver and its device.
+
+A driver derives what it likes from the capabilities it was given, so how long the revoke of its
+copies takes is the driver's choice, and devmgr's control thread, which serves the binds, the
+hotplug jobs, acpid and the system's sleep, waits for none of it. The thread gives the copies of
+each capability one bounded call (`SYS_CAP_REVOKE`, at most 256 capabilities,
+[docs/limits.md](../../../docs/limits.md)), which ends all a driver of the tree derives; what a call
+leaves, devmgr's reaper thread carries on
+([shared/cap-reaper](../../../shared/cap-reaper/README.md), `services/devmgr/src/ends.rs`), and it
+signals the control thread when an end a withdrawal waits for is done. The withdrawal is then *under
+way*: steps 1 to 4 have run, and the rest follow in later turns of the control loop. The room of the
+reaper's queue for every end a driver can owe is promised before the driver is started; a driver
+whose room cannot be had is not started, logged.
+
+1. devmgr sends `DESTROY_PROCESS` on the driver's process handle, which it
+   keeps while the driver is served. procmgr replies once no thread of the
+   driver runs or will run again
+   ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md#label-8-destroy_process)
+   § Label 8), so a live driver ends without a fault, and without a crash
+   report, instead of at its first access to a register the steps below take
+   from it; for a dead one, reaped or not, the destroy changes nothing. A
+   destroy whose call fails is logged, and the steps below run all the same.
+2. devmgr withdraws the device's DMA: it refuses every request on the device's DMA capability from
+   then on, whoever holds a copy, drops the device's mappings, and blocks a
+   confined device in the IOMMU (`iommu_labels::BLOCK`, which withdraws every
+   range of its domain), so no holder of a copy maps anything more and a confined
+   device reaches nothing. It keeps the Memory caps it kept for the mappings
+   and the read-only mappings that hold their frames in its hold space, which
+   keep the frames out of memmgr's pool, and unmaps the holds and deletes the
+   caps only after steps 3 to 6 have run, when the block is in place or
+   steps 3, 5, and 6 all confirm; a device that meets neither leaves them
+   held for the rest of the boot. A driver with no DMA capability skips
+   this step.
+3. devmgr clears the function's Bus Master Enable through the `Mmio` cap of
+   the function's configuration page, which it carves at the bind and
+   delegates to no driver ([`docs/pci-enumeration.md`](pci-enumeration.md)
+   § Per-Device Capability Creation), and reads the Command register back.
+   While the bit is clear the function issues no memory request of its own,
+   so it performs no DMA; a driver is given only BAR caps, so nothing it
+   passed on can set the bit again.
+4. devmgr clears the function's MSI Enable and MSI-X Enable bits and sets its Interrupt Disable
+   bit through the same page and reads the latter back, so the function no longer signals a
+   message or asserts its wired line, whoever else shares it; a bit that does not read back set is
+   logged, and does not decide whether the device is quiet, which concerns its DMA alone. devmgr
+   then begins the ends of every copy of the function's Interrupt caps, of its BAR caps and of its
+   DMA cap, one the driver sent to another process included, and those of the driver's endpoints:
+   the service endpoint, and those only its clients or devmgr hold a SEND on. An end that fails is
+   logged, and its copies count as left.
+5. devmgr waits for the ends of the BAR caps' copies, whose holder could program the device after
+   its reset. With the last of them every mapping made through them is gone.
+6. devmgr runs the reset the driver's declaration names. The VirtIO status reset maps the BAR cap
+   holding the common configuration region, writes 0 to `device_status`, and waits, bounded by
+   `RESET_TIMEOUT` (`virtio_core::pci::RESET_TIMEOUT`, 5 s), for the status to read 0, which
+   completes the reset: the device has then dropped its pending interrupt. A PCI Express Function
+   Level Reset finds the function's PCI Express capability, checks that Device Capabilities offers
+   the reset, sets Initiate Function Level Reset in Device Control, sleeps `FLR_COMPLETION_MS`
+   (`devmgr_firmware::pci`, 100 ms), and, once the Vendor ID answers, writes back the BARs and
+   Device Control as they read before the reset, which clears them, with the function's decode off
+   (`devmgr_firmware::flr`). It confirms the reset when the BARs read back as written: the next
+   bind's caps cover the addresses they hold. A declaration of no reset, of a VirtIO reset for a
+   device whose status byte no delivered BAR holds, or of a Function Level Reset the function does
+   not offer, both of which the bind finds, is never confirmed.
+7. devmgr settles the driver's memory. Every driver of a DMA
+   declaration is created `CREATE_DMA_HOLD`, so procmgr holds the driver's
+   memory on its memmgr record, out of the free pool, whether the driver
+   died on its own or was destroyed at step 1. Only when the IOMMU blocked the device
+   at step 2, or Bus Master Enable read back clear, every BAR copy
+   ended, and the reset confirmed, does devmgr send `RELEASE_HOLD` on the
+   driver's release
+   token, the third cap of the driver's create reply, which devmgr keeps
+   with the device's caps and hands to no one; procmgr then sends memmgr
+   `PROCESS_DIED`, and the memory returns to the pool
+   ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md#label-3-release_hold)
+   § Label 3). Otherwise the device may still be writing that memory:
+   devmgr logs the device, deletes the token, and never releases the hold,
+   so the memory stays quarantined on the dead driver's memmgr record,
+   counted and never handed out again, for the rest of the boot. The frames
+   a client registers with a virtio-blk driver as a region are on the
+   client's memmgr record, which no hold covers; devmgr's read-only mapping
+   of them in its hold space keeps them out of the pool, whatever the client
+   revokes or releases and if it dies, since a revoke withdraws no mapping
+   ([services/memmgr/docs/memory-pool.md](../../memmgr/docs/memory-pool.md#reclamation)
+   § Reclamation;
+   [docs/device-management.md](../../../docs/device-management.md#dma-safe-teardown)
+   § DMA-Safe Teardown). The device reaches such a frame only through a
+   standing mapping, which devmgr unmaps, with the hold mapping, only as
+   step 2 says, so such a frame too returns only once the device is
+   confirmed stopped or blocked. A status byte past the span its
+   BAR cap was carved to is not written, and a BAR copy whose revocation
+   fails leaves its mapping; either counts as an unconfirmed
+   reset.
+
+Each withdrawal resets once, and the wait for the confirmation holds devmgr's control thread (the
+settle, or a death's withdrawal) per withdrawn device for up to the bound of its reset:
+`RESET_TIMEOUT` for the VirtIO status reset, all of it for a device whose status does not read 0
+within the bound, and `FLR_COMPLETION_MS` for a Function Level Reset. A driver still running (one
+pending, one devmgr has no memory to serve, one devmgr's batch cannot record at its spawn, or one
+whose bootstrap failed after its start) is withdrawn the same way, destroyed before anything
+is taken from it. A driver that dies on its own is withdrawn when devmgr takes its
+death from the death queues; procmgr may reap it first, and holds its memory until devmgr's
+release. A driver that dies after its start and before one of its bootstrap requests sends none,
+and its death observers are bound only after its rounds, so devmgr does not wait for a request
+without bound: each wait is a receive bounded at `ipc::bootstrap::WATCH_POLL_MS` (50 ms), after
+each expiry of which devmgr reads the driver's main thread through the thread cap of its create
+reply and the clock (`ipc::bootstrap::serve_round_until`). Every driver keeps its SEND on the one
+endpoint devmgr serves rounds on, so a wait can take another driver's request: devmgr answers it
+`NO_CHILD`, reads the thread and the clock as after an expiry, and waits on. A driver that is
+dead, or whose rounds have not ended `ipc::bootstrap::ROUNDS_BOUND_MS` (12 s) after its start,
+ends them as a failed bootstrap does: devmgr logs it, destroys the process, withdraws the device,
+leaves it without a driver, and goes on with the bind's next device. devmgr binds no driver to a
+PCI device whose configuration page it cannot carve or map, since it could not clear that
+function's Bus Master Enable.
+
+A withdrawal is over once the ends of every copy are done, those of the interrupt and DMA caps
+included: a holder of one could reach the device, or keep its line masked, once it is another
+driver's. devmgr then releases the device's caps: its DMA, configuration-page and IRQ caps, which
+frees the line's binding or the message target, and its BAR caps (an `Mmio` resource's, and the
+MSI-X table's), whose range goes back to devmgr's held BAR pages, from which a later bind carves it
+again. A range is lost for the boot, logged, only when a copy of a BAR cap could not be ended or the
+table cannot record the range ([`docs/hotplug.md`](hotplug.md#removal) § Removal). Until it is
+over the driver is held in `firmware::withdrawal::Withdrawals`, and nothing else acts on its
+device:
+
+- the record stays bound, so no pass binds it, and the driver's restart waits for the end
+  (§ Driver Restart);
+- the removal of a hotplug slot's functions, and a step of a system sleep that suspends a kept
+  driver or confirms the devices quiet, take a proof from that type that no withdrawal they concern
+  is under way (`Clear`). acpid's eject and the sleep's step wait for it for at most
+  `WITHDRAWAL_WAIT` ([docs/limits.md](../../../docs/limits.md)); past it the request is refused and
+  the withdrawal goes on.
+
+Nothing waits for the ends of a driver's endpoints: a holder of a SEND reaches no device through it,
+and the driver that received on it is gone.
+
+A withdrawn driver of a platform record is destroyed first too, through its process handle, which
+devmgr keeps while the driver is served, and then the copies of the record's caps are ended the
+same way, the `Mmio`, `IoPort`, and wired-line caps devmgr carved and keeps; none of them drives a
+DMA-capable device, none is created `CREATE_DMA_HOLD`, and the device is quiet once the copies of
+its `Mmio` and `IoPort` caps are gone.
+
+procmgr's reply to the destroy covers the driver alone: processes the driver created are marked by
+it, and stopped soon after ([procmgr IPC
+Interface](../../procmgr/docs/ipc-interface.md#label-8-destroy_process) § Label 8). No driver of
+the tree creates a process or sends a copy of its register, line or DMA caps to one. One that did
+gains its child nothing: the ends above reach every copy, whoever holds it, so the
+withdrawal does not rest on the child having stopped, and a child still running that touches a
+register mapping it has lost faults, and is reported, on its own account.
+
+Every svctest boot runs this order on PCI functions without DMA: its `devmgr_on_demand_bind` phase
+has devmgr withdraw four `test-fault` fixtures bound to QEMU `pci-testdev` functions, one on its
+death after `FAULT_EXIT`, one still pending at its settle's bound, one whose bootstrap fails, and
+one that dies before its next bootstrap request, so the Bus Master Enable and Interrupt Disable
+writes, the endpoint revocation, and the BAR and configuration-page releases run; the fixture
+declares no reset and no DMA, so neither a reset nor a DMA release runs there. Every
+`--test-devices` boot runs it on one DMA-capable PCI-bound driver: svctest's `devmgr_msi_release`
+phase has the `test-dma` fixture, bound to QEMU's `edu` device and declaring no reset, exit
+(`ipc::test_dma_labels::FIXTURE_EXIT`), and devmgr withdraws it on its death, so step 2 and the hold
+of step 7 run. svctest holds copies of the fixture's register and interrupt caps from which it
+derived 600 more of each, so their ends outlast devmgr's first call and the withdrawal is under way
+until the reaper has done the rest: behind an IOMMU the block lets `RELEASE_HOLD` return the
+fixture's memory, and without one its reset is never confirmed, so the memory stays quarantined.
+Every svctest boot runs it on live drivers too: its `devmgr_sleep` phase has devmgr withdraw the
+serial, virtio-input and virtio-rng drivers for a sleep, the last two DMA-capable, and the
+framebuffer driver where one runs, while a client keeps the serial driver at its registers, and
+fails on a crash report of any of them. No svctest boot withdraws a live virtio-blk driver, since a
+sleep keeps it: the oversize-block boot withdraws one that ended in its setup, on the disk it
+refuses. The `hotplug` case withdraws one, idle, when it removes a disk
+([docs/testing.md](../../../docs/testing.md#pci-express-hotplug-hotplug-case) § PCI Express
+hotplug). No boot can place a late device write after a free, since the emulated devices complete a
+request on their own event loop, with nothing a guest can hold in flight. What every boot does run
+is the carve of each bound function's configuration page, the bind's Command register write through
+it, and the mapping helper (`with_mmio_mapped`), through which the ECAM scan maps each window. The
+Command register arithmetic, the Interrupt Disable read-back, and the Function Level Reset with the
+restoring of the BARs are host-tested in the devmgr firmware crate, and the held reclaim the order
+rests on in procmgr's process table (`process_table::dma_holds`): a started held child's reclaim is
+parked at its teardown until the release on its token. No boot measures the held pages against
+memmgr's pool, since only a fatal service may hold a child and svctest is none. The order in which
+devmgr deletes its mapping caps at a withdrawal has no boot, for the same reasons. Nor has the
+deletion of a lent cap in a virtio-blk reply that fails: it needs the driver's client to die, or run
+out of slots, mid-request, and no test process can call the driver, since only vfsd and fatfs hold a
+SEND on it (svctest's devmgr phase checks that `QUERY_DEVICE` on a registry SEND of the client kind
+is refused for its kind).
+
+---
+
 ## Driver Restart
 
 devmgr restarts a served driver that dies: it starts the same driver again on the same device
@@ -986,12 +1021,12 @@ The death is restarted when every check passes, in this order:
    its entry under `/system/services/drivers/`, never from a boot module or an image kept from boot.
    A driver started through `BIND_DRIVERS` from another directory is never restarted.
 4. **Quiet.** The withdrawal confirmed the device quiet: Bus Master Enable read back clear, every
-   copy of its BAR caps revoked, and the reset its driver declares confirmed
+   copy of its BAR caps ended, and the reset its driver declares confirmed
    ([docs/device-management.md](../../../docs/device-management.md) § DMA-Safe Teardown). An
    IOMMU's block of the device does not suffice: it releases the dead driver's memory, but the
    new instance's bind enables the device's bus mastering again, under a new domain. A platform
-   device has no DMA and is quiet once its caps are taken. The withdrawal also released the
-   driver's DMA hold, or it held none.
+   device has no DMA and is quiet once every copy of its register and port caps has ended. The
+   withdrawal also released the driver's DMA hold, or it held none.
 5. **Within the budget.** The record's restart budget has room: `restart_budget::RestartBudget`
    ([shared/restart-budget](../../../shared/restart-budget/README.md)), `RESTART_BURST` restarts in
    a `RESTART_WINDOW_NS` window, the bound svcmgr applies to a service, carried from each instance
@@ -999,9 +1034,16 @@ The death is restarted when every check passes, in this order:
    restarting in a loop; a rarer death always restarts. Only a restart that passes every other
    check is charged.
 
-The first three are read in the hold of the registry lock that takes the dead driver out, which
-also posts the restart as a registry job, so a `QUERY_DEVICE` from then on that would find no
-driver waits until the restart's settle ends. The last two are read once the withdrawal is done.
+The first three are read in the hold of the registry lock that takes the dead driver out, which also
+counts the withdrawal in the class's list (`firmware::served::Served::returns`), so a `QUERY_DEVICE`
+of the class from then on that would find no driver waits for the restart. The last two are read
+once the withdrawal is over (§ Withdrawal), in a later turn of the control loop when the driver
+derived more than one call ends, and the restart job is posted then, whose settle such a query waits
+out. How long the withdrawal takes is the driver's choice, so a query waits for withdrawals under
+way at most `WITHDRAWAL_WAIT` in all (10 s, [docs/limits.md](../../../docs/limits.md),
+`firmware::waits::query_wait`), and is then answered `NO_DEVICE`; a later start signals the class's
+watchers. A withdrawal of another class's driver holds no query up.
+
 A refused restart is logged with its reason, and the record stays bound with no driver, as a
 withdrawal leaves it.
 
@@ -1016,7 +1058,7 @@ driver, or by a version that declares another interrupt, is not started in its p
 record to the driver as a pass does, which delivers the new instance the device's caps again: a PCI
 device's BARs, carved again from the held BAR pages its withdrawal gave them back to, its interrupt,
 and its DMA grant and IOMMU domain; a platform record's resources, which devmgr cannot carve again
-once released, kept from the dead instance's withdrawal, every copy derived from them revoked, and
+once released, kept from the dead instance's withdrawal, every copy derived from them ended, and
 delivered again. Each instance gets a new catalog entry, and so a new device badge, so a late death
 post of the dead instance names no live driver.
 
@@ -1102,16 +1144,16 @@ retried is `read_retryable` in `services/devmgr/src/decls.rs`.
 
 A client recovers from a restart the same way every time. Its calls on the dead instance fail once
 the withdrawal revokes the endpoint, `QUERY_DEVICE` answers `WITHDRAWN` at the dead instance's
-ordinal, and its `WATCH_CLASS` watch is signalled at the withdrawal and again when the new
-instance is served. A `QUERY_DEVICE` at the next ordinal (`first_device_from`) then waits for the
-restart's settle and names the new instance, or answers `NO_DEVICE` when the restart was refused or
-failed, and between the retries of a refused start (§ Create retry), whose served instance
-signals the watch as any new instance does. A client re-registers with the new instance whatever
-it registered with the dead one. `ipc::refresh_device` is the look a client makes at its class on
-a signal. The `std` clients that follow a class for their run (the terminal, gdbstub and
-debug-echo) do it through [shared/device-tracker](../../../shared/device-tracker/README.md), whose
-crate documentation states the contract they keep; logd's sinks and entropyd re-resolve this way
-in their own loops.
+ordinal, and its `WATCH_CLASS` watch is signalled at the withdrawal and again when the new instance
+is served. A `QUERY_DEVICE` at the next ordinal (`first_device_from`) then waits for the restart's
+settle and names the new instance, or answers `NO_DEVICE` when the restart was refused or failed,
+when the withdrawal outlasts the query's bound (§ When a driver restarts), and between the retries
+of a refused start (§ Create retry), whose served instance signals the watch as any new instance
+does. A client re-registers with the new instance whatever it registered with the dead one.
+`ipc::refresh_device` is the look a client makes at its class on a signal. The `std` clients that
+follow a class for their run (the terminal, gdbstub and debug-echo) do it through
+[shared/device-tracker](../../../shared/device-tracker/README.md), whose crate documentation states
+the contract they keep; logd's sinks and entropyd re-resolve this way in their own loops.
 
 ### Root disk
 

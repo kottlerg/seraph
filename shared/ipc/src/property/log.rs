@@ -24,7 +24,8 @@ use crate::log_control::{
     list_request,
 };
 use crate::log_flush::{
-    self as flush, FLUSH_INVALID, FLUSH_PENDING, FLUSHED, Flush, FlushAnswer, FlushRequest, Next,
+    self as flush, FLUSH_GONE, FLUSH_INVALID, FLUSH_PENDING, FLUSHED, Flush, FlushAnswer,
+    FlushRequest, Next,
 };
 use crate::log_labels::{Class, LogOp, OwnerId};
 use crate::log_query::{
@@ -1538,13 +1539,15 @@ pub(crate) fn flush_request_holds(msg: &IpcMessage)
 /// [`FlushAnswer::take`] reads a reply without a capability by its label and
 /// words: [`FLUSHED`] and one word as flushed for that token,
 /// [`FLUSH_PENDING`] and two as pending for the first with the second as its
-/// hint, at most `u32::MAX`, and as refusals [`FLUSH_INVALID`] and no word and
+/// hint, at most `u32::MAX`, [`FLUSH_GONE`] and no word as an earlier
+/// instance's token, and as refusals [`FLUSH_INVALID`] and no word and
 /// the request gate's with one of its codes, 1 to 5. Any other reply is
 /// malformed, and each capability it carries is deleted. The reply
 /// [`FlushAnswer::reply`] builds reads the same.
-/// [`flush::next`] ends the wait on any answer but a pending one, and on a
-/// pending one once no time is left, and else asks again with its token after
-/// the hint clamped to 1 ms and the time left.
+/// [`flush::next`] ends the wait on any answer but a pending one and a gone
+/// token, and on those once no time is left. Else it asks again: with the pending
+/// answer's token after the hint clamped to 1 ms and the time left, or for a
+/// new flush (token 0) after 1 ms.
 pub(crate) fn flush_answer_holds(reply: &IpcMessage, elapsed_ms: u64, bound_ms: u32)
 {
     let mut deleted = Deleted::default();
@@ -1556,6 +1559,7 @@ pub(crate) fn flush_answer_holds(reply: &IpcMessage, elapsed_ms: u64, bound_ms: 
         _ if !reply.caps().is_empty() => Err(Fault::Malformed),
         (FLUSHED, 1) => Ok(FlushAnswer::Flushed { token }),
         (FLUSH_PENDING, 2) => Ok(FlushAnswer::Pending { token, retry_ms }),
+        (FLUSH_GONE, 0) => Ok(FlushAnswer::Gone),
         (FLUSH_INVALID, 0) => Err(Fault::Refused(FLUSH_INVALID)),
         (gate::REQUEST_REFUSED, 1) if (1..=5).contains(&token) =>
         {
@@ -1579,6 +1583,10 @@ pub(crate) fn flush_answer_holds(reply: &IpcMessage, elapsed_ms: u64, bound_ms: 
         Ok(FlushAnswer::Pending { .. }) if left > 0 => Next::Again {
             token,
             wait_ms: u64::from(retry_ms).max(1).min(left),
+        },
+        Ok(FlushAnswer::Gone) if left > 0 => Next::Again {
+            token: 0,
+            wait_ms: 1,
         },
         _ => Next::Done,
     };

@@ -179,7 +179,7 @@ const DRAIN_LINE: &str = "logd_sessions drain line ";
 const DRAIN_BEFORE_REVOKE: u64 = 17;
 
 /// The most lines the ending session's sender has answered before it waits
-/// for the revoke: below the 32 entries logd keeps of one sender at its
+/// for the revoke: below the 82 entries logd keeps of one sender at its
 /// smallest history (services/logd/docs/ipc-interface.md § History), so
 /// every line logd answered is still in the history when [`check_end`]
 /// counts them, however late svctest revokes.

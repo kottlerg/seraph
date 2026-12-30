@@ -262,6 +262,7 @@ dependencies = [
  "boot-policy",
  "boot-protocol",
  "byte-size",
+ "cap-reaper",
  "death-set",
  "devmgr-firmware",
  "driver-binding",
@@ -1339,6 +1340,7 @@ version = "0.1.8"
 dependencies = [
  "bench",
  "byte-size",
+ "crash-report",
  "crashd-core-file",
  "crashd-oom-hold",
  "driver-binding",

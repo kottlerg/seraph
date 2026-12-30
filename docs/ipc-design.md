@@ -53,7 +53,11 @@ one passes it on or deletes it at the same cost whether one thread waits on the 
 thousand.
 
 A call that carries a capability a receive was made through ends the receives before it sends, in
-the caller's thread, so the server that takes the message ends none. A receive made through the
+the caller's thread, so the server that takes the message ends none. A revoke, a move and such a
+call end the receives before they return, but each entry of one wakes a bounded number of the
+threads that waited, and the kernel's reaper wakes the others, soon after
+([ipc-internals.md](../core/kernel/docs/ipc-internals.md) § Wait Queues), so none of the three takes
+longer the more threads the endpoint's other holders keep waiting. A receive made through the
 capability after that, by another thread of the caller, and before the server takes the message
 keeps the message's capabilities with the caller: the message arrives without them. When the last
 capability with the Receive right is one that came in a message, or was derived from one that did,

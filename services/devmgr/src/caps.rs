@@ -13,6 +13,8 @@
 use firmware::resource::SpanTable;
 use std::os::seraph::StartupInfo;
 
+use crate::withdrawal::Withdrawals;
+
 /// An ACPI reclaimable-region Memory cap with its physical range.
 #[derive(Clone, Copy)]
 pub struct AcpiRegion
@@ -139,18 +141,8 @@ pub struct DevmgrCaps
     // out of them, keeping every remainder.
     pub apertures: SpanTable<u64>,
 
-    /// The held BAR pages: pages of PCI functions' BARs that no bind holds,
-    /// moved out of [`Self::apertures`] or given back to them. A hot-added
-    /// function's are moved here when its BARs are placed, a boot-scanned
-    /// one's behind a managed hotplug slot when its slot is managed, and the
-    /// BAR caps of a withdrawn driver's device, or of a bind that failed, are
-    /// given back here (`bind::PciDeviceCaps::release`). A bind carves a function's BAR caps
-    /// from here first ([`crate::carve_bar`]); a region grant, which carves
-    /// from the apertures alone, never reaches them, and no placement in a
-    /// slot's windows, which takes only what the apertures hold, lands on
-    /// them. A hotplug removal returns those of the removed functions to the
-    /// apertures (`firmware::hotplug::remove`).
-    pub slot_bars: SpanTable<u64>,
+    /// The drivers' withdrawals, and the held BAR pages they give back to.
+    pub withdrawals: Withdrawals,
 
     /// The `Mmio` cap of every scanned ECAM window, kept apart from the
     /// apertures so no BAR carve can reach configuration space: devmgr
@@ -232,7 +224,7 @@ impl DevmgrCaps
             irq_range_cap: 0,
             firmware: std::sync::Arc::new(Firmware::new(info.self_aspace)),
             apertures: SpanTable::new(),
-            slot_bars: SpanTable::new(),
+            withdrawals: Withdrawals::new(),
             config_space: SpanTable::new(),
             config_pages: Vec::new(),
             ecam_windows: Vec::new(),

@@ -122,14 +122,17 @@ log have written the lines it had taken, for at most 5 s (`log::LOG_CALL_TIMEOUT
 logged before the request, a harness's pass marker and crash reports among them, reach the serial
 console before the platform stops. logd answers at once when no sink holds the log or the one that
 does is stalled; without the seed, on a refusal, or with no answer, pwrmgr acts without the wait
-(`ipc::log_flush::wait` holds the steps). These three, `SHUTDOWN` without `SHUTDOWN_AFTER_FAILURE`,
-are an orderly end: the flush carries `ORDERLY`, so logd also clears its persistent store and the
-next boot shows none of this boot's lines, and the `SLEEP` or `RESET` pwrmgr then calls on acpid
-carries `acpid_labels::END_ORDERLY` as its end. When the power-off or reset returns and the
-platform runs on, pwrmgr flushes once more with `RESUME`, so logd reopens its persistent store and a
-failure that follows is kept for the next boot. A `SHUTDOWN` with `SHUTDOWN_AFTER_FAILURE` is not:
-its flush is a plain one, without `ORDERLY`, so logd keeps its persistent store and the next boot
-shows the failure that led to it, and its `SLEEP` carries `acpid_labels::END_ABRUPT`.
+(`ipc::log_flush::wait` holds the steps). A logd that ends within the wait is followed by its next
+instance: the wait asks that one for a new flush of the same kind within the same 5 s, and the lines
+the ended one held unwritten are lost with it. These three, `SHUTDOWN` without
+`SHUTDOWN_AFTER_FAILURE`, are an orderly end: the flush carries `ORDERLY`, so logd also clears its
+persistent store and the next boot shows none of this boot's lines, and the `SLEEP` or `RESET`
+pwrmgr then calls on acpid carries `acpid_labels::END_ORDERLY` as its end. When the power-off or
+reset returns and the platform runs on, pwrmgr flushes once more with `RESUME`, so logd reopens its
+persistent store and a failure that follows is kept for the next boot. A `SHUTDOWN` with
+`SHUTDOWN_AFTER_FAILURE` is not: its flush is a plain one, without `ORDERLY`, so logd keeps its
+persistent store and the next boot shows the failure that led to it, and its `SLEEP` carries
+`acpid_labels::END_ABRUPT`.
 
 A `SHUTDOWN` that fails is answered `INVALID_REQUEST` or not at all when the platform stops. Its
 steps before that answer are each bounded, 45 s together on x86-64 and 15 s on RISC-V, and a

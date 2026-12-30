@@ -471,7 +471,10 @@ fn core_died(
 /// the orderly end of a requested power-off or reset or a plain barrier.
 /// Returns at once without the
 /// seed, and as soon as logd answers flushed, refuses, or does not answer;
-/// the steps are `ipc::log_flush::wait`'s. Logs, allocates and frees nothing,
+/// the steps are `ipc::log_flush::wait`'s. A logd that dies within the wait is
+/// followed by its next instance, which takes the flush, its kind included. How
+/// the wait ended changes nothing: the machine stops either way, and a line
+/// about it would need a flush of its own. Logs, allocates and frees nothing,
 /// since the core-death power-off runs it with [`ALLOCATOR`] armed: the
 /// request and reply are on the stack, and the clock and the sleep are
 /// system calls.
@@ -484,7 +487,7 @@ pub(crate) fn drain_log(bound_ms: u32, flush: Flush)
     }
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let start = Instant::now();
-    ipc::log_flush::wait(
+    let _ = ipc::log_flush::wait(
         bound_ms,
         flush,
         || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),

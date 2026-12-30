@@ -209,7 +209,7 @@ skipping levels, risks deadlock.
    claimant). A timed notification or event-queue wait arms its sleep-list entry inside the
    source-lock critical section that commits its park (`arm_timed_park`), before any waker can claim
    it. The multi-waiter drains — the endpoint's send/recv drain (`release_waiters`), its interrupt
-   drain (`interrupt_receives`) and the Notification, EventQueue, and WaitSet destroy wakes
+   drain (`wake_ended`) and the Notification, EventQueue, and WaitSet destroy wakes
    (`interrupt_waiters_batch`) — instead HOLD the source lock across each waiter's pop, claim and
    `enqueue_and_wake` (sound precisely because the order is canonical, and `wake_in_flight = 1` per
    waiter blocks a racing `dealloc(waiter)` unlink from freeing a TCB mid-wake), for one batch of
@@ -483,7 +483,7 @@ skipping levels, risks deadlock.
     the slot. The claimant's window is two stores with interrupts masked, holding no lock and
     calling nothing, so the spin is bounded by a constant and no lock the spinner holds is one the
     claimant needs. A holder of the endpoint's `ep.lock` that scans the tables (a call that found no
-    receiver on its own CPU, `release_waiters`, `interrupt_receives`) spins on a tentative record,
+    receiver on its own CPU, `release_waiters`, `cut_receives`) spins on a tentative record,
     which its receiver has published and not yet settled. The receiver, on its own CPU with
     interrupts masked, makes a few loads (the endpoint's `send_nonempty` and `receivers`, its
     capability's slot header) and one store to settle it; it holds no lock, takes none and calls
@@ -545,10 +545,11 @@ their own orderings (§ Atomic Ordering Invariants). The words of the idle-CPU s
 tick reads them.
 
 **Lock primitive.** All locks above except the derivation tree lock are `crate::sync::Spinlock`
-(IRQ-disabling); the derivation tree lock is a bare spin lock (below). Hold-time MUST be bounded
-(target ~10 µs on x86_64); a registry walk's hold is one batch (rule 3) and a multi-waiter
-drain's one batch of wakes (rule 5); no page-table walks, buddy allocations, IPC
-syscalls, or other long-latency operations under any spinlock.
+(IRQ-disabling, first come first served); the derivation tree lock is a bare spin lock (below), and
+the two leaf locks of the reaper's work are `crate::sync::BargingLock` (IRQ-disabling, with no
+queue; below). Hold-time MUST be bounded (target ~10 µs on x86_64); a registry walk's hold is one
+batch (rule 3) and a multi-waiter drain's one batch of wakes (rule 5); no page-table walks, buddy
+allocations, IPC syscalls, or other long-latency operations under any spinlock.
 
 **Direct map split lock.** The lock of `mm::direct_map`'s table reserve, a `crate::sync::Spinlock`,
 serialises the reserve's free list and the splits of the direct map's 2 MiB leaves that draw from it
@@ -578,9 +579,20 @@ one thread's withdrawal and the free of one table each hold it once, for at most
 **Mapping-record lock.** The lock of an `Mmio` object's mapping records (`cap::mmio_mappings`), a
 `crate::sync::Spinlock`, is a leaf taken alone, for one look over the object's four records.
 
-**Reaper queue lock.** The lock of `cap::reaper`'s queue, a `crate::sync::Spinlock`, is a leaf taken
-alone: a hand-over takes it with no other lock held, for one push, and signals the reaper's bell, a
-notification with its own `sig.lock`, after it has released it; the reaper takes it for one pop.
+**Reaper queue lock.** The lock of `cap::reaper`'s queue, a `crate::sync::BargingLock`, is a leaf
+taken alone: a hand-over takes it with no other lock held, for one push, and signals the reaper's
+bell, a notification with its own `sig.lock`, after it has released it; the reaper takes it for one
+pop.
+
+**Unfinished-delete lock.** The lock of `cap::hosted`'s list, a `crate::sync::BargingLock`, is a
+leaf taken alone, for one change of the list. Only a delete that gives up its CPU before its
+teardown is over, the undo of a create whose thread was stopped, the end of a thread that owes such
+a delete, and the reaper take it ([capability-internals.md](capability-internals.md) § Unfinished
+Deletes, "What a delete waits for here").
+
+Both serve the whole machine and are held for a few instructions, so neither has a queue. A
+`Spinlock` passes to the CPU that has waited longest; on a machine whose virtual CPUs outnumber the
+host's, that CPU may not be running, and each one behind it waits for its turn on the host as well.
 
 **Sleep operation lock.** The lock of the one sleep under way (`system_sleep`'s `OPERATION`, a
 `crate::sync::Locked`), is a leaf taken alone: a caller of `SYS_SYSTEM_SLEEP`, the boot CPU's idle

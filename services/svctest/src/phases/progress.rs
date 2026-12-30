@@ -46,7 +46,8 @@ pub(super) const WAIT_BOUND: Duration = Duration::from_secs(300);
 /// How often [`Progress::look`] reads the history at most.
 const LOOK_INTERVAL: Duration = Duration::from_millis(100);
 
-/// svctest's `logd.query` seed, 0 until [`arm`] or when it has none.
+/// This process's `logd.query` seed, 0 until [`arm`] or when it has none: a
+/// role that waits here is seeded with it and arms it itself.
 static QUERY: AtomicU64 = AtomicU64::new(0);
 
 /// Keep `query`, svctest's `logd.query` seed, for [`Progress::start`].
@@ -91,11 +92,18 @@ impl Progress
         }
     }
 
-    /// A wait that begins now, its history read through svctest's own seed
-    /// ([`arm`]).
+    /// A wait that begins now, its history read through this process's seed
+    /// ([`arm`]). It panics in a process that armed none, which would see no
+    /// progress whatever the system did.
     pub(super) fn start() -> Self
     {
-        Self::new(QUERY.load(Ordering::Acquire))
+        let query = QUERY.load(Ordering::Acquire);
+        assert_ne!(
+            query, 0,
+            "a wait on the system's progress in a process that armed no logd.query seed \
+             (progress::arm)"
+        );
+        Self::new(query)
     }
 
     /// The wait with `stall` in place of [`STALL_BOUND`], for work that may

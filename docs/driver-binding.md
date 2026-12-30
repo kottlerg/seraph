@@ -436,7 +436,7 @@ at `BIND_DRIVERS`, and for a hot-added device:
 6. Record the driver in the pass's settle batch; the settle, the serving of ready drivers, and
    the withdrawal of the rest are unchanged
    ([responsibilities.md](../services/devmgr/docs/responsibilities.md#responsibilities)
-   § Responsibilities).
+   § Responsibilities and § Withdrawal).
 
 `BIND_DRIVERS` (gated on `BIND_AUTHORITY`) carries a directory cap and its absolute path; devmgr
 replies at once and its control thread runs a drivers-directory pass over it against the records

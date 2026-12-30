@@ -223,9 +223,9 @@ stored.
 | `SYS_MEMORY_WRITE` | `offset_pages` (1), `page_count` (2), `src_va` (3) |
 | `SYS_MEMORY_COPY` | `dst_offset` (1), `page_count` (2), `src_offset` (4) |
 
-`SYS_CAP_DELETE` is continued too, between two steps of the teardown of a `CSpace` or an
-`AddressSpace` it freed. It advances no argument: the next entry, made with the same handle, goes on
-with the teardown (§ `SYS_CAP_DELETE` (31)).
+`SYS_CAP_DELETE` is continued too, between two steps of the teardown of the object it freed, or of
+the wakes of threads that waited on an endpoint. It advances no argument: the next entry, made with
+the same handle, goes on with what is left (§ `SYS_CAP_DELETE` (31)).
 
 Every other register keeps what the thread entered with, the syscall number's among them (`rax`
 on x86-64, `a7` on RISC-V). The argument registers of the seven calls in the table are therefore not
@@ -458,13 +458,17 @@ unspecified, and the returned count register's cap count is the authority.
 
 **Receive capabilities:** A message that carries a capability with the Receive right on an endpoint
 that a receive was made through ends the receives waiting on that endpoint, with `Interrupted`,
-before the call sends, in the caller's thread, so the server that takes the message ends none. Every
-other check of the call comes first, that the called endpoint has a receiver included, so a refused
-call has ended no receive, but for one: when the last Receive capability of the called endpoint goes
-while the call ends the receives, the call returns `NoReceiver` with the receives ended. A receive
-made through the capability after that, by another thread of the caller and before the server takes
-the message, leaves the message's capabilities with the caller: the message is delivered with none
-([ipc-design.md](../../../docs/ipc-design.md) § Endpoints).
+before the call sends, in the caller's thread, so the server that takes the message ends none. The
+call itself wakes at most 16 of the threads that waited on the endpoints' queues, for all the
+capabilities together, and one more for each capability on an endpoint whose receives have been
+ended 65,536 times since the first thread still in its queue began to wait. The kernel's reaper
+wakes the others, soon after: a thread whose receive the call ended can return from it after the
+call has. Every other check of the call comes first, that the called endpoint has a receiver
+included, so a refused call has ended no receive, but for one: when the last Receive capability of
+the called endpoint goes while the call ends the receives, the call returns `NoReceiver` with the
+receives ended. A receive made through the capability after that, by another thread of the caller
+and before the server takes the message, leaves the message's capabilities with the caller: the
+message is delivered with none ([ipc-design.md](../../../docs/ipc-design.md) § Endpoints).
 
 **Data words:** A message of at most `MSG_REGS_DATA_MAX` (6) data words travels in the
 message registers (§ Calling Convention): the kernel reads the caller's words from MR0 onward and
@@ -1156,9 +1160,12 @@ call sees it half done, and it leaves a concurrent `SYS_CAP_REVOKE` on an ancest
 (see [capability-internals.md](capability-internals.md) § Move).
 
 Moving a capability with the Receive right on an endpoint that a receive was made through ends the
-receives waiting on that endpoint, as `SYS_CAP_DELETE` describes, before the call returns. The right
-is not lost, so they return `Interrupted`. Its transfer in a message ends them too: a `SYS_IPC_CALL`
-in the caller's thread, before it sends, and a `SYS_IPC_REPLY` before it returns.
+receives waiting on that endpoint, whichever capability they were made through, before the call
+returns: none of them takes a call after it. The right is not lost, so they return `Interrupted`,
+but not all by the time this call returns: it wakes at most 16 of the threads that waited on the
+endpoint's queue, and the kernel's reaper wakes the others, soon after. Its transfer in a message
+ends the receives too: a `SYS_IPC_CALL` in the caller's thread, before it sends, and a
+`SYS_IPC_REPLY` before it returns. Each wakes as many as § `SYS_IPC_CALL` states.
 
 **Arguments:**
 
@@ -1395,9 +1402,14 @@ and split as before. A delete or a move of it leaves what is still below it aliv
 wants the subtree gone repeats the revoke until it returns 0 before it deletes the target.
 
 Revoking a capability with the Receive right on an endpoint that a receive was made through ends the
-receives waiting on that endpoint, as `SYS_CAP_DELETE` describes, before the call returns. When the
-call returns 0, that holds of every descendant, whichever call or thread ended it: no receive made
-through one takes a call. A thread whose receive another CPU ended can return just after.
+receives waiting on that endpoint, whichever capability they were made through, before the call
+returns: with `Interrupted`, or, when no capability with the right is left, with `NoReceiver`. When
+the call returns 0, that holds of every descendant, whichever call or thread ended it: no receive
+made through one takes a call. The threads can return from those receives after the call has: each
+call wakes at most 16 of those that waited on the endpoints' queues, for all endpoints together, and
+one more each time it ends the receives of an endpoint whose receives have been ended 65,536 times
+since the first thread still in its queue began to wait. The kernel's reaper wakes the others, soon
+after, also when the call returns `Interrupted` and is not made again.
 
 **Errors:** `InvalidCapability` (also: the target was deleted, moved or revoked through an ancestor
 between two calls); `InvalidState` (a corrupted derivation link was found — the revoke is incomplete
@@ -1460,12 +1472,14 @@ binding's reference; see
 [capability-internals.md](capability-internals.md#kernel-object-reference-counting) § Kernel Object
 Reference Counting). The caller's own `Thread` object is treated differently, as below.
 
-How long the free of a `CSpace` or an `AddressSpace` takes is the choice of whoever filled it, so
-when the capability was the `CSpace`'s own the delete makes it in steps, each of a length that does
-not grow with what the object held but for the object of a device capability a `CSpace` holds, which
-goes in one step with every mapping or binding made through it
-([capability-internals.md](capability-internals.md#teardown) § Teardown). Between two steps the call
-gives its CPU up as § Continued Syscalls describes, with these points of its own:
+How long the free of an object takes is the choice of whoever filled it, or attached to it: the
+slots of a `CSpace`, the death observers of a `Thread`, the threads that wait on an endpoint, an
+event queue, a wait set or a notification. So when the capability was the `CSpace`'s own the delete
+makes the free in steps, each of a length that does not grow with what the object held, but for the
+object of a device capability, which goes in one step with every mapping or binding made through it
+([capability-internals.md](capability-internals.md#teardown) § Teardown). The wakes of the receives
+that a delete ends (below) are made in the same steps, whoever's the capability was. Between two
+steps the call gives its CPU up as § Continued Syscalls describes, with these points of its own:
 
 - The slot is freed by the first entry, and the handle names nothing from then on, for every thread.
   A later entry with the same handle by the same thread goes on with the free.
@@ -1474,19 +1488,20 @@ gives its CPU up as § Continued Syscalls describes, with these points of its ow
   delete leaves nothing behind.
 - To its caller the call returns once, 0, with the object's memory back in the Memory object it was
   retyped from.
-- No other object is freed in steps: a delete that frees an event queue, a wait set or a `Thread` of
-  the caller's own takes the interrupts pending on its CPU between two steps, and gives the CPU to
-  no thread until it returns.
-- The exception: a thread that makes a delete of another such object before the first has returned
-  (in an upcall handler, at a run-limit fault, or because a debugger wrote its registers) has the
-  second freed without it when that one must give up the CPU. The second call then returns 0 at
-  once, and its object is freed soon after, as one the reaper has; the first is unaffected.
+- What was made through the capability has ended when the first entry leaves the CPU: the mappings
+  and bindings made through a device capability are gone, and no call is given to a receive made
+  through a Receive one. What a later entry goes on with is the free, and the wakes.
+- The exception: a thread that makes another delete before the first has returned (in an upcall
+  handler, at a run-limit fault, or because a debugger wrote its registers) has the second finished
+  without it when that one must give up the CPU, whatever its object is. The second call then
+  returns 0 at once with the rest left to the reaper: its object is freed, and the threads that
+  waited on its endpoint return, soon after. The first is unaffected.
 
 Deleting a capability with the Receive right on an endpoint that a receive was made through ends
 every receive waiting on that endpoint, whichever capability it was made through, before the call
-returns: with `Interrupted`, or, when the capability was the last such one, with `NoReceiver`, as
-every queued call ends then. When the last one had come in a message, or was derived from one that
-had, the reaper ends the queued calls, soon after the call returns
+returns (but for the exception above): with `Interrupted`, or, when the capability was the last such
+one, with `NoReceiver`, as every queued call ends then. When the last one had come in a message, or
+was derived from one that had, the reaper ends the queued calls, soon after the call returns
 ([ipc-design.md](../../../docs/ipc-design.md) § Endpoints).
 
 Refused with `InvalidState`, the capability left in place, for one case: a thread may not delete any
@@ -3900,10 +3915,6 @@ call's extension.
 Put the machine to sleep, ACPI S3 on x86-64 and SBI System Suspend on riscv64
 ([power-management.md](../../../docs/power-management.md) § The Sleep Entry).
 
-**Implementation status.** Complete on riscv64. On x86-64 the call makes every check below, stops
-the other CPUs for the last one, and then returns `NotSupported` in place of the sleep: it has no
-resume path yet ([#1934](https://github.com/kottlerg/seraph/issues/1934)).
-
 **Arguments:**
 
 | # | Name | Description |
@@ -3938,12 +3949,17 @@ The checks are made in this order, and the first that fails gives the error:
    placed on another only when the boot CPU cannot take it (§ `SYS_IRQ_ROUTE`).
 6. No other sleep is under way, and the result of the last one was read by its caller, else
    `InvalidState`.
-7. Every other CPU stops ([cpu-stop.md](cpu-stop.md) § The stop), else `Interrupted`.
+7. Every other CPU stops ([cpu-stop.md](cpu-stop.md) § The stop), and none is started again before
+   the last has stopped, else `Interrupted`.
 8. With the other CPUs stopped and no interrupt left to take, both conditions of the lines in one
    hold of the routing lock: check 5 again, and no binding of a line owes an acknowledgement, else
    `Interrupted`. A binding owes one from its creation and from each delivery until its
    `SYS_IRQ_ACK`. A message-signaled target owes nothing.
-9. The platform takes the entry, else `NotSupported`.
+9. On x86-64 the boot CPU's local APIC holds no device interrupt it accepted and did not serve,
+   else `Interrupted`.
+10. The platform takes the entry, else `NotSupported`. On x86-64 that is a machine still running one
+    second after the write, as for a sleep type that names no state it can enter. The type is the
+    caller's to get right: one that names S5 powers the machine off.
 
 A call that any of these refuses leaves the machine as it was: every CPU runs, and no line changed.
 `Interrupted` means that something wants the machine awake, or that a CPU was too busy to stop, so

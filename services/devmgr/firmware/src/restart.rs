@@ -255,9 +255,10 @@ pub fn same_driver(
 /// Whether a start of a driver again on `record`, a restart's or a retry's, is
 /// made: the record is still bound, by `pci` for a PCI record and by
 /// `platform`, the platform records' states in record order, for a platform
-/// record. A record removed while its start was pending (a hotplug removal) is
-/// not, nor one another function has taken over since, so no step of the start,
-/// the read of the drivers directory's index first, is made for it.
+/// record. A record removed while its start was pending (a hotplug removal), or
+/// whose slot is being emptied, is not, nor one another function has taken over
+/// since, so no step of the start, the read of the drivers directory's index
+/// first, is made for it.
 #[must_use]
 pub fn record_still_bound(record: RecordId, pci: &PciRecords, platform: &[RecordState]) -> bool
 {
@@ -929,6 +930,10 @@ mod tests
             "another function's record since"
         );
         assert!(record_still_bound(id(&pci, 1), &pci, &[]));
+        // Defect caught: a driver started behind a slot while the withdrawals
+        // of its removal are under way.
+        pci.mark_leaving(1);
+        assert!(!record_still_bound(id(&pci, 1), &pci, &[]), "leaving");
         let platform = [RecordState::Bound, RecordState::Removed];
         assert!(record_still_bound(RecordId::Platform(0), &pci, &platform));
         assert!(!record_still_bound(RecordId::Platform(1), &pci, &platform));

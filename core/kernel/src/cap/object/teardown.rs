@@ -676,8 +676,12 @@ impl Kernel
 
 /// The steps for the objects no thread is bound to, which need nothing but the
 /// stack for what they leave unreferenced.
+///
+/// The long ones are out of line, so that the delete of a small object pays for
+/// no frame of theirs.
 impl Objects for CascadeStack
 {
+    #[inline(never)]
     fn stop_thread(&mut self, thread: Object) -> Stopped
     {
         // SAFETY: a refcount-0 ThreadObject; no lock is held.
@@ -689,12 +693,14 @@ impl Objects for CascadeStack
         }
     }
 
+    #[inline(never)]
     fn release_thread_observers(&mut self, thread: Object) -> Step
     {
         // SAFETY: `stop_thread` stopped it; no lock is held.
         More(unsafe { super::release_thread_observers(header_of(thread), self) }).into()
     }
 
+    #[inline(never)]
     fn free_thread(&mut self, thread: Object)
     {
         // SAFETY: `stop_thread` stopped it, and its observers are released; no
@@ -702,6 +708,7 @@ impl Objects for CascadeStack
         unsafe { super::free_thread(header_of(thread), self) };
     }
 
+    #[inline(never)]
     fn wake_receivers(&mut self, endpoint: Object, at: &mut u64) -> Step
     {
         // SAFETY: the header starts an EndpointObject, live by the teardown's
@@ -737,11 +744,17 @@ impl Objects for CascadeStack
 
     fn has_storage(&self, source: Object) -> bool
     {
+        let header = header_of(source);
         // SAFETY: a refcount-0 source, live until its free.
-        let end = unsafe { storage_end(source) };
-        end > PAGE_BYTES
+        let obj_type = unsafe { header.as_ref() }.obj_type;
+        // The other sources take a page at most (`ipc::endpoint` asserts it).
+        let has_buffer = matches!(obj_type, ObjectType::EventQueue | ObjectType::WaitSet);
+        // A page is a class, so the rounding to one changes nothing here.
+        // SAFETY: as above.
+        has_buffer && unsafe { source_bytes(header) } > PAGE_BYTES
     }
 
+    #[inline(never)]
     fn clear_storage(&mut self, source: Object, at: &mut u64) -> Step
     {
         // SAFETY: as above.
@@ -1260,10 +1273,10 @@ fn poll_step<F: Future>(future: Pin<&mut F>) -> Poll<F::Output>
 fn one_step<R>(step: impl FnOnce() -> R) -> R
 {
     crate::percpu::preempt_disable();
-    let before = held_state();
+    let before = cfg!(debug_assertions).then(held_state);
     let made = step();
     debug_assert!(
-        held_state() == before && !holds_derivation_lock(),
+        Some(held_state()) == before && !holds_derivation_lock(),
         "a teardown's step returned with something held"
     );
     crate::percpu::preempt_enable();
@@ -1276,6 +1289,7 @@ fn one_step<R>(step: impl FnOnce() -> R) -> R
 /// # Safety
 /// The caller has `rest`; it runs in kernel context with interrupts disabled or
 /// preemption disabled, with no lock held.
+#[inline]
 unsafe fn advance(rest: &mut Rest) -> Step
 {
     let Rest { place, stack } = rest;
@@ -1668,9 +1682,14 @@ pub unsafe fn release_deleted(
 /// Run the teardown `rest` in the delete of `handle` by the running thread `tcb`
 /// until it is over or `stops` says that the call returns.
 ///
+/// An entry makes a step before it asks `stops`, so a delete that is stopped each
+/// time still ends. That step is made here, in line: it is the only one of a
+/// small object, which so pays for no loop.
+///
 /// # Safety
 /// `rest` is the caller's; `tcb` is the running thread, in a syscall, with no
 /// lock held.
+#[inline]
 unsafe fn run_rest(
     mut rest: Rest,
     tcb: *mut ThreadControlBlock,
@@ -1680,10 +1699,36 @@ unsafe fn run_rest(
 ) -> Deleted
 {
     // SAFETY: contract; a syscall runs with interrupts disabled.
-    while unsafe { advance(&mut rest) } == Step::More
+    if unsafe { advance(&mut rest) } == Step::Done
+    {
+        return Deleted::Done;
+    }
+    // SAFETY: contract.
+    unsafe { run_further(rest, tcb, handle, entry, stops) }
+}
+
+/// The steps of [`run_rest`] after its first, `stops` being asked before each.
+///
+/// # Safety
+/// As for [`run_rest`].
+#[inline(never)]
+unsafe fn run_further(
+    mut rest: Rest,
+    tcb: *mut ThreadControlBlock,
+    handle: u64,
+    entry: Entry,
+    stops: impl Fn() -> bool,
+) -> Deleted
+{
+    loop
     {
         if !stops()
         {
+            // SAFETY: contract; a syscall runs with interrupts disabled.
+            if unsafe { advance(&mut rest) } == Step::Done
+            {
+                return Deleted::Done;
+            }
             continue;
         }
         // SAFETY: the running thread's TCB.
@@ -1709,7 +1754,6 @@ unsafe fn run_rest(
             }
         };
     }
-    Deleted::Done
 }
 
 /// Go on with the delete of `handle` that the running thread `tcb` owes

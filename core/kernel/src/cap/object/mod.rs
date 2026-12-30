@@ -3456,6 +3456,7 @@ impl CascadeStack
     }
 
     /// Take the most recently pushed object, its link fields zeroed.
+    #[inline]
     pub(super) fn pop(&mut self) -> Option<NonNull<KernelObjectHeader>>
     {
         let top = self.top?;

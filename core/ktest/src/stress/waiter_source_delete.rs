@@ -3,40 +3,29 @@
 
 // core/ktest/src/stress/waiter_source_delete.rs
 
-//! Stress: race an upcall posted to a parked waiter, and then the delete of
+//! Stress: race an upcall posted to a blocked waiter, and then the delete of
 //! the waiter's last Thread capability, against the delete of the last
-//! capability to the source it is parked on, for every kind of source (an
-//! upcall for every kind but an endpoint call, whose parks it does not end).
+//! capability to the source it waits at, for every kind of source (an
+//! upcall for every kind but an endpoint call, whose waits it does not end).
 //!
 //! ## The hazard
 //!
-//! A thread parked on a source records the source in its park binding
+//! A thread that waits at a source records the source in its binding
 //! (`ipc_state`, `blocked_on_object`), and nothing pins the source through it.
-//! Two paths reach the source through the binding alone: an upcall's cancel
-//! (`cancel_ipc_block`), which unlinks the waiter so its blocked syscall
-//! returns `Interrupted`, and the drain of `dealloc_object(Thread)`
-//! (core/kernel/docs/thread-lifecycle-and-sleep.md § `dealloc_object(Thread)`
-//! Drain Protocol), which unlinks a dying waiter. A path that read the binding
-//! under the waiter's `sched_lock`, released it, and then locked the source
-//! through the pointer it read could lock and edit freed memory: the source's
-//! last-capability delete can claim the waiter and free the source in between.
-//! Both reach the source through `ipc::lock_bound_source`, which re-reads the
-//! binding under the waiter's `sched_lock` and takes a ticket on the source's
-//! lock while it still holds that lock: a binding still observed there names a
-//! source whose teardown has not yet claimed the waiter, so it is not yet
-//! freed, and the source's free waits out that ticket
-//! (core/kernel/docs/scheduling-internals.md § Lock Hierarchy, rule 7).
+//! Two events reach the source through the binding alone: an upcall, which ends
+//! the wait so the blocked syscall returns `Interrupted`, and the thread's death.
+//! Each ends the wait under the waiter's `sched_lock`, by the exchange of its wait
+//! word, which marks the waiter as leaving, and then takes it off the source's
+//! queue under the source's lock. The source's last-capability delete can run
+//! between the two. It must leave a waiter so marked alone, and wait until it has
+//! left before it frees the source; one that freed the source at once would have
+//! the upcall, or the delete of the thread, lock and edit freed memory
+//! (core/kernel/docs/wait-protocol.md § Rules, `SpareLeaving`).
 //!
-//! That argument needs every claimant that takes a waiter off its source to
-//! retire the binding before the source can go. One such claimant is a
-//! server's `ipc_recv` that dequeues a queued caller whose teardown has just
-//! committed: the caller's reply rebind is refused
-//! (`commit_reply_rebind_under_local_lock`), and the server rolls the reply
-//! binding back and skips the caller. It retires the caller's `BlockedOnSend`
-//! binding under the caller's `sched_lock`; left in place, it would name an
-//! endpoint that no queue holds the caller on, the endpoint's teardown would
-//! not reach the caller, and the caller's drain would follow the binding to a
-//! freed endpoint.
+//! A server's `ipc_recv` can meet a queued caller whose death has just ended its
+//! call. It must leave that caller to its death as well, and take the next one:
+//! one that bound the caller would have the endpoint's teardown not reach it,
+//! and the reply reach a freed thread.
 //!
 //! ## How this exercises it
 //!
@@ -63,8 +52,8 @@
 //! An upcall phase starts one [`UpcallHandler`] on the waiter's CPU and binds
 //! each round's waiter to it before starting the waiter. An upcall delivered to
 //! the waiter is replied to with resume, so the waiter runs on. The waiter's
-//! wait returns `Interrupted` when the post's cancel claimed the park, and what
-//! the source's teardown stamps when that claimed it: `Interrupted` for a
+//! wait returns `Interrupted` when the post ended it, and what the source's
+//! teardown leaves when that ended it: `Interrupted` for a
 //! notification, an event queue or a wait set, `NoReceiver` for an endpoint,
 //! whose deleted capability was its last with the Receive right. Its next wait
 //! meets the deleted handle and returns `InvalidCapability`, after which it
@@ -73,7 +62,7 @@
 //! A post that finds the waiter exited answers `InvalidState`. In a
 //! Thread-delete phase the racer's delete ends the waiter wherever it is.
 //!
-//! The served-call phase aims at the refused-rebind claimant. A long-lived
+//! The served-call phase aims at the server that meets such a caller. A long-lived
 //! server, pinned to CPU 3, is armed with each round alongside the racer:
 //! after a varying delay of its own it receives on the round's endpoint,
 //! replies at once to any caller it receives (the waiter counts a served call
@@ -81,11 +70,11 @@
 //! endpoint: `NoReceiver` (the delete of the last Receive right released it
 //! while it was parked, or came between its handle's lookup and its park) or
 //! `InvalidCapability` (the handle was gone at entry). Its receive can thus
-//! dequeue a caller whose Thread delete commits between the dequeue and the
-//! reply rebind. The controller deletes the endpoint and waits for the racer
-//! and the server. Userspace cannot see which receive met a refused rebind; the
-//! kernel's debug assertions are the tripwire for a binding that outlives the
-//! endpoint, and the cell requires that the race armed (a delete ended a caller
+//! meet a caller whose Thread delete has ended the call and has still to take the
+//! caller off. The controller deletes the endpoint and waits for the racer
+//! and the server. Userspace cannot see which receive met one; the
+//! kernel's debug assertions are the tripwire for a queue or a binding that
+//! names a freed thread or endpoint, and the cell requires that the race armed (a delete ended a caller
 //! inside a call) and that at least [`MIN_PARKED`] server receives were parked
 //! on the endpoint when it was deleted. `NoReceiver` alone does not say a
 //! receive was parked, so right before each delete the controller reads the
@@ -134,7 +123,7 @@
 //! or `NoReceiver`. In a Thread-delete phase some delete ended a waiter inside
 //! a wait. A served-call phase also requires [`MIN_PARKED`] server receives
 //! parked on a deleted endpoint. Which of the racer's action and the source's
-//! teardown claimed a park is reached statistically across the rounds; the
+//! teardown ends a wait is reached statistically across the rounds; the
 //! kernel's own tripwires (a freed object's lock or magic word, the wait-queue
 //! and spurious-resume assertions) are what catch an access to a freed source,
 //! so the cell's checks are that the kernel survives and that the race armed.

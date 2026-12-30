@@ -276,6 +276,13 @@ struct Objects
 struct Pools
 {
     ring: [EventEntry; ENTRIES + 1],
+    set: SetArrays,
+}
+
+/// The members of the wait set, and its ready ring.
+#[repr(C)]
+struct SetArrays
+{
     members: [MaybeUninit<WaitSetMember>; MEMBERS],
     ready: [u16; MEMBERS + 1],
 }
@@ -329,8 +336,10 @@ impl Stand
         let at = Box::leak(Box::<Objects>::new_uninit()).as_mut_ptr();
         let pools = Box::into_raw(Box::new(Pools {
             ring: [EventEntry { payload: 0, tag: 0 }; ENTRIES + 1],
-            members: [const { MaybeUninit::uninit() }; MEMBERS],
-            ready: [0; MEMBERS + 1],
+            set: SetArrays {
+                members: [const { MaybeUninit::uninit() }; MEMBERS],
+                ready: [0; MEMBERS + 1],
+            },
         }));
         let stand: &'static Self = Box::leak(Box::new(Self {
             scene,
@@ -603,14 +612,9 @@ impl Stand
         // SAFETY: the ring has the entries, and the pools outlive the queue.
         let queue = unsafe { EventQueueState::new(entries, pools.ring.as_mut_ptr()) };
         let members = u16::try_from(MEMBERS).expect("a few members");
-        // SAFETY: as above, of the members and the ready ring.
-        let set = unsafe {
-            WaitSetState::new(
-                members,
-                pools.members.as_mut_ptr().cast(),
-                pools.ready.as_mut_ptr(),
-            )
-        };
+        let arrays = (&raw mut pools.set).cast();
+        // SAFETY: as above, of the members and the ready ring after them.
+        let set = unsafe { WaitSetState::new(members, arrays) };
         let objects = Objects {
             idle: core::array::from_fn(|cpu| {
                 let state = if first[cpu].is_some()

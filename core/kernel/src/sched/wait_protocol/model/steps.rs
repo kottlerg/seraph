@@ -119,6 +119,7 @@ impl Taking<'_>
             Do::Call(_)
             | Do::Bind(..)
             | Do::CommitCall(_)
+            | Do::CommitQueued
             | Do::Copy(_)
             | Do::HandOver(_)
             | Do::Finish(_) => self.call_step(step),
@@ -152,7 +153,7 @@ impl Taking<'_>
             | Do::PostLate(..)
             | Do::PostFull(..)
             | Do::Unlist
-            | Do::Meet => self.word_step(step),
+            | Do::Meet(_) => self.word_step(step),
             Do::GoOn => unreachable!("the CPU's own, and in no thread's steps"),
             Do::Close
             | Do::NoReceivers
@@ -868,7 +869,6 @@ impl Taking<'_>
             Do::Call(for_ticks) => return self.call(me, for_ticks),
             Do::Bind(server, for_ticks) =>
             {
-                self.drop_deadline(server);
                 self.arm(me, for_ticks)?;
                 let th = self.th(me);
                 th.saved = false;
@@ -900,6 +900,7 @@ impl Taking<'_>
                     }
                 }
             },
+            Do::CommitQueued => self.commit_queued(me)?,
             Do::Copy(server) =>
             {
                 let label = self.label(me);
@@ -940,7 +941,7 @@ impl Taking<'_>
             let before = self.s;
             self.claim(server)?;
             self.th(server).linked = None;
-            self.then(&[Do::Bind(server, for_ticks)]);
+            self.go_bind(server, for_ticks);
             self.done();
             self.s = before;
         }
@@ -963,9 +964,58 @@ impl Taking<'_>
         {
             return Ok(false);
         }
-        let parked = self.park(me, Queue::Send, for_ticks)?;
-        self.then(&[Do::Unpin(ep), Do::Schedule(Switch::Park, None), Do::Take]);
-        if parked { self.ring(ep) } else { Ok(true) }
+        self.link(me, Queue::Send, for_ticks)?;
+        self.stay_queued(me)
+    }
+
+    /// A call that ended the wait of `server` takes its deadline off, and then
+    /// binds it.
+    pub fn go_bind(&mut self, server: T, for_ticks: u8)
+    {
+        self.then(&[Do::Bind(server, for_ticks)]);
+        if self.th(server).deadline != 0
+        {
+            self.then(&[Do::Unsleep(server)]);
+        }
+    }
+
+    /// The caller `me` found no server: it tells the endpoint's wait set, and
+    /// then commits its wait, in the same hold unless the way past the set's
+    /// waits that are over takes several.
+    pub fn stay_queued(&mut self, me: T) -> Result<bool, Broken>
+    {
+        let ep = On::Endpoint;
+        let member = self.s.objects[ep as usize].member;
+        if member && !self.over(Queue::WaitSet, ALL).is_empty()
+        {
+            self.then(&[Do::CommitQueued]);
+        }
+        else
+        {
+            self.commit_queued(me)?;
+        }
+        self.ring(ep)
+    }
+
+    /// Commit the wait of the caller `me`, for a server or already for the reply
+    /// of one that took it since.
+    pub fn commit_queued(&mut self, me: T) -> Step
+    {
+        self.then(&[
+            Do::Unpin(On::Endpoint),
+            Do::Schedule(Switch::Park, None),
+            Do::Take,
+        ]);
+        let wait = self.th(me).wait;
+        if let Err(woken) = self.commit(me, wait)
+        {
+            self.th(me).saved = true;
+            if !woken
+            {
+                self.refuse(me)?;
+            }
+        }
+        Ok(())
     }
 
     /// Reserve the blocked thread `to` for this CPU's switch, as one outcome.
@@ -1085,11 +1135,6 @@ impl Taking<'_>
     {
         let switch = answered.map_or(Do::Schedule(Switch::Park, None), Do::WakeCaller);
         self.then(&[Do::Unpin(On::Endpoint), switch, Do::Take]);
-        let me = self.me();
-        if self.th(me).seen != 0
-        {
-            self.then(&[Do::Meet]);
-        }
     }
 
     pub fn receive_refused(&mut self, answered: Option<T>)
@@ -1149,17 +1194,20 @@ impl Taking<'_>
         {
             return Ok(false);
         }
-        self.link_receiver(me, for_ticks, answered)?;
+        self.link(me, Queue::Receive, for_ticks)?;
+        self.then(&[Do::ParkReceive(answered)]);
         Ok(true)
     }
 
-    pub fn link_receiver(&mut self, me: T, for_ticks: u8, answered: Option<T>) -> Step
+    /// Link `me`, which runs on, in `queue`: its wait is there to end from now on.
+    pub fn link(&mut self, me: T, queue: Queue, for_ticks: u8) -> Step
     {
         self.arm(me, for_ticks)?;
         let th = self.th(me);
         th.saved = false;
-        th.linked = Some(Queue::Receive);
-        self.then(&[Do::ParkReceive(answered)]);
+        th.listed = th.deadline != 0;
+        th.wait = Wait::At(queue);
+        th.linked = Some(queue);
         Ok(())
     }
 

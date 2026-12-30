@@ -16,7 +16,7 @@
 //! - **`EventQueue`**: has at least one entry.
 //!
 //! # Ready ring
-//! `ready_ring` is a circular buffer of member indices, at most one per
+//! The ready ring is a circular buffer of member indices, at most one per
 //! member. Every arrival of work on a member queues it there unless it is
 //! already queued, whether or not the arrival also wakes a waiting thread;
 //! `waitset_wait` pops from it, and queues a member it returns again behind
@@ -54,6 +54,7 @@
 //! ring live inline after [`WaitSetState`] in the set's retype slot
 //! (`cap::retype::wait_set_dispatch`), as an `EventQueue`'s ring does.
 
+use super::pass::{Pass, Past, pause};
 use super::source::{Source, SourceHeader, SourceShape};
 use crate::sched::thread::{IpcThreadState, ThreadControlBlock};
 
@@ -167,13 +168,11 @@ pub struct WaitSetState
     pub header: SourceHeader,
     /// Inline member array of `capacity` slots. A slot with
     /// `source_ptr.is_null()` is vacant. Fixed at construction.
+    ///
+    /// The ready ring follows it ([`Self::ready_ring`]).
     members: *mut WaitSetMember,
-    /// Inline circular buffer of `capacity + 1` pending member indices; one
-    /// slot stays empty to tell full from empty, so it holds up to `capacity`
-    /// entries. Each names a distinct occupied member (`WaitSetMember::queued`).
-    /// An entry whose source is no longer ready is skipped during pop.
-    /// Fixed at construction.
-    ready_ring: *mut u16,
+    /// The round of the threads that wait here ([`crate::ipc::pass`]).
+    round: u32,
     /// Member capacity, chosen by the creator. Fixed at construction.
     capacity: u16,
     /// Number of occupied member slots.
@@ -209,14 +208,15 @@ const _: () = {
 impl WaitSetState
 {
     /// Create a new, empty wait set of `capacity` members over the inline
-    /// arrays at `members` and `ready_ring`, initialising both.
+    /// arrays at `members`, initialising both: the members, and the ready ring
+    /// after them.
     ///
     /// # Safety
     /// `capacity` is in `1..=WAIT_SET_MAX_MEMBERS`. `members` must point to
-    /// writable, 8-byte-aligned memory for `capacity` `WaitSetMember`s and
-    /// `ready_ring` to writable memory for `capacity + 1` `u16`s, both inside
-    /// the set's retype slot, unaliased, and outliving the state.
-    pub unsafe fn new(capacity: u16, members: *mut WaitSetMember, ready_ring: *mut u16) -> Self
+    /// writable, 8-byte-aligned memory for `capacity` `WaitSetMember`s and then
+    /// `capacity + 1` `u16`s, inside the set's retype slot, unaliased, and
+    /// outliving the state.
+    pub unsafe fn new(capacity: u16, members: *mut WaitSetMember) -> Self
     {
         for i in 0..usize::from(capacity)
         {
@@ -227,17 +227,18 @@ impl WaitSetState
             // (contract).
             unsafe { core::ptr::write(slot, WaitSetMember::vacant()) };
         }
-        // SAFETY: the ring has capacity + 1 u16 slots (contract).
-        unsafe { core::ptr::write_bytes(ready_ring, 0, usize::from(capacity) + 1) };
-        Self {
+        let ws = Self {
             header: SourceHeader::new(),
             members,
-            ready_ring,
+            round: 0,
             capacity,
             member_count: 0,
             ready_head: 0,
             ready_tail: 0,
-        }
+        };
+        // SAFETY: the ring has capacity + 1 u16 slots (contract).
+        unsafe { core::ptr::write_bytes(ws.ready_ring(), 0, usize::from(capacity) + 1) };
+        ws
     }
 
     /// Member capacity the set was created with.
@@ -259,6 +260,16 @@ impl WaitSetState
     {
         // SAFETY: as `members`; `&mut self` makes the borrow exclusive.
         unsafe { core::slice::from_raw_parts_mut(self.members, usize::from(self.capacity)) }
+    }
+
+    /// The ready ring, after the members: a circular buffer of `capacity + 1`
+    /// pending member indices. One slot stays empty to tell full from empty, so it
+    /// holds up to `capacity` entries. Each names a distinct occupied member
+    /// (`WaitSetMember::queued`). An entry whose source is no longer ready is skipped
+    /// during pop.
+    fn ready_ring(&self) -> *mut u16
+    {
+        self.members.wrapping_add(usize::from(self.capacity)).cast()
     }
 
     /// The ring slot after `at`: the ring's `capacity + 1` slots are
@@ -288,7 +299,7 @@ impl WaitSetState
     #[inline]
     fn push_ready(&mut self, member_idx: u16)
     {
-        let (head, tail, ring) = (self.ready_head, self.ready_tail, self.ready_ring);
+        let (head, tail, ring) = (self.ready_head, self.ready_tail, self.ready_ring());
         let next = self.ring_next(tail);
         let Some(m) = self.members_mut().get_mut(usize::from(member_idx))
         else
@@ -334,7 +345,7 @@ impl WaitSetState
         {
             // SAFETY: ready_head is a ring slot (`0..=capacity`); the ring has
             // `capacity + 1` slots.
-            let slot = unsafe { self.ready_ring.add(usize::from(self.ready_head)) };
+            let slot = unsafe { self.ready_ring().add(usize::from(self.ready_head)) };
             // SAFETY: slot is an initialised ring slot of this set (`new`
             // zeroes the ring).
             let entry = unsafe { *slot };
@@ -342,7 +353,7 @@ impl WaitSetState
             let (tail, next_tail, ring) = (
                 self.ready_tail,
                 self.ring_next(self.ready_tail),
-                self.ready_ring,
+                self.ready_ring(),
             );
             let Some(m) = self.members_mut().get_mut(usize::from(entry))
             else
@@ -386,7 +397,7 @@ impl WaitSetState
             {
                 // SAFETY: read is a ring slot (`0..=capacity`); the ring has
                 // `capacity + 1` slots.
-                let src = unsafe { self.ready_ring.add(usize::from(read)) };
+                let src = unsafe { self.ready_ring().add(usize::from(read)) };
                 // SAFETY: src is an initialised ring slot of this set (`new`
                 // zeroes the ring).
                 let entry = unsafe { *src };
@@ -394,7 +405,7 @@ impl WaitSetState
                 {
                     // SAFETY: write is a ring slot (`0..=capacity`); the ring
                     // has `capacity + 1` slots.
-                    let dst = unsafe { self.ready_ring.add(usize::from(write)) };
+                    let dst = unsafe { self.ready_ring().add(usize::from(write)) };
                     // SAFETY: dst is a writable ring slot of this set (`new`'s
                     // contract); `&mut self` excludes another writer.
                     unsafe { *dst = entry };
@@ -505,24 +516,74 @@ impl WaitSetState
 
 // ── Public operations ─────────────────────────────────────────────────────────
 
+/// How far an arrival at a member has come with the threads that wait at its set.
+///
+/// The member's source holds no reference on the set, so each hold reads the
+/// source's link again.
+pub(super) struct SetPass
+{
+    /// The set and the member that the first hold told; `None` before it.
+    set: Option<(*mut WaitSetState, u16)>,
+    /// The threads that wait at that set.
+    pass: Pass,
+}
+
+impl SetPass
+{
+    /// An arrival that has told no set yet.
+    pub(super) const fn new() -> Self
+    {
+        Self {
+            set: None,
+            pass: Pass::new(),
+        }
+    }
+
+    /// One hold of the arrival at a source that is still ready and whose link is
+    /// `link`: tell the set ([`waitset_notify`]). Returns whether the arrival has to
+    /// go on in another hold of the source's lock.
+    ///
+    /// The arrival is over when the source has left the set that the first hold
+    /// told, also if it is in another one now: that one was told when the source
+    /// joined it.
+    ///
+    /// # Safety
+    /// The source's lock is held, and `link` is what its link says. No lock ordered
+    /// after it is held.
+    pub(super) unsafe fn hold(&mut self, link: Option<(*mut WaitSetState, u16)>) -> bool
+    {
+        let Some((set, member)) = link
+        else
+        {
+            return false;
+        };
+        if *self.set.get_or_insert((set, member)) != (set, member)
+        {
+            return false;
+        }
+        // SAFETY: a link read under the source's held lock names a live set.
+        unsafe { waitset_notify(set, member, &mut self.pass) }
+    }
+}
+
 /// Notify the wait set that member `member_idx` is ready.
 ///
-/// Called once per arrival of work on a registered source: from
-/// `endpoint_call` for every call it queues, from `event_queue_post` for every
-/// entry it rings, and from `notification_send` on every send that finds no
-/// blocked waiter.
+/// Called for each arrival of work on a registered source: from `endpoint_call` for
+/// every call it queues, from `event_queue_post` for every entry it rings, and from
+/// `notification_send` on every send that finds no blocked waiter.
 ///
 /// The member is queued on the ready ring unless it is already queued, and, if
 /// threads are blocked in `waitset_wait`, the longest-waiting one is woken
 /// with the member's badge and the others stay parked (transition 2 of
-/// core/kernel/docs/ipc-internals.md § Wait Set Readiness Model).
+/// core/kernel/docs/ipc-internals.md § Wait Set Readiness Model). Returns whether
+/// the arrival, whose way past those threads `pass` holds, has to go on.
 ///
 /// # Safety
 /// `ws` must be a live wait set.
 /// Acquires the wait set's internal `Spinlock` for the duration; the
 /// source's lock is expected to already be held by the caller (see the
 /// lock-ordering note on [`WaitSetState::header`]).
-pub unsafe fn waitset_notify(ws: *mut WaitSetState, member_idx: u16)
+unsafe fn waitset_notify(ws: *mut WaitSetState, member_idx: u16, pass: &mut Pass) -> bool
 {
     // SAFETY: ws is live (contract).
     let ws = unsafe { &mut *ws };
@@ -536,46 +597,39 @@ pub unsafe fn waitset_notify(ws: *mut WaitSetState, member_idx: u16)
     {
         // SAFETY: paired with lock_raw above.
         unsafe { ws.header.lock.unlock_raw(saved) };
-        return;
+        return false;
     };
-
-    // SAFETY: ws.lock is held, and no sleep-list lock.
-    let wake = unsafe { end_first_wait(ws, badge) };
-
-    // SAFETY: paired with lock_raw above.
-    unsafe { ws.header.lock.unlock_raw(saved) };
-
-    if let Some((waiter, target_cpu)) = wake
-    {
-        // SAFETY: end_first_wait ended the wait of waiter, which this wakes on the
-        // CPU it chose.
-        unsafe { crate::sched::enqueue_and_wake(waiter, target_cpu) };
-    }
+    // SAFETY: ws.lock is held with flags `saved`, and no lock ordered after it.
+    unsafe { wake_next(ws, saved, badge, pass) }
 }
 
-/// End the wait of the first thread that waits on `ws`, if any, with `badge`, and
-/// choose the CPU of its wake, which the caller makes once it has dropped
-/// `ws.lock` (core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 5).
+/// Let go of `ws.lock`, held with the flags `saved`, after ending the wait of the
+/// next thread that waits on `ws`, if any, with `badge`; then wake it
+/// (core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 5). Returns
+/// whether `pass` has to go on in another hold.
 ///
 /// # Safety
-/// `ws.lock` is held, and no sleep-list lock.
-unsafe fn end_first_wait(
-    ws: &mut WaitSetState,
-    badge: u64,
-) -> Option<(*mut ThreadControlBlock, usize)>
+/// `ws.lock` is held with the flags `saved`, and no lock ordered after it.
+unsafe fn wake_next(ws: &mut WaitSetState, saved: u64, badge: u64, pass: &mut Pass) -> bool
 {
-    // SAFETY: the contract is this callee's.
-    let waiter = unsafe { ws.header.waiters.end_first_wait() };
-    if waiter.is_null()
+    // SAFETY: ws.lock is held, and no sleep-list lock (contract).
+    let found = unsafe { ws.header.waiters.end_next_wait(pass, &mut ws.round) };
+    if let Past::Ended(waiter) = found
     {
-        return None;
+        // SAFETY: this ended the wait of waiter, whose TCB the wake it is owed keeps,
+        // so it alone writes the deposit.
+        unsafe { (*waiter).wakeup_value = badge };
     }
-    // SAFETY: this ended the wait of waiter, whose TCB the wake it is owed keeps, so
-    // it alone writes the deposit.
-    unsafe { (*waiter).wakeup_value = badge };
-    // SAFETY: waiter is a valid TCB, as above.
-    let target_cpu = unsafe { crate::sched::select_target_cpu(waiter) };
-    Some((waiter, target_cpu))
+    // SAFETY: the lock is held with these flags (contract).
+    unsafe { ws.header.lock.unlock_raw(saved) };
+    if let Past::Ended(waiter) = found
+    {
+        // SAFETY: waiter is a valid TCB, as above.
+        let target_cpu = unsafe { crate::sched::select_target_cpu(waiter) };
+        // SAFETY: this ended the wait of waiter, which it wakes on the CPU it chose.
+        unsafe { crate::sched::enqueue_and_wake(waiter, target_cpu) };
+    }
+    found == Past::More
 }
 
 /// Block `caller` until any member becomes ready, or return the next pending badge.
@@ -621,6 +675,7 @@ pub unsafe fn waitset_wait(
     unsafe {
         crate::ipc::wait_at(
             &raw mut ws.header,
+            ws.round,
             caller,
             IpcThreadState::BlockedOnWaitSet,
             deadline,
@@ -683,16 +738,20 @@ unsafe fn next_ready_member(ws: &mut WaitSetState) -> Option<u64>
 /// one step for every path that raises the source's level. A
 /// `notification_send`, `event_queue_post` or `endpoint_call` could
 /// otherwise read a half-made link and notify an unregistered member, or skip
-/// the notify when the source is in fact ready.
+/// the notify when the source is in fact ready. A source that is ready wakes a
+/// thread of the set as an arrival does, and goes past those whose waits are over
+/// in further holds, with an interrupt window between two of them.
 ///
 /// # Safety
-/// `ws` and `source` are live and stay so for the call. No lock is held.
+/// `ws` and `source` are live and stay so for the call. No lock is held, and the
+/// caller runs where interrupts may be taken.
 pub unsafe fn waitset_add(ws: *mut WaitSetState, source: Source, badge: u64) -> Result<(), ()>
 {
     // SAFETY: source is live for the call (contract).
     let lock = unsafe { source.lock() };
     // SAFETY: paired with the unlock_raw below.
-    let saved = unsafe { lock.lock_raw() };
+    let mut saved = unsafe { lock.lock_raw() };
+    let mut arrival = SetPass::new();
     // SAFETY: source is live and its lock held.
     let added = if unsafe { source.link() }.is_some()
     {
@@ -709,8 +768,8 @@ pub unsafe fn waitset_add(ws: *mut WaitSetState, source: Source, badge: u64) -> 
         // SAFETY: as above.
         unsafe { source.announce() };
         // SAFETY: both are live, and the source's lock is held.
-        let installed = unsafe { install_member(ws, source, badge) };
-        if let Ok(idx) = installed
+        let installed = unsafe { install_member(ws, source, badge, &mut arrival) };
+        if let Ok((idx, _)) = installed
         {
             // SAFETY: the source is live and its lock held, and the member
             // names it.
@@ -723,23 +782,45 @@ pub unsafe fn waitset_add(ws: *mut WaitSetState, source: Source, badge: u64) -> 
             // SAFETY: the source is live and its lock held.
             unsafe { source.refresh_observed() };
         }
-        installed.map(|_| ())
+        installed.map(|(_, goes_on)| goes_on)
     };
-    // SAFETY: paired with the lock_raw above.
+    let mut goes_on = added == Ok(true);
+    while goes_on
+    {
+        // SAFETY: the lock is held with flags `saved`, and no other; the caller keeps
+        // the source live and runs where interrupts may be taken (contract).
+        saved = unsafe { pause(lock, saved) };
+        // SAFETY: the source is live and its lock held, under which its link names a
+        // live set, and no lock ordered after it is held.
+        let ready = unsafe { source.is_ready() };
+        // SAFETY: as above.
+        let link = unsafe { source.link() };
+        // SAFETY: the source's lock is held, link is what its link says, and no lock
+        // ordered after it is held.
+        goes_on = ready && unsafe { arrival.hold(link) };
+    }
+    // SAFETY: `saved` is this hold's flags.
     unsafe { lock.unlock_raw(saved) };
-    added
+    added.map(|_| ())
 }
 
 /// Install `source` as a member. Returns its index, or `Err(())` if the set
-/// is full. A source ready at that moment is queued on `ready_ring`, and
-/// wakes the longest-waiting thread, if any.
+/// is full. A source ready at that moment is queued on the ready ring, and
+/// wakes the longest-waiting thread, if any: true when the arrival, whose way past
+/// the set's threads `arrival` holds, has to go on in another hold.
 ///
 /// # Safety
 /// `ws` and `source` are live. The caller holds the source's lock, which is
 /// outer to the `ws.lock` taken here, and no scheduler lock (a ready-at-add
 /// wake runs under the source lock).
-unsafe fn install_member(ws: *mut WaitSetState, source: Source, badge: u64) -> Result<u16, ()>
+unsafe fn install_member(
+    ws: *mut WaitSetState,
+    source: Source,
+    badge: u64,
+    arrival: &mut SetPass,
+) -> Result<(u16, bool), ()>
 {
+    let set = ws;
     // SAFETY: ws valid for &mut access for the duration; cap pins it.
     let ws = unsafe { &mut *ws };
 
@@ -765,22 +846,22 @@ unsafe fn install_member(ws: *mut WaitSetState, source: Source, badge: u64) -> R
         unsafe { ws.header.lock.unlock_raw(saved) };
         return Err(());
     };
-    // SAFETY: ws.lock is held, and no sleep-list lock.
-    let deferred_wake = wake.and_then(|badge| unsafe { end_first_wait(ws, badge) });
-
-    // SAFETY: paired with lock_raw above.
-    unsafe { ws.header.lock.unlock_raw(saved) };
-
-    if let Some((waiter, target_cpu)) = deferred_wake
+    arrival.set = Some((set, idx));
+    let Some(badge) = wake
+    else
     {
-        // SAFETY: as in waitset_notify.
-        unsafe { crate::sched::enqueue_and_wake(waiter, target_cpu) };
-    }
-    Ok(idx)
+        // SAFETY: paired with lock_raw above.
+        unsafe { ws.header.lock.unlock_raw(saved) };
+        return Ok((idx, false));
+    };
+    // SAFETY: ws.lock is held with flags `saved`, and no lock ordered after it.
+    Ok((idx, unsafe {
+        wake_next(ws, saved, badge, &mut arrival.pass)
+    }))
 }
 
 /// Remove `source` from the wait set: vacate its member, drop the member's
-/// `ready_ring` entry and clear the source's link, in one critical section
+/// ready-ring entry and clear the source's link, in one critical section
 /// under the source's lock and then the set's, which detaches it from every
 /// path that observes it.
 ///
@@ -1010,6 +1091,7 @@ mod tests
     /// A set of `CAP` members over local arrays, every member occupied with
     /// badge `100 + index`. The source pointers are never dereferenced by the
     /// ring operations under test.
+    #[repr(C)]
     struct Fixture<const CAP: usize, const RING: usize>
     {
         members: [WaitSetMember; CAP],
@@ -1030,15 +1112,10 @@ mod tests
 
         fn set(&mut self) -> WaitSetState
         {
-            // SAFETY: the arrays hold CAP members and CAP + 1 ring slots and
-            // outlive the state within each test.
-            let mut ws = unsafe {
-                WaitSetState::new(
-                    u16::try_from(CAP).unwrap(),
-                    self.members.as_mut_ptr(),
-                    self.ring.as_mut_ptr(),
-                )
-            };
+            let capacity = u16::try_from(CAP).unwrap();
+            // SAFETY: the fixture holds CAP members and then CAP + 1 ring slots, and
+            // outlives the state within each test.
+            let mut ws = unsafe { WaitSetState::new(capacity, core::ptr::from_mut(self).cast()) };
             for (i, m) in ws.members_mut().iter_mut().enumerate()
             {
                 *m = WaitSetMember {
@@ -1244,14 +1321,14 @@ mod tests
     #[test]
     fn a_new_set_has_every_member_vacant_and_nothing_ready()
     {
-        let mut stale = [const { WaitSetMember::vacant() }; 4];
-        for m in &mut stale
+        let mut stale = Fixture::<4, 5>::new();
+        for m in &mut stale.members
         {
             m.source_ptr = core::ptr::dangling_mut();
         }
-        let mut ring = [9u16; 5];
-        // SAFETY: the arrays hold 4 members and 5 ring slots and outlive ws.
-        let mut ws = unsafe { WaitSetState::new(4, stale.as_mut_ptr(), ring.as_mut_ptr()) };
+        stale.ring = [9; 5];
+        // SAFETY: the fixture holds 4 members and then 5 ring slots, and outlives ws.
+        let mut ws = unsafe { WaitSetState::new(4, (&raw mut stale).cast()) };
         assert!(ws.members().iter().all(|m| !m.is_occupied()));
         assert_eq!(ws.pop_ready(always_ready), None);
         assert_eq!(ws.capacity(), 4);
@@ -1433,7 +1510,7 @@ mod tests
             while at != ws.ready_tail
             {
                 // SAFETY: at is a ring slot; the ring has `capacity + 1` slots.
-                let slot = unsafe { ws.ready_ring.add(usize::from(at)) };
+                let slot = unsafe { ws.ready_ring().add(usize::from(at)) };
                 // SAFETY: slot is an initialised ring slot of the set.
                 let idx = usize::from(unsafe { *slot });
 
@@ -1475,17 +1552,11 @@ mod tests
     {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let cap = 1 + rng.below(MODEL_CAP);
-        let mut members = [const { WaitSetMember::vacant() }; MODEL_CAP];
-        let mut ready_ring = [0u16; MODEL_CAP + 1];
-        // SAFETY: the arrays hold MODEL_CAP >= cap members and cap + 1 ring
-        // slots, and outlive ws.
-        let mut ws = unsafe {
-            WaitSetState::new(
-                u16::try_from(cap).unwrap(),
-                members.as_mut_ptr(),
-                ready_ring.as_mut_ptr(),
-            )
-        };
+        let mut arrays = Fixture::<MODEL_CAP, { MODEL_CAP + 1 }>::new();
+        // SAFETY: the fixture holds MODEL_CAP >= cap members and then more than
+        // cap + 1 ring slots, and outlives ws.
+        let mut ws =
+            unsafe { WaitSetState::new(u16::try_from(cap).unwrap(), (&raw mut arrays).cast()) };
         let mut w = World {
             cap,
             work: [0; MODEL_CAP],

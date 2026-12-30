@@ -74,8 +74,9 @@
 //! `SeqCst` operations puts one side's write before the other side's read. A
 //! receiver that misses the caller, the free or the bar is found by the other
 //! side's scan, and one that the scan misses reads the caller, the free or the
-//! bar (or the word the end of the bar left, unused) and withdraws its record
-//! to take the locked path. A slot claim is an `AcqRel` compare-and-swap: the
+//! bar (or the word the end of the bar left, unused), takes its record back
+//! while no other CPU can claim it, and receives under the endpoint's lock. A
+//! slot claim is an `AcqRel` compare-and-swap: the
 //! winner sees the words, and the owner's next publish into the emptied slot,
 //! made after its Acquire read of the empty stamp, follows every read the
 //! winner made.
@@ -101,6 +102,7 @@ use crate::sync::atomic::{
 };
 
 use super::WaitQueue;
+use super::pass::{PAST_PER_HOLD, Pass, Past, round_before};
 use crate::sched::thread::ThreadControlBlock;
 #[cfg(test)]
 #[cfg(not(kani))]
@@ -861,72 +863,100 @@ impl RecvQueue
     /// Append `tcb`, a receiver parking under the lock or one an eviction
     /// moves here, clear its slot pointer, since a queued receiver is in no
     /// slot, and record `round`, the endpoint's round
-    /// (`EndpointState::recv_round`), which never falls along the queue.
+    /// (`EndpointState::recv_round`), which never falls along the queue. `joins` is
+    /// the endpoint's round for the events that go past threads
+    /// ([`pass`](super::pass)).
     ///
     /// # Safety
     /// `tcb` is a valid TCB on no wait queue and in no live slot; the
     /// endpoint's lock is held.
-    pub unsafe fn push(&mut self, tcb: *mut ThreadControlBlock, round: u32)
+    pub unsafe fn push(&mut self, tcb: *mut ThreadControlBlock, round: u32, joins: u32)
     {
         // SAFETY: tcb is valid (contract); the field is read and written only
         // under the lock of the endpoint it is queued on, which is held.
         unsafe { (*tcb).recv_round = round };
         // SAFETY: forwarded caller contract.
-        unsafe { self.waiting.push(tcb) };
+        unsafe { self.waiting.push(tcb, joins) };
         // SAFETY: tcb is valid (contract); its slot pointer is written by
         // itself before a publish, and otherwise under the lock of the
         // endpoint it is parked on, which is held.
         unsafe { (*tcb).recv_park_slot = core::ptr::null() };
     }
 
-    /// End the wait of the queued receiver a call takes, take it off, and return
-    /// it, or null when there is none: the longest-waiting one, but none whose
-    /// receive a cut has ended, which `round`, the endpoint's, tells. While ended
-    /// receivers wait at the front for the thread that wakes them, it is the
-    /// newest, so that no call walks past them however many they are. The round is
-    /// read only when a receiver is queued: it is outside the cache line a call
-    /// reads anyway. Receivers met before it whose wait is over are taken off.
+    /// End the wait of the queued receiver a call takes and take it off, if there is
+    /// one: the longest-waiting one, but none whose receive a cut has ended, which
+    /// `cut`, the endpoint's round of the cuts, tells. While ended receivers wait at
+    /// the front for the thread that wakes them, it is the newest, so that no call
+    /// walks past them however many they are. That round is read only when a receiver
+    /// is queued: it is outside the cache line a call reads anyway.
+    ///
+    /// Receivers met before it whose wait is over are taken off, as
+    /// [`WaitQueue::end_next_wait`] does, with `pass` and `round`. From the newest on
+    /// a call that goes on first steps over those that joined after it, which are few:
+    /// each finds the call at the endpoint, so it is one that a CPU is still seeking
+    /// a caller for, or that a CPU's slot held when the call came.
     ///
     /// # Safety
     /// The endpoint's lock is held, and no sleep-list lock.
-    pub unsafe fn end_wait(&mut self, round: &u32) -> *mut ThreadControlBlock
+    pub(super) unsafe fn end_wait(&mut self, pass: &mut Pass, cut: &u32, round: &mut u32) -> Past
     {
         // SAFETY: the lock is held (contract).
         let head = unsafe { self.waiting.head() };
         // SAFETY: a queued receiver is a live TCB, and the lock is held.
-        if head.is_null() || !round_before(unsafe { (*head).recv_round }, *round)
+        if head.is_null() || !round_before(unsafe { (*head).recv_round }, *cut)
         {
             // SAFETY: forwarded caller contract.
-            return unsafe { self.waiting.end_first_wait() };
+            return unsafe { self.waiting.end_next_wait(pass, round) };
         }
+        let mut met = 0;
         let mut at = self.waiting.newest();
         // Rounds never fall along the queue: all before an ended one are ended.
         // SAFETY: as for head; the walk ends at an ended receiver, which the head
         // is.
-        while !at.is_null() && !round_before(unsafe { (*at).recv_round }, *round)
+        while !at.is_null() && !round_before(unsafe { (*at).recv_round }, *cut)
         {
             // SAFETY: at is on this queue; the lock is held.
             let before = unsafe { self.waiting.before(at) };
-            // SAFETY: as above, and no sleep-list lock is held (contract).
-            if unsafe { self.waiting.end_wait_of(at) }
+            // SAFETY: as for head.
+            if !pass.leaves(unsafe { (*at).wait_round }, *round)
             {
-                return at;
+                if met == PAST_PER_HOLD
+                {
+                    pass.goes_on(round);
+                    return Past::More;
+                }
+                // SAFETY: as above, and no sleep-list lock is held (contract).
+                if unsafe { self.waiting.end_wait_of(at) }
+                {
+                    return Past::Ended(at);
+                }
+                met = met.saturating_add(1);
             }
             at = before;
         }
-        core::ptr::null_mut()
+        Past::Nobody
     }
 
-    /// End the wait of the longest-waiting queued receiver that waits, whether
-    /// its receive was cut or not, take it off, and return it, or null when none
-    /// waits.
+    /// End the waits of the queued receivers that have waited longest, whether
+    /// their receives were cut or not, as [`WaitQueue::end_waits`] does.
     ///
     /// # Safety
     /// As for [`Self::end_wait`].
-    pub unsafe fn end_any(&mut self) -> *mut ThreadControlBlock
+    pub unsafe fn end_all(&mut self, most: u32, release: impl FnMut(*mut ThreadControlBlock))
     {
         // SAFETY: forwarded caller contract.
-        unsafe { self.waiting.end_first_wait() }
+        let _ = unsafe { self.waiting.end_waits(most, |_| true, release) };
+    }
+
+    /// Take off the running thread `tcb`, a queued receiver that has found a caller,
+    /// as [`WaitQueue::take_back`] does.
+    ///
+    /// # Safety
+    /// As for [`WaitQueue::take_back`].
+    pub(super) unsafe fn take_back(&mut self, tcb: *mut ThreadControlBlock)
+    {
+        // SAFETY: forwarded caller contract.
+        unsafe { self.waiting.take_back(tcb) };
     }
 
     /// Take off `tcb`, a receiver marked as leaving
@@ -1086,7 +1116,7 @@ impl RecvQueue
     /// older round. Only then: an eviction may queue a receiver from a slot
     /// before the cut visits it, with the round of the time, and that receive
     /// must be ended too. A call takes none that is ended ([`Self::end_wait`]), and
-    /// [`Self::next_ended`] gives their receivers to whoever wakes them.
+    /// [`Self::end_cut`] gives their receivers to whoever wakes them.
     ///
     /// Each call visits the CPUs from where the last one stopped, so the whole
     /// cut makes one pass over them, whatever joins between two holds of the
@@ -1125,31 +1155,24 @@ impl RecvQueue
         core::ptr::null_mut()
     }
 
-    /// End the wait of the longest-waiting receiver that a cut before the round
-    /// `before` ended, take it off, and return it, or null when none is left. Two
-    /// threads that wake the ended receivers of one endpoint interleave freely, and
-    /// a cut meanwhile gives neither more to do: each stops at the round it read
-    /// when it began.
+    /// End the waits of the longest-waiting receivers whose receives a cut before the
+    /// round `before` ended, at most `most` of them, as [`WaitQueue::end_waits`] does.
+    /// Returns whether one may be left. Two threads that wake the ended receivers of
+    /// one endpoint interleave freely, and a cut meanwhile gives neither more to do:
+    /// each stops at the round it read when it began.
     ///
     /// # Safety
     /// As for [`Self::end_wait`].
-    pub unsafe fn next_ended(&mut self, before: u32) -> *mut ThreadControlBlock
+    pub unsafe fn end_cut(
+        &mut self,
+        before: u32,
+        most: u32,
+        release: impl FnMut(*mut ThreadControlBlock),
+    ) -> bool
     {
-        // SAFETY: the lock is held (contract).
-        let mut at = unsafe { self.waiting.head() };
-        // SAFETY: a queued receiver is a live TCB, and the lock is held.
-        while !at.is_null() && round_before(unsafe { (*at).recv_round }, before)
-        {
-            // SAFETY: at is on this queue; the lock is held.
-            let next = unsafe { self.waiting.after(at) };
-            // SAFETY: as above, and no sleep-list lock is held (contract).
-            if unsafe { self.waiting.end_wait_of(at) }
-            {
-                return at;
-            }
-            at = next;
-        }
-        core::ptr::null_mut()
+        let ended = |at: &ThreadControlBlock| round_before(at.recv_round, before);
+        // SAFETY: forwarded caller contract.
+        unsafe { self.waiting.end_waits(most, ended, release) == most }
     }
 
     /// Whether a slot of the first `cpus` CPUs' tables holds a receiver for
@@ -1184,12 +1207,13 @@ impl RecvQueue
     /// `send` is the endpoint's send queue, which is empty when a receiver that
     /// waits is linked, as a debug build checks: a call that queued after
     /// the receiver's publish took the record in its scan, unless the receiver
-    /// was leaving, and one queued before it made the receiver withdraw its
-    /// record (core/kernel/docs/ipc-internals.md § Wait Queues). A record a lock
+    /// was leaving, and one queued before it made the receiver take its record
+    /// back (core/kernel/docs/ipc-internals.md § Wait Queues). A record a lock
     /// holder took is not linked, and calls that found no receiver since that
     /// take may be queued.
     ///
-    /// `round` is the endpoint's round, as for [`Self::push`].
+    /// `round` and `joins` are the endpoint's rounds, as for [`Self::push`]. A
+    /// receiver that moves joins the queue where it came last, not where it came.
     ///
     /// # Safety
     /// The caller is `table`'s CPU, with interrupts off, and holds the lock of
@@ -1201,7 +1225,7 @@ impl RecvQueue
         stamp: u64,
         receiver: *mut ThreadControlBlock,
         send: &WaitQueue,
-        round: u32,
+        (round, joins): (u32, u32),
     ) -> bool
     {
         let held = table.slot(index).stamp.load(Acquire);
@@ -1221,7 +1245,7 @@ impl RecvQueue
         // SAFETY: the untaken transit keeps receiver live, and on no queue: one
         // whose wait is over leaves by this record too. The lock is held
         // (contract).
-        unsafe { self.push(receiver, round) };
+        unsafe { self.push(receiver, round, joins) };
         table.slot(index).mark_linked(stamp | PARK_TRANSIT);
         true
     }
@@ -1333,16 +1357,6 @@ unsafe fn claim_in(slot: &RecvParkSlot, queue: *const RecvQueue) -> *mut ThreadC
             return core::ptr::null_mut();
         }
     }
-}
-
-/// Whether round `a` came before round `b`, the two less than half the count
-/// apart: a receiver stays queued through no more raises than there are threads
-/// that wake ended receivers at work, since each takes every receiver of a round
-/// before the one it read.
-const fn round_before(a: u32, b: u32) -> bool
-{
-    let ahead = b.wrapping_sub(a);
-    ahead != 0 && ahead < 1 << 31
 }
 
 /// How far a cut of an endpoint's receives has come ([`RecvQueue::next_cut`]).
@@ -1502,7 +1516,8 @@ mod tests
     use crate::sync::atomic::AtomicU8;
 
     use super::{
-        Cut, ParkChoice, RecvParkTable, RecvQueue, Refusal, Settle, WaitQueue, recv_park_hint_bytes,
+        Cut, ParkChoice, Pass, Past, RecvParkTable, RecvQueue, Refusal, Settle, WaitQueue,
+        recv_park_hint_bytes,
     };
     use crate::sched::MAX_CPUS;
     use crate::sched::thread::ThreadControlBlock;
@@ -1531,8 +1546,10 @@ mod tests
         /// The send queue of each receive queue's endpoint.
         sends: Vec<WaitQueue>,
         hints: Vec<Vec<AtomicU8>>,
-        /// The round of each receive queue's endpoint.
+        /// The round of the cuts of each receive queue's endpoint.
         rounds: Vec<u32>,
+        /// Its round of the events that go past threads.
+        joins: Vec<u32>,
         tables: Vec<RecvParkTable>,
         base: usize,
     }
@@ -1562,6 +1579,7 @@ mod tests
                     })
                     .collect(),
                 rounds: vec![0; queues],
+                joins: vec![0; queues],
                 tables: (0..tables)
                     .map(|i| {
                         let mut table = RecvParkTable::new();
@@ -1620,7 +1638,7 @@ mod tests
                 ParkChoice::Queue =>
                 {
                     // SAFETY: tcb is a live fixture TCB on no queue.
-                    unsafe { self.queues[q].push(tcb, self.rounds[q]) };
+                    unsafe { self.queues[q].push(tcb, self.rounds[q], self.joins[q]) };
                     return choice;
                 }
                 ParkChoice::Slot { index } => index,
@@ -1639,7 +1657,7 @@ mod tests
                                 stamp,
                                 evicted,
                                 &self.sends[q2],
-                                self.rounds[q2],
+                                (self.rounds[q2], self.joins[q2]),
                             )
                         };
                         assert!(linked);
@@ -1688,9 +1706,13 @@ mod tests
         /// The next ended receiver of a round before `before` on `q`.
         fn ended(&mut self, q: usize, before: u32) -> Option<usize>
         {
+            let mut got = None;
+            // One at a time, going past those whose wait is over.
             // SAFETY: the test's thread stands for the lock holder.
-            let got = unsafe { self.queues[q].next_ended(before) };
-            self.index_of(got)
+            while got.is_none() && unsafe { self.queues[q].end_cut(before, 1, |t| got = Some(t)) }
+            {
+            }
+            got.and_then(|tcb| self.index_of(tcb))
         }
 
         /// The receivers of `q` that calls take, in turn.
@@ -1770,11 +1792,28 @@ mod tests
                 .unwrap_or(&UNBOUND)
         }
 
+        /// The queued receiver that a call on `q` takes, in as many holds as it
+        /// needs.
         fn pop(&mut self, q: usize) -> Option<usize>
         {
+            let mut pass = Pass::new();
+            loop
+            {
+                match self.hold(q, &mut pass)
+                {
+                    Past::Ended(tcb) => return self.index_of(tcb),
+                    Past::Nobody => return None,
+                    Past::More =>
+                    {}
+                }
+            }
+        }
+
+        /// One hold of the call of `pass` on `q`.
+        fn hold(&mut self, q: usize, pass: &mut Pass) -> Past
+        {
             // SAFETY: as for claim.
-            let got = unsafe { self.queues[q].end_wait(&self.rounds[q]) };
-            self.index_of(got)
+            unsafe { self.queues[q].end_wait(pass, &self.rounds[q], &mut self.joins[q]) }
         }
 
         /// End the wait of TCB `t` on `q` from outside, as an upcall does, and
@@ -1805,7 +1844,7 @@ mod tests
         {
             let tcb = self.tcbs[t];
             // SAFETY: tcb is a live fixture TCB on no queue.
-            unsafe { self.sends[q].push(tcb) };
+            unsafe { self.sends[q].push(tcb, self.joins[q]) };
         }
 
         /// The eviction's link of TCB `t`, the receiver of the record
@@ -1823,7 +1862,7 @@ mod tests
                     stamp,
                     tcb,
                     &self.sends[q],
-                    self.rounds[q],
+                    (self.rounds[q], self.joins[q]),
                 )
             }
         }
@@ -2316,6 +2355,58 @@ mod tests
         }
     }
 
+    // Guards: a call that goes on with the receivers that join after it, or that
+    // misses one that was there first, from either end of the queue: from the newest
+    // when a cut has ended the receives at the front.
+    #[test]
+    fn a_call_in_several_holds_meets_the_receivers_that_were_there_first_and_no_other()
+    {
+        for cut in [false, true]
+        {
+            for live in [None, Some(3)]
+            {
+                let mut f = Fixture::new(9, 1, 1, 0);
+                // Receiver 0 is in the slot, and 1 is ended by the cut.
+                for t in 0..=1
+                {
+                    f.park(0, t, 0);
+                }
+                f.rounds[0] += u32::from(cut);
+                for t in 2..=6
+                {
+                    f.park(0, t, 0);
+                }
+                for t in (1..=6).filter(|&t| !(cut && t == 1) && Some(t) != live)
+                {
+                    assert_eq!(f.word(t).end(Ender::Timer), Some(Named::InQueue));
+                }
+                let mut pass = Pass::new();
+                assert_eq!(f.hold(0, &mut pass), Past::More);
+                assert_eq!(f.joins[0], 1);
+                // One that waits, and one whose wait is soon over.
+                f.park(0, 7, 0);
+                f.park(0, 8, 0);
+                assert_eq!(f.word(8).end(Ender::Timer), Some(Named::InQueue));
+                let mut holds = 1;
+                let told = loop
+                {
+                    holds += 1;
+                    match f.hold(0, &mut pass)
+                    {
+                        Past::Ended(tcb) => break f.index_of(tcb),
+                        Past::Nobody => break None,
+                        Past::More =>
+                        {}
+                    }
+                };
+                assert_eq!(told, live, "cut {cut}");
+                assert!(holds <= 6, "cut {cut}, {holds} holds");
+                assert_eq!(f.joins[0], 1, "one round an event");
+                assert_eq!(f.pop_all(0), [7], "cut {cut}");
+            }
+        }
+    }
+
     // Guards: a call that lets a receiver go which another thread is about to
     // take off, so that the other reaches it once it runs or is freed.
     #[test]
@@ -2335,14 +2426,17 @@ mod tests
             }
             let got = if locked { f.claim(0) } else { f.local(0, 0) };
             assert_eq!(got, None);
-            assert_eq!(f.pop(0), Some(2));
+            // It counts in the hold that meets it, and the call goes on.
+            assert_eq!(f.hold(0, &mut Pass::new()), Past::More);
             assert_eq!([0, 1].map(|t| f.word(t).peek()), [leaving; 2]);
             // The slot and the queue still have them, which the endpoint's end
             // waits for.
             assert!(f.has_parked(0) && !f.queues[0].is_empty());
             assert!(f.leave(0, 0));
             assert!(f.leave(0, 1));
-            assert!(!f.has_parked(0) && f.queues[0].is_empty());
+            assert!(!f.has_parked(0));
+            assert_eq!(f.pop(0), Some(2));
+            assert!(f.queues[0].is_empty());
         }
     }
 

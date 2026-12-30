@@ -24,7 +24,10 @@
 use crate::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering;
 
+use super::interrupt_signals::Unfinished;
+use super::pass::{Pass, Past, pause};
 use super::source::{LevelWidth, SourceHeader, SourceShape, WaitSetLink, WaitSource};
+use super::wait_set::SetPass;
 use crate::sched::thread::{IpcThreadState, ThreadControlBlock};
 
 // ── NotificationState ────────────────────────────────────────────────────────────────
@@ -55,6 +58,11 @@ pub struct NotificationState
     /// under the lock; read outside it with a `SeqCst` fence (Dekker pattern)
     /// to prevent lost wakeups on RVWMO.
     pub link: WaitSetLink,
+    /// The round of the threads that wait here ([`crate::ipc::pass`]).
+    pub round: u32,
+    /// The notification's place on the list of a CPU that has a signal of an
+    /// interrupt to finish here.
+    pub unfinished: Unfinished,
 }
 
 #[expect(
@@ -100,6 +108,8 @@ impl NotificationState
             header: SourceHeader::new(),
             bits: AtomicU64::new(0),
             link: WaitSetLink::new(),
+            round: 0,
+            unfinished: Unfinished::new(),
         }
     }
 
@@ -113,21 +123,110 @@ impl NotificationState
 
 // ── Operations ────────────────────────────────────────────────────────────────
 
-/// Deliver `bits` to `sig`.
+/// How far a send has come with the threads that wait for its bits.
+struct Delivery
+{
+    /// The threads that wait at the notification.
+    waiters: Pass,
+    /// Those that wait at the set it is a member of.
+    set: SetPass,
+}
+
+impl Delivery
+{
+    /// A send that has looked at no thread yet.
+    const fn new() -> Self
+    {
+        Self {
+            waiters: Pass::new(),
+            set: SetPass::new(),
+        }
+    }
+
+    /// One hold of the send, whose bits are in `sig`: give every pending bit to the
+    /// first thread that waits, or, when none does, tell the wait set. The send is
+    /// over unless this returns [`Past::More`].
+    ///
+    /// Only a holder of the lock clears bits. With none left, a wait or another
+    /// send has taken this one's, and the send is over: the threads in the queue
+    /// have waited all along, and no wait ends without a bit
+    /// (core/kernel/docs/ipc-internals.md § Send Path step 5b).
+    ///
+    /// # Safety
+    /// `sig.lock` is held, and no lock ordered after it.
+    unsafe fn hold(&mut self, sig: &mut NotificationState) -> Past
+    {
+        if sig.bits.load(Ordering::Relaxed) == 0
+        {
+            return Past::Nobody;
+        }
+        if !sig.header.waiters.is_empty()
+        {
+            // SAFETY: sig.lock is held, and no sleep-list lock.
+            let past = unsafe {
+                sig.header
+                    .waiters
+                    .end_next_wait(&mut self.waiters, &mut sig.round)
+            };
+            sig.refresh_observer();
+            match past
+            {
+                Past::Ended(waiter) =>
+                {
+                    // SAFETY: the wake that this owes the waiter keeps its TCB valid.
+                    let magic = unsafe { (*waiter).magic };
+                    debug_assert!(
+                        magic == crate::sched::thread::TCB_MAGIC,
+                        "notification send: waiter TCB magic corrupt — use-after-free?"
+                    );
+                    // SAFETY: this ended the wait of waiter, so it alone writes the
+                    // deposit.
+                    unsafe { (*waiter).wakeup_value = sig.bits.swap(0, Ordering::Relaxed) };
+                    return past;
+                }
+                Past::More => return past,
+                Past::Nobody =>
+                {}
+            }
+        }
+        // SAFETY: sig.lock is held, under which its link names a live set, and no
+        // lock ordered after it.
+        if unsafe { self.set.hold(sig.link.get()) }
+        {
+            Past::More
+        }
+        else
+        {
+            Past::Nobody
+        }
+    }
+}
+
+/// OR `bits` into `sig`, and return whether a thread or a wait set may wait for
+/// them, for which the sender takes the lock.
 ///
-/// ORs the given bits into the notification bitmask. If threads are blocked
-/// waiting, ends the wait of the first with every pending bit and removes it
-/// from the queue.
-///
-/// Returns `Some(*mut TCB)` if a thread was woken (caller must enqueue it).
-///
-/// # Lock-free fast path
-/// When `link.observed` is zero the bits are OR'd and the function returns
-/// without the lock; the fence pairing is specified in
+/// The fence pairs with that of a wait; see
 /// `core/kernel/docs/scheduling-internals.md` § Atomic Ordering Invariants.
+fn offer(sig: &NotificationState, bits: u64) -> bool
+{
+    sig.bits.fetch_or(bits, Ordering::Relaxed);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    sig.link.observed.load(Ordering::Relaxed) != 0
+}
+
+/// Deliver `bits` to `sig`: OR them into its bitmask, and end the wait of the first
+/// thread that waits with every pending bit. With no such thread the wait set that
+/// `sig` is a member of is told.
+///
+/// Returns the thread whose wait this ended, which the caller wakes.
+///
+/// Going past more waits that are over than one hold may, it lets go of the lock and
+/// opens an interrupt window in between ([`crate::ipc::pass`]). While nothing is
+/// registered to observe the bits it takes no lock ([`offer`]).
 ///
 /// # Safety
-/// `sig` must be a valid pointer to a live `NotificationState`.
+/// `sig` points to a live `NotificationState`, which the caller keeps live for the
+/// call. The caller holds no lock and runs where interrupts may be taken.
 pub unsafe fn notification_send(
     sig: *mut NotificationState,
     bits: u64,
@@ -135,72 +234,118 @@ pub unsafe fn notification_send(
 {
     // SAFETY: caller guarantees sig is valid.
     let sig = unsafe { &mut *sig };
-
-    // Always OR bits first — even if we end up in the slow path, the bits
-    // are already in place.
-    sig.bits.fetch_or(bits, Ordering::Relaxed);
-
-    // Dekker fence (send half); see core/kernel/docs/scheduling-internals.md
-    // § Atomic Ordering Invariants.
-    core::sync::atomic::fence(Ordering::SeqCst);
-
-    // Fast path: no one is watching — nothing to wake or notify.
-    if sig.link.observed.load(Ordering::Relaxed) == 0
+    if !offer(sig, bits)
     {
         return None;
     }
-
-    // Slow path: a waiter or wait set is (or was recently) registered.
-    // SAFETY: lock serialises wakeup; paired with unlock_raw below.
+    // SAFETY: paired with the unlock_raw below.
     let saved = unsafe { sig.header.lock.lock_raw() };
-
-    // With no bits, a wait or a concurrent send has already taken ours: the
-    // threads queued have been waiting all along, and no wait ends without a bit
-    // (core/kernel/docs/ipc-internals.md § Send Path step 5b). Only a holder of the
-    // lock clears bits, so those read here are there to take below.
-    let waiter = if sig.header.waiters.is_empty() || sig.bits.load(Ordering::Relaxed) == 0
-    {
-        core::ptr::null_mut()
-    }
-    else
-    {
-        // SAFETY: sig.lock is held, and no sleep-list lock.
-        let waiter = unsafe { sig.header.waiters.end_first_wait() };
-        sig.refresh_observer();
-        waiter
-    };
-
-    let result = if !waiter.is_null()
-    {
-        // SAFETY: the wake that this owes the waiter keeps its TCB valid.
-        let magic = unsafe { (*waiter).magic };
-        debug_assert!(
-            magic == crate::sched::thread::TCB_MAGIC,
-            "notification_send: waiter TCB magic corrupt — use-after-free?"
-        );
-        // Every pending bit, ours included.
-        // SAFETY: this ended the wait of waiter, so it alone writes the deposit.
-        unsafe { (*waiter).wakeup_value = sig.bits.swap(0, Ordering::Relaxed) };
-        Some(waiter)
-    }
-    else if let Some((set, member)) = sig.link.get()
-    {
-        // No blocked waiter, but a wait set needs notification.
-        // SAFETY: wait_set is a valid *mut WaitSetState registered by sys_wait_set_add
-        // and cleared on removal or wait_set_drop; lock is held.
-        unsafe { crate::ipc::wait_set::waitset_notify(set, member) };
-        None
-    }
-    else
-    {
-        // Observer disappeared between the fast-path check and lock
-        // acquisition (benign race — bits are already accumulated).
-        None
-    };
-
-    // SAFETY: paired with lock_raw above.
+    // SAFETY: the lock is held with flags `saved`, and no other; the caller keeps sig
+    // live and runs where interrupts may be taken.
+    let (woken, saved) = unsafe { deliver(sig, saved) };
+    // SAFETY: `saved` is this hold's flags.
     unsafe { sig.header.lock.unlock_raw(saved) };
-    result
+    woken
+}
+
+/// The holds of a send whose bits are in `sig`, from the first, which the caller has
+/// begun with the flags `saved`, to the last, whose flags this returns with the thread
+/// whose wait the send ended.
+///
+/// # Safety
+/// As for [`pause`], with `sig.lock`.
+unsafe fn deliver(
+    sig: &mut NotificationState,
+    mut saved: u64,
+) -> (Option<*mut ThreadControlBlock>, u64)
+{
+    let mut delivery = Delivery::new();
+    loop
+    {
+        // SAFETY: sig.lock is held, and no other lock.
+        match unsafe { delivery.hold(sig) }
+        {
+            Past::Ended(waiter) => return (Some(waiter), saved),
+            Past::Nobody => return (None, saved),
+            Past::More =>
+            {
+                // SAFETY: contract.
+                saved = unsafe { pause(&sig.header.lock, saved) };
+            }
+        }
+    }
+}
+
+/// As much of a send of `bits` to `sig` as one hold of its lock does, for a caller
+/// that can open no interrupt window. `left` is called in that hold when there are
+/// more threads to look at: it sees to it that somebody looks at them, whose own send
+/// needs no bits.
+///
+/// Returns the thread whose wait this ended, which the caller wakes.
+///
+/// # Safety
+/// `sig` points to a live `NotificationState`, which the caller keeps live for the
+/// call. The caller holds neither its lock nor one ordered after it.
+pub unsafe fn notification_send_once(
+    sig: *mut NotificationState,
+    bits: u64,
+    left: impl FnOnce(&mut NotificationState),
+) -> Option<*mut ThreadControlBlock>
+{
+    // SAFETY: caller guarantees sig is valid.
+    let sig = unsafe { &mut *sig };
+    if !offer(sig, bits)
+    {
+        return None;
+    }
+    // SAFETY: paired with the unlock_raw below.
+    let saved = unsafe { sig.header.lock.lock_raw() };
+    // SAFETY: sig.lock is held, and no lock ordered after it (contract).
+    let woken = match unsafe { Delivery::new().hold(sig) }
+    {
+        Past::Ended(waiter) => Some(waiter),
+        Past::Nobody => None,
+        Past::More =>
+        {
+            left(sig);
+            None
+        }
+    };
+    // SAFETY: `saved` is this hold's flags.
+    unsafe { sig.header.lock.unlock_raw(saved) };
+    woken
+}
+
+/// The rest of the interrupts' signals that left `sig` on a CPU's list, by that CPU,
+/// which has taken it off. When another came during this one's pass, `relist` puts
+/// `sig` back, in the last hold of its lock.
+///
+/// Returns the thread whose wait this ended, which the caller wakes, and whether it is
+/// done with `sig`, whose reference the list then gives up.
+///
+/// # Safety
+/// The list's reference keeps `sig` live. The caller holds no lock and runs where
+/// interrupts may be taken.
+pub(super) unsafe fn finish_signal(
+    sig: *mut NotificationState,
+    relist: impl FnOnce(&mut NotificationState),
+) -> (Option<*mut ThreadControlBlock>, bool)
+{
+    // SAFETY: caller guarantees sig is valid.
+    let sig = unsafe { &mut *sig };
+    // SAFETY: paired with the unlock_raw below.
+    let saved = unsafe { sig.header.lock.lock_raw() };
+    sig.unfinished.begin_pass();
+    // SAFETY: the lock is held with flags `saved`, and no other (contract).
+    let (woken, saved) = unsafe { deliver(sig, saved) };
+    let again = sig.unfinished.end_pass();
+    if again
+    {
+        relist(sig);
+    }
+    // SAFETY: `saved` is this hold's flags.
+    unsafe { sig.header.lock.unlock_raw(saved) };
+    (woken, !again)
 }
 
 /// Take the kernel log's binding and the wait set that holds it, if any, off
@@ -321,6 +466,7 @@ pub unsafe fn notification_wait(
     unsafe {
         crate::ipc::wait_at(
             &raw mut sig.header,
+            sig.round,
             caller,
             IpcThreadState::BlockedOnNotification,
             deadline,

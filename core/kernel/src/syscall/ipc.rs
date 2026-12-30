@@ -1649,10 +1649,9 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
     {
         // SAFETY: the reply ended the caller's wait and left its result, and this
         // is its wake. tcb is the running thread, the waker, blocked in this
-        // syscall, and its pin dropped before this wake;
-        // its schedule() follows in deliver_after_park, which takes the
-        // reservation, with interrupts disabled from the reservation until
-        // then.
+        // syscall, and its pin dropped before this wake; its schedule() follows
+        // in deliver_after_park, which takes the reservation, with interrupts
+        // disabled from the reservation until then.
         (false, unsafe { wake_replied_passing(caller) })
     }
     else
@@ -3137,8 +3136,8 @@ pub fn sys_wait_set_wait(tf: UserFrame) -> Result<u64, SyscallError>
     // Before the badge is read: it is stale after any other end of the wait.
     answer_of_wait(result)?;
 
-    // On resume, waitset_notify stored the badge in wakeup_value.
-    // SAFETY: tcb still valid after resume; wakeup_value set by waitset_notify.
+    // The arrival that ended the wait left the badge in wakeup_value.
+    // SAFETY: tcb is the running thread's TCB.
     let badge = unsafe { (*tcb).wakeup_value };
     // SAFETY: tcb validated above; clearing wakeup_value for next wait.
     unsafe {

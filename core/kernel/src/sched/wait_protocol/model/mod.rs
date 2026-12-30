@@ -257,8 +257,12 @@ pub enum Do
     GoOn,
     /// The object of that event is on no CPU's list any more.
     Unlist,
-    /// Look on for a partner for this thread, which waits at the endpoint.
-    Meet,
+    /// Look on for a partner for this thread, which is linked at the endpoint and
+    /// runs. A receive names the caller it answered.
+    Meet(Option<T>),
+    /// Commit the wait of this caller, which looked for a server or told the wait
+    /// set in further holds.
+    CommitQueued,
 
     // ── The end of an object ──
     Close,
@@ -312,7 +316,7 @@ impl Do
     {
         matches!(
             self,
-            Self::Past(..) | Self::PastInSet(..) | Self::PostFull(..) | Self::Meet
+            Self::Past(..) | Self::PastInSet(..) | Self::PostFull(..) | Self::Meet(_)
         )
     }
 
@@ -333,7 +337,8 @@ impl Do
                 | Self::PastInSet(..)
                 | Self::PostLate(..)
                 | Self::PostFull(..)
-                | Self::Meet
+                | Self::Meet(_)
+                | Self::CommitQueued
                 | Self::Wake(..)
                 | Self::LastTouch(_)
                 | Self::Bind(..)
@@ -1116,7 +1121,9 @@ impl Model
             {
                 return Err(Broken::HeldRuns);
             }
-            let parks = th.todo.has(|step| matches!(step, Do::ParkReceive(_)));
+            let parks = th
+                .todo
+                .has(|step| matches!(step, Do::ParkReceive(_) | Do::Meet(_) | Do::CommitQueued));
             // After a timeout, and after a wait that it ended itself, the thread
             // leaves its queue. Any other end from outside does it at once.
             let quits = th.told == Some(Told::Interrupted) && th.run != Run::Blocked && !th.refused;

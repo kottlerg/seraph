@@ -198,7 +198,7 @@ const SESSION_DRIVERS: u64 = 8;
 /// The pages a session's first reach of a driver charges its node: the
 /// contiguous run its [`SESSION_DRIVERS`] endpoints are retyped from, at this
 /// boot's retype class of an endpoint, which the CPU count sets (one page up to
-/// 1728 CPUs, eight above;
+/// 1696 CPUs, eight above;
 /// services/vfsd/docs/namespace-composition.md § Per-session driver endpoints).
 fn run_pages(what: &str) -> u64
 {

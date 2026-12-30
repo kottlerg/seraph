@@ -1892,7 +1892,7 @@ enum CpuSnapshot
         tid: u32,
         state: thread::ThreadState,
         ipc: IpcThreadState,
-        bound: bool,
+        wait: &'static str,
         prio: u8,
         pref: u32,
     },
@@ -1950,7 +1950,7 @@ unsafe fn watchdog_snapshot_cpu(cpu: usize) -> CpuSnapshot
                         tid,
                         state: (*cur).state,
                         ipc: (*cur).ipc_state,
-                        bound: !(*cur).blocked_on_object.is_null(),
+                        wait: (*cur).wait.phase_name(),
                         prio: (*cur).priority.load(core::sync::atomic::Ordering::Relaxed),
                         pref: (*cur).resident_cpu,
                     }
@@ -2019,19 +2019,19 @@ fn watchdog_dump_cpu(cpu: usize, now: u64)
             tid,
             state,
             ipc,
-            bound,
+            wait,
             prio,
             pref,
         } =>
         {
             dump_println!(
-                "  cpu={} tid={} state={:?} ipc={:?} bound={} prio={} pref={} \
+                "  cpu={} tid={} state={:?} ipc={:?} wait={} prio={} pref={} \
                  idle_age={} heartbeat={} mask={:#x}",
                 cpu,
                 tid,
                 state,
                 ipc,
-                bound,
+                wait,
                 prio,
                 pref,
                 idle_age,
@@ -2362,12 +2362,14 @@ struct ThreadSnapshot
 {
     state: thread::ThreadState,
     ipc: IpcThreadState,
-    bound: bool,
     prio: u8,
     pref: u32,
     aff: u32,
     started: u64,
-    wait: u32,
+    /// Whether the thread's wait is live, over with its wake owed, or neither.
+    wait: &'static str,
+    /// Whether a queue or a CPU's slot links the thread.
+    linked: bool,
     deadline: u64,
     queued_on: i16,
     context_saved: u32,
@@ -2408,12 +2410,12 @@ unsafe fn watchdog_dump_thread(t: *mut ThreadControlBlock) -> thread_registry::V
             ThreadSnapshot {
                 state: (*t).state,
                 ipc: (*t).ipc_state,
-                bound: !(*t).blocked_on_object.is_null(),
                 prio: (*t).priority.load(core::sync::atomic::Ordering::Relaxed),
                 pref: (*t).resident_cpu,
                 aff: (*t).cpu_affinity,
                 started: crate::arch::current::timer::tick_at((*t).park_started_clock),
-                wait: (*t).wait.raw(),
+                wait: (*t).wait.phase_name(),
+                linked: (*t).wait.is_linked(),
                 deadline: (*t).sleep_deadline.load(Ordering::Relaxed),
                 queued_on: (*t).queued_on.load(Ordering::Relaxed),
                 context_saved: (*t).context_saved.load(Ordering::Relaxed),
@@ -2421,18 +2423,18 @@ unsafe fn watchdog_dump_thread(t: *mut ThreadControlBlock) -> thread_registry::V
             (*t).blocked_on_object,
         )
     };
-    let decoded = if snap.state == thread::ThreadState::Blocked
+    let server = if snap.state == thread::ThreadState::Blocked
     {
         // SAFETY: t's sched_lock is held and the binding was read under it.
-        unsafe { watchdog_read_blocked_on(t, snap.ipc, blocked_on) }
+        unsafe { watchdog_read_server(t, blocked_on) }
     }
     else
     {
-        BlockedOnSnapshot::Unbound
+        None
     };
     // SAFETY: paired with the try_lock_raw above.
     unsafe { t_lock.unlock_raw(saved) };
-    watchdog_print_thread(tid, &snap, &decoded)
+    watchdog_print_thread(tid, &snap, server)
 }
 
 /// Print a walked thread's dump lines from its snapshot; returns `Acted`
@@ -2441,7 +2443,7 @@ unsafe fn watchdog_dump_thread(t: *mut ThreadControlBlock) -> thread_registry::V
 fn watchdog_print_thread(
     tid: u32,
     snap: &ThreadSnapshot,
-    decoded: &BlockedOnSnapshot,
+    server: Option<(u32, bool)>,
 ) -> thread_registry::Visit
 {
     match snap.state
@@ -2449,18 +2451,21 @@ fn watchdog_print_thread(
         thread::ThreadState::Blocked =>
         {
             dump_println!(
-                "    tid={} state=Blocked ipc={:?} bound={} prio={} pref={} wait={:#x} \
-                 dl={} parked_at={}",
+                "    tid={} state=Blocked ipc={:?} wait={} queued={} prio={} pref={} dl={} \
+                 parked_at={}",
                 tid,
                 snap.ipc,
-                snap.bound,
+                snap.wait,
+                snap.linked,
                 snap.prio,
                 snap.pref,
-                snap.wait,
                 snap.deadline,
                 snap.started
             );
-            watchdog_print_blocked_on(decoded);
+            if let Some((server, named)) = server
+            {
+                dump_println!("      server_tid={} reply_is_self={}", server, named);
+            }
             thread_registry::Visit::Acted
         }
         thread::ThreadState::Ready
@@ -2469,7 +2474,7 @@ fn watchdog_print_thread(
         {
             dump_println!(
                 "    tid={} state={:?} prio={} pref={} affinity={:#x} queued_on={} \
-                 context_saved={} wait={:#x}",
+                 context_saved={} wait={}",
                 tid,
                 snap.state,
                 snap.prio,
@@ -2489,266 +2494,39 @@ fn watchdog_print_thread(
     }
 }
 
-/// What the dump reads of the object a `Blocked` thread is parked on.
-#[cfg(not(test))]
-enum BlockedOnSnapshot
-{
-    /// No binding, or one the dump does not decode.
-    Unbound,
-    /// A reply or fault wait: the server's id, and whether its reply slot
-    /// still names the waiter.
-    Server
-    {
-        tid: u32, reply_is_self: bool
-    },
-    /// A source wait whose source lock was held.
-    SourceLocked,
-    /// A source wait's fields, read under the source lock.
-    Source(SourceSnapshot),
-}
-
-/// Read the IPC object a `Blocked` thread is parked on, for the softlockup
-/// watchdog dump. The telling field is whether the object still queues `t`
-/// as a waiter (the wake was never issued) or has dequeued it / carries data
-/// while `t` is still `Blocked` (the wake was lost between the waker's deposit
-/// and the run-queue link) — the #351 lost-wakeup signature.
+/// The server a `Blocked` thread waits for, if one has it as its caller: its id, and
+/// whether its reply slot still names the thread.
 ///
 /// # Safety
-/// The caller holds `t`'s `sched_lock` and read `(ipc, blocked_on)` under it.
-/// A binding observed under the bound thread's `sched_lock` names an object
-/// that is not freed while that lock is held (the argument of
-/// `ipc::lock_bound_source`; for a reply or fault wait, the server's teardown
-/// nulls the binding under this lock before the free). A source's fields are
-/// read under its own lock, try-locked (the inverse of the canonical order,
-/// so never waited on) and released before the return.
+/// The caller holds `t`'s `sched_lock` and read `blocked_on` under it. A server that
+/// has the thread, by its wait word, lives while that lock is held: it lets the
+/// thread go only by a hold of it, or owes it a wake, which takes it
+/// (core/kernel/docs/wait-protocol.md).
 #[cfg(not(test))]
 #[expect(
     clippy::cast_ptr_alignment,
-    reason = "blocked_on_object is stored as *mut u8 but always points at a properly-aligned IPC \
-              object whose concrete type is named by ipc_state"
+    reason = "blocked_on_object of a caller a server has is that server's TCB, stored as *mut u8"
 )]
-unsafe fn watchdog_read_blocked_on(
+unsafe fn watchdog_read_server(
     t: *mut ThreadControlBlock,
-    ipc: IpcThreadState,
     blocked_on: *mut u8,
-) -> BlockedOnSnapshot
+) -> Option<(u32, bool)>
 {
-    use core::sync::atomic::Ordering;
-    if blocked_on.is_null()
+    // SAFETY: t is a valid TCB (contract); the word is atomic.
+    if blocked_on.is_null() || !unsafe { (*t).wait.is_bound() }
     {
-        return BlockedOnSnapshot::Unbound;
+        return None;
     }
-    if matches!(
-        ipc,
-        IpcThreadState::BlockedOnReply | IpcThreadState::BlockedOnFault
-    )
-    {
-        let server = blocked_on.cast::<ThreadControlBlock>();
-        // SAFETY: for a reply/fault block, blocked_on is the live server TCB
-        // (contract); `thread_id` is immutable.
-        let tid = unsafe { (*server).thread_id };
-        // SAFETY: as for tid; `reply_tcb` is atomic.
-        let reply = unsafe { (*server).reply_tcb.load(Ordering::Relaxed) };
-        return BlockedOnSnapshot::Server {
-            tid,
-            reply_is_self: core::ptr::eq(reply, t),
-        };
-    }
-    // SAFETY: the source is live (contract) and of the type ipc names.
-    let Some(source_lock) = (unsafe { crate::ipc::source_lock_of(ipc, blocked_on) })
-    else
-    {
-        return BlockedOnSnapshot::Unbound;
+    let server = blocked_on.cast::<ThreadControlBlock>();
+    // SAFETY: the server lives (contract); `thread_id` is immutable.
+    let tid = unsafe { (*server).thread_id };
+    // SAFETY: as for tid; `reply_tcb` is atomic.
+    let reply = unsafe {
+        (*server)
+            .reply_tcb
+            .load(core::sync::atomic::Ordering::Relaxed)
     };
-    // SAFETY: source_lock is the live source's lock.
-    let source_lock = unsafe { &*source_lock };
-    // SAFETY: try-locked, the inverse of the canonical order, so never waited
-    // on; try_lock_raw pairs with the unlock_raw below.
-    let Some(saved) = (unsafe { source_lock.try_lock_raw() })
-    else
-    {
-        return BlockedOnSnapshot::SourceLocked;
-    };
-    // SAFETY: ipc_state classifies blocked_on; its fields are read under its
-    // lock, and a queued TCB stays allocated while it is queued under it.
-    let source = unsafe { watchdog_read_source(t, ipc, blocked_on) };
-    // SAFETY: paired with the try_lock_raw above.
-    unsafe { source_lock.unlock_raw(saved) };
-    BlockedOnSnapshot::Source(source)
-}
-
-/// Print the blocking-object line of a `Blocked` thread. Threads are named
-/// by id; no pointer is printed.
-#[cfg(not(test))]
-fn watchdog_print_blocked_on(decoded: &BlockedOnSnapshot)
-{
-    match decoded
-    {
-        BlockedOnSnapshot::Unbound | BlockedOnSnapshot::Source(SourceSnapshot::None) =>
-        {}
-        BlockedOnSnapshot::Server { tid, reply_is_self } =>
-        {
-            dump_println!("      server_tid={} reply_is_self={}", tid, reply_is_self);
-        }
-        BlockedOnSnapshot::SourceLocked => dump_println!("      source_lock=held"),
-        BlockedOnSnapshot::Source(SourceSnapshot::EventQueue {
-            queued,
-            count,
-            capacity,
-        }) => dump_println!(
-            "      source=event-queue queued={} count={} capacity={}",
-            queued,
-            count,
-            capacity
-        ),
-        BlockedOnSnapshot::Source(SourceSnapshot::Notification { queued, bits }) =>
-        {
-            dump_println!(
-                "      source=notification queued={} bits={:#x}",
-                queued,
-                bits
-            );
-        }
-        BlockedOnSnapshot::Source(SourceSnapshot::Endpoint {
-            send_head,
-            recv_head,
-        }) => dump_println!(
-            "      source=endpoint send_head={} recv_head={}",
-            TidOrNone(*send_head),
-            TidOrNone(*recv_head)
-        ),
-        BlockedOnSnapshot::Source(SourceSnapshot::WaitSet { queued }) =>
-        {
-            dump_println!("      source=waitset queued={}", queued);
-        }
-    }
-}
-
-/// A thread id, or `none`, for the dump's queue heads.
-#[cfg(not(test))]
-struct TidOrNone(Option<u32>);
-
-#[cfg(not(test))]
-impl core::fmt::Display for TidOrNone
-{
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-    {
-        match self.0
-        {
-            Some(tid) => write!(f, "tid{tid}"),
-            None => f.write_str("none"),
-        }
-    }
-}
-
-/// The fields of a blocking source the dump prints.
-#[cfg(not(test))]
-enum SourceSnapshot
-{
-    EventQueue
-    {
-        queued: bool,
-        count: u32,
-        capacity: u32,
-    },
-    Notification
-    {
-        queued: bool,
-        bits: u64,
-    },
-    Endpoint
-    {
-        send_head: Option<u32>,
-        recv_head: Option<u32>,
-    },
-    WaitSet
-    {
-        queued: bool,
-    },
-    None,
-}
-
-/// Read the dump's fields of the source `blocked_on`, of the type `ipc`
-/// names.
-///
-/// # Safety
-/// The source is live, its lock is held, and `t` is a valid TCB.
-#[cfg(not(test))]
-#[expect(clippy::cast_ptr_alignment, reason = "as for watchdog_read_blocked_on")]
-unsafe fn watchdog_read_source(
-    t: *mut ThreadControlBlock,
-    ipc: IpcThreadState,
-    blocked_on: *mut u8,
-) -> SourceSnapshot
-{
-    use core::sync::atomic::Ordering;
-    // By the caller contract the typed source is live and locked, so its
-    // queues and fields are stable, and each queued TCB (a queue head) stays
-    // allocated while queued; `thread_id` is immutable.
-    match ipc
-    {
-        IpcThreadState::BlockedOnEventQueue =>
-        {
-            let eq = blocked_on.cast::<crate::ipc::event_queue::EventQueueState>();
-            // SAFETY: the event queue is live and locked (caller contract).
-            let waiters = unsafe { &(*eq).header.waiters };
-            // SAFETY: t is a valid TCB and the source lock is held.
-            let queued = unsafe { waiters.contains(t) };
-            // SAFETY: as for waiters; count is atomic.
-            let count = unsafe { (*eq).count.load(Ordering::Relaxed) };
-            // SAFETY: as for waiters.
-            let capacity = unsafe { (*eq).capacity };
-            SourceSnapshot::EventQueue {
-                queued,
-                count,
-                capacity,
-            }
-        }
-        IpcThreadState::BlockedOnNotification =>
-        {
-            let sig = blocked_on.cast::<crate::ipc::notification::NotificationState>();
-            // SAFETY: the notification is live and locked (caller contract).
-            let waiters = unsafe { &(*sig).header.waiters };
-            // SAFETY: t is a valid TCB and the source lock is held.
-            let queued = unsafe { waiters.contains(t) };
-            // SAFETY: as for waiters; bits is atomic.
-            let bits = unsafe { (*sig).bits.load(Ordering::Relaxed) };
-            SourceSnapshot::Notification { queued, bits }
-        }
-        IpcThreadState::BlockedOnSend | IpcThreadState::BlockedOnRecv =>
-        {
-            let ep = blocked_on.cast::<crate::ipc::endpoint::EndpointState>();
-            let head_tid = |head: *mut ThreadControlBlock| {
-                (!head.is_null()).then(|| {
-                    // SAFETY: a non-null queue head is a queued, allocated TCB.
-                    unsafe { (*head).thread_id }
-                })
-            };
-            // SAFETY: the endpoint is live and locked (caller contract).
-            let state = unsafe { &*ep };
-            // SAFETY: as for state; its lock serialises the queues.
-            let send_head = head_tid(unsafe { state.header.waiters.head() });
-            // SAFETY: as for send_head.
-            let recv_head = head_tid(unsafe { state.recv.head() });
-            SourceSnapshot::Endpoint {
-                send_head,
-                recv_head,
-            }
-        }
-        IpcThreadState::BlockedOnWaitSet =>
-        {
-            let ws = blocked_on.cast::<crate::ipc::wait_set::WaitSetState>();
-            // SAFETY: the wait set is live and locked (caller contract).
-            let waiters = unsafe { &(*ws).header.waiters };
-            // SAFETY: t is a valid TCB and the source lock is held.
-            let queued = unsafe { waiters.contains(t) };
-            SourceSnapshot::WaitSet { queued }
-        }
-        IpcThreadState::None | IpcThreadState::BlockedOnReply | IpcThreadState::BlockedOnFault =>
-        {
-            SourceSnapshot::None
-        }
-    }
+    Some((tid, core::ptr::eq(reply, t)))
 }
 
 // ── BSP boot transient ────────────────────────────────────────────────────────
@@ -2932,9 +2710,8 @@ const SLEEP_WAKE_BATCH: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SleepAddError
 {
-    /// `sleep_deadline` was already 0 under its sleep list's lock: a cancellation
-    /// (`sleep_list_remove`) landed between the park commit and the add. The
-    /// caller must not arm the timeout; the cancellation owns the episode.
+    /// `sleep_deadline` was already 0 under its sleep list's lock: an event that
+    /// ended the wait removed it (`sleep_list_remove`) before the add.
     Cancelled,
 }
 
@@ -2950,15 +2727,15 @@ pub fn sleep_deadline_after_ms(ms: u64) -> u64
 
 /// Record `deadline` as the running parker `tcb`'s sleep deadline, and this
 /// CPU as its `sleep_cpu`, the CPU whose sleep list the entry goes on. The CPU
-/// is stored first, so every edge that carries the deadline to a claimer (the
-/// source lock, the park commit's `sched_lock`, the publish of `reply_tcb` or
-/// of a slot-parked receiver) carries the CPU with it
+/// is stored first, so every edge that carries the deadline to who ends the wait
+/// (the source lock, the commit's `sched_lock`, the publish of `reply_tcb` or of
+/// a slot-parked receiver) carries the CPU with it
 /// (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants,
 /// invariant 1). A `deadline` of 0 is an untimed park's: it lists nothing.
 ///
 /// # Safety
-/// `tcb` is this CPU's running thread, with no sleep-list entry, before its
-/// park can be claimed.
+/// `tcb` is this CPU's running thread, with no sleep-list entry, before
+/// anything names it for its wait.
 pub unsafe fn arm_sleep_deadline(tcb: *mut ThreadControlBlock, deadline: u64)
 {
     let cpu = crate::arch::current::cpu::current_cpu();
@@ -2977,12 +2754,11 @@ pub unsafe fn arm_sleep_deadline(tcb: *mut ThreadControlBlock, deadline: u64)
 }
 
 /// Add a thread to its CPU's sleep list (the list its `sleep_cpu` names). The
-/// TCB must already have `sleep_deadline` set by [`arm_sleep_deadline`] and
-/// state = Blocked.
+/// TCB must already have `sleep_deadline` set by [`arm_sleep_deadline`].
 ///
 /// Refuses with [`SleepAddError::Cancelled`] when `sleep_deadline` reads 0
-/// under the list's lock: the caller MUST NOT arm or withdraw, and proceeds to
-/// `schedule()`, where the cancellation's stamp decides the resume. The list
+/// under the list's lock: an event has ended the wait, and the caller goes on to
+/// its commit. The list
 /// has no capacity to exhaust. A TCB already listed keeps its single entry,
 /// re-keyed to the deadline the caller just wrote.
 /// See core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants.
@@ -3045,7 +2821,7 @@ pub unsafe fn sleep_list_add(tcb: *mut ThreadControlBlock) -> Result<(), SleepAd
 /// `sleep_deadline`.
 ///
 /// Returns `true` if `sleep_deadline` was non-zero, i.e. this call cancelled
-/// a pending sleep — listed, or committed but not yet added (a later
+/// a pending sleep — listed, or armed but not yet added (a later
 /// [`sleep_list_add`] then refuses with [`SleepAddError::Cancelled`]). The
 /// timer pop clears the deadline under the same lock, so exactly one of the
 /// pop and this call observes it non-zero. A thread that has armed no park
@@ -3411,13 +3187,28 @@ unsafe fn idle_push_due(sched: &PerCpuScheduler) -> Option<run_queue::Backlog>
     found.map(|_| backlog)
 }
 
+/// Whether CPU `cpu`, this one, has work that a CPU which stops would leave undone: a
+/// watchdog dump to carry on, an interrupt's signal to finish, or the signal of the
+/// kernel log's reader, which every CPU that runs takes up at its tick and this one
+/// may be the last to.
+///
+/// Called with interrupts disabled.
+#[cfg(not(test))]
+fn holds_against_stop(cpu: usize) -> bool
+{
+    dump_owed_here(cpu)
+        || crate::ipc::interrupt_signals::work_pending()
+        || crate::klog::signal_owed()
+}
+
 /// Entry function for idle threads.
 ///
-/// Runs at priority 0. Each iteration drains the sole-reference table, disables
+/// Runs at priority 0. Each iteration drains the sole-reference table, finishes the
+/// signals this CPU's interrupts left it (`ipc::interrupt_signals`), disables
 /// interrupts, does the duties a halted CPU leaves to no tick ([`idle_duties`])
 /// unless a thread is queued, checks `has_runnable`, and halts atomically if the
-/// run queues are empty, neither the table nor a watchdog dump has work left,
-/// and the pass did the duties ([`idle_next`]).
+/// run queues are empty, no work is left of the table or of the kinds of
+/// [`holds_against_stop`], and the pass did the duties ([`idle_next`]).
 ///
 /// Correctness against racing producers is specified in
 /// core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants.
@@ -3458,6 +3249,11 @@ fn idle_thread_entry(_cpu_id: u64) -> !
                 // drain requires.
                 unsafe { crate::cap::sole_reference::drain() };
             }
+
+            // The signals this CPU's interrupts left it, those of a pass before
+            // among them, with interrupts taken between two passes.
+            // SAFETY: the idle thread, holding no lock.
+            unsafe { crate::ipc::interrupt_signals::finish() };
 
             // Step 1: disable interrupts. The check below and the halt must
             // be on the same side of the interrupt-masking boundary so a
@@ -3504,7 +3300,7 @@ fn idle_thread_entry(_cpu_id: u64) -> !
             let next = idle_next(
                 duties,
                 || idle_sched.has_runnable(),
-                || crate::cap::sole_reference::work_pending() || dump_owed_here(cpu),
+                || crate::cap::sole_reference::work_pending() || holds_against_stop(cpu),
             );
 
             if next == IdleNext::Run
@@ -3519,7 +3315,9 @@ fn idle_thread_entry(_cpu_id: u64) -> !
                 // it at no cost. The CPU stops here, where it holds nothing
                 // another CPU waits for and has done its duties, or on a later
                 // pass.
-                if duties == IdleDuties::Done && idle_sched.stop_requested() && !dump_owed_here(cpu)
+                if duties == IdleDuties::Done
+                    && idle_sched.stop_requested()
+                    && !holds_against_stop(cpu)
                 {
                     // SAFETY: the idle thread, holding no lock, interrupts
                     // disabled (step 1), with nothing held against the stop.
@@ -3539,9 +3337,9 @@ fn idle_thread_entry(_cpu_id: u64) -> !
 
             // Work this loop does itself before it halts: a sole-reference
             // mark made since the drain above (an interrupt's release, or
-            // another CPU's), a watchdog dump this CPU is to carry on, or the
-            // duties, left for a queued thread that another CPU has taken
-            // since.
+            // another CPU's), a signal to finish, a watchdog dump this CPU is to
+            // carry on, or the duties, left for a queued thread that another CPU
+            // has taken since.
             if next == IdleNext::Again
             {
                 if monitored
@@ -3657,6 +3455,7 @@ fn idle_tcb(cpu: usize, stack_top: u64) -> ThreadControlBlock
         ipc_wait_queue: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
         recv_park_slot: core::ptr::null(),
         recv_round: 0,
+        wait_round: 0,
         fault_handlers: [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) };
             crate::ipc::fault::FAULT_CLASSES],
         fault_badges: [const { core::sync::atomic::AtomicU64::new(0) };
@@ -6023,8 +5822,8 @@ pub enum WaitCommit
 /// `Exited`, that an upcall is pending that may end this wait
 /// (`syscall::thread::upcall_may_cancel`, reading `upcall_pending`, which the post
 /// writes under this lock), or that the handler of the fault it delivers has
-/// changed since (`ipc::fault::delivery_rebound`). It leaves the result of that, removes its deadline,
-/// and takes itself back from a server. An event that ended the wait first and
+/// changed since (`ipc::fault::delivery_rebound`). It leaves the result of that,
+/// removes its deadline, and takes itself back from a server. An event that ended the wait first and
 /// still owes the wake is waited for instead, unless the thread has exited: that
 /// event then ends as if the thread had been blocked.
 ///
@@ -6046,8 +5845,6 @@ pub unsafe fn commit_wait(
 {
     // SAFETY: tcb points to the running thread (caller contract), a valid TCB.
     let tcb_lock = unsafe { &(*tcb).sched_lock };
-    // SAFETY: as above.
-    let wait = unsafe { &(*tcb).wait };
     // SAFETY: the caller does not hold it; lock_raw paired below.
     let saved = unsafe { tcb_lock.lock_raw() };
 
@@ -6060,6 +5857,79 @@ pub unsafe fn commit_wait(
         (*tcb).ipc_state = ipc;
         (*tcb).blocked_on_object = blocked_on;
     }
+    // SAFETY: tcb is the running thread, which has begun the wait `ipc`, and its
+    // sched_lock is held.
+    let commit = unsafe { commit_under_lock(tcb, ipc) };
+    // SAFETY: paired with lock_raw above.
+    unsafe { tcb_lock.unlock_raw(saved) };
+    commit
+}
+
+/// Write the binding of the wait `ipc` at `blocked_on` that the running thread
+/// `tcb` has begun and does not commit yet: it is linked at an endpoint, whose lock
+/// it lets go to go past waits that are over (`ipc::endpoint`). [`commit_named`]
+/// commits the wait.
+///
+/// # Safety
+/// As for [`commit_wait`].
+#[cold]
+pub unsafe fn name_wait(
+    tcb: *mut ThreadControlBlock,
+    ipc: thread::IpcThreadState,
+    blocked_on: *mut u8,
+)
+{
+    // SAFETY: tcb points to the running thread (caller contract), a valid TCB.
+    let tcb_lock = unsafe { &(*tcb).sched_lock };
+    // SAFETY: the caller does not hold it; lock_raw paired below.
+    let saved = unsafe { tcb_lock.lock_raw() };
+    #[expect(
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "two fields of one valid TCB under its held sched_lock"
+    )]
+    // SAFETY: tcb is valid; the binding is written under its sched_lock, held.
+    unsafe {
+        (*tcb).ipc_state = ipc;
+        (*tcb).blocked_on_object = blocked_on;
+    }
+    // SAFETY: paired with lock_raw above.
+    unsafe { tcb_lock.unlock_raw(saved) };
+}
+
+/// Commit the wait of the running thread `tcb` as [`commit_wait`] does, with the
+/// binding [`name_wait`] wrote, or the one a server has given it since
+/// ([`bind_queued_caller`]).
+///
+/// # Safety
+/// As for [`commit_wait`], and [`name_wait`] has written the binding of this wait.
+#[cold]
+pub unsafe fn commit_named(tcb: *mut ThreadControlBlock) -> WaitCommit
+{
+    // SAFETY: tcb points to the running thread (caller contract), a valid TCB.
+    let tcb_lock = unsafe { &(*tcb).sched_lock };
+    // SAFETY: the caller does not hold it; lock_raw paired below.
+    let saved = unsafe { tcb_lock.lock_raw() };
+    // SAFETY: tcb is valid, and its sched_lock is held.
+    let (ipc, _) = unsafe { thread::binding_of(tcb) };
+    // SAFETY: tcb is the running thread, which has begun the wait `ipc`, and its
+    // sched_lock is held.
+    let commit = unsafe { commit_under_lock(tcb, ipc) };
+    // SAFETY: paired with lock_raw above.
+    unsafe { tcb_lock.unlock_raw(saved) };
+    commit
+}
+
+/// The decision of [`commit_wait`] and [`commit_named`].
+///
+/// # Safety
+/// `tcb` is the running thread's TCB, its `sched_lock` is held, and its binding is
+/// that of the wait `ipc` it has begun. No scheduler or sleep-list lock is held.
+#[inline]
+unsafe fn commit_under_lock(tcb: *mut ThreadControlBlock, ipc: thread::IpcThreadState)
+-> WaitCommit
+{
+    // SAFETY: tcb is valid (contract).
+    let wait = unsafe { &(*tcb).wait };
     let runs = matches!(
         // SAFETY: tcb is valid; state is read under its held sched_lock.
         unsafe { (*tcb).state },
@@ -6085,7 +5955,7 @@ pub unsafe fn commit_wait(
         unsafe { thread::leave_abandoned(tcb) };
     }
 
-    let commit = if runs && wait.is_awaited()
+    if runs && wait.is_awaited()
     {
         // SAFETY: tcb is the running thread, and its sched_lock is held.
         unsafe { block_current(tcb) };
@@ -6094,11 +5964,7 @@ pub unsafe fn commit_wait(
     else
     {
         WaitCommit::RunsOn
-    };
-
-    // SAFETY: paired with lock_raw above.
-    unsafe { tcb_lock.unlock_raw(saved) };
-    commit
+    }
 }
 
 /// Write `Blocked` for the running thread `tcb` ([`commit_wait`]).
@@ -11667,7 +11533,8 @@ pub unsafe fn interrupt_return_work(deliver: impl FnMut())
 /// [`interrupt_return_work`]'s out-of-line path: take this CPU's
 /// `AT_INTERRUPT` bits, then the counter-read grant when its bit was set
 /// (`perfmon::sync_grant`), the running thread's changed priority when its bit
-/// was ([`apply_changed_level`]), a sole-reference pass, `deliver` and the
+/// was ([`apply_changed_level`]), a sole-reference pass, the signals to finish
+/// (`ipc::interrupt_signals`), `deliver` and the
 /// preemption decision, each deciding from its own state; again on the CPU the
 /// thread returns on after a reschedule, while its bits are set
 /// ([`run_return_work`]).
@@ -11708,6 +11575,10 @@ unsafe fn interrupt_return_slow(mut deliver: impl FnMut())
             // interrupted thread's kernel stack, no lock held, interrupts
             // disabled (contract).
             unsafe { crate::cap::sole_reference::drain() };
+            // The signal an interrupt left, this one or one taken in the kernel;
+            // before the decision too, which sees the threads it wakes here.
+            // SAFETY: as for the drain.
+            unsafe { crate::ipc::interrupt_signals::finish() };
             deliver();
             // SAFETY: the caller's contract is preempt_if_outranked's.
             unsafe { preempt_if_outranked() }

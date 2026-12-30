@@ -8,6 +8,7 @@
 
 use super::world;
 use crate::arch::current::context::SavedState;
+use core::cell::Cell;
 use core::sync::atomic::Ordering;
 
 /// Stands in for the read of a pointer field of this CPU's `PerCpuData`.
@@ -127,5 +128,33 @@ pub fn elapsed_us() -> Option<u64>
 /// take a thread off its queue, so this is one turn of a busy-wait.
 pub fn interrupt_window()
 {
+    plain_window();
+}
+
+/// The window of an event between two holds of a lock, as [`interrupt_window`], in
+/// which the interrupts of [`with_interrupts`] come.
+pub fn plain_window()
+{
+    // Taken out for the call, so a window of the interrupt's own has none.
+    let interrupt = INTERRUPT.take();
+    if let Some(mut interrupt) = interrupt
+    {
+        interrupt();
+        INTERRUPT.set(Some(interrupt));
+    }
     crate::sync::spin_loop();
+}
+
+thread_local! {
+    /// What comes in each [`plain_window`] of this test thread.
+    static INTERRUPT: Cell<Option<Box<dyn FnMut()>>> = const { Cell::new(None) };
+}
+
+/// Run `run` with `interrupt` called in each [`plain_window`] it opens.
+pub fn with_interrupts<T>(interrupt: impl FnMut() + 'static, run: impl FnOnce() -> T) -> T
+{
+    INTERRUPT.set(Some(Box::new(interrupt)));
+    let out = run();
+    INTERRUPT.set(None);
+    out
 }

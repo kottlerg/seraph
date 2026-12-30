@@ -612,6 +612,11 @@ unsafe fn finish_syscall_work(exit: SyscallExit)
         || unsafe { crate::percpu::take_return_work(AT_SYSCALL) },
         |work| {
             deliveries_taken |= work & (RUN_LIMIT | UPCALL_SYSCALL | UPCALL_ANY);
+            // For a stopped thread too: the CPU owes it, not the thread. Before the
+            // preemption decision, which sees the threads it wakes here.
+            // SAFETY: a return to user mode on the thread's own kernel stack, with
+            // interrupts disabled and no lock held.
+            unsafe { crate::ipc::interrupt_signals::finish() };
             // Interrupts are disabled (a teardown in the drain re-enables them
             // only with preemption disabled), so this CPU and its `current` are
             // stable across both checks.

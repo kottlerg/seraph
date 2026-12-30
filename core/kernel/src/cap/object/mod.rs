@@ -237,7 +237,8 @@ impl KernelObjectHeader
     /// a thread's fault redirect (one per thread), a mapping record, a boot
     /// mint's SEED lease, a chunk's reference on its [`ArenaPage`] (at most 31
     /// per page), a kept arena page's lease on its donation's Memory object
-    /// (one per page of that donation), or the lease of a retype that
+    /// (one per page of that donation), a CPU's list of signals to finish (one per
+    /// notification, `ipc::interrupt_signals`), or the lease of a retype that
     /// [`crate::cap::retype::retype_allocate`] admitted (see
     /// core/kernel/docs/capability-internals.md § Kernel Object Reference
     /// Counting), or an IPC transfer's move destination, whose message
@@ -1452,7 +1453,7 @@ impl BatchWindows
 
 // The host tests' machine stands in for it.
 #[cfg(test)]
-pub(crate) use crate::host::arch::interrupt_window;
+pub(crate) use crate::host::arch::{interrupt_window, plain_window};
 
 /// Let this CPU take the interrupts pending on it, then return to the
 /// caller's interrupt state, with preemption disabled throughout so that an
@@ -1480,12 +1481,32 @@ pub(crate) use crate::host::arch::interrupt_window;
 /// taken; the idle thread's sole-reference pass, which runs with them enabled,
 /// keeps them enabled.
 ///
+/// An interrupt taken here can leave a signal for this CPU to finish, which it does
+/// before this returns ([`crate::ipc::interrupt_signals`]), in windows of the plain
+/// kind.
+///
 /// The running thread stays on its CPU across the window, but for the reaper,
 /// which gives the CPU up here to a thread that outranks it and may resume on
 /// another ([`crate::sched::reaper_thread::yield_if_outranked`]). A caller that
 /// must keep its CPU disables preemption around the window.
 #[cfg(not(test))]
 pub(crate) fn interrupt_window()
+{
+    plain_window();
+    // SAFETY: no lock is held, and the caller runs where interrupts may be taken.
+    unsafe { crate::ipc::interrupt_signals::finish() };
+    crate::sched::reaper_thread::yield_if_outranked();
+}
+
+/// The window of [`interrupt_window`] alone: the running thread keeps its CPU, the
+/// reaper too, and starts no other work in it. An event opens it between two holds
+/// of an object's lock ([`crate::ipc::pass::pause`]), and so does a finish of an
+/// interrupt's signals, which therefore starts no other one.
+///
+/// No lock may be held across it, and the caller runs where interrupts may be
+/// taken, as for [`interrupt_window`].
+#[cfg(not(test))]
+pub(crate) fn plain_window()
 {
     crate::percpu::preempt_disable();
     // SAFETY: kernel mode; the state is restored below.
@@ -1500,7 +1521,6 @@ pub(crate) fn interrupt_window()
     // SAFETY: `saved` came from save_and_disable_interrupts above.
     unsafe { crate::arch::current::cpu::restore_interrupts(saved) };
     crate::percpu::preempt_enable();
-    crate::sched::reaper_thread::yield_if_outranked();
 }
 
 /// Physical address, or region offset, of page `i` of the block at `base`.

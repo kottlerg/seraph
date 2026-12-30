@@ -51,19 +51,23 @@ pub struct EndpointState
     /// receiver joining `recv` is recorded with the round it finds, and the
     /// receive of a queued receiver of an earlier round has ended.
     recv_round: u32,
+
+    /// The round for the events that go past threads whose waits are over, of
+    /// both queues. Protected by `lock`.
+    round: u32,
 }
 ```
 
-The endpoint's retype slot holds the 32-byte `EndpointObject` wrapper, the 48-byte state, and then
+The endpoint's retype slot holds the 32-byte `EndpointObject` wrapper, the 56-byte state, and then
 the endpoint's slot hints, two bits for each CPU of the boot (§ Wait Queues), so its retype debit is
-80 bytes and a byte for every four CPUs (`ipc::endpoint::retype_bytes`), fixed for a boot and
-reported by `SYS_SYSTEM_INFO` as `EndpointRetypeBytes`: the 128-byte bin up to 192 CPUs, the
-512-byte bin up to 1728, and whole pages above. `repr(C)` fixes the state's order, which
+88 bytes and a byte for every four CPUs (`ipc::endpoint::retype_bytes`), fixed for a boot and
+reported by `SYS_SYSTEM_INFO` as `EndpointRetypeBytes`: the 128-byte bin up to 160 CPUs, the
+512-byte bin up to 1696, and whole pages above. `repr(C)` fixes the state's order, which
 `ipc/endpoint.rs` asserts: the fields a call or a receive touches (the header, `send_nonempty`,
 `receivers`, and the receive queue) take bytes 32 to 63 of the slot's first 64-byte cache line, and
-the wait-set link, which a call reads only when it queues, and `recv_round`, which a call reads only
-when a receiver is queued and a receive only when it queues, end the state at byte 79. Every CPU's
-hint is at byte 80 or later, outside that line. `SYS_CAP_CREATE` zeroes the hints.
+the wait-set link, which a call reads only when it queues, and the two rounds, which a call reads only
+when a receiver is queued and a receive only when it queues, end the state at byte 87. Every CPU's
+hint is at byte 88 or later, outside that line. `SYS_CAP_CREATE` zeroes the hints.
 
 `receivers` is raised when a slot with the Receive right on the endpoint is filled and lowered when
 one is freed or buried or its dying CSpace releases it (`note_receiver_filled` and

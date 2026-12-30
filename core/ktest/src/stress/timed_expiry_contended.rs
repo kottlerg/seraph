@@ -8,15 +8,13 @@
 //!
 //! ## The hazard
 //!
-//! The sleep-list timer expires a timed park through
-//! `syscall::thread::cancel_for_timeout`, which reaches the park's source
-//! lock from the thread's `sched_lock` in interrupt context. With only
-//! try-locks, a lock on which other CPUs keep a ticket outstanding at every
-//! try holds the timeout off for as long as they do. Each tick therefore
-//! resolves the expiry its CPU has carried longest through the lock's ticket
-//! queue, which bounds a carried expiry's delay by the expiries carried ahead
-//! of it (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
-//! Invariants, invariant 6, and § Timed-Wake Delay).
+//! The timer runs in interrupt context and may wait for no lock of the
+//! notification: a timeout that try-locked it would be held off for as long as
+//! other CPUs keep a ticket outstanding at every try. The timer therefore ends the
+//! wait by one exchange of the thread's wait word, with no lock but its own sleep
+//! list's (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List
+//! Invariants), and the woken thread takes itself off the notification's queue,
+//! which takes one turn at the lock.
 //!
 //! ## How this exercises it
 //!
@@ -25,10 +23,10 @@
 //! the `ElapsedUs` clock, while hammers pinned to every other CPU, up to
 //! [`HAMMERS`], loop on `notification_try_wait` of the same notification,
 //! which takes its lock on every call. Each wait must return its timeout
-//! within [`BOUND_US`] (scaled) of `WAIT_MS`: the carried expiry's tick and
-//! one wait in the lock's ticket queue, with room for the host. Without the
-//! ticket wait, 15 hammers held a timeout off for seconds on a 16-vCPU
-//! x86_64 KVM guest. A hammer stops after [`CAP_BOUNDS`] bounds whatever
+//! within [`BOUND_US`] (scaled) of `WAIT_MS`: the tick, and one wait in the
+//! lock's ticket queue, with room for the host. With a timer that only try-locked,
+//! 15 hammers held a timeout off for seconds on a 16-vCPU x86_64 KVM guest. A
+//! hammer stops after [`CAP_BOUNDS`] bounds whatever
 //! happens, so a timeout held off for good ends and fails the bound.
 //!
 //! Needs **≥ 3 CPUs** (two hammers).

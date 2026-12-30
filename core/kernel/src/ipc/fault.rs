@@ -19,9 +19,10 @@
 //! syscall's `InvalidAddress` for a copy.
 //!
 //! A change of the binding of an in-flight delivery's class
-//! ([`publish_bindings`], run by `SYS_THREAD_SET_FAULT_HANDLER`) cancels that delivery, and [`fault_dispatch`] makes it again under the
-//! binding current when the faulting thread next runs; with none bound then,
-//! the fault takes the unhandled outcome.
+//! ([`publish_bindings`], run by `SYS_THREAD_SET_FAULT_HANDLER`) cancels that
+//! delivery, and [`fault_dispatch`] makes it again under the binding current when
+//! the faulting thread next runs; with none bound then, the fault takes the
+//! unhandled outcome.
 //!
 //! A handler's [`syscall::FAULT_REPLY_REDIRECT`] reply names an endpoint, which
 //! the reply leaves in the faulting thread's
@@ -829,7 +830,7 @@ unsafe fn take_redirect(tcb: *mut ThreadControlBlock) -> Option<Route>
         ep.is_some(),
         "fault_dispatch: redirect outcome with no endpoint"
     );
-    // SAFETY: the contract above; nothing writes ipc_msg after the claim.
+    // SAFETY: the contract above; nothing writes ipc_msg after the reply.
     let badge = unsafe { (*tcb).ipc_msg.badge };
     // SAFETY: as above.
     let word = unsafe { reply_reason(tcb) }.unwrap_or(0);
@@ -841,8 +842,8 @@ unsafe fn take_redirect(tcb: *mut ThreadControlBlock) -> Option<Route>
 ///
 /// # Safety
 /// `tcb` is the current CPU's running thread, resumed by the wake of that
-/// reply, which wrote `ipc_msg` as the one that ended its wait
-/// before the wake; nothing writes it after that claim.
+/// reply, which ended its wait and wrote `ipc_msg` before the wake; nothing
+/// writes it after that.
 #[cfg(not(test))]
 unsafe fn reply_reason(tcb: *mut ThreadControlBlock) -> Option<u64>
 {

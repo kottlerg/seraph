@@ -262,7 +262,7 @@ fn a_wait_that_is_over_keeps_no_other_waiting()
     let past = [Queue::Notification, Queue::Events, Queue::Send].map(|queue| Do::Past(queue, 0));
     let others = [
         Do::PastInSet(On::Notification, 0),
-        Do::Meet,
+        Do::Meet(None),
         Do::PostFull(0, 0),
         Do::GoOn,
     ];

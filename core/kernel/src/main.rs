@@ -1692,6 +1692,7 @@ unsafe fn kernel_entry_post_rebase(
                         ipc_wait_queue: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                         recv_park_slot: core::ptr::null(),
                         recv_round: 0,
+                        wait_round: 0,
                         fault_handlers: [const {
                             core::sync::atomic::AtomicPtr::new(core::ptr::null_mut())
                         };

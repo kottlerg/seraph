@@ -14,17 +14,19 @@
 //! - [`wait_set`]: multiplexed blocking on any combination of the above.
 //! - [`message`]: the `Message` struct carried by endpoint call/reply and
 //!   fault delivery.
+//! - [`pass`]: how an event goes past threads whose waits are over.
 //! - [`recv_park`]: an endpoint's receive queue and the per-CPU table of
 //!   parked receivers through which a call prefers one parked on its CPU.
 //!
 //! This module also defines [`WaitQueue`], the FIFO of threads parked on an
-//! endpoint, a notification, an event queue, or a wait set, the claims every
-//! such source's waiters share ([`claim_waiter`], [`arm_timed_park`], and
+//! endpoint, a notification, an event queue, or a wait set, what every such
+//! source's waits share ([`wait_at`], [`finish_wait`], and
 //! [`interrupt_waiters_batch`]), and the batching of the drains that release
 //! every waiter of a source ([`drain_in_batches`]).
 
 use crate::sched::thread::{IpcThreadState, ThreadControlBlock, WaitResult};
 use crate::sched::wait_word::{Met, Named};
+use pass::{PAST_PER_HOLD, Pass, Past};
 
 /// FIFO of the threads parked on an endpoint (its send queue, and the list
 /// under its receive queue), a notification, an event queue, or a wait set:
@@ -77,16 +79,17 @@ impl WaitQueue
         unsafe { (*self.tail).ipc_wait_next.unwrap_or_default() }
     }
 
-    /// Append `tcb` at the tail.
+    /// Append `tcb` at the tail. The object is in `round`, which an event that goes
+    /// past threads in several holds reads ([`pass`]).
     ///
     /// # Safety
     /// `tcb` is a valid TCB on no wait queue; the source lock is held.
-    pub unsafe fn push(&mut self, tcb: *mut ThreadControlBlock)
+    pub unsafe fn push(&mut self, tcb: *mut ThreadControlBlock, round: u32)
     {
         #[expect(
             clippy::multiple_unsafe_ops_per_block,
-            reason = "every access is to the wait-queue links or tag of tcb or of a TCB on this \
-                      queue, which the held source lock serialises"
+            reason = "every access is to the wait-queue links, tag or round of tcb or of a TCB on \
+                      this queue, which the held source lock serialises"
         )]
         // SAFETY: tcb valid per contract; tail, if set, and its successor (the
         // head) are live queued TCBs under the held lock.
@@ -111,6 +114,7 @@ impl WaitQueue
                 (*self.tail).ipc_wait_next = Some(tcb);
                 (*head).ipc_wait_prev = tcb;
             }
+            (*tcb).wait_round = round;
             (*tcb).ipc_wait_queue.store(
                 core::ptr::from_mut(self),
                 core::sync::atomic::Ordering::Relaxed,
@@ -167,32 +171,46 @@ impl WaitQueue
         unsafe { (*tcb).ipc_wait_prev }
     }
 
-    /// End the wait of the first thread on this queue that waits, take it off, and
-    /// remove its deadline. Returns it, or null when no thread on the queue waits.
-    /// The threads before it whose waits are over are taken off too, but for those
-    /// that somebody else is about to take off
-    /// (core/kernel/docs/wait-protocol.md § Design Intent).
+    /// End the wait of the first thread on this queue that waits and was there when
+    /// the event of `pass` came, take it off, and remove its deadline. The threads
+    /// before it whose waits are over are taken off too, at most [`PAST_PER_HOLD`] in
+    /// one call; those that somebody else is about to take off count with them. With
+    /// [`Past::More`] the event goes on in another hold of the lock
+    /// ([`pass::pause`]). `round` is the object's.
     ///
-    /// The caller leaves the thread its deposit and its result, and wakes it.
+    /// The caller leaves a thread whose wait this ended its deposit and its result,
+    /// and wakes it.
     ///
     /// # Safety
     /// The source lock is held, and no sleep-list lock.
-    pub(crate) unsafe fn end_first_wait(&mut self) -> *mut ThreadControlBlock
+    pub(crate) unsafe fn end_next_wait(&mut self, pass: &mut Pass, round: &mut u32) -> Past
     {
+        let mut met = 0;
         // SAFETY: the source lock is held (contract).
         let mut at = unsafe { self.head() };
         while !at.is_null()
         {
+            // SAFETY: a queue links only live TCBs, and its lock is held.
+            if pass.leaves(unsafe { (*at).wait_round }, *round)
+            {
+                break;
+            }
+            if met == PAST_PER_HOLD
+            {
+                pass.goes_on(round);
+                return Past::More;
+            }
             // SAFETY: at is on this queue, whose lock is held.
             let next = unsafe { self.after(at) };
             // SAFETY: as above, and no sleep-list lock is held (contract).
             if unsafe { self.end_wait_of(at) }
             {
-                return at;
+                return Past::Ended(at);
             }
+            met = met.saturating_add(1);
             at = next;
         }
-        core::ptr::null_mut()
+        Past::Nobody
     }
 
     /// End the wait of `tcb`, take it off, and remove its deadline; or, when its
@@ -227,6 +245,42 @@ impl WaitQueue
         }
     }
 
+    /// Look at the threads that have been on this queue longest, at most `most` of
+    /// them and only as far as `among` holds: end the waits of those that wait, give
+    /// each to `release`, which leaves its result and wakes it, and take off those
+    /// whose waits are over, unless somebody else is about to. Returns how many it
+    /// looked at.
+    ///
+    /// # Safety
+    /// The source lock is held, and no sleep-list lock.
+    pub(crate) unsafe fn end_waits(
+        &mut self,
+        most: u32,
+        among: impl Fn(&ThreadControlBlock) -> bool,
+        mut release: impl FnMut(*mut ThreadControlBlock),
+    ) -> u32
+    {
+        // SAFETY: the source lock is held (contract).
+        let mut at = unsafe { self.head() };
+        for met in 0..most
+        {
+            // SAFETY: a queue links only live TCBs, and its lock is held.
+            if at.is_null() || !among(unsafe { &*at })
+            {
+                return met;
+            }
+            let tcb = at;
+            // SAFETY: tcb is on this queue, whose lock is held.
+            at = unsafe { self.after(tcb) };
+            // SAFETY: as above, and no sleep-list lock is held (contract).
+            if unsafe { self.end_wait_of(tcb) }
+            {
+                release(tcb);
+            }
+        }
+        most
+    }
+
     /// Take off `tcb`, whose wait is over, unless somebody else is about to.
     ///
     /// # Safety
@@ -240,6 +294,27 @@ impl WaitQueue
             // SAFETY: tcb is on this queue, whose lock is held.
             unsafe { self.unlink(tcb) };
             wait.unlinked();
+        }
+    }
+
+    /// Take the running thread `tcb` off, which this queue links and which goes on
+    /// without its wait here: end that wait, unless the timer has ended it, and
+    /// remove its deadline. The thread then finishes the wait ([`finish_wait`]), whose
+    /// result means nothing, before it begins another.
+    ///
+    /// # Safety
+    /// `tcb` is the running thread's TCB, on this queue, and has not committed the
+    /// wait, so no event from outside but the timer ends it; the source lock is held,
+    /// and no sleep-list lock.
+    pub(crate) unsafe fn take_back(&mut self, tcb: *mut ThreadControlBlock)
+    {
+        // SAFETY: tcb is on this queue, whose lock is held; no sleep-list lock is
+        // (contract).
+        if unsafe { self.end_wait_of(tcb) }
+        {
+            // The thread owes itself no wake.
+            // SAFETY: a queue links only live TCBs; the word is atomic.
+            unsafe { &(*tcb).wait }.settle();
         }
     }
 
@@ -363,28 +438,27 @@ pub(crate) unsafe fn arm_timed_park(tcb: *mut ThreadControlBlock, deadline: u64)
     let _ = unsafe { crate::sched::sleep_list_add(tcb) };
 }
 
-/// Waiters a multi-waiter drain ([`drain_in_batches`]) releases per hold of
-/// the source lock. A release costs a claim, a timed park's sleep-list removal,
-/// and a wake (the waiter's `sched_lock`, a run-queue lock, and an IPI), and a
-/// source holds as many waiters as threads parked on it, so the drain takes
-/// this CPU's pending interrupts between batches of this many waiters.
+/// Threads that one hold of a source's lock goes past or releases: in an event
+/// that meets waits that are over ([`pass`]) and in a multi-waiter drain
+/// ([`drain_in_batches`]). A release costs an exchange of the wait word, a timed
+/// wait's sleep-list removal, and a wake (the waiter's `sched_lock`, a run-queue
+/// lock, and an IPI), and a source holds as many threads as wait on it, so this
+/// CPU takes its pending interrupts between batches of this many.
 pub(crate) const DRAIN_BATCH_WAITERS: u32 = 16;
 
 /// Run a multi-waiter drain of a source whose lock the caller holds: call
-/// `release_next` while `has_waiter` holds, each call releasing one waiter, or
-/// none when it finds the last one gone
-/// (popped from a queue of the source, claimed, stamped, and woken under the
-/// lock), and between batches of [`DRAIN_BATCH_WAITERS`] release the lock,
+/// `release_next` while `has_waiter` holds, each call releasing one waiter
+/// (taken off a queue of the source with its wait ended, its result left, and
+/// woken under the lock), or none when it finds no more, and between batches of [`DRAIN_BATCH_WAITERS`] release the lock,
 /// open an [`interrupt_window`](crate::cap::object::interrupt_window), and take
 /// the lock again (core/kernel/docs/scheduling-internals.md § Lock Hierarchy
 /// rule 5, the multi-waiter drain). No window opens before the first release
 /// or once `has_waiter` is false.
 ///
-/// The waiters not yet released stay queued and unclaimed while the lock is
-/// dropped, so a canceller, a timed park's expiry, or the waiter's own dealloc
-/// claims one by its usual removal under the lock, and the drain never meets
-/// it again; each released waiter is pinned (`wake_in_flight`) and woken in
-/// the hold that popped it. The caller's `has_waiter` turns false after a
+/// The waiters not yet released stay queued and wait on while the lock is
+/// dropped, so an event from outside may end a wait and take its thread off, and
+/// the drain never meets it again; each released waiter is owed its wake, which
+/// keeps its TCB, and gets it in the hold that took it off. The caller's `has_waiter` turns false after a
 /// bounded number of releases, so the drain ends: no waiter joins a source
 /// that is dying or unreceivable, whose queues only shrink, and a drain of a
 /// source that waiters still join counts only those it must release
@@ -439,13 +513,14 @@ fn run_batches(
     }
 }
 
-/// Take one batch of emptying `queue` for the destruction of its source: end the
-/// waits of at most [`DRAIN_BATCH_WAITERS`] threads, leave each
-/// [`WaitResult::Interrupted`], and wake it, all in the caller's hold of the source
-/// lock (core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 5, the
-/// multi-waiter drain). Returns whether a thread is left on the queue: one that
-/// still waits, for the next batch, or one whose wait is over and which is about to
-/// be taken off, for which the caller waits by its next batches.
+/// Take one batch of emptying `queue` for the destruction of its source: look at the
+/// [`DRAIN_BATCH_WAITERS`] threads that have been in it longest, end the waits of
+/// those that wait, leave each [`WaitResult::Interrupted`], and wake it, and take off
+/// those whose waits are over, all in the caller's hold of the source lock
+/// (core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 5, the
+/// multi-waiter drain). Returns whether a thread is left on the queue: one for the
+/// next batch, or one that somebody else is about to take off, for which the caller
+/// waits by its next batches.
 ///
 /// # Safety
 /// The caller holds the source lock that owns `queue`, and no other lock; the
@@ -454,28 +529,22 @@ pub(crate) unsafe fn interrupt_waiters_batch(queue: *mut WaitQueue) -> bool
 {
     // SAFETY: the queue is live and its lock held (contract).
     let waiters = unsafe { &mut *queue };
-    for _ in 0..DRAIN_BATCH_WAITERS
-    {
-        // SAFETY: the source lock is held, and no sleep-list lock (contract).
-        let tcb = unsafe { waiters.end_first_wait() };
-        if tcb.is_null()
-        {
-            break;
-        }
-        // SAFETY: this ended the wait of tcb, which it has not woken.
+    let interrupt = |tcb| {
+        // SAFETY: the queue gave tcb with its wait ended, and it is not woken yet.
         unsafe { crate::sched::thread::leave_result(tcb, WaitResult::Interrupted) };
         // SAFETY: tcb is a valid TCB, kept by the wake it is owed.
         let cpu = unsafe { crate::sched::select_target_cpu(tcb) };
-        // SAFETY: this ended the wait of tcb, cpu came from select_target_cpu, and
-        // the lock order source → sched_lock → run-queue lock allows the wake
-        // here.
+        // SAFETY: as above, cpu came from select_target_cpu, and the lock order
+        // source → sched_lock → run-queue lock allows the wake here.
         unsafe { crate::sched::enqueue_and_wake(tcb, cpu) };
-    }
+    };
+    // SAFETY: the source lock is held, and no sleep-list lock (contract).
+    let _ = unsafe { waiters.end_waits(DRAIN_BATCH_WAITERS, |_| true, interrupt) };
     !waiters.is_empty()
 }
 
-/// Queue the running thread `caller` as the newest waiter of the object `at`, until
-/// `deadline` when that is not zero, and commit its wait `ipc`
+/// Queue the running thread `caller` as the newest waiter of the object `at`, which
+/// is in `round`, until `deadline` when that is not zero, and commit its wait `ipc`
 /// ([`crate::sched::commit_wait`]). The caller of this drops the object's lock, goes
 /// to `schedule()` and finishes the wait ([`finish_wait`]).
 ///
@@ -484,6 +553,7 @@ pub(crate) unsafe fn interrupt_waiters_batch(queue: *mut WaitQueue) -> bool
 /// `caller` is the running thread's TCB, whose last wait it has finished.
 pub(crate) unsafe fn wait_at(
     at: *mut source::SourceHeader,
+    round: u32,
     caller: *mut ThreadControlBlock,
     ipc: IpcThreadState,
     deadline: u64,
@@ -494,7 +564,7 @@ pub(crate) unsafe fn wait_at(
     // SAFETY: at is live and its lock held (contract).
     let waiters = unsafe { &mut (*at).waiters };
     // SAFETY: caller is a valid TCB on no queue (contract).
-    unsafe { waiters.push(caller) };
+    unsafe { waiters.push(caller, round) };
     if deadline != 0
     {
         // SAFETY: caller has begun its wait; no scheduler or sleep-list lock is
@@ -718,8 +788,10 @@ pub(crate) unsafe fn unlink_waiter(
 pub mod endpoint;
 pub mod event_queue;
 pub mod fault;
+pub mod interrupt_signals;
 pub mod message;
 pub mod notification;
+pub(crate) mod pass;
 pub mod recv_park;
 pub mod source;
 pub mod upcall;
@@ -785,7 +857,7 @@ mod tests
             let tcb = self.tcb(t);
             // SAFETY: tcb is a live TCB of the fixture, on no queue (asserted
             // above).
-            unsafe { self.queues[q].push(tcb) };
+            unsafe { self.queues[q].push(tcb, 0) };
         }
 
         fn pop(&mut self, q: usize) -> Option<usize>

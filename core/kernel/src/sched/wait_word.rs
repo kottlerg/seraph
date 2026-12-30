@@ -48,7 +48,7 @@ pub enum Named
 }
 
 /// Who ends a wait from outside the object it is at.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Ender
 {
     /// The timer: it leaves a linked thread in its queue, which the thread
@@ -66,7 +66,7 @@ pub enum Ender
 }
 
 /// What an event at the object finds at a thread it has the queue's lock for.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Met
 {
     /// The wait was live. The event has ended it and takes the thread off.
@@ -274,6 +274,14 @@ impl WaitWord
         self.0.load(Relaxed) & LIVE != 0
     }
 
+    /// Whether the thread waits and a queue still links it. A holder of the queue's
+    /// lock that reads false finds the wait over or with a server; one that reads
+    /// true knows that only an event from outside can end the wait in that hold.
+    pub fn is_queued(&self) -> bool
+    {
+        self.0.load(Relaxed) & (LIVE | LINKED) == LIVE | LINKED
+    }
+
     /// Whether the thread has a wake to come: its wait is live, or an event that
     /// ended it still owes the wake. Relaxed: the reader holds the thread's lock,
     /// which the wake takes.
@@ -307,6 +315,14 @@ impl WaitWord
         self.0.load(Acquire) & BOUND != 0
     }
 
+    /// The word a host test's model keeps as `raw`.
+    #[cfg(test)]
+    #[cfg(not(kani))]
+    pub const fn of_raw(raw: u32) -> Self
+    {
+        Self(AtomicU32::new(raw))
+    }
+
     /// What the word says, for the host tests, between the CPUs' steps: whether the
     /// wait is live, whether a wake is owed, and [`Mark`].
     #[cfg(test)]
@@ -324,10 +340,29 @@ impl WaitWord
         (word & LIVE != 0, word & OWED != 0, mark)
     }
 
-    /// The word, for a dump.
+    /// The word.
+    #[cfg(test)]
     pub fn raw(&self) -> u32
     {
         self.0.load(Relaxed)
+    }
+
+    /// What the word says of the wait, for the watchdog's dump.
+    #[cfg(not(test))]
+    pub fn phase_name(&self) -> &'static str
+    {
+        if self.is_live()
+        {
+            "live"
+        }
+        else if self.is_owed()
+        {
+            "over-wake-owed"
+        }
+        else
+        {
+            "over"
+        }
     }
 }
 
@@ -509,6 +544,7 @@ mod tests
             assert_eq!(cell.is_awaited(), word & OWED != 0);
             assert_eq!(cell.is_owed(), word & LIVE == 0 && word & OWED != 0);
             assert_eq!(cell.is_linked(), word & LINKED != 0);
+            assert_eq!(cell.is_queued(), word & LIVE != 0 && word & LINKED != 0);
             assert_eq!(cell.is_bound(), word & BOUND != 0);
             assert_eq!(cell.is_idle(), word == 0);
         }

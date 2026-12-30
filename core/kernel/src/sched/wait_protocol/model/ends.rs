@@ -191,7 +191,7 @@ impl Taking<'_>
                 matches!(
                     step,
                     Do::Wake(to, _) | Do::LastTouch(to) | Do::Cancel(to, _) | Do::Ended(to, _)
-                        | Do::Unbind(to, _) | Do::TryLeave(to, ..)
+                        | Do::Unbind(to, _) | Do::Unsleep(to) | Do::TryLeave(to, ..)
                         | Do::Copy(to) | Do::Rebind(to, _) | Do::Bind(to, _)
                         | Do::CommitCall(to) | Do::HandOver(to)
                         | Do::Finish(to) | Do::Schedule(_, Some(to)) | Do::LinkPassed(to)

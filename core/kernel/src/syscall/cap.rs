@@ -591,6 +591,7 @@ pub fn sys_cap_create_thread(tf: UserFrame) -> Result<u64, SyscallError>
                 ipc_wait_queue: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 recv_park_slot: core::ptr::null(),
                 recv_round: 0,
+                wait_round: 0,
                 fault_handlers: bindings.handlers(),
                 fault_badges: bindings.badges(),
                 fault_outcome: core::sync::atomic::AtomicU8::new(0),

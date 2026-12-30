@@ -339,8 +339,8 @@ fn cut_given(word: &AtomicU64, level: u8)
 /// `caller` is the thread running on this CPU, with interrupts masked, so no
 /// tick of this CPU, the slice's only other writer, runs meanwhile. Its call has
 /// not published it yet, on a send queue or in a reply binding, or has taken it
-/// back off the send queue under the `ep.lock` hold that queued it, so no other
-/// CPU writes a word of its that holds no caller's turn.
+/// back off the send queue, so no other CPU writes a word of its that holds no
+/// caller's turn.
 pub unsafe fn lend_turn_out(caller: *mut ThreadControlBlock)
 {
     // The level is read as a hint, without the sched_lock its writer on
@@ -523,9 +523,9 @@ unsafe fn drop_spent(server: *mut ThreadControlBlock)
 }
 
 /// Rebind the running `server`'s reply slot to `caller`, whose call its
-/// receive takes: the swap of `reply_tcb` publishes the binding (Release: the
-/// caller's wake-in-flight pin, set before, is visible to a claimant that
-/// Acquires it) and claims the binding it displaces, the server takes the
+/// receive takes: the swap of `reply_tcb` publishes the binding (Release: who
+/// Acquires it finds the caller's wait word say that a server has the caller)
+/// and claims the binding it displaces, the server takes the
 /// caller's turn ([`take_turn`]), and the displaced caller gets back what is
 /// left of its own ([`give_displaced_turn`]). Returns the displaced caller, null
 /// for none.

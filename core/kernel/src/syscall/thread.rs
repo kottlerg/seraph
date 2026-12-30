@@ -163,11 +163,11 @@ pub(crate) unsafe fn upcall_may_cancel(
 ///
 /// A change of a class's binding (another endpoint, another badge, or an
 /// unbind) cancels the fault delivery of that class in flight on the target
-/// through the binding it replaces, unless a reply or another cancellation gave that delivery its
-/// disposition first; the faulting thread then delivers the fault again under
-/// the binding current when it next runs, and with none bound the fault is
-/// unhandled (`docs/fault-handling.md` § Delivery, Resume, and Kill). A rebind to the same endpoint and badge
-/// cancels nothing.
+/// through the binding it replaces, unless a reply or another event ended that
+/// delivery first; the faulting thread then delivers the fault again under the
+/// binding current when it next runs, and with none bound the fault is
+/// unhandled (`docs/fault-handling.md` § Delivery, Resume, and Kill). A rebind
+/// to the same endpoint and badge cancels nothing.
 ///
 /// Binding requires only a valid `Endpoint` cap — `CONTROL` on the thread is
 /// the authority; the endpoint cap names where this thread's

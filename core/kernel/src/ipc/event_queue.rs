@@ -19,8 +19,10 @@
 //! # Thread safety
 //! All operations serialise internally on `eq.lock`; callers must not hold it.
 
+use super::pass::{Pass, Past, pause};
 use super::source::Source;
 use super::source::{LevelWidth, SourceHeader, SourceShape, WaitSetLink, WaitSource};
+use super::wait_set::SetPass;
 use crate::sched::thread::{IpcThreadState, ThreadControlBlock};
 
 // ── EventEntry ────────────────────────────────────────────────────────────────
@@ -103,7 +105,7 @@ pub struct EventQueueState
     /// no separate free is required at drop.
     pub ring: *mut EventEntry,
     /// User-visible capacity (max concurrent entries). `u32` holds it and the
-    /// `count`, `write_idx` and `read_idx` it bounds: `event_queue_capacity` in
+    /// `count` and `read_idx` it bounds: `event_queue_capacity` in
     /// `syscall::create`, which reads the size argument of `SYS_CAP_CREATE`,
     /// refuses a capacity above `EVENT_QUEUE_MAX_CAPACITY`.
     pub capacity: u32,
@@ -112,9 +114,10 @@ pub struct EventQueueState
     /// ordering (core/kernel/docs/ipc-internals.md § Wait Path). Mirrors
     /// `NotificationState::bits`.
     pub count: crate::sync::atomic::AtomicU32,
-    /// Write index into `ring` (next slot to write).
-    pub write_idx: u32,
-    /// Read index into `ring` (next slot to read).
+    /// The round of the threads that wait here ([`crate::ipc::pass`]).
+    pub round: u32,
+    /// Read index into `ring` (next slot to read). The next slot to write is
+    /// `count` slots on.
     pub read_idx: u32,
     /// Free observer nodes ([`ObserverNode`]), linked through their
     /// `DeathObserver` prefix's `next`; null when every node is bound or the
@@ -184,7 +187,7 @@ impl EventQueueState
             ring,
             capacity,
             count: crate::sync::atomic::AtomicU32::new(0),
-            write_idx: 0,
+            round: 0,
             read_idx: 0,
             link: WaitSetLink::new(),
         }
@@ -314,22 +317,129 @@ pub unsafe fn event_queue_return_observer(
 
 // ── Operations ────────────────────────────────────────────────────────────────
 
-/// The slot after `at` in a ring whose slots are `0..=last`: `at + 1`, or 0
-/// after `last`.
-fn ring_step(at: u32, last: u32) -> u32
+/// The slot `by` slots, at most `last`, after `at` in a ring whose slots are
+/// `0..=last`: after `last` comes 0.
+fn ring_step(at: u32, by: u32, last: u32) -> u32
 {
-    at.checked_add(1).filter(|&next| next <= last).unwrap_or(0)
+    let to_last = last.saturating_sub(at);
+    if by <= to_last
+    {
+        at.saturating_add(by)
+    }
+    else
+    {
+        by.saturating_sub(to_last).saturating_sub(1)
+    }
 }
 
-/// Append `entry` to the event queue.
+/// How far a post has come with the threads that wait for its entry.
+struct Post
+{
+    /// The entry, until it is in the ring or with a thread.
+    entry: Option<EventEntry>,
+    /// The threads that wait at the queue.
+    waiters: Pass,
+    /// Those that wait at the set the queue is a member of.
+    set: SetPass,
+}
+
+impl Post
+{
+    /// A post of `entry` that has looked at no thread yet.
+    const fn new(entry: EventEntry) -> Self
+    {
+        Self {
+            entry: Some(entry),
+            waiters: Pass::new(),
+            set: SetPass::new(),
+        }
+    }
+
+    /// One hold of the post: give the oldest entry to the first thread that waits,
+    /// or, when none does, put the entry in the ring and tell the wait set. The
+    /// post is over unless this returns [`Past::More`]; its entry is then in the
+    /// ring already, unless that is full. An entry it still has when it is over
+    /// found the ring full.
+    ///
+    /// # Safety
+    /// `eq.lock` is held, and no lock ordered after it.
+    unsafe fn hold(&mut self, eq: &mut EventQueueState) -> Past
+    {
+        // Relaxed suffices for each read of the count: `eq.lock` orders it.
+        if self.entry.is_none() && eq.count.load(core::sync::atomic::Ordering::Relaxed) == 0
+        {
+            // Receivers have taken every entry, the one this rang among them.
+            return Past::Nobody;
+        }
+        // SAFETY: eq.lock is held, and no sleep-list lock.
+        let past = unsafe {
+            eq.header
+                .waiters
+                .end_next_wait(&mut self.waiters, &mut eq.round)
+        };
+        if let Past::Ended(waiter) = past
+        {
+            // Entries stand before this post's own only when a post, this one or
+            // another, is on its way past threads whose waits are over. Taking the
+            // oldest makes room for this one.
+            let oldest = pop_entry_locked(eq);
+            let own = self.entry.take();
+            if let (Some(_), Some(own)) = (oldest, own)
+            {
+                ring_entry_locked(eq, own);
+            }
+            if let Some(entry) = oldest.or(own)
+            {
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "the two words of the deposit in one valid TCB"
+                )]
+                // SAFETY: this ended the wait of waiter, whose TCB the wake it is owed
+                // keeps, so it alone writes the deposit.
+                unsafe {
+                    (*waiter).wakeup_value = entry.payload;
+                    (*waiter).wakeup_tag = entry.tag;
+                }
+            }
+            return past;
+        }
+        if eq.count.load(core::sync::atomic::Ordering::Relaxed) < eq.capacity
+            && let Some(entry) = self.entry.take()
+        {
+            ring_entry_locked(eq, entry);
+        }
+        if past == Past::More || self.entry.is_some()
+        {
+            return past;
+        }
+        // The set is told of every entry rung, not only the one that made the
+        // queue non-empty: each arrival wakes one of the threads waiting on the set
+        // (core/kernel/docs/ipc-internals.md § Readiness Notification).
+        // SAFETY: eq.lock is held, under which its link names a live set, and no
+        // lock ordered after it.
+        if unsafe { self.set.hold(eq.link.get()) }
+        {
+            Past::More
+        }
+        else
+        {
+            Past::Nobody
+        }
+    }
+}
+
+/// Post `entry` to the event queue.
 ///
-/// - If a thread is blocked on recv, it is woken immediately with the entry
-///   (`wakeup_value` carries the payload word, `wakeup_tag` the tag word).
-///   Returns `Ok(Some(woken_tcb))` — caller must enqueue the woken thread.
-/// - If the queue has space and no waiter, enqueues the payload.
-///   Returns `Ok(None)`.
-/// - If the queue is full, returns `Err(())`.
+/// - If a thread waits at the queue, it gets the oldest entry, this one when the
+///   ring is empty: `wakeup_value` carries the payload word, `wakeup_tag` the tag
+///   word. Returns `Ok(Some(woken_tcb))`: the caller must enqueue the thread.
+/// - Otherwise the entry goes in the ring, and the wait set the queue is a member
+///   of is told. Returns `Ok(None)`.
+/// - If no thread waits and the ring is full, returns `Err(())`.
 ///   Syscall handler maps this to `SyscallError::QueueFull`.
+///
+/// Going past more waits that are over than one hold may, it lets go of the lock and
+/// opens an interrupt window in between ([`crate::ipc::pass`]).
 ///
 /// Between the end of the waiter's wait here and the caller's post-unlock
 /// `enqueue_and_wake`, the wake is half-complete and owned by the in-flight
@@ -337,8 +447,8 @@ fn ring_step(at: u32, last: u32) -> u32
 /// core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 5.
 ///
 /// # Safety
-/// `eq` must be a valid pointer; acquires `eq.lock` internally — the caller
-/// must not hold it.
+/// `eq` points to a live queue, which the caller keeps live for the call. The caller
+/// holds no lock and runs where interrupts may be taken.
 pub unsafe fn event_queue_post(
     eq: *mut EventQueueState,
     entry: EventEntry,
@@ -346,63 +456,47 @@ pub unsafe fn event_queue_post(
 {
     // SAFETY: caller guarantees eq is valid.
     let eq = unsafe { &mut *eq };
-
+    let mut post = Post::new(entry);
     // SAFETY: lock serialises post/recv; paired with unlock_raw below.
-    let saved = unsafe { eq.header.lock.lock_raw() };
-
-    // If a receiver waits, deliver directly to the first without touching the
-    // ring.
-    // SAFETY: eq.lock is held, and no sleep-list lock.
-    let waiter = unsafe { eq.header.waiters.end_first_wait() };
-    if !waiter.is_null()
+    let mut saved = unsafe { eq.header.lock.lock_raw() };
+    loop
     {
-        #[expect(
-            clippy::multiple_unsafe_ops_per_block,
-            reason = "the two words of the deposit in one valid TCB"
-        )]
-        // SAFETY: this ended the wait of waiter, whose TCB the wake it is owed keeps,
-        // so it alone writes the deposit.
-        unsafe {
-            (*waiter).wakeup_value = entry.payload;
-            (*waiter).wakeup_tag = entry.tag;
-        }
-        // SAFETY: paired with lock_raw above.
+        // SAFETY: eq.lock is held, and no other lock.
+        let posted = match unsafe { post.hold(eq) }
+        {
+            Past::Ended(waiter) => Ok(Some(waiter)),
+            Past::Nobody if post.entry.is_some() => Err(()),
+            Past::Nobody => Ok(None),
+            Past::More =>
+            {
+                // SAFETY: the lock is held with flags `saved`, and no other; the
+                // caller keeps eq live and runs where interrupts may be taken.
+                saved = unsafe { pause(&eq.header.lock, saved) };
+                continue;
+            }
+        };
+        // SAFETY: `saved` is this hold's flags.
         unsafe { eq.header.lock.unlock_raw(saved) };
-        return Ok(Some(waiter));
+        return posted;
     }
+}
 
-    // Queue full? Read under `lock`; Relaxed suffices (the lock orders it).
-    if eq.count.load(core::sync::atomic::Ordering::Relaxed) >= eq.capacity
-    {
-        // SAFETY: paired with lock_raw above.
-        unsafe { eq.header.lock.unlock_raw(saved) };
-        return Err(());
-    }
-
-    // Enqueue into ring.
-    // SAFETY: write_idx is a ring slot, `0..=capacity` (`ring_step` keeps it
-    // there); ring is the retype slot's ring of `capacity + 1` entry slots.
-    let slot = unsafe { eq.ring.add(eq.write_idx as usize) };
+/// Append `entry` to the ring, which has room. Caller MUST hold `eq.lock`.
+fn ring_entry_locked(eq: &mut EventQueueState, entry: EventEntry)
+{
+    // Relaxed: `eq.lock` orders it.
+    let count = eq.count.load(core::sync::atomic::Ordering::Relaxed);
+    debug_assert!(count < eq.capacity, "event queue: an entry finds no room");
+    let write_idx = ring_step(eq.read_idx, count, eq.capacity);
+    // SAFETY: write_idx is a ring slot, `0..=capacity` (`ring_step`); ring is the
+    // retype slot's ring of `capacity + 1` entry slots.
+    let slot = unsafe { eq.ring.add(write_idx as usize) };
     // SAFETY: slot is an aligned, writable ring entry, serialised by eq.lock.
     unsafe {
         *slot = entry;
     }
-    eq.write_idx = ring_step(eq.write_idx, eq.capacity);
     // Release: publishes the new level to the lockless `Source::is_ready` reader.
     eq.count.fetch_add(1, core::sync::atomic::Ordering::Release);
-
-    // Notify a registered wait set of every entry rung, not only the one that
-    // made the queue non-empty: each arrival wakes one of the threads waiting
-    // on the set (core/kernel/docs/ipc-internals.md § Readiness Notification).
-    if let Some((set, member)) = eq.link.get()
-    {
-        // SAFETY: a link read under the held eq.lock names a live set.
-        unsafe { crate::ipc::wait_set::waitset_notify(set, member) };
-    }
-
-    // SAFETY: paired with lock_raw above.
-    unsafe { eq.header.lock.unlock_raw(saved) };
-    Ok(None)
 }
 
 /// Pop the ring head, or `None` if empty. Caller MUST hold `eq.lock`.
@@ -420,7 +514,7 @@ fn pop_entry_locked(eq: &mut EventQueueState) -> Option<EventEntry>
     // eq.lock.
     let entry = unsafe { *slot };
 
-    eq.read_idx = ring_step(eq.read_idx, eq.capacity);
+    eq.read_idx = ring_step(eq.read_idx, 1, eq.capacity);
     // Release: publishes the drained level (possibly →0) to the lockless
     // `Source::is_ready` reader so it cannot see a stale non-empty.
     eq.count.fetch_sub(1, core::sync::atomic::Ordering::Release);
@@ -487,6 +581,7 @@ pub unsafe fn event_queue_recv(
     unsafe {
         crate::ipc::wait_at(
             &raw mut eq.header,
+            eq.round,
             caller,
             IpcThreadState::BlockedOnEventQueue,
             deadline,
@@ -621,13 +716,16 @@ mod tests
     }
 
     // Defect guarded: the ring index past the last slot did not return to 0,
-    // or the step overflowed at the largest `u32` capacity.
+    // or the step overflowed at the largest `u32` capacity: a post then writes
+    // over an entry, or past the ring.
     #[test]
     fn ring_step_wraps_after_the_last_slot()
     {
-        assert_eq!([0, 1, 2, 3].map(|at| ring_step(at, 3)), [1, 2, 3, 0]);
-        assert_eq!(ring_step(0, 0), 0);
-        assert_eq!(ring_step(u32::MAX - 1, u32::MAX), u32::MAX);
-        assert_eq!(ring_step(u32::MAX, u32::MAX), 0);
+        assert_eq!([0, 1, 2, 3].map(|at| ring_step(at, 1, 3)), [1, 2, 3, 0]);
+        assert_eq!([0, 1, 2, 3].map(|by| ring_step(2, by, 3)), [2, 3, 0, 1]);
+        assert_eq!(ring_step(0, 0, 0), 0);
+        assert_eq!(ring_step(u32::MAX - 1, 1, u32::MAX), u32::MAX);
+        assert_eq!(ring_step(u32::MAX, 1, u32::MAX), 0);
+        assert_eq!(ring_step(u32::MAX, u32::MAX, u32::MAX), u32::MAX - 1);
     }
 }

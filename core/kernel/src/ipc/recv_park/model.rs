@@ -4,16 +4,23 @@
 // core/kernel/src/ipc/recv_park/model.rs
 
 //! Every interleaving of the slot hand-off's paths, enumerated over the real
-//! [`RecvParkSlot`] claim word: a receiver's lock-free park into its CPU's
+//! [`RecvParkSlot`] claim word and the real wait word of each thread
+//! ([`WaitWord`]): a receiver's lock-free park into its CPU's
 //! slot, with its eviction of another endpoint's receiver; a call's local
-//! claim; a call's locked slow path, with its scan of the slots and its queue
-//! as a sender; a remover's claim; the free of an endpoint's last Receive
-//! capability, its drain and dealloc; the drain that ends the receives when a
+//! claim; a call's locked slow path, with its scan of the slots, its queue
+//! as a sender, and its way past receivers whose waits are over in several holds;
+//! the timer, another thread, or a kill that ends a receiver's wait from outside,
+//! with the receiver's way out of its slot or queue; the free of an endpoint's last
+//! Receive capability, its drain and dealloc; the drain that ends the receives when a
 //! Receive capability that a receive came through is freed, with the free
 //! before it and a window between its holds; and a call that carries a Receive
 //! capability, with its bar, its drain, the end of its bar, and the transfer
 //! that frees the capability (core/kernel/docs/ipc-internals.md § Wait Queues;
 //! `cap::slot_header` § Which receives a Receive capability owes an end).
+//!
+//! The model covers how a slot, the receive queue and the wait word meet. The waits
+//! of every object, with the server's hold of a caller, are modelled in
+//! `sched/wait_protocol/model`.
 //!
 //! Each step is one access of shared memory or one lock operation. Each
 //! agent stores through a store buffer of its own, as x86-64's TSO does: a
@@ -30,26 +37,29 @@
 //! before the publish it follows; and a close of the header that is not a
 //! Release is seen before the count's decrement that it follows.
 //!
-//! The checked properties: each park episode is claimed at most once, and
-//! only by a claimant of the endpoint it parks on; no final state leaves an
-//! endpoint with a queued sender and an unclaimed receiver, or a drained
-//! endpoint with either; no claimed receiver is linked to a queue; a removal
-//! that loses a receiver to a lock-free claim returns only once the claimant
-//! has pinned it; once a free of a Receive capability and its drain are over,
+//! The checked properties: an event ends only a wait at the endpoint it is at, and
+//! touches no thread that has gone on from that wait or been freed; each wait that
+//! an event ends is woken; no final state leaves an
+//! endpoint with a queued sender and a receiver that waits, or a drained
+//! endpoint with either; no receiver that is taken off is linked to a queue;
+//! once a free of a Receive capability and its drain are over,
 //! no call has a receive made through that capability, none waits, and no
 //! receive that waited before a free that drained still does; the first holds
 //! once the drain's cut is made, before it has woken the queued receivers; the
 //! same holds of a call's transfer that moved the capability; no receive whose capability
-//! was the endpoint's last is refused as if another were left; no step touches
-//! a freed endpoint; no agent waits on a slot
-//! in transit while it holds an endpoint lock; and no state but a final one
-//! has no step.
+//! was the endpoint's last is refused as if another were left; no step touches a freed
+//! endpoint, as one of a thread that is still to leave it does; no agent
+//! waits on a slot in transit while it holds an endpoint lock; and no state but a
+//! final one has no step.
 
 use core::sync::atomic::Ordering::Relaxed;
 use std::collections::HashMap;
 
-use super::{ParkRecord, RecvParkSlot, RecvQueue, Refusal, Settle, Stays};
+use super::{
+    PAST_PER_HOLD, ParkRecord, Pass, RecvParkSlot, RecvQueue, Refusal, Settle, Stays, round_before,
+};
 use crate::sched::thread::ThreadControlBlock;
+use crate::sched::wait_word::{Ender, Mark, Met, Named, WaitWord};
 
 /// CPUs, slots per CPU, endpoints, and Receive capabilities of the modelled
 /// machine.
@@ -90,13 +100,23 @@ struct Protocol
     /// The drain, unlocked, waits out every transit naming its endpoint
     /// before the dealloc frees it.
     drain_waits_transits: bool,
-    /// A lock-free claim pins its receiver before it empties the slot, and a
-    /// remover waits out the pin; when false the claim empties the slot at
-    /// once and pins after.
-    pin_wait: bool,
-    /// A receiver whose park commit refuses and whose withdrawal loses blocks
-    /// until its claimant's wake; when false it resumes at once.
-    block_lost: bool,
+    /// The drain comes again while it leaves a thread that somebody else is about to
+    /// take off; when false one hold is the whole drain.
+    drain_comes_again: bool,
+    /// A claimant that meets a leaving receiver puts its record back; when false it
+    /// empties the slot.
+    put_back: bool,
+    /// Who takes a leaving receiver off waits while a claimant has its record in
+    /// hand; when false it takes the slot for empty.
+    leaver_waits_claim: bool,
+    /// The evicting owner waits while a claimant has the record in hand; when false
+    /// it takes the slot for empty.
+    evict_waits_claim: bool,
+    /// A thread goes on, or is freed, only once its wait word is idle.
+    waits_idle: bool,
+    /// A call that has yet to go past receivers whose waits are over scans the slots
+    /// in its first hold; when false it goes on without.
+    scan_before_window: bool,
     /// The parker reads its own capability's header after it publishes.
     recheck_cap: bool,
     /// That read is `SeqCst`; when false it runs before the publish.
@@ -146,8 +166,12 @@ impl Protocol
         skip_taken: true,
         mark_linked: true,
         drain_waits_transits: true,
-        pin_wait: true,
-        block_lost: true,
+        drain_comes_again: true,
+        put_back: true,
+        leaver_waits_claim: true,
+        evict_waits_claim: true,
+        waits_idle: true,
+        scan_before_window: true,
         recheck_cap: true,
         sc_cap_load: true,
         free_fence: true,
@@ -304,29 +328,29 @@ struct Ep
     senders: Vec<usize>,
     send_nonempty: bool,
     receivers: u8,
-    /// The round the receivers that join the queue record.
+    /// The round of the cuts, which the receivers that join the queue record.
     round: u32,
+    /// The round of the calls that go past receivers, recorded in the same way.
+    joins: u32,
     /// Each CPU's slot hint.
     hint: [usize; CPUS],
     drained: bool,
     freed: bool,
 }
 
-/// Where a thread's current park episode stands.
+/// What links a thread.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Loc
 {
-    /// Running: not parked, or parking.
-    Running,
-    /// Recorded in a slot under `stamp`.
+    /// Nothing.
+    Nowhere,
+    /// Its record in a slot, under `stamp`.
     Slot
     {
         cpu: usize, idx: usize, stamp: u64
     },
-    /// On its endpoint's receive queue.
+    /// Its endpoint's receive queue.
     Fifo,
-    /// Claimed, by a call, a remover or a drain.
-    Claimed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -334,31 +358,56 @@ struct Thread
 {
     /// The TCB's address; a reused TCB has a dead thread's.
     addr: u8,
-    /// The endpoint of its current episode.
+    /// The endpoint of its current wait.
     ep: usize,
     loc: Loc,
+    /// Its wait word.
+    word: u32,
+    /// Whether it has gone on from its last wait, or been freed: no event has any
+    /// business with it.
+    gone: bool,
     /// Its last record, in the slot its TCB names: the CPU, the slot and the
     /// stamp.
     last: Option<(usize, usize, u64)>,
-    /// Whether its claimant pinned it (its `wake_in_flight`), which a
-    /// remover that lost the claim relies on.
-    pinned: bool,
     /// The capability it receives through.
     cap: usize,
-    /// The endpoint's round when it joined the queue.
+    /// The endpoint's rounds when it joined the queue.
     round: u32,
-    /// The agents, by bit, whose free its current episode waited before: each
+    joined: u32,
+    /// The agents, by bit, whose free its current wait came before: each
     /// must end it.
     owed: u8,
-    /// Whether an upcall is pending for it, so its park's commit refuses.
+    /// Whether an upcall is pending for it, so its wait's commit refuses.
     upcall: bool,
-    /// The agent that claimed its current episode.
-    claimer: Option<usize>,
-    /// Whether that claimant has delivered: it reached its end, after its
-    /// deposit and its wake.
-    delivered: bool,
+    /// The call that ended its current wait, and wakes it with its last step.
+    waker: Option<usize>,
     /// What its current receive was refused with under the lock.
     refused: Option<Refusal>,
+}
+
+impl Thread
+{
+    fn is_live(&self) -> bool
+    {
+        WaitWord::of_raw(self.word).is_live()
+    }
+
+    fn is_linked(&self) -> bool
+    {
+        WaitWord::of_raw(self.word).is_linked()
+    }
+
+    /// Whether an event has ended its wait and still owes it the wake.
+    fn is_owed(&self) -> bool
+    {
+        WaitWord::of_raw(self.word).is_owed()
+    }
+
+    /// Whether somebody is about to take it off.
+    fn is_leaving(&self) -> bool
+    {
+        WaitWord::of_raw(self.word).peek().2 == Mark::Leaving
+    }
 }
 
 /// What an agent does.
@@ -380,10 +429,11 @@ enum Role
     {
         ep: usize
     },
-    /// A remover (cancel, timeout, stop) of thread `t`.
-    Remove
+    /// `by` ends the wait of thread `t` from outside, and the thread goes on, or is
+    /// freed when `by` owes it no wake.
+    End
     {
-        t: usize
+        t: usize, by: Ender
     },
     /// The free of `cap`, the last Receive capability on `ep`, the drain of
     /// `ep`, and its dealloc after when `dealloc`. A burial of `cap` is the
@@ -444,9 +494,67 @@ enum Start
     Now,
     /// Once agent `a` is done.
     After(usize),
-    /// Once thread `t` is parked, in a slot, its record settled, or on its
+    /// Once the call `a` holds the endpoint no longer: it is done, or its caller blocks.
+    LetGo(usize),
+    /// Once thread `t` has begun its wait, in a slot, its record settled, or on its
     /// queue.
     Parked(usize),
+}
+
+/// A record a claimant has won, whose receiver's wait it is ending.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct InHand
+{
+    cpu: usize,
+    idx: usize,
+    /// The record's stamp as the claimant read it, so with [`super::PARK_TRANSIT`]
+    /// for one in transit.
+    stamp: u64,
+    t: usize,
+    /// Whether the receive's capability was gone when a call won the record.
+    stale: bool,
+    then: Then,
+}
+
+/// Who has a record in hand, and where it goes on.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Then
+{
+    /// A call on the record's own CPU, holding no lock.
+    Local,
+    /// A call under the endpoint's lock, at CPU `k`'s slot.
+    Slow
+    {
+        k: usize, scan: Scan
+    },
+    /// The drain of the endpoint, at CPU `k`'s slot.
+    Drain
+    {
+        k: usize
+    },
+    /// The drain that ends the endpoint's receives, at CPU `k`'s slot.
+    Cut
+    {
+        k: usize, own: Option<u32>
+    },
+}
+
+/// Where a slow call's scan of the slots stands: before it queued or after, and how
+/// far the call has come past the receive queue.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Scan
+{
+    queued: bool,
+    /// The pass that has to go on in another hold.
+    pass: Option<Pass>,
+}
+
+/// What a call found in the receive queue in one hold.
+enum Found
+{
+    One(usize),
+    Nobody,
+    More,
 }
 
 /// An agent's program counter.
@@ -526,29 +634,17 @@ enum Pc
         held: Option<bool>,
         left: Option<bool>,
     },
-    /// A refused commit's withdrawal of the record.
-    PRefused
-    {
-        idx: usize,
-        stamp: u64,
-    },
-    /// Blocked until its claimant's wake.
-    PBlocked,
-    /// Its syscall's resume, which reads the delivery.
-    PResume,
+    /// The commit of a wait that an upcall refuses.
+    PCommit,
+    // A claimant with a record in hand.
+    /// The exchange of the receiver's wait word.
+    HMeet(InHand),
+    /// The end of the claim: the slot is emptied, or the record put back.
+    HLetGo(InHand, Met),
+    /// The word of a receiver whose wait was over says that it is off.
+    HOff(InHand),
     // The local call.
     LClaim
-    {
-        idx: usize,
-        stamp: u64,
-    },
-    LPin
-    {
-        t: usize,
-        idx: usize,
-        stamp: u64,
-    },
-    LEndPin
     {
         idx: usize,
         stamp: u64,
@@ -559,33 +655,58 @@ enum Pc
     SHint
     {
         k: usize,
-        queued: bool,
+        scan: Scan,
     },
     SSlot
     {
         k: usize,
         idx: usize,
-        queued: bool,
+        scan: Scan,
     },
     SClaim
     {
         k: usize,
         idx: usize,
         stamp: u64,
-        queued: bool,
+        scan: Scan,
     },
-    SQueue,
-    SSn,
+    SQueue
+    {
+        pass: Option<Pass>,
+    },
+    SSn
+    {
+        pass: Option<Pass>,
+    },
+    /// Between two holds of a call that has receivers to go past.
+    SWindow
+    {
+        pass: Pass,
+    },
+    /// The next of those holds.
+    SPast
+    {
+        pass: Pass,
+    },
     SQueued,
-    // The remover.
-    VLock,
-    VCheck,
-    VClaim
+    // The end from outside, and the thread as it goes on from its wait.
+    EWake,
+    /// The thread runs again, and marks itself as leaving if something links it.
+    FLeave,
+    // The way of a leaving thread out of its slot or queue.
+    QLock,
+    QCheck,
+    QClaim
     {
         cpu: usize,
         idx: usize,
         stamp: u64,
     },
+    QUnlock,
+    /// Its word says that it is off.
+    QOff,
+    /// The thread goes on once its word is idle.
+    FIdle,
     // The last capability's free and the drain.
     /// The free's second write: the header's close, or the count's decrement
     /// in the variant whose close is seen first.
@@ -608,6 +729,13 @@ enum Pc
         stamp: u64,
     },
     DFifo,
+    /// The look, under the lock, whether anything is left, at CPU `k`'s slot.
+    DLeft
+    {
+        k: usize,
+        left: bool,
+    },
+    DAgain,
     DUnlock,
     DWHint
     {
@@ -719,15 +847,16 @@ impl State
                 .map(|&(addr, ep)| Thread {
                     addr,
                     ep,
-                    loc: Loc::Running,
+                    loc: Loc::Nowhere,
+                    word: 0,
+                    gone: false,
                     last: None,
-                    pinned: false,
                     cap: 0,
                     round: 0,
+                    joined: 0,
                     owed: 0,
                     upcall: false,
-                    claimer: None,
-                    delivered: false,
+                    waker: None,
                     refused: None,
                 })
                 .collect(),
@@ -768,25 +897,109 @@ impl State
         self
     }
 
-    /// Give thread `t` a pending upcall, which refuses its park's commit.
+    /// Give thread `t` a pending upcall, which refuses its wait's commit.
     fn upcall(mut self, t: usize) -> Self
     {
         self.threads[t].upcall = true;
         self
     }
 
-    /// The place in `ep`'s queue of the receiver a call takes: the head, or the
-    /// newest when the head's receive has ended, and none when that one's has
-    /// too, when `p` skips them.
-    fn next_queued(&self, p: Protocol, ep: usize) -> Option<usize>
+    /// Look at the receivers in `ep`'s queue for a call, as [`RecvQueue::end_wait`]
+    /// does in one hold: from the head, or from the newest while the head's receive has
+    /// been cut, when `p` leaves those of a cut alone.
+    fn seek(&mut self, p: Protocol, ep: usize, pass: &mut Pass) -> Found
     {
-        let fifo = &self.eps[ep].fifo;
-        let ended = |&t: &usize| super::round_before(self.threads[t].round, self.eps[ep].round);
-        if !p.skip_ended || !fifo.first().is_some_and(ended)
+        let cut = |s: &Self, t: usize| round_before(s.threads[t].round, s.eps[ep].round);
+        let mut fifo = self.eps[ep].fifo.clone();
+        let newest_first = p.skip_ended && fifo.first().is_some_and(|&t| cut(self, t));
+        if newest_first
         {
-            return (!fifo.is_empty()).then_some(0);
+            fifo.retain(|&t| !cut(self, t));
+            fifo.reverse();
         }
-        (!fifo.last().is_some_and(ended)).then(|| fifo.len() - 1)
+        let mut met = 0;
+        for t in fifo
+        {
+            if pass.leaves(self.threads[t].joined, self.eps[ep].joins)
+            {
+                if newest_first
+                {
+                    continue;
+                }
+                break;
+            }
+            if met == PAST_PER_HOLD
+            {
+                pass.goes_on(&mut self.eps[ep].joins);
+                return Found::More;
+            }
+            if self.end_queued(t, ep) == Met::Waiting
+            {
+                return Found::One(t);
+            }
+            met += 1;
+        }
+        Found::Nobody
+    }
+
+    /// End the wait of thread `t`, on `ep`'s queue, for a holder of its lock, and take
+    /// it off unless it is leaving.
+    fn end_queued(&mut self, t: usize, ep: usize) -> Met
+    {
+        let met = self.meet(t);
+        if met != Met::Leaving
+        {
+            self.eps[ep].fifo.retain(|&x| x != t);
+            self.threads[t].loc = Loc::Nowhere;
+        }
+        if met == Met::Over
+        {
+            self.word(t, WaitWord::unlinked);
+        }
+        met
+    }
+
+    /// Put thread `t` on its endpoint's queue before any agent runs.
+    fn queued(mut self, t: usize) -> Self
+    {
+        self.link(t);
+        self.caps[self.threads[t].cap].used = true;
+        self
+    }
+
+    /// Have the wait of thread `t`, which a slot or a queue links, be over before any
+    /// agent runs: the timer has woken the thread, and it has yet to run.
+    fn over(mut self, t: usize) -> Self
+    {
+        self.word(t, |word| word.end(Ender::Timer));
+        self.word(t, WaitWord::settle);
+        self
+    }
+
+    /// Have the wait of thread `t`, which a slot or a queue links, be over before any
+    /// agent runs, by who ends the thread and has yet to take it off.
+    fn leaving(mut self, t: usize) -> Self
+    {
+        self.word(t, |word| word.end(Ender::Wakeless));
+        self
+    }
+
+    /// Begin a wait of thread `t` on its endpoint's queue.
+    fn link(&mut self, t: usize)
+    {
+        self.word(t, |word| word.arm(Named::InQueue));
+        self.join(t);
+    }
+
+    /// Append thread `t` to its endpoint's queue.
+    fn join(&mut self, t: usize)
+    {
+        let ep = &mut self.eps[self.threads[t].ep];
+        ep.fifo.push(t);
+        self.threads[t].round = ep.round;
+        self.threads[t].joined = ep.joins;
+        self.threads[t].loc = Loc::Fifo;
+        self.threads[t].last = None;
     }
 
     /// Record thread `t` as parked in slot `idx` of `cpu` before any agent
@@ -805,6 +1018,7 @@ impl State
         };
         self.eps[th.ep].hint[cpu] = idx;
         self.caps[th.cap].used = true;
+        self.word(t, |word| word.arm(Named::InQueue));
         self
     }
 
@@ -920,18 +1134,20 @@ impl State
         before
     }
 
-    /// Whether the slot or the queue holds thread `t`, its record settled.
+    /// Whether thread `t` waits where an event finds it: on its queue, or in a slot
+    /// with its record settled and in no claimant's hand.
     fn waits(&self, t: usize) -> bool
     {
-        match self.threads[t].loc
-        {
-            Loc::Slot { cpu, idx, stamp } =>
+        self.threads[t].is_live()
+            && match self.threads[t].loc
             {
-                self.slots[cpu][idx].stamp & !super::PARK_TRANSIT == stamp
+                Loc::Slot { cpu, idx, stamp } =>
+                {
+                    self.slots[cpu][idx].stamp & !super::PARK_TRANSIT == stamp
+                }
+                Loc::Fifo => true,
+                Loc::Nowhere => false,
             }
-            Loc::Fifo => true,
-            Loc::Running | Loc::Claimed => false,
-        }
     }
 
     /// The free of capability `cap` is over: no receive made through it waits.
@@ -998,7 +1214,7 @@ impl State
     {
         if self.eps[ep].freed
         {
-            self.fail("an access to a freed endpoint");
+            self.fail(FREED);
         }
     }
 
@@ -1025,86 +1241,206 @@ impl State
         self.store(a, Store::SendNonempty { ep, set }, Order::SeqCst);
     }
 
-    // Claims.
+    // Wait words and claims.
 
-    /// Claim thread `t`'s episode for a claimant on `ep`, which pins it in
-    /// the same step when it holds the endpoint's lock.
-    fn claim_thread(&mut self, a: usize, t: usize, ep: usize, how: Claim)
+    /// Run `f` on the real wait word of thread `t`, which has not gone on.
+    fn word<R>(&mut self, t: usize, f: impl FnOnce(&WaitWord) -> R) -> R
     {
-        let th = self.threads[t];
-        if th.loc == Loc::Claimed
+        if self.threads[t].gone
         {
-            self.fail("an episode claimed twice");
+            self.fail(GONE);
+        }
+        let word = WaitWord::of_raw(self.threads[t].word);
+        let out = f(&word);
+        self.threads[t].word = word.raw();
+        out
+    }
+
+    /// An event's exchange of the word of thread `t`, which something links.
+    fn meet(&mut self, t: usize) -> Met
+    {
+        if !self.threads[t].is_linked()
+        {
+            self.fail(GONE);
+            return Met::Leaving;
+        }
+        self.word(t, WaitWord::meet)
+    }
+
+    /// The wake of thread `t` by who ended its wait.
+    fn wake(&mut self, t: usize)
+    {
+        if !self.threads[t].is_owed()
+        {
+            self.fail(GONE);
             return;
         }
-        if th.ep != ep
-        {
-            self.fail("a claim of a receiver parked on another endpoint");
-        }
-        let call = matches!(self.agents[a].role, Role::Slow { .. } | Role::Local { .. });
-        if call && (self.ended[th.cap] || self.cut[th.cap])
+        self.word(t, WaitWord::settle);
+    }
+
+    /// Whether a receive of thread `t` that a call takes now goes through a capability
+    /// whose free is over.
+    fn is_stale(&self, t: usize) -> bool
+    {
+        let cap = self.threads[t].cap;
+        self.ended[cap] || self.cut[cap]
+    }
+
+    /// Give the call `a` the receiver `t`, whose wait it ended on the queue.
+    fn take_queued(&mut self, a: usize, t: usize)
+    {
+        if self.is_stale(t)
         {
             self.fail(STALE_TOOK_CALL);
         }
-        self.threads[t].loc = Loc::Claimed;
-        self.threads[t].pinned = how == Claim::Locked;
-        self.threads[t].claimer = Some(a);
+        self.threads[t].waker = Some(a);
     }
 
-    /// The claim of slot `idx` of `cpu`, read as `rec` (its words `queue`
-    /// and `receiver`), by agent `a` for `ep`: a read-modify-write, so the
-    /// agent's buffer drains first. A live record is claimed, by
-    /// [`RecvParkSlot::claim_pinning`] when `how` is a lock-free claim's, and
-    /// an untaken transit is taken. Returns whether it won.
+    /// Take the queued call `a` off the send queue of `ep`.
+    fn unqueue(&mut self, a: usize, ep: usize)
+    {
+        self.eps[ep].senders.retain(|&x| x != a);
+        self.refresh_send_ready(a, ep);
+    }
+
+    /// End the wait of the caller `a`, which was on the send queue: one between two
+    /// holds of its call finds it there.
+    fn end_sender(&mut self, a: usize)
+    {
+        if self.agents[a].pc == Pc::SQueued
+        {
+            self.agents[a].pc = Pc::Done;
+        }
+    }
+
+    /// The claim of slot `idx` of `cpu`, read as `rec` (its receiver word as
+    /// `receiver`), by agent `a` for `ep`: a read-modify-write, so the
+    /// agent's buffer drains first. A live record is claimed by
+    /// [`RecvParkSlot::claim_pinning`], and an untaken transit is taken.
     fn claim_slot(
         &mut self,
         p: Protocol,
         a: usize,
-        at: (usize, usize),
-        seen: (u8, ParkRecord),
+        (cpu, idx): (usize, usize),
+        (receiver, rec): (u8, ParkRecord),
         ep: usize,
-        how: Claim,
-    ) -> bool
+        then: Then,
+    ) -> Option<InHand>
     {
-        let (cpu, idx) = at;
-        let (receiver, rec) = seen;
         self.drain_buffer(a);
+        let word = &mut self.slots[cpu][idx];
+        let mut stamp = rec.stamp;
         let won = if rec.untaken_transit()
         {
-            self.slots[cpu][idx].real(|s| s.take_in_transit(rec.stamp))
-        }
-        else if how == Claim::LockFree && p.pin_wait
-        {
-            self.slots[cpu][idx].real(|s| s.claim_pinning(rec.stamp))
+            word.real(|s| s.take_in_transit(stamp))
         }
         else if p.stamp_claim
         {
-            self.slots[cpu][idx].real(|s| s.claim(rec.stamp))
+            word.real(|s| s.claim_pinning(stamp))
         }
         else
         {
-            let w = &mut self.slots[cpu][idx];
-            let won = w.receiver == receiver && receiver != 0 && w.stamp != 0;
-            if won
-            {
-                *w = Word::default();
-            }
-            won
+            stamp = word.stamp;
+            word.receiver == receiver && receiver != 0 && word.real(|s| s.claim_pinning(stamp))
         };
-        if won
+        if !won
         {
-            // The occupant the claim emptied the slot of.
-            let held = self.threads.iter().position(|t| {
-                t.addr + 1 == receiver
-                    && matches!(t.loc, Loc::Slot { cpu: c, idx: i, .. } if c == cpu && i == idx)
-            });
-            match held
+            return None;
+        }
+        // The occupant whose record it is.
+        let held = self.threads.iter().position(|t| {
+            t.addr + 1 == receiver
+                && matches!(t.loc, Loc::Slot { cpu: c, idx: i, .. } if c == cpu && i == idx)
+        });
+        let Some(t) = held
+        else
+        {
+            self.fail("a claim of a slot no parked thread holds");
+            return None;
+        };
+        if self.threads[t].ep != ep
+        {
+            self.fail("a claim of a receiver parked on another endpoint");
+        }
+        let call = matches!(then, Then::Local | Then::Slow { .. });
+        Some(InHand {
+            cpu,
+            idx,
+            stamp,
+            t,
+            stale: call && self.is_stale(t),
+            then,
+        })
+    }
+
+    /// The end of the claim of `h`, whose receiver's wait was found as `met`: a
+    /// Release store after the exchange, modelled as reaching memory at
+    /// once, which keeps the two in program order as TSO does.
+    fn let_go(&mut self, p: Protocol, a: usize, h: InHand, met: Met)
+    {
+        self.drain_buffer(a);
+        let stays = met == Met::Leaving && p.put_back;
+        let word = &mut self.slots[h.cpu][h.idx];
+        if h.stamp & super::PARK_TRANSIT == 0
+        {
+            word.real(|s| s.end_pin(h.stamp, if stays { Stays::Yes } else { Stays::No }));
+        }
+        else if stays
+        {
+            word.real(|s| s.put_back_in_transit(h.stamp));
+        }
+        if !stays
+        {
+            self.threads[h.t].loc = Loc::Nowhere;
+        }
+    }
+
+    /// Where agent `a`, at `ep`, goes on once it is done with `h`, whose receiver's
+    /// wait it has ended or found over.
+    fn after(&mut self, a: usize, ep: usize, h: InHand, met: Met) -> Pc
+    {
+        let ended = met == Met::Waiting;
+        match h.then
+        {
+            Then::Local | Then::Slow { .. } if ended =>
             {
-                Some(t) => self.claim_thread(a, t, ep, how),
-                None => self.fail("a claim of a slot no parked thread holds"),
+                if h.stale
+                {
+                    self.fail(STALE_TOOK_CALL);
+                }
+                self.threads[h.t].waker = Some(a);
+            }
+            Then::Drain { .. } | Then::Cut { .. } if ended => self.wake(h.t),
+            Then::Local | Then::Slow { .. } | Then::Drain { .. } | Then::Cut { .. } =>
+            {}
+        }
+        match h.then
+        {
+            Then::Local if ended => Pc::Done,
+            Then::Local => Pc::SLock,
+            Then::Slow { scan, .. } if ended =>
+            {
+                if scan.queued
+                {
+                    self.unqueue(a, ep);
+                }
+                Pc::Unlock { ep }
+            }
+            Then::Slow { k, scan } => Pc::SHint { k: k + 1, scan },
+            Then::Drain { k } => Pc::DHint { k: k + 1 },
+            Then::Cut { k, own } =>
+            {
+                let at = At::Slots { k: k + 1, own };
+                if ended
+                {
+                    Pc::IUnlock { at }
+                }
+                else
+                {
+                    Pc::INext { at }
+                }
             }
         }
-        won
     }
 
     fn thread_at(&self, cpu: usize, idx: usize, stamp: u64) -> Option<usize>
@@ -1130,16 +1466,39 @@ const STALE_WAITS: &str = "a receive left waiting whose capability has gone";
 /// another Receive capability is left, when its own was the last.
 const LAST_INTERRUPTED: &str = "a receive refused as interrupted whose capability was the last";
 
-/// Who claims a slot's record.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Claim
+/// The property that an event reached a thread for a wait which it had gone on from,
+/// or that nothing linked it for.
+const GONE: &str = "an event touches a thread that has gone on";
+
+/// The property that a step reached an endpoint after its dealloc, as a thread does that
+/// is still to leave it.
+const FREED: &str = "an access to a freed endpoint";
+
+/// The property that an evicting CPU published over a record in a claimant's hand.
+const OVER_CLAIM: &str = "a record published over one in a claimant's hand";
+
+/// The property that a call and a receiver that waits were left beside each other.
+const LOST: &str = "a lost rendezvous: a queued sender and a receiver that waits";
+
+/// The endpoint at which an agent with one looks for receivers.
+fn endpoint(role: Role) -> Option<usize>
 {
-    /// A holder of the endpoint's lock, which pins the receiver under it.
-    Locked,
-    /// A call on the record's own CPU, holding no lock.
-    LockFree,
-    /// A remover, which owns the episode it wins.
-    Remover,
+    match role
+    {
+        Role::Local { ep }
+        | Role::Slow { ep }
+        | Role::Drain { ep, .. }
+        | Role::Interrupt { ep, .. }
+        | Role::Send { ep, .. } => Some(ep),
+        Role::Park { .. } | Role::End { .. } => None,
+    }
+}
+
+/// What a claim of a live or transient record may take, by a holder of the lock of the
+/// endpoint that it names.
+fn takes(p: Protocol, rec: &ParkRecord) -> bool
+{
+    rec.is_live() || (rec.untaken_transit() && p.take_transit)
 }
 
 /// How a modelled store reaches memory.
@@ -1167,11 +1526,13 @@ fn startable(s: &State, a: usize) -> bool
     {
         Start::Now => true,
         Start::After(b) => s.agents[b].pc == Pc::Done,
+        Start::LetGo(b) => matches!(s.agents[b].pc, Pc::Done | Pc::SQueued),
         Start::Parked(t) => match s.threads[t].loc
         {
             Loc::Slot { cpu, idx, .. } => s.slots[cpu][idx].stamp & super::PARK_TENTATIVE == 0,
             Loc::Fifo => true,
-            Loc::Running | Loc::Claimed => false,
+            // An event may have ended the wait already, with the wake to come.
+            Loc::Nowhere => s.threads[t].word != 0,
         },
     };
     let cpu_free = ag.cpu.is_none_or(|c| s.cpu_owner[c].is_none_or(|o| o == a));
@@ -1189,6 +1550,12 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
     {
         return None;
     }
+    // Every debug assertion of the kernel's words holds up to the first broken
+    // property, which ends the search.
+    if s.bad.is_some()
+    {
+        return None;
+    }
     let mut ns = s.clone();
     let ag = ns.agents[a];
     let cpu = ag.cpu.unwrap_or(0);
@@ -1201,13 +1568,15 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
         // The park of thread t on ep from cpu.
         (Role::Park { t, ep }, Pc::Init) =>
         {
+            // A thread begins a wait once it has gone on from the last.
+            if ns.threads[t].word != 0
+            {
+                return None;
+            }
             ns.touch(ep);
             ns.threads[t].ep = ep;
-            ns.threads[t].loc = Loc::Running;
+            ns.threads[t].gone = false;
             ns.threads[t].last = None;
-            ns.threads[t].pinned = false;
-            ns.threads[t].claimer = None;
-            ns.threads[t].delivered = false;
             ns.threads[t].refused = None;
             ns.threads[t].owed = 0;
             let cap = ns.load_cap(a, ns.threads[t].cap);
@@ -1267,7 +1636,12 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
         (Role::Park { .. }, Pc::PEvict { idx, stamp }) =>
         {
             ns.drain_buffer(a);
-            let queue = ns.slots[cpu][idx].queue;
+            let (queue, _, rec) = ns.slots[cpu][idx].record();
+            if rec.pinning() && p.evict_waits_claim
+            {
+                // Two accesses of its claimant away.
+                return None;
+            }
             if ns.slots[cpu][idx].real(|sw| sw.begin_transit(stamp))
             {
                 let x = ns.thread_at(cpu, idx, stamp).unwrap();
@@ -1296,18 +1670,15 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             let held = ns.slots[cpu][idx].stamp;
             if held & super::PARK_TAKEN == 0 || !p.skip_taken
             {
-                if !ns.eps[ep2].senders.is_empty()
+                if !ns.eps[ep2].senders.is_empty() && ns.threads[x].is_live()
                 {
-                    ns.fail("an evicted receiver linked past a queued sender");
+                    ns.fail("a receiver that waits linked past a queued sender");
                 }
-                if ns.threads[x].loc == Loc::Claimed
+                if !ns.threads[x].is_linked()
                 {
-                    ns.fail("a claimed receiver linked to the queue");
+                    ns.fail("a receiver that was taken off linked to the queue");
                 }
-                ns.eps[ep2].fifo.push(x);
-                ns.threads[x].round = ns.eps[ep2].round;
-                ns.threads[x].loc = Loc::Fifo;
-                ns.threads[x].last = None;
+                ns.join(x);
                 if p.mark_linked
                 {
                     ns.slots[cpu][idx].real(|sw| sw.mark_linked(held));
@@ -1337,6 +1708,12 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             ns.last_stamp[cpu] += 1;
             let stamp = ns.last_stamp[cpu];
             let mut word = ns.load_slot(a, cpu, idx);
+            if word.stamp != 0 && word.stamp & super::PARK_TRANSIT == 0
+            {
+                ns.fail(OVER_CLAIM);
+                return Some(ns);
+            }
+            ns.word(t, |word| word.arm(Named::InQueue));
             let addr = ns.threads[t].addr;
             word.real(|sw| sw.publish(fake(u8::try_from(ep + 1).unwrap()), fake(addr + 1), stamp));
             if !p.tentative
@@ -1417,12 +1794,13 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             }
             if !waits
             {
-                ns.threads[t].loc = Loc::Running;
+                ns.threads[t].loc = Loc::Nowhere;
+                ns.word(t, WaitWord::disarm);
                 Pc::PSlowLock
             }
             else if ns.threads[t].upcall
             {
-                Pc::PRefused { idx, stamp }
+                Pc::PCommit
             }
             else
             {
@@ -1435,53 +1813,27 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             if ns.slots[cpu][idx].real(|sw| sw.claim(stamp))
             {
                 // Its own claim: it runs on to the locked path.
-                ns.threads[t].loc = Loc::Running;
+                ns.threads[t].loc = Loc::Nowhere;
+                ns.word(t, WaitWord::disarm);
                 Pc::PSlowLock
             }
             else if ns.threads[t].upcall
             {
-                Pc::PRefused { idx, stamp }
+                Pc::PCommit
             }
             else
             {
                 Pc::Done
             }
         }
-        // The commit refused for a pending upcall: the receiver withdraws its
-        // record. A won withdrawal ends the receive; a lost one leaves the
-        // episode its claimant's, whose wake the receiver waits for.
-        (Role::Park { t, .. }, Pc::PRefused { idx, stamp }) =>
+        // The commit, which an upcall refuses: it ends the wait and the thread runs on,
+        // to take itself off, unless an event ended the wait first, whose wake the
+        // thread then blocks for.
+        (Role::Park { t, .. }, Pc::PCommit) =>
         {
             ns.drain_buffer(a);
-            if ns.slots[cpu][idx].real(|sw| sw.claim(stamp))
-            {
-                ns.threads[t].loc = Loc::Running;
-                Pc::Done
-            }
-            else if p.block_lost
-            {
-                Pc::PBlocked
-            }
-            else
-            {
-                Pc::PResume
-            }
-        }
-        (Role::Park { t, .. }, Pc::PBlocked) =>
-        {
-            if !ns.threads[t].delivered
-            {
-                return None;
-            }
-            Pc::PResume
-        }
-        (Role::Park { t, .. }, Pc::PResume) =>
-        {
-            if !ns.threads[t].delivered
-            {
-                ns.fail("a receiver resumed before its claimant delivered");
-            }
-            Pc::Done
+            ns.word(t, |word| word.end(Ender::Itself));
+            Pc::FLeave
         }
         (Role::Park { ep, .. }, Pc::PSlowLock) =>
         {
@@ -1531,9 +1883,12 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             }
             else if ns.eps[ep].senders.is_empty()
             {
-                ns.eps[ep].fifo.push(t);
-                ns.threads[t].loc = Loc::Fifo;
-                ns.threads[t].round = ns.eps[ep].round;
+                ns.link(t);
+                if ns.threads[t].upcall
+                {
+                    // Its commit, in the same hold.
+                    ns.word(t, |word| word.end(Ender::Itself));
+                }
             }
             else
             {
@@ -1542,7 +1897,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
                     ns.fail(STALE_TOOK_CALL);
                 }
                 let sender = ns.eps[ep].senders.remove(0);
-                ns.agents[sender].pc = Pc::Done;
+                ns.end_sender(sender);
                 ns.refresh_send_ready(a, ep);
             }
             Pc::Unlock { ep }
@@ -1569,286 +1924,333 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
         {
             let (_, receiver, rec) = ns.load_slot(a, cpu, idx).record();
             let rec = ParkRecord { stamp, ..rec };
-            if ns.claim_slot(p, a, (cpu, idx), (receiver, rec), ep, Claim::LockFree)
+            ns.claim_slot(p, a, (cpu, idx), (receiver, rec), ep, Then::Local)
+                .map_or(Pc::SLock, Pc::HMeet)
+        }
+
+        // A claimant with a record in hand.
+        (_, Pc::HMeet(h)) => Pc::HLetGo(h, ns.meet(h.t)),
+        (role, Pc::HLetGo(h, met)) =>
+        {
+            ns.let_go(p, a, h, met);
+            if met == Met::Over
             {
-                // The thread this step's claim took.
-                let t = (0..ns.threads.len())
-                    .find(|&t| {
-                        ns.threads[t].loc == Loc::Claimed && s.threads[t].loc != Loc::Claimed
-                    })
-                    .unwrap();
-                Pc::LPin { t, idx, stamp }
+                Pc::HOff(h)
             }
             else
             {
-                Pc::SLock
+                ns.after(a, endpoint(role).unwrap(), h, met)
             }
         }
-        (Role::Local { .. }, Pc::LPin { t, idx, stamp }) =>
+        (role, Pc::HOff(h)) =>
         {
-            // The receiver's wake_in_flight pin.
-            ns.threads[t].pinned = true;
-            if p.pin_wait
-            {
-                Pc::LEndPin { idx, stamp }
-            }
-            else
-            {
-                Pc::Done
-            }
-        }
-        (Role::Local { .. }, Pc::LEndPin { idx, stamp }) =>
-        {
-            // A Release store after the pin's: modelled as reaching memory at
-            // once, which keeps the two in program order as TSO does.
-            let mut word = ns.load_slot(a, cpu, idx);
-            word.real(|sw| sw.end_pin(stamp, Stays::No));
-            ns.store(a, Store::Slot { cpu, idx, word }, Order::SeqCst);
-            Pc::Done
+            ns.word(h.t, WaitWord::unlinked);
+            ns.after(a, endpoint(role).unwrap(), h, Met::Over)
         }
 
         // The slow call (and the local call's fallback).
         (Role::Slow { .. }, Pc::Init) => Pc::SLock,
-        (Role::Slow { ep } | Role::Local { ep }, pc) => match pc
+        (Role::Slow { ep } | Role::Local { ep }, Pc::SLock) =>
         {
-            Pc::SLock =>
+            if !ns.lock(a, ep)
             {
-                if !ns.lock(a, ep)
-                {
-                    return None;
-                }
-                Pc::SCheck
+                return None;
             }
-            Pc::SCheck =>
+            Pc::SCheck
+        }
+        (Role::Slow { ep } | Role::Local { ep }, Pc::SCheck) =>
+        {
+            let mut pass = Pass::new();
+            if ns.load_receivers(a, ep) == 0
             {
-                if ns.load_receivers(a, ep) == 0
-                {
-                    Pc::Unlock { ep }
-                }
-                else if let Some(at) = ns.next_queued(p, ep)
-                {
-                    let t = ns.eps[ep].fifo.remove(at);
-                    ns.claim_thread(a, t, ep, Claim::Locked);
-                    Pc::Unlock { ep }
-                }
-                else
-                {
-                    Pc::SHint {
-                        k: 0,
+                Pc::Unlock { ep }
+            }
+            else
+            {
+                let found = ns.seek(p, ep, &mut pass);
+                let scan = |pass| Pc::SHint {
+                    k: 0,
+                    scan: Scan {
                         queued: false,
+                        pass,
+                    },
+                };
+                match found
+                {
+                    Found::One(t) =>
+                    {
+                        ns.take_queued(a, t);
+                        Pc::Unlock { ep }
                     }
+                    Found::Nobody => scan(None),
+                    Found::More if p.scan_before_window => scan(Some(pass)),
+                    Found::More => Pc::SQueue { pass: Some(pass) },
                 }
             }
-            Pc::SHint { k, queued } if k == CPUS =>
+        }
+        (Role::Slow { ep } | Role::Local { ep }, Pc::SHint { k: CPUS, scan }) => match scan
+        {
+            Scan {
+                queued: false,
+                pass,
+            } => Pc::SQueue { pass },
+            Scan {
+                queued: true,
+                pass: None,
+            } =>
             {
-                if queued
-                {
-                    ns.eps[ep].lock = None;
-                    ns.cpu_owner[cpu] = None;
-                    ns.agents[a].pc = Pc::SQueued;
-                    return Some(ns);
-                }
-                Pc::SQueue
+                ns.eps[ep].lock = None;
+                Pc::SQueued
             }
-            Pc::SHint { k, queued } => Pc::SSlot {
-                k,
-                idx: ns.load_hint(a, ep, k),
-                queued,
-            },
-            Pc::SSlot { k, idx, queued } =>
+            Scan {
+                queued: true,
+                pass: Some(pass),
+            } =>
             {
-                let (queue, _, rec) = ns.load_slot(a, k, idx).record();
-                let named = usize::from(queue) == ep + 1;
-                if named && rec.tentative()
-                {
-                    // A few accesses of its receiver away.
-                    return None;
-                }
-                if named && (rec.is_live() || (rec.untaken_transit() && p.take_transit))
-                {
-                    Pc::SClaim {
-                        k,
-                        idx,
-                        stamp: rec.stamp,
-                        queued,
-                    }
-                }
-                else
-                {
-                    Pc::SHint { k: k + 1, queued }
+                ns.eps[ep].lock = None;
+                Pc::SWindow { pass }
+            }
+        },
+        (Role::Slow { ep } | Role::Local { ep }, Pc::SHint { k, scan }) => Pc::SSlot {
+            k,
+            idx: ns.load_hint(a, ep, k),
+            scan,
+        },
+        (Role::Slow { ep } | Role::Local { ep }, Pc::SSlot { k, idx, scan }) =>
+        {
+            let (queue, _, rec) = ns.load_slot(a, k, idx).record();
+            let named = usize::from(queue) == ep + 1;
+            if named && rec.tentative()
+            {
+                // A few accesses of its receiver away.
+                return None;
+            }
+            if named && takes(p, &rec)
+            {
+                Pc::SClaim {
+                    k,
+                    idx,
+                    stamp: rec.stamp,
+                    scan,
                 }
             }
+            else
+            {
+                Pc::SHint { k: k + 1, scan }
+            }
+        }
+        (
+            Role::Slow { ep } | Role::Local { ep },
             Pc::SClaim {
                 k,
                 idx,
                 stamp,
-                queued,
-            } =>
+                scan,
+            },
+        ) =>
+        {
+            let (_, receiver, rec) = ns.load_slot(a, k, idx).record();
+            let rec = ParkRecord { stamp, ..rec };
+            ns.claim_slot(p, a, (k, idx), (receiver, rec), ep, Then::Slow { k, scan })
+                .map_or(Pc::SSlot { k, idx, scan }, Pc::HMeet)
+        }
+        (Role::Slow { ep } | Role::Local { ep }, Pc::SQueue { pass }) =>
+        {
+            ns.eps[ep].senders.push(a);
+            Pc::SSn { pass }
+        }
+        (Role::Slow { ep } | Role::Local { ep }, Pc::SSn { pass }) =>
+        {
+            ns.store(
+                a,
+                Store::SendNonempty { ep, set: true },
+                order(p.sc_send_nonempty),
+            );
+            let scans = p.rescan_after_queue && (pass.is_none() || p.scan_before_window);
+            Pc::SHint {
+                k: if scans { 0 } else { CPUS },
+                scan: Scan { queued: true, pass },
+            }
+        }
+        (Role::Slow { ep } | Role::Local { ep }, Pc::SWindow { pass }) =>
+        {
+            if !ns.lock(a, ep)
             {
-                let (_, receiver, rec) = ns.load_slot(a, k, idx).record();
-                let rec = ParkRecord { stamp, ..rec };
-                if ns.claim_slot(p, a, (k, idx), (receiver, rec), ep, Claim::Locked)
+                return None;
+            }
+            // The lock's read-modify-write.
+            ns.drain_buffer(a);
+            Pc::SPast { pass }
+        }
+        (Role::Slow { ep } | Role::Local { ep }, Pc::SPast { mut pass }) =>
+        {
+            if !ns.eps[ep].senders.contains(&a)
+            {
+                // Its wait is over: a receiver took the call, or the drain ended it.
+                Pc::Unlock { ep }
+            }
+            else if ns.load_receivers(a, ep) == 0
+            {
+                // The drain that follows ends the wait.
+                ns.eps[ep].lock = None;
+                Pc::SQueued
+            }
+            else
+            {
+                match ns.seek(p, ep, &mut pass)
                 {
-                    if queued
+                    Found::One(t) =>
                     {
-                        ns.eps[ep].senders.retain(|&x| x != a);
-                        ns.refresh_send_ready(a, ep);
+                        ns.take_queued(a, t);
+                        ns.unqueue(a, ep);
+                        Pc::Unlock { ep }
                     }
-                    Pc::Unlock { ep }
-                }
-                else
-                {
-                    Pc::SSlot { k, idx, queued }
-                }
-            }
-            Pc::SQueue =>
-            {
-                ns.eps[ep].senders.push(a);
-                Pc::SSn
-            }
-            Pc::SSn =>
-            {
-                ns.store(
-                    a,
-                    Store::SendNonempty { ep, set: true },
-                    order(p.sc_send_nonempty),
-                );
-                if p.rescan_after_queue
-                {
-                    Pc::SHint { k: 0, queued: true }
-                }
-                else
-                {
-                    Pc::SHint {
-                        k: CPUS,
-                        queued: true,
+                    Found::Nobody =>
+                    {
+                        ns.eps[ep].lock = None;
+                        Pc::SQueued
+                    }
+                    Found::More =>
+                    {
+                        ns.eps[ep].lock = None;
+                        Pc::SWindow { pass }
                     }
                 }
             }
-            Pc::Unlock { ep: e } =>
-            {
-                ns.eps[e].lock = None;
-                Pc::Done
-            }
-            Pc::Init
-            | Pc::PMark
-            | Pc::PChoose
-            | Pc::PEvict { .. }
-            | Pc::PEvictLock { .. }
-            | Pc::PEvictLink { .. }
-            | Pc::PEvictUnlock { .. }
-            | Pc::PHint { .. }
-            | Pc::PPublish { .. }
-            | Pc::PReadSn { .. }
-            | Pc::PReadRecv { .. }
-            | Pc::PReadCap { .. }
-            | Pc::PSettle { .. }
-            | Pc::PReclaim { .. }
-            | Pc::PSlowLock
-            | Pc::PSlow { .. }
-            | Pc::PRefused { .. }
-            | Pc::PBlocked
-            | Pc::PResume
-            | Pc::LClaim { .. }
-            | Pc::LPin { .. }
-            | Pc::LEndPin { .. }
-            | Pc::SQueued
-            | Pc::VLock
-            | Pc::VCheck
-            | Pc::VClaim { .. }
-            | Pc::DFreed
-            | Pc::DLock
-            | Pc::DPop
-            | Pc::DHint { .. }
-            | Pc::DSlot { .. }
-            | Pc::DClaim { .. }
-            | Pc::DFifo
-            | Pc::DUnlock
-            | Pc::DWHint { .. }
-            | Pc::DWSlot { .. }
-            | Pc::DFree
-            | Pc::IFence
-            | Pc::ILock { .. }
-            | Pc::INext { .. }
-            | Pc::ISlot { .. }
-            | Pc::IClaim { .. }
-            | Pc::IUnlock { .. }
-            | Pc::XEnd
-            | Pc::XBar
-            | Pc::XFree
-            | Pc::Done => unreachable!("{pc:?} is not a call's"),
-        },
+        }
 
-        // The remover of thread t: under its endpoint's lock, by its slot's
-        // record or from the queue.
-        (Role::Remove { .. }, Pc::Init) => Pc::VLock,
-        (Role::Remove { t }, Pc::VLock) =>
+        // The end of thread t's wait from outside, under its own lock or a sleep
+        // list's: one exchange, with no lock of the endpoint.
+        (Role::End { t, by }, Pc::Init) =>
+        {
+            ns.drain_buffer(a);
+            match (ns.word(t, |word| word.end(by)), by)
+            {
+                (Some(_), Ender::Timer) => Pc::EWake,
+                (Some(_), Ender::Waker | Ender::Wakeless | Ender::Itself) => Pc::QLock,
+                // Another event ended it first. Who ends the thread waits for that
+                // one's last touch of it.
+                (None, Ender::Wakeless) => Pc::FLeave,
+                (None, Ender::Timer | Ender::Waker | Ender::Itself) => Pc::Done,
+            }
+        }
+        (Role::End { t, .. }, Pc::EWake) =>
+        {
+            ns.drain_buffer(a);
+            ns.wake(t);
+            Pc::FLeave
+        }
+        // The thread, once an event that ended its wait has woken it, or who ends it.
+        (Role::End { t, .. } | Role::Park { t, .. }, Pc::FLeave) =>
+        {
+            if ns.threads[t].is_owed() && p.waits_idle
+            {
+                return None;
+            }
+            if ns.word(t, WaitWord::leave)
+            {
+                Pc::QLock
+            }
+            else
+            {
+                Pc::FIdle
+            }
+        }
+        (Role::End { t, .. } | Role::Park { t, .. }, Pc::FIdle) =>
+        {
+            if ns.threads[t].word != 0 && p.waits_idle
+            {
+                return None;
+            }
+            ns.threads[t].gone = true;
+            Pc::Done
+        }
+
+        // The way of the leaving thread t out of its slot or queue
+        // (RecvQueue::remove), by who marked it.
+        (Role::End { t, .. } | Role::Park { t, .. }, Pc::QLock) =>
         {
             if !ns.lock(a, ns.threads[t].ep)
             {
                 return None;
             }
-            Pc::VCheck
+            Pc::QCheck
         }
-        (Role::Remove { t }, Pc::VCheck) =>
+        (Role::End { t, .. } | Role::Park { t, .. }, Pc::QCheck) =>
         {
-            // RecvQueue::remove: the queue, else the slot the TCB names.
             let th = ns.threads[t];
-            let ep = th.ep;
-            if th.loc == Loc::Fifo
+            match (th.loc, th.last)
             {
-                ns.eps[ep].fifo.retain(|&x| x != t);
-                ns.claim_thread(a, t, ep, Claim::Remover);
-                Pc::Unlock { ep }
-            }
-            else
-            {
-                let held = th
-                    .last
-                    .map(|(c, idx, stamp)| (c, idx, stamp, ns.load_slot(a, c, idx).stamp));
-                match held
+                (Loc::Fifo, _) =>
                 {
-                    Some((_, _, stamp, now))
-                        if now == stamp | super::PARK_PINNING && p.pin_wait =>
+                    ns.eps[th.ep].fifo.retain(|&x| x != t);
+                    ns.threads[t].loc = Loc::Nowhere;
+                    Pc::QUnlock
+                }
+                (Loc::Slot { .. } | Loc::Nowhere, None) => Pc::QUnlock,
+                (Loc::Slot { .. } | Loc::Nowhere, Some((c, idx, _))) =>
+                {
+                    let (queue, receiver, rec) = ns.load_slot(a, c, idx).record();
+                    let its = receiver == th.addr + 1 && usize::from(queue) == th.ep + 1;
+                    if its && rec.pinning() && p.leaver_waits_claim
                     {
-                        // A lock-free claimant is pinning it: two stores away.
+                        // Two accesses of its claimant away.
                         return None;
                     }
-                    Some((c, idx, stamp, now))
-                        if now == stamp
-                            || (now == stamp | super::PARK_TRANSIT && p.take_transit) =>
+                    if its && takes(p, &rec)
                     {
-                        Pc::VClaim {
+                        Pc::QClaim {
                             cpu: c,
                             idx,
-                            stamp: now,
+                            stamp: rec.stamp,
                         }
                     }
-                    _ =>
+                    else
                     {
-                        // The removal lost: the claimant owns the episode, and
-                        // the dealloc's gate waits on the pin it set.
-                        if th.loc == Loc::Claimed && !th.pinned
-                        {
-                            ns.fail("a removal that lost before the claimant pinned the receiver");
-                        }
-                        Pc::Unlock { ep }
+                        Pc::QUnlock
                     }
                 }
             }
         }
-        (Role::Remove { t }, Pc::VClaim { cpu: c, idx, stamp }) =>
+        (Role::End { t, .. } | Role::Park { t, .. }, Pc::QClaim { cpu: c, idx, stamp }) =>
         {
-            let ep = ns.threads[t].ep;
-            let (_, receiver, rec) = ns.load_slot(a, c, idx).record();
-            let seen = ParkRecord { stamp, ..rec };
-            if ns.claim_slot(p, a, (c, idx), (receiver, seen), ep, Claim::Remover)
+            ns.drain_buffer(a);
+            let won = ns.slots[c][idx].real(|s| {
+                if stamp & super::PARK_TRANSIT == 0
+                {
+                    s.claim(stamp)
+                }
+                else
+                {
+                    s.take_in_transit(stamp)
+                }
+            });
+            if won
             {
-                Pc::Unlock { ep }
+                ns.threads[t].loc = Loc::Nowhere;
+                Pc::QUnlock
             }
             else
             {
-                Pc::VCheck
+                Pc::QCheck
+            }
+        }
+        (Role::End { t, .. } | Role::Park { t, .. }, Pc::QUnlock) =>
+        {
+            ns.drain_buffer(a);
+            ns.eps[ns.threads[t].ep].lock = None;
+            Pc::QOff
+        }
+        (Role::End { t, .. } | Role::Park { t, .. }, Pc::QOff) =>
+        {
+            ns.word(t, WaitWord::unlinked);
+            if ns.threads[t].is_owed()
+            {
+                Pc::EWake
+            }
+            else
+            {
+                Pc::FIdle
             }
         }
 
@@ -1891,7 +2293,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
         {
             for sender in core::mem::take(&mut ns.eps[ep].senders)
             {
-                ns.agents[sender].pc = Pc::Done;
+                ns.end_sender(sender);
             }
             ns.refresh_send_ready(a, ep);
             Pc::DHint { k: 0 }
@@ -1912,11 +2314,50 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
         }
         (Role::Drain { ep, .. }, Pc::DFifo) =>
         {
-            for t in core::mem::take(&mut ns.eps[ep].fifo)
+            for t in ns.eps[ep].fifo.clone()
             {
-                ns.claim_thread(a, t, ep, Claim::Locked);
+                if ns.end_queued(t, ep) == Met::Waiting
+                {
+                    ns.wake(t);
+                }
             }
-            Pc::DUnlock
+            Pc::DLeft {
+                k: 0,
+                left: !ns.eps[ep].fifo.is_empty() || !ns.eps[ep].senders.is_empty(),
+            }
+        }
+        (Role::Drain { ep, .. }, Pc::DLeft { k: CPUS, left }) =>
+        {
+            if left && p.drain_comes_again
+            {
+                ns.eps[ep].lock = None;
+                Pc::DAgain
+            }
+            else
+            {
+                Pc::DUnlock
+            }
+        }
+        (Role::Drain { ep, .. }, Pc::DLeft { k, left }) =>
+        {
+            let (queue, _, rec) = ns.load_slot(a, k, ns.load_hint(a, ep, k)).record();
+            let here = usize::from(queue) == ep + 1 && (rec.tentative() || takes(p, &rec));
+            Pc::DLeft {
+                k: k + 1,
+                left: left || here,
+            }
+        }
+        (Role::Drain { ep, .. }, Pc::DAgain) =>
+        {
+            // A hold that finds only leaving threads changes nothing.
+            if ns
+                .threads
+                .iter()
+                .any(|t| t.ep == ep && t.loc != Loc::Nowhere && t.is_leaving())
+            {
+                return None;
+            }
+            Pc::DLock
         }
         (Role::Drain { ep, .. }, Pc::DSlot { k, idx }) =>
         {
@@ -1926,7 +2367,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             {
                 return None;
             }
-            if named && (rec.is_live() || (rec.untaken_transit() && p.take_transit))
+            if named && takes(p, &rec)
             {
                 Pc::DClaim {
                     k,
@@ -1943,14 +2384,8 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
         {
             let (_, receiver, rec) = ns.load_slot(a, k, idx).record();
             let seen = ParkRecord { stamp, ..rec };
-            if ns.claim_slot(p, a, (k, idx), (receiver, seen), ep, Claim::Locked)
-            {
-                Pc::DHint { k: k + 1 }
-            }
-            else
-            {
-                Pc::DSlot { k, idx }
-            }
+            ns.claim_slot(p, a, (k, idx), (receiver, seen), ep, Then::Drain { k })
+                .map_or(Pc::DSlot { k, idx }, Pc::HMeet)
         }
         (Role::Drain { ep, .. }, Pc::DUnlock) =>
         {
@@ -2166,7 +2601,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             {
                 return None;
             }
-            if named && (rec.is_live() || (rec.untaken_transit() && p.take_transit))
+            if named && takes(p, &rec)
             {
                 Pc::IClaim {
                     k,
@@ -2186,16 +2621,8 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
         {
             let (_, receiver, rec) = ns.load_slot(a, k, idx).record();
             let seen = ParkRecord { stamp, ..rec };
-            if ns.claim_slot(p, a, (k, idx), (receiver, seen), ep, Claim::Locked)
-            {
-                Pc::IUnlock {
-                    at: At::Slots { k: k + 1, own },
-                }
-            }
-            else
-            {
-                Pc::ISlot { k, idx, own }
-            }
+            ns.claim_slot(p, a, (k, idx), (receiver, seen), ep, Then::Cut { k, own })
+                .map_or(Pc::ISlot { k, idx, own }, Pc::HMeet)
         }
         (
             role @ (Role::Interrupt { ep, cap } | Role::Send { ep, cap }),
@@ -2204,20 +2631,21 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             },
         ) =>
         {
-            let older = ns.eps[ep]
-                .fifo
-                .first()
-                .copied()
-                .filter(|&t| super::round_before(ns.threads[t].round, own));
-            if let Some(t) = older
+            // The first that nobody else is about to take off, one a hold.
+            let mut found = Met::Leaving;
+            for t in ns.eps[ep].fifo.clone()
             {
-                ns.eps[ep].fifo.remove(0);
-                ns.claim_thread(a, t, ep, Claim::Locked);
-                Pc::IUnlock {
-                    at: At::Queue { own },
+                if found != Met::Leaving || !round_before(ns.threads[t].round, own)
+                {
+                    break;
+                }
+                found = ns.end_queued(t, ep);
+                if found == Met::Waiting
+                {
+                    ns.wake(t);
                 }
             }
-            else
+            if found == Met::Leaving
             {
                 ns.eps[ep].lock = None;
                 let frees = matches!(role, Role::Interrupt { .. });
@@ -2225,14 +2653,18 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
                 {
                     ns.end_cap(cap);
                 }
-                let left = |t: &Thread| {
-                    t.owed & (1 << a) != 0 && matches!(t.loc, Loc::Slot { .. } | Loc::Fifo)
-                };
-                if ns.threads.iter().any(left)
+                let owes = |t: &usize| ns.threads[*t].owed & (1 << a) != 0;
+                if (0..ns.threads.len()).filter(owes).any(|t| ns.waits(t))
                 {
                     ns.fail(NOT_ENDED);
                 }
                 if frees { Pc::Done } else { Pc::XEnd }
+            }
+            else
+            {
+                Pc::IUnlock {
+                    at: At::Queue { own },
+                }
             }
         }
         (Role::Interrupt { ep, .. } | Role::Send { ep, .. }, Pc::IUnlock { at }) =>
@@ -2254,17 +2686,18 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
     ns.agents[a].pc = next;
     if next == Pc::Done
     {
-        for th in &mut ns.threads
+        for t in 0..ns.threads.len()
         {
-            if th.claimer == Some(a)
+            if ns.threads[t].waker == Some(a)
             {
-                th.delivered = true;
+                ns.threads[t].waker = None;
+                ns.wake(t);
             }
         }
     }
-    // A blocked receiver gives its CPU up, as its schedule() does. What runs
-    // there next sees every store the section made.
-    if (next == Pc::Done || next == Pc::PBlocked)
+    // A thread that blocks gives its CPU up, as its schedule() does, and may run
+    // again on any. What runs there next sees every store the section made.
+    if matches!(next, Pc::Done | Pc::SQueued | Pc::FLeave)
         && let Some(c) = ag.cpu
     {
         ns.drain_buffer(a);
@@ -2294,44 +2727,31 @@ fn successors(p: Protocol, s: &State) -> Vec<State>
 /// The property a final state breaks, if any.
 fn final_check(s: &State) -> Option<&'static str>
 {
-    if s.agents.iter().any(|ag| {
-        matches!(
-            ag.pc,
-            Pc::VCheck
-                | Pc::DWSlot { .. }
-                | Pc::SSlot { .. }
-                | Pc::DSlot { .. }
-                | Pc::ISlot { .. }
-                | Pc::ILock { .. }
-                | Pc::SLock
-                | Pc::VLock
-                | Pc::DLock
-                | Pc::PSlowLock
-                | Pc::PEvictLock { .. }
-                | Pc::PBlocked
-        )
-    })
+    // An agent at its start waits for one that never came to where it begins.
+    if s.agents
+        .iter()
+        .any(|ag| !matches!(ag.pc, Pc::Done | Pc::SQueued | Pc::Init))
     {
         return Some("a deadlock: a waiter with no step");
     }
-    let stale = |t: &Thread| s.ended[t.cap] && matches!(t.loc, Loc::Slot { .. } | Loc::Fifo);
-    if s.threads.iter().any(stale)
+    if s.threads.iter().any(Thread::is_owed)
+    {
+        return Some("a wait that an event ended with no wake");
+    }
+    if (0..s.threads.len()).any(|t| s.ended[s.threads[t].cap] && s.waits(t))
     {
         return Some(STALE_WAITS);
     }
     for (e, ep) in s.eps.iter().enumerate()
     {
-        let parked = s
-            .threads
-            .iter()
-            .any(|t| t.ep == e && matches!(t.loc, Loc::Slot { .. } | Loc::Fifo));
+        let parked = (0..s.threads.len()).any(|t| s.threads[t].ep == e && s.waits(t));
         if ep.drained && (parked || !ep.senders.is_empty())
         {
             return Some("a waiter left on a drained endpoint");
         }
         if parked && !ep.senders.is_empty()
         {
-            return Some("a lost rendezvous: a queued sender and an unclaimed receiver");
+            return Some(LOST);
         }
     }
     None
@@ -2457,24 +2877,92 @@ enum Reuse
     NewThread,
 }
 
-/// 4: the owner's local claim against a remover from `cpu`: another CPU,
-/// or the claimant's own, whose interrupts-off section the remover cannot
+/// Who ends a wait from outside.
+const OUTSIDE: [Ender; 3] = [Ender::Timer, Ender::Waker, Ender::Wakeless];
+
+/// 4: the owner's local claim against an end of the receiver's wait by `by` from
+/// `cpu`: another CPU, or the claimant's own, whose interrupts-off section it cannot
 /// enter.
-fn local_against_remover_on(cpu: Option<usize>) -> State
+fn local_against_end(by: Ender, cpu: Option<usize>) -> State
 {
     State::new(
         &[(0, E0)],
         &[
             (Role::Park { t: 0, ep: E0 }, C0, Start::Now),
             (Role::Local { ep: E0 }, C0, Start::After(0)),
-            (Role::Remove { t: 0 }, cpu, Start::Parked(0)),
+            (Role::End { t: 0, by }, cpu, Start::Parked(0)),
         ],
     )
 }
 
-fn local_against_remover() -> State
+/// 4a: a call under the endpoint's lock against the end by `by` of the wait of its
+/// receiver, in a slot, or on the queue when the slot has another.
+fn slow_against_end(by: Ender, receivers: usize) -> State
 {
-    local_against_remover_on(C1)
+    let agents = [
+        (Role::Slow { ep: E0 }, C1, Start::Now),
+        (
+            Role::End {
+                t: receivers - 1,
+                by,
+            },
+            C2,
+            Start::Now,
+        ),
+    ];
+    let start = State::new(&[(0, E0), (1, E0)][..receivers], &agents).parked(0, 0, 0);
+    if receivers == 1
+    {
+        start
+    }
+    else
+    {
+        start.queued(1)
+    }
+}
+
+/// 4b: the endpoint's dealloc against the end by `by` of the wait of a receiver in
+/// CPU 0's slot, and, before the dealloc, a call from that CPU, which holds the
+/// endpoint, when `called`.
+fn dealloc_against_end(by: Ender, called: Called) -> State
+{
+    let dealloc = Role::Drain {
+        ep: E0,
+        cap: 0,
+        dealloc: Free::Dealloc,
+    };
+    let end = (Role::End { t: 0, by }, C1, Start::Now);
+    let call = (Role::Local { ep: E0 }, C0, Start::Now);
+    let agents = match called
+    {
+        Called::No => vec![end, (dealloc, C2, Start::Now)],
+        Called::First => vec![end, call, (dealloc, C2, Start::LetGo(1))],
+    };
+    State::new(&[(0, E0)], &agents).parked(0, 0, 0)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Called
+{
+    No,
+    First,
+}
+
+/// 4c: a call on E0 from CPU 1 past threads 0 and 1 on its queue, whose waits are over,
+/// so in more than one hold, against `other` from CPU 2; thread 2 is free to park.
+fn past_against(other: Role) -> State
+{
+    State::new(
+        &[(0, E0), (1, E0), (2, E0)],
+        &[
+            (Role::Slow { ep: E0 }, C1, Start::Now),
+            (other, C2, Start::Now),
+        ],
+    )
+    .queued(0)
+    .over(0)
+    .queued(1)
+    .over(1)
 }
 
 /// Whether some interleaving from `start` reaches a state `at` holds of.
@@ -2736,6 +3224,48 @@ fn eviction_against_two_calls() -> State
     .parked(1, 0, 1)
 }
 
+/// 7c: the eviction of 7, of a receiver that somebody is about to take off, against
+/// a call on E1 from CPU 1 past threads 3 and 4 on E1's queue, whose waits are over.
+fn eviction_against_past() -> State
+{
+    let start = State::new(
+        &[(0, E1), (1, E2), (2, E0), (3, E1), (4, E1)],
+        &[
+            (Role::Park { t: 2, ep: E0 }, C0, Start::Now),
+            (Role::Slow { ep: E1 }, C1, Start::Now),
+        ],
+    )
+    .parked(0, 0, 0)
+    .parked(1, 0, 1)
+    .leaving(0);
+    [3, 4].into_iter().fold(start, |s, t| s.queued(t).over(t))
+}
+
+/// 9a: the eviction of 7 against the end by `by` of the wait of X from CPU 1, and the
+/// dealloc of E1 from CPU 2.
+fn eviction_against_end_and_dealloc(by: Ender) -> State
+{
+    State::new(
+        &[(0, E1), (1, E2), (2, E0)],
+        &[
+            (Role::Park { t: 2, ep: E0 }, C0, Start::Now),
+            (Role::End { t: 0, by }, C1, Start::Now),
+            (
+                Role::Drain {
+                    ep: E1,
+                    cap: 1,
+                    dealloc: Free::Dealloc,
+                },
+                C2,
+                Start::Now,
+            ),
+        ],
+    )
+    .through(0, 1)
+    .parked(0, 0, 0)
+    .parked(1, 0, 1)
+}
+
 /// 10: a chain of evictions across three CPUs and endpoints. CPU 0, full
 /// with X (E1) and Y (E3), evicts X to park on E0; CPU 1, full with W (E2)
 /// and Z (E3), evicts W to park on E1; a slow call on E2 from CPU 2 meets W
@@ -2797,44 +3327,141 @@ fn a_claim_of_the_receiver_word_takes_a_receiver_of_another_endpoint()
 }
 
 #[test]
-fn a_local_claim_and_a_remover_claim_one_episode_once()
+fn a_local_call_and_an_end_from_outside_end_one_wait_once()
 {
-    holds(Protocol::KERNEL, local_against_remover_on(C1));
-    holds(Protocol::KERNEL, local_against_remover_on(C0));
+    for by in OUTSIDE
+    {
+        holds(Protocol::KERNEL, local_against_end(by, C1));
+        holds(Protocol::KERNEL, local_against_end(by, C0));
+    }
 }
 
 #[test]
-fn a_remover_meets_a_local_claim_at_each_point_only_from_another_cpu()
+fn a_locked_call_and_an_end_from_outside_end_one_wait_once()
 {
-    // The remover (agent 2) at its check under the endpoint's lock while the
-    // claimant (agent 1) stands before its compare-and-swap, between it and
-    // the pin, or between the pin and the slot's emptying.
+    for by in OUTSIDE
+    {
+        holds(Protocol::KERNEL, slow_against_end(by, 1));
+        holds(Protocol::KERNEL, slow_against_end(by, 2));
+    }
+}
+
+#[test]
+fn an_endpoint_goes_only_once_each_leaving_receiver_is_off()
+{
+    for by in OUTSIDE
+    {
+        for called in [Called::No, Called::First]
+        {
+            holds(Protocol::KERNEL, dealloc_against_end(by, called));
+        }
+        holds(Protocol::KERNEL, eviction_against_end_and_dealloc(by));
+    }
+    // A drain that is over with its first hold, and a claimant that empties the slot
+    // of a leaving receiver, which the drain then does not find.
+    let once = Protocol {
+        drain_comes_again: false,
+        ..Protocol::KERNEL
+    };
+    let emptied = Protocol {
+        put_back: false,
+        ..Protocol::KERNEL
+    };
+    for by in [Ender::Waker, Ender::Wakeless]
+    {
+        breaks(once, dealloc_against_end(by, Called::No), FREED);
+        breaks(emptied, dealloc_against_end(by, Called::First), FREED);
+        breaks(emptied, eviction_against_end_and_dealloc(by), FREED);
+    }
+}
+
+#[test]
+fn a_leaver_that_does_not_wait_for_a_claimant_lets_it_touch_the_thread_later()
+{
+    let p = Protocol {
+        leaver_waits_claim: false,
+        ..Protocol::KERNEL
+    };
+    for by in [Ender::Waker, Ender::Wakeless]
+    {
+        breaks(p, local_against_end(by, C1), GONE);
+    }
+}
+
+#[test]
+fn a_thread_that_goes_on_before_its_word_is_idle_is_touched_later()
+{
+    let p = Protocol {
+        waits_idle: false,
+        ..Protocol::KERNEL
+    };
+    // By a call that takes it off after the timer, and by one that owes it a wake.
+    breaks(p, local_against_end(Ender::Timer, C1), GONE);
+    breaks(p, local_against_end(Ender::Wakeless, C1), GONE);
+}
+
+#[test]
+fn an_end_from_outside_meets_a_local_claim_at_each_point_only_from_another_cpu()
+{
+    // Who takes the thread off (agent 2) looks at its slot under the endpoint's lock
+    // while the claimant (agent 1) stands before its compare-and-swap, between it and
+    // the exchange, or between the exchange and the end of its claim.
     let at = |pc: fn(Pc) -> bool| {
         move |s: &State| {
-            s.agents[2].pc == Pc::VCheck && s.eps[E0].lock == Some(2) && pc(s.agents[1].pc)
+            s.agents[2].pc == Pc::QCheck && s.eps[E0].lock == Some(2) && pc(s.agents[1].pc)
         }
     };
     let points: [fn(Pc) -> bool; 3] = [
         |pc| matches!(pc, Pc::LClaim { .. }),
-        |pc| matches!(pc, Pc::LPin { .. }),
-        |pc| matches!(pc, Pc::LEndPin { .. }),
+        |pc| matches!(pc, Pc::HMeet(..)),
+        |pc| matches!(pc, Pc::HLetGo(..)),
     ];
+    let start = |cpu| local_against_end(Ender::Waker, cpu);
     for point in points
     {
-        assert!(reaches(
-            Protocol::KERNEL,
-            local_against_remover_on(C1),
-            at(point)
-        ));
+        assert!(reaches(Protocol::KERNEL, start(C1), at(point)));
     }
     for point in &points[1..]
     {
-        assert!(!reaches(
-            Protocol::KERNEL,
-            local_against_remover_on(C0),
-            at(*point)
-        ));
+        assert!(!reaches(Protocol::KERNEL, start(C0), at(*point)));
     }
+}
+
+#[test]
+fn a_call_past_receivers_whose_waits_are_over_misses_none_that_waits()
+{
+    let park = Role::Park { t: 2, ep: E0 };
+    let drain = Role::Drain {
+        ep: E0,
+        cap: 0,
+        dealloc: Free::Keep,
+    };
+    for other in [park, drain, Role::Interrupt { ep: E0, cap: 0 }]
+    {
+        holds(Protocol::KERNEL, past_against(other));
+    }
+    let served = |s: &State| s.agents[0].pc == Pc::Done && s.threads[2].word == 0;
+    assert!(reaches(Protocol::KERNEL, past_against(park), served));
+    breaks(
+        Protocol {
+            scan_before_window: false,
+            ..Protocol::KERNEL
+        },
+        past_against(park),
+        LOST,
+    );
+}
+
+#[test]
+fn an_eviction_between_two_holds_of_a_call_moves_a_receiver_behind_its_pass()
+{
+    holds(Protocol::KERNEL, eviction_against_past());
+    let moved = |s: &State| {
+        let behind = |pass: Pass| pass.leaves(s.threads[0].joined, s.eps[E1].joins);
+        s.threads[0].loc == Loc::Fifo
+            && matches!(s.agents[1].pc, Pc::SWindow { pass } if behind(pass))
+    };
+    assert!(reaches(Protocol::KERNEL, eviction_against_past(), moved));
 }
 
 #[test]
@@ -2846,7 +3473,6 @@ fn the_rendezvous_loses_no_wake()
 #[test]
 fn a_rendezvous_with_a_weakened_access_loses_a_wake()
 {
-    let lost = "a lost rendezvous: a queued sender and an unclaimed receiver";
     for p in [
         Protocol {
             sc_publish: false,
@@ -2866,7 +3492,7 @@ fn a_rendezvous_with_a_weakened_access_loses_a_wake()
         },
     ]
     {
-        breaks(p, rendezvous(), lost);
+        breaks(p, rendezvous(), LOST);
     }
 }
 
@@ -3075,17 +3701,14 @@ fn a_free_beside_a_call_that_ends_the_receives_waits_for_none_and_leaves_none()
 /// capability from CPU 1, against a call from CPU 2.
 fn free_of_a_queued_receive_against_a_call() -> State
 {
-    let mut s = State::new(
+    State::new(
         &[(0, E0)],
         &[
             (Role::Interrupt { ep: E0, cap: 0 }, C1, Start::Now),
             (Role::Slow { ep: E0 }, C2, Start::Now),
         ],
     )
-    .used(0);
-    s.eps[E0].fifo.push(0);
-    s.threads[0].loc = Loc::Fifo;
-    s
+    .queued(0)
 }
 
 #[test]
@@ -3133,7 +3756,7 @@ fn an_eviction_against_a_slow_call_loses_no_receiver()
     breaks(
         p,
         eviction_against(Role::Slow { ep: E1 }),
-        "an evicted receiver linked past a queued sender",
+        "a receiver that waits linked past a queued sender",
     );
 }
 
@@ -3147,7 +3770,7 @@ fn an_eviction_links_no_receiver_a_lock_holder_took()
     breaks(
         p,
         eviction_against(Role::Slow { ep: E1 }),
-        "a claimed receiver linked to the queue",
+        "a receiver that was taken off linked to the queue",
     );
 }
 
@@ -3214,14 +3837,30 @@ fn an_eviction_against_the_dealloc_touches_no_freed_endpoint()
             cap: 1,
             dealloc: Free::Dealloc,
         }),
-        "an access to a freed endpoint",
+        FREED,
     );
 }
 
 #[test]
-fn an_eviction_against_a_remover_claims_the_episode_once()
+fn an_eviction_and_an_end_from_outside_take_one_receiver_off_once()
 {
-    holds(Protocol::KERNEL, eviction_against(Role::Remove { t: 0 }));
+    for by in OUTSIDE
+    {
+        holds(Protocol::KERNEL, eviction_against(Role::End { t: 0, by }));
+    }
+}
+
+#[test]
+fn an_eviction_waits_for_a_claimant_with_the_record_in_hand()
+{
+    breaks(
+        Protocol {
+            evict_waits_claim: false,
+            ..Protocol::KERNEL
+        },
+        eviction_against(Role::Slow { ep: E1 }),
+        OVER_CLAIM,
+    );
 }
 
 #[test]
@@ -3231,34 +3870,18 @@ fn an_eviction_chain_across_three_cpus_does_not_deadlock()
 }
 
 #[test]
-fn a_removal_that_loses_to_a_local_claim_sees_its_pin()
-{
-    let p = Protocol {
-        pin_wait: false,
-        ..Protocol::KERNEL
-    };
-    breaks(
-        p,
-        local_against_remover(),
-        "a removal that lost before the claimant pinned the receiver",
-    );
-}
-
-#[test]
 fn a_local_call_takes_its_slot_before_the_queue()
 {
     // Thread 0 is on E0's queue, thread 1 in CPU 0's slot for E0.
-    let mut s = State::new(
+    let s = State::new(
         &[(0, E0), (1, E0)],
         &[(Role::Local { ep: E0 }, C0, Start::Now)],
     )
-    .parked(1, 0, 0);
-    s.eps[E0].fifo.push(0);
-    s.threads[0].loc = Loc::Fifo;
-    let s = step(Protocol::KERNEL, &s, 0).unwrap();
-    let s = step(Protocol::KERNEL, &s, 0).unwrap();
-    assert_eq!(s.threads[1].loc, Loc::Claimed);
-    assert_eq!(s.threads[0].loc, Loc::Fifo);
+    .parked(1, 0, 0)
+    .queued(0);
+    let taken = |s: &State| s.agents[0].pc == Pc::Done && s.threads[1].word == 0;
+    assert!(reaches(Protocol::KERNEL, s.clone(), taken));
+    assert!(!reaches(Protocol::KERNEL, s, |s| s.threads[0].loc != Loc::Fifo));
 }
 
 #[test]
@@ -3274,7 +3897,8 @@ fn a_busy_endpoint_keeps_its_slot()
     .parked(1, 0, 1);
     let mut s = s;
     s.slots[0][1].stamp = 0;
-    s.threads[1].loc = Loc::Claimed;
+    s.threads[1].loc = Loc::Nowhere;
+    s.threads[1].word = 0;
     let s = step(Protocol::KERNEL, &s, 0).unwrap();
     let s = step(Protocol::KERNEL, &s, 0).unwrap();
     let publish = Pc::PPublish {
@@ -3285,7 +3909,7 @@ fn a_busy_endpoint_keeps_its_slot()
 }
 
 #[test]
-fn a_refused_park_whose_withdrawal_loses_waits_for_the_delivery()
+fn a_refused_wait_leaves_its_slot_or_waits_for_the_wake_of_who_ended_it()
 {
     holds(
         Protocol::KERNEL,
@@ -3302,14 +3926,14 @@ fn a_refused_park_whose_withdrawal_loses_waits_for_the_delivery()
 }
 
 #[test]
-fn a_refused_park_that_resumes_on_a_lost_withdrawal_reads_no_delivery()
+fn a_refused_wait_that_goes_on_before_the_wake_is_touched_later()
 {
     breaks(
         Protocol {
-            block_lost: false,
+            waits_idle: false,
             ..Protocol::KERNEL
         },
         refused_park_against(Role::Slow { ep: E0 }),
-        "a receiver resumed before its claimant delivered",
+        GONE,
     );
 }

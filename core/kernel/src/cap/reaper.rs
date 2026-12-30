@@ -174,6 +174,10 @@ pub unsafe fn hand_over(obj: NonNull<KernelObjectHeader>)
 /// teardowns left to it ([`super::hosted`]) or the buried slots
 /// ([`super::unfinished`]) were none.
 ///
+/// The reaper alone waits at the bell, and no wait of it ends but by a ring, so
+/// this never meets the waits that are over which a hold may go past only so many
+/// of ([`crate::ipc::pass`]).
+///
 /// # Safety
 /// No lock is held, and the caller runs in kernel context with interrupts
 /// disabled or preemption disabled, or is the idle thread.

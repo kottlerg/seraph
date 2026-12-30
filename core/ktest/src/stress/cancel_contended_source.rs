@@ -3,19 +3,19 @@
 
 // core/ktest/src/stress/cancel_contended_source.rs
 
-//! Stress: cancel the wait of a thread parked on a notification whose lock two
-//! other CPUs take in a tight loop, so the cancellation takes its place in the
-//! lock's ticket queue among a steady stream of other takers.
+//! Stress: end the wait of a thread parked on a notification whose lock two
+//! other CPUs take in a tight loop, so that taking the thread off the queue has
+//! its turn at the lock among a steady stream of other takers.
 //!
 //! ## The hazard
 //!
-//! An upcall posted to a thread parked on a notification cancels the park under
-//! the notification's lock, reached through `ipc::lock_bound_source`: it takes a
-//! ticket on that ticket spinlock while it holds the parked thread's
-//! `sched_lock`, and when the ticket is not served at once, waits for it with the
-//! `sched_lock` released. A cancel that try-locked the source and retried would
+//! An upcall posted to a thread parked on a notification ends the wait by one
+//! exchange of the thread's wait word, under no lock of the notification
+//! (core/kernel/docs/wait-protocol.md). The post then takes the thread off the
+//! notification's queue, which takes one turn at that ticket spinlock, with no
+//! other lock held. A post that try-locked the notification and retried would
 //! starve on a lock that other CPUs take back to back, so that it never has a
-//! free instant, and the post would never return.
+//! free instant, and would never return.
 //!
 //! ## How this exercises it
 //!
@@ -35,9 +35,8 @@
 //!
 //! The guest cannot force the lock to have no free instant, so the cell cannot
 //! reliably fail such a retry. It pins the protocol's liveness under
-//! contention: a ticket never served, or a cancel that waits for the hammers to
-//! end, hangs the post and fails the cell
-//! (core/kernel/docs/scheduling-internals.md § Lock Hierarchy, rule 7).
+//! contention: a ticket never served, or a post that waits for the hammers to
+//! end, hangs the post and fails the cell.
 //!
 //! Needs **≥ 4 CPUs**: the controller, the waiter and both hammers each take
 //! one.

@@ -66,8 +66,8 @@ trait Machine
 /// 4. the capability covers the sleep control register, else
 ///    `InsufficientRights`;
 /// 5. every bound line is on the boot CPU, else `NotSupported`;
-/// 6. last, both of the lines' conditions at once: 5 again, and no binding owes
-///    an acknowledgement, else `Interrupted`.
+/// 6. last, 5 again, with no binding owing an acknowledgement and no interrupt's
+///    signal left to finish, else `Interrupted`.
 ///
 /// Check 5 refuses a machine that could never pass 6 before anything is
 /// stopped for the sleep. 6 is what the sleep rests on
@@ -91,7 +91,7 @@ fn enter_sleep(machine: &impl Machine) -> Result<u64, SyscallError>
     machine.last_check().map_err(|block| match block
     {
         SleepBlock::Elsewhere => SyscallError::NotSupported,
-        SleepBlock::Owing => SyscallError::Interrupted,
+        SleepBlock::Owing | SleepBlock::Unfinished => SyscallError::Interrupted,
     })?;
     machine.enter(operand)
 }

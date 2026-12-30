@@ -17,9 +17,10 @@
 //! - `trap_frame`: pointer to the user register snapshot on the kernel stack.
 //! - `is_user`: true for user-mode threads.
 //! - `ipc_buffer`: the per-thread IPC buffer page, checked at creation.
-//! - `wakeup_value`: value deposited by the waker that claims this thread's IPC
-//!   wait (notification bits, event payload, wait-set badge, or 0 for a timeout
-//!   or drain); `wakeup_tag` carries an event entry's second word beside it.
+//! - `wait`: whether the thread's wait is live, and what still names it for it.
+//! - `wakeup_value`: what the event that ended the thread's wait delivers
+//!   (notification bits, event payload, wait-set badge); `wakeup_tag` carries an
+//!   event entry's second word beside it.
 //!
 //! Each field that is neither atomic nor a lock names its owner in its rustdoc,
 //! as the bare-field exception of docs/coding-standards.md § Concurrency
@@ -241,13 +242,11 @@ pub enum IpcThreadState
     /// Distinct from [`Self::BlockedOnReply`] because resume semantics differ:
     /// a fault-blocked thread resumes by re-executing its faulting instruction
     /// (or continuing from a handler-modified PC), not by returning a syscall
-    /// value. Cancellation returns no `Interrupted`. A cancellation by a
-    /// change of the binding delivers the fault again when the thread next runs.
-    /// A cancellation from
-    /// the handler's side kills the thread, or, for the fault of a restartable
-    /// syscall's user copy, fails that syscall with `InvalidAddress`, or, for an
-    /// upcall delivery, drops the upcall and resumes the thread. The
-    /// disposition is carried in `ThreadControlBlock::fault_outcome`. See
+    /// value. A change of the binding ends the wait, and the thread delivers the
+    /// fault again when it next runs. An end from the handler's side kills the
+    /// thread, or, for the fault of a restartable syscall's user copy, fails that
+    /// syscall with `InvalidAddress`, or, for an upcall delivery, drops the upcall
+    /// and resumes the thread. `ThreadControlBlock::fault_outcome` says which. See
     /// `docs/fault-handling.md`.
     BlockedOnFault,
     /// Blocked waiting for a notification bitmask to become non-zero.
@@ -785,8 +784,8 @@ pub struct ThreadControlBlock
     pub last_enqueue: Option<EnqueueBreadcrumb>,
 
     /// Authoritative serializer for this TCB's Scheduling field group (`state`,
-    /// `ipc_state`, `resident_cpu`, `blocked_on_object`, `start_seq`), keyed on the TCB itself rather than on
-    /// whichever run queue links it. The group's run-queue list structure
+    /// `ipc_state`, `resident_cpu`, `blocked_on_object`, `start_seq`), keyed on the
+    /// TCB itself rather than on whichever run queue links it. The group's run-queue list structure
     /// (`queued_on`, `run_queue_next`) is serialised by the linking CPU's
     /// `PerCpuScheduler.lock` instead. This lock's place in the lock hierarchy
     /// and the ownership rules are specified in
@@ -796,7 +795,7 @@ pub struct ThreadControlBlock
 
     /// `timer::clock_now()` stamp of this thread's most recent park commit,
     /// written under [`sched_lock`](Self::sched_lock) by
-    /// `commit_blocked_under_local_lock`: the raw clock, which a reader
+    /// `block_current`: the raw clock, which a reader
     /// converts with `timer::tick_at`, so the park pays no division.
     /// Diagnostic-only: the owed-wake detector ages `Blocked` threads against
     /// it (see core/kernel/docs/scheduling-internals.md § Softlockup Watchdog);
@@ -828,37 +827,35 @@ pub struct ThreadControlBlock
     pub hold: crate::sched::hold::HoldMark,
 
     // === IPC state ===
-    /// Current IPC blocking reason (None when not blocked on IPC). Owned, with
-    /// [`blocked_on_object`](Self::blocked_on_object), by two locks: the park
-    /// commits and clears write the pair under [`sched_lock`](Self::sched_lock),
-    /// and the source lock matching the blocking reason arbitrates the waiter's
-    /// claim (the IPC blocking row of § Cross-CPU TCB Ownership).
+    /// What the thread waits for in its last wait, `None` for a plain sleep. The
+    /// thread writes it with [`blocked_on_object`](Self::blocked_on_object) under
+    /// [`sched_lock`](Self::sched_lock) before it blocks, and a server that takes
+    /// the queued caller on writes the pair again under that lock. No wake clears
+    /// it: it holds while the thread is `Blocked`, or while its [`wait`](Self::wait)
+    /// says that a queue links it or that a server has it.
     pub ipc_state: IpcThreadState,
 
     /// The thread's IPC message, built and read in place (no IPC path builds
     /// a `Message` elsewhere or copies one whole; core/kernel/src/ipc/message.rs).
     /// Owned by the thread itself while it runs outside a park: it stages the
     /// message it sends here, and a receive or a resume delivers the one it
-    /// received from here. Otherwise owned by the holder of this thread's park
-    /// claim: the source's `ep.lock` while the thread is queued on it (the
-    /// thread stages its message before it enqueues itself; a receive that
-    /// dequeues it copies the message into its own `ipc_msg` under the same
-    /// lock), the dequeue claim, the `wake_in_flight` pin that lasts until
-    /// the thread's `enqueue_and_wake`, once a call dequeued it from a
-    /// receive queue (the caller copies its message in and finishes the
-    /// capability-transfer results after releasing the lock:
-    /// `endpoint_call`, `deliver_call_caps`), and the won `reply_tcb` claim
-    /// once the thread is bound for reply (the reply, or the failed-transfer
-    /// sentinel, is written by that claim's winner). The resuming thread reads
-    /// it with no lock (the bare-field exception of docs/coding-standards.md
-    /// § Concurrency).
+    /// received from here. While the thread waits it is owned by the lock of the
+    /// endpoint whose send queue links it (a receive that binds the caller copies
+    /// the message into its own `ipc_msg` in that hold), and once an event has
+    /// ended the wait by whoever made the event, until its wake: a call that
+    /// takes a receiver copies its message in and finishes the
+    /// capability-transfer results after releasing the lock (`endpoint_call`,
+    /// `deliver_call_caps`), and a reply, or the failed-transfer sentinel, is
+    /// written by the server that ended the caller's wait. The resuming thread
+    /// reads it with no lock (the bare-field exception of
+    /// docs/coding-standards.md § Concurrency).
     pub ipc_msg: crate::ipc::message::Message,
 
     /// Caller bound by this thread's last receive: consumed by its reply,
-    /// released at its next receive, or cleared by the cancel and dealloc
-    /// claims. `AtomicPtr` because those claims mutate it from outside
-    /// `ep.lock`; see core/kernel/docs/scheduling-internals.md § Cross-CPU TCB
-    /// Ownership.
+    /// released at its next receive or its teardown, or taken back by an event that
+    /// ends the caller's wait from outside. `AtomicPtr` because those reach it
+    /// with no common lock; see core/kernel/docs/scheduling-internals.md
+    /// § Cross-CPU TCB Ownership.
     pub reply_tcb: crate::sync::atomic::AtomicPtr<ThreadControlBlock>,
 
     /// What the event that ended the thread's last wait left for it: the value of
@@ -903,6 +900,12 @@ pub struct ThreadControlBlock
     /// written only under the lock of the endpoint it is queued on (the
     /// bare-field exception of docs/coding-standards.md § Concurrency).
     pub recv_round: u32,
+
+    /// The round of the object at which this thread last joined one of its queues
+    /// ([`WaitQueue::push`](crate::ipc::WaitQueue::push)): it tells an event that goes
+    /// past threads in several holds which of them came after it
+    /// (`ipc::pass`). Read and written as `recv_round`.
+    pub wait_round: u32,
 
     // === Fault-handler binding ===
     /// Bound fault-handler endpoint object per fault class (`null` = none).
@@ -959,16 +962,13 @@ pub struct ThreadControlBlock
     /// [`crate::ipc::fault::FAULT_OUTCOME_REDIRECTED`] /
     /// [`crate::ipc::fault::FAULT_OUTCOME_REDIRECT_REFUSED`] /
     /// [`crate::ipc::fault::FAULT_OUTCOME_NO_RECEIVER`]. Set to `PENDING`
-    /// with the binding read that opens a delivery (under `sched_lock`), and by
-    /// the single wake-claim winner: `RESUME`, `DECLINED`, `FORWARDED`,
-    /// `REDIRECTED`, or `REDIRECT_REFUSED` by a genuine reply,
-    /// `KILL` by handler-thread destruction or a later receive of the
-    /// handler, `REDELIVER` by a binding change (or a refused park commit or
-    /// rebind), `NO_RECEIVER` by the
-    /// endpoint's drain
-    /// (`ipc::endpoint::release_waiters`, through [`stamp_no_receiver_deposit`])
-    /// when no Receive-right capability on it is left, so
-    /// resume-vs-cancellation is unambiguous. See `docs/fault-handling.md`.
+    /// with the binding read that opens a delivery (under `sched_lock`), and then
+    /// by the one event that ends the wait: `RESUME`, `DECLINED`, `FORWARDED`,
+    /// `REDIRECTED`, or `REDIRECT_REFUSED` by a reply, `KILL` by the handler
+    /// thread's end or a later receive of the handler, `REDELIVER` by a change of
+    /// the binding or by the thread's own commit, and `NO_RECEIVER` by the
+    /// endpoint's drain (`ipc::endpoint::release_waiters`) when no Receive-right
+    /// capability on it is left. See `docs/fault-handling.md`.
     pub fault_outcome: core::sync::atomic::AtomicU8,
 
     /// The endpoint a [`syscall::FAULT_REPLY_REDIRECT`] reply named, with a
@@ -978,7 +978,7 @@ pub struct ThreadControlBlock
     /// [`fault_outcome`](Self::fault_outcome) `REDIRECTED`; taken (swapped to
     /// null) by the thread's own `fault_dispatch` once that wake resumes it,
     /// which hands the reference to the redirected delivery; and released by
-    /// `dealloc_object(Thread)`, after its wake-in-flight gate, for a thread
+    /// `dealloc_object(Thread)`, once the thread's wait is idle, for a thread
     /// destroyed before it ran again. A delivery is in flight only after its
     /// pass took the field, so a reply claiming one finds it null.
     pub fault_redirect: core::sync::atomic::AtomicPtr<crate::cap::object::EndpointObject>,
@@ -994,18 +994,11 @@ pub struct ThreadControlBlock
     /// `fault_dispatch` sets it with the binding read that opens a delivery,
     /// before the fault park commits, and clears it after the park resumes.
     /// Read from another thread under that `sched_lock` (a binder's in-flight
-    /// check, `ipc::fault::delivery_in_flight`), or by the claim on that park
-    /// (the `ep.lock` dequeue in `endpoint_recv`, a won `reply_tcb` CAS or
-    /// swap, a won send-queue unlink in `cancel_ipc_block`, the detach of the
-    /// endpoint's drain, `ipc::endpoint::release_waiters`, which runs when the
-    /// last Receive-right capability goes and at the endpoint's dealloc), which
-    /// the park's commit orders after the write; the claimants transition a
-    /// dequeued fault sender to `BlockedOnFault` (rather than `BlockedOnReply`)
-    /// or stamp the [`fault_outcome`](Self::fault_outcome): the reply's
-    /// outcome for a reply, `KILL` for handler-thread destruction or a later
-    /// receive of the handler, `REDELIVER` for a refused park or a
-    /// teardown's unlink or CAS, and
-    /// `NO_RECEIVER` for the drain (the bare-field exception of
+    /// check, `ipc::fault::delivery_in_flight`), under the lock of the endpoint
+    /// that queues the thread (a receive binds it as `BlockedOnFault` rather than
+    /// `BlockedOnReply`), or by the event that ended its wait, which leaves the
+    /// result in [`fault_outcome`](Self::fault_outcome). The thread was linked or
+    /// bound after the write (the bare-field exception of
     /// docs/coding-standards.md § Concurrency).
     pub in_fault_delivery: bool,
 
@@ -1024,10 +1017,10 @@ pub struct ThreadControlBlock
     /// binding read that opens a delivery, set by a binder's
     /// `ipc::fault::publish_bindings` when it changes the binding of a class
     /// whose delivery is in flight, both under [`sched_lock`](Self::sched_lock),
-    /// and read under that lock by the thread's own close of a delivery that
-    /// ended without a park (its endpoint had no receiver), which then delivers
-    /// the fault again rather than take it as unhandled. A delivery that parked
-    /// is cancelled by the binder's claim instead (`ipc::fault::redeliver_in_flight`).
+    /// and read under that lock by the thread itself: as it blocks, when it ends
+    /// its own wait (`sched::commit_wait`), and as it closes a delivery whose
+    /// endpoint had no receiver. It then delivers the fault again. The binder ends
+    /// the wait of a thread that is blocked already.
     pub fault_rebound: bool,
 
     // === Asynchronous upcall ===
@@ -1164,22 +1157,20 @@ pub struct ThreadControlBlock
     /// buffer row).
     pub ipc_buffer: Option<crate::mm::user_span::UserPage>,
 
-    /// Wakeup value delivered to this thread when its IPC wait is claimed.
+    /// The value the event that ended this thread's wait delivers.
     ///
-    /// Owned by the source lock: the waker that claims the park writes it
-    /// under that lock (`claim_waiter`: the bits `notification_send` acquired
-    /// on the waiter's behalf, an event-queue payload, a wait-set member badge
-    /// from `waitset_notify` or `waitset_add`'s ready-at-add wake, or `0` from
-    /// the sleep-list timer claim and from a source's or wait set's dealloc
-    /// drain, `interrupt_waiters_batch`). The resuming syscall reads and then clears
+    /// Owned by whoever ended the wait at its object, until the wake: it writes the
+    /// bits `notification_send` took on the waiter's behalf, an event-queue
+    /// payload, or the badge of a wait-set member. A wait that ended another way
+    /// has only its [`wait_result`](Self::wait_result). The resuming syscall reads and then clears
     /// it with no lock, before the thread can park again (the bare-field
     /// exception of docs/coding-standards.md § Concurrency).
     pub wakeup_value: u64,
 
     /// Second word of an event-queue entry delivered with the wake: the tag
-    /// word `event_queue_post` writes beside `claim_waiter`'s `wakeup_value`
+    /// word `event_queue_post` writes beside the `wakeup_value`
     /// when it hands an entry straight to a blocked receiver (a death event's
-    /// correlator). Owned by the source lock, as `wakeup_value` is; the
+    /// correlator). Owned as `wakeup_value` is; the
     /// resuming `sys_event_recv` reads and then clears it with no lock, before
     /// the thread can park again (the bare-field exception of
     /// docs/coding-standards.md § Concurrency).
@@ -1208,20 +1199,18 @@ pub struct ThreadControlBlock
     /// Address-space / capability row).
     pub iopb: *mut crate::arch::current::ThreadIopb,
 
-    // === IPC block cancellation ===
-    /// Pointer to the kernel IPC object this thread is currently blocked on
-    /// (null when not blocked). Cast to the concrete type using `ipc_state`:
+    /// The object of the thread's last wait, null for a plain sleep. Cast to the concrete type using `ipc_state`:
     /// - `BlockedOnSend`/`BlockedOnRecv` → `*mut EndpointState`
     /// - `BlockedOnReply`/`BlockedOnFault` → `*mut ThreadControlBlock` (the server)
     /// - `BlockedOnNotification` → `*mut NotificationState`
     /// - `BlockedOnEventQueue` → `*mut EventQueueState`
     /// - `BlockedOnWaitSet` → `*mut WaitSetState`
     ///
-    /// Set when entering any IPC-blocked state; cleared on wakeup. Used by
-    /// `cancel_ipc_block` to unlink the thread from the blocking object. Owned with
-    /// [`ipc_state`](Self::ipc_state): written under
-    /// [`sched_lock`](Self::sched_lock), and arbitrated under the source lock
-    /// matching `ipc_state`.
+    /// An event from outside that ended the wait takes the thread off the queue of
+    /// this object, or back from this server. Written with
+    /// [`ipc_state`](Self::ipc_state), and good for as long. A server that finds
+    /// its caller's wait over nulls it under the caller's
+    /// [`sched_lock`](Self::sched_lock) before it lets the caller go.
     pub blocked_on_object: *mut u8,
 
     // === Identity ===
@@ -1271,13 +1260,10 @@ pub struct ThreadControlBlock
     pub death_observers: DeathObserverChain,
 
     /// Exit reason recorded by the kernel at the moment this thread became
-    /// `Exited`, in the same hold as that commit (`exit_current`, under the
-    /// thread's `sched_lock` and its CPU's scheduler lock, or
-    /// `commit_cancelling_park` or its single pass
-    /// `commit_cancelling_park_once` for object teardown, under the
-    /// `sched_lock` and its resident CPU's lock): by `sys_exit` (`SYS_THREAD_EXIT`, clean exit,
-    /// value `0`),
-    /// by `sys_aspace_exit` (`encode_exit_code(arg0)`, a voluntary code in
+    /// `Exited`, in the same hold as that commit (`exit_current` for the thread
+    /// itself, `commit_exited` for an object teardown, both under the thread's
+    /// `sched_lock` and the scheduler lock of the CPU it resides on): by
+    /// `sys_exit` (`SYS_THREAD_EXIT`, clean exit, value `0`), by `sys_aspace_exit` (`encode_exit_code(arg0)`, a voluntary code in
     /// `[0, EXIT_FAULT_BASE)`), by the architecture fault handlers (value
     /// `EXIT_FAULT_BASE + vector`) and the run-limit end (`EXIT_RUN_LIMIT`)
     /// before they call `post_death_notification`,
@@ -1312,9 +1298,9 @@ pub struct ThreadControlBlock
     /// `SYS_THREAD_SLEEP` or a timed IPC wait); 0 = none. Set by the parker
     /// before its `sleep_list_add`; cleared under the lock of the sleep list
     /// `sleep_cpu` names, by that CPU's timer pop or by `sleep_list_remove`,
-    /// together with the entry, or by the parker's own rollback of a deadline
-    /// it never listed. Atomic because waker prechecks read it under a source
-    /// lock, not that lock.
+    /// together with the entry, or by the parker itself for a deadline it never
+    /// listed. Atomic because an event that ends the wait reads it first without
+    /// that lock.
     /// See core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants.
     pub sleep_deadline: crate::sync::atomic::AtomicU64,
     /// This thread's node in its CPU's sleep list, a deadline heap

@@ -4,19 +4,18 @@
 // core/ktest/src/stress/timed_wait_source_delete.rs
 
 //! Stress: destroy a notification or event queue while a timed waiter's
-//! deadline expires on it, so the timer's claim and the source's dealloc
-//! overlap.
+//! deadline expires on it, so the timer's end of the wait and the source's
+//! dealloc overlap.
 //!
 //! ## The hazard
 //!
-//! The timer pops an expired timed waiter under its sleep list's lock, drops the
-//! lock, then expires the park as a cancel, which reaches the waiter's source
-//! only through the binding it re-reads under the waiter's `sched_lock`
-//! (`ipc::lock_bound_source`). A source whose last capability is deleted in
-//! between drains its waiters, clearing each binding, before it is freed, so
-//! the expiry finds the binding gone and never touches the freed source
-//! (core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants,
-//! invariant 9).
+//! The timer ends an expired wait without the source: it exchanges the waiter's
+//! wait word under its sleep list's lock, and leaves the waiter linked. The
+//! waiter takes itself off the source's queue when it goes on, under the source's
+//! lock. The source's dealloc must therefore take such a waiter off itself, or
+//! wait until it has left, before it frees the source; else the waiter takes the
+//! lock of a freed source, or a freed source's queue names the waiter
+//! (core/kernel/docs/wait-protocol.md § Rules, `SpareLeaving`).
 //!
 //! ## How this exercises it
 //!
@@ -24,9 +23,9 @@
 //! re-arming on every timeout, and the controller — pinned to CPU 1, off the
 //! waiter's CPU, whose own tick expires the wait — destroys the source (revoke the copy, delete the
 //! original) after a sleep and a varying spin, so the delete lands around the
-//! waiter's deadlines. Half the cycles use a notification, half an event
+//! waiter's deadlines and its leaves. Half the cycles use a notification, half an event
 //! queue. The tripwires are the kernel's (a freed source's lock or waiter
-//! queue touched by the timer). The test itself fails if a wait returns
+//! queue touched by the waiter). The test itself fails if a wait returns
 //! anything but a timeout (`Ok(0)` for a notification, `WouldBlock` for a
 //! queue — nothing is ever sent or posted), `Interrupted` (destroyed under
 //! it), or `InvalidCapability` (its copy was gone before it re-armed), if

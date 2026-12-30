@@ -359,19 +359,22 @@ impl Withdrawals
     }
 
     /// Have no driver under withdrawal started again whose record `drops` holds
-    /// for. Returns how many would have been.
-    pub fn drop_restarts(&mut self, drops: impl Fn(RecordId) -> bool) -> usize
+    /// for, `dropped` given the class of each that would have been.
+    pub fn drop_restarts(
+        &mut self,
+        drops: impl Fn(RecordId) -> bool,
+        mut dropped: impl FnMut(&ClassName),
+    )
     {
-        let mut dropped = 0usize;
         for leaving in self.list.drivers_mut()
         {
             let record = leaving.driver.restart.as_ref().map(|source| source.record);
-            if matches!(leaving.next, Next::Restart { .. }) && record.is_some_and(&drops)
+            if let Next::Restart { class, .. } = leaving.next
+                && record.is_some_and(&drops)
             {
                 leaving.next = Next::Nothing;
-                dropped = dropped.saturating_add(1);
+                dropped(&class);
             }
         }
-        dropped
     }
 }

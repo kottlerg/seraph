@@ -56,6 +56,8 @@ struct Slot<T>
 pub struct Served<T>
 {
     slots: Vec<Slot<T>>,
+    /// The withdrawals under way of its drivers that may be started again.
+    returning: usize,
 }
 
 impl<T> Default for Served<T>
@@ -72,7 +74,30 @@ impl<T> Served<T>
     #[must_use]
     pub const fn new() -> Self
     {
-        Self { slots: Vec::new() }
+        Self {
+            slots: Vec::new(),
+            returning: 0,
+        }
+    }
+
+    /// Count the withdrawal of a driver taken out that may be started again,
+    /// until [`Self::returned`].
+    pub const fn returns(&mut self)
+    {
+        self.returning = self.returning.saturating_add(1);
+    }
+
+    /// Such a withdrawal is over, or no start follows it any more.
+    pub const fn returned(&mut self)
+    {
+        self.returning = self.returning.saturating_sub(1);
+    }
+
+    /// The withdrawals under way whose drivers may be started again.
+    #[must_use]
+    pub const fn returning(&self) -> usize
+    {
+        self.returning
     }
 
     /// Reserve room for `additional` more drivers, so a settled batch's
@@ -238,6 +263,20 @@ mod tests
         assert_eq!(s.withdraw(2), Some(2));
         assert_eq!(s.withdraw(3), Some(3));
         assert_eq!(s.first_live(), None);
+    }
+
+    // Defect caught: a query of a class that waits for a withdrawal already over,
+    // or for none while another is under way.
+    #[test]
+    fn each_returning_driver_is_counted_until_its_withdrawal_is_over()
+    {
+        let mut s = serving(&[1, 2]);
+        s.returns();
+        s.returns();
+        s.returned();
+        assert_eq!(s.returning(), 1);
+        s.returned();
+        assert_eq!(s.returning(), 0);
     }
 
     // Defect caught: a sleep that asks a withdrawn driver, or takes the drivers

@@ -1064,8 +1064,9 @@ impl Registry
 
     /// Withdraw the driver of device badge `badge`, which is not kept, and
     /// queue its start for the restart job, which runs once the phase is over.
-    /// The withdrawal is counted unsettled in the hold that takes the driver, so
-    /// a query that finds it gone waits for the new instance. The start is not
+    /// The withdrawal is counted in the class's list in the hold that takes the
+    /// driver, so a query that finds it gone waits for the new instance, unless
+    /// the withdrawal outlasts the query's bound. The start is not
     /// charged to the driver's restart budget: the driver did not fail.
     fn withdraw_for_sleep(&self, badge: u64, withdrawals: &mut Withdrawals, ipc_buf: *mut u64)
     {
@@ -1075,7 +1076,7 @@ impl Registry
         {
             return;
         };
-        state.unsettled = state.unsettled.saturating_add(1);
+        state.served.returns(&class);
         drop(state);
         let next = Next::Restart {
             class,
@@ -1091,10 +1092,7 @@ impl Registry
     /// wait for it.
     fn drop_restarts(&self, withdrawals: &mut Withdrawals, drops: impl Fn(RecordId) -> bool)
     {
-        for _ in 0..withdrawals.drop_restarts(&drops)
-        {
-            self.finish_job(|_| ());
-        }
+        withdrawals.drop_restarts(&drops, |class| self.returned(class, |_| ()));
         let mut state = self.lock();
         let mut dropped = Vec::new();
         let mut index = 0usize;

@@ -617,9 +617,10 @@ control thread meanwhile: a step of a system sleep's device phase (`SLEEP_STEP`,
 `BRIDGE_WINDOWS`, `PRT_TABLE`, `ACPI_HOTPLUG`, `QUERY_ACPI_RESOURCES` for the SCI, an event device's
 interrupt, the reset and the sleep registers) with `QUERY_HOST_BRIDGE`, and a `QUERY_DEVICE` or
 `QUERY_DEVICE_LOCATION` whose answer a posted job can still change, that of a driver withdrawn for a
-sleep among them, until the phase is over. devmgr bounds them, so neither a compromised acpid nor
-the holders of a class SEND can hold every worker (`firmware::waits::Waits`, under the registry's
-lock):
+sleep among them, until the phase is over, or the end of a withdrawal under way of its class's
+driver, for a bounded time (§ Driver Restart). devmgr bounds them, so neither a compromised acpid
+nor the holders of a class SEND can hold every worker (`firmware::waits::Waits`, under the
+registry's lock):
 
 - one step holds a worker at a time, in a place of its own, and a second is refused, so the phase
   goes on whatever else waits;
@@ -1020,12 +1021,16 @@ The death is restarted when every check passes, in this order:
    restarting in a loop; a rarer death always restarts. Only a restart that passes every other
    check is charged.
 
-The first three are read in the hold of the registry lock that takes the dead driver out, which
-also counts the withdrawal as an unsettled registry job, so a `QUERY_DEVICE` from then on that would
-find no driver waits until the restart's settle ends. The last two are read once the withdrawal is
-over (§ Withdrawal), in a later turn of the control loop when the driver derived more than one call
-ends, and the restart job is posted then. How long such a query waits is so the driver's choice; the
-bound on the requests that wait (§ Registry Workers) keeps workers for the others.
+The first three are read in the hold of the registry lock that takes the dead driver out, which also
+counts the withdrawal in the class's list (`firmware::served::Served::returns`), so a `QUERY_DEVICE`
+of the class from then on that would find no driver waits for the restart. The last two are read
+once the withdrawal is over (§ Withdrawal), in a later turn of the control loop when the driver
+derived more than one call ends, and the restart job is posted then, whose settle such a query waits
+out. How long the withdrawal takes is the driver's choice, so a query waits for withdrawals under
+way at most `WITHDRAWAL_WAIT` in all (10 s, [docs/limits.md](../../../docs/limits.md),
+`firmware::waits::query_wait`), and is then answered `NO_DEVICE`; a later start signals the class's
+watchers. A withdrawal of another class's driver holds no query up.
+
 A refused restart is logged with its reason, and the record stays bound with no driver, as a
 withdrawal leaves it.
 
@@ -1126,16 +1131,16 @@ retried is `read_retryable` in `services/devmgr/src/decls.rs`.
 
 A client recovers from a restart the same way every time. Its calls on the dead instance fail once
 the withdrawal revokes the endpoint, `QUERY_DEVICE` answers `WITHDRAWN` at the dead instance's
-ordinal, and its `WATCH_CLASS` watch is signalled at the withdrawal and again when the new
-instance is served. A `QUERY_DEVICE` at the next ordinal (`first_device_from`) then waits for the
-restart's settle and names the new instance, or answers `NO_DEVICE` when the restart was refused or
-failed, and between the retries of a refused start (§ Create retry), whose served instance
-signals the watch as any new instance does. A client re-registers with the new instance whatever
-it registered with the dead one. `ipc::refresh_device` is the look a client makes at its class on
-a signal. The `std` clients that follow a class for their run (the terminal, gdbstub and
-debug-echo) do it through [shared/device-tracker](../../../shared/device-tracker/README.md), whose
-crate documentation states the contract they keep; logd's sinks and entropyd re-resolve this way
-in their own loops.
+ordinal, and its `WATCH_CLASS` watch is signalled at the withdrawal and again when the new instance
+is served. A `QUERY_DEVICE` at the next ordinal (`first_device_from`) then waits for the restart's
+settle and names the new instance, or answers `NO_DEVICE` when the restart was refused or failed,
+when the withdrawal outlasts the query's bound (§ When a driver restarts), and between the retries
+of a refused start (§ Create retry), whose served instance signals the watch as any new instance
+does. A client re-registers with the new instance whatever it registered with the dead one.
+`ipc::refresh_device` is the look a client makes at its class on a signal. The `std` clients that
+follow a class for their run (the terminal, gdbstub and debug-echo) do it through
+[shared/device-tracker](../../../shared/device-tracker/README.md), whose crate documentation states
+the contract they keep; logd's sinks and entropyd re-resolve this way in their own loops.
 
 ### Root disk
 

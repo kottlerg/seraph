@@ -46,7 +46,7 @@ use firmware::resource::{CarveError, Carved, DeriveError, Span, SpanTable};
 use firmware::restart::{Decline, Teardown};
 use firmware::roster::{DeathPost, DriverState, Roster};
 use firmware::served::{Lookup, Served};
-use firmware::waits::{Kind, REGISTRY_WORKERS, Waits};
+use firmware::waits::{Kind, QueryWait, REGISTRY_WORKERS, Waits, query_wait};
 use firmware::worker_request;
 use ipc::IpcMessage;
 use ipc::badge::Badge;
@@ -56,6 +56,7 @@ use ipc::gate::Admitted;
 use ipc::serve::Reply;
 use sleep::Devices;
 use std::os::seraph::{reserve_pages, startup_info, unreserve_pages};
+use std::time::{Duration, Instant};
 use syscall_abi::PAGE_SIZE;
 use withdrawal::{Next, Start, Withdrawals, Withdrawn};
 
@@ -840,7 +841,7 @@ struct Jobs
     bind: bool,
     /// The restarts of served drivers that died
     /// ([`RegistryState::restarts`]) and their batches' settles; posted in
-    /// the hold that counts each one's withdrawal settled.
+    /// the hold that counts each one's withdrawal over.
     restart: bool,
     /// The restart of the IOMMU driver, whose serving instance died
     /// ([`Registry::iommu_died`]); run before every other job, whose binds
@@ -896,9 +897,10 @@ struct RegistryState
 {
     served: ServedDrivers,
     jobs: Jobs,
-    /// Jobs posted and not yet done, and withdrawals not yet over whose drivers
-    /// may be started again. While it is not 0, a query whose answer a job
-    /// could still change waits for it ([`Registry::lock_settled`]).
+    /// Jobs posted and not yet done. While it is not 0, a query whose answer a
+    /// job could still change waits for it ([`Registry::lock_settled`]). A
+    /// withdrawal under way whose driver may be started again is counted in its
+    /// class's list instead (`firmware::served::Served::returns`).
     unsettled: usize,
     /// The requests that hold a worker while they wait, for a job to be done
     /// or for the control thread to answer them.
@@ -1080,9 +1082,11 @@ impl Registry
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Lock the state once no posted job could change what `absent` reads:
-    /// while jobs are posted and not done and `absent` holds (the query would
-    /// answer that nothing is there), wait for a job to be done. A query
+    /// Lock the state once no posted job could change that the class at `slot`
+    /// has no driver at `ordinal`: while jobs are posted and not done and it has
+    /// none (the query would answer that nothing is there), wait for a job to be
+    /// done, and, for a bounded time in all, for the withdrawal of a driver of
+    /// the class that may be started again ([`query_wait`]). A query
     /// received after the request that posted a job sees that job's
     /// drivers, as a single receive loop that ran the job before its next
     /// receive gave it. An answer naming a driver, live or withdrawn, is
@@ -1096,11 +1100,18 @@ impl Registry
     fn lock_settled(
         &self,
         badge: u64,
-        absent: impl Fn(&RegistryState) -> bool,
+        slot: usize,
+        ordinal: Option<usize>,
     ) -> Result<MutexGuard<'_, RegistryState>, u64>
     {
+        let next = |state: &RegistryState, waited| match state.served.slot_lookup(slot, ordinal)
+        {
+            Lookup::Absent => query_wait(state.unsettled, state.served.returning(slot), waited),
+            Lookup::Live(_) | Lookup::Withdrawn => QueryWait::Answer,
+        };
+        let mut waited = Duration::ZERO;
         let mut state = self.lock();
-        if state.unsettled == 0 || !absent(&state)
+        if next(&state, waited) == QueryWait::Answer
         {
             return Ok(state);
         }
@@ -1108,12 +1119,26 @@ impl Registry
         {
             return Err(ipc::devmgr_errors::BUSY);
         }
-        while state.unsettled > 0 && absent(&state)
+        loop
         {
-            state = self
-                .settled
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+            state = match next(&state, waited)
+            {
+                QueryWait::Answer => break,
+                QueryWait::Job => self
+                    .settled
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner),
+                QueryWait::Withdrawal(left) =>
+                {
+                    let since = Instant::now();
+                    let (state, _) = self
+                        .settled
+                        .wait_timeout(state, left)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    waited = waited.saturating_add(since.elapsed());
+                    state
+                }
+            };
         }
         state.waits.leave(badge, Kind::Query);
         Ok(state)
@@ -1196,6 +1221,21 @@ impl Registry
         self.settled.notify_all();
     }
 
+    /// The withdrawal of a driver of `class` that may be started again is over,
+    /// or no start follows it any more: count it so, applying `record` to the
+    /// state in the same hold, and have the queries that wait look again.
+    fn returned(&self, class: &ClassName, record: impl FnOnce(&mut RegistryState))
+    {
+        let mut state = self.lock();
+        record(&mut state);
+        if let Some(served) = state.served.classes.get_mut(class)
+        {
+            served.returned();
+        }
+        drop(state);
+        self.settled.notify_all();
+    }
+
     /// Record the client the ready IOMMU driver is called through, so its
     /// death fails the client closed.
     fn set_iommu(&self, client: Arc<iommu::IommuClient>)
@@ -1265,8 +1305,9 @@ impl Registry
     /// nothing. A class's driver is then restarted when
     /// [`firmware::restart`] admits it: what the death and the registry say
     /// is read in the hold that takes the driver out, which counts the
-    /// withdrawal unsettled, so a query from then on that would find no driver
-    /// waits for the restart; what the withdrawal left is read once it is over
+    /// withdrawal in the class's list, so a query from then on that would find
+    /// no driver waits for the restart, unless the withdrawal outlasts the
+    /// query's bound; what the withdrawal left is read once it is over
     /// ([`Self::withdrawn`]).
     ///
     /// The restart is decided on the reason procmgr gives the driver's
@@ -1302,9 +1343,9 @@ impl Registry
                 }
                 _ => Err(firmware::restart::Refusal::Exited),
             };
-            if entry.is_ok()
+            if let (Ok(()), Some((Some(class), _))) = (&entry, &taken)
             {
-                state.unsettled = state.unsettled.saturating_add(1);
+                state.served.returns(class);
             }
             drop(state);
             (taken, entry)
@@ -1390,7 +1431,7 @@ impl Registry
             teardown,
             source,
         } = withdrawn;
-        match (self.admit_restart(source, teardown, start), start)
+        match (self.admit_restart(&class, source, teardown, start), start)
         {
             (Ok(()), Start::Charged) => std::os::seraph::log!(
                 notice: "{}: driver of device {} restarting",
@@ -1417,13 +1458,14 @@ impl Registry
     /// left of its device, charge its record's restart budget unless the start
     /// is free ([`firmware::restart::after_withdrawal`]) and queue `source` for
     /// the restart job, which is posted in the hold that counts the withdrawal
-    /// settled, so no query finds the driver gone with nothing to wait for. A
+    /// over, so no query finds the driver gone with nothing to wait for. A
     /// refusal releases `source`.
     ///
     /// # Errors
     /// The [`firmware::restart::Refusal`].
     fn admit_restart(
         &self,
+        class: &ClassName,
         mut source: Option<bind::RestartSource>,
         teardown: Teardown,
         start: Start,
@@ -1436,7 +1478,7 @@ impl Registry
             }),
             None => Err(firmware::restart::Refusal::NotInstalled),
         };
-        self.finish_job(|state| {
+        self.returned(class, |state| {
             if admitted.is_ok() && state.restarts.try_reserve(1).is_err()
             {
                 admitted = Err(firmware::restart::Refusal::NoMemory);
@@ -1725,9 +1767,7 @@ impl Registry
             Err(code) => return reply.set_status(code),
         };
         let ordinal = worker_request::instance_ordinal(req.words());
-        let absent =
-            |s: &RegistryState| matches!(s.served.slot_lookup(slot, ordinal), Lookup::Absent);
-        let state = match self.lock_settled(badge_of(req), absent)
+        let state = match self.lock_settled(badge_of(req), slot, ordinal)
         {
             Ok(state) => state,
             Err(code) => return reply.set_status(code),
@@ -1958,10 +1998,8 @@ impl Registry
             Err(code) => return reply.set_status(code),
         };
         let ordinal = worker_request::instance_ordinal(req.words());
-        let absent =
-            |s: &RegistryState| matches!(s.served.slot_lookup(slot, ordinal), Lookup::Absent);
         let located = {
-            let state = match self.lock_settled(badge_of(req), absent)
+            let state = match self.lock_settled(badge_of(req), slot, ordinal)
             {
                 Ok(state) => state,
                 Err(code) => return reply.set_status(code),
@@ -3093,6 +3131,23 @@ impl ServedDrivers
         {
             (Some(served), Some(i)) => served.get(i),
             _ => Lookup::Absent,
+        }
+    }
+
+    /// The withdrawals under way of drivers of the class in table slot `slot`
+    /// that may be started again.
+    fn returning(&self, slot: usize) -> usize
+    {
+        self.classes.get_slot(slot).map_or(0, Served::returning)
+    }
+
+    /// Count the withdrawal of a driver of `class`, taken out, that may be
+    /// started again ([`Registry::returned`]).
+    fn returns(&mut self, class: &ClassName)
+    {
+        if let Some(served) = self.classes.get_mut(class)
+        {
+            served.returns();
         }
     }
 

@@ -54,7 +54,10 @@ use crate::{
 /// whose answer would name no driver, waits until that pass and the
 /// settle of its drivers are done and is then answered from the settled
 /// drivers; so does one received once devmgr has taken the death of a
-/// driver it restarts, until the restart's settle is done. devmgr bounds the
+/// driver of the class it restarts, until the restart's settle is done, or
+/// until the dead driver's withdrawal has taken 10 s of the query's time
+/// (docs/limits.md, `WITHDRAWAL_WAIT`): it is then answered from the drivers
+/// there are, and a later start signals [`WATCH_CLASS`]. devmgr bounds the
 /// queries and acpid requests that wait, per badge ([`ACPI_CALLERS`]) and in
 /// all, and replies [`super::devmgr_errors::BUSY`] to one past the bound, which
 /// its caller sends again ([`super::devmgr_busy::call`]). A query that

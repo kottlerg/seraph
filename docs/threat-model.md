@@ -946,8 +946,9 @@ service executes as built, since procmgr verified it.
   driver nor resets before, and with it, for at most 10 s each, a system sleep and the eject of that
   device's card, which devmgr then refuses ([devmgr's
   responsibilities.md](../services/devmgr/docs/responsibilities.md#withdrawal) § Withdrawal). A
-  client that names a driver of the class meanwhile is answered late, and the reaper's CPU time is
-  the service's. Such a driver can make a sleep fail for as long as the end of its copies takes.
+  client that asks for a driver of the class meanwhile, and would find none, is answered late, by at
+  most the same 10 s, and the reaper's CPU time is the service's. Such a driver can make a sleep
+  fail for as long as the end of its copies takes.
 - While any program's revoke has not ended, every derive in the system first takes two capabilities
   out of that revoke's tree, which costs it about 1,500 instructions more. A program can leave a
   revoke unfinished on purpose. It costs others only as many derives as half the capabilities it

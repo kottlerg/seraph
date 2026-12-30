@@ -22,8 +22,9 @@ use core::time::Duration;
 use crate::restart::Teardown;
 
 /// How long a request that waits for a withdrawal is held: a step of a system
-/// sleep's device phase, and acpid's eject request. Past it the request is
-/// refused and the withdrawal goes on.
+/// sleep's device phase, acpid's eject request, and a class query
+/// ([`crate::waits::query_wait`]). Past it the step or the eject is refused, the
+/// query is answered that there is no driver, and the withdrawal goes on.
 pub const WITHDRAWAL_WAIT: Duration = Duration::from_secs(10);
 
 /// What the end of a capability's copies holds up.

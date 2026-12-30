@@ -15,11 +15,19 @@
 //! `ipc::devmgr_errors::BUSY`, which its client retries: one worker is always
 //! left for the requests that are answered at once.
 //!
+//! A query that would find no driver of its class also waits for a withdrawal
+//! after which one may be started again, whose length the withdrawn driver
+//! chose, so at most [`WITHDRAWAL_WAIT`] ([`query_wait`]).
+//!
 //! A query of a driver withdrawn for a sleep waits until the phase is over, and
 //! the phase needs the workers to get there: a step has a place of its own, and
 //! the queries leave one to acpid, whose requests the way into the sleep makes.
 
+use core::time::Duration;
+
 use ipc::devmgr_labels::ACPI_CALLERS;
+
+use crate::withdrawal::WITHDRAWAL_WAIT;
 
 /// The registry's worker count: a concurrency setting, which bounds no
 /// capacity (callers beyond it queue on the registry endpoint).
@@ -39,6 +47,38 @@ pub const MAX_WAITS_PER_BADGE: usize = ACPI_CALLERS;
 // One badge never takes every place, so another client's request can wait
 // beside it.
 const _: () = assert!(MAX_WAITS_PER_BADGE < MAX_WAITS);
+
+/// What a query that would find no driver of its class does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryWait
+{
+    /// Answer that there is none.
+    Answer,
+    /// Wait for a job to be done.
+    Job,
+    /// Wait this long for a withdrawal to be over.
+    Withdrawal(Duration),
+}
+
+/// What such a query does while `jobs` jobs are not done and `returning`
+/// drivers of its class that may be started again are being withdrawn
+/// ([`crate::served::Served::returning`]), having waited `waited` for
+/// withdrawals alone. A job ends in a bounded time. How long a withdrawal takes
+/// is its driver's choice, so past [`WITHDRAWAL_WAIT`] in all the query is
+/// answered, and a later start signals the class's watchers.
+#[must_use]
+pub const fn query_wait(jobs: usize, returning: usize, waited: Duration) -> QueryWait
+{
+    if jobs > 0
+    {
+        return QueryWait::Job;
+    }
+    match WITHDRAWAL_WAIT.checked_sub(waited)
+    {
+        Some(left) if returning > 0 && !left.is_zero() => QueryWait::Withdrawal(left),
+        _ => QueryWait::Answer,
+    }
+}
 
 /// A request that waits, by what it waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,6 +208,28 @@ mod tests
         }
         assert!(!waits.enter(7, Kind::Acpi), "past the badge's share");
         assert!(waits.enter(8, Kind::Query), "another badge still waits");
+    }
+
+    // Defect caught: a query held as long as a withdrawn driver chose, or one
+    // answered while a job may still start a driver.
+    #[test]
+    fn a_query_waits_for_a_withdrawal_only_so_long_and_for_every_job()
+    {
+        let past = WITHDRAWAL_WAIT + Duration::from_secs(1);
+        assert_eq!(query_wait(0, 0, Duration::ZERO), QueryWait::Answer);
+        assert_eq!(
+            query_wait(0, 1, Duration::ZERO),
+            QueryWait::Withdrawal(WITHDRAWAL_WAIT)
+        );
+        assert_eq!(
+            query_wait(0, 2, Duration::from_secs(9)),
+            QueryWait::Withdrawal(Duration::from_secs(1))
+        );
+        for waited in [WITHDRAWAL_WAIT, past]
+        {
+            assert_eq!(query_wait(0, 1, waited), QueryWait::Answer);
+            assert_eq!(query_wait(1, 1, waited), QueryWait::Job);
+        }
     }
 
     // Defect caught: a step of the phase with no worker to receive it, or none

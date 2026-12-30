@@ -913,13 +913,14 @@ first answered later than 10 s after the fault; or, in `logd_crash_block`, logd 
 more after the child's fault; or, in `logd_restart`, procmgr listed the killed logd for 0.5 s or
 more after its main thread ended and the log holds no cut line: crashd waits 1 s for that
 teardown, after which a logd that still answers may tell it that the report is written. The last
-three are taken only once crashd can send no line any more, 13 s after the fault, and a report found
-whole until then is the check made. Any other missing report fails the phase.
+three are taken only once crashd can send no line any more, 13 s after the fault, and only when the
+next instance holds no line of the report, since a line there shows that crashd did send it again. A
+report found whole until then is the check made. Any other missing report fails the phase.
 
 The line names the report's id, or says that it is unknown (`crash_report::UNCHECKED_TAG`). `cargo
-xtask run --crash-reports` reads it, accepts that report incomplete, which it is when crashd gave it
-up partway, and names it in the run's report ([docs/testing.md](../../docs/testing.md#crash-reports)
-§ Crash reports).
+xtask run --crash-reports` reads it, accepts that report without its last lines, which it lacks when
+crashd gave it up partway, and names it in the run's report
+([docs/testing.md](../../docs/testing.md#crash-reports) § Crash reports).
 
 Every logd query svctest makes through `caps[6]`, and every stream send of the
 `logd-name-probe-child` and `logd-reclaim-child`, is bounded by `LOGD_CALL_BOUND` (5 s): a query

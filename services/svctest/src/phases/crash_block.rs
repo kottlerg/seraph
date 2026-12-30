@@ -65,18 +65,20 @@
 //!   the block is not checked once the history holds its cut line, stamped
 //!   [`AGAIN_FOR`] after the fault or later, so a crashd that gives up early
 //!   still fails the phase; and without that line it fails too. From one that
-//!   first answered later than [`AGAIN_FOR`] it is not checked, cut line or not:
-//!   crashd gives that line 2 s, after which it is lost with no logd to take it.
-//!   So a crashd that sends no block again, or loses its cut line, is not caught
-//!   on a host where logd's restart passes [`AGAIN_FOR`].
+//!   first answered later than [`AGAIN_FOR`] and took no line of the block it is
+//!   not checked, cut line or not: crashd gives that line 2 s, after which it is
+//!   lost with no logd to take it. So a crashd that sends no block again is not
+//!   caught on a host where logd's restart passes [`AGAIN_FOR`].
 //!
 //! A whole block is the check made, however late it comes: a phase goes by the
 //! time alone only once crashd can send none any more, [`DELIVERS_FOR`] after the
-//! fault. A phase that has not checked the block logs that, with the block's id
-//! and the time, and goes on. The lines crashd sent before it gave a block up
-//! are in the log, so the host's check of the log's blocks
+//! fault, and only when the next instance holds no line of the block. A line there
+//! shows that crashd did send the block again. It is then required whole, or cut
+//! by crashd's line as above. A phase that has not checked the block logs that,
+//! with the block's id and the time, and goes on. The lines crashd sent before it
+//! gave a block up are in the log, so the host's check of the log's blocks
 //! (`xtask/src/crash_check.rs`) reads that line, and accepts the block of its id
-//! incomplete.
+//! without its last lines.
 
 use std::time::{Duration, Instant};
 
@@ -271,6 +273,8 @@ struct Seen
 {
     /// It took the complete block itself.
     whole: bool,
+    /// It took a line of the block itself.
+    taken: bool,
     /// How long after the fault crashd logged the block's cut line.
     cut: Option<Duration>,
 }
@@ -328,12 +332,23 @@ fn look_for(progress: &mut Progress, fault: &mut Reported) -> Option<Seen>
             .find(|(_, id)| id == cut)
             .map(|&(us, _)| fault.until(us))
     });
+    // With no id known, any block's line is taken for one of this block's.
+    let id = fault.block_id().unwrap_or_default();
+    let ours = [
+        crash_report::BEGIN_TAG,
+        crash_report::FIELD_TAG,
+        crash_report::END_TAG,
+    ]
+    .map(|tag| format!("{tag} id={id}"));
+    let taken = lines
+        .iter()
+        .any(|(_, line)| ours.iter().any(|start| line.contains(start)));
     let log: Vec<String> = lines.into_iter().map(|(_, line)| line).collect();
     let badge = fault.badge.to_string();
     let whole = crash_report::parse(&log.join("\n"))
         .iter()
         .any(|block| block.get("badge") == Some(badge.as_str()) && block.check() == Ok(()));
-    Some(Seen { whole, cut })
+    Some(Seen { whole, taken, cut })
 }
 
 /// Whether the logd serving now took the line of a block that names the process
@@ -356,6 +371,7 @@ fn await_block(query: u64, fault: &mut Reported, phase: &str) -> String
     let mut progress = Progress::new(query);
     let mut served: Option<Duration> = None;
     let mut cut: Option<Duration> = None;
+    let mut taken = false;
     loop
     {
         let asked = fault.elapsed();
@@ -367,6 +383,7 @@ fn await_block(query: u64, fault: &mut Reported, phase: &str) -> String
             }
             let after = *served.get_or_insert_with(|| fault.elapsed());
             cut = seen.cut;
+            taken = seen.taken;
             if let Some(cut) = cut
                 && after > SERVED_WITHIN
                 && cut >= AGAIN_FOR
@@ -378,7 +395,9 @@ fn await_block(query: u64, fault: &mut Reported, phase: &str) -> String
                     cut.as_millis()
                 ));
             }
-            if asked >= DELIVERS_FOR && after > AGAIN_FOR
+            // A line there shows that crashd sent the block again.
+            let silent = asked >= DELIVERS_FOR && !taken;
+            if silent && after > AGAIN_FOR
             {
                 return fault.unchecked(&format!(
                     "logd's next instance first answered {} ms after the fault, past crashd's \
@@ -386,7 +405,7 @@ fn await_block(query: u64, fault: &mut Reported, phase: &str) -> String
                     after.as_millis()
                 ));
             }
-            if asked >= DELIVERS_FOR
+            if silent
                 && let Some(dead) = fault.logd_dead
                 && dead >= OWED_FOR
             {
@@ -396,7 +415,7 @@ fn await_block(query: u64, fault: &mut Reported, phase: &str) -> String
                     dead.as_millis()
                 ));
             }
-            if asked >= DELIVERS_FOR
+            if silent
                 && cut.is_none()
                 && let Some(listed) = fault.listed_for
                 && listed >= TORN_DOWN_WITHIN
@@ -413,7 +432,8 @@ fn await_block(query: u64, fault: &mut Reported, phase: &str) -> String
             panic!(
                 "{phase}: logd's next instance holds no complete crash report about process \
                  {:#x}; times after the fault: its first answer {served:?}, crashd's cut line \
-                 {cut:?}; the killed logd was listed for {:?} after its end: {why}",
+                 {cut:?}; the killed logd was listed for {:?} after its end; the next one took \
+                 lines of the report: {taken}: {why}",
                 fault.badge, fault.listed_for
             );
         }

@@ -909,14 +909,23 @@ impl Fixture
     /// The fixture's next line if one arrives within `wait`, else `None`.
     pub(super) fn try_line(&mut self, wait: Duration) -> Option<String>
     {
+        self.line_or_end(wait).map(|line| {
+            line.unwrap_or_else(|_| {
+                panic!("{PHASE}: the fixture closed its stdout while a line was awaited")
+            })
+        })
+    }
+
+    /// The fixture's next line if one arrives within `wait`, or `RecvError`
+    /// if it closed its stdout; else `None`. For a caller that may not panic.
+    pub(super) fn line_or_end(&mut self, wait: Duration)
+    -> Option<Result<String, mpsc::RecvError>>
+    {
         match self.lines.recv_timeout(wait)
         {
-            Ok(line) => Some(line),
+            Ok(line) => Some(Ok(line)),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) =>
-            {
-                panic!("{PHASE}: the fixture closed its stdout while a line was awaited")
-            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Some(Err(mpsc::RecvError)),
         }
     }
 
@@ -1877,7 +1886,7 @@ fn critical_restore(hog: &mut Hog, authority: u64, process: u64, thread: u64, re
 /// makes again, reading the level first (`services/oomd/docs/operation.md`
 /// § Ladder). A run that fails lets it run on
 /// ([`release_all`](crate::suspend::release_all)).
-struct OomdHeld
+pub(super) struct OomdHeld
 {
     authority: u64,
     process: u64,
@@ -1888,7 +1897,7 @@ struct OomdHeld
 impl OomdHeld
 {
     /// Suspend oomd, which the staged set must run (`super::fixtures`).
-    fn new(authority: u64) -> Self
+    pub(super) fn new(authority: u64) -> Self
     {
         let what = "memmgr_swap: oomd";
         let process = super::crash::badge_named(authority, OOMD_NAME)
@@ -1904,7 +1913,7 @@ impl OomdHeld
     }
 
     /// Let oomd run on, with the level no longer at `CRITICAL`.
-    fn release(self)
+    pub(super) fn release(self)
     {
         drop(self.suspended);
         detach(self.authority, self.process, &self.threads, "oomd");

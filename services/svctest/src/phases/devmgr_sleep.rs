@@ -80,7 +80,7 @@ const ROUND_STALL: Duration = Duration::from_mins(1);
 
 /// The directory of the drivers devmgr starts, which their process names begin
 /// with.
-const DRIVER_DIR: &[u8] = b"/system/services/drivers/";
+pub(super) const DRIVER_DIR: &[u8] = b"/system/services/drivers/";
 
 /// The bound on one write to the serial driver: past the driver's stall bound
 /// (`TX_STALL_MS`, 1 s), so the driver ends a write first, however slow the
@@ -141,7 +141,7 @@ pub fn phases() -> &'static [Phase]
 /// Send the step `label` on `send`, again while devmgr is `BUSY`: the reply's
 /// status and whether another step follows. A `SLEEP_STEP` asks for a timed
 /// wake after `delay_ms`.
-fn step(send: u64, label: u64, delay_ms: u64) -> (u64, bool)
+pub(super) fn step(send: u64, label: u64, delay_ms: u64) -> (u64, bool)
 {
     let msg = if label == SLEEP_STEP
     {
@@ -160,7 +160,7 @@ fn step(send: u64, label: u64, delay_ms: u64) -> (u64, bool)
 
 /// Send the step `label` until its status is not `SUCCESS` or none follows:
 /// how many succeeded, and the last status.
-fn steps(send: u64, label: u64, delay_ms: u64) -> (usize, u64)
+pub(super) fn steps(send: u64, label: u64, delay_ms: u64) -> (usize, u64)
 {
     for taken in 0..MAX_STEPS
     {
@@ -203,7 +203,7 @@ fn served(class: u64, what: &str) -> Option<(u64, u64)>
 }
 
 /// A driver served before the phase.
-struct Before
+pub(super) struct Before
 {
     class: u64,
     what: &'static str,
@@ -212,7 +212,7 @@ struct Before
 
 /// The drivers served before the phase that devmgr withdraws for it: but for
 /// the `hwrng` one where it is the TPM's.
-fn served_before(caps: &Caps) -> Vec<Before>
+pub(super) fn served_before(caps: &Caps) -> Vec<Before>
 {
     let framebuffer = served(caps.framebuffer_deny_class, "framebuffer");
     if framebuffer.is_none()
@@ -241,7 +241,7 @@ fn served_before(caps: &Caps) -> Vec<Before>
 
 /// Whether the driver `before` serves on after the phase, which the TPM's alone
 /// does; any other must be served again at a later ordinal of its class.
-fn kept(before: &Before) -> bool
+pub(super) fn kept(before: &Before) -> bool
 {
     let &Before {
         class,

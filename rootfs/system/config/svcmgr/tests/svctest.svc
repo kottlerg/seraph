@@ -117,8 +117,8 @@
 # resumes every session while sessiond's service threads are held. It rides
 # after stopsrc.ctl.test.
 # devmgr.sleep is the SEND on devmgr's registry with the right to a system
-# sleep's device phase alone, through which the devmgr_sleep phase takes
-# one from its first step to its last. It rides after
+# sleep's device phase alone, through which the devmgr_sleep and swap_sleep
+# phases take one from its first step to its last. It rides after
 # sessiond.shutdown, and device-sleep.svc alone seeds it beside this recipe.
 # stop_authority = yes delivers svcmgr's stop-kind SEND in the slot
 # after that, through which the svcmgr_stop_service phase stops and lists

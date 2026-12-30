@@ -237,6 +237,7 @@ pub mod swap;
 pub mod swap_client;
 pub mod swap_commit;
 pub mod swap_raw;
+pub mod swap_sleep;
 pub mod swapd;
 pub mod thread_bound;
 pub mod thread_exits;
@@ -353,6 +354,16 @@ fn sessiond_phases(out: &mut Vec<Phase>)
     out.extend_from_slice(session_share::phases());
 }
 
+/// The phases that open the device phase of a sleep, after every phase that
+/// reads a class at its first ordinal, or the console whole, and after the
+/// fixtures `devmgr_on_demand_bind` binds are gone: devmgr cannot start those
+/// again, so a live one refuses the phase.
+fn device_phases(out: &mut Vec<Phase>)
+{
+    out.extend_from_slice(devmgr_sleep::phases());
+    out.extend_from_slice(swap_sleep::phases());
+}
+
 /// The phases after the startup and fixture-check ones, in order.
 fn ordered() -> Vec<Phase>
 {
@@ -457,10 +468,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(logd_follow::phases());
     out.extend_from_slice(logdisk::phases());
     out.extend_from_slice(acpi::phases());
-    // After every phase that reads a class at its first ordinal, or the console
-    // whole, and after the fixtures `devmgr_on_demand_bind` binds are gone:
-    // devmgr cannot start those again, so a live one refuses the phase.
-    out.extend_from_slice(devmgr_sleep::phases());
+    device_phases(&mut out);
     out.extend_from_slice(vfsd::phases());
     out.extend_from_slice(session_minters::phases());
     logd_session_phases(&mut out);

@@ -1811,12 +1811,13 @@ Remove a mapping from an address space.
 **Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure. The call is continued between
 two of its 2 MiB pieces (§ Continued Syscalls).
 
-The physical frame is not freed — only the virtual mapping is removed. The memory
-capability continues to exist. The call clears its span in 2 MiB pieces, passing over an absent
-page table whole, each piece that changed a translation invalidated on every CPU running threads
-in `aspace_cap` before the next begins, with one more invalidation each time the piece's cleared
-frames overflow the frame-map release batch (see [memory-internals.md](memory-internals.md) § SMP
-TLB Shootdown).
+The physical frame is not freed — only the virtual mapping is removed. The memory capability
+continues to exist. The call clears its span in 2 MiB pieces, passing over an absent page table
+whole. Each piece that changed a translation, or that was made while another call's change of the
+address space was not yet invalidated, is invalidated on every CPU running threads in `aspace_cap`
+before the next begins, with one more invalidation each time the piece's cleared frames overflow the
+frame-map release batch (see [memory-internals.md](memory-internals.md) § Edits of an Address
+Space).
 
 **Capability requirement:** `aspace_cap` must have Map rights.
 
@@ -4274,7 +4275,9 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
   permission narrowing, frame replacement) complete a synchronous cross-CPU TLB
   shootdown before returning; fresh maps and permission widenings instead rely on the
   page-fault handler's spurious-fault retry, which re-walks the live page table on
-  first remote access (see [memory-internals.md](memory-internals.md) § SMP TLB Shootdown).
+  first remote access (see [memory-internals.md](memory-internals.md) § SMP TLB Shootdown). A call
+  that changes nothing another CPU can cache, because another call has just made the change and has
+  not returned, completes a shootdown of its own before it returns.
   Either way the end state is coherent before the access completes. A call continued between its
   2 MiB pieces (§ Continued Syscalls) is not atomic for its whole span: until it returns, another
   thread can observe the pieces done changed and the rest not, and each piece completes its

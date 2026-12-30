@@ -51,7 +51,7 @@
 //! it satisfies the shootdown protocol's same-CPU invariant and ensures the
 //! mapping is fully TLB-coherent before the operation returns.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use boot_protocol::{InitSegment, SegmentFlags};
 
@@ -238,6 +238,12 @@ pub struct AddressSpace
     /// IF=1 to deliver IPIs). Preemption is prevented by caller's
     /// `preempt_disable()`.
     pt_lock: AtomicBool,
+    /// Edits that have released `pt_lock` with their invalidation still to come:
+    /// raised under `pt_lock`, lowered with no lock once the invalidation is
+    /// complete, and read under `pt_lock` by an edit that would owe none
+    /// (core/kernel/docs/memory-internals.md § Edits of an Address Space).
+    /// Preemption is disabled in between, so it is at most the CPUs online.
+    deferring: AtomicU32,
     /// Hardware address-space tag (x86-64 PCID / RISC-V ASID), or `0` when
     /// untagged (unclaimed, or the full-flush fallback when tagging is
     /// unavailable). Claimed lazily on first `activate` from
@@ -866,6 +872,7 @@ impl AddressSpace
             root_virt,
             active_cpus: AtomicCpuMask::unattached(),
             pt_lock: AtomicBool::new(false),
+            deferring: AtomicU32::new(0),
             tag: AtomicU16::new(0),
             tag_gen: AtomicU64::new(0),
             tlb_gen: AtomicU64::new(0),
@@ -2149,6 +2156,27 @@ unsafe impl Edited for AddressSpace
     fn unlock(&self)
     {
         self.pt_lock.store(false, Ordering::Release);
+    }
+
+    // The release of `pt_lock` that follows publishes it to the next holder.
+    #[inline]
+    fn defer(&self)
+    {
+        self.deferring.fetch_add(1, Ordering::Relaxed);
+    }
+
+    // Release pairs with the load in `deferring`: a holder of `pt_lock` that reads
+    // the count without this edit comes after its invalidation.
+    #[inline]
+    fn deferred_done(&self)
+    {
+        self.deferring.fetch_sub(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn deferring(&self) -> bool
+    {
+        self.deferring.load(Ordering::Acquire) != 0
     }
 
     #[inline]

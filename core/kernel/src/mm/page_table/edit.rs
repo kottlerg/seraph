@@ -47,7 +47,8 @@ pub const PROMOTE_BATCH: usize = 16;
 /// [`root`](Self::root) is the space's live root, and the lock excludes every
 /// other edit and every walk that relies on it. When
 /// [`invalidate`](Self::invalidate) returns, each CPU it covers has dropped
-/// what the [`Flush`] names.
+/// what the [`Flush`] names. When [`deferring`](Self::deferring) returns
+/// `false`, every invalidation counted by [`defer`](Self::defer) has returned.
 pub unsafe trait Edited
 {
     /// Disable preemption on this CPU, which each call of the others but
@@ -62,6 +63,18 @@ pub unsafe trait Edited
 
     /// Release the lock.
     fn unlock(&self);
+
+    /// Count one more edit whose invalidation is still to come when it releases
+    /// the lock. The caller holds the lock.
+    fn defer(&self);
+
+    /// Undo one [`defer`](Self::defer), the invalidation being made.
+    fn deferred_done(&self);
+
+    /// Whether an edit has released the lock with its invalidation still to
+    /// come. The caller holds the lock; on `false` every invalidation of an
+    /// earlier hold is complete.
+    fn deferring(&self) -> bool;
 
     /// The root table.
     fn root(&self) -> Root<'_>;
@@ -204,6 +217,9 @@ struct Debt<'a, S>
     base: u64,
     pages: usize,
     owed: Owed,
+    /// Whether the space counts the edit as one that released the lock owing
+    /// ([`Edited::defer`]).
+    deferred: bool,
 }
 
 impl<S: Edited> Debt<'_, S>
@@ -236,6 +252,11 @@ impl<S: Edited> Debt<'_, S>
             let flush = flush_for(self.owed, self.base, self.pages, PerVa::HERE);
             self.space.invalidate(flush, cpus);
             self.owed = Owed::Nothing;
+            if self.deferred
+            {
+                self.space.deferred_done();
+                self.deferred = false;
+            }
         }
         Flushed(())
     }
@@ -472,10 +493,6 @@ impl<'a, S: Edited, F: TableFrames> Edit<'a, S, F, OneFrame>
     /// Unmap the page `va`, demoting a large leaf that maps it first. Frees no
     /// table; does nothing to a page not mapped.
     ///
-    /// The other CPUs are owed the page's invalidation even then: the page may
-    /// be one that an unmap on another CPU has cleared and not yet invalidated,
-    /// and this one must not return before no CPU can use it.
-    ///
     /// # Safety
     /// As [`Edit::piece`]'s, for the page `va`.
     #[inline]
@@ -485,9 +502,11 @@ impl<'a, S: Edited, F: TableFrames> Edit<'a, S, F, OneFrame>
         let tables = edit.lock();
         let prior = tables.unmap(va);
         space.flush_page(va);
-        // As in `map`.
-        drop(tables);
-        edit.debt.owe(Owed::LeavesElsewhere);
+        if prior.is_some()
+        {
+            edit.debt.owe(Owed::LeavesElsewhere);
+        }
+        edit.release(tables, Owed::LeavesElsewhere);
         if let Some(prior) = prior
         {
             edit.release_later(prior);
@@ -527,6 +546,7 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
                 base,
                 pages,
                 owed: Owed::Nothing,
+                deferred: false,
             },
             frames,
             replaced: None,
@@ -550,6 +570,31 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
                 frames: self.frames,
             },
         }
+    }
+
+    /// Release the lock before the invalidation the edit owes, which needs none
+    /// of it. While an edit on another CPU has its own invalidation still to
+    /// come, this one owes `found` too, even when it changed nothing another CPU
+    /// can cache: the entries it found can be that edit's, and no CPU may use
+    /// what they replaced once this one returns.
+    #[expect(
+        clippy::inline_always,
+        reason = "a one-page edit is straight code only when its state never reaches memory, which one call out of line forces"
+    )]
+    #[inline(always)]
+    fn release(&mut self, locked: Locked<'a, S, F>, found: Owed)
+    {
+        let space = self.debt.space;
+        if space.deferring()
+        {
+            self.debt.owe(found);
+        }
+        if self.debt.owed != Owed::Nothing && !self.debt.deferred
+        {
+            space.defer();
+            self.debt.deferred = true;
+        }
+        drop(locked);
     }
 
     /// Whether the `bytes` bytes from `va` lie in the edit's span, which its
@@ -608,7 +653,8 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
     /// The frame's count rises before the leaf is written, and a replaced
     /// frame's falls after the invalidation. A page not mapped before, or one
     /// whose rights only widen, owes no other CPU anything
-    /// ([`MapOutcome`](crate::mm::paging::MapOutcome)).
+    /// ([`MapOutcome`](crate::mm::paging::MapOutcome)) but what
+    /// [`release`](Self::release) says.
     ///
     /// # Errors
     /// `Err(())`, with the page as it was, when `va` lies outside the user range
@@ -649,12 +695,11 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
             return Err(());
         };
         space.flush_page(va);
-        // The lock goes before the wait for other CPUs, which needs none of it.
-        drop(tables);
         if outcome.needs_remote_shootdown()
         {
             self.debt.owe(Owed::LeavesElsewhere);
         }
+        self.release(tables, Owed::LeavesElsewhere);
         if let Some(prior) = prior
         {
             self.release_later(prior);
@@ -672,7 +717,8 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
     /// then maps the pages one by one with [`map`](Self::map). `flags` holds for
     /// every frame, and each leaf records `grant`.
     ///
-    /// The pages were unmapped, so other CPUs are owed nothing.
+    /// The pages were unmapped, so other CPUs are owed nothing but what
+    /// [`release`](Self::release) says.
     ///
     /// # Safety
     /// As [`map`](Self::map)'s, for every page of the group.
@@ -715,6 +761,7 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
                 {
                     space.flush_page(va.wrapping_add(offset));
                 }
+                self.release(tables, Owed::LeavesElsewhere);
                 return true;
             }
         }
@@ -728,7 +775,8 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
     /// Give the page `va` the rights of `flags`, checked against the leaf's
     /// [`LeafGrant`], the caller being responsible for W^X and the rights of the
     /// capability the call names. A narrowed page owes the other CPUs its
-    /// invalidation; a widened one owes them nothing.
+    /// invalidation; a widened one owes them nothing but what
+    /// [`release`](Self::release) says.
     ///
     /// A page of a large leaf whose rights `flags` leaves as they are changes
     /// nothing; any other protect of one demotes the large leaf first, in the
@@ -754,18 +802,13 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
     {
         debug_assert!(self.covers(va, PAGE));
         let tables = self.lock();
-        let protected = tables.protect(va, flags);
-        if protected.is_ok()
-        {
-            self.debt.space.flush_page(va);
-        }
-        // As in `map`.
-        drop(tables);
-        let (outcome, may_promote) = protected?;
+        let (outcome, may_promote) = tables.protect(va, flags)?;
+        self.debt.space.flush_page(va);
         if outcome.needs_remote_shootdown()
         {
             self.debt.owe(Owed::LeavesElsewhere);
         }
+        self.release(tables, Owed::LeavesElsewhere);
         Ok(may_promote)
     }
 
@@ -773,13 +816,12 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
     /// with [`EmptyTables::Reclaim`], free each table the clear left empty to the
     /// pool that funded it. Returns the table frames freed.
     ///
-    /// The invalidation is made here, under the lock. A freed table frame is
-    /// handed out again only under this lock, so no CPU reuses one before every
-    /// CPU has dropped the entry that named it. And a later unmap of the span
-    /// that finds nothing mapped, which owes nothing, returns only once this
-    /// one's invalidation is done. A CPU that waits for the lock still answers
-    /// the shootdown ([`Edited::lock`] waits with interrupts enabled), so the
-    /// two cannot deadlock.
+    /// When it freed a table, the invalidation is made here, under the lock: a
+    /// freed table frame is handed out again only under this lock, so no CPU
+    /// reuses one before every CPU has dropped the entry that named it. A CPU
+    /// that waits for the lock still answers the shootdown ([`Edited::lock`]
+    /// waits with interrupts enabled), so the two cannot deadlock. Otherwise the
+    /// lock goes first, as in every edit of leaves alone.
     pub fn unmap_span(mut self, tables: EmptyTables) -> usize
     {
         let locked = self.lock();
@@ -795,9 +837,13 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
         if freed != 0
         {
             debt.owe(Owed::Tables);
+            let _ = debt.settle();
+            drop(locked);
         }
-        let _ = debt.settle();
-        drop(locked);
+        else
+        {
+            self.release(locked, Owed::Leaves);
+        }
         self.finish();
         freed
     }
@@ -806,10 +852,9 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
     /// physical span from `phys`, and leave every other page as it is. Returns the
     /// number unmapped. Frees no table.
     ///
-    /// The span's invalidation is owed whatever is unmapped, as
-    /// [`unmap_page`](Edit::unmap_page)'s is: another CPU can have cleared or
-    /// remapped a page and not yet invalidated it, and no CPU may use a frame of
-    /// the physical span through this one once this returns.
+    /// No CPU uses a frame of the physical span through this one once this
+    /// returns, also where another CPU has cleared or remapped the page and not
+    /// yet invalidated it ([`release`](Self::release)).
     pub fn unmap_if_phys(mut self, phys: u64) -> usize
     {
         let tables = self.lock();
@@ -824,13 +869,13 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
             {
                 tables.unmap(va);
                 self.debt.owe(Owed::Leaves);
+                // A drain settles under the lock, for the leaves cleared so far.
                 self.release_later(frame);
                 // At most the span's pages, so the count never saturates.
                 unmapped = unmapped.saturating_add(1);
             }
         }
-        drop(tables);
-        self.debt.owe(Owed::Leaves);
+        self.release(tables, Owed::Leaves);
         self.finish();
         unmapped
     }
@@ -839,9 +884,9 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
     /// from `phys`, which [`unmap_if_phys`](Self::unmap_if_phys) would unmap.
     /// Changes no entry.
     ///
-    /// When none does, the span's invalidation is owed, as `unmap_if_phys` owes
-    /// it: the caller takes the answer for the end of the mapping, and makes no
-    /// other withdrawal of it.
+    /// When none does, no CPU uses such a page through the span once this returns,
+    /// as after `unmap_if_phys`: the caller takes the answer for the end of the
+    /// mapping, and makes no other withdrawal of it.
     pub fn maps_if_phys(mut self, phys: u64) -> bool
     {
         let tables = self.lock();
@@ -852,10 +897,13 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
                 let frame = phys.wrapping_add(va.wrapping_sub(base));
                 tables.translate(va).is_some_and(|(at, _)| at == frame)
             });
-        drop(tables);
-        if !mapped
+        if mapped
         {
-            self.debt.owe(Owed::Leaves);
+            drop(tables);
+        }
+        else
+        {
+            self.release(tables, Owed::Leaves);
         }
         self.finish();
         mapped
@@ -1000,6 +1048,11 @@ mod tests
         elsewhere: RefCell<Cached>,
         locked: Cell<bool>,
         entered: Cell<bool>,
+        /// Edits that released the lock with an invalidation still to come.
+        deferring: Cell<usize>,
+        /// An edit a third CPU makes when the next invalidation starts, before
+        /// any CPU has answered it.
+        meanwhile: Cell<Option<fn(&Watched)>>,
         /// The invalidations made.
         rounds: RefCell<Vec<(Flush, Cpus)>>,
     }
@@ -1020,6 +1073,8 @@ mod tests
                 elsewhere: RefCell::default(),
                 locked: Cell::new(false),
                 entered: Cell::new(false),
+                deferring: Cell::new(0),
+                meanwhile: Cell::new(None),
                 rounds: RefCell::default(),
             }
         }
@@ -1101,19 +1156,26 @@ mod tests
         fn at_rest(&self)
         {
             assert!(!self.locked.get() && !self.entered.get());
+            assert_eq!(self.deferring.get(), 0);
             self.check();
             self.tree.audit();
             let mut mapped: BTreeMap<u64, usize> = BTreeMap::new();
-            let mut leaves = BTreeMap::new();
-            self.live(|va, phys, word| {
-                *mapped.entry(phys).or_default() += 1;
-                leaves.insert(va, (phys, user_leaf_flags(word).expect("a user leaf")));
-            });
+            self.live(|_, phys, _| *mapped.entry(phys).or_default() += 1);
             assert_eq!(
                 *self.counts.borrow(),
                 mapped,
                 "a count that is not its leaves"
             );
+            self.current();
+        }
+
+        /// Fail when a CPU caches a right or a frame its page has lost.
+        fn current(&self)
+        {
+            let mut leaves = BTreeMap::new();
+            self.live(|va, phys, word| {
+                leaves.insert(va, (phys, user_leaf_flags(word).expect("a user leaf")));
+            });
             for (cached, here) in [(&self.here, true), (&self.elsewhere, false)]
             {
                 for (&va, words) in &cached.borrow().leaves
@@ -1197,6 +1259,23 @@ mod tests
             self.step();
         }
 
+        fn defer(&self)
+        {
+            assert!(self.locked.get());
+            self.deferring.update(|edits| edits + 1);
+        }
+
+        fn deferred_done(&self)
+        {
+            self.deferring.update(|edits| edits - 1);
+        }
+
+        fn deferring(&self) -> bool
+        {
+            assert!(self.locked.get());
+            self.deferring.get() != 0
+        }
+
         fn root(&self) -> Root<'_>
         {
             self.tree.root()
@@ -1231,6 +1310,14 @@ mod tests
         {
             assert!(self.entered.get());
             self.step();
+            if !self.locked.get()
+                && let Some(edit) = self.meanwhile.take()
+            {
+                self.entered.set(false);
+                edit(self);
+                self.current();
+                self.entered.set(true);
+            }
             self.elsewhere.borrow_mut().drop_named(flush);
             if cpus == Cpus::All
             {
@@ -1352,26 +1439,131 @@ mod tests
         assert!(space.counts.borrow().is_empty());
     }
 
-    // Defect caught: a withdrawal, or the check that stands for one, that finds a
-    // page cleared or remapped and returns before the CPU that changed it has
-    // invalidated it.
+    type PageEdit = fn(&Watched);
+
+    /// The edits that take a frame or a right from the first page, which maps
+    /// `FRAMES` with `RW`, and release the lock before they invalidate it.
+    const TAKING: [(&str, PageEdit); 5] = [
+        ("unmap_page", unmap_first),
+        ("map", remap_first),
+        ("protect", protect_first),
+        ("unmap_span", |space| {
+            space.piece(space.base, 1).unmap_span(EmptyTables::Keep);
+        }),
+        ("unmap_if_phys", |space| {
+            space.piece(space.base, 1).unmap_if_phys(FRAMES);
+        }),
+    ];
+
+    fn unmap_first(space: &Watched)
+    {
+        // SAFETY: the page is the edit's; no frame is real.
+        unsafe { Edit::unmap_page(space, &space.tree.arena, space.base) };
+    }
+
+    fn remap_first(space: &Watched)
+    {
+        space.map(space.base, 1, FRAMES + PAGE, RO);
+    }
+
+    fn protect_first(space: &Watched)
+    {
+        // SAFETY: the page is the edit's; no frame is real.
+        let protected = unsafe { Edit::protect_page(space, &space.tree.arena, space.base, RO) };
+        protected.expect("a protect");
+    }
+
+    /// Edits that find the first page as one of `TAKING` left it, with that one's
+    /// name, and change nothing another CPU can cache; and the CPUs whose
+    /// invalidation each owes while that one's is still to come.
+    const FINDING: [(&str, &str, Cpus, PageEdit); 9] = [
+        ("map", "unmap_page", Cpus::Others, remap_first),
+        ("map", "unmap_span", Cpus::Others, remap_first),
+        ("map_group", "unmap_page", Cpus::Others, |space| {
+            let mut piece = space.piece(space.base, 16);
+            // SAFETY: the group lies in the piece; no frame is real.
+            let group = unsafe { piece.map_group(space.base, FRAMES + 16 * PAGE, RW, ALL) };
+            assert_eq!(group, GROUP_BYTES != PAGE);
+        }),
+        ("protect", "protect", Cpus::Others, protect_first),
+        ("protect", "map", Cpus::Others, protect_first),
+        ("unmap_page", "unmap_if_phys", Cpus::Others, unmap_first),
+        ("unmap_span", "unmap_page", Cpus::All, |space| {
+            space.piece(space.base, 1).unmap_span(EmptyTables::Keep);
+        }),
+        ("unmap_if_phys", "map", Cpus::All, |space| {
+            assert_eq!(space.piece(space.base, 1).unmap_if_phys(FRAMES), 0);
+        }),
+        ("maps_if_phys", "map", Cpus::All, |space| {
+            assert!(!space.piece(space.base, 1).maps_if_phys(FRAMES));
+        }),
+    ];
+
+    // Defect caught: an edit that finds a page as another CPU's edit has just made
+    // it, owes nothing for it, and returns before that CPU has invalidated it, so
+    // that a third CPU goes on using what the page mapped before. And one that owes
+    // an invalidation, an interrupt on every CPU of the space, when none is to come.
     #[test]
-    fn a_withdrawal_that_finds_no_page_still_invalidates()
+    fn an_edit_that_changes_nothing_owes_what_another_has_still_to_invalidate()
+    {
+        for (finding, taking, cpus, find) in FINDING
+        {
+            if finding == "map_group" && GROUP_BYTES == PAGE
+            {
+                continue;
+            }
+            let (_, take) = TAKING
+                .into_iter()
+                .find(|&(name, _)| name == taking)
+                .expect("an edit");
+            for overlaps in [true, false]
+            {
+                let space = Watched::new(LEVELS[0]);
+                space.map(space.base, 1, FRAMES, RW);
+                space.rounds();
+                if overlaps
+                {
+                    space.meanwhile.set(Some(find));
+                    take(&space);
+                    assert!(space.meanwhile.take().is_none(), "{taking} holds the lock");
+                    let rounds = space.rounds();
+                    assert_eq!(rounds.len(), 2, "{finding} during {taking}: {rounds:?}");
+                    // The one that finds ends first.
+                    assert_eq!(rounds.first().map(|round| round.1), Some(cpus), "{finding}");
+                }
+                else
+                {
+                    take(&space);
+                    space.rounds();
+                    find(&space);
+                    assert_eq!(space.rounds(), [], "{finding} after {taking}");
+                }
+                space.at_rest();
+            }
+        }
+    }
+
+    // Defect caught: an edit that drains a full batch, clears more, and releases
+    // the lock without saying that it owes an invalidation again.
+    #[test]
+    fn an_edit_that_drained_a_batch_still_says_what_it_owes()
     {
         let space = Watched::new(LEVELS[0]);
-        let at = space.base;
-        space.map(at, 2, FRAMES, RW);
-        assert!(space.piece(at, 2).maps_if_phys(FRAMES));
-        assert_eq!(space.rounds(), [], "a mapping found is left in use");
-        // The second page is remapped, the first unmapped.
-        space.map(at + PAGE, 1, FRAMES, RW);
-        space.piece(at, 1).unmap_span(EmptyTables::Keep);
+        let pages = RELEASE_RUNS + 2;
+        // No two frames are contiguous, so each is a run of its own.
+        for page in 0..pages as u64
+        {
+            space.map(space.base + page * PAGE, 1, FRAMES + 2 * page * PAGE, RW);
+        }
         space.rounds();
-        let span = [(Flush::Pages { base: at, pages: 2 }, Cpus::All)];
-        assert!(!space.piece(at, 2).maps_if_phys(FRAMES));
-        assert_eq!(space.rounds(), span);
-        assert_eq!(space.piece(at, 2).unmap_if_phys(FRAMES), 0);
-        assert_eq!(space.rounds(), span);
+        space.meanwhile.set(Some(|space| {
+            space
+                .piece(space.base, RELEASE_RUNS + 2)
+                .unmap_span(EmptyTables::Keep);
+        }));
+        space.piece(space.base, pages).unmap_span(EmptyTables::Keep);
+        assert!(space.meanwhile.take().is_none());
+        assert_eq!(space.rounds().len(), 3, "a drain, the other edit, the rest");
         space.at_rest();
     }
 

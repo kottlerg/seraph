@@ -204,8 +204,8 @@ pub enum Teardown
     /// pool, which the grant's own section does.
     Zeroing,
     /// The head of the dying record's frame list is a grant whose owed revoke
-    /// another call is making with no lock held ([`Revoke::Revoking`]): the
-    /// record is left until that call marks the revoke made
+    /// another call is at with no lock held ([`Revoke::Revoking`]): the
+    /// record is left until that call marks the revoke ended or owed again
     /// ([`Ledger::revoked`]).
     Revoking,
 }
@@ -2624,9 +2624,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// and no batch takes it back meanwhile ([`Self::teardown`]): every frame
     /// a teardown batch of at most `out.len()` steps can reach, since each
     /// frame it takes back is a step and is the list's head. Returns how many
-    /// it wrote, `0` when no dying record has the badge. The caller revokes
-    /// each cap's derivations with no lock held, then marks the revokes made
-    /// ([`Self::revoked`]), before the batch.
+    /// it wrote, `0` when no dying record has the badge. The caller makes one
+    /// call of each cap's revoke, in order, with no lock held, up to the first
+    /// that does not end, then marks which ended ([`Self::revoked`]), before
+    /// the batch.
     pub fn begin_revokes(&mut self, badge: u64, out: &mut [u64]) -> usize
     {
         let Some(r) = self.find_dying(badge).and_then(|rec| self.record(rec))
@@ -2690,14 +2691,16 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         true
     }
 
-    /// Mark made the owed revoke ([`Revoke::Done`]) of each frame among the
-    /// first `within` frames of the frame list of the dying record keyed by
-    /// `badge` whose cap is in `caps`: caps [`Self::begin_revokes`] gave,
-    /// whose derivations the caller has revoked. A revoke the kernel refused
-    /// is marked made too: the frame's quiescence check keeps it off the free
-    /// pool while a derivation still reaches it ([`retire`]), as every
-    /// frame's does.
-    pub fn revoked(&mut self, badge: u64, within: usize, caps: &[u64])
+    /// Mark the revokes a call began ([`Self::begin_revokes`]), of the frames
+    /// among the first `within` of the frame list of the dying record keyed by
+    /// `badge`: ended ([`Revoke::Done`]) where the cap is in `ended`, and owed
+    /// again ([`Revoke::Owed`]) where it is in `left`, the one the kernel cut
+    /// short and those the call did not reach, which the next call goes on
+    /// with. A revoke the kernel refused belongs in `ended`, since repeating it
+    /// ends nothing: the frame's quiescence check keeps it off the free pool
+    /// while a derivation still reaches it ([`retire`]), as every frame's
+    /// does.
+    pub fn revoked(&mut self, badge: u64, within: usize, ended: &[u64], left: &[u64])
     {
         let Some(r) = self.find_dying(badge).and_then(|rec| self.record(rec))
         else
@@ -2713,10 +2716,22 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             {
                 break;
             };
-            if caps.contains(&f.cap_slot)
+            let to = if ended.contains(&f.cap_slot)
+            {
+                Some(Revoke::Done)
+            }
+            else if left.contains(&f.cap_slot)
+            {
+                Some(Revoke::Owed)
+            }
+            else
+            {
+                None
+            };
+            if let Some(to) = to
                 && let Some(link) = self.grant_link(&r, f.region_id)
             {
-                self.set_revoke(link, Revoke::Revoking, Revoke::Done);
+                self.set_revoke(link, Revoke::Revoking, to);
             }
             cur = slot.next;
         }
@@ -19498,11 +19513,12 @@ mod tests
             l.teardown(DEAD, TeardownBudget::UNBOUNDED, |_| 0, quiescent, |_| {}),
             Teardown::Revoking
         );
-        l.revoked(DEAD, out.len(), &[held]);
+        l.revoked(DEAD, out.len(), &[held], &[]);
+        l.revoked(DEAD, out.len(), &[], &[held]);
         assert_eq!((l.pool.free_pages(), l.deferred.pages()), (free, 0));
         // The revoke made and marked, the next call goes on.
         derived.borrow_mut().retain(|&c| c != bare);
-        l.revoked(DEAD, out.len(), &[bare]);
+        l.revoked(DEAD, out.len(), &[bare], &[]);
         let mut revoked = vec![bare];
 
         // The teardown as memmgr runs it, a batch of one step at a time: the
@@ -19520,7 +19536,7 @@ mod tests
                 derived.borrow_mut().retain(|&c| c != cap);
                 revoked.push(cap);
             }
-            l.revoked(DEAD, owed.len(), &owed[..n]);
+            l.revoked(DEAD, owed.len(), &owed[..n], &[]);
             if l.teardown(DEAD, one, |_| 0, quiescent, |_| {}) == Teardown::Gone
             {
                 break;
@@ -19537,6 +19553,104 @@ mod tests
         );
         assert_eq!(budget::counts(&l.arena, sub).own, 0);
         assert_eq!(holders(&l, h), Vec::<(u64, u64)>::new());
+    }
+
+    // The defect caught: a grant whose revoke the kernel cut short taken back
+    // with copies of it left, or never owed again, so its teardown never ends;
+    // a second call on the record, while a call's revokes run, that makes one
+    // of them too, or takes a grant back; or a call that nobody else is ahead
+    // of and that gets the teardown no further.
+    #[test]
+    fn a_revoke_cut_short_is_owed_again_and_every_call_gets_on()
+    {
+        const DEAD: u64 = 2;
+        // What one call of the kernel's revoke ends at most.
+        const CALL: u64 = 256;
+        // The copies each grant was lent on in, the list's head last.
+        const COPIES: [u64; 4] = [300, 0, 1000, 256];
+        let mut l = ledger_with_pool(64);
+        let client = l.insert_process(1, NodeSpec::TOP_RESERVE).unwrap();
+        let server = l.insert_process(DEAD, NodeSpec::TOP).unwrap();
+        let parent = l.record(client).unwrap().budget;
+        let h = l
+            .create_sub_node(client, parent, 16, KEY_A, Membership::Outside)
+            .unwrap();
+        let sub = l.handle(h).unwrap().node;
+        let before = l.pool.free_pages();
+        let copies = core::cell::RefCell::new(Vec::new());
+        for n in COPIES
+        {
+            let (cap, pages, phys) = take(&mut l, 1, crate::Fit::Contiguous);
+            l.push_grant(
+                server,
+                cap,
+                pages,
+                phys,
+                UNMAPPED,
+                GrantCharge::ChargeOnly(sub),
+            )
+            .unwrap();
+            copies.borrow_mut().push((cap, n));
+        }
+        let quiescent = |run: &FreeRun| {
+            copies
+                .borrow()
+                .iter()
+                .all(|&(cap, n)| cap != run.cap_slot || n == 0)
+        };
+        // What is left to do: the copies, and the grants not taken back.
+        let left = |l: &Ledger<VecStore, VecWords>| {
+            copies.borrow().iter().map(|&(_, n)| n).sum::<u64>() + budget::counts(&l.arena, sub).own
+        };
+        assert_eq!(l.begin_teardown(server), 0);
+
+        let mut calls = 0;
+        loop
+        {
+            calls += 1;
+            let was = left(&l);
+            let mut owed = [0u64; 4];
+            let n = l.begin_revokes(DEAD, &mut owed);
+            let owed = &owed[..n];
+            if n > 0
+            {
+                // Another call, while this one's revokes run: it begins none,
+                // takes nothing back, and waits.
+                assert_eq!(l.begin_revokes(DEAD, &mut [0; 4]), 0);
+                l.revoked(DEAD, 4, &[], &[]);
+                assert_eq!(
+                    l.teardown(DEAD, TeardownBudget::UNBOUNDED, |_| 0, quiescent, |_| {}),
+                    Teardown::Revoking
+                );
+                assert_eq!(left(&l), was);
+            }
+            let mut ended = 0;
+            for &cap in owed
+            {
+                let mut copies = copies.borrow_mut();
+                let (_, tree) = copies.iter_mut().find(|(c, _)| *c == cap).unwrap();
+                *tree = tree.saturating_sub(CALL);
+                if *tree > 0
+                {
+                    break;
+                }
+                ended += 1;
+            }
+            l.revoked(DEAD, 4, &owed[..ended], &owed[ended..]);
+            let state = l.teardown(DEAD, TeardownBudget::UNBOUNDED, |_| 0, quiescent, |_| {});
+            assert_eq!(l.deferred.pages(), 0, "a grant taken back with copies left");
+            if state == Teardown::Gone
+            {
+                break;
+            }
+            assert_eq!(state, Teardown::More);
+            assert!(left(&l) < was, "call {calls} got the teardown no further");
+        }
+        // One call for each revoke cut short, 3 of 1000 copies and 1 of 300,
+        // and the last.
+        assert_eq!(calls, 5);
+        assert_eq!(l.pool.free_pages(), before);
+        assert_eq!(budget::counts(&l.arena, sub).own, 0);
     }
 
     #[test]

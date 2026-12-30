@@ -619,13 +619,15 @@ pub enum Revoke
     /// No revoke: a grant on the holder's own account, or charged through a
     /// full node handle.
     None,
-    /// A revoke owed at the holder's death and not yet made.
+    /// A revoke owed at the holder's death that has not ended.
     Owed,
-    /// The owed revoke is being made, with no lock held, by the
+    /// A call of the owed revoke is being made, with no lock held, by the
     /// `PROCESS_DIED` call that marked it so ([`crate::Ledger::begin_revokes`]):
-    /// no other call makes it again or takes the grant back meanwhile.
+    /// no other call makes one or takes the grant back meanwhile. The revoke
+    /// is owed again when that call did not end it
+    /// ([`crate::Ledger::revoked`]).
     Revoking,
-    /// The owed revoke was made.
+    /// The owed revoke has ended, or the kernel refused it.
     Done,
 }
 

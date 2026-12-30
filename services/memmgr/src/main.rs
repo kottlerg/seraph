@@ -1238,9 +1238,10 @@ const DEFERRED_RECHECK_WINDOWS: u64 = 256;
 /// whatever the process held (docs/limits.md § memmgr). A step that
 /// queues a memory object for retirement ends the batch, and the turn's
 /// retire step retires that one object whole ([`OBJECT_WHOLE`]). It bounds
-/// as well the revokes a `PROCESS_DIED` call makes, with no lock held, before
-/// its batch ([`revoke_owed`]). A tuning value that bounds no capacity:
-/// each batch takes from the head of its lists, and the next goes on there.
+/// as well the kernel calls a `PROCESS_DIED` call makes for revokes, with no
+/// lock held, before its batch ([`revoke_owed`]). A tuning value that bounds
+/// no capacity: each batch takes from the head of its lists, and the next goes
+/// on there.
 const TEARDOWN_STEPS: u64 = 64;
 
 /// Mapping-count windows the quiescence checks of one batch of a teardown
@@ -2799,8 +2800,9 @@ fn handle_process_died(held: &mut Held, req: &Request<'_>, answer: &mut Answer)
     // endpoint was retyped from, and no thread receives on it any more.
     //
     // A grant the process took through a charge-only node handle, on the
-    // node owner's behalf, has the derivations of its cap revoked before the
-    // batch takes it back ([`revoke_owed`]), with no lock held.
+    // node owner's behalf, has the derivations of its cap revoked before a
+    // batch takes it back ([`revoke_owed`]), with no lock held, over as many
+    // calls as their number takes.
     hold::drop_of(dead_badge);
     let l: &mut MemLedger = held;
     if let Some(rec) = l.find(dead_badge)
@@ -2834,20 +2836,23 @@ fn handle_process_died(held: &mut Held, req: &Request<'_>, answer: &mut Answer)
     );
 }
 
-/// Revoke the derivations of each grant of the dying record of `badge` that
-/// owes a revoke ([`free_pool::Revoke::Owed`]) among the frames the turn's
-/// teardown batch can reach, at most [`TEARDOWN_STEPS`], then mark them
-/// revoked, so the batch takes them back (services/memmgr/docs/memory-pool.md
-/// § Reclamation). Each grant is marked as being revoked first
-/// ([`free_pool::Revoke::Revoking`]), so no other call revokes it again or
-/// takes it back meanwhile, a call that reaches it answering `TEARDOWN_WAIT`.
-/// The revokes then run with neither G nor the turn's stripe held
-/// ([`release_turn_for`], the stripe of `key` taken again after): each is
-/// linear in the derivations the grant's lendees made under its cap, which
-/// they, not memmgr, bound (docs/limits.md § memmgr), so no other turn waits
-/// on them, and the thread yields within a long one and after each, so none
-/// counts towards the run limit past one kernel call
-/// ([`RUN_LIMIT_TICKS`]).
+/// Go on with the revokes that the grants of the dying record of `badge` owe
+/// ([`free_pool::Revoke::Owed`]) among the frames the turn's teardown batch
+/// can reach, at most [`TEARDOWN_STEPS`] (services/memmgr/docs/memory-pool.md
+/// § Reclamation): one kernel call for each, in the list's order, up to the
+/// first the kernel cuts short. Those that ended are marked so, and the batch
+/// takes their grants back; the one cut short and those after it are owed
+/// again, and the next `PROCESS_DIED` call goes on with them. So a call lasts
+/// at most `TEARDOWN_STEPS` kernel calls however many derivations the grants'
+/// lendees made, and memmgr's thread serves other requests between two.
+///
+/// Each grant is marked as being revoked first
+/// ([`free_pool::Revoke::Revoking`]), so no other call revokes it or takes it
+/// back meanwhile, a call that reaches it answering `TEARDOWN_WAIT`. The
+/// kernel calls run with neither G nor the turn's stripe held
+/// ([`release_turn_for`], the stripe of `key` taken again after), and the
+/// thread yields after each that ended a revoke, so they do not add up towards
+/// the run limit ([`RUN_LIMIT_TICKS`]).
 fn revoke_owed(held: &mut Held, answer: &mut Answer, key: u64, badge: u64)
 {
     let mut caps = [0u64; TEARDOWN_STEPS as usize];
@@ -2857,19 +2862,26 @@ fn revoke_owed(held: &mut Held, answer: &mut Answer, key: u64, badge: u64)
     {
         return;
     }
-    release_turn_for(held, answer, key, || {
+    let ended = release_turn_for(held, answer, key, || {
+        let mut ended = 0usize;
         for &cap in owed
         {
-            // A refused revoke leaves a derivation that keeps the run off
-            // the free pool, as the batch's quiescence check finds.
-            let _ = syscall::cap_revoke_all(cap);
-            // Resets this thread's run count, as `cap_revoke_all` does
-            // within a revoke longer than one call: the lendees choose how
-            // long the revokes last, and must not reach the run limit.
+            // A revoke refused for another reason counts as ended: it leaves a
+            // derivation that keeps the run off the free pool, as the batch's
+            // quiescence check finds, and made again it would leave the same.
+            if syscall::cap_revoke(cap) == Err(SyscallError::Interrupted as i64)
+            {
+                break;
+            }
+            ended = ended.saturating_add(1);
+            // Resets this thread's run count: 64 calls in a row must not near
+            // the run limit.
             let _ = syscall::thread_yield();
         }
+        ended
     });
-    held.revoked(badge, caps.len(), owed);
+    let (ended, left) = owed.split_at_checked(ended).unwrap_or((owed, &[]));
+    held.revoked(badge, caps.len(), ended, left);
 }
 
 /// Procmgr-only: take permanent ownership of the Memory caps the request

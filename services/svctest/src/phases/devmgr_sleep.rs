@@ -40,7 +40,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ipc::devmgr_labels::{ABORT_STEP, BIND_DRIVERS, SLEEP_STEP, WAKE_STEP};
 use ipc::serial_labels::{SERIAL_WRITE_BYTES, SERIAL_WRITE_SENT};
@@ -52,6 +52,7 @@ use crate::phases::crash::find_listed;
 use crate::phases::devmgr::{await_class, query_class, registry_check};
 use crate::phases::drivers::hwrng_read;
 use crate::phases::procmgr::{logd_history_with, logd_newest_seq};
+use crate::phases::progress::Progress;
 use crate::runner::Phase;
 
 const PHASE: &str = "devmgr_sleep";
@@ -64,9 +65,6 @@ pub const ROLE: &str = "device-sleep";
 /// More steps than any machine's drivers take.
 const MAX_STEPS: usize = 256;
 
-/// How long the RTC driver's lines may take to reach logd's history.
-const LOGGED_BOUND: Duration = Duration::from_secs(10);
-
 /// The file [`FileLoad`] writes.
 const LOAD_FILE: &str = "/data/owners/svctest/sleep_load.bin";
 
@@ -76,8 +74,9 @@ const ROOT_FILE: &str = "/system/services/vfsd";
 /// The bytes a round of [`FileLoad`] writes, and reads of each file.
 const LOAD_BYTES: usize = 64 * 1024;
 
-/// How long two rounds of [`FileLoad`] may take on a disk that serves.
-const LOAD_BOUND: Duration = Duration::from_mins(1);
+/// How long a round of [`FileLoad`], which logs nothing, may take on a disk that
+/// serves. A test wait bound.
+const ROUND_STALL: Duration = Duration::from_mins(1);
 
 /// The directory of the drivers devmgr starts, which their process names begin
 /// with.
@@ -277,33 +276,29 @@ fn kept(before: &Before) -> bool
 }
 
 /// Assert that the RTC driver logged, after the entry `since` of logd's
-/// history, that it set `alarm` and then what became of it.
+/// history, that it set `alarm` and then what became of it, waited for while the
+/// system makes progress.
 fn assert_alarm(query: u64, since: u64, alarm: Alarm)
 {
     let expected = [
         format!("wake alarm: set for {} ms", alarm.delay_ms()),
         alarm.outcome().to_owned(),
     ];
-    let begun = Instant::now();
-    loop
-    {
-        let mut logged: Vec<String> = logd_history_with(query, None, |entry| {
-            (entry.seq > since && entry.bytes.starts_with(b"wake alarm: "))
-                .then(|| String::from_utf8_lossy(entry.bytes).into_owned())
-        })
-        .into_iter()
-        .flatten()
-        .collect();
+    let mut logged: Vec<String> = Vec::new();
+    let waited = Progress::new(query).until(Duration::from_millis(50), |progress| {
+        logged.clear();
+        let read = progress.read(|entry| {
+            if entry.seq > since && entry.bytes.starts_with(b"wake alarm: ")
+            {
+                logged.push(String::from_utf8_lossy(entry.bytes).into_owned());
+            }
+        });
         logged.reverse();
-        if logged == expected
-        {
-            return;
-        }
-        assert!(
-            begun.elapsed() < LOGGED_BOUND,
-            "{PHASE}: the RTC driver logged {logged:?}, not {expected:?}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
+        (read && logged == expected).then_some(())
+    });
+    if let Err(why) = waited
+    {
+        panic!("{PHASE}: the RTC driver logged {logged:?}, not {expected:?}: {why}");
     }
 }
 
@@ -402,20 +397,25 @@ impl FileLoad
         assert!(got == want, "{PHASE}: round {round}: {ROOT_FILE} changed");
     }
 
-    /// Wait until a whole round that began after this call is done.
+    /// Wait until a whole round that began after this call is done, each round's
+    /// end being a step of the wait.
     fn await_round(&self)
     {
+        let mut ended = self.rounds.load(Ordering::Acquire);
         // The one under way, and the next.
-        let done = self.rounds.load(Ordering::Acquire).saturating_add(2);
-        let begun = Instant::now();
-        while self.rounds.load(Ordering::Acquire) < done
-        {
-            assert!(
-                begun.elapsed() < LOAD_BOUND,
-                "{PHASE}: the files' round did not end"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let done = ended.saturating_add(2);
+        Progress::start()
+            .stalled_after(ROUND_STALL)
+            .until(Duration::from_millis(5), |progress| {
+                let now = self.rounds.load(Ordering::Acquire);
+                if now != ended
+                {
+                    ended = now;
+                    progress.step();
+                }
+                (now >= done).then_some(())
+            })
+            .unwrap_or_else(|why| panic!("{PHASE}: the files' round did not end: {why}"));
     }
 
     /// End the thread, its last round done and its file removed.
@@ -592,8 +592,9 @@ fn whole_once(caps: &Caps, disk: u64, load: &FileLoad, alarm: Alarm, end: End)
 }
 
 /// The `device-sleep` role: drain the bootstrap round (`devmgr.sleep`,
-/// `devmgr.class.hwrng`), wait for the `hwrng` driver, take every step
-/// before the sleep and abort the phase, and read the driver, which serves on when it is
+/// `devmgr.class.hwrng`, `logd.query`), wait for the `hwrng` driver while the
+/// system makes progress ([`super::progress`]), take every step before the
+/// sleep and abort the phase, and read the driver, which serves on when it is
 /// the TPM's. Exits 1 on a missing seed. Returns on any other role.
 pub fn reentry_main(role: &str)
 {
@@ -610,14 +611,15 @@ pub fn reentry_main(role: &str)
     else
     {
         // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
-        unsafe { ipc::bootstrap::request_slots::<2>(info.creator_endpoint, ipc_buf) }.ok()
+        unsafe { ipc::bootstrap::request_slots::<3>(info.creator_endpoint, ipc_buf) }.ok()
     };
-    let Some([send, hwrng_class]) = seeds.filter(|seeds| !seeds.contains(&0))
+    let Some([send, hwrng_class, logd_query]) = seeds.filter(|seeds| !seeds.contains(&0))
     else
     {
         std::os::seraph::log!("device-sleep fixture: a seed is missing");
         std::process::exit(1);
     };
+    super::progress::arm(logd_query);
     let driver = await_class(hwrng_class, "hwrng")
         .unwrap_or_else(|l| panic!("device-sleep fixture: no hwrng driver (status {l:#x})"));
     let (taken, quiet) = steps(send, SLEEP_STEP, 0);

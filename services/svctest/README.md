@@ -538,16 +538,18 @@ restart or end, for a level of memory that oomd's stops change, or for a line an
 logs. So a slow host fails one only when it keeps the whole system silent for the bound below.
 svctest logs nothing while it waits, so a new entry in the history, read through `caps[6]`, is a
 step; while no logd serves, a change of the logd processes listed is, and for the stream of
-`devmgr_iommu_restart` a round that arrives. The wait fails once none has come for 30 s, or once
-300 s have passed whatever the history shows, which ends a wait beside a component that logs without
-end. Work that may log nothing for longer has a longer silence: 60 s for oomd's stops and the boot
-servers' starts, and for logdisk's writes and restart, and 90 s for devmgr's retries of a driver's
-create. A wait that is one call to a service, such as that of `timed_rtc_restart` for the restarted
-timed, ends only at the 300 s when the service stays down. In the critical window of `logd_reserve`
-svctest reads no progress: the wait ends on what svcmgr and procmgr do
-([Capabilities](#capabilities), `caps[6]`), and after the 300 s when they do nothing. A wait on one
-step of a child has a bound of its own, and so have a time a phase judges and each wait this
-document gives a time for.
+`devmgr_iommu_restart` and the files of `devmgr_sleep` a round that ends. The wait fails once none
+has come for 30 s, or once 300 s have passed whatever the history shows, which ends a wait beside a
+component that logs without end. Work that may log nothing for longer has a longer silence: 60 s for
+oomd's stops and the boot servers' starts, for logdisk's writes and restart, and for a round of
+`devmgr_sleep`'s files, and 90 s for devmgr's retries of a driver's create. A wait that is one call
+to a service, such as that of `timed_rtc_restart` for the restarted timed, ends only at the 300 s
+when the service stays down. In the critical window of `logd_reserve` svctest reads no progress: the
+wait ends on what svcmgr and procmgr do ([Capabilities](#capabilities), `caps[6]`), and after the
+300 s when they do nothing. A wait on one step of a child has a bound of its own, and so have a time
+a phase judges and each wait this document gives a time for. A process whose recipe seeds no
+`logd.query`, or that has not armed it (`progress::arm`), would see no step, so such a wait fails
+there at once and says so.
 
 ---
 
@@ -1905,7 +1907,9 @@ written to the disk before it. The serial driver is away meanwhile, so the phase
 before its end, and what it logs reaches the console once that driver is back.
 
 On a machine whose `hwrng` driver is the TPM's, the `device-sleep` role takes the same phase and
-abort, and then reads the driver ([docs/testing.md](../../docs/testing.md#tpm-tpm-case) § TPM).
+abort, and then reads the driver ([docs/testing.md](../../docs/testing.md#tpm-tpm-case) § TPM). It
+waits for that driver to start as a phase does ([Waits on the system](#waits-on-the-system)),
+through a `logd.query` seed of its own recipe.
 
 ---
 

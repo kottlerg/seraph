@@ -186,14 +186,14 @@ record a space, and exits 0 once the header is written. A crash, another exit co
 `READER_DEADLINE_MS` (10000) past, or a stop by oomd (the reader is a stop candidate at the job
 rank, listed first, under a key that names that one run, `sessiond_table::reader_key`) destroys the
 reader and refuses the statement, logged. Only after the reader's exit of 0 does sessiond revoke
-every capability derived from its allocation, with one call past which no copy may be left, map the
-buffer read-only, copy it once into its own memory and decode the records under the parser rule
-(`record::decode`), so no writer lives at decode. It then judges each machine profile as an image
-profile is judged and within image policy's ceiling ([docs/configuration.md](docs/configuration.md)
-§ Machine profiles). The first accepted read of a sessiond's start applies the machine profiles: it
-enters their restarts in the tables, makes their endpoints, records the statement as loaded and its
-machine trust, writes the statement's `sequence` as the floor when it is above it, and starts each
-boot profile among them; a later read judges and replies and applies nothing. The floor is
+every capability derived from its allocation, to the revoke's end, map the buffer read-only, copy it
+once into its own memory and decode the records under the parser rule (`record::decode`), so no
+writer lives at decode. It then judges each machine profile as an image profile is judged and within
+image policy's ceiling ([docs/configuration.md](docs/configuration.md) § Machine profiles). The
+first accepted read of a sessiond's start applies the machine profiles: it enters their restarts in
+the tables, makes their endpoints, records the statement as loaded and its machine trust, writes the
+statement's `sequence` as the floor when it is above it, and starts each boot profile among them; a
+later read judges and replies and applies nothing. The floor is
 [docs/owner-registry.md](docs/owner-registry.md) § The sequence record's.
 
 Each session has a view service of its own ([services/viewd/README.md](../viewd/README.md);
@@ -400,7 +400,9 @@ thread that ends one makes one `SYS_CAP_REVOKE`, whose cover the kernel bounds
 deletes the capability when that left nothing below it. Otherwise it leaves the rest to the
 reaper's thread ([`shared/cap-reaper`](../../shared/cap-reaper/README.md)), which gives each
 unfinished end one such call in turn. Room for each end is promised before its capability is made,
-so an end allocates nothing.
+so an end allocates nothing. The configuration reader's buffer is not ended so: no copy of it may be
+left when sessiond maps it, and the thread of the read, which serves nobody, makes that revoke to
+its end.
 
 What an end leaves to the reaper lives until its turn. A process that kept a capability of an ended
 session or a renewed endpoint so may still use it for that time, and its calls fail once the reaper

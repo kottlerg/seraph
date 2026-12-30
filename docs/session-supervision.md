@@ -408,10 +408,10 @@ with the counts of both, is written last.
 
 **No writer at decode.** The buffer's writable cap is held only by the reader, whose CSpace dies
 with it. sessiond keeps the allocation cap, revokes every cap derived from it once it has observed
-the reader's exit of 0, with one `SYS_CAP_REVOKE`, and refuses the statement when that does not
-clear the buffer, maps the buffer read-only only then, and copies it once into its own memory before
-it decodes, so no process can write what sessiond reads and a reader that is killed mid-write leaves
-no header to accept.
+the reader's exit of 0, repeating `SYS_CAP_REVOKE` until it reports the end, refuses the statement
+when the revoke fails, maps the buffer read-only only then, and copies it once into its own memory
+before it decodes, so no process can write what sessiond reads and a reader that is killed mid-write
+leaves no header to accept.
 
 **Judging and applying.** sessiond decodes the copy under the parser rule
 (`sessiond_config::record::decode`), then judges each profile as an image profile is judged, and by

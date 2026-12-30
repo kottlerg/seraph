@@ -21,12 +21,12 @@
 //! sessiond reads the buffer only after the reader's observed exit of 0, so no
 //! writer is alive while it decodes: the buffer's writable copy was held by the
 //! reader alone, whose `CSpace` died with it, and sessiond revokes every copy
-//! derived from its own cap before it maps the buffer, read-only, and copies it
-//! out once (`shmem::PeerMemory`). A buffer one revoke does not clear of
-//! copies, a crash, an exit other than 0, the deadline or a stop refuses the
-//! statement, logged, and decodes nothing of it. On every outcome sessiond
-//! deletes its cap on the buffer, gives the buffer back to memmgr, and releases
-//! the reader's node.
+//! derived from its own cap, to the revoke's end, before it maps the buffer,
+//! read-only, and copies it out once (`shmem::PeerMemory`). A crash, an exit
+//! other than 0, the deadline, a stop or a failed revoke refuses the statement,
+//! logged, and decodes nothing of it. On every outcome sessiond deletes its cap
+//! on the buffer, gives the buffer back to memmgr, and releases the reader's
+//! node.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
@@ -549,11 +549,11 @@ impl Buffer
 
     /// Copy the buffer out, once its writer has exited: revoke every copy
     /// derived from sessiond's cap, map the buffer read-only at `va`, copy it,
-    /// and unmap it. A buffer with more copies than one revoke covers is
-    /// refused: the reader makes none.
+    /// and unmap it. The revoke is made to its end here, since no copy may be
+    /// left at the map, and the read's thread serves nobody meanwhile.
     fn copy_out(&self, va: u64) -> Result<Box<[u8; BUFFER_SIZE]>, Refusal>
     {
-        syscall::cap_revoke(self.cap).map_err(|e| Refusal::Unmade(e.unsigned_abs()))?;
+        syscall::cap_revoke_all(self.cap).map_err(|e| Refusal::Unmade(e.unsigned_abs()))?;
         let mut out = Vec::new();
         out.try_reserve_exact(BUFFER_SIZE)
             .map_err(|_| Refusal::Unmade(0))?;

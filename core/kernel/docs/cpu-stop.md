@@ -1,20 +1,21 @@
 # Stopping and Restarting a CPU
 
-How the kernel stops an application processor and starts it again. The sleep entry needs both for
-every application processor ([docs/power-management.md](../../../docs/power-management.md) § What
-the kernel restores). The code is `core/kernel/src/cpu_stop.rs` (the protocol),
+How the kernel stops an application processor and starts it again, and how the boot CPU goes through
+a sleep of the machine. The sleep entry stops every application processor and starts each again
+([docs/power-management.md](../../../docs/power-management.md) § What the kernel restores). The code
+is `core/kernel/src/cpu_stop.rs` (the protocol),
 `core/kernel/src/cpu_online.rs` (the set of CPUs that are online) and `core/kernel/src/ap_start.rs`
-(the start, at boot and after a stop).
+(the start, at boot and after a stop). `core/kernel/src/system_sleep.rs` is the sleep.
 
 ---
 
 ## Implementation Status
 
-The stop and the restart are implemented. Their one caller is the test entry of a kernel built with
-debug assertions (§ The test entry); a release kernel stops no CPU. Design intent; not yet
-implemented: the callers of the sleep entry,
-[#1933](https://github.com/kottlerg/seraph/issues/1933) and
-[#1934](https://github.com/kottlerg/seraph/issues/1934).
+The stop and the restart are implemented. Their callers are the sleep entry (§ The Boot CPU's Wake)
+and the test entry of a kernel built with debug assertions (§ The test entry). The sleep is complete
+on riscv64. On x86-64 it runs to the write that would enter the sleep, which is refused in its
+place, and everything before it is undone. Design intent; not yet implemented: that write and the
+boot CPU's wake on x86-64, [#1934](https://github.com/kottlerg/seraph/issues/1934).
 
 ---
 
@@ -23,9 +24,9 @@ implemented: the callers of the sleep entry,
 The online set (`cpu_online`, one bit per CPU) holds the CPUs that run the kernel and answer an
 interrupt. The boot CPU is in it from Phase 4. An application processor enters it at the end of its
 start and leaves it at the end of its stop, by its own hand, so the set never names a CPU that
-cannot answer. The boot CPU is never stopped. The kernel also counts the CPUs of the boot that are
-not in the set, so while none is stopped a reader (`is_online`) loads the count alone: placement
-asks at every wake.
+cannot answer. The boot CPU leaves it only around the entry to a sleep, when no other CPU is in it.
+The kernel also counts the CPUs of the boot that are not in the set, so while none is stopped a
+reader (`is_online`) loads the count alone: placement asks at every wake.
 
 `CPU_COUNT` stays the count of the CPUs the boot started, stopped ones included: it bounds every
 CPU index and sizes every per-CPU table. Code that waits for another CPU, or gives it work, asks
@@ -155,13 +156,70 @@ A source that is routed while the CPU is stopped goes to another CPU.
 
 ---
 
+## The Boot CPU's Wake
+
+The boot CPU is the last to stop and the first to start in a sleep. `SYS_SYSTEM_SLEEP`
+([syscalls.md](syscalls.md) § `SYS_SYSTEM_SLEEP` (85)) sets the stop request of the boot CPU, from
+whichever CPU its caller runs on, and the boot CPU makes the sleep from its idle loop, where an
+application processor would commit its stop (`system_sleep::attempt`):
+
+1. It stops each application processor (§ The stop), then its own timer and hardlockup detector.
+2. It takes every interrupt that is pending, then checks that no bound line owes an acknowledgement
+   and that no bound line is routed to another CPU
+   ([docs/power-management.md](../../../docs/power-management.md) § An event that arrives before the
+   sleep). Interrupts stay disabled from the check to the entry.
+3. It maps the startup page and writes its own start parameters to it, leaves the online set as in
+   step 4 of a stop, keeps the value of the monotonic clock, and enters the sleep. The firmware is
+   given the startup page as the place to resume at.
+
+Whatever refuses, each step before it is undone and the caller gets the error. An application
+processor that does not start again is fatal, as after any stop (§ Failure).
+
+**The caller** stays runnable and yields until the sleep has ended, so a sleep holds no object of
+the caller's process and the caller can be killed at any time. One sleep runs at a time. Its result
+waits for its caller, and until the caller has read it, or its thread is freed, every other call is
+refused with `InvalidState`. A caller that is kept from running therefore keeps every later sleep
+out: one whose address space is held (`SYS_ASPACE_HOLD`), or one that has exited while a capability
+keeps its Thread object. Either takes a capability over the caller, and costs a sleep and nothing
+else.
+
+**The wake** goes through the startup page to `kernel_entry_ap` on the boot CPU's idle stack, so
+nothing of the boot CPU's registers or stack is saved. Three steps are the wake's alone:
+`restore_first` continues the monotonic clock and brings the serial console up again,
+`restore_interrupts` brings the interrupt controllers up and programs every routed line again,
+masked, and `finish_wake` starts each application processor and gives the caller its result. The
+boot CPU signals the receivers of its own lines and message targets before it starts the others
+(§ Interrupts), each of which does the same for its own.
+
+What the boot CPU sets for itself in its boot phases, and `kernel_entry_ap` sets at its wake, is the
+same but for these:
+
+| The boot CPU at boot | At its wake | Difference |
+|---|---|---|
+| Phases 1 and 5 fill the static GDT and TSS (`gdt::load_boot_segments`, `gdt::init`), with the interrupt stacks of the kernel image | `gdt::init_ap`, which fills the per-CPU slab's entry | x86-64 only. `invalidate_all_iopbs` takes the boot CPU's TSS to be the static one, so the wake has to keep to it: part of [#1934](https://github.com/kottlerg/seraph/issues/1934) |
+| `verify_baseline` sets `CR0.WP` and checks the CPU's features; `enable_nx` sets `EFER.NXE` | The startup page sets both bits | x86-64 only. The features are the boot's |
+| `select_mitigations`, then `apply_mitigations_this_cpu` | `apply_mitigations_this_cpu` | The selection is kept |
+| The handoff stack, its floor and, with shadow stacks on, its shadow stack (`prepare_boot_cpu`) | The idle stack, its floor and its shadow stack (`prepare_ap`) | The boot CPU runs its idle thread at a sleep, so the stack's content is dead, as an application processor's is |
+| `percpu::init_bsp` stores the TSS pointer | `percpu::init_ap` clears the owner of the vector registers | The registers are lost |
+| `interrupts::init` and `init_bsp_local`: the CPU's trap entry, vector state, counter grants and own interrupt controller; then the machine's I/O APICs or APLIC domains, their storage and their probe | `interrupts::init_ap` for the CPU's own state, `restore_interrupts` for the machine's | The storage and the probe's result are kept |
+| `fpu::report_save_area` reads the vector register length (riscv64) or the save area's size (x86-64) | riscv64 checks the length against the boot's | The size is kept |
+| `timer::init` finds the rate of the clock and starts it at 0 | `timer::init_ap`, after `restore_first` continued the clock | The rate is kept |
+| Phase 5 checks the paging extensions, picks the idle wait, sizes the tag pool, seeds the entropy pool and samples its self-test; the topology records the core | Nothing | The results are kept (§ The restart) |
+
+The trap vector or IDT, the memory types (x86-64), the user state enables (riscv64), the performance
+counters, the system call entry (x86-64), the timer's arming, the hardlockup detector and the tagged
+TLB are set by the same function in both.
+
+---
+
 ## The test entry
 
 `SYS_SYSTEM_INFO(CpuStop)` stops or starts one application processor
 ([syscalls.md](syscalls.md) § `SYS_SYSTEM_INFO` (43)). Only a kernel built with debug assertions
 answers it, for a caller whose `SchedControl` capability covers every settable level, since the
 threads a stopped CPU queues wait whatever their level. It is the only path that leaves one CPU
-stopped while others run. ktest is its one user (`core/ktest/src/integration/cpu_stop_restart.rs`).
+stopped while threads run on others. ktest is its one user
+(`core/ktest/src/integration/cpu_stop_restart.rs`).
 
 ---
 

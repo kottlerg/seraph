@@ -64,9 +64,10 @@ pub struct Started
 /// `TOO_MANY_OPEN` when the driver's `CSpace` cannot take the request's
 /// caps ([`Driver::fund_headroom`]); memmgr's refusal of the page as
 /// [`charged::request_page`] maps it; the liveness Notification's refusal;
-/// the session pool's ([`refusal_code`]); `IO_ERROR` when the session cap
-/// cannot be minted, the session then ended. Nothing of a refused session is
-/// kept and `handle` is deleted.
+/// `OUT_OF_MEMORY` when the reaper's queue has no room for the end of its
+/// liveness cap; the session pool's ([`refusal_code`]); `IO_ERROR` when the
+/// session cap cannot be minted, the session then ended. Nothing of a refused
+/// session is kept and `handle` is deleted.
 pub fn start_session<I: PageSource>(
     handle: u64,
     service: u64,
@@ -318,7 +319,8 @@ pub const fn refusal_code(refusal: SessionRefusal) -> u64
 /// The `fs_errors` code to answer, nothing then held: `fill`'s own;
 /// `INVALID_BADGE` for an open that is not live; `TOO_MANY_OPEN` when the open
 /// holds [`crate::lent::PAGES_PER_OPEN`] pages or the driver's `CSpace` or
-/// page window is full; and memmgr's refusal of a page as
+/// page window is full; `OUT_OF_MEMORY` when the reaper's queue has no room for
+/// the page's end; and memmgr's refusal of a page as
 /// [`charged::request_page`] maps it.
 pub fn lend_page<I: PageSource>(
     open: OpenRef,

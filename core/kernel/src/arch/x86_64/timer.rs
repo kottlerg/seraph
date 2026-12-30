@@ -795,10 +795,6 @@ pub fn clock_now() -> u64
 /// The wake calls it on the boot CPU before anything reads the clock, with
 /// interrupts off and before it starts another CPU.
 #[cfg(not(test))]
-#[expect(
-    dead_code,
-    reason = "the resume path of a system sleep, its one caller, does not exist yet (#1934)"
-)]
 pub fn continue_clock(held: u64)
 {
     CLOCK.set(held, read_tsc());

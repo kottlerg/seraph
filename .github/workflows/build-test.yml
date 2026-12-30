@@ -464,6 +464,8 @@ jobs:
         # booted the ktest cells), but for the x86_64 release ktest cell's:
         # its worst there was 141.0 s, and it keeps the higher worst of the
         # 174 build-test runs from 2026-11-17 22:44 to 2026-11-18 15:28 UTC.
+        # The riscv64 ktest cells' worsts leave out the 10 s that two sleeps
+        # add (integration::system_sleep_wakes), which their budgets hold.
         run: |
           case "${{ matrix.arch }}-${{ matrix.profile }}-${{ matrix.tester }}" in
             riscv64-debug-svctest)    budget=1980 ;;  # worst pass 646.0 s
@@ -560,6 +562,12 @@ jobs:
           # kernel took it.
           if [ "${{ matrix.arch }}-${{ matrix.profile }}-${{ matrix.tester }}" = riscv64-debug-ktest ]; then
             checks+=(--idle-wait on --require 'idle: wait wrs\.nto')
+          fi
+          # The riscv64 ktest boots sleep and wake
+          # (integration::system_sleep_wakes), which takes a machine that offers
+          # the sleep; without one the tests that sleep skip.
+          if [ "${{ matrix.arch }}-${{ matrix.tester }}" = riscv64-ktest ]; then
+            checks+=(--suspend)
           fi
           budgeted xtask run \
             --arch ${{ matrix.arch }} \

@@ -14,14 +14,17 @@
 //! runs the start-up sequence of `services/acpid/README.md` on an
 //! evaluation thread, and pushes each PCI host bridge's `_OSC` grant,
 //! windows and interrupt routes to devmgr. On x86-64 it then arms the
-//! fixed power button and the GPEs on the SCI devmgr serves. The same thread
-//! then runs every evaluation the service needs, while two receiver threads
-//! serve pwrmgr's requests (`ipc::acpid_labels`) on acpid's service
-//! endpoint and an event thread takes the SCI (`server`).
+//! fixed power button and the GPEs on the SCI devmgr serves, and on both
+//! architectures it takes the lines of the Generic Event Devices
+//! (`event_lines`). The same thread then runs every evaluation the service
+//! needs, while two receiver threads serve pwrmgr's requests
+//! (`ipc::acpid_labels`) on acpid's service endpoint, an event thread takes
+//! the SCI (`server`), and another the event devices' lines.
 
 mod arch;
 mod caps;
 mod devmgr;
+mod event_lines;
 mod platform;
 mod server;
 mod startup;

@@ -269,6 +269,12 @@ service executes as built, since procmgr verified it.
   `acpid_request` (`services/devmgr/firmware/src/acpid_request.rs`), each held to its layout under
   the parser rule, and the words of the other requests devmgr answers without its control thread by
   `worker_request` (`services/devmgr/firmware/src/worker_request.rs`), held to theirs the same way.
+- devmgr gives acpid an interrupt line only as its own reading of the firmware's tables describes
+  it: the SCI by the FADT, and an interrupt that the `_CRS` of a Generic Event Device names in the
+  DSDT or an SSDT, with that reading's trigger and polarity. What acpid asks for selects from that
+  list and adds nothing to it, so neither a compromised acpid nor the AML it runs gets another
+  device's line (`EventLines::resolve` in `services/devmgr/firmware/src/event_lines.rs`;
+  [services/acpid/docs/devmgr.md](../services/acpid/docs/devmgr.md) § Event lines).
 - logd checks every request on the master log endpoint against `log_labels::TABLE`
   (`services/logd/src/main.rs`) and every request on a session's log endpoint against
   `log_labels::SESSION_TABLE` (`services/logd/src/sessions.rs`), through the same gate before any
@@ -691,7 +697,11 @@ service executes as built, since procmgr verified it.
   `shared/cap-reaper/src/reaper.rs`), what was derived from a capability sessiond gave a session,
   ended likewise past one call (`services/sessiond/src/ends.rs`), the copies a session's reader
   derived from its log subscription's token, which logd revokes on such a thread too, one step of
-  each ended subscription in turn (`revoke_ended_readers` in `services/logd/src/main.rs`), a
+  each ended subscription in turn (`revoke_ended_readers` in `services/logd/src/main.rs`), what a
+  client of a filesystem driver or of the view service derived from a page it was lent, a liveness
+  capability, a socket's or a FIFO's capability or a job badge, of which one request or sweep ends
+  at most `FIRST_CALLS` with one call each and leaves the rest to such a thread
+  (`services/fs/session/src/ends.rs`), a
   device's DMA mappings in devmgr (`MAX_MAPPINGS_PER_DEVICE` in
   `services/devmgr/firmware/src/dma.rs`),
   the requests that hold one of devmgr's registry workers
@@ -936,6 +946,13 @@ service executes as built, since procmgr verified it.
   had below it, each of which it paid for, and its own derives shorten the tree as theirs do
   ([capability-internals.md](../core/kernel/docs/capability-internals.md#unfinished-revokes)
   § Unfinished Revokes).
+- A compromised acpid can hold masked each interrupt line devmgr gives it, by not acknowledging it.
+  A device the firmware put on the same line then signals no interrupt, and while the line owes its
+  acknowledgement the kernel refuses every system sleep (§ System Sleep).
+- The firmware's AML can power the machine off: a `Notify` of a control-method power button with the
+  value 0x80, by any method acpid runs, is a press, whether or not a person made one. Firmware is
+  trusted (§ Scope), so this counts as its fault and no attack, but a method that notifies without a
+  look at its device ends the run at the first signal of its line.
 - A server that receives through a Receive capability a client sent it pays, when it deletes the
   capability, for the end of every receive waiting on that endpoint, the client's included ([IPC
   Design § Endpoints](ipc-design.md#endpoints)). A server that receives on an endpoint it was sent,
@@ -1834,12 +1851,11 @@ configuration role ([signing.md](signing.md)).
 
 ## System Sleep
 
-Implementation status: in part. No path suspends the system today. The kernel's entry exists with
-its checks, and refuses with `NotSupported` where the machine would go to sleep, since no resume
-path exists (`core/kernel/src/syscall/sleep.rs`). [power-management.md](power-management.md) is
-authoritative for this boundary; this section summarizes what it defends. The work left is Issues
-[#1933](https://github.com/kottlerg/seraph/issues/1933) and
-[#1934](https://github.com/kottlerg/seraph/issues/1934) (the resume paths),
+Implementation status: in part. No service asks for a sleep today. The kernel's entry is complete on
+riscv64. On x86-64 it refuses with `NotSupported` where the machine would go to sleep, since no
+resume path exists (`core/kernel/src/system_sleep.rs`). [power-management.md](power-management.md)
+is authoritative for this boundary; this section summarizes what it defends. The work left is Issues
+[#1934](https://github.com/kottlerg/seraph/issues/1934) (the resume path of x86-64),
 [#1938](https://github.com/kottlerg/seraph/issues/1938) (the `block` driver, the one driver devmgr
 keeps that does not suspend yet) and
 [#1941](https://github.com/kottlerg/seraph/issues/1941) (the request).
@@ -1864,8 +1880,10 @@ that outlives it.
   whole run ([cpu-stop.md](../core/kernel/docs/cpu-stop.md) § The restart). The kernel also drops
   the handover's sleep record when the FACS lies in memory or an aperture it mints a boot capability
   over, the RSDP's page and the device tree among them (`SleepRegisters::check`,
-  `platform::init_sleep`). Planned: the write of the resume address
-  ([power-management.md](power-management.md) § The Sleep Entry).
+  `platform::init_sleep`). In place on riscv64, planned on x86-64: the kernel gives the firmware the
+  startup page as the resume address ([power-management.md](power-management.md) § The Sleep Entry).
+  The page is mapped, writable and executable, only from just before the entry to the wake or the
+  refusal, while no other CPU runs.
 - A sleep needs a capability. In place: the kernel refuses a caller without one before it reads the
   state of any interrupt line. On x86-64 it is the capability over the sleep control register, which
   acpid and pwrmgr hold and which already lets its holder power the machine off; devmgr keeps the
@@ -1876,7 +1894,9 @@ that outlives it.
   takes the drivers and the devices down on a badge right of their own, `SLEEP_AUTHORITY`, on a name
   svcmgr gives to no caller and that no product recipe seeds. Planned: devmgr keeps the `Suspend`
   right, pwrmgr holds a derivation, and a client asks pwrmgr, under a badge right of its own. What a
-  misuse costs is availability until something wakes the machine.
+  misuse costs is availability until something wakes the machine. The authority is judged at the
+  call and not held through the sleep, so a revoke that returns while a sleep is under way does not
+  cancel it: the machine still sleeps once.
 - Bus mastering is off on every function and bridge from before the sleep until the IOMMU translates
   again, or until devmgr has failed closed and withdrawn every confined device. In place in devmgr's
   device phase, which no sleep uses yet. A RISC-V IOMMU's own function and the bridges above it are
@@ -1888,8 +1908,14 @@ that outlives it.
   ([power-management.md](power-management.md) § DMA until the IOMMU is back).
 - A wake event that arrives as the machine goes to sleep refuses the entry, and the kernel checks
   for one last. In place: every wired line goes to the boot CPU, and the check
-  (`irq::lines_admit_sleep`). Planned: the stop of the other CPUs before it, by the stop that
-  exists ([power-management.md](power-management.md) § An event that arrives before the sleep).
+  (`irq::lines_admit_sleep`) follows the stop of every other CPU, with interrupts disabled from it
+  to the entry ([power-management.md](power-management.md) § An event that arrives before the
+  sleep).
+- One sleep runs at a time, and a caller whose Thread object is freed in one keeps no later one out.
+  In place (`system_sleep::Operation`). Two callers do keep later ones out: one whose address space
+  is held, until it runs or its Thread object is freed, and one that has exited, killed included,
+  while a capability keeps its Thread object. Accepted: the first takes a capability over that space
+  and the second one that names the thread, and the cost is a sleep that does not happen.
 
 **Fuzz targets and proof harnesses.** None.
 

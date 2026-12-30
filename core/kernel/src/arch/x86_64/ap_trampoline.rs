@@ -571,44 +571,37 @@ pub unsafe fn setup_ap_params(
     }
 }
 
-/// Start one AP: carve its IST stacks from the per-CPU slab, write params, send INIT+SIPI.
-///
-/// Returns `true` whenever it returns — SIPI delivery success is detected via
-/// `cpu_online::is_online` after this call. Halts the boot through `fatal`, before any
-/// SIPI, when the kernel root page table lies above 4 GiB
+/// Write CPU `cpu_idx`'s start parameters, its IST stacks from the per-CPU slab among
+/// them. Halts through `fatal` when the kernel root page table lies above 4 GiB
 /// (`kernel_root_table_pa()` does not fit the PM32 stub's 32-bit
 /// `mov cr3, eax`), which a bootloader honouring `BootInfo.kernel_physical_base`
 /// never produces.
 ///
 /// # Parameters
 /// - `trampoline_pa`: physical address of the trampoline page (from `BootInfo`).
-/// - `cpu_idx`: logical CPU index for this AP (≥ 1; index 0 is the BSP).
-/// - `apic_id`: local APIC ID of the target AP.
+/// - `cpu_idx`: logical CPU index: an AP's, or 0 for the boot CPU's wake from a
+///   sleep.
 /// - `entry_fn`: virtual address of `kernel_entry_ap`.
-/// - `stack_top`: kernel idle-thread stack top for this AP.
+/// - `stack_top`: kernel idle-thread stack top for this CPU.
 ///
 /// # Safety
 /// - [`setup_trampoline`] must have been called.
 /// - Phase 3–8 must be active (direct map, IDT, scheduler state).
 /// - `cpu_idx` must be `< CPU_COUNT` (the IST slab's size; asserted in debug).
+/// - The previously started AP must have come online, since it read its parameters
+///   from the same block.
 #[cfg(not(test))]
-pub unsafe fn start_ap(
-    trampoline_pa: u64,
-    cpu_idx: u32,
-    apic_id: u32,
-    entry_fn: u64,
-    stack_top: u64,
-) -> bool
+pub unsafe fn prepare_start(trampoline_pa: u64, cpu_idx: u32, entry_fn: u64, stack_top: u64)
 {
     let cpu_count = crate::sched::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed);
     debug_assert!(cpu_idx < cpu_count);
 
-    // Carve this AP's IST stacks out of the dynamic per-CPU slab.
-    // The slab slot for this CPU is exclusively owned by this AP for the kernel's lifetime.
+    // This CPU's IST stacks: its slot of the dynamic per-CPU slab, which it alone
+    // owns for the kernel's lifetime.
     let ist_slab_base = AP_IST_STACKS_PTR.load(core::sync::atomic::Ordering::Acquire);
     debug_assert!(
         !ist_slab_base.is_null(),
-        "start_ap: AP_IST_STACKS_PTR not initialised"
+        "prepare_start: AP_IST_STACKS_PTR not initialised"
     );
     // SAFETY: cpu_idx < CPU_COUNT (caller's contract; debug-asserted above); the IST
     // slab covers cpu_count entries.
@@ -639,9 +632,19 @@ pub unsafe fn start_ap(
             ist2_top,
         );
     }
-    // SAFETY: this function's contract (Phase 3-8 active, setup_trampoline
-    // called) covers interrupts::start_ap's, and setup_ap_params above wrote
-    // this AP's parameters.
+}
+
+/// Start the AP with local APIC ID `apic_id` by INIT and SIPI, with the parameters
+/// [`prepare_start`] wrote. Returns `true` whenever it returns — SIPI delivery
+/// success is detected via `cpu_online::is_online` after this call.
+///
+/// # Safety
+/// [`prepare_start`] must have written this AP's parameters into the page at
+/// `trampoline_pa`, which is mapped at its physical address.
+#[cfg(not(test))]
+pub unsafe fn start_ap(trampoline_pa: u64, apic_id: u32) -> bool
+{
+    // SAFETY: this function's contract covers interrupts::start_ap's.
     unsafe {
         super::interrupts::start_ap(apic_id, trampoline_pa);
     }
@@ -679,13 +682,11 @@ pub fn firmware_start_status(_apic_id: u32) -> Option<Result<u64, i64>>
 
 /// No-op test stub.
 #[cfg(test)]
-pub unsafe fn start_ap(
-    _trampoline_pa: u64,
-    _cpu_idx: u32,
-    _apic_id: u32,
-    _entry_fn: u64,
-    _stack_top: u64,
-) -> bool
+pub unsafe fn prepare_start(_trampoline_pa: u64, _cpu_idx: u32, _entry_fn: u64, _stack_top: u64) {}
+
+/// No-op test stub.
+#[cfg(test)]
+pub unsafe fn start_ap(_trampoline_pa: u64, _apic_id: u32) -> bool
 {
     false
 }

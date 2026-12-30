@@ -16,9 +16,9 @@
 #     carries REGISTRY_QUERY_AUTHORITY and SHUTDOWN_DEVICE_AUTHORITY; on
 #     RISC-V pwrmgr acquires its SbiControl through QUERY_SHUTDOWN_DEVICE.
 #     pwrmgr is the only recipe seeding it.
-#   * acpid.power — the SEND on acpid's endpoint carrying POWER_AUTHORITY; on
-#     x86-64 pwrmgr powers off and resets through acpid's SLEEP(5) and RESET,
-#     and waits in its WAIT_EVENT for the power button
+#   * acpid.power — the SEND on acpid's endpoint carrying POWER_AUTHORITY;
+#     pwrmgr waits in acpid's WAIT_EVENT for the power button, and on x86-64
+#     powers off and resets through its SLEEP(5) and RESET
 #     (services/acpid/README.md § Power requests). svcmgr launches acpid
 #     before pwrmgr because of this seed.
 #   * logd.flush — the LOG_FLUSH_AUTHORITY-tokened SEND on the master log
@@ -38,8 +38,7 @@
 #     § Reconciliation). An image
 #     without sessiond leaves the slot absent, and pwrmgr skips the step.
 #     No other recipe but svctest's seeds it.
-# Each architecture deletes the one of devmgr.shutdown and acpid.power it does
-# not use. devmgr is the hardware
+# x86-64 uses no devmgr.shutdown and deletes it. devmgr is the hardware
 # authority and acpid holds the ACPI registers; on x86-64 pwrmgr also holds a
 # derivation from acpid's QUERY_SLEEP of its capability over PM1a_CNT, or
 # over SLEEP_CONTROL_REG on a hardware-reduced platform, for its core-death

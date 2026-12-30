@@ -112,8 +112,9 @@ itself when it starts:
   can wake the machine is devmgr's to add, from the record's mark
   ([docs/power-management.md](../../../docs/power-management.md#wake-sources) § Wake Sources).
 * **`RESUME`** turns the alarm off, clears what the clock holds, and logs whether the alarm had
-  passed and the line had delivered an interrupt. The time needs nothing: the clock's battery keeps
-  it.
+  passed and the line's notification was signalled, which after a wake it always is
+  (the alarm's item in [`driver_power`](../power/README.md)). The time needs nothing: the clock's
+  battery keeps it.
 
 A line that cannot be acknowledged refuses the sleep. A sleep that asked for a timed wake and got
 no alarm is refused by the one who asked, not by the driver.

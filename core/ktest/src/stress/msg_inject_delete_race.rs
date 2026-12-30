@@ -169,7 +169,7 @@ fn aperture_of(ctx: &TestContext, address: u64) -> Option<(u64, u64, u64)>
 /// The aperture mapped at [`FILE_VA`]: its base, its page count, and the copy
 /// of its capability that maps it.
 #[derive(Clone, Copy)]
-struct Mapped
+pub(crate) struct Mapped
 {
     base: u64,
     pages: u64,
@@ -178,7 +178,7 @@ struct Mapped
 
 /// Map the aperture containing `address` at [`FILE_VA`], replacing `current`
 /// unless it already contains it; returns the VA of `address`.
-fn map_file(
+pub(crate) fn map_file(
     ctx: &TestContext,
     current: &mut Option<Mapped>,
     address: u64,
@@ -222,7 +222,7 @@ fn map_file(
 }
 
 /// Unmap and drop the aperture `current` names, if any.
-fn unmap_file(ctx: &TestContext, current: &mut Option<Mapped>)
+pub(crate) fn unmap_file(ctx: &TestContext, current: &mut Option<Mapped>)
 {
     if let Some(m) = current.take()
     {
@@ -234,7 +234,7 @@ fn unmap_file(ctx: &TestContext, current: &mut Option<Mapped>)
 }
 
 /// Write `identity` to the `seteipnum` register at `va`.
-fn inject(va: u64, identity: u32)
+pub(crate) fn inject(va: u64, identity: u32)
 {
     // SAFETY: `va` lies in the IMSIC aperture mapped at `FILE_VA` and is the
     // 32-bit-aligned `seteipnum_le` register at the start of a file; the

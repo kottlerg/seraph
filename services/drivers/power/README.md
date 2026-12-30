@@ -27,8 +27,11 @@ use it: [`virtio/blk`](../virtio/blk/README.md), [`cmos`](../cmos/README.md),
   (`AlarmClock`) and its interrupt line (`Line`; `WakeLine` on Seraph). `SUSPEND` turns the clock's
   interrupts off, acknowledges the line, and sets the alarm last, so an alarm that passes from then
   on leaves the line owing an acknowledgement, on which the kernel refuses the sleep. `RESUME`
-  turns the alarm off and logs whether it had passed and an interrupt had come. A clock without a
-  line suspends without an alarm.
+  turns the alarm off and logs whether it had passed and whether the line's notification was
+  signalled. The signal shows an interrupt of the line only when the sleep ended before the kernel
+  stopped a CPU for it: a CPU that starts again signals its receivers whatever their devices did
+  ([docs/device-management.md](../../../docs/device-management.md) § Interrupt Delivery), so after a
+  wake it is always there. A clock without a line suspends without an alarm.
 - **`Refuses`.** The hooks of a driver that cannot suspend its device: every `SUSPEND` is refused,
   which aborts the sleep, and the device serves on.
 

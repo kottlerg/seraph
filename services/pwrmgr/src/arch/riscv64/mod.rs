@@ -10,11 +10,11 @@
 //! [`devmgr_labels::QUERY_SHUTDOWN_DEVICE`], then forwards an SBI
 //! `system_reset` call through the kernel to M-mode firmware. The
 //! `SbiControl` cap gates kernel-side acceptance; pwrmgr's cap-gating
-//! gates the userspace IPC. acpid serves no power request on RISC-V and
-//! the platform has no ACPI power button, so the `acpid.power` seed is
-//! deleted.
+//! gates the userspace IPC. acpid serves no power request on RISC-V; its
+//! `acpid.power` seed is for the power button alone
+//! ([`crate::power_button`]).
 
-use crate::caps::{Bootstrap, drop_unused};
+use crate::caps::Bootstrap;
 use ipc::{IpcMessage, devmgr_errors, devmgr_labels, reply};
 
 const SBI_EXT_SRST: u64 = 0x5352_5354; // "SRST" in ASCII.
@@ -50,7 +50,6 @@ pub struct Actuator
 /// the reply gate then deletes what it delivered.
 pub fn resolve(bootstrap: &Bootstrap, ipc_buf: *mut u64) -> Option<Actuator>
 {
-    drop_unused(bootstrap.acpid_power);
     let registry = bootstrap.devmgr_shutdown;
     if registry == 0
     {
@@ -80,10 +79,6 @@ pub fn resolve(bootstrap: &Bootstrap, ipc_buf: *mut u64) -> Option<Actuator>
         }
     }
 }
-
-/// A no-op: QEMU `virt`'s ACPI is hardware-reduced, with no fixed power
-/// button for acpid to report.
-pub const fn watch_events(_act: Actuator) {}
 
 /// The core-death power-off: the same `SbiControl` derivation, which the
 /// SRST call needs alone.

@@ -306,11 +306,11 @@ device and the system's policy give it, whoever signed it:
   from `/system/services/fs/fatfs` for every later mount. The one exception is a restart of the
   IOMMU driver, which devmgr starts from the copy of the driver's image it keeps for the boot
   ([boot-media.md](boot-media.md) § Bootstrap-Only Boot Copies).
-- **Withdrawal.** devmgr shares a wired line only among PCI functions; it carves the line of
-  any other record exclusive, as it carves the console UART's. Whatever reset a declaration
-  names, withdrawing the driver of a PCI function disables the function's wired interrupt
-  (§ Binding). A reset of none therefore cannot leave a shared line asserting for the other
-  drivers on it.
+- **Withdrawal.** devmgr shares a wired line only among PCI functions and acpid, which takes the
+  SCI and the lines of ACPI event devices; it carves the line of any other record exclusive, as
+  it carves the console UART's. Whatever reset a declaration names, withdrawing the driver of a
+  PCI function disables the function's wired interrupt (§ Binding). A reset of none therefore
+  cannot leave a shared line asserting for the others on it.
 - **Class.** Declaring a class decides which of that class's consumers talk to the driver; it
   grants no access, since the class's policy is configuration (§ Device Classes). Consumers
   treat a driver's data as untrusted. The `block` class also has the driver created inside

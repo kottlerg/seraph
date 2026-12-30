@@ -572,7 +572,17 @@ fn init_view(
     };
     let [scratch, jobs] = init.charges;
     let window = tmpfs::session_window_pages(jobs)?;
-    let tmpfs = tmpfs::Tmpfs::start(endpoints.tmpfs, init.charges, owner_storage, window)?;
+
+    let ends = fs_session::ends::start("viewd-reaper").map_err(|e| {
+        std::os::seraph::log!(error: "the reaper thread was not started: {e}");
+        viewd_errors::OUT_OF_MEMORY
+    })?;
+    let tmpfs = tmpfs::Tmpfs::start(
+        endpoints.tmpfs,
+        init.charges,
+        owner_storage,
+        (window, ends.clone()),
+    )?;
     let owner = if owner_storage == tmpfs::pages::OwnerStorage::InMemory
     {
         // The owner storage's root: every right a node of it can carry, as
@@ -612,7 +622,7 @@ fn init_view(
             identifier: app.identifier.clone(),
         })
         .collect();
-    let apps = apps::Apps::start(endpoints.apps, scratch, window, places)?;
+    let apps = apps::Apps::start(endpoints.apps, scratch, (window, ends.clone()), places)?;
     start_donation_end(tmpfs, apps);
     let rules = viewd_compose::rules::SessionRules {
         image: init.grants.as_ref().and_then(sets::read_grants),
@@ -633,6 +643,7 @@ fn init_view(
             core::mem::take(&mut pending.spaces),
             init.flags & vl::VIEW_SERVER != 0,
         ),
+        ends,
     );
     Ok((Box::leak(Box::new(viewd)), answer.reply(root)))
 }

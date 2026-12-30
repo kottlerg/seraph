@@ -8,16 +8,16 @@
 //! where the platform has a legacy mode, run the module-level code and the
 //! initialization walk, then evaluate each PCI host bridge's `_PRT`, `_OSC`
 //! and `_CRS`, and the `_PRT` of each PCI-to-PCI bridge below them that has
-//! one, and push the results to devmgr. The event blocks and the SCI
-//! are acquired at the start, and a start that devmgr does not report as a
-//! restart clears the events there, before anything else can fail and
-//! restart acpid. Every failure is logged and the
+//! one, push the results to devmgr, and take the lines of the Generic Event
+//! Devices. The event blocks and the SCI are acquired at the start, and a start
+//! that devmgr does not report as a restart clears the events there, before
+//! anything else can fail and restart acpid. Every failure is logged and the
 //! sequence goes on with what it has; the thread then arms the events and
 //! serves (`crate::server`).
 
 use acpid::bridge::{self, Bridge, Osc, PciBridge};
 use acpid::hotplug::{self, HotplugSlots};
-use acpid::{Failure, Why, walk};
+use acpid::{Failure, Why, event_device, walk};
 use aml::namespace::NodeId;
 use aml::{Data, Evaluator, Namespace};
 use ipc::{devmgr_errors, devmgr_labels};
@@ -26,6 +26,7 @@ use std::sync::mpsc::Sender;
 
 use crate::arch;
 use crate::devmgr::{CallError, Devmgr, TableView};
+use crate::event_lines::EventLines;
 use crate::platform::Platform;
 use crate::server;
 
@@ -55,22 +56,26 @@ pub fn run(
     let mut platform = Platform::new(devmgr, aspace, thread);
     let mut ns = load(devmgr, aspace);
     let mut hotplug_slots = HotplugSlots::default();
+    let mut event_lines = EventLines::default();
     // Whether or not the DSDT loaded: the fixed power button the events arm
     // raises the SCI only in ACPI mode, and the switch needs no AML.
     arch::current::enable_acpi(devmgr, thread, &power);
     if let Some((ns, tables)) = &mut ns
     {
-        hotplug_slots = start(ns, *tables, devmgr, &mut platform);
+        (hotplug_slots, event_lines) = start(ns, *tables, devmgr, &mut platform);
     }
     server::serve(
         service,
         ns.as_mut().map(|(ns, _)| ns),
         &mut platform,
         &power,
-        events,
-        server::HotplugSource {
-            devmgr: hotplug_devmgr,
-            slots: hotplug_slots,
+        server::Sources {
+            events,
+            event_lines,
+            hotplug: server::HotplugSource {
+                devmgr: hotplug_devmgr,
+                slots: hotplug_slots,
+            },
         },
         ended,
     );
@@ -96,15 +101,16 @@ fn fixed_power_button(devmgr: &Devmgr, aspace: u64) -> bool
 /// code, the initialization walk, and each PCI host bridge's results and
 /// each PCI-to-PCI bridge's `_PRT`, pushed to devmgr. Returns the hotplug
 /// slots acpid serves, behind the ports of the host bridges found
-/// ([`HotplugSlots`]).
+/// ([`HotplugSlots`]), and the event devices' lines it took, with `platform`
+/// watching the control-method power buttons.
 fn start(
     ns: &mut Namespace,
     tables: usize,
     devmgr: &Devmgr,
     platform: &mut Platform<'_>,
-) -> HotplugSlots
+) -> (HotplugSlots, EventLines)
 {
-    let (walk, bridges, below) = {
+    let (walk, bridges, below, sources) = {
         let mut ev = Evaluator::new(ns, platform);
         let module = ev.run_module_code();
         if module.faults > 0
@@ -122,7 +128,9 @@ fn start(
         log_failures(&ev, &failures);
         let (below, failures) = bridge::pci_bridges(&mut ev, &bridges, &walk.present);
         log_failures(&ev, &failures);
-        (walk, bridges, below)
+        let (sources, failures) = event_device::sources(&mut ev, &walk.present);
+        log_failures(&ev, &failures);
+        (walk, bridges, below, sources)
     };
     let below = addresses(ns, platform, below);
     let mut ev = Evaluator::new(ns, platform);
@@ -179,14 +187,19 @@ fn start(
             devmgr_labels::PRT_ROUTES,
         );
     }
+    let event_lines = EventLines::take(devmgr, ns, &sources);
     std::os::seraph::log!(
-        "ready: tables={tables} devices={} ini_run={} host_bridges={} prt_bridges={}",
+        "ready: tables={tables} devices={} ini_run={} host_bridges={} prt_bridges={} \
+         event_lines={} buttons={}",
         walk.present.len(),
         walk.initialized,
         bridges.len(),
-        below.len()
+        below.len(),
+        event_lines.count(),
+        sources.buttons.len()
     );
-    HotplugSlots::new(bridges)
+    platform.watch_buttons(sources.buttons);
+    (HotplugSlots::new(bridges), event_lines)
 }
 
 /// Each of the PCI-to-PCI bridges `below` with its address, as

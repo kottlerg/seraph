@@ -26,6 +26,7 @@ use crate::acpid::{
     Address, ConfigOp, Osc, PRT_DEVICES, PrtMode, PrtTable, Space, Window, prt_from_words,
     windows_from_words,
 };
+use crate::event_lines::Interrupt;
 use firmware_tables::fadt::SleepRegister;
 
 /// A hotplug event acpid posts for a slot the firmware drives.
@@ -89,6 +90,8 @@ pub enum Request
     },
     /// `QUERY_ACPI_RESOURCES` of `ACPI_SCI`.
     Sci,
+    /// `QUERY_ACPI_RESOURCES` of `ACPI_EVENT_LINE`.
+    EventLine(Interrupt),
     /// `QUERY_ACPI_RESOURCES` of `ACPI_SLEEP_CONTROL` or
     /// `ACPI_SLEEP_STATUS`.
     Sleep(SleepRegister),
@@ -283,17 +286,21 @@ fn host_bridge_request(words: &[u64]) -> Option<Request>
 /// registry worker answers ([`crate::worker_request::fixed_block`]) or none.
 fn resources_request(words: &[u64]) -> Option<Request>
 {
-    let &[which] = words
-    else
+    match *words
     {
-        return None;
-    };
-    match which
-    {
-        labels::ACPI_SCI => Some(Request::Sci),
-        labels::ACPI_RESET => Some(Request::Reset),
-        labels::ACPI_SLEEP_CONTROL => Some(Request::Sleep(SleepRegister::Control)),
-        labels::ACPI_SLEEP_STATUS => Some(Request::Sleep(SleepRegister::Status)),
+        [labels::ACPI_SCI] => Some(Request::Sci),
+        [labels::ACPI_RESET] => Some(Request::Reset),
+        [labels::ACPI_SLEEP_CONTROL] => Some(Request::Sleep(SleepRegister::Control)),
+        [labels::ACPI_SLEEP_STATUS] => Some(Request::Sleep(SleepRegister::Status)),
+        [labels::ACPI_EVENT_LINE, number, descriptor] => Some(Request::EventLine(Interrupt {
+            number: u32::try_from(number).ok()?,
+            isa: match descriptor
+            {
+                labels::ACPI_EVENT_LINE_GSI => false,
+                labels::ACPI_EVENT_LINE_ISA => true,
+                _ => return None,
+            },
+        })),
         _ => None,
     }
 }
@@ -363,7 +370,7 @@ mod tests
                 decode(op, &words).ok()
             })
             .collect();
-        let kinds: [Kind; 10] = [
+        let kinds: [Kind; 12] = [
             ("a region", |r| matches!(r, Request::Region { .. })),
             ("an access", |r| matches!(r, Request::Config { .. })),
             ("an _OSC", |r| matches!(r, Request::Osc { .. })),
@@ -386,6 +393,14 @@ mod tests
             ("a bridge", |r| matches!(r, Request::HostBridge { .. })),
             ("the SCI", |r| matches!(r, Request::Sci)),
             ("a sleep register", |r| matches!(r, Request::Sleep(_))),
+            (
+                "an event device's GSI",
+                |r| matches!(r, Request::EventLine(i) if !i.isa),
+            ),
+            (
+                "an event device's ISA IRQ",
+                |r| matches!(r, Request::EventLine(i) if i.isa),
+            ),
             ("an event", |r| matches!(r, Request::Hotplug { .. })),
         ];
         for (what, kind) in kinds
@@ -402,7 +417,7 @@ mod tests
     {
         let mut prt = [0; labels::PRT_TABLE_WORDS];
         prt[3] = labels::PRT_ROOT_BUS;
-        let whole: [(RegistryOp, &[u64]); 8] = [
+        let whole: [(RegistryOp, &[u64]); 9] = [
             (RegistryOp::RegionGrant, &[0; 3]),
             (RegistryOp::PciConfig, &[0; 5]),
             (RegistryOp::OscResult, &[0; 6]),
@@ -410,6 +425,10 @@ mod tests
             (RegistryOp::PrtTable, &prt),
             (RegistryOp::HostBridge, &[0; 1]),
             (RegistryOp::AcpiResources, &[labels::ACPI_SCI]),
+            (
+                RegistryOp::AcpiResources,
+                &[labels::ACPI_EVENT_LINE, 35, labels::ACPI_EVENT_LINE_GSI],
+            ),
             (RegistryOp::Hotplug, &[0; 2]),
         ];
         for (op, words) in whole
@@ -436,7 +455,7 @@ mod tests
         let past = labels::MAX_BRIDGE_WINDOWS as u64 + 1;
         let mut windows = [0; 3 + 3 * (labels::MAX_BRIDGE_WINDOWS + 1)];
         windows[2] = past;
-        let refused: [(RegistryOp, &[u64]); 13] = [
+        let refused: [(RegistryOp, &[u64]); 16] = [
             (RegistryOp::RegionGrant, &[2, 0, 1]),
             (RegistryOp::PciConfig, &[2, 0, 0, 1, 0]),
             (RegistryOp::PciConfig, &[0, wide, 0, 1, 0]),
@@ -448,6 +467,12 @@ mod tests
             (RegistryOp::BridgeWindows, &windows),
             (RegistryOp::PrtTable, &[2; labels::PRT_TABLE_WORDS]),
             (RegistryOp::AcpiResources, &[labels::ACPI_PM1A_EVT]),
+            (
+                RegistryOp::AcpiResources,
+                &[labels::ACPI_EVENT_LINE, wide, 0],
+            ),
+            (RegistryOp::AcpiResources, &[labels::ACPI_EVENT_LINE, 35, 2]),
+            (RegistryOp::AcpiResources, &[labels::ACPI_SCI, 35, 0]),
             (RegistryOp::Hotplug, &[2, 0]),
             (RegistryOp::Hotplug, &[0, wide]),
         ];

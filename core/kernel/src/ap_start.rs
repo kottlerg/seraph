@@ -4,15 +4,16 @@
 // core/kernel/src/ap_start.rs
 
 //! Starting an application processor: at boot (core/kernel/docs/initialization.md
-//! § Phase 8) and again after a stop (`cpu_stop`).
+//! § Phase 8) and again after a stop (`cpu_stop`), and the start of the boot CPU at
+//! the wake from a sleep (`system_sleep`), which the firmware makes.
 //!
 //! Every start runs the startup page, which the bootloader allocated and the
 //! kernel keeps: no capability covers it. The page holds its code and
 //! data at the physical address the processor starts at, so it is mapped at
 //! that address, writable and executable, only while a start is under way: from
-//! Phase 3 until every AP is online, and during each [`restart`]. One start runs
-//! at a time, since every AP reads its parameters from the same block of the
-//! page.
+//! Phase 3 until every AP is online, during each [`restart`], and from just before a
+//! sleep to its wake ([`prepare_wake`], [`end_wake`]). One start runs at a time, since
+//! every CPU reads its parameters from the same block of the page.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -24,15 +25,15 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// capacity.
 const AP_ONLINE_BUDGET_US: u64 = 10_000_000;
 
-/// The physical address of the startup page; 0 before [`init`], and always on a
-/// system of one CPU.
+/// The physical address of the startup page; 0 before [`init`], and always where the
+/// bootloader found no page for it, which only a system of one CPU boots without.
 static STARTUP_PAGE: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the start under way is one after a stop.
+/// Whether the start under way is one after a stop or a sleep.
 static RESTART: AtomicBool = AtomicBool::new(false);
 
-/// Whether the start under way is one after a stop: `kernel_entry_ap` asks,
-/// for what an AP does only at boot. The start request orders the starting
+/// Whether the start under way is one after a stop or a sleep: `kernel_entry_ap`
+/// asks, for what a CPU does only at boot. The start request orders the starting
 /// CPU's store before the AP's read, as it does the start parameters.
 pub fn is_restart() -> bool
 {
@@ -54,6 +55,84 @@ pub unsafe fn init(page: u64)
     STARTUP_PAGE.store(page, Ordering::Relaxed);
 }
 
+/// Whether the kernel has a startup page, without which the boot CPU cannot wake.
+pub fn has_page() -> bool
+{
+    STARTUP_PAGE.load(Ordering::Relaxed) != 0
+}
+
+/// Write the start parameters of CPU `cpu` into the startup page at `page`.
+///
+/// # Safety
+/// After [`init`], with no other start under way; `cpu` is below `CPU_COUNT`.
+unsafe fn write_parameters(page: u64, cpu: usize)
+{
+    // SAFETY: the idle stacks and their tops slab come from Phase 4 storage
+    // (sched::init_storage), and the idle TCBs were initialised in Phase 8
+    // (sched::init); cpu is below CPU_COUNT (contract).
+    let stack_top = unsafe { crate::sched::idle_stack_top_for(cpu) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a CPU index is below MAX_CPUS, which u32 holds"
+    )]
+    let index = cpu as u32;
+    // SAFETY: `init` copied the startup code into the page, and no CPU reads the
+    // parameters of an earlier start any more (contract).
+    unsafe {
+        crate::arch::current::ap_trampoline::prepare_start(
+            page,
+            index,
+            crate::kernel_entry_ap as *const () as u64,
+            stack_top,
+        );
+    }
+}
+
+/// Make the startup page ready for the boot CPU, which the firmware starts at it on
+/// the wake: map it at its physical address, which this returns, and write the boot
+/// CPU's parameters.
+///
+/// # Safety
+/// The boot CPU, with every AP stopped, where [`has_page`] holds; [`end_wake`]
+/// follows, at the wake or when the machine did not sleep.
+pub unsafe fn prepare_wake() -> u64
+{
+    let page = STARTUP_PAGE.load(Ordering::Relaxed);
+    // SAFETY: no start is under way, so nothing else maps or unmaps the page
+    // (contract).
+    unsafe { map_page(page) };
+    // SAFETY: CPU 0, and no start is under way (contract).
+    unsafe { write_parameters(page, 0) };
+    page
+}
+
+/// Unmap the startup page after [`prepare_wake`].
+///
+/// # Safety
+/// The boot CPU, online and outside the page, with every AP stopped.
+pub unsafe fn end_wake()
+{
+    // SAFETY: no CPU runs in the page, and no start is under way (contract); the
+    // boot CPU's idle thread does not change its CPU.
+    unsafe { crate::mm::paging::unmap_identity_page(STARTUP_PAGE.load(Ordering::Relaxed)) };
+}
+
+/// Map the startup page `page` for a start after a stop or a sleep, and note that the
+/// start is one.
+///
+/// # Safety
+/// The caller makes the one start under way.
+unsafe fn map_page(page: u64)
+{
+    RESTART.store(true, Ordering::Relaxed);
+    // SAFETY: the startup page, whose maps and unmaps the one start under way
+    // serialises (contract).
+    if !unsafe { crate::mm::paging::map_identity_page(page) }
+    {
+        crate::fatal("smp: the startup page has no leaf table to be mapped in");
+    }
+}
+
 /// Start CPU `cpu`, whose hardware id is `hw_id`, and wait until it is in the
 /// online set. A CPU that cannot be started is fatal
 /// (core/kernel/docs/initialization.md § Phase 8).
@@ -66,32 +145,18 @@ pub unsafe fn init(page: u64)
 /// needs them.
 pub unsafe fn start(cpu: usize, hw_id: u32)
 {
-    // SAFETY: the idle stacks and their tops slab come from Phase 4 storage
-    // (sched::init_storage), and the idle TCBs were initialised in Phase 8
-    // (sched::init); cpu is below CPU_COUNT (contract).
-    let stack_top = unsafe { crate::sched::idle_stack_top_for(cpu) };
-
     // The previous AP's records precede its online bit, which its start
     // observed (`ap_step` module doc).
     crate::ap_step::clear();
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "a CPU index is below MAX_CPUS, which u32 holds"
-    )]
-    let index = cpu as u32;
-    // Arch-specific: write the parameters and send SIPI / SBI hart_start.
+    let page = STARTUP_PAGE.load(Ordering::Relaxed);
+    // SAFETY: this function's contract: after `init`, the one start under way.
+    unsafe { write_parameters(page, cpu) };
+    // Arch-specific: send SIPI / SBI hart_start.
     // SAFETY: `init` copied the startup code into the page, which is mapped
-    // (contract); the shared kernel state the AP uses is initialised.
-    let sent = unsafe {
-        crate::arch::current::ap_trampoline::start_ap(
-            STARTUP_PAGE.load(Ordering::Relaxed),
-            index,
-            hw_id,
-            crate::kernel_entry_ap as *const () as u64,
-            stack_top,
-        )
-    };
+    // (contract) and holds this AP's parameters; the shared kernel state the AP
+    // uses is initialised.
+    let sent = unsafe { crate::arch::current::ap_trampoline::start_ap(page, hw_id) };
     // On x86-64 SIPI delivery is unacknowledged, so `start_ap` cannot report a
     // failure, and a CPU that never answers is caught by the bounded wait below.
     if !sent
@@ -129,13 +194,8 @@ pub unsafe fn start(cpu: usize, hw_id: u32)
 pub unsafe fn restart(cpu: usize)
 {
     let page = STARTUP_PAGE.load(Ordering::Relaxed);
-    RESTART.store(true, Ordering::Relaxed);
-    // SAFETY: the startup page, whose maps and unmaps the one start under way
-    // serialises (contract).
-    if !unsafe { crate::mm::paging::map_identity_page(page) }
-    {
-        crate::fatal("smp: the startup page has no leaf table to be mapped in");
-    }
+    // SAFETY: the one start under way (contract).
+    unsafe { map_page(page) };
     // SAFETY: cpu is below CPU_COUNT (contract), and the id slab was filled in
     // Phase 4.
     let hw_id = unsafe { crate::percpu::apic_id_for(cpu) };

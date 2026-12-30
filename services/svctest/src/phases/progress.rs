@@ -41,7 +41,7 @@ const STALL_BOUND: Duration = Duration::from_secs(30);
 /// How long a wait goes on whatever the history shows. The longest wait, for
 /// sessiond's restart and its boot sessions, takes 10 s on a quiet host. A
 /// test wait bound.
-const WAIT_BOUND: Duration = Duration::from_secs(300);
+pub(super) const WAIT_BOUND: Duration = Duration::from_secs(300);
 
 /// How often [`Progress::look`] reads the history at most.
 const LOOK_INTERVAL: Duration = Duration::from_millis(100);

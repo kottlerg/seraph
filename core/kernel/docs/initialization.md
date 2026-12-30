@@ -781,7 +781,7 @@ The scratch pages and bundle layout are described in
 3a. Record the boot CPU's core key (`topology::record_this_cpu(0)`) before starting the APs
 4. Copy the startup code into the trampoline page (ap_start::init). Then, for each AP listed
    in BootInfo.cpu_ids[1..cpu_count] (ap_start::start):
-   a. Patch per-AP startup parameters into the trampoline page
+   a. Patch per-AP startup parameters into the trampoline page (`ap_trampoline::prepare_start`)
    b. Send SIPI (x86-64) / SBI HSM hart_start after a data fence (RISC-V)
    c. Spin until the AP is in the online set (`cpu_online::is_online`, an Acquire load of
       what the AP writes with Release as it enters) before launching the next AP (the Acquire
@@ -815,7 +815,8 @@ The run-queue structure, idle priority, and idle-thread loop are specified in
 self-test in [entropy.md](entropy.md) § Boot wiring and lifecycle.
 
 The kernel keeps the trampoline page for the starts after a stop ([cpu-stop.md](cpu-stop.md) § The
-restart), which map it again while they run. Its parameter block carries the AP entry point and the
+restart), which map it again while they run, and for the boot CPU's own start at the wake from a
+sleep (§ The Boot CPU's Wake there). Its parameter block carries the AP entry point and the
 idle-stack VAs, which would reveal the layout, so no capability covers it: it is in no
 `BootInfo.reclaim_ranges` entry ([boot-flow.md](../../boot/docs/boot-flow.md) § Step 9: Populate
 BootInfo). (Both arches install the identity mapping in Phase 3 — the
@@ -830,7 +831,8 @@ state, so SMP bringup completes within Phase 8.
 and the idle stacks come from the Phase 4 per-CPU storage, and a failure to allocate them halts in
 Phase 4. Step 7 halts on a mapped guard page ("the handoff stack's guard page is mapped", "an idle
 stack's guard page is mapped"). A rejected `start_ap` (riscv64, where SBI reports a hart it cannot
-start), or a zero `BootInfo.ap_trampoline_page` with more than one CPU listed, is fatal: every CPU
+start), or a zero `BootInfo.ap_trampoline_page` with more than one CPU listed, is fatal (a system of
+one CPU boots without the page, and `SYS_SYSTEM_SLEEP` returns `NotSupported` on it): every CPU
 the boot reported is assumed started from Phase 8 on (affinity, the per-CPU tables, scheduler
 placement), so a CPU that cannot be started halts the boot with a descriptive message. On x86-64, a
 kernel root page table above 4 GiB is fatal before the first SIPI: the AP trampoline loads CR3 with

@@ -112,6 +112,7 @@ mod sched;
 mod stack_depth;
 mod sync;
 mod syscall;
+mod system_sleep;
 mod topology;
 mod uaccess;
 mod validate;
@@ -918,6 +919,19 @@ unsafe fn kernel_entry_post_rebase(
     {
         // `kernel_entry` raised a zero count to one.
         let ap_count = boot_cpu_count.saturating_sub(1) as usize;
+        if trampoline_pa != 0
+        {
+            // Copy the startup code into the page the bootloader allocated for it:
+            // on a system of one CPU too, whose boot CPU wakes from a sleep through
+            // it.
+            // SAFETY: direct physical map active (Phase 3); trampoline_pa
+            // from BootInfo points to the bootloader-allocated trampoline page
+            // (below 1 MiB on x86-64; any 4 KiB frame on RISC-V), which no
+            // capability covers.
+            unsafe {
+                ap_start::init(trampoline_pa);
+            }
+        }
         if ap_count > 0
         {
             if trampoline_pa == 0
@@ -937,15 +951,6 @@ unsafe fn kernel_entry_post_rebase(
                 ap_count,
                 bsp_hw_id
             );
-
-            // Copy the startup code into the page the bootloader allocated for it.
-            // SAFETY: direct physical map active (Phase 3); trampoline_pa
-            // from BootInfo points to the bootloader-allocated trampoline page
-            // (below 1 MiB on x86-64; any 4 KiB frame on RISC-V), which no
-            // capability covers.
-            unsafe {
-                ap_start::init(trampoline_pa);
-            }
 
             // SAFETY: the BootInfo page and the CPU-id pages are intact
             // until Phase 9's reclaim scrub, and nothing writes the ids.
@@ -1970,7 +1975,8 @@ unsafe fn kernel_entry_post_rebase(
 
 // ── AP entry point ────────────────────────────────────────────────────────────
 
-/// Entry point for Application Processor startup.
+/// Entry point for Application Processor startup, and for the boot CPU's wake from
+/// a sleep.
 ///
 /// Called from the AP trampoline once the AP runs on the kernel page tables.
 /// The AP arrives here with:
@@ -1986,6 +1992,11 @@ unsafe fn kernel_entry_post_rebase(
 /// after a stop (`cpu_stop`), so each step assumes nothing about the state it
 /// finds; what an AP does only once is under [`ap_start::is_restart`].
 ///
+/// CPU 0 enters here only when the machine wakes from a sleep, whose entry left its
+/// idle loop (`system_sleep`): the registers its boot phases set are lost, and
+/// this list sets the same ones (core/kernel/docs/cpu-stop.md § The Boot CPU's
+/// Wake). What the machine needs besides is under `wakes`.
+///
 /// # Preconditions
 /// Runs on a fresh kernel stack. All Phase 3–8 globals (direct map, per-CPU
 /// storage, scheduler, IDT) must have been set up by the BSP before this is called.
@@ -1996,6 +2007,9 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     // A step is recorded as each stage below completes, for the boot CPU's report
     // should this AP not come online (`ap_step`); a record is one relaxed store.
     ap_step::record(ap_step::Step::Entered);
+
+    // The boot CPU, on the wake from a sleep.
+    let wakes = cpu_id == 0;
 
     // 1. Load per-CPU GDT + TSS with the idle thread's kernel stack as RSP0.
     //    Must come before percpu::init_ap because lgdt reloads all segment
@@ -2031,6 +2045,13 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     }
     ap_step::record(ap_step::Step::PerCpu);
 
+    if wakes
+    {
+        // SAFETY: the boot CPU, its per-CPU pointer installed above, interrupts
+        // disabled, every other CPU stopped before the sleep.
+        unsafe { system_sleep::restore_first() };
+    }
+
     // 3. Load the BSP's shared IDT on this AP.
     // SAFETY: IDT initialized and populated in Phase 5 (BSP); all interrupt
     // handlers registered; IDT is shared across all CPUs (x86-64 arch).
@@ -2058,6 +2079,13 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
         arch::current::interrupts::init_ap();
     }
     ap_step::record(ap_step::Step::InterruptController);
+
+    if wakes
+    {
+        // SAFETY: as for restore_first, this CPU's own controller initialised
+        // above and interrupts disabled until the timer's start below.
+        unsafe { system_sleep::restore_interrupts() };
+    }
 
     // Disable, for user mode, the state the kernel does not switch on this
     // CPU (riscv64: its `sstateen0` and `senvcfg`; x86-64: no-op), as the BSP
@@ -2196,6 +2224,13 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
         unsafe {
             irq::redeliver(arch::current::interrupts::device_slots(cpu_id as usize));
         }
+    }
+
+    if wakes
+    {
+        // SAFETY: the boot CPU, online, interrupts enabled by the timer's start, on
+        // its idle stack with no lock held.
+        unsafe { system_sleep::finish_wake() };
     }
 
     // 8. Enter idle loop (never returns).

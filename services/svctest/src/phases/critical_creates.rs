@@ -14,9 +14,8 @@
 //! other memhog windows spend them.
 //!
 //! The window runs check 5's walks first, then checks 1, 2 and 4, then the
-//! kill of logd, then check 3's fault, whose call is bounded by the time the
-//! phase leaves after the kill, so nothing unbounded runs between the kill
-//! and the window's end (`super::logd_restart`).
+//! kill of logd, then check 3's fault, whose call the phase bounds, so nothing
+//! unbounded runs between the kill and the window's end (`super::logd_restart`).
 //!
 //! 1. svctest's own `CREATE_FROM_FILE` of `/system/tests/fixtures/programs/spawn-target`, which is
 //!    outside the reserve, is refused with `OUT_OF_MEMORY`, and no other label:

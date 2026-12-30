@@ -57,7 +57,7 @@ pub const WITHDRAWN: u64 = 5;
 /// none of them is gone (`WATCH_CLASS`).
 pub const WATCHERS_FULL: u64 = 6;
 /// A well-formed request devmgr's policy refuses: an `ACPI_REGION_GRANT`
-/// range, a `QUERY_ACPI_RESOURCES` block, an `ACPI_PCI_CONFIG` write, an
+/// range, a `QUERY_ACPI_RESOURCES` resource, an `ACPI_PCI_CONFIG` write, an
 /// `OSC_RESULT`, `PRT_TABLE` or `BRIDGE_WINDOWS` push that fails devmgr's
 /// check, an `ACPI_HOTPLUG` event of a slot whose hotplug is not the
 /// firmware's, a `SLEEP_STEP` on a machine devmgr could not bring back, or a

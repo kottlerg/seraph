@@ -339,6 +339,44 @@ pub struct Ticket
     saved: u64,
 }
 
+/// A value its spinlock serialises: the only access is [`Locked::with`], which
+/// holds the lock (interrupts disabled) for the closure's duration.
+#[cfg(not(test))]
+pub struct Locked<T>
+{
+    lock: Spinlock,
+    value: core::cell::UnsafeCell<T>,
+}
+
+// SAFETY: `value` is reached only through `with`, under `lock`.
+#[cfg(not(test))]
+unsafe impl<T: Send> Sync for Locked<T> {}
+
+#[cfg(not(test))]
+impl<T> Locked<T>
+{
+    /// `value`, unlocked.
+    pub const fn new(value: T) -> Self
+    {
+        Self {
+            lock: Spinlock::new(),
+            value: core::cell::UnsafeCell::new(value),
+        }
+    }
+
+    /// Run `f` on the value with the lock held and interrupts disabled.
+    pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R
+    {
+        // SAFETY: paired with unlock_raw below on the only path out.
+        let saved = unsafe { self.lock.lock_raw() };
+        // SAFETY: the lock is held, so this is the only reference to the value.
+        let result = f(unsafe { self.value.as_mut_unchecked() });
+        // SAFETY: paired with lock_raw above.
+        unsafe { self.lock.unlock_raw(saved) };
+        result
+    }
+}
+
 /// Restore interrupt state saved by `lock_raw`.
 ///
 /// Separate from `unlock_raw` for use cases where the lock is released

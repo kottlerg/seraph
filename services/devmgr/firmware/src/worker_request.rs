@@ -231,13 +231,16 @@ mod tests
     {
         use crate::acpid_request::decode;
         use ipc::devmgr_labels::RegistryOp;
-        for block in 0..=9
+        for block in 0..=10
         {
             let worker = fixed_block(&[block]).is_some();
             let control = decode(RegistryOp::AcpiResources, &[block]).is_ok();
             assert_eq!(worker, (1..=4).contains(&block), "block {block}");
             assert_eq!(control, (5..=8).contains(&block), "block {block}");
         }
+        let line = [labels::ACPI_EVENT_LINE, 35, labels::ACPI_EVENT_LINE_GSI];
+        assert_eq!(fixed_block(&line), None);
+        decode(RegistryOp::AcpiResources, &line).unwrap();
     }
 
     // Defect caught: a request that carries no word served as one of word 0,

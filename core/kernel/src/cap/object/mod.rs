@@ -5057,6 +5057,9 @@ unsafe fn stop_thread(
             return None;
         }
 
+        // A sleep of the machine this thread asked for goes on without it.
+        crate::system_sleep::forget(tcb);
+
         // Release this thread's fault-handler bindings, one per class.
         // Each binding held an inc_ref on its endpoint object for its
         // lifetime (see ThreadControlBlock::fault_handlers); drop it, and

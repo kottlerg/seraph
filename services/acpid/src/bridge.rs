@@ -17,7 +17,7 @@ use aml::{Data, Evaluator};
 use ipc::devmgr_labels;
 
 use crate::hotplug::{self, Route, Unresolved};
-use crate::{Failure, Why, child};
+use crate::{Failure, Why, child, names_device};
 
 /// The EISA id of a PCI host bridge, `PNP0A03`, as a `_HID` integer holds it.
 pub const PCI_HOST_BRIDGE: u32 = eisa_id(*b"PNP0A03");
@@ -80,18 +80,7 @@ const fn eisa_digit(c: u8) -> u32
 #[must_use]
 pub fn names_host_bridge(id: &Data) -> bool
 {
-    match id
-    {
-        Data::Integer(v) =>
-        {
-            *v == u64::from(PCI_HOST_BRIDGE) || *v == u64::from(PCI_EXPRESS_HOST_BRIDGE)
-        }
-        Data::String(s) => s == b"PNP0A03" || s == b"PNP0A08",
-        Data::Package(ids) => ids
-            .iter()
-            .any(|i| matches!(i, Data::Integer(_) | Data::String(_)) && names_host_bridge(i)),
-        Data::Uninitialized | Data::Buffer(_) | Data::Name(_) | Data::Ref(_) => false,
-    }
+    names_device(id, b"PNP0A03") || names_device(id, b"PNP0A08")
 }
 
 /// A PCI host bridge: its device and the segment and bus its `_SEG` and

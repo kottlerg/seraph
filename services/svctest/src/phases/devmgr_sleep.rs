@@ -14,8 +14,9 @@
 //! serves each driver withdrawn again at a later ordinal of its class, as often
 //! as it is asked, while the block and RTC drivers' capabilities from before
 //! still reach drivers that serve. The RTC driver sets its alarm for the delay
-//! each time, and says at the abort whether it passed and its line delivered
-//! the interrupt.
+//! each time, and says at the abort whether it passed and its line's
+//! notification was signalled, which only the interrupt does while no CPU
+//! stops.
 //!
 //! The `device-sleep` role takes the same phase and abort on a machine whose
 //! `hwrng` driver is the TPM's, for the `tpm` case.
@@ -104,7 +105,7 @@ impl Alarm
     {
         match self
         {
-            Self::Passes => "wake alarm: passed, interrupt delivered",
+            Self::Passes => "wake alarm: passed, line signalled",
             Self::Pends => "wake alarm: not passed",
         }
     }

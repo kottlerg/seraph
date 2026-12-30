@@ -156,7 +156,7 @@ use ipc::gate::{BadgeLayout, Table};
 
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
-use crate::phases::drivers::DEVICE_WAIT_MS;
+use crate::phases::drivers::await_driver;
 use crate::phases::progress::Progress;
 use crate::runner::Phase;
 use crate::suspend::Suspended;
@@ -500,14 +500,11 @@ fn locate_class(
     }
 }
 
-/// The first live driver of the class SEND `class`, waited for on a
-/// `WATCH_CLASS` watch for at most [`DEVICE_WAIT_MS`] while devmgr serves
-/// none (`ipc::await_device`): the driver SEND, or devmgr's refusal label.
+/// The first live driver of the class SEND `class`, waited for while devmgr
+/// serves none ([`await_driver`]): the driver SEND, or devmgr's refusal label.
 pub(crate) fn await_class(class: u64, what: &str) -> Result<u64, u64>
 {
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
-    match unsafe { ipc::await_device(class, DEVICE_WAIT_MS, ipc_buf, || {}) }
+    match await_driver(class)
     {
         Ok(cap) => Ok(cap),
         Err(ipc::ClassCallError::Refused(label)) => Err(label),
@@ -529,15 +526,20 @@ fn watch_class(class: u64) -> Result<ipc::ClassWatch, u64>
     }
 }
 
-/// Wait at most `ms` milliseconds for devmgr to signal the class watch
+/// How long [`assert_signalled`] waits, in milliseconds. A test wait bound for
+/// one step: devmgr posts the signal before it lets the call return that the
+/// phase made last.
+const SIGNAL_WAIT_MS: u64 = 5_000;
+
+/// Wait at most [`SIGNAL_WAIT_MS`] for devmgr to signal the class watch
 /// `note`; asserts it signals `WATCH_CLASS_CHANGED`, the signal of `what`.
-fn assert_signalled(note: u64, ms: u64, what: &str)
+fn assert_signalled(note: u64, what: &str)
 {
-    let bits = syscall::notification_wait_timeout(note, ms)
+    let bits = syscall::notification_wait_timeout(note, SIGNAL_WAIT_MS)
         .unwrap_or_else(|e| panic!("devmgr_on_demand_bind: watch wait failed: {e}"));
     assert!(
         bits & ipc::devmgr_labels::WATCH_CLASS_CHANGED != 0,
-        "devmgr_on_demand_bind: no watch signal within {ms} ms when {what}"
+        "devmgr_on_demand_bind: no watch signal within {SIGNAL_WAIT_MS} ms when {what}"
     );
 }
 
@@ -779,11 +781,7 @@ fn on_demand_bind_phase(caps: &Caps)
     let settle = start.elapsed();
     // devmgr signals the watch when it serves the fixtures, at the end of the
     // settle the query above waited for.
-    assert_signalled(
-        watch.note,
-        DEVICE_WAIT_MS,
-        "the bind served the test-fault fixtures",
-    );
+    assert_signalled(watch.note, "the bind served the test-fault fixtures");
     assert!(
         settle >= bound,
         "devmgr_on_demand_bind: the settle ended after {settle:?}, before its bound {bound:?}, \
@@ -820,7 +818,7 @@ fn on_demand_bind_phase(caps: &Caps)
     );
     // The withdrawal signals the watch in the hold that leaves the
     // tombstone, before the revocation that returned the queued call.
-    assert_signalled(watch.note, DEVICE_WAIT_MS, "the dead fixture was withdrawn");
+    assert_signalled(watch.note, "the dead fixture was withdrawn");
     assert_ordinal_withdrawn(fault, 0);
 
     // The ordinal after the tombstone keeps its live fixture.
@@ -954,7 +952,6 @@ fn assert_worker_fault_withdraws(fault: u64, fixture: u64, note: u64)
     );
     assert_signalled(
         note,
-        DEVICE_WAIT_MS,
         "the fixture whose worker thread faulted was withdrawn",
     );
     assert_eq!(

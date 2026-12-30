@@ -613,7 +613,8 @@ and `QUERY_SHUTDOWN_DEVICE` and `BIND_DRIVERS` on `caps[2]`. `caps[3]` carries
 `REGISTRY_QUERY_AUTHORITY | BIND_AUTHORITY` as a `SEND|GRANT`, since `BIND_DRIVERS` moves a cap to
 devmgr; it is the one devmgr seed that arrives with GRANT, and the on-demand-bind phase sends
 `BIND_DRIVERS` on it. `caps[7]` and `caps[8]` are the `serial` and `input` class SENDs. The
-input-ordinal phase waits on a `WATCH_CLASS` watch (bounded by `DEVICE_WAIT_MS`) until devmgr serves
+input-ordinal phase waits on a `WATCH_CLASS` watch, for as long as the system makes progress
+([Waits on the system](#waits-on-the-system)), until devmgr serves
 an input driver, then requires a cap from `QUERY_DEVICE` on `caps[8]` at instance ordinal 0 and
 `NO_DEVICE` past the one keyboard of every boot's device set. The device-location phase waits, the
 same way, until devmgr serves an input and a serial driver, then requires `QUERY_DEVICE_LOCATION` on
@@ -650,7 +651,7 @@ framebuffer case logs a skip, which fails CI's release svctest cells and the fra
 ([docs/testing.md](../../docs/testing.md#coverage-tiers) § Coverage tiers), both of which boot a
 framebuffer. The `logd_sinks` phase's framebuffer cases log the same skip on such a boot
 ([`logd_sinks.rs`](src/phases/logd_sinks.rs) states its cases). The drivers hwrng read phase waits
-(bounded by `DEVICE_WAIT_MS`) for a granted SEND from `caps[16]`, then requires two `READ` calls of
+the same way for a granted SEND from `caps[16]`, then requires two `READ` calls of
 `MAX_READ_BYTES` (504) each to answer `SUCCESS` with at least 16 and at most 504 bytes, the two
 answers to differ, and `READ(0)` to answer zero bytes; a `NOT_READY` reply, which the driver gives
 when its device fills nothing within its wait, is asked again for up to 10 s (`HWRNG_READY_BOUND`).
@@ -1588,7 +1589,7 @@ that watch held, the phase takes its holder's share, `MAX_HOLDER_WATCHES` (2): t
 is refused `WATCHERS_FULL`, and once it deletes one watch a new registration is admitted. It does
 the same on `caps[7]`, and with that share full a watch on `caps[11]`, a class SEND of the `serial`
 class seeded apart, is admitted. The DMA confinement phase waits on a `WATCH_CLASS` watch on
-`caps[9]` (bounded by `DEVICE_WAIT_MS`) until devmgr serves the
+`caps[9]`, for as long as the system makes progress, until devmgr serves the
 [`test-dma`](../drivers/test-dma/README.md) fixture, which devmgr binds to QEMU's `edu` device
 (attached by `--test-devices` on both architectures) by its declaration at `SET_DRIVERS_DIR`, and
 asserts it is served; it then asks the driver to probe: a copy through a mapped page must arrive,

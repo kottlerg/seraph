@@ -236,12 +236,11 @@ pub const REGION_NOT_WITHDRAWN: u64 = 1 << 4;
 /// driver miss the bound. No request waits for devmgr: the driver maps and unmaps
 /// regions on a thread of its own, so an IOMMU driver that hangs or restarts
 /// delays a region's signals alone, and a client asks about such a region with
-/// [`BLK_REGION_STATE`]. A driver silent past the bound has therefore failed, unless
-/// a system sleep holds it: from devmgr's `SUSPEND` to its `RESUME` the driver
-/// answers no request (`services/drivers/power/README.md`), for a time that grows
-/// with the other kept drivers and has no fixed bound, so silence then says
-/// nothing of the driver. A reply past the bound fails at the driver, which takes
-/// back the grant or region it carried.
+/// [`BLK_REGION_STATE`]. Nor does one wait for the end of a system sleep that holds
+/// the device: the driver answers a transfer `REGION_PENDING` meanwhile and serves
+/// the rest (`services/drivers/virtio/blk/README.md` § System Sleep). A driver
+/// silent past the bound has therefore failed. A reply past the bound fails at the
+/// driver, which takes back the grant or region it carried.
 ///
 /// The bound says nothing of a request on a partition cap or on a region cap
 /// registered on one. Such a request waits, besides, for one request of every

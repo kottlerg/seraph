@@ -636,10 +636,7 @@ service executes as built, since procmgr verified it.
   (`LIST_TIMEOUT` in `services/devmgr/src/decls.rs`), vfsd's mount probe and its `FS_UNMOUNT`
   (`PROBE_TIMEOUT_MS` in `services/vfsd/src/driver.rs`, `FS_UNMOUNT_TIMEOUT_MS` in
   `services/vfsd/src/main.rs`) and its requests to a block driver, a disk's whole partition read
-  together (`BLK_ANSWER_TIMEOUT_MS` in `shared/ipc/src/blk_labels.rs`, which an honest driver can
-  outlast while a system sleep holds it,
-  [power-management.md](power-management.md#what-a-client-sees) § What a client sees), devmgr's
-  requests to the
+  together (`BLK_ANSWER_TIMEOUT_MS` in `shared/ipc/src/blk_labels.rs`), devmgr's requests to the
   IOMMU driver (`IOMMU_ANSWER_TIMEOUT_MS` in `shared/ipc/src/iommu_labels.rs`), a child's bootstrap
   rounds (`ROUNDS_BOUND_MS` in `shared/ipc/src/bootstrap.rs`), svcmgr's file operations
   (`FILE_OP_BOUND_MS` in `services/svcmgr/svc-defs/src/file_ops.rs`; a listing also ends at

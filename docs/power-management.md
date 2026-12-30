@@ -388,13 +388,20 @@ bound of that `RESUME` is treated as in § Failure after the wake.
 
 ### What a client sees
 
-- **A kept driver's client** sees nothing but a delay: its call waits until the driver serves
-  again. swapd is one, so a process that touches a swapped page during the device phase waits, and
-  the page is read after the wake. vfsd bounds its own calls to a `block` driver
-  (`BLK_ANSWER_TIMEOUT_MS`, 60 s) and does not know of the phase, so a call that a longer phase
-  holds fails there, although the driver is healthy: a disk whose partition table it was reading
-  holds no partitions, and a partition it was registering is not handed out
-  ([#1938](https://github.com/kottlerg/seraph/issues/1938)).
+- **A kept driver's client** sees nothing but a delay: its call waits until the driver serves again.
+  swapd is one, so a process that touches a swapped page during the device phase waits, and the page
+  is read after the wake. vfsd bounds its own calls to a `block` driver (`BLK_ANSWER_TIMEOUT_MS`, 60
+  s), and `virtio-blk` answers them throughout the phase, so the bound tells a failed driver from a
+  held one: a partition is registered and retired as ever, and a read of a partition table is
+  answered that the disk serves no transfer yet.
+- **A mount of a held disk that was not read yet** is the one exception. vfsd trusts a `block`
+  driver less than itself, and a driver can say without end that it is held, so vfsd waits 5 s
+  (`REGION_WAIT`), sets the disk aside unread and goes on. A `MOUNT` or a `GET_SWAP_PARTITION` that
+  names a partition of the disk fails until then, and each later one looks at the disk again, so the
+  first after the wake finds it.
+- **A filesystem driver** waits for its disk without a bound. vfsd bounds its calls to one, and a
+  phase that holds the disk for longer than such a bound makes vfsd give up a healthy driver
+  ([#2807](https://github.com/kottlerg/seraph/issues/2807)).
 - **Any other driver's client** sees a restart, and recovers by the class watch as it does from a
   crash ([services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md) §
   Clients). Input that arrives during the sleep's device phases is lost.

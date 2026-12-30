@@ -81,8 +81,7 @@ impl core::fmt::Display for BlockFault
 /// The time a block driver has to answer the requests made through one: together
 /// they take at most [`blk_labels::BLK_ANSWER_TIMEOUT_MS`], so a driver that
 /// answers each one late gains no more time than one that answers none. The time
-/// between two requests is vfsd's own and is not counted. The time a system sleep
-/// holds the driver is, so a healthy driver held for longer is given up too.
+/// between two requests is vfsd's own and is not counted.
 pub struct BlockCalls
 {
     /// What is left of the time.

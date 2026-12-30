@@ -8,7 +8,7 @@ use it: [`virtio/blk`](../virtio/blk/README.md), [`cmos`](../cmos/README.md),
 
 - **Gate.** The driver keeps its device in a `Gate`, and its service loop runs each request through
   `Gate::pass`, which hands the device to one request at a time and holds a request back while the
-  gate is closed. A client therefore sees a delay, never an error.
+  gate is closed. A client therefore gets a late answer, never an error of the driver's.
 - **`SUSPEND`.** `Control::suspend` closes the gate and waits up to `DRAIN_BOUND` for the request in
   flight, below the time devmgr waits for the answer. It then calls the driver's `Power::suspend`,
   which leaves the device quiet and may set a timed wake. When the request does not end, or the hook

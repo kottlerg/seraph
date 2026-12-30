@@ -386,7 +386,11 @@ bound of that `RESUME` is treated as in § Failure after the wake.
 
 - **A kept driver's client** sees nothing but a delay: its call waits until the driver serves
   again. swapd is one, so a process that touches a swapped page during the device phase waits, and
-  the page is read after the wake.
+  the page is read after the wake. vfsd bounds its own calls to a `block` driver
+  (`BLK_ANSWER_TIMEOUT_MS`, 60 s) and does not know of the phase, so a call that a longer phase
+  holds fails there, although the driver is healthy: a disk whose partition table it was reading
+  holds no partitions, and a partition it was registering is not handed out
+  ([#1938](https://github.com/kottlerg/seraph/issues/1938)).
 - **Any other driver's client** sees a restart, and recovers by the class watch as it does from a
   crash ([services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md) §
   Clients). Input that arrives during the sleep's device phases is lost.

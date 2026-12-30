@@ -125,9 +125,17 @@ unmapped.
 The two waits give `blk_labels::BLK_ANSWER_TIMEOUT_MS` (60 s) its meaning. It is past the first,
 since the longest request in service is a transfer, which ends within 50 s, with a reset within 5 s
 after a lost one. No answer on the service endpoint by the bound therefore says that the driver has
-failed, and an answer `REGION_PENDING` within it that the driver waits. The bound does not cover the
-second wait, so silence on a partition or region cap says nothing of the driver, and the
-filesystem drivers and swapd wait for its answer without a bound.
+failed, unless a system sleep holds it, and an answer `REGION_PENDING` within it that the driver
+waits. The bound does not cover the second wait, so silence on a partition or region cap says
+nothing of the driver, and the filesystem drivers and swapd wait for its answer without a bound.
+
+The sleep is the exception on both. The gate of [`driver-power`](../../power/README.md) holds every
+request from devmgr's `SUSPEND`, refused or not, to its `RESUME`. The hold lasts through devmgr's
+steps for the other kept drivers and, when the owner of the device phase is lost, for the 60 s
+devmgr waits for its next step
+([docs/power-management.md](../../../../docs/power-management.md#devices) § Devices), so it has no
+fixed bound and can outlast this one while the driver is healthy. vfsd gives up a driver so held as
+it does a failed one ([#1938](https://github.com/kottlerg/seraph/issues/1938)).
 
 ---
 

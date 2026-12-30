@@ -194,7 +194,8 @@ vfsd/
   end of the disk's discovery unregisters the region and gives the page back to memmgr, which hands
   the page to no one else while the driver, whatever it answered, still holds a capability on it or
   a mapping of it (a refused registration, or a driver whose answers take `BLK_ANSWER_TIMEOUT_MS`
-  over the whole read, leaves that disk with no partitions, logged; a disk whose region devmgr has
+  over the whole read, a healthy one that a system sleep holds so long included, leaves that disk
+  with no partitions, logged; a disk whose region devmgr has
   not mapped by the end of the wait, since its IOMMU driver hangs or restarts, is logged and set
   aside unread with its page and region, and each later discovery reads it once the region is
   mapped), keeping every used entry of each header's `num_parts`-entry array, at most

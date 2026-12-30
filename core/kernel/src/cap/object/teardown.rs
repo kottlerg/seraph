@@ -1471,7 +1471,7 @@ unsafe fn step(node: NonNull<Node>) -> bool
     unsafe { retype_free(memory, page.offset, PAGE_BYTES) };
     // SAFETY: the slab's reference, which the teardown left to this.
     let last = unsafe { LastRef::release(page.memory) };
-    ending.settle(&LIST);
+    ending.settle();
     if let Some(last) = last
     {
         // SAFETY: no lock is held, in the caller's context.

@@ -19,6 +19,14 @@
 //! thread's. Either can go first, the thread with its TCB or the teardown with
 //! the page it lies in, and each names the other, so both names are written
 //! only under the list's lock, and each is cut before what it names is freed.
+//! The one write outside the lock is the last of a teardown whose page is back
+//! ([`Ending::settle`]).
+//!
+//! That lock is one for the whole machine, so who has no business on the list
+//! takes no part in it, and who waits waits elsewhere: the end of a thread that
+//! owes no delete reads its record alone ([`List::forget`]), and a wait for a
+//! step of the reaper's or for the end of a teardown reads the record until the
+//! other side has written it. Its waiters do not queue ([`BargingLock`]).
 //!
 //! A [`Rest`] goes with the thread, whose end must not wait for a step of the
 //! reaper: that step can be the stop of a thread that waits, in turn, for the
@@ -37,7 +45,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use kernel_teardown::Place;
 
 use super::object::CascadeStack;
-use crate::sync::Spinlock;
+use crate::sync::BargingLock;
 
 /// What is left of a teardown that keeps no state in the object: where that of
 /// one object stands, and the objects left unreferenced so far.
@@ -67,19 +75,20 @@ enum Holder
 }
 
 /// A teardown under way, as the list links it.
-pub struct Node(UnsafeCell<NodeState>);
+pub struct Node
+{
+    state: UnsafeCell<NodeState>,
+    /// The record of the thread whose delete goes on with it; null when none
+    /// does. Written under the list's lock, a name only by the one who has the
+    /// teardown and gives it up (`offer`, `offer_rest`).
+    owner: AtomicPtr<OwedDelete>,
+}
 
 struct NodeState
 {
     prev: Option<NonNull<Node>>,
     next: Option<NonNull<Node>>,
     holder: Holder,
-    /// The delete waits for the reaper's step to end, and has the teardown
-    /// then.
-    wanted: bool,
-    /// The record of the thread whose delete goes on with it; null when none
-    /// does.
-    owner: *const OwedDelete,
 }
 
 impl Node
@@ -87,19 +96,25 @@ impl Node
     /// A teardown just begun, held by the delete that began it.
     pub const fn new() -> Self
     {
-        Self(UnsafeCell::new(NodeState {
-            prev: None,
-            next: None,
-            holder: Holder::Deleter,
-            wanted: false,
-            owner: core::ptr::null(),
-        }))
+        Self {
+            state: UnsafeCell::new(NodeState {
+                prev: None,
+                next: None,
+                holder: Holder::Deleter,
+            }),
+            owner: AtomicPtr::new(core::ptr::null_mut()),
+        }
     }
 }
 
 /// The value of [`OwedDelete::node`] while the teardown's last page goes back:
 /// the teardown is over, and whoever ends it still writes the record.
 const ENDING: *mut Node = core::ptr::without_provenance_mut(1);
+
+/// The value of [`OwedDelete::node`] while its thread waits for the reaper's step
+/// to end: the reaper writes the node back with the teardown, which is the
+/// thread's then.
+const AWAITED: *mut Node = core::ptr::without_provenance_mut(2);
 
 /// A thread's record of the delete it has not finished.
 ///
@@ -117,8 +132,10 @@ pub struct OwedDelete
     /// with this handle returns, so that the call finds out that the teardown
     /// ended without it.
     handle: AtomicU64,
-    /// The teardown; null once it is over. Read and written under the list's
-    /// lock.
+    /// The teardown; null when the thread owes none, [`ENDING`] and [`AWAITED`]
+    /// meanwhile. Written under the list's lock, but for the null that ends
+    /// `ENDING`. Whoever writes null does not touch the record again, unless it is
+    /// the record's thread: the record's memory can be freed from then on.
     node: AtomicPtr<Node>,
     /// The node of the teardown in `rest`.
     own: Node,
@@ -230,12 +247,12 @@ struct Ends
 pub struct List
 {
     /// A leaf lock: nothing is taken under it.
-    lock: Spinlock,
+    lock: BargingLock,
     ends: UnsafeCell<Ends>,
 }
 
-// SAFETY: the ends, every listed or held node's state and every record's `node`
-// and `rest` are read and written only under `lock`.
+// SAFETY: the ends, every listed or held node's state and every record's `rest`
+// are read and written only under `lock`; a record's `node` is atomic.
 unsafe impl Sync for List {}
 
 /// The kernel's one list.
@@ -247,7 +264,7 @@ impl List
     pub const fn new() -> Self
     {
         Self {
-            lock: Spinlock::new(),
+            lock: BargingLock::new(),
             ends: UnsafeCell::new(Ends {
                 head: None,
                 tail: None,
@@ -259,14 +276,8 @@ impl List
     /// Run `f` on the list's ends under the lock.
     fn with<T>(&self, f: impl FnOnce(&mut Ends) -> T) -> T
     {
-        // SAFETY: paired with the unlock_raw below; the lock is a leaf, which
-        // no caller holds.
-        let saved = unsafe { self.lock.lock_raw() };
         // SAFETY: the lock is held, so this is the ends' only reference.
-        let out = f(unsafe { &mut *self.ends.get() });
-        // SAFETY: `saved` is this hold's.
-        unsafe { self.lock.unlock_raw(saved) };
-        out
+        self.lock.with(|| f(unsafe { &mut *self.ends.get() }))
     }
 
     /// The state of `node`.
@@ -276,7 +287,7 @@ impl List
     unsafe fn state<'a>(node: NonNull<Node>) -> &'a mut NodeState
     {
         // SAFETY: caller contract.
-        let state = unsafe { node.as_ref() }.0.get();
+        let state = unsafe { node.as_ref() }.state.get();
         // SAFETY: as above.
         unsafe { &mut *state }
     }
@@ -339,17 +350,19 @@ impl List
     {
         self.with(|ends| {
             // SAFETY: held by the caller, so live; the lock is held.
-            let state = unsafe { Self::state(node) };
-            debug_assert_eq!(state.holder, Holder::Deleter, "offer: not held");
-            if state.owner.is_null()
+            let holder = unsafe { Self::state(node) }.holder;
+            debug_assert_eq!(holder, Holder::Deleter, "offer: not held");
+            // SAFETY: as above.
+            let name = unsafe { &node.as_ref().owner };
+            if name.load(Ordering::Relaxed).is_null()
                 && let Some((record, handle)) = record
                 && record.handle.load(Ordering::Relaxed) == 0
             {
-                state.owner = record;
+                name.store(core::ptr::from_ref(record).cast_mut(), Ordering::Relaxed);
                 record.handle.store(handle, Ordering::Relaxed);
                 record.node.store(node.as_ptr(), Ordering::Relaxed);
             }
-            let owned = !state.owner.is_null();
+            let owned = !name.load(Ordering::Relaxed).is_null();
             // SAFETY: as above; a held node is on no list.
             let first = unsafe { Self::link(ends, node) };
             Offered { owned, first }
@@ -387,10 +400,10 @@ impl List
             debug_assert!(none.is_none(), "offer_rest: the record holds a teardown");
             let own = record.own();
             record.node.store(own.as_ptr(), Ordering::Relaxed);
-            // SAFETY: the record is live until its thread forgets the teardown;
-            // the lock is held.
-            unsafe { Self::state(own) }.owner = record;
-            // SAFETY: as above; the record named no teardown, so its node is on no
+            let name = core::ptr::from_ref(record).cast_mut();
+            record.own.owner.store(name, Ordering::Relaxed);
+            // SAFETY: the record is live until its thread forgets the teardown; the
+            // lock is held, and the record named no teardown, so its node is on no
             // list.
             Ok(unsafe { Self::link(ends, own) })
         })
@@ -401,6 +414,10 @@ impl List
     /// the thread was stopped, since the step may be waiting for it to leave its
     /// CPU.
     ///
+    /// The wait reads the record and holds the lock for no turn of it: the lock is
+    /// taken once before a wait and once after it, and there are at most two, for
+    /// a step and for the end of the teardown in it.
+    ///
     /// # Safety
     /// `record` is the running thread's own.
     pub unsafe fn reclaim(
@@ -409,28 +426,33 @@ impl List
         mut stopped: impl FnMut() -> bool,
     ) -> Reclaimed
     {
+        let mut awaited = core::ptr::null_mut();
+        // Read before the lock is taken, under which the answer is used: a
+        // teardown the reaper has just handed over is not left without a holder.
+        let mut gives_up = stopped();
         loop
         {
-            // Read before the lock is taken, under which the answer is used: a
-            // teardown the reaper has just handed over is not left without a
-            // holder.
-            let gives_up = stopped();
             let found = self.with(|ends| {
-                let node = record.node.load(Ordering::Relaxed);
-                if node == ENDING
+                let named = record.node.load(Ordering::Acquire);
+                if named == AWAITED
                 {
-                    return gives_up.then_some(Reclaimed::Stopped);
+                    // The thread was stopped before the step ended.
+                    record.node.store(awaited, Ordering::Relaxed);
+                    return Ok(Reclaimed::Stopped);
                 }
-                let Some(node) = NonNull::new(node)
+                if named == ENDING
+                {
+                    return gives_up.then_some(Reclaimed::Stopped).ok_or(ENDING);
+                }
+                let Some(node) = NonNull::new(named)
                 else
                 {
                     record.settle();
-                    return Some(Reclaimed::Over);
+                    return Ok(Reclaimed::Over);
                 };
                 // SAFETY: a teardown a record names is live until the name is
                 // cut, under this lock.
-                let state = unsafe { Self::state(node) };
-                match state.holder
+                match unsafe { Self::state(node) }.holder
                 {
                     Holder::List =>
                     {
@@ -440,10 +462,12 @@ impl List
                     // The reaper handed it over.
                     Holder::Deleter =>
                     {}
+                    Holder::Reaper if gives_up => return Ok(Reclaimed::Stopped),
                     Holder::Reaper =>
                     {
-                        state.wanted = !gives_up;
-                        return gives_up.then_some(Reclaimed::Stopped);
+                        awaited = named;
+                        record.node.store(AWAITED, Ordering::Relaxed);
+                        return Err(AWAITED);
                     }
                 }
                 if node == record.own()
@@ -452,16 +476,45 @@ impl List
                     // SAFETY: the lock is held.
                     let rest = unsafe { record.swap(None) };
                     debug_assert!(rest.is_some(), "reclaim: the words are gone");
-                    return Some(rest.map_or(Reclaimed::Over, Reclaimed::Rest));
+                    return Ok(rest.map_or(Reclaimed::Over, Reclaimed::Rest));
                 }
-                Some(Reclaimed::Held(node))
+                Ok(Reclaimed::Held(node))
             });
-            if let Some(found) = found
+            let mark = match found
             {
-                return found;
+                Ok(found) => return found,
+                Err(mark) => mark,
+            };
+            loop
+            {
+                gives_up = stopped();
+                if gives_up || record.node.load(Ordering::Relaxed) != mark
+                {
+                    break;
+                }
+                core::hint::spin_loop();
             }
-            core::hint::spin_loop();
         }
+    }
+
+    /// Give up `node`, which the reaper has, to the delete of `record` when that
+    /// waits for it, else to the end of the list.
+    ///
+    /// # Safety
+    /// The lock is held. `node` is live and on no list, and `record`, if any, is
+    /// the live one that goes with it.
+    unsafe fn release(ends: &mut Ends, node: NonNull<Node>, record: Option<&OwedDelete>)
+    {
+        if let Some(record) = record
+            && record.node.load(Ordering::Relaxed) == AWAITED
+        {
+            // SAFETY: contract.
+            unsafe { Self::state(node) }.holder = Holder::Deleter;
+            record.node.store(node.as_ptr(), Ordering::Relaxed);
+            return;
+        }
+        // SAFETY: contract.
+        unsafe { Self::link(ends, node) };
     }
 
     /// Take the first teardown of the list, for the reaper's next step.
@@ -471,8 +524,8 @@ impl List
             let node = ends.head?;
             // SAFETY: on the list.
             unsafe { Self::unlink(ends, node, Holder::Reaper) };
-            // SAFETY: as above, so live; the lock is held.
-            let owner = unsafe { Self::state(node) }.owner;
+            // SAFETY: as above, so live.
+            let owner = unsafe { node.as_ref() }.owner.load(Ordering::Relaxed);
             // SAFETY: an owner is live until its thread forgets the teardown, under
             // this lock.
             if let Some(record) = unsafe { owner.as_ref() }
@@ -508,18 +561,9 @@ impl List
             // SAFETY: the lock is held.
             let none = unsafe { record.swap(Some(rest)) };
             debug_assert!(none.is_none(), "give_back: the record holds a teardown");
-            let own = record.own();
-            // SAFETY: in the live record; the lock is held.
-            let state = unsafe { Self::state(own) };
-            if core::mem::take(&mut state.wanted)
-            {
-                state.holder = Holder::Deleter;
-            }
-            else
-            {
-                // SAFETY: as above; the reaper's node is on no list.
-                unsafe { Self::link(ends, own) };
-            }
+            // SAFETY: the node in the live record; the reaper's is on no list, and
+            // the lock is held.
+            unsafe { Self::release(ends, record.own(), Some(record)) };
             None
         })
     }
@@ -535,9 +579,9 @@ impl List
             // SAFETY: as in `give_back`.
             if let Some(record) = unsafe { lent.as_ref() }
             {
-                record.node.store(core::ptr::null_mut(), Ordering::Relaxed);
-                // SAFETY: in the live record; the lock is held.
-                unsafe { Self::state(record.own()) }.wanted = false;
+                // The last access to the record, which its thread's dealloc may
+                // free from here on, the lock being held or not.
+                record.node.store(core::ptr::null_mut(), Ordering::Release);
             }
         });
     }
@@ -551,17 +595,13 @@ impl List
     pub unsafe fn put_back(&self, node: NonNull<Node>)
     {
         self.with(|ends| {
-            // SAFETY: the caller's, so live; the lock is held.
-            let state = unsafe { Self::state(node) };
-            if core::mem::take(&mut state.wanted)
-            {
-                state.holder = Holder::Deleter;
-            }
-            else
-            {
-                // SAFETY: as above; the reaper's node is on no list.
-                unsafe { Self::link(ends, node) };
-            }
+            // SAFETY: the caller's, so live.
+            let owner = unsafe { node.as_ref() }.owner.load(Ordering::Relaxed);
+            // SAFETY: an owner is live until its thread forgets the teardown,
+            // under this lock.
+            let record = unsafe { owner.as_ref() };
+            // SAFETY: the reaper's node is on no list; the lock is held.
+            unsafe { Self::release(ends, node, record) };
         });
     }
 
@@ -573,9 +613,19 @@ impl List
     /// The caller has `node`, and frees nothing before this returns.
     pub unsafe fn end(&self, node: NonNull<Node>) -> Ending
     {
+        // SAFETY: the caller's, so live.
+        let owner = unsafe { &node.as_ref().owner };
+        // The teardown of a delete that never stopped, or whose thread is gone. It
+        // stays so without the lock: only who has the teardown names an owner. The
+        // load acquires the store of a `forget` that cut it, which leaves the node
+        // alone after that, so the caller can free the page.
+        if owner.load(Ordering::Acquire).is_null()
+        {
+            return Ending(core::ptr::null());
+        }
         self.with(|_| {
-            // SAFETY: the caller's, so live; the lock is held.
-            let owner = unsafe { Self::state(node) }.owner;
+            // Read again: its thread may have forgotten it since.
+            let owner = owner.load(Ordering::Relaxed);
             // SAFETY: an owner is live until its thread forgets the teardown,
             // under this lock.
             if let Some(owner) = unsafe { owner.as_ref() }
@@ -590,56 +640,94 @@ impl List
     /// until the teardown that is ending has cut it. Returns the teardown when
     /// the record held it, which is the caller's to hand over.
     ///
-    /// The wait is for the free of one page. A step of the reaper's is never
-    /// waited for: when the reaper has the teardown of the record, it is told that
-    /// the record is gone and keeps it ([`Self::give_back`]).
+    /// Every thread's dealloc calls this, and few threads owe a delete: one that
+    /// owes none takes no lock and writes nothing. The wait is for the free of one
+    /// page. A step of the reaper's is never waited for: when the reaper has the
+    /// teardown of the record, it is told that the record is gone and keeps it
+    /// ([`Self::give_back`]).
     ///
     /// # Safety
-    /// The thread runs on no CPU and never does again.
+    /// The thread runs on no CPU and never does again, and the caller has seen
+    /// that it left its CPU: what the thread wrote before is visible here.
     #[must_use = "a teardown whose thread is gone is handed over"]
     pub unsafe fn forget(&self, record: &OwedDelete) -> Option<Rest>
     {
-        let mut left = None;
-        while !self.with(|ends| {
-            let node = record.node.load(Ordering::Relaxed);
-            if node == ENDING
+        loop
+        {
+            // Null is final here, and enough without the lock. Only the record's
+            // own thread writes a teardown's name over a null (`offer`,
+            // `offer_rest`). It does so inside its delete, before it leaves its
+            // CPU, so a delete that puts its teardown on the list is either seen
+            // here or was never made. Everyone else writes over a name, and the
+            // one who writes the null (`finish`, `Ending::settle`) does it as its
+            // last access to the record, which this load acquires: the caller can
+            // free the record.
+            let named = record.node.load(Ordering::Acquire);
+            if named.is_null()
             {
-                return false;
+                return None;
             }
-            if let Some(node) = NonNull::new(node)
+            if named != ENDING
             {
-                // SAFETY: live while a record names it; the lock is held.
-                let state = unsafe { Self::state(node) };
-                // A thread leaves its CPU only after it offered what it held.
-                debug_assert!(
-                    state.holder != Holder::Deleter && !state.wanted,
-                    "a dead thread still holds a teardown"
-                );
-                state.owner = core::ptr::null();
-                let holder = state.holder;
-                record.node.store(core::ptr::null_mut(), Ordering::Relaxed);
-                if node == record.own()
+                let mut left = None;
+                // SAFETY: contract.
+                if self.with(|ends| unsafe { Self::cut(ends, record, &mut left) })
                 {
-                    if holder == Holder::Reaper
-                    {
-                        ends.lent = core::ptr::null();
-                    }
-                    else
-                    {
-                        // SAFETY: on the list, since the thread does not hold it
-                        // (above).
-                        unsafe { Self::unlink(ends, node, Holder::Deleter) };
-                        // SAFETY: the lock is held.
-                        left = unsafe { record.swap(None) };
-                    }
+                    return left;
                 }
             }
-            true
-        })
-        {
             core::hint::spin_loop();
         }
-        left
+    }
+
+    /// Cut the teardown that `record` names off it, whose thread is gone, and put
+    /// it in `left` when the record holds it. Returns `false`, with nothing done,
+    /// when the teardown has begun to end meanwhile.
+    ///
+    /// # Safety
+    /// As for [`Self::forget`], with the lock held.
+    unsafe fn cut(ends: &mut Ends, record: &OwedDelete, left: &mut Option<Rest>) -> bool
+    {
+        let named = record.node.load(Ordering::Relaxed);
+        if named == ENDING
+        {
+            return false;
+        }
+        // A thread waits for no step once it has left its CPU.
+        debug_assert!(named != AWAITED, "a dead thread waits for its teardown");
+        let Some(node) = NonNull::new(named)
+        else
+        {
+            return false;
+        };
+        // SAFETY: live while a record names it; the lock is held.
+        let holder = unsafe { Self::state(node) }.holder;
+        // A thread leaves its CPU only after it offered what it held.
+        debug_assert!(
+            holder != Holder::Deleter,
+            "a dead thread still holds a teardown"
+        );
+        // SAFETY: as above.
+        let owner = unsafe { &node.as_ref().owner };
+        // The last access to a node that lies in a page (`List::end`). The record's
+        // own goes with the record.
+        owner.store(core::ptr::null_mut(), Ordering::Release);
+        record.node.store(core::ptr::null_mut(), Ordering::Relaxed);
+        if node == record.own()
+        {
+            if holder == Holder::Reaper
+            {
+                ends.lent = core::ptr::null();
+            }
+            else
+            {
+                // SAFETY: on the list, since the thread does not hold it (above).
+                unsafe { Self::unlink(ends, node, Holder::Deleter) };
+                // SAFETY: the lock is held.
+                *left = unsafe { record.swap(None) };
+            }
+        }
+        true
     }
 }
 
@@ -650,18 +738,18 @@ pub struct Ending(*const OwedDelete);
 
 impl Ending
 {
-    /// The page of the teardown that ended is back: cut the record's mark, under
-    /// the lock of `list`, on which the teardown was.
-    pub fn settle(self, list: &List)
+    /// The page of the teardown that ended is back: cut the record's mark. It
+    /// needs no lock: nobody else writes a record that is `ENDING`.
+    pub fn settle(self)
     {
-        list.with(|_| {
-            // SAFETY: `List::forget` waits for a record that is `ENDING`, so the
-            // owner is live until this store.
-            if let Some(owner) = unsafe { self.0.as_ref() }
-            {
-                owner.node.store(core::ptr::null_mut(), Ordering::Relaxed);
-            }
-        });
+        // SAFETY: `List::forget` waits for a record that is `ENDING`, so the owner
+        // is live until this store.
+        if let Some(owner) = unsafe { self.0.as_ref() }
+        {
+            // The last access to the record, as in `List::finish`. Whoever reads
+            // it also finds the page freed.
+            owner.node.store(core::ptr::null_mut(), Ordering::Release);
+        }
     }
 }
 
@@ -869,7 +957,7 @@ mod tests
             asked += 1;
             if asked == 3
             {
-                ending.take().unwrap().settle(&list);
+                ending.take().unwrap().settle();
             }
             false
         };
@@ -888,7 +976,7 @@ mod tests
         // SAFETY: taken above.
         let ending = unsafe { list.end(at(&left)) };
         assert!(ending.0.is_null(), "it names no record");
-        ending.settle(&list);
+        ending.settle();
     }
 
     // Guards: the words of a teardown that a stopped delete leaves are lost, taken by
@@ -1013,6 +1101,96 @@ mod tests
         assert_eq!(mine, Reclaimed::Rest(rest(&object)), "nobody else waits");
     }
 
+    // Guards: a lock of the whole machine taken by the free of every thread, on which
+    // the CPUs that free threads at once then wait for each other. A record that
+    // names no teardown is forgotten without the list's lock, whatever its thread
+    // deleted before: nothing, or a teardown that it ended or that the reaper did.
+    #[test]
+    fn a_thread_that_owes_no_delete_ends_without_the_lock()
+    {
+        /// The holds of the list's lock that forgetting `record` makes.
+        fn holds(list: &List, record: &OwedDelete) -> u32
+        {
+            let before = list.lock.holds();
+            // SAFETY: no thread of this record runs again.
+            assert_eq!(unsafe { list.forget(record) }, None);
+            list.lock.holds() - before
+        }
+
+        let list = List::new();
+        let object = Node::new();
+        let record = OwedDelete::new();
+        assert_eq!(holds(&list, &record), 0, "it never deleted");
+
+        assert_eq!(
+            offer(&list, rest(&object), &record, 7, Entry::First),
+            Ok(true)
+        );
+        // SAFETY: the record is this test's.
+        let mine = unsafe { list.reclaim(&record, NEVER) };
+        assert_eq!(mine, Reclaimed::Rest(rest(&object)));
+        record.settle();
+        assert_eq!(holds(&list, &record), 0, "it ended its delete");
+
+        assert_eq!(
+            offer(&list, rest(&object), &record, 7, Entry::First),
+            Ok(true)
+        );
+        assert_eq!(list.take(), Some(Taken::Rest(rest(&object))));
+        // SAFETY: taken above.
+        unsafe { list.finish() };
+        assert_eq!(holds(&list, &record), 0, "the reaper ended it");
+
+        let (record, page) = (OwedDelete::new(), Node::new());
+        // SAFETY: live, held by this test; the record is its own.
+        assert!(unsafe { list.offer(at(&page), Some((&record, 7))) }.owned);
+        assert_eq!(list.take(), Some(hosted(&page)));
+        // SAFETY: taken above.
+        unsafe { list.end(at(&page)) }.settle();
+        assert_eq!(holds(&list, &record), 0, "the reaper ended the space");
+
+        // And the end of a teardown whose delete never stopped.
+        let before = list.lock.holds();
+        // SAFETY: held by this test.
+        unsafe { list.end(at(&Node::new())) }.settle();
+        assert_eq!(list.lock.holds(), before, "no delete is to be told");
+    }
+
+    // Guards: a delete that takes the list's lock over and over while it waits for a
+    // step of the reaper's or for the page to go back, so that many at once keep the
+    // reaper from the lock.
+    #[test]
+    fn a_delete_that_waits_leaves_the_lock_alone()
+    {
+        const TURNS: u32 = 1000;
+        let list = List::new();
+        let (record, page) = (OwedDelete::new(), Node::new());
+        // SAFETY: live, held by this test; the record is its own.
+        assert!(unsafe { list.offer(at(&page), Some((&record, 7))) }.owned);
+        assert_eq!(list.take(), Some(hosted(&page)));
+        let before = list.lock.holds();
+        let (mut asked, mut ending) = (0, None);
+        let stopped = || {
+            asked += 1;
+            if asked == TURNS
+            {
+                // SAFETY: the reaper's part, played here, took it.
+                ending = Some(unsafe { list.end(at(&page)) });
+            }
+            if asked == 2 * TURNS
+            {
+                Option::take(&mut ending).unwrap().settle();
+            }
+            false
+        };
+        // SAFETY: the record is this test's.
+        let over = unsafe { list.reclaim(&record, stopped) };
+        assert_eq!(over, Reclaimed::Over);
+        // The reaper's one, and the delete's before, between and after its waits.
+        assert_eq!(list.lock.holds() - before, 4);
+        assert!(asked >= 2 * TURNS);
+    }
+
     // Guards: the end of a thread that waits for a step of the reaper's, which can
     // be the stop of a thread that waits for this one (it would hang here); the
     // words lost with the TCB, or torn down by both; and a step that writes the
@@ -1102,7 +1280,7 @@ mod tests
             let ending = unsafe { shared.list.end(node) };
             // SAFETY: the last reference to the model, boxed by the test.
             drop(unsafe { Box::from_raw(node.as_ptr().cast::<Model>()) });
-            ending.settle(&shared.list);
+            ending.settle();
             shared.ended.fetch_add(1, Ordering::Relaxed);
         }
         ended

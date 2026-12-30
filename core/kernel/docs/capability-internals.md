@@ -691,10 +691,35 @@ again, and its memory never waits for that thread.
 The thread's record of the delete is in its TCB (`OwedDelete`): the handle the call was made with,
 and the teardown, whose words lie there too when it is a `Rest`. The teardown's node, in the dying
 page or in the record, names the record. Either can go first, so both names are written under the
-list's lock alone, a leaf, and each is cut before what it names is freed: the teardown cuts the
-record's before its page goes back, and the dealloc of the thread cuts the node's. In between, while
-the page is being returned, the record says so (`ENDING`), and the thread's call or dealloc waits
-for the end of that one free, so a delete that returns finds the memory back.
+list's lock, a leaf, and each is cut before what it names is freed: the teardown cuts the record's
+before its page goes back, and the dealloc of the thread cuts the node's. In between, while the page
+is being returned, the record says so (`ENDING`), and the thread's call or dealloc waits for the end
+of that one free, so a delete that returns finds the memory back. The store that ends this wait is
+the only one made without the lock.
+
+**What a delete waits for here.** The list is one for the machine, and as many deletes can be
+stopped at once as there are threads, 128 of them running on 128 CPUs. What each can wait for has a
+bound that does not grow with that number, but for the lock's own holds:
+
+- **A thread that owes no delete takes no lock when it ends.** Its dealloc reads the record. A
+  record that names no teardown is not written again, since only its thread, which has left its
+  CPU, gives it one, and whoever cut the name did so as the last access to the record. So the free
+  of a thread meets no other CPU here, nor does the teardown of a `CSpace` or an address space
+  whose delete never stopped.
+- **A stopped delete holds the lock a fixed number of times between two steps of its own**: once to
+  give the teardown up, and at most three times to take it back, before and after each wait for the
+  reaper. A step lies between two rounds of these, and each hold changes a few links. The waits
+  themselves read the record alone, so waiting deletes do not keep the reaper from the lock.
+- **The lock has no queue** (`BargingLock`). A waiter waits for the CPU that holds it, never for
+  one that waits as well. The holds that can go before its own are a fixed number for each delete
+  running at that moment; a delete that goes before it again has made a step of its own meanwhile,
+  and so has the reaper.
+- **The wait for the reaper is for one step** of the thread's own teardown, whose bound is that of
+  a step ([§ Teardown](#teardown)), and for the free of its last page after it. It is not for the
+  reaper's turn: a teardown that is on the list is taken off it at once, wherever it stands.
+- **The bell is rung by whoever finds the list empty.** Its teardown stays on the list while it
+  rings, unless the reaper, awake then, takes it. So ringers do not gather at the bell's lock,
+  which a ring takes only when the reaper waits.
 
 **The end of a thread waits for no step of the reaper.** That step can be the stop of a thread that
 waits in turn for the ending one to leave its CPU. So the reaper takes the words of a `Rest` out of

@@ -38,7 +38,7 @@ use core::ptr::NonNull;
 #[cfg(not(test))]
 use super::hosted::Rest;
 use super::object::{CascadeStack, KernelObjectHeader, LastRef, ObjectType};
-use crate::sync::Spinlock;
+use crate::sync::BargingLock;
 
 /// The ends of the queue. Both are null when it is empty. The link of the last
 /// object names that object, so that a null link means that the object is on no
@@ -68,7 +68,7 @@ enum Given
 struct ReapQueue
 {
     /// A leaf lock: nothing is taken under it.
-    lock: Spinlock,
+    lock: BargingLock,
     ends: UnsafeCell<Ends>,
 }
 
@@ -81,7 +81,7 @@ impl ReapQueue
     const fn new() -> Self
     {
         Self {
-            lock: Spinlock::new(),
+            lock: BargingLock::new(),
             ends: UnsafeCell::new(Ends {
                 head: None,
                 tail: None,
@@ -92,14 +92,8 @@ impl ReapQueue
     /// Run `f` on the queue's ends under the lock.
     fn with<T>(&self, f: impl FnOnce(&mut Ends) -> T) -> T
     {
-        // SAFETY: paired with the unlock_raw below; the lock is a leaf, which
-        // no caller holds.
-        let saved = unsafe { self.lock.lock_raw() };
         // SAFETY: the lock is held, so this is the ends' only reference.
-        let out = f(unsafe { &mut *self.ends.get() });
-        // SAFETY: `saved` is this hold's.
-        unsafe { self.lock.unlock_raw(saved) };
-        out
+        self.lock.with(|| f(unsafe { &mut *self.ends.get() }))
     }
 
     /// Append the objects from `first` to `last`, linked to each other; returns

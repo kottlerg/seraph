@@ -545,10 +545,11 @@ their own orderings (§ Atomic Ordering Invariants). The words of the idle-CPU s
 tick reads them.
 
 **Lock primitive.** All locks above except the derivation tree lock are `crate::sync::Spinlock`
-(IRQ-disabling); the derivation tree lock is a bare spin lock (below). Hold-time MUST be bounded
-(target ~10 µs on x86_64); a registry walk's hold is one batch (rule 3) and a multi-waiter
-drain's one batch of wakes (rule 5); no page-table walks, buddy allocations, IPC
-syscalls, or other long-latency operations under any spinlock.
+(IRQ-disabling, first come first served); the derivation tree lock is a bare spin lock (below), and
+the two leaf locks of the reaper's work are `crate::sync::BargingLock` (IRQ-disabling, with no
+queue; below). Hold-time MUST be bounded (target ~10 µs on x86_64); a registry walk's hold is one
+batch (rule 3) and a multi-waiter drain's one batch of wakes (rule 5); no page-table walks, buddy
+allocations, IPC syscalls, or other long-latency operations under any spinlock.
 
 **Direct map split lock.** The lock of `mm::direct_map`'s table reserve, a `crate::sync::Spinlock`,
 serialises the reserve's free list and the splits of the direct map's 2 MiB leaves that draw from it
@@ -578,9 +579,20 @@ one thread's withdrawal and the free of one table each hold it once, for at most
 **Mapping-record lock.** The lock of an `Mmio` object's mapping records (`cap::mmio_mappings`), a
 `crate::sync::Spinlock`, is a leaf taken alone, for one look over the object's four records.
 
-**Reaper queue lock.** The lock of `cap::reaper`'s queue, a `crate::sync::Spinlock`, is a leaf taken
-alone: a hand-over takes it with no other lock held, for one push, and signals the reaper's bell, a
-notification with its own `sig.lock`, after it has released it; the reaper takes it for one pop.
+**Reaper queue lock.** The lock of `cap::reaper`'s queue, a `crate::sync::BargingLock`, is a leaf
+taken alone: a hand-over takes it with no other lock held, for one push, and signals the reaper's
+bell, a notification with its own `sig.lock`, after it has released it; the reaper takes it for one
+pop.
+
+**Unfinished-delete lock.** The lock of `cap::hosted`'s list, a `crate::sync::BargingLock`, is a
+leaf taken alone, for one change of the list. Only a delete that gives up its CPU before its
+teardown is over, the end of a thread that owes such a delete, and the reaper take it
+([capability-internals.md](capability-internals.md) § Unfinished Deletes, "What a delete waits for
+here").
+
+Both serve the whole machine and are held for a few instructions, so neither has a queue. A
+`Spinlock` passes to the CPU that has waited longest; on a machine whose virtual CPUs outnumber the
+host's, that CPU may not be running, and each one behind it waits for its turn on the host as well.
 
 **Bare spin locks (MUST).** The derivation tree lock (`cap::derivation::DERIVATION_LOCK`), the
 per-`MemoryObject` reader-writer lock, the per-`MemoryObject` retype-allocator lock, the `CSpace`

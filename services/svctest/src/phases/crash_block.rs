@@ -41,6 +41,13 @@
 //! tell that apart from a block lost otherwise by when each step was made after
 //! the fault:
 //!
+//! - crashd waits for procmgr's teardown of the declined process for
+//!   `TEARDOWN_BOUND`, 1 s. A logd that dies of its own fault answers until its
+//!   threads are stopped, and with its sink stalled it answers a flush
+//!   `FLUSHED`, so past that bound crashd may take the block for written and
+//!   sends nothing again. In `logd_restart`, a block missing with no cut line is
+//!   not checked when procmgr listed the killed logd for [`TORN_DOWN_WITHIN`] or
+//!   more after the kernel's line of the decline.
 //! - crashd waits on a logd that serves for `OWED_BOUND`, 5 s, after the
 //!   decline. `logd_crash_block` that has not seen the block's head within
 //!   [`HEAD_WITHIN`] of the fault lets the writer run and begins again with
@@ -63,8 +70,11 @@
 //!
 //! A whole block is the check made, however late it comes: a phase goes by the
 //! time alone only once crashd can send none any more, [`DELIVERS_FOR`] after the
-//! fault. A phase that has not checked the block logs that, with the time, and
-//! goes on.
+//! fault. A phase that has not checked the block logs that, with the block's id
+//! and the time, and goes on. The lines crashd sent before it gave a block up
+//! are in the log, so the host's check of the log's blocks
+//! (`xtask/src/crash_check.rs`) reads that line, and accepts the block of its id
+//! incomplete.
 
 use std::time::{Duration, Instant};
 
@@ -119,6 +129,12 @@ const DELIVERS_FOR: Duration = Duration::from_secs(13);
 /// the block's lines. A test wait bound.
 const SERVED_WITHIN: Duration = Duration::from_secs(5);
 
+/// How long after its fault's decline the killed logd may be listed for the
+/// block to be required of the next one: half of crashd's `TEARDOWN_BOUND`,
+/// since the kernel's line of the decline may be stamped later than crashd's
+/// wait began. A test wait bound.
+const TORN_DOWN_WITHIN: Duration = Duration::from_millis(500);
+
 /// What the kernel's line of a fault crashd declined holds before the block's
 /// id, in hexadecimal.
 const DECLINED_TAG: &str = "handler declined, reason=0x";
@@ -165,14 +181,21 @@ fn crashd_staged(phase: &str) -> bool
     super::svcmgr::recipe_staged(CRASHD_STAGED_PATH, phase)
 }
 
-/// A fault crashd reports: the process, when it was made to fault, and the id
-/// of its block, once known.
+/// A fault crashd reports: the process, when it was made to fault, and what is
+/// known of its block and its decline.
 struct Reported
 {
     badge: u64,
     /// Microseconds since boot, no later than the fault.
     at_us: u64,
+    /// The block's id, once a line of the block named the process.
     id: Option<String>,
+    /// The stamp and the id of the first fault the kernel logged as declined by
+    /// crashd since.
+    declined: Option<(u64, String)>,
+    /// When the process was no longer listed, microseconds since boot, when it is
+    /// the logd that took the block.
+    own_logd_gone_us: Option<u64>,
     /// How long after the fault the logd that took the block's head was dead,
     /// when the fault was not its own.
     logd_dead: Option<Duration>,
@@ -186,6 +209,8 @@ impl Reported
             badge,
             at_us: elapsed_us(),
             id: None,
+            declined: None,
+            own_logd_gone_us: None,
             logd_dead: None,
         }
     }
@@ -200,6 +225,34 @@ impl Reported
     fn elapsed(&self) -> Duration
     {
         self.until(elapsed_us())
+    }
+
+    /// The block's id, when known: that of a block whose lines name the process,
+    /// or that of the first fault declined since.
+    fn block_id(&self) -> Option<&str>
+    {
+        self.id
+            .as_deref()
+            .or_else(|| self.declined.as_ref().map(|(_, id)| id.as_str()))
+    }
+
+    /// How long after the decline of its own fault logd was still listed.
+    fn torn_down_after(&self) -> Option<Duration>
+    {
+        let (declined_us, _) = self.declined.as_ref()?;
+        Some(Duration::from_micros(
+            self.own_logd_gone_us?.saturating_sub(*declined_us),
+        ))
+    }
+
+    /// What a phase logs of a block it did not check, for the reason `why`. The
+    /// host's check of the log's blocks reads the id.
+    fn unchecked(&self, why: &str) -> String
+    {
+        self.block_id().map_or_else(
+            || format!("is NOT CHECKED: {why}"),
+            |id| format!("is {}{id}: {why}", crash_report::UNCHECKED_TAG),
+        )
     }
 
     /// Keep the block's id when `line`, one of a block's, names the process, and
@@ -229,9 +282,7 @@ struct Seen
 }
 
 /// What the logd serving now holds of the block of `fault`, by its history,
-/// read for `progress`; `None` when no logd answered the read in full. The id of
-/// a block none of whose lines names the process is that of the first fault the
-/// kernel logged as declined by crashd since.
+/// read for `progress`; `None` when no logd answered the read in full.
 fn look_for(progress: &mut Progress, fault: &mut Reported) -> Option<Seen>
 {
     let mut lines: Vec<(u64, String)> = Vec::new();
@@ -271,8 +322,8 @@ fn look_for(progress: &mut Progress, fault: &mut Reported) -> Option<Seen>
     {
         fault.named_in(line);
     }
-    let id = fault.id.clone().or(declined.map(|(_, id)| id));
-    let cut = id.and_then(|id| {
+    fault.declined = declined.or(fault.declined.take());
+    let cut = fault.block_id().and_then(|id| {
         let named = format!("report id={id} cut: ");
         cuts.iter()
             .find(|(_, text)| text.contains(&named))
@@ -321,30 +372,41 @@ fn await_block(query: u64, fault: &mut Reported, phase: &str) -> String
                 && after > SERVED_WITHIN
                 && cut >= AGAIN_FOR
             {
-                return format!(
-                    "is NOT CHECKED: logd's next instance first answered {} ms after the fault, \
-                     and crashd gave the report up at {} ms, its bound past",
+                return fault.unchecked(&format!(
+                    "logd's next instance first answered {} ms after the fault, and crashd gave \
+                     the report up at {} ms, its bound past",
                     after.as_millis(),
                     cut.as_millis()
-                );
+                ));
             }
             if asked >= DELIVERS_FOR && after > AGAIN_FOR
             {
-                return format!(
-                    "is NOT CHECKED: logd's next instance first answered {} ms after the fault, \
-                     past crashd's bound",
+                return fault.unchecked(&format!(
+                    "logd's next instance first answered {} ms after the fault, past crashd's \
+                     bound",
                     after.as_millis()
-                );
+                ));
             }
             if asked >= DELIVERS_FOR
                 && let Some(dead) = fault.logd_dead
                 && dead >= OWED_FOR
             {
-                return format!(
-                    "is NOT CHECKED: logd was dead only {} ms after the fault, when crashd may \
-                     have given the report up",
+                return fault.unchecked(&format!(
+                    "logd was dead only {} ms after the fault, when crashd may have given the \
+                     report up",
                     dead.as_millis()
-                );
+                ));
+            }
+            if asked >= DELIVERS_FOR
+                && cut.is_none()
+                && let Some(listed) = fault.torn_down_after()
+                && listed >= TORN_DOWN_WITHIN
+            {
+                return fault.unchecked(&format!(
+                    "logd was listed for {} ms after the decline of its fault, when crashd may \
+                     have taken the report for written",
+                    listed.as_millis()
+                ));
             }
         }
         if let Some(why) = progress.ended()
@@ -353,8 +415,9 @@ fn await_block(query: u64, fault: &mut Reported, phase: &str) -> String
                 "{phase}: logd's next instance, which first answered {served:?} after the fault, \
                  holds no complete crash report about process {:#x}, whose lines the last one \
                  took and died with; crashd's line that it gave the report up: {cut:?} after the \
-                 fault: {why}",
-                fault.badge
+                 fault; the killed logd listed for {:?} after its fault's decline: {why}",
+                fault.badge,
+                fault.torn_down_after()
             );
         }
         std::thread::sleep(POLL_INTERVAL);
@@ -442,6 +505,7 @@ pub(super) fn kill_logd(caps: &Caps, killed: u64, phase: &str) -> String
     let mut fault = Reported::new(killed);
     super::logd_restart::kill(authority, killed, phase);
     await_unlisted(caps, killed, phase);
+    fault.own_logd_gone_us = Some(elapsed_us());
     drop(stopped);
     logd_sinks::detach(authority, serial, threads, "serial");
     let came = await_block(caps.logd_query, &mut fault, phase);

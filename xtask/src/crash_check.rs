@@ -25,6 +25,12 @@
 //! else, leaves its block incomplete, and so does a marker torn within its own
 //! bytes.
 //!
+//! One block may be incomplete: one that svctest's own log line says it did not
+//! check (`crash_report::UNCHECKED_TAG`), since logd's restart took so long that
+//! crashd's bounds passed (services/svctest/README.md). The phase that wrote the
+//! line had measured the times, and the block then holds what crashd sent until
+//! it gave up. The run's report names each such block ([`Summary::note`]).
+//!
 //! With [`CrashReportExpect::Reports`], the log must also hold, for the
 //! `crashme` fixture the svctest boot runs, one `vm` and one `exception`
 //! block of its main thread and one `exception` block of a spawned thread,
@@ -39,7 +45,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::error::{Context as _, Result, bail};
-use crash_report::{BEGIN_TAG, Block, END_TAG, FIELD_TAG, VERSION};
+use crash_report::{BEGIN_TAG, Block, Defect, END_TAG, FIELD_TAG, UNCHECKED_TAG, VERSION};
 
 use crate::cli::CrashReportExpect;
 use crate::crash_log::reclaimed_names;
@@ -47,6 +53,9 @@ use crate::whole_lines::{KERNEL_NAME, StallLine, console_line, is_subsequence, s
 
 /// The log name of the fixture whose three reports the svctest boot leaves.
 const FIXTURE: &str = "crashme";
+
+/// The log name of the service test, whose line names a block it did not check.
+const SVCTEST: &str = "svctest";
 
 /// The kernel's decline line, up to its reason
 /// (`report_user_kill` in `core/kernel/src/ipc/fault.rs`).
@@ -63,6 +72,19 @@ const FIXTURE_BLOCKS: [(&str, &str); 3] = [
     ("exception", "main"),
     ("exception", "spawned"),
 ];
+
+/// The ids of the blocks svctest's lines in `log` say it did not check.
+fn unchecked_ids(log: &str) -> BTreeSet<u64>
+{
+    log.lines()
+        .filter_map(console_line)
+        .filter(|&(name, _)| name == SVCTEST)
+        .filter_map(|(_, text)| {
+            let (_, after) = text.split_once(UNCHECKED_TAG)?;
+            u64::from_str_radix(after.get(..16)?, 16).ok()
+        })
+        .collect()
+}
 
 /// The tid of each of the kernel's `fault unhandled` decline lines, by the
 /// decline reason it prints.
@@ -258,16 +280,39 @@ fn check_fixture_block(block: &Block, thread: &str, log: &str) -> Result<()>
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Summary
 {
-    /// The report blocks, every one checked.
+    /// The report blocks, every one checked but for those of `unchecked`.
     pub(crate) blocks: usize,
+    /// The reports svctest says it did not check, by id, whether the log holds
+    /// lines of them or none.
+    unchecked: BTreeSet<u64>,
     /// The blocks with field lines taken as torn, by id, and how many each.
     torn: Vec<(u64, usize)>,
 }
 
 impl Summary
 {
-    /// The note a run's report carries for the lines taken as torn, or `None`.
+    /// The note a run's report carries for the lines taken as torn and the
+    /// reports not checked, or `None`.
     pub(crate) fn note(&self) -> Option<String>
+    {
+        let unchecked: Vec<String> = self
+            .unchecked
+            .iter()
+            .map(|id| format!("{id:016x}"))
+            .collect();
+        let unchecked = (!unchecked.is_empty()).then(|| {
+            format!(
+                "report(s) svctest did not check, logd's restart having outlasted crashd's \
+                 bounds: {}",
+                unchecked.join(", ")
+            )
+        });
+        let notes: Vec<String> = self.torn_note().into_iter().chain(unchecked).collect();
+        (!notes.is_empty()).then(|| notes.join("; "))
+    }
+
+    /// [`Summary::note`]'s part for the lines taken as torn.
+    fn torn_note(&self) -> Option<String>
     {
         let lines: usize = self.torn.iter().map(|&(_, lines)| lines).sum();
         let blocks: Vec<String> = self
@@ -531,11 +576,17 @@ fn read_blocks(log: &str) -> (Vec<Block>, Vec<(u64, usize)>)
 pub(crate) fn check_log(log: &str, expect: CrashReportExpect) -> Result<Summary>
 {
     let (blocks, torn) = read_blocks(log);
+    let unchecked = unchecked_ids(log);
+    let mut whole: Vec<&Block> = Vec::new();
     for block in &blocks
     {
-        block
-            .check()
-            .map_err(|defect| crate::error::err!("block {:016x}: {defect:?}", block.id))?;
+        match block.check()
+        {
+            Ok(()) => whole.push(block),
+            Err(Defect::Incomplete) if unchecked.contains(&block.id) =>
+            {}
+            Err(defect) => bail!("block {:016x}: {defect:?}", block.id),
+        }
     }
     match expect
     {
@@ -560,8 +611,9 @@ pub(crate) fn check_log(log: &str, expect: CrashReportExpect) -> Result<Summary>
                 // A block whose kind, thread or badge was in a torn line may be
                 // the fixture's, when none says that it is.
                 let matching = |wanted: Match| {
-                    blocks
+                    whole
                         .iter()
+                        .copied()
                         .filter(move |b| matches_fixture(b, (kind, thread), names) == wanted)
                 };
                 if let Some(block) = matching(Match::Is).next()
@@ -582,6 +634,7 @@ pub(crate) fn check_log(log: &str, expect: CrashReportExpect) -> Result<Summary>
     }
     Ok(Summary {
         blocks: blocks.len(),
+        unchecked,
         torn,
     })
 }
@@ -746,9 +799,85 @@ mod tests
             check_log(&fixture_reports(&regs), CrashReportExpect::Reports).unwrap(),
             Summary {
                 blocks: 3,
+                unchecked: BTreeSet::new(),
                 torn: Vec::new()
             }
         );
+    }
+
+    /// The fixture's log with the first `lines` lines of a block `0xdd` more,
+    /// what a report leaves that crashd gave up partway, and then `said`.
+    fn log_cut_after(lines: usize, said: &str) -> String
+    {
+        let mut regs = [0u64; 21];
+        regs[RSP] = 0x7fff_f000;
+        let mut log = fixture_reports(&regs);
+        let fault = Fault::Exception { code: 1, aux: 0 };
+        let mut sent = 0usize;
+        fixture_report(0xdd, fault, &regs).emit(|line| {
+            if sent < lines
+            {
+                write!(log, "[    2.500000] NOTICE [crashd] {line}\r\n").unwrap();
+            }
+            sent += 1;
+        });
+        log.push_str(said);
+        log
+    }
+
+    /// svctest's line of the block `id`, under the sender's name `name`.
+    fn unchecked_line(name: &str, id: u64) -> String
+    {
+        format!(
+            "[   13.500000] INFO   [{name}] logd_restart: the report of logd's fault is \
+             {UNCHECKED_TAG}{id:016x}: logd's next instance first answered 9000 ms after the \
+             fault, and crashd gave the report up at 11000 ms, its bound past\r\n"
+        )
+    }
+
+    // Defect caught: a report crashd gave up partway within a slow restart of
+    // logd, which the svctest phase accepts, failing the boot as incomplete.
+    #[test]
+    fn an_incomplete_block_svctest_did_not_check_passes_and_is_noted()
+    {
+        let log = log_cut_after(12, &unchecked_line("svctest", 0xdd));
+        let summary = check_log(&log, CrashReportExpect::Reports).unwrap();
+        assert_eq!(summary.blocks, 4);
+        assert!(summary.note().unwrap().contains("00000000000000dd"));
+    }
+
+    #[test]
+    fn an_incomplete_block_no_line_of_svctest_names_fails()
+    {
+        let cut = "[   13.400000] WARN   [crashd] report id=00000000000000dd cut: 30 lines not \
+                   logged, 12 not known to be written\r\n";
+        for said in [
+            String::new(),
+            cut.to_string(),
+            unchecked_line("svctest", 0xde),
+            unchecked_line("crashme", 0xdd),
+        ]
+        {
+            let log = log_cut_after(12, &said);
+            let err = check_log(&log, CrashReportExpect::Reports).unwrap_err();
+            assert!(format!("{err:#}").contains("Incomplete"), "{said}: {err:#}");
+        }
+    }
+
+    // A fixture's own report is required whole whatever a line says of it.
+    #[test]
+    fn a_fixture_block_svctest_did_not_check_does_not_stand_for_the_fixtures()
+    {
+        let regs = [0u64; 21];
+        let log = fixture_reports(&regs);
+        let end = format!("{END_TAG} id=00000000000000aa");
+        let cut: String = log
+            .lines()
+            .filter(|line| !line.contains(&end))
+            .flat_map(|line| [line, "\n"])
+            .chain([unchecked_line("svctest", 0xaa).as_str()])
+            .collect();
+        check_log(&cut, CrashReportExpect::Reports).unwrap_err();
     }
 
     #[test]

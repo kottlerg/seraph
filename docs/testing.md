@@ -1213,6 +1213,13 @@ when it still ends in a marker or value, and its value is held against nothing. 
 as torn, and a block may lack as many lines as are torn in such spans between its markers ([crashd
 Block Format § Delivery](../services/crashd/docs/block-format.md#delivery) says which lines count).
 A line that is absent beyond those, or torn elsewhere, fails the check.
+
+One incomplete block is accepted: one whose id a line of svctest's names as not checked. On a host
+so slow that logd's restart outlasts crashd's bounds, crashd gives a report up, partway when the
+next logd came just before the bound, and those phases log that, with the id and the times they
+measured ([services/svctest/README.md](../services/svctest/README.md)). The run's report names each
+such report, whether the log holds lines of it or none.
+
 - `--crash-reports reports` reads an svctest boot of a set that stages crashd, whose `crashd_faults`
   phase runs the `crashme` fixture
   ([services/fixtures/crashme/README.md](../services/fixtures/crashme/README.md)): the log must also

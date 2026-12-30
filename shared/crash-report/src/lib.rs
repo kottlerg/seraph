@@ -48,6 +48,12 @@ pub const FIELD_TAG: &str = "CRASH";
 /// The end marker's tag.
 pub const END_TAG: &str = "CRASH-END";
 
+/// What svctest's log line of a report it did not check, for a restart of logd
+/// that outlasted crashd's bounds, holds before the block's id, sixteen
+/// hexadecimal digits. `cargo xtask run --crash-reports` reads the line, and
+/// accepts that block incomplete.
+pub const UNCHECKED_TAG: &str = "NOT CHECKED, id=";
+
 /// Most instruction bytes a report carries, from the instruction pointer on.
 pub const MAX_CODE_BYTES: usize = 16;
 

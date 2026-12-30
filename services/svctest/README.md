@@ -910,9 +910,15 @@ on a slow host it may give a report up. Each phase then logs that the report is 
 the time, and goes on, in these cases alone: the next instance first answered later than 5 s after
 the fault and holds crashd's line that the report is cut, stamped 10 s or more after the fault; it
 first answered later than 10 s after the fault; or, in `logd_crash_block`, logd was dead only 5 s or
-more after the child's fault. The last two are taken only once crashd can send no line any more, 13
-s after the fault, and a report found whole until then is the check made. Any other missing report
-fails the phase.
+more after the child's fault; or, in `logd_restart`, procmgr listed the killed logd for 0.5 s or
+more after the decline of its fault and the log holds no cut line: crashd waits 1 s for that
+teardown, after which a logd that still answers may tell it that the report is written. The last
+three are taken only once crashd can send no line any more, 13 s after the fault, and a report found
+whole until then is the check made. Any other missing report fails the phase.
+
+The line names the report's id (`crash_report::UNCHECKED_TAG`). `cargo xtask run --crash-reports`
+reads it, accepts that report incomplete, which it is when crashd gave it up partway, and names it
+in the run's report ([docs/testing.md](../../docs/testing.md#crash-reports) § Crash reports).
 
 Every logd query svctest makes through `caps[6]`, and every stream send of the
 `logd-name-probe-child` and `logd-reclaim-child`, is bounded by `LOGD_CALL_BOUND` (5 s): a query

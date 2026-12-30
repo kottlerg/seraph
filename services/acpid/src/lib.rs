@@ -8,14 +8,17 @@
 //! routes ([`bridge`]), run by the [`aml`] evaluator over any [`aml::Host`], and
 //! where a served table sits in its region's mapping ([`table`]); the
 //! decoding and evaluation of the power requests acpid serves ([`power`]);
-//! the fixed and general-purpose events it dispatches ([`events`]); and the
-//! PCI hotplug events of the firmware's `Notify` ([`hotplug`]).
+//! the fixed and general-purpose events it dispatches ([`events`]); the
+//! interrupt lines of the Generic Event Devices and the control-method power
+//! buttons ([`event_device`]); and the PCI hotplug events of the firmware's
+//! `Notify` ([`hotplug`]).
 //!
 //! The binary (`main.rs`) gives the evaluator a host that reaches the
 //! hardware through the grants devmgr makes, logs the failures this library
 //! returns, and pushes its results to devmgr.
 
 pub mod bridge;
+pub mod event_device;
 pub mod events;
 pub mod hotplug;
 pub mod power;
@@ -25,9 +28,9 @@ pub mod walk;
 #[cfg(test)]
 mod sim;
 
-use aml::Fault;
 use aml::encoding::Seg;
 use aml::namespace::NodeId;
+use aml::{Data, Fault};
 
 /// One evaluation that did not give a usable value: the object whose child
 /// was evaluated, the child's name, and why.
@@ -95,6 +98,26 @@ impl core::fmt::Display for CallError
             Self::Status(label) => write!(f, "label={label:#x}"),
             Self::Malformed => f.write_str("malformed reply"),
         }
+    }
+}
+
+/// Whether the `_HID` or `_CID` value `id` names the device id `name`: as an
+/// id string, as an EISA id integer when `name` has that form (three letters,
+/// four hexadecimal digits), or, for a `_CID`, as an element of a package of
+/// either.
+fn names_device(id: &Data, name: &[u8]) -> bool
+{
+    match id
+    {
+        Data::Integer(v) =>
+        {
+            <[u8; 7]>::try_from(name).is_ok_and(|name| *v == u64::from(bridge::eisa_id(name)))
+        }
+        Data::String(s) => s.as_slice() == name,
+        Data::Package(ids) => ids
+            .iter()
+            .any(|i| matches!(i, Data::Integer(_) | Data::String(_)) && names_device(i, name)),
+        Data::Uninitialized | Data::Buffer(_) | Data::Name(_) | Data::Ref(_) => false,
     }
 }
 

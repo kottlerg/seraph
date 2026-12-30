@@ -671,6 +671,9 @@ responsibilities are:
     and status registers, `RESET_REG` in the memory or the I/O space, and, on x86-64, the SCI's
     `Interrupt`, a derivation of the line it holds for the boot
     ([acpid and devmgr](../../acpid/docs/devmgr.md) § Capabilities).
+  - devmgr serves acpid the `Interrupt` of each interrupt that devmgr's own reading of the DSDT and
+    the SSDTs, once at its start, finds in the `_CRS` of a Generic Event Device, and refuses any
+    other ([acpid and devmgr](../../acpid/docs/devmgr.md) § Event lines).
   - Every acpid request but `QUERY_ACPI_RESOURCES` for a register block (the PM1a and GPE0
     blocks and `SMI_CMD`) runs on the control thread
     ([acpid and devmgr](../../acpid/docs/devmgr.md) § Ordering).
@@ -680,8 +683,9 @@ responsibilities are:
   time, on the control thread. They are gated on `SLEEP_AUTHORITY`, which only the seed-only
   `devmgr.sleep` cap carries, seeded by svctest's recipes alone. From the first step to the last
   answer devmgr runs no bind pass, restart or hotplug job, leaving each posted for the phase's end,
-  answers `ACPI_HOTPLUG` and, while no IOMMU unit may be called, the request for the SCI with
-  `BUSY`, and it keeps the poller off the slots from the save of the configuration space on.
+  answers `ACPI_HOTPLUG` and, while no IOMMU unit may be called, the requests for the SCI and an
+  event device's interrupt with `BUSY`, and it keeps the poller off the slots from the save of the
+  configuration space on.
 - **Handle hotplug** — devmgr finds the PCI Express hotplug slots in the boot scan and manages
   each under a native-control grant (its host bridge's `_OSC`, or the platform description
   table's `pcie_native_hotplug`). A poller thread reads each managed slot's Slot Status every
@@ -755,11 +759,12 @@ the RISC-V IOMMU driver, keeping its own cap of each for a restart (see
 A registry worker is held by its request until it replies. Three kinds of request wait for the
 control thread meanwhile: a step of a system sleep's device phase (`SLEEP_STEP`, `WAKE_STEP`,
 `ABORT_STEP`); each acpid request it answers (`ACPI_REGION_GRANT`, `ACPI_PCI_CONFIG`, `OSC_RESULT`,
-`BRIDGE_WINDOWS`, `PRT_TABLE`, `ACPI_HOTPLUG`, `QUERY_ACPI_RESOURCES` for the SCI, the reset and the
-sleep registers) with `QUERY_HOST_BRIDGE`, and a `QUERY_DEVICE` or `QUERY_DEVICE_LOCATION` whose
-answer a posted job can still change, that of a driver withdrawn for a sleep among them, until the
-phase is over. devmgr bounds them, so neither a compromised acpid nor the holders of a class SEND
-can hold every worker (`firmware::waits::Waits`, under the registry's lock):
+`BRIDGE_WINDOWS`, `PRT_TABLE`, `ACPI_HOTPLUG`, `QUERY_ACPI_RESOURCES` for the SCI, an event device's
+interrupt, the reset and the sleep registers) with `QUERY_HOST_BRIDGE`, and a `QUERY_DEVICE` or
+`QUERY_DEVICE_LOCATION` whose answer a posted job can still change, that of a driver withdrawn for a
+sleep among them, until the phase is over. devmgr bounds them, so neither a compromised acpid nor
+the holders of a class SEND can hold every worker (`firmware::waits::Waits`, under the registry's
+lock):
 
 - one step holds a worker at a time, in a place of its own, and a second is refused, so the phase
   goes on whatever else waits;

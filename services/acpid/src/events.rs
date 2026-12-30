@@ -149,9 +149,10 @@ impl Layout
     }
 }
 
-/// How a GPE's method is triggered: `_Lxx` for a level-triggered GPE, whose
-/// status is cleared after the method, `_Exx` for an edge-triggered one,
-/// whose status is cleared before it (ACPI 6.5 § 5.6.4.1).
+/// How a GPE is triggered: `_Lxx` for a level-triggered GPE, whose status is
+/// cleared after the method, `_Exx` for an edge-triggered one, whose status is
+/// cleared before it (ACPI 6.5 § 5.6.4.1). An event device's line has the same
+/// two ([`crate::event_device`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trigger
 {

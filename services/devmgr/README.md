@@ -24,7 +24,8 @@ devmgr/
 │                                   #   bounds), the served-class table,
 │                                   #   the AML `Device` walker (on `shared/aml`'s encodings
 │                                   #   and resource-template decoder), platform device
-│                                   #   records, the platform description table parser,
+│                                   #   records, the Generic Event Devices' interrupts,
+│                                   #   the platform description table parser,
 │                                   #   PCI device records (states, appends, INTx routes),
 │                                   #   acpid's side (request decode, region policy,
 │                                   #   configuration access, per-bridge results), PCI

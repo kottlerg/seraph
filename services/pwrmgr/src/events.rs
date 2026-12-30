@@ -3,7 +3,7 @@
 
 // services/pwrmgr/src/events.rs
 
-//! The x86-64 event thread's watch on acpid's `WAIT_EVENT`
+//! The event thread's watch on acpid's `WAIT_EVENT`
 //! (`ipc::acpid_labels::WAIT_EVENT`): the reading of each answer, and when
 //! the call is made again. acpid holds the call until an event is pending, so
 //! an answer that comes without one is a superseded call, a refusal, or an

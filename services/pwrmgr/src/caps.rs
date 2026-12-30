@@ -16,8 +16,9 @@
 //!   SEND on devmgr's registry endpoint (the `devmgr.shutdown` seed), through
 //!   which the RISC-V arch module acquires the SBI shutdown authority.
 //! * `caps[2]` = `POWER_AUTHORITY`-badged SEND on acpid's service endpoint
-//!   (the `acpid.power` seed), through which the x86-64 arch module reaches
-//!   the ACPI sleep and reset registers and waits for the power button.
+//!   (the `acpid.power` seed), through which pwrmgr waits for the power
+//!   button and the x86-64 arch module reaches the ACPI sleep and reset
+//!   registers.
 //! * `caps[3]` = `LOG_FLUSH_AUTHORITY`-badged SEND on logd's master log
 //!   endpoint (the `logd.flush` seed), through which pwrmgr waits for the
 //!   log to be written before it powers off or resets
@@ -32,9 +33,10 @@
 //!   after its seeds; an entry on it is a core death (docs/supervision.md
 //!   § Core Set and System Death).
 //!
-//! The target's arch module ([`crate::arch::current`]) keeps the seed it
-//! uses and deletes the other; the hardware cap it holds for the core-death
-//! power-off is one it acquires through that seed.
+//! The target's arch module ([`crate::arch::current`]) acquires the hardware
+//! cap it holds for the core-death power-off through one of the first two
+//! seeds: `acpid.power` on x86-64, which deletes `devmgr.shutdown` unused, and
+//! `devmgr.shutdown` on RISC-V, which deletes it after that.
 
 use std::os::seraph::StartupInfo;
 
@@ -82,14 +84,4 @@ pub fn request_bootstrap(info: &StartupInfo, ipc_buf: *mut u64) -> Option<Bootst
         sessions,
         core_death,
     })
-}
-
-/// Delete `cap` when it is a slot (non-zero): a seed the arch module does
-/// not use.
-pub fn drop_unused(cap: u64)
-{
-    if cap != 0
-    {
-        let _ = syscall::cap_delete(cap);
-    }
 }

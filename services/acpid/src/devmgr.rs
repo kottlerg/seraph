@@ -4,13 +4,14 @@
 // services/acpid/src/devmgr.rs
 
 //! acpid's calls to devmgr over the `devmgr.acpi` SEND: the tables, the
-//! fixed register blocks, the region grants and configuration-space
-//! accesses the evaluator asks for, and the pushes of each host bridge's
-//! results.
+//! fixed register blocks, the event devices' lines, the region grants and
+//! configuration-space accesses the evaluator asks for, and the pushes of each
+//! host bridge's results.
 
 use std::cell::Cell;
 use std::marker::PhantomData;
 
+use acpid::event_device::Interrupt;
 use ipc::{IpcMessage, devmgr_busy, devmgr_errors, devmgr_labels};
 
 pub use acpid::CallError;
@@ -38,6 +39,17 @@ pub struct Grant
     pub base: u64,
     /// The length in ports or bytes.
     pub len: u64,
+}
+
+/// An event device's line served by `QUERY_ACPI_RESOURCES`.
+pub struct EventLineGrant
+{
+    /// An `Interrupt` capability on the line, acpid's to register.
+    pub cap: u64,
+    /// The line's GSI.
+    pub gsi: u64,
+    /// The `SYS_IRQ_REGISTER` mode the line is routed in.
+    pub mode: u64,
 }
 
 /// One thread's calls through acpid's SEND on devmgr's registry endpoint, from
@@ -116,6 +128,33 @@ impl Devmgr
             cap,
             base: reply.word(0),
             len: reply.word(1),
+        })
+    }
+
+    /// The line of an event device's `interrupt`.
+    pub fn event_line(&self, interrupt: Interrupt) -> Result<EventLineGrant, CallError>
+    {
+        let kind = if interrupt.isa
+        {
+            devmgr_labels::ACPI_EVENT_LINE_ISA
+        }
+        else
+        {
+            devmgr_labels::ACPI_EVENT_LINE_GSI
+        };
+        let reply = self.call(
+            devmgr_labels::QUERY_ACPI_RESOURCES,
+            &[
+                devmgr_labels::ACPI_EVENT_LINE,
+                u64::from(interrupt.number),
+                kind,
+            ],
+        )?;
+        let cap = *reply.caps().first().ok_or(CallError::Malformed)?;
+        Ok(EventLineGrant {
+            cap,
+            gsi: reply.word(0),
+            mode: reply.word(1),
         })
     }
 

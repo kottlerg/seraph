@@ -18,6 +18,8 @@ acpid/
     ├── lib.rs            # Host-tested library: `Failure`, `Why`, devmgr's `CallError`
     ├── power.rs          # Power requests: decode, `\_S5_`, `\_PTS`
     ├── events.rs         # The fixed power button and the GPEs: arm, scan, dispatch, re-enable
+    ├── event_device.rs   # Generic Event Devices and control-method power buttons: discovery,
+    │                     # each line's method, what is armed for a sleep, the last take
     ├── hotplug.rs        # PCI hotplug: the `Notify` values, the slot's port, `_EJ0` and `_OST`
     ├── walk.rs           # The `_STA` / `_INI` initialization walk
     ├── bridge.rs         # Host bridges: `_HID`/`_CID`, `_SEG`, `_BBN`, `_OSC`, `_CRS`, `_PRT`
@@ -29,6 +31,7 @@ acpid/
     ├── devmgr.rs         # The calls acpid makes on devmgr
     ├── platform.rs       # The evaluator's `Host`: region grants, configuration access
     ├── startup.rs        # The start-up sequence and the pushes
+    ├── event_lines.rs    # The event devices' interrupts: from devmgr, the event-line thread
     ├── server.rs         # The work loop, the receivers, the event and hotplug threads,
     │                     # `WAIT_EVENT`, `QUERY_SLEEP`
     └── arch/
@@ -36,12 +39,14 @@ acpid/
         ├── x86_64/mod.rs     # ACPI mode, port I/O, the APIC model, PM1a_CNT or the
         │                     # sleep control and status registers, RESET_REG,
         │                     # the event blocks and the SCI
-        └── riscv64/mod.rs    # No I/O space, one interrupt model, no power registers or events
+        └── riscv64/mod.rs    # No I/O space, one interrupt model, no power registers, no
+                              # fixed events
 ```
 
-The library (`lib.rs`, `walk.rs`, `bridge.rs`, `table.rs`, `power.rs`, `events.rs`, `hotplug.rs`)
-holds the evaluation logic and is host-tested over the QEMU tables `shared/aml/fixtures/` holds; the
-binary gives it a `Host` that reaches hardware only through devmgr.
+The library (`lib.rs`, `walk.rs`, `bridge.rs`, `table.rs`, `power.rs`, `events.rs`,
+`event_device.rs`, `hotplug.rs`) holds the evaluation logic and is host-tested over the QEMU tables
+`shared/aml/fixtures/` holds; the binary gives it a `Host` that reaches hardware only through
+devmgr.
 
 ---
 
@@ -57,8 +62,11 @@ below one that has its own ([docs/startup.md](docs/startup.md)). It pushes the r
 which keeps those that agree with its boot records and serves them per bridge with
 `QUERY_HOST_BRIDGE` ([docs/devmgr.md](docs/devmgr.md) § Pushes). On x86-64 it then takes the SCI and
 handles the ACPI events: the fixed power button, which it reports to pwrmgr, and the general-purpose
-events (GPEs), whose `\_GPE` methods it runs (§ Events). It posts the firmware's PCI hotplug events
-to devmgr and completes each with the slot's `_EJ0` and `_OST` (§ Hotplug).
+events (GPEs), whose `\_GPE` methods it runs (§ Events). On both architectures it takes the
+interrupts of the machine's Generic Event Devices, runs the method of each that fires, and reports a
+press of a control-method power button to pwrmgr as it does the fixed one's (§ Event devices). It
+posts the firmware's PCI hotplug events to devmgr and completes each with the slot's `_EJ0` and
+`_OST` (§ Hotplug).
 
 acpid is a provider: its recipe's `provides = acpid.power:client+power` makes svcmgr create its
 service endpoint and publish on it the seed-only `acpid.power`, carrying the `POWER_AUTHORITY`
@@ -124,9 +132,9 @@ and a refused request's capabilities are deleted. The handler then checks the ar
   replies `SUCCESS` with the pending events in `data[0]` (`EVENT_POWER_BUTTON`) (§ Events). One
   call waits at a time: a later `WAIT_EVENT` takes its place and the earlier one is replied
   `SUPERSEDED`, so the other receiver stays free for `SLEEP`, `QUERY_SLEEP` and `RESET`.
-  `NO_DEVICE` when
-  acpid has no event to wait for: no SCI, no PM1a event block, or a FADT that declares no fixed
-  power button, and always on RISC-V.
+  `NO_DEVICE` when acpid has no event to wait for: neither a fixed power button (a FADT that
+  declares one, the SCI and the PM1a event block) nor a control-method one whose press can reach
+  acpid (§ Event devices). QEMU's `virt` has neither.
 
 On the success path of `SLEEP` and `RESET` the platform powers off or resets and no reply arrives. A
 `SUCCESS` reply to `SLEEP` means the platform still runs 10 s after the writes, and to `RESET` that
@@ -195,8 +203,49 @@ it (§ Hotplug); any other is logged and dropped ([docs/startup.md](docs/startup
 power-button press is posted for `WAIT_EVENT`, and the evaluation thread logs it as `power button
 pressed`; its status is cleared and the button enabled again once a `WAIT_EVENT` reply that carries
 it is delivered. pwrmgr waits in `WAIT_EVENT` and powers the platform off on a press
-([pwrmgr](../pwrmgr/README.md#responsibilities)). RISC-V platforms have no fixed events: QEMU
-`virt`'s FADT is hardware-reduced.
+([pwrmgr](../pwrmgr/README.md#responsibilities)). A hardware-reduced platform, which every RISC-V
+one is, has no fixed events and no GPE; its events are those of § Event devices.
+
+### Event devices
+
+A machine can signal events on interrupts of their own: a Generic Event Device (`ACPI0013`) names
+them in its `_CRS`, each with a mark that says whether it can wake the machine, and has the method
+that finds out what happened. A hardware-reduced platform has no other events, and a machine with
+the fixed registers can have such a device beside them, so acpid serves both the same way on both
+architectures (`src/event_device.rs`, `src/event_lines.rs`):
+
+- At start-up acpid finds the present event devices and the control-method power buttons
+  (`PNP0C0C`), each by its `_HID` or `_CID`. For each interrupt an event device's `_CRS` names it
+  chooses the method: `_Exx` or `_Lxx` for an interrupt below 256 when the device has the one of its
+  number and trigger, else `_EVT`. It asks devmgr for the line of each interrupt
+  ([docs/devmgr.md](docs/devmgr.md) § Event lines), and binds it to a notification.
+- One thread waits on those notifications, and hands each line that fires to the evaluation thread,
+  which runs its method, `_EVT` with the interrupt's number. The kernel masks a line at its delivery
+  until acpid acknowledges it: a level-triggered line after its method, which quiets the source, and
+  an edge-triggered one before it. A method that faults is logged, and its line acknowledged all the
+  same. A line holds at most one run waiting, which covers what it signals until the run begins
+  ([docs/limits.md](../../docs/limits.md)).
+- A `Notify` of a present control-method power button with the value 0x80, by any method acpid runs,
+  is a press: acpid logs `power button pressed` and posts it for `WAIT_EVENT` as it does the fixed
+  button's. The value 2, that the button woke the machine, is no press. `WAIT_EVENT` can be waited
+  in for such a button once acpid has taken an event line or handles a GPE, whose methods can report
+  it.
+
+acpid logs each line it takes, and what it leaves out at warn, by device: an interrupt past the 64
+lines it takes (`MAX_EVENT_LINES`), one the device has no method for, and one devmgr does not serve.
+It takes no line of an event device whose `_HID`, `_CID` or `_CRS` is a control method, since
+devmgr, which evaluates none, cannot confirm it; it logs one warning that names the device.
+
+An edge that a line signals while no acpid runs can be lost: the line is masked then, and the x86-64
+I/O APIC keeps none pending. A level is still there when the next acpid takes the line. No machine
+Seraph boots under QEMU has either device, so this path is host-tested up to the calls on devmgr and
+the kernel alone.
+
+A sleep needs two more answers of these sources, which the library gives and no request asks for yet
+([docs/power-management.md](../../docs/power-management.md) § Wake Sources and § An event that
+arrives before the sleep): which of them can wake the machine (`event_device::armed`), and a last
+take that runs the method of each line that has fired and acknowledges no other
+(`event_device::last_take`).
 
 ---
 
@@ -243,9 +292,9 @@ devmgr does not leave to the firmware is never ejected under it.
 
 acpid holds no hardware capability of its own. Beside its service endpoint's `RECV` and the
 `logd.flush` seed (§ The last line), its one capability, the `devmgr.acpi` seed, carries
-`ACPI_AUTHORITY`, under which devmgr serves it the FADT's register blocks and grants it, on first
-use, each `SystemIO` or `SystemMemory` operation region its AML reaches. devmgr refuses, logged, a
-range that a device record (a resource container's aside,
+`ACPI_AUTHORITY`, under which devmgr serves it the FADT's register blocks and the ACPI interrupts
+and grants it, on first use, each `SystemIO` or `SystemMemory` operation region its AML reaches.
+devmgr refuses, logged, a range that a device record (a resource container's aside,
 [docs/driver-binding.md](../../docs/driver-binding.md) § Device Records), a driver or the kernel
 holds (the interrupt controllers and, on x86-64, the legacy ports it drives), the
 configuration-mechanism ports 0xCF8-0xCFF, the FACS, and memory outside the `Mmio` apertures it
@@ -282,7 +331,7 @@ boot. The checks are [docs/devmgr.md](docs/devmgr.md) § Pushes.
 | [shared/aml/README.md](../../shared/aml/README.md) | The parser, namespace and evaluator acpid runs |
 | [shared/ipc/src/devmgr_labels.rs](../../shared/ipc/src/devmgr_labels.rs) | The `devmgr_labels` acpid calls and their wire contract |
 | [shared/ipc/src/acpid_labels.rs](../../shared/ipc/src/acpid_labels.rs) | The `acpid_labels` it serves and their wire contract |
-| [services/pwrmgr/README.md](../pwrmgr/README.md) | The holder of `acpid.power`; powers off and resets x86-64 through acpid, and waits for its power button |
+| [services/pwrmgr/README.md](../pwrmgr/README.md) | The holder of `acpid.power`; powers off and resets x86-64 through acpid, and waits for the power button on both architectures |
 | [services/devmgr/README.md](../devmgr/README.md) | The hardware authority that grants acpid's regions and keeps its results |
 | [services/svcmgr/README.md](../svcmgr/README.md) | Launcher and supervisor; mints the `devmgr.acpi` and `logd.flush` seeds and publishes `acpid.power` and `acpid.deny` |
 | [services/logd/docs/ipc-interface.md](../logd/docs/ipc-interface.md) | The flush barrier acpid waits on before a sleep or reset register write |

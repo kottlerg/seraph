@@ -36,12 +36,43 @@ gate refuses them on any other badge. Through the seed acpid acquires:
   device line, and derives a capability from it on every call, so a restarted acpid takes it
   again; the reply says whether devmgr served the SCI earlier in the boot, which tells acpid it
   is a restart. A hardware-reduced FADT, every RISC-V platform's, has no SCI;
+- each interrupt of a Generic Event Device (`QUERY_ACPI_RESOURCES` with `ACPI_EVENT_LINE`; § Event
+  lines);
 - each operation region devmgr grants it (§ Region grants);
 - each configuration-space access devmgr makes for it (§ Configuration access).
 
 Every capability is a derivation of one devmgr holds. The wire contract of each label is the
 `devmgr_labels` documentation in
 [shared/ipc/src/devmgr_labels.rs](../../../shared/ipc/src/devmgr_labels.rs).
+
+---
+
+## Event lines
+
+acpid asks for an interrupt of an event device ([README.md](../README.md) § Event devices) by what
+the device's `_CRS` says of it: its number, and whether an `IRQ ()` descriptor names it, whose
+number is an ISA IRQ that the MADT's overrides route on x86-64, or an `Interrupt ()` one, whose
+number is a GSI, or an interrupt id on RISC-V. devmgr replies with an `Interrupt` capability that
+carries the notify right alone, the line's GSI and the mode it is routed in.
+
+acpid runs the firmware's AML, so devmgr does not take the line from it. At its start devmgr reads
+the DSDT and the SSDTs, evaluating no AML, for the devices identified `ACPI0013`, and keeps the
+interrupts their `_CRS` buffers name (`firmware::event_lines`). It serves an interrupt that this
+list holds, and takes the line, its trigger and its polarity from the list, never from acpid. It
+refuses with `REFUSED`, logged:
+
+- an interrupt no event device names, the line of another device among them. So the interrupts of an
+  event device whose `_HID`, `_CID` or `_CRS` is a control method are not served;
+- an interrupt whose line the event devices describe with two triggers or polarities, since a line
+  has one.
+
+The line is held for the boot and a capability derived from it on every call, as for the SCI, so a
+restarted acpid takes it again, and a PCI device on the same line keeps its own. A line devmgr
+carved for one device alone, or one already routed in another mode, is not served (`NO_DEVICE`,
+logged). A line can be shared, and while acpid has not acknowledged it the kernel keeps it masked
+for every device on it ([docs/device-management.md](../../../docs/device-management.md) § Interrupt
+Delivery). While the machine's devices are asleep devmgr refuses the SCI and an event line with
+`BUSY`.
 
 ---
 
@@ -202,17 +233,17 @@ ACPI Hotplug).
 ## Ordering
 
 `QUERY_ACPI_RESOURCES` for a register block (the PM1a and GPE0 blocks, `SMI_CMD`) is answered on the
-registry worker that receives it, from the FADT alone. The SCI, `RESET_REG`, the sleep registers and
-every other acpid request run on devmgr's control thread, which owns the interrupt lines, the device
-records, the apertures and the configuration space: a region check and its carve, a configuration
-access and a push are decided against records no bind changes meanwhile. A request waits while the
-control thread runs a bind pass and its settle, and holds one of devmgr's registry workers
-meanwhile. devmgr admits as many of acpid's requests at a time as acpid has threads that call it
-(`devmgr_labels::ACPI_CALLERS`): the evaluation thread and the hotplug thread, one request each.
-acpid makes a `Devmgr` handle for each of those threads, no more, and a handle is neither copied nor
-shared (`src/devmgr.rs`), so a third calling thread needs the count raised. A request that finds no
-place, since other clients' requests hold them, is refused `BUSY`, and acpid sends it again until
-devmgr admits it
+registry worker that receives it, from the FADT alone. The SCI, an event line, `RESET_REG`, the
+sleep registers and every other acpid request run on devmgr's control thread, which owns the
+interrupt lines, the device records, the apertures and the configuration space: a region check and
+its carve, a configuration access and a push are decided against records no bind changes meanwhile.
+A request waits while the control thread runs a bind pass and its settle, and holds one of devmgr's
+registry workers meanwhile. devmgr admits as many of acpid's requests at a time as acpid has threads
+that call it (`devmgr_labels::ACPI_CALLERS`): the evaluation thread and the hotplug thread, one
+request each. acpid makes a `Devmgr` handle for each of those threads, no more, and a handle is
+neither copied nor shared (`src/devmgr.rs`), so a third calling thread needs the count raised. A
+request that finds no place, since other clients' requests hold them, is refused `BUSY`, and acpid
+sends it again until devmgr admits it
 ([services/devmgr/docs/responsibilities.md](../../devmgr/docs/responsibilities.md#registry-workers)
 § Registry Workers). devmgr never calls acpid, so a dead or stalled acpid blocks no devmgr work. A
 request runs to its end whatever happens to acpid: a reply that cannot be delivered deletes only the

@@ -35,7 +35,8 @@
 //! and walks the RISC-V IO Mapping Table for the RISC-V IOMMUs that are PCI
 //! functions and the functions each translates (`rimt`), walks a DSDT or SSDT's
 //! AML namespace for the devices with a static identity and decodes their
-//! resource templates (`aml`), parses the platform description table of devices
+//! resource templates (`aml`), lists the interrupts of the Generic Event Devices
+//! among them (`event_lines`), parses the platform description table of devices
 //! no firmware table lists (`platform`), and keeps the PCI device records, each
 //! one's state and the `INTx` pin and device number its interrupt reaches the
 //! root bus with (`pci_records`), and holds devmgr's side of acpid: the
@@ -76,6 +77,7 @@ pub mod dma;
 pub mod dma_flow;
 pub mod dmar;
 pub mod dtb;
+pub mod event_lines;
 pub mod flr;
 pub mod headroom;
 pub mod hotplug;

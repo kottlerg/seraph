@@ -238,9 +238,10 @@ pub struct AddressSpace
     /// IF=1 to deliver IPIs). Preemption is prevented by caller's
     /// `preempt_disable()`.
     pt_lock: AtomicBool,
-    /// Edits that have released `pt_lock` with their invalidation still to come:
-    /// raised under `pt_lock`, lowered with no lock once the invalidation is
-    /// complete, and read under `pt_lock` by an edit that would owe none
+    /// Edits that have released `pt_lock` with the invalidation of their changes
+    /// still to come: raised under `pt_lock`, lowered with no lock once the
+    /// invalidation is complete, and read under `pt_lock` by an edit that changed
+    /// nothing
     /// (core/kernel/docs/memory-internals.md § Edits of an Address Space).
     /// Preemption is disabled in between, so it is at most the CPUs online.
     deferring: AtomicU32,

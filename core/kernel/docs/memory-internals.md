@@ -443,11 +443,13 @@ second edit can find the page so: an unmap or a withdrawal finds it cleared, a m
 protect finds the rights it asks for, and the look for a page of an `Mmio` mapping
 (`Edit::maps_if_phys`), whose record is given up when it finds none, finds another frame. Each
 changes nothing another CPU can cache and would owe nothing, yet its caller may take its return to
-mean that no CPU uses the old translation. So the space counts such edits
-(`AddressSpace::deferring`). An edit that releases the lock with a debt raises the count before the
-release and lowers it once the invalidation has returned. An edit that would owe nothing reads the
-count under the lock (`Edit::release`): when it is not zero, the edit owes the leaves of its own
-span, on this CPU too unless it has flushed them there.
+mean that no CPU uses the old translation. So the space counts the edits that made a change and have
+its invalidation still to come (`AddressSpace::deferring`). Such an edit raises the count before it
+releases the lock and lowers it once the invalidation has returned. An edit that changed nothing
+reads the count under the lock (`Edit::release`): when it is not zero, the edit owes the leaves of
+its own span, on this CPU too unless it has flushed them there. It does not raise the count for
+that, since the edit that made the change is counted until no CPU uses what it replaced. If it did,
+edits that overlap and change nothing would make each other owe without end.
 
 A count of zero proves that no CPU uses an older translation of the span than the tables hold. Every
 earlier change that left such a translation was made under the lock, by an edit that then either
@@ -459,6 +461,9 @@ that comes after every CPU has answered. A count above zero can stand for an edi
 and the invalidation is then more than is needed. Preemption is disabled from the raise to the
 lowering, so the count is at most the number of CPUs, and it falls to zero without any thread having
 to run.
+
+The cost falls on a space whose threads map and unmap on several CPUs at once: a map of empty pages
+that meets another CPU's unmap, of whatever page, owes one shootdown for its piece.
 
 ### Interrupt Windows of the Mapping Syscalls
 

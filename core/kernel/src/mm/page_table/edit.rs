@@ -66,16 +66,16 @@ pub unsafe trait Edited
     /// Release the lock.
     fn unlock(&self);
 
-    /// Count one more edit whose invalidation is still to come when it releases
-    /// the lock. The caller holds the lock.
+    /// Count one more edit that changed what another CPU can cache and releases
+    /// the lock with its invalidation still to come. The caller holds the lock.
     fn defer(&self);
 
     /// Undo one [`defer`](Self::defer), the invalidation being made.
     fn deferred_done(&self);
 
-    /// Whether an edit has released the lock with its invalidation still to
-    /// come. The caller holds the lock; on `false` every invalidation of an
-    /// earlier hold is complete.
+    /// Whether an edit has released the lock with the invalidation of its changes
+    /// still to come. The caller holds the lock; on `false` that of every change
+    /// an earlier hold made is complete.
     fn deferring(&self) -> bool;
 
     /// The root table.
@@ -229,6 +229,34 @@ impl Flushed
     }
 }
 
+/// Make the invalidation `owed` for the `pages` pages from `base`.
+#[expect(
+    clippy::inline_always,
+    reason = "a one-page edit is straight code only when the extent of its invalidation is a constant"
+)]
+#[inline(always)]
+fn invalidate<S: Edited>(space: &S, owed: Owed, base: u64, pages: usize)
+{
+    let cpus = if owed == Owed::LeavesElsewhere
+    {
+        Cpus::Others
+    }
+    else
+    {
+        Cpus::All
+    };
+    space.invalidate(flush_for(owed, base, pages, PerVa::HERE), cpus);
+}
+
+/// [`invalidate`] for an edit the space does not count: one that settles under
+/// the lock, or that owes for what it found alone. Out of line, since a one-page
+/// edit seldom gets here.
+#[inline(never)]
+fn invalidate_uncounted<S: Edited>(space: &S, owed: Owed, base: u64, pages: usize)
+{
+    invalidate(space, owed, base, pages);
+}
+
 /// The invalidation an edit of the `pages` pages from `base` owes.
 struct Debt<'a, S>
 {
@@ -258,24 +286,19 @@ impl<S: Edited> Debt<'_, S>
     #[inline(always)]
     fn settle(&mut self) -> Flushed
     {
-        if self.owed != Owed::Nothing
+        // An edit the space counts always owes. Split on that first, so that the
+        // edit that changed a page, the common one, is straight code.
+        if self.deferred
         {
-            let cpus = if self.owed == Owed::LeavesElsewhere
-            {
-                Cpus::Others
-            }
-            else
-            {
-                Cpus::All
-            };
-            let flush = flush_for(self.owed, self.base, self.pages, PerVa::HERE);
-            self.space.invalidate(flush, cpus);
+            invalidate(self.space, self.owed, self.base, self.pages);
+            self.space.deferred_done();
+            self.deferred = false;
             self.owed = Owed::Nothing;
-            if self.deferred
-            {
-                self.space.deferred_done();
-                self.deferred = false;
-            }
+        }
+        else if self.owed != Owed::Nothing
+        {
+            invalidate_uncounted(self.space, self.owed, self.base, self.pages);
+            self.owed = Owed::Nothing;
         }
         Flushed(())
     }
@@ -594,12 +617,14 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
 
     /// Release the lock before the invalidation the edit owes, which needs none
     /// of it: `changed`, for what this hold of the lock changed and has not
-    /// invalidated. While an edit on another CPU has its own invalidation still
-    /// to come, this one owes `found` too, even when it changed nothing another
-    /// CPU can cache: the entries it found can be that edit's, and no CPU may use
-    /// what they replaced once this one returns.
+    /// invalidated, which the space counts until the invalidation is made.
     ///
-    /// `found` covers `changed` in every edit, so one test decides both.
+    /// When it changed nothing another CPU can cache, it owes `found` while an
+    /// edit on another CPU has its own invalidation still to come: the entries it
+    /// found can be that edit's, and no CPU may use what they replaced once this
+    /// one returns. It does not count itself for that. The edit that made the
+    /// change is counted until no CPU uses what it replaced, and a count of edits
+    /// that changed nothing would make them owe for each other without end.
     #[expect(
         clippy::inline_always,
         reason = "a one-page edit is straight code only when its state never reaches memory, which one call out of line forces"
@@ -607,16 +632,20 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
     #[inline(always)]
     fn release(&mut self, locked: Locked<'a, S, F>, changed: Owed, found: Owed)
     {
-        debug_assert!(changed <= found);
         let space = self.debt.space;
-        if changed != Owed::Nothing || space.deferring()
+        if changed != Owed::Nothing
         {
-            self.debt.owe(found);
+            debug_assert!(found <= changed, "its own debt covers what it found");
+            self.debt.owe(changed);
             if !self.debt.deferred
             {
                 space.defer();
                 self.debt.deferred = true;
             }
+        }
+        else if space.deferring()
+        {
+            self.debt.owe(found);
         }
         drop(locked);
     }
@@ -1067,6 +1096,8 @@ mod tests
         entered: Cell<bool>,
         /// Edits that released the lock with an invalidation still to come.
         deferring: Cell<usize>,
+        /// How often an edit has raised that count.
+        raises: Cell<usize>,
         /// An edit a third CPU makes when the next invalidation starts, before
         /// any CPU has answered it.
         meanwhile: Cell<Option<fn(&Watched)>>,
@@ -1091,6 +1122,7 @@ mod tests
                 locked: Cell::new(false),
                 entered: Cell::new(false),
                 deferring: Cell::new(0),
+                raises: Cell::new(0),
                 meanwhile: Cell::new(None),
                 rounds: RefCell::default(),
             }
@@ -1280,6 +1312,7 @@ mod tests
         {
             assert!(self.locked.get());
             self.deferring.update(|edits| edits + 1);
+            self.raises.update(|raises| raises + 1);
         }
 
         fn deferred_done(&self)
@@ -1519,7 +1552,9 @@ mod tests
     // Defect caught: an edit that finds a page as another CPU's edit has just made
     // it, owes nothing for it, and returns before that CPU has invalidated it, so
     // that a third CPU goes on using what the page mapped before. And one that owes
-    // an invalidation, an interrupt on every CPU of the space, when none is to come.
+    // an invalidation, an interrupt on every CPU of the space, when none is to come;
+    // or that counts itself for it, so that edits which overlap and change nothing
+    // make each other owe without end.
     #[test]
     fn an_edit_that_changes_nothing_owes_what_another_has_still_to_invalidate()
     {
@@ -1538,6 +1573,7 @@ mod tests
                 let space = Watched::new(LEVELS[0]);
                 space.map(space.base, 1, FRAMES, RW);
                 space.rounds();
+                space.raises.set(0);
                 if overlaps
                 {
                     space.meanwhile.set(Some(find));
@@ -1547,6 +1583,7 @@ mod tests
                     assert_eq!(rounds.len(), 2, "{finding} during {taking}: {rounds:?}");
                     // The one that finds ends first.
                     assert_eq!(rounds.first().map(|round| round.1), Some(cpus), "{finding}");
+                    assert_eq!(space.raises.get(), 1, "{finding} changed nothing");
                 }
                 else
                 {

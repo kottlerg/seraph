@@ -221,8 +221,7 @@ impl Alarm
     /// The first alarm's distance (ms). The RTC counts seconds.
     pub const LEAD_MS: u64 = 4_000;
 
-    /// Bind the RTC and the `PM1a` event block to this thread, with no alarm armed and
-    /// the RTC's event on.
+    /// Bind the RTC and the `PM1a` event block to this thread, with no alarm armed.
     pub fn new(ctx: &TestContext) -> Result<Self, &'static str>
     {
         let (event, len) = acpi_shutdown::pm1a_event(init_info(ctx))
@@ -245,7 +244,6 @@ impl Alarm
             return Err("system_sleep: the RTC runs on a 12-hour clock");
         }
         alarm.quiet();
-        outw(alarm.enable, PM1_RTC);
         Ok(alarm)
     }
 
@@ -283,7 +281,8 @@ impl Alarm
     }
 
     /// Assert the line, and wake the machine, in `lead_ms` from now, less than a day, or
-    /// up to a second before.
+    /// up to a second before. The RTC's event is turned on each time, since a sleep
+    /// clears its enable bit.
     pub fn wake_in(&self, lead_ms: u64)
     {
         self.quiet();
@@ -296,6 +295,7 @@ impl Alarm
         {
             self.write(register, self.encoded(part));
         }
+        outw(self.enable, PM1_RTC);
         self.write(REG_B, self.read(REG_B) | ALARM);
     }
 

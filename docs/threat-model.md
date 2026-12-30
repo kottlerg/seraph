@@ -1879,10 +1879,10 @@ that outlives it.
   whole run ([cpu-stop.md](../core/kernel/docs/cpu-stop.md) § The restart). The kernel also drops
   the handover's sleep record when the FACS lies in memory or an aperture it mints a boot capability
   over, the RSDP's page and the device tree among them (`SleepRegisters::check`,
-  `platform::init_sleep`). In place on riscv64, planned on x86-64: the kernel gives the firmware the
-  startup page as the resume address ([power-management.md](power-management.md) § The Sleep Entry).
-  The page is mapped, writable and executable, only from just before the entry to the wake or the
-  refusal, while no other CPU runs.
+  `platform::init_sleep`). In place too: the kernel gives the firmware the startup page as the
+  resume address, on x86-64 through the FACS waking vector and on riscv64 as SUSP's argument
+  ([power-management.md](power-management.md) § The Sleep Entry). The page is mapped, writable and
+  executable, only from just before the entry to the wake or the refusal, while no other CPU runs.
 - A sleep needs a capability. In place: the kernel refuses a caller without one before it reads the
   state of any interrupt line. On x86-64 it is the capability over the sleep control register, which
   acpid and pwrmgr hold and which already lets its holder power the machine off; devmgr keeps the

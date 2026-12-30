@@ -401,7 +401,8 @@ responsibilities are:
   drivers too: its `devmgr_sleep_refused` phase has devmgr withdraw the serial, virtio-input and
   virtio-rng drivers for a sleep, the last two DMA-capable, and the framebuffer driver where one
   runs, while a client keeps the serial driver at its registers, and fails on a crash report of any
-  of them. No svctest boot withdraws a virtio-blk driver, since a sleep keeps it; the `hotplug`
+  of them. No svctest boot withdraws a live virtio-blk driver, since a sleep keeps it: the
+  oversize-block boot withdraws one that ended in its setup, on the disk it refuses. The `hotplug`
   case withdraws one, idle, when it removes a disk
   ([docs/testing.md](../../../docs/testing.md#pci-express-hotplug-hotplug-case) § PCI Express
   hotplug). No boot can place a late device

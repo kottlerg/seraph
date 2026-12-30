@@ -108,11 +108,6 @@ const DECOY_SPELLINGS: [&str; 3] = [
 /// or not the data partition is mounted.
 const MACHINE_DIR: &str = "/data/machine";
 
-/// How long [`driver_death_phase`] waits, at most, for vfsd to restart the
-/// driver it killed, or to tear down its mount: a restart creates the driver
-/// from the root filesystem.
-const DEATH_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// The interval at which [`driver_death_phase`] looks for the restart or the
 /// teardown.
 const DEATH_POLL: Duration = Duration::from_millis(10);
@@ -238,7 +233,8 @@ const UNMOUNTED_LINE: &[u8] = b"unmounted, ";
 /// (`MAX_REVOKE_EDITS`), so the server's reaper has some to end.
 const COPIES: usize = 600;
 
-/// How long the reaper may go on ending none of them. A test wait bound.
+/// How long the copies' server may go on ending none of them. A test wait
+/// bound.
 const COPIES_WAIT: Duration = Duration::from_secs(30);
 
 /// Derive [`COPIES`] caps from `cap`, a client's cap on an endpoint its
@@ -261,22 +257,36 @@ pub(super) fn derive_many(cap: u64, rights: u64, count: usize, phase: &str) -> V
 }
 
 /// Wait until every cap of `copies` has ended with the cap it was derived
-/// from, which the server's reaper may still be at when the server has
-/// answered.
+/// from, which the server may still be at when it has answered, in its reaper
+/// or in further calls. Each copy that ends is progress, so the wait lasts as
+/// long as the host makes the revoke, and fails once none has ended for
+/// [`COPIES_WAIT`].
 pub(super) fn assert_copies_end(copies: &[u64], phase: &str)
 {
-    for (n, &copy) in copies.iter().enumerate()
+    let mut live = copies.to_vec();
+    let mut moved = Instant::now();
+    loop
     {
-        let start = Instant::now();
-        while syscall::cap_info(copy, syscall::CAP_INFO_TAG_RIGHTS)
-            != Err(syscall_abi::SyscallError::InvalidCapability as i64)
+        let before = live.len();
+        live.retain(|&copy| {
+            syscall::cap_info(copy, syscall::CAP_INFO_TAG_RIGHTS)
+                != Err(syscall_abi::SyscallError::InvalidCapability as i64)
+        });
+        if live.is_empty()
         {
-            assert!(
-                start.elapsed() < COPIES_WAIT,
-                "{phase}: copy {n} of a client's cap outlived what it was derived from"
-            );
-            std::thread::sleep(Duration::from_millis(1));
+            return;
         }
+        if live.len() < before
+        {
+            moved = Instant::now();
+        }
+        assert!(
+            moved.elapsed() < COPIES_WAIT,
+            "{phase}: {} of {} copies of a client's cap outlived what they were derived from",
+            live.len(),
+            copies.len()
+        );
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -880,7 +890,7 @@ fn driver_death_phase(caps: &Caps)
                 "vfsd_driver_death: the /data/owners fatfs",
             );
         }
-        driver = await_restart(authority, &seen, restart);
+        driver = await_restart(caps, &seen, restart);
         if restart == 1
         {
             require_worker_reason(caps.logd_query);
@@ -906,7 +916,7 @@ fn driver_death_phase(caps: &Caps)
         driver,
         "vfsd_driver_death: the /data/owners fatfs",
     );
-    let fell_through = await_teardown(authority, &seen, first_kill);
+    let fell_through = await_teardown(caps, &seen, first_kill);
     assert_decoy_unreachable("once vfsd tore the mount down");
     super::sessiond::assert_recovery_console(caps, "vfsd_driver_death");
     remount_data_after_teardown(caps);
@@ -1004,13 +1014,14 @@ pub(super) fn new_data_driver(authority: u64, seen: &[u64]) -> Option<u64>
 /// earlier instances are `seen`, and return the new driver's badge: once a
 /// driver not in `seen` is listed and [`DATA_FILE`] reads by its path.
 /// Until then [`DATA_FILE`] must not be not found, which would be the mount's
-/// teardown.
-fn await_restart(authority: u64, seen: &[u64], restart: u32) -> u64
+/// teardown. The restart creates the driver from the root filesystem, so the
+/// wait lasts as long as the system makes progress ([`Progress`]).
+fn await_restart(caps: &Caps, seen: &[u64], restart: u32) -> u64
 {
-    let start = Instant::now();
+    let mut progress = Progress::new(caps.logd_query);
     loop
     {
-        match std::fs::read(DATA_FILE)
+        match std::os::seraph::with_call_deadline(progress.deadline(), || std::fs::read(DATA_FILE))
         {
             Ok(text) =>
             {
@@ -1018,7 +1029,7 @@ fn await_restart(authority: u64, seen: &[u64], restart: u32) -> u64
                     !text.is_empty(),
                     "vfsd_driver_death: {DATA_FILE} is empty after restart {restart}"
                 );
-                if let Some(driver) = new_data_driver(authority, seen)
+                if let Some(driver) = new_data_driver(caps.debug_authority, seen)
                 {
                     return driver;
                 }
@@ -1029,11 +1040,13 @@ fn await_restart(authority: u64, seen: &[u64], restart: u32) -> u64
                 "vfsd_driver_death: {DATA_FILE} was not found during restart {restart}"
             ),
         }
-        assert!(
-            start.elapsed() < DEATH_TIMEOUT,
-            "vfsd_driver_death: restart {restart} of the {OWNERS} driver did not end within \
-             {DEATH_TIMEOUT:?}"
-        );
+        progress.look();
+        if let Some(why) = progress.ended()
+        {
+            panic!(
+                "vfsd_driver_death: restart {restart} of the {OWNERS} driver did not end: {why}"
+            );
+        }
         std::thread::sleep(DEATH_POLL);
     }
 }
@@ -1041,23 +1054,29 @@ fn await_restart(authority: u64, seen: &[u64], restart: u32) -> u64
 /// Wait for vfsd to tear [`OWNERS`] down after a death that finds its
 /// restart budget spent, the budget's window having opened at `first_kill`
 /// or later: once [`DATA_DIR`] is not found below an [`OWNERS`] that is
-/// still a directory, vfsd's empty synthetic one. A new driver listed instead, beside the earlier ones `seen`,
-/// is a restart past the budget while the window since `first_kill` has not
-/// passed, and a phase that missed its precondition once it has. Returns how
-/// long the teardown took, in milliseconds.
-fn await_teardown(authority: u64, seen: &[u64], first_kill: Instant) -> u128
+/// still a directory, vfsd's empty synthetic one, however long that takes while
+/// the system makes progress ([`Progress`]). A new driver listed instead,
+/// beside the earlier ones `seen`, is a restart past the budget while the
+/// window since `first_kill` has not passed, and a phase that missed its
+/// precondition once it has. Returns how long the teardown took, in
+/// milliseconds.
+fn await_teardown(caps: &Caps, seen: &[u64], first_kill: Instant) -> u128
 {
     let start = Instant::now();
+    let mut progress = Progress::new(caps.logd_query);
+    let deadline = progress.deadline();
     let window = Duration::from_nanos(restart_budget::RESTART_WINDOW_NS);
     let torn_down = || {
-        matches!(
-            std::fs::metadata(DATA_DIR).map_err(|e| e.kind()),
-            Err(std::io::ErrorKind::NotFound)
-        ) && std::fs::metadata(OWNERS).is_ok_and(|m| m.is_dir())
+        std::os::seraph::with_call_deadline(deadline, || {
+            matches!(
+                std::fs::metadata(DATA_DIR).map_err(|e| e.kind()),
+                Err(std::io::ErrorKind::NotFound)
+            ) && std::fs::metadata(OWNERS).is_ok_and(|m| m.is_dir())
+        })
     };
     while !torn_down()
     {
-        if new_data_driver(authority, seen).is_some()
+        if new_data_driver(caps.debug_authority, seen).is_some()
         {
             // vfsd charged each restart after its kill, so every charge fell
             // within the time since the first kill: inside the window, this
@@ -1074,11 +1093,14 @@ fn await_teardown(authority: u64, seen: &[u64], first_kill: Instant) -> u128
                  window, so the budget was not tested"
             );
         }
-        assert!(
-            start.elapsed() < DEATH_TIMEOUT,
-            "vfsd_driver_death: {DATA_DIR} still resolves {DEATH_TIMEOUT:?} after its driver \
-             died with the budget spent"
-        );
+        progress.look();
+        if let Some(why) = progress.ended()
+        {
+            panic!(
+                "vfsd_driver_death: {DATA_DIR} still resolves after its driver died with the \
+                 budget spent: {why}"
+            );
+        }
         std::thread::sleep(DEATH_POLL);
     }
     start.elapsed().as_millis()
@@ -1086,7 +1108,7 @@ fn await_teardown(authority: u64, seen: &[u64], first_kill: Instant) -> u128
 
 /// Mount the data partition at [`OWNERS`] once vfsd has ended the teardown of
 /// the mount there: `TABLE_FULL` while the removal is under way, then
-/// `SUCCESS`, within [`DEATH_TIMEOUT`].
+/// `SUCCESS`, for as long as the system makes progress ([`Progress`]).
 fn remount_data_after_teardown(caps: &Caps)
 {
     let msg = ipc::IpcMessage::builder(ipc::vfsd_labels::MOUNT)
@@ -1095,7 +1117,7 @@ fn remount_data_after_teardown(caps: &Caps)
         .bytes(2, OWNERS.as_bytes())
         .build();
     let ipc_buf = current_ipc_buf();
-    let start = Instant::now();
+    let mut progress = Progress::new(caps.logd_query);
     loop
     {
         // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
@@ -1116,10 +1138,11 @@ fn remount_data_after_teardown(caps: &Caps)
              ends (got {:#x}; NO_MOUNT: the disk was taken as removed)",
             reply.label
         );
-        assert!(
-            start.elapsed() < DEATH_TIMEOUT,
-            "vfsd_driver_death: the teardown of {OWNERS} did not end within {DEATH_TIMEOUT:?}"
-        );
+        progress.look();
+        if let Some(why) = progress.ended()
+        {
+            panic!("vfsd_driver_death: the teardown of {OWNERS} did not end: {why}");
+        }
         std::thread::sleep(DEATH_POLL);
     }
 }

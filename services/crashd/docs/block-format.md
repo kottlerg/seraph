@@ -122,11 +122,12 @@ line it cannot read counts as torn, and as a line of the block with no value req
 not say which line it was, so the check goes by the count: a block may lack as many lines as there
 are torn lines in such stalls between its markers ([xtask](../../../xtask/README.md)). A line there
 that is whole and another sender's, or the kernel's, or one of crashd's `core` and `report` lines,
-is not counted, unless the kernel's bytes can have made its name from crashd's or its text holds the
-start of another line. So a line that is absent can pass for a torn one where another line, of any
-sender, is torn inside the same block and stall. A line absent beyond that count, or torn anywhere
-else, leaves the block incomplete, and so does a begin or end marker torn within its own bytes. A
-line damaged into the form of another field's is read as that field.
+is not counted, unless its name can be a mix of the kernel's bytes and a crash line's or, in one of
+the kernel's, the text holds a closing bracket, which ends the sender's name of a crash line. So a
+line that is absent can pass for a torn one where another line, of any sender, is torn inside the
+same block and stall. A line absent beyond that count, or torn anywhere else, leaves the block
+incomplete, and so does a begin or end marker torn within its own bytes. A line damaged into the
+form of another field's is read as that field.
 
 ---
 

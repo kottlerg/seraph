@@ -470,7 +470,7 @@ fn report_start(
 
 /// Whether `needle`'s bytes occur in `hay` in order, not necessarily
 /// together, a `0` of `needle` matching any digit.
-pub(crate) fn is_subsequence(hay: impl Iterator<Item = u8>, needle: &str) -> bool
+fn is_subsequence(hay: impl Iterator<Item = u8>, needle: &str) -> bool
 {
     let mut want = needle.bytes().peekable();
     for b in hay

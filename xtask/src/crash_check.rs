@@ -43,7 +43,7 @@ use crash_report::{BEGIN_TAG, Block, END_TAG, FIELD_TAG, VERSION};
 
 use crate::cli::CrashReportExpect;
 use crate::crash_log::reclaimed_names;
-use crate::whole_lines::{KERNEL_NAME, StallLine, console_line, is_subsequence, stall_lines};
+use crate::whole_lines::{KERNEL_NAME, StallLine, console_line, stall_lines};
 
 /// The log name of the fixture whose three reports the svctest boot leaves.
 const FIXTURE: &str = "crashme";
@@ -347,51 +347,53 @@ enum Line<'a>
     Other,
 }
 
-/// Whether `name` is a start of `own`, which can be empty, and the whole of
-/// `rest`, mixed with each in its order.
-fn mixes(name: &[u8], own: &[u8], rest: &[u8]) -> bool
+/// Whether `name` is `own` and `other`, or starts of them, mixed with each in its
+/// order.
+fn mixes(name: &[u8], own: &[u8], other: &[u8]) -> bool
 {
     let Some((byte, name)) = name.split_first()
     else
     {
-        return rest.is_empty();
+        return true;
     };
     own.split_first()
-        .is_some_and(|(first, own)| first == byte && mixes(name, own, rest))
-        || rest
+        .is_some_and(|(first, own)| first == byte && mixes(name, own, other))
+        || other
             .split_first()
-            .is_some_and(|(first, rest)| first == byte && mixes(name, own, rest))
+            .is_some_and(|(first, other)| first == byte && mixes(name, own, other))
 }
 
-/// Whether the name `name` of a line of the console's shape can be one of
-/// `reporters` with the kernel's bytes in it.
+/// Whether the name `name` of a line of the console's shape can be made of bytes
+/// of the kernel's and of a line of one of `reporters`.
 ///
-/// The bracket that ends it is the reporter's own, and then the whole of the
-/// reporter's name is in it, in order; or the kernel's, and then it is a start of
-/// the reporter's name mixed with what the kernel writes before a bracket: the
-/// digits of its stamp, or the end of its own name.
+/// A name has no space and no opening bracket in it, so each of the two gives it
+/// one run of bytes at most, of its stamp's digits or of its name.
 fn may_name_a_reporter(name: &str, reporters: &BTreeSet<&str>) -> bool
 {
-    let no_stamp = name.replace(|c: char| c.is_ascii_digit() || c == '.', "");
-    let kernel = KERNEL_NAME.as_bytes();
+    let no_stamp = |name: &str| name.replace(|c: char| c.is_ascii_digit() || c == '.', "");
+    let runs = |name: &str| -> Vec<Vec<u8>> {
+        (0..=name.len())
+            .filter_map(|from| name.as_bytes().get(from..).map(<[u8]>::to_vec))
+            .collect()
+    };
+    let name = no_stamp(name);
+    let kernel = runs(KERNEL_NAME);
     reporters.iter().any(|own| {
-        is_subsequence(name.bytes(), own)
-            || own.starts_with(&no_stamp)
-            || (0..kernel.len()).any(|from| {
-                kernel
-                    .get(from..)
-                    .is_some_and(|end| mixes(name.as_bytes(), own.as_bytes(), end))
-            })
+        runs(&no_stamp(own))
+            .iter()
+            .any(|own| kernel.iter().any(|end| mixes(name.as_bytes(), own, end)))
     })
 }
 
 /// The lines of `log`, as the check reads them.
 ///
 /// A log line of a closed stall span holds bytes of one userspace line at most,
-/// since each line ends its own, and every console line starts with its stamp's
-/// `[`. So one whose prefix is whole holds nothing of a report's when its name is
-/// none the kernel's bytes can have made of a reporter's, when it starts as
-/// another line of crashd's, or when it is the kernel's and its text has no `[`.
+/// since each line ends its own. Every crash line has the bracket that ends its
+/// sender's name, so the log line that bracket is in is the one it is counted by:
+/// it is read, or [`Line::Torn`]. The others that hold nothing of the kind are
+/// left out, as far as they show it: one of the kernel's shape whose text has no
+/// closing bracket; one of another sender's, whose name no bytes of the kernel's
+/// and of a crash line's make; and crashd's other lines.
 fn read_lines(log: &str) -> Vec<Line<'_>>
 {
     let stalls = stall_lines(log);
@@ -409,7 +411,7 @@ fn read_lines(log: &str) -> Vec<Line<'_>>
             {
                 (None, _) => Line::Whole(line),
                 (Some(_), Some(_)) => Line::Doubtful(line),
-                (Some(StallLine::Kernel), None) if !text.contains('[') => Line::Other,
+                (Some(StallLine::Kernel), None) if !text.contains(']') => Line::Other,
                 (Some(StallLine::Whole), None)
                     if !may_name_a_reporter(name, &reporters)
                         || OTHER_LINES.iter().any(|start| text.starts_with(start)) =>
@@ -426,10 +428,9 @@ fn read_lines(log: &str) -> Vec<Line<'_>>
 /// many as torn, if there are as many torn ones of `lines` between its first
 /// begin marker and its last end marker; what was taken, by block.
 ///
-/// A torn crash line that is not read leaves one of them, and shares it with no
-/// other crash line: the log line it starts in ([`read_lines`]); or, when its
-/// first byte is what completes a line of the kernel's shape there, the next one
-/// it goes on in, which starts with no stamp.
+/// A torn crash line that is not read leaves one of them, the log line that
+/// holds the bracket that ends its sender's name ([`read_lines`]), and shares it
+/// with no other crash line.
 fn take_torn_lines(blocks: &mut [Block], lines: &[Line<'_>]) -> Vec<(u64, usize)>
 {
     let mut free: Vec<bool> = lines.iter().map(|line| *line == Line::Torn).collect();
@@ -1129,13 +1130,15 @@ mod tests
     }
 
     /// The bytes of `ours` and `kernels`, each in its own order, in one drawn
-    /// with `draw`, which returns a number below its argument.
-    fn merged(ours: &str, kernels: &str, draw: &mut impl FnMut(usize) -> usize) -> String
+    /// with `draw`, which returns a number below its argument; and those of
+    /// `kernels` left when `ours` has ended.
+    fn merged(ours: &str, kernels: &str, draw: &mut impl FnMut(usize) -> usize)
+    -> (String, String)
     {
         let longest = 1 + draw(60);
         let (mut ours, mut kernels) = (ours, kernels);
         let mut merged = String::new();
-        while !ours.is_empty() || !kernels.is_empty()
+        while !ours.is_empty()
         {
             let from = if draw(2) == 0
             {
@@ -1149,7 +1152,7 @@ mod tests
             merged.push_str(now);
             *from = later;
         }
-        merged
+        (merged, kernels.to_owned())
     }
 
     // Defect caught: a block the console shows whole refused for how the kernel's
@@ -1186,8 +1189,8 @@ mod tests
                 format!("{begin}\r\n{fields}{end}\r\n").replace("[crashd]", "[crash-report]");
             for round in 0..1000
             {
-                let torn = merged(fields, &direct, &mut draw);
-                let torn = spanned(&format!("{begin}\r\n{torn}{end}\r\n"));
+                let (torn, left) = merged(fields, &direct, &mut draw);
+                let torn = spanned(&format!("{begin}\r\n{torn}{end}\r\n{left}\r\n"));
                 for log in [
                     format!("[    1.000000] INFO   [crashd] reporting crashes\r\n{torn}{rest}"),
                     format!("{first}{torn}{rest}"),
@@ -1197,6 +1200,40 @@ mod tests
                         .unwrap_or_else(|e| panic!("{arch:?} round {round}: {e}\n{log}"));
                 }
             }
+        }
+    }
+
+    // Defect caught: a cut name of a reporter that has a digit not known as one.
+    #[test]
+    fn a_name_is_a_reporters_when_the_two_writers_bytes_make_it()
+    {
+        let reporters = BTreeSet::from(["crash-report", "crashd", "seat1:crash-report"]);
+        for name in [
+            "crashd",
+            "cr367.700000",
+            "00000",
+            "ke366.185738",
+            "ke36rnel",
+            "crnel",
+            "kershd",
+            "seat1:cr367.700000",
+            "seat1:cr",
+            "seat1:cr0000ash-report",
+        ]
+        {
+            assert!(may_name_a_reporter(name, &reporters), "{name}");
+        }
+        for name in [
+            "oomd",
+            "fatfs#3",
+            "terminal",
+            "virtio-blk",
+            "server:viewd#8",
+            "svctest#129",
+            "logd",
+        ]
+        {
+            assert!(!may_name_a_reporter(name, &reporters), "{name}");
         }
     }
 
@@ -1316,6 +1353,12 @@ mod tests
                 Err(crash_report::Defect::Incomplete),
             ),
             ("NOTICE [crnel] a word", Ok(())),
+            // Its own stamp ends the bracket of the kernel's name, or is in it.
+            ("WARN   [ke366.185738] NOTICE [crashd] CRASH id=", Ok(())),
+            ("WARN   [ke36rnel]   rip=0x1", Ok(())),
+            // The rest of a line whose start completed one of the kernel's.
+            ("WARN   [kernel]   rip=0x1crashd] CRASH id=", Ok(())),
+            ("WARN   [kershd] CRASH id=", Ok(())),
             ("NOTICE [00] a word", Ok(())),
             ("NOTICE [crashd] CRA", Ok(())),
             ("NOTICE [crashd] 0x0000000000000001  cs=0x33", Ok(())),

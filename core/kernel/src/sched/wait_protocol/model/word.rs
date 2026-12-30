@@ -328,7 +328,8 @@ impl Taking<'_>
 
     /// The same for a post that found no room, so that its entry cannot be at
     /// the queue first. A thread that waits takes one that is there and makes
-    /// room, and with none left the queue is full.
+    /// room, and with none left the queue is full. Once there is room it leaves
+    /// its entry, and starts again: a thread may have come while none was there.
     pub fn post_full(&mut self, entry: u8, seen: u8) -> Result<bool, Broken>
     {
         let (queue, on) = (Queue::Events, Queue::Events.on() as usize);
@@ -339,7 +340,8 @@ impl Taking<'_>
         if !self.is_full()
         {
             self.s.objects[on].level |= bit(entry);
-            self.then(&[Do::Past(queue, seen)]);
+            let again = self.model.keeps(Rule::StartAgain);
+            self.then(&[Do::Past(queue, if again { ALL } else { seen })]);
             return Ok(true);
         }
         let mut given = false;

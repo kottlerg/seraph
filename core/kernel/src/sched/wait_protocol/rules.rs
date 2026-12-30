@@ -68,6 +68,21 @@ const FULL: Scene = scene(
     ],
 );
 
+/// Two posts to a queue with room for one entry, past two takes that are over. One
+/// of the two then takes the entry that filled the queue, and waits for the next.
+const EMPTIED: Scene = Scene {
+    cpus: 2,
+    ..scene(
+        &[1],
+        &[
+            on(0, &[Act::Take { for_ticks: 1 }, TAKE, TAKE]),
+            on(0, &[Act::Take { for_ticks: 1 }]),
+            on(0, &[Act::Post(1)]),
+            on(1, &[Act::Post(2)]),
+        ],
+    )
+};
+
 /// Scenes in which a queue holds a thread whose wait is over, while another
 /// comes, goes or ends the object.
 const PASSED: &[(&str, Model)] = &[
@@ -242,6 +257,13 @@ const PASSED: &[(&str, Model)] = &[
         Model {
             room: 1,
             ..Model::of(FULL)
+        },
+    ),
+    (
+        "a full queue that is emptied while a post goes past two takes",
+        Model {
+            room: 1,
+            ..Model::of(EMPTIED)
         },
     ),
 ];
@@ -529,6 +551,14 @@ const NEEDS: &[Need] = &[
         model: Model {
             room: 1,
             ..Model::of(FULL)
+        },
+    },
+    Need {
+        rule: Rule::StartAgain,
+        broken: Broken::Missed,
+        model: Model {
+            room: 1,
+            ..Model::of(EMPTIED)
         },
     },
     Need {

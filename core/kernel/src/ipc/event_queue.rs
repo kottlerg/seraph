@@ -361,6 +361,11 @@ impl Post
     /// ring already, unless that is full. An entry it still has when it is over
     /// found the ring full.
     ///
+    /// Between two holds of a post that found the ring full, receivers may empty the
+    /// ring, and a thread that comes then waits. So the post tries the ring again
+    /// first in each later hold, and once its entry is there it starts again, with
+    /// every thread that waits by then.
+    ///
     /// # Safety
     /// `eq.lock` is held, and no lock ordered after it.
     unsafe fn hold(&mut self, eq: &mut EventQueueState) -> Past
@@ -370,6 +375,10 @@ impl Post
         {
             // Receivers have taken every entry, the one this rang among them.
             return Past::Nobody;
+        }
+        if self.waiters.went_on() && self.entry.is_some() && self.ring(eq)
+        {
+            self.waiters = Pass::new();
         }
         // SAFETY: eq.lock is held, and no sleep-list lock.
         let past = unsafe {
@@ -677,7 +686,9 @@ pub unsafe fn event_queue_drop(eq: *mut EventQueueState) -> bool
 mod tests
 {
     use super::*;
+    use crate::host::arch::with_interrupts;
     use crate::sched::thread::DeathObserver;
+    use crate::sched::wait_word::{Ender, Named};
 
     /// A capacity-1 queue over a ring the test owns, and `count` nodes for
     /// its pool. The ring is boxed so its address survives the return.
@@ -756,6 +767,83 @@ mod tests
         unsafe { eq.init_observer_pool(nodes.as_mut_ptr(), 0, obj, || {}) };
         assert!(eq.observer_free.is_null());
         assert_eq!(eq.observer_count, 0);
+    }
+
+    /// A thread that begins a wait at the queue, on which `tcb` stands last then.
+    fn joins(eq: &mut EventQueueState, tcb: *mut ThreadControlBlock)
+    {
+        // SAFETY: a TCB of the test, on no queue; the word is atomic.
+        unsafe { (*tcb).wait.arm(Named::InQueue) };
+        // SAFETY: as above, and one thread uses the queue.
+        unsafe { eq.header.waiters.push(tcb, eq.round) };
+    }
+
+    /// Post `2` to a full queue of capacity 1 that holds the entry `1` and links
+    /// three threads whose waits are over. In the first window of the post run
+    /// `meanwhile`, with a thread it may have wait. Returns what the post did, and
+    /// that thread.
+    fn post_when_full(
+        meanwhile: impl Fn(*mut EventQueueState, *mut ThreadControlBlock) + 'static,
+    ) -> (
+        Result<Option<*mut ThreadControlBlock>, ()>,
+        Box<ThreadControlBlock>,
+    )
+    {
+        let (mut eq, _nodes, _ring) = pool(0);
+        let eq: *mut EventQueueState = &raw mut eq;
+        // SAFETY: an all-zero TCB is a thread on no queue whose wait is idle.
+        let make = || Box::new(unsafe { core::mem::zeroed::<ThreadControlBlock>() });
+        let mut over = [make(), make(), make()];
+        let mut late = make();
+        let late_at: *mut ThreadControlBlock = &raw mut *late;
+        let entry = |payload| EventEntry { payload, tag: 0 };
+        // SAFETY: the queue is the test's and lives to its end; no lock is held.
+        assert_eq!(unsafe { event_queue_post(eq, entry(1)) }, Ok(None));
+        for tcb in &mut over
+        {
+            // SAFETY: one thread uses the queue, which no reference names here.
+            joins(unsafe { &mut *eq }, &raw mut **tcb);
+            assert!(tcb.wait.end(Ender::Timer).is_some());
+        }
+        let first = core::cell::Cell::new(true);
+        let window = move || {
+            if first.replace(false)
+            {
+                meanwhile(eq, late_at);
+            }
+        };
+        // SAFETY: as for the first post; the window opens with the lock released.
+        let posted = with_interrupts(window, || unsafe { event_queue_post(eq, entry(2)) });
+        (posted, late)
+    }
+
+    // Defect guarded: a post that finds no room, and rings its entry in a later
+    // hold, leaves a thread asleep that came while the queue was empty.
+    #[test]
+    fn a_post_that_finds_room_later_reaches_the_thread_that_came_meanwhile()
+    {
+        let (posted, late) = post_when_full(|eq, late| {
+            // SAFETY: the queue lives, and its lock is not held in a window.
+            let taken = unsafe { event_queue_try_recv(eq) };
+            assert_eq!(taken.map(|entry| entry.payload), Some(1));
+            // SAFETY: one thread uses the queue.
+            joins(unsafe { &mut *eq }, late);
+        });
+        assert_eq!(posted, Ok(Some((&raw const *late).cast_mut())));
+        assert_eq!(late.wakeup_value, 2);
+    }
+
+    // Defect guarded: a post that starts again when it has found no room, and so
+    // never ends, or takes an entry that was there first.
+    #[test]
+    fn a_post_ends_as_full_when_no_room_came_and_rings_when_it_did()
+    {
+        assert_eq!(post_when_full(|_, _| {}).0, Err(()));
+        let (posted, _) = post_when_full(|eq, _| {
+            // SAFETY: the queue lives, and its lock is not held in a window.
+            assert!(unsafe { event_queue_try_recv(eq) }.is_some());
+        });
+        assert_eq!(posted, Ok(None));
     }
 
     // Defect guarded: the ring index past the last slot did not return to 0,

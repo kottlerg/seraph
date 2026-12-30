@@ -714,6 +714,9 @@ pub enum Rule
     /// A post that finds no room goes past the waits that are over before it
     /// gives up.
     FullGoesPast,
+    /// A post that finds room only in a later hold starts again with every thread
+    /// that waits by then.
+    StartAgain,
     /// A CPU finishes the event of an interrupt before it runs user code or
     /// halts.
     FinishEvent,

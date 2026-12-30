@@ -59,6 +59,12 @@ impl Pass
         }
     }
 
+    /// Whether the event has gone on after its first hold.
+    pub(crate) const fn went_on(self) -> bool
+    {
+        self.until.is_some()
+    }
+
     /// The event has to go on in another hold: at the first time, begin a new round
     /// of the object.
     pub(crate) fn goes_on(&mut self, round: &mut u32)

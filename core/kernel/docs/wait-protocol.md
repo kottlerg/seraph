@@ -183,8 +183,11 @@ meet has an older count.
 
 **A full event queue.** A post that finds no room cannot leave its entry first. It goes past the
 waits that are over without it: a thread it meets that waits takes the oldest entry, and the post
-takes the room. A thread that comes meanwhile takes an entry itself, which makes room too. The post
-fails as full only once it has met every thread that was there when it came.
+takes the room. A thread or a poll that comes between two holds takes an entry itself, which makes
+room too, and with the queue empty the next thread waits. So the post looks for room at the start of
+each hold after the first. Once its entry is there it starts again (`StartAgain`), with every thread
+that waits by then, and one that comes later finds the entry. It starts again once at most. It fails
+as full only once it has met every thread that was there when it came.
 
 ### An Event in an Interrupt
 
@@ -389,6 +392,7 @@ The end of a wait by the word needs these rules too (their scenes are in `rules.
 | `PastInTurns`: one hold takes a fixed number of threads off | A hold grows with the waits that are over |
 | `OfferFirst`: an event is at the object before it goes past waits that are over | A thread that came meanwhile waits for what is there |
 | `FullGoesPast`: a post that finds no room goes past the waits that are over before it fails | It fails with a thread waiting for an entry |
+| `StartAgain`: a post that finds room only in a later hold starts again with every thread that waits by then | A thread that came while the queue was empty waits for the entry |
 | `FinishEvent`: a CPU with an object on its list makes a finish before it runs user code or halts | A thread waits for the bit that is there |
 | `UnlistInHold`: an object leaves the CPU's list in the hold that finds nothing left to go past | An interrupt that comes between the two is lost |
 | `StopClear`: a CPU does not stop with an object on its list | A thread waits for the bit that is there |

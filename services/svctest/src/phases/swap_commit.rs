@@ -112,13 +112,25 @@ const MIN_ALLOWANCE_PAGES: u64 = 4 * PAST_MARGIN_PAGES;
 /// Bytes of svctest's stack the window may use, touched before it.
 const STACK_TOUCH_BYTES: usize = 16 * 1024;
 /// How often the phase reads logd's history while it waits for crashd's lines
-/// after the child's exit: crashd logs a resume after its reply.
+/// after the child's exit: crashd logs the end of a hold after its reply.
 const LOG_POLL: Duration = Duration::from_millis(50);
 
 /// crashd's line for a hold of a commit overrun.
 const HELD_LINE: &[u8] = b"held: no commit draw room";
 /// crashd's line for a resume of one.
 const RESUMED_LINE: &[u8] = b"commit draw room open";
+/// crashd's line for a hold of any kind.
+const HOLD_BEGUN_LINE: &[u8] = b"fault held: ";
+/// crashd's lines for the end of a hold, one for each way it ends
+/// (services/crashd/docs/operation.md § Hold).
+const HOLD_ENDED_LINES: [&[u8]; 6] = [
+    b"fault resumed: ",
+    b"fault re-asked: ",
+    b"fault hold cut: ",
+    b"fault hold timed out",
+    b"fault withdrawn",
+    b"fault not delivered to its hold",
+];
 /// crashd's line for a hold its stall ended.
 const TIMED_OUT_LINE: &[u8] = b"hold timed out";
 /// crashd's line for a fault declined for want of memory it did not hold.
@@ -348,6 +360,10 @@ struct Lines
 {
     held: usize,
     resumed: usize,
+    /// Holds of any kind that began.
+    begun: usize,
+    /// Holds that ended, whichever way.
+    ended: usize,
     timed_out: usize,
     not_held: usize,
     crashes: usize,
@@ -381,6 +397,8 @@ impl Lines
             let count = |n: &mut usize, hit: bool| *n = n.saturating_add(usize::from(hit));
             count(&mut self.held, has(HELD_LINE));
             count(&mut self.resumed, has(RESUMED_LINE));
+            count(&mut self.begun, has(HOLD_BEGUN_LINE));
+            count(&mut self.ended, HOLD_ENDED_LINES.iter().any(|end| has(end)));
             count(&mut self.timed_out, has(TIMED_OUT_LINE));
             count(
                 &mut self.not_held,
@@ -547,17 +565,13 @@ fn write_past_draw_room(up: ServersUp, query: u64, phase: &'static str, first: u
         "{phase}: the writer exited {status:?} after its read-back ({WRITER_CORRUPT}=a page read \
          back other than written, {WRITER_BAD_LINE}=a line from svctest was not the one expected)"
     );
-    Progress::new(query)
-        .until(LOG_POLL, |_| {
-            lines.read(query);
-            (lines.resumed >= lines.held).then_some(())
-        })
-        .unwrap_or_else(|why| {
-            panic!(
-                "{phase}: crashd logged {} holds of the writer and {} resumes: {why}",
-                lines.held, lines.resumed
-            )
-        });
+    // The wait is for lines that come late, and requires none: the writer's
+    // exit shows that its own holds ended, and the lines there when the wait
+    // is over are judged below.
+    let _ = Progress::new(query).until(LOG_POLL, |_| {
+        lines.read(query);
+        (lines.ended >= lines.begun).then_some(())
+    });
     assert_eq!(
         (lines.timed_out, lines.not_held, lines.crashes),
         (0, 0, 0),

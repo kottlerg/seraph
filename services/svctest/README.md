@@ -534,12 +534,13 @@ The `logd_reserve`, `logd_restart`, `sessiond_restart`, `entropyd_contribution` 
 history through `logd_restart::await_line_after`, for as long as the system makes progress
 ([`progress.rs`](src/phases/progress.rs)), so that a slow host fails one only when it keeps the
 whole system silent for the bound below. The one exception is the critical window of `logd_reserve`,
-which has a bound of its own. svctest logs nothing while it waits, so a new entry in the history,
-read through `caps[6]`, is a step of the restart; while no logd serves, a change of the logd
-processes listed is. The wait fails once neither has changed for 30 s, or once 300 s have passed
-whatever the history shows, which ends a wait beside a component that logs without end. The wait of
-`timed_rtc_restart` for the restarted timed is one call that timed answers once it serves, so a
-timed that stays down fails it after the 300 s.
+in which svctest reads no progress: it ends on what svcmgr and procmgr do
+([Capabilities](#capabilities), `caps[6]`), and after the 300 s when they do nothing. svctest logs
+nothing while it waits, so a new entry in the history, read through `caps[6]`, is a step of the
+restart; while no logd serves, a change of the logd processes listed is. The wait fails once neither
+has changed for 30 s, or once 300 s have passed whatever the history shows, which ends a wait beside
+a component that logs without end. The wait of `timed_rtc_restart` for the restarted timed is one
+call that timed answers once it serves, so a timed that stays down fails it after the 300 s.
 
 ---
 
@@ -902,47 +903,48 @@ act of oomd's off memhog; has memhog fill the pool; faults logd's main thread on
 `CRITICAL` and the cold walks of check 5 and the creates of checks 1, 2 and 4 below are done; and
 waits, still in the window, until the new instance's history holds svcmgr's `service died: logd` and
 `service restarted: logd` lines stamped after the kill, which svcmgr writes once it reads the
-instance's gate bit, so the instance serves. That wait reads logd through `caps[6]` every 10 ms
-until 8 s after `LIST_PROCESSES` first names the next instance, which it must within 8 s of the
-kill, and allocates nothing: the log sink's memory wait, which a failed create of the next instance
-enters, counts its retries (one a second) at `CRITICAL` too and leaves logd down after 10 ([Restart
-Protocol](../svcmgr/docs/restart-protocol.md) § Decision tree). A wait begins no earlier than the
-kill and spends a retry only while no instance runs, so two are left when the next instance is
-listed, or is not listed in time. When that instance ends without serving, the window ends within a
-second, one retry's time, with one left at least for a restart once the level has fallen. Only then
-does the window end: the phase withdraws the gate and oomd's next act stops memhog, or svctest stops
-it through `caps[36]` when no oomd stops it. The phase, not the timing, thus orders the restart
-before the stop. oomd's own stop, its grace after the level reads `CRITICAL`, would race logd's
-death, which reaches svcmgr only once crashd, which every svctest set but `crash-endpoint` stages,
-has reported the fault, within its `FAULT_BOUND` (2 s): a stop svcmgr served first would let the
-level fall
-before the restart. svcmgr's stop thread lists stopsrc to oomd whatever its main thread does, and
-stopsrc answers oomd while no logd receives (`stopsrc_log_sink_stopped`), so no restart, however
-slow, has oomd miss the gate. A wait that ends without the instance serving ends the window too,
-and the phase fails once the level has fallen. The phase checks the order inside the window: as soon
-as `LIST_PROCESSES` names the next instance, the memhog instance that filled the pool must still
-answer `PROBE` that it holds pages. svcmgr stops memhog by procmgr's destroy of it, which ends it,
-so the answer shows that the restart came before the destroy, whoever asked for the stop. It then
-requires, through `caps[6]`, svcmgr's `stop memhog` line in the new instance's history stamped after
-the kill, and memhog's next instance to answer `PROBE` with a new nonce and no pages. The line shows
-no order: svcmgr's log sender keeps a line it logged while no logd received and sends it to the new
-instance, stamped late by its wait ([svcmgr § Log sender](../svcmgr/README.md#log-sender)). The
-phase's report dates the restart by the instance's creation: the stamp of svcmgr's `log sink open:
-logd` line less its gate time. A create of the next instance that fails in any way, procmgr's
-refusal for want of memory or any other failure, moves the restart into the log sink's memory wait,
-whose timed retry at `CRITICAL` can restart logd inside the window, and whose retry once the level
-has fallen restarts it after a wait that outlasted the window and the stop. So before the order
-check the phase fails naming the wait when the new instance holds svcmgr's `restart of logd waited
-<n> timed retries, first_failure=<failure> <cause>` line stamped after the kill: it reports the
-failure the line names, `out-of-memory` for procmgr's refusal for want of memory, `not-read` for a
-create whose binary was not read, `not-released` for one not made because procmgr had not torn the
-last logd down in time, and `other` for any other, with the cause the line carries (the step that
-failed, how, and its time), and the stamp of the stop line. Before the kill the window makes check
-5's cold walks, which precede every step that frees frames, and then the creates of checks 1, 2 and
-4; after it, only check 3's fault, through a call bounded by the time left to 8 s after the kill,
-and the wait above, so nothing unbounded runs between the kill and the window's end, which the log
-sink's retries bound. crashd logs nothing after it declines logd's fault until procmgr has torn the
-old instance down, so a block it reports after logd's, that of the worker fault check 3 makes among
+instance's gate bit, so the instance serves. That wait looks every 10 ms, allocates nothing, and
+sets the restart no time, so a slow host does not fail it. It ends without the instance serving when
+the restart was not made: svcmgr restarts logd on its main thread as soon as it reads the death, so
+once `LIST_PROCESSES` no longer names the killed instance, a svcmgr that answers 20 queries over at
+least 2 s while no next instance is listed has put the restart in the log sink's memory wait, which
+a failed create of the next instance enters. That wait counts its retries (one a second) at
+`CRITICAL` too and leaves logd down after 10 ([Restart Protocol](../svcmgr/docs/restart-protocol.md)
+§ Decision tree), so most are left for a restart once the level has fallen. It also ends when
+`LIST_PROCESSES` no longer names a next instance that has not served, and 300 s after the kill
+whatever they show. Only then does the window end: the phase withdraws the gate and oomd's next act
+stops memhog, or svctest stops it through `caps[36]` when no oomd stops it. The phase, not the
+timing, thus orders the restart before the stop. oomd's own stop, its grace after the level reads
+`CRITICAL`, would race logd's death, which reaches svcmgr only once crashd, which every svctest set
+but `crash-endpoint` stages, has reported the fault, within its `FAULT_BOUND` (2 s): a stop svcmgr
+served first would let the level fall before the restart. svcmgr's stop thread lists stopsrc to oomd
+whatever its main thread does, and stopsrc answers oomd while no logd receives
+(`stopsrc_log_sink_stopped`), so no restart, however slow, has oomd miss the gate. A wait that ends
+without the instance serving ends the window too, and the phase fails once the level has fallen. The
+phase checks the order inside the window: as soon as `LIST_PROCESSES` names the next instance, the
+memhog instance that filled the pool must still answer `PROBE` that it holds pages. svcmgr stops
+memhog by procmgr's destroy of it, which ends it, so the answer shows that the restart came before
+the destroy, whoever asked for the stop. It then requires, through `caps[6]`, svcmgr's `stop memhog`
+line in the new instance's history stamped after the kill, and memhog's next instance to answer
+`PROBE` with a new nonce and no pages. The line shows no order: svcmgr's log sender keeps a line it
+logged while no logd received and sends it to the new instance, stamped late by its wait ([svcmgr §
+Log sender](../svcmgr/README.md#log-sender)). The phase's report dates the restart by the instance's
+creation: the stamp of svcmgr's `log sink open: logd` line less its gate time. It prints the time
+from the kill to that creation (`took=`), and nothing limits that time. A create of the next
+instance that fails in any way, procmgr's refusal for want of memory or any other failure, moves the
+restart into the log sink's memory wait, whose timed retry at `CRITICAL` can restart logd inside the
+window, and whose retry once the level has fallen restarts it after a wait that outlasted the window
+and the stop. So before the order check the phase fails naming the wait when the new instance holds
+svcmgr's `restart of logd waited <n> timed retries, first_failure=<failure> <cause>` line stamped
+after the kill: it reports the failure the line names, `out-of-memory` for procmgr's refusal for
+want of memory, `not-read` for a create whose binary was not read, `not-released` for one not made
+because procmgr had not torn the last logd down in time, and `other` for any other, with the cause
+the line carries (the step that failed, how, and its time), and the stamp of the stop line. Before
+the kill the window makes check 5's cold walks, which precede every step that frees frames, and then
+the creates of checks 1, 2 and 4; after it, only check 3's fault, through a call bounded by the time
+left to 300 s after the kill, and the wait above, so nothing unbounded runs between the kill and the
+window's end. crashd logs nothing after it declines logd's fault until procmgr has torn the old
+instance down, so a block it reports after logd's, that of the worker fault check 3 makes among
 them, reaches the new instance whole.
 
 Before the window the phase attaches to the root mount's filesystem driver, `fatfs:/`, which must
@@ -962,7 +964,7 @@ back what the destroy freed, and tries up to four times. Check 2 runs when the s
 `CREATE_FROM_FILE | CREATE_RESERVE` of `/system/tests/fixtures/programs/spawn-target` inside the
 window, which must succeed. After the kill, check 3 runs when the set declares `crasher-worker`: the
 phase has the fixture's worker fault inside the window, through a call that fails the check when the
-fixture does not answer it within the time left to 8 s after the kill, and requires the fixture's
+fixture does not answer it within the time left to 300 s after the kill, and requires the fixture's
 next instance to answer, after the window, with a new nonce. Check 3 passes whether or not its
 restart falls in the gap the killed instances' freed frames open before memhog's next tick, as for
 logd above, so it shows the restart is held and made, not that the refusal was `OUT_OF_MEMORY`,

@@ -1261,31 +1261,32 @@ operator profile's view with its leader app's storage; `files` on it is the owne
 `data`, which the session does not hold, is not found; a namespace request on the copy of the
 resolver it gives fourth, and `RESOLVE_COMMAND` on the view's root, are each refused
 `REQUEST_REFUSED` with `Refusal::WrongKind`. Once the leader's exit has ended the session, none of
-the four copies nor the node reached through the first answers `NS_STAT` within 5 s, and
-`HOLD_ROOTS` of the ended key replies `NO_SESSION`. A session of the `composed` profile, whose sets
-are the image set and both of the services layer's test sets, has the view service log the clash of
-the command name `identity`, which the fixtures set's identity app and the composition set's twin
-both export, and the composition set's row of the identity app under another root refused, read
-through `caps[6]` within 5 s: as a second root when the test statement is staged, since the row's
-pin is then the machine test root's, which the session's tree trusts, and as of a root the session
-does not trust otherwise; its `/commands` lists `test.seraph.identity:identity` and
-`test.seraph.composition.twin:identity` and not `identity`, and a lookup of
-`/apps/test.seraph.identity` asking `READ` and `EXEC` alone, and of `/settings/test.seraph.identity`
-asking `WRITE` alone, is answered. A session of the `app-leader` profile is led by the hidden entry
-`leader` of the fixtures set's app `test.seraph.leader`, whose executable is the `leader` fixture's:
-its `ls /` lists neither `system` nor `programs`, its `look` of that directory answers `NotFound`,
-and its `caps` finds sessiond's two test capabilities and the resolver in its granted table, and no
-creator endpoint; its `bundle share/changed 1` reads block 0 of the leader app's file whose block 1
-the app's store changes and is refused block 1 `IO_ERROR`, since its bundle is the view's
-`/apps/test.seraph.leader`, whose blocks the view service checks against the seal; its entry
-declares `storage` and `settings`, so its `ls /self` lists `bundle cache settings state`, its `ls
-/containers/test.seraph.leader` lists `cache state`, its `ls /groups` the app's group
-`test.seraph.leader.shared`, and a file it writes through `/self/state` reads back through the
-container; the session's resolver, which `HOLD_ROOTS` gives, answers `RESOLVE_APP` of that entry
-`SUCCESS` with one cap, and of an identifier or an entry no set names `NOT_FOUND`. A session of the
-`jobs-max` profile, whose jobs node holds 16 MiB, runs `crashme oom-hold 8192`, which reaches the
-node's max and dies, and its leader still echoes and its view still serves. Two sessions of
-`echo-client`, whose profile uses the endpoint `echo` that the boot server `echo-server` declares
+the four copies nor the node reached through the first answers `NS_STAT` within 5 s, the 600
+capabilities svctest derived from the copy of the view root, more than one `SYS_CAP_REVOKE` covers,
+are gone within 30 s, and `HOLD_ROOTS` of the ended key replies `NO_SESSION`. A session of the
+`composed` profile, whose sets are the image set and both of the services layer's test sets, has the
+view service log the clash of the command name `identity`, which the fixtures set's identity app and
+the composition set's twin both export, and the composition set's row of the identity app under
+another root refused, read through `caps[6]` within 5 s: as a second root when the test statement is
+staged, since the row's pin is then the machine test root's, which the session's tree trusts, and as
+of a root the session does not trust otherwise; its `/commands` lists
+`test.seraph.identity:identity` and `test.seraph.composition.twin:identity` and not `identity`, and
+a lookup of `/apps/test.seraph.identity` asking `READ` and `EXEC` alone, and of
+`/settings/test.seraph.identity` asking `WRITE` alone, is answered. A session of the `app-leader`
+profile is led by the hidden entry `leader` of the fixtures set's app `test.seraph.leader`, whose
+executable is the `leader` fixture's: its `ls /` lists neither `system` nor `programs`, its `look`
+of that directory answers `NotFound`, and its `caps` finds sessiond's two test capabilities and the
+resolver in its granted table, and no creator endpoint; its `bundle share/changed 1` reads block 0
+of the leader app's file whose block 1 the app's store changes and is refused block 1 `IO_ERROR`,
+since its bundle is the view's `/apps/test.seraph.leader`, whose blocks the view service checks
+against the seal; its entry declares `storage` and `settings`, so its `ls /self` lists `bundle cache
+settings state`, its `ls /containers/test.seraph.leader` lists `cache state`, its `ls /groups` the
+app's group `test.seraph.leader.shared`, and a file it writes through `/self/state` reads back
+through the container; the session's resolver, which `HOLD_ROOTS` gives, answers `RESOLVE_APP` of
+that entry `SUCCESS` with one cap, and of an identifier or an entry no set names `NOT_FOUND`. A
+session of the `jobs-max` profile, whose jobs node holds 16 MiB, runs `crashme oom-hold 8192`, which
+reaches the node's max and dies, and its leader still echoes and its view still serves. Two sessions
+of `echo-client`, whose profile uses the endpoint `echo` that the boot server `echo-server` declares
 and image policy admits it to, each call it and are answered with a badge of the client kind, right
 0 alone and an identity of each its own; an operator session holds no SEND on it and no receive
 side; a copy of a client's SEND that it gave the server is alive while the client runs and dead once

@@ -13,7 +13,7 @@
 //! sessiond's own. Once sessiond serves, only the threads that open sessions
 //! call vfsd (the service threads, the boot thread and the thread that applies
 //! a statement), and the end thread: a session's end on any thread, the stop
-//! thread's included, revokes the session's capabilities with a syscall and
+//! thread's included, ends the session's capabilities (`crate::ends`) and
 //! posts the session to the end queue ([`Vfsd::close`]), and the end thread
 //! alone tells vfsd ([`Vfsd::serve_ends`]).
 
@@ -28,6 +28,7 @@ use syscall_abi::SyscallError;
 use sessiond_table::OwnersMount;
 
 use crate::calls::call;
+use crate::ends::Ends;
 
 /// Entries of the end queue: one for each session vfsd holds open at most
 /// (`vfsd_labels::MAX_SESSIONS`). An entry is a session sessiond ended whose
@@ -77,6 +78,8 @@ pub struct Vfsd
     /// The Notification vfsd sets the owners notices on; a member of the
     /// service threads' wait set.
     owners: u64,
+    /// What each session's parent is made and ended through.
+    done: Ends,
 }
 
 impl Vfsd
@@ -86,7 +89,7 @@ impl Vfsd
     /// the end queue, and watch `/data/owners` on a Notification of its own
     /// (`WATCH_OWNERS`). `None`, logged, when a step fails: sessiond does
     /// not start without them.
-    pub fn start(minter: u64) -> Option<Self>
+    pub fn start(minter: u64, done: Ends) -> Option<Self>
     {
         let reset = request(minter, &MinterRequest::Reset, "RESET_SESSIONS")?;
         if reset.word(0) != 0
@@ -125,6 +128,7 @@ impl Vfsd
             minter,
             ends,
             owners,
+            done,
         })
     }
 
@@ -185,26 +189,21 @@ impl Vfsd
     pub fn open(&self, node: u64) -> Result<Opened, u64>
     {
         let endpoint = std::os::seraph::create_endpoint().ok_or(0u64)?;
-        let derived = (
-            syscall::cap_derive(endpoint, syscall::RIGHTS_EP_RECEIVE),
-            syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND_GRANT),
-        );
-        let (Ok(receive), Ok(parent)) = derived
-        else
-        {
-            for cap in [derived.0.unwrap_or(0), derived.1.unwrap_or(0), endpoint]
-            {
-                delete(cap);
-            }
-            return Err(0);
-        };
+        let receive = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_RECEIVE).unwrap_or(0);
+        let parent = self
+            .done
+            .make(|| syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND_GRANT).ok())
+            .unwrap_or(0);
         let unmade = |code: u64| {
-            for cap in [receive, parent, endpoint]
-            {
-                delete(cap);
-            }
+            self.done.end(parent);
+            delete(receive);
+            delete(endpoint);
             code
         };
+        if receive == 0 || parent == 0
+        {
+            return Err(unmade(0));
+        }
         let mint =
             syscall::cap_derive(parent, syscall::RIGHTS_EP_SEND_GRANT).map_err(|_| unmade(0))?;
         let charge = charge_handle(node)
@@ -326,19 +325,15 @@ impl Vfsd
     }
 
     /// Close the session `opened` names, whose roots sessiond holds in
-    /// `roots`: revoke the parent, which ends every capability vfsd minted
-    /// for it wherever it went, delete the parent and the roots, and post the
+    /// `roots`: end the parent, and with it every capability vfsd minted
+    /// for it wherever it went, delete the roots, and post the
     /// session's id and the endpoint's original to the end queue, on which
     /// the end thread tells vfsd and deletes the original. No call: any
     /// thread, the stop thread's included, closes a session without waiting
     /// on vfsd.
     pub fn close(&self, opened: &Opened, roots: &[u64])
     {
-        if opened.parent != 0
-        {
-            let _ = syscall::cap_revoke_all(opened.parent);
-            delete(opened.parent);
-        }
+        self.done.end(opened.parent);
         for &root in roots
         {
             delete(root);
@@ -354,7 +349,7 @@ impl Vfsd
         if let Err(e) = syscall::event_post_entry(self.ends, entry)
         {
             // vfsd keeps the session until sessiond's next instance resets
-            // its sessions; the revoke above has ended its capabilities.
+            // its sessions; its capabilities end above.
             std::os::seraph::log!(warn: "a vfsd session's end was not queued, err={e}");
             delete(opened.endpoint);
         }

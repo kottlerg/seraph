@@ -1172,6 +1172,7 @@ dependencies = [
 name = "sessiond"
 version = "0.1.8"
 dependencies = [
+ "cap-reaper",
  "death-set",
  "ipc",
  "namespace-protocol",

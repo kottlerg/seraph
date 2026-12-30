@@ -305,7 +305,7 @@ then the rest (`firmware::hotplug::remove`), which asks for the proof that no wi
 behind the slot is under way. The second follows at once, unless such a driver derived more
 capabilities than one call each ends: then the slot is kept (`Candidate::leaving`) and a later turn
 of the control loop runs it, however long that takes. Meanwhile no pass binds a function behind the
-slot, a bound one's record being bound and an unbound one's marked leaving.
+slot, whose every live record, bound or not, is marked leaving.
 
 1. it marks each live record on the slot's buses leaving (`PciRecords`) and withdraws its driver
    (`Registry::withdraw_at`): the driver is taken out of its class, its tombstone left and the

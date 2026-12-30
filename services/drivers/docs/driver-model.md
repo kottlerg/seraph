@@ -80,23 +80,26 @@ setup, overruns its settle bound, or that devmgr cannot record or serve. For a d
 device it takes the device from the driver in an order that ends a running driver without a fault
 and frees the driver's memory only once the device's DMA is confirmed stopped or blocked: it first
 destroys the driver, no thread of which runs once procmgr has replied; then withdraws the device's
-DMA capability, revoking every copy and dropping the device's mappings, which also blocks the device
-where an IOMMU confines it (the IOMMU driver's `BLOCK`); then it clears the function's Bus Master
-Enable through a configuration-page cap it keeps and no driver holds, so the device issues no
-further DMA; revokes every copy of the driver's BAR caps, and the mappings made through them; sets
-the function's Command Interrupt Disable bit and clears its MSI Enable and MSI-X Enable bits,
-MSI-X's Function Mask set, through the same cap; and runs the reset the driver's declaration names
-(the VirtIO status reset, `device_status` 0 complete once the status reads back 0 within
-`RESET_TIMEOUT`, or a PCI Express Function Level Reset, complete once the function answers after
-`FLR_COMPLETION_MS`; or none, and a device with none is never confirmed quiet). A driver of a
-platform record is destroyed first the same way, before its caps' copies are revoked. Every driver
-of a DMA declaration is created `CREATE_DMA_HOLD`, so procmgr holds its memory after its death,
-however it died, until devmgr releases it, which devmgr does only when the IOMMU blocked the device,
-or when the Bus Master Enable read-back is clear, every BAR copy has ended and the reset is
-confirmed; otherwise the memory stays quarantined for the rest of the boot. A driver that ends,
-destroyed or on its own, while its device asserts a shared level-triggered line leaves the line's
-other receivers no assertion to loop on once the reset lands; between the driver's end, which
-releases its binding, and the reset, they may see re-deliveries their own devices did not raise
+DMA, refusing every request on its DMA capability from then on, whoever holds a copy, and dropping
+the device's mappings, which also blocks the device where an IOMMU confines it (the IOMMU driver's
+`BLOCK`); then it clears the function's Bus Master Enable through a configuration-page cap it keeps
+and no driver holds, so the device issues no further DMA; sets the function's Command Interrupt
+Disable bit and clears its MSI Enable and MSI-X Enable bits, MSI-X's Function Mask set, through the
+same cap; then begins the revokes of every copy of the driver's interrupt, BAR and DMA caps
+together; and, once no copy of a BAR cap is left, nor a mapping made through one, runs the reset the
+driver's declaration names (the VirtIO status reset, `device_status` 0 complete once the status
+reads back 0 within `RESET_TIMEOUT`, or a PCI Express Function Level Reset, complete once the
+function answers after `FLR_COMPLETION_MS`; or none, and a device with none is never confirmed
+quiet). The revokes of the interrupt and DMA caps may end after the reset, and the device goes to no
+other driver, and this one is not restarted, before they have. A driver of a platform record is
+destroyed first the same way, before its caps' copies are revoked. Every driver of a DMA declaration
+is created `CREATE_DMA_HOLD`, so procmgr holds its memory after its death, however it died, until
+devmgr releases it, which devmgr does only when the IOMMU blocked the device, or when the Bus Master
+Enable read-back is clear, every BAR copy has ended and the reset is confirmed; otherwise the memory
+stays quarantined for the rest of the boot. A driver that ends, destroyed or on its own, while its
+device asserts a shared level-triggered line leaves the line's other receivers no assertion to loop
+on once the reset lands; between the driver's end, which releases its binding, and the reset, they
+may see re-deliveries their own devices did not raise
 ([docs/device-management.md](../../../docs/device-management.md#interrupt-delivery) § Interrupt
 Delivery). The withdrawal, the reset among its steps, is specified in
 [services/devmgr/docs/responsibilities.md](../../devmgr/docs/responsibilities.md#withdrawal) §

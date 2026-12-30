@@ -236,16 +236,16 @@ const UNMOUNTED_LINE: &[u8] = b"unmounted, ";
 /// that reply, then exits.
 const UNMOUNT_LINE_BOUND: Duration = Duration::from_secs(5);
 
-/// How many caps a phase derives from one cap on an endpoint vfsd ends: past
-/// the 256 descendants the kernel frees in one batch of a revoke
-/// (`MAX_REVOKE_EDITS`), so vfsd's reaper takes several.
+/// How many caps a phase derives from one cap on an endpoint vfsd or sessiond
+/// ends: past the 256 descendants the kernel frees in one batch of a revoke
+/// (`MAX_REVOKE_EDITS`), so the server's reaper has some to end.
 const COPIES: usize = 600;
 
 /// How long the reaper may take to end them. A test wait bound.
 const COPIES_WAIT: Duration = Duration::from_secs(30);
 
-/// Derive [`COPIES`] caps from `cap`, a client's cap on an endpoint vfsd
-/// ends, as a client may.
+/// Derive [`COPIES`] caps from `cap`, a client's cap on an endpoint its
+/// server ends, as a client may.
 pub(super) fn derive_copies(cap: u64, phase: &str) -> Vec<u64>
 {
     (0..COPIES)
@@ -256,8 +256,8 @@ pub(super) fn derive_copies(cap: u64, phase: &str) -> Vec<u64>
         .collect()
 }
 
-/// Wait until every cap of `copies` has ended with its endpoint, which vfsd's
-/// reaper may still be at after vfsd's reply.
+/// Wait until every cap of `copies` has ended with its endpoint, which the
+/// server's reaper may still be at when the server has answered.
 pub(super) fn assert_copies_end(copies: &[u64], phase: &str)
 {
     let start = Instant::now();

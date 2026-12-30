@@ -543,55 +543,74 @@ fn as_many_lines_may_be_absent_as_were_taken_as_torn()
 }
 
 // Defect caught: a block given up partway refused for the lines never sent; or
-// one that lost a line, or holds a malformed value, passed for such a block.
+// one that lost a line before its last, or holds a malformed value, passed for
+// such a block, wherever it ends.
 #[test]
 fn a_block_given_up_partway_holds_its_first_lines_each_well_formed()
 {
-    let regs: Vec<u64> = (0..21).collect();
-    let vm = main_vm_report(&regs, &[0x90], &[0x1000, 0x1008, 0x1010]);
-    let mut exception = main_vm_report(&regs, &[0x90], &[0x1000, 0x1008, 0x1010]);
-    exception.fault = Fault::Exception { code: 1, aux: 0 };
-    for log in [logged(&vm), logged(&exception)]
+    const FRAMES: [u64; 3] = [0x1000, 0x1008, 0x1010];
+    for arch in [Arch::X86_64, Arch::Riscv64]
     {
-        assert_eq!(parse(&log)[0].check(), Ok(()));
-        let lines: Vec<&str> = log.lines().collect();
-        let cut = |to: usize| lines[..to].join("\n");
-        let ends = lines.len() - 1;
-        for to in 1..=ends
+        let regs = [7u64; MAX_REGISTERS];
+        let regs = &regs[..arch.register_names().len()];
+        let mut vm = main_vm_report(regs, &[0x90], &FRAMES);
+        vm.arch = arch;
+        vm.fault = Fault::Vm {
+            access: Access::Write,
+            addr: 0x40,
+            pager_reason: Some(3),
+        };
+        let mut exception = main_vm_report(regs, &[0x90], &FRAMES);
+        exception.arch = arch;
+        exception.fault = Fault::Exception { code: 1, aux: 0 };
+        for log in [logged(&vm), logged(&exception)]
         {
-            let block = parse(&cut(to)).remove(0);
-            assert_eq!(block.check(), Err(Defect::Incomplete), "{to}");
-            assert_eq!(block.check_cut(), Ok(()), "{to}");
-        }
-        // With its end marker it was sent to the end, whole or not.
-        let block = parse(&only(&log, |l| !l.contains(" ip="))).remove(0);
-        assert_eq!(block.check_cut(), Err(Defect::Incomplete));
+            assert_eq!(parse(&log)[0].check(), Ok(()));
+            let lines: Vec<&str> = log.lines().collect();
+            let ends = lines.len() - 1;
+            for to in 1..=ends
+            {
+                let held = &lines[..to];
+                let block = parse(&held.join("\n")).remove(0);
+                assert_eq!(block.check(), Err(Defect::Incomplete), "{to}");
+                assert_eq!(block.check_cut(), Ok(()), "{to}");
+                for (at, (key, value)) in (1..).zip(block.fields())
+                {
+                    let mut bad = held.to_vec();
+                    let line = held[at].replace(&format!("={value}"), &format!("=y {value}"));
+                    bad[at] = &line;
+                    assert_eq!(
+                        parse(&bad.join("\n"))[0].check_cut(),
+                        Err(Defect::Malformed(key.clone())),
+                        "{to}"
+                    );
 
-        for key in [
-            "badge", "arch", "thread", "status", "kind", "ip", "text", "reg.rsp", "walk",
-            "frame.0", "frame.1",
-        ]
-        {
-            let field = format!(" {key}=");
-            let mut block = parse(&only(&cut(ends), |l| !l.contains(&field))).remove(0);
-            assert_eq!(block.check_cut(), Err(Defect::Missing(key.into())));
-            block.take_torn(1);
-            assert_eq!(block.check_cut(), Ok(()), "{key}");
-        }
-        for key in ["badge", "ip", "text", "reg.rsp", "frame.0", "frame.1"]
-        {
-            let field = format!(" {key}=");
-            let bad = cut(ends).replace(&field, &format!("{field}y"));
+                    let mut without_it = held.to_vec();
+                    without_it.remove(at);
+                    let mut block = parse(&without_it.join("\n")).remove(0);
+                    let is_last = at + 1 == to;
+                    let checks = if is_last || matches!(key.as_str(), "pager_reason" | "code")
+                    {
+                        Ok(())
+                    }
+                    else
+                    {
+                        Err(Defect::Missing(key.clone()))
+                    };
+                    assert_eq!(block.check_cut(), checks, "{key} {to}");
+                    block.take_torn(1);
+                    assert_eq!(block.check_cut(), Ok(()), "{key} {to}");
+                }
+            }
+            // With its end marker it was sent to the end, whole or not.
+            let block = parse(&only(&log, |l| !l.contains(" ip="))).remove(0);
+            assert_eq!(block.check_cut(), Err(Defect::Incomplete));
+            let differs = lines[..ends].join("\n") + "\n" + &lines[1].replace("badge=", "badge=9");
             assert_eq!(
-                parse(&bad)[0].check_cut(),
-                Err(Defect::Malformed(key.into()))
+                parse(&differs)[0].check_cut(),
+                Err(Defect::Differs("badge".into()))
             );
         }
-        let differs = cut(ends) + "\n" + &lines[1].replace("badge=", "badge=9");
-        assert_eq!(
-            parse(&differs)[0].check_cut(),
-            Err(Defect::Differs("badge".into()))
-        );
     }
 }
 

@@ -1220,9 +1220,9 @@ came just before the bound, and `logd_restart` and `logd_crash_block` log that, 
 times they measured ([services/svctest/README.md](../services/svctest/README.md)). Each names one
 report at the most, and a log with a further such line fails. crashd sends a block's lines in order
 and stops at the first the log does not take, so the block is excused its last lines alone. It fails
-when it has an end marker, when a required field is absent before one it holds, beyond the lines
-torn as above, when a value is malformed, and when its copies differ. The run's report names each
-such report, whether the log holds lines of it or none.
+when it has an end marker, when a required field is absent before the last field it holds, beyond
+the lines torn as above, when a value is malformed, and when its copies differ. The run's report
+names each such report, whether the log holds lines of it or none.
 
 - `--crash-reports reports` reads an svctest boot of a set that stages crashd, whose `crashd_faults`
   phase runs the `crashme` fixture

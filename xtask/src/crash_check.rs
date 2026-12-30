@@ -33,9 +33,9 @@
 //! at the most, and a log with another of them fails. crashd sends a block's
 //! lines in order and stops at the first the log does not take, so such a block
 //! is excused its last lines and nothing else
-//! (`crash_report::Block::check_cut`): one with an end marker, a line missing
-//! before one that is there, a malformed value, or copies that differ fails. The
-//! run's report names each ([`Summary::note`]).
+//! (`crash_report::Block::check_cut`): one with an end marker, a required field
+//! missing before the last field it holds, a malformed value, or copies that
+//! differ fails. The run's report names each ([`Summary::note`]).
 //!
 //! With [`CrashReportExpect::Reports`], the log must also hold, for the
 //! `crashme` fixture the svctest boot runs, one `vm` and one `exception`

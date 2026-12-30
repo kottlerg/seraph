@@ -18,7 +18,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::{Arch, BEGIN_TAG, END_TAG, FIELD_TAG, MAX_FRAMES};
+use crate::{Arch, BEGIN_TAG, END_TAG, FIELD_TAG, MAX_FRAMES, is_field};
 
 /// One block read back from a log.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -240,11 +240,12 @@ impl Block
 
     /// Check a block its writer gave up partway, which so holds the first of its
     /// lines (services/crashd/docs/block-format.md § Delivery): no end marker of
-    /// it was read, of the fields [`Block::check`] requires and the frames none
-    /// is absent before one that is there, and each that is there is in its
-    /// encoding. As many may be absent before another as lines were taken as torn
-    /// ([`Block::take_torn`]). A field `check` does not require, absent before
-    /// another, is not missed.
+    /// it was read, each value it holds has the form of its key ([`is_field`]),
+    /// and of the fields [`Block::check`] requires and the frames none is absent
+    /// before the last field it holds. As many may be absent there as lines were
+    /// taken as torn ([`Block::take_torn`]). A field `check` does not require,
+    /// absent there, is not missed, and a key this reader does not know is not
+    /// checked.
     ///
     /// # Errors
     /// The first [`Defect`] found, [`Defect::Incomplete`] for an end marker.
@@ -258,7 +259,13 @@ impl Block
         {
             return Err(Defect::Incomplete);
         }
-        self.check_fields(Sent::Partway)
+        let known = || self.fields.iter().filter(|(key, _)| place(key).is_some());
+        if let Some((key, _)) = known().find(|(key, value)| !is_field(key, value))
+        {
+            return Err(Defect::Malformed(key.clone()));
+        }
+        let last = known().filter_map(|(key, _)| place(key)).max();
+        last.map_or(Ok(()), |last| self.check_fields(Sent::Until(last)))
     }
 
     /// Go through the fields the block's kind, thread and status require, in the
@@ -270,7 +277,6 @@ impl Block
             block: self,
             may_lack: self.may_lack(),
             sent,
-            absent: None,
         };
         fields.require_dec("badge")?;
         let arch = Arch::from_name(fields.require("arch")?);
@@ -308,7 +314,7 @@ impl Block
                 let frames = match sent
                 {
                     Sent::Whole => 1,
-                    Sent::Partway => MAX_FRAMES,
+                    Sent::Until(_) => MAX_FRAMES,
                 };
                 for n in 0..frames
                 {
@@ -320,14 +326,59 @@ impl Block
     }
 }
 
+/// A field's place in the order a writer sends a block's: its group, and its
+/// place in that.
+type Place = (usize, usize);
+
+/// The place of the field `key`, `None` for a key this reader does not know
+/// (services/crashd/docs/block-format.md § Fields).
+fn place(key: &str) -> Option<Place>
+{
+    const HEAD: [&str; 13] = [
+        "badge",
+        "arch",
+        "thread",
+        "status",
+        "kind",
+        "access",
+        "addr",
+        "pager_reason",
+        "exception",
+        "aux",
+        "ip",
+        "load_bias",
+        "text",
+    ];
+    if let Some(name) = key.strip_prefix("reg.")
+    {
+        // No name is both architectures'.
+        let at = [Arch::X86_64, Arch::Riscv64]
+            .iter()
+            .find_map(|arch| arch.register_names().iter().position(|own| *own == name))?;
+        return Some((1, at));
+    }
+    if let Some(index) = key.strip_prefix("frame.")
+    {
+        let at = (0..MAX_FRAMES).find(|n| n.to_string() == index)?;
+        return Some((4, at));
+    }
+    match key
+    {
+        "code" => Some((2, 0)),
+        "walk" => Some((3, 0)),
+        _ => Some((0, HEAD.iter().position(|own| *own == key)?)),
+    }
+}
+
 /// How far the writer sent a block's lines.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Sent
 {
     /// To the end marker.
     Whole,
-    /// Until it gave the block up: the last fields may be absent.
-    Partway,
+    /// Until it gave the block up, the last field at this place: a field after it
+    /// may be absent.
+    Until(Place),
 }
 
 /// The fields [`Block::check`] and [`Block::check_cut`] require, as they go
@@ -338,8 +389,6 @@ struct Required<'a>
     /// How many more of them may be absent.
     may_lack: usize,
     sent: Sent,
-    /// In a block given up partway, the first field absent beyond `may_lack`.
-    absent: Option<String>,
 }
 
 impl<'a> Required<'a>
@@ -350,23 +399,17 @@ impl<'a> Required<'a>
     {
         if let Some(value) = self.block.get(key)
         {
-            return self
-                .absent
-                .take()
-                .map_or(Ok(value), |key| Err(Defect::Missing(key)));
+            return Ok(value);
         }
-        if let Some(left) = self.may_lack.checked_sub(1)
+        if let Sent::Until(last) = self.sent
+            && place(key).is_some_and(|place| place > last)
         {
-            self.may_lack = left;
+            return Ok("");
         }
-        else if self.sent == Sent::Partway
-        {
-            self.absent.get_or_insert_with(|| key.to_string());
-        }
-        else
-        {
-            return Err(Defect::Missing(key.to_string()));
-        }
+        self.may_lack = self
+            .may_lack
+            .checked_sub(1)
+            .ok_or_else(|| Defect::Missing(key.to_string()))?;
         Ok("")
     }
 

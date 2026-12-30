@@ -1505,12 +1505,12 @@ Producer side (`enqueue_and_wake`, `core/kernel/src/sched/mod.rs`):
    wakes no CPU: the thread runs at this CPU's next schedule().
 ```
 
-The producer-side `state`/`ipc_state`/`blocked_on_object` writes belong to `enqueue_and_wake`
-(performed under `sched_lock`; the link path also holds the run-queue lock) — wake primitives MUST
-NOT do them under the source IPC lock. The live/not-live classification at step 2 is the "enqueue
-requires not-live" gate; it is mutually exclusive with `schedule()`'s `Ready→Running` dispatch flip
-and `commit_wait`'s `Running→Blocked` commit because all three contend for the same per-TCB
-`sched_lock`. See Lock Hierarchy rules 8 and 9.
+The producer-side `state` write belongs to `enqueue_and_wake` (performed under `sched_lock`; the
+link path also holds the run-queue lock) — wake primitives MUST NOT do it under the source IPC lock.
+No wake writes the `(ipc_state, blocked_on_object)` pair (Lock Hierarchy rule 9). The live/not-live
+classification at step 2 is the "enqueue requires not-live" gate; it is mutually exclusive with
+`schedule()`'s `Ready→Running` dispatch flip and `commit_wait`'s `Running→Blocked` commit because
+all three contend for the same per-TCB `sched_lock`. See Lock Hierarchy rules 8 and 9.
 
 **The direct switch.** A pass made by a waker that blocks in the same syscall on the CPU k it
 runs on (`WakeHint::Sync`, `WakeLink::Front` on k: a call that binds a parked receiver, and a

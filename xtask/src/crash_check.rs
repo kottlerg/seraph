@@ -43,7 +43,7 @@ use crash_report::{BEGIN_TAG, Block, END_TAG, FIELD_TAG, VERSION};
 
 use crate::cli::CrashReportExpect;
 use crate::crash_log::reclaimed_names;
-use crate::whole_lines::{StallLine, console_line, is_subsequence, stall_lines};
+use crate::whole_lines::{KERNEL_NAME, StallLine, console_line, is_subsequence, stall_lines};
 
 /// The log name of the fixture whose three reports the svctest boot leaves.
 const FIXTURE: &str = "crashme";
@@ -216,8 +216,13 @@ fn check_fixture_block(block: &Block, thread: &str, log: &str) -> Result<()>
     {
         bail!("no kernel decline line carries {FIXTURE}'s block id {id:016x}");
     };
-    let (sp, fault_addr) = if block.get("arch") == Some("riscv64")
-        || (block.get("arch").is_none() && dumped_register(log, tid, "stval").is_some())
+    // The kernel's dump tells the architecture when no sure value does.
+    let riscv = match block.get("arch").filter(|_| !block.is_doubtful("arch"))
+    {
+        Some(arch) => arch == "riscv64",
+        None => dumped_register(log, tid, "stval").is_some(),
+    };
+    let (sp, fault_addr) = if riscv
     {
         ("sp", "stval")
     }
@@ -342,18 +347,42 @@ enum Line<'a>
     Other,
 }
 
+/// Whether `name` is a start of `own`, which can be empty, and the whole of
+/// `rest`, mixed with each in its order.
+fn mixes(name: &[u8], own: &[u8], rest: &[u8]) -> bool
+{
+    let Some((byte, name)) = name.split_first()
+    else
+    {
+        return rest.is_empty();
+    };
+    own.split_first()
+        .is_some_and(|(first, own)| first == byte && mixes(name, own, rest))
+        || rest
+            .split_first()
+            .is_some_and(|(first, rest)| first == byte && mixes(name, own, rest))
+}
+
 /// Whether the name `name` of a line of the console's shape can be one of
 /// `reporters` with the kernel's bytes in it.
 ///
-/// The bracket that ends it is the reporter's own, so that the whole name comes
-/// before it; or the kernel's, which ends its stamp or its own name, so that a
-/// digit, or the last of `kernel`, or the start of the reporter's name does.
+/// The bracket that ends it is the reporter's own, and then the whole of the
+/// reporter's name is in it, in order; or the kernel's, and then it is a start of
+/// the reporter's name mixed with what the kernel writes before a bracket: the
+/// digits of its stamp, or the end of its own name.
 fn may_name_a_reporter(name: &str, reporters: &BTreeSet<&str>) -> bool
 {
-    name.ends_with(|c: char| c.is_ascii_digit() || c == 'l')
-        || reporters
-            .iter()
-            .any(|own| own.starts_with(name) || is_subsequence(name.bytes(), own))
+    let no_stamp = name.replace(|c: char| c.is_ascii_digit() || c == '.', "");
+    let kernel = KERNEL_NAME.as_bytes();
+    reporters.iter().any(|own| {
+        is_subsequence(name.bytes(), own)
+            || own.starts_with(&no_stamp)
+            || (0..kernel.len()).any(|from| {
+                kernel
+                    .get(from..)
+                    .is_some_and(|end| mixes(name.as_bytes(), own.as_bytes(), end))
+            })
+    })
 }
 
 /// The lines of `log`, as the check reads them.
@@ -582,17 +611,45 @@ mod tests
             report.id
         )
         .unwrap();
-        let cr2 = match report.fault
+        let addr = match report.fault
         {
             Fault::Vm { addr, .. } => addr,
             Fault::Exception { .. } => 0,
         };
+        let sp_name = if report.arch == Arch::Riscv64
+        {
+            "sp"
+        }
+        else
+        {
+            "rsp"
+        };
+        let sp = report
+            .arch
+            .register_names()
+            .iter()
+            .position(|name| *name == sp_name)
+            .and_then(|at| report.regs.get(at))
+            .copied()
+            .unwrap_or(0);
+        let dump = if report.arch == Arch::Riscv64
+        {
+            format!(
+                "cause=illegal\n[    2.400000] WARN   [kernel]   sepc=0x1  stval={addr:#018x}\n\
+                 [    2.400000] WARN   [kernel]   ra=0x0000000000000000  sp={sp:#018x}\n"
+            )
+        }
+        else
+        {
+            format!(
+                "cause=#UD (vec=6 err=0x0)\n\
+                 [    2.400000] WARN   [kernel]   rip=0x1  cr2={addr:#018x}  fs_base=0x0\n\
+                 [    2.400000] WARN   [kernel]   rsi=0x0000000000000000  rbp=0x0  rsp={sp:#018x}\n"
+            )
+        };
         write!(
             log,
-            "[    2.400000] WARN   [kernel] USERSPACE FAULT: tid={tid} cpu=0 cause=#UD (vec=6 \
-             err=0x0)\n[    2.400000] WARN   [kernel]   rip=0x1  cr2={cr2:#018x}  fs_base=0x0\n\
-             [    2.400000] WARN   [kernel]   rsi=0x0000000000000000  rbp=0x0  rsp={:#018x}\n",
-            report.regs.get(RSP).copied().unwrap_or(0)
+            "[    2.400000] WARN   [kernel] USERSPACE FAULT: tid={tid} cpu=0 {dump}"
         )
         .unwrap();
         write!(
@@ -623,7 +680,12 @@ mod tests
 
     fn fixture_reports(regs: &[u64]) -> String
     {
-        let vm = fixture_report(
+        fixture_reports_of(Arch::X86_64, regs)
+    }
+
+    fn fixture_reports_of(arch: Arch, regs: &[u64]) -> String
+    {
+        let mut vm = fixture_report(
             0xaa,
             Fault::Vm {
                 access: Access::Write,
@@ -651,6 +713,10 @@ mod tests
         );
         worker.badge = 44;
         worker.thread = Thread::Spawned;
+        for report in [&mut vm, &mut exception, &mut worker]
+        {
+            report.arch = arch;
+        }
         let mut log = death(&vm, FIXTURE);
         log.push_str(&death(&exception, FIXTURE));
         log.push_str(&death(&worker, FIXTURE));
@@ -1106,25 +1172,54 @@ mod tests
             state ^= state << 17;
             usize::try_from(state >> 33).unwrap() % below
         };
-        let log = fixture_reports(&[7; 21]).replace("[2.5]", "[  366.185738] NOTICE");
-        let (begin, rest) = log.split_once("\r\n").unwrap();
-        let (fields, rest) = rest.split_at(
-            rest.find("[  366.185738] NOTICE [crashd] CRASH-END")
-                .unwrap(),
-        );
-        let (end, rest) = rest.split_once("\r\n").unwrap();
-        let first = format!("{begin}\r\n{fields}{end}\r\n").replace("[crashd]", "[crash-report]");
-        for round in 0..2000
+        for arch in [Arch::X86_64, Arch::Riscv64]
         {
-            let torn = merged(fields, &direct, &mut draw);
-            let torn = spanned(&format!("{begin}\r\n{torn}{end}\r\n"));
-            for log in [
-                format!("[    1.000000] INFO   [crashd] reporting crashes\r\n{torn}{rest}"),
-                format!("{first}{torn}{rest}"),
+            let regs = vec![7; arch.register_names().len()];
+            let log = fixture_reports_of(arch, &regs).replace("[2.5]", "[  366.185738] NOTICE");
+            let (begin, rest) = log.split_once("\r\n").unwrap();
+            let (fields, rest) = rest.split_at(
+                rest.find("[  366.185738] NOTICE [crashd] CRASH-END")
+                    .unwrap(),
+            );
+            let (end, rest) = rest.split_once("\r\n").unwrap();
+            let first =
+                format!("{begin}\r\n{fields}{end}\r\n").replace("[crashd]", "[crash-report]");
+            for round in 0..1000
+            {
+                let torn = merged(fields, &direct, &mut draw);
+                let torn = spanned(&format!("{begin}\r\n{torn}{end}\r\n"));
+                for log in [
+                    format!("[    1.000000] INFO   [crashd] reporting crashes\r\n{torn}{rest}"),
+                    format!("{first}{torn}{rest}"),
+                ]
+                {
+                    check_log(&log, CrashReportExpect::Reports)
+                        .unwrap_or_else(|e| panic!("{arch:?} round {round}: {e}\n{log}"));
+                }
+            }
+        }
+    }
+
+    // Defect caught: the kernel's register chosen by an `arch` a tear changed.
+    #[test]
+    fn a_torn_arch_does_not_choose_the_register()
+    {
+        for arch in [Arch::X86_64, Arch::Riscv64]
+        {
+            let log = fixture_reports_of(arch, &vec![7; arch.register_names().len()]);
+            let line = log.lines().find(|l| l.contains(" arch=")).unwrap();
+            let line = format!("{line}\r\n").replace("\r\r", "\r");
+            let (cut, last) = line.trim_end().split_at(line.trim_end().len() - 1);
+            for torn in [
+                format!("{cut}\r\n{last}\r\n"),
+                format!("{}00\r\n\r\n", line.trim_end()),
             ]
             {
+                let torn = torn.replace("[2.5]", "[  366.185738] NOTICE");
+                let log = log.replacen(&line, &spanned(&torn), 1);
+                assert!(log.contains(&torn));
                 check_log(&log, CrashReportExpect::Reports)
-                    .unwrap_or_else(|e| panic!("round {round}: {e}\n{log}"));
+                    .unwrap_or_else(|e| panic!("{torn}: {e}"));
             }
         }
     }
@@ -1212,6 +1307,16 @@ mod tests
                 "WARN   [crashd] core id=d18dd52b8d44bef1 not written: timed out",
                 Err(crash_report::Defect::Incomplete),
             ),
+            (
+                "INFO   [fatfs#3] a line of its own",
+                Err(crash_report::Defect::Incomplete),
+            ),
+            (
+                "INFO   [terminal] a line of its own",
+                Err(crash_report::Defect::Incomplete),
+            ),
+            ("NOTICE [crnel] a word", Ok(())),
+            ("NOTICE [00] a word", Ok(())),
             ("NOTICE [crashd] CRA", Ok(())),
             ("NOTICE [crashd] 0x0000000000000001  cs=0x33", Ok(())),
             ("NOTICE [cr0000001ashd] CRASH id=", Ok(())),

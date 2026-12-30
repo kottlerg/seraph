@@ -416,7 +416,7 @@ pub(crate) fn stall_lines(log: &str) -> BTreeMap<usize, StallLine>
 }
 
 /// The name the kernel's lines carry.
-const KERNEL_NAME: &str = "kernel";
+pub(crate) const KERNEL_NAME: &str = "kernel";
 
 /// The 0-based index of the line a stall report that ends on line `at` starts
 /// on, when one does, looking no further back than line `from`: the latest

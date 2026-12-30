@@ -3900,10 +3900,9 @@ call's extension.
 Put the machine to sleep, ACPI S3 on x86-64 and SBI System Suspend on riscv64
 ([power-management.md](../../../docs/power-management.md) § The Sleep Entry).
 
-**Implementation status.** The call makes every check below and then returns `NotSupported` in place
-of the sleep: neither architecture has a resume path yet
-([#1934](https://github.com/kottlerg/seraph/issues/1934) on x86-64,
-[#1933](https://github.com/kottlerg/seraph/issues/1933) on riscv64).
+**Implementation status.** Complete on riscv64. On x86-64 the call makes every check below, stops
+the other CPUs for the last one, and then returns `NotSupported` in place of the sleep: it has no
+resume path yet ([#1934](https://github.com/kottlerg/seraph/issues/1934)).
 
 **Arguments:**
 
@@ -3937,15 +3936,41 @@ The checks are made in this order, and the first that fails gives the error:
    `InsufficientRights`.
 5. Every wired line with a binding is delivered to the boot CPU, else `NotSupported`. A line is
    placed on another only when the boot CPU cannot take it (§ `SYS_IRQ_ROUTE`).
-6. Last, both conditions of the lines in one hold of the routing lock: check 5 again, and no
-   binding of a line owes an acknowledgement, else `Interrupted`. A binding owes one from its
-   creation and from each delivery until its `SYS_IRQ_ACK`. A message-signaled target owes
-   nothing.
+6. No other sleep is under way, and the result of the last one was read by its caller, else
+   `InvalidState`.
+7. Every other CPU stops ([cpu-stop.md](cpu-stop.md) § The stop), else `Interrupted`.
+8. With the other CPUs stopped and no interrupt left to take, both conditions of the lines in one
+   hold of the routing lock: check 5 again, and no binding of a line owes an acknowledgement, else
+   `Interrupted`. A binding owes one from its creation and from each delivery until its
+   `SYS_IRQ_ACK`. A message-signaled target owes nothing.
+9. The platform takes the entry, else `NotSupported`.
+
+A call that any of these refuses leaves the machine as it was: every CPU runs, and no line changed.
+`Interrupted` means that something wants the machine awake, or that a CPU was too busy to stop, so
+the caller settles that and may ask again; `InvalidState` does not ask for a retry, which would put
+the machine back to sleep right after another caller's wake.
+
+**The caller** waits in the call as a runnable thread, and every thread of the machine stands still
+from the stop of its CPU to its start. An upcall posted to the caller does not cut the call and is
+delivered at its return. The caller can be killed in the call; the sleep goes on without it. The
+authority is judged at the call and not held: a revoke of the capability, or its delete, does not
+end a sleep under way. A caller whose address space is held (`SYS_ASPACE_HOLD`) once its sleep has
+ended, or that exited while a capability keeps its Thread object, keeps every later call at
+`InvalidState` until it runs or is freed ([cpu-stop.md](cpu-stop.md) § The Boot CPU's Wake).
+
+**After a wake** the monotonic clock continues from its value before the sleep, every interrupt
+route is as it was, each wired line is masked and owes an acknowledgement, and the receiver of every
+source, wired or message-signaled, is signalled once, whether or not its device raised anything. A
+device's own state is its driver's to restore, its message-signaled interrupt registers included.
+The wake status, which x86-64 alone has, is the kernel's to clear only where the machine has a
+`SLEEP_STATUS_REG` (hardware-reduced ACPI), whose address the handover gives it. On fixed hardware
+it is in the PM1 event block, which acpid owns and clears
+([power-management.md](../../../docs/power-management.md) § The Sleep Entry).
 
 **Capability requirement:** as argument 0.
 
 **Errors:** `InvalidArgument`, `InvalidCapability`, `InsufficientRights`, `NotSupported`,
-`Interrupted`, each as the list above gives it.
+`InvalidState`, `Interrupted`, each as the list above gives it.
 
 ---
 

@@ -79,7 +79,34 @@ pub unsafe fn serial_init(phys_base: u64)
     unsafe { UART_PHYS = phys_base };
     // SAFETY: as for UART_PHYS: single-threaded Phase 1, called once.
     unsafe { UART_BASE = phys_base };
-    let base = phys_base as *mut u8;
+    // SAFETY: the caller's contract makes the registers at `phys_base` accessible.
+    unsafe { program_uart(phys_base as *mut u8) };
+}
+
+/// Program the UART again on the wake from a sleep, over which it may have lost its
+/// registers, as [`serial_init`] did. A serial driver's own settings are its to
+/// restore (docs/power-management.md § What the kernel restores).
+///
+/// # Safety
+/// After [`rebase_serial`], on the boot hart with every other hart stopped.
+#[cfg(not(test))]
+pub unsafe fn serial_resume()
+{
+    // SAFETY: written before SMP only (see UART_BASE).
+    let base = unsafe { UART_BASE };
+    if base != 0
+    {
+        // SAFETY: the direct map covers the UART's registers at `base`.
+        unsafe { program_uart(base as *mut u8) };
+    }
+}
+
+/// Write the ns16550's registers at `base`: 8N1, no FIFO, divisor 1, no interrupt.
+///
+/// # Safety
+/// The UART's register window is mapped at `base`, and nothing else writes it.
+unsafe fn program_uart(base: *mut u8)
+{
     #[expect(
         clippy::multiple_unsafe_ops_per_block,
         reason = "every write is to a register of the UART at `base`, at a constant offset, \

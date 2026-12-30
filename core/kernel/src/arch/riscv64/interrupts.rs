@@ -1265,6 +1265,31 @@ pub unsafe fn route_device_irq(
     Ok(crate::irq::Target { cpu: 0, slot: 1 })
 }
 
+/// Program the APLIC source of routed interrupt id `irq` again, disabled, as its route
+/// did (`aia::restore_route`): for `irq::restore_routes`, on the wake from a sleep.
+///
+/// # Safety
+/// The line is routed in `mode` to `_target`, which the domain's own record of the
+/// route repeats; called under `irq`'s routing lock, after [`resume_controllers`].
+#[cfg(not(test))]
+pub unsafe fn restore_route(irq: u32, _target: crate::irq::Target, mode: u32)
+{
+    super::aia::restore_route(irq, mode);
+}
+
+/// Bring the interrupt controllers all harts share, the APLIC domains, up again on the
+/// wake from a sleep (`aia::resume_domains`). The boot hart's own controller, its
+/// IMSIC file, is [`init_ap`]'s.
+///
+/// # Safety
+/// S-mode with interrupts disabled and every other hart stopped, after the boot.
+#[cfg(not(test))]
+pub unsafe fn resume_controllers()
+{
+    // SAFETY: the caller's contract is the callee's.
+    unsafe { super::aia::resume_domains() };
+}
+
 /// The kernel programs no interrupt remapping on riscv64: a device's message writes are
 /// confined by the RISC-V IOMMU's translation of the interrupt files
 /// (docs/device-management.md § IOMMU Discovery and Programming).

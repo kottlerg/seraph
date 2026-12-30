@@ -18,6 +18,10 @@ use crate::{TestContext, TestResult};
 /// (bits 8 to 10).
 pub const MALFORMED_OPERANDS: &[u64] = &[1 << 3, 1 << 11, 1 << 63];
 
+/// Whether the kernel's entry refuses every sleep: it does, for want of a resume path
+/// (#1934), so `integration::system_sleep::wakes` is not registered.
+pub const ENTRY_REFUSES: bool = true;
+
 /// Every `IoPort` right but the one a sleep needs: `Use` is the only one.
 pub const RIGHTS_WITHOUT_SLEEP: u64 = 0;
 
@@ -89,4 +93,49 @@ pub fn refusals(ctx: &TestContext) -> TestResult
         return Err("system_sleep: a range of exactly the register was refused");
     }
     Ok(())
+}
+
+/// The operand of a sleep the machine enters: none yet ([`ENTRY_REFUSES`]).
+pub fn wake_operand(_ctx: &TestContext) -> Result<u64, &'static str>
+{
+    Err(NO_WAKE)
+}
+
+/// Why nothing here wakes a machine.
+const NO_WAKE: &str = "system_sleep: x86-64 has no resume path";
+
+/// The alarm that wakes the machine: none yet ([`ENTRY_REFUSES`]), so the type has no
+/// value.
+pub enum Alarm {}
+
+#[expect(
+    clippy::unused_self,
+    reason = "the riscv64 half, which shares the signatures, has a device"
+)]
+impl Alarm
+{
+    /// The RTC's ISA line.
+    pub const LINE: u32 = 8;
+    /// The mode of its line.
+    pub const MODE: u64 = 0;
+    /// Whether the line stays asserted from the alarm until [`quiet`](Self::quiet).
+    pub const ASSERTS: bool = false;
+
+    /// No alarm.
+    pub fn new(_ctx: &TestContext) -> Result<Self, &'static str>
+    {
+        Err(NO_WAKE)
+    }
+
+    /// The clock of the alarm (ms).
+    pub fn now_ms(&self) -> u64
+    {
+        0
+    }
+
+    /// Assert the line in `lead_ms` from now.
+    pub fn set(&self, _lead_ms: u64) {}
+
+    /// Drop the alarm and lower the line.
+    pub fn quiet(&self) {}
 }

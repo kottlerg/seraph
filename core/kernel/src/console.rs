@@ -159,6 +159,23 @@ pub unsafe fn rebase_framebuffer(fb_phys: u64)
     }
 }
 
+/// Bring the console up again after a sleep of the machine: the serial port as at
+/// boot, and no framebuffer from here on. The sleep cleared its address and its
+/// display mode, which nothing in the kernel can set again; a machine whose device
+/// kept both is not told apart.
+///
+/// # Safety
+/// [`init`] was called, no other CPU runs, and no line is being written.
+#[cfg(not(test))]
+pub unsafe fn resume()
+{
+    // SAFETY: the port was initialised at boot, and nothing else writes to it
+    // (contract).
+    unsafe { crate::arch::current::console::serial_resume() };
+    // SAFETY: no other CPU runs and no writer is under way on this one (contract).
+    unsafe { (*core::ptr::addr_of_mut!(CONSOLE)).fb = None };
+}
+
 /// Where a directly written line goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sink

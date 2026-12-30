@@ -232,12 +232,17 @@ pub fn covers(authority: &Authority) -> bool
         .covers(&registers.control, registers.control_width())
 }
 
-/// The entry. It refuses with `NotSupported` and writes nothing: the machine
-/// has no resume path yet, and a sleep without one ends the system (#1934).
+/// The entry, reached with every other CPU stopped. It refuses with `NotSupported`
+/// and writes nothing: the machine has no resume path yet, and a sleep without one
+/// ends the system (#1934).
+///
+/// # Safety
+/// Ring 0 on the boot CPU with interrupts disabled; `_page` is the startup page's
+/// physical address, mapped there, with this CPU's start parameters.
 #[cfg(not(test))]
-pub fn enter(_operand: Operand) -> Result<u64, SyscallError>
+pub unsafe fn enter(_operand: Operand, _page: u64) -> SyscallError
 {
-    Err(SyscallError::NotSupported)
+    SyscallError::NotSupported
 }
 
 #[cfg(test)]

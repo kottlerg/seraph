@@ -19,7 +19,12 @@
 //! it otherwise. logd dies of the fault, and svcmgr restarts it under its
 //! recipe's `restart = on_failure`. The phase waits until the new instance's
 //! history holds svcmgr's lines about the death, which svcmgr writes once the
-//! instance's gate is open, and logs how long the restart took. The history must
+//! instance's gate is open, and logs how long the restart took, from the kill to
+//! the next instance's creation. The kill is made with logd's serial sink held,
+//! and crashd's report of it must be whole in the new instance's history
+//! (`super::crash_block`), whose own phase, `logd_crash_block`, runs after this
+//! one and restarts logd once more: with `logd_reserve`'s that is the three
+//! restarts svcmgr makes in one window (`shared/restart-budget/README.md`). The history must
 //! also hold svcmgr's open line of the new instance (`log sink open: logd ...`, `svcmgr_defs::sink_watch`),
 //! which svcmgr logs once it reads the instance's gate bit, so the bit reached
 //! svcmgr; the `logd_reserve` phase requires it too. It then runs the
@@ -180,11 +185,15 @@ pub fn phases() -> &'static [Phase]
             name: "logd_restart",
             run: logd_restart_phase,
         },
+        Phase {
+            name: "logd_crash_block",
+            run: super::crash_block::logd_crash_block_phase,
+        },
     ]
 }
 
 /// logd's process name: the first word of its recipe's `argv`.
-const LOGD_NAME: &[u8] = b"logd";
+pub(super) const LOGD_NAME: &[u8] = b"logd";
 
 /// The interval at which the phase looks for the restart.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -407,13 +416,23 @@ pub fn logd_restart_phase(caps: &Caps)
         SESSION_LINES[0],
         "logd_restart",
     );
-    let start = Instant::now();
     let killed_us = super::oom::elapsed_us();
-    kill(authority, killed, "logd_restart: logd");
+    let reported = super::crash_block::kill_logd(caps, killed, "logd_restart");
     await_restart(caps.logd_query, authority, killed, "logd_restart");
-    let took = start.elapsed().as_millis();
-    await_open_line(caps.logd_query, killed_us, "logd_restart");
+    let created_us = await_open_line(caps.logd_query, killed_us, "logd_restart");
+    let took = created_us.saturating_sub(killed_us) / 1000;
     std::os::seraph::log!("logd_restart: logd restarted in {took} ms");
+    std::os::seraph::log!(
+        "logd_restart: the report of logd's fault {}",
+        if reported
+        {
+            "reached its next instance whole"
+        }
+        else
+        {
+            "is not checked: no crashd"
+        }
+    );
     await_sessions_reopened(caps.logd_query, killed_us, "logd_restart");
     check_first_line_named(caps.logd_query);
     check_wall_clock_notice(caps.logd_query);
@@ -1121,7 +1140,7 @@ fn serves(authority: u64, query: u64, (killed, killed_us): (u64, u64), next: &Ne
 /// no logd serves, a change of the logd processes listed is the progress the
 /// wait sees. Once [`Progress`] ends it, it fails naming what `LIST_PROCESSES`
 /// showed and the last failed read. `phase` names the phase in a failure.
-fn await_restart(query: u64, authority: u64, killed: u64, phase: &str)
+pub(super) fn await_restart(query: u64, authority: u64, killed: u64, phase: &str)
 {
     let mut progress = Progress::new(query);
     let mut listed = vec![killed];

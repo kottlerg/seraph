@@ -251,9 +251,7 @@ fn forged(session: &mut Session, query: u64)
         flagged.is_empty(),
         "{PHASE}: step 2: a block on the job's own cap made flagged slots {flagged:?}"
     );
-    // Any of the block's lines: the job's slot keeps only its last
-    // per-slot bound of entries, which at the byte bound's floor is shorter
-    // than a block, so its head may be gone.
+    // Any of the block's lines names the slot that holds it.
     let id = format!(" id={FORGED_ID:016x}");
     let holders: BTreeSet<u64> = logd_history_with(query, None, |entry| {
         (

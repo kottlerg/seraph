@@ -13,13 +13,14 @@
 //! not happen, [`Flush::Resume`]), and that token in `data[1]`. A reply's label is its
 //! status alone: [`FLUSHED`] or [`FLUSH_PENDING`] with the token in `data[0]`
 //! and, for [`FLUSH_PENDING`], the retry hint in milliseconds in `data[1]`,
-//! [`FLUSH_INVALID`] with no data, or the request gate's refusal
-//! (`crate::gate::REQUEST_REFUSED`) with its code. No reply carries a capability,
-//! and a client takes none of another shape ([`FlushAnswer::take`]). The token is logd's: a client hands it back
-//! unread, and it holds only for the logd instance that issued it. An
-//! instance reads every token as its own number, so one from before a logd
-//! restart is answered [`FLUSHED`] while it is above every number the new
-//! instance has issued, and is otherwise waited on as the new instance's.
+//! [`FLUSH_GONE`] or [`FLUSH_INVALID`] with no data, or the request gate's
+//! refusal (`crate::gate::REQUEST_REFUSED`) with its code. No reply carries a
+//! capability, and a client takes none of another shape
+//! ([`FlushAnswer::take`]). The token is logd's: a client hands it back unread,
+//! and it holds only for the logd instance that issued it. An instance tells its
+//! own tokens from every earlier instance's, and answers [`FLUSH_GONE`] for
+//! one of those: the lines the token stood for were the earlier instance's, and
+//! those it had not written died with it.
 
 // Under `rustc-dep-of-std` the crate root is `no_core`, and a submodule needs
 // its own prelude import (see `recv_guard.rs`).
@@ -40,8 +41,13 @@ pub const FLUSHED: u64 = 0;
 /// flush instead: init-logd's answer once real-logd's drain has begun
 /// (`services/logd/docs/handover-protocol.md` § Answers before the release).
 pub const FLUSH_PENDING: u64 = 1;
+/// Reply status: the token asked again for is an earlier logd instance's,
+/// which has ended. The lines before the token that it had not written are lost,
+/// and what the flush asked beside the barrier ([`Flush`]) was asked of it alone.
+pub const FLUSH_GONE: u64 = 2;
 /// Reply status: `data[0]` sets a bit other than [`AGAIN`], [`ORDERLY`]
-/// and [`RESUME`], or sets both [`ORDERLY`] and [`RESUME`].
+/// and [`RESUME`], or sets both [`ORDERLY`] and [`RESUME`]; or the token asked
+/// again for is one no logd has given.
 pub const FLUSH_INVALID: u64 = 4;
 
 /// The bit of `data[0]` set in a request that asks again for the token in
@@ -144,6 +150,8 @@ pub enum FlushAnswer
     {
         token: u64, retry_ms: u32
     },
+    /// The token is an earlier instance's, which has ended ([`FLUSH_GONE`]).
+    Gone,
 }
 
 impl FlushAnswer
@@ -159,6 +167,7 @@ impl FlushAnswer
                 .word(0, token)
                 .word(1, u64::from(retry_ms))
                 .build(),
+            Self::Gone => IpcMessage::new(FLUSH_GONE),
         }
     }
 
@@ -187,6 +196,7 @@ impl FlushAnswer
                 token,
                 retry_ms: u32::try_from(hint).unwrap_or(u32::MAX),
             }),
+            (FLUSH_GONE, []) => Ok(Self::Gone),
             (FLUSH_INVALID, []) => Err(Fault::Refused(FLUSH_INVALID)),
             (REQUEST_REFUSED, &[code]) if Refusal::from_code(code).is_some() =>
             {
@@ -231,29 +241,40 @@ pub fn call_timeout(elapsed_ms: u64, bound_ms: u32) -> Option<u32>
 /// What follows a call that logd answered with `answer` (`None` for a call
 /// that failed or timed out, or whose reply was a refusal or malformed),
 /// `elapsed_ms` into a wait bounded by `bound_ms`: the hint is slept, at least
-/// 1 ms and never past the bound.
+/// 1 ms and never past the bound. After [`FlushAnswer::Gone`] the instance that
+/// serves now is asked for a new flush, 1 ms later.
 #[must_use]
 pub fn next(answer: Option<FlushAnswer>, elapsed_ms: u64, bound_ms: u32) -> Next
 {
-    match answer
+    let (token, retry_ms) = match answer
     {
-        Some(FlushAnswer::Pending { token, retry_ms }) =>
-        {
-            let left = u64::from(bound_ms).saturating_sub(elapsed_ms);
-            if left == 0
-            {
-                Next::Done
-            }
-            else
-            {
-                Next::Again {
-                    token,
-                    wait_ms: u64::from(retry_ms).clamp(1, left),
-                }
-            }
-        }
-        Some(FlushAnswer::Flushed { .. }) | None => Next::Done,
+        Some(FlushAnswer::Pending { token, retry_ms }) => (token, retry_ms),
+        Some(FlushAnswer::Gone) => (0, 1),
+        Some(FlushAnswer::Flushed { .. }) | None => return Next::Done,
+    };
+    let left = u64::from(bound_ms).saturating_sub(elapsed_ms);
+    if left == 0
+    {
+        return Next::Done;
     }
+    Next::Again {
+        token,
+        wait_ms: u64::from(retry_ms).clamp(1, left),
+    }
+}
+
+/// How a flush wait ended ([`wait`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "a wait that did not end flushed, or outlived the logd instance it began with, leaves \
+              lines unwritten"]
+pub struct Waited
+{
+    /// Whether logd answered [`FLUSHED`].
+    pub flushed: bool,
+    /// Whether an instance of logd ended within the wait ([`FLUSH_GONE`]): the
+    /// lines it had taken and not written are lost, and `flushed` is the word
+    /// of the instance after it, for the lines that one took.
+    pub instance_lost: bool,
 }
 
 /// Wait, for at most `bound_ms`, until logd has written the lines it took
@@ -261,7 +282,9 @@ pub fn next(answer: Option<FlushAnswer>, elapsed_ms: u64, bound_ms: u32) -> Next
 /// of `kind`: ask for a new flush, and while logd answers [`FLUSH_PENDING`]
 /// sleep its retry hint and ask again with its token (with a new flush for
 /// token 0), until it answers [`FLUSHED`], refuses, or does not answer, or
-/// the bound passes. A malformed reply ends the wait too, each capability it
+/// the bound passes. On [`FLUSH_GONE`] the wait begins again with a new flush of
+/// `kind`, within the same bound, so what `kind` asks reaches the instance that
+/// serves, and the caller is told ([`Waited::instance_lost`]). A malformed reply ends the wait too, each capability it
 /// carries deleted ([`FlushAnswer::take`]). `elapsed_ms` reads the milliseconds
 /// since the wait began, `call` makes one `LOG_FLUSH` call with the given
 /// timeout in milliseconds (its reply, or `None` for a call that failed or
@@ -273,9 +296,9 @@ pub fn wait(
     elapsed_ms: impl FnMut() -> u64,
     call: impl FnMut(&IpcMessage, u32) -> Option<IpcMessage>,
     sleep_ms: impl FnMut(u64),
-)
+) -> Waited
 {
-    wait_with(bound_ms, kind, elapsed_ms, call, sleep_ms, reply::delete);
+    wait_with(bound_ms, kind, elapsed_ms, call, sleep_ms, reply::delete)
 }
 
 /// [`wait`], deleting each capability of a reply with `delete`.
@@ -286,23 +309,24 @@ fn wait_with(
     mut call: impl FnMut(&IpcMessage, u32) -> Option<IpcMessage>,
     mut sleep_ms: impl FnMut(u64),
     mut delete: impl FnMut(u64),
-)
+) -> Waited
 {
+    let mut waited = Waited {
+        flushed: false,
+        instance_lost: false,
+    };
     let mut token = None;
-    loop
+    while let Some(timeout) = call_timeout(elapsed_ms(), bound_ms)
     {
-        let Some(timeout) = call_timeout(elapsed_ms(), bound_ms)
-        else
-        {
-            return;
-        };
         let reply = call(&request(token, kind), timeout);
         let answer = reply
             .as_ref()
             .and_then(|reply| FlushAnswer::take_with(reply, &mut delete).ok());
+        waited.flushed = matches!(answer, Some(FlushAnswer::Flushed { .. }));
+        waited.instance_lost |= matches!(answer, Some(FlushAnswer::Gone));
         match next(answer, elapsed_ms(), bound_ms)
         {
-            Next::Done => return,
+            Next::Done => break,
             Next::Again {
                 token: again,
                 wait_ms,
@@ -312,6 +336,58 @@ fn wait_with(
                 sleep_ms(wait_ms);
             }
         }
+    }
+    waited
+}
+
+/// Take a token of the logd instance that serves, to ask it later whether the
+/// same instance still does ([`issuer_serves`]): a new [`Flush::Barrier`], asked
+/// again while the answer gives none (token 0, [`FLUSH_PENDING`]), for at most
+/// `bound_ms`. `None` when logd refuses, or gives no valid answer in time. The
+/// closures are [`wait`]'s.
+pub fn mark(
+    bound_ms: u32,
+    mut elapsed_ms: impl FnMut() -> u64,
+    mut call: impl FnMut(&IpcMessage, u32) -> Option<IpcMessage>,
+    mut sleep_ms: impl FnMut(u64),
+) -> Option<u64>
+{
+    while let Some(timeout) = call_timeout(elapsed_ms(), bound_ms)
+    {
+        let reply = call(&request(None, Flush::Barrier), timeout)?;
+        match FlushAnswer::take(&reply).ok()?
+        {
+            FlushAnswer::Flushed { token } => return Some(token),
+            FlushAnswer::Pending { token, .. } if token != 0 => return Some(token),
+            answer @ (FlushAnswer::Pending { .. } | FlushAnswer::Gone) =>
+            {
+                match next(Some(answer), elapsed_ms(), bound_ms)
+                {
+                    Next::Done => return None,
+                    Next::Again { wait_ms, .. } => sleep_ms(wait_ms),
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Whether the logd instance that gave `token` ([`mark`]) serves, by its
+/// answer to one more ask for the token, which `call` makes: every line logd
+/// took since the token was given, it holds or has written. `Some(false)` when
+/// that instance has ended ([`FLUSH_GONE`]); `None` when no answer tells,
+/// init-logd's once real-logd's drain has begun (token 0) among them.
+pub fn issuer_serves(
+    token: u64,
+    call: impl FnOnce(&IpcMessage) -> Option<IpcMessage>,
+) -> Option<bool>
+{
+    let reply = call(&request(Some(token), Flush::Barrier))?;
+    match FlushAnswer::take(&reply).ok()?
+    {
+        FlushAnswer::Gone => Some(false),
+        FlushAnswer::Flushed { token: of } => (of == token).then_some(true),
+        FlushAnswer::Pending { token: of, .. } => (of == token && of != 0).then_some(true),
     }
 }
 
@@ -438,6 +514,7 @@ mod tests
                 token: 7,
                 retry_ms: u32::MAX,
             },
+            FlushAnswer::Gone,
         ]
         {
             assert_eq!(FlushAnswer::take(&answer.reply()), Ok(answer));
@@ -454,8 +531,9 @@ mod tests
             (FLUSHED, Some(1)),
             (FLUSH_PENDING, Some(2)),
             (FLUSH_INVALID, Some(0)),
+            (FLUSH_GONE, Some(0)),
             (REQUEST_REFUSED, None),
-            (2, None),
+            (3, None),
         ]
         {
             for count in (0..=words.len()).filter(|&count| Some(count) != carried)
@@ -525,7 +603,7 @@ mod tests
         {
             let clock = Cell::new(0u64);
             let mut calls = 0usize;
-            wait(
+            let waited = wait(
                 1000,
                 Flush::Barrier,
                 || clock.get(),
@@ -537,6 +615,14 @@ mod tests
             );
             let label = reply.map(|reply| reply.label);
             assert_eq!((calls, clock.get()), (1, 0), "reply {label:?}");
+            assert_eq!(
+                waited,
+                Waited {
+                    flushed: label == Some(FLUSHED),
+                    instance_lost: false
+                },
+                "reply {label:?}"
+            );
         }
     }
 
@@ -567,7 +653,7 @@ mod tests
         ];
         let calls = Cell::new(0usize);
         let asked = core::cell::RefCell::new([None; 3]);
-        wait(
+        let waited = wait(
             1000,
             Flush::OrderlyEnd,
             || 0,
@@ -583,6 +669,7 @@ mod tests
             |_| {},
         );
         assert_eq!(calls.get(), 3);
+        assert!(waited.flushed && !waited.instance_lost);
         let fresh = |token| {
             Some(FlushRequest {
                 token,
@@ -640,7 +727,7 @@ mod tests
         let mut calls = 0usize;
         let mut slept = [0u64; 4];
         let mut sleeps = 0usize;
-        wait(
+        let waited = wait(
             1000,
             Flush::OrderlyEnd,
             || clock.get(),
@@ -658,6 +745,7 @@ mod tests
             },
         );
         assert_eq!(calls, 3);
+        assert!(waited.flushed && !waited.instance_lost);
         assert_eq!(asked[..3], [None, Some(7), Some(7)]);
         // Every call carries the flag: logd clears the store on whichever
         // call it serves first after an instance change.
@@ -673,7 +761,7 @@ mod tests
         let clock = Cell::new(0u64);
         let mut timeouts = [0u32; 8];
         let mut calls = 0usize;
-        wait(
+        let waited = wait(
             1000,
             Flush::Barrier,
             || clock.get(),
@@ -686,6 +774,126 @@ mod tests
         );
         assert_eq!(timeouts[..calls], [1000, 600, 200]);
         assert_eq!(clock.get(), 1000);
+        assert!(!waited.flushed);
+    }
+
+    // Defect caught: a wait that ended as flushed when the logd instance it
+    // began with had died, or that left what the flush asks unasked of the next
+    // one, so the store kept an orderly end's lines as a failure's; or that did
+    // not say an instance was lost.
+    #[test]
+    fn a_gone_token_starts_a_new_flush_of_the_kind_and_the_loss_is_told()
+    {
+        for kind in [Flush::Barrier, Flush::OrderlyEnd, Flush::Resume]
+        {
+            let replies = [
+                pending(7, 3).reply(),
+                FlushAnswer::Gone.reply(),
+                pending(9, 2).reply(),
+                FlushAnswer::Flushed { token: 9 }.reply(),
+            ];
+            let clock = Cell::new(0u64);
+            let mut asked = [None; 5];
+            let mut calls = 0usize;
+            let waited = wait(
+                1000,
+                kind,
+                || clock.get(),
+                |request, _| {
+                    asked[calls] = decode_request(request).ok();
+                    calls += 1;
+                    replies.get(calls - 1).copied()
+                },
+                |ms| clock.set(clock.get() + ms),
+            );
+            assert_eq!(calls, 4);
+            let of = |token| Some(FlushRequest { token, kind });
+            assert_eq!(asked[..4], [of(None), of(Some(7)), of(None), of(Some(9))]);
+            assert_eq!(
+                waited,
+                Waited {
+                    flushed: true,
+                    instance_lost: true
+                }
+            );
+            assert_eq!(clock.get(), 3 + 1 + 2);
+        }
+    }
+
+    // Defect caught: a wait that spun, or outlasted its bound, on a logd that
+    // calls every token gone.
+    #[test]
+    fn a_token_gone_each_time_ends_the_wait_at_its_bound()
+    {
+        let clock = Cell::new(0u64);
+        let waited = wait(
+            20,
+            Flush::Barrier,
+            || clock.get(),
+            |_, _| Some(FlushAnswer::Gone.reply()),
+            |ms| clock.set(clock.get() + ms),
+        );
+        assert_eq!(clock.get(), 20);
+        assert_eq!(
+            waited,
+            Waited {
+                flushed: false,
+                instance_lost: true
+            }
+        );
+    }
+
+    // Defect caught: init-logd's token 0, which names no instance, taken as a
+    // mark, or a mark waited for past the bound.
+    #[test]
+    fn a_mark_is_the_token_of_the_first_answer_that_gives_one()
+    {
+        let of = |replies: &[FlushAnswer]| {
+            let clock = Cell::new(0u64);
+            let mut calls = 0usize;
+            let token = mark(
+                100,
+                || clock.get(),
+                |_, _| {
+                    calls += 1;
+                    replies.get(calls - 1).map(|answer| answer.reply())
+                },
+                |ms| clock.set(clock.get() + ms),
+            );
+            (token, calls, clock.get())
+        };
+        assert_eq!(of(&[FlushAnswer::Flushed { token: 0 }]), (Some(0), 1, 0));
+        assert_eq!(of(&[pending(8, 30)]), (Some(8), 1, 0));
+        assert_eq!(of(&[pending(0, 10), pending(8, 30)]), (Some(8), 2, 10));
+        assert_eq!(of(&[]), (None, 1, 0));
+        assert_eq!(of(&[pending(0, 60), pending(0, 60)]), (None, 2, 100));
+    }
+
+    // Defect caught: a new instance, or an answer that names none, taken for
+    // the one that gave the token, so lines lost with it pass as written.
+    #[test]
+    fn only_an_answer_for_the_token_shows_its_issuer_serving()
+    {
+        let of = |token, answer: Option<FlushAnswer>| {
+            issuer_serves(token, |request| {
+                assert_eq!(
+                    decode_request(request),
+                    Ok(FlushRequest {
+                        token: Some(token),
+                        kind: Flush::Barrier
+                    })
+                );
+                answer.map(FlushAnswer::reply)
+            })
+        };
+        assert_eq!(of(5, Some(FlushAnswer::Flushed { token: 5 })), Some(true));
+        assert_eq!(of(5, Some(pending(5, 1))), Some(true));
+        assert_eq!(of(0, Some(FlushAnswer::Flushed { token: 0 })), Some(true));
+        assert_eq!(of(5, Some(FlushAnswer::Gone)), Some(false));
+        assert_eq!(of(5, Some(FlushAnswer::Flushed { token: 6 })), None);
+        assert_eq!(of(0, Some(pending(0, 10))), None);
+        assert_eq!(of(5, None), None);
+        assert_eq!(issuer_serves(5, |_| Some(refusal(FLUSH_INVALID))), None);
     }
 
     // Defect caught: a capability on logd's answer left in the CSpace of the
@@ -699,7 +907,7 @@ mod tests
         let mut count = 0usize;
         // Time passes, so a wait that goes on ends and fails the test.
         let mut now_ms = 0u64;
-        wait_with(
+        let waited = wait_with(
             1000,
             Flush::Barrier,
             || {
@@ -723,7 +931,7 @@ mod tests
             },
         );
         assert_eq!(calls, 1);
-        assert!(!slept);
+        assert!(!slept && !waited.flushed);
         assert_eq!(deleted[..count], [21, 22]);
     }
 
@@ -734,7 +942,7 @@ mod tests
     {
         let mut calls = 0usize;
         let mut slept = false;
-        wait(
+        let waited = wait(
             1000,
             Flush::Barrier,
             || 0,
@@ -745,6 +953,6 @@ mod tests
             |_| slept = true,
         );
         assert_eq!(calls, 1);
-        assert!(!slept);
+        assert!(!slept && !waited.flushed);
     }
 }

@@ -65,6 +65,8 @@ services/logd/codec/
     ├── lib.rs                  # Crate root
     ├── console.rs              # The console format: a line of the fields
     │                           # a sink's settings name
+    ├── flush.rs                # The answer of a flush of the log and its
+    │                           # token, which names the instance
     ├── handover.rs             # Handover wire contract: codes, encoders,
     │                           # decoder, NameResend, release retry
     ├── history.rs              # HistoryRing: init-logd's captured history

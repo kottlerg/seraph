@@ -123,25 +123,23 @@ under its sender's name, the first after the restart included
   (see [`docs/ipc-interface.md`](docs/ipc-interface.md)
   § `stream_labels::STREAM_RECORD`).
 
-* **History buffer.** logd keeps a history of completed entries, text lines and records,
-  appended on every `STREAM_BYTES` line flush and every `STREAM_RECORD` (see
+* **History buffer.** logd keeps a history of completed entries, text lines and records, appended on
+  every `STREAM_BYTES` line flush and every `STREAM_RECORD` (see
   [`docs/ipc-interface.md`](docs/ipc-interface.md) § History, which states the stored form) and
   seeded at startup from init-logd's handover `LINE` and `RECORD` chunks (see
   [`docs/handover-protocol.md`](docs/handover-protocol.md) § `LINE`). The history of every sender
   together is bounded by a byte bound fixed at start, the machine's RAM over 2048 within
-  `HISTORY_BYTES_MIN` (256 KiB) and `HISTORY_BYTES_MAX` (2 MiB), each entry counted under the
-  owner it is retained under, the system's or its session's class and owner: an entry retained past
-  it drops
-  entries of the owner holding the most bytes, the system's counted less its reserve of a quarter
-  of the bound, from that owner's busiest session, its oldest entry no `hold` sink (serial by
-  default) shows and has not written, the next session and owner in that order when it holds none,
-  and the oldest of the busiest session's badge with the most entries once every entry is kept. A
-  sender keeps at most its last `PER_SLOT_HISTORY_MIN` (32) entries, scaled by the byte bound's
-  ratio to the floor, a further one dropping its oldest entry no `hold` sink shows and has not
-  written, else its oldest; the kernel's slot and logd's own, which no window paces, also keep past
-  it the entries a `hold` sink shows and has not written, within the byte bound, and a crash
-  report's slot keeps at least `crash_report::MAX_LINES` (82) entries, so the crash block in it is
-  held whole. The history is also the journal the sinks write from. An evicted slot is retired with
+  `HISTORY_BYTES_MIN` (256 KiB) and `HISTORY_BYTES_MAX` (2 MiB), each entry counted under the owner
+  it is retained under, the system's or its session's class and owner: an entry retained past it
+  drops entries of the owner holding the most bytes, the system's counted less its reserve of a
+  quarter of the bound, from that owner's busiest session, its oldest entry no `hold` sink (serial
+  by default) shows and has not written, the next session and owner in that order when it holds
+  none, and the oldest of the busiest session's badge with the most entries once every entry is
+  kept. A sender keeps at most its last entries, one for each 8 KiB of the byte bound and at least
+  `PER_SLOT_HISTORY_MIN` (82), the longest crash block, a further one dropping its oldest entry no
+  `hold` sink shows and has not written, else its oldest; the kernel's slot and logd's own, which no
+  window paces, also keep past it the entries a `hold` sink shows and has not written, within the
+  byte bound. The history is also the journal the sinks write from. An evicted slot is retired with
   its name and entries, a bounded number of them kept, shared between the owners (see
   [`docs/ipc-interface.md`](docs/ipc-interface.md) § Retired slots).
 * **Kernel log reader.** From the handover's release on, and at each restart, a thread of logd reads
@@ -171,13 +169,15 @@ under its sender's name, the first after the restart included
   [`docs/ipc-interface.md`](docs/ipc-interface.md) § Queries, § Subscriptions and § Sink control).
 * **Flush barrier.** `LOG_FLUSH` answers whether the sink that holds the log (serial) has written
   the lines logd had taken when the barrier was first asked, `FLUSHED` at once when no sink holds it
-  or that sink is stalled, unserved or off, and `FLUSH_PENDING` with a retry hint otherwise. It is
-  served only on a SEND badged `LOG_FLUSH_AUTHORITY`, which svcmgr mints from its master-log source
-  and publishes seed-only as `logd.flush`; pwrmgr and acpid wait on it before every power-off and
-  reset, with `ORDERLY` before a `SHUTDOWN` without `SHUTDOWN_AFTER_FAILURE`, a `REBOOT` or the
-  power button, which also clears the persistent store, and pwrmgr with `RESUME` when such an end
-  returns, which reopens it, and crashd before it declines a fault (see
-  [`docs/ipc-interface.md`](docs/ipc-interface.md) § Flush barrier).
+  or that sink is stalled, unserved or off, `FLUSH_PENDING` with a retry hint while lines are
+  unwritten, and `FLUSH_GONE` for the token of a logd instance that has ended. It is served only on
+  a SEND badged `LOG_FLUSH_AUTHORITY`, which svcmgr mints from its master-log source and publishes
+  seed-only as `logd.flush`; pwrmgr and acpid wait on it before every power-off and reset, with
+  `ORDERLY` before a `SHUTDOWN` without `SHUTDOWN_AFTER_FAILURE`, a `REBOOT` or the power button,
+  which also clears the persistent store, and pwrmgr with `RESUME` when such an end returns, which
+  reopens it, and crashd before it declines a fault and after it, when a token of an ended instance
+  tells it to send its report again (see [`docs/ipc-interface.md`](docs/ipc-interface.md) § Flush
+  barrier).
 
 * **Per-sender slot reclamation.** logd creates an `EventQueue` and
   registers it with procmgr via `procmgr_labels::REGISTER_DEATH_EQ`

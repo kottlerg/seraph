@@ -29,7 +29,9 @@ pub const TABLE_FULL: u64 = 6;
 pub const UNAUTHORIZED: u64 = 9;
 /// `UNMOUNT` without `UNMOUNT_FORCE` found files open on the mount,
 /// which stays mounted; `data[0]` carries the driver's count of live
-/// opens. Codes 7, 8, 10 and 255 are retired and not reused.
+/// opens. Also a `MOUNT`, which mounted nothing, and an `UNMOUNT`, with 0
+/// opens, that would have taken vfsd's last free service thread into a wait
+/// for a system sleep that holds the disks. Codes 7, 8, 10 and 255 are retired and not reused.
 pub const BUSY: u64 = 11;
 /// A session-minter request's session id, or an `UNWATCH_OWNERS` watch id,
 /// names no open session or watch of the calling minter

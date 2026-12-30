@@ -240,11 +240,12 @@ the mount at a path in this order:
 1. `find` the path's node and `begin_unmount` it, so no lookup crosses the mount from here on,
    taking its death queue out of the watch set in the same hold (§ Driver death and device loss).
    A node with no mount, or one whose removal or restart is under way, is refused, as is `/`.
-2. Send the driver `FS_UNMOUNT` on a SEND derived from the record's `clients`, bounded by a
-   timeout, with `UNMOUNT_FORCE` when the request carries it. A `BUSY` answer to an unforced
-   request ends the unmount: `restore_mount` puts the record back, and its death queue back in
-   the watch set, and vfsd replies `BUSY`. When the mount's disk was lost meanwhile, vfsd then
-   unmounts the mount as the loss does (§ Driver death and device loss) and replies `NO_MOUNT`.
+2. Send the driver `FS_UNMOUNT` on a SEND derived from the record's `clients`, bounded by a timeout,
+   with `UNMOUNT_FORCE` when the request carries it. While a system sleep holds the disk the request
+   waits past the timeout and is sent again (§ A held disk). A `BUSY` answer to an unforced request
+   ends the unmount: `restore_mount` puts the record back, and its death queue back in the watch
+   set, and vfsd replies `BUSY`. When the mount's disk was lost meanwhile, vfsd then unmounts the
+   mount as the loss does (§ Driver death and device loss) and replies `NO_MOUNT`.
 3. Otherwise, whether the driver answered `SUCCESS` (it has released every open and exits), anything
    else, or nothing in time, tear the driver down without relying on it: retire the grant that the
    record's `grant` cap names, its block regions with it (§ Revocation), so the driver reaches the
@@ -434,7 +435,8 @@ addressed node at the rights it asks for within its badge's
    `NotFound` is the root filesystem's own answer, to the relay or to the
    walk: that it has no such directory. Every other failure is answered as
    one: the driver's error, or `IoError` when a call fails or has not
-   returned within the request's one bound, `FALLTHROUGH_TIMEOUT_MS` (10 s).
+   returned within the request's one bound, `FALLTHROUGH_TIMEOUT_MS` (10 s),
+   which a system sleep that holds the disk extends (§ A held disk).
    What each outcome is answered with is the host-tested
    `root_backend::fallthrough`.
 
@@ -604,8 +606,9 @@ set, and the set's receive thread serves its sessions' requests in turn; a set a
 made at the first session of their group and kept. Every wait of one request for filesystem drivers
 (the making of an endpoint, or the wait for another request that is making it, a walk, or the
 relay) ends by one deadline (`src/deadline.rs`), `FALLTHROUGH_TIMEOUT_MS` after the
-request was received. A request so holds the thread up to that bound, and a session's request queued
-behind those of its set's other sessions waits up to the bound for each.
+request was received, or later when a system sleep holds a disk (§ A held disk). A request so holds
+the thread up to that bound, and a session's request queued behind those of its set's other sessions
+waits up to the bound for each.
 
 `OPEN_SESSION` takes as the receive side only an endpoint cap with `RECEIVE`. The minter can still
 revoke it, at any time, and the kernel takes a member out of a wait set only by a live cap on it:
@@ -684,6 +687,85 @@ request served for an ended session reaches no row.
   endpoint with the driver that replaced it, retyped from the same run, since an endpoint's debit is
   credited back when it dies.
 
+## A held disk
+
+A system sleep holds the disks from the suspend of each `block` driver to its resume
+([docs/power-management.md](../../../docs/power-management.md#devices) § Devices), for longer, when
+devices answer slowly, than any bound vfsd puts on a filesystem driver. A filesystem driver waits
+for its disk without a bound and serves one request at a time, so it answers nothing meanwhile, as
+one that failed does. vfsd tells the two apart by devmgr's answer to `QUERY_DEVICE_PHASE`, sent on
+its `block` class SEND: whether a device phase is open, and how long ago the last one ended. It asks
+when a bound has passed, and before each step that cannot be sent twice (below). It does not ask the
+block driver, which it trusts less than itself, and which could say without end that it is held.
+
+**The rule** (`vfsd_session::hold`, host-tested; `src/hold.rs` and `src/deadline.rs` serve it).
+A driver is given up when it has not answered for the whole of its bound, counted from the start of
+the request's wait or from the end of the last phase, whichever is later.
+
+- While a phase is open, the request waits in vfsd and asks again every 100 ms. One question at a
+  time is under way however many requests wait, and each takes an answer to a question asked after
+  its own need of it. When the phase has ended, the request is sent again, with its whole bound.
+- With no phase in the wait, the driver is given up at its bound, as it is when devmgr does not
+  answer a question within 5 s. A phase that ended no more than 100 ms after the wait began counts
+  as over before it, since vfsd counts the end back from each answer and it moves by a few
+  milliseconds.
+- A walk of a path ends with `IoError` both when its bound passes and when the driver answers that,
+  so vfsd asks devmgr after either, and makes the walk again when a phase was open during it.
+
+A driver that is stuck is therefore given up once its bound has passed since the last phase that
+overlapped the wait, and devmgr has answered. Neither a filesystem driver nor a disk can stretch
+that: devmgr bounds each step of a phase and ends the phase of an owner that stops
+([docs/power-management.md](../../../docs/power-management.md#devices) § Devices), and only a holder
+of `SLEEP_AUTHORITY` opens another one.
+
+**What is sent twice.** The kernel withdraws a call whose bound passes, and the driver may already
+have taken it, so its second sending must do no harm after a first that was carried out and whose
+reply was lost:
+
+- `FS_MOUNT`, `FS_SESSION`, and the walks and listings change nothing in the driver but the
+  capabilities they answer with, and those of a lost reply end with the driver's endpoint or the
+  session.
+- `FS_UNMOUNT` that was carried out ends the driver's process, which the mount's death queue says; a
+  `BUSY` one changed nothing.
+- `FS_ADD_SESSION_ENDPOINT` answered `EXISTS` the second time, for a key vfsd never uses twice, was
+  carried out the first time, and `FS_END_SESSION_ENDPOINT` answered `NOT_FOUND` likewise.
+- `OWNER_ROOT`'s `FS_MKDIR` answered `EXISTS` walks to the directory, as for one that was there
+  before.
+
+A request on an anchor that carries caps or changes a directory (`FS_CREATE`, `FS_MKDIR`,
+`FS_REMOVE`, `FS_RENAME` and the other labels that are neither a walk, an `NS_STAT` nor an
+`NS_READDIR`) is sent once. vfsd asks devmgr before it sends one, and waits an open phase out first.
+One the driver had already taken when a phase began, and whose reply that phase keeps back past the
+bound, is answered `IoError` or `IO_ERROR`, and whether it was carried out is not known, as for any
+driver that does not answer in time.
+
+A `MOUNT` waits an open phase out before it starts, since the driver's binary is read from the root
+filesystem, and its probe follows the rule.
+
+**The threads.** A phase may last longer than a client should wait for a request that needs no
+driver, so the requests that wait for one never hold all of an endpoint's threads
+(`vfsd_session::hold::Places`): one that would take the last free thread of the service or the
+namespace endpoint into a wait for a phase is refused instead.
+
+| Request | Refused as |
+|---|---|
+| `NS_LOOKUP`, `NS_FORWARD`, `NS_READDIR` on the namespace endpoint | `NsError::Busy`; std sends a walk again |
+| `UNMOUNT` | `BUSY` with 0 open files, the mount kept |
+| `MOUNT` | `BUSY`, nothing mounted |
+| `PATH_ROOT`; `OWNER_ROOT` | `NOT_FOUND`; `IO_ERROR` |
+| `END_SESSION`, `RESET_SESSIONS` | not refused; the driver is not told, as one that does not answer |
+
+Requests that are still within their bound when a phase opens can hold every thread until the first
+bound passes, as behind any driver that does not answer. The receive thread of a session wait set
+serves its own 64 sessions at most and waits the phase out: they all wait for the one phase, which
+their files on the held disks do too. The watch thread's forced unmount of a mount whose disk is
+lost never waits for a phase.
+
+svctest's `vfsd_held_disk` phase holds the disks past the bounds, with lookups, a session's walk and
+an `UNMOUNT` waiting.
+
+---
+
 ## `CSpace` headroom
 
 vfsd runs on the `CSpace` its creator seeds, and keeps capabilities for each session it serves:
@@ -700,8 +782,8 @@ The mark is the most one request takes at once, for each vfsd thread that can ta
 tops up: the caps the request carries, a relay's derivations of them and its reply's caps, the
 caps of a driver's reply to an endpoint's hand-over, a per-session endpoint made for it, and an
 anchor's walk, which holds more than that of a request that falls through, for the service
-threads, the namespace thread, a receive thread for each session wait set, the watch thread, the
-workers and a restart's thread: about 680 slots.
+threads, the namespace threads, a receive thread for each session wait set, the watch thread, the
+workers and a restart's thread: about 730 slots.
 
 vfsd holds it before each operation that keeps slots for a session: `OPEN_SESSION`, the making
 of a session's endpoint to a driver (§ Per-session driver endpoints), and an anchor's walk. A
@@ -725,32 +807,38 @@ vfsd holds two un-badged endpoints:
   held across another request's, calls the service endpoint, since what a `MOUNT` handler blocks on
   (the worker pool, procmgr's `CREATE_FROM_FILE`, whose `FS_READ_MEMORY`s go to the fs driver that
   minted the file cap, the `/system/services/fs/fatfs` walk the namespace dispatcher serves, the new
-  driver's bootstrap round and the `FS_MOUNT` probe, each within a bound) and what an `UNMOUNT`
-  handler blocks on (the driver's `FS_UNMOUNT` and its death, each within a bound, and procmgr's
-  `DESTROY_PROCESS`) never calls the service endpoint, and neither does the discovery of new disks a
-  `MOUNT` and each `GET_SWAP_PARTITION` run before their role lookup: devmgr's `QUERY_DEVICE` and
-  `QUERY_DEVICE_LOCATION`, the GPT reads of each new disk on its block driver (through a scratch
-  page registered as a region for the disk, whose mapping is waited for within a bound), and the
-  forced unmount of a mount on a new disk found withdrawn, which blocks as an `UNMOUNT` does. A
-  `GET_SWAP_PARTITION` also waits for the discovery lock, held across one discovery, and for the
-  swap lock, which its holder keeps across a hand-out: one `BLK_RETIRE_PARTITION` and one
-  `REGISTER_PARTITION` call to the block driver and one discovery, each call, and each disk's GPT
-  read, within `BLK_ANSWER_TIMEOUT_MS`, beside a wait of `REGION_WAIT` (5 s) for a new disk's region
-  to be mapped. A `PATH_ROOT` waits for filesystem drivers for `FALLTHROUGH_TIMEOUT_MS` in all, the
-  wait for another request that is making the same session's endpoint included (§ Per-session driver
-  endpoints); an `OWNER_ROOT`, which makes directories, for that long at each of its steps; and an
-  `END_SESSION` or a `RESET_SESSIONS` for that long at each driver its sessions reached
-  ([vfs-ipc-interface.md](vfs-ipc-interface.md) § Bounds). None of devmgr, memmgr, the block drivers
-  and the filesystem drivers calls vfsd's service endpoint. A request past the last free handler
-  waits in the endpoint queue.
+  driver's bootstrap round and the `FS_MOUNT` probe, each within a bound, and a system sleep's end,
+  § A held disk) and what an `UNMOUNT` handler blocks on (the driver's `FS_UNMOUNT` and its death,
+  each within a bound, and procmgr's `DESTROY_PROCESS`) never calls the service endpoint, and
+  neither does the discovery of new disks a `MOUNT` and each `GET_SWAP_PARTITION` run before their
+  role lookup: devmgr's `QUERY_DEVICE` and `QUERY_DEVICE_LOCATION`, the GPT reads of each new disk
+  on its block driver (through a scratch page registered as a region for the disk, whose mapping is
+  waited for within a bound), and the forced unmount of a mount on a new disk found withdrawn, which
+  blocks as an `UNMOUNT` does. A `GET_SWAP_PARTITION` also waits for the discovery lock, held across
+  one discovery, and for the swap lock, which its holder keeps across a hand-out: one
+  `BLK_RETIRE_PARTITION` and one `REGISTER_PARTITION` call to the block driver and one discovery,
+  each call, and each disk's GPT read, within `BLK_ANSWER_TIMEOUT_MS`, beside a wait of
+  `REGION_WAIT` (5 s) for a new disk's region to be mapped. A `PATH_ROOT` waits for filesystem
+  drivers for `FALLTHROUGH_TIMEOUT_MS` in all, the wait for another request that is making the same
+  session's endpoint included (§ Per-session driver endpoints); an `OWNER_ROOT`, which makes
+  directories, for that long at each of its steps; and an `END_SESSION` or a `RESET_SESSIONS` for
+  that long at each driver its sessions reached ([vfs-ipc-interface.md](vfs-ipc-interface.md) §
+  Bounds); a system sleep extends each of these waits for all handlers but one (§ A held disk). None
+  of devmgr, memmgr, the block drivers and the filesystem drivers calls vfsd's service endpoint. A
+  request past the last free handler waits in the endpoint queue.
 - **Namespace endpoint** — `NS_LOOKUP`, `NS_FORWARD`, `NS_STAT`,
-  `NS_READDIR`. Single dispatcher thread; the `NamespaceBackend` methods are
-  in-memory walks of one node's children or ancestors, and the only blocking
-  calls are those of a request that falls through, which share one bound of
-  `FALLTHROUGH_TIMEOUT_MS` (10 s): a root driver that stops answering holds
-  the dispatcher up to that bound per request, so a lookup queued behind
-  such requests waits up to the bound for each of them, and a lookup that
-  crosses another mount never reaches the root driver itself. The same
+  `NS_READDIR`. Multi-threaded recv (`NAMESPACE_THREAD_COUNT`, 3
+  dispatchers); the `NamespaceBackend` methods are
+  in-memory walks of one node's children or ancestors, made under the
+  `root_backend` lock, which no dispatcher holds across a call. The only
+  blocking calls are those of a request that falls through, which share one
+  bound of `FALLTHROUGH_TIMEOUT_MS` (10 s): a root driver that stops
+  answering holds a dispatcher up to that bound per request, so a lookup
+  waits behind such requests only when each dispatcher has one, and a lookup
+  that crosses another mount never reaches the root driver itself. While a
+  system sleep holds the disks one dispatcher is left free (§ A held disk).
+  Besides the tree and the sessions' records, each behind its lock, the
+  dispatchers share only the state of § A held disk. The same
   endpoint is the kernel-derivation parent for every system-root cap vfsd
   ever issues via `cap_derive_badge` (the synthetic root cap, plus a fresh
   cap per synthetic intermediate descent). Every request on it passes the
@@ -760,7 +848,7 @@ vfsd holds two un-badged endpoints:
   `REQUEST_REFUSED`, and an `FS_*` label it admits is answered
   `fs_errors::UNKNOWN_OPCODE`, since vfsd's own nodes hold no file. No
   `NS_*` request carries a cap, and none a caller sends stays in vfsd: the
-  gate deletes those of a request it refuses, the dispatcher those of an
+  gate deletes those of a request it refuses, a dispatcher those of an
   `FS_*` request. Such a cap arrives only through a synthetic intermediate's
   cap, minted `SEND_GRANT`: the system-root cap is `SEND` alone. Nor does a
   reply leave a cap behind: a lookup reply's node cap, minted by vfsd's own
@@ -768,10 +856,10 @@ vfsd holds two un-badged endpoints:
   no one in vfsd, and vfsd deletes it when the reply is not delivered (the
   caller is gone, or its `CSpace` cannot take the cap).
 
-At startup vfsd spawns the namespace dispatcher first, then self-mounts
+At startup vfsd spawns the namespace dispatchers first, then self-mounts
 root, `/esp`, and `/data/owners`, then spawns the service threads, and its
 main thread becomes the watch thread (§ Driver death and device loss). The
-dispatcher runs first because the `/esp` and `/data/owners` mounts take the
+dispatchers run first because the `/esp` and `/data/owners` mounts take the
 post-boot fatfs spawn path: vfsd resolves `/system/services/fs/fatfs` with an
 `NS_LOOKUP` walk through its own system-root cap, which re-enters the
 namespace endpoint, before handing the file cap to procmgr's

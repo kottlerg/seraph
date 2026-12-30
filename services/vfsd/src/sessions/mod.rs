@@ -800,7 +800,7 @@ fn path_root(
     ipc_buf: *mut u64,
 ) -> Result<IpcMessage, u64>
 {
-    let deadline = Deadline::start();
+    let deadline = Deadline::start(&rt.hold);
     let rights = rights_of(raw_rights)?;
     is_open(rt, minter, id)?;
     let root = rt.root_backend.lock().session_root(path.as_bytes());
@@ -810,10 +810,10 @@ fn path_root(
         SessionRoot::Sealed => Err(vfsd_errors::UNAUTHORIZED),
         SessionRoot::Local(node) => mint_root(rt, minter, id, node.raw(), rights),
         SessionRoot::Anchor => anchored_root(rt, minter, id, rights, path, ipc_buf, |rt, buf| {
-            anchor_cap(rt, id, path.as_bytes(), rights, deadline, buf).map_err(|why| match why
+            anchor_cap(rt, id, path.as_bytes(), rights, &deadline, buf).map_err(|why| match why
             {
                 Some(Unreached::Limit) => vfsd_errors::TABLE_FULL,
-                Some(Unreached::Failed) | None => vfsd_errors::NOT_FOUND,
+                Some(Unreached::Failed | Unreached::Held) | None => vfsd_errors::NOT_FOUND,
             })
         }),
     }
@@ -889,7 +889,7 @@ fn anchor_cap(
     id: SessionId,
     path: &[u8],
     rights: NamespaceRights,
-    deadline: Deadline,
+    deadline: &Deadline<'_>,
     ipc_buf: *mut u64,
 ) -> Result<u64, Option<Unreached>>
 {
@@ -918,7 +918,7 @@ fn enter(
     rt: &VfsdRuntime,
     id: SessionId,
     path: &[u8],
-    deadline: Deadline,
+    deadline: &Deadline<'_>,
     ipc_buf: *mut u64,
 ) -> Result<u64, Option<Unreached>>
 {
@@ -970,8 +970,8 @@ const fn walk_failure(error: NsError) -> Option<Unreached>
         | NsError::InvalidCookie
         | NsError::Evicted
         | NsError::IoError
-        | NsError::NotSupported
-        | NsError::Busy => Some(Unreached::Failed),
+        | NsError::NotSupported => Some(Unreached::Failed),
+        NsError::Busy => Some(Unreached::Held),
     }
 }
 
@@ -982,7 +982,7 @@ fn driver_root(
     rt: &VfsdRuntime,
     id: SessionId,
     driver: Driver,
-    deadline: Deadline,
+    deadline: &Deadline<'_>,
     ipc_buf: *mut u64,
 ) -> Result<u64, Unreached>
 {
@@ -1000,12 +1000,11 @@ fn driver_root(
 ///
 /// # Errors
 ///
-/// The `NsError` to answer: `OutOfResources` at a bound, `IoError`
-/// otherwise.
+/// The `NsError` to answer ([`ns_error`]).
 pub(crate) fn root_cap(
     rt: &VfsdRuntime,
     id: SessionId,
-    deadline: Deadline,
+    deadline: &Deadline<'_>,
     ipc_buf: *mut u64,
 ) -> Result<u64, NsError>
 {
@@ -1024,6 +1023,7 @@ const fn ns_error(unreached: Unreached) -> NsError
     {
         Unreached::Limit => NsError::OutOfResources,
         Unreached::Failed => NsError::IoError,
+        Unreached::Held => NsError::Busy,
     }
 }
 
@@ -1031,12 +1031,13 @@ const fn ns_error(unreached: Unreached) -> NsError
 ///
 /// # Errors
 ///
-/// The driver's error, or `IoError` when it does not answer by `deadline`, or
-/// answers as the protocol does not allow ([`remint_reply`]).
+/// The driver's error, [`Deadline::error`] when it does not answer by
+/// `deadline`, or `IoError` when it answers as the protocol does not allow
+/// ([`remint_reply`]).
 fn narrow(
     cap: u64,
     rights: NamespaceRights,
-    deadline: Deadline,
+    deadline: &Deadline<'_>,
     ipc_buf: *mut u64,
 ) -> Result<u64, NsError>
 {
@@ -1045,7 +1046,7 @@ fn narrow(
         .build();
     let reply = deadline
         .call(cap, &msg, ipc_buf)
-        .map_err(|_| NsError::IoError)?;
+        .map_err(|_| deadline.error())?;
     let narrowed = remint_reply(reply.label, reply.words(), reply.caps());
     if narrowed.is_err()
     {
@@ -1103,18 +1104,20 @@ fn owner_directory(
     ipc_buf: *mut u64,
 ) -> Result<u64, u64>
 {
-    let owners = enter(rt, id, OWNERS_PATH, Deadline::start(), ipc_buf).map_err(|why| match why
+    let deadline = Deadline::start(&rt.hold);
+    let owners = enter(rt, id, OWNERS_PATH, &deadline, ipc_buf).map_err(|why| match why
     {
         Some(Unreached::Limit) => vfsd_errors::TABLE_FULL,
-        Some(Unreached::Failed) => vfsd_errors::IO_ERROR,
+        Some(Unreached::Failed | Unreached::Held) => vfsd_errors::IO_ERROR,
         None => vfsd_errors::NO_MOUNT,
     })?;
-    let dir = directory_in(owners, hex, ipc_buf);
+    drop(deadline);
+    let dir = directory_in(rt, owners, hex, ipc_buf);
     let _ = syscall::cap_delete(owners);
     let dir = dir?;
     for name in [&b"files"[..], b"settings"]
     {
-        match directory_in(dir, name, ipc_buf)
+        match directory_in(rt, dir, name, ipc_buf)
         {
             Ok(cap) =>
             {
@@ -1127,7 +1130,7 @@ fn owner_directory(
             }
         }
     }
-    let narrowed = narrow(dir, rights, Deadline::start(), ipc_buf);
+    let narrowed = narrow(dir, rights, &Deadline::start(&rt.hold), ipc_buf);
     let _ = syscall::cap_delete(dir);
     narrowed.map_err(|_| vfsd_errors::IO_ERROR)
 }
@@ -1136,10 +1139,10 @@ fn owner_directory(
 /// absent: a full-rights driver cap on it, or `IO_ERROR` when the driver
 /// refuses, answers something else, or does not answer within
 /// [`FALLTHROUGH_TIMEOUT_MS`], which bounds its walks and its creation
-/// together.
-fn directory_in(parent: u64, name: &[u8], ipc_buf: *mut u64) -> Result<u64, u64>
+/// together. A creation sent again after a sleep finds what the first made.
+fn directory_in(rt: &VfsdRuntime, parent: u64, name: &[u8], ipc_buf: *mut u64) -> Result<u64, u64>
 {
-    let deadline = Deadline::start();
+    let deadline = &Deadline::start(&rt.hold);
     let failed = |_: NsError| vfsd_errors::IO_ERROR;
     match crate::walk_root_mount_path(parent, name, deadline, ipc_buf)
     {
@@ -1162,7 +1165,8 @@ fn directory_in(parent: u64, name: &[u8], ipc_buf: *mut u64) -> Result<u64, u64>
             let _ = syscall::cap_delete(cap);
             Err(vfsd_errors::IO_ERROR)
         }
-        // A creation raced this one: the directory is there.
+        // A creation raced this one, or it was made by the first of two
+        // requests: the directory is there.
         Err(Fault::Refused(_)) =>
         {
             crate::walk_root_mount_path(parent, name, deadline, ipc_buf).map_err(failed)
@@ -1439,7 +1443,8 @@ fn report(rt: &VfsdRuntime, slot: u16, served: &mut Option<SessionId>) -> Option
 
 /// Serve one request on session `id`'s endpoint, received now: every wait on a
 /// filesystem driver it needs ends by one [`Deadline`], so it holds the
-/// set's receive thread for that long at most.
+/// set's receive thread for that long at most, and through a sleep that holds
+/// the disks.
 fn serve_session(
     rt: &'static VfsdRuntime,
     id: SessionId,
@@ -1449,7 +1454,7 @@ fn serve_session(
     reply: &mut Reply,
 )
 {
-    let deadline = Deadline::start();
+    let deadline = &Deadline::start(&rt.hold);
     let admitted = match gate(&fs_driver::TABLE, recv)
     {
         Ok(admitted) => admitted,
@@ -1490,7 +1495,7 @@ fn serve_tree(
     id: SessionId,
     mint: u64,
     request: &NodeRequest<'_>,
-    deadline: Deadline,
+    deadline: &Deadline<'_>,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 )
@@ -1623,7 +1628,7 @@ fn serve_anchor(
     rights: NamespaceRights,
     mint: u64,
     admitted: &Admitted<'_, DriverOp>,
-    deadline: Deadline,
+    deadline: &Deadline<'_>,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 )
@@ -1651,7 +1656,8 @@ fn serve_anchor(
         return;
     };
     let mut lent = Lent::default();
-    let relayed = if let DriverOp::Node(op) = admitted.op()
+    let mut once = false;
+    let msg = if let DriverOp::Node(op) = admitted.op()
     {
         match op
         {
@@ -1685,11 +1691,39 @@ fn serve_anchor(
             return;
         };
         lent = caps;
+        once = true;
         copy_of(admitted, &lent.sent)
     };
+    let relayed = Relayed { msg, once };
     answer_relay(
         rt, id, index, anchor, &relayed, &lent, deadline, ipc_buf, reply,
     );
+}
+
+/// A request an anchor relays.
+struct Relayed
+{
+    msg: IpcMessage,
+    /// It is made once ([`Deadline::call_once`]): a change of the directory,
+    /// which a second one would find made, or a request that carries caps.
+    once: bool,
+}
+
+impl Relayed
+{
+    /// Call `cap` with it, by `deadline`.
+    fn send(&self, cap: u64, deadline: &Deadline<'_>, ipc_buf: *mut u64)
+    -> Result<IpcMessage, i64>
+    {
+        if self.once
+        {
+            deadline.call_once(cap, &self.msg, ipc_buf)
+        }
+        else
+        {
+            deadline.call(cap, &self.msg, ipc_buf)
+        }
+    }
 }
 
 /// Relay `relayed` on anchor `index` of session `id` ([`relay`]), release
@@ -1703,9 +1737,9 @@ fn answer_relay(
     id: SessionId,
     index: usize,
     anchor: Anchor,
-    relayed: &IpcMessage,
+    relayed: &Relayed,
     lent: &Lent,
-    deadline: Deadline,
+    deadline: &Deadline<'_>,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 )
@@ -1722,7 +1756,7 @@ fn answer_relay(
         Ok(answer) => answer,
         // A walk is relayed under another namespace label than it came with,
         // so the codes are the same protocol's.
-        Err(unanswered) => IpcMessage::new(refusal_label(relayed.label, unanswered.error())),
+        Err(unanswered) => IpcMessage::new(refusal_label(relayed.msg.label, unanswered.error())),
     });
 }
 
@@ -1745,6 +1779,9 @@ enum Unanswered
     /// The request's [`Deadline`] ended the call, or had passed before it: the
     /// request may have been received, its caps with it, or not.
     Expired,
+    /// It was given up to keep a thread free while a sleep holds the disks
+    /// ([`Deadline::refused`]), received or not as an expired one.
+    Held,
     /// No call was made, or the call was refused or cut off.
     Unsent,
     /// The held cap was gone and the walk to the anchor's directory did not
@@ -1771,6 +1808,7 @@ impl Unanswered
                 );
                 NsError::IoError
             }
+            Self::Held => NsError::Busy,
             Self::Unsent => NsError::IoError,
             Self::Unreached(unreached) => ns_error(unreached),
             Self::Absent => NsError::NotFound,
@@ -1779,9 +1817,13 @@ impl Unanswered
 }
 
 /// How a relay's call that failed with `code` ended.
-fn unanswered(code: i64) -> Unanswered
+fn unanswered(deadline: &Deadline<'_>, code: i64) -> Unanswered
 {
-    if code == SyscallError::WouldBlock as i64
+    if deadline.refused()
+    {
+        Unanswered::Held
+    }
+    else if code == SyscallError::WouldBlock as i64
     {
         Unanswered::Expired
     }
@@ -1791,7 +1833,7 @@ fn unanswered(code: i64) -> Unanswered
     }
 }
 
-/// Call anchor `index`'s held cap with `msg`, by `deadline`; a held cap that
+/// Call anchor `index`'s held cap with `relayed`, by `deadline`; a held cap that
 /// is gone (the driver restarted, or none is held) is walked to again once, by
 /// the same deadline, and the call made on what the walk found.
 fn relay(
@@ -1799,22 +1841,22 @@ fn relay(
     id: SessionId,
     index: usize,
     anchor: Anchor,
-    msg: &IpcMessage,
-    deadline: Deadline,
+    relayed: &Relayed,
+    deadline: &Deadline<'_>,
     ipc_buf: *mut u64,
 ) -> Result<IpcMessage, Unanswered>
 {
     let held = anchor.cap;
     if held != 0
     {
-        match deadline.call(held, msg, ipc_buf)
+        match relayed.send(held, deadline, ipc_buf)
         {
             Ok(answer) => return Ok(answer),
             Err(code)
                 if code == SyscallError::InvalidCapability as i64
                     || code == SyscallError::NoReceiver as i64 =>
             {}
-            Err(code) => return Err(unanswered(code)),
+            Err(code) => return Err(unanswered(deadline, code)),
         }
     }
     let rights = NamespaceRights::from_raw(anchor.rights);
@@ -1832,14 +1874,16 @@ fn relay(
     {
         let _ = syscall::cap_delete(held);
     }
-    let relayed = deadline.call(fresh, msg, ipc_buf).map_err(unanswered);
+    let answered = relayed
+        .send(fresh, deadline, ipc_buf)
+        .map_err(|code| unanswered(deadline, code));
     if !stored
     {
         // The session ended, or another relay stored its own walk: this
         // call's cap is not kept.
         let _ = syscall::cap_delete(fresh);
     }
-    relayed
+    answered
 }
 
 /// The caps a relay carries for its caller. Each of the caller's caps

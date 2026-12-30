@@ -215,7 +215,11 @@ the namespace protocol's name rule rejects, or that may be another spelling of a
 it ([`namespace-composition.md`](namespace-composition.md#spellings-of-one-entry)), the tree already
 holding `MAX_MOUNTS` (1023) mounts, or `MAX_NODES` (4096) nodes of which too few are vacant
 ([`namespace-composition.md`](namespace-composition.md#synthetic-root-state)), or no memory to grow
-the tree).
+the tree, and `BUSY` with nothing mounted when a system sleep holds the disks and the other service
+threads are taken).
+
+A `MOUNT` sent while a system sleep holds the disks waits until it no longer does
+([`namespace-composition.md`](namespace-composition.md#a-held-disk) § A held disk).
 
 A mount path is the list of its non-empty components: `/data/owners`, `data/owners` and
 `/data//owners/` are one path, which vfsd takes in the first spelling, so a storage statement that
@@ -236,7 +240,9 @@ client badge carrying `MOUNT_AUTHORITY`. `/` is never unmounted. The path is the
 
 vfsd stops resolving lookups across the mount, then sends the driver `FS_UNMOUNT`
 ([fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md#label-19-fs_unmount) § Label 19),
-with `fs_labels::UNMOUNT_FORCE` when the request carries `UNMOUNT_FORCE`, bounded by a timeout.
+with `fs_labels::UNMOUNT_FORCE` when the request carries `UNMOUNT_FORCE`, bounded by a timeout,
+which a system sleep that holds the disk extends
+([`namespace-composition.md`](namespace-composition.md#a-held-disk) § A held disk).
 When the driver answers `BUSY` to an unforced request, the mount is kept: lookups cross it again
 and vfsd replies `BUSY` with the driver's count of live opens, unless the mount's disk was lost
 meanwhile, when vfsd unmounts the mount as the loss does and replies `NO_MOUNT`. Only opens
@@ -271,7 +277,8 @@ lent with, until the client unmaps it
 **Reply (success)**: `label = vfsd_errors::SUCCESS` (0), once the driver is gone.
 
 **Reply (busy)**: `label = vfsd_errors::BUSY` (11), `data[0]` = the driver's count of live
-opens; the mount is kept.
+opens; the mount is kept. The count is 0 when the driver was not reached: a system sleep holds the
+disk, and the request would have kept the last free service thread. It succeeds after the sleep.
 
 **Reply (error)**: `label = vfsd_errors::*` (`UNAUTHORIZED` for `/`, `NOT_FOUND` for an invalid path
 length, `NO_MOUNT` when no mount is at the path, its unmount is already under way or its driver is
@@ -454,6 +461,12 @@ many calls they make. An `OWNER_ROOT`, which makes directories, has the bound fi
 walk to `/data/owners`, for each of the owner's three directories and for the narrowing. A session
 that waits for a driver delays no session of another wait set, and those of its own for the bound at
 most for each of its requests.
+
+While a system sleep holds the disks no bound of this section passes: the request waits for the end
+of the sleep's device phase and has its bound again
+([namespace-composition.md](namespace-composition.md#a-held-disk) § A held disk, which owns the
+rule, what a request that is not left to wait is answered, and the one request the bound still
+ends).
 
 A session's end (`END_SESSION`, or each session of a `RESET_SESSIONS`) calls each driver the session
 reached once (`FS_END_SESSION_ENDPOINT`). The calls of one request to one driver share the

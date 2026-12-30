@@ -29,6 +29,7 @@ mod endpoint;
 mod fallthrough;
 mod grants;
 mod headroom;
+mod hold;
 mod lock;
 mod partition;
 mod restart;
@@ -41,6 +42,7 @@ mod worker_pool;
 use std::os::seraph::startup_info;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use ipc::fs_labels::UnmountReply;
 use ipc::gate::{Admitted, gate};
@@ -89,7 +91,18 @@ use crate::partition::{BlockCalls, BlockFault, Unread};
 /// creation, within one for each step, and those of a session's end, within
 /// one for each driver. None of devmgr, memmgr, the block drivers and the
 /// filesystem drivers calls vfsd's service endpoint.
+///
+/// A request that waits for a filesystem driver waits out a sleep that holds
+/// the driver's disk only while another thread is free ([`hold::Hold`]), so of
+/// these threads at most three do.
 const SERVICE_THREAD_COUNT: usize = 4;
+
+/// Number of threads that recv on the namespace endpoint. Two may wait on the
+/// root filesystem's driver through a sleep that holds its disk, and the third
+/// answers what needs no disk. Nothing they block on calls the namespace
+/// endpoint: a fall-through calls the root filesystem's driver and, for the
+/// phase, devmgr.
+const NAMESPACE_THREAD_COUNT: usize = 3;
 
 // Every path the storage statement names is one vfsd mounts at.
 const _: () = assert!(storage_statement::MAX_PATH_LEN <= MAX_MOUNT_PATH);
@@ -441,8 +454,7 @@ fn main() -> !
     // synthetic root. The service endpoint carries only `MOUNT`, `UNMOUNT`,
     // `GET_SYSTEM_ROOT_CAP` and `GET_SWAP_PARTITION`; the namespace
     // endpoint is separated so
-    // a single dispatcher thread can serve every walk without
-    // contending with mount-table mutations.
+    // its threads serve every walk while the service threads mount.
     let Some(namespace_ep) = std::os::seraph::create_endpoint()
     else
     {
@@ -477,6 +489,11 @@ fn main() -> !
     };
 
     let boot_module_cap = caps.fatfs_module_cap;
+    let hold = hold::Hold::new(
+        caps.block_class,
+        SERVICE_THREAD_COUNT,
+        NAMESPACE_THREAD_COUNT,
+    );
     let runtime: &'static VfsdRuntime = Box::leak(Box::new(VfsdRuntime {
         caps,
         discovery: Locked::new(discovery),
@@ -493,18 +510,22 @@ fn main() -> !
         boot_disk,
         statement: OnceLock::new(),
         sessions,
+        hold,
     }));
 
-    // Spawn the namespace dispatcher first: the `/esp` self-mount below
+    // Spawn the namespace threads first: the `/esp` self-mount below
     // takes the VFS spawn path, which re-enters vfsd's namespace endpoint
     // to resolve `/system/services/fs/fatfs`.
-    if std::thread::Builder::new()
-        .name("vfsd-namespace".into())
-        .spawn(move || namespace_loop(runtime))
-        .is_err()
+    for i in 0..NAMESPACE_THREAD_COUNT
     {
-        std::os::seraph::log!(emergency: "FATAL: namespace thread spawn failed");
-        setup_failed();
+        if std::thread::Builder::new()
+            .name(std::format!("vfsd-namespace-{i}"))
+            .spawn(move || namespace_loop(runtime))
+            .is_err()
+        {
+            std::os::seraph::log!(emergency: "FATAL: namespace thread spawn failed");
+            setup_failed();
+        }
     }
 
     // Self-mount the root filesystem (and the ESP) before any service
@@ -580,7 +601,7 @@ pub struct VfsdRuntime
     /// `procmgr_labels::CREATE_FROM_FILE`.
     pub system_root_cap: u64,
     /// Synthetic system-root backend. Service handlers append entries
-    /// on each successful MOUNT; the namespace dispatcher reads on each
+    /// on each successful MOUNT; the namespace dispatchers read on each
     /// `NS_*` request.
     pub root_backend: Locked<VfsdRootBackend>,
     /// The grant cap of the swap partition's current grant, which each
@@ -606,6 +627,10 @@ pub struct VfsdRuntime
     /// The session minters' sessions and owners watches
     /// ([`sessions::Sessions`]).
     pub sessions: sessions::Sessions,
+    /// What the waits on filesystem drivers share while a sleep holds the
+    /// disks. Its locks are taken for a moment each, with no lock taken under
+    /// them, and never across the question to devmgr.
+    pub hold: hold::Hold,
 }
 
 impl VfsdRuntime
@@ -687,6 +712,7 @@ fn service_loop(rt: &'static VfsdRuntime) -> !
     }
 
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
+    hold::serve_as(hold::Server::Service);
     // The other service threads (`SERVICE_THREAD_COUNT`) receive on the
     // service endpoint too.
     let mut reply = Reply::pooled();
@@ -743,23 +769,21 @@ fn dispatch_service_request(
 
 // ── Namespace dispatcher ──────────────────────────────────────────────────
 
-/// Dedicated thread that serves `NS_*` requests against vfsd's
-/// synthetic root.
+/// The loop of each of the [`NAMESPACE_THREAD_COUNT`] threads that serve
+/// `NS_*` requests against vfsd's synthetic root.
 ///
-/// One thread is sufficient: every backend operation is an in-memory walk
-/// of one node's children, or of one node's ancestors; the only blocking
-/// calls are those of a request that falls through, which for one
-/// request end by one [`Deadline`], so a root fs driver that stops
-/// answering delays a walk queued behind fall-throughs by up to
-/// [`FALLTHROUGH_TIMEOUT_MS`] for each of them. A
-/// multi-threaded recv on `namespace_ep` would only buy concurrency
-/// between independent `NS_*` requests and is not load-bearing today.
+/// Every backend operation is an in-memory walk of one node's children, or of
+/// one node's ancestors, under `rt.root_backend`; the only blocking calls are
+/// those of a request that falls through, made with no lock held. For one
+/// request they end by one [`Deadline`], which waits out a sleep that holds the
+/// root filesystem's disk while another of the threads is free: so a request
+/// the tree answers alone, and one refused with `Busy`, are served meanwhile.
 ///
-/// [`fallthrough::serve`] makes its calls on this
+/// The threads share that lock and the calls' [`hold::Hold`], and nothing else
+/// that changes. [`fallthrough::serve`] makes its calls on the calling
 /// thread's own `ipc_buf` page, after the request was copied out of it, and
-/// reads only the copied request and the copied replies. Further dispatcher
-/// threads on `namespace_ep`, each on its own page, would need no change to
-/// it (`docs/ipc-design.md` § Multi-threaded servers).
+/// reads only the copied request and the copied replies
+/// (`docs/ipc-design.md` § Multi-threaded servers).
 fn namespace_loop(rt: &'static VfsdRuntime) -> !
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -770,7 +794,10 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
     }
 
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
-    let mut reply = Reply::new();
+    hold::serve_as(hold::Server::Namespace);
+    // The other namespace threads (`NAMESPACE_THREAD_COUNT`) receive on the
+    // namespace endpoint too.
+    let mut reply = Reply::pooled();
     loop
     {
         // SAFETY: ipc_buf is the thread-registered IPC buffer page.
@@ -784,7 +811,7 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
             }
         };
         guard.on_success();
-        let deadline = Deadline::start();
+        let deadline = Deadline::start(&rt.hold);
 
         let admitted = match gate(&fs_driver::TABLE, &recv)
         {
@@ -804,7 +831,7 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
         // Root-fs entries remain reachable unless a registered mount shadows
         // them (docs/namespace-model.md): what no child of the node covers is
         // the root filesystem's to answer.
-        if fallthrough::serve(rt, None, &request, deadline, ipc_buf, &mut reply)
+        if fallthrough::serve(rt, None, &request, &deadline, ipc_buf, &mut reply)
         {
             continue;
         }
@@ -1212,7 +1239,7 @@ fn resolve_role(
 ///
 /// Runs on the main thread before any service handler exists, so a
 /// `GET_SYSTEM_ROOT_CAP` request can never observe an unmounted root.
-/// The namespace dispatcher must already be running: the walk to the
+/// A namespace dispatcher must already be running: the walk to the
 /// statement, and the `/esp` and data mounts, which take the VFS spawn
 /// path to resolve `/system/services/fs/fatfs`, re-enter vfsd's namespace
 /// endpoint. Returns whether the root mount succeeded; the auto-mounts are
@@ -1258,7 +1285,7 @@ fn after_root_mount(rt: &VfsdRuntime, ipc_buf: *mut u64)
         // mount is refused, so no other sets it.
         let _ = rt
             .statement
-            .set(read_statement(rt.system_root_cap, ipc_buf));
+            .set(read_statement(rt, rt.system_root_cap, ipc_buf));
     }
     auto_mount_role(rt, ipc_buf, Want::Esp, b"/esp");
     let statement = rt.statement();
@@ -1317,21 +1344,27 @@ fn storage_layout_tree() -> VfsdRootBackend
 /// role under that path (docs/signing.md § Configuration). A statement that
 /// is missing, that procmgr refuses, or that does not parse is logged and
 /// names nothing: every role then resolves on the boot disk.
-fn read_statement(root_cap: u64, ipc_buf: *mut u64) -> storage_statement::Statement
+fn read_statement(
+    rt: &VfsdRuntime,
+    root_cap: u64,
+    ipc_buf: *mut u64,
+) -> storage_statement::Statement
 {
     let path = storage_statement::PATH;
     // LOOKUP on each directory the walk passes, READ on the file.
     let rights = u64::from(namespace_protocol::rights::LOOKUP | namespace_protocol::rights::READ);
-    // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-    let walked = unsafe {
-        ns_client::walk_to_file(
-            root_cap,
-            path.trim_start_matches('/').as_bytes(),
-            rights,
-            FALLTHROUGH_TIMEOUT_MS,
-            ipc_buf,
-        )
-    };
+    let walked = Deadline::start(&rt.hold).walk(|| {
+        // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
+        unsafe {
+            ns_client::walk_to_file(
+                root_cap,
+                path.trim_start_matches('/').as_bytes(),
+                rights,
+                FALLTHROUGH_TIMEOUT_MS,
+                ipc_buf,
+            )
+        }
+    });
     let walked = match walked
     {
         Ok(walked) => walked,
@@ -1450,6 +1483,14 @@ fn handle_mount_request(
             }
         };
 
+    // The driver of a new mount is read from the root filesystem and reads its
+    // own volume, so a mount waits a sleep out before it starts.
+    if !Deadline::start(&rt.hold).clear()
+    {
+        std::os::seraph::log!(warn: "MOUNT refused: a sleep holds the disks");
+        reply.set_status(ipc::vfsd_errors::BUSY);
+        return;
+    }
     let answer = match do_mount(rt, ipc_buf, role, path)
     {
         Ok(0) => IpcMessage::new(ipc::vfsd_errors::SUCCESS),
@@ -1501,13 +1542,18 @@ fn handle_unmount_request(
 /// Bound on the driver's answer to `FS_UNMOUNT`. The driver, which serves
 /// one request at a time, answers it after the operation in flight, whose block
 /// I/O is bounded only by the device; a driver that has not answered by
-/// then is torn down without its cooperation.
+/// then is torn down without its cooperation. An `UNMOUNT` counts it from the
+/// end of a sleep that held the disk ([`unmount_by_driver`]); the forced unmount
+/// of a mount whose disk is lost waits no sleep out ([`force_unmount`]).
 ///
 /// The tightest bound a client puts on a call to a filesystem driver, so
 /// fatfs logs a request it held this long (`SLOW_REQUEST` in
 /// `services/fs/fat/src/held.rs`, which states the same value): a change
 /// here changes that threshold too.
-const FS_UNMOUNT_TIMEOUT_MS: u32 = 5000;
+const FS_UNMOUNT_TIMEOUT_MS: u64 = 5000;
+
+/// [`FS_UNMOUNT_TIMEOUT_MS`] as a duration.
+const FS_UNMOUNT_TIMEOUT: Duration = Duration::from_millis(FS_UNMOUNT_TIMEOUT_MS);
 
 /// Bound on the wait for a torn-down driver's death to post. A driver that
 /// answered `FS_UNMOUNT` exits at once, and one whose receive cap was revoked
@@ -1561,9 +1607,9 @@ fn do_unmount(rt: &VfsdRuntime, ipc_buf: *mut u64, path: &[u8], force: Force) ->
         }
     };
 
-    match driver_unmount(mount.clients, force, ipc_buf)
+    match unmount_by_driver(rt, &mount, force, ipc_buf)
     {
-        DriverUnmount::Answered(UnmountReply::Busy(open)) if force == Force::No =>
+        Unmounted::Kept { open } =>
         {
             // Only this request began the node's unmount, and only it ends
             // the unmount, so the restore finds it under way.
@@ -1586,17 +1632,9 @@ fn do_unmount(rt: &VfsdRuntime, ipc_buf: *mut u64, path: &[u8], force: Force) ->
                 .word(0, open)
                 .build();
         }
-        DriverUnmount::Answered(UnmountReply::Done) =>
-        {
-            std::os::seraph::log!(debug: "unmount: the driver released its opens");
-        }
-        DriverUnmount::Answered(UnmountReply::Busy(_)) | DriverUnmount::Failed =>
-        {
-            std::os::seraph::log!(warn: "unmount: the driver did not unmount");
-        }
+        Unmounted::Running => teardown_mount(rt, &mount, ipc_buf),
+        Unmounted::Exited => teardown_dead_mount(rt, &mount, ipc_buf),
     }
-
-    teardown_mount(rt, &mount, ipc_buf);
     finish_unmount(rt, node);
     std::os::seraph::log!("UNMOUNT: done");
     IpcMessage::new(ipc::vfsd_errors::SUCCESS)
@@ -1610,7 +1648,7 @@ fn do_unmount(rt: &VfsdRuntime, ipc_buf: *mut u64, path: &[u8], force: Force) ->
 fn force_unmount(rt: &VfsdRuntime, node: NodeId, mount: &Mount, ipc_buf: *mut u64)
 {
     if !matches!(
-        driver_unmount(mount.clients, Force::Yes, ipc_buf),
+        driver_unmount(mount.clients, Force::Yes, FS_UNMOUNT_TIMEOUT, ipc_buf),
         DriverUnmount::Answered(UnmountReply::Done)
     )
     {
@@ -1640,15 +1678,78 @@ enum DriverUnmount
 {
     /// It released every open, or serves on for the live ones.
     Answered(UnmountReply),
-    /// It answered anything else, or not at all within
-    /// [`FS_UNMOUNT_TIMEOUT_MS`].
+    /// It did not answer in time.
+    Unanswered,
+    /// It answered anything else, or could not be asked.
     Failed,
+}
+
+/// How an `UNMOUNT` leaves its mount.
+enum Unmounted
+{
+    /// Kept: `open` files are open on it, or, with none counted, a sleep holds
+    /// its disk and vfsd has no thread to wait it out with
+    /// ([`Deadline::refused`]).
+    Kept
+    {
+        open: u64
+    },
+    /// To tear down, its driver running or about to exit.
+    Running,
+    /// To tear down, its driver's death posted and taken from its queue.
+    Exited,
+}
+
+/// Ask the driver of `mount` to unmount, for an `UNMOUNT`, within
+/// [`FS_UNMOUNT_TIMEOUT`]. A sleep that holds its disk is waited out and the
+/// driver asked again: one that carried the first request out has exited by
+/// then, since it exits however its answer ends.
+fn unmount_by_driver(rt: &VfsdRuntime, mount: &Mount, force: Force, ipc_buf: *mut u64)
+-> Unmounted
+{
+    let deadline = Deadline::within(&rt.hold, FS_UNMOUNT_TIMEOUT);
+    let mut exited = false;
+    let answer = deadline.again(
+        |answer| matches!(answer, DriverUnmount::Unanswered),
+        |sending| {
+            let death = || syscall::event_try_recv(mount.death_queue).is_ok();
+            if let Some(done) = session::hold::unmounted(sending, death)
+            {
+                exited = true;
+                return DriverUnmount::Answered(done);
+            }
+            driver_unmount(mount.clients, force, deadline.left(), ipc_buf)
+        },
+    );
+    match answer
+    {
+        _ if exited =>
+        {
+            std::os::seraph::log!(debug: "unmount: the driver unmounted and exited");
+            Unmounted::Exited
+        }
+        _ if deadline.refused() => Unmounted::Kept { open: 0 },
+        Some(DriverUnmount::Answered(UnmountReply::Busy(open))) if force == Force::No =>
+        {
+            Unmounted::Kept { open }
+        }
+        Some(DriverUnmount::Answered(UnmountReply::Done)) =>
+        {
+            std::os::seraph::log!(debug: "unmount: the driver released its opens");
+            Unmounted::Running
+        }
+        _ =>
+        {
+            std::os::seraph::log!(warn: "unmount: the driver did not unmount");
+            Unmounted::Running
+        }
+    }
 }
 
 /// Send `FS_UNMOUNT` (with `fs_labels::UNMOUNT_FORCE` on [`Force::Yes`])
 /// to the driver whose service endpoint's clients' half is `clients`, on a SEND
-/// derived for the call.
-fn driver_unmount(clients: u64, force: Force, ipc_buf: *mut u64) -> DriverUnmount
+/// derived for the call, and wait `bound` for its answer.
+fn driver_unmount(clients: u64, force: Force, bound: Duration, ipc_buf: *mut u64) -> DriverUnmount
 {
     let Ok(send) = syscall::cap_derive(clients, syscall::RIGHTS_EP_SEND)
     else
@@ -1663,8 +1764,13 @@ fn driver_unmount(clients: u64, force: Force, ipc_buf: *mut u64) -> DriverUnmoun
     };
     let msg = IpcMessage::new(label);
     // SAFETY: ipc_buf is the registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call_timeout(send, &msg, ipc_buf, FS_UNMOUNT_TIMEOUT_MS) };
+    let reply = unsafe { ipc::ipc_call_within(send, &msg, ipc_buf, Some(bound)) };
     log_cap_delete("FS_UNMOUNT send", send);
+    if deadline::expired_call(&reply)
+    {
+        std::os::seraph::log!(warn: "unmount: FS_UNMOUNT not answered in time");
+        return DriverUnmount::Unanswered;
+    }
     match reply
     {
         Ok(reply) =>
@@ -2222,18 +2328,19 @@ pub(crate) fn next_instance() -> u64
 /// ([`ns_client::walk_to_dir_within`]). The walk ends by `deadline`, however
 /// many requests it takes: it runs for a request on the namespace thread or a
 /// session wait set's, which a driver that answers late, or not at all, must
-/// not hold.
+/// not hold. A sleep that holds the disk is waited out, and the walk made again
+/// ([`Deadline::walk`]).
 ///
 /// # Errors
 ///
 /// `NotFound` for an empty path, or when a component names another entry than
 /// a directory; the driver's own error when it refuses a request; `IoError`
 /// when a request is not answered in time, or its reply is not one the protocol
-/// allows.
+/// allows; `Busy` when the request is [`Deadline::refused`].
 fn walk_root_mount_path(
     root_mount_cap: u64,
     path: &[u8],
-    deadline: Deadline,
+    deadline: &Deadline<'_>,
     ipc_buf: *mut u64,
 ) -> Result<u64, NsError>
 {
@@ -2241,16 +2348,18 @@ fn walk_root_mount_path(
     {
         return Err(NsError::NotFound);
     }
-    // SAFETY: ipc_buf is the thread-registered IPC buffer page.
-    let walked = unsafe {
-        ns_client::walk_to_dir_within(
-            root_mount_cap,
-            path,
-            0xFFFF,
-            || Some(deadline.left()),
-            ipc_buf,
-        )
-    };
+    let walked = deadline.walk(|| {
+        // SAFETY: ipc_buf is the thread-registered IPC buffer page.
+        unsafe {
+            ns_client::walk_to_dir_within(
+                root_mount_cap,
+                path,
+                0xFFFF,
+                || Some(deadline.left()),
+                ipc_buf,
+            )
+        }
+    });
     walked.map_err(|error| {
         if error == NsError::NotADirectory
         {

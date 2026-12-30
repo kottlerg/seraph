@@ -145,13 +145,6 @@ impl Halves
         Some(Lent { receive, mint })
     }
 
-    /// Delete the halves of an endpoint no driver was handed, using no promise.
-    pub fn discard(self)
-    {
-        let _ = syscall::cap_delete(self.receive);
-        let _ = syscall::cap_delete(self.clients);
-    }
-
     /// End the driver's service of the endpoint: once this returns, the driver
     /// takes no call on it. The calls that wait on it fail once `reaper` has
     /// deleted the half, in the turn it gets there.

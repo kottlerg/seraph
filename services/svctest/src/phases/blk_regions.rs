@@ -1328,16 +1328,81 @@ fn others_are_served(served: &Region, disk: u64, when: &str)
     end_scratch(&fresh, when);
 }
 
-/// The end of `region` has not been signalled. The result of its registration may
-/// be pending still, a wait for it having ended with the driver's own answer.
+/// What has been signalled of the end of `region`: `REGION_WITHDRAWN`,
+/// `REGION_NOT_WITHDRAWN`, or 0 for nothing. The result of its registration may be
+/// pending still, a wait for it having ended with the driver's own answer.
+fn end_signalled(region: &Region, when: &str) -> u64
+{
+    match blk_region::look(region.liveness, 0)
+    {
+        Seen::Nothing => 0,
+        Seen::Signal(bits) =>
+        {
+            bits & (blk_labels::REGION_WITHDRAWN | blk_labels::REGION_NOT_WITHDRAWN)
+        }
+        seen @ (Seen::TimeUp | Seen::NoCap) =>
+        {
+            panic!("blk_regions: a region's liveness Notification {when}: {seen:?}")
+        }
+    }
+}
+
+/// The end of `region` has not been signalled.
 fn end_not_signalled(region: &Region, when: &str)
 {
-    let ended = blk_labels::REGION_WITHDRAWN | blk_labels::REGION_NOT_WITHDRAWN;
-    let seen = blk_region::look(region.liveness, 0);
-    assert!(
-        matches!(seen, Seen::Nothing) || matches!(seen, Seen::Signal(bits) if bits & ended == 0),
-        "blk_regions: a region's liveness Notification {when}: {seen:?}"
+    assert_eq!(
+        end_signalled(region, when),
+        0,
+        "blk_regions: the end of a region, signalled {when}"
     );
+}
+
+/// `region` waits to be mapped, says so, and serves no transfer.
+fn waits_to_be_mapped(region: &Region, when: &str)
+{
+    assert_eq!(
+        (
+            state(region.cap),
+            region.transfer(blk_labels::BLK_READ_REGION, 0, 1, 0, when)
+        ),
+        (Some(blk_errors::REGION_PENDING), blk_errors::REGION_PENDING),
+        "blk_regions: the state of a region {when}, and a transfer on it"
+    );
+}
+
+/// With devmgr suspended, a region of `partition` that was unregistered while the
+/// driver's call to devmgr for it was outstanding. It waits and serves no transfer
+/// while it stands, and [`others_are_served`].
+///
+/// The driver's devmgr thread takes a region some time after its registration was
+/// answered. The end of one it had not taken yet is signalled before the
+/// unregistration is answered, since devmgr never hears of it. Such a region shows
+/// nothing, so another is registered, until the thread has taken one.
+fn ended_while_asked(disk: u64, partition: u64, served: &Region, when: &str) -> Region
+{
+    let what = "the region devmgr is asked to map";
+    let start = Instant::now();
+    loop
+    {
+        let region = begin(partition, what);
+        waits_to_be_mapped(&region, when);
+        others_are_served(served, disk, when);
+        region.end(what);
+        match end_signalled(&region, when)
+        {
+            0 => return region,
+            blk_labels::REGION_WITHDRAWN =>
+            {}
+            bits => panic!("blk_regions: the end of a region never mapped, {when}: {bits:#x}"),
+        }
+        await_gone(&[region.cap], what);
+        let _ = syscall::cap_delete(region.liveness);
+        region.release(what);
+        assert!(
+            start.elapsed() < REVOKE_WAIT,
+            "blk_regions: every region that ended {when} was withdrawn at once for {REVOKE_WAIT:?}"
+        );
+    }
 }
 
 /// [`Region::begin`] of a region of the usual size, which must be admitted.
@@ -1348,34 +1413,23 @@ fn begin(partition: u64, what: &str) -> Region
         .unwrap_or_else(|label| panic!("blk_regions: {what}: refused ({label:#x})"))
 }
 
-/// With devmgr's `threads` suspended, three regions wait to be mapped: the driver
-/// has asked devmgr for the first, and the others are queued behind it. Each says
-/// so and serves no transfer, and [`others_are_served`]. The first is
-/// unregistered and the last one's grant retired, both answered meanwhile; the end
-/// of the last, which devmgr never heard of, completes at once, and that of the
-/// first once devmgr runs on. The region left, on `partition`, is then mapped, and
-/// is returned.
+/// With devmgr's `threads` suspended, the driver asks devmgr to map a region, which
+/// is unregistered meanwhile ([`ended_while_asked`]), and two more are queued behind
+/// it. Each says that it waits and serves no transfer, and [`others_are_served`]. The
+/// last one's grant is retired, answered meanwhile; the end of that region, which
+/// devmgr never heard of, completes at once, and that of the first once devmgr runs
+/// on. The region left, on `partition`, is then mapped, and is returned.
 fn map_outstanding(threads: &[u64], disk: u64, partition: u64, served: &Region) -> Region
 {
     let when = "with a DMA_MAP outstanding";
     let retired = scratch_partition(disk);
     let held = Suspended::new(threads, when);
-    let asked = begin(partition, "the region devmgr is asked to map");
+    let asked = ended_while_asked(disk, partition, served, when);
     let queued = begin(partition, "a region queued behind it");
     let dropped = begin(retired.cap, "a region of a grant retired meanwhile");
-    for region in [&asked, &queued, &dropped]
-    {
-        assert_eq!(
-            (
-                state(region.cap),
-                region.transfer(blk_labels::BLK_READ_REGION, 0, 1, 0, when)
-            ),
-            (Some(blk_errors::REGION_PENDING), blk_errors::REGION_PENDING),
-            "blk_regions: the state of a region {when}, and a transfer on it"
-        );
-    }
+    waits_to_be_mapped(&queued, when);
+    waits_to_be_mapped(&dropped, when);
     others_are_served(served, disk, when);
-    asked.end("the region devmgr is asked to map");
     end_scratch(&retired, "the retire of a grant whose region waits");
     let what = "a region devmgr never heard of";
     await_ended(dropped.cap, dropped.liveness, what);

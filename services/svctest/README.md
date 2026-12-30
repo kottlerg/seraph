@@ -277,7 +277,8 @@ services/svctest/
         ├── fs_ipc.rs          # Raw `FS_*` IPC against vfsd and fatfs
         ├── fs_opens.rs        # Per-open fatfs state: dead-open reclaim, close
         ├── fs_lent_pages.rs   # The pages FS_READ_MEMORY lends: what they show, their bounds, no
-        │                      #   cache slot held, an image's read at procmgr's max
+        │                      #   cache slot held, an image's read at procmgr's max, a release that
+        │                      #   does not wait for what was derived from the page
         ├── fs_sessions.rs     # fatfs sessions: charge on the client's node, LIMIT, return
         ├── fs_create_open.rs  # A create that opens its file in one request: no entry left at
         │                      #   the node's max; a create through a grant-less root refused
@@ -1302,22 +1303,25 @@ of an app's file answers `NS_STAT` as the file does. A file in `/temp` and an ap
 each read page after page in a session on a node of procmgr's `READ_SESSION_MAX_PAGES`, as procmgr
 reads an image, with no read refused, and a second page held at once is refused `LIMIT`. The roots
 of the three trees, walked to from the view's root, serve a directory while the session runs and
-none answers `NS_STAT` within 5 s of its end. A session of the `scratch` profile, `persist = none`,
-writes and reads back `/files/kept`, and a second session of it reads it as missing: its owner
-storage is its view's, in memory ([viewd](../viewd/docs/tmpfs.md); `src/phases/session_scratch.rs`).
-A session of `keep-client`, whose profile uses the endpoint `echo` of `app-server` (an app-led
-server, `leader = app test.seraph.server server`, which admits it by its own `clients`, restarted
-once, its endpoint originals kept), calls it; a stop of `app-server`'s session, found by its rank
-`rank_session(10)`, is followed within 5 s by a session under a new key, and the same client's call
-is answered with the same identity; before it, the `app-server` leader, asked by the client, finds
-that its root lists no `files` and that `/files` is not found, an ask its image grants leave out,
-and that `/temp`, one they grant, is found, and resolves its own app on a job badge it mints, which
-its view service answers from the server session's view at each of 17 requests, one over the jobs a
-view service holds; the leader's request gate refuses the client a label it does not serve, a word
-too few and too many, and a capability too few and too many, and deletes that capability; it keeps
-16 capabilities the client gives and refuses the next; and the client's leader is left no slot of
-its `CSpace` by replies that carry a capability it did not ask for, or by calls that fail with one
-of its own in the message. An operator session whose leader serves an endpoint it cannot receive on
+none answers `NS_STAT` within 5 s of its end. A socket and a FIFO made in `/runtime`, of each of
+whose caps svctest derived more copies than one `SYS_CAP_REVOKE` covers, end with every copy once
+their nodes are removed, and the names bind again; the same two end with the session. A session of
+the `scratch` profile, `persist = none`, writes and reads back `/files/kept`, and a second session
+of it reads it as missing: its owner storage is its view's, in memory
+([viewd](../viewd/docs/tmpfs.md); `src/phases/session_scratch.rs`). A session of `keep-client`,
+whose profile uses the endpoint `echo` of `app-server` (an app-led server, `leader = app
+test.seraph.server server`, which admits it by its own `clients`, restarted once, its endpoint
+originals kept), calls it; a stop of `app-server`'s session, found by its rank `rank_session(10)`,
+is followed within 5 s by a session under a new key, and the same client's call is answered with the
+same identity; before it, the `app-server` leader, asked by the client, finds that its root lists no
+`files` and that `/files` is not found, an ask its image grants leave out, and that `/temp`, one
+they grant, is found, and resolves its own app on a job badge it mints, which its view service
+answers from the server session's view at each of 17 requests, one over the jobs a view service
+holds; the leader's request gate refuses the client a label it does not serve, a word too few and
+too many, and a capability too few and too many, and deletes that capability; it keeps 16
+capabilities the client gives and refuses the next; and the client's leader is left no slot of its
+`CSpace` by replies that carry a capability it did not ask for, or by calls that fail with one of
+its own in the message. An operator session whose leader serves an endpoint it cannot receive on
 ends with `EXIT_RECV_WEDGE`. A session of `revoke-client` resolves a SEND on `revoke-server`'s
 `echo` (`endpoint_restart = revoke`) and calls it; once a stop of `revoke-server`'s session, found
 by `rank_session(11)`, is followed by a session under a new key, the SEND fails, and a SEND resolved

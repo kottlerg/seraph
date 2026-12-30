@@ -65,8 +65,10 @@ shared/cap-reaper/
 | Consumer | Ends |
 |---|---|
 | [`services/drivers/virtio/blk`](../../services/drivers/virtio/blk/README.md) | The capabilities of ended regions and the endpoints of retired partition grants |
+| [`services/fs/session`](../../services/fs/session/README.md) | For each filesystem driver and the view service: the capabilities on lent pages and the liveness capabilities of ended sessions, each begun by the thread that ends it while its request or sweep has calls left |
 | [`services/logd`](../../services/logd/README.md) | The copies of the subscription tokens of an ended session's readers |
 | [`services/sessiond`](../../services/sessiond/README.md) | The parents of a session's capabilities, its view service's endpoints, and the endpoints of server profiles, each begun by the thread that ends it |
+| [`services/viewd`](../../services/viewd/README.md) | Through `services/fs/session`'s reaper: the objects of sockets and FIFOs, and the badges of jobs and launch views |
 | [`services/vfsd`](../../services/vfsd/README.md) | The two halves of each endpoint made for a filesystem driver: its service endpoint and each session's |
 
 ---

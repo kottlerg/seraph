@@ -220,16 +220,17 @@ request.
 |---|---|
 | 16 | `fs_labels::UNMOUNT_FORCE`: unmount although opens are live, releasing them |
 
-The driver first ends every session whose client is gone, as the sweep of
-[§ Label 23](#label-23-fs_session) does, which releases the opens made in
-it; every open left is live. Without `UNMOUNT_FORCE`, a live open makes the
-driver reply `BUSY`, with the number of live opens in `data[0]`, and serve
-on; a session with no open does not count. Otherwise it releases every open
-as [`FS_CLOSE`](#label-3-fs_close) does: it revokes the open's outstanding
-pages. It ends every session left, which revokes the copies of the session's
-liveness cap and gives its pages back to memmgr. It then writes the volume's
-`FSInfo` hints (FAT32), replies success, and exits with
-`fs_labels::EXIT_UNMOUNTED` ([§ Driver exit](#driver-exit)).
+The driver first ends every session whose client is gone, as the sweep of [§
+Label 23](#label-23-fs_session) does, which releases the opens made in it; every
+open left is live. Without `UNMOUNT_FORCE`, a live open makes the driver reply
+`BUSY`, with the number of live opens in `data[0]`, and serve on; a session with
+no open does not count. Otherwise it releases every open as
+[`FS_CLOSE`](#label-3-fs_close) does, which ends the open's outstanding pages.
+It ends every session left, with the copies of the session's liveness cap, and
+gives its pages back to memmgr; [§ Driver exit](#driver-exit) says what becomes
+of a copy it has not ended when it exits. It then writes the volume's `FSInfo`
+hints (FAT32), replies success, and exits with `fs_labels::EXIT_UNMOUNTED` ([§
+Driver exit](#driver-exit)).
 
 Only opens make the driver busy. A node cap, such as a client's working
 directory, is not counted, since the driver cannot count the holders of a
@@ -485,22 +486,21 @@ the session is not tied to that node.
 | `caps[0]` | Session cap (`SEND` and `IDENTIFY`, no namespace rights): its badge sets the `SESSION` kind bit (49) and carries the session's 54-bit id ([`shared/namespace-protocol/README.md`](../../../shared/namespace-protocol/README.md) § Badge shape) |
 | `caps[1]` | Liveness cap (a Notification cap with no rights) |
 
-**Reply (error)**: `label = ipc::fs_errors::*`: `INVALID_BADGE` (a node
-cap whose node the driver no longer holds, as after an
-[`FS_REMOVE`](#label-14-fs_remove) of its entry; the mount's root cap is
-always accepted), `INVALID_ARGUMENT` (`caps[0]` is missing, or memmgr
-refuses it as a node handle), `LIMIT` (the max of the node or of an
-ancestor refuses the session's first page), `OUT_OF_MEMORY` (memmgr
-refuses that page for want of memory: the free pool is at a floor the
-node may not take, as outside the system reserve while memory is
-critical; or the driver's own memory for the session is refused: the
-liveness Notification's object, its heap, or the page tables the page's
-map needs), `IO_ERROR` (the call to memmgr fails, its reply carries no
-usable page, the driver could not mint the session cap, or the kernel
-refuses the page's map otherwise), `TOO_MANY_OPEN` (the session ids are
-spent, the driver's window for session pages is full, its session index
-cannot have its first page, or its `CSpace` takes no more capabilities).
-Every refusal deletes the handle
+**Reply (error)**: `label = ipc::fs_errors::*`: `INVALID_BADGE` (a node cap
+whose node the driver no longer holds, as after an
+[`FS_REMOVE`](#label-14-fs_remove) of its entry; the mount's root cap is always
+accepted), `INVALID_ARGUMENT` (`caps[0]` is missing, or memmgr refuses it as a
+node handle), `LIMIT` (the max of the node or of an ancestor refuses the
+session's first page), `OUT_OF_MEMORY` (memmgr refuses that page for want of
+memory: the free pool is at a floor the node may not take, as outside the system
+reserve while memory is critical; or the driver's own memory for the session is
+refused: the liveness Notification's object, its heap, a place in its reaper's
+queue included, or the page tables the page's map needs), `IO_ERROR` (the call
+to memmgr fails, its reply carries no usable page, the driver could not mint the
+session cap, or the kernel refuses the page's map otherwise), `TOO_MANY_OPEN`
+(the session ids are spent, the driver's window for session pages is full, its
+session index cannot have its first page, or its `CSpace` takes no more
+capabilities). Every refusal deletes the handle
 ([Refusals](#refusals-memory-bounds-and-failures)).
 
 **Session cap.** A session cap names its session to `FS_OPEN` and
@@ -544,55 +544,58 @@ request takes are free and refuses it `TOO_MANY_OPEN` once they are not
 ([storage-layout.md](../fat/docs/storage-layout.md) § Components). The
 client pays in its own `CSpace` for the capabilities it receives.
 
-**Liveness cap.** For each session the driver retypes one Notification
-from its own memory, so the driver funds the object, keeps a capability to
-it, and hands the client a derivation of that capability with no rights,
-which can neither signal nor wait. The session lives while any copy of the
-liveness cap lives outside the driver: its client keeps the cap for the
-session's life, and a client that dies takes its copy with its `CSpace`.
-Ending the session revokes every copy of the liveness cap still in the
-subtree of the driver's capability and frees the object once no copy is
-left. The client's own copy stays in that subtree wherever an IPC transfer
-or `SYS_CAP_MOVE` takes it, so it dies exactly when the session does. A
-copy derived from another copy, the client's or any later holder's, stays in
-the subtree wherever its derivation path runs, since deleting a capability
-and tearing down the `CSpace` holding it both hand its derivations to the
-nearest ancestor outside that `CSpace`, as
+**Liveness cap.** For each session the driver retypes one Notification from its
+own memory, so the driver funds the object, keeps a capability to it, and hands
+the client a derivation of that capability with no rights, which can neither
+signal nor wait. The session lives while any copy of the liveness cap lives
+outside the driver: its client keeps the cap for the session's life, and a
+client that dies takes its copy with its `CSpace`. Ending the session ends every
+copy of the liveness cap still in the subtree of the driver's capability and
+frees the object once no copy is left. A driver bounds the calls it makes for
+that in the thread that serves its other clients, and a copy past them lives
+until its reaper has ended it, or, when the driver exits first, until its holder
+drops it ([§ Driver exit](#driver-exit)), as
+[services/fs/session/README.md](../session/README.md#ends) § Ends states; it
+names no session meanwhile. The client's own copy stays in that subtree wherever
+an IPC transfer or `SYS_CAP_MOVE` takes it, so it dies exactly when the session
+does. A copy derived from another copy, the client's or any later holder's,
+stays in the subtree wherever its derivation path runs, since deleting a
+capability and tearing down the `CSpace` holding it both hand its derivations to
+the nearest ancestor outside that `CSpace`, as
 [core/kernel/docs/capability-internals.md](../../../core/kernel/docs/capability-internals.md#teardown-drain)
-§ Teardown Drain states. A revoke at the driver's capability therefore
-reaches every copy, including one derived through a dead `CSpace`.
+§ Teardown Drain states. A revoke at the driver's capability therefore reaches
+every copy, including one derived through a dead `CSpace`.
 
 **Session end.** The driver ends a session whose client holds no copy of its
-liveness cap any more: it releases every open made in it as `FS_CLOSE`
-would, revokes the copies of the liveness cap, deletes the handle, and gives
-every page back, which returns the session's whole charge to its node. It
-finds such sessions by asking the kernel whether its own capability is the
-only reference left to the session's Notification (`SYS_CAP_INFO`
-`CAP_INFO_SOLE_REFERENCE`,
+liveness cap any more: it releases every open made in it as `FS_CLOSE` would,
+ends the copies of the liveness cap, deletes the handle, and gives every page
+back, which returns the session's whole charge to its node, a lent page's once
+every capability derived from it has ended. It finds such sessions by asking the
+kernel whether its own capability is the only reference left to the session's
+Notification (`SYS_CAP_INFO` `CAP_INFO_SOLE_REFERENCE`,
 [core/kernel/docs/syscalls.md](../../../core/kernel/docs/syscalls.md#sys_cap_info-36)
 § `SYS_CAP_INFO`); once it is, it stays so, since only the driver holds a
 capability through which to add a reference. It reads every session so in a
-**sweep**, which it makes when memmgr signals it the end of a donation (`REGISTER_DONATION_END`,
-[§ Label
+**sweep**, which it makes when memmgr signals it the end of a donation
+(`REGISTER_DONATION_END`, [§ Label
 34](../../memmgr/docs/ipc-interface.md#label-34-register_donation_end): the
 release of a node the driver holds a charged grant on, or the death of the
-node's owner), on `FS_SESSION` once the sessions made since its last sweep
-reach the larger of 64 and the live sessions that sweep left, so a sweep
-costs at most two inquiries per session made, and at
-[`FS_UNMOUNT`](#label-19-fs_unmount). It reads one session so at an
-[`FS_CLOSE`](#label-3-fs_close) that closes the session's last open. A client
-ends a session by deleting its liveness cap and then releasing the session's
-node (`NODE_RELEASE`), which signals the driver; a session whose liveness
-cap is deleted and whose node lives on ends at the next sweep, or at the close
-of its last open. A client that deletes its liveness cap before it closes the
-session's last open has the session ended by that close, its charge returned
-before the reply. A session started on a per-session endpoint also ends when
-that endpoint ends ([§ Label 26](#label-26-fs_end_session_endpoint)). Until
-the session ends its pages stay charged to its node,
-after the node's release too, and a page it needs then is refused with
-`INVALID_ARGUMENT`. When the driver dies, memmgr returns
-every page of its sessions, and the charge, to the nodes they were charged
-to ([§ Driver exit](#driver-exit)).
+node's owner), on `FS_SESSION` once the sessions made since its last sweep reach
+the larger of 64 and the live sessions that sweep left, so a sweep costs at most
+two inquiries per session made, and at [`FS_UNMOUNT`](#label-19-fs_unmount). It
+reads one session so at an [`FS_CLOSE`](#label-3-fs_close) that closes the
+session's last open. A client ends a session by deleting its liveness cap and
+then releasing the session's node (`NODE_RELEASE`), which signals the driver; a
+session whose liveness cap is deleted and whose node lives on ends at the next
+sweep, or at the close of its last open. A client that deletes its liveness cap
+before it closes the session's last open has the session ended by that close,
+its charge returned before the reply. A session started on a per-session
+endpoint also ends when that endpoint ends ([§ Label
+26](#label-26-fs_end_session_endpoint)). Until the session ends its pages stay
+charged to its node, after the node's release too, and a page it needs then is
+refused with `INVALID_ARGUMENT`. When the driver dies, memmgr returns every page
+of its sessions, and the charge, to the nodes they were charged to ([§ Driver
+exit](#driver-exit)).
 
 **Delegation.** An open made in a session lives only while a copy of the
 session's liveness cap is held. A holder other than the client keeps a
@@ -729,15 +732,16 @@ A client takes only a reply of this shape
 (`ipc::fs_labels::read_memory_reply`), and releases the cookie of one it does
 not take.
 
-**Reply (error)**: `label = ipc::fs_errors::*`: `INVALID_BADGE` (a
-closed open, or an open whose node was freed), `BAD_MEMORY_OFFSET`
-(cookie zero), `TOO_MANY_OPEN` (the open holds its most lent pages, the
-driver's `CSpace` takes no more capabilities, or its window for session
-pages is full), `LIMIT`, `OUT_OF_MEMORY` and `INVALID_ARGUMENT` (the lent
-page, or the session page its record needs, is refused as for
-[`FS_OPEN`](#label-18-fs_open)), `IO_ERROR` (the file's cluster chain is
-corrupt, a block read failed, the driver's cache has no page to read the
-block into, or a page of the session's fails as for `FS_OPEN`).
+**Reply (error)**: `label = ipc::fs_errors::*`: `INVALID_BADGE` (a closed open,
+or an open whose node was freed), `BAD_MEMORY_OFFSET` (cookie zero),
+`TOO_MANY_OPEN` (the open holds its most lent pages, the driver's `CSpace` takes
+no more capabilities, or its window for session pages is full), `LIMIT`,
+`OUT_OF_MEMORY` and `INVALID_ARGUMENT` (the lent page, or the session page its
+record needs, is refused as for [`FS_OPEN`](#label-18-fs_open), or,
+`OUT_OF_MEMORY`, the driver's heap has no room for the page's place in its
+reaper's queue), `IO_ERROR` (the file's cluster chain is corrupt, a block read
+failed, the driver's cache has no page to read the block into, or a page of the
+session's fails as for `FS_OPEN`).
 
 ---
 
@@ -823,13 +827,17 @@ lent page takes nothing from its driver, so a driver never asks for one back
 | `label` | `8` |
 | `data[0]` | Release cookie from the [`FS_READ_MEMORY`](#label-7-fs_read_memory) reply |
 
-The driver revokes every capability derived from the page for the client and
-gives the page back to memmgr, or keeps it for the session's next read
-([§ Label 7](#label-7-fs_read_memory)). A revoke removes no mapping
-([Capability Model § Revocation](../../../docs/capability-model.md#revocation)),
-so a client that did not unmap the page keeps reading the bytes it was lent.
-Its node then stays charged for the page until it unmaps it or dies, and the
-session's next read takes a new page from memmgr.
+The driver ends every capability derived from the page for the client and gives
+the page back to memmgr, or keeps it for the session's next read ([§ Label
+7](#label-7-fs_read_memory)). A client that derived more from its capability
+than one `SYS_CAP_REVOKE` covers has the reply before the rest has ended, and
+its node stays charged for the page until then
+([services/fs/session/README.md](../session/README.md#ends) § Ends). A revoke
+removes no mapping ([Capability Model §
+Revocation](../../../docs/capability-model.md#revocation)), so a client that did
+not unmap the page keeps reading the bytes it was lent. Its node then stays
+charged for the page until it unmaps it or dies, and the session's next read
+takes a new page from memmgr.
 
 **Reply (success)**: `label = 0`, empty body. A cookie that matches
 no outstanding page of the open is a no-op success.
@@ -1248,19 +1256,19 @@ needs).
 
 ## Sockets and FIFOs
 
-A socket and a FIFO are rendezvous nodes: they hold no bytes, and a
-directory lists them with their kinds, `NodeKind::Socket` and
-`NodeKind::Fifo`. Each holds kernel objects its server made for it: a
-socket an endpoint, a FIFO one pipe, a ring page that holds shmem's SPSC
-ring ([`shared/shmem/README.md`](../../../shared/shmem/README.md)) and two
-notifications, `data` (bytes came) and `space` (room came). The caps the
-labels below hand out are derived from those objects, and `FS_REMOVE` of
-the node revokes every one of them, so a removed name reaches nobody. A
-socket's cap carries at most `STAT` and `WRITE`, a FIFO's `STAT`,
-`READ` and `WRITE`. Neither is a file: `FS_OPEN` on one answers
-`INVALID_BADGE`, as on a directory, and `FS_READ`, `FS_WRITE`,
-`FS_WRITE_MEMORY` and `FS_TRUNCATE`, where the cap's rights admit
-them, `INVALID_ARGUMENT`.
+A socket and a FIFO are rendezvous nodes: they hold no bytes, and a directory
+lists them with their kinds, `NodeKind::Socket` and `NodeKind::Fifo`. Each holds
+kernel objects its server made for it: a socket an endpoint, a FIFO one pipe, a
+ring page that holds shmem's SPSC ring
+([`shared/shmem/README.md`](../../../shared/shmem/README.md)) and two
+notifications, `data` (bytes came) and `space` (room came). The caps the labels
+below hand out are derived from those objects, and `FS_REMOVE` of the node ends
+every one of them, so a removed name reaches nobody; of what a client derived
+from one past what one `SYS_CAP_REVOKE` covers, the rest ends after the reply. A
+socket's cap carries at most `STAT` and `WRITE`, a FIFO's `STAT`, `READ` and
+`WRITE`. Neither is a file: `FS_OPEN` on one answers `INVALID_BADGE`, as on a
+directory, and `FS_READ`, `FS_WRITE`, `FS_WRITE_MEMORY` and `FS_TRUNCATE`, where
+the cap's rights admit them, `INVALID_ARGUMENT`.
 
 The view service's tmpfs backend serves these labels
 ([services/viewd/docs/tmpfs.md](../../viewd/docs/tmpfs.md) § Sockets and
@@ -1340,9 +1348,9 @@ cap with `READ` (label 30) or `WRITE` (label 31).
 | `caps[2]` | The notification this end rings, `NOTIFY`: `space` for the read end, `data` for the write end |
 
 Every open of the pipe gets the same ring until an end sets its header's
-`closed` flag. The pipe is then spent: the next open of either end makes
-the FIFO a new pipe first, and revokes every cap of the spent one. An end
-that still maps the spent ring keeps its mapping, and its notifications
+`closed` flag. The pipe is then spent: the next open of either end makes the
+FIFO a new pipe first, and ends every cap of the spent one, as `FS_REMOVE` does.
+An end that still maps the spent ring keeps its mapping, and its notifications
 answer no more.
 
 **Errors**: `INVALID_ARGUMENT` (the node is not a FIFO), `INVALID_BADGE`
@@ -1442,7 +1450,12 @@ constants).
 A driver's death in any way returns its sessions' pages, and their charge,
 to the nodes they were charged to: memmgr releases a dead process's grants
 ([services/memmgr/docs/memory-pool.md](../../memmgr/docs/memory-pool.md#distribution-policy)
-§ Distribution policy, **Charged grants**).
+§ Distribution policy, **Charged grants**). memmgr also revokes every copy of a
+lent page. A copy of a liveness cap that the driver had not ended stays valid
+until its holder deletes it: it names no session, carries no right, and keeps
+the memory of the dead driver's Notification from being used again. An
+`FS_UNMOUNT` does not wait for its reaper, so it can leave such copies, as a
+driver's crash does.
 
 An `FS_UNMOUNT` whose `FSInfo` write is the request that finds the
 capability revoked still replies success and exits with `EXIT_UNMOUNTED`:

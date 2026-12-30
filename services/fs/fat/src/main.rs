@@ -88,6 +88,13 @@
 //! start, before the driver serves, and needs no new memory to start acting.
 //! A helper whose spawn failed is not waited for.
 //!
+//! Reaper: a client derives what it likes from its cap on a lent page and its
+//! copy of a liveness cap, so a dispatching thread makes at most
+//! `fs_session::ends::FIRST_CALLS` calls to end such caps for one request or
+//! sweep, and the reaper thread (`fs_session::ends`) ends the rest. fatfs does
+//! not start without it. No request waits for it, so its stack is not taken at
+//! its spawn: a page it has yet to end stays charged to its client's node.
+//!
 //! Session end: the donation-end thread (`fs_session::donation`) waits on a
 //! Notification registered with memmgr (`memmgr_labels::REGISTER_DONATION_END`), which memmgr
 //! signals when the handle state of a node fatfs holds a charged grant on
@@ -138,7 +145,7 @@ use dir::{
 use fat::{chain_next, next_cluster, read_file_data};
 use fat_parse::file_write;
 use file::{Opens, ReadState};
-use fs_session::charged::PageWindow;
+use fs_session::charged::{Held, PageWindow};
 use fs_session::donation::{spawn_donation_end_thread, take_sweep, wake_loop};
 use fs_session::endpoints::{
     ENDPOINTS_PER_SET, Endpoints, MAX_ENDPOINT_SETS, Refusal as EndpointRefusal, set_of, tag_of,
@@ -249,11 +256,22 @@ fn main() -> !
     let ram_pages = cache::query_system_ram_pages(info.memmgr_endpoint, ipc_buf).unwrap_or(0);
     let window = || PageWindow::reserve(ram_pages, info.self_aspace);
 
+    let Ok(ends) = fs_session::ends::start("fatfs-reaper")
+    else
+    {
+        std::os::seraph::log!(error: "the reaper thread was refused");
+        setup_failed();
+    };
     let nodes = NodeTable::new(ChargedPages::new(window(), charge_node));
     // A page a session keeps between reads goes back under memory pressure
     // ([`release_under_pressure`]).
-    let opens =
-        Mutex::new(Opens::new(window(), ChargedPages::new(window(), charge_node)).keeping());
+    let opens = Mutex::new(
+        Opens::new(
+            Held::new(window(), ends),
+            ChargedPages::new(window(), charge_node),
+        )
+        .keeping(),
+    );
 
     spawn_pressure_thread(caps.mint);
     spawn_donation_end_thread::<HELPER_STACK_TOUCH_BYTES>("fatfs-donation-end", caps.mint);
@@ -1666,9 +1684,9 @@ fn open_in_session(
 /// of live opens, unless none is left or
 /// the request carries `UNMOUNT_FORCE`; a session with no open does not
 /// count. Otherwise release every open as `FS_CLOSE` would and end every
-/// session, which revokes the client's liveness and page caps and gives the
-/// session pages back, write the `FSInfo` hints of a mounted
-/// volume, reply, and return `true`, after which the caller ends its turn
+/// session, which gives the session pages back and ends the client's liveness
+/// and page caps as far as `fs_session::ends` gets before the exit, write the
+/// `FSInfo` hints of a mounted volume, reply, and return `true`, after which the caller ends its turn
 /// and exits the process; a refused unmount leaves its refusal in `reply`,
 /// for the loop's next receive, and returns `false`. The
 /// dispatching thread runs this between requests, so no request of this driver

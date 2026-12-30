@@ -416,6 +416,7 @@ dependencies = [
 name = "fs-session"
 version = "0.1.8"
 dependencies = [
+ "cap-reaper",
  "ipc",
  "namespace-protocol",
  "syscall",

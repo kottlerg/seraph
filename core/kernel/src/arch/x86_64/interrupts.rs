@@ -837,7 +837,8 @@ pub fn device_slots(cpu: usize) -> &'static [crate::irq::SlotEntry]
 /// Call before `timer::init_ap` so the APIC is active before the timer starts.
 ///
 /// # Safety
-/// Ring 0. AP must have loaded its GDT and IDT before calling.
+/// Ring 0, interrupts disabled. The AP must have loaded its GDT and IDT, and
+/// `percpu::init_ap` must have installed its per-CPU pointer, before the call.
 #[cfg(not(test))]
 pub unsafe fn init_ap()
 {

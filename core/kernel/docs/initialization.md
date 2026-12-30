@@ -398,13 +398,6 @@ Architecture-specific hardware initialization; x86-64 and RISC-V diverge here.
    - TLB-shootdown (250) and wakeup (251) IPI vectors
    - Device IRQ vectors 33–249, one generated stub each; a vector is assigned to a GSI when
      the GSI is routed (`SYS_IRQ_ROUTE`)
-   Then turn machine checks on (`machine_check::enable_this_cpu`): where CPUID reports the
-   machine-check banks, write all ones to IA32_MCG_CTL, where IA32_MCG_CAP reports it, and to
-   each bank's control register, acknowledge each of AMD's scalable banks
-   (MCA_CONFIG.McaXEnable), log an error a bank holds from before and clear it; where CPUID
-   reports #MC, set CR4.MCE. Until then a machine check resets the machine or, on the BSP with
-   CR4.MCE left set by the firmware, goes to the firmware's IDT (each AP does the same in
-   interrupts::init_ap)
    Then set the user-visible MSR controls (`cpu::set_user_msr_controls`): IA32_TSC_AUX = 0
    where CPUID reports RDTSCP or RDPID, CPUID faulting off where the CPU has it, and
    IA32_U_CET = 0 where it has CET (each AP repeats this in interrupts::init_ap)
@@ -512,18 +505,26 @@ period is set at the TSC rate `timer::init` takes, and logs `hardlockup: armed p
 or `hardlockup: not armed reason=<r>` ([scheduling-internals.md](scheduling-internals.md)
 § Softlockup Watchdog, detector 4).
 
-Then the BSP initialises its own interrupt-controller state that needs its per-CPU pointer
-(`interrupts::init_bsp_local`; x86-64 has none). RISC-V initialises the BSP's supervisor-level IMSIC
-file, the one the layout places at the BSP's hart id (`BootInfo.cpu_ids[0]`, which need not be 0;
-halts when that id is past the APLIC target's 14-bit hart index or outside the IMSIC layout): its
-first access to the AIA CSRs (`siselect`, `sireg`, `stopei`) recovers from a
-trap and halts the boot by name when the firmware keeps them from S-mode (`mstateen0.CSRIND` or
-`mstateen0.IMSIC` clear), then delivery off, threshold 0, every identity's pending bit cleared and
-enable bit set, then delivery on. It runs after the per-CPU install because the trap entry reads the
-per-CPU stack floor and the recovery reads `current_cpu()`; nothing needs the file earlier, since
-interrupts stay disabled until the timer step and no line is routed or message target minted before
-Phase 9. Each AP initialises its file the same way in `interrupts::init_ap` (Phase 8), before it
-announces itself online, and no hart is sent an IPI before it has.
+Then the BSP initialises its own state that needs its per-CPU pointer
+(`interrupts::init_bsp_local`). x86-64 turns its machine checks on
+(`machine_check::enable_this_cpu`), whose report names the CPU: where CPUID reports the
+machine-check banks, it writes all ones to `IA32_MCG_CTL`, where `IA32_MCG_CAP` reports it, and to
+each bank's control register, acknowledges each of AMD's scalable banks (`MCA_CONFIG.McaXEnable`),
+and logs an error a bank holds from before and clears it; where CPUID reports `#MC`, it sets
+`CR4.MCE`. Until then a machine check resets the machine, unless the firmware left the bit set. Each
+AP does the same at bring-up, in `interrupts::init_ap` (Phase 8).
+
+RISC-V initialises the BSP's supervisor-level IMSIC file, the one the layout places at the BSP's
+hart id (`BootInfo.cpu_ids[0]`, which need not be 0; halts when that id is past the APLIC target's
+14-bit hart index or outside the IMSIC layout): its first access to the AIA CSRs (`siselect`,
+`sireg`, `stopei`) recovers from a trap and halts the boot by name when the firmware keeps them from
+S-mode (`mstateen0.CSRIND` or `mstateen0.IMSIC` clear), then delivery off, threshold 0, every
+identity's pending bit cleared and enable bit set, then delivery on. It runs after the per-CPU
+install because the trap entry reads the per-CPU stack floor and the recovery reads `current_cpu()`;
+nothing needs the file earlier, since interrupts stay disabled until the timer step and no line is
+routed or message target minted before Phase 9. Each AP initialises its file the same way in
+`interrupts::init_ap` (Phase 8), before it announces itself online, and no hart is sent an IPI
+before it has.
 
 Right after the BSP's file, RISC-V probes each admitted APLIC domain (`aia::probe_domains`;
 [aia.rs](../src/arch/riscv64/aia.rs) module doc § Probe): it puts one of the domain's sources in

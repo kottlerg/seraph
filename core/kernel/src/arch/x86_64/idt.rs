@@ -685,7 +685,8 @@ pub(super) unsafe extern "C" fn common_exception_handler(
     let cpu = super::cpu::current_cpu();
     if vector == 18
     {
-        // SAFETY: ring 0, interrupts disabled above.
+        // SAFETY: ring 0, interrupts disabled above; the read above needed the
+        // per-CPU pointer too.
         unsafe { super::machine_check::report() };
     }
     crate::kprintln_direct!(

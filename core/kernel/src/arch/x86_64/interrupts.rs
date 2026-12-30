@@ -14,9 +14,8 @@
 //! 2. Carve IST stacks (2 × [`IST_STACK_SIZE`]) out of the [`BSP_IST_STACKS`] BSS array.
 //! 3. Load GDT + TSS with the IST stack pointers.
 //! 4. Load IDT.
-//!    4a. Turn machine checks on ([`super::machine_check`]).
-//!    4b. Set the user-visible MSR controls.
-//!    4c. Switch to x2APIC mode when CPUID.01H:ECX[21] advertises it.
+//!    4a. Set the user-visible MSR controls.
+//!    4b. Switch to x2APIC mode when CPUID.01H:ECX[21] advertises it.
 //! 5. Software-enable the local APIC: set SVR bit 8, spurious vector 255, and clear bit 12
 //!    (EOI-broadcast suppression).
 //! 6. Mask all LVT entries.
@@ -308,14 +307,7 @@ pub unsafe fn init(allocator: &mut crate::mm::BuddyAllocator)
         idt::init();
     }
 
-    // 4a. Turn machine checks on, now that #MC has a gate and its stack.
-    // SAFETY: ring 0 on the kernel's GDT and TSS with the IDT loaded, interrupts
-    // off.
-    unsafe {
-        super::machine_check::enable_this_cpu();
-    }
-
-    // 4b. Set the user-visible MSR controls (TSC_AUX, CPUID faulting, U_CET), with
+    // 4a. Set the user-visible MSR controls (TSC_AUX, CPUID faulting, U_CET), with
     //     the IDT loaded so the probe table copies its NMI and #MC gates.
     // SAFETY: ring 0 on the kernel's GDT, interrupts off, before
     //     `shadow_stack::enable` (`msr_recovering`'s contract).
@@ -323,7 +315,7 @@ pub unsafe fn init(allocator: &mut crate::mm::BuddyAllocator)
         cpu::set_user_msr_controls();
     }
 
-    // 4c. Switch into x2APIC mode when the CPU advertises it, before any APIC
+    // 4b. Switch into x2APIC mode when the CPU advertises it, before any APIC
     //     register access below: once EXTD is set the xAPIC MMIO window is
     //     gone, so the SVR/LVT writes must route through the x2APIC MSRs.
     // SAFETY: ring-0 boot; the MSR write is gated on CPUID advertisement.
@@ -383,11 +375,28 @@ pub unsafe fn init(allocator: &mut crate::mm::BuddyAllocator)
 #[cfg(test)]
 pub unsafe fn init(_allocator: &mut crate::mm::BuddyAllocator) {}
 
-/// Initialise the BSP's own interrupt-controller state that needs its per-CPU
-/// pointer: nothing on x86-64, where [`init`] brings up the BSP's local APIC.
+/// Initialise the BSP's own state that needs its per-CPU pointer: turn its machine
+/// checks on, whose report names the CPU. Its local APIC is up since [`init`].
 ///
 /// # Safety
-/// No preconditions; `unsafe` only for signature parity with the riscv64 item.
+/// Ring 0 on the BSP with interrupts disabled, after [`init`] and
+/// `percpu::init_bsp`.
+#[cfg(not(test))]
+pub unsafe fn init_bsp_local()
+{
+    // SAFETY: ring 0 with interrupts disabled (contract); `init` loaded the GDT,
+    // TSS and IDT, and `percpu::init_bsp` installed the per-CPU pointer.
+    unsafe {
+        super::machine_check::enable_this_cpu();
+    }
+}
+
+/// No-op test stub: a CPU's control registers cannot be written in host unit
+/// tests.
+///
+/// # Safety
+/// No preconditions; `unsafe` only for signature parity with the non-test item.
+#[cfg(test)]
 pub unsafe fn init_bsp_local() {}
 
 // ── APIC ID and ICR ───────────────────────────────────────────────────────────
@@ -834,7 +843,8 @@ pub unsafe fn init_ap()
     unsafe {
         fpu::enable_xsave();
     }
-    // SAFETY: ring 0 on the AP's GDT and TSS, IDT loaded, interrupts off.
+    // SAFETY: ring 0 on the AP's GDT and TSS, IDT loaded, its per-CPU pointer
+    // installed, interrupts off.
     unsafe {
         super::machine_check::enable_this_cpu();
     }

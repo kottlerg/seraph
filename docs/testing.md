@@ -1914,8 +1914,11 @@ register and `IA32_MCG_CTL` turn the error's reporting on, and resets the machin
 clear. `cargo xtask test machine-check` (x86_64 only: riscv64 has no machine check,
 [fault-handling.md](fault-handling.md) § Mechanism Overview) runs the production kernel:
 
-1. Boot the current sysroot's default boot with a QMP socket and wait for the terminal's
-   `terminal: READY for injection` marker.
+1. Boot the current sysroot's default boot with a QMP socket and, while the firmware runs, leave a
+   corrected error in bank 1 of the last application processor and of the boot CPU, as a machine
+   check before a warm reset leaves its own. Wait for the terminal's
+   `terminal: READY for injection` marker, and check that each of the two CPUs logged the error it
+   found (`machine check: from before`).
 2. Raise an uncorrected error in bank 1 of the last application processor, and wait for the
    kernel's report: the `MACHINE CHECK:` line naming that CPU, the bank's line with the status,
    address and miscellaneous words the host gave, and the `KERNEL EXCEPTION:` line of `#MC`.

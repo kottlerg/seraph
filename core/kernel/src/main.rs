@@ -735,10 +735,11 @@ unsafe fn kernel_entry_post_rebase(
     unsafe {
         perfmon::init_this_cpu(true);
     }
-    // Initialise the BSP's own interrupt-controller state that needs its
-    // per-CPU pointer (riscv64: its IMSIC file, whose first AIA CSR access
-    // halts the boot by name when the firmware keeps the CSRs from S-mode;
-    // x86-64: no-op). After `percpu::init_bsp` for the same reason as above.
+    // Initialise the BSP's own state that needs its per-CPU pointer (riscv64:
+    // its IMSIC file, whose first AIA CSR access halts the boot by name when
+    // the firmware keeps the CSRs from S-mode; x86-64: its machine checks,
+    // whose report names the CPU). After `percpu::init_bsp` for the same
+    // reason as above.
     #[cfg(not(test))]
     // SAFETY: BSP in ring 0 / S-mode with interrupts disabled, once;
     // `interrupts::init` and `percpu::init_bsp` ran above, and Phase 4

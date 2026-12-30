@@ -7,12 +7,12 @@
 //!
 //! `CR4.MCE` is clear after a reset, and a machine check while it is clear
 //! shuts the processor down, which resets the machine with nothing printed. So
-//! every CPU, once its IDT is loaded, turns on the error reporting of its
-//! machine-check banks and sets the bit ([`enable_this_cpu`]): the boot CPU in
-//! `interrupts::init`, every other CPU, and each that starts again after a stop
-//! or a sleep, in `interrupts::init_ap`. The `#MC` handler halts the CPU that
-//! takes one, whatever it interrupted, and prints what its banks hold
-//! ([`report`]).
+//! every CPU, once its IDT is loaded and its per-CPU pointer installed, turns on
+//! the error reporting of its machine-check banks and sets the bit
+//! ([`enable_this_cpu`]): the boot CPU in `interrupts::init_bsp_local`, every
+//! other CPU, and each that starts again after a stop or a sleep, in
+//! `interrupts::init_ap`. The `#MC` handler halts the CPU that takes one,
+//! whatever it interrupted, and prints what its banks hold ([`report`]).
 
 /// `CPUID.01H:EDX[7]`: the CPU has `#MC` and `CR4.MCE`.
 const CPUID_MCE: u32 = 1 << 7;
@@ -257,7 +257,8 @@ fn features() -> (u32, Layout)
 ///
 /// # Safety
 /// Ring 0 on the kernel's GDT with its TSS and IDT loaded, since the `#MC` gate
-/// switches to IST1, and interrupts disabled.
+/// switches to IST1, its per-CPU pointer installed, since the report names the
+/// CPU, and interrupts disabled.
 #[cfg(not(test))]
 pub unsafe fn enable_this_cpu()
 {
@@ -304,7 +305,7 @@ pub unsafe fn enable_this_cpu()
 /// nothing on a CPU without banks.
 ///
 /// # Safety
-/// Ring 0 with interrupts disabled.
+/// Ring 0 with this CPU's per-CPU pointer installed and interrupts disabled.
 #[cfg(not(test))]
 pub(super) unsafe fn report()
 {

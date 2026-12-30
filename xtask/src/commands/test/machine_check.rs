@@ -15,6 +15,11 @@
 //! on the last application processor, whose `CR4` the kernel's startup page
 //! loads, then one on the boot CPU, whose `CR4` the firmware left.
 //!
+//! Before the kernel starts, the test leaves a corrected error, which raises
+//! nothing, in a bank of the same CPUs, as a machine check before a warm reset
+//! leaves its own. Each CPU must log it as it turns its machine checks on, and
+//! empty the bank, or the later report would carry QEMU's overflow bit.
+//!
 //! A pure runner like the `terminal` case: it neither builds nor stages, and boots
 //! the default boot set (`terminal.svc` autostarted), idle once the terminal
 //! prints its READY marker.
@@ -61,6 +66,10 @@ const BANK: u32 = 1;
 /// `MCi_ADDR` valid, processor context corrupt, and a cache error's code.
 const STATUS: u64 = 0xBE00_0000_0000_0135;
 
+/// `MCi_STATUS` of the error left before the kernel starts: as [`STATUS`], but
+/// corrected and with the context whole.
+const OLD_STATUS: u64 = 0x9C00_0000_0000_0135;
+
 /// `IA32_MCG_STATUS`: a machine check in progress (MCIP).
 const MCG_STATUS: u64 = 4;
 
@@ -71,6 +80,30 @@ const MISC: u64 = 0x8C;
 fn command(cpu: u32) -> String
 {
     format!("mce {cpu} {BANK} {STATUS:#x} {MCG_STATUS:#x} {ADDRESS:#x} {MISC:#x}")
+}
+
+/// The monitor command that leaves the old error in `cpu`'s bank.
+fn old_command(cpu: u32) -> String
+{
+    format!("mce {cpu} {BANK} {OLD_STATUS:#x} 0 {ADDRESS:#x} {MISC:#x}")
+}
+
+/// Check that `lines`, the boot's, hold the kernel's log of the old error of
+/// `cpu`.
+fn check_old(cpu: u32, lines: &[String]) -> Result<()>
+{
+    let first = format!("machine check: from before, cpu={cpu} bank={BANK} status={OLD_STATUS:#x}");
+    let second = format!("bank {BANK}: addr={ADDRESS:#018x}  misc={MISC:#018x}");
+    let Some(at) = lines.iter().position(|line| line.contains(&first))
+    else
+    {
+        bail!("the boot holds no line `{first}`");
+    };
+    if !lines.iter().skip(at).any(|line| line.contains(&second))
+    {
+        bail!("no line `{second}` follows `{first}`");
+    }
+    Ok(())
 }
 
 /// Check that `lines`, read up to [`END_MARKER`], hold the kernel's report of
@@ -144,13 +177,27 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
         .spawn()
         .context("spawning qemu-system-x86_64")?;
     let mut guest = Guest::from_child(child)?.holding(vars);
-    guest.wait_for_markers(&[READY_MARKER], BOOT_TIMEOUT)?;
-    thread::sleep(SETTLE);
 
-    // QEMU numbers its CPUs as the kernel does. The boot CPU follows at once:
-    // it halts for good when it needs an answer of the CPU halted before it.
+    // QEMU numbers its CPUs as the kernel does. The boot CPU comes second: it
+    // halts for good when it needs an answer of a CPU halted before it.
     let last = args.cpus.saturating_sub(1);
     let cpus = if last == 0 { vec![0] } else { vec![last, 0] };
+    // The firmware runs for seconds yet.
+    for &cpu in &cpus
+    {
+        let answer = qmp::monitor(&socket, &old_command(cpu))?;
+        if !answer.is_empty()
+        {
+            bail!("QEMU left no error in a bank of CPU {cpu}: {answer}");
+        }
+    }
+    let boot = guest.collect_until(READY_MARKER, BOOT_TIMEOUT)?;
+    for &cpu in &cpus
+    {
+        check_old(cpu, &boot)?;
+    }
+    thread::sleep(SETTLE);
+
     for &cpu in &cpus
     {
         step(&format!("machine-check test: raising one on CPU {cpu}"));
@@ -206,11 +253,31 @@ mod tests
         }
     }
 
+    // Defect caught: a boot whose CPU left the old error in its bank, or logged it
+    // without what the bank held, taken for a good one.
+    #[test]
+    fn the_old_error_is_logged_with_its_registers()
+    {
+        let boot = [
+            "[    1.0] machine check: from before, cpu=3 bank=1 status=0x9c00000000000135"
+                .to_owned(),
+            "[    1.0]   bank 1: addr=0x0000000012345000  misc=0x000000000000008c".to_owned(),
+        ];
+        check_old(3, &boot).expect("both lines");
+        assert!(check_old(0, &boot).is_err());
+        let first = boot.first().expect("two lines").clone();
+        assert!(check_old(3, &[first]).is_err());
+    }
+
     // Defect caught: an argument in the wrong place, which QEMU refuses or
     // raises as another error.
     #[test]
     fn the_command_gives_the_arguments_in_the_monitors_order()
     {
         assert_eq!(command(3), "mce 3 1 0xbe00000000000135 0x4 0x12345000 0x8c");
+        assert_eq!(
+            old_command(0),
+            "mce 0 1 0x9c00000000000135 0 0x12345000 0x8c"
+        );
     }
 }

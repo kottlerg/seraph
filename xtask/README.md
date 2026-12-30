@@ -1345,10 +1345,11 @@ reach, and on a report line that is missing or wrong.
 #### The `machine-check` case
 
 Raise a machine check on the last application processor and then on the boot CPU, and check the
-kernel's report of each, x86_64 only
+kernel's report of each and its log of an error left in their banks before it started, x86_64 only
 ([docs/testing.md](../docs/testing.md#machine-checks-machine-check-case) § Machine checks). Boots
-the current sysroot's default boot headless with a QMP socket, waits for the terminal's `terminal:
-READY for injection` line, and runs the monitor's `mce` command for each CPU.
+the current sysroot's default boot headless with a QMP socket, runs the monitor's `mce` command for
+each CPU while the firmware runs, waits for the terminal's `terminal: READY for injection` line, and
+runs it for each CPU again.
 
 ```sh
 cargo xtask build
@@ -1357,8 +1358,8 @@ cargo xtask test machine-check [--cpus N] [--mem MIB]
 ```
 
 The boot to the READY line is bounded by five minutes and each report by 30 s. The case fails,
-killing QEMU, on either bound, on a line of a report that is missing or wrong, and when QEMU resets
-the machine or says that it raised no machine check. With `--cpus 1` it raises one on the boot CPU
+killing QEMU, on either bound, on a line of the log or of a report that is missing or wrong, and
+when QEMU resets the machine or refuses a command. With `--cpus 1` it raises one on the boot CPU
 alone.
 
 #### The `cet` case

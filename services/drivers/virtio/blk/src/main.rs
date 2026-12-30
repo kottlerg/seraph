@@ -21,13 +21,16 @@
 //! A sweeper thread unregisters the region of a client that holds no
 //! liveness cap any more ([`start_sweeper`]), and a reaper thread deletes the
 //! capabilities of the regions and partition grants that ended ([`Reaper`]).
+//! A control thread takes devmgr's `SUSPEND` and `RESUME` and passes each to
+//! the service loop, which takes the device down between two requests and
+//! answers its service endpoint until it is up again ([`virtio_blk::Hold`]).
 
+mod device;
 mod dma;
 mod headroom;
 mod io;
 
 use cap_reaper::{End, Reap};
-use driver_power::{Control, Gate, Refuses};
 use ipc::badge::Badge;
 use ipc::blk_labels::Op;
 use ipc::gate::{Admitted, gate};
@@ -35,20 +38,19 @@ use ipc::serve::{Reply, next_request_timeout};
 use ipc::{IpcMessage, blk_labels, devmgr_labels, memmgr_errors, memmgr_labels};
 use std::os::seraph::{ObjectGrant, StartupInfo, reserve_pages, startup_info};
 use std::sync::Arc;
+use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 use syscall_abi::PAGE_SIZE;
 use virtio_blk::{
-    Geometry, Grants, IoOutcome, Mapping, OwnOp, Placement, Post, Region, RegionAccess, RegionId,
-    RegionRefusal, Report, RequestTiming, Scope, SweepQueues,
+    Geometry, Grants, Hold, IoOutcome, Mapping, OwnOp, Placement, Post, Region, RegionAccess,
+    RegionId, RegionRefusal, Relay, Relayed, Report, RequestTiming, Scope, SweepQueues,
 };
 use virtio_core::bootstrap::{DeliveredDevice, DeviceInterrupt};
-use virtio_core::pci::{ConfigError, PciTransport};
+use virtio_core::pci::PciTransport;
 use virtio_core::virtqueue::{self, SplitVirtqueue};
-use virtio_core::{
-    RegisterLayout, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FEATURES_OK,
-    VirtioPciStartupInfo,
-};
+use virtio_core::{RegisterLayout, VirtioPciStartupInfo};
 
+use crate::device::{BringUpError, IsrThread, Setup};
 use crate::dma::Dma;
 use crate::io::IoLayout;
 
@@ -310,105 +312,25 @@ fn request_memory_caps(memmgr_ep: u64, page_count: u64, ipc_buf: *mut u64) -> Op
 
 // ── Device initialisation ──────────────────────────────────────────────────
 
-/// Reset the device, waiting at most `virtio_core::pci::RESET_TIMEOUT` on
-/// the monotonic clock for the reset to be acknowledged.
-fn reset_device(transport: &PciTransport) -> bool
+/// The result of a step of the device's bring-up; exits, logging why, on a
+/// failure, since the driver then has no device to serve.
+fn brought_up<T>(step: Result<T, BringUpError>) -> T
 {
-    let start = Instant::now();
-    transport.try_reset(|| start.elapsed())
-}
-
-/// Initialise the `VirtIO` device through the standard sequence (`VirtIO` 1.2
-/// section 3.1.1): reset, acknowledge, negotiate features, and read the
-/// geometry: the capacity, and the logical block size when the device
-/// offers `VIRTIO_BLK_F_BLK_SIZE`.
-fn init_device(transport: &PciTransport) -> Geometry
-{
-    if !reset_device(transport)
+    match step
     {
-        std::os::seraph::log!(error: "device reset unacknowledged");
-        setup_failed();
-    }
-    transport.set_status(STATUS_ACKNOWLEDGE);
-    transport.set_status(STATUS_ACKNOWLEDGE | STATUS_DRIVER);
-
-    let features = transport.negotiate_features(|device_features| {
-        // VIRTIO_F_VERSION_1, required for modern devices;
-        // VIRTIO_F_ACCESS_PLATFORM, since every address the driver programs
-        // is a device address devmgr returned; and the block-size report when
-        // the device offers it.
-        device_features
-            & (virtio_core::VIRTIO_F_VERSION_1
-                | virtio_core::VIRTIO_F_ACCESS_PLATFORM
-                | virtio_blk::VIRTIO_BLK_F_BLK_SIZE)
-    });
-    let Some(features) = features
-    else
-    {
-        std::os::seraph::log!(error: "feature negotiation failed");
-        setup_failed();
-    };
-
-    // Both fields lie in the device configuration region the device reports;
-    // a region too short for one is refused, never read past. The capacity's
-    // two words and the block size are read in one read between two reads of
-    // the configuration generation, so they come from one configuration
-    // (`VirtIO` 1.2 § 2.5.1).
-    let config = || {
-        if features & virtio_blk::VIRTIO_BLK_F_BLK_SIZE == 0
-        {
-            Ok::<_, ConfigError>((transport.config_read_u64(0)?, None))
-        }
-        else
-        {
-            let [lo, hi, blk_size] =
-                transport.config_read_words([0, 4, virtio_blk::CONFIG_BLK_SIZE_OFFSET])?;
-            Ok((u64::from(lo) | (u64::from(hi) << 32), Some(blk_size)))
-        }
-    };
-    let (capacity, blk_size) = match config()
-    {
-        Ok(fields) => fields,
+        Ok(done) => done,
         Err(e) =>
         {
-            std::os::seraph::log!(error: "device geometry unreadable: {}", e.describe());
+            std::os::seraph::log!(error: "{e}");
             setup_failed();
         }
-    };
-    let Some(geometry) = Geometry::new(capacity, blk_size)
-    else
-    {
-        std::os::seraph::log!(
-            error: "unsupported logical block size {}",
-            byte_size::ByteSize(u64::from(blk_size.unwrap_or(512)))
-        );
-        setup_failed();
-    };
-    geometry
-}
-
-/// Negotiate the virtqueue size against the device maximum and apply it.
-/// Exits when the device's queue cannot hold one request's three-descriptor
-/// chain, which every request needs.
-fn configure_queue_size(transport: &PciTransport) -> u16
-{
-    transport.queue_select(0);
-    let max_size = transport.queue_max_size();
-    let queue_size = QUEUE_SIZE.min(max_size);
-    if queue_size < 3
-    {
-        std::os::seraph::log!(error: "requestq too small for a request, size={queue_size}");
-        setup_failed();
     }
-    transport.queue_set_size(queue_size);
-    queue_size
 }
 
 /// Allocate the backing DMA memory for the virtqueue rings, map it into the
 /// driver's address space, and map it for the device. Returns
-/// `(ring_addr, ring_pages, ring_va)`, `ring_addr` the rings' device address.
-fn allocate_and_map_rings(queue_size: u16, caps: &DriverCaps, ipc_buf: *mut u64)
--> (u64, u64, u64)
+/// `(ring_addr, ring_va)`, `ring_addr` the rings' device address.
+fn allocate_and_map_rings(queue_size: u16, caps: &DriverCaps, ipc_buf: *mut u64) -> (u64, u64)
 {
     let ring_pages = virtqueue::ring_pages(queue_size) as u64;
     let Some(ring_memory) = request_memory_caps(caps.memmgr_ep, ring_pages, ipc_buf)
@@ -475,53 +397,24 @@ fn allocate_and_map_rings(queue_size: u16, caps: &DriverCaps, ipc_buf: *mut u64)
             setup_failed();
         }
     };
-    (ring_addr, ring_pages, ring_va)
-}
-
-/// Write the descriptor/avail/used ring device addresses into the PCI
-/// transport, route the queue to the driver's interrupt
-/// ([`PciTransport::route_queue`]), and mark the queue ready. Exits when the
-/// device refuses the queue's MSI-X vector: it would then signal no
-/// completion, and the driver requires one.
-fn program_transport_rings(
-    transport: &PciTransport,
-    queue_size: u16,
-    ring_addr: u64,
-    interrupt: Option<DeviceInterrupt>,
-)
-{
-    let Some((desc_addr, avail_addr, used_addr)) = virtqueue::ring_addresses(ring_addr, queue_size)
-    else
-    {
-        std::os::seraph::log!(error: "ring device addresses past the address width");
-        setup_failed();
-    };
-
-    transport.queue_set_rings(desc_addr, avail_addr, used_addr);
-    if !transport.route_queue(interrupt)
-    {
-        std::os::seraph::log!(error: "device refused the requestq's MSI-X vector");
-        setup_failed();
-    }
-
-    transport.queue_set_ready(1);
+    (ring_addr, ring_va)
 }
 
 /// Set up virtqueue 0 (requestq): allocate ring DMA memory, map it, program
-/// the device, and return a `SplitVirtqueue` + notification offset.
-///
-/// # Panics
-///
-/// Exits the thread on allocation or mapping failure (no recovery path).
+/// the device, and return a `SplitVirtqueue`, its notification offset, and the
+/// rings' device address. Exits on any failure (no recovery path).
 fn setup_virtqueue(
     transport: &PciTransport,
+    interrupt: DeviceInterrupt,
     caps: &DriverCaps,
     ipc_buf: *mut u64,
-) -> (SplitVirtqueue, u16)
+) -> (SplitVirtqueue, u16, u64)
 {
-    let queue_size = configure_queue_size(transport);
-    let (ring_addr, _ring_pages, ring_va) = allocate_and_map_rings(queue_size, caps, ipc_buf);
-    program_transport_rings(transport, queue_size, ring_addr, caps.interrupt);
+    let queue_size = brought_up(device::size_queue(transport, QUEUE_SIZE));
+    let (ring_addr, ring_va) = allocate_and_map_rings(queue_size, caps, ipc_buf);
+    brought_up(device::start_queue(
+        transport, queue_size, ring_addr, interrupt,
+    ));
 
     // Save notification offset for this queue before changing selection.
     let queue_notify_off = transport.queue_notify_off();
@@ -557,7 +450,7 @@ fn setup_virtqueue(
         setup_failed();
     };
 
-    (vq, queue_notify_off)
+    (vq, queue_notify_off, ring_addr)
 }
 
 /// Allocate the data buffer page for block I/O, map it into the driver's
@@ -679,37 +572,61 @@ pub struct BlkRuntime<'a>
     /// Set once [`quiesce_device`] has reset the device after a lost
     /// request; every later transfer is answered `DEVICE_FAULT`.
     device_faulted: bool,
+    /// What the device was set up with, for each `RESUME` to set it up again.
+    setup: Setup,
+    /// The interrupt-service thread, which stands still while the device is
+    /// down.
+    isr: IsrThread,
+    /// Whether a system sleep holds the device.
+    hold: Hold,
 }
 
 /// Start the interrupt-service thread, which runs
-/// [`virtio_core::isr::serve_interrupts`] over `irq_notification`, the
+/// [`virtio_core::isr::serve_until_paused`] over `irq_notification`, the
 /// notification bound to the device's `interrupt`: it acknowledges every
 /// delivery of a wired line at once, a request in flight or not, and signals
 /// `completion` for the request path, recording each signal's time in
-/// `relays` first. Returns whether the thread started.
+/// `relays` first. Each time the service loop pauses it, it says so and waits to
+/// be started again. `None` when the thread did not start.
 fn start_isr_thread(
     transport: PciTransport,
     interrupt: DeviceInterrupt,
     irq_notification: u64,
     completion: u64,
     relays: Arc<io::Relays>,
-) -> bool
+) -> Option<IsrThread>
 {
+    let (say_stopped, stopped) = channel();
+    let (start, started) = channel();
     std::thread::Builder::new()
         .spawn(move || {
-            virtio_core::isr::serve_interrupts(
-                &transport,
-                interrupt,
-                irq_notification,
-                || {
-                    relays.stamp();
-                    let _ = syscall::notification_send(completion, 1);
-                },
-                isr_line_report,
-                isr_diag,
-            )
+            loop
+            {
+                virtio_core::isr::serve_until_paused(
+                    &transport,
+                    interrupt,
+                    irq_notification,
+                    || {
+                        relays.stamp();
+                        let _ = syscall::notification_send(completion, 1);
+                    },
+                    isr_line_report,
+                    isr_diag,
+                );
+                // The other ends are the service loop's, which never returns.
+                if say_stopped.send(()).is_err() || started.recv().is_err()
+                {
+                    return;
+                }
+            }
         })
-        .is_ok()
+        .ok()?;
+    Some(IsrThread {
+        notification: irq_notification,
+        stopped,
+        start,
+        parked: false,
+    })
 }
 
 /// Line-report hook of the interrupt-service loop: one line at its wired
@@ -803,6 +720,10 @@ fn service_wait_set(service_ep: u64) -> u64
 /// returned was drained meanwhile, or is the service endpoint, which the next
 /// turn tries first.
 ///
+/// While a system sleep holds the device ([`Hold`]) the service endpoint alone is
+/// received on, so a grant's requests wait on its endpoint until the device is
+/// up.
+///
 /// The set is asked anew each turn and the member looked up in the grants as
 /// they are, so an endpoint retired in the turn before is never received on.
 fn next_turn(
@@ -812,10 +733,9 @@ fn next_turn(
     msg: &mut IpcMessage,
 ) -> Result<bool, i64>
 {
-    let mut try_receive = |endpoint: u64, reply: &mut Reply| {
+    let mut receive = |endpoint: u64, reply: &mut Reply, timeout_ms: u64| {
         // SAFETY: ipc_buf is the registered IPC buffer page.
-        let got =
-            unsafe { next_request_timeout(endpoint, reply, ipc_buf, syscall::WAIT_TRY_ONCE, msg) };
+        let got = unsafe { next_request_timeout(endpoint, reply, ipc_buf, timeout_ms, msg) };
         match got
         {
             Ok(()) => Ok(true),
@@ -823,7 +743,7 @@ fn next_turn(
             Err(e) => Err(e),
         }
     };
-    let got = try_receive(rt.service_ep, reply);
+    let got = receive(rt.service_ep, reply, syscall::WAIT_TRY_ONCE);
     // The last turn's reply is sent, whether or not a request came: a
     // partition grant whose reply did not reach its caller is retired before
     // any request is served.
@@ -843,18 +763,22 @@ fn next_turn(
     {
         return Ok(true);
     }
+    if rt.hold.held()
+    {
+        // 0: with no bound.
+        return receive(rt.service_ep, reply, 0);
+    }
     let member = syscall::wait_set_wait(rt.wait_set)?;
     match rt.grants.endpoint(member)
     {
-        Some(endpoint) => try_receive(endpoint.cap, reply),
+        Some(endpoint) => receive(endpoint.cap, reply, syscall::WAIT_TRY_ONCE),
         None => Ok(false),
     }
 }
 
 /// Handle incoming IPC requests on the service endpoint and on the partition
-/// grants' ([`next_turn`]). Every admitted one passes `disk`, so none is served
-/// while the system sleeps.
-fn service_loop(ipc_buf: *mut u64, rt: &mut BlkRuntime, disk: &Gate<()>) -> !
+/// grants' ([`next_turn`]).
+fn service_loop(ipc_buf: *mut u64, rt: &mut BlkRuntime) -> !
 {
     std::os::seraph::log!("ready");
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
@@ -879,18 +803,30 @@ fn service_loop(ipc_buf: *mut u64, rt: &mut BlkRuntime, disk: &Gate<()>) -> !
         {
             match gate(&virtio_blk::OWN_TABLE, &msg)
             {
-                Ok(admitted) => disk.pass(|()| match admitted.op()
+                Ok(admitted) => match admitted.op()
                 {
                     OwnOp::Sweep => handle_sweep(&admitted, rt, &mut reply),
                     OwnOp::Mapped => handle_mapped(&admitted, rt, &mut reply),
-                }),
+                    OwnOp::Suspend =>
+                    {
+                        let (hold, code) = rt.hold.suspend(|| rt.take_down());
+                        rt.hold = hold;
+                        reply.set_status(code);
+                    }
+                    OwnOp::Resume =>
+                    {
+                        let (hold, code) = rt.hold.resume(|| rt.bring_up());
+                        rt.hold = hold;
+                        reply.set_status(code);
+                    }
+                },
                 Err(refused) => reply.set(refused.reply()),
             }
             continue;
         }
         match gate(&blk_labels::TABLE, &msg)
         {
-            Ok(admitted) => disk.pass(|()| serve(&admitted, rt, &mut reply)),
+            Ok(admitted) => serve(&admitted, rt, &mut reply),
             Err(refused) => reply.set(refused.reply()),
         }
     }
@@ -1019,7 +955,7 @@ fn resolve_run(badge: u64, lba: u64, block_count: u64, rt: &BlkRuntime) -> Resul
 /// (docs/device-management.md § DMA-Safe Teardown).
 fn quiesce_device(rt: &mut BlkRuntime)
 {
-    if !reset_device(rt.transport)
+    if !device::reset(rt.transport)
     {
         std::os::seraph::log!(error: "request lost, device reset unacknowledged");
         // Not a bare thread exit, which would not wait for the log sender to
@@ -1574,7 +1510,8 @@ fn region_caps(
 /// the partition and within the region ([`Region::span`]), and a read needs a
 /// region the device writes. The chain is programmed at the region's device
 /// address plus the offset, with no call to devmgr; a region devmgr has not
-/// mapped answers how it stands ([`Mapping::state`]). A request the device
+/// mapped answers how it stands ([`Mapping::state`]), and while a system sleep
+/// holds the device any other is `REGION_PENDING`. A request the device
 /// loses quiesces it ([`quiesce_device`]); the region stays registered. A
 /// request slower than [`virtio_blk::SLOW_REQUEST`] is logged with its
 /// device time (README § Slow requests).
@@ -1640,6 +1577,10 @@ fn region_transfer(msg: &Request<'_>, rt: &mut BlkRuntime, dir: io::IoDirection)
         Ok(s) => s,
         Err(code) => return code,
     };
+    if rt.hold.held()
+    {
+        return ipc::blk_errors::REGION_PENDING;
+    }
     let transfer = Transfer {
         dir,
         sector,
@@ -1698,15 +1639,24 @@ fn handle_unregister_region(msg: &Request<'_>, rt: &mut BlkRuntime, out: &mut Re
 }
 
 /// Handle a `BLK_REGION_STATE` request on a region cap (README § Label 11:
-/// `BLK_REGION_STATE`): how the region stands with devmgr, or `OUT_OF_BOUNDS` for
-/// a badge naming no live region.
+/// `BLK_REGION_STATE`): how the region stands ([`Hold::state`]), or
+/// `OUT_OF_BOUNDS` for a badge naming no live region. A driver whose device is
+/// lost holds nothing back: a transfer says so.
 fn handle_region_state(msg: &Request<'_>, rt: &BlkRuntime, out: &mut Reply)
 {
     out.set_status(
         RegionId::from_correlator(msg.identity())
             .and_then(|id| rt.grants.region(id))
             .map_or(ipc::blk_errors::OUT_OF_BOUNDS, |(region, _)| {
-                region.mapping.state()
+                let hold = if rt.device_faulted
+                {
+                    Hold::Serving
+                }
+                else
+                {
+                    rt.hold
+                };
+                hold.state(region.mapping)
             }),
     );
 }
@@ -1954,13 +1904,14 @@ fn start_dma(dma_ep: u64, service_ep: u64, reaper: Arc<Reaper>) -> Arc<Dma>
 /// Bind the device's `interrupt` to a new notification and start the
 /// interrupt-service thread over it, with a copy of the register window at
 /// `window_va` laid out as `layout` says; returns the completion notification
-/// the thread signals and the record of its signals. Exits on any failure,
+/// the thread signals, the record of its signals, and the service loop's hold on
+/// the thread. Exits on any failure,
 /// since the driver cannot wait for its device without it.
 fn start_interrupts(
     interrupt: DeviceInterrupt,
     window_va: u64,
     layout: &RegisterLayout,
-) -> (u64, Arc<io::Relays>)
+) -> (u64, Arc<io::Relays>, IsrThread)
 {
     let relays = Arc::new(io::Relays::new());
     let irq_notification = create_notification("IRQ notification");
@@ -1974,17 +1925,19 @@ fn start_interrupts(
     // line from here on, a request in flight or not, so this driver never
     // holds a shared line masked. Its transport is a copy over the same
     // register window.
-    if !start_isr_thread(
+    let isr = start_isr_thread(
         PciTransport::new(window_va, layout),
         interrupt,
         irq_notification,
         completion,
         Arc::clone(&relays),
-    )
+    );
+    let Some(isr) = isr
+    else
     {
         std::os::seraph::log!(error: "interrupt-service thread not started");
         setup_failed();
-    }
+    };
     // Unmask a wired line at the controller (I/O APIC / APLIC): irq_register
     // leaves the entry masked, and the first irq_ack unmasks it. An MSI-X
     // target is never masked.
@@ -1992,7 +1945,56 @@ fn start_interrupts(
     {
         let _ = syscall::irq_ack(cap);
     }
-    (completion, relays)
+    (completion, relays, isr)
+}
+
+/// Start the control thread, which passes devmgr's `SUSPEND` and `RESUME` on
+/// `control_ep` to the service loop, on a SEND of its own on the service
+/// endpoint `service_ep`, badged [`virtio_blk::POWER_BADGE`]. Exits when it
+/// cannot be started, since devmgr would then wait for it in every sleep.
+fn start_power(control_ep: u64, service_ep: u64)
+{
+    let relay_ep = match syscall::cap_derive_badge(
+        service_ep,
+        syscall::RIGHTS_EP_SEND,
+        virtio_blk::POWER_BADGE,
+    )
+    {
+        Ok(cap) => cap,
+        Err(e) =>
+        {
+            std::os::seraph::log!(error: "power thread's endpoint cap not derived, err={e}");
+            setup_failed();
+        }
+    };
+    let relay = Relay::new(move |label, bound| relay_verb(relay_ep, label, bound));
+    if let Err(e) = driver_power::start(control_ep, relay)
+    {
+        std::os::seraph::log!(error: "power thread not started, {e}");
+        setup_failed();
+    }
+}
+
+/// Send the verb `label` to the service loop on `relay_ep` from the control
+/// thread, waiting at most `bound` for its answer.
+fn relay_verb(relay_ep: u64, label: u64, bound: Option<Duration>) -> Relayed
+{
+    const WOULD_BLOCK: i64 = syscall_abi::SyscallError::WouldBlock as i64;
+    const INTERRUPTED: i64 = syscall_abi::SyscallError::Interrupted as i64;
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    // SAFETY: ipc_buf is this thread's IPC buffer page, which the runtime's
+    // thread start registered.
+    match unsafe { ipc::ipc_call_within(relay_ep, &IpcMessage::new(label), ipc_buf, bound) }
+    {
+        Ok(reply) => Relayed::Answered(reply.label),
+        Err(WOULD_BLOCK) => Relayed::Withdrawn,
+        Err(INTERRUPTED) => Relayed::Interrupted,
+        Err(e) =>
+        {
+            std::os::seraph::log!(error: "power request not served, err={e}");
+            Relayed::Lost
+        }
+    }
 }
 
 /// Create a notification object; exits, logging `what`, when it cannot be
@@ -2091,7 +2093,6 @@ fn main() -> !
 
     // Create PCI transport and initialise device.
     let transport = PciTransport::new(window_va, &layout);
-    let geometry = init_device(&transport);
     let Some(interrupt) = caps.interrupt
     else
     {
@@ -2099,11 +2100,8 @@ fn main() -> !
         setup_failed();
     };
     std::os::seraph::log!(debug: "interrupt: {}", interrupt.describe());
-    if !transport.route_config(caps.interrupt)
-    {
-        std::os::seraph::log!(error: "device refused the configuration vector");
-        setup_failed();
-    }
+    let negotiated = brought_up(device::negotiate(&transport, interrupt));
+    let geometry = negotiated.geometry;
     std::os::seraph::log!(
         "disk: blocks={} block_size={}",
         geometry.capacity,
@@ -2111,14 +2109,12 @@ fn main() -> !
     );
 
     // Set up virtqueue and data buffer.
-    let (mut vq, queue_notify_off) = setup_virtqueue(&transport, &caps, ipc_buf);
-
-    // DRIVER_OK.
-    transport
-        .set_status(STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK);
+    let (mut vq, queue_notify_off, ring_addr) =
+        setup_virtqueue(&transport, interrupt, &caps, ipc_buf);
+    device::go(&transport);
 
     // Set up interrupt-driven completion.
-    let (completion, relays) = start_interrupts(interrupt, window_va, &layout);
+    let (completion, relays, isr) = start_interrupts(interrupt, window_va, &layout);
 
     // Set up I/O buffer (driver-owned page hosting request header at offset
     // 0 and status byte at offset 1024). Data segments live in the regions
@@ -2151,16 +2147,15 @@ fn main() -> !
         reaper,
         geometry,
         device_faulted: false,
+        setup: Setup {
+            negotiated,
+            ring_addr,
+            interrupt,
+        },
+        isr,
+        hold: Hold::default(),
     };
-    // The runtime state stays with the service loop's thread: the gate holds the
-    // order alone.
-    let disk = Arc::new(Gate::new(()));
-    let control = Control::new(Arc::clone(&disk), Refuses);
-    if let Err(e) = driver_power::start(caps.control_ep, control)
-    {
-        std::os::seraph::log!(error: "power thread not started, {e}");
-        setup_failed();
-    }
+    start_power(caps.control_ep, caps.service_ep);
     report_ready(caps.devmgr_ep, ipc_buf);
-    service_loop(ipc_buf, &mut rt, &disk);
+    service_loop(ipc_buf, &mut rt);
 }

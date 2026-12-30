@@ -703,6 +703,23 @@ mod tests
         }
     }
 
+    // Defect caught: a driver whose refusal the caller did not live to follow
+    // with an abort left down: one that missed its bound may have suspended.
+    #[test]
+    fn a_refusal_its_caller_left_is_resumed_by_the_phase_itself()
+    {
+        for answer in [Suspended::Refused, Suspended::Missed]
+        {
+            let (mut phase, mut fake) = (phase(), Fake::default());
+            fake.suspended = Some((3, answer));
+            assert!(to_sleep(&mut phase, &mut fake).is_err());
+            fake.did.clear();
+            phase.finish_alone(&mut fake);
+            assert_eq!(fake.did, [Did::Resume(3), Did::Resume(6), Did::Resume(5)]);
+            assert!(phase.over());
+        }
+    }
+
     // Defect caught: bus mastering left off by an abort.
     #[test]
     fn an_abort_gives_bus_mastering_back_before_it_resumes()

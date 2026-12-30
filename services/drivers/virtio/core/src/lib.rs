@@ -647,6 +647,7 @@ mod tests
             reached.unknown_head |= o.unknown_head;
             reached.clamped |= o.clamped;
             reached.add_refused |= o.add_refused;
+            reached.restarted |= o.restarted;
         }
         assert!(reached.completed, "no seed completes a chain");
         assert!(
@@ -662,6 +663,10 @@ mod tests
         assert!(
             reached.add_refused,
             "no seed submits past the free descriptors"
+        );
+        assert!(
+            reached.restarted,
+            "no seed restarts a queue with a chain outstanding"
         );
 
         let settled_after = |seed: &Vec<u8>| {

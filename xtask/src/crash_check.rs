@@ -15,14 +15,15 @@
 //! One span is exempt, as for `--whole-lines`: while the kernel's log reader is
 //! detached after a stall, the kernel writes its lines directly to the UART and
 //! can tear a line, or cut it short (docs/console-model.md;
-//! `whole_lines::stall_lines`). A marker or a field that such a line still ends
-//! in is read, as far as its form shows, where no whole line gives it. A torn
-//! line that cannot be read counts as a line of the block it is in, its value not
-//! required: its bytes do not tell which line it was, but each leaves a torn log
-//! line of its own ([`read_lines`]), so a block may lack as many lines as there
-//! are torn ones between its markers ([`take_torn_lines`]). A line that is absent
-//! beyond those, or torn anywhere else, leaves its block incomplete, and so does
-//! a marker torn within its own bytes.
+//! `whole_lines::stall_lines`). No line there is known to be whole. A marker or
+//! a field it still ends in is read where no line outside gives it, and its value
+//! is held against nothing. A line that cannot be read counts as a line of the
+//! block it is in, its value not required: its bytes do not tell which line it
+//! was, but each leaves a torn log line of its own ([`read_lines`]), so a block
+//! may lack as many lines as there are torn ones between its markers
+//! ([`take_torn_lines`]). A line that is absent beyond those, or torn anywhere
+//! else, leaves its block incomplete, and so does a marker torn within its own
+//! bytes.
 //!
 //! With [`CrashReportExpect::Reports`], the log must also hold, for the
 //! `crashme` fixture the svctest boot runs, one `vm` and one `exception`
@@ -42,7 +43,7 @@ use crash_report::{BEGIN_TAG, Block, END_TAG, FIELD_TAG, VERSION};
 
 use crate::cli::CrashReportExpect;
 use crate::crash_log::reclaimed_names;
-use crate::whole_lines::{StallLine, console_line, stall_lines};
+use crate::whole_lines::{StallLine, console_line, is_subsequence, stall_lines};
 
 /// The log name of the fixture whose three reports the svctest boot leaves.
 const FIXTURE: &str = "crashme";
@@ -105,11 +106,77 @@ fn dumped_register(log: &str, tid: u64, name: &str) -> Option<u64>
     None
 }
 
-/// Whether the field `key` of `block` is one `is` accepts, or may be: absent
-/// from a block that may lack it.
-fn may_be(block: &Block, key: &str, is: impl Fn(&str) -> bool) -> bool
+/// How far the field `key` of `block` is `wanted`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Match
 {
-    block.get(key).map_or(block.may_lack() > 0, is)
+    /// It is.
+    Is,
+    /// It may be: it was in a torn line, which left none, or one that is no
+    /// value of the field's.
+    MayBe,
+    /// It is not.
+    Not,
+}
+
+/// How far the field `key` of `block` is one `is` accepts, where `known` tells
+/// the field's values from what a torn line can leave of one.
+fn matches(
+    block: &Block,
+    key: &str,
+    is: impl Fn(&str) -> bool,
+    known: impl Fn(&str) -> bool,
+) -> Match
+{
+    match block.get(key)
+    {
+        Some(value) if is(value) => Match::Is,
+        Some(value) if block.is_doubtful(key) && !known(value) => Match::MayBe,
+        None if block.may_lack() > 0 => Match::MayBe,
+        _ => Match::Not,
+    }
+}
+
+/// How far `block` is the report of a `thread` thread.
+fn matches_thread(block: &Block, thread: &str) -> Match
+{
+    matches(
+        block,
+        "thread",
+        |own| own == thread,
+        |own| matches!(own, "main" | "spawned" | "unidentified"),
+    )
+}
+
+/// How far `block` is `crashme`'s report of a `kind` fault of a `thread`
+/// thread, `names` being the log's names by badge. For a kind that was in a torn
+/// line the fault address tells, which only a `vm` block has.
+fn matches_fixture(
+    block: &Block,
+    (kind, thread): (&str, &str),
+    names: &HashMap<u64, String>,
+) -> Match
+{
+    let name_of = |badge: &str| badge.parse().ok().and_then(|badge: u64| names.get(&badge));
+    let wants_addr = kind == "vm";
+    let mut kind = matches(
+        block,
+        "kind",
+        |own| own == kind,
+        |own| matches!(own, "vm" | "exception"),
+    );
+    let has_addr = block.get("addr").is_some();
+    if kind == Match::MayBe && has_addr != wants_addr && (has_addr || block.torn() == 0)
+    {
+        kind = Match::Not;
+    }
+    let badge = matches(
+        block,
+        "badge",
+        |badge| name_of(badge).is_some_and(|name| name == FIXTURE),
+        |badge| name_of(badge).is_some(),
+    );
+    kind.max(badge).max(matches_thread(block, thread))
 }
 
 /// Check one fixture block beyond its format: complete, of the thread
@@ -118,20 +185,28 @@ fn may_be(block: &Block, key: &str, is: impl Fn(&str) -> bool) -> bool
 /// prints, so the block read the thread that faulted. A `vm` block's `addr`,
 /// the fault message's address, must also be the faulting address that dump
 /// prints (`cr2` on x86-64, `stval` on RISC-V), so the dump names the access
-/// that faulted. A value the block may lack for a torn line is not compared.
+/// that faulted. A value that is in no
+/// whole line, for a tear, is not compared.
 fn check_fixture_block(block: &Block, thread: &str, log: &str) -> Result<()>
 {
     let id = block.id;
-    // What two values say of each other: nothing, when one was in a torn line.
+    // A value the kernel's bytes may have changed says nothing.
+    let sure = |key: &str| block.hex(key).filter(|_| !block.is_doubtful(key));
+    // What two values say of each other: nothing, when the block may lack one.
     let differ = |ours: Option<u64>, other: Option<u64>| {
         (ours.is_some() || block.may_lack() == 0) && (ours.is_none() || ours != other)
     };
-    if !may_be(block, "status", |status| status == "complete")
-        || !may_be(block, "thread", |own| own == thread)
+    let status = matches(
+        block,
+        "status",
+        |status| status == "complete",
+        |status| matches!(status, "unattached" | "timeout"),
+    );
+    if status.max(matches_thread(block, thread)) == Match::Not
     {
         bail!("{FIXTURE}'s block {id:016x} is not a complete report of a `{thread}` thread");
     }
-    let (walk, ip) = (block.hex("frame.0"), block.hex("ip"));
+    let (walk, ip) = (sure("frame.0"), sure("ip"));
     if differ(walk, ip) && differ(ip, walk)
     {
         bail!("{FIXTURE}'s block {id:016x}: the walk does not start at the instruction pointer");
@@ -150,7 +225,7 @@ fn check_fixture_block(block: &Block, thread: &str, log: &str) -> Result<()>
     {
         ("rsp", "cr2")
     };
-    let reported = block.hex(&format!("reg.{sp}"));
+    let reported = sure(&format!("reg.{sp}"));
     let dumped = dumped_register(log, tid, sp);
     if differ(reported, dumped)
     {
@@ -161,7 +236,7 @@ fn check_fixture_block(block: &Block, thread: &str, log: &str) -> Result<()>
     }
     if block.get("kind") == Some("vm")
     {
-        let reported = block.hex("addr");
+        let reported = sure("addr");
         let dumped = dumped_register(log, tid, fault_addr);
         if differ(reported, dumped)
         {
@@ -214,12 +289,15 @@ struct Ending<'a>
     what: &'a str,
 }
 
+/// The other lines crashd writes about a report (`services/crashd/src/main.rs`),
+/// by their starts.
+const OTHER_LINES: [&str; 2] = ["core id=", "report id="];
+
 /// The marker or field `line` ends in, its value in the form the format gives
 /// it; `None` when it ends in none, or shows the end's bytes torn.
 ///
 /// The form does not prove the value whole: the kernel's bytes add to a line's
-/// and its line end cuts one short, and a name or a number so changed can still
-/// be one.
+/// and its line end cuts one short, and what is left can have the form.
 fn ending(line: &str) -> Option<Ending<'_>>
 {
     let after = |tag: &str| {
@@ -252,7 +330,7 @@ fn ending(line: &str) -> Option<Ending<'_>>
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Line<'a>
 {
-    /// One whole line, or a line outside every closed stall span.
+    /// A line outside every closed stall span.
     Whole(&'a str),
     /// A line of a closed stall span that ends in a marker or field, its bytes
     /// maybe damaged.
@@ -260,75 +338,56 @@ enum Line<'a>
     /// A line of a closed stall span that may hold part of a crash line, and
     /// cannot be read.
     Torn,
-    /// A line of the kernel's own, which holds nothing of a report's.
-    Kernel,
+    /// Another line of a closed stall span, which holds nothing of a report's.
+    Other,
+}
+
+/// Whether the name `name` of a line of the console's shape can be one of
+/// `reporters` with the kernel's bytes in it.
+///
+/// The bracket that ends it is the reporter's own, so that the whole name comes
+/// before it; or the kernel's, which ends its stamp or its own name, so that a
+/// digit, or the last of `kernel`, or the start of the reporter's name does.
+fn may_name_a_reporter(name: &str, reporters: &BTreeSet<&str>) -> bool
+{
+    name.ends_with(|c: char| c.is_ascii_digit() || c == 'l')
+        || reporters
+            .iter()
+            .any(|own| own.starts_with(name) || is_subsequence(name.bytes(), own))
 }
 
 /// The lines of `log`, as the check reads them.
 ///
 /// A log line of a closed stall span holds bytes of one userspace line at most,
 /// since each line ends its own, and every console line starts with its stamp's
-/// `[`. So one whose prefix is whole holds nothing of a report's when a sender
-/// wrote it that writes no report, or when the kernel did and its text has no
-/// `[`. That sender is one with a line outside the spans, where no line is torn:
-/// the kernel's bytes can make another name of crashd's.
-///
-/// A crash line can end in a value all the same and be cut short, by the line
-/// end of a line of the kernel's whose other bytes went before it. That shows
-/// only in a name or a number, as a next line that goes on with one.
+/// `[`. So one whose prefix is whole holds nothing of a report's when its name is
+/// none the kernel's bytes can have made of a reporter's, when it starts as
+/// another line of crashd's, or when it is the kernel's and its text has no `[`.
 fn read_lines(log: &str) -> Vec<Line<'_>>
 {
     let stalls = stall_lines(log);
-    let all: Vec<(Option<StallLine>, &str)> = (1usize..)
-        .zip(log.lines())
-        .map(|(number, line)| (stalls.get(&number).copied(), line.trim_end_matches('\r')))
+    let reporters: BTreeSet<&str> = log
+        .lines()
+        .filter(|line| ending(line).is_some())
+        .filter_map(|line| console_line(line).map(|(name, _)| name))
         .collect();
-    let mut others: BTreeSet<&str> = BTreeSet::new();
-    let mut reporters: BTreeSet<&str> = BTreeSet::new();
-    for (name, text) in all
-        .iter()
-        .filter(|(kind, _)| kind.is_none())
-        .filter_map(|(_, line)| console_line(line))
-    {
-        others.insert(name);
-        if text.starts_with(FIELD_TAG)
-        {
-            reporters.insert(name);
-        }
-    }
-    let goes_on = |line: &str| {
-        line.starts_with(|c: char| c.is_ascii_digit() || c.is_ascii_lowercase() || c == '-')
-    };
-    all.iter()
-        .enumerate()
-        .map(|(at, &(kind, line))| {
-            let reads = ending(line).is_some();
+    (1usize..)
+        .zip(log.lines())
+        .map(|(number, line)| {
+            let line = line.trim_end_matches('\r');
             let (name, text) = console_line(line).unwrap_or_default();
-            match kind
+            match (stalls.get(&number), ending(line))
             {
-                None => Line::Whole(line),
-                Some(StallLine::Broken | StallLine::Kernel) if reads => Line::Doubtful(line),
-                Some(StallLine::Kernel) if !text.contains('[') => Line::Kernel,
-                Some(StallLine::Whole) if reads =>
+                (None, _) => Line::Whole(line),
+                (Some(_), Some(_)) => Line::Doubtful(line),
+                (Some(StallLine::Kernel), None) if !text.contains('[') => Line::Other,
+                (Some(StallLine::Whole), None)
+                    if !may_name_a_reporter(name, &reporters)
+                        || OTHER_LINES.iter().any(|start| text.starts_with(start)) =>
                 {
-                    let next = all
-                        .iter()
-                        .skip(at.saturating_add(1))
-                        .find(|(kind, _)| *kind != Some(StallLine::Kernel));
-                    match next
-                    {
-                        Some((Some(StallLine::Broken), rest)) if goes_on(rest) =>
-                        {
-                            Line::Doubtful(line)
-                        }
-                        _ => Line::Whole(line),
-                    }
+                    Line::Other
                 }
-                Some(StallLine::Whole) if others.contains(name) && !reporters.contains(name) =>
-                {
-                    Line::Whole(line)
-                }
-                Some(_) => Line::Torn,
+                (Some(_), None) => Line::Torn,
             }
         })
         .collect()
@@ -338,8 +397,10 @@ fn read_lines(log: &str) -> Vec<Line<'_>>
 /// many as torn, if there are as many torn ones of `lines` between its first
 /// begin marker and its last end marker; what was taken, by block.
 ///
-/// A torn crash line that is not read leaves one of them at least, the log line
-/// it starts in ([`read_lines`]), and shares it with no other crash line.
+/// A torn crash line that is not read leaves one of them, and shares it with no
+/// other crash line: the log line it starts in ([`read_lines`]); or, when its
+/// first byte is what completes a line of the kernel's shape there, the next one
+/// it goes on in, which starts with no stamp.
 fn take_torn_lines(blocks: &mut [Block], lines: &[Line<'_>]) -> Vec<(u64, usize)>
 {
     let mut free: Vec<bool> = lines.iter().map(|line| *line == Line::Torn).collect();
@@ -350,7 +411,7 @@ fn take_torn_lines(blocks: &mut [Block], lines: &[Line<'_>]) -> Vec<(u64, usize)
         {
             Line::Whole(line) | Line::Doubtful(line) => ending(line)
                 .is_some_and(|end| end.what == tag && end.id == format!("{:016x}", block.id)),
-            Line::Torn | Line::Kernel => false,
+            Line::Torn | Line::Other => false,
         };
         let begin = lines.iter().position(|line| marks(line, BEGIN_TAG));
         let end = lines.iter().rposition(|line| marks(line, END_TAG));
@@ -386,8 +447,8 @@ fn take_torn_lines(blocks: &mut [Block], lines: &[Line<'_>]) -> Vec<(u64, usize)
 /// The parser reads the whole lines, and with them each begin marker, since it
 /// holds nothing that can differ and the field lines after it are read by it.
 /// What the other doubtful lines say is then read where a block lacks it, the
-/// end markers first, which say what a block lacks. One that says other than
-/// what its block read is torn too: a second copy, or a line whose key is
+/// end markers first, which say what a block lacks. A field line that says other
+/// than what its block read is torn too: a damaged copy, or a line whose key is
 /// damaged.
 fn read_blocks(log: &str) -> (Vec<Block>, Vec<(u64, usize)>)
 {
@@ -449,34 +510,30 @@ pub(crate) fn check_log(log: &str, expect: CrashReportExpect) -> Result<Summary>
         }
         CrashReportExpect::Reports =>
         {
-            let names = reclaimed_names(log);
+            let names = &reclaimed_names(log);
+            let mut found: Vec<u64> = Vec::new();
             for (kind, thread) in FIXTURE_BLOCKS
             {
                 // A block whose kind, thread or badge was in a torn line may be
-                // the fixture's; one that says so comes first.
-                let block = blocks
-                    .iter()
-                    .filter(|b| {
-                        may_be(b, "kind", |own| own == kind)
-                            && may_be(b, "thread", |own| own == thread)
-                            && may_be(b, "badge", |badge| {
-                                badge
-                                    .parse::<u64>()
-                                    .ok()
-                                    .and_then(|badge| names.get(&badge))
-                                    .is_some_and(|name| name == FIXTURE)
-                            })
-                    })
-                    .min_by_key(|b| {
-                        ["kind", "thread", "badge"]
-                            .iter()
-                            .filter(|key| b.get(key).is_none())
-                            .count()
-                    })
+                // the fixture's, when none says that it is.
+                let matching = |wanted: Match| {
+                    blocks
+                        .iter()
+                        .filter(move |b| matches_fixture(b, (kind, thread), names) == wanted)
+                };
+                if let Some(block) = matching(Match::Is).next()
+                {
+                    check_fixture_block(block, thread, log)?;
+                    found.push(block.id);
+                    continue;
+                }
+                let block = matching(Match::MayBe)
+                    .filter(|b| !found.contains(&b.id))
+                    .find(|b| check_fixture_block(b, thread, log).is_ok())
                     .with_context(|| {
                         format!("no `{kind}` report block of a `{thread}` thread of {FIXTURE}")
                     })?;
-                check_fixture_block(block, thread, log)?;
+                found.push(block.id);
             }
         }
     }
@@ -807,9 +864,6 @@ mod tests
         )
     }
 
-    /// The start of a crash line of [`stalled_log`]'s block.
-    const HEAD: &str = "[  366.185738] NOTICE [crash-report] CRASH id=d18dd52b8d44bef1";
-
     // Defect caught: a block refused because the kernel's direct write tore a
     // line of it that the console shows.
     #[test]
@@ -1008,22 +1062,37 @@ mod tests
         }
     }
 
-    // Defect caught: a block the console shows whole refused for how the kernel's
-    // bytes fell among its lines. The order of the two writers' bytes is drawn
-    // from a fixed seed; only the markers stay whole.
-    #[test]
-    fn no_order_of_the_writers_bytes_makes_a_block_incomplete()
+    /// The bytes of `ours` and `kernels`, each in its own order, in one drawn
+    /// with `draw`, which returns a number below its argument.
+    fn merged(ours: &str, kernels: &str, draw: &mut impl FnMut(usize) -> usize) -> String
     {
-        let report = death(
-            &fixture_report(TORN_ID, Fault::Exception { code: 1, aux: 0 }, &[7; 21]),
-            "other",
-        )
-        .replace("[2.5] [crashd]", "[  366.185738] NOTICE [crashd]");
-        let (marks, fields): (Vec<&str>, Vec<&str>) = report
-            .split_inclusive('\n')
-            .filter(|line| line.contains("CRASH"))
-            .partition(|line| line.contains("CRASH-"));
-        let fields = fields.concat();
+        let longest = 1 + draw(60);
+        let (mut ours, mut kernels) = (ours, kernels);
+        let mut merged = String::new();
+        while !ours.is_empty() || !kernels.is_empty()
+        {
+            let from = if draw(2) == 0
+            {
+                &mut ours
+            }
+            else
+            {
+                &mut kernels
+            };
+            let (now, later) = from.split_at((1 + draw(longest)).min(from.len()));
+            merged.push_str(now);
+            *from = later;
+        }
+        merged
+    }
+
+    // Defect caught: a block the console shows whole refused for how the kernel's
+    // bytes fell among its lines: alone, as the second copy of a whole one, and as
+    // the fixture's. The orders are drawn from a fixed seed; only the markers stay
+    // whole.
+    #[test]
+    fn no_order_of_the_writers_bytes_fails_a_whole_block()
+    {
         let direct = "[  367.691000] WARN   [kernel] fault unhandled: tid=88 address=0x40, \
                       handler declined, reason=0x01\r\n\
                       [  367.700000] WARN   [kernel] USERSPACE FAULT: tid=88 cpu=0 cause=#UD\r\n\
@@ -1037,29 +1106,26 @@ mod tests
             state ^= state << 17;
             usize::try_from(state >> 33).unwrap() % below
         };
+        let log = fixture_reports(&[7; 21]).replace("[2.5]", "[  366.185738] NOTICE");
+        let (begin, rest) = log.split_once("\r\n").unwrap();
+        let (fields, rest) = rest.split_at(
+            rest.find("[  366.185738] NOTICE [crashd] CRASH-END")
+                .unwrap(),
+        );
+        let (end, rest) = rest.split_once("\r\n").unwrap();
+        let first = format!("{begin}\r\n{fields}{end}\r\n").replace("[crashd]", "[crash-report]");
         for round in 0..2000
         {
-            let longest = 1 + draw(60);
-            let (mut ours, mut kernels) = (fields.as_str(), direct.as_str());
-            let mut merged = String::new();
-            while !ours.is_empty() || !kernels.is_empty()
+            let torn = merged(fields, &direct, &mut draw);
+            let torn = spanned(&format!("{begin}\r\n{torn}{end}\r\n"));
+            for log in [
+                format!("[    1.000000] INFO   [crashd] reporting crashes\r\n{torn}{rest}"),
+                format!("{first}{torn}{rest}"),
+            ]
             {
-                let from = if draw(2) == 0
-                {
-                    &mut ours
-                }
-                else
-                {
-                    &mut kernels
-                };
-                let (now, later) = from.split_at((1 + draw(longest)).min(from.len()));
-                merged.push_str(now);
-                *from = later;
+                check_log(&log, CrashReportExpect::Reports)
+                    .unwrap_or_else(|e| panic!("round {round}: {e}\n{log}"));
             }
-            let log = format!("{}{}{}", marks[0], spanned(&merged), marks[1]);
-            let (blocks, _) = read_blocks(&log);
-            assert_eq!(blocks.len(), 1, "round {round}");
-            assert_eq!(blocks[0].check(), Ok(()), "round {round}: {log}");
         }
     }
 
@@ -1098,28 +1164,65 @@ mod tests
         assert_eq!(blocks[0].check(), Ok(()));
     }
 
-    // Defect caught: a whole line taken as cut because the line after it is
-    // torn, so a damaged value stands before it or two copies' values differ
-    // unseen.
+    // Defect caught: a value the kernel's bytes changed, cut or lengthened, held
+    // against a whole copy's; or two whole copies that differ passed.
     #[test]
-    fn a_whole_line_before_a_torn_one_is_whole()
+    fn a_value_of_a_stall_span_disputes_no_whole_copy()
     {
-        let second = |badge: u64| {
-            format!(
-                "{HEAD} badge={badge}\r\n\
-                 OTICE [crashd] CRASH id=d18dd52b8d44bef1 arch=x86_64\r\n"
-            )
-        };
-        let damaged = "OTICE [crash-report] CRASH id=d18dd52b8d44bef1 badge=4\r\n2\r\n";
-        let copies = spanned(&(damaged.to_owned() + &second(42)));
-        let (blocks, _) = read_blocks(&(without(&stalled_log(), "bef1 badge=") + &copies));
-        assert_eq!(blocks[0].get("badge"), Some("42"));
-        assert_eq!(blocks[0].check(), Ok(()));
-        let (blocks, _) = read_blocks(&(stalled_log() + &spanned(&second(43))));
+        let head = "[  369.300000] NOTICE [crashd] CRASH id=d18dd52b8d44bef1";
+        let dump = "[  369.200000] WARN   [kernel]   rip=0x0000000000000001";
+        for lines in [
+            format!("{head} thread=main0x2b\r\n\r\n"),
+            format!("{head} status=complet\r\n{dump}e  cs=0x33\r\n\r\n"),
+            format!("{head} badge=421\r\n\r\n"),
+            format!("{head} badge=4\r\n2\r\n"),
+            format!("{head} reg.rdx=0x000000\r\n0000000000\r\n"),
+            // Cut, with a kernel line's last digits behind it.
+            format!("{head} reg.rdx=0x0000000000000001\r\n0000000\r\n"),
+        ]
+        {
+            let (blocks, _) = read_blocks(&(stalled_log() + &spanned(&lines)));
+            assert_eq!(blocks[0].check(), Ok(()), "{lines}");
+        }
+        let other = format!("{head} aux=0x0000000000000001\r\n");
+        let (blocks, _) = read_blocks(&(stalled_log() + &other));
         assert_eq!(
             blocks[0].check(),
-            Err(crash_report::Defect::Differs("badge".to_string()))
+            Err(crash_report::Defect::Differs("aux".to_string()))
         );
+    }
+
+    // Defect caught: a whole line that holds nothing of a report's taken for a
+    // torn one, so a block that lost a line passes with nothing torn.
+    #[test]
+    fn a_whole_line_of_another_kind_is_no_torn_line()
+    {
+        let whole = death(
+            &fixture_report(TORN_ID, Fault::Exception { code: 1, aux: 0 }, &[0; 21]),
+            "other",
+        )
+        .replace("[2.5] [crashd]", "[  366.185738] NOTICE [crashd]");
+        let lost = "[  366.185738] NOTICE [crashd] CRASH id=d18dd52b8d44bef1 frame.1=0x0000000010001040\r\n";
+        for (line, checks) in [
+            (
+                "INFO   [oomd] memory normal after 15790 ms",
+                Err(crash_report::Defect::Incomplete),
+            ),
+            (
+                "WARN   [crashd] core id=d18dd52b8d44bef1 not written: timed out",
+                Err(crash_report::Defect::Incomplete),
+            ),
+            ("NOTICE [crashd] CRA", Ok(())),
+            ("NOTICE [crashd] 0x0000000000000001  cs=0x33", Ok(())),
+            ("NOTICE [cr0000001ashd] CRASH id=", Ok(())),
+            ("NOTICE [cr367.700000] WARN   [kernel]   rip=0x1", Ok(())),
+        ]
+        {
+            let log = whole.replace(lost, &spanned(&format!("[  369.200000] {line}\r\n")));
+            assert_ne!(log, whole);
+            let (blocks, _) = read_blocks(&log);
+            assert_eq!(blocks[0].check(), checks, "{line}");
+        }
     }
 
     // Defect caught: a copy whose number the kernel's line end cut short, its

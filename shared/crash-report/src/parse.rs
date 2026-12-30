@@ -32,9 +32,9 @@ pub struct Block
     end: Option<usize>,
     /// The field lines a reader took as torn ([`Block::take_torn`]).
     torn: usize,
-    /// The field lines read from bytes that may be damaged
+    /// The keys of the fields read from bytes that may be damaged
     /// ([`Block::read_absent`]).
-    doubtful: usize,
+    doubtful: Vec<String>,
     /// What two copies of the block disagree on, the first found: a field's
     /// key, or `version` or `lines` of the markers.
     differs: Option<String>,
@@ -129,9 +129,23 @@ impl Block
     /// line taken as torn, and one for each read from bytes that may be damaged,
     /// whose key may have been another.
     #[must_use]
-    pub const fn may_lack(&self) -> usize
+    pub fn may_lack(&self) -> usize
     {
-        self.torn.saturating_add(self.doubtful)
+        self.torn.saturating_add(self.doubtful.len())
+    }
+
+    /// How many lines were taken as torn.
+    #[must_use]
+    pub const fn torn(&self) -> usize
+    {
+        self.torn
+    }
+
+    /// Whether the field `key` was read from bytes that may be damaged.
+    #[must_use]
+    pub fn is_doubtful(&self, key: &str) -> bool
+    {
+        self.doubtful.iter().any(|doubtful| doubtful == key)
     }
 
     /// Read `line`, whose bytes may be damaged, where the block lacks it: an end
@@ -152,7 +166,7 @@ impl Block
                 if lacks
                 {
                     self.fields.push((key.to_string(), value.to_string()));
-                    self.doubtful = self.doubtful.saturating_add(1);
+                    self.doubtful.push(key.to_string());
                 }
                 lacks
             }
@@ -333,7 +347,7 @@ pub fn parse(log: &str) -> Vec<Block>
                 fields: Vec::new(),
                 end: None,
                 torn: 0,
-                doubtful: 0,
+                doubtful: Vec::new(),
                 differs: None,
             }),
             (Record::Begin { version, .. }, Some(block)) =>

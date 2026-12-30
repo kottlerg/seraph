@@ -115,15 +115,18 @@ A block lacks a line, and so reads incomplete, in these cases alone:
 A line can also be on the console and torn: while the kernel's log reader is detached after a stall,
 the kernel writes its own lines to the UART directly, and one can land inside a field line
 ([docs/console-model.md](../../../docs/console-model.md)). Such a line was written. `cargo xtask run
---crash-reports` reads the marker or the value a line torn inside such a stall still ends in, as far
-as the value's form shows, and only where no whole line gives it. A torn line it cannot read counts
-as a line of the block, and none of its value is required. Its bytes do not say which line it was,
-so the check goes by the count: a block may lack as many lines as there are torn lines in such a
-stall between its markers ([xtask](../../../xtask/README.md)). So a line that is absent can pass for
-a torn one where another line, of any sender, is torn inside the same block and stall. A line absent
-beyond that count, or torn anywhere else, leaves the block incomplete, and so does a begin or end
-marker torn within its own bytes. A line damaged into the form of another field's is read as that
-field.
+--crash-reports` treats every line inside such a stall as one the kernel's bytes may have changed.
+It reads the marker or the value the line still ends in, where no line outside a stall gives it and
+the value has the form of its key, and holds that value against no other copy and no other source. A
+line it cannot read counts as torn, and as a line of the block with no value required. Its bytes do
+not say which line it was, so the check goes by the count: a block may lack as many lines as there
+are torn lines in such stalls between its markers ([xtask](../../../xtask/README.md)). A line there
+that is whole and another sender's, or the kernel's, or one of crashd's `core` and `report` lines,
+is not counted, unless the kernel's bytes can have made its name from crashd's or its text holds the
+start of another line. So a line that is absent can pass for a torn one where another line, of any
+sender, is torn inside the same block and stall. A line absent beyond that count, or torn anywhere
+else, leaves the block incomplete, and so does a begin or end marker torn within its own bytes. A
+line damaged into the form of another field's is read as that field.
 
 ---
 

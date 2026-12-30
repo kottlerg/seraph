@@ -447,21 +447,22 @@ pub(crate) unsafe fn arm_timed_park(tcb: *mut ThreadControlBlock, deadline: u64)
 pub(crate) const DRAIN_BATCH_WAITERS: u32 = 16;
 
 /// Run a multi-waiter drain of a source whose lock the caller holds: call
-/// `release_next` while `has_waiter` holds, each call releasing one waiter
-/// (taken off a queue of the source with its wait ended, its result left, and
-/// woken under the lock), or none when it finds no more, and between batches of [`DRAIN_BATCH_WAITERS`] release the lock,
-/// open an [`interrupt_window`](crate::cap::object::interrupt_window), and take
-/// the lock again (core/kernel/docs/scheduling-internals.md § Lock Hierarchy
-/// rule 5, the multi-waiter drain). No window opens before the first release
-/// or once `has_waiter` is false.
+/// `release_next` while `has_waiter` holds, each call releasing one waiter (taken off
+/// a queue of the source with its wait ended, its result left, and woken under the
+/// lock), or none when it finds no more, and between batches of
+/// [`DRAIN_BATCH_WAITERS`] release the lock, open an
+/// [`interrupt_window`](crate::cap::object::interrupt_window), and take the lock
+/// again (core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 5, the
+/// multi-waiter drain). No window opens before the first release or once `has_waiter`
+/// is false.
 ///
-/// The waiters not yet released stay queued and wait on while the lock is
-/// dropped, so an event from outside may end a wait and take its thread off, and
-/// the drain never meets it again; each released waiter is owed its wake, which
-/// keeps its TCB, and gets it in the hold that took it off. The caller's `has_waiter` turns false after a
-/// bounded number of releases, so the drain ends: no waiter joins a source
-/// that is dying or unreceivable, whose queues only shrink, and a drain of a
-/// source that waiters still join counts only those it must release
+/// The waiters not yet released stay queued and wait on while the lock is dropped, so
+/// an event from outside may end a wait and take its thread off, and the drain never
+/// meets it again; each released waiter is owed its wake, which keeps its TCB, and
+/// gets it in the hold that took it off. The caller's `has_waiter` turns false after
+/// a bounded number of releases, so the drain ends: no waiter joins a source that is
+/// dying or unreceivable, whose queues only shrink, and a drain of a source that
+/// waiters still join counts only those it must release
 /// (`endpoint::interrupt_receives`).
 ///
 /// # Safety

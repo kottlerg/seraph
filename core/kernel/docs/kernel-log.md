@@ -146,6 +146,11 @@ latest: at its next tick while it goes on running a thread, one tick period behi
 longer while it runs with interrupts masked, or before it halts when it goes idle first. So the
 signal needs no other CPU's tick, and no tick at all of a CPU that idles.
 
+The signal is one hold of the notification's lock, which goes past a fixed number of threads whose
+waits are over ([wait-protocol.md](wait-protocol.md) § Waits That Are Over). When more stand before
+one that waits, the signal stays owed, the bits set, and the next tick or idle pass that asks goes
+on with it. A CPU neither halts nor stops while a signal is owed.
+
 - One binding exists. A bind replaces it, whoever made it; a bind of no notification clears it.
 - The binding holds no reference on the notification. The notification's deallocation clears
   the binding (`klog::forget_notification`) before it frees the state, under `BINDING_LOCK`, the
@@ -187,12 +192,10 @@ come out before its report.
 - `BINDING_LOCK` serialises the binding's change, its clearing and the signal. The send takes, under
   it, the notification's own lock and, when the notification is a member of a wait set, the wait
   set's lock and then, waking the wait set's waiter, that thread's `sched_lock` and a CPU's
-  scheduler lock; the waiter the send releases directly is enqueued before `BINDING_LOCK` is
-  released, taking its `sched_lock` and a CPU's scheduler lock, so a deallocation's or a rebind's
-  acquisition of `BINDING_LOCK` follows the wake that nulls the waiter's binding to the
-  notification. `BINDING_LOCK` is never taken while any of those locks is held: the bind syscall and
-  a notification's deallocation take it holding none of them, and the tick or the idle loop holding
-  no lock.
+  scheduler lock. The waiter whose wait the send ends itself is woken after `BINDING_LOCK` is
+  released, since that wake needs no notification. `BINDING_LOCK` is never taken while any of those
+  locks is held: the bind syscall and a notification's deallocation take it holding none of them,
+  and the tick or the idle loop holding no lock.
 - `SYS_KERNEL_LOG_READ` copies to the caller's buffer with neither lock held: it copies records
   into a kernel buffer under `KLOG_LOCK`, releases it, then copies to the user buffer.
 

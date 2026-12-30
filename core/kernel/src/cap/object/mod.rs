@@ -4169,7 +4169,9 @@ impl Source
 /// Release one batch of the threads that wait on `source`, and detach it from
 /// the wait set that holds it, or its members from it, from member `at` on;
 /// returns whether any is left. No reference is left to wait through, so none
-/// joins.
+/// joins. It can say so with no thread left that waits: one whose wait is over may
+/// still be on its way out of a queue or a CPU's slot, and the source is not freed
+/// before it is out.
 ///
 /// A wait-set member holds no reference on its source: a dying source detaches
 /// itself, if the set has not (`ipc::wait_set::detach_dying_source`).

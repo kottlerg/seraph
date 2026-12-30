@@ -412,15 +412,15 @@ pub unsafe fn keep_own_turn(server: *mut ThreadControlBlock)
     unsafe { (*server).slice_remaining = u32::try_from(own).unwrap_or(u32::MAX) };
 }
 
-/// The fair `server` takes the turn of the fair `caller` whose call it binds,
-/// before any claimant can win the binding: before it publishes, or, in a
-/// rebind, under the lock that keeps them out ([`rebind_reply`]). So a claimant
-/// finds the turn under the caller's tag. The caller keeps its own word's tag,
-/// so a turn it serves on that is given back to it goes on to its own caller.
-/// Returns the server's word before the take, for [`give_displaced_turn`], or `None` when the pair is not both fair and
-/// no turn moved. The word holds no turn of the server's own, which its
-/// receive moved back into its slice ([`keep_own_turn`]). A pair that is not both fair drops a [spent](SPENT)
-/// mark from the server's word ([`drop_spent`]).
+/// The fair `server` takes the turn of the fair `caller` whose call it binds, before
+/// any claimant can win the binding: before it publishes, or, in a rebind, under the
+/// lock that keeps them out ([`rebind_reply`]). So a claimant finds the turn under
+/// the caller's tag. The caller keeps its own word's tag, so a turn it serves on that
+/// is given back to it goes on to its own caller. Returns the server's word before
+/// the take, for [`give_displaced_turn`], or `None` when the pair is not both fair
+/// and no turn moved. The word holds no turn of the server's own, which its receive
+/// moved back into its slice ([`keep_own_turn`]). A pair that is not both fair drops
+/// a [spent](SPENT) mark from the server's word ([`drop_spent`]).
 ///
 /// # Safety
 /// Both are valid TCBs and `caller` is pinned. `server` is the running
@@ -713,7 +713,7 @@ pub unsafe fn return_turn(
 }
 
 /// A claimant that ends `caller`'s call to `server` unanswered (the server's
-/// next receive, a cancel, a timed call's expiry, a dealloc, a fault
+/// next receive, an upcall, a timed call's expiry, a dealloc, a fault
 /// redelivery) gives the caller back what is left of its turn. A turn that
 /// holds no tick may be lent on to a call the server made in turn, whose reply
 /// would give its rest back to the server: the claimant leaves the server's
@@ -721,7 +721,7 @@ pub unsafe fn return_turn(
 /// the server gains no turn by the ended call.
 ///
 /// A claimant on the server's side (its receive, its dealloc) calls this after
-/// it wins the binding. A claimant on the caller's side (a cancel, a timed
+/// it wins the binding. A claimant on the caller's side (an upcall, a timed
 /// call's expiry, a fault redelivery, the caller's dealloc) calls it before its
 /// claim, inside the hold of the caller's `sched_lock` in which it re-read the
 /// binding: after its claim nothing keeps the server from being freed, and it
@@ -751,7 +751,7 @@ pub enum ClaimPoint
     Claimed,
 }
 
-/// A claimant on the caller's side (a cancel, a timed call's expiry, a fault
+/// A claimant on the caller's side (an upcall, a timed call's expiry, a fault
 /// redelivery, the caller's dealloc) takes `caller`'s turn back from `server`
 /// ([`reclaim_turn`]) and then claims `server`'s reply binding of it.
 /// Returns whether it won the claim. The claim is the last touch of
@@ -1365,9 +1365,9 @@ mod tests
         assert_eq!(word(caller), 5);
     }
 
-    // Defect caught (#1732): a claimant that lost the binding to a later bind
-    // moving the later caller's turn; a rebind's displaced caller losing what was left of its turn; or a pair
-    // not both fair moving a turn at all.
+    // Defect caught (#1732): a claimant that lost the binding to a later bind moving
+    // the later caller's turn; a rebind's displaced caller losing what was left of
+    // its turn; or a pair not both fair moving a turn at all.
     #[test]
     fn only_the_holder_of_the_callers_tag_moves_its_turn()
     {

@@ -56,8 +56,10 @@ operation under way, and is its lock: a second one is refused, not queued.
 2. **Commit.** The idle loop finds the request where it looks for work. There every thread's state
    is saved, no address space but the kernel's is loaded, and no lock is held. The CPU commits once
    the pass has done its idle duties ([scheduler.md](scheduler.md) § Idle Thread), unless it holds
-   something only it gives back: a timer expiry it carries, or a watchdog dump it is to continue.
-   Then it runs on, and tests again on a later pass.
+   something only it does: an interrupt's signal it has still to finish
+   ([wait-protocol.md](wait-protocol.md) § An Event in an Interrupt), or a watchdog dump it is to
+   continue; or unless the kernel log's reader is owed a signal. Then it runs on, and tests again on
+   a later pass.
 3. **Quiet.** With interrupts disabled from here on, the CPU stops its timer, disarms its hardlockup
    detector, clears its heartbeat and its late-tick state, and leaves the idle-CPU set.
 4. **Offline.** The CPU leaves the online set, then answers every shootdown request that names it

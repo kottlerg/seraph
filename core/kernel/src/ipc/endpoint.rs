@@ -46,7 +46,7 @@
 //! caller at receive entry, and the receive's rebind, which displaces the
 //! earlier binding as it publishes the next); the claim protocol is in
 //! core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership, and the swap claim
-//! in core/kernel/docs/ipc-internals.md § Park Dispositions and Episodes.
+//! in core/kernel/docs/ipc-internals.md § Receive Path (Server).
 
 use super::pass::{PAST_PER_HOLD, Pass, Past, pause, round_before};
 use super::recv_park::{Cut, Refusal};
@@ -730,7 +730,7 @@ pub unsafe fn endpoint_call(
 /// The caller stays linked and has begun its wait, but has not committed it: it runs
 /// on, with interrupts taken between two holds of `ep.lock` and no switch, and
 /// blocks at the end. A server that comes meanwhile takes the caller off as it takes
-/// any (core/kernel/docs/wait-protocol.md § Design Intent).
+/// any (core/kernel/docs/wait-protocol.md § Waits That Are Over).
 struct QueuedCall
 {
     caller: *mut ThreadControlBlock,
@@ -901,11 +901,11 @@ unsafe fn release_displaced_caller(server: *mut ThreadControlBlock, caller: *mut
     unsafe { crate::sched::enqueue_and_wake(caller, target_cpu) };
 }
 
-/// What a receive keeps of a sender it bound for its reply
-/// (`bind_next_sender`): `cspace`, its `CSpace` identity, copied under
-/// `ep.lock` as its message is copied into the receiver's `ipc_msg`. It
-/// carries no pointer to the sender: from the bind on, an event from outside can
-/// end the sender's wait and take it back, and it can exit and be freed. The capability transfer resolves the source `CSpace` from
+/// What a receive keeps of a sender it bound for its reply (`bind_next_sender`):
+/// `cspace`, its `CSpace` identity, copied under `ep.lock` as its message is copied
+/// into the receiver's `ipc_msg`. It carries no pointer to the sender: from the bind
+/// on, an event from outside can end the sender's wait and take it back, and it can
+/// exit and be freed. The capability transfer resolves the source `CSpace` from
 /// `cspace`.
 pub struct BoundSender
 {
@@ -1992,17 +1992,16 @@ unsafe fn has_waiter_locked(ep: *mut EndpointState) -> bool
 /// slots make the batches themselves.
 ///
 /// Each waiter's wait is ended, and the waiter woken, in one hold of the lock, as
-/// core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 5 allows.
-/// The drain holds the lock for [`super::DRAIN_BATCH_WAITERS`] waiters at a
-/// time ([`release_waiters_batch`]) and opens an interrupt window between
-/// batches: the waiters it has not reached stay queued
-/// meanwhile, so another event can end their wait as at any time, and
-/// no thread joins either queue, since a call or a receive reads
-/// [`EndpointState::receivers`] under the lock and that count's zero is
-/// final. A receiver that publishes in its slot after the drain's scan reads
-/// that zero after its publish and takes its record back
-/// (core/kernel/docs/ipc-internals.md § Wait Queues). Two drains of one endpoint (two releases that each read
-/// zero) take turns at the queues, and one of them ends each wait.
+/// core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 5 allows. The drain
+/// holds the lock for [`super::DRAIN_BATCH_WAITERS`] waiters at a time
+/// ([`release_waiters_batch`]) and opens an interrupt window between batches: the
+/// waiters it has not reached stay queued meanwhile, so another event can end their
+/// wait as at any time, and no thread joins either queue, since a call or a receive
+/// reads [`EndpointState::receivers`] under the lock and that count's zero is final.
+/// A receiver that publishes in its slot after the drain's scan reads that zero after
+/// its publish and takes its record back (core/kernel/docs/ipc-internals.md § Wait
+/// Queues). Two drains of one endpoint (two releases that each read zero) take turns
+/// at the queues, and one of them ends each wait.
 ///
 /// # Safety
 /// `ep` must be a live endpoint's `EndpointObject::state` pointer, whose

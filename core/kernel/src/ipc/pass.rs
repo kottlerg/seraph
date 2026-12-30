@@ -12,7 +12,7 @@
 //! threads that were in the queue when it came, so that no thread that joins keeps
 //! it at work: an object counts rounds, a thread that joins its queue notes the
 //! round it joined in, and an event that has to go on begins a new one
-//! (core/kernel/docs/wait-protocol.md § Design Intent).
+//! (core/kernel/docs/wait-protocol.md § Waits That Are Over).
 
 use super::DRAIN_BATCH_WAITERS;
 use crate::sched::thread::ThreadControlBlock;

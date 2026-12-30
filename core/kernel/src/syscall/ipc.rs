@@ -1097,10 +1097,10 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
         if hint == crate::sched::WakeHint::Sync && target.link == crate::sched::WakeLink::Front
         {
             // SAFETY: woken_server is a valid TCB, owed this wake; target, a pass,
-            // came from select_wake_target with Sync, this thread blocked; a reservation goes to finish_call
-            // below, which settles it (schedule_passing, or link_passed_now
-            // before a last release's teardown) with interrupts disabled from
-            // the reservation until then.
+            // came from select_wake_target with Sync, this thread blocked; a
+            // reservation goes to finish_call below, which settles it
+            // (schedule_passing, or link_passed_now before a last release's teardown)
+            // with interrupts disabled from the reservation until then.
             passed = unsafe { crate::sched::wake_passing(woken_server, target) };
         }
         else
@@ -1227,11 +1227,11 @@ enum ReceiveOf
     ReplyRecv,
 }
 
-/// The receive step of `SYS_IPC_RECV` on `ep_state`: [`Received`] when a
-/// caller was waiting or `tcb` waits on the endpoint, `Err(WouldBlock)` for an empty try-once, `Err(NoReceiver)` when
-/// no capability with the Receive right on the endpoint is left, and
-/// `Err(Interrupted)` when one is but `cap`, the one the syscall resolved, has
-/// left its slot or a call that carries it has ended its receives.
+/// The receive step of `SYS_IPC_RECV` on `ep_state`: [`Received`] when a caller was
+/// waiting or `tcb` waits on the endpoint, `Err(WouldBlock)` for an empty try-once,
+/// `Err(NoReceiver)` when no capability with the Receive right on the endpoint is
+/// left, and `Err(Interrupted)` when one is but `cap`, the one the syscall resolved,
+/// has left its slot or a call that carries it has ended its receives.
 ///
 /// `of` names the syscall the receive belongs to; whether it is
 /// `SYS_IPC_REPLY_RECV` is recorded in `tcb`'s `serves_reply_recv` before

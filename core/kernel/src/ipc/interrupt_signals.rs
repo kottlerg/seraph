@@ -22,7 +22,7 @@
 //! - A CPU neither halts, nor stops, nor lets the machine sleep with a signal to finish
 //!   ([`work_pending`]).
 //!
-//! core/kernel/docs/wait-protocol.md § Design Intent has the design.
+//! core/kernel/docs/wait-protocol.md § An Event in an Interrupt has the protocol.
 
 use core::ptr::{NonNull, null_mut};
 use core::sync::atomic::{AtomicPtr, Ordering};

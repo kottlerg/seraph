@@ -619,13 +619,13 @@ const OWED_WAKE_MAX: usize = 8;
 /// diagnostic threshold; it bounds no capacity.
 const CS_SPIN_WARN_US: u64 = 100_000;
 
-/// Owed-wake suspects `(tcb, rule)` recorded by the previous scan, for the
-/// two-scan persistence requirement of the owed-wake rule. Keyed by TCB pointer, which no two live threads share (the random
-/// `thread_id` can collide); the pointer is only compared, never dereferenced.
-/// BSP-only access from `owed_wake_scan` (CPU0 timer context behind an
-/// interrupt gate, non-reentrant) — the same single-writer
-/// CPU0-static idiom of core/kernel/docs/scheduling-internals.md § Off-Stack
-/// Scratch for Ceiling-Sized Arrays.
+/// Owed-wake suspects `(tcb, rule)` recorded by the previous scan, for the two-scan
+/// persistence requirement of the owed-wake rule. Keyed by TCB pointer, which no two
+/// live threads share (the random `thread_id` can collide); the pointer is only
+/// compared, never dereferenced. BSP-only access from `owed_wake_scan` (CPU0 timer
+/// context behind an interrupt gate, non-reentrant) — the same single-writer
+/// CPU0-static idiom of core/kernel/docs/scheduling-internals.md § Off-Stack Scratch
+/// for Ceiling-Sized Arrays.
 #[cfg(not(test))]
 static mut OWED_WAKE_LAST: [(*mut ThreadControlBlock, u8); OWED_WAKE_MAX] =
     [(core::ptr::null_mut(), 0); OWED_WAKE_MAX];
@@ -5818,13 +5818,13 @@ pub enum WaitCommit
 /// ([`thread::begin_wait`]): write its binding, and block it unless the wait is
 /// over and its wake has come.
 ///
-/// The thread ends the wait itself when it finds that it has been marked
-/// `Exited`, that an upcall is pending that may end this wait
+/// The thread ends the wait itself when it finds that it has been marked `Exited`,
+/// that an upcall is pending that may end this wait
 /// (`syscall::thread::upcall_may_cancel`, reading `upcall_pending`, which the post
-/// writes under this lock), or that the handler of the fault it delivers has
-/// changed since (`ipc::fault::delivery_rebound`). It leaves the result of that,
-/// removes its deadline, and takes itself back from a server. An event that ended the wait first and
-/// still owes the wake is waited for instead, unless the thread has exited: that
+/// writes under this lock), or that the handler of the fault it delivers has changed
+/// since (`ipc::fault::delivery_rebound`). It leaves the result of that, removes its
+/// deadline, and takes itself back from a server. An event that ended the wait first
+/// and still owes the wake is waited for instead, unless the thread has exited: that
 /// event then ends as if the thread had been blocked.
 ///
 /// Whatever the answer, the caller rolls nothing back. It drops its locks and goes
@@ -11708,7 +11708,8 @@ pub(crate) fn run_return_work(mut take: impl FnMut() -> u32, mut checks: impl Fn
 #[cfg(not(test))]
 pub(crate) unsafe extern "C" fn user_thread_trampoline() -> !
 {
-    // SAFETY: current_tcb is set by schedule() before switch() is called; returns valid TCB pointer.
+    // SAFETY: current_tcb is set by schedule() before switch() is called; returns
+    // valid TCB pointer.
     let tcb = unsafe { crate::syscall::current_tcb() };
     // SAFETY: tcb is the running thread's TCB, live while it runs.
     let trap_frame = unsafe {

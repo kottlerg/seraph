@@ -545,7 +545,7 @@ impl Drop for InheritedBindings
 /// caller to release outside every lock (null for an unselected or unbound
 /// class).
 ///
-/// The same hold cancels a delivery in flight under a replaced binding that
+/// The same hold ends a delivery in flight under a replaced binding that
 /// changed (another endpoint or badge), so the faulting thread makes it again
 /// under the binding current when it next runs ([`FAULT_OUTCOME_REDELIVER`]). A
 /// thread has at most one delivery in flight. When the thread is blocked, this

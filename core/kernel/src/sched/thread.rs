@@ -403,7 +403,7 @@ impl PlacementCounts
 
 /// What the event that ended a thread's wait left for it, in
 /// `ThreadControlBlock::wait_result`. A fault delivery has its result in
-/// `fault_outcome` instead. See core/kernel/docs/wait-protocol.md § Results.
+/// `fault_outcome` instead. See core/kernel/docs/wait-protocol.md § Events.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum WaitResult
@@ -1199,7 +1199,8 @@ pub struct ThreadControlBlock
     /// Address-space / capability row).
     pub iopb: *mut crate::arch::current::ThreadIopb,
 
-    /// The object of the thread's last wait, null for a plain sleep. Cast to the concrete type using `ipc_state`:
+    /// The object of the thread's last wait, null for a plain sleep. Cast to the
+    /// concrete type using `ipc_state`:
     /// - `BlockedOnSend`/`BlockedOnRecv` → `*mut EndpointState`
     /// - `BlockedOnReply`/`BlockedOnFault` → `*mut ThreadControlBlock` (the server)
     /// - `BlockedOnNotification` → `*mut NotificationState`
@@ -1259,22 +1260,22 @@ pub struct ThreadControlBlock
     /// (the Death observers row); the Thread teardown takes the chain.
     pub death_observers: DeathObserverChain,
 
-    /// Exit reason recorded by the kernel at the moment this thread became
-    /// `Exited`, in the same hold as that commit (`exit_current` for the thread
-    /// itself, `commit_exited` for an object teardown, both under the thread's
-    /// `sched_lock` and the scheduler lock of the CPU it resides on): by
-    /// `sys_exit` (`SYS_THREAD_EXIT`, clean exit, value `0`), by `sys_aspace_exit` (`encode_exit_code(arg0)`, a voluntary code in
-    /// `[0, EXIT_FAULT_BASE)`), by the architecture fault handlers (value
-    /// `EXIT_FAULT_BASE + vector`) and the run-limit end (`EXIT_RUN_LIMIT`)
-    /// before they call `post_death_notification`,
-    /// and by object teardown (`syscall::EXIT_KILLED`; that stop posts
-    /// nothing). A commit that finds the thread already `Exited` writes
-    /// nothing, so the winning writer's reason survives; a thread killed while
-    /// inside its own exit or fault path still posts that path's reason (no
-    /// death walk posts `EXIT_KILLED`), so the two can differ. Read
-    /// out-of-band by `sys_cap_info`'s `CAP_INFO_THREAD_STATE` selector so
-    /// userspace process managers can answer "did this thread die, and with
-    /// what reason?" without racing the userspace death-event drain.
+    /// Exit reason recorded by the kernel at the moment this thread became `Exited`,
+    /// in the same hold as that commit (`exit_current` for the thread itself,
+    /// `commit_exited` for an object teardown, both under the thread's `sched_lock`
+    /// and the scheduler lock of the CPU it resides on): by `sys_exit`
+    /// (`SYS_THREAD_EXIT`, clean exit, value `0`), by `sys_aspace_exit`
+    /// (`encode_exit_code(arg0)`, a voluntary code in `[0, EXIT_FAULT_BASE)`), by the
+    /// architecture fault handlers (value `EXIT_FAULT_BASE + vector`) and the
+    /// run-limit end (`EXIT_RUN_LIMIT`) before they call `post_death_notification`,
+    /// and by object teardown (`syscall::EXIT_KILLED`; that stop posts nothing). A
+    /// commit that finds the thread already `Exited` writes nothing, so the winning
+    /// writer's reason survives; a thread killed while inside its own exit or fault
+    /// path still posts that path's reason (no death walk posts `EXIT_KILLED`), so
+    /// the two can differ. Read out-of-band by `sys_cap_info`'s
+    /// `CAP_INFO_THREAD_STATE` selector so userspace process managers can answer "did
+    /// this thread die, and with what reason?" without racing the userspace
+    /// death-event drain.
     ///
     /// Owned by the hold of the `Exited` commit: every write holds
     /// [`sched_lock`](Self::sched_lock) (and the resident CPU's

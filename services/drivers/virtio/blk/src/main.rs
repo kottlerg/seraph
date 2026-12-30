@@ -1261,7 +1261,7 @@ type Reaper = cap_reaper::Reaper<Ending, Reaped, 2>;
 /// capabilities of ended regions and grants would then accumulate.
 fn start_reaper() -> Arc<Reaper>
 {
-    let reaper = Reaper::start("blk-reap", |ending| {
+    let reaper = Reaper::start("blk-reap", |ending, _| {
         Some(match ending
         {
             Ending::Region(id) => Reaped::Region(id),

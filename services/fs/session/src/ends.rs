@@ -170,7 +170,7 @@ mod reaper
     /// The thread cannot be started.
     pub fn start(name: &str) -> io::Result<Ends>
     {
-        cap_reaper::Reaper::start(name, |region: Region| {
+        cap_reaper::Reaper::start(name, |region: Region, _| {
             if let Some(region) = region
             {
                 release_region(region);
@@ -194,7 +194,7 @@ mod reaper
 
         fn begin(&self, cap: u64, region: Region)
         {
-            if let Some(Some(region)) = self.0.begin(Reap::new(region, [(cap, End::Revoke)]))
+            if let Some((Some(region), _)) = self.0.begin(Reap::new(region, [(cap, End::Revoke)]))
             {
                 release_region(region);
             }

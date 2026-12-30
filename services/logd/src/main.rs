@@ -224,7 +224,7 @@ type TokenReaper = Reaper<usize, usize, 1>;
 fn start_sessions(end_queue: u64)
 {
     let table = sessions::start(end_queue);
-    let reaper = Reaper::start("logd-reaper", Some).ok();
+    let reaper = Reaper::start("logd-reaper", |index, _| Some(index)).ok();
     if reaper.is_none()
     {
         self_log("sessions: token reaper start failed; no session reader can subscribe");

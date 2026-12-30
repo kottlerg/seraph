@@ -17,9 +17,9 @@
 //! (`pwrmgr.shutdown`), and in a svctest or test image its test twins
 //! (`pwrmgr.deny`, no right, and `pwrmgr.shutdown.test`, with `GRANT`), on
 //! pwrmgr's service endpoint; the recipes that seed `pwrmgr.shutdown` hold the
-//! authority, and svcmgr calls it as the shutdown actuator. On x86-64 a second
-//! thread waits on acpid for the power button and powers the platform off when
-//! it is pressed.
+//! authority, and svcmgr calls it as the shutdown actuator. A second thread
+//! waits on acpid for the power button and powers the platform off when it is
+//! pressed ([`power_button`]).
 //!
 //! As the shutdown actuator pwrmgr also owns the death of the core set
 //! (docs/supervision.md § Core Set and System Death): svcmgr serves it a
@@ -56,6 +56,7 @@
 
 mod arch;
 mod caps;
+mod power_button;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use ipc::gate::gate;
@@ -153,7 +154,7 @@ fn main() -> !
     let actuator = arch::current::resolve(&bootstrap, ipc_buf);
     if let Some(act) = &actuator
     {
-        arch::current::watch_events(*act);
+        power_button::watch(bootstrap.acpid_power, *act);
         std::os::seraph::log!("ready");
     }
     else
@@ -470,7 +471,10 @@ fn core_died(
 /// the orderly end of a requested power-off or reset or a plain barrier.
 /// Returns at once without the
 /// seed, and as soon as logd answers flushed, refuses, or does not answer;
-/// the steps are `ipc::log_flush::wait`'s. Logs, allocates and frees nothing,
+/// the steps are `ipc::log_flush::wait`'s. A logd that dies within the wait is
+/// followed by its next instance, which takes the flush, its kind included. How
+/// the wait ended changes nothing: the machine stops either way, and a line
+/// about it would need a flush of its own. Logs, allocates and frees nothing,
 /// since the core-death power-off runs it with [`ALLOCATOR`] armed: the
 /// request and reply are on the stack, and the clock and the sleep are
 /// system calls.
@@ -483,7 +487,7 @@ pub(crate) fn drain_log(bound_ms: u32, flush: Flush)
     }
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let start = Instant::now();
-    ipc::log_flush::wait(
+    let _ = ipc::log_flush::wait(
         bound_ms,
         flush,
         || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),

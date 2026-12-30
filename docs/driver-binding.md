@@ -127,9 +127,15 @@ A record carries the device's resources, typed:
 |---|---|
 | `Mmio` | PCI BAR index (PCI only), physical base, size |
 | `IoPort` (x86-64) | Base port, count |
-| `Interrupt` | Kind and vector count: `Wired` (one line: its GSI or riscv64 interrupt id, its trigger and polarity mode, whether devmgr may share it, which only a PCI function's line may be) or `MessageSignaled` (`Msi` or `MsiX`, the vectors the function supports) |
+| `Interrupt` | Kind and vector count: `Wired` (one line: its GSI or riscv64 interrupt id, its trigger and polarity mode, whether devmgr may share it, which only a PCI function's line may be, and whether it can wake the machine) or `MessageSignaled` (`Msi` or `MsiX`, the vectors the function supports) |
 | `Dma` | The requester ID the IOMMU scope is resolved against |
 | `Config` (PCI) | The function's configuration page, which devmgr keeps and delegates to no driver |
+
+A wired line's wake mark comes from what described the line: the wake-capable bit of an ACPI
+interrupt descriptor, the `wake` of a platform description table, or, for the line of a CMOS RTC on
+fixed ACPI hardware, the FADT, whose flags say whether the RTC's alarm wakes the machine. No driver
+is told of it: devmgr joins it with a driver's answer that an alarm is set
+([power-management.md](power-management.md#before-the-sleep) § Before the sleep).
 
 The interrupt resource is never one GSI: a record states its kind and a count, so a function
 that offers several message-signaled vectors is described as such, and the binding delivers one
@@ -150,7 +156,9 @@ skipped), parsed by the one grammar parser of
   space padded;
 - one `device = <key> <resource>...` line per device, `<key>` being the platform key a driver's
   declaration matches, and each resource one of `mmio <base> <size>`, `io <base> <count>`, or
-  `wired <line> <mode>`, with mode `level-high`, `level-low`, `edge-high`, or `edge-low`;
+  `wired <line> <mode> [wake]`, with mode `level-high`, `level-low`, `edge-high`, or `edge-low`,
+  and `wake` when an interrupt on the line ends the machine's sleep
+  ([power-management.md](power-management.md#wake-sources) § Wake Sources);
 - `pcie_native_hotplug = yes` or `no`: at most once, `no` when absent; `yes` grants devmgr
   native control of the machine's PCI Express hotplug slots, for a machine whose `_OSC`
   withholds it while no other agent drives the slots
@@ -298,11 +306,11 @@ device and the system's policy give it, whoever signed it:
   from `/system/services/fs/fatfs` for every later mount. The one exception is a restart of the
   IOMMU driver, which devmgr starts from the copy of the driver's image it keeps for the boot
   ([boot-media.md](boot-media.md) § Bootstrap-Only Boot Copies).
-- **Withdrawal.** devmgr shares a wired line only among PCI functions; it carves the line of
-  any other record exclusive, as it carves the console UART's. Whatever reset a declaration
-  names, withdrawing the driver of a PCI function disables the function's wired interrupt
-  (§ Binding). A reset of none therefore cannot leave a shared line asserting for the other
-  drivers on it.
+- **Withdrawal.** devmgr shares a wired line only among PCI functions and acpid, which takes the
+  SCI and the lines of ACPI event devices; it carves the line of any other record exclusive, as
+  it carves the console UART's. Whatever reset a declaration names, withdrawing the driver of a
+  PCI function disables the function's wired interrupt (§ Binding). A reset of none therefore
+  cannot leave a shared line asserting for the others on it.
 - **Class.** Declaring a class decides which of that class's consumers talk to the driver; it
   grants no access, since the class's policy is configuration (§ Device Classes). Consumers
   treat a driver's data as untrusted. The `block` class also has the driver created inside

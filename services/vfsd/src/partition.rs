@@ -18,7 +18,11 @@
 //!
 //! A block driver is less trusted than vfsd, so every request to one goes
 //! through [`BlockCalls`], which bounds the wait and takes the reply whole
-//! ([`ipc::reply::take`]); reading one disk's GPT is one wait.
+//! ([`ipc::reply::take`]); reading one disk's GPT is one wait. The driver answers
+//! the registration of a region before devmgr has mapped it, and answers while a
+//! system sleep holds its device, so a disk that serves no read yet is told apart
+//! from one whose driver failed: it is kept aside and read by a later discovery
+//! ([`UnreadDisk`]).
 //!
 //! Block reads use [`BLK_READ_REGION`](ipc::blk_labels::BLK_READ_REGION): one
 //! scratch page, taken from memmgr for each disk ([`Scratch`]), is registered
@@ -33,10 +37,14 @@
 //! [`BLK_GET_GEOMETRY`](ipc::blk_labels::BLK_GET_GEOMETRY) before the header
 //! is read.
 
+use std::cell::Cell;
 use std::os::seraph::{ReservedRange, reserve_pages, unreserve_pages};
 use std::time::{Duration, Instant};
 
-use gpt::{DiskGpt, GptCopy, GptEntry, GptFault, PartitionList, read_gpt};
+use gpt::{
+    BlockRead, DiskGpt, GptCopy, GptEntry, GptFault, PartitionList, Patience, read_gpt_waiting,
+};
+use ipc::blk_region::{self, Mapped, Seen};
 use ipc::devmgr_labels::PciLocation;
 use ipc::{
     ClassCallError, IpcMessage, blk_labels, devmgr_errors, memmgr_errors, memmgr_labels, reply,
@@ -70,29 +78,43 @@ impl core::fmt::Display for BlockFault
     }
 }
 
-/// One wait on a block driver: the requests made through it together take at
-/// most [`blk_labels::BLK_ANSWER_TIMEOUT_MS`], so a driver that answers each
-/// one late gains no more time than one that answers none.
+/// The time a block driver has to answer the requests made through one: together
+/// they take at most [`blk_labels::BLK_ANSWER_TIMEOUT_MS`], so a driver that
+/// answers each one late gains no more time than one that answers none. The time
+/// between two requests is vfsd's own and is not counted.
 pub struct BlockCalls
 {
-    /// When the wait ends; `None`, a time the clock cannot name, reads as
-    /// passed.
-    deadline: Option<Instant>,
+    /// What is left of the time.
+    left: Cell<Duration>,
     /// The calling thread's registered IPC buffer page.
     ipc_buf: *mut u64,
 }
 
 impl BlockCalls
 {
-    /// A wait that starts now, on the thread whose registered IPC buffer page
-    /// is `ipc_buf`.
+    /// The whole time, on the thread whose registered IPC buffer page is
+    /// `ipc_buf`.
     pub fn new(ipc_buf: *mut u64) -> Self
     {
         let bound = Duration::from_millis(u64::from(blk_labels::BLK_ANSWER_TIMEOUT_MS));
+        Self::resume(ipc_buf, bound)
+    }
+
+    /// What an earlier wait on the driver left of its time
+    /// ([`BlockCalls::left`]), on the thread whose registered IPC buffer page is
+    /// `ipc_buf`.
+    fn resume(ipc_buf: *mut u64, left: Duration) -> Self
+    {
         Self {
-            deadline: Instant::now().checked_add(bound),
+            left: Cell::new(left),
             ipc_buf,
         }
+    }
+
+    /// What is left of the driver's time.
+    fn left(&self) -> Duration
+    {
+        self.left.get()
     }
 
     /// Send `msg` on `cap`, a cap on a block driver's endpoint, and return the
@@ -103,20 +125,20 @@ impl BlockCalls
     ///
     /// [`BlockFault`], with every capability of the reply deleted, for a
     /// refusal, a reply of another shape and a driver that does not answer
-    /// before the wait ends, whose late reply fails at the driver.
+    /// before its time is over, whose late reply fails at the driver.
     pub fn call<const WORDS: usize, const CAPS: usize>(
         &self,
         cap: u64,
         msg: &IpcMessage,
     ) -> Result<([u64; WORDS], [u64; CAPS]), BlockFault>
     {
-        let left = self.deadline.map_or(Duration::ZERO, |deadline| {
-            deadline.saturating_duration_since(Instant::now())
-        });
+        let left = self.left.get();
+        let start = Instant::now();
         // SAFETY: self.ipc_buf is the calling thread's registered IPC buffer
         // page (`Self::new`).
-        let answer = unsafe { ipc::ipc_call_within(cap, msg, self.ipc_buf, Some(left)) }
-            .map_err(BlockFault::Call)?;
+        let answer = unsafe { ipc::ipc_call_within(cap, msg, self.ipc_buf, Some(left)) };
+        self.left.set(left.saturating_sub(start.elapsed()));
+        let answer = answer.map_err(BlockFault::Call)?;
         reply::take(&answer, &blk_labels::REFUSALS).map_err(BlockFault::Reply)
     }
 }
@@ -285,15 +307,159 @@ pub fn probe(block_class: u64, ordinal: u64, ipc_buf: *mut u64) -> DiskState
     }
 }
 
-/// What disk discovery keeps between runs: devmgr's `block` class and the
-/// first ordinal not yet seen. vfsd holds one behind a lock, so one discovery
-/// runs at a time.
+/// How long a disk's driver is waited for, when the disk is found, to serve reads
+/// through the scratch page: to have it mapped, and to come out of a system sleep.
+/// It bounds the waits of one read of the disk together; after it the disk is set
+/// aside ([`UnreadDisk`]) and discovery goes on. A tuning value that bounds no
+/// capacity: far above what devmgr takes when its IOMMU driver answers, and what
+/// each discovery that finds a disk, or waits for one again at startup, takes at
+/// most for it.
+const REGION_WAIT: Duration = Duration::from_secs(5);
+
+/// How often a disk that stays unread is logged.
+const UNREAD_LOG_PERIOD: Duration = Duration::from_secs(60);
+
+/// How a discovery treats the disks an earlier one left unread.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Unread
+{
+    /// Look whether each can be read now, and leave the others: a runtime
+    /// discovery, whose caller does not wait for another disk.
+    Look,
+    /// Give each [`REGION_WAIT`] again: the startup, which has nothing to do
+    /// before the boot disk is read.
+    Wait,
+}
+
+/// A disk whose GPT is not read yet, since its driver waits for devmgr to map the
+/// scratch page, or a system sleep holds the disk. The page stays registered, so
+/// the disk takes no more of its driver than one region however long that lasts.
+struct UnreadDisk
+{
+    ordinal: u64,
+    blk_ep: u64,
+    location: Option<PciLocation>,
+    /// Room for its partitions.
+    list: PartitionList,
+    scratch: Scratch,
+    /// The region the scratch page is registered as, and its liveness cap.
+    region: u64,
+    liveness: u64,
+    block_size: usize,
+    blocks: u64,
+    /// What is left of its driver's time to answer ([`BlockCalls`]).
+    left: Duration,
+    /// When it was logged last.
+    logged: Option<Instant>,
+}
+
+/// What reading a disk came to.
+enum Read
+{
+    /// The disk to hold.
+    Held(Disk),
+    /// Its driver serves no read yet.
+    Unread(UnreadDisk),
+}
+
+impl UnreadDisk
+{
+    /// Read the disk's GPT once its driver serves reads into its scratch page,
+    /// waiting at most `patience` for that in all, and give the page back. The
+    /// driver is asked once even when `patience` is zero. A disk whose region was
+    /// refused, or whose driver is gone or answered too late, is logged and held
+    /// with no partitions.
+    fn read(mut self, patience: Duration, ipc_buf: *mut u64) -> Read
+    {
+        let ordinal = self.ordinal;
+        let calls = BlockCalls::resume(ipc_buf, self.left);
+        let start = Instant::now();
+        let mut patience = Patience::new(patience, || start.elapsed());
+        let msg = IpcMessage::new(blk_labels::BLK_REGION_STATE);
+        let wait = || {
+            let look = |ms: u64| match ms
+            {
+                // What is pending now, which takes no time.
+                0 => blk_region::look(self.liveness, 0),
+                _ => patience
+                    .look(ms)
+                    .map_or(Seen::TimeUp, |ms| blk_region::look(self.liveness, ms)),
+            };
+            let ask = || match calls.call::<0, 0>(self.region, &msg)
+            {
+                Ok(_) => Some(ipc::blk_errors::SUCCESS),
+                Err(BlockFault::Reply(reply::Fault::Refused(code))) => Some(code),
+                Err(BlockFault::Reply(reply::Fault::Malformed) | BlockFault::Call(_)) => None,
+            };
+            match blk_region::mapped(look, ask)
+            {
+                Mapped::Ready => Ok(()),
+                state @ (Mapped::Refused(_) | Mapped::Ended | Mapped::Gone | Mapped::Waiting) =>
+                {
+                    Err(state)
+                }
+            }
+        };
+        let scratch_va = self.scratch.range.va_start();
+        let read = read_gpt_waiting(
+            self.block_size,
+            self.blocks,
+            &mut self.list,
+            wait,
+            |lba, block| read_block_sector(&calls, self.region, lba, block, scratch_va),
+        );
+        let partitions = match read
+        {
+            Ok(read) => used_entries(ordinal, read),
+            Err(Mapped::Waiting) =>
+            {
+                self.left = calls.left();
+                if self
+                    .logged
+                    .is_none_or(|at| at.elapsed() >= UNREAD_LOG_PERIOD)
+                {
+                    std::os::seraph::log!(
+                        warn: "disk {ordinal}: not read yet: its driver waits for devmgr to map \
+                               a page for the device, or a system sleep holds the disk"
+                    );
+                    self.logged = Some(Instant::now());
+                }
+                return Read::Unread(self);
+            }
+            Err(state) =>
+            {
+                std::os::seraph::log!(
+                    warn: "disk {ordinal}: GPT parse failed: scratch region not mapped, {state:?}"
+                );
+                Vec::new()
+            }
+        };
+        unregister_scratch(ordinal, &calls, self.region, self.liveness);
+        self.scratch.give_back(ipc_buf);
+        Read::Held(Disk {
+            blk_ep: self.blk_ep,
+            partitions,
+            ordinal,
+            location: self.location,
+            removed: false,
+        })
+    }
+}
+
+/// What disk discovery keeps between runs: devmgr's `block` class, the
+/// first ordinal not yet seen, and the disks not read yet. vfsd holds one behind a
+/// lock, so one discovery runs at a time.
 pub struct Discovery
 {
     /// The `block` class SEND.
     block_class: u64,
     /// The first ordinal no run has seen served, or seen withdrawn.
     next_ordinal: u64,
+    /// The disks seen whose GPT is not read yet.
+    unread: Vec<UnreadDisk>,
+    /// The disks a run found that its caller could not hold
+    /// ([`Discovery::put_back`]).
+    unheld: Vec<Disk>,
     /// memmgr's service SEND, for each new disk's scratch page.
     memmgr_ep: u64,
     /// vfsd's address space, which a scratch page is mapped into.
@@ -309,13 +475,20 @@ impl Discovery
         Self {
             block_class,
             next_ordinal: 0,
+            unread: Vec::new(),
+            unheld: Vec::new(),
             memmgr_ep,
             self_aspace,
         }
     }
 
     /// Query devmgr for each block driver from the first ordinal not yet
-    /// seen and parse each new disk's GPT; the disks found, in ordinal order.
+    /// seen and parse each new disk's GPT; the disks found.
+    ///
+    /// The disks an earlier run left unread come first, treated as `unread`
+    /// says. A new disk whose driver still waits for devmgr after
+    /// [`REGION_WAIT`] is logged and left unread for the next run, and the ordinals
+    /// after it are queried all the same.
     ///
     /// Sends `QUERY_DEVICE` at instance ordinals `next_ordinal`, ... and stops
     /// at the first reply that is neither `SUCCESS` nor `WITHDRAWN` (devmgr's
@@ -331,9 +504,10 @@ impl Discovery
     /// allocation failure for the list or the scratch page stops the run with
     /// a log, keeping the disks found before it; the next run starts at the
     /// disk it dropped.
-    pub fn discover(&mut self, ipc_buf: *mut u64) -> Vec<Disk>
+    pub fn discover(&mut self, unread: Unread, ipc_buf: *mut u64) -> Vec<Disk>
     {
-        let mut disks = Vec::new();
+        let mut disks = core::mem::take(&mut self.unheld);
+        self.read_unread(unread, &mut disks, ipc_buf);
         loop
         {
             let ordinal = self.next_ordinal;
@@ -361,7 +535,7 @@ impl Discovery
                     // All the memory the disk takes, before it is read: a
                     // disk is held with its whole partition list or read
                     // again by the next run, never held with part of it.
-                    let list = if disks.try_reserve(1).is_ok()
+                    let list = if disks.try_reserve(1).is_ok() && self.unread.try_reserve(1).is_ok()
                     {
                         PartitionList::reserve()
                     }
@@ -382,7 +556,11 @@ impl Discovery
                         let _ = syscall::cap_delete(blk_ep);
                         break;
                     };
-                    disks.push(self.read_disk(ordinal, blk_ep, list, scratch, ipc_buf));
+                    match self.read_disk(ordinal, blk_ep, list, scratch, ipc_buf)
+                    {
+                        Read::Held(disk) => disks.push(disk),
+                        Read::Unread(disk) => self.unread.push(disk),
+                    }
                 }
             }
             let Some(next) = ordinal.checked_add(1)
@@ -405,17 +583,55 @@ impl Discovery
         disks
     }
 
-    /// Make the next run start at `ordinal` again, when it is below the
-    /// next unseen one: the caller could not keep the disks a run found from
-    /// `ordinal` on, and deleted their caps.
-    pub fn rewind(&mut self, ordinal: u64)
+    /// Try the disks left unread again, as `unread` says, moving each one read to
+    /// `disks`. With no memory for them there they stay for the next run.
+    fn read_unread(&mut self, unread: Unread, disks: &mut Vec<Disk>, ipc_buf: *mut u64)
     {
-        self.next_ordinal = self.next_ordinal.min(ordinal);
+        let patience = match unread
+        {
+            Unread::Look => Duration::ZERO,
+            Unread::Wait => REGION_WAIT,
+        };
+        if disks.try_reserve(self.unread.len()).is_err()
+        {
+            std::os::seraph::log!(warn: "no memory to hold {} unread disks", self.unread.len());
+            return;
+        }
+        // Each is taken from the front and, still unread, put at the back, whose
+        // room it had.
+        for _ in 0..self.unread.len()
+        {
+            match self.unread.remove(0).read(patience, ipc_buf)
+            {
+                Read::Held(disk) => disks.push(disk),
+                Read::Unread(disk) => self.unread.push(disk),
+            }
+        }
     }
 
-    /// The disk devmgr serves at `ordinal` through `blk_ep`, with where its
-    /// device sits and its GPT parsed into `list` through `scratch`, which is
-    /// given back.
+    /// Whether a disk not read yet may be the boot disk that the firmware
+    /// reported at `location` ([`gpt::is_candidate`]).
+    pub fn may_hold_boot_disk(&self, location: Option<&PciLocation>) -> bool
+    {
+        self.unread
+            .iter()
+            .any(|disk| gpt::is_candidate(location, disk.location.as_ref()))
+    }
+
+    /// Give back the disks a run found, which the caller could not hold; the next
+    /// run finds them again.
+    pub fn put_back(&mut self, disks: Vec<Disk>)
+    {
+        self.unheld = disks;
+    }
+
+    /// Find where the device of the disk devmgr serves at `ordinal` through
+    /// `blk_ep` sits, and read its GPT into `list` through `scratch`, which is
+    /// given back unless the disk stays unread. The page is registered as a
+    /// region on `blk_ep` for the GPT reads alone. A disk whose geometry
+    /// cannot be read, or whose driver refuses the registration, is logged and
+    /// held with no partitions, as is one whose driver did not answer in time:
+    /// its requests are one [`BlockCalls`] wait.
     fn read_disk(
         &self,
         ordinal: u64,
@@ -423,20 +639,11 @@ impl Discovery
         list: PartitionList,
         scratch: Scratch,
         ipc_buf: *mut u64,
-    ) -> Disk
+    ) -> Read
     {
         std::os::seraph::log!(debug: "disk {ordinal}: block device endpoint acquired");
         let location = locate_disk(self.block_class, ordinal, ipc_buf);
-        let partitions = parse_gpt(ordinal, blk_ep, list, &scratch, ipc_buf);
-        scratch.give_back(ipc_buf);
-        let disk = Disk {
-            blk_ep,
-            partitions,
-            ordinal,
-            location,
-            removed: false,
-        };
-        if let Some(at) = disk.location
+        if let Some(at) = location
         {
             std::os::seraph::log!(
                 "disk {ordinal}: at PCI {:04x}:{:02x}:{:02x}.{}",
@@ -446,7 +653,48 @@ impl Discovery
                 at.function
             );
         }
-        disk
+        let calls = BlockCalls::new(ipc_buf);
+        let geometry = query_geometry(ordinal, &calls, blk_ep);
+        if geometry.is_none()
+        {
+            std::os::seraph::log!(
+                warn: "disk {ordinal}: GPT parse failed: no supported block geometry"
+            );
+        }
+        let registered = geometry.and_then(|geometry| {
+            let caps = register_scratch(ordinal, &calls, blk_ep, scratch.cap);
+            if caps.is_none()
+            {
+                std::os::seraph::log!(warn: "disk {ordinal}: GPT parse failed: no scratch region");
+            }
+            Some((geometry, caps?))
+        });
+        let Some(((block_size, blocks), (region, liveness))) = registered
+        else
+        {
+            scratch.give_back(ipc_buf);
+            return Read::Held(Disk {
+                blk_ep,
+                partitions: Vec::new(),
+                ordinal,
+                location,
+                removed: false,
+            });
+        };
+        let disk = UnreadDisk {
+            ordinal,
+            blk_ep,
+            location,
+            list,
+            scratch,
+            region,
+            liveness,
+            block_size,
+            blocks,
+            left: calls.left(),
+            logged: None,
+        };
+        disk.read(REGION_WAIT, ipc_buf)
     }
 }
 
@@ -587,12 +835,13 @@ fn register_scratch(
 }
 
 /// Unregister the scratch page's region (`BLK_UNREGISTER_REGION` on its
-/// region cap `region`), which revokes `region` and `liveness`, and delete
-/// both: when the call fails, logged, the deletion of the liveness cap ends
+/// region cap `region`) and delete that cap and `liveness`: when the call
+/// fails, logged, the deletion of the liveness cap ends
 /// the region as the client's lease end does
-/// (services/drivers/virtio/blk/README.md § Label 6). What the driver answers
-/// decides nothing: the page goes back to memmgr either way
-/// ([`Scratch::give_back`]).
+/// (services/drivers/virtio/blk/README.md § Label 6). The driver answers before the
+/// device's access has ended, and vfsd does not wait for that end, nor does the
+/// answer decide anything: the page goes back to memmgr either way, which grants it
+/// to no one while the device may reach it ([`Scratch::give_back`]).
 fn unregister_scratch(ordinal: u64, calls: &BlockCalls, region: u64, liveness: u64)
 {
     let msg = IpcMessage::new(blk_labels::BLK_UNREGISTER_REGION);
@@ -608,23 +857,30 @@ fn unregister_scratch(ordinal: u64, calls: &BlockCalls, region: u64, liveness: u
 /// the scratch page through its region cap `region` (`BLK_READ_REGION`), and
 /// copy it from there into `buf`. The device may write the region at any time
 /// during the registration, so vfsd parses only this copy (single fetch,
-/// docs/storage.md § fs ↔ block IPC Contract).
+/// docs/storage.md § fs ↔ block IPC Contract). The driver answers
+/// `REGION_PENDING` while a system sleep holds the disk.
 fn read_block_sector(
     calls: &BlockCalls,
     region: u64,
     lba: u64,
     buf: &mut [u8],
     scratch_va: u64,
-) -> bool
+) -> BlockRead
 {
     let msg = IpcMessage::builder(blk_labels::BLK_READ_REGION)
         .word(0, lba)
         .word(1, 1)
         .word(2, SECTOR_OFFSET_IN_MEMORY)
         .build();
-    if !matches!(calls.call(region, &msg), Ok(([], [])))
+    match calls.call(region, &msg)
     {
-        return false;
+        Ok(([], [])) =>
+        {}
+        Err(BlockFault::Reply(reply::Fault::Refused(ipc::blk_errors::REGION_PENDING))) =>
+        {
+            return BlockRead::Pending;
+        }
+        Err(_) => return BlockRead::Failed,
     }
     // SAFETY: scratch_va is a single-page mapping that stands until the disk's
     // `Scratch` is given back, after this read, and the block, at
@@ -637,55 +893,19 @@ fn read_block_sector(
             buf.len(),
         )
     };
-    block.read(0, buf).is_ok()
+    match block.read(0, buf)
+    {
+        Ok(()) => BlockRead::Done,
+        Err(_) => BlockRead::Failed,
+    }
 }
 
-/// Read the GPT of disk `ordinal` (the ordinal only labels the log lines)
-/// and return every used partition entry, in on-disk order: the primary
-/// GPT's, or the backup's when the primary fails its checks
-/// ([`gpt::read_gpt`], UEFI 2.10 § 5.3.2). The list holds every used entry of
-/// the header's `num_parts` array, at most [`gpt::MAX_PARTITIONS`]: a copy
-/// whose array holds more is refused as a corrupt one is. `list` has room for
-/// them all, so the read runs out of no memory. A disk whose
-/// geometry cannot be read, or neither of whose GPT copies verifies, is
-/// logged and has no partitions, as is one whose driver did not answer in
-/// time: the whole read is one [`BlockCalls`] wait.
-///
-/// `scratch` is registered as a region on `blk_ep` for the GPT reads alone and
-/// unregistered after them; a disk whose driver refuses the registration is
-/// logged and has no partitions.
-fn parse_gpt(
-    ordinal: u64,
-    blk_ep: u64,
-    list: PartitionList,
-    scratch: &Scratch,
-    ipc_buf: *mut u64,
-) -> Vec<GptEntry>
-{
-    let calls = BlockCalls::new(ipc_buf);
-    let Some((block_size, blocks)) = query_geometry(ordinal, &calls, blk_ep)
-    else
-    {
-        std::os::seraph::log!(
-            warn: "disk {ordinal}: GPT parse failed: no supported block geometry"
-        );
-        return Vec::new();
-    };
-    let Some((region, liveness)) = register_scratch(ordinal, &calls, blk_ep, scratch.cap)
-    else
-    {
-        std::os::seraph::log!(warn: "disk {ordinal}: GPT parse failed: no scratch region");
-        return Vec::new();
-    };
-    let read = read_gpt(block_size, blocks, list, |lba, block| {
-        read_block_sector(&calls, region, lba, block, scratch.range.va_start())
-    });
-    unregister_scratch(ordinal, &calls, region, liveness);
-    used_entries(ordinal, read)
-}
-
-/// The used entries of what the GPT read of disk `ordinal` found, logged;
-/// none when neither copy verified.
+/// Every used partition entry of what the GPT read of disk `ordinal` found, in
+/// on-disk order, logged: the primary GPT's, or the backup's when the primary
+/// fails its checks ([`gpt::read_gpt`], UEFI 2.10 § 5.3.2); none, logged, when
+/// neither copy verified. The list holds every used entry of the header's
+/// `num_parts` array, at most [`gpt::MAX_PARTITIONS`]: a copy whose array holds
+/// more is refused as a corrupt one is.
 fn used_entries(ordinal: u64, read: Result<DiskGpt, [GptFault; 2]>) -> Vec<GptEntry>
 {
     let gpt = match read

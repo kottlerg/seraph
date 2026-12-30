@@ -15,6 +15,14 @@
 //! that deletes what a client sent it is not to pay for. A thread bound to the
 //! object it frees cannot free it at all, and gives it to the reaper too.
 //!
+//! An endpoint comes here with a reference, too, when a revoke, a move or a call
+//! ended more receives on it than it wakes threads for itself: the reaper wakes the
+//! others ([`wake_freed`](crate::ipc::endpoint::wake_freed)).
+//!
+//! A teardown whose own thread gave its CPU up in the middle of it is on another
+//! list ([`hosted`](super::hosted)), which the reaper serves a step at a time
+//! until that thread goes on with it.
+//!
 //! One queue, first in, first out: the objects handed over by one thread are
 //! torn down in the order it dropped them. It is linked through the objects
 //! ([`CascadeStack`]'s links), so a push allocates nothing and cannot fail,
@@ -31,21 +39,40 @@
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
 
-use super::object::{CascadeStack, KernelObjectHeader};
-use crate::sync::Spinlock;
+#[cfg(not(test))]
+use super::hosted::Rest;
+use super::object::{CascadeStack, KernelObjectHeader, LastRef, ObjectType};
+use crate::sync::BargingLock;
 
-/// The ends of the queue. Both are null when it is empty.
+/// The ends of the queue. Both are null when it is empty. The link of the last
+/// object names that object, so that a null link means that the object is on no
+/// queue.
 struct Ends
 {
     head: Option<NonNull<KernelObjectHeader>>,
     tail: Option<NonNull<KernelObjectHeader>>,
 }
 
+/// What became of an object given to the queue.
+#[must_use]
+enum Given
+{
+    /// It is the only one: the reaper may be waiting.
+    First,
+    /// It is behind others.
+    Queued,
+    /// The endpoint was queued already, with a reference of its own, and the
+    /// caller's is released: what the reaper does for the first does for both. The
+    /// teardown of the endpoint when that reference was its last, the reaper
+    /// having been quicker.
+    Refused(Option<LastRef>),
+}
+
 /// The objects handed to the reaper and not yet taken by it, oldest first.
 struct ReapQueue
 {
     /// A leaf lock: nothing is taken under it.
-    lock: Spinlock,
+    lock: BargingLock,
     ends: UnsafeCell<Ends>,
 }
 
@@ -58,7 +85,7 @@ impl ReapQueue
     const fn new() -> Self
     {
         Self {
-            lock: Spinlock::new(),
+            lock: BargingLock::new(),
             ends: UnsafeCell::new(Ends {
                 head: None,
                 tail: None,
@@ -69,41 +96,84 @@ impl ReapQueue
     /// Run `f` on the queue's ends under the lock.
     fn with<T>(&self, f: impl FnOnce(&mut Ends) -> T) -> T
     {
-        // SAFETY: paired with the unlock_raw below; the lock is a leaf, which
-        // no caller holds.
-        let saved = unsafe { self.lock.lock_raw() };
         // SAFETY: the lock is held, so this is the ends' only reference.
-        let out = f(unsafe { &mut *self.ends.get() });
-        // SAFETY: `saved` is this hold's.
-        unsafe { self.lock.unlock_raw(saved) };
-        out
+        self.lock.with(|| f(unsafe { &mut *self.ends.get() }))
     }
 
-    /// Append `obj`; returns whether the queue was empty.
+    /// Append the objects from `first` to `last`, linked to each other; returns
+    /// whether the queue was empty.
     ///
     /// # Safety
-    /// `obj` is a live object on no queue or cascade stack, which the caller
-    /// gives up, and which nothing frees before [`Self::take`] returns it. Its
-    /// link is the queue's alone until then
-    /// ([`CascadeStack::write_next`]).
-    unsafe fn push(&self, obj: NonNull<KernelObjectHeader>) -> bool
+    /// The lock is held. The objects are live, on no queue and on no other cascade
+    /// stack, and nothing frees them before [`Self::take`] returns them. Their
+    /// links are the queue's alone until then ([`CascadeStack::write_next`]).
+    unsafe fn append(
+        ends: &mut Ends,
+        first: NonNull<KernelObjectHeader>,
+        last: NonNull<KernelObjectHeader>,
+    ) -> bool
     {
-        self.with(|ends| {
-            // SAFETY: caller contract: the link is the queue's.
-            unsafe { CascadeStack::write_next(obj, None) };
-            let last = ends.tail.replace(obj);
-            if let Some(last) = last
+        // SAFETY: contract: the link is the queue's.
+        unsafe { CascadeStack::write_next(last, Some(last)) };
+        let before = ends.tail.replace(last);
+        if let Some(before) = before
+        {
+            // SAFETY: on the queue, so live, and its link is the queue's, whose
+            // lock is held.
+            unsafe { CascadeStack::write_next(before, Some(first)) };
+        }
+        else
+        {
+            ends.head = Some(first);
+        }
+        before.is_none()
+    }
+
+    /// Append `obj`, unless it is an endpoint that is queued.
+    ///
+    /// # Safety
+    /// As for [`Self::append`], but that `obj` can be an endpoint on this queue
+    /// when the caller gives up a reference on it.
+    unsafe fn push(&self, obj: NonNull<KernelObjectHeader>) -> Given
+    {
+        let given = self.with(|ends| {
+            // Only an endpoint can be referenced, and so be here twice.
+            // SAFETY: live (contract); its type is never written.
+            if unsafe { obj.as_ref() }.obj_type == ObjectType::Endpoint
+                // SAFETY: as above; the lock, which every writer of the link of an
+                // endpoint that is referenced holds, is held.
+                && unsafe { CascadeStack::read_next(obj) }.is_some()
             {
-                // SAFETY: `last` is on the queue, so live, and its link is the
-                // queue's, whose lock is held.
-                unsafe { CascadeStack::write_next(last, Some(obj)) };
+                return None;
             }
-            else
-            {
-                ends.head = Some(obj);
-            }
-            last.is_none()
-        })
+            // SAFETY: the lock is held; on no queue (above).
+            Some(unsafe { Self::append(ends, obj, obj) })
+        });
+        match given
+        {
+            Some(true) => Given::First,
+            Some(false) => Given::Queued,
+            // SAFETY: a queued endpoint is referenced, and the caller gives up its
+            // reference (contract).
+            None => Given::Refused(unsafe { LastRef::release(obj) }),
+        }
+    }
+
+    /// Append the objects of `stack`, from its top; returns whether the queue was
+    /// empty and is not now.
+    ///
+    /// # Safety
+    /// As for [`Self::append`], of each.
+    unsafe fn push_all(&self, stack: CascadeStack) -> bool
+    {
+        let Some((top, bottom)) = stack.into_ends()
+        else
+        {
+            return false;
+        };
+        // SAFETY: the lock is held; the stack is given up, whose objects are linked
+        // from `top` to `bottom`.
+        self.with(|ends| unsafe { Self::append(ends, top, bottom) })
     }
 
     /// Remove and return the oldest object, its link cleared.
@@ -113,7 +183,7 @@ impl ReapQueue
             let first = ends.head?;
             // SAFETY: `first` is on the queue, so live, and its link is the
             // queue's, whose lock is held.
-            ends.head = unsafe { CascadeStack::read_next(first) };
+            ends.head = unsafe { CascadeStack::read_next(first) }.filter(|&next| next != first);
             if ends.head.is_none()
             {
                 ends.tail = None;
@@ -146,28 +216,60 @@ static BELL: Bell = Bell(UnsafeCell::new(
 /// Give `obj` to the reaper, and wake it when it had nothing to do.
 ///
 /// `obj` is an object at refcount 0, whose teardown the caller owns, or an
-/// endpoint with no receiver left whose reference the caller gives up with it
-/// ([`end_receives`](crate::ipc::endpoint::end_receives)). Before the reaper
-/// first runs the object waits on the queue.
+/// endpoint whose reference the caller gives up with it: one with no receiver
+/// left ([`end_receives`](crate::ipc::endpoint::end_receives)), or one that owes
+/// ended receivers their wakes. Such an endpoint can be queued already, for
+/// another's reference, which then stands for both. Before the reaper first runs
+/// the object waits on the queue.
 ///
 /// # Safety
 /// The caller gives up `obj`, whose link fields nobody else uses: it is on no
-/// queue and on no [`CascadeStack`], and, for an object whose link is in its
-/// header, nobody reads its count. The reaper dereferences it at any time from
-/// here on. No lock is held, and the caller runs in kernel context with
-/// interrupts disabled or preemption disabled, or is the idle thread.
+/// [`CascadeStack`] and, but for a referenced endpoint, on no queue, and, for an
+/// object whose link is in its header, nobody reads its count. The reaper
+/// dereferences it at any time from here on. No lock is held, and the caller runs
+/// in kernel context with interrupts disabled or preemption disabled, or is the
+/// idle thread.
 #[cfg(not(test))]
 pub unsafe fn hand_over(obj: NonNull<KernelObjectHeader>)
 {
     // SAFETY: caller contract.
-    if !unsafe { QUEUE.push(obj) }
+    match unsafe { QUEUE.push(obj) }
     {
+        Given::First =>
+        {
+            // SAFETY: caller contract.
+            unsafe { ring() };
+        }
         // The queue was not empty, so whoever made it so rang, and the reaper
         // takes every object before it waits again.
-        return;
+        Given::Queued | Given::Refused(None) =>
+        {}
+        Given::Refused(Some(last)) =>
+        {
+            // SAFETY: caller contract.
+            unsafe { last.teardown() };
+        }
     }
+}
+
+/// Give the reaper what is left of a teardown, in the order in which it would
+/// have gone on: the object it stands at, which the reaper begins again, then
+/// those left unreferenced.
+///
+/// # Safety
+/// As for [`hand_over`], of each object.
+#[cfg(not(test))]
+pub(super) unsafe fn hand_over_rest(rest: Rest)
+{
     // SAFETY: caller contract.
-    unsafe { ring() };
+    unsafe { hand_over(rest.place.object().0.cast()) };
+    // SAFETY: caller contract.
+    if unsafe { QUEUE.push_all(rest.stack) }
+    {
+        // The reaper took the first meanwhile and may have finished it.
+        // SAFETY: caller contract.
+        unsafe { ring() };
+    }
 }
 
 /// Wake the reaper, which may have had nothing to do: its queue, the list of the
@@ -220,7 +322,7 @@ pub unsafe fn run(tcb: *mut crate::sched::thread::ThreadControlBlock) -> !
             };
             // SAFETY: the reaper's thread, no lock held; `obj` came from the
             // queue.
-            unsafe { super::object::reap(obj, between_steps) };
+            unsafe { super::object::teardown::in_place(obj, between_steps) };
             between_steps();
         }
         // SAFETY: the reaper's thread, no lock held.
@@ -346,8 +448,13 @@ mod tests
             for (i, &raw) in objects.iter().enumerate()
             {
                 // SAFETY: a live model, on no queue.
-                let was_empty = unsafe { queue.push(model_header(raw)) };
-                assert_eq!(was_empty, i == 0, "push {i} of round {round}");
+                let given = unsafe { queue.push(model_header(raw)) };
+                match given
+                {
+                    Given::First => assert_eq!(i, 0, "round {round}"),
+                    Given::Queued => assert_ne!(i, 0, "round {round}"),
+                    Given::Refused(_) => panic!("object {i} of round {round} is refused"),
+                }
             }
             for (i, &raw) in objects.iter().enumerate()
             {
@@ -366,5 +473,104 @@ mod tests
             assert_eq!(queue.take(), None);
         }
         free_models(objects);
+    }
+
+    // Guards: an endpoint handed over twice, whose second link cuts off the
+    // objects behind it or closes the queue into a ring; a reference that came
+    // with the second and is lost, or released twice; and one that is the last,
+    // whose endpoint nobody frees.
+    #[test]
+    fn an_endpoint_that_is_queued_is_not_queued_again()
+    {
+        let types = [ObjectType::Endpoint, ObjectType::Thread];
+        let count = |header: NonNull<KernelObjectHeader>| {
+            // SAFETY: a live model; only its count is read.
+            unsafe { (*header.as_ptr()).ref_count.load(Ordering::Relaxed) }
+        };
+        // The endpoint alone on the queue, so its link names itself, and with one
+        // behind it.
+        for behind in [false, true]
+        {
+            let objects = alloc_models(&types, &[3, 0]);
+            let (endpoint, thread) = (model_header(objects[0]), model_header(objects[1]));
+            let queue = ReapQueue::new();
+            // SAFETY: live models, on no queue.
+            assert!(matches!(unsafe { queue.push(endpoint) }, Given::First));
+            if behind
+            {
+                // SAFETY: as above.
+                assert!(matches!(unsafe { queue.push(thread) }, Given::Queued));
+            }
+            // SAFETY: a reference of this test's is given up with it.
+            let again = unsafe { queue.push(endpoint) };
+            assert!(matches!(again, Given::Refused(None)), "others are left");
+            assert_eq!(count(endpoint), 2, "the second reference is released");
+            assert_eq!(queue.take(), Some(endpoint));
+            assert_eq!(queue.take(), behind.then_some(thread));
+            assert_eq!(queue.take(), None);
+
+            // Taken, it can be queued again.
+            // SAFETY: on no queue again.
+            assert!(matches!(unsafe { queue.push(endpoint) }, Given::First));
+            // The reaper, played here, releases the queued reference before the
+            // second is released.
+            // SAFETY: a reference of this test's.
+            assert!(unsafe { LastRef::release(endpoint) }.is_none());
+            // SAFETY: as above.
+            let last = unsafe { queue.push(endpoint) };
+            assert!(matches!(last, Given::Refused(Some(_))), "it is the last");
+            assert_eq!(queue.take(), Some(endpoint));
+            free_models(objects);
+        }
+    }
+
+    // Guards: a teardown given up with several objects unreferenced, of which the
+    // queue loses some, takes them in another order, or keeps the last one's link
+    // open, so that the next object handed over is lost.
+    #[test]
+    fn the_objects_of_a_stack_are_queued_from_its_top()
+    {
+        let types = [
+            ObjectType::Notification,
+            ObjectType::Endpoint,
+            ObjectType::Memory,
+            ObjectType::Thread,
+            ObjectType::EventQueue,
+        ];
+        for stacked in 0..=3
+        {
+            let objects = alloc_models(&types, &[0; 5]);
+            let header = |i: usize| model_header(objects[i]);
+            for first in [false, true]
+            {
+                let queue = ReapQueue::new();
+                let mut stack = CascadeStack::new();
+                // A stack that was empty once before.
+                // SAFETY: a live model that nothing else uses.
+                unsafe { stack.push(header(4)) };
+                assert_eq!(stack.pop(), Some(header(4)));
+                for i in 0..stacked
+                {
+                    // SAFETY: as above.
+                    unsafe { stack.push(header(i)) };
+                }
+                if first
+                {
+                    // SAFETY: as above.
+                    let _ = unsafe { queue.push(header(3)) };
+                }
+                // SAFETY: the stack's objects are given up with it.
+                let rings = unsafe { queue.push_all(stack) };
+                assert_eq!(rings, stacked != 0 && !first);
+                // SAFETY: as above.
+                let _ = unsafe { queue.push(header(4)) };
+                let taken: Vec<_> = core::iter::from_fn(|| queue.take()).collect();
+                let mut expected: Vec<_> = first.then(|| header(3)).into_iter().collect();
+                expected.extend((0..stacked).rev().map(header));
+                expected.push(header(4));
+                assert_eq!(taken, expected, "{stacked} on the stack");
+            }
+            free_models(objects);
+        }
     }
 }

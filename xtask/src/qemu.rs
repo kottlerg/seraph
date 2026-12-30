@@ -421,6 +421,15 @@ const HOTPLUG_DISK_PORT_DEVICE: &str =
 /// firmware's `_OSC` grants the operating system native hotplug control.
 const X86_NATIVE_HOTPLUG_GLOBAL: &str = "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off";
 
+/// The q35 property that leaves `\_S3_` out of the firmware tables. Every
+/// `x86_64` launch passes it, and one whose guest can sleep passes
+/// [`X86_S3_OFFERED`] after it (`crate::sleep_launch`): QEMU applies the later of
+/// two values.
+const X86_S3_ABSENT: &str = "ICH9-LPC.disable_s3=1";
+
+/// The value of [`X86_S3_ABSENT`]'s property that has the tables offer S3.
+pub const X86_S3_OFFERED: &str = "ICH9-LPC.disable_s3=0";
+
 /// The interface of the TPM a launch attaches ([`build_qemu_argv_with_tpm`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TpmInterface
@@ -1720,6 +1729,7 @@ fn extend_x86(
     args.extend(idle_wait_args.iter().map(|&a| a.into()));
     let irqchip = X86Irqchip::of(spec.iommu, spec.interrupt_remapping, accel);
     args.extend(["-machine".into(), irqchip.machine().into()]);
+    args.extend(["-global".into(), X86_S3_ABSENT.into()]);
     if spec.smm
     {
         args.extend(smm_args());
@@ -2331,20 +2341,32 @@ pub(crate) mod tests
         assert!(cpu_arg(&argv).ends_with(",sv57=on"));
     }
 
-    // Defect caught: a launch that cannot sleep given what one that can adds
-    // (`crate::sleep_launch`), so an ordinary boot's machine changes.
+    // Defect caught: an ordinary launch whose guest can sleep: one with what
+    // `crate::sleep_launch` adds, or an `x86_64` one that leaves S3 to QEMU's
+    // default, which offers it.
     #[test]
-    fn argv_names_no_sleep_option_on_an_ordinary_launch()
+    fn an_ordinary_launch_offers_no_sleep()
     {
         for arch in [Arch::X86_64, Arch::Riscv64]
         {
             let mut spec = riscv_spec(4, 512);
             spec.arch = arch;
             let argv = build_qemu_argv(&spec).unwrap();
-            for option in ["-global", "-dtb", "-qmp"]
+            for option in ["-dtb", "-qmp"]
             {
                 assert!(!argv.iter().any(|a| a == option), "{arch:?}: {option}");
             }
+            let globals: Vec<_> = argv
+                .windows(2)
+                .filter(|w| w[0] == "-global")
+                .map(|w| w[1].as_str())
+                .collect();
+            let expected: &[&str] = match arch
+            {
+                Arch::X86_64 => &["ICH9-LPC.disable_s3=1"],
+                Arch::Riscv64 => &[],
+            };
+            assert_eq!(globals, expected, "{arch:?}");
             assert!(!argv.iter().any(|a| a.contains("dumpdtb")), "{arch:?}");
         }
     }

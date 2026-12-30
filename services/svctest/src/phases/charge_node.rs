@@ -16,14 +16,16 @@
 //! released while a grant is charged to it keeps the charge, inside its
 //! owner's subtree, until the holder releases it, the holder being signalled.
 //! It then checks the two deaths with a child each: a `charge-holder`
-//! ([`charge_holder_main`]) that takes a grant charged to the phase's node
-//! and exits holding it, whose death returns the charge; and a child created
+//! ([`charge_holder_main`]) that takes a grant charged to the phase's node,
+//! lends the phase a copy of it, from which the phase derives many more, and
+//! exits holding it, whose death ends every copy and returns the charge; and a
+//! child created
 //! with `CREATE_NODE_HANDLE`, never started, whose own node the phase charges
 //! a grant to, whose destroy signals the phase and leaves the charge on the
 //! node until the phase releases it.
 
 use std::os::seraph::startup_info;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
 
@@ -33,6 +35,8 @@ use crate::phases::memmgr::refuses_by_table;
 use crate::phases::node_handle::{
     call, expect, handle_copy, handle_of, node_usage, notification, release_refused,
 };
+use crate::phases::progress::Progress;
+use crate::phases::unmount::{assert_copies_end, derive_many};
 use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
@@ -64,15 +68,19 @@ const DONATED_MAX: u64 = 16;
 const FIRST_PAGES: u32 = 4;
 /// Pages of each other charged grant.
 const GRANT_PAGES: u32 = 2;
+/// Copies the phase derives from the one the holder lends it: memmgr's revoke
+/// of them takes at least 16 calls, of at most 256 capabilities each
+/// (core/kernel/docs/syscalls.md § `SYS_CAP_REVOKE`), and a `PROCESS_DIED`
+/// call makes one that does not end the revoke, so the teardown goes on with it
+/// over as many.
+const LENT_COPIES: usize = 4096;
+/// Capability slots svctest funds past the copies, for its own allocations.
+const CSPACE_MARGIN: u64 = 64;
 /// The bits the phase registers for the donation-end event.
 const DONATION_END_BIT: u64 = 1 << 6;
 /// How long the phase waits for an event or for the holder's call. A test
 /// wait bound.
 const EVENT_WAIT: Duration = Duration::from_secs(60);
-/// How long the phase waits for a charge to leave a node after its holder's
-/// or owner's death, rechecking memmgr's deferred list before each read. A
-/// test wait bound.
-const SETTLE_WAIT: Duration = Duration::from_secs(10);
 /// The badge of the holder's creator endpoint.
 const HOLDER_BADGE: u64 = 0xC4A5;
 /// `max` word of a node with no max.
@@ -84,19 +92,19 @@ const HOLDER_NO_ENDPOINT: i32 = 2;
 const HOLDER_NO_HANDLE: i32 = 3;
 /// Exit code: the grant charged through the handle was refused.
 const HOLDER_REFUSED: i32 = 4;
-/// Exit code: the holder's second call to the phase failed.
+/// Exit code: the holder's copy for the phase, or its second call to it, failed.
 const HOLDER_REPORT_FAILED: i32 = 5;
 
 /// Grants charged to donated nodes end to end.
-fn charge_node_phase(_: &Caps)
+fn charge_node_phase(caps: &Caps)
 {
     let (sig, notify) = notification();
     register_donation_end(notify);
     let top = sub_node(startup_info().memmgr_endpoint, NO_MAX, "CREATE_SUB_NODE");
     charged_on_one_node(top, sig);
     released_keeps_the_charge(top, sig);
-    holder_death(top);
-    owner_death(top, sig);
+    holder_death(top, caps.logd_query);
+    owner_death(top, sig, caps.logd_query);
     release_refused(top, "the phase's sub-node");
     let _ = syscall::cap_delete(sig);
 }
@@ -220,24 +228,34 @@ fn await_donation_end(sig: u64, what: &str)
     );
 }
 
-/// Whether the subtree of the node of `handle` reads `pages` within
-/// [`SETTLE_WAIT`], each read after a recheck of memmgr's deferred list,
-/// on which a dead process's runs the kernel still held wait.
-fn settles_to(handle: u64, pages: u64, what: &str) -> bool
+/// Wait until the subtree of the node of `handle` reads `pages`, each read
+/// after a recheck of memmgr's deferred list, on which a dead process's runs
+/// the kernel still held wait: procmgr's teardown of the process, which takes
+/// as long as the host makes it. A charge that moves is a step of it, as a new
+/// entry of logd's history is, read through `query` ([`Progress`]); once none
+/// comes, panic with `left`.
+fn await_charge(query: u64, handle: u64, pages: u64, what: &str, left: &str)
 {
-    let start = Instant::now();
+    let mut progress = Progress::new(query);
+    let mut seen = None;
     loop
     {
         crate::phases::memmgr::recheck_deferred();
-        if node_usage(handle, what).2 == pages
+        let charged = node_usage(handle, what).2;
+        if charged == pages
         {
-            return true;
+            return;
         }
-        if start.elapsed() >= SETTLE_WAIT
+        if seen.replace(charged) != Some(charged)
         {
-            return false;
+            progress.step();
         }
-        std::thread::yield_now();
+        progress.look();
+        if let Some(why) = progress.ended()
+        {
+            panic!("{left}: {charged} pages, not {pages}: {why}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -391,10 +409,11 @@ fn released_keeps_the_charge(top: u64, sig: u64)
 }
 
 /// A `charge-holder` child takes a grant charged to a sub-node of `top`
-/// through the charge-only handle the phase hands it, reports, and exits
-/// holding it: the charge is on the node while the child lives and returns
-/// with the child's death.
-fn holder_death(top: u64)
+/// through the charge-only handle the phase hands it, reports it with a copy
+/// lent to the phase, and exits holding it: the charge is on the node while the
+/// child lives, and the child's death ends every one of the [`LENT_COPIES`]
+/// the phase derived from its copy and returns the charge.
+fn holder_death(top: u64, query: u64)
 {
     let what = "the charge-holder child";
     let node = sub_node(top, DONATED_MAX, "NODE_CREATE of the holder's node");
@@ -428,13 +447,27 @@ fn holder_death(top: u64)
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
     unsafe { ipc::ipc_reply(&handed, ipc_buf) }.expect("handing the holder its handle");
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
-    unsafe { ipc::ipc_recv_timeout(endpoint, ipc_buf, ms) }
+    let report = unsafe { ipc::ipc_recv_timeout(endpoint, ipc_buf, ms) }
         .unwrap_or_else(|e| panic!("{what} never reported its grant ({e})"));
+    let &[lent] = report.caps()
+    else
+    {
+        panic!("{what} reported {} caps, not one", report.caps().len())
+    };
     assert_eq!(
         node_usage(node, "NODE_QUERY_USAGE of the holder's node"),
         (u64::from(GRANT_PAGES), DONATED_MAX, u64::from(GRANT_PAGES)),
         "the holder's grant is not charged to the phase's node"
     );
+    assert!(
+        std::os::seraph::fund_cspace_slot_budget(
+            startup_info().self_cspace,
+            CSPACE_MARGIN.saturating_add(LENT_COPIES as u64)
+        ),
+        "funding svctest's CSpace for the copies of {what}'s grant"
+    );
+    let mut copies = derive_many(lent, syscall::RIGHTS_MEM_MAP, LENT_COPIES, what);
+    copies.push(lent);
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
     unsafe { ipc::ipc_reply(&IpcMessage::new(memmgr_errors::SUCCESS), ipc_buf) }
         .expect("answering the holder's report");
@@ -445,11 +478,15 @@ fn holder_death(top: u64)
         reason, 0,
         "{what} exit reason {reason:#x}: {HOLDER_NO_ENDPOINT}=no creator endpoint, \
          {HOLDER_NO_HANDLE}=no handle in the reply, {HOLDER_REFUSED}=the charged grant refused, \
-         {HOLDER_REPORT_FAILED}=the report failed, a fault reason=the child was killed"
+         {HOLDER_REPORT_FAILED}=the copy or the report failed, a fault reason=the child was killed"
     );
-    assert!(
-        settles_to(node, 0, "NODE_QUERY_USAGE of the dead holder's node"),
-        "the dead holder's grant is still charged to the phase's node"
+    assert_copies_end(&copies, what);
+    await_charge(
+        query,
+        node,
+        0,
+        "NODE_QUERY_USAGE of the dead holder's node",
+        "the dead holder's grant is still charged to the phase's node",
     );
     let _ = syscall::cap_delete(endpoint);
     release_refused(node, "the holder's node");
@@ -460,7 +497,7 @@ fn holder_death(top: u64)
 /// charge-only handle, destroys the child, and is signalled on `sig`; the
 /// charge stays on the node, inside `top`'s subtree, until the phase
 /// releases the grant.
-fn owner_death(top: u64, sig: u64)
+fn owner_death(top: u64, sig: u64, query: u64)
 {
     let what = "the charge-owner child";
     let parent = sub_node(top, NO_MAX, "NODE_CREATE of the owner's parent");
@@ -509,9 +546,12 @@ fn owner_death(top: u64, sig: u64)
         memmgr_errors::INVALID_ARGUMENT,
         "NODE_QUERY_USAGE over the dead owner's charge-only handle",
     );
-    assert!(
-        settles_to(parent, pages, "NODE_QUERY_USAGE of the dead owner's parent"),
-        "the charge on the dead owner's node did not stay, alone, in its parent's subtree"
+    await_charge(
+        query,
+        parent,
+        pages,
+        "NODE_QUERY_USAGE of the dead owner's parent",
+        "the charge on the dead owner's node did not stay, alone, in its parent's subtree",
     );
     crate::phases::memmgr::release_grant(grant, id);
     assert_eq!(
@@ -528,7 +568,8 @@ fn owner_death(top: u64, sig: u64)
 
 /// Child role: ask the phase on the creator endpoint for a charge-only
 /// handle, take a grant of [`GRANT_PAGES`] charged through it, report it to
-/// the phase, and exit 0 holding the grant; else exit with the step's code.
+/// the phase with a copy lent to it, and exit 0 holding the grant; else exit
+/// with the step's code.
 fn charge_holder_main() -> !
 {
     use std::process::exit;
@@ -549,12 +590,19 @@ fn charge_holder_main() -> !
         },
         Err(_) => exit(HOLDER_NO_HANDLE),
     };
-    if request_charged(handle, GRANT_PAGES).is_err()
+    let Ok((grant, _)) = request_charged(handle, GRANT_PAGES)
+    else
     {
         exit(HOLDER_REFUSED);
-    }
+    };
+    let Ok(lent) = syscall::cap_derive(grant, syscall::RIGHTS_MEM_MAP)
+    else
+    {
+        exit(HOLDER_REPORT_FAILED);
+    };
+    let report = IpcMessage::builder(2).cap(lent).build();
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
-    if unsafe { ipc::ipc_call(creator, &IpcMessage::new(2), ipc_buf) }.is_err()
+    if unsafe { ipc::ipc_call(creator, &report, ipc_buf) }.is_err()
     {
         exit(HOLDER_REPORT_FAILED);
     }

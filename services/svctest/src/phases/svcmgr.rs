@@ -21,6 +21,7 @@ use ipc::{stop_labels, stopsrc_labels, svcmgr_labels};
 use svctest_fixtures::Fixture;
 
 use super::fixtures;
+use super::progress::Progress;
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
 use crate::runner::Phase;
@@ -72,10 +73,6 @@ pub fn phases() -> &'static [Phase]
     ]
 }
 
-/// How long a phase waits for a fixture's provided name to be published, in
-/// milliseconds: svcmgr may launch the fixture after svctest.
-const FIXTURE_PUBLISH_WAIT_MS: u64 = 10_000;
-
 /// End to end: a terminal fault of a thread other than the main thread of a
 /// supervised service reaches svcmgr, which restarts the service under its
 /// `restart = on-failure` policy. The `crasher` fixture's `worker-fault`
@@ -85,9 +82,9 @@ const FIXTURE_PUBLISH_WAIT_MS: u64 = 10_000;
 /// through the same SEND. procmgr's stop of the old instance ends its main
 /// thread with no death post, so only svcmgr's address-space observer sees the
 /// death; the second read is queued on the provided endpoint until the
-/// restarted instance answers it with a new nonce, within
-/// [`RESTART_WAIT_MS`]. Were the death not routed, no instance would receive
-/// again and that call would expire.
+/// restarted instance answers it with a new nonce, before
+/// [`Progress`]'s deadline. Were the death not routed, no instance would
+/// receive again and that call would expire.
 ///
 /// Before the fault the phase leaves svcmgr a wake whose request is gone
 /// ([`lapse_request`]), so the restart also shows that svcmgr went back to its
@@ -101,7 +98,7 @@ const FIXTURE_PUBLISH_WAIT_MS: u64 = 10_000;
 ///
 /// The phase runs when the staged fixture set declares the fixture
 /// ([`super::fixtures`]) and is skipped otherwise; once staged, the name must
-/// be published within [`FIXTURE_PUBLISH_WAIT_MS`].
+/// be published ([`provided_endpoint`]).
 fn svcmgr_worker_fault_restart_phase(caps: &Caps)
 {
     use ipc::restart_probe_labels as probe;
@@ -123,8 +120,11 @@ fn svcmgr_worker_fault_restart_phase(caps: &Caps)
     fault_worker(fixture, phase);
     let read = ipc::IpcMessage::new(probe::PROBE_INSTANCE);
     // SAFETY: as above.
-    let reply = unsafe { ipc::ipc_call_timeout(fixture, &read, ipc_buf, RESTART_WAIT_MS) }
-        .unwrap_or_else(|e| panic!("{phase}: no instance answered after the worker fault: {e}"));
+    let reply =
+        unsafe { ipc::ipc_call_timeout(fixture, &read, ipc_buf, Progress::start().left_ms()) }
+            .unwrap_or_else(|e| {
+                panic!("{phase}: no instance answered after the worker fault: {e}")
+            });
     assert_eq!(
         reply.label,
         probe::SUCCESS,
@@ -139,10 +139,6 @@ fn svcmgr_worker_fault_restart_phase(caps: &Caps)
     assert_instance_recorded(WORKER_INSTANCE, after, phase);
     let _ = syscall::cap_delete(fixture);
 }
-
-/// How long the worker-fault fixture's restarted instance may take to answer.
-/// A test wait bound.
-const RESTART_WAIT_MS: u32 = 30_000;
 
 /// svcmgr's scheduling level, the lowest strict-priority one, and the top of
 /// svctest's band (`svctest.svc`'s `sched_max`).
@@ -487,33 +483,28 @@ pub(super) fn worker_fixture(phase: &str) -> u64
 }
 
 /// A SEND on the endpoint a fixture provides under `name`, resolved through
-/// `QUERY_ENDPOINT` once it is published, within
-/// [`FIXTURE_PUBLISH_WAIT_MS`]. The endpoint outlives each instance, so
-/// the SEND reaches every restart.
+/// `QUERY_ENDPOINT` once it is published: svcmgr may launch the fixture after
+/// svctest. The endpoint outlives each instance, so the SEND reaches every
+/// restart.
 pub(super) fn provided_endpoint(name: &[u8], phase: &str) -> u64
 {
     let (registry_cap, ipc_buf) = registry_cap_and_buf(phase);
     let label = ipc::svcmgr_labels::QUERY_ENDPOINT | ((name.len() as u64) << 16);
-    let mut waited_ms = 0;
-    let fixture = loop
-    {
+    let mut last = 0;
+    let published = Progress::start().until(Duration::from_millis(50), |_| {
         let msg = ipc::IpcMessage::builder(label).bytes(0, name).build();
         // SAFETY: ipc_buf is the registered IPC buffer.
         let reply = unsafe { ipc::ipc_call(registry_cap, &msg, ipc_buf) }
             .expect("svcmgr QUERY_ENDPOINT ipc_call must return a reply");
-        if reply.label == ipc::svcmgr_errors::SUCCESS
-        {
-            break reply.caps().first().copied().unwrap_or(0);
-        }
-        assert!(
-            waited_ms < FIXTURE_PUBLISH_WAIT_MS,
-            "{phase}: {} not published within {FIXTURE_PUBLISH_WAIT_MS} ms, last reply {:#x}",
-            String::from_utf8_lossy(name),
-            reply.label
-        );
-        let _ = syscall::thread_sleep(50);
-        waited_ms = waited_ms.saturating_add(50);
-    };
+        last = reply.label;
+        (last == ipc::svcmgr_errors::SUCCESS).then(|| reply.caps().first().copied().unwrap_or(0))
+    });
+    let fixture = published.unwrap_or_else(|why| {
+        panic!(
+            "{phase}: {} not published, last reply {last:#x}: {why}",
+            String::from_utf8_lossy(name)
+        )
+    });
     assert_ne!(fixture, 0, "{phase}: QUERY_ENDPOINT returned no cap");
     fixture
 }
@@ -537,8 +528,8 @@ pub(super) fn probe_nonce(fixture: u64, phase: &str, what: &str) -> u64
     reply.word(0)
 }
 
-/// [`probe_nonce`], for the instance that follows a stopped one, within
-/// [`RESTART_WAIT_MS`]. A stop is answered before procmgr tears the process
+/// [`probe_nonce`], for the instance that follows a stopped one, before
+/// [`Progress::deadline`]. A stop is answered before procmgr tears the process
 /// down, and until then a call can be taken by a receive the stopped instance
 /// was parked in; the teardown ends such a call with `Interrupted`, and it is
 /// made again.
@@ -547,15 +538,11 @@ fn probe_restarted(fixture: u64, phase: &str, what: &str) -> u64
     use ipc::restart_probe_labels as probe;
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let msg = ipc::IpcMessage::new(probe::PROBE_INSTANCE);
-    let begun = std::time::Instant::now();
+    let progress = Progress::start();
     loop
     {
-        let spent = u32::try_from(begun.elapsed().as_millis()).unwrap_or(u32::MAX);
-        let left = RESTART_WAIT_MS.saturating_sub(spent);
-        assert!(
-            left > 0,
-            "{phase}: {what}: no instance answered within {RESTART_WAIT_MS} ms"
-        );
+        let left = progress.left_ms();
+        assert!(left > 0, "{phase}: {what}: no instance answered");
         // SAFETY: ipc_buf is the registered IPC buffer.
         match unsafe { ipc::ipc_call_timeout(fixture, &msg, ipc_buf, left) }
         {
@@ -618,11 +605,6 @@ const STOPSRC_PATH: &[u8] = b"/system/tests/fixtures/service-modes";
 /// The pages of the job [`check_source_contained`] has `stopsrc` start: one,
 /// since only its process is looked for.
 const CONTAIN_JOB_PAGES: u64 = 1;
-
-/// How long [`check_source_contained`] waits, once `stopsrc`'s next instance
-/// answers, for procmgr to stop listing the job of the instance that exited.
-/// A test wait bound.
-const CONTAIN_WAIT_MS: u64 = 2000;
 
 /// Call `label` with `data[0] = word` through `cap`, delete any cap the reply
 /// carries, and return the reply label; `what` names the call in a failure.
@@ -852,9 +834,9 @@ fn check_stop_sources(stop_cap: u64, phase: &str)
 /// `authority`, `LIST_PROCESSES` lists one new process named
 /// [`STOPSRC_PATH`], the job, once `START_JOB` has the instance start one;
 /// once the instance has exited (`EXIT`, which leaves the job running) and
-/// its restarted successor answers, the job's badge leaves the list within
-/// [`CONTAIN_WAIT_MS`]. Created uncontained, the job would be re-parented
-/// and listed on.
+/// its restarted successor answers, the job's badge leaves the list
+/// before [`Progress`] ends the wait. Created uncontained, the job would be
+/// re-parented and listed on.
 fn check_source_contained(authority: u64, phase: &str)
 {
     use super::crash::badges_named;
@@ -886,15 +868,13 @@ fn check_source_contained(authority: u64, phase: &str)
     let _ = src_call(fixture, src::EXIT, &[], phase, "stopsrc EXIT");
     let (next, _, _) = src_call(fixture, src::PROBE, &[], phase, "stopsrc PROBE after EXIT");
     assert_ne!(next, first, "{phase}: stopsrc did not restart");
-    let start = std::time::Instant::now();
-    while badges_named(authority, STOPSRC_PATH).contains(&job)
-    {
-        assert!(
-            start.elapsed() < std::time::Duration::from_millis(CONTAIN_WAIT_MS),
-            "{phase}: stopsrc's job {job:#x} outlived the instance that started it"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    Progress::start()
+        .until(Duration::from_millis(10), |_| {
+            (!badges_named(authority, STOPSRC_PATH).contains(&job)).then_some(())
+        })
+        .unwrap_or_else(|why| {
+            panic!("{phase}: stopsrc's job {job:#x} outlived the instance that started it: {why}")
+        });
     let _ = syscall::cap_delete(fixture);
 }
 

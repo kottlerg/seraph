@@ -16,15 +16,21 @@
 //! `BLK_WRITE_REGION`, `BLK_UNREGISTER_REGION`, `BLK_RETIRE_PARTITION`)
 //! over IPC: every block transfer moves through a region the client
 //! registered, which the driver maps for the device once.
+//! A thread of its own makes the calls to devmgr that map and unmap the regions
+//! ([`dma::Dma`]), so no client waits for devmgr behind another's region.
 //! A sweeper thread unregisters the region of a client that holds no
 //! liveness cap any more ([`start_sweeper`]), and a reaper thread deletes the
 //! capabilities of the regions and partition grants that ended ([`Reaper`]).
+//! A control thread takes devmgr's `SUSPEND` and `RESUME` and passes each to
+//! the service loop, which takes the device down between two requests and
+//! answers its service endpoint until it is up again ([`virtio_blk::Hold`]).
 
+mod device;
+mod dma;
 mod headroom;
 mod io;
 
 use cap_reaper::{End, Reap};
-use driver_power::{Control, Gate, Refuses};
 use ipc::badge::Badge;
 use ipc::blk_labels::Op;
 use ipc::gate::{Admitted, gate};
@@ -32,20 +38,20 @@ use ipc::serve::{Reply, next_request_timeout};
 use ipc::{IpcMessage, blk_labels, devmgr_labels, memmgr_errors, memmgr_labels};
 use std::os::seraph::{ObjectGrant, StartupInfo, reserve_pages, startup_info};
 use std::sync::Arc;
+use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 use syscall_abi::PAGE_SIZE;
 use virtio_blk::{
-    Geometry, Grants, IoOutcome, OwnOp, Placement, Post, Region, RegionAccess, RegionId,
-    RegionRefusal, RequestTiming, Scope, SweepQueues,
+    Geometry, Grants, Hold, IoOutcome, Mapping, OwnOp, Placement, Post, Region, RegionAccess,
+    RegionId, RegionRefusal, Relay, Relayed, Report, RequestTiming, Scope, SweepQueues,
 };
 use virtio_core::bootstrap::{DeliveredDevice, DeviceInterrupt};
-use virtio_core::pci::{ConfigError, PciTransport};
+use virtio_core::pci::PciTransport;
 use virtio_core::virtqueue::{self, SplitVirtqueue};
-use virtio_core::{
-    RegisterLayout, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FEATURES_OK,
-    VirtioPciStartupInfo,
-};
+use virtio_core::{RegisterLayout, VirtioPciStartupInfo};
 
+use crate::device::{BringUpError, IsrThread, Setup};
+use crate::dma::Dma;
 use crate::io::IoLayout;
 
 // ── Declaration ────────────────────────────────────────────────────────────
@@ -306,105 +312,25 @@ fn request_memory_caps(memmgr_ep: u64, page_count: u64, ipc_buf: *mut u64) -> Op
 
 // ── Device initialisation ──────────────────────────────────────────────────
 
-/// Reset the device, waiting at most `virtio_core::pci::RESET_TIMEOUT` on
-/// the monotonic clock for the reset to be acknowledged.
-fn reset_device(transport: &PciTransport) -> bool
+/// The result of a step of the device's bring-up; exits, logging why, on a
+/// failure, since the driver then has no device to serve.
+fn brought_up<T>(step: Result<T, BringUpError>) -> T
 {
-    let start = Instant::now();
-    transport.try_reset(|| start.elapsed())
-}
-
-/// Initialise the `VirtIO` device through the standard sequence (`VirtIO` 1.2
-/// section 3.1.1): reset, acknowledge, negotiate features, and read the
-/// geometry: the capacity, and the logical block size when the device
-/// offers `VIRTIO_BLK_F_BLK_SIZE`.
-fn init_device(transport: &PciTransport) -> Geometry
-{
-    if !reset_device(transport)
+    match step
     {
-        std::os::seraph::log!(error: "device reset unacknowledged");
-        setup_failed();
-    }
-    transport.set_status(STATUS_ACKNOWLEDGE);
-    transport.set_status(STATUS_ACKNOWLEDGE | STATUS_DRIVER);
-
-    let features = transport.negotiate_features(|device_features| {
-        // VIRTIO_F_VERSION_1, required for modern devices;
-        // VIRTIO_F_ACCESS_PLATFORM, since every address the driver programs
-        // is a device address devmgr returned; and the block-size report when
-        // the device offers it.
-        device_features
-            & (virtio_core::VIRTIO_F_VERSION_1
-                | virtio_core::VIRTIO_F_ACCESS_PLATFORM
-                | virtio_blk::VIRTIO_BLK_F_BLK_SIZE)
-    });
-    let Some(features) = features
-    else
-    {
-        std::os::seraph::log!(error: "feature negotiation failed");
-        setup_failed();
-    };
-
-    // Both fields lie in the device configuration region the device reports;
-    // a region too short for one is refused, never read past. The capacity's
-    // two words and the block size are read in one read between two reads of
-    // the configuration generation, so they come from one configuration
-    // (`VirtIO` 1.2 § 2.5.1).
-    let config = || {
-        if features & virtio_blk::VIRTIO_BLK_F_BLK_SIZE == 0
-        {
-            Ok::<_, ConfigError>((transport.config_read_u64(0)?, None))
-        }
-        else
-        {
-            let [lo, hi, blk_size] =
-                transport.config_read_words([0, 4, virtio_blk::CONFIG_BLK_SIZE_OFFSET])?;
-            Ok((u64::from(lo) | (u64::from(hi) << 32), Some(blk_size)))
-        }
-    };
-    let (capacity, blk_size) = match config()
-    {
-        Ok(fields) => fields,
+        Ok(done) => done,
         Err(e) =>
         {
-            std::os::seraph::log!(error: "device geometry unreadable: {}", e.describe());
+            std::os::seraph::log!(error: "{e}");
             setup_failed();
         }
-    };
-    let Some(geometry) = Geometry::new(capacity, blk_size)
-    else
-    {
-        std::os::seraph::log!(
-            error: "unsupported logical block size {}",
-            byte_size::ByteSize(u64::from(blk_size.unwrap_or(512)))
-        );
-        setup_failed();
-    };
-    geometry
-}
-
-/// Negotiate the virtqueue size against the device maximum and apply it.
-/// Exits when the device's queue cannot hold one request's three-descriptor
-/// chain, which every request needs.
-fn configure_queue_size(transport: &PciTransport) -> u16
-{
-    transport.queue_select(0);
-    let max_size = transport.queue_max_size();
-    let queue_size = QUEUE_SIZE.min(max_size);
-    if queue_size < 3
-    {
-        std::os::seraph::log!(error: "requestq too small for a request, size={queue_size}");
-        setup_failed();
     }
-    transport.queue_set_size(queue_size);
-    queue_size
 }
 
 /// Allocate the backing DMA memory for the virtqueue rings, map it into the
 /// driver's address space, and map it for the device. Returns
-/// `(ring_addr, ring_pages, ring_va)`, `ring_addr` the rings' device address.
-fn allocate_and_map_rings(queue_size: u16, caps: &DriverCaps, ipc_buf: *mut u64)
--> (u64, u64, u64)
+/// `(ring_addr, ring_va)`, `ring_addr` the rings' device address.
+fn allocate_and_map_rings(queue_size: u16, caps: &DriverCaps, ipc_buf: *mut u64) -> (u64, u64)
 {
     let ring_pages = virtqueue::ring_pages(queue_size) as u64;
     let Some(ring_memory) = request_memory_caps(caps.memmgr_ep, ring_pages, ipc_buf)
@@ -471,53 +397,24 @@ fn allocate_and_map_rings(queue_size: u16, caps: &DriverCaps, ipc_buf: *mut u64)
             setup_failed();
         }
     };
-    (ring_addr, ring_pages, ring_va)
-}
-
-/// Write the descriptor/avail/used ring device addresses into the PCI
-/// transport, route the queue to the driver's interrupt
-/// ([`PciTransport::route_queue`]), and mark the queue ready. Exits when the
-/// device refuses the queue's MSI-X vector: it would then signal no
-/// completion, and the driver requires one.
-fn program_transport_rings(
-    transport: &PciTransport,
-    queue_size: u16,
-    ring_addr: u64,
-    interrupt: Option<DeviceInterrupt>,
-)
-{
-    let Some((desc_addr, avail_addr, used_addr)) = virtqueue::ring_addresses(ring_addr, queue_size)
-    else
-    {
-        std::os::seraph::log!(error: "ring device addresses past the address width");
-        setup_failed();
-    };
-
-    transport.queue_set_rings(desc_addr, avail_addr, used_addr);
-    if !transport.route_queue(interrupt)
-    {
-        std::os::seraph::log!(error: "device refused the requestq's MSI-X vector");
-        setup_failed();
-    }
-
-    transport.queue_set_ready(1);
+    (ring_addr, ring_va)
 }
 
 /// Set up virtqueue 0 (requestq): allocate ring DMA memory, map it, program
-/// the device, and return a `SplitVirtqueue` + notification offset.
-///
-/// # Panics
-///
-/// Exits the thread on allocation or mapping failure (no recovery path).
+/// the device, and return a `SplitVirtqueue`, its notification offset, and the
+/// rings' device address. Exits on any failure (no recovery path).
 fn setup_virtqueue(
     transport: &PciTransport,
+    interrupt: DeviceInterrupt,
     caps: &DriverCaps,
     ipc_buf: *mut u64,
-) -> (SplitVirtqueue, u16)
+) -> (SplitVirtqueue, u16, u64)
 {
-    let queue_size = configure_queue_size(transport);
-    let (ring_addr, _ring_pages, ring_va) = allocate_and_map_rings(queue_size, caps, ipc_buf);
-    program_transport_rings(transport, queue_size, ring_addr, caps.interrupt);
+    let queue_size = brought_up(device::size_queue(transport, QUEUE_SIZE));
+    let (ring_addr, ring_va) = allocate_and_map_rings(queue_size, caps, ipc_buf);
+    brought_up(device::start_queue(
+        transport, queue_size, ring_addr, interrupt,
+    ));
 
     // Save notification offset for this queue before changing selection.
     let queue_notify_off = transport.queue_notify_off();
@@ -553,7 +450,7 @@ fn setup_virtqueue(
         setup_failed();
     };
 
-    (vq, queue_notify_off)
+    (vq, queue_notify_off, ring_addr)
 }
 
 /// Allocate the data buffer page for block I/O, map it into the driver's
@@ -652,9 +549,9 @@ pub struct BlkRuntime<'a>
     /// which the service loop waits on ([`next_turn`]); a member's badge is its
     /// grant's partition badge, and [`SERVICE_MEMBER`] the service endpoint's.
     wait_set: u64,
-    /// The device's DMA capability, through which each registered region is
-    /// mapped for the device for its registration.
-    dma_ep: u64,
+    /// The thread that maps each registered region for the device and unmaps it
+    /// at its end.
+    dma: Arc<Dma>,
     /// The partition grants and the registered regions, with the
     /// capabilities the driver keeps for each region. Only this thread
     /// touches it: the sweeper thread hands it each post as a request
@@ -675,37 +572,61 @@ pub struct BlkRuntime<'a>
     /// Set once [`quiesce_device`] has reset the device after a lost
     /// request; every later transfer is answered `DEVICE_FAULT`.
     device_faulted: bool,
+    /// What the device was set up with, for each `RESUME` to set it up again.
+    setup: Setup,
+    /// The interrupt-service thread, which stands still while the device is
+    /// down.
+    isr: IsrThread,
+    /// Whether a system sleep holds the device.
+    hold: Hold,
 }
 
 /// Start the interrupt-service thread, which runs
-/// [`virtio_core::isr::serve_interrupts`] over `irq_notification`, the
+/// [`virtio_core::isr::serve_until_paused`] over `irq_notification`, the
 /// notification bound to the device's `interrupt`: it acknowledges every
 /// delivery of a wired line at once, a request in flight or not, and signals
 /// `completion` for the request path, recording each signal's time in
-/// `relays` first. Returns whether the thread started.
+/// `relays` first. Each time the service loop pauses it, it says so and waits to
+/// be started again. `None` when the thread did not start.
 fn start_isr_thread(
     transport: PciTransport,
     interrupt: DeviceInterrupt,
     irq_notification: u64,
     completion: u64,
     relays: Arc<io::Relays>,
-) -> bool
+) -> Option<IsrThread>
 {
+    let (say_stopped, stopped) = channel();
+    let (start, started) = channel();
     std::thread::Builder::new()
         .spawn(move || {
-            virtio_core::isr::serve_interrupts(
-                &transport,
-                interrupt,
-                irq_notification,
-                || {
-                    relays.stamp();
-                    let _ = syscall::notification_send(completion, 1);
-                },
-                isr_line_report,
-                isr_diag,
-            )
+            loop
+            {
+                virtio_core::isr::serve_until_paused(
+                    &transport,
+                    interrupt,
+                    irq_notification,
+                    || {
+                        relays.stamp();
+                        let _ = syscall::notification_send(completion, 1);
+                    },
+                    isr_line_report,
+                    isr_diag,
+                );
+                // The other ends are the service loop's, which never returns.
+                if say_stopped.send(()).is_err() || started.recv().is_err()
+                {
+                    return;
+                }
+            }
         })
-        .is_ok()
+        .ok()?;
+    Some(IsrThread {
+        notification: irq_notification,
+        stopped,
+        start,
+        parked: false,
+    })
 }
 
 /// Line-report hook of the interrupt-service loop: one line at its wired
@@ -799,6 +720,10 @@ fn service_wait_set(service_ep: u64) -> u64
 /// returned was drained meanwhile, or is the service endpoint, which the next
 /// turn tries first.
 ///
+/// While a system sleep holds the device ([`Hold`]) the service endpoint alone is
+/// received on, so a grant's requests wait on its endpoint until the device is
+/// up.
+///
 /// The set is asked anew each turn and the member looked up in the grants as
 /// they are, so an endpoint retired in the turn before is never received on.
 fn next_turn(
@@ -808,10 +733,9 @@ fn next_turn(
     msg: &mut IpcMessage,
 ) -> Result<bool, i64>
 {
-    let mut try_receive = |endpoint: u64, reply: &mut Reply| {
+    let mut receive = |endpoint: u64, reply: &mut Reply, timeout_ms: u64| {
         // SAFETY: ipc_buf is the registered IPC buffer page.
-        let got =
-            unsafe { next_request_timeout(endpoint, reply, ipc_buf, syscall::WAIT_TRY_ONCE, msg) };
+        let got = unsafe { next_request_timeout(endpoint, reply, ipc_buf, timeout_ms, msg) };
         match got
         {
             Ok(()) => Ok(true),
@@ -819,7 +743,7 @@ fn next_turn(
             Err(e) => Err(e),
         }
     };
-    let got = try_receive(rt.service_ep, reply);
+    let got = receive(rt.service_ep, reply, syscall::WAIT_TRY_ONCE);
     // The last turn's reply is sent, whether or not a request came: a
     // partition grant whose reply did not reach its caller is retired before
     // any request is served.
@@ -831,26 +755,30 @@ fn next_turn(
     {
         virtio_blk::Delivery::Delivered
     };
-    if let Some(endpoint) = rt.grants.settle_delivery(delivery)
+    if let Some((badge, endpoint)) = rt.grants.settle_delivery(delivery)
     {
-        end_grant(rt.wait_set, &rt.reaper, endpoint);
+        end_grant(rt.wait_set, &rt.dma, badge, endpoint);
     }
     if got?
     {
         return Ok(true);
     }
+    if rt.hold.held()
+    {
+        // 0: with no bound.
+        return receive(rt.service_ep, reply, 0);
+    }
     let member = syscall::wait_set_wait(rt.wait_set)?;
     match rt.grants.endpoint(member)
     {
-        Some(endpoint) => try_receive(endpoint.cap, reply),
+        Some(endpoint) => receive(endpoint.cap, reply, syscall::WAIT_TRY_ONCE),
         None => Ok(false),
     }
 }
 
 /// Handle incoming IPC requests on the service endpoint and on the partition
-/// grants' ([`next_turn`]). Every admitted one passes `disk`, so none is served
-/// while the system sleeps.
-fn service_loop(ipc_buf: *mut u64, rt: &mut BlkRuntime, disk: &Gate<()>) -> !
+/// grants' ([`next_turn`]).
+fn service_loop(ipc_buf: *mut u64, rt: &mut BlkRuntime) -> !
 {
     std::os::seraph::log!("ready");
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
@@ -869,17 +797,27 @@ fn service_loop(ipc_buf: *mut u64, rt: &mut BlkRuntime, disk: &Gate<()>) -> !
             }
         }
 
-        // The driver's own thread sends on a badge of a kind no client's cap
+        // The driver's own threads send on badges of a kind no client's cap
         // carries, which has a table of its own.
         if Badge::from_raw(msg.badge).kind() == blk_labels::DRIVER
         {
-            match gate(&virtio_blk::SWEEP_TABLE, &msg)
+            match gate(&virtio_blk::OWN_TABLE, &msg)
             {
                 Ok(admitted) => match admitted.op()
                 {
-                    OwnOp::Sweep =>
+                    OwnOp::Sweep => handle_sweep(&admitted, rt, &mut reply),
+                    OwnOp::Mapped => handle_mapped(&admitted, rt, &mut reply),
+                    OwnOp::Suspend =>
                     {
-                        disk.pass(|()| handle_sweep(&admitted, ipc_buf, rt, &mut reply));
+                        let (hold, code) = rt.hold.suspend(|| rt.take_down());
+                        rt.hold = hold;
+                        reply.set_status(code);
+                    }
+                    OwnOp::Resume =>
+                    {
+                        let (hold, code) = rt.hold.resume(|| rt.bring_up());
+                        rt.hold = hold;
+                        reply.set_status(code);
                     }
                 },
                 Err(refused) => reply.set(refused.reply()),
@@ -888,30 +826,31 @@ fn service_loop(ipc_buf: *mut u64, rt: &mut BlkRuntime, disk: &Gate<()>) -> !
         }
         match gate(&blk_labels::TABLE, &msg)
         {
-            Ok(admitted) => disk.pass(|()| serve(&admitted, ipc_buf, rt, &mut reply)),
+            Ok(admitted) => serve(&admitted, rt, &mut reply),
             Err(refused) => reply.set(refused.reply()),
         }
     }
 }
 
 /// Serve the request `msg` the gate admitted.
-fn serve(msg: &Request<'_>, ipc_buf: *mut u64, rt: &mut BlkRuntime, reply: &mut Reply)
+fn serve(msg: &Request<'_>, rt: &mut BlkRuntime, reply: &mut Reply)
 {
     match msg.op()
     {
         Op::ReadRegion =>
         {
-            reply.set_status(region_transfer(msg, ipc_buf, rt, io::IoDirection::Read));
+            reply.set_status(region_transfer(msg, rt, io::IoDirection::Read));
         }
         Op::WriteRegion =>
         {
-            reply.set_status(region_transfer(msg, ipc_buf, rt, io::IoDirection::Write));
+            reply.set_status(region_transfer(msg, rt, io::IoDirection::Write));
         }
         Op::GetGeometry => handle_get_geometry(msg, rt, reply),
-        Op::RegisterRegion => handle_register_region(msg, ipc_buf, rt, reply),
-        Op::UnregisterRegion => handle_unregister_region(msg, ipc_buf, rt, reply),
+        Op::RegisterRegion => handle_register_region(msg, rt, reply),
+        Op::UnregisterRegion => handle_unregister_region(msg, rt, reply),
+        Op::RegionState => handle_region_state(msg, rt, reply),
         Op::RegisterPartition => handle_register_partition(msg, rt, reply),
-        Op::RetirePartition => handle_retire_partition(msg, ipc_buf, rt, reply),
+        Op::RetirePartition => handle_retire_partition(msg, rt, reply),
     }
 }
 
@@ -1016,7 +955,7 @@ fn resolve_run(badge: u64, lba: u64, block_count: u64, rt: &BlkRuntime) -> Resul
 /// (docs/device-management.md § DMA-Safe Teardown).
 fn quiesce_device(rt: &mut BlkRuntime)
 {
-    if !reset_device(rt.transport)
+    if !device::reset(rt.transport)
     {
         std::os::seraph::log!(error: "request lost, device reset unacknowledged");
         // Not a bare thread exit, which would not wait for the log sender to
@@ -1139,8 +1078,8 @@ fn grant_endpoint(service_ep: u64) -> Result<GrantEndpoint, i64>
 
 /// Make a grant of `[base_lba, base_lba + length_lba)`, which lies on the
 /// device: the capability slots it takes ([`headroom::hold`]), room in the
-/// reaper's queue for its end, its endpoint, its entry in the table, its two
-/// caps, and its endpoint's place in the service loop's wait set. Returns its
+/// devmgr thread's and the reaper's queues for its end, its endpoint, its entry in the
+/// table, its two caps, and its endpoint's place in the service loop's wait set. Returns its
 /// identity, its partition cap and its grant cap; `None`, with the step logged
 /// and nothing of the grant left but what the reaper still has to delete, when
 /// a step fails.
@@ -1152,9 +1091,9 @@ fn make_grant(rt: &mut BlkRuntime, base_lba: u64, length_lba: u64) -> Option<(u6
         return None;
     }
     settle_reaped(rt);
-    if !rt.reaper.promise()
+    if !job_room(rt) || !rt.reaper.promise()
     {
-        std::os::seraph::log!(warn: "partition grant not made: no room in the reaper's queue");
+        std::os::seraph::log!(warn: "partition grant not made: no room for its end");
         return None;
     }
     let endpoint = match grant_endpoint(rt.service_ep)
@@ -1206,28 +1145,39 @@ fn make_grant(rt: &mut BlkRuntime, base_lba: u64, length_lba: u64) -> Option<(u6
     drop_caps(&[partition_cap.unwrap_or(0), grant_cap.unwrap_or(0)]);
     if let Some(endpoint) = rt.grants.retire(identity, |_, _, _| {})
     {
-        end_grant(rt.wait_set, &rt.reaper, endpoint);
+        end_grant(rt.wait_set, &rt.dma, badge, endpoint);
     }
     None
 }
 
-/// End the endpoint of a grant that has left the table: take it from the
-/// service loop's wait set, so no request queued on it is served, and hand it
-/// to the reaper thread, which deletes it with every copy of the grant's
-/// partition cap and region caps. The callers still queued on it then fail.
-fn end_grant(wait_set: u64, reaper: &Reaper, endpoint: GrantEndpoint)
+/// Make room among the devmgr thread's jobs for one more grant or region beside
+/// those the driver holds something for ([`Grants::held`]).
+fn job_room(rt: &BlkRuntime) -> bool
+{
+    rt.dma.room_for(rt.grants.held().saturating_add(1))
+}
+
+/// End the endpoint of the grant whose partition badge was `badge`, which has
+/// left the table: take it from the service loop's wait set, so no request
+/// queued on it is served, and hand it to the reaper thread, which deletes it
+/// with every copy of the grant's partition cap and region caps, once the
+/// outcome of each region of the grant is signalled ([`Dma::end_grant`]). The
+/// callers still queued on it then fail.
+fn end_grant(wait_set: u64, dma: &Dma, badge: u64, endpoint: GrantEndpoint)
 {
     // Refused for a grant whose registration failed before its endpoint
     // joined the set.
     let _ = syscall::wait_set_remove(wait_set, endpoint.cap);
-    reaper.hand(Reap::new(
-        Ending::Grant(endpoint.run),
-        [
-            (endpoint.cap, End::Revoke),
-            (0, End::Delete),
-            (0, End::Delete),
-        ],
-    ));
+    dma.end_grant(
+        badge,
+        Reap::new(
+            Ending::Grant {
+                badge,
+                run: endpoint.run,
+            },
+            [(endpoint.cap, End::Revoke), (0, End::Delete)],
+        ),
+    );
 }
 
 /// Handle a `BLK_GET_GEOMETRY` request: reply the logical block size and
@@ -1262,9 +1212,11 @@ fn handle_get_geometry(msg: &Request<'_>, rt: &BlkRuntime, out: &mut Reply)
 /// What the driver keeps for a registered region: the Memory cap the client
 /// sent, from which devmgr's copy for the mapping is derived; the region root,
 /// the badged SEND the client's region cap is derived from; and the parent of
-/// the region's liveness Notification, whose rights-less child the client
-/// holds.
-#[derive(Debug, PartialEq, Eq)]
+/// the region's liveness Notification, on which the driver signals the client,
+/// whose child carries WAIT alone. The reaper ends the first two at the region's
+/// end; the third is kept until the client's child is gone, so an outcome is never
+/// taken from it, and the service loop deletes it then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RegionCaps
 {
     memory: u64,
@@ -1272,36 +1224,19 @@ struct RegionCaps
     liveness: u64,
 }
 
-impl RegionCaps
-{
-    /// The end of the capabilities of the region `id` named. The Memory cap
-    /// goes first, so the region's frames are held no longer than need be,
-    /// and by its deletion alone, since what the client derived from it is
-    /// the client's. The revocation of the liveness cap is the fall to one
-    /// reference that the binding of a region its client unregistered posts
-    /// on.
-    const fn end(&self, id: RegionId) -> Reap<Ending, 3>
-    {
-        Reap::new(
-            Ending::Region(id),
-            [
-                (self.memory, End::Delete),
-                (self.root, End::Revoke),
-                (self.liveness, End::Revoke),
-            ],
-        )
-    }
-}
-
 /// What an end handed to the reaper thread is of.
 enum Ending
 {
     /// The capabilities of the region that was registered under this
-    /// identifier.
+    /// identifier, but for its liveness cap.
     Region(RegionId),
-    /// The endpoint of a retired grant, with the memory run to give back once
-    /// it is gone ([`GrantEndpoint`]).
-    Grant(Option<ObjectGrant>),
+    /// The endpoint of the retired grant whose partition badge was `badge`, with
+    /// the memory run to give back once it is gone ([`GrantEndpoint`]).
+    Grant
+    {
+        badge: u64,
+        run: Option<ObjectGrant>,
+    },
 }
 
 /// What the reaper thread reports finished ([`settle_reaped`]).
@@ -1309,18 +1244,18 @@ enum Reaped
 {
     /// The end of the region that was registered under this identifier.
     Region(RegionId),
-    /// The end of a retired grant.
-    Grant,
+    /// The end of the retired grant whose partition badge this was.
+    Grant(u64),
 }
 
 /// The reaper of ended regions' capabilities and retired grants' endpoints.
 ///
-/// A client derives what it likes from its partition cap, its region cap, its
-/// liveness cap and its Memory cap, so how long a revoke or a delete of them
-/// takes is the client's choice. The service loop therefore ends the device's
-/// reach and the region's or grant's place in the table itself, which every
-/// client waits for, and leaves the capabilities to this thread.
-type Reaper = cap_reaper::Reaper<Ending, Reaped, 3>;
+/// A client derives what it likes from its partition cap, its region cap and its
+/// Memory cap, so how long a revoke or a delete of them takes is the client's
+/// choice. The service loop therefore ends the region's or grant's place in the
+/// table itself, and leaves the capabilities to this thread, which gets them once
+/// the device's reach has ended ([`Dma`]).
+type Reaper = cap_reaper::Reaper<Ending, Reaped, 2>;
 
 /// Start the reaper thread. Exits when it cannot be started, since the
 /// capabilities of ended regions and grants would then accumulate.
@@ -1330,13 +1265,13 @@ fn start_reaper() -> Arc<Reaper>
         Some(match ending
         {
             Ending::Region(id) => Reaped::Region(id),
-            Ending::Grant(run) =>
+            Ending::Grant { badge, run } =>
             {
                 if let Some(run) = run
                 {
                     std::os::seraph::object_slab_release(run);
                 }
-                Reaped::Grant
+                Reaped::Grant(badge)
             }
         })
     });
@@ -1349,17 +1284,24 @@ fn start_reaper() -> Arc<Reaper>
     reaper
 }
 
-/// Take what the reaper thread has done, so each region it finished with is
-/// charged to its client no more, and each grant counts against
-/// [`virtio_blk::MAX_GRANTS`] no more.
+/// Take what the reaper thread has done, so each region it finished with whose
+/// client has dropped its liveness cap is charged to that client no more, and each
+/// grant with no such region left counts against [`virtio_blk::MAX_GRANTS`] no
+/// more.
 fn settle_reaped(rt: &mut BlkRuntime)
 {
     while let Some(done) = rt.reaper.take_done()
     {
         match done
         {
-            Reaped::Region(id) => rt.grants.reaped(id),
-            Reaped::Grant => rt.grants.grant_reaped(),
+            Reaped::Region(id) =>
+            {
+                if let Some(kept) = rt.grants.reaped(id)
+                {
+                    drop_caps(&[kept.liveness]);
+                }
+            }
+            Reaped::Grant(badge) => rt.grants.grant_reaped(badge),
         }
     }
 }
@@ -1367,19 +1309,14 @@ fn settle_reaped(rt: &mut BlkRuntime)
 /// Handle a `BLK_REGISTER_REGION` request (README § Label 6:
 /// `BLK_REGISTER_REGION`): register the region the Memory cap in `caps[0]`
 /// covers ([`register_region`]) and reply its region cap and its liveness
-/// cap. A refused request deletes the Memory cap, of which the client keeps
-/// its own copy.
-fn handle_register_region(
-    msg: &Request<'_>,
-    ipc_buf: *mut u64,
-    rt: &mut BlkRuntime,
-    out: &mut Reply,
-)
+/// cap, before devmgr has mapped it. A refused request deletes the Memory cap, of which
+/// the client keeps its own copy.
+fn handle_register_region(msg: &Request<'_>, rt: &mut BlkRuntime, out: &mut Reply)
 {
     // A request whose cap transfer failed arrives with none; slot 0 names no
     // Memory cap, so it is refused as one.
     let mem_cap = msg.caps().first().copied().unwrap_or(0);
-    match register_region(msg, mem_cap, ipc_buf, rt)
+    match register_region(msg, mem_cap, rt)
     {
         // A reply the client cannot take deletes both caps; the liveness
         // child's deletion leaves its parent the sole reference, whose post
@@ -1405,19 +1342,16 @@ fn handle_register_region(
 /// The caller is a partition or whole-disk badge, and the access `data[0]`
 /// names needs `MAP`, and `MAP|WRITE` when the device writes. The region
 /// takes an identifier and the room for its entry in the [`RegionTable`],
-/// room in the reaper's queue for its end, and a place in a sweep queue
-/// ([`sweep_queue`]), so it is paid for before it is mapped for the device
-/// once and made live ([`make_region`]). Each step that fails undoes the ones
-/// before it, and every refusal for want of room is `REGION_LIMIT`. The
+/// room in the devmgr thread's queue for its mapping and its end and in the
+/// reaper's for its capabilities, and a place in a sweep queue
+/// ([`sweep_queue`]), so it is paid for before it is made live and handed over to
+/// be mapped for the device ([`make_region`]). Each step that fails undoes the
+/// ones before it, and every refusal for want of room is `REGION_LIMIT`. The
 /// driver keeps `mem_cap` while the region stands.
 ///
 /// [`RegionTable`]: virtio_blk::RegionTable
-fn register_region(
-    msg: &Request<'_>,
-    mem_cap: u64,
-    ipc_buf: *mut u64,
-    rt: &mut BlkRuntime,
-) -> Result<(u64, u64), u64>
+fn register_region(msg: &Request<'_>, mem_cap: u64, rt: &mut BlkRuntime)
+-> Result<(u64, u64), u64>
 {
     // A whole-disk or registered partition badge, a retired one refused.
     let partition = msg.badge();
@@ -1456,11 +1390,17 @@ fn register_region(
             RegionRefusal::NoScope => ipc::blk_errors::OUT_OF_BOUNDS,
             RegionRefusal::Limit => ipc::blk_errors::REGION_LIMIT,
         })?;
-    if !rt.reaper.promise()
+    if !job_room(rt) || !rt.reaper.promise()
     {
         return Err(ipc::blk_errors::REGION_LIMIT);
     }
-    let made = make_region(rt, id, mem_cap, (partition, access, len), ipc_buf);
+    let region = Region {
+        partition,
+        mapping: Mapping::Pending,
+        len,
+        access,
+    };
+    let made = make_region(rt, id, mem_cap, region);
     if made.is_err()
     {
         rt.reaper.withdraw();
@@ -1468,64 +1408,26 @@ fn register_region(
     made
 }
 
-/// The steps of [`register_region`] once the region `id` is admitted for the
-/// badge, access and length in `asked`: map it for the device (`DMA_MAP`),
-/// make its capabilities ([`region_caps`]), and make it live.
+/// The steps of [`register_region`] once `region` is admitted as `id`: make its
+/// capabilities ([`region_caps`]), make it live, and hand it to the devmgr thread
+/// to be mapped.
 fn make_region(
     rt: &mut BlkRuntime,
     id: RegionId,
     mem_cap: u64,
-    (partition, access, len): (u64, RegionAccess, u64),
-    ipc_buf: *mut u64,
+    region: Region,
 ) -> Result<(u64, u64), u64>
 {
     let queue = sweep_queue(rt).ok_or(ipc::blk_errors::REGION_LIMIT)?;
-    let dma_access = if access.device_writes()
-    {
-        virtio_core::dma::DEVICE_READS_WRITES
-    }
-    else
-    {
-        virtio_core::dma::DEVICE_READS
-    };
-    // SAFETY: ipc_buf is the registered IPC buffer page.
-    let device_addr =
-        match unsafe { virtio_core::dma::map(rt.dma_ep, mem_cap, dma_access, ipc_buf) }
-        {
-            Ok(addr) => addr,
-            Err(ipc::DmaError::Refused(
-                ipc::devmgr_dma_errors::TOO_MANY_MAPPINGS
-                | ipc::devmgr_dma_errors::OUT_OF_RESOURCES,
-            )) =>
-            {
-                return Err(ipc::blk_errors::REGION_LIMIT);
-            }
-            Err(e) =>
-            {
-                std::os::seraph::log!(warn: "region not mapped for the device, {e}");
-                return Err(ipc::blk_errors::DEVICE_FAULT);
-            }
-        };
-    let region = Region {
-        partition,
-        device_addr,
-        len,
-        access,
-    };
     // A holder's region cap is minted on its grant's endpoint, so its transfers
     // wait their grant's turn, and a whole-disk registrant's on the service
     // endpoint.
     let endpoint = rt
         .grants
-        .endpoint(partition)
+        .endpoint(region.partition)
         .map_or(rt.service_ep, |grant| grant.cap);
-    let Some((kept, region_cap, liveness_cap)) = region_caps(endpoint, id, mem_cap, queue)
-    else
-    {
-        // The refusal says nothing of the frames, and a failure is logged.
-        let _ = unmap_region(rt.dma_ep, &region, ipc_buf);
-        return Err(ipc::blk_errors::REGION_LIMIT);
-    };
+    let (kept, region_cap, liveness_cap) =
+        region_caps(endpoint, id, mem_cap, queue).ok_or(ipc::blk_errors::REGION_LIMIT)?;
     // The binding is made: it awaits its post on `queue`, which `place`
     // found with room.
     let _ = rt.sweep.bound(queue);
@@ -1536,17 +1438,17 @@ fn make_region(
         // names no live region and is dropped.
         // The caller deletes `mem_cap` with the refusal; no client has held
         // the caps made here.
-        let _ = unmap_region(rt.dma_ep, &region, ipc_buf);
         drop_caps(&[region_cap, kept.root, liveness_cap, kept.liveness]);
         return Err(ipc::blk_errors::REGION_LIMIT);
     }
+    rt.dma.map_region(region.partition, id, kept, region.access);
     Ok((region_cap, liveness_cap))
 }
 
 /// Make the capabilities of the region `id` names: the region root, a SEND
 /// on `endpoint` badged [`RegionId::badge`], and the client's copy
-/// of it; and the liveness Notification's parent and its rights-less child,
-/// the parent bound to the sweep queue `queue` with the region's correlator
+/// of it; and the liveness Notification's parent and its child, which carries
+/// WAIT alone, the parent bound to the sweep queue `queue` with the region's correlator
 /// (`SYS_CAP_BIND_SOLE_REFERENCE`) last, so a region whose capabilities exist
 /// is always bound. Returns what the driver keeps, with `memory` among it,
 /// and the client's two caps; `None`, with every cap made here deleted and
@@ -1576,9 +1478,9 @@ fn region_caps(
         drop_caps(&[region_cap, root]);
         return None;
     };
-    // Zero rights: the client's copy can neither signal nor wait; holding it
-    // is its only use.
-    let child = syscall::cap_derive(liveness, 0).ok();
+    // The client waits on its copy for what the driver signals, and cannot
+    // signal it. A wait holds no reference that keeps the binding from posting.
+    let child = syscall::cap_derive(liveness, syscall::RIGHTS_NTF_WAIT).ok();
     let bound = child.is_some()
         && syscall::cap_bind_sole_reference(liveness, queue, id.correlator()).is_ok();
     let Some(child) = child.filter(|_| bound)
@@ -1598,45 +1500,6 @@ fn region_caps(
     ))
 }
 
-/// Withdraw `region`'s mapping for the device (`DMA_UNMAP`), which replies
-/// once the device reaches none of its frames. Returns whether it was
-/// withdrawn. A failure is logged: the device may still reach the frames, and
-/// devmgr then still holds its copy of the region's Memory cap, so they stay
-/// out of memmgr's pool.
-fn unmap_region(dma_ep: u64, region: &Region, ipc_buf: *mut u64) -> bool
-{
-    // SAFETY: ipc_buf is the registered IPC buffer page.
-    match unsafe { virtio_core::dma::unmap(dma_ep, region.device_addr, ipc_buf) }
-    {
-        Ok(()) => true,
-        Err(e) =>
-        {
-            std::os::seraph::log!(warn: "region not unmapped for the device, {e}");
-            false
-        }
-    }
-}
-
-/// Unregister the region `id` named, which has left the table: unmap it for
-/// the device, and hand its capabilities to the reaper thread, which deletes
-/// the Memory cap kept for it and revokes every copy of its region cap and
-/// liveness cap soon after. The region cap names no live region meanwhile, so
-/// a request on it is refused. Returns whether the device's mapping was
-/// withdrawn ([`unmap_region`]); the region has ended either way.
-fn release_region(
-    dma_ep: u64,
-    reaper: &Reaper,
-    id: RegionId,
-    region: &Region,
-    kept: &RegionCaps,
-    ipc_buf: *mut u64,
-) -> bool
-{
-    let unmapped = unmap_region(dma_ep, region, ipc_buf);
-    reaper.hand(kept.end(id));
-    unmapped
-}
-
 /// Run the transfer a `BLK_READ_REGION` (`dir` = [`io::IoDirection::Read`])
 /// or `BLK_WRITE_REGION` (`dir` = [`io::IoDirection::Write`]) request on a
 /// region cap names (README § Label 7: `BLK_READ_REGION`), and return the
@@ -1646,25 +1509,22 @@ fn release_region(
 /// count and `data[2]` the byte offset in the region; the run must lie within
 /// the partition and within the region ([`Region::span`]), and a read needs a
 /// region the device writes. The chain is programmed at the region's device
-/// address plus the offset, with no call to devmgr. A request the device
+/// address plus the offset, with no call to devmgr; a region devmgr has not
+/// mapped answers how it stands ([`Mapping::state`]), and while a system sleep
+/// holds the device any other is `REGION_PENDING`. A request the device
 /// loses quiesces it ([`quiesce_device`]); the region stays registered. A
 /// request slower than [`virtio_blk::SLOW_REQUEST`] is logged with its
 /// device time (README § Slow requests).
 ///
 /// A region whose kept Memory cap no longer answers `cap_info` is
-/// unregistered ([`release_region`]) and the request answered
+/// ended ([`Dma::end_region`]) and the request answered
 /// `OUT_OF_BOUNDS`, before the device is programmed: its client revoked the
 /// cap it registered, devmgr's copy with it. devmgr holds the frames out of
 /// memmgr's pool until the unregistration's `DMA_UNMAP`
 /// (docs/device-management.md § DMA-Safe Teardown), so the check is what
 /// ends such a region at its next transfer, rather than once its client
 /// unregisters it or dies.
-fn region_transfer(
-    msg: &Request<'_>,
-    ipc_buf: *mut u64,
-    rt: &mut BlkRuntime,
-    dir: io::IoDirection,
-) -> u64
+fn region_transfer(msg: &Request<'_>, rt: &mut BlkRuntime, dir: io::IoDirection) -> u64
 {
     let Some(id) = RegionId::from_correlator(msg.identity())
     else
@@ -1684,11 +1544,13 @@ fn region_transfer(
         if let Some((region, kept)) = rt.grants.remove_region(id)
         {
             std::os::seraph::log!(warn: "region ended: registered Memory cap revoked");
-            // The refusal promises nothing of the frames, and a failure is
-            // logged.
-            let _ = release_region(rt.dma_ep, &rt.reaper, id, &region, &kept, ipc_buf);
+            rt.dma.end_region(id, &region, kept);
         }
         return ipc::blk_errors::OUT_OF_BOUNDS;
+    }
+    if !matches!(region.mapping, Mapping::At(_))
+    {
+        return region.mapping.state();
     }
     if rt.device_faulted
     {
@@ -1715,6 +1577,10 @@ fn region_transfer(
         Ok(s) => s,
         Err(code) => return code,
     };
+    if rt.hold.held()
+    {
+        return ipc::blk_errors::REGION_PENDING;
+    }
     let transfer = Transfer {
         dir,
         sector,
@@ -1752,19 +1618,12 @@ fn region_transfer(
 }
 
 /// Handle a `BLK_UNREGISTER_REGION` request on a region cap (README § Label
-/// 9: `BLK_UNREGISTER_REGION`): take the region from the table and release
-/// it ([`release_region`]) before the reply, so the device reaches none of its
-/// frames once the client has a `SUCCESS`. When devmgr did not withdraw the
-/// mapping the region has ended all the same, and the reply is `DEVICE_FAULT`,
-/// since the device may still reach the frames. Served after a lost request
-/// too, since the reset device reaches nothing. A badge naming no live region
-/// is answered `OUT_OF_BOUNDS`.
-fn handle_unregister_region(
-    msg: &Request<'_>,
-    ipc_buf: *mut u64,
-    rt: &mut BlkRuntime,
-    out: &mut Reply,
-)
+/// 9: `BLK_UNREGISTER_REGION`): take the region from the table, so no later
+/// request on it is served, and have the device's access to it withdrawn
+/// ([`Dma::end_region`]), which its client is told on the region's liveness cap
+/// once it is. Served after a lost request too, since the reset device reaches
+/// nothing. A badge naming no live region is answered `OUT_OF_BOUNDS`.
+fn handle_unregister_region(msg: &Request<'_>, rt: &mut BlkRuntime, out: &mut Reply)
 {
     let removed = RegionId::from_correlator(msg.identity())
         .and_then(|id| Some((id, rt.grants.remove_region(id)?)));
@@ -1772,45 +1631,56 @@ fn handle_unregister_region(
     {
         Some((id, (region, kept))) =>
         {
-            if release_region(rt.dma_ep, &rt.reaper, id, &region, &kept, ipc_buf)
-            {
-                ipc::blk_errors::SUCCESS
-            }
-            else
-            {
-                ipc::blk_errors::DEVICE_FAULT
-            }
+            rt.dma.end_region(id, &region, kept);
+            ipc::blk_errors::SUCCESS
         }
         None => ipc::blk_errors::OUT_OF_BOUNDS,
     });
 }
 
+/// Handle a `BLK_REGION_STATE` request on a region cap (README § Label 11:
+/// `BLK_REGION_STATE`): how the region stands ([`Hold::state`]), or
+/// `OUT_OF_BOUNDS` for a badge naming no live region. A driver whose device is
+/// lost holds nothing back: a transfer says so.
+fn handle_region_state(msg: &Request<'_>, rt: &BlkRuntime, out: &mut Reply)
+{
+    out.set_status(
+        RegionId::from_correlator(msg.identity())
+            .and_then(|id| rt.grants.region(id))
+            .map_or(ipc::blk_errors::OUT_OF_BOUNDS, |(region, _)| {
+                let hold = if rt.device_faulted
+                {
+                    Hold::Serving
+                }
+                else
+                {
+                    rt.hold
+                };
+                hold.state(region.mapping)
+            }),
+    );
+}
+
 /// Handle a `BLK_RETIRE_PARTITION` request on a grant cap (README § Label 10:
 /// `BLK_RETIRE_PARTITION`): retire the grant it names ([`Grants::retire`]),
-/// release every region registered through it as `BLK_UNREGISTER_REGION`
-/// would ([`release_region`]), and end its endpoint ([`end_grant`]), so no
+/// end every region registered through it as `BLK_UNREGISTER_REGION`
+/// would ([`Dma::end_region`]), and end its endpoint ([`end_grant`]), so no
 /// request of its holder is served, whenever it was sent, all before the
-/// reply. The reply is `SUCCESS` when devmgr did not withdraw a region's
-/// mapping too, since the grant has ended, which is what its registrant asks.
-/// A retired grant's cap is answered `OUT_OF_BOUNDS`. Served after a
+/// reply. A retired grant's cap is answered `OUT_OF_BOUNDS`. Served after a
 /// lost request too, since the reset device reaches nothing.
-fn handle_retire_partition(
-    msg: &Request<'_>,
-    ipc_buf: *mut u64,
-    rt: &mut BlkRuntime,
-    out: &mut Reply,
-)
+fn handle_retire_partition(msg: &Request<'_>, rt: &mut BlkRuntime, out: &mut Reply)
 {
-    let (dma_ep, reaper) = (rt.dma_ep, &rt.reaper);
+    let dma = &rt.dma;
     let retired = rt.grants.retire(msg.identity(), |id, region, kept| {
-        // A failure is logged, and leaves the grant's end complete.
-        let _ = release_region(dma_ep, reaper, id, &region, &kept, ipc_buf);
+        dma.end_region(id, &region, kept);
     });
     out.set_status(match retired
     {
         Some(endpoint) =>
         {
-            end_grant(rt.wait_set, reaper, endpoint);
+            // The table retired it, so its identity makes a badge.
+            let badge = blk_labels::partition_badge(msg.identity()).unwrap_or(0);
+            end_grant(rt.wait_set, dma, badge, endpoint);
             ipc::blk_errors::SUCCESS
         }
         None => ipc::blk_errors::OUT_OF_BOUNDS,
@@ -1822,17 +1692,41 @@ fn handle_retire_partition(
 /// ([`SweepQueues::posted`]), and `data[0]` carries the post's correlator
 /// ([`Grants::post`]). A live region's post means its client holds no
 /// liveness cap any more, its process gone or its cap deleted, so the region
-/// is released ([`release_region`]); a post that names no live region (one
-/// whose unregistration or retire made the post) is dropped.
-fn handle_sweep(msg: &Admitted<'_, OwnOp>, ipc_buf: *mut u64, rt: &mut BlkRuntime, out: &mut Reply)
+/// is ended ([`Dma::end_region`]); the post of an ended region the reaper has
+/// finished with leaves its liveness cap to be deleted, the driver's the last.
+fn handle_sweep(msg: &Admitted<'_, OwnOp>, rt: &mut BlkRuntime, out: &mut Reply)
 {
     let _ = rt.sweep.posted(msg.word(1));
-    if let Post::Ended(id, region, kept) = rt.grants.post(msg.word(0))
+    match rt.grants.post(msg.word(0))
     {
-        // No client awaits the outcome, and a failure is logged.
-        let _ = release_region(rt.dma_ep, &rt.reaper, id, &region, &kept, ipc_buf);
+        Post::Ended(id, region, kept) => rt.dma.end_region(id, &region, kept),
+        Post::Settled(kept) => drop_caps(&[kept.liveness]),
+        Post::Stale =>
+        {}
     }
     out.set_status(ipc::blk_errors::SUCCESS);
+}
+
+/// Handle the devmgr thread's [`virtio_blk::MAPPED`] report: record devmgr's
+/// answer for the region `data[0]` names ([`Grants::report`]) and signal it to the
+/// region's client. A region that has ended is left to the thread, which the
+/// answer `OUT_OF_BOUNDS` tells so.
+fn handle_mapped(msg: &Admitted<'_, OwnOp>, rt: &mut BlkRuntime, out: &mut Reply)
+{
+    let reported = RegionId::from_correlator(msg.word(0))
+        .zip(Mapping::from_wire([msg.word(1), msg.word(2)]))
+        .map(|(id, mapping)| (mapping, rt.grants.report(id, mapping)));
+    out.set_status(match reported
+    {
+        Some((mapping, Report::Recorded(kept))) =>
+        {
+            // The parent carries every right.
+            let _ = syscall::notification_send(kept.liveness, mapping.signal());
+            ipc::blk_errors::SUCCESS
+        }
+        Some((_, Report::Ended)) => ipc::blk_errors::OUT_OF_BOUNDS,
+        Some((_, Report::Known)) | None => ipc::blk_errors::SUCCESS,
+    });
 }
 
 /// A sweep queue with room for one more region's liveness binding: one
@@ -1888,7 +1782,7 @@ fn sweep_queue(rt: &mut BlkRuntime) -> Option<u64>
 /// service loop as a [`virtio_blk::SWEEP`] request on a SEND of its own,
 /// badged [`virtio_blk::SWEEPER_BADGE`], so every change to the region table
 /// is made on the service loop's thread and no lock is held across a device
-/// wait or a call to devmgr. The set holds
+/// wait. The set holds
 /// [`virtio_blk::MAX_SWEEP_QUEUES`] members. Returns the set; exits when
 /// the set, the SEND or the thread cannot be made, since a region would then
 /// outlive its client.
@@ -1982,16 +1876,42 @@ fn sweep(set: u64, sweep_ep: u64)
 
 // ── Entry point ────────────────────────────────────────────────────────────
 
+/// Start the devmgr thread ([`Dma`]) over the device's DMA capability `dma_ep`,
+/// with a SEND of its own on the service endpoint `service_ep`, badged
+/// [`virtio_blk::DMA_BADGE`]. Exits when it cannot be started, since no region
+/// would be mapped.
+fn start_dma(dma_ep: u64, service_ep: u64, reaper: Arc<Reaper>) -> Arc<Dma>
+{
+    let report_ep =
+        match syscall::cap_derive_badge(service_ep, syscall::RIGHTS_EP_SEND, virtio_blk::DMA_BADGE)
+        {
+            Ok(cap) => cap,
+            Err(e) =>
+            {
+                std::os::seraph::log!(error: "devmgr thread's endpoint cap not derived, err={e}");
+                setup_failed();
+            }
+        };
+    let Some(dma) = Dma::start(dma_ep, report_ep, reaper)
+    else
+    {
+        std::os::seraph::log!(error: "devmgr thread not started");
+        setup_failed();
+    };
+    dma
+}
+
 /// Bind the device's `interrupt` to a new notification and start the
 /// interrupt-service thread over it, with a copy of the register window at
 /// `window_va` laid out as `layout` says; returns the completion notification
-/// the thread signals and the record of its signals. Exits on any failure,
+/// the thread signals, the record of its signals, and the service loop's hold on
+/// the thread. Exits on any failure,
 /// since the driver cannot wait for its device without it.
 fn start_interrupts(
     interrupt: DeviceInterrupt,
     window_va: u64,
     layout: &RegisterLayout,
-) -> (u64, Arc<io::Relays>)
+) -> (u64, Arc<io::Relays>, IsrThread)
 {
     let relays = Arc::new(io::Relays::new());
     let irq_notification = create_notification("IRQ notification");
@@ -2005,17 +1925,19 @@ fn start_interrupts(
     // line from here on, a request in flight or not, so this driver never
     // holds a shared line masked. Its transport is a copy over the same
     // register window.
-    if !start_isr_thread(
+    let isr = start_isr_thread(
         PciTransport::new(window_va, layout),
         interrupt,
         irq_notification,
         completion,
         Arc::clone(&relays),
-    )
+    );
+    let Some(isr) = isr
+    else
     {
         std::os::seraph::log!(error: "interrupt-service thread not started");
         setup_failed();
-    }
+    };
     // Unmask a wired line at the controller (I/O APIC / APLIC): irq_register
     // leaves the entry masked, and the first irq_ack unmasks it. An MSI-X
     // target is never masked.
@@ -2023,7 +1945,56 @@ fn start_interrupts(
     {
         let _ = syscall::irq_ack(cap);
     }
-    (completion, relays)
+    (completion, relays, isr)
+}
+
+/// Start the control thread, which passes devmgr's `SUSPEND` and `RESUME` on
+/// `control_ep` to the service loop, on a SEND of its own on the service
+/// endpoint `service_ep`, badged [`virtio_blk::POWER_BADGE`]. Exits when it
+/// cannot be started, since devmgr would then wait for it in every sleep.
+fn start_power(control_ep: u64, service_ep: u64)
+{
+    let relay_ep = match syscall::cap_derive_badge(
+        service_ep,
+        syscall::RIGHTS_EP_SEND,
+        virtio_blk::POWER_BADGE,
+    )
+    {
+        Ok(cap) => cap,
+        Err(e) =>
+        {
+            std::os::seraph::log!(error: "power thread's endpoint cap not derived, err={e}");
+            setup_failed();
+        }
+    };
+    let relay = Relay::new(move |label, bound| relay_verb(relay_ep, label, bound));
+    if let Err(e) = driver_power::start(control_ep, relay)
+    {
+        std::os::seraph::log!(error: "power thread not started, {e}");
+        setup_failed();
+    }
+}
+
+/// Send the verb `label` to the service loop on `relay_ep` from the control
+/// thread, waiting at most `bound` for its answer.
+fn relay_verb(relay_ep: u64, label: u64, bound: Option<Duration>) -> Relayed
+{
+    const WOULD_BLOCK: i64 = syscall_abi::SyscallError::WouldBlock as i64;
+    const INTERRUPTED: i64 = syscall_abi::SyscallError::Interrupted as i64;
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    // SAFETY: ipc_buf is this thread's IPC buffer page, which the runtime's
+    // thread start registered.
+    match unsafe { ipc::ipc_call_within(relay_ep, &IpcMessage::new(label), ipc_buf, bound) }
+    {
+        Ok(reply) => Relayed::Answered(reply.label),
+        Err(WOULD_BLOCK) => Relayed::Withdrawn,
+        Err(INTERRUPTED) => Relayed::Interrupted,
+        Err(e) =>
+        {
+            std::os::seraph::log!(error: "power request not served, err={e}");
+            Relayed::Lost
+        }
+    }
 }
 
 /// Create a notification object; exits, logging `what`, when it cannot be
@@ -2122,7 +2093,6 @@ fn main() -> !
 
     // Create PCI transport and initialise device.
     let transport = PciTransport::new(window_va, &layout);
-    let geometry = init_device(&transport);
     let Some(interrupt) = caps.interrupt
     else
     {
@@ -2130,11 +2100,8 @@ fn main() -> !
         setup_failed();
     };
     std::os::seraph::log!(debug: "interrupt: {}", interrupt.describe());
-    if !transport.route_config(caps.interrupt)
-    {
-        std::os::seraph::log!(error: "device refused the configuration vector");
-        setup_failed();
-    }
+    let negotiated = brought_up(device::negotiate(&transport, interrupt));
+    let geometry = negotiated.geometry;
     std::os::seraph::log!(
         "disk: blocks={} block_size={}",
         geometry.capacity,
@@ -2142,14 +2109,12 @@ fn main() -> !
     );
 
     // Set up virtqueue and data buffer.
-    let (mut vq, queue_notify_off) = setup_virtqueue(&transport, &caps, ipc_buf);
-
-    // DRIVER_OK.
-    transport
-        .set_status(STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK);
+    let (mut vq, queue_notify_off, ring_addr) =
+        setup_virtqueue(&transport, interrupt, &caps, ipc_buf);
+    device::go(&transport);
 
     // Set up interrupt-driven completion.
-    let (completion, relays) = start_interrupts(interrupt, window_va, &layout);
+    let (completion, relays, isr) = start_interrupts(interrupt, window_va, &layout);
 
     // Set up I/O buffer (driver-owned page hosting request header at offset
     // 0 and status byte at offset 1024). Data segments live in the regions
@@ -2165,6 +2130,7 @@ fn main() -> !
     }
 
     let sweep_set = start_sweeper(caps.service_ep);
+    let reaper = start_reaper();
     let mut rt = BlkRuntime {
         layout: &layout,
         vq: &mut vq,
@@ -2174,23 +2140,22 @@ fn main() -> !
         relays,
         service_ep: caps.service_ep,
         wait_set: service_wait_set(caps.service_ep),
-        dma_ep: caps.dma_ep,
+        dma: start_dma(caps.dma_ep, caps.service_ep, Arc::clone(&reaper)),
         grants: Grants::new(),
         sweep: SweepQueues::new(),
         sweep_set,
-        reaper: start_reaper(),
+        reaper,
         geometry,
         device_faulted: false,
+        setup: Setup {
+            negotiated,
+            ring_addr,
+            interrupt,
+        },
+        isr,
+        hold: Hold::default(),
     };
-    // The runtime state stays with the service loop's thread: the gate holds the
-    // order alone.
-    let disk = Arc::new(Gate::new(()));
-    let control = Control::new(Arc::clone(&disk), Refuses);
-    if let Err(e) = driver_power::start(caps.control_ep, control)
-    {
-        std::os::seraph::log!(error: "power thread not started, {e}");
-        setup_failed();
-    }
+    start_power(caps.control_ep, caps.service_ep);
     report_ready(caps.devmgr_ep, ipc_buf);
-    service_loop(ipc_buf, &mut rt, &disk);
+    service_loop(ipc_buf, &mut rt);
 }

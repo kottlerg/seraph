@@ -460,7 +460,7 @@ mod tests
                 "destination reference taken, source's outstanding"
             );
             // SAFETY: the reference handed back above.
-            unsafe { release_freed(release) };
+            unsafe { release_freed(release, &mut 0) };
             assert_eq!(refcount(obj), 1);
 
             assert_moved(root, src, sib, &kids, dst_of(id_b, handle), obj);
@@ -557,7 +557,7 @@ mod tests
         );
         let Moved { handle, release } = move_ipc(a, handle, b).expect("transfer");
         // SAFETY: the reference handed back by the completed move.
-        unsafe { release_freed(release) };
+        unsafe { release_freed(release, &mut 0) };
         let dst = dst_of(ID_B, handle);
         // SAFETY: single-threaded test ownership of the leaked CSpace.
         let held = unsafe {
@@ -637,7 +637,7 @@ mod tests
         assert_eq!(release.object(), full_obj);
         assert_eq!(refcount(full_obj), REF_COUNT_LIMIT + 1);
         // SAFETY: the reference handed back above.
-        unsafe { release_freed(release) };
+        unsafe { release_freed(release, &mut 0) };
         assert_eq!(refcount(full_obj), REF_COUNT_LIMIT);
         crate::cap::unregister_cspace(ID_A);
         crate::cap::unregister_cspace(ID_B);

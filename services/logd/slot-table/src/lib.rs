@@ -71,15 +71,28 @@ pub const HISTORY_BYTES_MAX: usize = 2 * 1024 * 1024;
 /// [`HISTORY_BYTES_MAX`].
 pub const RAM_PER_HISTORY_BYTE: u64 = 2048;
 
-/// Entries a slot keeps at [`HISTORY_BYTES_MIN`] ([`Bounds::per_slot`]),
-/// scaled in proportion with the history's bytes: one sender logging without
-/// pause holds this many, so it cannot drop the last lines of a quieter or a
-/// dead sender from the history alone. Twice [`HOLD_WINDOW`], so a sender
-/// within its window, the error headroom included, never drops an entry of
-/// its own that a hold sink has not written. A retention tuning value that
-/// bounds no capacity: past it the slot's oldest entry is dropped, never a
-/// sender.
-pub const PER_SLOT_HISTORY_MIN: usize = 2 * HOLD_WINDOW;
+/// The fewest entries a slot keeps at most, whatever the history's bytes
+/// ([`Bounds::per_slot`]): the longest crash block, so a block is whole in the
+/// slot of whichever sender logs it, the crash report's own or, after the
+/// decline, the crash service's, which logd cannot tell from any other's. A
+/// retention tuning value that bounds no capacity: past it the slot's oldest
+/// entry is dropped, never a sender.
+pub const PER_SLOT_HISTORY_MIN: usize = crash_report::MAX_LINES;
+
+// A sender within its window, the error headroom included, never drops an
+// entry of its own that a hold sink has not written.
+const _: () = assert!(PER_SLOT_HISTORY_MIN >= 2 * HOLD_WINDOW);
+
+/// Bytes of history per entry a slot keeps past [`PER_SLOT_HISTORY_MIN`]: one
+/// sender logging without pause holds this share of the history's entries at
+/// most, so it cannot drop the last lines of a quieter or a dead sender from
+/// the history alone. A retention tuning value.
+pub const HISTORY_BYTES_PER_SLOT_ENTRY: usize = 8 * 1024;
+
+/// The most entries a slot keeps, at [`HISTORY_BYTES_MAX`].
+pub const PER_SLOT_HISTORY_MAX: usize = HISTORY_BYTES_MAX / HISTORY_BYTES_PER_SLOT_ENTRY;
+
+const _: () = assert!(PER_SLOT_HISTORY_MAX >= PER_SLOT_HISTORY_MIN);
 
 /// Entries of one sender a `hold` sink may have unwritten before logd
 /// refuses the sender's next message that completes a line
@@ -111,8 +124,9 @@ impl Bounds
 
     /// The bounds of a machine of `ram_bytes` of RAM: its RAM over
     /// [`RAM_PER_HISTORY_BYTE`], within [`HISTORY_BYTES_MIN`] and
-    /// [`HISTORY_BYTES_MAX`], and [`PER_SLOT_HISTORY_MIN`] scaled by the
-    /// same ratio to the floor, rounded down.
+    /// [`HISTORY_BYTES_MAX`], and an entry a slot for each
+    /// [`HISTORY_BYTES_PER_SLOT_ENTRY`] of them, at least
+    /// [`PER_SLOT_HISTORY_MIN`].
     #[must_use]
     pub fn for_ram(ram_bytes: u64) -> Self
     {
@@ -120,7 +134,7 @@ impl Bounds
         let bytes = share.clamp(HISTORY_BYTES_MIN, HISTORY_BYTES_MAX);
         Self {
             bytes,
-            per_slot: PER_SLOT_HISTORY_MIN.saturating_mul(bytes) / HISTORY_BYTES_MIN,
+            per_slot: (bytes / HISTORY_BYTES_PER_SLOT_ENTRY).max(PER_SLOT_HISTORY_MIN),
         }
     }
 
@@ -787,21 +801,11 @@ impl History
     /// back ([`unwindowed`]) instead keeps the entries a `hold` sink shows
     /// and has not written past [`Bounds::per_slot`], within
     /// [`Bounds::bytes`]: nothing else paces it to the sink, and the kernel's
-    /// records are acknowledged once written. A crash report's slot keeps at
-    /// least [`crash_report::MAX_LINES`] entries, so the one block crashd
-    /// writes in it is held whole within [`Bounds::bytes`].
+    /// records are acknowledged once written.
     fn push(&mut self, slot: &mut Slot, entry: HistoryEntry) -> u64
     {
         let keep_unwritten = unwindowed(entry.badge);
-        let per_slot = if ipc::log_labels::is_crash_report(entry.badge)
-        {
-            self.bounds.per_slot.max(crash_report::MAX_LINES)
-        }
-        else
-        {
-            self.bounds.per_slot
-        };
-        while slot.seqs.len() >= per_slot
+        while slot.seqs.len() >= self.bounds.per_slot
         {
             let free = slot.seqs.iter().position(|&seq| {
                 self.entries
@@ -2447,7 +2451,7 @@ mod tests
     fn history_stays_within_its_bound_with_more_senders_than_it_admits()
     {
         // A fresh table, as a restarted logd's, with every sender new to it,
-        // each filling its slot with the largest records: 1000 * 16 such
+        // each filling its slot with the largest records: 1000 * 82 such
         // entries are over a hundred times the bound.
         let w = largest_record();
         let record = Record::decode(w.as_bytes()).unwrap();
@@ -2977,7 +2981,8 @@ mod tests
     }
 
     // Defect caught: a history sized off the machine's RAM outside its floor
-    // or ceiling, or a slot's share not scaled with it.
+    // or ceiling, or a slot's share not scaled with it or shorter than a crash
+    // block.
     #[test]
     fn the_bounds_scale_with_ram_between_the_floor_and_the_ceiling()
     {
@@ -2987,12 +2992,19 @@ mod tests
             Bounds::for_ram(1 << 30),
             Bounds {
                 bytes: 512 * 1024,
-                per_slot: 2 * PER_SLOT_HISTORY_MIN
+                per_slot: crash_report::MAX_LINES,
+            }
+        );
+        assert_eq!(
+            Bounds::for_ram(2 << 30),
+            Bounds {
+                bytes: 1024 * 1024,
+                per_slot: 128,
             }
         );
         let top = Bounds {
             bytes: HISTORY_BYTES_MAX,
-            per_slot: PER_SLOT_HISTORY_MIN * 8,
+            per_slot: PER_SLOT_HISTORY_MAX,
         };
         assert_eq!(Bounds::for_ram(4 << 30), top);
         assert_eq!(Bounds::for_ram(u64::MAX), top);
@@ -3116,30 +3128,32 @@ mod tests
         );
     }
 
-    // Defect caught: a crash report's slot held to the per-slot bound, which
-    // at the floor is shorter than a block, so its history loses the block's
-    // head.
+    // Defect caught: a crash block whose head the per-slot bound drops from the
+    // slot it is in at the floor: the crash report's own, or the crash
+    // service's, an ordinary sender, where a block goes after the decline.
     #[test]
-    fn a_crash_reports_slot_keeps_a_whole_block_past_the_per_slot_bound()
+    fn a_whole_crash_block_stays_in_any_senders_slot()
     {
         use ipc::log_labels::crash_report_badge;
-        const _: () = assert!(crash_report::MAX_LINES > PER_SLOT_HISTORY_MIN);
-        let mut table = SlotTable::default();
-        let process = ipc::log_badges::LOG_BADGE_FIRST_CHILD + 5;
-        let report = crash_report_badge(process);
-        for _ in 0..crash_report::MAX_LINES + 4
+        let service = ipc::log_badges::LOG_BADGE_FIRST_CHILD + 4;
+        let report = crash_report_badge(ipc::log_badges::LOG_BADGE_FIRST_CHILD + 5);
+        let mut table = SlotTable::with_bounds(Bounds::for_ram(0));
+        let mut first = Vec::new();
+        for badge in [service, report]
         {
-            push(&mut table, report, INFO, b"CRASH id=0 x=y");
-            push(&mut table, process, INFO, b"line");
+            push(&mut table, badge, INFO, b"an earlier line");
+            first.push(push(&mut table, badge, INFO, b"CRASH-BEGIN"));
+            for _ in 1..crash_report::MAX_LINES
+            {
+                push(&mut table, badge, INFO, &[b'x'; LINE_BUF_SIZE]);
+            }
         }
-        let kept = seqs_of(&table, report);
-        assert_eq!(kept.len(), crash_report::MAX_LINES);
-        assert_eq!(seqs_of(&table, process).len(), PER_SLOT_HISTORY_MIN);
-        assert_eq!(
-            kept.first().copied(),
-            Some(8),
-            "the report's oldest go past MAX_LINES"
-        );
+        for (badge, begin) in [service, report].into_iter().zip(first)
+        {
+            let kept = seqs_of(&table, badge);
+            assert_eq!(kept.len(), crash_report::MAX_LINES);
+            assert_eq!(kept.first(), Some(&begin), "the block's first line stays");
+        }
         assert_eq!(table.history.bytes(), recount(&table));
     }
 

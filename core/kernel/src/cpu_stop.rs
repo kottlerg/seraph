@@ -20,6 +20,10 @@
 //! | Failed | the CPU | the firmware refused the halt (riscv64); it is online again |
 //! | Held | the requester | the CPU may not commit: a withdrawn stop, or a start |
 //!
+//! The boot CPU has no such stop. What it is asked for at its idle loop is a sleep
+//! of the machine (`system_sleep`), which stops every other CPU here first and then
+//! silences and takes out the boot CPU by the same steps.
+//!
 //! From its entry into the offline state to its halt a CPU touches only its idle
 //! stack, its per-CPU storage, the shootdown requests and the kernel image,
 //! none of which is ever unmapped or freed.
@@ -147,10 +151,7 @@ impl StopWord
 }
 
 #[cfg(not(test))]
-pub use live::stop_this_cpu;
-// Their one caller is in the debug kernel alone (see each).
-#[cfg(all(not(test), debug_assertions))]
-pub use live::{restart, stop};
+pub use live::{leave, rejoin, restart, silence, stop, stop_this_cpu, unsilence};
 
 #[cfg(not(test))]
 mod live
@@ -213,14 +214,6 @@ mod live
     ///
     /// # Safety
     /// Thread context after boot, with no lock held.
-    #[cfg_attr(
-        not(debug_assertions),
-        expect(
-            dead_code,
-            reason = "called by the debug kernel's CpuStop query alone until the sleep entry \
-                      (#1933, #1934) stops the application processors"
-        )
-    )]
     pub unsafe fn stop(cpu: usize) -> Result<(), StopError>
     {
         let index = ap_index(cpu)?;
@@ -299,14 +292,6 @@ mod live
     ///
     /// # Safety
     /// Thread context after boot, with no lock held.
-    #[cfg_attr(
-        not(debug_assertions),
-        expect(
-            dead_code,
-            reason = "as for stop: the debug kernel's CpuStop query is its one caller until \
-                      #1933 and #1934"
-        )
-    )]
     pub unsafe fn restart(cpu: usize) -> Result<(), StopError>
     {
         let index = ap_index(cpu)?;
@@ -340,17 +325,82 @@ mod live
         Ok(())
     }
 
-    /// Stop this CPU, `cpu`, when its stop is requested: called by its idle loop,
-    /// which finds the request in its run queues (`PerCpuScheduler::request_stop`).
-    /// Returns when none is, or, with interrupts enabled, when the firmware refused
-    /// it.
+    /// Stop what this CPU, `cpu`, raises by itself, its timer and its hardlockup
+    /// detector, and take it out of what others read of a CPU that ticks. It still
+    /// answers interrupts.
     ///
     /// # Safety
-    /// The idle thread of `cpu`, an application processor, with interrupts
-    /// disabled, no lock held, and nothing left that no other CPU would do or that
-    /// another waits for (`sched::holds_against_stop`).
+    /// The idle thread of `cpu`, whose timer and detector run, with interrupts
+    /// disabled.
+    pub unsafe fn silence(cpu: usize)
+    {
+        // SAFETY: the timer runs, and interrupts are disabled (contract).
+        unsafe { arch::timer::stop_this_cpu() };
+        // SAFETY: as above, on a CPU perfmon::arm_this_cpu ran on.
+        unsafe { crate::perfmon::disarm_this_cpu() };
+        // SAFETY: the idle thread, interrupts disabled, the timer stopped.
+        unsafe { crate::sched::quiesce_for_stop(cpu) };
+    }
+
+    /// Take this CPU, `cpu`, out of the online set and end what others ask of it, in
+    /// the order the `cpu_online` module documentation gives.
+    ///
+    /// # Safety
+    /// The idle thread of `cpu`, after [`silence`], with interrupts disabled until it
+    /// halts, sleeps, or enters the set again ([`rejoin`]).
+    pub unsafe fn leave(cpu: usize)
+    {
+        crate::cpu_online::leave(cpu);
+        // SAFETY: this CPU, interrupts disabled until it halts or enters again.
+        unsafe { crate::mm::tlb_shootdown::answer_at_stop(cpu) };
+        // SAFETY: ring 0 / S-mode; no thread runs here before the next start, or
+        // before the return to the idle loop, which leaves nothing to undo.
+        unsafe { arch::speculation::flush_predictions_for_stop() };
+    }
+
+    /// Put this CPU, `cpu`, which left and did not halt, online again, as at the end
+    /// of a start (`kernel_entry_ap`).
+    ///
+    /// # Safety
+    /// This CPU, after [`leave`], with interrupts still disabled.
+    pub unsafe fn rejoin(cpu: usize)
+    {
+        crate::cpu_online::enter(cpu);
+        // SAFETY: ring 0 / S-mode.
+        unsafe { arch::paging::flush_all_contexts() };
+    }
+
+    /// Start again what [`silence`] stopped, and enable interrupts.
+    ///
+    /// # Safety
+    /// The CPU's idle thread, online, after [`silence`], with no lock held.
+    pub unsafe fn unsilence()
+    {
+        // SAFETY: as at this CPU's start; it enables interrupts, on a CPU that
+        // runs its idle thread and holds no lock.
+        unsafe { arch::timer::init_ap(crate::sched::TICK_PERIOD_US) };
+        // SAFETY: the detector was disarmed by silence, and the timer runs.
+        unsafe { crate::perfmon::arm_this_cpu(false) };
+    }
+
+    /// Stop this CPU, `cpu`, when its stop is requested, or, on the boot CPU, make
+    /// the sleep it is asked for (`system_sleep`): called by the idle loop, which
+    /// finds the request in its run queues (`PerCpuScheduler::request_stop`).
+    /// Returns when none is, or, with interrupts enabled, when the firmware refused
+    /// the stop or the machine did not sleep.
+    ///
+    /// # Safety
+    /// The idle thread of `cpu` with interrupts disabled, no lock held, and nothing left
+    /// that no other CPU would do or that another waits for
+    /// (`sched::holds_against_stop`).
     pub unsafe fn stop_this_cpu(cpu: usize)
     {
+        if cpu == 0
+        {
+            // SAFETY: the caller's contract is the callee's.
+            unsafe { crate::system_sleep::sleep_requested() };
+            return;
+        }
         #[expect(
             clippy::cast_possible_truncation,
             reason = "a CPU index is below MAX_CPUS, which u32 holds"
@@ -361,39 +411,24 @@ mod live
             return;
         }
 
-        // Nothing below may raise an interrupt this CPU would not answer: first
-        // its own two sources.
-        // SAFETY: an AP whose timer init_ap started, interrupts disabled
-        // (contract).
-        unsafe { arch::timer::stop_this_cpu() };
-        // SAFETY: as above, on a CPU perfmon::arm_this_cpu ran on.
-        unsafe { crate::perfmon::disarm_this_cpu() };
-        // SAFETY: the idle thread, interrupts disabled, the timer stopped.
-        unsafe { crate::sched::quiesce_for_stop(cpu) };
-
-        // Then the set, then the requests that name this CPU, in this order
-        // (`cpu_online` module documentation).
-        crate::cpu_online::leave(cpu);
-        // SAFETY: this CPU, interrupts disabled until it halts or enters again.
-        unsafe { crate::mm::tlb_shootdown::answer_at_stop(cpu) };
-        // Before the report, since a start may follow it at once.
-        // SAFETY: ring 0 / S-mode; no thread runs here before the next start, or
-        // before the firmware's refusal, which leaves nothing to undo.
-        unsafe { arch::speculation::flush_predictions_for_stop() };
+        // Nothing after its first step may raise an interrupt this CPU would not
+        // answer.
+        // SAFETY: an AP whose timer and detector its start began, on its idle
+        // thread, interrupts disabled (contract).
+        unsafe { silence(cpu) };
+        // SAFETY: silenced above, interrupts disabled until the halt or the rejoin.
+        unsafe { leave(cpu) };
+        // Last, since a start may follow it at once.
         WORD.report(Phase::Left, index);
         // SAFETY: ring 0 / S-mode with interrupts disabled; the CPU is out of the
         // online set, and nothing waits for it.
         unsafe { arch::ap_trampoline::halt_until_start() };
 
-        // Refused: online again, as at the end of a start (`kernel_entry_ap`).
-        crate::cpu_online::enter(cpu);
-        // SAFETY: ring 0 / S-mode.
-        unsafe { arch::paging::flush_all_contexts() };
-        // SAFETY: as at this CPU's start; it enables interrupts, on a CPU that
-        // runs its idle thread and holds no lock.
-        unsafe { arch::timer::init_ap(crate::sched::TICK_PERIOD_US) };
-        // SAFETY: the detector was disarmed above, and the timer runs.
-        unsafe { crate::perfmon::arm_this_cpu(false) };
+        // Refused: the CPU runs on.
+        // SAFETY: this CPU left above, interrupts still disabled.
+        unsafe { rejoin(cpu) };
+        // SAFETY: silenced above, online again, no lock held.
+        unsafe { unsilence() };
         WORD.report(Phase::Failed, index);
     }
 }

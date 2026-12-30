@@ -941,6 +941,10 @@ const DETACH_BATCH_MEMBERS: u32 = 16;
 /// this call `ws` itself is NOT freed — the caller drops the outer
 /// `WaitSetObject` storage, after waiting out the tickets on `ws.lock`. No
 /// lock is held.
+///
+/// Out of line, so that the release of another source's waiters, which its
+/// caller makes too, saves no register for this walk.
+#[inline(never)]
 pub unsafe fn wait_set_drop(ws: *mut WaitSetState, from: &mut usize) -> bool
 {
     // SAFETY: ws valid for &mut access for the duration; the caller is

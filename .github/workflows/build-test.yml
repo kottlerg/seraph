@@ -464,6 +464,8 @@ jobs:
         # booted the ktest cells), but for the x86_64 release ktest cell's:
         # its worst there was 141.0 s, and it keeps the higher worst of the
         # 174 build-test runs from 2026-11-17 22:44 to 2026-11-18 15:28 UTC.
+        # The ktest cells' worsts leave out the 10 s that two sleeps add
+        # (integration::system_sleep_wakes), which their budgets hold.
         run: |
           case "${{ matrix.arch }}-${{ matrix.profile }}-${{ matrix.tester }}" in
             riscv64-debug-svctest)    budget=1980 ;;  # worst pass 646.0 s
@@ -477,7 +479,7 @@ jobs:
             x86_64-debug-ktest)       budget=540 ;;   # worst pass 167.0 s
             x86_64-release-svctest)   budget=1020 ;;  # worst pass 326.1 s
             x86_64-release-usertest)  budget=180 ;;   # worst pass 43.3 s
-            x86_64-release-ktest)     budget=540 ;;   # worst pass 175.8 s
+            x86_64-release-ktest)     budget=600 ;;   # worst pass 175.8 s
             *) echo "no budget for this cell" >&2; exit 1 ;;
           esac
           # The svctest boot attaches the test devices its devmgr phases drive.
@@ -534,8 +536,10 @@ jobs:
           # staging packed: a debug line of vfsd and of the fatfs vfsd spawns,
           # and none of devmgr or procmgr. The ktest boot also checks the
           # bootloader's line for the mapredo knob its staging staged, and fails
-          # on a SKIP line: at the cell's 4 CPUs and initial capability set no
-          # test's skip condition holds (docs/testing.md § Gating).
+          # on a SKIP line: at the cell's 4 CPUs and initial capability set, on
+          # a machine that offers the sleep integration::system_sleep_wakes
+          # takes (`--suspend`), no test's skip condition holds
+          # (docs/testing.md § Gating).
           checks=()
           case "${{ matrix.tester }}" in
             svctest)
@@ -553,7 +557,7 @@ jobs:
                       --fail-also 'DEBUG  \[(devmgr|procmgr)\] ') ;;
             ktest)
               checks=(--require 'mapredo knob present; redoing steps 6 and 7'
-                      --fail-also ' SKIP ') ;;
+                      --fail-also ' SKIP ' --suspend) ;;
           esac
           # The riscv64 debug ktest boot runs on the monitored idle wait
           # (docs/testing.md § Idle wait (ktest cell)), and checks that the
@@ -615,7 +619,7 @@ jobs:
           SERAPH_ACCEL=kvm xtask run --arch x86_64 \
             --runs 1 --timeout 300 --save-logs target/xtask/run-saved/kvm \
             --require 'mapredo knob present; redoing steps 6 and 7' \
-            --fail-also ' SKIP '
+            --fail-also ' SKIP ' --suspend
 
       - name: Run ${{ matrix.tester }}'s cases
         # The host-driven cases of `cargo xtask test`'s registry this cell's

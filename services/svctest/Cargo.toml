@@ -38,6 +38,9 @@ core-file = { package = "crashd-core-file", path = "../crashd/core-file" }
 # `SLOTS`: the crashd_hold_share phase has one process fault on as many threads
 # as the crash service holds faults.
 oom-hold = { package = "crashd-oom-hold", path = "../crashd/oom-hold" }
+# `parse` and `Block`: the crash_block phases read a crash report back from
+# logd's history as the host tools do.
+crash-report = { path = "../../shared/crash-report" }
 # `service::serve` and `Backend`: the iommu_gate phase runs the IOMMU drivers'
 # request loop on an endpoint of its own.
 iommu-core = { path = "../drivers/iommu/core" }

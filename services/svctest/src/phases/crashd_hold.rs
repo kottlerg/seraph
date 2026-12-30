@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use super::crashd::{cores, is_fault_exit};
 use super::procmgr::{logd_history_each, logd_newest_seq};
+use super::progress::Progress;
 use super::session_servers::ServersUp;
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
@@ -73,9 +74,6 @@ const SHARE_ATTEMPTS: u32 = 5;
 /// How long the phase waits for a fixture to exit, past the stall for the
 /// fixtures whose hold times out.
 const OOM_WAIT: Duration = Duration::from_secs(30);
-/// How long the phase waits for the crash service's lines after a fixture's
-/// exit, which it logs after its reply. A test wait bound.
-const LOG_WAIT: Duration = Duration::from_secs(10);
 /// How often the phase reads a child's state, or logd's history, while it waits.
 const POLL: Duration = Duration::from_millis(20);
 /// Bytes of stack the phase touches before a window, below its frame.
@@ -202,9 +200,7 @@ impl Faulter
             {
                 return false;
             }
-            let hit = contains(entry.bytes, needle)
-                && address_of(entry.bytes).is_some_and(|addr| part.contains(&addr));
-            lines = lines.saturating_add(usize::from(hit));
+            lines = lines.saturating_add(usize::from(names(entry.bytes, needle, part)));
             true
         });
         lines
@@ -234,6 +230,20 @@ impl Faulter
             }
             std::thread::sleep(POLL);
         }
+    }
+
+    /// Wait for a line [`Self::logged`] counts, which the crash service logs
+    /// after its reply: the reason once [`Progress`] ends the wait first. A
+    /// failed read is read again.
+    fn await_line(&self, needle: &[u8]) -> Result<(), String>
+    {
+        Progress::new(self.query).until(POLL, |progress| {
+            let mut held = false;
+            progress.read(|entry| {
+                held |= entry.seq > self.since && names(entry.bytes, needle, &self.region);
+            });
+            held.then_some(())
+        })
     }
 
     /// Whether each of `threads` equal parts of the region has a fault the crash
@@ -304,6 +314,12 @@ impl Faulter
 fn contains(haystack: &[u8], needle: &[u8]) -> bool
 {
     haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Whether the line `bytes` holds `needle` and names an address in `part`.
+fn names(bytes: &[u8], needle: &[u8], part: &Range<u64>) -> bool
+{
+    contains(bytes, needle) && address_of(bytes).is_some_and(|addr| part.contains(&addr))
 }
 
 /// The address the line `bytes` gives after ` addr=0x`.
@@ -474,10 +490,9 @@ fn check_reported(caps: &Caps, phase: &str, stall: Duration)
         "{phase}: oom-touch (timeout): {died} after {died_after:?}: the fault was not held and \
          declined"
     );
-    assert!(
-        toucher.await_logged(CRASH_LINE, LOG_WAIT),
-        "{phase}: oom-touch (timeout): no crash report names an address it wrote"
-    );
+    toucher.await_line(CRASH_LINE).unwrap_or_else(|why| {
+        panic!("{phase}: oom-touch (timeout): no crash report names an address it wrote: {why}")
+    });
     let new: Vec<String> = cores().difference(&before).cloned().collect();
     assert!(
         new.is_empty(),
@@ -602,7 +617,7 @@ fn share_once(caps: &Caps, phase: &str) -> bool
          needed",
         toucher.line()
     );
-    if toucher.logged(HELD_LINE) == 0 || !crowd.await_logged(CUT_LINE, LOG_WAIT)
+    if toucher.logged(HELD_LINE) == 0 || crowd.await_line(CUT_LINE).is_err()
     {
         return false;
     }
@@ -630,10 +645,9 @@ fn hold_forged_phase(caps: &Caps)
             "{phase}: oom-forge {code}: {status}, {:?}: the forged fault did not end it",
             forger.line()
         );
-        assert!(
-            forger.await_logged(CRASH_LINE, LOG_WAIT),
-            "{phase}: oom-forge {code}: no crash report names the address it wrote"
-        );
+        forger.await_line(CRASH_LINE).unwrap_or_else(|why| {
+            panic!("{phase}: oom-forge {code}: no crash report names the address it wrote: {why}")
+        });
         assert_eq!(
             forger.logged(HELD_LINE),
             0,

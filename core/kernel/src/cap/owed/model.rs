@@ -289,7 +289,12 @@ impl State
         let object = |at: NonNull<KernelObjectHeader>| u8::try_from(at.addr().get() / 64 - 1);
         let todo = RefCell::new(Vec::new());
         let release = |freed: FreedRef| {
-            todo.borrow_mut().push(Do::Release {
+            let mut todo = todo.borrow_mut();
+            if freed.receives().used
+            {
+                todo.push(Do::Wake);
+            }
+            todo.push(Do::Release {
                 object: object(freed.object()).unwrap(),
                 own: freed.origin() == Origin::Own,
             });
@@ -306,7 +311,6 @@ impl State
                         let odd = core::ptr::eq(count.0, &raw const releases.under_way[1]);
                         Do::Uncount(u8::from(odd))
                     }
-                    Act::Wake(_) => Do::Wake,
                 };
                 todo.borrow_mut().push(next);
             };

@@ -269,6 +269,12 @@ service executes as built, since procmgr verified it.
   `acpid_request` (`services/devmgr/firmware/src/acpid_request.rs`), each held to its layout under
   the parser rule, and the words of the other requests devmgr answers without its control thread by
   `worker_request` (`services/devmgr/firmware/src/worker_request.rs`), held to theirs the same way.
+- devmgr gives acpid an interrupt line only as its own reading of the firmware's tables describes
+  it: the SCI by the FADT, and an interrupt that the `_CRS` of a Generic Event Device names in the
+  DSDT or an SSDT, with that reading's trigger and polarity. What acpid asks for selects from that
+  list and adds nothing to it, so neither a compromised acpid nor the AML it runs gets another
+  device's line (`EventLines::resolve` in `services/devmgr/firmware/src/event_lines.rs`;
+  [services/acpid/docs/devmgr.md](../services/acpid/docs/devmgr.md) § Event lines).
 - logd checks every request on the master log endpoint against `log_labels::TABLE`
   (`services/logd/src/main.rs`) and every request on a session's log endpoint against
   `log_labels::SESSION_TABLE` (`services/logd/src/sessions.rs`), through the same gate before any
@@ -303,8 +309,8 @@ service executes as built, since procmgr verified it.
   partition grant's endpoint against the same table, moves data only on the badge of a region it
   registered, registers a partition only for a badge that carries `blk_labels::MOUNT_AUTHORITY`, and
   ends a partition grant only on the grant cap that registration returned, which the partition's
-  holder never has. The requests of its own sweeper thread come on a badge of a kind no client's
-  capability carries, against `SWEEP_TABLE` (`services/drivers/virtio/blk/src/lib.rs`).
+  holder never has. The requests of its own sweeper and devmgr threads come on badges of a kind no
+  client's capability carries, against `OWN_TABLE` (`services/drivers/virtio/blk/src/lib.rs`).
 - The test fixtures that serve an endpoint, which no default image holds, check their requests the
   same way: `stopsrc`, `memhog` and `crasher` against `stopsrc_labels::TABLE`,
   `memhog_labels::TABLE` and `restart_probe_labels::TABLE` (`services/fixtures/service-modes/src`),
@@ -685,8 +691,16 @@ service executes as built, since procmgr verified it.
   with every other holder's and after vfsd's (`next_turn` in
   `services/drivers/virtio/blk/src/main.rs`), and one step of the clean-up of each region or
   grant it ended in turn with every other's (`Reaper` in
-  `shared/cap-reaper/src/reaper.rs`), a device's DMA mappings in devmgr
-  (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`),
+  `shared/cap-reaper/src/reaper.rs`), what was derived from a capability sessiond gave a session,
+  ended likewise past one call (`services/sessiond/src/ends.rs`), the copies a session's reader
+  derived from its log subscription's token, which logd revokes on such a thread too, one step of
+  each ended subscription in turn (`revoke_ended_readers` in `services/logd/src/main.rs`), what a
+  client of a filesystem driver or of the view service derived from a page it was lent, a liveness
+  capability, a socket's or a FIFO's capability or a job badge, of which one request or sweep ends
+  at most `FIRST_CALLS` with one call each and leaves the rest to such a thread
+  (`services/fs/session/src/ends.rs`), a
+  device's DMA mappings in devmgr (`MAX_MAPPINGS_PER_DEVICE` in
+  `services/devmgr/firmware/src/dma.rs`),
   the requests that hold one of devmgr's registry workers
   while they wait for its control thread, at most as many of one badge as acpid has threads that
   call it and one fewer in all than the workers (`Waits` in
@@ -878,14 +892,14 @@ service executes as built, since procmgr verified it.
   it: those of its own tree, all of them in turn, and one of each other tree of its class for each
   teardown it makes. The part that grows runs in the fair class, below the services' levels, and
   lasts longer while they are busy. It gives way to them between its syscalls and between two steps
-  of the deletes that free the process's `CSpace` and address space, none of which grows with the
-  capabilities the process held but the step that ends the mappings of an `Mmio` object, which the
-  process needs a device capability for
+  of the deletes that free the process's threads, `CSpace` and address space, none of which grows
+  with the capabilities the process held but the step that ends the mappings of an `Mmio` object,
+  which the process needs a device capability for
   ([capability-internals.md](../core/kernel/docs/capability-internals.md#teardown) § Teardown). So
-  two sessions that end such processes can keep a
-  third session's processes waiting for their teardown, one teardown of each session between two of
-  its own, and a service that ends them can do so to another service, whose restart then waits, by
-  svcmgr's retries, for the memory of its last instance
+  two sessions that end such processes can keep a third session's processes waiting for their
+  teardown, one teardown of each session between two of its own, and a service that ends them can do
+  so to another service, whose restart then waits, by svcmgr's retries, for the memory of its last
+  instance
   ([services/svcmgr/docs/restart-protocol.md](../services/svcmgr/docs/restart-protocol.md)). A
   client's memory stays charged to it until the teardown, so the delay gives it none.
 - A session's compromised view service chooses which verified seal of the profile's leader runs.
@@ -905,12 +919,12 @@ service executes as built, since procmgr verified it.
   unfinished revoke beside each, so a client whose processes end one after another can take half of
   it while procmgr's releases wait for a CPU, and an object left to it then takes twice as long. A
   client that keeps leaving large objects can take that thread's share of a contended CPU, and
-  delays the reclaim of what other processes left behind its own: their memory, and the `NoReceiver`
-  of callers on an endpoint. Its backlog is bounded by the memory it paid for, which stays debited
-  until the reaper has freed it, so it runs out of its own memory and takes none of another's. A
-  holder of real-time priority on every CPU, which no client has by default, can hold the reaper
-  back for as long as it runs
-  ([scheduling-internals.md](../core/kernel/docs/scheduling-internals.md) § Reaper Thread).
+  delays the reclaim of what other processes left behind its own: their memory, the `NoReceiver` of
+  callers on an endpoint, and the return of receivers whose receives a revoke, a move or a call
+  ended. Its backlog is bounded by the memory it paid for, which stays debited until the reaper has
+  freed it, so it runs out of its own memory and takes none of another's. A holder of real-time
+  priority on every CPU, which no client has by default, can hold the reaper back for as long as it
+  runs ([scheduling-internals.md](../core/kernel/docs/scheduling-internals.md) § Reaper Thread).
 - A server that deletes the last capability to an `Mmio` or `IoPort` object a client sent it
   withdraws the mappings and bindings the client made through it, in its own thread, because the
   delete and the revoke of such a capability promise that they are gone. An object holds at most
@@ -929,6 +943,13 @@ service executes as built, since procmgr verified it.
   had below it, each of which it paid for, and its own derives shorten the tree as theirs do
   ([capability-internals.md](../core/kernel/docs/capability-internals.md#unfinished-revokes)
   § Unfinished Revokes).
+- A compromised acpid can hold masked each interrupt line devmgr gives it, by not acknowledging it.
+  A device the firmware put on the same line then signals no interrupt, and while the line owes its
+  acknowledgement the kernel refuses every system sleep (§ System Sleep).
+- The firmware's AML can power the machine off: a `Notify` of a control-method power button with the
+  value 0x80, by any method acpid runs, is a press, whether or not a person made one. Firmware is
+  trusted (§ Scope), so this counts as its fault and no attack, but a method that notifies without a
+  look at its device ends the run at the first signal of its line.
 - A server that receives through a Receive capability a client sent it pays, when it deletes the
   capability, for the end of every receive waiting on that endpoint, the client's included ([IPC
   Design § Endpoints](ipc-design.md#endpoints)). A server that receives on an endpoint it was sent,
@@ -1827,15 +1848,10 @@ configuration role ([signing.md](signing.md)).
 
 ## System Sleep
 
-Implementation status: in part. No path suspends the system today. The kernel's entry exists with
-its checks, and refuses with `NotSupported` where the machine would go to sleep, since no resume
-path exists (`core/kernel/src/syscall/sleep.rs`). [power-management.md](power-management.md) is
-authoritative for this boundary; this section summarizes what it defends. The work left is Issues
-[#1933](https://github.com/kottlerg/seraph/issues/1933) and
-[#1934](https://github.com/kottlerg/seraph/issues/1934) (the resume paths),
-[#1937](https://github.com/kottlerg/seraph/issues/1937) (the IOMMU),
-[#1938](https://github.com/kottlerg/seraph/issues/1938) and
-[#1939](https://github.com/kottlerg/seraph/issues/1939) (the drivers devmgr keeps) and
+Implementation status: in part. No service asks for a sleep today. The kernel's entry and its resume
+path are complete on both architectures (`core/kernel/src/system_sleep.rs`).
+[power-management.md](power-management.md) is authoritative for this boundary; this section
+summarizes what it defends. The work left is Issue
 [#1941](https://github.com/kottlerg/seraph/issues/1941) (the request).
 
 **Attacker.** A process that holds the authority to sleep, or that asks for a sleep without it; and
@@ -1850,7 +1866,7 @@ nothing verifies memory afterwards. The kernel trusts firmware to jump to the ad
 gave it, to leave alone the memory its own map gives to the system, and to start no DMA of its own
 that outlives it.
 
-**Mitigations.** Each says whether it is in place; a planned one comes with the Issues above.
+**Mitigations.** Each says whether it is in place; a planned one comes with the Issue above.
 
 - Only the kernel chooses where it resumes. In place: `SYS_SYSTEM_SLEEP` takes no address and
   refuses a word it does not define, `SYS_SBI_CALL` rejects System Suspend whatever rights its
@@ -1858,8 +1874,10 @@ that outlives it.
   whole run ([cpu-stop.md](../core/kernel/docs/cpu-stop.md) § The restart). The kernel also drops
   the handover's sleep record when the FACS lies in memory or an aperture it mints a boot capability
   over, the RSDP's page and the device tree among them (`SleepRegisters::check`,
-  `platform::init_sleep`). Planned: the write of the resume address
-  ([power-management.md](power-management.md) § The Sleep Entry).
+  `platform::init_sleep`). In place too: the kernel gives the firmware the startup page as the
+  resume address, on x86-64 through the FACS waking vector and on riscv64 as SUSP's argument
+  ([power-management.md](power-management.md) § The Sleep Entry). The page is mapped, writable and
+  executable, only from just before the entry to the wake or the refusal, while no other CPU runs.
 - A sleep needs a capability. In place: the kernel refuses a caller without one before it reads the
   state of any interrupt line. On x86-64 it is the capability over the sleep control register, which
   acpid and pwrmgr hold and which already lets its holder power the machine off; devmgr keeps the
@@ -1870,7 +1888,9 @@ that outlives it.
   takes the drivers and the devices down on a badge right of their own, `SLEEP_AUTHORITY`, on a name
   svcmgr gives to no caller and that no product recipe seeds. Planned: devmgr keeps the `Suspend`
   right, pwrmgr holds a derivation, and a client asks pwrmgr, under a badge right of its own. What a
-  misuse costs is availability until something wakes the machine.
+  misuse costs is availability until something wakes the machine. The authority is judged at the
+  call and not held through the sleep, so a revoke that returns while a sleep is under way does not
+  cancel it: the machine still sleeps once.
 - Bus mastering is off on every function and bridge from before the sleep until the IOMMU translates
   again, or until devmgr has failed closed and withdrawn every confined device. In place in devmgr's
   device phase, which no sleep uses yet. A RISC-V IOMMU's own function and the bridges above it are
@@ -1882,8 +1902,14 @@ that outlives it.
   ([power-management.md](power-management.md) § DMA until the IOMMU is back).
 - A wake event that arrives as the machine goes to sleep refuses the entry, and the kernel checks
   for one last. In place: every wired line goes to the boot CPU, and the check
-  (`irq::lines_admit_sleep`). Planned: the stop of the other CPUs before it, by the stop that
-  exists ([power-management.md](power-management.md) § An event that arrives before the sleep).
+  (`irq::lines_admit_sleep`) follows the stop of every other CPU, with interrupts disabled from it
+  to the entry ([power-management.md](power-management.md) § An event that arrives before the
+  sleep).
+- One sleep runs at a time, and a caller whose Thread object is freed in one keeps no later one out.
+  In place (`system_sleep::Operation`). Two callers do keep later ones out: one whose address space
+  is held, until it runs or its Thread object is freed, and one that has exited, killed included,
+  while a capability keeps its Thread object. Accepted: the first takes a capability over that space
+  and the second one that names the thread, and the cost is a sleep that does not happen.
 
 **Fuzz targets and proof harnesses.** None.
 

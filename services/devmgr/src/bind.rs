@@ -46,6 +46,7 @@ use firmware::records::{PlatformRecord, PlatformRecords};
 use firmware::resource::{CarveError, Carved, SpanTable};
 use firmware::restart::{CREATE_RETRY_LIMIT, RecordId, Retries, Teardown};
 use firmware::roster::Roster;
+use firmware::withdrawal::{Taken, Withdraw};
 use restart_budget::RestartBudget;
 use syscall_abi::PAGE_SIZE;
 
@@ -1612,8 +1613,7 @@ fn bind_platform(
         }
         spawn::DriverSpawn::Unbootstrapped(child) =>
         {
-            dev_caps.take_from_driver();
-            spawn::destroy_child(child.process_handle, ipc_buf);
+            withdraw_platform(Some(&dev_caps), child.process_handle, ipc_buf);
             endpoints.release();
             dev_caps.release();
         }
@@ -1713,6 +1713,7 @@ fn carve_platform_device(
                 dev.release();
                 return None;
             }
+            dev.wakes = record.line().is_some_and(|line| line.wake);
         }
         None if decl.interrupt.need == InterruptNeed::Required =>
         {
@@ -1780,14 +1781,8 @@ fn platform_wired(
     {
         return None;
     }
-    let (line, mode, isa) = record.resources().find_map(|r| match r
-    {
-        CrsResource::Interrupt {
-            line, mode, isa, ..
-        } => Some((line, mode, isa)),
-        CrsResource::Mmio { .. } | CrsResource::IoPort { .. } => None,
-    })?;
-    let (gsi, mode) = arch::current::platform_line(carve.irq_range, line, mode, isa);
+    let line = record.line()?;
+    let (gsi, mode) = arch::current::platform_line(carve.irq_range, line.line, line.mode, line.isa);
     match carve.irq_range.exclusive_line(gsi, mode)
     {
         Ok(cap) => Some((cap, mode)),
@@ -1815,6 +1810,9 @@ pub struct PlatformDeviceCaps
     /// the bind and the registry as a few words.
     resources: Vec<Resource>,
     pub device_badge: u64,
+    /// Whether the device's driver was given an interrupt line, and the line
+    /// can wake the machine from a sleep.
+    pub wakes: bool,
 }
 
 impl PlatformDeviceCaps
@@ -1826,6 +1824,7 @@ impl PlatformDeviceCaps
         Some(Self {
             resources: bound_resources()?,
             device_badge: 0,
+            wakes: false,
         })
     }
 
@@ -1842,10 +1841,10 @@ impl PlatformDeviceCaps
         &self.resources
     }
 
-    /// Take the device from its driver, live or dead: revoke every copy
-    /// derived from the caps devmgr keeps, so the driver reaches its
-    /// registers and line no more.
-    pub fn take_from_driver(&self)
+    /// Take the device from its driver, stopped by then
+    /// ([`withdraw_platform`]): revoke every copy derived from the caps
+    /// devmgr keeps.
+    fn take_from_driver(&self)
     {
         for resource in self.resources()
         {
@@ -2949,14 +2948,15 @@ fn msix_table(
 /// already holds gets one too. `None`, logged, when no cap can be had for it.
 fn acquire_single_irq_cap(gsi: u32, irq_range: &mut IrqRangeAllocator) -> Option<u64>
 {
-    match irq_range.line_cap(gsi)
+    let mode = irq_range.line_mode(gsi);
+    match irq_range.line_cap(gsi, mode)
     {
         Ok(cap) =>
         {
             std::os::seraph::log!(
                 debug: "IRQ cap for GSI {}, mode={:#x}",
                 u64::from(gsi),
-                irq_range.line_mode(gsi)
+                mode
             );
             Some(cap)
         }
@@ -3329,29 +3329,31 @@ impl PciDeviceCaps
         }
     }
 
-    /// Take the device from its driver, live or dead, so its DMA is stopped
-    /// before the driver's frames, and the frames its mappings reach, are
-    /// freed: withdraw its DMA grant ([`dma::DmaGrant::withdraw`]), so the
-    /// driver maps nothing more and an IOMMU, where one confines the device,
-    /// blocks it; then stop and reset the device ([`Self::stop_and_reset`]).
-    /// Returns whether the device can no longer reach the driver's memory:
-    /// an IOMMU blocks it, or it is known to be quiet. Only then does it let
+    /// Take the device from its driver, stopped by then
+    /// ([`withdraw_device`]), so its DMA is stopped before the driver's
+    /// frames, and the frames its mappings reach, are freed: withdraw its DMA
+    /// grant ([`dma::DmaGrant::withdraw`]), so no holder of a copy maps
+    /// anything more and an IOMMU, where one confines the device, blocks it;
+    /// then stop and reset the device ([`Self::stop_and_reset`]). The device
+    /// can no longer reach the driver's memory ([`Taken::unreachable`]) when
+    /// an IOMMU blocks it or it is known to be quiet. Only then does this let
     /// go of the holds of the device's mappings and delete the Memory caps it
     /// kept for them ([`dma::Withdrawal::release`];
-    /// `firmware::dma::settle_withdrawal` decides). `false`, logged, means
+    /// `firmware::dma::settle_withdrawal` decides). Otherwise, logged,
     /// the device may still be accessing the driver's memory and the mapped
     /// frames, and those holds and caps stay for the boot
     /// ([`dma::Withdrawal::quarantine`]). A device with no DMA grant is
-    /// stopped and reset all the same, and its result returned. Returns that
-    /// first, then whether the device was confirmed quiet
-    /// ([`Self::stop_and_reset`]).
-    fn take_from_driver(&self) -> (bool, bool)
+    /// stopped and reset all the same.
+    fn take_from_driver(&self) -> Taken
     {
         let Some(dma) = &self.dma
         else
         {
             let quiet = self.stop_and_reset();
-            return (quiet, quiet);
+            return Taken {
+                unreachable: quiet,
+                quiet,
+            };
         };
         let withdrawal = dma.withdraw();
         let mut quiet = false;
@@ -3359,19 +3361,20 @@ impl PciDeviceCaps
             quiet = self.stop_and_reset();
             quiet
         });
-        match settled
+        let unreachable = match settled
         {
             firmware::dma::WithdrawnMappings::Release =>
             {
                 withdrawal.release();
-                (true, quiet)
+                true
             }
             firmware::dma::WithdrawnMappings::Quarantine =>
             {
                 withdrawal.quarantine();
-                (false, quiet)
+                false
             }
-        }
+        };
+        Taken { unreachable, quiet }
     }
 
     /// Clear the function's Bus Master Enable, revoke every cap derived from
@@ -3425,78 +3428,139 @@ impl PciDeviceCaps
     }
 }
 
-/// Withdraw the driver `child` names, live or dead, from the device
-/// `dev_caps` holds, in the order services/devmgr/docs/responsibilities.md
-/// § Responsibilities states: take the device from the driver
-/// ([`PciDeviceCaps::take_from_driver`]: Bus Master Enable cleared before the
-/// BAR caps are taken, then Interrupt Disable and the message-signaled
-/// enables, then the reset), so it neither performs DMA nor signals an
-/// interrupt with no driver to take it; then
-/// destroy the driver, a no-op for one procmgr has reaped. For a driver
-/// procmgr holds the memory of, its held memory is released on its release
-/// token ([`spawn::destroy_and_release`]) only when the device is confirmed
-/// quiet; otherwise it stays held for the rest of the boot
-/// ([`spawn::destroy_held`]), since the device may still be writing it. One
-/// reset per withdrawal; both caps of `child` are consumed. Returns what the
-/// withdrawal left: whether the device was confirmed quiet
-/// ([`PciDeviceCaps::stop_and_reset`]), which an IOMMU's block of the device
-/// does not stand in for, and whether the driver's DMA hold is released: it
-/// held none, or its held memory was released.
+/// A driver under withdrawal: its process, the badge of its device, and what
+/// takes that device from it.
+struct Withdrawn<T>
+{
+    child: spawn::HeldChild,
+    device_badge: u64,
+    take: T,
+    ipc_buf: *mut u64,
+}
+
+impl<T: FnMut() -> Taken> Withdraw for Withdrawn<T>
+{
+    fn stop(&mut self)
+    {
+        if self.child.process_handle != 0
+        {
+            spawn::send_destroy(self.child.process_handle, self.ipc_buf);
+        }
+    }
+
+    fn take(&mut self) -> Taken
+    {
+        (self.take)()
+    }
+
+    fn holds_memory(&self) -> bool
+    {
+        self.child.release_token != 0
+    }
+
+    fn release(&mut self) -> bool
+    {
+        let released = spawn::release_held(self.child.release_token, self.ipc_buf);
+        if released
+        {
+            std::os::seraph::log!(
+                "device {}: driver withdrawn, its memory released",
+                self.device_badge
+            );
+        }
+        released
+    }
+
+    fn quarantine(&mut self)
+    {
+        std::os::seraph::log!(
+            warn: "device {}: not confirmed quiet, driver memory held for the boot",
+            self.device_badge
+        );
+    }
+}
+
+/// Withdraw the driver `child` names, live or dead, from the device of badge
+/// `device_badge`, which `take` takes from it, in the order
+/// services/devmgr/docs/responsibilities.md § Responsibilities states
+/// ([`firmware::withdrawal::withdraw`]): destroy the driver, so it runs no
+/// more when it loses its registers, then take the device, then release its
+/// held memory when the device can no longer reach it. Both caps of `child`
+/// are consumed: without its token, a hold not released stays for the rest of
+/// the boot. Returns what the withdrawal left.
+fn withdraw_child(
+    child: spawn::HeldChild,
+    device_badge: u64,
+    take: impl FnMut() -> Taken,
+    ipc_buf: *mut u64,
+) -> Teardown
+{
+    let teardown = firmware::withdrawal::withdraw(&mut Withdrawn {
+        child,
+        device_badge,
+        take,
+        ipc_buf,
+    });
+    for cap in [child.process_handle, child.release_token]
+    {
+        if cap != 0
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+    }
+    teardown
+}
+
+/// Withdraw the driver `child` names, live or dead, from the PCI device
+/// `dev_caps` holds ([`withdraw_child`],
+/// [`PciDeviceCaps::take_from_driver`]), with one reset. For a driver
+/// procmgr holds the memory of, that memory is released only when the device
+/// can no longer reach it; otherwise it stays held for the rest of the boot,
+/// since the device may still be writing it. Returns whether the device was
+/// confirmed quiet ([`PciDeviceCaps::stop_and_reset`]), which an IOMMU's
+/// block of the device does not stand in for, and whether the driver's DMA
+/// hold is released: it held none, or its held memory was released.
 pub fn withdraw_device(
     dev_caps: &PciDeviceCaps,
     child: spawn::HeldChild,
     ipc_buf: *mut u64,
 ) -> Teardown
 {
-    let (unreachable, quiet) = dev_caps.take_from_driver();
-    let released = release_hold(dev_caps, child, unreachable, ipc_buf);
-    Teardown { quiet, released }
+    withdraw_child(
+        child,
+        dev_caps.device_badge,
+        || dev_caps.take_from_driver(),
+        ipc_buf,
+    )
 }
 
-/// Destroy the driver `child` names and release its held memory when the
-/// device can no longer reach it (`unreachable`); whether its DMA hold is
-/// released (see [`withdraw_device`]).
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "`unreachable` is data: what taking the device from its driver confirmed"
-)]
-fn release_hold(
-    dev_caps: &PciDeviceCaps,
-    child: spawn::HeldChild,
-    unreachable: bool,
+/// Withdraw the driver of the process handle `process_handle`, live or dead,
+/// which has no PCI device, from the platform record's device `dev_caps`
+/// holds, if it has one ([`withdraw_child`],
+/// [`PlatformDeviceCaps::take_from_driver`]). The handle is consumed.
+pub fn withdraw_platform(
+    dev_caps: Option<&PlatformDeviceCaps>,
+    process_handle: u64,
     ipc_buf: *mut u64,
-) -> bool
+) -> Teardown
 {
-    if child.process_handle == 0
-    {
-        return child.release_token == 0;
-    }
-    if child.release_token == 0
-    {
-        spawn::destroy_child(child.process_handle, ipc_buf);
-        true
-    }
-    else if unreachable
-    {
-        let released = spawn::destroy_and_release(child, ipc_buf);
-        if released
+    let child = spawn::HeldChild {
+        process_handle,
+        release_token: 0,
+    };
+    let take = || {
+        if let Some(dev_caps) = dev_caps
         {
-            std::os::seraph::log!(
-                "device {}: driver withdrawn, its memory released",
-                dev_caps.device_badge
-            );
+            dev_caps.take_from_driver();
         }
-        released
-    }
-    else
-    {
-        std::os::seraph::log!(
-            warn: "device {}: not confirmed quiet, driver memory held for the boot",
-            dev_caps.device_badge
-        );
-        spawn::destroy_held(child, ipc_buf);
-        false
-    }
+        // A platform device has no DMA.
+        Taken {
+            unreachable: true,
+            quiet: true,
+        }
+    };
+    let device_badge = dev_caps.map_or(0, |d| d.device_badge);
+    withdraw_child(child, device_badge, take, ipc_buf)
 }
 
 /// A cap devmgr carved on a function's BARs: the cap with the range it

@@ -56,7 +56,7 @@ use worker_pool::WorkerPool;
 
 use crate::deadline::{Deadline, FALLTHROUGH_TIMEOUT_MS};
 use crate::endpoint::Halves;
-use crate::partition::{BlockCalls, BlockFault};
+use crate::partition::{BlockCalls, BlockFault, Unread};
 
 /// Number of threads that recv on the service endpoint. A concurrency knob
 /// that bounds no capacity: a request that finds every handler busy waits in
@@ -75,7 +75,8 @@ use crate::partition::{BlockCalls, BlockFault};
 /// the root fs driver) nor the discovery of new disks a `MOUNT` and each
 /// `GET_SWAP_PARTITION` run before their role lookup: devmgr's `QUERY_DEVICE`,
 /// the GPT reads of each new disk and the registration and unregistration of a
-/// scratch page around them, and the forced unmount of a mount on a new disk
+/// scratch page around them, with a bounded wait for devmgr to map it, and the
+/// forced unmount of a mount on a new disk
 /// found withdrawn, which blocks as an `UNMOUNT` does. A `GET_SWAP_PARTITION`
 /// handler also waits for the discovery lock, held across one discovery, and
 /// for the swap lock, which its holder keeps across a hand-out: one
@@ -408,7 +409,22 @@ fn main() -> !
     std::os::seraph::log!(debug: "querying devmgr for block devices");
     let mut discovery =
         partition::Discovery::new(caps.block_class, caps.memmgr_ep, caps.self_aspace);
-    let disks = discovery.discover(ipc_buf);
+    let mut disks = discovery.discover(Unread::Wait, ipc_buf);
+    // The boot disk is told from every disk at its location, so a disk that may be
+    // it and is not read yet, since its driver waits for devmgr, is waited for,
+    // logged each minute, until it is read or its driver refuses or fails. Without
+    // it there is no root filesystem, so a devmgr that never answers holds the
+    // startup here. Any other disk is left to a later discovery.
+    while discovery.may_hold_boot_disk(caps.boot_device.location.as_ref())
+    {
+        let found = discovery.discover(Unread::Wait, ipc_buf);
+        if disks.try_reserve(found.len()).is_err()
+        {
+            std::os::seraph::log!(emergency: "FATAL: no memory to hold the disks");
+            setup_failed();
+        }
+        disks.extend(found);
+    }
     if disks.is_empty()
     {
         std::os::seraph::log!(error: "no block device available");
@@ -1857,23 +1873,23 @@ pub(crate) fn held_disk_cap(rt: &VfsdRuntime, disk: usize) -> Option<u64>
 }
 
 /// Query devmgr for the disks it served since the last discovery and hold
-/// each one ([`partition::Discovery::discover`]). Disks the table has no
-/// room for are released, and the next discovery queries them again.
+/// each one, with those an earlier discovery left unread that can be read now
+/// ([`partition::Discovery::discover`]). Disks the table has no
+/// room for are left to the next discovery.
 fn discover_new_disks(rt: &VfsdRuntime, ipc_buf: *mut u64)
 {
     // The discovery lock is held until the new disks are in the table, so a
     // concurrent MOUNT's discovery, which finds none of them, looks them up
     // after they are held.
     let mut discovery = rt.discovery.lock();
-    let found = discovery.discover(ipc_buf);
+    let found = discovery.discover(Unread::Look, ipc_buf);
     hold_new_disks(rt, discovery, found, ipc_buf);
 }
 
 /// Append the disks `found`, which `discovery` just found, to the disk
 /// table, holding `discovery` until they are, then ask devmgr again
 /// whether it serves each one ([`watch::probe_disk`]). When the table has
-/// no room, their caps are deleted and `discovery` queries them again on
-/// its next run.
+/// no room, `discovery` keeps them for its next run.
 fn hold_new_disks(
     rt: &VfsdRuntime,
     mut discovery: lock::Held<'_, partition::Discovery>,
@@ -1881,22 +1897,17 @@ fn hold_new_disks(
     ipc_buf: *mut u64,
 )
 {
-    let Some(first) = found.first().map(|d| d.ordinal)
-    else
+    if found.is_empty()
     {
         return;
-    };
+    }
     let mut disks = rt.disks.lock();
     let start = disks.len();
     if disks.try_reserve(found.len()).is_err()
     {
         drop(disks);
         std::os::seraph::log!(warn: "no memory to hold {} new disks", found.len());
-        discovery.rewind(first);
-        for disk in found
-        {
-            log_cap_delete("unheld disk", disk.blk_ep);
-        }
+        discovery.put_back(found);
         return;
     }
     disks.extend(found);

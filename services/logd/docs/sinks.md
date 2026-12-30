@@ -17,7 +17,7 @@ journal the sinks write from, the serial and framebuffer outputs as two sinks wi
 writer thread each, the hold window and its `WINDOW_FULL` refusal, the serial sink's `hold` pace
 (its writes of an entry as plain chunks and then a zero-length `SERIAL_WRITE_SENT` barrier, its
 cursor moving once the entry is sent) and the framebuffer's `skip` pace, the drop lines,
-`LOG_FLUSH` over the `hold` sinks' cursors, whose token is the next `seq`, the record's slot
+`LOG_FLUSH` over the `hold` sinks' cursors, whose token names the instance, the record's slot
 serial, name generation and `live` and `relayed` origins, the reads, subscriptions and sink
 control of § Queries, follow and control, and the `logd.query`, `logd.follow` and `logd.control`
 names ([ipc-interface.md](ipc-interface.md) § Levels, § Output sinks, § Hold window, § Flush
@@ -201,22 +201,22 @@ each in its format, and writes it to its output.
 - A `hold` sink is stalled while it is unserved (no driver resolved), or while its writer's current
   write is older than `SINK_STALL_MS`; a stalled sink counts toward no window, so a stopped driver
   holds no sender.
-- Past the history's byte bound ([ipc-interface.md](ipc-interface.md) § History), the history
-  evicts an entry a `hold` sink shows and has not written only when no other is left. The per-slot
-  bound drops a slot's own oldest entry no `hold` sink shows and has not written, else its oldest,
-  so a sender's lines below every `hold` sink's level, which no window paces, do not push out its
-  own lines a sink has still to write; the kernel's slot and logd's own, which no window paces at
-  all, keep the entries a `hold` sink shows and has not written. A crash report's slot keeps at
-  least `crash_report::MAX_LINES` entries, so the crash block in it is held whole
+- Past the history's byte bound ([ipc-interface.md](ipc-interface.md) § History), the history evicts
+  an entry a `hold` sink shows and has not written only when no other is left. The per-slot bound
+  drops a slot's own oldest entry no `hold` sink shows and has not written, else its oldest, so a
+  sender's lines below every `hold` sink's level, which no window paces, do not push out its own
+  lines a sink has still to write; the kernel's slot and logd's own, which no window paces at all,
+  keep the entries a `hold` sink shows and has not written. The per-slot bound is at least
+  `crash_report::MAX_LINES` entries, so a crash block is held whole in any slot
   ([ipc-interface.md](ipc-interface.md) § History). A full set of retired slots drops one with its
   entries, those a `hold` sink still owes counted as dropped; it takes a slot with none owed first,
-  among the slots of the owner that holds the most of them
-  ([ipc-interface.md](ipc-interface.md) § Retired slots).
+  among the slots of the owner that holds the most of them ([ipc-interface.md](ipc-interface.md) §
+  Retired slots).
 - A `skip` sink holds no sender and keeps no entry: what the history evicts before it is read is
   counted as dropped.
-- A crash-report block reaches the history whole and in order, except a line crashd sends after
-  the decline that logd does not take within that call's bound: crashd's log library counts one
-  logd refused, and not one whose call logd left unanswered, which may have reached the history
+- A crash-report block reaches the history of a logd instance whole and in order, except a line that
+  instance does not take within crashd's bounds, which crashd counts on a line of its own; when the
+  instance ends before the block's delivery does, crashd sends the whole block again to the next
   ([crashd block format](../../crashd/docs/block-format.md#delivery) § Delivery). A `hold` sink that
   shows notice writes every line of the block the history took unless it stalls, and a `skip` sink
   writes the lines the history still holds when its cursor reaches them; each counts a line it lost
@@ -951,17 +951,24 @@ session's receive side, so no sender can fill logd's capability space.
   session thread makes it and lends it to the owner, and the owner installs it and takes the
   subscription, so the owner makes no object. A reader within its quota is refused when logd
   cannot make the chunk, and `QUERY_FULL` while the pool's bound is reached briefly: an ended
-  session's subscriptions keep their indices until the main thread drains their posts, at the
-  latest after the deleting CPU's next timer tick (below), so once the open sessions'
-  subscriptions and the undrained ones of ended sessions together hold every index, however few
-  sessions are open, the pool holds no free one until a drain
+  session's subscriptions keep their indices until logd has revoked their tokens' copies and the
+  main thread has drained their posts, at the latest after the freeing CPU's next timer tick
+  (below), so once the open sessions' subscriptions and the held ones of ended sessions together
+  hold every index, however few sessions are open, the pool holds no free one until one of those
+  has ended
   ([ipc-interface.md](ipc-interface.md) § Session readers;
   [docs/limits.md](../../../docs/limits.md), the `READER_SUBSCRIBERS_MAX` row).
 - **A session's end.** When a session ends, logd revokes the subscriber's copies of the token of
   each subscription its readers hold, so the subscription ends as on a subscriber's own end (below)
   and its index is free for the open sessions; the subscriber's binding posts as on logd's end
   (below). Without that, a subscriber that outlived its session would hold an index the pool's
-  bound counts for an open session's quota. The reply carries
+  bound counts for an open session's quota. The subscriber chooses how many copies it derives from
+  its token, and so how long the revoke takes, so the owner hands it to logd's token reaper
+  ([ipc-interface.md](ipc-interface.md) § Owner thread), and the session's end is answered without
+  waiting for it. The index takes no subscription until the reaper reports the revoke's end, even
+  when the subscriber's own deletes ended its subscription before: the revoke would take the next
+  subscriber's copy too.
+- **The answer to a subscription.** The reply carries
   the subscription's index, the instance epoch (the monotonic time logd started, which no other
   instance shares), the oldest `seq` held and the `seq` the next entry takes.
 - logd signals every subscriber's Notification when it retains an entry, a session reader's only

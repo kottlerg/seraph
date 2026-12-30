@@ -7,7 +7,7 @@
 //!
 //! Provides a ticket spinlock that disables interrupts on lock acquisition and
 //! restores them on release, preventing timer-driven deadlock when the scheduler
-//! lock is held.
+//! lock is held, and [`BargingLock`], whose waiters form no queue.
 //!
 //! # Interface
 //! Acquire with `lock_raw` (or `try_lock_raw` to take a lock out of order without
@@ -329,6 +329,74 @@ impl Spinlock
     }
 }
 
+// ── Barging lock ──────────────────────────────────────────────────────────────
+
+/// A spin lock that disables interrupts while held and whose waiters form no
+/// queue: whichever CPU finds it free takes it.
+///
+/// For a lock of the whole machine that is held for a few instructions. A
+/// [`Spinlock`] passes to the CPU that has waited longest. When a machine has
+/// more virtual CPUs than its host runs at once, that one is often not running,
+/// and every CPU behind it waits for its next turn on the host; with n CPUs in
+/// the queue, for up to n turns. Here a waiter waits for the holder alone: at
+/// most one such turn, and then for whichever CPUs take the lock before it does.
+/// The order is the cost: nothing keeps a waiter from being passed over again
+/// and again, so each CPU must have other work to do after a small, fixed number
+/// of holds.
+pub struct BargingLock
+{
+    /// 1 while held, else 0.
+    held: atomic::AtomicU32,
+    /// The holds so far.
+    #[cfg(test)]
+    holds: AtomicU32,
+}
+
+impl BargingLock
+{
+    /// Create a new, free lock.
+    pub const fn new() -> Self
+    {
+        Self {
+            held: atomic::AtomicU32::new(0),
+            #[cfg(test)]
+            holds: AtomicU32::new(0),
+        }
+    }
+
+    /// Run `f` with the lock held and interrupts disabled. A caller that holds
+    /// the lock already waits for ever.
+    pub fn with<T>(&self, f: impl FnOnce() -> T) -> T
+    {
+        let saved = save_and_disable_interrupts();
+        while self
+            .held
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            // Read until it is free: a failed exchange still takes the word's
+            // cache line for writing, which the holder's release then waits for.
+            while self.held.load(Ordering::Relaxed) != 0
+            {
+                spin_loop();
+            }
+        }
+        #[cfg(test)]
+        self.holds.fetch_add(1, Ordering::Relaxed);
+        let out = f();
+        self.held.store(0, Ordering::Release);
+        restore_interrupts(saved);
+        out
+    }
+
+    /// The number of times the lock has been taken.
+    #[cfg(test)]
+    pub fn holds(&self) -> u32
+    {
+        self.holds.load(Ordering::Relaxed)
+    }
+}
+
 /// A ticket taken on a [`Spinlock`] by [`Spinlock::take_ticket`], with the
 /// interrupt state saved when it was taken; passed to
 /// [`Spinlock::wait_ticket`], which hands that state back with the lock.
@@ -337,6 +405,44 @@ pub struct Ticket
 {
     number: u32,
     saved: u64,
+}
+
+/// A value its spinlock serialises: the only access is [`Locked::with`], which
+/// holds the lock (interrupts disabled) for the closure's duration.
+#[cfg(not(test))]
+pub struct Locked<T>
+{
+    lock: Spinlock,
+    value: core::cell::UnsafeCell<T>,
+}
+
+// SAFETY: `value` is reached only through `with`, under `lock`.
+#[cfg(not(test))]
+unsafe impl<T: Send> Sync for Locked<T> {}
+
+#[cfg(not(test))]
+impl<T> Locked<T>
+{
+    /// `value`, unlocked.
+    pub const fn new(value: T) -> Self
+    {
+        Self {
+            lock: Spinlock::new(),
+            value: core::cell::UnsafeCell::new(value),
+        }
+    }
+
+    /// Run `f` on the value with the lock held and interrupts disabled.
+    pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R
+    {
+        // SAFETY: paired with unlock_raw below on the only path out.
+        let saved = unsafe { self.lock.lock_raw() };
+        // SAFETY: the lock is held, so this is the only reference to the value.
+        let result = f(unsafe { self.value.as_mut_unchecked() });
+        // SAFETY: paired with lock_raw above.
+        unsafe { self.lock.unlock_raw(saved) };
+        result
+    }
 }
 
 /// Restore interrupt state saved by `lock_raw`.
@@ -393,6 +499,34 @@ mod tests
         // SAFETY: s2 is the value the matching lock_raw returned.
         unsafe { sl.unlock_raw(s2) };
         // No deadlock means the ticket counter advanced correctly.
+    }
+
+    // Guards: two CPUs inside the barging lock at once, and a hold that is lost: a
+    // count kept in plain memory would come out short.
+    #[test]
+    fn a_barging_lock_admits_one_at_a_time()
+    {
+        struct Counted(BargingLock, core::cell::UnsafeCell<u32>);
+        // SAFETY: the count is reached only under the lock.
+        unsafe impl Sync for Counted {}
+
+        const EACH: u32 = if cfg!(miri) { 50 } else { 20_000 };
+        let counted = Counted(BargingLock::new(), core::cell::UnsafeCell::new(0));
+        let shared = &counted;
+        std::thread::scope(|threads| {
+            for _ in 0..4
+            {
+                threads.spawn(move || {
+                    for _ in 0..EACH
+                    {
+                        // SAFETY: the lock is held.
+                        shared.0.with(|| unsafe { *shared.1.get() += 1 });
+                    }
+                });
+            }
+        });
+        assert_eq!(counted.1.into_inner(), 4 * EACH);
+        assert_eq!(counted.0.holds(), 4 * EACH);
     }
 
     #[test]

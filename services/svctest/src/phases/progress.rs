@@ -14,13 +14,23 @@
 //! without end, keeps the history growing, so [`WAIT_BOUND`] ends the wait
 //! whatever it shows.
 //!
+//! It bounds the waits whose work is many steps of other processes: a service,
+//! a driver or a session that starts, restarts or ends, a level of memory that
+//! oomd's stops change, and a line another component logs. A wait on one step
+//! (a message or the exit of a child that was told to send it or to exit, a
+//! thread seen in a syscall) keeps a fixed bound many times what the step
+//! takes, and a time a phase judges is no wait of this kind.
+//!
 //! Both bounds are read only between a wait's calls ([`Progress::ended`]), so
 //! each call the wait makes must end by itself: a query of logd has its own
 //! bound, and a call to a service that may stay down takes
-//! [`Progress::deadline`].
+//! [`Progress::deadline`], or [`Progress::left_ms`].
 
 use std::fmt::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+use super::procmgr::QueryFailure;
 
 /// How long a wait goes on with no new entry in logd's history and no other
 /// step seen: over three times the longest silence of sessiond's restart on
@@ -31,7 +41,20 @@ const STALL_BOUND: Duration = Duration::from_secs(30);
 /// How long a wait goes on whatever the history shows. The longest wait, for
 /// sessiond's restart and its boot sessions, takes 10 s on a quiet host. A
 /// test wait bound.
-const WAIT_BOUND: Duration = Duration::from_secs(300);
+pub(super) const WAIT_BOUND: Duration = Duration::from_secs(300);
+
+/// How often [`Progress::look`] reads the history at most.
+const LOOK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// This process's `logd.query` seed, 0 until [`arm`] or when it has none: a
+/// role that waits here is seeded with it and arms it itself.
+static QUERY: AtomicU64 = AtomicU64::new(0);
+
+/// Keep `query`, svctest's `logd.query` seed, for [`Progress::start`].
+pub(crate) fn arm(query: u64)
+{
+    QUERY.store(query, Ordering::Release);
+}
 
 /// A wait on the system, bounded by its progress (see the module
 /// documentation).
@@ -39,27 +62,79 @@ pub(super) struct Progress
 {
     /// The `logd.query` cap the history is read through.
     query: u64,
+    /// How long the wait goes on with no step seen.
+    stall: Duration,
     began: Instant,
     /// When the wait last saw a step made.
     moved: Instant,
+    /// When [`look`](Self::look) last read the history.
+    looked: Option<Instant>,
     /// The arrival sequence and the stamp of the newest entry seen.
     newest: Option<(u64, u64)>,
     /// The last failed read of the history.
-    failed: Option<String>,
+    failed: Option<QueryFailure>,
 }
 
 impl Progress
 {
-    /// A wait that begins now.
+    /// A wait that begins now, its history read through `query`.
     pub(super) fn new(query: u64) -> Self
     {
         let now = Instant::now();
         Self {
             query,
+            stall: STALL_BOUND,
             began: now,
             moved: now,
+            looked: None,
             newest: None,
             failed: None,
+        }
+    }
+
+    /// A wait that begins now, its history read through this process's seed
+    /// ([`arm`]). It panics in a process that armed none, which would see no
+    /// progress whatever the system did.
+    pub(super) fn start() -> Self
+    {
+        let query = QUERY.load(Ordering::Acquire);
+        assert_ne!(
+            query, 0,
+            "a wait on the system's progress in a process that armed no logd.query seed \
+             (progress::arm)"
+        );
+        Self::new(query)
+    }
+
+    /// The wait with `stall` in place of [`STALL_BOUND`], for work that may
+    /// log nothing for longer.
+    pub(super) fn stalled_after(self, stall: Duration) -> Self
+    {
+        Self { stall, ..self }
+    }
+
+    /// Call `done` every `poll` until it gives a value, or the wait is over:
+    /// the reason ([`ended`](Self::ended)). Between the calls it looks at the
+    /// history's progress. It allocates nothing until it fails, so a phase may
+    /// wait with it while the pool stands at the growth floor.
+    pub(super) fn until<T>(
+        mut self,
+        poll: Duration,
+        mut done: impl FnMut(&mut Self) -> Option<T>,
+    ) -> Result<T, String>
+    {
+        loop
+        {
+            if let Some(value) = done(&mut self)
+            {
+                return Ok(value);
+            }
+            self.look();
+            if let Some(why) = self.ended()
+            {
+                return Err(why);
+            }
+            std::thread::sleep(poll);
         }
     }
 
@@ -68,6 +143,14 @@ impl Progress
     pub(super) fn deadline(&self) -> Instant
     {
         self.began.checked_add(WAIT_BOUND).unwrap_or(self.began)
+    }
+
+    /// What is left to [`deadline`](Self::deadline) in milliseconds, 0 once it
+    /// has passed: the bound of such a call as `ipc::ipc_call_timeout` takes it.
+    pub(super) fn left_ms(&self) -> u32
+    {
+        let left = WAIT_BOUND.saturating_sub(self.began.elapsed());
+        u32::try_from(left.as_millis()).unwrap_or(u32::MAX)
     }
 
     /// Give each entry of logd's history to `each`, and take a newest entry
@@ -80,14 +163,40 @@ impl Progress
     ) -> bool
     {
         let mut newest: Option<(u64, u64)> = None;
-        let read = super::procmgr::try_logd_history_of(self.query, None, |entry| {
+        let bound_ms = super::procmgr::logd_call_bound_ms();
+        let read = super::procmgr::logd_history_quiet(self.query, bound_ms, |entry| {
             newest = newest.max(Some((entry.seq, entry.us)));
             each(entry);
             true
         });
+        self.took(read, newest)
+    }
+
+    /// Read the history's newest entry for its progress alone, at most once
+    /// in [`LOOK_INTERVAL`].
+    pub(super) fn look(&mut self)
+    {
+        if self.looked.is_some_and(|at| at.elapsed() < LOOK_INTERVAL)
+        {
+            return;
+        }
+        let mut newest: Option<(u64, u64)> = None;
+        let bound_ms = super::procmgr::logd_call_bound_ms();
+        let read = super::procmgr::logd_history_quiet(self.query, bound_ms, |entry| {
+            newest = Some((entry.seq, entry.us));
+            false
+        });
+        self.took(read, newest);
+        self.looked = Some(Instant::now());
+    }
+
+    /// Take `read`, a read that found `newest` the newest entry: whether it
+    /// was answered.
+    fn took(&mut self, read: Result<(), QueryFailure>, newest: Option<(u64, u64)>) -> bool
+    {
         if let Err(e) = read
         {
-            self.failed = Some(e);
+            self.failed(e);
             return false;
         }
         if newest != self.newest
@@ -98,10 +207,11 @@ impl Progress
         true
     }
 
-    /// Read the history for its progress alone.
-    pub(super) fn look(&mut self)
+    /// Take `e`, a failed read of the history the wait made itself, as the
+    /// last one.
+    pub(super) fn failed(&mut self, e: QueryFailure)
     {
-        self.read(|_| ());
+        self.failed = Some(e);
     }
 
     /// Take a step the history does not show, such as a change of the listed
@@ -111,21 +221,33 @@ impl Progress
         self.moved = Instant::now();
     }
 
+    /// Whether a bound has ended the wait. Allocates nothing.
+    pub(super) fn over(&self) -> bool
+    {
+        self.stalled() || self.began.elapsed() >= WAIT_BOUND
+    }
+
+    /// Whether the wait has gone on for its stall bound with no step seen.
+    fn stalled(&self) -> bool
+    {
+        self.moved.elapsed() >= self.stall
+    }
+
     /// Why the wait is over, once a bound has ended it, for the failure that
     /// names what it waited for.
     pub(super) fn ended(&self) -> Option<String>
     {
-        let mut why = if self.moved.elapsed() >= STALL_BOUND
+        if !self.over()
         {
-            format!("nothing moved for {STALL_BOUND:?}")
+            return None;
         }
-        else if self.began.elapsed() >= WAIT_BOUND
+        let mut why = if self.stalled()
         {
-            format!("{WAIT_BOUND:?} passed since the wait began")
+            format!("nothing moved for {:?}", self.stall)
         }
         else
         {
-            return None;
+            format!("{WAIT_BOUND:?} passed since the wait began")
         };
         if let Some((_, us)) = self.newest
         {

@@ -481,9 +481,9 @@ mod tests
             // accepted.
             let blocks = disk.len() as u64 / block_size;
             let read = |disk: &[u8]| {
-                let list = vfsd_gpt::PartitionList::reserve().unwrap();
+                let mut list = vfsd_gpt::PartitionList::reserve().unwrap();
                 let size = usize::try_from(block_size).unwrap();
-                vfsd_gpt::read_gpt(size, blocks, list, |lba, buf| {
+                vfsd_gpt::read_gpt(size, blocks, &mut list, |lba, buf| {
                     buf.copy_from_slice(block(disk, block_size, lba));
                     true
                 })

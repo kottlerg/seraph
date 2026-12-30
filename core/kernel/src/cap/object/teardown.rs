@@ -7,16 +7,20 @@
 //! ([`Kernel`]), the one function that polls it ([`poll_step`]), and where its
 //! state lies while it runs.
 //!
-//! A teardown is a future that pauses after each step. It runs in one of two
+//! A teardown is a future that pauses after each step. It runs in one of three
 //! places:
 //!
 //! - On the stack of a thread that runs it to its end ([`in_place`]): the
-//!   reaper's, for whatever it is handed, and that of a thread that drops the
-//!   last reference to a thread, queue or wait set of its own.
+//!   reaper's, for whatever it is handed, and that of a thread whose create
+//!   failed.
 //! - In the dying object's own page ([`Host`]), for a `CSpace` or an address
-//!   space that a delete or a failed create tears down. The delete gives up its
-//!   CPU between two steps and whoever comes first goes on
-//!   ([`crate::cap::hosted`]).
+//!   space that a delete or a failed create tears down.
+//! - Without the future, for everything else that a delete tears down
+//!   ([`Rest`]): the place of the teardown and the objects it left unreferenced
+//!   are all it needs, and they fit in the TCB of the thread that deletes.
+//!
+//! A delete gives up its CPU between two steps of either of the last two, and
+//! whoever comes first goes on ([`crate::cap::hosted`]).
 //!
 //! A step holds no lock when it returns, and only a step touches the kernel, so
 //! nothing is held across a pause. The page a hosted teardown lies in goes back
@@ -34,20 +38,21 @@ use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 use core::task::{Context, Poll, Waker};
 
-use kernel_teardown::{Kind, Object, Page, Released, Step, Steps, Stopped};
+use kernel_teardown::{Kind, Object, Objects, Page, Place, Released, Step, Steps, Stopped};
 
 use super::{
     ARENA_BATCH_PAGES, AddressSpaceObject, ArenaPage, CSpaceKernelObject, CascadeStack,
-    DonationRecord, HolesCell, KernelObjectHeader, LastRef, MemoryObject, ObjectType, PagePool,
-    RECORDS_PER_PAGE, RELEASE_BATCH_LEAVES, RecordPage, ancestor_group, block_page, donation_key,
-    free_object, interrupt_window, log_self_teardown, pool_lock, pool_unlock,
-    release_observer_batch, release_source_waiters, retype_place, source_bytes,
+    DonationRecord, EndpointObject, HolesCell, KernelObjectHeader, LastRef, MemoryObject,
+    ObjectType, PagePool, RECORDS_PER_PAGE, RELEASE_BATCH_LEAVES, RecordPage, ancestor_group,
+    block_page, donation_key, free_object, interrupt_window, log_self_teardown, pool_lock,
+    pool_unlock, references_in, release_observer_batch, release_source_waiters, retype_place,
+    source_bytes,
 };
 use crate::cap::PAGE_BYTES;
 use crate::cap::cspace::{CSpace, L2_SIZE};
 use crate::cap::drain::DeviceScan;
 use crate::cap::freed_ref::{FreedRef, Receives};
-use crate::cap::hosted::{LIST, Node, OwedDelete, Reclaimed};
+use crate::cap::hosted::{Entry, LIST, Node, OwedDelete, Reclaimed, Rest, Taken};
 use crate::cap::retype::{
     CLEAR_BATCH_PAGES, FreePlace, clear_freed, retype_free, retype_free_runs,
 };
@@ -462,15 +467,15 @@ pub(super) struct Kernel
     /// The `CSpace` whose slots are being released, once its wrapper no longer
     /// names it.
     cspace: *mut CSpace,
-    /// The place of the walk under way whose place is one number: a slot index, a
-    /// user address, a wait-set member or an offset in an object's storage.
+    /// The place of the walk under way of a space whose place is one number: a slot
+    /// index or a user address.
     at: u64,
     /// The first arena page not parted, while `parting`.
     page: *mut ArenaPage,
     parting: bool,
     /// Every arena page kept, linked through [`ArenaPage::kept_next`].
     kept: *mut ArenaPage,
-    /// The death observers taken and not yet released.
+    /// The death observers taken from an address space and not yet released.
     observers: *mut DeathObserver,
     donations: Donations,
     /// `stop` is reached by address.
@@ -497,6 +502,67 @@ fn arena_page(page: Option<Page>) -> *mut ArenaPage
 fn page_of(page: *mut ArenaPage) -> Option<Page>
 {
     NonNull::new(page).map(|page| Page(page.cast()))
+}
+
+/// How the object at `header` is torn down.
+///
+/// Only an endpoint can still be referenced: one that was handed over with a
+/// reference, whose waiters or ended receivers are owed their release first.
+///
+/// # Safety
+/// The object is the caller's to tear down, or comes with a reference that is the
+/// caller's, so it is live; it is on no queue and no [`CascadeStack`].
+unsafe fn kind_of(header: NonNull<KernelObjectHeader>) -> Kind
+{
+    // SAFETY: live (contract).
+    let object = unsafe { header.as_ref() };
+    match object.obj_type
+    {
+        ObjectType::CSpaceObj =>
+        {
+            // SAFETY: the header starts a CSpaceKernelObject.
+            if unsafe { (*Kernel::cspace_object(object_of(header))).cspace }.is_null()
+            {
+                Kind::ReleasedCSpace
+            }
+            else
+            {
+                Kind::CSpace
+            }
+        }
+        ObjectType::AddressSpace => Kind::AddressSpace,
+        ObjectType::Thread => Kind::Thread,
+        ObjectType::Notification | ObjectType::EventQueue | ObjectType::WaitSet => Kind::Waited,
+        ObjectType::Endpoint =>
+        {
+            if references_in(object.ref_count.load(Ordering::Relaxed)) == 0
+            {
+                return Kind::Plain;
+            }
+            // SAFETY: the header starts an EndpointObject, live as said.
+            let state = unsafe { (*header.as_ptr().cast::<EndpointObject>()).state };
+            // SAFETY: the state lives as long as its object.
+            let state = unsafe { &*state };
+            if state.has_receiver()
+            {
+                Kind::Ended
+            }
+            else
+            {
+                Kind::Unreceived
+            }
+        }
+        ObjectType::Memory
+        | ObjectType::Mmio
+        | ObjectType::Interrupt
+        | ObjectType::IoPort
+        | ObjectType::SchedControl
+        | ObjectType::SbiControl
+        | ObjectType::EntropyControl
+        | ObjectType::KernelLog
+        | ObjectType::PmuControl
+        | ObjectType::ArenaPage => Kind::Plain,
+    }
 }
 
 /// [`Step::More`] when `.0`.
@@ -608,10 +674,154 @@ impl Kernel
     }
 }
 
+/// The steps for the objects no thread is bound to, which need nothing but the
+/// stack for what they leave unreferenced.
+///
+/// The long ones are out of line, so that the delete of a small object pays for
+/// no frame of theirs.
+impl Objects for CascadeStack
+{
+    #[inline(never)]
+    fn stop_thread(&mut self, thread: Object) -> Stopped
+    {
+        // SAFETY: a refcount-0 ThreadObject; no lock is held.
+        match unsafe { super::stop_thread(header_of(thread), self) }
+        {
+            Some(first) if first.is_null() => Stopped::Yes,
+            Some(_) => Stopped::Observed,
+            None => Stopped::GivenAway,
+        }
+    }
+
+    #[inline(never)]
+    fn release_thread_observers(&mut self, thread: Object) -> Step
+    {
+        // SAFETY: `stop_thread` stopped it; no lock is held.
+        More(unsafe { super::release_thread_observers(header_of(thread), self) }).into()
+    }
+
+    #[inline(never)]
+    fn free_thread(&mut self, thread: Object)
+    {
+        // SAFETY: `stop_thread` stopped it, and its observers are released; no
+        // lock is held.
+        unsafe { super::free_thread(header_of(thread), self) };
+    }
+
+    #[inline(never)]
+    fn wake_receivers(&mut self, endpoint: Object, at: &mut u64) -> Step
+    {
+        // SAFETY: the header starts an EndpointObject, live by the teardown's
+        // reference.
+        let state = unsafe { (*header_of(endpoint).as_ptr().cast::<EndpointObject>()).state };
+        let mut room = crate::ipc::DRAIN_BATCH_WAITERS;
+        // SAFETY: as above; no lock is held.
+        More(unsafe { crate::ipc::endpoint::wake_ended(state, at, &mut room) }).into()
+    }
+
+    fn release_waiters(&mut self, source: Object, at: &mut u64) -> Step
+    {
+        // SAFETY: an endpoint without a receiver, or a notification, queue or
+        // wait set at refcount 0; no lock is held; the walk of a wait set's
+        // members uses no place but `at`.
+        More(unsafe { release_source_waiters(header_of(source), at) }).into()
+    }
+
+    fn release_reference(&mut self, endpoint: Object) -> bool
+    {
+        // SAFETY: the reference that came with the endpoint is the teardown's.
+        unsafe { LastRef::release(header_of(endpoint)) }.is_some()
+    }
+
+    fn release_sent(&mut self, endpoint: Object)
+    {
+        // SAFETY: an endpoint, by the teardown's reference, which goes with it; no
+        // lock is held, where a window may open.
+        if unsafe { crate::ipc::endpoint::leave_unreceived(header_of(endpoint)) }
+        {
+            return;
+        }
+        // SAFETY: the reference that came with the endpoint is the teardown's.
+        if let Some(last) = unsafe { LastRef::release(header_of(endpoint)) }
+        {
+            // SAFETY: no lock is held, where a window may open.
+            unsafe { last.teardown() };
+        }
+    }
+
+    fn has_storage(&self, source: Object) -> bool
+    {
+        let header = header_of(source);
+        // SAFETY: a refcount-0 source, live until its free.
+        let obj_type = unsafe { header.as_ref() }.obj_type;
+        // The other sources take a page at most (`ipc::endpoint` asserts it).
+        let has_buffer = matches!(obj_type, ObjectType::EventQueue | ObjectType::WaitSet);
+        // A page is a class, so the rounding to one changes nothing here.
+        // SAFETY: as above.
+        has_buffer && unsafe { source_bytes(header) } > PAGE_BYTES
+    }
+
+    #[inline(never)]
+    fn clear_storage(&mut self, source: Object, at: &mut u64) -> Step
+    {
+        // SAFETY: as above.
+        let bytes = unsafe { storage_end(source) };
+        if *at == 0
+        {
+            // SAFETY: a refcount-0 source whose waiters are released; no lock is
+            // held.
+            unsafe { super::wait_out_source(header_of(source)) };
+            // The first page holds the lock and the sizes until the free.
+            *at = PAGE_BYTES;
+        }
+        // SAFETY: a retyped object.
+        let (memory, offset) = unsafe { retype_place(header_of(source)) };
+        // SAFETY: its lease keeps its Memory object live.
+        let memory = unsafe { memory.as_ref() };
+        let part = bytes
+            .saturating_sub(*at)
+            .min((CLEAR_BATCH_PAGES as u64).saturating_mul(PAGE_BYTES));
+        // SAFETY: storage of the object behind its first page, which nothing
+        // reads any more.
+        unsafe { clear_freed(memory, offset.saturating_add(*at), part) };
+        *at = at.saturating_add(part);
+        if *at < bytes
+        {
+            return Step::More;
+        }
+        *at = 0;
+        Step::Done
+    }
+
+    fn free(&mut self, object: Object)
+    {
+        // SAFETY: refcount 0, its waiters released and its storage cleared; no
+        // lock is held.
+        unsafe { free_object(header_of(object), self) };
+    }
+}
+
+/// Where the storage of `source`, which starts in its first page, ends in the
+/// slab of the object.
+///
+/// # Safety
+/// `source` is a live IPC source or wait set.
+unsafe fn storage_end(source: Object) -> u64
+{
+    // SAFETY: contract.
+    crate::cap::retype::round_to_class(unsafe { source_bytes(header_of(source)) })
+}
+
 impl Steps for Kernel
 {
     /// The page that holds a hosted teardown's state.
     type Left = Option<LastPage>;
+    type Objects = CascadeStack;
+
+    fn objects(&mut self) -> &mut CascadeStack
+    {
+        &mut self.stack
+    }
 
     fn next(&mut self) -> Option<Object>
     {
@@ -625,35 +835,7 @@ impl Steps for Kernel
     fn kind(&self, object: Object) -> Kind
     {
         // SAFETY: an object under teardown is live until its free.
-        match unsafe { header_of(object).as_ref() }.obj_type
-        {
-            ObjectType::CSpaceObj =>
-            {
-                // SAFETY: the header starts a CSpaceKernelObject.
-                if unsafe { (*Self::cspace_object(object)).cspace }.is_null()
-                {
-                    Kind::ReleasedCSpace
-                }
-                else
-                {
-                    Kind::CSpace
-                }
-            }
-            ObjectType::AddressSpace => Kind::AddressSpace,
-            ObjectType::Thread => Kind::Thread,
-            ObjectType::Notification | ObjectType::EventQueue | ObjectType::WaitSet => Kind::Waited,
-            ObjectType::Memory
-            | ObjectType::Mmio
-            | ObjectType::Interrupt
-            | ObjectType::IoPort
-            | ObjectType::SchedControl
-            | ObjectType::Endpoint
-            | ObjectType::SbiControl
-            | ObjectType::EntropyControl
-            | ObjectType::KernelLog
-            | ObjectType::PmuControl
-            | ObjectType::ArenaPage => Kind::Plain,
-        }
+        unsafe { kind_of(header_of(object)) }
     }
 
     // Every thread bound to a dying space is marked Exited and waited off its
@@ -967,87 +1149,11 @@ impl Steps for Kernel
         unsafe { core::ptr::drop_in_place(space) };
     }
 
-    fn stop_thread(&mut self, thread: Object) -> Stopped
-    {
-        // SAFETY: a refcount-0 ThreadObject; no lock is held.
-        match unsafe { super::stop_thread(header_of(thread), &mut self.stack) }
-        {
-            Some(observers) =>
-            {
-                self.observers = observers;
-                Stopped::Yes
-            }
-            None => Stopped::GivenAway,
-        }
-    }
-
-    fn free_thread(&mut self, thread: Object)
-    {
-        // SAFETY: `stop_thread` stopped it, and its observers are released; no
-        // lock is held.
-        unsafe { super::free_thread(header_of(thread), &mut self.stack) };
-    }
-
     fn release_observers(&mut self) -> Step
     {
         // SAFETY: the chain was taken from its owner; no lock is held.
         self.observers = unsafe { release_observer_batch(self.observers, &mut self.stack) };
         More(!self.observers.is_null()).into()
-    }
-
-    fn release_waiters(&mut self, source: Object) -> Step
-    {
-        // SAFETY: an endpoint without a receiver, or a notification, queue or
-        // wait set at refcount 0; no lock is held; the walk of a wait set's
-        // members uses no place but this one.
-        More(unsafe { release_source_waiters(header_of(source), &mut self.at) }).into()
-    }
-
-    fn release_reference(&mut self, endpoint: Object)
-    {
-        // SAFETY: the reference of the slot that held the endpoint.
-        unsafe { self.release(header_of(endpoint)) };
-    }
-
-    fn clear_storage(&mut self, source: Object) -> Step
-    {
-        // SAFETY: a refcount-0 source whose waiters are released.
-        let bytes = crate::cap::retype::round_to_class(unsafe { source_bytes(header_of(source)) });
-        if bytes <= PAGE_BYTES
-        {
-            return Step::Done;
-        }
-        if self.at == 0
-        {
-            // SAFETY: as above; no lock is held.
-            unsafe { super::wait_out_source(header_of(source)) };
-            // The first page holds the lock and the sizes until the free.
-            self.at = PAGE_BYTES;
-        }
-        // SAFETY: a retyped object.
-        let (memory, offset) = unsafe { retype_place(header_of(source)) };
-        // SAFETY: its lease keeps its Memory object live.
-        let memory = unsafe { memory.as_ref() };
-        let part = bytes
-            .saturating_sub(self.at)
-            .min((CLEAR_BATCH_PAGES as u64).saturating_mul(PAGE_BYTES));
-        // SAFETY: storage of the object behind its first page, which nothing
-        // reads any more.
-        unsafe { clear_freed(memory, offset.saturating_add(self.at), part) };
-        self.at = self.at.saturating_add(part);
-        if self.at < bytes
-        {
-            return Step::More;
-        }
-        self.at = 0;
-        Step::Done
-    }
-
-    fn free(&mut self, object: Object)
-    {
-        // SAFETY: refcount 0, its waiters released and its storage cleared; no
-        // lock is held.
-        unsafe { free_object(header_of(object), &mut self.stack) };
     }
 
     fn next_donations(&mut self, owner: Object) -> bool
@@ -1157,6 +1263,12 @@ impl Steps for Kernel
 
 /// Poll `future` once: one step of a teardown. The one place where a teardown's
 /// future is polled.
+fn poll_step<F: Future>(future: Pin<&mut F>) -> Poll<F::Output>
+{
+    one_step(|| future.poll(&mut Context::from_waker(Waker::noop())))
+}
+
+/// Make `step`, one step of a teardown.
 ///
 /// Preemption is disabled for the step: it can wait for other CPUs, and the
 /// reaper, which gives up its CPU in every other interrupt window, keeps it
@@ -1165,17 +1277,46 @@ impl Steps for Kernel
 /// # Panics
 /// In a debug build, when the step returns with a lock, a disabled preemption or
 /// an interrupt state that it did not find: nothing is held across a pause.
-fn poll_step<F: Future>(future: Pin<&mut F>) -> Poll<F::Output>
+fn one_step<R>(step: impl FnOnce() -> R) -> R
 {
     crate::percpu::preempt_disable();
-    let before = held_state();
-    let polled = future.poll(&mut Context::from_waker(Waker::noop()));
+    let before = cfg!(debug_assertions).then(held_state);
+    let made = step();
     debug_assert!(
-        held_state() == before && !holds_derivation_lock(),
+        Some(held_state()) == before && !holds_derivation_lock(),
         "a teardown's step returned with something held"
     );
     crate::percpu::preempt_enable();
-    polled
+    made
+}
+
+/// Take the teardown `rest` on by one step. After [`Step::Done`] nothing is left
+/// of it.
+///
+/// # Safety
+/// The caller has `rest`; it runs in kernel context with interrupts disabled or
+/// preemption disabled, with no lock held.
+#[inline]
+unsafe fn advance(rest: &mut Rest) -> Step
+{
+    let Rest { place, stack } = rest;
+    if one_step(|| place.step(stack)) == Step::More
+    {
+        return Step::More;
+    }
+    while let Some(next) = stack.pop()
+    {
+        // SAFETY: popped, so unreferenced and this teardown's.
+        if let Some(first) = Place::first(object_of(next), unsafe { kind_of(next) })
+        {
+            *place = first;
+            return Step::More;
+        }
+        // A space, whose teardown can stop the thread that runs it.
+        // SAFETY: as above; the context is the contract's.
+        unsafe { crate::cap::reaper::hand_over(next) };
+    }
+    Step::Done
 }
 
 /// This CPU's preemption depth and whether it takes interrupts.
@@ -1200,11 +1341,13 @@ fn holds_derivation_lock() -> bool
 /// stack, to the end; `pause` runs between two steps, holding nothing.
 ///
 /// # Safety
-/// As for [`dealloc_object`](super::dealloc_object). For a `CSpace` or an
-/// address space the caller is the reaper, which nothing stops: the state of a
-/// thread that is stopped could not outlive its stack.
+/// As for [`dealloc_object`](super::dealloc_object), but that `first` can be an
+/// endpoint that comes with a reference of the caller's, which this consumes
+/// ([`kind_of`]). For a `CSpace` or an address space the caller is the reaper,
+/// which nothing stops: the state of a thread that is stopped could not outlive
+/// its stack.
 #[inline(never)]
-pub(super) unsafe fn in_place(first: NonNull<KernelObjectHeader>, mut pause: impl FnMut())
+pub(in crate::cap) unsafe fn in_place(first: NonNull<KernelObjectHeader>, mut pause: impl FnMut())
 {
     let mut future = pin!(kernel_teardown::teardown(
         Kernel::new(None),
@@ -1329,7 +1472,7 @@ unsafe fn step(node: NonNull<Node>) -> bool
     unsafe { retype_free(memory, page.offset, PAGE_BYTES) };
     // SAFETY: the slab's reference, which the teardown left to this.
     let last = unsafe { LastRef::release(page.memory) };
-    ending.settle(&LIST);
+    ending.settle();
     if let Some(last) = last
     {
         // SAFETY: no lock is held, in the caller's context.
@@ -1456,11 +1599,177 @@ pub(super) unsafe fn delete(
     unsafe { run(node, tcb, handle, stops) }
 }
 
+/// Release the reference of a slot that the delete of `handle` by the running
+/// thread `tcb` freed, with what the free still owes, until all of it is done or
+/// `stops` says that the call returns ([`resume_delete`] goes on).
+///
+/// - The receivers whose receives the free ended are woken by this thread, whoever
+///   made the capability: they came through it.
+/// - Of a capability that had been sent, everything else is the reaper's
+///   ([`super::release_freed`]).
+/// - When the capability was the thread's own, this thread also releases the
+///   waiters of an endpoint that nobody can receive on any more, and tears down an
+///   object whose last reference this was, with what that leaves unreferenced.
+///
+/// # Safety
+/// As for [`super::release_freed`]; `tcb` is the running thread, in a syscall.
+pub unsafe fn release_deleted(
+    freed: FreedRef,
+    tcb: *mut ThreadControlBlock,
+    handle: u64,
+    stops: impl Fn() -> bool,
+) -> Deleted
+{
+    let object = object_of(freed.object());
+    let owed = freed.receives();
+    let own = freed.origin() == Origin::Own;
+    let first = if own && owed.last
+    {
+        Place::first(object, Kind::Unreceived)
+    }
+    else if owed.used
+    {
+        if own
+        {
+            Place::first(object, Kind::Ended)
+        }
+        else
+        {
+            // Its last step leaves the other waiters of the last one to the reaper.
+            Some(Place::sent_receivers(object))
+        }
+    }
+    else
+    {
+        // SAFETY: the reference is held, and no lock is (contract).
+        if owed.last && unsafe { crate::ipc::endpoint::end_receives(freed) }
+        {
+            // The reaper has the reference.
+            return Deleted::Done;
+        }
+        None
+    };
+    let place = if let Some(place) = first
+    {
+        // The cut was a batch of its own.
+        interrupt_window();
+        place
+    }
+    else
+    {
+        // SAFETY: the reference is the caller's (contract).
+        let Some(last) = (unsafe { LastRef::release(freed.object()) })
+        else
+        {
+            return Deleted::Done;
+        };
+        if !own
+        {
+            // SAFETY: contract.
+            unsafe { last.teardown() };
+            return Deleted::Done;
+        }
+        // SAFETY: refcount 0, so this thread's to tear down.
+        let Some(place) = Place::first(object, unsafe { kind_of(last.obj) })
+        else
+        {
+            // SAFETY: refcount 0; the running thread's syscall, with no lock held.
+            return unsafe { delete(last.obj, tcb, handle, stops) };
+        };
+        place
+    };
+    let rest = Rest {
+        place,
+        stack: CascadeStack::new(),
+    };
+    // SAFETY: `rest` is this thread's; the rest is the contract.
+    unsafe { run_rest(rest, tcb, handle, Entry::First, stops) }
+}
+
+/// Run the teardown `rest` in the delete of `handle` by the running thread `tcb`
+/// until it is over or `stops` says that the call returns.
+///
+/// An entry makes a step before it asks `stops`, so a delete that is stopped each
+/// time still ends. That step is made here, in line: it is the only one of a
+/// small object, which so pays for no loop.
+///
+/// # Safety
+/// `rest` is the caller's; `tcb` is the running thread, in a syscall, with no
+/// lock held.
+#[inline]
+unsafe fn run_rest(
+    mut rest: Rest,
+    tcb: *mut ThreadControlBlock,
+    handle: u64,
+    entry: Entry,
+    stops: impl Fn() -> bool,
+) -> Deleted
+{
+    // SAFETY: contract; a syscall runs with interrupts disabled.
+    if unsafe { advance(&mut rest) } == Step::Done
+    {
+        return Deleted::Done;
+    }
+    // SAFETY: contract.
+    unsafe { run_further(rest, tcb, handle, entry, stops) }
+}
+
+/// The steps of [`run_rest`] after its first, `stops` being asked before each.
+///
+/// # Safety
+/// As for [`run_rest`].
+#[inline(never)]
+unsafe fn run_further(
+    mut rest: Rest,
+    tcb: *mut ThreadControlBlock,
+    handle: u64,
+    entry: Entry,
+    stops: impl Fn() -> bool,
+) -> Deleted
+{
+    loop
+    {
+        if !stops()
+        {
+            // SAFETY: contract; a syscall runs with interrupts disabled.
+            if unsafe { advance(&mut rest) } == Step::Done
+            {
+                return Deleted::Done;
+            }
+            continue;
+        }
+        // SAFETY: the running thread's TCB.
+        let record = unsafe { &(*tcb).owed_delete };
+        // SAFETY: the running thread's own record, which its dealloc forgets.
+        return match unsafe { LIST.offer_rest(rest, record, handle, entry) }
+        {
+            Ok(first) =>
+            {
+                if first
+                {
+                    // SAFETY: a syscall, with no lock held.
+                    unsafe { crate::cap::reaper::ring() };
+                }
+                Deleted::Stopped
+            }
+            Err(rest) =>
+            {
+                // Another delete of this thread's goes on first.
+                // SAFETY: `rest` is this thread's to give up, with no lock held.
+                unsafe { crate::cap::reaper::hand_over_rest(rest) };
+                Deleted::Done
+            }
+        };
+    }
+}
+
 /// Go on with the delete of `handle` that the running thread `tcb` owes
-/// ([`OwedDelete::owes`]).
+/// ([`OwedDelete::owes`]). Out of line, so that a delete that never stops does
+/// not pay for the registers this takes.
 ///
 /// # Safety
 /// `tcb` is the running thread, in a syscall, with no lock held.
+#[inline(never)]
 pub unsafe fn resume_delete(
     tcb: *mut ThreadControlBlock,
     handle: u64,
@@ -1470,18 +1779,22 @@ pub unsafe fn resume_delete(
     // SAFETY: the running thread's TCB.
     let record = unsafe { &(*tcb).owed_delete };
     // SAFETY: the running thread's own record, with no lock held.
-    let Reclaimed::Held(node) = (match unsafe { reclaim(record) }
+    let deleted = match unsafe { reclaim(record) }
     {
+        // The reclaim settled the record.
         Reclaimed::Over => return Deleted::Done,
         Reclaimed::Stopped => return Deleted::Stopped,
-        held @ Reclaimed::Held(_) => held,
-    })
-    else
-    {
-        return Deleted::Done;
+        Reclaimed::Held(node) =>
+        {
+            // SAFETY: held.
+            unsafe { run(node, tcb, handle, stops) }
+        }
+        Reclaimed::Rest(rest) =>
+        {
+            // SAFETY: this thread's from here on.
+            unsafe { run_rest(rest, tcb, handle, Entry::Later, stops) }
+        }
     };
-    // SAFETY: held.
-    let deleted = unsafe { run(node, tcb, handle, stops) };
     if deleted == Deleted::Done
     {
         record.settle();
@@ -1525,16 +1838,37 @@ pub(in crate::cap) unsafe fn step_left() -> bool
     // Until the teardown is given back, so that a delete that waits for it waits
     // for this step alone.
     crate::percpu::preempt_disable();
-    let node = LIST.take();
-    if let Some(node) = node
+    let taken = LIST.take();
+    let one = taken.is_some();
+    match taken
     {
-        // SAFETY: the reaper has it.
-        if !unsafe { step(node) }
+        Some(Taken::Hosted(node)) =>
         {
-            // SAFETY: as above; it is not used again.
-            unsafe { LIST.put_back(node) };
+            // SAFETY: the reaper has it.
+            if !unsafe { step(node) }
+            {
+                // SAFETY: as above; it is not used again.
+                unsafe { LIST.put_back(node) };
+            }
         }
+        Some(Taken::Rest(mut rest)) =>
+        {
+            // SAFETY: the reaper has it; preemption is disabled.
+            if unsafe { advance(&mut rest) } == Step::Done
+            {
+                // SAFETY: what `take` gave this thread last, which is over.
+                unsafe { LIST.finish() };
+            }
+            // SAFETY: what `take` gave this thread last.
+            else if let Some(rest) = unsafe { LIST.give_back(rest) }
+            {
+                // SAFETY: its thread is gone, so it is this one's to give up.
+                unsafe { crate::cap::reaper::hand_over_rest(rest) };
+            }
+        }
+        None =>
+        {}
     }
     crate::percpu::preempt_enable();
-    node.is_some()
+    one
 }

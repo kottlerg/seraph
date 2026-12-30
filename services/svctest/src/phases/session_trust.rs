@@ -22,7 +22,7 @@
 //! An image whose build identity held no machine test root carries no test
 //! statement, and the phase is skipped.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ipc::{procmgr_errors, sessiond_labels as sl, viewd_errors};
 use svctest_fixtures::apps::LEADER_APP;
@@ -32,6 +32,7 @@ use svctest_fixtures::statements::{
     SYSTEM_TRUST_PROFILE, TRUST_LABEL, UNADMITTED_PROFILE, UNSIGNED,
 };
 
+use super::progress::Progress;
 use super::sessiond::{PROMPT, Session, hold_roots, operator};
 use crate::bootstrap::Caps;
 use crate::put_back::PutBack;
@@ -39,9 +40,6 @@ use crate::runner::Phase;
 
 /// The phase's name, in its messages and skip lines.
 const PHASE: &str = "session_trust";
-
-/// How long the phase waits for a line it expects in the log.
-const LOG_WAIT: Duration = Duration::from_secs(5);
 
 /// The test statement's files, by their names in its index.
 pub(super) const STATEMENT_FILES: [&str; 3] = ["index", fixture::SET_NAME, fixture::TRUST_NAME];
@@ -195,34 +193,24 @@ impl Since
     }
 
     /// Wait until a line logged since the point holds `text`; fails `phase`
-    /// after [`LOG_WAIT`].
+    /// once [`Progress`] ends the wait. A failed read is read again.
     pub(super) fn logged(self, phase: &str, text: &str, what: &str)
     {
-        let started = Instant::now();
-        loop
-        {
-            let mut found = false;
-            super::procmgr::logd_history_each(self.query, None, |entry| {
-                if self.newest.is_some_and(|newest| entry.seq <= newest)
-                {
-                    return false;
-                }
-                found = entry
-                    .bytes
-                    .windows(text.len())
-                    .any(|w| w == text.as_bytes());
-                !found
+        Progress::new(self.query)
+            .until(Duration::from_millis(100), |progress| {
+                let mut found = false;
+                progress.read(|entry| {
+                    found |= self.newest.is_none_or(|newest| entry.seq > newest)
+                        && entry
+                            .bytes
+                            .windows(text.len())
+                            .any(|w| w == text.as_bytes());
+                });
+                found.then_some(())
+            })
+            .unwrap_or_else(|why| {
+                panic!("{phase}: {what}: the log holds no {text:?} of this step: {why}")
             });
-            if found
-            {
-                return;
-            }
-            assert!(
-                started.elapsed() < LOG_WAIT,
-                "{phase}: {what}: the log holds no {text:?} of this step"
-            );
-            std::thread::sleep(Duration::from_millis(100));
-        }
     }
 }
 

@@ -1135,7 +1135,7 @@ impl RecvQueue
     /// older round. Only then: an eviction may queue a receiver from a slot
     /// before the cut visits it, with the round of the time, and that receive
     /// must be ended too. A call takes none that is ended ([`Self::end_wait`]), and
-    /// [`Self::end_cut`] gives their receivers to whoever wakes them.
+    /// [`Self::take_ended`] gives their receivers to whoever wakes them.
     ///
     /// Each call visits the CPUs from where the last one stopped, so the whole
     /// cut makes one pass over them, whatever joins between two holds of the
@@ -1175,23 +1175,72 @@ impl RecvQueue
     }
 
     /// End the waits of the longest-waiting receivers whose receives a cut before the
-    /// round `before` ended, at most `most` of them, as [`WaitQueue::end_waits`] does.
-    /// Returns whether one may be left. Two threads that wake the ended receivers of
-    /// one endpoint interleave freely, and a cut meanwhile gives neither more to do:
-    /// each stops at the round it read when it began.
+    /// round `before` ended, and give each to `wake`, as [`WaitQueue::end_waits`] does:
+    /// it looks at `room` receivers at most, those whose waits are over included, and
+    /// lowers `room` by their number. Returns whether one is left, which is known and
+    /// not guessed when `room` runs out with the last of them; one that is about to take
+    /// itself off counts as left. Two threads that wake the ended receivers of one
+    /// endpoint interleave freely, and a cut meanwhile gives neither more to do: each
+    /// stops at the round it read when it began.
+    ///
+    /// With no `room` at all it looks at one still, when the first of them was queued
+    /// [`FAR_ROUNDS`] or more before `before`. Every cut is followed by a call of
+    /// this, so however long the thread that is to wake the rest is kept waiting, a
+    /// receiver's round trails the endpoint's by no more than that, the receivers
+    /// queued before it, and the cuts whose calls are still to come: far less than
+    /// the half of the count within which [`round_before`] is right.
     ///
     /// # Safety
     /// As for [`Self::end_wait`].
-    pub unsafe fn end_cut(
+    pub unsafe fn take_ended(
         &mut self,
         before: u32,
-        most: u32,
-        release: impl FnMut(*mut ThreadControlBlock),
+        room: &mut u32,
+        wake: impl FnMut(*mut ThreadControlBlock),
     ) -> bool
     {
+        // SAFETY: the lock is held (contract).
+        if *room == 0 && unsafe { self.trails_far(before) }
+        {
+            *room = 1;
+        }
         let ended = |at: &ThreadControlBlock| round_before(at.recv_round, before);
         // SAFETY: forwarded caller contract.
-        unsafe { self.waiting.end_waits(most, ended, release) == most }
+        let met = unsafe { self.waiting.end_waits(*room, ended, wake) };
+        *room = room.saturating_sub(met);
+        // SAFETY: the lock is held (contract).
+        unsafe { self.has_ended(before) }
+    }
+
+    /// Whether a receiver is queued whose receive a cut before the round `before`
+    /// ended.
+    ///
+    /// # Safety
+    /// The endpoint's lock is held.
+    unsafe fn has_ended(&self, before: u32) -> bool
+    {
+        // SAFETY: the lock is held (contract).
+        let head = unsafe { self.waiting.head() };
+        // SAFETY: a queued receiver is a live TCB, and the lock is held.
+        !head.is_null() && round_before(unsafe { (*head).recv_round }, before)
+    }
+
+    /// Whether [`Self::has_ended`] finds a receiver queued [`FAR_ROUNDS`] or more
+    /// before `before`.
+    ///
+    /// # Safety
+    /// As for [`Self::has_ended`].
+    unsafe fn trails_far(&self, before: u32) -> bool
+    {
+        // SAFETY: forwarded caller contract.
+        if !unsafe { self.has_ended(before) }
+        {
+            return false;
+        }
+        // SAFETY: the lock is held (contract).
+        let head = unsafe { self.waiting.head() };
+        // SAFETY: with a receiver ended the queue has a head, a live TCB.
+        before.wrapping_sub(unsafe { (*head).recv_round }) >= FAR_ROUNDS
     }
 
     /// Whether a slot of the first `cpus` CPUs' tables holds a receiver for
@@ -1401,6 +1450,12 @@ unsafe fn claim_unsettled(slot: &RecvParkSlot, queue: *const RecvQueue) -> *mut 
         }
     }
 }
+
+/// The rounds after which a cut takes an ended receiver off the queue even when its
+/// syscall has woken a batch ([`RecvQueue::take_ended`]): many, so that only an
+/// endpoint cut that often while the reaper has yet to reach it adds such wakes to
+/// the batch, and far below 2^31.
+const FAR_ROUNDS: u32 = 1 << 16;
 
 /// How far a cut of an endpoint's receives has come ([`RecvQueue::next_cut`]).
 pub struct Cut
@@ -1716,6 +1771,14 @@ mod tests
             choice
         }
 
+        /// Park TCB `t` on queue `q`, not in a slot.
+        fn queue(&mut self, q: usize, t: usize)
+        {
+            self.begin(t);
+            // SAFETY: the TCB is a live fixture TCB on no queue.
+            unsafe { self.queues[q].push(self.tcbs[t], self.rounds[q], self.joins[q]) };
+        }
+
         /// The next receiver `cut` claims on `q`, `visits` counting each CPU's
         /// table reads; `None` once the cut is made.
         fn cut(
@@ -1749,13 +1812,31 @@ mod tests
         /// The next ended receiver of a round before `before` on `q`.
         fn ended(&mut self, q: usize, before: u32) -> Option<usize>
         {
-            let mut got = None;
             // One at a time, going past those whose wait is over.
-            // SAFETY: the test's thread stands for the lock holder.
-            while got.is_none() && unsafe { self.queues[q].end_cut(before, 1, |t| got = Some(t)) }
+            loop
             {
+                let mut got = None;
+                // SAFETY: the test's thread stands for the lock holder.
+                let left = unsafe { self.queues[q].take_ended(before, &mut 1, |t| got = Some(t)) };
+                if got.is_some() || !left
+                {
+                    return got.and_then(|tcb| self.index_of(tcb));
+                }
             }
-            got.and_then(|tcb| self.index_of(tcb))
+        }
+
+        /// The receivers of `q` a batch wakes that has `room` left, and whether it
+        /// leaves one.
+        fn wake(&mut self, q: usize, room: &mut u32) -> (Vec<usize>, bool)
+        {
+            let mut woken = Vec::new();
+            // SAFETY: the test's thread stands for the lock holder.
+            let left =
+                unsafe { self.queues[q].take_ended(self.rounds[q], room, |tcb| woken.push(tcb)) };
+            (
+                woken.into_iter().filter_map(|t| self.index_of(t)).collect(),
+                left,
+            )
         }
 
         /// The receivers of `q` that calls take, in turn.
@@ -2258,6 +2339,109 @@ mod tests
             f.park(0, 0, 0);
             assert_eq!(f.pop_all(0), [0], "{start}");
         }
+    }
+
+    // Guards: a batch of wakes for each endpoint whose receives one entry of a
+    // syscall ended, where the entry has one; a receiver nobody wakes, since the
+    // batch that ran out with others left says there is none; and an endpoint given
+    // to the reaper for no receiver, with the reference whose release frees it, when
+    // the batch runs out with the last one or finds only receives that go on.
+    #[test]
+    fn a_batch_of_wakes_is_one_for_every_endpoint_and_tells_which_have_more()
+    {
+        for (room, woken, left) in [
+            (0, [vec![], vec![], vec![]], [true, true, false]),
+            (2, [vec![0, 1], vec![], vec![]], [true, true, false]),
+            (3, [vec![0, 1, 2], vec![], vec![]], [false, true, false]),
+            (4, [vec![0, 1, 2], vec![3], vec![]], [false, true, false]),
+            (5, [vec![0, 1, 2], vec![3, 4], vec![]], [false; 3]),
+            (9, [vec![0, 1, 2], vec![3, 4], vec![]], [false; 3]),
+        ]
+        {
+            let mut f = Fixture::new(7, 3, 1, 0);
+            for (t, q) in [0, 0, 0, 1, 1].into_iter().enumerate()
+            {
+                f.queue(q, t);
+            }
+            let visits = f.visits();
+            for q in 0..3
+            {
+                assert_eq!(f.cut(q, &mut Cut::new(), &visits), None);
+            }
+            // These began after the cut and go on.
+            for (t, q) in [(5, 0), (6, 2)]
+            {
+                f.queue(q, t);
+            }
+            let mut unused = room;
+            for q in 0..3
+            {
+                let batch = f.wake(q, &mut unused);
+                assert_eq!(batch, (woken[q].clone(), left[q]), "room {room}, queue {q}");
+            }
+            let total: usize = woken.iter().map(Vec::len).sum();
+            assert_eq!(unused as usize, room as usize - total, "room {room}");
+        }
+    }
+
+    // Guards: an ended receiver that a call takes, since so many cuts were made
+    // while its wake waited for the reaper that its round is no longer older than
+    // the endpoint's.
+    #[test]
+    fn a_cut_without_room_still_takes_a_receiver_that_trails_far()
+    {
+        for start in [0, u32::MAX - 1]
+        {
+            let mut f = Fixture::new(3, 1, 1, 0);
+            f.rounds[0] = start;
+            for t in 0..2
+            {
+                f.queue(0, t);
+            }
+            f.rounds[0] = start.wrapping_add(super::FAR_ROUNDS - 1);
+            assert_eq!(f.wake(0, &mut 0), (vec![], true), "{start}");
+            let visits = f.visits();
+            assert_eq!(f.cut(0, &mut Cut::new(), &visits), None);
+            f.queue(0, 2);
+            let mut room = 0;
+            assert_eq!(f.wake(0, &mut room), (vec![0], true), "{start}");
+            assert_eq!(room, 0, "{start}");
+            assert_eq!(f.wake(0, &mut room), (vec![1], false), "{start}");
+            assert_eq!(f.wake(0, &mut room), (vec![], false), "{start}");
+        }
+    }
+
+    // Guards: a batch that goes past any number of receivers whose waits are over, as
+    // many as the holders of the endpoint choose; one of them that stays queued; one
+    // woken twice; and a receiver about to take itself off that the batch takes off
+    // beside it, or that keeps the batch from those behind it.
+    #[test]
+    fn a_batch_of_wakes_counts_the_receivers_whose_waits_are_over()
+    {
+        let mut f = Fixture::new(5, 1, 1, 0);
+        for t in 0..5
+        {
+            f.queue(0, t);
+        }
+        for t in 0..3
+        {
+            assert_eq!(f.word(t).end(Ender::Timer), Some(Named::InQueue));
+        }
+        assert!(f.word(1).leave());
+        let visits = f.visits();
+        assert_eq!(f.cut(0, &mut Cut::new(), &visits), None);
+        let mut room = 2;
+        assert_eq!(f.wake(0, &mut room), (vec![], true));
+        assert_eq!(room, 0);
+        room = 3;
+        assert_eq!(f.wake(0, &mut room), (vec![3], true));
+        assert_eq!(room, 0);
+        room = 3;
+        assert_eq!(f.wake(0, &mut room), (vec![4], true), "1 is still there");
+        assert_eq!(room, 1);
+        assert!(f.leave(0, 1));
+        assert_eq!(f.wake(0, &mut room), (vec![], false));
+        assert!(f.queues[0].is_empty());
     }
 
     // Guards: a call that takes an ended receiver, or misses one that waits

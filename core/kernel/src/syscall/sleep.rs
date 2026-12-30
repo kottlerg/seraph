@@ -27,7 +27,6 @@ use syscall::SyscallError;
 use super::UserFrame;
 #[cfg(not(test))]
 use crate::arch::current::sleep;
-use crate::irq::SleepBlock;
 
 /// What an entry asks, one method per check, so that the order in which
 /// [`enter_sleep`] asks is host-tested.
@@ -48,10 +47,9 @@ trait Machine
     fn covers(&self, authority: &Self::Authority) -> bool;
     /// Whether every bound line is delivered to the boot CPU.
     fn lines_on_boot_cpu(&self) -> bool;
-    /// The last check before the entry (`irq::lines_admit_sleep`).
-    fn last_check(&self) -> Result<(), SleepBlock>;
-    /// The entry, which returns after the wake.
-    fn enter(&self, operand: Self::Operand) -> Result<u64, SyscallError>;
+    /// The sleep, which returns after the wake or when the machine did not sleep
+    /// (`system_sleep`).
+    fn sleep(&self, operand: Self::Operand) -> Result<(), SyscallError>;
 }
 
 /// Check an entry and make it. The first check that refuses gives the error,
@@ -65,13 +63,15 @@ trait Machine
 /// 3. the platform can sleep, else `NotSupported`;
 /// 4. the capability covers the sleep control register, else
 ///    `InsufficientRights`;
-/// 5. every bound line is on the boot CPU, else `NotSupported`;
-/// 6. last, 5 again, with no binding owing an acknowledgement and no interrupt's
-///    signal left to finish, else `Interrupted`.
+/// 5. every bound line is on the boot CPU, else `NotSupported`.
 ///
-/// Check 5 refuses a machine that could never pass 6 before anything is
-/// stopped for the sleep. 6 is what the sleep rests on
-/// (docs/power-management.md § An event that arrives before the sleep).
+/// Check 5 refuses a machine that could never sleep before anything is stopped for
+/// it. The check the sleep rests on, of both of the lines' conditions at once, is the
+/// boot CPU's, once every other CPU has stopped (`system_sleep`).
+///
+/// The authority is released before the sleep: the caller waits for it as a thread
+/// that may be killed, which holds no object, and a revoke meanwhile does not end
+/// it.
 fn enter_sleep(machine: &impl Machine) -> Result<u64, SyscallError>
 {
     let operand = machine.operand().ok_or(SyscallError::InvalidArgument)?;
@@ -88,12 +88,8 @@ fn enter_sleep(machine: &impl Machine) -> Result<u64, SyscallError>
     {
         return Err(SyscallError::NotSupported);
     }
-    machine.last_check().map_err(|block| match block
-    {
-        SleepBlock::Elsewhere => SyscallError::NotSupported,
-        SleepBlock::Owing | SleepBlock::Unfinished => SyscallError::Interrupted,
-    })?;
-    machine.enter(operand)
+    drop(authority);
+    machine.sleep(operand).map(|()| 0)
 }
 
 /// The running system, asked by the caller whose frame this is.
@@ -129,7 +125,8 @@ impl Machine for Running
 
     fn can_sleep(&self) -> bool
     {
-        sleep::can_sleep()
+        // Without a startup page the boot CPU has nowhere to wake.
+        sleep::can_sleep() && crate::ap_start::has_page()
     }
 
     fn covers(&self, authority: &Self::Authority) -> bool
@@ -142,20 +139,15 @@ impl Machine for Running
         crate::irq::lines_on_boot_cpu()
     }
 
-    fn last_check(&self) -> Result<(), SleepBlock>
+    fn sleep(&self, operand: Self::Operand) -> Result<(), SyscallError>
     {
-        crate::irq::lines_admit_sleep()
-    }
-
-    fn enter(&self, operand: Self::Operand) -> Result<u64, SyscallError>
-    {
-        sleep::enter(operand)
+        // SAFETY: syscall context with no lock held; the pin of the authority was
+        // dropped before this (`enter_sleep`).
+        unsafe { crate::system_sleep::sleep(operand) }
     }
 }
 
-/// `SYS_SYSTEM_SLEEP` handler. It runs with interrupts disabled from its
-/// syscall's entry to its return, so nothing is delivered on this CPU between
-/// the last check and the entry.
+/// `SYS_SYSTEM_SLEEP` handler.
 #[cfg(not(test))]
 pub fn sys_system_sleep(tf: UserFrame) -> Result<u64, SyscallError>
 {
@@ -166,30 +158,32 @@ pub fn sys_system_sleep(tf: UserFrame) -> Result<u64, SyscallError>
 mod tests
 {
     use core::cell::Cell;
+    use std::rc::Rc;
 
     use super::*;
 
-    /// The checks in the order the entry makes them, and the entry.
-    const STEPS: u32 = 7;
+    /// The checks in the order the entry makes them, and the sleep.
+    const STEPS: u32 = 6;
 
     /// A machine that refuses from step `refuses` on (0 is the operand's
-    /// check, [`STEPS`] - 1 the entry) and counts the steps asked of it, each
+    /// check, [`STEPS`] - 1 the sleep) and counts the steps asked of it, each
     /// of which must be the next.
     struct Fake
     {
         refuses: u32,
         asked: Cell<u32>,
-        block: SleepBlock,
+        /// Counted by the authority while it is held.
+        pin: Rc<()>,
     }
 
     impl Fake
     {
-        fn new(refuses: u32, block: SleepBlock) -> Self
+        fn new(refuses: u32) -> Self
         {
             Self {
                 refuses,
                 asked: Cell::new(0),
-                block,
+                pin: Rc::new(()),
             }
         }
 
@@ -205,17 +199,17 @@ mod tests
     impl Machine for Fake
     {
         type Operand = u8;
-        type Authority = u16;
+        type Authority = Rc<()>;
 
         fn operand(&self) -> Option<u8>
         {
             self.passes(0).then_some(5)
         }
 
-        fn authority(&self) -> Result<u16, SyscallError>
+        fn authority(&self) -> Result<Rc<()>, SyscallError>
         {
             self.passes(1)
-                .then_some(7)
+                .then(|| Rc::clone(&self.pin))
                 .ok_or(SyscallError::InvalidCapability)
         }
 
@@ -224,9 +218,9 @@ mod tests
             self.passes(2)
         }
 
-        fn covers(&self, authority: &u16) -> bool
+        fn covers(&self, authority: &Rc<()>) -> bool
         {
-            assert_eq!(*authority, 7);
+            assert!(Rc::ptr_eq(authority, &self.pin));
             self.passes(3)
         }
 
@@ -235,23 +229,23 @@ mod tests
             self.passes(4)
         }
 
-        fn last_check(&self) -> Result<(), SleepBlock>
-        {
-            self.passes(5).then_some(()).ok_or(self.block)
-        }
-
-        fn enter(&self, operand: u8) -> Result<u64, SyscallError>
+        fn sleep(&self, operand: u8) -> Result<(), SyscallError>
         {
             assert_eq!(operand, 5);
-            self.passes(6)
-                .then_some(0)
-                .ok_or(SyscallError::NotSupported)
+            assert_eq!(
+                Rc::strong_count(&self.pin),
+                1,
+                "asleep with the authority held"
+            );
+            self.passes(5)
+                .then_some(())
+                .ok_or(SyscallError::Interrupted)
         }
     }
 
     // Defect guarded: a check made out of order, so that a caller with no
-    // authority learns whether the platform can sleep, or a check made after
-    // the last one, so that an interrupt it let in is slept through.
+    // authority learns whether the platform can sleep, or a killed caller that
+    // leaves the capability's object pinned for good.
     #[test]
     fn the_first_check_that_refuses_gives_the_error_and_ends_the_call()
     {
@@ -262,25 +256,15 @@ mod tests
             SyscallError::InsufficientRights,
             SyscallError::NotSupported,
             SyscallError::Interrupted,
-            SyscallError::NotSupported,
         ];
         for (step, error) in (0..STEPS).zip(errors)
         {
-            let machine = Fake::new(step, SleepBlock::Owing);
+            let machine = Fake::new(step);
             assert_eq!(enter_sleep(&machine), Err(error), "step {step}");
             assert_eq!(machine.asked.get(), step + 1, "step {step}");
         }
-        let machine = Fake::new(STEPS, SleepBlock::Owing);
+        let machine = Fake::new(STEPS);
         assert_eq!(enter_sleep(&machine), Ok(0));
         assert_eq!(machine.asked.get(), STEPS);
-    }
-
-    // Defect guarded: a line bound to another CPU after the early check
-    // reported as an event, which its caller would retry.
-    #[test]
-    fn a_line_elsewhere_at_the_last_check_is_not_supported()
-    {
-        let machine = Fake::new(5, SleepBlock::Elsewhere);
-        assert_eq!(enter_sleep(&machine), Err(SyscallError::NotSupported));
     }
 }

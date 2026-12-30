@@ -16,13 +16,14 @@ pwrmgr/
     ├── guard.rs      # The allocation guard the core-death power-off runs under
     ├── core_death.rs # The core-death queue's entries: the member and the exit reason
     ├── power_off.rs  # The register the x86-64 core-death power-off writes, from QUERY_SLEEP
-    ├── events.rs     # The x86-64 power-button thread's watch: each WAIT_EVENT answer, the pause
+    ├── power_button.rs # The power-button thread: acpid's WAIT_EVENT, and the power-off on a press
+    ├── events.rs     # The power-button thread's watch: each WAIT_EVENT answer, the pause
     ├── caps.rs       # svcmgr bootstrap: the service endpoint, four seeds, the core-death queue
     └── arch/
         ├── mod.rs         # Arch dispatch: `arch::current` (Actuator, resolve,
-        │                  # watch_events, shutdown, reboot, PowerOff,
+        │                  # shutdown, reboot, PowerOff,
         │                  # resolve_power_off, power_off_now)
-        ├── x86_64/mod.rs  # acpid's SLEEP(5) and RESET; the power-button thread on WAIT_EVENT;
+        ├── x86_64/mod.rs  # acpid's SLEEP(5) and RESET;
         │                  # PM1a_CNT or SLEEP_CONTROL_REG from acpid's QUERY_SLEEP
         │                  # and the S5 write
         └── riscv64/mod.rs # devmgr's SbiControl derivation; SBI SRST shutdown + cold reboot
@@ -36,19 +37,20 @@ pwrmgr owns the shutdown *interpretation*. devmgr is the hardware authority, and
 ([services/acpid/README.md](../acpid/README.md)) holds the ACPI registers and runs the AML;
 pwrmgr reads no table. The one hardware cap it holds of its own is for the death of a core service
 (below): on x86-64 a derivation of acpid's capability over `PM1a_CNT`, or over
-`SLEEP_CONTROL_REG` on a hardware-reduced platform. Each architecture uses one of
-its two seeds and deletes the other at startup:
+`SLEEP_CONTROL_REG` on a hardware-reduced platform. Each architecture powers
+off and reboots through one of its two seeds:
 
-- **x86-64** — pwrmgr powers off with acpid's `SLEEP` of state S5 and reboots with acpid's
-  `RESET` (the FADT's `RESET_REG`), through the `acpid.power` seed
-  ([acpid § Power requests](../acpid/README.md#power-requests)). Without that seed pwrmgr logs
-  `no acpid.power seed` at error level at startup and serves
-  degraded; a harness boot still passes on its marker then, and only stays up until its timeout.
+- **x86-64** — pwrmgr powers off with acpid's `SLEEP` of state S5 and reboots with acpid's `RESET`
+  (the FADT's `RESET_REG`), through the `acpid.power` seed ([acpid § Power
+  requests](../acpid/README.md#power-requests)). Without that seed pwrmgr logs `no acpid.power seed`
+  at error level at startup and serves degraded; a harness boot still passes on its marker then, and
+  only stays up until its timeout. It deletes the `devmgr.shutdown` seed at startup.
 - **RISC-V** — `devmgr_labels::QUERY_SHUTDOWN_DEVICE` on the `devmgr.shutdown` seed serves a
   Reset-only derivation of devmgr's `SbiControl` cap
   ([devmgr](../devmgr/docs/responsibilities.md#responsibilities)), which authorises forwarding
   `system_reset` through the kernel to M-mode firmware. A devmgr that does not answer within 30 s
-  (`DEVMGR_CALL_TIMEOUT_MS`) leaves pwrmgr serving degraded.
+  (`DEVMGR_CALL_TIMEOUT_MS`) leaves pwrmgr serving degraded. pwrmgr keeps the `acpid.power` seed for
+  the power button (below).
 
 pwrmgr takes each reply of acpid, devmgr and sessiond through the reply gate (`ipc::reply`): a reply
 its protocol does not allow is malformed, and every capability it delivered is deleted, so none of
@@ -66,17 +68,19 @@ It exposes a small IPC surface (`shared/ipc/src/pwrmgr_labels.rs`):
   type 1 on RISC-V). `cargo xtask test shutdown --cause reboot` checks it on both
   ([docs/testing.md](../../docs/testing.md#reboot-shutdown-case) § Reboot).
 
-On x86-64 pwrmgr also acts on the power button. A thread of its own calls acpid's `WAIT_EVENT`
-through `acpid.power` with no bound ([acpid § Events](../acpid/README.md#events)); on a press it
-logs `power button: shutting down` and powers off as `SHUTDOWN` does. A `NO_DEVICE` reply (no SCI or
-no fixed power button) ends the thread, logged, and pwrmgr goes on serving its labels. Whatever else
-ends a call (a press whose power-off did not take effect, acpid dying while holding it, a later
-`WAIT_EVENT` taking its place, or a reply that is malformed or names no event), the next one is made
-one second later (`WAIT_EVENT_RETRY`), so no answer of acpid's makes the thread spin; acpid keeps an
-event that comes in between, and a run of failed calls is logged once.
+pwrmgr also acts on the power button, on both architectures by the same code
+(`src/power_button.rs`). A thread of its own calls acpid's `WAIT_EVENT` through `acpid.power` with
+no bound ([acpid § Events](../acpid/README.md#events)); on a press it logs
+`power button: shutting down` and powers off as `SHUTDOWN` does. A `NO_DEVICE` reply (acpid has no
+source that can report a press) ends the thread, logged, and pwrmgr goes on serving its labels;
+QEMU's riscv64 `virt` machine, which has no power button, gives that reply. Without the
+`acpid.power` seed, or an actuator, pwrmgr starts no thread. Whatever else ends a call (a press
+whose power-off did not take effect, acpid dying while holding it, a later `WAIT_EVENT` taking its
+place, or a reply that is malformed or names no event), the next one is made one second later
+(`WAIT_EVENT_RETRY`), so no answer of acpid's makes the thread spin; acpid keeps an event that comes
+in between, and a run of failed calls is logged once.
 `cargo xtask test shutdown --cause power-button` checks the press
-([docs/testing.md](../../docs/testing.md#power-button-shutdown-case) § Power button). RISC-V has no
-ACPI power button, and no such thread runs.
+([docs/testing.md](../../docs/testing.md#power-button-shutdown-case) § Power button) on x86-64.
 
 For both labels, on the success path the platform powers off or resets and
 no reply is delivered. A reply only arrives when the request is rejected (see
@@ -91,7 +95,7 @@ after its writes ([acpid § Power requests](../acpid/README.md#power-requests)),
 so a power-off the platform does not act on fails about 11 s after it was
 issued, and a reboot about one second after.
 
-Before logd's flush on `SHUTDOWN`, `REBOOT` and the x86-64 power button, pwrmgr calls sessiond's
+Before logd's flush on `SHUTDOWN`, `REBOOT` and the power button, pwrmgr calls sessiond's
 `END_SESSIONS` (`sessiond_labels::END_SESSIONS`, label 7, no data word, no cap) through its
 `sessiond.shutdown` seed, a SEND on sessiond's shutdown endpoint, on which no operator's request can
 be ahead of it, bounded by `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS` (2000 ms), and goes on
@@ -118,14 +122,17 @@ log have written the lines it had taken, for at most 5 s (`log::LOG_CALL_TIMEOUT
 logged before the request, a harness's pass marker and crash reports among them, reach the serial
 console before the platform stops. logd answers at once when no sink holds the log or the one that
 does is stalled; without the seed, on a refusal, or with no answer, pwrmgr acts without the wait
-(`ipc::log_flush::wait` holds the steps). These three, `SHUTDOWN` without `SHUTDOWN_AFTER_FAILURE`,
-are an orderly end: the flush carries `ORDERLY`, so logd also clears its persistent store and the
-next boot shows none of this boot's lines, and the `SLEEP` or `RESET` pwrmgr then calls on acpid
-carries `acpid_labels::END_ORDERLY` as its end. When the power-off or reset returns and the
-platform runs on, pwrmgr flushes once more with `RESUME`, so logd reopens its persistent store and a
-failure that follows is kept for the next boot. A `SHUTDOWN` with `SHUTDOWN_AFTER_FAILURE` is not:
-its flush is a plain one, without `ORDERLY`, so logd keeps its persistent store and the next boot
-shows the failure that led to it, and its `SLEEP` carries `acpid_labels::END_ABRUPT`.
+(`ipc::log_flush::wait` holds the steps). A logd that ends within the wait is followed by its next
+instance: the wait asks that one for a new flush of the same kind within the same 5 s, and the lines
+the ended one held unwritten are lost with it. These three, `SHUTDOWN` without
+`SHUTDOWN_AFTER_FAILURE`, are an orderly end: the flush carries `ORDERLY`, so logd also clears its
+persistent store and the next boot shows none of this boot's lines, and the `SLEEP` or `RESET`
+pwrmgr then calls on acpid carries `acpid_labels::END_ORDERLY` as its end. When the power-off or
+reset returns and the platform runs on, pwrmgr flushes once more with `RESUME`, so logd reopens its
+persistent store and a failure that follows is kept for the next boot. A `SHUTDOWN` with
+`SHUTDOWN_AFTER_FAILURE` is not: its flush is a plain one, without `ORDERLY`, so logd keeps its
+persistent store and the next boot shows the failure that led to it, and its `SLEEP` carries
+`acpid_labels::END_ABRUPT`.
 
 A `SHUTDOWN` that fails is answered `INVALID_REQUEST` or not at all when the platform stops. Its
 steps before that answer are each bounded, 45 s together on x86-64 and 15 s on RISC-V, and a
@@ -205,9 +212,10 @@ its power-off is armed, and checks the power-off
    barrier pwrmgr waits on before every power-off and reset, and the SEND on sessiond's shutdown
    endpoint carrying `sessiond_labels::SHUTDOWN_AUTHORITY` (right 1) as `cap[4]`, for `END_SESSIONS`
    and `RESUME_SESSIONS`, which no other recipe of the default image seeds; pwrmgr is the only
-   recipe seeding the first two. RISC-V uses the first and x86-64 the second (see Responsibilities).
-   svcmgr publishes `acpid.power` once acpid has launched, and launches acpid before pwrmgr because
-   pwrmgr seeds it ([Reconciliation](../svcmgr/docs/service-definitions.md#reconciliation)).
+   recipe seeding the first two. RISC-V powers off and reboots through the first and x86-64 through
+   the second, and both watch the power button through the second (see Responsibilities). svcmgr
+   publishes `acpid.power` once acpid has launched, and launches acpid before pwrmgr because pwrmgr
+   seeds it ([Reconciliation](../svcmgr/docs/service-definitions.md#reconciliation)).
 3. Consumers permitted to power the platform off seed `pwrmgr.shutdown`
    (e.g. svctest); the badge rides through the registry lookup unchanged,
    and the name is seed-only, so `QUERY_ENDPOINT` does not hand it out
@@ -315,7 +323,7 @@ There is no shared crate and no cross-reference between the two trees.
 | [shared/ipc/src/pwrmgr_labels.rs](../../shared/ipc/src/pwrmgr_labels.rs) | Authoritative IPC label definitions (`pwrmgr_labels`) |
 | [shared/ipc/src/pwrmgr_errors.rs](../../shared/ipc/src/pwrmgr_errors.rs) | Authoritative IPC error definitions (`pwrmgr_errors`) |
 | [shared/ipc/src/devmgr_labels.rs](../../shared/ipc/src/devmgr_labels.rs) | The `devmgr_labels` pwrmgr calls |
-| [services/acpid/README.md](../acpid/README.md) | Evaluates the firmware's AML; serves the x86-64 sleep, sleep-register, reset and power-button requests pwrmgr calls |
+| [services/acpid/README.md](../acpid/README.md) | Evaluates the firmware's AML; serves the power-button request pwrmgr calls, and on x86-64 its sleep, sleep-register and reset requests |
 | [services/devmgr/README.md](../devmgr/README.md) | Hardware authority; the `QUERY_SHUTDOWN_DEVICE` broker pwrmgr acquires its RISC-V cap through |
 | [services/svcmgr/README.md](../svcmgr/README.md) | Launcher + supervisor; the provider path that publishes `pwrmgr.shutdown` / `pwrmgr.deny` |
 | [services/svctest/README.md](../svctest/README.md) | Services-tier harness; seeds `pwrmgr.shutdown`, resolves the public `pwrmgr.deny` through `QUERY_ENDPOINT`, asserts the deny path, and requests the terminal shutdown |

@@ -9,17 +9,17 @@
 //! worker that receives it, from the FADT alone ([`query_block`]). Every other
 //! request here runs on the control thread, which owns the device records, the
 //! apertures, the interrupt lines and the configuration space. The
-//! `QUERY_ACPI_RESOURCES` of the SCI, whose line it holds, is among them, and
-//! those of `RESET_REG` and the sleep registers, whose memory page it keeps
-//! beside the region grants (`AcpiService::memory_cap`), since one page can
-//! hold them and an operation region. The worker posts the request as a
-//! [`Job`], signals the control thread, and replies with what it hands back, so
-//! a region grant, a configuration access or a push is decided against records
-//! no bind changes meanwhile, with no lock beyond the ones devmgr already has.
-//! A request waits while the control thread runs a pass and its settle, and
-//! holds its worker, so the registry admits a bounded number of them
-//! ([`firmware::waits`]), and the control thread takes a bounded number in one
-//! turn ([`firmware::turn`]).
+//! `QUERY_ACPI_RESOURCES` of the SCI and of a Generic Event Device's interrupt,
+//! whose lines it holds, are among them, and those of `RESET_REG` and the sleep
+//! registers, whose memory page it keeps beside the region grants
+//! (`AcpiService::memory_cap`), since one page can hold them and an operation
+//! region. The worker posts the request as a [`Job`], signals the control
+//! thread, and replies with what it hands back, so a region grant, a
+//! configuration access or a push is decided against records no bind changes
+//! meanwhile, with no lock beyond the ones devmgr already has. A request waits
+//! while the control thread runs a pass and its settle, and holds its worker,
+//! so the registry admits a bounded number of them ([`firmware::waits`]), and
+//! the control thread takes a bounded number in one turn ([`firmware::turn`]).
 //!
 //! A job runs to its end whatever happens to acpid: a reply that fails
 //! deletes only the copy it carried, and a memory grant stays kept for a
@@ -36,6 +36,7 @@ use firmware::acpid::{
     PrtMode, Push, Range, Space,
 };
 use firmware::acpid_request::Request;
+use firmware::event_lines::{EventLines, Interrupt};
 use firmware::resource::CarveError;
 use firmware::turn::{ACPI_JOBS, Turn};
 use firmware_tables::fadt::{FadtBlock, FixedRegister, ResetRegister, SleepRegister};
@@ -188,6 +189,26 @@ fn kernel_ranges(firmware: &Firmware) -> Vec<Range>
         .collect()
 }
 
+/// The interrupts of the Generic Event Devices of the machine's definition
+/// blocks; none, logged, when no memory holds their list. A block that cannot
+/// be read gives none, which the platform enumeration logs.
+fn event_lines(firmware: &Firmware) -> EventLines
+{
+    let mut lines = EventLines::new();
+    for block in tables::platform_tables(firmware).definition_blocks
+    {
+        let walked = tables::with_acpi_table(firmware, block, |bytes| Some(lines.walk(bytes)));
+        if matches!(walked, Some(Err(_)))
+        {
+            std::os::seraph::log!(
+                warn: "event device interrupts not held, no memory for their list"
+            );
+            return EventLines::new();
+        }
+    }
+    lines
+}
+
 /// The control thread's side of acpid: the job channel's receiving end and
 /// the state its requests are decided against.
 pub struct AcpiService
@@ -209,6 +230,9 @@ pub struct AcpiService
     /// Whether devmgr has served acpid the SCI in this boot, so a later
     /// request comes from a restarted acpid.
     sci_served: bool,
+    /// The interrupts of the Generic Event Devices the DSDT and the SSDTs
+    /// describe: the ones acpid is served.
+    event_lines: EventLines,
     /// The FADT's `SLEEP_CONTROL_REG` and `SLEEP_STATUS_REG`, `None` each
     /// when the FADT is not hardware-reduced or names no usable register
     /// (`firmware_tables::fadt::fadt_sleep_register`).
@@ -277,6 +301,7 @@ impl AcpiService
             facs,
             sci_int,
             sci_served: false,
+            event_lines: event_lines(firmware),
             sleep,
             reset,
         }
@@ -304,8 +329,8 @@ impl AcpiService
     ///
     /// During a system sleep's device phase, which `devices` says, a request
     /// it does not allow is refused `BUSY`: a slot's job, which binds or
-    /// withdraws, throughout; and the SCI, whose remapping entry the IOMMU
-    /// driver writes, while no unit may be called.
+    /// withdraws, throughout; and the SCI and an event device's line, whose
+    /// remapping entry the IOMMU driver writes, while no unit may be called.
     pub fn run(
         &mut self,
         records: &bind::Records,
@@ -319,7 +344,8 @@ impl AcpiService
         while let Some(Job { request, reply }) = turn.next(|| self.jobs.try_recv().ok())
         {
             if (devices != Devices::Running && matches!(request, Request::Hotplug { .. }))
-                || (devices == Devices::Asleep && matches!(request, Request::Sci))
+                || (devices == Devices::Asleep
+                    && matches!(request, Request::Sci | Request::EventLine(_)))
             {
                 let _ = reply.send(Reply::status(errors::BUSY));
                 continue;
@@ -435,6 +461,7 @@ impl AcpiService
             }
             Request::HostBridge { ordinal } => self.host_bridge(ordinal),
             Request::Sci => self.sci(irq_range),
+            Request::EventLine(interrupt) => self.event_line(interrupt, irq_range),
             Request::Sleep(register) => self.sleep_register(register, records, caps),
             Request::Reset => self.reset_register(records, caps),
             // `run` posts it to the hotplug slots.
@@ -455,14 +482,14 @@ impl AcpiService
             return Reply::status(errors::NO_DEVICE);
         };
         let gsi = firmware::acpi::sci_gsi(irq_range.overrides.iter().copied(), sci_int);
-        match irq_range.line_cap(gsi)
+        let mode = irq_range.line_mode(gsi);
+        match irq_range.line_cap(gsi, mode)
         {
             Ok(cap) =>
             {
                 let restarted = u64::from(self.sci_served);
                 self.sci_served = true;
-                let mut reply =
-                    Reply::success(&[u64::from(gsi), irq_range.line_mode(gsi), restarted]);
+                let mut reply = Reply::success(&[u64::from(gsi), mode, restarted]);
                 reply.cap = Some(cap);
                 reply
             }
@@ -470,6 +497,45 @@ impl AcpiService
             {
                 std::os::seraph::log!(
                     warn: "SCI not served, sci_int={sci_int} gsi={gsi} err={e:?}"
+                );
+                Reply::status(errors::NO_DEVICE)
+            }
+        }
+    }
+
+    /// `QUERY_ACPI_RESOURCES` of `ACPI_EVENT_LINE`: a derivation of the line of
+    /// an event device's `interrupt`, held for the boot like the SCI's; its
+    /// GSI and its mode, both by devmgr's own reading of the tables
+    /// ([`EventLines::resolve`]). `REFUSED` for an interrupt that reading does
+    /// not give one line in one mode. A line carved for one device alone, or
+    /// routed in another mode, is not served.
+    fn event_line(&self, interrupt: Interrupt, irq_range: &mut IrqRangeAllocator) -> Reply
+    {
+        let Interrupt { number, isa } = interrupt;
+        let Some((gsi, mode)) = self.event_lines.resolve(interrupt, |i, mode| {
+            arch::current::platform_line(irq_range, i.number, mode, i.isa)
+        })
+        else
+        {
+            std::os::seraph::log!(
+                warn: "event device interrupt refused, not one line of the tables: number={number} \
+                       isa={isa}"
+            );
+            return Reply::status(errors::REFUSED);
+        };
+        match irq_range.line_cap(gsi, mode)
+        {
+            Ok(cap) =>
+            {
+                let mut reply = Reply::success(&[u64::from(gsi), mode]);
+                reply.cap = Some(cap);
+                reply
+            }
+            Err(e) =>
+            {
+                std::os::seraph::log!(
+                    warn: "event device interrupt not served, number={number} isa={isa} gsi={gsi} \
+                           err={e:?}"
                 );
                 Reply::status(errors::NO_DEVICE)
             }

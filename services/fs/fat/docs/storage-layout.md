@@ -65,7 +65,8 @@ each mutation in [crash-safety.md](crash-safety.md).
   A separate process-static scratch page serves the writebacks and single-sector device reads.
   `FS_MOUNT` registers both buffers as regions on the block cap (`BLK_REGISTER_REGION`, access
   `REGION_DEVICE_READS_WRITES`, after the geometry query and before the first read; a retried mount
-  registers once), and a refused registration fails the mount: with `LIMIT` when the device's region
+  registers once) and waits until the block driver signals each mapped for the device, and a refused
+  one fails the mount: with `LIMIT` when the device's region
   bound refused it (`REGION_LIMIT`), else with `IO_ERROR`. Every read lands in a registered buffer
   and is copied out once, into its slot or the caller's buffer; no cache slot's page is lent to the
   device. A file write gathers its sectors into runs (`fat_parse::file_write`): sectors that follow
@@ -176,6 +177,11 @@ each mutation in [crash-safety.md](crash-safety.md).
   answers `FS_MOUNT`, only once every spawn has returned. A helper starts acting with the pages it
   runs on already held, and a charge to the driver after its mount is a page it uses, never a
   helper's stack or thread. A helper whose spawn failed is not waited for.
+* **Reaper** (`fs_session::ends`): a thread that ends what a client derived from its capability on a
+  lent page or from its copy of a liveness cap, past the calls one request or sweep makes for that
+  itself ([services/fs/session/README.md § Ends](../../session/README.md#ends)). The driver does not
+  start without it. No request waits for it, so its stack is not taken at its spawn: while memory is
+  short, what it has yet to end stays charged to the clients' nodes.
 
 ---
 

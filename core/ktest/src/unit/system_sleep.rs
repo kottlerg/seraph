@@ -6,16 +6,22 @@
 //! Tier 1 tests for `SYS_SYSTEM_SLEEP`: the refusals of the system sleep entry
 //! (core/kernel/docs/syscalls.md § `SYS_SYSTEM_SLEEP`).
 //!
-//! No case puts the machine to sleep: the one call that passes every check is
-//! refused with `NotSupported` at the entry, which has no resume path yet. What
-//! the capability is, and whether the machine can sleep, are the
-//! architecture's (`crate::arch::sleep`).
+//! No case here puts the machine to sleep (`integration::system_sleep` does): a call
+//! that passes the check of its capability is made only while a line owes an
+//! acknowledgement, which refuses it. What the capability is, and whether the machine can
+//! sleep, are the architecture's (`crate::arch::sleep`).
 
-use syscall::{cap_create_notification, cap_delete, cap_derive, irq_ack, irq_register, irq_route};
-use syscall_abi::{RIGHTS_ALL, SYS_SYSTEM_SLEEP, SyscallError};
+use syscall::{
+    cap_create_notification, cap_delete, cap_derive, irq_register, irq_route, system_info,
+    thread_set_affinity, thread_sleep, thread_yield,
+};
+use syscall_abi::{RIGHTS_ALL, SYS_SYSTEM_SLEEP, SyscallError, SystemInfoType};
 
 use crate::arch::sleep;
 use crate::{TestContext, TestResult};
+
+/// `SYS_THREAD_SET_AFFINITY`'s value clearing a hard affinity.
+const AFFINITY_ANY: u32 = u32::MAX;
 
 /// An operand both architectures take: on x86-64 both sleep types 0.
 const OPERAND: u64 = 0;
@@ -85,21 +91,22 @@ pub fn refuses_without_the_authority(ctx: &TestContext) -> TestResult
 
 /// On a machine that can sleep, the entry refuses with `Interrupted` while a
 /// binding of a routed line owes an acknowledgement, which a binding does from
-/// its first moment, and with `NotSupported`, at the entry itself, once the
-/// binding has acknowledged: the line is on the boot CPU, where every line goes
-/// while that has room. On one that cannot, `NotSupported` comes before the
-/// lines are looked at.
+/// its first moment: the line is on the boot CPU, where every line goes while that
+/// has room, and the check follows the stop of every other CPU. The caller is on
+/// the boot CPU, then on the last, and every CPU runs a thread again after each
+/// call. The capability reaches the call and nothing else, so the refusal also shows
+/// that it is enough. Where the kernel has no way to sleep, `NotSupported` comes before
+/// the lines are looked at.
 pub fn refuses_while_a_line_owes(ctx: &TestContext) -> TestResult
 {
-    let authority = sleep::authority(ctx).ok_or("system_sleep: ktest holds no authority")?;
     // What an entry over an owed acknowledgement returns.
-    let expected = if sleep::can_sleep(ctx)
+    let expected = if sleep::looks_at_lines(ctx)
     {
         SyscallError::Interrupted
     }
     else
     {
-        crate::log("system_sleep: the machine offers no sleep state, so no line is looked at");
+        crate::log("system_sleep: the kernel has no way to sleep, so no line is looked at");
         SyscallError::NotSupported
     };
     let id = *crate::arch::ROUTABLE_HIGH_IRQ_IDS
@@ -110,7 +117,7 @@ pub fn refuses_while_a_line_owes(ctx: &TestContext) -> TestResult
     let result = cap_create_notification(ctx.memory_base)
         .map_err(|_| "system_sleep: cap_create_notification failed")
         .and_then(|ntf| {
-            let checked = line_debt(authority, line, ntf, expected);
+            let checked = line_debt(ctx, line, ntf, expected);
             cap_delete(ntf).ok();
             checked
         });
@@ -119,24 +126,77 @@ pub fn refuses_while_a_line_owes(ctx: &TestContext) -> TestResult
 }
 
 /// The checks of [`refuses_while_a_line_owes`] on `line`, an Interrupt cap over
-/// one unrouted line, bound to `ntf`: `expected` while the line owes, and
-/// `NotSupported` after.
-fn line_debt(authority: u64, line: u64, ntf: u64, expected: SyscallError) -> TestResult
+/// one unrouted line, bound to `ntf`: `expected` while the line owes.
+fn line_debt(ctx: &TestContext, line: u64, ntf: u64, expected: SyscallError) -> TestResult
 {
+    let narrowest = sleep::narrowest_authority(ctx);
+    let authority = narrowest
+        .or_else(|| sleep::authority(ctx))
+        .ok_or("system_sleep: ktest holds no authority")?;
     let bound =
         cap_derive(line, RIGHTS_ALL).map_err(|_| "system_sleep: cap_derive of the line failed")?;
-    let owing = irq_route(bound, 0)
+    let checked = irq_route(bound, 0)
         .and_then(|()| irq_register(bound, ntf, 0))
-        .map(|()| syscall::system_sleep(authority, OPERAND));
-    let settled = irq_ack(bound).map(|()| syscall::system_sleep(authority, OPERAND));
+        .map_err(|_| "system_sleep: routing or binding the line failed")
+        .and_then(|()| refused_from_each_end(ctx, authority, expected));
     cap_delete(bound).ok();
-    if owing.map_err(|_| "system_sleep: routing or binding the line failed")? != refused(expected)
+    if let Some(narrowest) = narrowest
     {
-        return Err("system_sleep: an entry over an owed acknowledgement was not refused as such");
+        cap_delete(narrowest).ok();
     }
-    if settled.map_err(|_| "system_sleep: irq_ack failed")? != refused(SyscallError::NotSupported)
+    checked
+}
+
+/// A call from the boot CPU and one from the last CPU are refused with `expected`,
+/// and leave every CPU running.
+fn refused_from_each_end(ctx: &TestContext, authority: u64, expected: SyscallError) -> TestResult
+{
+    let last = cpu_count()?.saturating_sub(1);
+    let checked = [0, last].into_iter().try_for_each(|cpu| {
+        run_on(ctx, cpu)?;
+        if syscall::system_sleep(authority, OPERAND) != refused(expected)
+        {
+            return Err("system_sleep: an entry over an owed acknowledgement was not refused");
+        }
+        every_cpu_runs(ctx)
+    });
+    thread_set_affinity(ctx.thread_cap, AFFINITY_ANY).ok();
+    checked
+}
+
+/// The CPUs of the boot.
+fn cpu_count() -> Result<u32, &'static str>
+{
+    system_info(SystemInfoType::CpuCount as u64)
+        .ok()
+        .and_then(|cpus| u32::try_from(cpus).ok())
+        .ok_or("system_sleep: system_info(CpuCount) failed")
+}
+
+/// Move the harness thread to `cpu`.
+fn run_on(ctx: &TestContext, cpu: u32) -> TestResult
+{
+    thread_set_affinity(ctx.thread_cap, cpu)
+        .and_then(|()| thread_yield())
+        .map_err(|_| "system_sleep: moving the harness thread failed")?;
+    if system_info(SystemInfoType::CurrentCpu as u64) == Ok(u64::from(cpu))
     {
-        return Err("system_sleep: the entry did not refuse with NotSupported");
+        Ok(())
     }
-    Ok(())
+    else
+    {
+        Err("system_sleep: the harness thread did not reach a CPU")
+    }
+}
+
+/// The harness thread runs on each CPU checked, and its timed sleep there ends.
+fn every_cpu_runs(ctx: &TestContext) -> TestResult
+{
+    let cpus = cpu_count()?;
+    let checked = (0..crate::cpu_sample::count(cpus)).try_for_each(|k| {
+        run_on(ctx, crate::cpu_sample::checked_cpu(k, cpus)?)?;
+        thread_sleep(1).map_err(|_| "system_sleep: thread_sleep failed")
+    });
+    thread_set_affinity(ctx.thread_cap, AFFINITY_ANY).ok();
+    checked
 }

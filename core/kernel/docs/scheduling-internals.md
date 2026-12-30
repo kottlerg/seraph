@@ -193,7 +193,7 @@ skipping levels, risks deadlock.
 
    A wait with a deadline arms its sleep-list entry before its commit (`arm_timed_park`), in the
    source-lock critical section that commits it. The multi-waiter drains — the endpoint's drain
-   (`release_waiters`), its interrupt drain (`interrupt_receives`) and the Notification, EventQueue,
+   (`release_waiters`), its interrupt drain (`wake_ended`) and the Notification, EventQueue,
    and WaitSet destroy wakes (`interrupt_waiters_batch`) — instead HOLD the source lock across each
    waiter's end, unlink and `enqueue_and_wake` (sound precisely because the order is canonical, and
    the wake each waiter is owed keeps its TCB), for one batch of `DRAIN_BATCH_WAITERS` (16) threads
@@ -409,7 +409,7 @@ skipping levels, risks deadlock.
     interrupts masked, holding no lock and calling nothing, so the spin is bounded by a constant and
     no lock the spinner holds is one the call needs. A holder of the endpoint's `ep.lock` that scans
     the tables (a call that found no receiver on its own CPU, `release_waiters`,
-    `interrupt_receives`) spins on a tentative record, which its receiver has published and not yet
+    `cut_receives`) spins on a tentative record, which its receiver has published and not yet
     settled. The receiver, on its own CPU with interrupts masked, makes a few loads (the endpoint's
     `send_nonempty` and `receivers`, its capability's slot header) and one store to settle it; it
     holds no lock, takes none and calls nothing that waits, so that spin is bounded by a constant
@@ -471,10 +471,11 @@ their own orderings (§ Atomic Ordering Invariants). The words of the idle-CPU s
 tick reads them.
 
 **Lock primitive.** All locks above except the derivation tree lock are `crate::sync::Spinlock`
-(IRQ-disabling); the derivation tree lock is a bare spin lock (below). Hold-time MUST be bounded
-(target ~10 µs on x86_64); a registry walk's hold is one batch (rule 3) and a multi-waiter
-drain's one batch of wakes (rule 5); no page-table walks, buddy allocations, IPC
-syscalls, or other long-latency operations under any spinlock.
+(IRQ-disabling, first come first served); the derivation tree lock is a bare spin lock (below), and
+the two leaf locks of the reaper's work are `crate::sync::BargingLock` (IRQ-disabling, with no
+queue; below). Hold-time MUST be bounded (target ~10 µs on x86_64); a registry walk's hold is one
+batch (rule 3) and a multi-waiter drain's one batch of wakes (rule 5); no page-table walks, buddy
+allocations, IPC syscalls, or other long-latency operations under any spinlock.
 
 **Direct map split lock.** The lock of `mm::direct_map`'s table reserve, a `crate::sync::Spinlock`,
 serialises the reserve's free list and the splits of the direct map's 2 MiB leaves that draw from it
@@ -504,9 +505,25 @@ one thread's withdrawal and the free of one table each hold it once, for at most
 **Mapping-record lock.** The lock of an `Mmio` object's mapping records (`cap::mmio_mappings`), a
 `crate::sync::Spinlock`, is a leaf taken alone, for one look over the object's four records.
 
-**Reaper queue lock.** The lock of `cap::reaper`'s queue, a `crate::sync::Spinlock`, is a leaf taken
-alone: a hand-over takes it with no other lock held, for one push, and signals the reaper's bell, a
-notification with its own `sig.lock`, after it has released it; the reaper takes it for one pop.
+**Reaper queue lock.** The lock of `cap::reaper`'s queue, a `crate::sync::BargingLock`, is a leaf
+taken alone: a hand-over takes it with no other lock held, for one push, and signals the reaper's
+bell, a notification with its own `sig.lock`, after it has released it; the reaper takes it for one
+pop.
+
+**Unfinished-delete lock.** The lock of `cap::hosted`'s list, a `crate::sync::BargingLock`, is a
+leaf taken alone, for one change of the list. Only a delete that gives up its CPU before its
+teardown is over, the undo of a create whose thread was stopped, the end of a thread that owes such
+a delete, and the reaper take it ([capability-internals.md](capability-internals.md) § Unfinished
+Deletes, "What a delete waits for here").
+
+Both serve the whole machine and are held for a few instructions, so neither has a queue. A
+`Spinlock` passes to the CPU that has waited longest; on a machine whose virtual CPUs outnumber the
+host's, that CPU may not be running, and each one behind it waits for its turn on the host as well.
+
+**Sleep operation lock.** The lock of the one sleep under way (`system_sleep`'s `OPERATION`, a
+`crate::sync::Locked`), is a leaf taken alone: a caller of `SYS_SYSTEM_SLEEP`, the boot CPU's idle
+loop and a thread's teardown each hold it for one step of the operation's state, with no other lock
+held.
 
 **Bare spin locks (MUST).** The derivation tree lock (`cap::derivation::DERIVATION_LOCK`), the
 per-`MemoryObject` reader-writer lock, the per-`MemoryObject` retype-allocator lock, the `CSpace`
@@ -1249,22 +1266,22 @@ Releasing the lock in Rust on both arches keeps step 3.5 lockless and the deadlo
 
 **First-dispatch trampoline runs interrupts-masked (issue #160).** A newly created thread's initial
 `saved_state` (`arch::*::context::new_state`) is restored by the first `switch()` into it. For a
-**user** thread the restore target is `user_thread_trampoline`, which runs in ring 0 and tail-calls
-`return_to_user`; the user thread becomes interruptible only at the `iretq`/`sret`, which loads the
-user RFLAGS/`sstatus` (IF/SPIE = 1, set by `init_user`) from the `TrapFrame`. The kernel-side
-trampoline itself MUST run with interrupts masked. The invariant: **`new_state` initialises the
-saved interrupt-enable bit to 0 for user threads** (`ThreadKind::User`, the `arch::ThreadKind`
-argument its callers pass: `rflags = 0x002` on x86_64; RISC-V leaves `sstatus` untouched so `SIE`
-stays masked across the swap). If the trampoline runs with IF = 1, a timer can preempt it deep on
-the kstack between the `switch()` `popfq` and the `iretq`; the preempted thread is re-enqueued and
-later resumed through the scheduler, and the convoluted resume corrupts a kernel return address,
-faulting at `RIP = 0` (`#PF`, `cs = 0x8`). **An idle thread takes the other arm**
-(`ThreadKind::Idle`) — it has no trampoline and never `iretq`s to user, so `new_state` keeps IF = 1
-for it (`rflags = 0x200`) so the idle loop can wake from `hlt` or `mwait`; RISC-V idle instead calls
-`interrupts::enable()` in its entry. The reaper (`ThreadKind::Kernel`) has no trampoline either and
-starts masked, as it runs (§ Reaper Thread). This mirrors the #117 invariant (interrupts must not be
-live on a kstack a thread does not exclusively own) but on the *first-run* path rather than the
-steady-state switch.
+**user** thread the restore target is `user_thread_trampoline`, which runs in ring 0, does the work
+an interrupt's return owes (§ Return Work) and calls `return_to_user`; the user thread becomes
+interruptible only at the `iretq`/`sret`, which loads the user RFLAGS/`sstatus` (IF/SPIE = 1, set by
+`init_user`) from the `TrapFrame`. The kernel-side trampoline itself MUST run with interrupts
+masked. The invariant: **`new_state` initialises the saved interrupt-enable bit to 0 for user
+threads** (`ThreadKind::User`, the `arch::ThreadKind` argument its callers pass: `rflags = 0x002` on
+x86_64; RISC-V leaves `sstatus` untouched so `SIE` stays masked across the swap). If the trampoline
+runs with IF = 1, a timer can preempt it deep on the kstack between the `switch()` `popfq` and the
+`iretq`; the preempted thread is re-enqueued and later resumed through the scheduler, and the
+convoluted resume corrupts a kernel return address, faulting at `RIP = 0` (`#PF`, `cs = 0x8`). **An
+idle thread takes the other arm** (`ThreadKind::Idle`) — it has no trampoline and never `iretq`s to
+user, so `new_state` keeps IF = 1 for it (`rflags = 0x200`) so the idle loop can wake from `hlt` or
+`mwait`; RISC-V idle instead calls `interrupts::enable()` in its entry. The reaper
+(`ThreadKind::Kernel`) has no trampoline either and starts masked, as it runs (§ Reaper Thread).
+This mirrors the #117 invariant (interrupts must not be live on a kstack a thread does not
+exclusively own) but on the *first-run* path rather than the steady-state switch.
 
 ---
 
@@ -1351,6 +1368,10 @@ The return points and the bits they handle:
 - The return from an exception taken in user mode (`sched::exception_return_work`): `PMU_GRANT`,
   `LEVEL` and `PREEMPT` (`AT_EXCEPTION`): the counter-read grant, the running thread's changed
   priority and the preemption decision, and the interrupt return's work after a reschedule.
+- A user thread's first entry to user mode (`sched::user_thread_trampoline`): the interrupt return's
+  bits and checks, with the frame its first registers were written to. A thread can be posted an
+  upcall, or change its priority, between its start and its first dispatch, whose dispatch posts the
+  bit like any other's.
 
 Seven syscalls read the word before their return: `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and
 `SYS_MEMORY_COPY`, whose length the caller chooses, and `SYS_MEM_MAP`, `SYS_MEM_UNMAP`,
@@ -1828,7 +1849,8 @@ Consumer side (`idle_thread_entry`, `core/kernel/src/sched/mod.rs`):
 3. if has_work {
        if monitored: idle_wake.end_poll()          // swap(0, AcqRel)
        if duties_done && stop_requested()
-             && !holds_against_stop() { stop_this_cpu() }  // returns only if the halt is refused
+             && !holds_against_stop() { stop_this_cpu() }  // returns only if the halt is refused;
+                                                 // on the boot CPU it makes the asked sleep
        enable interrupts;
        schedule(Requeue::Always);                  // pick up the work
        continue;

@@ -117,16 +117,35 @@ fn io_block(
     Some(IoBlock { port, count, value })
 }
 
+/// The indices of the RTC's alarm day, alarm month and century registers are
+/// the bytes at 106 to 108, unless each is zero, and the RTC's alarm wakes the
+/// machine when `Flags` sets neither `FIX_RTC` (bit 6) nor `HW_REDUCED_ACPI`
+/// (bit 20).
+fn rtc_holds(input: &[u8], fadt: &Fadt<'_>)
+{
+    assert_eq!(
+        fadt::fadt_rtc_registers(input),
+        fadt.u8(106)
+            .zip(fadt.u8(107))
+            .zip(fadt.u8(108))
+            .map(|((day, month), century)| [day, month, century])
+            .filter(|indices| indices.iter().any(|&index| index != 0)),
+        "the RTC's registers judged against their bytes"
+    );
+    assert_eq!(
+        fadt::fadt_rtc_wakes(input),
+        fadt.u32(112)
+            .is_some_and(|flags| (flags >> 6) & 1 == 0 && (flags >> 20) & 1 == 0),
+        "the RTC's wake judged against FIX_RTC and HW_REDUCED_ACPI"
+    );
+}
+
 /// The FADT decoders read the fields of ACPI 6.5 § 5.2.9 at their offsets,
 /// each within the table, with the refusals each documents.
 pub(crate) fn fadt_holds(input: &[u8])
 {
     let fadt = Fadt(table(input, *b"FACP"));
-    assert_eq!(
-        fadt::fadt_century_index(input),
-        fadt.u8(108).filter(|&index| index != 0),
-        "CENTURY judged against its byte"
-    );
+    rtc_holds(input, &fadt);
     assert_eq!(
         fadt::fadt_dsdt_phys(input),
         fadt.address(140, 40),

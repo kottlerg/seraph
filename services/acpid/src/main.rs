@@ -14,14 +14,17 @@
 //! runs the start-up sequence of `services/acpid/README.md` on an
 //! evaluation thread, and pushes each PCI host bridge's `_OSC` grant,
 //! windows and interrupt routes to devmgr. On x86-64 it then arms the
-//! fixed power button and the GPEs on the SCI devmgr serves. The same thread
-//! then runs every evaluation the service needs, while two receiver threads
-//! serve pwrmgr's requests (`ipc::acpid_labels`) on acpid's service
-//! endpoint and an event thread takes the SCI (`server`).
+//! fixed power button and the GPEs on the SCI devmgr serves, and on both
+//! architectures it takes the lines of the Generic Event Devices
+//! (`event_lines`). The same thread then runs every evaluation the service
+//! needs, while two receiver threads serve pwrmgr's requests
+//! (`ipc::acpid_labels`) on acpid's service endpoint, an event thread takes
+//! the SCI (`server`), and another the event devices' lines.
 
 mod arch;
 mod caps;
 mod devmgr;
+mod event_lines;
 mod platform;
 mod server;
 mod startup;
@@ -43,8 +46,9 @@ const FLUSH_BOUND_MS: u32 = log::LOG_CALL_TIMEOUT_MS;
 /// ends the machine and the lines logd holds unwritten with it. `flush` is
 /// the request's kind: the orderly end of a power-off or reset pwrmgr marked
 /// orderly (`acpid_labels::END_ORDERLY`), on which logd clears its
-/// persistent store, or a plain barrier. A refused, failed or timed-out wait
-/// returns all the same, and the caller writes
+/// persistent store, or a plain barrier. A logd that dies within the wait is
+/// followed by its next instance, which takes the flush, its kind included. A
+/// refused, failed or timed-out wait returns all the same, and the caller writes
 /// (`services/logd/docs/ipc-interface.md` § Flush barrier).
 pub fn flush_log(flush: ipc::log_flush::Flush)
 {
@@ -55,7 +59,7 @@ pub fn flush_log(flush: ipc::log_flush::Flush)
     }
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let start = Instant::now();
-    ipc::log_flush::wait(
+    let _ = ipc::log_flush::wait(
         FLUSH_BOUND_MS,
         flush,
         || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),

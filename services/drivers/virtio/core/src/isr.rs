@@ -29,6 +29,10 @@
 //! ISR read keeps the driver working on a line that delivers nothing, each
 //! interrupt up to [`ISR_POLL_MS`] late, so these reports are what shows
 //! whether the line's interrupts reach the driver.
+//!
+//! A driver that is kept through a system sleep stops the loop while its
+//! device is down: it sends [`PAUSE`] on the loop's notification, and
+//! [`serve_until_paused`] returns once it has acknowledged what it owes.
 
 use ipc::recv_guard::{RecvFailureStage, RecvGuard};
 
@@ -64,6 +68,33 @@ pub const ISR_DEFINED: u8 = 0b11;
 /// tuning value that bounds no capacity: it decides only how many interrupts,
 /// each up to [`ISR_POLL_MS`] late, come before the report.
 pub const UNDELIVERED_WARN: u32 = 16;
+
+/// The bit a driver sends on the notification its interrupt is bound to, to
+/// end [`serve_until_paused`]. The kernel sets bit 0 for an interrupt
+/// (`SYS_IRQ_REGISTER`).
+pub const PAUSE: u64 = 1 << 1;
+
+/// What the bits a wait on the interrupt's notification returned say; none
+/// for a wait that timed out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Woken
+{
+    /// An interrupt was delivered.
+    delivered: bool,
+    /// The driver asks the loop to stop.
+    paused: bool,
+}
+
+impl Woken
+{
+    const fn by(bits: u64) -> Self
+    {
+        Self {
+            delivered: bits & !PAUSE != 0,
+            paused: bits & PAUSE != 0,
+        }
+    }
+}
 
 /// What the wired line's deliveries show, which [`serve_interrupts`] reports
 /// through its driver's hook.
@@ -203,23 +234,7 @@ impl LineWatch
     }
 }
 
-/// Serve the device's interrupt `interrupt`, bound to `irq_notification`,
-/// forever, calling `signal` for each interrupt the waiting path has to look
-/// at, and `report` with each [`LineReport`] of a wired line.
-///
-/// For the wired line: wait on `irq_notification` for at most
-/// [`ISR_POLL_MS`], read the ISR (which clears this device's assertion), then
-/// act on [`LineWatch::delivered`] or [`LineWatch::timed_out`]: acknowledge the line's cap, call `report` and
-/// call `signal`. For
-/// an MSI-X vector, which signals only this device, is never masked, and
-/// owes no acknowledgement, and under which the device sets no ISR bit
-/// (`VirtIO` 1.2 § 4.1.4.5): wait with no bound and call `signal` per
-/// delivery.
-///
-/// A failed wait goes through a [`RecvGuard`] with `diag` as its hook: the
-/// backoff, the log at the start of a failure streak, and the exit once a
-/// streak proves the notification unusable, so a broken cap fails the
-/// driver rather than spinning or leaving the line masked.
+/// [`serve_until_paused`] for a driver that never pauses it.
 pub fn serve_interrupts(
     transport: &PciTransport,
     interrupt: DeviceInterrupt,
@@ -228,6 +243,51 @@ pub fn serve_interrupts(
     report: fn(LineReport),
     diag: fn(RecvFailureStage, i64),
 ) -> !
+{
+    loop
+    {
+        serve_until_paused(
+            transport,
+            interrupt,
+            irq_notification,
+            &mut signal,
+            report,
+            diag,
+        );
+    }
+}
+
+/// Serve the device's interrupt `interrupt`, bound to `irq_notification`,
+/// until the driver sends [`PAUSE`] on it, calling `signal` for each interrupt
+/// the waiting path has to look at, and `report` with each [`LineReport`] of a
+/// wired line.
+///
+/// For the wired line: wait on `irq_notification` for at most
+/// [`ISR_POLL_MS`], read the ISR (which clears this device's assertion), then
+/// act on [`LineWatch::delivered`] or [`LineWatch::timed_out`]: acknowledge
+/// the line's cap, call `report` and call `signal`. For an MSI-X vector,
+/// which signals only this device, is never masked, and owes no
+/// acknowledgement, and under which the device sets no ISR bit (`VirtIO` 1.2
+/// § 4.1.4.5): wait with no bound and call `signal` per delivery.
+///
+/// On [`PAUSE`] it returns, having acknowledged and signalled each delivery
+/// that came before it. One that comes later stays pending on the notification,
+/// its acknowledgement owed, for the next call, which begins with a line that
+/// has delivered nothing. A driver resets its device first, so its device sends
+/// none later.
+///
+/// A failed wait goes through a [`RecvGuard`] with `diag` as its hook: the
+/// backoff, the log at the start of a failure streak, and the exit once a
+/// streak proves the notification unusable, so a broken cap fails the
+/// driver rather than spinning or leaving the line masked.
+pub fn serve_until_paused(
+    transport: &PciTransport,
+    interrupt: DeviceInterrupt,
+    irq_notification: u64,
+    mut signal: impl FnMut(),
+    report: fn(LineReport),
+    diag: fn(RecvFailureStage, i64),
+)
 {
     let mut guard = RecvGuard::new(diag);
     let mut watch = LineWatch::new();
@@ -241,13 +301,13 @@ pub fn serve_interrupts(
             }
             DeviceInterrupt::MsiX { .. } => syscall::notification_wait(irq_notification),
         };
-        let delivered = match waited
+        let woken = match waited
         {
             // Ok(0) is a timeout: notification_send rejects zero-bit sends.
             Ok(bits) =>
             {
                 guard.on_success();
-                bits != 0
+                Woken::by(bits)
             }
             Err(e) =>
             {
@@ -261,7 +321,7 @@ pub fn serve_interrupts(
             {
                 // Read in either case: the read clears this device's assertion.
                 let isr = transport.read_isr();
-                if delivered
+                if woken.delivered
                 {
                     watch.delivered()
                 }
@@ -272,7 +332,7 @@ pub fn serve_interrupts(
             }
             DeviceInterrupt::MsiX { .. } => IsrStep {
                 ack: false,
-                signal: delivered,
+                signal: woken.delivered,
                 report: None,
             },
         };
@@ -288,6 +348,10 @@ pub fn serve_interrupts(
         {
             signal();
         }
+        if woken.paused
+        {
+            return;
+        }
     }
 }
 
@@ -302,6 +366,19 @@ mod tests
         let mut watch = LineWatch::new();
         watch.delivered();
         watch
+    }
+
+    // Defect caught: an interrupt that arrives between the device's reset and
+    // the pause lost, which leaves the line masked and its acknowledgement
+    // owed through the sleep; or a pause taken for an interrupt.
+    #[test]
+    fn a_pause_hides_no_interrupt_and_is_none()
+    {
+        let woken = |delivered, paused| Woken { delivered, paused };
+        assert_eq!(Woken::by(1 | PAUSE), woken(true, true));
+        assert_eq!(Woken::by(PAUSE), woken(false, true));
+        assert_eq!(Woken::by(1), woken(true, false));
+        assert_eq!(Woken::by(0), woken(false, false));
     }
 
     // With the ISR clear, so the delivery alone signals: it may be another

@@ -141,17 +141,18 @@ jobs:
         # of the cell's worst pass in burn-in run 48802239855 (v0.1.6) to its
         # validate worst in the master runs about that tag, where that ratio
         # was over 1: 1.17 for x86_64 debug svctest, 1.26 for riscv64 debug
-        # ktest and 1.41 for riscv64 release ktest. A ratio under 1 scales
-        # nothing, so a budget stays at or above three times what one boot
-        # takes. The estimates are beside the values.
+        # ktest and 1.41 for riscv64 release ktest, whose worsts count the
+        # 10 s their two sleeps add. A ratio under 1 scales nothing, so a
+        # budget stays at or above three times what one boot takes. The
+        # estimates are beside the values.
         run: |
           case "${{ matrix.arch }}-${{ matrix.profile }}-${{ matrix.tester }}" in
             riscv64-debug-svctest)    budget=1980 ;;  # worst pass 646.0 s (est.)
             riscv64-debug-usertest)   budget=360 ;;   # worst pass 104.7 s (est.)
-            riscv64-debug-ktest)      budget=480 ;;   # worst pass 152.8 s (est.)
+            riscv64-debug-ktest)      budget=540 ;;   # worst pass 165.2 s (est.)
             riscv64-release-svctest)  budget=1200 ;;  # worst pass 395.4 s (est.)
             riscv64-release-usertest) budget=180 ;;   # worst pass 59.6 s (est.)
-            riscv64-release-ktest)    budget=360 ;;   # worst pass 116.9 s (est.)
+            riscv64-release-ktest)    budget=420 ;;   # worst pass 130.6 s (est.)
             x86_64-debug-svctest)     budget=1440 ;;  # worst pass 470.6 s (est.)
             x86_64-debug-usertest)    budget=240 ;;   # worst pass 69.4 s (est.)
             x86_64-debug-ktest)       budget=540 ;;   # worst pass 167.0 s (est.)
@@ -165,11 +166,11 @@ jobs:
           if [ "${{ matrix.tester }}" = "svctest" ]; then
             test_devices=--test-devices
           fi
-          # The ktest boots fail on a SKIP line, as the validate job's ktest
-          # boot does (docs/testing.md § Gating).
+          # The ktest boots offer a sleep and fail on a SKIP line, as the
+          # validate job's ktest boot does (docs/testing.md § Gating).
           checks=()
           if [ "${{ matrix.tester }}" = "ktest" ]; then
-            checks=(--fail-also ' SKIP ')
+            checks=(--fail-also ' SKIP ' --suspend)
           fi
           cargo xtask run \
             --arch ${{ matrix.arch }} \

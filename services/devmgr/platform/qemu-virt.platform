@@ -15,5 +15,6 @@ oem_table_id = BXPC
 pcie_native_hotplug = yes
 
 # The goldfish RTC: its register page, and its interrupt source on the
-# APLIC (QEMU hw/riscv/virt.c, VIRT_RTC, RTC_IRQ).
-device = google,goldfish-rtc mmio 0x101000 0x1000 wired 11 level-high
+# APLIC (QEMU hw/riscv/virt.c, VIRT_RTC, RTC_IRQ). Its alarm's interrupt ends
+# the hart's sleep (docs/power-management.md § Evidence).
+device = google,goldfish-rtc mmio 0x101000 0x1000 wired 11 level-high wake

@@ -202,12 +202,12 @@ again from the recorded BootInfo address.
      AcpiReclaimable, and Persistent entry, holes included (boot_protocol::max_ram_address)
      — at direct_map_base() + phys, less the carve's chunks
    - Use 2 MiB large pages (megapages on RISC-V); 1 GiB gigapages are not used, except that a
-     2 MiB chunk holding an arch kernel MMIO page (xAPIC or I/O APIC on x86-64) is mapped as
-     4 KiB pages, the MMIO pages uncacheable, and so is the chunk holding the handoff
-     stack's guard page, which is left unmapped (mm::paging::handoff_guard_phys: the page
-     below the stack base derived from the entry stack pointer, when that base holds
-     HANDOFF_STACK_BASE_MARK; [memory-internals.md](memory-internals.md) § Kernel Stack
-     Guards)
+     2 MiB chunk holding an arch kernel MMIO page (xAPIC, I/O APIC or a sleep register that
+     lies in memory, on x86-64) is mapped as 4 KiB pages, the MMIO pages uncacheable, and
+     so is the chunk holding the handoff stack's guard page, which is left unmapped
+     (mm::paging::handoff_guard_phys: the page below the stack base derived from the entry
+     stack pointer, when that base holds HANDOFF_STACK_BASE_MARK;
+     [memory-internals.md](memory-internals.md) § Kernel Stack Guards)
    - The 2 MiB chunks holding an accepted persistent-store region (Phase 2) are mapped as
      4 KiB pages, the region's write-through and the rest write-back: the region has no
      write-back alias, since one frame under two memory types is undefined on x86-64
@@ -225,10 +225,10 @@ again from the recorded BootInfo address.
    the kernel image base; overlap is fatal.
    Then map the remaining boot-time windows: the framebuffer at direct_map_base() + phys
    when it lies above the RAM ceiling; the arch kernel MMIO regions above that ceiling,
-   uncacheable (xAPIC and I/O APIC on x86-64; UART, APLIC and IMSIC on RISC-V, where one below
-   the ceiling takes its memory type from the platform PMAs); and the AP trampoline page as a
-   4 KiB RWX identity page, unmapped in Phase 8. BootInfo and boot modules are not mapped: after
-   activation the kernel reaches them through the direct map.
+   uncacheable (xAPIC, I/O APIC and sleep registers on x86-64; UART, APLIC and IMSIC on
+   RISC-V, where one below the ceiling takes its memory type from the platform PMAs); and the AP
+   trampoline page as a 4 KiB RWX identity page, unmapped in Phase 8. BootInfo and boot modules
+   are not mapped: after activation the kernel reaches them through the direct map.
 6. Activate the root again, which drops any translation cached while stage 2 filled
    entries stage 1 left empty, and record the carve frames stage 2 used
    (mm::init::record_boot_table_carve); the unused tail of the carve stays free memory.
@@ -595,8 +595,9 @@ can sleep.
      kind; for each register the kind needs, aligned to its width and inside its space, and a
      memory one outside RAM; and for a FACS aligned to 64 bytes, below the highest RAM address,
      and outside every range Phase 7 mints a capability over (the map's RAM and ACPI regions,
-     the apertures, the RSDP's page and the device tree), since the kernel is to write the
-     address the machine resumes at there.
+     the apertures, the RSDP's page and the device tree), since the kernel writes the
+     address the machine resumes at there. A register in memory must also fit the direct map
+     below the kernel image, where Phase 3 mapped it.
    - RISC-V: probe the firmware for SBI System Suspend; the record is not read.
 ```
 
@@ -781,7 +782,7 @@ The scratch pages and bundle layout are described in
 3a. Record the boot CPU's core key (`topology::record_this_cpu(0)`) before starting the APs
 4. Copy the startup code into the trampoline page (ap_start::init). Then, for each AP listed
    in BootInfo.cpu_ids[1..cpu_count] (ap_start::start):
-   a. Patch per-AP startup parameters into the trampoline page
+   a. Patch per-AP startup parameters into the trampoline page (`ap_trampoline::prepare_start`)
    b. Send SIPI (x86-64) / SBI HSM hart_start after a data fence (RISC-V)
    c. Spin until the AP is in the online set (`cpu_online::is_online`, an Acquire load of
       what the AP writes with Release as it enters) before launching the next AP (the Acquire
@@ -815,7 +816,8 @@ The run-queue structure, idle priority, and idle-thread loop are specified in
 self-test in [entropy.md](entropy.md) § Boot wiring and lifecycle.
 
 The kernel keeps the trampoline page for the starts after a stop ([cpu-stop.md](cpu-stop.md) § The
-restart), which map it again while they run. Its parameter block carries the AP entry point and the
+restart), which map it again while they run, and for the boot CPU's own start at the wake from a
+sleep (§ The Boot CPU's Wake there). Its parameter block carries the AP entry point and the
 idle-stack VAs, which would reveal the layout, so no capability covers it: it is in no
 `BootInfo.reclaim_ranges` entry ([boot-flow.md](../../boot/docs/boot-flow.md) § Step 9: Populate
 BootInfo). (Both arches install the identity mapping in Phase 3 — the
@@ -830,30 +832,32 @@ state, so SMP bringup completes within Phase 8.
 and the idle stacks come from the Phase 4 per-CPU storage, and a failure to allocate them halts in
 Phase 4. Step 7 halts on a mapped guard page ("the handoff stack's guard page is mapped", "an idle
 stack's guard page is mapped"). A rejected `start_ap` (riscv64, where SBI reports a hart it cannot
-start), or a zero `BootInfo.ap_trampoline_page` with more than one CPU listed, is fatal: every CPU
+start), or a zero `BootInfo.ap_trampoline_page` with more than one CPU listed, is fatal (a system of
+one CPU boots without the page, and `SYS_SYSTEM_SLEEP` returns `NotSupported` on it): every CPU
 the boot reported is assumed started from Phase 8 on (affinity, the per-CPU tables, scheduler
 placement), so a CPU that cannot be started halts the boot with a descriptive message. On x86-64, a
 kernel root page table above 4 GiB is fatal before the first SIPI: the AP trampoline loads CR3 with
-a 32-bit move. The trampoline also sets `CR4.LA57` with paging off when the BSP runs 5-level paging,
-so every AP walks the kernel root at the BSP's depth. A started CPU that does not announce itself
-within `AP_ONLINE_BUDGET_US` (10 s) halts the boot with "FATAL: smp: a listed CPU did not come
-online", after a line naming the CPU's index and hardware id, the last bring-up step the AP recorded
-(`step=`), and on riscv64 the firmware's state of the hart; on x86-64 that wait is the only signal,
-since SIPI delivery is unacknowledged and `start_ap` cannot report a delivery failure. The AP
-records a step in one word (`ap_step`) as each stage of `kernel_entry_ap` completes, and the boot
-CPU clears the word before each start, since APs start one at a time, so a hart that does not come
-online stopped in the stage after the last step it recorded. The steps, in order, each named with
-the stage that completes it: `not-entered` (it never reached `kernel_entry_ap`: it is in the
-firmware or the trampoline), `entered`, `per-cpu` (`gdt::init_ap`, `percpu::init_ap` and its stack
-floor), `trap-vector` (`idt::load`), `memory-types` (`cpu::establish_memory_types`),
-`interrupt-controller` (`interrupts::init_ap`), `user-state` (`cpu::disable_unswitched_user_state`),
-`perfmon` (`perfmon::init_this_cpu`), `mitigations` (`speculation::apply_mitigations_this_cpu`),
-`shadow-stack` (`shadow_stack::prepare_ap` and `enable`, which run only when the boot CPU turned
-shadow stacks on), `syscall` (`syscall::init`), `timer` (`timer::init_ap`: its timer runs and its
-interrupts are enabled), `hardlockup` (`perfmon::arm_this_cpu`), `tagged-tlb`
-(`paging::enable_tagged_tlb` and the check of its tag count), `announce` (it is about to print its
-online line), and `entropy` (the online line and `entropy::init_ap`, told apart by whether the line
-printed); after `entropy` only `topology::record_this_cpu` and the entry into the online set remain.
+a 32-bit move. The trampoline also loads `CR4` with paging off, with `PAE` and, when the BSP runs
+5-level paging, `LA57`, so every AP walks the kernel root at the BSP's depth. A started CPU that
+does not announce itself within `AP_ONLINE_BUDGET_US` (10 s) halts the boot with "FATAL: smp: a
+listed CPU did not come online", after a line naming the CPU's index and hardware id, the last
+bring-up step the AP recorded (`step=`), and on riscv64 the firmware's state of the hart; on x86-64
+that wait is the only signal, since SIPI delivery is unacknowledged and `start_ap` cannot report a
+delivery failure. The AP records a step in one word (`ap_step`) as each stage of `kernel_entry_ap`
+completes, and the boot CPU clears the word before each start, since APs start one at a time, so a
+hart that does not come online stopped in the stage after the last step it recorded. The steps, in
+order, each named with the stage that completes it: `not-entered` (it never reached
+`kernel_entry_ap`: it is in the firmware or the trampoline), `entered`, `per-cpu` (`gdt::init_ap`,
+`percpu::init_ap` and its stack floor), `trap-vector` (`idt::load`), `memory-types`
+(`cpu::establish_memory_types`), `interrupt-controller` (`interrupts::init_ap`), `user-state`
+(`cpu::disable_unswitched_user_state`), `perfmon` (`perfmon::init_this_cpu`), `mitigations`
+(`speculation::apply_mitigations_this_cpu`), `shadow-stack` (`shadow_stack::prepare_ap` and
+`enable`, which run only when the boot CPU turned shadow stacks on), `syscall` (`syscall::init`),
+`timer` (`timer::init_ap`: its timer runs and its interrupts are enabled), `hardlockup`
+(`perfmon::arm_this_cpu`), `tagged-tlb` (`paging::enable_tagged_tlb` and the check of its tag
+count), `announce` (it is about to print its online line), and `entropy` (the online line and
+`entropy::init_ap`, told apart by whether the line printed); after `entropy` only
+`topology::record_this_cpu` and the entry into the online set remain.
 `timer::init_ap` waits on nothing, so a hart that stopped in it was in an interrupt it took as it
 enabled interrupts, or, on riscv64, halted by its `fatal` path (`timer: init_ap before BSP
 timer::init`, a timebase the boot CPU never recorded), which prints its message; and from `timer` on

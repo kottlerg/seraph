@@ -1620,93 +1620,108 @@ pub unsafe fn endpoint_reply(server: *mut ThreadControlBlock) -> Option<*mut Thr
 
 // ── The end of the receives when a Receive capability goes ───────────────────
 
-/// Release every waiter of the endpoint that `freed`, the reference of the
-/// endpoint's last slot with the Receive right ([`FreedRef::receives`]), is on:
-/// each returns `NoReceiver` ([`release_waiters`]). Returns whether the
-/// reference went to the reaper with the endpoint; the caller still owns it
-/// otherwise.
-///
-/// Called before the release of the reference, once the caller holds no lock,
-/// by `cap::object::release_freed`, after the end of the receives that came
-/// through the capability ([`cut_freed`]), and by a dying `CSpace`'s release of
-/// its slots, which owes no such end: every thread bound to it was stopped first,
-/// so no receive through one of its capabilities is left.
+/// Give the endpoint that `freed` is on to the reaper ([`crate::cap::reaper`])
+/// when it has a waiter, `freed` being the reference of the endpoint's last slot
+/// with the Receive right ([`FreedRef::receives`]), whose capability had been
+/// sent. The reaper releases every waiter: each returns `NoReceiver`
+/// ([`release_waiters`]). Returns whether the reference went with the endpoint;
+/// the caller still owns it otherwise.
 ///
 /// The waiters of a sent capability's endpoint are its sender's to choose, so
-/// the thread that frees the last Receive capability does not release them: it
-/// gives an endpoint that still has a waiter to the reaper
-/// ([`crate::cap::reaper`]), with the reference that keeps it live, which
-/// releases them.
+/// the thread that frees the last Receive capability does not release them. A
+/// thread that made the capability itself does, a batch at a time
+/// (`kernel_teardown`).
 ///
-/// The free whose decrement made `receivers` zero is one free, so one caller
-/// releases the waiters. Another free's end of receives can run beside it; each
-/// waiter is claimed once, by either.
+/// Called before the release of the reference, once the caller holds no lock,
+/// by `cap::object::release_freed`, after the wakes of the receivers whose
+/// receives came through the capability ([`wake_freed`]), when none of them is
+/// left; by the delete of a capability that no receive came through (after those
+/// wakes, a delete goes to [`leave_unreceived`]); and by a dying `CSpace`'s
+/// release of its slots, which owes no such wakes: every thread bound to it was
+/// stopped first, so no receive through one of its capabilities is left.
+///
+/// The free whose decrement made `receivers` zero is one free, so one caller has
+/// the waiters released. Another free's wakes can run beside that; each waiter is
+/// claimed once, by either.
 ///
 /// # Safety
 /// `freed` must carry a reference the caller owns and keeps until this
 /// returns, and gives up when this returns `true`. Call with no
 /// `DERIVATION_LOCK`, `CSpace`, IPC, scheduler, or sleep-list lock held, where
-/// interrupts may be taken (the drain opens interrupt windows).
+/// interrupts may be taken.
 #[cfg(not(test))]
 pub unsafe fn end_receives(freed: FreedRef) -> bool
 {
-    let owed = freed.receives();
     debug_assert!(
-        owed.last && !owed.used,
-        "end_receives: of the last Receive capability, whose receives have ended"
+        freed.receives().last,
+        "end_receives: of the last Receive capability"
     );
-    let obj = freed.object();
+    // One syscall can come here for many endpoints (a revoke's batch), each after
+    // a cut of the endpoint's receives, so a window precedes each.
+    crate::cap::object::interrupt_window();
+    // SAFETY: a reference that ends receives is an endpoint's; the rest is the
+    // contract.
+    unsafe { leave_unreceived(freed.object()) }
+}
+
+/// Give the endpoint `endpoint` to the reaper, with the caller's reference, when
+/// no Receive capability on it is left and it has a waiter; returns whether it
+/// did.
+///
+/// It asks the endpoint, and not what a free owed: a delete that woke the ended
+/// receivers first, with pauses in between, comes here after them. Two threads
+/// can then find the same endpoint without a receiver, and both give it up, which
+/// [`hand_over`](crate::cap::reaper::hand_over) allows.
+///
+/// # Safety
+/// `endpoint` is the header of a live endpoint, on which the caller owns a
+/// reference that it gives up when this returns `true`. The rest is as for
+/// [`end_receives`].
+#[cfg(not(test))]
+pub unsafe fn leave_unreceived(
+    endpoint: core::ptr::NonNull<crate::cap::object::KernelObjectHeader>,
+) -> bool
+{
     // SAFETY: the caller's reference keeps the endpoint live (contract).
-    let Some(state) = (unsafe { endpoint_of(freed) })
+    let Some(state) = (unsafe { endpoint_of(endpoint) })
     else
     {
         return false;
     };
-    // A drain opens no window before its first full batch, and one syscall can
-    // run many (a revoke whose batch holds capabilities on many endpoints), so
-    // each is preceded by one: interrupts are masked for one batch at a time.
-    crate::cap::object::interrupt_window();
-    let sent = freed.origin() == crate::cap::slot_header::Origin::Sent;
-    if !sent
-    {
-        // SAFETY: state is live (above); the lock preconditions are the
-        // caller's.
-        unsafe { release_waiters(state) };
-        return false;
-    }
     // SAFETY: a non-null state is the endpoint's, live with it.
-    if !unsafe { has_waiter(state) }
+    if unsafe { (*state).has_receiver() } || !unsafe { has_waiter(state) }
     {
         return false;
     }
     // SAFETY: the reference is the caller's, which gives it up with `true`; no
     // lock is held (contract), and no Receive capability on the endpoint is
     // left.
-    unsafe { crate::cap::reaper::hand_over(obj) };
+    unsafe { crate::cap::reaper::hand_over(endpoint) };
     true
 }
 
-/// The state of the endpoint that `freed`, a reference that ends receives, is
-/// on, or `None` when it has none.
+/// The state of `endpoint`, or `None` when it has none.
 ///
 /// # Safety
-/// The reference is held.
+/// `endpoint` is an endpoint's header, on which a reference is held.
 #[cfg(not(test))]
-unsafe fn endpoint_of(freed: FreedRef) -> Option<*mut EndpointState>
+unsafe fn endpoint_of(
+    endpoint: core::ptr::NonNull<crate::cap::object::KernelObjectHeader>,
+) -> Option<*mut EndpointState>
 {
-    let wrapper = freed
-        .object()
+    let wrapper = endpoint
         .as_ptr()
         .cast::<crate::cap::object::EndpointObject>();
-    // SAFETY: a reference that ends receives is an endpoint's, whose header is
-    // at offset 0 of its EndpointObject, live by the reference (contract).
+    // SAFETY: the header is at offset 0 of its EndpointObject, live by the
+    // reference (contract).
     let state = unsafe { (*wrapper).state };
     (!state.is_null()).then_some(state)
 }
 
 /// End the receives that the free of a Receive capability owes an end
 /// ([`FreedRef::receives`]), as [`cut_receives`] does, `freed` being the
-/// reference its slot held. The caller calls [`wake_freed`] next.
+/// reference its slot held. The wakes come with the release of the reference
+/// ([`wake_freed`], `cap::object::teardown::release_deleted`).
 ///
 /// Every receive that waits on the endpoint ends, whichever capability it came
 /// through: with `Interrupted` while another Receive capability is left, and a
@@ -1729,50 +1744,99 @@ unsafe fn endpoint_of(freed: FreedRef) -> Option<*mut EndpointState>
 #[cfg(not(test))]
 pub unsafe fn cut_freed(freed: FreedRef)
 {
-    // As in end_receives, before each of a batch.
+    // A cut opens no window before its first full batch, and one syscall can make
+    // many (a revoke whose batch holds capabilities on many endpoints), so each is
+    // preceded by one: interrupts are masked for one batch at a time.
     crate::cap::object::interrupt_window();
     // SAFETY: the reference is held (contract).
-    if let Some(state) = unsafe { endpoint_of(freed) }
+    if let Some(state) = unsafe { endpoint_of(freed.object()) }
     {
         // SAFETY: the reference keeps the endpoint live.
         unsafe { cut_receives(state) };
     }
 }
 
-/// Wake the receivers whose receives [`cut_freed`] ended, as [`wake_ended`]
-/// does.
+/// Wake receivers whose receives [`cut_freed`] ended, as many as [`wake_ended`]
+/// does with `room`, which is lowered by their number, and give the endpoint to the
+/// reaper, with the reference, when others are left; returns whether it did.
+///
+/// The holders of the endpoint choose how many receivers wait, so an entry of a
+/// syscall wakes one batch of them, over every endpoint whose receives it ended
+/// ([`super::DRAIN_BATCH_WAITERS`]), and at most one more a cut, and the reaper
+/// wakes the rest. The endpoint can be queued there already, for another free or for
+/// a delete that stopped: the reaper wakes every receiver whose receive was ended
+/// before it takes the endpoint, so what it does for the one it does for both
+/// ([`hand_over`](crate::cap::reaper::hand_over)). It finds from the endpoint
+/// whether the other waiters are to be released too.
 ///
 /// # Safety
-/// As for [`cut_freed`].
+/// As for [`end_receives`], of a reference whose receives are cut.
 #[cfg(not(test))]
-pub unsafe fn wake_freed(freed: FreedRef)
+pub unsafe fn wake_freed(freed: FreedRef, room: &mut u32) -> bool
 {
-    // As in end_receives, before each of a batch.
+    // As in `cut_freed`.
     crate::cap::object::interrupt_window();
-    // SAFETY: the reference is held (contract).
-    if let Some(state) = unsafe { endpoint_of(freed) }
-    {
-        // SAFETY: the reference keeps the endpoint live.
-        unsafe { wake_ended(state) };
-    }
+    // SAFETY: contract.
+    unsafe { wake_or_leave(freed.object(), room) }
 }
 
-/// End every receive that waited on `ep` before the caller freed a Receive
-/// capability on it, or barred one it is about to send
+/// End every receive that waited on `endpoint` before the caller barred a Receive
+/// capability on it that it is about to send
 /// ([`SlotHeader::bar`](crate::cap::slot_header::SlotHeader::bar)), and wake
-/// each receiver: [`cut_receives`], then [`wake_ended`].
+/// receivers of them, as many as [`wake_freed`] does with `room`: when others are
+/// left, the reaper wakes them, and has the caller's reference. Returns whether it
+/// has.
 ///
 /// # Safety
-/// As for [`cut_receives`].
+/// `endpoint` is an endpoint's header, on which the caller owns a reference that it
+/// gives up when this returns `true`. The rest is as for [`end_receives`].
 #[cfg(not(test))]
 #[cold]
 #[inline(never)]
-pub unsafe fn interrupt_receives(ep: *mut EndpointState)
+pub unsafe fn interrupt_receives(
+    endpoint: core::ptr::NonNull<crate::cap::object::KernelObjectHeader>,
+    room: &mut u32,
+) -> bool
 {
+    // SAFETY: the reference is held (contract).
+    let Some(state) = (unsafe { endpoint_of(endpoint) })
+    else
+    {
+        return false;
+    };
+    // SAFETY: the reference keeps the endpoint live.
+    unsafe { cut_receives(state) };
     // SAFETY: contract.
-    unsafe { cut_receives(ep) };
-    // SAFETY: contract.
-    unsafe { wake_ended(ep) };
+    unsafe { wake_or_leave(endpoint, room) }
+}
+
+/// Wake receivers of `endpoint` whose receives were ended, as many as
+/// [`wake_ended`] does with `room`, and give it to the reaper with the caller's
+/// reference when others are left; returns whether it did.
+///
+/// # Safety
+/// As for [`interrupt_receives`].
+#[cfg(not(test))]
+unsafe fn wake_or_leave(
+    endpoint: core::ptr::NonNull<crate::cap::object::KernelObjectHeader>,
+    room: &mut u32,
+) -> bool
+{
+    // SAFETY: the reference is held (contract).
+    let Some(state) = (unsafe { endpoint_of(endpoint) })
+    else
+    {
+        return false;
+    };
+    // SAFETY: the reference keeps the endpoint live.
+    let left = unsafe { wake_ended(state, &mut 0, room) };
+    if left
+    {
+        // SAFETY: the reference is the caller's, which gives it up with `true`; no
+        // lock is held (contract).
+        unsafe { crate::cap::reaper::hand_over(endpoint) };
+    }
+    left
 }
 
 /// End every receive that waited on `ep` before the caller freed a Receive
@@ -1781,8 +1845,8 @@ pub unsafe fn interrupt_receives(ep: *mut EndpointState)
 /// most one a CPU, are taken and woken; the queued ones are ended all at
 /// once, by the round, and are [`wake_ended`]'s to wake
 /// ([`RecvQueue::next_cut`], which says which receives that is). So this takes
-/// a time that no holder of the endpoint chooses, and the caller calls
-/// [`wake_ended`] next. Queued callers stay queued. A receive through another
+/// a time that no holder of the endpoint chooses, and the caller has those woken
+/// next. Queued callers stay queued. A receive through another
 /// capability that begins meanwhile may be ended too, once, and receives again.
 ///
 /// # Safety
@@ -1820,33 +1884,22 @@ unsafe fn cut_receives(ep: *mut EndpointState)
     unsafe { wake_claimed(ep, claim) };
 }
 
-/// Wake every receiver whose receive a cut ended before this began
-/// ([`cut_receives`]), and that no other thread has woken: as many as the
-/// endpoint's holders made wait.
+/// Wake receivers whose receives a cut ended ([`cut_receives`]) and that no other
+/// thread has woken, in one hold of `ep.lock`; returns whether one is left. It looks
+/// at `room` of them at most, those whose waits are over already included, and lowers
+/// `room` by their number. `room` is [`super::DRAIN_BATCH_WAITERS`] at most, and at 0
+/// it looks at one still when that one has waited through very many cuts
+/// ([`RecvQueue::take_ended`]).
 ///
-/// # Safety
-/// As for [`cut_receives`].
-#[cfg(not(test))]
-#[cold]
-unsafe fn wake_ended(ep: *mut EndpointState)
-{
-    let mut before = None;
-    // SAFETY: contract.
-    while unsafe { wake_ended_batch(ep, &mut before) }
-    {
-        crate::cap::object::interrupt_window();
-    }
-}
-
-/// Wake one batch of the receivers that [`wake_ended`] wakes, in one hold of
-/// `ep.lock`; returns whether one may be left. `before` is `None` at the first call,
-/// and from then on the round of the cuts that had been made when it came, so that
-/// those made since prolong nothing.
+/// `at` is 0 at the first call of a walk and only this function's between two; it
+/// is 0 again once none is left. It holds which cuts had been made when the walk
+/// began, so that those made since prolong nothing. A walk begun again at 0 wakes
+/// what is left, and what those later cuts ended.
 ///
 /// # Safety
 /// As for [`cut_receives`], but that interrupts need not be taken.
 #[cfg(not(test))]
-unsafe fn wake_ended_batch(ep: *mut EndpointState, before: &mut Option<u32>) -> bool
+pub unsafe fn wake_ended(ep: *mut EndpointState, at: &mut u64, room: &mut u32) -> bool
 {
     // SAFETY: ep is live (contract).
     let lock = unsafe { &(*ep).header.lock };
@@ -1854,18 +1907,26 @@ unsafe fn wake_ended_batch(ep: *mut EndpointState, before: &mut Option<u32>) -> 
     let saved = unsafe { lock.lock_raw() };
     // SAFETY: ep is live and ep.lock is held.
     let state = unsafe { &mut *ep };
-    let before = *before.get_or_insert(state.recv_round);
+    // One past the round, so that 0 is no round's.
+    let before = at
+        .checked_sub(1)
+        .and_then(|round| u32::try_from(round).ok())
+        .unwrap_or(state.recv_round);
     let result = state.end_of_receives();
-    let release = |tcb| {
+    let wake = |tcb| {
         // SAFETY: the queue gave tcb with its wait ended, under the held lock, and
         // it is not yet woken.
         unsafe { wake_with(tcb, result) };
     };
     // SAFETY: ep.lock is held, and no sleep-list lock.
-    let left = unsafe {
-        state
-            .recv
-            .end_cut(before, super::DRAIN_BATCH_WAITERS, release)
+    let left = unsafe { state.recv.take_ended(before, room, wake) };
+    *at = if left
+    {
+        u64::from(before).saturating_add(1)
+    }
+    else
+    {
+        0
     };
     // SAFETY: `saved` is this hold's flags.
     unsafe { lock.unlock_raw(saved) };
@@ -2001,10 +2062,11 @@ unsafe fn has_waiter_locked(ep: *mut EndpointState) -> bool
 /// ([`RecvQueue::wait_transits`]), so the endpoint's dealloc frees nothing an
 /// evicting CPU still reaches.
 ///
-/// Run by [`end_receives`] and by the endpoint's dealloc ([`endpoint_drop`]),
-/// where no slot names the endpoint, so none with the Receive right does; the
-/// reaper, for an endpoint handed to it, and a dying `CSpace`'s release of its
-/// slots make the batches themselves.
+/// Run by the endpoint's dealloc ([`endpoint_drop`]), where no slot names the
+/// endpoint, so none with the Receive right does. The delete of the last Receive
+/// capability by the thread that made it, the reaper, for an endpoint handed to it
+/// ([`end_receives`]), and a dying `CSpace`'s release of its slots make the
+/// batches themselves (`kernel_teardown`).
 ///
 /// Each waiter's wait is ended, and the waiter woken, in one hold of the lock, as
 /// core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 5 allows. The drain

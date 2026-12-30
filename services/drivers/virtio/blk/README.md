@@ -18,11 +18,17 @@ virtio/blk/
 ├── README.md
 └── src/
     ├── lib.rs                 # Geometry, transfer-length bound, grant table, region table
-    │                          #   (fresh identifiers, badges, correlators, region bound),
-    │                          #   sweep queues, outcome-to-reply mapping, request timing
+    │                          #   (fresh identifiers, badges, correlators, region states and
+    │                          #   bound), sweep queues, outcome-to-reply mapping, request timing
     │                          #   (host-tested)
-    ├── main.rs                # Driver entry, IPC service loop, region handlers, sweeper and
-    │                          #   reaper threads, interrupt-service thread, fail-stop
+    ├── jobs.rs                # The queue of the devmgr thread's work (host-tested)
+    ├── sleep.rs               # The hold of a system sleep, and the control thread's side of it
+    │                          #   (host-tested)
+    ├── main.rs                # Driver entry, IPC service loop, region handlers, sweeper, reaper
+    │                          #   and control threads, interrupt-service thread, fail-stop
+    ├── device.rs              # The device's bring-up, at the start and after a sleep, and how it
+    │                          #   is taken down for one
+    ├── dma.rs                 # The devmgr thread: DMA_MAP and DMA_UNMAP of the regions
     ├── headroom.rs            # The driver's own CSpace held above its low-water mark
     └── io.rs                  # IoLayout (header + status DMA), descriptor chain submission
 ```
@@ -56,9 +62,8 @@ carrying `MOUNT_AUTHORITY`. The delegation chain is owned by
 
 The driver is kept through a system sleep
 ([docs/power-management.md](../../../../docs/power-management.md#devices) § Devices): its
-declaration says so, the end round also carries the RECV of its control endpoint, and each request
-passes the gate of [`driver-power`](../../power/README.md). It refuses devmgr's `SUSPEND`, which
-aborts the sleep, since it has no code that suspends its device (`driver_power::Refuses`).
+declaration says so, the end round also carries the RECV of its control endpoint, and § System Sleep
+says how it takes devmgr's `SUSPEND` and `RESUME`.
 
 The driver serves two kinds of endpoint. The **service endpoint** is the one devmgr made. Each
 partition grant has a **grant endpoint** of its own, which the driver makes at the registration as
@@ -81,14 +86,15 @@ un-badged cap reaches nothing. The kernel-supplied badge says what a cap is:
 A whole-disk cap and a partition cap may register regions (`BLK_REGISTER_REGION`). Each region
 gets its own **region cap**, a `SEND` the driver mints on the endpoint the registration came on,
 with a region badge (`blk_labels::region_badge`): of the region kind (kind 1), over the region's
-identity. The request gate admits only the three region labels on a region cap, and
+identity. The request gate admits only the four region labels on a region cap, and
 those labels on no other; the cap names its one
 region, bounded by the range of the badge that registered it; every holder of
 a partition cap shares the partition badge, so the partition badge alone names
 no region. The badges of the kinds never collide. Each registration takes a fresh
 identity from a counter that only grows, so a region cap of an ended
-registration names nothing. One badge of a fourth kind (`blk_labels::DRIVER`, kind 2) is held
-only by the driver's own sweeper thread (§ DMA Discipline).
+registration names nothing. The badges of a fourth kind (`blk_labels::DRIVER`, kind 2) are held
+only by three threads of the driver's own, the sweeper and the devmgr thread (§ DMA
+Discipline) and the control thread (§ System Sleep).
 
 ### Service order
 
@@ -99,27 +105,38 @@ ready behind the others
 ([ipc-internals.md](../../../../core/kernel/docs/ipc-internals.md) § Wait Set), so:
 
 - A request on the service endpoint waits for the request in service and for those ahead of it on
-  that endpoint, and for no grant's backlog. The endpoint's senders are the holder of the
-  whole-disk cap and of the grant caps (vfsd, whose threads each wait for the answer), and the
-  sweeper thread, which has one request there at a time and sends one for each region that ended;
-  a region's registration was itself served before, so a holder makes the sweeper send no faster
-  than its own turns let it register.
+  that endpoint, and for no grant's backlog. The endpoint's senders are the holder of the whole-disk
+  cap and of the grant caps (vfsd, whose threads each wait for the answer), and three threads of the
+  driver's, each with one request there at a time: the sweeper, which sends one for each region
+  whose liveness cap its client dropped, the devmgr thread, which sends one for each region devmgr
+  answered for, and the control thread, which passes on devmgr's verbs. A region's registration was
+  itself served before, so a holder makes neither send faster than its own turns let it register.
 - A request on a grant endpoint waits, besides, for at most one request of every other grant that
   has one waiting, and for those ahead of it on its own endpoint. A holder that keeps many
   requests queued delays itself.
 
-The two waits give `blk_labels::BLK_ANSWER_TIMEOUT_MS` (60 s) its meaning. It is past the first
-when the request in service is a transfer, which ends within 50 s, with a reset within 5 s after a
-lost one. It does not cover a request that calls devmgr: a region's registration (`DMA_MAP`), and
-the end of one by an unregistration, a retire, a `SWEEP` or a transfer that finds the Memory cap
-revoked (`DMA_UNMAP`), wait for devmgr in the service loop. Such a call waits while an IOMMU driver
-hangs or restarts, which can take longer than 60 s
+No request the driver serves waits for devmgr. An IOMMU driver that hangs or restarts holds a
+`DMA_MAP` or a `DMA_UNMAP` for as long as that takes
 ([docs/device-management.md](../../../../docs/device-management.md#iommu-driver-restart) § IOMMU
-Driver Restart), and every request behind it waits as long. No answer on the service endpoint by
-the bound is therefore no proof that the driver has failed, although vfsd gives the request up
-then. The bound does not cover the second wait either, so silence on a partition or
-region cap says nothing of the driver, and the filesystem drivers and swapd wait for its answer
-without a bound.
+Driver Restart), and the devmgr thread alone waits for it: a registration, an unregistration, a
+retire and a sweep are answered before it, and what devmgr answered reaches a region's client as a
+signal (§ Label 6 and § Label 9). What waits is the regions behind that call, whose clients can ask
+how they stand (§ Label 11), and the end of a retired grant's endpoint, on which no request is
+served any more: a call its cut-off holder has queued there fails once the regions of the grant are
+unmapped.
+
+The two waits give `blk_labels::BLK_ANSWER_TIMEOUT_MS` (60 s) its meaning. It is past the first,
+since the longest request in service is a transfer, which ends within 50 s, with a reset within 5 s
+after a lost one. No answer on the service endpoint by the bound therefore says that the driver has
+failed, and an answer `REGION_PENDING` within it that the driver waits, for devmgr or for the end of
+a system sleep. The bound does not cover the second wait, so silence on a partition or region cap
+says nothing of the driver, and the filesystem drivers and swapd wait for its answer without a
+bound.
+
+A system sleep changes neither. While it holds the device the service endpoint is answered, and the
+requests on the partition and region caps of a grant wait for its end, which no fixed bound covers:
+the hold lasts through devmgr's steps for the other kept drivers and, when the owner of the device
+phase is lost, for the 60 s devmgr waits for its next step (§ System Sleep).
 
 ---
 
@@ -143,6 +160,9 @@ which its host tests drive:
   badge or a whole-disk badge, and cannot outlive a partition grant: the
   retire unregisters every region of the grant, as `BLK_UNREGISTER_REGION`
   does, before its reply.
+- A region is **pending** from its registration, until devmgr has answered for it, and then
+  **mapped** or **refused**. A pending or refused region serves no transfer. It holds its place
+  among its badge's regions until it is unregistered.
 - No request of a retired grant's holder is served, whenever its sender sent
   it. The partition cap and the region caps of a grant reach its grant endpoint
   alone, and the retire takes that endpoint out of the wait set before its reply.
@@ -159,10 +179,10 @@ reaches the next grant. vfsd is that registrant
 it, and no granter grants it again.
 
 At most `MAX_GRANTS` (1023) grants stand at once, a retired one counted until its endpoint is
-deleted: the wait set holds 1024 members, one of them the service endpoint. A registration past it
-is refused `REGISTER_REJECTED`. vfsd keeps at most one grant of each partition it found, and takes
-256 a disk at most (`MAX_PARTITIONS`, [docs/limits.md](../../../../docs/limits.md)), so it does
-not reach the bound.
+deleted and none of its regions is unsettled (§ DMA Discipline): the wait set holds 1024 members,
+one of them the service endpoint. A registration past it is refused `REGISTER_REJECTED`. vfsd keeps
+at most one grant of each partition it found, and takes 256 a disk at most (`MAX_PARTITIONS`,
+[docs/limits.md](../../../../docs/limits.md)), so it does not reach the bound.
 
 ---
 
@@ -231,8 +251,9 @@ is fixed for the device's life.
 ### Label 6: `BLK_REGISTER_REGION`
 
 Register a staging buffer. Sent on a partition or whole-disk cap. The driver
-checks the Memory cap, maps it for the device once with the access the
-request names (`DMA_MAP`), and keeps it, and the mapping, until the region is
+checks the Memory cap, admits the region and answers, then has it mapped for the
+device once with the access the request names (`DMA_MAP`). It signals the result on the
+region's liveness Notification, and keeps the Memory cap, and the mapping, until the region is
 unregistered: by `BLK_UNREGISTER_REGION`, by the `BLK_RETIRE_PARTITION` of the
 grant it was registered through, by the end of the client's lease (the last copy of the
 liveness cap outside the driver is gone, its process having died or deleted
@@ -241,6 +262,20 @@ registered, or by devmgr's withdrawal of the driver. The
 client keeps its own copy of the Memory cap, and keeps only the partition's
 own data in the region: the device may write it for the whole registration,
 so the client copies data out once before it parses or checks it.
+
+The driver signals one of three bits (`blk_labels`) once devmgr has answered:
+
+| Bit | Name | Meaning |
+|---|---|---|
+| 0 | `REGION_READY` | The region is mapped and serves transfers |
+| 1 | `REGION_REFUSED_LIMIT` | devmgr refused the mapping at one of its bounds; a transfer and `BLK_REGION_STATE` are answered `REGION_LIMIT` |
+| 2 | `REGION_REFUSED_FAULT` | devmgr refused it for another reason; they are answered `DEVICE_FAULT` |
+
+Until then they are answered `REGION_PENDING`. A region that ends first gets no result, only its
+end's bit (§ Label 9). A refused region stays registered, and counts, until its client unregisters
+it or drops the liveness cap. A client waits with `ipc::blk_region::mapped`, which looks for the
+signal in rounds of one second and asks `BLK_REGION_STATE` between them: a thread parked on a
+Notification is not woken when the driver dies, and that call then fails.
 
 **Request:**
 
@@ -256,7 +291,7 @@ so the client copies data out once before it parses or checks it.
 |---|---|
 | label | 0 (success) or one of the error codes below |
 | caps[0] | On success, the region cap: a `SEND` on the endpoint the request came on, naming this region alone |
-| caps[1] | On success, the liveness cap: a rights-less derivation of a Notification the driver made for the region; the registration ends once no copy of it is left outside the driver |
+| caps[1] | On success, the liveness cap: a derivation, with `WAIT` alone, of a Notification the driver made for the region and signals its client on; the registration ends once no copy of it is left outside the driver |
 
 **Error codes:**
 
@@ -264,10 +299,12 @@ so the client copies data out once before it parses or checks it.
 |---|---|---|
 | 3 | `OUT_OF_BOUNDS` | The badge is neither a whole-disk badge nor a registered partition's |
 | 5 | `INVALID_MEMORY_CAP` | The cap is absent, not a Memory cap, empty, or missing the rights the access needs; or `data[0]` names no access |
-| 7 | `DEVICE_FAULT` | The driver has failed stop after a lost request, or devmgr refused the mapping for a reason other than its bounds |
-| 8 | `REGION_LIMIT` | The partition already holds `MAX_REGIONS_PER_PARTITION` (4) live regions, or `MAX_UNSETTLED_REGIONS` (8) with the ended ones the driver has not settled yet (§ DMA Discipline), devmgr refused the mapping (`TOO_MANY_MAPPINGS` at its `MAX_MAPPINGS_PER_DEVICE`; `OUT_OF_RESOURCES` for a region larger than its `MAX_MAPPING_BYTES` or for want of device address space or memory), or the driver could not fund the region's table entry, sweep queue (its `MAX_SWEEP_QUEUES` queues full included) or capabilities |
+| 7 | `DEVICE_FAULT` | The driver has failed stop after a lost request |
+| 8 | `REGION_LIMIT` | The partition already holds `MAX_REGIONS_PER_PARTITION` (4) live regions, or `MAX_UNSETTLED_REGIONS` (8) with the ended ones the driver has not settled yet (§ DMA Discipline), or the driver could not fund the region's table entry, sweep queue (its `MAX_SWEEP_QUEUES` queues full included), room for its end or capabilities |
 
-A refused request deletes the Memory cap it carried.
+A refused request deletes the Memory cap it carried. devmgr's bounds, which `REGION_REFUSED_LIMIT`
+reports, are `TOO_MANY_MAPPINGS` at its `MAX_MAPPINGS_PER_DEVICE` and `OUT_OF_RESOURCES` for a
+region larger than its `MAX_MAPPING_BYTES` or for want of device address space or memory.
 
 ### Label 7: `BLK_READ_REGION`
 
@@ -295,7 +332,9 @@ cap.
 | 2 | `DEVICE_STATUS_UNSUPP` | VirtIO device returned `VIRTIO_BLK_S_UNSUPP` |
 | 3 | `OUT_OF_BOUNDS` | The cap names no live region, or the run leaves the partition; or the Memory cap the driver kept for the region no longer answers `cap_info`, its client having revoked the cap it registered, and the driver has unregistered the region as label 9 does, before programming the device |
 | 5 | `INVALID_MEMORY_CAP` | The offset is not a block multiple, the run passes the region's end, the count is 0 or past the u32 descriptor length, or the region is one the device only reads |
-| 7 | `DEVICE_FAULT` | No usable completion: the request could not be queued, the device wrote a status outside `VirtIO`'s set, or the device lost the request; after a lost request, every later request (see DMA Discipline). The region stays registered |
+| 7 | `DEVICE_FAULT` | No usable completion: the request could not be queued, the device wrote a status outside `VirtIO`'s set, or the device lost the request; after a lost request, every later request (see DMA Discipline); or devmgr refused the region for a reason other than its bounds. The region stays registered |
+| 8 | `REGION_LIMIT` | devmgr refused the region at one of its bounds |
+| 9 | `REGION_PENDING` | The region serves no transfer yet: devmgr has not answered for it, or a system sleep holds the device (§ System Sleep). The driver has not failed, and nothing was transferred |
 
 ### Label 8: `BLK_WRITE_REGION`
 
@@ -305,18 +344,29 @@ serves it.
 
 ### Label 9: `BLK_UNREGISTER_REGION`
 
-Unregister the region. Sent on its region cap, with no data word. Before the
-reply the driver withdraws the region's
-mapping (`DMA_UNMAP`, which replies once the device reaches none of its
-frames) and takes the region from its table, so a later request on a copy of
-its region cap is answered `OUT_OF_BOUNDS`. After the reply its reaper
-thread deletes the Memory cap it kept and revokes every copy of the region
-cap and of the liveness cap (§ DMA Discipline), and a call on such a copy
-then fails. Served after the driver has failed stop too. Reply: label 0 (success);
-`DEVICE_FAULT` (7) when devmgr did not withdraw the mapping: the region has ended all the same, but
-the device may still reach its frames, so the client puts no other data in them, while devmgr holds
-them out of memmgr's pool; or `OUT_OF_BOUNDS` (3) for a cap naming no live region (a second
-unregistration included).
+Unregister the region. Sent on its region cap, with no data word. The driver takes the region from
+its table before the reply, so a later request on a copy of its region cap is answered
+`OUT_OF_BOUNDS`. It then has the mapping withdrawn (`DMA_UNMAP`, which replies once the device
+reaches none of the region's frames) and signals the outcome on the liveness Notification:
+
+| Bit | Name | Meaning |
+|---|---|---|
+| 3 | `REGION_WITHDRAWN` | The device reaches no frame of the region |
+| 4 | `REGION_NOT_WITHDRAWN` | devmgr did not withdraw the mapping: the device may still reach the frames |
+
+The reply says neither. A client that puts other data in the frames itself waits for
+`REGION_WITHDRAWN` first (`ipc::blk_region::withdrawn`), and leaves them alone after
+`REGION_NOT_WITHDRAWN`. One that gives them back to memmgr need not wait: devmgr's hold keeps them
+out of memmgr's pool until the device reaches none of them. Every way a region ends is signalled
+so, before its caps are revoked, and a region that was never mapped is signalled
+`REGION_WITHDRAWN`.
+
+After the signal the reaper thread deletes the Memory cap the driver kept and revokes every copy of
+the region cap (§ DMA Discipline), and a call on such a copy then fails. The driver leaves the
+liveness cap to its client, so the outcome is there to be read whenever the client looks, and the
+client deletes the cap itself; until every copy is gone the region counts against its badge's
+`MAX_UNSETTLED_REGIONS`. Served after the driver has failed stop too. Reply: label 0 (success), or
+`OUT_OF_BOUNDS` (3) for a cap naming no live region (a second unregistration included).
 
 ### Label 10: `BLK_RETIRE_PARTITION`
 
@@ -324,9 +374,9 @@ Retire the partition grant whose grant cap the request is sent on, with no data 
 regions). The driver takes the grant from its table and its endpoint from the wait set, so it
 serves no request on the partition cap, on a region cap of the grant or on a copy of either, those
 already queued included, and unregisters every region registered through the grant as
-`BLK_UNREGISTER_REGION` does, all before the reply: once the reply arrives the device reaches no
-frame of them, but those of a region whose mapping devmgr did not withdraw, which the driver logs
-and the reply does not tell. After the reply its reaper thread deletes the grant's endpoint with
+`BLK_UNREGISTER_REGION` does, all before the reply. The reply does not say that the device reaches
+none of their frames: each region's liveness Notification does, to the holder. Once each region's
+outcome is signalled, the reaper thread deletes the grant's endpoint with
 every cap minted from it, and the caps of its regions (§ DMA Discipline): a call queued on the
 endpoint then fails with `NoReceiver`, and a later one with `InvalidCapability`. Served after the
 driver has failed stop too. Reply: label 0 (success), whether or not the grant held a region; or
@@ -343,19 +393,32 @@ leave the grant registered and its holder reaching the partition, and the regist
 range to no new holder.
 
 A holder sees the same two errors when its grant is retired and when the driver dies. Its reaction
-is
-the same too: the device is lost to it for good, whichever of the two it was
+is the same too: the device is lost to it for good, whichever of the two it was
 ([fs-driver-protocol.md](../../../fs/docs/fs-driver-protocol.md) § Loss of the block device).
 
-### Internal label: `SWEEP`
+### Label 11: `BLK_REGION_STATE`
+
+Ask how the region stands. Sent on its region cap, with no data word. The call reaches neither
+devmgr nor the device, and is served after the driver has failed stop too. Reply: label 0 for a
+mapped region; `REGION_PENDING` (9) for one that waits for devmgr, and for a mapped one while a
+system sleep holds the device (§ System Sleep); `REGION_LIMIT` (8) or `DEVICE_FAULT` (7) for a
+refused one; or `OUT_OF_BOUNDS` (3) for a cap naming no live region.
+
+### Internal labels: `SWEEP`, `MAPPED`, `SUSPEND` and `RESUME`
 
 `virtio_blk::SWEEP` (`0x100`) is the sweeper thread's request to the service
 loop, `data[0]` the correlator of a sole-reference post and `data[1]` the
 sweep queue it came from (§ DMA Discipline).
-The service loop checks a request whose badge is of the `blk_labels::DRIVER` kind, which
-only the sweeper's `SWEEPER_BADGE` is, against `virtio_blk::SWEEP_TABLE`,
-whose one row this is; on any other badge the label is one the driver does not
-define.
+`virtio_blk::MAPPED` (`0x101`) is the devmgr thread's: `data[0]` is a region's correlator, and
+`data[1]` and `data[2]` are what devmgr answered for it, the state and the device address. The
+service loop records it and signals the client, and answers `OUT_OF_BOUNDS` for a region that has
+ended meanwhile, whose mapping the thread then withdraws.
+`virtio_blk::SUSPEND` (`0x102`) and `virtio_blk::RESUME` (`0x103`) are the control thread's, with no
+data word: devmgr's verb of the name, answered with a `driver_power_labels` code (§ System Sleep).
+
+The service loop checks a request whose badge is of the `blk_labels::DRIVER` kind, which only the
+three threads' `SWEEPER_BADGE`, `DMA_BADGE` and `POWER_BADGE` are, against `virtio_blk::OWN_TABLE`,
+whose four rows these are; on any other badge the labels are ones the driver does not define.
 
 ---
 
@@ -371,26 +434,38 @@ write is a registered region: no Memory cap moves to the driver for a
 transfer, and the driver never maps a region into its own address space (it
 never touches the data).
 
-A registered region is mapped once, at `BLK_REGISTER_REGION`, and its
+The devmgr thread (`blk-dma`) makes every `DMA_MAP` and `DMA_UNMAP` of a region, and the service
+loop none. The service loop hands it each as a job: the mapping of a region just registered, the
+unmapping of a mapped one that has left the table, and the end of a retired grant whose regions
+have jobs. The thread does them in turn, so it signals a grant's regions before the grant's
+endpoint goes. The service loop never waits for it, and the queue's lock is held across no syscall.
+A region or a grant has one job there at a time at most, whose room is promised before it is
+registered, so handing one over never fails. The mapping of a region that ends while its job waits
+is dropped, and the region's end is then complete at once. One devmgr is being asked about is ended
+by the thread, which learns it from the answer to its report and withdraws the mapping. How many
+jobs stand ahead of a client's is bounded by the other badges' regions, at most
+`MAX_UNSETTLED_REGIONS` each, and one thread serves them however many there are.
+
+A registered region is mapped once, after `BLK_REGISTER_REGION`, and its
 transfers make no call to devmgr, with or without an IOMMU: the device reaches
-the region from the registration's reply to the unregistration's reply. The
+the region from the signal `REGION_READY` at the latest to the signal `REGION_WITHDRAWN`. The
 driver keeps the region's Memory cap, from which devmgr's copy for the
 mapping is derived, and a region record of its partition, identifier, device
 address, length and access, in a table on its heap that grows as regions are
 registered: the room for a region's record is reserved before the region is
-mapped, and its record and room go at its unregistration. Each partition
+admitted, and its record and room go at its unregistration. Each partition
 grant holds at most `MAX_REGIONS_PER_PARTITION` (4) live regions, the
 whole-disk badge counting as one, and at most `MAX_UNSETTLED_REGIONS` (8)
 with the ended ones the driver has not settled (below); no other
 count bounds the table, so the driver holds memory for the regions its
 clients registered alone. One
 disk's regions are bounded by the live grants on it and by devmgr's
-`MAX_MAPPINGS_PER_DEVICE`, which refuses a registration (`REGION_LIMIT`)
+`MAX_MAPPINGS_PER_DEVICE`, which refuses a region (`REGION_REFUSED_LIMIT`)
 even on a grant below its own 4; vfsd, the mount authority, keeps one live
 grant per partition, within that bound ([docs/limits.md](../../../../docs/limits.md)).
-Unmapping is synchronous:
-`BLK_UNREGISTER_REGION` replies only after `DMA_UNMAP` has, and success only
-when it withdrew the mapping, so no deferred-unmap window exists.
+No unmap is deferred without its client's knowledge: the region serves nothing from the
+unregistration on, `REGION_WITHDRAWN` is signalled only after `DMA_UNMAP` withdrew the mapping, and
+until then devmgr's hold keeps the frames out of memmgr's pool and from a retype.
 
 A client whose process ends without unregistering its regions loses its
 lease through the liveness cap. The driver binds each region's liveness
@@ -412,36 +487,37 @@ as a `SWEEP` request on a `SEND` of its own, so the region table is touched
 only by the service loop's thread and no lock is held across a device wait or
 a call to devmgr. The service loop unregisters the region the post names as
 `BLK_UNREGISTER_REGION` would, with no further block request needed. An
-unregistered region's binding posts too, when the revocation of its
-liveness cap leaves the driver's alone: no identifier is taken twice, so that
-post names no live region and is dropped, and its place in the queue is free
-again.
+unregistered region's binding posts too, once its client has dropped the
+liveness cap: that post settles the region, frees its place in the queue, and has the
+driver's own cap of the Notification deleted.
 
 A client derives what it likes from its partition cap, its region cap, its liveness cap and the
 Memory cap it registered, so how long the end of the driver's copies takes is
-the client's choice. The service loop unmaps an ended region and takes it from
-the table itself, and hands the capabilities to a reaper thread, which
+the client's choice. The service loop takes an ended region from the table, the devmgr thread has
+it unmapped, and the capabilities go to a reaper thread, which
 deletes the Memory cap (what the client derived from its own copy stays the
-client's) and revokes and deletes the driver's two parents of the region and
-liveness caps. A retired grant's endpoint goes the same way: the reaper
-revokes every cap minted from it, deletes it, which fails the calls still
-queued on it, and gives its memory back. One turn of the reaper covers one region or grant
+client's) and revokes and deletes the driver's parent of the region cap. A retired grant's endpoint
+goes the same way: the reaper revokes every cap minted from it, deletes it, which fails the calls
+still queued on it, and gives its memory back. One turn of the reaper covers one region or grant
 until its caps are gone or the kernel ends a revoke at the descendants one call covers
-(`Interrupted`), and an unfinished one goes behind the others, so a client
-that derived a large tree puts one turn ahead of another client's region, not
-the tree. The thread and its queue are the shared
-[`cap-reaper`](../../../../shared/cap-reaper/README.md) crate's; room in the queue is
+(`Interrupted`), and an unfinished one goes behind the others, so a client that derived a large tree
+puts one turn ahead of another client's region, not the tree. The thread and its queue are the
+shared [`cap-reaper`](../../../../shared/cap-reaper/README.md) crate's; room in the queue is
 promised at the registration of a region or a grant, so neither end fails for want of it.
 
-An ended region stays charged to the badge it was registered through until
-its post is applied and the reaper has finished with it, so a client that
+An ended region stays unsettled, and charged to the badge it was registered through, until
+its post is applied, which takes its client's drop of the liveness cap, and the reaper has finished
+with it, so a client that
 registers and unregisters in a loop, or derives a large tree from each
 region, is refused `REGION_LIMIT` at its own bound, before it takes the
-others' places in the sweep queues or fills the reaper's. A retired grant counts
-against `MAX_GRANTS` until the reaper has finished with it.
+others' places in the sweep queues or fills the reaper's or the devmgr thread's. A client that
+keeps the liveness cap of an ended region keeps that place, and no one else's, for as long. A
+retired grant counts against `MAX_GRANTS` until the reaper has finished with it and every region of
+it is settled, so a cut-off holder that keeps such a cap costs its registrant one grant's place,
+until its process ends.
 
 Until the
-region is unregistered, devmgr holds its
+device's access to the region is withdrawn, devmgr holds its
 frames out of memmgr's pool by a mapping of its own, which a revoke of the
 cap the client registered does not withdraw
 ([docs/device-management.md](../../../../docs/device-management.md#dma-safe-teardown)
@@ -451,7 +527,8 @@ cap still answers `cap_info`, and unregisters a region whose cap does not,
 before it programs the device, so a revoked region ends at its next transfer
 and devmgr lets go of its frames then.
 Unregistration relies on the depth of 1 below: no request on the region is
-in flight while the service loop unregisters it. A deeper queue would count
+in flight while the service loop unregisters it, and none starts after, so none is when the devmgr
+thread has it unmapped. A deeper queue would count
 each region's requests and unmap once none is left.
 
 The driver keeps one request in flight and waits for the completion of
@@ -498,9 +575,54 @@ matches the VirtIO 1.2 §2.9.3 driver-notification contract.
 
 ---
 
+## System Sleep
+
+devmgr takes the driver into a sleep with `SUSPEND` and back with `RESUME`
+([docs/power-management.md](../../../../docs/power-management.md#devices) § Devices). A control
+thread (`driver_power::start`) alone receives them, passes each to the service loop as a request on
+the service endpoint, and answers devmgr with what the loop answered. The loop alone touches the
+device and the queue, so it takes them down and sets them up itself, between two requests.
+
+**`SUSPEND`.** The loop tries the service endpoint before every other, so it takes the verb once the
+request in service has ended: a transfer in flight completes and is answered first. The control
+thread waits `driver_power::DRAIN_BOUND` for the loop. Past it the kernel withdraws the verb, devmgr
+is answered `BUSY`, which aborts the sleep, and the loop goes on serving. In the loop the driver
+
+1. resets the device and waits for the reset to be acknowledged, after which the device reaches no
+   memory and raises no interrupt;
+2. has the interrupt-service thread acknowledge what was delivered so far and stop.
+
+A device that does not acknowledge the reset is answered `FAILED`, and serves nothing until a
+`RESUME`.
+
+**While the device is down** the loop receives on the service endpoint alone. A partition's holder,
+a filesystem driver or swapd, has its requests queued on the grant's own endpoint, where they wait.
+On the service endpoint everything that needs no device is served: the geometry, a partition's
+registration and its retirement, a region's registration, unregistration and state, and what the
+sweeper and the devmgr thread send. A transfer, which there is vfsd's read of a partition table, is
+answered `REGION_PENDING`, and so is the state of a region that serves otherwise. The devmgr thread
+runs on: a `DMA_MAP` or `DMA_UNMAP` that devmgr holds back until its IOMMU driver serves again keeps
+neither verb waiting.
+
+**`RESUME`.** The driver sets the device up as at its start: reset, features, geometry, the vectors,
+and the queue over the rings it has, which it zeroes once the reset is acknowledged. The rings' and
+the regions' device addresses stand, since devmgr keeps the mappings. A device that accepts other
+features, or reports another geometry or a smaller queue, is not the one the clients hold, and the
+answer is `FAILED`, as for one that does not come back. The interrupt-service thread starts again
+last. A `RESUME` to a loop whose device serves changes nothing and succeeds. The control thread
+passes every one on, because the loop can have taken a `SUSPEND` just as its bound passed: it is
+then down although devmgr was answered `BUSY`, and the `RESUME` that follows every refusal brings it
+back.
+
+A driver that lost a request before the sleep (§ DMA Discipline) resets the device again and stays
+failed: its clients go on being answered `DEVICE_FAULT`, and both verbs succeed.
+
+---
+
 ## CSpace headroom
 
-The driver keeps three capabilities for each region and one for each partition grant, so its
+The driver keeps three capabilities for each region, the liveness Notification's until the region
+is settled, and one for each partition grant, so its
 `CSpace`'s slots grow with its clients. The service loop holds its headroom above a low-water mark
 before each registration, of a region or of a partition, through `std::os::seraph::CSpaceHeadroom`,
 whose rule [runtime/ruststd/README.md](../../../../runtime/ruststd/README.md) § CSpace slot headroom

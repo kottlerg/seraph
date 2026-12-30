@@ -46,8 +46,8 @@ Responsibilities](../../devmgr/docs/responsibilities.md#responsibilities)).
 The driver is kept through a system sleep
 ([docs/power-management.md](../../../docs/power-management.md#devices) § Devices): its declaration
 says so, the end round also carries the RECV of its control endpoint, and each request passes the
-gate of [`driver-power`](../power/README.md). It refuses devmgr's `SUSPEND`, which aborts the sleep,
-since it has no code that suspends its device (`driver_power::Refuses`).
+gate of [`driver-power`](../power/README.md). It answers `SUSPEND` and `RESUME` as § System
+Sleep says.
 
 ---
 
@@ -71,6 +71,26 @@ answers with fewer when its bound (1.5 s) passes first. `READ(0)` answers `k` = 
 touching the TPM. **Reply `NOT_READY` (`3`)**, with no
 data, when no byte arrived within the bound; the caller asks again later
 ([services/drivers/docs/tpm.md](../docs/tpm.md) § Bounds and Failure).
+
+---
+
+## System Sleep
+
+A sleep takes the TPM's power. At devmgr's `SUSPEND` the driver sends `TPM2_Shutdown(STATE)` once
+the read in flight has ended, and no command after it; at `RESUME` it sees that the TPM answers, and
+starts a TPM that no firmware started with the state it saved
+([services/drivers/docs/tpm.md](../docs/tpm.md) § System Sleep).
+
+A TPM that refuses the command, or does not answer it within 3 s, refuses the sleep: it would come
+back with its PCRs lost. The operator then sees the machine stay awake, and two lines: the driver's,
+at error,
+
+```
+sleep refused: TPM2_Shutdown(STATE) failed, <fault>
+```
+
+and devmgr's, at warning, that the driver of the TPM's device is `not suspended: Refused`. The
+driver serves on. A TPM in failure mode refuses every sleep until the next boot.
 
 ---
 

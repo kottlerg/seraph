@@ -30,10 +30,10 @@ pub mod child_stack_guard;
 pub mod cpu_stop_restart;
 pub mod cross_cspace_revoke_no_alias;
 pub mod cspace_nested_teardown;
-pub mod cspace_release_continued;
 pub mod cspace_waiters_teardown;
 pub mod death_notification_late_bind;
 pub mod death_observer_outlives_queue_caps;
+pub mod delete_continued;
 pub mod destroyed_source_interrupts;
 pub mod device_buffer;
 pub mod direct_switch_order;
@@ -83,6 +83,7 @@ pub mod queued_waiters_fifo;
 pub mod range_copy_lineage;
 pub mod read_regs_blocked_syscall;
 pub mod receive_cap_gone;
+pub mod receive_wakes;
 pub mod reply_binding_displaced;
 pub mod reply_recv_placement;
 pub mod return_work;
@@ -96,6 +97,7 @@ pub mod run_limit;
 pub mod shared_memory_two_aspaces;
 pub mod smt_siblings;
 pub mod sync_ipc_placement;
+pub mod system_sleep;
 pub mod thread_ext_regs;
 pub mod thread_lifecycle;
 pub mod thread_list_pages;
@@ -181,6 +183,18 @@ pub fn run_all(ctx: &TestContext)
     );
     run_integration_test!("integration::receive_cap_gone", receive_cap_gone::run(ctx));
     run_integration_test!(
+        "integration::receive_wakes::revoke",
+        receive_wakes::run(ctx, receive_wakes::Way::Revoke)
+    );
+    run_integration_test!(
+        "integration::receive_wakes::move",
+        receive_wakes::run(ctx, receive_wakes::Way::Move)
+    );
+    run_integration_test!(
+        "integration::receive_wakes::call",
+        receive_wakes::run(ctx, receive_wakes::Way::Call)
+    );
+    run_integration_test!(
         "integration::queued_waiters_fifo",
         queued_waiters_fifo::run(ctx)
     );
@@ -204,20 +218,44 @@ pub fn run_all(ctx: &TestContext)
         cspace_waiters_teardown::run(ctx)
     );
     run_integration_test!(
-        "integration::cspace_release_continued::gives_way",
-        cspace_release_continued::gives_way(ctx)
+        "integration::delete_continued::gives_way_cspace",
+        delete_continued::gives_way(ctx, delete_continued::CSPACE)
     );
     run_integration_test!(
-        "integration::cspace_release_continued::thread_ends",
-        cspace_release_continued::thread_ends(ctx)
+        "integration::delete_continued::gives_way_thread",
+        delete_continued::gives_way(ctx, delete_continued::THREAD)
     );
     run_integration_test!(
-        "integration::cspace_release_continued::another_delete",
-        cspace_release_continued::another_delete(ctx)
+        "integration::delete_continued::thread_ends_cspace",
+        delete_continued::thread_ends(ctx, delete_continued::CSPACE)
     );
     run_integration_test!(
-        "integration::cspace_release_continued::woken_at_its_steps",
-        cspace_release_continued::woken_at_its_steps(ctx)
+        "integration::delete_continued::thread_ends_thread",
+        delete_continued::thread_ends(ctx, delete_continued::THREAD)
+    );
+    run_integration_test!(
+        "integration::delete_continued::another_delete_cspace",
+        delete_continued::another_delete(ctx, delete_continued::CSPACE, delete_continued::THREAD)
+    );
+    run_integration_test!(
+        "integration::delete_continued::another_delete_thread",
+        delete_continued::another_delete(ctx, delete_continued::THREAD, delete_continued::THREAD)
+    );
+    run_integration_test!(
+        "integration::delete_continued::another_delete_mixed",
+        delete_continued::another_delete(ctx, delete_continued::THREAD, delete_continued::CSPACE)
+    );
+    run_integration_test!(
+        "integration::delete_continued::woken_at_its_steps_cspace",
+        delete_continued::woken_at_its_steps(ctx, delete_continued::CSPACE)
+    );
+    run_integration_test!(
+        "integration::delete_continued::woken_at_its_steps_thread",
+        delete_continued::woken_at_its_steps(ctx, delete_continued::THREAD)
+    );
+    run_integration_test!(
+        "integration::delete_continued::callers_end",
+        delete_continued::callers_end(ctx)
     );
     run_integration_test!(
         "integration::mem_map_retyped_refused",
@@ -451,6 +489,12 @@ pub fn run_all(ctx: &TestContext)
     run_integration_test!(
         "integration::cpu_stop_refusals",
         cpu_stop_restart::refusals(ctx)
+    );
+    // Before the cells below, which then run on a machine that slept.
+    run_integration_test!("integration::system_sleep_wakes", system_sleep::wakes(ctx));
+    run_integration_test!(
+        "integration::system_sleep_rival_callers",
+        system_sleep::rival_callers(ctx)
     );
     // The rest need the query a release kernel refuses.
     if cfg!(debug_assertions)

@@ -28,8 +28,8 @@ cmos/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    ├── lib.rs             # Register snapshot (bounded UIP wait), decode, epoch time; host-tested
-    └── main.rs            # Driver entry, IPC service loop, port I/O
+    ├── lib.rs             # Register snapshot (bounded UIP wait), decode, epoch, alarm; host-tested
+    └── main.rs            # Driver entry, IPC service loop, port I/O, sleep hooks
 ```
 
 ---
@@ -38,15 +38,22 @@ cmos/
 
 devmgr delivers the record's resource list, decoded with
 `driver_binding::resources::PlatformDelivery`: the `IoPort` resource covering the CMOS
-index/data ports (the ACPI `_CRS` of `PNP0B00`, `0x70` for 8 ports on QEMU q35), and in the end
+index/data ports (the ACPI `_CRS` of `PNP0B00`, `0x70` for 8 ports on QEMU q35), the
+`Interrupt` resource of its line when the `_CRS` names one (IRQ 8), and in the end
 round the service-endpoint RECV and the driver's devmgr query cap, a SEND badged with its device
 badge on the private endpoint of its devmgr spawn batch.
 
-The CMOS RAM index of the century register comes from the FADT's `CENTURY` field, which devmgr
-attaches to the record as device info (`ipc::device_info_kind::RTC_CENTURY`, a one-byte
-payload). The driver reads it with `QUERY_DEVICE_INFO` on the query cap, and with none takes
-the century 20. It uses only an index from `0x0E` to `0x7F`: lower ones are the clock and
-status registers, and higher ones lie past the bank its ports reach.
+The CMOS RAM indices of three registers come from the FADT: `DAY_ALRM` and `MON_ALRM`, the alarm's
+day of the month and month, and `CENTURY`. devmgr attaches the three bytes, each 0 for none, to the
+record as device info (`ipc::device_info_kind::RTC_REGISTERS`), which the driver reads with
+`QUERY_DEVICE_INFO` on the query cap.
+
+* **`CENTURY`** is used from `0x0E` to `0x7F`: lower ones are the clock and status registers, and
+  higher ones lie past the bank its ports reach. With none the driver takes the century 20.
+* **`DAY_ALRM` and `MON_ALRM`** are written from `0x0D`, Status D, whose low six bits hold the
+  alarm's day on PC chipsets, to `0x7F`, and only when no two of the three are equal. A month
+  without a day means nothing and is ignored. When the FADT names one the driver may not write, or
+  the answer cannot be read, the alarm may wait for a date nobody set, so the driver sets none.
 
 The driver binds the `IoPort` cap to its main thread via
 `syscall::ioport_bind` and uses `in`/`out` to drive the CMOS access
@@ -58,8 +65,8 @@ report, and withdraws it when the driver dies.
 The driver is kept through a system sleep
 ([docs/power-management.md](../../../docs/power-management.md#devices) § Devices): its declaration
 says so, the end round also carries the RECV of its control endpoint, and each request passes the
-gate of [`driver-power`](../power/README.md). It refuses devmgr's `SUSPEND`, which aborts the sleep,
-since it has no code that suspends its device (`driver_power::Refuses`).
+gate of [`driver-power`](../power/README.md). It answers `SUSPEND` and `RESUME` as § System
+Sleep says.
 
 ---
 
@@ -83,6 +90,37 @@ that is `timed`'s responsibility.
 
 ---
 
+## System Sleep
+
+The clock's alarm is what ends a sleep with a timed wake. The driver sets it with
+[`driver_power::alarm`](../power/README.md), on the control thread, which binds the ports to
+itself when it starts:
+
+* **At its start** it binds its interrupt line to a notification, which leaves the line masked. A
+  record whose `_CRS` names no line, as some machines' do, gets a driver that logs
+  `wake alarm: no interrupt line`, serves the clock, and sets no alarm.
+* **`SUSPEND`** turns off the clock's three interrupts, clears those it holds by a read of
+  Status C, takes what the line delivered and acknowledges it, and only then sets the alarm, if the
+  request carries a delay. From there to the `RESUME` it acknowledges nothing, so an alarm that
+  passes before the machine sleeps leaves the line owing an acknowledgement.
+* **The alarm** is the time of day at the delay, rounded up to a second, and one second for the
+  second under way: it passes up to 2 s late and never early. A clock with date registers (§
+  Endpoint) gets the date the delay ends on too, so a date the firmware left there does not hold the
+  alarm back. A delay reaches to 2 s short of a day, of 28 days with a day of the month, and of 365
+  days with a month too, past which an earlier match could come first; a longer one sets no alarm,
+  and neither does a clock that cannot be read. The answer says whether it was set; whether its line
+  can wake the machine is devmgr's to add, from the record's mark
+  ([docs/power-management.md](../../../docs/power-management.md#wake-sources) § Wake Sources).
+* **`RESUME`** turns the alarm off, clears what the clock holds, and logs whether the alarm had
+  passed and the line's notification was signalled, which after a wake it always is
+  (the alarm's item in [`driver_power`](../power/README.md)). The time needs nothing: the clock's
+  battery keeps it.
+
+A line that cannot be acknowledged refuses the sleep. A sleep that asked for a timed wake and got
+no alarm is refused by the one who asked, not by the driver.
+
+---
+
 ## Hardware Notes
 
 CMOS is the legacy IBM-AT real-time clock at ISA I/O ports `0x70`
@@ -99,6 +137,11 @@ Status B (register `0x0B`) reports BCD vs binary mode (bit 2: 1 =
 binary, 0 = BCD) and 12-hour vs 24-hour mode (bit 1: 1 = 24-hour);
 the driver converts both representations to a canonical 24-hour
 binary value.
+
+The alarm registers (`0x01`, `0x03`, `0x05`) hold a second, minute and hour in the clock's own
+mode. Status B enables the alarm's interrupt (bit 5), the periodic one (bit 6) and the update one
+(bit 4); Status C (register `0x0C`) holds those that fired, and a read of it clears them and
+releases the line.
 
 Year is two-digit. When the FADT names a century register, the driver
 reads the century from it and uses a value of 19 to 99, so the year does

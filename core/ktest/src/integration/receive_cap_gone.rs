@@ -25,8 +25,16 @@
 //! capability with its caller (core/kernel/docs/syscalls.md § `SYS_IPC_CALL`),
 //! so in that way the first receives again only once the call has returned.
 //!
-//! In a last case the controller deletes a capability to the endpoint without
+//! In another case the controller deletes a capability to the endpoint without
 //! the Receive right: the receive stays parked, and takes the next call.
+//!
+//! In a last one the capability both receivers wait through, the only one with
+//! the Receive right, came to the controller in a message. Its delete leaves the
+//! other waiters of the endpoint to the reaper, but not these: neither is in its
+//! receive any more when the delete returns, and both get `NoReceiver`
+//! (core/kernel/docs/syscalls.md § `SYS_CAP_DELETE`). A delete that leaves them
+//! to the reaper too fails it where the reaper has not run by then, which is
+//! certain on one CPU: the controller outranks it.
 //!
 //! The race of a receive that has not parked yet is
 //! `stress::receive_cap_race`. Runs on a single CPU.
@@ -85,7 +93,13 @@ const BIT_CALLED: u64 = 1 << 1;
 const BIT_REFUSED: u64 = 1 << 2;
 /// Raised for any other result; the receiver exits.
 const BIT_BAD: u64 = 1 << 3;
-const CHILD_SHIFT: u32 = 4;
+/// Raised for a receive that returned `NoReceiver`; the receiver exits.
+const BIT_NO_RECEIVER: u64 = 1 << 4;
+/// The results that fail a wait for others at once.
+const UNEXPECTED_BITS: u64 = BIT_BAD | BIT_NO_RECEIVER;
+/// The results after which a receiver exits.
+const LAST_BITS: u64 = BIT_REFUSED | UNEXPECTED_BITS;
+const CHILD_SHIFT: u32 = 5;
 
 /// Bound on each controller wait for a report, and on its call, before
 /// `crate::scaled_bound`.
@@ -148,7 +162,8 @@ pub fn run(ctx: &TestContext) -> TestResult
         }
     }
     without_receive(ctx)?;
-    refused_call(ctx)
+    refused_call(ctx)?;
+    last_sent(ctx)
 }
 
 /// One capability taken out of its slot by `way` under two parked receives,
@@ -214,20 +229,20 @@ fn take_out(ctx: &TestContext, way: Way, parent: u64, gone: u64) -> TestResult
             AGAIN.store(false, Ordering::Release);
             let carried = carry(ctx, gone, 0);
             AGAIN.store(true, Ordering::Release);
-            carried
+            carried.map(drop)
         }
-        Way::Reply => carry(ctx, 0, gone),
+        Way::Reply => carry(ctx, 0, gone).map(drop),
     }
 }
 
 /// Call a parked server with `sent` in the call and `given` in its reply,
-/// each 0 for none.
+/// each 0 for none. Returns the capability that came in the reply, 0 for none.
 #[expect(
     clippy::large_stack_frames,
     reason = "the call and reply `IpcMessage`s (568 B each), the builder's copies and the `Result` \
               temporaries of its `ipc_call(..)?`; on init's 16 KiB stack"
 )]
-fn carry(ctx: &TestContext, sent: u64, given: u64) -> TestResult
+fn carry(ctx: &TestContext, sent: u64, given: u64) -> Result<u64, &'static str>
 {
     let (ep, done) = objects(ctx)?;
     let page = IpcPage::addr(core::ptr::addr_of_mut!(SERVER_PAGE));
@@ -262,7 +277,34 @@ fn carry(ctx: &TestContext, sent: u64, given: u64) -> TestResult
         return Err("integration::receive_cap_gone: the message did not carry the capability");
     }
     drop(server);
-    release(ep, done)
+    release(ep, done)?;
+    Ok(reply.caps().first().copied().unwrap_or(0))
+}
+
+/// A capability that came in a message, the endpoint's last with the Receive
+/// right, deleted under two receives made through it.
+fn last_sent(ctx: &TestContext) -> TestResult
+{
+    let (ep, done) = objects(ctx)?;
+    let sent = carry(ctx, 0, ep)?;
+    // The first parks in the CPU's slot, the second on the endpoint's queue.
+    let first = receiver(ctx, FIRST, sent, done, Some(0))?;
+    let second = receiver(ctx, SECOND, sent, done, Some(0))?;
+    cap_delete(sent).map_err(|_| "integration::receive_cap_gone: delete of the sent cap failed")?;
+    let waits = spawn::is_in_syscall(first.th, SYS_IPC_RECV)?
+        || spawn::is_in_syscall(second.th, SYS_IPC_RECV)?;
+    await_bits(
+        done,
+        &mut 0,
+        bits(FIRST, BIT_NO_RECEIVER) | bits(SECOND, BIT_NO_RECEIVER),
+        "integration::receive_cap_gone: a receive outlived its endpoint's last receiver",
+    )?;
+    if waits
+    {
+        return Err("integration::receive_cap_gone: a delete returned before the receives ended");
+    }
+    drop((first, second));
+    cap_delete(done).map_err(|_| "integration::receive_cap_gone: teardown failed")
 }
 
 /// A capability without the Receive right deleted under a parked receive.
@@ -384,7 +426,7 @@ fn await_bits(done: u64, acc: &mut u64, mask: u64, missing: &'static str) -> Tes
             return Err(missing);
         }
         *acc |= new;
-        if *acc & (bits(FIRST, BIT_BAD) | bits(SECOND, BIT_BAD)) != 0
+        if *acc & !mask & (bits(FIRST, UNEXPECTED_BITS) | bits(SECOND, UNEXPECTED_BITS)) != 0
         {
             return Err("integration::receive_cap_gone: a receive returned an unexpected result");
         }
@@ -468,10 +510,11 @@ extern "C" fn receiver_entry(arg: u64) -> !
             }
             Err(e) if e == SyscallError::Interrupted as i64 => BIT_ENDED,
             Err(e) if e == SyscallError::InvalidCapability as i64 => BIT_REFUSED,
+            Err(e) if e == SyscallError::NoReceiver as i64 => BIT_NO_RECEIVER,
             Err(_) => BIT_BAD,
         };
         notification_send(done, bit << shift).ok();
-        if bit & (BIT_REFUSED | BIT_BAD) != 0
+        if bit & LAST_BITS != 0
         {
             thread_exit()
         }

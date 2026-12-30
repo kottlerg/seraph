@@ -83,6 +83,12 @@
 //! binding owing an acknowledgement ([`lines_admit_sleep`];
 //! docs/power-management.md § An event that arrives before the sleep).
 //!
+//! The table outlives the sleep, the controllers' programming may not. At the wake
+//! [`restore_routes`] programs every routed line again, masked, in its route's mode
+//! and to its route's target; then each CPU, at its start, makes one delivery to
+//! each source on its slots ([`redeliver`]), after which every binding owes an
+//! acknowledgement and its receiver was signalled.
+//!
 //! # Mode
 //! A line carries one trigger and polarity mode (`IRQ_MODE_LEVEL`,
 //! `IRQ_MODE_ACTIVE_LOW` in `abi/syscall`), which its route records and its
@@ -802,49 +808,12 @@ struct Routing
     sources: u32,
 }
 
-/// A value its spinlock serialises: the only access is [`Locked::with`], which
-/// holds the lock (interrupts disabled) for the closure's duration.
-#[cfg(not(test))]
-struct Locked<T>
-{
-    lock: crate::sync::Spinlock,
-    value: core::cell::UnsafeCell<T>,
-}
-
-// SAFETY: `value` is reached only through `with`, under `lock`.
-#[cfg(not(test))]
-unsafe impl<T: Send> Sync for Locked<T> {}
-
-#[cfg(not(test))]
-impl<T> Locked<T>
-{
-    const fn new(value: T) -> Self
-    {
-        Self {
-            lock: crate::sync::Spinlock::new(),
-            value: core::cell::UnsafeCell::new(value),
-        }
-    }
-
-    /// Run `f` on the value with the lock held and interrupts disabled.
-    fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R
-    {
-        // SAFETY: paired with unlock_raw below on the only path out.
-        let saved = unsafe { self.lock.lock_raw() };
-        // SAFETY: the lock is held, so this is the only reference to the value.
-        let result = f(unsafe { self.value.as_mut_unchecked() });
-        // SAFETY: paired with lock_raw above.
-        unsafe { self.lock.unlock_raw(saved) };
-        result
-    }
-}
-
 /// The routing state, serialised by its lock. Lock order: this lock, then the
 /// controller's leaf lock (x86-64 `IOAPIC_LOCK`), which the controller routing
 /// calls take; the riscv64 APLIC accesses take none, each being a single register
 /// write. It is never taken in interrupt context.
 #[cfg(not(test))]
-static ROUTING: Locked<Routing> = Locked::new(Routing {
+static ROUTING: crate::sync::Locked<Routing> = crate::sync::Locked::new(Routing {
     routes: &[],
     sources: 0,
 });
@@ -1918,7 +1887,8 @@ pub enum SleepBlock
     /// or was bound and has not started. It passes once the driver acknowledges.
     Owing,
     /// This CPU has an interrupt's signal to finish (`ipc::interrupt_signals`), so a
-    /// driver may not have been told of an event. It passes with the caller's return.
+    /// driver may not have been told of an event. It passes once the CPU's idle loop
+    /// has finished it.
     Unfinished,
 }
 
@@ -1984,6 +1954,36 @@ pub fn lines_admit_sleep() -> Result<(), SleepBlock>
         return Err(SleepBlock::Unfinished);
     }
     Ok(())
+}
+
+/// Program every routed line at its controller again, in the mode and to the target
+/// its route gave it, and masked: on the wake from a sleep, which the controllers may
+/// have lost their state over.
+///
+/// A line whose bindings owe nothing stays masked only until the boot CPU delivers
+/// to its slots once ([`redeliver`]), since every bound line is one of them
+/// ([`lines_admit_sleep`]). A line with a route and no binding is masked at any time.
+///
+/// Outside interrupt context (it takes the routing lock).
+///
+/// # Safety
+/// The boot CPU alone runs, with interrupts disabled, and
+/// `interrupts::resume_controllers` ran since the wake.
+#[cfg(not(test))]
+pub unsafe fn restore_routes()
+{
+    ROUTING.with(|routing| {
+        for (id, route) in (0..).zip(routing.routes)
+        {
+            if let Some(target) = Target::unpack(route.target.load(Ordering::Relaxed))
+            {
+                let mode = route.mode.load(Ordering::Relaxed);
+                // SAFETY: the line is routed to `target` in `mode`, under the
+                // routing lock; the rest is this function's contract.
+                unsafe { crate::arch::current::interrupts::restore_route(id, target, mode) };
+            }
+        }
+    });
 }
 
 // ── Delivery ──────────────────────────────────────────────────────────────────
@@ -2069,10 +2069,10 @@ impl Controls for LostDelivery
 }
 
 /// Deliver once, through each occupied slot of `row`, what its interrupt would
-/// have: called by a CPU that starts after a stop (`cpu_stop`), whose controller
-/// lost every interrupt raised for it since it halted. A line is masked until its
-/// receivers acknowledge it, as at any delivery, and a delivery of it that the
-/// CPU accepted and never served is ended at the line's controller
+/// have: called by a CPU that starts after a stop (`cpu_stop`) or a sleep, whose
+/// controller lost every interrupt raised for it since it halted. A line is masked
+/// until its receivers acknowledge it, as at any delivery, and a delivery of it that
+/// the CPU accepted and never served is ended at the line's controller
 /// ([`LostDelivery`]), which would otherwise forward nothing more of the line.
 /// A receiver can be signalled with nothing raised, which the interrupt contract
 /// allows (docs/device-management.md § Interrupt Delivery).

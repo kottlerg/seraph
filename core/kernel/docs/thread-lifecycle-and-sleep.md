@@ -372,15 +372,16 @@ commit under a registry list lock.
     prior EndpointObject, if any; if its refcount reaches 0, push the orphaned
     endpoint header onto the dealloc cascade stack (`CascadeStack`, step 18's
     mechanism) rather than tearing it down there.
-    Then take the death_observers chain and,
-    for each node, return it to its queue's pool under that queue's lock and
-    release the EventQueue reference it held (`release_observer_batch`, one batch
-    a step of the teardown, between `stop_thread` and `free_thread`),
-    queueing a queue whose count reaches 0 on the dealloc cascade, which holds
-    any number of them. The TCB is
-    read without its lock: tcb is off every CPU (steps 8-9), so its death walk
-    is over or never runs, and its refcount is 0, so no binder can pin it to
-    link a node. Then swap tcb.fault_redirect to null and
+    Then, for each node of the death_observers chain, return it to its queue's
+    pool under that queue's lock and release the EventQueue reference it held
+    (`release_observer_batch`, one batch a step of the teardown, between
+    `stop_thread` and `free_thread`), queueing a queue whose count reaches 0 on
+    the dealloc cascade, which holds any number of them. Between two batches the
+    rest of the chain is on the thread again (`release_thread_observers`), so a
+    teardown that is left there and begun again at step 1, which finds the
+    thread Exited, goes on with it. The TCB is read without its lock: tcb is off
+    every CPU (steps 8-9), so its death walk is over or never runs, and its
+    refcount is 0, so no binder can pin it to link a node. Then swap tcb.fault_redirect to null and
     release the endpoint it held, if any, as a binding's is released: a
     FAULT_REPLY_REDIRECT reply stores it before it settles its wake, so only
     after step 10 is it final.

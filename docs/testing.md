@@ -517,6 +517,7 @@ rootfs/system/config/svcmgr/
 │   ├── timed.svc             # timed publishing timed.test; co-staged with svctest
 │   ├── acpid.svc             # acpid publishing acpid.deny, acpid.power.test; co-staged
 │   ├── debug-echo.svc        # debug-port fixture; staged by `debug-port` case
+│   ├── device-sleep.svc      # svctest's `device-sleep` role; staged by `tpm` case
 │   ├── hotplug-check.svc     # hotplug fixture; staged by `hotplug` case
 │   ├── hotplug-check-disk.svc # hotplug fixture's disk mode; staged by `hotplug` case
 │   ├── pstore-writer.svc     # pstore-writer fixture; staged by `pstore-logd` case
@@ -652,11 +653,13 @@ for the x86_64 debug `ktest` cell's boot of its idle-wait selection
 CI's ktest boots, the `ktest` cells' own boot and the burn-in's ktest boots, run at the fixed 4
 CPUs on the fixed device set ([Coverage tiers](#coverage-tiers)), where no test's skip condition
 holds: every CPU minimum in ktest is 4 or less, and the launch hands ktest every device and
-capability a test gates on. Each carries `--fail-also ' SKIP '`, so a test that logs its SKIP line
-([core/ktest/README.md](../core/ktest/README.md)) fails the boot, as does a test whose CPU minimum
-is above 4. The `bench` cell's boots carry no such check: its one-CPU boots skip what needs more
-CPUs, a functional ktest boot runs every benchmark at 4 CPUs, and `bench-check` judges the cell's
-counts ([Benchmarks](#benchmarks-bench-cell)). A local boot at fewer CPUs keeps its skips.
+capability a test gates on. They pass `--suspend`, since a machine offers a sleep only when launched
+so, and `integration::system_sleep_wakes` sleeps. Each carries `--fail-also ' SKIP '`, so a test
+that logs its SKIP line ([core/ktest/README.md](../core/ktest/README.md)) fails the boot, as does a
+test whose CPU minimum is above 4. The `bench` cell's boots carry no such check: its one-CPU boots
+skip what needs more CPUs, a functional ktest boot runs every benchmark at 4 CPUs, and
+`bench-check` judges the cell's counts ([Benchmarks](#benchmarks-bench-cell)). A local boot at
+fewer CPUs keeps its skips.
 
 ### Interactive input (`terminal` case)
 
@@ -1198,11 +1201,18 @@ dies on a fault ([services/crashd/README.md](../services/crashd/README.md)). No 
 system log from inside the guest, so `cargo xtask run --runs N --crash-reports reports|none` checks
 the blocks in each boot's serial log, with the parser of the format crashd emits
 ([services/crashd/docs/block-format.md](../services/crashd/docs/block-format.md)): every block must
-be complete and hold the fields its kind, thread, and status require. That includes a block crashd
-logs across logd's restart, svctest's `logd_reserve` phase faulting a fixture's worker right after
-logd: crashd logs nothing after a decline until procmgr has torn the declined process down, so no
-line of it reaches a dying logd ([crashd Operation § Per
-Fault](../services/crashd/docs/operation.md#per-fault)).
+be complete and hold the fields its kind, thread, and status require. That includes a block whose
+logd died with it: crashd logs nothing after a decline until procmgr has torn the declined process
+down, so no line of it reaches a dying logd ([crashd Operation § Per
+Fault](../services/crashd/docs/operation.md#per-fault)), and sends a block again whole when the logd
+instance that took it has ended ([crashd Block Format §
+Delivery](../services/crashd/docs/block-format.md#delivery)), which svctest's `logd_reserve`,
+`logd_restart` and `logd_crash_block` phases make happen. Copies of a block read as one. A line
+inside a stall span of the kernel's log reader, where the kernel's own output can tear it, is read
+when it still ends in a marker or value, and its value is held against nothing. Otherwise it counts
+as torn, and a block may lack as many lines as are torn in such spans between its markers ([crashd
+Block Format § Delivery](../services/crashd/docs/block-format.md#delivery) says which lines count).
+A line that is absent beyond those, or torn elsewhere, fails the check.
 - `--crash-reports reports` reads an svctest boot of a set that stages crashd, whose `crashd_faults`
   phase runs the `crashme` fixture
   ([services/fixtures/crashme/README.md](../services/fixtures/crashme/README.md)): the log must also
@@ -2132,16 +2142,21 @@ of the local and release host runs (Coverage tiers below).
 
 ### TPM (`tpm` case)
 
-The TPM 2.0 driver ([services/drivers/docs/tpm.md](../services/drivers/docs/tpm.md)) binds only
-on a machine whose firmware reports a TPM, and the reference boot set has none: the CI runners
-have no TPM emulator, and a TPM in every boot would make `swtpm` a requirement of every launch.
-`cargo xtask test tpm` (x86_64; QEMU's TPM devices sit in the PC Client TPM range, which the
-riscv64 `virt` machine does not decode) boots the default boot set twice, each time with a TPM 2.0
-backed by an `swtpm` emulator the command starts on a fresh state directory:
+The TPM 2.0 driver ([services/drivers/docs/tpm.md](../services/drivers/docs/tpm.md)) binds only on a
+machine whose firmware reports a TPM, and the reference boot set has none: the CI runners have no
+TPM emulator, and a TPM in every boot would make `swtpm` a requirement of every launch.
+`cargo xtask test tpm` (x86_64; QEMU's TPM devices sit in the PC Client TPM range, which the riscv64
+`virt` machine does not decode) boots the default boot set twice, each time with a TPM 2.0 backed by
+an `swtpm` emulator the command starts on a fresh state directory, with the `device-sleep` recipe
+staged. Its fixture, a role of svctest, waits for the `hwrng` driver, takes the device phase of a
+system sleep to its last step before the sleep, and aborts it
+([power-management.md](power-management.md#devices) § Devices):
 
 1. Boot with QEMU's `tpm-tis` device, the FIFO interface, and wait for the TPM driver's
    `FIFO interface found` line, its `first READ answered` line, and entropyd's
-   `entropy contribution accepted:` line naming `hwrng ordinal 0`.
+   `entropy contribution accepted:` line naming `hwrng ordinal 0`, the TPM driver's `resumed` line,
+   which it logs only when the TPM took `TPM2_Shutdown(STATE)` before, and the fixture's
+   `hwrng read=16` line, a read the TPM answered after the abort.
 2. Boot again with `tpm-crb`, the CRB interface, and wait for the same lines with
    `CRB interface found` in place of the first.
 
@@ -2327,7 +2342,7 @@ registry runs it on (its `md-test-cells` rule).
 |---|---|---|---|---|---|
 | `svctest` | Canonical | x86_64, riscv64; debug, release | the main set with the test devices (`--test-devices`); svctest staged with its fixtures (`crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `initflood`, `memhog`, `reserve-creator`, `stopsrc`), crashd's test recipe, oomd's test recipe and logdisk's test recipe; in release, QEMU std VGA with no window (`--display framebuffer`), failing on `framebuffer case skipped` | none | the services harness: the main set's drivers and the test devices, in release the framebuffer driver and the framebuffer cases of svctest's drivers and `logd_sinks` phases (Framebuffer cell below), in debug the boot with no display, DMA confinement and MSI delivery, the filesystem, the restart, out-of-memory, and stop-source paths its fixtures drive, the crash reports of its boot ([Crash reports](#crash-reports)), and the console's whole lines ([Console whole lines](#console-whole-lines)) |
 | `usertest` | Canonical | x86_64, riscv64; debug, release | the main set; usertest staged; vfsd at debug (`mkdisk --log-levels`) | `terminal`, `pstore-logd`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `vmgenid` (x86_64), `storage-roles`, `blk-stall`, `launch-stall`, `shutdown` | the programs surface, a boot with no crash report ([Crash reports](#crash-reports)), the delivery of log levels ([Log levels](#log-levels-usertest-cell)), and what each case covers (Gating) |
-| `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob; on riscv64 debug with `--idle-wait on`, and on x86_64 debug a second boot of the same image under KVM and a third, of a focused ktest with `--idle-wait on` | `kaslr`, `pstore`, `varstore`, `zicfiss` (riscv64) | the kernel tests, on riscv64 on the kernel's shadow stacks and, in the case, a changed return address and the kernel without them ([Zicfiss shadow stacks](#zicfiss-shadow-stacks-zicfiss-case)), the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, the persistent-store region across a warm reset ([Persistent store](#persistent-store-pstore-case)), the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)), and on x86_64 debug the kernel on the runner's own CPU ([KVM boot](#kvm-boot-ktest-cell)) |
+| `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob, with `--suspend`; on riscv64 debug with `--idle-wait on`; and on x86_64 debug a second boot of the same image under KVM and a third, of a focused ktest with `--idle-wait on` | `kaslr`, `pstore`, `varstore`, `zicfiss` (riscv64) | the kernel tests, on riscv64 on the kernel's shadow stacks and, in the case, a changed return address and the kernel without them ([Zicfiss shadow stacks](#zicfiss-shadow-stacks-zicfiss-case)), the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, the persistent-store region across a warm reset ([Persistent store](#persistent-store-pstore-case)), the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)), and on x86_64 debug the kernel on the runner's own CPU ([KVM boot](#kvm-boot-ktest-cell)) |
 | `bench` | Canonical | x86_64, riscv64; release | the bench-only ktest bundle, then the init image with ubench staged and a framebuffer, each under icount (`--icount`), at 1 CPU (three runs) and 4 CPUs (one) | none | each kernel and userspace benchmark's instruction count against its baseline ([Benchmarks](#benchmarks-bench-cell)), and ktest's Tier I counts, judged at 1 CPU ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--srcicountrs)) |
 | boundary | Local and release host runs | x86_64, riscv64; debug, and release at release runs | the ktest bundle at 16 and at 128 CPUs | none | the CPU-count surface in the crates the ktest bundle builds (Boundary surface below) |
 | userspace-boundary | Local and release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, with the test devices, usertest staged as Gating stages it, or the launch of the cell that runs the changed code, each at riscv64 16 harts and at x86_64 16 and 128 vCPUs on the architectures its cell boots (the TPM cell's on x86_64 alone) | none | the CPU-count surface in the code the userspace images run (Userspace boundary boots below) |
@@ -2498,8 +2513,9 @@ surface is these files as a whole:
 - `core/kernel/src/percpu.rs` (per-CPU data and its slabs);
 - `core/kernel/src/arch/x86_64/ap_trampoline.rs` and `core/kernel/src/arch/riscv64/ap_trampoline.rs`
   (AP and hart bringup);
-- `core/kernel/src/ap_start.rs`, `core/kernel/src/cpu_stop.rs` and `core/kernel/src/cpu_online.rs`
-  (the start of an AP, its stop and restart, and the set of CPUs that are online);
+- `core/kernel/src/ap_start.rs`, `core/kernel/src/cpu_stop.rs`, `core/kernel/src/cpu_online.rs` and
+  `core/kernel/src/system_sleep.rs` (the start of an AP, its stop and restart, the set of CPUs that
+  are online, and the sleep's stop and restart of the other CPUs);
 - `core/kernel/src/mm/tlb_shootdown.rs` (the TLB-shootdown broadcast);
 - `core/kernel/src/mm/tag_allocator.rs` (the per-CPU address-space tags, whose count it fits to
   the CPU count);
@@ -2611,8 +2627,8 @@ element or allocation is off the surface.
 B=$(git merge-base <head> origin/master)
 git diff --stat "$B" <head> -- core/kernel/src/cpu_mask.rs core/kernel/src/percpu.rs \
     core/kernel/src/ap_start.rs core/kernel/src/cpu_stop.rs core/kernel/src/cpu_online.rs \
-    core/kernel/src/mm/tlb_shootdown.rs core/kernel/src/mm/tag_allocator.rs \
-    'core/kernel/src/arch/*/ap_trampoline.rs'
+    core/kernel/src/system_sleep.rs core/kernel/src/mm/tlb_shootdown.rs \
+    core/kernel/src/mm/tag_allocator.rs 'core/kernel/src/arch/*/ap_trampoline.rs'
 S='MAX_CPUS|AtomicCpuMask|MaskSource|mask_words|set_boot_cpu_count|alloc_zeroed_slab|slab_pages'
 S="$S|init_storage|init_per_cpu_storage"
 S="$S|PerCpuSlab|alloc_per_cpu_slab"
@@ -2653,14 +2669,14 @@ report below (`--save-logs`).
 
 ```sh
 # Boundary CPU counts, riscv64 (TCG on the 16-core reference host: the 16-hart
-# run, at 1x, takes ~61 s; the 128-hart run ~334 s at 8x hart
+# run, at 1x, takes ~114 s; the 128-hart run ~632 s at 8x hart
 # oversubscription; each budget is for HANG classification, see below):
 T=target/xtask/ktest-timing
 cargo xtask build --arch riscv64
 cargo xtask mkdisk --harness ktest --arch riscv64
-cargo xtask run --arch riscv64 --cpus 16 --runs 1 --timeout 240 \
+cargo xtask run --arch riscv64 --cpus 16 --suspend --runs 1 --timeout 360 \
     --save-logs $T
-cargo xtask run --arch riscv64 --cpus 128 --runs 1 --timeout 1020 \
+cargo xtask run --arch riscv64 --cpus 128 --suspend --runs 1 --timeout 1920 \
     --save-logs $T
 
 # Release-profile boundary boots, riscv64 (release host runs only, once each;
@@ -2670,26 +2686,26 @@ cargo xtask run --arch riscv64 --cpus 128 --runs 1 --timeout 1020 \
 # follows a debug-profile build, never the release boots above it):
 cargo xtask build --arch riscv64 --release
 cargo xtask mkdisk --harness ktest --arch riscv64
-cargo xtask run --arch riscv64 --cpus 16 --runs 1 --timeout 240
-cargo xtask run --arch riscv64 --cpus 128 --runs 1 --timeout 1020
+cargo xtask run --arch riscv64 --cpus 16 --suspend --runs 1 --timeout 360
+cargo xtask run --arch riscv64 --cpus 128 --suspend --runs 1 --timeout 1920
 
 # Boundary CPU counts, x86_64 (KVM on the 16-core reference host: the 16-vCPU
-# run, at 1x, takes ~51 s; the 128-vCPU run, at 8x vCPU oversubscription,
-# ~65 s, since idle vCPUs halt; each budget is for HANG classification, see
+# run, at 1x, takes ~79 s; the 128-vCPU run, at 8x vCPU oversubscription,
+# ~116 s, since idle vCPUs halt; each budget is for HANG classification, see
 # below):
 cargo xtask clean
 cargo xtask build
 cargo xtask mkdisk --harness ktest
-cargo xtask run --arch x86_64 --cpus 16 --runs 1 --timeout 180 \
+cargo xtask run --arch x86_64 --cpus 16 --suspend --runs 1 --timeout 240 \
     --save-logs $T
-cargo xtask run --arch x86_64 --cpus 128 --runs 1 --timeout 600 \
+cargo xtask run --arch x86_64 --cpus 128 --suspend --runs 1 --timeout 600 \
     --save-logs $T
 
 # Release-profile boundary boots, x86_64 (release host runs only, as above):
 cargo xtask build --release
 cargo xtask mkdisk --harness ktest
-cargo xtask run --arch x86_64 --cpus 16 --runs 1 --timeout 180
-cargo xtask run --arch x86_64 --cpus 128 --runs 1 --timeout 600
+cargo xtask run --arch x86_64 --cpus 16 --suspend --runs 1 --timeout 240
+cargo xtask run --arch x86_64 --cpus 128 --suspend --runs 1 --timeout 600
 
 # Timing report (report only; see below):
 B=xtask/baselines/ktest-timing
@@ -2876,7 +2892,7 @@ the cells of every surface a non-inert line of its own diff is on.
 | Surface | Files, directories, and items | Cells it owes |
 |---|---|---|
 | Shared: devmgr, the VirtIO core, the IRQ delivery path, and the devmgr protocol | `services/devmgr/` and the firmware-table formats it decodes with (`shared/firmware-tables/`), `services/drivers/virtio/core/`, `services/drivers/power/`, `core/kernel/src/irq.rs`, `core/kernel/src/arch/x86_64/ioapic.rs`, `core/kernel/src/arch/riscv64/aia.rs`, `core/kernel/src/arch/riscv64/aia_encoding.rs`, `core/kernel/src/arch/x86_64/msi.rs`, and `core/kernel/src/arch/x86_64/remap.rs`; the IRQ syscalls (`sys_irq_register`, `sys_irq_ack`, `sys_irq_msg_alloc`, `sys_irq_route`, and `sys_irq_remap`) and the kernel's Interrupt object (`InterruptObject`); the device-interrupt routing and entry (`route_device_irq`, `unroute_device_irq`, `irq_line_count`, `dispatch_device_irq`, the message-signaled targets' slots (`alloc_message_target`, `free_message_target`, and the slot entry a delivery reads, `slot_entry`), and, on x86_64, `irq_dispatch`, `common_irq_trampoline`, `device_irq_stubs`, `ioapics_into`, `select_ioapics`, and the allocation of the per-CPU device-vector rows the routes and targets take (`init_vector_storage`)); the interrupt-remapping switch and the entries it needs (`set_remap`, `remap_entry`, and `remap_handles`); the interrupt controller's acknowledge, mask, and unmask (by definition alone: `acknowledge`, `mask`, and `unmask` in `core/kernel/src/arch/*/interrupts.rs`); the riscv64 external-interrupt dispatch and claim (`dispatch_external`), the allocation of the IMSIC identity rows the routes and targets take (`init_eid_storage`), and the interrupt id range `SYS_IRQ_REGISTER` admits (`MIN_IRQ_ID` and `MAX_IRQ_ID`); and the devmgr protocol modules, as files (`shared/ipc/src/devmgr_labels.rs`, `shared/ipc/src/devmgr_errors.rs`, `shared/ipc/src/devmgr_dma_labels.rs`, `shared/ipc/src/devmgr_dma_errors.rs`, `shared/ipc/src/driver_power_labels.rs`, and `shared/ipc/src/device_info_kind.rs`); and the launchers' IOMMU attachment and the irqchip it decides (`Iommu`, `virtio_property`, `RISCV_IOMMU_DEVICE`, `X86_IOMMU_DEVICE`, `X86_IOMMU_DEVICE_DMA_ONLY`, `InterruptRemapping`, `X86Irqchip`, `X86_MACHINE_SPLIT_IRQCHIP`, and `X86_MACHINE_KVM_IRQCHIP`) | every device cell |
-| Storage-wide: vfsd, the storage protocol, and xtask's disk tooling | `services/vfsd/` (its GPT crate, `services/vfsd/gpt/`, included), the storage statement's crate `shared/storage-statement/`, `xtask/src/disk.rs`, its GPT writer `xtask/src/gpt.rs`, its FAT writer `xtask/src/fat.rs`, and `xtask/src/commands/mkdisk.rs`; the protocol modules between vfsd, the filesystem drivers, and the block drivers, as files (`shared/ipc/src/vfsd_labels.rs`, `shared/ipc/src/vfsd_errors.rs`, `shared/ipc/src/fs_labels.rs`, `shared/ipc/src/fs_errors.rs`, `shared/ipc/src/blk_labels.rs`, and `shared/ipc/src/blk_errors.rs`); and the launchers' disk devices and options (`blk_device`, `drive_arg`, `disk_cache`, `DISK_CACHE_NO_FLUSH`, `check_block_size`, `SecondDisk`, `disk_block_size`, `second_disk` and the `second_disk_*` options, `second_src`, `second_dst`, `second_line`, `DiskLine`, `SecondSlot`, `FIRST_DISK_SLOT`, `SECOND_DISK_SLOT`, `SHARED_LINE_FIRST_DISK_SLOT`, `MOVED_DISK_SLOT`, `first_disk_slot`, `SECOND_DISK_LOCATION`, `BlockSize`, and `split_data`) | every storage cell |
+| Storage-wide: vfsd, the storage protocol, and xtask's disk tooling | `services/vfsd/` (its GPT crate, `services/vfsd/gpt/`, included), the storage statement's crate `shared/storage-statement/`, `xtask/src/disk.rs`, its GPT writer `xtask/src/gpt.rs`, its FAT writer `xtask/src/fat.rs`, and `xtask/src/commands/mkdisk.rs`; the protocol modules between vfsd, the filesystem drivers, and the block drivers, as files (`shared/ipc/src/vfsd_labels.rs`, `shared/ipc/src/vfsd_errors.rs`, `shared/ipc/src/fs_labels.rs`, `shared/ipc/src/fs_errors.rs`, `shared/ipc/src/blk_labels.rs`, `shared/ipc/src/blk_errors.rs`, and `shared/ipc/src/blk_region.rs`); and the launchers' disk devices and options (`blk_device`, `drive_arg`, `disk_cache`, `DISK_CACHE_NO_FLUSH`, `check_block_size`, `SecondDisk`, `disk_block_size`, `second_disk` and the `second_disk_*` options, `second_src`, `second_dst`, `second_line`, `DiskLine`, `SecondSlot`, `FIRST_DISK_SLOT`, `SECOND_DISK_SLOT`, `SHARED_LINE_FIRST_DISK_SLOT`, `MOVED_DISK_SLOT`, `first_disk_slot`, `SECOND_DISK_LOCATION`, `BlockSize`, and `split_data`) | every storage cell |
 | virtio-blk | `services/drivers/virtio/blk/` | every storage cell, and no-iommu |
 | fatfs | `services/fs/fat/` and `services/fs/session/` | 4kn |
 | virtio-input | `services/drivers/virtio/input/` | no-iommu |
@@ -2886,7 +2902,7 @@ the cells of every surface a non-inert line of its own diff is on.
 | PCI Express hotplug | the fixture and the host test that drive it (`services/fixtures/hotplug-check/` and `xtask/src/commands/test/hotplug.rs`), and the launchers' hotplug ports (`hotplug_port_args`, `HOTPLUG_PORT_DEVICE`, `HOTPLUG_PORT_ID`, `HOTPLUG_DISK_PORT_DEVICE`, `HOTPLUG_DISK_PORT_ID`, `X86_NATIVE_HOTPLUG_GLOBAL`, `HotplugControl`, `HotplugPort`, `PortDisk`, `PORT_DISK_ID`, `PORT_DISK_NODE`, `PORT_DISK_LOCATION`, `port_disk_properties`, `port_disk_block_size`, `boot_disk_behind_port`, and `EDU_DMA_MASK`) and QMP's `blockdev-add`, `device_add` and `device_del` (`blockdev_add_raw`, `blockdev_add_raw_message`, `device_add`, `device_add_message`, `Property`, `device_del`, `device_del_message`, `device_del_request`, and `device_deleted`); and acpid's side of the firmware's ACPI PCI hotplug, which only the hotplug cell's firmware boot drives: its hotplug module (`services/acpid/src/hotplug.rs`), whose `HotplugSlots`, `HotplugJob`, and `HotplugNote` the server and the host hold, and the slots start-up hands to the evaluation thread (`hotplug_slots`); the hotplug thread and the evaluation thread's handling of a hotplug `Notify` and of a hotplug job's end (`HotplugServer`, `start_hotplug`, `route_hotplug_notes`, `ask_hotplug`, `end_hotplug_job`, `run_hotplug_methods`, and `Work::Hotplug`); the host's keeping of a hotplug `Notify` (`take_hotplug_notes`, and by definition alone: `notify` in `services/acpid/src/platform.rs`); and the `ACPI_HOTPLUG` call (`acpi_hotplug`) | hotplug |
 | framebuffer, and the GOP framebuffer's path to it | `services/drivers/framebuffer/`, `core/boot/src/framebuffer.rs`, and `core/kernel/src/framebuffer.rs`, and the glyph chain every framebuffer renderer resolves through, `shared/text/` and `shared/font/`; the bootloader's GOP query and boot console (`query_gop` and `init_framebuffer`), the boot-protocol and init-protocol framebuffer records (`FramebufferInfo` and `InitFramebufferInfo`), and the kernel's console rebase and direct-map placement of the framebuffer (`rebase_framebuffer` and `framebuffer_above`), whose present-framebuffer paths only a boot with a GOP takes; and the launchers' display attachment (`QemuDisplay` and `display_args`) | framebuffer |
 | serial, the RTC drivers, the IOMMU drivers, and the other test-only drivers | `services/drivers/serial/`, `services/drivers/cmos/`, `services/drivers/goldfish-rtc/`, `services/drivers/iommu/`, and `services/drivers/test-fault/` | none: the canonical cells boot their devices (Driver coverage above), and the no-iommu cell runs no IOMMU driver |
-| TPM 2.0, and the bootloader's seed of its registers | `services/drivers/tpm/`, its class protocol crate (`shared/hwrng-protocol/`), which the virtio-rng row lists too, the host test that drives it (`xtask/src/commands/test/tpm.rs`), and the launchers' TPM attachment (`Tpm`, `TpmInterface`, and `tpm_args`); and the bootloader's `TPM2` table seed, which only a boot with a TPM takes (`tpm2_register_window`, `tpm_register_window`, `TPM2_OFF_CONTROL_AREA`, `TPM2_OFF_START_METHOD`, `TPM2_MIN_LEN`, `TPM2_START_FIFO`, and `TPM2_START_CRB`) | tpm |
+| TPM 2.0, and the bootloader's seed of its registers | `services/drivers/tpm/`, its class protocol crate (`shared/hwrng-protocol/`), which the virtio-rng row lists too, the host test that drives it and the recipe of its fixture (`xtask/src/commands/test/tpm.rs` and `rootfs/system/config/svcmgr/tests/device-sleep.svc`), and the launchers' TPM attachment (`Tpm`, `TpmInterface`, and `tpm_args`); and the bootloader's `TPM2` table seed, which only a boot with a TPM takes (`tpm2_register_window`, `tpm_register_window`, `TPM2_OFF_CONTROL_AREA`, `TPM2_OFF_START_METHOD`, `TPM2_MIN_LEN`, `TPM2_START_FIFO`, and `TPM2_START_CRB`) | tpm |
 | The boot-entropy path of `virtio-rng-pci` | the bootloader's draw (`step5c_fetch_boot_entropy`, `BootEntropy`, and `take_rng_seed`) | none: the canonical cells boot it (Driver coverage above) |
 | The CPU's CET shadow stacks, the kernel's x86_64 shadow-stack path | `core/kernel/src/arch/x86_64/shadow_stack.rs`, the host test that drives it and its gdbstub client (`xtask/src/commands/test/cet.rs` and `xtask/src/qemu_gdb.rs`), and the launchers' pin of the guest CPU's `cet-ss` property (`X86ShadowStack`); every use of the module (`shadow_stack`) and of the Thread slot's shadow-stack page (`shadow_page`, `shadow_offset`, and `set_shadow_stack_pages`); the per-CPU and boot shadow-stack pages (`shadow_on_boot_cpu`, `make_shadow_pages`, `idle_shadow_pages`, `cpu_shadow_pages`, and `idle_saved_state`); the direct-map encoding and its retry (`mm::stack_guard`'s `shadow_entry`, `new_shadow_stack_page`, and `kernel_write_fault_is_spurious`); the code that runs on the supervisor shadow stack at every entry from user mode, or decides whether shadow stacks are on (`seraph_enter_from_user`, `__x86_indirect_thunk_r11`, `rewrites_returns`, and `RETURN_REWRITING`); and the paths shadow stacks check or switch (by definition alone: the x86_64 `switch`, `syscall_entry`, and `page_fault_handler`, and `mm::stack_guard`'s `hole` and `close`) | cet |
 | The hart's Zicfiss shadow stacks, the kernel's riscv64 shadow-stack path | `core/kernel/src/arch/riscv64/shadow_stack.rs`, the host test that drives it (`xtask/src/commands/test/zicfiss.rs`), and the launchers' `zicfiss` property (`RiscvZicfiss`) | none: the canonical riscv64 cells boot it, the `zicfiss` case among them |
@@ -2930,10 +2946,11 @@ git diff --stat "$B" <head> -- services/devmgr/ shared/firmware-tables/ \
     core/kernel/src/arch/x86_64/shadow_stack.rs xtask/src/commands/test/cet.rs \
     xtask/src/qemu_gdb.rs shared/ipc/src/devmgr_labels.rs shared/ipc/src/devmgr_errors.rs \
     shared/ipc/src/devmgr_dma_labels.rs shared/ipc/src/devmgr_dma_errors.rs \
+    shared/ipc/src/blk_region.rs \
     shared/ipc/src/device_info_kind.rs shared/ipc/src/vfsd_labels.rs shared/ipc/src/vfsd_errors.rs \
     shared/ipc/src/fs_labels.rs shared/ipc/src/fs_errors.rs shared/ipc/src/blk_labels.rs \
     shared/ipc/src/blk_errors.rs shared/ipc/src/test_dma_labels.rs services/drivers/tpm/ \
-    xtask/src/commands/test/tpm.rs
+    xtask/src/commands/test/tpm.rs rootfs/system/config/svcmgr/tests/device-sleep.svc
 D='sys_irq_(register|ack|msg_alloc|route|remap)|(un)?route_device_irq|irq_line_count'
 D="$D|dispatch_device_irq|set_remap|remap_entry|remap_handles"
 D="$D|irq_dispatch|common_irq_trampoline|device_irq_stubs|ioapics_into|select_ioapics"

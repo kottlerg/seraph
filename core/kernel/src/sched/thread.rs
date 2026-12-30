@@ -132,6 +132,17 @@ impl DeathObserverChain
     {
         core::mem::replace(&mut self.head, core::ptr::null_mut())
     }
+
+    /// Put back `rest`, what is left of the chain that [`Self::take`] returned
+    /// last; the owner's teardown has released the nodes before it.
+    pub fn put_back(&mut self, rest: *mut DeathObserver)
+    {
+        debug_assert!(
+            self.head.is_null(),
+            "put_back: an observer was bound to a dying owner"
+        );
+        self.head = rest;
+    }
 }
 
 /// Call `f` on each node of the chain starting at `first`, reading each
@@ -994,9 +1005,10 @@ pub struct ThreadControlBlock
     pub fault_redirect: core::sync::atomic::AtomicPtr<crate::cap::object::EndpointObject>,
 
     /// The delete (`SYS_CAP_DELETE`) this thread left between two steps of a
-    /// `CSpace`'s or an address space's teardown, and goes on with when the call
-    /// is made again. `dealloc_object(Thread)` cuts it from the teardown
-    /// (`cap::hosted::List::forget`).
+    /// teardown, and goes on with when the call is made again. It holds what is
+    /// left of the teardown, but for that of a `CSpace` or an address space, which
+    /// lies in the dying object. `dealloc_object(Thread)` cuts it from the teardown
+    /// and gives the reaper what it holds (`cap::hosted::List::forget`).
     pub owed_delete: crate::cap::hosted::OwedDelete,
 
     /// True while this thread is delivering / blocked on a fault. Written only

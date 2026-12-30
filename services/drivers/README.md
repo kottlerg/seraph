@@ -14,7 +14,7 @@ services/drivers/
 │   ├── Cargo.toml
 │   ├── README.md
 │   └── src/
-│       ├── lib.rs                  # CMOS register snapshot (host-tested)
+│       ├── lib.rs                  # CMOS register snapshot and alarm (host-tested)
 │       └── main.rs
 ├── framebuffer/                    # Linear-framebuffer text driver (binary + lib)
 │   ├── Cargo.toml
@@ -25,10 +25,11 @@ services/drivers/
 │       ├── main.rs
 │       ├── render.rs               # 9×20 bitmap glyph blit + cursor + scroll
 │       └── arch/                   # Per-arch MMIO mapping (x86_64 / riscv64)
-├── goldfish-rtc/                   # RISC-V Goldfish RTC driver (binary)
+├── goldfish-rtc/                   # RISC-V Goldfish RTC driver (binary + lib)
 │   ├── Cargo.toml
 │   ├── README.md
 │   └── src/
+│       ├── lib.rs                  # Clock and alarm register sequences (host-tested)
 │       └── main.rs
 ├── iommu/
 │   ├── core/                       # Family-independent IOMMU driver logic (library)
@@ -68,7 +69,7 @@ services/drivers/
 │   ├── Cargo.toml
 │   ├── README.md
 │   └── src/
-│       └── lib.rs                  # Request gate, SUSPEND and RESUME answers (host-tested)
+│       └── lib.rs                  # SUSPEND and RESUME answers, request gate (host-tested)
 ├── serial/                         # Serial (UART) device driver (binary)
 │   ├── Cargo.toml
 │   ├── README.md                   # Serial-driver IPC interface (SERIAL_WRITE_BYTES)
@@ -203,7 +204,7 @@ The full driver lifecycle is specified in
 | Crate | Type | Purpose |
 |---|---|---|
 | [`virtio/core/`](virtio/core/README.md) | Library | Shared VirtIO transport primitives: device initialisation, virtqueue setup, descriptor chain management |
-| [`virtio/blk/`](virtio/blk/README.md) | Binary + library | VirtIO block device driver — serves partition registration (`REGISTER_PARTITION`) and block transfers through the DMA regions clients register (`BLK_REGISTER_REGION`, `BLK_READ_REGION`, `BLK_WRITE_REGION`) |
+| [`virtio/blk/`](virtio/blk/README.md) | Binary + library | VirtIO block device driver — serves partition registration (`REGISTER_PARTITION`) and block transfers through the DMA regions clients register (`BLK_REGISTER_REGION`, `BLK_REGION_STATE`, `BLK_READ_REGION`, `BLK_WRITE_REGION`) |
 | [`virtio/input/`](virtio/input/README.md) | Binary + library | VirtIO input (keyboard) device driver — decodes `EV_KEY` events into keysyms; answers `INPUT_READ_EVENTS` behind devmgr's `QUERY_DEVICE` on the `input` class |
 | [`virtio/console/`](virtio/console/README.md) | Binary + library | VirtIO console device driver — the debug port; serves the serial protocol behind devmgr's `QUERY_DEVICE` on the `debug-port` class |
 | [`virtio/rng/`](virtio/rng/README.md) | Binary + library | VirtIO entropy device driver — serves `hwrng_protocol::READ` behind devmgr's `QUERY_DEVICE` on the `hwrng` class; holds no kernel authority |
@@ -211,12 +212,12 @@ The full driver lifecycle is specified in
 | [`serial/`](serial/README.md) | Binary | Serial (UART) device driver — COM1 (x86-64) / NS16550 (RISC-V); sole driver-mediated serial-byte sink |
 | [`framebuffer/`](framebuffer/README.md) | Binary + library | Linear framebuffer text driver — owns the GOP framebuffer MMIO; sole driver-mediated framebuffer-byte sink |
 | [`cmos/`](cmos/README.md) | Binary + library | x86-64 CMOS / MC146818 RTC driver — bound by devmgr to the record whose `_HID` or a `_CID` is `PNP0B00`, `PNP0B01` or `PNP0B02`; answers `RTC_GET_EPOCH_TIME` behind devmgr's `QUERY_DEVICE` on the `rtc` class |
-| [`goldfish-rtc/`](goldfish-rtc/README.md) | Binary | RISC-V Goldfish RTC driver — bound by devmgr to the `google,goldfish-rtc` platform record; answers `RTC_GET_EPOCH_TIME` behind devmgr's `QUERY_DEVICE` on the `rtc` class |
+| [`goldfish-rtc/`](goldfish-rtc/README.md) | Binary + library | RISC-V Goldfish RTC driver — bound by devmgr to the `google,goldfish-rtc` platform record; answers `RTC_GET_EPOCH_TIME` behind devmgr's `QUERY_DEVICE` on the `rtc` class |
 | [`iommu/core/`](iommu/core/README.md) | Library | Family-independent IOMMU driver logic: what the driver takes from its resource list, the `iommu_labels` service and its per-domain checks, the polled fault queue, and the `Backend` trait |
 | [`iommu/riscv/`](iommu/riscv/README.md) | Binary + library | RISC-V IOMMU driver (riscv64) — devmgr-spawned at boot; programs each IOMMU's queues, device directory, and first-stage tables and confines each DMA-capable device to its own domain |
 | [`iommu/store/`](iommu/store/README.md) | Library | The table-page store both IOMMU drivers build their translation structures in: zeroed pages from memmgr, mapped, with their physical addresses |
 | [`iommu/vtd/`](iommu/vtd/README.md) | Binary + library | VT-d IOMMU driver (x86-64) — devmgr-spawned at boot; programs the remapping units' tables and confines each DMA-capable device to its own domain |
-| [`power/`](power/README.md) | Library | A kept driver's side of a system sleep: the gate that holds its requests back and the answers to devmgr's `SUSPEND` and `RESUME` |
+| [`power/`](power/README.md) | Library | A kept driver's side of a system sleep: the answers to devmgr's `SUSPEND` and `RESUME`, and the gate that holds a simple driver's requests back |
 | [`test-dma/`](test-dma/README.md) | Binary | Test-only driver for QEMU's `edu` device — svctest checks a mapped DMA copy arrives and one to an unmapped IOVA is stopped |
 | [`test-fault/`](test-fault/README.md) | Binary | Test-only fault-injection driver, installed in `/system/tests/drivers/` and bound through `BIND_DRIVERS` — serves and dies on request, never reports ready, or fails its bootstrap, so svctest exercises devmgr's settle bound, orphan teardown, and driver withdrawal |
 

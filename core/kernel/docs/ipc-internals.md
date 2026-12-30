@@ -255,16 +255,19 @@ whether the capability had been sent, so a freed capability that owes nothing co
 bits, and the endpoint is not read. What it owes is paid once `DERIVATION_LOCK` is dropped and
 before the reference is released, which keeps the endpoint to the drain's end: the end of the
 receives by the two parts of the interrupt drain (below), of which a revoke on another CPU waits for
-the first, and then the release of every waiter by `end_receives`, which `release_freed` calls. A
-dying CSpace's release of its slots owes the second alone, for the last capability. An interrupt
-window precedes each drain, so a syscall that runs many masks interrupts for one batch of one drain
-at a time. One free takes the count to zero, and it is the one that releases every waiter:
+the first and the reaper can finish the second, and then the release of every waiter, by the delete
+a batch a step ([capability-internals.md](capability-internals.md#unfinished-deletes) § Unfinished
+Deletes), or by the reaper, to which `release_freed` gives the endpoint (`end_receives`). A dying
+CSpace's release of its slots owes the second alone, for the last capability. An interrupt window
+precedes each drain, so a syscall that runs many masks interrupts for one batch of one drain at a
+time. One free takes the count to zero, and it is the one that has every waiter released:
 
-- when the capability was the `CSpace`'s own, in place (below);
-- when it had been sent, by the reaper: the free ends the receives that came through it, if any, and
-  gives an endpoint that still has a waiter to the reaper with the slot's reference
-  ([capability-internals.md](capability-internals.md) § Reaper). Those waiters are its sender's to
-  choose, and none of them can be served meanwhile, since no receiver is left.
+- a delete of a capability of the `CSpace`'s own releases them itself (below), and gives its CPU up
+  between two batches when a thread is to run there;
+- any other free (a delete of one that had been sent, a revoke, a move) ends the receives that came
+  through it, if any, and gives an endpoint that still has a waiter to the reaper with the slot's
+  reference ([capability-internals.md](capability-internals.md) § Reaper). None of those waiters can
+  be served meanwhile, since no receiver is left.
 
 **Release when no receiver is left.** `release_waiters` releases the waiters of both queues,
 `DRAIN_BATCH_WAITERS` (16) per hold of `ep.lock` (`ipc::drain_in_batches`), with an interrupt window
@@ -309,11 +312,22 @@ endpoint is left, as a receive that begins then fails:
    a receiver from a slot to the queue's tail with the round it finds, and one that did so before
    the cut visited its slot has an older round, since the round rises only after the last visit. The
    cut takes a time that grows with the CPUs and not with the receivers.
-2. The **wake** (`wake_ended`, `RecvQueue::end_cut`) ends the waits of the receivers at the queue's
-   head whose round is older than the one it read when it began, however many the endpoint's holders
-   have waiting. The first receiver of that round or a later one ends it: a receiver that receives
-   again meanwhile joins behind it and is not ended twice, and receivers that keep joining do not
-   prolong it.
+2. The **wake** (`wake_ended`, `RecvQueue::take_ended`) ends the waits of the receivers at the
+   queue's head whose round is older than the one it read when it began, a batch at a time, and
+   tells whether it left one. A batch counts each receiver it looks at, one whose wait is over
+   already too: that one it only takes off, or leaves where it is when the thread is about to do so
+   itself. The first receiver of that round or a later one ends it: a receiver that receives again
+   meanwhile joins behind it and is not ended twice, and receivers that keep joining do not prolong
+   it. Who makes the batches after the first depends on the call, since the endpoint's holders
+   choose how many wait. A delete makes one a step, with that round kept from one to the next. A
+   revoke, a move, a transfer and a call that sends the capability wake one batch, for all the
+   endpoints whose receives they ended in one entry together, and give each endpoint that has more
+   to the reaper (`wake_or_leave`; [capability-internals.md](capability-internals.md#reaper) §
+   Reaper). The reaper begins with the round of the moment it takes the endpoint, so it wakes the
+   receivers of every cut made before the hand-over. The rounds are compared modulo 2^32, so a
+   queued receiver may not trail by half of that however long the reaper is kept from running: once
+   the first in the queue trails by 65,536 (`FAR_ROUNDS`), each cut looks at one receiver even when
+   the batch is used up.
 
 Between the two the ended receivers are the front of the queue. A call that comes then takes the
 newest queued receiver whose wait is live, unless that one's receive has ended too, so it walks past
@@ -1463,12 +1477,12 @@ specified in [scheduling-internals.md § Wake Protocol
 Invariants](scheduling-internals.md#wake-protocol-invariants). The wake-one primitives invoke
 `enqueue_and_wake` after releasing their source IPC lock; `waitset_notify` and `waitset_add`'s
 ready-at-add wake release `ws.lock` but wake while the notifying or registering source's lock is
-still held. The multi-waiter drains — the endpoint drains (`release_waiters` and
-`interrupt_receives`) and the Notification, EventQueue, and WaitSet destroy wakes
-(`interrupt_waiters_batch`) — hold the source lock for one batch of `DRAIN_BATCH_WAITERS` (16)
-waiters at a time, and the CPU takes its pending interrupts between batches: in an interrupt window
-within an endpoint drain, and between two steps of a teardown. All are per rule 5
-of [scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy).
+still held. The multi-waiter drains — the endpoint drains (`release_waiters` and `wake_ended`) and
+the Notification, EventQueue, and WaitSet destroy wakes (`interrupt_waiters_batch`) — hold the
+source lock for one batch of `DRAIN_BATCH_WAITERS` (16) waiters at a time, and the CPU takes its
+pending interrupts between batches: in an interrupt window within an endpoint drain, and between two
+steps of a teardown. All are per rule 5 of [scheduling-internals.md § Lock
+Hierarchy](scheduling-internals.md#lock-hierarchy).
 
 ### Lock-Free Notification Fast Path
 

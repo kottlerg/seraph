@@ -53,11 +53,12 @@
 /// Layout: [u32 little-endian: `AP_PAGE+0x90`, u16 little-endian: 0x0008].
 pub const TRAMP_PATCH_RM_FAR_JMP: usize = 0x20;
 
-/// Offset of the `u32` CR4 paging bits the PM32 code ORs into CR4 before it
-/// enables paging: `CR4.PAE`, plus `CR4.LA57` when the BSP runs 5-level
-/// paging, so the AP walks the kernel root at the BSP's depth. `CR4.LA57`
-/// can change only outside IA-32e mode, so the AP sets it here, with paging
-/// off.
+/// Offset of the `u32` the PM32 code loads into CR4 before it enables paging:
+/// `CR4.PAE`, plus `CR4.LA57` when the BSP runs 5-level paging, so the AP walks
+/// the kernel root at the BSP's depth. `CR4.LA57` can change only outside IA-32e
+/// mode, so the AP sets it here, with paging off. The rest of CR4 starts at zero,
+/// as an INIT leaves it: at a wake from a sleep the firmware left its own bits
+/// there, its paging depth among them.
 pub const TRAMP_PATCH_CR4: usize = 0x28;
 
 /// Offset of the GDTR descriptor within the trampoline page.
@@ -125,8 +126,8 @@ const CR4_LA57: u32 = boot_protocol::x86_paging::CR4_LA57 as u32;
 const AP_IST_PAIR_SIZE: usize = 2 * super::interrupts::IST_STACK_SIZE;
 
 /// Per-AP IST stacks. Slot `cpu_idx` holds the pair (IST1 + IST2) for
-/// the AP with that id; slot 0 is unused (BSP has its own
-/// [`crate::arch::x86_64::interrupts`] `BSP_IST_STACKS` static).
+/// the AP with that id; slot 0 is unused (the boot CPU keeps its
+/// own stacks, `interrupts::boot_ist_tops`).
 ///
 /// Allocated at boot from the buddy by [`init_ap_ist_storage`], sized to
 /// `boot_cpu_count` rather than `MAX_CPUS` so small hosts pay only for the
@@ -226,8 +227,8 @@ const TRAMPOLINE_TEMPLATE: [u8; 0x12B] = {
     // 81 E3 00 F0 FF FF     and ebx, 0xFFFFF000       ; EBX = AP_PAGE
     // 8B 43 68              mov eax, [ebx+0x68]       ; root_phys
     // 0F 22 D8              mov cr3, eax
-    // 0F 20 E0              mov eax, cr4
-    // 0B 43 28              or eax, [ebx+0x28]        ; PAE (+ LA57), BSP-patched
+    // 8B 43 28              mov eax, [ebx+0x28]       ; PAE (+ LA57), BSP-patched
+    // 90 90 90              nop ×3                    ; keeps the next bytes at their offsets
     // 0F 22 E0              mov cr4, eax
     // B9 80 00 00 C0        mov ecx, 0xC0000080       ; IA32_EFER MSR
     // 0F 32                 rdmsr
@@ -257,8 +258,8 @@ const TRAMPOLINE_TEMPLATE: [u8; 0x12B] = {
         0x81, 0xE3, 0x00, 0xF0, 0xFF, 0xFF, // and ebx, 0xFFFFF000
         0x8B, 0x43, 0x68, // mov eax, [ebx+0x68]
         0x0F, 0x22, 0xD8, // mov cr3, eax
-        0x0F, 0x20, 0xE0, // mov eax, cr4
-        0x0B, 0x43, 0x28, // or eax, [ebx+0x28]
+        0x8B, 0x43, 0x28, // mov eax, [ebx+0x28]
+        0x90, 0x90, 0x90, // 3 NOPs
         0x0F, 0x22, 0xE0, // mov cr4, eax
         0xB9, 0x80, 0x00, 0x00, 0xC0, // mov ecx, 0xC0000080
         0x0F, 0x32, // rdmsr
@@ -571,50 +572,53 @@ pub unsafe fn setup_ap_params(
     }
 }
 
-/// Start one AP: carve its IST stacks from the per-CPU slab, write params, send INIT+SIPI.
-///
-/// Returns `true` whenever it returns — SIPI delivery success is detected via
-/// `cpu_online::is_online` after this call. Halts the boot through `fatal`, before any
-/// SIPI, when the kernel root page table lies above 4 GiB
+/// Write CPU `cpu_idx`'s start parameters, its IST stacks among them: an AP's
+/// from the per-CPU slab, the boot CPU's from the kernel image, as at boot.
+/// Halts through `fatal` when the kernel root page table lies above 4 GiB
 /// (`kernel_root_table_pa()` does not fit the PM32 stub's 32-bit
 /// `mov cr3, eax`), which a bootloader honouring `BootInfo.kernel_physical_base`
 /// never produces.
 ///
 /// # Parameters
 /// - `trampoline_pa`: physical address of the trampoline page (from `BootInfo`).
-/// - `cpu_idx`: logical CPU index for this AP (≥ 1; index 0 is the BSP).
-/// - `apic_id`: local APIC ID of the target AP.
+/// - `cpu_idx`: logical CPU index: an AP's, or 0 for the boot CPU's wake from a
+///   sleep.
 /// - `entry_fn`: virtual address of `kernel_entry_ap`.
-/// - `stack_top`: kernel idle-thread stack top for this AP.
+/// - `stack_top`: kernel idle-thread stack top for this CPU.
 ///
 /// # Safety
 /// - [`setup_trampoline`] must have been called.
 /// - Phase 3–8 must be active (direct map, IDT, scheduler state).
 /// - `cpu_idx` must be `< CPU_COUNT` (the IST slab's size; asserted in debug).
+/// - The previously started AP must have come online, since it read its parameters
+///   from the same block.
 #[cfg(not(test))]
-pub unsafe fn start_ap(
-    trampoline_pa: u64,
-    cpu_idx: u32,
-    apic_id: u32,
-    entry_fn: u64,
-    stack_top: u64,
-) -> bool
+pub unsafe fn prepare_start(trampoline_pa: u64, cpu_idx: u32, entry_fn: u64, stack_top: u64)
 {
     let cpu_count = crate::sched::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed);
     debug_assert!(cpu_idx < cpu_count);
 
-    // Carve this AP's IST stacks out of the dynamic per-CPU slab.
-    // The slab slot for this CPU is exclusively owned by this AP for the kernel's lifetime.
-    let ist_slab_base = AP_IST_STACKS_PTR.load(core::sync::atomic::Ordering::Acquire);
-    debug_assert!(
-        !ist_slab_base.is_null(),
-        "start_ap: AP_IST_STACKS_PTR not initialised"
-    );
-    // SAFETY: cpu_idx < CPU_COUNT (caller's contract; debug-asserted above); the IST
-    // slab covers cpu_count entries.
-    let ist_base = unsafe { ist_slab_base.add(cpu_idx as usize) } as u64;
-    let ist1_top = ist_base.wrapping_add(super::interrupts::IST_STACK_SIZE as u64);
-    let ist2_top = ist_base.wrapping_add(AP_IST_PAIR_SIZE as u64);
+    let (ist1_top, ist2_top) = if cpu_idx == 0
+    {
+        super::interrupts::boot_ist_tops()
+    }
+    else
+    {
+        // An AP's slot of the dynamic per-CPU slab, which it alone owns for the
+        // kernel's lifetime.
+        let ist_slab_base = AP_IST_STACKS_PTR.load(core::sync::atomic::Ordering::Acquire);
+        debug_assert!(
+            !ist_slab_base.is_null(),
+            "prepare_start: AP_IST_STACKS_PTR not initialised"
+        );
+        // SAFETY: cpu_idx < CPU_COUNT (caller's contract; debug-asserted above); the IST
+        // slab covers cpu_count entries.
+        let ist_base = unsafe { ist_slab_base.add(cpu_idx as usize) } as u64;
+        (
+            ist_base.wrapping_add(super::interrupts::IST_STACK_SIZE as u64),
+            ist_base.wrapping_add(AP_IST_PAIR_SIZE as u64),
+        )
+    };
 
     // The PM32 stub loads CR3 with a 32-bit `mov cr3, eax`, so the kernel root
     // table must lie below 4 GiB; the boot protocol requires the bootloader to
@@ -639,9 +643,19 @@ pub unsafe fn start_ap(
             ist2_top,
         );
     }
-    // SAFETY: this function's contract (Phase 3-8 active, setup_trampoline
-    // called) covers interrupts::start_ap's, and setup_ap_params above wrote
-    // this AP's parameters.
+}
+
+/// Start the AP with local APIC ID `apic_id` by INIT and SIPI, with the parameters
+/// [`prepare_start`] wrote. Returns `true` whenever it returns — SIPI delivery
+/// success is detected via `cpu_online::is_online` after this call.
+///
+/// # Safety
+/// [`prepare_start`] must have written this AP's parameters into the page at
+/// `trampoline_pa`, which is mapped at its physical address.
+#[cfg(not(test))]
+pub unsafe fn start_ap(trampoline_pa: u64, apic_id: u32) -> bool
+{
+    // SAFETY: this function's contract covers interrupts::start_ap's.
     unsafe {
         super::interrupts::start_ap(apic_id, trampoline_pa);
     }
@@ -679,13 +693,11 @@ pub fn firmware_start_status(_apic_id: u32) -> Option<Result<u64, i64>>
 
 /// No-op test stub.
 #[cfg(test)]
-pub unsafe fn start_ap(
-    _trampoline_pa: u64,
-    _cpu_idx: u32,
-    _apic_id: u32,
-    _entry_fn: u64,
-    _stack_top: u64,
-) -> bool
+pub unsafe fn prepare_start(_trampoline_pa: u64, _cpu_idx: u32, _entry_fn: u64, _stack_top: u64) {}
+
+/// No-op test stub.
+#[cfg(test)]
+pub unsafe fn start_ap(_trampoline_pa: u64, _apic_id: u32) -> bool
 {
     false
 }
@@ -742,7 +754,7 @@ mod tests
 
         // PM32: the data selector names GDT_DATA; `mov esp, imm32` puts its
         // immediate at the stack patch site; CR3 comes from the root param; the
-        // CR4 OR reads the CR4 patch site; the far jmp reads the LM64 target
+        // CR4 load reads the CR4 patch site; the far jmp reads the LM64 target
         // patch site.
         assert_eq!(u16_at(0x92), selector_of(GDT_DATA));
         assert_eq!(TRAMPOLINE_TEMPLATE[TRAMP_PATCH_PM32_STACK - 1], 0xBC);
@@ -750,9 +762,9 @@ mod tests
             usize::from(TRAMPOLINE_TEMPLATE[0xC3]),
             TRAMP_PARAMS + PARAM_ROOT
         );
-        // `or eax, [ebx+disp8]` (0B /r, ModRM 0x43), EBX = AP_PAGE.
-        assert_eq!(TRAMPOLINE_TEMPLATE[0xCA..0xCC], [0x0B, 0x43]);
-        assert_eq!(usize::from(TRAMPOLINE_TEMPLATE[0xCC]), TRAMP_PATCH_CR4);
+        // `mov eax, [ebx+disp8]` (8B /r, ModRM 0x43), EBX = AP_PAGE.
+        assert_eq!(TRAMPOLINE_TEMPLATE[0xC7..0xC9], [0x8B, 0x43]);
+        assert_eq!(usize::from(TRAMPOLINE_TEMPLATE[0xC9]), TRAMP_PATCH_CR4);
         // The CR4 patch site lies in padding: clear of the RM far-jmp target
         // before it and the GDTR after it.
         const { assert!(TRAMP_PATCH_RM_FAR_JMP + 6 <= TRAMP_PATCH_CR4) };

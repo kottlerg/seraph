@@ -47,7 +47,7 @@ pub const REGION: Kind = Kind::new::<1>();
 
 /// The kind of the badges a block driver keeps for its own threads' calls to
 /// its service endpoint, whose labels are the driver's own
-/// (`services/drivers/virtio/blk/README.md` § Internal label: `SWEEP`). It
+/// (`services/drivers/virtio/blk/README.md` § Internal labels). It
 /// carries no right, no other process holds a cap of it, and [`TABLE`]
 /// serves nothing on it.
 pub const DRIVER: Kind = Kind::new::<2>();
@@ -137,7 +137,14 @@ pub const BLK_GET_GEOMETRY: u64 = 5;
 /// delivers a request whose transfer failed with none (docs/ipc-design.md §
 /// Receive-Failure Policy). Reply: `caps[0]` = the region cap, a SEND on the
 /// endpoint the request was sent on, which names this region alone; `caps[1]` =
-/// the liveness cap, whose last copy outside the driver ends the registration.
+/// the liveness cap, a WAIT on the region's Notification, whose last copy outside
+/// the driver ends the registration.
+///
+/// The reply comes before the region is mapped for the device. The driver
+/// signals the Notification with [`REGION_READY`] once it is, or with
+/// [`REGION_REFUSED_LIMIT`] or [`REGION_REFUSED_FAULT`], and until then answers a
+/// transfer `REGION_PENDING`. A client waits for it with
+/// [`crate::blk_region::mapped`], which also ends when the driver dies.
 /// Specified, with its replies, in `services/drivers/virtio/blk/README.md` §
 /// Label 6:
 /// `BLK_REGISTER_REGION`.
@@ -153,12 +160,19 @@ pub const BLK_READ_REGION: u64 = 7;
 /// § Label 8: `BLK_WRITE_REGION`.
 pub const BLK_WRITE_REGION: u64 = 8;
 /// Unregister the region the region cap names, sent on it with no data word and
-/// no capability. Once the reply arrives, `SUCCESS` or `DEVICE_FAULT`, the
-/// registration has ended: no request on a copy of its region cap is served, and
-/// the driver revokes the copies of the region and liveness caps soon after.
-/// After `SUCCESS` the device reaches no frame of the region; `DEVICE_FAULT`
-/// says that devmgr did not withdraw the mapping, so the device may still reach
-/// the frames, and the client puts no other data in them. Specified in
+/// no capability. Once the `SUCCESS` arrives the registration has ended: no
+/// request on a copy of its region cap is served.
+///
+/// The reply comes before the device's access ends. The driver signals the
+/// region's Notification with [`REGION_WITHDRAWN`] once the device reaches no frame
+/// of the region, or with [`REGION_NOT_WITHDRAWN`] when devmgr did not withdraw the
+/// mapping, so the device may still reach the frames; it revokes the copies of the
+/// region cap after that, and leaves the client its liveness cap. A client that
+/// puts other data in the frames itself waits for `REGION_WITHDRAWN` first
+/// ([`crate::blk_region::withdrawn`]). One that gives them back to memmgr need not:
+/// devmgr's hold keeps them out of the pool until the device reaches none of them.
+/// The client then deletes its liveness cap; until it has, the region counts
+/// against its partition's bound. Specified in
 /// `services/drivers/virtio/blk/README.md` § Label 9:
 /// `BLK_UNREGISTER_REGION`.
 pub const BLK_UNREGISTER_REGION: u64 = 9;
@@ -166,20 +180,46 @@ pub const BLK_UNREGISTER_REGION: u64 = 9;
 /// and no capability. The driver serves no request of the partition's holder
 /// after it, whenever it was sent, and unregisters every region registered
 /// through the grant as [`BLK_UNREGISTER_REGION`] would, before the reply. The
-/// reply is `SUCCESS` also when devmgr did not withdraw one of their mappings,
-/// so it does not say that the device reaches none of their frames. The driver
-/// deletes the grant's endpoint, and with it every copy of the partition cap
-/// and of its region caps, soon after. To grant the range again its registrant
+/// reply does not say that the device reaches none of their frames: each region's
+/// Notification says that. The driver deletes the grant's endpoint, and with it
+/// every copy of the partition cap and of its region caps, once it has signalled
+/// each of them. To grant the range again its registrant
 /// registers it again. Specified
 /// in `services/drivers/virtio/blk/README.md` § Label 10:
 /// `BLK_RETIRE_PARTITION`.
 pub const BLK_RETIRE_PARTITION: u64 = 10;
+/// Ask how the region the region cap names stands, sent on it with no data word
+/// and no capability. The reply has no data word: `SUCCESS` for a region that is
+/// mapped for the device, `REGION_PENDING` for one that waits for devmgr and for
+/// a mapped one while a system sleep holds the device, `REGION_LIMIT` or
+/// `DEVICE_FAULT` for one the driver refused, and `OUT_OF_BOUNDS` for one that
+/// has ended. The call reaches neither devmgr nor the device. A client that
+/// waits for a signal sends it between two waits ([`crate::blk_region`]): it
+/// fails once the driver has died. Specified in
+/// `services/drivers/virtio/blk/README.md` § Label 11: `BLK_REGION_STATE`.
+pub const BLK_REGION_STATE: u64 = 11;
 /// [`BLK_REGISTER_REGION`] access: the device only reads the region, so
 /// the region serves [`BLK_WRITE_REGION`] alone.
 pub const REGION_DEVICE_READS: u64 = 1;
 /// [`BLK_REGISTER_REGION`] access: the device reads and writes the region,
 /// which serves both transfer labels.
 pub const REGION_DEVICE_READS_WRITES: u64 = 3;
+
+// The bits a driver signals on a region's liveness Notification. Each region is
+// signalled once with a registration's result, unless it ended first, and once
+// with its end's.
+
+/// The region is mapped for the device and serves transfers.
+pub const REGION_READY: u64 = 1 << 0;
+/// The driver refused the region for want of room (`blk_errors::REGION_LIMIT`).
+pub const REGION_REFUSED_LIMIT: u64 = 1 << 1;
+/// The driver refused the region for another reason (`blk_errors::DEVICE_FAULT`).
+pub const REGION_REFUSED_FAULT: u64 = 1 << 2;
+/// The region has ended and the device reaches none of its frames.
+pub const REGION_WITHDRAWN: u64 = 1 << 3;
+/// The region has ended, but devmgr did not withdraw its mapping: the device may
+/// still reach its frames.
+pub const REGION_NOT_WITHDRAWN: u64 = 1 << 4;
 
 /// How long, in milliseconds, a client that does not trust a block driver
 /// (vfsd) waits for it to answer a request on the driver's service endpoint: on
@@ -193,17 +233,14 @@ pub const REGION_DEVICE_READS_WRITES: u64 = 3;
 /// within 5 s, and answers `DEVICE_FAULT`, and it asserts that the two together
 /// are below this bound (`services/drivers/virtio/blk/src/io.rs`,
 /// `REQUEST_TIMEOUT`), so a device that stalls a transfer does not make its
-/// driver miss the bound.
-///
-/// It does not cover a wait for devmgr. A region's registration, the end of
-/// one (an unregistration, a retirement, a sweep of a client that is gone, a
-/// transfer on a region whose Memory cap was revoked) makes a `DMA_MAP` or
-/// `DMA_UNMAP` call, which waits while an IOMMU driver hangs or restarts and
-/// can last longer than this, and every request behind it waits as long. So a
-/// driver silent past the bound may be healthy: a client may give up its
-/// request, or the driver, but has no proof that the driver failed. A reply
-/// past the bound fails at the driver, which takes back the grant or region it
-/// carried.
+/// driver miss the bound. No request waits for devmgr: the driver maps and unmaps
+/// regions on a thread of its own, so an IOMMU driver that hangs or restarts
+/// delays a region's signals alone, and a client asks about such a region with
+/// [`BLK_REGION_STATE`]. Nor does one wait for the end of a system sleep that holds
+/// the device: the driver answers a transfer `REGION_PENDING` meanwhile and serves
+/// the rest (`services/drivers/virtio/blk/README.md` § System Sleep). A driver
+/// silent past the bound has therefore failed. A reply past the bound fails at the
+/// driver, which takes back the grant or region it carried.
 ///
 /// The bound says nothing of a request on a partition cap or on a region cap
 /// registered on one. Such a request waits, besides, for one request of every
@@ -213,7 +250,7 @@ pub const REGION_DEVICE_READS_WRITES: u64 = 3;
 pub const BLK_ANSWER_TIMEOUT_MS: u32 = 60_000;
 
 /// Every code a block driver refuses a request with.
-pub const REFUSALS: [u64; 7] = {
+pub const REFUSALS: [u64; 8] = {
     use crate::blk_errors as e;
     [
         e::DEVICE_STATUS_IOERR,
@@ -223,6 +260,7 @@ pub const REFUSALS: [u64; 7] = {
         e::INVALID_MEMORY_CAP,
         e::DEVICE_FAULT,
         e::REGION_LIMIT,
+        e::REGION_PENDING,
     ]
 };
 
@@ -246,6 +284,8 @@ pub enum Op
     UnregisterRegion,
     /// [`BLK_RETIRE_PARTITION`].
     RetirePartition,
+    /// [`BLK_REGION_STATE`].
+    RegionState,
 }
 
 /// A row of the block protocol: `op` on the whole label `opcode`.
@@ -266,7 +306,7 @@ const fn row(op: Op, opcode: u64, kind: Kind, rights: Need, words: u8, caps: Cou
 /// and write of a filesystem sends, first. A label sent on a partition cap or a
 /// whole-disk cap asks no right, since a partition badge carries none; whether
 /// the badge names a range that stands is the driver's to check.
-const ROWS: [Row<Op>; 7] = {
+const ROWS: [Row<Op>; 8] = {
     let none = Count::exactly(0);
     let mount = Need::Every(MOUNT_AUTHORITY);
     [
@@ -326,6 +366,14 @@ const ROWS: [Row<Op>; 7] = {
             0,
             none,
         ),
+        row(
+            Op::RegionState,
+            BLK_REGION_STATE,
+            REGION,
+            Need::Nothing,
+            0,
+            none,
+        ),
     ]
 };
 
@@ -334,7 +382,7 @@ const ROWS: [Row<Op>; 7] = {
 pub const TABLE: Table<Op, BadgeLayout> = Table::new(&ROWS);
 
 /// Every label a block driver's endpoints serve its clients.
-pub const LABELS: [u64; 7] = [
+pub const LABELS: [u64; 8] = [
     REGISTER_PARTITION,
     BLK_GET_GEOMETRY,
     BLK_REGISTER_REGION,
@@ -342,6 +390,7 @@ pub const LABELS: [u64; 7] = [
     BLK_WRITE_REGION,
     BLK_UNREGISTER_REGION,
     BLK_RETIRE_PARTITION,
+    BLK_REGION_STATE,
 ];
 
 const _: () = core::assert!(
@@ -462,6 +511,14 @@ mod tests
                 BLK_RETIRE_PARTITION,
                 Op::RetirePartition,
                 &[grant],
+                partition,
+                0,
+                0,
+            ),
+            (
+                BLK_REGION_STATE,
+                Op::RegionState,
+                &[region],
                 partition,
                 0,
                 0,

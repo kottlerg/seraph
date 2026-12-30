@@ -359,9 +359,10 @@ column holds because every CPU is held to `cpu::PAT_LAYOUT`, the power-on layout
 `PageFlags::for_frame` gives `WriteThrough` inside the persistent-store region and `WriteBack`
 elsewhere (`mm::pstore::cache_mode`), for the direct map and for every user mapping, since one
 frame mapped under two types is undefined on x86-64. Phase 3 maps the kernel's own x86-64 MMIO
-pages (the xAPIC and I/O APIC registers) `Uncacheable` in the direct map: a 2 MiB direct-map chunk
-holding one is mapped as 4 KiB pages, the MMIO pages strong UC and the rest write-back, so
-their memory type does not depend on the firmware's MTRRs. A riscv64 APLIC, IMSIC or UART
+pages (the xAPIC and I/O APIC registers, and the sleep registers that lie in memory)
+`Uncacheable` in the direct map: a 2 MiB direct-map chunk holding one is mapped as 4 KiB pages,
+the MMIO pages strong UC and the rest write-back, so their memory type does not depend on the
+firmware's MTRRs. A riscv64 APLIC, IMSIC or UART
 window below the RAM ceiling stays in the large-page direct map and takes its device memory type
 from the platform PMAs (PBMT=PMA); one above it is mapped in 4 KiB `Uncacheable` pages.
 W^X is enforced at the memory syscall layer
@@ -526,6 +527,18 @@ pub fn acknowledge_lost(irq: u32);
 pub fn mask(irq: u32);
 pub fn unmask(irq: u32);
 
+/// On the boot CPU at the wake from a sleep, after its `init_ap`: bring the interrupt
+/// controllers all CPUs share up again, every line masked, with what `init` found
+/// and allocated kept (x86-64: each I/O APIC, its entries masked; the 8259 pair needs
+/// nothing, since no entry and no local APIC takes its output. RISC-V: each usable APLIC
+/// domain, its sources inactive).
+/// Called with no other CPU running, before `irq::restore_routes`.
+pub unsafe fn resume_controllers();
+/// Program routed line `irq` again as `route_device_irq` did, masked, from the
+/// target and the mode its route keeps. Called by `irq::restore_routes` for each
+/// routed line, under its routing lock.
+pub unsafe fn restore_route(irq: u32, target: irq::Target, mode: u32);
+
 /// Route a device IRQ to a destination CPU in `mode` (the `SYS_IRQ_ROUTE`
 /// trigger and polarity word) and leave it masked at the controller; the
 /// driver unmasks via `SYS_IRQ_ACK`. x86-64 assigns the GSI a device IDT vector
@@ -677,8 +690,8 @@ every other interrupt taken in kernel mode clears it on entry.
 system sleep may reset the counter or let it run on, so the wake sets the offset again
 (`continue_clock`), and the clock continues from the value it had just before the sleep: it neither
 jumps nor runs backwards, and time asleep does not count
-([docs/power-management.md](../../../docs/power-management.md) § The Monotonic Clock; design intent:
-no path sleeps yet, so nothing calls `continue_clock`). Three rules keep every value in one domain:
+([docs/power-management.md](../../../docs/power-management.md) § The Monotonic Clock). Three rules
+keep every value in one domain:
 
 - A stamp that is kept, compared with another CPU's, or converted is a clock value (`clock_now`),
   never a counter value. `current_tick`, `elapsed_us`, the sleep deadlines, the heartbeats and the
@@ -947,6 +960,9 @@ pub unsafe fn serial_init(phys_base: u64);
 pub unsafe fn serial_write_byte(byte: u8);
 pub fn uart_phys_base() -> u64;
 pub unsafe fn rebase_serial(new_base: u64);
+/// Program the serial device again at the wake from a sleep, as `serial_init` did
+/// (`crate::console::resume`).
+pub unsafe fn serial_resume();
 ```
 
 ---
@@ -1276,8 +1292,8 @@ The order of the checks is neutral (`syscall::sleep`).
 ```rust
 /// Phase 6: decide whether the platform can sleep. x86-64 accepts the handover's sleep
 /// registers, or drops them with one line naming the defect (`SleepRegisters::check`, against
-/// the memory map and the apertures Phase 7 mints from); RISC-V reads none of them and probes
-/// the firmware for SUSP.
+/// the memory map and the apertures Phase 7 mints from, or a register in memory past the direct
+/// map); RISC-V reads none of them and probes the firmware for SUSP.
 pub unsafe fn init(
     record: &SleepRegisters,
     map: &[MemoryMapEntry],
@@ -1301,9 +1317,27 @@ pub fn can_sleep() -> bool;
 /// none.
 pub fn covers(authority: &Authority) -> bool;
 
-/// Enter the sleep. Returns `NotSupported`, having written nothing and called no firmware,
-/// until the architecture has a resume path.
-pub fn enter(operand: Operand) -> Result<u64, SyscallError>;
+/// Enter the sleep, on the boot CPU with interrupts disabled and every other CPU stopped
+/// (`system_sleep`). `page` is the physical address of the startup page, which holds the boot
+/// CPU's start parameters and is where the machine resumes. Returns only when the machine did
+/// not sleep. RISC-V: SBI `system_suspend`, `NotSupported` when the firmware refuses. x86-64:
+/// writes the waking vector to the FACS, writes the caches back, and writes the type and
+/// `SLP_EN`; `Interrupted`, with no `SLP_EN` written, while the local APIC holds a device
+/// interrupt, and `NotSupported` when the machine still runs a second after the write. Either
+/// leaves the registers and the waking vector as they were.
+pub unsafe fn enter(operand: Operand, page: u64) -> SyscallError;
+
+/// On the boot CPU at the wake, once the console works. x86-64: clear the waking vector.
+/// RISC-V: nothing.
+pub unsafe fn woke();
+
+/// Phase 3: the sleep registers of the handover's record that lie in memory, as the
+/// `(base, size)` regions mapped uncacheable in the direct map beside those of
+/// `platform::mmio_direct_map_regions`. x86-64: those of hardware-reduced ACPI, from a record
+/// that `init` will accept. RISC-V: none.
+pub fn register_regions(
+    record: &SleepRegisters, map: &[MemoryMapEntry], dm_base: u64,
+) -> impl Iterator<Item = (u64, u64)> + Clone;
 ```
 
 ---
@@ -1380,8 +1414,8 @@ architecture-neutral code calls them:
 bsp_tss_ptr}`,
 `platform::{console_mmio, uart_base_for_boot_info, mmio_direct_map_regions}`,
 `fpu::{switch_out_save, switch_in_restore, report_save_area, init_save_area}`, `idt::load`, and
-`ap_trampoline::{setup_trampoline, start_ap, firmware_start_status}` (the `gdt` items are stubs on
-RISC-V); the rest of those modules is arch-private:
+`ap_trampoline::{setup_trampoline, prepare_start, start_ap, firmware_start_status}` (the `gdt` items
+are stubs on RISC-V); the rest of those modules is arch-private:
 
 ```rust
 /// Make the TSS run a thread's IOPB (x86-64): `Some` copies its parts unless this
@@ -1452,21 +1486,23 @@ pub fn platform::mmio_direct_map_regions(
 /// Copy the AP trampoline into the page at `trampoline_pa`; call once before
 /// the first `start_ap`.
 pub unsafe fn ap_trampoline::setup_trampoline(trampoline_pa: u64);
-/// Start one AP (x86-64 INIT+SIPI; RISC-V SBI HSM `hart_start`). Every AP reads
-/// its parameters from the one block in the trampoline page, so APs start
-/// sequentially: the previous AP must be online (`cpu_online::is_online`) first.
-/// x86-64 returns `true` whenever it returns (SIPI delivery is unacknowledged)
-/// and halts through `fatal` when the kernel root page table lies above 4 GiB;
-/// RISC-V orders its stores of the trampoline and the parameters before the
-/// request with a data fence (`fence w, ow`), since SBI gives `hart_start` no
-/// memory ordering, and returns `false` when SBI rejects the request.
-pub unsafe fn ap_trampoline::start_ap(
+/// Write the start parameters of CPU `cpu_idx` to the trampoline page: an AP's, or
+/// the boot CPU's for its wake from a sleep. Every CPU reads them from the one block
+/// there, so APs start sequentially: the previous AP must be online
+/// (`cpu_online::is_online`) first. x86-64 halts through `fatal` when the kernel root
+/// page table lies above 4 GiB.
+pub unsafe fn ap_trampoline::prepare_start(
     trampoline_pa: u64,
     cpu_idx: u32,
-    hw_id: u32,
     entry_fn: u64,
     stack_top: u64,
-) -> bool;
+);
+/// Start the AP whose parameters `prepare_start` wrote (x86-64 INIT+SIPI; RISC-V SBI
+/// HSM `hart_start`). x86-64 returns `true` whenever it returns (SIPI delivery is
+/// unacknowledged); RISC-V orders its stores of the trampoline and the parameters before the
+/// request with a data fence (`fence w, ow`), since SBI gives `hart_start` no
+/// memory ordering, and returns `false` when SBI rejects the request.
+pub unsafe fn ap_trampoline::start_ap(trampoline_pa: u64, hw_id: u32) -> bool;
 /// The firmware's state of an AP the boot CPU started, for the report of one
 /// that did not come online: RISC-V `Some(Ok(status))` with the SBI HSM status
 /// `hart_get_status` returns, or `Some(Err(error))` with its SBI error; x86-64

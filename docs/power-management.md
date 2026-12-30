@@ -8,35 +8,32 @@ architecture's test proves.
 
 ## Implementation Status
 
-No path suspends the system today. Three parts of one exist:
+No service asks for a sleep today. Three parts of the path exist:
 
-- The call, `SYS_SYSTEM_SLEEP` ([syscalls.md](../core/kernel/docs/syscalls.md)
-  § `SYS_SYSTEM_SLEEP`), with its authority, the order of its checks, the handover of the sleep
-  registers and the delivery of every wired line to the boot CPU. It makes every check of § The
-  Sleep Entry and § An event that arrives before the sleep that needs no other CPU stopped, and then
-  refuses with `NotSupported` where the machine would go to sleep, on both architectures, until the
-  architecture's resume path exists ([#1933](https://github.com/kottlerg/seraph/issues/1933) on
-  riscv64, [#1934](https://github.com/kottlerg/seraph/issues/1934) on x86-64).
-- The stop of an application processor and its start again
-  ([cpu-stop.md](../core/kernel/docs/cpu-stop.md)), which no sleep uses yet.
+- The kernel's: the call, `SYS_SYSTEM_SLEEP` ([syscalls.md](../core/kernel/docs/syscalls.md)
+  § `SYS_SYSTEM_SLEEP`), with everything § The Sleep Entry, § The Monotonic Clock and § An event
+  that arrives before the sleep say the kernel does. The machine sleeps and wakes on both
+  architectures. ktest is its one caller.
 - devmgr's device phase, § Before the sleep and § After the wake. devmgr takes it on request, and
-  nothing but svctest requests it; the kept drivers refuse their `SUSPEND` until each has hooks of
-  its own, so every phase ends in an abort.
+  nothing but svctest requests it. Every kept driver suspends and resumes. The steps after the wake
+  have run only on machines that did not sleep.
+- acpid's event devices, § Wake Sources: a press of the control-method button powers the machine off
+  as the fixed button's does, on both architectures
+  ([services/acpid/README.md](../services/acpid/README.md) § Event devices). acpid's library also
+  gives which of these sources can wake the machine and the last take of § An event that arrives
+  before the sleep, which nothing calls until
+  [#1941](https://github.com/kottlerg/seraph/issues/1941).
 
 Design intent; not yet implemented: every other statement about a sleep in this document. The launch
 of a machine that can sleep exists, `cargo xtask run --suspend` ([build-system.md](build-system.md)
 § QEMU and Firmware). The statements about what exists already (the driver restart, the IOMMU driver
 restart, the interrupt debt, S5, the power button) describe the code, and each links the document
 that owns it. § Evidence records what QEMU does, as measured with a throwaway EFI program that
-enters the sleep state itself; no Seraph code has slept.
+enters the sleep state itself.
 
-The work is v0.1.9's: the kernel ([#1930](https://github.com/kottlerg/seraph/issues/1930) to
-[#1934](https://github.com/kottlerg/seraph/issues/1934)), devmgr and the drivers
-([#1935](https://github.com/kottlerg/seraph/issues/1935) to
-[#1939](https://github.com/kottlerg/seraph/issues/1939)), the disk tier
+The work left is v0.1.9's: the disk tier
 ([#1940](https://github.com/kottlerg/seraph/issues/1940)), acpid and pwrmgr
-([#1941](https://github.com/kottlerg/seraph/issues/1941) and
-[#2605](https://github.com/kottlerg/seraph/issues/2605)), the test cases
+([#1941](https://github.com/kottlerg/seraph/issues/1941)), the test cases
 ([#1942](https://github.com/kottlerg/seraph/issues/1942)) and the wall clock
 ([#72](https://github.com/kottlerg/seraph/issues/72)).
 
@@ -105,6 +102,16 @@ address itself, its own startup page, into the FACS just before the entry, or pa
 and clears it from the FACS on the wake and on a refusal. No capability is ever minted over the
 FACS or the startup page.
 
+**The wake status** exists on x86-64 alone, and is cleared by whoever holds its register. On
+hardware-reduced ACPI it is a bit of `SLEEP_STATUS_REG`, which the handover names, and the kernel
+clears it just before the entry. On fixed hardware it is a bit of the PM1 event block, which the
+handover does not name: acpid clears it with the other status bits before it arms the wake events
+(§ An event that arrives before the sleep), and again after the wake (§ Wake Sources).
+
+The authority is judged at the call and not held through the sleep, since a caller that waits
+holding an object could not be killed. A revoke that returns while the operation is under way does
+not cancel it.
+
 ### Why a call of its own
 
 Neither existing path can carry a sleep. A userspace write of the sleep register, which is how
@@ -143,22 +150,29 @@ Every CPU but the boot CPU is stopped before the entry and started again after t
 that starts it at boot (HSM on riscv64), so one list of per-CPU state serves both. The threads
 queued on a stopped CPU stay there and run on after its start, so a CPU that does not start again
 is fatal: they would wait for ever
-([core/kernel/docs/cpu-stop.md](../core/kernel/docs/cpu-stop.md)). The kernel
-restores the boot CPU's state from the same list, and:
+([core/kernel/docs/cpu-stop.md](../core/kernel/docs/cpu-stop.md)). The boot CPU
+sleeps from its idle loop and wakes through the same path, so the kernel saves nothing of its
+registers and restores its state from the same list, and:
 
 - the interrupt controllers. The kernel changes no line's mask or CPU for the sleep (§ An event
   that arrives before the sleep), so a line its holder left acknowledged is enabled through it and
   can wake the machine; the timer's interrupt is turned off, so nothing in the kernel does. After
   the wake each wired line is routed as before but masked, with every binding owing an
-  acknowledgement, the state a new binding starts in ([device-management.md](device-management.md)
-  § Interrupt Delivery). A line is unmasked by its holders' `SYS_IRQ_ACK` as after any delivery, so
-  the sleep adds no call for it. On x86-64 a line's entry names an interrupt remapping entry, which
-  means nothing until the IOMMU driver has turned remapping on again; no holder acknowledges a line
-  before that (§ After the wake);
+  acknowledgement, and each receiver is signalled once: the state a delivery leaves
+  ([device-management.md](device-management.md) § Interrupt Delivery). A line is unmasked by its
+  holders' `SYS_IRQ_ACK` as after any delivery, so the sleep adds no call for it, and a holder that
+  knows nothing of the sleep gets its line back by its ordinary loop, where one that was not
+  signalled would wait on a masked line for ever. A message target's receiver is signalled too,
+  since a message the sleep lost leaves no trace. The signal says nothing of the device: a kept
+  driver, and acpid, neither act on it nor acknowledge before their `RESUME` or pwrmgr's word. On
+  x86-64 a line's entry names an interrupt remapping entry, which means nothing until the IOMMU
+  driver has turned remapping on again; no holder acknowledges a line before that (§ After the
+  wake);
 - each CPU's record of which thread owns its vector registers, which is cleared, since the
   registers are lost; every thread's state is saved to memory before the CPU stops;
 - the serial console. The kernel's framebuffer console is turned off at the first wake and stays
-  off, since its BAR and its display mode are lost (§ The display).
+  off, on both architectures, since its BAR and its display mode are lost (§ The display) and the
+  kernel cannot tell a machine that kept them.
 
 ---
 
@@ -172,8 +186,8 @@ until a consumer needs one.
   offset so that the clock continues from that value. The offset is applied where the clock is read
   and where a deadline is written to the timer, and nowhere else. It reads the counter afresh and
   assumes nothing about it, since the counter restarts on some machines and runs on across the
-  sleep on others (§ Evidence). The kernel has the offset and the function that sets it
-  ([arch-interface.md](../core/kernel/docs/arch-interface.md) § `timer`); nothing calls it yet.
+  sleep on others (§ Evidence). The boot CPU sets it as the first step of its wake
+  ([arch-interface.md](../core/kernel/docs/arch-interface.md) § `timer`).
 - **Why.** Every bound in userspace is an interval on this clock. If suspended time counted, every
   one of them would expire at the first instruction after a wake, before the devices they wait on
   are back. The consumers are the threads' sleep deadlines and the kernel's own heartbeats; the
@@ -219,13 +233,17 @@ own, to which devmgr alone holds a sender. A thread that does nothing else recei
 times, so the driver takes `SUSPEND` while its service loop is busy with a request: `virtio-blk`
 serves one at a time, and gives one up only after 50 s.
 
-- **`SUSPEND`** closes a gate that the service loop passes before it touches the device, waits at
-  most 10 s for the request in flight, leaves the device quiet and every interrupt line
-  acknowledged, and replies; past the 10 s it refuses. From then on the driver acknowledges no
-  line. A client's call waits, in the service endpoint's queue or at the gate.
-- **`RESUME`** sets the device up from nothing and opens the gate. After a `SUSPEND` that was
-  refused it only opens the gate, and without a `SUSPEND` before it, it does nothing and succeeds,
-  so devmgr can send it whatever became of the `SUSPEND`.
+- **`SUSPEND`** lets no further request reach the device, waits at most 10 s for the one in flight,
+  leaves the device quiet and every interrupt line acknowledged, and replies; past the 10 s it
+  refuses. From then on the driver acknowledges no line. A client's request for the device waits.
+  The `tpm` and `rtc` drivers hold it at a gate that their service loop passes before it touches the
+  device. `virtio-blk` passes the verb to its service loop, which takes the device down between two
+  requests, leaves its filesystem and swap clients' requests in their queues, and goes on answering
+  its service endpoint, on which vfsd bounds its wait ([its
+  README](../services/drivers/virtio/blk/README.md) § System Sleep).
+- **`RESUME`** sets the device up from nothing and serves again. After a `SUSPEND` that was refused
+  it only serves, and without a `SUSPEND` before it, it does nothing and succeeds, so devmgr can
+  send it whatever became of the `SUSPEND`.
 
 ### Before the sleep
 
@@ -384,9 +402,20 @@ bound of that `RESUME` is treated as in § Failure after the wake.
 
 ### What a client sees
 
-- **A kept driver's client** sees nothing but a delay: its call waits until the driver serves
-  again. swapd is one, so a process that touches a swapped page during the device phase waits, and
-  the page is read after the wake.
+- **A kept driver's client** sees nothing but a delay: its call waits until the driver serves again.
+  swapd is one, so a process that touches a swapped page during the device phase waits, and the page
+  is read after the wake. vfsd bounds its own calls to a `block` driver (`BLK_ANSWER_TIMEOUT_MS`, 60
+  s), and `virtio-blk` answers them throughout the phase, so the bound tells a failed driver from a
+  held one: a partition is registered and retired as ever, and a read of a partition table is
+  answered that the disk serves no transfer yet.
+- **A mount of a held disk that was not read yet** is the one exception. vfsd trusts a `block`
+  driver less than itself, and a driver can say without end that it is held, so vfsd waits 5 s
+  (`REGION_WAIT`), sets the disk aside unread and goes on. A `MOUNT` or a `GET_SWAP_PARTITION` that
+  names a partition of the disk fails until then, and each later one looks at the disk again, so the
+  first after the wake finds it.
+- **A filesystem driver** waits for its disk without a bound. vfsd bounds its calls to one, and a
+  phase that holds the disk for longer than such a bound makes vfsd give up a healthy driver
+  ([#2807](https://github.com/kottlerg/seraph/issues/2807)).
 - **Any other driver's client** sees a restart, and recovers by the class watch as it does from a
   crash ([services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md) §
   Clients). Input that arrives during the sleep's device phases is lost.
@@ -420,11 +449,19 @@ source is armed when its line is enabled at the interrupt controller, and enable
 sleeps, as the machine enters SUSP. ACPI's wake-capable mark on an interrupt descriptor is the
 firmware's statement that its suspend state honours it, and a line without the mark counts as no
 wake source, the RTC's included. A device no firmware table describes, as the RTC of QEMU's `virt`,
-comes from the machine's platform description table ([driver-binding.md](driver-binding.md)
-§ Platform Description Tables), whose interrupt entry gains the same mark. A machine that describes
-its devices by a device tree alone states it with the `wakeup-source` property; Seraph takes no
-device but the PCI host bridge from a device tree today, so its wake sources come with its devices,
-whenever those are read, and by the same rule.
+comes from the machine's platform description table ([driver-binding.md](driver-binding.md) §
+Platform Description Tables), whose interrupt entry carries the same mark. On fixed hardware the
+RTC's alarm reaches the wake logic without its line, so the mark is the FADT's: its flags say
+whether the machine has the fixed hardware (`HW_REDUCED_ACPI` clear) and whether the alarm is its
+fixed RTC event (`FIX_RTC` clear), which by the specification wakes the machine from S3. A machine
+that describes its devices by a device tree alone states it with the `wakeup-source` property;
+Seraph takes no device but the PCI host bridge from a device tree today, so its wake sources come
+with its devices, whenever those are read, and by the same rule.
+
+**An event device acpid cannot serve.** devmgr gives acpid only the interrupts it reads from the
+tables itself, and evaluates no AML. A Generic Event Device whose `_HID`, `_CID` or `_CRS` is a
+control method therefore gives no interrupt: acpid logs a warning that names it, and its button and
+its device events neither reach pwrmgr nor wake the machine.
 
 **When the firmware offers less.** acpid and the RTC's driver each answer with what they armed.
 pwrmgr refuses a request that asks for a delay when no alarm was set, and a request without one
@@ -484,15 +521,29 @@ kernel refuses a sleep, with `NotSupported`, while such a line has a binding. Th
 boot CPU takes every wired interrupt. Those are the slow ones, since a PCI device uses messages
 where it can, and messages go on being spread.
 
-What remains is the time between that check and the entry, a few instructions with interrupts off.
-ACPI hardware covers it by waking at once, and SUSP by returning at once, since the interrupt is
-still pending when the hart waits. On QEMU's x86-64 machine an event in that interval is lost.
+What remains is the time between that check and the entry, with interrupts off. ACPI hardware covers
+it by waking at once, and SUSP by returning at once, since the interrupt is still pending when the
+hart waits. On QEMU's x86-64 machine an event in that interval is lost. The kernel therefore looks
+once more on x86-64, as the last step before the write that enters the sleep: it refuses, with
+`Interrupted`, while the local APIC holds an accepted device interrupt that was not served (its
+IRR). That leaves a few instructions uncovered. riscv64 needs no such look.
 
 ---
 
 ## What the Tests Prove
 
-The suspend case is one case on both architectures: it asks for a sleep with a delay, the RTC's
+**The kernel alone.** ktest sleeps on both architectures, with no driver, no devmgr and no pwrmgr:
+the caller arms the RTC's alarm on a line of its own and calls from the last CPU and from the boot
+CPU. It checks that every CPU runs threads and takes ticks after the wake, that the vector registers
+and the clock went on, and that a wired line comes back masked, signalled once, and delivers again
+only after its acknowledgement ([core/ktest/README.md](../core/ktest/README.md)). On x86-64 it also
+asks for a sleep type that QEMU ignores, and checks that the call is refused with every CPU running.
+It proves the kernel's part of the two items below, and no more. Its launch passes `--suspend`;
+without it the machine offers no `\_S3_` and no SUSP, and the case skips.
+
+**The system.** Design intent; not yet implemented,
+[#1942](https://github.com/kottlerg/seraph/issues/1942). The suspend case is one case on both
+architectures: it asks for a sleep with a delay, the RTC's
 alarm wakes the machine, and every service answers. The abort case refuses a sleep after the device
 phase and checks that every driver serves again. What the suspend case proves differs, because of
 what QEMU's machines do:
@@ -512,11 +563,12 @@ what QEMU's machines do:
 
 - **The power button.** QEMU's `virt` machine for riscv64 has none: it handles no
   `system_powerdown`, its ACPI tables describe no button and no Generic Event Device, and it has no
-  GPIO controller to hang a key on. The power-button case is x86-64's alone for that reason.
-  Closing the gap takes a change to QEMU that gives the machine what its Arm `virt` counterpart
-  has, a Generic Event Device or a GPIO key that `system_powerdown` drives. No other riscv64
-  machine model was examined. Until then acpid's handling of the control-method button is held by
-  host tests over tables that describe one.
+  GPIO controller to hang a key on. The power-button case is x86-64's alone for that reason. Closing
+  the gap takes a change to QEMU that gives the machine what its Arm `virt` counterpart has, a
+  Generic Event Device or a GPIO key that `system_powerdown` drives. No other riscv64 machine model
+  was examined. Until then acpid's handling of the control-method button is held by host tests over
+  tables that describe one, and a boot shows only that pwrmgr's watch starts and that acpid answers
+  it with no event to wait for.
 - **The loss of device state.** It takes an OpenSBI suspend device that resets the machine's
   devices, which `virt` has no hardware for.
 
@@ -527,14 +579,16 @@ what QEMU's machines do:
 Measured in December 2026 on QEMU 9.0.2, 10.2.1 and 11.1.3, and where a failure had to be placed
 also on 9.2.1 and 10.1.0, with a throwaway EFI program that enters the sleep state, resumes at its
 own page and reports. x86-64 runs had 2 CPUs, q35, `intel-iommu`, standard VGA and OVMF (edk2
-202608); riscv64 runs had 2 harts under TCG, EDK2 on OpenSBI v1.4 and v1.8.
+202608); riscv64 runs had 2 harts under TCG, EDK2 on OpenSBI v1.4 and v1.8. A row that names ktest
+was read from ktest's boot on the QEMU it names.
 
 ### x86-64
 
 | Question | Result |
 |---|---|
 | Does S3 complete? | Under KVM, on 9.0.2, 10.2.1 and 11.1.3. Under TCG, on 9.2.1, 10.1.0, 10.2.1 and 11.1.3. Under TCG on 9.0.2 it fails, with a general protection fault inside the firmware's return to the waking vector |
-| The default of `ICH9-LPC.disable_s3` | 0, S3 offered, on every version |
+| The default of `ICH9-LPC.disable_s3` | 0, S3 offered, on every version. With 1 the DSDT holds no `\_S3_` object (ktest's scan of it, on 11.2.0) |
+| A sleep type with no state behind it | The write of type 4 with `SLP_EN` is ignored and the machine runs on (ktest under KVM, on 11.2.0) |
 | Does the wake reset the CPUs and devices? | Yes. Command and the BARs of all 7 PCI functions read 0, and the PM1 enable and control registers read 0, so ACPI mode is lost |
 | The IOMMU | Reset, in the same runs: translation and interrupt remapping were on before the sleep and off after it, and both table pointers read 0 |
 | The time-stamp counter | Restarts near 0 under KVM; runs on under TCG. A restarted CPU's counter agrees with the boot CPU's |
@@ -547,8 +601,10 @@ own page and reports. x86-64 runs had 2 CPUs, q35, `intel-iommu`, standard VGA a
 | An RTC alarm that passes during the sleep | Wakes the machine |
 | The Secure Boot (SMM) OVMF | Wakes, but **changes one page of usable memory**, 0x80b000: the firmware writes it on every reset, and this build's memory map gives it to the system, where the default build reserves it |
 
-A `secureboot` launch is therefore no sleep host. The guest cannot detect it, since the memory map
-is what is wrong.
+A `secureboot` launch is therefore no sleep host. The guest cannot see that from the memory map,
+which is what is wrong, so the launch tells it: every x86-64 launch without `--suspend` has the
+tables offer no S3, and xtask refuses `--suspend` on the Secure Boot firmware
+([build-system.md](build-system.md) § QEMU and Firmware).
 
 ### riscv64
 

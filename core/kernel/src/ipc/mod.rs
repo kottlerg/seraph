@@ -513,7 +513,7 @@ pub(crate) const DRAIN_BATCH_WAITERS: u32 = 16;
 /// a bounded number of releases, so the drain ends: no waiter joins a source that is
 /// dying or unreceivable, whose queues only shrink, and a drain of a source that
 /// waiters still join counts only those it must release
-/// (`endpoint::interrupt_receives`).
+/// (`endpoint::cut_receives`).
 ///
 /// # Safety
 /// The caller holds `lock`, the source's lock, with the flags `*saved` its

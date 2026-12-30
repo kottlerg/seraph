@@ -19,6 +19,11 @@
 //! leaves unreferenced goes on the kernel's stack of such objects
 //! ([`Steps::next`]) and is torn down by the same loop, a capability space
 //! held in a capability space among them.
+//!
+//! An object to which no thread is bound needs no future: where its teardown
+//! stands is a [`Place`] of a few words, which the kernel keeps where it likes
+//! and takes on a step at a time ([`Place::step`]). The future goes through the
+//! same places, so their order is written once.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -30,8 +35,9 @@ use core::task::{Context, Poll};
 #[cfg(test)]
 mod tests;
 
-/// An object at refcount 0, or an endpoint a reference still holds
-/// ([`Released::Unreceived`]), by its address. The crate only hands it back.
+/// An object at refcount 0, or an endpoint that a reference the teardown gives
+/// up still holds ([`Kind::Ended`], [`Kind::Unreceived`]), by its address. The
+/// crate only hands it back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Object(pub NonNull<()>);
 
@@ -56,6 +62,12 @@ pub enum Kind
     Waited,
     /// An object freed in one step.
     Plain,
+    /// An endpoint that is still referenced and can still be received on, whose
+    /// receives a cut ended.
+    Ended,
+    /// An endpoint that is still referenced and that no thread can receive on
+    /// again.
+    Unreceived,
 }
 
 /// Whether a walk has a batch left. One that returned [`Self::Done`] starts
@@ -86,20 +98,238 @@ pub enum Released
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stopped
 {
-    /// It runs no more, and its death observers are taken
-    /// ([`Steps::release_observers`]).
+    /// It runs no more, and nothing observes its death.
     Yes,
+    /// It runs no more, and its death observers are to be released
+    /// ([`Objects::release_thread_observers`]).
+    Observed,
     /// The kernel left its teardown to another: it is the running thread, or the
     /// running thread was itself stopped while it waited for this one.
     GivenAway,
 }
 
-/// The kernel's steps. Each does a bounded part of a teardown, holds nothing
+/// The kernel's steps for the objects to which no thread is bound. Each does a
+/// bounded part of a teardown and holds nothing when it returns. A walk keeps its
+/// place in the `at` it is given, which is 0 when it begins, or in the object.
+///
+/// A teardown that is begun again on an object that an earlier one left at a
+/// pause ends it the same way: a walk finds what is left of what it walks, and a
+/// step that was made finds nothing to do.
+pub trait Objects
+{
+    /// Stop `thread` and take it out of every wait.
+    fn stop_thread(&mut self, thread: Object) -> Stopped;
+    /// Release a batch of the observers of `thread`, which is stopped.
+    fn release_thread_observers(&mut self, thread: Object) -> Step;
+    /// Free `thread`, whose observers are released.
+    fn free_thread(&mut self, thread: Object);
+
+    /// Wake a batch of the receivers whose receives on `endpoint` had been ended
+    /// when the walk began.
+    fn wake_receivers(&mut self, endpoint: Object, at: &mut u64) -> Step;
+    /// Release a batch of `source`'s waiters, and of its members. A batch can
+    /// find none and still not be the last.
+    fn release_waiters(&mut self, source: Object, at: &mut u64) -> Step;
+    /// Release the teardown's reference on `endpoint`; returns whether it was the
+    /// last.
+    fn release_reference(&mut self, endpoint: Object) -> bool;
+    /// Release the teardown's reference on `endpoint`, whose capability had been
+    /// sent and whose ended receivers are woken. When no thread can receive on it
+    /// again, its other waiters are the kernel's to release first. When the
+    /// reference was the last, the endpoint and what it leaves unreferenced
+    /// are the kernel's to tear down, for a thread that did not make them.
+    fn release_sent(&mut self, endpoint: Object);
+    /// Whether `source` has storage that is cleared before its free.
+    fn has_storage(&self, source: Object) -> bool;
+    /// Clear a batch of the storage of `source`, which nothing uses any more.
+    fn clear_storage(&mut self, source: Object, at: &mut u64) -> Step;
+    /// Free an object in one step.
+    fn free(&mut self, object: Object);
+}
+
+/// What the next step of an object's teardown is, in the order of the steps.
+///
+/// Two things are over before the first of them, and so before the first pause at
+/// which a delete can leave the rest to others: the receives made through a freed
+/// capability are cut, so that no call is given to one, and what a revoke waits
+/// for is no longer counted (core/kernel/docs/capability-internals.md § What a
+/// Leaving Capability Owes). What is left is only the wakes of those receivers,
+/// the release of the waiters, and the teardown. A device object is never torn
+/// down here while a mapping or a binding made through it is left: that goes with
+/// its capability, inside the count, without a pause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase
+{
+    /// Wake the receivers whose receives were ended, then release the endpoint's
+    /// reference.
+    Receivers,
+    /// [`Self::Receivers`], of an endpoint whose capability had been sent.
+    SentReceivers,
+    /// Release the waiters of an endpoint nobody can receive on, then its
+    /// reference.
+    Unreceived,
+    Stop,
+    Observers,
+    FreeThread,
+    Waiters,
+    Storage,
+    Free,
+}
+
+/// Where the teardown of one object stands between two steps.
+///
+/// It can be dropped at any pause: a teardown that starts from the object, at its
+/// first phase ([`Self::first`]), goes on with what is left.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Place
+{
+    object: Object,
+    /// The place of the walk under way; 0 when none is.
+    at: u64,
+    phase: Phase,
+}
+
+impl Place
+{
+    const fn at(object: Object, phase: Phase) -> Self
+    {
+        Self {
+            object,
+            at: 0,
+            phase,
+        }
+    }
+
+    /// The first place of the teardown of `object`, which is of `kind`; `None` for
+    /// a capability space and an address space, whose teardown needs the future
+    /// ([`teardown`]).
+    #[must_use]
+    pub const fn first(object: Object, kind: Kind) -> Option<Self>
+    {
+        let phase = match kind
+        {
+            Kind::CSpace | Kind::ReleasedCSpace | Kind::AddressSpace => return None,
+            Kind::Thread => Phase::Stop,
+            Kind::Waited => Phase::Waiters,
+            Kind::Plain => Phase::Free,
+            Kind::Ended => Phase::Receivers,
+            Kind::Unreceived => Phase::Unreceived,
+        };
+        Some(Self::at(object, phase))
+    }
+
+    /// The place at which the receivers of `endpoint` are to be woken whose
+    /// receives the free of a sent capability ended.
+    #[must_use]
+    pub const fn sent_receivers(endpoint: Object) -> Self
+    {
+        Self::at(endpoint, Phase::SentReceivers)
+    }
+
+    /// The object under teardown.
+    #[must_use]
+    pub const fn object(&self) -> Object
+    {
+        self.object
+    }
+
+    /// Make the next step. After [`Step::Done`] the object is gone, or its
+    /// reference is, and the place is not used again.
+    pub fn step<S: Objects>(&mut self, s: &mut S) -> Step
+    {
+        let object = self.object;
+        let next = match self.phase
+        {
+            Phase::Receivers | Phase::SentReceivers =>
+            {
+                if s.wake_receivers(object, &mut self.at) == Step::More
+                {
+                    return Step::More;
+                }
+                if self.phase == Phase::SentReceivers
+                {
+                    s.release_sent(object);
+                }
+                else if s.release_reference(object)
+                {
+                    s.free(object);
+                }
+                return Step::Done;
+            }
+            Phase::Unreceived =>
+            {
+                if s.release_waiters(object, &mut self.at) == Step::More
+                {
+                    return Step::More;
+                }
+                if s.release_reference(object)
+                {
+                    s.free(object);
+                }
+                return Step::Done;
+            }
+            Phase::Stop => match s.stop_thread(object)
+            {
+                Stopped::Yes => Phase::FreeThread,
+                Stopped::Observed => Phase::Observers,
+                Stopped::GivenAway => return Step::Done,
+            },
+            Phase::Observers =>
+            {
+                if s.release_thread_observers(object) == Step::More
+                {
+                    return Step::More;
+                }
+                Phase::FreeThread
+            }
+            Phase::FreeThread =>
+            {
+                s.free_thread(object);
+                return Step::Done;
+            }
+            Phase::Waiters =>
+            {
+                if s.release_waiters(object, &mut self.at) == Step::More
+                {
+                    return Step::More;
+                }
+                if !s.has_storage(object)
+                {
+                    s.free(object);
+                    return Step::Done;
+                }
+                Phase::Storage
+            }
+            Phase::Storage =>
+            {
+                if s.clear_storage(object, &mut self.at) == Step::More
+                {
+                    return Step::More;
+                }
+                Phase::Free
+            }
+            Phase::Free =>
+            {
+                s.free(object);
+                return Step::Done;
+            }
+        };
+        *self = Self::at(object, next);
+        Step::More
+    }
+}
+
+/// The kernel's steps for a capability or address space, and for everything it
+/// leaves unreferenced. Each does a bounded part of a teardown, holds nothing
 /// when it returns, and keeps its own place in a walk until the walk is done.
 pub trait Steps
 {
     /// What a teardown leaves to whoever makes its last step.
     type Left;
+    /// The steps for the other objects.
+    type Objects: Objects;
+
+    fn objects(&mut self) -> &mut Self::Objects;
 
     /// Take the object left unreferenced most recently off the stack.
     fn next(&mut self) -> Option<Object>;
@@ -139,21 +369,8 @@ pub trait Steps
     /// its death observers.
     fn drop_aspace(&mut self, aspace: Object);
 
-    /// Stop `thread` and take it out of every wait.
-    fn stop_thread(&mut self, thread: Object) -> Stopped;
-    /// Free `thread`, whose observers are released.
-    fn free_thread(&mut self, thread: Object);
     /// Release a batch of the observers taken last.
     fn release_observers(&mut self) -> Step;
-
-    /// Release a batch of `source`'s waiters, and of its members.
-    fn release_waiters(&mut self, source: Object) -> Step;
-    /// Release the reference that came with [`Released::Unreceived`].
-    fn release_reference(&mut self, endpoint: Object);
-    /// Clear a batch of the storage of `source`, which nothing uses any more.
-    fn clear_storage(&mut self, source: Object) -> Step;
-    /// Free an object in one step.
-    fn free(&mut self, object: Object);
 
     /// Go on to the next group of the donations `owner` was funded by, those
     /// that share a Memory object; `false` once every group has gone back.
@@ -280,27 +497,16 @@ pub fn teardown<S: Steps>(mut steps: S, first: Object) -> impl Future<Output = S
                     walk!(pace, s.release_observers());
                     Apart(pin!(donations(s, &mut pace, object))).await;
                 }
-                Kind::Thread =>
+                kind @ (Kind::Thread
+                | Kind::Waited
+                | Kind::Plain
+                | Kind::Ended
+                | Kind::Unreceived) =>
                 {
-                    pace.next().await;
-                    if s.stop_thread(object) == Stopped::Yes
+                    if let Some(mut place) = Place::first(object, kind)
                     {
-                        walk!(pace, s.release_observers());
-                        pace.next().await;
-                        s.free_thread(object);
+                        walk!(pace, place.step(s.objects()));
                     }
-                }
-                Kind::Waited =>
-                {
-                    walk!(pace, s.release_waiters(object));
-                    walk!(pace, s.clear_storage(object));
-                    pace.next().await;
-                    s.free(object);
-                }
-                Kind::Plain =>
-                {
-                    pace.next().await;
-                    s.free(object);
                 }
             }
             let Some(next) = s.next()
@@ -334,8 +540,8 @@ async fn cspace<S: Steps>(s: &mut S, pace: &mut Pace, cspace: Object)
             Released::Done => break,
             Released::Unreceived(endpoint) =>
             {
-                walk!(pace, s.release_waiters(endpoint));
-                s.release_reference(endpoint);
+                let mut waiters = Place::at(endpoint, Phase::Unreceived);
+                walk!(pace, waiters.step(s.objects()));
             }
         }
     }

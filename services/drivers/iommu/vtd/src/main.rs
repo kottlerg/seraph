@@ -150,10 +150,11 @@ fn main() -> !
     )]
     let ipc_buf = info.ipc_buffer.cast::<u64>();
 
-    // devmgr installs every block transfer's mapping through this driver, so
-    // a core written while it is held would wait on it: declare it on the
-    // core path before it serves (`procmgr_labels::DECLARE_NO_CORE`). A
-    // refusal leaves its core to the crash service's dump bound.
+    // devmgr maps a filesystem driver's transfer buffers through this driver,
+    // and the mount waits for that, so a core written while it is held can
+    // wait on it: declare it on the core path before it serves
+    // (`procmgr_labels::DECLARE_NO_CORE`). A refusal leaves its core to the
+    // crash service's dump bound.
     // SAFETY: ipc_buf is this thread's registered IPC buffer.
     let _ = unsafe {
         ipc::ipc_call(

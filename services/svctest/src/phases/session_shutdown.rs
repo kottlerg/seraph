@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use ipc::{IpcMessage, sessiond_labels as sl, stop_labels};
 use svctest_fixtures::statements::CONFIG_DIR;
 
+use super::progress::Progress;
 use super::sessiond::{PROMPT, Session, call, fresh_nonce, operator, stop_send};
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
@@ -53,9 +54,6 @@ const HOLDERS: usize = 8;
 /// it held. A registration that arrives later leaves that request a free
 /// thread, and the phase fails.
 const HOLD_SETTLE: Duration = Duration::from_millis(100);
-
-/// How long the phase waits for sessiond to list the hanging reader.
-const READER_WAIT: Duration = Duration::from_secs(5);
 
 /// The name sessiond lists its configuration reader under.
 const READER_NAME: &str = "sessiond-reader";
@@ -172,7 +170,7 @@ impl HungReader
         let thread = std::thread::spawn(move || {
             call(operator, sl::READ_STATEMENT, &[sl::READ_HANG], &[], PHASE)
         });
-        let since = Instant::now();
+        let mut progress = Progress::start();
         loop
         {
             let listed = super::svcmgr::list_candidates(stop, PHASE);
@@ -184,9 +182,14 @@ impl HungReader
                 });
             }
             assert!(
-                !thread.is_finished() && since.elapsed() < READER_WAIT,
-                "{PHASE}: sessiond lists no hanging reader"
+                !thread.is_finished(),
+                "{PHASE}: the read of the hanging reader returned before sessiond listed it"
             );
+            progress.look();
+            if let Some(why) = progress.ended()
+            {
+                panic!("{PHASE}: sessiond lists no hanging reader: {why}");
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }

@@ -40,15 +40,16 @@ pub unsafe fn rebase_serial(_new_base: u64) {}
 /// `_phys_base` is ignored; COM1 is always at I/O port 0x3F8 on x86.
 ///
 /// # Safety
-/// Caller must ensure this is called at most once before any `serial_write_byte`
-/// call, and that I/O port access is permitted in the current privilege level.
+/// Caller must ensure that no other CPU writes to the port meanwhile: at boot,
+/// before any `serial_write_byte` call, or at a wake ([`serial_resume`]); and
+/// that I/O port access is permitted in the current privilege level.
 pub unsafe fn serial_init(_phys_base: u64)
 {
     #[expect(
         clippy::multiple_unsafe_ops_per_block,
         reason = "every write is to a register of COM1, at a constant port offset from its base"
     )]
-    // SAFETY: caller guarantees ring 0 and at-most-once initialization.
+    // SAFETY: caller guarantees ring 0 and that nothing else writes to the port.
     unsafe {
         outb(COM1 + 1, 0x00); // disable all interrupts
         outb(COM1 + 3, 0x80); // DLAB = 1 (access divisor latch)
@@ -58,6 +59,19 @@ pub unsafe fn serial_init(_phys_base: u64)
         outb(COM1 + 2, 0xC7); // enable FIFO, clear, 14-byte threshold
         outb(COM1 + 4, 0x0B); // DTR + RTS + OUT2 (enable IRQs on modem)
     }
+}
+
+/// Program COM1 again on the wake from a sleep, over which it may have lost its
+/// registers, as [`serial_init`] did. A serial driver's own settings are its to
+/// restore (docs/power-management.md § What the kernel restores).
+///
+/// # Safety
+/// Ring 0, on the boot CPU with every other CPU stopped.
+#[cfg(not(test))]
+pub unsafe fn serial_resume()
+{
+    // SAFETY: ring 0, and no other CPU writes to the port (contract).
+    unsafe { serial_init(0) };
 }
 
 /// Write a single byte to COM1, spinning until the transmit buffer is empty.
@@ -81,7 +95,7 @@ pub unsafe fn serial_write_byte(byte: u8)
 /// # Safety
 /// Caller must ensure the port is valid and accessible at the current privilege
 /// level (ring 0 or with appropriate IOPL/IOPB).
-unsafe fn outb(port: u16, val: u8)
+pub(super) unsafe fn outb(port: u16, val: u8)
 {
     // SAFETY: x86 I/O port instruction; caller meets the precondition.
     unsafe {
@@ -98,7 +112,7 @@ unsafe fn outb(port: u16, val: u8)
 ///
 /// # Safety
 /// Same as [`outb`].
-unsafe fn inb(port: u16) -> u8
+pub(super) unsafe fn inb(port: u16) -> u8
 {
     let val: u8;
     // SAFETY: x86 I/O port instruction; caller meets the precondition.

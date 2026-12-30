@@ -16,14 +16,23 @@
 //! live where a host test can pin them. It also holds the registered regions
 //! ([`RegionTable`]): their fresh identifiers, the per-partition bounds,
 //! the badge a region cap carries and the correlator its liveness binding
-//! posts, and the offset and length checks of a region transfer; the event
-//! queues those bindings post to, made as registrations need them
-//! ([`SweepQueues`]); and the record of a request's time
+//! posts, how each stands with devmgr ([`Mapping`]), and the offset and length
+//! checks of a region transfer; the event queues those bindings post to, made as
+//! registrations need them ([`SweepQueues`]); the work the service loop hands the
+//! thread that calls devmgr ([`JobQueue`]); and the record of a request's time
 //! ([`RequestTiming`]), from which the driver logs a request slower than
-//! [`SLOW_REQUEST`] with the reading of where its time went ([`SlowCause`]).
+//! [`SLOW_REQUEST`] with the reading of where its time went ([`SlowCause`]); and
+//! the hold of a system sleep on the device ([`Hold`]), with the control
+//! thread's side of it ([`Relay`]).
+
+mod jobs;
+mod sleep;
 
 use core::fmt;
 use core::time::Duration;
+
+pub use jobs::{JobQueue, Work};
+pub use sleep::{Hold, Relay, Relayed};
 
 use ipc::badge::{Badge, IDENTITY_MASK, Rights};
 use ipc::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
@@ -128,9 +137,10 @@ fn sectors_per_block(block_size: u32) -> u64
 
 /// Partition grants the driver holds something for at once: the live ones,
 /// each of whose endpoints is a member of the service loop's wait set beside
-/// the service endpoint, and the retired ones whose endpoint the reaper has not
-/// deleted yet. One less than the members a wait set can have, the service
-/// endpoint being one. A registration past it is refused
+/// the service endpoint, and the retired ones the driver has not settled, whose
+/// endpoint the reaper has not deleted yet or one of whose regions still counts
+/// ([`MAX_UNSETTLED_REGIONS`]). One less than the members a wait set can have, the
+/// service endpoint being one. A registration past it is refused
 /// (`blk_errors::REGISTER_REJECTED`); `docs/limits.md` classifies the bound.
 pub const MAX_GRANTS: usize = syscall_abi::WAIT_SET_MAX_MEMBERS as usize - 1;
 
@@ -153,12 +163,13 @@ pub struct PartitionBound
 /// names nothing from then on. The table holds one entry per live grant, with
 /// what the driver keeps for the grant, its endpoint, and grows on the heap
 /// with them up to [`MAX_GRANTS`], against which a retired grant counts until
-/// its endpoint is gone ([`Grants::grant_reaped`]).
+/// its endpoint is gone ([`Grants::grant_reaped`]) and its regions are settled.
 pub struct PartitionTable<E>
 {
     entries: Vec<(PartitionBound, E)>,
-    /// Retired grants whose endpoint the reaper has not deleted yet.
-    retired: usize,
+    /// The retired grants not settled yet. Holds room for every live grant too,
+    /// taken at its registration, so retiring one never fails.
+    retired: Vec<Retired>,
     /// Identity of the next fresh partition badge
     /// (`blk_labels::partition_badge`). It only grows, so no badge is minted
     /// twice; it starts above the identity devmgr's badges on the endpoint
@@ -167,6 +178,14 @@ pub struct PartitionTable<E>
     /// or a region badge (of the `blk_labels::REGION` kind). Past the
     /// identity field no badge is minted: that takes 2^48 registrations.
     next_identity: u64,
+}
+
+/// A retired grant the driver still holds something for.
+struct Retired
+{
+    badge: u64,
+    /// The reaper has deleted its endpoint.
+    reaped: bool,
 }
 
 impl<E> Default for PartitionTable<E>
@@ -184,7 +203,7 @@ impl<E> PartitionTable<E>
     {
         Self {
             entries: Vec::new(),
-            retired: 0,
+            retired: Vec::new(),
             next_identity: ipc::devmgr_labels::DRIVER_CLIENT_IDENTITY + 1,
         }
     }
@@ -214,17 +233,23 @@ impl<E> PartitionTable<E>
     /// # Errors
     /// `endpoint`, for an empty range, past [`MAX_GRANTS`], when the
     /// fresh-identity counter has passed the identity field, or when the heap
-    /// cannot grow the table.
+    /// cannot grow the table or the record of its retired grants.
     pub fn register(&mut self, base_lba: u64, length_lba: u64, endpoint: E) -> Result<u64, E>
     {
         let identity = self.next_identity;
-        let held = self.entries.len().saturating_add(self.retired);
+        let held = self.held();
         let Some(badge) = blk_labels::partition_badge(identity)
         else
         {
             return Err(endpoint);
         };
-        if length_lba == 0 || held >= MAX_GRANTS || self.entries.try_reserve(1).is_err()
+        if length_lba == 0
+            || held >= MAX_GRANTS
+            || self.entries.try_reserve(1).is_err()
+            || self
+                .retired
+                .try_reserve(self.entries.len().saturating_add(1))
+                .is_err()
         {
             return Err(endpoint);
         }
@@ -239,8 +264,14 @@ impl<E> PartitionTable<E>
         Ok(identity)
     }
 
-    /// Take the grant `badge` names from the table, counting its endpoint
-    /// as one to be deleted; `None` when it names none.
+    /// The grants that count against [`MAX_GRANTS`].
+    fn held(&self) -> usize
+    {
+        self.entries.len().saturating_add(self.retired.len())
+    }
+
+    /// Take the grant `badge` names from the table, counting it as a retired
+    /// one; `None` when it names none.
     fn remove(&mut self, badge: u64) -> Option<E>
     {
         let at = self
@@ -248,7 +279,10 @@ impl<E> PartitionTable<E>
             .iter()
             .position(|(b, _)| b.badge == badge && badge != 0)?;
         let (_, endpoint) = self.entries.swap_remove(at);
-        self.retired = self.retired.saturating_add(1);
+        self.retired.push(Retired {
+            badge,
+            reaped: false,
+        });
         Some(endpoint)
     }
 }
@@ -267,9 +301,11 @@ pub const MAX_REGIONS_PER_PARTITION: usize = 4;
 
 /// Registrations of one partition the driver holds something for at once: its
 /// live regions, and its ended ones not settled yet. An ended region holds a
-/// place in a sweep queue ([`SweepQueues`]) until the service loop has applied
-/// its sole-reference post, and one in the reaper's queue (`cap_reaper::Reaper`)
-/// until its capabilities are gone. Twice [`MAX_REGIONS_PER_PARTITION`], so a client
+/// place in a sweep queue ([`SweepQueues`]) and its liveness Notification until
+/// the service loop has applied its sole-reference post, which comes once the
+/// client has deleted its liveness cap, and one in the queue of the thread that
+/// unmaps it ([`JobQueue`]) and then the reaper's (`cap_reaper::Reaper`) until its
+/// other capabilities are gone. Twice [`MAX_REGIONS_PER_PARTITION`], so a client
 /// that replaces every region it holds is never refused for the ones it gave
 /// up, while one that registers and unregisters in a loop spends its own room
 /// and no other partition's; `docs/limits.md` classifies the bound.
@@ -277,15 +313,39 @@ pub const MAX_UNSETTLED_REGIONS: usize = 2 * MAX_REGIONS_PER_PARTITION;
 
 /// Badge of the SEND on its own service endpoint through which the driver's
 /// sweeper thread hands the service loop each sole-reference post, so every
-/// change to the region table is made on the service loop's thread: the one
-/// badge the driver mints of its own kind (`blk_labels::DRIVER`).
+/// change to the region table is made on the service loop's thread: a badge of the
+/// driver's own kind (`blk_labels::DRIVER`), as [`DMA_BADGE`] is.
 pub const SWEEPER_BADGE: u64 = Badge::with_identity_bits(blk_labels::DRIVER, Rights::NONE, 1).raw();
+
+/// Badge of the SEND on its own service endpoint through which the thread that
+/// calls devmgr reports each registration's result to the service loop.
+pub const DMA_BADGE: u64 = Badge::with_identity_bits(blk_labels::DRIVER, Rights::NONE, 2).raw();
+
+/// Badge of the SEND on its own service endpoint through which the control
+/// thread passes devmgr's `SUSPEND` and `RESUME` to the service loop.
+pub const POWER_BADGE: u64 = Badge::with_identity_bits(blk_labels::DRIVER, Rights::NONE, 3).raw();
 
 /// Label of the sweeper thread's request to the service loop: `data[0]` the
 /// correlator of a sole-reference post a sweep queue received, `data[1]` the
 /// key of that queue ([`SweepQueues`]). Served on the driver's own kind
-/// alone ([`SWEEP_TABLE`]). Above every `blk_labels` label.
+/// alone ([`OWN_TABLE`]). Above every `blk_labels` label.
 pub const SWEEP: u64 = 0x100;
+
+/// Label of the devmgr thread's report to the service loop: `data[0]` the
+/// correlator of a region devmgr was asked to map, `data[1]` and `data[2]` the
+/// result ([`Mapping::to_wire`]). The reply is `blk_errors::OUT_OF_BOUNDS` when the
+/// region has ended meanwhile, so the thread ends it ([`Report::Ended`]), and
+/// `SUCCESS` otherwise. Served as [`SWEEP`] is.
+pub const MAPPED: u64 = 0x101;
+
+/// Label of the control thread's request to the service loop to take the device
+/// down ([`Hold::suspend`]), with no data word. The reply is a
+/// `driver_power_labels` code. Served as [`SWEEP`] is.
+pub const SUSPEND: u64 = 0x102;
+
+/// Label of the control thread's request to the service loop to set the device
+/// up again ([`Hold::resume`]); as [`SUSPEND`] otherwise.
+pub const RESUME: u64 = 0x103;
 
 /// The operations of the driver's own threads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -293,24 +353,41 @@ pub enum OwnOp
 {
     /// [`SWEEP`].
     Sweep,
+    /// [`MAPPED`].
+    Mapped,
+    /// [`SUSPEND`].
+    Suspend,
+    /// [`RESUME`].
+    Resume,
 }
 
 /// The table the service loop checks a request from the driver's own threads
 /// against, one whose badge is of the `blk_labels::DRIVER` kind; every other
 /// request is `blk_labels::TABLE`'s.
-pub const SWEEP_TABLE: Table<OwnOp, BadgeLayout> = Table::new(&[Row {
-    op: OwnOp::Sweep,
-    opcode: SWEEP,
-    mask: WHOLE_LABEL,
-    kind: blk_labels::DRIVER,
-    rights: Need::Nothing,
-    words: Count::exactly(2),
-    caps: Count::exactly(0),
-}]);
+pub const OWN_TABLE: Table<OwnOp, BadgeLayout> = Table::new(&[
+    own_row(OwnOp::Sweep, SWEEP, 2),
+    own_row(OwnOp::Mapped, MAPPED, 3),
+    own_row(OwnOp::Suspend, SUSPEND, 0),
+    own_row(OwnOp::Resume, RESUME, 0),
+]);
+
+/// A row of [`OWN_TABLE`]: `op` on the label `opcode`, with `words` data words.
+const fn own_row(op: OwnOp, opcode: u64, words: u8) -> Row<OwnOp>
+{
+    Row {
+        op,
+        opcode,
+        mask: WHOLE_LABEL,
+        kind: blk_labels::DRIVER,
+        rights: Need::Nothing,
+        words: Count::exactly(words),
+        caps: Count::exactly(0),
+    }
+}
 
 const _: () = assert!(
-    SWEEP_TABLE.serves_labels(&[SWEEP]),
-    "the sweep label has no row"
+    OWN_TABLE.serves_labels(&[SWEEP, MAPPED, SUSPEND, RESUME]),
+    "a label of the driver's own threads has no row"
 );
 
 /// One registration: an identifier no earlier registration had, from
@@ -385,16 +462,122 @@ impl RegionAccess
     }
 }
 
-/// A registered region: the partition whose badge registered it, where the
-/// device reaches it, its length, and the device's access.
+/// Why a registered region was not mapped for the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapRefusal
+{
+    /// devmgr is at one of its bounds (`blk_errors::REGION_LIMIT`).
+    Limit,
+    /// Another refusal, or a failed call (`blk_errors::DEVICE_FAULT`).
+    Fault,
+}
+
+/// How a registered region stands with devmgr, which the driver asks on a thread
+/// of its own ([`JobQueue`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mapping
+{
+    /// devmgr has not answered yet.
+    Pending,
+    /// The device reaches the region's first byte at this device address.
+    At(u64),
+    /// The region was not mapped, and serves nothing until its client drops it.
+    Refused(MapRefusal),
+}
+
+impl Mapping
+{
+    /// The `blk_errors` code that says how the region stands: the answer to a
+    /// `BLK_REGION_STATE`, and, but for `SUCCESS`, to a transfer on the region.
+    #[must_use]
+    pub const fn state(self) -> u64
+    {
+        match self
+        {
+            Mapping::Pending => blk_errors::REGION_PENDING,
+            Mapping::At(_) => blk_errors::SUCCESS,
+            Mapping::Refused(MapRefusal::Limit) => blk_errors::REGION_LIMIT,
+            Mapping::Refused(MapRefusal::Fault) => blk_errors::DEVICE_FAULT,
+        }
+    }
+
+    /// The bit the driver signals on the region's liveness Notification once the
+    /// region stands so; 0 for a pending one, which is not signalled.
+    #[must_use]
+    pub const fn signal(self) -> u64
+    {
+        match self
+        {
+            Mapping::Pending => 0,
+            Mapping::At(_) => blk_labels::REGION_READY,
+            Mapping::Refused(MapRefusal::Limit) => blk_labels::REGION_REFUSED_LIMIT,
+            Mapping::Refused(MapRefusal::Fault) => blk_labels::REGION_REFUSED_FAULT,
+        }
+    }
+
+    /// The two words of a [`MAPPED`] report: [`Mapping::state`], and the device
+    /// address of a mapped region.
+    #[must_use]
+    pub const fn to_wire(self) -> [u64; 2]
+    {
+        let addr = match self
+        {
+            Mapping::At(addr) => addr,
+            Mapping::Pending | Mapping::Refused(_) => 0,
+        };
+        [self.state(), addr]
+    }
+
+    /// The result a [`MAPPED`] report's words carry; `None` for words that carry
+    /// none.
+    #[must_use]
+    pub const fn from_wire([state, addr]: [u64; 2]) -> Option<Self>
+    {
+        match state
+        {
+            blk_errors::SUCCESS => Some(Mapping::At(addr)),
+            blk_errors::REGION_LIMIT => Some(Mapping::Refused(MapRefusal::Limit)),
+            blk_errors::DEVICE_FAULT => Some(Mapping::Refused(MapRefusal::Fault)),
+            _ => None,
+        }
+    }
+}
+
+/// Whether the device's access to an ended region was withdrawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Withdrawal
+{
+    /// The device reaches none of the region's frames, a region never mapped
+    /// among those.
+    Done,
+    /// The device may still reach the frames.
+    Failed,
+}
+
+impl Withdrawal
+{
+    /// The bit the driver signals for it on the region's liveness Notification.
+    #[must_use]
+    pub const fn signal(self) -> u64
+    {
+        match self
+        {
+            Withdrawal::Done => blk_labels::REGION_WITHDRAWN,
+            Withdrawal::Failed => blk_labels::REGION_NOT_WITHDRAWN,
+        }
+    }
+}
+
+/// A registered region: the partition whose badge registered it, how it stands
+/// with devmgr, its length, and the device's access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Region
 {
     /// The registering badge: a partition badge or a whole-disk badge. A
     /// transfer on the region is bounded by that badge's range.
     pub partition: u64,
-    /// Device address of the region's first byte, which devmgr returned.
-    pub device_addr: u64,
+    /// Where the device reaches it, once it does.
+    pub mapping: Mapping,
     /// The region's length in bytes, the size of its Memory cap.
     pub len: u64,
     /// The device's access.
@@ -404,15 +587,20 @@ pub struct Region
 impl Region
 {
     /// The device address and byte length of a transfer of `block_count`
-    /// blocks at byte `offset` in the region.
+    /// blocks at byte `offset` in the region, which is mapped.
     ///
-    /// Returns `None` when `offset` is not a multiple of the logical block
-    /// size, when the count is refused by [`Geometry::transfer_len`], or when
+    /// Returns `None` when the region is not mapped, when `offset` is not a multiple of
+    /// the logical block size, when the count is refused by [`Geometry::transfer_len`], or when
     /// the run passes the region's end; the driver answers each with
     /// `blk_errors::INVALID_MEMORY_CAP`.
     #[must_use]
     pub fn span(&self, geometry: Geometry, offset: u64, block_count: u64) -> Option<(u64, u32)>
     {
+        let Mapping::At(device_addr) = self.mapping
+        else
+        {
+            return None;
+        };
         if !offset.is_multiple_of(u64::from(geometry.block_size))
         {
             return None;
@@ -422,7 +610,7 @@ impl Region
         {
             return None;
         }
-        Some((self.device_addr.checked_add(offset)?, len))
+        Some((device_addr.checked_add(offset)?, len))
     }
 }
 
@@ -438,10 +626,15 @@ struct Entry<K>
 /// An ended region the driver still holds something for, charged to the badge
 /// it was registered through until its post is applied and its capabilities
 /// are gone.
-struct Ended
+struct Ended<K>
 {
     id: RegionId,
     partition: u64,
+    kept: K,
+    /// It ended while devmgr was asked to map it, so the thread that asked ends
+    /// it when it reports ([`Report::Ended`]). Never cleared: a report made
+    /// again gets the same answer.
+    ends_at_report: bool,
     /// Its post is still to be applied.
     awaits_post: bool,
     /// The reaper has not reported it done.
@@ -456,39 +649,57 @@ pub enum Post<K>
     /// The region was live: its client holds no liveness cap any more. It
     /// has left the table; the caller unregisters the returned region.
     Ended(RegionId, Region, K),
-    /// The post names no live region: one its client unregistered or its
-    /// partition's retire ended, whose binding posted at that release and
-    /// which it settles, or a value no registration takes.
+    /// The post was the last thing an ended region waited for: the caller deletes
+    /// the liveness cap kept for it, which nobody else holds a copy of.
+    Settled(K),
+    /// The post names no live region and settles none: an ended one whose other
+    /// capabilities are still to go, or a value no registration takes.
     Stale,
+}
+
+/// What a report of devmgr's answer did to the region table
+/// ([`RegionTable::report`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Report<K>
+{
+    /// The region stands as reported; the caller signals its client.
+    Recorded(K),
+    /// The region ended while devmgr was asked, so the thread that asked unmaps
+    /// it and ends its capabilities.
+    Ended,
+    /// The region's result was known already, the report being made again after
+    /// its answer was lost.
+    Known,
 }
 
 /// The driver's registered regions, one heap entry for each live region.
 ///
 /// A registration is admitted ([`RegionTable::admit`]), which takes its
 /// identifier and the room for its entry, and inserted once the driver has
-/// mapped the region and made its capabilities ([`RegionTable::insert`]). A
-/// region leaves the table, its entry with it, at its client's
+/// made its capabilities ([`RegionTable::insert`]), its mapping
+/// [`Mapping::Pending`] until devmgr's answer is reported
+/// ([`RegionTable::report`]). A region leaves the table, its entry with it, at its client's
 /// unregistration ([`RegionTable::remove`]), at its partition's retire
 /// ([`RegionTable::remove_one_of`]), or at its sole-reference post while it
 /// is live, the end of its client's lease ([`RegionTable::post`]). The post
 /// a removed region's binding still owes names no region, since no
 /// identifier is taken twice, and the region stays charged to its partition
 /// until that post is applied and the reaper has reported its capabilities
-/// gone ([`RegionTable::reaped`]). The table grows with the regions; no count
-/// bounds it but [`MAX_REGIONS_PER_PARTITION`] and [`MAX_UNSETTLED_REGIONS`]
-/// for each partition. Only the service loop's thread touches it.
+/// gone ([`RegionTable::reaped`]); what was kept with it is given back then. The table
+/// grows with the regions; no count bounds it but [`MAX_REGIONS_PER_PARTITION`] and
+/// [`MAX_UNSETTLED_REGIONS`] for each partition. Only the service loop's thread touches it.
 pub struct RegionTable<K>
 {
     entries: Vec<Entry<K>>,
     /// The ended regions still charged. Holds room for every live region too,
     /// taken at its admission, so ending one never fails.
-    ended: Vec<Ended>,
+    ended: Vec<Ended<K>>,
     /// Next fresh identifier. It only grows, to one past the identity
     /// field at most: reaching that takes 2^48 registrations.
     next_id: u64,
 }
 
-impl<K> Default for RegionTable<K>
+impl<K: Copy> Default for RegionTable<K>
 {
     fn default() -> Self
     {
@@ -496,7 +707,7 @@ impl<K> Default for RegionTable<K>
     }
 }
 
-impl<K> RegionTable<K>
+impl<K: Copy> RegionTable<K>
 {
     /// An empty table.
     #[must_use]
@@ -603,6 +814,8 @@ impl<K> RegionTable<K>
         self.ended.push(Ended {
             id: e.id,
             partition: e.region.partition,
+            kept: e.kept,
+            ends_at_report: e.region.mapping == Mapping::Pending,
             awaits_post: true,
             awaits_reap: true,
         });
@@ -636,6 +849,33 @@ impl<K> RegionTable<K>
         self.entries.len()
     }
 
+    /// Regions the driver holds something for, over every partition.
+    fn held(&self) -> usize
+    {
+        self.entries.len().saturating_add(self.ended.len())
+    }
+
+    /// Record `mapping`, devmgr's answer for the region `id` names, which was
+    /// pending. A report made twice changes nothing the second time and is
+    /// answered as the first was.
+    pub fn report(&mut self, id: RegionId, mapping: Mapping) -> Report<K>
+    {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.id == id)
+        {
+            if e.region.mapping != Mapping::Pending
+            {
+                return Report::Known;
+            }
+            e.region.mapping = mapping;
+            return Report::Recorded(e.kept);
+        }
+        if self.ended.iter().any(|e| e.id == id && e.ends_at_report)
+        {
+            return Report::Ended;
+        }
+        Report::Known
+    }
+
     /// Take the live region `id` names from the table, returning it and
     /// what was kept with it. `None` when `id` names no live region.
     pub fn remove(&mut self, id: RegionId) -> Option<(Region, K)>
@@ -655,33 +895,37 @@ impl<K> RegionTable<K>
             return Post::Stale;
         };
         let ended = self.remove(id);
-        self.settle(id, |e| e.awaits_post = false);
-        match ended
+        let settled = self.settle(id, |e| e.awaits_post = false);
+        match (ended, settled)
         {
-            Some((region, kept)) => Post::Ended(id, region, kept),
-            None => Post::Stale,
+            (Some((region, kept)), _) => Post::Ended(id, region, kept),
+            (None, Some(kept)) => Post::Settled(kept),
+            (None, None) => Post::Stale,
         }
     }
 
-    /// The reaper has deleted every capability of the ended region `id`
-    /// names: the driver holds nothing more for it once its post is applied
-    /// too. A region that is live, or settled, is left as it is.
-    pub fn reaped(&mut self, id: RegionId)
+    /// The reaper has deleted the capabilities of the ended region `id` names,
+    /// but for its liveness cap: the driver holds nothing more for it once its
+    /// post is applied too. Returns what was kept with a region that this
+    /// settles, whose liveness cap the caller then deletes. A region that is
+    /// live, or settled, is left as it is.
+    pub fn reaped(&mut self, id: RegionId) -> Option<K>
     {
-        self.settle(id, |e| e.awaits_reap = false);
+        self.settle(id, |e| e.awaits_reap = false)
     }
 
     /// Record `event` on the ended region `id` names, and drop its charge
-    /// once nothing of it is left to come.
-    fn settle(&mut self, id: RegionId, event: impl Fn(&mut Ended))
+    /// once nothing of it is left to come, returning what was kept with it.
+    fn settle(&mut self, id: RegionId, event: impl Fn(&mut Ended<K>)) -> Option<K>
     {
-        self.ended.retain_mut(|e| {
-            if e.id == id
-            {
-                event(e);
-            }
-            e.awaits_post || e.awaits_reap
-        });
+        let at = self.ended.iter().position(|e| e.id == id)?;
+        let ended = self.ended.get_mut(at)?;
+        event(ended);
+        if ended.awaits_post || ended.awaits_reap
+        {
+            return None;
+        }
+        Some(self.ended.swap_remove(at).kept)
     }
 }
 
@@ -865,8 +1109,9 @@ impl SweepQueues
     }
 }
 
-// The live grants and the whole-disk badge, each at its bound, leave room in the
-// sweep queues: no client's registrations can refuse another's.
+// The grants, a retired one until its regions are settled, and the whole-disk
+// badge, each at its bound, leave room in the sweep queues: no client's
+// registrations can refuse another's.
 const _: () = {
     let mut capacity = 0;
     let mut queue = 0;
@@ -952,7 +1197,7 @@ pub struct Grants<K, E>
     unsettled: Option<u64>,
 }
 
-impl<K, E> Default for Grants<K, E>
+impl<K: Copy, E> Default for Grants<K, E>
 {
     fn default() -> Self
     {
@@ -960,7 +1205,7 @@ impl<K, E> Default for Grants<K, E>
     }
 }
 
-impl<K, E> Grants<K, E>
+impl<K: Copy, E> Grants<K, E>
 {
     /// No grant and no region.
     #[must_use]
@@ -1012,22 +1257,23 @@ impl<K, E> Grants<K, E>
     /// After a send of the service loop's reply: keep the grant
     /// [`Grants::await_delivery`] marked when the reply was delivered, and
     /// retire it when it was [`Delivery::Lost`], since no cap carries its badge and no
-    /// `BLK_RETIRE_PARTITION` can name it. Returns what was kept with the grant
-    /// retired, for the caller to end; `None` when the grant was kept or none
-    /// waited. Nothing waits afterwards.
+    /// `BLK_RETIRE_PARTITION` can name it. Returns the partition badge of the
+    /// grant retired and what was kept with it, for the caller to end; `None` when the
+    /// grant was kept or none waited. Nothing waits afterwards.
     ///
     /// No region was registered through the retired badge: a registration is
     /// a request sent on a cap carrying it, and none was delivered.
-    pub fn settle_delivery(&mut self, outcome: Delivery) -> Option<E>
+    pub fn settle_delivery(&mut self, outcome: Delivery) -> Option<(u64, E)>
     {
         let identity = self.unsettled.take()?;
         if outcome == Delivery::Delivered
         {
             return None;
         }
-        self.retire(identity, |_, _, _| {
+        let endpoint = self.retire(identity, |_, _, _| {
             debug_assert!(false, "an undelivered grant has no region");
-        })
+        })?;
+        Some((blk_labels::partition_badge(identity)?, endpoint))
     }
 
     /// What a request carrying `badge` reaches; `None` for every badge
@@ -1046,9 +1292,9 @@ impl<K, E> Grants<K, E>
     /// later request carrying it is served, and end every live region
     /// registered through it, each handed to `release` to unmap and to
     /// have its capabilities reaped. Returns what was kept with the grant, for
-    /// the caller to end, which counts against [`MAX_GRANTS`] until
-    /// [`Grants::grant_reaped`]; `None`, changing nothing, when `identity`
-    /// names no live grant.
+    /// the caller to end; the grant counts against [`MAX_GRANTS`] until
+    /// [`Grants::grant_reaped`] and until its regions are settled. `None`,
+    /// changing nothing, when `identity` names no live grant.
     pub fn retire(
         &mut self,
         identity: u64,
@@ -1064,10 +1310,37 @@ impl<K, E> Grants<K, E>
         Some(endpoint)
     }
 
-    /// The reaper has deleted the endpoint of one retired grant.
-    pub fn grant_reaped(&mut self)
+    /// The reaper has deleted the endpoint of the retired grant whose partition
+    /// badge `badge` is.
+    pub fn grant_reaped(&mut self, badge: u64)
     {
-        self.partitions.retired = self.partitions.retired.saturating_sub(1);
+        if let Some(grant) = self
+            .partitions
+            .retired
+            .iter_mut()
+            .find(|grant| grant.badge == badge)
+        {
+            grant.reaped = true;
+        }
+        self.settle_grants();
+    }
+
+    /// Count the retired grants no more of which the endpoint is gone and every
+    /// region settled.
+    fn settle_grants(&mut self)
+    {
+        let regions = &self.regions;
+        self.partitions
+            .retired
+            .retain(|grant| !grant.reaped || regions.ended_of(grant.badge) != 0);
+    }
+
+    /// The grants and regions the driver holds something for, each of which puts
+    /// one job in the [`JobQueue`] at a time at most.
+    #[must_use]
+    pub fn held(&self) -> usize
+    {
+        self.partitions.held().saturating_add(self.regions.held())
     }
 
     /// Take the identifier of a region registered through `badge`, which it
@@ -1108,17 +1381,27 @@ impl<K, E> Grants<K, E>
         self.regions.remove(id)
     }
 
+    /// Record devmgr's answer for a region ([`RegionTable::report`]).
+    pub fn report(&mut self, id: RegionId, mapping: Mapping) -> Report<K>
+    {
+        self.regions.report(id, mapping)
+    }
+
     /// Apply a sole-reference post ([`RegionTable::post`]).
     pub fn post(&mut self, correlator: u64) -> Post<K>
     {
-        self.regions.post(correlator)
+        let post = self.regions.post(correlator);
+        self.settle_grants();
+        post
     }
 
     /// The reaper has ended the capabilities of the region `id` names
     /// ([`RegionTable::reaped`]).
-    pub fn reaped(&mut self, id: RegionId)
+    pub fn reaped(&mut self, id: RegionId) -> Option<K>
     {
-        self.regions.reaped(id);
+        let settled = self.regions.reaped(id);
+        self.settle_grants();
+        settled
     }
 
     /// Live regions registered through `badge`.
@@ -1885,9 +2168,18 @@ mod tests
     {
         Region {
             partition,
-            device_addr: 0x10_0000,
+            mapping: Mapping::At(0x10_0000),
             len: 0x1_0000,
             access: RegionAccess::DeviceReadsWrites,
+        }
+    }
+
+    /// A region devmgr has not answered for.
+    fn pending(partition: u64) -> Region
+    {
+        Region {
+            mapping: Mapping::Pending,
+            ..region(partition)
         }
     }
 
@@ -1967,36 +2259,85 @@ mod tests
     // Defect caught: a client's request served as the sweeper's, which would
     // end another client's region, or the sweeper's refused.
     #[test]
-    fn the_sweep_label_is_served_on_the_drivers_own_badge_alone()
+    fn the_drivers_own_labels_are_served_on_its_own_badges_alone()
     {
         use ipc::gate::Refusal;
-        let decide =
-            |badge, words, caps| SWEEP_TABLE.admit(SWEEP, badge, words, caps).map(|a| a.op);
-        assert_eq!(decide(SWEEPER_BADGE, 2, 0), Ok(OwnOp::Sweep));
-        for badge in [
-            0,
-            ipc::devmgr_labels::driver_badge(blk_labels::MOUNT_AUTHORITY),
-            blk_labels::partition_badge(2).unwrap(),
-            RegionId(1).badge(),
+        for (label, own, op, words) in [
+            (SWEEP, SWEEPER_BADGE, OwnOp::Sweep, 2),
+            (MAPPED, DMA_BADGE, OwnOp::Mapped, 3),
+            (SUSPEND, POWER_BADGE, OwnOp::Suspend, 0),
+            (RESUME, POWER_BADGE, OwnOp::Resume, 0),
         ]
         {
-            assert_eq!(decide(badge, 2, 0), Err(Refusal::WrongKind));
-        }
-        assert_eq!(decide(SWEEPER_BADGE, 1, 0), Err(Refusal::WordCount));
-        assert_eq!(decide(SWEEPER_BADGE, 2, 1), Err(Refusal::CapCount));
-        assert_eq!(
-            blk_labels::TABLE.admit(SWEEP, SWEEPER_BADGE, 2, 0),
-            Err(Refusal::UnknownLabel)
-        );
-        for label in blk_labels::LABELS
-        {
+            let decide =
+                |badge, words, caps| OWN_TABLE.admit(label, badge, words, caps).map(|a| a.op);
+            assert_eq!(decide(own, words, 0), Ok(op));
+            for badge in [
+                0,
+                ipc::devmgr_labels::driver_badge(blk_labels::MOUNT_AUTHORITY),
+                blk_labels::partition_badge(2).unwrap(),
+                RegionId(1).badge(),
+            ]
+            {
+                assert_eq!(decide(badge, words, 0), Err(Refusal::WrongKind));
+            }
+            assert_eq!(decide(own, words + 1, 0), Err(Refusal::WordCount));
+            assert_eq!(decide(own, words, 1), Err(Refusal::CapCount));
             assert_eq!(
-                blk_labels::TABLE
-                    .admit(label, SWEEPER_BADGE, 2, 0)
-                    .map(|a| a.op),
-                Err(Refusal::WrongKind)
+                blk_labels::TABLE.admit(label, own, words, 0),
+                Err(Refusal::UnknownLabel)
+            );
+            for client in blk_labels::LABELS
+            {
+                assert_eq!(
+                    blk_labels::TABLE.admit(client, own, 2, 0).map(|a| a.op),
+                    Err(Refusal::WrongKind)
+                );
+            }
+        }
+        assert_ne!(SWEEPER_BADGE, DMA_BADGE);
+        assert!(![SWEEPER_BADGE, DMA_BADGE].contains(&POWER_BADGE));
+    }
+
+    // Defect caught: a region that waits for devmgr, or that devmgr refused,
+    // programmed into the device; a result lost or read as another between the
+    // thread that asks devmgr and the service loop; or a state whose signal and
+    // answer tell the client two things.
+    #[test]
+    fn a_mapping_says_the_same_on_the_wire_in_the_signal_and_in_the_answer()
+    {
+        use ipc::blk_region::{Mapped, Seen, mapped};
+        let g = Geometry {
+            block_size: 512,
+            capacity: 1 << 20,
+        };
+        let limit = Mapping::Refused(MapRefusal::Limit);
+        let fault = Mapping::Refused(MapRefusal::Fault);
+        for (mapping, state) in [
+            (Mapping::At(0), Mapped::Ready),
+            (Mapping::At(0x7000), Mapped::Ready),
+            (limit, Mapped::Refused(blk_errors::REGION_LIMIT)),
+            (fault, Mapped::Refused(blk_errors::DEVICE_FAULT)),
+        ]
+        {
+            assert_eq!(Mapping::from_wire(mapping.to_wire()), Some(mapping));
+            assert_eq!(
+                mapped(|_| Seen::Signal(mapping.signal()), || unreachable!()),
+                state
+            );
+            assert_eq!(mapped(|_| Seen::Nothing, || Some(mapping.state())), state);
+            let r = Region {
+                mapping,
+                ..region(1)
+            };
+            assert_eq!(
+                r.span(g, 0, 1).is_some(),
+                mapping.state() == blk_errors::SUCCESS
             );
         }
+        assert_eq!(Mapping::Pending.signal(), 0);
+        assert_eq!(Mapping::from_wire(Mapping::Pending.to_wire()), None);
+        assert_eq!(pending(1).span(g, 0, 1), None);
     }
 
     #[test]
@@ -2107,7 +2448,7 @@ mod tests
             assert_eq!(t.post(id.correlator()), Post::Stale);
             assert!(q.posted(key));
             assert_eq!(t.admit(1), None, "its capabilities are still to go");
-            t.reaped(id);
+            assert_eq!(t.reaped(id), Some(()));
             let again = t.admit(1).expect("the settled region's room");
             t.insert(again, region(1), ()).unwrap();
             assert!(t.remove(again).is_some());
@@ -2119,29 +2460,82 @@ mod tests
     #[test]
     fn an_ended_region_is_charged_until_its_post_and_its_reap_in_either_order()
     {
-        let mut t: RegionTable<()> = RegionTable::new();
+        let mut t: RegionTable<u8> = RegionTable::new();
         for post_first in [true, false]
         {
             let id = t.admit(1).unwrap();
-            t.insert(id, region(1), ()).unwrap();
-            t.reaped(id);
+            t.insert(id, region(1), 7).unwrap();
+            assert_eq!(t.reaped(id), None);
             assert!(t.get(id).is_some(), "a live region is not reaped");
             if post_first
             {
-                assert_eq!(t.post(id.correlator()), Post::Ended(id, region(1), ()));
+                assert_eq!(t.post(id.correlator()), Post::Ended(id, region(1), 7));
                 assert_eq!(t.ended_of(1), 1);
-                t.reaped(id);
+                assert_eq!(t.reaped(id), Some(7), "the caller deletes the liveness cap");
             }
             else
             {
                 assert!(t.remove(id).is_some());
-                t.reaped(id);
+                assert_eq!(t.reaped(id), None, "the client holds its liveness cap");
                 assert_eq!(t.ended_of(1), 1);
-                assert_eq!(t.post(id.correlator()), Post::Stale);
+                assert_eq!(t.post(id.correlator()), Post::Settled(7));
             }
             assert_eq!(t.ended_of(1), 0);
         }
         assert!(t.ended.is_empty());
+    }
+
+    // Defect caught: a region that ends while devmgr is asked to map it left
+    // mapped, since neither the service loop nor the asking thread ends it, or
+    // ended by both, when the report is made again after its answer was lost and
+    // whatever settles the region meanwhile.
+    #[test]
+    fn exactly_one_side_ends_a_region_whenever_devmgr_answers()
+    {
+        for refused in [false, true]
+        {
+            let answer = if refused
+            {
+                Mapping::Refused(MapRefusal::Limit)
+            }
+            else
+            {
+                Mapping::At(0x5000)
+            };
+            // The report first: the service loop ends the region at its address.
+            let mut t: RegionTable<u8> = RegionTable::new();
+            let id = t.admit(1).unwrap();
+            t.insert(id, pending(1), 3).unwrap();
+            assert_eq!(t.report(id, answer), Report::Recorded(3));
+            assert_eq!(t.report(id, answer), Report::Known);
+            assert_eq!(t.get(id).unwrap().mapping, answer);
+            assert_eq!(t.remove(id).unwrap().0.mapping, answer);
+            assert_eq!(t.report(id, answer), Report::Known);
+            assert_eq!(t.post(id.correlator()), Post::Stale);
+            assert_eq!(t.report(id, answer), Report::Known);
+
+            // The end first, by the client or by its death: the report ends it.
+            for died in [false, true]
+            {
+                let id = t.admit(1).unwrap();
+                t.insert(id, pending(1), 4).unwrap();
+                if died
+                {
+                    assert_eq!(t.post(id.correlator()), Post::Ended(id, pending(1), 4));
+                }
+                else
+                {
+                    assert_eq!(t.remove(id), Some((pending(1), 4)));
+                    assert_eq!(t.post(id.correlator()), Post::Stale);
+                }
+                assert_eq!(t.report(id, answer), Report::Ended);
+                assert_eq!(t.report(id, answer), Report::Ended);
+                assert_eq!(t.reaped(id), Some(4));
+            }
+        }
+        // A report that names nothing changes nothing.
+        let mut t: RegionTable<u8> = RegionTable::new();
+        assert_eq!(t.report(RegionId(9), Mapping::At(0)), Report::Known);
     }
 
     // Defect caught: a client that replaces every region it holds refused for
@@ -2605,7 +2999,7 @@ mod tests
             .map(|_| {
                 let badge = g.register_partition(0, 64, 'e').unwrap();
                 g.await_delivery(badge);
-                assert_eq!(g.settle_delivery(Delivery::Lost), Some('e'));
+                assert_eq!(g.settle_delivery(Delivery::Lost), Some((badge, 'e')));
                 badge
             })
             .collect();
@@ -2633,22 +3027,35 @@ mod tests
 
     // Defect caught: a grant past the members the service loop's wait set can
     // hold, a refused registration's endpoint lost, or a retired grant's
-    // endpoint counted no more while the reaper still has it, or for good.
+    // endpoint counted no more while the reaper still has it, or for good; or a
+    // retired grant counted no more while its holder keeps a liveness cap, so that
+    // holders of retired grants fill the sweep queues.
     #[test]
-    fn a_grant_counts_against_the_bound_until_its_endpoint_is_gone()
+    fn a_grant_counts_against_the_bound_until_nothing_of_it_is_left()
     {
         let mut g: Grants<u8, char> = Grants::new();
         let ids: Vec<u64> = (0..MAX_GRANTS)
             .map(|_| g.register_partition(0, 1, 'e').unwrap())
             .collect();
         assert_eq!(g.register_partition(0, 1, 'x'), Err('x'));
+        let region = grant_region(&mut g, ids[2], 5);
         assert_eq!(g.retire(ids[0], |_, _, _| {}), Some('e'));
         assert_eq!(g.endpoint(ids[0]), None);
         assert_eq!(g.endpoint(ids[1]), Some(&'e'));
         assert_eq!(g.register_partition(0, 1, 'x'), Err('x'));
-        g.grant_reaped();
+        g.grant_reaped(ids[0]);
         g.register_partition(0, 1, 'x').unwrap();
         assert_eq!(g.register_partition(0, 1, 'x'), Err('x'));
+        assert_eq!(g.held(), MAX_GRANTS + 1);
+
+        // A grant retired with a region: each of the three ends is waited for.
+        assert_eq!(g.retire(ids[2], |_, _, _| {}), Some('e'));
+        assert_eq!(g.reaped(region), None);
+        g.grant_reaped(ids[2]);
+        assert_eq!(g.register_partition(0, 1, 'x'), Err('x'));
+        assert_eq!(g.post(region.correlator()), Post::Settled(5));
+        g.register_partition(0, 1, 'x').unwrap();
+        assert_eq!(g.held(), MAX_GRANTS);
     }
 
     #[test]

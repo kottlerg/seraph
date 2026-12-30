@@ -62,9 +62,10 @@ when it exits on its own.
    § Message-Signaled Interrupts).
 6. A block driver and an IOMMU driver MUST declare themselves on the core path at startup, before
    they serve a request (`procmgr_labels::DECLARE_NO_CORE`, sent on their own procmgr cap): the
-   crash service writes a core to the root filesystem through the block driver beneath it, whose
-   every transfer devmgr maps through the IOMMU driver, so a core of either would wait on the
-   driver it describes, and the declaration tells the crash service to write none
+   crash service writes a core to the root filesystem through the block driver beneath it, and that
+   filesystem's mount waits for devmgr to map its transfer buffers through the IOMMU driver, so a
+   core of either could wait on the driver it describes, and the declaration tells the crash service
+   to write none
    ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md) § Label 26: `DECLARE_NO_CORE`).
    vfsd, each filesystem driver and devmgr declare themselves the same way.
 7. A driver SHOULD use shared library crates (e.g. `services/drivers/virtio/core/`) where
@@ -76,29 +77,30 @@ when it exits on its own.
 
 devmgr withdraws every driver it does not, or no longer, serves: one that dies, fails its device
 setup, overruns its settle bound, or that devmgr cannot record or serve. For a driver bound to a PCI
-device it takes the device from the driver in an order that frees the driver's memory only once the
-device's DMA is confirmed stopped or blocked: it first withdraws the device's DMA capability,
-revoking every copy and dropping the device's mappings, which also blocks the device where an
-IOMMU confines it (the IOMMU driver's `BLOCK`); then it clears the function's Bus Master
+device it takes the device from the driver in an order that ends a running driver without a fault
+and frees the driver's memory only once the device's DMA is confirmed stopped or blocked: it first
+destroys the driver, no thread of which runs once procmgr has replied; then withdraws the device's
+DMA capability, revoking every copy and dropping the device's mappings, which also blocks the device
+where an IOMMU confines it (the IOMMU driver's `BLOCK`); then it clears the function's Bus Master
 Enable through a configuration-page cap it keeps and no driver holds, so the device issues no
-further DMA; revokes the driver's mappings of its BARs; sets the function's Command Interrupt
-Disable bit and clears its MSI Enable and MSI-X Enable bits, MSI-X's Function Mask set, through
-the same cap; runs the reset
-the driver's declaration names (the VirtIO status reset, `device_status` 0 complete once the
-status reads back 0 within `RESET_TIMEOUT`, or a PCI Express Function Level Reset, complete once
-the function answers after `FLR_COMPLETION_MS`; or none, and a device with none is never confirmed
-quiet); and destroys the driver. Every driver of a DMA declaration is created
-`CREATE_DMA_HOLD`, so procmgr holds its memory after its death, however it died, until devmgr
-releases it, which devmgr does only when the IOMMU blocked the device, or when the Bus Master
-Enable read-back is clear, every BAR copy is revoked and the reset is confirmed; otherwise the
-memory stays quarantined for the rest of the boot. A driver that dies while its device asserts a
-shared level-triggered line leaves the line's other receivers no assertion to loop on once the
-reset lands; between the driver's death, which releases its binding, and the reset, they may see
-re-deliveries their own devices did not raise
-([docs/device-management.md](../../../docs/device-management.md#interrupt-delivery)
-§ Interrupt Delivery). The withdrawal, the reset among its steps, is specified in
-[services/devmgr/docs/responsibilities.md](../../devmgr/docs/responsibilities.md#responsibilities)
-§ Responsibilities.
+further DMA; revokes every copy of the driver's BAR caps, and the mappings made through them; sets
+the function's Command Interrupt Disable bit and clears its MSI Enable and MSI-X Enable bits,
+MSI-X's Function Mask set, through the same cap; and runs the reset the driver's declaration names
+(the VirtIO status reset, `device_status` 0 complete once the status reads back 0 within
+`RESET_TIMEOUT`, or a PCI Express Function Level Reset, complete once the function answers after
+`FLR_COMPLETION_MS`; or none, and a device with none is never confirmed quiet). A driver of a
+platform record is destroyed first the same way, before its caps' copies are revoked. Every driver
+of a DMA declaration is created `CREATE_DMA_HOLD`, so procmgr holds its memory after its death,
+however it died, until devmgr releases it, which devmgr does only when the IOMMU blocked the device,
+or when the Bus Master Enable read-back is clear, every BAR copy is revoked and the reset is
+confirmed; otherwise the memory stays quarantined for the rest of the boot. A driver that ends,
+destroyed or on its own, while its device asserts a shared level-triggered line leaves the line's
+other receivers no assertion to loop on once the reset lands; between the driver's end, which
+releases its binding, and the reset, they may see re-deliveries their own devices did not raise
+([docs/device-management.md](../../../docs/device-management.md#interrupt-delivery) § Interrupt
+Delivery). The withdrawal, the reset among its steps, is specified in
+[services/devmgr/docs/responsibilities.md](../../devmgr/docs/responsibilities.md#responsibilities) §
+Responsibilities.
 
 ---
 

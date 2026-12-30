@@ -166,6 +166,10 @@ so the event stops at the first one that was linked in its round. The count may 
 raises it has taken a full hold of threads off the front, or has met there threads that are about to
 leave, so a thread stays linked for no more rounds than there are threads before it. That is far
 below half the range of the count, within which the difference of two rounds tells which is older.
+The end of a receive capability's receives raises a count of its own, and can leave its threads to
+the reaper: it looks at the first of them itself only once that one is 65,536 rounds old
+([ipc-internals.md](ipc-internals.md) § Wait Queues, Interrupt drain), which adds as many rounds to
+the bound.
 
 **The slots come before the rounds.** A receiver is not linked where it came when an eviction moves
 it from a CPU's slot to the end of the receive queue: it then has the count of the move. So an event
@@ -211,9 +215,11 @@ window of a long call, before it runs user code, or in the idle loop
 - **The reference.** The list holds one, taken where the interrupt line still has its own. When it
   is the last to go, the object goes to the reaper, so nothing is freed in the interrupt or by the
   thread it came upon.
-- **A CPU that stops or sleeps.** A CPU does not stop with an object on its list. The entry to the
-  system's sleep refuses while the CPU that makes it has one, after it has masked interrupts for the
-  last time. The caller tries again after its return to user code has finished the list.
+- **A CPU that stops or sleeps.** A CPU does not stop with an object on its list. The boot CPU,
+  which makes the entry to the system's sleep from its idle loop ([cpu-stop.md](cpu-stop.md) § The
+  Boot CPU's Wake), does not begin one with an object on its list. It refuses the entry when an
+  interrupt taken meanwhile has left it one, which it reads after it has masked interrupts for the
+  last time. The caller may ask again, and the idle loop has finished the list by then.
 - **The idle loop** reads the list again after it masks interrupts and before it halts. It does not
   halt with an object listed, since no tick need come to a halted CPU (`HaltClear`): it takes
   interrupts and finishes again. The sole-reference drain holds an idle CPU in the same way when its
@@ -228,8 +234,8 @@ window of a long call, before it runs user code, or in the idle loop
 The kernel log signals its reader in the timer's interrupt and in the idle loop, and needs no list.
 Its flag says that a signal is owed, or that one is not finished. It stays set while there is more
 to go past, and any CPU's next tick, or its idle loop before it halts, goes on. A CPU neither halts
-nor stops with the flag set. It does not keep the system from its sleep, after which the CPU ticks
-again.
+nor stops with the flag set, and the boot CPU begins no sleep with it set. A flag set while the
+other CPUs stop does not keep the system from its sleep, after which the CPU ticks again.
 
 ### The Pin
 

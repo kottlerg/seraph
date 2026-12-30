@@ -189,18 +189,28 @@ vfsd/
   the disk and logged; the boot-disk identification reads it),
   and parses each disk's GPT
   partition table through a scratch page of the disk's own: it takes the page from memmgr and
-  registers it on the whole-disk cap (`BLK_REGISTER_REGION`), reads each sector with
-  `BLK_READ_REGION`, copies it out, and at the end of the disk's discovery unregisters the region
-  and gives the page back to memmgr, which hands the page to no one else while the driver, whatever
-  it answered, still holds a capability on it or a mapping of it (a refused registration, or a
-  driver that does not answer within `BLK_ANSWER_TIMEOUT_MS` over the whole read, leaves that disk
-  with no partitions, logged), keeping every used entry of each header's `num_parts`-entry array, at
-  most `gpt::MAX_PARTITIONS` (256), from the primary GPT or, when the primary fails its CRC32 or
-  `MyLBA` checks or holds more used entries than that,
-  the backup at the disk's last LBA (a disk neither of whose GPT copies can be read and
-  validated contributes none). The list's room is reserved before the disk is read; without the
-  memory for it, discovery ends there and the next one reads the disk. It then identifies the boot
-  disk (`gpt::find_boot_disk`: the held disk at the PCI location the bootloader
+  registers it on the whole-disk cap (`BLK_REGISTER_REGION`), waits up to 5 s (`REGION_WAIT`) for
+  the driver to have it mapped and to come out of a system sleep that holds the disk, over the whole
+  read of the disk, reads each sector with `BLK_READ_REGION`, copies it out, and at the
+  end of the disk's discovery unregisters the region and gives the page back to memmgr, which hands
+  the page to no one else while the driver, whatever it answered, still holds a capability on it or
+  a mapping of it (a refused registration, or a driver whose answers take `BLK_ANSWER_TIMEOUT_MS`
+  over the whole read, leaves that disk
+  with no partitions, logged; a disk whose region devmgr has
+  not mapped by the end of the wait, since its IOMMU driver hangs or restarts, or which a system
+  sleep still holds, is logged and set
+  aside unread with its page and region, and each later discovery reads it once its driver serves
+  reads), keeping every used entry of each header's `num_parts`-entry array, at most
+  `gpt::MAX_PARTITIONS` (256), from the primary GPT or, when the primary fails its CRC32 or `MyLBA`
+  checks or holds more used entries than that, the backup at the disk's last LBA (a disk neither of
+  whose GPT copies can be read and validated contributes none). The list's room is reserved before
+  the disk is read; without the memory for it, discovery ends there and the next one reads the disk.
+  While a disk set aside sits at the boot disk's location, startup repeats the discovery, logging
+  the wait each minute, until the disk is read or its driver refuses or fails: with no boot disk
+  there is no root filesystem, so a devmgr that never answers holds vfsd's startup, and the log
+  names the disk that waits. Any other disk set aside does not hold it; a partition of it that the
+  storage statement auto-mounts is then skipped, and a later `MOUNT` finds it. It then identifies
+  the boot disk (`gpt::find_boot_disk`: the held disk at the PCI location the bootloader
   reported that carries the boot ESP) and resolves the arch-conditional
   root GUID in `src/role_guids.rs` on it via `gpt::lookup_on_disk` for
   the self-mount; the DPS priority tie-break runs on the boot disk alone,

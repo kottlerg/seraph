@@ -450,11 +450,12 @@ caller whose badge carries `SHUTDOWN_DEVICE_AUTHORITY`: the seed-only `devmgr.sh
 pwrmgr alone seeds and svcmgr's `QUERY_ENDPOINT` refuses. The `ACPI_AUTHORITY` badge bit, carried
 only by the seed-only `devmgr.acpi` cap that acpid's recipe alone seeds, gates the labels acpid
 calls. The `SLEEP_AUTHORITY` badge bit, carried only by the seed-only `devmgr.sleep` cap that
-svctest's recipe alone seeds, gates the steps of a system sleep's device phase, with which a holder
-stops every device of the machine. acpid's `IoPort` and `Mmio` region grants, and on x86-64 its
-`Interrupt` cap on the SCI's line, are derivations devmgr makes of caps it holds
-([services/acpid/docs/devmgr.md](../services/acpid/docs/devmgr.md) § Capabilities and § Region
-grants).
+svctest's test recipes alone seed, gates the steps of a system sleep's device phase, with which a
+holder stops every device of the machine. acpid's `IoPort` and `Mmio` region grants, its `Interrupt`
+caps on the lines of a Generic Event Device, and on x86-64 the one on the SCI's line, are
+derivations devmgr makes of caps it holds
+([services/acpid/docs/devmgr.md](../services/acpid/docs/devmgr.md) § Capabilities, § Event lines and
+§ Region grants).
 
 Every IoPort capability references an object of its own, as for [Mmio](#mmio): a derivation
 references a fresh object over the same range or part of it, funded the same way. Each thread
@@ -523,8 +524,8 @@ the address at which the hart resumes in S-mode with translation off, so its cal
 code the kernel's privilege runs, and the Debug Console's buffer functions name the address the
 firmware reads or writes with S-mode access, so its caller would read or write any memory the kernel
 can. The `Suspend` right does not change that: it admits no System Suspend here, only the call that
-names no address (`SYS_SYSTEM_SLEEP`, which until a resume path exists refuses at the entry;
-[power-management.md](power-management.md) § Implementation Status). Bits 2, 4 and 5 of the
+names no address (`SYS_SYSTEM_SLEEP`; [power-management.md](power-management.md) § The Sleep
+Entry). Bits 2, 4 and 5 of the
 `SbiControl` rights space are reserved, and no right takes them. Admitting a further function adds
 one row to the kernel's floor (`sbi_floor` in
 [core/kernel/src/syscall/sbi.rs](../core/kernel/src/syscall/sbi.rs)), reviewed against the contract
@@ -1070,14 +1071,15 @@ wherever the capability went:
 A server session's declared endpoint serves many client sessions, so its creator holds the original
 for the server's profile, across the profile's sessions, and splits it the other way: each server
 session's leader is handed a receive-only copy from a parent of that session, revoked at its end,
-and each client session a SEND badged for that client and that endpoint, from a `SEND|GRANT`
-parent of the client session, revoked at the client's end. The original is revoked when the
-profile's restart limit is spent, which ends every client's SEND at once. A profile that renews its
-endpoints at each restart (`endpoint_restart = revoke`) has its originals replaced at each end of
-its session, the old ones revoked with every SEND derived from them; each of its client sessions
-holds, in place of a SEND, a resolver on sessiond's resolve endpoint, badged for that client and
-that `uses` entry, on which `RESOLVE_ENDPOINT` returns a SEND on the current original, revoked at
-the client's end and at the server's next restart.
+and each client session a SEND badged for that client and that endpoint, from a `SEND|GRANT` parent
+of the client session, revoked at the client's end. The original is revoked when the profile's
+restart limit is spent, which ends every client's SEND, those past what one `SYS_CAP_REVOKE` covers
+once sessiond's reaper reaches them ([sessiond](../services/sessiond/README.md) § Ends). A profile
+that renews its endpoints at each restart (`endpoint_restart = revoke`) has its originals replaced
+at each end of its session, the old ones revoked with every SEND derived from them; each of its
+client sessions holds, in place of a SEND, a resolver on sessiond's resolve endpoint, badged for
+that client and that `uses` entry, on which `RESOLVE_ENDPOINT` returns a SEND on the current
+original, revoked at the client's end and at the server's next restart.
 
 sessiond is the creator for the session's vfsd, logd and view service endpoints and for the
 endpoints a server session declares, and vfsd for each fs driver a session's walks reach

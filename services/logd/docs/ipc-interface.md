@@ -164,7 +164,7 @@ present (§ Output sinks).
 
 logd's history holds the completed entries of every slot, text lines and records, within
 the history's byte bound (256 KiB to 2 MiB with the machine's RAM) together, and at most the
-per-slot bound (32 entries at 256 KiB, in proportion above) of one slot
+per-slot bound (82 to 256 entries with the byte bound) of one slot
 (§ History; [`lib.rs`](../slot-table/src/lib.rs)). `log_labels::QUERY_HISTORY` reads it (§ Queries).
 
 Lines exceeding `LINE_BUF_SIZE` (256 bytes) flush without a
@@ -475,25 +475,26 @@ past the bound drops entries until the new one fits, each chosen from one order 
    goes only once none other is left ([sinks.md](sinks.md) § Pace); when a `hold` sink keeps every
    entry, it is the oldest entry of the first session's badge with the most entries.
 
-An owner that fills the history so drops its own entries, those of its busiest session first,
-and never another owner's while it holds more, unless a `hold` sink still owes every entry it
-holds; the system's entries are dropped so only while the system holds more than its reserve, and
-more past it than any session's owner holds, or while a `hold` sink still owes every entry of the
-owners ranked before it, so a session logging without pause cannot push the system's diagnostics out
-while the `hold` sinks keep pace. A slot keeps at most its last
-`PER_SLOT_HISTORY_MIN` (32) entries, scaled by the byte bound's ratio to the floor, a further entry
-dropping its own oldest entry no `hold` sink shows and has not written, else its oldest, so one
-sender logging without pause does not push a quieter or a dead sender's last lines out alone, and a
-sender's lines below every `hold` sink's level, which no window paces, do not push out its own lines
-a sink has still to write. The kernel's slot and logd's own are the exception: no window paces them
-(§ Hold window), so a further entry of theirs drops their oldest entry no `hold` sink shows and has
-not written, and keeps the others, which the byte bound alone then limits. A crash report's slot
-(§ Crash reports) keeps at least `crash_report::MAX_LINES` (82) entries, the longest crash block
-([services/crashd/docs/block-format.md](../../crashd/docs/block-format.md)), whatever the per-slot
-bound, so the one block written in it is held whole within the byte bound. An entry dropped before a
-sink reached it is counted as that sink's drop. The bound holds whatever the number of senders, so a
-logd restarted while memory is critical, to which every live sender is new, holds no more history
-than any other ([README](../README.md) § Role, Reserve service).
+An owner that fills the history so drops its own entries, those of its busiest session first, and
+never another owner's while it holds more, unless a `hold` sink still owes every entry it holds; the
+system's entries are dropped so only while the system holds more than its reserve, and more past it
+than any session's owner holds, or while a `hold` sink still owes every entry of the owners ranked
+before it, so a session logging without pause cannot push the system's diagnostics out while the
+`hold` sinks keep pace. A slot keeps at most its last entries, one for each
+`HISTORY_BYTES_PER_SLOT_ENTRY` (8 KiB) of the byte bound and at least `PER_SLOT_HISTORY_MIN` (82,
+`crash_report::MAX_LINES`), a further entry dropping its own oldest entry no `hold` sink shows and
+has not written, else its oldest, so one sender logging without pause does not push a quieter or a
+dead sender's last lines out alone, and a sender's lines below every `hold` sink's level, which no
+window paces, do not push out its own lines a sink has still to write. The kernel's slot and logd's
+own are the exception: no window paces them (§ Hold window), so a further entry of theirs drops
+their oldest entry no `hold` sink shows and has not written, and keeps the others, which the byte
+bound alone then limits. The per-slot bound is never below the longest crash block
+([services/crashd/docs/block-format.md](../../crashd/docs/block-format.md)), so a block is held
+whole, within the byte bound, in the crash report's slot (§ Crash reports) and in crashd's own,
+where the lines after a decline go and which logd cannot tell from another sender's. An entry
+dropped before a sink reached it is counted as that sink's drop. The bound holds whatever the number
+of senders, so a logd restarted while memory is critical, to which every live sender is new, holds
+no more history than any other ([README](../README.md) § Role, Reserve service).
 
 ### Retired slots
 
@@ -764,8 +765,10 @@ deletes its token, or dies and its capabilities go, the token falls to logd's
 one reference: the kernel posts on the deleting CPU's next drain, at the latest
 after its next timer tick, and logd's main thread wakes, ends the subscription,
 deletes its signal and frees the index, whose token the next subscription there
-takes. Until then the subscription counts against its pool and its session's quota, so a
-subscription asked for at once may be refused `QUERY_FULL`; a subscriber that kept its own
+takes; the index of an ended session's reader is free once logd's revoke of the
+token's copies has ended too (§ Session readers). Until then the subscription
+counts against its pool and its session's quota, so a subscription asked for at
+once may be refused `QUERY_FULL`; a subscriber that kept its own
 capability to the signal sees the end when that capability is the Notification's one reference
 (`SYS_CAP_INFO`'s `CAP_INFO_SOLE_REFERENCE`). A subscriber ends its subscription by deleting its
 token, and a reply that does not reach it deletes the copy and ends the subscription the same way.
@@ -893,13 +896,15 @@ sender with the owner's answer. A message of a session that ended meanwhile is d
 as an evicted sender's (§ Wait-set).
 
 `END_SESSION` takes no word and no cap. The minter sends it after it revoked the parent of the
-session's SENDs and ended the session's processes, so by the endpoint's order every line queued
-before it has been served: the owner then takes the receive side out of the wait set, deletes the
-session's caps, and replies `SESSION_OK`; the origin stays while a live or retired slot of it
-remains (`QUERY_ORIGIN`). A cap whose receive side the session thread may still be waiting on is
-deleted only once the thread has left it: the thread names the slot it serves, and the owner, which
-clears the slot's receive side first, defers the delete of the one the thread is at to its next
-call.
+session's SENDs, or began a revoke that takes more than one call
+([services/sessiond/README.md](../../sessiond/README.md) § Ends), and ended the session's processes,
+so by the endpoint's order every line queued before it has been served: the owner then takes the
+receive side out of the wait set, deletes the session's caps, and replies `SESSION_OK`; the origin
+stays while a live or retired slot of it remains (`QUERY_ORIGIN`). A SEND the minter's revoke has
+not reached yet is dead once the minter has deleted its own receive side too. A cap whose receive
+side the session thread may still be waiting on is deleted only once the thread has left it: the
+thread names the slot it serves, and the owner, which clears the slot's receive side first, defers
+the delete of the one the thread is at to its next call.
 
 A minter ends each session it opened with `END_SESSION` or `RESET_SESSIONS`. Revoking the receive
 side ends no session by itself: the session holds its place among the `LOG_SESSIONS_MAX`, its origin
@@ -974,11 +979,12 @@ The session thread hands each admitted reader request to the owner by a call wit
   set, § Wait-set), lends the owner in `internal::GROWN`, and calls again, so the owner makes no
   object. A chunk that cannot be made refuses the request `QUERY_FULL`.
 - A session's end ends its readers' subscriptions: after `END_SESSION`, and after
-  `RESET_SESSIONS`, the owner revokes the subscriber's copies of each token an ended session's
-  reader holds, so the token falls to logd's reference and its binding's post ends the
-  subscription and frees its index (§ Subscriptions). The subscriber's own binding on the token
-  posts too, as when logd ends a subscription ([sinks.md](sinks.md) § Subscriptions), and its
-  reader, which the session's end revoked, is dead.
+  `RESET_SESSIONS`, the token reaper (§ Owner thread) revokes the subscriber's copies of each token
+  an ended session's reader holds, so the token falls to logd's reference and its binding's post
+  ends the subscription (§ Subscriptions). Its index is free once the revoke has ended too. The
+  reply to either request does not wait for that. The subscriber's own binding on the token
+  posts too, as when logd ends a subscription ([sinks.md](sinks.md) § Subscriptions), and logd
+  serves no request of its reader any more.
 
 A reader badge serves no other label: the request gate refuses every label but those five on it, a
 stream label with `WrongKind`, and the refused message makes no slot. A process or service badge
@@ -1013,7 +1019,7 @@ crash report:
   and its word 0 is the whole badge. A reader that trusts a crash block trusts it only from a
   flagged slot: the block was written by a holder of the debug authority through procmgr, about the
   process the badge's identity names.
-- **The history.** The slot keeps a whole crash block past the per-slot bound (§ History).
+- **The history.** The slot keeps a whole crash block, as every slot does (§ History).
 - **The eviction.** A death of the process evicts the crash report's slot with the process's, when
   it is live (§ Death-notification cascade), and a resync evicts it with its process (§ Death-queue
   resync). From then on logd refuses a `STREAM_BYTES` or `STREAM_RECORD` on the crash report's badge
@@ -1057,8 +1063,9 @@ label has no row in. The owner receives on its own IPC buffer page and keeps
 - **Why one owner.** A server thread that waits mid-request on a lock of its own process is woken
   at the tail of a CPU's fair queue, outside the bound a call to a service keeps
   ([core/kernel/docs/scheduler.md](../../../core/kernel/docs/scheduler.md) § Service Call
-  Latency). The owner waits on nothing but its receive, the runtime heap's lock and the heap's
-  memmgr calls (No call out, below), so a call to logd blocks only in IPC but for those. A
+  Latency). The owner waits on nothing but its receive, the token reaper's queue's lock, the
+  runtime heap's lock and the heap's memmgr calls (No call out, below), so a call to logd blocks
+  only in IPC but for those. A
   pool of receive workers that share one state lock does not: measured with four such workers
   under the mixed load of svctest's `fair_load` phase (seven threads spinning and seven calling
   logd, 4 vCPUs, x86_64, three boots), the lock was taken 560k to 750k times a second, almost all
@@ -1081,20 +1088,24 @@ label has no row in. The owner receives on its own IPC buffer page and keeps
   copies.
 - **No call out.** The owner's IPC on its endpoint is the receive and the reply. Everything else it
   does is a non-blocking syscall (a notification send, a non-blocking receive on the death and
-  subscriptions queues, a kernel log read, the derive, bind and delete of a subscription, the revoke
-  of an ended session's tokens) or the runtime heap's work. It calls no thread of logd's and waits
-  on no notification. The one lock it takes is the heap's, as it allocates a retained line's bytes
-  and frees an evicted entry's, and the heap's growth and its return of pages call memmgr under that
-  lock ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md)). memmgr logs nothing and
-  calls no logd thread, so every chain of calls among logd's threads ends at the owner or at memmgr,
-  and none can deadlock. logd's other threads take the heap lock only to start, in a death-queue
-  resync (its helper thread, the helper's list of live processes and the channel that returns it, §
+  subscriptions queues, a kernel log read, the derive, bind and delete of a subscription) or the
+  runtime heap's work. It calls no thread of logd's and waits on no notification. It takes two
+  locks. One is the token reaper's queue's, as a session's reader subscribes and as such a
+  subscription ends, which no thread holds across a syscall on a capability or a heap allocation
+  ([shared/cap-reaper/README.md](../../../shared/cap-reaper/README.md)). The other is the heap's, as
+  it allocates a retained line's bytes or the reaper's room and frees an evicted entry's, and the
+  heap's growth and its return of pages call memmgr under that lock
+  ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md)). memmgr logs nothing and calls
+  no logd thread, so every chain of calls among logd's threads ends at the owner or at memmgr, and
+  none can deadlock. logd's other threads take the heap lock only to start, in a death-queue resync
+  (its helper thread, the helper's list of live processes and the channel that returns it, §
   Death-queue resync), and on the session thread while it makes a chunk of the session readers'
   subscription pool or deletes one it could not complete (§ Session readers), or makes the session
   wait set again (§ Session endpoints), when it takes the object slab's lock too, so outside those
   the owner is its only taker. A resync's holder, or the session thread, that waits for a CPU while
-  it holds the lock is the one wait of the request path on another thread. A debug build asserts
-  that the owner makes none of the calls of logd's own threads.
+  it holds the heap's lock, and the token reaper while it holds its queue's, are the request path's
+  only waits on another thread. A debug build asserts that the owner makes none of the calls of
+  logd's own threads.
 - **Start.** logd spawns the owner and the sinks' writers before the handover pull, while
   init-logd still serves the endpoint. The main thread owns the state until
   the release is acknowledged, then hands it to the owner, which receives from then on (the gate,
@@ -1111,6 +1122,15 @@ label has no row in. The owner receives on its own IPC buffer page and keeps
   buffer of its own, and waits on nothing else of logd's. It makes that set, and each chunk of the
   session readers' subscription pool on the reader request that finds the pool full (§ Session
   readers), with the runtime's object slab, whose growth calls memmgr.
+- **The token reaper** revokes the copies of an ended session's subscription tokens
+  (`Reaper`, [shared/cap-reaper/README.md](../../../shared/cap-reaper/README.md)). A subscriber
+  derives as many copies of its token as its capability space holds, so the revoke's time is its
+  choice, and the owner, which every sender waits on, makes no revoke itself. The owner promises
+  room for the revoke when a session's reader subscribes, refusing the subscription `QUERY_FULL`
+  when the heap cannot grow; hands the token over at the session's end; and takes the reports,
+  each of which frees an index for the next subscription, when a session's reader next subscribes.
+  The reaper calls no thread of logd's. logd starts it beside the session thread, before the
+  handover pull; when it cannot be started, no session's reader can subscribe.
 - **The asker thread** asks procmgr each sender slot's app identity ([sinks.md](sinks.md)
   § Sender identity). The owner queues an ask as it makes a slot, at most `IDENTITY_ASKS` (64),
   and signals the asker's notification, a non-blocking syscall. On the signal the asker calls the
@@ -1237,7 +1257,7 @@ Each holder of the barrier's authority holds it for one such act:
 |---|---|---|
 | pwrmgr | every power-off and reset it acts on, and its power-off on a core service's death ([pwrmgr](../../pwrmgr/README.md)) | the lines logged before the request or the death, a test's pass marker and crash reports among them |
 | acpid | on x86-64, its write of the sleep or reset register (`SLEEP`, `RESET`; [acpid](../../acpid/README.md) § Power requests) | its own line naming the write, which it logs after pwrmgr's flush and right before the write |
-| crashd | its decline of a fault ([crashd operation](../../crashd/docs/operation.md) § Per Fault) | the fault's report, since the decline can end logd itself |
+| crashd | its decline of a fault, and its next fault ([crashd operation](../../crashd/docs/operation.md) § Per Fault) | the fault's report, since the decline can end logd itself; its tokens also tell crashd whether the instance that took the report's lines still serves |
 | svctest | its `logd_sinks` phase's framebuffer cases, and that phase's stop of the serial driver, which stalls the serial sink ([svctest](../../svctest/README.md)); its `logd_flush` phase tests the barrier itself; its `logd_flood` phase's probe lines, each sent only once the probe holds fewer than `HOLD_WINDOW` lines unwritten (§ Hold window) | the lines of the phases before, the windows the boot's whole-lines checks read among them; for the probe, the room in its window, counted only from a `FLUSHED` answer given while every `hold` sink was served (`SINK_LIST`), since one given while no sink holds says nothing of a window |
 
 The label is served only on a badge carrying `log_labels::LOG_FLUSH_AUTHORITY` (§ Badge kinds).
@@ -1262,20 +1282,35 @@ The reply's label is its status:
 |---|---|---|
 | `FLUSHED` | 0 | `data[0]`: the token |
 | `FLUSH_PENDING` | 1 | `data[0]`: the token; `data[1]`: the retry hint, in milliseconds |
-| `FLUSH_INVALID` | 4 | none: `data[0]` sets a bit other than `AGAIN`, `ORDERLY` and `RESUME`, or both of the last two |
+| `FLUSH_GONE` | 2 | none: the token asked again for is an earlier logd instance's |
+| `FLUSH_INVALID` | 4 | none: `data[0]` sets a bit other than `AGAIN`, `ORDERLY` and `RESUME`, or both of the last two; or the token asked again for is one no instance has given |
 
 - **Token.** A new flush's token marks the end of the log as logd holds it when it answers: the
-  `seq` the next retained entry takes (§ History). A client never reads the token. It hands it back
-  unchanged when it asks again. A token holds only for the logd instance that issued it, since the
-  lines it marked went with the instance that held them. An instance reads every token as a number
-  of its own: one above the next `seq` it would issue (from before logd restarted, while the new
-  instance has retained fewer entries) answers `FLUSHED`, and a lower one waits on the new
-  instance's entries up to it, within the same bounds. Before the handover, init-logd answers an
-  authorised flush `FLUSHED`: it writes each line it takes to the UART, or leaves it off past its
-  bounds, before it answers ([handover-protocol.md](handover-protocol.md) § Answers before the
-  release). Once real-logd has begun to drain it, init-logd answers `FLUSH_PENDING` with token 0,
-  which no instance issues as a pending token (one is above a sink's cursor), and a client asks
-  again with a new flush.
+  `seq` the next retained entry takes (§ History), counted from the instance's **base**, the uptime
+  in microseconds at which it started, at least 1. A client never reads the token. It hands it back
+  unchanged when it asks again.
+- **Whose token.** A token holds only for the logd instance that gave it, since the lines it marked
+  went with the instance that held them, and an instance tells its own from every other's by the
+  number alone (`logd_codec::flush::judge`). One below its base is an earlier instance's: it answers
+  `FLUSH_GONE`, for the lines before that token are lost unless they were written, and the flush's
+  `ORDERLY` or `RESUME` was asked of the ended instance alone. One above the newest it could give is
+  no instance's: `FLUSH_INVALID`. Every token lies below the uptime at which it is given, so below
+  the base of every later instance: a new flush whose token would not, which takes more than one
+  entry retained for each microsecond since the instance started, is answered `FLUSH_PENDING` with
+  token 0 until the uptime has passed it. The uptime never goes back and stands still across a
+  system sleep, during which no instance starts or answers.
+- **An instance that ends within a wait.** On `FLUSH_GONE` `ipc::log_flush::wait` asks the instance
+  that serves for a new flush of the same kind, within the same bound, so an orderly end or a resume
+  reaches it, and returns to its caller that an instance was lost: `FLUSHED` from then on says
+  nothing of the lines the ended one took. pwrmgr and acpid go on with their act either way. crashd
+  takes a token before a report's first line and asks for it again after the decline, and sends the
+  whole report again when it is gone ([crashd's block
+  format](../../crashd/docs/block-format.md#delivery) § Delivery).
+- **Before the handover** init-logd answers an authorised flush `FLUSHED`, a new one with token 0,
+  which is below every instance's base: it writes each line it takes to the UART, or leaves it off
+  past its bounds, before it answers ([handover-protocol.md](handover-protocol.md) § Answers before
+  the release). Once real-logd has begun to drain it, init-logd answers `FLUSH_PENDING` with token
+  0, which no instance gives as a token, and a client asks again with a new flush.
 - **Flushed.** The log is flushed for a token once the cursor of every holding `hold` sink, serial's
   by default, is at or past it: every entry before it that the sink shows written, or given up
   (§ Output sinks). A sink that holds nobody (stalled, unserved, absent or `off`)
@@ -1290,7 +1325,8 @@ The reply's label is its status:
   token. Its own bound on the whole wait is its own. pwrmgr uses a log call's bound
   (`log::LOG_CALL_TIMEOUT_MS`) before a requested power-off or reset, and `SINK_STALL_MS` before
   its core-death power-off; acpid a log call's bound before its register write; crashd what is
-  left of a fault's 2 s bound.
+  left of a fault's 2 s bound before the decline, and 5 s or 10 s after it
+  ([crashd operation](../../crashd/docs/operation.md#bounds) § Bounds).
 - **Coverage.** A flush covers every entry retained before it: senders' lines, logd's own lines and
   the kernel's. A line whose message is still being served when the flush is answered is not
   covered, nor is one refused `WINDOW_FULL` and not yet sent again, nor one sent after. Such a
@@ -1322,22 +1358,22 @@ both are decisions, not defects:
   or more severe, and all the entries the serial sink was behind when it last stalled. The
   persistent-store sink keeps them across the warm reset that follows, when the platform keeps
   RAM: the next boot shows them ([sinks.md](sinks.md) § Persistent store).
-- **logd's own death.** The entries logd holds unwritten die with it. When no next instance
-  follows, svcmgr's own lines about the death are not lost: svcmgr logs them while it knows
-  init-logd serves the log endpoint, and otherwise prints them on the serial driver itself (svcmgr
-  restart protocol,
-  [§ Log sink start and emergency print](../../svcmgr/docs/restart-protocol.md#log-sink-start-and-emergency-print)),
-  while the entries the dead instance held stay lost. A restarted logd starts with a history of its
-  own. The processes that end logd, or the machine, wait on the flush barrier first
-  (§ Flush barrier): pwrmgr before a power-off or reset, acpid before the register write that enacts
-  one, crashd before it declines a fault, a fault of logd's own included. A fault of logd's owner
-  thread leaves logd unable to answer the flush: crashd's wait ends at its bound, and the report's
-  unwritten lines are lost with logd. The decline ends the faulting thread only, and after a fault
-  of another thread the owner answers on until procmgr tears the instance down, so the lines
-  any sender sends in that gap die with it too. crashd, which made the decline, sends none: it
-  logs nothing more until procmgr no longer lists the instance
-  ([crashd operation](../../crashd/docs/operation.md) § Per Fault), and its next lines wait on
-  the endpoint for the next instance.
+- **logd's own death.** The entries logd holds unwritten die with it. When no next instance follows,
+  svcmgr's own lines about the death are not lost: svcmgr logs them while it knows init-logd serves
+  the log endpoint, and otherwise prints them on the serial driver itself (svcmgr restart protocol,
+  [§ Log sink start and emergency
+  print](../../svcmgr/docs/restart-protocol.md#log-sink-start-and-emergency-print)), while the
+  entries the dead instance held stay lost. A restarted logd starts with a history of its own. The
+  processes that end logd, or the machine, wait on the flush barrier first (§ Flush barrier): pwrmgr
+  before a power-off or reset, acpid before the register write that enacts one, crashd before it
+  declines a fault, a fault of logd's own included. A fault of logd's owner thread leaves logd
+  unable to answer the flush, and a stalled sink holds none, so crashd's wait can end with the
+  report's lines unwritten: crashd sends the whole report again to the next instance. The decline
+  ends the faulting thread only, and after a fault of another thread the owner answers on until
+  procmgr tears the instance down, so the lines any sender sends in that gap die with it too.
+  crashd, which made the decline, sends none: it logs nothing more until procmgr no longer lists the
+  instance ([crashd operation](../../crashd/docs/operation.md) § Per Fault), and its next lines wait
+  on the endpoint for the next instance.
 
 ## Wait-set
 
@@ -1468,7 +1504,8 @@ blocked on the other. The main thread, which
 runs the resync, calls only the owner and devmgr, whose log calls the owner
 serves meanwhile. The owner calls no thread of logd's and no service but memmgr,
 and waits on another thread of logd's only for the runtime heap's lock, whose
-holder calls only memmgr (§ Owner thread, No call out). The walk therefore runs
+holders call only memmgr, and the lock of the token reaper's queue, whose holders
+call nobody (§ Owner thread, No call out). The walk therefore runs
 on the helper thread, and the owner keeps receiving procmgr's log calls throughout;
 procmgr answers the walk whether or not it logs meanwhile. The one call the main
 thread makes, `REGISTER_DEATH_EQ`, and the

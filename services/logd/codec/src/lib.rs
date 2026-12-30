@@ -11,7 +11,8 @@
 //! deadline, and the receiver's chunk decoder; init-logd's captured-history
 //! byte ring ([`history`]); logd's death-queue resync decisions
 //! ([`resync`]); the line logd logs when it evicts a slot ([`reclaim`]);
-//! which entries a query page carries ([`query`]); logd's sinks' stall
+//! which entries a query page carries ([`query`]); what logd answers a flush
+//! ([`flush`]); logd's sinks' stall
 //! bound, retry hint, backlog and drop line ([`sink`]); a device sink's
 //! settings and the recipe syntax that sets them ([`settings`]); the RFC
 //! 3339 wall time a sink shows and the text of logd's notice of the wall
@@ -36,6 +37,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod console;
+pub mod flush;
 pub mod handover;
 pub mod history;
 pub mod instance;

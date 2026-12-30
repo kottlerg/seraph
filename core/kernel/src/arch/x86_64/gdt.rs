@@ -209,7 +209,7 @@ static mut GDT: [u64; 7] = [0u64; 7];
 /// Base pointer for the dynamically-sized per-CPU `[TssWithIopb; cpu_count]`
 /// array. Allocated by [`init_ap_storage`] from the buddy in `sched::init_storage`
 /// (Phase 4), before AP bringup. Slot `cpu_id` is the AP with that id; slot 0 is unused
-/// (BSP has its own [`TSS`] static).
+/// (the boot CPU keeps its own [`TSS`] static, at its wake from a sleep too).
 ///
 /// Each entry is ~8 KiB; the slab is sized to the boot CPU count
 /// (`init_ap_storage`'s `cpu_count`) rather than `MAX_CPUS`.
@@ -564,19 +564,20 @@ pub unsafe fn set_rsp0(stack_top: u64)
     }
 }
 
-/// Initialise and load a per-CPU GDT and TSS for an AP (Application Processor).
+/// Initialise and load a per-CPU GDT and TSS for an AP (Application Processor), or
+/// for the boot CPU at its wake from a sleep.
 ///
-/// Configures the dynamic per-CPU `TssWithIopb` and `[u64; 7]` GDT slots
-/// (allocated by [`init_ap_storage`] in `sched::init_storage`) with the same layout
-/// as the BSP's static GDT, loads them via `lgdt` + `ltr`, and stores the
-/// TSS pointer in `(*per_cpu_ptr(cpu_id)).tss_ptr`.
+/// Configures the CPU's `TssWithIopb` and `[u64; 7]` GDT with the layout of the
+/// static GDT, loads them via `lgdt` + `ltr`, and stores the TSS pointer in
+/// `(*per_cpu_ptr(cpu_id)).tss_ptr`. An AP's are its slots of the dynamic per-CPU slabs
+/// ([`init_ap_storage`]); the boot CPU's are the statics [`init`] filled at boot,
+/// [`GDT`] and [`TSS`], where [`invalidate_all_iopbs`] looks for its TSS.
 ///
-/// Called from `kernel_entry_ap` during AP startup, before `percpu::init_ap`
-/// installs GS-base (the segment reload here may clear the GS base). The BSP
-/// calls `gdt::init()` (static [`GDT`] / [`TSS`]) — this function is only for APs.
+/// Called from `kernel_entry_ap`, before `percpu::init_ap` installs GS-base (the
+/// segment reload here may clear the GS base).
 ///
 /// # Safety
-/// Must execute at ring 0 on the AP being initialised. `cpu_id` must be <
+/// Must execute at ring 0 on the CPU being initialised. `cpu_id` must be <
 /// `CPU_COUNT`. [`init_ap_storage`] must have been called from `sched::init_storage`.
 /// `percpu::init_storage` must have run so `(*per_cpu_ptr(cpu_id)).tss_ptr`
 /// is writable; `percpu::init_ap(cpu_id)` runs after this function and
@@ -587,23 +588,29 @@ pub unsafe fn init_ap(cpu_id: u32, rsp0: u64, ist1_top: u64, ist2_top: u64)
     let cpu_count = crate::sched::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed);
     debug_assert!(cpu_id < cpu_count);
 
-    // Configure this AP's TSS slot in the dynamic per-CPU slab.
-    // cpu_id < CPU_COUNT asserted; AP_TSS_PTR slab covers cpu_count
-    // entries; this slot is exclusively owned by this AP during bringup.
-    let tss_base = AP_TSS_PTR.load(core::sync::atomic::Ordering::Acquire);
-    debug_assert!(!tss_base.is_null(), "init_ap: AP_TSS_PTR not initialised");
-    // SAFETY: cpu_id < CPU_COUNT asserted; tss_base slab covers cpu_count entries.
-    let tss_ptr_mut = unsafe { tss_base.add(cpu_id as usize) };
+    // This CPU's TSS: the boot CPU's static one, or an AP's slot of the dynamic
+    // per-CPU slab, exclusively owned by the CPU while it starts.
+    let tss_ptr_mut = if cpu_id == 0
+    {
+        core::ptr::addr_of_mut!(TSS)
+    }
+    else
+    {
+        let tss_base = AP_TSS_PTR.load(core::sync::atomic::Ordering::Acquire);
+        debug_assert!(!tss_base.is_null(), "init_ap: AP_TSS_PTR not initialised");
+        // SAFETY: cpu_id < CPU_COUNT asserted; tss_base slab covers cpu_count entries.
+        unsafe { tss_base.add(cpu_id as usize) }
+    };
     let tss_addr = tss_ptr_mut as u64;
     // Packed-struct field writes via raw-pointer offsets — packed structs
     // forbid `&mut` to fields that aren't naturally aligned, but raw
     // pointer writes are sound. The fields not written here stay zero from the
-    // slab's zero-fill.
+    // slab's zero-fill, or the static's initializer.
     #[expect(
         clippy::multiple_unsafe_ops_per_block,
-        reason = "every access is to a field of this AP's own TSS slot `tss_ptr_mut`"
+        reason = "every access is to a field of this CPU's own TSS `tss_ptr_mut`"
     )]
-    // SAFETY: only this AP writes these fields of its slot; the writes stay
+    // SAFETY: only this CPU writes these fields of its TSS; the writes stay
     // within the struct.
     unsafe {
         let tss_inner = core::ptr::addr_of_mut!((*tss_ptr_mut).tss);
@@ -622,22 +629,28 @@ pub unsafe fn init_ap(cpu_id: u32, rsp0: u64, ist1_top: u64, ist2_top: u64)
         iopb_offset_of(tss_ptr_mut).store(IOPB_OFFSET_VALID, core::sync::atomic::Ordering::Release);
     }
 
-    // Configure this AP's GDT slot in the dynamic per-CPU slab.
-    // cpu_id < CPU_COUNT asserted; AP_GDT_PTR slab covers cpu_count
-    // entries; this slot is exclusively owned by this AP during bringup.
-    let gdt_base = AP_GDT_PTR.load(core::sync::atomic::Ordering::Acquire);
-    debug_assert!(!gdt_base.is_null(), "init_ap: AP_GDT_PTR not initialised");
-    // SAFETY: cpu_id < CPU_COUNT asserted; gdt_base slab covers cpu_count entries.
-    let gdt_ptr_mut = unsafe { gdt_base.add(cpu_id as usize) };
-    // SAFETY: gdt_ptr_mut is this AP's slot, unaliased during bringup; the
-    // reference ends before the slot is loaded below.
+    // This CPU's GDT, chosen as the TSS above. The boot CPU left its GDT when it
+    // slept, and runs on the startup page's until the load below.
+    let gdt_ptr_mut = if cpu_id == 0
+    {
+        core::ptr::addr_of_mut!(GDT)
+    }
+    else
+    {
+        let gdt_base = AP_GDT_PTR.load(core::sync::atomic::Ordering::Acquire);
+        debug_assert!(!gdt_base.is_null(), "init_ap: AP_GDT_PTR not initialised");
+        // SAFETY: cpu_id < CPU_COUNT asserted; gdt_base slab covers cpu_count entries.
+        unsafe { gdt_base.add(cpu_id as usize) }
+    };
+    // SAFETY: gdt_ptr_mut is this CPU's GDT, unaliased while the CPU starts; the
+    // reference ends before the GDT is loaded below.
     let gdt = unsafe { &mut *gdt_ptr_mut };
     fill_segments(gdt);
     let (tss_lo, tss_hi) = tss_desc(tss_addr);
     gdt[5] = tss_lo; // 0x28 TSS low
     gdt[6] = tss_hi; // 0x30 TSS high
 
-    // SAFETY: ring 0; the slot is this AP's for the kernel's lifetime and holds
+    // SAFETY: ring 0; the GDT is this CPU's for the kernel's lifetime and holds
     // the segments `fill_segments` wrote.
     unsafe { load_segments(gdt_ptr_mut.cast_const()) };
 

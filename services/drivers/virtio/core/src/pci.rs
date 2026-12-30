@@ -398,8 +398,16 @@ impl PciTransport
     }
 
     /// Enable (1) or disable (0) the selected queue.
+    ///
+    /// Issues a DMA→MMIO ordering barrier first, so a device that sees the
+    /// queue enabled sees the rings as the driver set them up. One that reads
+    /// them at `DRIVER_OK`, before any doorbell, would otherwise find in the
+    /// rings of a restarted queue
+    /// ([`SplitVirtqueue::restart`](crate::virtqueue::SplitVirtqueue::restart))
+    /// the requests it served before the reset.
     pub fn queue_set_ready(&self, ready: u16)
     {
+        mmio::dma_to_mmio_barrier();
         self.write_common_u16(0x1C, ready);
     }
 

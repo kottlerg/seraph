@@ -32,18 +32,17 @@ pub const REGISTER_REJECTED: u64 = 4;
 /// included). The `u32` limit is the length field of a `VirtIO` descriptor;
 /// a larger transfer takes more requests.
 pub const INVALID_MEMORY_CAP: u64 = 5;
-/// The request got no usable completion: devmgr refused to map a region
-/// for the device for a reason other than room, the device did not complete
+/// The request got no usable completion: devmgr refused to map the region
+/// for the device for a reason other than room (the answer to a transfer on it or
+/// a `BLK_REGION_STATE`), the device did not complete
 /// a transfer within the driver's timeout, published a malformed completion,
 /// wrote a status byte outside `VirtIO`'s set, or the chain could not be
 /// queued. After a lost request the driver resets the device, so the
 /// region is free of device DMA before the reply, and answers every later
 /// transfer and `BLK_REGISTER_REGION` with this code (fail-stop).
-///
-/// To a `BLK_UNREGISTER_REGION`: the region has ended, but devmgr did not
-/// withdraw its mapping, so the device may still reach its frames.
 pub const DEVICE_FAULT: u64 = 7;
-/// `BLK_REGISTER_REGION` refused for want of room: the caller's partition
+/// Region refused for want of room, in the answer to its `BLK_REGISTER_REGION` or,
+/// for devmgr's refusal, to a later request on it: the caller's partition
 /// already holds `MAX_REGIONS_PER_PARTITION` regions, or
 /// `MAX_UNSETTLED_REGIONS` with the ended ones the driver has not settled yet,
 /// devmgr refused the mapping (`TOO_MANY_MAPPINGS` at its `MAX_MAPPINGS_PER_DEVICE`;
@@ -52,8 +51,15 @@ pub const DEVICE_FAULT: u64 = 7;
 /// the region's table entry, sweep queue, address range, capabilities or
 /// liveness object (its sweep queues at `MAX_SWEEP_QUEUES`, each full,
 /// included). A region its client unregisters frees a place among its
-/// partition's live regions and a device's mapping, once its liveness post is
-/// applied a place in a sweep queue, and once the driver has deleted its
-/// capabilities too a place among its unsettled ones; no unregistration makes
-/// room for a region larger than `MAX_MAPPING_BYTES`.
+/// partition's live regions at once, a device's mapping once devmgr has withdrawn
+/// it, a place in a sweep queue once the client has deleted its liveness cap, and
+/// a place among its unsettled ones once the driver has deleted its capabilities
+/// too; no unregistration makes room for a region larger than
+/// `MAX_MAPPING_BYTES`.
 pub const REGION_LIMIT: u64 = 8;
+/// The region is registered and serves no transfer yet: devmgr has not mapped it
+/// for the device, and the driver has signalled no result on its liveness
+/// Notification, or a system sleep holds the device (docs/power-management.md §
+/// Devices). The answer to a transfer on it, which then moved nothing, and to a
+/// `BLK_REGION_STATE`. It is no sign that the driver failed.
+pub const REGION_PENDING: u64 = 9;

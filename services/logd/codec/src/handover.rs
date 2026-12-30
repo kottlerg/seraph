@@ -871,7 +871,7 @@ mod tests
                 // The client's next call is a new flush, which real-logd
                 // marks with a token of its own, not one it reads as flushed.
                 let mut next = None;
-                ipc::log_flush::wait(
+                let _ = ipc::log_flush::wait(
                     1000,
                     kind,
                     || 0,

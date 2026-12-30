@@ -890,7 +890,7 @@ delivered, or its undo run (§ Receive loop, A reply not delivered). A grant dro
 its zero, before the grant has any effect on a record, and takes it again after (A grant's zero,
 below). A `PROCESS_DIED` call drops it, with G, for its revokes, once it has marked each grant it
 revokes as being revoked, takes it again after, and looks the dying record up again: another
-`PROCESS_DIED` call for the process may run meanwhile, revokes no marked grant again, takes none
+`PROCESS_DIED` call for the process may run meanwhile, revokes no marked grant, takes none
 back, and answers `TEARDOWN_WAIT` (§ Reclamation). The order is stripe, then G; a
 thread holds at most one stripe and takes none while it holds G. So no other request acting for
 that process, a fault of another of its threads or procmgr's teardown of it, runs between a
@@ -1054,15 +1054,16 @@ merged with its neighbours there; a teardown runs in batches of `TEARDOWN_STEPS`
 unmap and cut in spans of `REGION_SPAN_CHUNKS`; a grant is found by its region id in its record's
 grant tree, in O(log g) of the caller's g grants; a size class's walk and a record's lists are
 bounded or indexed; the revokes of a dead process's charge-only grants, whose length the lendees
-choose, run under no lock with a yield after each and after each kernel call within one, so one
-call's batch counts at a time (§ Reclamation); a walk of a budget chain (a charge, its admission and
-a fault's reservation, a resident count, a reclaim rate or floor, a limit event, the free of a
-chain) visits at most `MAX_NODE_DEPTH` (256) nodes (§ Distribution policy), reading at most 8 slots
-a node, so an eviction slice's 512 rate walks read at most about 655 000 slots, about 7 ms at an
-assumed 10 ns a slot; a short selection's release of superpage windows makes one pass over at most
-`RESERVING_WINDOWS_MAX` (256) windows, about 18 ms at an estimated 2 µs a split (§ Superpage
-windows, Bound); a seal maps nothing, and an object's retire unmaps nothing ([Memory
-objects](#memory-objects)).
+choose, run under no lock, one kernel call a grant, with a yield after each call that ended its
+revoke, and the first call that did not is the turn's last, so what counts is one call's
+`MAX_REVOKE_EDITS` and, after the call cut short, the rest of the turn (§ Reclamation); a walk of a
+budget chain (a charge, its admission and a fault's reservation, a resident count, a reclaim rate or
+floor, a limit event, the free of a chain) visits at most `MAX_NODE_DEPTH` (256) nodes
+(§ Distribution policy), reading at most 8 slots a node, so an eviction slice's 512 rate walks read
+at most about 655 000 slots, about 7 ms at an assumed 10 ns a slot; a short selection's release of
+superpage windows makes one pass over at most `RESERVING_WINDOWS_MAX` (256) windows, about 18 ms at
+an estimated 2 µs a split (§ Superpage windows, Bound); a seal maps nothing, and an object's retire
+unmaps nothing ([Memory objects](#memory-objects)).
 
 ---
 
@@ -1711,17 +1712,27 @@ the record until then (see [`ipc-interface.md`](ipc-interface.md#label-4-process
    the record is gone, while the badge stays in the index, so no registration
    draws it again before the record is gone.
 2. Recheck the deferred list.
-3. Revoke the derivations of each grant charged through a charge-only node handle among the first
-   `TEARDOWN_STEPS` (64) frames of the record's frame list, the frames the batch can reach, each
-   revoke made whole (`cap_revoke` repeated, after a yield, while it reports `Interrupted`) and
-   followed by a yield, so none nears the run limit (§ Concurrency, Run limit), and then mark each
-   grant revoked; a revoke the kernel refuses is marked too, and the quiescence check keeps its
-   frame deferred while a derivation remains. Each grant is marked as being revoked under G first,
-   and the revokes run with neither G nor the dead process's stripe held, as a grant's zero does
-   (§ Concurrency): each lasts as long as the grant's lendees made its derivations, which they, not
-   memmgr, bound, so no other turn waits on it. Meanwhile no other call revokes a marked grant
-   again or takes it back: a call whose batch reaches it ends the batch and answers
-   `TEARDOWN_WAIT`.
+3. Go on with the revokes owed by the grants charged through a charge-only node handle among the
+   first `TEARDOWN_STEPS` (64) frames of the record's frame list, the frames the batch can reach:
+   one `SYS_CAP_REVOKE` call for each, in the list's order, up to the first the kernel cuts short
+   (`Interrupted`). A revoke that ended is marked so; so is one the kernel refuses for another
+   reason, whose frame the quiescence check keeps deferred while a derivation remains. The one cut
+   short and those after it are owed again, for the next `PROCESS_DIED` call. The grant's lendees
+   choose how many derivations there are, and so how many calls the teardown takes, but not how long
+   one lasts: at most 64 kernel calls, with a yield after each that ended a revoke, so they do not
+   near the run limit (§ Concurrency, Run limit), and memmgr's thread serves other requests between
+   two. Each grant is marked as being revoked under G first, and the kernel calls run with neither
+   G nor the dead process's stripe held, as a grant's zero does (§ Concurrency). Meanwhile no
+   other call revokes a marked grant or takes it back: a call whose batch reaches it ends the batch
+   and answers `TEARDOWN_WAIT`.
+
+   The teardown ends whatever the lendees derive meanwhile. Every call that is not told to wait
+   ends a batch of the first owed revoke or takes a step, and an unfinished revoke ends after a
+   bounded number of calls
+   ([capability-internals.md](../../../core/kernel/docs/capability-internals.md#unfinished-revokes)
+   § Unfinished Revokes) as long as no more than 16 of memmgr's are unfinished at a time. A dying
+   record has one at most, and procmgr tears at most `TEARDOWN_THREADS` (3) processes down at a
+   time.
 4. Run one batch of at most `TEARDOWN_STEPS` (64) steps, beginning none once
    the batch's quiescence checks have read `TEARDOWN_WINDOWS` (256)
    mapping-count windows; the step that reads the last is made whole. Each

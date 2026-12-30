@@ -34,7 +34,7 @@
 //!   which carries no right, is refused by procmgr's request gate
 //!   (`MissingRight`), and for a badge no process carries `INVALID_BADGE`.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ipc::IpcMessage;
 use ipc::badge::Kind;
@@ -59,6 +59,7 @@ use super::logd_sessions::{
     stream,
 };
 use super::procmgr::{logd_history_with, logd_query_call};
+use super::progress::Progress;
 use super::sessiond::{OPERATOR_PROFILE, PROMPT, Session};
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
@@ -104,11 +105,8 @@ const SVCTEST_NAME: &[u8] = b"svctest";
 /// or above `LOG_BADGE_FIRST_CHILD`.
 const NO_PROCESS: u64 = ipc::log_badges::LOG_BADGE_FIRST_CHILD - 1;
 
-/// How long the phase waits for logd to evict a crash report's slot once its
-/// process has died: a test wait bound, long against procmgr's death post.
-const EVICT_WAIT: Duration = Duration::from_secs(10);
-
-/// The pause between polls for the eviction.
+/// The pause between polls for the eviction of a crash report's slot, which
+/// follows procmgr's death post of its process.
 const POLL: Duration = Duration::from_millis(10);
 
 /// One test session and what svctest holds of it.
@@ -489,25 +487,17 @@ fn ended_reporter(authority: u64, query: u64, phase: &str)
 /// Wait until logd lists `slot`, that of `what`, evicted by a death.
 fn await_evicted(query: u64, slot: &SlotEntry, what: &str, phase: &str)
 {
-    let deadline = Instant::now()
-        .checked_add(EVICT_WAIT)
-        .expect("crash_report_badges: deadline overflowed");
-    loop
-    {
-        let state = slots(query, phase)
+    let mut state = None;
+    let evicted = Progress::new(query).until(POLL, |_| {
+        state = slots(query, phase)
             .iter()
             .find(|e| e.badge == slot.badge && e.serial == slot.serial)
             .map(|e| e.state);
-        if state == Some(SLOT_EVICTED_DEATH)
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{phase}: {what}'s slot is {state:?}, not evicted by its process's death, \
-             {EVICT_WAIT:?} after the process ended"
-        );
-        std::thread::sleep(POLL);
+        (state == Some(SLOT_EVICTED_DEATH)).then_some(())
+    });
+    if let Err(why) = evicted
+    {
+        panic!("{phase}: {what}'s slot is {state:?}, not evicted by its process's death: {why}");
     }
 }
 

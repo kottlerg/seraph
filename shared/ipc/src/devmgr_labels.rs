@@ -107,10 +107,10 @@ const _: () = assert!(MAX_HOLDER_WATCHES < MAX_CLASS_WATCHERS);
 /// whose identity indexes devmgr's `DeviceCatalog` ([`device_badge`]); a
 /// badge that indexes no entry, or an entry that carries no startup info (the serial driver's,
 /// the goldfish RTC driver's, a CMOS RTC driver's when the FADT names no
-/// century register, and that of a PCI function whose driver declares no
+/// register of it, and that of a PCI function whose driver declares no
 /// `VirtIO` status reset, and so is given no `VirtIO` register layout),
 /// gets `INVALID_REQUEST`. A CMOS RTC driver's entry
-/// otherwise carries [`super::device_info_kind::RTC_CENTURY`]. The
+/// otherwise carries [`super::device_info_kind::RTC_REGISTERS`]. The
 /// catalog only grows (the entry of a driver that failed to spawn or was
 /// withdrawn stays), so a badge is never recycled and its `u64` width
 /// bounds no catalog size. No right is checked. Devmgr stores the
@@ -256,12 +256,16 @@ pub const QUERY_ACPI_TABLE: u64 = 7;
 pub const QUERY_SHUTDOWN_DEVICE: u64 = 8;
 
 /// Serve acpid the capability over one fixed ACPI register block the FADT
-/// declares, or the SCI's `Interrupt` (x86-64).
+/// declares, the SCI's `Interrupt` (x86-64), or the `Interrupt` of a line of a
+/// Generic Event Device.
 ///
 /// Request: `data[0]` = the block ([`ACPI_PM1A_EVT`], [`ACPI_PM1A_CNT`],
 /// [`ACPI_GPE0`], [`ACPI_SMI_CMD`], [`ACPI_RESET`], [`ACPI_SLEEP_CONTROL`],
-/// [`ACPI_SLEEP_STATUS`], or [`ACPI_SCI`]). The badge must carry
-/// [`ACPI_AUTHORITY`].
+/// or [`ACPI_SLEEP_STATUS`]), [`ACPI_SCI`], or [`ACPI_EVENT_LINE`]. For
+/// [`ACPI_EVENT_LINE`] alone two more words follow: `data[1]` = the
+/// interrupt's number, below 2^32, as the event device's `_CRS` gives it;
+/// `data[2]` = the descriptor that gives it, [`ACPI_EVENT_LINE_GSI`] or
+/// [`ACPI_EVENT_LINE_ISA`]. The badge must carry [`ACPI_AUTHORITY`].
 ///
 /// Reply ([`super::devmgr_errors::SUCCESS`]) for a register block:
 /// `caps[0]` = a narrow `IoPort` over the block, derived from devmgr's
@@ -282,6 +286,15 @@ pub const QUERY_SHUTDOWN_DEVICE: u64 = 8;
 /// made on every call; `data[0]` = the line's GSI; `data[1]` = the
 /// `SYS_IRQ_REGISTER` mode it is routed in; `data[2]` = 1 when devmgr served
 /// the SCI earlier in this boot (the caller is a restarted acpid), else 0.
+/// For [`ACPI_EVENT_LINE`]: `caps[0]` = an `Interrupt` cap carrying
+/// `RIGHTS_IRQ_NOTIFY` on the interrupt's line, derived as the SCI's is;
+/// `data[0]` = the line's GSI, or its interrupt id on RISC-V; `data[1]` = the
+/// `SYS_IRQ_REGISTER` mode it is routed in. devmgr serves only an interrupt
+/// that its own reading of the DSDT and the SSDTs, which evaluates no AML,
+/// finds in the `_CRS` of a device identified `ACPI0013`, and takes the line
+/// and its mode from that reading. It replies, logged,
+/// [`super::devmgr_errors::REFUSED`] for any other interrupt, and for one
+/// whose line the event devices describe with two modes.
 /// Replies [`super::devmgr_errors::NO_DEVICE`] when the platform has no such
 /// block or SCI (on RISC-V, which has no I/O space and no SCI, all but a
 /// register in the memory space; a zero FADT field, a hardware-reduced FADT
@@ -289,12 +302,14 @@ pub const QUERY_SHUTDOWN_DEVICE: u64 = 8;
 /// names no usable 8-bit register for the sleep registers, a clear
 /// `RESET_REG_SUP`, a zero port or one past 0xFFFF in the I/O space, or no
 /// usable 8-bit register in the memory space for `RESET_REG`), the FADT
-/// cannot be read, or the carve or the derivation fails, and
-/// [`super::devmgr_errors::INVALID_REQUEST`] for an unknown block.
-/// The SCI, `RESET_REG` and the sleep registers are answered on devmgr's
-/// control thread, [`super::devmgr_errors::BUSY`] past the requests it admits
-/// to wait there ([`ACPI_CALLERS`]), the other blocks on the registry worker
-/// that receives the request.
+/// cannot be read, or the carve, the route or the derivation fails, and
+/// [`super::devmgr_errors::INVALID_REQUEST`] for an unknown block and for
+/// words other than the ones its block takes.
+/// The SCI, an event device's line, `RESET_REG` and the sleep registers are
+/// answered on devmgr's control thread, [`super::devmgr_errors::BUSY`] past
+/// the requests it admits to wait there ([`ACPI_CALLERS`]), and for the two
+/// interrupts while the devices are asleep; the other blocks on the registry
+/// worker that receives the request.
 pub const QUERY_ACPI_RESOURCES: u64 = 24;
 /// [`QUERY_ACPI_RESOURCES`] block: `PM1a_EVT_BLK`, `PM1_EVT_LEN` ports.
 pub const ACPI_PM1A_EVT: u64 = 1;
@@ -315,6 +330,15 @@ pub const ACPI_SLEEP_CONTROL: u64 = 7;
 /// [`QUERY_ACPI_RESOURCES`] block: the FADT's `SLEEP_STATUS_REG`, one
 /// byte in the memory or the I/O space, on a hardware-reduced platform.
 pub const ACPI_SLEEP_STATUS: u64 = 8;
+/// [`QUERY_ACPI_RESOURCES`] resource: a line of a Generic Event Device
+/// (`ACPI0013`), named by the two words that follow.
+pub const ACPI_EVENT_LINE: u64 = 9;
+/// [`ACPI_EVENT_LINE`] descriptor: an `Interrupt ()`, whose number is a GSI on
+/// x86-64 and an interrupt id on RISC-V.
+pub const ACPI_EVENT_LINE_GSI: u64 = 0;
+/// [`ACPI_EVENT_LINE`] descriptor: an `IRQ ()`, whose number is an ISA IRQ,
+/// which the MADT's overrides route on x86-64.
+pub const ACPI_EVENT_LINE_ISA: u64 = 1;
 
 /// Grant acpid part of an operation region it evaluated: a `SystemIO`
 /// range, or the `SystemMemory` page an access reaches, that no device
@@ -1037,7 +1061,7 @@ const REGISTRY_ROWS: [Row<RegistryOp>; 20] = [
         RegistryOp::AcpiResources,
         QUERY_ACPI_RESOURCES,
         ACPI_AUTHORITY,
-        Count::exactly(1),
+        Count::between(1, 3),
     ),
     client_row(
         RegistryOp::RegionGrant,
@@ -1691,7 +1715,7 @@ mod tests
             ),
             (BIND_DRIVERS, Some(BIND_AUTHORITY), [2, 33], [1, 1]),
             (MINT_CLASS_SEND, Some(CLASS_AUTHORITY), [3, 6], [0, 0]),
-            (QUERY_ACPI_RESOURCES, acpi, [1, 1], [0, 0]),
+            (QUERY_ACPI_RESOURCES, acpi, [1, 3], [0, 0]),
             (ACPI_REGION_GRANT, acpi, [3, 3], [0, 0]),
             (ACPI_PCI_CONFIG, acpi, [5, 5], [0, 0]),
             (OSC_RESULT, acpi, [6, 6], [0, 0]),

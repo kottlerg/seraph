@@ -1813,11 +1813,10 @@ two of its 2 MiB pieces (§ Continued Syscalls).
 
 The physical frame is not freed — only the virtual mapping is removed. The memory capability
 continues to exist. The call clears its span in 2 MiB pieces, passing over an absent page table
-whole. Each piece that changed a translation, or that was made while another call's change of the
-address space was not yet invalidated, is invalidated on every CPU running threads in `aspace_cap`
-before the next begins, with one more invalidation each time the piece's cleared frames overflow the
-frame-map release batch (see [memory-internals.md](memory-internals.md) § Edits of an Address
-Space).
+whole. Each piece that changed a translation, or that shares a page with another call's change that
+was not yet invalidated, is invalidated on every CPU running threads in `aspace_cap` before the next
+begins, with one more invalidation each time the piece's cleared frames overflow the frame-map
+release batch (see [memory-internals.md](memory-internals.md) § Edits of an Address Space).
 
 **Capability requirement:** `aspace_cap` must have Map rights.
 

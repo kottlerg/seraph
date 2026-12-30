@@ -534,8 +534,8 @@ held from one piece to the next.
   tables when their last child goes, and a large leaf whose window lies wholly in the span is
   cleared whole, its demotion-stack frame freed to the pool (§ Large Leaves). Without it every table
   stays: a large leaf is demoted to its leaf table first, which the clear leaves linked. A piece
-  of an unmap that cleared no leaf and freed no table invalidates nothing, unless another edit of
-  the space has its invalidation still to come (§ Edits of an Address Space).
+  of an unmap that cleared no leaf and freed no table invalidates nothing, unless an edit whose span
+  meets the piece has its invalidation still to come (§ Edits of an Address Space).
 - **Promotion.** `SYS_MEM_MAP` and `SYS_MEM_PROTECT` promote the 2 MiB windows a piece completed
   once the piece has ended, with no lock held, in `pt_lock` holds of at most `PROMOTE_BATCH` windows
   each, and take a window between two holds (§ Large Leaves).

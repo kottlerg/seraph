@@ -1763,10 +1763,12 @@ unsafe fn run_further(
 }
 
 /// Go on with the delete of `handle` that the running thread `tcb` owes
-/// ([`OwedDelete::owes`]).
+/// ([`OwedDelete::owes`]). Out of line, so that a delete that never stops does
+/// not pay for the registers this takes.
 ///
 /// # Safety
 /// `tcb` is the running thread, in a syscall, with no lock held.
+#[inline(never)]
 pub unsafe fn resume_delete(
     tcb: *mut ThreadControlBlock,
     handle: u64,

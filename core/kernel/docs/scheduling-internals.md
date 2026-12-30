@@ -586,9 +586,9 @@ pop.
 
 **Unfinished-delete lock.** The lock of `cap::hosted`'s list, a `crate::sync::BargingLock`, is a
 leaf taken alone, for one change of the list. Only a delete that gives up its CPU before its
-teardown is over, the end of a thread that owes such a delete, and the reaper take it
-([capability-internals.md](capability-internals.md) § Unfinished Deletes, "What a delete waits for
-here").
+teardown is over, the undo of a create whose thread was stopped, the end of a thread that owes such
+a delete, and the reaper take it ([capability-internals.md](capability-internals.md) § Unfinished
+Deletes, "What a delete waits for here").
 
 Both serve the whole machine and are held for a few instructions, so neither has a queue. A
 `Spinlock` passes to the CPU that has waited longest; on a machine whose virtual CPUs outnumber the

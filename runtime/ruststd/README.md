@@ -413,8 +413,10 @@ if HEADROOM.failure_to_report() {     // once per run of refused top-ups
   memory. A caller whose intake it does not yet bound discards the result explicitly and says so
   where it does. The body arena takes its pages from the same growth budget and lowers the capacity
   by a page's slots for each, so the page beyond the mark covers the first arena page an operation
-  takes, and a service whose operations take more (many memory splits or derivations of range
-  capabilities) counts those pages in its mark, a page's slots each.
+  takes. No greater mark covers a second, since the headroom counts the free slots of pages the
+  `CSpace` already has, which hold no body: an operation that takes more than 31 bodies
+  (`CSPACE_BODIES_PER_PAGE`; many memory splits or derivations of range capabilities) holds again
+  before each 31 of them.
 - **`failure_to_report`** answers `true` once per run of refused top-ups, to the first caller
   that asks, whichever thread's top-up was refused; a hold that finds the pool covered or tops it
   up ends the run. `hold` logs nothing, since a thread serving logd, or a driver logd writes

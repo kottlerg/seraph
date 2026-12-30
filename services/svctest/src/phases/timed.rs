@@ -47,8 +47,8 @@
 //! Nothing bounds how long the reads before the create take, so the window
 //! lasts until the restart has settled (`oom::critical_window`): the phase
 //! waits in it for the `rtc` class to answer `WITHDRAWN` at the dead driver's
-//! ordinal, the withdrawal having posted the restart, then queries the next
-//! ordinal, which waits for the restart's settle and answers `NO_DEVICE` once
+//! ordinal, devmgr counting the withdrawal from then on, then queries the next
+//! ordinal, which waits for that and the restart's settle and answers `NO_DEVICE` once
 //! the create was refused and its retry queued. It queries the dead ordinal
 //! back to back, which makes it likely, not certain, that a query naming the
 //! dead driver is in flight when devmgr withdraws it and revokes its endpoint;

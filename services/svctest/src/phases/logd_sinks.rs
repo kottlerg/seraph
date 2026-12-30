@@ -688,10 +688,10 @@ fn flush_call(cap: u64, msg: &IpcMessage) -> Result<IpcMessage, String>
 
 /// Wait until devmgr serves the framebuffer class's ordinal 1, the restart
 /// of the killed driver at ordinal 0, on `class`, a SEND on that class.
-/// devmgr posts the restart in the hold that withdraws the dead driver, so a
-/// query of the next ordinal received after the `WITHDRAWN` answer waits
-/// for the restart's settle and names the new instance, or `NO_DEVICE`
-/// when there is none.
+/// devmgr counts the withdrawal in the hold that takes the dead driver out,
+/// and posts the restart in the hold that ends that count, so a query of the
+/// next ordinal received after the `WITHDRAWN` answer waits for the restart's
+/// settle and names the new instance, or `NO_DEVICE` when there is none.
 fn await_restarted(class: u64)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();

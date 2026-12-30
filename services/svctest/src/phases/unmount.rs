@@ -112,6 +112,13 @@ const MACHINE_DIR: &str = "/data/machine";
 /// teardown.
 const DEATH_POLL: Duration = Duration::from_millis(10);
 
+/// How long [`remount_data_after_teardown`] sends its `MOUNT` again. A fixed
+/// bound, since vfsd logs each `MOUNT` it refuses, so logd's history grows
+/// whether or not the teardown moves. What is left of the teardown by then is
+/// the end of a dead driver's grant, endpoints and process, a small part of the
+/// restarts and the session's open the phase has waited for. A test wait bound.
+const REMOUNT_WAIT: Duration = Duration::from_secs(30);
+
 /// `MountRole::Data` (vfs-ipc-interface.md § Label 10).
 const ROLE_DATA: u64 = 1;
 
@@ -1108,7 +1115,7 @@ fn await_teardown(caps: &Caps, seen: &[u64], first_kill: Instant) -> u128
 
 /// Mount the data partition at [`OWNERS`] once vfsd has ended the teardown of
 /// the mount there: `TABLE_FULL` while the removal is under way, then
-/// `SUCCESS`, for as long as the system makes progress ([`Progress`]).
+/// `SUCCESS`, within [`REMOUNT_WAIT`].
 fn remount_data_after_teardown(caps: &Caps)
 {
     let msg = ipc::IpcMessage::builder(ipc::vfsd_labels::MOUNT)
@@ -1117,7 +1124,7 @@ fn remount_data_after_teardown(caps: &Caps)
         .bytes(2, OWNERS.as_bytes())
         .build();
     let ipc_buf = current_ipc_buf();
-    let mut progress = Progress::new(caps.logd_query);
+    let start = Instant::now();
     loop
     {
         // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
@@ -1138,11 +1145,10 @@ fn remount_data_after_teardown(caps: &Caps)
              ends (got {:#x}; NO_MOUNT: the disk was taken as removed)",
             reply.label
         );
-        progress.look();
-        if let Some(why) = progress.ended()
-        {
-            panic!("vfsd_driver_death: the teardown of {OWNERS} did not end: {why}");
-        }
+        assert!(
+            start.elapsed() < REMOUNT_WAIT,
+            "vfsd_driver_death: the teardown of {OWNERS} did not end within {REMOUNT_WAIT:?}"
+        );
         std::thread::sleep(DEATH_POLL);
     }
 }

@@ -176,6 +176,7 @@ pub mod job_control;
 mod job_leader;
 pub mod jobs;
 pub mod layout;
+pub mod lent_threads;
 pub mod log_client;
 pub mod logd_flood;
 pub mod logd_follow;
@@ -337,6 +338,14 @@ fn pager_phases(out: &mut Vec<Phase>)
     out.extend_from_slice(pager_declines::phases());
 }
 
+/// The phases of what a debugger does to threads and derives from their caps,
+/// in order.
+fn debugger_phases(out: &mut Vec<Phase>)
+{
+    out.extend_from_slice(debugger::phases());
+    out.extend_from_slice(lent_threads::phases());
+}
+
 /// The phases of a child's pipes and of std's use of them, in order.
 fn stdio_phases(out: &mut Vec<Phase>)
 {
@@ -370,7 +379,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(setup_failure::phases());
     out.extend_from_slice(crashd::faults_and_cores());
     out.extend_from_slice(deadline::phases());
-    out.extend_from_slice(debugger::phases());
+    debugger_phases(&mut out);
     out.extend_from_slice(threadchurn::phases());
     out.extend_from_slice(threadstack::phases());
     out.extend_from_slice(random::phases());

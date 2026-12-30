@@ -184,13 +184,7 @@ fn main() -> !
     // A debug-authority holder must not be stopped by another, nor bound to
     // the endpoint it receives on.
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    let _ = unsafe {
-        ipc::ipc_call(
-            info.procmgr_endpoint,
-            &IpcMessage::new(procmgr_labels::DECLARE_NO_DEBUG),
-            ipc_buf,
-        )
-    };
+    let _ = unsafe { ipc::declare_no_debug(info.procmgr_endpoint, ipc_buf) };
 
     // The recipe's `provides` delivers the live-core endpoint's RECV in slot
     // 0, its seeds, `logd.flush` and `memmgr.hold`, in slots 1 and 2, and its

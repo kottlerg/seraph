@@ -77,6 +77,7 @@ pub mod quiesce;
 pub mod request_caps;
 pub mod restore;
 pub mod retained;
+pub mod retire;
 pub mod sign_policy;
 pub mod snapshot;
 pub mod teardowns;
@@ -582,17 +583,6 @@ pub enum RestoreAction
     Unbind,
 }
 
-/// What [`ProcessTable::declare_no_debug`] takes from the entry it marks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Declared
-{
-    /// The main thread's cap slot, whose bindings procmgr then unbinds.
-    pub thread_cap: u64,
-    /// The debugger watch the entry held, now cleared, which procmgr
-    /// deletes; `0` with none.
-    pub debugger: u64,
-}
-
 /// Ring of recently reaped or destroyed processes, queried on `QUERY_PROCESS`
 /// table miss to distinguish "exited recently" from "never existed".
 /// Each record is kept for up to [`RECENT_EXIT_RETENTION_NS`] after its death
@@ -784,6 +774,9 @@ pub struct ProcessTable
     walked: Vec<bool>,
     /// The teardowns that run, and the turns of the next ones.
     endings: teardowns::Endings,
+    /// The badge of the process whose retired thread was served last
+    /// ([`Self::next_retired`]).
+    retired_last: u64,
     holds: DmaHolds,
     crash_badges: CrashBadges,
     /// The creates in progress ([`Self::reserve_badge`]): few, one per
@@ -821,6 +814,7 @@ impl ProcessTable
             entries: Vec::new(),
             walked: Vec::new(),
             endings: teardowns::Endings::new(),
+            retired_last: 0,
             holds: DmaHolds::new(),
             crash_badges: CrashBadges::new(),
             pending: Vec::new(),
@@ -1292,18 +1286,15 @@ impl ProcessTable
     /// Mark the live entry whose badge matches undebuggable
     /// (`DECLARE_NO_DEBUG`, sent on the child's own procmgr cap), and take
     /// its debugger watch, so no watched debugger's death restores a crash
-    /// binding of a declared child. Returns its main-thread cap slot, whose
-    /// bindings procmgr then unbinds, and the watch, which procmgr deletes;
-    /// `None` when the badge names no live entry.
+    /// binding of a declared child. Returns the watch, which procmgr deletes,
+    /// `0` with none; `None` when the badge names no live entry. The threads
+    /// are released by [`Self::declare_step`].
     #[must_use]
-    pub fn declare_no_debug(&mut self, badge: u64) -> Option<Declared>
+    pub fn declare_no_debug(&mut self, badge: u64) -> Option<u64>
     {
         let entry = self.find_mut_by_badge(badge)?;
         entry.no_debug = true;
-        Some(Declared {
-            thread_cap: entry.thread_cap,
-            debugger: core::mem::take(&mut entry.debugger),
-        })
+        Some(core::mem::take(&mut entry.debugger))
     }
 
     /// Whether a child of `creator` created on `on` is in a session tree: it
@@ -2448,6 +2439,9 @@ impl NamedThread
 /// no-debug mark. The request gate checked the caller's authority.
 /// `target` is a process badge, or the crash badge of one of a process's
 /// registered threads, as a fault message on the crash endpoint carries it.
+/// A child whose create is unanswered ([`ProcessEntry::unanswered`]) is not
+/// present yet: its creator may still be refused it, and the worker that then
+/// revokes below its objects finds procmgr's own copies alone.
 ///
 /// # Errors
 /// The [`AttachRefusal`] that refuses it.
@@ -2468,7 +2462,11 @@ pub fn attach_target(
         let idx = table.index_of_badge(target).ok_or(AttachRefusal::Unknown)?;
         (idx, NamedThread::Main)
     };
-    let entry = table.entries.get_mut(idx).ok_or(AttachRefusal::Unknown)?;
+    let entry = table
+        .entries
+        .get_mut(idx)
+        .filter(|e| !e.unanswered)
+        .ok_or(AttachRefusal::Unknown)?;
     if entry.no_debug
     {
         return Err(AttachRefusal::NotAttachable);
@@ -3131,6 +3129,21 @@ mod tests
         attach_target(table, target).map(|(e, named)| (e.badge, named.index_in(e)))
     }
 
+    // Defect caught: a debugger given a child's thread before the child's create
+    // is answered, below which the worker of a refused create then revokes what
+    // the debugger derived.
+    #[test]
+    fn an_attach_before_the_create_is_answered_is_unknown()
+    {
+        let mut table = ProcessTable::new();
+        let mut child = entry_with_badge(0x20);
+        child.unanswered = true;
+        table.insert(child).unwrap();
+        assert_eq!(attached(&mut table, 0x20), Err(AttachRefusal::Unknown));
+        table.entry_mut(0x20).unwrap().unanswered = false;
+        assert_eq!(attached(&mut table, 0x20), Ok((0x20, 0)));
+    }
+
     #[test]
     fn an_attach_to_a_process_procmgr_does_not_hold_is_unknown()
     {
@@ -3234,11 +3247,9 @@ mod tests
         // The debug port's driver and every debug-authority holder, the
         // caller among them, declare themselves undebuggable.
         let mut table = ProcessTable::new();
-        let mut marked = entry_with_badge(0x77);
-        marked.thread_cap = 41;
-        table.insert(marked).unwrap();
+        table.insert(entry_with_badge(0x77)).unwrap();
         table.insert(entry_with_badge(0x78)).unwrap();
-        assert_eq!(table.declare_no_debug(0x77).map(|d| d.thread_cap), Some(41));
+        assert_eq!(table.declare_no_debug(0x77), Some(0));
         assert_eq!(
             attached(&mut table, 0x77),
             Err(AttachRefusal::NotAttachable)
@@ -3372,16 +3383,9 @@ mod tests
         // declaration hands the watch over for deletion and leaves none.
         let mut table = ProcessTable::new();
         let mut watched = entry_with_badge(0x77);
-        watched.thread_cap = 41;
         watched.debugger = 93;
         table.insert(watched).unwrap();
-        assert_eq!(
-            table.declare_no_debug(0x77),
-            Some(Declared {
-                thread_cap: 41,
-                debugger: 93
-            })
-        );
+        assert_eq!(table.declare_no_debug(0x77), Some(93));
         let entry = table.find_by_badge(0x77).unwrap();
         assert!(entry.no_debug);
         assert_eq!(entry.debugger, 0);

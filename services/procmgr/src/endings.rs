@@ -14,7 +14,8 @@
 //! says that no thread of it runs; the stop thread ([`stop_loop`]) stops the
 //! rest. The teardown threads ([`teardown_loop`]) release what a stopped
 //! process held and post its end. Whose turn each step is, the table says
-//! (`process_table::teardowns`).
+//! (`process_table::teardowns`). The retire thread ([`retire_loop`]) ends what
+//! a debugger derived from the threads that exited in a process that runs on.
 
 use crate::image_cache;
 use crate::process::{
@@ -364,6 +365,40 @@ pub fn stop_loop(tables: &Tables) -> !
     }
 }
 
+// ── Retired threads ─────────────────────────────────────────────────────────
+
+/// The retire thread: end the copies of the caps of registered threads that
+/// exited after an attach handed them out (`process_table::retire`), one
+/// `SYS_CAP_REVOKE` in each process's turn, and then delete procmgr's cap.
+///
+/// A debugger chooses how many copies there are, so each call is made with no
+/// lock held and at the level of every such release ([`at_release_priority`]).
+/// A service that keeps its CPU busy can hold this thread off, and nothing of
+/// procmgr's waits for it: until a retired thread's copies have ended it counts
+/// against its own process's registry, and a teardown ends it with the rest.
+pub fn retire_loop(tables: &Tables) -> !
+{
+    loop
+    {
+        let mut state = tables.lock();
+        let (badge, cap) = loop
+        {
+            match state.table.next_retired()
+            {
+                Some(next) => break next,
+                None => state = tables.wait_retired(state),
+            }
+        };
+        drop(state);
+        let mut ended = false;
+        at_release_priority(|| ended = crate::process::revoke_once(cap));
+        if ended && tables.lock().table.take_registered(badge, cap).is_some()
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+    }
+}
+
 // ── Teardown ────────────────────────────────────────────────────────────────
 
 /// A teardown thread: take the next teardown that may begin
@@ -442,8 +477,10 @@ fn tear_down(
 /// entry was inserted (a reply it cannot deliver, a hold it cannot arm), on
 /// the create's worker, before its reply: the creator of a refused create
 /// holds nothing that would tell it of a later end. The child never ran, so
-/// it started no process, and its teardown takes no longer than its create
-/// did, so it runs at procmgr's own level throughout. Its exit is not recorded,
+/// it started no process, and no attach reached it before its create is
+/// answered (`process_table::attach_target`), so nothing but procmgr's own
+/// copies lies below its objects: its teardown takes no longer than its create
+/// did, and it runs at procmgr's own level throughout. Its exit is not recorded,
 /// since no handle to it survives. Its death relay is deleted unposted, as for
 /// a create refused before its entry was inserted (`CREATE_DEATH_RELAY`): the
 /// creator was told the create failed, and holds no child to end. Nothing when

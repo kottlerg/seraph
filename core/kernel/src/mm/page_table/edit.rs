@@ -18,7 +18,8 @@
 use core::mem::ManuallyDrop;
 use core::ops::Deref;
 
-use super::{GROUP_BYTES, PAGE, Root, TableFrames, UserTables, WarmLargeLeaf};
+use super::in_flight::Recorded;
+use super::{GROUP_BYTES, PAGE, Root, SpansInFlight, TableFrames, UserTables, WarmLargeLeaf};
 use crate::arch::current::paging::VA_INVAL_DROPS_TABLE_CACHES;
 use crate::mm::PAGE_SIZE;
 use crate::mm::paging::{
@@ -49,8 +50,8 @@ pub const PROMOTE_BATCH: usize = 16;
 /// [`root`](Self::root) is the space's live root, and the lock excludes every
 /// other edit and every walk that relies on it. When
 /// [`invalidate`](Self::invalidate) returns, each CPU it covers has dropped
-/// what the [`Flush`] names. When [`deferring`](Self::deferring) returns
-/// `false`, every invalidation counted by [`defer`](Self::defer) has returned.
+/// what the [`Flush`] names. [`in_flight`](Self::in_flight) is the same
+/// record on each call, and no other space's.
 pub unsafe trait Edited
 {
     /// Disable preemption on this CPU, which each call of the others but
@@ -66,17 +67,9 @@ pub unsafe trait Edited
     /// Release the lock.
     fn unlock(&self);
 
-    /// Count one more edit that changed what another CPU can cache and releases
-    /// the lock with its invalidation still to come. The caller holds the lock.
-    fn defer(&self);
-
-    /// Undo one [`defer`](Self::defer), the invalidation being made.
-    fn deferred_done(&self);
-
-    /// Whether an edit has released the lock with the invalidation of its changes
-    /// still to come. The caller holds the lock; on `false` that of every change
-    /// an earlier hold made is complete.
-    fn deferring(&self) -> bool;
+    /// The spans of the edits that changed what another CPU can cache and
+    /// released the lock with the invalidation still to come.
+    fn in_flight(&self) -> &SpansInFlight;
 
     /// The root table.
     fn root(&self) -> Root<'_>;
@@ -248,11 +241,11 @@ fn invalidate<S: Edited>(space: &S, owed: Owed, base: u64, pages: usize)
     space.invalidate(flush_for(owed, base, pages, PerVa::HERE), cpus);
 }
 
-/// [`invalidate`] for an edit the space does not count: one that settles under
+/// [`invalidate`] for an edit the space does not record: one that settles under
 /// the lock, or that owes for what it found alone. Out of line, since a one-page
 /// edit seldom gets here.
 #[inline(never)]
-fn invalidate_uncounted<S: Edited>(space: &S, owed: Owed, base: u64, pages: usize)
+fn invalidate_unrecorded<S: Edited>(space: &S, owed: Owed, base: u64, pages: usize)
 {
     invalidate(space, owed, base, pages);
 }
@@ -264,9 +257,9 @@ struct Debt<'a, S>
     base: u64,
     pages: usize,
     owed: Owed,
-    /// Whether the space counts the edit as one that released the lock owing
-    /// ([`Edited::defer`]).
-    deferred: bool,
+    /// The span in the space's record ([`Edited::in_flight`]), once the edit
+    /// has released the lock owing.
+    recorded: Option<Recorded>,
 }
 
 impl<S: Edited> Debt<'_, S>
@@ -286,18 +279,17 @@ impl<S: Edited> Debt<'_, S>
     #[inline(always)]
     fn settle(&mut self) -> Flushed
     {
-        // An edit the space counts always owes. Split on that first, so that the
+        // An edit the space records always owes. Split on that first, so that the
         // edit that changed a page, the common one, is straight code.
-        if self.deferred
+        if let Some(recorded) = self.recorded.take()
         {
             invalidate(self.space, self.owed, self.base, self.pages);
-            self.space.deferred_done();
-            self.deferred = false;
+            self.space.in_flight().done(recorded);
             self.owed = Owed::Nothing;
         }
         else if self.owed != Owed::Nothing
         {
-            invalidate_uncounted(self.space, self.owed, self.base, self.pages);
+            invalidate_unrecorded(self.space, self.owed, self.base, self.pages);
             self.owed = Owed::Nothing;
         }
         Flushed(())
@@ -589,7 +581,7 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
                 base,
                 pages,
                 owed: Owed::Nothing,
-                deferred: false,
+                recorded: None,
             },
             frames,
             replaced: None,
@@ -617,14 +609,16 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
 
     /// Release the lock before the invalidation the edit owes, which needs none
     /// of it: `changed`, for what this hold of the lock changed and has not
-    /// invalidated, which the space counts until the invalidation is made.
+    /// invalidated. The space records the edit's span until the invalidation is
+    /// made.
     ///
-    /// When it changed nothing another CPU can cache, it owes `found` while an
-    /// edit on another CPU has its own invalidation still to come: the entries it
-    /// found can be that edit's, and no CPU may use what they replaced once this
-    /// one returns. It does not count itself for that. The edit that made the
-    /// change is counted until no CPU uses what it replaced, and a count of edits
-    /// that changed nothing would make them owe for each other without end.
+    /// When it changed nothing another CPU can cache, it owes `found` while the
+    /// invalidation of an edit on another CPU whose span meets its own is still to
+    /// come: the entries it found can be that edit's, and no CPU may use what they
+    /// replaced once this one returns. It records nothing for that. The span of the
+    /// edit that made the change stays until no CPU uses what it replaced, and
+    /// edits that changed nothing, if recorded, would make each other owe without
+    /// end.
     #[expect(
         clippy::inline_always,
         reason = "a one-page edit is straight code only when its state never reaches memory, which one call out of line forces"
@@ -637,13 +631,13 @@ impl<'a, S: Edited, F: TableFrames, B: Batch> Edit<'a, S, F, B>
         {
             debug_assert!(found <= changed, "its own debt covers what it found");
             self.debt.owe(changed);
-            if !self.debt.deferred
+            if self.debt.recorded.is_none()
             {
-                space.defer();
-                self.debt.deferred = true;
+                let (base, pages) = (self.debt.base, self.debt.pages);
+                self.debt.recorded = Some(space.in_flight().record(base, pages));
             }
         }
-        else if space.deferring()
+        else if space.in_flight().meets(self.debt.base, self.debt.pages)
         {
             self.debt.owe(found);
         }
@@ -1036,6 +1030,7 @@ mod tests
 {
     use std::cell::{Cell, RefCell};
     use std::collections::{BTreeMap, BTreeSet};
+    use std::ops::Range;
 
     use super::super::tree::{
         ALL, Arena, DEVICE, FRAMES, LEVELS, RO, RW, RX, Random, Space, WINDOW, middle,
@@ -1094,15 +1089,25 @@ mod tests
         elsewhere: RefCell<Cached>,
         locked: Cell<bool>,
         entered: Cell<bool>,
-        /// Edits that released the lock with an invalidation still to come.
-        deferring: Cell<usize>,
-        /// How often an edit has raised that count.
-        raises: Cell<usize>,
-        /// An edit a third CPU makes when the next invalidation starts, before
-        /// any CPU has answered it.
-        meanwhile: Cell<Option<fn(&Watched)>>,
+        in_flight: SpansInFlight,
+        /// The most edits in that record when an invalidation started.
+        most_in_flight: Cell<u64>,
+        /// The edit a third CPU makes at the next such moment, and the pages from
+        /// `base` it covers.
+        meanwhile: Cell<Option<(Moment, Range<u64>, PageEdit)>>,
         /// The invalidations made.
         rounds: RefCell<Vec<(Flush, Cpus)>>,
+    }
+
+    /// When a third CPU's edit comes in.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Moment
+    {
+        /// Once the edit has released the lock.
+        Unlocked,
+        /// Once its invalidation has started, with the lock released and before
+        /// any CPU has answered.
+        Invalidating,
     }
 
     const PAGES: usize = 4 * 512;
@@ -1121,8 +1126,8 @@ mod tests
                 elsewhere: RefCell::default(),
                 locked: Cell::new(false),
                 entered: Cell::new(false),
-                deferring: Cell::new(0),
-                raises: Cell::new(0),
+                in_flight: SpansInFlight::new(),
+                most_in_flight: Cell::new(0),
                 meanwhile: Cell::new(None),
                 rounds: RefCell::default(),
             }
@@ -1205,7 +1210,7 @@ mod tests
         fn at_rest(&self)
         {
             assert!(!self.locked.get() && !self.entered.get());
-            assert_eq!(self.deferring.get(), 0);
+            assert_eq!(self.in_flight.edits(), 0);
             self.check();
             self.tree.audit();
             let mut mapped: BTreeMap<u64, usize> = BTreeMap::new();
@@ -1215,19 +1220,21 @@ mod tests
                 mapped,
                 "a count that is not its leaves"
             );
-            self.current();
+            self.current(&(0..PAGES as u64));
         }
 
-        /// Fail when a CPU caches a right or a frame its page has lost.
-        fn current(&self)
+        /// Fail when a CPU caches a right or a frame a page of `pages`, counted from
+        /// `base`, has lost.
+        fn current(&self, pages: &Range<u64>)
         {
+            let pages = self.base + pages.start * PAGE..self.base + pages.end * PAGE;
             let mut leaves = BTreeMap::new();
             self.live(|va, phys, word| {
                 leaves.insert(va, (phys, user_leaf_flags(word).expect("a user leaf")));
             });
             for (cached, here) in [(&self.here, true), (&self.elsewhere, false)]
             {
-                for (&va, words) in &cached.borrow().leaves
+                for (&va, words) in cached.borrow().leaves.range(pages.clone())
                 {
                     for &word in words
                     {
@@ -1274,6 +1281,22 @@ mod tests
             }
         }
 
+        /// Make the third CPU's edit when `now` is its moment.
+        fn third_cpu(&self, now: Moment)
+        {
+            match self.meanwhile.take()
+            {
+                Some((moment, pages, edit)) if moment == now =>
+                {
+                    self.entered.set(false);
+                    edit(self);
+                    self.current(&pages);
+                    self.entered.set(true);
+                }
+                later => self.meanwhile.set(later),
+            }
+        }
+
         /// The invalidations made since the last call.
         fn rounds(&self) -> Vec<(Flush, Cpus)>
         {
@@ -1306,24 +1329,12 @@ mod tests
         {
             assert!(self.locked.replace(false));
             self.step();
+            self.third_cpu(Moment::Unlocked);
         }
 
-        fn defer(&self)
+        fn in_flight(&self) -> &SpansInFlight
         {
-            assert!(self.locked.get());
-            self.deferring.update(|edits| edits + 1);
-            self.raises.update(|raises| raises + 1);
-        }
-
-        fn deferred_done(&self)
-        {
-            self.deferring.update(|edits| edits - 1);
-        }
-
-        fn deferring(&self) -> bool
-        {
-            assert!(self.locked.get());
-            self.deferring.get() != 0
+            &self.in_flight
         }
 
         fn root(&self) -> Root<'_>
@@ -1360,13 +1371,11 @@ mod tests
         {
             assert!(self.entered.get());
             self.step();
+            let most = self.most_in_flight.get().max(self.in_flight.edits());
+            self.most_in_flight.set(most);
             if !self.locked.get()
-                && let Some(edit) = self.meanwhile.take()
             {
-                self.entered.set(false);
-                edit(self);
-                self.current();
-                self.entered.set(true);
+                self.third_cpu(Moment::Invalidating);
             }
             self.elsewhere.borrow_mut().drop_named(flush);
             if cpus == Cpus::All
@@ -1553,8 +1562,8 @@ mod tests
     // it, owes nothing for it, and returns before that CPU has invalidated it, so
     // that a third CPU goes on using what the page mapped before. And one that owes
     // an invalidation, an interrupt on every CPU of the space, when none is to come;
-    // or that counts itself for it, so that edits which overlap and change nothing
-    // make each other owe without end.
+    // or that records its own span for it, so that edits which overlap and change
+    // nothing make each other owe without end.
     #[test]
     fn an_edit_that_changes_nothing_owes_what_another_has_still_to_invalidate()
     {
@@ -1568,22 +1577,21 @@ mod tests
                 .into_iter()
                 .find(|&(name, _)| name == taking)
                 .expect("an edit");
-            for overlaps in [true, false]
+            for moment in [Some(Moment::Unlocked), Some(Moment::Invalidating), None]
             {
                 let space = Watched::new(LEVELS[0]);
                 space.map(space.base, 1, FRAMES, RW);
                 space.rounds();
-                space.raises.set(0);
-                if overlaps
+                if let Some(moment) = moment
                 {
-                    space.meanwhile.set(Some(find));
+                    space.meanwhile.set(Some((moment, 0..1, find)));
                     take(&space);
                     assert!(space.meanwhile.take().is_none(), "{taking} holds the lock");
                     let rounds = space.rounds();
                     assert_eq!(rounds.len(), 2, "{finding} during {taking}: {rounds:?}");
                     // The one that finds ends first.
                     assert_eq!(rounds.first().map(|round| round.1), Some(cpus), "{finding}");
-                    assert_eq!(space.raises.get(), 1, "{finding} changed nothing");
+                    assert_eq!(space.most_in_flight.get(), 1, "{finding} changed nothing");
                 }
                 else
                 {
@@ -1592,6 +1600,45 @@ mod tests
                     find(&space);
                     assert_eq!(space.rounds(), [], "{finding} after {taking}");
                 }
+                space.at_rest();
+            }
+        }
+    }
+
+    // Defect caught: an edit of pages no other edit has in flight that interrupts
+    // the CPUs of the space, as a map of fresh pages beside another CPU's unmap
+    // would; and one that owes nothing though a single page of its span is in
+    // flight, the first or the last.
+    #[test]
+    fn an_edit_owes_only_for_a_span_in_flight_that_meets_its_own()
+    {
+        // The pages from 8 to 11 are in flight.
+        let edits: [(Range<u64>, bool, PageEdit); 4] = [
+            (4..8, false, |space| {
+                space.map(space.base + 4 * PAGE, 4, FRAMES, RW);
+            }),
+            (4..9, true, |space| {
+                space.map(space.base + 4 * PAGE, 5, FRAMES, RW);
+            }),
+            (11..15, true, |space| {
+                space.map(space.base + 11 * PAGE, 4, FRAMES, RW);
+            }),
+            (12..16, false, |space| {
+                space.map(space.base + 12 * PAGE, 4, FRAMES, RW);
+            }),
+        ];
+        for (pages, owes, edit) in edits
+        {
+            for moment in [Moment::Unlocked, Moment::Invalidating]
+            {
+                let space = Watched::new(LEVELS[0]);
+                let taken = space.base + 8 * PAGE;
+                space.map(taken, 4, FRAMES, RW);
+                space.rounds();
+                space.meanwhile.set(Some((moment, pages.clone(), edit)));
+                space.piece(taken, 4).unmap_span(EmptyTables::Keep);
+                assert!(space.meanwhile.take().is_none());
+                assert_eq!(space.rounds().len(), 1 + usize::from(owes));
                 space.at_rest();
             }
         }
@@ -1610,11 +1657,15 @@ mod tests
             space.map(space.base + page * PAGE, 1, FRAMES + 2 * page * PAGE, RW);
         }
         space.rounds();
-        space.meanwhile.set(Some(|space| {
-            space
-                .piece(space.base, RELEASE_RUNS + 2)
-                .unmap_span(EmptyTables::Keep);
-        }));
+        space.meanwhile.set(Some((
+            Moment::Invalidating,
+            0..RELEASE_RUNS as u64 + 2,
+            |space| {
+                space
+                    .piece(space.base, RELEASE_RUNS + 2)
+                    .unmap_span(EmptyTables::Keep);
+            },
+        )));
         space.piece(space.base, pages).unmap_span(EmptyTables::Keep);
         assert!(space.meanwhile.take().is_none());
         assert_eq!(space.rounds().len(), 3, "a drain, the other edit, the rest");

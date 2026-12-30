@@ -51,7 +51,7 @@
 //! it satisfies the shootdown protocol's same-CPU invariant and ensures the
 //! mapping is fully TLB-coherent before the operation returns.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 
 use boot_protocol::{InitSegment, SegmentFlags};
 
@@ -61,6 +61,7 @@ use crate::mm::PAGE_SIZE;
 use crate::mm::UserSpan;
 #[cfg(not(test))]
 use crate::mm::kernel_pt_pool::KernelPtPool;
+use crate::mm::page_table::SpansInFlight;
 #[cfg(not(test))]
 use crate::mm::page_table::{
     Cpus, Edit, Edited, Flush, PROMOTE_BATCH, Root, UserTables, WarmLargeLeaf,
@@ -238,13 +239,12 @@ pub struct AddressSpace
     /// IF=1 to deliver IPIs). Preemption is prevented by caller's
     /// `preempt_disable()`.
     pt_lock: AtomicBool,
-    /// Edits that have released `pt_lock` with the invalidation of their changes
-    /// still to come: raised under `pt_lock`, lowered with no lock once the
-    /// invalidation is complete, and read under `pt_lock` by an edit that changed
-    /// nothing
+    /// The spans of the edits that have released `pt_lock` with the invalidation
+    /// of their changes still to come: added under `pt_lock`, removed with no lock
+    /// once the invalidation is complete, and read under `pt_lock` by an edit that
+    /// changed nothing
     /// (core/kernel/docs/memory-internals.md § Edits of an Address Space).
-    /// Preemption is disabled in between, so it is at most the CPUs online.
-    deferring: AtomicU32,
+    in_flight: SpansInFlight,
     /// Hardware address-space tag (x86-64 PCID / RISC-V ASID), or `0` when
     /// untagged (unclaimed, or the full-flush fallback when tagging is
     /// unavailable). Claimed lazily on first `activate` from
@@ -873,7 +873,7 @@ impl AddressSpace
             root_virt,
             active_cpus: AtomicCpuMask::unattached(),
             pt_lock: AtomicBool::new(false),
-            deferring: AtomicU32::new(0),
+            in_flight: SpansInFlight::new(),
             tag: AtomicU16::new(0),
             tag_gen: AtomicU64::new(0),
             tlb_gen: AtomicU64::new(0),
@@ -1208,9 +1208,9 @@ impl AddressSpace
     /// the matching page of the physical span from `phys_base`, leaving any
     /// page the user has since unmapped or remapped to other memory in place,
     /// after which no CPU uses such a page through the span: each piece that
-    /// unmapped one, or that found another edit's invalidation still to come, is
-    /// invalidated on every CPU that runs this address space. Returns the number
-    /// of pages unmapped.
+    /// unmapped one, or that met the span of an edit whose invalidation was still
+    /// to come, is invalidated on every CPU that runs this address space. Returns
+    /// the number of pages unmapped.
     ///
     /// Withdraws a `SYS_MMIO_MAP` mapping when its `Mmio` object is freed
     /// (`MmioObject::withdraw_mappings`). Intermediate page tables stay. The
@@ -2160,25 +2160,10 @@ unsafe impl Edited for AddressSpace
         self.pt_lock.store(false, Ordering::Release);
     }
 
-    // The release of `pt_lock` that follows publishes it to the next holder.
     #[inline]
-    fn defer(&self)
+    fn in_flight(&self) -> &SpansInFlight
     {
-        self.deferring.fetch_add(1, Ordering::Relaxed);
-    }
-
-    // Release pairs with the load in `deferring`: a holder of `pt_lock` that reads
-    // the count without this edit comes after its invalidation.
-    #[inline]
-    fn deferred_done(&self)
-    {
-        self.deferring.fetch_sub(1, Ordering::Release);
-    }
-
-    #[inline]
-    fn deferring(&self) -> bool
-    {
-        self.deferring.load(Ordering::Acquire) != 0
+        &self.in_flight
     }
 
     #[inline]

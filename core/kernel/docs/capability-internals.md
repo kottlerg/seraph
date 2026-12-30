@@ -784,14 +784,14 @@ A delete makes them a batch a step, and leaves them to the reaper only when it i
 Every other free, and a call that sends such a capability, wakes `DRAIN_BATCH_WAITERS` (16)
 receivers at most, for all the endpoints whose receives one entry of the syscall ended, so its
 length does not grow with the receivers or with the endpoints. The receivers that waited in CPU
-slots come on top, at most `RECV_PARK_SLOTS` (4) a CPU, since the cut wakes them, and so does one an
-endpoint whose first receiver has waited through 65,536 cuts ([ipc-internals.md](ipc-internals.md) §
-Wait Queues, Interrupt drain). An endpoint with more goes to the reaper with the reference the
-thread holds on it: the freed slot's, or the call's pin. The hand-over allocates nothing and cannot
-fail, and the next entry of a revoke has none of these wakes left to make, so the receivers are
-woken when that entry never comes. The reaper finds from the endpoint which of the two is owed
-(`kind_of`): the release of every waiter when no Receive capability is left, the wakes of the ended
-receivers otherwise.
+slots come on top, at most `RECV_PARK_SLOTS` (4) a CPU, since the cut wakes them, and so does one
+for each cut of an endpoint whose first queued receiver has waited through 65,536 of them
+([ipc-internals.md](ipc-internals.md) § Wait Queues, Interrupt drain). An endpoint with more goes to
+the reaper with the reference the thread holds on it: the freed slot's, or the call's pin. The
+hand-over allocates nothing and cannot fail, and the next entry of a revoke has none of these wakes
+left to make, so the receivers are woken when that entry never comes. The reaper finds from the
+endpoint which of the two is owed (`kind_of`): the release of every waiter when no Receive
+capability is left, the wakes of the ended receivers otherwise.
 
 Two references on one endpoint can be given up so, one after the other, while the endpoint is on the
 queue. Its link says that it is there, the last object's naming itself, and is written under the

@@ -1263,8 +1263,9 @@ fn claim_in(slot: &RecvParkSlot, queue: *const RecvQueue) -> *mut ThreadControlB
 }
 
 /// The rounds after which a cut takes an ended receiver off the queue even when its
-/// syscall has woken as many as it may ([`RecvQueue::take_ended`]): enough that a
-/// reaper which runs at all wakes them first, and far below 2^31.
+/// syscall has woken a batch ([`RecvQueue::take_ended`]): many, so that only an
+/// endpoint cut that often while the reaper has yet to reach it adds such wakes to
+/// the batch, and far below 2^31.
 const FAR_ROUNDS: u32 = 1 << 16;
 
 /// Whether round `a` came before round `b`, the two less than half the count

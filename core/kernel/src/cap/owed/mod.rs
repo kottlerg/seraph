@@ -260,7 +260,8 @@ impl<'a> Owed<'a>
     }
 
     /// [`Self::release_with`] of [`release_freed`](super::object::release_freed),
-    /// with the wakes of one batch of receivers for the whole of the batch.
+    /// with the wakes of one batch of receivers for the whole of the batch, and those
+    /// [`release_freed`](super::object::release_freed) adds to it.
     ///
     /// # Safety
     /// As for it.

@@ -1789,16 +1789,16 @@ pub unsafe fn cut_freed(freed: FreedRef)
     }
 }
 
-/// Wake receivers whose receives [`cut_freed`] ended, `room` at most, which is
-/// lowered by their number, and give the endpoint to the reaper, with the
-/// reference, when others are left; returns whether it did.
+/// Wake receivers whose receives [`cut_freed`] ended, as many as [`wake_ended`]
+/// does with `room`, which is lowered by their number, and give the endpoint to the
+/// reaper, with the reference, when others are left; returns whether it did.
 ///
 /// The holders of the endpoint choose how many receivers wait, so an entry of a
 /// syscall wakes one batch of them, over every endpoint whose receives it ended
-/// ([`super::DRAIN_BATCH_WAITERS`]), and the reaper wakes the rest. The endpoint
-/// can be queued there already, for another free or for a delete that stopped: the
-/// reaper wakes every receiver whose receive was ended before it takes the
-/// endpoint, so what it does for the one it does for both
+/// ([`super::DRAIN_BATCH_WAITERS`]), and at most one more a cut, and the reaper
+/// wakes the rest. The endpoint can be queued there already, for another free or for
+/// a delete that stopped: the reaper wakes every receiver whose receive was ended
+/// before it takes the endpoint, so what it does for the one it does for both
 /// ([`hand_over`](crate::cap::reaper::hand_over)). It finds from the endpoint
 /// whether the other waiters are to be released too.
 ///
@@ -1816,8 +1816,9 @@ pub unsafe fn wake_freed(freed: FreedRef, room: &mut u32) -> bool
 /// End every receive that waited on `endpoint` before the caller barred a Receive
 /// capability on it that it is about to send
 /// ([`SlotHeader::bar`](crate::cap::slot_header::SlotHeader::bar)), and wake
-/// receivers of them, `room` at most, as [`wake_freed`] does: when others are left,
-/// the reaper wakes them, and has the caller's reference. Returns whether it has.
+/// receivers of them, as many as [`wake_freed`] does with `room`: when others are
+/// left, the reaper wakes them, and has the caller's reference. Returns whether it
+/// has.
 ///
 /// # Safety
 /// `endpoint` is an endpoint's header, on which the caller owns a reference that it
@@ -1842,9 +1843,9 @@ pub unsafe fn interrupt_receives(
     unsafe { wake_or_leave(endpoint, room) }
 }
 
-/// Wake receivers of `endpoint` whose receives were ended, `room` at most, and give
-/// it to the reaper with the caller's reference when others are left; returns
-/// whether it did.
+/// Wake receivers of `endpoint` whose receives were ended, as many as
+/// [`wake_ended`] does with `room`, and give it to the reaper with the caller's
+/// reference when others are left; returns whether it did.
 ///
 /// # Safety
 /// As for [`interrupt_receives`].

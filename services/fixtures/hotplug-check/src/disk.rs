@@ -216,21 +216,11 @@ fn check(info: &std::os::seraph::StartupInfo, ipc_buf: *mut u64) -> Result<Stopp
 fn declare_no_debug(procmgr: u64, ipc_buf: *mut u64) -> Result<(), String>
 {
     // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
-    let reply = unsafe {
-        ipc::ipc_call(
-            procmgr,
-            &IpcMessage::new(procmgr_labels::DECLARE_NO_DEBUG),
-            ipc_buf,
-        )
-    }
-    .map_err(|e| format!("DECLARE_NO_DEBUG failed ({e})"))?;
-    if reply.label == procmgr_errors::SUCCESS
+    match unsafe { ipc::declare_no_debug(procmgr, ipc_buf) }
     {
-        Ok(())
-    }
-    else
-    {
-        Err(format!("DECLARE_NO_DEBUG refused ({:#x})", reply.label))
+        Ok(procmgr_errors::SUCCESS) => Ok(()),
+        Ok(label) => Err(format!("DECLARE_NO_DEBUG refused ({label:#x})")),
+        Err(e) => Err(format!("DECLARE_NO_DEBUG failed ({e})")),
     }
 }
 

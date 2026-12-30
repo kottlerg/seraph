@@ -61,6 +61,24 @@ impl Undelivered
     }
 }
 
+/// Wait until the log instance that gave `mark` has ended, or `until_ms`: for a
+/// report that cannot tell whose fault it declined, before it sends anything
+/// more. When the fault ended the log itself, its instance goes on answering
+/// for a while, and what it takes then dies with it. Without a mark the
+/// instance that serves gives one first.
+pub fn await_end(mark: Option<u64>, until_ms: u64, log: &mut impl Log)
+{
+    let Some(mark) = mark.or_else(|| log.mark(until_ms))
+    else
+    {
+        return;
+    };
+    while log.elapsed_ms() < until_ms && log.serves(mark, until_ms) != Some(false)
+    {
+        log.pause();
+    }
+}
+
 /// Send the lines `lines` still owes and wait until the log has written the
 /// block. `mark` is a mark of the log instance taken before the block's first
 /// line, `None` when none was got.
@@ -158,6 +176,9 @@ mod tests
         held: Vec<String>,
         /// The time one line takes to be written.
         write_ms: u64,
+        /// The first instance's sink is stalled: it writes nothing, and
+        /// answers a flush as if it had.
+        stalled: bool,
         console: String,
     }
 
@@ -172,6 +193,7 @@ mod tests
                 away_until: 0,
                 held: Vec::new(),
                 write_ms,
+                stalled: false,
                 console: String::new(),
             }
         }
@@ -238,6 +260,10 @@ mod tests
             if !self.reach(until_ms)
             {
                 return false;
+            }
+            if self.stalled && self.serving == 1
+            {
+                return true;
             }
             while !self.held.is_empty()
             {
@@ -350,6 +376,40 @@ mod tests
             let mut log = Instances::new(10, &[(at, 100), (at + 250, 100)]);
             assert!(deliver(&mut lines, Some(1), BOUNDS, &mut log).is_none());
             assert!(reads_whole(&log.console), "death at {at}: {}", log.console);
+        }
+    }
+
+    // Defect caught: a block given to a log whose own fault was declined, which
+    // takes it, answers a flush past its stalled sink and dies with it, counted
+    // as delivered.
+    #[test]
+    fn a_block_waits_for_the_end_of_the_log_its_fault_may_have_ended()
+    {
+        for (mark, at) in [(Some(1), 300), (Some(1), 2), (None, 300)]
+        {
+            let mut lines = block();
+            let mut log = Instances::new(10, &[(at, 100)]);
+            log.stalled = true;
+            await_end(mark, 1000, &mut log);
+            assert!((at..at + 150).contains(&log.now_ms), "{}", log.now_ms);
+            assert!(deliver(&mut lines, mark, BOUNDS, &mut log).is_none());
+            assert!(reads_whole(&log.console), "death at {at}: {}", log.console);
+        }
+    }
+
+    // Defect caught: a wait for the end of a log no fault ended that outlasts
+    // its bound, or for one that never answers.
+    #[test]
+    fn the_wait_for_the_end_of_a_log_is_bounded()
+    {
+        for deaths in [&[][..], &[(0, 1_000_000)]]
+        {
+            for mark in [Some(1), None]
+            {
+                let mut log = Instances::new(10, deaths);
+                await_end(mark, 1000, &mut log);
+                assert!((1000..1100).contains(&log.now_ms), "{}", log.now_ms);
+            }
         }
     }
 

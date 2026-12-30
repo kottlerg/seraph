@@ -889,9 +889,8 @@ fn serve_endpoint(endpoint: u64, mut handle: impl FnMut(&IpcMessage, &mut Reply)
 /// debuggable.
 fn declare_no_debug(procmgr: u64, ipc_buf: *mut u64)
 {
-    let request = IpcMessage::new(ipc::procmgr_labels::DECLARE_NO_DEBUG);
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    let _ = unsafe { ipc::ipc_call(procmgr, &request, ipc_buf) };
+    let _ = unsafe { ipc::declare_no_debug(procmgr, ipc_buf) };
 }
 
 fn main() -> !

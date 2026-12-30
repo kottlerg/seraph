@@ -106,6 +106,10 @@ pub mod procmgr_snapshot;
 #[cfg(any(test, kani, fuzzing))]
 pub mod property;
 
+mod procmgr_declare_client;
+
+pub use procmgr_declare_client::declare_no_debug;
+
 mod procmgr_debug_client;
 
 pub use procmgr_debug_client::{

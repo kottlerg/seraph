@@ -36,8 +36,9 @@ use std::time::{Duration, Instant};
 use core_file::notes::Cause;
 use core_file::policy::Policy;
 use core_file::store::{self, Owner};
-use crash_report::deliver::{Bounds, Log, Undelivered, deliver};
+use crash_report::deliver::{Bounds, Log, Undelivered, await_end, deliver};
 use crash_report::{Access, BlockLines, Fault, Image, Report, Status, Thread};
+use ipc::badge::{Badge, Kind};
 use ipc::gate::gate;
 use ipc::log_query::{crash_origin, crash_origin_request};
 use ipc::serve::{Reply, next_request};
@@ -73,7 +74,8 @@ const OWED_POLL: Duration = Duration::from_millis(20);
 /// How long crashd waits, after it declines a fault, for procmgr to tear the
 /// process down ([`await_teardown`]): reaping a declined process takes procmgr
 /// a few milliseconds, so the bound only ends a wait on a procmgr that is not
-/// reaping.
+/// reaping. When no badge names the process, it bounds the wait for the end of
+/// the logd instance the process may have been ([`await_end_of`]).
 const TEARDOWN_BOUND: Duration = Duration::from_millis(1000);
 
 /// The interval at which [`await_teardown`] asks procmgr whether the process
@@ -184,13 +186,7 @@ fn main() -> !
     // A debug-authority holder must not be stopped by another, nor bound to
     // the endpoint it receives on.
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    let _ = unsafe {
-        ipc::ipc_call(
-            info.procmgr_endpoint,
-            &IpcMessage::new(procmgr_labels::DECLARE_NO_DEBUG),
-            ipc_buf,
-        )
-    };
+    let _ = unsafe { ipc::declare_no_debug(info.procmgr_endpoint, ipc_buf) };
 
     // The recipe's `provides` delivers the live-core endpoint's RECV in slot
     // 0, its seeds, `logd.flush` and `memmgr.hold`, in slots 1 and 2, and its
@@ -530,7 +526,7 @@ enum Dump
 /// ([`LogdFlush::written`], within what is left of the report's deadline, since
 /// the decline can kill logd itself, whose unwritten lines die with it),
 /// then end the thread with the report id as the decline reason, and wait
-/// until procmgr has torn the process down ([`await_teardown`]) before
+/// until procmgr has torn the process down ([`await_end_of`]) before
 /// logging anything more. The block's lines the log takes within the deadline
 /// and the dump's line are logged before the decline, so the kernel's serial
 /// diagnostic of the kill, which the decline triggers, does not land among
@@ -642,10 +638,7 @@ fn handle_fault(
 
     let decline = IpcMessage::builder(FAULT_REPLY_KILL).word(0, id).build();
     let _ = slot.send_now(&decline, ipc_buf);
-    if gathered.image.is_some()
-    {
-        await_teardown(gathered.badge, authority, ipc_buf);
-    }
+    await_end_of(gathered.badge, mark, authority, ipc_buf);
 
     finish_block(id, &mut lines, mark, ipc_buf);
     delete_caps(&[reporter.unwrap_or(0)]);
@@ -900,6 +893,28 @@ impl LogdFlush
             )
             .flushed
     }
+}
+
+/// Wait, after the decline, for the end of the process whose fault it was,
+/// before a line is logged that a dying logd could take. `badge` is the process
+/// badge, whether the attach named it or the fault carries it, and tells the end
+/// ([`await_teardown`]). When the attach failed and the fault carries a thread's
+/// crash badge, which names no listed process, only the process being logd
+/// matters: its end is that of the instance that gave `mark`, the block's
+/// ([`await_end`]), and every other process costs the whole
+/// [`TEARDOWN_BOUND`].
+fn await_end_of(badge: u64, mark: Option<u64>, authority: u64, ipc_buf: *mut u64)
+{
+    if Badge::from_raw(badge).kind() == Kind::CLIENT
+    {
+        await_teardown(badge, authority, ipc_buf);
+        return;
+    }
+    let mut log = OwnLog {
+        start: Instant::now(),
+        ipc_buf,
+    };
+    await_end(mark, millis(TEARDOWN_BOUND), &mut log);
 }
 
 /// Wait, for at most [`TEARDOWN_BOUND`], until procmgr no longer lists the

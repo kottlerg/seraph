@@ -568,6 +568,52 @@ fn field_keys_holds_every_key_a_report_emits()
     }
 }
 
+// Defect caught: a key whose value the emitter writes in another form than the
+// one `has_value_form` gives it, so a reader takes a whole line as torn, or a
+// damaged value of a key, which the check then refuses, as whole.
+#[test]
+fn every_value_a_report_emits_has_the_form_of_its_key_and_a_damaged_one_has_not()
+{
+    let frames: Vec<u64> = (0..u64::try_from(MAX_FRAMES).unwrap()).collect();
+    for arch in [Arch::X86_64, Arch::Riscv64]
+    {
+        let regs: Vec<u64> = (0..u64::try_from(arch.register_names().len()).unwrap()).collect();
+        for fault in [
+            Fault::Vm {
+                access: Access::Write,
+                addr: 0,
+                pager_reason: Some(3),
+            },
+            Fault::Exception { code: 0, aux: 0 },
+        ]
+        {
+            let report = Report {
+                arch,
+                fault,
+                ..main_vm_report(&regs, &[0x90, 0xc3], &frames)
+            };
+            let block = parse(&logged(&report)).remove(0);
+            for (key, value) in block.fields()
+            {
+                assert!(has_value_form(key, value), "{key}={value}");
+                if value.starts_with("0x")
+                {
+                    for damaged in [&format!("l{value}"), &value[..value.len() - 1], "0", ""]
+                    {
+                        assert!(!has_value_form(key, damaged), "{key}={damaged}");
+                    }
+                }
+            }
+        }
+    }
+    for damaged in ["", "4l2", "+42", "18446744073709551616"]
+    {
+        assert!(!has_value_form("badge", damaged), "{damaged}");
+    }
+    assert!(!has_value_form("kind", "v[  12.5"));
+    assert!(!has_value_form("code", "90c"));
+}
+
 #[test]
 fn a_malformed_value_is_refused_by_name()
 {

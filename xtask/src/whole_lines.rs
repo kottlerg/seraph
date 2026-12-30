@@ -381,18 +381,31 @@ fn stall_spans(lines: &[&str], numbered_prefix: Option<&str>) -> Vec<Span>
     spans
 }
 
-/// The 1-based numbers of the lines of `log` that are not one console line and
-/// lie inside a stall span that ends in a record of the reader's next attach,
-/// where the kernel's direct writes can tear a line, in order.
+/// The 1-based numbers, in order, of the lines of `log` that may be torn: those
+/// inside a stall span that ends in a record of the reader's next attach, where
+/// the kernel's direct writes can tear a line, that are not one console line or
+/// may be cut short. A line of the kernel's can end inside another line and
+/// leave it a console line's shape; the rest of that line then follows, the
+/// kernel's own lines aside, and is not one console line.
 pub(crate) fn torn_in_stalls(log: &str) -> Vec<usize>
 {
     let all: Vec<&str> = log.lines().map(|l| l.trim_end_matches('\r')).collect();
     let spans = stall_spans(&all, None);
+    let broken = |line: &str| whole_text(line, None).is_err();
+    let of_kernel = |line: &str| console_line(line).is_some_and(|(name, _)| name == KERNEL_NAME);
     (1usize..)
         .zip(&all)
         .filter(|&(number, line)| {
-            spans.iter().any(|s| s.last.is_some() && s.holds(number))
-                && whole_text(line, None).is_err()
+            let Some(span) = spans.iter().find(|s| s.last.is_some() && s.holds(number))
+            else
+            {
+                return false;
+            };
+            let next = (number.saturating_add(1)..)
+                .zip(all.iter().skip(number))
+                .take_while(|&(after, _)| span.holds(after))
+                .find(|(_, after)| broken(after) || !of_kernel(after));
+            broken(line) || next.is_some_and(|(_, after)| broken(after))
         })
         .map(|(number, _)| number)
         .collect()

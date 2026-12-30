@@ -14,7 +14,8 @@
 //!
 //! One span is exempt, as for `--whole-lines`: while the kernel's log reader is
 //! detached after a stall, the kernel writes its lines directly to the UART and
-//! can tear a line (docs/console-model.md; `whole_lines::torn_in_stalls`). A
+//! can tear a line, or cut it short (docs/console-model.md;
+//! `whole_lines::torn_in_stalls`). A
 //! marker or a field that such a line still ends in whole is read ([`ending`]);
 //! any other field line torn there counts as a line of its block whose value is
 //! not read ([`take_torn_lines`]). Only a line the console shows counts so, one
@@ -183,37 +184,28 @@ impl Summary
     }
 }
 
-/// The marker or field a log line ends in, whole as far as its bytes show.
+/// The marker or field a log line ends in, whole as far as its form shows.
 struct Ending<'a>
 {
     /// The block's id, its sixteen digits.
     id: &'a str,
     /// The marker's tag, or the field's key.
     what: &'a str,
-    /// Whether the bytes are the ones crashd wrote, whatever tore the line. The
-    /// kernel's bytes only add to a line's, and its line end can cut one short,
-    /// so a hexadecimal word of exactly its sixteen digits is, and the format's
-    /// version, one digit. A count, a decimal or a name has no length to tell
-    /// it by.
-    certain: bool,
 }
 
-/// The marker or field `line` ends in, a field's value a hexadecimal word, a
-/// decimal or a name; `None` when it ends in none, or shows the end's bytes
-/// torn.
+/// The marker or field `line` ends in, its value in the form the format gives
+/// it; `None` when it ends in none, or shows the end's bytes torn.
+///
+/// The form does not prove the value whole: the kernel's bytes add to a line's
+/// and its line end cuts one short, and a name or a number so changed can still
+/// be one.
 fn ending(line: &str) -> Option<Ending<'_>>
 {
-    let is_word = |digits: &str| {
-        digits.len() == 16
-            && digits
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    };
-    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
     let after = |tag: &str| {
         let (_, rest) = line.trim_end_matches('\r').split_once(tag)?;
         let (id, rest) = rest.strip_prefix(" id=")?.split_once(' ')?;
-        is_word(id).then_some((id, rest))
+        let whole = id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        whole.then_some((id, rest))
     };
     // The markers' tags begin with the field's, so they are tried first.
     if let Some((id, rest)) = after(BEGIN_TAG)
@@ -222,38 +214,19 @@ fn ending(line: &str) -> Option<Ending<'_>>
         return whole.then_some(Ending {
             id,
             what: BEGIN_TAG,
-            certain: true,
         });
     }
     if let Some((id, rest)) = after(END_TAG)
     {
-        return is_number(rest.strip_prefix("lines=")?).then_some(Ending {
-            id,
-            what: END_TAG,
-            certain: false,
-        });
+        let count = rest.strip_prefix("lines=")?;
+        let whole = !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit());
+        return whole.then_some(Ending { id, what: END_TAG });
     }
     let (id, field) = after(FIELD_TAG)?;
     let (key, value) = field.split_once('=')?;
-    let certain = value.strip_prefix("0x").is_some_and(is_word);
-    let plausible = match key
-    {
-        "badge" => is_number(value),
-        _ =>
-        {
-            !value.is_empty()
-                && !value.starts_with("0x")
-                && value
-                    .bytes()
-                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'_' | b'-'))
-        }
-    };
-    let known = crash_report::field_keys(None).iter().any(|k| k == key);
-    (known && (certain || plausible)).then_some(Ending {
-        id,
-        what: key,
-        certain,
-    })
+    let whole = crash_report::field_keys(None).iter().any(|k| k == key)
+        && crash_report::has_value_form(key, value);
+    whole.then_some(Ending { id, what: key })
 }
 
 /// Whether `needle`'s bytes occur in `hay` in order, not necessarily
@@ -333,9 +306,10 @@ fn take_torn_lines(
         {
             match number.checked_sub(back).and_then(|n| torn.get(&n))
             {
-                Some(line) => before.push_str(line),
-                // The lines further back do not adjoin the last.
-                None => before.clear(),
+                Some(line) if ending(line).is_none() => before.push_str(line),
+                // The lines further back do not adjoin the last, or belong to
+                // a line that has ended.
+                _ => before.clear(),
             }
         }
         let found = blocks
@@ -354,9 +328,10 @@ fn take_torn_lines(
 /// The blocks of `log`, those lines torn inside a stall span taken as the
 /// module documentation says, and what was taken.
 ///
-/// What a torn line ends in is read where it is certain ([`Ending::certain`]),
-/// and elsewhere only when no other line gives that marker or field, so a value
-/// the tear changed never disputes a whole copy's.
+/// What a torn line ends in is read only when no other line gives that marker or
+/// field, so a value the tear changed never disputes a whole copy's. A begin
+/// marker is read in any case, since it holds nothing that can differ and the
+/// field lines after it are read by it.
 fn read_blocks(log: &str) -> (Vec<Block>, Vec<String>)
 {
     let numbers = torn_in_stalls(log);
@@ -376,8 +351,8 @@ fn read_blocks(log: &str) -> (Vec<Block>, Vec<String>)
     };
     for (number, line) in (1usize..).zip(log.lines())
     {
-        if let Some(end) = ending(line)
-            && (end.certain || !torn.contains_key(&number))
+        if !torn.contains_key(&number)
+            && let Some(end) = ending(line)
         {
             take(&end);
         }
@@ -386,7 +361,7 @@ fn read_blocks(log: &str) -> (Vec<Block>, Vec<String>)
     for (number, line) in (1usize..).zip(log.lines())
     {
         let reads = !torn.contains_key(&number)
-            || ending(line).is_some_and(|end| end.certain || take(&end));
+            || ending(line).is_some_and(|end| take(&end) || end.what == BEGIN_TAG);
         if reads
         {
             readable.push_str(line);
@@ -864,6 +839,73 @@ mod tests
             assert_eq!(blocks[0].get("thread"), Some("main"), "{text}");
             assert_eq!(blocks[0].get("badge"), Some("42"), "{text}");
         }
+    }
+
+    // Defect caught: a damaged value of a key that has one form, read as whole, so
+    // the check refuses the complete block as malformed.
+    #[test]
+    fn a_damaged_value_counts_as_a_torn_line()
+    {
+        let rsp = stalled_log().replace("reg.rsp=0x", "reg.rsp=l0x");
+        let rdx = stalled_log_torn_at("bef1 reg.rdx=", |line| {
+            line.find("reg.rdx=0").unwrap() + "reg.rdx=0".len()
+        });
+        // The stall's report stands before the line, which it no longer ends in.
+        let rdx = rdx.replacen(
+            "[  366.185738] NOTICE [crash-report] CRASH id=d18dd52b8d44bef1 reg.rdx=",
+            "[  367.700000] WARN   [kernel] klog: reader stalled, record=348 \
+             stalled_for=1500 ms\r\n\
+             [  366.185738] NOTICE [crash-report] CRASH id=d18dd52b8d44bef1 reg.rdx=",
+            1,
+        );
+        for (log, key) in [(rsp, "reg.rsp"), (rdx, "reg.rdx")]
+        {
+            // The kernel's line end alone cuts the value after its first digit.
+            let log = log.replace(
+                "reg.rdx=0[  367.700000] WARN   [kernel] klog: reader stalled, record=348 \
+                 stalled_for=1500 ms\r\n",
+                "reg.rdx=0\r\n",
+            );
+            let (blocks, taken) = read_blocks(&log);
+            assert_eq!(blocks[0].check(), Ok(()), "{key}");
+            assert_eq!(blocks[0].get(key), None);
+            assert!(
+                taken.contains(&format!("d18dd52b8d44bef1 {key}")),
+                "{taken:?}"
+            );
+        }
+    }
+
+    // Defect caught: a copy whose number the kernel's line end cut short, its
+    // prefix whole, disputing the whole copy.
+    #[test]
+    fn a_number_cut_short_does_not_dispute_a_whole_copy()
+    {
+        let cut = "[  367.690000] NOTICE [crashd] CRASH id=d18dd52b8d44bef1 badge=4\r\n\
+                   [  367.691000] INFO   [kernel] a direct line\r\n2\r\n";
+        let attached = "[  368.843940] INFO   [kernel]";
+        let log = stalled_log().replace(attached, &format!("{cut}{attached}"));
+        assert!(log.contains(cut));
+        let (blocks, _) = read_blocks(&log);
+        assert_eq!(blocks[0].get("badge"), Some("42"));
+        assert_eq!(blocks[0].check(), Ok(()));
+    }
+
+    // Defect caught: two damages that leave a word its length, a byte of the
+    // kernel's among its digits and its last digit cut, against a whole copy.
+    #[test]
+    fn a_word_a_tear_changed_at_its_length_does_not_dispute_a_whole_copy()
+    {
+        let log = stalled_log().replace(
+            "reg.rcx=0x00004018a2b4fd8d",
+            "reg.rcx=0x000040138a2b4fd8\r\nd",
+        );
+        assert_ne!(log, stalled_log());
+        let copy = "[  369.000000] NOTICE [crashd] CRASH id=d18dd52b8d44bef1 \
+                    reg.rcx=0x00004018a2b4fd8d\r\n";
+        let (blocks, _) = read_blocks(&(log + copy));
+        assert_eq!(blocks[0].hex("reg.rcx"), Some(0x4018_a2b4_fd8d));
+        assert_eq!(blocks[0].check(), Ok(()));
     }
 
     // Defect caught: a value a tear cut short read against a whole copy's, or

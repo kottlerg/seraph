@@ -111,6 +111,36 @@ pub fn field_keys(arch: Option<Arch>) -> Vec<String>
         .collect()
 }
 
+/// Whether `value` has the form the format gives the field `key`: a decimal, a
+/// name, a range, bytes or, for every other key, a hexadecimal word, each as
+/// [`Report::emit`] writes it. A name of the right form may be one the reader
+/// does not know.
+#[must_use]
+pub fn has_value_form(key: &str, value: &str) -> bool
+{
+    let hexadecimal = |text: &str| text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let word = |text: &str| {
+        text.strip_prefix("0x")
+            .is_some_and(|digits| digits.len() == 16 && hexadecimal(digits))
+    };
+    match key
+    {
+        "badge" => value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<u64>().is_ok(),
+        "arch" | "thread" | "status" | "kind" | "access" | "exception" | "walk" =>
+        {
+            !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'_' | b'-'))
+        }
+        "text" => value
+            .split_once('-')
+            .is_some_and(|(start, end)| word(start) && word(end)),
+        "code" => !value.is_empty() && value.len().is_multiple_of(2) && hexadecimal(value),
+        _ => word(value),
+    }
+}
+
 /// The architecture of the faulting process, which names its registers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arch

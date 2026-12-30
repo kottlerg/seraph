@@ -116,12 +116,12 @@ A line can also be on the console and torn: while the kernel's log reader is det
 the kernel writes its own lines to the UART directly, and one can land inside a field line
 ([docs/console-model.md](../../../docs/console-model.md)). Such a line was written. `cargo xtask run
 --crash-reports` reads the marker or the value a line torn inside such a stall still ends in whole,
-and where a whole copy gives another value takes the copy's. It takes any other such line as the
-field line whose key its bytes show, one line for each, and requires no value of it; the bytes of a
-key torn itself can be another key's too, so in a block sent more than once they count only when the
-block lacks every field they may be ([xtask](../../../xtask/README.md)). A line that is absent, or
-torn anywhere else, leaves the block incomplete, and so does a begin or end marker torn within its
-own bytes.
+as far as the value's form shows, and only where no whole copy gives it. It takes any other such
+line as the field line whose key its bytes show, one line for each, and requires no value of it; the
+bytes of a key torn itself can be another key's too, so in a block sent more than once they count
+only when the block lacks every field they may be ([xtask](../../../xtask/README.md)). A line that
+is absent, or torn anywhere else, leaves the block incomplete, and so does a begin or end marker
+torn within its own bytes.
 
 ---
 

@@ -79,7 +79,6 @@ pub enum Met
 
 /// What the word says still names the thread for its wait.
 #[cfg(test)]
-#[cfg(not(kani))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mark
 {
@@ -317,7 +316,6 @@ impl WaitWord
 
     /// The word a host test's model keeps as `raw`.
     #[cfg(test)]
-    #[cfg(not(kani))]
     pub const fn of_raw(raw: u32) -> Self
     {
         Self(AtomicU32::new(raw))
@@ -326,10 +324,13 @@ impl WaitWord
     /// What the word says, for the host tests, between the CPUs' steps: whether the
     /// wait is live, whether a wake is owed, and [`Mark`].
     #[cfg(test)]
-    #[cfg(not(kani))]
     pub fn peek(&self) -> (bool, bool, Mark)
     {
+        #[cfg(not(kani))]
         let word = self.0.peek();
+        // A proof is built on core's atomics, which have no `peek`.
+        #[cfg(kani)]
+        let word = self.0.load(Relaxed);
         let mark = match word & !(LIVE | OWED)
         {
             0 => Mark::None,

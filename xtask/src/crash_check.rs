@@ -43,7 +43,7 @@ use crash_report::{BEGIN_TAG, Block, END_TAG, FIELD_TAG, VERSION};
 
 use crate::cli::CrashReportExpect;
 use crate::crash_log::reclaimed_names;
-use crate::whole_lines::{KERNEL_NAME, StallLine, console_line, stall_lines};
+use crate::whole_lines::{KERNEL_NAME, StallLine, console_line, is_subsequence, stall_lines};
 
 /// The log name of the fixture whose three reports the svctest boot leaves.
 const FIXTURE: &str = "crashme";
@@ -294,6 +294,10 @@ struct Ending<'a>
     what: &'a str,
 }
 
+/// The level tag of a report's lines (`report_line` in
+/// `services/crashd/src/main.rs`).
+const REPORT_LEVEL: &str = "NOTICE";
+
 /// The other lines crashd writes about a report (`services/crashd/src/main.rs`),
 /// by their starts.
 const OTHER_LINES: [&str; 2] = ["core id=", "report id="];
@@ -364,10 +368,15 @@ fn mixes(name: &[u8], own: &[u8], other: &[u8]) -> bool
 }
 
 /// Whether the name `name` of a line of the console's shape can be made of bytes
-/// of the kernel's and of a line of one of `reporters`.
+/// of the kernel's and of a line of one of `reporters`, when that line's bracket
+/// that ends its sender's name is in the same log line.
 ///
-/// A name has no space and no opening bracket in it, so each of the two gives it
-/// one run of bytes at most, of its stamp's digits or of its name.
+/// A log line holds one run of each writer's bytes, and a name no space and no
+/// opening bracket. When both brackets around it are those of the reporter's
+/// name, that name is in it whole, with any word of the kernel's. Otherwise one
+/// of them is the kernel's, so what the kernel gives is next to a bracket of its
+/// own, a piece of its name or of its stamp; and what the crash line gives, up to
+/// its bracket, is a piece of its name, its stamp or its level tag.
 fn may_name_a_reporter(name: &str, reporters: &BTreeSet<&str>) -> bool
 {
     let no_stamp = |name: &str| name.replace(|c: char| c.is_ascii_digit() || c == '.', "");
@@ -376,13 +385,17 @@ fn may_name_a_reporter(name: &str, reporters: &BTreeSet<&str>) -> bool
             .filter_map(|from| name.as_bytes().get(from..).map(<[u8]>::to_vec))
             .collect()
     };
-    let name = no_stamp(name);
+    let rest = no_stamp(name);
     let kernel = runs(KERNEL_NAME);
-    reporters.iter().any(|own| {
-        runs(&no_stamp(own))
+    let makes = |own: &str| {
+        runs(own)
             .iter()
-            .any(|own| kernel.iter().any(|end| mixes(name.as_bytes(), own, end)))
-    })
+            .any(|own| kernel.iter().any(|end| mixes(rest.as_bytes(), own, end)))
+    };
+    makes(REPORT_LEVEL)
+        || reporters
+            .iter()
+            .any(|own| is_subsequence(name.bytes(), own) || makes(&no_stamp(own)))
 }
 
 /// The lines of `log`, as the check reads them.
@@ -1155,6 +1168,52 @@ mod tests
         (merged, kernels.to_owned())
     }
 
+    /// Numbers below the argument, drawn from a fixed seed.
+    fn drawing() -> impl FnMut(usize) -> usize
+    {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        move |below| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state >> 33).unwrap() % below
+        }
+    }
+
+    // Defect caught: a torn line of a block not counted, where no other torn line
+    // makes up for it: the block has two lines.
+    #[test]
+    fn no_order_of_the_writers_bytes_leaves_a_line_uncounted()
+    {
+        let mut draw = drawing();
+        let kernels = [
+            "[  367.700000] WARN   [kernel]   rip=0x0000000000000001  cs=0x33\r\n",
+            "[  367.691000] WARN   [kernel] fault unhandled: tid=88, reason=0x01\r\n",
+        ];
+        for round in 0..20_000
+        {
+            let own = ["crashd", "crash-report", "seat1:crash-report"][draw(3)];
+            let line = |text: &str| format!("[  366.185738] NOTICE [{own}] {text}\r\n");
+            let id = "id=d18dd52b8d44bef1";
+            let fields = line(&format!("CRASH {id} frame.0=0x0000000010001010"))
+                + &line(&format!("CRASH {id} frame.1=0x0000000010001040"));
+            let kernel: String = (0..=draw(3)).map(|_| kernels[draw(2)]).collect();
+            let (torn, left) = merged(&fields, &kernel, &mut draw);
+            let log = spanned(&format!(
+                "{}{torn}{}{left}\r\n",
+                line(&format!("CRASH-BEGIN {id} version=1")),
+                line(&format!("CRASH-END {id} lines=2")),
+            ));
+            let (blocks, _) = read_blocks(&log);
+            assert_eq!(blocks.len(), 1, "round {round}: {log}");
+            assert_ne!(
+                blocks[0].check(),
+                Err(crash_report::Defect::Incomplete),
+                "round {round}: {log}"
+            );
+        }
+    }
+
     // Defect caught: a block the console shows whole refused for how the kernel's
     // bytes fell among its lines: alone, as the second copy of a whole one, and as
     // the fixture's. The orders are drawn from a fixed seed; only the markers stay
@@ -1168,13 +1227,7 @@ mod tests
                       [  367.700000] WARN   [kernel]   rip=0x0000000000000001 cs=0x33 ss=0x2b\r\n\
                       [  367.700000] WARN   [kernel]   rax=0x0000000000000012 rsp=0x14\r\n"
             .repeat(3);
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let mut draw = |below: usize| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            usize::try_from(state >> 33).unwrap() % below
-        };
+        let mut draw = drawing();
         for arch in [Arch::X86_64, Arch::Riscv64]
         {
             let regs = vec![7; arch.register_names().len()];
@@ -1219,6 +1272,11 @@ mod tests
             "seat1:cr367.700000",
             "seat1:cr",
             "seat1:cr0000ash-report",
+            "cracs=0x33shd",
+            "craWARNshd",
+            "crastid=88hd",
+            "kerNOTICEnel",
+            "keNOT",
         ]
         {
             assert!(may_name_a_reporter(name, &reporters), "{name}");
@@ -1356,6 +1414,9 @@ mod tests
             // Its own stamp ends the bracket of the kernel's name, or is in it.
             ("WARN   [ke366.185738] NOTICE [crashd] CRASH id=", Ok(())),
             ("WARN   [ke36rnel]   rip=0x1", Ok(())),
+            ("WARN   [kerNOTICEnel]   rip=0x1 [crashd] CRASH id=", Ok(())),
+            ("NOTICE [cracs=0x33shd] CRASH id=", Ok(())),
+            ("NOTICE [craWARNshd] CRASH id=", Ok(())),
             // The rest of a line whose start completed one of the kernel's.
             ("WARN   [kernel]   rip=0x1crashd] CRASH id=", Ok(())),
             ("WARN   [kershd] CRASH id=", Ok(())),
